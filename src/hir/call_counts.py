@@ -27,7 +27,8 @@ emit ABI args for the host unit's callees and must be counted.
 from __future__ import annotations
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from src.hir.nodes import HirCall, HirFunctionCall, HirStmt, HirUnit
+from src.hir.nodes import (HirCall, HirFunctionCall, HirStmt, HirUnit,
+                           HIR_EXPR_CHILD_ATTRS, HIR_EXPR_ITEM_ATTRS)
 from src.symbol_table import ScopedSymbolTable
 
 
@@ -69,16 +70,20 @@ def _scan(n: Any, totals: Dict[str, int], visibles: Dict[str, int],  # Any: HIR 
         if isinstance(_lst, list):
             for s in _lst:
                 _scan(s, totals, visibles, hiddens, gs)
-    # Expression children (HirBinaryOp.left/right, HirUnaryOp.operand,
-    # subscripts, substring bounds, member target, ASSIGN target/value) — a
-    # call nested inside an expression must be visited too, so the count
-    # reserves its hidden CHARACTER length slots.
-    for attr in ('target', 'value', 'start', 'end', 'left', 'right',
-                 'operand', 'step', 'base'):
+    # Expression children — a call nested inside an expression must be
+    # visited too, so the count reserves its hidden CHARACTER length slots.
+    # The attribute list is the shared authority (src/hir/nodes.py): it used
+    # to be spelled out here and omitted the I/O attributes, so a call in an
+    # I/O statement contributed no slots while the same call in an assignment
+    # did — the declaration and one of the two call sites then disagreed
+    # (round-20 audit, group C finding 2).
+    for attr in HIR_EXPR_CHILD_ATTRS:
         _expr = getattr(n, attr, None)
-        if _expr is not None:
+        # An I/O list item may be a plain string and ``rec`` is normally an
+        # int: the value's type decides, not the attribute's name.
+        if _expr is not None and not isinstance(_expr, (str, int, float)):
             _scan(_expr, totals, visibles, hiddens, gs)
-    for attr in ('indices', 'elements'):
+    for attr in HIR_EXPR_ITEM_ATTRS:
         _lst = getattr(n, attr, None)
         if isinstance(_lst, list):
             for s in _lst:

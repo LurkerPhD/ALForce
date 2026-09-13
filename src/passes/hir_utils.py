@@ -15,7 +15,8 @@ from src.hir.nodes import (HirDataStmt, HirVariable, HirArrayRef,
                             HirDoLoop, HirIf, HirElseIf, HirArithmeticIf,
                             HirGoto, HirSelectCase, HirWhere, HirElsewhere,
                             HirForall, HirPointerAssignment, HirAllocate,
-                            HIR_IO_CHAR_EXPR_ATTRS)
+                            HIR_IO_CHAR_EXPR_ATTRS, HIR_EXPR_CHILD_ATTRS,
+                            HIR_EXPR_ITEM_ATTRS)
 
 # Statement attributes that hold nested construct bodies (IF/ELSEIF/ELSE
 # chains, DO/WHERE/FORALL bodies, SELECT CASE cases + default block).
@@ -27,30 +28,27 @@ CONSTRUCT_BODY_ATTRS = ('body', 'then_body', 'else_body', 'else_if_blocks',
                         'elseif_bodies', 'elsewhere_body', 'where_body')
 
 # HIR statement/expression attributes that hold a SUB-EXPRESSION (as opposed
-# to a body).  Single source of truth, shared by call scanning here and by the
-# HIR rewriting walkers in generic_interface_resolve / operator_overload_
-# resolve — each of which used to carry its own partial list.
+# to a body), and their list-valued counterparts.  Both are DEFINED in
+# src/hir/nodes.py, beside the dataclasses whose shape they describe, and
+# re-exported here (imported above) because this module is where the HIR
+# walkers that share them live: call scanning here, plus the rewriting
+# walkers in generic_interface_resolve / operator_overload_resolve and the
+# ABI classifier / call counter.
 #
-# The list previously omitted `condition`, `target`, `expression`,
-# `while_condition`, `computed_expr` and `mask`, so a call reached only through
-# one of those produced no fallback forward declaration (round-20 audit,
-# group C — SELECT CASE selector / IF condition / DO WHILE condition / computed
-# GOTO).  Completing only the copy here left the sibling walkers behind: a
-# generic-interface call in an ordinary ``k = gen(j) + 1`` landed in
-# `value` → `left`, which none of the rewriting walkers visited, so the call
-# was never resolved to its specific procedure and the generic name reached
-# the emitter verbatim (round-20 audit, group C, finding 6).
+# The tuples used to be defined here, and each walker kept its own copy.
+# Copies drifted: a fix completed the list here and left the siblings behind
+# (round-20 audit, group C finding 6), and ``io_list``/``fmt_expr``/
+# ``file_expr`` were missing from two of them outright (finding 2 — measured:
+# ``PRINT *, FF(C)`` emitted one ABI slot where ``X = FF(C)`` emitted two,
+# so the generated file did not compile against its own header).  Moving the
+# definition into the layer that owns the node shape, plus the reflection
+# test tests/unit/test_hir_child_attr_completeness.py, is what stops the next
+# field from being added in one place only.
 #
-# The guard test tests/unit/test_hir_call_walk.py covers each field with a
-# call; keep call_abi_classifier._classify_stmt and hir.call_counts._scan in
-# step as well.
-HIR_EXPR_CHILD_ATTRS = ('left', 'right', 'operand', 'start', 'end', 'step',
-                        'base', 'condition', 'expression', 'while_condition',
-                        'computed_expr', 'mask', 'selectors', 'low', 'high')
-
-# Like HIR_EXPR_CHILD_ATTRS, but for attributes holding a LIST of expressions
-# (array subscripts, array-constructor elements, implied-DO bodies).
-HIR_EXPR_ITEM_ATTRS = ('indices', 'elements')
+# Callers must guard on the value's type rather than assume an attribute name
+# implies a node — an I/O list item may be a plain string and ``rec`` is
+# normally an int — and must not assume the attribute is present on every
+# node: a walker sees nodes of every class.
 
 class _HirVarCollector:
     """Collect variable names referenced in HIR statement bodies.

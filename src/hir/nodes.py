@@ -445,6 +445,65 @@ HIR_IO_CHAR_EXPR_ATTRS = ("status_expr", "access_expr", "form_expr",
                           "action_expr", "position_expr", "delim_expr",
                           "pad_expr", "blank_expr")
 
+# ── Sub-expression attributes: the authority for "which HIR attributes hold
+# a child expression" ────────────────────────────────────────────────────
+#
+# Every walker that recurses through the HIR (call scanning, ABI
+# classification, name collection, interface resolution) needs the same fact:
+# which attribute of a node holds a sub-expression, or a list of them.  Each
+# such walker used to spell that list out for itself, and each copy was
+# incomplete in a different way — so a call reached through an attribute
+# missing from whichever copy governed its code path was silently dropped,
+# while the same call reached through a listed attribute worked.
+#
+# The measured cost of that, round-20 audit group C finding 2:
+#
+#     X = FF(C)        → f2c_r4 FF_(void*, void*);   call passes 2 slots
+#     PRINT *, FF(C)   → f2c_r4 FF_(void*);          call passes 1 slot
+#     g++: error: too many arguments to function 'f2c_r4 ff_(void*)'
+#
+# ``io_list``/``fmt_expr``/``file_expr`` were absent from
+# ``call_counts._scan`` and ``call_abi_classifier._classify_stmt`` — the two
+# walks that decide the calling convention — so a call in an I/O statement
+# contributed neither its hidden CHARACTER length slot nor its arguments to
+# the callee's declared slot count.  When such a site is the *only* site the
+# count shrinks to match it and the build SUCCEEDS: the callee then reads a
+# length the caller never pushed, which is silence rather than an error.
+#
+# The tuples below are the single definition, and they live beside the
+# dataclasses they describe: the HIR layer owns its own node shape, so a
+# walker in ``src/passes`` must not be where "which fields are children" is
+# decided.  tests/unit/test_hir_child_attr_completeness.py re-derives both
+# sets by reflection over the dataclasses — adding a child field without
+# listing it here fails a test instead of silently dropping calls.
+#
+# A walker must guard on the VALUE's type, not assume an attribute's name
+# implies a node: ``HirIoStmt.rec`` is normally an int record number and
+# ``HirIoStmt.io_list`` items may be plain strings.
+
+# Scalar attributes holding one expression.
+HIR_EXPR_CHILD_ATTRS = (
+    'left', 'right', 'operand',                          # operators
+    'target', 'value', 'expr',                           # references
+    'start', 'end', 'step', 'low', 'high',               # ranges and bounds
+    'lower_expr', 'upper_expr', 'target_substr_lo', 'target_substr_hi',
+    'condition', 'while_condition', 'computed_expr',     # construct heads
+    'expression', 'mask', 'length_expr', 'char_len', 'init_value',
+    # I/O: the format expression, the record number and the internal-file
+    # expression — plus the F2018 R1209 character-expr specifiers.  These are
+    # the ones whose absence caused the defect: a call in an I/O statement
+    # was counted in one context and not another.
+    'fmt_expr', 'rec', 'file_expr',
+    *HIR_IO_CHAR_EXPR_ATTRS,
+)
+
+# Attributes holding a LIST of expressions (subscripts, array-constructor
+# elements, I/O lists, ALLOCATE object lists, DATA values).
+HIR_EXPR_ITEM_ATTRS = (
+    'indices', 'elements', 'io_list', 'allocations', 'shape', 'array_bounds',
+    'targets', 'pairs', 'array_values', 'selectors',
+)
+
 
 @dataclass
 class HirIoStmt(HirStmt):

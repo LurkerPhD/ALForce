@@ -3160,12 +3160,21 @@ NASTRAN 同样交替 ×3:**ANCH [3.511, 3.521] vs CUR [3.466, 3.490] 不重叠,�
 | 缺陷 | 症状 |
 |---|---|
 | 铁律 1/2/5 三条 `grep` 缺 `-r` | **命令直接跑不通**（报 `src/: Is a directory`），纸上命令 |
-| 铁律 8 的 `python3 -m lint_imports` | 无此模块；import-linter **未安装、CI 未调用、全仓无调用者** |
+| 铁律 8 的 `python3 -m lint_imports` | 模块名错（应为 `lint-imports`）；见下方**修正** |
 | 铁律 16 的 INQUIRE 规模数字 | 不可复现；改为给出测量命令 + 实测值 72 处 / 5 文件 |
 
-> `pyproject.toml` 的 4 条 `[tool.importlinter]` 契约是**死配置**：
-> 无调用者，读起来像"跨层已被强制"，实则零执行 —— 这是铁律 14 的实例，
-> 已作为反例写入规范。
+> **修正（同一轮内自查发现，本人写错并已改回）**：我最初把
+> `pyproject.toml` 的 4 条 `[tool.importlinter]` 契约报成"死配置 / 无调用者"。
+> **这是错的。** `lint-imports` 装在 `.venv/bin/`，由 `.githooks/pre-commit`
+> （`core.hooksPath=.githooks`）的 `find_tool` 定位后**每次提交都跑**，
+> 4 条契约全 KEPT（本次提交的输出可证）。
+>
+> 错因值得记：我在裸 shell 里跑 `lint-imports`（`.venv/bin` 不在 PATH）
+> 和 `python3 -m lint_imports`（模块名错），**两个命令都跑不通，
+> 我却从中推出了"全仓无调用者"** —— 这正是规范禁止的
+> "把未复现的推测写成断言"。已在规范里写成一条硬教训：
+> **工具不在你的 PATH 上 ≠ 没安装**；查执行处要读 `.githooks/pre-commit`
+> 与 `.venv/bin/`，不是只看 CI 配置。
 
 **规范现已去掉全部轮次叙事**（round-N / R2x-y 一律改为原理陈述 + file:line 锚点），
 保留机制与证据，使其可长期复用而非一次性。

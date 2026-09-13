@@ -159,13 +159,14 @@ PY
 **死代码** = 声明了但没有任何读者（字段、常量、导入、局部、分支臂、配置）。
 **重复实现** = 同一语义在两处各写一遍。
 
-两者都是"单一真源被破坏"的表现形式。三处典型：
+两者都是"单一真源被破坏"的表现形式。典型：
 - `tests/unit/test_hir_child_attr_completeness.py:75` `WRAPPER_CLASSES`
   **定义了但从未被引用** —— 它读起来像"wrapper 类已覆盖"，实则什么都没断言。
-- `src/abi/call_lowering.py:153` `subroutine_dummy` 是**有臂无生产者**的死臂
-  （分类器从不产出它）。
-- `pyproject.toml` 的 `[tool.importlinter]` 契约**全仓无调用者**，
-  读起来像"跨层已被强制"，实则零执行。
+- `src/abi/call_lowering.py` 的 `subroutine_dummy` 臂是**有臂无生产者**的死臂
+  （`call_abi_classifier.py` 的两个分类器都不产出它）。
+- `src/hir/nodes.py:207-213` 的 `arg_abi` docstring 是词汇表的**第三份手工副本**：
+  列了 `subroutine_dummy`（不存在），漏了 `omitted` / `external_dummy`（存在）。
+  **陈旧名比缺失更坏** —— 它让按文档核对的人以错误的理由通过。
 
 **检测命令：**
 ```bash
@@ -274,19 +275,26 @@ PY
 
 | 禁止 | 执行处 |
 |---|---|
-| `lowering/` → `passes/` | `test_layer_imports.py` |
+| `lowering/` → `passes/` | `test_layer_imports.py` + `lint-imports` |
 | `cpp_ir/` → `hir/` | 同上 |
 | `cpp_ir/` → `passes/` | 同上 |
 | `passes/` → `lowering/`（除编排器 `lower_to_cppir.py`） | 同上 |
-| `abi/` → `hir/` | 同上 |
+| `abi/` → `hir/` | 仅 `test_layer_imports.py`（**无 import-linter 契约**） |
 | `cpp_ir/` → `lowering/` | **无守卫，只能手查** |
 | `passes/` → `cpp_ir/` | **已知偏离**（40+ 处，设计使然） |
 
-> `pyproject.toml` 里另有 4 条 `[tool.importlinter]` 契约，但 import-linter **未安装、
-> CI 未调用、全仓无调用者** —— 它们不构成执行处（这本身是铁律 14 的死配置）。
-> 上表只列真正会在门禁里开火的东西。
+**检测命令：** `python3 -m pytest tests/unit/test_layer_imports.py -q && .venv/bin/lint-imports`
 
-**检测命令：** `python3 -m pytest tests/unit/test_layer_imports.py -q`
+> **工具不在你的 PATH 上 ≠ 没安装。** `lint-imports` 装在 `.venv/bin/`，
+> 由 `.githooks/pre-commit`（`core.hooksPath=.githooks`）的 `find_tool` 定位后
+> **每次提交都跑**（4 条契约）。裸 shell 里 `lint-imports` 报 command not found，
+> 而 `python3 -m lint_imports` 报 No module named —— **两个都跑不通的命令，
+> 推不出"无调用者"**。查执行处要读 `.githooks/pre-commit` 与 `.venv/bin/`，
+> 不是只看 CI 配置。
+>
+> **import-linter 抓的是直接 import 检查抓不到的东西**：`cpp_ir.blockdata →
+> param_expr → hir.nodes`、`cpp_ir.transform → symbol_table → hir.nodes`
+> 这类**传递** hir 依赖，`test_layer_imports.py` 只断言直接 import，会放过它们。
 
 ### 🔴 铁律 0 — 修复必须落在定义该语义的权威结构上
 

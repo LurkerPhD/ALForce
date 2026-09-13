@@ -4240,6 +4240,65 @@ inline write_builder write(int unit, const f2c::fixed_arr<f2c::fstring<M>, N>& f
 // Formats each value into a temp buffer, then assigns to the
 // target fstring<N> (which space-pads).  No trailing newline.
 
+// ── Fortran numeric field overflow, for the internal-WRITE path ──
+//
+// gfortran's rule for a numeric Fw.d / Iw field, measured:
+//
+//   natural form fits in w      -> right-justify it in the field
+//   does not fit, but dropping the '0' before the decimal point makes it
+//   fit                         -> that compact form (".000000", "-.000000")
+//   otherwise                   -> the whole field becomes '*'
+//
+// The external-WRITE path already implements this (write_builder::
+// _write_fortran_real / _write_fortran_int).  The internal path did a bare
+// snprintf, so a value that did not fit was appended at full length and
+// pushed the rest of the record right — measured F8.10 on 0.0, gfortran
+// "********" against the generated "0.0000000000".
+//
+// Returns the field text, or an empty string when the spec is not a numeric
+// field this function owns (a marker, %s, %c, or no width) — the caller then
+// falls through to its generic snprintf.  A free function rather than another
+// arm of the dispatch chain: that chain is a cascade of `if constexpr`, so an
+// arm placed after `is_arithmetic_v` would be dead and one placed before it
+// would have to be duplicated in the A-format branch.
+inline std::string _fmt_numeric_field(const char* spec, bool is_int,
+                                      long long ival, double dval) {
+    if (!spec || spec[0] != '%') return std::string();
+    const char* q = spec + 1;
+    bool plus = false;
+    if (*q == '+' || *q == '-' || *q == ' ') { plus = (*q == '+'); q++; }
+    int w = 0;
+    while (*q >= '0' && *q <= '9') { w = w * 10 + (*q - '0'); q++; }
+    int d = -1;
+    if (*q == '.') { q++; d = 0; while (*q >= '0' && *q <= '9') { d = d * 10 + (*q - '0'); q++; } }
+    const char conv = *q;
+    if (w <= 0) return std::string();          // no field: nothing to overflow
+    if (is_int ? (conv != 'd' && conv != 'i') : (conv != 'f'))
+        return std::string();
+
+    char buf[256];
+    if (is_int) {
+        std::snprintf(buf, sizeof(buf), plus ? "%+lld" : "%lld", ival);
+    } else {
+        std::snprintf(buf, sizeof(buf), plus ? "%+.*f" : "%.*f",
+                      d < 0 ? 6 : d, dval);
+    }
+    std::string s(buf);
+    if ((int)s.size() <= w) {
+        // Fits: right-justify.  The caller appends the field verbatim.
+        return std::string(w - s.size(), ' ') + s;
+    }
+    // Overflow.  The compact form drops the '0' immediately before the
+    // decimal point — only for the "0.xxx"/"-0.xxx" shapes, where that zero
+    // carries no information (F7.6 on 0.0 -> ".000000").
+    const size_t dot = s.find('.');
+    if (dot != std::string::npos && dot > 0 && s[dot - 1] == '0') {
+        std::string c = s.substr(0, dot - 1) + s.substr(dot);
+        if ((int)c.size() <= w) return std::string(w - c.size(), ' ') + c;
+    }
+    return std::string(w, '*');
+}
+
 template<typename Target>
 struct sprintf_builder {
     Target& target;
@@ -4567,6 +4626,23 @@ struct sprintf_builder {
             // Non-A format for fstring: fall through to snprintf
             snprintf(part, sizeof(part), spec, val.data());
         } else if constexpr (std::is_arithmetic_v<std::decay_t<T>>) {
+            // Fortran Fw.d / Iw field overflow, BEFORE the generic snprintf
+            // (see _fmt_numeric_field).  An empty result means the spec is
+            // not a numeric field this handles, so fall through as before.
+            {
+                const bool _is_int = std::is_integral_v<std::decay_t<T>>;
+                std::string _fld = _fmt_numeric_field(
+                    spec, _is_int,
+                    _is_int ? static_cast<long long>(val) : 0,
+                    _is_int ? 0.0 : static_cast<double>(val));
+                if (!_fld.empty()) {
+                    size_t cpy = std::min(_fld.size(), sizeof(_buf) - _pos - 1);
+                    std::memcpy(_buf + _pos, _fld.data(), cpy);
+                    _pos += cpy;
+                    _buf[_pos] = '\0';
+                    return *this;
+                }
+            }
             // A format (%Ns) for non-string types: reinterpret bytes as chars
             // (Fortran A format treats raw bytes of numeric values as characters)
             size_t slen = std::strlen(spec);

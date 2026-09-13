@@ -2868,3 +2868,33 @@ NASTRAN 只有 2 个 text/plot 工具 `.cpp` 变(`nastplot.cpp`/`text77.cpp`),�
 转换侧证据充分(2310/2310、0 error);要跑通需真正实现"token 替换 + BLAS 过滤 +
 把 `.cpp` 并入正常库目标 (+ `_64` 变体)",属独立工作量,本轮**记录并继续**
 (与 Phase 1 未达标的处置一致:不因单点阻塞整体无人值守)。
+
+### O3 结案:`INQUIRE(UNIT=)` 的 POS= / NEXTREC= 与 gfortran 不一致(已复现)
+
+round-25 把它列为"未决问题(代码与 `io.h` 注释相反)"。本次用**最小复现**
+两侧对拍定案 —— gfortran 参考程序 + 直接用 `src/runtime/io.h` 编译的 C++ 程序,
+同一份数据文件、同一语句序列:
+
+| 时刻 | gfortran `POS=` | C++ `POS=` | gfortran `NEXTREC=` | C++ `NEXTREC=` |
+|---|---|---|---|---|
+| 刚 OPEN | **0** | 0 ✓ | **0** | 1 ✗ |
+| 读完 'ABCD' | 5 | 5 ✓ | **0** | 6 ✗ |
+| REWIND 之后 | **1** | 0 ✗ | **0** | 1 ✗ |
+
+（gfortran 程序:`open`/`read`/`inquire(unit=10,pos=p,nextrec=n)`/`rewind`。
+C++ 程序:`f2c::inquire(10).pos(p).nextrec(n)`。均在 `$CLAUDE_JOB_DIR/tmp/o3*`。）
+
+- **`NEXTREC=` 对顺序文件恒为 0**,C++ 按 `pos/reclen+1` 算成记录号 —— 除"刚 OPEN"
+  外**每个时刻都错**。`io.h:2665-2673` 无 ACCESS 判断、无"顺序则 0"分支。
+- **`POS=` 的大注释(`io.h:2679-2691`)与 gfortran 实测不符**:注释称"gfortran 在
+  任何 I/O 之前答 0,之后答字节偏移(读 'ABCD' 后答 4)"。实测 gfortran 读 4 字符
+  的格式化记录后答 **5**(含换行,= ftell),REWIND 后答 **1**(不是 0)。注释引用的
+  "答 4" 只对 **STREAM** 访问成立;对**顺序格式化**文件,记录被当作含分隔符的单元,
+  POS 按记录首字符的 1-based 位置计。C++ 在 REWIND 后答 0 与之不符。
+- **可达性**:语料里唯一的 `NEXTREC=` 调用点 `NASTRAN-95/mds/dsinqr.f:9` 是
+  **`FILE=` 形式** → 走 `inquire_file_builder`,`io.h:2914/2944` 一律 `assign(0)`,
+  **恰好对**;UNIT 形式在 MYSTRAN/NASTRAN 两个语料里 **0 处**,所以现有语料测不到。
+- **判据**:gfortran 是参考实现,分歧即以 gfortran 为准 ⇒ **🟡 两处均需修**
+  (静默错答,但当前语料不可达;`INQUIRE(UNIT=, NEXTREC=)` 是合法且常见的
+  顺序文件用法,外部输入可触发)。修法属运行时(`io.h` + 可能 `unit_manager.h`),
+  不含 codegen,不动生成码。

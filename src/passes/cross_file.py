@@ -16,7 +16,8 @@ from src.hir.nodes import (HirCall, HirFunctionCall, HirStmt,
                             HirWhere, HirForall, HirArithmeticIf,
                             HirIoStmt, HirVariable, HirUnit, HirExpr,
                             HirCase, HirElseIf, HirElsewhere,
-                            HIR_IO_CHAR_EXPR_ATTRS, CONSTRUCT_BODY_ATTRS)
+                            HIR_IO_CHAR_EXPR_ATTRS, CONSTRUCT_BODY_ATTRS,
+                            hir_expr_positions)
 
 from dataclasses import dataclass
 
@@ -230,11 +231,16 @@ class CrossFileIncludePass(Pass):
             elif isinstance(stmt, HirSelectCase):
                 self._scan_select_stmt(stmt, sc)
             elif isinstance(stmt, (HirWhere, HirForall)):
-                # The mask is an expression position that can hold the only
-                # call to a cross-file function (``WHERE (XFUN(N) > 1.0)``):
-                # leaving it unscanned emitted the call with no #include and
-                # the .cpp did not compile (round-23 audit, F-2 follow-up).
-                self._scan_expr_for_calls(getattr(stmt, 'mask', None), sc)
+                # Every expression position of the construct, through the
+                # authority: a WHERE mask, AND a FORALL's index bounds — the
+                # latter are held in ``HirForallIndex`` wrappers, so the arm
+                # reading only ``mask`` lost a cross-file call written as
+                # ``FORALL (I = 1:ICHK(S))`` and the generated .cpp did not
+                # compile ('ichk_' was not declared in this scope; round-24
+                # audit F-4, and the same miss in this pass, which the audit
+                # had reported clean).
+                for _e in hir_expr_positions(stmt):
+                    self._scan_expr_for_calls(_e, sc)
                 self._scan_construct_branches(stmt, sc)
 
     def _scan_construct_branches(self, node: HirStmt, sc: _ScanContext) -> None:
@@ -348,32 +354,21 @@ class CrossFileIncludePass(Pass):
 
     def _scan_expr_for_calls(self, expr: Optional[HirExpr], sc: _ScanContext) -> None:
         """Recursively scan a HIR expression tree for HirFunctionCall nodes."""
-        from src.hir.nodes import (HirBinaryOp, HirUnaryOp, HirFunctionCall as HirFC,
-                                    HirArrayRef, HirSubstringRef, HirMemberAccess,
-                                    HirImpliedDo, HirArrayConstructor)
+        from src.hir.nodes import HirFunctionCall as HirFC
         if expr is None:
             return
-        if isinstance(expr, HirFC):
-            if not expr.is_intrinsic:
-                self._check_call_target(expr.name, sc)
-            for arg in expr.args:
-                self._scan_expr_for_calls(getattr(arg, 'expr', None), sc)
-        elif isinstance(expr, HirBinaryOp):
-            self._scan_expr_for_calls(expr.left, sc)
-            self._scan_expr_for_calls(expr.right, sc)
-        elif isinstance(expr, HirUnaryOp):
-            self._scan_expr_for_calls(expr.operand, sc)
-        elif isinstance(expr, (HirArrayRef, HirSubstringRef)):
-            for idx in getattr(expr, 'indices', []):
-                self._scan_expr_for_calls(idx, sc)
-        elif isinstance(expr, HirMemberAccess):
-            self._scan_expr_for_calls(expr.target, sc)
-        elif isinstance(expr, HirImpliedDo):
-            for item in expr.body:
-                self._scan_expr_for_calls(item, sc)
-        elif isinstance(expr, HirArrayConstructor):
-            for item in expr.elements:
-                self._scan_expr_for_calls(item, sc)
+        if isinstance(expr, HirFC) and not expr.is_intrinsic:
+            self._check_call_target(expr.name, sc)
+        # Every sub-expression, through the class-keyed authority.  The
+        # isinstance chain that used to be here read only the array/substring
+        # ``indices``, the two operator operands, ``MemberAccess.target``,
+        # ``ImpliedDo.body`` and ``ArrayConstructor.elements`` — so a
+        # cross-file call whose only mention was a WHERE mask, a DO WHILE
+        # condition, a substring bound or a FORALL index bound produced no
+        # #include and the generated .cpp did not compile
+        # ('xfun_' was not declared in this scope; round-24 audit).
+        for _child in hir_expr_positions(expr):
+            self._scan_expr_for_calls(_child, sc)
 
     def _check_call_target(self, cname: str, sc: _ScanContext) -> None:
         """Check if a call target requires a cross-file include."""

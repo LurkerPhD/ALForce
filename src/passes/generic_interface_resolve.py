@@ -25,16 +25,21 @@ from src.hir.nodes import (
 # The single authority for "which HIR attribute holds a sub-expression".
 # This pass walks it so that a generic call ANYWHERE in an expression is
 # rewritten — not only one that is the whole right-hand side.
-from src.passes.hir_utils import (CONSTRUCT_BODY_ATTRS,
-                                  HIR_EXPR_CHILD_ATTRS, HIR_EXPR_ITEM_ATTRS)
+from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
+from src.hir.nodes import hir_expr_positions
 
 
 def _walk_expr_calls(expr: Any, visit: Any) -> None:
     """Visit every ``HirCall`` / ``HirFunctionCall`` inside *expr*, recursively.
 
     ``visit`` is called with each call node found.  Traversal follows
-    ``HIR_EXPR_CHILD_ATTRS`` / ``HIR_EXPR_ITEM_ATTRS``, so a call nested at
-    any depth (``gen(j) + 1``, ``f(g(x))``, ``a(f(i))``) is reached.
+    ``hir_expr_positions`` (the class-keyed authority), so a call nested at
+    any depth (``gen(j) + 1``, ``f(g(x))``, ``a(f(i))``) is reached — and,
+    since round 24, so are the positions the flat tuples missed: a
+    ``CASE`` selector bound (``HirCase.selectors -> HirCaseSelector.low/high``)
+    is not an ``HirExpr``-typed field and was reachable only through the
+    wrapper, and ``ImpliedDo.body`` was visited twice (once by the child-attr
+    loop and once by ``hasattr(node, 'body')``-style probes elsewhere).
 
     A node is visited BEFORE its children, so a caller that rewrites a name
     in place still sees the children under their original spelling.
@@ -49,10 +54,8 @@ def _walk_expr_calls(expr: Any, visit: Any) -> None:
         return
     if not hasattr(expr, '__dataclass_fields__'):
         return
-    for attr in HIR_EXPR_CHILD_ATTRS:
-        _walk_expr_calls(getattr(expr, attr, None), visit)
-    for attr in HIR_EXPR_ITEM_ATTRS:
-        _walk_expr_calls(getattr(expr, attr, None), visit)
+    for _child in hir_expr_positions(expr):
+        _walk_expr_calls(_child, visit)
 
 
 class GenericInterfaceResolvePass(Pass):
@@ -204,13 +207,14 @@ class GenericInterfaceResolvePass(Pass):
             self._resolve_call(call, interface_map, contained_index, type_cache,
                                int_width, real_width, module_proc_map)
 
-        # Expressions: the direct fields of the statement, plus every
-        # sub-expression attribute the shared list names.
-        for attr in ('target', 'value', 'condition', 'expression',
-                     'while_condition', 'computed_expr', 'mask', 'io_list'):
-            _walk_expr_calls(getattr(stmt, attr, None), _visit)
-        for attr in HIR_EXPR_CHILD_ATTRS + HIR_EXPR_ITEM_ATTRS:
-            _walk_expr_calls(getattr(stmt, attr, None), _visit)
+        # Expressions: every position this STATEMENT's class holds, through
+        # the class-keyed authority.  There used to be two more loops here —
+        # a hand-spelled eight-name tuple ('target', 'value', 'condition',
+        # ...) and a pass over the flat HIR_EXPR_CHILD_ATTRS/ITEM_ATTRS — so
+        # this one statement had three different notions of where its
+        # expressions were (round-24 audit, F-1..F-5 class).
+        for _child in hir_expr_positions(stmt):
+            _walk_expr_calls(_child, _visit)
 
         # Bodies: recursion into nested statement lists, through the shared
         # body-attribute authority.

@@ -28,7 +28,7 @@ from src.hir.nodes import (
     HirPointerAssignment, HirEquivStmt, HirVariable, HirBinaryOp,
     HirUnaryOp, HirArrayRef, HirSubstringRef, HirMemberAccess,
     HirImpliedDo, HirSymbol, HirCase, HirElseIf, HirElsewhere,
-    CONSTRUCT_BODY_ATTRS,
+    CONSTRUCT_BODY_ATTRS, hir_expr_positions,
 )
 from src.hir.implicit import (
     collect_implicit_rules,
@@ -479,49 +479,40 @@ class ImplicitResolverPass(Pass):
                 result.add(stmt.pointer_name.lower())
                 ImplicitResolverPass._record_loc(
                     first_locs, stmt.pointer_name, stmt)
+        # EVERY expression position of this leaf statement, through the
+        # class-keyed authority.  The arms above name the fields they care
+        # about, and a statement with no arm here — or an arm that reads only
+        # part of the node — is how a name got dropped entirely: a computed
+        # ``GOTO (10,20), KV`` has no arm at all (there is no HirGoto branch),
+        # and the ALLOCATE arm reads ``alloc.name`` but never the shape, so
+        # ``ALLOCATE(B(NSH))`` lost NSH (round-24 audit, F-2/F-3e; both
+        # reproduced as H007 with no .cpp emitted).  Recursing here is
+        # idempotent — the sets dedupe — so an arm above may read the same
+        # position again without harm.
+        for _e in hir_expr_positions(stmt):
+            ImplicitResolverPass._collect_from_expr(
+                _e, result, func_names, first_locs, stmt)
 
     @staticmethod
     def _collect_compound_refs(stmt: HirStmt, result: Set[str],
                                func_names: Set[str],
                                first_locs: Dict[str, SourceLocation]) -> None:
         """Collect refs from compound statements (DO/IF/SELECT/WHERE/FORALL)."""
-        if isinstance(stmt, HirDoLoop):
-            if stmt.var_name:
-                result.add(stmt.var_name.lower())
-                ImplicitResolverPass._record_loc(first_locs, stmt.var_name, stmt)
-            ImplicitResolverPass._collect_from_expr(stmt.start, result, func_names, first_locs, stmt)
-            ImplicitResolverPass._collect_from_expr(stmt.end, result, func_names, first_locs, stmt)
-            ImplicitResolverPass._collect_from_expr(stmt.step, result, func_names, first_locs, stmt)
-            ImplicitResolverPass._collect_var_refs_from_body(
-                stmt.body, result, func_names, first_locs)
-        elif isinstance(stmt, HirIf):
-            ImplicitResolverPass._collect_from_expr(stmt.condition, result, func_names, first_locs, stmt)
-            ImplicitResolverPass._collect_var_refs_from_body(
-                stmt.then_body, result, func_names, first_locs)
-            # ELSE IF chain: each HirElseIf has its own condition + body
-            for eif in stmt.else_if_blocks:
-                ImplicitResolverPass._collect_from_expr(
-                    eif.condition, result, func_names, first_locs, eif)
-                ImplicitResolverPass._collect_var_refs_from_body(
-                    eif.body, result, func_names, first_locs)
-            ImplicitResolverPass._collect_var_refs_from_body(
-                stmt.else_body, result, func_names, first_locs)
-        elif isinstance(stmt, HirArithmeticIf):
-            ImplicitResolverPass._collect_from_expr(stmt.condition, result, func_names, first_locs, stmt)
-        elif isinstance(stmt, (HirSelectCase, HirWhere, HirForall)):
-            # The selector/mask is an expression position on the construct
-            # itself, and it can be the ONLY reference to a name:
-            # ``SELECT CASE (KK)`` / ``WHERE (A > THR)``.  It was read for
-            # SELECT CASE and not for WHERE/FORALL, so a name used only as a
-            # mask resolved to no symbol and the unit emitted no .cpp at all
-            # (round-23 audit, F-1 follow-up).
-            _sel = getattr(stmt, 'expression', None)
-            if _sel is None:
-                _sel = getattr(stmt, 'mask', None)
+        if isinstance(stmt, HirDoLoop) and stmt.var_name:
+            result.add(stmt.var_name.lower())
+            ImplicitResolverPass._record_loc(first_locs, stmt.var_name, stmt)
+        # EVERY expression position of the construct itself, through the
+        # class-keyed authority: a DO's bounds AND its ``while_condition``, an
+        # IF's condition, a SELECT's selector, a WHERE/FORALL mask.  These
+        # were hand-named here, and ``while_condition`` was missing from the
+        # list, so ``DO WHILE (n < limit)`` with ``limit`` used nowhere else
+        # minted no symbol, failed H007, and the unit emitted no .cpp at all
+        # (round-24 audit, F-1; reproduced end to end).
+        for _e in hir_expr_positions(stmt):
             ImplicitResolverPass._collect_from_expr(
-                _sel, result, func_names, first_locs, stmt)
-            ImplicitResolverPass._collect_construct_branches(
-                stmt, result, func_names, first_locs)
+                _e, result, func_names, first_locs, stmt)
+        ImplicitResolverPass._collect_construct_branches(
+            stmt, result, func_names, first_locs)
 
     @staticmethod
     def _collect_construct_branches(node: Any, result: Set[str],
@@ -628,37 +619,29 @@ class ImplicitResolverPass(Pass):
             first_locs = {}
         if expr is None:
             return
-        if isinstance(expr, HirVariable):
+        # The NAME of the node, when it has one (a variable, an array, a
+        # substring ref, a callee).  Kept explicit because "record the name"
+        # is this pass's own job — the authority below only says WHERE the
+        # sub-expressions are.
+        _name = getattr(expr, 'name', '')
+        if _name and isinstance(_name, str):
+            result.add(_name.lower())
+            ImplicitResolverPass._record_loc(first_locs, _name, stmt)
+        if isinstance(expr, HirFunctionCall) and not expr.is_intrinsic:
             if expr.name:
-                result.add(expr.name.lower())
-                ImplicitResolverPass._record_loc(first_locs, expr.name, stmt)
-        elif isinstance(expr, HirArrayRef):
-            if expr.name:
-                result.add(expr.name.lower())
-                ImplicitResolverPass._record_loc(first_locs, expr.name, stmt)
-            for idx in expr.indices:
-                ImplicitResolverPass._collect_from_expr(idx, result, func_names, first_locs, stmt)
-        elif isinstance(expr, HirSubstringRef):
-            if expr.name:
-                result.add(expr.name.lower())
-                ImplicitResolverPass._record_loc(first_locs, expr.name, stmt)
-        elif isinstance(expr, HirBinaryOp):
-            ImplicitResolverPass._collect_from_expr(expr.left, result, func_names, first_locs, stmt)
-            ImplicitResolverPass._collect_from_expr(expr.right, result, func_names, first_locs, stmt)
-        elif isinstance(expr, HirUnaryOp):
-            ImplicitResolverPass._collect_from_expr(expr.operand, result, func_names, first_locs, stmt)
-        elif isinstance(expr, HirFunctionCall):
-            if not expr.is_intrinsic and expr.name:
-                result.add(expr.name.lower())
                 func_names.add(expr.name.lower())
-                ImplicitResolverPass._record_loc(first_locs, expr.name, stmt)
-            for arg in expr.args:
-                ImplicitResolverPass._collect_from_expr(getattr(arg, 'expr', None), result, func_names, first_locs, stmt)
-        elif isinstance(expr, HirMemberAccess):
-            ImplicitResolverPass._collect_from_expr(expr.target, result, func_names, first_locs, stmt)
-        elif isinstance(expr, HirImpliedDo):
-            for item in expr.body:
-                ImplicitResolverPass._collect_from_expr(item, result, func_names, first_locs, stmt)
+        # EVERY sub-expression, through the class-keyed authority.  The
+        # per-class isinstance chain that used to live here read only
+        # ``ArrayRef.indices``, ``BinaryOp.left/right``, ``UnaryOp.operand``,
+        # ``FunctionCall.args``, ``MemberAccess.target`` and
+        # ``ImpliedDo.body`` — so a name whose only reference was a DO WHILE
+        # condition, a computed-GOTO selector, a substring bound, a FORALL
+        # index bound, an ALLOCATE shape or a CASE selector got no symbol and
+        # the whole unit emitted NO .cpp at all (round-24 audit; each shape
+        # reproduced).
+        for _child in hir_expr_positions(expr):
+            ImplicitResolverPass._collect_from_expr(
+                _child, result, func_names, first_locs, stmt)
 
     @staticmethod
     def _fort_str_to_cpp(fort_type: Any,

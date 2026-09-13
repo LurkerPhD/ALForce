@@ -38,7 +38,7 @@ from src.hir.call_counts import _scan as count_scan  # noqa: E402
 from src.hir.nodes import (  # noqa: E402
     HirAllocate, HirAllocation, HirArrayConstructor, HirArrayRef, HirAssignment,
     HirCase, HirCaseSelector, HirDoLoop, HirForall, HirForallIndex,
-    HirFunctionCall, HirGoto, HirImpliedDo, HirMemberAccess,
+    HirFunctionCall, HirGoto, HirIf, HirImpliedDo, HirMemberAccess,
     HirPointerAssignment, HirSelectCase, HirSubstringRef, HirVariable,
 )
 from src.passes.cross_file import CrossFileIncludePass, _ScanContext  # noqa: E402
@@ -204,3 +204,39 @@ def test_the_expression_letter_of_each_walker_still_works():
     for walker_name, drive in sorted(WALKERS.items()):
         assert MARK in drive(_call()), (
             f"{walker_name} lost a bare HirFunctionCall")
+
+
+# ── the STATEMENT entry point, which the matrix above does not cover ──────
+#
+# The matrix drives each walker's EXPRESSION entry point.  The pipeline
+# reaches construct heads (a DO's bounds, its WHILE condition, an IF's
+# condition) from the STATEMENT dispatcher instead, through a different
+# function — so a walker can pass the whole matrix and still drop them.  That
+# is not hypothetical: this session's first fix passed all 20 positions and
+# still left ``DO WHILE (n < limit)`` failing end to end, because
+# ``_collect_compound_refs`` hand-named ``start``/``end``/``step`` and never
+# read ``while_condition``.  These tests drive the statement path.
+
+def _collect_from_unit(body) -> set:
+    from src.hir.nodes import HirUnit, HirUnitKind
+    result: set = set()
+    ImplicitResolverPass._collect_var_refs_from_body(
+        HirUnit(kind=HirUnitKind.PROGRAM, name="p", body=list(body)).body,
+        result, set(), {})
+    return result
+
+
+def test_do_while_condition_is_reachable_from_the_statement_dispatcher():
+    """``DO WHILE (n < limit)`` with ``limit`` nowhere else."""
+    assert "limit" in _collect_from_unit(
+        [HirDoLoop(while_condition=HirVariable(name="limit"), body=[])]), (
+        "the DO WHILE condition is not collected from the statement "
+        "dispatcher, so the name gets no symbol and the unit emits no .cpp")
+
+
+def test_construct_heads_are_reachable_from_the_statement_dispatcher():
+    """The other construct heads, same path: a DO's bounds, an IF condition."""
+    assert "lo" in _collect_from_unit([HirDoLoop(start=HirVariable(name="lo"),
+                                                body=[])])
+    assert "cond" in _collect_from_unit(
+        [HirIf(condition=HirVariable(name="cond"))])

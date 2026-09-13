@@ -16,7 +16,8 @@ from src.hir.nodes import (HirDataStmt, HirVariable, HirArrayRef,
                             HirGoto, HirSelectCase, HirWhere, HirElsewhere,
                             HirForall, HirPointerAssignment, HirAllocate,
                             HIR_IO_CHAR_EXPR_ATTRS, HIR_EXPR_CHILD_ATTRS,
-                            HIR_EXPR_ITEM_ATTRS, CONSTRUCT_BODY_ATTRS)
+                            HIR_EXPR_ITEM_ATTRS, CONSTRUCT_BODY_ATTRS,
+                            hir_expr_positions)
 
 # Statement attributes that hold nested construct bodies (IF/ELSEIF/ELSE
 # chains, DO/WHERE/FORALL bodies, SELECT CASE cases + default block,
@@ -348,24 +349,15 @@ def collect_func_calls(node: Any, result: Set[str],
     # expression recursion — an incomplete HIR expression walk silently
     # drops calls, leaving the generated header without the declaration the
     # call site needs).
-    # Expression children — see HIR_EXPR_CHILD_ATTRS / HIR_EXPR_ITEM_ATTRS.
-    # The list moved to module level (round-20 audit, group C) so that the two
-    # WALKERS here and the HIR consumer walkers in generic_interface_resolve /
-    # operator_overload_resolve share one spelling of "which field holds a
-    # sub-expression".  Duplicating it is exactly how a call reached only
-    # through one field got dropped: the round-20 fix completed this copy and
-    # left the sibling passes with the old, partial one.
-    for attr in HIR_EXPR_CHILD_ATTRS:
-        _child = getattr(node, attr, None)
-        if isinstance(_child, list):
-            for _el in _child:
-                collect_func_calls(_el, result, include_names,
-                                   call_stmt_result, gs)
-        elif _child is not None:
-            collect_func_calls(_child, result, include_names,
-                               call_stmt_result, gs)
-    for attr in HIR_EXPR_ITEM_ATTRS:
-        _items = getattr(node, attr, None)
-        if _items:
-            for _it in _items:
-                collect_func_calls(_it, result, include_names, call_stmt_result, gs)
+    # Expression children, through the class-keyed authority.  Rounds 20-23
+    # kept completing this copy of a FLAT, name-keyed tuple; round 24 showed
+    # why that never converged — a name in the tuple means "some node has this
+    # field", so a wrapper field (``HirAllocation.shape``,
+    # ``HirCaseSelector.low``) is on the list yet unreachable from the
+    # statement that owns the wrapper, and a range subscript
+    # (``a(i:j)`` -> ``indices=[[lo, hi]]``) is a bare python list the
+    # item loop handed straight back to a walker that cannot read it.
+    for _child in hir_expr_positions(node):
+        collect_func_calls(_child, result, include_names,
+                           call_stmt_result, gs)
+

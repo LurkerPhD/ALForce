@@ -28,8 +28,7 @@ from __future__ import annotations
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from src.hir.nodes import (HirCall, HirFunctionCall, HirStmt, HirUnit,
-                           HIR_EXPR_CHILD_ATTRS, HIR_EXPR_ITEM_ATTRS,
-                           CONSTRUCT_BODY_ATTRS)
+                           hir_expr_positions, CONSTRUCT_BODY_ATTRS)
 from src.symbol_table import ScopedSymbolTable
 
 
@@ -77,17 +76,14 @@ def _scan(n: Any, totals: Dict[str, int], visibles: Dict[str, int],  # Any: HIR 
     # I/O statement contributed no slots while the same call in an assignment
     # did — the declaration and one of the two call sites then disagreed
     # (round-20 audit, group C finding 2).
-    for attr in HIR_EXPR_CHILD_ATTRS:
-        _expr = getattr(n, attr, None)
-        # An I/O list item may be a plain string and ``rec`` is normally an
-        # int: the value's type decides, not the attribute's name.
-        if _expr is not None and not isinstance(_expr, (str, int, float)):
-            _scan(_expr, totals, visibles, hiddens, gs)
-    for attr in HIR_EXPR_ITEM_ATTRS:
-        _lst = getattr(n, attr, None)
-        if isinstance(_lst, list):
-            for s in _lst:
-                _scan(s, totals, visibles, hiddens, gs)
+    # Every sub-expression, through the class-keyed authority.  The
+    # two flat tuples that used to be read here were name-keyed and
+    # class-blind, and the VALUE's type was tested for only one of them —
+    # so a range subscript (``a(i:j)`` lowers to ``indices=[[lo, hi]]``, a
+    # bare python list) had its bounds dropped from the count while the same
+    # call in an assignment was counted (round-24 audit).
+    for _child in hir_expr_positions(n):
+        _scan(_child, totals, visibles, hiddens, gs)
 
 
 def _unit_bodies(hu: HirUnit) -> List[List[HirStmt]]:

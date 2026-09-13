@@ -17,7 +17,7 @@ HIR nodes use type-safe ``@dataclass`` with no dict fallback.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 from enum import Enum, auto
 
 from src.cpp_ir.cpp_types import CppType
@@ -504,6 +504,167 @@ HIR_EXPR_ITEM_ATTRS = (
     'targets', 'pairs', 'array_values', 'selectors',
 )
 
+# ── Class-keyed expression authority ─────────────────────────────────────
+#
+# The two tuples above are FLAT and NAME-KEYED, and that is a real defect,
+# not a style preference (round-24 audit):
+#
+#   * ``'shape'`` in HIR_EXPR_ITEM_ATTRS means "SOME node has a shape", not
+#     "``HirAllocation`` has a shape".  A walker does
+#     ``getattr(stmt, 'shape', None)``, gets ``None`` — because the field is
+#     on the wrapper ``HirAllocation``, not on the statement — and silently
+#     moves on.  "Not on this class" and "not on this node" are
+#     indistinguishable, and the silent one is the wrong answer.
+#   * The wrapper positions that DO work today work by NAME COLLISION and
+#     only for walkers that recurse blindly into any list.  The
+#     isinstance-dispatch walkers (call_abi_classifier, cross_file,
+#     implicit_resolver) drop them, which is why identical constructs behave
+#     differently depending on which pass looks at them.
+#
+# Measured: 43 (walker, position) pairs where a call or a name is silently
+# dropped — see tests/unit/test_hir_expr_positions.py.  The consequences are
+# a unit that emits no .cpp at all (H007), a generated file with no #include
+# (does not compile), and a call site whose ABI slot count disagrees with its
+# own declaration.
+#
+# This map is CLASS -> the fields on THAT class that hold an expression, a
+# list of expressions, or a wrapper carrying them.  "Field not on this class"
+# is now unrepresentable rather than a silent ``None``, and every walker can
+# ask one question: what are this node's expression positions?
+
+# --- reflected from the annotations ---
+#
+# Every HirExpr-bearing field is annotated in exactly one of three shapes
+# (``Optional[HirExpr]``, ``List[HirExpr]``, ``List[Optional[HirExpr]]``),
+# which was verified by reflection over all 56 dataclasses in this module —
+# so the annotation IS a usable oracle for those.
+_EXPR_ANNOTATION_SHAPES = ('HirExpr',)
+
+# --- NOT usable as an oracle: fields that really hold expressions but are
+# annotated ``Any``/``list`` (or not at all).  Reflection cannot see these,
+# so each one is declared here by hand.  This list is the honest record of
+# where a node declaration does not tell the truth; the guard in
+# tests/unit/test_hir_expr_position_authority.py fails if an ``Any``-typed
+# field is neither declared here nor in its non-expression whitelist, so it
+# cannot silently grow.
+_EXPR_FIELDS_ANNOTATED_ANY = {
+    # List[Any]: each item is a HirExpr, or a bare [lo, hi] pair for a range
+    # subscript (``a(1:2)`` -> ``indices=[[lo, hi]]``), or None.
+    'HirArrayRef': ('indices',),
+    'HirMemberAccess': ('indices',),
+    # Any: assigned the converted expression by ast_to_hir (unit and
+    # internal_file are normally plain values — the accessor below tests the
+    # VALUE, not the name, exactly as the flat tuple's comment always said).
+    'HirIoStmt': ('unit', 'internal_file', 'rec'),
+    'HirStructureMember': ('length_expr', 'initial_value'),
+    'HirEquivMember': ('substr_start', 'substr_end'),
+}
+
+# --- fields whose annotation names a WRAPPER class rather than HirExpr ---
+#
+# ``HirAllocate.allocations`` is ``List[HirAllocation]``: the expression is
+# one level further in, so a walker must descend through the wrapper.  These
+# edges are invisible to ``'HirExpr' in annotation`` and are why the wrapper
+# classes need their own entries in the map below.
+_EXPR_WRAPPER_FIELDS = {
+    'HirAllocate': ('allocations',),
+    'HirDataStmt': ('pairs',),
+    'HirCall': ('args',),
+    'HirSelectCase': ('cases',),
+    'HirCase': ('selectors',),
+    'HirForall': ('indices',),
+    'HirSymbol': ('dimensions',),
+    'HirUnit': ('params',),
+}
+
+
+def _build_expr_attrs_by_class() -> Dict[type, Tuple[str, ...]]:
+    """``{class: (expression field names)}`` — the class-keyed authority.
+
+    Reflected from the annotations (the three uniform HirExpr shapes) plus
+    the two explicit tables above for the positions the annotations cannot
+    express.  Built once at import; ``source_loc`` is excluded (it is
+    diagnostic metadata, never an expression).
+    """
+    import dataclasses as _dataclasses
+    import inspect as _inspect
+    import typing as _typing
+
+    out: Dict[type, Tuple[str, ...]] = {}
+    for _name, _obj in list(globals().items()):
+        if not (_inspect.isclass(_obj) and _dataclasses.is_dataclass(_obj)
+                and getattr(_obj, '__module__', '') == __name__):
+            continue
+        try:
+            _hints = _typing.get_type_hints(_obj)
+        except Exception as _exc:  # pragma: no cover
+            # Must not be swallowed: a node whose annotations do not resolve
+            # silently loses every expression position it holds, which is the
+            # exact failure this authority exists to prevent.  (This is how
+            # the first version of this map came out with 6 of 34 classes:
+            # it ran before the later node classes were defined, and the
+            # broad except turned "not defined yet" into "no expressions".)
+            raise AssertionError(
+                f"{_name}: cannot resolve annotations, so its expression "
+                f"positions are unknown: {_exc}") from _exc
+        _fields = {n for n, t in _hints.items()
+                   if any(s in str(t) for s in _EXPR_ANNOTATION_SHAPES)
+                   and n != 'source_loc'}
+        _fields.update(_EXPR_FIELDS_ANNOTATED_ANY.get(_name, ()))
+        _fields.update(_EXPR_WRAPPER_FIELDS.get(_name, ()))
+        # Only keep names that are real fields, so a typo here is loud at
+        # import rather than silently never matching.
+        _real = {f.name for f in _dataclasses.fields(_obj)}
+        _stale = _fields - _real
+        if _stale:  # pragma: no cover - guarded by the authority test
+            raise AssertionError(
+                f"{_name}: expression authority names fields that do not "
+                f"exist: {sorted(_stale)}")
+        if _fields:
+            out[_obj] = tuple(sorted(_fields))
+    return out
+
+
+HIR_EXPR_ATTRS_BY_CLASS: Dict[type, Tuple[str, ...]] = {}
+
+
+def hir_expr_positions(node: Any) -> List[Any]:
+    """Return every expression VALUE held directly by *node*.
+
+    Reads ``HIR_EXPR_ATTRS_BY_CLASS``, so it asks about *this* node's class
+    rather than probing a name that may belong to a different class.
+
+    The VALUE's type decides what is an expression — a plain ``str``/``int``/
+    ``float``/``None`` is not one (``HirIoStmt.rec`` is normally an int record
+    number and ``io_list`` items are often strings), and a nested bare list is
+    a range pair (``a(1:2)`` -> ``[[lo, hi]]``) whose elements are the
+    expressions.  This is the rule the flat tuple's own comment stated; it was
+    implemented in one walker out of six.
+    """
+    out: List[Any] = []
+    for attr in HIR_EXPR_ATTRS_BY_CLASS.get(type(node), ()):
+        _collect_expr_value(getattr(node, attr, None), out)
+    return out
+
+
+def _collect_expr_value(val: Any, out: List[Any]) -> None:
+    """Append the expression values inside *val* to *out* (see above)."""
+    if val is None or isinstance(val, (str, int, float, bool, bytes)):
+        return
+    if isinstance(val, (list, tuple)):
+        for item in val:
+            if isinstance(item, (list, tuple)):
+                for sub in item:  # a range pair: [lo, hi]
+                    if sub is not None and not isinstance(
+                            sub, (str, int, float, bool, bytes)):
+                        out.append(sub)
+            elif item is not None and not isinstance(
+                    item, (str, int, float, bool, bytes)):
+                out.append(item)
+        return
+    out.append(val)
+
+
 # ── Statement-body attributes: the authority for "which HIR attributes hold
 # a nested body" ─────────────────────────────────────────────────────────
 #
@@ -876,3 +1037,11 @@ class HirImpliedDo(HirExpr):
 class HirArrayConstructor(HirExpr):
     """Array constructor: (/ val1, val2, ... /) or [val1, val2, ...]."""
     elements: List[Optional[HirExpr]] = field(default_factory=list)
+
+
+# Built at the END of the module, after every node class exists: the
+# annotations are strings under ``from __future__ import annotations``, so
+# resolving them is only possible once the module body has finished.  An
+# earlier build site silently produced a 6-class map (round-24; the guard in
+# tests/unit/test_hir_expr_position_authority.py pins the class count).
+HIR_EXPR_ATTRS_BY_CLASS = _build_expr_attrs_by_class()

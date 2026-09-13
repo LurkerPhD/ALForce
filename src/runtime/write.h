@@ -4141,7 +4141,6 @@ inline __attribute__((noinline)) write_builder write(int unit) {
 
 inline write_builder write(int unit, const char* fmt) {
     _mark_write_transfer(unit);
-    _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), fmt, unit);
 }

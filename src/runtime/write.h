@@ -532,7 +532,14 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
         // Standard format overflows.  Try the compact form without the
         // leading zero — gfortran drops it only for the "0.xxx" shapes, so a
         // kP >= 1 significand goes straight to asterisks.
-        if (decimals > 0 && before == 1) {
+        //
+        // The test is the SCALE FACTOR, not ``before``: ``before`` is
+        // max(1, k), which is 1 for every k <= 1, so testing it let k=1 (and
+        // the ES/EN paths, which are fed scale 1) take a compact form
+        // gfortran never produces (ES9.4 on 0.0 -> ".0000E+00" against
+        // gfortran's "*********").  A leading zero exists only when the
+        // significand is "0.ddd", i.e. k <= 0.
+        if (decimals > 0 && scale_factor <= 0) {
             std::snprintf(buf, sizeof(buf), "%s.%0*d%c+00",
                           neg_zero ? "-" : "", decimals, 0, exp_char);
             std::string cs(buf);
@@ -615,8 +622,16 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
 
     // Standard format overflows. Try compact format: drop leading zero before decimal.
     // e.g. "0.123" -> ".123", "-0.123" -> "-.123"
+    //
+    // SAME criterion as the zero branch above, and for the same reason:
+    // ``mant_str[dot_pos-1] == '0'`` is also true for "10.000" (k=2), where
+    // that '0' is a SIGNIFICANT digit rather than a droppable leading zero —
+    // so 2PE9.4 on 100.0 compacted to "1.000E+01" where gfortran fills
+    // asterisks.  A leading zero exists only for the "0.ddd" shapes, i.e.
+    // k <= 0.
     auto dot_pos = mant_str.find('.');
-    if (dot_pos != std::string::npos && dot_pos > 0 && mant_str[dot_pos - 1] == '0') {
+    if (scale_factor <= 0 && dot_pos != std::string::npos && dot_pos > 0
+            && mant_str[dot_pos - 1] == '0') {
         // Remove the '0' immediately before the decimal point
         std::string compact_mant = mant_str.substr(0, dot_pos - 1) + mant_str.substr(dot_pos);
         std::string compact_result = compact_mant + exp_result;

@@ -38,13 +38,6 @@ def type_to_string(t: CppType) -> str:
         return fstring_type_name(t.length)
     if isinstance(t, CppArrayType):
         elem = type_to_string(t.element_type)
-        if t.use_inline_storage:
-            # Proven-non-escaping local with a compile-time extent: inline
-            # storage, so the base is compile-time known and no call
-            # allocates.  The name authority owns the spelling, exactly as it
-            # does for the owning form.
-            from src.abi.names import fixed_arr_type_name
-            return fixed_arr_type_name(elem, t.extents[0])
         return arr_type_name(elem, len(t.extents),
                              assumed_size=t.is_assumed_size,
                              omit_rank=(len(t.extents) == 1 and not t.is_assumed_size))

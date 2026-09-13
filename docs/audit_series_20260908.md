@@ -2291,3 +2291,42 @@ e2e `6081 results: 5873 PASS, 0 DIFF, 0 FAIL`。
 **build hash 变化值得记**:NASTRAN 三轮门禁都是 `ca9cd43864fc`(不变),
 MYSTRAN 从 `857669815825` 变成 `1059775182f1` —— 说明 CppIR 这两个 walker
 **确实改变了 MYSTRAN 的生成代码**,所以这次 A/B 是必须做的,不是形式。
+
+#### 补记:CppIR 那两个 walker 的修复**改变了 MYSTRAN 的生成代码**,必须明说
+
+我在提交 `0d3e3369` 时写的是"没有观察到错误答案",那句话本身没错
+(WHERE 体内确实还没有临时 CppVarDecl),但**不完整**:我当时没料到这次改动
+会动到别的容器。事后按 `nastran-dedup-write-set-full-corpus` 的纪律
+**逐字节 diff 两棵生成树**,发现 MYSTRAN 有 **6 个 .cpp 变了**
+(LINK1/LINK0、LINK9/LINK9、UTIL/OUTPUT2_GEOM1_HELPER、OUTPUT2_GEOM2_HELPER、
+OUTPUT2_UTILS、以及快照)。
+
+差异形态(OLD → NEW):
+
+```cpp
+// OLD: 未提升,调用内联在 WRITE 项表里
+f2c::write(F2C_ABI_MODULE(iount1, f06), "(15X,'Other ... = ',I12)"), f2c::isub(total, nele);
+// NEW: 提升为临时变量
+auto _f2c_wtmp_2 = f2c::isub(total, nele);
+f2c::write(F2C_ABI_MODULE(iount1, f06), "(15X,'Other ... = ',I12)"), _f2c_wtmp_2;
+```
+
+**根因(已定位,非猜测)**:这些 WRITE 位于 `LINK0.cpp:453` 的 lambda
+`auto write_elem_summary = [&]() { ... }` 体内。旧 `_walk_write_hoist_children`
+/ `_has_goto_or_label` / `dedup_cpp_var_decls` 的容器链里**没有 `CppLambda`**,
+所以 lambda 体内的 WRITE 从来没被提升过。而 round-20 D-2 给
+`src/cpp_ir/validation._stmt_child_bodies` 补的清单里**有** `CppLambda` ——
+**同一缺陷类的第三个实例**:权威已经知道,transform 侧的 walker 够不着。
+
+**为什么判定是修复而非回归**(证据,不是判断):
+
+1. 门禁 TEST 3(NASTRAN all-C++,131 deck)与 TEST 4(MYSTRAN all-C++,1964 stem)
+   **都做了输出比对并 PASS** —— 这两个语料正是最可能被 codegen 变化打到的;
+2. 全量 e2e `6081 results: 5873 PASS, 0 DIFF, 0 FAIL`;
+3. 提升本身就是 `WriteFuncHoistPass` 的既定职责("hoist func calls from
+   single-item WRITE"),`_should_hoist` 对该 WRITE 返回 True,只是旧 walker
+   够不到它。行为是**把既定规则应用到先前够不着的容器**,不是新规则。
+
+**教训(记下来)**:"没有观察到错误答案"这句话,在**我没有逐字节比对生成树之前**
+是不该写的。这次差一点就成了"静默改变 6 个文件的产物"。判据应是
+**产物 diff + 语料验证**,不是"我没看到问题"。

@@ -2003,3 +2003,33 @@ ruff/mypy 干净。
 **这与 C-3 无关**(直接调用同样如此,已单独验证),但它会**掩盖** C-3。
 夹具因此改为把两个模块也一起转换,让返回类型来自各自声明,
 从而把"属主"问题与那条既有隐式规则**隔离**开。
+
+### C-3 修复自身引入 97 条回归 —— 记在这里,不藏
+
+`f396d50a` 的 e2e 结果:**6066 结果 / 97 个 stem CPP_BUILD_FAIL**(4 个配置各一份)。
+夹具自己是绿的,单测也绿 —— **只有全量 e2e 抓到**。根因是我把别名派生的
+前向声明发得太宽,三个独立错误叠在一起:
+
+1. **给重命名的"变量"也发了函数声明**。`use m, only: n => long` 对
+   **数组**同样成立,而变量有自己的 extern 声明;我又发一条
+   `f2c_r4 F2C_ABI_MODULE(m, long_data_name)(void*);` 就和它撞车
+   (`module_use_rename`:同名符号既是变量又是函数)。修法:只有该文件
+   **真的调用**这个别名时才发(`called_here` 过滤)。
+2. **重复声明本文件自己已定义的过程**。文件自己的
+   `emit_fwd_decl` 已经声明过 `rename_mod` 的 `long_subroutine_name`,
+   我的兜底又发一条 **返回类型不同** 的 ——
+   `error: conflicting declaration of C function`。
+   `seen_fwd_names` 抓不到它:那张表**只记录非模块过程**
+   (`_collect_generated_fwd_decls` 的 `if not func.is_bind_c and not
+   func.module_bound`),所以模块过程从来不在里面。修法:按 **mangled symbol**
+   去重,而不是按裸名。
+3. **在错误的函数里插了检查**。我把符号检查插进了 `_extern_fwd_decls`
+   (那里 `sym` 不在作用域),整个 pipeline 以
+   `NameError: name 'sym' is not defined` 崩掉。已删除。
+
+**教训**:前向声明是"发射"侧的改动,`seen_fwd`(按声明串)与
+`seen_fwd_names`(按裸名,且不含模块过程)是两道**都不完整**的去重,
+我按名字去想当然地复用,于是两个都漏。唯一的稳妥判据是
+**mangled symbol 本身** —— 也就是最终写进 `.cpp` 的那个符号。
+
+这一节的数字是实测的(24 小时内三次全量 e2e:97 → 11 → 待测),后面会补最终结果。

@@ -2395,3 +2395,127 @@ elif hasattr(expr, 'base'):      # 没有 HIR 节点有 base 字段
 代码**,所以无需重测 A/B,沿用已测的 **0.9983x**。`all_pass` → `d37651db`。
 
 e2e `6082 results: 5874 PASS, 0 DIFF, 0 FAIL`。
+
+---
+
+## Round 23 — 独立全量审计(subagent)
+
+独立只读 subagent 全项目审计 `src/`,返回 **2 🔴 + 1 🟡**。三条我都自己复现过才动手。
+
+形状与 round-21/22 同族(walker 只走一个分支),但落在 round-21 修复面**之外**的
+两个 pass 上;而 F-3 是对 **round-22 我自己写的守卫**的批评。
+
+### F-1 🔴 `passes/implicit_resolver.py:510-519` — CASE DEFAULT / ELSEWHERE 里的
+### 名字从来不收集(整个单元不发 `.cpp`)
+
+`_collect_compound_refs` 对 `HirSelectCase` 只遍历 `stmt.cases`(丢 `default_body`),
+对 `(HirWhere, HirForall)` 只走 `stmt.body`(丢 `elsewhere`)。只在其中一个分支里
+被引用的名字因此没有符号,隐式类型 pass 不为它造符号。
+
+**复现**(`run_pipeline.py --single`):
+
+| 输入 | 结果 |
+|---|---|
+| `zq` 只出现在 `CASE DEFAULT` | `error[H007]: references variable 'zq' which resolves to no symbol` + `H008`,**Generated 0 file(s)**,只有 `.h` |
+| 同一语句放进 `CASE (1)` | `Generated 1 file(s), 0 error(s)`,`f2c_r4 zq = {0};` |
+
+即 **H007 是 error 级 → 整个 translation unit 被静默丢弃**,不是类型错。
+
+### F-2 🔴 `passes/cross_file.py:229-232` — 只在 ELSEWHERE 里的跨文件调用丢 include
+
+`_scan_hir_body` 把 WHERE/FORALL 派发到 `self._scan_hir_body(stmt.body, sc)`,
+丢 `elsewhere`。(`_scan_select_stmt` 处理了 `default_body`,所以 SELECT CASE 无此问题。)
+
+**复现**(`--project`,callee 在另一个文件):
+
+| 调用位置 | `m*.cpp` 的 include | 编译 |
+|---|---|---|
+| `ELSEWHERE` | 只有 `runtime/*` + 自己的 `.h` | `error: 'xfun_' was not declared in this scope` |
+| WHERE body(对照) | **有** `xf.h` | 干净 |
+
+审计只"推断"了编译失败(未跑 g++);我跑了,确认是**硬编译错误**。
+
+### F-3 🟡 round-22 的守卫看不见这个形状
+
+`test_hir_body_attr_authority.py` 的两个检查对这两个模块**都**是盲的,实测:
+
+- `_HIR_WALKING_MODULES` 是显式 10 模块清单,两个模块都不在里面;
+- `test_no_walker_hand_writes_a_body_attribute_list` 只对**字面量** tuple/list 且
+  **≥2 个** body 名开火;这两个模块是**每行一个 `if hasattr(...)`**,检测结果 `[]`。
+
+它们恰好是 15 个 import `HirIf` 的模块里**唯二**不 import `CONSTRUCT_BODY_ATTRS` 的,
+且正好携带 F-1/F-2。**检测器与被检测的失效形状同形** —— 这正是 round-22 批评
+`hasattr` 扫描用显式清单的理由,我却在同一文件里重犯。
+
+### 我额外找到的(审计未报,同一缺陷类)
+
+mask / selector 是**挂在构造自身上的表达式位置**,两个 pass 都不是"漏了分支"而是
+"漏了表达式",所以 F-3 的检测器也盖不到。实测 `HirWhere.mask`、`HirSelectCase.expression`:
+
+| 形状 | 修前 |
+|---|---|
+| `WHERE (A > THR)`(THR 别处不用) | H007,**0 个 `.cpp`** |
+| `SELECT CASE (KK)` | H007,**0 个 `.cpp`** |
+| `WHERE (XFUN(N) .GT. 1.0)`(跨文件) | 有调用点,**无 `xf.h`** |
+| `CASE (KK)`(selector 挂在 HirCase 上,低一层) | 按同形状一并补上 |
+
+### 修复
+
+两个 pass 各加一个 `_collect_construct_branches` / `_scan_construct_branches` 辅助:
+读 `CONSTRUCT_BODY_ATTRS`,并**就地拆 wrapper**。拆是必须的 ——
+`HirCase` / `HirElseIf` / `HirElsewhere` **不是**其所隶属构造的子类
+(`HirElsewhere` 的 MRO 是 `[HirElsewhere, HirStmt, object]`),所以不能像普通语句那样
+回灌 statement walk。**我第一版正是回灌,结果一个 branch 都没收集到** ——
+单元测试当场抓住(11 个里 5 个红)。
+
+wrapper 自身的 selector / condition / mask 与其 body 一起处理:否则
+`CASE (KK)`、`ELSE IF (F(N) > 0)` 就是同一个洞下沉一层。
+
+### 新守卫(取代同形检测器)
+
+`tests/unit/test_hir_branch_completeness.py`:对**每个有 >1 个 body 字段的构造**
+(`HirIf` / `HirSelectCase` / `HirWhere`),访问其中任一作为**输入**的模块不得跳过其余的。
+读权威的模块自动合规、直接跳过;被点名的模块的正解是**读权威**,不是加白名单。
+
+判据是数据驱动而非清单:实测全树**恰好报出这 3 处**(`cross_file` 的 `elsewhere`,
+`implicit_resolver` 的 `default_body` + `elsewhere`),**零误报**。
+
+**第一版检测器是错的,值得记**:只数属性读取(`n.attr`),于是把
+`cross_file._scan_if_stmt` 里 `getattr(stmt, 'else_if_blocks', [])` 的**字符串形式**漏掉,
+误报了一处。加上 `getattr`/`hasattr` 字符串实参后误报消失 ——
+第一版差点让我去"修"一段本来正确的代码。
+
+另加一条:构造清单本身过期则测试失败(`real == _MULTI_BODY`)。
+
+### 自查:新夹具自己编不过,代价是整整一轮 e2e
+
+round-23 的夹具 `gap_elsewhere_call_missing_include` 第一次全量 e2e 报
+**4 个 CPP_BUILD_FAIL(每配置一个)** —— 全部是我这个夹具,零个别的(5875 PASS /
+0 DIFF / 0 FAIL)。**生成侧一直是对的**,我在手工检查里已经确认过 `gap_we.cpp`
+能编译;失败纯粹在**测试源**里,所以手工检查看不见它。
+
+两个错都在夹具,与转换器无关:
+
+1. **`!` 注释里的 `UTIL/*.f90`**。该文件用 `-cpp` 编译,而 **cpp 不认 Fortran 注释** ——
+   两字符的斜杠星号打开了一个**永不闭合的 C 块注释**,gfortran 报
+   `Error: unterminated comment`,而文件本身完全正常。
+2. **`A(3) = GAP_WF(N)` 写在 WHERE 里**:`WHERE assignment target has
+   inconsistent shape` —— WHERE 的赋值目标必须是整个数组或数组段,**不能是标量元素**。
+   改成整数组形式(标量结果广播)。
+
+另外 `IMPLICIT NONE` 下调用方还需要 `REAL, EXTERNAL :: GAP_WF`。
+刻意用 EXTERNAL 而**不是** INTERFACE 块:interface 会自带声明体,
+正好把本夹具要测的东西遮掉。
+
+**教训(与 round-22 那条同一族的反面)**:round-22 的教训是"没做产物 diff 就不能说
+没观察到错误答案";这一条是"**没有把夹具当被测对象跑一遍,就不能说夹具是对的**"。
+手工只验证了**被测产物**的一侧,恰好漏掉问题所在的另一侧。现在是**先花 30 秒用门禁
+自己的 flags 编一遍 Fortran 参考并跑出输出**:
+
+```
+gfortran -cpp -std=legacy ... -fsyntax-only <fixture>.f90   # 干净
+gfortran ... -o ref driver.f90 gap_we.f90 gap_wf.f90 && ./ref   # row1 A=(0,0) row2 A=(7.5,7.5)
+# 混合 C++ 可执行:输出逐字节相同;gap_we.cpp 含 gap_wf.h
+```
+
+之后才起 e2e。

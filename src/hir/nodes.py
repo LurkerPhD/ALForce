@@ -203,14 +203,13 @@ class HirAssignment(HirStmt):
 class HirCallArg:
     """A single argument in a CALL or function reference, with ABI class.
 
-    The ``arg_abi`` determines how the argument is passed via the void* ABI:
-      - "scalar"        → &var
-      - "array"         → var.data()
-      - "char_star"     → var.data() + hidden length param
-      - "char_star_null" → nullptr + zero length (non-CHARACTER arg to CHARACTER*(*))
-      - "external_func" → reinterpret_cast<void*>(&func_)
-      - "literal"       → f2c_arg(x)
-      - "subroutine_dummy" → through function pointer
+    The ``arg_abi`` class determines how the argument is passed via the void*
+    ABI.  The vocabulary is owned by ``abi.arg_classes.ARG_ABI_CLASSES``, which
+    cannot be imported here (``hir`` is above ``abi``) — so this docstring
+    deliberately does NOT restate the members.  It used to, and the copy went
+    stale: it named ``subroutine_dummy`` (which no producer emits) and omitted
+    ``omitted`` and ``external_dummy`` (which producers do emit), so anyone
+    checking against the documentation passed for the wrong reason.
     """
     expr: Optional[HirExpr] = None
     arg_abi: str = ""   # ABI classification (set by CallABIClassifierPass)

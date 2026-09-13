@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import List, Optional, Tuple
 
+from src.abi.arg_classes import require_arg_abi
 from src.cpp_ir.expressions import (
     CppExpression, CppDataRef, CppAddrOf, CppF2CArg,
     CppReinterpretCast, CppVariableRef, CppLiteral,
@@ -58,8 +59,10 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   ) -> Tuple[CppExpression, List[CppStatement], int, Optional[CppExpression]]:
     """Wrap a lowered call argument with ABI-appropriate CppIR wrappers.
 
-    *abi*: scalar / array / char_star / char_star_null / literal /
-    external_func / external_dummy / subroutine_dummy.  *is_raw_ptr* marks
+    *abi*: a member of ``abi.arg_classes.ARG_ABI_CLASSES`` — that module owns
+    the vocabulary; do not restate it here, where it would drift (this list
+    used to name ``subroutine_dummy``, which has no producer, and omit
+    ``omitted``, which does).  *is_raw_ptr* marks
     an already-raw T* pointer (pass through); *is_descriptor_view* marks a
     native-Fortran array descriptor (whole-array → ``.base()``);
     *is_bare_c_array* marks a cross-file module explicit-shape array whose
@@ -150,10 +153,15 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         # non-contiguous section — see pack_descriptor_slice).
         arg_expr = pack_descriptor_slice(arg_expr)
         return CppF2CArg(inner=arg_expr, int_width=int_width, real_width=real_width), extra_stmts, tc, None
-    if abi == "subroutine_dummy":
-        return arg_expr, extra_stmts, tc, None
-    # Default: literal-style wrapping.
-    return CppF2CArg(inner=arg_expr, int_width=int_width, real_width=real_width), extra_stmts, tc, None
+    # Nothing above matched: the class is outside the vocabulary.  Raise
+    # rather than falling through to a plausible wrapper — the old trailing
+    # ``return CppF2CArg(...)`` default wrapped an unrecognised actual WITHOUT
+    # the hidden CHARACTER length, so the callee read a parameter slot that
+    # was never filled for it.  ``subroutine_dummy`` used to have an arm here
+    # with no producer anywhere in the tree (audit R27-2); it is gone.
+    require_arg_abi(abi)
+    raise AssertionError(  # pragma: no cover - require_arg_abi raises first
+        f"unreachable: {abi!r} is a known class but has no arm")
 
 
 def _wrap_external_func(ea: object) -> CppExpression:

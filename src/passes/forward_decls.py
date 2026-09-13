@@ -330,11 +330,20 @@ class ForwardDeclPass(Pass):
         file_alias_owners: Dict[str, Dict[str, Set[str]]] = {}
         for hu in h_units:
             sf = hu.source_file or "_unknown_"
+            called_here = file_call_targets.get(sf, set())
             for unit in [hu] + list(getattr(hu, 'contains', []) or []):
                 uname = (getattr(unit, 'name', '') or '').lower()
                 u_renames = rename_map.get((unit.file_id, uname), {})
                 for local, orig in u_renames.items():
                     all_alias_names.add(local)
+                    # ONLY when this file actually CALLS the alias.  A USE
+                    # rename also covers VARIABLES (``use m, only: n => long``
+                    # for an array), which are declared by their own extern —
+                    # emitting a function declaration for them collides with
+                    # it (module_use_rename: ``extern f2c_r4 ...(long_data_
+                    # name);`` plus a bogus function of the same symbol).
+                    if local not in called_here:
+                        continue
                     owner = rename_owner.get((local, orig))
                     if owner:
                         file_alias_owners.setdefault(sf, {}).setdefault(

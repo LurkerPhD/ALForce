@@ -1259,12 +1259,28 @@ class LowerToCppIRPass(Pass):
         included_headers = {inc.strip('"') for inc in includes}
         for decl, decl_fname in ext_decls:
             if decl not in seen_fwd:
-                # ForwardDeclPass emits a compound "<name>\0<module>" key for
-                # a declaration reached through a USE-rename alias: the two
-                # halves are a distinct linker symbol each, and the plain
-                # name would collide with the other module's declaration
-                # (round-20 audit, group C finding 3).
                 if "\0" in decl_fname:
+                    # ForwardDeclPass derives this pair from a USE-rename
+                    # alias; the compound key keeps distinct (name, module)
+                    # pairs apart.  The SYMBOL is what must not be declared
+                    # twice: an alias fallback for a module procedure this
+                    # very file defines would repeat its own declaration with
+                    # a different return type ("conflicting declaration of C
+                    # function").  ``seen_fwd_names`` cannot serve — it holds
+                    # plain procedures only — so compare the mangled symbol.
+                    # The symbol is the whole macro INVOCATION, from
+                    # ``F2C_ABI_`` through the ``)`` that closes it — not a
+                    # whitespace-split token, since the invocation contains a
+                    # space (``F2C_ABI_MODULE(a_m, compute)``).  Splitting on
+                    # that space reduces the key to the bare procedure name,
+                    # a substring of every declaration of a same-named
+                    # procedure, and every alias declaration after the first
+                    # was silently dropped.
+                    _start = decl.find("F2C_ABI_")
+                    _end = decl.index(")(", _start) + 1
+                    _sym = decl[_start:_end]
+                    if any(_sym in other for other in seen_fwd):
+                        continue
                     forward_decls.append(decl)
                     seen_fwd.add(decl)
                     continue

@@ -1748,6 +1748,16 @@ class ModuleUsePass(Pass):
         if rename_owner is not None and stmt.module_name:
             _owner = stmt.module_name.lower()
             for _l, _o in rename_pairs:
+                # An ``ONLY:`` list is parsed into identity pairs
+                # (``only: tset`` -> ('tset', 'tset')), which are not
+                # renames: the name is imported under its own spelling and
+                # every consumer already resolves it the ordinary way.
+                # Recording them here made the alias path claim ordinary
+                # imports and emit a second declaration for a name that
+                # already had one (round-20 C-3 follow-up: 8 remaining
+                # CPP_BUILD_FAIL, all plain ``only:`` lists).
+                if _l.lower() == _o.lower():
+                    continue
                 rename_owner[(_l.lower(), _o.lower())] = _owner
 
         def _is_public(mv_name: str) -> bool:

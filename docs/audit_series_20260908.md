@@ -3505,3 +3505,70 @@ tiny-deck 固定开销 + 大 deck 的 write/alloc 机制）。
 > **教训**：`origin_release_time.txt` 是一个**写死的参考值**，
 > 它让"参照实现变了"这件事在数字上不可见。参照实现自身也是被测对象的一部分 ——
 > 它的构建配置变更必须与主指标一同记录，否则比值会静默失真。
+
+---
+
+## R27-4 — provably-local fixed-size arrays: mechanism verified, guard not solved
+
+**结果：回退（`944320b3` 回退 `93be28b8`）。机制是真的，形状守卫没做出来。**
+
+**红测试** `tests/unit/test_local_array_no_heap.py`（`5f05fadd`）。两条契约：
+与 gfortran 的语义对比，以及用 `--wrap=malloc/calloc` 直接数分配次数。
+实测 **200000 次调用 600004 次分配**（每次 3 个，正是 MYSTRAN `cloop`/`cdcomp` 形状）。
+
+**先验证机制再动手。** 把 `perf_small_local_arr` 的三个局部数组手工换成
+`f2c::fixed_arr<f2c_r8, 2>`，同轮交替 A/B（12 轮）：
+
+| 构建 | 中位 | 对纯 Fortran |
+|---|---|---|
+| 纯 Fortran | 0.98ms | 1.000 |
+| C++ `f2c::arr` | 6.88ms | 7.29 |
+| C++ `f2c::fixed_arr` | 1.55ms | 1.65 |
+
+机制本身 **4.4x**：每次调用的 malloc/free 对占 5.9ms 超额里的约 4.5ms。
+
+**实现**（`DeclResolutionPass._apply_inline_storage_policy`）：满足"Fortran 里确定是栈存储"
+∩"fixed_arr 接口能表达"才标记 —— 非哑元、无存储共享属性
+（COMMON/EQUIVALENCE/TARGET）、非动态/持久存储类（ALLOCATABLE/POINTER/SAVE）、
+rank 1 且唯一编译期正整数字面量界、下界 1、面积小、基类型为基本类型。
+
+**当时认为边界是响亮的**，且实测确认：`fixed_arr` 是**不同的 C++ 类型**，
+用到它没有的接口（`slice`/`set_lbound`/`resize`/rank-2 `operator()`）就**编译失败**，
+不会静默算错。截面赋值夹具确实报
+`error: 'struct f2c::fixed_arr<double, 4>' has no member named 'slice'`。
+这个判断本身没错，**但我据此把"编译失败"当成了可接受风险** —— 错在这里。
+
+**门禁否决。** TEST 1 直接中止：**132 个 CPP_BUILD_FAIL**，且 i4/i8 × gfortran/ifort
+四个配置全中。失败面远不止截面：`gap_slice_array_add`、`array_ops`、
+`array_intrinsics`、`elemental_function`、`reshape`、`forall_construct` ——
+**整数组运算**同样要 `f2c::arr` 的接口。我的单元夹具只覆盖了元素访问、
+标量广播、整数组拷贝、归约、整数组传参、DATA 初始化，**独独漏了截面赋值和整数组运算**，
+于是"响亮失败"没有在任何本地检查里响。
+
+**顺带证伪了红测试自己的 docstring**：它写着"覆盖了那些形状，
+所以转换过宽的修复会在这里失败而不是在门禁里"—— 事实上没有。
+这正是 `validate-the-fixture-itself-not-just-the-product` 记的那类错：
+只验证被测产物一侧。**已修正 docstring 明确写"这两条契约是必要不充分"**，
+并把该测试标为 `xfail(strict=True)`，真实修复必须回来摘掉标记。
+
+**为什么不再往下砸。** 统计两边的面：
+
+| 面 | 规模 |
+|---|---|
+| R27-4 策略（auto / rank1 / 字面量 / 小） | **34** 处 |
+| 已有 `F2C_FIXED_ARR` 覆盖的 static rank-1 | **620** 处 |
+| 仍未覆盖的 static rank-2 | 417 处 |
+
+MYSTRAN 侧这 34 处的实际用法只有 `.data()`（917 次）和 `[]`（456 次），
+所以转换本身在 MYSTRAN 上是安全的 —— **但收益面比已被否决过一轮的
+`F2C_FIXED_ARR` 小一个数量级**。要在 34 处的面上再修一个形状守卫，
+性价比不成立。**要么放弃这个杠杆，要么先解决 `F2C_FIXED_ARR` 在 NASTRAN
+bulk-echo 上的 8 个回归**（那才是 620 处的面）。后者是下一个决策点。
+
+**教训（已存条目 + 新增两条）：**
+- 断言"失败是响亮的"不等于"失败会被我的检查抓到" —— 响亮只保证不静默算错，
+  不保证门禁之前就发现。**边界宽松的代价由门禁支付，那就必须在门禁前
+  用真实语料过一遍，而不是用自造夹具。**
+- 局部数组的 API 面 = 整数组运算 + 截面 + 归约 + 传参 + 广播，
+  `fixed_arr` 只提供了后三者的子集；这个缺口是**面**不是**点**，
+  按名字/按方法逐个补会一直漏。

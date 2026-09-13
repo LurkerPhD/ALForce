@@ -22,10 +22,23 @@ agree with gfortran, and must not call malloc once per loop iteration.  The
 second half is what a fix has to satisfy; a change that only moves the
 allocation somewhere else still fails it.
 
-Scope note: a blanket local→fixed_arr conversion is known to regress e2e
-tests (whole-array implied-DO assignment needs ``f2c::arr``'s owning
-semantics).  This fixture therefore also covers those shapes, so a fix that
-converts too much fails here rather than in the gate.
+Scope note: this fixture does NOT cover every shape a small local array can
+appear in, and a fix that only satisfies it can still fail the gate.  That
+already happened once: commit 93be28b8 converted provably-local fixed-size
+arrays to inline storage and passed both contracts here, then the gate
+rejected it with 132 CPP_BUILD_FAIL — ``fixed_arr`` has no ``slice`` /
+``resize`` / ``set_lbound`` / rank-2 ``operator()``, so any local used in a
+whole-array operation (section assignment, whole-array arithmetic,
+elemental application, reshape) stops compiling.  The shape that broke it
+is a section assignment: ``M(2:3) = L(1:2)`` emitted as
+``m.slice(f2c::range{2, 3}) = l.slice({1, 2})``.
+
+So the contracts below are necessary but NOT sufficient.  A future attempt
+must either narrow the conversion to a structurally detectable subset (the
+body must reference the name only through scalar subscripts and whole-array
+argument passing) or extend ``fixed_arr`` to the full local surface, and
+must be validated against the full e2e corpus — not only against this file.
+The revert is 944320b3.
 """
 
 from __future__ import annotations
@@ -141,6 +154,11 @@ def test_small_local_arrays_agree_with_gfortran(tmp_path):
         f"  generated : {b.stdout!r}")
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="R27-4 unfixed: the conversion is reverted (944320b3) — the "
+           "mechanism is verified but the shape guard is not. See the module "
+           "docstring; strict=True so a real fix must unmark this.")
 def test_hot_local_array_does_not_allocate_per_iteration(tmp_path):
     """The cost contract: a call must not malloc the local, measured directly.
 

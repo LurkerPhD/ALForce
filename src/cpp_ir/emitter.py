@@ -755,6 +755,8 @@ def _emit_inquire(stmt: CppInquireStmt, lines: List[str], indent: int) -> None:
         ("position", getattr(stmt, 'position_var', "")),
         ("delim", getattr(stmt, 'delim_var', "")),
         ("pad", getattr(stmt, 'pad_var', "")),
+        ("unformatted", getattr(stmt, 'unformatted_var', "")),
+        ("stream", getattr(stmt, 'stream_var', "")),
     ]:
         if var:
             chain += f".{spec_key}({var}.data(), {var}.capacity())"

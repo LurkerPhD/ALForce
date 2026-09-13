@@ -984,6 +984,8 @@ def _lower_inquire(stmt: HirIoStmt, unit: str,
         position_var=_var_name(getattr(stmt, 'position_var', None)),
         delim_var=_var_name(getattr(stmt, 'delim_var', None)),
         pad_var=_var_name(getattr(stmt, 'pad_var', None)),
+        unformatted_var=_var_name(getattr(stmt, 'unformatted_var', None)),
+        stream_var=_var_name(getattr(stmt, 'stream_var', None)),
         err_label=getattr(stmt, 'err_label', 0) or None,
         iostat_var=_lower_iostat_spec(getattr(stmt, 'iostat_var', '') or '', ctx),
     )]

@@ -2053,6 +2053,8 @@ def _io_inquire_specs(node: dict) -> dict:
         # (Round-26 audit R26-5: this comment used to name a file that was
         # never created — the guard is real, only the path was wrong.)
         "action_var": node.get("action_var"),
+        "unformatted_var": node.get("unformatted_var"),
+        "stream_var": node.get("stream_var"),
         "position_var": node.get("position_var"),
         "delim_var": node.get("delim_var"),
         "pad_var": node.get("pad_var"),

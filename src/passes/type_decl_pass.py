@@ -320,13 +320,10 @@ class TypeDeclPass(Pass):
             return None
         if isinstance(value, int):
             return value
-        try:
-            from src.hir.const_expr import eval_kind_constant
-            got = eval_kind_constant(value, gs)
-            return got if isinstance(got, int) and not isinstance(got, bool) \
-                else None
-        except Exception:
-            return None
+        from src.hir.const_expr import eval_kind_constant
+        got = eval_kind_constant(value, gs)
+        return got if isinstance(got, int) and not isinstance(got, bool) \
+            else None
 
     @staticmethod
     def _bound_resolver(ctx: Optional[PassContext],

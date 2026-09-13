@@ -782,6 +782,8 @@ class HirIoStmt(HirStmt):
     position_var: Any = None
     delim_var: Any = None
     pad_var: Any = None
+    unformatted_var: Any = None
+    stream_var: Any = None
     # ── OPEN specifiers ──
     newunit: str = ""
     # ── ADVANCE (non-advancing I/O) ──

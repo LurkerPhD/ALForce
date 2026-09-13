@@ -2559,6 +2559,12 @@ struct inquire_unit_builder {
     int   delim_len     = 0;
     char* pad_          = nullptr;
     int   pad_len       = 0;
+    // Round-26 audit, R26-7: UNFORMATTED= and STREAM= are CHARACTER queries
+    // like FORMATTED=; only FORMATTED had a sink.
+    char* unformatted_  = nullptr;
+    int   unformatted_len = 0;
+    char* stream_       = nullptr;
+    int   stream_len    = 0;
     f2c::detail::int_sink recl_;
     f2c::detail::int_sink nextrec_;
     f2c::detail::int_sink pos_;
@@ -2610,6 +2616,9 @@ struct inquire_unit_builder {
     inquire_unit_builder& position(char* buf, int len)  { position_ = buf; position_len = len; return *this; }
     inquire_unit_builder& delim(char* buf, int len)     { delim_ = buf; delim_len = len; return *this; }
     inquire_unit_builder& pad(char* buf, int len)       { pad_ = buf; pad_len = len; return *this; }
+    // Round-26 audit, R26-7.
+    inquire_unit_builder& unformatted(char* buf, int len) { unformatted_ = buf; unformatted_len = len; return *this; }
+    inquire_unit_builder& stream(char* buf, int len)      { stream_ = buf; stream_len = len; return *this; }
     template<typename T>
     inquire_unit_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
 
@@ -2709,8 +2718,24 @@ struct inquire_unit_builder {
         }
         if (formatted_ && formatted_len > 0) {
             auto& info3 = units().get_info(unit);
-            std::string val = (info3.form == "UNFORMATTED") ? "NO" : "YES";
+            std::string val = info3.is_open
+                ? ((info3.form == "UNFORMATTED") ? "NO" : "YES")
+                : "UNKNOWN";
             _inq_copy(formatted_, formatted_len, val);
+        }
+        // Round-26 audit, R26-7.  UNFORMATTED= and STREAM= are the same
+        // question a third time; both come from the connection.  STREAM is
+        // NO for every unit this runtime opens (it never opens ACCESS=STREAM),
+        // and UNKNOWN when the unit is not connected — matching gfortran.
+        if (unformatted_ && unformatted_len > 0) {
+            auto& info6 = units().get_info(unit);
+            std::string uf = !info6.is_open ? "UNKNOWN"
+                : ((info6.form == "UNFORMATTED") ? "YES" : "NO");
+            _inq_copy(unformatted_, unformatted_len, uf);
+        }
+        if (stream_ && stream_len > 0) {
+            auto& info7 = units().get_info(unit);
+            _inq_copy(stream_, stream_len, info7.is_open ? "NO" : "UNKNOWN");
         }
         if (form_ && form_len > 0) {
             // FORM= of the connection, from UnitInfo.form — the same

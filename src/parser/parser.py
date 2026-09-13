@@ -5638,6 +5638,10 @@ class FortranParser(_ExprMixin):
             # lists had drifted, which is how they went missing end to end.
             "ACTION": "action_var", "POSITION": "position_var",
             "DELIM": "delim_var", "PAD": "pad_var",
+            # Round-26 audit, R26-7: the remaining two CHARACTER queries.
+            # FORMATTED was wired and UNFORMATTED/STREAM were not, so asking
+            # for either produced no assignment at all.
+            "UNFORMATTED": "unformatted_var", "STREAM": "stream_var",
         }
         attr = spec_map.get(spec, spec.lower())
         # FILE can be a literal string or a variable — distinguish by kind.
@@ -5656,7 +5660,8 @@ class FortranParser(_ExprMixin):
         elif attr in ("name_var", "exist_var", "opened_var", "named_var",
                       "sequential_var", "direct_var", "number_var",
                       "access_var", "blank_var", "recl_var", "nextrec_var",
-                      "formatted_var", "form_var"):
+                      "formatted_var", "form_var",
+                      "unformatted_var", "stream_var"):
             if isinstance(val, str) and not val.startswith("'"):
                 setattr(io, attr, {"__type__": "Identifier", "name": val})
             else:

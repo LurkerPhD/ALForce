@@ -532,6 +532,8 @@ class CppInquireStmt(CppStatement):
     position_var: str = ""
     delim_var: str = ""
     pad_var: str = ""
+    unformatted_var: str = ""
+    stream_var: str = ""
     err_label: Optional[int] = None
     iostat_var: Union[str, 'CppExpression'] = ""
 

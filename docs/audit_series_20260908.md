@@ -2789,3 +2789,56 @@ round-24 自己的死代码守卫(变异测试才发现)、以及这次的 `= 0`
 **守卫非空转验证**(每条都做了变异测试):F2 的表→helper 名改错、F3 的
 `case 'S'` 退回 default、F4/F6 的 `delim_var` 从 HIR 映射删掉、F5 的 reorder
 禁用 —— 全部开火。
+
+### Round 25 — VERIFICATION(作者自跑,数据全部是本次实测)
+
+**① e2e + 门禁** —— `a656af4e`:
+- `scripts_v2/test.py run` → **5891 PASS / 0 DIFF / 0 FAIL**,208 SKIP
+  (上一轮 #2 的 4 条 `CPP_BUILD_FAIL` 全在 `gap_char_array_decl_max_dim(_variant)`
+  的 i8 配置,即 F2 引入的 `max_int(f2c_i8,int)` 歧义,已由 `a656af4e` 的混合宽度
+  重载修掉)
+- `./regression_test.sh` → **ALL TESTS PASSED (4/4)**
+
+**② 生成树逐字节 diff**(vs `all_pass` 归档 `20260913-181421_08ccafbd`)。
+
+**第一遍我测出 0 差异并且差点信了 —— 那是陈树伪影。** 归档名里 rev 是
+`08ccafbd`,但那份归档的 `src_tree_sha256` 与 `all_pass`(`85b2661c`) 完全一致
+(`git diff 85b2661c 08ccafbd -- src` 为空),而磁盘上的 `cpp_candidates` 是
+**18:11** 生成的(= 归档那一代,round-25 修复之前);HEAD 提交在 19:04。
+**e2e 只跑 `tests/` 夹具,从不重建语料生成树** —— 所以我比的是两份同代产物。
+证伪方法:用已知会变的 hunk 检查,`grep max_double build_mystran/cpp_candidates/
+UTIL/WRITE_EDAT.cpp` 仍在 ⇒ 树陈旧,结论作废。门禁(TEST 3/4 的 allcpp 重跑)
+重建了两棵树,再 diff:
+
+| 语料 | 差异 | 归因 |
+|---|---|---|
+| MYSTRAN 12 `.cpp` | `max_double`→`max_int`(13 处) | **F2** |
+| ↳ `MYSTRAN_LAPACK_EXT.cpp` | 另去 2 个阴影局部(`sol_name`/`fatal_err`) | **F1**(源 `:72` `USE SCONTR, ONLY : ..., SOL_NAME`,第 466 行有 `fatal_err = ...`) |
+| NASTRAN 2 `.cpp` | `max_double`→`max_int`(`mds/nastplot`、`mds/text77`) | **F2** |
+| MYSTRAN `generate.json` 诊断 81→**39** | 42 条 `W001 Implicitly typed variable` **消失,0 条新增** | **F1**(误报消除;受影响的 `.cpp` **逐字节相同**,`elgp` 正确解析为 `F2C_ABI_MODULE(model_stuf, elgp)`) |
+| `parse.json` | 每个 Call 节点多出 `"keyword_args": []` | **F5**(纯序列化) |
+| `survey.json` | 无差异 | — |
+
+**F3/F4 正确地不产生 diff**:F3 改的是 `src/runtime/write.h`(运行时头,不在
+`cpp_candidates` 里);F4 的四个 INQUIRE 描述符在语料里**0 个调用点**(实测
+`grep -rniE "inquire\s*\([^)]*(action|position|delim|pad)\s*="` → 0)。
+**每一条差异都归到了具体提交,0 条无法解释。**
+
+**③ 性能 A/B**(同源交替,各 3 轮,对 `all_pass` 归档二进制;档 src ≡ all_pass
+src 已验证。验收线 `current/all_pass ≤ 1.02`,见
+`global-64byte-alignment-is-fixed-policy`):
+
+| 轮 | MYSTRAN ANCH | MYSTRAN CUR | NASTRAN ANCH | NASTRAN CUR |
+|---|---|---|---|---|
+| 1 | 50.042 | 49.422 | 3.491 | 3.521 |
+| 2 | 49.975 | 49.182 | 3.465 | 3.529 |
+| 3 | 49.808 | 49.146 | 3.476 | 3.533 |
+
+MYSTRAN 区间 **[49.808, 50.042] vs [49.146, 49.422] 不重叠,比值 0.9861x**
+(CUR 三轮都快);NASTRAN 比值 1.0145x。两者均 **≤ 1.02 ⇒ 通过**。
+`all_pass` 前移 `85b2661c → a656af4e`。
+
+**遗留(非本轮回归)**:NASTRAN 1.0145x 落在 64B 对齐的固有 1.02 带内 —— 本轮
+NASTRAN 只有 2 个 text/plot 工具 `.cpp` 变(`nastplot.cpp`/`text77.cpp`),而
+`write.h`/`intrinsics.h`/`io.h` 三个运行时头变了会重排**所有** TU 的代码布局。
+这正是"对齐是布局彩票"的又一次体现,按已定策略实测接受,不做特殊文件处理。

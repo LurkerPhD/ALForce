@@ -95,6 +95,19 @@ CASES = [
     ("9.99995D0", "(-1PE15.5)"),
     ("1234.5D0", "(-1PE12.4)"),
     ("1234.5D0", "(1PE12.4)"),
+    # Zero under kP: the decimal point moves on zero too — max(1, k) zeros
+    # before it and d+1-max(1, k) after, exponent +00 throughout.
+    ("0.0D0", "(2PE12.4)"),
+    ("0.0D0", "(3PE15.6)"),
+    ("0.0D0", "(-1PE12.4)"),
+    ("-0.0D0", "(2PE12.4)"),
+    # Field-width overflow: the compact form drops the leading zero only for
+    # the "0.xxx" shapes; a kP >= 1 significand goes to asterisks.
+    ("0.0D0", "(E9.4)"),
+    ("0.0D0", "(E8.4)"),
+    ("0.0D0", "(2PE9.4)"),
+    ("12.345D0", "(E9.4)"),
+    ("12.345D0", "(E10.4)"),
 ]
 
 PROG = """\

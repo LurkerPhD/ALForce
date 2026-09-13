@@ -2047,8 +2047,11 @@ def _io_inquire_specs(node: dict) -> dict:
         # CHARACTER-valued queries.  Note this list and the parser's
         # ``_assign_inquire_spec`` map are the SAME set maintained twice; they
         # had drifted, so a specifier could be parsed and then dropped here.
-        # ``tests/unit/test_inquire_spec_lists_agree.py`` now pins them
-        # together so the next drift fails a test instead of a corpus run.
+        # ``tests/unit/test_inquire_char_specifiers.py`` pins them: it runs a
+        # program using every value specifier and asserts each one reaches the
+        # emitted call, so the next drift fails a test instead of a corpus run.
+        # (Round-26 audit R26-5: this comment used to name a file that was
+        # never created — the guard is real, only the path was wrong.)
         "action_var": node.get("action_var"),
         "position_var": node.get("position_var"),
         "delim_var": node.get("delim_var"),

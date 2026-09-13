@@ -106,7 +106,6 @@ class Subroutine(ASTNode):
     is_elemental: bool = False
     is_pure: bool = False
     is_bind_c: bool = False           # BIND(C): C calling convention
-    save_vars: list = field(default_factory=list)
     body_pos: int = -1  # Index in parent body (for ENTRY points)
 
     def __post_init__(self) -> None:
@@ -538,7 +537,6 @@ class DataStmt(ASTNode):
     """DATA statement for static initialization."""
     targets: list = field(default_factory=list)  # variable/array names
     values: list = field(default_factory=list)    # initialization values
-    implied_do: Any = None  # (var, start, end, step) or None
     groups: list = field(default_factory=list)  # (n_targets, n_values) per /.../ group
     target_groups: list = field(default_factory=list)  # targets per group (backward compat)
     value_groups: list = field(default_factory=list)   # values per group
@@ -651,7 +649,6 @@ class BinaryOp(ASTNode):
     op: str = ""    # + - * / ** .EQ. .NE. .LT. .LE. .GT. .GE. .AND. .OR. .EQV. .NEQV. //
     left: Any = None
     right: Any = None
-    resolved_type: str = ""  # populated by semantic analysis
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.BINARY_OP
@@ -661,7 +658,6 @@ class BinaryOp(ASTNode):
 class UnaryOp(ASTNode):
     op: str = ""    # - .NOT.
     operand: Any = None
-    resolved_type: str = ""  # populated by semantic analysis
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.UNARY_OP
@@ -681,7 +677,6 @@ class Literal(ASTNode):
 @dataclass
 class Identifier(ASTNode):
     name: str = ""
-    resolved_type: str = ""  # populated by semantic analysis
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.IDENTIFIER
@@ -691,7 +686,6 @@ class Identifier(ASTNode):
 class ArrayRef(ASTNode):
     name: str = ""
     indices: list = field(default_factory=list)  # list of index expressions
-    resolved_type: str = ""  # populated by semantic analysis
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.ARRAY_REF
@@ -723,7 +717,6 @@ class FunctionCall(ASTNode):
     name: str = ""
     args: list = field(default_factory=list)
     is_intrinsic: bool = False
-    resolved_type: str = ""  # populated by semantic analysis
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.FUNCTION_CALL

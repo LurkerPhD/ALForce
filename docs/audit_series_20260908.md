@@ -3672,3 +3672,30 @@ WRITE(S,'(L1)') .FALSE.   gfortran "F"    generated "\x00"（并截断整个记�
 `eff_scale = 1` 当成 ES 处理，工程记数格式化器**根本不存在**）、
 字段溢出填星号 ~190 格、`ES` 前导 0、`A` 按宽截断。
 改 `src/runtime/write.h` 必须跟真实语料 CPU A/B + 门禁。
+
+### 门禁 `11be311f`（含 L 修复）—— ALL 4 PASS，all_pass 前移
+
+| TEST | 结果 |
+|---|---|
+| TEST 1 e2e | 1497 项 **0 DIFF / 0 FAIL**（5909 PASS / 208 SKIP），比上一轮多 40 项 PASS |
+| TEST 2 效率复现 | 13 项 0 FAIL（status-only） |
+| TEST 3 NASTRAN | 131/131 benchmark PASS，3.377s cpu |
+| TEST 4 MYSTRAN | benchmark PASS，48.975s cpu |
+
+**验收判定用逐字节证据，不用单次采样。** 按指标 `mystran_curr` 48.806 → 48.975
+（+0.35%）看着像变差，但两个归档的 MYSTRAN 二进制：
+
+```
+sha256  ad1a276cdc4772b901e085536138651f9ea491de2941a685e570a58406cd25ba  两个归档相同
+cmp     逐字节相同
+```
+
+而 `src` 的 runtime digest **确实变了**（`24654b60…` → `5d3fb91f…`，即 L 修复在
+runtime 里），说明生成树/运行时确实换过、二进制却一个字节都没变 ——
+因为 MYSTRAN 没有任何一处把 LOGICAL 走内部 WRITE 的 `%c` 路径，
+新加的 `if constexpr` 分支在每个 TU 里都被丢弃。
+
+**所以 0.35% 是在「可证同一的代码」上的测量噪声，不是退化。**
+判据是产物同一性（+ 门禁 4/4），不是单次 wall 采样 ——
+[[archives-are-the-measurement-substrate]] 说的正是这件事。
+`all_pass` 前移到 `fb3d1acf`（旧 `9b300173`）。

@@ -328,6 +328,7 @@ W_SEM_UNREACHABLE    = "W003"  # Unreachable code
 W_XFORM_FALLBACK     = "W010"  # Using fallback codegen
 W_CODEGEN_UNSAFE     = "W020"  # Potentially unsafe cast
 W_SEM_MODULE_CYCLE   = "W040"  # USE dependency cycle between modules
+W_SEM_INDEX_CAPPED   = "W044"  # native-module index walk hit its bound
 
 # Cray pointer semantic checks (W030–W034)
 W_CRAY_PTR_ARRAY     = "W030"  # Cray pointer declared as array

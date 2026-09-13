@@ -39,6 +39,18 @@ from src.type_mapping import (
 from src.param_expr import resolve_hir_param_expr
 from src.pipeline_utils import is_fortran_file, is_free_format
 
+# ── Native-module index bounds ──────────────────────────────────────
+# Tier 2 of the search roots a walk at a converted unit's PARENT directory, so
+# its radius is a property of where the deck lives, not of the project: an
+# ordinary layout puts the project's own tree inside it, and a deck in a
+# scratch directory under /tmp puts the whole filesystem there (measured:
+# 244,131 Fortran files, no .cpp ever produced — round-20 audit, C-4).  These
+# bounds are far above any real project's module-search radius (MYSTRAN's is
+# ~2000 files over ~6 levels) while keeping the failure a slow search instead
+# of a hang.  Hitting either reports W044.
+MAX_NATIVE_INDEX_DEPTH = 8
+MAX_NATIVE_INDEX_FILES = 20000
+
 
 class ModuleUsePass(Pass):
     """Analyze module-level variables and USE statement imports."""
@@ -1176,7 +1188,9 @@ class ModuleUsePass(Pass):
 
     def _index_native_sources(self, roots: Iterable[str], converted_paths: Set[str],
                               parsed: Dict[str, list],
-                              module_sources: Dict[str, str]) -> None:
+                              module_sources: Dict[str, str],
+                              max_files: int = MAX_NATIVE_INDEX_FILES,
+                              max_depth: int = MAX_NATIVE_INDEX_DEPTH) -> None:
         """Phase 1 of the native-module index: parse, and record who owns what.
 
         Records into the two accumulators the caller owns, so several search
@@ -1189,16 +1203,45 @@ class ModuleUsePass(Pass):
         search would have found it.  Only the winning files are lowered in
         phase 2, so a duplicate cannot enter the shared context and shadow the
         winner.
+
+        The walk is BOUNDED (``MAX_NATIVE_INDEX_DEPTH`` / ``_FILES``) and
+        reports ``W044`` when a bound stops it.  Tier 2 roots a walk at a
+        converted unit's PARENT, so an ordinary project layout puts a whole
+        source tree — or, for a deck in a scratch directory, the entire
+        filesystem under ``/tmp`` — inside the search radius.  Unbounded, that
+        is a silent hang: measured 244,131 Fortran files read and lexed with no
+        ``.cpp`` ever produced (round-20 audit, group C finding 4).  Reporting
+        is part of the fix, not a courtesy: a silently truncated walk is the
+        same defect with a smaller radius, because the pass would stop finding
+        modules and the resulting "no type info" would be blamed on a missing
+        module.
         """
         from src.lexer.lexer import FortranLexer
         from src.parser.parser import FortranParser
 
+        n_indexed = 0
+        capped_files = False
+        capped_depth = False
+
         for d in sorted(roots):
             if not d or not os.path.isdir(d):
                 continue
+            base_depth = d.rstrip(os.sep).count(os.sep)
             for root, dirs, filenames in os.walk(d):
+                if capped_files:
+                    break
+                if root.rstrip(os.sep).count(os.sep) - base_depth \
+                        >= max_depth:
+                    # Do not descend further, but keep scanning this level:
+                    # the cap should truncate the SEARCH SPACE, not starve the
+                    # level that happens to sit at the boundary.
+                    dirs[:] = []
+                    capped_depth = True
                 dirs.sort()
                 for fn in sorted(filenames):
+                    if n_indexed >= max_files:
+                        capped_files = True
+                        break
                     path = os.path.join(root, fn)
                     if not is_fortran_file(path) or path in converted_paths:
                         continue
@@ -1221,6 +1264,7 @@ class ModuleUsePass(Pass):
                                     f"type info ({e})")
                         continue
                     parsed[path] = units
+                    n_indexed += 1
                     # MODULE units ONLY: a SUBROUTINE/FUNCTION/PROGRAM unit
                     # also has a ``name``, and recording it here would put a
                     # procedure name in the module table — where a file walked
@@ -1233,6 +1277,25 @@ class ModuleUsePass(Pass):
                         if mname and mname not in module_sources:
                             module_sources[mname] = path
 
+        if capped_files or capped_depth:
+            # Say what was NOT searched, and why.  A caller reading "module not
+            # found, no type info" needs to know the search was truncated
+            # rather than complete — otherwise a cap silently becomes a
+            # correctness bug.  The roots are named because the cap is a
+            # property of the SEARCH (tier 2 roots at a parent directory), not
+            # of the project.
+            _limits = []
+            if capped_depth:
+                _limits.append(f"depth {max_depth}")
+            if capped_files:
+                _limits.append(f"{max_files} files")
+            self._dc.warning(
+                "W044",
+                f"native-module index stopped at the {' and '.join(_limits)} "
+                f"limit after {n_indexed} file(s) — modules defined beyond "
+                f"that bound are not indexed and their exports degrade to no "
+                f"type info (searched from: "
+                f"{', '.join(sorted(r for r in roots if r))})")
     @staticmethod
     def _closure_sources(parsed: Dict[str, list], module_sources: Dict[str, str],
                          seeds: Iterable[str]) -> Set[str]:

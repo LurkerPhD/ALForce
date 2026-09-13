@@ -59,31 +59,40 @@ class _Recorder:
         self.warnings.append((code, message))
 
 
-def _run_index(root: Path, warnings: _Recorder) -> dict:
-    """Run the index over *root*; return the parse cache it built."""
+def _run_index(root: Path, warnings: _Recorder, max_files: int = MAX_NATIVE_INDEX_FILES,
+               max_depth: int = MAX_NATIVE_INDEX_DEPTH) -> dict:
+    """Run the index over *root*; return the parse cache it built.
+
+    The caps are injected so a test exercises the bound WITHOUT building a
+    tree at the real scale (the production caps are deliberately far above any
+    real project's search radius).
+    """
     pass_ = ModuleUsePass()
     pass_._dc = warnings  # type: ignore[assignment]
     parsed: dict = {}
-    pass_._index_native_sources([str(root)], set(), parsed, {})
+    pass_._index_native_sources([str(root)], set(), parsed, {},
+                                max_files=max_files, max_depth=max_depth)
     return parsed
 
 
 def test_walk_stops_at_the_file_cap(tmp_path):
     """More files than the cap: the walk stops instead of reading them all."""
-    tree = _make_tree(tmp_path / "tree", files=400, depth=1)
+    tree = _make_tree(tmp_path / "tree", files=50, depth=1)
     warnings = _Recorder()
-    parsed = _run_index(tree, warnings)
-    assert len(parsed) <= MAX_NATIVE_INDEX_FILES, (
-        f"indexed {len(parsed)} files, above the cap "
-        f"{MAX_NATIVE_INDEX_FILES} — the walk is not bounded")
+    parsed = _run_index(tree, warnings, max_files=10)
+    assert len(parsed) <= 10, (
+        f"indexed {len(parsed)} files, above the cap 10 — the walk is not bounded")
+    assert len(parsed) == 10, (
+        f"the walk stopped early at {len(parsed)}; it should index exactly the "
+        f"cap (10) and no more")
 
 
 def test_hitting_the_cap_is_reported(tmp_path):
     """A truncated search MUST be visible: silent truncation is the same bug
     with a smaller radius (the pass would just stop finding modules)."""
-    tree = _make_tree(tmp_path / "tree", files=400, depth=1)
+    tree = _make_tree(tmp_path / "tree", files=50, depth=1)
     warnings = _Recorder()
-    _run_index(tree, warnings)
+    _run_index(tree, warnings, max_files=10)
     codes = [c for c, _ in warnings.warnings]
     assert "W044" in codes, (
         f"the file cap was hit but nothing was reported; warnings={warnings.warnings}")
@@ -93,7 +102,7 @@ def test_walk_stops_at_the_depth_cap(tmp_path):
     """Deeper than the cap: the walk does not descend without limit."""
     tree = _make_tree(tmp_path / "tree", files=1, depth=MAX_NATIVE_INDEX_DEPTH + 6)
     warnings = _Recorder()
-    parsed = _run_index(tree, warnings)
+    parsed = _run_index(tree, warnings, max_depth=3)
     # The deep chain holds exactly one file; if the walk ran to the bottom it
     # would have found it.
     assert len(parsed) <= 1, (
@@ -103,7 +112,7 @@ def test_walk_stops_at_the_depth_cap(tmp_path):
 def test_hitting_the_depth_cap_is_reported(tmp_path):
     tree = _make_tree(tmp_path / "tree", files=1, depth=MAX_NATIVE_INDEX_DEPTH + 6)
     warnings = _Recorder()
-    _run_index(tree, warnings)
+    _run_index(tree, warnings, max_depth=3)
     codes = [c for c, _ in warnings.warnings]
     assert "W044" in codes, (
         f"the depth cap was hit but nothing was reported; warnings={warnings.warnings}")

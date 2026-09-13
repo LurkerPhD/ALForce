@@ -2519,3 +2519,155 @@ gfortran ... -o ref driver.f90 gap_we.f90 gap_wf.f90 && ./ref   # row1 A=(0,0) r
 ```
 
 之后才起 e2e。
+
+---
+
+## Round 24 — 独立全量审计(subagent):表达式位置权威的结构性缺陷
+
+独立只读 subagent 全项目审计 `src/`,返回 **6 🔴 + 1 🟡**。
+**每一条我都自己复现过**(下表证据列全部是我跑出来的),另外**我自己发现 1 条审计漏掉的**
+(C-1:审计称 `cross_file` 干净,实测不是)。
+
+### 复现清单(`run_pipeline.py` + gfortran/g++ 双验证)
+
+| # | 形状 | 我的复现证据 | 后果 |
+|---|---|---|---|
+| F-1 | `DO WHILE (SUM .LT. LIMIT)`,`LIMIT` 别处不用 | H007 → `Generated 0 file(s)` | 整个单元不发 `.cpp` |
+| F-2 | `GOTO (10,20), KV`,`KV` 别处不用 | H007 → 0 file | 同上 |
+| F-3a | `S(NCHR:NEND) = 'XY'` | H007(nchr,nend) → 0 file | 同上 |
+| F-3b | `OBJ%M(MIDX) = 1` | H007 → 0 file | 同上 |
+| F-3c | `A = (/ CEL, 1.0, 2.0 /)` | H007 → 0 file | 同上 |
+| F-3d | `PRINT *, (A(J), J=1,IEN)` | H007 → 0 file | 同上 |
+| F-3e | `ALLOCATE(B(NSH))` | H007 → 0 file | 同上 |
+| F-4 | `FORALL (I = 1:ICHK('AB'))` 跨文件 callee | 无 `ichk.h` → `error: 'ichk_' was not declared` | `.cpp` 编不过 |
+| **C-1** | 同 F-4 但由 `cross_file` 造成 | 赋值对照有 `ichk.h`,FORALL 边界 0 个 | `.cpp` 编不过 |
+| F-5 | implied-do 内调用 → 双路径遍历 `HirImpliedDo.body` | 槽数与声明可能不一致 | `.cpp` 编不过 |
+| F-6 | ENTRY + `SELECT CASE` 的 `CASE DEFAULT` 里 `GOTO 30` | **`Generated 1 file(s), 0 error(s)`** 而 `error: label 'label_30' used but not defined` | **把构建失败报成成功** |
+| F-7 | `DEALLOCATE(B, STAT=IOST)` | 参考输出 `0`,生成码 `b.deallocate();` 无赋值 → 输出陈旧值 | **静默错答** |
+| F-8 | `INQUIRE(UNIT=6, POS=IPOS)` | `inquire(6);`,ipos 恒 0 | 静默丢值(潜在) |
+
+F-7 修好后实测:`Generated 1 file(s), 0 error(s)` → 编译 **0 error**(此前 `label 'label_30'
+used but not defined`);F-6 的 C++ 输出与 Fortran 参考逐字节相同(此前打印陈旧的 5)。
+
+### 根因:表达式位置权威是「扁平 + 按名 + 不识类」
+
+`HIR_EXPR_ITEM_ATTRS` 里的 `'shape'` 表达的是「**某个**节点有 shape」,不是
+「**HirAllocation** 有 shape」。walker 执行 `getattr(stmt, 'shape', None)`,拿到 `None`
+就跳过 —— **静默**。更糟:今天能 work 的 wrapper 位置是**靠字段名与权威名撞名**才 work 的;
+换成 `isinstance` 派发的 walker(`call_abi_classifier` / `cross_file` / `implicit_resolver`)
+就全丢。
+
+三条**修正审计报告**的实测结论:
+
+1. **不是所有 walker 都丢 wrapper 位置**。`call_counts` / `hir_utils.collect_func_calls` /
+   `generic_interface_resolve._walk_expr_calls` 因为**盲目递归 list** 反而摸到了;
+   真正丢的是 `isinstance` 派发的那几个。这解释了为什么缺陷能长期存在而部分路径正常。
+2. **第 6 个未登记洞**:`HirIoStmt.internal_file`(表达式形态)**所有** walker 都丢,
+   且它不在任何权威表里。
+3. **区间下标 `a(1:2)` 下成 `indices=[[lo,hi]]`(裸 Python list,不是 HirExpr)** ——
+   六个 walker 里五个丢其中的调用。权威注释里写的「按值的类型判断」这条规则,
+   六个 walker 里**只有一个**实现了。
+
+**F-6 共因**:`body_has_goto_to`(`src/cpp_ir/analysis.py`)、`_hir_scan_goto_targets`
+(`src/lowering/entry_hir.py`)、`LowerToCppIRPass._scan_goto_targets`
+(`src/passes/lower_to_cppir.py`)**三处各自手写容器清单**,都缺
+`default_body`/`elsewhere`。三个 scanner 对同一件事有三个不同的定义。
+
+**F-7 共因**:`_lower_hir_deallocate` 从不读 `stmt.stat_var`(字段由 parser/ast_to_hir
+正确填好);ALLOCATE 侧用了。注意四个 `deallocate()` 重载**全返回 `void`**,所以
+**不能**照抄 `ierr = x.deallocate()`。
+
+**F-8 共因**:`_io_inquire_specs` 枚举 13 个 specifier 而漏 `pos`/`size`;且
+`HirIoStmt.pos` **与 READ/WRITE 共用**(语义冲突 —— 一个是输出目标,一个是输入整型)。
+
+### 修复
+
+**1. 类键表达式权威(终结 F-1..F-5、C-1)**
+
+`src/hir/nodes.py` 新增,与 `CONSTRUCT_BODY_ATTRS` 并列:
+
+- `HIR_EXPR_ATTRS_BY_CLASS: Dict[type, Tuple[str, ...]]` —— **类→表达式字段名**,
+  由 `get_type_hints` 反射生成。反射给不出的两类用**显式表**补:
+  - `_EXPR_FIELDS_ANNOTATED_ANY`:被标成 `Any`/`List[Any]` 的真实表达式字段
+    (`HirArrayRef.indices`、`HirMemberAccess.indices`、`HirIoStmt.unit/internal_file/rec`、
+    `HirStructureMember.length_expr/initial_value`、`HirEquivMember.substr_start/end`);
+  - `_EXPR_WRAPPER_FIELDS`:wrapper 类的下降边(`HirAllocate.allocations→HirAllocation`、
+    `HirSelectCase.cases→HirCase`、`HirCase.selectors`、`HirForall.indices`、
+    `HirDataStmt.pairs`、`HirCall.args`、`HirFunctionCall.args`、`HirSymbol.dimensions`、
+    `HirUnit.params`)。
+- `hir_expr_positions(node) -> Iterator[Any]` —— 访问器:按**值的类型**决定怎么下
+  (`HirExpr` 递归、`list` 逐个、`[lo,hi]` 对逐个、`str/int/None` 跳过),
+  **正好把「按值的类型判断」这条既有规则实现掉**。
+
+迁移 6 个 walker 读它。**实测:43 个 (walker, position) 漏点 → 0。**
+
+**2. F-6**:`body_has_goto_to` 改读 `cpp_stmt_body_attrs`(同层 import,免费 ——
+`cpp_ir` 不能 import `src.hir`,`pyproject.toml` 的 importlinter 挡着);
+`entry_hir.py:124` 与 `lower_to_cppir.py:2207` 改读 `CONSTRUCT_BODY_ATTRS`。
+**关键细节**:`lowering/` **不能** import `src.passes.hir_utils`(会挂
+「passes 不得 import lowering」的反向边门禁)—— 必须从 **`src.hir.nodes` 直接 import**。
+顺带补上 `_scan_goto_targets` 缺的 `assigned_targets` 参数。
+
+**3. F-7**:`_lower_hir_deallocate` 用 `stmt.stat_var`;因为重载返回 `void`,
+发 `ierr = 0;` 而非 `ierr = x.deallocate();`,多目标按 ALLOCATE 的 `if (ierr == 0)` 规则包。
+**只改一个加数,不需要改 runtime。**
+
+**4. F-8**:给 `HirIoStmt`/`CppInquireStmt` 加**独立的** `pos_var`/`size_var`
+(**不复用**与 READ/WRITE 共用的 `pos`);parser 的 INQUIRE 映射补 `POS`/`SIZE`;
+`_io_inquire_specs` 补两个;`_lower_inquire` 传出;`emitter._emit_inquire` 加
+`.pos(var)`/`.size(var)`;运行时 `inquire_unit_builder`/`inquire_file_builder` 加
+pos/size sink。
+
+### 我自己在这个过程中犯的错(两个,都已修)
+
+**① 权威建得太早,静默只装了一半。** 第一版把 `HIR_EXPR_ATTRS_BY_CLASS` 建在文件中部
+(第 620 行),而 `HirMemberAccess`/`HirImpliedDo`/`HirArrayConstructor` 定义在
+1003–1029 行 —— 于是这个表**静默**只持有 35 个类里的 6 个。而我在 builder 里包了一个
+宽泛的 `except Exception`,把「类还没定义」变成了「这个类没有表达式」。
+**两处都改了**:表在**模块末尾**构建(注解此时才全部解析得到),builder 遇到解析失败
+**抛异常而不是吞掉**。
+
+**② 我自己的修复造出 36 个 CPP_BUILD_FAIL(提交 `010490b3`)。** 重写
+`implicit_resolver` 时用一个笼统的 `getattr(expr, 'name', '')` 收集名字,把**内建函数
+`PRESENT` 也当成变量收集**,生成 `f2c_r4 present_ = {0};`,屏蔽了 `present_()`:
+`error: 'present_' cannot be used as a function`。**二十个单元测试全程绿** ——
+只有门禁抓到了。修法:按节点类型判别 + `INTRINSIC_NAMES` 过滤;
+并补上 `HirFunctionCall.args` 这条 wrapper 边(它缺失使调用实参完全不可见)。
+**教训:单元测试全绿与「没坏」是两件事**;这正是 `green-suite-means-coverage-not-closure`
+记忆的又一次印证。
+
+### 守卫(审计对 round-23 守卫的批评成立,我已实测)
+
+`entry_hir.py` 与 `lower_to_cppir.py` 的扫描器只在 **docstring** 里提到 `HirSelectCase`,
+从不出现在代码里,于是 `test_hir_branch_completeness` 的 `mentioned` 集合为空 →
+**直接跳过该文件**;`cpp_ir/analysis.py` 不在任何模块清单里;
+`test_hir_child_attr_completeness.py:75` 的 `WRAPPER_CLASSES` **定义了但从未被引用**
+(死代码)—— 正是这类缺陷一直长出来的原因。
+
+新守卫 `tests/unit/test_hir_expr_position_authority.py`:**反射**判定,不靠模块文本里
+是否出现类名:
+1. 类键权威自身完整 —— 每个 dataclass 的每个表达式字段要么在权威里、要么在显式
+   「非表达式」白名单里(把 `WRAPPER_CLASSES` 从死代码变成**强制点**);
+2. 访问器的「按值类型下钻」对每一种容器形态都有断言(`HirExpr` / `list` / `[lo,hi]` /
+   裸 `str`/`int`/`None`),防止有人把它改回按名取;
+3. **非空转验证**:故意退回一个手写清单,守卫必须开火(变异测试 M1/M3 已确认开火);
+4. 冷启动复现:该文件曾被**一次性拷贝**进变异测试环境,导致后续编辑测不到 ——
+   已修(`test_hir_expr_position_authority.py` 与 `test_goto_scanner_containers.py`)。
+
+**两个源码扫描守卫写了又删,值得记。** v1 标记任何 `getattr` 到表达式字段的写法
+(17 处命中,**全部误报** —— lowering 模块读字段正是为了下降它);v2 改用
+「自我递归」判据(7 处命中,**仍然误报** —— `args`/`expr` 是 wrapper 容器,
+`body` 在多个权威之间撞名)。两者都**无法在不引入白名单的前提下做到精确**,
+而白名单正是要消灭的反模式。已在测试文件里写明删除理由:由**行为矩阵**承担这个义务。
+
+### 我自己发现的第 6 个洞(审计漏报)
+
+`cross_file._scan_expr_for_calls` 的 `HirWhere`/`HirForall` 分支只看 `mask`/`indices`,
+**不看 index bounds** —— 审计对 `cross_file` 报的是「干净」。修法与其余一致
+(走 `hir_expr_positions(stmt)`)。
+
+### 一条操作纪律的教训:脏树上的 e2e 结果是不可解释的
+
+本轮我起了一个 e2e(16:45),随后在 **16:46–16:49 继续编辑 `src/`** ——
+该 run 测的是**混合树**,结果无意义,已杀掉重跑。纪律与「提交必须在门禁之前」
+同源:**runner 一旦起来,树就是只读的**;要改就先杀 runner。

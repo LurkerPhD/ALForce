@@ -247,7 +247,16 @@ class ImplicitResolverPass(Pass):
             # still see the host's declared names via host association —
             # pass them down so a child never re-mints a host dummy as an
             # implicit local (e.g. a CHARACTER*(*) host param → f2c_real).
+            #
+            # USE imports belong in that set too.  ``module_use_map`` is keyed
+            # by the USING unit (``(file, 'kh')``), so a CONTAINS child
+            # (``(file, 'touch')``) never finds its own entry — the lookup
+            # misses and the name is treated as undeclared.  Without the
+            # imports here a child of a module that does ``USE kg, ONLY : NW``
+            # minted its own ``f2c_i4 nw = {0};``, shadowing kg's constant
+            # (round-25 audit, F1).
             declared, _ = self._collect_declared_names(hu)
+            declared |= (use_imported or {}).get(key, set())
             for child in getattr(hu, 'contains', []):
                 self._resolve_hir_unit(child, result, func_result, flags,
                                        cray_ptr_names, external_result,

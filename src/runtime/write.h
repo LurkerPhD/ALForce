@@ -4479,6 +4479,37 @@ struct sprintf_builder {
                 return *this;
             }
         }
+        // L edit descriptor (%[w]c produced from Lw): the value is a LOGICAL,
+        // so the field spells the LETTER, not the character whose code the
+        // value happens to be.  Without this arm a bool/f2c_l4 fell through
+        // to the arithmetic arm below, whose %c branch prints the value as a
+        // character: "\x01" for true and "\x00" for false — and the NUL also
+        // truncated the rest of the record.  gfortran right-justifies the
+        // letter in the field.  Mirrors the external-WRITE path
+        // (write_builder::write_one_fmt), which already did this correctly.
+        //
+        // Must precede the is_arithmetic_v arm, and must exclude plain
+        // ``char`` (whose %c uses below are deliberate: a CHARACTER*1 is a
+        // one-byte string, not a LOGICAL).
+        if constexpr (std::is_same_v<std::decay_t<T>, bool> ||
+                      std::is_same_v<std::decay_t<T>, f2c_l4> ||
+                      std::is_same_v<std::decay_t<T>, f2c_l8>) {
+            size_t slen = std::strlen(spec);
+            if (slen >= 2 && spec[0] == '%' && spec[slen - 1] == 'c') {
+                int w = 0;
+                for (size_t i = 1; i + 1 < slen; i++) {
+                    if (spec[i] >= '0' && spec[i] <= '9') w = w * 10 + (spec[i] - '0');
+                }
+                if (w < 1) w = 1;
+                const char letter = static_cast<bool>(val) ? 'T' : 'F';
+                for (int i = 0; i < w - 1; i++) {
+                    if (_pos < sizeof(_buf) - 1) _buf[_pos++] = ' ';
+                }
+                if (_pos < sizeof(_buf) - 1) _buf[_pos++] = letter;
+                _buf[_pos] = '\0';
+                return *this;
+            }
+        }
         // Handle char + %s format: use %c to avoid undefined behavior
         if constexpr (std::is_same_v<std::decay_t<T>, char>) {
             // Direct pointer test (no std::string copy): is spec "%s"-shaped?

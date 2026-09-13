@@ -586,12 +586,6 @@ KNOWN_DIVERGENCES: set = {
     ("(G9.6)", "one"),
     ("(G9.6)", "zero"),
     ("(I3)", "i_big"),
-    ("(L1)", "l_false"),
-    ("(L1)", "l_true"),
-    ("(L2)", "l_false"),
-    ("(L2)", "l_true"),
-    ("(L4)", "l_false"),
-    ("(L4)", "l_true"),
 }
 
 

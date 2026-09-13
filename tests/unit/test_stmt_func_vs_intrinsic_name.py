@@ -135,6 +135,49 @@ def test_statement_function_named_like_an_intrinsic_is_not_a_variable(tmp_path):
             f"an implicitly typed variable:\n{cpp}")
 
 
+DEFINED_NEVER_CALLED = """\
+      PROGRAM GAP_WH_AND_UNUSED
+      IMPLICIT INTEGER (A-Z)
+      EXTERNAL ANDF
+      INTEGER ANDF
+      AND(I,J) = ANDF(I,J)
+      B = ANDF(2, 3)
+      PRINT *, 'B=', B
+      END
+
+      INTEGER FUNCTION ANDF(X, Y)
+      INTEGER X, Y
+      ANDF = X * Y
+      END
+"""
+
+
+def test_a_statement_function_that_is_never_called_is_still_a_procedure(tmp_path):
+    """The name is DEFINED, so it is a procedure — whether or not it is called.
+
+    This is the case the call-name collection does NOT cover: ``_collect_from_expr``
+    adds a name to ``func_call_names`` only when it sees a CALL *node*, so a
+    statement function that the unit defines and never calls is absent from
+    that set and ``_type_undeclared_vars`` mints ``f2c_i4 and_ = {0};`` — which
+    then collides with the emitter's own lambda.  Measured, and confirmed
+    PRE-EXISTING (the same output comes from 7f2d0d85, the all_pass baseline),
+    so this is not a round-24 regression: the round-24 work only made it
+    reachable to fix.
+
+    Real corpora do not contain the shape (every statement function in
+    MYSTRAN/NASTRAN is called somewhere, so ``func_call_names`` covers it —
+    verified by scanning both generated trees for a declaration colliding with
+    a statement-function lambda: zero hits).  It is a legal-Fortran defect with
+    no corpus coverage, which is exactly the kind a unit test has to hold.
+    """
+    cpp = _run_pass_on(DEFINED_NEVER_CALLED, tmp_path)
+    assert "auto and_ = [&]" in cpp, f"the lambda was not emitted:\n{cpp}"
+    assert "f2c_i4 and_ = {0};" not in cpp, (
+        "the unit defines AND as a statement function and never calls it, so "
+        "no call node put it in func_call_names — but it is still a procedure, "
+        "and minting a variable for it collides with the lambda:\n" + cpp)
+
+
 INTRINSIC_CALL = """\
       SUBROUTINE SHOW(X, Y)
       INTEGER X, Y

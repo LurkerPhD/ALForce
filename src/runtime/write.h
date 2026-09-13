@@ -958,6 +958,41 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                 if (!c || c == ')' || c == ',') break;
 
                 switch (c) {
+                    case 'B': case 'b': {
+                        // BN / BZ — blank interpretation.  A MODIFIER: it
+                        // consumes no data item and prints nothing.  Falling
+                        // through to default: wrote the letters into the
+                        // record and swallowed the next descriptor, so
+                        // '(BN,I5)' printed 'BN   42' instead of '   42' and
+                        // '(BZ,I5)' printed 'B*' (round-26 audit, R26-8).
+                        const char* q = p + 1;
+                        if (*q && (toupper((unsigned char)*q) == 'N'
+                                   || toupper((unsigned char)*q) == 'Z')) {
+                            p = q + 1;
+                            break;
+                        }
+                        // Not a recognized modifier: leave it to default:.
+                        break;
+                    }
+                    case 'R': case 'r': {
+                        // RN / RU / RD / RZ — rounding mode.  No output, no
+                        // data item; rounding itself is left as the default
+                        // (RN) since the value is already rounded by the
+                        // number formatter.  '(RN,F8.3)' printed its own
+                        // letters (round-26 audit, R26-8).
+                        const char* q = p + 1;
+                        if (*q && toupper((unsigned char)*q) == 'N') {
+                            p = q + 1;   // RN: round to nearest (the default)
+                            break;
+                        }
+                        if (*q && (toupper((unsigned char)*q) == 'U'
+                                   || toupper((unsigned char)*q) == 'D'
+                                   || toupper((unsigned char)*q) == 'Z')) {
+                            p = q + 1;   // RU/RD/RZ: mode is not modelled, but
+                            break;       // the letters must not be printed
+                        }
+                        break;
+                    }
                     case 'S': case 's': {
                         // Sign control — SP / SS / S.  These are MODIFIERS,
                         // not output descriptors: SP makes the processor
@@ -1036,6 +1071,17 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         break;
                     }
                     case 'D': case 'd': {
+                        // DC / DP — decimal-point mode.  A MODIFIER, not the D
+                        // edit descriptor: like SP/SS it applies to the rest of
+                        // the statement.  Without this test 'DC'/'DP' were read
+                        // as the D descriptor with no width (defaulting to
+                        // 23.10), so '(DP,F8.3)' emitted a D-formatted field
+                        // instead of an F one (round-26 audit, R26-8).
+                        if ((p[1] == 'C' || p[1] == 'c' || p[1] == 'P' || p[1] == 'p')
+                                && !(p[2] >= '0' && p[2] <= '9') && p[2] != '.' && p[2] != ' ') {
+                            p += 2;   // modifier consumed; no output, no data item
+                            break;
+                        }
                         int w = 0, d = 0;
                         p++; p = skip_blanks(p);
                         while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }

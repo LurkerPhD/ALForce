@@ -2548,6 +2548,17 @@ struct inquire_unit_builder {
     int   formatted_len = 0;
     char* form_         = nullptr;
     int   form_len      = 0;
+    // Round-25 audit, F4: the four CHARACTER-valued queries.  OPEN already
+    // carried the same four; INQUIRE had no sink for them, so the emitted
+    // call could not have set them even once the IR carried the names.
+    char* action_       = nullptr;
+    int   action_len    = 0;
+    char* position_     = nullptr;
+    int   position_len  = 0;
+    char* delim_        = nullptr;
+    int   delim_len     = 0;
+    char* pad_          = nullptr;
+    int   pad_len       = 0;
     f2c::detail::int_sink recl_;
     f2c::detail::int_sink nextrec_;
     f2c::detail::int_sink pos_;
@@ -2594,6 +2605,11 @@ struct inquire_unit_builder {
     inquire_unit_builder& blank(char* buf, int len)  { blank_ = buf; blank_len = len; return *this; }
     inquire_unit_builder& formatted(char* buf, int len) { formatted_ = buf; formatted_len = len; return *this; }
     inquire_unit_builder& form(char* buf, int len)      { form_ = buf; form_len = len; return *this; }
+    // Round-25 audit, F4.
+    inquire_unit_builder& action(char* buf, int len)    { action_ = buf; action_len = len; return *this; }
+    inquire_unit_builder& position(char* buf, int len)  { position_ = buf; position_len = len; return *this; }
+    inquire_unit_builder& delim(char* buf, int len)     { delim_ = buf; delim_len = len; return *this; }
+    inquire_unit_builder& pad(char* buf, int len)       { pad_ = buf; pad_len = len; return *this; }
     template<typename T>
     inquire_unit_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
 
@@ -2705,6 +2721,32 @@ struct inquire_unit_builder {
             std::string f = units().get_info(unit).form;
             for (auto& c : f) c = toupper((unsigned char)c);
             _inq_copy(form_, form_len, (f == "UNFORMATTED") ? "UNFORMATTED" : "FORMATTED");
+        }
+        // Round-25 audit, F4: ACTION/POSITION/DELIM/PAD.  Every value comes
+        // from UnitInfo — the same record OPEN wrote when it established the
+        // connection — so INQUIRE reports what the unit actually is rather
+        // than a guess.  Upper-cased like the access_/form_ answers above;
+        // gfortran's documented defaults (ASIS position, NONE delim, YES pad)
+        // are what UnitInfo holds for an OPEN that did not specify them.
+        if (action_ && action_len > 0) {
+            std::string a = units().get_info(unit).action;
+            for (auto& c : a) c = toupper((unsigned char)c);
+            _inq_copy(action_, action_len, a.empty() ? "READWRITE" : a);
+        }
+        if (position_ && position_len > 0) {
+            std::string p = units().get_info(unit).position;
+            for (auto& c : p) c = toupper((unsigned char)c);
+            _inq_copy(position_, position_len, p.empty() ? "ASIS" : p);
+        }
+        if (delim_ && delim_len > 0) {
+            std::string d = units().get_info(unit).delim;
+            for (auto& c : d) c = toupper((unsigned char)c);
+            _inq_copy(delim_, delim_len, d.empty() ? "NONE" : d);
+        }
+        if (pad_ && pad_len > 0) {
+            std::string q = units().get_info(unit).pad;
+            for (auto& c : q) c = toupper((unsigned char)c);
+            _inq_copy(pad_, pad_len, q.empty() ? "YES" : q);
         }
         if (iostat_ptr_.is_bound()) {
             iostat_ptr_.assign(_ok ? 0 : 5001);

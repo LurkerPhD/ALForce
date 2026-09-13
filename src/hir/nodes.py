@@ -769,6 +769,14 @@ class HirIoStmt(HirStmt):
     # (round-24 audit, F-8).
     pos_var: Any = None
     size_var: Any = None
+    # Round-25 audit, F4: the four CHARACTER-valued INQUIRE queries.  They
+    # must be separate fields from the OPEN specifiers of the same name
+    # (``action``/``delim``/``pad`` live on HirIoStmt for OPEN as the INPUT
+    # side); these are the INQUIRE OUTPUT targets.
+    action_var: Any = None
+    position_var: Any = None
+    delim_var: Any = None
+    pad_var: Any = None
     # ── OPEN specifiers ──
     newunit: str = ""
     # ── ADVANCE (non-advancing I/O) ──

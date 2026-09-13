@@ -749,6 +749,12 @@ def _emit_inquire(stmt: CppInquireStmt, lines: List[str], indent: int) -> None:
         ("direct", stmt.direct_var), ("access", stmt.access_var),
         ("blank", stmt.blank_var), ("formatted", stmt.formatted_var),
         ("form", stmt.form_var),
+        # Round-25 audit, F4 — the four CHARACTER-valued queries, same
+        # buffer+length ABI as the rest of this list.
+        ("action", getattr(stmt, 'action_var', "")),
+        ("position", getattr(stmt, 'position_var', "")),
+        ("delim", getattr(stmt, 'delim_var', "")),
+        ("pad", getattr(stmt, 'pad_var', "")),
     ]:
         if var:
             chain += f".{spec_key}({var}.data(), {var}.capacity())"

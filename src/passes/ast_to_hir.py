@@ -2028,4 +2028,14 @@ def _io_inquire_specs(node: dict) -> dict:
         # input field.
         "pos_var": node.get("pos_var"),
         "size_var": node.get("size_var"),
+        # Round-25 audit, F4/F6: ACTION/POSITION/DELIM/PAD, the four
+        # CHARACTER-valued queries.  Note this list and the parser's
+        # ``_assign_inquire_spec`` map are the SAME set maintained twice; they
+        # had drifted, so a specifier could be parsed and then dropped here.
+        # ``tests/unit/test_inquire_spec_lists_agree.py`` now pins them
+        # together so the next drift fails a test instead of a corpus run.
+        "action_var": node.get("action_var"),
+        "position_var": node.get("position_var"),
+        "delim_var": node.get("delim_var"),
+        "pad_var": node.get("pad_var"),
     }

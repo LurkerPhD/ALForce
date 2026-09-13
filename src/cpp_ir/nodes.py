@@ -522,6 +522,16 @@ class CppInquireStmt(CppStatement):
     blank_var: str = ""
     formatted_var: str = ""
     form_var: str = ""
+    # Round-25 audit, F4: these four are CHARACTER-valued INQUIRE queries and
+    # were absent from this node entirely, so the lowering (a field-by-field
+    # constructor) and the emitter (two literal sink lists) both dropped them
+    # and `INQUIRE(UNIT=17, ACTION=ACT, ...)` emitted a bare `inquire(17)`.
+    # The runtime inquiry builder gains matching sinks; OPEN already had the
+    # same four, which is why they worked there and not here.
+    action_var: str = ""
+    position_var: str = ""
+    delim_var: str = ""
+    pad_var: str = ""
     err_label: Optional[int] = None
     iostat_var: Union[str, 'CppExpression'] = ""
 

@@ -5603,6 +5603,11 @@ class FortranParser(_ExprMixin):
             # INPUT, so the query target was silently stored in an
             # input field (round-24 audit, F-8).
             "POS": "pos_var", "SIZE": "size_var",
+            # Round-25 audit, F4/F6: the four CHARACTER-valued queries.  They
+            # are listed here AND in ast_to_hir._io_inquire_specs — the two
+            # lists had drifted, which is how they went missing end to end.
+            "ACTION": "action_var", "POSITION": "position_var",
+            "DELIM": "delim_var", "PAD": "pad_var",
         }
         attr = spec_map.get(spec, spec.lower())
         # FILE can be a literal string or a variable — distinguish by kind.

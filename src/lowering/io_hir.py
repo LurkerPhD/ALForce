@@ -979,6 +979,11 @@ def _lower_inquire(stmt: HirIoStmt, unit: str,
         form_var=_var_name(getattr(stmt, 'form_var', None)),
         pos_var=_var_name(getattr(stmt, 'pos_var', None)),
         size_var=_var_name(getattr(stmt, 'size_var', None)),
+        # Round-25 audit, F4 — the four CHARACTER-valued queries.
+        action_var=_var_name(getattr(stmt, 'action_var', None)),
+        position_var=_var_name(getattr(stmt, 'position_var', None)),
+        delim_var=_var_name(getattr(stmt, 'delim_var', None)),
+        pad_var=_var_name(getattr(stmt, 'pad_var', None)),
         err_label=getattr(stmt, 'err_label', 0) or None,
         iostat_var=_lower_iostat_spec(getattr(stmt, 'iostat_var', '') or '', ctx),
     )]

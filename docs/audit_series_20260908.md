@@ -3423,3 +3423,39 @@ NASTRAN `16:56` —— 均晚于提交，是门禁 purge+重建的产物。
 
 **1246 passed / 0 failed**（含本轮新增 `test_implicit_character_kind.py`）。
 R26-14 另用 **36 例扫描**验证（次正规 → 最大有限值，r4/r8 双精度）**逐字节一致**。
+
+---
+
+## Round 27 — 审计发现 1 的否证（INQUIRE resolver 清单）
+
+**审计原判**：`implicit_resolver.py:688` 手写 12 项，漏 11 个 `HirIoStmt` 的
+`*_var` 字段（`access_var`/`direct_var`/`action_var`/`position_var`/`delim_var`/
+`pad_var`/`blank_var`/`form_var`/`formatted_var`/`unformatted_var`/`stream_var`），
+判为 🔴 (b)。
+
+**作者复核结论：不产生错误输出。** 四个合法程序逐一对照 gfortran，**全部逐字节一致**：
+
+| 形状 | 目标变量类型来源 | 结果 |
+|---|---|---|
+| 显式声明 `EXIST=`/`NAME=`/`NUMBER=` | 显式声明 | ✅ 一致 |
+| 隐式 `INTEGER`/`LOGICAL` 的 `EXIST=`/`NUMBER=` | IMPLICIT 规则 | ✅ 一致 |
+| 隐式 `CHARACTER*12` 的 `ACTION=`/`DELIM=`/`PAD=` | IMPLICIT 规则 | ✅ 一致 |
+| 隐式 `CHARACTER*7` 的 **`ACCESS=`/`DIRECT=`**（正是漏掉的两个） | IMPLICIT 规则 | ✅ 一致 |
+
+**机制**：`symbol_collector._collect_implicit_rules`（`symbol_collector.py:274`）
+保留**完整的 IMPLICIT 规则集**，作为任何"已声明但未定类型"名字的兜底；
+`implicit_resolver` 的表达式引用收集**不是**目标变量类型的唯一来源。
+两条路径独立，故该清单漏项被兜底覆盖。
+
+**顺带确认**：`iolength_expr` **确实是陈旧名**（`HirIoStmt` 上无此字段），
+`getattr(stmt,'iolength_expr',None)` 恒取 `None` 被静默跳过 —— 这是 🔴 铁律 16②
+说的"陈旧名"，应清掉；但它无害（死条目）。
+
+**处置**：降级为 🟢（陈旧名 + 清单未从权威派生），**不进 (b)**。
+按新规范 3.1，这条不构成建权威的理由 —— **建权威要凭"会产生错误输出"的证据，
+不是凭"两份清单看起来不一致"**。审计把"清单不完整"当成了缺陷本身，而
+真正的判据是"清单不完整是否产生后果"。这一条已用四个程序否证。
+
+> **方法论价值**：这是本轮唯一一条**审计报 🔴 而复核后不成立**的发现。
+> 复核的价值不亚于发现 —— 否则会为一个不存在的问题建权威 + 守卫，
+> 把工作量花在错误的形状上。

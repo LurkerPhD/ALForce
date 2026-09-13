@@ -2330,3 +2330,68 @@ f2c::write(F2C_ABI_MODULE(iount1, f06), "(15X,'Other ... = ',I12)"), _f2c_wtmp_2
 **教训(记下来)**:"没有观察到错误答案"这句话,在**我没有逐字节比对生成树之前**
 是不该写的。这次差一点就成了"静默改变 6 个文件的产物"。判据应是
 **产物 diff + 语料验证**,不是"我没看到问题"。
+
+---
+
+## Round 22 — 独立全量审计(direct,subagent 基础设施三次失败后改为主审直跑)
+
+第 22 轮的独立 subagent 三次被 API 错误中止(两次 400、一次停滞),
+改为**我自己按 SKILL 的检测清单直跑**。覆盖 SKILL 自述的盲区与本轮指定的角度:
+
+| 检查 | 结果 |
+|---|---|
+| `abi/ → hir/` | CLEAN |
+| `cpp_ir/ → lowering/` | CLEAN |
+| `passes/ → cpp_ir/` | 42 处,全部是 CppType/emitter/transform 的正常使用(设计如此) |
+| `except Exception: pass` 全扫 | 9 处,全部是窄类型(`ValueError/TypeError`、`AttributeError`)且有 `return None` 语义,非"吞掉一切" |
+| "未知 → 静默兜底 4" | `fortran_scalar_size` / `fortran_scalar_cpp_name` 对未知 base **抛 `PipelineError`**,并带注释明说"refusing to silently fall back to 4" — 该路径干净 |
+| HIR 节点字段覆盖 | 唯二不在任何权威表中且非结构性的字段:`base`(不存在,陈旧) |
+
+### R22-1 一个**被死代码藏起来的**下标遍历
+
+`hir_utils._HirVarCollector._visit_expr` 里有一个分支的守卫写的是
+**任何 HIR 节点都没有的字段**:
+
+```python
+elif hasattr(expr, 'base'):      # 没有 HIR 节点有 base 字段
+    self._visit_expr(expr.base)  # 所以这行从不执行
+    for idx in getattr(expr, 'indices', []):
+        self._visit_expr(idx)    # 于是这行也死了
+```
+
+实测(直接调 collector,`include_call_args=False`):
+
+| 形状 | 收集到的变量 | 结论 |
+|---|---|---|
+| `a%b(IDX)` 作赋值目标 | `['a','rhs']` | **IDX 丢失** |
+| `f(IDX2)` 作 substring ref | `['f','rhs']` | **IDX2 丢失** |
+| `arr(IDX3)` | `['arr','idx3','rhs']` | 正常(按名分支处理) |
+
+`collect_hir_var_names` 喂 `CallABIClassifierPass` 的 `local_var_refs`,后者决定
+一个调用形状的名字是"局部变量"还是"作为实参传递的过程"。**端到端目前被掩盖**:
+已声明的变量先经符号表命中,所以真实 deck(`a%b(k) = 7`,k 已声明)仍然分类正确
+—— 因此这条是**潜在**而非现行故障。仍然修,因为它与 round-20/21 是同一缺陷类,
+而且死分支携带**陈旧字段名**,正是新守卫所禁止的。
+
+**判据不是"我判断它无害",而是实测**:`a%b(k)=7` + `a%b(pick(k))` 的 deck
+转换后是 `a.b[(k - 1)] = 7;` / `a.b[(F2C_ABI_MODULE(mm,pick)(f2c_arg(k)) - 1)]`,
+正确。
+
+### 补上守卫
+
+`test_hir_body_attr_authority.py::test_hir_walkers_do_not_guard_on_a_field_no_hir_node_has`
+扫描 HIR walker 模块里的 `hasattr`/`getattr`,字段名必须是真实存在的 HIR 字段。
+
+**第一版是错的,值得记**:它扫描整个 `src/`,于是报出
+`type_mapping.py:733 getattr(elem_ft, 'base', '')` —— 那里的 `base` 是
+**parser 的 FortranType** 字段,是另一套合法词汇。改为**显式模块清单**
+(而非"全树"),并把这次误报写进测试注释。检测器**已单独验证非空转**:
+死 `base` 守卫被杀,真 `indices` 守卫不误报。
+
+### 门禁与性能
+
+`ALL TESTS PASSED (4/4)`。**build hash 与上一轮完全一致**
+(NASTRAN `ca9cd43864fc`,MYSTRAN `1059775182f1`)—— 这次修复**没有改变任何生成
+代码**,所以无需重测 A/B,沿用已测的 **0.9983x**。`all_pass` → `d37651db`。
+
+e2e `6082 results: 5874 PASS, 0 DIFF, 0 FAIL`。

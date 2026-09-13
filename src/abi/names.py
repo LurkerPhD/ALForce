@@ -23,6 +23,16 @@ F2C_LOGICAL_CTOR = "f2c_l{w}"   # TEMPLATE: see F2C_INTEGER_CTOR
 F2C_PTR_INT = "f2c_ptr_int"  # intptr_t (Cray ptr / LOC)
 
 
+def fixed_arr_type_name(elem: str, extent: str) -> str:
+    """C++ name for an inline-storage fixed-size array (``f2c::fixed_arr``).
+
+    *elem* is the element's rendered type and *extent* the single dimension
+    size, both as text because generated code spells them verbatim.  Owned
+    here with the other ABI names so the emitter never concatenates it.
+    """
+    return f"f2c::fixed_arr<{elem}, {extent}>"
+
+
 def int_cast_type_name(width: int) -> str:
     """C++ static_cast target for a kind-parameterized INTEGER intrinsic.
 

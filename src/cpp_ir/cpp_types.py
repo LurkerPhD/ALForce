@@ -214,6 +214,21 @@ class CppArrayType(CppType):
     # the lowering layer decides when a declaration is a storage alias
     # (COMMON members) vs an owner (plain arrays).
     view_base: str = ""
+    # True → declare with inline storage (``f2c::fixed_arr<T, N>``) instead of
+    # the owning heap container.  The lowering layer sets it for a
+    # declaration proven not to escape: a body-local whose single extent is a
+    # compile-time literal and whose lower bound is standard (1).  Such an
+    # array is stack storage in Fortran; an owning container made every call
+    # from a hot loop pay a malloc/free (measured: 3 per call in the MYSTRAN
+    # cloop idiom, and the allocator at 8.6% of cycles against 3.2% for pure
+    # Fortran).
+    #
+    # Deliberately NOT inferred here: whether a local escapes is a lowering
+    # question (does anything take its address, pass it whole to an external
+    # procedure, or assign it a section of unknown shape?).  A CppType is
+    # built by many paths, so this must be set by the path that knows, and it
+    # must be false unless that path said otherwise.
+    use_inline_storage: bool = False
 
 
 # ── String types ────────────────────────────────────────────────────

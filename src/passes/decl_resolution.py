@@ -23,7 +23,89 @@ from src.abi.names import F2C_INTEGER_CTOR
 from src.hir.dim_expr import (
     dim_bound_to_str, array_layout, is_param_array,
 )
+from src.hir.nodes import HirSymbol
 from src.type_mapping import ptr_array_type_name, scalar_ptr_type_name
+
+# ── Inline-storage policy for body-local fixed-size arrays ──────────
+#
+# A Fortran local with a compile-time extent is stack storage, but the
+# conversion emitted an owning ``f2c::arr`` (heap), so a subroutine called
+# from a hot loop paid a malloc/free pair per call.  Measured on
+# ``tests/perf/perf_small_local_arr.f`` (the MYSTRAN ``cloop``/``cdcomp``
+# idiom): three allocations per call in the loop, and the allocator at 8.6%
+# of cycles on the C++ side against 3.2% for pure Fortran — the numeric
+# kernels there are at parity, so the cost is mechanism, not codegen
+# quality.  With the locals inline the fixture runs 6.9ms → 1.5ms against
+# gfortran's 1.0ms.
+#
+# ``f2c::fixed_arr<T, N>`` (src/runtime/array_v2.h) stores its elements
+# inline behind a compile-time base.  The policy below is deliberately the
+# INTERSECTION of "definitely stack storage in Fortran" and "expressible
+# with fixed_arr's surface":
+#
+#   - not a dummy argument — the caller owns a dummy's storage;
+#   - no storage-sharing attribute (COMMON / EQUIVALENCE / TARGET) — those
+#     alias storage this unit does not own;
+#   - no dynamic or persistent storage class (ALLOCATABLE / POINTER / SAVE)
+#     — SAVE already has its own file-scope path, the rest need heap;
+#   - rank 1, exactly one compile-time positive integer extent, standard
+#     lower bound 1 — fixed_arr's ``operator()`` is 1-D and its ``_lb``
+#     stays 1, so no ``set_lbound`` call is ever required;
+#   - small (``_INLINE_STORAGE_MAX_BYTES``) — Fortran puts these on the
+#     stack too, but the generated frame must not grow without bound;
+#   - fundamental element type — a CHARACTER or derived-type element needs
+#     per-element construction/assignment fixed_arr does not do.
+#
+# Everything else keeps the owning container.  This is a one-way decision:
+# a use site that needs an ``f2c::arr`` API fixed_arr lacks (``slice`` /
+# ``set_lbound`` / ``resize`` / the rank-2 ``operator()``) is a COMPILE
+# error, not silent wrongness, so the residual risk of relaxing this policy
+# is a build failure the gate catches — never a wrong answer.
+_INLINE_STORAGE_MAX_BYTES = 4096
+
+
+def _may_use_inline_storage(sym: HirSymbol) -> bool:
+    """Whether *sym*'s array declaration may use ``f2c::fixed_arr`` storage.
+
+    See the policy comment above for the rationale of each clause; every
+    clause is a rejection, so a newly added storage-sharing attribute that
+    is not listed here fails safe (owning container) rather than unsafe.
+    """
+    # Only body-local owned arrays.  ``is_parameter`` is a named constant
+    # (no storage at all) and a dummy's storage belongs to the caller.
+    if sym.is_dummy or sym.is_parameter:
+        return False
+    if sym.is_common or sym.is_equivalence or sym.is_f90_target:
+        return False
+    if sym.is_allocatable or sym.is_f90_pointer or sym.is_cray_pointee:
+        return False
+    if sym.is_save:
+        return False
+    if not sym.is_array or len(sym.dimensions) != 1:
+        return False
+
+    ct = sym.cpp_type
+    if not isinstance(ct, CppArrayType):
+        return False
+    # Views and raw C buffers carry externally-owned or already-lowered
+    # storage; assumed-shape/size have no compile-time extent at all.
+    if ct.is_assumed_size or ct.is_assumed_shape or ct.is_c_array:
+        return False
+    if ct.view_base or len(ct.extents) != 1:
+        return False
+    if any(lb != "1" for lb in (ct.lower_bounds or [])):
+        return False
+    extent = ct.extents[0].strip()
+    # Only a plain integer literal.  A computed extent renders as an
+    # expression ("(10)-(1)+1", "n"), which fixed_arr's int N cannot take.
+    if not extent.isdigit():
+        return False
+    n = int(extent)
+    elem = ct.element_type
+    if not isinstance(elem, CppFundamentalType) or elem.size <= 0:
+        return False
+    return 0 < n and n * elem.size <= _INLINE_STORAGE_MAX_BYTES
+
 
 def _resolve_dim_expr(dim_expr: str, gs: ScopedSymbolTable) -> str:
     """Resolve a symbolic dimension expression through global_symbols cpp_name.
@@ -278,6 +360,26 @@ class DeclResolutionPass(Pass):
                     extents.append("0")
                 sym.cpp_type = CppArrayType(element_type=elem, extents=extents)
 
+    def _apply_inline_storage_policy(self, gs: ScopedSymbolTable) -> None:
+        """Mark provably-local fixed-size arrays for inline storage.
+
+        Runs after every wrap pass, so each symbol's ``CppArrayType`` holds
+        its authoritative extents and lower bounds.  The flag is a property of
+        the type object (a CppType carries no symbol), and the consumers that
+        matter — the declaration lowerer, the emitter, the reference lowerer —
+        all reach the type through this same object, so the marker and the
+        shape cannot drift apart.
+
+        Written IN PLACE on the shared object, and set (never cleared): this
+        pass runs once over a freshly built table, and a symbol that reached
+        here as a body-local fixed-size array cannot become a dummy or gain
+        SAVE later in the same run.
+        """
+        for _unit, _vname, _sym in gs.items_each_scope():
+            _ct = _sym.cpp_type
+            if _may_use_inline_storage(_sym) and isinstance(_ct, CppArrayType):
+                _ct.use_inline_storage = True
+
     def _wrap_f90_pointer_types(self, gs: ScopedSymbolTable) -> None:
         """Rewrite F90 POINTER symbols as scalar_ptr/ptr_array templates."""
         # ── F90 POINTER type wrapping ──
@@ -354,6 +456,7 @@ class DeclResolutionPass(Pass):
         self._wrap_untyped_arrays(gs, ctx)
         self._wrap_cray_pointee_types(gs, ctx)
         self._wrap_f90_pointer_types(gs)
+        self._apply_inline_storage_policy(gs)
         # ModuleUsePass snapshotted module-variable types before this pass
         # resolved the authoritative array layout — refresh the snapshots so
         # lowering (which reads ``module_vars`` to emit module globals) sees

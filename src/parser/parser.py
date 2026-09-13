@@ -1548,16 +1548,26 @@ class FortranParser(_ExprMixin):
                     self.advance()
                 self.skip_to_eol()
                 continue
-            # MODULE PROCEDURE name
+            # MODULE PROCEDURE name[, name]...
             if (self.match(TokenKind.KEYWORD, "MODULE") and
                 self.pos + 1 < len(self.tokens) and
                 self.tokens[self.pos + 1].kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and
                 self.tokens[self.pos + 1].value.upper() == "PROCEDURE"):
                 self.advance()  # MODULE
                 self.advance()  # PROCEDURE
-                if self.peek().kind == TokenKind.IDENTIFIER:
-                    proc_name = self.advance().value
-                    iface.procedures.append(proc_name)
+                # F2018 C.10.3: the list is comma-separated and may name any
+                # number of specifics.  Keeping only the first dropped every
+                # later one from the generic-resolution candidate set, so a
+                # call that matched a later specific emitted an undeclared
+                # name (round-26 audit, O1: `module procedure add_i, add_r`
+                # left `add(1.5,2.5)` as a bare `add(...)`).
+                while self.peek().kind == TokenKind.IDENTIFIER:
+                    iface.procedures.append(self.advance().value)
+                    if self.peek().kind == TokenKind.DELIMITER \
+                            and self.peek().value == ',':
+                        self.advance()  # ,
+                        continue
+                    break
                 self.skip_to_eol()
             # Abstract interface procedure (``INTERFACE FUNCTION F(...) ...
             # END FUNCTION`` / ``INTERFACE SUBROUTINE S(...) ... END

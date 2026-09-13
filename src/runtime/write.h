@@ -442,7 +442,7 @@ inline std::string fortran_list_real_ld(long double val) {
 // width: total field width, decimals: digits after decimal
 // scale_factor: P scale factor (kP: multiply mantissa by 10^k, reduce exponent by k)
 inline std::string fortran_e_format(double val, int width, int decimals, char exp_char, int scale_factor = 0) {
-    char buf[128];
+    char buf[256];
     double absv = std::fabs(val);
 
     // Handle NaN before any scale-factor logic: gfortran ignores the P scale
@@ -470,16 +470,25 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
 #else
         bool neg_zero = false;
 #endif
-        std::snprintf(buf, sizeof(buf), "%s0.%0*d%c+00",
-                      neg_zero ? "-" : "", decimals, 0, exp_char);
-        std::string s(buf);
+        // kP moves the decimal point on zero too: max(1, k) zeros before it
+        // and d + 1 - max(1, k) after, with exponent +00 throughout (2PE12.4
+        // on 0.0 is "00.000E+00", -1PE12.4 is "0.0000E+00").
+        int before = scale_factor > 1 ? scale_factor : 1;
+        int after = decimals + 1 - before;
+        if (after < 0) after = 0;
+        std::string s = std::string(neg_zero ? "-" : "")
+                        + std::string(before, '0') + "."
+                        + std::string(after, '0')
+                        + std::string(1, exp_char) + "+00";
         if (static_cast<int>(s.size()) <= width) {
             int pad = width - static_cast<int>(s.size());
-            if (pad > 0) s = std::string(pad, ' ') + s;
+            if (pad > 0) s.insert(0, pad, ' ');
             return s;
         }
-        // Standard format overflows. Try compact format without leading zero.
-        if (decimals > 0) {
+        // Standard format overflows.  Try the compact form without the
+        // leading zero — gfortran drops it only for the "0.xxx" shapes, so a
+        // kP >= 1 significand goes straight to asterisks.
+        if (decimals > 0 && before == 1) {
             std::snprintf(buf, sizeof(buf), "%s.%0*d%c+00",
                           neg_zero ? "-" : "", decimals, 0, exp_char);
             std::string cs(buf);
@@ -492,88 +501,50 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
         return std::string(width, '*');
     }
 
-    // Compute exponent for Fortran E format (mantissa in [0.1, 1.0))
-    double dec_exp = std::floor(std::log10(absv));
-    double n_mant = val / std::pow(10.0, dec_exp + 1.0);
-    int e_val = static_cast<int>(dec_exp) + 1;
+    // Work from the value's own digits.  The C library's `%.*e` rounds to the
+    // requested number of SIGNIFICANT digits, correctly and in decimal
+    // exponent space: no pow() is involved, so the ends of the exponent range
+    // behave.  (The previous code built the mantissa as val / pow(10, e+1) and
+    // printed THAT with "%.*f" — the division moved the rounding off the
+    // midpoint of the value, and pow() overflowed to inf near 1e308 and
+    // underflowed at the denormals, collapsing the mantissa to 0.5 or 0.0.
+    // Round-26 audit R26-9.)
+    //
+    // The significand is presented in d+1 character positions: max(1, k)
+    // digits before the decimal point and d+1-max(1, k) after it, rounded at
+    // the last of them — the kP decimal-point shift of 13.7.2.3.2.  So the
+    // number of SIGNIFICANT digits is d for k == 0, d+k for k < 0, and d+1 for
+    // k >= 1; the exponent carried is that of the rounded significand minus k.
+    long n_sig = static_cast<long>(decimals)
+                 + (scale_factor < 1 ? scale_factor : 1);
+    if (n_sig < 1) n_sig = 1;
+    if (n_sig > 100) n_sig = 100;
 
-    // Apply P scale factor
-    if (scale_factor != 0) {
-        e_val -= scale_factor;
+    std::snprintf(buf, sizeof(buf), "%.*e", static_cast<int>(n_sig) - 1, val);
+
+    std::string es(buf);
+    size_t epos = es.find('e');
+    int e10 = std::atoi(es.c_str() + epos + 1);
+    std::string digits = es.substr(0, epos);
+    std::string sign;
+    if (!digits.empty() && (digits[0] == '-' || digits[0] == '+')) {
+        if (digits[0] == '-') sign = "-";
+        digits.erase(0, 1);
     }
+    size_t dpos = digits.find('.');
+    if (dpos != std::string::npos) digits.erase(dpos, 1);   // exactly n_sig digits
 
-    // Adjust decimals for positive scale (mantissa has more digits before decimal)
-    int effective_decimals = decimals;
-    if (scale_factor > 0) {
-        effective_decimals = decimals - scale_factor + 1;
-        if (effective_decimals < 0) effective_decimals = 0;
-    }
+    int e_val = e10 + 1 - scale_factor;
 
-    // Build mantissa string
+    // Place the decimal point k places right of the leading digit.
     std::string mant_str;
     if (scale_factor > 0) {
-        // For positive scale: use string manipulation on the normalized mantissa
-        // (in [0.1, 1.0)) to avoid floating-point noise from double multiplication.
-        // Format n_mant with enough total precision for the final output.
-        int total_precision = scale_factor + effective_decimals;
-        if (total_precision < 1) total_precision = 1;
-        std::snprintf(buf, sizeof(buf), "%.*f", total_precision, n_mant);
-        std::string s(buf);  // e.g. "0.476837158203125000000000" or "-0.999999880"
-        // Rounding to total_precision decimals may carry the mantissa up to 1.0
-        // (e.g. -0.99999988 -> "-1.000000"); keep the leading digit so the carry
-        // is not lost, and bump the exponent below (mantissa moves to [1, 10)).
-        bool neg = (s[0] == '-');
-        size_t p = neg ? 1 : 0;
-        bool carried = (s[p] == '1');
-        // Digits after the decimal point, prefixed by the integer digit so a
-        // rounding carry keeps its "1"; drop the placeholder "0" of "0.xxx".
-        std::string digits = s.substr(p, 1) + s.substr(p + 2);
-        if (digits.size() > 1 && digits[0] == '0') digits = digits.substr(1);
-        // Split into integer part (first scale_factor chars) and fractional part
-        std::string int_part = digits.substr(0, scale_factor);
-        std::string frac_part = digits.substr(scale_factor, effective_decimals);
-        if (frac_part.empty() && effective_decimals > 0) frac_part = "0";
-        if (neg) int_part = "-" + int_part;
-        // Rounding carry: the mantissa now occupies [1.0, 10.0), one exponent higher
-        if (carried) e_val += 1;
-        mant_str = int_part + "." + frac_part;
-        // If effective_decimals == 0 and mantissa string has trailing ".0", strip the 0
-        if (effective_decimals == 0 && mant_str.size() >= 2
-            && mant_str.back() == '0' && mant_str[mant_str.size()-2] == '.') {
-            mant_str.pop_back(); // remove the trailing '0' → "1234."
-        }
+        int before = scale_factor;
+        if (before > static_cast<int>(digits.size()))
+            digits.append(before - digits.size(), '0');
+        mant_str = sign + digits.substr(0, before) + "." + digits.substr(before);
     } else {
-        // scale_factor <= 0: mantissa stays in small range, direct computation is fine
-        // Apply negative scale factor by multiplication
-        double mant = n_mant;
-        if (scale_factor < 0) {
-            mant *= std::pow(10.0, scale_factor);
-        } else {
-            // scale_factor == 0: ensure mantissa in [0.1, 1.0)
-            if (std::fabs(mant) >= 1.0) { mant /= 10.0; e_val += 1; }
-            if (std::fabs(mant) < 0.1 && std::fabs(mant) > 0) { mant *= 10.0; e_val -= 1; }
-        }
-        std::snprintf(buf, sizeof(buf), "%.*f", effective_decimals, mant);
-        mant_str = buf;
-
-        // Handle rounding overflow for scale_factor == 0
-        if (scale_factor == 0) {
-            double rounded = std::fabs(std::round(mant * std::pow(10.0, effective_decimals)) / std::pow(10.0, effective_decimals));
-            if (rounded >= 1.0 && std::fabs(mant) < 1.0) {
-                mant /= 10.0; e_val += 1;
-                std::snprintf(buf, sizeof(buf), "%.*f", effective_decimals, mant);
-                mant_str = buf;
-            } else if (rounded < 0.1 && rounded > 0) {
-                mant *= 10.0; e_val -= 1;
-                std::snprintf(buf, sizeof(buf), "%.*f", effective_decimals, mant);
-                mant_str = buf;
-            }
-        }
-
-        // If decimals == 0 and mantissa string has no decimal point, append one
-        if (effective_decimals == 0 && mant_str.find('.') == std::string::npos) {
-            mant_str += '.';
-        }
+        mant_str = sign + "0." + std::string(-scale_factor, '0') + digits;
     }
 
     // Build exponent string. When |e_val| >= 100, drop exp_char and use 3-digit exponent.

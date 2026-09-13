@@ -1975,3 +1975,31 @@ for mname in external_names:     # external_names 是 SET comprehension
 修法方向:按 `(本地名, 单元)` 建键,让别名承担消歧;别名→模块的绑定必须
 在扫描 USE 的地方(`_scan_hir_use` 已经算出 `rename_updates`)记录,
 不在 lowering 里重新推导。
+
+### C-3 修复 (`f396d50a` 修复 / `dbe6e2fc` 红)
+
+**缺少的信息是别名本身。** 本地拼写唯一确定一个模块(Fortran 禁止同一本地名
+导入两次),所以它就是消歧的键 —— 而它**只存在于扫描 USE 的地方**。
+于是别名→模块的绑定记录在 `ModuleUsePass`(`rename_owner`,与
+`module_rename_map` 并列、由同一份 `rename_pairs` 生成),lowering 通过
+**唯一权威** `module_proc_owner` 读取。所有 `module_proc_map.get(name)`
+的消费点都改走它,调用点与前向声明因此不可能再各说各话。
+
+修复过程中暴露的两个连带缺陷:
+
+1. `_lower_user_call` 拿到的是 **`resolve_rename` 改写之后**的名字 ——
+   别名在查表之前就已经消失。现在本地拼写随 `local_name` 一起传下去。
+2. `ForwardDeclPass` 按名字给声明去重,而这里**一个原名需要两条声明**
+   (每模块一条)。别名派生声明改用复合键 `"<原名>\0<模块>"`,
+   使消费者的按名去重两条都保留;普通声明仍用纯名字。
+
+**验证**:夹具端到端 PASS(driver 检查 x=0 时 A 模块给 100、B 模块给 200),
+**去掉改动即 RED**(CPP_BUILD_FAIL —— 两个符号都未声明)。unit 1105 passed,
+ruff/mypy 干净。
+
+**夹具设计上踩到的坑(值得记)**:夹具最初让两个模块保持原生,结果
+`compute` 无可见声明时走隐式 I..N 规则 —— `shared` 以 s 开头被判为 REAL,
+于是生成的 C++ 用 `cvttss2si %xmm0` 读一个 INTEGER 返回值,双双得 0。
+**这与 C-3 无关**(直接调用同样如此,已单独验证),但它会**掩盖** C-3。
+夹具因此改为把两个模块也一起转换,让返回类型来自各自声明,
+从而把"属主"问题与那条既有隐式规则**隔离**开。

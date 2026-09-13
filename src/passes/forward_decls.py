@@ -23,7 +23,7 @@ from src.cpp_ir.emitter import emit_abi_fwd_decl
 from src.hir.implicit import default_implicit_type_name
 from src.hir.nodes import HirUnitKind, HirCall, HirVariable, HirUnit, HirStmt
 from src.hir.call_counts import max_call_arg_counts
-from src.passes.hir_utils import collect_func_calls
+from src.passes.hir_utils import collect_func_calls, CONSTRUCT_BODY_ATTRS
 from src.abi.calling import needs_hidden_char_len
 from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
                           F2C_INTEGER_NAME, F2C_REAL_NAME)
@@ -675,18 +675,17 @@ class ForwardDeclPass(Pass):
             if hasattr(n, 'args'):
                 for a in n.args:
                     _scan(a.expr if hasattr(a, 'expr') else a)
-            if hasattr(n, 'body') and isinstance(n.body, list):
-                for s in n.body:
-                    _scan(s)
-            if hasattr(n, 'then_body') and isinstance(n.then_body, list):
-                for s in n.then_body:
-                    _scan(s)
-            if hasattr(n, 'else_body') and isinstance(n.else_body, list):
-                for s in n.else_body:
-                    _scan(s)
-            if hasattr(n, 'else_if_blocks') and isinstance(n.else_if_blocks, list):
-                for s in n.else_if_blocks:
-                    _scan(s)
+            # Nested statement bodies through the shared authority.  The
+            # four-name list this replaced omitted `cases`/`default_body`, so
+            # a CALL with alternate returns inside a SELECT CASE branch got
+            # no entry here and its fallback declaration used the default
+            # implicit return type instead of the integer alt-return status
+            # (round-21 audit, H-5).
+            for _ba in CONSTRUCT_BODY_ATTRS:
+                _children = getattr(n, _ba, None)
+                if isinstance(_children, list):
+                    for s in _children:
+                        _scan(s)
             if hasattr(n, 'target'):
                 _scan(n.target)
             if hasattr(n, 'value'):

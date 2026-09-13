@@ -13,10 +13,12 @@ from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import HirFormat, HirStmt
+from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
 
 
-# Fields on HirStmt subclasses that contain nested body lists to recurse into.
-_STMT_BODY_ATTRS = ('then_body', 'else_body', 'body', 'else_if_blocks')
+# Nested body lists come from the shared authority (round-21 audit, H-6):
+# a private list made a FORMAT inside a CASE DEFAULT / ELSEWHERE invisible.
+_STMT_BODY_ATTRS = CONSTRUCT_BODY_ATTRS
 
 
 def _merge_adjacent_strings(fmt_str: str, str_lits: List[str]) -> str:

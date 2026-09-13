@@ -28,7 +28,8 @@ from __future__ import annotations
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from src.hir.nodes import (HirCall, HirFunctionCall, HirStmt, HirUnit,
-                           HIR_EXPR_CHILD_ATTRS, HIR_EXPR_ITEM_ATTRS)
+                           HIR_EXPR_CHILD_ATTRS, HIR_EXPR_ITEM_ATTRS,
+                           CONSTRUCT_BODY_ATTRS)
 from src.symbol_table import ScopedSymbolTable
 
 
@@ -58,14 +59,13 @@ def _scan(n: Any, totals: Dict[str, int], visibles: Dict[str, int],  # Any: HIR 
         for a in n.args:
             _scan(a.expr if hasattr(a, 'expr') else a, totals, visibles,
                   hiddens, gs)
-    # Statement bodies (IF/DO/SELECT CASE branches, CONTAINS lambdas)
-    for attr in ('body', 'then_body', 'else_body', 'else_if_blocks'):
-        _lst = getattr(n, attr, None)
-        if isinstance(_lst, list):
-            for s in _lst:
-                _scan(s, totals, visibles, hiddens, gs)
-    # SELECT CASE: case branches + default branch
-    for attr in ('cases', 'default_body'):
+    # Statement bodies, through the shared authority (src/hir/nodes.py).
+    # A private list here silently omitted `elsewhere`, so a call in an
+    # ELSEWHERE branch contributed no slots to its callee's declared count
+    # while the same call one construct away did — and, with the classifier
+    # sharing the same gap, the call site emitted no hidden CHARACTER length
+    # either (round-21 audit, H-2; reproduced end to end).
+    for attr in CONSTRUCT_BODY_ATTRS:
         _lst = getattr(n, attr, None)
         if isinstance(_lst, list):
             for s in _lst:

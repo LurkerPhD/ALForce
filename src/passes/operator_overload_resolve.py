@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.implicit import default_implicit_type_name
+from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
 from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR, F2C_LOGICAL_CTOR,
                            complex_ctor_name, default_int_type_name,
                            default_real_type_name, default_logical_type_name)
@@ -102,7 +103,9 @@ class OperatorOverloadResolvePass(Pass):
             if result is not None:
                 return result
 
-        for attr in ('body', 'then_body', 'else_body', 'else_if_blocks'):
+        # Through the shared authority: a private list left SELECT CASE
+        # branches and ELSEWHERE unresolvable (round-21 audit, H-3).
+        for attr in CONSTRUCT_BODY_ATTRS:
             children = getattr(stmt, attr, None) or []
             if isinstance(children, list):
                 self._walk_body(children, interface_map, contained_index,

@@ -504,6 +504,45 @@ HIR_EXPR_ITEM_ATTRS = (
     'targets', 'pairs', 'array_values', 'selectors',
 )
 
+# ── Statement-body attributes: the authority for "which HIR attributes hold
+# a nested body" ─────────────────────────────────────────────────────────
+#
+# The sibling of HIR_EXPR_CHILD_ATTRS above, for the constructs that nest
+# STATEMENTS rather than expressions.  A walker that recurses through a unit
+# must descend through every one of these or it silently does not see the
+# statements inside that construct.
+#
+# This list used to live in ``src/passes/hir_utils.py`` and be read by two
+# passes while EIGHT others hand-wrote their own four-name version.  The
+# measured consequence (round-21 audit, round-20 findings H-1..H-6): a CALL
+# inside an ELSEWHERE branch is neither classified nor counted, so it emits
+# no hidden CHARACTER length slot AND contributes nothing to its callee's
+# declared slot count — while the same call one construct away does both:
+#
+#     WHERE (a > 1.0)
+#        a = 0.0
+#     ELSEWHERE
+#        a = FF(C, I)      ! no declaration for ff, and no length slot
+#     END WHERE
+#
+# and CHARACTER→Hollerith conversion, operator-overload resolution, ASSIGN
+# tracking and alternate-return return types were each blind to the same
+# branches.  The fix is not "add three names to eight lists": the list is
+# defined once here and every walker reads it, with the source scan in
+# tests/unit/test_hir_body_attr_authority.py failing any pass that spells
+# its own.
+#
+# ``default_body`` and ``elsewhere`` are separate entries from ``body``
+# because they are DIFFERENT attributes on different classes: HirSelectCase
+# holds ``cases`` + ``default_body``, HirWhere holds ``body`` + ``elsewhere``
+# (a list of HirElsewhere, each with its own ``body``).  A walker that reads
+# a name that is not on the node simply gets None and moves on, so a missing
+# entry is invisible; a STALE entry is worse, because it makes the
+# completeness check pass for the wrong reason (three such names had
+# accumulated here: 'elseif_bodies', 'elsewhere_body', 'where_body').
+CONSTRUCT_BODY_ATTRS = ('body', 'then_body', 'else_body', 'else_if_blocks',
+                        'cases', 'default_body', 'elsewhere')
+
 
 @dataclass
 class HirIoStmt(HirStmt):

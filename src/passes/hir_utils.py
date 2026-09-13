@@ -16,16 +16,20 @@ from src.hir.nodes import (HirDataStmt, HirVariable, HirArrayRef,
                             HirGoto, HirSelectCase, HirWhere, HirElsewhere,
                             HirForall, HirPointerAssignment, HirAllocate,
                             HIR_IO_CHAR_EXPR_ATTRS, HIR_EXPR_CHILD_ATTRS,
-                            HIR_EXPR_ITEM_ATTRS)
+                            HIR_EXPR_ITEM_ATTRS, CONSTRUCT_BODY_ATTRS)
 
 # Statement attributes that hold nested construct bodies (IF/ELSEIF/ELSE
-# chains, DO/WHERE/FORALL bodies, SELECT CASE cases + default block).
-# Single source of truth for "which HIR attributes are statement bodies" —
-# shared by the variable-name walk below and by SymbolCollectorPass's
-# recursive declaration walk.
-CONSTRUCT_BODY_ATTRS = ('body', 'then_body', 'else_body', 'else_if_blocks',
-                        'cases', 'default_body', 'elsewhere',
-                        'elseif_bodies', 'elsewhere_body', 'where_body')
+# chains, DO/WHERE/FORALL bodies, SELECT CASE cases + default block,
+# ELSEWHERE branches).  DEFINED in src/hir/nodes.py beside the dataclasses it
+# describes and re-exported here (imported above), exactly like
+# HIR_EXPR_CHILD_ATTRS / HIR_EXPR_ITEM_ATTRS: the HIR layer owns the node
+# shape, so a walker in src/passes must not be where "which fields are
+# bodies" is decided.
+#
+# This used to be defined here with three names no node has
+# ('elseif_bodies', 'elsewhere_body', 'where_body'), and only two passes
+# read it while eight others hand-wrote their own four-name version.  See
+# the note at the definition in src/hir/nodes.py for what that cost.
 
 # HIR statement/expression attributes that hold a SUB-EXPRESSION (as opposed
 # to a body), and their list-valued counterparts.  Both are DEFINED in
@@ -310,9 +314,18 @@ def collect_func_calls(node: Any, result: Set[str],
     if isinstance(node, HirIoStmt):
         for item in getattr(node, 'io_list', []):
             collect_func_calls(item, result, include_names, call_stmt_result, gs)
-    if hasattr(node, 'body') and isinstance(node.body, list):
-        for s in node.body:
-            collect_func_calls(s, result, include_names, call_stmt_result, gs)
+    # Nested bodies through the shared authority.  This used to be a bare
+    # ``hasattr(node, 'body')`` plus an explicit HirSelectCase case — which
+    # covered IF/DO bodies and CASE branches but NOT ``HirWhere.elsewhere``,
+    # so a call in an ELSEWHERE branch produced no fallback forward
+    # declaration at all and the generated .cpp did not compile
+    # (round-21 audit, H-2 — the third walker with this gap).
+    for _ba in CONSTRUCT_BODY_ATTRS:
+        _block = getattr(node, _ba, None)
+        if isinstance(_block, list):
+            for s in _block:
+                collect_func_calls(s, result, include_names,
+                                   call_stmt_result, gs)
     if hasattr(node, 'target'):
         collect_func_calls(node.target, result, include_names, call_stmt_result, gs)
     if hasattr(node, 'value'):

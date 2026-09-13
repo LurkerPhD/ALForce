@@ -25,6 +25,7 @@ from typing import Any, List, Optional, Set, TypeGuard
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.symbol_table import ScopedSymbolTable
 from src.diagnostics import DiagnosticCollector
+from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
 from src.hir.nodes import (
     HirDataStmt, HirDataPair, HirLiteral,
     HirCall, HirFunctionCall, HirCallArg,
@@ -349,8 +350,8 @@ def _walk_stmt(stmt: HirStmt, global_symbols: ScopedSymbolTable) -> int:
                         _transform_hollerith_to_character_inplace(child_expr)
                         converted += 1
                     converted += _walk_expr(child_expr, global_symbols)
-    # Walk nested bodies
-    for attr in ('then_body', 'else_body', 'body', 'else_if_blocks'):
+    # Walk nested bodies through the shared authority (round-21 audit, H-1)
+    for attr in CONSTRUCT_BODY_ATTRS:
         children = getattr(stmt, attr, None)
         if isinstance(children, list):
             converted += _walk_body(children, global_symbols)

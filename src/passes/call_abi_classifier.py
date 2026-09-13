@@ -26,7 +26,7 @@ from src.hir.nodes import (
     # The shared authority for "which attributes hold a sub-expression" —
     # re-exported by hir_utils; defined beside the dataclasses in the HIR
     # layer, which is where the node shape is owned.
-    HIR_EXPR_CHILD_ATTRS, HIR_EXPR_ITEM_ATTRS,
+    HIR_EXPR_CHILD_ATTRS, HIR_EXPR_ITEM_ATTRS, CONSTRUCT_BODY_ATTRS,
 )
 
 
@@ -150,8 +150,12 @@ class CallABIClassifierPass(Pass):
         # branches are reached the same way through `cases` — each HirCase
         # carries its own `body` — and `default_body` holds the CASE DEFAULT
         # block, so CALL statements there are classified too).
-        for attr in ('body', 'then_body', 'else_body', 'else_if_blocks',
-                     'cases', 'default_body'):
+        # Through the shared authority (src/hir/nodes.py): a private list here
+        # omitted `elsewhere`, so a CHARACTER actual in an ELSEWHERE branch
+        # was left unclassified — no hidden length slot — while the count
+        # side (call_counts) had the same gap, so the two agreed on a WRONG
+        # convention rather than failing to build (round-21 audit, H-2).
+        for attr in CONSTRUCT_BODY_ATTRS:
             for s in getattr(node, attr, []) or []:
                 self._classify_stmt(s, gs, unit_names,
                                     current_params, current_name, all_params,

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
 from src.hir.nodes import (
     HirUnit, HirStmt, HirDoLoop, HirGoto,
     HirArithmeticIf, HirReturn,
@@ -241,8 +242,9 @@ class FlowAnalysisPass(Pass):
                         # Order of first appearance → 1-based code (ifort -i8 style)
                         if label_val not in info.assign_label_codes:
                             info.assign_label_codes[label_val] = len(info.assign_label_codes) + 1
-            # Recurse into compound bodies
-            for attr in ('body', 'then_body', 'else_body'):
+            # Recurse into compound bodies through the shared authority
+            # (round-21 audit, H-4: SELECT CASE branches were skipped).
+            for attr in CONSTRUCT_BODY_ATTRS:
                 nested = getattr(stmt, attr, None)
                 if isinstance(nested, list):
                     FlowAnalysisPass._collect_assign_targets(nested, info)

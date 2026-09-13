@@ -27,11 +27,12 @@ from src.symbol_table import ScopedSymbolTable
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
+from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
 from src.hir.nodes import (
     HirAssignment, HirLiteral, HirVariable, HirExpr, HirBinaryOp, HirStmt,
 )
-from src.cpp_ir.cpp_types import CppFundamentalType, \
-    is_integer_cpp_type, is_float_cpp_type
+from src.cpp_ir.cpp_types import (CppFundamentalType,
+                                  is_integer_cpp_type, is_float_cpp_type)
 
 
 # ── Type helpers ──────────────────────────────────────────────────
@@ -320,8 +321,11 @@ class CharToHollerithPass(Pass):
                     for child_expr in expr_list:
                         if isinstance(child_expr, HirExpr):
                             transformed += _walk_expr(child_expr, global_symbols)
-            # Walk nested bodies (IF blocks, DO loops, etc.)
-            for attr in ('then_body', 'else_body', 'body', 'else_if_blocks'):
+            # Walk nested bodies (IF/ELSE chains, DO/WHERE/FORALL bodies,
+            # SELECT CASE branches, ELSEWHERE) through the shared authority —
+            # a private list silently skipped SELECT CASE and ELSEWHERE
+            # (round-21 audit, H-1).
+            for attr in CONSTRUCT_BODY_ATTRS:
                 children = getattr(stmt, attr, None)
                 if isinstance(children, list):
                     transformed += self._walk_body(children, global_symbols)

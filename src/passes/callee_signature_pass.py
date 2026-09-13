@@ -17,10 +17,13 @@ from typing import Dict, List, Set
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import HirParam, HirUnit, HirUnitKind, HirCall, HirStmt
+from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
 
 
-# Fields on HirStmt subclasses that contain nested body lists to recurse into.
-_STMT_BODY_ATTRS = ('then_body', 'else_body', 'body', 'cases', 'else_if_blocks')
+# Nested body lists come from the shared authority (round-21 audit, H-6):
+# the private list had `cases` but not `default_body`/`elsewhere`, so a CALL
+# in a CASE DEFAULT block skipped the C001/C002 arity check.
+_STMT_BODY_ATTRS = CONSTRUCT_BODY_ATTRS
 
 
 class CalleeSignaturePass(Pass):

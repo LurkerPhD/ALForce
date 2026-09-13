@@ -27,7 +27,8 @@ from src.hir.nodes import (
     HirSelectCase, HirWhere, HirForall, HirAllocate,
     HirPointerAssignment, HirEquivStmt, HirVariable, HirBinaryOp,
     HirUnaryOp, HirArrayRef, HirSubstringRef, HirMemberAccess,
-    HirImpliedDo, HirSymbol,
+    HirImpliedDo, HirSymbol, HirCase, HirElseIf, HirElsewhere,
+    CONSTRUCT_BODY_ATTRS,
 )
 from src.hir.implicit import (
     collect_implicit_rules,
@@ -507,16 +508,74 @@ class ImplicitResolverPass(Pass):
                 stmt.else_body, result, func_names, first_locs)
         elif isinstance(stmt, HirArithmeticIf):
             ImplicitResolverPass._collect_from_expr(stmt.condition, result, func_names, first_locs, stmt)
-        elif isinstance(stmt, HirSelectCase):
+        elif isinstance(stmt, (HirSelectCase, HirWhere, HirForall)):
+            # The selector/mask is an expression position on the construct
+            # itself, and it can be the ONLY reference to a name:
+            # ``SELECT CASE (KK)`` / ``WHERE (A > THR)``.  It was read for
+            # SELECT CASE and not for WHERE/FORALL, so a name used only as a
+            # mask resolved to no symbol and the unit emitted no .cpp at all
+            # (round-23 audit, F-1 follow-up).
+            _sel = getattr(stmt, 'expression', None)
+            if _sel is None:
+                _sel = getattr(stmt, 'mask', None)
             ImplicitResolverPass._collect_from_expr(
-                getattr(stmt, 'expression', None), result, func_names,
-                first_locs, stmt)
-            for case in stmt.cases:
-                ImplicitResolverPass._collect_var_refs_from_body(
-                    case.body, result, func_names, first_locs)
-        elif isinstance(stmt, (HirWhere, HirForall)):
-            ImplicitResolverPass._collect_var_refs_from_body(
-                stmt.body, result, func_names, first_locs)
+                _sel, result, func_names, first_locs, stmt)
+            ImplicitResolverPass._collect_construct_branches(
+                stmt, result, func_names, first_locs)
+
+    @staticmethod
+    def _collect_construct_branches(node: Any, result: Set[str],
+                                    func_names: Set[str],
+                                    first_locs: Dict[str, SourceLocation]) -> None:
+        """Collect from EVERY branch body of *node*, recursively.
+
+        Which fields hold a branch is the shared authority, not a list of
+        favourites: this block used to read only ``cases`` / ``body`` and
+        never ``default_body`` / ``elsewhere``, so a name referenced only in
+        one of those was dropped and the unit failed H007 with no ``.cpp``
+        emitted (round-23 audit, F-1 — reproduced: the identical statement in
+        CASE (1) converted, in CASE DEFAULT produced a header and no source).
+
+        The wrapper nodes (``HirCase`` / ``HirElseIf`` / ``HirElsewhere``) are
+        NOT subclasses of the construct that owns them, and each carries its
+        own selector/mask/condition expression beside the body — that
+        expression is collected here too, or a name used only in a CASE
+        selector or an ELSE IF condition would be the same hole one level down.
+        """
+        for attr in CONSTRUCT_BODY_ATTRS:
+            block = getattr(node, attr, None)
+            if block is None:
+                continue
+            if not isinstance(block, list):
+                block = [block]
+            for child in block:
+                if isinstance(child, HirCase):
+                    for sel in getattr(child, 'selectors', []) or []:
+                        ImplicitResolverPass._collect_from_expr(
+                            sel.low, result, func_names, first_locs, child)
+                        ImplicitResolverPass._collect_from_expr(
+                            sel.high, result, func_names, first_locs, child)
+                    ImplicitResolverPass._collect_var_refs_from_body(
+                        child.body, result, func_names, first_locs)
+                elif isinstance(child, HirElseIf):
+                    ImplicitResolverPass._collect_from_expr(
+                        child.condition, result, func_names, first_locs, child)
+                    ImplicitResolverPass._collect_var_refs_from_body(
+                        child.body, result, func_names, first_locs)
+                elif isinstance(child, HirElsewhere):
+                    ImplicitResolverPass._collect_from_expr(
+                        child.mask, result, func_names, first_locs, child)
+                    ImplicitResolverPass._collect_var_refs_from_body(
+                        child.body, result, func_names, first_locs)
+                elif isinstance(child, HirStmt):
+                    # A real statement (or a nested construct): the body walk
+                    # routes it through _collect_compound_refs again.
+                    ImplicitResolverPass._collect_var_refs_from_body(
+                        [child], result, func_names, first_locs)
+                else:
+                    # An expression-valued body field (HirImpliedDo.body).
+                    ImplicitResolverPass._collect_from_expr(
+                        child, result, func_names, first_locs, node)
 
     @staticmethod
     def _collect_equiv_member_refs(stmt: HirEquivStmt, result: Set[str],

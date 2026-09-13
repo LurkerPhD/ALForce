@@ -15,7 +15,8 @@ from src.hir.nodes import (HirCall, HirFunctionCall, HirStmt,
                             HirAssignment, HirIf, HirDoLoop, HirSelectCase,
                             HirWhere, HirForall, HirArithmeticIf,
                             HirIoStmt, HirVariable, HirUnit, HirExpr,
-                            HIR_IO_CHAR_EXPR_ATTRS)
+                            HirCase, HirElseIf, HirElsewhere,
+                            HIR_IO_CHAR_EXPR_ATTRS, CONSTRUCT_BODY_ATTRS)
 
 from dataclasses import dataclass
 
@@ -229,7 +230,51 @@ class CrossFileIncludePass(Pass):
             elif isinstance(stmt, HirSelectCase):
                 self._scan_select_stmt(stmt, sc)
             elif isinstance(stmt, (HirWhere, HirForall)):
-                self._scan_hir_body(stmt.body, sc)
+                # The mask is an expression position that can hold the only
+                # call to a cross-file function (``WHERE (XFUN(N) > 1.0)``):
+                # leaving it unscanned emitted the call with no #include and
+                # the .cpp did not compile (round-23 audit, F-2 follow-up).
+                self._scan_expr_for_calls(getattr(stmt, 'mask', None), sc)
+                self._scan_construct_branches(stmt, sc)
+
+    def _scan_construct_branches(self, node: HirStmt, sc: _ScanContext) -> None:
+        """Scan EVERY branch body of *node*, recursively.
+
+        Which fields hold a branch is the shared authority.  This walk used to
+        read ``stmt.body`` only, so a cross-file call inside a WHERE's
+        ELSEWHERE branch got no ``#include`` and the generated ``.cpp`` failed
+        to compile with ``'<callee>_' was not declared in this scope`` while
+        the identical call one construct away compiled (round-23 audit, F-2).
+
+        The wrapper nodes (``HirCase``/``HirElseIf``/``HirElsewhere``) are not
+        subclasses of the construct that owns them, so they cannot be routed
+        back through ``_scan_hir_body`` — each is unwrapped here, and its own
+        selector/condition/mask expression is scanned beside its body, which is
+        the same hole one level down.
+        """
+        for attr in CONSTRUCT_BODY_ATTRS:
+            block = getattr(node, attr, None)
+            if block is None:
+                continue
+            if not isinstance(block, list):
+                block = [block]
+            for child in block:
+                if isinstance(child, HirCase):
+                    for sel in getattr(child, 'selectors', []) or []:
+                        self._scan_expr_for_calls(sel.low, sc)
+                        self._scan_expr_for_calls(sel.high, sc)
+                    self._scan_hir_body(child.body, sc)
+                elif isinstance(child, HirElseIf):
+                    self._scan_expr_for_calls(child.condition, sc)
+                    self._scan_hir_body(child.body, sc)
+                elif isinstance(child, HirElsewhere):
+                    self._scan_expr_for_calls(child.mask, sc)
+                    self._scan_hir_body(child.body, sc)
+                elif isinstance(child, HirStmt):
+                    self._scan_hir_body([child], sc)
+                else:
+                    self._scan_expr_for_calls(child, sc)
+
 
     def _scan_call_stmt(self, stmt: HirCall, sc: _ScanContext) -> None:
         """Scan a CALL statement: check its target and nested call args."""
@@ -293,15 +338,13 @@ class CrossFileIncludePass(Pass):
         self._scan_hir_body(stmt.body, sc)
 
     def _scan_select_stmt(self, stmt: HirSelectCase, sc: _ScanContext) -> None:
-        """Scan a SELECT CASE expression and each case body."""
+        """Scan a SELECT CASE selector expression and every branch body."""
+        # Every branch body through the authority (CASE bodies live in
+        # ``cases`` and CASE DEFAULT in ``default_body`` — see
+        # ast_to_hir._convert_select_case; both are body containers, so a
+        # cross-file CALL inside either needs its #include).
         self._scan_expr_for_calls(getattr(stmt, 'expression', None), sc)
-        for case in stmt.cases:
-            self._scan_hir_body(case.body, sc)
-        # CASE DEFAULT body lives in HirSelectCase.default_body, not in
-        # cases[].body (see ast_to_hir._convert_select_case) — it is a body
-        # container just like a named branch, so cross-file CALLs inside it
-        # need their #include too.
-        self._scan_hir_body(getattr(stmt, 'default_body', None) or [], sc)
+        self._scan_construct_branches(stmt, sc)
 
     def _scan_expr_for_calls(self, expr: Optional[HirExpr], sc: _ScanContext) -> None:
         """Recursively scan a HIR expression tree for HirFunctionCall nodes."""

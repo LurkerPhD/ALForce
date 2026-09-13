@@ -191,7 +191,19 @@ def test_hir_walkers_do_not_guard_on_a_field_no_hir_node_has():
     node defines is dead code — and if a real traversal was nested under it,
     that traversal is dead too.  Round-22 found exactly that:
     ``hasattr(expr, 'base')`` guarded a subscript walk, silently dropping
-    ``a%b(k)``'s ``k`` from the collected variable names."""
+    ``a%b(k)``'s ``k`` from the collected variable names.
+
+    SCOPE NOTE (round-23 audit, F-3): ``_HIR_WALKING_MODULES`` below is an
+    explicit list, and this module's other detector fires only on a LITERAL
+    tuple of >= 2 body names — so a pass that recurses one attribute per
+    ``if hasattr(...)`` line and is not in this list is invisible to BOTH, and
+    two such passes carried live defects (implicit_resolver and cross_file
+    drop a whole branch of a two-branch construct).  Filling the list in does
+    not fix that shape; the data-driven guard in
+    tests/unit/test_hir_branch_completeness.py does, by checking every module
+    without needing to be told which ones to look at.  Add a module here only
+    for the dead-guard scan; do not treat this list as the completeness rule.
+    """
     known = set()
     for obj in vars(N).values():
         if (inspect.isclass(obj) and dataclasses.is_dataclass(obj)

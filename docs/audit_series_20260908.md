@@ -2960,3 +2960,119 @@ out/p.cpp:18:17: error: no matching function for call to 'sum(f2c::ptr_array<int
 外部输入可触发。**属运行时头改动 ⇒ 必须重测性能**(头一变,全体 TU 布局重排)。
 
 **O1/O2/O3 三条都先写红测试再改** —— 本轮的既定流程。
+
+---
+
+# ROUND 26 — 独立全项目审计(审计 @ `5ea79e5f`)+ 作者逐条复核
+
+审计返回 **6 findings (2🔴 3🟡 1🟢)**。按既定纪律,**每一条我都自己复现过**;
+下表"复核"列是**我跑出来的**结论,不是引用。
+
+| # | 严重度 | 审计的断言 | 我的复核 |
+|---|---|---|---|
+| R26-1 | 🔴 | `CALL` 关键字前留有未绑定的 OPTIONAL 虚参 → 静默错绑 + 空指针解引用 | **✅ 成立** |
+| R26-2 | 🔴 | `Gw.d` 编辑描述符输出与 gfortran 不同 | **✅ 成立** |
+| R26-3 | 🟡 | 跨文件关键字调用缺 `#include`,且 F5 的测试"从不编译" | **❌ 证伪**(见下) |
+| R26-4 | 🟡 | `type_decl_pass.py:328` `except Exception: return None` 吞异常;`param_expr` 四处 `except (ValueError,TypeError): pass` | **✅ 成立**(源码确认) |
+| R26-5 | 🟡 | 注释引用了不存在的测试;真正守卫"什么都没断言" | **一半成立**:注释确实引用了**不存在的文件**;但"守卫没断言"**是错的** |
+| R26-6 | 🟢 | `ast_nodes.py` 6 处死声明 | **✅ 成立** |
+
+### R26-1 🔴 复现(我跑的)
+
+```fortran
+SUBROUTINE SHOW(A,B,C,D) / INTEGER A,B,D / INTEGER, OPTIONAL :: C
+CALL SHOW(1, 2, D=4)          ! C 省略
+```
+gfortran:`A=1 B=2 Cpr=F D=4`,exit 0。生成码:
+`show(f2c_arg(f2c_i4(1)), f2c_arg(f2c_i4(2)), f2c_arg(f2c_i4(4)), nullptr);`
+→ 我把 `4` 喂给了 `C`,必需的 `D` 得 `nullptr`;**实测 exit=139(SIGSEGV)**。
+`_apply_keyword_args`(`call_hir.py:448-498`)的允许表只拒"已绑定的虚参""未知关键字",
+**没有**"关键字指向一个未绑定虚参之后的位置"这一条;`slots[:last+1]` 的间隙检查
+在"0..max 全填满"时恰好通过 —— 而"省略中间 OPTIONAL 虚参"正是这种情况。
+
+### R26-2 🔴 复现(我跑的)
+
+`X=12.345D0`,`WRITE(S,'(G12.4)') X`:gfortran `>   12.35    <`,
+生成码 `>  12.345    <`。`fortran_g_format`(`write.h:619-652`)按**量级**
+(`10^-d <= |v| < 10^d`)分类,而 F2018 13.10.5 按**舍入后的有效位数**分类;
+且它随后按 F 风格取 `decimals-1` 位小数。整字段扫描与审计表一致(0.012345
+那条尤其明显:gfortran 走 E 分支 `0.1235E-01`,生成码走 F 分支 `0.012`)。
+
+### R26-3 🟡 —— 我证伪了(审计这条不成立)
+
+审计称:(a) 跨文件关键字调用不生成 `#include`,(b) 且 F5 的测试
+`test_call_keyword_arguments.py` "从不编译产物,只 glob 断言文件存在"。
+
+两者我都实测**为假**:
+- 跨文件(外部过程 `CALL SHW(1,2,C=3,D=4)` + `shw.f90`)→ 生成码**有**
+  `#include "shw.h"`,调用 `F2C_ABI_PROC(shw)(...)` 4 个实参正确;模块形式
+  (`USE MM` + `CALL SHW`)同样有 `#include "mm.h"`。
+- `test_call_keyword_arguments.py:_generated()` **第 88-91 行就是 `g++` 编译并
+  `assert returncode == 0`**,第 92 行跑二进制、第 100 行与 gfortran 逐字节比对。
+- 审计还称"同一夹具在 `17d76eb8` 产出逐字节相同的文件,故 R26-3 也适用于它" ——
+  这条**自相矛盾**:若字节相同,两个版本都不生成 include,那我的复现为何生成了?
+
+**结论**:R26-3 不入账。这是一次"审计把未复现的推测写成了断言" —— 与前几轮
+"照抄会让测试空洞通过"同类,只是方向相反(这次是审计侧没测)。
+
+### R26-5 🟡 —— 一半
+
+`src/passes/ast_to_hir.py:2050` 的注释写"`tests/unit/test_inquire_spec_lists_agree.py`
+现在把两张表钉在一起" —— `find tests -name '*inquire_spec_lists_agree*'` **为空**,
+文件不存在。**这一半成立**(注释与事实不符,须改)。
+但审计接着说"真正的守卫 `test_every_value_specifier_reaches_hir` **什么都没断言**,
+只 spawn 子进程打印 `parse.json`" —— **错**。该测试第 176-183 行读产出的 `.cpp`,
+断言每个 value specifier 的名字出现在发射的调用里(`missing` 列表);这正是
+round-25 变异测试(把 `delim_var` 从 HIR 映射删掉)让守卫开火的那条断言。
+可加固(直接检查 HIR 字段而非文本),但不是"空转"。
+
+### R26-6 🟢 —— 成立(死声明)
+
+`grep -rn "\b<name>\b" src --include='*.py'`(排除 `ast_nodes.py` 自身):
+`resolved_type` **0 处**、`save_vars` **0 处**、`implied_do` **1 处**(且是
+`lowering/expr_hir.py:3716` 的**注释**)。`save_vars_with_init` 有 9 处 = 活跃的那个。
+⇒ 5×`resolved_type` + `implied_do` + `save_vars` 共 7 处死声明,铁律 14。
+
+### 审计的两个"Open questions" —— 我复核后**升格为 findings**
+
+审计把它们列为未决(理由是"属能力缺口而非消费者/权威不对称"),我实测后认为
+**都是既有的静默丢值/错答**,予以立项(编号避开 round-25 已用的 O1/O2/O3):
+
+| # | 严重度 | 形状 | 我的复现 |
+|---|---|---|---|
+| **R26-7** | 🔴 | `INQUIRE(UNFORMATTED=)` / `STREAM=` 被静默丢弃 | 见下 |
+| **R26-8** | 🔴 | `BN`/`BZ`/`DC`/`DP`/`RN` 描述符输出错 | 见下 |
+
+**R26-7**:`FORMATTED=fm` 同程序内**发射正确**,而 `UNFORMATTED=uf`/`STREAM=st`
+两者输出都不变(`f2c::inquire(17);`)。`HirIoStmt`/`CppInquireStmt` **无字段**、
+运行时**无 sink**、`parser.py` **无 UNFORMATTED 条目**。UNFORMATTED 是标准
+INQUIRE 查询;与 round-24 F-8(INQUIRE POS/SIZE)同类:**解析后丢弃**。
+
+**R26-8**(实测,gfortran vs 生成码):
+
+| WRITE | gfortran | 生成码 |
+|---|---|---|
+| `(BN,I5)` | `   42` | `BN   42` |
+| `(BZ,I5)` | `   42` | `B*` |
+| `(RN,F8.3)` | ` 12.346` | `RN  12.346` |
+
+与 round-25 F3(SP/SS/S)是**同一个根因**:描述符字母落进格式解析器的
+`default:` 分支。F3 当时只修了 SP/SS,BN/BZ/DC/DP/RN 未动。
+
+### 本轮修复批次(全部 test-first)
+
+| # | 修复 | 预期 |
+|---|---|---|
+| O1(r25) | 逗号形式 `MODULE PROCEDURE a,b` 收集全部名字 | 🔴 构建失败 |
+| O2(r25) | `ptr_array` 的数组 intrinsic 重载 | 🔴 构建失败 |
+| R26-1 | 关键字实参禁止跨过未绑定的虚参 | 🔴 SIGSEGV |
+| R26-2 | `Gw.d` 按有效位数分类 + 正确字段宽 | 🔴 错答 |
+| R26-7 | INQUIRE UNFORMATTED=/STREAM= 贯通五层 | 🔴 丢值 |
+| R26-8 | BN/BZ/DC/DP/RN 描述符 | 🔴 错答 |
+| O3(r25) | INQUIRE UNIT 的 POS=/NEXTREC= 语义 | 🟡 错答 |
+| R26-4 | 去掉吞异常的 `except` | 🟡 |
+| R26-5 | 修正注释引用的不存在文件名 | 🟡 |
+| R26-6 | 删死声明 | 🟢 |
+
+**运行时头改动**(O2/R26-2/R26-7/R26-8/O3)⇒ 头一变全体 TU 布局重排,
+**必须重测性能 A/B**;O1 改前端(候选集变大)⇒ 必须做**生成树逐字节 diff**。

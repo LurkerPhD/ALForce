@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Enforce, before any commit:
+#   0. no scratch debris in the checkout   (always — see
+#      scripts_v2/util/check_no_scratch_debris.py for why)
 #   static (only when Python is staged, only when the tool is installed):
 #     1. ruff             src/ scripts_v2/ tests/
 #     2. vulture          dead code (config: pyproject [tool.vulture])
@@ -67,6 +69,21 @@ run_static() {
 staged=$(git diff --cached --name-only)
 py_changed=$(echo "$staged" | grep '\.py$' || true)
 src_changed=$(echo "$staged" | grep '^src/' || true)
+
+# ── scratch debris (runs on EVERY commit, Python staged or not) ──
+# Reproduction artifacts land in the checkout because run_pipeline.py's -o
+# and gfortran's -o resolve against the cwd, and the cwd resets to the repo
+# root between tool calls.  Catching it at commit time is the last line of
+# defence; catching it here also keeps whole-tree scans from reading scratch
+# files as project content.
+if [ -f scripts_v2/util/check_no_scratch_debris.py ]; then
+    echo "[pre-commit] scratch debris: scanning untracked files ..."
+    if ! python3 scripts_v2/util/check_no_scratch_debris.py; then
+        echo "[pre-commit] FAILED: scratch artifacts in the checkout (see above)."
+        echo "[pre-commit] (override with: git commit --no-verify)"
+        exit 1
+    fi
+fi
 
 # ── static checks (skipped entirely when no Python is staged) ──
 if [ -n "$py_changed" ]; then

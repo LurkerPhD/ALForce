@@ -213,9 +213,7 @@ CASES = _build_cases()
 # never by trimming the matrix.  The check in the test enforces BOTH
 # directions, so this cannot rot: an entry that starts passing fails the run
 # until it is deleted, and a new divergence fails until it is recorded.
-KNOWN_DIVERGENCES: set = {
-
-}
+KNOWN_DIVERGENCES: set = set()
 
 
 PROG_HEADER = """\

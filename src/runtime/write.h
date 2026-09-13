@@ -617,34 +617,46 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
 
 // ── Fortran G format: Gw.d → F(w-4).(d-1) + 4 trailing spaces, or Ew.d ──
 inline std::string fortran_g_format(double val, int width, int decimals) {
+    // F2018 13.10.5.  Write |val| rounded to d significant digits as
+    // 0.d1d2... x 10^e (so e = floor(log10|v|) + 1).  If 0 <= e <= d the
+    // value is edited with F and d - e fraction digits; otherwise with E and
+    // d fraction digits.  Both branches right-justify in w-4 and append 4
+    // blanks (13.10.5.2).
+    //
+    // Classifying by MAGNITUDE (10^-d <= |v| < 10^d, the previous rule) is a
+    // different test: it put 12.345 in the F branch with d-1 = 3 fraction
+    // digits ("12.345") where gfortran prints "12.35", and it kept 0.012345 in
+    // F where gfortran uses E (round-26 audit R26-2).
     double absv = std::fabs(val);
-    if (absv == 0.0) {
-        int fw = width - 4, fd = decimals - 1;
-        if (fd < 0) fd = 0;
-        if (fw < fd + 2) fw = fd + 2;
-        // Clamp to avoid -Wformat-truncation false positive with large width
-        int clamped_fw = (fw < 1000) ? fw : 32;
-        int clamped_fd = (fd < 100) ? fd : 10;
-        char buf[1024];
-        snprintf(buf, sizeof(buf), "%*.*f", clamped_fw, clamped_fd, 0.0);
-        std::string s(buf);
-        if ((int)s.size() > width - 4) s = s.substr(0, width - 4);
-        s.append(width - (int)s.size(), ' ');
-        return s;
+    // Zero has no exponent of its own; gfortran prints it with d-1 fraction
+    // digits (G12.4 on 0.0 -> "0.000"), which is the e == 1 shape below.
+    int e = (absv == 0.0) ? 1 : 0;
+    if (absv > 0.0) {
+        e = (int)std::floor(std::log10(absv)) + 1;
+        // Rounding to d significant digits can carry into a new decade
+        // (9.99 with d=2 rounds to 10, whose fraction exponent is one
+        // higher), so re-read it from the rounded value.
+        int fd_e = decimals - e;
+        double p = std::pow(10.0, fd_e < 0 ? 0 : fd_e);
+        double r = std::round(absv * p) / p;
+        if (r > 0.0) e = (int)std::floor(std::log10(r)) + 1;
     }
-    double lower = std::pow(10.0, -(decimals));
-    double upper = std::pow(10.0, decimals);
-    if (absv >= lower && absv < upper) {
-        int fw = width - 4, fd = decimals - 1;
+    if (e >= 0 && e <= decimals) {
+        int fd = decimals - e;
         if (fd < 0) fd = 0;
-        if (fw < fd + 2) fw = fd + 2;
-        // Clamp to avoid -Wformat-truncation false positive
-        int clamped_fw = (fw < 1000) ? fw : 32;
-        int clamped_fd = (fd < 100) ? fd : 10;
-        char buf[1024];
-        snprintf(buf, sizeof(buf), "%*.*f", clamped_fw, clamped_fd, val);
-        std::string s(buf);
-        if ((int)s.size() > width - 4) s = s.substr(0, width - 4);
+        char num[1024];
+        if (fd == 0) {
+            // Fortran F editing with d=0 still writes the decimal point.
+            snprintf(num, sizeof(num), "%.0f", val);
+            size_t n = strlen(num);
+            if (n + 1 < sizeof(num)) { num[n] = '.'; num[n + 1] = '\0'; }
+        } else {
+            snprintf(num, sizeof(num), "%.*f", fd, val);
+        }
+        std::string s(num);
+        int fw = width - 4;
+        if ((int)s.size() < fw) s.insert(0, fw - (int)s.size(), ' ');
+        else if ((int)s.size() > fw) s = s.substr(0, fw);
         s.append(width - (int)s.size(), ' ');
         return s;
     }

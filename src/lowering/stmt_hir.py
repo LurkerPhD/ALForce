@@ -3264,10 +3264,50 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
 
 
 def _lower_hir_deallocate(stmt: HirDeallocate, ctx: LowerContext) -> Optional[List[CppStatement]]:
-    """Lower HirDeallocate."""
+    """Lower HirDeallocate.
+
+    ``STAT=`` is honoured (round-24 audit, F-7).  It was ignored outright, so
+    ``DEALLOCATE(B, STAT=IOST)`` emitted a bare ``b.deallocate();`` and the
+    program printed the STALE ``IOST`` while gfortran printed the real status
+    — a silent wrong answer, not a build failure.
+
+    The shape cannot simply mirror ALLOCATE: ``resize()`` returns ``int`` so
+    ``ierr = x.resize(n)`` is well typed, but every ``deallocate()`` overload
+    returns ``void`` (array_v2.h, f2c_ptr_array.h, fortran_descriptor.h,
+    fortran_string.h).  On the success path that leaves reach here the status
+    IS zero, so the emission is ``ierr = 0;``; targets after the first are
+    guarded by ``if (ierr == 0)``, the same stop-at-the-first-failure rule
+    ALLOCATE uses.
+    """
     if not stmt.names:
         return None
+    from src.lowering.io_hir import _cpp_var_name
+
     stmts: List[CppStatement] = []
+    stat_ref = CppVariableRef(name=_cpp_var_name(stmt.stat_var, ctx)) \
+        if stmt.stat_var else None
+    stat_assigned = False
+
+    def _emit(expr: CppExpression) -> None:
+        """Append the deallocate for *expr*, plus the STAT write when asked."""
+        nonlocal stat_assigned
+        call = CppExprStmt(expr_obj=CppMethodCall(
+            target=expr, method="deallocate", args=[]))
+        if stat_ref is None:
+            stmts.append(call)
+            return
+        assign = CppExprStmt(expr_obj=CppBinaryOp(
+            left=stat_ref, op=" = ", right=CppLiteral(value="0")))
+        if not stat_assigned:
+            stat_assigned = True
+            stmts.append(call)
+            stmts.append(assign)
+            return
+        stmts.append(CppIf(
+            cond_obj=CppBinaryOp(
+                left=stat_ref, op=" == ", right=CppLiteral(value="0")),
+            then_body=[call, assign]))
+
     for i, name in enumerate(stmt.names):
         # Member-chain target with an outer subscript (``P(1)%A``): release
         # the resolved target expression ``p(1).a`` — the same expression
@@ -3279,16 +3319,14 @@ def _lower_hir_deallocate(stmt: HirDeallocate, ctx: LowerContext) -> Optional[Li
         if tgt is not None:
             te = lower_expr(tgt, ctx)
             if te is not None:
-                stmts.append(CppExprStmt(expr_obj=CppMethodCall(
-                    target=te, method="deallocate", args=[])))
+                _emit(te)
                 continue
         # USE-imported external-module ALLOCATABLE/POINTER (deferred-shape)
         # array: DEALLOCATE targets its Fortran array descriptor — mangle the
         # reference exactly like ALLOCATE (see _lower_hir_allocate).
         ext_ref = external_module_var_ref(name.lower(), ctx)
         if ext_ref is not None and not isinstance(ext_ref, CppLiteral):
-            stmts.append(CppExprStmt(expr_obj=CppMethodCall(
-                target=ext_ref, method="deallocate", args=[])))
+            _emit(ext_ref)
             continue
         # Replace Fortran % with C++ . for struct member access;
         # use .deallocate() to properly free memory (ptr_array::deallocate).
@@ -3300,8 +3338,7 @@ def _lower_hir_deallocate(stmt: HirDeallocate, ctx: LowerContext) -> Optional[Li
         # (gap_module_save_init_and_alloc).
         safe_name = name.lower().replace('%', '.')
         tgt_ref = _own_module_ref_or_ident(name.lower(), ctx, safe_name)
-        stmts.append(CppExprStmt(expr_obj=CppMethodCall(
-            target=tgt_ref, method="deallocate", args=[])))
+        _emit(tgt_ref)
     return stmts if stmts else None
 
 

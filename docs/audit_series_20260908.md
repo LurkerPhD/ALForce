@@ -2898,3 +2898,31 @@ C++ 程序:`f2c::inquire(10).pos(p).nextrec(n)`。均在 `$CLAUDE_JOB_DIR/tmp/o3
   (静默错答,但当前语料不可达;`INQUIRE(UNIT=, NEXTREC=)` 是合法且常见的
   顺序文件用法,外部输入可触发)。修法属运行时(`io.h` + 可能 `unit_manager.h`),
   不含 codegen,不动生成码。
+
+### O1 结案:逗号形式 `MODULE PROCEDURE a, b` 只认第一个名字(🔴 构建失败)
+
+`src/parser/parser.py:1553-1563` 取 `MODULE PROCEDURE` 后的**第一个** IDENTIFIER
+塞进 `iface.procedures`,`skip_to_eol()` 丢掉其余。合法 Fortran(F2018 C.10.3:
+`module procedure` 后可跟一个或多个过程名),**gfortran 实测通过**:
+
+```fortran
+interface add
+   module procedure add_i, add_r     ! 逗号形式
+end interface add
+```
+
+实测(`run_pipeline.py --single`):生成码把 `add(1, 2)` 正确解析成 `add_i(1,2)`
+(整型用例,因为 `add_i` 恰是**被捕获的第一个名字**),但 `add(1.5, 2.5)` 原样
+发出裸 `add(1.5f, 2.5f)` —— 泛型名**没有被解析**,`add_r` 从未进入候选集。
+g++ 实测:
+
+```
+out/m.cpp:37:42: error: 'add' was not declared in this scope
+```
+
+⇒ **合法 Fortran 生成编不过的 C++**,且只在"第二个及以后的具体过程被实际调用"
+时暴露(第一个名字恰好掩盖了它)。修法在 `parser.py`:`MODULE PROCEDURE` 后按
+逗号循环收集全部名字;属前端,不改 codegen 形状,但会**新增** `iface.procedures`
+条目 → 泛型解析候选集变大,需全量 e2e + 生成树 diff 复核。
+
+**两条(O1/O3)都先写红测试再改** —— 本轮的既定流程。

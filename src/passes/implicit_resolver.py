@@ -34,7 +34,7 @@ from src.hir.implicit import (
     collect_implicit_rules,
 )
 from src.hir.nodes import HirUnit
-from src.intrinsics import intrinsic_module_entity, INTRINSIC_NAMES
+from src.intrinsics import intrinsic_module_entity
 
 
 class ImplicitResolverPass(Pass):
@@ -277,7 +277,8 @@ class ImplicitResolverPass(Pass):
 
         unit_types = self._type_undeclared_vars(
             all_refs, declared, func_call_names, unit_external,
-            rules, flags, cray_ptr_names, hu, first_locs)
+            rules, flags, cray_ptr_names, hu, first_locs,
+            unit_defined_procs=self._collect_defined_procs(hu))
         self._type_implicit_params(hu, unit_types, rules, flags)
         func_types = self._type_func_call_names(func_call_names, rules, flags)
 
@@ -328,17 +329,58 @@ class ImplicitResolverPass(Pass):
                         declared.add(sym.name.lower())
         return declared, unit_external
 
+    @staticmethod
+    def _collect_defined_procs(hu: HirUnit) -> Set[str]:
+        """Names THIS unit defines as procedures.
+
+        A Fortran statement function (``AND(I,J) = ANDF(I,J)``) is a procedure
+        definition.  ``StatementFunctionPass`` marks it on the HIR as a
+        ``HirAssignment`` with ``is_stmt_func=True`` whose ``target`` is the
+        ``HirArrayRef`` carrying the dummy arguments, so the definition is
+        readable straight off the body.  The unit's own CONTAINS children are
+        procedures of this unit too.
+
+        This exists because "is this name a variable or a procedure" cannot be
+        answered from the name: ``AND`` and ``OR`` are Fortran intrinsics *and*
+        the statement functions gap_xfldef defines, and ``PRESENT`` is an
+        intrinsic that must never be minted as a variable when called.  The
+        program's own definitions decide.
+        """
+        procs: Set[str] = set()
+        for stmt in (getattr(hu, 'body', None) or []):
+            if not (isinstance(stmt, HirAssignment)
+                    and getattr(stmt, 'is_stmt_func', False)):
+                continue
+            _target = getattr(stmt, 'target', None)
+            _n = getattr(_target, 'name', '')
+            if isinstance(_n, str) and _n:
+                procs.add(_n.lower())
+        for child in (getattr(hu, 'contains', None) or []):
+            if getattr(child, 'name', ''):
+                procs.add(child.name.lower())
+        return procs
+
     def _type_undeclared_vars(self, all_refs: Set[str], declared: Set[str],
                               func_call_names: Set[str],
                               unit_external: Set[str],
                               rules: Dict[str, Tuple[str, int]],
                               flags: TypeMappingFlags,
                               cray_ptr_names: Set[str], hu: HirUnit,
-                              first_locs: Dict[str, SourceLocation]) -> Dict[str, CppType]:
+                              first_locs: Dict[str, SourceLocation],
+                              unit_defined_procs: Optional[Set[str]] = None
+                              ) -> Dict[str, CppType]:
         """Compute implicit types for undeclared variables (Step 4)."""
+        _defined_procs = unit_defined_procs or set()
         unit_types: Dict[str, CppType] = {}
         for vname in sorted(all_refs):
             if vname in declared or vname in func_call_names:
+                continue
+            if vname in _defined_procs:
+                # This unit DEFINES a procedure of this name (a statement
+                # function, or a CONTAINS child).  It is not a variable, and
+                # minting one shadows the definition — ``f2c_i4 and_ = {0};``
+                # against the emitter's ``auto and_ = [&](...)`` is
+                # 'redefinition of and_'.
                 continue
             if vname in unit_external:
                 # A per-unit EXTERNAL declaration names a procedure, not a
@@ -632,16 +674,30 @@ class ImplicitResolverPass(Pass):
                 result.add(expr.name.lower())
                 ImplicitResolverPass._record_loc(first_locs, expr.name, stmt)
         elif isinstance(expr, HirFunctionCall) and not expr.is_intrinsic:
-            # A procedure reference: it IS a name this unit uses (so it needs
-            # a symbol for the fallback declaration), but it is NOT a variable
-            # — see the note above about shadowing an intrinsic.  An INTRINSIC
-            # name is filtered by NAME as well as by the flag, because
-            # ``is_intrinsic`` is set from the parse node and is False for
-            # inline-handled intrinsics like PRESENT that codegen special-cases
-            # by name (expr_hir.py: the PRESENT intrinsic passes the void*
-            # directly).  Collecting it minted ``f2c_r4 present_ = {0};``
-            # above ``present_(_p_y)`` — 36 CPP_BUILD_FAIL in the full e2e.
-            if expr.name and expr.name.upper() not in INTRINSIC_NAMES:
+            # A procedure reference: it IS a name this unit uses, so record it
+            # — whether it needs a *symbol* is decided later, by whether this
+            # unit DEFINES a procedure of that name (see _type_undeclared_vars
+            # and unit_defined_procs), not by its spelling.
+            #
+            # It must be recorded unconditionally.  Two failures bracket this
+            # line and a NAME-keyed test cannot separate them:
+            #
+            #   * filtering by ``INTRINSIC_NAMES`` (round 24, 010490b3) stopped
+            #     the blank name-read from minting a variable for the intrinsic
+            #     PRESENT — ``f2c_r4 present_ = {0};`` shadowing ``present_()``,
+            #     36 CPP_BUILD_FAIL.  But ``AND``/``OR`` are intrinsic names
+            #     AND the statement functions gap_xfldef defines, so the filter
+            #     dropped them too: ``f2c_i4 and_ = {0};`` then collided with
+            #     the emitter's ``auto and_ = [&](...)`` — 'redefinition of
+            #     and_', 4 CPP_BUILD_FAIL (round-24 regression).
+            #   * dropping the filter without the unit-definition check brings
+            #     ``present_`` straight back.
+            #
+            # A name-keyed filter and a name-keyed exempter are the same
+            # mistake with opposite signs.  The discriminator below is a
+            # definition in this unit, which is a property of the program, not
+            # of the name.
+            if expr.name:
                 result.add(expr.name.lower())
                 func_names.add(expr.name.lower())
         # EVERY sub-expression, through the class-keyed authority.  The

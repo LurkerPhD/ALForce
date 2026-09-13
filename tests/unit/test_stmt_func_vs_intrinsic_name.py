@@ -136,10 +136,12 @@ def test_statement_function_named_like_an_intrinsic_is_not_a_variable(tmp_path):
 
 
 INTRINSIC_CALL = """\
-      PROGRAM GAP_PRESENT_CALL
+      SUBROUTINE SHOW(X, Y)
+      INTEGER X, Y
+      OPTIONAL Y
       LOGICAL F
-      F = PRESENT(1)
-      PRINT *, F
+      F = PRESENT(Y)
+      PRINT *, F, X
       END
 """
 
@@ -147,8 +149,18 @@ INTRINSIC_CALL = """\
 def test_a_true_intrinsic_call_still_mints_no_variable(tmp_path):
     """The other side of the axis, and the reason a name-keyed filter was
     there: a call to the real intrinsic PRESENT must NOT produce a variable
-    (which shadowed ``present_()`` for 36 CPP_BUILD_FAIL in round 24)."""
+    (which shadowed ``present_()`` for 36 CPP_BUILD_FAIL in round 24).
+
+    The fixture is deliberately a VALID program — ``PRESENT`` takes an
+    optional dummy, so the earlier ``F = PRESENT(1)`` form is not legal
+    Fortran and would have passed this test vacuously (the pipeline mints no
+    variable for a program it cannot lower anyway).  Verified legal by
+    ``gfortran -c``.
+    """
     cpp = _run_pass_on(INTRINSIC_CALL, tmp_path)
+    assert "present_(y)" in cpp, (
+        f"the PRESENT call did not lower to the intrinsic's own function, so "
+        f"this test would be vacuous:\n{cpp}")
     assert "present_ = {0}" not in cpp and "f2c_r4 present_" not in cpp, (
         f"a call to the intrinsic PRESENT minted a variable that shadows the "
         f"intrinsic's own C++ function:\n{cpp}")

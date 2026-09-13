@@ -226,6 +226,27 @@ def _collect_from_unit(body) -> set:
     return result
 
 
+def _types_from_unit(body) -> set:
+    """The names the pass would MINT AS VARIABLES for this unit.
+
+    Collection and typing are two different questions — "does the unit
+    reference this name" vs "does it become a typed variable" — and the
+    round-24 regression lived in the gap between them (a name collected and
+    then dropped from ``func_call_names`` was minted by typing).
+    """
+    from src.hir.nodes import HirUnit, HirUnitKind
+    from src.type_mapping import TypeMappingFlags
+    hu = HirUnit(kind=HirUnitKind.PROGRAM, name="p", body=list(body))
+    refs: set = set()
+    func_names: set = set()
+    first_locs: dict = {}
+    ImplicitResolverPass._collect_var_refs_from_body(
+        hu.body, refs, func_names, first_locs)
+    return set(ImplicitResolverPass()._type_undeclared_vars(
+        refs, set(), func_names, set(), {}, TypeMappingFlags(), set(), hu,
+        first_locs, unit_defined_procs=ImplicitResolverPass._collect_defined_procs(hu)))
+
+
 def test_do_while_condition_is_reachable_from_the_statement_dispatcher():
     """``DO WHILE (n < limit)`` with ``limit`` nowhere else."""
     assert "limit" in _collect_from_unit(
@@ -244,7 +265,7 @@ def test_construct_heads_are_reachable_from_the_statement_dispatcher():
 
 # ── a CALL's name is a procedure, not a variable ─────────────────────────
 
-def test_a_call_name_is_not_collected_as_a_variable():
+def test_a_call_name_is_not_minted_as_a_variable():
     """Collecting an INTRINSIC call's name as a variable mints a symbol for it
     and the declaration then shadows the intrinsic itself:
 
@@ -255,13 +276,27 @@ def test_a_call_name_is_not_collected_as_a_variable():
     regression of my round-24 rewrite, caught only by the full e2e
     (36 CPP_BUILD_FAIL across optional_arg / using_intrinsics / gap_mapfns_entry
     and friends), which is the whole reason the gate is not optional.
+
+    NOTE on what this asserts.  The *collector* does record the name (a
+    procedure reference is a name the unit uses); what must not happen is the
+    name becoming a **typed variable**.  The first round-24 fix put a
+    name-keyed ``INTRINSIC_NAMES`` filter right here, and that filter is what
+    later broke ``gap_xfldef`` (``AND``/``OR`` are intrinsic names AND the
+    statement functions it defines) — see
+    ``test_stmt_func_vs_intrinsic_name.py``.  The discriminator now lives in
+    typing (``_collect_defined_procs``), so this test checks the emitted TYPES,
+    which is the behaviour that matters, not the set membership that was the
+    old mechanism.
     """
     names = _collect_from_unit([HirIf(condition=HirFunctionCall(
         name="present", args=[HirVariable(name="y")]))])
-    assert "present" not in names, (
-        "an intrinsic call's name was collected as a variable — the generated "
-        "declaration will shadow the function")
     assert "y" in names, "the call's argument must still be collected"
+    types = _types_from_unit([HirAssignment(
+        target=HirVariable(name="f"),
+        value=HirFunctionCall(name="present", args=[HirVariable(name="y")]))])
+    assert "present" not in types, (
+        "the intrinsic call's name was MINTED AS A VARIABLE — the generated "
+        f"declaration will shadow the intrinsic function: {types}")
 
 
 def test_a_user_function_is_still_collected_as_a_call():

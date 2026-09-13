@@ -2204,36 +2204,49 @@ class LowerToCppIRPass(Pass):
         return expr
 
     @staticmethod
-    def _scan_goto_targets(stmts: List[Any], targets: Set[int]) -> None:
-        """Collect GOTO/ArithmeticIf/alt-return label targets from a statement list."""
-        from src.hir.nodes import (HirGoto, HirArithmeticIf, HirCall)
+    def _scan_goto_targets(stmts: List[Any], targets: Set[int],
+                           assigned_targets: Optional[Dict[str, Set[int]]] = None) -> None:
+        """Collect GOTO/ArithmeticIf/alt-return label targets from a statement list.
+
+        Every container comes from the HIR authority.  The hand-written list
+        that used to be here omitted ``default_body`` and ``elsewhere``, so a
+        GOTO inside a CASE DEFAULT block or an ELSEWHERE branch contributed
+        no target: the tail segment holding its label was then not pulled
+        back into the main body, while the assigned-GOTO switch still emitted
+        ``goto label_N`` — ``error: label 'label_N' used but not defined``
+        (round-24 audit, F-6).
+
+        ``assigned_targets`` closes an asymmetry with ``entry_hir``'s scanner:
+        a bare ``GOTO var`` names no labels, so without the flow-analysis map
+        of what was ever ASSIGNed to ``var`` its targets were absent here.
+        ``_enter_unit_context`` populates ``self._unit_flow`` before the main
+        body is prepared, so the caller passes ``self._unit_flow.assigned_targets``.
+        """
+        from src.hir.nodes import (HirGoto, HirArithmeticIf, HirCall,
+                                   CONSTRUCT_BODY_ATTRS)
         for _s in stmts:
             if isinstance(_s, HirGoto):
                 if _s.target_label:
                     targets.add(_s.target_label)
                 if _s.computed_labels:
                     targets.update(_s.computed_labels)
+                if _s.is_assigned and _s.label_variable and assigned_targets:
+                    targets.update(assigned_targets.get(
+                        _s.label_variable.lower(), set()))
             elif isinstance(_s, HirArithmeticIf):
                 targets.update([_s.neg_label, _s.zero_label, _s.pos_label])
             elif isinstance(_s, HirCall) and _s.alt_return_labels:
                 targets.update(_s.alt_return_labels)
-            if hasattr(_s, 'then_body') and isinstance(_s.then_body, list):
-                LowerToCppIRPass._scan_goto_targets(_s.then_body, targets)
-            if hasattr(_s, 'else_body') and isinstance(_s.else_body, list):
-                LowerToCppIRPass._scan_goto_targets(_s.else_body, targets)
-            if hasattr(_s, 'else_if_blocks') and isinstance(_s.else_if_blocks, list):
-                for _eif in _s.else_if_blocks:
-                    if hasattr(_eif, 'body') and isinstance(_eif.body, list):
-                        LowerToCppIRPass._scan_goto_targets(_eif.body, targets)
-            if hasattr(_s, 'body') and isinstance(_s.body, list):
-                LowerToCppIRPass._scan_goto_targets(_s.body, targets)
-            if hasattr(_s, 'cases') and isinstance(_s.cases, list):
-                for _c in _s.cases:
-                    if hasattr(_c, 'body') and isinstance(_c.body, list):
-                        LowerToCppIRPass._scan_goto_targets(_c.body, targets)
+            for _attr in CONSTRUCT_BODY_ATTRS:
+                _block = getattr(_s, _attr, None)
+                if isinstance(_block, list):
+                    LowerToCppIRPass._scan_goto_targets(
+                        _block, targets, assigned_targets)
 
     @staticmethod
-    def _prepare_main_body(hu: Any) -> List[Any]:
+    def _prepare_main_body(hu: Any,
+                           assigned_targets: Optional[Dict[str, Set[int]]] = None,
+                           ) -> List[Any]:
         """Trim the main body when ENTRY points exist.
 
         Entry-specific functions are created separately by lower_entry().
@@ -2257,7 +2270,8 @@ class LowerToCppIRPass(Pass):
             _extra_indices = set(range(first_entry_idx, len(hu.body)))
         else:
             _main_goto_targets: set = set()
-            LowerToCppIRPass._scan_goto_targets(main_body, _main_goto_targets)
+            LowerToCppIRPass._scan_goto_targets(main_body, _main_goto_targets,
+                                               assigned_targets)
             _changed = True
             while _changed:
                 _changed = False
@@ -2267,7 +2281,8 @@ class LowerToCppIRPass(Pass):
                         _visited.add(_lbl)
                         for _j in range(_i, len(hu.body)):
                             _extra_indices.add(_j)
-                            LowerToCppIRPass._scan_goto_targets([hu.body[_j]], _main_goto_targets)
+                            LowerToCppIRPass._scan_goto_targets(
+                                [hu.body[_j]], _main_goto_targets, assigned_targets)
                             if isinstance(hu.body[_j], HirReturn):
                                 break
                         _changed = True
@@ -2857,7 +2872,9 @@ class LowerToCppIRPass(Pass):
                               declared: Dict[str, CppType]
                               ) -> Tuple[List[CppStatement], Set[str]]:
         """Lower the unit's main body and pre-scan ASSIGN variables."""
-        main_body = self._prepare_main_body(hu)
+        _uf = getattr(self, '_unit_flow', None)
+        main_body = self._prepare_main_body(
+            hu, getattr(_uf, 'assigned_targets', None))
         body = self._lower_hir_body(main_body, hu, ctx, declared)
         # Pre-scan for ASSIGN/assigned-GOTO → collect _f2c_assign_{var} names.
         # FlowAnalysisPass collects these variables recursively (walking into

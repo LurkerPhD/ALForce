@@ -21,33 +21,35 @@ from src.cpp_ir.nodes import (
     CppStatement, CppCompound, CppFor, CppWhile, CppIf,
     CppGoto, CppSwitch, CppWriteStmt, CppReadStmt, CppOpenStmt,
     CppCloseStmt, CppInquireStmt, CppRewindStmt, CppBackspaceStmt,
-    CppEndfileStmt,
+    CppEndfileStmt, cpp_stmt_body_attrs,
 )
 
 
 def body_has_goto_to(stmts: List[CppStatement], target_label: int) -> bool:
     """Check if any CppGoto (recursive) targets the given label.
 
-    Traverses CppCompound, CppFor, CppWhile, CppIf, and CppSwitch bodies.
+    Every container is reached through ``cpp_stmt_body_attrs`` — the CppIR
+    authority — rather than a hand-written list.  The list that used to be
+    here covered CppCompound/CppFor/CppWhile/CppIf/CppSwitch and omitted
+    CppWhereStmt, CppForallStmt and CppLambda, so a GOTO inside a WHERE arm
+    was invisible; the caller (``_lower_hir_do``) then stripped the DO's
+    terminal label while the emitted C++ still jumped to it:
+
+        error: label 'label_30' used but not defined
+
+    and the unit was reported as converted without error (round-24 audit,
+    F-6 — reproduced end to end through the ENTRY loader).
+
+    ``cpp_ir`` may not import ``src.hir`` (layer contract, pyproject.toml), so
+    this reads the CppIR authority; that is same-layer and free.
     """
     for s in stmts:
         if isinstance(s, CppGoto) and s.label == target_label:
             return True
-        if isinstance(s, CppCompound) and body_has_goto_to(s.stmts, target_label):
-            return True
-        if isinstance(s, CppFor) and body_has_goto_to(s.body, target_label):
-            return True
-        if isinstance(s, CppWhile) and body_has_goto_to(s.body, target_label):
-            return True
-        if isinstance(s, CppIf):
-            if body_has_goto_to(s.then_body, target_label):
+        for _attr in cpp_stmt_body_attrs(s):
+            _block = getattr(s, _attr, None)
+            if _block and body_has_goto_to(_block, target_label):
                 return True
-            if body_has_goto_to(s.else_body, target_label):
-                return True
-        if isinstance(s, CppSwitch):
-            for c in s.cases:
-                if body_has_goto_to(c.body, target_label):
-                    return True
     return False
 
 

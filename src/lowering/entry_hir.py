@@ -125,9 +125,15 @@ def _hir_scan_goto_targets(hir_stmts: List[Any], targets: Set[int],
                            assigned_targets: Optional[Dict[str, Set[int]]] = None) -> None:
     """Recursively collect GOTO/alt-return label targets from HIR statements.
 
-    Descends into HirIf (then_body, else_if_blocks, else_body),
-    HirDoLoop (body), HirSelectCase (cases), HirArithmeticIf,
-    and HirCall alt-return labels.
+    Descends into EVERY container the HIR authority names — ``HirIf``
+    (then_body, else_if_blocks, else_body), ``HirDoLoop`` (body),
+    ``HirSelectCase`` (cases AND default_body), ``HirWhere`` (body AND
+    elsewhere) — plus ``HirArithmeticIf`` and ``HirCall`` alt-return labels.
+
+    The container list used to be hand-written here and omitted
+    ``default_body`` and ``elsewhere``, so a GOTO inside a CASE DEFAULT
+    block or an ELSEWHERE branch was not collected and the label it targets
+    was dropped from the continuation set (round-24 audit, F-6).
 
     An assigned GOTO without a label list (``GOTO var``) carries no explicit
     targets — the possible labels are exactly those ever ASSIGNed to the
@@ -135,7 +141,11 @@ def _hir_scan_goto_targets(hir_stmts: List[Any], targets: Set[int],
     (var → {label, ...}).  That flow-analysis result is the semantic
     authority for the target set, so it is threaded through here.
     """
-    from src.hir.nodes import HirGoto, HirArithmeticIf, HirCall
+    # Imported from src.hir.nodes, NOT src.passes.hir_utils: `lowering` must
+    # not import `passes` (layer contract), and the authority is defined on
+    # the HIR layer that owns the node shape anyway.
+    from src.hir.nodes import (HirGoto, HirArithmeticIf, HirCall,
+                               CONSTRUCT_BODY_ATTRS)
     for s in hir_stmts:
         if isinstance(s, HirGoto):
             if s.target_label:
@@ -155,20 +165,10 @@ def _hir_scan_goto_targets(hir_stmts: List[Any], targets: Set[int],
                 targets.add(s.pos_label)
         elif isinstance(s, HirCall) and s.alt_return_labels:
             targets.update(s.alt_return_labels)
-        if hasattr(s, 'then_body') and isinstance(s.then_body, list):
-            _hir_scan_goto_targets(s.then_body, targets, assigned_targets)
-        if hasattr(s, 'else_body') and isinstance(s.else_body, list):
-            _hir_scan_goto_targets(s.else_body, targets, assigned_targets)
-        if hasattr(s, 'else_if_blocks') and isinstance(s.else_if_blocks, list):
-            for eif in s.else_if_blocks:
-                if hasattr(eif, 'body') and isinstance(eif.body, list):
-                    _hir_scan_goto_targets(eif.body, targets, assigned_targets)
-        if hasattr(s, 'body') and isinstance(s.body, list):
-            _hir_scan_goto_targets(s.body, targets, assigned_targets)
-        if hasattr(s, 'cases') and isinstance(s.cases, list):
-            for c in s.cases:
-                if hasattr(c, 'body') and isinstance(c.body, list):
-                    _hir_scan_goto_targets(c.body, targets, assigned_targets)
+        for _attr in CONSTRUCT_BODY_ATTRS:
+            _block = getattr(s, _attr, None)
+            if isinstance(_block, list):
+                _hir_scan_goto_targets(_block, targets, assigned_targets)
 
 
 def _fix_entry_array_extents(atype: CppArrayType,

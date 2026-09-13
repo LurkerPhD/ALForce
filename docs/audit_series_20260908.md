@@ -3572,3 +3572,103 @@ bulk-echo 上的 8 个回归**（那才是 620 处的面）。后者是下一个
 - 局部数组的 API 面 = 整数组运算 + 截面 + 归约 + 传参 + 广播，
   `fixed_arr` 只提供了后三者的子集；这个缺口是**面**不是**点**，
   按名字/按方法逐个补会一直漏。
+
+---
+
+## Round 27 续 — 对拍矩阵落地，收敛判据第一次可判定
+
+**背景**：round-27 报告自己写着「`docs/` 与 `tests/` 里没有对拍 XFAIL 清单文件，
+收敛条件 4.2 因此不可判定 —— 待建」。这一轮把它建起来了。
+
+### #50 对拍矩阵 + XFAIL 清单（`be195cb2`）
+
+**两个权威 + 交叉积计算**，不是手列：
+
+- `DESCRIPTOR_FORMS`：12 个编辑描述符（E/D/F/G/ES/EN/1PE/2PE/-1PE/I/L/A）
+- 值类表：zero / negzero / normal / subnormal / extreme / midpoint /
+  carry / Inf / NaN ……
+- 宽度格 `[8,9,10,12,15,20,25]` × 位数格 `[1,2,4,6,10]`
+- **4952 格**，一次 gfortran + 管线 + g++ 构建跑完，逐行比对，每条差异自带坐标
+
+**gfortran 自己不接受的格子由声明的谓词排除**（无参考可比就没有对拍可言）：
+`Ew.0` 旧规则 + 本轮实测的**负比例因子规则**：
+
+```
+k=+1/+2  d>=1  ok      k=-1  d=1   ABORT      k=-2  d<=2  ABORT
+                       k=-3  d<=3  ABORT
+```
+
+即 `kP<0` 要求 `d > |k|`，否则 gfortran 报
+`Scale factor out of range in format specifier 'E' or 'D'`。
+
+**XFAIL 清单双向校验**，所以不会腐烂：条目变绿 → 报错要求删除；
+新差异 → 报错要求登记。**空是目标**，删条目只能靠修好，不能靠裁剪矩阵。
+
+**第一次跑的结果：4952 格里 378 格有差异。** 这不是 378 个独立缺陷 ——
+交叉积的意义正在于把它们聚成根因：
+
+| 描述符 | 格数 | 根因 |
+|---|---|---|
+| `EN` | 196 | 工程格式**未实现**，落到 E 路径 |
+| `F` | 86 | 字段溢出**从不填星号** |
+| `G` | 68 | 同上（外加零的 `.000` 紧凑形） |
+| `1PE`/`2PE` | 14 | 同上 |
+| `L` | 6 | 内部 WRITE 路径输出原始字节 |
+| `ES` | 5 | 丢前导 0 |
+| `A` | 2 | 不按字段宽度截断 |
+| `I` | 1 | 溢出 |
+
+**实测样本**（这就是没被测试集覆盖到的东西）：
+
+```
+F8.10  on 0.0     gfortran "********"        generated "0.0000000000"
+F8.6   on -0.0    gfortran "-.000000"        generated "-0.000000"
+EN12.4 on 12.345  gfortran " 12.3450E+00"    generated "  1.2345E+01"
+ES9.4  on 0.0     gfortran "*********"       generated ".0000E+00"
+L1     on .TRUE.  gfortran "T"               generated "\x01"
+A2     on 'ABCDEFGHIJ'  gfortran "AB"        generated "ABCDEFGHIJ"
+```
+
+### (b) 类：I/O 说明符权威（`86889133`）
+
+round-27 发现 1 与 4 是**同一形状**：说明符集合被手写在多个消费点且已经漂移。
+
+**根因比发现的更深**：`IoStatement` 自己就不是完整权威 —— 9 个说明符
+（`pos_var`/`size_var`/`action_var`/`position_var`/`delim_var`/`pad_var`/
+`unformatted_var`/`stream_var`/`iolength_expr`）由 parser 用 `setattr` 动态塞入，
+**不在 `dataclasses.fields()` 里**。所以「从节点推导」这条守卫路线此前
+**在原理上就不可行** —— 不是没人写，是写不出来。
+
+- `IoStatement` 补全这 9 个声明 → 节点成为可推导的权威
+- `src/io_specifiers.py`：`INQUIRE_RESULT_VARS` 从字段**推导**
+- 消费点改为**读权威**（`implicit_resolver` 的手写 12 项、`parser` 的
+  `spec_map` 第四份副本、`_CHAR_EXPR_IO_SPECS` 本地定义全部移除）
+- 守卫四段齐全（派生/双向/非平凡下界/无陈旧名），**双向变异验证**：
+  回退成手写清单 → 开火；往节点加一个未登记成员 → 开火
+- 守卫立刻抓出真实漂移：**`implicit_resolver` 只认识 22 个里的 11 个**
+
+（这一条与 [[guard-must-not-share-the-defects-shape]] 是同一族的正解：
+先把权威补成真的可推导，守卫才可能不与被查对象同形。）
+
+### (c) 类：L 描述符（`11be311f`，红测试 `0f6b0997`）
+
+**内部 WRITE 路径**（`sprintf_builder`，写 CHARACTER 变量）没有 LOGICAL 分支，
+于是 `bool`/`f2c_l4` 落到算术分支的 `%c`，把值当**字符码**打印：
+
+```
+WRITE(S,'(L1)') .TRUE.    gfortran "T"    generated "\x01"
+WRITE(S,'(L1)') .FALSE.   gfortran "F"    generated "\x00"（并截断整个记录）
+```
+
+**外部 WRITE 路径**（`write_builder::write_one_fmt`）一直是对的 ——
+所以一个只往 unit 写 LOGICAL 的语料永远看不见它。这正是
+[[green-suite-means-coverage-not-closure]] 说的：覆盖面不等于闭合。
+
+覆盖了 L1/L2/L4/L10 × 变量/表达式/字面量 × 有无字面量前缀 × 两条路径。
+
+### 仍未修（下一条工作队列）
+
+`EN` 196 格（已定位：`\x01N` 在 `fortran_marker_to_string` 里被
+`eff_scale = 1` 当成 ES 处理，工程记数格式化器**根本不存在**）、
+字段溢出填星号 ~190 格、`ES` 前导 0、`A` 按宽截断。
+改 `src/runtime/write.h` 必须跟真实语料 CPU A/B + 门禁。

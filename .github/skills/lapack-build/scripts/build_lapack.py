@@ -616,14 +616,28 @@ def _find_source_path(overlay_dir: Path, stem: str) -> Path | None:
 
 
 def _find_cpp_destination(overlay_dir: Path, stem: str) -> Path | None:
-    want = Path(stem).stem.lower()
-    for base in ('SRC', 'BLAS/SRC'):
-        d = overlay_dir / base
-        if not d.is_dir():
-            continue
-        for p in d.rglob('*.cpp'):
-            if p.stem.lower() == want:
-                return p
+    """Locate *stem*'s .cpp in the overlay, honouring its directory.
+
+    *stem* is a state key (``INSTALL/ilaver.f``, ``TESTING/LIN/chkxer.f``), so
+    its own directory is the answer and no search is needed.  Searching a
+    fixed ('SRC', 'BLAS/SRC') pair instead answered ``None`` for every stem
+    outside those two — so ``_restore_overlay_stem`` gave up on it and the
+    overlay kept the ``.cpp`` of a stem that had left the PASS set, which is
+    the contamination that function exists to prevent.  INSTALL's ``ilaver``
+    is the case that surfaced it: its ``.cpp`` was never found, never
+    removed, and the CMake token that names it never reverted.
+
+    A basename fallback is kept for callers that pass a bare stem, but only
+    when it names ONE file: the whole point of keying by path is that a
+    homonym must not be answered for by another directory's conversion.
+    """
+    rel = Path(stem)
+    direct = overlay_dir / rel.parent / f'{rel.stem}.cpp'
+    if direct.is_file():
+        return direct
+    hits = [p for p in overlay_dir.rglob(f'{rel.stem}.cpp') if p.is_file()]
+    if len(hits) == 1:
+        return hits[0]
     return None
 
 

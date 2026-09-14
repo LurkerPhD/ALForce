@@ -18,6 +18,7 @@ the bisect progresses.
 
 import json
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -497,6 +498,50 @@ def _fix_bad_stem(ctx, key: str) -> str:
     return ctx.fix_outcome
 
 
+def _global_build_failure(ctx, batch) -> str | None:
+    """The build error when it is a global one, else None.
+
+    A batch build that fails *before it reaches the batch's own code* says
+    nothing about those stems: splitting smaller cannot clear it, so the
+    bisect would walk to single stems and mark innocent ones bad.  LAPACK
+    2026-09-14: every batch died at CMake configure with
+
+        CMake Error at .../INSTALL/CMakeLists.txt:14 (add_executable):
+          Cannot find source file: second_INT_ETIME.f
+
+    and eight levels of splitting took 31 seconds total (a real configure +
+    build takes minutes) before recording 45 single-stem fallbacks.
+
+    The test is *attribution*, not a pattern list of CMake phrasings: the
+    failure names files, and it is global when none of the names is a stem
+    of this batch.  `Cannot find source file: X` where X *is* in the batch
+    is ordinary and must keep bisecting — that is the case a retired stem
+    creates, and finding it is the point of the bisect.  A compile error
+    always names the translation unit it failed on (``a.cpp:12:5``), which
+    is the batch's, so it is never mistaken for global.
+    """
+    output = ctx.output or ''
+    if not output:
+        return None
+    # Names the build mentioned as files.  Both the extension-ful CMake
+    # spelling (second_INT_ETIME.f) and the object spelling (alareq.cpp.o)
+    # reduce to a stem.
+    mentioned = {m.lower() for m in re.findall(
+        r'([A-Za-z0-9_.+-]+)\.(?:cpp|f90|f95|f03|f08|'
+        r'f77|for|F90|F77|FOR|f|F)\b', output, re.IGNORECASE)}
+    if not mentioned:
+        return None
+    batch_stems = {Path(k).stem.lower() for k in batch}
+    if mentioned & batch_stems:
+        return None                     # the error IS about this batch
+    # The error names files but none of them is in this batch: the build
+    # failed on something the batch does not contain.
+    first = next((ln.strip() for ln in output.splitlines()
+                  if ln.strip().startswith(('CMake Error', 'FAILED:',
+                                            'error:', 'Error'))), '')
+    return first or 'build failed before reaching the batch'
+
+
 def _fallback_to_fortran(ctx, key: str) -> None:
     """Retire a stem's C++ artifacts so the build compiles it as Fortran.
 
@@ -606,6 +651,29 @@ def bisect_batch_classify(ctx) -> str:
             f"— {len(batch)} stems failed by TIMEOUT only — retrying once "
             f"to rule out timing variance", action=Action.WARN)
         return NEXT
+
+    # A build that failed before reaching the batch's own code cannot be
+    # narrowed by splitting: every sub-batch will fail the same way, and the
+    # recursion ends by marking innocent single stems bad.  LAPACK
+    # 2026-09-14 walked 8 levels in 31 seconds on one CMake configure error
+    # and recorded 45 single-stem fallbacks.  Stop and report the real cause
+    # instead — the EDD fix flow must be aimed at the build, not at a stem.
+    if not ctx.build_ok:
+        global_error = _global_build_failure(ctx, batch)
+        if global_error:
+            ctx.bisect_global_failures = getattr(
+                ctx, 'bisect_global_failures', []) + [global_error]
+            _emit_event(ctx, _batch_event(
+                'global_failure', detail=global_error[:400]))
+            log.action(
+                f"build failed for a reason that names none of this batch's "
+                f"{len(batch)} stem(s) — not bisectable: {global_error[:200]}",
+                action=Action.ERROR)
+            log.action(
+                "a global build/config error is not a bad apple; fix the "
+                "build (or the tree it reads) and re-run — refusing to blame "
+                "individual stems", action=Action.ERROR)
+            return ABORT
 
     if passed:
         # Guard against false clean: a green build whose batch stems never

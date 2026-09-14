@@ -331,30 +331,65 @@ def test_finit_local_zero_zeroes_locals(tmp_path):
         "but the declaration is uninitialized:\n" + "\n".join(decls))
 
 
+def _emit_and_build(tmp_path, tag: str, source: str):
+    """Generate *source* under --finit-local-zero and compile the result.
+
+    Returns (code, compile_result) so each case can assert on both the
+    emitted declaration and whether it actually builds.
+    """
+    src = tmp_path / f"{tag}.f90"
+    src.write_text(source)
+    out = tmp_path / f"o_{tag}"
+    r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
+              str(src), "-o", str(out), "--finit-local-zero"])
+    assert r.returncode == 0, r.stderr[-1500:]
+    cpps = list(out.rglob("*.cpp"))
+    assert cpps, f"no .cpp emitted for {tag}"
+    code = "\n".join(p.read_text() for p in cpps)
+    exe = tmp_path / f"{tag}_exe"
+    r = _run(["g++", "-std=c++17", "-O1", "-I", str(out),
+              "-I", str(out / "runtime")] + [str(p) for p in cpps]
+             + ["-o", str(exe), "-lpthread"])
+    return code, r
+
+
 def test_finit_local_zero_covers_multidim(tmp_path):
     """The rank>=2 fill constructor is reachable from real lowering."""
-    src = tmp_path / "md.f90"
-    src.write_text(
+    code, r = _emit_and_build(
+        tmp_path, "md",
         "program pm\n"
         "  implicit none\n"
         "  real*8 :: a(3, 4)\n"
         "  write(*,'(F8.2)') sum(a)\n"
         "end program pm\n")
-    out = tmp_path / "o_md"
-    r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
-              str(src), "-o", str(out), "--finit-local-zero"])
-    assert r.returncode == 0, r.stderr[-1500:]
-    cpp = next(out.rglob("*.cpp"))
-    code = cpp.read_text()
     assert re.search(r"f2c::arr<f2c_r8, 2> a\(\{3, 4\}, f2c_r8\{\}\)", code), (
         "rank-2 local was not emitted with the multi-dim fill "
         "constructor:\n" + "\n".join(
             ln for ln in code.splitlines() if " a(" in ln))
-    exe = tmp_path / "md_exe"
-    r = _run(["g++", "-std=c++17", "-O1", "-I", str(out),
-              "-I", str(out / "runtime"), str(cpp), "-o", str(exe),
-              "-lpthread"])
-    assert r.returncode == 0, f"generated C++ did not compile:\n{r.stderr[:800]}"
+    assert r.returncode == 0, f"generated C++ did not compile:\n{r.stderr[:1200]}"
+
+
+def test_finit_local_zero_covers_multidim_character(tmp_path):
+    """The flag's zero-fill must not be limited to arithmetic element types.
+
+    gfortran's -finit-local-zero sets CHARACTER to null bytes, so a rank>=2
+    CHARACTER local needs the same treatment as a numeric one.  Emitting
+    the numeric-only fill constructor here would not compile at all --
+    which is exactly what a NASTRAN bulk-data declaration runs into.
+    """
+    code, r = _emit_and_build(
+        tmp_path, "charmd",
+        "program pc\n"
+        "  implicit none\n"
+        "  character*4 :: names(3,2)\n"
+        "  names(1,1) = 'ab'\n"
+        "  write(*,'(A)') names(1,1)\n"
+        "end program pc\n")
+    decls = [ln for ln in code.splitlines() if "names(" in ln and "f2c::arr" in ln]
+    assert decls, "the rank-2 CHARACTER local was not emitted"
+    assert r.returncode == 0, (
+        "the --finit-local-zero declaration for a rank>=2 CHARACTER local "
+        "does not compile:\n" + "\n".join(decls) + "\n" + r.stderr[:1200])
 
 
 def test_data_initializer_still_zeroes(tmp_path):

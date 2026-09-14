@@ -149,6 +149,7 @@ class PassContext:
     fortran_compiler: str = "gfortran"
     name_suffix: str = "_"
     fno_automatic: bool = False
+    finit_local_zero: bool = False
     source_map: bool = False
     # Per-file compiler flags (``compile_commands.json``).  Key is file_id.
     # Empty means the global flags above apply to every file.
@@ -312,6 +313,7 @@ class PassContext:
             fortran_compiler=config.get("fortran_compiler", "gfortran"),
             name_suffix=config.get("name_suffix", "_"),
             fno_automatic=config.get("saveall", False),
+            finit_local_zero=config.get("finit_local_zero", False),
             source_map=config.get("source_map", False),
         )
 
@@ -336,6 +338,7 @@ def flags_for_file(ctx: PassContext, file_id: str) -> FileCompileFlags:
             int_width=ctx.int_width,
             real_width=ctx.real_width,
             fno_automatic=ctx.fno_automatic,
+            finit_local_zero=ctx.finit_local_zero,
         )
     # fill unspecified values from the global fallback
     return FileCompileFlags(
@@ -343,6 +346,7 @@ def flags_for_file(ctx: PassContext, file_id: str) -> FileCompileFlags:
         int_width=f.int_width or ctx.int_width,
         real_width=f.real_width or ctx.real_width,
         fno_automatic=f.fno_automatic,
+        finit_local_zero=f.finit_local_zero,
         fixed_format=f.fixed_format,
         include_dirs=list(f.include_dirs),
     )

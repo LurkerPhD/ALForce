@@ -214,6 +214,11 @@ class CppArrayType(CppType):
     # the lowering layer decides when a declaration is a storage alias
     # (COMMON members) vs an owner (plain arrays).
     view_base: str = ""
+    # True → the declaration initializes every element to zero via the
+    # fill constructor (declaration = assignment).  Set by lowering ONLY
+    # under --finit-local-zero, mirroring gfortran's opt-in flag; the
+    # default (flag off) is gfortran's default — uninitialized locals.
+    zero_init: bool = False
 
 
 # ── String types ────────────────────────────────────────────────────

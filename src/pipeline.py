@@ -78,6 +78,7 @@ def run_step(step_name: str, script: str, work_dir: str,
              force: bool = False,
              int8: bool = False, real8: bool = False,
              fno_automatic: bool = False,
+             finit_local_zero: bool = False,
              fc: str = "gfortran", include_dirs: Optional[List[str]] = None,
              compile_commands: Optional[str] = None,
              quiet: bool = False, inplace: bool = False,
@@ -98,6 +99,7 @@ def run_step(step_name: str, script: str, work_dir: str,
             kwargs["int8"] = int8
             kwargs["real8"] = real8
             kwargs["fno_automatic"] = fno_automatic
+            kwargs["finit_local_zero"] = finit_local_zero
             kwargs["fc"] = fc
             kwargs["inplace"] = inplace
             kwargs["stop_after"] = stop_after
@@ -117,7 +119,8 @@ def run_step(step_name: str, script: str, work_dir: str,
 
     cmd = _build_step_cmd(step_name, script, work_dir, paths, config_path,
                           output_dir, include_dirs, fc, int8, real8,
-                          fno_automatic, inplace, force, compile_commands,
+                          fno_automatic, finit_local_zero, inplace, force,
+                          compile_commands,
                           source_map)
 
     if not quiet:
@@ -142,6 +145,7 @@ def _build_step_cmd(step_name: str, script: str, work_dir: str,
                     paths: Optional[List[str]], config_path: Optional[str],
                     output_dir: str, include_dirs: Optional[List[str]], fc: str,
                     int8: bool, real8: bool, fno_automatic: bool,
+                    finit_local_zero: bool,
                     inplace: bool, force: bool,
                     compile_commands: Optional[str] = None,
                     source_map: bool = False) -> List[str]:
@@ -172,6 +176,8 @@ def _build_step_cmd(step_name: str, script: str, work_dir: str,
             cmd.append("--real8")
         if fno_automatic:
             cmd.append("--fno-automatic")
+        if finit_local_zero:
+            cmd.append("--finit-local-zero")
         if inplace:
             cmd.append("--inplace")
         if source_map:
@@ -257,6 +263,8 @@ Examples:
     parser.add_argument("--fc", default="gfortran", help="Fortran compiler name (gfortran, ifort, etc.)")
     parser.add_argument("--fno-automatic", action="store_true",
                         help="All local variables are implicitly SAVE'd (gfortran -fno-automatic / ifort -save)")
+    parser.add_argument("--finit-local-zero", action="store_true",
+                        help="Initialize local INTEGER/REAL/COMPLEX to zero (gfortran -finit-local-zero); default off, matching gfortran")
     parser.add_argument("--inplace", action="store_true",
                         help="Generate .cpp/.h next to original .f source files")
     parser.add_argument("--include-dir", action="append", default=[],
@@ -374,6 +382,7 @@ def _run_pipeline_steps(args: argparse.Namespace, paths: List[str],
                 int8=args.int8,
                 real8=args.real8,
                 fno_automatic=args.fno_automatic,
+                finit_local_zero=args.finit_local_zero,
                 fc=args.fc,
                 include_dirs=args.include_dir,
                 compile_commands=args.compile_commands,

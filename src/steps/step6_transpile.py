@@ -120,6 +120,7 @@ def _run_pipeline_and_report(work_dir: str, output_dir: str, parse_result: dict,
                              source_paths: List[str],
                              int8: bool, real8: bool, fc: str,
                              fno_automatic: bool,
+                             finit_local_zero: bool = False,
                              stop_after: Optional[str] = None,
                              pass_filter: Optional[str] = None,
                              bisect_limit: Optional[int] = None,
@@ -134,6 +135,7 @@ def _run_pipeline_and_report(work_dir: str, output_dir: str, parse_result: dict,
     config = {
         "int_width": 8 if int8 else 4, "real_width": 8 if real8 else 4,
         "name_suffix": "_", "fortran_compiler": fc, "saveall": fno_automatic,
+        "finit_local_zero": finit_local_zero,
         "source_map": source_map,
     }
     ctx = PassContext.from_config(config)
@@ -218,7 +220,8 @@ _RUN_TRANSPILE_LOG_SETUP = False
 def run_transpile(work_dir: str, output_dir: str,
                  parse_result: Optional[dict] = None,
                  int8: bool = False, real8: bool = False,
-                 fno_automatic: bool = False, fc: str = "gfortran",
+                 fno_automatic: bool = False, finit_local_zero: bool = False,
+                 fc: str = "gfortran",
                  inplace: bool = False, stop_after: Optional[str] = None,
                  pass_filter: Optional[str] = None,
                  bisect_limit: Optional[int] = None,
@@ -248,6 +251,7 @@ def run_transpile(work_dir: str, output_dir: str,
     ctx, dc = _run_pipeline_and_report(
         work_dir, output_dir, parse_result, source_paths, int8, real8, fc,
         fno_automatic, stop_after=stop_after, pass_filter=pass_filter,
+        finit_local_zero=finit_local_zero,
         bisect_limit=bisect_limit, debug_pipeline=debug_pipeline,
         source_map=source_map, dump_ir=dump_ir)
 
@@ -312,13 +316,15 @@ def main() -> None:
     p.add_argument("--int8", action="store_true")
     p.add_argument("--real8", action="store_true")
     p.add_argument("--fno-automatic", action="store_true")
+    p.add_argument("--finit-local-zero", action="store_true")
     p.add_argument("--source-map", action="store_true",
                    help="Emit #line source-mapping directives in generated C++")
     p.add_argument("--fc", default="gfortran")
     args = p.parse_args()
     run_transpile(work_dir=args.work_dir, output_dir=args.output_dir,
         int8=args.int8, real8=args.real8,
-        fno_automatic=args.fno_automatic, fc=args.fc, inplace=args.inplace,
+        fno_automatic=args.fno_automatic, finit_local_zero=args.finit_local_zero,
+        fc=args.fc, inplace=args.inplace,
         source_map=args.source_map)
 
 

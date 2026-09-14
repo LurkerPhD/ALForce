@@ -199,7 +199,14 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
             lines.append("    " * indent
                          + f"{prefix}{cpp_type_str} {stmt.name}{init};{comment}")
         else:
-            init = f"({dim_args})"
+            # --finit-local-zero: declaration = assignment (fill ctor),
+            # mirroring gfortran's opt-in flag.  Default (flag off):
+            # uninitialized, exactly gfortran's default.
+            if cpp_type.zero_init:
+                elem_str = emit_type(cpp_type.element_type)
+                init = f"({{{dim_args}}}, {elem_str}{{}})"
+            else:
+                init = f"({dim_args})"
             lines.append("    " * indent
                          + f"{prefix}{cpp_type_str} {stmt.name}{init};{comment}")
     else:

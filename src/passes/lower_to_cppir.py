@@ -722,6 +722,7 @@ class LowerToCppIRPass(Pass):
             call_arg_hidden_counts=ctx_pass.call_arg_hidden_counts,
             int_width=file_flags.int_width,
             real_width=file_flags.real_width,
+            finit_local_zero=file_flags.finit_local_zero,
             fortran_compiler=file_flags.compiler,
             has_alt_return=getattr(self, '_current_has_alt_return', False),
             equiv_groups=self._current_unit_equiv_groups(ctx_pass),

@@ -113,6 +113,9 @@ class LowerContext:
     # ── ABI / type system ──
     int_width: int = 4
     real_width: int = 4
+    # gfortran -finit-local-zero (opt-in): locals zero-init at declaration.
+    # Default False = gfortran default = uninitialized locals.
+    finit_local_zero: bool = False
     fortran_compiler: str = "gfortran"
 
     # ── Pre-computed analysis data (populated by upstream passes) ──

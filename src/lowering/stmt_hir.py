@@ -4237,6 +4237,18 @@ def _decl_emit_var(vname: str, sym: Any, cpp_type: Any, safe_name: str, gs_fallb
             arr_type, ctx.external_module_use, ctx.file_id, ctx.unit_name,
             ctx.parent_unit_name, ctx.global_symbols, ctx.own_module_vars)
         init_str = expr_to_str(sym.init_value, ctx) if sym.init_value else None
+        # --finit-local-zero: declaration = assignment (zero fill), mirroring
+        # gfortran's opt-in flag.  Default (flag off): the owning constructors
+        # leave the array uninitialized, exactly gfortran's default.  Only an
+        # owning explicit-shape local without its own initializer qualifies —
+        # dummies are views, and an explicit init_value has its own semantics.
+        if (isinstance(arr_type, CppArrayType)
+                and getattr(ctx, 'finit_local_zero', False) and init_str is None
+                and not arr_type.view_base and not arr_type.is_c_array
+                and not arr_type.is_assumed_size and not arr_type.is_assumed_shape
+                and arr_type.extents
+                and vname not in (ctx.unit_param_names or set())):
+            arr_type.zero_init = True
         stmts.append(CppVarDecl(name=safe_name, type=arr_type, init=init_str))
         declared[vname] = arr_type
         # Array with initial value — fill all elements via scalar assignment.

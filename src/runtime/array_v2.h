@@ -105,6 +105,21 @@ bool _slice_contiguous(int R, const S& start, const E& end, const ST& step,
 // vector math), std::vector for non-arithmetic types (e.g.
 // f2c::fstring<N>) so all arrays use the same arr interface.
 // ═══════════════════════════════════════════════════════════════
+
+// ── Local-array initialization policy ──────────────────────────────
+// gfortran does NOT zero local arrays: -finit-local-zero is an opt-in
+// code-generation flag, and with it off a local array is plain
+// uninitialized memory (reading before writing is UB in Fortran too).
+// The owning constructors below therefore allocate WITHOUT initializing,
+// matching the reference build; `--finit-local-zero` is handled on the
+// conversion side, which emits the fill constructor (`declaration =
+// assignment`), exactly as gfortran's flag changes its code generation.
+// DATA-initializer semantics is defined Fortran behavior and keeps its
+// own zero-fill (arr(dims, initializer_list)).
+// Measured: the previous unconditional zero-fill (g++ lowered
+// resize+setZero to calloc) cost 1.23B instructions/deck vs the Fortran
+// reference's 0.18B at identical allocation counts.
+
 template<typename T, int N>
 struct arr {
     static constexpr bool _is_arithmetic_elem = _is_eigen_type_v<T>;
@@ -166,14 +181,20 @@ struct arr {
         return *this;
     }
 
-    // Owning: construct with dimensions, zero-initialized
+    // Owning: construct with dimensions, UNINITIALIZED.  This is the
+    // gfortran default (no -finit-local-zero): a local array is plain
+    // uninitialized memory, and reading before writing is UB exactly as in
+    // Fortran.  Zero-filling belongs to the --finit-local-zero conversion,
+    // which emits the fill constructor below (declaration = assignment);
+    // DATA-initializer semantics is defined Fortran behavior and keeps its
+    // own zero-fill.  Measured: the unconditional zero-fill (g++ lowered
+    // setZero to calloc) cost 1.23B instructions/deck vs the Fortran
+    // reference's 0.18B at identical allocation counts.
     explicit arr(std::array<int, N> dims) : _dims(dims) {
         int s = 1; for (auto d : dims) s *= d;
         _data.resize(s);
         _p = _data.data();
         _lb.fill(1);
-        if constexpr (_is_arithmetic_elem) _data.setZero();
-        else std::fill(_data.begin(), _data.end(), T{});
     }
 
     // Owning: construct with dimensions + lower bounds (Fortran non-1
@@ -185,19 +206,16 @@ struct arr {
         int s = 1; for (auto d : dims) s *= d;
         _data.resize(s);
         _p = _data.data();
-        if constexpr (_is_arithmetic_elem) _data.setZero();
-        else std::fill(_data.begin(), _data.end(), T{});
     }
 
-    // Owning: variadic dimension constructor
+    // Owning: variadic dimension constructor (uninitialized — see the
+    // dims ctor above for why).
     template<typename... D, std::enable_if_t<(sizeof...(D) == N) && (std::is_convertible_v<D, int> && ...), int> = 0>
     explicit arr(D... dims) : _dims{static_cast<int>(dims)...} {
         int s = 1; for (auto d : _dims) s *= d;
         _data.resize(s);
         _p = _data.data();
         _lb.fill(1);
-        if constexpr (_is_arithmetic_elem) _data.setZero();
-        else std::fill(_data.begin(), _data.end(), T{});
     }
 
     // Fill constructor: create 1D array of given size, fill all elements with val
@@ -213,6 +231,18 @@ struct arr {
     template<typename U = T, std::enable_if_t<!_is_eigen_type_v<U> && N == 1, int> = 0>
     arr(int d1, const U& fill_val) : _dims{d1} {
         int s = d1;
+        _data.resize(s);
+        _p = _data.data();
+        _lb.fill(1);
+        std::fill(_data.begin(), _data.end(), fill_val);
+    }
+
+    // Multi-dim fill constructor — the --finit-local-zero conversion emits
+    // this (declaration = assignment), mirroring gfortran's opt-in flag:
+    // locals of INTEGER/REAL/COMPLEX kind initialize to zero.
+    template<typename U = T, std::enable_if_t<_is_eigen_type_v<U> && (N >= 2) && (N <= 7), int> = 0>
+    arr(std::array<int, N> dims, const U& fill_val) : _dims(dims) {
+        int s = 1; for (auto d : dims) s *= d;
         _data.resize(s);
         _p = _data.data();
         _lb.fill(1);

@@ -103,8 +103,10 @@ python3 -c "import statistics as s; v=[float(x) for x in open('$T/fort.txt')]; p
 
 ## 5. 规则
 
-1. **clause 2 判定。** 待测纯 C++ 版本,跑 §3 的协议 ≥9 次;
-   任一次 < 41.393 s ⇒ 该版本 clause 2 记为"曾达标"。
+1. **clause 2 判定。** 待测版本**从当前 HEAD 重建**(静态二进制不会变慢,
+   跑旧二进制得不到信息),跑**与 §3 相同的指标**(`Benchmark Total CPU time`)
+   与相同的清洁状态要求,≥9 次;任一次 < 41.393 s ⇒ 该版本 clause 2 记为"曾达标"。
+   §3 的命令是**标杆侧**(纯 Fortran)的命令,不适用于待测版本 —— 只共用指标与状态要求。
 2. **确认。** 一次低于标杆不足以定论(§4.2 第 3 点:同一二进制 18 次里有 3 次
    低于该值)。要宣布"确实更快",须补一次**交错 A/B**(`test_perf.py` 的
    `run_abab` 形状,或手工 ABAB),Fortran 侧用当前 `origin_release` 二进制,

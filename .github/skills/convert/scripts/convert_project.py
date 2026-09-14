@@ -145,39 +145,44 @@ _CODEGEN_FLAG_MAP = (
 )
 
 
-def _append_codegen_conversion_flags(cfg: dict, project_dir: Path) -> None:
-    """Add the pipeline flags implied by the project's reference FFLAGS.
+def derived_codegen_flags(build_script: Path) -> list:
+    """The pipeline flags implied by a project's reference FFLAGS.
 
     The reference flags live in the project's ``build_script`` module
     (``_get_flags``) — one authority.  Deriving the conversion's flags from
     that same string is what keeps a corpus converted under the flags its
-    reference binary was built with; a second hand-written list in the
-    config drifts (only NASTRAN's reference passes -finit-local-zero).
+    reference binary was built with; a second hand-written list in a config
+    drifts (only NASTRAN's reference passes -finit-local-zero).
 
-    Best-effort: a config without a resolvable ``build_script`` keeps the
-    ``pipeline_args`` it declares.
+    Shared with the edd gate's loader (scripts_v2/edd/config), which drives
+    the same conversion through a different config path.
+
+    Best-effort: a build script that cannot be loaded or does not expose
+    the derivation yields no flags.
     """
-    rel = cfg.get('build_script')
-    if not rel:
-        return
-    path = project_dir / rel
-    if not path.exists():
-        return
+    if not build_script.exists():
+        return []
     import importlib.util
     spec = importlib.util.spec_from_file_location(
-        f"_projcfg_{path.stem}", path)
+        f"_projcfg_{build_script.stem}", build_script)
     if spec is None or spec.loader is None:
-        return
+        return []
     mod = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(mod)
     except Exception:
-        return
+        return []
     derive = getattr(mod, 'codegen_conversion_flags', None)
-    if derive is None:
+    return list(derive()) if derive is not None else []
+
+
+def _append_codegen_conversion_flags(cfg: dict, project_dir: Path) -> None:
+    """Add the project's derived code-generation flags to ``pipeline_args``."""
+    rel = cfg.get('build_script')
+    if not rel:
         return
     args = cfg['pipeline_args']
-    for flag in derive():
+    for flag in derived_codegen_flags(project_dir / rel):
         if flag not in args:
             args.append(flag)
 

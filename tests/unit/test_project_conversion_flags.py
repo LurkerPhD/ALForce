@@ -77,3 +77,51 @@ def test_projects_without_the_flag_do_not_get_it():
             f"{name}: conversion would zero-init locals, but this corpus's "
             "reference gfortran build does not")
         assert "--fno-automatic" in flags
+
+
+# ── every loader that feeds the pipeline must apply them ────────────
+#
+# A derived flag is only worth anything if the loader that actually drives
+# the conversion applies it.  There are two — the skills' convert_project
+# and the edd gate's scripts_v2/edd/config — and they are separate code, so
+# the authority being right says nothing about either.  Derived here from
+# the loader list itself, not from a hand-written expectation per loader.
+
+LOADERS = [
+    ("convert_project", "load_project_config"),
+    ("edd.config", "load_config"),
+]
+
+
+def _load_loader(name: str):
+    """Import a project-config loader the way its own harness does.
+
+    ``edd.config`` is a package module whose relative imports only resolve
+    under its package name, so the two loaders are imported by module name
+    rather than by file path.  ``scripts_v2/edd/__init__.py`` puts the
+    skills' convert scripts on sys.path, which is what makes the first
+    one importable here at all.
+    """
+    sys.path.insert(0, str(ROOT / "scripts_v2"))
+    sys.path.insert(0, str(ROOT / ".github" / "skills" / "convert" / "scripts"))
+    sys.path.insert(0, str(ROOT))
+    import importlib as _il
+    return _il.import_module(name)
+
+
+@pytest.mark.parametrize("name,fn", LOADERS, ids=[e[0] for e in LOADERS])
+def test_loader_applies_the_projects_codegen_flags(name, fn):
+    """The flags the pipeline receives must carry the project's codegen
+    flags — checked by loading the config the way the harness does."""
+    mod = _load_loader(name)
+    cfg_path = ROOT / "f2c_nastran95.json"
+    cfg = getattr(mod, fn)(cfg_path)
+    if isinstance(cfg, tuple):
+        cfg = cfg[0]
+    args = cfg.get("pipeline_args", [])
+    assert "--fno-automatic" in args, (
+        f"{name}.{fn}: dropped -fno-automatic from pipeline_args")
+    assert "--finit-local-zero" in args, (
+        f"{name}.{fn} does not apply the NASTRAN reference build's "
+        "-finit-local-zero to the conversion; the reference zeroes its "
+        "locals and the generated C++ would not:\n" + repr(args))

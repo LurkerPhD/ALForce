@@ -4027,3 +4027,48 @@ cycle 的上升来自 64B 相位（[[global-64byte-alignment-is-fixed-policy]] �
 **在这台机器上，`write.h` 的量级改动（数百字节）会让 cycle 的符号由相位决定，
 而指令数稳定反映真实成本。** 后续对 `src/runtime/*.h` 的性能判定应当
 **以指令数为主证据**，cycle 只作参考，并用全量交替 A/B 而非单次门禁数字。
+
+### R28-5 单位管理器单例被每函数重复取用（已落地）
+
+**用真实动态计数取代估算。** 此前我按「W 条语句 × 约 4 次查找」估算
+`get_info` 的调用量，**错了一个数量级**。有效的 callgrind 给出实测：
+
+| 量 | 实测 |
+|---|---|
+| `f2c::write(int)` | **6,277,077 次**（即 W ≈ 6.28M 条语句） |
+| `UnitManager::instance()` | 43,939,534 次 |
+| **`UnitManager::get_info(int)`** | **62,851,253 次（10 次/语句）** |
+| `sync_position_from_fortran` | 6,277,076 次 |
+
+调用者归属显示这些**几乎全部来自 `write_builder::~write_builder()`**
+（析构函数 4.77B Ir / 3.68%，`get_info` 1.19B / 0.92%，
+`instance()` 0.38B / 0.29%）。
+
+**根因**：`units()` 返回 `UnitManager::instance()` —— 一个**堆分配、
+刻意永不析构的进程级单例**，其引用在整个运行期恒定。因此**在一个函数里
+反复调用 `units()` 是纯冗余**：每次都要重入 `instance()` 并从 guard 变量
+重载单例指针。`~write_builder()` 里调用了 **21 次**。
+
+**全 write.h 共 25 处冗余**（5 个函数）：`~write_builder` 21、
+`_init_write_builder` 2、`_unformatted_begin_record` 2、`write(int)` 2、
+literal 工厂 2。**全部改为函数体顶部取一次引用**（置于早退之后、
+各路径之前），使每条路径恰好取一次。
+
+**红测试** `tests/unit/test_write_h_singleton_fetch.py`，含**两个变异验证**：
+伪造成重复必须被抓；`if (...) {` 不得被解析成函数（否则守卫会报不存在的函数名）。
+守卫从源码文本派生函数定义 —— 从函数体的 `{` **反向跨过配平的参数表**找函数名，
+`__attribute__((noinline))` 里的 `)` 因此不会把属性名当成函数名。
+**修复** `1d1786e1`。单元套件 1273 passed；3 个 perf 复现编译通过且输出与 gfortran 逐字节相同。
+
+**实测（最大 deck，2 轮）**：
+
+| deck | 指令数 NEW vs OLD | cycle NEW vs OLD |
+|---|---|---|
+| mitc8 Raasch hook | 213.7B vs 218.1B（**−2.0%**） | 50.4B vs 51.3B（**−1.7%**） |
+| mitc4 Raasch SNORM | 38.79B vs 39.75B（**−2.4%**） | 9.69B vs 9.68B（±0） |
+
+**全量交替 A/B（2 轮，各 485 deck）**：NEW 48.010/47.920 vs OLD 48.113/48.068
+→ 均值比 **0.998**。
+
+**这是本轮第一次两项指标同向改善** —— 与 R28-2/R28-4 不同，这次真正移除了
+工作量（少 62.8M 次 `instance()` + 少一次哈希查找/语句），而不只是挪动布局。

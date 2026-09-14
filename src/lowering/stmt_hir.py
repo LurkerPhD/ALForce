@@ -27,6 +27,7 @@ from src.cpp_ir.expressions import (
 from src.cpp_ir.cpp_types import (
     CppFundamentalType, CppArrayType, CppTemplateType, CppNamedType, CppType,
     KIND_PTR_ARRAY, KIND_SCALAR_PTR, is_char_cpp_type,
+    is_zero_fillable_local_element_type,
 )
 from src.type_mapping import ARR_TEMPLATE
 from src.hir.nodes import (
@@ -4242,11 +4243,16 @@ def _decl_emit_var(vname: str, sym: Any, cpp_type: Any, safe_name: str, gs_fallb
         # leave the array uninitialized, exactly gfortran's default.  Only an
         # owning explicit-shape local without its own initializer qualifies —
         # dummies are views, and an explicit init_value has its own semantics.
+        # The ELEMENT type must also be one the flag actually covers: it
+        # initializes the numeric fundamentals and CHARACTER, while
+        # derived-type components are the separate -finit-derived switch
+        # (is_zero_fillable_local_element_type carries the measurement).
         if (isinstance(arr_type, CppArrayType)
                 and getattr(ctx, 'finit_local_zero', False) and init_str is None
                 and not arr_type.view_base and not arr_type.is_c_array
                 and not arr_type.is_assumed_size and not arr_type.is_assumed_shape
                 and arr_type.extents
+                and is_zero_fillable_local_element_type(arr_type.element_type)
                 and vname not in (ctx.unit_param_names or set())):
             arr_type.zero_init = True
         stmts.append(CppVarDecl(name=safe_name, type=arr_type, init=init_str))

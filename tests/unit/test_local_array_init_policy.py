@@ -535,9 +535,11 @@ def test_zero_fillable_element_types_are_a_guarded_partition():
     """The element-type scope of -finit-local-zero is an enumerated set.
 
     Derived from the code, not re-listed: every concrete CppType subclass is
-    enumerated by reflection and must land on exactly one side of the
-    partition, so adding a type kind cannot silently default into (or out
-    of) the zero-fill set.
+    enumerated by reflection and each is probed with a REPRESENTATIVE
+    instance, so adding a type kind cannot silently default into — or out
+    of — the zero-fill set.  The fundamental side is name-sensitive (its
+    discriminator is the type name), so it is probed on both sides of that
+    name boundary rather than once.
     """
     import inspect
 
@@ -554,17 +556,34 @@ def test_zero_fillable_element_types_are_a_guarded_partition():
         f"reflection found only {len(subclasses)} CppType subclasses "
         f"({sorted(subclasses)}) — the extractor is broken, not the code")
 
+    # The numeric-name side is taken from the module's own authority, not
+    # re-typed here: that set is what makes a fundamental type zero-fillable.
+    numeric_name = sorted(ct._NUMERIC_FUNDAMENTAL_NAMES)[0]
+
+    def probe(cls, **kw):
+        try:
+            return cls(**kw)
+        except TypeError:
+            obj = object.__new__(cls)
+            for k, v in kw.items():
+                setattr(obj, k, v)
+            return obj
+
     fillable, other = set(), set()
     for name, cls in subclasses.items():
-        probe = _instance_of(cls)
-        (fillable if ct.is_zero_fillable_local_element_type(probe)
+        inst = probe(cls, name=numeric_name) if cls.__name__.endswith(
+            "FundamentalType") else probe(cls)
+        (fillable if ct.is_zero_fillable_local_element_type(inst)
          else other).add(name)
 
     assert not (fillable & other), "a type is on both sides of the partition"
-    assert fillable | other == set(subclasses), "a type fell out of the partition"
+    assert fillable | other == set(subclasses), (
+        "a type fell out of the partition: "
+        f"{sorted(set(subclasses) - (fillable | other))}")
     # No stale names: both sides name real classes.
     for name in fillable | other:
         assert name in subclasses, f"stale name {name} in the partition"
+
     # The two sides are the ones the reference implementation separates.
     assert fillable == {"CppFundamentalType", "CppStringType"}, (
         "the zero-fillable element-type set drifted; gfortran's "
@@ -574,13 +593,14 @@ def test_zero_fillable_element_types_are_a_guarded_partition():
         "derived types (CppNamedType) must NOT be zero-fillable — that is "
         "the whole point of this guard")
 
-
-def _instance_of(cls):
-    """A default-constructed instance of *cls*, or a bare one if it needs args."""
-    try:
-        return cls()
-    except TypeError:
-        return object.__new__(cls)
+    # The fundamental side's discriminator is the NAME, so pin that boundary
+    # too: a fundamental type whose name is outside the numeric vocabulary is
+    # not something the flag initializes.
+    nonnumeric = probe(ct.CppFundamentalType, name="")
+    assert not ct.is_zero_fillable_local_element_type(nonnumeric), (
+        "a CppFundamentalType with a non-numeric name was reported as "
+        "zero-fillable — the predicate is keyed on the class, not on the "
+        "numeric-name authority")
 
 
 def test_data_initializer_still_zeroes(tmp_path):

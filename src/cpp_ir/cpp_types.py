@@ -392,3 +392,34 @@ def cpp_type_from_dict(d: Any) -> Any:
             else:
                 kwargs[f] = v
     return cls(**kwargs)
+
+
+# ── Zero-init scope (--finit-local-zero) ────────────────────────────
+
+def is_zero_fillable_local_element_type(t: Optional[CppType]) -> bool:
+    """Can gfortran's -finit-local-zero initialize this element type?
+
+    The flag's element-type scope is an ENUMERATED set — measured against
+    gfortran 13.3.0, not assumed.  It initializes the numeric fundamentals
+    (INTEGER / REAL / COMPLEX / LOGICAL) and CHARACTER; derived-type
+    components are the separate -finit-derived switch.  For a routine
+    whose only local is derived-typed, the assembly with the flag is
+    byte-identical to the assembly without it:
+
+        -S no flag  ==  -S -finit-local-zero      (identical)
+        -S -finit-derived  !=  the same
+
+    The partition is total: every concrete ``CppType`` subclass is either
+    fillable or not, so a new type kind cannot silently default into — or
+    out of — the zero-fill set.  The guard that derives the two sides by
+    reflection over the hierarchy is
+    ``tests/unit/test_local_array_init_policy.py::test_zero_fillable_element_types_are_a_guarded_partition``.
+
+    ``CppStringType`` is Fortran CHARACTER (its element vocabulary is the
+    types the flag sets to null bytes); ``CppArrayType`` never reaches
+    here — the caller tests the element type, so element-ness is resolved
+    one level up.
+    """
+    if isinstance(t, CppStringType):
+        return True
+    return is_numeric_fundamental_cpp_type(t)

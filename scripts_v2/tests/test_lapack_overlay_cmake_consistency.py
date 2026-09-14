@@ -327,3 +327,28 @@ def test_a_token_reverts_when_its_stem_leaves_the_pass_set(tmp_path):
     assert not _violations(overlay), (
         'the overlay references a source it does not have:\n  '
         + '\n  '.join(_violations(overlay)))
+
+
+def test_a_relative_token_resolves_against_its_own_directory(tmp_path):
+    """``../INSTALL/x.f`` is rewritten to ``../INSTALL/x.cpp``.
+
+    LAPACK names ``sroundup_lwork`` that way from ``SRC/CMakeLists.txt``.
+    Looking for the ``.cpp`` only beside the CMake file finds nothing, so
+    the token was left as ``../INSTALL/sroundup_lwork.f`` while the overlay
+    had replaced that file — the last remaining configure error in the
+    all-C++ build ("Cannot find source file: ../INSTALL/sroundup_lwork.f").
+    """
+    overlay = _make_overlay(
+        tmp_path,
+        {'CMakeLists.txt': 'project(LAPACK C)\nadd_subdirectory(SRC)\n',
+         'SRC/CMakeLists.txt':
+             'set(SLASRC sgetrf.f ../INSTALL/sroundup_lwork.f)\n'},
+        ['SRC/sgetrf.f', 'INSTALL/sroundup_lwork.f'])
+    _replace_with_cpp(overlay, ['INSTALL/sroundup_lwork.f'])
+
+    build_lapack._enable_cxx_in_cmake(overlay)
+
+    text = (overlay / 'SRC' / 'CMakeLists.txt').read_text()
+    assert '../INSTALL/sroundup_lwork.cpp' in text, (
+        f'the relative token was not rewritten:\n{text}')
+    assert not _violations(overlay), '\n  '.join(_violations(overlay))

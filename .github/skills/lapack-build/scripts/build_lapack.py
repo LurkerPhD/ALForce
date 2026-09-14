@@ -307,8 +307,14 @@ def _rewrite_fortran_sources(cmake: Path) -> int:
         name = m.group('name')
         if Path(name).suffix:
             return m.group(0)       # already carries a directory/dot form
-        cpp = base_dir / f'{name}.cpp'
-        fsrc = _fortran_sibling(base_dir, name)
+        # The name may be a relative path (``../INSTALL/sroundup_lwork``), so
+        # both spellings are looked for in the directory the token names —
+        # resolved against the CMake file that wrote it — not always beside
+        # that file.
+        token_dir = (base_dir / Path(name).parent).resolve()
+        stem = Path(name).name
+        cpp = token_dir / f'{stem}.cpp'
+        fsrc = _fortran_sibling(token_dir, stem)
         if cpp.is_file() and fsrc is None:
             want = f'{name}.cpp'
         elif fsrc is not None:
@@ -320,7 +326,7 @@ def _rewrite_fortran_sources(cmake: Path) -> int:
             # fix exists for): the token still names one of them, so resolve
             # it against the corpus tree and bring the file in, rather than
             # leaving CMake to fail on a name that cannot be satisfied.
-            if not _restore_pristine_into(base_dir, name):
+            if not _restore_pristine_into(token_dir, stem):
                 return m.group(0)
             want = f'{name}{_RESTORED_SUFFIX[0]}'
         if want != m.group(0):

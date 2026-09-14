@@ -1498,29 +1498,29 @@ _EXTENT_IDENT_RE = re.compile(r"[A-Za-z_]\w*")
 def _static_shape_unit_lb(cat: Any, ctx: Any) -> bool:
     """True when a multi-dim access can fold to a flat offset.
 
-    Every extent a compile-time constant, every lower bound 1, and a
-    numeric element.  The fold is then provably identical to
-    ``operator()``: no index can reach the negative-index/null sink (which
-    ``operator()`` guards only for owning arrays) and its view path is
-    exactly ``_p[idx]``.  A runtime extent has no constant stride, and a
-    non-unit lower bound puts the fold's zero point elsewhere.
+    The flat offset is ``sum_d (idx_d - 1) * prod_{k<d} extent_k``: what
+    the fold needs is a fixed ZERO POINT and fixed STRIDES, which is
 
-    "Compile-time constant" follows the same rule as
-    ``lower_to_cppir._extent_is_constant``: a literal or an expression over
-    PARAMETER constants only, with the symbol table as the semantic
-    authority (``is_parameter``).  Any other identifier — dummy, module
-    variable, COMMON member — makes the extent automatic, and the fold
-    would emit a stride that is not a constant at all.
+      * every lower bound 1 (otherwise the zero point sits elsewhere), and
+      * the extents BEFORE each dimension known well enough to fix that
+        dimension's stride.
 
-    The extent TEXT is left to the compiler to fold (``"6 * 8"``) rather
-    than being re-evaluated here: g++ folds an all-constant expression just
-    as well, and a second evaluator would be a second authority.
+    A runtime extent in the LAST dimension satisfies the second condition
+    trivially — it enters only the bounds, never the addressing.  That is
+    exactly the MITC shell-element shape, ``B(6, 6*elgp)``, whose hot loops
+    (``do j = 1, 6*elgp; do i = 1, 6``) fold to ``(i-1) + (j-1)*6`` with
+    the literal 6 (measured 0.244B -> 0.175B instructions, -28%).
+    Extent TEXT is left for the compiler to fold or hoist (``"6 * 8"``,
+    ``elgp * 6``) rather than re-evaluated here, so there is no second
+    evaluator.
 
-    This is the MITC shell-element shape — ``B(6,6*8,4)`` dummies — where
-    ``operator()``'s per-access rank loop with ``_lb``/``_dims`` member
-    loads costs 2.7x the instructions of a folded ``data()[flat]``
-    (perf record: the MITC family is 10.85% of our instructions against
-    5.43% of gfortran's, which is essentially the whole remaining gap).
+    Also required: a numeric element (``fstring``/``common_ref`` have
+    different ``operator[]`` assignment semantics) and a real rank>=2
+    explicit shape (an assumed-size/shape array has no declared extents).
+
+    Callers must restrict this to NON-OWNING views (dummies): the fold
+    drops ``operator()``'s null/negative-index sink, which is live only for
+    owning arrays (a zero-extent owning array has a null ``_p``).
     """
     if not isinstance(cat, _CAT):
         return False
@@ -1535,10 +1535,12 @@ def _static_shape_unit_lb(cat: Any, ctx: Any) -> bool:
         return False
     if not _elem_is_numeric(cat):
         return False
+    # Every extent BEFORE the last must be a compile-time constant: those
+    # are the strides.  The last extent only bounds the array.
     gs = getattr(ctx, 'global_symbols', None)
     if gs is None:
         return False
-    for e in exts:
+    for e in exts[:-1]:
         if not isinstance(e, str) or not e.strip():
             return False
         for tok in _EXTENT_IDENT_RE.findall(e.lower()):

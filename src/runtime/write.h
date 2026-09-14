@@ -2267,12 +2267,15 @@ struct write_builder {
     void _init_write_builder() {
         f2c_write_depth++;
         if (f2c_write_depth > 1) _suppressed = true;
-        if (fp && unit_num > 0 && !units().can_write(unit_num))
+        // One fetch of the process-lifetime singleton for the whole
+        // preamble (it is constructed once and never replaced).
+        UnitManager& U = units();
+        if (fp && unit_num > 0 && !U.can_write(unit_num))
             write_error = true;
         if (_suppressed && active_batched_write && active_batched_write != this)
             active_batched_write->_flush_batched();
         if (!is_unformatted) {
-            units().flush_unf_buf(unit_num);
+            U.flush_unf_buf(unit_num);
             _maybe_start_batching();
         }
     }
@@ -2450,13 +2453,14 @@ struct write_builder {
         if (rec_num != 0) return;  // direct access doesn't use markers
         if (_is_stream()) { _unformatted_data_start = ftell(fp); if (_unformatted_data_start < 0) _unformatted_data_start = 0; return; }
         if (_unf_use_buffer()) {
-            auto& info = units().get_info(unit_num);
+            UnitManager& U = units();
+            auto& info = U.get_info(unit_num);
             // Flush only at record boundaries: a partially assembled record
             // must never straddle the buffer/file boundary (its header
             // marker fixup happens in memory).  Oversized records simply
             // grow the buffer.
             if (info.unf_buf.size() + sizeof(int32_t) > _unf_buf_cap)
-                units().flush_unf_buf(unit_num);
+                U.flush_unf_buf(unit_num);
             if (info.unf_buf.empty()) {
                 long _pos = ftell(fp);
                 info.unf_buf_file_pos = (_pos < 0) ? 0 : _pos;
@@ -3636,6 +3640,13 @@ struct write_builder {
     ~write_builder() {
         f2c_write_depth--;
         if (_moved_out) { return; }
+        // One fetch of the process-lifetime singleton for the whole
+        // finalization.  The reference stays valid because the manager is
+        // heap-allocated once and deliberately never destroyed, so the
+        // body below never needs to re-fetch it (it held ~20 fetches
+        // otherwise, every one of them in this single function, which runs
+        // once per executed WRITE statement).
+        UnitManager& U = units();
         if (_suppressed) {
             // Nested write (depth > 1): output newline for record break
             // but skip all other finalization.  This matches ifort behavior
@@ -3652,7 +3663,7 @@ struct write_builder {
             if (fp && unit_num > 0) {
                 bool _appended = false;
                 try {
-                    auto& _i = units().get_info(unit_num);
+                    auto& _i = U.get_info(unit_num);
                     if (_i.unf_record_active) {
                         const char _nl = '\n';
                         _i.unf_buf.insert(_i.unf_buf.end(), &_nl, &_nl + 1);
@@ -3673,7 +3684,7 @@ struct write_builder {
         }
         if (!fp) { write_error = true; iostat_ptr.assign(5007); return; }
         // Check write access
-        if (!units().can_write(unit_num)) {
+        if (!U.can_write(unit_num)) {
             write_error = true;
             // Compiler-specific iostat values: gfortran uses 5007, ifort uses 47
 #ifdef F2C_COMPILER_IFORT
@@ -3686,8 +3697,8 @@ struct write_builder {
             // finalized); keep any earlier complete records.
             if (_unf_record_start >= 0) {
                 try {
-                    units().get_info(unit_num).unf_buf.resize((size_t)_unf_record_start);
-                    units().get_info(unit_num).unf_record_active = false;
+                    U.get_info(unit_num).unf_buf.resize((size_t)_unf_record_start);
+                    U.get_info(unit_num).unf_record_active = false;
                 } catch (...) {}
                 _unf_record_start = -1;
                 _unformatted_data_start = -1;
@@ -3701,7 +3712,7 @@ struct write_builder {
                 // placeholder with a memcpy.  No syscalls: the record hits
                 // the file at the next sync point (buffer overflow / CLOSE
                 // / REWIND / READ switch / formatted write on the unit).
-                auto& info = units().get_info(unit_num);
+                auto& info = U.get_info(unit_num);
                 long _data_size = (long)info.unf_buf.size() - _unformatted_data_start;
                 int32_t _sz = (int32_t)_data_size;
                 const char* _sp = reinterpret_cast<const char*>(&_sz);
@@ -3711,7 +3722,7 @@ struct write_builder {
                 // Logical end-of-data position for boundary tracking
                 long _end = info.unf_buf_end();
                 if (_end >= 0) {
-                    try { units().get_info(unit_num).unformatted_rec_end = _end; } catch (...) {}
+                    try { U.get_info(unit_num).unformatted_rec_end = _end; } catch (...) {}
                 }
                 _unf_record_start = -1;
                 _unformatted_data_start = -1;
@@ -3735,7 +3746,7 @@ struct write_builder {
                     // buffered-unformatted chains and every statement did a
                     // redundant lseek (WRITE_MATRIX_1: one unformatted WRITE
                     // per sparse-matrix term).
-                    try { units().get_info(unit_num).last_published_pos = _end; }
+                    try { U.get_info(unit_num).last_published_pos = _end; }
                     catch (...) {}
                 }
                 // Adopted / Fortran-registered units AGGREGATE like native
@@ -3756,7 +3767,7 @@ struct write_builder {
                 if (_is_stream()) {
                     long _pos = ftell(fp);
                     if (_pos >= 0) {
-                        try { units().get_info(unit_num).unformatted_rec_end = _pos; } catch (...) {}
+                        try { U.get_info(unit_num).unformatted_rec_end = _pos; } catch (...) {}
                     }
                 } else {
                     long _data_end = ftell(fp);
@@ -3770,7 +3781,7 @@ struct write_builder {
                     // Seek back to end for subsequent appending
                     fseeko(fp, _file_end, SEEK_SET);
                     // Record file position for boundary tracking
-                    try { units().get_info(unit_num).unformatted_rec_end = _file_end; } catch (...) {}
+                    try { U.get_info(unit_num).unformatted_rec_end = _file_end; } catch (...) {}
                 }
             } else {
                 // DIRECT access (rec_num != 0): pad the current record out
@@ -3783,7 +3794,7 @@ struct write_builder {
                     long _pos = ftell(fp);
                     if (_pos >= 0) {
                         try {
-                            auto& _info = units().get_info(unit_num);
+                            auto& _info = U.get_info(unit_num);
                             if (_info.recl > 0) {
                                 long _rec_start = (long)(rec_num - 1) * _info.recl;
                                 long _need = _rec_start + _info.recl - _pos;
@@ -3803,7 +3814,7 @@ struct write_builder {
                 // No data written or direct access: just record position
                 long _pos = ftell(fp);
                 if (_pos >= 0) {
-                    try { units().get_info(unit_num).unformatted_rec_end = _pos; } catch (...) {}
+                    try { U.get_info(unit_num).unformatted_rec_end = _pos; } catch (...) {}
                 }
             }
             iostat_ptr.assign(0);
@@ -3813,12 +3824,12 @@ struct write_builder {
             // READ "Non-existing record number").  Re-register the
             // connection so a subsequent Fortran INQUIRE/READ sees the real
             // file size.  Weak-symbol gated; no-op for pure-C++/ifort.
-            if (rec_num != 0) units().sync_fortran_runtime_connection(unit_num);
+            if (rec_num != 0) U.sync_fortran_runtime_connection(unit_num);
             return;
         }
         if (rec_num != 0) {
             // Direct access: position past the record, no newline
-            auto& info = units().get_info(unit_num);
+            auto& info = U.get_info(unit_num);
             if (info.recl > 0 && fp) {
                 fseeko(fp, (off_t)rec_num * info.recl, SEEK_SET);
             }
@@ -3999,7 +4010,7 @@ struct write_builder {
             if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
             long _pos = ftell(fp);
             long _cached_end = -1;
-            try { _cached_end = units().get_info(unit_num).seq_trunc_end; }
+            try { _cached_end = U.get_info(unit_num).seq_trunc_end; }
             catch (...) {}
             if (_pos > 0 && _cached_end >= 0 && _pos < _cached_end) {
                 int _tmp = ftruncate(fileno(fp), _pos);
@@ -4008,8 +4019,8 @@ struct write_builder {
                 int _tmp = ftruncate(fileno(fp), _pos);
                 (void)_tmp;
             }
-            try { units().get_info(unit_num).seq_trunc_end = _pos; } catch (...) {}
-            if (_pos >= 0) units().sync_position_to_fortran(unit_num, _pos);
+            try { U.get_info(unit_num).seq_trunc_end = _pos; } catch (...) {}
+            if (_pos >= 0) U.sync_position_to_fortran(unit_num, _pos);
         } else {
             if (fflush(fp) != 0) {
                 write_error = true;
@@ -4039,7 +4050,7 @@ struct write_builder {
             long _append_pos = -1;
             bool _fast = false;
             try {
-                auto& _u = units().get_info(unit_num);
+                auto& _u = U.get_info(unit_num);
                 _append_pos = _u.fmt_append_pos;
                 if (_append_pos >= 0) {
                     // Pure append: new end = tracked pos + this statement's bytes.
@@ -4064,7 +4075,7 @@ struct write_builder {
                 if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
                 long _pos = ftell(fp);
                 long _cached_end = -1;
-                try { _cached_end = units().get_info(unit_num).seq_trunc_end; }
+                try { _cached_end = U.get_info(unit_num).seq_trunc_end; }
                 catch (...) {}
                 if (_pos > 0 && _cached_end >= 0 && _pos < _cached_end) {
                     // Overwrite of prior bytes (write landed before the cached
@@ -4080,12 +4091,12 @@ struct write_builder {
                     int _tmp = ftruncate(fileno(fp), _pos);
                     (void)_tmp;
                 }
-                try { units().get_info(unit_num).seq_trunc_end = _pos; } catch (...) {}
+                try { U.get_info(unit_num).seq_trunc_end = _pos; } catch (...) {}
                 // Establish/refresh the pure-append tracker.  _pos is the
                 // real file offset after this statement (the fflush above
                 // made it observable); a later statement may take the fast
                 // path only while writes stay monotonic appends.
-                try { units().get_info(unit_num).fmt_append_pos = _pos; } catch (...) {}
+                try { U.get_info(unit_num).fmt_append_pos = _pos; } catch (...) {}
                 // Mixed build: a unit opened by C++ carries a SECOND connection
                 // registered with the Fortran runtime (open_unit →
                 // register_with_fortran_runtime).  Publish the C++ write
@@ -4093,7 +4104,7 @@ struct write_builder {
                 // after this record instead of overwriting it from offset 0
                 // (gap_open_fortran_write_overwrite; also applies to adopted
                 // units, whose logical position the runtime owns).
-                if (_pos >= 0) units().sync_position_to_fortran(unit_num, _pos);
+                if (_pos >= 0) U.sync_position_to_fortran(unit_num, _pos);
             }
         } else {
             // stdout / stderr / no unit: keep the historical behavior
@@ -4130,13 +4141,14 @@ inline __attribute__((noinline)) write_builder write(int unit) {
     _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     // Auto-detect unformatted mode from unit info
+    UnitManager& U = units();
     try {
-        auto& _i = units().get_info(unit);
+        auto& _i = U.get_info(unit);
         if (strcasecmp(_i.form.c_str(), "UNFORMATTED") == 0) {
-            return write_builder(units().get_fp(unit), unit, true);
+            return write_builder(U.get_fp(unit), unit, true);
         }
     } catch (...) {}
-    return write_builder(units().get_fp(unit), unit);
+    return write_builder(U.get_fp(unit), unit);
 }
 
 inline write_builder write(int unit, const char* fmt) {
@@ -4182,7 +4194,8 @@ inline void write(int unit, const char* fmt, literal_write_tag) {
     { write(unit, fmt); return; }
 #else
     if (!fmt || format_has_dollar_control(fmt)) { write(unit, fmt); return; }
-    FILE* fp = units().get_fp(unit);
+    UnitManager& U = units();
+    FILE* fp = U.get_fp(unit);
     if (!fp) return;
     const std::string* lit = no_data_literal_cached(fmt);
     if (!lit || !detail::literal_bytes_are_pure(*lit)) {
@@ -4191,7 +4204,7 @@ inline void write(int unit, const char* fmt, literal_write_tag) {
     }
     long append_pos = -1;
     try {
-        auto& u = units().get_info(unit);
+        auto& u = U.get_info(unit);
         append_pos = u.fmt_append_pos;
         if (append_pos >= 0) {
             size_t n = lit->size();

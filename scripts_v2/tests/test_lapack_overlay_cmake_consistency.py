@@ -1,0 +1,259 @@
+"""The overlay must leave NO CMake source list pointing at a replaced .f.
+
+R33.  ``_apply_cpp_replacement`` deletes ``foo.f`` from the overlay and writes
+``foo.cpp`` in its place.  Any ``add_executable`` / ``add_library`` / ``set(...)``
+in the CMake tree that still names ``foo.f`` then fails at CONFIGURE time:
+
+    CMake Error at .../INSTALL/CMakeLists.txt:17 (add_executable):
+      Cannot find source file: ilaver.f
+
+That is fatal for the whole project — not for one target — so every build
+(batch, probe, baseline) fails identically no matter which stems it contains.
+Observed live: ``find_bad_apples --all-cpp -c f2c_lapack.json`` hit this on the
+all-C++ probe, then bisected 6556 -> 2185 -> 729 -> ... to single stems, each
+re-failing on the same INSTALL error and finally mislabelling innocent stems
+(``SRC/slabad.f``, ``SRC/ilaprec.f``) as F2C_FAIL.
+
+``_enable_cxx_in_cmake`` already knew this class: it token-filters
+``SRC/CMakeLists.txt`` precisely because "the overlay swapped ilaenv.f for
+ilaenv.cpp and CMake then failed".  But INSTALL/ was never given the same
+treatment, so the same defect survived in the same file, half-fixed.
+
+The judge here is deliberately NOT a list of directories: it walks EVERY
+CMakeLists.txt in the tree and asserts the invariant that must hold for any
+corpus layout — a file the overlay replaced must not still be referenced by a
+CMake source list.  A fix that special-cases ``INSTALL`` would pass, and so
+would one that handles a directory nobody has thought of yet.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+BUILDER = ROOT / '.github' / 'skills' / 'lapack-build' / 'scripts'
+sys.path.insert(0, str(BUILDER))
+
+import build_lapack  # noqa: E402
+
+
+# ── the invariant, expressed over whatever CMake files exist ──────
+
+# `add_executable(name src...)`, `add_library(name src...)`,
+# `set(VAR src...)` — the forms LAPACK uses to name sources directly.
+_SOURCE_CMD = re.compile(
+    r'^\s*(?:add_executable|add_library|set)\s*\(([^)]*)',
+    re.IGNORECASE | re.MULTILINE)
+
+
+def _referenced_sources(cmake_text: str) -> set[str]:
+    """Bare names of every Fortran source a CMake file names directly."""
+    out: set[str] = set()
+    for m in _SOURCE_CMD.finditer(cmake_text):
+        for tok in m.group(1).split():
+            if tok.startswith(('$', '"', '#')):
+                continue
+            if build_lapack._is_fortran_src(Path(tok)):
+                out.add(Path(tok).stem.lower())
+    return out
+
+
+def _referenced_files(cmake_text: str) -> set[str]:
+    """Bare FILE names (with extension) a CMake file names directly."""
+    out: set[str] = set()
+    for m in _SOURCE_CMD.finditer(cmake_text):
+        for tok in m.group(1).split():
+            if tok.startswith(('$', '"', '#')):
+                continue
+            if build_lapack._is_fortran_src(Path(tok)):
+                out.add(Path(tok).name)
+    return out
+
+
+def _make_overlay(tmp_path: Path, layout: dict[str, str],
+                  sources: list[str]) -> Path:
+    """A miniature LAPACK-shaped tree: {relative cmake path: text} + sources."""
+    overlay = tmp_path / 'src_overlay'
+    for rel, text in layout.items():
+        p = overlay / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+    for name in sources:
+        p = overlay / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('      SUBROUTINE X\n      END\n')
+    return overlay
+
+
+def _replace_with_cpp(overlay: Path, stems: list[str]) -> None:
+    """Mimic _apply_cpp_replacement: .f -> .cpp, .f deleted."""
+    for name in stems:
+        f = overlay / name
+        if f.exists():
+            f.with_suffix('.cpp').write_text('// generated\n')
+            f.unlink()
+
+
+# ── the tests ─────────────────────────────────────────────────────
+
+PER_DEPTH_LAYOUT = {
+    'CMakeLists.txt': 'project(LAPACK C)\nadd_subdirectory(SRC)\n'
+                      'add_subdirectory(INSTALL)\n',
+    'SRC/CMakeLists.txt': 'set(ALLAUX ilaenv.f ieeeck.f)\n',
+    'INSTALL/CMakeLists.txt':
+        'add_executable(testversion ilaver.f LAPACK_version.f)\n',
+}
+
+
+def _violations(overlay: Path) -> list[str]:
+    """CMake references that a target cannot resolve — the configure error.
+
+    A name is a violation when the CMake file names a Fortran source that
+    sits beside it and is absent, while a ``.cpp`` of the same stem IS there:
+    exactly the state that makes CMake report "Cannot find source file".
+    """
+    out = []
+    for cmake in overlay.rglob('CMakeLists.txt'):
+        d = cmake.parent
+        for fname in _referenced_files(cmake.read_text()):
+            src = d / fname
+            if src.exists():
+                continue
+            if src.with_suffix('.cpp').exists():
+                out.append(f'{cmake.relative_to(overlay)} names {fname}, '
+                           f'which the overlay replaced with a .cpp')
+    return out
+
+
+def test_every_cmake_file_is_consistent_after_a_replacement(tmp_path):
+    """THE reproduction: replace an INSTALL source; no CMake file may name it.
+
+    Three phases, so the test cannot pass vacuously:
+      1. Before the fix runs, the tree IS inconsistent — this proves the
+         judge detects the real defect (pre-fix the live run failed with
+         ``Cannot find source file: ilaver.f``).
+      2. ``_enable_cxx_in_cmake`` runs.
+      3. After the fix, no CMake file names a replaced source.
+    """
+    overlay = _make_overlay(
+        tmp_path, PER_DEPTH_LAYOUT,
+        ['SRC/ilaenv.f', 'SRC/ieeeck.f',
+         'INSTALL/ilaver.f', 'INSTALL/LAPACK_version.f'])
+
+    _replace_with_cpp(overlay, ['INSTALL/ilaver.f'])
+
+    # 1. The judge must SEE the defect, or phases 2-3 prove nothing.
+    assert _violations(overlay), (
+        'the consistency judge found nothing wrong with a tree that names a '
+        'replaced source — the judge itself is broken')
+
+    build_lapack._enable_cxx_in_cmake(overlay)
+
+    # 3. After the builder's overlay rewrite the tree must be consistent.
+    assert not _violations(overlay), (
+        'CMake references sources the overlay removed — configure will fail '
+        'for the WHOLE project:\n  ' + '\n  '.join(_violations(overlay)))
+
+
+def test_invariant_holds_at_every_overlay_depth(tmp_path):
+    """Derived, not enumerated: sweep several depths and combinations.
+
+    Each layout puts a replaced source in a different CMake file, including
+    nested ones, so a fix that patches only the top level or only INSTALL is
+    caught.  The assertion is the same invariant for all of them.
+    """
+    cases = {
+        'top': {
+            'CMakeLists.txt': 'project(LAPACK C)\n'
+                              'set(TOPSRC ilaver.f LAPACK_version.f)\n',
+        },
+        'src': {
+            'CMakeLists.txt': 'project(LAPACK C)\nadd_subdirectory(SRC)\n',
+            'SRC/CMakeLists.txt': 'set(SLASRC sgetrf.f sgesvd.f)\n',
+        },
+        'install': PER_DEPTH_LAYOUT,
+        'nested': {
+            'CMakeLists.txt': 'project(LAPACK C)\nadd_subdirectory(TESTING)\n',
+            'TESTING/CMakeLists.txt': 'add_subdirectory(EIG)\n',
+            'TESTING/EIG/CMakeLists.txt': 'set(EIGSRC dchkee.f dget22.f)\n',
+        },
+    }
+    problems = []
+    for label, layout in cases.items():
+        d = tmp_path / label
+        d.mkdir()
+        sources = []
+        for rel in layout:
+            if rel == 'CMakeLists.txt':
+                continue
+            sources.append(rel.rsplit('/', 1)[0] + '/placeholder.f')
+        # Every file named by any CMake file in this layout gets replaced.
+        # _referenced_files keeps the real spelling (LAPACK_version.f), so the
+        # staged .cpp matches the token the CMake file actually names.
+        for rel, text in layout.items():
+            base = rel.rsplit('/', 1)[0] if '/' in rel else ''
+            for fname in _referenced_files(text):
+                sources.append(f'{base}/{fname}' if base else fname)
+        overlay = _make_overlay(d, layout, sources)
+        _replace_with_cpp(overlay, sources)
+        assert _violations(overlay), f'[{label}] judge saw no defect to fix'
+
+        build_lapack._enable_cxx_in_cmake(overlay)
+
+        for v in _violations(overlay):
+            problems.append(f'[{label}] {v}')
+
+    assert not problems, ('CMake names replaced sources at some depth:\n  '
+                          + '\n  '.join(problems))
+
+
+def test_the_real_lapack_builder_filters_install(tmp_path):
+    """Drive the actual builder function over a real-shaped INSTALL file.
+
+    This is the end-to-end guard: ``_enable_cxx_in_cmake`` must leave the
+    INSTALL source lists consistent, exactly as it does for SRC/.  It reads
+    the REAL ``benchmarks/lapack/INSTALL/CMakeLists.txt`` (skipped if the
+    corpus is absent) so the test cannot go stale against a toy copy.
+    """
+    real = ROOT / 'benchmarks' / 'lapack'
+    if not real.is_dir():
+        pytest.skip('benchmarks/lapack not present')
+
+    overlay = tmp_path / 'src_overlay'
+    # Minimal tree the function touches: top CMakeLists + SRC + INSTALL.
+    (overlay / 'SRC').mkdir(parents=True)
+    (overlay / 'INSTALL').mkdir(parents=True)
+    (overlay / 'CMakeLists.txt').write_text('project(LAPACK C)\n')
+    (overlay / 'SRC' / 'CMakeLists.txt').write_text('project(LAPACK C)\n')
+    (overlay / 'INSTALL' / 'CMakeLists.txt').write_text(
+        (real / 'INSTALL' / 'CMakeLists.txt').read_text())
+
+    # Stage the replaced stems the way the overlay would: .cpp beside a
+    # deleted .f, for the very names INSTALL's CMakeLists hardcodes.
+    replaced = []
+    for fname in sorted(_referenced_files(
+            (real / 'INSTALL' / 'CMakeLists.txt').read_text())):
+        src = real / 'INSTALL' / fname
+        if src.is_file():
+            (overlay / 'INSTALL' / (Path(fname).stem + '.cpp')).write_text(
+                '// gen\n')
+            replaced.append(Path(fname).stem.lower())
+    assert replaced, 'no INSTALL sources found to drive the check'
+
+    build_lapack._enable_cxx_in_cmake(overlay)
+
+    text = (overlay / 'INSTALL' / 'CMakeLists.txt').read_text()
+    leftover = [s for s in _referenced_sources(text) if s in set(replaced)]
+    assert not leftover, (
+        f'_enable_cxx_in_cmake left INSTALL/CMakeLists.txt naming replaced '
+        f'sources {leftover} — configure will fail on the whole project')
+
+
+if __name__ == '__main__':
+    raise SystemExit(pytest.main([__file__, '-q']))

@@ -36,6 +36,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -152,6 +153,16 @@ def _link_cpp_candidates(overlay_dir: Path, cpp_candidates: Path) -> None:
 _F2C_BLOCK_BEGIN = '# ── deepf2c mixed-build overlay (managed block) ──'
 _F2C_BLOCK_END = '# ── end deepf2c overlay ──'
 
+# A Fortran source file named in a CMake file: a relative path (possibly
+# ``../INSTALL/x.f``) ending in a Fortran extension, not preceded by a word
+# character or ``.``/``-`` so ``myfunc.f`` inside a longer token is not
+# mistaken for a file.  The lookahead keeps it from matching a prefix of a
+# longer name.
+_F_SOURCE_TOKEN = re.compile(
+    r'(?<![\w./-])(?P<name>(?:\.\./)*[A-Za-z0-9_][A-Za-z0-9_./+-]*)'
+    r'\.(?P<ext>f90|F90|f95|F95|f03|F03|f08|F08|f77|F77|for|FOR|f|F)'
+    r'(?=$|[\s)])')
+
 
 def _strip_managed_block(text: str) -> str:
     """Return *text* with this tool's managed block removed (idempotent).
@@ -186,6 +197,14 @@ def _filter_fortran_source_lists(cmake_path: Path, replaced: set[str]) -> int:
 
     Only tokens that look like a Fortran source path are considered, so
     ``set(ALLAUX`` and continuation indentation are never touched.
+
+    A token may carry a trailing ``)`` — ``set(SBLAS1 ... srotm.f)`` and
+    ``add_executable(testversion ilaver.f LAPACK_version.f)`` both put a
+    ``.f)`` in the stream.  That paren belongs to the enclosing command, not
+    to the source name, so it is stripped for the stem comparison — but if
+    the token is DROPPED the paren must stay, or the command loses its
+    closing paren (``set(SBLAS1 ...`` with no ``)``) and CMake reports
+    "Parse error. Function missing ending ')'".
     """
     text = _strip_managed_block(cmake_path.read_text())
     out_lines, dropped = [], 0
@@ -195,9 +214,15 @@ def _filter_fortran_source_lists(cmake_path: Path, replaced: set[str]) -> int:
         pieces, kept = body.split(' '), []
         for piece in pieces:
             stem = piece.strip()
+            trailing = ''
+            while stem.endswith(')') and stem.count(')') > stem.count('('):
+                stem, trailing = stem[:-1], trailing + ')'
             if (stem and _is_fortran_src(Path(stem))
                     and Path(stem).stem.lower() in replaced):
                 dropped += 1
+                # Keep the enclosing command's closing paren.
+                if trailing:
+                    kept.append(trailing)
                 continue
             kept.append(piece)
         out_lines.append(' '.join(kept) + eol)
@@ -205,86 +230,265 @@ def _filter_fortran_source_lists(cmake_path: Path, replaced: set[str]) -> int:
     return dropped
 
 
-def _enable_cxx_in_cmake(overlay_dir: Path,
-                         extra_cxx_flags: str = DEFAULT_ALIGN_FLAGS) -> None:
-    """Teach the LAPACK CMake tree to also compile the generated .cpp files.
+def _cmake_files_naming_sources(overlay_dir: Path) -> list[Path]:
+    """Every CMakeLists.txt that names Fortran sources directly.
 
-    ``SRC/CMakeLists.txt`` names its sources explicitly (ALLAUX / SLASRC /
-    DLASRC / ZLASRC ...), so replacing ``foo.f`` with ``foo.cpp`` in the overlay
-    leaves those lists pointing at files that no longer exist.  The replaced
-    entries are therefore filtered out of every Fortran source list and the
-    generated C++ is added back as its own object library.
+    Derived from the tree, not from a hand-kept list of directories: LAPACK
+    names sources in BOTH ``SRC/`` (ALLAUX / SLASRC / ...) and
+    ``INSTALL/`` (``add_executable(testversion ilaver.f LAPACK_version.f)``),
+    and a new subdirectory would be missed by an enumeration.
 
-    The globbing + object-library definition lives **only in SRC/**, not in the
-    top-level file: an ``add_library`` target name is global to a CMake project,
-    so defining ``f2c_generated`` in both places is a hard configure error
-    ("another target with the same name already exists") — which is exactly
-    what this did before.  The top level only needs ``enable_language(CXX)``.
+    Detection is per FILE, not per line: ``set(SEIGTST`` is followed by the
+    file names on the next lines, so requiring a source on the same line as
+    the command missed ``TESTING/EIG`` entirely (its 348 converted sources
+    were then never rewritten and configure failed on every one of them).
+    A file counts when it contains any Fortran-source-looking token.
     """
-    cmake = overlay_dir / 'CMakeLists.txt'
+    out: list[Path] = []
+    for cmake in sorted(overlay_dir.rglob('CMakeLists.txt')):
+        try:
+            text = cmake.read_text(errors='replace')
+        except OSError:
+            continue
+        for line in text.splitlines():
+            s = line.strip()
+            if not s or s.startswith('#'):
+                continue
+            for tok in s.split():
+                tok = tok.strip('()"')
+                if tok.startswith('$'):
+                    continue
+                if _is_fortran_src(Path(tok)):
+                    out.append(cmake)
+                    break
+            else:
+                continue
+            break
+    return out
+
+
+def _ensure_cxx_enabled(cmake: Path) -> None:
+    """Make sure *cmake* enables C++ before its targets are defined.
+
+    Enabled immediately AFTER ``project()``, unconditionally.  Three traps,
+    all measured:
+
+      * Replacing the first ``enable_language(Fortran)`` is wrong — that
+        occurrence sits inside ``if(BLAS_LIBRARIES)``, so C++ was enabled only
+        when the caller supplied their own BLAS; with the bundled reference
+        BLAS CMake failed with "cannot determine linker language for target:
+        f2c_generated".
+      * Appending it at the END of the file is also wrong — ``project(...)``
+        seals the language set, and a late ``enable_language`` leaves
+        ``CMAKE_CXX_COMPILE_OBJECT`` unset ("Error required internal CMake
+        variable not set").
+      * Applying it only to the top-level file is wrong for a subdirectory
+        that is its OWN ``project(... <langs>)`` (``INSTALL`` is
+        ``project(TIMING Fortran)``): its generated C++ object library then
+        has no CXX compile rule, and the top-level ``try_compile`` into it
+        fails with the same missing-variable error.
+
+    Placement after ``project()`` is the one spot that is both unconditional
+    and early enough; it covers every target defined below it in that file.
+
+    A file with NO ``project()`` of its own is a subdirectory of a parent
+    that already enabled C++ — ``add_subdirectory(BLAS/SRC)`` inherits it.
+    Adding one there is both useless and wrong: the bare
+    ``enable_language(CXX)`` written at the top of a subdirectory file lands
+    BEFORE any ``project()`` in scope and CMake rejects it.
+    """
     text = cmake.read_text()
-    if 'enable_language(CXX)' not in text:
-        # Enabled immediately AFTER `project()`, unconditionally.
-        #
-        # Two traps, both measured:
-        #  * Replacing the first `enable_language(Fortran)` is wrong — that
-        #    occurrence sits inside `if(BLAS_LIBRARIES)`, so C++ was enabled
-        #    only when the caller supplied their own BLAS.  This corpus builds
-        #    with the bundled reference BLAS, so CXX was never enabled and
-        #    CMake failed with "cannot determine linker language for target:
-        #    f2c_generated".
-        #  * Appending it at the END of the file is also wrong — `project(...)`
-        #    at line 3 seals the language set, and a late enable_language
-        #    leaves CMAKE_CXX_COMPILE_OBJECT unset ("Error required internal
-        #    CMake variable not set").
-        # After `project()` is the one placement that is both unconditional and
-        # early enough; it applies to every add_subdirectory that follows.
-        marker = 'project(LAPACK C)'
-        if marker in text:
-            text = text.replace(
-                marker,
-                marker + '\n\n# ── deepf2c overlay: enable C++ for the generated '
-                'sources ──\nenable_language(CXX)', 1)
-        else:
-            # Wording drifted: put it as early as is still safe rather than
-            # silently emitting a tree that cannot configure.
-            text = 'enable_language(CXX)\n' + text
-        cmake.write_text(text)
-
-    src_cmake = overlay_dir / 'SRC' / 'CMakeLists.txt'
-    if not src_cmake.exists():
+    if 'enable_language(CXX)' in text:
         return
+    # The `project()` must not be one belonging to an enclosing scope, so
+    # only a directive in THIS file counts.
+    m = re.search(r'^[ \t]*project\s*\([^)]*\)', text, re.MULTILINE)
+    if not m:
+        return
+    text = (text[:m.end()] +
+            '\n\n# ── deepf2c overlay: enable C++ for the generated sources ──\n'
+            'enable_language(CXX)' + text[m.end():])
+    cmake.write_text(text)
 
+
+def _rewrite_fortran_sources(cmake: Path) -> int:
+    """Point every Fortran source this file names at its converted ``.cpp``.
+
+    **Rewrite in place, do not delete + glob.**  The deleted-then-globbed
+    design compiled the generated C++ into an ``f2c_generated`` object library
+    that nothing ever linked, so the converted objects could not reach the
+    targets that needed them; and it could not handle a source list that is
+    assembled through a CMake macro (``TESTING/EIG`` builds its 348 sources
+    via ``add_eig_executable``/``set(...)``), which is why hundreds of
+    "Cannot find source file" errors appeared at once.
+
+    Rewriting ``foo.f`` -> ``foo.cpp`` in the token stream keeps every list,
+    macro and target exactly as LAPACK wrote it — the converted source simply
+    becomes a source of the target that already named it, and links where the
+    Fortran one did.
+
+    Locality matters: a token is rewritten only when the ``.cpp`` sits beside
+    the CMake file that names it (relative tokens such as ``../INSTALL/x.f``
+    resolve against that file's directory).  ``lsame.f`` in ``BLAS/SRC`` is
+    NOT rewritten just because ``lsame`` converted somewhere else.
+    """
+    text = cmake.read_text()
+    base_dir = cmake.parent
+    count = 0
+
+    def _sub(m: re.Match) -> str:
+        nonlocal count
+        name, ext = m.group('name'), m.group('ext')
+        cpp = base_dir / f'{name}.cpp'
+        if cpp.is_file():
+            count += 1
+            return f'{name}.cpp'
+        return m.group(0)
+
+    out = _F_SOURCE_TOKEN.sub(_sub, text)
+    if count:
+        cmake.write_text(out)
+    return count
+
+
+def _overlay_cmake(overlay_dir: Path) -> None:
+    """Enable C++ and expose the runtime headers in the overlay's build.
+
+    The generated .cpp ``#include "runtime/common.h"`` and per-unit headers
+    relative to the source tree, so both roots must be on the C++ include
+    path, and the same ``F2C_*`` defines must be visible to every target that
+    now compiles C++.
+
+    The block is inserted immediately AFTER ``project()``, not appended:
+    ``include_directories`` and ``add_compile_definitions`` are DIRECTORY
+    properties that apply only to subdirectories added *after* them.  An
+    appended block sits below ``add_subdirectory(BLAS)`` and friends, so
+    BLAS/SRC and every other subproject compiled without the include path and
+    failed with ``fatal error: runtime/common.h: No such file or directory``.
+    """
+    top = overlay_dir / 'CMakeLists.txt'
     runtime_include = str(RUNTIME_DIR).replace('\\', '/')
+    overlay_include = str(overlay_dir).replace('\\', '/')
     block = (
         f'{_F2C_BLOCK_BEGIN}\n'
         '# Added by .github/skills/lapack-build/scripts/build_lapack.py.\n'
-        '# Every .f/.F source the overlay replaced with a .cpp was removed from\n'
-        '# the Fortran source lists above (CMake fails on a missing file), and\n'
-        '# the generated C++ is globbed back in here.\n'
-        'file(GLOB_RECURSE _F2C_CPP "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")\n'
-        'if(_F2C_CPP)\n'
-        '  add_library(f2c_generated OBJECT ${_F2C_CPP})\n'
-        f'  target_include_directories(f2c_generated PRIVATE "{runtime_include}")\n'
-        '  target_compile_definitions(f2c_generated PRIVATE\n'
-        '    F2C_COMPILER_GFORTRAN= F2C_ABI_GFORTRAN= F2C_FC_GFORTRAN=)\n'
+        '# The overlay swapped some .f sources for the converted .cpp; those\n'
+        '# translation units need the deepf2c runtime headers and defines.\n'
+        f'include_directories("{runtime_include}" "{overlay_include}")\n'
+        'add_compile_definitions(F2C_COMPILER_GFORTRAN F2C_ABI_GFORTRAN '
+        'F2C_FC_GFORTRAN)\n'
+        + _F2C_BLOCK_END
     )
-    if extra_cxx_flags:
-        block += (
-            '  target_compile_options(f2c_generated PRIVATE\n'
-            f'    $<$<COMPILE_LANGUAGE:CXX>:{extra_cxx_flags}>)\n')
-    block += 'endif()\n' + _F2C_BLOCK_END
+    text = _strip_managed_block(top.read_text())
+    m = re.search(r'^[ \t]*project\s*\([^)]*\)', text, re.MULTILINE)
+    if m:
+        # After project(), and after any enable_language(CXX) the step above
+        # just placed there, so the properties precede every add_subdirectory.
+        tail = text[m.end():]
+        marker = 'enable_language(CXX)'
+        if marker in tail.split('\n\n')[0]:
+            cut = text.index(marker, m.end()) + len(marker)
+        else:
+            cut = m.end()
+        text = text[:cut] + '\n\n' + block + text[cut:]
+    else:
+        # No project() to anchor to; appending is the only option and the file
+        # is the project root in practice.
+        text = text.rstrip() + '\n\n' + block + '\n'
+    top.write_text(text)
+    _ensure_cxx_enabled(top)
 
-    # Filter first, then append: the filter needs the block gone from its own
-    # input so a re-run cannot strip the same entry twice, and the append must
-    # happen after filtering so the block's own glob is not filtered.
-    replaced = _overlay_cpp_stems(overlay_dir)
-    if replaced:
-        dropped = _filter_fortran_source_lists(src_cmake, replaced)
-        if dropped:
-            _info(f"overlay: dropped {dropped} replaced Fortran entry(s) "
-                  f"from SRC/CMakeLists.txt")
-    _append_managed_block(src_cmake, block)
+
+def _adopt_converted_64_sources(overlay_dir: Path) -> int:
+    """Point the extended-API generator at converted ``_64`` sources.
+
+    ``generate_suffixed_sources`` derives ``<name>_64.f`` from each base
+    source by copying and suffixing it, and refuses any input whose extension
+    is not Fortran.  When the base source has itself been converted
+    (``test_wq_rwork.f`` -> ``test_wq_rwork.cpp``) nothing is derived, the
+    target's ``sources_64`` comes back empty, and configure fails with
+    "No SOURCES given to target: test_wq_zrwork_64".
+
+    The converted ``_64`` twin already exists in the conversion output
+    (``cpp_candidates/<target>_64_sources/<name>_64.cpp``; ``cpp_candidates``
+    is symlinked into the overlay, so it is reachable from the CMake file),
+    so the generator adopts it instead of deriving it.
+    """
+    helper = overlay_dir / 'CMAKE' / 'ExtendedAPIHelpers.cmake'
+    if not helper.is_file():
+        return 0
+    block = (
+        f'{_F2C_BLOCK_BEGIN}\n'
+        '# Added by .github/skills/lapack-build/scripts/build_lapack.py.\n'
+        '# A base source the overlay converted to .cpp has no Fortran input\n'
+        '# left for the suffix generator; its converted _64 twin is adopted\n'
+        '# from the conversion output instead of being derived.\n'
+        'function(generate_64bit_suffixed_sources target source_list '
+        'generated_sources)\n'
+        '  set(_out)\n'
+        '  set(_for_fortran)\n'
+        '  foreach(_src IN LISTS ${source_list})\n'
+        '    get_filename_component(_name "${_src}" NAME_WLE)\n'
+        '    get_filename_component(_ext "${_src}" EXT)\n'
+        '    if(_ext STREQUAL ".cpp")\n'
+        '      get_filename_component(_abs "${_src}" ABSOLUTE BASE_DIR\n'
+        '        "${CMAKE_CURRENT_SOURCE_DIR}")\n'
+        '      foreach(_root "${CMAKE_CURRENT_SOURCE_DIR}"\n'
+        '                    "${CMAKE_CURRENT_SOURCE_DIR}/../..")\n'
+        '        set(_twin "${_root}/cpp_candidates/${target}_64_sources/'
+        '${_name}_64.cpp")\n'
+        '        if(EXISTS "${_twin}")\n'
+        '          list(APPEND _out "${_twin}")\n'
+        '          break()\n'
+        '        endif()\n'
+        '      endforeach()\n'
+        '    else()\n'
+        '      list(APPEND _for_fortran "${_src}")\n'
+        '    endif()\n'
+        '  endforeach()\n'
+        '  if(_for_fortran)\n'
+        '    _generate_64bit_suffixed_sources("${target}" _for_fortran\n'
+        '      _derived)\n'
+        '    list(APPEND _out ${_derived})\n'
+        '  endif()\n'
+        '  set(${generated_sources} ${_out} PARENT_SCOPE)\n'
+        'endfunction()\n'
+        + _F2C_BLOCK_END
+    )
+    # The original is renamed so the override can delegate to it.
+    text = _strip_managed_block(helper.read_text())
+    if '_generate_64bit_suffixed_sources' not in text:
+        text = text.replace(
+            'function(generate_64bit_suffixed_sources',
+            'function(_generate_64bit_suffixed_sources')
+    helper.write_text(text.rstrip() + '\n\n' + block + '\n')
+    return 1
+
+
+def _enable_cxx_in_cmake(overlay_dir: Path,
+                         extra_cxx_flags: str = DEFAULT_ALIGN_FLAGS) -> None:
+    """Make the LAPACK CMake tree build the overlay's converted sources.
+
+    Every ``CMakeLists.txt`` in the overlay that names a Fortran source is
+    rewritten so the converted ``.cpp`` is named instead (see
+    :func:`_rewrite_fortran_sources`).  Missing this for ONE file is fatal for
+    the whole project: replacing ``ilaver.f`` but leaving
+    ``INSTALL/CMakeLists.txt`` naming it made CMake fail at configure time
+    with "Cannot find source file: ilaver.f", so *every* build failed
+    identically — which is what made ``find_bad_apples --all-cpp`` bisect
+    6556 stems down to single files, all failing on the same unrelated error,
+    and mislabel innocent stems as bad apples.
+    """
+    _overlay_cmake(overlay_dir)
+    _adopt_converted_64_sources(overlay_dir)
+    total = 0
+    for cmake in _cmake_files_naming_sources(overlay_dir):
+        # A subdirectory can be its own `project(... <langs>)` (INSTALL is
+        # `project(TIMING Fortran)`); it needs C++ enabled for itself.
+        _ensure_cxx_enabled(cmake)
+        total += _rewrite_fortran_sources(cmake)
+    if total:
+        _info(f"overlay: rewrote {total} Fortran source reference(s) to .cpp")
 
 
 def _append_managed_block(path: Path, block: str) -> None:
@@ -309,15 +513,15 @@ def _ensure_overlay(build_dir: Path,
 
 
 def _overlay_cpp_stems(overlay_dir: Path) -> set[str]:
-    """Bare stem names (``foo``) of every .cpp currently in the overlay."""
-    out: set[str] = set()
-    for base in ('SRC', 'BLAS/SRC'):
-        d = overlay_dir / base
-        if not d.is_dir():
-            continue
-        for p in d.rglob('*.cpp'):
-            out.add(p.stem.lower())
-    return out
+    """Bare stem names (``foo``) of every .cpp currently in the overlay.
+
+    Walked over the WHOLE overlay, not a fixed ('SRC', 'BLAS/SRC') pair: the
+    conversion is corpus-wide, so .cpp land in INSTALL/ and TESTING/ as well,
+    and a stem missing from this set is a stem the CMake filter below will not
+    remove — leaving ``add_executable(... ilaver.f ...)`` pointing at a file
+    the overlay deleted and failing configure for the whole project.
+    """
+    return {p.stem.lower() for p in overlay_dir.rglob('*.cpp')}
 
 
 def _find_source_path(overlay_dir: Path, stem: str) -> Path | None:

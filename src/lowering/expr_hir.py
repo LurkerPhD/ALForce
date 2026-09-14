@@ -1535,12 +1535,18 @@ def _static_shape_unit_lb(cat: Any, ctx: Any) -> bool:
         return False
     if not _elem_is_numeric(cat):
         return False
-    # Every extent BEFORE the last must be a compile-time constant: those
-    # are the strides.  The last extent only bounds the array.
+    # Every extent must be a compile-time constant.  Relaxing this to "the
+    # extents BEFORE the last" is arithmetically sound — a trailing runtime
+    # extent enters only the bounds, never the addressing — and the
+    # synthetic microbenchmark confirmed the flat form is 28% cheaper
+    # there.  It still measured as a REGRESSION at corpus scale
+    # (46.895/48.785 vs 46.543/47.529 for the unrelaxed build, two
+    # interleaved rounds), so the strict condition stands: fold only where
+    # the whole shape is known, and leave the rest to operator().
     gs = getattr(ctx, 'global_symbols', None)
     if gs is None:
         return False
-    for e in exts[:-1]:
+    for e in exts:
         if not isinstance(e, str) or not e.strip():
             return False
         for tok in _EXTENT_IDENT_RE.findall(e.lower()):

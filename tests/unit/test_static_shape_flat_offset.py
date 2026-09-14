@@ -164,17 +164,22 @@ int main() {
     assert abs(float(got[1]) - 614.25) < 1e-9
 
 
-def test_runtime_trailing_extent_still_folds(tmp_path):
-    """A runtime extent in the LAST dimension must not block the fold.
+def test_runtime_extent_keeps_operator(tmp_path):
+    """A runtime extent must keep operator() — folding it REGRESSED.
 
-    The flat offset is ``sum_d (idx_d - 1) * prod_{k<d} extent_k``: the
-    stride of each dimension is fixed by the extents BEFORE it, so a
-    runtime last extent never enters the addressing at all.  MITC8_B's
-    real shape is ``B(6, 6*elgp)`` — the hot loops there are exactly the
-    rows 1..6 over a runtime column count, and the stride is the literal 6.
+    Relaxing the gate to "the extents before the last must be constant" is
+    arithmetically sound (a trailing runtime extent enters only the bounds,
+    never the addressing) and the synthetic microbenchmark confirmed the
+    flat form is 28% cheaper on that shape.  At corpus scale it still lost:
 
-    This is the shape the whole lever exists for: measured 0.244B -> 0.175B
-    instructions (-28%) for the operator()/flat pair on it.
+        interleaved A/B, MYSTRAN 485 decks, CPU seconds
+            all_pass (c10a733e)   46.543   47.529
+            strict fold (R29-2)   45.916   47.226
+            relaxed fold (R29-2b) 46.895   48.785
+
+    So the strict condition stands and this test pins it: only a fully
+    known shape folds, and anything reading a non-PARAMETER symbol keeps
+    operator() (which also carries the runtime bounds).
     """
     src = tmp_path / "rtext.f90"
     src.write_text("""\
@@ -195,12 +200,10 @@ def test_runtime_trailing_extent_still_folds(tmp_path):
               str(src), "-o", str(out)])
     assert r.returncode == 0, r.stderr[-1500:]
     code = "\n".join(p.read_text() for p in out.rglob("*.cpp"))
-    assert not [ln for ln in code.splitlines() if "b(i, j)" in ln], (
-        "B(6,N) with a runtime trailing extent kept operator(); its stride "
-        "for dimension 1 is the literal 6, so the access folds:\n"
+    assert [ln for ln in code.splitlines() if re.search(r"\bb\(i, j\)", ln)], (
+        "B(6,N) with a runtime extent was folded; that relaxation measured "
+        "as a regression at corpus scale (see the docstring):\n"
         + "\n".join(ln for ln in code.splitlines() if "b(" in ln.lower()))
-    assert [ln for ln in code.splitlines() if ".data()[" in ln], (
-        "no flat access was emitted for B(6,N):\n" + code)
 
 
 def test_double_index_keeps_operator(tmp_path):

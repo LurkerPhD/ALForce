@@ -377,7 +377,7 @@ If the `kb_rag` MCP service is unavailable (connection failure), you must explic
 | **Tools**   | [`docs/scripts.md`](docs/scripts.md)             | Script flag/usage reference (test, tdd, edd, build, benchmark) |
 | **Bottom**  | [`docs/syntax/`](docs/syntax/)                   | Fortran syntax → C++ mappings (grouped by feature)            |
 | **Project** | [`docs/project/`](docs/project/)                 | NASTRAN-95 build, edd loop workflow                            |
-| **Ref**     | [`docs/reference/`](docs/reference/)             | Quick reference, common pitfalls                               |
+| **Ref**     | [`docs/reference/`](docs/reference/)             | Quick reference, common pitfalls, **MYSTRAN perf baseline + rules** (`mystran-perf-baseline.md`) |
 | **Skills**  | `.github/skills/`                               | Skill breakdown for each EDD layer                             |
 
 ---

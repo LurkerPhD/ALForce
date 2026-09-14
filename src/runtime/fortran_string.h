@@ -1701,6 +1701,31 @@ inline R len_trim(const fortran_char& s) {
     return static_cast<R>(s.len_trim());
 }
 
+// ── LEN_TRIM for the two shapes a CHARACTER declaration lowers to that
+// the set above did not cover ──
+//
+//  * ``CHARACTER*(*)`` (an assumed-length dummy, e.g. LAPACK's XERBLA
+//    SRNAME) lowers to ``fstring_view``;
+//  * a CHARACTER member of a COMMON block lowers to
+//    ``common_ref<fstring<N>>``.
+//
+// Both reach ``LEN_TRIM`` in generated code, and neither converted to any
+// overload above — 518 of LAPACK's translation units failed with
+// "no matching function for call to len_trim<f2c_i4>(...)".  MYSTRAN and
+// NASTRAN-95 never instantiated them, so the gap was invisible until a
+// corpus used those declaration shapes.
+template<typename R = f2c_i4>
+inline R len_trim(const fstring_view& s) {
+    return static_cast<R>(s.len_trim());
+}
+// common_ref<T> unwraps to T& through its conversion operator; deduction
+// cannot see through it, so the forwarder names T and re-dispatches (the
+// same shape as the bit intrinsics' common_ref overloads).
+template<typename R = f2c_i4, typename T>
+inline R len_trim(const common_ref<T>& s) {
+    return len_trim<R>(static_cast<const T&>(s));
+}
+
 // ── ALLOCATED() — Fortran ALLOCATED intrinsic for a deferred-length
 // ALLOCATABLE CHARACTER descriptor ──
 // A descriptor is allocated exactly when its data pointer is non-null — the

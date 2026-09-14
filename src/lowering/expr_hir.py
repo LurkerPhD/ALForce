@@ -1359,6 +1359,17 @@ def _lower_cstyle_ref(name: str, indices: List[CppExpression],
         lb = lbs[i] if i < len(lbs) else "1"
         adj_indices.append(CppLiteral(value=f"({idx.render()} - {lb})"))
     if is_param:
+        # Multi-dim statically-shaped dummy (the MITC shell-element shape
+        # B(6,6*8,4)): fold to a flat data()[...] with constant strides,
+        # exactly as the local-owning path above does.  _lower_cstyle_param
+        # keeps operator() for everything else; the fold needs ctx (extent
+        # constancy is a symbol-table question), so it is decided here.
+        if (isinstance(_cpp_t, _CAT) and _static_shape_unit_lb(_cpp_t, ctx)
+                and len(adj_indices) == len(indices)
+                and _indices_are_integral(indices)):
+            return CppArrayRef(
+                name=f"{safe_name}.data()",
+                indices=_flatten_adj(adj_indices, _cpp_t.extents))
         return _lower_cstyle_param(
             safe_name, sym, indices, adj_indices, is_assumed_ptr,
             _param_is_arr, _param_extents)
@@ -1479,6 +1490,79 @@ def _use_cstyle_subscript(sym: Optional[HirSymbol], is_param: bool,
     return (_cpp_t is None
             or (_has_name and not _is_ptr_array)
             or (isinstance(_cpp_t, _CAT) and is_param))
+
+
+_EXTENT_IDENT_RE = re.compile(r"[A-Za-z_]\w*")
+
+
+def _static_shape_unit_lb(cat: Any, ctx: Any) -> bool:
+    """True when a multi-dim access can fold to a flat offset.
+
+    Every extent a compile-time constant, every lower bound 1, and a
+    numeric element.  The fold is then provably identical to
+    ``operator()``: no index can reach the negative-index/null sink (which
+    ``operator()`` guards only for owning arrays) and its view path is
+    exactly ``_p[idx]``.  A runtime extent has no constant stride, and a
+    non-unit lower bound puts the fold's zero point elsewhere.
+
+    "Compile-time constant" follows the same rule as
+    ``lower_to_cppir._extent_is_constant``: a literal or an expression over
+    PARAMETER constants only, with the symbol table as the semantic
+    authority (``is_parameter``).  Any other identifier — dummy, module
+    variable, COMMON member — makes the extent automatic, and the fold
+    would emit a stride that is not a constant at all.
+
+    The extent TEXT is left to the compiler to fold (``"6 * 8"``) rather
+    than being re-evaluated here: g++ folds an all-constant expression just
+    as well, and a second evaluator would be a second authority.
+
+    This is the MITC shell-element shape — ``B(6,6*8,4)`` dummies — where
+    ``operator()``'s per-access rank loop with ``_lb``/``_dims`` member
+    loads costs 2.7x the instructions of a folded ``data()[flat]``
+    (perf record: the MITC family is 10.85% of our instructions against
+    5.43% of gfortran's, which is essentially the whole remaining gap).
+    """
+    if not isinstance(cat, _CAT):
+        return False
+    exts = list(getattr(cat, 'extents', []) or [])
+    if len(exts) < 2:
+        return False
+    if getattr(cat, 'is_assumed_size', False) or \
+            getattr(cat, 'is_assumed_shape', False):
+        return False
+    lbs = list(getattr(cat, 'lower_bounds', []) or [])
+    if lbs and not all(str(lb) == "1" for lb in lbs):
+        return False
+    if not _elem_is_numeric(cat):
+        return False
+    gs = getattr(ctx, 'global_symbols', None)
+    if gs is None:
+        return False
+    for e in exts:
+        if not isinstance(e, str) or not e.strip():
+            return False
+        for tok in _EXTENT_IDENT_RE.findall(e.lower()):
+            sym = gs.lookup(tok)
+            if sym is None or not getattr(sym, 'is_parameter', False):
+                return False
+    return True
+
+
+def _indices_are_integral(indices: list) -> bool:
+    """False when any index expression is a double-valued MAX/MIN result.
+
+    ``operator()`` takes ``int``, so a double index is truncated there; a
+    raw ``[]``/``data()[i]`` would keep the fraction and address a
+    different element (gap_arpack_lanczos_mij).  The generic MAX/MIN
+    intrinsics resolve to the double-returning runtime functions when any
+    argument is double — keyed on the intrinsic table (via ``runtime_name``)
+    rather than on the rendered runtime-name text.
+    """
+    for idx in indices:
+        if isinstance(idx, CppFunctionCall) and idx.name in (
+                _rn("MAX"), _rn("MIN")):
+            return False
+    return True
 
 
 def _param_view_data_ok(cat: Any, indices: list) -> bool:

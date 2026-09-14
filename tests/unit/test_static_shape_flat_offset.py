@@ -96,12 +96,20 @@ def test_static_shape_emits_flat_offset(tmp_path):
     variadic offset loop and loading ``_lb``/``_dims`` per access.
     """
     out, code = _generate(tmp_path)
-    # The 2-D/3-D accesses on statically-shaped arrays:
-    assert re.search(r"B\d*\[[^\]]*\+[^\]]*\]", code), (
+    # The 3-D accesses must fold to a flat, constant-stride address:
+    #   b.data()[(point-1)*288 + (col-1)*6 + (1-1)]
+    # Every factor in that address has to be a literal, or g++ is back to
+    # loading _lb/_dims per access.
+    flat = [ln for ln in code.splitlines()
+            if re.search(r"\.data\(\)\[[^\]]*\+[^\]]*\]", ln)]
+    assert flat, (
         "statically-shaped 3-D access did not fold to a flat subscript — "
         "the variadic operator() loop is still emitted:\n"
         + "\n".join(ln for ln in code.splitlines()
-                    if "B(" in ln or "B[" in ln))
+                    if "b(" in ln or "tensor(" in ln))
+    assert any(re.search(r"\* *\(*48\)*", ln) for ln in flat), (
+        "the folded address lacks the outermost constant stride (48) — "
+        "an extent is still a runtime value:\n" + "\n".join(flat))
     bad = [ln for ln in code.splitlines()
            if re.search(r"\bB\d*\s*\(\s*1\s*,", ln)]
     assert not bad, (

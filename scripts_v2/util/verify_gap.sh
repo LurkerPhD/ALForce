@@ -12,6 +12,12 @@ WORK="work_tmp/verify_$NAME"
 mkdir -p "$WORK/out"
 FC=${FC:-gfortran}
 FFLAGS="-O0 -w -fno-range-check -fno-automatic -fcray-pointer -finit-local-zero -fallow-argument-mismatch -fallow-invalid-boz -fno-tree-copy-prop -fno-tree-dominator-opts -fno-tree-dse -fno-tree-fre -fno-code-hoisting -fno-tree-pre"
+# Code-generation flags above must reach the CONVERSION too, or the C++ is
+# built under different semantics than the reference it is diffed against.
+# Derived from FFLAGS so the two cannot drift (R28-9).
+CONVERT_FLAGS=""
+case "$FFLAGS" in *-fno-automatic*) CONVERT_FLAGS="$CONVERT_FLAGS --fno-automatic";; esac
+case "$FFLAGS" in *-finit-local-zero*) CONVERT_FLAGS="$CONVERT_FLAGS --finit-local-zero";; esac
 CXXFLAGS="-std=c++17 -O0 -fcf-protection=none -fno-strict-aliasing -I$WORK/out -I$(pwd)/src -I$(pwd)/src/runtime"
 # 可选 stdin 输入：<name>.in 文件（与 .f 同目录）
 STDIN_FILE="$(dirname "$SRC")/$(basename "$SRC" .f).in"
@@ -26,7 +32,7 @@ fi
 echo "Fortran 输出:"; cat "$WORK/fort_out.txt" | head -5
 
 echo "═══ [$NAME] deepf2c 转换 ═══"
-if ! python3 scripts_v2/run_pipeline.py "$SRC" --work-dir "$WORK/work" --output-dir "$WORK/out" --force --fc "$FC" >"$WORK/convert.log" 2>&1; then
+if ! python3 scripts_v2/run_pipeline.py "$SRC" --work-dir "$WORK/work" --output-dir "$WORK/out" --force --fc "$FC" $CONVERT_FLAGS >"$WORK/convert.log" 2>&1; then
     echo "!! deepf2c 转换失败（PARSE/转换期错误）"; tail -5 "$WORK/convert.log"; exit 3
 fi
 CPP="$WORK/out/$NAME.cpp"

@@ -44,6 +44,18 @@ FFLAGS = ('-O2 -w -fno-range-check -fno-automatic -fcray-pointer '
 CXXFLAGS = ('-std=c++17 -O2 -fcf-protection=none -fno-strict-aliasing '
             '-fno-tree-loop-distribute-patterns -w').split()
 
+# Code-generation flags: each must be applied to the CONVERSION as well, or
+# the generated C++ is built under different semantics than the reference it
+# is compared against (a local array declaration initializes storage under
+# -finit-local-zero and does not otherwise).  Derived from FFLAGS above --
+# the single authority -- rather than hand-listed, so the two cannot drift.
+CODEGEN_FLAG_MAP = (
+    ('-fno-automatic', '--fno-automatic'),
+    ('-finit-local-zero', '--finit-local-zero'),
+)
+CONVERT_FLAGS = [pipeline for fortran, pipeline in CODEGEN_FLAG_MAP
+                 if fortran in FFLAGS]
+
 
 # perf stat availability probe (cached).  perf may be absent (containers) —
 # the cycle metric then degrades to wall.  CPU cycles count the binary's own
@@ -159,7 +171,7 @@ def one_case(src: pathlib.Path, args) -> dict:
         r = subprocess.run(['python3', str(ROOT/'scripts_v2/run_pipeline.py'),
                             str(src), '--work-dir', str(td/'work'),
                             '--output-dir', str(out), '--force', '--fc', 'gfortran',
-                            '--fno-automatic'],
+                            *CONVERT_FLAGS],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         cpp = out / f'{name}.cpp'
         if r.returncode != 0 or not cpp.exists():

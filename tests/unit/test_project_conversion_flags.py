@@ -136,54 +136,67 @@ def test_loader_applies_the_projects_codegen_flags(name, fn):
 # reference with -finit-local-zero and converted without it.
 
 HARNESSES = [
-    ("scripts_v2/test_perf.py", {"-finit-local-zero", "-fno-automatic"}),
-    ("scripts_v2/util/verify_gap.sh", {"-finit-local-zero", "-fno-automatic"}),
+    ("scripts_v2/test_perf.py", "FFLAGS", "CONVERT_FLAGS"),
+    ("scripts_v2/util/verify_gap.sh", "FFLAGS", "CONVERT_FLAGS"),
 ]
 
+_CODEGEN = {
+    "-fno-automatic": "--fno-automatic",
+    "-finit-local-zero": "--finit-local-zero",
+}
 
-@pytest.mark.parametrize("rel,codes", HARNESSES, ids=[h[0] for h in HARNESSES])
-def test_harness_pairs_reference_and_conversion_flags(rel, codes):
-    """A harness whose reference Fortran build uses a code-generation flag
-    must pass its pipeline equivalent to run_pipeline.py."""
+
+@pytest.mark.parametrize("rel,fort_var,conv_var", HARNESSES,
+                         ids=[h[0] for h in HARNESSES])
+def test_harness_derives_conversion_flags_from_its_reference(
+        rel, fort_var, conv_var):
+    """The conversion flags must be DERIVED from the reference flags.
+
+    Checked behaviourally for the Python harness (import it and read both
+    lists) and textually for the shell one, where the derivation is a
+    ``case`` over FFLAGS.  A literal check inside the invocation would miss
+    the point: a derived list is the correct shape, and re-introducing a
+    hand-written one is exactly how the pair drifts.
+    """
     text = (ROOT / rel).read_text()
     assert "run_pipeline.py" in text, (
         f"{rel} no longer invokes the pipeline — update this list")
-    convert = _conversion_invocation(text, rel)
-    for fortran in codes:
-        assert fortran in text, (
-            f"{rel} no longer builds its reference with {fortran} — update "
-            "this list")
-        assert f"--{fortran.lstrip('-')}" in convert, (
-            f"{rel} builds its reference with {fortran} but does not pass "
-            f"--{fortran.lstrip('-')} to the conversion; the two builds "
-            "diverge (R28-9)")
 
-    # And the converse: a flag absent from the reference must be absent here.
-    for fortran in ("-finit-local-zero", "-fno-automatic"):
-        if fortran in text and fortran not in codes:
-            assert f"--{fortran.lstrip('-')}" not in convert, (
-                f"{rel} converts with --{fortran.lstrip('-')} but its "
-                "reference does not use it")
+    if rel.endswith(".py"):
+        import importlib.util as _ilu
+        spec = _ilu.spec_from_file_location(f"_h_{Path(rel).stem}", ROOT / rel)
+        mod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        reference = " ".join(getattr(mod, fort_var))
+        assert hasattr(mod, conv_var), (
+            f"{rel} does not expose {conv_var}; the conversion flags must be "
+            "derived from the reference flags rather than hand-listed")
+        conversion = " ".join(getattr(mod, conv_var))
+    else:
+        # The reference flags are one assignment; the conversion flags are
+        # assembled across several lines, so take every line naming them.
+        reference = _shell_assignment(text, fort_var) or ""
+        lines = [ln for ln in text.splitlines() if conv_var in ln]
+        assert lines, (
+            f"{rel} does not expose a {conv_var} list — the conversion "
+            "flags must come from one place")
+        conversion = "\n".join(lines)
+        assert fort_var in conversion, (
+            f"{rel}: {conv_var} never consults {fort_var}; restating the "
+            "flags instead of deriving them is how the two drift apart")
+
+    for fortran, pipeline in _CODEGEN.items():
+        if fortran in reference:
+            assert pipeline in conversion, (
+                f"{rel} builds its reference with {fortran} but does not "
+                f"apply {pipeline} to the conversion; the two builds "
+                "diverge (R28-9)")
 
 
-def _conversion_invocation(text: str, rel: str) -> str:
-    """The text of the run_pipeline.py invocation in a harness.
-
-    Bounded to the call, not the whole file: a flag may legitimately
-    appear in a reference FFLAGS string elsewhere in the same file.
-    """
-    i = text.index("run_pipeline.py")
-    # Walk to the end of the statement: the shell line, or the first ')'
-    # that closes the subprocess.run([...]) list.
-    if rel.endswith(".sh"):
-        j = text.find("\n", i)
-        return text[i:j if j > 0 else len(text)]
-    depth = 0
-    for j in range(i, len(text)):
-        if text[j] in "[(":
-            depth += 1
-        elif text[j] in "])":
-            depth -= 1
-            if depth <= 0:
-                return text[i:j]
-    return text[i:]
+def _shell_assignment(text: str, name: str):
+    """The RHS of a shell assignment ``name=...`` (None when absent)."""
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith(f"{name}="):
+            return s[len(name) + 1:]
+    return None

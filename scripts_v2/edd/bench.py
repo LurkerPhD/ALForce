@@ -120,6 +120,28 @@ def save_origin(results_dir: Path, origin_dir: Path) -> int:
     return n
 
 
+def origin_jobs(ctx) -> int:
+    """Parallelism for the origin (pure-original) build.
+
+    The entry points (``edd_loop`` / ``find_bad_apples``) already resolve
+    ``--jobs``: the CLI default is every logical core, and a config ``jobs``
+    value overrides it.  Reading ``cfg['jobs']`` directly here instead
+    returned 1 for every config that leaves it null — which is the normal
+    spelling, and what ``f2c_lapack.json`` and ``f2c_nastran95.json`` both
+    ship — so the origin build ran single-threaded on a 24-core box: one
+    ``f951`` at a time, ~6% CPU, tens of minutes per project.
+
+    ``ctx.args`` is the already-resolved value; ``cfg`` is the fallback for
+    callers that build a context without going through those entry points.
+    The None ⇒ all-cores rule itself lives in ``runner._resolve_jobs``.
+    """
+    from .runner import _resolve_jobs
+    jobs = getattr(ctx.args, 'jobs', None)
+    if jobs is None:
+        jobs = ctx.cfg.get('jobs')
+    return _resolve_jobs(jobs)
+
+
 def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
     """Make sure ``$BUILD_DIR/origin_<mode>/`` exists before the EDD loop runs.
 
@@ -138,7 +160,7 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
                action=Action.INFO)
     builder = ctx.builder
     fflags, _cxxflags = builder._get_flags(mode)
-    jobs = ctx.cfg.get('jobs') or 1
+    jobs = origin_jobs(ctx)
     build_dir = origin_dir.parent / f'_origin_{mode}_tmp'
     if build_dir.exists():
         shutil.rmtree(build_dir)

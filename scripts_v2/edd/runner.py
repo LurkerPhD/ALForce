@@ -294,6 +294,24 @@ def _build_dir(fc: str, int8: bool) -> Path:
     return PROJECT_ROOT / f'build_test_v2_{"i8" if int8 else "i4"}_{compiler_short(fc)}'
 
 
+def _cmake_source_fp() -> list:
+    """Content digest of the cmake sources that define the test build.
+
+    ``CMAKE_SUPPRESS_REGENERATION=ON`` means ninja never notices an edit to
+    these files, so the configure fingerprint has to carry their content —
+    otherwise a warm build dir keeps building against the flags the edit
+    replaced.
+    """
+    import hashlib
+    h = hashlib.sha256()
+    files = sorted(TEST_DIR.glob('*.txt')) + sorted((TEST_DIR / 'cmake').glob('*.cmake')) \
+        + sorted((TEST_DIR / 'cmake').glob('*.py'))
+    for f in files:
+        h.update(f.name.encode())
+        h.update(f.read_bytes())
+    return [h.hexdigest()]
+
+
 def _resolve_jobs(jobs: int | None) -> int:
     """Resolve a jobs value to a concrete parallelism count.
 
@@ -401,7 +419,12 @@ def run_config(fc: str, int8: bool, selected: list[str],
     # cache is gone → configure re-runs).  A stale CMakeCache under a
     # DIFFERENT configuration would only occur if purge failed to fire for
     # a moved test set; the fingerprint below catches parameter drift.
-    cfg_fp = '\x00'.join(cfg_cmd)  # NUL-join: cmake args never contain NUL
+    # The fingerprint must cover the cmake SOURCES too, not just the argv:
+    # the Fortran flags live in tests/cmake/deepf2c_test.cmake, so editing
+    # them there would otherwise leave a warm build dir silently compiling
+    # against the old flags — the exact failure the argv fingerprint was
+    # added for (see the -fdefault-double-8 note below).
+    cfg_fp = '\x00'.join(cfg_cmd + _cmake_source_fp())
     cfg_log = build_dir / 'cmake_config.log'
     fp_file = build_dir / '.cmake_config.fp'
     cache_ok = (build_dir / 'CMakeCache.txt').exists() \

@@ -4245,3 +4245,42 @@ NASTRAN 的参考构建开此 flag、bulk-data 里满是 rank≥2 CHARACTER 数�
 **≈1.123×**。本轮把 1.15× 压到 1.12×，**终点（<1.0×）仍未达成**，还差约 11%。
 `index.tsv` 里 `mystran_origin_s=47.516` 一列与实测 41.3s 不符（该列在 allcpp 模式下
 并未重新测量 origin），**验收比值一律以同源交替 A/B 为准**，不引用该列。
+
+### R29 后续：1.123× 的指令级归因（为下一轮定位，不改代码）
+
+485 deck 全语料 per-deck 计时 + 最大 deck 的 `perf stat`/`perf record` 对照。
+
+**规模分解**：`>=1.0s` 的 10 个 deck 占 +3.0s（全部缺口的 71%），
+`<0.1s` 的 447 个 deck 合计 **+0.0s** —— 小 deck 地表已被此前各轮抹平，
+旧结论"tiny-deck 固定地板为主项"已过时。
+
+**指令数**（`vic/10/NAS S30 mitc8 Raasch hook.bdf`）：
+Fortran 194.4B instr / 47.83B cyc（IPC 4.06）vs C++ 205.3B / 51.11B（IPC 4.02）。
+**IPC 相同 ⇒ 差 5.6% 是真实多做的指令**，不是停顿或代码布局
+（与既有"真实差距是指令数"一致）。
+
+**归因**（`perf record -e instructions:u`，两侧同 deck）：
+
+| 符号 | Fortran | C++ | 倍率 |
+|---|---|---|---|
+| `mitc8_b_` | 1.82% | 4.31% | 2.4× |
+| `mitc_transform_b_` | 0.64% | 1.37% | 2.1× |
+| `mitc_covariant_basis_` | 0.55% | 1.25% | 2.3× |
+| `mitc_add_to_b_` | 2.42% | 3.92% | 1.6× |
+| **MITC 族合计** | **5.43%** | **10.85%** | |
+| `dgemv_`（同一份 BLAS） | 32.73% | 30.67% | 0.94× |
+| `to_upper_` | — | 1.33% | 纯我方开销 |
+
+**MITC 族的 +5.4 个百分点 ≈ 全部 5.6% 指令缺口**。
+I/O 机制两侧量级相当（gfortran 侧 `_gfortran_string_index`+`transfer_*`+
+`pthread_rwlock/mutex` ~9.9%；我方 `f2c::write`+`get_info`+`instance`+
+`sync_position` ~7.1%）—— **I/O 不是杠杆**；BLAS 两侧同源。
+
+**机制（读生成码确认）**：`EMG4/MITC8_B.cpp:96` 的 `f2c_arg(e(1, col))` ——
+每次 2-D 元素访问走 variadic `operator()`（维循环 + `_lb` 装载），
+Fortran 侧是平偏移。`arr::operator()` 本身此前已优化（统一 `_p`、view 无分支快路径），
+**杠杆在发射侧**：对"编译期常量维度 + 仿射下标"发射平偏移
+（`data()[flat]`，与既有 `gmmats` SCEV 结论同向）。
+
+**风险与前置**：crossing 全语料 codegen ⇒ 须逐字节 diff 生成树 + 完整门禁；
+先做最小复现（`perf_*` 语料）验证比值，再上语料。

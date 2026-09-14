@@ -115,6 +115,8 @@ def parse_compile_commands(path: Path) -> list[CompileCommand]:
                 flags.fno_automatic = True
             elif arg in ('-fautomatic'):
                 flags.fno_automatic = False
+            elif arg == '-finit-local-zero':
+                flags.finit_local_zero = True
             elif arg in ('-ffixed-form', '-fixed'):
                 flags.fixed_format = True
             elif arg in ('-ffree-form', '-free'):

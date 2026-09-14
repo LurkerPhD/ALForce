@@ -329,6 +329,59 @@ def test_a_token_reverts_when_its_stem_leaves_the_pass_set(tmp_path):
         + '\n  '.join(_violations(overlay)))
 
 
+def test_a_fully_converted_cmake_file_is_still_revisited(tmp_path):
+    """A file must not drop out of the rewrite set by having been rewritten.
+
+    ``_cmake_files_naming_sources`` selects the files the pass visits, and it
+    used to test only for a Fortran token.  That made the selection the
+    inverse of what the pass needs: once every source in a CMake file had
+    been rewritten to ``.cpp``, the file contained no Fortran token, so it
+    was excluded — and :func:`_rewrite_fortran_sources`, which is
+    bidirectional, could never revert any of its tokens again.
+
+    Live failure this pins: ``BLAS/SRC/CMakeLists.txt`` and
+    ``BLAS/TESTING/CMakeLists.txt`` were the only two files in that state,
+    and the bisect died on exactly them:
+
+        CMake Error at BLAS/SRC/CMakeLists.txt:121 (add_library):
+          Cannot find source file: srotmg.cpp
+        CMake Error at BLAS/TESTING/CMakeLists.txt:2 (add_executable):
+          Cannot find source file: sblat1.cpp
+
+    The other direction is already covered (a file that still names a ``.f``
+    keeps being visited); this is the case where it names only ``.cpp``.
+    """
+    overlay = _make_overlay(
+        tmp_path,
+        {'CMakeLists.txt': 'project(LAPACK C)\nadd_subdirectory(BLAS)\n',
+         'BLAS/CMakeLists.txt': 'add_subdirectory(SRC)\nadd_subdirectory(TESTING)\n',
+         # Every token rewritten: this is the state that used to be skipped.
+         'BLAS/SRC/CMakeLists.txt': 'set(SBLAS1 srotmg.cpp srotm.cpp)\n',
+         'BLAS/TESTING/CMakeLists.txt':
+             'add_executable(xblat1s sblat1.cpp)\n'},
+        ['BLAS/SRC/srotmg.f', 'BLAS/SRC/srotm.f', 'BLAS/TESTING/sblat1.f'])
+
+    # The probe converts them...
+    _replace_with_cpp(overlay, ['BLAS/SRC/srotmg.f', 'BLAS/TESTING/sblat1.f'])
+    build_lapack._enable_cxx_in_cmake(overlay)
+
+    # ...then a later batch restores them, so the overlay holds the .f again.
+    assert build_lapack._restore_overlay_stem(overlay, 'BLAS/SRC/srotmg.f')
+    assert build_lapack._restore_overlay_stem(overlay, 'BLAS/TESTING/sblat1.f')
+    build_lapack._enable_cxx_in_cmake(overlay)
+
+    src = (overlay / 'BLAS' / 'SRC' / 'CMakeLists.txt').read_text()
+    assert 'srotmg.f' in src, (
+        'BLAS/SRC/CMakeLists.txt was skipped because every token it names is '
+        'a .cpp, so its stale srotmg.cpp token was never reverted')
+    testing = (overlay / 'BLAS' / 'TESTING' / 'CMakeLists.txt').read_text()
+    assert 'sblat1.f' in testing, (
+        'BLAS/TESTING/CMakeLists.txt was skipped for the same reason')
+    assert not _violations(overlay), (
+        'the overlay references a source it does not have:\n  '
+        + '\n  '.join(_violations(overlay)))
+
+
 def test_a_relative_token_resolves_against_its_own_directory(tmp_path):
     """``../INSTALL/x.f`` is rewritten to ``../INSTALL/x.cpp``.
 

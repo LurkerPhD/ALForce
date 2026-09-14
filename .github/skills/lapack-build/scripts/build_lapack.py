@@ -182,7 +182,7 @@ def _strip_managed_block(text: str) -> str:
 
 
 def _cmake_files_naming_sources(overlay_dir: Path) -> list[Path]:
-    """Every CMakeLists.txt that names Fortran sources directly.
+    """Every CMakeLists.txt that names a source this pass may rewrite.
 
     Derived from the tree, not from a hand-kept list of directories: LAPACK
     names sources in BOTH ``SRC/`` (ALLAUX / SLASRC / ...) and
@@ -193,7 +193,18 @@ def _cmake_files_naming_sources(overlay_dir: Path) -> list[Path]:
     file names on the next lines, so requiring a source on the same line as
     the command missed ``TESTING/EIG`` entirely (its 348 converted sources
     were then never rewritten and configure failed on every one of them).
-    A file counts when it contains any Fortran-source-looking token.
+
+    **A file counts when it names a ``.f`` OR a ``.cpp`` source.**  Testing
+    only for Fortran made this selection the inverse of what the pass needs:
+    :func:`_rewrite_fortran_sources` is bidirectional — it must be able to
+    turn ``srotmg.cpp`` back into ``srotmg.f`` when that stem leaves the
+    converted set — but a file it had already rewritten to ``.cpp`` no longer
+    contained a Fortran token, so it dropped out of this list and could never
+    be corrected again.  Exactly two files sat in that state (``BLAS/SRC``
+    and ``BLAS/TESTING``) and they are where the bisect died:
+
+        CMake Error at BLAS/SRC/CMakeLists.txt:121 (add_library):
+          Cannot find source file: srotmg.cpp
     """
     out: list[Path] = []
     for cmake in sorted(overlay_dir.rglob('CMakeLists.txt')):
@@ -209,7 +220,7 @@ def _cmake_files_naming_sources(overlay_dir: Path) -> list[Path]:
                 tok = tok.strip('()"')
                 if tok.startswith('$'):
                     continue
-                if _is_fortran_src(Path(tok)):
+                if _is_fortran_src(Path(tok)) or tok.endswith('.cpp'):
                     out.append(cmake)
                     break
             else:

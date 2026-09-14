@@ -1285,3 +1285,39 @@ def bench_argv(env):
 
 if __name__ == '__main__':
     main()
+
+
+def _stem_compiled_as_cpp(build_dir: Path, stem: str,
+                          cpp_candidates: Path | None = None) -> bool:
+    """Did *stem* build from its .cpp in this tree?
+
+    NASTRAN-95 has no overlay: ``_gen_*_makefile`` writes explicit .f/.cpp
+    lists into ``mis/``, ``mds/``, ``bd/`` and builds in place.  A stem is
+    compiled as C++ when its ``.cpp`` is present in one of those directories
+    and its object exists and is no older than the candidate source.
+
+    The harness used to hardcode MYSTRAN's ``src_overlay/Source`` layout and
+    treat its absence as "not applicable -> verified"; NASTRAN-95 has no
+    ``src_overlay`` at all, so for it that guard never checked anything.
+    """
+    subdirs = ('mis', 'mds', 'bd', '.')
+    name = Path(stem).stem
+    cpp = None
+    for sub in subdirs:
+        d = build_dir / sub
+        cand_cpp = d / f'{name}.cpp'
+        if cand_cpp.is_file():
+            cpp = cand_cpp
+            break
+    if cpp is None:
+        return False
+    objs = [o for o in build_dir.rglob(f'{name}.cpp.o')]
+    if not objs:
+        objs = [o for o in build_dir.rglob(f'{name}.o')]
+        if not objs:
+            return False
+    if cpp_candidates is not None:
+        src = cpp_candidates / Path(stem).parent / f'{name}.cpp'
+        if src.is_file() and max(o.stat().st_mtime for o in objs) < src.stat().st_mtime:
+            return False
+    return True

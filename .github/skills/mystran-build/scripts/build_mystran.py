@@ -738,3 +738,38 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+def _stem_compiled_as_cpp(build_dir: Path, stem: str,
+                          cpp_candidates: Path | None = None) -> bool:
+    """Did *stem* build from its .cpp in this tree?
+
+    Owned by the corpus: the layout below (src_overlay/Source + _build, with
+    objects named ``<stem>.cpp.o``) is MYSTRAN's.  The harness used to
+    hardcode exactly these paths and treat their absence as "not applicable
+    -> verified", which made the false-clean guard dead for corpora whose
+    layout differs (NASTRAN-95, LAPACK).
+
+    A stem counts as compiled when the overlay holds ``<stem>.cpp`` with no
+    Fortran sibling left, a ``<stem>.cpp.o`` exists, and that object is no
+    older than the candidate .cpp it was built from (a stale object from an
+    earlier batch is not evidence this build compiled it).
+    """
+    overlay = build_dir / 'src_overlay' / 'Source'
+    build_out = build_dir / '_build'
+    if not overlay.is_dir() or not build_out.is_dir():
+        # No build artifacts at all: the build never got far enough for the
+        # question to be answerable, so it is NOT verified.
+        return False
+    name = Path(stem).stem
+    if not any(overlay.rglob(f"{name}.cpp")):
+        return False
+    if any(overlay.rglob(f"{name}.[fF]*")):
+        return False
+    objs = list(build_out.rglob(f"{name}.cpp.o"))
+    if not objs:
+        return False
+    if cpp_candidates is not None:
+        src = cpp_candidates / Path(stem).parent / f"{name}.cpp"
+        if src.exists() and max(o.stat().st_mtime for o in objs) < src.stat().st_mtime:
+            return False
+    return True

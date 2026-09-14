@@ -10,6 +10,7 @@ retried once before splitting.  ``_batch_stems_verified`` additionally
 rejects a .cpp.o that is older than the candidate .cpp it was built from
 (a stale-object reuse would be a false clean).
 """
+import os
 import sys
 import time
 from pathlib import Path
@@ -139,38 +140,52 @@ def test_mixed_timeout_and_diff_splits_immediately(tmp_path, monkeypatch):
     assert ctx.timeout_retried == set()
 
 
+def _mystran_verify():
+    """MYSTRAN's `_stem_compiled_as_cpp`, where the freshness rule lives."""
+    import importlib
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]
+                           / '.github' / 'skills' / 'mystran-build' / 'scripts'))
+    return importlib.import_module('build_mystran')._stem_compiled_as_cpp
+
+
 def test_freshness_gate_rejects_stale_object(tmp_path):
-    """A .cpp.o older than its candidate .cpp fails verification."""
-    ctx = _make_ctx(tmp_path)
+    """A .cpp.o older than its candidate .cpp is NOT compiled-as-C++.
+
+    The freshness rule belongs to the corpus (only the builder knows where
+    its objects and candidates live), so this drives the MYSTRAN builder's
+    implementation directly rather than the harness.
+    """
+    verify = _mystran_verify()
+    build = tmp_path / 'curr'
+    (build / 'src_overlay' / 'Source').mkdir(parents=True)
+    (build / '_build').mkdir(parents=True)
+    (build / 'src_overlay' / 'Source' / 'A.cpp').write_text('int x;')
     cand = tmp_path / 'cpp_candidates' / 'SUB'
     cand.mkdir(parents=True)
     cpp = cand / 'A.cpp'
     cpp.write_text('int x;')
-    obj = ctx.build_curr / '_build' / 'A.cpp.o'
+    obj = build / '_build' / 'A.cpp.o'
     obj.write_text('')
-    # Object compiled BEFORE the candidate .cpp was generated → stale.
-    old = time.time() - 3600
-    os_ = __import__('os')
-    os_.utime(obj, (old, old))
-    os_.utime(cpp, (time.time(), time.time()))
-    (ctx.build_curr / 'src_overlay' / 'Source' / 'A.cpp').write_text('int x;')
-    ctx.cpp_candidates = tmp_path / 'cpp_candidates'
-    assert not bm._batch_stems_verified(ctx, ['SUB/A.f90'])
+    now = time.time()
+    os.utime(obj, (now - 3600, now - 3600))   # compiled BEFORE the candidate
+    os.utime(cpp, (now, now))
+    assert not verify(build, 'SUB/A.f90', tmp_path / 'cpp_candidates')
 
 
 def test_freshness_gate_accepts_current_object(tmp_path):
     """A .cpp.o at least as new as its candidate .cpp verifies."""
-    ctx = _make_ctx(tmp_path)
+    verify = _mystran_verify()
+    build = tmp_path / 'curr'
+    (build / 'src_overlay' / 'Source').mkdir(parents=True)
+    (build / '_build').mkdir(parents=True)
+    (build / 'src_overlay' / 'Source' / 'A.cpp').write_text('int x;')
     cand = tmp_path / 'cpp_candidates' / 'SUB'
     cand.mkdir(parents=True)
     cpp = cand / 'A.cpp'
     cpp.write_text('int x;')
-    obj = ctx.build_curr / '_build' / 'A.cpp.o'
+    obj = build / '_build' / 'A.cpp.o'
     obj.write_text('')
     now = time.time()
-    os_ = __import__('os')
-    os_.utime(cpp, (now - 3600, now - 3600))   # candidate older
-    os_.utime(obj, (now, now))                 # object newer
-    (ctx.build_curr / 'src_overlay' / 'Source' / 'A.cpp').write_text('int x;')
-    ctx.cpp_candidates = tmp_path / 'cpp_candidates'
-    assert bm._batch_stems_verified(ctx, ['SUB/A.f90'])
+    os.utime(cpp, (now - 3600, now - 3600))   # candidate older
+    os.utime(obj, (now, now))                 # object newer
+    assert verify(build, 'SUB/A.f90', tmp_path / 'cpp_candidates')

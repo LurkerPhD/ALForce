@@ -62,40 +62,31 @@ def _batch_stems_verified(ctx, batch) -> bool:
     or no .cpp destination), the stem falls back to native Fortran, the
     build may still succeed, and the batch is judged clean without ever
     testing the C++ — a false clean (the all-cpp bisect bug family).
-    Check the overlay state (stem present as .cpp, no .f90 remaining)
-    and the produced object (.cpp.o in the CMake build dir).
+
+    The judgement belongs to the CORPUS: only its builder knows where the
+    overlay lives, how a converted source is spelled there, and where the
+    objects land.  This used to hardcode MYSTRAN's layout
+    (``build_curr/src_overlay/Source`` + ``build_curr/_build`` +
+    ``<stem>.cpp.o``) and treat "those paths are absent" as "not
+    applicable -> verified".  That made the guard DEAD for two of the three
+    corpora: NASTRAN-95 has no ``src_overlay`` at all, LAPACK overlays to
+    ``src_overlay/SRC`` and names objects ``<stem>.f.o``.  Verified by
+    handing it a stem that does not exist — it still answered "verified".
+
+    No fallback that silently returns True: a builder without the
+    capability is a contract violation and is reported as one.
     """
-    overlay = ctx.build_curr / 'src_overlay' / 'Source'
-    build_out = ctx.build_curr / '_build'
-    if not overlay.is_dir() or not build_out.is_dir():
-        # No real build artifacts (a builder mock, or the build never
-        # produced them): the check is not applicable — a real builder
-        # always materializes both directories before reporting success.
-        return True
-    for stem in batch:
-        stem_name = Path(stem).stem
-        if not any(overlay.rglob(f"{stem_name}.cpp")):
-            return False
-        if any(overlay.rglob(f"{stem_name}.[fF]*")):
-            return False
-        objs = list(build_out.rglob(f"{stem_name}.cpp.o"))
-        if not objs:
-            return False
-        # Freshness gate: the compiled .cpp.o must be no older than the
-        # candidate .cpp it was built from.  A .cpp.o left over from an
-        # earlier batch/probe (or an older cpp_candidates generation)
-        # passes the existence check while this build never compiled the
-        # stem — a false clean that reuses untested or obsolete code.
-        # Skipped when cpp_candidates is unavailable (unit-test mocks).
-        cpp_candidates = getattr(ctx, 'cpp_candidates', None)
-        if cpp_candidates is not None:
-            cpp_src = cpp_candidates / Path(stem).parent / \
-                (stem_name + '.cpp')
-            if cpp_src.exists():
-                obj_mtime = max(o.stat().st_mtime for o in objs)
-                if obj_mtime < cpp_src.stat().st_mtime:
-                    return False
-    return True
+    builder = getattr(ctx, 'builder', None)
+    verify = getattr(builder, '_stem_compiled_as_cpp', None)
+    if not callable(verify):
+        log.action(
+            f"{getattr(builder, '__name__', 'builder')} does not implement "
+            f"_stem_compiled_as_cpp — cannot tell whether a clean batch really "
+            f"compiled as C++; refusing to record an unverified clean",
+            action=Action.ERROR)
+        return False
+    cand = getattr(ctx, 'cpp_candidates', None)
+    return all(verify(ctx.build_curr, stem, cand) for stem in batch)
 
 
 def _build_line_counts(all_sources, stem_to_subdir) -> dict[str, int]:

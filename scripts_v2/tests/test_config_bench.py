@@ -225,14 +225,22 @@ def test_import_builder_requires_the_full_contract(tmp_path, monkeypatch):
 def test_import_builder_accepts_a_complete_contract(tmp_path):
     from edd import config as cfg_mod
     mod = tmp_path / 'build_full.py'
-    mod.write_text(
-        'BINARY_NAME = "x"\n'
-        'def _get_flags(mode): return ("-O2", "-O2")\n'
-        'def _setup_build_dir(d, cpp_candidates_dir=None): pass\n'
-        'def _build_fort(d, jobs, fflags, clean=False): return True, ""\n'
-        'def _build_mixed(d, s, jobs, f, c, clean=False, incremental=False,'
-        ' cpp_candidates_dir=None): return True, ""\n'
-        'def _regenerate_makefiles(d, converted, fflags=None): pass\n')
+    # Every contract name, spelled exactly as the contract lists them, so a
+    # new contract entry fails here rather than in a corpus.
+    body = ['BINARY_NAME = "x"',
+            'def _get_flags(mode): return ("-O2", "-O2")',
+            'def _setup_build_dir(d, cpp_candidates_dir=None): pass',
+            'def _build_fort(d, jobs, fflags, clean=False): return True, ""',
+            'def _build_mixed(d, s, jobs, f, c, clean=False, incremental=False,'
+            ' cpp_candidates_dir=None): return True, ""',
+            'def _regenerate_makefiles(d, converted, fflags=None): pass',
+            'def _stem_compiled_as_cpp(d, stem, cpp_candidates=None):'
+            ' return True']
+    missing = [n for n in cfg_mod.BUILDER_CONTRACT
+               if not any(line.startswith(f'def {n}(') or
+                          line.startswith(f'{n} =') for line in body)]
+    assert not missing, f'the fixture below omits contract names: {missing}'
+    mod.write_text('\n'.join(body) + '\n')
     got = cfg_mod.import_builder({'_config_dir': tmp_path,
                                  'build_script': str(mod)})
     assert got.BINARY_NAME == 'x'

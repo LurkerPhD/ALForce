@@ -107,8 +107,18 @@ def resolve_script(path_str: str, cfg: dict) -> Path:
 # The build-script contract.  A corpus supplies these; the harness uses them
 # and knows nothing else about the corpus.  Checked at import so a corpus that
 # is missing one fails here, by name, instead of at some later call site.
+#
+# ``_stem_compiled_as_cpp`` answers "did this stem actually build from its
+# .cpp in THIS tree?" — the question the false-clean guard asks.  It belongs
+# to the corpus because the answer depends on that corpus's build layout: a
+# CMake overlay (MYSTRAN), a source overlay with a different directory name
+# (LAPACK uses src_overlay/SRC, not src_overlay/Source), hand-written
+# Makefiles over mis/mds/bd (NASTRAN-95).  The harness cannot guess it, and
+# a hardcoded guess silently answers "not applicable -> verified" for every
+# corpus whose layout differs.
 BUILDER_CONTRACT = ('BINARY_NAME', '_get_flags', '_setup_build_dir',
-                    '_build_fort', '_build_mixed', '_regenerate_makefiles')
+                    '_build_fort', '_build_mixed', '_regenerate_makefiles',
+                    '_stem_compiled_as_cpp')
 
 
 def import_builder(cfg: dict):

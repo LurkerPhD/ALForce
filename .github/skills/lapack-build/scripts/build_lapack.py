@@ -163,6 +163,12 @@ _F_SOURCE_TOKEN = re.compile(
     r'\.(?P<ext>f90|F90|f95|F95|f03|F03|f08|F08|f77|F77|for|FOR|f|F)'
     r'(?=$|[\s)])')
 
+# Per-overlay memo of _overlay_search_dirs / _stem_index (see those
+# functions).  Keyed by the resolved overlay path; the file and directory
+# sets are stable within one build.
+_SEARCH_DIRS_CACHE: dict[str, list[Path]] = {}
+_STEM_INDEX_CACHE: dict[str, dict[str, Path]] = {}
+
 
 def _strip_managed_block(text: str) -> str:
     """Return *text* with this tool's managed block removed (idempotent).
@@ -424,16 +430,31 @@ def _overlay_cmake(overlay_dir: Path) -> None:
     appended block sits below ``add_subdirectory(BLAS)`` and friends, so
     BLAS/SRC and every other subproject compiled without the include path and
     failed with ``fatal error: runtime/common.h: No such file or directory``.
+
+    The conversion output directory is on the include path as well, and it
+    must be: deepf2c writes a dependency's header to the path derived from
+    the source tree (``BLAS/SRC/sspmv.f`` -> ``#include "SRC/sspmv.h"``,
+    because the immediate parent's NAME is what ``build_stem_map`` uses), and
+    those headers live under ``cpp_candidates/<that-path>``.  The overlay
+    only holds the headers of stems currently applied, so a file that
+    includes a not-yet-applied stem resolves only through the candidates
+    directory.
     """
     top = overlay_dir / 'CMakeLists.txt'
     runtime_include = str(RUNTIME_DIR).replace('\\', '/')
     overlay_include = str(overlay_dir).replace('\\', '/')
+    candidates = overlay_dir / 'cpp_candidates'
+    cand_include = (str(candidates.resolve()).replace('\\', '/')
+                    if candidates.exists() else '')
+    includes = f'"{runtime_include}" "{overlay_include}"'
+    if cand_include:
+        includes += f' "{cand_include}"'
     block = (
         f'{_F2C_BLOCK_BEGIN}\n'
         '# Added by .github/skills/lapack-build/scripts/build_lapack.py.\n'
         '# The overlay swapped some .f sources for the converted .cpp; those\n'
         '# translation units need the deepf2c runtime headers and defines.\n'
-        f'include_directories("{runtime_include}" "{overlay_include}")\n'
+        f'include_directories({includes})\n'
         'add_compile_definitions(F2C_COMPILER_GFORTRAN F2C_ABI_GFORTRAN '
         'F2C_FC_GFORTRAN)\n'
         + _F2C_BLOCK_END
@@ -602,17 +623,59 @@ def _overlay_cpp_stems(overlay_dir: Path) -> set[str]:
     return out
 
 
+def _stem_index(overlay_dir: Path, suffix: str) -> dict[str, Path]:
+    """Map lowercase stem -> path for every ``*<suffix>`` in the overlay.
+
+    Built once per overlay per suffix and memoised (see
+    ``_SEARCH_DIRS_CACHE``); the file set is stable during one
+    ``_build_mixed``.  This replaces a per-stem directory walk that made the
+    overlay build O(stems x dirs).
+    """
+    key = f'{overlay_dir.resolve()}|{suffix}'
+    cached = _STEM_INDEX_CACHE.get(key)
+    if cached is not None:
+        return cached
+    index: dict[str, Path] = {}
+    for p in overlay_dir.rglob(f'*{suffix}'):
+        if p.is_file():
+            index.setdefault(p.stem.lower(), p)
+    _STEM_INDEX_CACHE[key] = index
+    return index
+
+
+def _overlay_search_dirs(overlay_dir: Path) -> list[Path]:
+    """Directories under the overlay that can hold corpus sources.
+
+    Derived from the tree (every directory that currently contains a Fortran
+    source), not a hand-kept list: LAPACK's sources live in SRC/, BLAS/SRC/,
+    INSTALL/, TESTING/**, SRC/VARIANTS/**, and the build-generated
+    ``*_64_sources`` trees, and a new subdirectory would be missed by an
+    enumeration.  Kept for the diagnostics that summarize the layout.
+    """
+    key = str(overlay_dir.resolve())
+    cached = _SEARCH_DIRS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    dirs: set[Path] = set()
+    for p in overlay_dir.rglob('*'):
+        if p.is_file() and _is_fortran_src(p):
+            dirs.add(p.parent)
+    out = sorted(dirs)
+    _SEARCH_DIRS_CACHE[key] = out
+    return out
+
+
 def _find_source_path(overlay_dir: Path, stem: str) -> Path | None:
-    """Locate *stem*'s Fortran source in the overlay (basename match)."""
-    want = Path(stem).stem.lower()
-    for base in ('SRC', 'BLAS/SRC', 'INSTALL', 'TESTING'):
-        d = overlay_dir / base
-        if not d.is_dir():
-            continue
-        for p in d.rglob('*'):
-            if p.is_file() and _is_fortran_src(p) and p.stem.lower() == want:
-                return p
-    return None
+    """Locate *stem*'s Fortran source in the overlay."""
+    rel = Path(stem)
+    direct = overlay_dir / rel.parent / f'{rel.stem}.f'
+    if direct.is_file():
+        return direct
+    for p in (overlay_dir / rel.parent).glob(f'{rel.stem}.[fF]*'):
+        if _is_fortran_src(p):
+            return p
+    found = _stem_index(overlay_dir, '.f').get(rel.stem.lower())
+    return found
 
 
 def _find_cpp_destination(overlay_dir: Path, stem: str) -> Path | None:
@@ -635,10 +698,39 @@ def _find_cpp_destination(overlay_dir: Path, stem: str) -> Path | None:
     direct = overlay_dir / rel.parent / f'{rel.stem}.cpp'
     if direct.is_file():
         return direct
-    hits = [p for p in overlay_dir.rglob(f'{rel.stem}.cpp') if p.is_file()]
+    # Bare-stem callers only, and only when the name is unambiguous.  The
+    # overlay is walked once and memoised — the per-stem rglob this replaces
+    # made the overlay build O(stems x dirs), which is why a cached index
+    # existed at all; keeping it keyed by FULL relative path (not by stem)
+    # means the cache cannot answer a homonym with another directory's file,
+    # which a stem-keyed index did (`INSTALL/lsame` -> `BLAS/SRC/lsame.cpp`).
+    index = _cpp_index(overlay_dir)
+    hit = index.get((rel.parent / rel.stem).as_posix())
+    if hit is not None:
+        return hit
+    hits = [p for p in index.values() if p.stem.lower() == rel.stem.lower()]
     if len(hits) == 1:
         return hits[0]
     return None
+
+
+def _cpp_index(overlay_dir: Path) -> dict[str, Path]:
+    """Map overlay-relative path (no suffix) -> .cpp, memoised per overlay.
+
+    Keyed by the whole relative path so two same-named sources in different
+    directories stay distinct; the caller may still fall back to a basename
+    match when that names exactly one file.
+    """
+    key = str(overlay_dir.resolve())
+    cached = _STEM_INDEX_CACHE.get(key)
+    if cached is not None:
+        return cached
+    index: dict[str, Path] = {}
+    for p in overlay_dir.rglob('*.cpp'):
+        if p.is_file():
+            index.setdefault(p.relative_to(overlay_dir).with_suffix('').as_posix(), p)
+    _STEM_INDEX_CACHE[key] = index
+    return index
 
 
 def _find_cpp_in_candidates(cpp_candidates: Path, stem: str) -> Path | None:
@@ -946,3 +1038,46 @@ def bench_save_origin(env):
 
 if __name__ == '__main__':
     sys.exit(main())
+
+
+def _stem_compiled_as_cpp(build_dir: Path, stem: str,
+                          cpp_candidates: Path | None = None) -> bool:
+    """Did *stem* build from its .cpp in this tree?
+
+    LAPACK's overlay is ``<build>/src_overlay`` with the sources in their
+    corpus subdirectories (SRC/, BLAS/SRC/, INSTALL/, TESTING/**), and the
+    compiler is driven by the overlay's own CMake tree — so the object names
+    are CMake's (``<stem>.cpp.o`` under the target's CMakeFiles dir, or
+    ``<stem>.f.o`` if the stem stayed Fortran).
+
+    A stem counts as compiled when the overlay holds ``<stem>.cpp`` (no
+    Fortran sibling left at that path) and some object newer than the
+    candidate exists anywhere in the build tree.
+    """
+    overlay = build_dir / 'src_overlay'
+    if not overlay.is_dir():
+        return False
+    rel = Path(stem)
+    cpp = overlay / rel.parent / f'{rel.stem}.cpp'
+    if not cpp.is_file():
+        # Fall back to a basename search only when the stem's own directory
+        # has no answer (a stem whose key does not mirror its overlay path).
+        found = _find_cpp_destination(overlay, stem)
+        if found is None:
+            return False
+        cpp = found
+    for sib in cpp.parent.glob(f'{rel.stem}.[fF]*'):
+        if sib != cpp:
+            return False
+    name = rel.stem
+    objs = [o for o in build_dir.rglob(f'{name}.cpp.o')]
+    if not objs:
+        objs = [o for o in build_dir.rglob(f'{name}.o')]
+        if not objs:
+            return False
+    if cpp_candidates is not None:
+        src = _find_cpp_in_candidates(cpp_candidates, stem)
+        if src is not None and src.is_file():
+            if max(o.stat().st_mtime for o in objs) < src.stat().st_mtime:
+                return False
+    return True

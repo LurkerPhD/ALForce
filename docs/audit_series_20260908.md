@@ -4141,3 +4141,107 @@ open-time/INQUIRE 一次性路径仍比较字符串（本应如此）。
 二进制）48.127/48.003；最大 deck 指令数 −2.9%、cycle −1.9%。
 **Round 28 四处修复至此全部落地，且首次跨过基线。**
 `all_pass` → `d6084d96`，归档 `20260914-020535_d6084d96`。
+
+---
+
+## Round 29 —— 局部数组初始化：跟随 -finit-local-zero，不做自己的策略
+
+### 起因（用户指令）
+
+> 「直接取消清零完全行吗，fortran 编译器怎么做我们就怎么做。UB 行为不管」
+> 「所以我们的 deepf2c 应该依靠是否有 -finit-local-zero 来判断是否自动 setZero」
+> 「这个 -finit-local-zero 应该是影响代码生成而不是 runtime。有这个参数的局部变量声明即赋值」
+> 「和 -fno-automatic 做一样的流程处理」
+
+### 事实（从 gfortran 官方文档 + 实验确认，不凭记忆）
+
+gfortran **默认不清零局部变量**；`-finit-local-zero` 是**选择性开启**的代码生成
+开关（Code-Gen Options）：开了才把 INTEGER/REAL/COMPLEX 置零、LOGICAL 置 false、
+CHARACTER 置空字节。deepf2c 此前在**每个** owning `arr` 构造函数里无条件
+`setZero()`（g++ 降成 `calloc`），代价 **1.23B 指令/deck**，而参考 Fortran 在同为
+3,956,041 次分配下只花 **0.18B**。
+
+Fortran 侧读未初始化局部同样是 UB（F2018 8.5.16）——**没有单向原则需要守**，
+这正是用户要求的方向。
+
+### R28-7 落地（`1c9f1eb1`）
+
+- `array_v2.h`：owning 构造函数（dims / dims+lb / variadic）不再清零，默认即
+  gfortran 默认（未初始化）。DATA 初始化器构造函数**保留**清零 —— Fortran DATA
+  的"未列出元素保持零"是**已定义行为**，与 flag 无关。
+- `--finit-local-zero` 走 `-fno-automatic` 的**同一条流程**：CLI → pipeline →
+  step6 config → PassContext / FileCompileFlags（也从 `compile_commands.json` 解析）
+  → LowerContext。开启时 lowering 标 `CppArrayType.zero_init`，emitter 发射填充
+  构造函数 —— **声明即赋值**，正是该 flag 改变 gfortran 代码生成的方式。
+- `f2c::no_init`（中间设计的标签）在默认不再清零后成为**死代码**（无人产出），
+  按"零死代码"铁律删除；守卫改为**派生型**：解析 `array_v2.h` 自己的构造函数，
+  凡"整块初始化却没有填充来源"即开火，而不是手工列成员。
+
+**已记录的、不再辩护的偏离**：`-fno-automatic` 下 SAVE 的局部在 gfortran 里位于
+`.bss`（读到零），我们的 `static arr` 走堆（读到垃圾）。两者都是读未定义变量 ——
+Fortran 与 C++ 同为 UB —— 485 个 deck 逐字节比对无差异。
+
+### R28-9 跨语料：flag 必须与参考构建一致（`1382f335`/`21eab25f`/`fe0c6c2b`）
+
+`-finit-local-zero` 改变代码生成，所以**参考构建开了它的语料，转换也必须开**；
+反之 MYSTRAN/LAPACK 的参考没开，**不能**给（给了就与参考不一致）。
+
+三个项目构建脚本各自暴露 `codegen_conversion_flags()`，从**自己那份参考 FFLAGS**
+（`_get_flags`，单一权威）映射出 pipeline 拼写；两个消费它的加载器共用
+`convert_project.derived_codegen_flags`。
+
+**两个加载器都要过 —— 这是本轮最值钱的一次拦截**：门禁走的是
+`scripts_v2/edd/config.load_config`，而不是 skills 的 `convert_project.load_project_config`。
+我先前只改了后者，若直接开门禁，NASTRAN（唯一开此 flag 的语料）会**不带该 flag 转换**，
+而它的参考二进制是清零的 —— 一次"守卫绿、产物错"的典型。守卫因此扩展为
+"对加载器清单逐一验证"，清单本身从列表派生，并做了变异验证（删掉 edd 里的调用即开火）。
+
+e2e（`tests/cmake`）无需映射：其参考 Fortran **保留** `-finit-local-zero`，
+转换侧同时加 `--finit-local-zero`，保持"参考二进制与它的 C++ 侧构建在同一组 flag 下"。
+顺带修掉一个潜伏陷阱：configure 指纹只覆盖 cmake **argv**，而 Fortran flags 住在
+`tests/cmake/deepf2c_test.cmake` 里，且 `CMAKE_SUPPRESS_REGENERATION=ON` 让 ninja
+永远不察觉该文件的编辑 —— 热构建目录会静默沿用旧 flags（正是当初为
+`-fdefault-double-8` 加 argv 指纹要防的那类失败）。指纹现在携带 cmake 源文件内容摘要。
+
+### 边界情形审计（提交前逐条实测，非推断）
+
+| 形状 | 结果 |
+|---|---|
+| rank≥2 数值数组 | ✔ 编译运行正确 |
+| rank≥2 CHARACTER 数组 | ✘ **不编译** → 见 R28-9b |
+| ALLOCATABLE 数组 | ✔ 正确排除（延迟形状，`a(0)`） |
+| POINTER 数组 | ✔ 走 `f2c::ptr_array`，不受影响（gfortran 的 flag 也排除 POINTER） |
+| 派生类型数组 | ⚠ 我们标了，gfortran 的 `-finit-local-zero` **不初始化派生类型分量**（需 `-finit-derived`）。NASTRAN-95 无真派生类型（grep 到的 `TYPE(...)` 全是函数名），MYSTRAN/LAPACK 不给此 flag ⇒ 语料无实例、门禁无风险；记录为 task #54 |
+
+### R28-9b rank≥2 CHARACTER 不编译（`20b11b8f` 红 + `c10a733e` 绿）
+
+唯一的 rank≥2 填充构造函数被 `_is_eigen_type_v<U>` 约束，而 lowering 对所有
+owning 数组都发填充形式 ⇒ `character*4 :: names(3,2)` 在 `--finit-local-zero` 下
+生成**编译不过**的代码（`no matching arr<fstring<4>,2>::arr({3,2}, fstring<4>)`）。
+NASTRAN 的参考构建开此 flag、bulk-data 里满是 rank≥2 CHARACTER 数组 —— **就在门禁路径上**。
+修复：约束只排除 rank<2，**并且必须提及 U** —— 只读类参数 `N` 的约束会在
+`arr<T,N>` 实例化时求值（N==1 直接硬错），而不是在重载决议期。
+
+### 门禁（`c10a733e`，ALL 4 PASS）
+
+| TEST | 结果 |
+|---|---|
+| TEST 1 e2e | PASS（6125 results: 5917 PASS / 208 SKIP / **0 DIFF** / 0 FAIL） |
+| TEST 2 效率复现 | 13 项 0 FAIL |
+| TEST 3 NASTRAN | PASS，3.459s cpu（all_pass 3.438s，构建方差内） |
+| TEST 4 MYSTRAN | PASS，**46.422s cpu = 0.980× all_pass（47.363s）** |
+
+**`all_pass` 前移 `d6084d96` → `c10a733e`**，归档 `20260914-042611_c10a733e_c10a733e`。
+
+### 与终点目标的距离（诚实口径）
+
+同源交替 A/B（2 轮，485 deck，`benchmark_mystran.py`）：
+
+| | round1 | round2 |
+|---|---|---|
+| 纯 Fortran `origin_release` | 41.296s | 41.394s |
+| 纯 C++ `curr` | 46.417s | 46.331s |
+
+**≈1.123×**。本轮把 1.15× 压到 1.12×，**终点（<1.0×）仍未达成**，还差约 11%。
+`index.tsv` 里 `mystran_origin_s=47.516` 一列与实测 41.3s 不符（该列在 allcpp 模式下
+并未重新测量 origin），**验收比值一律以同源交替 A/B 为准**，不引用该列。

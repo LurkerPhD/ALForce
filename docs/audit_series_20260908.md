@@ -4546,3 +4546,28 @@ e2e / 门禁 / 树 diff 三道都抓不到:它只在**读未定义局部**时才
 
 **⇒ 结论:本轮改动在所有现存语料上一字不改生成产物。** 受影响的只有
 "派生类型 element 的数组"这一形状,而它在语料里不存在(fill 侧)。
+
+### D. 门禁结果(R31 提交后)与 all_pass 前移
+
+`regression_test.sh` @ `694fc4bd`,**ALL TESTS PASSED (4 passed, 0 failed)**:
+
+| TEST | 结果 |
+|---|---|
+| TEST 1 最小复现 | PASS 1587 / DIFF 0 / FAIL 0(29 skip) |
+| TEST 2 效率复现 | PASS 13 cases, 0 FAIL |
+| TEST 3 NASTRAN95 | PASS,benchmark **3.447s** (cpu) |
+| TEST 4 MYSTRAN | PASS,benchmark **45.557s** (cpu) |
+
+TEST 4 = 45.557 / 46.189(`all_pass` 取值) = **0.986 ≤ 1.0** ⇒ 按规则
+**`all_pass` 前移** `2dd0ccdc` → **`694fc4bd`**。归档
+`benchmarks/history/20260914-091922_694fc4bd_694fc4bd`。
+
+**必须与此一起读的事实:本次构建 hash = `0f5b44123293`,与上一轮门禁完全相同。**
+即 MYSTRAN 二进制**没有变化** —— 本轮改动(两个 `src/` 文件各几行,
+且已证在语料上产物零差异)进不了它的构建路径。所以 45.557 这个数
+**不含任何本轮性能信号**;它相对 46.189 的 1.4% 就是 R30 记录过的
+单样本噪声(同一二进制 3 次:46.070 / 47.431 / 47.820)。
+
+前移按规则执行(门禁不低于 all_pass ⇒ 前移),但**不要把 45.557 当作
+"性能变好了"引用**;要看性能须走 `docs/reference/mystran-perf-baseline.md`
+的多轮协议 + 交错 A/B。

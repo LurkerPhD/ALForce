@@ -9,9 +9,12 @@ from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import HirDeclaration, HirIoStmt, HirSymbol
+from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
 
 
-_STMT_BODY_ATTRS = ('then_body', 'else_body', 'body', 'else_if_blocks')
+# Shared authority (round-21 audit, H-6): CASE DEFAULT / ELSEWHERE bodies
+# were not searched for NAMELIST declarations.
+_STMT_BODY_ATTRS = CONSTRUCT_BODY_ATTRS
 
 
 class NamelistResolvePass(Pass):

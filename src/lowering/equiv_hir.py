@@ -7,9 +7,12 @@ Replaces ``src/lowering/equiv.py`` — eliminates dependency on old dict-AST
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Any
-import re
+from typing import Callable, Dict, List, Optional, Set, Tuple, Any
+from src.cpp_ir.expressions import CppExpression
+from src.hir.nodes import HirSymbol
+from src.symbol_table import ScopedSymbolTable
 
+from src.pipeline_utils import try_int as _try_int
 from src.cpp_ir.nodes import CppStatement, CppVarDecl
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppStringType, CppArrayType,
                                   CppType, CppReferenceType,
@@ -23,11 +26,11 @@ from src.abi.mangle import safe_ident
 from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.cpp_ir.transform import dedup_stmt_by_text
 from src.type_mapping import fstring_type_name, ARR_TEMPLATE
-from src.abi.names import F2C_INTEGER_CTOR
+from src.abi.names import F2C_INTEGER_CTOR, F2C_INTEGER_NAME
 
 # EQUIVALENCE shared byte-buffer alignment: must satisfy every scalar type
-# that can be reinterpret_cast into it (f2c_real 4B, f2c_double 8B,
-# f2c_dcomplex 16B).  16 covers the widest fundamental type.
+# that can be reinterpret_cast into it (f2c_real 4B, f2c_r8 8B,
+# f2c_c16 16B).  16 covers the widest fundamental type.
 ALIGNAS_CHAR_BUF = 16
 
 
@@ -42,7 +45,9 @@ def is_equiv_buffer_name(name: str) -> bool:
     return name.startswith("_f2c_equiv_")
 
 
-def _prepare_equiv_groups(equiv_groups, symtab):
+def _prepare_equiv_groups(equiv_groups: List[list],
+                          symtab: Optional[ScopedSymbolTable]
+                          ) -> Tuple[List[list], Set[str], Set[str]]:
     """Reorder/sort EQUIVALENCE groups and compute alias metadata.
 
     Returns ``(groups, aliased_names, bridge_primaries)``.
@@ -75,7 +80,8 @@ def _prepare_equiv_groups(equiv_groups, symtab):
     return equiv_groups, aliased_names, bridge_primaries
 
 
-def _reorder_common_primary(equiv_groups, symtab) -> None:
+def _reorder_common_primary(equiv_groups: List[list],
+                            symtab: Optional[ScopedSymbolTable]) -> None:
     """Reorder each group so a COMMON-backed member becomes the primary."""
     for gi, group in enumerate(equiv_groups):
         if len(group) < 2:
@@ -94,7 +100,8 @@ def _reorder_common_primary(equiv_groups, symtab) -> None:
             ]
 
 
-def _sort_groups_by_primary(equiv_groups, symtab) -> None:
+def _sort_groups_by_primary(equiv_groups: List[list],
+                            symtab: Optional[ScopedSymbolTable]) -> None:
     """COMMON-primary groups come FIRST (their memory anchors bridges)."""
     equiv_groups.sort(key=lambda g: (
         1 if not (symtab and (
@@ -107,7 +114,7 @@ def _sort_groups_by_primary(equiv_groups, symtab) -> None:
     ))
 
 
-def _compute_aliased_names(equiv_groups) -> set:
+def _compute_aliased_names(equiv_groups: List[list]) -> Set[str]:
     """Compute the set of aliased (non-primary) member names."""
     aliased_names = set()
     for group in equiv_groups:
@@ -118,7 +125,8 @@ def _compute_aliased_names(equiv_groups) -> set:
     return aliased_names
 
 
-def _detect_bridge_primaries(equiv_groups, aliased_names) -> set:
+def _detect_bridge_primaries(equiv_groups: List[list],
+                             aliased_names: Set[str]) -> Set[str]:
     """Detect bridge variables (members of multiple groups).
 
     When a bridge variable connects a COMMON-backed group with a local
@@ -160,7 +168,8 @@ def _detect_bridge_primaries(equiv_groups, aliased_names) -> set:
     return bridge_primaries
 
 
-def _sort_groups_by_alias_dep(equiv_groups, aliased_names) -> None:
+def _sort_groups_by_alias_dep(equiv_groups: List[list],
+                              aliased_names: Set[str]) -> None:
     """Groups whose primary is another group's alias emit after that group."""
     equiv_groups.sort(key=lambda g: (
         1 if (g[0].get("name", "").lower()
@@ -168,7 +177,7 @@ def _sort_groups_by_alias_dep(equiv_groups, aliased_names) -> None:
     ))
 
 
-def _cpp_decl_name(fname, symtab) -> str:
+def _cpp_decl_name(fname: str, symtab: Optional[ScopedSymbolTable]) -> str:
     """Fortran name → C++ declaration name, read from the symbol table.
 
     DeclResolutionPass writes the resolved ``cpp_name`` (safe_ident plus the
@@ -189,27 +198,21 @@ def _cpp_decl_name(fname, symtab) -> str:
     return safe_ident(fname.lower())
 
 
-_INT_RE = re.compile(r'^[+-]?\d+$')
-
-
-def _try_int(s) -> Optional[int]:
-    """Parse ``s`` as a plain integer literal, or return None if symbolic.
-
-    Explicit type check replaces try/except probes so that a genuinely
-    malformed value propagates as a real error instead of being silently
-    treated as a symbol.
-    """
-    if isinstance(s, bool):
-        return None
-    if isinstance(s, int):
-        return s
-    if isinstance(s, str) and _INT_RE.match(s.strip()):
-        return int(s)
-    return None
-
 
 def _elem_byte_size(t: Optional[CppType]) -> int:
-    """Get element byte size from a CppType. Falls back to 4 if unknown."""
+    """Get element byte size from a CppType. Falls back to 4 if unknown.
+
+    A CHARACTER type whose length is not statically known resolves to the
+    RUNTIME's element width (``fstring_dyn`` always contributes one byte to
+    the stride; the character payload itself is heap-allocated), never to the
+    INTEGER-sized fallback.  ``CppStringType`` marks the unknown cases with a
+    non-positive length: ``-1`` is the assumed-length marker
+    (``CHARACTER(LEN=*)`` dummies, deferred-length results) and ``0`` is a
+    length resolved at run time.  Both used to miss the ``> 0`` guard and drop
+    through to ``4``, giving an alias stride four times the element width the
+    other view used (round-20 audit, group C finding 5 — ASan-confirmed
+    global-buffer-overflow).
+    """
     if t is None:
         return 4
     if isinstance(t, CppArrayType):
@@ -217,15 +220,30 @@ def _elem_byte_size(t: Optional[CppType]) -> int:
         return _elem_byte_size(et)
     if hasattr(t, 'size') and t.size and t.size > 0:
         return t.size
-    if hasattr(t, 'length') and t.length and t.length > 0:
-        return t.length
+    if isinstance(t, CppStringType):
+        return t.length if t.length > 0 else 1
     return 4
 
 
-def _cpp_type_name(t: CppType) -> str:
-    """Get C++ type name from a CppType."""
+def _char_length(t: Optional[CppType], default: int = 0) -> int:
+    """CHARACTER length of *t* (a ``CppStringType``), else *default*.
+
+    The CHARACTER-group helpers below take their types straight from the
+    declaration map — possibly absent — and used to probe
+    ``hasattr(t, 'length')``.  Naming the accessor says which types carry a
+    length rather than testing for the attribute (an array type does not).
+    """
+    return t.length if isinstance(t, CppStringType) else default
+
+
+def _cpp_type_name(t: Optional[CppType]) -> str:
+    """Get C++ type name from a CppType.
+
+    Accepts ``None`` — an undeclared/unknown type falls back to the file's
+    INTEGER name, which the body has always handled.
+    """
     if t is None:
-        return F2C_INTEGER_CTOR
+        return F2C_INTEGER_NAME
     if hasattr(t, 'name') and t.name:
         return t.name
     if isinstance(t, CppStringType):
@@ -236,15 +254,15 @@ def _cpp_type_name(t: CppType) -> str:
         return t.element_type.name
     if isinstance(t, CppArrayType):
         return "auto"
-    return F2C_INTEGER_CTOR
+    return F2C_INTEGER_NAME
 
 
 def _is_typed_equiv_type(cpp_name: str) -> bool:
     """Check if type can use a typed equivalence buffer (not char)."""
-    return cpp_name and "::" not in cpp_name and cpp_name != "auto"
+    return bool(cpp_name and "::" not in cpp_name and cpp_name != "auto")
 
 
-def _equiv_primary_elem_name(prim_sym2, fallback: str) -> str:
+def _equiv_primary_elem_name(prim_sym2: Optional[HirSymbol], fallback: str) -> str:
     """C++ element type name of the EQUIVALENCE primary variable.
 
     A subscripted primary is always an array, so its element type drives
@@ -261,7 +279,7 @@ def _equiv_primary_elem_name(prim_sym2, fallback: str) -> str:
     return fallback
 
 
-def _expr_val(node) -> str:
+def _expr_val(node: Any) -> str:
     """Extract a simple value from an equiv group index expression.
 
     Replaces the old ``lowering.expr.expr_str`` dependency.
@@ -284,7 +302,7 @@ def _expr_val(node) -> str:
     return str(node)
 
 
-def _dim_to_str(d, resolve_name=None) -> str:
+def _dim_to_str(d: Any, resolve_name: Optional[Callable[[str], str]] = None) -> str:
     """Convert a dimension spec to string. Handles HirDim and legacy formats.
 
     Parsed expression bounds (``HirDim.upper_expr``/``lower_expr``, e.g.
@@ -321,7 +339,8 @@ def _dim_to_str(d, resolve_name=None) -> str:
     return str(d)
 
 
-def _make_ref_decl(type_name: str, var_name: str, addr_expr) -> CppVarDecl:
+def _make_ref_decl(type_name: str, var_name: str,
+                   addr_expr: CppExpression) -> CppVarDecl:
     """Create a C++ reference declaration: ``type& name = *reinterpret_cast<type*>(addr);``"""
     return CppVarDecl(
         name=var_name,
@@ -338,7 +357,7 @@ def _offset_str(offset_val: str, elem_sizeof: str) -> str:
     return f"({offset_val}) * static_cast<int>(sizeof({elem_sizeof}))"
 
 
-def _try_eval_dimensions(dimensions) -> Optional[tuple]:
+def _try_eval_dimensions(dimensions: List[Any]) -> Tuple[Optional[int], bool]:
     """Try to compute total element count from dimension HirDim list.
     Returns (total, is_symbolic) where total is int if all-numeric,
     or None if any dimension is a symbolic expression.
@@ -357,7 +376,7 @@ def _try_eval_dimensions(dimensions) -> Optional[tuple]:
     return total, False
 
 
-def _compute_extent_expr(dimensions) -> str:
+def _compute_extent_expr(dimensions: List[Any]) -> str:
     """Build a C++ expression string for product of all dimension extents.
     Returns expression like '6*(6*2*n3dmax)' for mixed numeric/symbolic dims."""
     parts = []
@@ -372,7 +391,7 @@ def _compute_extent_expr(dimensions) -> str:
     return " * ".join(parts)
 
 
-def _linear_offset(indices, dims) -> Optional[int]:
+def _linear_offset(indices: List[Any], dims: List[Any]) -> Optional[int]:
     """Compute linear (column-major) offset for Fortran 1-based indices.
     
     Both indices and dims are lists of int-compatible values.
@@ -395,7 +414,9 @@ def _linear_offset(indices, dims) -> Optional[int]:
     return offset
 
 
-def _byte_in_var(member, mtype, symtab=None, int_width=4) -> int:
+def _byte_in_var(member: Any, mtype: Optional[CppType],
+                 symtab: Optional[ScopedSymbolTable] = None,
+                 int_width: int = 4) -> int:
     """Byte offset of an EQUIVALENCE member's aligned byte within its own
     variable storage, accounting for array element indices and CHARACTER
     substring start.  Returns an int (0 if not statically computable).
@@ -436,7 +457,8 @@ def _byte_in_var(member, mtype, symtab=None, int_width=4) -> int:
     return off
 
 
-def _bridge_group_order(equiv_groups: List[list], bridge_primaries: set) -> List[int]:
+def _bridge_group_order(equiv_groups: List[list],
+                        bridge_primaries: Set[str]) -> List[int]:
     """Return a group-index permutation satisfying bridge-primary declaration deps.
 
     A bridge primary's CppVarDecl was removed (it becomes a reference alias);
@@ -470,7 +492,8 @@ def _bridge_group_order(equiv_groups: List[list], bridge_primaries: set) -> List
     return order
 
 
-def _bridge_anchor_groups(equiv_groups, bridge_primaries) -> tuple:
+def _bridge_anchor_groups(equiv_groups: List[list], bridge_primaries: Set[str]
+                          ) -> Tuple[Dict[str, int], Dict[str, int]]:
     """Compute member→first-group and bridge-primary→anchor-group maps.
 
     The anchor group is the bridge primary's group having a member whose
@@ -496,8 +519,8 @@ def _bridge_anchor_groups(equiv_groups, bridge_primaries) -> tuple:
     return first_member_group, anchor_group
 
 
-def _bridge_dependencies(equiv_groups, anchor_group,
-                         first_member_group) -> dict:
+def _bridge_dependencies(equiv_groups: List[list], anchor_group: Dict[str, int],
+                         first_member_group: Dict[str, int]) -> Dict[int, set]:
     """Group-index dependencies for bridge-primary declaration order."""
     deps: Dict[int, set] = {i: set() for i in range(len(equiv_groups))}
     for gi, g in enumerate(equiv_groups):
@@ -519,7 +542,7 @@ def _bridge_dependencies(equiv_groups, anchor_group,
     return deps
 
 
-def _sym_owns_memory(symtab, name_low: str) -> bool:
+def _sym_owns_memory(symtab: Optional[ScopedSymbolTable], name_low: str) -> bool:
     """Anchor policy: a variable owns memory as a COMMON member,
     dummy argument, SAVE/file-static variable, or scalar local.
     A local ARRAY does not own memory under this policy.
@@ -537,7 +560,7 @@ def _sym_owns_memory(symtab, name_low: str) -> bool:
         return True  # scalar local owns its own storage
     return False
 
-def _primary_byte_extent(ptype) -> int:
+def _primary_byte_extent(ptype: Optional[CppType]) -> int:
     """Byte extent of the primary type, or 0 when symbolic/unknown."""
     prim_extent = 1
     if isinstance(ptype, CppArrayType) and ptype.extents:
@@ -552,8 +575,10 @@ def _primary_byte_extent(ptype) -> int:
         return 0
     return prim_extent * _elem_byte_size(ptype)
 
-def _group_alias_overflows(group, primary, pidx, ptype, prim_byte_extent,
-                           declared, symtab, int_width,
+def _group_alias_overflows(group: List[Any], primary: Any, pidx: List[Any],
+                           ptype: Optional[CppType], prim_byte_extent: int,
+                           declared: Dict[str, CppType],
+                           symtab: Optional[ScopedSymbolTable], int_width: int,
                            scalar_check: bool = True) -> bool:
     """Return True when a member array in *group* overflows primary storage.
 
@@ -620,7 +645,8 @@ def _group_alias_overflows(group, primary, pidx, ptype, prim_byte_extent,
             return True
     return False
 
-def _common_anchored_names(equiv_groups, symtab) -> set:
+def _common_anchored_names(equiv_groups: List[list],
+                           symtab: Optional[ScopedSymbolTable]) -> Set[str]:
     """Transitive closure of EQUIVALENCE names anchored in COMMON storage.
 
     A variable anchored in COMMON storage shares the COMMON block's memory
@@ -659,9 +685,13 @@ def _common_anchored_names(equiv_groups, symtab) -> set:
     return _anchored
 
 
-def _scan_buffer_overflow_redirects(equiv_groups, declared, symtab, int_width,
-                                    bridge_primaries, aliased_names,
-                                    common_anchored) -> set:
+def _scan_buffer_overflow_redirects(equiv_groups: List[list],
+                                    declared: Dict[str, CppType],
+                                    symtab: Optional[ScopedSymbolTable],
+                                    int_width: int,
+                                    bridge_primaries: Set[str],
+                                    aliased_names: Set[str],
+                                    common_anchored: Set[str]) -> Set[str]:
     """Pre-scan: alias arrays larger than their primary get a shared buffer."""
     # Pre-scan: detect equiv groups where an alias array is larger than
     # the primary, requiring a shared buffer.  The primary must also
@@ -723,7 +753,7 @@ def _scan_buffer_overflow_redirects(equiv_groups, declared, symtab, int_width,
                 aliased_names.add(plow)
     return _buffer_redirect_primaries
 
-def _build_equiv_no_anchor_components(equiv_groups) -> Dict[str, set]:
+def _build_equiv_no_anchor_components(equiv_groups: List[list]) -> Dict[str, Set[str]]:
     """Union-find all equiv members; return root -> {member, ...} components."""
     _uf_all: Dict[str, str] = {}
     for _group in equiv_groups:
@@ -756,9 +786,11 @@ def _build_equiv_no_anchor_components(equiv_groups) -> Dict[str, set]:
         _no_anchor_components.setdefault(_r, set()).add(_v)
     return _no_anchor_components
 
-def _detect_no_anchor_components(equiv_groups, symtab,
-                                 _buffer_redirect_primaries, aliased_names,
-                                 common_anchored) -> None:
+def _detect_no_anchor_components(equiv_groups: List[list],
+                                 symtab: Optional[ScopedSymbolTable],
+                                 _buffer_redirect_primaries: Set[str],
+                                 aliased_names: Set[str],
+                                 common_anchored: Set[str]) -> None:
     """Detect no-anchor equiv components (all-local-array groups) needing a buffer."""
     # ── No-anchor component detection ──
     # Anchor policy (single source of truth): a variable "owns" its memory
@@ -783,9 +815,11 @@ def _detect_no_anchor_components(equiv_groups, symtab,
                 _buffer_redirect_primaries.add(_m)
                 aliased_names.add(_m)
 
-def _propagate_buffer_redirects(equiv_groups, symtab,
-                                _buffer_redirect_primaries, aliased_names,
-                                common_anchored) -> None:
+def _propagate_buffer_redirects(equiv_groups: List[list],
+                                symtab: Optional[ScopedSymbolTable],
+                                _buffer_redirect_primaries: Set[str],
+                                aliased_names: Set[str],
+                                common_anchored: Set[str]) -> None:
     """Propagate buffer redirect through bridge primaries."""
     # Propagate buffer redirect through bridge variables:
     # When a bridge variable (member of Group A, primary of Group B) needs
@@ -814,8 +848,11 @@ def _propagate_buffer_redirects(equiv_groups, symtab,
                     _propagated_redirects.add(_gp)
                     break
 
-def _filter_common_connected_redirects(equiv_groups, symtab, bridge_primaries,
-                                       _buffer_redirect_primaries) -> None:
+def _filter_common_connected_redirects(equiv_groups: List[list],
+                                       symtab: Optional[ScopedSymbolTable],
+                                       bridge_primaries: Set[str],
+                                       _buffer_redirect_primaries: Set[str]
+                                       ) -> None:
     """Drop buffer redirect for bridge primaries that connect to COMMON."""
     # ── Filter buffer redirect: skip primaries that connect to COMMON ──
     # A bridge primary whose member bridges to a COMMON-backed primary
@@ -859,8 +896,10 @@ def _filter_common_connected_redirects(equiv_groups, symtab, bridge_primaries,
                         break
                 break
 
-def _detect_char_equiv_groups(equiv_groups, declared, aliased_names,
-                              _buffer_redirect_primaries) -> set:
+def _detect_char_equiv_groups(equiv_groups: List[list],
+                              declared: Dict[str, CppType],
+                              aliased_names: Set[str],
+                              _buffer_redirect_primaries: Set[str]) -> Set[tuple]:
     """Detect different-length CHARACTER equiv groups needing a char buffer."""
     # Detect EQUIVALENCE groups where CHARACTER variables of different
     # sizes share storage.
@@ -901,7 +940,7 @@ def _detect_char_equiv_groups(equiv_groups, declared, aliased_names,
                     aliased_names.add(primary_low)
     return char_equiv_groups
 
-def is_equiv_group_member(equiv_groups, target_base: str) -> bool:
+def is_equiv_group_member(equiv_groups: List[list], target_base: str) -> bool:
     """Whether *target_base* is a member of any EQUIVALENCE group.
 
     This is the single semantic authority for "this variable's DATA init is
@@ -921,9 +960,11 @@ def is_equiv_group_member(equiv_groups, target_base: str) -> bool:
     return False
 
 
-def _propagate_char_bridge_redirects(equiv_groups, bridge_primaries,
-                                     _buffer_redirect_primaries,
-                                     aliased_names, declared) -> None:
+def _propagate_char_bridge_redirects(equiv_groups: List[list],
+                                     bridge_primaries: Set[str],
+                                     _buffer_redirect_primaries: Set[str],
+                                     aliased_names: Set[str],
+                                     declared: Dict[str, CppType]) -> None:
     """Bind bridge primaries of CHARACTER-overflow components into the buffer.
 
     A bridge primary (member of one group, primary of another, e.g. NEXT in
@@ -977,9 +1018,12 @@ def _propagate_char_bridge_redirects(equiv_groups, bridge_primaries,
                     break
 
 
-def _compute_equiv_buffer_redirects(equiv_groups, declared, symtab,
-                              int_width, bridge_primaries, aliased_names,
-                              common_anchored):
+def _compute_equiv_buffer_redirects(equiv_groups: List[list],
+                              declared: Dict[str, CppType],
+                              symtab: Optional[ScopedSymbolTable],
+                              int_width: int, bridge_primaries: Set[str],
+                              aliased_names: Set[str], common_anchored: Set[str]
+                              ) -> Tuple[Set[str], Set[tuple]]:
     """Compute buffer-redirect primaries and CHARACTER-equiv groups.
 
     Runs the pre-scan (alias-larger-than-primary overflow), the no-anchor
@@ -1012,9 +1056,11 @@ def _compute_equiv_buffer_redirects(equiv_groups, declared, symtab,
                                                   _buffer_redirect_primaries)
     return _buffer_redirect_primaries, char_equiv_groups
 
-def _emit_transitive_aliases(equiv_groups, aliased_names, symtab, declared,
-                             int_width, alias_stmts,
-                             _buffer_redirect_primaries) -> None:
+def _emit_transitive_aliases(equiv_groups: List[list], aliased_names: Set[str],
+                             symtab: Optional[ScopedSymbolTable],
+                             declared: Dict[str, CppType], int_width: int,
+                             alias_stmts: List[CppStatement],
+                             _buffer_redirect_primaries: Set[str]) -> None:
     # Post-loop: handle aliased primaries whose members were already emitted
     # by other groups (transitive EQUIVALENCE).
     _redeclared_names = set()
@@ -1045,8 +1091,10 @@ def _emit_transitive_aliases(equiv_groups, aliased_names, symtab, declared,
             _primary_low, _base_name, _member, declared, symtab, int_width))
 
 
-def _find_transitive_base(group, equiv_groups, aliased_names,
-                          redeclared_names, symtab) -> str:
+def _find_transitive_base(group: List[Any], equiv_groups: List[list],
+                          aliased_names: Set[str],
+                          redeclared_names: Set[str],
+                          symtab: Optional[ScopedSymbolTable]) -> str:
     """Find the base primary that backs this group's member alias.
 
     The primary's declaration was removed but not re-declared: scan other
@@ -1074,15 +1122,17 @@ def _find_transitive_base(group, equiv_groups, aliased_names,
     return ""
 
 
-def _transitive_alias_stmt(primary_low, base_name, member, declared,
-                           symtab, int_width) -> CppVarDecl:
+def _transitive_alias_stmt(primary_low: str, base_name: str, member: Any,
+                           declared: Dict[str, CppType],
+                           symtab: Optional[ScopedSymbolTable],
+                           int_width: int) -> CppVarDecl:
     """Build the transitive-alias reference declaration for a primary."""
     _mlow = member.get("name", "").lower()
     _mi = member.get("indices", [])
     _mtype = declared.get(_mlow)
-    _mtype_name = _cpp_type_name(_mtype) if _mtype else F2C_INTEGER_CTOR
+    _mtype_name = _cpp_type_name(_mtype) if _mtype else F2C_INTEGER_NAME
     _ptype = declared.get(primary_low)
-    _ptype_name = _cpp_type_name(_ptype) if _ptype else F2C_INTEGER_CTOR
+    _ptype_name = _cpp_type_name(_ptype) if _ptype else F2C_INTEGER_NAME
     _m0 = _expr_val(_mi[0])
     _m0i = _try_int(_m0)
     if _m0i is not None:
@@ -1229,7 +1279,8 @@ def _component_uf_parent(em: _EquivEmit) -> Dict[str, str]:
     return parent
 
 
-def _component_root(em: _EquivEmit, parent: Dict[str, str], bp: str):
+def _component_root(em: _EquivEmit, parent: Dict[str, str], bp: str
+                    ) -> Tuple[str, List[str]]:
     """Component members and root primary for one redirect primary ``bp``."""
     comp = sorted(p for p in em.buffer_redirect_primaries
                   if _uf_find(parent, p) == _uf_find(parent, bp))
@@ -1262,7 +1313,7 @@ def _component_root(em: _EquivEmit, parent: Dict[str, str], bp: str):
     return root, comp
 
 
-def _component_closure(em: _EquivEmit, comp: list) -> list:
+def _component_closure(em: _EquivEmit, comp: List[str]) -> List[list]:
     """Close over every group tied to the component (bridge pull-in).
 
     A bridge primary (member of one group, primary of another) must pull its
@@ -1294,7 +1345,7 @@ def _component_closure(em: _EquivEmit, comp: list) -> list:
     return comp_groups
 
 
-def _component_positions(em: _EquivEmit, comp_groups: list,
+def _component_positions(em: _EquivEmit, comp_groups: List[list],
                          root: str) -> Dict[str, int]:
     """BFS-solve byte positions anchored at the root primary at offset 0.
 
@@ -1327,16 +1378,16 @@ def _component_positions(em: _EquivEmit, comp_groups: list,
     return pos
 
 
-def _component_span(em: _EquivEmit, pos: Dict[str, int]):
+def _component_span(em: _EquivEmit, pos: Dict[str, int]) -> Tuple[int, int]:
     """Byte span (low, high) over all variables in the component."""
     low = 0
     high = 0
     for v, p in pos.items():
-        sz = _elem_byte_size(em.declared.get(v))
-        if isinstance(em.declared.get(v), CppArrayType) \
-                and em.declared.get(v).extents:
+        vtype = em.declared.get(v)
+        sz = _elem_byte_size(vtype)
+        if isinstance(vtype, CppArrayType) and vtype.extents:
             ext = 1
-            for e in em.declared.get(v).extents:
+            for e in vtype.extents:
                 ev = _try_int(e)
                 if ev is None:
                     ext = 0
@@ -1348,7 +1399,7 @@ def _component_span(em: _EquivEmit, pos: Dict[str, int]):
     return low, high
 
 
-def _component_symbolic_extent(em: _EquivEmit):
+def _component_symbolic_extent(em: _EquivEmit) -> Tuple[bool, Optional[str]]:
     """(has_symbolic, joined_extent_str_or_None) for buffer-redirect members.
 
     When any member has symbolic dimensions, the extent must be computed from
@@ -1393,7 +1444,7 @@ def _component_symbolic_extent(em: _EquivEmit):
     return True, None
 
 
-def _register_component_buffers(em: _EquivEmit, comp: list, root: str,
+def _register_component_buffers(em: _EquivEmit, comp: Any, root: str,
                                 buf_name: str, extent_str: str, buf_low: int,
                                 pos: Dict[str, int], has_symbolic: bool
                                 ) -> None:
@@ -1492,7 +1543,7 @@ def _emit_root_view(em: _EquivEmit, root: str, buf_name: str) -> None:
             # the root is the layout sink, not necessarily the earliest
             # member).
             prim_elem_name = _cpp_type_name(em.declared.get(root)) \
-                or F2C_INTEGER_CTOR
+                or F2C_INTEGER_NAME
             root_off = em.equiv_var_offsets.get(root)
             root_base = buf_name
             if root_off:
@@ -1523,7 +1574,7 @@ def _emit_root_view(em: _EquivEmit, root: str, buf_name: str) -> None:
     if root_off:
         root_base = f"({buf_name}) + {root_off}"
     em.redirect_decls.append(_make_ref_decl(
-        _cpp_type_name(em.declared.get(root)) or F2C_INTEGER_CTOR,
+        _cpp_type_name(em.declared.get(root)) or F2C_INTEGER_NAME,
         _cpp_decl_name(root, em.symtab),
         CppVariableRef(name=root_base)))
 
@@ -1535,19 +1586,19 @@ def _emit_other_scalar_view(em: _EquivEmit, rp: str, buf_name: str,
     if rp_off:
         rp_base = f"({buf_name}) + {rp_off}"
     em.redirect_decls.append(_make_ref_decl(
-        _cpp_type_name(em.declared.get(rp)) or F2C_INTEGER_CTOR,
+        _cpp_type_name(em.declared.get(rp)) or F2C_INTEGER_NAME,
         _cpp_decl_name(rp, em.symtab),
         CppVariableRef(name=rp_base)))
 
 
 def _emit_other_array_view(em: _EquivEmit, rp: str, buf_name: str,
-                           rp_off: int, rp_sym) -> None:
+                           rp_off: int, rp_sym: HirSymbol) -> None:
     """Bind an array non-root primary as a view into the shared buffer."""
     rpdims = [_dim_to_str(d) for d in rp_sym.dimensions]
     rprank = len(rpdims)
     if not rpdims:
         return
-    rpelem = _cpp_type_name(em.declared.get(rp)) or F2C_INTEGER_CTOR
+    rpelem = _cpp_type_name(em.declared.get(rp)) or F2C_INTEGER_NAME
     rp_base = buf_name
     if rp_off:
         rp_base = f"({buf_name}) + {rp_off}"
@@ -1571,7 +1622,7 @@ def _emit_other_array_view(em: _EquivEmit, rp: str, buf_name: str,
             ])))
 
 
-def _emit_other_primary_views(em: _EquivEmit, comp: list, root: str,
+def _emit_other_primary_views(em: _EquivEmit, comp: List[str], root: str,
                               buf_name: str) -> None:
     """Bind every non-root redirect primary as a view into the shared buffer.
 
@@ -1632,8 +1683,9 @@ def _build_component_buffers(em: _EquivEmit) -> None:
         em.insert_pos += 1
 
 
-def _char_group_entries(em: _EquivEmit, group: list, primary_low: str,
-                        prim_type):
+def _char_group_entries(em: _EquivEmit, group: List[Any], primary_low: str,
+                        prim_type: CppStringType
+                        ) -> Tuple[List[Tuple[str, int, int]], bool, int]:
     """Collect (var_low, byte_len, in-var byte offset) for every member.
 
     The anchor model uses each member's in-variable byte offset:
@@ -1682,7 +1734,8 @@ def _char_group_entries(em: _EquivEmit, group: list, primary_low: str,
     return entries, has_substr, p_start
 
 
-def _apply_char_buffer_data_init(em: _EquivEmit, entries: list, max_off: int,
+def _apply_char_buffer_data_init(em: _EquivEmit, entries: List[Tuple[str, int, int]],
+                                 max_off: int,
                                  buf_size: int, has_substr: bool,
                                  buf_decl: CppVarDecl) -> None:
     """Apply DATA-init values to the shared char buffer as a static init.
@@ -1726,9 +1779,10 @@ def _apply_char_buffer_data_init(em: _EquivEmit, entries: list, max_off: int,
                                  lit_type="CHARACTER")
 
 
-def _emit_char_group_buffer(em: _EquivEmit, group: list, primary_low: str,
-                            prim_type, entries: list, has_substr: bool,
-                            p_start: int) -> None:
+def _emit_char_group_buffer(em: _EquivEmit, group: List[Any], primary_low: str,
+                            prim_type: CppStringType,
+                            entries: List[Tuple[str, int, int]],
+                            has_substr: bool, p_start: int) -> None:
     """Build the shared char buffer + primary ref for one CHARACTER group."""
     if not any((primary_low, ml) in em.char_equiv_groups
                for ml, _, _ in entries[1:]):
@@ -1815,6 +1869,7 @@ def _ensure_equiv_primary(em: _EquivEmit, primary_low: str,
     _msym = em.symtab.lookup(primary_low) if em.symtab else None
     if _msym and _msym.cpp_type:
         _prim_cpp_type = _msym.cpp_type
+    _prim_type: CppType
     if _msym and _msym.is_array and _msym.dimensions:
         extents = [str(d.upper) if d.upper and d.upper > 0 else "0"
                    for d in _msym.dimensions]
@@ -1829,8 +1884,10 @@ def _ensure_equiv_primary(em: _EquivEmit, primary_low: str,
     em.declared[primary_low] = _prim_type
 
 
-def _bridge_byte_offset(em: _EquivEmit, bpi, bmi, mi, pmi, base_prim,
-                        member_low, primary_low, runtime_fallback=False):
+def _bridge_byte_offset(em: _EquivEmit, bpi: List[Any], bmi: List[Any],
+                        mi: List[Any], pmi: List[Any], base_prim: str,
+                        member_low: str, primary_low: str,
+                        runtime_fallback: bool = False) -> Any:
     """Byte offset between a base primary and a member via linearization.
 
     When the subscripts are non-constant and ``runtime_fallback`` is set, a
@@ -1867,11 +1924,24 @@ def _bridge_byte_offset(em: _EquivEmit, bpi, bmi, mi, pmi, base_prim,
         mv = _expr_val(mi[0]) if mi else "1"
         pv = _expr_val(pmi[0]) if pmi else "1"
         return f"({bpv} - {bmv} + {mv} - {pv})"
+    if bp0 is None or bm0 is None or m0 is None or p0 is None:
+        # A non-constant subscript with no runtime fallback.  The integer
+        # linearization above does not apply (``_linear_offset`` returned
+        # None for the same reason), and any integer substituted here would
+        # silently alias the WRONG element — the failure mode audit finding
+        # 14 fixed on the runtime path.  The bridge caller passes
+        # ``runtime_fallback=True`` precisely so this cannot be reached;
+        # reaching it means the caller broke that contract, so say so
+        # instead of raising an opaque TypeError from the arithmetic.
+        raise ValueError(
+            f"non-constant EQUIVALENCE subscript for {member_low!r} "
+            f"(base {base_prim!r}, primary {primary_low!r}) without a "
+            "runtime fallback")
     return (bp0 - bm0 + m0 - p0)
 
 
 def _bridge_base_addr(em: _EquivEmit, base_prim: str,
-                      base_is_common_ref: bool):
+                      base_is_common_ref: bool) -> CppExpression:
     """Address-of-base expression for a bridge alias."""
     base_sym = em.symtab.lookup(base_prim) if em.symtab else None
     if base_is_common_ref:
@@ -1886,7 +1956,7 @@ def _bridge_base_addr(em: _EquivEmit, base_prim: str,
 
 def _emit_bridge_array_alias(em: _EquivEmit, primary_low: str,
                              ptype_name: str, member_elem_name: str,
-                             base_prim: str, byte_off, psym,
+                             base_prim: str, byte_off: Any, psym: HirSymbol,
                              base_is_common_ref: bool) -> None:
     """Emit an array-view alias for a bridge primary."""
     dims = [_dim_to_str(d) for d in psym.dimensions]
@@ -1897,6 +1967,7 @@ def _emit_bridge_array_alias(em: _EquivEmit, primary_low: str,
     base_is_typed = (_is_typed_equiv_type(ptype_name)
                      and base_sym and base_sym.is_array
                      and base_elem_name == ptype_name)
+    alias_ptr: CppExpression
     if base_is_typed:
         alias_ptr = CppPtrAdd(
             base=CppDataRef(inner=CppVariableRef(
@@ -1928,7 +1999,7 @@ def _emit_bridge_array_alias(em: _EquivEmit, primary_low: str,
 
 def _emit_bridge_scalar_alias(em: _EquivEmit, primary_low: str,
                               ptype_name: str, member_elem_name: str,
-                              base_prim: str, byte_off,
+                              base_prim: str, byte_off: Any,
                               base_is_common_ref: bool) -> None:
     """Emit a scalar reference alias for a bridge primary."""
     addr_expr = _bridge_base_addr(em, base_prim, base_is_common_ref)
@@ -1939,8 +2010,8 @@ def _emit_bridge_scalar_alias(em: _EquivEmit, primary_low: str,
             offset=_offset_str(str(byte_off), member_elem_name))))
 
 
-def _emit_bridge_primary(em: _EquivEmit, group: list, primary_low: str,
-                         primary_idx: list,
+def _emit_bridge_primary(em: _EquivEmit, group: List[Any], primary_low: str,
+                         primary_idx: List[Any],
                          safe_primary_name: str) -> bool:
     """Pre-emit a bridge alias for a bridge primary before member processing.
 
@@ -1965,15 +2036,16 @@ def _emit_bridge_primary(em: _EquivEmit, group: list, primary_low: str,
             em, bpi, bmi, mi, primary_idx, base_prim, bml, primary_low,
             runtime_fallback=True)
         ptype = em.declared.get(primary_low)
-        ptype_name = _cpp_type_name(ptype) if ptype else F2C_INTEGER_CTOR
+        ptype_name = _cpp_type_name(ptype) if ptype else F2C_INTEGER_NAME
         member_elem_name = (_cpp_type_name(em.declared.get(bml))
                             if em.declared.get(bml) else ptype_name)
         psym = em.symtab.lookup(primary_low) if em.symtab else None
-        p_is_arr = psym and psym.is_array and psym.dimensions
+        p_is_arr = bool(psym and psym.is_array and psym.dimensions)
         base_type = em.declared.get(base_prim)
         base_is_common_ref = (isinstance(base_type, CppTemplateType)
                               and base_type.kind == KIND_COMMON_REF)
         if p_is_arr:
+            assert psym is not None
             _emit_bridge_array_alias(em, primary_low, ptype_name,
                                      member_elem_name, base_prim, byte_off,
                                      psym, base_is_common_ref)
@@ -1985,9 +2057,9 @@ def _emit_bridge_primary(em: _EquivEmit, group: list, primary_low: str,
     return False
 
 
-def _emit_already_aliased_member(em: _EquivEmit, group: list, member: dict,
-                                 mlow: str, primary_low: str,
-                                 primary_idx: list,
+def _emit_already_aliased_member(em: _EquivEmit, group: List[Any],
+                                 member: dict, mlow: str, primary_low: str,
+                                 primary_idx: List[Any],
                                  pre_emitted_bridge: bool) -> bool:
     """Emit a transitive alias for an already-emitted bridge member.
 
@@ -2006,15 +2078,16 @@ def _emit_already_aliased_member(em: _EquivEmit, group: list, member: dict,
     byte_off = _bridge_byte_offset(em, bpi, bmi, mi, primary_idx, base_prim,
                                    mlow, primary_low)
     ptype = em.declared.get(primary_low)
-    ptype_name = _cpp_type_name(ptype) if ptype else F2C_INTEGER_CTOR
+    ptype_name = _cpp_type_name(ptype) if ptype else F2C_INTEGER_NAME
     member_elem_name = (_cpp_type_name(em.declared.get(mlow))
                         if em.declared.get(mlow) else ptype_name)
     psym = em.symtab.lookup(primary_low) if em.symtab else None
-    p_is_arr = psym and psym.is_array and psym.dimensions
+    p_is_arr = bool(psym and psym.is_array and psym.dimensions)
     base_type = em.declared.get(base_prim)
     base_is_common_ref = (isinstance(base_type, CppTemplateType)
                           and base_type.kind == KIND_COMMON_REF)
     if p_is_arr:
+        assert psym is not None
         _emit_bridge_array_alias(em, primary_low, ptype_name,
                                  member_elem_name, base_prim, byte_off, psym,
                                  base_is_common_ref)
@@ -2025,7 +2098,7 @@ def _emit_already_aliased_member(em: _EquivEmit, group: list, member: dict,
     return True
 
 
-def _member_mtype(em: _EquivEmit, mlow: str):
+def _member_mtype(em: _EquivEmit, mlow: str) -> CppType:
     """Resolve the member's C++ type (Cray-pointer aware)."""
     mtype = em.declared.get(mlow)
     if mtype is not None:
@@ -2039,7 +2112,8 @@ def _member_mtype(em: _EquivEmit, mlow: str):
 
 def _emit_indexed_pointer_alias(em: _EquivEmit, safe_mlow: str,
                                 cpp_name: str, safe_primary_name: str,
-                                primary_idx: list, member_idx: list) -> None:
+                                primary_idx: List[Any],
+                                member_idx: List[Any]) -> None:
     """Pointer alias for an indexed member into an indexed primary."""
     p0 = _expr_val(primary_idx[0])
     m0 = _expr_val(member_idx[0])
@@ -2054,7 +2128,7 @@ def _emit_indexed_pointer_alias(em: _EquivEmit, safe_mlow: str,
 
 
 def _indexed_primary_addr(em: _EquivEmit, safe_primary_name: str,
-                          primary_low: str, prim_is_arr: bool):
+                          primary_low: str, prim_is_arr: bool) -> CppExpression:
     """Address-of-primary expression for an indexed-primary alias."""
     prim_type = em.declared.get(primary_low)
     prim_is_common_ref = (isinstance(prim_type, CppTemplateType)
@@ -2066,7 +2140,8 @@ def _indexed_primary_addr(em: _EquivEmit, safe_primary_name: str,
     return CppAddrOf(inner=CppVariableRef(name=safe_primary_name))
 
 
-def _primary_index_offset(em: _EquivEmit, p0, prim_sym2, cpp_name: str) -> str:
+def _primary_index_offset(em: _EquivEmit, p0: Any,
+                          prim_sym2: Optional[HirSymbol], cpp_name: str) -> str:
     """Byte offset of an indexed primary element: (index-1) * element size.
 
     Uses the primary's element type for stride calculation — when the primary
@@ -2082,9 +2157,10 @@ def _primary_index_offset(em: _EquivEmit, p0, prim_sym2, cpp_name: str) -> str:
 
 def _emit_member_indexed_primary(em: _EquivEmit, safe_mlow: str,
                                  cpp_name: str, safe_primary_name: str,
-                                 primary_low: str, primary_idx: list,
-                                 prim_sym2, prim_is_arr: bool,
-                                 alias_is_arr: bool, alias_dims) -> None:
+                                 primary_low: str, primary_idx: List[Any],
+                                 prim_sym2: Optional[HirSymbol],
+                                 prim_is_arr: Any, alias_is_arr: Any,
+                                 alias_dims: Any) -> None:
     """Alias for a scalar member into an indexed primary."""
     p0 = _expr_val(primary_idx[0])
     addr_expr = _indexed_primary_addr(em, safe_primary_name, primary_low,
@@ -2119,7 +2195,7 @@ def _emit_member_indexed_primary(em: _EquivEmit, safe_mlow: str,
                 offset=p0_off)))
 
 
-def _alias_dim_strs_and_total(alias_dims):
+def _alias_dim_strs_and_total(alias_dims: List[Any]) -> Tuple[List[str], int]:
     """Dimension strings + element-count product of the member array."""
     dim_strs = [_dim_to_str(d) for d in alias_dims]
     total = 1
@@ -2132,9 +2208,11 @@ def _alias_dim_strs_and_total(alias_dims):
     return dim_strs, total
 
 
-def _array_view_offsets(em: _EquivEmit, group: list, member: dict,
-                        prim_type, mtype, primary_idx: list,
-                        member_idx: list, cpp_name: str, prim_sym2):
+def _array_view_offsets(em: _EquivEmit, group: List[Any], member: Any,
+                        prim_type: Optional[CppType], mtype: Optional[CppType],
+                        primary_idx: List[Any], member_idx: List[Any],
+                        cpp_name: str,
+                        prim_sym2: Optional[HirSymbol]) -> str:
     """Byte offset between the indexed pair.
 
     EQUIVALENCE (P(p0), M(m0)) shares the same starting byte, so M's storage
@@ -2161,7 +2239,7 @@ def _array_view_offsets(em: _EquivEmit, group: list, member: dict,
     return alias_off
 
 
-def _prim_byte_extent(em: _EquivEmit, prim_sym2) -> int:
+def _prim_byte_extent(em: _EquivEmit, prim_sym2: Optional[HirSymbol]) -> int:
     """Byte extent of an array primary (0 when symbolic/unknown)."""
     extent = 1
     pt = None
@@ -2181,11 +2259,11 @@ def _prim_byte_extent(em: _EquivEmit, prim_sym2) -> int:
 
 
 def _emit_redirect_primary_view(em: _EquivEmit, primary_low: str,
-                                buf_name: str, byte_off,
-                                prim_sym2) -> None:
+                                buf_name: str, byte_off: Any,
+                                prim_sym2: Optional[HirSymbol]) -> None:
     """Redirect a buffer-redirect primary to a newly created buffer."""
     prim_ptype = em.declared.get(primary_low)
-    prim_tname = _cpp_type_name(prim_ptype) if prim_ptype else F2C_INTEGER_CTOR
+    prim_tname = _cpp_type_name(prim_ptype) if prim_ptype else F2C_INTEGER_NAME
     prim_dims = []
     if prim_sym2 and prim_sym2.dimensions:
         prim_dims = [_dim_to_str(d) for d in prim_sym2.dimensions]
@@ -2218,9 +2296,11 @@ def _emit_redirect_primary_view(em: _EquivEmit, primary_low: str,
             ])))
 
 
-def _array_view_buf_needed(em: _EquivEmit, group: list, member: dict,
-                           prim_type, alias_type, alias_total: int,
-                           prim_sym2):
+def _array_view_buf_needed(em: _EquivEmit, group: List[Any], member: Any,
+                           prim_type: Optional[CppType],
+                           alias_type: Optional[CppType], alias_total: int,
+                           prim_sym2: Optional[HirSymbol]
+                           ) -> Optional[Tuple[Any, int]]:
     """(byte_off, buf_needed_byte) when the pair overflows the primary.
 
     Returns None when no shared buffer is needed (the alias fits inside the
@@ -2242,7 +2322,8 @@ def _array_view_buf_needed(em: _EquivEmit, group: list, member: dict,
 
 
 def _array_view_chain_addr(em: _EquivEmit, primary_low: str, mlow: str,
-                           shared_buf, alias_off):
+                           shared_buf: tuple, alias_off: Any
+                           ) -> Tuple[str, Any]:
     """(addr_prim, alias_off) into a pre-created component buffer."""
     sb_name, _sb_cpp_name, _sb_extent, _sb_low = shared_buf
     buf_name = sb_name
@@ -2261,8 +2342,9 @@ def _array_view_chain_addr(em: _EquivEmit, primary_low: str, mlow: str,
 
 
 def _array_view_pair_buffer(em: _EquivEmit, primary_low: str, mlow: str,
-                            byte_off, buf_needed_byte, prim_sym2,
-                            alias_off):
+                            byte_off: Any, buf_needed_byte: int,
+                            prim_sym2: Optional[HirSymbol], alias_off: Any
+                            ) -> Tuple[str, Any]:
     """(addr_prim, alias_off) into a dedicated per-pair buffer."""
     buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
     if not dedup_stmt_by_text(em.alias_stmts, buf_name):
@@ -2282,11 +2364,13 @@ def _array_view_pair_buffer(em: _EquivEmit, primary_low: str, mlow: str,
     return f"{buf_name} + {int(byte_off)}", alias_off
 
 
-def _array_view_buf_addr(em: _EquivEmit, group: list, member: dict,
-                         primary_low: str, mlow: str, prim_type,
-                         alias_type, alias_total: int, prim_sym2,
-                         prim_is_arr: bool, prim_is_common_ref: bool,
-                         prim_is_common: bool, addr_prim, alias_off):
+def _array_view_buf_addr(em: _EquivEmit, group: List[Any], member: Any,
+                         primary_low: str, mlow: str,
+                         prim_type: Optional[CppType],
+                         alias_type: Optional[CppType], alias_total: int,
+                         prim_sym2: Optional[HirSymbol], prim_is_arr: bool,
+                         prim_is_common_ref: bool, prim_is_common: bool,
+                         addr_prim: str, alias_off: Any) -> Tuple[str, Any]:
     """Resolve (addr_prim, alias_off) with shared-buffer redirect handling.
 
     When the member's alias runs past the primary's byte extent (or before
@@ -2315,8 +2399,8 @@ def _array_view_buf_addr(em: _EquivEmit, group: list, member: dict,
 
 
 def _emit_array_view_alias(em: _EquivEmit, safe_mlow: str, cpp_name: str,
-                           addr_prim, alias_off,
-                           alias_dim_strs: list) -> None:
+                           addr_prim: str, alias_off: Any,
+                           alias_dim_strs: List[str]) -> None:
     """Emit the array-view alias declaration for the member."""
     alias_ptr = CppReinterpretCast(
         target_type=f"{cpp_name}*",
@@ -2341,12 +2425,13 @@ def _emit_array_view_alias(em: _EquivEmit, safe_mlow: str, cpp_name: str,
             ])))
 
 
-def _emit_member_array_view(em: _EquivEmit, group: list, member: dict,
+def _emit_member_array_view(em: _EquivEmit, group: List[Any], member: Any,
                             primary_low: str, mlow: str, safe_mlow: str,
-                            safe_primary_name: str, primary_idx: list,
-                            member_idx: list, mtype, cpp_name: str,
-                            alias_dims, prim_sym2, prim_is_arr: bool,
-                            prim_is_common: bool) -> None:
+                            safe_primary_name: str, primary_idx: List[Any],
+                            member_idx: List[Any], mtype: Optional[CppType],
+                            cpp_name: str, alias_dims: List[Any],
+                            prim_sym2: Optional[HirSymbol], prim_is_arr: Any,
+                            prim_is_common: Any) -> None:
     """Full array-view alias for an indexed member into an indexed primary."""
     alias_dim_strs, alias_total = _alias_dim_strs_and_total(alias_dims)
     prim_type = em.declared.get(primary_low)
@@ -2371,7 +2456,7 @@ def _emit_member_array_view(em: _EquivEmit, group: list, member: dict,
 
 def _emit_unindexed_prim_arr_view(em: _EquivEmit, safe_mlow: str,
                                   cpp_name: str, safe_primary_name: str,
-                                  dim_strs: list) -> None:
+                                  dim_strs: List[str]) -> None:
     """Array-view alias for an unindexed array primary."""
     rank = len(dim_strs)
     em.alias_stmts.append(CppVarDecl(
@@ -2395,8 +2480,9 @@ def _emit_unindexed_prim_arr_view(em: _EquivEmit, safe_mlow: str,
 
 
 def _scalar_primary_arr_ptr(em: _EquivEmit, cpp_name: str,
-                            safe_primary_name: str, member_idx: list,
-                            alias_dims):
+                            safe_primary_name: str,
+                            member_idx: List[Any], alias_dims: List[Any]
+                            ) -> CppExpression:
     """Pointer to the member's storage base for a scalar primary.
 
     The member's storage starts at the shared position minus its own leading
@@ -2436,8 +2522,9 @@ def _scalar_primary_arr_ptr(em: _EquivEmit, cpp_name: str,
 
 def _emit_scalar_primary_arr_member(em: _EquivEmit, safe_mlow: str,
                                     cpp_name: str, safe_primary_name: str,
-                                    member_idx: list, alias_dims,
-                                    dim_strs: list, rank: int) -> None:
+                                    member_idx: List[Any],
+                                    alias_dims: List[Any],
+                                    dim_strs: List[str], rank: int) -> None:
     """Array-view alias for a member of a scalar (unindexed) primary."""
     arr_ptr = _scalar_primary_arr_ptr(em, cpp_name, safe_primary_name,
                                       member_idx, alias_dims)
@@ -2458,7 +2545,7 @@ def _emit_scalar_primary_arr_member(em: _EquivEmit, safe_mlow: str,
 
 
 def _char_aliased_chain_off(em: _EquivEmit, primary_low: str,
-                            mlow: str):
+                            mlow: str) -> Tuple[str, Any]:
     """(buf_name, buf_off) for a component-level shared buffer member."""
     sb_name, _sb_cpp_name, _sb_extent, _sb_low = em.chain_buffers[primary_low]
     mpos = em.equiv_var_offsets.get(mlow)
@@ -2466,9 +2553,10 @@ def _char_aliased_chain_off(em: _EquivEmit, primary_low: str,
     return sb_name, buf_off
 
 
-def _char_aliased_group_off(em: _EquivEmit, group: list, member: dict,
-                            primary_low: str, mlow: str, mtype,
-                            elem_sz: int, alias_total: int):
+def _char_aliased_group_off(em: _EquivEmit, group: List[Any], member: Any,
+                            primary_low: str, mlow: str,
+                            mtype: Optional[CppType], elem_sz: int,
+                            alias_total: int) -> Tuple[str, Any, bool]:
     """(buf_name, buf_off, use_group_buf) for a group-buffer member."""
     buf_name, buf_max_off, buf_prim_off = em.char_buf_info[primary_low]
     m_ss_raw = member.get("substr_start")
@@ -2490,7 +2578,7 @@ def _char_aliased_group_off(em: _EquivEmit, group: list, member: dict,
     use_group_buf = True
     need = buf_off + alias_total * elem_sz
     decl = em.char_buf_decls.get(buf_name)
-    if decl is not None:
+    if decl is not None and isinstance(decl.type, CppArrayType):
         cur = _try_int(decl.type.extents[0]) or 0
         if need > cur:
             decl.type.extents = [str(need)]
@@ -2498,7 +2586,7 @@ def _char_aliased_group_off(em: _EquivEmit, group: list, member: dict,
 
 
 def _char_aliased_new_buffer(em: _EquivEmit, primary_low: str, mlow: str,
-                             p_len, alias_total: int,
+                             p_len: Any, alias_total: int,
                              elem_sz: int) -> str:
     """Create a dedicated per-pair buffer and re-declare the primary."""
     buf_size = max(p_len, alias_total * elem_sz)
@@ -2520,9 +2608,10 @@ def _char_aliased_new_buffer(em: _EquivEmit, primary_low: str, mlow: str,
     return buf_name
 
 
-def _char_aliased_buffer(em: _EquivEmit, group: list, member: dict,
-                         primary_low: str, mlow: str, mtype,
-                         dim_strs: list, p_len):
+def _char_aliased_buffer(em: _EquivEmit, group: List[Any], member: Any,
+                         primary_low: str, mlow: str,
+                         mtype: Any, dim_strs: List[str],
+                         p_len: Any) -> Tuple[str, Any, bool]:
     """(buf_name, buf_off, use_group_buf) for a char-mismatch array member.
 
     The alias is an array view into the group's shared buffer (allocated by
@@ -2555,11 +2644,11 @@ def _char_aliased_buffer(em: _EquivEmit, group: list, member: dict,
 
 
 def _emit_char_aliased_view(em: _EquivEmit, safe_mlow: str, cpp_name: str,
-                            buf_name: str, buf_off, rank: int,
-                            dim_strs: list) -> None:
+                            buf_name: str, buf_off: Any, rank: int,
+                            dim_strs: List[str]) -> None:
     """Array-view alias into a char buffer at a resolved byte offset."""
     buf_data = buf_name
-    arr_addr = CppVariableRef(name=buf_data)
+    arr_addr: CppExpression = CppVariableRef(name=buf_data)
     if buf_off:
         arr_addr = CppPtrAdd(
             base=CppReinterpretCast(
@@ -2583,22 +2672,25 @@ def _emit_char_aliased_view(em: _EquivEmit, safe_mlow: str, cpp_name: str,
             ])))
 
 
-def _emit_unindexed_char_aliased(em: _EquivEmit, group: list, member: dict,
-                                 primary_low: str, mlow: str, safe_mlow: str,
-                                 mtype, cpp_name: str, dim_strs: list,
+def _emit_unindexed_char_aliased(em: _EquivEmit, group: List[Any],
+                                 member: Any, primary_low: str, mlow: str,
+                                 safe_mlow: str, mtype: Any,
+                                 cpp_name: str, dim_strs: List[str],
                                  rank: int) -> None:
     """Array-view alias for a member of an unindexed aliased primary."""
     prim_type = em.declared.get(primary_low)
-    p_len = prim_type.length if hasattr(prim_type, 'length') else em.int_width
+    p_len = (prim_type.length if isinstance(prim_type, CppStringType)
+             else em.int_width)
     buf_name, buf_off, _use_group_buf = _char_aliased_buffer(
         em, group, member, primary_low, mlow, mtype, dim_strs, p_len)
     _emit_char_aliased_view(em, safe_mlow, cpp_name, buf_name, buf_off, rank,
                             dim_strs)
 
 
-def _char_group_member_bind(em: _EquivEmit, group: list, member: dict,
+def _char_group_member_bind(em: _EquivEmit, group: List[Any], member: Any,
                             primary_low: str, mlow: str, safe_mlow: str,
-                            cpp_name: str, mtype) -> bool:
+                            cpp_name: str,
+                            mtype: Optional[CppType]) -> bool:
     """Bind a CHAR-group member into the pre-scan group buffer.
 
     All members of the group share one storage extent, per EQUIVALENCE
@@ -2626,10 +2718,9 @@ def _char_group_member_bind(em: _EquivEmit, group: list, member: dict,
     if m_off < 0:
         return False
     buf_data = buf_name
-    need = m_off + (mtype.length if hasattr(mtype, 'length')
-                    else em.int_width)
+    need = m_off + _char_length(mtype, em.int_width)
     decl = em.char_buf_decls.get(buf_name)
-    if decl is not None:
+    if decl is not None and isinstance(decl.type, CppArrayType):
         cur = _try_int(decl.type.extents[0]) or 0
         if need > cur:
             decl.type.extents = [str(need)]
@@ -2645,7 +2736,8 @@ def _char_group_member_bind(em: _EquivEmit, group: list, member: dict,
     return True
 
 
-def _group_all_starts(em: _EquivEmit, group: list):
+def _group_all_starts(em: _EquivEmit, group: List[Any]
+                      ) -> Tuple[List[int], Optional[int]]:
     """Every member's substring-start value plus the primary's start."""
     all_starts = []
     p_ss = None
@@ -2662,19 +2754,21 @@ def _group_all_starts(em: _EquivEmit, group: list):
     return all_starts, p_ss
 
 
-def _emit_char_group_all_starts_refs(em: _EquivEmit, group: list,
-                                     member: dict, primary_low: str,
+def _emit_char_group_all_starts_refs(em: _EquivEmit, group: List[Any],
+                                     member: Any, primary_low: str,
                                      mlow: str, safe_mlow: str, cpp_name: str,
-                                     mtype, prim_type, all_starts: list,
-                                     p_ss) -> None:
+                                     mtype: Optional[CppType],
+                                     prim_type: Optional[CppType],
+                                     all_starts: List[int],
+                                     p_ss: Optional[int]) -> None:
     """Shared-buffer fallback driven by every member's substring start."""
     max_ss = max(all_starts)
     p_off = max_ss - (p_ss or 1)
     m_ss_raw = member.get("substr_start")
     m_ss = int(m_ss_raw.get("value", 1)) if isinstance(m_ss_raw, dict) else 1
     m_off = max_ss - m_ss
-    p_len = prim_type.length if hasattr(prim_type, 'length') else 0
-    m_len = mtype.length if hasattr(mtype, 'length') else 0
+    p_len = _char_length(prim_type)
+    m_len = _char_length(mtype)
     buf_size = max(p_off + p_len, m_off + m_len) + 1
     buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
     if not dedup_stmt_by_text(em.alias_stmts, buf_name):
@@ -2709,10 +2803,11 @@ def _emit_char_group_all_starts_refs(em: _EquivEmit, group: list,
             CppVariableRef(name=buf_data)))
 
 
-def _char_group_all_starts_buffer(em: _EquivEmit, group: list, member: dict,
-                                  primary_low: str, mlow: str,
-                                  safe_mlow: str, cpp_name: str, mtype,
-                                  prim_type) -> bool:
+def _char_group_all_starts_buffer(em: _EquivEmit, group: List[Any],
+                                  member: Any, primary_low: str, mlow: str,
+                                  safe_mlow: str, cpp_name: str,
+                                  mtype: Optional[CppType],
+                                  prim_type: Optional[CppType]) -> bool:
     """Shared-buffer fallback for a CHAR-group member, when applicable."""
     all_starts, p_ss = _group_all_starts(em, group)
     if not all_starts:
@@ -2724,8 +2819,10 @@ def _char_group_all_starts_buffer(em: _EquivEmit, group: list, member: dict,
 
 
 def _char_group_common_or_buffer(em: _EquivEmit, primary_low: str, mlow: str,
-                                 safe_mlow: str, cpp_name: str, mtype,
-                                 prim_type, prim_is_arr: bool,
+                                 safe_mlow: str, cpp_name: str,
+                                 mtype: Optional[CppType],
+                                 prim_type: Optional[CppType],
+                                 prim_is_arr: bool,
                                  prim_is_common: bool) -> None:
     """CHARACTER variables of different lengths sharing storage.
 
@@ -2752,8 +2849,7 @@ def _char_group_common_or_buffer(em: _EquivEmit, primary_low: str, mlow: str,
                 CppAddrOf(inner=CppVariableRef(
                     name=_cpp_decl_name(primary_low, em.symtab)))))
     else:
-        max_len = max(prim_type.length if hasattr(prim_type, 'length') else 0,
-                      mtype.length if hasattr(mtype, 'length') else 0)
+        max_len = max(_char_length(prim_type), _char_length(mtype))
         buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
         if not dedup_stmt_by_text(em.alias_stmts, buf_name):
             em.alias_stmts.insert(0, CppVarDecl(
@@ -2777,7 +2873,8 @@ def _char_group_common_or_buffer(em: _EquivEmit, primary_low: str, mlow: str,
 
 def _emit_unindexed_fallback(em: _EquivEmit, safe_mlow: str, cpp_name: str,
                              safe_primary_name: str, primary_low: str,
-                             prim_is_arr: bool, prim_type) -> None:
+                             prim_is_arr: bool,
+                             prim_type: Optional[CppType]) -> None:
     """Reference alias for an unindexed scalar member of a scalar primary."""
     if prim_is_arr:
         em.alias_stmts.append(_make_ref_decl(
@@ -2797,12 +2894,12 @@ def _emit_unindexed_fallback(em: _EquivEmit, safe_mlow: str, cpp_name: str,
             CppAddrOf(inner=CppVariableRef(name=safe_primary_name))))
 
 
-def _emit_member_unindexed(em: _EquivEmit, group: list, member: dict,
+def _emit_member_unindexed(em: _EquivEmit, group: List[Any], member: Any,
                            primary_low: str, mlow: str, safe_mlow: str,
-                           safe_primary_name: str, member_idx: list,
-                           mtype, cpp_name: str, alias_is_arr: bool,
-                           alias_dims, prim_is_arr: bool,
-                           prim_is_common: bool) -> None:
+                           safe_primary_name: str, member_idx: List[Any],
+                           mtype: Optional[CppType], cpp_name: str,
+                           alias_is_arr: Any, alias_dims: Any,
+                           prim_is_arr: Any, prim_is_common: Any) -> None:
     """Alias for a member of an unindexed primary (array or scalar)."""
     if alias_is_arr and alias_dims:
         dim_strs = [_dim_to_str(d) for d in alias_dims]
@@ -2869,8 +2966,8 @@ def _emit_group_aliases(em: _EquivEmit) -> None:
                                safe_primary_name, pre_emitted_bridge)
 
 
-def _equiv_data_elem_value(v, cross_type: bool, prim_elem_name: str,
-                           melem_name: str):
+def _equiv_data_elem_value(v: Any, cross_type: bool, prim_elem_name: str,
+                           melem_name: str) -> Optional[str]:
     """Render one member DATA value as a primary-element initializer.
 
     Returns None when the value cannot be a compile-time initializer
@@ -2949,7 +3046,7 @@ def _apply_array_primary_data_inits(em: _EquivEmit) -> None:
         if total <= 0:
             continue
         prim_elem_size = _elem_byte_size(ptype)
-        prim_elem_name = _cpp_type_name(ptype) or F2C_INTEGER_CTOR
+        prim_elem_name = _cpp_type_name(ptype) or F2C_INTEGER_NAME
         p0i = _try_int(_expr_val(primary_idx[0]))
         if p0i is None:
             continue
@@ -2966,7 +3063,7 @@ def _apply_array_primary_data_inits(em: _EquivEmit) -> None:
                 continue  # mixed element sizes — can't map to one element
             # Cross-type overlap (e.g. REAL member over an INTEGER primary)
             # must preserve the member's bit pattern, not its numeric value.
-            melem_name = _cpp_type_name(mtype) or F2C_INTEGER_CTOR
+            melem_name = _cpp_type_name(mtype) or F2C_INTEGER_NAME
             cross_type = melem_name != prim_elem_name
             if isinstance(val, list):
                 # Array member: the DATA value list fills the member array
@@ -3021,8 +3118,8 @@ def _apply_array_primary_data_inits(em: _EquivEmit) -> None:
     em.static_data_inited.update(consumed)
 
 
-def _emit_equiv_member(em: _EquivEmit, group: list, member: dict,
-                       primary_low: str, primary_idx: list,
+def _emit_equiv_member(em: _EquivEmit, group: List[Any], member: Any,
+                       primary_low: str, primary_idx: List[Any],
                        safe_primary_name: str,
                        pre_emitted_bridge: bool) -> None:
     """Emit the alias for a single equivalence member."""
@@ -3071,10 +3168,11 @@ def _emit_equiv_member(em: _EquivEmit, group: list, member: dict,
 def emit_equiv_aliases(body_stmts: List[CppStatement],
                        equiv_groups: List[list],
                        declared: Dict[str, CppType],
-                       symtab=None,
+                       symtab: Optional[ScopedSymbolTable] = None,
                        int_width: int = 4,
-                       common_member_dims: dict = None,
-                       equiv_data_inits: dict = None) -> bool:
+                       common_member_dims: Optional[dict] = None,
+                       equiv_data_inits: Optional[dict] = None
+                       ) -> Tuple[Set[str], Set[str]]:
     """Emit EQUIVALENCE reference aliases as CppExprStmts.
 
     For each equivalence group, the first variable is the "primary"

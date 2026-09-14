@@ -13,11 +13,20 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
 from src.hir.nodes import (
     HirUnit, HirStmt, HirDoLoop, HirGoto,
     HirArithmeticIf, HirReturn,
     HirAssignment, HirLiteral,
+    HirVariable, HirArrayRef, HirSubstringRef, HirFunctionCall,
 )
+
+
+# Every ``HirExpr`` that carries a bare ``name``.  A wider expression (a
+# binary op, a member access) has no single name, so an ASSIGN target that
+# is one of those records nothing — that is why the lookups below test the
+# type rather than probing for the attribute.
+_NAMED_EXPRS = (HirVariable, HirArrayRef, HirSubstringRef, HirFunctionCall)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -116,7 +125,7 @@ class FlowAnalysisPass(Pass):
 
         return info
 
-    def _analyse_do_loops(self, hu, info) -> None:
+    def _analyse_do_loops(self, hu: HirUnit, info: FlowUnitInfo) -> None:
         """Pass 2: find all DO loops, build nesting info and terminal links."""
         do_stack: List[int] = []          # stack of DO loop indices
         do_by_label: Dict[int, int] = {}  # terminal_label → do_loop index
@@ -147,7 +156,7 @@ class FlowAnalysisPass(Pass):
             # Recurse into DO body to mark stmt_to_do.
             self._mark_do_body(info, stmt.body, do_idx, i + 1)
 
-    def _collect_goto_flow(self, hu, info) -> None:
+    def _collect_goto_flow(self, hu: HirUnit, info: FlowUnitInfo) -> None:
         """Pass 4: collect GOTO/ASSIGN/ArithmeticIf/RETURN flow facts."""
         for i, stmt in enumerate(hu.body):
             if isinstance(stmt, HirGoto):
@@ -156,8 +165,16 @@ class FlowAnalysisPass(Pass):
             # statements may also be HirGoto etc.).
             self._collect_assign_flow(stmt, i, info)
 
-    def _collect_goto_stmt(self, stmt, i, info) -> None:
-        """Collect flow facts from one GOTO statement."""
+    def _collect_goto_stmt(self, stmt: HirGoto, i: int,
+                           info: FlowUnitInfo) -> None:
+        """Collect flow facts from one GOTO statement.
+
+        Typed ``HirGoto``, not ``HirStmt``: every field read below
+        (``target_label`` / ``is_assigned`` / ``label_variable`` /
+        ``is_computed`` / ``computed_expr`` / ``computed_labels``) is
+        declared on ``HirGoto`` alone, and the single caller reaches this
+        only under ``isinstance(stmt, HirGoto)``.
+        """
         target = stmt.target_label
         if target:
             enclosing_do = self._enclosing_do(info, i)
@@ -179,11 +196,11 @@ class FlowAnalysisPass(Pass):
                 "labels": list(stmt.computed_labels),
             })
 
-    def _collect_assign_flow(self, stmt, i, info) -> None:
+    def _collect_assign_flow(self, stmt: HirStmt, i: int, info: FlowUnitInfo) -> None:
         """Collect ASSIGN / ArithmeticIf / RETURN flow facts from a statement."""
         if isinstance(stmt, HirAssignment) and stmt.is_assign_stmt:
             var_name = ""
-            if hasattr(stmt.target, 'name'):
+            if isinstance(stmt.target, _NAMED_EXPRS):
                 var_name = stmt.target.name.lower()
             if var_name and isinstance(stmt.value, HirLiteral):
                 label_val = stmt.value.value
@@ -216,7 +233,7 @@ class FlowAnalysisPass(Pass):
         for stmt in body:
             if isinstance(stmt, HirAssignment) and stmt.is_assign_stmt:
                 var_name = ""
-                if hasattr(stmt.target, 'name'):
+                if isinstance(stmt.target, _NAMED_EXPRS):
                     var_name = stmt.target.name.lower()
                 if var_name and isinstance(stmt.value, HirLiteral):
                     label_val = stmt.value.value
@@ -225,8 +242,9 @@ class FlowAnalysisPass(Pass):
                         # Order of first appearance → 1-based code (ifort -i8 style)
                         if label_val not in info.assign_label_codes:
                             info.assign_label_codes[label_val] = len(info.assign_label_codes) + 1
-            # Recurse into compound bodies
-            for attr in ('body', 'then_body', 'else_body'):
+            # Recurse into compound bodies through the shared authority
+            # (round-21 audit, H-4: SELECT CASE branches were skipped).
+            for attr in CONSTRUCT_BODY_ATTRS:
                 nested = getattr(stmt, attr, None)
                 if isinstance(nested, list):
                     FlowAnalysisPass._collect_assign_targets(nested, info)

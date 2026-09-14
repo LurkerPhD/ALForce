@@ -86,8 +86,8 @@ def parse_total_cpu(bench_output: str) -> float | None:
 
 def extract_fail_details(bench_output: str, bench_ok: bool) -> str:
     """Collect benchmark failure lines into a '; '-joined summary string."""
-    fail_lines = [l.strip() for l in bench_output.splitlines()
-                  if l.strip().startswith(('CRASHED', 'TIMEOUT', 'SLOW', 'FAIL '))]
+    fail_lines = [line.strip() for line in bench_output.splitlines()
+                  if line.strip().startswith(('CRASHED', 'TIMEOUT', 'SLOW', 'FAIL '))]
     fail_details = '; '.join(fail_lines) if fail_lines else ''
     if not fail_lines and not bench_ok:
         fail_details = 'DIFF (unknown)'
@@ -134,7 +134,7 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
         return True
 
     origin_dir = Path(origin_dir).resolve()
-    log.action(f"origin missing — generating from original build ...",
+    log.action("origin missing — generating from original build ...",
                action=Action.INFO)
     builder = ctx.builder
     fflags, _cxxflags = builder._get_flags(mode)
@@ -146,7 +146,7 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
     builder._setup_build_dir(build_dir, cpp_candidates_dir=None)
     ok, build_output = builder._build_fort(build_dir, jobs, fflags, clean=True)
     if not ok:
-        log.action(f"origin build failed — cannot run EDD loop",
+        log.action("origin build failed — cannot run EDD loop",
                    action=Action.ERROR)
         return False
     # Same two screen lines as build_and_bench: phase timing from the log

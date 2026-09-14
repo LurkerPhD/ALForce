@@ -187,11 +187,6 @@ def _get_flags(mode: str) -> tuple[str, str]:
         cxxflags += _warn_suppress
     return fflags, cxxflags
 
-
-# ═══════════════════════════════════════════════════════════════
-# Utility
-# ═══════════════════════════════════════════════════════════════
-
 def _file_sha256(path: Path) -> str:
     """Compute SHA-256 hash of a file, returning hex digest."""
     h = hashlib.sha256()

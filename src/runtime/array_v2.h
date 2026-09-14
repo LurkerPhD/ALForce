@@ -50,8 +50,8 @@ template <typename T, int N> struct _is_arr_type<arr<T, N>> : std::true_type {};
 // ── Trait: types compatible with Eigen storage ────────────────
 template<typename T>
 constexpr bool _is_eigen_type_v = std::is_arithmetic_v<T> ||
-    std::is_same_v<T, f2c_complex> || std::is_same_v<T, f2c_dcomplex> ||
-    std::is_same_v<T, f2c_logical>;
+    std::is_same_v<T, f2c_c8> || std::is_same_v<T, f2c_c16> ||
+    std::is_same_v<T, f2c_l4>;
 
 // ── Helper: compute column-major flat index ───────────────────
 namespace detail {
@@ -105,6 +105,21 @@ bool _slice_contiguous(int R, const S& start, const E& end, const ST& step,
 // vector math), std::vector for non-arithmetic types (e.g.
 // f2c::fstring<N>) so all arrays use the same arr interface.
 // ═══════════════════════════════════════════════════════════════
+
+// ── Local-array initialization policy ──────────────────────────────
+// gfortran does NOT zero local arrays: -finit-local-zero is an opt-in
+// code-generation flag, and with it off a local array is plain
+// uninitialized memory (reading before writing is UB in Fortran too).
+// The owning constructors below therefore allocate WITHOUT initializing,
+// matching the reference build; `--finit-local-zero` is handled on the
+// conversion side, which emits the fill constructor (`declaration =
+// assignment`), exactly as gfortran's flag changes its code generation.
+// DATA-initializer semantics is defined Fortran behavior and keeps its
+// own zero-fill (arr(dims, initializer_list)).
+// Measured: the previous unconditional zero-fill (g++ lowered
+// resize+setZero to calloc) cost 1.23B instructions/deck vs the Fortran
+// reference's 0.18B at identical allocation counts.
+
 template<typename T, int N>
 struct arr {
     static constexpr bool _is_arithmetic_elem = _is_eigen_type_v<T>;
@@ -166,14 +181,20 @@ struct arr {
         return *this;
     }
 
-    // Owning: construct with dimensions, zero-initialized
+    // Owning: construct with dimensions, UNINITIALIZED.  This is the
+    // gfortran default (no -finit-local-zero): a local array is plain
+    // uninitialized memory, and reading before writing is UB exactly as in
+    // Fortran.  Zero-filling belongs to the --finit-local-zero conversion,
+    // which emits the fill constructor below (declaration = assignment);
+    // DATA-initializer semantics is defined Fortran behavior and keeps its
+    // own zero-fill.  Measured: the unconditional zero-fill (g++ lowered
+    // setZero to calloc) cost 1.23B instructions/deck vs the Fortran
+    // reference's 0.18B at identical allocation counts.
     explicit arr(std::array<int, N> dims) : _dims(dims) {
         int s = 1; for (auto d : dims) s *= d;
         _data.resize(s);
         _p = _data.data();
         _lb.fill(1);
-        if constexpr (_is_arithmetic_elem) _data.setZero();
-        else std::fill(_data.begin(), _data.end(), T{});
     }
 
     // Owning: construct with dimensions + lower bounds (Fortran non-1
@@ -185,19 +206,16 @@ struct arr {
         int s = 1; for (auto d : dims) s *= d;
         _data.resize(s);
         _p = _data.data();
-        if constexpr (_is_arithmetic_elem) _data.setZero();
-        else std::fill(_data.begin(), _data.end(), T{});
     }
 
-    // Owning: variadic dimension constructor
+    // Owning: variadic dimension constructor (uninitialized — see the
+    // dims ctor above for why).
     template<typename... D, std::enable_if_t<(sizeof...(D) == N) && (std::is_convertible_v<D, int> && ...), int> = 0>
     explicit arr(D... dims) : _dims{static_cast<int>(dims)...} {
         int s = 1; for (auto d : _dims) s *= d;
         _data.resize(s);
         _p = _data.data();
         _lb.fill(1);
-        if constexpr (_is_arithmetic_elem) _data.setZero();
-        else std::fill(_data.begin(), _data.end(), T{});
     }
 
     // Fill constructor: create 1D array of given size, fill all elements with val
@@ -208,11 +226,30 @@ struct arr {
         _data.resize(s);
         _p = _data.data();
         _lb.fill(1);
-        _data.setConstant(fill_val);
+        std::fill(_data.begin(), _data.end(), fill_val);
     }
     template<typename U = T, std::enable_if_t<!_is_eigen_type_v<U> && N == 1, int> = 0>
     arr(int d1, const U& fill_val) : _dims{d1} {
         int s = d1;
+        _data.resize(s);
+        _p = _data.data();
+        _lb.fill(1);
+        std::fill(_data.begin(), _data.end(), fill_val);
+    }
+
+    // Multi-dim fill constructor — the --finit-local-zero conversion emits
+    // this (declaration = assignment), mirroring gfortran's opt-in flag:
+    // locals of INTEGER/REAL/COMPLEX kind initialize to zero and CHARACTER
+    // to null bytes, so the element type is deliberately unconstrained —
+    // a rank>=2 CHARACTER local takes this same path, and the by-value
+    // overload above stays Eigen-only, so there is no ambiguity.
+    // The condition must mention U: a constraint reading only the CLASS
+    // parameter N is evaluated when arr<T,N> is instantiated (a hard error
+    // for N==1) instead of during overload resolution.
+    template<typename U = T,
+             std::enable_if_t<(N >= 2) && std::is_same_v<U, T>, int> = 0>
+    arr(std::array<int, N> dims, const U& fill_val) : _dims(dims) {
+        int s = 1; for (auto d : dims) s *= d;
         _data.resize(s);
         _p = _data.data();
         _lb.fill(1);
@@ -403,7 +440,7 @@ struct arr {
     template<typename U = T, std::enable_if_t<_is_eigen_type_v<U>, int> = 0>
     void operator=(U val) {
         if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] = val; }
-        else { _data.setConstant(val); }
+        else { std::fill(_data.begin(), _data.end(), val); }
     }
     // Non-arithmetic scalar assignment (e.g. f2c::fstring<N>).
     // Array-shaped operands (any type exposing to_arr(), e.g. a
@@ -975,15 +1012,29 @@ struct arr {
         return {_data.data() + idx, cnt};
     }
 
-    // Strided 1D slice: arr.slice_stride({1, 10, 3}) → elements 1, 4, 7, 10
+    // Strided 1D slice: arr.slice_stride({1, 10, 3}) → elements 1, 4, 7, 10;
+    // a descending step ({9, 1, -2}) → 9, 7, 5, 3, 1 (audit round 12 F1).
+    // Walks in the stride's own direction: ascending from s up to e, or a
+    // negative step descending from s down to e.  A wrong-direction section
+    // (e.g. {1, 9, -2} — lo<hi with a negative step) is legal-Fortran EMPTY
+    // and yields zero elements (count clamps to 0).
     template<int M = N, std::enable_if_t<M == 1, int> = 0>
     arr<T, 1> slice_stride(range r) {
         int s = _range_start(r, 0);
         int e = _range_end(r, 0);
-        int cnt = (e - s) / r.step + 1;
+        int st = r.step;
+        if (st == 0) return arr<T, 1>(0);      // degenerate stride — no elements
+        int cnt;
+        if (st > 0) {
+            if (s > e) return arr<T, 1>(0);    // ascending, empty
+            cnt = (e - s) / st + 1;
+        } else {
+            if (s < e) return arr<T, 1>(0);    // descending, empty
+            cnt = (s - e) / (-st) + 1;
+        }
         arr<T, 1> result(cnt);
         int out = 0;
-        for (int i = s; i <= e; i += r.step) {
+        for (int i = s; st > 0 ? i <= e : i >= e; i += st) {
             int flat = i - _lb[0];
             result._data[out++] = _is_view() ? _view_ptr[flat] : _data.data()[flat];
         }
@@ -1308,132 +1359,142 @@ template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
 inline arr<T,N> operator*(S s, const arr<T,N>& a) { return a * static_cast<T>(s); }
 
-// Comparison operators return arr<f2c_logical, N> (arithmetic element types only)
+// Comparison operators return arr<f2c_l4, N> (arithmetic element types only)
 template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<f2c_logical, N> operator>(const arr<T,N>& a, const arr<T,N>& b) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator>(const arr<T,N>& a, const arr<T,N>& b) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array()
               > Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()).array())
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<f2c_logical, N> operator<(const arr<T,N>& a, const arr<T,N>& b) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator<(const arr<T,N>& a, const arr<T,N>& b) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array()
               < Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()).array())
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<f2c_logical, N> operator>=(const arr<T,N>& a, const arr<T,N>& b) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator>=(const arr<T,N>& a, const arr<T,N>& b) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array()
               >= Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()).array())
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<f2c_logical, N> operator<=(const arr<T,N>& a, const arr<T,N>& b) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator<=(const arr<T,N>& a, const arr<T,N>& b) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array()
               <= Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()).array())
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<f2c_logical, N> operator==(const arr<T,N>& a, const arr<T,N>& b) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator==(const arr<T,N>& a, const arr<T,N>& b) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array()
               == Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()).array())
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<f2c_logical, N> operator!=(const arr<T,N>& a, const arr<T,N>& b) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator!=(const arr<T,N>& a, const arr<T,N>& b) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array()
               != Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()).array())
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 
 // Scalar comparison (arithmetic element types only)
 template<typename T, int N, typename S,
          std::enable_if_t<_is_eigen_type_v<T> && std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator>(const arr<T,N>& a, S s) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator>(const arr<T,N>& a, S s) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() > static_cast<T>(s))
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator<(const arr<T,N>& a, S s) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator<(const arr<T,N>& a, S s) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() < static_cast<T>(s))
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator>(S s, const arr<T,N>& a) { return a < static_cast<T>(s); }
+inline arr<f2c_l4, N> operator>(S s, const arr<T,N>& a) { return a < static_cast<T>(s); }
 template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator<(S s, const arr<T,N>& a) { return a > static_cast<T>(s); }
+inline arr<f2c_l4, N> operator<(S s, const arr<T,N>& a) { return a > static_cast<T>(s); }
 
 template<typename T, int N, typename S,
          std::enable_if_t<_is_eigen_type_v<T> && std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator>=(const arr<T,N>& a, S s) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator>=(const arr<T,N>& a, S s) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() >= static_cast<T>(s))
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, typename S,
          std::enable_if_t<_is_eigen_type_v<T> && std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator<=(const arr<T,N>& a, S s) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator<=(const arr<T,N>& a, S s) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() <= static_cast<T>(s))
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, typename S,
          std::enable_if_t<_is_eigen_type_v<T> && std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator==(const arr<T,N>& a, S s) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator==(const arr<T,N>& a, S s) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() == static_cast<T>(s))
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, typename S,
          std::enable_if_t<_is_eigen_type_v<T> && std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator!=(const arr<T,N>& a, S s) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator!=(const arr<T,N>& a, S s) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() != static_cast<T>(s))
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator>=(S s, const arr<T,N>& a) { return a <= static_cast<T>(s); }
+inline arr<f2c_l4, N> operator>=(S s, const arr<T,N>& a) { return a <= static_cast<T>(s); }
 template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator<=(S s, const arr<T,N>& a) { return a >= static_cast<T>(s); }
+inline arr<f2c_l4, N> operator<=(S s, const arr<T,N>& a) { return a >= static_cast<T>(s); }
 template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator==(S s, const arr<T,N>& a) { return a == static_cast<T>(s); }
+inline arr<f2c_l4, N> operator==(S s, const arr<T,N>& a) { return a == static_cast<T>(s); }
 template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator!=(S s, const arr<T,N>& a) { return a != static_cast<T>(s); }
+inline arr<f2c_l4, N> operator!=(S s, const arr<T,N>& a) { return a != static_cast<T>(s); }
 
 // ── Vector subscript: gather elements at positions from idx array ──
 // Fortran: a(idx) where idx = [2, 5, 8] → returns elements at 2, 5, 8
 template<typename T, int N>
-inline arr<T, 1> vector_subscript(const arr<T, N>& a, const arr<f2c_integer, 1>& idx) {
+inline arr<T, 1> vector_subscript(const arr<T, N>& a, const arr<f2c_i4, 1>& idx) {
     arr<T, 1> result(static_cast<int>(idx.size()));
     for (int i = 1; i <= (int)idx.size(); ++i) {
         result(i) = a(idx(i));
+    }
+    return result;
+}
+// An 8-byte index array (the file's default INTEGER under -i8, or an
+// explicit INTEGER*8): same gather, reading the wider index type.
+template<typename T, int N>
+inline arr<T, 1> vector_subscript(const arr<T, N>& a, const arr<f2c_i8, 1>& idx) {
+    arr<T, 1> result(static_cast<int>(idx.size()));
+    for (int i = 1; i <= (int)idx.size(); ++i) {
+        result(i) = a(static_cast<int>(idx(i)));
     }
     return result;
 }
@@ -1446,8 +1507,8 @@ template<typename T> using arr3d_v2 = arr<T, 3>;
 // ── ASSOCIATED intrinsic for f2c::arr ──
 // Returns true if arr has allocated storage (capacity > 0)
 template<typename T, int N>
-inline f2c_logical associated(const arr<T, N>& a) {
-    return f2c_logical(a.capacity() > 0 ? -1 : 0);
+inline f2c_l4 associated(const arr<T, N>& a) {
+    return f2c_l4(a.capacity() > 0 ? -1 : 0);
 }
 
 // ── ALLOCATED intrinsic for f2c::arr ──
@@ -1455,8 +1516,8 @@ inline f2c_logical associated(const arr<T, N>& a) {
 // holds elements (capacity > 0).  Mirrors Fortran ALLOCATED on an ALLOCATABLE
 // array: false right after declaration, true after ALLOCATE (.resize).
 template<typename T, int N>
-inline f2c_logical allocated(const arr<T, N>& a) {
-    return f2c_logical(a.capacity() > 0 ? -1 : 0);
+inline f2c_l4 allocated(const arr<T, N>& a) {
+    return f2c_l4(a.capacity() > 0 ? -1 : 0);
 }
 
 // ── EQUIVALENCE: wire a non-owning view into an owning array ──
@@ -1480,15 +1541,30 @@ inline void equivalence(arr<T, 1>& view, arr<T, 1>& source, int start_elem) {
 template<typename T>
 inline arr<T, 1> raw_array_slice(T* base, int lo, int hi, int step = 1,
                                  int lb = 1) {
-    if (lo > hi) {
-        return arr<T, 1>(0);   // empty section a(1:0) — legal Fortran
+    // Direction-aware 1-D section (audit round 14 F1): a negative step is a
+    // legal Fortran DESCENDING read (a(9:1:-2) → 9 7 5 3 1) and walks from
+    // lo DOWN to hi.  Only a wrong-direction section is EMPTY — lo > hi under
+    // a positive step (a(1:0), legal) or lo < hi under a negative step
+    // (a(1:9:-2), legal empty) — mirroring arr::slice_stride.  step == 0 is
+    // illegal Fortran but must not divide by zero.  step == 1 keeps the
+    // contiguous non-owning view fast path (writes through it reach the
+    // caller's storage).  ``step`` is a runtime int, so the walk bound is a
+    // per-iteration ternary — the compiler hoists the loop-invariant sign.
+    if (step == 0) return arr<T, 1>(0);    // degenerate stride — no elements
+    int cnt;
+    if (step > 0) {
+        if (lo > hi) return arr<T, 1>(0);  // ascending, empty — legal Fortran
+        cnt = (hi - lo) / step + 1;
+    } else {
+        if (lo < hi) return arr<T, 1>(0);  // descending, empty — legal Fortran
+        cnt = (lo - hi) / (-step) + 1;
     }
     if (step == 1) {
-        return arr<T, 1>(base + (lo - lb), std::array<int, 1>{hi - lo + 1});
+        return arr<T, 1>(base + (lo - lb), std::array<int, 1>{cnt});
     }
-    arr<T, 1> result((hi - lo) / step + 1);
+    arr<T, 1> result(cnt);
     int out = 0;
-    for (int i = lo; i <= hi; i += step) {
+    for (int i = lo; step > 0 ? i <= hi : i >= hi; i += step) {
         result(++out) = base[i - lb];
     }
     return result;
@@ -1507,11 +1583,14 @@ inline arr<T, 1> raw_array_slice(T* base, int lo, int hi, int step = 1,
 // All three entry points share one column-major traversal core
 // (``_raw_section_walk``): reading materializes an ``arr<T, 1>`` value,
 // writing either copies a 1D value in or broadcasts a scalar (Fortran
-// section-assignment semantics).  An empty section (``lo > hi``, legal
-// Fortran) visits nothing.  ``step`` (per-dimension, default 1) selects
-// strided sections ``a(1:5:2)``; strided writes are NOT supported (a
-// strided section is a value, not a writable view — the write paths only
-// ever pass step=1).  A contiguous section (all stride-1, one flat run —
+// section-assignment semantics).  An empty section visits nothing: legal
+// Fortran ``a(1:0)`` under an ascending stride and ``a(9:1)`` under a
+// descending stride both yield zero elements.  ``step`` (per-dimension,
+// default 1) selects strided sections ``a(1:5:2)`` (ascending) or
+// ``a(5:1:-2)`` (descending, negative step); the odometer rolls in the
+// stride's own direction.  Strided sections written through
+// ``raw_array_slice_write`` distribute one source element per visited
+// position, in walk order.  A contiguous section (all stride-1, one flat run —
 // e.g. a column slice ``a(:, k)``) returns a NON-OWNING view over the raw
 // storage so writes through it (INTENT(OUT) call actuals) land in the
 // caller's array; a non-contiguous section copies — the compiler
@@ -1535,6 +1614,15 @@ inline void _raw_section_walk(T* base, std::initializer_list<int> extents,
     k = 0; for (int v : lo) { if (k < n && k < 8) l[k] = v; ++k; }
     k = 0; for (int v : hi) { if (k < n && k < 8) h[k] = v; ++k; }
     k = 0; for (int v : step) { if (k < n && k < 8) s[k] = v; ++k; }
+    // Reverted to the round-10 ASCENDING-ONLY core (audit round 11 C-2's
+    // negative-step support was moved OUT of this shared hot walker — see the
+    // step-taking raw_array_slice_write overloads, which handle a descending
+    // stride with a dedicated local walker).  This function runs inside
+    // element loops across MYSTRAN's MITC kernels; any added sign-dispatch or
+    // second-loop structure measurably regressed the corpus (48.5s → 54.4s,
+    // CPU-time A/B) even when the ascending code path was textually identical
+    // — a codegen/inlining interaction at scale.  Keep this the exact
+    // original single-tight-loop shape.
     for (int d = 0; d < n; ++d) {
         if (l[d] > h[d]) return;   // empty section a(1:0) — legal Fortran
         idx[d] = l[d];
@@ -1547,6 +1635,58 @@ inline void _raw_section_walk(T* base, std::initializer_list<int> extents,
         while (d < n && (idx[d] += s[d]) > h[d]) { idx[d] = l[d]; ++d; }
         if (d >= n) break;
     }
+}
+
+// Descending-capable section walk (audit round 11 C-2).  Kept SEPARATE from
+// the hot ascending-only ``_raw_section_walk`` above: this one is only
+// reached by the step-taking ``raw_array_slice_write`` overloads when a
+// negative stride is actually present (a Fortran descending section write
+// like ``c(1, 9:1:-2, 2) = (/1,2,3,4,5/)``) — rare, never the MYSTRAN MITC
+// element-loop path.  Odometers roll in the stride's own direction: ascending
+// dims overflow past hi, descending dims underflow past hi.
+template<typename T, typename Fn>
+inline void _raw_section_walk_desc(T* base, std::initializer_list<int> extents,
+                                   std::initializer_list<int> lb,
+                                   std::initializer_list<int> lo,
+                                   std::initializer_list<int> hi,
+                                   std::initializer_list<int> step, Fn&& fn) {
+    int n = static_cast<int>(extents.size());
+    int e[8], b[8], l[8], h[8], s[8], idx[8];
+    for (int i = 0; i < 8; ++i) { e[i] = b[i] = l[i] = h[i] = s[i] = idx[i] = 0; }
+    for (int i = 0; i < 8 && i < n; ++i) { e[i] = b[i] = l[i] = h[i] = s[i] = 1; idx[i] = 0; }
+    int k = 0; for (int v : extents) { if (k < n && k < 8) e[k] = v; ++k; }
+    k = 0; for (int v : lb) { if (k < n && k < 8) b[k] = v; ++k; }
+    k = 0; for (int v : lo) { if (k < n && k < 8) l[k] = v; ++k; }
+    k = 0; for (int v : hi) { if (k < n && k < 8) h[k] = v; ++k; }
+    k = 0; for (int v : step) { if (k < n && k < 8) s[k] = v; ++k; }
+    for (int d = 0; d < n; ++d) {
+        if (s[d] == 0) return;                 // degenerate stride — no elements
+        if (s[d] > 0 && l[d] > h[d]) return;   // ascending, empty
+        if (s[d] < 0 && l[d] < h[d]) return;   // descending, empty
+        idx[d] = l[d];
+    }
+    while (true) {
+        int flat = 0, mult = 1;
+        for (int d = 0; d < n; ++d) { flat += (idx[d] - b[d]) * mult; mult *= e[d]; }
+        fn(base[flat]);
+        int d = 0;
+        while (d < n) {
+            idx[d] += s[d];
+            bool over = (s[d] > 0) ? (idx[d] > h[d]) : (idx[d] < h[d]);
+            if (!over) break;
+            idx[d] = l[d];
+            ++d;
+        }
+        if (d >= n) break;
+    }
+}
+
+// True if any per-dimension stride is negative — the step-taking write
+// overloads dispatch to ``_raw_section_walk_desc`` when so (descending write),
+// else to the fast ascending ``_raw_section_walk``.
+inline bool _section_has_descending(std::initializer_list<int> step) {
+    for (int v : step) if (v < 0) return true;
+    return false;
 }
 
 template<typename T>
@@ -1584,6 +1724,30 @@ inline arr<T, 1> raw_array_slice(T* base, std::initializer_list<int> extents,
         }
         return arr<T, 1>(base + start_flat, (int)cnt);
     }
+    // Descending read (audit round 14 F1): a negative stride in any dim
+    // dispatches to the descending-capable _raw_section_walk_desc with a
+    // direction-aware element count — the read-side sibling of the write
+    // overloads' dispatch below.  The pure-ascending path keeps the exact
+    // original count + fast _raw_section_walk core (this wrapper runs inside
+    // element loops; only the shared walker's untouched shape matters).
+    if (_section_has_descending(step)) {
+        int cnt = 1;
+        for (int d = 0; d < n; ++d) {
+            int c;
+            if (s[d] == 0) c = 0;                       // degenerate stride
+            else if (s[d] > 0)
+                c = (l[d] <= h[d]) ? (h[d] - l[d]) / s[d] + 1 : 0;  // ascending
+            else
+                c = (l[d] >= h[d]) ? (l[d] - h[d]) / (-s[d]) + 1 : 0;  // descending
+            cnt *= c;
+        }
+        if (cnt == 0) return arr<T, 1>(0);   // empty section — legal Fortran
+        arr<T, 1> result(cnt);
+        int out = 0;
+        _raw_section_walk_desc(base, extents, lb, lo, hi, step,
+                               [&](T& v) { result(++out) = v; });
+        return result;
+    }
     int cnt = 1;
     for (int d = 0; d < n; ++d) {
         int c = (h[d] - l[d]) / (s[d] > 0 ? s[d] : 1) + 1;
@@ -1608,6 +1772,46 @@ inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
     _raw_section_walk(base, extents, lb, lo, hi, ones,
                       [&](T& v) { v = src(++out); });
 }
+// Strided section source (a stepped single-range write like
+// ``c(1, 1:9:2, 2) = (/1,2,3,4,5/)``): threads the per-dim step list so the
+// column-major walk visits every `step`th element of the ranged dim.  A
+// NEGATIVE step (descending write, ``c(1, 9:1:-2, 2) = ...``) dispatches to
+// the separate ``_raw_section_walk_desc`` so the shared ascending-only walker
+// stays the untouched fast core (audit round 11 C-2 / round-11 perf revert).
+template<typename T>
+inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
+                                  std::initializer_list<int> lb,
+                                  std::initializer_list<int> lo,
+                                  std::initializer_list<int> hi,
+                                  std::initializer_list<int> step,
+                                  const arr<T, 1>& src) {
+    int out = 0;
+    if (_section_has_descending(step)) {
+        _raw_section_walk_desc(base, extents, lb, lo, hi, step,
+                               [&](T& v) { v = src(++out); });
+    } else {
+        _raw_section_walk(base, extents, lb, lo, hi, step,
+                          [&](T& v) { v = src(++out); });
+    }
+}
+// Strided section + initializer-list source.
+template<typename T>
+inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
+                                  std::initializer_list<int> lb,
+                                  std::initializer_list<int> lo,
+                                  std::initializer_list<int> hi,
+                                  std::initializer_list<int> step,
+                                  std::initializer_list<T> il) {
+    arr<T, 1> src(il);
+    int out = 0;
+    if (_section_has_descending(step)) {
+        _raw_section_walk_desc(base, extents, lb, lo, hi, step,
+                               [&](T& v) { v = src(++out); });
+    } else {
+        _raw_section_walk(base, extents, lb, lo, hi, step,
+                          [&](T& v) { v = src(++out); });
+    }
+}
 template<typename T, typename S>
 inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
                                   std::initializer_list<int> lb,
@@ -1617,6 +1821,44 @@ inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
     std::initializer_list<int> ones{1};
     _raw_section_walk(base, extents, lb, lo, hi, ones,
                       [&](T& v) { v = static_cast<T>(val); });
+}
+// Scalar RHS with an EXPLICIT stride (``tbl(9:1:-2) = 0.0d0`` on a bare
+// external-module array).  The 5-argument overload above hard-codes a stride
+// of 1, which walks the whole span; a stepped section must visit only the
+// stepped positions.  Same shape as the step-taking arr / initializer-list
+// overloads, so all three section sources agree on what a stride means.
+//
+// Routes to ``_raw_section_walk_desc``, NOT ``_raw_section_walk``: the plain
+// walker is deliberately ascending-only (see its own comment — the hot MITC
+// path must stay a single tight loop), so a descending stride there yields
+// ``l[0] > h[0]`` and writes NOTHING.  The _desc walker rolls each dimension's
+// odometer in that dimension's own stride direction, which is what the two
+// sibling step-taking overloads already use for this exact case.
+template<typename T, typename S>
+inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
+                                  std::initializer_list<int> lb,
+                                  std::initializer_list<int> lo,
+                                  std::initializer_list<int> hi,
+                                  std::initializer_list<int> step,
+                                  S val) {
+    _raw_section_walk_desc(base, extents, lb, lo, hi, step,
+                           [&](T& v) { v = static_cast<T>(val); });
+}
+// Initializer-list source: an array-constructor RHS distributed over the
+// section positionally (Fortran ``c(1, 1:5, 2) = (/1,2,3,4,5/)`` — a strided
+// line on a rank>=3 target).  Builds a temporary 1-D arr so the same
+// _raw_section_walk distributes one element per section position.
+template<typename T>
+inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
+                                  std::initializer_list<int> lb,
+                                  std::initializer_list<int> lo,
+                                  std::initializer_list<int> hi,
+                                  std::initializer_list<T> il) {
+    arr<T, 1> src(il);
+    int out = 0;
+    std::initializer_list<int> ones{1};
+    _raw_section_walk(base, extents, lb, lo, hi, ones,
+                      [&](T& v) { v = src(++out); });
 }
 
 // ── fixed_arr: inline-storage fixed-size array for SAVE locals ──

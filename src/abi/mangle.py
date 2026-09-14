@@ -7,6 +7,7 @@ use ``AbiTarget`` directly (architecture audit M-5).
 """
 
 from functools import lru_cache
+from typing import List, Set
 
 from src.abi.target import DEFAULT_TARGET, CXX_KEYWORDS as _TK
 
@@ -24,7 +25,7 @@ def safe_ident(name: str) -> str:
     return DEFAULT_TARGET.safe_ident(name)
 
 
-def unique_suffix(base: str, used) -> str:
+def unique_suffix(base: str, used: Set[str]) -> str:
     """Disambiguate *base* against *used* by appending '_' until unique.
 
     The first candidate is ``base + "_"`` — the colliding name itself is
@@ -45,30 +46,32 @@ def abi_fwd_decl_name(name: str, module_name: str = "",
                       is_bind_c: bool = False) -> str:
     """Compute the C++ source-level symbol expression for a procedure fwd decl.
 
-    BIND(C) procedures carry their bare C name; module procedures use the
-    ``F2C_ABI_MODULE(module, name)`` macro; plain procedures use
-    ``F2C_ABI_PROC(name)``.  This is the single source for the name used by
-    ``emit_fwd_decl`` (emitter) and by forward-declaration deduplication
-    (LowerToCppIRPass) — generated code must never regex-parse a rendered
-    declaration string to recover the function name.
+    Thin alias for ``AbiTarget.declared_symbol`` — the single authority for
+    the definition/declaration spelling.  Kept because generated code must
+    never regex-parse a rendered declaration string to recover the function
+    name; this is the name used by ``emit_fwd_decl`` (emitter) and by
+    forward-declaration deduplication (LowerToCppIRPass).
     """
-    if is_bind_c:
-        return name
-    if module_name:
-        return DEFAULT_TARGET.module_symbol(module_name, name)
-    return DEFAULT_TARGET.proc_symbol(name)
+    return DEFAULT_TARGET.declared_symbol(name, module_name, is_bind_c)
 
 
-def compiler_header_macros(compiler: str, int_width: int = 4, real_width: int = 4) -> list:
-    """Return #define lines for compiler-specific macros and type-width flags."""
+def compiler_header_macros(compiler: str, int_width: int = 4,
+                           real_width: int = 4) -> List[str]:
+    """Return #define lines for compiler-specific macros.
+
+    No type-width flags are emitted: the generator resolves every bare
+    INTEGER/REAL/LOGICAL/COMPLEX against these very widths and writes the
+    explicit type name (f2c_i4/f2c_i8, f2c_r4/f2c_r8, ...), so the generated
+    code never asks the runtime which configuration it is in.  ``int_width``
+    and ``real_width`` stay in the signature because the caller derives the
+    compiler identity and the widths together and this keeps the two
+    authorities adjacent.
+    """
+    del int_width, real_width
     lines = []
     if compiler == "ifort":
         lines.extend(['#define F2C_COMPILER_IFORT', '#define F2C_ABI_IFORT'])
     else:
         lines.extend(['#define F2C_COMPILER_GFORTRAN', '#define F2C_ABI_GFORTRAN',
                       '#define F2C_FC_GFORTRAN'])
-    if int_width == 8:
-        lines.append('#define F2C_INTEGER_IS_I8')
-    if real_width == 8:
-        lines.append('#define F2C_REAL_IS_DOUBLE')
     return lines

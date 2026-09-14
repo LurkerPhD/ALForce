@@ -103,11 +103,9 @@ class Subroutine(ASTNode):
     entries: list = field(default_factory=list)
     alternate_returns: int = 0  # number of * alternate return labels
     is_entry: bool = False       # True when parsed from an ENTRY statement
-    is_recursive: bool = False
     is_elemental: bool = False
     is_pure: bool = False
     is_bind_c: bool = False           # BIND(C): C calling convention
-    save_vars: list = field(default_factory=list)
     body_pos: int = -1  # Index in parent body (for ENTRY points)
 
     def __post_init__(self) -> None:
@@ -123,7 +121,6 @@ class Function(ASTNode):
     entries: list = field(default_factory=list)
     return_type: str = ""  # INTEGER, REAL, etc.
     return_kind: int = 0
-    is_recursive: bool = False
     is_elemental: bool = False
     is_pure: bool = False
     is_bind_c: bool = False           # BIND(C): C calling convention
@@ -213,8 +210,15 @@ class FortranType:
 
     @staticmethod
     def from_decl(var_type: str, kind: int, length: int,
-                  dimension: list = None, deferred: bool = False) -> 'FortranType':
-        """Create from legacy Declaration fields, returning the best subtype."""
+                  dimension: Optional[list] = None,
+                  deferred: bool = False) -> 'FortranType':
+        """Create from legacy Declaration fields, returning the best subtype.
+
+        ``dimension`` is a list of dimension specs, so its absence is spelled
+        ``None`` — the body reaches the same state for either (``bool(None)``
+        and ``bool([])`` both mean "not an array"; ``list(None)`` is never
+        reached because the ``else []`` branch supplies the empty list).
+        """
         upper = var_type.upper()
         is_arr = bool(dimension)
         dims = list(dimension) if dimension else []
@@ -305,7 +309,7 @@ class Declaration(ASTNode):
     attributes: list = field(default_factory=list)  # INTENT, OPTIONAL, SAVE, ALLOCATABLE, POINTER, TARGET, etc.
     common_name: str = ""    # if in COMMON block
     dimension: list = field(default_factory=list)  # dimension bounds
-    implicit_rules: dict = field(default_factory=dict)  # IMPLICIT rules: {first_letter: Fortran_type}
+    implicit_rules: dict = field(default_factory=dict)  # IMPLICIT rules: {first_letter: (type, kind)}
     fortran_type: Any = None  # Optional[FortranType] — structured type (currently unused by codegen)
 
     def __post_init__(self) -> None:
@@ -362,6 +366,13 @@ class Call(ASTNode):
     args: list = field(default_factory=list)
     alternate_return_labels: list = field(default_factory=list)  # * label indices
     is_intrinsic: bool = False
+    # Fortran keyword arguments: a list of (local_name, arg_index) pairs, where
+    # arg_index indexes ``args``.  ``CALL SHOW(1, C=3, B=2)`` records
+    # [("c", 1), ("b", 2)].  The keyword is resolved against the CALLEE's
+    # dummy names at lowering, where the callee's parameter list is known —
+    # the parser has no way to know them (round-25 audit, F5).  Empty for a
+    # purely positional call, which is the overwhelmingly common case.
+    keyword_args: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.CALL
@@ -503,6 +514,23 @@ class IoStatement(ASTNode):
     nextrec_var: Any = None  # variable for INQUIRE(..., NEXTREC=var)
     formatted_var: Any = None  # variable for INQUIRE(..., FORMATTED=var)
     form_var: Any = None  # variable for INQUIRE(..., FORM=var)
+    # The remaining INQUIRE result specifiers.  These were set dynamically by
+    # the parser (``setattr(io, "pos_var", ...)``) and read back with
+    # ``getattr(node, "pos_var", None)``, so they worked but were invisible
+    # to ``dataclasses.fields()``.  A vocabulary that is only half declared
+    # cannot be checked for completeness, and that is exactly how four
+    # hand-written copies of it drifted apart (round-27 findings 1 and 4;
+    # see src/io_specifiers.py).  Declared here so the node itself is the
+    # complete authority a guard can derive from.
+    pos_var: Any = None  # INQUIRE(..., POS=var) — INTEGER query
+    size_var: Any = None  # INQUIRE(..., SIZE=var) — INTEGER query
+    action_var: Any = None  # INQUIRE(..., ACTION=var) — CHARACTER query
+    position_var: Any = None  # INQUIRE(..., POSITION=var) — CHARACTER query
+    delim_var: Any = None  # INQUIRE(..., DELIM=var) — CHARACTER query
+    pad_var: Any = None  # INQUIRE(..., PAD=var) — CHARACTER query
+    unformatted_var: Any = None  # INQUIRE(..., UNFORMATTED=var) — CHARACTER
+    stream_var: Any = None  # INQUIRE(..., STREAM=var) — CHARACTER query
+    iolength_expr: Any = None  # IOLENGTH(io-list) — INTEGER result expression
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.WRITE  # default, overridden by io_type
@@ -526,7 +554,6 @@ class DataStmt(ASTNode):
     """DATA statement for static initialization."""
     targets: list = field(default_factory=list)  # variable/array names
     values: list = field(default_factory=list)    # initialization values
-    implied_do: Any = None  # (var, start, end, step) or None
     groups: list = field(default_factory=list)  # (n_targets, n_values) per /.../ group
     target_groups: list = field(default_factory=list)  # targets per group (backward compat)
     value_groups: list = field(default_factory=list)   # values per group
@@ -639,7 +666,6 @@ class BinaryOp(ASTNode):
     op: str = ""    # + - * / ** .EQ. .NE. .LT. .LE. .GT. .GE. .AND. .OR. .EQV. .NEQV. //
     left: Any = None
     right: Any = None
-    resolved_type: str = ""  # populated by semantic analysis
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.BINARY_OP
@@ -649,7 +675,6 @@ class BinaryOp(ASTNode):
 class UnaryOp(ASTNode):
     op: str = ""    # - .NOT.
     operand: Any = None
-    resolved_type: str = ""  # populated by semantic analysis
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.UNARY_OP
@@ -669,7 +694,6 @@ class Literal(ASTNode):
 @dataclass
 class Identifier(ASTNode):
     name: str = ""
-    resolved_type: str = ""  # populated by semantic analysis
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.IDENTIFIER
@@ -679,7 +703,6 @@ class Identifier(ASTNode):
 class ArrayRef(ASTNode):
     name: str = ""
     indices: list = field(default_factory=list)  # list of index expressions
-    resolved_type: str = ""  # populated by semantic analysis
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.ARRAY_REF
@@ -711,15 +734,9 @@ class FunctionCall(ASTNode):
     name: str = ""
     args: list = field(default_factory=list)
     is_intrinsic: bool = False
-    resolved_type: str = ""  # populated by semantic analysis
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.FUNCTION_CALL
-
-
-# Re-exported from src.intrinsics.py for backward compatibility
-# (architecture audit N-6: data table separated from AST node definitions)
-from src.intrinsics import FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
 
 
 # ── Derived Type Support ──────────────────────────────────────────

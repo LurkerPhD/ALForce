@@ -722,6 +722,32 @@ struct fortran_array {
         return _resize_impl(dims, static_cast<int>(sizeof...(D)));
     }
 
+    // ── ALLOCATE(v(lo:hi)) — set one dimension's lower bound ────────
+    // ``resize`` sizes the storage and leaves every lower bound at 1;
+    // generated code lowers an explicit non-unity bound to
+    // ``v.set_lbound(dim, lo)`` (see stmt_hir._bound_stmts).  The bound
+    // lives in the descriptor's dim record, and for gfortran it is ALSO
+    // folded into ``offset``: native code addresses element (k1..kn) as
+    // data[offset + k1*stride0 + ...], so ``offset = -SUM(lbound(k)*stride(k))``
+    // (verified against gfortran 13: ALLOCATE(a(-1:2)) sets offset=+1).  A
+    // native callee reading this descriptor must see exactly that, so both
+    // are written.  ifx keeps the lower bound in dim[k].lower_bound alone.
+    //
+    // The caller passes the dimension's bound pair (0-based dim, new lbound);
+    // the old bound is subtracted out of ``offset`` and the new one added, so
+    // repeated or multi-dimensional calls accumulate correctly.
+    void set_lbound(int dim_idx, int val) {
+        if (dim_idx < 0 || dim_idx >= Rank) return;
+#ifdef F2C_ABI_IFORT
+        // ifx carries the bound in the dim record alone — there is no
+        // separate offset field to keep in step.
+        dim[dim_idx].lower_bound = val;
+#else
+        offset += (dim[dim_idx].lbound - val) * dim[dim_idx].stride;
+        dim[dim_idx].lbound = val;
+#endif
+    }
+
     // DEALLOCATE me → me.deallocate(): release storage and reset to the
     // unallocated state so native ``allocated()`` reports false.  Elements
     // that _resize_impl value-constructed are destroyed first (see
@@ -952,11 +978,11 @@ inline typename SV::value_type dot_product(const SV& a, const SV& b) {
 // A descriptor is allocated exactly when its data pointer is non-null — the
 // state native ALLOCATE writes and DEALLOCATE resets (see deallocate()).
 template<typename T, int Rank>
-inline f2c_logical allocated(const fortran_array<T, Rank>& a) {
+inline f2c_l4 allocated(const fortran_array<T, Rank>& a) {
 #ifdef F2C_ABI_IFORT
-    return f2c_logical(a.base_addr != nullptr ? -1 : 0);
+    return f2c_l4(a.base_addr != nullptr ? -1 : 0);
 #else
-    return f2c_logical(a.data != nullptr ? -1 : 0);
+    return f2c_l4(a.data != nullptr ? -1 : 0);
 #endif
 }
 
@@ -967,10 +993,10 @@ inline f2c_logical allocated(const fortran_array<T, Rank>& a) {
 // entries — SIZE(ARR) is the total element count, SIZE(ARR, DIM=k) the extent
 // of the k-th dimension (DIM is 1-based in Fortran, the extent lookup is
 // 0-based, matching the arr overload's dim-1 indexing).
-template<typename T, int Rank>
-inline f2c_integer size(const fortran_array<T, Rank>& a, int dim = 0) {
-    return dim > 0 ? static_cast<f2c_integer>(a._extent(dim - 1))
-                   : static_cast<f2c_integer>(a.size());
+template<typename R = f2c_i4, typename T, int Rank>
+inline R size(const fortran_array<T, Rank>& a, int dim = 0) {
+    return dim > 0 ? static_cast<R>(a._extent(dim - 1))
+                   : static_cast<R>(a.size());
 }
 
 // ── LEN intrinsic for a native-Fortran CHARACTER array descriptor ──
@@ -980,9 +1006,9 @@ inline f2c_integer size(const fortran_array<T, Rank>& a, int dim = 0) {
 // f2c::len(const arr<fstring<N>, ND>&) in fortran_string.h (audit
 // 3.14/3.14a: mirror every operation on BOTH array types;
 // gap_module_alloc_char_array_len).
-template <size_t N, int Rank>
-inline f2c_len len(const fortran_array<fstring<N>, Rank>&) {
-    return static_cast<f2c_len>(N);
+template <typename R = f2c_i4, size_t N, int Rank>
+inline R len(const fortran_array<fstring<N>, Rank>&) {
+    return static_cast<R>(N);
 }
 
 // ── Unary minus over a native-Fortran array descriptor ──
@@ -1018,15 +1044,15 @@ inline arr<T, Rank> abs(const fortran_array<T, Rank>& a) {
 // gfortran BT_* (basic type) codes from libgfortran's gfortran.h:
 // BT_UNKNOWN=0, BT_INTEGER=1, BT_LOGICAL=2, BT_REAL=3, BT_COMPLEX=4,
 // BT_CHARACTER=6.  Default to BT_REAL: the aliased integer widths
-// (f2c_integer/f2c_i4, f2c_logical_t, ...) share one underlying C++ type per
+// (f2c_i4/f2c_i4, f2c_logical_t, ...) share one underlying C++ type per
 // configuration so they cannot all be specialized; a deepf2c-generated
 // callee only addresses the result buffer through data + dim strides and
 // never inspects dtype, and native gfortran callees of the SAME kind
 // (REAL result) read the matching code.  complex structs are still
 // specialized for correctness.
 template <typename T> struct _gfc_bt_code { static const signed char value = 3; };
-template <> struct _gfc_bt_code<f2c_complex> { static const signed char value = 4; };
-template <> struct _gfc_bt_code<f2c_dcomplex> { static const signed char value = 4; };
+template <> struct _gfc_bt_code<f2c_c8> { static const signed char value = 4; };
+template <> struct _gfc_bt_code<f2c_c16> { static const signed char value = 4; };
 
 // ── Array-valued function result slot (compiler-specific ABI) ─────
 // A Fortran array-valued function (explicit-shape RESULT, e.g.

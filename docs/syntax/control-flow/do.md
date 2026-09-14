@@ -44,7 +44,7 @@ DoLoop {
 ## 4. Code Generation
 
 ```cpp
-for (f2c_integer i = 1; i <= n; ++i) {
+for (f2c_i4 i = 1; i <= n; ++i) {
     L100:  // labeled CONTINUE goes here
     // body
 }

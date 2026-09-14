@@ -104,9 +104,15 @@ class TestSpotChecks:
         assert FORTRAN_INTRINSIC_TO_C["READ"] == "f2c::read"
 
     def test_bitwise(self):
-        assert FORTRAN_INTRINSIC_TO_C["IAND"] == "f2c::bit_iand"
-        assert FORTRAN_INTRINSIC_TO_C["IOR"] == "f2c::bit_ior"
-        assert FORTRAN_INTRINSIC_TO_C["IEOR"] == "f2c::bit_ieor"
+        # A bit operation runs at the KIND of its first argument — the
+        # DEFAULT integer, so the caller names the width.  Emitted bare, both
+        # operands were `int` and ISHFT(1, 31) shifted a 32-bit SIGNED value
+        # to -2147483648 where Fortran gives 2147483648.
+        assert runtime_name("IAND") == "f2c::bit_iand<f2c_i4>"
+        assert runtime_name("IAND", int_width=8) == "f2c::bit_iand<f2c_i8>"
+        assert runtime_name("IOR") == "f2c::bit_ior<f2c_i4>"
+        assert runtime_name("IEOR") == "f2c::bit_ieor<f2c_i4>"
+        assert runtime_name("ISHFT") == "f2c::ishft<f2c_i4>"
 
     def test_array_reduction(self):
         assert FORTRAN_INTRINSIC_TO_C["SUM"] == "f2c::sum"
@@ -114,9 +120,18 @@ class TestSpotChecks:
         assert FORTRAN_INTRINSIC_TO_C["MAXVAL"] == "f2c::maxval"
 
     def test_type_conversion(self):
-        assert FORTRAN_INTRINSIC_TO_C["INT"] == "static_cast<f2c_integer>"
+        # A kind-less conversion stores through the file's DEFAULT kind, so
+        # the table carries a {w} placeholder the consumer resolves against
+        # the file's flags (there is no flag-dependent alias to name).
+        assert runtime_name("INT") == "static_cast<f2c_i4>"
+        assert runtime_name("INT", int_width=8) == "static_cast<f2c_i8>"
+        assert runtime_name("FLOAT") == "static_cast<f2c_r4>"
+        assert runtime_name("FLOAT", real_width=8) == "static_cast<f2c_r8>"
         assert FORTRAN_INTRINSIC_TO_C["REAL"] == "f2c::real"
 
     def test_escape_is_uppercase_forward_consistent(self):
-        # 'LEN_TRIM' is both in the mapping and in INTRINSIC_NAMES
-        assert runtime_name("len_trim") == "f2c::len_trim"
+        # 'LEN_TRIM' is both in the mapping and in INTRINSIC_NAMES, and its
+        # result kind is the file's default INTEGER — the consumer resolves
+        # the {w} placeholder it carries.
+        assert runtime_name("len_trim") == "f2c::len_trim<f2c_i4>"
+        assert runtime_name("len_trim", int_width=8) == "f2c::len_trim<f2c_i8>"

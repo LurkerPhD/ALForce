@@ -151,13 +151,26 @@ class TestExternal:
         assert wrapped.render() == "_p_fun"
 
 
-# ── subroutine_dummy / default ──────────────────────────────────
+# ── unknown classes ─────────────────────────────────────────────
 
 class TestMisc:
-    def test_subroutine_dummy_passthrough(self):
-        wrapped, _, tc, second = wrap_call_arg("subroutine_dummy", _cv("sub"))
-        assert wrapped.render() == "sub"
+    """An unrecognised ABI class must raise, not quietly wrap.
 
-    def test_unknown_abi_default_f2c_arg(self):
-        wrapped, _, tc, second = wrap_call_arg("unknown_thing", _cv("x"))
-        assert isinstance(wrapped, CppF2CArg)
+    Two tests used to live here and asserted the opposite: that
+    ``subroutine_dummy`` passes the expression through, and that an invented
+    class name ``"unknown_thing"`` yields a ``CppF2CArg``.  Both pinned the
+    dispatcher's trailing default as the contract, which is what made the
+    defect invisible — an unclassified CHARACTER actual was wrapped WITHOUT
+    its hidden length, so the callee read a slot that was never filled.
+    ``subroutine_dummy`` had no producer anywhere in the tree (audit R27-2).
+    """
+
+    def test_unknown_abi_raises(self):
+        from src.abi.arg_classes import UnknownArgAbiClass
+        with pytest.raises(UnknownArgAbiClass):
+            wrap_call_arg("unknown_thing", _cv("x"))
+
+    def test_the_former_dead_arm_raises_too(self):
+        from src.abi.arg_classes import UnknownArgAbiClass
+        with pytest.raises(UnknownArgAbiClass):
+            wrap_call_arg("subroutine_dummy", _cv("sub"))

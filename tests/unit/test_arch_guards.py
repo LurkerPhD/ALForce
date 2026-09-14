@@ -5,7 +5,9 @@ Each test is a grep/ast-based assertion that fails if a forbidden
 pattern appears in the codebase.
 """
 
-import ast, pathlib, re
+import ast
+import pathlib
+import re
 
 SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
 
@@ -64,13 +66,38 @@ def test_no_bare_except_pass():
 
     This pattern masks bugs and violates the diagnostic contract
     (every pass must surface errors through DiagnosticCollector).
+
+    Detected via the AST, not by substring match: the literals
+    ``"except: pass"`` / ``"except Exception: pass"`` only match when the body
+    sits on the SAME line, so the equally silent
+
+        except Exception:
+            pass
+
+    and a type-qualified variant (``except (ValueError, TypeError): pass``)
+    both slipped through (audit round 19 finding 19-12).
     """
+    import ast
+
+    def _swallows_only_pass(handler: ast.ExceptHandler) -> bool:
+        if len(handler.body) != 1 or not isinstance(handler.body[0], ast.Pass):
+            return False
+        exc = handler.type
+        # A bare ``except:`` — except_type is None.
+        if exc is None:
+            return True
+        # ``except Exception:`` / ``except (ValueError, TypeError):`` etc. —
+        # any single-Name or tuple-of-Names handler whose body is just pass.
+        return isinstance(exc, (ast.Name, ast.Tuple))
+
     violations = []
     for layer in ("passes", "lowering"):
         for pyfile in _get_py_files(layer):
-            text = pyfile.read_text()
-            if "except: pass" in text or "except Exception: pass" in text:
-                violations.append(f"{layer}/{pyfile.name}")
+            tree = ast.parse(pyfile.read_text(), filename=str(pyfile))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ExceptHandler) \
+                        and _swallows_only_pass(node):
+                    violations.append(f"{layer}/{pyfile.name}:{node.lineno}")
     assert not violations, (
         f"Bare 'except: pass' silently swallows errors.  "
         f"Use DiagnosticCollector to report failures.  "
@@ -100,8 +127,8 @@ def test_no_print_in_passes():
                 if stripped.startswith("print("):
                     violations.append(f"{layer}/{pyfile.name}:{lineno}: {stripped}")
     assert not violations, (
-        f"Passes must use DiagnosticCollector.note()/warning()/error() "
-        f"instead of print().  Violations:\n" + "\n".join(violations)
+        "Passes must use DiagnosticCollector.note()/warning()/error() "
+        "instead of print().  Violations:\n" + "\n".join(violations)
     )
 
 
@@ -167,8 +194,8 @@ def test_no_hardcoded_name_branches():
                 if re.search(r"if\s+.*\b(name|path|file|stem)\b\s*==\s*['\"]", line):
                     violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
     assert not violations, (
-        f"No hardcoded name/path/file/stem equality branches in "
-        f"passes/lowering/cpp_ir (铁律 1).  Violations:\n"
+        "No hardcoded name/path/file/stem equality branches in "
+        "passes/lowering/cpp_ir (铁律 1).  Violations:\n"
         + "\n".join(violations)
     )
 
@@ -191,8 +218,8 @@ def test_no_manual_name_mangling():
                 if re.search(r"\bname\s*\+\s*[\"']_", line) or re.search(r"f\"\{name\}_", line):
                     violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
     assert not violations, (
-        f"No manual name mangling (name + \"_\") outside the ABI authority "
-        f"(铁律 3).  Violations:\n" + "\n".join(violations)
+        "No manual name mangling (name + \"_\") outside the ABI authority "
+        "(铁律 3).  Violations:\n" + "\n".join(violations)
     )
 
 
@@ -213,8 +240,8 @@ def test_no_regex_on_render():
                 if re.search(r"\.render\(\).*re\.(match|search|findall|sub)", line):
                     violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
     assert not violations, (
-        f"No regex over .render() output (铁律 6).  "
-        f"Use isinstance / typed node fields.  Violations:\n"
+        "No regex over .render() output (铁律 6).  "
+        "Use isinstance / typed node fields.  Violations:\n"
         + "\n".join(violations)
     )
 
@@ -225,11 +252,12 @@ def test_no_hardcoded_f2c_runtime_strings():
     """Ironclad 2 — no ``"f2c::..."`` string literals in lowering.
 
     Runtime name/type spelling must come from the authorities
-    (src/intrinsics.py function table, src/type_mapping.py type-name
-    helpers), never from hand-written ``f2c::`` strings.  A slice range is
+    (src/intrinsics.py function table, src/type_mapping.py /
+    src/abi/names.py type-name helpers), never from hand-written ``f2c::``
+    strings.  A slice range is
     a runtime ``f2c::range{lo, hi}`` *value* — lowering must build the
     structured CppSliceRange and let the emitter spell it via
-    type_mapping.range_type_name().
+    abi.names.range_type_name().
     """
     violations = []
     for layer in ("passes", "lowering", "cpp_ir"):
@@ -239,9 +267,9 @@ def test_no_hardcoded_f2c_runtime_strings():
                 if '"f2c::' in line and not line.strip().startswith("#"):
                     violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
     assert not violations, (
-        f"No hardcoded \"f2c::\" runtime strings in passes/lowering/cpp_ir "
-        f"(铁律 2) — route through intrinsics.py / type_mapping.py.  "
-        f"Violations:\n" + "\n".join(violations)
+        "No hardcoded \"f2c::\" runtime strings in passes/lowering/cpp_ir "
+        "(铁律 2) — route through intrinsics.py / type_mapping.py / abi/names.py.  "
+        "Violations:\n" + "\n".join(violations)
     )
 
 
@@ -263,8 +291,8 @@ def test_no_intrinsic_table_value_keying():
                 if re.search(r'c_name\s*==\s*"|c_name\.startswith\("', line):
                     violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
     assert not violations, (
-        f"Intrinsic special-cases must key on the Fortran name, not the "
-        f"resolved table value (铁律 6c).  Violations:\n"
+        "Intrinsic special-cases must key on the Fortran name, not the "
+        "resolved table value (铁律 6c).  Violations:\n"
         + "\n".join(violations)
     )
 
@@ -274,22 +302,137 @@ def test_no_intrinsic_table_value_keying():
 def test_no_render_output_comparison():
     """Ironclad 6 — no ``.render()`` output in equality/inclusion tests.
 
-    Extends the regex guard: ``.render() not in ("", "{0}")`` and
-    ``.render() == "..."`` are the same second-source-of-truth judgment as
-    regex-on-render.  Use structured predicates (``is_zero_init`` etc.).
+    AST-based guard covering the full anti-pattern class, including the two
+    shapes that recurred across audit rounds 1-3 and that the original
+    per-line regex could not catch:
+      1. direct: ``X.render() == "1"`` / ``X.render() != "1"`` /
+         ``X.render() in ("", "{0}")``  (``!=`` and ``in`` were regex gaps)
+      2. indirect: ``s = X.render()`` on one line, then ``s != "1"`` /
+         ``s == "..."`` later (the local-variable indirection).
+    The semantic rule: a rendered-text result must never drive a
+    string-literal comparison — that is a second source of truth.  Use
+    structured predicates (``is_one_literal``, ``is_zero_init``, ...) on the
+    live IR node instead.
     """
     violations = []
     for layer in ("passes", "lowering", "cpp_ir"):
         for pyfile in _get_py_files(layer):
-            text = pyfile.read_text()
-            for lineno, line in enumerate(text.splitlines(), 1):
-                if re.search(r"\.render\(\)\s*(not )?in \(|\.render\(\)\s*==", line) \
-                        and not line.strip().startswith("#"):
-                    violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
+            tree = ast.parse(pyfile.read_text())
+            # Sweep each function body (and the module top level) in its own
+            # scope, so a render-result local in one function is not confused
+            # with an unrelated same-named parameter elsewhere (铁律 6:
+            # scope-blind name matching caused false positives on e.g.
+            # emitter's `fmt` param vs `fmt = expr.render()` in another fn).
+            for scope_body in _module_scope_bodies(tree):
+                render_locals = _render_result_locals(scope_body)
+                scope_mod = ast.Module(body=scope_body, type_ignores=[])
+                for node in ast.walk(scope_mod):
+                    _check_render_compare(node, render_locals,
+                                          violations, pyfile, layer)
     assert not violations, (
-        f"No .render() output comparison (铁律 6) — use structured "
-        f"predicates.  Violations:\n" + "\n".join(violations)
+        "No .render() output comparison (铁律 6) — use structured "
+        "predicates.  Violations:\n" + "\n".join(violations)
     )
+
+
+def _is_render_call(node) -> bool:
+    """True for a ``<expr>.render(...)`` call expression."""
+    return (isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "render")
+
+
+def _is_string_const(node) -> bool:
+    """True for a string literal constant."""
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
+def _all_string_consts(nodes) -> bool:
+    """True when every element is a string constant (tuple/list/elts)."""
+    if not nodes:
+        return False
+    for n in nodes:
+        if isinstance(n, (ast.Tuple, ast.List)):
+            if not all(_is_string_const(e) for e in n.elts):
+                return False
+        elif not _is_string_const(n):
+            return False
+    return True
+
+
+def _flag(violations, pyfile, layer, node) -> None:
+    src = ast.get_source_segment(pyfile.read_text(), node) or "<expr>"
+    violations.append(f"{layer}/{pyfile.name}:{node.lineno}: {src}")
+
+
+def _module_scope_bodies(tree) -> list:
+    """Yield independent scopes to sweep for the render-comparison pattern.
+
+    Each module-level FunctionDef is its own scope, plus a synthetic
+    top-level scope holding only the module statements that are NOT inside a
+    function (so a ``fmt = expr.render()`` inside one function never marks an
+    unrelated ``fmt`` parameter elsewhere as a render result).
+    """
+    fn_bodies = [n.body for n in tree.body
+                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    top_stmt = [n for n in tree.body
+                if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    return fn_bodies + ([top_stmt] if top_stmt else [])
+
+
+def _render_result_locals(body) -> set:
+    """Names in *body* whose value derives from a ``.render()`` call.
+
+    Covers the direct form (``s = X.render()``) and the ternary guard the
+    slice/step sites use (``s = X.render() if X else "1"``), where the value
+    branch is a render call.
+    """
+    render_locals = set()
+    for node in ast.walk(ast.Module(body=body, type_ignores=[])):
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) \
+                        and _value_from_render(node.value):
+                    render_locals.add(tgt.id)
+        elif isinstance(node, ast.AnnAssign) \
+                and isinstance(node.target, ast.Name) \
+                and node.value is not None \
+                and _value_from_render(node.value):
+            render_locals.add(node.target.id)
+    return render_locals
+
+
+def _value_from_render(expr) -> bool:
+    """True when *expr*'s value is (or is guarded by) a ``.render()`` call.
+
+    Matches a direct ``X.render()`` and the ``X.render() if C else D`` /
+    ``D if C else X.render()`` ternary shapes (the value branch is a render
+    call).  A render buried in an arithmetic/argument sub-expression is not
+    the value and is not flagged (avoids noise on legitimate composition).
+    """
+    if _is_render_call(expr):
+        return True
+    if isinstance(expr, ast.IfExp):
+        return _value_from_render(expr.body) or _value_from_render(expr.orelse)
+    return False
+
+
+def _check_render_compare(node, render_locals, violations, pyfile, layer):
+    """Flag a Compare node whose subject is a render result vs a string const."""
+    if not isinstance(node, ast.Compare):
+        return
+    left = node.left
+    is_render_subject = (_is_render_call(left)
+                         or (isinstance(left, ast.Name)
+                             and left.id in render_locals))
+    if not is_render_subject:
+        return
+    if any(isinstance(op, (ast.Eq, ast.NotEq)) for op in node.ops) \
+            and _is_string_const(node.comparators[0]):
+        _flag(violations, pyfile, layer, node)
+    elif any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops) \
+            and _all_string_consts(node.comparators):
+        _flag(violations, pyfile, layer, node)
 
 
 # ── Guard 12b: No bare ``f2c_`` runtime type-name strings in lowering ──
@@ -300,10 +443,11 @@ def test_no_bare_f2c_type_name_strings():
 
     Construction / return / fallback of runtime type names must route
     through the ABI constants (F2C_*_CTOR) and type_mapping helpers
-    (int_type_name / real_type_name / complex_ctor_name / f2c_len_type_name).
+    (int_type_name / complex_ctor_name / f2c_len_type_name), and the
+    resolved-default names in src/abi/names.py (default_real_type_name, ...).
     Exceptions — legitimately keyed on the ABI type vocabulary:
-      - membership tuples ``name in ("f2c_real", "f2c_r8", ...)``
-      - reverse maps ``"f2c_integer": "INTEGER"``
+      - membership tuples ``name in ("f2c_r4", "f2c_r8", ...)``
+      - reverse maps ``"f2c_i4": "INTEGER"``
       - prefix predicates ``name.startswith("f2c_i")``
     """
     violations = []
@@ -317,7 +461,7 @@ def test_no_bare_f2c_type_name_strings():
                 if stripped.startswith("#") or stripped.startswith('"""'):
                     continue
                 # type-identity predicate (t.name == "f2c_i8") — vocab check
-                if re.search(r'(\.name\s*==\s*"f2c_)|(==\s*"f2c_i8"|==\s*"f2c_integer")', line):
+                if re.search(r'(\.name\s*==\s*"f2c_)|(==\s*"f2c_i8"|==\s*"f2c_i4")', line):
                     continue
                 # allow vocab membership / reverse-map / prefix predicate
                 if re.search(r'\b(in\s*\(|":\s*")|startswith\("f2c_', line):
@@ -336,8 +480,8 @@ def test_no_bare_f2c_type_name_strings():
                     continue
                 violations.append(f"{layer}/{pyfile.name}:{lineno}: {stripped}")
     assert not violations, (
-        f"No bare \"f2c_\" runtime type-name strings (铁律 2) — use "
-        f"F2C_*_CTOR / type_mapping helpers.  Violations:\n"
+        "No bare \"f2c_\" runtime type-name strings (铁律 2) — use "
+        "F2C_*_CTOR / type_mapping helpers.  Violations:\n"
         + "\n".join(violations)
     )
 
@@ -367,6 +511,52 @@ def test_no_abi_convention_prefix_matching():
                 if '.startswith("_f2c_' in line and line.strip() not in ALLOWED_BODY:
                     violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
     assert not violations, (
-        f"No ABI-convention prefix matching (铁律 6d) — use the naming "
-        f"owner's helper.  Violations:\n" + "\n".join(violations)
+        "No ABI-convention prefix matching (铁律 6d) — use the naming "
+        "owner's helper.  Violations:\n" + "\n".join(violations)
+    )
+
+
+def test_flow_analysis_named_exprs_is_exhaustive():
+    """``_NAMED_EXPRS`` must list every ``HirExpr`` declaring a ``name`` field.
+
+    ``FlowAnalysisPass`` answers "does this ASSIGN target have a single
+    name?" with ``isinstance(stmt.target, _NAMED_EXPRS)``.  That is only
+    equivalent to the dynamic probe it replaced — ``hasattr(target, 'name')``
+    — while the tuple stays exhaustive.  Adding a new ``HirExpr`` subclass
+    with a ``name`` field would be silently skipped by the ``isinstance``
+    form where the ``hasattr`` form would have caught it, quietly dropping
+    flow facts rather than failing.
+
+    Pinning the tuple to the classes that actually declare the field turns
+    that silent drift into a failing test: it is the reason the tuple is
+    safe to keep even though it duplicates information the node definitions
+    already carry.
+    """
+    import dataclasses
+
+    from src.hir import nodes as hir_nodes
+    from src.passes.flow_analysis import _NAMED_EXPRS
+
+    def _all_subclasses(cls):
+        for sub in cls.__subclasses__():
+            yield sub
+            yield from _all_subclasses(sub)
+
+    def _declares_name(cls) -> bool:
+        try:
+            return any(f.name == "name" for f in dataclasses.fields(cls))
+        except TypeError:  # not a dataclass — carries no declared fields
+            return False
+
+    declared = {c.__name__ for c in _all_subclasses(hir_nodes.HirExpr)
+                if _declares_name(c)}
+    listed = {c.__name__ for c in _NAMED_EXPRS}
+
+    assert declared == listed, (
+        "flow_analysis._NAMED_EXPRS drifted from the HirExpr classes that "
+        "actually declare a `name` field, so `isinstance(target, "
+        "_NAMED_EXPRS)` no longer matches `hasattr(target, 'name')`.\n"
+        f"  declares `name` but is NOT listed: {sorted(declared - listed)}\n"
+        f"  listed but does NOT declare `name`: {sorted(listed - declared)}\n"
+        "Update _NAMED_EXPRS to restore the equivalence."
     )

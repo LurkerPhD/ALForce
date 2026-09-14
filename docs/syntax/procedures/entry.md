@@ -48,7 +48,7 @@ SubroutineDef {
 ### Strategy: GOTO Dispatch
 ```cpp
 static void* entry_label_ = &&entry_main;
-void main_func(f2c_real* x, f2c_real* y) {
+void main_func(f2c_r4* x, f2c_r4* y) {
     goto *entry_label_;
 entry_main:
     entry_label_ = &&entry_sub1;

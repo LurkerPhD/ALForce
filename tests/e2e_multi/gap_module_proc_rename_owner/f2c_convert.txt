@@ -1,0 +1,9 @@
+# gap_module_proc_rename_owner — the caller AND both modules are converted, so
+# each module procedure's return type comes from its own declaration rather
+# than the implicit rule; driver.f90 stays native Fortran and holds the entry
+# point.  Converting the modules is what lets the fixture isolate the OWNER
+# question: a native module gives the caller no return type at all, which is a
+# separate (pre-existing) implicit-typing behaviour that would mask it.
+consumer.f90
+a_m.f90
+b_m.f90

@@ -58,7 +58,7 @@ def test_report_verbose_progress_lines(capsys):
     assert re.search(r'DIFF\s+b', out) is not None and 'i8_ifort' in out
     # PASS/SKIP only refreshed the bar — the single permanent line is
     # the DIFF (status word + stem anchors, no alignment-dependent layout).
-    permanent = [l for l in out.splitlines() if 'DIFF' in l]
+    permanent = [line for line in out.splitlines() if 'DIFF' in line]
     assert len(permanent) == 1
     assert 'b' in permanent[0] and 'i8_ifort' in permanent[0]
 

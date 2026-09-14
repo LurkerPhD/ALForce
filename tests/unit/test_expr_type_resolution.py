@@ -16,40 +16,40 @@ from src.cpp_ir.cpp_types import (
 
 class TestPromote:
     def test_same_kind_keeps_type(self):
-        i4 = CppFundamentalType("f2c_integer", 4)
+        i4 = CppFundamentalType("f2c_i4", 4)
         assert _promote(i4, i4) == i4
 
     def test_integer_real_promotes_to_real(self):
-        i4 = CppFundamentalType("f2c_integer", 4)
-        r4 = CppFundamentalType("f2c_real", 4)
+        i4 = CppFundamentalType("f2c_i4", 4)
+        r4 = CppFundamentalType("f2c_r4", 4)
         assert _promote(i4, r4) == r4
 
     def test_real_double_promotes_to_wider(self):
-        r4 = CppFundamentalType("f2c_real", 4)
-        d8 = CppFundamentalType("f2c_double", 8)
+        r4 = CppFundamentalType("f2c_r4", 4)
+        d8 = CppFundamentalType("f2c_r8", 8)
         assert _promote(r4, d8) == d8
 
     def test_complex_real_keeps_real_kind(self):
         # gfortran empirical: KIND(C4+R8)=8, KIND(C8+R4)=8 — the complex
         # result inherits the REAL operand's kind (F2018 10.1.5 boundary).
-        c = CppFundamentalType("f2c_complex", 8)
-        r4 = CppFundamentalType("f2c_real", 4)
+        c = CppFundamentalType("f2c_c8", 8)
+        r4 = CppFundamentalType("f2c_r4", 4)
         r8 = CppFundamentalType("f2c_r8", 8)
-        c8 = CppFundamentalType("f2c_dcomplex", 16)
+        c8 = CppFundamentalType("f2c_c16", 16)
         assert _promote(r4, c) == r4      # complex4 + real4 → real4
         assert _promote(c, r8) == r8      # complex4 + real8 → real8
         assert _promote(r4, c8) == r4     # complex8 + real4 → real4
         assert _promote(c8, r8) == r8     # complex8 + real8 → real8
 
     def test_complex_complex_wider_kind(self):
-        c4 = CppFundamentalType("f2c_complex", 8)
-        c8 = CppFundamentalType("f2c_dcomplex", 16)
+        c4 = CppFundamentalType("f2c_c8", 8)
+        c8 = CppFundamentalType("f2c_c16", 16)
         assert _promote(c4, c8) == c8
 
     def test_unknown_kind_no_guess(self):
-        assert _promote(None, CppFundamentalType("f2c_real", 4)) is None
+        assert _promote(None, CppFundamentalType("f2c_r4", 4)) is None
         s = CppStringType(length=3)
-        assert _promote(s, CppFundamentalType("f2c_real", 4)) is None
+        assert _promote(s, CppFundamentalType("f2c_r4", 4)) is None
 
 
 class TestEndToEndFill:
@@ -139,3 +139,145 @@ class TestEndToEndFill:
     def test_external_function_call_implicit_type(self):
         res, _ = self._run("tests/e2e_single/call_grids3_para.f", False)
         assert res.ok, [d.message for d in res.diagnostics.errors()]
+
+    def test_implicit_real8_kind_resolves_to_r8(self):
+        """IMPLICIT REAL*8 (A-H,O-Z) must type X as f2c_r8, not f2c_r4.
+
+        Audit round 9 F2: the parser discarded IMPLICIT *KIND, silently
+        demoting implicitly-typed variables to the default real width.  The
+        e2e stdout diff cannot catch it (f2c_diff's 5% float tolerance masks
+        the single-vs-double rounding), so assert the resolved C++ type
+        directly.
+        """
+        import sys
+        sys.path.insert(0, ".")
+        from src.passes.infrastructure import PassContext, PassPipeline
+        from src.passes.pipeline_def import _PIPELINE_PASSES
+        from src.compile_commands import FileCompileFlags
+        from src.lexer.lexer import tokenize
+        from src.parser.parser import FortranParser
+        from src.steps.step3_parse import ast_to_dict
+
+        text = (
+            "      SUBROUTINE S\n"
+            "      IMPLICIT REAL*8 (A-H, O-Z)\n"
+            "      X = 1.0D0\n"
+            "      END\n"
+        )
+        ast = FortranParser(tokenize(text, source_file="imp.f",
+                                     free_format=False), "imp.f").parse()
+        units = [ast_to_dict(u) for u in ast]
+        pr = {"files": [{"status": "ok", "units": units,
+                         "source_path": "imp.f", "id": "f001",
+                         "flags": {}}]}
+        ctx = PassContext.from_config(
+            {"int_width": 4, "real_width": 4, "name_suffix": "_",
+             "fortran_compiler": "gfortran", "saveall": False})
+        ctx.file_flags = {"f001": FileCompileFlags()}
+        res = PassPipeline(_PIPELINE_PASSES).run(ctx, pr)
+        assert res.ok, [d.message for d in res.diagnostics.errors()]
+        # X is implicitly typed by the REAL*8 rule → resolved cpp_type r8.
+        from src.symbol_table import ScopedSymbolTable
+        sym = ctx.global_symbols.lookup("x")
+        assert sym is not None, "x must be minted as an implicit variable"
+        cpp = getattr(sym, "cpp_type", None)
+        assert cpp is not None and getattr(cpp, "name", "") == "f2c_r8", (
+            f"IMPLICIT REAL*8 must type x as f2c_r8, got {cpp!r} "
+            "(silent double->float demotion, audit round 9 F2)")
+
+    def test_implicit_real8_kind_resolves_function_return_to_r8(self):
+        """A FUNCTION under IMPLICIT REAL*8 must get an f2c_r8 return type.
+
+        Audit round 10 F2-A: round-9 F2 threaded *KIND into per-unit rules for
+        IMPLICIT VARIABLES, but ``_resolve_function_return_types`` still read
+        only the F77 default table — a callee FUNCTION whose body declares
+        ``IMPLICIT REAL*8`` kept a demoted f2c_r4 return while the caller's
+        variable became f2c_r8 (caller/callee inconsistency, real double
+        result truncated to float).  The e2e stdout diff cannot catch it
+        (f2c_diff's 5% float tolerance masks single-vs-double rounding), so
+        assert the FUNCTION unit's resolved return type directly.
+        """
+        import sys
+        sys.path.insert(0, ".")
+        from src.passes.infrastructure import PassContext, PassPipeline
+        from src.passes.pipeline_def import _PIPELINE_PASSES
+        from src.compile_commands import FileCompileFlags
+        from src.lexer.lexer import tokenize
+        from src.parser.parser import FortranParser
+        from src.steps.step3_parse import ast_to_dict
+
+        text = (
+            "      FUNCTION G()\n"
+            "      IMPLICIT REAL*8 (A-H, O-Z)\n"
+            "      G = 1.0D0/3.0D0\n"
+            "      END\n"
+        )
+        ast = FortranParser(tokenize(text, source_file="imp.f",
+                                     free_format=False), "imp.f").parse()
+        units = [ast_to_dict(u) for u in ast]
+        pr = {"files": [{"status": "ok", "units": units,
+                         "source_path": "imp.f", "id": "f001",
+                         "flags": {}}]}
+        ctx = PassContext.from_config(
+            {"int_width": 4, "real_width": 4, "name_suffix": "_",
+             "fortran_compiler": "gfortran", "saveall": False})
+        ctx.file_flags = {"f001": FileCompileFlags()}
+        res = PassPipeline(_PIPELINE_PASSES).run(ctx, pr)
+        assert res.ok, [d.message for d in res.diagnostics.errors()]
+        # The FUNCTION's return type is set by its own IMPLICIT REAL*8 rule.
+        fns = [hu for hu in ctx.hir_units
+               if getattr(hu.kind, "name", "") == "FUNCTION"
+               and hu.name and hu.name.lower() == "g"]
+        assert len(fns) == 1, f"expected one FUNCTION g, found {len(fns)}"
+        ret = getattr(fns[0], "return_type", None)
+        assert ret is not None and getattr(ret, "name", "") == "f2c_r8", (
+            f"IMPLICIT REAL*8 must give FUNCTION g an f2c_r8 return, got "
+            f"{ret!r} (caller/callee kind mismatch, audit round 10 F2-A)")
+
+    def test_function_result_clause_types_by_result_var_not_name(self):
+        """A FUNCTION with RESULT(r) is typed by the RESULT variable's implicit
+        type, not the function name's first letter (audit round 12 F2).
+
+        ``FUNCTION IG() RESULT(RES); RES = 2.5`` — 'i' defaults INTEGER but the
+        RESULT name RES is implicitly REAL, and per F2008 12.6.2.2 the function
+        type follows the RESULT variable.  gfortran (with the RESULT visible via
+        an explicit interface) calls IG() as REAL and prints 2.5; deepf2c typed
+        the callee return by the name letter 'i' → f2c_i4, truncating to
+        2.0.  Assert the FUNCTION unit's return type resolves to the RESULT
+        variable's implicit type.
+        """
+        import sys
+        sys.path.insert(0, ".")
+        from src.passes.infrastructure import PassContext, PassPipeline
+        from src.passes.pipeline_def import _PIPELINE_PASSES
+        from src.compile_commands import FileCompileFlags
+        from src.lexer.lexer import tokenize
+        from src.parser.parser import FortranParser
+        from src.steps.step3_parse import ast_to_dict
+
+        text = (
+            "      FUNCTION IG() RESULT(RES)\n"
+            "      RES = 2.5\n"
+            "      END\n"
+        )
+        ast = FortranParser(tokenize(text, source_file="imp.f",
+                                     free_format=False), "imp.f").parse()
+        units = [ast_to_dict(u) for u in ast]
+        pr = {"files": [{"status": "ok", "units": units,
+                         "source_path": "imp.f", "id": "f001",
+                         "flags": {}}]}
+        ctx = PassContext.from_config(
+            {"int_width": 4, "real_width": 4, "name_suffix": "_",
+             "fortran_compiler": "gfortran", "saveall": False})
+        ctx.file_flags = {"f001": FileCompileFlags()}
+        res = PassPipeline(_PIPELINE_PASSES).run(ctx, pr)
+        assert res.ok, [d.message for d in res.diagnostics.errors()]
+        fns = [hu for hu in ctx.hir_units
+               if getattr(hu.kind, "name", "") == "FUNCTION"
+               and hu.name and hu.name.lower() == "ig"]
+        assert len(fns) == 1, f"expected one FUNCTION ig, found {len(fns)}"
+        assert fns[0].result_name == "res", fns[0].result_name
+        ret = getattr(fns[0], "return_type", None)
+        assert ret is not None and getattr(ret, "name", "") == "f2c_r4", (
+            f"RESULT(r) must give FUNCTION ig a REAL (f2c_r4) return from the "
+            f"RESULT variable, got {ret!r} (name-letter typing, audit round 12 F2)")

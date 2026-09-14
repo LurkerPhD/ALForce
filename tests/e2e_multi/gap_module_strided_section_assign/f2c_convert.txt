@@ -1,0 +1,5 @@
+# mod.f90 is in the convert list ONLY for type resolution (the mixed build
+# compiles it natively, mirroring MITC_STUF staying a native stem while
+# MITC_INITIALIZE.f90 is converted); only sub.f90's generated C++ is linked.
+mod.f90
+sub.f90

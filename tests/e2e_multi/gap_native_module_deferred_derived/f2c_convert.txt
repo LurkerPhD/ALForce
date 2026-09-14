@@ -1,0 +1,3 @@
+# Only sub_check.f90 converts; mod_t/mod_b stay native Fortran so MOD_B is
+# scanned by the external-module path (Path B).
+sub_check.f90

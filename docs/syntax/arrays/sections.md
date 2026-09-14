@@ -20,7 +20,7 @@ B(:, 3)         ! entire column 3
 Array sections generate strided copy or reference:
 ```cpp
 // A(1:N:2) — slice with stride
-f2c::slice<f2c_real, 1> a_slice(a, 1, n, 2);
+f2c::slice<f2c_r4, 1> a_slice(a, 1, n, 2);
 ```
 
 ## 4. Edge Cases

@@ -6,12 +6,13 @@ PYTHONPATH is set by the entry point (``run_pipeline.py``) so that
 ``src.*`` imports resolve without per-file ``sys.path.insert`` hacks.
 Subprocesses inherit ``PYTHONPATH`` from the parent environment.
 """
-import sys, os
+import sys
+import os
 
 import argparse
 import subprocess
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from src.pipeline_utils import (
     check_step_done, get_completed_steps, get_next_step,
     load_config, scan_project, load_manifest,
@@ -44,8 +45,10 @@ _STEP_SCRIPTS = {
 }
 
 
-# In-memory step runners (avoid subprocess serialization)
-_IN_PROCESS_STEPS = {
+# In-memory step runners (avoid subprocess serialization).  A step that runs
+# in-process always names BOTH its module and its entry function; the
+# annotation states that, so the lookup below cannot yield a half-filled pair.
+_IN_PROCESS_STEPS: Dict[str, Tuple[str, str]] = {
     "parse":     ("src.steps.step3_parse", "run_parse"),
     "transpile": ("src.steps.step6_transpile", "run_transpile"),
 }
@@ -60,23 +63,28 @@ _IN_PROCESS_RESULTS: dict = {}
 
 def _import_step_function(step_name: str) -> Optional[Callable]:
     """Import and return the run_* function for an in-process step."""
-    module_path, func_name = _IN_PROCESS_STEPS.get(step_name, (None, None))
-    if module_path is None:
+    entry = _IN_PROCESS_STEPS.get(step_name)
+    if entry is None:
         return None
+    module_path, func_name = entry
     import importlib
     module = importlib.import_module(module_path)
     return getattr(module, func_name)
 
 
-def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
-             config_path: str = None, output_dir: str = ".f2c_output", force: bool = False,
+def run_step(step_name: str, script: str, work_dir: str,
+             paths: Optional[List[str]] = None,
+             config_path: Optional[str] = None, output_dir: str = ".f2c_output",
+             force: bool = False,
              int8: bool = False, real8: bool = False,
              fno_automatic: bool = False,
-             fc: str = "gfortran", include_dirs: list = None,
-             compile_commands: str = None,
+             finit_local_zero: bool = False,
+             fc: str = "gfortran", include_dirs: Optional[List[str]] = None,
+             compile_commands: Optional[str] = None,
              quiet: bool = False, inplace: bool = False,
-             stop_after: str = None, pass_filter: str = None,
-             bisect_limit: int = None,
+             stop_after: Optional[str] = None,
+             pass_filter: Optional[str] = None,
+             bisect_limit: Optional[int] = None,
              debug_pipeline: bool = False,
              source_map: bool = False,
              dump_ir: bool = False) -> Optional[dict]:
@@ -85,12 +93,13 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
     if step_fn is not None:
         if not quiet:
             print(f"[RUN ] {step_name} (in-process)")
-        kwargs = {"work_dir": work_dir}
+        kwargs: Dict[str, Any] = {"work_dir": work_dir}
         if step_name == "transpile":
             kwargs["output_dir"] = output_dir
             kwargs["int8"] = int8
             kwargs["real8"] = real8
             kwargs["fno_automatic"] = fno_automatic
+            kwargs["finit_local_zero"] = finit_local_zero
             kwargs["fc"] = fc
             kwargs["inplace"] = inplace
             kwargs["stop_after"] = stop_after
@@ -110,7 +119,8 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
 
     cmd = _build_step_cmd(step_name, script, work_dir, paths, config_path,
                           output_dir, include_dirs, fc, int8, real8,
-                          fno_automatic, inplace, force, compile_commands,
+                          fno_automatic, finit_local_zero, inplace, force,
+                          compile_commands,
                           source_map)
 
     if not quiet:
@@ -128,13 +138,23 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
         raise StepError(f"{step_name} failed with code {result.returncode}", step=step_name, code=result.returncode)
     if not quiet:
         print(f"[DONE] {step_name}")
+    return None  # subprocess path: no in-memory result to hand back
 
 
-def _build_step_cmd(step_name, script, work_dir, paths, config_path,
-                    output_dir, include_dirs, fc, int8, real8,
-                    fno_automatic, inplace, force,
-                    compile_commands=None, source_map=False) -> list:
-    """Build the subprocess command for an external pipeline step."""
+def _build_step_cmd(step_name: str, script: str, work_dir: str,
+                    paths: Optional[List[str]], config_path: Optional[str],
+                    output_dir: str, include_dirs: Optional[List[str]], fc: str,
+                    int8: bool, real8: bool, fno_automatic: bool,
+                    finit_local_zero: bool,
+                    inplace: bool, force: bool,
+                    compile_commands: Optional[str] = None,
+                    source_map: bool = False) -> List[str]:
+    """Build the subprocess command for an external pipeline step.
+
+    *paths* and *include_dirs* are optional-only in callers that do not need
+    them (``--paths`` for discover, ``--include-dir`` for preproc); the body
+    treats both as "no flags to add" when they are empty.
+    """
     script_path = _STEP_SCRIPTS.get(step_name, script)
     cmd = [sys.executable, script_path, "--work-dir", work_dir]
     if paths and step_name == "discover":
@@ -156,6 +176,8 @@ def _build_step_cmd(step_name, script, work_dir, paths, config_path,
             cmd.append("--real8")
         if fno_automatic:
             cmd.append("--fno-automatic")
+        if finit_local_zero:
+            cmd.append("--finit-local-zero")
         if inplace:
             cmd.append("--inplace")
         if source_map:
@@ -195,7 +217,7 @@ def cmd_clean(work_dir: str, quiet: bool = False) -> None:
     if out.exists():
         shutil.rmtree(out)
         if not quiet:
-            print(f"Cleaned .f2c_output/")
+            print("Cleaned .f2c_output/")
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -241,6 +263,8 @@ Examples:
     parser.add_argument("--fc", default="gfortran", help="Fortran compiler name (gfortran, ifort, etc.)")
     parser.add_argument("--fno-automatic", action="store_true",
                         help="All local variables are implicitly SAVE'd (gfortran -fno-automatic / ifort -save)")
+    parser.add_argument("--finit-local-zero", action="store_true",
+                        help="Initialize local INTEGER/REAL/COMPLEX to zero (gfortran -finit-local-zero); default off, matching gfortran")
     parser.add_argument("--inplace", action="store_true",
                         help="Generate .cpp/.h next to original .f source files")
     parser.add_argument("--include-dir", action="append", default=[],
@@ -266,7 +290,8 @@ Examples:
     return parser
 
 
-def _load_json_config_paths(args, paths):
+def _load_json_config_paths(args: argparse.Namespace,
+                            paths: List[str]) -> Tuple[List[str], Dict[str, Any]]:
     """Resolve paths and config from a JSON config/manifest path argument.
 
     Returns ``(paths, config)``.
@@ -283,7 +308,8 @@ def _load_json_config_paths(args, paths):
         paths = [config_path]
     return paths, config
 
-def _resolve_input_paths(args):
+def _resolve_input_paths(args: argparse.Namespace
+                         ) -> Tuple[List[str], Dict[str, Any]]:
     """Resolve input paths and config from CLI args (project/manifest/single/config).
 
     Returns ``(paths, config)``.
@@ -335,7 +361,8 @@ def _resolve_input_paths(args):
         paths, config = _load_json_config_paths(args, paths)
     return paths, config
 
-def _run_pipeline_steps(args, paths, start_idx, end_idx) -> None:
+def _run_pipeline_steps(args: argparse.Namespace, paths: List[str],
+                        start_idx: int, end_idx: int) -> None:
     """Run the pipeline steps from *start_idx* through *end_idx*."""
     # Run steps
     for i in range(start_idx, end_idx + 1):
@@ -355,6 +382,7 @@ def _run_pipeline_steps(args, paths, start_idx, end_idx) -> None:
                 int8=args.int8,
                 real8=args.real8,
                 fno_automatic=args.fno_automatic,
+                finit_local_zero=args.finit_local_zero,
                 fc=args.fc,
                 include_dirs=args.include_dir,
                 compile_commands=args.compile_commands,

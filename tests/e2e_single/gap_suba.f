@@ -6,12 +6,12 @@ C
 C Root cause: In COMMON /BLK3/, ARG2 is COMPLEX; in COMMON /BLK1/, DEL
 C is REAL. The assignment ARG2 = DEL is valid Fortran (implicit conversion),
 C but generated C++ produces:
-C   common_ref<f2c_complex> arg2;
+C   common_ref<f2c_c8> arg2;
 C   common_ref<float> del;
-C   arg2 = del;  // ERROR: no operator=(common_ref<float>) for common_ref<f2c_complex>
+C   arg2 = del;  // ERROR: no operator=(common_ref<float>) for common_ref<f2c_c8>
 C
 C common_ref<T> lacks a cross-type operator=. The fix must dereference
-C the RHS value before assignment (e.g., arg2 = static_cast<f2c_complex>(float(del))).
+C the RHS value before assignment (e.g., arg2 = static_cast<f2c_c8>(float(del))).
 C
       PROGRAM GAP_WH_SUBA
       COMPLEX C

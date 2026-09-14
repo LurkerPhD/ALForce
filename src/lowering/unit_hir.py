@@ -10,26 +10,31 @@ arguments.
 """
 
 from __future__ import annotations
-from src.cpp_ir.nodes import CppParam, CppReturn
+from typing import Any, Dict, List, Optional, Protocol, Tuple
+
+from src.cpp_ir.nodes import CppParam, CppReturn, CppStatement
 from src.cpp_ir.cpp_types import (
-    CppFundamentalType, CppArrayType, CppStringType, is_void_cpp_type,
+    CppFundamentalType, CppStringType, CppType, is_void_cpp_type,
 )
 from src.abi.mangle import safe_ident
+from src.hir.nodes import HirUnit
 from src.abi.calling import (
     needs_hidden_char_len, is_hidden_len_param, hidden_len_param_name,
 )
-from src.lowering.expr_hir import mangle_external_module_extents
+from src.lowering.expr_hir import LowerContext, mangle_external_module_extents
 from src.abi.names import F2C_INTEGER_CTOR
 from src.type_mapping import f2c_len_type_name
 
 
-def is_assumed_char_return(hu, is_func) -> bool:
+def is_assumed_char_return(hu: HirUnit, is_func: bool) -> bool:
     """True when the function returns an assumed-length CHARACTER."""
     return (is_func and isinstance(hu.return_type, CppStringType)
             and hu.return_type.length == -1)
 
 
-def build_unit_params(hu, ctx, has_alt_return, own_module_vars=None) -> list:
+def build_unit_params(hu: HirUnit, ctx: LowerContext, has_alt_return: bool,
+                      own_module_vars: Optional[Dict[str, Any]] = None
+                      ) -> List[CppParam]:
     """Build the C++ parameter list.
 
     ``hp.cpp_type`` + ``is_assumed_char`` are pre-resolved by prior passes.
@@ -108,11 +113,30 @@ def build_unit_params(hu, ctx, has_alt_return, own_module_vars=None) -> list:
     return params
 
 
-def finalize_params(params: list, name: str, ctx) -> list:
+class CallArgCounts(Protocol):
+    """The only thing ``finalize_params`` needs from a context.
+
+    That function is shared by two layers whose context classes are otherwise
+    unrelated — the lowering layer's ``LowerContext`` and the pass layer's
+    ``PassContext`` — and it reads exactly these three maps.  Declaring the
+    requirement structurally makes the real contract machine-checked instead
+    of implied by a docstring, and it fails loudly if a future edit starts
+    reading a fourth field that only one of the two contexts carries.
+    """
+    call_arg_counts: Dict[str, int]
+    call_arg_visible_counts: Dict[str, int]
+    call_arg_hidden_counts: Dict[str, int]
+
+
+def finalize_params(params: List[CppParam], name: str,
+                    ctx: CallArgCounts) -> List[CppParam]:
     """Apply char_len defaults and pad params to match max call args.
 
     Shared by ``_build_unit_signature`` and ``src.lowering.entry_hir.lower_entry``
-    (architecture audit N-2).
+    (architecture audit N-2).  ``ctx`` is typed by the ``CallArgCounts``
+    Protocol rather than ``LowerContext``: this call site's caller holds a
+    ``PassContext``, which carries the same three maps, and narrowing to
+    ``LowerContext`` was a claim about the caller that was never true.
     """
     # Pad to match max call args
     call_counts = ctx.call_arg_counts or {}
@@ -179,8 +203,9 @@ def finalize_params(params: list, name: str, ctx) -> list:
     return params
 
 
-def hidden_ret_params(ctx, params, name, is_array_ret,
-                      is_assumed_char_ret) -> list:
+def hidden_ret_params(ctx: LowerContext, params: List[CppParam], name: str,
+                      is_array_ret: bool,
+                      is_assumed_char_ret: bool) -> List[CppParam]:
     """Append hidden result params, reorder _f2c_len_ to the end, pad."""
     # ── CHARACTER*(*) return: add hidden result buffer + length params ──
     if is_assumed_char_ret:
@@ -190,9 +215,12 @@ def hidden_ret_params(ctx, params, name, is_array_ret,
             name=f"_ret_{name}_",
             type=CppFundamentalType("void", 0),
             is_void_ptr=True, is_assumed_char=True))
-        # Hidden length param: expand_void_params expects `_f2c_len__ret_{name}_`
+        # Hidden length param: expand_void_params expects
+        # `_f2c_len__ret_{name}_`.  Derive from the single-authority
+        # hidden_len_param_name (abi/calling.py forbids re-concatenating the
+        # _f2c_len_ prefix elsewhere — audit round 7 tidy).
         params.append(CppParam(
-            name=f"_f2c_len__ret_{name}_",
+            name=hidden_len_param_name(f"_ret_{name}_"),
             type=CppFundamentalType(f2c_len_type_name(), 4),
             is_void_ptr=False, is_assumed_char=False))
     # ── Array-valued function result: add hidden result slot param ──
@@ -212,7 +240,8 @@ def hidden_ret_params(ctx, params, name, is_array_ret,
     # ``f_(T**, ...)`` on ifort).  build_unit_params already places the
     # visible hidden lengths after all visible args; here only the result
     # params are moved to the front, in that relative order.
-    ret_param_names = {f"_ret_{name}_", f"_f2c_len__ret_{name}_",
+    ret_param_names = {f"_ret_{name}_",
+                       hidden_len_param_name(f"_ret_{name}_"),
                        "_f2c_array_result_"}
     params = ([p for p in params if p.name in ret_param_names]
               + [p for p in params if p.name not in ret_param_names])
@@ -220,8 +249,9 @@ def hidden_ret_params(ctx, params, name, is_array_ret,
     return params
 
 
-def unit_signature(hu, ctx, name, is_func, is_prog, has_alt_return,
-                   is_array_ret, is_assumed_char_ret):
+def unit_signature(hu: HirUnit, ctx: LowerContext, name: str, is_func: bool,
+                   is_prog: bool, has_alt_return: bool, is_array_ret: bool,
+                   is_assumed_char_ret: bool) -> Tuple[CppType, str]:
     """Resolve the function's C++ return type and C symbol name."""
     ret_type = hu.return_type if is_func and hu.return_type \
         and not is_void_cpp_type(hu.return_type) \
@@ -254,8 +284,9 @@ def unit_signature(hu, ctx, name, is_func, is_prog, has_alt_return,
     return ret_type, func_name
 
 
-def unit_trailing_return(body, name, is_func, is_array_ret,
-                         is_assumed_char_ret, has_alt_return) -> list:
+def unit_trailing_return(body: List[CppStatement], name: str, is_func: bool,
+                         is_array_ret: bool, is_assumed_char_ret: bool,
+                         has_alt_return: bool) -> List[CppStatement]:
     """Append the trailing RETURN unless the body already ends with one."""
     # Auto-generated by the emitter would use func.name which collides with
     # the return variable name when function name == return variable name.

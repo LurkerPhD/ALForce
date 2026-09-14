@@ -15,6 +15,8 @@ from typing import Dict, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector, SourceLocation
+from src.cpp_ir.cpp_types import is_integer_cpp_type
+from src.hir.nodes import HirSymbol
 
 
 class CrayPointerResolverPass(Pass):
@@ -96,16 +98,7 @@ class CrayPointerResolverPass(Pass):
 
     # ── Semantic checks (audit finding #9) ─────────────────────────
 
-    @staticmethod
-    def _is_integer_cpp_type(cpp_type) -> bool:
-        if cpp_type is None:
-            return True  # unknown — don't flag
-        name = getattr(cpp_type, 'name', "")
-        if name in ("f2c_integer", "f2c_i8", "f2c_i4", "f2c_i2", "int", "long"):
-            return True
-        return False
-
-    def _check_pointer(self, ptr_sym, ptr_name: str, uname: str) -> None:
+    def _check_pointer(self, ptr_sym: HirSymbol, ptr_name: str, uname: str) -> None:
         """A Cray pointer must be a scalar integer variable."""
         if getattr(ptr_sym, 'is_array', False):
             self._dc.warning(
@@ -115,7 +108,7 @@ class CrayPointerResolverPass(Pass):
                 SourceLocation(file=uname or ""),
             )
         if ptr_sym.cpp_type is not None and \
-                not self._is_integer_cpp_type(ptr_sym.cpp_type):
+                not is_integer_cpp_type(ptr_sym.cpp_type):
             self._dc.warning(
                 "W031",
                 f"Cray pointer '{ptr_name}' must be an integer variable "
@@ -123,10 +116,10 @@ class CrayPointerResolverPass(Pass):
                 SourceLocation(file=uname or ""),
             )
 
-    def _check_pointee(self, sym, pointee_name: str, uname: str) -> None:
+    def _check_pointee(self, sym: HirSymbol, pointee_name: str, uname: str) -> None:
         """A Cray pointee must not be DATA-initialized nor ALLOCATABLE/TARGET."""
         if getattr(sym, 'init_value', None) is not None or \
-                getattr(sym, 'init_value_str', ""):
+                sym.init_value_str:
             self._dc.warning(
                 "W032",
                 f"Cray pointee '{pointee_name}' must not be initialized "

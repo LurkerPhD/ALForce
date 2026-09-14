@@ -24,10 +24,9 @@ class TestHirUnit:
 
     def test_fields(self):
         u = HirUnit(kind=HirUnitKind.SUBROUTINE, name="mysub",
-                    source_file="f.f", is_recursive=True)
+                    source_file="f.f")
         assert u.name == "mysub"
         assert u.source_file == "f.f"
-        assert u.is_recursive
 
 
 class TestHirSymbol:
@@ -38,15 +37,15 @@ class TestHirSymbol:
 
     def test_f90_attribute_fields(self):
         # F90 attributes must survive AST → HIR (audit finding #7): the
-        # ALLOCATABLE / INTENT / PUBLIC / PRIVATE / PURE attributes are
+        # ALLOCATABLE / INTENT / PUBLIC / PRIVATE attributes are
         # carried on HirSymbol so downstream passes can consume them.
+        # (PURE lives on HirUnit, not HirSymbol.)
         s = HirSymbol(name="b", is_allocatable=True, intent="OUT",
-                      is_private=True, is_pure=False)
+                      is_private=True)
         assert s.is_allocatable is True
         assert s.intent == "OUT"
         assert s.is_private is True
         assert s.is_public is False
-        assert s.is_pure is False
 
 
 class TestHirUnitPure:

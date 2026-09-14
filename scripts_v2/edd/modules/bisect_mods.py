@@ -560,8 +560,8 @@ def bisect_batch_classify(ctx) -> str:
     timeout_only = (
         ctx.build_ok and bc.crash == 0 and bc.diff == 0
         and bc.timeout > 0 and ctx.fail_details
-        and all(l.startswith(('TIMEOUT', 'SLOW'))
-                for l in ctx.fail_details.split('; '))
+        and all(line.startswith(('TIMEOUT', 'SLOW'))
+                for line in ctx.fail_details.split('; '))
     )
     retry_key = (tuple(sorted(batch)), ctx.batch_level)
     if timeout_only and retry_key not in ctx.timeout_retried:
@@ -839,17 +839,15 @@ def bisect_baseline(ctx) -> str:
     for k in ctx.clean:
         if k in ctx.stem_status:
             ctx.stem_status[k] = st.STATE_PASS
-    # Time build and benchmark separately: the benchmark wall time is a
-    # useful perf signal on its own (mixed-build regression tracking), and
-    # the full output is archived to bisect_logs like every batch so a
-    # slow/odd baseline is diagnosable after the fact.
-    _t0 = time.monotonic()
+    # The benchmark wall time is a useful perf signal on its own
+    # (mixed-build regression tracking), and the full output is archived to
+    # bisect_logs like every batch so a slow/odd baseline is diagnosable
+    # after the fact.
     try:
         ok, output, fail_details, bench_elapsed = build.build_and_bench(
             ctx, keep_going=False)
     finally:
         ctx.stem_status = saved_status
-    total_elapsed = time.monotonic() - _t0
     ctx.bisect_log_seq += 1
     ctx.cur_seq = ctx.bisect_log_seq
     log_path = ctx.bisect_log_dir / f'{ctx.bisect_log_seq:03d}.log'

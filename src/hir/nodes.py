@@ -17,7 +17,7 @@ HIR nodes use type-safe ``@dataclass`` with no dict fallback.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 from enum import Enum, auto
 
 from src.cpp_ir.cpp_types import CppType
@@ -51,7 +51,6 @@ class HirUnit:
     return_type: Optional[CppType] = None  # FUNCTION only
     result_name: str = ""  # RESULT variable name (empty if none)
     is_elemental: bool = False
-    is_recursive: bool = False
     is_pure: bool = False
     is_bind_c: bool = False                   # BIND(C): C calling convention
     # ── Module visibility (MODULE units only) ──
@@ -64,8 +63,6 @@ class HirUnit:
     contains: List[HirUnit] = field(default_factory=list)
     # ── ENTRY points (expanded later) ──
     entries: List[HirEntry] = field(default_factory=list)
-    # ── Local symbol table (variables declared in this unit) ──
-    local_symbols: Dict[str, HirSymbol] = field(default_factory=dict)
 
     @property
     def is_function(self) -> bool:
@@ -110,7 +107,6 @@ class HirSymbol:
     is_private: bool = False           # PRIVATE attribute / module member
     # ── Procedure attributes ──
     is_procedure: bool = False           # this name is a program unit / ENTRY (global scope)
-    is_pure: bool = False                # PURE procedure
     # ── Cray pointer ──
     is_cray_pointee: bool = False      # pointee of a Cray pointer
     cray_pointer_name: str = ""        # name of the Cray pointer variable
@@ -197,8 +193,8 @@ class HirAssignment(HirStmt):
     In that case, ``target`` is an ArrayRef whose indices are the dummy
     arguments, and ``value`` is the function body expression.
     """
-    target: HirExpr = None
-    value: HirExpr = None
+    target: Optional[HirExpr] = None
+    value: Optional[HirExpr] = None
     is_stmt_func: bool = False  # set by StatementFunctionPass
     is_assign_stmt: bool = False  # True for ASSIGN label TO var
 
@@ -207,16 +203,15 @@ class HirAssignment(HirStmt):
 class HirCallArg:
     """A single argument in a CALL or function reference, with ABI class.
 
-    The ``arg_abi`` determines how the argument is passed via the void* ABI:
-      - "scalar"        → &var
-      - "array"         → var.data()
-      - "char_star"     → var.data() + hidden length param
-      - "char_star_null" → nullptr + zero length (non-CHARACTER arg to CHARACTER*(*))
-      - "external_func" → reinterpret_cast<void*>(&func_)
-      - "literal"       → f2c_arg(x)
-      - "subroutine_dummy" → through function pointer
+    The ``arg_abi`` class determines how the argument is passed via the void*
+    ABI.  The vocabulary is owned by ``abi.arg_classes.ARG_ABI_CLASSES``, which
+    cannot be imported here (``hir`` is above ``abi``) — so this docstring
+    deliberately does NOT restate the members.  It used to, and the copy went
+    stale: it named ``subroutine_dummy`` (which no producer emits) and omitted
+    ``omitted`` and ``external_dummy`` (which producers do emit), so anyone
+    checking against the documentation passed for the wrong reason.
     """
-    expr: HirExpr = None
+    expr: Optional[HirExpr] = None
     arg_abi: str = ""   # ABI classification (set by CallABIClassifierPass)
     char_len: int = 0   # hidden CHARACTER length (for CHARACTER*(*) args)
 
@@ -227,6 +222,11 @@ class HirCall(HirStmt):
     name: str = ""
     args: List[HirCallArg] = field(default_factory=list)
     alt_return_labels: List[int] = field(default_factory=list)
+    # Fortran keyword arguments, as (dummy_name_lower, arg_index) pairs.
+    # Lowering reorders ``args`` so each value lands on its named dummy —
+    # without this ``CALL SHOW(1, C=3, B=2)`` passed 3 to B and 2 to C,
+    # silently swapping the values (round-25 audit, F5).
+    keyword_args: List[Any] = field(default_factory=list)
 
 
 @dataclass
@@ -235,7 +235,7 @@ class HirIf(HirStmt):
 
     For arithmetic IF, use HirArithmeticIf.
     """
-    condition: HirExpr = None
+    condition: Optional[HirExpr] = None
     then_body: List[HirStmt] = field(default_factory=list)
     else_if_blocks: List[HirElseIf] = field(default_factory=list)
     else_body: List[HirStmt] = field(default_factory=list)
@@ -245,14 +245,14 @@ class HirIf(HirStmt):
 @dataclass
 class HirElseIf(HirStmt):
     """ELSE IF block."""
-    condition: HirExpr = None
+    condition: Optional[HirExpr] = None
     body: List[HirStmt] = field(default_factory=list)
 
 
 @dataclass
 class HirArithmeticIf(HirStmt):
     """Arithmetic IF: IF(expr) neg, zero, pos."""
-    condition: HirExpr = None
+    condition: Optional[HirExpr] = None
     neg_label: int = 0
     zero_label: int = 0
     pos_label: int = 0
@@ -350,7 +350,7 @@ class HirDeclaration(HirStmt):
     is_meta: bool = False
     variables: List[HirSymbol] = field(default_factory=list)
     common_name: str = ""                  # for COMMON blocks
-    implicit_rules: Dict[str, str] = field(default_factory=dict)  # first_letter → type
+    implicit_rules: dict = field(default_factory=dict)  # first_letter → (type, kind)
     attributes: List[str] = field(default_factory=list)  # SAVE, PARAMETER, ALLOCATABLE...
 
 
@@ -421,7 +421,7 @@ class HirExit(HirStmt):
 @dataclass
 class HirSelectCase(HirStmt):
     """SELECT CASE construct."""
-    expression: HirExpr = None
+    expression: Optional[HirExpr] = None
     cases: List[HirCase] = field(default_factory=list)
     default_body: List[HirStmt] = field(default_factory=list)
 
@@ -449,6 +449,270 @@ HIR_IO_CHAR_EXPR_ATTRS = ("status_expr", "access_expr", "form_expr",
                           "action_expr", "position_expr", "delim_expr",
                           "pad_expr", "blank_expr")
 
+# ── Sub-expression attributes: the authority for "which HIR attributes hold
+# a child expression" ────────────────────────────────────────────────────
+#
+# Every walker that recurses through the HIR (call scanning, ABI
+# classification, name collection, interface resolution) needs the same fact:
+# which attribute of a node holds a sub-expression, or a list of them.  Each
+# such walker used to spell that list out for itself, and each copy was
+# incomplete in a different way — so a call reached through an attribute
+# missing from whichever copy governed its code path was silently dropped,
+# while the same call reached through a listed attribute worked.
+#
+# The measured cost of that, round-20 audit group C finding 2:
+#
+#     X = FF(C)        → f2c_r4 FF_(void*, void*);   call passes 2 slots
+#     PRINT *, FF(C)   → f2c_r4 FF_(void*);          call passes 1 slot
+#     g++: error: too many arguments to function 'f2c_r4 ff_(void*)'
+#
+# ``io_list``/``fmt_expr``/``file_expr`` were absent from
+# ``call_counts._scan`` and ``call_abi_classifier._classify_stmt`` — the two
+# walks that decide the calling convention — so a call in an I/O statement
+# contributed neither its hidden CHARACTER length slot nor its arguments to
+# the callee's declared slot count.  When such a site is the *only* site the
+# count shrinks to match it and the build SUCCEEDS: the callee then reads a
+# length the caller never pushed, which is silence rather than an error.
+#
+# The tuples below are the single definition, and they live beside the
+# dataclasses they describe: the HIR layer owns its own node shape, so a
+# walker in ``src/passes`` must not be where "which fields are children" is
+# decided.  tests/unit/test_hir_child_attr_completeness.py re-derives both
+# sets by reflection over the dataclasses — adding a child field without
+# listing it here fails a test instead of silently dropping calls.
+#
+# A walker must guard on the VALUE's type, not assume an attribute's name
+# implies a node: ``HirIoStmt.rec`` is normally an int record number and
+# ``HirIoStmt.io_list`` items may be plain strings.
+
+# Scalar attributes holding one expression.
+HIR_EXPR_CHILD_ATTRS = (
+    'left', 'right', 'operand',                          # operators
+    'target', 'value', 'expr',                           # references
+    'start', 'end', 'step', 'low', 'high',               # ranges and bounds
+    'lower_expr', 'upper_expr', 'target_substr_lo', 'target_substr_hi',
+    'condition', 'while_condition', 'computed_expr',     # construct heads
+    'expression', 'mask', 'length_expr', 'char_len', 'init_value',
+    # I/O: the format expression, the record number and the internal-file
+    # expression — plus the F2018 R1209 character-expr specifiers.  These are
+    # the ones whose absence caused the defect: a call in an I/O statement
+    # was counted in one context and not another.
+    'fmt_expr', 'rec', 'file_expr',
+    *HIR_IO_CHAR_EXPR_ATTRS,
+)
+
+# Attributes holding a LIST of expressions (subscripts, array-constructor
+# elements, I/O lists, ALLOCATE object lists, DATA values).
+HIR_EXPR_ITEM_ATTRS = (
+    'indices', 'elements', 'io_list', 'allocations', 'shape', 'array_bounds',
+    'targets', 'pairs', 'array_values', 'selectors',
+)
+
+# ── Class-keyed expression authority ─────────────────────────────────────
+#
+# The two tuples above are FLAT and NAME-KEYED, and that is a real defect,
+# not a style preference (round-24 audit):
+#
+#   * ``'shape'`` in HIR_EXPR_ITEM_ATTRS means "SOME node has a shape", not
+#     "``HirAllocation`` has a shape".  A walker does
+#     ``getattr(stmt, 'shape', None)``, gets ``None`` — because the field is
+#     on the wrapper ``HirAllocation``, not on the statement — and silently
+#     moves on.  "Not on this class" and "not on this node" are
+#     indistinguishable, and the silent one is the wrong answer.
+#   * The wrapper positions that DO work today work by NAME COLLISION and
+#     only for walkers that recurse blindly into any list.  The
+#     isinstance-dispatch walkers (call_abi_classifier, cross_file,
+#     implicit_resolver) drop them, which is why identical constructs behave
+#     differently depending on which pass looks at them.
+#
+# Measured: 43 (walker, position) pairs where a call or a name is silently
+# dropped — see tests/unit/test_hir_expr_positions.py.  The consequences are
+# a unit that emits no .cpp at all (H007), a generated file with no #include
+# (does not compile), and a call site whose ABI slot count disagrees with its
+# own declaration.
+#
+# This map is CLASS -> the fields on THAT class that hold an expression, a
+# list of expressions, or a wrapper carrying them.  "Field not on this class"
+# is now unrepresentable rather than a silent ``None``, and every walker can
+# ask one question: what are this node's expression positions?
+
+# --- reflected from the annotations ---
+#
+# Every HirExpr-bearing field is annotated in exactly one of three shapes
+# (``Optional[HirExpr]``, ``List[HirExpr]``, ``List[Optional[HirExpr]]``),
+# which was verified by reflection over all 56 dataclasses in this module —
+# so the annotation IS a usable oracle for those.
+_EXPR_ANNOTATION_SHAPES = ('HirExpr',)
+
+# --- NOT usable as an oracle: fields that really hold expressions but are
+# annotated ``Any``/``list`` (or not at all).  Reflection cannot see these,
+# so each one is declared here by hand.  This list is the honest record of
+# where a node declaration does not tell the truth; the guard in
+# tests/unit/test_hir_expr_position_authority.py fails if an ``Any``-typed
+# field is neither declared here nor in its non-expression whitelist, so it
+# cannot silently grow.
+_EXPR_FIELDS_ANNOTATED_ANY = {
+    # List[Any]: each item is a HirExpr, or a bare [lo, hi] pair for a range
+    # subscript (``a(1:2)`` -> ``indices=[[lo, hi]]``), or None.
+    'HirArrayRef': ('indices',),
+    'HirMemberAccess': ('indices',),
+    # Any: assigned the converted expression by ast_to_hir (unit and
+    # internal_file are normally plain values — the accessor below tests the
+    # VALUE, not the name, exactly as the flat tuple's comment always said).
+    'HirIoStmt': ('unit', 'internal_file', 'rec'),
+    'HirStructureMember': ('length_expr', 'initial_value'),
+    'HirEquivMember': ('substr_start', 'substr_end'),
+}
+
+# --- fields whose annotation names a WRAPPER class rather than HirExpr ---
+#
+# ``HirAllocate.allocations`` is ``List[HirAllocation]``: the expression is
+# one level further in, so a walker must descend through the wrapper.  These
+# edges are invisible to ``'HirExpr' in annotation`` and are why the wrapper
+# classes need their own entries in the map below.
+_EXPR_WRAPPER_FIELDS = {
+    'HirAllocate': ('allocations',),
+    'HirDataStmt': ('pairs',),
+    'HirCall': ('args',),
+    # HirFunctionCall.args too: an expression-form call holds its arguments in
+    # the same HirCallArg wrappers, and omitting this edge made a call's
+    # arguments invisible (caught by
+    # test_a_call_name_is_not_collected_as_a_variable).
+    'HirFunctionCall': ('args',),
+    'HirSelectCase': ('cases',),
+    'HirCase': ('selectors',),
+    'HirForall': ('indices',),
+    'HirSymbol': ('dimensions',),
+    'HirUnit': ('params',),
+}
+
+
+def _build_expr_attrs_by_class() -> Dict[type, Tuple[str, ...]]:
+    """``{class: (expression field names)}`` — the class-keyed authority.
+
+    Reflected from the annotations (the three uniform HirExpr shapes) plus
+    the two explicit tables above for the positions the annotations cannot
+    express.  Built once at import; ``source_loc`` is excluded (it is
+    diagnostic metadata, never an expression).
+    """
+    import dataclasses as _dataclasses
+    import inspect as _inspect
+    import typing as _typing
+
+    out: Dict[type, Tuple[str, ...]] = {}
+    for _name, _obj in list(globals().items()):
+        if not (_inspect.isclass(_obj) and _dataclasses.is_dataclass(_obj)
+                and getattr(_obj, '__module__', '') == __name__):
+            continue
+        try:
+            _hints = _typing.get_type_hints(_obj)
+        except Exception as _exc:  # pragma: no cover
+            # Must not be swallowed: a node whose annotations do not resolve
+            # silently loses every expression position it holds, which is the
+            # exact failure this authority exists to prevent.  (This is how
+            # the first version of this map came out with 6 of 34 classes:
+            # it ran before the later node classes were defined, and the
+            # broad except turned "not defined yet" into "no expressions".)
+            raise AssertionError(
+                f"{_name}: cannot resolve annotations, so its expression "
+                f"positions are unknown: {_exc}") from _exc
+        _fields = {n for n, t in _hints.items()
+                   if any(s in str(t) for s in _EXPR_ANNOTATION_SHAPES)
+                   and n != 'source_loc'}
+        _fields.update(_EXPR_FIELDS_ANNOTATED_ANY.get(_name, ()))
+        _fields.update(_EXPR_WRAPPER_FIELDS.get(_name, ()))
+        # Only keep names that are real fields, so a typo here is loud at
+        # import rather than silently never matching.
+        _real = {f.name for f in _dataclasses.fields(_obj)}
+        _stale = _fields - _real
+        if _stale:  # pragma: no cover - guarded by the authority test
+            raise AssertionError(
+                f"{_name}: expression authority names fields that do not "
+                f"exist: {sorted(_stale)}")
+        if _fields:
+            out[_obj] = tuple(sorted(_fields))
+    return out
+
+
+HIR_EXPR_ATTRS_BY_CLASS: Dict[type, Tuple[str, ...]] = {}
+
+
+def hir_expr_positions(node: Any) -> List[Any]:
+    """Return every expression VALUE held directly by *node*.
+
+    Reads ``HIR_EXPR_ATTRS_BY_CLASS``, so it asks about *this* node's class
+    rather than probing a name that may belong to a different class.
+
+    The VALUE's type decides what is an expression — a plain ``str``/``int``/
+    ``float``/``None`` is not one (``HirIoStmt.rec`` is normally an int record
+    number and ``io_list`` items are often strings), and a nested bare list is
+    a range pair (``a(1:2)`` -> ``[[lo, hi]]``) whose elements are the
+    expressions.  This is the rule the flat tuple's own comment stated; it was
+    implemented in one walker out of six.
+    """
+    out: List[Any] = []
+    for attr in HIR_EXPR_ATTRS_BY_CLASS.get(type(node), ()):
+        _collect_expr_value(getattr(node, attr, None), out)
+    return out
+
+
+def _collect_expr_value(val: Any, out: List[Any]) -> None:
+    """Append the expression values inside *val* to *out* (see above)."""
+    if val is None or isinstance(val, (str, int, float, bool, bytes)):
+        return
+    if isinstance(val, (list, tuple)):
+        for item in val:
+            if isinstance(item, (list, tuple)):
+                for sub in item:  # a range pair: [lo, hi]
+                    if sub is not None and not isinstance(
+                            sub, (str, int, float, bool, bytes)):
+                        out.append(sub)
+            elif item is not None and not isinstance(
+                    item, (str, int, float, bool, bytes)):
+                out.append(item)
+        return
+    out.append(val)
+
+
+# ── Statement-body attributes: the authority for "which HIR attributes hold
+# a nested body" ─────────────────────────────────────────────────────────
+#
+# The sibling of HIR_EXPR_CHILD_ATTRS above, for the constructs that nest
+# STATEMENTS rather than expressions.  A walker that recurses through a unit
+# must descend through every one of these or it silently does not see the
+# statements inside that construct.
+#
+# This list used to live in ``src/passes/hir_utils.py`` and be read by two
+# passes while EIGHT others hand-wrote their own four-name version.  The
+# measured consequence (round-21 audit, round-20 findings H-1..H-6): a CALL
+# inside an ELSEWHERE branch is neither classified nor counted, so it emits
+# no hidden CHARACTER length slot AND contributes nothing to its callee's
+# declared slot count — while the same call one construct away does both:
+#
+#     WHERE (a > 1.0)
+#        a = 0.0
+#     ELSEWHERE
+#        a = FF(C, I)      ! no declaration for ff, and no length slot
+#     END WHERE
+#
+# and CHARACTER→Hollerith conversion, operator-overload resolution, ASSIGN
+# tracking and alternate-return return types were each blind to the same
+# branches.  The fix is not "add three names to eight lists": the list is
+# defined once here and every walker reads it, with the source scan in
+# tests/unit/test_hir_body_attr_authority.py failing any pass that spells
+# its own.
+#
+# ``default_body`` and ``elsewhere`` are separate entries from ``body``
+# because they are DIFFERENT attributes on different classes: HirSelectCase
+# holds ``cases`` + ``default_body``, HirWhere holds ``body`` + ``elsewhere``
+# (a list of HirElsewhere, each with its own ``body``).  A walker that reads
+# a name that is not on the node simply gets None and moves on, so a missing
+# entry is invisible; a STALE entry is worse, because it makes the
+# completeness check pass for the wrong reason (three such names had
+# accumulated here: 'elseif_bodies', 'elsewhere_body', 'where_body').
+CONSTRUCT_BODY_ATTRS = ('body', 'then_body', 'else_body', 'else_if_blocks',
+                        'cases', 'default_body', 'elsewhere')
+
 
 @dataclass
 class HirIoStmt(HirStmt):
@@ -463,7 +727,7 @@ class HirIoStmt(HirStmt):
     fmt_expr: Optional[HirExpr] = None   # FunctionCall as format (e.g. dynfmt(i))
     rec: Any = None                      # direct-access record number
     pos: Optional[int] = None            # stream position (POS=; None = not specified)
-    io_list: List[HirExpr] = field(default_factory=list)
+    io_list: List[Optional[HirExpr]] = field(default_factory=list)
     internal_file: Any = None            # CHARACTER variable for internal I/O
     # ── OPEN/CLOSE specifiers ──
     file: str = ""  # string literal filename (with Fortran quotes preserved)
@@ -503,6 +767,22 @@ class HirIoStmt(HirStmt):
     blank_var: Any = None
     formatted_var: Any = None
     form_var: Any = None
+    # POS= and SIZE= are INQUIRE QUERIES (INTEGER outputs).  They are NOT
+    # ``pos`` above, which is the READ/WRITE stream-position INPUT — one name
+    # must not mean an input in one statement and an output in another
+    # (round-24 audit, F-8).
+    pos_var: Any = None
+    size_var: Any = None
+    # Round-25 audit, F4: the four CHARACTER-valued INQUIRE queries.  They
+    # must be separate fields from the OPEN specifiers of the same name
+    # (``action``/``delim``/``pad`` live on HirIoStmt for OPEN as the INPUT
+    # side); these are the INQUIRE OUTPUT targets.
+    action_var: Any = None
+    position_var: Any = None
+    delim_var: Any = None
+    pad_var: Any = None
+    unformatted_var: Any = None
+    stream_var: Any = None
     # ── OPEN specifiers ──
     newunit: str = ""
     # ── ADVANCE (non-advancing I/O) ──
@@ -532,9 +812,9 @@ class HirDataPair:
     """A single variable-initializer pair from DATA."""
     target: str = ""       # variable name
     target_offset: int = 0 # byte offset (for array elements)
-    target_substr_lo: HirExpr = None  # substring low bound (for s4(lo:hi))
-    target_substr_hi: HirExpr = None  # substring high bound
-    value: HirExpr = None
+    target_substr_lo: Optional[HirExpr] = None  # substring low bound (for s4(lo:hi))
+    target_substr_hi: Optional[HirExpr] = None  # substring high bound
+    value: Optional[HirExpr] = None
     array_values: List[HirExpr] = field(default_factory=list)  # for array init
 
 
@@ -590,9 +870,9 @@ class HirAllocation:
     the ``resize`` argument (the array-shape analogue for characters).
     """
     name: str = ""
-    shape: List[HirExpr] = field(default_factory=list)
-    target: HirExpr = None
-    char_len: HirExpr = None
+    shape: List[Optional[HirExpr]] = field(default_factory=list)
+    target: Optional[HirExpr] = None
+    char_len: Optional[HirExpr] = None
 
 
 @dataclass
@@ -607,14 +887,14 @@ class HirDeallocate(HirStmt):
     present, else the flat name.
     """
     names: List[str] = field(default_factory=list)
-    targets: List[HirExpr] = field(default_factory=list)
+    targets: List[Optional[HirExpr]] = field(default_factory=list)
     stat_var: str = ""
 
 
 @dataclass
 class HirWhere(HirStmt):
     """WHERE construct."""
-    mask: HirExpr = None
+    mask: Optional[HirExpr] = None
     body: List[HirStmt] = field(default_factory=list)
     elsewhere: List[HirElsewhere] = field(default_factory=list)
 
@@ -655,7 +935,7 @@ class HirForall(HirStmt):
 class HirPointerAssignment(HirStmt):
     """F90 pointer assignment: pointer => target"""
     pointer_name: str = ""
-    target: HirExpr = None
+    target: Optional[HirExpr] = None
     is_array: bool = False          # True if pointer is an array pointer
     array_bounds: List[Optional[HirExpr]] = field(default_factory=list)  # lo,hi for array sections; None = open end
 
@@ -678,7 +958,7 @@ class HirExpr:
     array-ness), filled by ``ExprTypeResolutionPass`` before the pre-lowering
     gate and enforced non-None by H008 (audit 3.5 / H008 plan §3).  It holds
     the *semantic* type only — emission-form decisions (COMMON ``common_ref``
-    wrapping, Cray-pointee dereference, hidden length parameters, ``f2c_double``
+    wrapping, Cray-pointee dereference, hidden length parameters, ``f2c_r8``
     vs ``f2c_r8`` ABI width) are lowering/ABI concerns and are NOT encoded
     here.  Exception: a HOLLERITH literal's *target* type (REAL*8 etc.) is
     written by char_to_hollerith / hollerith_resolve_pass in Phase 4,
@@ -704,9 +984,17 @@ class HirVariable(HirExpr):
 
 @dataclass
 class HirArrayRef(HirExpr):
-    """Array element reference: A(i, j)."""
+    """Array element reference: A(i, j).
+
+    ``indices`` holds one entry per subscript.  An entry is deliberately not
+    always a ``HirExpr``: a scalar subscript is one, while a range subscript
+    (``a(1:2, 3)``) is a ``[lo, hi]`` pair whose ends may be ``None`` for an
+    open bound (``a(scalar, :)``).  Lowering tells the two apart with
+    ``isinstance(i, (list, tuple))``, and an entry can also be ``None`` when
+    its subtree failed to convert.  Heterogeneous by design.
+    """
     name: str = ""
-    indices: List[HirExpr] = field(default_factory=list)
+    indices: List[Any] = field(default_factory=list)
 
 
 @dataclass
@@ -724,15 +1012,15 @@ class HirSubstringRef(HirExpr):
 class HirBinaryOp(HirExpr):
     """Binary operation: left OP right."""
     op: str = ""  # "+", "-", "*", "/", "**", "//", ".EQ.", etc.
-    left: HirExpr = None
-    right: HirExpr = None
+    left: Optional[HirExpr] = None
+    right: Optional[HirExpr] = None
 
 
 @dataclass
 class HirUnaryOp(HirExpr):
     """Unary operation: OP operand."""
     op: str = ""  # "-", ".NOT."
-    operand: HirExpr = None
+    operand: Optional[HirExpr] = None
 
 
 @dataclass
@@ -754,22 +1042,31 @@ class HirMemberAccess(HirExpr):
     access chain resolves — ``arr(i)%member(j)`` lowers to
     ``arr(i).member(j)``.
     """
-    target: HirExpr = None
+    target: Optional[HirExpr] = None
     member: str = ""
-    indices: List[HirExpr] = field(default_factory=list)
+    # Same mixed scalar-or-range shape as HirArrayRef.indices (see there).
+    indices: List[Any] = field(default_factory=list)
 
 
 @dataclass
 class HirImpliedDo(HirExpr):
     """Implied-DO: (expr_list, var=start, end, step)."""
-    body: List[HirExpr] = field(default_factory=list)
+    body: List[Optional[HirExpr]] = field(default_factory=list)
     var: str = ""
-    start: HirExpr = None
-    end: HirExpr = None
+    start: Optional[HirExpr] = None
+    end: Optional[HirExpr] = None
     step: Optional[HirExpr] = None
 
 
 @dataclass
 class HirArrayConstructor(HirExpr):
     """Array constructor: (/ val1, val2, ... /) or [val1, val2, ...]."""
-    elements: List[HirExpr] = field(default_factory=list)
+    elements: List[Optional[HirExpr]] = field(default_factory=list)
+
+
+# Built at the END of the module, after every node class exists: the
+# annotations are strings under ``from __future__ import annotations``, so
+# resolving them is only possible once the module body has finished.  An
+# earlier build site silently produced a 6-class map (round-24; the guard in
+# tests/unit/test_hir_expr_position_authority.py pins the class count).
+HIR_EXPR_ATTRS_BY_CLASS = _build_expr_attrs_by_class()

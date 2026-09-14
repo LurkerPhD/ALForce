@@ -8,7 +8,7 @@ using compiler flags (``-i8``, ``-r8``) as parameters.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Dict, List, Set
+from typing import Any, Dict, List, Optional, Set, Type
 
 
 # ── Base ────────────────────────────────────────────────────────────
@@ -19,7 +19,7 @@ class CppType:
     pass
 
 
-def is_void_cpp_type(t) -> bool:
+def is_void_cpp_type(t: Optional[CppType]) -> bool:
     """Check if a CppType is void/None.
 
     CppArrayType, CppStringType etc. do NOT have a ``.name`` attribute.
@@ -32,7 +32,7 @@ def is_void_cpp_type(t) -> bool:
     return False
 
 
-def is_char_cpp_type(t) -> bool:
+def is_char_cpp_type(t: Optional[CppType]) -> bool:
     """Check if a CppType is the C++ ``char`` scalar (CHARACTER storage slot).
 
     Fortran CHARACTER variables without an explicit length map to the
@@ -42,7 +42,7 @@ def is_char_cpp_type(t) -> bool:
     return isinstance(t, CppFundamentalType) and t.name == "char"
 
 
-def is_auto_cpp_type(t) -> bool:
+def is_auto_cpp_type(t: Optional[CppType]) -> bool:
     """Check if a CppType is the ``auto`` placeholder type.
 
     EQUIVALENCE view aliases are declared as ``auto x = f2c::arr<...>(ptr,
@@ -53,44 +53,132 @@ def is_auto_cpp_type(t) -> bool:
     return isinstance(t, CppFundamentalType) and t.name == "auto"
 
 
-def is_i8_cpp_type(t) -> bool:
+def is_i8_cpp_type(t: Optional[CppType]) -> bool:
     """Check if a CppType is the explicit INTEGER*8 fundamental (``f2c_i8``).
 
     Cray-pointer variables are stored as ``f2c_i8`` regardless of the -i8
-    flag (unlike bare INTEGER → ``f2c_integer``).  A plain ``size == 8``
+    flag.  A plain ``size == 8``
     check would also match REAL*8 / LOGICAL*8, so the identity is pinned
     here in the type layer.
     """
     return isinstance(t, CppFundamentalType) and t.name == "f2c_i8"
 
 
-# Fortran integer kinds: default ``f2c_integer`` plus every explicit
+# Fortran integer kinds: every explicit
 # INTEGER*N fundamental (N = 1/2/4/8/16).  The rendered names are the
 # authoritative mapping from src/type_mapping.py; pinning them here (same
 # layer as ``is_i8_cpp_type``) keeps integer-kind identity a structural
 # predicate instead of a rendered-name substring judgment.
 _INTEGER_FUNDAMENTAL_NAMES = frozenset({
-    "f2c_integer", "f2c_i1", "f2c_i2", "f2c_i4", "f2c_i8", "f2c_i16",
+    "f2c_i1", "f2c_i2", "f2c_i4", "f2c_i8", "f2c_i16",
 })
 
 
-def is_integer_cpp_type(t) -> bool:
+def is_integer_cpp_type(t: Optional[CppType]) -> bool:
     """Check if a CppType is a Fortran integer fundamental type.
 
-    Covers the default-kind ``f2c_integer`` and every explicit integer kind.
+    Covers every explicit integer kind the generator emits.
     Structural predicate (sibling of ``is_char_cpp_type`` / ``is_i8_cpp_type``)
     so lowering never compares rendered type-name text to decide integer-ness.
     """
     return isinstance(t, CppFundamentalType) and t.name in _INTEGER_FUNDAMENTAL_NAMES
 
 
+_FLOAT_FUNDAMENTAL_NAMES = frozenset({
+    "f2c_r4", "f2c_r8", "f2c_r16",
+})
+
+
+def is_float_cpp_type(t: Optional[CppType]) -> bool:
+    """Check if a CppType is a Fortran real/floating-point fundamental type.
+
+    Covers the real kinds ``f2c_r4/r8/r16``.  Structural predicate (sibling of
+    ``is_integer_cpp_type``) so lowering never compares rendered type-name
+    text to decide float-ness.
+    """
+    return isinstance(t, CppFundamentalType) and t.name in _FLOAT_FUNDAMENTAL_NAMES
+
+
+_LOGICAL_FUNDAMENTAL_NAMES = frozenset({
+    "f2c_l1", "f2c_l2", "f2c_l4", "f2c_l8", "f2c_l16",
+})
+
+_COMPLEX_FUNDAMENTAL_NAMES = frozenset({
+    "f2c_c8", "f2c_c16", "f2c_c32",
+})
+
+
+def is_logical_cpp_type(t: Optional[CppType]) -> bool:
+    """Check if a CppType is a Fortran logical fundamental type."""
+    return isinstance(t, CppFundamentalType) and t.name in _LOGICAL_FUNDAMENTAL_NAMES
+
+
+# LOGICAL kinds whose C++ storage type COLLIDES with an INTEGER kind:
+# ``src/runtime/common.h`` defines ``f2c_l1 = int8_t = f2c_i1``,
+# ``f2c_l2 = int16_t = f2c_i2`` and ``f2c_l16 = __int128 = f2c_i16``.  A
+# value of one of these types carries no logical-ness the runtime could
+# recover, so list-directed output printed " 1"/" 0" instead of " T"/" F"
+# (f2c_l4 and f2c_l8 are distinct runtime
+# types and were already correct).  The emitter tags exactly these kinds
+# with ``f2c::as_logical`` (src/runtime/write.h) for list-directed WRITE.
+_ALIASED_LOGICAL_FUNDAMENTAL_NAMES = frozenset({
+    "f2c_l1", "f2c_l2", "f2c_l16",
+})
+
+
+def is_aliased_logical_cpp_type(t: Optional[CppType]) -> bool:
+    """Check if a CppType is a LOGICAL kind whose C++ type aliases an INTEGER.
+
+    Structural predicate (sibling of ``is_logical_cpp_type``) so lowering
+    never compares rendered type-name text to decide which logical kinds
+    need tagging for list-directed output.
+    """
+    return isinstance(t, CppFundamentalType) \
+        and t.name in _ALIASED_LOGICAL_FUNDAMENTAL_NAMES
+
+
+def is_complex_cpp_type(t: Optional[CppType]) -> bool:
+    """Check if a CppType is a Fortran complex fundamental type."""
+    return isinstance(t, CppFundamentalType) and t.name in _COMPLEX_FUNDAMENTAL_NAMES
+
+
+_NUMERIC_FUNDAMENTAL_NAMES = (
+    _INTEGER_FUNDAMENTAL_NAMES | _FLOAT_FUNDAMENTAL_NAMES
+    | _LOGICAL_FUNDAMENTAL_NAMES | _COMPLEX_FUNDAMENTAL_NAMES
+)
+
+
+def is_numeric_fundamental_cpp_type(t: Optional[CppType]) -> bool:
+    """Check if a CppType is a Fortran arithmetic/logical fundamental type.
+
+    Integer + real + complex + logical — the numeric fundamental vocabulary
+    (mirrors the runtime's arithmetic storage set).  Structural predicate so
+    lowering never recovers numeric-ness from rendered type-name text (which
+    silently misses kinds like ``f2c_c32`` or over-matches prefixes like
+    ``f2c_l`` catching ``f2c_len``).
+    """
+    return isinstance(t, CppFundamentalType) and t.name in _NUMERIC_FUNDAMENTAL_NAMES
+
+
 # ── Fundamental types ───────────────────────────────────────────────
 
 @dataclass
 class CppFundamentalType(CppType):
-    """A primitive C++ type (e.g. ``f2c_integer``, ``f2c_real``)."""
+    """A primitive C++ type (e.g. ``f2c_i4``, ``f2c_r8``).
+
+    A ``name`` may carry a ``{w}`` placeholder — the default-kind ABI names
+    in ``src/abi/names`` are spelled that way — which ``__post_init__``
+    substitutes from ``size``.  Every construction site already passes the
+    effective width as ``size``, so this is the single point where a "default
+    kind" name becomes its explicit spelling: generated code never names a
+    type whose width a build-time macro would have to decide.
+    """
     name: str = ""
     size: int = 4  # bytes
+
+    def __post_init__(self) -> None:
+        if "{w}" in self.name:
+            self.name = self.name.replace("{w}", str(self.size))
 
 
 # NOTE: an earlier singleton registry (_FUNDAMENTAL_TYPE_MAP + _F2C_* globals)
@@ -126,6 +214,11 @@ class CppArrayType(CppType):
     # the lowering layer decides when a declaration is a storage alias
     # (COMMON members) vs an owner (plain arrays).
     view_base: str = ""
+    # True → the declaration initializes every element to zero via the
+    # fill constructor (declaration = assignment).  Set by lowering ONLY
+    # under --finit-local-zero, mirroring gfortran's opt-in flag; the
+    # default (flag off) is gfortran's default — uninitialized locals.
+    zero_init: bool = False
 
 
 # ── String types ────────────────────────────────────────────────────
@@ -136,6 +229,21 @@ class CppStringType(CppType):
     length: int = 1  # CHARACTER length (1 by default)
     deferred: bool = False  # True for CHARACTER(LEN=:) — deferred-length
                             # allocatable/pointer; renders f2c::fstring_dyn
+
+
+def is_fortran_character_cpp_type(t: Optional[CppType]) -> bool:
+    """Check if a CppType is a Fortran CHARACTER type (scalar or array).
+
+    A scalar ``CHARACTER*N`` is a ``CppStringType``; a ``CHARACTER*N arr(M)``
+    is a ``CppArrayType`` wrapping ``CppStringType``.  Single shared
+    predicate (audit round 4 B3): the two Hollerith passes had drifted
+    copies — one scalar-only, one array-recursing.
+    """
+    if isinstance(t, CppStringType):
+        return True
+    if isinstance(t, CppArrayType):
+        return is_fortran_character_cpp_type(t.element_type)
+    return False
 
 
 # ── Pointer types ───────────────────────────────────────────────────
@@ -214,7 +322,7 @@ class CppNamedType(CppType):
     size: int = 0  # bytes (0 = unknown / incomplete)
 
 
-def collect_named_type_names(cpp_type, into: Set[str]) -> None:
+def collect_named_type_names(cpp_type: Optional[CppType], into: Set[str]) -> None:
     """Recursively collect derived-type (``CppNamedType``) names from a C++ type.
 
     A declaration's type may be a derived type directly (``TYPE(T) :: x``)
@@ -233,7 +341,7 @@ def collect_named_type_names(cpp_type, into: Set[str]) -> None:
 
 # ── Serialization ───────────────────────────────────────────────────
 
-_TYPE_KIND_MAP: Dict[str, type] = {
+_TYPE_KIND_MAP: Dict[str, 'Type[CppType]'] = {
     "CppFundamentalType": CppFundamentalType,
     "CppArrayType": CppArrayType,
     "CppStringType": CppStringType,
@@ -244,12 +352,14 @@ _TYPE_KIND_MAP: Dict[str, type] = {
 }
 
 
-def cpp_type_to_dict(t: CppType) -> dict:
+def cpp_type_to_dict(t: Any) -> Any:
     """Serialize a ``CppType`` to a JSON-compatible dict."""
     if not isinstance(t, CppType):
         return t  # pass-through for strings
     kind = type(t).__name__
-    d = {"__type__": kind}
+    # JSON-compatible dict: maps a dataclass field name to a serialized value
+    # that may be a str, a number, a nested dict, or a list of those.
+    d: Dict[str, Any] = {"__type__": kind}
     for f in t.__dataclass_fields__:
         v = getattr(t, f)
         if isinstance(v, CppType):
@@ -261,7 +371,7 @@ def cpp_type_to_dict(t: CppType) -> dict:
     return d
 
 
-def cpp_type_from_dict(d: dict) -> CppType:
+def cpp_type_from_dict(d: Any) -> Any:
     """Deserialize a ``CppType`` from a dict."""
     if not isinstance(d, dict) or "__type__" not in d:
         return d  # pass-through
@@ -282,3 +392,34 @@ def cpp_type_from_dict(d: dict) -> CppType:
             else:
                 kwargs[f] = v
     return cls(**kwargs)
+
+
+# ── Zero-init scope (--finit-local-zero) ────────────────────────────
+
+def is_zero_fillable_local_element_type(t: Optional[CppType]) -> bool:
+    """Can gfortran's -finit-local-zero initialize this element type?
+
+    The flag's element-type scope is an ENUMERATED set — measured against
+    gfortran 13.3.0, not assumed.  It initializes the numeric fundamentals
+    (INTEGER / REAL / COMPLEX / LOGICAL) and CHARACTER; derived-type
+    components are the separate -finit-derived switch.  For a routine
+    whose only local is derived-typed, the assembly with the flag is
+    byte-identical to the assembly without it:
+
+        -S no flag  ==  -S -finit-local-zero      (identical)
+        -S -finit-derived  !=  the same
+
+    The partition is total: every concrete ``CppType`` subclass is either
+    fillable or not, so a new type kind cannot silently default into — or
+    out of — the zero-fill set.  The guard that derives the two sides by
+    reflection over the hierarchy is
+    ``tests/unit/test_local_array_init_policy.py::test_zero_fillable_element_types_are_a_guarded_partition``.
+
+    ``CppStringType`` is Fortran CHARACTER (its element vocabulary is the
+    types the flag sets to null bytes); ``CppArrayType`` never reaches
+    here — the caller tests the element type, so element-ness is resolved
+    one level up.
+    """
+    if isinstance(t, CppStringType):
+        return True
+    return is_numeric_fundamental_cpp_type(t)

@@ -43,7 +43,7 @@ Declaration {
 DIMENSION A(10)
 ```
 ```cpp
-f2c_real a[10];     // stack allocation
+f2c_r4 a[10];     // stack allocation
 ```
 
 ### Large Array (Heap)
@@ -51,7 +51,7 @@ f2c_real a[10];     // stack allocation
 DIMENSION A(1000000)
 ```
 ```cpp
-f2c_real* a = new f2c_real[1000000];  // heap to avoid stack overflow
+f2c_r4* a = new f2c_r4[1000000];  // heap to avoid stack overflow
 ```
 
 ### Multi-Dimensional
@@ -59,7 +59,7 @@ f2c_real* a = new f2c_real[1000000];  // heap to avoid stack overflow
 DIMENSION B(5,3)
 ```
 ```cpp
-f2c_real b[5][3];  // column-major: first index varies fastest in memory
+f2c_r4 b[5][3];  // column-major: first index varies fastest in memory
 ```
 
 ## 5. Edge Cases

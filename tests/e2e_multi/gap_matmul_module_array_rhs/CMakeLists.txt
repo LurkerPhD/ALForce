@@ -3,7 +3,7 @@
 #
 # sub.f90 is converted to C++; mod.f90 (the module defining `alpvec`) and
 # driver.f90 stay native Fortran.  The generated sub.h declares
-# `extern f2c_double F2C_ABI_MODULE(gap_matmul_rhs_mod, alpvec)[]` — a native
+# `extern f2c_r8 F2C_ABI_MODULE(gap_matmul_rhs_mod, alpvec)[]` — a native
 # C array — so `f2c::matmul(f2c::transpose(t1), alpvec)` matches no runtime
 # overload → BUILD_FAIL, mirroring ROT_AXES_MATL_TO_LOC.cpp referencing
 # ALPVEC (from MODEL_STUF) as the MATMUL RHS.

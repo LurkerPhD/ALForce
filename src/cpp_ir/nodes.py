@@ -8,7 +8,7 @@ a C++ language construct that can appear in the generated output.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import List, Optional, Any, Union, TYPE_CHECKING
+from typing import List, Optional, Any, Tuple, Union, TYPE_CHECKING
 if TYPE_CHECKING:
     from src.cpp_ir.expressions import CppExpression
 from src.cpp_ir.cpp_types import CppType, CppFundamentalType
@@ -210,7 +210,12 @@ class CppReturn(CppStatement):
 @dataclass
 class CppWhile(CppStatement):
     """``while (cond_obj) { body }``."""
-    cond_obj: CppExpression = None
+    # ``None`` is a REAL state, not a placeholder: a Fortran ``DO WHILE`` whose
+    # condition the lowering could not build emits the header without a
+    # condition, and the emitter renders that as an empty string (see
+    # emitter.py's ``if stmt.cond_obj else ""``).  Annotating these as bare
+    # ``CppExpression`` claimed a condition that the type cannot guarantee.
+    cond_obj: Optional[CppExpression] = None
     body: List[CppStatement] = field(default_factory=list)
 
 
@@ -220,10 +225,11 @@ class CppFor(CppStatement):
 
     ``init`` and ``incr`` are raw C++ syntax fragments (may include
     declarations like ``f2c_integer i = 1``).  ``cond_obj`` is a typed
-    CppExpression (architecture audit N-3).
+    CppExpression (architecture audit N-3), or ``None`` for a header whose
+    condition is absent — the same real state as ``CppWhile``.
     """
     init: str = ""
-    cond_obj: CppExpression = None
+    cond_obj: Optional[CppExpression] = None
     incr: str = ""
     body: List[CppStatement] = field(default_factory=list)
 
@@ -231,7 +237,7 @@ class CppFor(CppStatement):
 @dataclass
 class CppIf(CppStatement):
     """``if (cond_obj) { then_body } [else { else_body }]``."""
-    cond_obj: CppExpression = None
+    cond_obj: Optional[CppExpression] = None
     then_body: List[CppStatement] = field(default_factory=list)
     else_body: List[CppStatement] = field(default_factory=list)
 
@@ -263,7 +269,7 @@ class CppLabel(CppStatement):
 @dataclass
 class CppSwitch(CppStatement):
     """``switch (expr_obj) { case ... }``."""
-    expr_obj: CppExpression = None
+    expr_obj: Optional[CppExpression] = None
     cases: List[CppCase] = field(default_factory=list)
 
 
@@ -287,6 +293,10 @@ class CppGlobalVar:
     is_extern: bool = True
     is_static: bool = False  # file-scope static (for entry shared locals)
     is_constexpr: bool = False  # constexpr file-scope constant (e.g. PARAMETER)
+    # A `constexpr` DEFINITION emitted in the .cpp (a PARAMETER at file
+    # scope), as opposed to `is_constexpr`, whose value lives in the header.
+    # Namespace-scope constexpr has internal linkage already, so no `static`.
+    is_constexpr_def: bool = False
     alignas: str = ""                    # alignment specifier, e.g. "16" → `alignas(16)`
     module_name: str = ""                # parent module (non-empty → F2C_ABI_MODULE)
     init: Optional[str] = None
@@ -366,6 +376,12 @@ class CppWriteStmt(CppStatement):
     fmt: str = "*"
     fmt_expr: Optional['CppExpression'] = None
     items: List['CppExpression'] = field(default_factory=list)
+    # The file's INTEGER/REAL widths.  An unformatted WRITE widens a bare C++
+    # integer literal to the Fortran default INTEGER type, whose name is now
+    # explicit (f2c_i4 / f2c_i8), so the emitter needs the width rather than
+    # a build-time macro.
+    int_width: int = 4
+    real_width: int = 4
     iostat_var: Optional[Union[str, 'CppExpression']] = None
     err_label: Optional[int] = None
     end_label: Optional[int] = None
@@ -400,6 +416,12 @@ class CppReadStmt(CppStatement):
     unit: str = ""
     fmt: str = "*"
     items: List['CppExpression'] = field(default_factory=list)
+    # The file's INTEGER/REAL widths.  An unformatted WRITE widens a bare C++
+    # integer literal to the Fortran default INTEGER type, whose name is now
+    # explicit (f2c_i4 / f2c_i8), so the emitter needs the width rather than
+    # a build-time macro.
+    int_width: int = 4
+    real_width: int = 4
     iostat_var: Optional[Union[str, 'CppExpression']] = None
     err_label: Optional[int] = None
     end_label: Optional[int] = None
@@ -487,6 +509,11 @@ class CppInquireStmt(CppStatement):
     number_var: str = ""
     recl_var: str = ""
     nextrec_var: str = ""
+    # POS=/SIZE= are INTEGER INQUIRE queries (stream position, file size in
+    # characters) — distinct from CppReadStmt.pos, the READ stream-position
+    # INPUT (round-24 audit, F-8).
+    pos_var: str = ""
+    size_var: str = ""
     # String/CHARACTER specifiers
     name_var: str = ""
     sequential_var: str = ""
@@ -495,6 +522,18 @@ class CppInquireStmt(CppStatement):
     blank_var: str = ""
     formatted_var: str = ""
     form_var: str = ""
+    # Round-25 audit, F4: these four are CHARACTER-valued INQUIRE queries and
+    # were absent from this node entirely, so the lowering (a field-by-field
+    # constructor) and the emitter (two literal sink lists) both dropped them
+    # and `INQUIRE(UNIT=17, ACTION=ACT, ...)` emitted a bare `inquire(17)`.
+    # The runtime inquiry builder gains matching sinks; OPEN already had the
+    # same four, which is why they worked there and not here.
+    action_var: str = ""
+    position_var: str = ""
+    delim_var: str = ""
+    pad_var: str = ""
+    unformatted_var: str = ""
+    stream_var: str = ""
     err_label: Optional[int] = None
     iostat_var: Union[str, 'CppExpression'] = ""
 
@@ -540,6 +579,10 @@ class CppWhereStmt(CppStatement):
     loop_bound: str = ""              # _f2c_where_n = <this expression> (empty = nested WHERE)
     mask_var: str = ""                # element-wise mask expression (inside the loop)
     loop_var: str = "_f2c_wi"         # loop index variable name
+    # The file's INTEGER width: the loop index and trip count are default-kind
+    # INTEGERs, named explicitly (f2c_i4 / f2c_i8) since the emitter builds
+    # that declaration as text.
+    int_width: int = 4
     body: List[CppStatement] = field(default_factory=list)
     elsewhere: List['CppElsewhere'] = field(default_factory=list)
 
@@ -549,6 +592,56 @@ class CppElsewhere:
     """ELSEWHERE [mask] branch within a WHERE construct."""
     mask: Optional[str] = None        # mask expression (None = ELSEWHERE)
     body: List[CppStatement] = field(default_factory=list)
+
+
+# ── Statement-body attributes: the authority for "which CppIR attributes hold
+# a nested body" ─────────────────────────────────────────────────────────
+#
+# The CppIR counterpart of HIR's CONSTRUCT_BODY_ATTRS, and the field-name view
+# of the check in src/cpp_ir/validation._stmt_child_bodies.  A walker that
+# rewrites bodies needs the ATTRIBUTE NAME (to assign the rewritten list
+# back), which is why this yields names rather than lists.
+#
+# It lives here, beside the dataclasses, for the same reason the HIR one does:
+# the layer that owns the node shape must be where "which fields are bodies"
+# is decided.  Round-21 audit findings H-7/H-8 were two walkers in
+# src/cpp_ir/transform.py that spelled their own list and never descended into
+# CppWhereStmt — so a GOTO inside a WHERE body was invisible to the WRITE-hoist
+# guard, and a duplicate declaration inside one survived dedup.
+#
+# tests/unit/test_cpp_stmt_body_attrs.py re-derives this by reflection and
+# fails when a container class gains a body field that is not listed.
+_BODY_ATTRS_BY_CLASS = {
+    "CppCompound": ('stmts',),
+    "CppFor": ('body',),
+    "CppWhile": ('body',),
+    "CppForallStmt": ('body',),
+    "CppLambda": ('body',),
+    "CppIf": ('then_body', 'else_body'),
+    "CppWhereStmt": ('body', 'elsewhere'),
+    "CppElsewhere": ('body',),
+    "CppSwitch": ('cases',),          # a list of CppCase, each with .body
+    "CppCase": ('body',),
+}
+
+CPP_CONTAINER_CLASSES = tuple(_BODY_ATTRS_BY_CLASS)
+
+
+def cpp_stmt_body_attrs(stmt: object) -> Tuple[str, ...]:
+    """The attribute names of *stmt* that hold nested statement lists.
+
+    Empty for a leaf statement.  Use with ``getattr``/``setattr`` so a walker
+    never names a body field itself::
+
+        for attr in cpp_stmt_body_attrs(s):
+            children = getattr(s, attr, None) or []
+            setattr(s, attr, walk(children))
+    """
+    for cls_name, attrs in _BODY_ATTRS_BY_CLASS.items():
+        cls = globals().get(cls_name)
+        if cls is not None and isinstance(stmt, cls):
+            return attrs
+    return ()
 
 
 @dataclass
@@ -565,6 +658,9 @@ class CppForallStmt(CppStatement):
     indices: List['CppForallIndex'] = field(default_factory=list)
     mask_var: Optional[str] = None     # mask expression variable
     body: List[CppStatement] = field(default_factory=list)
+    # The file's INTEGER width — the loop indices are default-kind INTEGERs
+    # whose declaration the emitter builds as text.
+    int_width: int = 4
 
 
 @dataclass
@@ -580,7 +676,7 @@ class CppForallIndex:
 # Serialization helpers (architecture audit M-4)
 # ═══════════════════════════════════════════════════════════════════
 
-def _dataclass_to_dict(obj) -> dict:
+def _dataclass_to_dict(obj: Any) -> Any:
     """Recursively convert a dataclass instance to a plain dict.
 
     Each dict includes ``__type__`` set to the class name.

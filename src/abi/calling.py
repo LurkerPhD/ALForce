@@ -6,10 +6,13 @@ This module provides parameter name mangling and the void* dereference
 block expansion used in every generated function body.
 """
 
+from typing import Any, Iterable, List, Optional, Set, Tuple
+
 from src.abi.mangle import DEFAULT_TARGET
+from src.cpp_ir.nodes import CppParam
 
 
-def needs_hidden_char_len(is_assumed_char: bool, cpp_type) -> bool:
+def needs_hidden_char_len(is_assumed_char: bool, cpp_type: Any) -> bool:
     """True when a dummy parameter reserves a hidden CHARACTER length slot.
 
     The Fortran ABI passes a string length after every CHARACTER argument
@@ -39,7 +42,7 @@ def needs_hidden_char_len(is_assumed_char: bool, cpp_type) -> bool:
     return isinstance(cpp_type, CppStringType) and cpp_type.length > 0
 
 
-def is_hidden_len_param(p) -> bool:
+def is_hidden_len_param(p: CppParam) -> bool:
     """True when a param is the hidden CHARACTER length slot.
 
     The generated slot is named ``_f2c_len_<name>`` (this module owns the
@@ -78,7 +81,8 @@ def hidden_len_safe_name(visible_safe_name: str) -> str:
     return f"{hidden_len_param_name(visible_safe_name)}_safe"
 
 
-def param_void_ptr_name(p, used_names: set = None) -> str:
+def param_void_ptr_name(p: CppParam,
+                        used_names: Optional[Set[str]] = None) -> str:
     """Return the void* parameter name (with _p_ prefix)."""
     if p.name:
         base = f"_p_{p.name}"
@@ -98,14 +102,14 @@ def param_void_ptr_name(p, used_names: set = None) -> str:
     return base
 
 
-def _safe_param_name(p) -> str:
+def _safe_param_name(p: CppParam) -> str:
     """Return the C++-safe name for a parameter, using cpp_name if available."""
     if p.cpp_name:
         return p.cpp_name
     return DEFAULT_TARGET.safe_ident(p.name)
 
 
-def expand_void_params(params) -> tuple:
+def expand_void_params(params: Iterable[CppParam]) -> Tuple[List[str], List[str]]:
     """Produce the void* dereference block lines and param declarations.
 
     Returns (deref_lines, decl_lines) where:
@@ -131,7 +135,7 @@ def expand_void_params(params) -> tuple:
         return [], decl_lines
 
     deref_lines = ["// Restore typed references from void*"]
-    used_void_names = set()
+    used_void_names: Set[str] = set()
     _emit_scalar_derefs(void_params, used_void_names, deref_lines)
     _emit_array_derefs(void_params, used_void_names, deref_lines)
     _emit_assumed_char_derefs(assumed_char_params, used_void_names, deref_lines)
@@ -139,7 +143,9 @@ def expand_void_params(params) -> tuple:
     return deref_lines, decl_lines
 
 
-def _emit_scalar_derefs(void_params, used_void_names, deref_lines) -> None:
+def _emit_scalar_derefs(void_params: Iterable[CppParam],
+                        used_void_names: Set[str],
+                        deref_lines: List[str]) -> None:
     """Phase 1: scalar derefs first (other params may depend on them)."""
     from src.cpp_ir.cpp_types import (
         CppArrayType, is_void_cpp_type,
@@ -174,7 +180,8 @@ def _emit_scalar_derefs(void_params, used_void_names, deref_lines) -> None:
             f"= *static_cast<{cpp_type_name}*>({vname});")
 
 
-def _arr_view_deref(p, safe_pname, vname, elem_type, n, extent_args) -> str:
+def _arr_view_deref(p: CppParam, safe_pname: str, vname: str,
+                    elem_type: str, n: int, extent_args: str) -> str:
     """Build an ``f2c::arr`` view deref line, incl. non-standard lower bounds."""
     from src.type_mapping import arr_type_name
     lbs = getattr(p.type, 'lower_bounds', []) or []
@@ -190,7 +197,9 @@ def _arr_view_deref(p, safe_pname, vname, elem_type, n, extent_args) -> str:
             f"std::array<int, {n}>{{{extent_args}}});")
 
 
-def _emit_array_derefs(void_params, used_void_names, deref_lines) -> None:
+def _emit_array_derefs(void_params: Iterable[CppParam],
+                       used_void_names: Set[str],
+                       deref_lines: List[str]) -> None:
     """Phase 2: array derefs (scalar deps already available)."""
     from src.cpp_ir.cpp_types import (
         CppArrayType, is_void_cpp_type,
@@ -238,8 +247,9 @@ def _emit_array_derefs(void_params, used_void_names, deref_lines) -> None:
             _arr_view_deref(p, safe_pname, vname, elem_type, n, dim_exprs))
 
 
-def _emit_assumed_char_derefs(assumed_char_params, used_void_names,
-                              deref_lines) -> None:
+def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
+                              used_void_names: Set[str],
+                              deref_lines: List[str]) -> None:
     """Deref assumed-CHARACTER params with a hidden-length fixup."""
     from src.type_mapping import (
         fstring_view_type_name, f2c_len_type_name, resolve_len_name,

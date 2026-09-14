@@ -32,14 +32,14 @@ EquivalenceGroup {
 ### Union Strategy
 ```cpp
 union {
-    f2c_real a;
-    f2c_real b;
+    f2c_r4 a;
+    f2c_r4 b;
 } equiv_0_;
 ```
 
 ### Offset Strategy (for arrays)
 ```cpp
-f2c_real equiv_buf_[10];  // sized to max offset
+f2c_r4 equiv_buf_[10];  // sized to max offset
 #define a (equiv_buf_[0])
 #define b (equiv_buf_[0])
 #define y (equiv_buf_[3])

@@ -51,12 +51,23 @@ struct implied_do {
     implied_do(int s, int e, int st, Func f)
         : start(s), end(e), step(st), func(f) {}
 
-    // Recursively flatten and call visitor for each leaf value
+    // Recursively flatten and call visitor for each leaf value.  Walks in the
+    // stride's own direction: an implied-DO with a negative step
+    // ``(A(I), I=5,1,-1)`` descends from start to end (audit round 12 F8 —
+    // previously the ascending-only ``<=`` loop never ran and emitted NOTHING).
     template<typename Visitor>
     void for_each(Visitor&& visit) const {
-        for (int _i = start; _i <= end; _i += step) {
-            decltype(auto) val = func(_i);
-            visit_implied_value(val, visit);
+        if (step == 0) return;
+        if (step > 0) {
+            for (int _i = start; _i <= end; _i += step) {
+                decltype(auto) val = func(_i);
+                visit_implied_value(val, visit);
+            }
+        } else {
+            for (int _i = start; _i >= end; _i += step) {
+                decltype(auto) val = func(_i);
+                visit_implied_value(val, visit);
+            }
         }
     }
 };
@@ -88,9 +99,16 @@ struct implied_do_ref {
 
     template<typename Visitor>
     void for_each(Visitor&& visit) const {
+        if (step == 0) return;
         var = start;
-        for (; var <= end; var += step) {
-            visit(var);
+        if (step > 0) {
+            for (; var <= end; var += step) {
+                visit(var);
+            }
+        } else {
+            for (; var >= end; var += step) {
+                visit(var);
+            }
         }
     }
 };

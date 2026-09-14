@@ -6,6 +6,8 @@ ALLOCATABLE/TARGET) instead of deferring all error detection to the
 backend C++ compiler.
 """
 
+import pytest
+
 from src.passes.cray_pointer_resolver import CrayPointerResolverPass
 from src.passes.infrastructure import PassContext
 from src.hir.nodes import (
@@ -66,6 +68,21 @@ class TestCrayPointerChecks:
         r = CrayPointerResolverPass().run(ctx, {})
         assert "W031" in _codes(r)
 
+    @pytest.mark.parametrize("name,size", [
+        ("f2c_i1", 1), ("f2c_i2", 2),
+        ("f2c_i4", 4), ("f2c_i8", 8), ("f2c_i16", 16),
+    ])
+    def test_pointer_declared_integer_kinds_no_warning(self, name, size):
+        # W031 says "must be an integer variable" — every INTEGER kind
+        # satisfies it.  The local kind list used to miss f2c_i1/f2c_i16
+        # (audit round 17 F-5: a drifted copy of
+        # cpp_types.is_integer_cpp_type).
+        ptr = _sym("ptr", cpp_type=CppFundamentalType(name, size))
+        pointee = _sym("a", is_array=True)
+        ctx = _make_unit_ctx({("p", "a"): "ptr"}, pointer=ptr, pointee=pointee)
+        r = CrayPointerResolverPass().run(ctx, {})
+        assert "W031" not in _codes(r)
+
     def test_pointer_array_warns(self):
         from src.cpp_ir.cpp_types import CppArrayType
         ptr = _sym("ptr", is_array=True,
@@ -105,7 +122,7 @@ class TestCrayPointerResolverEndToEnd:
         pointee = _sym("a", is_array=True,
                        cpp_type=CppFundamentalType("f2c_real", 8))
         ctx = _make_unit_ctx({("p", "a"): "ptr"}, pointer=ptr, pointee=pointee)
-        r = CrayPointerResolverPass().run(ctx, {})
+        CrayPointerResolverPass().run(ctx, {})
         sym = ctx.global_symbols["a"]
         assert sym.is_cray_pointee is True
         assert sym.cray_pointer_name == "ptr"

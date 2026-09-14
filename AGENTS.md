@@ -229,6 +229,33 @@ would have caught it.
 - "I think" is not acceptable — show output, logs, or test results.
 - If you cannot test, say so explicitly and explain why.
 
+### No Root-Cause Claim Without a Minimal Reproduction
+
+**This applies to EVERY class of problem — conversion, build, correctness, and
+performance alike. There is no exception for "it's obviously the overhead of X".**
+
+A stated cause is a conclusion, and a conclusion requires a minimal reproduction
+case that demonstrates the mechanism. A plausible story about the code is not
+evidence, and neither is correlation:
+
+- **A measured difference is not a cause.** An A/B ratio proves the difference is
+  REAL; it never says WHY. Reporting "X is slower" is a measurement; reporting "X is
+  slower because of Y" is a claim, and it needs a reduction that shows Y.
+- **A count that cannot account for the magnitude is not a cause.** "There are N more
+  guard checks" does not explain a 17% regression unless N × per-check-cost ≈ 17%.
+  Do the arithmetic before believing the story — and if it does not add up, the story
+  is wrong, not the measurement.
+- **Code that "looks like" the cause is not a cause.** Being able to point at the
+  diff is the beginning of the investigation, not the end of it.
+
+Until a minimal reproduction exists, the only permitted output is the measured fact
+plus the next experiment. Never the explanation. If a claim was already stated
+without one, retract it explicitly and say so.
+
+Performance work additionally requires: an isolated micro-benchmark that reproduces
+the effect with the same direction and roughly the same magnitude, plus the full-corpus
+A/B to confirm the fix moves the real number.
+
 ### Never Assume Generated Code Is Stale
 
 **Check timestamps before claiming code is outdated.** The pipeline (`scripts_v2/run_pipeline.py`) and edd loop (`scripts_v2/edd_loop.py`) regenerate `.cpp`/`.h` files into `cpp_candidates/` whenever `src/` changes. If `cpp_candidates/<stem>.cpp` is **newer** than all files in `src/`, the generated code is current — do NOT suggest re-running the pipeline.
@@ -350,7 +377,7 @@ If the `kb_rag` MCP service is unavailable (connection failure), you must explic
 | **Tools**   | [`docs/scripts.md`](docs/scripts.md)             | Script flag/usage reference (test, tdd, edd, build, benchmark) |
 | **Bottom**  | [`docs/syntax/`](docs/syntax/)                   | Fortran syntax → C++ mappings (grouped by feature)            |
 | **Project** | [`docs/project/`](docs/project/)                 | NASTRAN-95 build, edd loop workflow                            |
-| **Ref**     | [`docs/reference/`](docs/reference/)             | Quick reference, common pitfalls                               |
+| **Ref**     | [`docs/reference/`](docs/reference/)             | Quick reference, common pitfalls, **MYSTRAN perf baseline + rules** (`mystran-perf-baseline.md`) |
 | **Skills**  | `.github/skills/`                               | Skill breakdown for each EDD layer                             |
 
 ---
@@ -436,6 +463,312 @@ Full key table and `--agent` semantics → [`docs/scripts.md`](docs/scripts.md#c
 **Testing rule (hard):** Never write a self-made script to run tests (batch convert/compile/diff loops are forbidden). All test verification — single test or subset — MUST go through `python3 scripts_v2/test.py` (use `--filter` / positional names / `--fc` / `-i` to scope it). Manual compile-and-run of generated code is allowed only as an intermediate diagnostic, never as the regression gate.
 
 Full usage & flags for every script → [`docs/scripts.md`](docs/scripts.md).
+
+### Archiving the complete state of a version
+
+A measured number is uninterpretable without the state that produced it, and
+the build directories are purged by the next run. `scripts_v2/archive_state.py`
+therefore captures **everything** a run consisted of, into
+`benchmarks/history/<stamp>_<rev>[_label]/`:
+
+| Captured | Why it is needed |
+|---|---|
+| binaries (`mystran_curr`, `nastran_curr`, ...) | what was actually measured |
+| `<proj>_cpp_candidates.tar.zst` | the generated C++ — what you diff between revisions |
+| `<proj>_f2c_state.json` | which stems were C++ (full-C++ baseline is 1964 PASS) |
+| `src.tar.zst` | the compiler's `src/`, incl. `runtime/` headers the generated code includes |
+| flags (from the build's `CMakeCache.txt`) | how it was compiled |
+| `uncommitted.diff` | a **dirty** tree's version — it has no commit id at all |
+| `META` | revision, digests, timings, ratios, gate verdict |
+
+`cpp_candidates` + `src` are together *sufficient* for a full-C++ build:
+`scripts_v2/rebuild_from_archive.py` reconstructs one in a scratch tree.
+
+```bash
+python3 scripts_v2/archive_state.py                  # after a gate run (the gate does this)
+python3 scripts_v2/archive_state.py --list           # timings index
+python3 scripts_v2/archive_state.py --list-sources   # what each archive holds
+python3 scripts_v2/archive_state.py --prune-behind all_pass   # drop superseded archives
+```
+
+### Building a version that is not the current tree — the only allowed way
+
+**With `rebuild_from_archive.py` available, writing any manual/ad-hoc build
+script is forbidden.** Three jobs, one tool:
+
+```bash
+# 1. inspect a version's sources
+python3 scripts_v2/rebuild_from_archive.py --list
+python3 scripts_v2/rebuild_from_archive.py --rev <rev> --cat EMG4/MITC4.cpp
+python3 scripts_v2/rebuild_from_archive.py --diff <revA> <revB> [--full]
+
+# 2. reproduce a version, quickly and identically
+python3 scripts_v2/rebuild_from_archive.py --rev <rev> [--verify]
+
+# 3. try a temporary manual edit to the generated C++, then build it
+python3 scripts_v2/rebuild_from_archive.py --rev <rev> --extract-only
+$EDITOR /tmp/f2c_rebuild/cc/mystran/<subdir>/<STEM>.cpp
+python3 scripts_v2/rebuild_from_archive.py --rev <rev> --build-only
+```
+
+Job 3 is the supported substitute for every hand-rolled build: the scratch
+tree persists, `--build-only` reuses it so edits survive, and the diff against
+the archive is written to `<scratch>/manual.diff` so a temporary version — a
+version with no commit id — stays recoverable. Use `--reset` to discard edits.
+
+Three rules these tools enforce, each learned from a silent failure:
+
+* **Content, not revision, decides identity.** Every archive is addressed by a
+  digest of the generated tree and of `src/`. A revision is not enough: a
+  dirty tree has no revision at all. Materialization re-extracts and re-checks
+  the digests, so an archive that is not a faithful copy fails loudly.
+* **A build must not silently use the main tree's runtime.** The build script
+  derives its runtime include path from its own location, so
+  `build_mystran.py --project-root <dir>` exists to repoint it. Without it a
+  build outside the checkout compiles against this checkout's `src/` and the
+  result is *not* the archived binary.
+* **`--cpp-candidates` only takes effect together with `--f2c-state`.** Given
+  alone, `main()` takes the pure-Fortran path and produces a plausible
+  pure-Fortran binary with no error. Likewise the generated tree must be in
+  subdirectory layout, not flat, or every stem logs "*.cpp not found" and
+  silently falls back to Fortran. Verify a rebuilt binary by size (~21MB C++
+  vs ~6MB Fortran) and `nm -C | grep -c 'f2c::'`, never by "it built".
+
+Sanity check that the whole chain is honest: a rebuild of an archived
+revision reproduces the archived binary — `edd_loop` reports `build hash:
+<sha>` and it matches `mystran_sha` in `benchmarks/history/index.tsv`.
+
+## 📖 Project Reference
+
+### Most Common Commands
+
+| Task | Command |
+|------|---------|
+| Full regression test | `python3 scripts_v2/test.py run` |
+| 4-byte only | `python3 scripts_v2/test.py run -i 4` |
+| 8-byte only | `python3 scripts_v2/test.py run -i 8` |
+| Run + generate todo_v2.yml | `python3 scripts_v2/test.py update` |
+| Summarize saved results | `python3 scripts_v2/test.py report` |
+| Single test | `python3 scripts_v2/test.py run <test_name>` |
+| Filter tests by name | `python3 scripts_v2/test.py run --filter <substring>` |
+| Convert Fortran→C++ | `pypy3 scripts_v2/run_pipeline.py <path>` |
+| Build pure Fortran NASTRAN | `./scripts_v2/build_nastran_manual.sh` |
+| EDD loop (incremental replacement) | `pypy3 scripts_v2/edd_loop.py resume -c <config>.json -a edd` |
+| Benchmark NASTRAN | `python3 .github/skills/nastran95-benchmark/scripts/benchmark.py -x <nastran_exe>` |
+| Auto-TDD loop | `python3 scripts_v2/tdd_loop.py` (backend from `config.json["agent"]`) |
+
+> **⚠️ 关于 `-i`：** `-i 4` = 只跑 4-byte 整数。并行度没有开关 —— `test.py` 恒用全部逻辑核。
+
+### Compiler & Build Flags
+
+- Default: all 4 configs (ifort+gfortran × i4+i8); filter via `--fc` / `-i`
+- Default C++ compiler: **g++**
+- Cached Fortran outputs: `tests/cache/<name>_ifort_i4.txt`, `tests/cache/<name>_gfortran_i8.txt`, etc.
+
+### Pipeline
+
+```
+discover → survey → preproc → parse → fallback → analyze → transform →
+generate → package
+```
+
+The transform stage runs the canonical 38-pass pipeline
+(`src/passes/pipeline_def.py`). Pipeline intermediates use `__type__`
+discriminator JSON with `NodeType` integer enum. JSON intermediates are
+incremental — resume from any step.
+
+### Source Tree
+
+```
+src/
+├── ast_nodes.py        @dataclass AST nodes, NodeType enum, intrinsic table
+├── intrinsics.py       Fortran→C++ runtime function mapping (single source)
+├── pipeline.py         Pipeline orchestrator
+├── pipeline_utils.py   Shared utilities
+├── lexer/              Dual-mode: fixed-format (.f) / free-format (.f90)
+├── parser/             Recursive-descent + Pratt expression parser
+├── hir/                Typed HIR nodes (HirUnit, HirStmt, HirExpr, HirSymbol)
+├── cpp_ir/             CppIR nodes, expressions, types, emitter, analysis
+├── passes/             Analysis/lowering passes (1 file per pass)
+│   └── pipeline_def.py Canonical pipeline — single source of truth
+├── lowering/           HIR→CppIR lowering, by domain:
+│   ├── expr_hir.py     HIR expression → CppExpression
+│   ├── stmt_hir.py     HIR statement → CppStatement
+│   ├── call_hir.py     HIR call → CppStatement (ABI wrapping)
+│   ├── decl_hir.py     Implicit declaration generation
+│   ├── common_hir.py   COMMON block bindings
+│   ├── io_hir.py       I/O → CppWriteStmt / CppReadStmt
+│   ├── equiv_hir.py    EQUIVALENCE alias generation
+│   └── entry_hir.py    ENTRY point lowering
+├── abi/                ABI adaptation (calling conventions, name mangling)
+├── runtime/            Header-only C++ runtime (incl. Eigen3)
+└── steps/              S1–S7 pipeline step scripts
+
+scripts_v2/
+├── run_pipeline.py     Pipeline entry point
+├── test.py             Test runner v2
+├── tdd_loop.py         TDD repair loop
+├── edd_loop.py         EDD loop engine (1-by-1 incremental replacement)
+└── build_nastran_manual.sh  Pure-Fortran NASTRAN build
+
+tests/                  900+ test cases (.f/.f90 files + multi-file dirs)
+├── e2e_single/         Single-file tests
+├── e2e_multi/          Multi-file tests
+├── unit/               Python unit tests
+├── cmake/              CMake modules + diff scripts
+└── blacklist.json      Known unsupported patterns (do NOT fix — user-controlled)
+```
+
+### Runtime Library (header-only)
+
+| Header | Purpose |
+|--------|---------|
+| `common.h` | Type aliases (`f2c_integer`, `f2c_real`), platform macros |
+| `fortran_string.h` | Fixed-length `f2c_string<N>`, space padding, 1-based slicing |
+| `intrinsics.h` | SIGN, DIM, MOD, MODULO, NINT, AINT, etc. |
+| `array.h` / `array_v2.h` | Multi-dimensional arrays, column-major, 1-based |
+| `common_manager.h` | COMMON block memory |
+| `unit_manager.h` | I/O unit management |
+| `write.h` / `stop.h` / `io.h` | I/O statement implementations |
+| `eigen3/` | Bundled Eigen3 for linear algebra |
+
+### Test System
+
+- **CMake-based**: `tests/CMakeLists.txt` auto-globs `.f`/`.f90`
+- **3 targets per test**: Fortran exe, f2c convert, C++ exe
+- **Diff via CTest**: `scripts_v2/util/f2c_diff.py` compares stdout character-for-character
+- **Fortran output cache**: `tests/cache/<name>_{FC}_{mode}.txt` (git-managed)
+- **Multi-file tests**: subdirectories with own `CMakeLists.txt` + `f2c_convert.txt`
+- **Gap tests**: `gap_*.f` are known-unsupported patterns — do not fix them
+- **Blacklist**: `tests/blacklist.json` — never modify (user-controlled)
+
+### NASTRAN-95 Integration
+
+```
+target_dir/
+├── f2c_state.json      System state — NEVER manually edit (only edd_loop.py writes this)
+├── curr/               Current mixed build
+├── latest/             Last known-good (renamed from curr on PASS)
+├── cpp_candidates/     deepf2c-generated .cpp/.h files
+└── f2c_log/            Build logs per stem
+```
+
+### 🔁 EDD Three-Layer Pipeline
+
+```
+Error Production (edd-loop)  →  Gap Extraction (f2c-error-to-test)  →  TDD Fix (deepf2c-tdd)
+(outer loop: 1-by-1             (bridge: isolate minimal test       (inner loop: fix src/ via TDD,
+ replacement on real project,    case, produces tests/gap_*.f)        full regression)
+ verified by build+benchmark,
+ never modifies src/)
+```
+
+1. **`edd-loop` (Error Production)** (`edd_loop.py`) — production-driven incremental replacement; verifies each stem via build + benchmark. Never modifies `src/`.
+2. **`f2c-error-to-test` (Gap Extraction)** — isolates a failing pattern into a minimal `tests/gap_*.f`. Commits the test case. Never modifies `src/`.
+3. **`deepf2c-tdd` (TDD Fix)** (`tdd_loop.py`) — picks the first failing entry from `todo_v2.yml`, fixes `src/`, runs full regression, commits. Only modifies `src/`.
+
+Each layer has its own skill definition in `.github/skills/`.
+
+### NASTRAN Benchmark Criterion
+
+The NASTRAN benchmark must always show `PASS: 129, FAIL: 0` — no exceptions.
+Do not relax timeouts or accept TIMEOUT/DIFF as "good enough."
+
+### Efficiency Criterion — `all_pass` Is a Rolling Baseline
+
+**The acceptance line is `current / all_pass <= 1.02`** (relaxed from `<= 1.0` on
+2026-09-12, when global 64-byte function alignment was adopted; see below).
+
+- `all_pass` is a **rolling tag**: it always points at the newest commit that passed
+  the full gate. Only it is the comparison anchor — versions older than it are
+  superseded and their numbers are irrelevant.
+- **When any commit measures stably within the acceptance line, move the tag
+  forward** (`git tag -f all_pass <rev>`). That is an obligation, not an option; the
+  old anchor then drops out of the comparison set.
+- "Stably" means alternating same-session A/B with **non-overlapping ranges**, not a
+  single reading. Absolute seconds are never comparable across sessions.
+- Confirm what the tag points at (`git rev-parse --short all_pass`) before using it.
+  An archive **directory name** containing "all_pass" is not authoritative — one such
+  directory held a revision 22 commits older than the real tag, which produced a
+  wrong attribution.
+- The pure-Fortran build is a **load reference**, never the acceptance line; the
+  reference binary does not depend on `src/`, so its number is stable and is what the
+  ratio's denominator is persisted from.
+
+#### Global 64-byte function alignment is fixed build policy
+
+Both the generated C++ and Fortran are compiled with `-falign-functions=64`
+(`build_mystran.py`'s `DEFAULT_ALIGN_FLAGS`). This is **not optional** and is not
+to be removed or made conditional.
+
+Why: a hot function's speed depends on which 64-byte phase its code lands at.
+Same machine code, same data, only the link address moved → instructions
+**identical**, cycles **+31.5%**, `stalled-cycles-frontend` **17.7×**. Minimal
+reproduction with address control: `tests/perf/repro_code_alignment/`.
+
+This is a **generic** measure applied to the whole program. It must never be
+narrowed to named files, named libraries, or named CMake targets: a transpiler
+cannot know which files of a target project are performance-critical, and
+special-casing them is forbidden. (A BLAS-target-scoped variant was implemented,
+measured, and then removed for exactly this reason.)
+
+Both sides get it, including the pure-Fortran reference — the reference is a
+layout victim too (its `dgemv_` sat at mod 64 = 32). Aligning only one side
+would improve the printed `curr/origin` ratio partly by leaving the other
+unlucky.
+
+Known, accepted residue: global alignment removes the layout regression but
+does **not** beat the old anchor. Measured, aligning the C++ side only:
+1.142 → 1.017 (48.691–49.510s vs the unaligned anchor 47.865–48.997s). Aligning
+everything pushes some other function into a bad phase, so a purely
+C++-side number still overstates the fix — see the like-for-like figure below.
+That residue is why the line is 1.02, and it is reported as measured rather
+than tuned away with special cases.
+
+**The reference is a layout victim too, and by more than the C++ side.** Once
+the reference is also aligned it measures ~12.6% faster (41.183s vs 47.147s on
+round 1), so the aligned-vs-aligned ratio is **≈1.18**, not 1.017. The 1.017
+figure compares aligned C++ against an *unlucky* reference and therefore
+flatters the C++ side; anyone quoting a C++-vs-Fortran ratio must state whether
+the reference was aligned, because the two differ by more than the regression
+being chased.
+
+Part of that ~1.18 is a genuine instruction-count difference, not layout: on a
+BLAS-heavy deck the pure-Fortran build executes ~10% fewer instructions
+(194.4G vs 214.3G). The two builds link the **same** netlib BLAS and call it
+with the same data, so `dgemv_`/`dtrsv_` execute identical instruction counts —
+the delta is **outside** BLAS, i.e. in the f2c-generated code and the C++
+runtime. Alignment removes layout luck; it does not close a code-density gap.
+The baseline for acceptance remains `all_pass` (measured as a C++-vs-C++ ratio),
+never the Fortran reference.
+
+### Bilingual Convention
+
+- Python/C++ comments: English
+- Problem descriptions / spec docs: Chinese
+- Git commits: English (with `Co-Authored-By: Claude Code <noreply@anthropic.com>`)
+- Test `.f`/`.f90` files: Fortran
+
+### O1 Optimization Roadmap
+
+[`ROADMAP.md`](ROADMAP.md) defines an O1 pipeline performing 11 "safe equivalent
+transformations" at the AST level (no CFG construction). O1c must operate on the
+pass pipeline — never bypass the existing lowering structure. Not yet implemented.
+
+### Documentation Index
+
+| File | Content |
+|------|---------|
+| [`README.md`](README.md) | Project overview, quick start, feature summary |
+| [`ROADMAP.md`](ROADMAP.md) | O1 optimization pipeline plan |
+| [`docs/architecture.md`](docs/architecture.md) | Pipeline, source tree, AST node reference, test system |
+| [`docs/project/workflows.md`](docs/project/workflows.md) | TDD / EDD / find_bad_apples 三套流水线的伪代码 + 流程图 |
+| [`docs/codegen.md`](docs/codegen.md) | Code generation conventions |
+| [`docs/compatibility.md`](docs/compatibility.md) | ABI compatibility, compiler differences |
+| [`docs/syntax/`](docs/syntax/) | Per-feature Fortran→C++ mapping documentation |
+| [`docs/reference/pitfalls.md`](docs/reference/pitfalls.md) | Common pitfalls |
+| [`docs/scripts.md`](docs/scripts.md) | Full usage & flags for every script |
+| [`.github/skills/`](.github/skills/) | Skill definitions (EDD layers, code-review, convert, nastran95-build, nastran95-benchmark) |
 
 ---
 

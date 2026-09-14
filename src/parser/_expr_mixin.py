@@ -8,7 +8,7 @@ monolithic parser.py as part of P0-C2a (architecture audit).
 Mixed into ``FortranParser`` via multiple inheritance.
 """
 
-from typing import Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 from src.lexer.lexer import TokenKind
 from src.ast_nodes import (
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
@@ -16,13 +16,54 @@ from src.ast_nodes import (
     ASTNode,
 )
 
+if TYPE_CHECKING:
+    from src.lexer.lexer import Token
 
-class _ExprMixin:
+
+class _ExprHost:
+    """The host contract this mixin requires — declared, not just documented.
+
+    The docstring below used to describe these methods in prose ("the host
+    class must provide ..."), which no checker could verify: mypy saw
+    ``self.peek()`` on a class that never defines ``peek`` and reported 88
+    missing attributes.  Declaring them here makes the requirement
+    machine-checked — a host that stops providing one fails at the type level,
+    and the mixin's own body type-checks against this contract.
+
+    The bodies are unreachable: ``_ExprMixin`` is only ever used as a mixin
+    (``FortranParser(_ExprMixin, ...)``), so the concrete methods on the host
+    win by MRO and these are never called.  They exist for the type checker.
+    """
+
+    def peek(self) -> "Token":
+        raise NotImplementedError
+
+    def advance(self) -> "Token":
+        raise NotImplementedError
+
+    def expect(self, kind: TokenKind, value: Optional[str] = None) -> "Token":
+        raise NotImplementedError
+
+    def match(self, kind: TokenKind, value: Optional[str] = None) -> bool:
+        raise NotImplementedError
+
+    def _try_parse_implied_do(self) -> Optional[Any]:
+        raise NotImplementedError
+
+    def _make_member_array_ref(self, target: Any, member: str,
+                               args: Any) -> Any:
+        raise NotImplementedError
+
+
+class _ExprMixin(_ExprHost):
     """Expression parsing mixin — Pratt precedence climbing.
 
     Requires the host class to provide:
       - self.peek(), self.advance(), self.match(), self.expect()
-      - self._try_parse_implied_do()
+      - self._try_parse_implied_do(), self._make_member_array_ref()
+
+    This contract is declared as ``_ExprHost`` above so the type checker
+    enforces it; the names are listed here for a human reader.
     """
 
     # Operator precedence (higher = tighter binding)
@@ -85,7 +126,8 @@ class _ExprMixin:
 
         return left
 
-    def _parse_expression_primary(self, stop_at_logical, min_prec):
+    def _parse_expression_primary(self, stop_at_logical: bool,
+                                  min_prec: int) -> Optional[ASTNode]:
         """Parse the leading primary (or parenthesized/unary expression)."""
         tok = self.peek()
         if tok.kind == TokenKind.DELIMITER and tok.value == "(":
@@ -115,7 +157,7 @@ class _ExprMixin:
             return UnaryOp(op=".NOT.", operand=operand)
         return self.parse_primary()
 
-    def _parse_member_suffix(self, left):
+    def _parse_member_suffix(self, left: ASTNode) -> ASTNode:
         """Parse a ``%``/``.`` member-access chain with optional array suffix."""
         self.advance()  # consume % or .
         member_name = ""
@@ -175,7 +217,7 @@ class _ExprMixin:
             name += _part
         return name
 
-    def _maybe_substring_suffix(self, result) -> ASTNode:
+    def _maybe_substring_suffix(self, result: ASTNode) -> ASTNode:
         """Wrap *result* in a SubstringRef when a ``(lo:hi)`` suffix follows."""
         if not self.match(TokenKind.DELIMITER, "("):
             return result
@@ -188,12 +230,21 @@ class _ExprMixin:
         self.expect(TokenKind.DELIMITER, ")")
         return SubstringRef(target=result, start=start, end=end)
 
-    def _parse_multi_dim_range(self, name, first) -> ASTNode:
+    def _parse_multi_dim_range(self, name: str,
+                               first: Optional[ASTNode]) -> ASTNode:
         """Parse ``name(first:second[, dim...])`` multi-dim range array ref."""
         self.advance()  # consume ':'
-        indices = []
-        first_range = [first if first is not None
-                       else Literal(value=1, lit_type="INTEGER")]
+        # Heterogeneous by construction and by the AST contract
+        # (``ArrayRef.indices: list``): each element is either a single
+        # subscript expression or a nested bound list ``[lo, hi(, step)]``
+        # whose entries are expressions or None for a bare ':'.  ``Any`` is
+        # the accurate element type for that union of shapes.
+        indices: List[Any] = []
+        # A bare ':' lower bound stays None (not a fabricated literal 1): the
+        # array's OWN declared lower bound must resolve it — a non-1-lb array
+        # A(0:9,3), A(:,k) reads rows 0..9 (audit round 12 F5).  A fabricated
+        # 1 is indistinguishable from an explicit ``1:`` at lowering time.
+        first_range = [first if first is not None else None]
         second = self.parse_expression()
         first_range.append(second if second is not None else None)
         if self.match(TokenKind.DELIMITER, ":"):
@@ -208,8 +259,7 @@ class _ExprMixin:
             if self.match(TokenKind.DELIMITER, ":"):
                 self.advance()
                 dim_hi = self.parse_expression()
-                dim_range = [dim_lo if dim_lo is not None
-                             else Literal(value=1, lit_type="INTEGER")]
+                dim_range = [dim_lo if dim_lo is not None else None]
                 dim_range.append(dim_hi if dim_hi is not None else None)
                 if self.match(TokenKind.DELIMITER, ":"):
                     self.advance()
@@ -223,13 +273,16 @@ class _ExprMixin:
         self.expect(TokenKind.DELIMITER, ")")
         return ArrayRef(name=name, indices=indices)
 
-    def _parse_paren_call_or_ref(self, name) -> ASTNode:
+    def _parse_paren_call_or_ref(self, name: str) -> ASTNode:
         """Parse a parenthesized primary: call, array ref, or section range."""
         if self.match(TokenKind.DELIMITER, ":"):
             self.advance()  # consume ':'
             # Fortran section shorthand: B(:j1) / B(:) / B(::stride),
-            # and multi-dim sections like B(:,2) / B(:,:,1).
-            indices = [[Literal(value=1, lit_type="INTEGER")]]  # lo=1
+            # and multi-dim sections like B(:,2) / B(:,:,1).  A bare ':'
+            # lower bound is None (resolved to the array's own lbound at
+            # lowering — audit round 12 F5); a bare scalar dim with no ':'
+            # keeps the fabricated 1 (it is an invalid ``A(,j)`` anyway).
+            indices: List[Any] = [[None]]  # bare ':' lower bound → None
             second = self.parse_expression()
             indices[0].append(second if second is not None else None)
             if self.match(TokenKind.DELIMITER, ":"):
@@ -243,8 +296,7 @@ class _ExprMixin:
                 if self.match(TokenKind.DELIMITER, ":"):
                     self.advance()
                     dim_hi = self.parse_expression()
-                    dim_range = [dim_lo if dim_lo is not None
-                                 else Literal(value=1, lit_type="INTEGER")]
+                    dim_range = [dim_lo if dim_lo is not None else None]
                     dim_range.append(dim_hi if dim_hi is not None else None)
                     if self.match(TokenKind.DELIMITER, ":"):
                         self.advance()
@@ -369,7 +421,7 @@ class _ExprMixin:
 
     def _parse_expression_list(self) -> list:
         """Parse a list of expressions separated by commas, stopping at ) or EOL."""
-        exprs = []
+        exprs: list = []
         depth = 0
         # True right after a top-level ',' — the next ':' opens a NEW
         # subscript triplet and must not swallow the preceding comma-separated

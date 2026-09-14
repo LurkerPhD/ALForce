@@ -13,8 +13,10 @@ spec = importlib.util.spec_from_file_location('v2test_cli_dispatch', V2_TEST)
 v2test = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(v2test)
 
+# Parallelism is deliberately NOT a flag: the runner always uses every
+# logical core, so there is no `jobs` attribute to assert on.
 _RUN_DEFAULTS = dict(names=[], filter='', kind=None, fc=None, i=None,
-                     jobs=None, mode='release', cc='g++', verbose=False,
+                     mode='release', cc='g++', verbose=False,
                      purge=False)
 
 
@@ -59,8 +61,9 @@ def test_run_flags_reach_cmd_run(monkeypatch):
     called = _install_fakes(monkeypatch)
     monkeypatch.setattr(sys, 'argv',
                         ['test.py', 'run', '--fc', 'gfortran', '-i', '8',
-                         '-j', '4', '--mode', 'debug', '-v'])
+                         '--mode', 'debug', '-v'])
     assert v2test.main() == 0
     args = called['run']
-    assert (args.fc, args.i, args.jobs, args.mode, args.verbose) == \
-        ('gfortran', 8, 4, 'debug', True)
+    assert (args.fc, args.i, args.mode, args.verbose) == \
+        ('gfortran', 8, 'debug', True)
+    assert not hasattr(args, 'jobs')

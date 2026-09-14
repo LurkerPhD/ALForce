@@ -17,11 +17,12 @@ at the aliased storage location through the existing single emission path.
 
 from __future__ import annotations
 import re
-from typing import Dict, List, Optional, Any, Set
+from typing import Callable, Dict, List, Optional, Any, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.hir.implicit import default_implicit_base
 from src.hir.nodes import (
-    HirUnitKind, HirDeclaration, HirDataStmt,
+    HirUnit, HirUnitKind, HirDeclaration, HirDataStmt, HirSymbol,
 )
 
 
@@ -45,9 +46,10 @@ class BlockDataPass(Pass):
             # The BLOCK DATA unit's OWN type declarations are authoritative for
             # the COMMON members it initializes (Fortran requires a BLOCK DATA
             # unit to declare the type of every DATA object).  Resolving via
-            # ctx.global_symbols is fragile: unnamed BLOCK DATA units share the
-            # previous unit's scope, so a same-named member may resolve to an
-            # implicit type (e.g. REAL) instead of the declared one.
+            # ctx.global_symbols is fragile: each unit (including unnamed BLOCK
+            # DATA) now has its own symbol scope (round-14 F3 — nameless units
+            # get a synthetic _f2c_unnamed_unit_N scope), so resolving through
+            # the unit map is the robust path.
             unit_types = self._unit_type_map(hu)
 
             # One group per COMMON block declared in this unit.  COMMON and
@@ -98,6 +100,7 @@ class BlockDataPass(Pass):
                     blockdata_inits.append({
                         "common_name": group["common_name"],
                         "unit_name": hu.name or "",
+                        "file_id": hu.file_id,
                         "vars": group["vars"],
                         "inits": data_inits,
                         "target_types": group_type_maps[gidx],
@@ -116,7 +119,7 @@ class BlockDataPass(Pass):
     @classmethod
     def _equiv_alias_map(cls, groups: list,
                          member_names: Set[str],
-                         dims_of) -> Dict[str, tuple]:
+                         dims_of: Callable[[str], Optional[list]]) -> Dict[str, tuple]:
         """Map EQUIVALENCE alias name → (COMMON member, flat base, alias dims).
 
         BLOCK DATA may initialize a variable that shares storage with a
@@ -213,14 +216,15 @@ class BlockDataPass(Pass):
         return flat
 
     @staticmethod
-    def _make_dims_resolver(hu, ctx):
+    def _make_dims_resolver(hu: HirUnit,
+                            ctx: PassContext) -> Callable[[str], Optional[list]]:
         """Build ``name → [(lo, hi), ...]`` from the unit's own declarations,
         falling back to the global symbol table (the semantic authority for
         array dimensions)."""
         from src.hir.nodes import HirDeclaration
         dims_map = {}
 
-        def _dims_of_sym(sym):
+        def _dims_of_sym(sym: HirSymbol) -> Optional[list]:
             if not getattr(sym, 'dimensions', None):
                 return None
             return [(d.lower if d.lower is not None else 1,
@@ -289,14 +293,19 @@ class BlockDataPass(Pass):
             return f"{cm_name}({flat_t + cm_base - 1})"
         return tname
 
-    def _member_info(self, sym, unit_types: Dict[str, str], ctx) -> tuple:
+    def _member_info(self, sym: HirSymbol, unit_types: Dict[str, str],
+                     ctx: PassContext) -> tuple:
         """Resolve (name, fortran_type, dims) for one COMMON member.
 
         Prefers the unit's own declaration, then falls back to the
         (scope-fragile) global symbol lookup.
         """
         vname = sym.name.lower()
-        vtype = sym.fortran_type or "INTEGER"
+        # No declared type: fall to the F77 default implicit rule for the
+        # name's first letter (I-N → INTEGER, else REAL) — the same authority
+        # common_layout uses.  A hardcoded "INTEGER" mislabels every
+        # untyped member whose name starts outside I-N (audit round-18 F-5).
+        vtype = sym.fortran_type or default_implicit_base(vname)
         global_sym = None
         if vname in unit_types:
             vtype = unit_types[vname]
@@ -329,7 +338,7 @@ class BlockDataPass(Pass):
         return vname, vtype, vdims
 
     @classmethod
-    def _unit_type_map(cls, hu) -> Dict[str, str]:
+    def _unit_type_map(cls, hu: HirUnit) -> Dict[str, str]:
         """Map member name → effective Fortran type string from the unit's
         own type declarations (non-COMMON statements in the body)."""
         from src.cpp_ir.cpp_types import CppStringType, CppArrayType
@@ -364,7 +373,8 @@ class BlockDataPass(Pass):
         return type_map
 
     @classmethod
-    def _make_target_type_resolver(cls, unit_types: Dict[str, str], ctx):
+    def _make_target_type_resolver(cls, unit_types: Dict[str, str],
+                                   ctx: PassContext) -> Callable[[str], Optional[str]]:
         """Build ``target → Fortran type`` resolver for DATA objects.
 
         The Fortran type of the DATA object itself is the semantic
@@ -391,7 +401,7 @@ class BlockDataPass(Pass):
                           var_to_group: Dict[str, int],
                           alias_map: Dict[str, tuple],
                           group_type_maps: List[Dict[str, str]],
-                          type_of_target) -> None:
+                          type_of_target: Callable[[str], Optional[str]]) -> None:
         """Extract DATA initializer pairs from a HIR DataStmt, routing each
         target to the COMMON group that owns it (by member base name,
         following EQUIVALENCE aliases to their owning COMMON member).
@@ -407,7 +417,7 @@ class BlockDataPass(Pass):
         a COMMON member, the emitted write must use the DATA object's type,
         not the member's, so the stored bit pattern matches Fortran.
         """
-        def record(gidx, rtname, tname):
+        def record(gidx: Optional[int], rtname: str, tname: str) -> None:
             if gidx is None:
                 return
             ftype = type_of_target(tname)

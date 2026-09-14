@@ -57,9 +57,9 @@ CommonBlock {
 ### C++ Representation
 ```cpp
 // Shared common via extern struct
-extern struct { f2c_real a; f2c_real b; } block_;
+extern struct { f2c_r4 a; f2c_r4 b; } block_;
 // One TU defines it
-struct { f2c_real a; f2c_real b; } block_;
+struct { f2c_r4 a; f2c_r4 b; } block_;
 ```
 
 ### Common Block Initialization

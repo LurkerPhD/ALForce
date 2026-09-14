@@ -181,7 +181,7 @@ def run_full_regression(jobs: int | None = None, todo_path: Path | None = None) 
     to decide whether the fix is accepted.  A fix that failed simply stays
     open and is picked up again on the next loop.
     """
-    log.action(f"full suite (all tests × 4 configs) ...", action=Action.INFO)
+    log.action("full suite (all tests × 4 configs) ...", action=Action.INFO)
     results = runner.run_all(None, jobs=jobs)
     runner.save_results(results)
     sync_todo_v2_from_results(results, todo_path=todo_path)
@@ -204,7 +204,7 @@ def sync_todo_v2_from_results(results, todo_path: Path | None = None) -> None:
     try:
         entries = todo_v2.parse(todo_path)
     except todo_v2.TodoFormatError:
-        log.action(f"todo_v2.yml unparseable — skipping sync",
+        log.action("todo_v2.yml unparseable — skipping sync",
                    action=Action.WARN)
         return
     known = {t: runner.classify_test(t) for t in runner.discover_tests()}

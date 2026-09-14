@@ -1,28 +1,133 @@
 #!/usr/bin/env bash
-# Enforce the scripts_v2 test suite before any commit that touches
-# scripts_v2/ (the v2 scripts are themselves tested — this keeps them so).
+# Enforce, before any commit:
+#   0. no scratch debris in the checkout   (always — see
+#      scripts_v2/util/check_no_scratch_debris.py for why)
+#   static (only when Python is staged, only when the tool is installed):
+#     1. ruff             src/ scripts_v2/ tests/
+#     2. vulture          dead code (config: pyproject [tool.vulture])
+#     3. bandit           security lint (config: pyproject [tool.bandit])
+#     4. import-linter    layer architecture (config: pyproject [tool.importlinter])
+#     5. mypy             src/   (slower — type annotation coverage)
+#   tests (only when scripts_v2/ is staged):
+#     6. the scripts_v2 test suite + synthetic flow E2E
 #
 # Enabled via:  git config core.hooksPath .githooks
 # Bypass (deliberate, e.g. WIP):  git commit --no-verify
+#
+# EVERY static check is BEST-EFFORT ON PURPOSE: it runs only when the tool is
+# installed locally, and is skipped with a notice otherwise.  A gate that
+# refuses to run because an optional tool is missing would block anyone who
+# never installed it — and CI still enforces all of them, so a missing tool is
+# not a failure here.  Absence of a tool must never look like a pass, hence
+# the explicit "not installed — skipping" line for each.
+#
+# Tool resolution: the repo's own venv first (.venv/bin/<tool> — the version
+# CI pins), then PATH.  `find_tool` also handles the venv-less and plain-.venv
+# layouts so the hook works however the environment was set up.
 set -u
 
-if ! echo "$(git diff --cached --name-only)" | grep -q '^scripts_v2/'; then
-    exit 0
+#   static (only when Python is staged, only when the tool is installed):
+#     1. ruff             src/ scripts_v2/ tests/
+#     2. vulture          dead code (config: pyproject [tool.vulture])
+#     3. bandit           security lint (config: pyproject [tool.bandit])
+#     4. import-linter    layer architecture (config: pyproject [tool.importlinter])
+#     5. mypy             src/   (slower — type annotation coverage)
+#     6. TYPE_CHECKING    names bound only under `if TYPE_CHECKING:` must not be
+#                         used at runtime (a NameError mypy cannot see, because
+#                         mypy evaluates the flag as True)
+#   tests (only when scripts_v2/ is staged):
+#     7. the scripts_v2 test suite + synthetic flow E2E
+find_tool() {
+    local name="$1"
+    if [ -x ".venv/bin/$name" ]; then
+        echo ".venv/bin/$name"
+    elif [ -x "venv/bin/$name" ]; then
+        echo "venv/bin/$name"
+    elif command -v "$name" >/dev/null 2>&1; then
+        command -v "$name"
+    fi
+}
+
+# ── run one static check; $1 = label, $2 = tool name, rest = args ──
+# Skips with a notice when the tool is absent; aborts the commit on failure.
+run_static() {
+    local label="$1" tool="$2"; shift 2
+    local bin
+    bin=$(find_tool "$tool")
+    if [ -z "$bin" ]; then
+        echo "[pre-commit] $label: $tool not installed — skipping (CI still enforces it)."
+        return 0
+    fi
+    echo "[pre-commit] $label: $tool $* ..."
+    if ! "$bin" "$@"; then
+        echo "[pre-commit] FAILED: $label."
+        echo "[pre-commit] (override with: git commit --no-verify)"
+        exit 1
+    fi
+}
+
+staged=$(git diff --cached --name-only)
+py_changed=$(echo "$staged" | grep '\.py$' || true)
+src_changed=$(echo "$staged" | grep '^src/' || true)
+
+# ── scratch debris (runs on EVERY commit, Python staged or not) ──
+# Reproduction artifacts land in the checkout because run_pipeline.py's -o
+# and gfortran's -o resolve against the cwd, and the cwd resets to the repo
+# root between tool calls.  Catching it at commit time is the last line of
+# defence; catching it here also keeps whole-tree scans from reading scratch
+# files as project content.
+if [ -f scripts_v2/util/check_no_scratch_debris.py ]; then
+    echo "[pre-commit] scratch debris: scanning untracked files ..."
+    if ! python3 scripts_v2/util/check_no_scratch_debris.py; then
+        echo "[pre-commit] FAILED: scratch artifacts in the checkout (see above)."
+        echo "[pre-commit] (override with: git commit --no-verify)"
+        exit 1
+    fi
 fi
 
-echo "[pre-commit] running synthetic flow E2E tests..."
-if ! python3 -m pytest scripts_v2/tests/test_flow_e2e.py \
-    -q -p no:cacheprovider --no-cov; then
-    echo "[pre-commit] FAILED: synthetic flow E2E tests must pass."
-    echo "[pre-commit] (override with: git commit --no-verify)"
-    exit 1
+# ── static checks (skipped entirely when no Python is staged) ──
+if [ -n "$py_changed" ]; then
+    run_static "ruff" ruff check src/ scripts_v2/ tests/
+    run_static "dead code" vulture
+    run_static "security lint" bandit -c pyproject.toml -r src/ -q
+    run_static "layer architecture" lint-imports
 fi
 
-echo "[pre-commit] scripts_v2/ changed — running scripts_v2 test suite..."
-if ! python3 -m pytest scripts_v2/tests/ -q -p no:cacheprovider --no-cov; then
-    echo "[pre-commit] FAILED: scripts_v2 tests must pass."
-    echo "[pre-commit] (override with: git commit --no-verify)"
-    exit 1
+if [ -n "$src_changed" ]; then
+    run_static "type check" mypy src/
+
+    # Not a third-party tool: this one ships with the repo, so "installed" is
+    # a question about the file, not about PATH.  It catches what mypy
+    # structurally CANNOT — a name bound only under `if TYPE_CHECKING:` used at
+    # runtime raises NameError and kills every conversion, while mypy (which
+    # evaluates the flag as True) and the whole unit suite both stay green.
+    if [ -f scripts_v2/util/check_type_checking_runtime.py ]; then
+        echo "[pre-commit] TYPE_CHECKING runtime use: scanning staged src/ ..."
+        if ! python3 scripts_v2/util/check_type_checking_runtime.py $src_changed; then
+            echo "[pre-commit] FAILED: a TYPE_CHECKING-only name is used at runtime."
+            echo "[pre-commit] (override with: git commit --no-verify)"
+            exit 1
+        fi
+    fi
 fi
-echo "[pre-commit] scripts_v2 tests OK."
+
+# ── scripts_v2 test suite (only when scripts_v2/ changed) ──
+if echo "$staged" | grep -q '^scripts_v2/'; then
+    echo "[pre-commit] running synthetic flow E2E tests..."
+    if ! python3 -m pytest scripts_v2/tests/test_flow_e2e.py \
+        -q -p no:cacheprovider --no-cov; then
+        echo "[pre-commit] FAILED: synthetic flow E2E tests must pass."
+        echo "[pre-commit] (override with: git commit --no-verify)"
+        exit 1
+    fi
+
+    echo "[pre-commit] scripts_v2/ changed — running scripts_v2 test suite..."
+    if ! python3 -m pytest scripts_v2/tests/ -q -p no:cacheprovider --no-cov; then
+        echo "[pre-commit] FAILED: scripts_v2 tests must pass."
+        echo "[pre-commit] (override with: git commit --no-verify)"
+        exit 1
+    fi
+    echo "[pre-commit] scripts_v2 tests OK."
+fi
+
 exit 0

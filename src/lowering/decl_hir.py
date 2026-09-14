@@ -6,12 +6,16 @@ Extracted from ``LowerToCppIRPass._lower_hir_decl`` and
 """
 
 from __future__ import annotations
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
 
 from src.cpp_ir.nodes import CppStatement, CppVarDecl
 from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType
 from src.lowering.expr_hir import LowerContext
-from src.hir.dim_expr import dim_bound_to_str, cpp_name_of
+from src.hir.nodes import HirSymbol
+from src.cpp_ir.cpp_types import CppType
+from src.hir.dim_expr import (
+    dim_bound_to_str, cpp_name_of, is_param_array,
+)
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.abi.names import F2C_INTEGER_CTOR
@@ -20,7 +24,7 @@ from src.type_mapping import int_type_name
 
 def _should_skip_implicit_decl(vname: str, ctx: LowerContext) -> bool:
     """True when *vname* must NOT get an implicit CppVarDecl."""
-    from src.ast_nodes import FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
+    from src.intrinsics import FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
     gs = ctx.global_symbols
     # PARAMETER constants are program-unit scoped: only THIS unit's own
     # symbol being a PARAMETER skips the local decl (the reference resolves
@@ -51,7 +55,8 @@ def _should_skip_implicit_decl(vname: str, ctx: LowerContext) -> bool:
     return False
 
 
-def _implicit_var_cpp_type(vname: str, gs_sym, cray_pointee_names: set):
+def _implicit_var_cpp_type(vname: str, gs_sym: Optional[HirSymbol],
+                           cray_pointee_names: set) -> Optional[CppType]:
     """Resolve an implicit variable's CppType from the scoped table.
 
     Cray pointee view types are computed per-unit by DeclResolutionPass from
@@ -65,9 +70,10 @@ def _implicit_var_cpp_type(vname: str, gs_sym, cray_pointee_names: set):
     return gs_sym.cpp_type if gs_sym else None
 
 
-def _implicit_decl_for(vname: str, gs_sym, cpp_type, cray_ptr_names: set,
+def _implicit_decl_for(vname: str, gs_sym: Optional[HirSymbol],
+                       cpp_type: Optional[CppType], cray_ptr_names: set,
                        cray_pointee_names: set,
-                       ctx: LowerContext) -> tuple:
+                       ctx: LowerContext) -> Tuple[str, CppVarDecl]:
     """Build one implicit var's CppVarDecl; returns ``(bucket, decl)``."""
     safe_name = gs_sym.cpp_name if gs_sym and gs_sym.cpp_name \
         else _safe_ident(vname.lower())
@@ -78,9 +84,11 @@ def _implicit_decl_for(vname: str, gs_sym, cpp_type, cray_ptr_names: set,
         if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
             return ("pointee", CppVarDecl(name=safe_name, type=cpp_type))
         return ("pointee", CppVarDecl(
-            name=safe_name, type=cpp_type, init="{0}"))
+            name=safe_name, type=_declared_or_default(cpp_type, ctx),
+            init="{0}"))
     use_as_array = bool(gs_sym and gs_sym.is_array and gs_sym.dimensions)
     if use_as_array:
+        assert gs_sym is not None  # use_as_array was derived from gs_sym
         if isinstance(cpp_type, CppArrayType):
             arr_type = cpp_type
         else:
@@ -92,7 +100,8 @@ def _implicit_decl_for(vname: str, gs_sym, cpp_type, cray_ptr_names: set,
                 elif d.upper_expr is not None:
                     up = dim_bound_to_str(
                         d.upper_expr,
-                        lambda n: cpp_name_of(ctx.global_symbols, n)) or "0"
+                        lambda n: cpp_name_of(ctx.global_symbols, n),
+                        lambda n: is_param_array(ctx.global_symbols, n)) or "0"
                     extents.append(up if lb == 1 else f"({up})-({lb})+1")
                 elif d.dim_expr:
                     extents.append(d.dim_expr
@@ -100,13 +109,29 @@ def _implicit_decl_for(vname: str, gs_sym, cpp_type, cray_ptr_names: set,
                 else:
                     extents.append("0")
             arr_type = CppArrayType(
-                element_type=cpp_type or CppFundamentalType(
-                    F2C_INTEGER_CTOR, ctx.int_width),
+                element_type=_declared_or_default(cpp_type, ctx),
                 extents=extents)
         return ("other", CppVarDecl(name=safe_name, type=arr_type))
     if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
         return ("other", CppVarDecl(name=safe_name, type=cpp_type))
-    return ("other", CppVarDecl(name=safe_name, type=cpp_type, init="{0}"))
+    return ("other", CppVarDecl(
+        name=safe_name, type=_declared_or_default(cpp_type, ctx),
+        init="{0}"))
+
+
+def _declared_or_default(cpp_type: Optional[CppType],
+                         ctx: LowerContext) -> CppType:
+    """The declared type, or the file's INTEGER default when there is none.
+
+    The caller filters ``void`` through ``is_void_cpp_type`` before reaching
+    here (``is_void_cpp_type(None)`` is True), so an absent type means the
+    symbol carried no declared type at all — Fortran's implicit INTEGER.
+    A ``CppVarDecl`` cannot hold ``None``: the emitter renders the type with
+    ``type_to_string``, which refuses rather than inventing a fallback.
+    """
+    if cpp_type is None:
+        return CppFundamentalType(F2C_INTEGER_CTOR, ctx.int_width)
+    return cpp_type
 
 
 def _cray_extra_ptr_decls(cray_ptr_names: set, ctx: LowerContext,

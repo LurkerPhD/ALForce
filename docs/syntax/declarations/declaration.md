@@ -31,7 +31,7 @@ DIMENSION A(5, 3)
 REAL X
 ```
 ```cpp
-f2c_real x;
+f2c_r4 x;
 ```
 
 ### Array Declaration
@@ -39,7 +39,7 @@ f2c_real x;
 DIMENSION A(5, 3)
 ```
 ```cpp
-f2c_real a[5][3];  // or f2c::farray<f2c_real, 2> a(5, 3);
+f2c_r4 a[5][3];  // or f2c::farray<f2c_r4, 2> a(5, 3);
 ```
 
 See [`arrays/`](../arrays/) for full array handling.

@@ -12,15 +12,18 @@ Populates::
 """
 
 from __future__ import annotations
-from typing import Dict, Set
+from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
-from src.hir.nodes import HirUnitKind, HirCall, HirStmt
+from src.hir.nodes import HirParam, HirUnit, HirUnitKind, HirCall, HirStmt
+from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
 
 
-# Fields on HirStmt subclasses that contain nested body lists to recurse into.
-_STMT_BODY_ATTRS = ('then_body', 'else_body', 'body', 'cases', 'else_if_blocks')
+# Nested body lists come from the shared authority (round-21 audit, H-6):
+# the private list had `cases` but not `default_body`/`elsewhere`, so a CALL
+# in a CASE DEFAULT block skipped the C001/C002 arity check.
+_STMT_BODY_ATTRS = CONSTRUCT_BODY_ATTRS
 
 
 class CalleeSignaturePass(Pass):
@@ -34,7 +37,7 @@ class CalleeSignaturePass(Pass):
     produces: Set[str] = {"callee_signatures", "entry_names"}
 
     @staticmethod
-    def _visible_params(params) -> list:
+    def _visible_params(params: List[HirParam]) -> list:
         """Strip alternate-return placeholders from a callee param list.
 
         ``HirParam(is_alternate_return=True)`` occupies a position in the
@@ -110,7 +113,7 @@ class CalleeSignaturePass(Pass):
         ctx.entry_names = entry_names
         return PassResult.success(input_data, diagnostics=dc)
 
-    def _check_unit_calls(self, hu, callee_signatures: dict,
+    def _check_unit_calls(self, hu: HirUnit, callee_signatures: dict,
                           dc: DiagnosticCollector) -> None:
         """Walk HIR statements, warning on call arity mismatches."""
         self._scan_calls(getattr(hu, 'body', []), callee_signatures, dc)
@@ -150,7 +153,8 @@ class CalleeSignaturePass(Pass):
                 if isinstance(nested, list):
                     self._scan_calls(nested, callee_signatures, dc)
 
-    def _scan_contains(self, hu, callee_signatures: dict, entry_names: Set[str]) -> None:
+    def _scan_contains(self, hu: HirUnit, callee_signatures: dict,
+                       entry_names: Set[str]) -> None:
         """Recurse into contained units to register their callables."""
         from src.hir.nodes import HirUnitKind
         for child in getattr(hu, 'contains', []):

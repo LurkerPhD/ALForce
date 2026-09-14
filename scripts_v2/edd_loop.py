@@ -100,7 +100,7 @@ def main() -> None:
         if target_dir.exists():
             log.action(f"purging {target_dir} ...", action=Action.PURGE)
             shutil.rmtree(target_dir)
-            log.action(f"target directory removed", action=Action.OK)
+            log.action("target directory removed", action=Action.OK)
     # ── Context (config + state + environment) ──
     ctx = EddContext(cfg, args)
 

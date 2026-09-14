@@ -1,0 +1,4 @@
+# Build products of run.sh — the repro is 2 sources + 1 driver script.
+d_*
+*.o
+pad*.s

@@ -10,7 +10,7 @@
 # sub.f90 is converted to C++; mod.f90 (defines the ALLOCATABLE arrays) and
 # main.f90 stay native Fortran — the mixed-build shape that makes KLL a
 # native-Fortran module descriptor (`F2C_ABI_MODULE(gap_kll_mod, kll)`),
-# where stmt_hir._lower_external_array_whole_assign lowers the whole-array
+# where stmt_hir._lower_module_array_whole_assign lowers the whole-array
 # assignment to `.fill(val)`.
 #
 # deepf2c:   PASS (with the _is_arr_operand fill overload)

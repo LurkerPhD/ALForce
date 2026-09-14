@@ -50,7 +50,7 @@ if (x > 0.0f) {
 
 ### Arithmetic IF
 ```cpp
-f2c_real _tmp = x;
+f2c_r4 _tmp = x;
 if (_tmp < 0) goto label_100;
 else if (_tmp == 0) goto label_200;
 else goto label_300;

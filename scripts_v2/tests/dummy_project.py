@@ -70,12 +70,10 @@ def generate_dummy_project(
     work_dir.mkdir(parents=True)
 
     n_producers = max(2, n_files // 8)
-    n_consumers = n_files - n_producers
     files = []
 
     for index in range(n_files):
         stem = f"f{index:03d}.f90"
-        key = f"Source/{stem}"
         source_path = source_dir / stem
         module_name = None
         uses: list[str] = []

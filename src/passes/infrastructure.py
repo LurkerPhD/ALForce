@@ -39,7 +39,7 @@ from src.symbol_table import ScopedSymbolTable
 from src.compile_commands import FileCompileFlags
 
 
-def _hir_unit_to_dict(hu) -> dict:
+def _hir_unit_to_dict(hu: HirUnit) -> Dict[str, Any]:
     """Serialize one HirUnit (and nested nodes) to a JSON-compatible dict.
 
     Generic dataclass walk — the HIR layer has no ``to_dict`` of its own, so
@@ -48,7 +48,7 @@ def _hir_unit_to_dict(hu) -> dict:
     """
     from dataclasses import fields, is_dataclass
 
-    def _conv(node):
+    def _conv(node: Any) -> Any:
         if is_dataclass(node):
             result = {"__type__": type(node).__name__}
             for f in fields(node):
@@ -81,9 +81,13 @@ def _absorb(dst: DiagnosticCollector, src: DiagnosticCollector) -> None:
             print(f"[WARN] Failed to absorb diagnostic: {d}", file=sys.stderr)
 
 if TYPE_CHECKING:
-    from src.hir.nodes import HirUnit, HirSymbol
-    from src.cpp_ir.nodes import CppCommonBlock, CppTranslationUnit
-    from src.passes.flow_analysis import FlowUnitInfo
+    # Only names actually used as live annotations belong here.  The string
+    # annotation ``array_result_shapes: Dict[str, "CppArrayType"]`` resolves
+    # through this import; the former HirUnit/HirSymbol/CppCommonBlock/
+    # CppTranslationUnit/FlowUnitInfo entries were referenced only in
+    # comments/docstrings (audit round 9 F3).
+    from src.cpp_ir.cpp_types import CppArrayType
+    from src.hir.nodes import HirUnit
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -145,6 +149,7 @@ class PassContext:
     fortran_compiler: str = "gfortran"
     name_suffix: str = "_"
     fno_automatic: bool = False
+    finit_local_zero: bool = False
     source_map: bool = False
     # Per-file compiler flags (``compile_commands.json``).  Key is file_id.
     # Empty means the global flags above apply to every file.
@@ -166,7 +171,6 @@ class PassContext:
 
     # ── Cross-file data (populated by passes) ──
     global_symbols: ScopedSymbolTable = field(default_factory=ScopedSymbolTable)
-    common_blocks: Dict[str, Any] = field(default_factory=dict)
 
     # ── Phase 1: AST → HIR ──
     hir_units: List[Any] = field(default_factory=list)  # List[HirUnit]
@@ -187,6 +191,11 @@ class PassContext:
     bind_c_interface_names: Dict[str, str] = field(default_factory=dict)  # proc → C symbol
     bind_c_interface_params: Dict[str, list] = field(default_factory=dict)  # proc → [(param, cpp_type_str, is_value)]
     entry_info: Dict[tuple, list] = field(default_factory=dict)
+    # file_id → {label: format string}.  The inner map is keyed by the
+    # integer statement label (see ``LowerContext.format_labels``), not by str
+    # — the old ``Dict[str, ...]`` annotation was wrong and made the
+    # ``LowerContext`` construction at lower_to_cppir._build_lower_ctx_uncached
+    # look like an error.
     format_labels: Dict[str, Dict[int, str]] = field(default_factory=dict)
     assumed_char_params: Dict[str, list] = field(default_factory=dict)
     assumed_char_returns: Set[str] = field(default_factory=set)
@@ -206,11 +215,32 @@ class PassContext:
     # (name, cpp_type, init_str, source_file, cpp_name) — cpp_name resolved
     # against the DECLARING unit's scope by ParamCollectPass.
     param_globals: List[tuple] = field(default_factory=list)
-    blockdata_constructors: list = field(default_factory=list)
+    # (file_id, unit_name) → {PARAMETER name → rendered constant}: the
+    # program-unit-scoped companion of ``param_globals``.  ``param_globals``
+    # is deduplicated per FILE (first wins), so two units of one file that
+    # declare same-named PARAMETERs collapse to one entry; a consumer that
+    # must fold a constant in the scope of the unit that declared it (the
+    # BLOCK DATA DATA fold) reads this table instead (audit round-18 F-3).
+    param_values_by_unit: Dict[tuple, Dict[str, str]] = field(default_factory=dict)
+    # file_id (os.path.normpath of the source) → list of CppFunction
+    # constructors.  BlockdataGenPass (the producer) assigns a ``Dict[str, ...
+    # list[CppFunction*]]``; the old ``list`` annotation was wrong and hid both
+    # the dict protocol and the key type from the consumer
+    # (lower_to_cppir._lower_one_file).
+    blockdata_constructors: Dict[str, list] = field(default_factory=dict)
     module_vars: Dict[str, Any] = field(default_factory=dict)
-    module_use_map: Dict[str, Any] = field(default_factory=dict)
+    # (file_id, unit_name) → imported local names.  Was ``Dict[str, Any]``,
+    # which is not even a *shape* the producers agree on: ModuleUsePass
+    # declares ``Dict[Tuple[str, str], List[str]]`` and every consumer
+    # (this file's own units, save_param_pass) keys it by the unit tuple.
+    # Annotating the real shape lets ``.get((fid, unit), [])`` type-check.
+    module_use_map: Dict[Tuple[str, str], List[str]] = field(default_factory=dict)
     module_proc_map: Dict[str, str] = field(default_factory=dict)  # proc_name_lower → module_name_lower
     module_rename_map: Dict[Tuple[str, str], Dict[str, str]] = field(default_factory=dict)  # (file_id, unit) → {local: original}
+    # (local_alias, original_name) → the module the alias was imported from.
+    # ``module_proc_map`` keys on the ORIGINAL name, which two modules may both
+    # export; an alias identifies one of them exactly.
+    module_rename_owner: Dict[Tuple[str, str], str] = field(default_factory=dict)
     module_visibility: Dict[str, Dict[str, str]] = field(default_factory=dict)  # module → {name: "public"|"private"}
     # USE-imported variables whose defining module stays native Fortran:
     # (file_id, unit) → {local_name → {"module": mod, "name": original, "cpp_type": CppType}}
@@ -250,7 +280,6 @@ class PassContext:
     _array_data_inits: Dict[str, Dict[str, Dict[int, str]]] = field(default_factory=dict)
 
     # ── AST lifecycle — once HIR is ready, the raw dict AST must die ──
-    _purged: bool = False                   # True after _purge_ast_after_hir_conversion()
 
     def _purge_ast_after_hir_conversion(self) -> None:
         """Destroy the raw AST dict after HIR is complete.
@@ -270,7 +299,10 @@ class PassContext:
         ║  to HIR.                                                          ║
         ╚══════════════════════════════════════════════════════════════════════╝
         """
-        self._purged = True
+        # The purge-once semantics are driven by the pass index in
+        # _maybe_purge_ast; this method is kept as the named, self-documenting
+        # point where the raw AST is declared dead.
+        pass
 
     @classmethod
     def from_config(cls, config: dict) -> 'PassContext':
@@ -281,6 +313,7 @@ class PassContext:
             fortran_compiler=config.get("fortran_compiler", "gfortran"),
             name_suffix=config.get("name_suffix", "_"),
             fno_automatic=config.get("saveall", False),
+            finit_local_zero=config.get("finit_local_zero", False),
             source_map=config.get("source_map", False),
         )
 
@@ -305,6 +338,7 @@ def flags_for_file(ctx: PassContext, file_id: str) -> FileCompileFlags:
             int_width=ctx.int_width,
             real_width=ctx.real_width,
             fno_automatic=ctx.fno_automatic,
+            finit_local_zero=ctx.finit_local_zero,
         )
     # fill unspecified values from the global fallback
     return FileCompileFlags(
@@ -312,6 +346,7 @@ def flags_for_file(ctx: PassContext, file_id: str) -> FileCompileFlags:
         int_width=f.int_width or ctx.int_width,
         real_width=f.real_width or ctx.real_width,
         fno_automatic=f.fno_automatic,
+        finit_local_zero=f.finit_local_zero,
         fixed_format=f.fixed_format,
         include_dirs=list(f.include_dirs),
     )
@@ -496,7 +531,7 @@ class PassPipeline:
             f"{p.name} requires ctx fields not produced by any earlier pass: "
             f"{', '.join(sorted(unmet))}")
 
-    def _maybe_purge_ast(self, i: int, ctx: PassContext, data):
+    def _maybe_purge_ast(self, i: int, ctx: PassContext, data: Any) -> Any:
         """Destroy the raw AST after the HIR bridge pass (Phase 2+ uses ctx)."""
         if self.purge_ast_after_n_passes \
                 and i == self.purge_ast_after_n_passes - 1:
@@ -516,15 +551,14 @@ class PassPipeline:
         errors = []
         # Collect all fields produced by any pass in the pipeline
         all_produced: Set[str] = {"parse_result"}  # initial input
-        pass_names = {p.name for p in self.passes}
         for p in self.passes:
             all_produced.update(p.produces)
 
         for p in self.passes:
             missing = p.requires - all_produced
-            for field in sorted(missing):
+            for _miss in sorted(missing):
                 errors.append(
-                    f"{p.name}: requires '{field}' which no pass produces"
+                    f"{p.name}: requires '{_miss}' which no pass produces"
                 )
 
         # ── Check topological ordering: at least one producer must run before consumer ──
@@ -555,12 +589,15 @@ class PassPipeline:
         diffed across builds (audit 3.11); otherwise only ctx field length
         summaries are written (the historical lightweight form).
         """
-        import json, os
+        import json
+        import os
         os.makedirs(self.debug_dir, exist_ok=True)
         fname = f"pass_{idx:02d}_{pass_name}.json"
         fpath = os.path.join(self.debug_dir, fname)
-        # Collect dumpable ctx attributes (summary counts, not full data)
-        ctx_summary = {}
+        # Collect dumpable ctx attributes (summary counts, not full data).
+        # Values are heterogeneous: a short rendered summary string for
+        # containers, the raw value for a numeric ctx flag.
+        ctx_summary: Dict[str, object] = {}
         for key in sorted(dir(ctx)):
             if key.startswith('__'):
                 continue
@@ -575,6 +612,8 @@ class PassPipeline:
                 ctx_summary[key] = val
             else:
                 ctx_summary[key] = f"<{type(val).__name__}>"
+        hir: List[Any]
+        cpp_ir: List[Any]
         if full_ir:
             hir = [_hir_unit_to_dict(u) for u in (ctx.hir_units or [])]
             from src.cpp_ir.nodes import _dataclass_to_dict as _cpp_to_dict

@@ -188,7 +188,7 @@ def test_no_type_name_equality_judgment():
     """
     violations = []
     for pyfile in _py_files():
-        if not (pyfile.parts[-2] in ("passes", "lowering")):
+        if pyfile.parts[-2] not in ("passes", "lowering"):
             continue
         tree = ast.parse(pyfile.read_text())
         for node in ast.walk(tree):

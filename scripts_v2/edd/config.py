@@ -77,7 +77,8 @@ def load_config(config_path: Path) -> dict:
     else:
         cfg['target_dir'] = cfg['_config_dir']
 
-    resolve = lambda p: str(cfg['_config_dir'] / p) if not Path(p).is_absolute() else p
+    def resolve(p):
+        return str(cfg['_config_dir'] / p) if not Path(p).is_absolute() else p
     cfg['source_dirs'] = [resolve(d) for d in cfg.get('source_dirs', [])]
     cfg['include_dirs'] = [resolve(d) for d in cfg.get('include_dirs', [])]
     if cfg.get('compile_commands'):
@@ -86,6 +87,7 @@ def load_config(config_path: Path) -> dict:
     cfg.setdefault('pipeline_args', [])
     cfg.setdefault('module_dirs', [])
     return cfg
+
 
 
 def resolve_script(path_str: str, cfg: dict) -> Path:
@@ -106,7 +108,7 @@ def import_builder(cfg: dict):
     """
     script = cfg.get('build_script')
     if not script:
-        log.action(f"config must specify 'build_script'", action=Action.ERROR)
+        log.action("config must specify 'build_script'", action=Action.ERROR)
         sys.exit(1)
     script_path = resolve_script(script, cfg)
     sys.path.insert(0, str(script_path.parent))
@@ -119,7 +121,7 @@ def import_builder(cfg: dict):
 def benchmark_script_path(cfg: dict) -> Path:
     script = cfg.get('benchmark_script')
     if not script:
-        log.action(f"config must specify 'benchmark_script'",
+        log.action("config must specify 'benchmark_script'",
                    action=Action.ERROR)
         sys.exit(1)
     return resolve_script(script, cfg)
@@ -150,7 +152,7 @@ def run_setup_if_needed(cfg: dict) -> None:
         for line in result.stdout.splitlines():
             log.raw(f"  {line}")
     if result.returncode != 0:
-        log.action(f"setup_script 失败", action=Action.ERROR)
+        log.action("setup_script 失败", action=Action.ERROR)
         if result.stderr:
             log.raw(f"  {result.stderr[:500]}")
         sys.exit(1)

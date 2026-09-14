@@ -7,7 +7,8 @@ ABI argument wrapping is delegated to ``src.abi.call_lowering``
 """
 
 from __future__ import annotations
-from typing import List, Optional, Tuple
+from typing import (Dict, List, Optional, Protocol, Tuple, TypeGuard,
+                    Union)
 
 from src.cpp_ir.nodes import (
     CppStatement, CppExprStmt, CppCompound, CppParam, CppVarDecl,
@@ -20,11 +21,15 @@ from src.cpp_ir.expressions import (
     CppBinaryOp, CppF2CArg, CppFortranArrayRef,
 )
 from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType as _CppArrType
-from src.hir.nodes import HirSubstringRef
-from src.lowering.expr_hir import lower_expr, LowerContext, resolve_rename
+from src.hir.nodes import (
+    HirCall, HirCallArg, HirExpr, HirParam, HirSubstringRef,
+    HirVariable, HirVariable as _HirVar,
+)
+from src.lowering.expr_hir import (lower_expr, LowerContext, resolve_rename,
+                                   module_proc_owner)
 from src.abi.call_lowering import wrap_call_arg
 from src.abi.calling import needs_hidden_char_len, param_void_ptr_name
-from src.abi.names import F2C_INTEGER_CTOR
+from src.abi.names import F2C_INTEGER_CTOR, default_int_type_name
 
 
 # ── Sentinel ──────────────────────────────────────────────────────
@@ -32,7 +37,7 @@ from src.abi.names import F2C_INTEGER_CTOR
 _NULLPTR = CppLiteral(value="nullptr")
 
 
-def _lower_arg_expr(ea, ctx: LowerContext) -> CppExpression:
+def _lower_arg_expr(ea: Optional[HirExpr], ctx: LowerContext) -> CppExpression:
     """Lower a HIR expression to CppExpression, falling back to nullptr."""
     if ea is None:
         return _NULLPTR
@@ -42,12 +47,24 @@ def _lower_arg_expr(ea, ctx: LowerContext) -> CppExpression:
 
 # ── Main entry point ──────────────────────────────────────────────
 
-def _lower_call_arg_expr(ea, ctx: LowerContext) -> CppExpression:
+def _arg_is_named_var(ea: Optional[HirExpr]) -> TypeGuard[HirVariable]:
+    """True when *ea* is a variable reference — an argument that HAS a name.
+
+    Every name-based classification below (is it a dummy? an external-module
+    import? a bare C array? an EXTERNAL procedure?) is meaningful only for a
+    variable reference.  ``HirVariable`` is the node that carries ``name``;
+    the annotation used to be ``Optional[HirExpr]`` with a ``hasattr`` test,
+    which narrows nothing — the check is declared as a TypeGuard so the
+    checker can see what it establishes.
+    """
+    return isinstance(ea, _HirVar)
+
+def _lower_call_arg_expr(ea: Optional[HirExpr], ctx: LowerContext) -> CppExpression:
     """Lower a call-argument expression, unwrapping COMMON CHARACTER refs."""
     # A COMMON-block CHARACTER member is bound as f2c::common_ref<T>
     # (no .data() / .size()); passing it as an argument must use the
     # underlying storage pointer `._ptr`.
-    if hasattr(ea, 'name'):
+    if isinstance(ea, _HirVar):
         _a_gs = ctx.global_symbols.get(ea.name.lower())
         if _a_gs is not None and getattr(_a_gs, 'is_common', False) \
                 and not getattr(_a_gs, 'is_array', False):
@@ -59,7 +76,7 @@ def _lower_call_arg_expr(ea, ctx: LowerContext) -> CppExpression:
                         name=f"{_a_gs.cpp_name or ea.name.lower()}._ptr"))
     return _lower_arg_expr(ea, ctx)
 
-def _call_arg_is_raw_ptr(ea, ctx: LowerContext) -> bool:
+def _call_arg_is_raw_ptr(ea: Optional[HirExpr], ctx: LowerContext) -> bool:
     """True when *ea* is an assumed-size array dummy (raw T* pointer).
 
     Only applies when the variable is an actual parameter of the current
@@ -68,7 +85,7 @@ def _call_arg_is_raw_ptr(ea, ctx: LowerContext) -> bool:
     resolves against the current unit's scope, so another unit's
     assumed-size array never leaks in.
     """
-    if not hasattr(ea, 'name'):
+    if not _arg_is_named_var(ea):
         return False
     if not ctx.global_symbols.is_dummy_param(ea.name.lower()):
         return False
@@ -78,7 +95,7 @@ def _call_arg_is_raw_ptr(ea, ctx: LowerContext) -> bool:
             return True
     return False
 
-def _call_arg_is_descriptor_view(ea, ctx: LowerContext) -> bool:
+def _call_arg_is_descriptor_view(ea: Optional[HirExpr], ctx: LowerContext) -> bool:
     """True when *ea* is a whole-array reference to a cross-file module
     ALLOCATABLE/POINTER (deferred-shape) array (``f2c::fortran_array``).
 
@@ -86,12 +103,12 @@ def _call_arg_is_descriptor_view(ea, ctx: LowerContext) -> bool:
     ``is_assumed_shape``) — the same discriminator stmt_hir uses for
     ``.fill()`` and _lower_array_ref for ``operator()``.
     """
-    if not hasattr(ea, 'name'):
+    if not _arg_is_named_var(ea):
         return False
     from src.lowering.expr_hir import external_module_var_is_descriptor
     return external_module_var_is_descriptor(ea.name.lower(), ctx)
 
-def _call_arg_is_bare_c_array(ea, ctx: LowerContext) -> bool:
+def _call_arg_is_bare_c_array(ea: Optional[HirExpr], ctx: LowerContext) -> bool:
     """True when *ea* is a whole-array reference whose C++ view is a bare C
     array (no ``.data()`` member): the array name itself decays to the data
     pointer.
@@ -109,7 +126,7 @@ def _call_arg_is_bare_c_array(ea, ctx: LowerContext) -> bool:
     classification and emission can never diverge on how an array actual is
     passed.
     """
-    if not hasattr(ea, 'name'):
+    if not _arg_is_named_var(ea):
         return False
     from src.lowering.expr_hir import param_global_is_bare_array
     if param_global_is_bare_array(ea.name.lower(), ctx):
@@ -117,7 +134,8 @@ def _call_arg_is_bare_c_array(ea, ctx: LowerContext) -> bool:
     from src.lowering.expr_hir import external_module_var_is_bare_array
     return external_module_var_is_bare_array(ea.name.lower(), ctx)
 
-def _callee_param_is_char(callee_params, i, a) -> bool:
+def _callee_param_is_char(callee_params: List[HirParam], i: int,
+                          a: object) -> bool:
     """True when the callee declares argument *i* as a CHARACTER dummy.
 
     The Fortran ABI passes a hidden string-length argument after every
@@ -150,7 +168,7 @@ def _callee_param_is_char(callee_params, i, a) -> bool:
     return False
 
 
-def _is_variable_substring(ea, ctx: LowerContext) -> bool:
+def _is_variable_substring(ea: Optional[HirExpr], ctx: LowerContext) -> bool:
     """True when *ea* is a HIR variable-substring reference.
 
     A variable substring s(lo:hi) (or arr(i)(lo:hi)) is an addressable
@@ -176,7 +194,9 @@ def _is_variable_substring(ea, ctx: LowerContext) -> bool:
     return not ctx.global_symbols.is_procedure(ea.name)
 
 
-def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
+def _build_call_args(stmt: HirCall, ctx: LowerContext,
+                     callee_params: List[HirParam], temp_counter: int
+                     ) -> Tuple[List[CppStatement], List[CppExpression], int]:
     """Build wrapped ABI argument lists (visible + hidden) for a HirCall."""
     extra_stmts: List[CppStatement] = []
     call_args: List[CppExpression] = []
@@ -188,7 +208,7 @@ def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
     # padding missing trailing arguments.
     n_present_visible = 0
     for i, a in enumerate(stmt.args):
-        ea = a.expr if hasattr(a, 'expr') else a
+        ea = a.expr if isinstance(a, HirCallArg) else a
         arg_expr = _lower_call_arg_expr(ea, ctx)
         abi = getattr(a, 'arg_abi', '') or "scalar"
         chl = getattr(a, 'char_len', 0)
@@ -203,10 +223,18 @@ def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
         # CHARACTER(1) INTENT(IN) dummy lowers to const fstring<1>&, whose
         # .data() is const char*, also rejected by the callee's void*.
         is_const_lvalue = False
-        if abi in ("scalar", "char_star") and hasattr(ea, 'name'):
+        if abi in ("scalar", "char_star") and _arg_is_named_var(ea):
             _a_sym = ctx.global_symbols.get(ea.name.lower())
             if _a_sym is not None \
                     and str(getattr(_a_sym, 'intent', '')).upper() == "IN":
+                is_const_lvalue = True
+            # A PARAMETER is a named constant and emits as `constexpr`, so its
+            # address is `const void*` and cannot bind the callee's `void*`.
+            # Fortran passes the constant's VALUE by reference (it has no
+            # storage of its own), so the adapter that const_casts to the
+            # constant itself is exactly right — the callee reads, and any
+            # write would be a Fortran error the constant form makes visible.
+            if _a_sym is not None and getattr(_a_sym, 'is_parameter', False):
                 is_const_lvalue = True
         # Assumed-shape callee dummy: the slot is a descriptor pointer
         # (the unified assumed-shape ABI — f2c::fortran_array<T,N>*).
@@ -217,16 +245,22 @@ def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
         # by address when it already IS a descriptor view (a USE-imported
         # deferred-shape module array).
         callee_dummy_assumed_shape = False
-        if callee_params and i < len(callee_params) and hasattr(ea, 'name'):
+        if callee_params and i < len(callee_params) and _arg_is_named_var(ea):
             _hp = callee_params[i]
             callee_dummy_assumed_shape = (
                 isinstance(_hp.cpp_type, _CppArrType)
                 and _hp.cpp_type.is_assumed_shape)
+        # The flags above only mean anything for a dummy whose cpp_type IS
+        # an assumed-shape CppArrayType, so state that once for the branch
+        # body below (which reads its element type / extents / bounds).
+        _hp_dims = (_hp.cpp_type if callee_dummy_assumed_shape
+                    and isinstance(_hp.cpp_type, _CppArrType) else None)
         if callee_dummy_assumed_shape:
             from src.type_mapping import fortran_descriptor_type_name
             from src.abi.types import type_to_string as _tts
-            _elem_name = _tts(_hp.cpp_type.element_type)
-            _rank = len(_hp.cpp_type.extents)
+            assert _hp_dims is not None
+            _elem_name = _tts(_hp_dims.element_type)
+            _rank = len(_hp_dims.extents)
             if _call_arg_is_descriptor_view(ea, ctx):
                 # The actual is already a native descriptor — forward its
                 # address (zero-copy, stride/lbound preserved).
@@ -242,16 +276,19 @@ def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
                 # The actual's data pointer: arg_expr is the lowered array
                 # expression (f2c::arr etc.); .data() yields the buffer.
                 _data = CppDataRef(inner=arg_expr)
+                # ``ea`` is a named variable here (the callee-dummy branch
+                # above is gated on _arg_is_named_var).
+                _an = ea.name.lower() if isinstance(ea, _HirVar) else ""
                 _dims = ", ".join(
                     f"static_cast<ptrdiff_t>("
-                    f"{ea.name.lower()}.extent({di}))"
+                    f"{_an}.extent({di}))"
                     for di in range(_rank))
                 # The dummy's declared lower bounds (arr(0:) → lbound 0) —
                 # the callee's index math is data[offset + Σ(idx−lb)·stride],
                 # so the descriptor must carry the DUMMY's bounds, not the
                 # actual's: Fortran assumed-shape binds arr(i) to actual
                 # element (i − lb_dummy + lb_actual).
-                _lbs = _hp.cpp_type.lower_bounds or ["1"] * _rank
+                _lbs = _hp_dims.lower_bounds or ["1"] * _rank
                 _lb_str = ", ".join(
                     f"static_cast<ptrdiff_t>({lb})" for lb in _lbs)
                 extra_stmts.append(CppVarDecl(
@@ -275,7 +312,8 @@ def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
             is_bare_c_array=is_bare_c_array,
             callee_is_assumed_char=callee_is_assumed_char,
             is_const_lvalue=is_const_lvalue,
-            is_substr_lvalue=_is_variable_substring(ea, ctx))
+            is_substr_lvalue=_is_variable_substring(ea, ctx),
+            int_width=ctx.int_width, real_width=ctx.real_width)
         extra_stmts.extend(xtra)
         call_args.append(wrapped)
         n_present_visible += 1
@@ -292,7 +330,7 @@ def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
     call_args.extend(hidden_args)
     return extra_stmts, call_args, n_present_visible
 
-def _empty_call_stmt(name, ctx: LowerContext) -> List[CppStatement]:
+def _empty_call_stmt(name: str, ctx: LowerContext) -> List[CppStatement]:
     """Build the statement for a zero-argument call."""
     if name in ctx.contained_names:
         return [CppExprStmt(expr_obj=CppFunctionCall(name=name, args=[]))]
@@ -303,10 +341,11 @@ def _empty_call_stmt(name, ctx: LowerContext) -> List[CppStatement]:
         return [CppExprStmt(expr_obj=CppFunctionPtrCall(
             ptr_name=ptr_name, return_type="void", n_args=0, call_args=[]))]
     return [CppExprStmt(expr_obj=CppF2CAbiCall(
-        name=name, args=[], mod_name=ctx.module_proc_map.get(name, "")))]
+        name=name, args=[], mod_name=module_proc_owner(name, ctx)))]
 
-def _pad_call_args(call_args, n_present_visible, name, ctx: LowerContext,
-                    func_hu_params) -> List[CppExpression]:
+def _pad_call_args(call_args: List[CppExpression], n_present_visible: int,
+                   name: str, ctx: LowerContext,
+                   func_hu_params: List[HirParam]) -> List[CppExpression]:
     """Pad a short argument list with nullptr / zero length slots."""
     if func_hu_params:
         # Call args are already in Fortran ABI order: visible args first,
@@ -356,7 +395,8 @@ def _pad_call_args(call_args, n_present_visible, name, ctx: LowerContext,
         call_args = call_args + [_NULLPTR] * n_extra
     return call_args
 
-def _build_call_expr(name, call_args, ctx: LowerContext) -> CppExpression:
+def _build_call_expr(name: str, call_args: List[CppExpression],
+                     ctx: LowerContext) -> CppExpression:
     """Build the call expression with the correct ABI call wrapper."""
     gs = ctx.global_symbols
     callee_sym = gs.get(name)
@@ -382,10 +422,11 @@ def _build_call_expr(name, call_args, ctx: LowerContext) -> CppExpression:
     elif name in ctx.contained_names:
         # Contained function → direct lambda call (no ABI mangling)
         return CppFunctionCall(name=name, args=call_args)
-    mod_name = ctx.module_proc_map.get(name, "")
+    mod_name = module_proc_owner(name, ctx)
     return CppF2CAbiCall(name=name, args=call_args, mod_name=mod_name)
 
-def _build_alt_return_stmts(call_expr, alt_returns, extra_stmts,
+def _build_alt_return_stmts(call_expr: CppExpression, alt_returns: List[int],
+                            extra_stmts: List[CppStatement],
                             ctx: LowerContext) -> List[CppStatement]:
     """Build the alternate-return dispatch statements for a call."""
     ret_var = "_f2c_ret"
@@ -404,7 +445,88 @@ def _build_alt_return_stmts(call_expr, alt_returns, extra_stmts,
     result = extra_stmts + alt_stmts
     return [CppCompound(stmts=result)] if len(result) > 1 else result
 
-def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+
+def _empty_arg_abi(param: HirParam) -> str:
+    """The ABI class of an omitted (OPTIONAL) dummy's placeholder slot.
+
+    ``omitted`` emits a bare ``nullptr`` for the visible slot and no hidden
+    length — the callee's hidden CHARACTER length, when the dummy reserves
+    one, is supplied as 0 by the ordinary trailing-length padding.
+    """
+    return "omitted"
+
+
+def _apply_keyword_args(stmt: HirCall, kw_pairs: List[Tuple[str, int]],
+                        callee_params: List[HirParam]) -> HirCall:
+    """Return *stmt* with ``args`` reordered so each value hits its dummy.
+
+    Fortran keyword arguments name the DUMMY a value binds to: with
+    ``SUBROUTINE SHOW(A, B, C)``, ``CALL SHOW(1, C=3, B=2)`` passes 1 to A,
+    3 to C and 2 to B.  The parser cannot resolve this (it does not know the
+    callee's dummies), so the binding is carried as (name, arg_index) and
+    resolved here against the callee signature.
+
+    The result is a purely positional call in dummy order — what the ABI
+    wrapping downstream expects.  Anything this cannot resolve with certainty
+    (an unknown keyword, a keyword before a positional argument, a duplicate
+    binding, a gap that would need a placeholder) returns the call UNCHANGED:
+    a call left as-is is at worst what the old code did, whereas a wrong
+    reorder invents new misbindings.
+    """
+    import dataclasses
+    dummy_names = [p.name.lower() for p in callee_params
+                   if getattr(p, 'name', '')]
+    if not dummy_names or not stmt.args:
+        return stmt
+
+    # A keyword may not follow a positional argument, so the positional ones
+    # occupy the first N dummy slots.
+    n_pos = len(stmt.args) - len(kw_pairs)
+    if n_pos < 0 or n_pos > len(dummy_names):
+        return stmt
+    slots: List[Optional[HirCallArg]] = [None] * len(dummy_names)
+    for i in range(n_pos):
+        slots[i] = stmt.args[i]
+
+    seen: set = set()
+    for name, arg_index in kw_pairs:
+        if name in seen or name not in dummy_names:
+            return stmt
+        seen.add(name)
+        di = dummy_names.index(name)
+        if slots[di] is not None:
+            return stmt          # keyword names an already-bound dummy
+        if arg_index >= len(stmt.args):
+            return stmt
+        slots[di] = stmt.args[arg_index]
+
+    # Drop only TRAILING unbound dummies.  An unbound dummy in the MIDDLE is
+    # legal exactly when it is OPTIONAL — `CALL SHOW(1, 2, D=4)` with SHOW's
+    # C OPTIONAL omits C and the ABI slot for C must stay a nullptr IN ITS
+    # POSITION (round-26 audit, R26-1).  Compacting instead put the keyword's
+    # value in C's slot and left the required D a nullptr: measured SIGSEGV,
+    # where gfortran prints A=1 B=2 Cpr=F D=4.  The placeholder carries its own
+    # ABI class so the normal wrapping (char_star_null for a CHARACTER dummy)
+    # applies to it too.
+    last = max((i for i, s in enumerate(slots) if s is not None), default=-1)
+    if any(s is None for s in slots[:last + 1]):
+        optional = [p.is_optional for p in callee_params
+                    if getattr(p, 'name', '')]
+        if any(not optional[i] for i in range(last + 1)
+               if slots[i] is None):
+            # A non-OPTIONAL dummy would have to be omitted — an error
+            # Fortran rejects; leave the call alone rather than invent one.
+            return stmt
+        ordered: List[HirCallArg] = [
+            s if s is not None
+            else HirCallArg(expr=None, arg_abi=_empty_arg_abi(callee_params[i]))
+            for i, s in enumerate(slots[:last + 1])]
+        return dataclasses.replace(stmt, args=ordered, keyword_args=[])
+    ordered = [s for s in slots[:last + 1] if s is not None]
+    return dataclasses.replace(stmt, args=ordered, keyword_args=[])
+
+
+def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower a HirCall to CppStatement(s) with typed ABI wrapping."""
 
     name = resolve_rename(stmt.name.lower(), ctx)
@@ -438,6 +560,17 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     # ── General subroutine call ──
     callee_info = ctx.callee_signatures.get(name, {})
     callee_params = callee_info.get("params", [])
+
+    # Fortran keyword arguments: ``CALL SHOW(1, C=3, B=2)`` must pass 3 to C
+    # and 2 to B.  The parser records the keyword->argument binding; the
+    # DUMMY NAMES that resolve it live here, on the callee's own signature, so
+    # the reorder happens at this point rather than in the parser (round-25
+    # audit, F5).  Without it the keywords were passed positionally and the
+    # values were silently swapped.
+    _kw = getattr(stmt, 'keyword_args', None) or []
+    if _kw and callee_params:
+        stmt = _apply_keyword_args(stmt, _kw, callee_params)
+
     extra_stmts, call_args, n_present_visible = _build_call_args(
         stmt, ctx, callee_params, 0)
 
@@ -468,48 +601,76 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     return [call_stmt]
 
 
-def _wrap_arg_passthrough(a, ctx: LowerContext, _default=None) -> CppExpression:
-    """Simple passthrough: lower each arg expression directly."""
-    ea = a.expr if hasattr(a, 'expr') else a
-    return _lower_arg_expr(ea, ctx)
+def _wrap_arg_passthrough(a: HirCallArg, ctx: LowerContext,
+                          _default: Optional[CppExpression] = None) -> CppExpression:
+    """Simple passthrough: lower each arg expression directly.
+
+    The wrapper pair takes a ``HirCallArg`` because that is what a CALL's
+    argument list holds (``HirCall.args: List[HirCallArg]``); ``.expr`` is the
+    argument's expression, and ``_lower_arg_expr`` maps a missing one to
+    nullptr.
+    """
+    return _lower_arg_expr(a.expr, ctx)
 
 
-def _wrap_arg_addr_for_scalar(a, ctx: LowerContext, _default=None) -> CppExpression:
+def _wrap_arg_addr_for_scalar(a: HirCallArg, ctx: LowerContext,
+                              _default: Optional[CppExpression] = None) -> CppExpression:
     """Non-array scalars get CppAddrOf; arrays get CppDataRef."""
-    ea = a.expr if hasattr(a, 'expr') else a
+    ea = a.expr
     e = _lower_arg_expr(ea, ctx)
-    a_gs = ctx.global_symbols.get(ea.name.lower()) if hasattr(ea, 'name') else None
+    a_gs = (ctx.global_symbols.get(ea.name.lower())
+            if _arg_is_named_var(ea) else None)
     # EXTERNAL procedure passed as an argument (e.g. CALL SUB(FUNC)) — the
     # arg is the function's address, not a variable: emit the ABI-mangled
     # function name (&F2C_ABI_PROC(name)), which the forward-decl header
     # declares.  A CppVariableRef of the raw cpp_name would take the address
     # of an undeclared "variable" named like the function.
-    if hasattr(ea, 'name') and ctx.global_symbols.is_procedure(ea.name.lower()):
+    if _arg_is_named_var(ea) and ctx.global_symbols.is_procedure(ea.name.lower()):
         from src.cpp_ir.emitter import emit_abi_func_name
         return CppVariableRef(name=emit_abi_func_name(ea.name.lower()))
     return CppDataRef(inner=e) if (a_gs and a_gs.is_array) else CppAddrOf(inner=e)
 
 
-def _wrap_arg_deref_string(a, ctx: LowerContext, _default=None) -> Tuple[CppExpression, CppExpression]:
+def _wrap_arg_deref_string(a: HirCallArg, ctx: LowerContext,
+                           _default: Optional[CppExpression] = None
+                           ) -> Tuple[CppExpression, CppExpression]:
     """String arg: emit CppDataRef + CppStringLen pair."""
-    ea = a.expr if hasattr(a, 'expr') else a
+    ea = a.expr
     e = _lower_arg_expr(ea, ctx)
     return (CppDataRef(inner=e), CppStringLen(inner=e))
 
 
-def _wrap_arg_deref_array(a, ctx: LowerContext, _default=None) -> CppExpression:
+def _wrap_arg_deref_array(a: HirCallArg, ctx: LowerContext,
+                          _default: Optional[CppExpression] = None) -> CppExpression:
     """Non-CHARACTER arrays get CppDataRef; CHARACTER args pass the fstring
     object itself so the runtime sees the fixed length N (Fortran fixed-length
     semantics — write exactly N chars, blank-pad/truncate, no NUL slot); others
     passthrough."""
-    ea = a.expr if hasattr(a, 'expr') else a
+    ea = a.expr
     e = _lower_arg_expr(ea, ctx)
-    a_gs = ctx.global_symbols.get(ea.name.lower()) if hasattr(ea, 'name') else None
+    a_gs = (ctx.global_symbols.get(ea.name.lower())
+            if _arg_is_named_var(ea) else None)
     is_char = a_gs and a_gs.fortran_type and a_gs.fortran_type.upper().startswith("CHARACTER")
     return CppDataRef(inner=e) if (a_gs and a_gs.is_array and not is_char) else e
 
 
-_WRAPPERS = {
+class _ArgWrapper(Protocol):
+    """A builtin-call argument wrapper: ``(arg, ctx) -> CppExpression``.
+
+    Three of the four return one expression; ``deref_string`` returns the
+    ``(data, length)`` pair.  Declared as a protocol because the dispatch
+    dict below holds all four, and an unannotated dict of them degrades to
+    ``dict[str, object]`` — which is how the pair-vs-single distinction
+    disappeared from the checker's view.
+    """
+
+    def __call__(self, a: HirCallArg, ctx: LowerContext,
+                 _default: Optional[CppExpression] = None
+                 ) -> Union[CppExpression,
+                            Tuple[CppExpression, CppExpression]]: ...
+
+
+_WRAPPERS: Dict[str, _ArgWrapper] = {
     "passthrough":          _wrap_arg_passthrough,
     "addr_for_scalar":      _wrap_arg_addr_for_scalar,
     "deref_string":         _wrap_arg_deref_string,
@@ -517,7 +678,8 @@ _WRAPPERS = {
 }
 
 
-def _lower_builtin_runtime(name: str, stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+def _lower_builtin_runtime(name: str, stmt: HirCall,
+                           ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower special runtime calls to CppFunctionCall nodes. Returns None if not a builtin."""
 
     from src.intrinsics import runtime_name as _rn, BUILTIN_ARG_STRATEGY as _BUILTIN_STRATEGY
@@ -541,6 +703,10 @@ def _lower_builtin_runtime(name: str, stmt, ctx: LowerContext) -> Optional[List[
         # Emit arg as (data_ref, string_len) pair
         if stmt.args:
             results = wrapper(stmt.args[0], ctx)
+            # ``deref_string`` is the one strategy that returns a
+            # (data, length) PAIR; the dict value's union type carries the
+            # other strategies' single-expression returns.
+            assert isinstance(results, tuple)
             args = [results[0], results[1]]
         else:
             args = [CppLiteral(value=""), CppStringLen(inner=CppLiteral(value=""))]
@@ -549,6 +715,9 @@ def _lower_builtin_runtime(name: str, stmt, ctx: LowerContext) -> Optional[List[
     # General: wrap each arg, collect into flat arg list
     args = []
     for a in stmt.args:
+        # ``_WRAPPERS`` maps to two call shapes: the strategies that return a
+        # single expression and ``deref_string`` (handled above) that returns
+        # a (data, length) pair.  Reached here, the value is the single form.
         wrapped = wrapper(a, ctx)
         if isinstance(wrapped, tuple):
             args.extend(wrapped)
@@ -559,7 +728,8 @@ def _lower_builtin_runtime(name: str, stmt, ctx: LowerContext) -> Optional[List[
 
 # ── ELEMENTAL function call expansion ──────────────────────────────
 
-def _lower_elemental_call(name: str, stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+def _lower_elemental_call(name: str, stmt: HirCall,
+                          ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower an ELEMENTAL procedure call (CALL statement) with array
     arguments.
 
@@ -570,7 +740,7 @@ def _lower_elemental_call(name: str, stmt, ctx: LowerContext) -> Optional[List[C
     arrive through the expression path).
     """
 
-    raw_args = [a.expr if hasattr(a, 'expr') else a for a in stmt.args]
+    raw_args = [a.expr if isinstance(a, HirCallArg) else a for a in stmt.args]
     gs = ctx.global_symbols
 
     # Determine loop size from the first array argument (whole-array ref).
@@ -579,8 +749,11 @@ def _lower_elemental_call(name: str, stmt, ctx: LowerContext) -> Optional[List[C
 
     if array_size <= 0:
         # No array argument / unknown extent: emit a plain ABI call.
-        call_args = [CppF2CArg(inner=lower_expr(a, ctx) or _NULLPTR)
-                     for a in raw_args]
+        call_args: List[CppExpression] = [
+            CppF2CArg(inner=lower_expr(a, ctx) or _NULLPTR,
+                      int_width=ctx.int_width,
+                      real_width=ctx.real_width)
+            for a in raw_args]
         return [CppExprStmt(expr_obj=CppF2CAbiCall(name=name, args=call_args))]
 
     # Elemental: wrap the per-element ABI call in f2c::ido.  Array args
@@ -588,14 +761,14 @@ def _lower_elemental_call(name: str, stmt, ctx: LowerContext) -> Optional[List[C
     loop_var = CppVariableRef(name="_i")
     call_args = _elemental_stmt_call_args(raw_args, ctx, loop_var)
 
-    mod_name = ctx.module_proc_map.get(name, "")
+    mod_name = module_proc_owner(name, ctx)
     call_expr = CppF2CAbiCall(name=name, args=call_args, mod_name=mod_name)
 
     # Elemental CALL must run the per-element call immediately.  f2c::ido
     # is a lazy implied-DO (it only executes when consumed by for_each),
     # so emit a plain for loop over the element indices instead.
     return [CppFor(
-        init=f"{F2C_INTEGER_CTOR} _i = 1",
+        init=f"{default_int_type_name(ctx.int_width)} _i = 1",
         cond_obj=CppBinaryOp(
             left=CppVariableRef(name="_i"),
             op=" <= ",
@@ -604,18 +777,26 @@ def _lower_elemental_call(name: str, stmt, ctx: LowerContext) -> Optional[List[C
         body=[CppExprStmt(expr_obj=call_expr)])]
 
 
-def _elemental_stmt_call_args(raw_args, ctx, loop_var) -> list:
+def _elemental_stmt_call_args(raw_args: List[Optional[HirExpr]],
+                              ctx: LowerContext,
+                              loop_var: CppExpression) -> List[CppExpression]:
     """Build ABI call args for an elemental CALL (arrays indexed by *_i*)."""
     from src.hir.nodes import HirVariable as _HirVar
     gs = ctx.global_symbols
-    call_args = []
+    call_args: List[CppExpression] = []
     for a in raw_args:
+        if a is None:
+            call_args.append(CppF2CArg(inner=_NULLPTR,
+                                       int_width=ctx.int_width,
+                                       real_width=ctx.real_width))
+            continue
         if isinstance(a, _HirVar) and a.name:
             sym = gs.get(a.name.lower())
             if sym and sym.is_array:
                 call_args.append(CppF2CArg(
-                    inner=CppFortranArrayRef(name=a.name, indices=[loop_var])))
+                    inner=CppFortranArrayRef(name=a.name, indices=[loop_var]),
+                    int_width=ctx.int_width, real_width=ctx.real_width))
                 continue
         lowered = lower_expr(a, ctx) or _NULLPTR
-        call_args.append(CppF2CArg(inner=lowered))
+        call_args.append(CppF2CArg(inner=lowered, int_width=ctx.int_width, real_width=ctx.real_width))
     return call_args

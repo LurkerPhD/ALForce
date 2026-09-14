@@ -102,18 +102,45 @@ inline thread_local _f2c_batch_memstream _f2c_batch_ms;
 
 // ── ifort REAL*4 list-directed formatting ─────────────────────
 // Matches ifort's REAL*4 list-directed output exactly.
+// How a non-finite value in a numeric edit descriptor is written: not as a
+// number at all, but as a right-justified character string — the sign, then
+// 'Infinity' if the field holds it, else 'Inf', else asterisks; and NaN,
+// always unsigned.  gfortran applies this to EVERY numeric descriptor (E, D,
+// G, F, ES, EN), with F using the whole field width and E its d-digit minimum.
+// Two code paths must agree on it — the marker formatter (E/D/G/ES/EN) and
+// the printf conversion path (F) — so the rule lives here once (round-26
+// follow-ups R26-10/R26-11).
+//
+// NaN ignores its sign bit on purpose: glibc prints "-nan" when it is set,
+// a sign gfortran never emits.
+inline std::string fortran_nonfinite_text(double val, int width) {
+    if (std::isnan(val)) {
+        if (width < 3) return std::string(width, '*');
+        return std::string(width - 3, ' ') + "NaN";
+    }
+    const char* sign = (val < 0) ? "-" : "";
+    for (const char* txt : { "Infinity", "Inf" }) {
+        std::string s = std::string(sign) + txt;
+        if (static_cast<int>(s.size()) <= width)
+            return std::string(width - s.size(), ' ') + s;
+    }
+    return std::string(width, '*');
+}
+
 // Uses 7 significant digits, 1P scale for E format, 15-char field.
 inline std::string fortran_list_real_r4(double val) {
     constexpr int FieldWidth = 15;
     constexpr int SigDigits = 7;
     double absv = std::fabs(val);
 
-    // Handle NaN
-    if (std::isnan(val)) {
-        int leading = FieldWidth - 3;
-        if (leading < 0) leading = 0;
-        return std::string(leading, ' ') + "NaN";
-    }
+    // NaN and infinity are written as right-justified character strings, not
+    // numbers — the same rule every numeric edit descriptor uses.  Without
+    // the infinity arm this function fell through to the exponent split
+    // below, where "%.*e" on an infinity yields "inf" with no 'e' at all and
+    // the std::stoi that reads the exponent threw std::invalid_argument out
+    // of the WRITE, aborting the program (round-26 follow-up, R26-12).
+    if (std::isnan(val) || std::isinf(val))
+        return fortran_nonfinite_text(val, FieldWidth);
 
     if (absv == 0.0) {
         // Zero: E format "0.0000000E+00" (15 chars incl 2 leading spaces)
@@ -221,24 +248,35 @@ inline std::string fortran_list_real(double val) {
     constexpr int FieldWidth = (SigDigits == 9) ? 17 : 24;
 #endif
     constexpr int ExpDigits = (SigDigits == 9) ? 2 : 3;
+    // The number of SIGNIFICANT digits gfortran prints, as opposed to
+    // ``SigDigits`` (which is the count of digits AFTER the decimal point in
+    // the E branch, and is one less for REAL*8/REAL*16).  Every branch below
+    // wants the significant-digit count: an E-format mantissa has one digit
+    // before the point, so it needs ``Sig - 1`` decimals, while the F format
+    // needs ``Sig`` significant digits overall (round-26 follow-up, R26-14).
+    constexpr int Sig = (SigDigits > 9) ? SigDigits + 1 : SigDigits;
     char buf[64];
     double absv = std::fabs(val);
 
-    // Handle NaN: match gfortran list-directed output (right-justified "NaN" in field)
-    if (std::isnan(val)) {
-        int leading = FieldWidth - 3;
-        if (leading < 0) leading = 0;
-        return std::string(leading, ' ') + "NaN";
-    }
+    // NaN and infinity as character strings — see fortran_nonfinite_text and
+    // the note in fortran_list_real_r4 (round-26 follow-up, R26-12).
+    if (std::isnan(val) || std::isinf(val))
+        return fortran_nonfinite_text(val, FieldWidth);
 
     if (absv == 0.0) {
         // gfortran: use F format for zero (e.g. "  0.00000000    " for REAL*4)
         // ifort:   use E format for zero (e.g. "  0.000000000E+00")
 #if defined(F2C_FC_GFORTRAN)
-        std::snprintf(buf, sizeof(buf), "%.*f", SigDigits, 0.0);
+        // Zero is an E-format mantissa without its exponent: ``Sig - 1``
+        // decimals.  The SIGN IS PART OF THE VALUE — a negative zero is a
+        // distinct bit pattern and gfortran prints its minus sign, so this
+        // must read the sign bit rather than compare ``val < 0`` (which is
+        // false for -0.0).  The leading count is one less for a negative
+        // value so the digits still end in the same column.
+        std::snprintf(buf, sizeof(buf), "%.*f", Sig - 1, 0.0);
         std::string s(buf);
-        s = "  " + s;  // leading spaces
-        // Pad to field width
+        const bool neg = std::signbit(val);
+        s = std::string(neg ? 2 : 3, ' ') + (neg ? "-" : "") + s;
         if (static_cast<int>(s.size()) < FieldWidth) {
             s += std::string(FieldWidth - s.size(), ' ');
         }
@@ -272,12 +310,14 @@ inline std::string fortran_list_real(double val) {
     bool use_e = (absv > 0 && absv < 0.1) || (absv >= hi_thresh);
 
     if (use_e) {
-        // E format: use snprintf %e (handles subnormal values correctly)
+        // E format: use snprintf %e (handles subnormal values correctly
         // where pow(10.0, large_negative) loses precision).
-        // Use SigDigits digits after decimal to match ifort (e.g. double
-        // gets 15 digits after decimal = 16 significant figures).
+        // ``Sig - 1`` decimals: the mantissa already carries one digit before
+        // the point, so this yields exactly ``Sig`` significant digits —
+        // gfortran's count for both REAL*4 (9) and REAL*8 (17).  Using
+        // ``SigDigits`` here gave REAL*4 one digit too many (R26-14).
         char fmt_buf[80];
-        std::snprintf(fmt_buf, sizeof(fmt_buf), "%.*e", SigDigits, val);
+        std::snprintf(fmt_buf, sizeof(fmt_buf), "%.*e", Sig - 1, val);
         std::string e_str(fmt_buf);  // e.g. "6.0770074438473325e-322"
 
         // Split mantissa and exponent at 'e'
@@ -300,12 +340,15 @@ inline std::string fortran_list_real(double val) {
         return result;
 
     } else {
-        // F format: exactly SigDigits significant digits
+        // F format: exactly Sig significant digits (Sig = 9 for REAL*4, 17
+        // for REAL*8 — see its definition above).
         if (absv < 1.0) {
-            std::snprintf(buf, sizeof(buf), "%.*f", SigDigits, val);
+            std::snprintf(buf, sizeof(buf), "%.*f", Sig, val);
             std::string s(buf);
-            // For negative numbers, "0." becomes "-0." so we need one extra char
-            size_t sig_len = SigDigits + 2;
+            // A value below 1 has one leading zero digit ("0."), so the total
+            // text length is 2 (the "0.") plus Sig fraction digits.  The
+            // negated copy of it needs one more char for the sign.
+            size_t sig_len = Sig + 2;
             if (val < 0) sig_len += 1;  // account for leading '-'
             s = s.substr(0, std::min<size_t>(sig_len, s.size()));
             while (static_cast<int>(s.size()) < static_cast<int>(sig_len)) s += '0';
@@ -367,11 +410,10 @@ inline std::string fortran_list_real_ld(long double val) {
     char buf[128];
     long double absv = fabsl(val);
 
-    if (std::isnan(val)) {
-        int leading = FieldWidth - 3;
-        if (leading < 0) leading = 0;
-        return std::string(leading, ' ') + "NaN";
-    }
+    // NaN and infinity as character strings — see fortran_nonfinite_text and
+    // the note in fortran_list_real_r4 (round-26 follow-up, R26-12).
+    if (std::isnan(val) || std::isinf(val))
+        return fortran_nonfinite_text(static_cast<double>(val), FieldWidth);
 
     if (absv == 0.0L) {
         std::string s = "0." + std::string(SigDigits - 1, '0');
@@ -435,6 +477,24 @@ inline std::string fortran_list_real_ld(long double val) {
     }
 }
 
+// ── Is this significand's leading zero droppable? ──
+//
+// The compact form of an overflowing numeric field removes the '0'
+// immediately before the decimal point — but ONLY when that zero is a
+// leading zero carrying no information, i.e. the integer part is exactly
+// "0" (or "-0").  A single-character test on s[dot-1] is NOT enough: it is
+// also true for "10.00", where dropping the '0' yields "1.00" — a
+// different NUMBER, not a narrower spelling of the same one.  That was a
+// real defect (G8.4 on 9.99995 printed "1.00" where gfortran fills the
+// field with asterisks).
+inline bool _leading_zero_droppable(const std::string& s, size_t dot) {
+    if (dot == 0) return false;
+    if (s[dot - 1] != '0') return false;
+    // Integer part must be just that zero (optionally signed).
+    size_t start = (s[0] == '-' || s[0] == '+') ? 1 : 0;
+    return dot - start == 1;
+}
+
 // ── Fortran E/D format ──────────────────────────────────────────
 // Formats a value using Fortran E-format convention:
 // mantissa has 0 before decimal: 0.ddd×10^exp
@@ -442,17 +502,19 @@ inline std::string fortran_list_real_ld(long double val) {
 // width: total field width, decimals: digits after decimal
 // scale_factor: P scale factor (kP: multiply mantissa by 10^k, reduce exponent by k)
 inline std::string fortran_e_format(double val, int width, int decimals, char exp_char, int scale_factor = 0) {
-    char buf[128];
+    char buf[256];
     double absv = std::fabs(val);
 
     // Handle NaN before any scale-factor logic: gfortran ignores the P scale
     // factor (including its overflow rule) for NaN and prints right-justified
     // "NaN" (no sign, even for negative NaN); fields narrower than 3 get
     // asterisks.  Same convention as the list-directed formatters above.
-    if (std::isnan(val)) {
-        if (width < 3) return std::string(width, '*');
-        return std::string(width - 3, ' ') + "NaN";
-    }
+    // NaN and infinity are edited as character strings, not numbers — see
+    // fortran_nonfinite_text.  Without this the significand extraction below
+    // printed whatever libc's "%.*e" makes of an infinity ("0.infE+01"), and
+    // G's E branch inherited it (round-26 follow-up, R26-10).
+    if (std::isnan(val) || std::isinf(val))
+        return fortran_nonfinite_text(val, width);
 
     // Check for scale factor overflow BEFORE handling zero:
     // positive P >= d+2, negative |P| >= d (ifort uses |P| >= d for negative)
@@ -470,16 +532,32 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
 #else
         bool neg_zero = false;
 #endif
-        std::snprintf(buf, sizeof(buf), "%s0.%0*d%c+00",
-                      neg_zero ? "-" : "", decimals, 0, exp_char);
-        std::string s(buf);
+        // kP moves the decimal point on zero too: max(1, k) zeros before it
+        // and d + 1 - max(1, k) after, with exponent +00 throughout (2PE12.4
+        // on 0.0 is "00.000E+00", -1PE12.4 is "0.0000E+00").
+        int before = scale_factor > 1 ? scale_factor : 1;
+        int after = decimals + 1 - before;
+        if (after < 0) after = 0;
+        std::string s = std::string(neg_zero ? "-" : "")
+                        + std::string(before, '0') + "."
+                        + std::string(after, '0')
+                        + std::string(1, exp_char) + "+00";
         if (static_cast<int>(s.size()) <= width) {
             int pad = width - static_cast<int>(s.size());
-            if (pad > 0) s = std::string(pad, ' ') + s;
+            if (pad > 0) s.insert(0, pad, ' ');
             return s;
         }
-        // Standard format overflows. Try compact format without leading zero.
-        if (decimals > 0) {
+        // Standard format overflows.  Try the compact form without the
+        // leading zero — gfortran drops it only for the "0.xxx" shapes, so a
+        // kP >= 1 significand goes straight to asterisks.
+        //
+        // The test is the SCALE FACTOR, not ``before``: ``before`` is
+        // max(1, k), which is 1 for every k <= 1, so testing it let k=1 (and
+        // the ES/EN paths, which are fed scale 1) take a compact form
+        // gfortran never produces (ES9.4 on 0.0 -> ".0000E+00" against
+        // gfortran's "*********").  A leading zero exists only when the
+        // significand is "0.ddd", i.e. k <= 0.
+        if (decimals > 0 && scale_factor <= 0) {
             std::snprintf(buf, sizeof(buf), "%s.%0*d%c+00",
                           neg_zero ? "-" : "", decimals, 0, exp_char);
             std::string cs(buf);
@@ -492,88 +570,50 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
         return std::string(width, '*');
     }
 
-    // Compute exponent for Fortran E format (mantissa in [0.1, 1.0))
-    double dec_exp = std::floor(std::log10(absv));
-    double n_mant = val / std::pow(10.0, dec_exp + 1.0);
-    int e_val = static_cast<int>(dec_exp) + 1;
+    // Work from the value's own digits.  The C library's `%.*e` rounds to the
+    // requested number of SIGNIFICANT digits, correctly and in decimal
+    // exponent space: no pow() is involved, so the ends of the exponent range
+    // behave.  (The previous code built the mantissa as val / pow(10, e+1) and
+    // printed THAT with "%.*f" — the division moved the rounding off the
+    // midpoint of the value, and pow() overflowed to inf near 1e308 and
+    // underflowed at the denormals, collapsing the mantissa to 0.5 or 0.0.
+    // Round-26 audit R26-9.)
+    //
+    // The significand is presented in d+1 character positions: max(1, k)
+    // digits before the decimal point and d+1-max(1, k) after it, rounded at
+    // the last of them — the kP decimal-point shift of 13.7.2.3.2.  So the
+    // number of SIGNIFICANT digits is d for k == 0, d+k for k < 0, and d+1 for
+    // k >= 1; the exponent carried is that of the rounded significand minus k.
+    long n_sig = static_cast<long>(decimals)
+                 + (scale_factor < 1 ? scale_factor : 1);
+    if (n_sig < 1) n_sig = 1;
+    if (n_sig > 100) n_sig = 100;
 
-    // Apply P scale factor
-    if (scale_factor != 0) {
-        e_val -= scale_factor;
+    std::snprintf(buf, sizeof(buf), "%.*e", static_cast<int>(n_sig) - 1, val);
+
+    std::string es(buf);
+    size_t epos = es.find('e');
+    int e10 = std::atoi(es.c_str() + epos + 1);
+    std::string digits = es.substr(0, epos);
+    std::string sign;
+    if (!digits.empty() && (digits[0] == '-' || digits[0] == '+')) {
+        if (digits[0] == '-') sign = "-";
+        digits.erase(0, 1);
     }
+    size_t dpos = digits.find('.');
+    if (dpos != std::string::npos) digits.erase(dpos, 1);   // exactly n_sig digits
 
-    // Adjust decimals for positive scale (mantissa has more digits before decimal)
-    int effective_decimals = decimals;
-    if (scale_factor > 0) {
-        effective_decimals = decimals - scale_factor + 1;
-        if (effective_decimals < 0) effective_decimals = 0;
-    }
+    int e_val = e10 + 1 - scale_factor;
 
-    // Build mantissa string
+    // Place the decimal point k places right of the leading digit.
     std::string mant_str;
     if (scale_factor > 0) {
-        // For positive scale: use string manipulation on the normalized mantissa
-        // (in [0.1, 1.0)) to avoid floating-point noise from double multiplication.
-        // Format n_mant with enough total precision for the final output.
-        int total_precision = scale_factor + effective_decimals;
-        if (total_precision < 1) total_precision = 1;
-        std::snprintf(buf, sizeof(buf), "%.*f", total_precision, n_mant);
-        std::string s(buf);  // e.g. "0.476837158203125000000000" or "-0.999999880"
-        // Rounding to total_precision decimals may carry the mantissa up to 1.0
-        // (e.g. -0.99999988 -> "-1.000000"); keep the leading digit so the carry
-        // is not lost, and bump the exponent below (mantissa moves to [1, 10)).
-        bool neg = (s[0] == '-');
-        size_t p = neg ? 1 : 0;
-        bool carried = (s[p] == '1');
-        // Digits after the decimal point, prefixed by the integer digit so a
-        // rounding carry keeps its "1"; drop the placeholder "0" of "0.xxx".
-        std::string digits = s.substr(p, 1) + s.substr(p + 2);
-        if (digits.size() > 1 && digits[0] == '0') digits = digits.substr(1);
-        // Split into integer part (first scale_factor chars) and fractional part
-        std::string int_part = digits.substr(0, scale_factor);
-        std::string frac_part = digits.substr(scale_factor, effective_decimals);
-        if (frac_part.empty() && effective_decimals > 0) frac_part = "0";
-        if (neg) int_part = "-" + int_part;
-        // Rounding carry: the mantissa now occupies [1.0, 10.0), one exponent higher
-        if (carried) e_val += 1;
-        mant_str = int_part + "." + frac_part;
-        // If effective_decimals == 0 and mantissa string has trailing ".0", strip the 0
-        if (effective_decimals == 0 && mant_str.size() >= 2
-            && mant_str.back() == '0' && mant_str[mant_str.size()-2] == '.') {
-            mant_str.pop_back(); // remove the trailing '0' → "1234."
-        }
+        int before = scale_factor;
+        if (before > static_cast<int>(digits.size()))
+            digits.append(before - digits.size(), '0');
+        mant_str = sign + digits.substr(0, before) + "." + digits.substr(before);
     } else {
-        // scale_factor <= 0: mantissa stays in small range, direct computation is fine
-        // Apply negative scale factor by multiplication
-        double mant = n_mant;
-        if (scale_factor < 0) {
-            mant *= std::pow(10.0, scale_factor);
-        } else {
-            // scale_factor == 0: ensure mantissa in [0.1, 1.0)
-            if (std::fabs(mant) >= 1.0) { mant /= 10.0; e_val += 1; }
-            if (std::fabs(mant) < 0.1 && std::fabs(mant) > 0) { mant *= 10.0; e_val -= 1; }
-        }
-        std::snprintf(buf, sizeof(buf), "%.*f", effective_decimals, mant);
-        mant_str = buf;
-
-        // Handle rounding overflow for scale_factor == 0
-        if (scale_factor == 0) {
-            double rounded = std::fabs(std::round(mant * std::pow(10.0, effective_decimals)) / std::pow(10.0, effective_decimals));
-            if (rounded >= 1.0 && std::fabs(mant) < 1.0) {
-                mant /= 10.0; e_val += 1;
-                std::snprintf(buf, sizeof(buf), "%.*f", effective_decimals, mant);
-                mant_str = buf;
-            } else if (rounded < 0.1 && rounded > 0) {
-                mant *= 10.0; e_val -= 1;
-                std::snprintf(buf, sizeof(buf), "%.*f", effective_decimals, mant);
-                mant_str = buf;
-            }
-        }
-
-        // If decimals == 0 and mantissa string has no decimal point, append one
-        if (effective_decimals == 0 && mant_str.find('.') == std::string::npos) {
-            mant_str += '.';
-        }
+        mant_str = sign + "0." + std::string(-scale_factor, '0') + digits;
     }
 
     // Build exponent string. When |e_val| >= 100, drop exp_char and use 3-digit exponent.
@@ -600,8 +640,16 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
 
     // Standard format overflows. Try compact format: drop leading zero before decimal.
     // e.g. "0.123" -> ".123", "-0.123" -> "-.123"
+    //
+    // SAME criterion as the zero branch above, and for the same reason:
+    // ``mant_str[dot_pos-1] == '0'`` is also true for "10.000" (k=2), where
+    // that '0' is a SIGNIFICANT digit rather than a droppable leading zero —
+    // so 2PE9.4 on 100.0 compacted to "1.000E+01" where gfortran fills
+    // asterisks.  A leading zero exists only for the "0.ddd" shapes, i.e.
+    // k <= 0.
     auto dot_pos = mant_str.find('.');
-    if (dot_pos != std::string::npos && dot_pos > 0 && mant_str[dot_pos - 1] == '0') {
+    if (dot_pos != std::string::npos && _leading_zero_droppable(mant_str, dot_pos)
+            && scale_factor <= 0) {
         // Remove the '0' immediately before the decimal point
         std::string compact_mant = mant_str.substr(0, dot_pos - 1) + mant_str.substr(dot_pos);
         std::string compact_result = compact_mant + exp_result;
@@ -615,36 +663,196 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
     return std::string(width, '*');
 }
 
+// ── Fortran EN format: engineering notation (F2018 13.7.2.3.3) ──
+//
+// The exponent is the largest multiple of 3 not exceeding the value's
+// decimal exponent, so the significand's integer part carries 1, 2 or 3
+// digits and there are exactly `d` digits after the point::
+//
+//     EN12.4 on 12.345   -> " 12.3450E+00"
+//     EN15.4 on 12.345   -> "    12.3450E+00"
+//     EN8.1  on 12.345   -> "12.3E+00"
+//
+// This is NOT scaled E.  The marker path used to feed EN to
+// fortran_e_format with scale 1 (i.e. as ES), which prints "1.2345E+01".
+//
+// Framing matches fortran_e_format: exponent "%c+nn" with the letter, a
+// 3-digit exponent without the letter when |e| >= 100, right-justified in
+// w, the compact form when the significand's leading zero is droppable,
+// and asterisks when nothing fits.
+inline std::string fortran_en_format(double val, int width, int decimals) {
+    if (std::isnan(val) || std::isinf(val))
+        return fortran_nonfinite_text(val, width);
+    if (decimals < 0) decimals = 0;
+
+    char buf[512];
+    // Work from `%.*e` so the rounding is the C library's — correctly
+    // rounded in decimal exponent space, with no pow() to overflow at the
+    // ends of the range (the same reason fortran_e_format was rewritten;
+    // round-26 audit R26-9).
+    const double absv = std::fabs(val);
+    int e3 = 0;
+    if (absv != 0.0) {
+        // `%.*e` rounds to `decimals` SIGNIFICANT digits and reports the
+        // rounded exponent itself, so a carry into a new decade (9.99995 with
+        // d=4 -> "1.0000e+01") is already reflected in the exponent it
+        // prints.  No separate carry detection and no pow(): reading the
+        // library's own rounded exponent is what keeps the ends of the range
+        // correct (round-26 audit R26-9).
+        // Read d+3 significant digits: enough to round the significand at
+        // `d` decimals AND to see the leftover digit that decides the round.
+        std::snprintf(buf, sizeof(buf), "%.*e", decimals + 2, val);
+        const char* ep = std::strchr(buf, 'e');
+        const int e10 = ep ? std::atoi(ep + 1) : 0;
+        // Largest multiple of 3 <= e10, floored (C's / truncates toward 0).
+        e3 = e10 >= 0 ? (e10 / 3) * 3 : -(((-e10) + 2) / 3) * 3;
+    }
+
+    // The significand carries (e10 - e3 + 1) integer digits, i.e. 1..3, and
+    // is printed with exactly d DECIMALS — so the digit count kept is
+    // (int_digits + d).  Both are decided on the DIGIT STRING, not on a
+    // scaled double: `val / pow(10, e3)` overflows at the top of the range
+    // and underflows at the denormals (the defect R26-9 removed from the E
+    // formatter), and no single `%e` call rounds the way gfortran does —
+    // `9.99995` with d=4 must carry to `10.0000`, which `%.5e` (6
+    // significant digits) does not do while `%.4e` (5) does.
+    std::string mant;
+    if (absv == 0.0) {
+        // Zero has no decade band of its own: gfortran prints ONE integer
+        // digit and d fraction digits ("EN12.4 on 0.0 -> 0.0000E+00").
+        const bool neg_zero =
+#if defined(F2C_FC_GFORTRAN)
+            std::signbit(val);
+#else
+            false;
+#endif
+        mant = std::string(neg_zero ? "-" : "") + "0."
+               + std::string(decimals, '0');
+    } else {
+        // Scale into the band and let the C library round it: measured, a
+        // plain `%.*f` reproduces gfortran's EN rounding exactly (12.05 ->
+        // 12.1, 12.25 -> 12.2, 12.345 -> 12.3), because libc rounds in
+        // decimal space where a hand-rolled digit-string round does not.
+        //
+        // The scale factor `pow(10, e3)` is exact for every |e3| <= 308, so
+        // the one reachable hazard is the ratio overflowing/underflowing at
+        // the very ends of the range where `%.*e` reports a 4-digit exponent.
+        // Those go through `%.*e` directly, which has no such step and
+        // matches gfortran there (measured EN15.6 on 1.5D-323 ->
+        // "  14.821969-324").
+        const double p10 = std::pow(10.0, (double)e3);
+        const double scaled = val / p10;
+        if (!std::isfinite(scaled)) {
+            // Ratio overflowed (|e3| at the end of the range).  Scale in two
+            // steps so neither factor leaves the double range: 10^e3 =
+            // 10^(e3/2) * 10^(e3 - e3/2).
+            const double half = std::pow(10.0, (double)(e3 / 2));
+            const double rest = std::pow(10.0, (double)(e3 - e3 / 2));
+            std::snprintf(buf, sizeof(buf), "%.*f", decimals, (val / half) / rest);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.*f", decimals, scaled);
+        }
+        mant = buf;
+        const size_t dp2 = mant.find('.');
+        if (dp2 == std::string::npos) { mant += "."; }
+        const size_t cur = mant.size() - mant.find('.') - 1;
+        if ((int)cur < decimals) mant.append(decimals - (int)cur, '0');
+    }
+
+    // Exponent spelling.  Two digits carry the 'E'; a three-digit exponent
+    // is written WITHOUT the letter (same convention fortran_e_format uses),
+    // which is also what a value at the end of the range shows — measured
+    // EN15.6 on 1.5D-323 -> "  14.821969-324".
+    char exp_buf[16];
+    std::string exp_result;
+    if (e3 >= 100 || e3 <= -100) {
+        std::snprintf(exp_buf, sizeof(exp_buf), e3 < 0 ? "-%03d" : "+%03d",
+                      e3 < 0 ? -e3 : e3);
+        exp_result = exp_buf;                       // no letter
+    } else {
+        std::snprintf(exp_buf, sizeof(exp_buf), e3 < 0 ? "E-%02d" : "E+%02d",
+                      e3 < 0 ? -e3 : e3);
+        exp_result = exp_buf;
+    }
+
+    std::string result = mant + exp_result;
+    if ((int)result.size() <= width)
+        return std::string(width - result.size(), ' ') + result;
+
+    // Overflow: asterisks.  Unlike E/ES there is no compact form to try —
+    // the engineering significand already has the fewest integer digits its
+    // decade band allows, so there is never a leading zero to drop
+    // (measured: EN9.4 on 0.0 -> "*********").
+    return std::string(width, '*');
+}
+
 // ── Fortran G format: Gw.d → F(w-4).(d-1) + 4 trailing spaces, or Ew.d ──
 inline std::string fortran_g_format(double val, int width, int decimals) {
+    // F2018 13.10.5.  Write |val| rounded to d significant digits as
+    // 0.d1d2... x 10^e (so e = floor(log10|v|) + 1).  If 0 <= e <= d the
+    // value is edited with F and d - e fraction digits; otherwise with E and
+    // d fraction digits.  Both branches right-justify in w-4 and append 4
+    // blanks (13.10.5.2).
+    //
+    // Classifying by MAGNITUDE (10^-d <= |v| < 10^d, the previous rule) is a
+    // different test: it put 12.345 in the F branch with d-1 = 3 fraction
+    // digits ("12.345") where gfortran prints "12.35", and it kept 0.012345 in
+    // F where gfortran uses E (round-26 audit R26-2).
+    // A non-finite value has no exponent of its own, so the classification
+    // below would read `(int)std::floor(std::log10(nan))` — an out-of-range
+    // float-to-int conversion, and in practice a branch into the F arm, where
+    // snprintf prints libc's "-nan".  gfortran edits it with E, which is the
+    // same right-justified character string G shows for a finite value that
+    // cannot be F-edited (round-26 follow-up, R26-10).
+    if (std::isnan(val) || std::isinf(val))
+        return fortran_e_format(val, width, decimals, 'E');
+
     double absv = std::fabs(val);
-    if (absv == 0.0) {
-        int fw = width - 4, fd = decimals - 1;
-        if (fd < 0) fd = 0;
-        if (fw < fd + 2) fw = fd + 2;
-        // Clamp to avoid -Wformat-truncation false positive with large width
-        int clamped_fw = (fw < 1000) ? fw : 32;
-        int clamped_fd = (fd < 100) ? fd : 10;
-        char buf[1024];
-        snprintf(buf, sizeof(buf), "%*.*f", clamped_fw, clamped_fd, 0.0);
-        std::string s(buf);
-        if ((int)s.size() > width - 4) s = s.substr(0, width - 4);
-        s.append(width - (int)s.size(), ' ');
-        return s;
+    // Zero has no exponent of its own; gfortran prints it with d-1 fraction
+    // digits (G12.4 on 0.0 -> "0.000"), which is the e == 1 shape below.
+    int e = (absv == 0.0) ? 1 : 0;
+    if (absv > 0.0) {
+        e = (int)std::floor(std::log10(absv)) + 1;
+        // Rounding to d significant digits can carry into a new decade
+        // (9.99 with d=2 rounds to 10, whose fraction exponent is one
+        // higher), so re-read it from the rounded value.
+        int fd_e = decimals - e;
+        double p = std::pow(10.0, fd_e < 0 ? 0 : fd_e);
+        double r = std::round(absv * p) / p;
+        if (r > 0.0) e = (int)std::floor(std::log10(r)) + 1;
     }
-    double lower = std::pow(10.0, -(decimals));
-    double upper = std::pow(10.0, decimals);
-    if (absv >= lower && absv < upper) {
-        int fw = width - 4, fd = decimals - 1;
+    if (e >= 0 && e <= decimals) {
+        int fd = decimals - e;
         if (fd < 0) fd = 0;
-        if (fw < fd + 2) fw = fd + 2;
-        // Clamp to avoid -Wformat-truncation false positive
-        int clamped_fw = (fw < 1000) ? fw : 32;
-        int clamped_fd = (fd < 100) ? fd : 10;
-        char buf[1024];
-        snprintf(buf, sizeof(buf), "%*.*f", clamped_fw, clamped_fd, val);
-        std::string s(buf);
-        if ((int)s.size() > width - 4) s = s.substr(0, width - 4);
+        char num[1024];
+        if (fd == 0) {
+            // Fortran F editing with d=0 still writes the decimal point.
+            snprintf(num, sizeof(num), "%.0f", val);
+            size_t n = strlen(num);
+            if (n + 1 < sizeof(num)) { num[n] = '.'; num[n + 1] = '\0'; }
+        } else {
+            snprintf(num, sizeof(num), "%.*f", fd, val);
+        }
+        std::string s(num);
+        // F(w-4) is the field the digits must fit; the last 4 columns are
+        // always blanks.  gfortran's overflow rule (13.10.5.2 with the
+        // numeric-editing overflow rule): the compact form drops the '0'
+        // before the decimal point if that makes it fit (G8.4 on 0.0 ->
+        // ".000"), and a value that still does not fit asterisk-fills the
+        // WHOLE w columns.  Truncating instead silently dropped digits
+        // (G8.4 on 0.0 printed "0.00" where gfortran prints ".000").
+        const int fw = width - 4;
+        if ((int)s.size() > fw) {
+            const size_t dot = s.find('.');
+            if (dot != std::string::npos && _leading_zero_droppable(s, dot)) {
+                std::string c = s.substr(0, dot - 1) + s.substr(dot);
+                if ((int)c.size() <= fw) s = c;
+                else return std::string(width, '*');
+            } else {
+                return std::string(width, '*');
+            }
+        }
+        if ((int)s.size() < fw) s.insert(0, fw - (int)s.size(), ' ');
         s.append(width - (int)s.size(), ' ');
         return s;
     }
@@ -699,8 +907,8 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
         _decode_marker_wd(fmt_spec.c_str() + 2, w, d);
         if (w == 0) w = 12; if (d == 0) d = 6;
         if constexpr (std::is_floating_point_v<std::decay_t<T>> ||
-                      std::is_same_v<std::decay_t<T>, f2c_real> ||
-                      std::is_same_v<std::decay_t<T>, f2c_double>) {
+                      std::is_same_v<std::decay_t<T>, f2c_r4> ||
+                      std::is_same_v<std::decay_t<T>, f2c_r8>) {
             return fortran_g_format((double)val, w, d);
         } else {
             return std::string(w, ' ');
@@ -712,7 +920,7 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
         _decode_marker_wd(fmt_spec.c_str() + 2, w, d);
         if (w == 0) w = 1;
         if constexpr (std::is_integral_v<std::decay_t<T>> ||
-                      std::is_same_v<std::decay_t<T>, f2c_integer> ||
+                      std::is_same_v<std::decay_t<T>, f2c_i4> ||
                       std::is_same_v<std::decay_t<T>, f2c_i4> ||
                       std::is_same_v<std::decay_t<T>, f2c_i8>) {
             // Fortran Z output is the value's stored bit pattern, whose width
@@ -757,9 +965,17 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
         _decode_marker_wd_scale(fmt_spec.c_str() + 2, w, d, scale);
         if (w == 0) w = 12; if (d == 0) d = 6;
         if constexpr (std::is_floating_point_v<std::decay_t<T>> ||
-                      std::is_same_v<std::decay_t<T>, f2c_real> ||
-                      std::is_same_v<std::decay_t<T>, f2c_double>) {
-            int eff_scale = (fmt_spec[1] == 'S' || fmt_spec[1] == 'N') ? 1 : scale;
+                      std::is_same_v<std::decay_t<T>, f2c_r4> ||
+                      std::is_same_v<std::decay_t<T>, f2c_r8>) {
+            // EN is engineering notation, NOT a scaled E: its exponent is
+            // the largest multiple of 3 not exceeding the value's decimal
+            // exponent, so the significand has 1..3 digits before the point.
+            // It was previously fed to fortran_e_format with scale 1 — i.e.
+            // implemented as ES, giving "1.2345E+01" where gfortran prints
+            // "12.3450E+00".
+            if (fmt_spec[1] == 'N')
+                return fortran_en_format((double)val, w, d);
+            int eff_scale = (fmt_spec[1] == 'S') ? 1 : scale;
             char exp_char = (fmt_spec[1] == 'D') ? 'D' : 'E';
             return fortran_e_format((double)val, w, d, exp_char, eff_scale);
         } else {
@@ -826,6 +1042,11 @@ inline std::string fortran_format_to_printf(const char* fmt) {
     const char* p = fmt;
     int current_scale = 0; // P scale factor for E/D format
     int current_depth = 0; // group nesting depth
+    // SP/SS/ plus-or-minus sign control for the rest of the format.
+    // Sticky per statement like current_scale, and reset by S.  Only the
+    // "always +" form needs state: SS (default) is printf's normal
+    // behaviour, and S restores that default.
+    bool sign_plus = false;
 
     // Fortran ignores blank characters inside a format specification
     // (e.g. "E1 2. 4" is the same as "E12.4").  Blank-embedded numeric
@@ -941,6 +1162,71 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                 if (!c || c == ')' || c == ',') break;
 
                 switch (c) {
+                    case 'B': case 'b': {
+                        // BN / BZ — blank interpretation.  A MODIFIER: it
+                        // consumes no data item and prints nothing.  Falling
+                        // through to default: wrote the letters into the
+                        // record and swallowed the next descriptor, so
+                        // '(BN,I5)' printed 'BN   42' instead of '   42' and
+                        // '(BZ,I5)' printed 'B*' (round-26 audit, R26-8).
+                        const char* q = p + 1;
+                        if (*q && (toupper((unsigned char)*q) == 'N'
+                                   || toupper((unsigned char)*q) == 'Z')) {
+                            p = q + 1;
+                            break;
+                        }
+                        // Not a recognized modifier: leave it to default:.
+                        break;
+                    }
+                    case 'R': case 'r': {
+                        // RN / RU / RD / RZ — rounding mode.  No output, no
+                        // data item; rounding itself is left as the default
+                        // (RN) since the value is already rounded by the
+                        // number formatter.  '(RN,F8.3)' printed its own
+                        // letters (round-26 audit, R26-8).
+                        const char* q = p + 1;
+                        if (*q && toupper((unsigned char)*q) == 'N') {
+                            p = q + 1;   // RN: round to nearest (the default)
+                            break;
+                        }
+                        if (*q && (toupper((unsigned char)*q) == 'U'
+                                   || toupper((unsigned char)*q) == 'D'
+                                   || toupper((unsigned char)*q) == 'Z')) {
+                            p = q + 1;   // RU/RD/RZ: mode is not modelled, but
+                            break;       // the letters must not be printed
+                        }
+                        break;
+                    }
+                    case 'S': case 's': {
+                        // Sign control — SP / SS / S.  These are MODIFIERS,
+                        // not output descriptors: SP makes the processor
+                        // print an explicit '+' for positive values for the
+                        // rest of the statement, SS restores the default
+                        // (sign only when negative), S restores the default
+                        // too.  None of them consumes a data item.
+                        //
+                        // Falling through to `default:` emitted the letters
+                        // verbatim, so '(SP,I5,SS,I5)' printed
+                        // 'S   42SS   42' instead of '  +42   42' and shifted
+                        // every following column of the record (round-25
+                        // audit, F3).
+                        //
+                        // NOTE: 'ES'/'EN' are consumed by the 'E' case below
+                        // before this one is reached, so a leading S here is
+                        // always the sign-control form.
+                        const char* q = p + 1;
+                        if (*q && toupper((unsigned char)*q) == 'P') {
+                            sign_plus = true;
+                            p = q + 1;
+                        } else if (*q && toupper((unsigned char)*q) == 'S') {
+                            sign_plus = false;
+                            p = q + 1;
+                        } else {
+                            sign_plus = false;  // bare S: back to default
+                            p = q;
+                        }
+                        break;
+                    }
                     case 'I': case 'i': {
                         int w = 0, d = -1;
                         p++; p = skip_blanks(p);
@@ -951,10 +1237,10 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                             if (w == 0) {
                                 // I0: minimum width - just enough digits with no padding
                                 if (d >= 0) result += "%." + std::to_string(d) + "d";
-                                else result += "%d";
+                                else result += "%" + std::string(sign_plus ? "+" : "") + "d";
                             } else {
                                 if (d >= 0) result += "%" + std::to_string(w) + "." + std::to_string(d) + "d";
-                                else result += "%" + std::to_string(w) + "d";
+                                else result += "%" + std::string(sign_plus ? "+" : "") + std::to_string(w) + "d";
                             }
                         }
                         break;
@@ -966,7 +1252,7 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         p = skip_blanks(p);
                         if (*p == '.') { p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                         if (w == 0) w = 12; if (d == 0) d = 6;
-                        for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "." + std::to_string(d) + "f";
+                        for (int r = 0; r < repeat; r++) result += "%" + std::string(sign_plus ? "+" : "") + std::to_string(w) + "." + std::to_string(d) + "f";
                         break;
                     }
                     case 'E': case 'e': {
@@ -989,6 +1275,17 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         break;
                     }
                     case 'D': case 'd': {
+                        // DC / DP — decimal-point mode.  A MODIFIER, not the D
+                        // edit descriptor: like SP/SS it applies to the rest of
+                        // the statement.  Without this test 'DC'/'DP' were read
+                        // as the D descriptor with no width (defaulting to
+                        // 23.10), so '(DP,F8.3)' emitted a D-formatted field
+                        // instead of an F one (round-26 audit, R26-8).
+                        if ((p[1] == 'C' || p[1] == 'c' || p[1] == 'P' || p[1] == 'p')
+                                && !(p[2] >= '0' && p[2] <= '9') && p[2] != '.' && p[2] != ' ') {
+                            p += 2;   // modifier consumed; no output, no data item
+                            break;
+                        }
                         int w = 0, d = 0;
                         p++; p = skip_blanks(p);
                         while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
@@ -1219,6 +1516,107 @@ struct has_size_and_bracket<T, std::void_t<
     !is_fstring_dyn<std::decay_t<T>>::value
   > {};
 
+// ═══════════════════════════════════════════════════════════════
+// List-directed logical item tagging — f2c::as_logical
+//
+// LOGICAL*1, LOGICAL*2 and LOGICAL*16 are C++ aliases of INTEGER*1,
+// INTEGER*2 and INTEGER*16 (int8_t / int16_t / __int128), so the runtime
+// cannot recover logical-ness from the value type alone: list-directed
+// output printed " 1"/" 0" for them where Fortran prints " T"/" F".
+// (LOGICAL*4 → f2c_l4 and LOGICAL*8 → f2c_l8 have distinct runtime
+// types, so they were already correct.)  A runtime-only fix is impossible
+// — tagging INTEGER*1/*2/*16 as logical would break their own " 1"/" 0" —
+// so the emitter wraps each LOGICAL*1/*2/*16 item of a list-directed WRITE
+// in f2c::as_logical().
+//
+// The helper converts the tagged operand into shapes the EXISTING write
+// path already formats correctly, so no write_builder overload has to
+// learn about logical kinds:
+//   * scalar / scalar-like wrapper → bool      (write_default_fp's bool
+//       branch: " T"/" F", 2-char field, est=2 and col_pos += 2)
+//   * array-shaped operand         → std::vector<f2c_l4> (the
+//       existing vector overload emits one field per element)
+// Fortran defines a logical as true iff its storage is non-zero, hence the
+// static_cast<bool> per element.  Conversion is per ITEM, so unformatted
+// and formatted WRITEs (which pass logical kinds through their own
+// branches) are untouched — the emitter only tags list-directed output.
+// ═══════════════════════════════════════════════════════════════
+
+namespace detail {
+// Canonical logical element: f2c_l4's Fortran .TRUE. representation
+// (-1) / .FALSE. (0).  Only truthiness is carried across — the source kind
+// is irrelevant to list-directed output, which prints T/F for every kind.
+inline f2c_l4 logical_elem(bool b) { return f2c_l4(b ? -1 : 0); }
+
+template<typename Container>
+inline std::vector<f2c_l4> logical_vec(const Container& c, int n) {
+    std::vector<f2c_l4> r;
+    if (n > 0) r.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) r.push_back(logical_elem(static_cast<bool>(c[i])));
+    return r;
+}
+}  // namespace detail
+
+// Array-shaped operand (f2c::arr, common_arr, std::vector, ptr_array,
+// slice_proxy, C array): one tagged value per element in storage order.
+template<typename T>
+inline std::enable_if_t<has_size_and_bracket<T>::value || std::is_array_v<T>,
+                        std::vector<f2c_l4>>
+as_logical(const T& c) {
+    if constexpr (std::is_array_v<T>) {
+        return detail::logical_vec(c, static_cast<int>(std::extent_v<T>));
+    } else {
+        return detail::logical_vec(c, static_cast<int>(c.size()));
+    }
+}
+
+// Scalar operand: a logical-kind variable, array element, expression result
+// (bool / f2c_l4 / f2c_l8 / int8_t / int16_t / __int128) or a scalar
+// wrapper (common_ref<T>, data_var<T>) exposing a bool conversion.
+template<typename T>
+inline std::enable_if_t<!has_size_and_bracket<T>::value && !std::is_array_v<T>,
+                        bool>
+as_logical(const T& v) { return static_cast<bool>(v); }
+
+// Module deferred-shape array (fortran_array view): element access is the
+// descriptor's own 1-based operator() — it has size() but no operator[],
+// so the shape trait cannot classify it.
+template<typename T, int N>
+inline std::vector<f2c_l4> as_logical(const f2c::fortran_array<T, N>& a) {
+    std::vector<f2c_l4> r;
+    const ptrdiff_t n = a.size();
+    if (n > 0) r.reserve(static_cast<size_t>(n));
+    for (ptrdiff_t i = 1; i <= n; ++i)
+        r.push_back(detail::logical_elem(static_cast<bool>(a(i))));
+    return r;
+}
+
+// F90 scalar POINTER: auto-dereference, exactly like the write operator.
+template<typename T>
+inline bool as_logical(const f2c::scalar_ptr<T>& p) {
+    return static_cast<bool>(*static_cast<const T*>(p.data()));
+}
+
+// Implied-DO: for_each already flattens nested implied-DO / tuple terms
+// into leaf values, so collect them in write order.
+template<typename F>
+inline std::vector<f2c_l4> as_logical(const f2c::implied_do<F>& ido) {
+    std::vector<f2c_l4> r;
+    ido.for_each([&r](const auto& v) {
+        r.push_back(detail::logical_elem(static_cast<bool>(v)));
+    });
+    return r;
+}
+
+template<typename T>
+inline std::vector<f2c_l4> as_logical(const f2c::implied_do_ref<T>& ido) {
+    std::vector<f2c_l4> r;
+    ido.for_each([&r](const T& v) {
+        r.push_back(detail::logical_elem(static_cast<bool>(v)));
+    });
+    return r;
+}
+
 // ── Trait: detect types exposing data() and size() ────────────
 // The fallback output path of write_default_fp.  Distinct from
 // has_size_and_bracket: fstring_dyn / fortran_char reach the fallback
@@ -1233,13 +1631,12 @@ struct has_data_and_size<T, std::void_t<
 
 template<typename T>
 inline void write_default_fp(FILE* fp, T val) {
-    if constexpr (std::is_same_v<T, f2c_integer>) {
-        fprintf(fp, F2C_FMT_INTEGER, val);
-    } else if constexpr (std::is_same_v<T, f2c_real>) {
-#ifdef F2C_REAL_IS_DOUBLE
-        std::string s = fortran_list_real<F2C_SIGD_R8>((double)val);
-        fprintf(fp, "%s", s.c_str());
-#elif defined(F2C_COMPILER_IFORT)
+    if constexpr (std::is_same_v<T, f2c_i8>) {
+        fprintf(fp, F2C_FMT_I8, (long long)val);
+    } else if constexpr (std::is_same_v<T, f2c_i4>) {
+        fprintf(fp, F2C_FMT_I4, (int)val);
+    } else if constexpr (std::is_same_v<T, f2c_r4>) {
+#ifdef F2C_COMPILER_IFORT
         // ifort REAL*4 (float): use 7-digit ifort-compatible format
         std::string s = fortran_list_real_r4((double)val);
         fprintf(fp, "%s", s.c_str());
@@ -1249,31 +1646,22 @@ inline void write_default_fp(FILE* fp, T val) {
         fprintf(fp, "%s", s.c_str());
 #endif
     }
-    else if constexpr (std::is_same_v<T, f2c_double>) {
-        // DOUBLE PRECISION is 8 bytes in every configuration (f2c_double =
+    else if constexpr (std::is_same_v<T, f2c_r8>) {
+        // DOUBLE PRECISION is 8 bytes in every configuration (f2c_r8 =
         // double; gfortran -r8 pairs -fdefault-double-8), so the double
         // formatter below always applies — the historical gfortran -r8
-        // long-double branch was removed with the f2c_double alias.
+        // long-double branch was removed with the f2c_r8 alias.
         double dval = (double)val;
-        if (std::isinf(dval) && dval > 0) {
-            // long double value exceeds double range (e.g. HUGE(long double)).
-            // Format directly with long double to avoid overflow to inf/nan.
-            char buf[128];
-            std::snprintf(buf, sizeof(buf), "%.21Le", static_cast<long double>(val));
-            // Convert lowercase 'e' to uppercase 'E' for Fortran compat
-            for (char* p = buf; *p; p++) if (*p == 'e') *p = 'E';
-            // Gfortran: no leading '+' in exponent sign
-            // snprintf with %Le gives "1.2e+4932" — remove the '+' after 'E'
-            std::string s(buf);
-            auto epos = s.find('E');
-            if (epos != std::string::npos && epos + 2 < s.size() && s[epos+1] == '+') {
-                s.erase(epos+1, 1);  // "E+4932" -> "E4932"
-            }
-            fprintf(fp, " %s", s.c_str());
-        } else {
-            std::string s = fortran_list_real<F2C_SIGD_R8>(dval);
-            fprintf(fp, "%s", s.c_str());
-        }
+        // A positive infinity used to take a `%.21Le` branch written for a
+        // long double that had overflowed to double range.  f2c_r8 is an
+        // alias for double (common.h), so that branch was dead code whose only
+        // remaining effect was to print a positive infinity as libc's
+        // lowercase "inf" while the negative one printed "-Infinity" — and it
+        // also emitted a spurious leading blank.  A positive infinity is not a
+        // long double in disguise and is not special here (round-26 follow-up,
+        // R26-13).
+        std::string s = fortran_list_real<F2C_SIGD_R8>(dval);
+        fprintf(fp, "%s", s.c_str());
     }
     else if constexpr (std::is_same_v<T, f2c_r4>) {
         // REAL*4 (float): match target compiler's list-directed format
@@ -1284,7 +1672,7 @@ inline void write_default_fp(FILE* fp, T val) {
 #endif
         fprintf(fp, "%s", s.c_str());
     }
-    else if constexpr (std::is_same_v<T, f2c_logical>) {
+    else if constexpr (std::is_same_v<T, f2c_l4>) {
         fprintf(fp, " %c", val.val ? 'T' : 'F');    // Fortran: T/F
     } else if constexpr (std::is_same_v<T, f2c_l8>) {
         fprintf(fp, " %c", val.val ? 'T' : 'F');    // Fortran: T/F
@@ -1292,9 +1680,9 @@ inline void write_default_fp(FILE* fp, T val) {
         fprintf(fp, " %s", val);
     } else if constexpr (std::is_same_v<T, char>) {
         fprintf(fp, " %c", val);
-    } else if constexpr (std::is_same_v<T, f2c_complex>) {
+    } else if constexpr (std::is_same_v<T, f2c_c8>) {
         // Fortran format: leading space, then (re,im) with no inner spaces
-        // Format each component using fortran_list_real (f2c_complex always has float components)
+        // Format each component using fortran_list_real (f2c_c8 always has float components)
 #ifdef F2C_COMPILER_IFORT
         std::string rs = fortran_list_real_r4((double)val.r);
         std::string is = fortran_list_real_r4((double)val.i);
@@ -1312,7 +1700,7 @@ inline void write_default_fp(FILE* fp, T val) {
         while (!rs.empty() && rs.back() == ' ') rs.pop_back();
         while (!is.empty() && is.back() == ' ') is.pop_back();
         fprintf(fp, " (%s,%s)", rs.c_str(), is.c_str());
-    } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
+    } else if constexpr (std::is_same_v<T, f2c_c16>) {
         {
             std::string rs = fortran_list_real<F2C_SIGD_R8>((double)val.r);
             std::string is = fortran_list_real<F2C_SIGD_R8>((double)val.i);
@@ -1339,10 +1727,9 @@ inline void write_default_fp(FILE* fp, T val) {
     } else if constexpr (std::is_same_v<T, f2c_i1>) {
         // BYTE / INTEGER*1: 5-char field (gfortran/ifort I4 + leading
         // separator space).  Must precede is_integral_v below: without a
-        // dedicated branch, int8_t would print through F2C_FMT_INTEGER,
-        // which widens to "%20ld" under F2C_INTEGER_IS_I8 — specifier
-        // vs (int) argument mismatch is UB (high register bits garbage →
-        // e.g. -1 printed as 4294967295).
+        // dedicated branch, int8_t would print through F2C_FMT_I8 and the
+        // "%20lld" specifier would mismatch the (int) argument — UB, with
+        // garbage from the high register bits (e.g. -1 as 4294967295).
         fprintf(fp, " %4d", (int)val);
     } else if constexpr (std::is_same_v<T, f2c_i2>) {
         // INTEGER*2: 6-char field (gfortran I6)
@@ -1350,7 +1737,7 @@ inline void write_default_fp(FILE* fp, T val) {
     } else if constexpr (std::is_same_v<T, bool>) {
         fprintf(fp, " %c", val ? 'T' : 'F');
     } else if constexpr (std::is_same_v<T, f2c_i4>) {
-        // INTEGER*4: 12-char field (gfortran I12 / standard F2C_FMT_INTEGER)
+        // INTEGER*4: 12-char field (gfortran I12 — F2C_FMT_I4)
         fprintf(fp, " %12d", (int32_t)val);
     } else if constexpr (std::is_same_v<T, f2c_i8>) {
         // INTEGER*8: 20-char field (%20ld, matching gfortran list-directed)
@@ -1368,9 +1755,8 @@ inline void write_default_fp(FILE* fp, T val) {
 #endif
         } else {
             // Sub-8-byte bare integrals: fixed %12d with an (int) argument.
-            // Never F2C_FMT_INTEGER here — under F2C_INTEGER_IS_I8 it widens
-            // to "%20ld", which mismatches the (int) argument (UB; the high
-            // register bits are undefined and garbage is printed).
+            // Never the 8-byte form here — its "%20lld" would mismatch the
+            // (int) argument (UB; the high register bits are garbage).
             fprintf(fp, " %12d", (int)val);
         }
     } else if constexpr (std::is_floating_point_v<T>) {
@@ -1421,7 +1807,7 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         fprintf(fp, "%s", val);
     } else if constexpr (std::is_same_v<T, char>) {
         fprintf(fp, "%c", val);
-    } else if constexpr (std::is_same_v<T, f2c_complex>) {
+    } else if constexpr (std::is_same_v<T, f2c_c8>) {
 #ifdef F2C_COMPILER_IFORT
         std::string rs = fortran_list_real_r4((double)val.r);
         std::string is = fortran_list_real_r4((double)val.i);
@@ -1437,7 +1823,7 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         while (!rs.empty() && rs.back() == ' ') rs.pop_back();
         while (!is.empty() && is.back() == ' ') is.pop_back();
         fprintf(fp, "(%s,%s)", rs.c_str(), is.c_str());
-    } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
+    } else if constexpr (std::is_same_v<T, f2c_c16>) {
         {
             std::string rs = fortran_list_real<F2C_SIGD_R8>((double)val.r);
             std::string is = fortran_list_real<F2C_SIGD_R8>((double)val.i);
@@ -1485,9 +1871,9 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
             fprintf(fp, " %20ld", (long)(int64_t)val);
 #endif
         } else {
-            // Same fixed-width %12d as write_default_fp: F2C_FMT_INTEGER
-            // widens to "%20ld" under F2C_INTEGER_IS_I8 and mismatches the
-            // (int) argument (UB — garbage output, e.g. -1 as 4294967295).
+            // Same fixed-width %12d as write_default_fp: the 8-byte form's
+            // "%20lld" would mismatch the (int) argument (UB — garbage
+            // output, e.g. -1 as 4294967295).
             fprintf(fp, " %12d", (int)val);
         }
     } else if constexpr (std::is_floating_point_v<T>) {
@@ -1795,7 +2181,6 @@ struct write_builder {
     }
     int nspec = 0;
     bool _fmt_no_data = false;           // format parsed in destructor (no data items)
-    bool _no_data_cache_hit = false;     // no-data literal bytes came from literal_cache
     bool _no_data_pure = false;          // cleaned bytes carry no \x08/\x01 (bulk-writable)
     std::string trailing;                // literal text after last spec
     bool trailing_emitted = false;       // trailing has been output during a wrap
@@ -1805,15 +2190,10 @@ struct write_builder {
     // Group tracking for format reversion with repeat counts
     std::string _outer_prefix;           // prefix before the reversion group (for reversion stripping)
     int group_break_spec = -1;           // spec index of the LAST reversion group
-    int group_break2_spec = -1;          // (unused, reserved)
     bool has_repeat_group = false;       // true if any \x02 (repeat>1 group) was seen
     int group_start_spec = -1;           // spec index of the LAST group start (for wrap)
     int group_size = 0;                  // specs per group iteration
     std::string iter_trailing;           // trailing text emitted after each complete iteration
-    std::string group_trailing[16];      // (unused, reserved)
-    int ngroups = 0;                     // number of tracked groups
-    int cur_group = 0;                   // current group index being processed
-    int group_item_count = 0;            // items consumed in current group
     // Colon tracking: colon_spec is the spec index AFTER a ':' position.
     // colon_satisfied = true if items arrived and consumed that spec.
     int colon_spec = -1;
@@ -1864,7 +2244,7 @@ struct write_builder {
 
     bool _is_stream() const {
         if (unit_num <= 0) return false;
-        try { auto& _i = units().get_info(unit_num); return strcasecmp(_i.access.c_str(), "STREAM") == 0; }
+        try { return units().get_info(unit_num).is_stream; }
         catch (...) { return false; }
     }
 
@@ -1887,12 +2267,15 @@ struct write_builder {
     void _init_write_builder() {
         f2c_write_depth++;
         if (f2c_write_depth > 1) _suppressed = true;
-        if (fp && unit_num > 0 && !units().can_write(unit_num))
+        // One fetch of the process-lifetime singleton for the whole
+        // preamble (it is constructed once and never replaced).
+        UnitManager& U = units();
+        if (fp && unit_num > 0 && !U.can_write(unit_num))
             write_error = true;
         if (_suppressed && active_batched_write && active_batched_write != this)
             active_batched_write->_flush_batched();
         if (!is_unformatted) {
-            units().flush_unf_buf(unit_num);
+            U.flush_unf_buf(unit_num);
             _maybe_start_batching();
         }
     }
@@ -1991,13 +2374,10 @@ struct write_builder {
           skip_prefix(other.skip_prefix),
           _outer_prefix(std::move(other._outer_prefix)),
           group_break_spec(other.group_break_spec),
-          group_break2_spec(other.group_break2_spec),
           has_repeat_group(other.has_repeat_group),
           group_start_spec(other.group_start_spec),
           group_size(other.group_size),
           iter_trailing(std::move(other.iter_trailing)),
-          ngroups(other.ngroups), cur_group(other.cur_group),
-          group_item_count(other.group_item_count),
           iostat_ptr(other.iostat_ptr),
           write_error(other.write_error),
           rec_num(other.rec_num),
@@ -2006,10 +2386,6 @@ struct write_builder {
           _unf_record_start(other._unf_record_start),
           _suppressed(other._suppressed)
     {
-        // Move remaining fixed-size member arrays
-        for (int i = 0; i < 16; i++) {
-            group_trailing[i] = std::move(other.group_trailing[i]);
-        }
         // Mark source as moved-out so its destructor won't do file I/O
         other.fp = nullptr;
         other._moved_out = true;
@@ -2051,7 +2427,7 @@ struct write_builder {
         if (unit_num <= 0) return false;
         try {
             auto& _i = units().get_info(unit_num);
-            if (strcasecmp(_i.access.c_str(), "SEQUENTIAL") != 0) return false;
+            if (!_i.is_sequential) return false;
             return true;
         } catch (...) { return false; }
     }
@@ -2077,13 +2453,14 @@ struct write_builder {
         if (rec_num != 0) return;  // direct access doesn't use markers
         if (_is_stream()) { _unformatted_data_start = ftell(fp); if (_unformatted_data_start < 0) _unformatted_data_start = 0; return; }
         if (_unf_use_buffer()) {
-            auto& info = units().get_info(unit_num);
+            UnitManager& U = units();
+            auto& info = U.get_info(unit_num);
             // Flush only at record boundaries: a partially assembled record
             // must never straddle the buffer/file boundary (its header
             // marker fixup happens in memory).  Oversized records simply
             // grow the buffer.
             if (info.unf_buf.size() + sizeof(int32_t) > _unf_buf_cap)
-                units().flush_unf_buf(unit_num);
+                U.flush_unf_buf(unit_num);
             if (info.unf_buf.empty()) {
                 long _pos = ftell(fp);
                 info.unf_buf_file_pos = (_pos < 0) ? 0 : _pos;
@@ -2114,19 +2491,42 @@ struct write_builder {
         // spec text is identical every time).  A hand digit scan mirrors
         // _write_fortran_int below and avoids the libc scanf machinery.
         int w = 0, d = 6;
+        bool plus = false;
         if (fmt_spec && fmt_spec[0] == '%') {
             const char* p = fmt_spec + 1;
+            // The '+' flag carries the SP sign-control descriptor, already
+            // resolved into this spec by the format parser.  This function
+            // rebuilds the field with %*.*f, so the flag must be re-emitted —
+            // dropping it silently undid '(SP,F8.2)' (round-25 audit, F3).
+            if (*p == '+') { plus = true; p++; }
             while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
             if (*p == '.') { p++; d = 0; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
         }
         if (w <= 0) w = 12;
         if (d < 0) d = 6;
+        // A non-finite value has no digits to F-edit: gfortran writes a
+        // right-justified character string instead — the sign, then
+        // 'Infinity' when the field holds it, else 'Inf', else asterisks;
+        // and NaN, always without a sign (libc prints "-nan" for a
+        // negative-signed NaN, a sign gfortran never emits).  This mirrors
+        // the marker path's editing for E/D/G (round-26 follow-up, R26-11);
+        // F's effective width is the field width w itself, since F has no
+        // minimum-digits rule to clamp.
+        if (std::isnan(val) || std::isinf(val)) {
+            std::string txt = fortran_nonfinite_text(val, w);
+            fwrite(txt.data(), 1, txt.size(), fp);
+            return;
+        }
+        // '+' widens the field by one digit for a positive value, so the
+        // sign-aware field is w, not w+1 — %+*.*f does that itself.
+        const char* _sign = plus ? "+" : "";
         char buf[160];
         if (w >= (int)sizeof(buf)) {
             // Very wide field: the padded output cannot fit the stack buffer.
             // Format the digits only (%.*f is bounded by the digit count) and
             // emit the leading-space padding separately — no width bound.
-            int n = std::snprintf(buf, sizeof(buf), "%.*f", d, val);
+            int n = std::snprintf(buf, sizeof(buf),
+                                  plus ? "%+.*f" : "%.*f", d, val);
             if (n < 0) return;
             if (n > w) {
                 for (int i = 0; i < w; i++) fputc('*', fp);
@@ -2140,7 +2540,10 @@ struct write_builder {
             // pad-then-digits two-step collapses into one snprintf + one
             // fwrite.  snprintf returns the would-be length; overflow (n > w)
             // means Fortran's w-asterisk field.
-            int n = std::snprintf(buf, sizeof(buf), "%*.*f", w, d, val);
+            std::string _ff = "%";
+            _ff += _sign;
+            _ff += "*.*f";
+            int n = std::snprintf(buf, sizeof(buf), _ff.c_str(), w, d, val);
             if (n < 0) return;
             if (n > w) {
                 for (int i = 0; i < w; i++) fputc('*', fp);
@@ -2237,13 +2640,23 @@ struct write_builder {
     static void _write_fortran_int(FILE* fp, const char* fmt_spec, const T& val) {
         // Extract width and precision from printf-style format spec (e.g. %9.2d)
         int w = 0, d = -1;
+        bool plus = false;
         if (fmt_spec && fmt_spec[0] == '%') {
             const char* p = fmt_spec + 1;
+            // The '+' flag carries the SP sign-control descriptor, which the
+            // format parser has already resolved into this spec.  It MUST be
+            // re-emitted here: this function rebuilds the format from scratch
+            // (to swap in %lld for type safety), so dropping the flag would
+            // silently undo '(SP,I5)' — measured: the parser produced the
+            // correct '%+5d' and the value still printed ' 42' (round-25
+            // audit, F3).
+            if (*p == '+') { plus = true; p++; }
             while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
             if (*p == '.') { p++; d = 0; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
         }
         // Build type-safe format using %lld to avoid UB from %d with int64_t
         std::string _fmt_buf = "%";
+        if (plus) _fmt_buf += "+";
         if (w > 0) _fmt_buf += std::to_string(w);
         if (d >= 0) _fmt_buf += "." + std::to_string(d);
         _fmt_buf += "lld";
@@ -2453,7 +2866,7 @@ struct write_builder {
             // Logical format (%c): convert to 'T'/'F'
             // Check for %c, %1c, %8c etc (width between % and c)
             if (fmt_spec.size() >= 2 && fmt_spec.front() == '%' && fmt_spec.back() == 'c') {
-                if constexpr (std::is_same_v<T, f2c_logical>)
+                if constexpr (std::is_same_v<T, f2c_l4>)
                     fprintf(fp, fmt_spec.c_str(), val.val ? 'T' : 'F');
                 else if constexpr (std::is_same_v<T, f2c_l8>)
                     fprintf(fp, fmt_spec.c_str(), val.val ? 'T' : 'F');
@@ -2463,7 +2876,7 @@ struct write_builder {
                     fprintf(fp, fmt_spec.c_str(), val);
             }
             // Type-aware fprintf with Fortran-style overflow check
-            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer> ||
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_i4> ||
                                std::is_same_v<std::decay_t<T>, f2c_i4> ||
                                std::is_same_v<std::decay_t<T>, f2c_i8>) {
                 // Check for %s format (Hollerith byte output with A format)
@@ -2487,12 +2900,12 @@ struct write_builder {
                     _write_fortran_int(fp, fmt_spec.c_str(), val);
                 }
             }
-            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_complex>) {
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_c8>) {
                 write_one_fmt(val.r);
                 write_one_fmt(val.i);
                 return;
             }
-            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_dcomplex>) {
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_c16>) {
                 write_one_fmt(val.r);
                 write_one_fmt(val.i);
                 return;
@@ -2502,8 +2915,8 @@ struct write_builder {
                 write_one_fmt(val.i);
                 return;
             }
-            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_real> ||
-                               std::is_same_v<std::decay_t<T>, f2c_double> ||
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_r4> ||
+                               std::is_same_v<std::decay_t<T>, f2c_r8> ||
                                std::is_same_v<std::decay_t<T>, f2c_r4>) {
                 // Check for %s format (Hollerith byte output with A format)
                 // REAL variables can contain character data via Hollerith
@@ -2665,11 +3078,11 @@ struct write_builder {
         if (!fp) return;
 
         // ── Complex types: compute actual formatted width for accurate wrapping ──
-        if constexpr (std::is_same_v<std::decay_t<T>, f2c_complex> ||
-                      std::is_same_v<std::decay_t<T>, f2c_dcomplex> ||
+        if constexpr (std::is_same_v<std::decay_t<T>, f2c_c8> ||
+                      std::is_same_v<std::decay_t<T>, f2c_c16> ||
                       std::is_same_v<std::decay_t<T>, f2c_c32>) {
             std::string rs, is;
-            if constexpr (std::is_same_v<std::decay_t<T>, f2c_complex>) {
+            if constexpr (std::is_same_v<std::decay_t<T>, f2c_c8>) {
 #ifdef F2C_COMPILER_IFORT
                 rs = fortran_list_real_r4((double)val.r);
                 is = fortran_list_real_r4((double)val.i);
@@ -2678,7 +3091,7 @@ struct write_builder {
                 rs = fortran_list_real<cp>((double)val.r);
                 is = fortran_list_real<cp>((double)val.i);
 #endif
-            } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_dcomplex>) {
+            } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_c16>) {
                 rs = fortran_list_real<F2C_SIGD_R8>((double)val.r);
                 is = fortran_list_real<F2C_SIGD_R8>((double)val.i);
             } else {
@@ -2715,14 +3128,14 @@ struct write_builder {
             // Use partial specialization via a helper to avoid instantiation
             // errors on non-class types.
             using est_type = typename f2c::detail::unwrap_common_ref<std::decay_t<T>>::type;
-            int est = 21;  // default: f2c_integer with -i8
-            if constexpr (std::is_same<est_type, f2c_logical>::value) {
+            int est = 21;  // default: f2c_i4 with -i8
+            if constexpr (std::is_same<est_type, f2c_l4>::value) {
                 est = 2;
             } else if constexpr (std::is_same<est_type, f2c_l8>::value) {
                 est = 2;
             } else if constexpr (std::is_same<est_type, bool>::value) {
                 est = 2;  // bare bool (e.g. llt/lge results): " %c" = 2 chars,
-                          // same as f2c_logical — the est estimate must match
+                          // same as f2c_l4 — the est estimate must match
                           // write_default_fp's actual output width or the
                           // 80-column (ifort) wrap fires far too early
             } else if constexpr (std::is_same<est_type, f2c_i8>::value) {
@@ -2745,35 +3158,25 @@ struct write_builder {
             else if constexpr (is_fstring<est_type>::value ||
                                is_fstring_dyn<est_type>::value)
                 est = val.len();  // full width including trailing spaces
-            else if constexpr (std::is_same<est_type, f2c_real>::value)
-#ifdef F2C_REAL_IS_DOUBLE
-                est = 24;  // match ifort -r8 field width
-#elif defined(F2C_COMPILER_IFORT)
-                est = 15;  // ifort i4: 15-char field in list-directed
-#else
-                est = 17;  // right-justified in 17-char field
-#endif
             else if constexpr (std::is_same<est_type, f2c_r4>::value)
 #ifdef F2C_COMPILER_IFORT
-                est = 15;  // ifort i4: 15-char field
+                est = 15;  // ifort r4: 15-char field
 #else
-                est = 17;  // REAL*4: 17-char field
+                est = 17;  // gfortran REAL*4: right-justified in 17-char field
 #endif
-            else if constexpr (std::is_same<est_type, f2c_double>::value)
+            else if constexpr (std::is_same<est_type, f2c_r8>::value)
                 est = 24;
-#ifdef F2C_INTEGER_IS_I8
-            else if constexpr (std::is_same<est_type, f2c_integer>::value) {
+            // Integer fields follow the type's OWN width, which is now static:
+            // f2c_i4 is 4-byte and f2c_i8 is 8-byte in every configuration.
+            else if constexpr (std::is_same<est_type, f2c_i8>::value) {
 #ifdef F2C_COMPILER_IFORT
                 est = 22;  // ifort i8: " %21lld" = 22 chars total
 #else
                 est = 21;  // " %20lld" = 21 chars total
 #endif
             }
-#endif
-#ifndef F2C_INTEGER_IS_I8
-            else if constexpr (std::is_same<est_type, f2c_integer>::value)
+            else if constexpr (std::is_same<est_type, f2c_i4>::value)
                 est = 12;  // "%12d"
-#endif
             if (col_pos + est > line_width) {
                 fputc('\n', fp);
                 col_pos = 0;
@@ -2860,23 +3263,12 @@ struct write_builder {
                 write_one_default(_elem);
             }
             prev_char = false;
-        } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer>) {
-            // List-directed integer: match the target compiler's field width.
-            // ifort uses 12-char fields for i4 (1 separator + 11-digit value)
-            // and 22-char fields for i8 (1 separator + 21-digit value);
-            // gfortran uses 21-char i8 fields (1 separator + 20-digit value).
-#ifdef F2C_INTEGER_IS_I8
-            // int64_t is `long` on LP64 but `long long` on LLP64 — cast to the
-            // fixed-width `long long` and use %lld so the specifier matches on
-            // both (same portable pattern as _write_fortran_int above).
-#ifdef F2C_COMPILER_IFORT
-            fprintf(fp, " %21lld", (long long)(int64_t)val);
-#else
-            fprintf(fp, " %20lld", (long long)(int64_t)val);
-#endif
-#else
+        } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_i4>) {
+            // List-directed integer: the field follows the type's OWN width,
+            // which is static — f2c_i4 is 4-byte in every configuration, so a
+            // "%11d" field, and f2c_i8 (handled above) gets the 8-byte field.
+            // ifort uses 12-char fields for i4 (1 separator + 11-digit value).
             fprintf(fp, " %11d", (int)val);
-#endif
             prev_char = false;
         } else {
             write_default_fp(fp, val);
@@ -2894,29 +3286,19 @@ struct write_builder {
 #else
             col_pos += 21;  // " %20ld" = 21 chars total
 #endif
-        } else if constexpr (std::is_same<col_type, f2c_integer>::value) {
-#ifdef F2C_INTEGER_IS_I8
-#ifdef F2C_COMPILER_IFORT
-            col_pos += 22;  // " %21lld" = 22 chars total (ifort i8 field)
-#else
-            col_pos += 21;  // " %20lld" = 21 chars total
-#endif
-#else
+        } else if constexpr (std::is_same<col_type, f2c_i4>::value) {
             col_pos += 12;  // " %11d" = 12 chars total
-#endif
-        } else if constexpr (std::is_same<col_type, f2c_logical>::value ||
+        } else if constexpr (std::is_same<col_type, f2c_l4>::value ||
                              std::is_same<col_type, f2c_l8>::value ||
                              std::is_same<col_type, bool>::value)
-            col_pos += 2;  // bool: " %c" = 2 chars, same as f2c_logical
+            col_pos += 2;  // bool: " %c" = 2 chars, same as f2c_l4
         else if constexpr (std::is_same<col_type, f2c_i1>::value)
             col_pos += 5;  // " %4d" = 5 chars total
         else if constexpr (std::is_same<col_type, f2c_i2>::value)
             col_pos += 7;
-        else if constexpr (std::is_same<col_type, f2c_real>::value)
-#ifdef F2C_REAL_IS_DOUBLE
-            col_pos += 24;  // match ifort -r8 field width
-#elif defined(F2C_COMPILER_IFORT)
-            col_pos += 15;  // ifort i4: 15-char field
+        else if constexpr (std::is_same<col_type, f2c_r4>::value)
+#ifdef F2C_COMPILER_IFORT
+            col_pos += 15;  // ifort r4: 15-char field
 #else
             col_pos += 17;
 #endif
@@ -2926,7 +3308,7 @@ struct write_builder {
 #else
             col_pos += 17;  // REAL*4: 17-char field
 #endif
-        else if constexpr (std::is_same<col_type, f2c_double>::value)
+        else if constexpr (std::is_same<col_type, f2c_r8>::value)
             col_pos += 24;
         else {
             // Character values (const char*, char*, std::string, fstring<N>,
@@ -2959,11 +3341,8 @@ struct write_builder {
                         col_pos += 21;  // " %20ld"
 #endif
                     } else {
-#ifdef F2C_INTEGER_IS_I8
-                        col_pos += 21;  // F2C_FMT_INTEGER " %20ld"
-#else
-                        col_pos += 13;  // F2C_FMT_INTEGER " %12d"
-#endif
+                        // Sub-8-byte integrals use F2C_FMT_I4 (" %12d").
+                        col_pos += 13;
                     }
                 } else {
                     // Other variable-width types: col_pos = current stream
@@ -3261,6 +3640,13 @@ struct write_builder {
     ~write_builder() {
         f2c_write_depth--;
         if (_moved_out) { return; }
+        // One fetch of the process-lifetime singleton for the whole
+        // finalization.  The reference stays valid because the manager is
+        // heap-allocated once and deliberately never destroyed, so the
+        // body below never needs to re-fetch it (it held ~20 fetches
+        // otherwise, every one of them in this single function, which runs
+        // once per executed WRITE statement).
+        UnitManager& U = units();
         if (_suppressed) {
             // Nested write (depth > 1): output newline for record break
             // but skip all other finalization.  This matches ifort behavior
@@ -3277,7 +3663,7 @@ struct write_builder {
             if (fp && unit_num > 0) {
                 bool _appended = false;
                 try {
-                    auto& _i = units().get_info(unit_num);
+                    auto& _i = U.get_info(unit_num);
                     if (_i.unf_record_active) {
                         const char _nl = '\n';
                         _i.unf_buf.insert(_i.unf_buf.end(), &_nl, &_nl + 1);
@@ -3298,7 +3684,7 @@ struct write_builder {
         }
         if (!fp) { write_error = true; iostat_ptr.assign(5007); return; }
         // Check write access
-        if (!units().can_write(unit_num)) {
+        if (!U.can_write(unit_num)) {
             write_error = true;
             // Compiler-specific iostat values: gfortran uses 5007, ifort uses 47
 #ifdef F2C_COMPILER_IFORT
@@ -3311,8 +3697,8 @@ struct write_builder {
             // finalized); keep any earlier complete records.
             if (_unf_record_start >= 0) {
                 try {
-                    units().get_info(unit_num).unf_buf.resize((size_t)_unf_record_start);
-                    units().get_info(unit_num).unf_record_active = false;
+                    U.get_info(unit_num).unf_buf.resize((size_t)_unf_record_start);
+                    U.get_info(unit_num).unf_record_active = false;
                 } catch (...) {}
                 _unf_record_start = -1;
                 _unformatted_data_start = -1;
@@ -3326,7 +3712,7 @@ struct write_builder {
                 // placeholder with a memcpy.  No syscalls: the record hits
                 // the file at the next sync point (buffer overflow / CLOSE
                 // / REWIND / READ switch / formatted write on the unit).
-                auto& info = units().get_info(unit_num);
+                auto& info = U.get_info(unit_num);
                 long _data_size = (long)info.unf_buf.size() - _unformatted_data_start;
                 int32_t _sz = (int32_t)_data_size;
                 const char* _sp = reinterpret_cast<const char*>(&_sz);
@@ -3336,7 +3722,7 @@ struct write_builder {
                 // Logical end-of-data position for boundary tracking
                 long _end = info.unf_buf_end();
                 if (_end >= 0) {
-                    try { units().get_info(unit_num).unformatted_rec_end = _end; } catch (...) {}
+                    try { U.get_info(unit_num).unformatted_rec_end = _end; } catch (...) {}
                 }
                 _unf_record_start = -1;
                 _unformatted_data_start = -1;
@@ -3360,7 +3746,7 @@ struct write_builder {
                     // buffered-unformatted chains and every statement did a
                     // redundant lseek (WRITE_MATRIX_1: one unformatted WRITE
                     // per sparse-matrix term).
-                    try { units().get_info(unit_num).last_published_pos = _end; }
+                    try { U.get_info(unit_num).last_published_pos = _end; }
                     catch (...) {}
                 }
                 // Adopted / Fortran-registered units AGGREGATE like native
@@ -3381,7 +3767,7 @@ struct write_builder {
                 if (_is_stream()) {
                     long _pos = ftell(fp);
                     if (_pos >= 0) {
-                        try { units().get_info(unit_num).unformatted_rec_end = _pos; } catch (...) {}
+                        try { U.get_info(unit_num).unformatted_rec_end = _pos; } catch (...) {}
                     }
                 } else {
                     long _data_end = ftell(fp);
@@ -3395,7 +3781,7 @@ struct write_builder {
                     // Seek back to end for subsequent appending
                     fseeko(fp, _file_end, SEEK_SET);
                     // Record file position for boundary tracking
-                    try { units().get_info(unit_num).unformatted_rec_end = _file_end; } catch (...) {}
+                    try { U.get_info(unit_num).unformatted_rec_end = _file_end; } catch (...) {}
                 }
             } else {
                 // DIRECT access (rec_num != 0): pad the current record out
@@ -3408,7 +3794,7 @@ struct write_builder {
                     long _pos = ftell(fp);
                     if (_pos >= 0) {
                         try {
-                            auto& _info = units().get_info(unit_num);
+                            auto& _info = U.get_info(unit_num);
                             if (_info.recl > 0) {
                                 long _rec_start = (long)(rec_num - 1) * _info.recl;
                                 long _need = _rec_start + _info.recl - _pos;
@@ -3428,7 +3814,7 @@ struct write_builder {
                 // No data written or direct access: just record position
                 long _pos = ftell(fp);
                 if (_pos >= 0) {
-                    try { units().get_info(unit_num).unformatted_rec_end = _pos; } catch (...) {}
+                    try { U.get_info(unit_num).unformatted_rec_end = _pos; } catch (...) {}
                 }
             }
             iostat_ptr.assign(0);
@@ -3438,12 +3824,12 @@ struct write_builder {
             // READ "Non-existing record number").  Re-register the
             // connection so a subsequent Fortran INQUIRE/READ sees the real
             // file size.  Weak-symbol gated; no-op for pure-C++/ifort.
-            if (rec_num != 0) units().sync_fortran_runtime_connection(unit_num);
+            if (rec_num != 0) U.sync_fortran_runtime_connection(unit_num);
             return;
         }
         if (rec_num != 0) {
             // Direct access: position past the record, no newline
-            auto& info = units().get_info(unit_num);
+            auto& info = U.get_info(unit_num);
             if (info.recl > 0 && fp) {
                 fseeko(fp, (off_t)rec_num * info.recl, SEEK_SET);
             }
@@ -3468,7 +3854,6 @@ struct write_builder {
                 fmt_parsed = true;
                 _fmt_no_data = true;
                 if (const std::string* _lit = no_data_literal_cached(fmt)) {
-                    _no_data_cache_hit = true;
                     trailing = *_lit;   // copy — trailing may be mutated by wrap
                 } else {
                     // Cache full (4096): fall back to a fresh parse.
@@ -3625,7 +4010,7 @@ struct write_builder {
             if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
             long _pos = ftell(fp);
             long _cached_end = -1;
-            try { _cached_end = units().get_info(unit_num).seq_trunc_end; }
+            try { _cached_end = U.get_info(unit_num).seq_trunc_end; }
             catch (...) {}
             if (_pos > 0 && _cached_end >= 0 && _pos < _cached_end) {
                 int _tmp = ftruncate(fileno(fp), _pos);
@@ -3634,8 +4019,8 @@ struct write_builder {
                 int _tmp = ftruncate(fileno(fp), _pos);
                 (void)_tmp;
             }
-            try { units().get_info(unit_num).seq_trunc_end = _pos; } catch (...) {}
-            if (_pos >= 0) units().sync_position_to_fortran(unit_num, _pos);
+            try { U.get_info(unit_num).seq_trunc_end = _pos; } catch (...) {}
+            if (_pos >= 0) U.sync_position_to_fortran(unit_num, _pos);
         } else {
             if (fflush(fp) != 0) {
                 write_error = true;
@@ -3665,7 +4050,7 @@ struct write_builder {
             long _append_pos = -1;
             bool _fast = false;
             try {
-                auto& _u = units().get_info(unit_num);
+                auto& _u = U.get_info(unit_num);
                 _append_pos = _u.fmt_append_pos;
                 if (_append_pos >= 0) {
                     // Pure append: new end = tracked pos + this statement's bytes.
@@ -3690,7 +4075,7 @@ struct write_builder {
                 if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
                 long _pos = ftell(fp);
                 long _cached_end = -1;
-                try { _cached_end = units().get_info(unit_num).seq_trunc_end; }
+                try { _cached_end = U.get_info(unit_num).seq_trunc_end; }
                 catch (...) {}
                 if (_pos > 0 && _cached_end >= 0 && _pos < _cached_end) {
                     // Overwrite of prior bytes (write landed before the cached
@@ -3706,12 +4091,12 @@ struct write_builder {
                     int _tmp = ftruncate(fileno(fp), _pos);
                     (void)_tmp;
                 }
-                try { units().get_info(unit_num).seq_trunc_end = _pos; } catch (...) {}
+                try { U.get_info(unit_num).seq_trunc_end = _pos; } catch (...) {}
                 // Establish/refresh the pure-append tracker.  _pos is the
                 // real file offset after this statement (the fflush above
                 // made it observable); a later statement may take the fast
                 // path only while writes stay monotonic appends.
-                try { units().get_info(unit_num).fmt_append_pos = _pos; } catch (...) {}
+                try { U.get_info(unit_num).fmt_append_pos = _pos; } catch (...) {}
                 // Mixed build: a unit opened by C++ carries a SECOND connection
                 // registered with the Fortran runtime (open_unit →
                 // register_with_fortran_runtime).  Publish the C++ write
@@ -3719,7 +4104,7 @@ struct write_builder {
                 // after this record instead of overwriting it from offset 0
                 // (gap_open_fortran_write_overwrite; also applies to adopted
                 // units, whose logical position the runtime owns).
-                if (_pos >= 0) units().sync_position_to_fortran(unit_num, _pos);
+                if (_pos >= 0) U.sync_position_to_fortran(unit_num, _pos);
             }
         } else {
             // stdout / stderr / no unit: keep the historical behavior
@@ -3744,19 +4129,30 @@ struct write_builder {
 // C++ stream before C++ writes, preventing interleaving and stale-offset
 // overwrites when both C++ and Fortran write to the same unit.
 
+// A WRITE is a data transfer: it ends the "just rewound, still at BOF" state
+// that INQUIRE(POS=) reports as character 1 (round-26 audit O3).  Called from
+// every write(int, ...) factory, which is where the conversion's
+// `f2c::write(u,fmt), values...` statement begins.
+inline void _mark_write_transfer(int unit) {
+    if (unit > 0) units().clear_rewind_pos(unit);
+}
+
 inline __attribute__((noinline)) write_builder write(int unit) {
+    _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     // Auto-detect unformatted mode from unit info
+    UnitManager& U = units();
     try {
-        auto& _i = units().get_info(unit);
-        if (strcasecmp(_i.form.c_str(), "UNFORMATTED") == 0) {
-            return write_builder(units().get_fp(unit), unit, true);
+        auto& _i = U.get_info(unit);
+        if (_i.is_unformatted) {
+            return write_builder(U.get_fp(unit), unit, true);
         }
     } catch (...) {}
-    return write_builder(units().get_fp(unit), unit);
+    return write_builder(U.get_fp(unit), unit);
 }
 
 inline write_builder write(int unit, const char* fmt) {
+    _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), fmt, unit);
 }
@@ -3798,7 +4194,8 @@ inline void write(int unit, const char* fmt, literal_write_tag) {
     { write(unit, fmt); return; }
 #else
     if (!fmt || format_has_dollar_control(fmt)) { write(unit, fmt); return; }
-    FILE* fp = units().get_fp(unit);
+    UnitManager& U = units();
+    FILE* fp = U.get_fp(unit);
     if (!fp) return;
     const std::string* lit = no_data_literal_cached(fmt);
     if (!lit || !detail::literal_bytes_are_pure(*lit)) {
@@ -3807,7 +4204,7 @@ inline void write(int unit, const char* fmt, literal_write_tag) {
     }
     long append_pos = -1;
     try {
-        auto& u = units().get_info(unit);
+        auto& u = U.get_info(unit);
         append_pos = u.fmt_append_pos;
         if (append_pos >= 0) {
             size_t n = lit->size();
@@ -3827,9 +4224,9 @@ inline void write(int unit, const char* fmt, literal_write_tag) {
 
 // ── Hollerith format (INTEGER variable containing packed chars) ──
 // Fortran:  INTEGER FMT;  DATA FMT/4H(a )/;  WRITE(6, FMT) val
-// C++:      f2c::write(6, f2c_integer{...}), val;
+// C++:      f2c::write(6, f2c_i4{...}), val;
 // Decodes the integer's bytes as characters and builds a format string.
-inline write_builder write(int unit, f2c_integer fmt_val) {
+inline write_builder write(int unit, f2c_i4 fmt_val) {
     static thread_local char _fmt_buf[9];  // max 8 chars + NUL for i8
     uint64_t val = static_cast<uint64_t>(fmt_val);
     int len = 0;
@@ -3842,42 +4239,58 @@ inline write_builder write(int unit, f2c_integer fmt_val) {
     }
     len = last_non_space + 1;
     _fmt_buf[len] = '\0';
+    _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), _fmt_buf, unit);
 }
 
-// ── Hollerith format from integer array ──
-template<int N>
-inline write_builder write(int unit, const f2c::arr<f2c_integer, N>& fmt_arr) {
+// ── Hollerith format from a numeric array ──
+// Generic on the element type, and the element WIDTH is NOT the number of
+// format characters: the array holds Hollerith constants, each packed into
+// the low bytes of an element (``4H(I5`` in a REAL*8 array occupies 4 of the
+// 8 bytes).  Reading sizeof(E) bytes per element would append the padding
+// after each constant — which corrupted the format (a trailing space inside
+// ``(I5 `` widened the field, so `` 42`` printed as ``42``).  Scan bytes
+// until the element's own terminator, exactly as the Hollerith packer wrote
+// them.
+template<typename E, int N>
+inline write_builder write(int unit, const f2c::arr<E, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        uint64_t val = static_cast<uint64_t>(fmt_arr[ai]);
-        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_integer)); ++bi) {
-            char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
+        // Read the element's bytes AS BYTES.  A Hollerith constant is a
+        // character sequence stored in the element's storage; how the packer
+        // put it there differs by element type (bit shifts for an integral
+        // element, a byte copy for a floating one), so reinterpreting the
+        // element as an integer loses a floating element's characters
+        // entirely.  memcpy is the inverse of either packing.
+        unsigned char raw[sizeof(E)];
+        E elem = fmt_arr[ai];
+        std::memcpy(raw, &elem, sizeof(E));
+        for (int bi = 0; bi < static_cast<int>(sizeof(E)); ++bi) {
+            char c = static_cast<char>(raw[bi]);
             if (c == '\0') break;
             _fmt_buf.push_back(c);
         }
     }
-    // Trim trailing spaces
-    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
-// ── Hollerith format from f2c::fixed_arr<f2c_integer> ──
+// ── Hollerith format from f2c::fixed_arr<f2c_i4> ──
 // SAVE-local format arrays (fixed_arr) can serve as the format spec the
 // same way f2c::arr does; decode the packed Hollerith bytes back into a
-// format string.  Mirrors the f2c::arr<f2c_integer, N> overload above.
+// format string.  Mirrors the f2c::arr<f2c_i4, N> overload above.
 template<int N>
-inline write_builder write(int unit, const f2c::fixed_arr<f2c_integer, N>& fmt_arr) {
+inline write_builder write(int unit, const f2c::fixed_arr<f2c_i4, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
         uint64_t val = static_cast<uint64_t>(fmt_arr[ai]);
-        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_integer)); ++bi) {
+        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_i4)); ++bi) {
             char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
             if (c == '\0') break;
             _fmt_buf.push_back(c);
@@ -3885,6 +4298,7 @@ inline write_builder write(int unit, const f2c::fixed_arr<f2c_integer, N>& fmt_a
     }
     // Trim trailing spaces
     while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
@@ -3892,17 +4306,17 @@ inline write_builder write(int unit, const f2c::fixed_arr<f2c_integer, N>& fmt_a
 // ── Hollerith format from REAL array ──
 // NASTRAN stores format strings in REAL arrays (FF(1)=4H(I5): the
 // characters are packed into the REAL bit pattern by f2c::hollerith
-// <f2c_real>).  Decode the bytes back into a format string.
+// <f2c_r4>).  Decode the bytes back into a format string.
 template<int N>
-inline write_builder write(int unit, const f2c::arr<f2c_real, N>& fmt_arr) {
+inline write_builder write(int unit, const f2c::arr<f2c_r4, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        f2c_real fval = fmt_arr[ai];
-        char bytes[sizeof(f2c_real)];
-        std::memcpy(bytes, &fval, sizeof(f2c_real));
-        for (size_t bi = 0; bi < sizeof(f2c_real); ++bi) {
+        f2c_r4 fval = fmt_arr[ai];
+        char bytes[sizeof(f2c_r4)];
+        std::memcpy(bytes, &fval, sizeof(f2c_r4));
+        for (size_t bi = 0; bi < sizeof(f2c_r4); ++bi) {
             char c = bytes[bi];
             if (c == '\0') break;
             _fmt_buf.push_back(c);
@@ -3910,21 +4324,22 @@ inline write_builder write(int unit, const f2c::arr<f2c_real, N>& fmt_arr) {
     }
     // Trim trailing spaces
     while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
-// ── Hollerith format from fixed_arr<f2c_real> (SAVE-local REAL format arr) ──
+// ── Hollerith format from fixed_arr<f2c_r4> (SAVE-local REAL format arr) ──
 template<int N>
-inline write_builder write(int unit, const f2c::fixed_arr<f2c_real, N>& fmt_arr) {
+inline write_builder write(int unit, const f2c::fixed_arr<f2c_r4, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        f2c_real fval = fmt_arr[ai];
-        char bytes[sizeof(f2c_real)];
-        std::memcpy(bytes, &fval, sizeof(f2c_real));
-        for (size_t bi = 0; bi < sizeof(f2c_real); ++bi) {
+        f2c_r4 fval = fmt_arr[ai];
+        char bytes[sizeof(f2c_r4)];
+        std::memcpy(bytes, &fval, sizeof(f2c_r4));
+        for (size_t bi = 0; bi < sizeof(f2c_r4); ++bi) {
             char c = bytes[bi];
             if (c == '\0') break;
             _fmt_buf.push_back(c);
@@ -3932,6 +4347,7 @@ inline write_builder write(int unit, const f2c::fixed_arr<f2c_real, N>& fmt_arr)
     }
     // Trim trailing spaces
     while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
@@ -3954,6 +4370,7 @@ inline write_builder write(int unit, const f2c::arr<f2c::fstring<M>, N>& fmt_arr
     }
     // Trim trailing spaces
     while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
@@ -3970,6 +4387,7 @@ inline write_builder write(int unit, const f2c::fixed_arr<f2c::fstring<M>, N>& f
     }
     // Trim trailing spaces
     while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
@@ -3984,6 +4402,65 @@ inline write_builder write(int unit, const f2c::fixed_arr<f2c::fstring<M>, N>& f
 //
 // Formats each value into a temp buffer, then assigns to the
 // target fstring<N> (which space-pads).  No trailing newline.
+
+// ── Fortran numeric field overflow, for the internal-WRITE path ──
+//
+// gfortran's rule for a numeric Fw.d / Iw field, measured:
+//
+//   natural form fits in w      -> right-justify it in the field
+//   does not fit, but dropping the '0' before the decimal point makes it
+//   fit                         -> that compact form (".000000", "-.000000")
+//   otherwise                   -> the whole field becomes '*'
+//
+// The external-WRITE path already implements this (write_builder::
+// _write_fortran_real / _write_fortran_int).  The internal path did a bare
+// snprintf, so a value that did not fit was appended at full length and
+// pushed the rest of the record right — measured F8.10 on 0.0, gfortran
+// "********" against the generated "0.0000000000".
+//
+// Returns the field text, or an empty string when the spec is not a numeric
+// field this function owns (a marker, %s, %c, or no width) — the caller then
+// falls through to its generic snprintf.  A free function rather than another
+// arm of the dispatch chain: that chain is a cascade of `if constexpr`, so an
+// arm placed after `is_arithmetic_v` would be dead and one placed before it
+// would have to be duplicated in the A-format branch.
+inline std::string _fmt_numeric_field(const char* spec, bool is_int,
+                                      long long ival, double dval) {
+    if (!spec || spec[0] != '%') return std::string();
+    const char* q = spec + 1;
+    bool plus = false;
+    if (*q == '+' || *q == '-' || *q == ' ') { plus = (*q == '+'); q++; }
+    int w = 0;
+    while (*q >= '0' && *q <= '9') { w = w * 10 + (*q - '0'); q++; }
+    int d = -1;
+    if (*q == '.') { q++; d = 0; while (*q >= '0' && *q <= '9') { d = d * 10 + (*q - '0'); q++; } }
+    const char conv = *q;
+    if (w <= 0) return std::string();          // no field: nothing to overflow
+    if (is_int ? (conv != 'd' && conv != 'i') : (conv != 'f'))
+        return std::string();
+
+    char buf[256];
+    if (is_int) {
+        std::snprintf(buf, sizeof(buf), plus ? "%+lld" : "%lld", ival);
+    } else {
+        std::snprintf(buf, sizeof(buf), plus ? "%+.*f" : "%.*f",
+                      d < 0 ? 6 : d, dval);
+    }
+    std::string s(buf);
+    if ((int)s.size() <= w) {
+        // Fits: right-justify.  The caller appends the field verbatim.
+        return std::string(w - s.size(), ' ') + s;
+    }
+    // Overflow.  The compact form drops the '0' immediately before the
+    // decimal point — only for the "0.xxx"/"-0.xxx" shapes, where that zero
+    // carries no information (F7.6 on 0.0 -> ".000000").
+    const size_t dot = s.find('.');
+    if (dot != std::string::npos && _leading_zero_droppable(s, dot)) {
+        std::string c = s.substr(0, dot - 1) + s.substr(dot);
+        if ((int)c.size() <= w) return std::string(w - c.size(), ' ') + c;
+    }
+    return std::string(w, '*');
+}
 
 template<typename Target>
 struct sprintf_builder {
@@ -4209,6 +4686,101 @@ struct sprintf_builder {
             _buf[_pos] = '\0';
             return *this;
         }
+        // A non-finite real in a numeric edit descriptor is a right-justified
+        // character string, not a number — snprintf would print libc's
+        // spelling ("inf", and "-nan" for a negative-signed NaN, a sign
+        // gfortran never emits).  Fw.d is the one numeric descriptor that
+        // reaches this printf path; E/D/G/ES/EN arrive as markers and are
+        // handled above, but both read the same rule.  This guard stands
+        // BEFORE the dispatch chain rather than as an arm of it: f2c_r8 is an
+        // alias for double, so a non-finite real would otherwise take the
+        // arithmetic arm below, which reinterprets bytes for A format.
+        // Round-26 follow-up, R26-11.
+        if constexpr (std::is_floating_point_v<std::decay_t<T>>) {
+            if (std::isnan(static_cast<double>(val)) ||
+                std::isinf(static_cast<double>(val))) {
+                int w = 12;   // F's default field width
+                size_t slen = std::strlen(spec);
+                if (slen >= 2 && spec[0] == '%') {
+                    const char* q = spec + 1;
+                    if (*q == '+' || *q == '-' || *q == ' ') q++;
+                    int parsed = 0;
+                    while (*q >= '0' && *q <= '9') { parsed = parsed * 10 + (*q - '0'); q++; }
+                    if (parsed > 0) w = parsed;
+                }
+                std::string _nf = fortran_nonfinite_text(static_cast<double>(val), w);
+                size_t _nfclen = std::min(_nf.size(), sizeof(_buf) - _pos - 1);
+                std::memcpy(_buf + _pos, _nf.data(), _nfclen);
+                _pos += _nfclen;
+                _buf[_pos] = '\0';
+                return *this;
+            }
+        }
+        // L edit descriptor (%[w]c produced from Lw): the value is a LOGICAL,
+        // so the field spells the LETTER, not the character whose code the
+        // value happens to be.  Without this arm a bool/f2c_l4 fell through
+        // to the arithmetic arm below, whose %c branch prints the value as a
+        // character: "\x01" for true and "\x00" for false — and the NUL also
+        // truncated the rest of the record.  gfortran right-justifies the
+        // letter in the field.  Mirrors the external-WRITE path
+        // (write_builder::write_one_fmt), which already did this correctly.
+        //
+        // Must precede the is_arithmetic_v arm, and must exclude plain
+        // ``char`` (whose %c uses below are deliberate: a CHARACTER*1 is a
+        // one-byte string, not a LOGICAL).
+        if constexpr (std::is_same_v<std::decay_t<T>, bool> ||
+                      std::is_same_v<std::decay_t<T>, f2c_l4> ||
+                      std::is_same_v<std::decay_t<T>, f2c_l8>) {
+            size_t slen = std::strlen(spec);
+            if (slen >= 2 && spec[0] == '%' && spec[slen - 1] == 'c') {
+                int w = 0;
+                for (size_t i = 1; i + 1 < slen; i++) {
+                    if (spec[i] >= '0' && spec[i] <= '9') w = w * 10 + (spec[i] - '0');
+                }
+                if (w < 1) w = 1;
+                const char letter = static_cast<bool>(val) ? 'T' : 'F';
+                for (int i = 0; i < w - 1; i++) {
+                    if (_pos < sizeof(_buf) - 1) _buf[_pos++] = ' ';
+                }
+                if (_pos < sizeof(_buf) - 1) _buf[_pos++] = letter;
+                _buf[_pos] = '\0';
+                return *this;
+            }
+        }
+            // Aw on a C-string (a CHARACTER literal, or a CHARACTER dummy
+            // that lowers to const char*).  Fortran's A edit descriptor is
+            // width-based: it writes the LEFTMOST w characters, and only
+            // right-justifies when the field is wider than the value.
+            //
+            // Must precede the raw-byte arm below, which would memcpy the
+            // POINTER itself (sizeof(const char*) == 8) and never truncate —
+            // that is why A2 on 'ABCDEFGHIJ' printed all ten characters.
+            if (spec[0] == '%' && spec[std::strlen(spec) - 1] == 's'
+                    && std::strlen(spec) > 1) {
+                int w = 0;
+                const size_t slen2 = std::strlen(spec);
+                for (size_t i = 1; i + 1 < slen2; i++)
+                    if (spec[i] >= '0' && spec[i] <= '9') w = w * 10 + (spec[i] - '0');
+                const char* cs = nullptr;
+                if constexpr (std::is_same_v<std::decay_t<T>, const char*> ||
+                              std::is_same_v<std::decay_t<T>, char*>) {
+                    cs = val;
+                }
+                if (cs) {
+                    const size_t m = std::strlen(cs);
+                    if (w <= 0) w = (int)m;
+                    const size_t take = std::min((size_t)w, m);
+                    if (w > (int)take)
+                        for (int i = (int)take; i < w; i++)
+                            if (_pos < sizeof(_buf) - 1) _buf[_pos++] = ' ';
+                    if (take && _pos + take < sizeof(_buf)) {
+                        std::memcpy(_buf + _pos, cs, take);
+                        _pos += take;
+                    }
+                    _buf[_pos] = '\0';
+                    return *this;
+                }
+            }
         // Handle char + %s format: use %c to avoid undefined behavior
         if constexpr (std::is_same_v<std::decay_t<T>, char>) {
             // Direct pointer test (no std::string copy): is spec "%s"-shaped?
@@ -4251,6 +4823,23 @@ struct sprintf_builder {
             // Non-A format for fstring: fall through to snprintf
             snprintf(part, sizeof(part), spec, val.data());
         } else if constexpr (std::is_arithmetic_v<std::decay_t<T>>) {
+            // Fortran Fw.d / Iw field overflow, BEFORE the generic snprintf
+            // (see _fmt_numeric_field).  An empty result means the spec is
+            // not a numeric field this handles, so fall through as before.
+            {
+                const bool _is_int = std::is_integral_v<std::decay_t<T>>;
+                std::string _fld = _fmt_numeric_field(
+                    spec, _is_int,
+                    _is_int ? static_cast<long long>(val) : 0,
+                    _is_int ? 0.0 : static_cast<double>(val));
+                if (!_fld.empty()) {
+                    size_t cpy = std::min(_fld.size(), sizeof(_buf) - _pos - 1);
+                    std::memcpy(_buf + _pos, _fld.data(), cpy);
+                    _pos += cpy;
+                    _buf[_pos] = '\0';
+                    return *this;
+                }
+            }
             // A format (%Ns) for non-string types: reinterpret bytes as chars
             // (Fortran A format treats raw bytes of numeric values as characters)
             size_t slen = std::strlen(spec);
@@ -4434,9 +5023,16 @@ struct sprintf_list_builder {
     template<typename T>
     sprintf_list_builder& operator,(const T& val) {
         char tmp[128];
-        if constexpr (std::is_same_v<T, f2c_integer> || std::is_integral_v<T>) {
+        if constexpr (std::is_same_v<T, bool>) {
+            // Fortran LOGICAL: list-directed output spells " T"/" F", never
+            // the storage value.  The emitter tags every LOGICAL kind with
+            // f2c::as_logical (→ bool) and logical expression results lower
+            // to bool directly, so bool is the logical vocabulary of this
+            // path.  Must precede is_integral_v below, which bool satisfies.
+            snprintf(tmp, sizeof(tmp), " %c", val ? 'T' : 'F');
+        } else if constexpr (std::is_same_v<T, f2c_i4> || std::is_integral_v<T>) {
             snprintf(tmp, sizeof(tmp), "%12d", (int)val);
-        } else if constexpr (std::is_same_v<T, f2c_real>) {
+        } else if constexpr (std::is_same_v<T, f2c_r4>) {
             std::string s = fortran_list_real<9>((double)val);
             snprintf(tmp, sizeof(tmp), "%s", s.c_str());
         } else {
@@ -4448,6 +5044,14 @@ struct sprintf_list_builder {
         memcpy(_buf + _pos, tmp, clen);
         _pos += clen;
         _buf[_pos] = '\0';
+        return *this;
+    }
+
+    // ── Tagged logical array ──
+    // f2c::as_logical(<array-shaped logical item>) yields one canonical
+    // element per element in storage order; emit one T/F field each.
+    sprintf_list_builder& operator,(const std::vector<f2c_l4>& vals) {
+        for (const f2c_l4& v : vals) (*this), static_cast<bool>(v);
         return *this;
     }
 

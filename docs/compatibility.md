@@ -10,9 +10,9 @@ This ensures binary compatibility regardless of actual Fortran types.
 
 ```cpp
 extern "C" void my_sub_(void* a, void* b, void* result) {
-    auto& ra = *static_cast<f2c_real*>(a);
-    auto& rb = *static_cast<f2c_real*>(b);
-    *static_cast<f2c_real*>(result) = ra + rb;
+    auto& ra = *static_cast<f2c_r4*>(a);
+    auto& rb = *static_cast<f2c_r4*>(b);
+    *static_cast<f2c_r4*>(result) = ra + rb;
 }
 ```
 
@@ -51,7 +51,7 @@ All scalar parameters passed as `void*`, cast internally.
 Array arguments pass pointer to `A(1)`. Generated code wraps in `f2c::arr<T,N>` or `f2c::arr_view<T,N>`.
 
 ### CHARACTER: hidden length
-`CHARACTER*(*)` passes hidden `f2c_integer` length after visible arguments.
+`CHARACTER*(*)` passes hidden `f2c_i4` length after visible arguments.
 
 ### Alternate Return
 `CALL sub(*10, *20)` → function returns `int` (label index), using RAX register convention.
@@ -66,19 +66,19 @@ Return 0 = normal, 1 = first label, 2 = second label, etc.
 
 | Fortran | C++ Typedef | Notes |
 |---------|-------------|-------|
-| `INTEGER` | `f2c_integer` | 4 or 8 bytes (`-DF2C_INTEGER_IS_I8`) |
+| `INTEGER` | `f2c_i4` | 4 or 8 bytes (`-DF2C_INTEGER_IS_I8`) |
 | `INTEGER*2` | `f2c_i2` | |
 | `INTEGER*8` | `f2c_i8` | |
-| `REAL` | `f2c_real` | 4 or 8 bytes (`-DF2C_REAL_IS_DOUBLE`) |
+| `REAL` | `f2c_r4` | 4 or 8 bytes (`-DF2C_REAL_IS_DOUBLE`) |
 | `REAL*8` / `DOUBLE PRECISION` | `f2c_r8` | |
-| `COMPLEX` | `f2c_complex` | `{f2c_r4 r,i}` (always float) |
-| `COMPLEX*16` | `f2c_dcomplex` | `{f2c_r8 r,i}` |
-| `LOGICAL` | `f2c_logical` | Affected by `F2C_INTEGER_IS_I8` |
-| `LOGICAL*1` | `f2c_logical1` | |
+| `COMPLEX` | `f2c_c8` | `{f2c_r4 r,i}` (always float) |
+| `COMPLEX*16` | `f2c_c16` | `{f2c_r8 r,i}` |
+| `LOGICAL` | `f2c_l4` | Affected by `F2C_INTEGER_IS_I8` |
+| `LOGICAL*1` | `f2c_l1` | |
 | `CHARACTER*1` | `char` | |
 | `CHARACTER*N` | `f2c_string<N>` | Fixed-length string |
 
-> `f2c_complex` ALWAYS uses `f2c_r4` components even under `REAL8`.
+> `f2c_c8` ALWAYS uses `f2c_r4` components even under `REAL8`.
 > Use `static_cast<f2c_r4>` in intrinsics to suppress narrowing warnings.
 
 ## 5. Compiler Differences

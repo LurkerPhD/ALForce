@@ -1,0 +1,5 @@
+# gap_elsewhere_call_missing_include: both gap_we.f90 (the caller) and
+# gap_wf.f90 (the callee) go to C++, so the cross-file #include is what makes
+# the call site compile.  driver.f90 stays native Fortran.
+gap_we.f90
+gap_wf.f90

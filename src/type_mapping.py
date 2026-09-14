@@ -11,18 +11,17 @@ Usage::
 """
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import re
 
 from src.ast_nodes import FortranType, ArrayType
+from src.cpp_ir.nodes import CppStructMember
 from src.pipeline_utils import PipelineError
-from src.abi.names import F2C_INTEGER_CTOR, F2C_REAL_CTOR
 from src.cpp_ir.cpp_types import (
     CppType,
     CppFundamentalType,
     CppArrayType,
     CppStringType,
-    CppPointerType,
     CppNamedType,
 )
 
@@ -33,7 +32,7 @@ class TypeMappingFlags:
     int_width: int = 4      # 4 or 8 (-i4 / -i8)
     real_width: int = 4     # 4 or 8 (-r8)
     name_suffix: str = "_"  # trailing underscore for COMMON block names
-    compiler: str = "gfortran"  # Fortran compiler (affects f2c_double width)
+    compiler: str = "gfortran"  # Fortran compiler (affects f2c_r8 width)
     # Whether this conversion session shares memory with native Fortran
     # (no converted PROGRAM unit → the executable still contains Fortran).
     # Derived-type layout is then the Fortran compiler's ABI, so ALLOCATABLE
@@ -57,40 +56,37 @@ class TypeMappingFlags:
 # Fortran type string → C++ fundamental name (with width template marker)
 # {w} is replaced by the effective width (4 or 8).
 _BASE_MAP: Dict[str, str] = {
-    "INTEGER":          F2C_INTEGER_CTOR,  # depends on -i4/-i8
+    "INTEGER":          "f2c_i{w}",  # {w} = effective width (4 or 8)
     "INTEGER*1":        "f2c_i1",
     "INTEGER*2":        "f2c_i2",
     "INTEGER*4":        "f2c_i4",
     "INTEGER*8":        "f2c_i8",
     "INTEGER*16":       "f2c_i16",
     "BYTE":             "f2c_i1",
-    "REAL":             F2C_REAL_CTOR,     # depends on -r8
+    "REAL":             "f2c_r{w}",  # {w} = effective width (4 or 8)
     "REAL*4":           "f2c_r4",
     "REAL*8":           "f2c_r8",
     "REAL*16":          "f2c_r16",
-    "DOUBLE PRECISION": "f2c_double",
-    "DOUBLEPRECISION":  "f2c_double",
-    "DOUBLE":           "f2c_double",
-    "COMPLEX":          "f2c_complex",     # depends on -r8
-    "COMPLEX*8":        "f2c_complex",
-    "COMPLEX*16":       "f2c_dcomplex",
+    "DOUBLE PRECISION": "f2c_r8",
+    "DOUBLEPRECISION":  "f2c_r8",
+    "DOUBLE":           "f2c_r8",
+    # COMPLEX's {w} is its COMPONENT width, resolved by _fundamental_name
+    # into the total-size spelling (c8 at component 4, c16 at component 8) —
+    # a plain substitution would wrongly yield c4.  It is written this way
+    # only so the reverse-map totality check can enumerate the emitted names.
+    "COMPLEX":          "f2c_c{w}",
+    "COMPLEX*8":        "f2c_c8",
+    "COMPLEX*16":       "f2c_c16",
     "COMPLEX*32":       "f2c_c32",
-    "DOUBLE COMPLEX":   "f2c_dcomplex",
-    "LOGICAL":          "f2c_logical",
+    "DOUBLE COMPLEX":   "f2c_c16",
+    "LOGICAL":          "f2c_l{w}",  # {w} = effective width (4 or 8)
     "LOGICAL*1":        "f2c_l1",
     "LOGICAL*2":        "f2c_l2",
-    "LOGICAL*4":        "f2c_logical",
+    "LOGICAL*4":        "f2c_l4",
     "LOGICAL*8":        "f2c_l8",
     "LOGICAL*16":       "f2c_l16",
     "CHARACTER":        "char",
 }
-
-# C++ runtime type names for REAL*8 / DOUBLE PRECISION — the single source
-# for consumers that must distinguish the two (their CppFundamentalType.size
-# is equal; the name is the identity).  Import these, never hardcode the
-# string elsewhere.
-REAL8_CPP_TYPE = _BASE_MAP["REAL*8"]
-DOUBLE_CPP_TYPE = _BASE_MAP["DOUBLE PRECISION"]
 
 # Fortran type string → byte size (independent of -i4/-i8 for fixed-kinded types)
 _SIZE_MAP: Dict[str, int] = {
@@ -124,8 +120,14 @@ _SIZE_MAP: Dict[str, int] = {
 
 
 def _resolve_width(base: str, flags: TypeMappingFlags) -> int:
-    """Return the effective width for a bare (un-kinded) Fortran type."""
-    if base in ("INTEGER",):
+    """Return the effective width for a bare (un-kinded) Fortran type.
+
+    ``LOGICAL`` follows ``INTEGER``: gfortran/ifort promote LOGICAL with
+    ``-fdefault-integer-8`` (``common.h`` builds ``f2c_logical``'s storage on
+    ``f2c_logical_t``, which is int64_t under ``-i8``).  Returning the fixed
+    4 for it silently gave ``-i8`` builds a 4-byte logical.
+    """
+    if base in ("INTEGER", "LOGICAL"):
         return flags.int_width
     if base in ("REAL", "DOUBLE PRECISION", "COMPLEX"):
         return flags.real_width
@@ -141,26 +143,29 @@ def _fundamental_name(base: str, effective_width: int) -> str:
             "refusing to silently fall back to f2c_integer")
     # For bare types (no explicit kind), width-dependent:
     if base == "INTEGER":
-        return F2C_INTEGER_CTOR  # same name, just different size
+        return f"f2c_i{effective_width}"
     if base == "REAL":
-        return F2C_REAL_CTOR
+        return f"f2c_r{effective_width}"
     if base == "COMPLEX":
-        # With -r8 (F2C_REAL_IS_DOUBLE), bare COMPLEX is promoted to COMPLEX*16
-        # effective_width is component width (real_width, 4 or 8).
-        # Promoting when >= 8 gives f2c_dcomplex for -r8, f2c_complex for default.
+        # With -r8 a bare COMPLEX is promoted to COMPLEX*16; effective_width
+        # is the COMPONENT width (real_width, 4 or 8).
         if effective_width >= 8:
-            return "f2c_dcomplex"
-        return "f2c_complex"
+            return "f2c_c16"
+        return "f2c_c8"
     if base == "DOUBLE PRECISION":
-        return "f2c_double"
+        return "f2c_r8"
     if base == "LOGICAL":
-        return "f2c_logical"
+        return f"f2c_l{effective_width}"
     if base == "CHARACTER":
         return "char"
-    return name
+    # A table entry carrying a ``{w}`` placeholder (_BASE_MAP's bare
+    # INTEGER/REAL/COMPLEX/LOGICAL) is resolved with this width; every
+    # other entry is already explicit.
+    return name.replace("{w}", str(effective_width))
 
 
-def _fundamental_size(base: str, effective_width: int, flags: TypeMappingFlags = None) -> int:
+def _fundamental_size(base: str, effective_width: int,
+                      flags: Optional[TypeMappingFlags] = None) -> int:
     """Return the byte size for a given Fortran base type + width."""
     if base in ("INTEGER",):
         return effective_width
@@ -180,23 +185,321 @@ def _fundamental_size(base: str, effective_width: int, flags: TypeMappingFlags =
     return size
 
 
-def double_precision_size(flags: TypeMappingFlags = None) -> int:
-    """Byte size of DOUBLE PRECISION / ``f2c_double`` under the given flags.
+def double_precision_size(flags: Optional[TypeMappingFlags] = None) -> int:
+    """Byte size of DOUBLE PRECISION / ``f2c_r8`` under the given flags.
 
     Mirrors ``src/runtime/common.h``: DOUBLE PRECISION is 8 bytes in every
     configuration.  ifort -r8 promotes only REAL (not DOUBLE PRECISION), and
     gfortran -r8 builds pair -fdefault-real-8 with -fdefault-double-8
     (GFORTRAN_DP8) so DOUBLE PRECISION stays 8 bytes too.  The historical
     gfortran -r8 16-byte (binary128) model was removed with the common.h
-    f2c_double = long double branch — 16-byte storage never matched the
+    f2c_r8 = long double branch — 16-byte storage never matched the
     Fortran side of a mixed build.
     """
     return 8
 
 
+def fortran_scalar_size(ftype: str,
+                        flags: Optional[TypeMappingFlags] = None) -> int:
+    """Byte size of a scalar Fortran type string — single authority.
+
+    The one place a consumer resolves a Fortran type string (``"DOUBLE
+    COMPLEX"``, ``"INTEGER*8"``, ``"CHARACTER*10"``) to a byte count.
+    Promoted from ``CommonLayoutPass._fort_type_size``, which was a
+    hand-maintained DUPLICATE of ``_SIZE_MAP`` + ``_fundamental_size`` and
+    drifted (audit round 12 F7: it missed DOUBLE COMPLEX, sizing a
+    two-member block 8 bytes where the runtime binder strides 16).
+
+    Semantics (identical to the original COMMON-layout fallback):
+      - bare ``INTEGER``/``LOGICAL`` → ``flags.int_width`` (flag-aware;
+        ``_SIZE_MAP``'s bare 4 is *not* consulted for these)
+      - bare ``REAL`` → ``flags.real_width``
+      - bare ``COMPLEX`` → ``flags.real_width * 2``
+      - ``DOUBLE PRECISION`` / ``DOUBLE`` → ``double_precision_size`` (8)
+      - ``DOUBLE COMPLEX`` → 16
+      - ``CHARACTER`` → 1; ``CHARACTER*N`` → N
+      - ``INTEGER*N`` / ``REAL*N`` / ``COMPLEX*N`` / ``LOGICAL*N`` → N —
+        the TOTAL byte size (``COMPLEX*16`` → 16), the ``_SIZE_MAP`` key
+        convention, never a component width
+
+    An unrecognized type string raises ``PipelineError`` rather than
+    silently sizing as the default integer (the old table's last-resort
+    fallback).  ``flags=None`` → i4/r4 defaults.
+    """
+    if flags is None:
+        flags = TypeMappingFlags()
+    base = str(ftype).strip().upper()
+
+    if base == "CHARACTER":
+        return 1
+    if base.startswith("CHARACTER*"):
+        m = re.match(r"CHARACTER\*(\d+)$", base)
+        if m:
+            return int(m.group(1))
+        raise PipelineError(
+            f"type_mapping: cannot parse CHARACTER length in '{ftype}' — "
+            "refusing to guess a byte size")
+
+    # Kinded non-character types: ``*N`` IS the total byte size
+    # (COMPLEX*16 → 16, INTEGER*8 → 8), matching the _SIZE_MAP keys.
+    m = re.match(r"(INTEGER|REAL|COMPLEX|LOGICAL)\*(\d+)$", base)
+    if m:
+        return int(m.group(2))
+
+    # Bare LOGICAL follows the integer width (-i4/-i8), the historical
+    # COMMON-layout rule; _SIZE_MAP's flag-independent 4 would mis-size an
+    # -i8 block.
+    if base == "LOGICAL":
+        return flags.int_width
+
+    # Remaining bare/named types (INTEGER, REAL, COMPLEX, DOUBLE PRECISION,
+    # DOUBLE, DOUBLE COMPLEX, BYTE, ...): flag-aware through
+    # _fundamental_size (bare REAL/COMPLEX use the effective width, DOUBLE
+    # PRECISION goes through double_precision_size, everything else reads
+    # _SIZE_MAP).
+    return _fundamental_size(base, _resolve_width(base, flags), flags)
+
+
+def fortran_scalar_cpp_name(ftype: str,
+                            flags: Optional[TypeMappingFlags] = None) -> str:
+    """C++ scalar type name for a Fortran type string — single authority.
+
+    The C++-name counterpart of ``fortran_scalar_size``: the one place a
+    consumer resolves a Fortran type string (``"DOUBLE COMPLEX"``,
+    ``"INTEGER*8"``, ``"CHARACTER*10"``) to the C++ type name it stores
+    through.  Promoted from ``src/cpp_ir/blockdata.cpp_type``, which was a
+    hand-maintained DUPLICATE of ``_BASE_MAP``/``_fundamental_name`` and
+    drifted (audit round 13 F2: it missed DOUBLE COMPLEX, naming a 16-byte
+    member ``f2c_integer``).
+
+    Semantics follow the type_mapping tables for every legal type string —
+    the old blockdata table returned the same names for everything the
+    corpus exercised; the drift cases (DOUBLE COMPLEX, kinded ``*N`` widths
+    outside the old inline maps, bare CHARACTER) now follow the authority:
+      - bare ``INTEGER``/``REAL``/``DOUBLE PRECISION``/``LOGICAL`` →
+        f2c_integer / f2c_real / f2c_r8 / f2c_logical
+      - bare ``COMPLEX`` → f2c_c8 (f2c_c16 under -r8)
+      - ``DOUBLE COMPLEX`` → f2c_c16
+      - ``CHARACTER`` → char; ``CHARACTER*N`` → ``f2c::fstring<N>``
+      - ``INTEGER*N``/``REAL*N``/``COMPLEX*N``/``LOGICAL*N``/``BYTE`` →
+        the ``_BASE_MAP`` entry (``INTEGER*8``→f2c_i8, ``REAL*8``→f2c_r8,
+        ``COMPLEX*8``→f2c_c8, ``COMPLEX*16``→f2c_c16,
+        ``LOGICAL*1``→f2c_l1, ...)
+
+    An unrecognized type string raises ``PipelineError`` rather than
+    silently naming it ``f2c_integer`` (the old table's last-resort
+    fallback).  ``flags=None`` → i4/r4 defaults.
+    """
+    if flags is None:
+        flags = TypeMappingFlags()
+    base = str(ftype).strip().upper()
+
+    # CHARACTER*N → the fixed-length runtime string type (bare CHARACTER is
+    # the raw ``char`` fundamental from _BASE_MAP).
+    if base == "CHARACTER":
+        return _BASE_MAP["CHARACTER"]  # "char"
+    if base.startswith("CHARACTER*"):
+        m = re.match(r"CHARACTER\*(\d+)$", base)
+        if m:
+            return fstring_type_name(int(m.group(1)))
+        raise PipelineError(
+            f"type_mapping: cannot parse CHARACTER length in '{ftype}' — "
+            "refusing to guess a C++ type name")
+
+    # Kinded non-character types: the *_N key is in _BASE_MAP verbatim
+    # (INTEGER*8 → f2c_i8, COMPLEX*16 → f2c_c16, LOGICAL*1 → f2c_l1).
+    m = re.match(r"(INTEGER|REAL|COMPLEX|LOGICAL)\*(\d+)$", base)
+    if m:
+        name = _BASE_MAP.get(base)
+        if name:
+            return name
+        raise PipelineError(
+            f"type_mapping: no C++ type name for '{ftype}' — refusing to "
+            "silently fall back to f2c_integer")
+
+    # Remaining bare/named types (INTEGER, REAL, COMPLEX, LOGICAL, DOUBLE
+    # PRECISION, DOUBLE, DOUBLE COMPLEX, BYTE, ...): the width is resolved
+    # here and substituted into the name's ``{w}`` placeholder, so a bare
+    # type yields its EXPLICIT spelling (f2c_i4/f2c_i8, f2c_r4/f2c_r8,
+    # f2c_c8/f2c_c16, f2c_l4/f2c_l8) rather than a runtime alias whose width
+    # a per-file macro decides.
+    return _fundamental_name(base, _resolve_width(base, flags))
+
+
+def fortran_rule_to_cpp_type(rule: Union[str, Tuple[str, int], List[Any], None], flags: Optional[TypeMappingFlags] = None) -> CppType:
+    """C++ type for a Fortran implicit-typing rule value — single authority.
+
+    ``rule`` is an IMPLICIT-statement rule value exactly as the parser stores
+    it: the ``(type, kind)`` tuple (kind 0 = the default width), the
+    historical bare type string, or the JSON round-trip ``[type, kind]``
+    list.  This is the ONE forward ``(type, kind) → CppType`` conversion for
+    *rule* values: ``ImplicitResolverPass`` (implicitly-typed variables
+    / dummies / FUNCTION return types) and ``ParamCollectPass`` (a PARAMETER
+    with no explicit type on its declaration) both call it, so the two can
+    never disagree about what ``IMPLICIT REAL*8 (A-H)`` means — the same
+    drift class audit round-17 found in the reverse direction.
+
+    The kind is threaded through the type-name/size authorities
+    (``fortran_scalar_cpp_name`` / ``fortran_scalar_size``): ``REAL*8``
+    → ``f2c_r8``/8, ``INTEGER*2`` → ``f2c_i2``/2, ``LOGICAL*1`` →
+    ``f2c_l1``/1 — an explicit kind is never silently demoted to the default
+    width (audit round 9 F2, kept).  A kind that the authorities have no
+    legal spelling for (``DOUBLE PRECISION``, ``BYTE``, ...: the parser
+    cannot attach ``*N`` to them) is dropped rather than invented.
+
+    A kind EQUAL to the flag's default width (``INTEGER*4`` under -i4,
+    ``REAL*8`` under -r8) keeps the plain ``f2c_integer`` / ``f2c_real``
+    spelling rather than the ``f2c_i4`` / ``f2c_r8`` alias: the two are the
+    same underlying type in that configuration and the plain name preserves
+    the historical "this is the default kind" identity that consumers of
+    implicit types have always seen.  ``LOGICAL`` is the exception — its
+    ``*N`` widths are distinct storage types (``f2c_l1`` = int8_t), so a
+    kinded LOGICAL always takes the ``*N`` spelling; that is the one place
+    the pre-round-18 implicit resolver lost the kind's width.
+
+    ``CHARACTER``'s kind is its LENGTH: ``CHARACTER*10`` → ``f2c::fstring<10>``,
+    the same spelling an explicit ``CHARACTER(LEN=10)`` gets.  A BARE
+    ``IMPLICIT CHARACTER`` (kind 0) is length 1 and keeps the raw ``char``
+    fundamental that both consumers have always emitted.  (An earlier version
+    returned ``char`` for EVERY CHARACTER rule before looking at the kind, so
+    ``IMPLICIT CHARACTER*10`` silently lost its width and emitted code that
+    did not compile — audit R27-3.)
+
+    An unrecognized base raises ``PipelineError`` (via the name authority)
+    rather than silently minting ``f2c_integer``.  ``flags=None`` → i4/r4.
+    """
+    if flags is None:
+        flags = TypeMappingFlags()
+    if isinstance(rule, (tuple, list)) and len(rule) >= 1:
+        base, kind = rule[0], (rule[1] if len(rule) > 1 else 0)
+    else:
+        base, kind = rule, 0
+    base = (base or "").upper()
+    if base == "CHARACTER":
+        # CHARACTER's rule kind is its LENGTH.  The structural answer is
+        # ``CppStringType`` — the same node an explicit ``CHARACTER(LEN=n)``
+        # maps to via ``_map_character_type`` — NOT a ``CppFundamentalType``
+        # spelled ``f2c::fstring<n>``: the emitter tests ``isinstance(t,
+        # CppStringType)`` to decide zero-initialization and other
+        # string-only handling, so a name that merely LOOKS right silently
+        # loses every structural decision.  A bare rule (kind 0) is length 1.
+        return CppStringType(length=kind if kind else 1)
+    if base in ("INTEGER", "REAL") and (not kind or kind == _resolve_width(
+            base, flags)):
+        # Default-width rule (bare, or an explicit kind that IS the default):
+        # the width is known HERE, so name it explicitly rather than emitting
+        # a runtime alias whose width a per-file macro decides.  ``-i8`` →
+        # f2c_i8, default → f2c_i4.  Nothing in generated code then depends
+        # on which configuration compiled it.
+        w = _resolve_width(base, flags)
+        return CppFundamentalType(f"f2c_{'i' if base == 'INTEGER' else 'r'}{w}",
+                                  w)
+    # Kinded rules (and bare LOGICAL/COMPLEX): resolve through the single
+    # name/size authorities.  COMPLEX's rule kind is the COMPONENT width
+    # (the parser halves ``COMPLEX*N``), while the authorities key on the
+    # total byte size (COMPLEX*16 = 2 × 8-byte components).
+    if kind and base in ("INTEGER", "REAL", "LOGICAL", "COMPLEX", "CHARACTER"):
+        # CHARACTER's rule kind is the LENGTH, and ``CHARACTER*N`` is exactly
+        # how the name authority spells it (``f2c::fstring<N>``), so it takes
+        # the same path as the numeric kinds rather than a special case.
+        spelling = f"COMPLEX*{kind * 2}" if base == "COMPLEX" \
+            else f"{base}*{kind}"
+    else:
+        spelling = base
+    return CppFundamentalType(fortran_scalar_cpp_name(spelling, flags),
+                              fortran_scalar_size(spelling, flags))
+
+
 # ═══════════════════════════════════════════════════════════════════
 # Public API
 # ═══════════════════════════════════════════════════════════════════
+
+# Reverse of _BASE_MAP: C++ fundamental name → the Fortran type string it
+# was produced from.  The forward map is not injective (INTEGER and BYTE
+# both name f2c_i1-family types; bare INTEGER is flag-dependent), so each
+# C++ name maps to the UNAMBIGUOUS Fortran spelling that `_BASE_MAP` /
+# `_fundamental_name` turn back into the same C++ name and the same byte
+# size under every -i4/-i8/-r8 combination — a kinded spelling wherever
+# the bare one would be flag-dependent (COMPLEX*8, not COMPLEX, because
+# bare COMPLEX becomes f2c_c16 under -r8).
+#
+# This is the single authority for "I already hold a lowered CppType, what
+# Fortran type is it?" (audit round 17 F-5: symbol_collector,
+# common_layout, common_lowering and cray_pointer_resolver each kept their
+# own table and drifted).
+_CPP_TO_FORTRAN_BASE: Dict[str, str] = {
+    # No bare-INTEGER/REAL entry: the generator emits explicit widths, so a
+    # default-kind name is never produced and never needs reversing.  The
+    # kinded spellings below round-trip through ``_BASE_MAP`` and
+    # ``fortran_scalar_size`` unchanged.
+    "f2c_i1":         "INTEGER*1",
+    "f2c_i2":         "INTEGER*2",
+    "f2c_i4":         "INTEGER*4",
+    "f2c_i8":         "INTEGER*8",
+    "f2c_i16":        "INTEGER*16",
+    "f2c_r4":         "REAL*4",
+    # One entry, because REAL*8 and DOUBLE PRECISION are ONE type (8 bytes
+    # each; the gfortran -r8 model that made DP 16-byte binary128 is gone —
+    # see common.h).  REAL*8 is the spelling that agrees with COMPLEX*16's
+    # components, so the same component type never has two Fortran names.
+    "f2c_r8":         "REAL*8",
+    "f2c_r16":        "REAL*16",
+    "f2c_c8":         "COMPLEX*8",
+    "f2c_c16":        "COMPLEX*16",
+    "f2c_c32":        "COMPLEX*32",
+    "f2c_l4":         "LOGICAL*4",
+    "f2c_l1":         "LOGICAL*1",
+    "f2c_l2":         "LOGICAL*2",
+    "f2c_l8":         "LOGICAL*8",
+    "f2c_l16":        "LOGICAL*16",
+    "char":           "CHARACTER",
+}
+
+
+def cpp_name_to_fortran_base(cpp_name: str) -> Optional[str]:
+    """Fortran type string for a lowered C++ fundamental name — or ``None``.
+
+    The reverse of ``_BASE_MAP``: every name ``type_mapping`` produces has
+    an entry, and each entry round-trips through
+    ``fortran_scalar_cpp_name`` / ``fortran_scalar_size``.  ``None`` (not a
+    guessed default) for anything else, so a caller keeps its own fallback
+    instead of silently force-labelling an unknown type.
+    """
+    return _CPP_TO_FORTRAN_BASE.get(cpp_name)
+
+
+# A literal KIND suffix: ``_8`` (digit form, F2018 7.1.5.1 — the suffix is
+# a digit string naming the byte width) or ``_r8`` / ``_dp`` (named form).
+_LITERAL_KIND_SUFFIX_RE = re.compile(r'_(?P<suffix>\d+|[A-Za-z]\w*)$')
+
+
+def split_literal_kind_suffix(text: str) -> "tuple[str, int]":
+    """Split a Fortran literal KIND suffix off a literal's source text.
+
+    Returns ``(text_without_suffix, kind)``; *kind* is the byte width named
+    by a DIGIT suffix, or 0 when there is no suffix or the suffix is a named
+    KIND (``_r8`` / ``_dp`` — the parser folds those into the literal's
+    ``lit_type`` before lowering sees it).
+
+    Both spellings must be stripped before the value is emitted as a C++
+    literal: a leaked digit suffix turns the literal into an invalid
+    user-defined literal (``1.5E0_8f``, ``2.5_8``), which the C++ compiler
+    rejects while the pipeline still reports success.
+
+    Single authority for the strip — lowering (``expr_hir._lower_literal``)
+    and the PARAMETER renderer (``param_expr.literal_to_cpp``) both call it,
+    so the two can never disagree about what a Fortran literal's text is.
+
+    ``'1.5'`` → ``('1.5', 0)``; ``'1.5_8'`` → ``('1.5', 8)``;
+    ``'1.5E0_8'`` → ``('1.5E0', 8)``; ``'1.5_r8'`` → ``('1.5', 0)``.
+    """
+    m = _LITERAL_KIND_SUFFIX_RE.search(text)
+    if m is None:
+        return text, 0
+    suffix = m.group('suffix')
+    kind = int(suffix) if suffix.isdigit() else 0
+    return text[:m.start()], kind
+
 
 # ═══════════════════════════════════════════════════════════════
 # Runtime C++ type name helpers — single source of truth
@@ -206,17 +509,6 @@ def double_precision_size(flags: TypeMappingFlags = None) -> int:
 # f2c::arr is the single runtime array type: owning when constructed from
 # storage, non-owning view when constructed from a raw pointer.
 ARR_TEMPLATE = "f2c::arr"
-
-
-def range_type_name() -> str:
-    """C++ runtime slice-range type (f2c::range).
-
-    ``arr::slice()`` takes one ``range`` per sliced dimension; a scalar
-    subscript is passed bare.  Single authority for the ``f2c::range``
-    spelling — lowering builds structured CppSliceRange nodes, the emitter
-    spells them via this helper.
-    """
-    return "f2c::range"
 
 
 def fstring_type_name(length: int) -> str:
@@ -236,25 +528,16 @@ def fstring_view_type_name() -> str:
 
 def f2c_len_type_name() -> str:
     """C++ runtime type name for a Fortran CHARACTER length slot."""
-    return "f2c_len"
+    return "f2c_i4"  # a CHARACTER length parameter is a small integer
 
 
 def int_type_name(width: int) -> str:
     """C++ runtime integer type name for a byte width (``f2c_i8``, ...).
 
-    Delegates to ``_BASE_MAP`` (INTEGER*N → f2c_iN); falls back to the
-    default ``f2c_integer`` for widths without an explicit entry.
+    Delegates to ``_BASE_MAP`` (INTEGER*N → f2c_iN); a width without an
+    explicit entry names itself (f2c_i<width>).
     """
-    return _BASE_MAP.get(f"INTEGER*{width}", F2C_INTEGER_CTOR)
-
-
-def real_type_name(width: int) -> str:
-    """C++ runtime real type name for a byte width (``f2c_r16``, ...).
-
-    Delegates to ``_BASE_MAP`` (REAL*N → f2c_rN); falls back to the
-    default ``f2c_real``.
-    """
-    return _BASE_MAP.get(f"REAL*{width}", F2C_REAL_CTOR)
+    return _BASE_MAP.get(f"INTEGER*{width}", f"f2c_i{width}")
 
 
 def resolve_len_name() -> str:
@@ -355,7 +638,8 @@ def hollerith_chars(text: str) -> Optional[str]:
     return m.group(2)[:count]
 
 
-def fortran_to_cpp_type(ft: FortranType, flags: TypeMappingFlags = None) -> CppType:
+def fortran_to_cpp_type(ft: FortranType,
+                        flags: Optional[TypeMappingFlags] = None) -> CppType:
     """Convert a ``FortranType`` to the corresponding ``CppType``.
 
     Args:
@@ -435,7 +719,7 @@ def _map_character_type(ft: FortranType) -> CppStringType:
     return CppStringType(length=ft.length if ft.length > 0 else 1)
 
 
-def _map_scalar_type(clean_base, ft, flags) -> CppFundamentalType:
+def _map_scalar_type(clean_base: str, ft: FortranType, flags: TypeMappingFlags) -> CppFundamentalType:
     """Map a scalar Fortran type to CppFundamentalType (kind-aware)."""
     if ft.kind:
         # COMPLEX kind stores the component kind (e.g. kind=8 for COMPLEX*16),
@@ -535,31 +819,28 @@ def _map_array_type(ft: FortranType, flags: TypeMappingFlags) -> CppArrayType:
                         lower_bounds=lower_bounds)
 
 
-def _cpp_type_to_name(t: CppType) -> str:
-    """Convert a ``CppType`` to its C++ source-code name (string)."""
-    if isinstance(t, CppFundamentalType):
-        return t.name
-    if isinstance(t, CppStringType):
-        if t.deferred:
-            return fstring_dyn_type_name()
-        return fstring_type_name(t.length)
-    if isinstance(t, CppArrayType):
-        elem = _cpp_type_to_name(t.element_type)
-        # f2c::arr is the single array type (owning or view).
-        return arr_type_name(elem, len(t.extents),
-                             assumed_size=t.is_assumed_size)
-    if isinstance(t, CppPointerType):
-        if t.is_function:
-            return t.signature
-        return f"{_cpp_type_to_name(t.pointee_type)}*"
-    if isinstance(t, CppNamedType):
-        return t.name
-    raise PipelineError(
-        f"type_mapping: cannot render unknown CppType {type(t).__name__} "
-        "to a C++ type name — refusing to emit f2c_integer")
+def _fold_bound(bound: Any, resolve_bound: Optional[Callable[[str], Optional[int]]]) -> Any:
+    """Fold one dimension bound through *resolve_bound* when it is a symbol.
+
+    A numeric bound passes through untouched; a symbolic one (``"n"``) is
+    offered to the caller's resolver, which returns an int when the symbol is
+    a PARAMETER with a known value.  Unresolvable symbols are returned as-is
+    so the caller keeps its previous (symbolic) behaviour.
+    """
+    if isinstance(bound, dict):
+        bound = bound.get('value', bound)
+    if isinstance(bound, (int, float)):
+        return int(bound)
+    if resolve_bound is None:
+        return bound
+    name = str(bound).strip()
+    value = resolve_bound(name)
+    return value if value is not None else bound
 
 
-def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None):
+def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFlags] = None,
+                                      resolve_bound: Optional[Callable[[str], Optional[int]]] = None,
+                                      diagnose: Optional[Callable[[str, Any, str], None]] = None) -> Optional[CppStructMember]:
     """Map one derived-type member to a ``CppStructMember``.
 
     ``member`` exposes the fields shared by ``TypeMember`` (AST, from the
@@ -570,6 +851,22 @@ def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None):
     (converted modules) and ``ModuleUsePass`` (external modules whose
     derived-type definition stays native Fortran).
 
+    ``resolve_bound(name)`` folds a symbolic bound to its integer value.  It
+    is optional because this function has no symbol table: a caller that has
+    one (``TypeDeclPass`` via ``ctx``, ``ModuleUsePass`` via its export set)
+    passes a resolver so ``real :: a(1:n)`` emits ``a[4]`` for a PARAMETER
+    ``n``.  Returning ``None`` keeps the symbolic form, which is only usable
+    when the name is in scope at the declaration site — for a struct emitted
+    into a header it usually is not.
+
+    ``diagnose(member_name, bound, detail)`` reports a bound that could NOT be
+    folded.  A struct member's extent text is emitted into a HEADER, where a
+    unit-local or dummy name is not in scope, so leaving the symbol in place
+    produces a header that cannot compile — a silent degradation, not a
+    fallback.  This function reports it instead of guessing; callers that can
+    reach a diagnostic channel pass ``diagnose``, and callers that cannot
+    import this module still get the report through the fallback below.
+
     The member name is lower-cased on output so a native-Fortran ``TYPE``
     block and a converted ``TYPE`` block emit byte-identical ``struct`` field
     names (Fortran names are case-insensitive).
@@ -578,6 +875,7 @@ def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None):
     from src.cpp_ir.nodes import CppStructMember
 
     var_type = (member.var_type or "").upper()
+    cpp_elem: CppType
     if var_type.startswith("TYPE(") and var_type.endswith(")"):
         # Nested derived-type member: normalize to the lowercase C++ struct
         # name so it matches the referenced struct definition.
@@ -586,14 +884,66 @@ def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None):
         ft = FortranType.from_decl(member.var_type, member.kind, member.char_len)
         cpp_elem = fortran_to_cpp_type(ft, flags)
 
+    # Extents, built the same way as the non-member array path above: the
+    # shape is the bound *difference plus one* (F2018 8.5.8.3), and a bound
+    # may be a SYMBOL rather than a number — `a(1:n)` with `n` an INTEGER,
+    # PARAMETER parses to `[1, "n"]`.  Folding only numeric bounds left
+    # `extents` empty for a symbolic one, which silently degraded the member
+    # to a SCALAR while the use site kept emitting `v.a(i)` (F14).  Mirroring
+    # the sibling path keeps one rule for both: a literal stays a literal, and
+    # a symbol is emitted as the arithmetic expression textually (the emitter
+    # renders the folded constant, and the constant's value lives in the
+    # symbol table).
     extents: List[str] = []
     for d in (member.dimension or []):
         if isinstance(d, list) and len(d) >= 2:
             lo, hi = d[0], d[-1]
+            if isinstance(lo, dict):
+                lo = lo.get('value', lo)
+            if isinstance(hi, dict):
+                hi = hi.get('value', hi)
             if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
                 extents.append(str(int(hi) - int(lo) + 1))
+            elif str(hi).strip() in (":", "*") or str(lo).strip() in (":", "*"):
+                # Deferred shape (``a(:)`` / ``a(0:*)``): the extent is carried
+                # by the runtime (f2c::arr / the ABI descriptor), so record the
+                # unknown-extent sentinel the ALLOCATABLE/POINTER branch reads.
+                extents.append("0")
+            else:
+                lo_sym = _fold_bound(lo, resolve_bound)
+                hi_sym = _fold_bound(hi, resolve_bound)
+                if isinstance(lo_sym, int) and isinstance(hi_sym, int):
+                    extents.append(str(hi_sym - lo_sym + 1))
+                else:
+                    # A bound that did not fold.  Emitting it as raw symbolic
+                    # text (the sibling non-member array path does exactly
+                    # that) is WRONG here: that path declares a plain array
+                    # inside the unit where the symbol is in scope, whereas a
+                    # struct member's extent text is emitted into a header —
+                    # a unit-local PARAMETER or a dummy name is not in scope
+                    # there, so the header cannot compile.  Report it rather
+                    # than emit a member whose declaration is unusable.
+                    if diagnose is not None:
+                        diagnose(member.name,
+                                 hi_sym if not isinstance(hi_sym, int) else lo_sym,
+                                 f"member dimension [{lo_sym!r}:{hi_sym!r}]")
+                    continue
         elif isinstance(d, list) and len(d) == 1:
-            extents.append(str(d[0]))
+            if str(d[0]).strip() in (":", "*"):
+                # Deferred shape recorded as a one-element dimension.
+                extents.append("0")
+                continue
+            folded = _fold_bound(d[0], resolve_bound)
+            if not isinstance(folded, int):
+                # A genuinely unresolvable extent (not a deferred shape).  The
+                # member cannot name it in a header, and the ALLOCATABLE path
+                # below must not be entered by accident — it would silently
+                # turn an unresolved bound into an unknown-extent member.
+                if diagnose is not None:
+                    diagnose(member.name, folded,
+                             f"member dimension [{folded!r}]")
+                continue
+            extents.append(str(folded))
         elif isinstance(d, (int, float)):
             extents.append(str(int(d)))
 
@@ -646,7 +996,7 @@ def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None):
                            array_extents=extents, init=init_str)
 
 
-def _derived_member_init_to_str(minit) -> Optional[str]:
+def _derived_member_init_to_str(minit: Any) -> Optional[str]:
     """Render a derived-type member initializer to a C++ initializer string.
 
     Shared by ``derived_type_member_to_cpp_member``; the literal rendering is

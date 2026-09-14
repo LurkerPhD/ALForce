@@ -466,6 +466,17 @@ struct UnitInfo {
     std::string access;      // SEQUENTIAL / DIRECT
     std::string form;        // FORMATTED / UNFORMATTED
     std::string status;      // OLD / NEW / SCRATCH / UNKNOWN
+    // ── Connection-class flags (derived, set together with the strings) ──
+    // The per-statement WRITE/READ paths must read these, never
+    // strcasecmp the strings: a connection's form/access are fixed from
+    // open to close, but a per-statement compare re-parses them every
+    // time — 68M strcasecmp on MYSTRAN's heaviest deck (~0.6B cycles).
+    // Assigned ONLY by set_form/set_access below; a test guard
+    // (test_unit_info_connection_flags) rejects any other write site and
+    // any strcasecmp of the words in write.h/io.h.
+    bool is_unformatted = false;   // form == UNFORMATTED
+    bool is_stream = false;        // access == STREAM
+    bool is_sequential = false;    // access == SEQUENTIAL
     std::string blank;       // NULL / ZERO
     std::string position;    // ASIS / REWIND / APPEND
     int recl = 0;            // record length for DIRECT access
@@ -484,6 +495,12 @@ struct UnitInfo {
     // Reads on adopted streams use pread at a tracked offset instead.
     bool is_adopted = false;
     int64_t read_offset = 0;   // pread offset for adopted streams
+    // The last reposition was a REWIND and no data transfer has happened
+    // since.  A sequential connection at BOF sits at character 1 (F2018
+    // 12.11.1: INQUIRE(POS=) is 1-based), not at byte offset 0 — gfortran
+    // answers 1 after REWIND where a raw byte offset answers 0 (round-26
+    // audit O3).
+    bool bof_after_rewind = false;
     std::string pad;     // YES / NO
     long unformatted_rec_end = -1;  // ftell() after last unformatted write/read; -1 = unknown
     // ── Sequential-WRITE truncate guard ──
@@ -599,6 +616,22 @@ struct UnitInfo {
             ? unf_buf_file_pos + (long)unf_buf.size()
             : -1;
     }
+
+    // ── Connection-attribute setters ──
+    // The ONLY sanctioned way to write .form/.access.  Each derives the
+    // matching connection-class flag so the flags can never diverge from
+    // the strings (a test guard rejects assignment sites that bypass
+    // these).  Case-insensitive on purpose: callers pass user/open-time
+    // spellings.
+    void set_form(const std::string& f) {
+        form = f;
+        is_unformatted = (strcasecmp(f.c_str(), "UNFORMATTED") == 0);
+    }
+    void set_access(const std::string& a) {
+        access = a;
+        is_stream = (strcasecmp(a.c_str(), "STREAM") == 0);
+        is_sequential = (strcasecmp(a.c_str(), "SEQUENTIAL") == 0);
+    }
 };
 
 class UnitManager {
@@ -642,15 +675,26 @@ public:
     }
 
     void init_defaults() {
-        // Unit 5 = stdin (Fortran default)
-        units_[5] = UnitInfo{stdin, "stdin", "SEQUENTIAL", "FORMATTED", "OLD"};
-        units_[5].is_open = true;
+        // Unit 5 = stdin (Fortran default).  Aggregate-init then derive the
+        // connection flags via the setters (the flags are the per-statement
+        // fast path; the strings answer INQUIRE).
+        UnitInfo u5;
+        u5.fp = stdin; u5.filename = "stdin";
+        u5.set_access("SEQUENTIAL"); u5.set_form("FORMATTED"); u5.status = "OLD";
+        u5.is_open = true;
+        units_[5] = std::move(u5);
         // Unit 6 = stdout (Fortran default)
-        units_[6] = UnitInfo{stdout, "stdout", "SEQUENTIAL", "FORMATTED", "OLD"};
-        units_[6].is_open = true;
+        UnitInfo u6;
+        u6.fp = stdout; u6.filename = "stdout";
+        u6.set_access("SEQUENTIAL"); u6.set_form("FORMATTED"); u6.status = "OLD";
+        u6.is_open = true;
+        units_[6] = std::move(u6);
         // Unit 0 = stderr (common extension)
-        units_[0] = UnitInfo{stderr, "stderr", "SEQUENTIAL", "FORMATTED", "OLD"};
-        units_[0].is_open = true;
+        UnitInfo u0;
+        u0.fp = stderr; u0.filename = "stderr";
+        u0.set_access("SEQUENTIAL"); u0.set_form("FORMATTED"); u0.status = "OLD";
+        u0.is_open = true;
+        units_[0] = std::move(u0);
     }
 
     // ── OPEN ──
@@ -1060,8 +1104,8 @@ public:
         } else {
             info.filename = filename;
         }
-        info.access = access;
-        info.form = form;
+        info.set_access(access);
+        info.set_form(form);
         info.status = status;
         if (blank) info.blank = blank;
         if (position) info.position = position;
@@ -1447,8 +1491,11 @@ public:
             FILE* fp = _adopt_fortran_fd(nm);
             if (fp) {
                 _mru_clear();
-                units_[5] = UnitInfo{fp, nm, "SEQUENTIAL", "FORMATTED", "OLD"};
-                units_[5].is_open = true;
+                UnitInfo u5;
+                u5.fp = fp; u5.filename = nm;
+                u5.set_access("SEQUENTIAL"); u5.set_form("FORMATTED"); u5.status = "OLD";
+                u5.is_open = true;
+                units_[5] = std::move(u5);
                 return;
             }
         } else if (_ifort_runtime_present()) {
@@ -1474,9 +1521,11 @@ public:
                 FILE* fp = _adopt_fortran_fd_fd(cand_fd);
                 if (fp) {
                     _mru_clear();
-                    units_[5] = UnitInfo{fp, _fd_path(cand_fd),
-                                         "SEQUENTIAL", "FORMATTED", "OLD"};
-                    units_[5].is_open = true;
+                    UnitInfo u5i;
+                    u5i.fp = fp; u5i.filename = _fd_path(cand_fd);
+                    u5i.set_access("SEQUENTIAL"); u5i.set_form("FORMATTED"); u5i.status = "OLD";
+                    u5i.is_open = true;
+                    units_[5] = std::move(u5i);
                     return;
                 }
             }
@@ -1757,10 +1806,13 @@ public:
                               int64_t read_off, bool settle,
                               const std::string& form = "FORMATTED") {
         _mru_clear();
-        units_[unit] = UnitInfo{fp, name, "SEQUENTIAL", form, "OLD"};
-        units_[unit].is_open = true;
-        units_[unit].is_adopted = true;
-        units_[unit].read_offset = read_off;
+        UnitInfo u;
+        u.fp = fp; u.filename = name;
+        u.set_access("SEQUENTIAL"); u.set_form(form); u.status = "OLD";
+        u.is_open = true;
+        u.is_adopted = true;
+        u.read_offset = read_off;
+        units_[unit] = std::move(u);
         if (settle) _sync_attempted_units.insert(unit);
     }
 
@@ -2011,6 +2063,7 @@ public:
         // reposition — a later WRITE from BOF is an overwrite again.
         info.seq_trunc_end = -1;
         info.fmt_append_pos = -1;   // pure-append tracking likewise invalid
+        info.bof_after_rewind = true;  // INQUIRE(POS=) answers 1 next
         // Mixed build: a unit opened by C++ carries a SECOND connection
         // registered with the Fortran runtime (open_unit →
         // register_with_fortran_runtime).  Publish the reposition so a
@@ -2077,6 +2130,7 @@ public:
         // Reposition invalidates the sequential-write truncate cache.
         info.seq_trunc_end = -1;
         info.fmt_append_pos = -1;   // pure-append tracking likewise invalid
+        info.bof_after_rewind = false;
         clearerr(fp);  // prevent ferror from triggering on err= branches
         // Mixed build: publish the repositioned offset to the unit's SECOND
         // connection in the Fortran runtime (open_unit registered it), so
@@ -2164,6 +2218,19 @@ public:
 
     void set_adopted_read_offset(int unit, int64_t off) {
         get_info(unit).read_offset = off;
+    }
+
+    // True while a REWIND is the last reposition on the unit and no data
+    // transfer has followed: INQUIRE(POS=) on a sequential connection then
+    // answers 1 rather than the 0-based byte offset (round-26 audit O3).
+    bool at_rewind_pos(int unit) {
+        auto it = units_.find(unit);
+        return it != units_.end() && it->second.bof_after_rewind;
+    }
+
+    void clear_rewind_pos(int unit) {
+        auto it = units_.find(unit);
+        if (it != units_.end()) it->second.bof_after_rewind = false;
     }
 
     // Re-query the Fortran runtime's CURRENT logical position on an adopted

@@ -22,7 +22,7 @@ Runtime determines formatting/parsing based on data types.
 
 **Bug**: List-directed output overflows 80-column limit. Runtime tracks
 column position and inserts newline (`/`) when needed. Width estimation
-for COMPLEX differs between `f2c_complex` (36) and `f2c_dcomplex` (48).
+for COMPLEX differs between `f2c_c8` (36) and `f2c_c16` (48).
 
 ## 4. Runtime Implementation
 

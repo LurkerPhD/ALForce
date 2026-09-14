@@ -16,10 +16,10 @@ x``).
 from __future__ import annotations
 from typing import Dict
 
-from src.hir.nodes import HirDeclaration
+from src.hir.nodes import HirDeclaration, HirUnit
 
 
-def collect_unit_param_decls(hir_units) -> Dict[str, Dict[str, HirDeclaration]]:
+def collect_unit_param_decls(hir_units: list[HirUnit]) -> Dict[str, Dict[str, HirDeclaration]]:
     """``{unit_name_lower: {param_name_lower: declaring HirDeclaration}}``.
 
     Walks each unit and its CONTAINS subprograms (a subprogram sees its own

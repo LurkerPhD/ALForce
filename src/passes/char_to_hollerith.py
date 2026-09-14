@@ -21,50 +21,39 @@ must be fully resolved.  Runs before ``LowerToCppIRPass``.
 """
 
 from __future__ import annotations
-from typing import Any, Set
+from typing import Any, List, Optional, Set
+
+from src.symbol_table import ScopedSymbolTable
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
+from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
 from src.hir.nodes import (
-    HirAssignment, HirLiteral, HirVariable, HirExpr, HirBinaryOp,
+    HirAssignment, HirLiteral, HirVariable, HirExpr, HirBinaryOp, HirStmt,
 )
-from src.cpp_ir.cpp_types import CppFundamentalType, CppStringType
+from src.cpp_ir.cpp_types import (CppFundamentalType,
+                                  is_integer_cpp_type, is_float_cpp_type)
 
 
 # ── Type helpers ──────────────────────────────────────────────────
 
-def _is_integer_fundamental(cpp_type: Any) -> bool:
-    """Check if a CppType is a fundamental integer type."""
-    if not isinstance(cpp_type, CppFundamentalType):
-        return False
-    name = cpp_type.name or ""
-    # f2c_integer, f2c_i1, f2c_i2, f2c_i4, f2c_i8
-    return name in ("f2c_integer",) or name.startswith("f2c_i")
-
-
-def _is_float_fundamental(cpp_type: Any) -> bool:
-    """Check if a CppType is a fundamental floating-point type."""
-    if not isinstance(cpp_type, CppFundamentalType):
-        return False
-    name = cpp_type.name or ""
-    # f2c_real, f2c_r4, f2c_r8, f2c_r16, f2c_double
-    return name.startswith("f2c_r") or name == "f2c_double"
-
-
 def _is_numeric_fundamental(cpp_type: Any) -> bool:
-    """Check if a CppType is a numeric (integer or float) type."""
-    return _is_integer_fundamental(cpp_type) or _is_float_fundamental(cpp_type)
+    """Check if a CppType is a numeric (integer or float) type.
 
-
-def _is_character_type(cpp_type: Any) -> bool:
-    """Check if a CppType is a CHARACTER (CppStringType)."""
-    return isinstance(cpp_type, CppStringType)
+    Hollerith packing applies to integer/real storage only — logical and
+    complex are excluded (they have their own runtime forms).  Uses the
+    shared structured predicates (audit round 4 B3: the one-line wrapper
+    indirection and the drifted per-pass ``_is_character_type`` copies were
+    removed; character-ness now comes from the shared
+    ``is_fortran_character_cpp_type`` when needed).
+    """
+    return is_integer_cpp_type(cpp_type) or is_float_cpp_type(cpp_type)
 
 
 # ── Assignment check ──────────────────────────────────────────────
 
 def _is_hollerith_assignment_candidate(assignment: HirAssignment,
-                                       global_symbols: dict) -> bool:
+                                       global_symbols: ScopedSymbolTable) -> bool:
     """Check if this assignment is a CHARACTER→numeric Hollerith candidate.
 
     Returns True when:
@@ -101,7 +90,7 @@ def _is_hollerith_assignment_candidate(assignment: HirAssignment,
 # ── Expression check (binary ops) ─────────────────────────────────
 
 def _is_hollerith_expr_candidate(binop: HirBinaryOp,
-                                 global_symbols: dict) -> bool:
+                                 global_symbols: ScopedSymbolTable) -> bool:
     """Check if a HirBinaryOp has a CHARACTER literal vs numeric variable.
 
     Returns True when one operand is a HirVariable with numeric type and
@@ -134,17 +123,24 @@ def _is_hollerith_expr_candidate(binop: HirBinaryOp,
 
 
 def _get_expr_target_type(binop: HirBinaryOp,
-                          global_symbols: dict) -> CppFundamentalType:
+                          global_symbols: ScopedSymbolTable) -> Optional[CppFundamentalType]:
     """Get the numeric target cpp_type from the variable side of a binary op.
 
-    Assumes _is_hollerith_expr_candidate returned True.
+    Returns ``None`` when neither operand is a numeric-typed variable — the
+    caller only reaches here after ``_is_hollerith_expr_candidate`` returned
+    True (which requires exactly that), so the None arm is the unreachable
+    guard for a direct call, not a normal outcome.
     """
     left, right = binop.left, binop.right
     for side in (left, right):
         if isinstance(side, HirVariable):
             raw_name = side.name.lower()
             sym = global_symbols.get(raw_name)
-            if sym is not None and _is_numeric_fundamental(sym.cpp_type):
+            if sym is not None and isinstance(sym.cpp_type, CppFundamentalType) \
+                    and _is_numeric_fundamental(sym.cpp_type):
+                # ``_is_numeric_fundamental`` tests the integer/float
+                # fundamental predicates, so the isinstance above is the
+                # shape that predicate already requires.
                 return sym.cpp_type
     return None
 
@@ -181,38 +177,57 @@ def _transform_literal(literal: HirLiteral, target_cpp_type: CppFundamentalType)
     literal.cpp_type = target_cpp_type
 
 
-def _transform_assignment(assignment: HirAssignment, global_symbols: dict) -> None:
+def _transform_assignment(assignment: HirAssignment,
+                          global_symbols: ScopedSymbolTable) -> None:
     """Transform a CHARACTER→numeric assignment in-place."""
     value = assignment.value
     if not isinstance(value, HirLiteral):
         return
 
+    # Only a HirVariable target can carry a symbol type; the candidate check
+    # that admits this call already rejected every other target form.
+    if not isinstance(assignment.target, HirVariable):
+        return
     raw_name = assignment.target.name.lower()
     sym = global_symbols.get(raw_name)
     if sym is None:
         return
+    if not _is_numeric_fundamental(sym.cpp_type):
+        return
 
-    _transform_literal(value, sym.cpp_type)
+    # ``_is_numeric_fundamental`` is true only for the integer/float
+    # fundamentals, so the attribute is the fundamental storage type the
+    # Hollerith template needs.
+    target_type = sym.cpp_type
+    if not isinstance(target_type, CppFundamentalType):
+        return
+    _transform_literal(value, target_type)
 
 
 # ── Expression walk ───────────────────────────────────────────────
 
-def _walk_expr(expr: HirExpr, global_symbols: dict) -> int:
+def _walk_expr(expr: Optional[HirExpr],
+               global_symbols: ScopedSymbolTable) -> int:
     """Recursively walk an expression, converting CHARACTER literals in
     binary operations that have a numeric operand.
+
+    ``expr`` is Optional because the statement walker forwards every optional
+    expression slot (``condition``, ``start``/``end``, ...) and the binary
+    operator's own children; a None contributes nothing.
 
     Returns the number of conversions performed.
     """
     if isinstance(expr, HirBinaryOp):
         if _is_hollerith_expr_candidate(expr, global_symbols):
             target_type = _get_expr_target_type(expr, global_symbols)
-            # Find the CHARACTER literal side and convert it
-            left, right = expr.left, expr.right
-            for side in (left, right):
-                if isinstance(side, HirLiteral) and \
-                   (side.lit_type or "").upper() == "CHARACTER":
-                    _transform_literal(side, target_type)
-                    return 1
+            if target_type is not None:
+                # Find the CHARACTER literal side and convert it
+                left, right = expr.left, expr.right
+                for side in (left, right):
+                    if isinstance(side, HirLiteral) and \
+                       (side.lit_type or "").upper() == "CHARACTER":
+                        _transform_literal(side, target_type)
+                        return 1
         # Recurse into both sides
         result = 0
         result += _walk_expr(expr.left, global_symbols)
@@ -276,7 +291,7 @@ class CharToHollerithPass(Pass):
 
         return PassResult.success(input_data, diagnostics=dc)
 
-    def _walk_body(self, body: list, global_symbols) -> int:
+    def _walk_body(self, body: List[HirStmt], global_symbols: ScopedSymbolTable) -> int:
         """Transform CHARACTER→Hollerith in one body list; returns count.
 
         Variable types resolve via the scoped ``global_symbols`` (current
@@ -306,8 +321,11 @@ class CharToHollerithPass(Pass):
                     for child_expr in expr_list:
                         if isinstance(child_expr, HirExpr):
                             transformed += _walk_expr(child_expr, global_symbols)
-            # Walk nested bodies (IF blocks, DO loops, etc.)
-            for attr in ('then_body', 'else_body', 'body', 'else_if_blocks'):
+            # Walk nested bodies (IF/ELSE chains, DO/WHERE/FORALL bodies,
+            # SELECT CASE branches, ELSEWHERE) through the shared authority —
+            # a private list silently skipped SELECT CASE and ELSEWHERE
+            # (round-21 audit, H-1).
+            for attr in CONSTRUCT_BODY_ATTRS:
                 children = getattr(stmt, attr, None)
                 if isinstance(children, list):
                     transformed += self._walk_body(children, global_symbols)

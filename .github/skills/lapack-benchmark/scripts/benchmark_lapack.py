@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""
+LAPACK Benchmark — deepf2c benchmark corpus
+===========================================
+Runs the Reference-LAPACK verification suite through a built LAPACK tree and
+reports PASS/FAIL with per-precision counts, in the same `PASS: N, FAIL: M,
+TOTAL: T` shape the MYSTRAN / NASTRAN-95 harnesses print so the EDD loop reads
+all three corpora identically.
+
+Why this corpus's "hard metric" looks different from the other two
+------------------------------------------------------------------
+MYSTRAN and NASTRAN-95 are *golden-file* corpora: a run produces a `.F06` /
+`.out`, and a deck passes when the text matches a stored reference within a
+numeric tolerance.  LAPACK is **self-verifying**: each test driver computes its
+own residuals, compares them against a threshold, and prints the verdict
+(`SGEMV COMPUTATIONAL TESTS: 3456 RUN, 0 FAILED`, `... PASSED THE TESTS OF
+ERROR-EXITS`, `FAILED ON CALL NUMBER: ...`).  There is no golden file to drift,
+and the metric is finer-grained: one run reports millions of individual
+numerical checks with an exact error count.
+
+So the harness delegates execution to the tree's own CTest registration (one
+test per `<driver>_<input>.in`), then parses the aggregated
+`nb test run / numerical error / other error` table that the suite's own
+`lapack_testing.py` produces.  A corpus run is PASS iff CTest reports zero
+failures *and* the aggregate table reports zero numerical and zero other errors
+— i.e. the two independent authorities agree.
+
+Measured on the pure-Fortran reference build (LAPACK 3.12, gfortran 13.3,
+release): 215/215 CTest tests pass in ~15s, 5,444,421 LAPACK checks and 315,872
+BLAS checks, 0 numerical / 0 other errors.
+
+Usage:
+    # full suite against a built tree
+    python3 benchmark_lapack.py -b build_lapack
+
+    # a subset — ctest -R takes a REGEX, not a glob
+    python3 benchmark_lapack.py -b build_lapack --test 'xeigtstd'
+
+    # JSON for the EDD loop
+    python3 benchmark_lapack.py -b build_lapack --json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
+DEFAULT_BUILD_DIR = PROJECT_ROOT / "build_lapack"
+
+# "  REAL                       1630755          0   (0.00%)          0   (0.00%)"
+# "  --> ALL PRECISIONS         5444421          0   (0.00%)          0   (0.00%)"
+# The `--> ` prefix is optional because both spellings occur: per-precision
+# rows have none, the section total carries it.
+_RE_SUMMARY_ROW = re.compile(
+    r"^\s*(?:-->\s*)?"
+    r"(REAL|DOUBLE PRECISION|COMPLEX16|COMPLEX|ALL PRECISIONS|ALL PRECISION)"
+    r"\s+(\d+)\s+(\d+)\s+\(\s*[\d.]+%\)\s+(\d+)\s+\(\s*[\d.]+%\)\s*$")
+# "100% tests passed, 0 tests failed out of 215"
+_RE_CTEST_TOTAL = re.compile(
+    r"(\d+(?:\.\d+)?)%\s+tests passed,\s+(\d+)\s+tests failed out of\s+(\d+)")
+# A section heading that tells LAPACK checks from BLAS checks.
+_RE_SECTION = re.compile(r"^-+\s*(LAPACK|BLAS)\b.*$")
+
+
+def _counts() -> dict:
+    return {"run": 0, "numerr": 0, "otherr": 0}
+
+
+def parse_summary(text: str) -> tuple[dict, dict]:
+    """Parse the suite's own aggregate table into ``(lapack, blas)`` totals.
+
+    The table is printed per section (`----- LAPACK: ... -----` then
+    `----- BLAS: ... -----`), each with per-precision rows and an
+    `--> ALL PRECISIONS` total.  Only the totals are summed here — summing the
+    per-precision rows as well would double-count.
+    """
+    lapack, blas = _counts(), _counts()
+    section = None
+    for line in text.splitlines():
+        m = _RE_SECTION.match(line.strip())
+        if m:
+            section = m.group(1).lower()
+            continue
+        row = _RE_SUMMARY_ROW.match(line)
+        if row and "ALL PRECISION" in row.group(1):
+            bucket = lapack if section == "lapack" else blas if section == "blas" else None
+            if bucket is not None:
+                bucket["run"] += int(row.group(2))
+                bucket["numerr"] += int(row.group(3))
+                bucket["otherr"] += int(row.group(4))
+    return lapack, blas
+
+
+def parse_ctest(text: str) -> tuple[int, int]:
+    """``(passed, failed)`` from CTest's own final line."""
+    m = _RE_CTEST_TOTAL.search(text)
+    if not m:
+        return 0, 0
+    return int(m.group(3)) - int(m.group(2)), int(m.group(2))
+
+
+def _ok_from(lap: dict, blas: dict, passed: int, failed: int) -> bool:
+    """The corpus verdict — two independent authorities must agree.
+
+    CTest counts *tests* (whole drivers on whole inputs); the summary table
+    counts individual *numerical checks* inside them.  A run is green only when
+    both are: CTest catches a driver that crashed or produced no output at all
+    (which the table cannot see, since it only tallies what was printed), and
+    the table catches a driver that ran to completion while reporting failing
+    checks (which CTest does not inspect).
+    """
+    return (
+        failed == 0
+        and passed > 0
+        and lap["numerr"] == 0 and lap["otherr"] == 0
+        and blas["numerr"] == 0 and blas["otherr"] == 0
+    )
+
+
+def run_suite(build_dir: Path, jobs: int, test_pattern: str | None,
+              timeout: int, verbose: bool) -> tuple[dict, str]:
+    """Run ctest in *build_dir*; return ``(result_dict, raw_output)``."""
+    cmd = ["ctest", "-j", str(jobs), "--output-on-failure",
+           "--timeout", str(timeout)]
+    if test_pattern:
+        cmd += ["-R", test_pattern]
+    started = time.monotonic()
+    proc = subprocess.run(cmd, cwd=build_dir, capture_output=True, text=True)
+    elapsed = time.monotonic() - started
+    out = proc.stdout + proc.stderr
+
+    passed, failed = parse_ctest(out)
+    lap, blas = parse_summary(out)
+
+    result = {
+        "ctest_passed": passed,
+        "ctest_failed": failed,
+        "lapack_run": lap["run"],
+        "lapack_numerr": lap["numerr"],
+        "lapack_otherr": lap["otherr"],
+        "blas_run": blas["run"],
+        "blas_numerr": blas["numerr"],
+        "blas_otherr": blas["otherr"],
+        "elapsed_s": round(elapsed, 2),
+    }
+    result["ok"] = _ok_from(lap, blas, passed, failed)
+    return result, out
+
+
+def _selftest() -> bool:
+    """Verify the parser against a real captured summary (no build needed)."""
+    sample = (
+        " ----------------- LAPACK: Default API and Extended API (_64) ----------------- \n"
+        "  SUMMARY                nb test run      numerical error          other error\n"
+        "  ==================   =============   ==================   ==================\n"
+        "  REAL                       1630755          0   (0.00%)          0   (0.00%)\n"
+        "  DOUBLE PRECISION           1631577          0   (0.00%)          0   (0.00%)\n"
+        "  COMPLEX                    1090511          0   (0.00%)          0   (0.00%)\n"
+        "  COMPLEX16                  1091578          0   (0.00%)          0   (0.00%)\n"
+        "  --> ALL PRECISIONS         5444421          0   (0.00%)          0   (0.00%)\n"
+        " ------------------ BLAS: Default API and Extended API (_64) ------------------ \n"
+        "  --> ALL PRECISIONS          315872          0   (0.00%)          0   (0.00%)\n"
+        "100% tests passed, 0 tests failed out of 215\n"
+    )
+    lap, blas = parse_summary(sample)
+    p, f = parse_ctest(sample)
+    checks = [
+        ("lapack run", lap["run"], 5444421),
+        ("blas run", blas["run"], 315872),
+        ("ctest passed", p, 215),
+        ("ctest failed", f, 0),
+    ]
+    ok = True
+    for name, got, want in checks:
+        if got != want:
+            print(f"  SELFTEST FAIL: {name} = {got}, expected {want}")
+            ok = False
+    # A failing summary must NOT parse as ok.  Patch the LAPACK section total
+    # specifically: a blind string replace on the error columns would also hit
+    # the BLAS section (and every per-precision row), so it could not tell
+    # which authority actually noticed the injected error.
+    bad = sample.replace(
+        "  --> ALL PRECISIONS         5444421          0   (0.00%)          0   (0.00%)",
+        "  --> ALL PRECISIONS         5444421          7   (0.00%)          0   (0.00%)")
+    if bad == sample:
+        print("  SELFTEST FAIL: negative fixture did not apply "
+              "(summary wording drifted)")
+        return False
+    lap_bad, blas_bad = parse_summary(bad)
+    if lap_bad["numerr"] != 7:
+        print(f"  SELFTEST FAIL: injected numerical error parsed as "
+              f"{lap_bad['numerr']}, expected 7")
+        ok = False
+    if blas_bad["numerr"] != 0:
+        print("  SELFTEST FAIL: injecting an error into LAPACK changed BLAS")
+        ok = False
+    # And the run must be rejected end-to-end, not just parsed.
+    if _ok_from(lap_bad, blas_bad, p, f):
+        print("  SELFTEST FAIL: a summary with 7 numerical errors passed the gate")
+        ok = False
+    return ok
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Run the LAPACK verification suite")
+    ap.add_argument("-b", "--build-dir", type=Path, default=DEFAULT_BUILD_DIR)
+    ap.add_argument("-j", "--jobs", type=int, default=8)
+    ap.add_argument("--test", type=str, default=None,
+                    help="ctest -R REGEX (ctest uses regex, not glob: "
+                         "'xeigtstd' matches, '.*eigtstd.*' too, but "
+                         "'*eigtstd*' matches nothing)")
+    ap.add_argument("--timeout", type=int, default=600,
+                    help="per-test timeout in seconds (default 600)")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args()
+
+    if args.selftest:
+        ok = _selftest()
+        print("selftest:", "PASS" if ok else "FAIL")
+        return 0 if ok else 1
+
+    if not (args.build_dir / "CTestTestfile.cmake").exists():
+        print(f"no CTest registration in {args.build_dir} — build first with "
+              f"lapack-build (python3 .github/skills/lapack-build/scripts/"
+              f"build_lapack.py -b {args.build_dir})")
+        return 2
+
+    result, out = run_suite(args.build_dir, args.jobs, args.test,
+                            args.timeout, args.verbose)
+
+    if args.json:
+        print(json.dumps(result, indent=1))
+    else:
+        if args.verbose:
+            print(out)
+        print(f"LAPACK checks: {result['lapack_run']} run, "
+              f"{result['lapack_numerr']} numerical error, "
+              f"{result['lapack_otherr']} other error")
+        print(f"BLAS   checks: {result['blas_run']} run, "
+              f"{result['blas_numerr']} numerical error, "
+              f"{result['blas_otherr']} other error")
+        print(f"ctest: {result['ctest_passed']} passed, "
+              f"{result['ctest_failed']} failed")
+        print(f"elapsed: {result['elapsed_s']}s")
+
+    total = result["ctest_passed"] + result["ctest_failed"]
+    if not result["ok"]:
+        # State WHY.  A bare "PASS: 0, FAIL: 0, TOTAL: 0" is indistinguishable
+        # from a clean run of an empty selection, and a graded corpus must not
+        # be able to fail silently.
+        reasons = []
+        if result["ctest_failed"]:
+            reasons.append(f"{result['ctest_failed']} ctest test(s) failed")
+        if result["ctest_passed"] == 0:
+            reasons.append("no tests ran (check --test pattern / build)")
+        if result["lapack_numerr"]:
+            reasons.append(f"{result['lapack_numerr']} LAPACK numerical error(s)")
+        if result["lapack_otherr"]:
+            reasons.append(f"{result['lapack_otherr']} LAPACK other error(s)")
+        if result["blas_numerr"]:
+            reasons.append(f"{result['blas_numerr']} BLAS numerical error(s)")
+        if result["blas_otherr"]:
+            reasons.append(f"{result['blas_otherr']} BLAS other error(s)")
+        print("BENCHMARK FAILED: " + "; ".join(reasons or ["unknown"]))
+        print(f"PASS: {result['ctest_passed']}, FAIL: {result['ctest_failed']}, "
+              f"TOTAL: {total}")
+        return 1
+    print(f"PASS: {result['ctest_passed']}, FAIL: 0, TOTAL: {total}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

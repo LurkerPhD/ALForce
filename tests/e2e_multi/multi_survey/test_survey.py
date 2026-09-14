@@ -10,7 +10,12 @@ then validates that survey.json contains the expected structural info:
 - CALL targets: init_params, circle_area, set_state, print_state
 - MODULE USE: calc_mod from main.f
 """
-import sys, os, json, subprocess, tempfile, shutil
+import sys
+import os
+import json
+import subprocess
+import tempfile
+import shutil
 
 # Paths
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))

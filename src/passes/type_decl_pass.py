@@ -6,7 +6,7 @@ Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Set, Optional
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.cpp_ir.cpp_types import (
@@ -20,7 +20,10 @@ from src.type_mapping import (
 from src.ast_nodes import FortranType
 from src.hir.nodes import (
     HirDeclaration, HirStructureDef,
-    HirInterfaceBlock,
+    HirInterfaceBlock, HirUnit,
+)
+from src.diagnostics import (
+    DiagnosticCollector, E_CODEGEN_TYPE, SourceLocation,
 )
 
 
@@ -35,8 +38,17 @@ class TypeDeclPass(Pass):
     produces: Set[str] = {"type_decls", "struct_defs", "interface_map",
                           "bind_c_interface_names", "bind_c_interface_params"}
 
+    # The diagnostic collector, created at construction rather than only in
+    # ``run`` so a derivation entry point called on its own reports the same
+    # way the pass does — the same pattern implicit_resolver / entry_expander /
+    # lower_to_cppir use.
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._dc = DiagnosticCollector()
+
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        type_decls: Dict[tuple, Dict[str, CppType]] = {}
+        self._dc = DiagnosticCollector()
+        type_decls: Dict[tuple, Dict[str, Optional[CppType]]] = {}
         all_struct_defs: Dict[str, List[CppStructDef]] = {}
         interface_map: Dict[str, List[str]] = {}
         bind_c_names: Dict[str, str] = {}
@@ -69,7 +81,7 @@ class TypeDeclPass(Pass):
 
             # Collect STRUCTURE/TYPE definitions per file
             file_structs = self._collect_hir_structs(hu, flags,
-                                                     abi_struct_names)
+                                                     abi_struct_names, ctx)
             if file_structs:
                 fid = hu.file_id
                 if fid not in all_struct_defs:
@@ -85,11 +97,21 @@ class TypeDeclPass(Pass):
         ctx.interface_map = interface_map
         ctx.bind_c_interface_names = bind_c_names
         ctx.bind_c_interface_params = bind_c_params
-        return PassResult.success(input_data)
+        return PassResult.success(input_data, diagnostics=self._dc)
 
-    def _scan_hir_unit_decls(self, hu, flags: TypeMappingFlags) -> Dict[str, CppType]:
-        """Scan a HIR unit body for Declaration statements and build type map."""
-        declared: Dict[str, CppType] = {}
+    def _scan_hir_unit_decls(self, hu: HirUnit,
+                             flags: TypeMappingFlags
+                             ) -> Dict[str, Optional[CppType]]:
+        """Scan a HIR unit body for Declaration statements and build type map.
+
+        A value may be ``None`` — a declaration with no Fortran type of its
+        own (a bare ``DIMENSION`` or a meta statement) has no C++ type to
+        contribute.  That entry is meaningful: it is what suppresses the
+        child-unit merge below, so it must be stored rather than dropped.
+        Both consumers already handle it (DeclResolutionPass keeps the
+        symbol's existing type; ``collect_named_type_names`` ignores it).
+        """
+        declared: Dict[str, Optional[CppType]] = {}
         self._scan_hir_body(hu.body, declared, flags)
         for child in getattr(hu, 'contains', []):
             child_decls = self._scan_hir_unit_decls(child, flags)
@@ -98,8 +120,9 @@ class TypeDeclPass(Pass):
                     declared[k] = v
         return declared
 
-    def _scan_hir_body(self, body: list, declared: Dict[str, CppType],
-                        flags: TypeMappingFlags) -> None:
+    def _scan_hir_body(self, body: List[Any],
+                       declared: Dict[str, Optional[CppType]],
+                       flags: TypeMappingFlags) -> None:
         for stmt in body:
             if not isinstance(stmt, HirDeclaration):
                 continue
@@ -129,7 +152,8 @@ class TypeDeclPass(Pass):
                 self._merge_declared_type(
                     declared, vname, new_type, dims, has_explicit_type)
 
-    def _decl_type_for(self, sym, ft, kind, length, flags) -> Optional[CppType]:
+    def _decl_type_for(self, sym: Any, ft: str, kind: Any, length: Any,
+                       flags: TypeMappingFlags) -> Optional[CppType]:
         """Resolve one declaration variable's CppType from its Fortran type."""
         cl = sym.is_assumed_char if hasattr(sym, 'is_assumed_char') else False
         if not ft:
@@ -148,7 +172,7 @@ class TypeDeclPass(Pass):
         return fortran_to_cpp_type(ft_obj, flags)
 
     @staticmethod
-    def _wrap_decl_dims(new_type, dims) -> CppType:
+    def _wrap_decl_dims(new_type: CppType, dims: List[Any]) -> CppType:
         """Wrap a scalar CppType in a CppArrayType from dimension info.
 
         ``d.dim_expr`` is the symbolic *upper-bound* expression when
@@ -176,8 +200,10 @@ class TypeDeclPass(Pass):
         return CppArrayType(element_type=new_type, extents=ext_strs,
                             lower_bounds=lb_strs, is_assumed_size=is_assumed)
 
-    def _merge_declared_type(self, declared, vname, new_type, dims,
-                             has_explicit_type) -> None:
+    def _merge_declared_type(self, declared: Dict[str, Optional[CppType]],
+                             vname: str, new_type: Optional[CppType],
+                             dims: List[Any],
+                             has_explicit_type: bool) -> None:
         """Merge a computed type into the declared map (array wraps/updates)."""
         existing = declared.get(vname)
         if existing is None:
@@ -210,8 +236,10 @@ class TypeDeclPass(Pass):
         elif has_explicit_type:
             declared[vname] = new_type
 
-    def _collect_hir_structs(self, hu, flags: TypeMappingFlags,
-                             abi_struct_names: Set[str]) -> List[CppStructDef]:
+    def _collect_hir_structs(self, hu: HirUnit, flags: TypeMappingFlags,
+                             abi_struct_names: Set[str],
+                             ctx: Optional[PassContext] = None
+                             ) -> List[CppStructDef]:
         """Scan a HIR unit for Structure/Type definitions and produce CppStructDef nodes.
 
         ``abi_struct_names`` are structs typed by module-level variables
@@ -231,18 +259,131 @@ class TypeDeclPass(Pass):
                                           real_width=flags.real_width,
                                           compiler=flags.compiler,
                                           mixed_build=True)
+            # A member bound may be a PARAMETER symbol (`real :: a(1:n)`),
+            # which must fold to its value here: the struct is emitted into a
+            # header where `n` is not in scope (F14).  ``hu`` supplies the
+            # unit's own PARAMETER declarations, which are not in the symbol
+            # table at this pass (see _bound_resolver).
+            resolve_bound = self._bound_resolver(ctx, hu)
+
+            def _diagnose(mname: str, bound: Any, detail: Any,
+                          _s: Any = stmt, _hu: Any = hu) -> None:
+                # A bound that neither folded nor resolved means the member's
+                # extent is not known at translation time.  The struct is
+                # emitted into a header, so the symbolic form would reference
+                # a name that is not in scope there.  This is an ERROR, not a
+                # warning (Compiler Invariant 8 — never add a silent default
+                # for an unresolved reference): a warning would let the
+                # pipeline report "0 error(s)" for a translation that cannot
+                # compile, and omitting the member leaves the use site
+                # indexing a field that no longer exists.
+                #
+                # The location is what makes it actionable: the emit step
+                # fails the AFFECTED source file when a diagnostic carries
+                # one, instead of writing a .cpp that cannot build.
+                self._dc.error(
+                    E_CODEGEN_TYPE,
+                    f"cannot resolve the dimension bound of member "
+                    f"'{mname}' in derived type '{_s.name}' ({detail}); the "
+                    f"struct is emitted into a header where that name is not "
+                    f"in scope",
+                    SourceLocation(file=getattr(_hu, 'source_file', '') or ''))
+
+            # ``derived_type_member_to_cpp_member`` returns None for a
+            # member it reported and deliberately DROPPED (an extent bound
+            # that cannot be folded in a header scope) — a non-member must
+            # never reach CppStructDef.members.
             members = [
-                derived_type_member_to_cpp_member(m, sflags)
-                for m in stmt.members
+                cpp_member
+                for cpp_member in (
+                    derived_type_member_to_cpp_member(
+                        m, sflags, resolve_bound, diagnose=_diagnose)
+                    for m in stmt.members)
+                if cpp_member is not None
             ]
             result.append(CppStructDef(name=stmt.name, members=members))
 
         for child in getattr(hu, 'contains', []):
             result.extend(self._collect_hir_structs(child, flags,
-                                                    abi_struct_names))
+                                                    abi_struct_names, ctx))
         return result
 
-    def _module_var_struct_names(self, ctx) -> Set[str]:
+    @staticmethod
+    def _fold_int(value: Any, gs: Any = None) -> Optional[int]:
+        """Fold a PARAMETER's ``init_value`` to an int, or None.
+
+        ``init_value`` is an HIR expression (usually ``HirLiteral``), not a
+        Python scalar, so the constant-folding authority is consulted rather
+        than poking at the node — the same path kind/length resolution uses.
+        """
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        from src.hir.const_expr import eval_kind_constant
+        got = eval_kind_constant(value, gs)
+        return got if isinstance(got, int) and not isinstance(got, bool) \
+            else None
+
+    @staticmethod
+    def _bound_resolver(ctx: Optional[PassContext],
+                        hu: Optional[HirUnit] = None
+                        ) -> Optional[Callable[[str], Optional[int]]]:
+        """Fold a symbolic dimension bound to its integer value.
+
+        Two authorities, tried in order:
+
+        1. ``ctx.global_symbols`` — a module-scope PARAMETER is registered
+           there, and the lookup works with no current unit set (``lookup()``
+           falls through to the raw global scope).
+        2. The unit's OWN ``PARAMETER`` declarations, read from HIR.  A
+           program-unit-local PARAMETER is NOT in the symbol table yet when
+           this pass runs (TypeDeclPass is pass 14; ``param-collect`` is pass
+           33), so ``real :: a(1:n)`` with a local ``n`` would otherwise keep
+           its symbolic form — and a struct is emitted into a HEADER, where
+           that name is not in scope, so the header cannot compile.  This is
+           the same authority ``ExprTypeResolutionPass`` uses for unit
+           PARAMETERs (``collect_unit_param_decls``); reusing it keeps one
+           rule for typed expressions and for member shapes.
+
+        Only an INTEGER PARAMETER with a known numeric value folds — the
+        restriction the rest of the pipeline applies to specification
+        expressions (F2018 8.5.8.2).  Returns ``None`` for anything else so
+        the mapper keeps its previous behaviour rather than inventing a value.
+        """
+        if ctx is None:
+            return None
+        gs = getattr(ctx, 'global_symbols', None)
+        unit_params = {}
+        if hu is not None:
+            from src.hir.params import collect_unit_param_decls
+            unit_params = collect_unit_param_decls([hu])
+        if gs is None and not unit_params:
+            return None
+
+        def resolve(name: str) -> Optional[int]:
+            key = str(name).strip().lower()
+            if gs is not None:
+                sym = gs.get(key)
+                if sym is not None and getattr(sym, 'is_parameter', False):
+                    got = TypeDeclPass._fold_int(
+                        getattr(sym, 'init_value', None), gs)
+                    if got is not None:
+                        return got
+            for _uname, bucket in unit_params.items():
+                decl = bucket.get(key)
+                if decl is None:
+                    continue
+                for dsym in decl.variables:
+                    if dsym.name.lower() != key:
+                        continue
+                    return TypeDeclPass._fold_int(
+                        getattr(dsym, 'init_value', None), gs)
+            return None
+
+        return resolve
+
+    def _module_var_struct_names(self, ctx: PassContext) -> Set[str]:
         """Struct names a module-level variable is typed by (cross-unit shared).
 
         Module variables are emitted as ``f2c::fortran_array`` descriptor
@@ -265,7 +406,8 @@ class TypeDeclPass(Pass):
                 _walk(info.get("cpp_type"))
         return names
 
-    def _struct_nested_closure(self, ctx, seed: Set[str]) -> Set[str]:
+    def _struct_nested_closure(self, ctx: PassContext,
+                               seed: Set[str]) -> Set[str]:
         """Close ``seed`` over nested derived-type members.
 
         A struct whose member is another derived type references that
@@ -289,7 +431,8 @@ class TypeDeclPass(Pass):
                         changed = True
         return result
 
-    def _collect_struct_nesting(self, hu, nested: Dict[str, List[str]]) -> None:
+    def _collect_struct_nesting(self, hu: HirUnit,
+                                nested: Dict[str, List[str]]) -> None:
         """Record ``{struct_name: [nested derived-type member names]}`` for a HIR unit."""
         for stmt in hu.body:
             if not isinstance(stmt, HirStructureDef):
@@ -303,7 +446,8 @@ class TypeDeclPass(Pass):
         for child in getattr(hu, 'contains', []):
             self._collect_struct_nesting(child, nested)
 
-    def _collect_hir_interfaces(self, hu, result: Dict[str, List[str]],
+    def _collect_hir_interfaces(self, hu: HirUnit,
+                                result: Dict[str, List[str]],
                                 bind_c_names: Dict[str, str],
                                 bind_c_params: Dict[str, list]) -> None:
         """Scan a HIR unit for InterfaceBlock statements."""

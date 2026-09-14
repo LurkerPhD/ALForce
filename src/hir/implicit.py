@@ -14,28 +14,44 @@ The C++ runtime type names produced here are delegated to
 """
 
 from __future__ import annotations
-from typing import Dict
+from typing import Dict, Tuple, Union
 
 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+from src.pipeline_utils import PipelineError
 from src.ast_nodes import FortranType
 from src.cpp_ir.cpp_types import CppFundamentalType
+from src.hir.nodes import HirUnit
 
 
-_DEFAULT_IMPLICIT: Dict[str, str] = {}
+def _rule(base: Union[str, Tuple[str, int]], kind: int = 0) -> Tuple[str, int]:
+    """Normalize an implicit-rule value to ``(type, kind)``.
+
+    Rule values are ``(type, kind)`` tuples — kind 0 = the default width
+    (audit round 9 F2 threads an explicit ``IMPLICIT REAL*8`` kind into the
+    rule).  Accepts a bare type string (historical form) and the JSON
+    round-trip ``[type, kind]`` list form for robustness.
+    """
+    if isinstance(base, (tuple, list)) and len(base) == 2:
+        return (base[0], base[1])
+    return (base, kind)
+
+
+# Default F77 rules use the (type, kind) tuple form throughout.
+_DEFAULT_IMPLICIT: Dict[str, tuple] = {}
 for _c in range(ord('a'), ord('z') + 1):
     _letter = chr(_c)
     if _letter in 'ijklmn':
-        _DEFAULT_IMPLICIT[_letter] = "INTEGER"
+        _DEFAULT_IMPLICIT[_letter] = ("INTEGER", 0)
     else:
-        _DEFAULT_IMPLICIT[_letter] = "REAL"
+        _DEFAULT_IMPLICIT[_letter] = ("REAL", 0)
 
 
-def default_implicit_rules() -> Dict[str, str]:
+def default_implicit_rules() -> Dict[str, tuple]:
     """Copy of the F77 default implicit-type table (first letter → type)."""
     return dict(_DEFAULT_IMPLICIT)
 
 
-def collect_implicit_rules(hu) -> tuple:
+def collect_implicit_rules(hu: HirUnit) -> Tuple[Dict[str, Tuple[str, int]], bool]:
     """Walk a unit's IMPLICIT declarations once — shared authority.
 
     Returns ``(rules, is_implicit_none)``.  ``rules`` starts from the F77
@@ -60,7 +76,7 @@ def collect_implicit_rules(hu) -> tuple:
                 is_implicit_none = True
                 rules = {}
             elif isinstance(ir, dict) and ir:
-                rules.update(ir)
+                rules.update({k: _rule(v) for k, v in ir.items()})
     return rules, is_implicit_none
 
 
@@ -72,7 +88,8 @@ def default_implicit_base(name: str) -> str:
     case-insensitive, matching Fortran semantics.
     """
     first = name[0].lower() if name else 'i'
-    return _DEFAULT_IMPLICIT.get(first, "REAL")
+    _v = _DEFAULT_IMPLICIT.get(first, ("REAL", 0))
+    return _v[0] if isinstance(_v, (tuple, list)) else _v
 
 
 def default_implicit_cpp_type(name: str, int_width: int = 4,
@@ -82,10 +99,22 @@ def default_implicit_cpp_type(name: str, int_width: int = 4,
     Widths come from the caller's compiler flags (``ctx.int_width`` /
     ``ctx.real_width``); the runtime type name is delegated to
     ``type_mapping`` so the name stays single-sourced.
+
+    The F77 default bases are scalar (INTEGER/REAL/COMPLEX), so
+    ``_map_type`` always takes the scalar path and the result is a
+    ``CppFundamentalType``.  ``_map_type`` is only annotated as ``CppType``
+    because its other callers reach CppArrayType/CppStringType — the
+    narrowing is asserted rather than cast so a future non-scalar base fails
+    loudly at its definition instead of silently mistyping here.
     """
     base = default_implicit_base(name)
     flags = TypeMappingFlags(int_width=int_width, real_width=real_width)
-    return fortran_to_cpp_type(FortranType(base=base), flags)
+    cpp_type = fortran_to_cpp_type(FortranType(base=base), flags)
+    if not isinstance(cpp_type, CppFundamentalType):
+        raise PipelineError(
+            f"default implicit type for {name!r} (base {base!r}) mapped to "
+            f"{type(cpp_type).__name__}, expected a CppFundamentalType")
+    return cpp_type
 
 
 def default_implicit_type_name(name: str) -> str:

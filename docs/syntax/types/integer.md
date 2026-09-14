@@ -4,11 +4,15 @@
 
 ## 1. Type System
 
+The name carries the width, resolved at conversion time — no build-time macro
+decides it.
+
 | Fortran | C++ | Size | Notes |
 |---------|-----|------|-------|
-| `INTEGER` | `f2c_integer` | 4 or 8 (`-DF2C_INTEGER_IS_I8`) | Default |
+| `INTEGER` | `f2c_i4` (`-i4`) / `f2c_i8` (`-i8`) | 4 or 8 | Default |
+| `INTEGER*1` | `f2c_i1` | 1 | |
 | `INTEGER*2` | `f2c_i2` | 2 | |
-| `INTEGER*4` | `f2c_integer` | 4 | Explicit 4-byte |
+| `INTEGER*4` | `f2c_i4` | 4 | Explicit 4-byte |
 | `INTEGER*8` | `f2c_i8` | 8 | |
 | `INTEGER(KIND=8)` | `f2c_i8` | 8 | F90 KIND |
 
@@ -36,8 +40,8 @@ Parser must not reject values exceeding 32-bit range during DATA initialization.
 
 ### INT / REAL / DBLE Conversions
 ```cpp
-f2c_integer i = static_cast<f2c_integer>(x);  // INT(X)
-f2c_real r = static_cast<f2c_real>(i);         // REAL(I)
+f2c_i4 i = static_cast<f2c_i4>(x);  // INT(X)
+f2c_r4 r = static_cast<f2c_r4>(i);  // REAL(I)
 f2c_r8 d = static_cast<f2c_r8>(x);             // DBLE(X)
 ```
 

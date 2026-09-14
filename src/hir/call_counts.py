@@ -25,13 +25,16 @@ emit ABI args for the host unit's callees and must be counted.
 """
 
 from __future__ import annotations
-from typing import Dict, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from src.hir.nodes import HirCall, HirFunctionCall
+from src.hir.nodes import (HirCall, HirFunctionCall, HirStmt, HirUnit,
+                           hir_expr_positions, CONSTRUCT_BODY_ATTRS)
+from src.symbol_table import ScopedSymbolTable
 
 
-def _scan(n, totals: Dict[str, int], visibles: Dict[str, int],
-          hiddens: Dict[str, int], gs=None) -> None:
+def _scan(n: Any, totals: Dict[str, int], visibles: Dict[str, int],  # Any: HIR node
+          hiddens: Dict[str, int],
+          gs: Optional[ScopedSymbolTable] = None) -> None:
     if isinstance(n, (HirCall, HirFunctionCall)):
         nm = n.name.lower()
         if isinstance(n, HirFunctionCall) and gs is not None:
@@ -55,35 +58,35 @@ def _scan(n, totals: Dict[str, int], visibles: Dict[str, int],
         for a in n.args:
             _scan(a.expr if hasattr(a, 'expr') else a, totals, visibles,
                   hiddens, gs)
-    # Statement bodies (IF/DO/SELECT CASE branches, CONTAINS lambdas)
-    for attr in ('body', 'then_body', 'else_body', 'else_if_blocks'):
+    # Statement bodies, through the shared authority (src/hir/nodes.py).
+    # A private list here silently omitted `elsewhere`, so a call in an
+    # ELSEWHERE branch contributed no slots to its callee's declared count
+    # while the same call one construct away did — and, with the classifier
+    # sharing the same gap, the call site emitted no hidden CHARACTER length
+    # either (round-21 audit, H-2; reproduced end to end).
+    for attr in CONSTRUCT_BODY_ATTRS:
         _lst = getattr(n, attr, None)
         if isinstance(_lst, list):
             for s in _lst:
                 _scan(s, totals, visibles, hiddens, gs)
-    # SELECT CASE: case branches + default branch
-    for attr in ('cases', 'default_body'):
-        _lst = getattr(n, attr, None)
-        if isinstance(_lst, list):
-            for s in _lst:
-                _scan(s, totals, visibles, hiddens, gs)
-    # Expression children (HirBinaryOp.left/right, HirUnaryOp.operand,
-    # subscripts, substring bounds, member target, ASSIGN target/value) — a
-    # call nested inside an expression must be visited too, so the count
-    # reserves its hidden CHARACTER length slots.
-    for attr in ('target', 'value', 'start', 'end', 'left', 'right',
-                 'operand', 'step', 'base'):
-        _expr = getattr(n, attr, None)
-        if _expr is not None:
-            _scan(_expr, totals, visibles, hiddens, gs)
-    for attr in ('indices', 'elements'):
-        _lst = getattr(n, attr, None)
-        if isinstance(_lst, list):
-            for s in _lst:
-                _scan(s, totals, visibles, hiddens, gs)
+    # Expression children — a call nested inside an expression must be
+    # visited too, so the count reserves its hidden CHARACTER length slots.
+    # The attribute list is the shared authority (src/hir/nodes.py): it used
+    # to be spelled out here and omitted the I/O attributes, so a call in an
+    # I/O statement contributed no slots while the same call in an assignment
+    # did — the declaration and one of the two call sites then disagreed
+    # (round-20 audit, group C finding 2).
+    # Every sub-expression, through the class-keyed authority.  The
+    # two flat tuples that used to be read here were name-keyed and
+    # class-blind, and the VALUE's type was tested for only one of them —
+    # so a range subscript (``a(i:j)`` lowers to ``indices=[[lo, hi]]``, a
+    # bare python list) had its bounds dropped from the count while the same
+    # call in an assignment was counted (round-24 audit).
+    for _child in hir_expr_positions(n):
+        _scan(_child, totals, visibles, hiddens, gs)
 
 
-def _unit_bodies(hu):
+def _unit_bodies(hu: HirUnit) -> List[List[HirStmt]]:
     """Statement bodies of a unit, including CONTAINS internal subprograms."""
     bodies = [hu.body]
     for child in getattr(hu, 'contains', []) or []:
@@ -91,9 +94,11 @@ def _unit_bodies(hu):
     return bodies
 
 
-def collect_call_arg_counts(h_units, gs=None) -> Tuple[Dict[str, int],
-                                                       Dict[str, int],
-                                                       Dict[str, int]]:
+def collect_call_arg_counts(
+        h_units: Iterable[HirUnit],
+        gs: Optional[ScopedSymbolTable] = None) -> Tuple[Dict[str, int],
+                                                        Dict[str, int],
+                                                        Dict[str, int]]:
     """Per callee name (lowercased), across every call site in *h_units*:
     ``(max_total_slots, max_visible_slots, max_hidden_char_slots)`` —
     one shared traversal, split so callee-signature padding can type the
@@ -112,7 +117,9 @@ def collect_call_arg_counts(h_units, gs=None) -> Tuple[Dict[str, int],
     return totals, visibles, hiddens
 
 
-def max_call_arg_counts(h_units, gs=None) -> Dict[str, int]:
+def max_call_arg_counts(
+        h_units: Iterable[HirUnit],
+        gs: Optional[ScopedSymbolTable] = None) -> Dict[str, int]:
     """Max total ABI arg slots (visible actuals + hidden CHARACTER lengths)
     per callee name (lowercased), across every call site in *h_units*.
 

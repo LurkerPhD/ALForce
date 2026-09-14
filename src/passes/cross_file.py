@@ -7,15 +7,17 @@ Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import collect_named_type_names
 from src.hir.nodes import (HirCall, HirFunctionCall, HirStmt,
                             HirAssignment, HirIf, HirDoLoop, HirSelectCase,
                             HirWhere, HirForall, HirArithmeticIf,
-                            HirIoStmt, HirVariable,
-                            HIR_IO_CHAR_EXPR_ATTRS)
+                            HirIoStmt, HirVariable, HirUnit, HirExpr,
+                            HirCase, HirElseIf, HirElsewhere,
+                            HIR_IO_CHAR_EXPR_ATTRS, CONSTRUCT_BODY_ATTRS,
+                            hir_expr_positions)
 
 from dataclasses import dataclass
 
@@ -104,7 +106,7 @@ class CrossFileIncludePass(Pass):
         ctx.file_includes = file_includes
         return PassResult.success(input_data)
 
-    def _stmt_func_names_by_unit(self, ctx) -> dict:
+    def _stmt_func_names_by_unit(self, ctx: PassContext) -> Dict[str, Set[str]]:
         """Statement-function names per unit (from unit-scope symbols).
 
         Statement functions are local to their defining unit; the role is
@@ -122,7 +124,7 @@ class CrossFileIncludePass(Pass):
         ctx.global_symbols.set_current_unit(None)
         return sf_names_by_unit
 
-    def _collect_entry_names(self, ctx) -> set:
+    def _collect_entry_names(self, ctx: PassContext) -> Set[str]:
         """ENTRY point names — callable targets, not local variables."""
         entry_names: Set[str] = set()
         for _key, entries in (ctx.entry_info or {}).items():
@@ -131,7 +133,8 @@ class CrossFileIncludePass(Pass):
                     entry_names.add(e['name'].lower())
         return entry_names
 
-    def _cross_file_names(self, ctx, entry_names) -> tuple:
+    def _cross_file_names(self, ctx: PassContext, entry_names: Set[str]
+                         ) -> Tuple[Set[str], Set[str]]:
         """Collect struct names and known local variable names."""
         struct_names: Set[str] = set()
         for file_defs in (ctx.struct_defs or {}).values():
@@ -143,7 +146,9 @@ class CrossFileIncludePass(Pass):
         } - entry_names
         return struct_names, local_var_names
 
-    def _scan_derived_type_refs(self, ctx, file_id, units, includes) -> None:
+    def _scan_derived_type_refs(self, ctx: PassContext, file_id: str,
+                               units: List[HirUnit],
+                               includes: List[str]) -> None:
         """Include the defining header for derived types this file's units
         declare but whose struct body lives in ANOTHER converted file.
 
@@ -194,7 +199,7 @@ class CrossFileIncludePass(Pass):
                 if inc not in includes:
                     includes.append(inc)
 
-    def _scan_hir_unit(self, hu, sc: _ScanContext) -> None:
+    def _scan_hir_unit(self, hu: HirUnit, sc: _ScanContext) -> None:
         """Scan a HIR unit body for cross-file CALL references."""
         # Collect param names — call targets that are params are dummy
         # function pointers, not real external functions.
@@ -226,9 +231,58 @@ class CrossFileIncludePass(Pass):
             elif isinstance(stmt, HirSelectCase):
                 self._scan_select_stmt(stmt, sc)
             elif isinstance(stmt, (HirWhere, HirForall)):
-                self._scan_hir_body(stmt.body, sc)
+                # Every expression position of the construct, through the
+                # authority: a WHERE mask, AND a FORALL's index bounds — the
+                # latter are held in ``HirForallIndex`` wrappers, so the arm
+                # reading only ``mask`` lost a cross-file call written as
+                # ``FORALL (I = 1:ICHK(S))`` and the generated .cpp did not
+                # compile ('ichk_' was not declared in this scope; round-24
+                # audit F-4, and the same miss in this pass, which the audit
+                # had reported clean).
+                for _e in hir_expr_positions(stmt):
+                    self._scan_expr_for_calls(_e, sc)
+                self._scan_construct_branches(stmt, sc)
 
-    def _scan_call_stmt(self, stmt, sc: _ScanContext) -> None:
+    def _scan_construct_branches(self, node: HirStmt, sc: _ScanContext) -> None:
+        """Scan EVERY branch body of *node*, recursively.
+
+        Which fields hold a branch is the shared authority.  This walk used to
+        read ``stmt.body`` only, so a cross-file call inside a WHERE's
+        ELSEWHERE branch got no ``#include`` and the generated ``.cpp`` failed
+        to compile with ``'<callee>_' was not declared in this scope`` while
+        the identical call one construct away compiled (round-23 audit, F-2).
+
+        The wrapper nodes (``HirCase``/``HirElseIf``/``HirElsewhere``) are not
+        subclasses of the construct that owns them, so they cannot be routed
+        back through ``_scan_hir_body`` — each is unwrapped here, and its own
+        selector/condition/mask expression is scanned beside its body, which is
+        the same hole one level down.
+        """
+        for attr in CONSTRUCT_BODY_ATTRS:
+            block = getattr(node, attr, None)
+            if block is None:
+                continue
+            if not isinstance(block, list):
+                block = [block]
+            for child in block:
+                if isinstance(child, HirCase):
+                    for sel in getattr(child, 'selectors', []) or []:
+                        self._scan_expr_for_calls(sel.low, sc)
+                        self._scan_expr_for_calls(sel.high, sc)
+                    self._scan_hir_body(child.body, sc)
+                elif isinstance(child, HirElseIf):
+                    self._scan_expr_for_calls(child.condition, sc)
+                    self._scan_hir_body(child.body, sc)
+                elif isinstance(child, HirElsewhere):
+                    self._scan_expr_for_calls(child.mask, sc)
+                    self._scan_hir_body(child.body, sc)
+                elif isinstance(child, HirStmt):
+                    self._scan_hir_body([child], sc)
+                else:
+                    self._scan_expr_for_calls(child, sc)
+
+
+    def _scan_call_stmt(self, stmt: HirCall, sc: _ScanContext) -> None:
         """Scan a CALL statement: check its target and nested call args."""
         self._check_call_target(stmt.name, sc)
         # Recurse into HirCall args for nested HirFunctionCall
@@ -238,15 +292,14 @@ class CrossFileIncludePass(Pass):
             # CALL INVP3(NORM11, SUB1)) — the argument is a function
             # reference, so its defining header must be included
             # (mirrors forward_decls' arg-target collection).
-            if isinstance(_ae, HirVariable) \
-                    and getattr(_ae, 'name', ''):
+            if isinstance(_ae, HirVariable) and _ae.name:
                 _an = _ae.name.lower()
                 _asym = self._gs.lookup(_an) if self._gs else None
-                if _asym and getattr(_asym, 'is_external', False):
+                if _asym is not None and _asym.is_external:
                     self._check_call_target(_an, sc)
             self._scan_expr_for_calls(_ae, sc)
 
-    def _scan_function_call_stmt(self, stmt, sc: _ScanContext) -> None:
+    def _scan_function_call_stmt(self, stmt: HirFunctionCall, sc: _ScanContext) -> None:
         """Scan a function-reference statement for cross-file calls."""
         if not stmt.is_intrinsic:
             self._check_call_target(stmt.name, sc)
@@ -256,7 +309,7 @@ class CrossFileIncludePass(Pass):
         for arg in stmt.args:
             self._scan_expr_for_calls(getattr(arg, 'expr', None), sc)
 
-    def _scan_io_stmt(self, stmt, sc: _ScanContext) -> None:
+    def _scan_io_stmt(self, stmt: HirIoStmt, sc: _ScanContext) -> None:
         """Scan I/O list and specifier expressions for cross-file calls."""
         for item in getattr(stmt, 'io_list', []):
             self._scan_expr_for_calls(item, sc)
@@ -269,12 +322,12 @@ class CrossFileIncludePass(Pass):
         for attr in HIR_IO_CHAR_EXPR_ATTRS:
             self._scan_expr_for_calls(getattr(stmt, attr, None), sc)
 
-    def _scan_assign_stmt(self, stmt, sc: _ScanContext) -> None:
+    def _scan_assign_stmt(self, stmt: HirAssignment, sc: _ScanContext) -> None:
         """Scan assignment target/value expressions for cross-file calls."""
         self._scan_expr_for_calls(stmt.target, sc)
         self._scan_expr_for_calls(stmt.value, sc)
 
-    def _scan_if_stmt(self, stmt, sc: _ScanContext) -> None:
+    def _scan_if_stmt(self, stmt: HirIf, sc: _ScanContext) -> None:
         """Scan an IF block: condition plus THEN/ELSEIF/ELSE bodies."""
         self._scan_expr_for_calls(stmt.condition, sc)
         self._scan_hir_body(stmt.then_body, sc)
@@ -283,52 +336,39 @@ class CrossFileIncludePass(Pass):
             self._scan_hir_body(elif_block.body, sc)
         self._scan_hir_body(stmt.else_body, sc)
 
-    def _scan_do_loop_stmt(self, stmt, sc: _ScanContext) -> None:
+    def _scan_do_loop_stmt(self, stmt: HirDoLoop, sc: _ScanContext) -> None:
         """Scan a DO loop's bounds, step, condition and body."""
         self._scan_expr_for_calls(stmt.start, sc)
         self._scan_expr_for_calls(stmt.end, sc)
         self._scan_expr_for_calls(stmt.step, sc)
         self._scan_hir_body(stmt.body, sc)
 
-    def _scan_select_stmt(self, stmt, sc: _ScanContext) -> None:
-        """Scan a SELECT CASE expression and each case body."""
+    def _scan_select_stmt(self, stmt: HirSelectCase, sc: _ScanContext) -> None:
+        """Scan a SELECT CASE selector expression and every branch body."""
+        # Every branch body through the authority (CASE bodies live in
+        # ``cases`` and CASE DEFAULT in ``default_body`` — see
+        # ast_to_hir._convert_select_case; both are body containers, so a
+        # cross-file CALL inside either needs its #include).
         self._scan_expr_for_calls(getattr(stmt, 'expression', None), sc)
-        for case in stmt.cases:
-            self._scan_hir_body(case.body, sc)
-        # CASE DEFAULT body lives in HirSelectCase.default_body, not in
-        # cases[].body (see ast_to_hir._convert_select_case) — it is a body
-        # container just like a named branch, so cross-file CALLs inside it
-        # need their #include too.
-        self._scan_hir_body(getattr(stmt, 'default_body', None) or [], sc)
+        self._scan_construct_branches(stmt, sc)
 
-    def _scan_expr_for_calls(self, expr, sc: _ScanContext) -> None:
+    def _scan_expr_for_calls(self, expr: Optional[HirExpr], sc: _ScanContext) -> None:
         """Recursively scan a HIR expression tree for HirFunctionCall nodes."""
-        from src.hir.nodes import (HirBinaryOp, HirUnaryOp, HirFunctionCall as HirFC,
-                                    HirArrayRef, HirSubstringRef, HirMemberAccess,
-                                    HirImpliedDo, HirArrayConstructor)
+        from src.hir.nodes import HirFunctionCall as HirFC
         if expr is None:
             return
-        if isinstance(expr, HirFC):
-            if not expr.is_intrinsic:
-                self._check_call_target(expr.name, sc)
-            for arg in expr.args:
-                self._scan_expr_for_calls(getattr(arg, 'expr', None), sc)
-        elif isinstance(expr, HirBinaryOp):
-            self._scan_expr_for_calls(expr.left, sc)
-            self._scan_expr_for_calls(expr.right, sc)
-        elif isinstance(expr, HirUnaryOp):
-            self._scan_expr_for_calls(expr.operand, sc)
-        elif isinstance(expr, (HirArrayRef, HirSubstringRef)):
-            for idx in getattr(expr, 'indices', []):
-                self._scan_expr_for_calls(idx, sc)
-        elif isinstance(expr, HirMemberAccess):
-            self._scan_expr_for_calls(expr.target, sc)
-        elif isinstance(expr, HirImpliedDo):
-            for item in expr.body:
-                self._scan_expr_for_calls(item, sc)
-        elif isinstance(expr, HirArrayConstructor):
-            for item in expr.elements:
-                self._scan_expr_for_calls(item, sc)
+        if isinstance(expr, HirFC) and not expr.is_intrinsic:
+            self._check_call_target(expr.name, sc)
+        # Every sub-expression, through the class-keyed authority.  The
+        # isinstance chain that used to be here read only the array/substring
+        # ``indices``, the two operator operands, ``MemberAccess.target``,
+        # ``ImpliedDo.body`` and ``ArrayConstructor.elements`` — so a
+        # cross-file call whose only mention was a WHERE mask, a DO WHILE
+        # condition, a substring bound or a FORALL index bound produced no
+        # #include and the generated .cpp did not compile
+        # ('xfun_' was not declared in this scope; round-24 audit).
+        for _child in hir_expr_positions(expr):
+            self._scan_expr_for_calls(_child, sc)
 
     def _check_call_target(self, cname: str, sc: _ScanContext) -> None:
         """Check if a call target requires a cross-file include."""
@@ -365,7 +405,7 @@ class CrossFileIncludePass(Pass):
         if cname_lower in sc.local_var_names:
             return
         # Skip intrinsic subroutine/function names
-        from src.ast_nodes import INTRINSIC_NAMES
+        from src.intrinsics import INTRINSIC_NAMES
         if cname_lower.upper() in INTRINSIC_NAMES:
             return
         if cname_lower in sc.struct_names:

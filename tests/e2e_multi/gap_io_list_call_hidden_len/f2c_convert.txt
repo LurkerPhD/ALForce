@@ -1,0 +1,5 @@
+# gap_io_list_call_hidden_len: only main.f → C++.
+# stubs.f must stay native Fortran: IFUN has to be an UNKNOWN callee so the
+# fallback forward declaration is built from the call-site slot count — which
+# is the value under test.  driver.f just calls the converted subroutine.
+main.f

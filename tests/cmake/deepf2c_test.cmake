@@ -24,7 +24,7 @@ macro(deepf2c_setup)
     # gfortran -r8 (-fdefault-real-8) promotes DOUBLE PRECISION to a
     # 16-byte binary128 that has no C++ equivalent; GFORTRAN_DP8 pairs it
     # with -fdefault-double-8 so DOUBLE PRECISION stays 8 bytes, matching
-    # ifort -r8 and the f2c_double = double ABI (src/runtime/common.h).
+    # ifort -r8 and the f2c_r8 = double ABI (src/runtime/common.h).
     option(GFORTRAN_DP8 "gfortran -r8: keep DOUBLE PRECISION at 8 bytes" OFF)
     set(FC_COMPILER "gfortran" CACHE STRING "Fortran compiler short name")
 
@@ -43,6 +43,14 @@ macro(deepf2c_setup)
     # so the gfortran warnings they trigger are suppressed with -w (ifort
     # already builds with -w).  -Wno-array-bounds does NOT silence gfortran's
     # static "out of bounds" diagnostic at -O3, only -w does.
+    #
+    # -finit-local-zero is a code-generation flag: the e2e reference build
+    # passes it, so the conversion must too (deepf2c_pipeline_cmd appends
+    # it).  Without that pairing the reference would zero each local array
+    # while the generated C++ left it uninitialized, and any test that
+    # reads before writing would DIFF.  (ifort's -zero covers scalars
+    # only — arrays are explicitly unaffected — and C++ already
+    # value-initializes scalars, so it needs no conversion counterpart.)
     if(FC_COMPILER MATCHES "gfortran")
         set(FORT_BASE "-std=legacy -fcray-pointer -fallow-argument-mismatch -fallow-invalid-boz -fdec -finit-character=32 -finit-local-zero -fPIE -w")
         set(FORT_MOD_PREFIX "-J")
@@ -162,6 +170,12 @@ function(deepf2c_pipeline_cmd out_var name source_files gen_dir work_dir)
             break()
         endif()
     endforeach()
+    # -finit-local-zero mirrors the reference Fortran build's flag (see
+    # FORT_BASE): an opt-in code-generation flag that decides whether a
+    # local array declaration initializes storage.
+    if(FC_COMPILER MATCHES "gfortran")
+        list(APPEND cmd "--finit-local-zero")
+    endif()
     list(APPEND cmd
         "--include-dir" "${F2C_PROJ_ROOT}/tests"
         "--include-dir" "${F2C_PROJ_ROOT}/tests/e2e_single"

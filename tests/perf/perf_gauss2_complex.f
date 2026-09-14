@@ -1,7 +1,7 @@
 C PERF_REPRO: Gaussian elimination on fixed-extent complex 2-D arrays.
 C Origin: NASTRAN mis/gauss2.f (SOL9 flutter hot kernel) — COMPLEX A(20,1),
 C local DOUBLE COMPLEX DA(20,30), dense Gauss elimination.  deepf2c lowers
-C DA to a STATIC f2c::arr<f2c_dcomplex,2> whose accessor members (_dims/_lb/
+C DA to a STATIC f2c::arr<f2c_c16,2> whose accessor members (_dims/_lb/
 C _owns/_p) live in .bss and are reloaded + re-tested per element access in
 C the inner elimination loop (da(m,l)-=da(m,i)*da(i,l)); gfortran uses a
 C flat static complex[600] with pointer induction.  Measured 2.8x on the

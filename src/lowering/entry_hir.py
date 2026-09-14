@@ -12,8 +12,8 @@ these dependencies.
 
 from __future__ import annotations
 import re
-from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
 from src.cpp_ir.nodes import (
     CppStatement, CppFunction, CppParam, CppVarDecl,
@@ -24,7 +24,7 @@ from src.cpp_ir.cpp_types import (
     is_void_cpp_type,
 )
 from src.hir.implicit import default_implicit_cpp_type
-from src.hir.nodes import HirEntry, HirDeclaration, HirUnitKind
+from src.hir.nodes import HirEntry, HirDeclaration, HirUnit, HirUnitKind
 from src.hir.entries import entry_names_of
 from src.lowering.stmt_hir import _lower_hir_decl
 from src.lowering.unit_hir import finalize_params
@@ -39,7 +39,7 @@ from src.abi.names import F2C_INTEGER_CTOR
 from src.type_mapping import f2c_len_type_name
 
 
-def _collect_var_refs(node, out: Set[str]) -> None:
+def _collect_var_refs(node: Any, out: Set[str]) -> None:
     """Collect every variable name referenced by a CppIR statement/expression.
 
     Structured replacement for the old rendered-text substring check
@@ -102,7 +102,7 @@ def _collect_var_refs(node, out: Set[str]) -> None:
                 _collect_var_refs(v, out)
 
 
-def _collect_io_string_refs(node, out: Set[str]) -> None:
+def _collect_io_string_refs(node: Any, out: Set[str]) -> None:
     """Collect variable names stored as plain strings in I/O statements."""
     from src.cpp_ir.nodes import CppWriteStmt, CppReadStmt
     if not isinstance(node, (CppWriteStmt, CppReadStmt)):
@@ -121,13 +121,19 @@ def _collect_io_string_refs(node, out: Set[str]) -> None:
             out.add(str(vn).lower())
 
 
-def _hir_scan_goto_targets(hir_stmts: list, targets: set,
+def _hir_scan_goto_targets(hir_stmts: List[Any], targets: Set[int],
                            assigned_targets: Optional[Dict[str, Set[int]]] = None) -> None:
     """Recursively collect GOTO/alt-return label targets from HIR statements.
 
-    Descends into HirIf (then_body, else_if_blocks, else_body),
-    HirDoLoop (body), HirSelectCase (cases), HirArithmeticIf,
-    and HirCall alt-return labels.
+    Descends into EVERY container the HIR authority names — ``HirIf``
+    (then_body, else_if_blocks, else_body), ``HirDoLoop`` (body),
+    ``HirSelectCase`` (cases AND default_body), ``HirWhere`` (body AND
+    elsewhere) — plus ``HirArithmeticIf`` and ``HirCall`` alt-return labels.
+
+    The container list used to be hand-written here and omitted
+    ``default_body`` and ``elsewhere``, so a GOTO inside a CASE DEFAULT
+    block or an ELSEWHERE branch was not collected and the label it targets
+    was dropped from the continuation set (round-24 audit, F-6).
 
     An assigned GOTO without a label list (``GOTO var``) carries no explicit
     targets — the possible labels are exactly those ever ASSIGNed to the
@@ -135,7 +141,11 @@ def _hir_scan_goto_targets(hir_stmts: list, targets: set,
     (var → {label, ...}).  That flow-analysis result is the semantic
     authority for the target set, so it is threaded through here.
     """
-    from src.hir.nodes import HirGoto, HirArithmeticIf, HirCall
+    # Imported from src.hir.nodes, NOT src.passes.hir_utils: `lowering` must
+    # not import `passes` (layer contract), and the authority is defined on
+    # the HIR layer that owns the node shape anyway.
+    from src.hir.nodes import (HirGoto, HirArithmeticIf, HirCall,
+                               CONSTRUCT_BODY_ATTRS)
     for s in hir_stmts:
         if isinstance(s, HirGoto):
             if s.target_label:
@@ -155,26 +165,16 @@ def _hir_scan_goto_targets(hir_stmts: list, targets: set,
                 targets.add(s.pos_label)
         elif isinstance(s, HirCall) and s.alt_return_labels:
             targets.update(s.alt_return_labels)
-        if hasattr(s, 'then_body') and isinstance(s.then_body, list):
-            _hir_scan_goto_targets(s.then_body, targets, assigned_targets)
-        if hasattr(s, 'else_body') and isinstance(s.else_body, list):
-            _hir_scan_goto_targets(s.else_body, targets, assigned_targets)
-        if hasattr(s, 'else_if_blocks') and isinstance(s.else_if_blocks, list):
-            for eif in s.else_if_blocks:
-                if hasattr(eif, 'body') and isinstance(eif.body, list):
-                    _hir_scan_goto_targets(eif.body, targets, assigned_targets)
-        if hasattr(s, 'body') and isinstance(s.body, list):
-            _hir_scan_goto_targets(s.body, targets, assigned_targets)
-        if hasattr(s, 'cases') and isinstance(s.cases, list):
-            for c in s.cases:
-                if hasattr(c, 'body') and isinstance(c.body, list):
-                    _hir_scan_goto_targets(c.body, targets, assigned_targets)
+        for _attr in CONSTRUCT_BODY_ATTRS:
+            _block = getattr(s, _attr, None)
+            if isinstance(_block, list):
+                _hir_scan_goto_targets(_block, targets, assigned_targets)
 
 
 def _fix_entry_array_extents(atype: CppArrayType,
-                             entry_param_names: set,
-                             existing_var_names: set,
-                             static_names: set) -> CppArrayType:
+                             entry_param_names: Set[str],
+                             existing_var_names: Set[str],
+                             static_names: Set[str]) -> CppArrayType:
     """Replace array extents referencing unknown vars with ``"1"``.
 
     For ENTRY functions without certain parent dummy args, array extents
@@ -206,10 +206,13 @@ def _fix_entry_array_extents(atype: CppArrayType,
         is_assumed_shape=atype.is_assumed_shape)
 
 
-def _copy_entry_label_segments(pass_inst, hu, ctx, entry_declared,
-                                 body_index, end_idx, entry_hir_targets,
-                                 _assigned_targets, ename, has_alt_return,
-                                 saved_unit_name) -> List[CppStatement]:
+def _copy_entry_label_segments(pass_inst: Any, hu: HirUnit, ctx: PassContext,
+                                 entry_declared: Dict[str, CppType],
+                                 body_index: int, end_idx: int,
+                                 entry_hir_targets: Set[int],
+                                 _assigned_targets: Dict[str, Set[int]],
+                                 ename: str, has_alt_return: bool,
+                                 saved_unit_name: str) -> List[CppStatement]:
     """Copy GOTO-reachable pre-body/tail label segments into the entry body.
 
     The entry function only contains [body_index, end_idx).  Every GOTO
@@ -254,8 +257,8 @@ def _copy_entry_label_segments(pass_inst, hu, ctx, entry_declared,
     return label_stmts
 
 
-def _entry_label_context(pass_inst, ename, saved_unit_name,
-                         has_alt_return) -> tuple:
+def _entry_label_context(pass_inst: Any, ename: str, saved_unit_name: str,
+                         has_alt_return: bool) -> Tuple[bool, str, str]:
     """Switch to the ENTRY lowering context for copied label segments.
 
     The copied label/tail segments live INSIDE the ENTRY function, so they
@@ -273,7 +276,7 @@ def _entry_label_context(pass_inst, ename, saved_unit_name,
     return saved
 
 
-def _restore_entry_context(pass_inst, saved) -> None:
+def _restore_entry_context(pass_inst: Any, saved: Tuple[bool, str, str]) -> None:
     """Restore the parent-unit lowering context after label copying."""
     pass_inst._current_has_alt_return = saved[0]
     pass_inst._current_unit_name = saved[1]
@@ -281,8 +284,10 @@ def _restore_entry_context(pass_inst, saved) -> None:
     pass_inst._invalidate_lctx()
 
 
-def _reachable_label_closure(hu, body_index, end_idx, entry_hir_targets,
-                             label_positions, assigned_targets) -> set:
+def _reachable_label_closure(hu: HirUnit, body_index: int, end_idx: int,
+                             entry_hir_targets: Set[int],
+                             label_positions: Dict[int, int],
+                             assigned_targets: Dict[str, Set[int]]) -> Set[int]:
     """Phase A: iterative closure of GOTO-reachable label segments.
 
     A copied segment may itself GOTO further labels (a pre-body segment may
@@ -315,8 +320,9 @@ def _reachable_label_closure(hu, body_index, end_idx, entry_hir_targets,
     return reachable
 
 
-def _copy_label_section(pass_inst, hu, ctx, entry_declared, start, end,
-                        label_stmts) -> None:
+def _copy_label_section(pass_inst: Any, hu: HirUnit, ctx: PassContext,
+                        entry_declared: Dict[str, CppType], start: int,
+                        end: int, label_stmts: List[CppStatement]) -> None:
     """Lower and append one label/tail segment range ``[start, end)``."""
     for j in range(start, end):
         s = hu.body[j]
@@ -329,7 +335,8 @@ def _copy_label_section(pass_inst, hu, ctx, entry_declared, start, end,
             else:
                 label_stmts.append(lowered)
 
-def _build_entry_params(entry, hu, ctx, assumed_char_entry_params) -> list:
+def _build_entry_params(entry: HirEntry, hu: HirUnit, ctx: PassContext,
+                        assumed_char_entry_params: Set[str]) -> List[CppParam]:
     entry_params = []
     for hp in entry.params:
         if not hp.name or hp.is_alternate_return:
@@ -338,6 +345,7 @@ def _build_entry_params(entry, hu, ctx, assumed_char_entry_params) -> list:
         is_ac = pname in assumed_char_entry_params
         gs = ctx.global_symbols
         gs_sym = gs.get(pname)
+        ptype: CppType
         if gs_sym and gs_sym.cpp_type:
             ptype = gs_sym.cpp_type
             if gs_sym.is_array and gs_sym.dimensions:
@@ -351,9 +359,9 @@ def _build_entry_params(entry, hu, ctx, assumed_char_entry_params) -> list:
             # default — never hardcode f2c_integer (audit finding 13; a
             # REAL/CHARACTER entry param would get the wrong type).
             unit_impl = ctx.implicit_types.get((hu.file_id, hu.name.lower()), {})
-            ptype = unit_impl.get(pname)
-            if ptype is None:
-                ptype = default_implicit_cpp_type(
+            _impl_ptype = unit_impl.get(pname)
+            ptype = _impl_ptype if _impl_ptype is not None \
+                else default_implicit_cpp_type(
                     pname, ctx.int_width, ctx.real_width)
         # Fixed-length CHARACTER scalar dummy (CHARACTER(n)) reserves the
         # same hidden string-length slot as CHARACTER*(*) — the Fortran ABI
@@ -415,41 +423,53 @@ class _EntryBuild:
     is_func: bool = False
     has_alt_return: bool = False
     ret_type: Optional[CppType] = None
-    entry_params: Optional[list] = None
+    entry_params: List[CppParam] = field(default_factory=list)
 
     # ── Produced by the body/decl/label phases ──
-    entry_declared: Optional[Dict[str, CppType]] = None
+    # Empty-collection defaults (not None): every phase below only ever
+    # *reads* a phase product that an earlier phase wrote, so a factory
+    # default can never silently reach a consumer, while the type stays
+    # exact (the None variant forced a None-guard at every use).
+    entry_declared: Dict[str, CppType] = field(default_factory=dict)
     end_idx: int = 0
     found_alt_return: bool = False
     saved_unit_name: str = ""
-    entry_body: Optional[List[CppStatement]] = None
-    existing_var_names: Optional[Set[str]] = None
-    static_names: Optional[Set[str]] = None
-    entry_param_names: Optional[Set[str]] = None
-    skip_names: Optional[Set[str]] = None
-    inherited_decls: Optional[list] = None
-    inherited_declared: Optional[Dict[str, CppType]] = None
-    entry_implicit_decls: Optional[list] = None
-    label_stmts: Optional[list] = None
-    early_decls: Optional[list] = None
+    entry_body: List[CppStatement] = field(default_factory=list)
+    existing_var_names: Set[str] = field(default_factory=set)
+    static_names: Set[str] = field(default_factory=set)
+    entry_param_names: Set[str] = field(default_factory=set)
+    skip_names: Set[str] = field(default_factory=set)
+    inherited_decls: List[CppStatement] = field(default_factory=list)
+    inherited_declared: Dict[str, CppType] = field(default_factory=dict)
+    entry_implicit_decls: List[CppStatement] = field(default_factory=list)
+    label_stmts: List[CppStatement] = field(default_factory=list)
+    early_decls: List[CppStatement] = field(default_factory=list)
 
 
-def _entry_body_start(hu, body_index) -> int:
+def _entry_body_start(hu: HirUnit, body_index: int) -> int:
     """Clamp a malformed ENTRY body_index to an empty statement range."""
     if body_index < 0 or body_index >= len(hu.body):
         return len(hu.body)
     return body_index
 
 
-def _finalize_entry_params(entry_params, ename, ctx) -> list:
-    """Move hidden ``_f2c_len_`` params last, then pad to max call args."""
+def _finalize_entry_params(entry_params: List[CppParam], ename: str,
+                           ctx: PassContext) -> List[CppParam]:
+    """Move hidden ``_f2c_len_`` params last, then pad to max call args.
+
+    ``ctx`` is the PassContext that every caller holds.  The shared
+    ``finalize_params`` (src/lowering/unit_hir.py) accepts it through the
+    ``CallArgCounts`` Protocol, which both contexts satisfy structurally — it
+    reads only the three call-arg count maps, so requiring a full
+    ``LowerContext`` would have been a claim about the caller that never held.
+    """
     entry_params = ([p for p in entry_params if not is_hidden_len_param(p)]
                     + [p for p in entry_params if is_hidden_len_param(p)])
     finalize_params(entry_params, ename, ctx)
     return entry_params
 
 
-def _entry_common_member_names(hu) -> Set[str]:
+def _entry_common_member_names(hu: HirUnit) -> Set[str]:
     """COMMON member names declared by the parent unit's COMMON statements.
 
     Only these members are bound into COMMON storage for the entry; a LOCAL
@@ -465,8 +485,9 @@ def _entry_common_member_names(hu) -> Set[str]:
     return names
 
 
-def _entry_skip_names(unit_common_member_names, entry_param_names,
-                      static_names) -> Set[str]:
+def _entry_skip_names(unit_common_member_names: Set[str],
+                      entry_param_names: Set[str],
+                      static_names: Set[str]) -> Set[str]:
     """Names never re-declared locally inside the entry function.
 
     Includes safe-identified variants (e.g. C++ keyword 'int' → 'int_')
@@ -476,7 +497,7 @@ def _entry_skip_names(unit_common_member_names, entry_param_names,
     return skip_names_raw | {_safe_ident(n) for n in skip_names_raw}
 
 
-def _entry_assigned_targets(pass_inst) -> Dict[str, Set[int]]:
+def _entry_assigned_targets(pass_inst: Any) -> Dict[str, Set[int]]:
     """Flow-analysis ASSIGN label → target sets (the semantic authority)."""
     _unit_flow = getattr(pass_inst, '_unit_flow', None)
     if _unit_flow:
@@ -484,7 +505,8 @@ def _entry_assigned_targets(pass_inst) -> Dict[str, Set[int]]:
     return {}
 
 
-def _entry_goto_targets(hu, body_index, end_idx, assigned_targets) -> set:
+def _entry_goto_targets(hu: HirUnit, body_index: int, end_idx: int,
+                        assigned_targets: Dict[str, Set[int]]) -> Set[int]:
     """GOTO/alt-return label targets referenced by the entry body range."""
     targets: Set[int] = set()
     _hir_scan_goto_targets(hu.body[body_index:end_idx], targets,
@@ -524,8 +546,16 @@ def _build_entry_locals(b: _EntryBuild) -> None:
     b.inherited_decls, b.inherited_declared = _entry_inherited_decls(
         b.pass_inst, b.hu, b.ctx, b.body_index, b.existing_var_names,
         b.entry_param_names, b.static_names, b.skip_names)
+    # _build_entry_signature ran first and always resolves a concrete type
+    # (_entry_return_type never returns None), so the None branch is
+    # unreachable here; keep the fallback so a future signature change
+    # degrades to the implicit default instead of crashing.
     b.entry_implicit_decls = _entry_implicit_locals(
-        b.hu, b.ctx, b.is_func, b.ret_type, b.existing_var_names,
+        b.hu, b.ctx, b.is_func,
+        b.ret_type if b.ret_type is not None
+        else default_implicit_cpp_type(b.ename, b.ctx.int_width,
+                                       b.ctx.real_width),
+        b.existing_var_names,
         b.entry_param_names, b.static_names, unit_implicit, b.skip_names)
 
 
@@ -643,7 +673,12 @@ def _add_entry_return_var(b: _EntryBuild) -> None:
     has_ret_decl = any(isinstance(s, CppVarDecl) and s.name == ret_var_name
                        for s in b.entry_body)
     if not has_ret_decl:
-        b.entry_body.insert(0, CppVarDecl(name=ret_var_name, type=b.ret_type))
+        # b.ret_type is always resolved by _build_entry_signature (first
+        # phase); the fallback only keeps the declaration well-typed.
+        b.entry_body.insert(0, CppVarDecl(
+            name=ret_var_name,
+            type=b.ret_type if b.ret_type is not None
+            else CppFundamentalType("void", 0)))
 
 
 def _seed_entry_equiv_bases(b: _EntryBuild) -> None:
@@ -831,7 +866,10 @@ def _make_entry_cpp_function(b: _EntryBuild) -> CppFunction:
         b.ret_type = CppFundamentalType(F2C_INTEGER_CTOR, b.ctx.int_width)
     return CppFunction(
         name=func_name,
-        return_type=b.ret_type,
+        # _build_entry_signature always resolves a concrete type; the void
+        # fallback only keeps the node well-typed for a caller that skips it.
+        return_type=b.ret_type if b.ret_type is not None
+        else CppFundamentalType("void", 0),
         params=b.entry_params,
         early_decls=b.early_decls,
         body=b.entry_body,
@@ -839,7 +877,8 @@ def _make_entry_cpp_function(b: _EntryBuild) -> CppFunction:
     )
 
 
-def lower_entry(pass_inst, hu, entry, ctx: PassContext,
+def lower_entry(pass_inst: Any, hu: HirUnit, entry: HirEntry,
+                ctx: PassContext,
                 declared: Dict[str, CppType],
                 common_blocks: List[CppCommonBlock],
                 equiv_groups: List[list],
@@ -878,7 +917,8 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     _add_entry_trailing_return(b)
     return _make_entry_cpp_function(b)
 
-def _entry_return_type(hu, entry, ctx) -> CppType:
+def _entry_return_type(hu: HirUnit, entry: HirEntry,
+                       ctx: PassContext) -> CppType:
     """Resolve the C++ return type for an ENTRY point.
 
     Prefers the entry's own symbol-table type (DeclResolutionPass), then the
@@ -890,6 +930,8 @@ def _entry_return_type(hu, entry, ctx) -> CppType:
         return CppFundamentalType("void", 0)
     ename = entry.name.lower()
     gs = ctx.global_symbols
+    # Every branch below assigns a CppType; `hu.return_type` is only used
+    # when it is truthy (an absent type is the empty/None HIR default).
     ret_type = hu.return_type if hu.return_type else None
     if ret_type is None:
         parent_gs = gs.get(hu.name.lower())
@@ -900,10 +942,12 @@ def _entry_return_type(hu, entry, ctx) -> CppType:
     gs_sym = gs.get(ename)
     if gs_sym and gs_sym.cpp_type:
         ret_type = gs_sym.cpp_type
-    return ret_type
+    result: CppType = ret_type if ret_type is not None \
+        else CppFundamentalType("void", 0)
+    return result
 
 
-def _entry_assumed_char_params(hu, entry) -> set:
+def _entry_assumed_char_params(hu: HirUnit, entry: HirEntry) -> Set[str]:
     """Collect CHARACTER*(*) entry params needing hidden ``_f2c_len_`` params.
 
     The parent body's ``CHARACTER*(*)`` declarations are the authority for
@@ -921,7 +965,7 @@ def _entry_assumed_char_params(hu, entry) -> set:
     return assumed_char_entry_params
 
 
-def _entry_body_range(hu, body_index):
+def _entry_body_range(hu: HirUnit, body_index: int) -> Tuple[int, bool]:
     """Return (end_idx, found_alt_return) for the entry's own body section.
 
     Each ENTRY section terminates at the next HirReturn; the range excludes
@@ -934,8 +978,9 @@ def _entry_body_range(hu, body_index):
     end_idx = len(hu.body)
     _found_alt_return = False
     for i in range(body_index, len(hu.body)):
-        if isinstance(hu.body[i], _HirReturn):
-            _hr = hu.body[i]
+        _stmt = hu.body[i]
+        if isinstance(_stmt, _HirReturn):
+            _hr = _stmt
             if _hr.alternate_index > 0 or _hr.alternate_var:
                 end_idx = i + 1  # include this alt return in the body
                 _found_alt_return = True
@@ -945,9 +990,10 @@ def _entry_body_range(hu, body_index):
     return end_idx, _found_alt_return
 
 
-def _lower_entry_body(pass_inst, hu, ctx, entry_declared, body_index, end_idx,
-                      ename, has_alt_return, saved_unit_name
-                      ) -> List[CppStatement]:
+def _lower_entry_body(pass_inst: Any, hu: HirUnit, ctx: PassContext,
+                      entry_declared: Dict[str, CppType], body_index: int,
+                      end_idx: int, ename: str, has_alt_return: bool,
+                      saved_unit_name: str) -> List[CppStatement]:
     """Lower HIR statements [body_index, end_idx) as the ENTRY body.
 
     Sets the ENTRY lowering context (unit name, parent unit, alt-return
@@ -982,8 +1028,11 @@ def _lower_entry_body(pass_inst, hu, ctx, entry_declared, body_index, end_idx,
     return entry_body
 
 
-def _entry_inherited_decls(pass_inst, hu, ctx, body_index, existing_var_names,
-                           entry_param_names, static_names, skip_names):
+def _entry_inherited_decls(pass_inst: Any, hu: HirUnit, ctx: PassContext,
+                           body_index: int, existing_var_names: Set[str],
+                           entry_param_names: Set[str], static_names: Set[str],
+                           skip_names: Set[str]
+                           ) -> Tuple[List[CppStatement], Dict[str, CppType]]:
     """Lower pre-ENTRY HirDeclarations into inherited local declarations.
 
     Declarations before the entry point are shared with the parent function.
@@ -1017,9 +1066,12 @@ def _entry_inherited_decls(pass_inst, hu, ctx, body_index, existing_var_names,
     return inherited_decls, inherited_declared
 
 
-def _entry_implicit_locals(hu, ctx, is_func, ret_type,
-                           existing_var_names, entry_param_names, static_names,
-                           unit_implicit, skip_names) -> List[CppStatement]:
+def _entry_implicit_locals(hu: HirUnit, ctx: PassContext, is_func: bool,
+                           ret_type: CppType,
+                           existing_var_names: Set[str],
+                           entry_param_names: Set[str], static_names: Set[str],
+                           unit_implicit: Dict[str, Any],
+                           skip_names: Set[str]) -> List[CppStatement]:
     """Build implicit-typing local declarations for the entry body.
 
     Also adds the parent function's return variable and inherited parent
@@ -1047,9 +1099,13 @@ def _entry_implicit_locals(hu, ctx, is_func, ret_type,
     return entry_implicit_decls
 
 
-def _entry_implicit_unit_vars(hu, ctx, existing_var_names, entry_param_names,
-                              static_names, unit_implicit, skip_names,
-                              parent_func_name) -> List[CppStatement]:
+def _entry_implicit_unit_vars(hu: HirUnit, ctx: PassContext,
+                              existing_var_names: Set[str],
+                              entry_param_names: Set[str],
+                              static_names: Set[str],
+                              unit_implicit: Dict[str, Any],
+                              skip_names: Set[str],
+                              parent_func_name: str) -> List[CppStatement]:
     """Implicit-typed locals for the entry body from the unit's IMPLICIT map.
 
     Function/entry names are skipped — they are return variables, not
@@ -1073,7 +1129,10 @@ def _entry_implicit_unit_vars(hu, ctx, existing_var_names, entry_param_names,
                 and vname_lower not in static_names
                 and safe_name.lower() not in static_names):
             cpp_type = gs_sym.cpp_type if gs_sym else None
-            if is_void_cpp_type(cpp_type):
+            # `is_void_cpp_type(None)` is True, so the explicit None check is
+            # the same decision — and it narrows the type for the branches
+            # below (is_void_cpp_type is a plain predicate, not a TypeGuard).
+            if cpp_type is None or is_void_cpp_type(cpp_type):
                 continue
             if gs_sym and gs_sym.is_array and gs_sym.dimensions:
                 if isinstance(cpp_type, CppArrayType):
@@ -1093,15 +1152,20 @@ def _entry_implicit_unit_vars(hu, ctx, existing_var_names, entry_param_names,
     return decls
 
 
-def _entry_inherited_param_locals(hu, ctx, existing_var_names,
-                                  entry_param_names, static_names,
-                                  skip_names) -> List[CppStatement]:
+def _entry_inherited_param_locals(hu: HirUnit, ctx: PassContext,
+                                  existing_var_names: Set[str],
+                                  entry_param_names: Set[str],
+                                  static_names: Set[str],
+                                  skip_names: Set[str]) -> List[CppStatement]:
     """Inherit parent dummies as entry function-local declarations.
 
     An ENTRY shares the parent's dummy scope, so inherited params that are
     not already declared locally are re-declared inside the entry function.
     ``existing_var_names`` is updated in place.
     """
+    # Every element built below is a CppVarDecl; the declared return type is
+    # the base CppStatement so the result concatenates with the other
+    # declaration groups (a list is invariant, so CppVarDecl would not do).
     decls: List[CppStatement] = []
     gs = ctx.global_symbols
 
@@ -1110,7 +1174,12 @@ def _entry_inherited_param_locals(hu, ctx, existing_var_names,
         pname = hp.name.lower()
         if not pname or pname in skip_names or pname in existing_var_names:
             continue
-        ptype = hp.cpp_type
+        _hp_type = hp.cpp_type
+        # hp.cpp_type is Optional: an undeclared param's implicit type is
+        # resolved below (is_void_cpp_type(None) is True, so the guard
+        # admits the untyped case — and narrows it here).
+        ptype: CppType = _hp_type if _hp_type is not None \
+            else CppFundamentalType("void", 0)
         if is_void_cpp_type(ptype):
             gs_sym = gs.get(pname)
             if gs_sym and gs_sym.cpp_type:
@@ -1119,9 +1188,9 @@ def _entry_inherited_param_locals(hu, ctx, existing_var_names,
                 # Undeclared inherited param: implicit typing (audit 13).
                 unit_impl = ctx.implicit_types.get(
                     (hu.file_id, hu.name.lower()), {})
-                ptype = unit_impl.get(pname)
-                if ptype is None:
-                    ptype = default_implicit_cpp_type(
+                _impl = unit_impl.get(pname)
+                ptype = _impl if _impl is not None else \
+                    default_implicit_cpp_type(
                         pname, ctx.int_width, ctx.real_width)
         # Use cpp_name from DeclResolutionPass when available, fall back to
         # safe_ident for C++ keyword safety.
@@ -1144,7 +1213,9 @@ def _entry_inherited_param_locals(hu, ctx, existing_var_names,
     return decls
 
 
-def _order_entry_decls(entry_implicit_decls, inherited_decls):
+def _order_entry_decls(entry_implicit_decls: List[CppStatement],
+                       inherited_decls: List[CppStatement]
+                       ) -> Tuple[List[CppStatement], List[CppStatement]]:
     """Order the entry's leading declarations: scalars before arrays.
 
     A parent dummy array (e.g. A(N,M)) may use scalar dim vars (N,M) that
@@ -1152,11 +1223,14 @@ def _order_entry_decls(entry_implicit_decls, inherited_decls):
     that reference them regardless of which group each declaration belongs to.
     """
     from src.cpp_ir.cpp_types import CppArrayType as _CppArrTypeCheck
-    _lead_decls = entry_implicit_decls + inherited_decls
-    _non_arr_decls = [d for d in _lead_decls
-                      if not (isinstance(d, CppVarDecl)
-                              and isinstance(d.type, _CppArrTypeCheck))]
-    _arr_decls = [d for d in _lead_decls
-                  if isinstance(d, CppVarDecl)
-                  and isinstance(d.type, _CppArrTypeCheck)]
+    _lead_decls: List[CppStatement] = list(entry_implicit_decls) \
+        + list(inherited_decls)
+    _non_arr_decls: List[CppStatement] = [
+        d for d in _lead_decls
+        if not (isinstance(d, CppVarDecl)
+                and isinstance(d.type, _CppArrTypeCheck))]
+    _arr_decls: List[CppStatement] = [
+        d for d in _lead_decls
+        if isinstance(d, CppVarDecl)
+        and isinstance(d.type, _CppArrTypeCheck)]
     return _non_arr_decls, _arr_decls

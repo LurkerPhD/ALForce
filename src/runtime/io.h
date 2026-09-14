@@ -36,9 +36,9 @@ namespace f2c {
 // output / input (6 / 5 — the gfortran/ifort values this runtime implements
 // in the write/read unit dispatch).  Referenced by generated code when a
 // program USEs, INTRINSIC :: ISO_FORTRAN_ENV and writes to error_unit.
-constexpr f2c_integer error_unit  = 0;
-constexpr f2c_integer output_unit = 6;
-constexpr f2c_integer input_unit  = 5;
+constexpr f2c_i4 error_unit  = 0;
+constexpr f2c_i4 output_unit = 6;
+constexpr f2c_i4 input_unit  = 5;
 
 // Forward declarations needed by this header
 template<typename Func> struct implied_do;
@@ -60,21 +60,17 @@ inline void _append_uint(std::string& s, unsigned v) {
     s.append(w, (size_t)(e - w));
 }
 inline std::string fortran_format_to_scanf(const char* fmt) {
-#ifdef F2C_INTEGER_IS_I8
-    if (!fmt || !*fmt) return "%ld";
-#else
+    // No format string means a default-kind INTEGER read.  The caller's own
+    // type decides the specifier — f2c_i4 is int32_t, f2c_i8 is int64_t.
     if (!fmt || !*fmt) return "%d";
-#endif
     std::string result;
     // Each edit descriptor expands to a %-spec ~2-4x its Fortran text, so
     // reserve ahead to avoid reallocation during the repeated appends below.
     if (fmt) result.reserve(std::strlen(fmt) * 3 + 8);
-    // Determine the correct integer scanf format for this platform
-#ifdef F2C_INTEGER_IS_I8
-    std::string int_fmt = "%ld";  // LP64: long = 64-bit
-#else
+    // Integer scanf specifier.  f2c_i4 (int32_t) and f2c_i8 (int64_t) are
+    // distinct types, so the 8-byte form is selected per type below rather
+    // than from a build-time default-kind macro.
     std::string int_fmt = "%d";
-#endif
     const char* p = fmt;
     if (*p == '(') p++;
     while (*p && *p != ')') {
@@ -185,7 +181,9 @@ struct open_builder {
     // Start above the preconnected console units (0/5/6, see
     // UnitManager::is_preconnected) and any low units a program may have
     // opened explicitly, with headroom for hand-picked units.
-    open_builder& newunit(f2c_integer& v) {
+    // NEWUNIT's target is the file's default INTEGER (f2c_i4 or f2c_i8).
+    template<typename V>
+    open_builder& newunit(V& v) {
         for (int u = 10; u < 1000; u++) {
             if (!f2c::units().is_connected(u)) {
                 unit = u;
@@ -739,15 +737,24 @@ struct read_builder {
 
     bool _is_stream() const {
         if (unit_num <= 0) return false;
-        try { auto& _i = units().get_info(unit_num); return strcasecmp(_i.access.c_str(), "STREAM") == 0; }
+        try { return units().get_info(unit_num).is_stream; }
         catch (...) { return false; }
     }
 
     // ── Formatted constructor ──
-    read_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) { _record_buf[0] = '\0'; _record_offset = 0; _record_len = 0; _blank_mode = 0; _scale_factor = 0; _init_pread_base(); }
+    read_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) { _record_buf[0] = '\0'; _record_offset = 0; _record_len = 0; _blank_mode = 0; _scale_factor = 0; _mark_transfer(); _init_pread_base(); }
 
     // ── List-directed constructor ──
-    explicit read_builder(FILE* f, int u = 0) : fp(f), unit_num(u) { _record_buf[0] = '\0'; _record_len = 0; _init_pread_base(); }
+    explicit read_builder(FILE* f, int u = 0) : fp(f), unit_num(u) { _record_buf[0] = '\0'; _record_len = 0; _mark_transfer(); _init_pread_base(); }
+
+    // A READ is a data transfer: it ends the "just rewound, still at BOF"
+    // state that INQUIRE(POS=) reports as character 1 (round-26 audit O3).
+    // Constructing the builder IS the transfer — the conversion emits
+    // `f2c::read(u,fmt), vars...`, and a READ on an unopened unit still
+    // counts as the failed attempt gfortran sees.
+    void _mark_transfer() {
+        if (unit_num > 0) units().clear_rewind_pos(unit_num);
+    }
 
     // ── Internal-source formatted constructor ──
     // Formatted READ from an in-memory CHARACTER buffer (the ``sscanf``
@@ -1272,7 +1279,7 @@ struct read_builder {
     }
 
     read_builder&& rec(int r) { rec_num = r; return std::move(*this); }
-    read_builder&& pos(f2c_integer p) { 
+    read_builder&& pos(f2c_i4 p) { 
         // Fortran stream POS= is 1-based byte position → C: seek to (p-1)
         if (fp && p > 0) { fseeko(fp, (off_t)(p - 1), SEEK_SET); clearerr(fp); }
         return std::move(*this); 
@@ -1997,23 +2004,17 @@ struct read_builder {
             if constexpr (is_fstring<T>::value) {
                 std::memset(val.data(), ' ', val.capacity());
                 n = fscanf(fp, "%s", val.data());
-            } else if constexpr (std::is_same_v<T, f2c_integer>)
-#ifdef F2C_INTEGER_IS_I8
-                n = fscanf(fp, "%ld", &val);
-#else
+            } else if constexpr (std::is_same_v<T, f2c_i4>)
                 n = fscanf(fp, "%d", &val);
-#endif
+            else if constexpr (std::is_same_v<T, f2c_i8>)
+                n = fscanf(fp, "%lld", (long long*)&val);
             else if constexpr (std::is_same_v<T, int>)
                 n = fscanf(fp, "%d", &val);
-            else if constexpr (std::is_same_v<T, f2c_real>)
-#ifdef F2C_REAL_IS_DOUBLE
-                n = fscanf(fp, "%lf", &val);
-#else
+            else if constexpr (std::is_same_v<T, f2c_r4>)
                 n = fscanf(fp, "%f", &val);
-#endif
             else if constexpr (std::is_same_v<T, float>)
                 n = fscanf(fp, "%f", &val);
-            else if constexpr (std::is_same_v<T, f2c_double> || std::is_same_v<T, double>)
+            else if constexpr (std::is_same_v<T, f2c_r8> || std::is_same_v<T, double>)
                 n = fscanf(fp, "%lf", &val);
             else
                 n = fscanf(fp, "%s", reinterpret_cast<char*>(&val));
@@ -2289,8 +2290,7 @@ inline read_builder read(int unit) {
     auto r = read_builder(units().get_fp(unit), unit);
     // Auto-detect unformatted mode from unit info
     try {
-        auto& _i = units().get_info(unit);
-        if (strcasecmp(_i.form.c_str(), "UNFORMATTED") == 0)
+        if (units().get_info(unit).is_unformatted)
             r.is_unformatted = true;
     } catch (...) {}
     return r;
@@ -2300,16 +2300,16 @@ inline read_builder read(int unit) {
 // Fortran:  INTEGER FRMT(10);  READ(U, FRMT, ERR=...) BUF
 // C++:      f2c::read(7, frmt), buf;
 // The format characters are packed into the integer array words by
-// f2c::hollerith<f2c_integer>; decode the bytes back into a format
+// f2c::hollerith<f2c_i4>; decode the bytes back into a format
 // string.  Mirrors the WRITE-side overloads in write.h.
 template<int N>
-inline read_builder read(int unit, const f2c::arr<f2c_integer, N>& fmt_arr) {
+inline read_builder read(int unit, const f2c::arr<f2c_i4, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
         uint64_t val = static_cast<uint64_t>(fmt_arr[ai]);
-        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_integer)); ++bi) {
+        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_i4)); ++bi) {
             char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
             if (c == '\0') break;
             _fmt_buf.push_back(c);
@@ -2323,15 +2323,52 @@ inline read_builder read(int unit, const f2c::arr<f2c_integer, N>& fmt_arr) {
     return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
-// ── Hollerith format from fixed_arr<f2c_integer> (SAVE-local format arr) ──
+// A Hollerith format array whose element type is the file's DEFAULT INTEGER
+// (f2c_i8 under -i8).  The element WIDTH is not the character count: a 4H
+// constant packed into an 8-byte element leaves the remaining bytes as
+// SPACES, and emitting those pads the format with stray blanks —
+// `(I4,` + 4 pads + `1X,F` + 4 pads ... no longer decodes as the Fortran
+// source wrote it, and the READ fails (gap_read_int_array_format).  A
+// Hollerith constant's characters therefore run up to the first pad or NUL,
+// whichever comes first, and the array's trailing all-blank elements
+// contribute nothing.
+template<typename E, int N,
+         typename std::enable_if<!std::is_same<E, f2c_i4>::value, int>::type = 0>
+inline read_builder read(int unit, const f2c::arr<E, N>& fmt_arr) {
+    // The buffer must OUTLIVE the returned builder: read_builder holds a
+    // `const char* fmt` borrowed pointer (see its constructor) and the parse
+    // happens when the statement's items are read, after this function has
+    // returned.  A local std::string left that pointer dangling and the READ
+    // silently produced zeros.  thread_local, like the fixed_arr overload
+    // below; a Fortran READ statement's format does not nest.
+    static thread_local std::string buf;
+    buf.clear();
+    // operator[] is the 0-based flat accessor (operator() is the 1-based
+    // Fortran one); the WRITE-side decoder uses it the same way.  Using the
+    // 1-based form here skipped the last element and read one past the end.
+    int cap = fmt_arr.capacity();
+    for (int ai = 0; ai < cap; ++ai) {
+        unsigned char raw[sizeof(E)];
+        E e = fmt_arr[ai];
+        std::memcpy(raw, &e, sizeof(E));
+        int nc = 0;
+        while (nc < static_cast<int>(sizeof(E)) && raw[nc] != '\0' && raw[nc] != ' ')
+            ++nc;
+        if (nc == 0) continue;   // an all-blank element is padding, not format
+        for (int bi = 0; bi < nc; ++bi) buf.push_back(static_cast<char>(raw[bi]));
+    }
+    return read(unit, buf.c_str());
+}
+
+// ── Hollerith format from fixed_arr<f2c_i4> (SAVE-local format arr) ──
 template<int N>
-inline read_builder read(int unit, const f2c::fixed_arr<f2c_integer, N>& fmt_arr) {
+inline read_builder read(int unit, const f2c::fixed_arr<f2c_i4, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
         uint64_t val = static_cast<uint64_t>(fmt_arr[ai]);
-        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_integer)); ++bi) {
+        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_i4)); ++bi) {
             char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
             if (c == '\0') break;
             _fmt_buf.push_back(c);
@@ -2348,17 +2385,17 @@ inline read_builder read(int unit, const f2c::fixed_arr<f2c_integer, N>& fmt_arr
 // ── Hollerith format from REAL array ──
 // NASTRAN stores format strings in REAL arrays (FF(1)=4H(I5): the
 // characters are packed into the REAL bit pattern by f2c::hollerith
-// <f2c_real>).  Decode the bytes back into a format string.
+// <f2c_r4>).  Decode the bytes back into a format string.
 template<int N>
-inline read_builder read(int unit, const f2c::arr<f2c_real, N>& fmt_arr) {
+inline read_builder read(int unit, const f2c::arr<f2c_r4, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        f2c_real fval = fmt_arr[ai];
-        char bytes[sizeof(f2c_real)];
-        std::memcpy(bytes, &fval, sizeof(f2c_real));
-        for (size_t bi = 0; bi < sizeof(f2c_real); ++bi) {
+        f2c_r4 fval = fmt_arr[ai];
+        char bytes[sizeof(f2c_r4)];
+        std::memcpy(bytes, &fval, sizeof(f2c_r4));
+        for (size_t bi = 0; bi < sizeof(f2c_r4); ++bi) {
             char c = bytes[bi];
             if (c == '\0') break;
             _fmt_buf.push_back(c);
@@ -2372,17 +2409,17 @@ inline read_builder read(int unit, const f2c::arr<f2c_real, N>& fmt_arr) {
     return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
-// ── Hollerith format from fixed_arr<f2c_real> (SAVE-local REAL format arr) ──
+// ── Hollerith format from fixed_arr<f2c_r4> (SAVE-local REAL format arr) ──
 template<int N>
-inline read_builder read(int unit, const f2c::fixed_arr<f2c_real, N>& fmt_arr) {
+inline read_builder read(int unit, const f2c::fixed_arr<f2c_r4, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        f2c_real fval = fmt_arr[ai];
-        char bytes[sizeof(f2c_real)];
-        std::memcpy(bytes, &fval, sizeof(f2c_real));
-        for (size_t bi = 0; bi < sizeof(f2c_real); ++bi) {
+        f2c_r4 fval = fmt_arr[ai];
+        char bytes[sizeof(f2c_r4)];
+        std::memcpy(bytes, &fval, sizeof(f2c_r4));
+        for (size_t bi = 0; bi < sizeof(f2c_r4); ++bi) {
             char c = bytes[bi];
             if (c == '\0') break;
             _fmt_buf.push_back(c);
@@ -2498,10 +2535,13 @@ inline read_builder sscanf(const fstring_dyn& buf, const char* fmt = nullptr) {
 // ═══════════════════════════════════════════════════════════════
 struct inquire_unit_builder {
     int unit;
-    f2c_logical* exist_   = nullptr;
-    f2c_logical* opened_  = nullptr;
-    int*  number_  = nullptr;
-    f2c_logical* named_   = nullptr;
+    f2c::detail::logical_sink exist_;
+    f2c::detail::logical_sink opened_;
+    // INQUIRE targets are the declared variable's own type (f2c_i4 or
+    // f2c_i8), never a build-time default kind, so bind a writer chosen
+    // from the type at the call site instead of an int*.
+    f2c::detail::int_sink number_;
+    f2c::detail::logical_sink named_;
     char* name_    = nullptr;
     int   name_len = 0;
     char* access_      = nullptr;
@@ -2516,8 +2556,27 @@ struct inquire_unit_builder {
     int   formatted_len = 0;
     char* form_         = nullptr;
     int   form_len      = 0;
-    int*  recl_    = nullptr;
-    int*  nextrec_ = nullptr;
+    // Round-25 audit, F4: the four CHARACTER-valued queries.  OPEN already
+    // carried the same four; INQUIRE had no sink for them, so the emitted
+    // call could not have set them even once the IR carried the names.
+    char* action_       = nullptr;
+    int   action_len    = 0;
+    char* position_     = nullptr;
+    int   position_len  = 0;
+    char* delim_        = nullptr;
+    int   delim_len     = 0;
+    char* pad_          = nullptr;
+    int   pad_len       = 0;
+    // Round-26 audit, R26-7: UNFORMATTED= and STREAM= are CHARACTER queries
+    // like FORMATTED=; only FORMATTED had a sink.
+    char* unformatted_  = nullptr;
+    int   unformatted_len = 0;
+    char* stream_       = nullptr;
+    int   stream_len    = 0;
+    f2c::detail::int_sink recl_;
+    f2c::detail::int_sink nextrec_;
+    f2c::detail::int_sink pos_;
+    f2c::detail::int_sink size_;
     iostat_var iostat_ptr_;
     bool _executed = false;
     bool _ok = true;
@@ -2526,24 +2585,33 @@ struct inquire_unit_builder {
     inquire_unit_builder(const inquire_unit_builder&) = delete;
     inquire_unit_builder& operator=(const inquire_unit_builder&) = delete;
 
-    inquire_unit_builder& exist(bool& v)     { exist_  = reinterpret_cast<f2c_logical*>(&v); return *this; }
-    inquire_unit_builder& exist(f2c_logical& v) { exist_ = &v; return *this; }
-    inquire_unit_builder& opened(bool& v)    { opened_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
-    inquire_unit_builder& opened(f2c_logical& v) { opened_ = &v; return *this; }
-    inquire_unit_builder& number(int& v)     { number_ = &v; return *this; }
-#ifdef F2C_INTEGER_IS_I8
-    inquire_unit_builder& number(f2c_integer& v) { number_ = reinterpret_cast<int*>(&v); return *this; }
-#endif
-    inquire_unit_builder& named(bool& v)     { named_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
-    inquire_unit_builder& named(f2c_logical& v) { named_ = &v; return *this; }
-    inquire_unit_builder& recl(int& v)       { recl_ = &v; return *this; }
-#ifdef F2C_INTEGER_IS_I8
-    inquire_unit_builder& recl(f2c_integer& v) { recl_ = reinterpret_cast<int*>(&v); return *this; }
-#endif
-    inquire_unit_builder& nextrec(int& v)    { nextrec_ = &v; return *this; }
-#ifdef F2C_INTEGER_IS_I8
-    inquire_unit_builder& nextrec(f2c_integer& v) { nextrec_ = reinterpret_cast<int*>(&v); return *this; }
-#endif
+    inquire_unit_builder& exist(bool& v)     { exist_.bind(v); return *this; }
+    inquire_unit_builder& exist(f2c_l4& v) { exist_.bind(v); return *this; }
+    inquire_unit_builder& exist(f2c_l8& v) { exist_.bind(v); return *this; }
+    inquire_unit_builder& opened(bool& v)     { opened_.bind(v); return *this; }
+    inquire_unit_builder& opened(f2c_l4& v) { opened_.bind(v); return *this; }
+    inquire_unit_builder& opened(f2c_l8& v) { opened_.bind(v); return *this; }
+    // f2c_i4 IS int, so a number(f2c_i4&) overload would redefine this one;
+    // f2c_i8 is a distinct type and needs its own.
+    inquire_unit_builder& number(int& v)     { number_.bind(v); return *this; }
+    inquire_unit_builder& number(f2c_i8& v)  { number_.bind(v); return *this; }
+    // (f2c_i4 IS int, so a number(f2c_i4&) overload would redefine the
+    // int one above.  The generated code's NUMBER= target is always the
+    // session's default integer, which under -i8 is f2c_i8 — handled by a
+    // widening path in the assignment, not by a separate overload.)
+    inquire_unit_builder& named(bool& v)     { named_.bind(v); return *this; }
+    inquire_unit_builder& named(f2c_l4& v) { named_.bind(v); return *this; }
+    inquire_unit_builder& named(f2c_l8& v) { named_.bind(v); return *this; }
+    // f2c_i4 IS int, so these cover both spellings.
+    inquire_unit_builder& recl(int& v)      { recl_.bind(v); return *this; }
+    inquire_unit_builder& recl(f2c_i8& v)   { recl_.bind(v); return *this; }
+    inquire_unit_builder& nextrec(int& v)      { nextrec_.bind(v); return *this; }
+    inquire_unit_builder& nextrec(f2c_i8& v)   { nextrec_.bind(v); return *this; }
+    // POS=/SIZE= queries (round-24 audit, F-8).
+    inquire_unit_builder& pos(int& v)          { pos_.bind(v); return *this; }
+    inquire_unit_builder& pos(f2c_i8& v)       { pos_.bind(v); return *this; }
+    inquire_unit_builder& size(int& v)         { size_.bind(v); return *this; }
+    inquire_unit_builder& size(f2c_i8& v)      { size_.bind(v); return *this; }
     inquire_unit_builder& name(char* buf, int len)   { name_ = buf; name_len = len; return *this; }
     inquire_unit_builder& access(char* buf, int len) { access_ = buf; access_len = len; return *this; }
     inquire_unit_builder& sequential(char* buf, int len) { sequential_ = buf; sequential_len = len; return *this; }
@@ -2551,6 +2619,14 @@ struct inquire_unit_builder {
     inquire_unit_builder& blank(char* buf, int len)  { blank_ = buf; blank_len = len; return *this; }
     inquire_unit_builder& formatted(char* buf, int len) { formatted_ = buf; formatted_len = len; return *this; }
     inquire_unit_builder& form(char* buf, int len)      { form_ = buf; form_len = len; return *this; }
+    // Round-25 audit, F4.
+    inquire_unit_builder& action(char* buf, int len)    { action_ = buf; action_len = len; return *this; }
+    inquire_unit_builder& position(char* buf, int len)  { position_ = buf; position_len = len; return *this; }
+    inquire_unit_builder& delim(char* buf, int len)     { delim_ = buf; delim_len = len; return *this; }
+    inquire_unit_builder& pad(char* buf, int len)       { pad_ = buf; pad_len = len; return *this; }
+    // Round-26 audit, R26-7.
+    inquire_unit_builder& unformatted(char* buf, int len) { unformatted_ = buf; unformatted_len = len; return *this; }
+    inquire_unit_builder& stream(char* buf, int len)      { stream_ = buf; stream_len = len; return *this; }
     template<typename T>
     inquire_unit_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
 
@@ -2567,10 +2643,10 @@ struct inquire_unit_builder {
         _executed = true;
         auto& info = units().get_info(unit);
         _ok = true;
-        if (exist_)  *exist_  = f2c_logical(info.fp != nullptr ? -1 : 0);
-        if (opened_) *opened_ = f2c_logical(info.is_open ? -1 : 0);
-        if (number_) *number_ = unit;
-        if (named_)  *named_  = f2c_logical(!info.filename.empty() ? -1 : 0);
+        exist_.assign(info.fp != nullptr);
+        opened_.assign(info.is_open);
+        number_.assign(unit);
+        named_.assign(!info.filename.empty());
         if (name_ && name_len > 0)
             _inq_copy(name_, name_len, info.filename);
         if (access_ && access_len > 0) {
@@ -2593,30 +2669,101 @@ struct inquire_unit_builder {
         }
         if (blank_ && blank_len > 0)
             _inq_copy(blank_, blank_len, "NULL");
-        if (recl_) {
+        if (recl_.bound()) {
             auto& info2 = units().get_info(unit);
             // info.recl is stored byte-normalized only for UNFORMATTED
             // connections (× RECL unit); FORMATTED RECL is in characters
             // (== bytes) and stored as-is.  INQUIRE(RECL=) must answer in
             // the user's original unit.
-            bool _unf = (strcasecmp(info2.form.c_str(), "UNFORMATTED") == 0);
-            *recl_ = info2.recl / (_unf ? f2c_unformatted_recl_unit() : 1);
-            if (*recl_ <= 0) *recl_ = 40;  // default from test case
+            bool _unf = info2.is_unformatted;
+            recl_.assign(info2.recl / (_unf ? f2c_unformatted_recl_unit() : 1));
+            if (recl_.value() <= 0) recl_.assign(40);  // default from test case
         }
-        if (nextrec_) {
-            // For DIRECT access files, compute next record from file position
-            int reclen = info.recl > 0 ? info.recl : 1;
-            long pos = info.fp ? ftell(info.fp) : 0;
-            if (pos > 0 && reclen > 0) {
-                *nextrec_ = (int)(pos / reclen) + 1;
+        if (nextrec_.bound()) {
+            // NEXTREC is defined only for DIRECT access (F2018 12.11.1);
+            // gfortran answers 0 on a SEQUENTIAL or STREAM connection at every
+            // state — just opened, after a read, after REWIND.  The previous
+            // form (ftell/recl + 1) answered a record number for every
+            // connection, i.e. 1/6/11 where gfortran answers 0 (round-26
+            // audit O3).
+            std::string acc2 = info.access;
+            for (auto& c : acc2) c = toupper((unsigned char)c);
+            if (acc2 != "DIRECT") {
+                nextrec_.assign(0);
             } else {
-                *nextrec_ = 1;
+                int reclen = info.recl > 0 ? info.recl : 1;
+                long pos = info.fp ? ftell(info.fp) : 0;
+                nextrec_.assign((int)(pos / reclen) + 1);
             }
+        }
+        // POS=/SIZE= (round-24 audit, F-8).  POS is the current stream
+        // position in the connection's own units (1-based characters for a
+        // FORMATTED stream, as gfortran reports it); SIZE is the total
+        // length.  Both read UnitInfo directly — no new cached state.
+        if (pos_.bound()) {
+            // POS= is the position of the last data transfer, NOT the 1-based
+            // stream offset: gfortran answers 0 before any I/O and the byte
+            // offset AFTER it (verified: 0 before a READ, 4 after reading
+            // 'ABCD' from a 21-byte file).
+            //
+            // ftell() alone is wrong because the read path buffers deeply: it
+            // sits at EOF (21) while the program has consumed only 4.  The
+            // runtime already tracks the logical offset it has consumed
+            // (``read_offset``, the same value the adopted-read bridge
+            // publishes), so that is the authority; ftell is the fallback for
+            // a unit the runtime does not track.
+            auto& in4 = units().get_info(unit);
+            std::string acc5 = in4.access;
+            for (auto& c : acc5) c = toupper((unsigned char)c);
+            long long here = units().adopted_read_offset(unit);
+            if (in4.fp) {
+                long t = ftell(in4.fp);
+                // ftell is 0-based and, for the read path, sits at EOF where
+                // the runtime has consumed only part of the file — so it is
+                // the fallback, never the authority (see io.h read_builder).
+                if (here <= 0) here = (t < 0) ? 0 : (long long)t;
+                (void)t;
+            }
+            // STREAM: POS is the position of the NEXT character, 1-based
+            // (F2018 12.11.1).  A fresh stream is at 1, and n characters
+            // written leave it at n+1.
+            if (acc5 == "STREAM") here += 1;
+            // A sequential connection that has just been rewound sits at
+            // character 1 of record 1, not at byte offset 0.
+            else if (units().at_rewind_pos(unit)) here = 1;
+            pos_.assign(here);
+        }
+        if (size_.bound()) {
+            auto& in5 = units().get_info(unit);
+            long end = 0;
+            if (in5.fp) {
+                long cur = ftell(in5.fp);
+                if (fseek(in5.fp, 0, SEEK_END) == 0) end = ftell(in5.fp);
+                if (cur >= 0) fseek(in5.fp, cur, SEEK_SET);   // restore
+            }
+            if (end < 0) end = 0;
+            size_.assign((long long)end);
         }
         if (formatted_ && formatted_len > 0) {
             auto& info3 = units().get_info(unit);
-            std::string val = (info3.form == "UNFORMATTED") ? "NO" : "YES";
+            std::string val = info3.is_open
+                ? ((info3.form == "UNFORMATTED") ? "NO" : "YES")
+                : "UNKNOWN";
             _inq_copy(formatted_, formatted_len, val);
+        }
+        // Round-26 audit, R26-7.  UNFORMATTED= and STREAM= are the same
+        // question a third time; both come from the connection.  STREAM is
+        // NO for every unit this runtime opens (it never opens ACCESS=STREAM),
+        // and UNKNOWN when the unit is not connected — matching gfortran.
+        if (unformatted_ && unformatted_len > 0) {
+            auto& info6 = units().get_info(unit);
+            std::string uf = !info6.is_open ? "UNKNOWN"
+                : ((info6.form == "UNFORMATTED") ? "YES" : "NO");
+            _inq_copy(unformatted_, unformatted_len, uf);
+        }
+        if (stream_ && stream_len > 0) {
+            auto& info7 = units().get_info(unit);
+            _inq_copy(stream_, stream_len, info7.is_open ? "NO" : "UNKNOWN");
         }
         if (form_ && form_len > 0) {
             // FORM= of the connection, from UnitInfo.form — the same
@@ -2627,6 +2774,32 @@ struct inquire_unit_builder {
             std::string f = units().get_info(unit).form;
             for (auto& c : f) c = toupper((unsigned char)c);
             _inq_copy(form_, form_len, (f == "UNFORMATTED") ? "UNFORMATTED" : "FORMATTED");
+        }
+        // Round-25 audit, F4: ACTION/POSITION/DELIM/PAD.  Every value comes
+        // from UnitInfo — the same record OPEN wrote when it established the
+        // connection — so INQUIRE reports what the unit actually is rather
+        // than a guess.  Upper-cased like the access_/form_ answers above;
+        // gfortran's documented defaults (ASIS position, NONE delim, YES pad)
+        // are what UnitInfo holds for an OPEN that did not specify them.
+        if (action_ && action_len > 0) {
+            std::string a = units().get_info(unit).action;
+            for (auto& c : a) c = toupper((unsigned char)c);
+            _inq_copy(action_, action_len, a.empty() ? "READWRITE" : a);
+        }
+        if (position_ && position_len > 0) {
+            std::string p = units().get_info(unit).position;
+            for (auto& c : p) c = toupper((unsigned char)c);
+            _inq_copy(position_, position_len, p.empty() ? "ASIS" : p);
+        }
+        if (delim_ && delim_len > 0) {
+            std::string d = units().get_info(unit).delim;
+            for (auto& c : d) c = toupper((unsigned char)c);
+            _inq_copy(delim_, delim_len, d.empty() ? "NONE" : d);
+        }
+        if (pad_ && pad_len > 0) {
+            std::string q = units().get_info(unit).pad;
+            for (auto& c : q) c = toupper((unsigned char)c);
+            _inq_copy(pad_, pad_len, q.empty() ? "YES" : q);
         }
         if (iostat_ptr_.is_bound()) {
             iostat_ptr_.assign(_ok ? 0 : 5001);
@@ -2649,12 +2822,14 @@ struct inquire_file_builder {
     // open_builder::file); the raw source may be a non-NUL-terminated
     // space-padded fstring<N>, so we must copy by length, not by c_str().
     std::string filename_;
-    f2c_logical* exist_     = nullptr;
-    f2c_logical* opened_    = nullptr;
-    f2c_logical* named_     = nullptr;
-    int*  number_    = nullptr;
-    int*  recl_      = nullptr;
-    int*  nextrec_   = nullptr;
+    f2c::detail::logical_sink exist_;
+    f2c::detail::logical_sink opened_;
+    f2c::detail::logical_sink named_;
+    f2c::detail::int_sink number_;
+    f2c::detail::int_sink recl_;
+    f2c::detail::int_sink nextrec_;
+    f2c::detail::int_sink pos_;
+    f2c::detail::int_sink size_;
     char* name_buf   = nullptr;
     int   name_len   = 0;
     char* form_buf   = nullptr;
@@ -2681,24 +2856,27 @@ struct inquire_file_builder {
     inquire_file_builder(const inquire_file_builder&) = delete;
     inquire_file_builder& operator=(const inquire_file_builder&) = delete;
 
-    inquire_file_builder& exist(bool& v)   { exist_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
-    inquire_file_builder& exist(f2c_logical& v) { exist_ = &v; return *this; }
-    inquire_file_builder& opened(bool& v)  { opened_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
-    inquire_file_builder& opened(f2c_logical& v) { opened_ = &v; return *this; }
-    inquire_file_builder& named(bool& v)   { named_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
-    inquire_file_builder& named(f2c_logical& v) { named_ = &v; return *this; }
-    inquire_file_builder& number(int& v)   { number_ = &v; return *this; }
-#ifdef F2C_INTEGER_IS_I8
-    inquire_file_builder& number(f2c_integer& v) { number_ = reinterpret_cast<int*>(&v); return *this; }
-#endif
-    inquire_file_builder& recl(int& v)     { recl_ = &v; return *this; }
-#ifdef F2C_INTEGER_IS_I8
-    inquire_file_builder& recl(f2c_integer& v) { recl_ = reinterpret_cast<int*>(&v); return *this; }
-#endif
-    inquire_file_builder& nextrec(int& v)  { nextrec_ = &v; return *this; }
-#ifdef F2C_INTEGER_IS_I8
-    inquire_file_builder& nextrec(f2c_integer& v) { nextrec_ = reinterpret_cast<int*>(&v); return *this; }
-#endif
+    inquire_file_builder& exist(bool& v)     { exist_.bind(v); return *this; }
+    inquire_file_builder& exist(f2c_l4& v) { exist_.bind(v); return *this; }
+    inquire_file_builder& exist(f2c_l8& v) { exist_.bind(v); return *this; }
+    inquire_file_builder& opened(bool& v)     { opened_.bind(v); return *this; }
+    inquire_file_builder& opened(f2c_l4& v) { opened_.bind(v); return *this; }
+    inquire_file_builder& opened(f2c_l8& v) { opened_.bind(v); return *this; }
+    inquire_file_builder& named(bool& v)     { named_.bind(v); return *this; }
+    inquire_file_builder& named(f2c_l4& v) { named_.bind(v); return *this; }
+    inquire_file_builder& named(f2c_l8& v) { named_.bind(v); return *this; }
+    // f2c_i4 IS int, so these cover both spellings.
+    inquire_file_builder& number(int& v)     { number_.bind(v); return *this; }
+    inquire_file_builder& number(f2c_i8& v)  { number_.bind(v); return *this; }
+    inquire_file_builder& recl(int& v)      { recl_.bind(v); return *this; }
+    inquire_file_builder& recl(f2c_i8& v)   { recl_.bind(v); return *this; }
+    inquire_file_builder& nextrec(int& v)      { nextrec_.bind(v); return *this; }
+    inquire_file_builder& nextrec(f2c_i8& v)   { nextrec_.bind(v); return *this; }
+    // POS=/SIZE= queries (round-24 audit, F-8).
+    inquire_file_builder& pos(int& v)          { pos_.bind(v); return *this; }
+    inquire_file_builder& pos(f2c_i8& v)       { pos_.bind(v); return *this; }
+    inquire_file_builder& size(int& v)         { size_.bind(v); return *this; }
+    inquire_file_builder& size(f2c_i8& v)      { size_.bind(v); return *this; }
     inquire_file_builder& name(char* buf, int len)   { name_buf = buf; name_len = len; return *this; }
     inquire_file_builder& form(char* buf, int len)   { form_buf = buf; form_len = len; return *this; }
     inquire_file_builder& access(char* buf, int len) { access_buf = buf; access_len = len; return *this; }
@@ -2767,10 +2945,10 @@ struct inquire_file_builder {
             if (f) { found = true; fclose(f); }
         }
         _ok = found;
-        if (exist_)  *exist_  = f2c_logical(found ? -1 : 0);
-        if (opened_) *opened_ = f2c_logical(unit_num > 0 ? -1 : 0);
-        if (named_)  *named_  = f2c_logical(!filename_.empty() ? -1 : 0);
-        if (number_) *number_ = unit_num;
+        exist_.assign(found);
+        opened_.assign(unit_num > 0);
+        named_.assign(!filename_.empty());
+        number_.assign(unit_num);
         if (name_buf && name_len > 0) {
             std::string nm = filename_;
             size_t copy = std::min((size_t)name_len, nm.size());
@@ -2784,9 +2962,23 @@ struct inquire_file_builder {
             // (× RECL unit); FORMATTED RECL is in characters (== bytes) and
             // stored as-is.  INQUIRE(RECL=) must answer in the user's
             // original unit.
-            bool _unf = (strcasecmp(info.form.c_str(), "UNFORMATTED") == 0);
-            if (recl_)   *recl_   = info.recl / (_unf ? f2c_unformatted_recl_unit() : 1);
-            if (nextrec_)*nextrec_ = 0;
+            bool _unf = info.is_unformatted;
+            recl_.assign(info.recl / (_unf ? f2c_unformatted_recl_unit() : 1));
+            nextrec_.assign(0);
+            // POS=/SIZE= for an OPEN file (round-24 audit, F-8).
+            if (pos_.bound()) {
+                // Same rule as the unit builder: 0 before any transfer, the
+                // transfer offset after it (never 1-based).
+                long here = info.fp ? ftell(info.fp) : 0;
+                pos_.assign((long long)(here < 0 ? 0 : here));
+            }
+            if (size_.bound()) {
+                long end = 0, cur = info.fp ? ftell(info.fp) : -1;
+                if (info.fp && fseek(info.fp, 0, SEEK_END) == 0)
+                    end = ftell(info.fp);
+                if (cur >= 0) fseek(info.fp, cur, SEEK_SET);
+                size_.assign((long long)(end < 0 ? 0 : end));
+            }
             // Derive access/sequential/direct from info.access
             std::string acc = info.access;
             for (auto& c : acc) c = toupper((unsigned char)c);
@@ -2801,8 +2993,18 @@ struct inquire_file_builder {
             _inq_copy(formatted_buf, formatted_len, is_unformatted ? "NO" : "YES");
             _inq_copy(blank_buf, blank_len, info.blank.empty() ? "NULL" : info.blank);
         } else {
-            if (recl_)   *recl_   = 0;
-            if (nextrec_)*nextrec_ = 0;
+            recl_.assign(0);
+            nextrec_.assign(0);
+            // A file that is not open has no stream position; its SIZE is the
+            // on-disk length (0 when the file does not exist), which is what
+            // gfortran reports.
+            if (pos_.bound()) pos_.assign(0);
+            if (size_.bound()) {
+                long end = 0;
+                FILE* f2 = fopen(filename_.c_str(), "rb");
+                if (f2) { fseek(f2, 0, SEEK_END); end = ftell(f2); fclose(f2); }
+                size_.assign((long long)(end < 0 ? 0 : end));
+            }
             _inq_copy(form_buf, form_len, "UNDEFINED");
             _inq_copy(access_buf, access_len, "UNDEFINED");
             _inq_copy(direct_buf, direct_len, "NO");

@@ -110,10 +110,10 @@ class TestSerialization:
         assert n.value_expr.value == "42"
 
     def test_for_scalar_fields(self):
-        n = _roundtrip(CppFor(init="f2c_integer i = 1", incr="i++",
+        n = _roundtrip(CppFor(init="f2c_i4 i = 1", incr="i++",
                               body=[CppContinue()]))
         assert isinstance(n, CppFor)
-        assert n.init == "f2c_integer i = 1"
+        assert n.init == "f2c_i4 i = 1"
         assert n.incr == "i++"
         assert isinstance(n.body[0], CppContinue)
 
@@ -233,15 +233,15 @@ class TestNonStatementNodes:
 
     def test_struct_def_members(self):
         s = CppStructDef(name="Point", members=[
-            CppStructMember(name="x", type=CppFundamentalType("f2c_real", 4)),
-            CppStructMember(name="y", type=CppFundamentalType("f2c_real", 4)),
+            CppStructMember(name="x", type=CppFundamentalType("f2c_r4", 4)),
+            CppStructMember(name="y", type=CppFundamentalType("f2c_r4", 4)),
         ])
         assert len(s.members) == 2
         assert s.members[1].name == "y"
 
     def test_struct_member_default_type(self):
         m = CppStructMember(name="x")
-        assert m.type.name == "f2c_integer"
+        assert m.type.name == "f2c_i4"
 
     def test_common_block_fields(self):
         cb = CppCommonBlock(name="blk", size=8,

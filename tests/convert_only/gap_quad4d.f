@@ -1,7 +1,7 @@
 C CONVERT_ONLY
 C NEEDS_FNO_AUTOMATIC
-C CHECK: NOT static auto igpth = f2c::arr_view<f2c_integer, 1>(reinterpret_cast<f2c_integer*>(reinterpret_cast<char*>(est.data())
-C CHECK: NOT static auto igpdt = f2c::arr_view<f2c_integer, 2>(reinterpret_cast<f2c_integer*>(reinterpret_cast<char*>(est.data())
+C CHECK: NOT static auto igpth = f2c::arr_view<f2c_i4, 1>(reinterpret_cast<f2c_i4*>(reinterpret_cast<char*>(est.data())
+C CHECK: NOT static auto igpdt = f2c::arr_view<f2c_i4, 2>(reinterpret_cast<f2c_i4*>(reinterpret_cast<char*>(est.data())
 C
 C gap_quad4d — EQUIVALENCE chain to a COMMON member hoisted to file scope
 C              under --fno-automatic (deepf2c must NOT emit file-scope

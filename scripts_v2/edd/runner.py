@@ -294,6 +294,24 @@ def _build_dir(fc: str, int8: bool) -> Path:
     return PROJECT_ROOT / f'build_test_v2_{"i8" if int8 else "i4"}_{compiler_short(fc)}'
 
 
+def _cmake_source_fp() -> list:
+    """Content digest of the cmake sources that define the test build.
+
+    ``CMAKE_SUPPRESS_REGENERATION=ON`` means ninja never notices an edit to
+    these files, so the configure fingerprint has to carry their content —
+    otherwise a warm build dir keeps building against the flags the edit
+    replaced.
+    """
+    import hashlib
+    h = hashlib.sha256()
+    files = sorted(TEST_DIR.glob('*.txt')) + sorted((TEST_DIR / 'cmake').glob('*.cmake')) \
+        + sorted((TEST_DIR / 'cmake').glob('*.py'))
+    for f in files:
+        h.update(f.name.encode())
+        h.update(f.read_bytes())
+    return [h.hexdigest()]
+
+
 def _resolve_jobs(jobs: int | None) -> int:
     """Resolve a jobs value to a concrete parallelism count.
 
@@ -345,17 +363,20 @@ def run_config(fc: str, int8: bool, selected: list[str],
     for t in missing:
         r = RunResult(t, fc, int8, NOT_FOUND, detail='test not found')
         results.append(r)
-        if on_result: on_result(r)
+        if on_result:
+            on_result(r)
     for t in sorted(set(selected) & bl):
         r = RunResult(t, fc, int8, SKIP, detail='blacklisted')
         results.append(r)
-        if on_result: on_result(r)
+        if on_result:
+            on_result(r)
     # unit tests never reach the CMake backend (run_all dispatches them to
     # pytest); defend direct run_config calls.
     for t in [t for t in active if classify_test(t) == KIND_UNIT]:
         r = RunResult(t, fc, int8, SKIP, detail='unit test (run via pytest)')
         results.append(r)
-        if on_result: on_result(r)
+        if on_result:
+            on_result(r)
     active = [t for t in active if classify_test(t) != KIND_UNIT]
 
     if not active:
@@ -379,7 +400,7 @@ def run_config(fc: str, int8: bool, selected: list[str],
     if int8:
         cfg_cmd.append('-DREAL8=ON')
         # gfortran -r8 pairs -fdefault-double-8 so DOUBLE PRECISION stays
-        # 8 bytes (f2c_double = double; gfortran's 16-byte binary128 has no
+        # 8 bytes (f2c_r8 = double; gfortran's 16-byte binary128 has no
         # C++ equivalent — see src/runtime/common.h).  Present for ifort
         # too (option is a no-op there); the flag change bumps the cmake
         # fingerprint below so existing build dirs reconfigure with the
@@ -398,7 +419,12 @@ def run_config(fc: str, int8: bool, selected: list[str],
     # cache is gone → configure re-runs).  A stale CMakeCache under a
     # DIFFERENT configuration would only occur if purge failed to fire for
     # a moved test set; the fingerprint below catches parameter drift.
-    cfg_fp = '\x00'.join(cfg_cmd)  # NUL-join: cmake args never contain NUL
+    # The fingerprint must cover the cmake SOURCES too, not just the argv:
+    # the Fortran flags live in tests/cmake/deepf2c_test.cmake, so editing
+    # them there would otherwise leave a warm build dir silently compiling
+    # against the old flags — the exact failure the argv fingerprint was
+    # added for (see the -fdefault-double-8 note below).
+    cfg_fp = '\x00'.join(cfg_cmd + _cmake_source_fp())
     cfg_log = build_dir / 'cmake_config.log'
     fp_file = build_dir / '.cmake_config.fp'
     cache_ok = (build_dir / 'CMakeCache.txt').exists() \
@@ -444,7 +470,8 @@ def run_config(fc: str, int8: bool, selected: list[str],
     for t in skip_extra:
         r = RunResult(t, fc, int8, SKIP, detail='blacklisted')
         results.append(r)
-        if on_result: on_result(r)
+        if on_result:
+            on_result(r)
 
     # custom scenario tests (hand-written CMakeLists, own validation
     # method) skip the convert/cache pipeline entirely; standard tests go
@@ -482,7 +509,6 @@ def run_config(fc: str, int8: bool, selected: list[str],
     if _prog_phase:
         _prog_phase('convert', len(conv_targets))
     conv_log = build_dir / 'cmake_convert.log'
-    t1 = time.monotonic()
     if conv_targets:  # never run bare `ninja` — it would build ALL
         conv_cmd = ['ninja', '-k', '0']
         if jobs > 1:
@@ -531,7 +557,8 @@ def run_config(fc: str, int8: bool, selected: list[str],
                       + _convert_error(t, conv_log,
                                        build_dir / 'cmake_convert_retry.log'))
         results.append(r)
-        if on_result: on_result(r)
+        if on_result:
+            on_result(r)
         # Stale-artifact guard: a failed conversion must not leave the
         # previous run's .cpp in gen/<test>, or ninja's incremental build
         # would report a false BUILD_FAIL on the NEXT run from that stale
@@ -564,7 +591,8 @@ def run_config(fc: str, int8: bool, selected: list[str],
         r = _load_cached(t, fc, int8)
         if r is not None:
             cached.append(r)
-            if on_result: on_result(r)
+            if on_result:
+                on_result(r)
         else:
             to_build.append(t)
     if not to_build and not fortran_ref and not custom:

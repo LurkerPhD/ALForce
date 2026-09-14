@@ -6,7 +6,7 @@ Extracted from ``src/ast_nodes.py`` to separate data from AST node definitions
 (architecture audit N-6).
 """
 
-from typing import Optional
+from typing import Any, Optional
 
 # ── Fortran array-valued intrinsics ───────────────────────────────
 # Fortran intrinsics whose result is an ARRAY (not a scalar) — the
@@ -117,11 +117,12 @@ FORTRAN_INTRINSIC_TO_C = {
     "MODULO": "f2c::modulo_int",
     "AMOD":   "std::fmod",
     "DMOD":   "std::fmod",
-    "INT":    "static_cast<f2c_integer>",
-    "IFIX":   "static_cast<f2c_integer>",
-    "IDINT":  "static_cast<f2c_integer>",
+    # {w} = the file's INTEGER width, resolved by the consumer.
+    "INT":    "static_cast<f2c_i{w}>",
+    "IFIX":   "static_cast<f2c_i{w}>",
+    "IDINT":  "static_cast<f2c_i{w}>",
     "REAL":   "f2c::real",
-    "FLOAT":  "static_cast<f2c_real>",
+    "FLOAT":  "static_cast<f2c_r{w}>",
     "DBLE":   "f2c::dble",
     "DREAL":  "f2c::dreal",
     "DFLOAT": "static_cast<double>",
@@ -136,10 +137,16 @@ FORTRAN_INTRINSIC_TO_C = {
     "DINT":   "std::trunc",
     "ANINT":  "f2c::anint",
     "DNINT":  "f2c::anint",
-    "NINT":   "f2c::nint",
-    "IDNINT": "f2c::nint",
-    "LEN":    "f2c::len",
-    "LEN_TRIM": "f2c::len_trim",
+    # NINT returns the DEFAULT integer kind, like FLOOR/CEILING/LEN: the
+    # result appears nowhere in the arguments, so the caller names the width.
+    "NINT":   "f2c::nint<f2c_i{w}>",
+    "IDNINT": "f2c::nint<f2c_i{w}>",
+    # LEN returns the DEFAULT integer kind — 8 bytes under -i8 — and the
+    # result appears nowhere in the argument list, so the caller (which knows
+    # the file's width) names it explicitly.  A 4-byte result handed to a
+    # `void*` ABI callee left its high half as stack garbage.
+    "LEN":    "f2c::len<f2c_i{w}>",
+    "LEN_TRIM": "f2c::len_trim<f2c_i{w}>",
     "TRIM": "f2c::trim",
     "STR_EQ": "f2c::str_eq",
     "STR_NE": "f2c::str_ne",
@@ -147,44 +154,52 @@ FORTRAN_INTRINSIC_TO_C = {
     "STR_LE": "f2c::str_le",
     "STR_GT": "f2c::str_gt",
     "STR_GE": "f2c::str_ge",
-    "INDEX":  "f2c::index",
-    "ICHAR":  "f2c::ichar",
-    "IACHAR": "f2c::ichar",
+    "INDEX": "f2c::index<f2c_i{w}>",
+    "ICHAR": "f2c::ichar<f2c_i{w}>",
+    "IACHAR": "f2c::ichar<f2c_i{w}>",
     "CHAR":   "static_cast<char>",
     "ACHAR":  "static_cast<char>",
-    "LNBLNK": "f2c::lnblnk",
+    "LNBLNK": "f2c::lnblnk<f2c_i{w}>",
     "DACOS":  "std::acos",
     "DASIN":  "std::asin",
     "DATAN":  "std::atan",
     "DATAN2": "f2c::atan2_double",
-    "CEILING": "f2c::ceiling",
-    "FLOOR":   "f2c::floor",
-    "AND":         "f2c::bit_and",
-    "OR":          "f2c::bit_or",
-    "XOR":         "f2c::bit_xor",
-    "NOT":         "f2c::bit_not",
-    "IAND":        "f2c::bit_iand",
-    "IOR":         "f2c::bit_ior",
-    "IEOR":        "f2c::bit_ieor",
+    # FLOOR/CEILING return the DEFAULT integer kind, so the result width is
+    # the file's INTEGER width — resolved by the consumer (see
+    # runtime_name), which knows it; the return type appears nowhere in the
+    # arguments, so it cannot be deduced.
+    "FLOOR":   "f2c::floor<f2c_i{w}>",
+    "CEILING": "f2c::ceiling<f2c_i{w}>",
+    "AND": "f2c::bit_and<f2c_i{w}>",
+    "OR": "f2c::bit_or<f2c_i{w}>",
+    "XOR": "f2c::bit_xor<f2c_i{w}>",
+    "NOT": "f2c::bit_not<f2c_i{w}>",
+    "IAND": "f2c::bit_iand<f2c_i{w}>",
+    "IOR": "f2c::bit_ior<f2c_i{w}>",
+    "IEOR": "f2c::bit_ieor<f2c_i{w}>",
     "TRANSFER":    "f2c::transfer",
-    "BTEST":       "f2c::btest",
-    "IBCLR":       "f2c::ibclr",
-    "IBSET":       "f2c::ibset",
-    "ISHFT":       "f2c::ishft",
+    "BTEST": "f2c::btest<f2c_i{w}>",
+    "IBCLR": "f2c::ibclr<f2c_i{w}>",
+    "IBSET": "f2c::ibset<f2c_i{w}>",
+    # ISHFT operates at the KIND of its first argument — the default INTEGER,
+    # 8 bytes under -i8.  Emitting it bare made both operands `int`, so
+    # ISHFT(1, 31) shifted a 32-bit SIGNED value to -2147483648 where Fortran
+    # gives 2147483648 (gap_xgpibs_2).  The caller names the width.
+    "ISHFT":       "f2c::ishft<f2c_i{w}>",
     "SUM":         "f2c::sum",
     "PRODUCT":     "f2c::product",
     "MAXVAL":      "f2c::maxval",
     "MINVAL":      "f2c::minval",
-    "MAXLOC":      "f2c::maxloc",
-    "MINLOC":      "f2c::minloc",
+    "MAXLOC": "f2c::maxloc<f2c_i{w}>",
+    "MINLOC": "f2c::minloc<f2c_i{w}>",
     "EXIT":        "std::exit",
-    "SIZE":        "f2c::size",
+    "SIZE": "f2c::size<f2c_i{w}>",
     "DOT_PRODUCT": "f2c::dot_product",
     "MATMUL":      "f2c::matmul",
     "TRANSPOSE":   "f2c::transpose",
     "ANY":         "f2c::any",
     "ALL":         "f2c::all",
-    "COUNT":       "f2c::count",
+    "COUNT": "f2c::count<f2c_i{w}>",
     "CSHIFT":      "f2c::cshift",
     "EOSHIFT":     "f2c::eoshift",
     "PACK":        "f2c::pack",
@@ -226,7 +241,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "IEEE_VALUE":  "f2c::ieee_value",
     "IEEE_IS_NAN": "f2c::ieee_is_nan",
     "SYSTEM":  "f2c::system",
-    "IARGC":   "f2c::iargc",
+    "IARGC": "f2c::iargc<f2c_i{w}>",
     "RAND":    "f2c::rand",
     "RAN":     "f2c::rand",
     "KIND":    "f2c::kind",
@@ -240,7 +255,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "WRITE":      "f2c::write",
     "READ":       "f2c::read",
     # ── Additional intrinsics (lowered by call_hir / expr_hir) ──
-    "FREE":        "f2c::free",
+    # (FREE is already mapped above, next to MALLOC — its C-runtime partner.)
     "ETIME":       "f2c::etime",
     "DATE":        "f2c::date",
     "TIME":        "f2c::time",
@@ -276,6 +291,80 @@ FORTRAN_INTRINSIC_TO_C = {
     # them).  Not a Fortran intrinsic — emitted by the PROGRAM lowering.
     "_INIT_COMMAND_ARGS": "f2c::init_command_args",
 }
+
+# ── Type-directed intrinsics ──────────────────────────────────────
+# A few intrinsics are GENERIC in Fortran: the result type follows the
+# arguments, so a single name->name entry cannot be right for every call.
+#
+# ``MAX``/``MIN`` are the live case.  The flat table maps them to the r8
+# helper, so an INTEGER ``MAX(i, j)`` became ``f2c::max_double(i, j)`` and
+# list-directed output printed ``7.0000000000000000`` where gfortran prints
+# ``7`` (round-25 audit, F2).  ``expr_hir`` already documented the intended
+# rule — "resolve to the double-returning runtime functions when any argument
+# is double" — but the flat table cannot express the qualifier.
+#
+# Keyed by (intrinsic name, the operand's element type CLASS), where the class
+# is ``int`` / ``real`` / ``double`` / ``complex``.  The explicit-kind forms
+# (MAX0/MAX1/AMAX0/AMAX1/DMAX1 and the MIN family) are NOT here: their Fortran
+# definition already fixes the result type, so the flat table is correct for
+# them and they must not be re-routed.
+TYPE_DIRECTED_INTRINSICS = {
+    "MAX": {"int": "f2c::max_int",
+            "f2c_r4": "f2c::max_real", "f2c_r8": "f2c::max_double",
+            "f2c_r16": "f2c::max_double"},
+    "MIN": {"int": "f2c::min_int",
+            "f2c_r4": "f2c::min_real", "f2c_r8": "f2c::min_double",
+            "f2c_r16": "f2c::min_double"},
+}
+
+
+def type_directed_runtime_name(fortran_name: str,
+                               type_key: str) -> str | None:
+    """Runtime name for a GENERIC intrinsic given its operands' type key.
+
+    *type_key* is the operand's C++ fundamental type name (``f2c_i4``,
+    ``f2c_r4``, ...) for a numeric operand, or the literal ``"int"`` for the
+    INTEGER class — its kinds (``f2c_i1/i2/i4/i8/i16``) all share one helper,
+    so the table keys the class once instead of listing every width.
+
+    Returns ``None`` when the intrinsic is not type-directed, or when the key
+    is one this table does not cover — the caller then falls back to the flat
+    table, so an unmodelled case keeps its existing behaviour rather than
+    silently picking a wrong helper.
+
+    ``complex`` is deliberately absent: the runtime has no complex MAX/MIN,
+    and gfortran rejects ``MAX`` on complex operands, so there is no correct
+    answer to fall back to and adding a guess would be worse than the
+    existing behaviour.
+    """
+    return TYPE_DIRECTED_INTRINSICS.get(fortran_name.upper(), {}).get(type_key)
+
+
+def type_key_of_cpp_type(cpp_type: Any) -> str | None:
+    """The TYPE_DIRECTED_INTRINSICS key for a C++ operand type, or None.
+
+    The single place that maps an operand's declared type to the key the
+    type-directed table is looked up by, so every consumer agrees: the
+    expression lowering and the dimension-bound renderer both call this
+    rather than each deciding for itself (they did, and the array extent
+    said ``max_double`` while the loop over the same bound said ``max_int``).
+
+    Integer widths share one helper, so they key as "int"; a real keys on its
+    exact type name, which is what lets the TABLE decide which widths share a
+    helper instead of every caller comparing type names (铁律 1).
+    """
+    from src.cpp_ir.cpp_types import (CppArrayType, CppFundamentalType,
+                                      is_integer_cpp_type, is_float_cpp_type)
+    _t = cpp_type
+    if isinstance(_t, CppArrayType):
+        _t = _t.element_type
+    if not isinstance(_t, CppFundamentalType):
+        return None
+    if is_integer_cpp_type(_t):
+        return "int"
+    if is_float_cpp_type(_t):
+        return _t.name or None
+    return None
 
 # ── Runtime arithmetic primitives (not Fortran intrinsics) ────────
 # Fortran integer + - * follow two's-complement wrap-around semantics, while
@@ -430,14 +519,26 @@ def intrinsic_module_entity(fortran_name: str) -> bool:
             or intrinsic_module_constant_ref(fortran_name) is not None)
 
 
-def runtime_name(fortran_name: str) -> str:
+def runtime_name(fortran_name: str, int_width: int = 4,
+                 real_width: int = 4) -> str:
     """Return the C++ runtime function name for a Fortran intrinsic.
 
     Args:
         fortran_name: The Fortran intrinsic name (case-insensitive).
+        int_width: The file's INTEGER width — a kind-less conversion
+            intrinsic (``INT(x)``, ``FLOAT(x)``) stores through the default
+            kind, whose name is the explicit width (``f2c_i4`` / ``f2c_i8``).
+        real_width: The file's REAL width, for the same reason.
 
     Returns:
         The C++ runtime function name (e.g. "f2c::abs", "std::sqrt"),
         or the original name if not found in the table.
     """
-    return FORTRAN_INTRINSIC_TO_C.get(fortran_name.upper(), fortran_name)
+    name = FORTRAN_INTRINSIC_TO_C.get(fortran_name.upper(), fortran_name)
+    if "{w}" not in name:
+        return name
+    # A conversion intrinsic's target type is the DEFAULT kind, so it follows
+    # the flag that sets that kind — resolved here rather than left to a
+    # build-time macro the runtime would have to consult.
+    width = int_width if "f2c_i" in name else real_width
+    return name.replace("{w}", str(width))

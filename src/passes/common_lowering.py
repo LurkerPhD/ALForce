@@ -19,13 +19,17 @@ this reason.
 from __future__ import annotations
 from typing import Dict, List, Any, Set, Optional
 
+from src.symbol_table import ScopedSymbolTable, HirSymbol
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.nodes import CppCommonBlock, CppCommonMember
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppStringType,
     is_i8_cpp_type,
 )
-from src.type_mapping import TypeMappingFlags, double_precision_size
+from src.type_mapping import (
+    TypeMappingFlags, double_precision_size,
+    fortran_scalar_cpp_name, fortran_scalar_size,
+)
 from src.abi.names import F2C_INTEGER_CTOR, F2C_REAL_CTOR, F2C_DOUBLE_CTOR, F2C_LOGICAL_CTOR, complex_ctor_name
 
 
@@ -83,8 +87,8 @@ class CommonLoweringPass(Pass):
         ctx.file_common_blocks = file_common_blocks
         return PassResult.success(input_data)
 
-    def _build_common_members(self, layout, global_symbols, implicit_types,
-                              flags) -> list:
+    def _build_common_members(self, layout: Dict[str, Any], global_symbols: ScopedSymbolTable, implicit_types: Dict[tuple, Dict[str, CppType]],
+                              flags: TypeMappingFlags) -> List[CppCommonMember]:
         """Build the CppCommonMember list for one COMMON block layout."""
         members = []
         for m in layout.get("members", []):
@@ -92,7 +96,11 @@ class CommonLoweringPass(Pass):
             # Prefer type from global_symbols for Cray pointer variables
             # (cpp_type=f2c_i8 instead of fortran_type=INTEGER → f2c_integer).
             gs_sym = global_symbols.get(mname.lower())
-            if gs_sym and is_i8_cpp_type(getattr(gs_sym, 'cpp_type', None)):
+            # The i8 shortcut stands in for an absent symbol only when its own
+            # cpp_type is set: ``is_i8_cpp_type(None)`` is False, so this
+            # states the same condition in a form the checker can narrow.
+            if gs_sym is not None and gs_sym.cpp_type is not None \
+                    and is_i8_cpp_type(gs_sym.cpp_type):
                 cpp_type = gs_sym.cpp_type
             else:
                 cpp_type = self._resolve_type(
@@ -109,8 +117,8 @@ class CommonLoweringPass(Pass):
             ))
         return members
 
-    def _equiv_adjusted_size(self, layout, equiv_groups_all, global_symbols,
-                             flags, block_key) -> int:
+    def _equiv_adjusted_size(self, layout: Dict[str, Any], equiv_groups_all: Dict[tuple, list], global_symbols: ScopedSymbolTable,
+                             flags: TypeMappingFlags, block_key: str) -> int:
         """COMMON block size adjusted for EQUIVALENCE aliases past the block.
 
         If any equivalence group references a member of this COMMON block,
@@ -161,7 +169,7 @@ class CommonLoweringPass(Pass):
                 global_symbols.set_current_unit(None)
         return max_extent
 
-    def _group_common_member(self, group, global_symbols, block_key) -> int:
+    def _group_common_member(self, group: list, global_symbols: ScopedSymbolTable, block_key: str) -> int:
         """Index of the group member declared in this unit's COMMON *block_key*."""
         for mi, member in enumerate(group):
             mname = member.get("name", "").lower() \
@@ -178,27 +186,26 @@ class CommonLoweringPass(Pass):
         return -1
 
     @staticmethod
-    def _get_elem_size(gs_sym, flags: TypeMappingFlags) -> int:
-        """Get element byte size from a global symbol or default."""
+    def _get_elem_size(gs_sym: Optional[HirSymbol], flags: TypeMappingFlags) -> int:
+        """Get element byte size from a global symbol or default.
+
+        The lowered C++ type's ``.size`` is the authority (``type_mapping``
+        produced it).  The name→bytes chain this method used to carry after
+        the ``.size`` branch was unreachable — every CppType that has a
+        ``.size`` (CppFundamentalType, CppNamedType) returned before it,
+        and the types without one (CppStringType) carry none of those names
+        (audit round 17 F-5: dead duplicate of the size authority).
+        """
         if gs_sym and hasattr(gs_sym, 'cpp_type') and gs_sym.cpp_type:
             ct = gs_sym.cpp_type
             if hasattr(ct, 'element_type'):
                 ct = ct.element_type
             if hasattr(ct, 'size'):
                 return ct.size
-            if hasattr(ct, 'name'):
-                if ct.name in ('f2c_integer', 'f2c_logical'):
-                    return flags.int_width
-                if ct.name in ('f2c_real',):
-                    return flags.real_width
-                if ct.name in ('f2c_double',):
-                    return double_precision_size(flags)
-                if ct.name in ('f2c_i8',):
-                    return 8
         return flags.int_width
 
     @staticmethod
-    def _parse_int_index(indices, default, default2) -> int:
+    def _parse_int_index(indices: Any, default: int, default2: int) -> int:
         """Extract first integer index from indices list, with fallback."""
         if indices and len(indices) > 0:
             v = indices[0]
@@ -209,7 +216,7 @@ class CommonLoweringPass(Pass):
         return default2
 
     @staticmethod
-    def _alias_byte_extent(gs_sym, flags: TypeMappingFlags) -> int:
+    def _alias_byte_extent(gs_sym: Optional[HirSymbol], flags: TypeMappingFlags) -> int:
         """Compute total byte extent of an alias variable."""
         if not gs_sym:
             return 0
@@ -257,7 +264,7 @@ class CommonLoweringPass(Pass):
             return CppFundamentalType(F2C_DOUBLE_CTOR, double_precision_size(flags))
         if fort_type in ("COMPLEX",):
             # Bare COMPLEX follows the real width: promoted to COMPLEX*16
-            # (f2c_dcomplex) under -r8, COMPLEX*8 (f2c_complex) otherwise.
+            # (f2c_c16) under -r8, COMPLEX*8 (f2c_c8) otherwise.
             if flags.real_width >= 8:
                 return CppFundamentalType(complex_ctor_name(True), 16)
             return CppFundamentalType(complex_ctor_name(False), 8)
@@ -279,24 +286,27 @@ class CommonLoweringPass(Pass):
 
     @staticmethod
     def _kind_suffixed_type(fort_type: str) -> Optional[CppType]:
-        """Map ``TYPE*N`` (INTEGER*4, REAL*8, ...) to a CppType, else None."""
+        """Map ``TYPE*N`` (INTEGER*4, REAL*8, ...) to a CppType, else None.
+
+        Both the C++ name AND the byte size come from the type-mapping
+        authorities (``fortran_scalar_cpp_name`` / ``fortran_scalar_size``),
+        so a COMMON member can never be labelled with a width its C++ type
+        does not have.  The hand-written table this replaced had drifted:
+        ``INTEGER*1``/``INTEGER*16`` came out as ``f2c_integer`` (declared
+        size 1/16 — no such type), ``REAL*16`` as ``f2c_r4``, ``LOGICAL*8``
+        as ``f2c_logical``, ``COMPLEX*32`` as ``f2c_c8`` (audit round-18
+        F-2; the same drift class round 17 F-5 removed from the other four
+        consumers).
+        """
         import re
-        _KIND_MAPS = (
-            ('INTEGER', {2: 'f2c_i2', 4: 'f2c_i4', 8: 'f2c_i8'}, 'f2c_integer'),
-            ('REAL', {4: 'f2c_r4', 8: 'f2c_r8'}, 'f2c_r4'),
-            ('LOGICAL', {1: 'f2c_l1', 2: 'f2c_l2', 4: 'f2c_logical'},
-             'f2c_logical'),
-            ('COMPLEX', {8: 'f2c_complex', 16: 'f2c_dcomplex'}, 'f2c_complex'),
-        )
-        for base, name_map, default in _KIND_MAPS:
-            m = re.match(rf'({base})\*(\d+)', fort_type)
-            if m:
-                sz = int(m.group(2))
-                return CppFundamentalType(name_map.get(sz, default), sz)
-        return None
+        if not re.match(r'(INTEGER|REAL|LOGICAL|COMPLEX)\*\d+$', fort_type):
+            return None
+        return CppFundamentalType(
+            fortran_scalar_cpp_name(fort_type),
+            fortran_scalar_size(fort_type))
 
     @staticmethod
-    def _dim_size(d) -> Any:
+    def _dim_size(d: Any) -> Any:
         """Compute array size from a dimension descriptor. Returns int for
         resolved sizes or str for symbolic dimension expressions."""
         if isinstance(d, list):
@@ -316,7 +326,7 @@ class CommonLoweringPass(Pass):
         return 1
 
     @staticmethod
-    def _dim_lower(d) -> int:
+    def _dim_lower(d: Any) -> int:
         """Extract lower bound from a dimension descriptor (default 1)."""
         if isinstance(d, list) and len(d) >= 2:
             lo = d[0]

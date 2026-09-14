@@ -11,7 +11,7 @@ WRITE(6, *, IOSTAT=ios, ERR=999) X
 
 ## 2. Code Generation
 ```cpp
-f2c_integer ios;
+f2c_i4 ios;
 if ((ios = f2c::read(5, &x)) != 0) goto label_999;
 ```
 

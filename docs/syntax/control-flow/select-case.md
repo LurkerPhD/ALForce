@@ -25,7 +25,7 @@ END SELECT
 ## 3. Code Generation
 
 ```cpp
-f2c_integer _sel = expr;
+f2c_i4 _sel = expr;
 if (_sel == 1 || (_sel >= 3 && _sel <= 5)) {
     ...
 } else {

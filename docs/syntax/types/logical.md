@@ -4,11 +4,16 @@
 
 ## 1. Type System
 
+The name carries the width, resolved at conversion time — no build-time macro
+decides it.
+
 | Fortran | C++ | Size |
 |---------|-----|------|
-| `LOGICAL` | `f2c_logical` | 4 or 8 bytes (`-DF2C_INTEGER_IS_I8` affects size) |
-| `LOGICAL*1` / `LOGICAL(1)` | `f2c_logical1` | 1 byte |
-| `LOGICAL*4` / `LOGICAL(4)` | `f2c_logical` | 4 bytes |
+| `LOGICAL` | `f2c_l4` (`-i4`) / `f2c_l8` (`-i8`) | 4 or 8 bytes |
+| `LOGICAL*1` / `LOGICAL(1)` | `f2c_l1` | 1 byte |
+| `LOGICAL*2` / `LOGICAL(2)` | `f2c_l2` | 2 bytes |
+| `LOGICAL*4` / `LOGICAL(4)` | `f2c_l4` | 4 bytes |
+| `LOGICAL*8` / `LOGICAL(8)` | `f2c_l8` | 8 bytes |
 
 ## 2. Lexer
 - `.TRUE.` → token `LogicalLiteral` with value `true`
@@ -30,8 +35,8 @@ LogicalLiteral { __type__: LogicalLiteral, value: true }
 
 ### Variable Declaration
 ```cpp
-f2c_logical flag;          // LOGICAL
-f2c_logical1 flag1;        // LOGICAL*1
+f2c_l4 flag;               // LOGICAL
+f2c_l1 flag1;        // LOGICAL*1
 ```
 
 ### Literals
@@ -69,8 +74,9 @@ macro to select width 2 (ifort) or 1 (gfortran).
 
 ## 6. ABI Note
 
-`f2c_logical` is affected by `F2C_INTEGER_IS_I8`. Use `f2c_logical_t` when
-interfacing with external Fortran code where the ABI size must match exactly.
+The width is in the name, so nothing here depends on a build-time macro: a
+bare `LOGICAL` is `f2c_l4` under `-i4` and `f2c_l8` under `-i8`, resolved
+when the file is converted.
 
 ## 7. Edge Cases
 

@@ -5,25 +5,55 @@ Pure functions for traversing and collecting information
 from HIR trees.  No Pass state dependencies.
 """
 
-from typing import Set
+from typing import Any, List, Optional, Set
 
+from src.symbol_table import ScopedSymbolTable
 
 from src.hir.nodes import (HirDataStmt, HirVariable, HirArrayRef,
                             HirSubstringRef, HirAssignment, HirCall,
-                            HirCallArg, HirIoStmt,
+                            HirCallArg, HirIoStmt, HirStmt, HirExpr,
                             HirDoLoop, HirIf, HirElseIf, HirArithmeticIf,
                             HirGoto, HirSelectCase, HirWhere, HirElsewhere,
                             HirForall, HirPointerAssignment, HirAllocate,
-                            HIR_IO_CHAR_EXPR_ATTRS)
+                            HIR_IO_CHAR_EXPR_ATTRS, HIR_EXPR_CHILD_ATTRS,
+                            HIR_EXPR_ITEM_ATTRS, CONSTRUCT_BODY_ATTRS,
+                            hir_expr_positions)
 
 # Statement attributes that hold nested construct bodies (IF/ELSEIF/ELSE
-# chains, DO/WHERE/FORALL bodies, SELECT CASE cases + default block).
-# Single source of truth for "which HIR attributes are statement bodies" —
-# shared by the variable-name walk below and by SymbolCollectorPass's
-# recursive declaration walk.
-CONSTRUCT_BODY_ATTRS = ('body', 'then_body', 'else_body', 'else_if_blocks',
-                        'cases', 'default_body', 'elsewhere',
-                        'elseif_bodies', 'elsewhere_body', 'where_body')
+# chains, DO/WHERE/FORALL bodies, SELECT CASE cases + default block,
+# ELSEWHERE branches).  DEFINED in src/hir/nodes.py beside the dataclasses it
+# describes and re-exported here (imported above), exactly like
+# HIR_EXPR_CHILD_ATTRS / HIR_EXPR_ITEM_ATTRS: the HIR layer owns the node
+# shape, so a walker in src/passes must not be where "which fields are
+# bodies" is decided.
+#
+# This used to be defined here with three names no node has
+# ('elseif_bodies', 'elsewhere_body', 'where_body'), and only two passes
+# read it while eight others hand-wrote their own four-name version.  See
+# the note at the definition in src/hir/nodes.py for what that cost.
+
+# HIR statement/expression attributes that hold a SUB-EXPRESSION (as opposed
+# to a body), and their list-valued counterparts.  Both are DEFINED in
+# src/hir/nodes.py, beside the dataclasses whose shape they describe, and
+# re-exported here (imported above) because this module is where the HIR
+# walkers that share them live: call scanning here, plus the rewriting
+# walkers in generic_interface_resolve / operator_overload_resolve and the
+# ABI classifier / call counter.
+#
+# The tuples used to be defined here, and each walker kept its own copy.
+# Copies drifted: a fix completed the list here and left the siblings behind
+# (round-20 audit, group C finding 6), and ``io_list``/``fmt_expr``/
+# ``file_expr`` were missing from two of them outright (finding 2 — measured:
+# ``PRINT *, FF(C)`` emitted one ABI slot where ``X = FF(C)`` emitted two,
+# so the generated file did not compile against its own header).  Moving the
+# definition into the layer that owns the node shape, plus the reflection
+# test tests/unit/test_hir_child_attr_completeness.py, is what stops the next
+# field from being added in one place only.
+#
+# Callers must guard on the value's type rather than assume an attribute name
+# implies a node — an I/O list item may be a plain string and ``rec`` is
+# normally an int — and must not assume the attribute is present on every
+# node: a walker sees nodes of every class.
 
 class _HirVarCollector:
     """Collect variable names referenced in HIR statement bodies.
@@ -38,13 +68,13 @@ class _HirVarCollector:
         self.names: Set[str] = set()
         self.include_call_args = include_call_args
 
-    def collect(self, body) -> Set[str]:
+    def collect(self, body: List[HirStmt]) -> Set[str]:
         """Walk the statement body and return the collected variable names."""
         for stmt in body:
             self._visit_stmt(stmt)
         return self.names
 
-    def _visit_stmt(self, stmt) -> None:
+    def _visit_stmt(self, stmt: HirStmt) -> None:
         """Dispatch one statement to its variable-name collectors."""
         if isinstance(stmt, HirDataStmt):
             self._visit_data_stmt(stmt)
@@ -71,14 +101,14 @@ class _HirVarCollector:
                 for s in block:
                     self._visit_stmt(s)
 
-    def _visit_data_stmt(self, stmt) -> None:
+    def _visit_data_stmt(self, stmt: HirStmt) -> None:
         """Collect DATA statement target names."""
         for pair in getattr(stmt, 'pairs', []):
             tgt = getattr(pair, 'target', None)
             if isinstance(tgt, str) and tgt:
                 self.names.add(tgt.lower())
 
-    def _visit_io_stmt(self, stmt) -> None:
+    def _visit_io_stmt(self, stmt: HirIoStmt) -> None:
         """Collect I/O list and specifier-expression variable names."""
         for item in getattr(stmt, 'io_list', []):
             if isinstance(item, str):
@@ -91,7 +121,7 @@ class _HirVarCollector:
         for attr in HIR_IO_CHAR_EXPR_ATTRS:
             self._visit_expr(getattr(stmt, attr, None))
 
-    def _visit_do_loop(self, stmt) -> None:
+    def _visit_do_loop(self, stmt: HirDoLoop) -> None:
         """Collect the DO loop variable and bound/step/condition expressions.
 
         The loop variable must be collected so it gets the same cpp_name
@@ -105,7 +135,7 @@ class _HirVarCollector:
             self._visit_expr(_e)
         self._visit_expr(stmt.while_condition)
 
-    def _visit_condition_exprs(self, stmt) -> None:
+    def _visit_condition_exprs(self, stmt: HirStmt) -> None:
         """Collect variable references inside condition/selector expressions.
 
         A variable referenced ONLY in a condition (IF / arithmetic IF /
@@ -140,7 +170,7 @@ class _HirVarCollector:
                 for _sh in getattr(_al, 'shape', []) or []:
                     self._visit_expr(_sh)
 
-    def _visit_expr(self, expr) -> None:
+    def _visit_expr(self, expr: Any) -> None:
         """Recursively collect variable names from an HIR expression."""
         if expr is None:
             return
@@ -168,10 +198,16 @@ class _HirVarCollector:
             self._visit_expr(expr.operand)
         elif hasattr(expr, 'target'):
             self._visit_expr(expr.target)
-        elif hasattr(expr, 'base'):
-            self._visit_expr(expr.base)
-            for idx in getattr(expr, 'indices', []):
-                self._visit_expr(idx)
+        # Subscripts on ANY node that carries them.  This branch used to test
+        # ``hasattr(expr, 'base')`` — a field no HIR node defines — so the
+        # whole branch, INCLUDING the indices walk nested inside it, was
+        # dead: a variable used only as a derived-type subscript (``a%b(k)``)
+        # or in a substring-ref's ``indices`` was never collected, while the
+        # same variable as an array-ref subscript was (round-22 audit).
+        # ``HirArrayRef`` is handled by name above; this covers the rest.
+        for _idx in getattr(expr, 'indices', []) or []:
+            if _idx is not None:
+                self._visit_expr(_idx)
         # MemberAccess — target object
         if hasattr(expr, 'member') and hasattr(expr, 'target'):
             self._visit_expr(expr.target)
@@ -182,7 +218,7 @@ class _HirVarCollector:
             for e in expr.body:
                 self._visit_expr(e)
 
-def collect_hir_var_names(body: list, include_call_args: bool = True) -> Set[str]:
+def collect_hir_var_names(body: List[HirStmt], include_call_args: bool = True) -> Set[str]:
     """Collect all variable names referenced in an HIR statement body.
 
     Returns names of variables used as DATA targets, HirVariable refs,
@@ -198,8 +234,8 @@ def collect_hir_var_names(body: list, include_call_args: bool = True) -> Set[str
     """
     return _HirVarCollector(include_call_args).collect(body)
 
-def _record_call_name(node, result: Set[str], include_names: Set[str],
-                      call_stmt_result: Set[str], gs=None) -> None:
+def _record_call_name(node: Any, result: Set[str], include_names: Optional[Set[str]],
+                      call_stmt_result: Optional[Set[str]], gs: Optional[ScopedSymbolTable] = None) -> None:
     """Record one call name, subject to intrinsic-name filtering.
 
     *gs* (optional) enables array disambiguation: a ``name(expr)`` HIR node is
@@ -211,7 +247,7 @@ def _record_call_name(node, result: Set[str], include_names: Set[str],
     it as a call target.
     """
     from src.hir.nodes import HirFunctionCall, HirCall
-    from src.ast_nodes import INTRINSIC_NAMES
+    from src.intrinsics import INTRINSIC_NAMES
 
     if isinstance(node, HirCall):
         if node.name.upper() not in INTRINSIC_NAMES or (include_names and node.name.lower() in include_names):
@@ -229,10 +265,10 @@ def _record_call_name(node, result: Set[str], include_names: Set[str],
             result.add(node.name.lower())
 
 
-def collect_func_calls(node, result: Set[str],
-                       include_names: Set[str] = None,
-                       call_stmt_result: Set[str] = None,
-                       gs=None) -> None:
+def collect_func_calls(node: Any, result: Set[str],
+                       include_names: Optional[Set[str]] = None,
+                       call_stmt_result: Optional[Set[str]] = None,
+                       gs: Optional[ScopedSymbolTable] = None) -> None:
     """Recursively collect HirFunctionCall/HirCall names from a HIR tree.
 
     Traverses assignment targets/values, IF/DO children, I/O lists, and
@@ -262,14 +298,41 @@ def collect_func_calls(node, result: Set[str],
     if isinstance(node, HirDoLoop):
         collect_func_calls(node.start, result, include_names, call_stmt_result, gs)
         collect_func_calls(node.end, result, include_names, call_stmt_result, gs)
+        # A DO WHILE's condition is an ordinary expression position and can
+        # hold a call (``DO WHILE (f(i) < n)``); omitting it dropped the
+        # call's fallback forward declaration (round-20 audit, group C).
+        collect_func_calls(node.while_condition, result, include_names,
+                           call_stmt_result, gs)
         for s in node.body:
+            collect_func_calls(s, result, include_names, call_stmt_result, gs)
+    if isinstance(node, HirSelectCase):
+        # The selector expression AND every CASE branch body.  The selector is
+        # the case the audit reproduced: a call there produced no extern
+        # declaration and the generated .cpp did not compile.  ``HirCase`` has
+        # no ``body`` handling of its own beyond the generic ``hasattr`` walk
+        # below, so it is traversed explicitly here to keep selector handling
+        # and branch handling together.
+        collect_func_calls(node.expression, result, include_names,
+                           call_stmt_result, gs)
+        for _case in getattr(node, 'cases', []) or []:
+            collect_func_calls(_case, result, include_names, call_stmt_result, gs)
+        for s in getattr(node, 'default_body', []) or []:
             collect_func_calls(s, result, include_names, call_stmt_result, gs)
     if isinstance(node, HirIoStmt):
         for item in getattr(node, 'io_list', []):
             collect_func_calls(item, result, include_names, call_stmt_result, gs)
-    if hasattr(node, 'body') and isinstance(node.body, list):
-        for s in node.body:
-            collect_func_calls(s, result, include_names, call_stmt_result, gs)
+    # Nested bodies through the shared authority.  This used to be a bare
+    # ``hasattr(node, 'body')`` plus an explicit HirSelectCase case — which
+    # covered IF/DO bodies and CASE branches but NOT ``HirWhere.elsewhere``,
+    # so a call in an ELSEWHERE branch produced no fallback forward
+    # declaration at all and the generated .cpp did not compile
+    # (round-21 audit, H-2 — the third walker with this gap).
+    for _ba in CONSTRUCT_BODY_ATTRS:
+        _block = getattr(node, _ba, None)
+        if isinstance(_block, list):
+            for s in _block:
+                collect_func_calls(s, result, include_names,
+                                   call_stmt_result, gs)
     if hasattr(node, 'target'):
         collect_func_calls(node.target, result, include_names, call_stmt_result, gs)
     if hasattr(node, 'value'):
@@ -286,12 +349,15 @@ def collect_func_calls(node, result: Set[str],
     # expression recursion — an incomplete HIR expression walk silently
     # drops calls, leaving the generated header without the declaration the
     # call site needs).
-    for attr in ('left', 'right', 'operand', 'start', 'end', 'step', 'base'):
-        _child = getattr(node, attr, None)
-        if _child is not None:
-            collect_func_calls(_child, result, include_names, call_stmt_result, gs)
-    for attr in ('indices', 'elements'):
-        _items = getattr(node, attr, None)
-        if _items:
-            for _it in _items:
-                collect_func_calls(_it, result, include_names, call_stmt_result, gs)
+    # Expression children, through the class-keyed authority.  Rounds 20-23
+    # kept completing this copy of a FLAT, name-keyed tuple; round 24 showed
+    # why that never converged — a name in the tuple means "some node has this
+    # field", so a wrapper field (``HirAllocation.shape``,
+    # ``HirCaseSelector.low``) is on the list yet unreachable from the
+    # statement that owns the wrapper, and a range subscript
+    # (``a(i:j)`` -> ``indices=[[lo, hi]]``) is a bare python list the
+    # item loop handed straight back to a walker that cannot read it.
+    for _child in hir_expr_positions(node):
+        collect_func_calls(_child, result, include_names,
+                           call_stmt_result, gs)
+

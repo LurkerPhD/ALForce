@@ -30,7 +30,7 @@ END
 ### Module Variables
 ```cpp
 namespace mymod {
-    f2c_real x;
+    f2c_r4 x;
     void sub() { ... }
 }
 ```

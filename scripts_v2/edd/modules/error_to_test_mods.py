@@ -136,7 +136,7 @@ def et_agent(ctx) -> str:
                        continue_session=False,
                        log_path=log_path)
     if rc != 0:
-        log.action(f"Agent returned non-zero", action=Action.FAIL)
+        log.action("Agent returned non-zero", action=Action.FAIL)
         gap_mod.cleanup_invalid_tests(
             set(git_status_all(PROJECT_ROOT)['by_type']['untracked']['tests']['all']))
         return RETRY
@@ -246,7 +246,7 @@ def et_collect_tests(ctx) -> str:
         if fmt and tname:
             ctx.et_tests.setdefault(fmt, {})[tname] = cpath
     if not ctx.et_tests:
-        log.action(f"No gap test files found under tests/", action=Action.WARN)
+        log.action("No gap test files found under tests/", action=Action.WARN)
         gap_mod.cleanup_invalid_tests(
             set(git_status_all(root)['by_type']['untracked']['tests']['all']))
         return RETRY
@@ -383,7 +383,7 @@ def et_check_extracted(ctx) -> str:
     gap_mod.cleanup_invalid_tests(files)
     ctx.stem_status[ctx.key] = st.STATE_WIP
     ctx.save()
-    log.action(f"error-to-test extraction failed — stem stays WIP",
+    log.action("error-to-test extraction failed — stem stays WIP",
                action=Action.FAIL)
     ctx.fix_outcome = 'retry'
     return RETRY
@@ -394,7 +394,7 @@ def et_tdd(ctx) -> str:
     """Run the tdd flow over the whole todo_v2.yml (clears every open
     entry, including the one just extracted — never scoped to a single
     entry name)."""
-    log.action(f"Trigger tdd-loop to fix all open stem in todo_v2.yml ...",
+    log.action("Trigger tdd-loop to fix all open stem in todo_v2.yml ...",
                action=Action.AGENT)
     rc = _run_tdd(ctx)
     if rc != 0:
@@ -447,7 +447,7 @@ def edd_reconvert(ctx) -> str:
     from git_utils import snapshot_mtimes
     src_after = snapshot_mtimes(PROJECT_ROOT, 'src')
     if src_after == getattr(ctx, 'src_before', {}):
-        log.action(f"    src/ unchanged — skipping reconvert",
+        log.action("    src/ unchanged — skipping reconvert",
                    action=Action.INFO)
         return NEXT
     from .. import reconcile

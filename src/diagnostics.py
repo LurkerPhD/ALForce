@@ -126,24 +126,27 @@ class Diagnostic:
     # ── Factory helpers ───────────────────────────────────────
 
     @classmethod
-    def error(cls, code: str, message: str, location: SourceLocation = None,
+    def error(cls, code: str, message: str,
+              location: Optional[SourceLocation] = None,
               hint: str = "") -> 'Diagnostic':
         return cls(DiagnosticSeverity.ERROR, code, message,
                    location or unknown_location(), hint)
 
     @classmethod
-    def warning(cls, code: str, message: str, location: SourceLocation = None,
+    def warning(cls, code: str, message: str,
+                location: Optional[SourceLocation] = None,
                 hint: str = "") -> 'Diagnostic':
         return cls(DiagnosticSeverity.WARNING, code, message,
                    location or unknown_location(), hint)
 
     @classmethod
-    def note(cls, code: str, message: str, location: SourceLocation = None,
+    def note(cls, code: str, message: str,
+             location: Optional[SourceLocation] = None,
              hint: str = "") -> 'Diagnostic':
         return cls(DiagnosticSeverity.NOTE, code, message,
                    location or unknown_location(), hint)
 
-    def add_note(self, message: str, location: SourceLocation = None,
+    def add_note(self, message: str, location: Optional[SourceLocation] = None,
                  hint: str = "") -> 'Diagnostic':
         """Attach a secondary NOTE to this diagnostic (multi-position chain)."""
         self.notes.append(Diagnostic.note("N1", message, location, hint))
@@ -162,7 +165,7 @@ class Diagnostic:
                 msg += f"\n  hint: {n.hint}"
         return msg
 
-    def render_with_source(self, source: 'SourceMap' = None) -> str:
+    def render_with_source(self, source: Optional['SourceMap'] = None) -> str:
         """Render this diagnostic with an optional source-line/caret excerpt.
 
         When ``source`` (a ``SourceMap``) provides the file contents, the
@@ -194,17 +197,20 @@ class DiagnosticCollector:
         """Record a diagnostic."""
         self.diagnostics.append(diag)
 
-    def error(self, code: str, message: str, location: SourceLocation = None,
+    def error(self, code: str, message: str,
+              location: Optional[SourceLocation] = None,
               hint: str = "") -> None:
         """Shorthand for emitting an ERROR diagnostic."""
         self.emit(Diagnostic.error(code, message, location, hint))
 
-    def warning(self, code: str, message: str, location: SourceLocation = None,
+    def warning(self, code: str, message: str,
+                location: Optional[SourceLocation] = None,
                 hint: str = "") -> None:
         """Shorthand for emitting a WARNING diagnostic."""
         self.emit(Diagnostic.warning(code, message, location, hint))
 
-    def note(self, code: str, message: str, location: SourceLocation = None,
+    def note(self, code: str, message: str,
+             location: Optional[SourceLocation] = None,
              hint: str = "") -> None:
         """Shorthand for emitting a NOTE diagnostic."""
         self.emit(Diagnostic.note(code, message, location, hint))
@@ -239,7 +245,8 @@ class DiagnosticCollector:
     }
 
     def report(self, min_severity: DiagnosticSeverity = DiagnosticSeverity.ERROR,
-               max_errors: int = 50, source: 'SourceMap' = None) -> str:
+               max_errors: int = 50,
+               source: Optional['SourceMap'] = None) -> str:
         """Format diagnostics at or above ``min_severity`` as a readable report.
 
         The default ``min_severity=ERROR`` suppresses warnings and notes from
@@ -321,6 +328,7 @@ W_SEM_UNREACHABLE    = "W003"  # Unreachable code
 W_XFORM_FALLBACK     = "W010"  # Using fallback codegen
 W_CODEGEN_UNSAFE     = "W020"  # Potentially unsafe cast
 W_SEM_MODULE_CYCLE   = "W040"  # USE dependency cycle between modules
+W_SEM_INDEX_CAPPED   = "W044"  # native-module index walk hit its bound
 
 # Cray pointer semantic checks (W030–W034)
 W_CRAY_PTR_ARRAY     = "W030"  # Cray pointer declared as array

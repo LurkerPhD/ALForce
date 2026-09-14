@@ -1,0 +1,4 @@
+# gap_elsewhere_call_abi: only main.f → C++.
+# stubs.f must stay native Fortran — IFUN has to be an UNKNOWN callee so the
+# fallback forward declaration is built from the call-site slot count.
+main.f

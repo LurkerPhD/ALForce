@@ -12,7 +12,9 @@ manglers and will produce wrong symbols if ``name_suffix`` is ever
 changed from ``"_"``.
 """
 
-import ast, pathlib, re
+import ast
+import pathlib
+import re
 
 SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
 
@@ -52,8 +54,8 @@ def test_no_raw_mangling_in_lowering():
         for lineno, line in _check_mangling_ast(pyfile):
             violations.append(f"  {pyfile.name}:{lineno}: {line}")
     assert not violations, (
-        f"lowering/ must use emit_abi_func_name()/safe_ident().  "
-        f"Violations:\n" + "\n".join(violations)
+        "lowering/ must use emit_abi_func_name()/safe_ident().  "
+        "Violations:\n" + "\n".join(violations)
     )
 
 
@@ -66,8 +68,8 @@ def test_no_new_raw_mangling_in_passes():
         for lineno, line in _check_mangling_ast(pyfile):
             violations.append(f"  {pyfile.name}:{lineno}: {line}")
     assert not violations, (
-        f"New passes must use emit_abi_func_name()/safe_ident().  "
-        f"Violations:\n" + "\n".join(violations)
+        "New passes must use emit_abi_func_name()/safe_ident().  "
+        "Violations:\n" + "\n".join(violations)
     )
 
 
@@ -80,6 +82,6 @@ def test_no_raw_mangling_in_non_permitted_passes():
         for lineno, line in _check_mangling_ast(pyfile):
             violations.append(f"  {pyfile.name}:{lineno}: {line}")
     assert not violations, (
-        f"passes/ must use emit_abi_func_name()/safe_ident()/param_void_ptr_name() "
-        f"instead of manual name + '_' concatenation.  Violations:\n" + "\n".join(violations)
+        "passes/ must use emit_abi_func_name()/safe_ident()/param_void_ptr_name() "
+        "instead of manual name + '_' concatenation.  Violations:\n" + "\n".join(violations)
     )

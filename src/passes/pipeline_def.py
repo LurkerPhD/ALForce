@@ -96,8 +96,17 @@ _PHASE1_PASSES = [
     SymbolCollectorPass(),         # 2  global symbols, COMMON blocks
     ModuleUsePass(),               # 3  module variables + USE import mapping
     CrayPointerResolverPass(),     # 4  Cray pointee → HirSymbol fields
-    ImplicitResolverPass(),        # 5  implicit type resolution
-    StatementFunctionPass(),       # 6  detect stmt funcs BEFORE lowering
+    # 5  detect stmt funcs BEFORE implicit typing — ImplicitResolverPass
+    #    asks whether a name is a procedure this unit defines, and the answer
+    #    lives on `HirAssignment.is_stmt_func`, which THIS pass sets.  It only
+    #    needs `hir_units` + `global_symbols` (SymbolCollector, pass 2), and
+    #    its array-ness test reads `is_array`, set by ast_to_hir (pass 0) and
+    #    SymbolCollector.  Running it after ImplicitResolverPass made that
+    #    question unanswerable, so a statement function the unit defines and
+    #    never CALLS got `f2c_i4 and_ = {0};` minted beside the emitter's
+    #    `auto and_ = [&](...)` lambda ('redefinition of and_').
+    StatementFunctionPass(),       # 5  detect stmt funcs BEFORE typing
+    ImplicitResolverPass(),        # 6  implicit type resolution
     EntryExpanderPass(),           # 7  ENTRY point detection
 ]
 

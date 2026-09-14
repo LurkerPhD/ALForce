@@ -17,32 +17,32 @@ return a transformed CppIR tree.  No mutable state, no pass context.
 from __future__ import annotations
 from dataclasses import fields, is_dataclass
 import itertools
-import re as _re
-from typing import Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from src.cpp_ir.expressions import (
     CppExpression, CppStringLiteral, CppBinaryOp, CppFunctionCall,
-)
-from src.cpp_ir.nodes import (CppStatement, CppVarDecl, CppExprStmt,
-                               CppFor, CppWhile, CppIf, CppCompound,
-                               CppFunction, CppWriteStmt, CppSwitch,
-                               CppForallStmt, CppGoto, CppLabel)
-from src.cpp_ir.cpp_types import (CppFundamentalType, CppArrayType,
-                                   CppReferenceType, CppTemplateType,
-                                   CppNamedType, KIND_COMMON_REF)
-from src.cpp_ir.expressions import (
-    CppBinaryOp, CppVariableRef, CppLiteral, CppDataRef,
+    CppVariableRef, CppLiteral, CppDataRef,
     CppReinterpretCast, CppArrayRef, CppFortranArrayRef,
     CppUnaryOp, CppStaticCast, CppDeref, CppAddrOf,
     CppMemberAccess, CppTemplateInstantiation, CppPtrAdd,
-    CppVariableRef, CppLiteral, CppF2CCommonBind, CppLambdaExpr,
-    CppF2CAbiCall,
-)
-from src.cpp_ir.expressions import (
+    CppF2CCommonBind, CppLambdaExpr, CppF2CAbiCall,
     CppSubstringRef, CppSubstringWrite, CppSliceRef,
 )
+from src.abi.names import F2C_INTEGER_CTOR, F2C_INTEGER_NAME, F2C_PTR_INT
+from src.cpp_ir.nodes import (CppStatement, CppVarDecl, CppExprStmt,
+                               CppFor, CppWhile, CppIf, CppCompound,
+                               CppFunction, CppWriteStmt, CppSwitch,
+                               CppForallStmt, CppGoto, CppLabel,
+                               CppCommonBlock,
+                               # The body-field authority for this layer.
+                               cpp_stmt_body_attrs)
+from src.cpp_ir.cpp_types import (CppType, CppFundamentalType, CppArrayType,
+                                   CppReferenceType, CppTemplateType,
+                                   CppNamedType, KIND_COMMON_REF)
 from src.intrinsics import runtime_name as _runtime_name
 from src.abi.mangle import safe_ident as _safe_ident
+from src.pipeline_utils import try_int as _try_int
+from src.symbol_table import ScopedSymbolTable
 from src.abi.types import type_to_string
 from src.type_mapping import (
     common_ref_type_name,
@@ -73,7 +73,7 @@ def bind_module_aliases(stmts: List[CppStatement],
     Pure function: walks the CppIR tree (statements + expressions) via
     dataclass reflection, exactly like ``analysis.collect_cpp_var_names``.
     """
-    def _visit(val) -> None:
+    def _visit(val: Any) -> None:
         if val is None:
             return
         if isinstance(val, _MODULE_NAMED_REFS) and val.module_name:
@@ -81,10 +81,15 @@ def bind_module_aliases(stmts: List[CppStatement],
             if local is not None:
                 val.module_name = ""
                 val.name = local
-                sn = getattr(val, 'safe_name', None)
-                if sn is not None:
+                # ``safe_name`` is a per-class cache, not a contract: the
+                # reference nodes that precompute one declare the field, the
+                # rest (CppArrayRef, CppFortranArrayRef) render from ``name``
+                # directly.  Keep the cache in sync only where it exists; the
+                # write goes through setattr because the guard is a runtime
+                # hasattr across a union of unrelated classes.
+                if hasattr(val, 'safe_name'):
                     from src.abi.mangle import safe_ident
-                    val.safe_name = safe_ident(local)
+                    setattr(val, 'safe_name', safe_ident(local))
         if is_dataclass(val):
             for f in fields(val):
                 _visit(getattr(val, f.name))
@@ -98,7 +103,7 @@ def bind_module_aliases(stmts: List[CppStatement],
 
 def constant_fold_string_concat(
     left: CppExpression, right: CppExpression, op: str
-) -> Optional[CppBinaryOp]:
+) -> Optional[CppExpression]:
     """Fold two consecutive string literals into one at compile time.
 
     ``"Open" // "AI"`` → ``CppStringLiteral("OpenAI")``.
@@ -109,7 +114,10 @@ def constant_fold_string_concat(
     (e.g. ``const char* + fstring<N>``) resolves via overloads.
 
     Returns ``None`` if the operation is not string concatenation,
-    allowing the caller to fall through to normal binary op lowering.
+    allowing the caller to fall through to normal binary op lowering.  The
+    successful results are a ``CppStringLiteral`` (the folded constant) or a
+    ``CppBinaryOp`` (the wrapped operands), so the return type is the
+    ``CppExpression`` base rather than the narrower ``CppBinaryOp``.
     """
     if op != "//":
         return None
@@ -225,10 +233,15 @@ def match_malloc_call(expr: CppExpression, ptr_name: str) -> bool:
             and rhs.name in _MALLOC_RUNTIME_NAMES)
 
 
-def match_any_assignment(expr: CppExpression, target_names: set) -> Optional[Tuple[str, CppExpression]]:
+def match_any_assignment(
+        expr: CppExpression, target_names: set
+) -> Optional[Tuple[str, Optional[CppExpression]]]:
     """Match ``name = <expr>`` where ``name`` is in ``target_names``.
 
-    Returns ``(matched_name, rhs_expr)`` or ``None``.
+    Returns ``(matched_name, rhs_expr)`` or ``None``.  ``rhs_expr`` is itself
+    Optional: ``CppBinaryOp.right`` is an optional field, and a matched
+    assignment whose right side was never filled in is reported as such
+    rather than papered over.
     """
     if not isinstance(expr, CppBinaryOp) or expr.op != _ASSIGN_OP:
         return None
@@ -247,22 +260,30 @@ def _iter_subexprs(expr: CppExpression) -> Iterator[CppExpression]:
 
 
 def _expr_children(expr: CppExpression) -> List[CppExpression]:
-    """Return the immediate child ``CppExpression`` nodes of *expr*."""
+    """Return the immediate child ``CppExpression`` nodes of *expr*.
+
+    Every child SLOT in this IR is an optional field (``CppBinaryOp.left``,
+    ``CppUnaryOp.operand``, ``CppDataRef.inner``, ``CppMemberAccess.target``,
+    ``CppPtrAdd.base``), but every consumer walks the result as
+    ``CppExpression``.  The unset slots are therefore dropped here — the one
+    boundary that decides what counts as a child, and the honest answer: an
+    unset slot is not a node.
+    """
     if isinstance(expr, CppBinaryOp):
-        return [expr.left, expr.right]
+        return [c for c in (expr.left, expr.right) if c is not None]
     if isinstance(expr, CppUnaryOp):
-        return [expr.operand]
+        return [expr.operand] if expr.operand is not None else []
     if isinstance(expr, (CppReinterpretCast, CppStaticCast, CppDataRef,
                          CppAddrOf, CppDeref)):
-        return [expr.inner]
+        return [expr.inner] if expr.inner is not None else []
     if isinstance(expr, CppFunctionCall):
         return list(expr.args)
     if isinstance(expr, (CppArrayRef, CppFortranArrayRef)):
         return list(expr.indices)
     if isinstance(expr, CppMemberAccess):
-        return [expr.target]
+        return [expr.target] if expr.target is not None else []
     if isinstance(expr, CppPtrAdd):
-        return [expr.base]
+        return [expr.base] if expr.base is not None else []
     if isinstance(expr, CppTemplateInstantiation):
         return list(expr.ctor_args)
     return []
@@ -301,9 +322,6 @@ def match_equiv_assignment(expr: CppExpression, equiv_name: str) -> bool:
 
 # ── DATA initialization rewrite ────────────────────────────────
 
-from typing import Dict
-from src.abi.names import F2C_INTEGER_CTOR, F2C_PTR_INT
-
 
 def dedup_cpp_var_decls(body: List[CppStatement],
                         _seen: Optional[Set[str]] = None) -> List[CppStatement]:
@@ -323,34 +341,25 @@ def dedup_cpp_var_decls(body: List[CppStatement],
             continue
         if isinstance(s, CppVarDecl):
             _seen.add(s.name.lower())
-        elif isinstance(s, CppFor):
-            s.body = dedup_cpp_var_decls(s.body or [], _seen)
-        elif isinstance(s, CppWhile):
-            s.body = dedup_cpp_var_decls(s.body or [], _seen)
-        elif isinstance(s, CppIf):
-            s.then_body = dedup_cpp_var_decls(s.then_body or [], _seen)
-            s.else_body = dedup_cpp_var_decls(s.else_body or [], _seen)
-        elif isinstance(s, CppCompound):
-            s.stmts = dedup_cpp_var_decls(s.stmts or [], set(_seen))
+        else:
+            # Every nested body, through the shared authority (src/cpp_ir/
+            # nodes.py).  The if/elif chain this replaced listed CppFor /
+            # CppWhile / CppIf / CppCompound and silently skipped
+            # CppWhereStmt, CppForallStmt and CppSwitch (round-21 audit,
+            # H-8: a duplicate declaration inside a WHERE body survived).
+            # A CppCompound gets a COPY of the seen set: a brace block is the
+            # one construct that really does scope, so a name declared in it
+            # must not suppress an outer one (preserved from the chain).
+            for _attr in cpp_stmt_body_attrs(s):
+                _children = getattr(s, _attr, None) or []
+                _sub = set(_seen) if isinstance(s, CppCompound) else _seen
+                setattr(s, _attr, dedup_cpp_var_decls(_children, _sub))
         result.append(s)
     return result
 
 
-_INT_RE = _re.compile(r"^[+-]?\d+$")
-
-
-def _try_int(s) -> Optional[int]:
-    """Parse ``s`` as a plain integer literal, or return None if symbolic."""
-    if isinstance(s, bool):
-        return None
-    if isinstance(s, int):
-        return s
-    if isinstance(s, str) and _INT_RE.match(s.strip()):
-        return int(s)
-    return None
-
-
-def build_array_static_init_list(cpp_type, pos_vals: dict) -> Optional[str]:
+def build_array_static_init_list(cpp_type: CppType,
+                                 pos_vals: dict) -> Optional[str]:
     """Full initializer-list string for a static array's compile-time init.
 
     ``pos_vals`` maps 0-based flat storage positions to rendered C++ values.
@@ -383,8 +392,8 @@ def build_array_static_init_list(cpp_type, pos_vals: dict) -> Optional[str]:
 def apply_data_inits(
     body: List[CppStatement],
     local_data_inits: Dict[str, str],
-    is_commontype_fn=None,
-    static_data_inited: Optional[set] = None,
+    is_commontype_fn: Optional[Callable[[CppType], bool]] = None,
+    static_data_inited: Optional[set] = None
 ) -> List[CppStatement]:
     """Apply DATA initializer values to local variable declarations.
 
@@ -410,7 +419,8 @@ def apply_data_inits(
     state on every call).
     """
     if is_commontype_fn is None:
-        is_commontype_fn = lambda _: False
+        def is_commontype_fn(_: Any) -> bool:
+            return False
     if not local_data_inits:
         return body
     if static_data_inited is None:
@@ -475,7 +485,8 @@ def apply_data_inits(
     return new_body
 
 
-def _apply_data_init_to_decl(s, dv, is_commontype_fn,
+def _apply_data_init_to_decl(s: CppVarDecl, dv: str,
+                             is_commontype_fn: Callable[[CppType], bool],
                              static_data_inited: Optional[set] = None) -> list:
     """Apply one DATA init value to a declaration (decl + optional assign)."""
     if is_commontype_fn(s.type) or isinstance(s.type, CppArrayType):
@@ -507,9 +518,14 @@ def _apply_data_init_to_decl(s, dv, is_commontype_fn,
 
 
 def insert_assign_tracking_var(
-    body: List[CppStatement], var_name: str
+    body: List[CppStatement], var_name: str, is_static: bool = False
 ) -> List[CppStatement]:
-    """Insert an ASSIGN tracking variable declaration if not already present."""
+    """Insert an ASSIGN tracking variable declaration if not already present.
+
+    *is_static* mirrors the ASSIGN'd variable's storage duration: the
+    tracking var must outlive the call whenever the variable it stands for
+    does, or the assigned label is lost between calls.
+    """
     safe = f"_f2c_assign_{var_name}"
     for s in body:
         if isinstance(s, CppVarDecl) and s.name == safe:
@@ -517,6 +533,7 @@ def insert_assign_tracking_var(
     body.insert(0, CppVarDecl(
         name=safe,
         type=CppFundamentalType(F2C_INTEGER_CTOR, 4),
+        is_static=is_static,
         init="{0}",
     ))
     return body
@@ -607,7 +624,7 @@ def emit_common_data_decls(common_blocks_ir: list,
     return data_common_body
 
 
-def common_member_decls(cb, common_data_names: set,
+def common_member_decls(cb: CppCommonBlock, common_data_names: set,
                         existing_names: set, int_width: int) -> list:
     """Declarations for COMMON members referenced by DATA (missing ones)."""
     decls = []
@@ -629,7 +646,7 @@ def common_member_decls(cb, common_data_names: set,
                            m.type,
                            (CppFundamentalType, CppTemplateType,
                             CppNamedType))
-                       else F2C_INTEGER_CTOR)
+                       else F2C_INTEGER_NAME)
             decls.append(CppVarDecl(
                 name=mn,
                 type=CppTemplateType(kind=KIND_COMMON_REF,
@@ -638,7 +655,8 @@ def common_member_decls(cb, common_data_names: set,
     return decls
 
 
-def common_binding_stmt(cb, common_data_names: set, all_stmts: list) -> list:
+def common_binding_stmt(cb: CppCommonBlock, common_data_names: set,
+                        all_stmts: list) -> list:
     """Emit a single F2C_COMMON binding when one does not already exist.
 
     Iterate cb.members list (NOT the set) to preserve declaration order
@@ -686,7 +704,8 @@ def inject_common_prelude(body: List[CppStatement],
 # ═══════════════════════════════════════════════════════════════════
 
 
-def fixup_cray_pointers(cpp_units: list, gs, cray_entries: list) -> None:
+def fixup_cray_pointers(cpp_units: list, gs: ScopedSymbolTable,
+                        cray_entries: list) -> None:
     """Apply Cray pointer fixups to every function body in the TUs."""
     for tu in cpp_units:
         for block in tu.extern_c_blocks:
@@ -694,7 +713,7 @@ def fixup_cray_pointers(cpp_units: list, gs, cray_entries: list) -> None:
                 fixup_function_body(gs, func.body, cray_entries)
 
 
-def fixup_function_body(gs, body: List[CppStatement],
+def fixup_function_body(gs: ScopedSymbolTable, body: List[CppStatement],
                         cray_entries: list) -> None:
     """Apply Cray pointer fixups to a single function body."""
     if not body:
@@ -733,7 +752,8 @@ def fixup_function_body(gs, body: List[CppStatement],
     add_set_ptr_after_assignments(gs, body, ptr_to_pointee)
 
 
-def add_set_ptr_after_assignments(gs, body, ptr_to_pointee) -> None:
+def add_set_ptr_after_assignments(gs: ScopedSymbolTable, body: list,
+                                  ptr_to_pointee: dict) -> None:
     """Add set_ptr after every Cray pointer assignment (reverse scan)."""
     for i in range(len(body) - 1, -1, -1):
         s = body[i]
@@ -760,7 +780,7 @@ def add_set_ptr_after_assignments(gs, body, ptr_to_pointee) -> None:
             body.insert(i + 1, set_ptr_stmt)
 
 
-def is_scalar_pointee(gs, pointee_name: str) -> bool:
+def is_scalar_pointee(gs: ScopedSymbolTable, pointee_name: str) -> bool:
     """Check if a Cray pointee is a scalar (no real array dimensions)."""
     sym = gs.lookup_flat(pointee_name.lower())
     if not sym:
@@ -775,7 +795,7 @@ def is_scalar_pointee(gs, pointee_name: str) -> bool:
     return True  # Only placeholder dimensions → scalar
 
 
-def is_target_array(gs, target_name: str) -> bool:
+def is_target_array(gs: ScopedSymbolTable, target_name: str) -> bool:
     """Check if a LOC target is an array type (has .data())."""
     sym = gs.lookup_flat(target_name.lower())
     if not sym:
@@ -792,7 +812,7 @@ def is_target_array(gs, target_name: str) -> bool:
 def build_scalar_deref_expr(safe_ptr: str,
                             pointee_type: Optional[str] = None) -> CppExpression:
     """Build *reinterpret_cast<T*>(static_cast<f2c_ptr_int>(p))."""
-    elem_name = pointee_type or F2C_INTEGER_CTOR
+    elem_name = pointee_type or F2C_INTEGER_NAME
     return CppDeref(
         inner=CppReinterpretCast(
             target_type=f"{elem_name}*",
@@ -801,7 +821,8 @@ def build_scalar_deref_expr(safe_ptr: str,
                 inner=CppVariableRef(name=safe_ptr))))
 
 
-def get_pointee_type_name(gs, pointee_name: str) -> Optional[str]:
+def get_pointee_type_name(gs: ScopedSymbolTable,
+                          pointee_name: str) -> Optional[str]:
     """Get the C++ element type name for a pointee variable."""
     from src.cpp_ir.cpp_types import CppStringType
     sym = gs.lookup_flat(pointee_name.lower())
@@ -814,10 +835,11 @@ def get_pointee_type_name(gs, pointee_name: str) -> Optional[str]:
         return "char"
     if hasattr(ct, 'name') and ct.name:
         return ct.name
-    return F2C_INTEGER_CTOR
+    return F2C_INTEGER_NAME
 
 
-def resolve_symbolic_dim(gs, dim_expr: str) -> Optional[str]:
+def resolve_symbolic_dim(gs: ScopedSymbolTable,
+                         dim_expr: str) -> Optional[str]:
     """Resolve a symbolic dimension expression to its numeric value."""
     if not dim_expr:
         return None
@@ -829,7 +851,7 @@ def resolve_symbolic_dim(gs, dim_expr: str) -> Optional[str]:
     return None
 
 
-def build_pointee_set_ptr(gs, pointee_name: str,
+def build_pointee_set_ptr(gs: ScopedSymbolTable, pointee_name: str,
                           safe_ptr: str) -> Optional[CppExprStmt]:
     """Build a.set_ptr(reinterpret_cast<T*>(ptr1), {dims}) expression."""
     sym = gs.lookup_flat(pointee_name.lower())
@@ -864,20 +886,23 @@ def build_pointee_set_ptr(gs, pointee_name: str,
         args=[ptr_expr, dim_expr]))
 
 
-def pointee_elem_type_name(sym) -> str:
+def pointee_elem_type_name(sym: Any) -> str:
     """Resolve the array element type name for a pointee's set_ptr cast."""
     from src.abi.types import type_to_string as _type_to_str
     pointee_type = getattr(sym, 'cpp_type', None)
-    if isinstance(pointee_type, CppArrayType):
-        elem_type = pointee_type.element_type
-    else:
-        elem_type = pointee_type
+    # ``getattr`` with a None default, so the un-annotated local picks up the
+    # optional shape; state it as the CppType it is (or None when the symbol
+    # has no resolved type).
+    elem_type: Optional[CppType] = (
+        pointee_type.element_type if isinstance(pointee_type, CppArrayType)
+        else pointee_type)
     if elem_type is not None:
         return _type_to_str(elem_type)
-    return F2C_INTEGER_CTOR
+    return F2C_INTEGER_NAME
 
 
-def pointee_extents(gs, sym, raw_extents) -> list:
+def pointee_extents(gs: ScopedSymbolTable, sym: Any,
+                    raw_extents: list) -> list:
     """Resolve symbolic pointee extents using ``HirDim.dim_expr``."""
     hdims = getattr(sym, 'dimensions', None)
     extents = []
@@ -893,34 +918,43 @@ def pointee_extents(gs, sym, raw_extents) -> list:
     return extents
 
 
-def replace_pointee_refs_in_body(gs, body: list,
+def replace_pointee_refs_in_body(gs: ScopedSymbolTable, body: list,
                                  pointee_name: str, safe_ptr: str) -> None:
     """Replace all CppVariableRef for the pointee with a dereference expr."""
-    safe_pointee = _safe_ident(pointee_name)
     pointee_lower = pointee_name.lower() if pointee_name else ""
     pointee_type = get_pointee_type_name(gs, pointee_name)
     for i, s in enumerate(body):
         if isinstance(s, CppVarDecl) and s.name.lower() == pointee_lower:
             continue
         if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
-            s.expr_obj = replace_var_ref(s.expr_obj, pointee_lower, safe_ptr,
+            # The statement's expression is a real node (the hasattr guard
+            # skips an unset slot), so the rewrite cannot come back None.
+            _rewritten = replace_var_ref(s.expr_obj, pointee_lower, safe_ptr,
                                          pointee_type)
+            if _rewritten is not None:
+                s.expr_obj = _rewritten
         elif isinstance(s, CppWriteStmt):
-            new_items = []
-            for item in s.items:
-                new_items.append(
-                    replace_var_ref(item, pointee_lower, safe_ptr, pointee_type))
-            s.items = new_items
+            s.items = [
+                _w for _w in (replace_var_ref(item, pointee_lower, safe_ptr,
+                                              pointee_type)
+                              for item in s.items) if _w is not None]
         elif isinstance(s, CppVarDecl):
             if hasattr(s, 'init_expr') and s.init_expr:
                 s.init_expr = replace_var_ref(s.init_expr, pointee_lower,
                                               safe_ptr, pointee_type)
 
 
-def replace_var_ref(expr: CppExpression,
+def replace_var_ref(expr: Optional[CppExpression],
                     pointee_lower: str, safe_ptr: str,
-                    pointee_type: Optional[str] = None) -> CppExpression:
-    """Recursively replace CppVariableRef for pointee with dereference."""
+                    pointee_type: Optional[str] = None
+                    ) -> Optional[CppExpression]:
+    """Recursively replace CppVariableRef for pointee with dereference.
+
+    Both the parameter and the result are optional because every child slot
+    this walks is an optional field: an unset slot is passed through as
+    ``None`` (the rewrite of "nothing" is "nothing"), and the result is
+    assigned straight back into the slot it came from.
+    """
     if expr is None:
         return None
 
@@ -945,14 +979,20 @@ def replace_var_ref(expr: CppExpression,
     elif isinstance(expr, CppUnaryOp):
         expr.operand = replace_var_ref(expr.operand, pointee_lower, safe_ptr, pointee_type)
     elif isinstance(expr, CppFunctionCall):
+        # ``replace_var_ref`` returns Optional (its operand can be an unset
+        # slot); these fields are non-optional lists, so an unset operand
+        # simply drops out — the same convention ``_expr_children`` uses.
         expr.args = [
-            replace_var_ref(a, pointee_lower, safe_ptr, pointee_type) for a in expr.args]
+            _r for _r in (replace_var_ref(a, pointee_lower, safe_ptr, pointee_type)
+                          for a in expr.args) if _r is not None]
     elif isinstance(expr, CppArrayRef):
         expr.indices = [
-            replace_var_ref(i, pointee_lower, safe_ptr, pointee_type) for i in expr.indices]
+            _r for _r in (replace_var_ref(i, pointee_lower, safe_ptr, pointee_type)
+                          for i in expr.indices) if _r is not None]
     elif isinstance(expr, CppTemplateInstantiation):
         expr.ctor_args = [
-            replace_var_ref(a, pointee_lower, safe_ptr, pointee_type) for a in expr.ctor_args]
+            _r for _r in (replace_var_ref(a, pointee_lower, safe_ptr, pointee_type)
+                          for a in expr.ctor_args) if _r is not None]
     elif isinstance(expr, CppMemberAccess):
         expr.target = replace_var_ref(expr.target, pointee_lower, safe_ptr, pointee_type)
     elif isinstance(expr, CppLambdaExpr):
@@ -963,8 +1003,8 @@ def replace_var_ref(expr: CppExpression,
     return expr
 
 
-def fixup_loc_pointer(gs, body: list, safe_ptr: str, safe_pointee: str,
-                      ptr_name: str) -> None:
+def fixup_loc_pointer(gs: ScopedSymbolTable, body: list, safe_ptr: str,
+                      safe_pointee: str, ptr_name: str) -> None:
     """Fixup a Cray pointer assigned via f2c::loc()."""
     is_scalar = is_scalar_pointee(gs, safe_pointee)
 
@@ -988,7 +1028,8 @@ def fixup_loc_pointer(gs, body: list, safe_ptr: str, safe_pointee: str,
             body.insert(idx + 1, set_ptr_stmt)
 
 
-def rewrite_loc_expr(gs, s, safe_ptr, loc_target) -> None:
+def rewrite_loc_expr(gs: ScopedSymbolTable, s: CppExprStmt, safe_ptr: str,
+                     loc_target: str) -> None:
     """Rewrite one ``p = f2c::loc(target)`` into a reinterpret_cast.
 
     The loc target's module is read off the original expression being
@@ -997,9 +1038,18 @@ def rewrite_loc_expr(gs, s, safe_ptr, loc_target) -> None:
     produce the Fortran-mangled ``F2C_ABI_MODULE(mod, name)`` symbol.
     A mangled target can never be rebuilt from the bare name: the module
     symbol, not the identifier, is the object the Cray pointer must alias.
+
+    ``s`` is a ``CppExprStmt``, not the ``CppStatement`` base: the rewrite
+    reads and replaces ``s.expr_obj``, which only the expression-statement
+    node declares — and the caller collects its indices from
+    ``isinstance(s, CppExprStmt)`` matches, so that is always what arrives.
     """
     loc_module = ""
-    rhs = s.expr_obj.right
+    # The statement being rewritten is an ASSIGNMENT (the caller matched it
+    # with ``match_loc_assignment``), so its expression is the CppBinaryOp
+    # whose right side is the ``f2c::loc(target)`` call.
+    _assign = s.expr_obj
+    rhs = _assign.right if isinstance(_assign, CppBinaryOp) else None
     if (isinstance(rhs, CppFunctionCall) and len(rhs.args) == 1
             and isinstance(rhs.args[0], CppVariableRef)):
         loc_module = rhs.args[0].module_name
@@ -1013,10 +1063,12 @@ def rewrite_loc_expr(gs, s, safe_ptr, loc_target) -> None:
         # the lowering's descriptor path uses (``is_assumed_shape`` on the
         # symbol's cpp_type — never the rendered name); a bare local
         # f2c::arr carries no module and needs ``.data()``.
-        if loc_module and not _symbol_is_descriptor_view(gs, loc_target):
-            inner_expr = target_ref
-        else:
-            inner_expr = CppDataRef(inner=target_ref)
+        # Either the bare name (a module bare C array decays to its data
+        # pointer) or an explicit ``.data()`` call: both are CppExpression.
+        inner_expr: CppExpression = (
+            target_ref if loc_module
+            and not _symbol_is_descriptor_view(gs, loc_target)
+            else CppDataRef(inner=target_ref))
     else:
         inner_expr = CppAddrOf(inner=target_ref)
     s.expr_obj = CppBinaryOp(
@@ -1026,7 +1078,7 @@ def rewrite_loc_expr(gs, s, safe_ptr, loc_target) -> None:
                                  inner=inner_expr))
 
 
-def _symbol_is_descriptor_view(gs, name: str) -> bool:
+def _symbol_is_descriptor_view(gs: ScopedSymbolTable, name: str) -> bool:
     """True when *name*'s symbol is the native-Fortran descriptor view.
 
     The structural counterpart of lowering's ``is_descriptor_view`` (a
@@ -1040,7 +1092,7 @@ def _symbol_is_descriptor_view(gs, name: str) -> bool:
     return isinstance(cat, CppArrayType) and bool(cat.is_assumed_shape)
 
 
-def fixup_malloc_pointer(gs, body: list, safe_ptr: str,
+def fixup_malloc_pointer(gs: ScopedSymbolTable, body: list, safe_ptr: str,
                          safe_pointee: str) -> None:
     """Fixup a Cray pointer assigned via malloc/alloc."""
     pointee_decl = next((s for s in body
@@ -1065,7 +1117,8 @@ def fixup_malloc_pointer(gs, body: list, safe_ptr: str,
         body.insert(target_pos, set_ptr_stmt)
 
 
-def malloc_insert_pos(body, safe_ptr, safe_pointee) -> tuple:
+def malloc_insert_pos(body: list, safe_ptr: str,
+                      safe_pointee: str) -> tuple:
     """Find the malloc-call and pointee-decl positions in *body*."""
     insert_pos = None
     pointee_pos = None
@@ -1081,7 +1134,7 @@ def malloc_insert_pos(body, safe_ptr, safe_pointee) -> tuple:
     return insert_pos, pointee_pos
 
 
-def equiv_pointer_pos(body, safe_ptr) -> tuple:
+def equiv_pointer_pos(body: list, safe_ptr: str) -> tuple:
     """Equivalence-backed pointer info: (alias_idx, primary_name)."""
     ptr_lower = safe_ptr.lower()
     for j, s in enumerate(body):
@@ -1094,9 +1147,11 @@ def equiv_pointer_pos(body, safe_ptr) -> tuple:
     return None, None
 
 
-def set_ptr_target_pos(body, safe_pointee, insert_pos,
-                       pointee_pos, equiv_alias_idx,
-                       equiv_primary_name) -> Optional[int]:
+def set_ptr_target_pos(body: list, safe_pointee: str,
+                       insert_pos: Optional[int],
+                       pointee_pos: Optional[int],
+                       equiv_alias_idx: Optional[int],
+                       equiv_primary_name: Optional[str]) -> Optional[int]:
     """Compute where the set_ptr statement should be inserted."""
     if insert_pos is not None:
         return insert_pos  # right after the malloc/alloc statement
@@ -1152,7 +1207,8 @@ def _should_hoist(stmt: CppWriteStmt) -> bool:
     return _is_user_func_call(item)
 
 
-def _hoist_write(stmt: CppWriteStmt, tmp_counter) -> List[CppStatement]:
+def _hoist_write(stmt: CppWriteStmt,
+                 tmp_counter: Iterator[int]) -> List[CppStatement]:
     """Replace write with temp var decl + write using temp var."""
     tmp_name = f"_f2c_wtmp_{next(tmp_counter)}"
     temp_decl = CppVarDecl(
@@ -1165,36 +1221,29 @@ def _hoist_write(stmt: CppWriteStmt, tmp_counter) -> List[CppStatement]:
 
 
 def _has_goto_or_label(stmts: List[CppStatement]) -> bool:
-    """True if the statement list (recursively) contains any goto/label."""
+    """True if the statement list (recursively) contains any goto/label.
+
+    Recursion goes through the shared body authority (src/cpp_ir/nodes.py).
+    The hand-written chain this replaced listed every container EXCEPT
+    CppWhereStmt, so a GOTO inside a WHERE body was reported absent — and
+    this function is the guard that decides whether a WRITE hoist has to be
+    protected from a GOTO crossing it (round-21 audit, H-7).
+    """
     for s in stmts:
         if isinstance(s, (CppGoto, CppLabel)):
             return True
-        if isinstance(s, CppCompound):
-            if _has_goto_or_label(s.stmts):
-                return True
-        elif isinstance(s, CppWhile):
-            if s.body and _has_goto_or_label(s.body):
-                return True
-        elif isinstance(s, CppFor):
-            if s.body and _has_goto_or_label(s.body):
-                return True
-        elif isinstance(s, CppIf):
-            if s.then_body and _has_goto_or_label(s.then_body):
-                return True
-            if s.else_body and _has_goto_or_label(s.else_body):
-                return True
-        elif isinstance(s, CppSwitch):
-            for case in s.cases:
-                if _has_goto_or_label(case.body):
-                    return True
-        elif isinstance(s, CppForallStmt):
-            if s.body and _has_goto_or_label(s.body):
+        for _attr in cpp_stmt_body_attrs(s):
+            _children = getattr(s, _attr, None)
+            # ``elsewhere`` holds CppElsewhere objects, not statements — they
+            # are containers themselves, so recurse through them the same way
+            # (cpp_stmt_body_attrs knows their `body`).
+            if _children and _has_goto_or_label(_children):
                 return True
     return False
 
 
 def _process_write_hoist_body(body: List[CppStatement],
-                              tmp_counter) -> List[CppStatement]:
+                              tmp_counter: Iterator[int]) -> List[CppStatement]:
     """Recursively process statements, hoisting as needed."""
     guard_hoists = _has_goto_or_label(body)
     result: List[CppStatement] = []
@@ -1211,24 +1260,16 @@ def _process_write_hoist_body(body: List[CppStatement],
     return result
 
 
-def _walk_write_hoist_children(stmt: CppStatement, tmp_counter) -> None:
-    """Recurse into compound statements and process their bodies."""
-    if isinstance(stmt, CppCompound):
-        stmt.stmts = _process_write_hoist_body(stmt.stmts, tmp_counter)
-    elif isinstance(stmt, CppWhile):
-        if stmt.body:
-            stmt.body = _process_write_hoist_body(stmt.body, tmp_counter)
-    elif isinstance(stmt, CppFor):
-        if stmt.body:
-            stmt.body = _process_write_hoist_body(stmt.body, tmp_counter)
-    elif isinstance(stmt, CppIf):
-        if stmt.then_body:
-            stmt.then_body = _process_write_hoist_body(stmt.then_body, tmp_counter)
-        if stmt.else_body:
-            stmt.else_body = _process_write_hoist_body(stmt.else_body, tmp_counter)
-    elif isinstance(stmt, CppSwitch):
-        for case in stmt.cases:
-            case.body = _process_write_hoist_body(case.body, tmp_counter)
-    elif isinstance(stmt, CppForallStmt):
-        if stmt.body:
-            stmt.body = _process_write_hoist_body(stmt.body, tmp_counter)
+def _walk_write_hoist_children(stmt: CppStatement,
+                               tmp_counter: Iterator[int]) -> None:
+    """Recurse into compound statements and process their bodies.
+
+    Every nested body comes from the shared authority (src/cpp_ir/nodes.py):
+    the hand-written chain this replaced omitted CppWhereStmt, so a WRITE
+    inside a WHERE body was never hoisted (round-21 audit, H-7).
+    """
+    for _attr in cpp_stmt_body_attrs(stmt):
+        _children = getattr(stmt, _attr, None)
+        if _children:
+            setattr(stmt, _attr,
+                    _process_write_hoist_body(_children, tmp_counter))

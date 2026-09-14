@@ -1,0 +1,5 @@
+# gap_allocate_nonunity_lbound_descriptor — the module that DECLARES the
+# allocatable array and the consumer that ALLOCATEs it with a non-unity lower
+# bound are both converted; driver.f90 stays native Fortran.
+arr_m.f90
+consumer.f90

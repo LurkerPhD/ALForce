@@ -25,6 +25,7 @@ class FileCompileFlags:
     int_width: int = 4
     real_width: int = 4
     fno_automatic: bool = False
+    finit_local_zero: bool = False
     fixed_format: bool | None = None
     include_dirs: list[str] = field(default_factory=list)
 
@@ -34,6 +35,7 @@ class FileCompileFlags:
             "int_width": self.int_width,
             "real_width": self.real_width,
             "fno_automatic": self.fno_automatic,
+            "finit_local_zero": self.finit_local_zero,
             "fixed_format": self.fixed_format,
             "include_dirs": list(self.include_dirs),
         }
@@ -45,6 +47,7 @@ class FileCompileFlags:
             int_width=data.get('int_width', 4),
             real_width=data.get('real_width', 4),
             fno_automatic=bool(data.get('fno_automatic', False)),
+            finit_local_zero=bool(data.get('finit_local_zero', False)),
             fixed_format=data.get('fixed_format'),
             include_dirs=list(data.get('include_dirs', [])),
         )
@@ -112,6 +115,8 @@ def parse_compile_commands(path: Path) -> list[CompileCommand]:
                 flags.fno_automatic = True
             elif arg in ('-fautomatic'):
                 flags.fno_automatic = False
+            elif arg == '-finit-local-zero':
+                flags.finit_local_zero = True
             elif arg in ('-ffixed-form', '-fixed'):
                 flags.fixed_format = True
             elif arg in ('-ffree-form', '-free'):

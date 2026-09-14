@@ -5,9 +5,9 @@ C deepf2c:   FAIL (BUILD_FAIL)
 C
 C DBLE() called on a DOUBLE PRECISION variable is a no-op in Fortran,
 C but the C++ runtime only defines f2c::dble(f2c_real) and
-C f2c::dble(f2c_integer), not f2c::dble(f2c_double).  When QQ4 is
+C f2c::dble(f2c_integer), not f2c::dble(f2c_r8).  When QQ4 is
 C already DOUBLE PRECISION, DBLE(QQ4) generates f2c::dble(qq4) where
-C qq4 is f2c_double — the call is ambiguous (can convert to both
+C qq4 is f2c_r8 — the call is ambiguous (can convert to both
 C f2c_real and f2c_integer).
       PROGRAM GAP_WH_KCONED
       DOUBLE PRECISION QQ4

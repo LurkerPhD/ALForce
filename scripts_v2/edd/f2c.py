@@ -84,7 +84,7 @@ def run(ctx, reset: bool = False, force: bool = False,
     state_path = ctx.state_path
 
     # Scan
-    log.action(f"Scanning source tree ...", action=Action.INFO)
+    log.action("Scanning source tree ...", action=Action.INFO)
     all_sources = convert_project.scan_sources_for_config(cfg)
     stem_to_subdir = convert_project.build_stem_map(all_sources, source_dirs)
     per_dir = {}
@@ -129,13 +129,13 @@ def run(ctx, reset: bool = False, force: bool = False,
     # Sentinel (skip only when not explicit and not forced)
     done_sentinel = cpp_candidates / '_pipeline_done'
     if not explicit and not force and done_sentinel.exists():
-        log.action(f"Pipeline already done — skipping (use --force to re-run)",
+        log.action("Pipeline already done — skipping (use --force to re-run)",
                    action=Action.INFO)
         log.action("DONE", indent=0, action=Action.OK)
         return
 
     if force and cpp_candidates.exists():
-        log.action(f"--force: removing old cpp_candidates/ ...",
+        log.action("--force: removing old cpp_candidates/ ...",
                    action=Action.INFO)
         shutil.rmtree(cpp_candidates)
     else:

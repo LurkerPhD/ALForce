@@ -10,11 +10,14 @@ from typing import Dict, List, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.implicit import default_implicit_type_name
-from src.abi.names import F2C_INTEGER_CTOR, F2C_REAL_CTOR, F2C_LOGICAL_CTOR, complex_ctor_name
+from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
+from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR, F2C_LOGICAL_CTOR,
+                           complex_ctor_name, default_int_type_name,
+                           default_real_type_name, default_logical_type_name)
 from src.hir.nodes import (
     HirUnit, HirCall, HirCallArg,
     HirFunctionCall, HirVariable, HirLiteral,
-    HirBinaryOp, HirAssignment,
+    HirBinaryOp, HirAssignment, HirExpr, HirStmt,
 )
 
 _OP_TO_INTERFACE = {
@@ -70,57 +73,73 @@ class OperatorOverloadResolvePass(Pass):
                 type_cache[name] = sym.cpp_type.name
 
         for hu in h_units:
-            self._walk_body(hu.body, interface_map, contained_index, type_cache)
+            self._walk_body(hu.body, interface_map, contained_index, type_cache,
+                        ctx.int_width, ctx.real_width)
             for child in getattr(hu, 'contains', []):
-                self._walk_body(child.body, interface_map, contained_index, type_cache)
+                self._walk_body(child.body, interface_map, contained_index, type_cache,
+                        ctx.int_width, ctx.real_width)
 
         return PassResult.success(input_data)
 
-    def _walk_body(self, body: list, interface_map, contained_index, type_cache) -> None:
+    def _walk_body(self, body: list, interface_map: Dict[str, List[str]],
+                   contained_index: Dict[str, HirUnit],
+                   type_cache: Dict[str, str], int_width: int,
+                   real_width: int) -> None:
         i = 0
         while i < len(body):
             stmt = body[i]
-            replaced = self._walk_stmt(stmt, interface_map, contained_index, type_cache)
+            replaced = self._walk_stmt(stmt, interface_map, contained_index, type_cache, int_width, real_width)
             if replaced is not None:
                 body[i] = replaced
             i += 1
 
-    def _walk_stmt(self, stmt, interface_map, contained_index, type_cache) -> Optional[HirCall]:
+    def _walk_stmt(self, stmt: HirStmt, interface_map: Dict[str, List[str]],
+                   contained_index: Dict[str, HirUnit],
+                   type_cache: Dict[str, str], int_width: int,
+                   real_width: int) -> Optional[HirCall]:
         if isinstance(stmt, HirAssignment):
-            result = self._resolve_assignment(stmt, interface_map, contained_index, type_cache)
+            result = self._resolve_assignment(stmt, interface_map, contained_index,
+                                              type_cache, int_width, real_width)
             if result is not None:
                 return result
 
-        for attr in ('body', 'then_body', 'else_body', 'else_if_blocks'):
+        # Through the shared authority: a private list left SELECT CASE
+        # branches and ELSEWHERE unresolvable (round-21 audit, H-3).
+        for attr in CONSTRUCT_BODY_ATTRS:
             children = getattr(stmt, attr, None) or []
             if isinstance(children, list):
-                self._walk_body(children, interface_map, contained_index, type_cache)
+                self._walk_body(children, interface_map, contained_index,
+                                type_cache, int_width, real_width)
 
         if isinstance(stmt, HirAssignment):
             if isinstance(stmt.value, HirBinaryOp):
-                resolved = self._resolve_binary_op(stmt.value, interface_map, contained_index, type_cache)
+                resolved = self._resolve_binary_op(stmt.value, interface_map, contained_index, type_cache, int_width, real_width)
                 if resolved is not None:
                     stmt.value = resolved
 
         if hasattr(stmt, 'io_list'):
             for i, item in enumerate(stmt.io_list or []):
                 if isinstance(item, HirBinaryOp):
-                    resolved = self._resolve_binary_op(item, interface_map, contained_index, type_cache)
+                    resolved = self._resolve_binary_op(item, interface_map, contained_index, type_cache, int_width, real_width)
                     if resolved is not None:
                         stmt.io_list[i] = resolved
                 elif isinstance(item, HirFunctionCall):
-                    self._resolve_func_call(item, interface_map, contained_index, type_cache)
+                    self._resolve_func_call(item, interface_map, contained_index, type_cache, int_width, real_width)
 
         return None
 
-    def _resolve_assignment(self, stmt, interface_map, contained_index, type_cache) -> Optional[HirCall]:
+    def _resolve_assignment(self, stmt: HirAssignment,
+                            interface_map: Dict[str, List[str]],
+                            contained_index: Dict[str, HirUnit],
+                            type_cache: Dict[str, str], int_width: int,
+                            real_width: int) -> Optional[HirCall]:
         key = "assignment(=)"
         specific_procs = interface_map.get(key)
         if not specific_procs:
             return None
 
-        tgt_type = self._get_expr_type(stmt.target, type_cache)
-        val_type = self._get_expr_type(stmt.value, type_cache)
+        tgt_type = self._get_expr_type(stmt.target, type_cache, int_width, real_width)
+        val_type = self._get_expr_type(stmt.value, type_cache, int_width, real_width)
         if not tgt_type or not val_type:
             return None
 
@@ -137,7 +156,11 @@ class OperatorOverloadResolvePass(Pass):
             ],
         )
 
-    def _resolve_binary_op(self, expr, interface_map, contained_index, type_cache) -> Optional[HirFunctionCall]:
+    def _resolve_binary_op(self, expr: HirBinaryOp,
+                           interface_map: Dict[str, List[str]],
+                           contained_index: Dict[str, HirUnit],
+                           type_cache: Dict[str, str], int_width: int,
+                           real_width: int) -> Optional[HirFunctionCall]:
         op_iface = _OP_TO_INTERFACE.get(expr.op)
         if not op_iface:
             return None
@@ -146,8 +169,8 @@ class OperatorOverloadResolvePass(Pass):
         if not specific_procs:
             return None
 
-        left_type = self._get_expr_type(expr.left, type_cache)
-        right_type = self._get_expr_type(expr.right, type_cache)
+        left_type = self._get_expr_type(expr.left, type_cache, int_width, real_width)
+        right_type = self._get_expr_type(expr.right, type_cache, int_width, real_width)
         if not left_type or not right_type:
             return None
 
@@ -165,12 +188,16 @@ class OperatorOverloadResolvePass(Pass):
             is_intrinsic=False,
         )
 
-    def _resolve_func_call(self, call, interface_map, contained_index, type_cache) -> None:
+    def _resolve_func_call(self, call: HirFunctionCall,
+                           interface_map: Dict[str, List[str]],
+                           contained_index: Dict[str, HirUnit],
+                           type_cache: Dict[str, str], int_width: int,
+                           real_width: int) -> None:
         cname = call.name.lower()
         specific_procs = interface_map.get(cname)
         if not specific_procs:
             return
-        arg_types = self._get_arg_types(call, type_cache)
+        arg_types = self._get_arg_types(call, type_cache, int_width, real_width)
         if not arg_types:
             return
         matched = self._match_procedure(specific_procs, arg_types, contained_index)
@@ -178,7 +205,8 @@ class OperatorOverloadResolvePass(Pass):
             call.name = matched
 
     @staticmethod
-    def _get_expr_type(expr, type_cache: Dict[str, str]) -> Optional[str]:
+    def _get_expr_type(expr: Optional[HirExpr], type_cache: Dict[str, str],
+                       int_width: int = 4, real_width: int = 4) -> Optional[str]:
         if expr is None:
             return None
         if isinstance(expr, HirVariable):
@@ -189,21 +217,27 @@ class OperatorOverloadResolvePass(Pass):
             return default_implicit_type_name(vname)
         if isinstance(expr, HirLiteral):
             lit_type = expr.lit_type
+            # A literal's type is the file's DEFAULT kind — f2c_r8 under -r8,
+            # f2c_i8 under -i8 — so the name must carry THAT width or the
+            # specific procedure never matches and the defined assignment is
+            # silently dropped (operator_overload under -i8).
             if lit_type == 'INTEGER':
-                return F2C_INTEGER_CTOR
+                return default_int_type_name(int_width)
             elif lit_type == 'REAL':
-                return F2C_REAL_CTOR
+                return default_real_type_name(real_width)
             elif lit_type == 'COMPLEX':
                 return complex_ctor_name(True)
             elif lit_type == 'LOGICAL':
-                return F2C_LOGICAL_CTOR
-            return F2C_INTEGER_CTOR
+                return default_logical_type_name(int_width)
+            return default_int_type_name(int_width)
         if isinstance(expr, HirFunctionCall):
             return None
         return None
 
     @staticmethod
-    def _get_arg_types(call, type_cache: Dict[str, str]) -> Optional[List[str]]:
+    def _get_arg_types(call: HirFunctionCall,
+                       type_cache: Dict[str, str],
+                       int_width: int = 4, real_width: int = 4) -> Optional[List[str]]:
         arg_types: List[str] = []
         for a in call.args:
             expr = a.expr if isinstance(a, HirCallArg) else a
@@ -219,15 +253,15 @@ class OperatorOverloadResolvePass(Pass):
             elif isinstance(expr, HirLiteral):
                 lit_type = expr.lit_type
                 if lit_type == 'INTEGER':
-                    arg_types.append(F2C_INTEGER_CTOR)
+                    arg_types.append(default_int_type_name(int_width))
                 elif lit_type == 'REAL':
-                    arg_types.append(F2C_REAL_CTOR)
+                    arg_types.append(default_real_type_name(real_width))
                 elif lit_type == 'COMPLEX':
                     arg_types.append(complex_ctor_name(True))
                 elif lit_type == 'LOGICAL':
-                    arg_types.append(F2C_LOGICAL_CTOR)
+                    arg_types.append(default_logical_type_name(int_width))
                 else:
-                    arg_types.append(F2C_INTEGER_CTOR)
+                    arg_types.append(default_int_type_name(int_width))
             else:
                 return None
         return arg_types

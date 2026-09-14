@@ -55,8 +55,8 @@ Declaration { __type__: Declaration, name: "P", type: "POINT" }
 
 ```cpp
 struct POINT {
-    f2c_real x;
-    f2c_real y;
+    f2c_r4 x;
+    f2c_r4 y;
 };
 POINT p;
 p.x = 1.0f; p.y = 2.0f;
@@ -66,7 +66,7 @@ p.x = 1.0f; p.y = 2.0f;
 ```cpp
 struct EMPLOYEE {
     f2c::fstring<20> name;
-    f2c_integer id;
+    f2c_i4 id;
 };
 ```
 

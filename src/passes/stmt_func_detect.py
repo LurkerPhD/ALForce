@@ -19,19 +19,19 @@ before ``f(x) = ...``), so we do NOT require the name to be undeclared.
 
 After this pass:
   - Affected HirAssignment nodes have ``is_stmt_func = True``
-  - statement function names are marked ``is_stmt_func`` on unit-scope
-    symbols and collected per-unit during lowering (self._stmt_func_names)
   - Each statement function name is registered as a symbol with
     ``is_stmt_func=True`` and ``stmt_func_params`` (audit finding #3), so the
     function's category and dummy-argument list are queryable from the symbol
-    table instead of only a sidecar set.
+    table (no separate collection during lowering).
 """
 
 from __future__ import annotations
 from typing import Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.hir.nodes import HirAssignment, HirArrayRef, HirVariable, HirSymbol
+from src.hir.nodes import (HirAssignment, HirArrayRef, HirVariable, HirSymbol,
+                            HirStmt)
+from src.symbol_table import ScopedSymbolTable
 
 
 class StatementFunctionPass(Pass):
@@ -77,12 +77,19 @@ class StatementFunctionPass(Pass):
         gs.set_current_unit(None)
         return PassResult.success(input_data)
 
-    def _is_stmt_func_assignment(self, s, gs) -> bool:
-        """True when an assignment is a statement-function definition."""
-        if not isinstance(s, HirAssignment) \
-                or not isinstance(s.target, HirArrayRef):
+    def _is_stmt_func_assignment(self, s: HirStmt,
+                                 gs: ScopedSymbolTable) -> bool:
+        """True when an assignment is a statement-function definition.
+
+        Narrowed to ``HirArrayRef`` here (not just tested) so the caller can
+        read ``.indices`` off ``s.target`` without re-checking.
+        """
+        if not isinstance(s, HirAssignment):
             return False
-        name = s.target.name.lower()
+        target = s.target
+        if not isinstance(target, HirArrayRef):
+            return False
+        name = target.name.lower()
         if not name:
             return False
         # Rule 1: not a known array variable.
@@ -90,11 +97,11 @@ class StatementFunctionPass(Pass):
         if sym is not None and getattr(sym, 'is_array', False):
             return False
         # Rule 2: all indices are simple identifiers (dummy args).
-        if not s.target.indices:
+        if not target.indices:
             return False
-        return all(isinstance(idx, HirVariable) for idx in s.target.indices)
+        return all(isinstance(idx, HirVariable) for idx in target.indices)
 
-    def _symbolize_stmt_func(self, s, name, gs) -> None:
+    def _symbolize_stmt_func(self, s: HirAssignment, name: str, gs: ScopedSymbolTable) -> None:
         """Mark a statement function's role + dummy args on its unit symbol.
 
         A statement function is LOCAL to its defining program unit: the role
@@ -102,7 +109,14 @@ class StatementFunctionPass(Pass):
         global-scope symbol — a same-named EXTERNAL/ENTRY/procedure in
         another unit would then be mis-classified everywhere (BUILD_FAIL).
         """
-        dummy_names = [i.name.lower() for i in s.target.indices
+        # Only ever called on an assignment _is_stmt_func_assignment
+        # accepted, so the target is an HirArrayRef; the guard keeps that
+        # precondition explicit (and the read well-typed) rather than
+        # assuming it.
+        target = s.target
+        if not isinstance(target, HirArrayRef):
+            return
+        dummy_names = [i.name.lower() for i in target.indices
                        if isinstance(i, HirVariable) and i.name]
         _sym = gs.lookup_current(name)
         if _sym is None:

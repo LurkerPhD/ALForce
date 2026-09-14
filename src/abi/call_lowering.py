@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import List, Optional, Tuple
 
+from src.abi.arg_classes import require_arg_abi
 from src.cpp_ir.expressions import (
     CppExpression, CppDataRef, CppAddrOf, CppF2CArg,
     CppReinterpretCast, CppVariableRef, CppLiteral,
@@ -53,11 +54,15 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   callee_is_assumed_char: bool = False,
                   is_const_lvalue: bool = False,
                   is_substr_lvalue: bool = False,
+                  int_width: int = 4,
+                  real_width: int = 4,
                   ) -> Tuple[CppExpression, List[CppStatement], int, Optional[CppExpression]]:
     """Wrap a lowered call argument with ABI-appropriate CppIR wrappers.
 
-    *abi*: scalar / array / char_star / char_star_null / literal /
-    external_func / external_dummy / subroutine_dummy.  *is_raw_ptr* marks
+    *abi*: a member of ``abi.arg_classes.ARG_ABI_CLASSES`` — that module owns
+    the vocabulary; do not restate it here, where it would drift (this list
+    used to name ``subroutine_dummy``, which has no producer, and omit
+    ``omitted``, which does).  *is_raw_ptr* marks
     an already-raw T* pointer (pass through); *is_descriptor_view* marks a
     native-Fortran array descriptor (whole-array → ``.base()``);
     *is_bare_c_array* marks a cross-file module explicit-shape array whose
@@ -81,9 +86,18 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         return _wrap_char_star(arg_expr, ea, temp_counter, char_len,
                                callee_is_assumed_char, is_const_lvalue,
                                is_bare_c_array, is_raw_ptr,
-                               is_descriptor_view, is_substr_lvalue)
+                               is_descriptor_view, is_substr_lvalue,
+                               int_width, real_width)
     if abi == "char_star_null":
         return _wrap_char_star_null(temp_counter)
+    if abi == "omitted":
+        # An OPTIONAL dummy omitted BETWEEN two present one (round-26 R26-1):
+        # the ABI slot must stay a bare nullptr IN ITS POSITION.  Wrapping it
+        # (f2c_arg(nullptr)) takes the address of a null pointer lvalue, which
+        # is NOT null, so the callee's PRESENT() saw TRUE.  Its hidden
+        # CHARACTER length, when the dummy reserves one, is filled as 0 by the
+        # ordinary trailing-length padding (second_arg None).
+        return CppLiteral(value="nullptr"), extra_stmts, tc, None
     if abi == "scalar":
         # The Fortran ABI (void*) has no const: INTENT(IN) is a C++ static
         # contract that must be dropped exactly at the ABI boundary when a
@@ -93,7 +107,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         # that may modify it (flang Aliasing doc — INTENT(IN) is necessary
         # but not sufficient for non-modification).
         if is_const_lvalue:
-            return CppF2CArg(inner=arg_expr), extra_stmts, tc, None
+            return CppF2CArg(inner=arg_expr, int_width=int_width, real_width=real_width), extra_stmts, tc, None
         # A scalar actual lowered to a literal — a USE-imported module
         # PARAMETER inlined at its use site (module_use_pass) — has no
         # addressable storage: `&1.0E0` would not compile.  f2c_arg
@@ -101,7 +115,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         # Fortran semantics: an actual argument that cannot be referenced
         # directly is copied to a temporary across the call (flang docs).
         if isinstance(arg_expr, CppLiteral):
-            return CppF2CArg(inner=arg_expr), extra_stmts, tc, None
+            return CppF2CArg(inner=arg_expr, int_width=int_width, real_width=real_width), extra_stmts, tc, None
         return CppAddrOf(inner=arg_expr), extra_stmts, tc, None
     if abi == "array":
         # Raw T* pointer (assumed-size array param) passes through directly.
@@ -138,14 +152,19 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         # contiguous temporary before f2c_arg (Fortran copy-in of a
         # non-contiguous section — see pack_descriptor_slice).
         arg_expr = pack_descriptor_slice(arg_expr)
-        return CppF2CArg(inner=arg_expr), extra_stmts, tc, None
-    if abi == "subroutine_dummy":
-        return arg_expr, extra_stmts, tc, None
-    # Default: literal-style wrapping.
-    return CppF2CArg(inner=arg_expr), extra_stmts, tc, None
+        return CppF2CArg(inner=arg_expr, int_width=int_width, real_width=real_width), extra_stmts, tc, None
+    # Nothing above matched: the class is outside the vocabulary.  Raise
+    # rather than falling through to a plausible wrapper — the old trailing
+    # ``return CppF2CArg(...)`` default wrapped an unrecognised actual WITHOUT
+    # the hidden CHARACTER length, so the callee read a parameter slot that
+    # was never filled for it.  ``subroutine_dummy`` used to have an arm here
+    # with no producer anywhere in the tree (audit R27-2); it is gone.
+    require_arg_abi(abi)
+    raise AssertionError(  # pragma: no cover - require_arg_abi raises first
+        f"unreachable: {abi!r} is a known class but has no arm")
 
 
-def _wrap_external_func(ea) -> CppExpression:
+def _wrap_external_func(ea: object) -> CppExpression:
     """Wrap an EXTERNAL function argument as a ``void*`` function pointer."""
     ea_name = ea.name.lower() if hasattr(ea, 'name') else ""
     from src.cpp_ir.emitter import emit_abi_func_name
@@ -155,7 +174,7 @@ def _wrap_external_func(ea) -> CppExpression:
             name=emit_abi_func_name(ea_name))))
 
 
-def _wrap_external_dummy(ea) -> CppExpression:
+def _wrap_external_dummy(ea: object) -> CppExpression:
     """Wrap an EXTERNAL dummy (function pointer) as the ``void*`` param."""
     ea_name = ea.name.lower() if hasattr(ea, 'name') else ""
     return CppVariableRef(name=f"_p_{ea_name}")
@@ -168,6 +187,7 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
                     is_raw_ptr: bool = False,
                     is_descriptor_view: bool = False,
                     is_substr_lvalue: bool = False,
+                    int_width: int = 4, real_width: int = 4,
                     ) -> Tuple[CppExpression, List[CppStatement], int,
                                Optional[CppExpression]]:
     """CHARACTER actual argument: pass a data pointer + optional hidden length."""
@@ -183,7 +203,8 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
     if _is_simple_var(ea) or _is_array_elem_var(ea):
         wrapped, second_arg = _wrap_char_star_lvalue(
             arg_expr, ea, char_len, callee_is_assumed_char, is_const_lvalue,
-            is_bare_c_array, is_raw_ptr, is_descriptor_view)
+            is_bare_c_array, is_raw_ptr, is_descriptor_view,
+            int_width, real_width)
         return wrapped, extra_stmts, tc, second_arg
     if is_substr_lvalue and not is_const_lvalue:
         # Addressable variable substring actual (s(lo:hi) / arr(i)(lo:hi)):
@@ -202,10 +223,14 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
         arg_expr, temp_counter, char_len, callee_is_assumed_char)
 
 
-def _wrap_char_star_lvalue(arg_expr, ea, char_len,
-                           callee_is_assumed_char, is_const_lvalue=False,
-                           is_bare_c_array=False, is_raw_ptr=False,
-                           is_descriptor_view=False) -> tuple:
+def _wrap_char_star_lvalue(arg_expr: CppExpression, ea: object,
+                           char_len: int, callee_is_assumed_char: bool,
+                           is_const_lvalue: bool = False,
+                           is_bare_c_array: bool = False,
+                           is_raw_ptr: bool = False,
+                           is_descriptor_view: bool = False,
+                           int_width: int = 4, real_width: int = 4,
+                           ) -> Tuple[CppExpression, Optional[CppExpression]]:
     """Wrap an addressable CHARACTER lvalue (no temporary copy)."""
     if is_raw_ptr:
         # Assumed-size CHARACTER array dummy (CHARACTER*1 IFMT(*)): the
@@ -237,9 +262,13 @@ def _wrap_char_star_lvalue(arg_expr, ea, char_len,
         # const char* — the void* ABI needs the const-safe f2c_arg adapter
         # (same treatment as the scalar path in wrap_call_arg; f2c_arg
         # strips cv-qualifiers and, for fstring, forwards the data buffer).
-        wrapped = CppF2CArg(inner=arg_expr)
+        wrapped = CppF2CArg(inner=arg_expr, int_width=int_width, real_width=real_width)
     else:
         wrapped = CppDataRef(inner=arg_expr)
+    # The hidden CHARACTER length slot: a literal, a runtime .size() call, or
+    # None when the actual contributes no hidden length.  Declared as the
+    # CppExpression base so each branch below assigns what it actually builds.
+    second_arg: Optional[CppExpression]
     second_arg = None
     # The hidden length slot follows a CHARACTER actual regardless of the
     # callee dummy's declared type: an implicit-interface call passes by
@@ -273,7 +302,8 @@ def _wrap_char_star_lvalue(arg_expr, ea, char_len,
     return wrapped, second_arg
 
 
-def _wrap_char_star_substr(arg_expr):
+def _wrap_char_star_substr(arg_expr: CppExpression,
+                           ) -> Optional[Tuple[CppExpression, CppExpression]]:
     """Wrap an addressable CHARACTER substring actual (s(lo:hi) /
     arr(i)(lo:hi)) by reference: pass the address of its first character
     (``&s(lo)``), so the callee writes directly into the parent's storage.
@@ -313,6 +343,7 @@ def _wrap_char_star_substr(arg_expr):
     lo = arg_expr.lo if arg_expr.lo is not None else CppLiteral(value="1")
     lo_i = _const_int(arg_expr.lo)
     hi_i = _const_int(arg_expr.hi)
+    second_arg: CppExpression
     if lo_i is not None and hi_i is not None:
         # Constant bounds: emit the length as a literal (hi-lo+1).  For a
         # length-matching actual this equals the dummy's declared length;
@@ -329,7 +360,7 @@ def _wrap_char_star_substr(arg_expr):
     return wrapped, second_arg
 
 
-def _const_int(expr) -> Optional[int]:
+def _const_int(expr: Optional[CppExpression]) -> Optional[int]:
     """The int value of a CppLiteral integer expression, else None."""
     if isinstance(expr, CppLiteral):
         try:
@@ -339,8 +370,10 @@ def _const_int(expr) -> Optional[int]:
     return None
 
 
-def _wrap_char_star_temp(arg_expr, temp_counter, char_len,
-                         callee_is_assumed_char) -> tuple:
+def _wrap_char_star_temp(arg_expr: CppExpression, temp_counter: int,
+                         char_len: int, callee_is_assumed_char: bool
+                         ) -> Tuple[CppExpression, List[CppStatement], int,
+                                    Optional[CppExpression]]:
     """Wrap a non-addressable CHARACTER expression via a temporary copy."""
     tc = temp_counter + 1
     temp_name = f"_f2c_cat_{tc}"
@@ -362,8 +395,9 @@ def _wrap_char_star_temp(arg_expr, temp_counter, char_len,
         # length after every CHARACTER argument, fixed-length and
         # CHARACTER*(*) dummies, CHARACTER ARRAY dummies included (see
         # needs_hidden_char_len).
-        second_arg = CppLiteral(value=str(char_len)) \
-            if (callee_is_assumed_char or char_len > 0) else None
+        second_arg: Optional[CppExpression] = (
+            CppLiteral(value=str(char_len))
+            if (callee_is_assumed_char or char_len > 0) else None)
     else:
         # Unknown-length CHARACTER expression (TRIM, substring, ...): the temp
         # (std::string / fstring_view) is not a null-terminated C string, so
@@ -384,14 +418,17 @@ def _wrap_char_star_null(temp_counter: int,
     a zero hidden length.  The callee sees a zero-length string."""
     tc = temp_counter + 1
     temp_name = f"_f2c_cat_{tc}"
-    extra_stmts = [CppVarDecl(
+    # Declared as List[CppStatement] (the return slot's type): a bare
+    # inference would make it list[CppVarDecl], which does not satisfy the
+    # invariant list slot even though every element is a statement.
+    extra_stmts: List[CppStatement] = [CppVarDecl(
         name=temp_name,
         type=CppPointerType(pointee_type=CppFundamentalType("void", 0)),
         init_expr=CppLiteral(value="nullptr"))]
     return CppVariableRef(name=temp_name), extra_stmts, tc, CppLiteral(value="0")
 
 
-def _is_simple_var(expr) -> bool:
+def _is_simple_var(expr: object) -> bool:
     """True if *expr* is a HIR simple variable reference (addressable lvalue).
 
     Duck-typed instead of importing HIR classes: the ABI layer must not
@@ -409,7 +446,7 @@ def _is_simple_var(expr) -> bool:
             and not hasattr(expr, 'start'))
 
 
-def _is_array_elem_var(expr) -> bool:
+def _is_array_elem_var(expr: object) -> bool:
     """True if *expr* is a HIR array-element reference (addressable lvalue).
 
     Duck-typed: carries ``name`` and ``indices`` (HirArrayRef); ``start``

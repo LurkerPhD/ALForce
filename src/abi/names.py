@@ -8,10 +8,18 @@ is standalone and must not import ``src.type_mapping`` or ``src.cpp_ir``.
 """
 
 F2C_ARG_WRAPPER = "f2c_arg"
-F2C_INTEGER_CTOR = "f2c_integer"
-F2C_REAL_CTOR = "f2c_real"
-F2C_DOUBLE_CTOR = "f2c_double"
-F2C_LOGICAL_CTOR = "f2c_logical"
+# Default-kind ABI type names carry a ``{w}`` placeholder: every construction
+# site already passes the effective width as the type's ``size``, so
+# ``CppFundamentalType`` substitutes it and the emitted name is always
+# explicit — f2c_i4/f2c_i8, f2c_r4/f2c_r8, f2c_l4/f2c_l8.  Nothing in
+# generated code then depends on a build-time default-kind macro.
+F2C_INTEGER_CTOR = "f2c_i{w}"   # TEMPLATE: only CppFundamentalType may
+                                 # consume it — it substitutes {w} from the
+                                 # type's ``size``.  For a name built as
+                                 # TEXT, call default_int_type_name(width).
+F2C_REAL_CTOR = "f2c_r{w}"      # TEMPLATE: see F2C_INTEGER_CTOR
+F2C_DOUBLE_CTOR = "f2c_r8"       # DOUBLE PRECISION is 8 bytes in every config
+F2C_LOGICAL_CTOR = "f2c_l{w}"   # TEMPLATE: see F2C_INTEGER_CTOR
 F2C_PTR_INT = "f2c_ptr_int"  # intptr_t (Cray ptr / LOC)
 
 
@@ -41,9 +49,75 @@ def real_cast_type_name(width: int) -> str:
 def complex_ctor_name(is_double: bool) -> str:
     """C++ runtime COMPLEX constructor name for a COMPLEX literal.
 
-    ``(1.0, 2.0)`` → ``f2c_complex(1.0, 2.0)``; a DOUBLE_COMPLEX literal →
-    ``f2c_dcomplex(...)``.  The runtime complex type names are the ABI
+    ``(1.0, 2.0)`` → ``f2c_c8(1.0, 2.0)``; a DOUBLE_COMPLEX literal →
+    ``f2c_c16(...)``.  The runtime complex type names are the ABI
     authority here (type_mapping's COMPLEX/DOUBLE COMPLEX base map); this
     helper is the single place lowering asks for the literal ctor name.
     """
-    return "f2c_dcomplex" if is_double else "f2c_complex"
+    return "f2c_c16" if is_double else "f2c_c8"
+
+
+def default_int_type_name(int_width: int) -> str:
+    """Explicit C++ name for a bare Fortran INTEGER at *int_width*.
+
+    The width-free helpers below exist for sites that build a type name as
+    TEXT (a ``f2c_arg(...)`` widening, a loop-variable declaration) rather
+    than through ``CppFundamentalType``, whose ``size`` carries the width.
+    Such a site must pass the width it is compiling under — the writer
+    previously relied on the runtime's ``F2C_INTEGER_IS_I8`` macro to pick,
+    which is exactly the build-time coupling this naming removes.
+    """
+    return f"f2c_i{int_width}"
+
+
+def default_real_type_name(real_width: int) -> str:
+    """Explicit C++ name for a bare Fortran REAL at *real_width*."""
+    return f"f2c_r{real_width}"
+
+
+def default_logical_type_name(int_width: int) -> str:
+    """Explicit C++ name for a bare Fortran LOGICAL (follows INTEGER)."""
+    return f"f2c_l{int_width}"
+
+
+# ── Resolved default-kind names ──────────────────────────────────────
+# The CTOR constants above are TEMPLATES whose ``{w}`` only
+# ``CppFundamentalType`` resolves (from the type's ``size``).  A site that
+# builds a type name as plain TEXT has no ``size`` to read, so it uses these
+# — the i4/r4 default the historical aliases resolved to when the width
+# macro was undefined.  A site that does know its width must pass it to
+# ``default_int_type_name(width)`` / ``default_real_type_name(width)``
+# instead; these are the documented fallback for the width-free helpers that
+# predate the explicit-width naming.
+F2C_INTEGER_NAME = "f2c_i4"
+F2C_REAL_NAME = "f2c_r4"
+F2C_LOGICAL_NAME = "f2c_l4"
+
+
+def range_type_name() -> str:
+    """C++ runtime slice-range type (f2c::range).
+
+    ``arr::slice()`` takes one ``range`` per sliced dimension; a scalar
+    subscript is passed bare.  Single authority for the ``f2c::range``
+    spelling — lowering builds structured CppSliceRange nodes, the emitter
+    spells them via this helper.
+
+    Lives here rather than in ``src.type_mapping`` because the CppIR
+    expression nodes render it: importing it from ``type_mapping`` made
+    ``cpp_ir`` ↔ ``type_mapping`` circular, and this module is the standalone
+    name authority both may share.
+    """
+    return "f2c::range"
+
+
+def as_logical_fn_name() -> str:
+    """C++ runtime helper tagging a list-directed LOGICAL item (write.h).
+
+    LOGICAL*1 / LOGICAL*2 / LOGICAL*16 alias their INTEGER storage types in
+    the runtime (int8_t / int16_t / __int128), so list-directed output
+    printed " 1"/" 0" for them.  Lowering marks exactly those items with
+    ``CppAsLogical``; this helper is the single authority for the runtime
+    name that implements the tag.  See ``range_type_name`` for why it lives
+    in this module.
+    """
+    return "f2c::as_logical"

@@ -1,0 +1,4 @@
+# Only sub_check.f90 is converted to C++; mod_kinds.f90 and mod_b.f90 stay
+# native Fortran, so MOD_B is scanned by ModuleUsePass's external-module path
+# (Path B) — the path whose hand-written AST derivation is under test.
+sub_check.f90

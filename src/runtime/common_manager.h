@@ -234,7 +234,7 @@ bool f2c_common_link(const std::string& name, T* ptr) {
 // Usage in generated code:
 //   extern "C" char com_[8];       // COMMON /com/ (8 bytes)
 //   f2c::common_block _com_block_(com_, sizeof(com_));
-//   f2c_integer& num = _com_block_.at<f2c_integer>(0);
+//   f2c_i4& num = _com_block_.at<f2c_i4>(0);
 //
 struct common_block {
     char* data;

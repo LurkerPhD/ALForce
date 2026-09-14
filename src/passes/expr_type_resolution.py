@@ -19,7 +19,7 @@ from the existing pass-layer authorities:
 
 The field holds the *semantic* type only — emission-form decisions (COMMON
 ``common_ref`` wrapping, Cray-pointee dereference, hidden length parameters,
-``f2c_double`` vs ``f2c_r8`` ABI width) remain lowering/ABI concerns and are
+``f2c_r8`` vs ``f2c_r8`` ABI width) remain lowering/ABI concerns and are
 NOT encoded here (H008 plan §3.3/§3.7).
 
 An expression whose type cannot be resolved is left ``None`` (never guessed);
@@ -27,7 +27,7 @@ the pre-lowering gate's H008 check is the enforcement point.
 """
 
 from __future__ import annotations
-from typing import Dict, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import (
@@ -41,18 +41,11 @@ from src.cpp_ir.cpp_types import (
     CppNamedType, is_void_cpp_type,
 )
 from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
-                           F2C_DOUBLE_CTOR, F2C_LOGICAL_CTOR,
-                           complex_ctor_name)
+                           F2C_DOUBLE_CTOR, F2C_REAL_NAME, F2C_LOGICAL_CTOR,
+                           complex_ctor_name, default_real_type_name)
 from src.type_mapping import TypeMappingFlags, double_precision_size, int_type_name
-from src.cpp_ir.cpp_types import is_integer_cpp_type
-
-
-_REAL_FUNDAMENTAL_NAMES = frozenset({
-    "f2c_real", "f2c_r4", "f2c_r8", "f2c_double", "f2c_r16",
-})
-_COMPLEX_FUNDAMENTAL_NAMES = frozenset({
-    complex_ctor_name(False), complex_ctor_name(True), "f2c_c8", "f2c_c16", "f2c_c32",
-})
+from src.cpp_ir.cpp_types import is_integer_cpp_type, is_float_cpp_type, \
+    is_complex_cpp_type
 
 
 def _is_numeric_literal(name: str) -> bool:
@@ -83,15 +76,13 @@ def _promote(lt: Optional[CppType], rt: Optional[CppType]) -> Optional[CppType]:
     if lt == rt:
         return lt
 
-    def _kind_of(t):
+    def _kind_of(t: CppType) -> int:
         """Numeric kind: 1=integer, 2=real, 3=complex, 0=other."""
         if is_integer_cpp_type(t):
             return 1
-        if isinstance(t, CppFundamentalType) \
-                and t.name in _REAL_FUNDAMENTAL_NAMES:
+        if is_float_cpp_type(t):
             return 2
-        if isinstance(t, CppFundamentalType) \
-                and t.name in _COMPLEX_FUNDAMENTAL_NAMES:
+        if is_complex_cpp_type(t):
             return 3
         return 0
 
@@ -141,7 +132,7 @@ class ExprTypeResolutionPass(Pass):
     # ── Struct member type index ─────────────────────────────────
 
     @staticmethod
-    def _build_struct_member_types(ctx) -> Dict[str, Dict[str, CppType]]:
+    def _build_struct_member_types(ctx: PassContext) -> Dict[str, Dict[str, CppType]]:
         """``{struct_name: {member_name: CppType}}`` from ctx.struct_defs
         (converted modules) and ctx.external_struct_defs (native modules)."""
         result: Dict[str, Dict[str, CppType]] = {}
@@ -174,7 +165,7 @@ class ExprTypeResolutionPass(Pass):
         for child in getattr(hu, 'contains', []):
             self._resolve_unit(child, host_name=hu.name.lower())
 
-    def _walk(self, node) -> None:
+    def _walk(self, node: object) -> None:
         """Recursively resolve every HirExpr in a statement tree."""
         from dataclasses import fields, is_dataclass
 
@@ -234,7 +225,7 @@ class ExprTypeResolutionPass(Pass):
         """
         gs = self._ctx.global_symbols
         low = (name or "").lower()
-        rkey = (getattr(self, '_current_key', (None, None))[0],
+        rkey = (getattr(self, '_current_key', ("", ""))[0],
                 self._current_unit)
         alias = (self._ctx.module_rename_map or {}).get(rkey, {}).get(low)
         if alias:
@@ -257,7 +248,7 @@ class ExprTypeResolutionPass(Pass):
         # USE-rename alias (``use m, only: n => long_name``): resolve to the
         # original module name before lookup — the alias itself is never a
         # symbol (module_use_rename.f90).
-        rkey = (getattr(self, '_current_key', (None, None))[0],
+        rkey = (getattr(self, '_current_key', ("", ""))[0],
                 self._current_unit)
         alias = (self._ctx.module_rename_map or {}).get(rkey, {}).get(low)
         if alias:
@@ -269,14 +260,29 @@ class ExprTypeResolutionPass(Pass):
             # scoped symbol table.  Hosts see the same USE imports via host
             # association, so the whole host chain is probed (chain from the
             # symbol table's authoritative record).
-            ext = {}
+            #
+            # This map is keyed by the LOCAL spelling, i.e. the name that
+            # appears in the using unit's source — NOT the original module
+            # name (``external_module_var_info`` documents the same
+            # convention and ``hir_validation`` probes it the same way).  For
+            # an aliased import (``use m, only: n => long_name``) the alias
+            # above has already rewritten ``low`` to ``long_name`` for the
+            # SYMBOL lookup, so probe THIS map with the pre-alias spelling:
+            # keying by the original name misses the entry and leaves the
+            # expression untyped (H008), which is how
+            # gap_write_unit_module_alias failed.  ``local`` is the parameter
+            # that record captured — ``unit_out``, spelling of the USE site.
+            # ``ext`` accumulates the local-name → info records of every unit
+            # in the host chain (the per-unit maps are merged, so the key is
+            # the local spelling, not the unit key).
+            ext: Dict[str, Any] = {}
             for key in ([getattr(self, '_current_key', None)]
-                        + [(getattr(self, '_current_key', (None, None))[0],
+                        + [(getattr(self, '_current_key', ("", ""))[0],
                             h) for h in gs.host_chain_names(
                                 self._current_unit)]):
                 ext = {**ext, **(self._ctx.external_module_use or {}).get(
                     key, {})}
-            info = ext.get(low)
+            info = ext.get((name or "").lower())
             if info is not None:
                 t = info.get("cpp_type")
                 if t is not None:
@@ -337,7 +343,7 @@ class ExprTypeResolutionPass(Pass):
             return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
         return None
 
-    def _lookup_in_hosts(self, low: str):
+    def _lookup_in_hosts(self, low: str) -> Optional[HirSymbol]:
         """Look *low* up in the host-association chain's unit scopes.
 
         The host chain is the symbol table's authoritative fact
@@ -365,7 +371,7 @@ class ExprTypeResolutionPass(Pass):
                 return t
         return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
 
-    def _literal_kind(self, expr) -> Optional[CppType]:
+    def _literal_kind(self, expr: Optional[HirExpr]) -> Optional[CppType]:
         """Integer/real kind of a PARAMETER initializer expression."""
         from src.hir.nodes import HirLiteral, HirBinaryOp, HirUnaryOp
         if isinstance(expr, HirLiteral):
@@ -374,9 +380,14 @@ class ExprTypeResolutionPass(Pass):
             if lt == "INTEGER":
                 return CppFundamentalType(F2C_INTEGER_CTOR, iw)
             if lt in ("REAL", "DOUBLE"):
-                return CppFundamentalType(
-                    F2C_DOUBLE_CTOR if lt == "DOUBLE" else F2C_REAL_CTOR,
-                    rw)
+                # The NAME must match the SIZE: a REAL literal takes the
+                # file's real width, so naming it f2c_r4 while sizing it 8
+                # (under -r8) produced an inconsistent type — the generator
+                # emits the name, so the value was typed 4 bytes where the
+                # file declared 8.
+                name = F2C_DOUBLE_CTOR if lt == "DOUBLE" \
+                    else default_real_type_name(rw)
+                return CppFundamentalType(name, rw)
         if isinstance(expr, (HirBinaryOp, HirUnaryOp)):
             for child in (getattr(expr, 'left', None), getattr(expr, 'right', None),
                           getattr(expr, 'operand', None)):
@@ -525,11 +536,16 @@ class ExprTypeResolutionPass(Pass):
             return t
         if self._is_struct_name(expr.name.lower()):
             return CppNamedType(name=expr.name.lower())
-        # Unknown/external callee (not in the conversion set) or FUNCTION
-        # whose hu.return_type is None: fall back to the symbol table — the
-        # function-name symbol carries the return type, and EXTERNAL /
-        # implicit functions resolve through the default implicit rule.
-        return t
+        # GenericInterfaceResolvePass rewrote a generic call to its specific
+        # procedure.  That happens AFTER SymbolCollectorPass, so no symbol
+        # exists for the rewritten name and the lookup above returns None —
+        # yet the resolved name denotes exactly the procedure the caller
+        # would have named directly, so it must type identically to one.
+        # Leaving it None fails the H008 gate before lowering
+        # (gap_generic_interface_module_proc).
+        from src.hir.implicit import default_implicit_cpp_type
+        return default_implicit_cpp_type(
+            expr.name.lower(), self._ctx.int_width, self._ctx.real_width)
 
     def _is_struct_name(self, name: str) -> bool:
         """Whether *name* is a derived type defined in this conversion."""
@@ -555,9 +571,13 @@ class ExprTypeResolutionPass(Pass):
         return (self._struct_member_types.get(sname, {})
                 .get((expr.name or "").lower()))
 
-    def _resolve_struct_name(self, target) -> Optional[str]:
+    def _resolve_struct_name(self, target: Optional[HirExpr]) -> Optional[str]:
         """Lowercase struct name a target expression yields (mirrors
-        lowering._resolve_struct_name, using the semantic field only)."""
+        lowering._resolve_struct_name, using the semantic field only).
+
+        ``target`` is Optional: ``HirMemberAccess.target`` / ``HirSubstringRef
+        .target`` are optional slots, and a missing one yields no struct name.
+        """
         if isinstance(target, (HirVariable, HirArrayRef)):
             t = self._symbol_type(target.name)
             if isinstance(t, CppNamedType):
@@ -590,15 +610,21 @@ class ExprTypeResolutionPass(Pass):
                 return t.name
         return None
 
-    def _first_element_type(self, exprs) -> Optional[CppType]:
+    def _first_element_type(self, exprs: List[Optional[HirExpr]]
+                            ) -> Optional[CppType]:
         for e in exprs or []:
             t = self._resolve(e)
             if t is not None:
                 return t
         return None
 
-    def _resolve(self, expr: HirExpr) -> Optional[CppType]:
-        """Resolve an already-walked expression's type (may already be set)."""
+    def _resolve(self, expr: Optional[HirExpr]) -> Optional[CppType]:
+        """Resolve an already-walked expression's type (may already be set).
+
+        ``expr`` is Optional because most callers pass an optional child slot
+        (``HirBinaryOp.left``/``right``, ``HirUnaryOp.operand``, a constructor
+        element); the None guard is the long-standing first statement.
+        """
         if expr is None:
             return None
         if expr.cpp_type is None:

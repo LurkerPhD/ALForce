@@ -17,7 +17,7 @@ SUBROUTINE SUB(A, N)
 DIMENSION A(N)
 ```
 ```cpp
-void sub(f2c_real* a, f2c_integer* n) {
+void sub(f2c_r4* a, f2c_i4* n) {
     // a points to first element
     // n tells the size
 }
@@ -29,7 +29,7 @@ SUBROUTINE S(A)
 DIMENSION A(5, *)     ! last dimension unknown
 ```
 ```cpp
-void s(f2c_real* a) {
+void s(f2c_r4* a) {
     // a[0] = A(1,1), a[5] = A(1,2) — stride from known dimensions
 }
 ```

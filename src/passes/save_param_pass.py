@@ -7,10 +7,10 @@ Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
 """
 
 from __future__ import annotations
-from typing import Set
+from typing import List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
-from src.hir.nodes import HirUnitKind, HirDeclaration, HirDataStmt
+from src.hir.nodes import HirUnitKind, HirDeclaration, HirDataStmt, HirUnit, HirStmt
 
 
 class SaveParamPass(Pass):
@@ -35,7 +35,7 @@ class SaveParamPass(Pass):
 
         return PassResult.success(input_data)
 
-    def _scan_hir(self, hu, ctx: PassContext) -> None:
+    def _scan_hir(self, hu: HirUnit, ctx: PassContext) -> None:
         body = hu.body
         bare_save = self._scan_save_declarations(body, ctx)
         if bare_save:
@@ -54,7 +54,7 @@ class SaveParamPass(Pass):
                 self._scan_hir(child, ctx)
 
     @staticmethod
-    def _scan_save_declarations(body, ctx) -> bool:
+    def _scan_save_declarations(body: List[HirStmt], ctx: PassContext) -> bool:
         """Scan SAVE/PARAMETER declarations; True when a bare SAVE was seen."""
         bare_save = False
         for stmt in body:
@@ -77,7 +77,7 @@ class SaveParamPass(Pass):
                         ctx.global_symbols[vname].is_parameter = True
         return bare_save
 
-    def _mark_bare_save_locals(self, hu, ctx) -> None:
+    def _mark_bare_save_locals(self, hu: HirUnit, ctx: PassContext) -> None:
         """Mark all of the unit's locals SAVE (bare SAVE statement).
 
         Read the unit-scope symbol table (the authority) exactly like
@@ -112,7 +112,7 @@ class SaveParamPass(Pass):
             sym.is_save = True
 
     @staticmethod
-    def _mark_initialized_save(body, ctx) -> None:
+    def _mark_initialized_save(body: List[HirStmt], ctx: PassContext) -> None:
         """F90 initialized data objects implicitly imply SAVE."""
         for stmt in body:
             if not isinstance(stmt, HirDeclaration):
@@ -129,7 +129,7 @@ class SaveParamPass(Pass):
                         gs_sym.is_save = True
 
     @staticmethod
-    def _mark_data_save(body, ctx) -> None:
+    def _mark_data_save(body: List[HirStmt], ctx: PassContext) -> None:
         """DATA statements implicitly imply SAVE (not for COMMON variables)."""
         for stmt in body:
             if not isinstance(stmt, HirDataStmt):
@@ -142,7 +142,7 @@ class SaveParamPass(Pass):
                         continue
                     gs_sym.is_save = True
 
-    def _mark_fno_automatic_save(self, hu, ctx) -> None:
+    def _mark_fno_automatic_save(self, hu: HirUnit, ctx: PassContext) -> None:
         """-fno-automatic: mark THIS unit's own locals SAVE'd."""
         if not flags_for_file(ctx, hu.file_id).fno_automatic:
             return

@@ -14,6 +14,7 @@ import json
 import hashlib
 import logging
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Optional
@@ -261,3 +262,24 @@ def collect_fortran_files(paths: list) -> list:
             seen.add(abs_path)
             unique.append(f)
     return sorted(unique)
+
+
+_INT_LITERAL_RE = re.compile(r"^[+-]?\d+$")
+
+
+def try_int(s: object) -> Optional[int]:
+    """Parse ``s`` as a plain integer literal, or return None if symbolic.
+
+    Single shared implementation of the plain-integer parse used across the
+    pipeline (index arithmetic, EQUIVALENCE layout, array-extent folding).
+    ``bool`` is rejected (it is an ``int`` subclass but never a Fortran
+    integer literal); a symbolic string yields None so callers can treat it
+    as an unresolved name rather than a silent wrong value.
+    """
+    if isinstance(s, bool):
+        return None
+    if isinstance(s, int):
+        return s
+    if isinstance(s, str) and _INT_LITERAL_RE.match(s.strip()):
+        return int(s)
+    return None

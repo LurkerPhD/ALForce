@@ -6,8 +6,8 @@ All functions are pure — state is passed via parameters.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Any
 import re
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from src.cpp_ir.nodes import (
     CppStatement, CppExprStmt, CppVarDecl, CppCompound,
@@ -22,10 +22,12 @@ from src.cpp_ir.expressions import (
     CppFortranArrayRef, CppInitializerList, CppAddrOf,
     CppSliceRef, CppSliceRange, CppRowRef, CppColRef,
     CppArrayRef, CppMethodCall, CppTemplateInstantiation,
+    is_one_literal,
 )
 from src.cpp_ir.cpp_types import (
-    CppFundamentalType, CppArrayType, CppTemplateType, CppNamedType,
+    CppFundamentalType, CppArrayType, CppTemplateType, CppNamedType, CppType,
     KIND_PTR_ARRAY, KIND_SCALAR_PTR, is_char_cpp_type,
+    is_zero_fillable_local_element_type,
 )
 from src.type_mapping import ARR_TEMPLATE
 from src.hir.nodes import (
@@ -34,13 +36,13 @@ from src.hir.nodes import (
     HirArithmeticIf, HirSelectCase, HirDataStmt, HirAllocate,
     HirDeallocate, HirWhere, HirForall,
     HirPointerAssignment, HirNullify, HirCycle, HirExit,
-    HirCppDirective,
+    HirCppDirective, HirStmt, HirUnit,
     HirVariable, HirArrayRef, HirSubstringRef, HirBinaryOp,
-    HirUnaryOp, HirFunctionCall, HirCallArg, HirImpliedDo,
+    HirUnaryOp, HirFunctionCall, HirCallArg, HirImpliedDo, HirLiteral,
 )
 from src.lowering.expr_hir import (
     lower_expr, expr_to_str, LowerContext, _safe_array_name,
-    external_module_var_info, external_module_var_ref,
+    external_module_var_info, external_module_var_ref, ExternalModuleVarInfo,
     mangle_external_module_extents, _member_array_info,
     _member_is_scalar_string,
     _flatten_adj, is_descriptor_view, is_bare_array_view,
@@ -51,30 +53,17 @@ from src.hir.dim_expr import dim_bound_to_str, cpp_name_of
 from src.intrinsics import runtime_name as _rn, ARRAY_VALUED_INTRINSICS
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.analysis import body_has_goto_to
-from src.pipeline_utils import PipelineError
-from src.abi.names import F2C_INTEGER_CTOR
-
-
-_INT_RE = re.compile(r'^[+-]?\d+$')
-
-
-def _try_int(s) -> Optional[int]:
-    """Parse ``s`` as a plain integer literal, or return None if symbolic."""
-    if isinstance(s, bool):
-        return None
-    if isinstance(s, int):
-        return s
-    if isinstance(s, str) and _INT_RE.match(s.strip()):
-        return int(s)
-    return None
+from src.pipeline_utils import PipelineError, try_int as _try_int
+from src.abi.names import default_int_type_name, F2C_INTEGER_CTOR
 
 
 # ═══════════════════════════════════════════════════════════════════
 # Main dispatcher
 # ═══════════════════════════════════════════════════════════════════
 
-def lower_stmt(stmt, hu, ctx: LowerContext, declared: Dict[str, Any],
-               call_lowerer=None, flow_info=None) -> Optional[List[CppStatement]]:
+def lower_stmt(stmt: HirStmt, hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],
+               call_lowerer: Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]] = None,
+               flow_info: Optional[Dict[Any, Any]] = None) -> Optional[List[CppStatement]]:
     """Lower a single HIR statement to CppStatement(s).
 
     Args:
@@ -97,8 +86,9 @@ def lower_stmt(stmt, hu, ctx: LowerContext, declared: Dict[str, Any],
     return stmts
 
 
-def _lower_stmt_impl(stmt, hu, ctx: LowerContext, declared: Dict[str, Any],
-                     call_lowerer=None, flow_info=None) -> Optional[List[CppStatement]]:
+def _lower_stmt_impl(stmt: HirStmt, hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],
+                     call_lowerer: Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]] = None,
+                     flow_info: Optional[Dict[Any, Any]] = None) -> Optional[List[CppStatement]]:
     """Lower a single HIR statement without source-location propagation."""
     from src.hir.nodes import HirFormat
 
@@ -128,11 +118,28 @@ def _lower_stmt_impl(stmt, hu, ctx: LowerContext, declared: Dict[str, Any],
 # ── Statement dispatch registry ─────────────────────────────────
 # Type → handler table (H10): replaces the 18-branch isinstance chain.
 # Populated at the bottom of this module once every handler is defined.
-_LOWER_DISPATCH = {}
+# ``_StmtLowerer`` is the uniform adapter signature: every registered
+# handler is a thin lambda with this exact shape (see the table at the
+# bottom), so the dispatch result can be annotated rather than left as an
+# untyped dict lookup.
+_StmtLowerer = Callable[
+    [Any, HirUnit, LowerContext, Dict[str, Any],
+     Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]],
+     Optional[Dict[Any, Any]]],
+    Optional[List[CppStatement]]]
+
+_LOWER_DISPATCH: Dict[type, _StmtLowerer] = {}
 
 
-def _dispatch_call(stmt, hu, ctx, declared, call_lowerer, flow_info):
-    """HirCall adapter: prefer the injected call_lowerer (call_hir)."""
+def _dispatch_call(stmt: HirCall, hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],
+                   call_lowerer: Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]],
+                   flow_info: Optional[Dict[Any, Any]]) -> Optional[List[CppStatement]]:
+    """HirCall adapter: prefer the injected call_lowerer (call_hir).
+
+    ``stmt`` is declared ``HirCall`` (the registry key that reaches this
+    adapter) — unlike the sibling lambdas, this handler forwards the
+    statement to the injected lowerer, so the narrowed type is what it needs.
+    """
     if call_lowerer:
         return call_lowerer(stmt, ctx)
     return _lower_hir_call_builtin(stmt, ctx)
@@ -142,27 +149,19 @@ def _dispatch_call(stmt, hu, ctx, declared, call_lowerer, flow_info):
 # Assignment
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_hir_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+def _lower_hir_assign(stmt: HirAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirAssignment to CppExprStmt."""
     if _is_slice_assign(stmt):
         return _lower_hir_slice_assign(stmt, ctx)
 
-    # USE-imported external-module array whole-array assignment
-    # (``me = val`` where ``me`` is a native-Fortran flat array): lower to a
-    # flat fill loop over the mangled F2C_ABI_MODULE symbol.
-    whole = _lower_external_array_whole_assign(stmt, ctx)
-    if whole is not None:
-        return whole
-
-    # Own-module ALLOCATABLE/POINTER array (host association from a CONTAINS
-    # child): whole-array assignment targets the module descriptor
-    # (``F2C_ABI_MODULE(mod, me)``) which has no scalar ``operator=`` — lower
-    # to the descriptor's own contiguous ``.fill(val)``, the mirror of the
-    # external-module path, so the two never diverge on how a whole-array
-    # scalar broadcast is emitted.
-    whole_own = _lower_own_module_array_whole_assign(stmt, ctx)
-    if whole_own is not None:
-        return whole_own
+    # Module-scoped whole-array assignment (``me = val``): the target is
+    # either a USE-imported external-module array or the defining module's own
+    # descriptor reached through host association.  One lowering for both —
+    # the emission depends on the storage's form, not on which source
+    # resolved it, so the two can never diverge.
+    whole_module = _lower_module_array_whole_assign(stmt, ctx)
+    if whole_module is not None:
+        return whole_module
 
     # Statement function definition
     if getattr(stmt, 'is_stmt_func', False):
@@ -188,7 +187,7 @@ def _lower_hir_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
 
     # NOTE: complex→real assignment (REAL target = COMPLEX value) needs no
     # explicit .r extraction — the runtime types carry implicit conversions
-    # (f2c_complex::operator f2c_r4, f2c_dcomplex::operator f2c_r8) that
+    # (f2c_c8::operator f2c_r4, f2c_c16::operator f2c_r8) that
     # yield the real part.  An earlier branch tried str(CppType) ∈ {...},
     # which never matched (CppType has no __str__) and was dead code.
 
@@ -197,7 +196,7 @@ def _lower_hir_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     return [CppExprStmt(expr_obj=CppBinaryOp(left=tgt, op=" = ", right=val))]
 
 
-def _is_slice_assign(stmt) -> bool:
+def _is_slice_assign(stmt: HirAssignment) -> bool:
     """True when the assignment target is an array/substring slice."""
     from src.hir.nodes import HirArrayRef, HirSubstringRef
     if isinstance(stmt.target, HirArrayRef):
@@ -207,27 +206,37 @@ def _is_slice_assign(stmt) -> bool:
     return False
 
 
-def _flat_size_expr(extents) -> str:
+def _flat_size_expr(extents: List[str]) -> str:
     """Total element count expression from per-dimension extents."""
     parts = [e for e in extents if e]
     return " * ".join(parts) if parts else "1"
 
 
-def _lower_external_array_whole_assign(
-        stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
-    """Lower ``me = val`` for a USE-imported external-module array.
+def _resolve_module_array_target(stmt: HirAssignment, ctx: LowerContext) -> Optional[tuple]:
+    """Resolve a whole-array assignment target to module-scoped storage.
 
-    The defining module stays native Fortran, so ``me`` is flat column-major
-    storage referenced through ``F2C_ABI_MODULE(mod, name)`` — there is no
-    ``f2c::arr`` wrapper to broadcast a scalar through.  Lower to an explicit
-    flat fill loop (element i ← val), preserving Fortran whole-array
-    assignment semantics.
+    Returns ``(name, module_name, cpp_type, info)``, or ``None`` when the
+    target is not a module-scoped array.  ``info`` is the USE-import record
+    for an external-module array, and ``None`` for the second source.
+
+    Two sources, in the order the former two code paths ran:
+
+    1. A USE-imported external-module array.  Its defining module stays
+       native Fortran, so the symbol is flat column-major storage referenced
+       through ``F2C_ABI_MODULE(mod, name)`` — there is no ``f2c::arr``
+       wrapper to broadcast a scalar through.
+    2. The defining module's OWN deferred-shape array, reached through host
+       association from a CONTAINS child.  Those are DEFINED under the
+       Fortran-mangled symbol as native-Fortran descriptors
+       (``f2c::fortran_array`` — see LowerToCppIRPass._lower_module_body),
+       which expose no scalar ``operator=``.
+
+    The two acceptance rules differ and are preserved exactly: the external
+    source accepts a bare variable OR a whole-array slice (``me(:,:) = v``,
+    an HirSubstringRef with no bounds — a subscript or ranged slice belongs
+    to the slice paths), while the own-module source accepts only a bare
+    variable, and only when its unit-scope type is a descriptor view.
     """
-    # A whole-array assignment target is either a bare variable reference
-    # (``me = val`` → HirVariable) or a whole-array slice (``me(:,:) = val`` →
-    # HirSubstringRef with no start/end).  Both name the same external-module
-    # array and must lower to a fill; a subscript (HirArrayRef) or a ranged
-    # slice is handled by the slice paths.
     if isinstance(stmt.target, HirVariable):
         tname = stmt.target.name.lower()
     elif isinstance(stmt.target, HirSubstringRef):
@@ -239,35 +248,64 @@ def _lower_external_array_whole_assign(
     info = external_module_var_info(
         tname, ctx.external_module_use, ctx.file_id, ctx.unit_name,
         ctx.parent_unit_name, ctx.global_symbols)
-    if info is None or not isinstance(info.get("cpp_type"), CppArrayType):
+    if info is not None and isinstance(info.get("cpp_type"), CppArrayType):
+        return (info["name"], info["module"], info["cpp_type"], info)
+    if not isinstance(stmt.target, HirVariable):
         return None
+    from src.lowering.expr_hir import _own_module_var_ref
+    own_ref = _own_module_var_ref(tname, ctx)
+    if own_ref is None:
+        return None
+    sym = ctx.global_symbols.get(tname)
+    if sym is None or not is_descriptor_view(sym.cpp_type):
+        return None
+    return (own_ref.name, own_ref.module_name, sym.cpp_type, None)
+
+
+def _lower_module_array_whole_assign(
+        stmt: HirAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
+    """Lower ``me = val`` for a module-scoped array.
+
+    Both sources resolve to storage referenced through the Fortran-mangled
+    symbol; how the assignment is emitted depends on the storage's FORM, not
+    on which source it came from — a descriptor takes its own contiguous
+    ``.fill(val)``, flat storage takes an explicit element loop.
+    """
+    resolved = _resolve_module_array_target(stmt, ctx)
+    if resolved is None:
+        return None
+    name, module_name, cpp_type, info = resolved
     val = lower_expr(stmt.value, ctx)
     if val is None:
         return None
-    cat = info["cpp_type"]
     # ALLOCATABLE (deferred-shape) module array: the symbol is a Fortran
     # array descriptor.  Whole-array assignment → the descriptor's own
     # contiguous fill (``F2C_ABI_MODULE(mod, me).fill(val)``), which reads the
     # runtime extents/strides — the compile-time "0" extents must not size it.
-    if is_descriptor_view(cat):
-        target = CppVariableRef(name=info["name"], module_name=info["module"])
-        call = CppMethodCall(target=target, method="fill", args=[val])
+    if is_descriptor_view(cpp_type):
+        fill_target = CppVariableRef(name=name, module_name=module_name)
+        call = CppMethodCall(target=fill_target, method="fill", args=[val])
         return [CppExprStmt(expr_obj=call)]
-    total = _flat_size_expr(cat.extents)
+    # Flat (non-descriptor) storage: external-module only — the own-module
+    # resolver accepts descriptor views exclusively.  The descriptor branch
+    # above returned, so the resolved type is the flat C-array shape.
+    if not isinstance(cpp_type, CppArrayType):
+        return None
+    total = _flat_size_expr(cpp_type.extents)
     loop_var = "_f2c_wi"
-    target = CppArrayRef(
-        name=info["name"], module_name=info["module"],
+    elem_target = CppArrayRef(
+        name=name, module_name=module_name,
         indices=[CppLiteral(value=loop_var)])
     # ``arr = (/v1, v2, .../)``: the RHS is a CppInitializerList — assign
     # element-wise (arr[i] = vals[i]) instead of broadcasting the whole list
     # to every element (a compile error: cannot assign a brace-list to a
     # scalar).
     if isinstance(val, CppInitializerList) and val.elements:
-        body = []
+        body: List[CppStatement] = []
         for i, elem in enumerate(val.elements):
             body.append(CppExprStmt(expr_obj=CppBinaryOp(
                 left=CppArrayRef(
-                    name=info["name"], module_name=info["module"],
+                    name=name, module_name=module_name,
                     indices=[CppLiteral(value=str(i))]),
                 op=" = ",
                 right=elem)))
@@ -283,56 +321,23 @@ def _lower_external_array_whole_assign(
     # whole-array assignment.  Generic over every array-valued intrinsic
     # (ARRAY_VALUED_INTRINSICS — the Fortran-name authority), never a
     # matmul/transpose special case.
-    if _rhs_is_array_valued(stmt.value, ctx):
+    if stmt.value is not None and _rhs_is_array_valued(stmt.value, ctx):
         view = _wrap_bare_array_view(
-            CppVariableRef(name=info["name"], module_name=info["module"]),
-            info)
+            CppVariableRef(name=name, module_name=module_name), info)
         return [CppExprStmt(expr_obj=CppBinaryOp(left=view, op=" = ", right=val))]
-    body = [CppExprStmt(expr_obj=CppBinaryOp(left=target, op=" = ", right=val))]
+    bcast_body: List[CppStatement] = [
+        CppExprStmt(expr_obj=CppBinaryOp(left=elem_target, op=" = ", right=val))]
     return [CppFor(
-        init=f"{F2C_INTEGER_CTOR} {loop_var} = 0",
+        init=f"{default_int_type_name(ctx.int_width)} {loop_var} = 0",
         cond_obj=CppBinaryOp(
             left=CppVariableRef(name=loop_var),
             op=" < ",
             right=CppLiteral(value=total)),
         incr=f"++{loop_var}",
-        body=body)]
+        body=bcast_body)]
 
 
-def _lower_own_module_array_whole_assign(
-        stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
-    """Lower ``me = val`` for an own-module descriptor array.
-
-    A CONTAINS child of the defining module references its own PUBLIC
-    ALLOCATABLE/POINTER (deferred-shape) arrays through host association;
-    those are DEFINED under the Fortran-mangled symbol (``F2C_ABI_MODULE(mod,
-    me)`` — see LowerToCppIRPass._lower_module_body) as native-Fortran array
-    descriptors (``f2c::fortran_array``), which expose no scalar
-    ``operator=``.  Whole-array assignment to such a descriptor lowers to its
-    own contiguous ``.fill(val)`` — the exact mirror of the external-module
-    path (``_lower_external_array_whole_assign``'s descriptor branch), so
-    own-module and USE-imported descriptors never diverge on how a
-    whole-array scalar broadcast is emitted.
-    """
-    if not isinstance(stmt.target, HirVariable):
-        return None
-    from src.lowering.expr_hir import _own_module_var_ref
-    name = stmt.target.name.lower()
-    own_ref = _own_module_var_ref(name, ctx)
-    if own_ref is None:
-        return None
-    sym = ctx.global_symbols.get(name)
-    if sym is None or not is_descriptor_view(sym.cpp_type):
-        return None
-    val = lower_expr(stmt.value, ctx)
-    if val is None:
-        return None
-    target = CppVariableRef(name=own_ref.name, module_name=own_ref.module_name)
-    call = CppMethodCall(target=target, method="fill", args=[val])
-    return [CppExprStmt(expr_obj=call)]
-
-
-def _rhs_is_array_valued(value, ctx: LowerContext) -> bool:
+def _rhs_is_array_valued(value: HirExpr, ctx: LowerContext) -> bool:
     """True when an assignment RHS expression is array-valued (whole-array
     copy into the target) rather than a scalar (broadcast to every element).
 
@@ -377,7 +382,7 @@ def _rhs_is_array_valued(value, ctx: LowerContext) -> bool:
     return isinstance(getattr(value, "cpp_type", None), _ArrT)
 
 
-def _lower_assign_stmt(stmt, ctx) -> Optional[List[CppStatement]]:
+def _lower_assign_stmt(stmt: HirAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower ``ASSIGN label TO var`` to a label assignment."""
     from src.hir.nodes import HirVariable
     if not isinstance(stmt.target, HirVariable):
@@ -399,12 +404,11 @@ def _lower_assign_stmt(stmt, ctx) -> Optional[List[CppStatement]]:
     if val is None:
         return None
     assign_var = f"_f2c_assign_{raw_name}"
-    ctx.f2c_assign_vars.add(raw_name)
     return [CppExprStmt(expr_obj=CppBinaryOp(
         left=CppVariableRef(name=assign_var), op=" = ", right=val))]
 
 
-def _lower_func_ret_call(stmt, ctx) -> Optional[List[CppStatement]]:
+def _lower_func_ret_call(stmt: HirAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower a CHARACTER/array-valued function return (void call + LHS buffer)."""
     from src.hir.nodes import HirFunctionCall, HirVariable
     if not isinstance(stmt.value, HirFunctionCall):
@@ -431,7 +435,7 @@ def _lower_func_ret_call(stmt, ctx) -> Optional[List[CppStatement]]:
     return [CppExprStmt(expr_obj=call_expr)]
 
 
-def _rename_ret_target(stmt, tgt, ctx):
+def _rename_ret_target(stmt: HirAssignment, tgt: CppExpression, ctx: LowerContext) -> CppExpression:
     """Rename a function-result assignment target to the ``_ret_`` variable."""
     from src.hir.nodes import HirVariable
     if not isinstance(stmt.target, HirVariable):
@@ -448,7 +452,7 @@ def _rename_ret_target(stmt, tgt, ctx):
     return tgt
 
 
-def _char_literal_single_quote(stmt, val, ctx):
+def _char_literal_single_quote(stmt: HirAssignment, val: CppExpression, ctx: LowerContext) -> CppExpression:
     """char ← single-char string literal: emit ``'c'`` instead of ``\"c\"``."""
     from src.hir.nodes import HirVariable
     if not isinstance(stmt.target, HirVariable):
@@ -463,14 +467,17 @@ def _char_literal_single_quote(stmt, val, ctx):
     return val
 
 
-def _lower_hir_stmt_func(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+def _lower_hir_stmt_func(stmt: HirAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower a statement function definition to a CppLambda."""
     from src.hir.nodes import HirVariable
     from src.cpp_ir.nodes import CppLambda, CppReturn
     from src.cpp_ir.cpp_types import CppType
 
-    name = stmt.target.name.lower()
-    params = []
+    if not isinstance(stmt.target, HirArrayRef):
+        return None
+    _sf_target = stmt.target
+    name = _sf_target.name.lower()
+    params: List[str] = []
     param_types: Dict[str, CppType] = {}
     gs = ctx.global_symbols
     # Prefer the symbolized dummy-arg list (audit #3 consumer): the symbol
@@ -479,8 +486,8 @@ def _lower_hir_stmt_func(stmt, ctx: LowerContext) -> Optional[List[CppStatement]
     # symbol is absent (unit-test-level construction).
     _sf_sym = gs.get(name)
     _sym_params = getattr(_sf_sym, 'stmt_func_params', []) if _sf_sym is not None else []
-    _indices = [i.name.lower() for i in stmt.target.indices
-                if isinstance(i, HirVariable) and i.name]
+    _indices: List[str] = [i.name.lower() for i in _sf_target.indices
+                           if isinstance(i, HirVariable) and i.name]
     dummy_names = _sym_params if _sym_params else _indices
     for pname in dummy_names:
         params.append(pname)
@@ -513,8 +520,8 @@ def _lower_hir_stmt_func(stmt, ctx: LowerContext) -> Optional[List[CppStatement]
     )]
 
 
-def _lower_simple_substring_assign(stmt, tgt, ctx: LowerContext, lo, hi,
-                                  lo_s, hi_s) -> Optional[List[CppStatement]]:
+def _lower_simple_substring_assign(stmt: HirAssignment, tgt: HirSubstringRef, ctx: LowerContext, lo: CppExpression, hi: CppExpression,
+                                  lo_s: str, hi_s: str) -> Optional[List[CppStatement]]:
     # Simple substring: str(lo:hi) = rhs
     val_expr = lower_expr(stmt.value, ctx)
     if val_expr is None:
@@ -567,9 +574,203 @@ def _lower_simple_substring_assign(stmt, tgt, ctx: LowerContext, lo, hi,
         stmt, tgt, ctx, sym, sname, val_expr, lo_s, hi_s, loop_var)
 
 
-def _lower_nonstring_substring_assign(stmt, tgt, ctx: LowerContext, sym,
-                                      sname, val_expr, lo_s, hi_s,
-                                      loop_var) -> Optional[List[CppStatement]]:
+def _lower_strided_ctor_write_1d(stmt: HirAssignment, ctx: LowerContext, sym: Any, sname: str, mod: Optional[str],
+                                 lo_s: str, hi_s: str, step_s: str) -> Optional[List[CppStatement]]:
+    """Lower a 1-D STRIDED section write with an array-constructor RHS
+    (``A(1:9:2) = (/1,2,3,4,5/)``, ``A(9:1:-2) = (/11,.../)``).
+
+    The runtime 1-D ``arr::slice(range)`` IGNORES a step and writes
+    contiguously, so this cannot go through the slice-proxy path (audit round
+    13 R13-D2).  For a LOCAL owning ``f2c::arr`` target the strided write is
+    one ``raw_array_slice_write(base, {extent}, {lb}, {lo}, {hi}, {step},
+    {ctor-elements})`` runtime call — the same positional walker the rank>=3
+    ctor-slice path uses (correct for ascending AND descending steps).  For a
+    non-owning / module base fall back to the contiguous emit (no step) so we
+    never emit wrong code.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType as _CAT
+    from src.hir.nodes import HirArrayConstructor as _HAC, HirImpliedDo
+    _ct = getattr(sym, 'cpp_type', None) if sym is not None else None
+    if not isinstance(_ct, _CAT) or not _ct.extents or len(_ct.extents) != 1:
+        return None   # not a 1-D owning arr → caller falls to contiguous emit
+    # ``stmt.value`` is a HIR expression here, so the constructor test must be
+    # the HIR node.  An earlier version tested ``CppInitializerList`` — the
+    # CPPIR class — which no HIR value ever is, making the guard always true
+    # and turning this whole strided-write path into dead code
+    # (slice_1d_ctor_strided: silently fell through to the contiguous emit,
+    # ignoring the step).
+    if not isinstance(stmt.value, _HAC):
+        return None   # caller routes only array constructors here
+    if sym is not None and (sym.is_common or sym.is_equivalence
+                            or sym.is_dummy or sym.is_allocatable
+                            or sym.is_f90_pointer):
+        return None   # aliasing / runtime-only extents → not raw-writable
+    elems = stmt.value.elements
+    if len(elems) == 1 and isinstance(elems[0], HirImpliedDo):
+        return None
+    val_strs = []
+    for el in elems:
+        le = lower_expr(el, ctx)
+        if le is None:
+            return None
+        val_strs.append(le.render() if hasattr(le, 'render') else str(le))
+    extents = list(_ct.extents)
+    lbs = list(_ct.lower_bounds or (["1"] * len(extents)))
+    base = CppMethodCall(target=CppVariableRef(name=sname), method="data")
+    call_args = [
+        base,
+        CppLiteral(value="{" + ", ".join(extents) + "}"),
+        CppLiteral(value="{" + ", ".join(lbs) + "}"),
+        CppLiteral(value="{" + lo_s + "}"),
+        CppLiteral(value="{" + hi_s + "}"),
+        CppLiteral(value="{" + step_s + "}"),
+        CppLiteral(value="{" + ", ".join(val_strs) + "}"),
+    ]
+    return [CppExprStmt(expr_obj=CppFunctionCall(
+        name=_rn("raw_array_slice_write"), args=call_args))]
+
+
+def _resolve_numeric_slice_bounds(tgt: HirSubstringRef, sym: Any, ctx: LowerContext, lo_s: str, hi_s: str) -> tuple:
+    """Resolve the final lo/hi/step strings for a 1-D numeric array-section
+    slice write from the HIR target, fixing two lowering gaps (audit round
+    12 F3/F4):
+
+    - F3 (dropped step): ``tgt.step`` (A(1:9:2)) must thread into the
+      CppSliceRange — the substring path never consulted it.
+    - F4 (open end collapsed): ``A(lo:)`` arrives with ``tgt.end is None``
+      and the caller collapsed hi to lo (only valid for CHARACTER substrings
+      whose runtime resolves ``s(lo:)`` via .len()); for a numeric array the
+      open end runs to the array's DECLARED upper bound.
+
+    Returns ``(lo_s, hi_s, step_s)`` where step_s is None for the default
+    (unity) stride — preserving the contiguous slice fast path.
+    """
+    step_s = None
+    if getattr(tgt, "step", None) is not None:
+        from src.hir.nodes import HirLiteral
+        _se = lower_expr(tgt.step, ctx)
+        if _se is not None:
+            _render = getattr(_se, "render", None)
+            _step_str = _render() if _render else str(_se)
+            # Structural unity test (铁律 6): only a literal 1 is the default.
+            _one = isinstance(tgt.step, HirLiteral) \
+                and str(tgt.step.value) in ("1", "1.0")
+            if not _one:
+                step_s = _step_str
+    # A bare ':' LOWER bound (A(:hi), A(:) on a non-1-lb array) resolves to
+    # the array's declared lower bound, not the fabricated 1 the caller
+    # defaulted to (audit round 13 R13-D4 write side / round-12 F5 read side).
+    if getattr(tgt, "start", None) is None and sym is not None:
+        dims = getattr(sym, "dimensions", None) or []
+        if dims:
+            d0 = dims[0]
+            if getattr(d0, "lower", None) is not None:
+                lo_s = str(d0.lower)
+            elif getattr(d0, "lower_expr", None) is not None:
+                _le = lower_expr(d0.lower_expr, ctx)
+                if _le is not None:
+                    lo_s = _le.render() if hasattr(_le, 'render') else str(_le)
+    # Open-ended numeric section (A(lo:)): resolve hi from the declared dim.
+    if getattr(tgt, "end", None) is None and sym is not None:
+        dims = getattr(sym, "dimensions", None) or []
+        if dims:
+            d0 = dims[0]
+            up = getattr(d0, "upper", None)
+            if up is not None:
+                hi_s = str(up)
+            elif getattr(d0, "upper_expr", None) is not None:
+                from src.lowering.stmt_hir import dim_bound_to_str
+                hi_s = dim_bound_to_str(
+                    d0.upper_expr,
+                    lambda n: cpp_name_of(ctx.global_symbols, n)) or hi_s
+            elif getattr(d0, "dim_expr", None) in (":", "*"):
+                hi_s = f"{hi_s}"  # runtime marker handled below
+        # Runtime-bound / deferred: emit the runtime full-range marker 0 so
+        # arr::slice resolves lo: → ubound (same convention as the read path).
+        if hi_s == lo_s:
+            hi_s = "0"
+    return lo_s, hi_s, step_s
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Rendered-step direction classification (system root cause #2 Change 3).
+#
+# The section-write loops below used to pick their direction with
+# ``str(step_s).startswith("-")``.  A RUNTIME step variable renders as its
+# bare name (``A(9:1:B)`` → step_s "b"), which startswith misreads as
+# ascending — emitting ``for (_lv_st = 9; _lv_st <= 1; _lv_st += b)``: zero
+# iterations for the negative b, a silent all-zeros write where gfortran
+# writes 9,7,5,3,1.  Direction is now classified into a static sign (only a
+# literal has one) vs a runtime sign, and a runtime step lowers to a
+# runtime direction condition (ternary on the step's sign) instead of a
+# fixed comparison operator.  Literal steps keep the static comparison —
+# codegen for the hot literal-step loops is unchanged.
+# ─────────────────────────────────────────────────────────────────────
+def _step_sign_class(step_s: Optional[str]) -> str:
+    """Classify a rendered slice/DO step string's direction.
+
+    Returns "neg", "pos" or "runtime":
+      - "neg": statically a NEGATIVE literal (``-2``, ``(-2)``, ``-2.0``).
+      - "pos": statically a POSITIVE literal (``2``, ``2.0``, ``+2``).
+      - "runtime": the sign cannot be fixed at compile time (``b``,
+        ``k - 3``, ``2*k - 1``, ``-k``) — direction must be decided at
+        runtime, not by a static comparison operator.
+
+    Only a PURE numeric literal has a statically-known sign; anything
+    carrying a variable or an operator is runtime even when it starts with a
+    digit (``2*k-1``) or a minus (``-k``).  Fully-enclosing parentheses are
+    peeled first, so ``( -2 )`` and ``(-2)`` classify like ``-2``.
+    """
+    if step_s is None:
+        return "pos"        # default unity stride — always ascending
+    s = str(step_s).strip()
+    while len(s) >= 2 and s.startswith("(") and s.endswith(")"):
+        s = s[1:-1].strip()
+    if not s:
+        return "runtime"
+    compact = re.sub(r"\s+", "", s)          # "- 2" ≡ "-2"
+    if re.match(r"^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$", compact):
+        return "neg" if compact.startswith("-") else "pos"
+    if compact.startswith("-(") and compact.endswith(")"):
+        inner = compact[2:-1]                # "-(2)" ≡ "-2"
+        if re.match(r"^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$", inner):
+            return "neg"
+    return "runtime"
+
+
+def _section_step_cond(loop_var: str, hi_s: str, step_s: str) -> CppExpression:
+    """Loop-condition CppExpression for a hand-emitted section write loop.
+
+    - neg  → ``lv >= hi`` (descending literal step).
+    - pos  → ``lv <= hi`` (ascending literal step / default stride).
+    - runtime → ``((step) > 0 ? lv <= (hi) : lv >= (hi))``: the direction
+      is known only at runtime, so the comparison branches on the step's
+      sign.  A runtime-negative step must descend (A(9:1:B) = v writes
+      9,7,5,3,1); a runtime-positive step either ascends or iterates zero
+      times when lo is already past hi — the same non-empty/empty semantics
+      Fortran gives the section triple.  Literal steps keep the static
+      comparison, so the hot literal-step loops get no extra branch.
+    """
+    cls = _step_sign_class(step_s)
+    lv = CppVariableRef(name=loop_var)
+    hi = CppLiteral(value=hi_s)
+    if cls == "neg":
+        return CppBinaryOp(left=lv, op=" >= ", right=hi)
+    if cls == "runtime":
+        return CppLiteral(value=(
+            f"(({step_s}) > 0 ? {loop_var} <= ({hi_s}) : "
+            f"{loop_var} >= ({hi_s}))"))
+    return CppBinaryOp(left=lv, op=" <= ", right=hi)
+
+
+def _lower_nonstring_substring_assign(stmt: HirAssignment, tgt: HirSubstringRef, ctx: LowerContext, sym: Any,
+                                      sname: str, val_expr: CppExpression, lo_s: str, hi_s: str,
+                                      loop_var: str) -> Optional[List[CppStatement]]:
+    """Lower a non-CHARACTER target's substring/section write.
+
+    ``loop_var`` is the element loop variable name; every caller passes a
+    literal name (``_lower_simple_substring_assign``'s ``"_lv"``), never None.
+    """
     from src.cpp_ir.cpp_types import CppArrayType as _CppArrType2
     from src.cpp_ir.cpp_types import CppStringType as _CppStrType2
     is_char_arr = (
@@ -584,18 +785,49 @@ def _lower_nonstring_substring_assign(stmt, tgt, ctx: LowerContext, sym,
         lhs_ref = CppArrayRef(
             name=sname,
             indices=[CppLiteral(value=f"({loop_var} - 1)")])
-        body = [CppExprStmt(expr_obj=CppBinaryOp(
+        char_body: List[CppStatement] = [CppExprStmt(expr_obj=CppBinaryOp(
             left=lhs_ref,
             op=" = ",
             right=val_expr))]
         return [CppFor(
-            init=f"{F2C_INTEGER_CTOR} {loop_var} = {lo_s}",
+            init=f"{default_int_type_name(ctx.int_width)} {loop_var} = {lo_s}",
             cond_obj=CppBinaryOp(
                 left=CppVariableRef(name=loop_var),
                 op=" <= ",
                 right=CppLiteral(value=hi_s)),
             incr=f"++{loop_var}",
-            body=body)]
+            body=char_body)]
+    # Numeric array slice: resolve step (F3) + open-end upper bound (F4).
+    lo_s, hi_s, step_s = _resolve_numeric_slice_bounds(tgt, sym, ctx,
+                                                       lo_s, hi_s)
+    # A STRIDED numeric section write with a scalar RHS (A(1:9:2) = 1) must
+    # NOT use the contiguous slice_proxy (it has no step and would broadcast
+    # to every element — audit round 12 F3).  Emit an element loop over the
+    # stride.  Array-constructor / arr RHS with a step falls through to the
+    # strided runtime write; only the scalar broadcast needs this loop.
+    from src.hir.nodes import HirArrayConstructor
+    if step_s is not None and not isinstance(stmt.value, HirArrayConstructor):
+        _sv = lower_expr(stmt.value, ctx)
+        if _sv is None:
+            return None
+        loop_var = "_lv_st"
+        # Element write on the f2c::arr: 1-based operator() form ``a(lv)``
+        # (CppFortranArrayRef), the same LHS the fused slice loop uses.  The
+        # loop runs in the stride's own direction (A(1:9:2) ascends,
+        # A(9:1:-2) descends).  Direction is classified structurally
+        # (_step_sign_class, root cause #2 Change 3): a RUNTIME step
+        # (A(9:1:B), step_s "b") lowers to a runtime direction condition —
+        # the old str(step).startswith("-") misread "b" as ascending and
+        # emitted a ``<=`` loop that silently no-ops for a negative step.
+        strided_lhs = CppFortranArrayRef(
+            name=sname, indices=[CppVariableRef(name=loop_var)])
+        strided_body: List[CppStatement] = [CppExprStmt(expr_obj=CppBinaryOp(
+            left=strided_lhs, op=" = ", right=_sv))]
+        return [CppFor(
+            init=f"{default_int_type_name(ctx.int_width)} {loop_var} = {lo_s}",
+            cond_obj=_section_step_cond(loop_var, hi_s, step_s),
+            incr=f"{loop_var} += {step_s}",
+            body=strided_body)]
     # Array slice: arr(lo:hi) = rhs
     # Own-module array (host association): a CONTAINS child writes its own
     # PUBLIC module array section through the Fortran-mangled symbol — the
@@ -605,34 +837,72 @@ def _lower_nonstring_substring_assign(stmt, tgt, ctx: LowerContext, sym,
     from src.lowering.expr_hir import _own_module_var_ref
     own_ref = _own_module_var_ref(sname, ctx)
     mod = own_ref.module_name if own_ref is not None else ""
-    # Check if RHS is an array constructor → use slice() + initializer list
+    # Check if RHS is an array constructor → use slice() + initializer list.
+    # A STRIDED ctor write (A(1:9:2) = (/1,2,3,4,5/)) cannot use the runtime
+    # 1-D slice(range): it IGNORES step and writes contiguously (audit round
+    # 13 R13-D2).  Emit a counted loop walking the strided positions and
+    # assigning successive constructor elements via a materialized temp arr:
+    #   f2c::arr<T,1> _c{1,2,3,4,5};
+    #   for (_lv_st = lo, _lv_ck = 1; <dir cond>; _lv_st += step, ++_lv_ck)
+    #       a(_lv_st) = _c(_lv_ck);
     from src.hir.nodes import HirArrayConstructor
     if isinstance(stmt.value, HirArrayConstructor):
-        val_expr = lower_expr(stmt.value, ctx)
-        if val_expr is not None:
-            slice_ref = CppSliceRef(
+        if step_s is not None:
+            return _lower_strided_ctor_write_1d(
+                stmt, ctx, sym, sname, mod, lo_s, hi_s, step_s)
+        ctor_val = lower_expr(stmt.value, ctx)
+        if ctor_val is not None:
+            _rng = (CppSliceRange(lo=lo_s, hi=hi_s, step=step_s)
+                    if step_s is not None
+                    else CppSliceRange(lo=lo_s, hi=hi_s))
+            ctor_slice_ref = CppSliceRef(
                 name=sname, module_name=mod,
-                slices=[CppSliceRange(lo=lo_s, hi=hi_s)])
+                slices=[_rng])
             return [CppExprStmt(expr_obj=CppBinaryOp(
-                left=slice_ref, op=" = ", right=val_expr))]
+                left=ctor_slice_ref, op=" = ", right=ctor_val))]
     # Use slice() assignment — runtime handles element-by-element via slice_proxy
+    _rng = (CppSliceRange(lo=lo_s, hi=hi_s, step=step_s)
+            if step_s is not None
+            else CppSliceRange(lo=lo_s, hi=hi_s))
     slice_ref = CppSliceRef(
         name=sname, module_name=mod,
-        slices=[CppSliceRange(lo=lo_s, hi=hi_s)])
+        slices=[_rng])
     return [CppExprStmt(expr_obj=CppBinaryOp(
         left=slice_ref, op=" = ", right=val_expr))]
-def _lower_substring_assign(stmt, tgt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext) -> Optional[List[CppStatement]]:
     if not isinstance(tgt, HirSubstringRef):
         return None
     lo = lower_expr(tgt.start, ctx) if tgt.start is not None else CppLiteral(value="1")
     hi = lower_expr(tgt.end, ctx) if tgt.end is not None else lo
+    if lo is None or hi is None:
+        # An unlowerable bound: the old code fell through to ``str(lo)``,
+        # emitting the literal text "None" as a C++ bound.  Return None (the
+        # "cannot lower" signal every sibling branch uses) instead.
+        return None
 
     # USE-imported external-module EXPLICIT-shape array section write:
     # the target is a bare C array (no .slice()), lowered through the runtime
     # raw-storage helpers — same authority as the read paths, so a section
     # write can never diverge from a section read on how the array is
     # referenced.
-    ext_assign = _lower_external_array_slice_assign(stmt, tgt, ctx, lo, hi)
+    # The stride rides along: the external-module raw-storage path is the
+    # only section-write path that used to drop it, which silently wrote the
+    # WHOLE span for a stepped section (`tbl(9:1:-2) = 0`) instead of only the
+    # stepped positions.  Structural unity test (铁律 6): only a literal 1 is
+    # the default stride, so a non-literal step is always threaded.
+    _step_expr = getattr(tgt, "step", None)
+    step_s: Optional[str] = None
+    if _step_expr is not None:
+        from src.hir.nodes import HirLiteral as _HL
+        _se = lower_expr(_step_expr, ctx)
+        if _se is not None:
+            _is_one = isinstance(_step_expr, _HL) \
+                and str(_step_expr.value) in ("1", "1.0")
+            if not _is_one:
+                _r = getattr(_se, "render", None)
+                step_s = _r() if _r else str(_se)
+    ext_assign = _lower_external_array_slice_assign(stmt, tgt, ctx, lo, hi,
+                                                    step_s)
     if ext_assign is not None:
         return ext_assign
 
@@ -648,8 +918,8 @@ def _lower_substring_assign(stmt, tgt, ctx: LowerContext) -> Optional[List[CppSt
         tgt_expr = lower_expr(tgt.target, ctx)
         if val is not None and tgt_expr is not None:
             base = f"{tgt_expr.render()}.{tgt.name}"
-            lo_s = lo.render() if hasattr(lo, 'render') else str(lo)
-            hi_s = hi.render() if hasattr(hi, 'render') else str(hi)
+            member_lo_s = lo.render() if hasattr(lo, 'render') else str(lo)
+            member_hi_s = hi.render() if hasattr(hi, 'render') else str(hi)
             # CHARACTER SCALAR member: o%c(lo:hi) = rhs is a Fortran
             # SUBSTRING write → o.c.write_substr(lo, hi, rhs) (runtime
             # fstring::write_substr — no .slice() on a scalar string).
@@ -670,22 +940,24 @@ def _lower_substring_assign(stmt, tgt, ctx: LowerContext) -> Optional[List[CppSt
                     name="", safe_name=base, lo=lo, hi=hi, value=val))]
             minfo = _member_array_info(ctx, tgt.target, tgt.name)
             if minfo is not None and minfo[1]:
-                elem, _ext = minfo
+                mem_elem, _ext = minfo
                 view = CppTemplateInstantiation(
                     template_name=ARR_TEMPLATE,
-                    template_args=[elem],
-                    ctor_args=[CppLiteral(value=f"{base} + ({lo_s} - 1)"),
-                               CppLiteral(value=f"({hi_s}) - ({lo_s}) + 1")])
+                    template_args=[mem_elem],
+                    ctor_args=[CppLiteral(value=f"{base} + ({member_lo_s} - 1)"),
+                               CppLiteral(value=f"({member_hi_s}) - ({member_lo_s}) + 1")])
                 return [CppExprStmt(expr_obj=CppBinaryOp(
                     left=view, op=" = ", right=val))]
-            slice_ref = CppSliceRef(name=base, slices=[CppSliceRange(lo=lo_s, hi=hi_s)])
+            slice_ref = CppSliceRef(
+                name=base,
+                slices=[CppSliceRange(lo=member_lo_s, hi=member_hi_s)])
             return [CppExprStmt(expr_obj=CppBinaryOp(
                 left=slice_ref, op=" = ", right=val))]
 
     # Lower the VALUE to get the RHS expression (applying range substitution)
     # Build loop: for _lv = lo; _lv <= hi; ++_lv
-    lo_s = lo.render() if hasattr(lo, 'render') else str(lo)
-    hi_s = hi.render() if hasattr(hi, 'render') else str(hi)
+    elem_lo_s = lo.render() if hasattr(lo, 'render') else str(lo)
+    elem_hi_s = hi.render() if hasattr(hi, 'render') else str(hi)
 
     # For char array element substrings: arr(i)(1:5)
     if tgt.indices:
@@ -731,7 +1003,7 @@ def _lower_substring_assign(stmt, tgt, ctx: LowerContext) -> Optional[List[CppSt
             # same form as the plain element read below.  1-D elements
             # stay untouched (single index, no flattening needed).
             cat = ext_info["cpp_type"]
-            if len(idx_exprs) > 1:
+            if len(idx_exprs) > 1 and isinstance(cat, CppArrayType):
                 _ext = list(cat.extents or [])
                 _lbs = list(cat.lower_bounds or ["1"] * len(_ext))
                 _adj = []
@@ -746,6 +1018,7 @@ def _lower_substring_assign(stmt, tgt, ctx: LowerContext) -> Optional[List[CppSt
         # the plain-string branch in _lower_simple_substring_assign.  Using
         # lo alone would clear only the first character.
         if tgt.end is None:
+            elem: CppExpression
             if fortran_style or len(idx_exprs) > 1:
                 elem = CppFortranArrayRef(
                     name=raw_name, module_name=mod, indices=idx_exprs)
@@ -764,11 +1037,14 @@ def _lower_substring_assign(stmt, tgt, ctx: LowerContext) -> Optional[List[CppSt
             indices=idx_exprs, fortran_style_indices=fortran_style,
             flat_0based_indices=flat_0based))]
     return _lower_simple_substring_assign(
-        stmt, tgt, ctx, lo, hi, lo_s, hi_s)
+        stmt, tgt, ctx, lo, hi, elem_lo_s, elem_hi_s)
 
 
-def _lower_external_array_slice_assign(stmt, tgt, ctx: LowerContext, lo, hi
-                                       ) -> Optional[List[CppStatement]]:
+def _lower_external_array_slice_assign(
+        stmt: HirAssignment, tgt: Union[HirArrayRef, HirSubstringRef],
+        ctx: LowerContext, lo: CppExpression, hi: CppExpression,
+        step_s: Optional[str] = None
+        ) -> Optional[List[CppStatement]]:
     """Lower a section write on a USE-imported external-module array.
 
     The defining module stays native Fortran, so the per-unit symbol table has
@@ -790,6 +1066,12 @@ def _lower_external_array_slice_assign(stmt, tgt, ctx: LowerContext, lo, hi
     - ``a(i, :)`` — the parser's assignment-target shorthand (a single
       ``[start, None]`` range) on a rank>=2 array — is the multi-dim section
       with dim-0 fixed at the scalar and the remaining dims full range.
+
+    ``tgt`` is either node shape the caller has: an ``HirArrayRef`` for the
+    array-section form, or an ``HirSubstringRef`` for the bare ``arr(:, :)``
+    (no-bounds) spelling.  Both carry ``name``; only the substring form
+    carries ``start``/``end``, so the bound checks below read them off
+    ``tgt`` only on that (declared) union.
     """
     # An element-substring write (arr(i)(lo:hi) = rhs) carries the element
     # subscripts in ``tgt.indices`` — the range applies to ONE element, not
@@ -805,9 +1087,15 @@ def _lower_external_array_slice_assign(stmt, tgt, ctx: LowerContext, lo, hi
     info = external_module_var_info(
         name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
         ctx.parent_unit_name, ctx.global_symbols)
-    if info is None or not isinstance(info.get("cpp_type"), CppArrayType):
+    if info is None:
         return None
+    # Read the record's type into a local and narrow THAT: a repeated
+    # ``info["cpp_type"]`` subscript is not narrowed by an earlier isinstance
+    # (the TypedDict value keeps its declared CppType), so ``cat`` would not
+    # see the CppArrayType shape its ``.extents``/``.lower_bounds`` reads need.
     cat = info["cpp_type"]
+    if not isinstance(cat, CppArrayType):
+        return None
     val = lower_expr(stmt.value, ctx)
     if val is None:
         return None
@@ -824,52 +1112,69 @@ def _lower_external_array_slice_assign(stmt, tgt, ctx: LowerContext, lo, hi
         # full-range markers ({0, 0} / {lo, 0} / {0, hi}: 0 → runtime
         # lbound/ubound) — the exact mirror of the explicit-shape raw-storage
         # path above (same external_module_var_info authority).
-        if len(extents) >= 2 and tgt.start is not None and tgt.end is None:
+        # The bound markers are an ``HirSubstringRef`` property (see the
+        # flat-storage branch below for why an HirArrayRef target is never
+        # the open-bound case).
+        t_start = tgt.start if isinstance(tgt, HirSubstringRef) else None
+        t_end = tgt.end if isinstance(tgt, HirSubstringRef) else None
+        if len(extents) >= 2 and t_start is not None and t_end is None:
             # a(i, :) — dim-0 fixed at the scalar, remaining dims full range
             los = [lo_s] + ["0"] * (len(extents) - 1)
             his = [lo_s] + ["0"] * (len(extents) - 1)
-        elif tgt.start is None and tgt.end is None:
+        elif t_start is None and t_end is None:
             los, his = ["0"], ["0"]        # a(:)
-        elif tgt.start is not None and tgt.end is None:
+        elif t_start is not None and t_end is None:
             los, his = [lo_s], ["0"]       # a(lo:)
-        elif tgt.start is None:
+        elif t_start is None:
             los, his = ["0"], [hi_s]       # a(:hi)
         else:
             los, his = [lo_s], [hi_s]      # a(lo:hi)
-        slice_args = [CppSliceRange(lo=l, hi=h) for l, h in zip(los, his)]
-        target = CppSliceRef(
+        slice_args = [CppSliceRange(lo=lv, hi=hv, step=step_s)
+                      for lv, hv in zip(los, his)]
+        desc_slice = CppSliceRef(
             name=info["name"], module_name=info["module"],
             slices=slice_args)
         return [CppExprStmt(expr_obj=CppBinaryOp(
-            left=target, op=" = ", right=val))]
-    if tgt.start is None:
+            left=desc_slice, op=" = ", right=val))]
+    # The bound markers are an ``HirSubstringRef`` property; an
+    # ``HirArrayRef`` target (``arr(lo:hi)``) always carries explicit bounds,
+    # so it is never the open-bound case these markers exist for.
+    t_start = tgt.start if isinstance(tgt, HirSubstringRef) else None
+    t_end = tgt.end if isinstance(tgt, HirSubstringRef) else None
+    if t_start is None:
         # : (all elements) → full range [lb, lb+extent-1] — the raw slice
         # helper offsets by lb.
         lo_s = lbs[0] if lbs else "1"
         if extents:
             hi_s = f"({extents[0]})+({lo_s})-1"
     # a(i, :) — dim-0 scalar, remaining dims full range
-    if len(extents) >= 2 and tgt.start is not None and tgt.end is None:
+    if len(extents) >= 2 and t_start is not None and t_end is None:
         los = [lo_s] + ["1"] * (len(extents) - 1)
         his = [lo_s] + extents[1:]
     else:
         # 1-D section over the flat storage; ':' runs to the array's extent
-        if tgt.end is None and extents:
+        if t_end is None and extents:
             hi_s = extents[0]
         los, his = [lo_s], [hi_s]
+    # A non-unity stride selects the step-taking overload (same argument
+    # order, with a ``{step}`` initializer_list before the source) — the
+    # 5-argument form hard-codes a stride of 1 and would walk the whole span.
+    _hdr = [base,
+            CppLiteral(value="{" + ", ".join(extents) + "}"),
+            CppLiteral(value="{" + ", ".join(lbs) + "}"),
+            CppLiteral(value="{" + ", ".join(los) + "}"),
+            CppLiteral(value="{" + ", ".join(his) + "}")]
+    if step_s is not None:
+        _hdr.append(CppLiteral(value="{" + step_s + "}"))
     return [CppExprStmt(expr_obj=CppFunctionCall(
         name=_rn("raw_array_slice_write"),
-        args=[base,
-              CppLiteral(value="{" + ", ".join(extents) + "}"),
-              CppLiteral(value="{" + ", ".join(lbs) + "}"),
-              CppLiteral(value="{" + ", ".join(los) + "}"),
-              CppLiteral(value="{" + ", ".join(his) + "}"),
-              val]))]
+        args=_hdr + [val]))]
 
 
 
-def _make_cross_dim_replacer(covered_dims, lv):
-    def _replace(expr):
+def _make_cross_dim_replacer(covered_dims: Any, lv: Optional[str]
+                             ) -> Callable[[Optional[HirExpr]], Optional[HirExpr]]:
+    def _replace(expr: Optional[HirExpr]) -> Optional[HirExpr]:
         from src.hir.nodes import HirArrayRef
         if isinstance(expr, HirArrayRef):
             new_indices = []
@@ -878,7 +1183,7 @@ def _make_cross_dim_replacer(covered_dims, lv):
             if len(ranged) == 1 and ranged[0][0] not in covered_dims:
                 for j, idx in enumerate(expr.indices):
                     if j == ranged[0][0]:
-                        new_indices.append(HirVariable(name=lv))
+                        new_indices.append(HirVariable(name=lv or ""))
                     else:
                         new_indices.append(idx)
                 return HirArrayRef(name=expr.name, indices=new_indices)
@@ -891,10 +1196,13 @@ def _make_cross_dim_replacer(covered_dims, lv):
     return _replace
 
 
-def _make_range_replacer(dim_pos: int, lv: str) -> Any:
-    def _replace_ranges(expr) -> Optional[HirExpr]:
+def _make_range_replacer(dim_pos: int, lv: str
+                         ) -> Callable[[Optional[HirExpr]], Optional[HirExpr]]:
+    def _replace_ranges(expr: Optional[HirExpr]) -> Optional[HirExpr]:
         if isinstance(expr, HirArrayRef):
-            new_indices = []
+            # ``indices`` is a heterogeneous list by design (a range subscript
+            # is a [lo, hi] pair, not a HirExpr) — see HirArrayRef's docstring.
+            new_indices: List[Any] = []
             for j, idx in enumerate(expr.indices):
                 if isinstance(idx, (list, tuple)) and j == dim_pos:
                     new_indices.append(HirVariable(name=lv))
@@ -923,7 +1231,8 @@ def _make_range_replacer(dim_pos: int, lv: str) -> Any:
             # the range rewrite — dropping them would re-classify a
             # CHARACTER actual to the default "scalar" ABI when the callee is
             # external (audit 10.5-6).
-            new_args = []
+            # ``args`` is heterogeneous (HirCallArg wrappers and bare exprs).
+            new_args: List[Any] = []
             for a in expr.args:
                 if isinstance(a, HirCallArg):
                     new_expr = _replace_ranges(a.expr)
@@ -938,26 +1247,63 @@ def _make_range_replacer(dim_pos: int, lv: str) -> Any:
     return _replace_ranges
 
 
-def _nest_slice_loops(loop_vars, inner_body) -> List[CppStatement]:
-    """Nest CppFor loops from innermost to outermost for slice assignment."""
-    result_loop = None
+def _hir_is_literal_one(expr: Optional[HirExpr]) -> bool:
+    """True when a HIR step expression is structurally the integer 1.
+
+    Structural predicate for the slice/loop default-stride test (铁律 6): a
+    bare integer ``1`` step (parser keeps it as an ``int`` or a
+    ``HirLiteral``) is the default, never compared via rendered text.
+    """
+    if isinstance(expr, HirLiteral):
+        try:
+            return int(expr.value) == 1
+        except (TypeError, ValueError):
+            return False
+    return isinstance(expr, int) and expr == 1
+
+
+def _nest_slice_loops(loop_vars: List[tuple], inner_body: List[CppStatement], int_width: int) -> List[CppStatement]:
+    """Nest CppFor loops from innermost to outermost for slice assignment.
+
+    Returns a non-empty list — a slice loop nest always has at least one
+    iteration variable, so the empty case is a caller-side invariant (and the
+    callers use the result as a statement list, never as a None sentinel).
+    """
+    result_loop: List[CppStatement] = []
+    # The body of the NEXT loop out.  Starts as the caller's statement list,
+    # because the FIRST iteration (the innermost loop) must contain it.
+    # This replaced a ``result_loop is None`` sentinel test: an earlier
+    # type-driven edit initialized ``result_loop`` to ``[]`` instead of
+    # ``None``, so the sentinel was never true again and the innermost loop
+    # got an EMPTY body — silently dropping the assignment for every
+    # multi-range section write (slice_whole_array_rhs: ``X(1:5,1:5) = A``
+    # emitted an empty loop nest, leaving X unassigned).
+    body: List[CppStatement] = inner_body
     for loop_var, lo_s, hi_s, step_s, _ in reversed(loop_vars):
-        incr = f"{loop_var} += {step_s}" if step_s != "1" else f"++{loop_var}"
+        # step_s is None for the default stride 1 (set structurally at the
+        # append site) — emit ++; otherwise += step.  The loop CONDITION must
+        # follow the stride's direction: a negative step (descending section
+        # B(9:1:-2) = v) walks DOWN from lo to hi, so the guard is >=, not <=
+        # — an ascending-only <= with a negative step never ran (audit round
+        # 13 R13-D1: silent no-op, all zeros).  Each dim's condition is built
+        # structurally from its own step (_section_step_cond / root cause #2
+        # Change 3): a RUNTIME step (B(9:1:K)) gets a runtime direction
+        # condition — str(step).startswith("-") misread the rendered "k" as
+        # ascending and emitted a no-op <= loop for a negative runtime step.
+        incr = f"++{loop_var}" if step_s is None else f"{loop_var} += {step_s}"
         loop = CppFor(
-            init=f"{F2C_INTEGER_CTOR} {loop_var} = {lo_s}",
-            cond_obj=CppBinaryOp(
-                left=CppVariableRef(name=loop_var),
-                op=" <= ",
-                right=CppLiteral(value=hi_s)),
+            init=f"{default_int_type_name(int_width)} {loop_var} = {lo_s}",
+            cond_obj=_section_step_cond(loop_var, hi_s, step_s),
             incr=incr,
-            body=inner_body if result_loop is None else result_loop)
+            body=body)
         result_loop = [loop]
-        inner_body = result_loop
+        body = result_loop
     return result_loop
 
 
 def _lower_descriptor_array_slice_assign(
-        tgt, stmt, ctx: LowerContext, ext_info) -> Optional[List[CppStatement]]:
+        tgt: HirArrayRef, stmt: HirAssignment, ctx: LowerContext,
+        ext_info: ExternalModuleVarInfo) -> Optional[List[CppStatement]]:
     """Lower a section write on a USE-imported ALLOCATABLE/POINTER module array.
 
     The symbol is a native-Fortran descriptor (``f2c::fortran_array``) whose
@@ -966,7 +1312,7 @@ def _lower_descriptor_array_slice_assign(
     same-named COMMON member of another unit (gap_common_var_pollutes_module_
     array).  A full-range section (``me(:,:) = v``) is exactly Fortran's
     whole-array assignment → the descriptor's own contiguous ``.fill(v)``
-    (mirror of ``_lower_external_array_whole_assign``); any other section
+    (mirror of ``_lower_module_array_whole_assign``); any other section
     → ``.slice({l, h}, ...) = v`` with 0-bound markers (0 → runtime
     lbound/ubound), the exact mirror of the read path ``_lower_array_slice``
     and the substring path ``_lower_external_array_slice_assign``.
@@ -980,7 +1326,9 @@ def _lower_descriptor_array_slice_assign(
     all_full = True
     for idx in tgt.indices:
         if isinstance(idx, (list, tuple)):
-            lo_s, hi_s, step_s = "0", "0", "1"
+            lo_s, hi_s = "0", "0"
+            step_is_unity = True
+            st_expr = None
             if idx and idx[0] is not None:
                 lo = lower_expr(idx[0], ctx)
                 lo_s = lo.render() if lo else "0"
@@ -990,13 +1338,19 @@ def _lower_descriptor_array_slice_assign(
                 hi_s = hi.render() if hi else "0"
                 all_full = False
             if len(idx) > 2 and idx[2] is not None:
-                st = lower_expr(idx[2], ctx)
-                step_s = st.render() if st else "1"
-                if step_s != "1":
+                st_expr = lower_expr(idx[2], ctx)
+                # Decide step unity structurally (铁律 6): only a literal 1
+                # stride is the default; any other expression carries an
+                # explicit step.
+                if st_expr is not None and not is_one_literal(st_expr):
+                    step_is_unity = False
                     all_full = False
-            slice_args.append(
-                CppSliceRange(lo=lo_s, hi=hi_s) if step_s == "1"
-                else CppSliceRange(lo=lo_s, hi=hi_s, step=step_s))
+            if step_is_unity:
+                slice_args.append(CppSliceRange(lo=lo_s, hi=hi_s))
+            else:
+                slice_args.append(CppSliceRange(
+                    lo=lo_s, hi=hi_s,
+                    step=st_expr.render() if st_expr else "1"))
         else:
             # Scalar dimension (``a(i, :)``) — fixed at its own value.
             # Emitted as a bare index (``a.slice(i, {0, 0})``), the same
@@ -1007,15 +1361,151 @@ def _lower_descriptor_array_slice_assign(
             slice_args.append(CppSliceRange(kind="index", lo=ss))
             all_full = False
     if all_full:
-        target = CppVariableRef(name=name, module_name=module)
-        call = CppMethodCall(target=target, method="fill", args=[val])
+        fill_target = CppVariableRef(name=name, module_name=module)
+        call = CppMethodCall(target=fill_target, method="fill", args=[val])
         return [CppExprStmt(expr_obj=call)]
-    target = CppSliceRef(name=name, module_name=module, slices=slice_args)
+    desc_target = CppSliceRef(name=name, module_name=module,
+                              slices=slice_args)
     return [CppExprStmt(expr_obj=CppBinaryOp(
-        left=target, op=" = ", right=val))]
+        left=desc_target, op=" = ", right=val))]
 
 
-def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+def _lower_single_range_ctor_raw_write(
+        tgt: HirArrayRef, tgt_name: str, range_indices: List[Any], stmt: HirAssignment, ctx: LowerContext, is_bare: bool, ext_info: Any,
+        ext_cat: Any) -> Optional[List[CppStatement]]:
+    """Lower a single-ranged-dim section with array-constructor RHS to
+    ``raw_array_slice_write`` (audit round 9 F1).
+
+    The section selects a strided line on a rank>=2 target: one ranged dim
+    plus scalar dims fixed at their values (``c(1, 1:5, 2) = (/1,2,3,4,5/)``
+    on a 3-D array).  The runtime column-major section walk writes one
+    constructor element per selected position — the only correct distribution
+    for a strided line.  Returns None when the extents are not statically
+    known (the caller falls through to the generic loop / descriptor path).
+    """
+    from src.cpp_ir.cpp_types import CppArrayType as _CAT
+    # Extents + lower bounds: bare external → ext_cat; local owning f2c::arr
+    # → the symbol's resolved CppArrayType.  A deferred/assumed-size dim
+    # (runtime-only extent) has no static extent → bail to the loop path.
+    sym = ctx.global_symbols.get(tgt_name)
+    # A COMMON-member / EQUIVALENCE view target aliases shared storage — the
+    # loop's _use_flat_lhs guard already excludes those from the flat path;
+    # the raw writer over data() is equally unsafe (the view's data() is not
+    # the whole block).  Fall through to the generic loop.
+    if sym is not None and (sym.is_common or sym.is_equivalence):
+        return None
+    if is_bare:
+        extents = list(ext_cat.extents or [])
+        lbs = list(ext_cat.lower_bounds or (["1"] * len(extents)))
+        extern_base: CppExpression = CppVariableRef(
+            name=ext_info["name"], module_name=ext_info["module"])
+        base = extern_base
+    else:
+        _ct = getattr(sym, 'cpp_type', None) if sym is not None else None
+        if not isinstance(_ct, _CAT) or not _ct.extents:
+            return None
+        # A deferred-shape local (ALLOCATABLE/POINTER) resizes at runtime, so
+        # the declared placeholder extents are 0 — resolve real extents/lower
+        # bounds from the arr view's own runtime members (.extent(i)/
+        # .lbound(i)), the same authority the scalar loop's operator() uses.
+        _deferred = bool(sym is not None
+                         and (sym.is_allocatable or sym.is_f90_pointer
+                              or sym.is_dummy))
+        # Non-deferred local (a const or automatic array — C(10,10,10),
+        # C(0:9,0:9,0:9), C(0:2*4+1,...), C(0:NP1+1,...), C(0:N,...)): every
+        # extent in ``_ct.extents`` is a concrete C++ expression the runtime
+        # walker evaluates as ``initializer_list<int>`` AT RUNTIME — so any
+        # non-empty lowerable extent is correct, whatever form the declared
+        # bound took (audit round 11 C-1: the old gate judged the bound's
+        # parser representation — ``upper_expr`` vs literal/name — and wrongly
+        # rejected expression-form constants and runtime automatics, falling
+        # to the whole-ctor-per-element loop).  No form gate here; a
+        # non-deferred local always has usable extents.  Deferred/dummy dims
+        # were branched above to the runtime .extent()/.lbound() view.
+        extents = list(_ct.extents)
+        lbs = list(_ct.lower_bounds or (["1"] * len(extents)))
+        if _deferred:
+            _dimn = len(extents)
+            extents = [f"{tgt_name}.extent({d + 1})" for d in range(_dimn)]
+            lbs = [f"{tgt_name}.lbound({d + 1})" for d in range(_dimn)]
+        data_base: CppExpression = CppMethodCall(
+            target=CppVariableRef(name=tgt_name), method="data")
+        base = data_base
+    if not extents:
+        return None
+
+    # The ranged-dim index is [lo, hi] or [lo, hi, step] (a stepped section).
+    (ri, _ridx) = range_indices[0]
+    lo_expr = _ridx[0] if _ridx else None
+    hi_expr = _ridx[1] if len(_ridx) > 1 else None
+    step_expr = _ridx[2] if len(_ridx) > 2 else None
+    los: List[str] = []
+    his: List[str] = []
+    steps: List[str] = []
+    for d, idx in enumerate(tgt.indices):
+        if d == ri:
+            lo_s = "1"
+            if lo_expr is not None:
+                le = lower_expr(lo_expr, ctx)
+                lo_s = le.render() if le else "1"
+            elif d < len(lbs):
+                lo_s = lbs[d]
+            hi_s = lo_s
+            if hi_expr is not None:
+                he = lower_expr(hi_expr, ctx)
+                hi_s = he.render() if he else "1"
+            elif d < len(extents) and str(extents[d]):
+                hi_s = f"({extents[d]})+({lo_s})-1"
+            los.append(lo_s)
+            his.append(hi_s)
+            st_s = "1"
+            if step_expr is not None:
+                se = lower_expr(step_expr, ctx)
+                if se is not None and not is_one_literal(se):
+                    st_s = se.render() if hasattr(se, 'render') else str(se)
+            steps.append(st_s)
+        else:
+            # Scalar dimension fixed at its own value: lo == hi == the index.
+            ie = lower_expr(idx, ctx)
+            ss = ie.render() if ie else "1"
+            los.append(ss)
+            his.append(ss)
+            steps.append("1")
+    # Constructor element list → C++ initializer list (the runtime overload
+    # materializes a positional 1-D arr from it).
+    from src.hir.nodes import HirArrayConstructor, HirImpliedDo
+    assert isinstance(stmt.value, HirArrayConstructor)  # caller routes ctor RHS
+    elems = stmt.value.elements
+    if len(elems) == 1 and isinstance(elems[0], HirImpliedDo):
+        # implied-DO constructor: lower to f2c::ido and let the src overload
+        # take the arr value (raw writer needs an arr src) — but no ido
+        # overload exists here; the generic loop already handles implied-DO
+        # via .slice() for contiguous and would mis-handle strided.  Bail to
+        # the loop path (same as pre-fix) for implied-DO inside a constructor.
+        return None
+    val_strs = []
+    for el in elems:
+        le = lower_expr(el, ctx)
+        if le is None:
+            return None
+        val_strs.append(le.render() if hasattr(le, 'render') else str(le))
+    # A stepped section (any step != 1 on the ranged dim) needs the step list
+    # threaded (the runtime's 7-arg overload); a unit-step section omits it.
+    _stepped = any(s != "1" for s in steps)
+    call_args = [base,
+                 CppLiteral(value="{" + ", ".join(extents) + "}"),
+                 CppLiteral(value="{" + ", ".join(lbs) + "}"),
+                 CppLiteral(value="{" + ", ".join(los) + "}"),
+                 CppLiteral(value="{" + ", ".join(his) + "}")]
+    if _stepped:
+        call_args.append(CppLiteral(
+            value="{" + ", ".join(steps) + "}"))
+    call_args.append(CppLiteral(value="{" + ", ".join(val_strs) + "}"))
+    return [CppExprStmt(expr_obj=CppFunctionCall(
+        name=_rn("raw_array_slice_write"), args=call_args))]
+
+
+def _lower_array_slice_loops(tgt: HirArrayRef, range_indices: List[Any], stmt: HirAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
     # A USE-imported external-module EXPLICIT-shape array is a bare C array
     # (flat column-major storage): its section-write loop must subscript the
     # mangled F2C_ABI_MODULE symbol with a flattened 0-based index, and ':'
@@ -1035,9 +1525,39 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
         # dims is impossible (and those dims may be polluted by a same-named
         # COMMON member of another unit, gap_common_var_pollutes_module_
         # array).  Delegate to the descriptor's own runtime section write.
+        assert ext_info is not None     # is_descriptor_view(ext_cat) implies it
         return _lower_descriptor_array_slice_assign(tgt, stmt, ctx, ext_info)
-    extents = ext_cat.extents if is_bare else []
-    lbs = (ext_cat.lower_bounds if is_bare and ext_cat.lower_bounds else [])
+
+    # ── Array-constructor RHS over a SINGLE ranged dim (strided line) ──
+    # ``c(1, 1:5, 2) = (/1,2,3,4,5/)`` on a rank>=3 target is a strided line
+    # (the ranged dim's flat stride is the product of the preceding extents).
+    # The generic per-element loop below would assign the WHOLE constructor
+    # list to each element (audit round 9 F1: E030 crash pre-fix from an
+    # undefined `tgt`, then whole-list-per-element after the crash was fixed).
+    # Emit the runtime positional writer ``raw_array_slice_write(data(),
+    # {extents}, {lbs}, {los}, {his}, {ctor elements})`` — one section walk,
+    # distributing one constructor element per section position, correct for
+    # every owning representation (const/allocatable local f2c::arr via
+    # ``.data()``) and for a bare external-module array (mangled symbol
+    # base).  Multi-range sections (the constructor fills a 2-D+ block) and
+    # non-constructor RHS keep the generic loop below.
+    from src.hir.nodes import HirArrayConstructor
+    if len(range_indices) == 1 \
+            and isinstance(stmt.value, HirArrayConstructor):
+        _raw = _lower_single_range_ctor_raw_write(
+            tgt, tgt_name, range_indices, stmt, ctx, is_bare, ext_info,
+            ext_cat)
+        if _raw is not None:
+            return _raw
+
+    # ``TypeGuard`` does not survive the intervening statements, so the
+    # bare-array branch is re-established here: the value is unchanged, and
+    # the extents/bounds below are only valid for that branch.
+    extents: List[str] = []
+    lbs: List[str] = []
+    if is_bare and isinstance(ext_cat, CppArrayType):
+        extents = list(ext_cat.extents or [])
+        lbs = list(ext_cat.lower_bounds or [])
 
     loop_vars = []
     sym = ctx.global_symbols.get(tgt_name)
@@ -1085,13 +1605,71 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
                         else d.dim_expr)
 
         replacer = _make_range_replacer(ri, loop_var)
-        step_s = expr_to_str(step_expr, ctx) if step_expr else "1"
+        # The default stride is 1.  Detect it structurally on the HIR step
+        # (铁律 6): store None for the default so the loop emitter never
+        # compares a rendered step string against "1".
+        if step_expr is None or _hir_is_literal_one(step_expr):
+            step_s = None
+        else:
+            step_s = expr_to_str(step_expr, ctx)
         loop_vars.append((loop_var, lo_s, hi_s, step_s, replacer))
 
     # Build the innermost body first
-    # Apply all replacers in order to build the final inner expression
-    inner_tgt = tgt
-    inner_val = stmt.value
+    # Apply all replacers in order to build the final inner expression.
+    # Both sides are rewritten through the same ``Optional[HirExpr] ->
+    # Optional[HirExpr]`` replacers, so they widen to that type here rather
+    # than keep the narrower HIR node classes they started as.
+    inner_tgt: Optional[HirExpr] = tgt
+    inner_val: Optional[HirExpr] = stmt.value
+    # ── Whole-array RHS under a multi-range LHS section (audit round 12 F6) ──
+    # ``X(1:5,1:5) = A`` — the RHS ``A`` is a bare HirVariable naming an
+    # array; the range replacers pass it through unchanged, so the inner body
+    # would emit ``x[flat] = a`` (whole arr to one element, CPP_BUILD_FAIL).
+    # Rewrite it into a HirArrayRef subscripted by the SAME range indices as
+    # the LHS section, so the replacers substitute the per-dim loop vars and
+    # each element gets ``a(_lv0, _lv1)`` — a section-to-section element copy.
+    from src.hir.nodes import HirVariable, HirArrayRef
+    _rhs_offsets: Dict[int, tuple] = {}   # {dim_pos: (lhs_lo, rhs_lb)}
+    if isinstance(inner_val, HirVariable) \
+            and not isinstance(stmt.value, HirArrayConstructor):
+        _rhs_sym = ctx.global_symbols.get(inner_val.name.lower()) \
+            if inner_val.name else None
+        if _rhs_sym is not None and getattr(_rhs_sym, 'is_array', False) \
+                and range_indices:
+            # Build the RHS array ref with the LHS section's range indices in
+            # the SAME positions (X(1:5,1:5) = A → A(1:5, 1:5)).  Each ranged
+            # dim carries the range list [lo,hi,step] so the per-dim replacer
+            # (which matches ``isinstance(idx,(list,tuple)) and j==dim_pos``)
+            # substitutes the loop var; a dim the section does not range (a
+            # fixed scalar on the LHS, e.g. X(:, k)) keeps the scalar value.
+            # A whole-array RHS is indexed RELATIVE to the section: the loop
+            # var runs over the LHS range [lhs_lo, lhs_hi], and the RHS (lb
+            # rhs_lb) element at that step is rhs_lb + (lv - lhs_lo) — the
+            # post-replacer pass below subtracts (lhs_lo - rhs_lb).  (round-12
+            # F6 was symptom-narrow: X(1:5,1:5)=A with both lo==1 hid the
+            # offset; X(2:4,2:4)=A mis-indexed — audit round 13 R13-D3.)
+            _rhs_indices: List[Any] = []
+            _rhs_dims = getattr(_rhs_sym, 'dimensions', None) or []
+            for _ri2, _idx in enumerate(tgt.indices):
+                if isinstance(_idx, (list, tuple)):
+                    _rhs_indices.append(_idx)
+                    # LHS range lo (the loop var start) and RHS declared lb.
+                    _lhs_lo = (_idx[0].value if len(_idx) and _idx[0]
+                               is not None and hasattr(_idx[0], 'value')
+                               else None)
+                    _rhs_lb = 1
+                    if _ri2 < len(_rhs_dims) \
+                            and getattr(_rhs_dims[_ri2], 'lower', None) \
+                            is not None:
+                        _rhs_lb = _rhs_dims[_ri2].lower
+                    if _lhs_lo is not None:
+                        _rhs_offsets[_ri2] = (_lhs_lo, _rhs_lb)
+                else:
+                    _rhs_indices.append(_idx)
+            if len(_rhs_indices) == len(tgt.indices):
+                # ``inner_val`` is the HirVariable this branch matched on.
+                inner_val = HirArrayRef(name=inner_val.name,
+                                        indices=_rhs_indices)
     for loop_var, lo_s, hi_s, _, replacer in loop_vars:
         inner_tgt = replacer(inner_tgt)
         inner_val = replacer(inner_val)
@@ -1099,6 +1677,45 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
         cross = _make_cross_dim_replacer(
             set(ri for (ri, _) in range_indices), loop_vars[0][0])
         inner_val = cross(inner_val)
+
+    # ── Whole-array RHS section-relative index shift (audit round 13 R13-D3) ──
+    # After the replacers, the RHS is A(_lv0, _lv1) with _lv running the LHS
+    # range.  For X(2:4,2:4)=A on A(3,3), _lv is 2..4 but A must be read at
+    # 1..3: subtract (lhs_lo - rhs_lb) from each ranged index.
+    if _rhs_offsets and isinstance(inner_val, HirArrayRef):
+        # ``_rhs_offsets`` is populated only in the branch that rewrote
+        # ``inner_val`` into a HirArrayRef, so the guard is the same condition
+        # restated for the type checker (and the comparison below reads the
+        # rewritten base name).
+        _rhs_base_name = inner_val.name   # narrowed above, for the closure
+        def _shift_rhs(e: Optional[HirExpr]) -> Optional[HirExpr]:
+            if isinstance(e, HirArrayRef) and e.name == _rhs_base_name \
+                    and not isinstance(e, HirSubstringRef):
+                ni: List[Any] = []
+                for _dj, _ix in enumerate(e.indices):
+                    if _dj in _rhs_offsets:
+                        _lhs_lo, _rhs_lb = _rhs_offsets[_dj]
+                        _off = _lhs_lo - _rhs_lb
+                        if _off != 0:
+                            from src.hir.nodes import HirLiteral
+                            ni.append(HirBinaryOp(
+                                op="-", left=_ix,
+                                right=HirLiteral(value=_off,
+                                                 lit_type="INTEGER")))
+                        else:
+                            ni.append(_ix)
+                    else:
+                        ni.append(_ix)
+                return HirArrayRef(name=e.name, indices=ni)
+            if isinstance(e, HirBinaryOp):
+                return HirBinaryOp(op=e.op, left=_shift_rhs(e.left),
+                                   right=_shift_rhs(e.right))
+            if isinstance(e, HirUnaryOp):
+                return HirUnaryOp(op=e.op, operand=_shift_rhs(e.operand))
+            return e
+        shifted = _shift_rhs(inner_val)
+        assert shifted is not None     # inner_val is non-None here
+        inner_val = shifted
 
     # ── Loop-invariant scalar hoist (fused single-range slice) ──
     # A scalar arr read that does not reference the inner loop var (e.g.
@@ -1115,7 +1732,7 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
         _accs = _hir_scalar_arr_accesses(inner_val, [_lv])
         if _accs:
             _idx = 0
-            def _replace_invariants(e):
+            def _replace_invariants(e: Optional[HirExpr]) -> Optional[HirExpr]:
                 nonlocal _idx
                 if e is None:
                     return e
@@ -1139,6 +1756,10 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
 
     # Build refs for each loop variable
     refs = [CppVariableRef(name=lv) for lv, _, _, _, _ in loop_vars]
+    # The LHS reference shape differs per branch below (flat C-array
+    # subscript / the arr operator() form / the flat [] deref), so it is
+    # declared as the common expression type up front.
+    tgt_ref: CppExpression
     if is_bare:
         # Bare C array: mangled flat column-major subscript over the raw
         # storage (1-based loop vars → 0-based flat index), mirroring the
@@ -1146,6 +1767,9 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
         # sections (``a(i, 1:2)``) fix the scalar dims at their constant
         # values and loop only the ranged dims — every dim must appear in
         # the flat index or the write lands in the wrong column.
+        # ``is_bare`` was established with the same predicate, so the CppArrayType
+        # shape holds here.
+        assert isinstance(ext_cat, CppArrayType)
         lbs = ext_cat.lower_bounds or (["1"] * len(extents))
         adj_by_dim: List[Optional[CppExpression]] = [None] * len(extents)
         for (ri, _), lv in zip(range_indices, refs):
@@ -1161,9 +1785,11 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
                 value=f"({ie.render() if ie else '1'} - "
                       f"{lbs[d] if d < len(lbs) else '1'})")
         adj = [a for a in adj_by_dim if a is not None]
-        tgt_ref = CppArrayRef(
+        assert ext_info is not None     # the is_bare branch implies a record
+        flat_ext: CppExpression = CppArrayRef(
             name=ext_info["name"], module_name=ext_info["module"],
             indices=_flatten_adj(adj, extents))
+        tgt_ref = flat_ext
     else:
         # Non-bare (f2c::arr) target: build the full index list — ranged
         # dims use their loop variables, scalar (non-range) dims keep their
@@ -1198,14 +1824,14 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
         _t_sym = ctx.global_symbols.get(tgt_name)
         _t_cat = getattr(_t_sym, 'cpp_type', None) if _t_sym is not None else None
         _use_flat_lhs = (
-            _t_sym is not None and _t_cat is not None
+            _t_sym is not None
             and not (_t_sym.is_dummy or _t_sym.is_allocatable
                      or _t_sym.is_f90_pointer or _t_sym.is_common
                      or _t_sym.is_equivalence or _t_sym.is_parameter)
             and isinstance(_t_cat, _CAT2)
             and _arr_extents_constant_nonzero(_t_cat)
             and _elem_is_numeric(_t_cat))
-        if _use_flat_lhs:
+        if _use_flat_lhs and isinstance(_t_cat, CppArrayType):
             # Flat column-major index: every dim (ranged → loop var, fixed →
             # its constant) adjusted by lb, then column-major flattened.
             _flat_lbs = _t_cat.lower_bounds or (["1"] * len(_t_cat.extents))
@@ -1224,12 +1850,15 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
                     value=f"({ie.render() if ie else '1'} - "
                           f"{_flat_lbs[d] if d < len(_flat_lbs) else '1'})")
             _adj = [a for a in _adj_by_dim if a is not None]
-            tgt_ref = CppArrayRef(
+            flat_tgt: CppExpression = CppArrayRef(
                 name=tgt_name,
                 indices=_flatten_adj(_adj, _t_cat.extents))
+            tgt_ref = flat_tgt
         else:
-            tgt_ref = CppFortranArrayRef(name=tgt_name, indices=full_indices)
-    inner_body = [CppExprStmt(expr_obj=CppBinaryOp(
+            ref_tgt: CppExpression = CppFortranArrayRef(
+                name=tgt_name, indices=full_indices)
+            tgt_ref = ref_tgt
+    inner_body: List[CppStatement] = [CppExprStmt(expr_obj=CppBinaryOp(
         left=tgt_ref, op=" = ", right=inner_val_expr))]
 
     # Hoisted loop-invariant consts: emit BEFORE the (single) inner loop so
@@ -1237,19 +1866,11 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
     if _hoisted_invariants:
         from src.cpp_ir.nodes import CppVarDecl
         from src.cpp_ir.cpp_types import CppFundamentalType
-        pre = []
+        pre: List[CppStatement] = []
         for _name, _aref in _hoisted_invariants:
             _lexpr = lower_expr(_aref, ctx)
             if _lexpr is None:
                 continue
-            # const type must match the array element type (f2c_real for
-            # default REAL in -i4, f2c_r8 in r8 builds) — hardcoding f2c_r8
-            # widened float reads and broke float-typed assignments.
-            # Element type from the HIR array ref's resolved semantic type
-            # (unwrapped from the array type to its element) — lower_expr's
-            # cpp_type on a scalar access is often unset at this point.
-            from src.cpp_ir.cpp_types import CppArrayType
-            _at = getattr(_aref, 'cpp_type', None)
             pre.append(CppVarDecl(
                 name=_name,
                 type=CppFundamentalType("auto", 0),
@@ -1267,12 +1888,12 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
             # block-scope boundary this architecture uses for statement-local
             # synthesized code — the one dedup already resets its seen-set at.
             from src.cpp_ir.nodes import CppCompound
-            nested = _nest_slice_loops(loop_vars, inner_body)
+            nested = _nest_slice_loops(loop_vars, inner_body, ctx.int_width)
             return [CppCompound(stmts=pre + nested)]
-    return _nest_slice_loops(loop_vars, inner_body)
+    return _nest_slice_loops(loop_vars, inner_body, ctx.int_width)
 
 
-def _lower_hir_slice_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+def _lower_hir_slice_assign(stmt: HirAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower array slice assignment to nested CppFor loops.
 
     Handles:
@@ -1285,17 +1906,20 @@ def _lower_hir_slice_assign(stmt, ctx: LowerContext) -> Optional[List[CppStateme
     tgt = stmt.target
 
     # ── Substring target (char or string slice) ──
-    sub_result = _lower_substring_assign(stmt, tgt, ctx)
-    if sub_result is not None:
-        return sub_result
+    if tgt is not None:
+        sub_result = _lower_substring_assign(stmt, tgt, ctx)
+        if sub_result is not None:
+            return sub_result
 
     # ── Array slice target (HirArrayRef with range indices) ──
     # Collect all range indices with their dimension positions
-    range_indices = []
+    range_indices: List[Any] = []
     if isinstance(tgt, HirArrayRef):
         for i, idx in enumerate(tgt.indices):
             if isinstance(idx, (list, tuple)):
                 range_indices.append((i, idx))
+    else:
+        return None     # every branch below needs the HirArrayRef target
 
     if not range_indices:
         return None
@@ -1308,7 +1932,7 @@ def _lower_hir_slice_assign(stmt, ctx: LowerContext) -> Optional[List[CppStateme
         if row_col is not None:
             return row_col
         cons = _lower_1d_slice_constructor(
-            tgt_name, range_indices, stmt, ctx)
+            tgt, tgt_name, range_indices, stmt, ctx)
         if cons is not None:
             return cons
 
@@ -1316,7 +1940,7 @@ def _lower_hir_slice_assign(stmt, ctx: LowerContext) -> Optional[List[CppStateme
     return _lower_array_slice_loops(tgt, range_indices, stmt, ctx)
 
 
-def _hir_bound_same(x, y) -> bool:
+def _hir_bound_same(x: Any, y: Any) -> bool:
     """Compare two range-bound expressions, treating a None (full-range
     ``:`` marker) as compatible with an explicit literal ``1`` (the lower
     bound) or None — the same ``:`` section parse can carry ``[None, None]``
@@ -1331,7 +1955,7 @@ def _hir_bound_same(x, y) -> bool:
     return x == y
 
 
-def _hir_refs_same_ref(a, b) -> bool:
+def _hir_refs_same_ref(a: Any, b: Any) -> bool:
     """True when two HIR refs name the same element/section of the same array."""
     if type(a) is not type(b):
         return False
@@ -1364,7 +1988,7 @@ def _hir_refs_same_ref(a, b) -> bool:
     return False
 
 
-def _hir_refs_name(expr, name) -> bool:
+def _hir_refs_name(expr: Any, name: str) -> bool:
     """True when ``expr``'s subtree references array ``name`` (alias-safety)."""
     name = name.lower()
     if expr is None:
@@ -1394,7 +2018,7 @@ def _hir_refs_name(expr, name) -> bool:
 
 
 
-def _hir_expr_refs_var(expr, varname) -> bool:
+def _hir_expr_refs_var(expr: Any, varname: str) -> bool:
     """True when expr references HIR variable ``varname`` (a loop var)."""
     from src.hir.nodes import HirVariable, HirArrayRef, HirSubstringRef
     if expr is None:
@@ -1415,15 +2039,15 @@ def _hir_expr_refs_var(expr, varname) -> bool:
         return any(_hir_expr_refs_var(i, varname) for i in expr)
     return False
 
-def _hir_scalar_arr_accesses(expr, avoid_vars):
+def _hir_scalar_arr_accesses(expr: Any, avoid_vars: Any) -> List[HirArrayRef]:
     """Collect every SCALAR HirArrayRef (all indices scalar, none referencing
     avoid_vars) in expr — these are loop-invariant scalar array reads (e.g.
     ``dpshg(1, gp)`` in the MITC element loops) that a fused inner loop should
     hoist to a pre-loop const (the arr operator() branch prevents the compiler
     from hoisting them itself).  Returns list of distinct HirArrayRef."""
     from src.hir.nodes import HirArrayRef
-    found = []
-    def walk(e):
+    found: List[HirArrayRef] = []
+    def walk(e: Any) -> None:
         if isinstance(e, HirArrayRef):
             # scalar ref: no ranged index
             has_range = any(isinstance(i, (list, tuple)) for i in e.indices)
@@ -1434,21 +2058,23 @@ def _hir_scalar_arr_accesses(expr, avoid_vars):
             for i in e.indices:
                 walk(i)
         elif isinstance(e, HirBinaryOp):
-            walk(e.left); walk(e.right)
+            walk(e.left)
+            walk(e.right)
         elif isinstance(e, HirUnaryOp):
             walk(e.operand)
         elif isinstance(e, (list, tuple)):
-            for i in e: walk(i)
+            for i in e:
+                walk(i)
     walk(expr)
     # dedupe by structural equality
-    uniq = []
+    uniq: List[HirArrayRef] = []
     for f in found:
         if not any(f == u for u in uniq):
             uniq.append(f)
     return uniq
 
 
-def _hir_has_fullrange_section_read(expr) -> bool:
+def _hir_has_fullrange_section_read(expr: Any) -> bool:
     """True when ``expr`` reads an array FULL-RANGE section — a ranged index
     that is a bare ``:`` with no explicit lo/hi (e.g. ``director(:, gp)`` or
     ``xel(gp, :)``, where the ranged index is ``[None, None]`` / full).
@@ -1473,7 +2099,7 @@ def _hir_has_fullrange_section_read(expr) -> bool:
     bounds correctly."""
     from src.hir.nodes import HirArrayRef
     found = False
-    def walk(e):
+    def walk(e: Any) -> None:
         nonlocal found
         if found or e is None:
             return
@@ -1495,7 +2121,8 @@ def _hir_has_fullrange_section_read(expr) -> bool:
             for i in e.indices:
                 walk(i)
         elif isinstance(e, HirBinaryOp):
-            walk(e.left); walk(e.right)
+            walk(e.left)
+            walk(e.right)
         elif isinstance(e, HirUnaryOp):
             walk(e.operand)
         elif isinstance(e, (list, tuple)):
@@ -1505,7 +2132,7 @@ def _hir_has_fullrange_section_read(expr) -> bool:
     return found
 
 
-def _hir_is_section_ref(expr) -> bool:
+def _hir_is_section_ref(expr: Any) -> bool:
     """True when ``expr`` is an array reference with at least one ranged index.
 
     A ranged index is a list/tuple ``[lo, hi, step]`` — the ``a(1,:)`` /
@@ -1518,7 +2145,7 @@ def _hir_is_section_ref(expr) -> bool:
     return any(isinstance(i, (list, tuple)) for i in expr.indices)
 
 
-def _hir_pure_additive_scalar_section_rhs(expr) -> bool:
+def _hir_pure_additive_scalar_section_rhs(expr: Any) -> bool:
     """True when ``expr`` is an additive (+/-) chain of ``scalar*section`` terms.
 
     Each leaf is an array SECTION (``a(1,:)`` / ``a(:,j)``) optionally scaled
@@ -1552,7 +2179,7 @@ def _hir_pure_additive_scalar_section_rhs(expr) -> bool:
     return _hir_is_section_ref(expr)
 
 
-def _hir_no_section(expr) -> bool:
+def _hir_no_section(expr: Any) -> bool:
     """True when ``expr``'s subtree contains no array SECTION reference.
 
     Scalar element refs (``xel(gp, 1)``) and plain scalars are fine — only
@@ -1588,7 +2215,7 @@ def _hir_no_section(expr) -> bool:
     return True
 
 
-def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[List[CppStatement]]:
+def _lower_row_col_slice(tgt: HirArrayRef, tgt_name: str, range_indices: List[Any], stmt: HirAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower a 2D mixed scalar+range slice via ``.row()``/``.col()``."""
     sym = ctx.global_symbols.get(tgt_name)
     ndims = len(sym.dimensions) \
@@ -1622,6 +2249,7 @@ def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[Li
         from src.hir.nodes import HirArrayConstructor, HirImpliedDo
         if isinstance(stmt.value, (HirArrayConstructor, HirImpliedDo)):
             return None
+        assert ext_info is not None     # is_bare_array_view(ext_cat) implies it
         return _lower_external_row_col_slice(
             tgt, tgt_name, range_indices, stmt, ctx, ext_info, ext_cat)
     if is_descriptor_view(ext_cat):
@@ -1634,6 +2262,7 @@ def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[Li
         # with 0-bound full-range markers, the exact mirror of the read path
         # ``_lower_array_slice``), so the single-range and multi-range
         # sections can never diverge.
+        assert ext_info is not None     # is_descriptor_view(ext_cat) implies it
         return _lower_descriptor_array_slice_assign(tgt, stmt, ctx, ext_info)
     ri = range_indices[0][0]
     # Self-accumulate slice chain whose RHS is NOT the direct ``a(:,j) = a(:,j)
@@ -1648,7 +2277,7 @@ def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[Li
         if _hir_refs_same_ref(stmt.value.left, tgt):
             pass  # direct a+X → let compound branch below handle it
         else:
-            leftmost = stmt.value
+            leftmost: Optional[HirExpr] = stmt.value
             while isinstance(leftmost, HirBinaryOp) and leftmost.op in ("+", "-"):
                 leftmost = leftmost.left
             if isinstance(leftmost, HirArrayRef) and _hir_refs_same_ref(leftmost, tgt):
@@ -1710,14 +2339,15 @@ def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[Li
         scalar_expr = lower_expr(tgt.indices[scalar_dim], ctx)
         rhs = lower_expr(stmt.value.right, ctx)
         if scalar_expr is not None and rhs is not None:
+            sliced: Union[CppRowRef, CppColRef]
             if ri == 0:
-                left = CppColRef(name=tgt_name, col_index=scalar_expr)
+                sliced = CppColRef(name=tgt_name, col_index=scalar_expr)
             else:
-                left = CppRowRef(name=tgt_name, row_index=scalar_expr)
-            left.slice_range = _lower_partial_slice_range(
+                sliced = CppRowRef(name=tgt_name, row_index=scalar_expr)
+            sliced.slice_range = _lower_partial_slice_range(
                 range_indices[0][1], ctx)
             return [CppExprStmt(expr_obj=CppBinaryOp(
-                left=left, op="+=" if stmt.value.op == "+" else "-=",
+                left=sliced, op="+=" if stmt.value.op == "+" else "-=",
                 right=rhs))]
     if ri == 1:
         # Row slice: arr(scalar_row, :) → arr.row(scalar_row); a partial
@@ -1725,25 +2355,27 @@ def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[Li
         # arr.row(scalar_row, {lo, hi[, step]}) (runtime range_proxy).
         scalar_expr = lower_expr(tgt.indices[0], ctx)
         if scalar_expr is not None:
-            left = CppRowRef(name=tgt_name, row_index=scalar_expr)
-            left.slice_range = _lower_partial_slice_range(
+            row_slice: Union[CppRowRef, CppColRef] = CppRowRef(
+                name=tgt_name, row_index=scalar_expr)
+            row_slice.slice_range = _lower_partial_slice_range(
                 range_indices[0][1], ctx)
             return [CppExprStmt(expr_obj=CppBinaryOp(
-                left=left, op=" = ", right=val_expr))]
+                left=row_slice, op=" = ", right=val_expr))]
     elif ri == 0:
         # Col slice: arr(:, scalar_col) → arr.col(scalar_col); a partial
         # col arr(lo:hi, scalar_col) → arr.col(scalar_col, {lo, hi[, step]}).
         scalar_expr = lower_expr(tgt.indices[1], ctx)
         if scalar_expr is not None:
-            left = CppColRef(name=tgt_name, col_index=scalar_expr)
-            left.slice_range = _lower_partial_slice_range(
+            col_slice: Union[CppRowRef, CppColRef] = CppColRef(
+                name=tgt_name, col_index=scalar_expr)
+            col_slice.slice_range = _lower_partial_slice_range(
                 range_indices[0][1], ctx)
             return [CppExprStmt(expr_obj=CppBinaryOp(
-                left=left, op=" = ", right=val_expr))]
+                left=col_slice, op=" = ", right=val_expr))]
     return None
 
 
-def _lower_partial_slice_range(idx, ctx) -> Optional[CppSliceRange]:
+def _lower_partial_slice_range(idx: Any, ctx: LowerContext) -> Optional[CppSliceRange]:
     """Build the CppSliceRange of a section dimension's lo:hi[:step].
 
     Returns None for a full ``:`` section (no explicit lo/hi) — the caller
@@ -1761,12 +2393,18 @@ def _lower_partial_slice_range(idx, ctx) -> Optional[CppSliceRange]:
         return None
     lo_s = expr_to_str(lo_expr, ctx) if lo_expr else "0"
     hi_s = expr_to_str(hi_expr, ctx) if hi_expr else "0"
+    if lo_s is None or hi_s is None:
+        # A bound that cannot be lowered: fail loudly rather than substitute
+        # the runtime full-range marker, which would silently widen the
+        # written section.
+        raise PipelineError(
+            f"cannot lower section bound(s) {lo_expr!r}:{hi_expr!r}")
     step_s = expr_to_str(step_expr, ctx) if step_expr else None
     return CppSliceRange(lo=lo_s, hi=hi_s, step=step_s)
 
 
-def _lower_external_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx,
-                                  ext_info, ext_cat
+def _lower_external_row_col_slice(tgt: HirArrayRef, tgt_name: str, range_indices: List[Any], stmt: HirAssignment, ctx: LowerContext,
+                                  ext_info: ExternalModuleVarInfo, ext_cat: Any
                                   ) -> Optional[List[CppStatement]]:
     """Lower a 2D+ single-range section write on a bare external-module array.
 
@@ -1822,8 +2460,12 @@ def _lower_external_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx,
               val_expr]))]
 
 
-def _lower_1d_slice_constructor(tgt_name, range_indices, stmt, ctx) -> Optional[List[CppStatement]]:
-    """Lower a 1D slice with array-constructor RHS via ``slice()``."""
+def _lower_1d_slice_constructor(tgt: HirArrayRef, tgt_name: str, range_indices: List[Any], stmt: HirAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
+    """Lower a 1D slice with array-constructor RHS via ``slice()``.
+
+    ``tgt`` is the HirArrayRef target (used to count its TOTAL indices); the
+    single ranged dimension to fill is ``range_indices``.
+    """
     from src.hir.nodes import HirArrayConstructor
     if not isinstance(stmt.value, HirArrayConstructor):
         return None
@@ -1838,6 +2480,12 @@ def _lower_1d_slice_constructor(tgt_name, range_indices, stmt, ctx) -> Optional[
     (ri, (lo_expr, hi_expr)) = range_indices[0]
     lo_s = expr_to_str(lo_expr, ctx) if lo_expr else "1"
     hi_s = expr_to_str(hi_expr, ctx) if hi_expr else lo_s
+    if lo_s is None or hi_s is None:
+        # An unlowerable bound must not silently become the default 1, which
+        # would write the wrong section.
+        raise PipelineError(
+            f"cannot lower array-constructor slice bound(s) "
+            f"{lo_expr!r}:{hi_expr!r}")
     val_expr = lower_expr(stmt.value, ctx)
     if val_expr is None:
         return None
@@ -1857,15 +2505,17 @@ def _lower_1d_slice_constructor(tgt_name, range_indices, stmt, ctx) -> Optional[
 # Built-in call lowering (fallback when call_hir.py not available)
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_hir_call_builtin(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+def _lower_hir_call_builtin(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Built-in call lowering — delegates to call_hir."""
     from src.lowering.call_hir import _lower_builtin_runtime
     name = stmt.name.lower()
     return _lower_builtin_runtime(name, stmt, ctx)
 
 
-def _lower_body(body_stmts: list, hu, ctx: LowerContext,
-                declared: dict, call_lowerer=None, flow_info=None
+def _lower_body(body_stmts: List[HirStmt], hu: HirUnit, ctx: LowerContext,
+                declared: Dict[str, Any],
+                call_lowerer: Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]] = None,
+                flow_info: Optional[Dict[Any, Any]] = None
                 ) -> List[CppStatement]:
     """Lower a list of HIR body statements to CppStatement list."""
     result: List[CppStatement] = []
@@ -1895,18 +2545,22 @@ def _lower_body(body_stmts: list, hu, ctx: LowerContext,
 # IF / DO / SELECT CASE
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_hir_if(stmt, hu, ctx: LowerContext, declared: dict,
-                  call_lowerer=None, flow_info=None) -> Optional[List[CppStatement]]:
+def _lower_hir_if(stmt: HirIf, hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],
+                  call_lowerer: Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]] = None,
+                  flow_info: Optional[Dict[Any, Any]] = None) -> Optional[List[CppStatement]]:
     """Lower HirIf to CppIf."""
     cond = lower_expr(stmt.condition, ctx)
     if cond is None:
         return None
 
     then_body = _lower_body(stmt.then_body, hu, ctx, declared, call_lowerer, flow_info)
-    else_body = _lower_body(stmt.else_body, hu, ctx, declared, call_lowerer, flow_info)
+    else_body: List[CppStatement] = _lower_body(
+        stmt.else_body, hu, ctx, declared, call_lowerer, flow_info)
 
     # Build nested else-if chain from all else_if_blocks (processed in reverse
-    # so the first elseif ends up as the outermost wrapper).
+    # so the first elseif ends up as the outermost wrapper).  The chain
+    # re-wraps the accumulated else-body in a new CppIf each time, so the
+    # local stays a statement list (it may also end with the END-IF label).
     for eif in reversed(stmt.else_if_blocks):
         eif_cond = lower_expr(eif.condition, ctx)
         if eif_cond is None:
@@ -1914,6 +2568,7 @@ def _lower_hir_if(stmt, hu, ctx: LowerContext, declared: dict,
         eif_body = _lower_body(eif.body, hu, ctx, declared, call_lowerer, flow_info)
         else_body = [CppIf(cond_obj=eif_cond, then_body=eif_body, else_body=else_body)]
 
+    result: List[CppStatement]
     if else_body:
         result = [CppIf(cond_obj=cond, then_body=then_body, else_body=else_body)]
     else:
@@ -1925,8 +2580,9 @@ def _lower_hir_if(stmt, hu, ctx: LowerContext, declared: dict,
     return result
 
 
-def _lower_hir_do(stmt, hu, ctx: LowerContext, declared: dict,
-                  call_lowerer=None, flow_info=None) -> Optional[List[CppStatement]]:
+def _lower_hir_do(stmt: HirDoLoop, hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],
+                  call_lowerer: Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]] = None,
+                  flow_info: Optional[Dict[Any, Any]] = None) -> Optional[List[CppStatement]]:
     """Lower HirDoLoop to CppFor/CppWhile."""
     body = _lower_body(stmt.body, hu, ctx, declared, call_lowerer, flow_info)
 
@@ -1956,7 +2612,7 @@ def _lower_hir_do(stmt, hu, ctx: LowerContext, declared: dict,
     return _lower_counted_do(stmt, ctx, body)
 
 
-def _lower_counted_do(stmt, ctx, body) -> Optional[List[CppStatement]]:
+def _lower_counted_do(stmt: HirDoLoop, ctx: LowerContext, body: List[CppStatement]) -> Optional[List[CppStatement]]:
     """Lower a counted DO loop (``var = start, end [, step]``) to CppFor."""
     var = stmt.var_name.lower()
     # Use the resolved cpp_name (safe_ident + intrinsic-collision rename) so
@@ -1991,6 +2647,18 @@ def _lower_counted_do(stmt, ctx, body) -> Optional[List[CppStatement]]:
     # conversion write & read the COMMON storage transparently) and skip the
     # local decl — mirroring the Fortran structure 1:1.
     is_common_loop_var = bool(var_sym is not None and var_sym.is_common)
+
+    # Runtime-sign-unknown step (a bare variable, or an expression whose sign
+    # the compiler cannot fix): the comparison/increment CppFor form is
+    # unsound — Fortran fixes the trip count at entry
+    # (``MAX(0, (end-start+step)/step)``, audit round 4 C1).  A negative
+    # runtime step would make ``for (i=1; i<=n; i+=k)`` an infinite loop
+    # where Fortran executes zero trips.  Lower these as a trip-count loop.
+    if _do_step_is_runtime(step_s):
+        return _lower_counted_do_tripcount(
+            stmt, ctx, body, var, start_s, end_s, step_s,
+            is_common_loop_var)
+
     loop_cond = CppBinaryOp(
         left=CppVariableRef(name=var), op=comp_op,
         right=end_expr if end_expr is not None else CppLiteral(value="1"))
@@ -2002,7 +2670,7 @@ def _lower_counted_do(stmt, ctx, body) -> Optional[List[CppStatement]]:
     return _wrap_construct_name_for([decl, loop], stmt.construct_name)
 
 
-def _wrap_construct_name_for(stmts, cname) -> list:
+def _wrap_construct_name_for(stmts: List[CppStatement], cname: str) -> List[CppStatement]:
     """Wrap a counted-DO for-loop in construct-name labels (CYCLE/EXIT).
 
     For counted DO (for-loop): ``{ loop; f2c_continue_{name}: ; } f2c_exit_{name}: ;``
@@ -2019,7 +2687,7 @@ def _wrap_construct_name_for(stmts, cname) -> list:
     return [CppCompound(stmts=scope_body)]
 
 
-def _wrap_construct_name_while(stmts, cname) -> list:
+def _wrap_construct_name_while(stmts: List[CppStatement], cname: str) -> List[CppStatement]:
     """Wrap a while-loop in construct-name labels (CYCLE/EXIT).
 
     For while loops: ``f2c_continue_{name}: ; while(...){ } f2c_exit_{name}: ;``
@@ -2034,22 +2702,109 @@ def _wrap_construct_name_while(stmts, cname) -> list:
                CppExprStmt(expr_obj=CppLiteral(value=""))])
 
 
-def _do_loop_compare(var, step_s) -> tuple:
+def _do_loop_compare(var: str, step_s: Optional[str]) -> tuple:
     """Comparison op and increment for a DO loop step (negative → ``>=``)."""
-    is_neg_step = False
-    if step_s is not None:
-        step_val = _try_int(step_s.strip().lstrip("+"))
-        if step_val is not None:
-            is_neg_step = step_val < 0
-        else:
-            # Symbolic step: negative only for a unary-minus expression.
-            is_neg_step = step_s.strip().startswith("-")
-    comp_op = " >= " if is_neg_step else " <= "
+    # Only a statically-negative literal gets the descending ``>=`` guard.
+    # A runtime-sign step's ``comp_op`` is never emitted by the caller
+    # (_do_step_is_runtime routes those to the trip-count loop below); the
+    # ``<=`` here is just the fallback so the tuple is always well-formed.
+    comp_op = " >= " if _step_sign_class(step_s) == "neg" else " <= "
     incr = f"{var} += {step_s}" if step_s else f"++{var}"
     return comp_op, incr
 
 
-def _has_open_range_selector(stmt) -> bool:
+def _do_step_is_runtime(step_s: Optional[str]) -> bool:
+    """True when a DO-loop step's sign is not statically knowable.
+
+    Only a pure numeric literal (``_step_sign_class`` returns "neg"/"pos")
+    has a known sign.  A bare variable or arbitrary expression (``k``,
+    ``-k``, ``n/2``, ``2*k-1``) has a runtime sign — the CppFor
+    ``<=``/``+=`` form is then unsound (audit round 4 C1).  A negated
+    variable ``-k`` is runtime too: its sign is the negation of ``k``'s
+    runtime value, so it goes to the trip-count loop exactly like ``k``
+    (root cause #2 Change 3 — the old rendered-text ``startswith("-")``
+    special-cased ``-k`` as statically negative).
+    """
+    return _step_sign_class(step_s) == "runtime"
+
+
+def _lower_counted_do_tripcount(stmt: HirDoLoop, ctx: LowerContext, body: List[CppStatement], var: str, start_s: str, end_s: str, step_s: Optional[str],
+                                is_common_loop_var: bool) -> Optional[List[CppStatement]]:
+    """Lower a counted DO with a runtime-sign-unknown step to a trip-count loop.
+
+    Fortran (F2018 11.1.7.4) fixes the trip count ONCE at entry:
+    ``MAX(0, (end - start + step) / step)`` (integer division, truncating
+    toward zero).  A comparison-driven ``for (var=start; var<=end;
+    var+=step)`` is only sound when step's sign is compile-time known — for a
+    runtime step, a negative value must yield ZERO trips, not an infinite
+    descending loop (audit round 4 C1, regression dostep_var_negative.f).
+
+    Lowered shape (keeps CYCLE/EXIT sound: ``var`` advances in the for-incr,
+    which runs after a CYCLE goto to the body-end label):
+
+        f2c_integer _do_step_<n> = <step>;
+        f2c_integer _do_trip_<n> = (<end> - <start> + _do_step_<n>) / _do_step_<n>;
+        if (_do_trip_<n> < 0) _do_trip_<n> = 0;
+        for (var = <start>, _do_it_<n> = 0;
+             _do_it_<n> < _do_trip_<n>; ++_do_it_<n>, var += _do_step_<n>) {
+            BODY
+        }
+
+    ``var`` is declared outside (or is a COMMON member) as in the fast path;
+    after a normal exit it holds ``start + trip*step``, matching gfortran's
+    post-loop value for the fixed-at-entry trip count.
+    """
+    # Per-DO-statement unique suffix (per-unit monotonic counter, NOT a hash
+    # of the control content — two distinct DOs with identical control must
+    # not share one temp namespace; see dostep_samecontent_siblings.f).
+    ctx.do_trip_counter += 1
+    uniq = ctx.do_trip_counter
+    step_n = f"_do_step_{uniq}"
+    trip_n = f"_do_trip_{uniq}"
+    it_n = f"_do_it_{uniq}"
+    int_t = default_int_type_name(ctx.int_width)
+    int_w = ctx.int_width
+
+    def _vdecl(nm: str) -> CppVarDecl:
+        return CppVarDecl(name=nm, type=CppFundamentalType(int_t, int_w))
+
+    pre = [
+        _vdecl(step_n),
+        CppExprStmt(expr_obj=CppBinaryOp(
+            left=CppVariableRef(name=step_n), op=" = ",
+            right=CppLiteral(value=f"({step_s})"))),
+        _vdecl(trip_n),
+        CppExprStmt(expr_obj=CppBinaryOp(
+            left=CppVariableRef(name=trip_n), op=" = ",
+            right=CppLiteral(
+                value=f"(({end_s}) - ({start_s}) + {step_n}) / {step_n}"))),
+        CppIf(cond_obj=CppBinaryOp(
+            left=CppVariableRef(name=trip_n), op=" < ",
+            right=CppLiteral(value="0")),
+            then_body=[CppExprStmt(expr_obj=CppBinaryOp(
+                left=CppVariableRef(name=trip_n), op=" = ",
+                right=CppLiteral(value="0")))]),
+    ]
+
+    loop = CppFor(
+        init=f"{var} = {start_s}, {it_n} = 0",
+        cond_obj=CppBinaryOp(left=CppVariableRef(name=it_n), op=" < ",
+                             right=CppVariableRef(name=trip_n)),
+        incr=f"++{it_n}, {var} += {step_n}",
+        body=body)
+    # The per-loop iteration counter (_do_it_<n>) is a plain local regardless
+    # of whether the control variable is a COMMON member — it must be declared
+    # in BOTH paths (the for-init references it).  Only ``var``'s own decl is
+    # skipped for COMMON members (it aliases the bound common_ref; see the
+    # fast-path comment above).
+    if is_common_loop_var:
+        return _wrap_construct_name_for(
+            [_vdecl(it_n)] + pre + [loop], stmt.construct_name)
+    return _wrap_construct_name_for(
+        [_vdecl(it_n), _vdecl(var)] + pre + [loop], stmt.construct_name)
+
+
+def _has_open_range_selector(stmt: HirSelectCase) -> bool:
     """Check if any case selector has open range (low is None or high is None).
 
     Open ranges like (: H) or (L :) can't be expressed as C++ switch case labels,
@@ -2102,10 +2857,10 @@ def _build_selector_condition(expr_ref: CppExpression, selectors: list,
     return result
 
 
-def _lower_select_case_as_if_chain(stmt, expr_obj: CppExpression,
-                                   hu, ctx: LowerContext, declared: dict,
-                                   call_lowerer=None,
-                                   flow_info=None) -> List[CppStatement]:
+def _lower_select_case_as_if_chain(stmt: HirSelectCase, expr_obj: CppExpression,
+                                   hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],
+                                   call_lowerer: Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]] = None,
+                                   flow_info: Optional[Dict[Any, Any]] = None) -> List[CppStatement]:
     """Lower SELECT CASE with open ranges to if-else chain.
 
     Fortran ``SELECT CASE`` supports open ranges like ``(: H)`` (<= H)
@@ -2118,7 +2873,7 @@ def _lower_select_case_as_if_chain(stmt, expr_obj: CppExpression,
     expr_ref = CppVariableRef(name=temp_name)
 
     # Build from the last case backward (innermost else first)
-    inner_else = []
+    inner_else: List[CppStatement] = []
     if stmt.default_body:
         inner_else = _lower_body(stmt.default_body, hu, ctx, declared,
                                  call_lowerer, flow_info)
@@ -2141,13 +2896,14 @@ def _lower_select_case_as_if_chain(stmt, expr_obj: CppExpression,
         inner_else = [CppIf(cond_obj=cond, then_body=body_stmts,
                             else_body=inner_else)]
 
-    result = [temp_decl]
+    result: List[CppStatement] = [temp_decl]
     result.extend(inner_else or [])
     return result
 
 
-def _lower_hir_select_case(stmt, hu, ctx: LowerContext, declared: dict,
-                           call_lowerer=None, flow_info=None) -> Optional[List[CppStatement]]:
+def _lower_hir_select_case(stmt: HirSelectCase, hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],
+                           call_lowerer: Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]] = None,
+                           flow_info: Optional[Dict[Any, Any]] = None) -> Optional[List[CppStatement]]:
     """Lower HirSelectCase to CppSwitch or if-else chain."""
     expr_obj = lower_expr(stmt.expression, ctx)
     if expr_obj is None:
@@ -2183,7 +2939,7 @@ def _lower_hir_select_case(stmt, hu, ctx: LowerContext, declared: dict,
 # Simple statements
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_hir_return(stmt, hu, ctx: LowerContext) -> List[CppStatement]:
+def _lower_hir_return(stmt: HirReturn, hu: HirUnit, ctx: LowerContext) -> List[CppStatement]:
     """Lower HirReturn — handles normal, function, and alternate returns.
 
     Normal return (subroutine): ``return;``
@@ -2207,8 +2963,9 @@ def _lower_hir_return(stmt, hu, ctx: LowerContext) -> List[CppStatement]:
 
     if is_func:
         from src.cpp_ir.cpp_types import CppStringType
-        is_assumed_ret = (isinstance(getattr(hu, 'return_type', None), CppStringType)
-                          and hu.return_type.length == -1)
+        _ret_type = getattr(hu, 'return_type', None)
+        is_assumed_ret = (isinstance(_ret_type, CppStringType)
+                          and _ret_type.length == -1)
         if is_assumed_ret:
             return [CppReturn(value="")]
         func_name = ctx.unit_name
@@ -2224,7 +2981,7 @@ def _lower_hir_return(stmt, hu, ctx: LowerContext) -> List[CppStatement]:
     return [CppReturn(value="")]
 
 
-def _lower_hir_stop(stmt) -> List[CppStatement]:
+def _lower_hir_stop(stmt: HirStop) -> List[CppStatement]:
     """Lower HirStop to CppFunctionCall."""
     if stmt.message:
         try:
@@ -2238,7 +2995,7 @@ def _lower_hir_stop(stmt) -> List[CppStatement]:
     return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("stop"), args=[]))]
 
 
-def _lower_hir_goto(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+def _lower_hir_goto(stmt: HirGoto, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirGoto — handles unconditional, computed, and assigned GOTO.
 
     Unconditional:  ``GOTO 100`` → ``goto label_100;``
@@ -2265,7 +3022,7 @@ def _lower_hir_goto(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     return None
 
 
-def _lower_computed_goto(stmt, ctx) -> Optional[List[CppStatement]]:
+def _lower_computed_goto(stmt: HirGoto, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower a computed GOTO: ``GOTO (L1, ..., Ln), expr`` → switch."""
     if stmt.computed_expr is None:
         # Parser only builds a computed GOTO when an index expression follows
@@ -2273,6 +3030,12 @@ def _lower_computed_goto(stmt, ctx) -> Optional[List[CppStatement]]:
         raise PipelineError(
             f"computed GOTO in {ctx.unit_name} has no index expression")
     expr_obj = lower_expr(stmt.computed_expr, ctx)
+    if expr_obj is None:
+        # An unlowerable selector: emitting the switch with a None object
+        # would render nothing where the dispatch expression belongs.
+        raise PipelineError(
+            f"computed GOTO in {ctx.unit_name}: cannot lower the index "
+            f"expression {stmt.computed_expr!r}")
     cases = []
     for i, lbl in enumerate(stmt.computed_labels, start=1):
         cases.append(CppCase(
@@ -2283,7 +3046,7 @@ def _lower_computed_goto(stmt, ctx) -> Optional[List[CppStatement]]:
     return [CppSwitch(expr_obj=expr_obj, cases=cases)]
 
 
-def _lower_assigned_goto_list(stmt, ctx) -> Optional[List[CppStatement]]:
+def _lower_assigned_goto_list(stmt: HirGoto, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower ``GOTO var, (L1, ..., Ln)`` → switch on the label variable."""
     label_var = stmt.label_variable.lower()
     if not label_var:
@@ -2305,7 +3068,6 @@ def _lower_assigned_goto_list(stmt, ctx) -> Optional[List[CppStatement]]:
             ))
         return [CppSwitch(expr_obj=expr_obj, cases=cases)]
     assign_var = f"_f2c_assign_{label_var}"
-    ctx.f2c_assign_vars.add(label_var)
     expr_obj = CppVariableRef(name=assign_var)
     cases = []
     for lbl in stmt.computed_labels:
@@ -2317,7 +3079,7 @@ def _lower_assigned_goto_list(stmt, ctx) -> Optional[List[CppStatement]]:
     return [CppSwitch(expr_obj=expr_obj, cases=cases)]
 
 
-def _lower_assigned_goto_var(stmt, ctx) -> Optional[List[CppStatement]]:
+def _lower_assigned_goto_var(stmt: HirGoto, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower ``GOTO var`` (no label list) → switch over assigned targets."""
     label_var = stmt.label_variable.lower()
     if not label_var:
@@ -2335,7 +3097,6 @@ def _lower_assigned_goto_var(stmt, ctx) -> Optional[List[CppStatement]]:
         cases.append(CppCase(value="", body=[CppBreak()], is_default=True))
         return [CppSwitch(expr_obj=expr_obj, cases=cases)]
     assign_var = f"_f2c_assign_{label_var}"
-    ctx.f2c_assign_vars.add(label_var)
     expr_obj = CppVariableRef(name=assign_var)
     targets = ctx.assigned_targets.get(label_var, set())
     if not targets:
@@ -2351,7 +3112,7 @@ def _lower_assigned_goto_var(stmt, ctx) -> Optional[List[CppStatement]]:
     return [CppSwitch(expr_obj=expr_obj, cases=cases)]
 
 
-def _lower_hir_arithmetic_if(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+def _lower_hir_arithmetic_if(stmt: HirArithmeticIf, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirArithmeticIf to three CppIf nodes."""
     cond_expr = lower_expr(stmt.condition, ctx)
     if cond_expr is None:
@@ -2365,7 +3126,7 @@ def _lower_hir_arithmetic_if(stmt, ctx: LowerContext) -> Optional[List[CppStatem
     ]
 
 
-def _lower_hir_allocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirAllocate.
 
     ``ALLOCATE(..., STAT=ierr)``: the Fortran allocation status (0=success,
@@ -2386,12 +3147,12 @@ def _lower_hir_allocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]
     """
     from src.lowering.io_hir import _cpp_var_name
 
-    stmts = []
+    stmts: List[CppStatement] = []
     stat_ref = CppVariableRef(name=_cpp_var_name(stmt.stat_var, ctx)) \
         if stmt.stat_var else None
     stat_assigned = False
 
-    def _resize_stmt(expr) -> CppStatement:
+    def _resize_stmt(expr: CppExpression) -> CppStatement:
         nonlocal stat_assigned
         if stat_ref is None:
             return CppExprStmt(expr_obj=expr)
@@ -2405,8 +3166,56 @@ def _lower_hir_allocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]
                 left=stat_ref, op=" == ", right=CppLiteral(value="0")),
             then_body=[assign])
 
+    def _bound_stmts(target: CppExpression,
+                     bounds: List[Tuple[int, CppExpression]]
+                     ) -> List[CppStatement]:
+        """``set_lbound(dim, lo)`` for each explicitly-bounded dimension.
+
+        Fortran ``ALLOCATE(v(lo:hi))`` keeps ``lo`` as the array's lower
+        bound; ``resize`` only sizes the storage and leaves the runtime's
+        default lower bound of 1.  Emitting the bound is what makes
+        ``v(lo)`` address element 0 instead of element lo-1 (round-20 audit
+        E1: MYSTRAN's ``ALLOCATE(LOGICAL_VEC(NROW1:NROW2))`` then indexed the
+        vector from NROW1, walking off the front of the allocation).
+        """
+        out: List[CppStatement] = []
+        for dim, lo in bounds:
+            out.append(CppExprStmt(expr_obj=CppMethodCall(
+                target=target, method="set_lbound",
+                args=[CppLiteral(value=str(dim)), lo])))
+        return out
+
     for alloc in stmt.allocations:
-        dim_exprs = [lower_expr(s, ctx) or CppLiteral(value="0") for s in alloc.shape]
+        # An allocation shape is a subscript-triplet list: each dimension is
+        # either a bare extent expression (ALLOCATE(z(n)) → n elements) or a
+        # bound pair (ALLOCATE(v(lo:hi)) → hi-lo+1 elements with LOWER BOUND
+        # lo, not 1).  ``resize`` takes an ELEMENT COUNT and ``set_lbound``
+        # carries the lower bound, so the pair is folded here — the data-layer
+        # form the runtime wants.  Passing the pair through (or, as before the
+        # round-20 audit, only its lo) silently mis-sizes the array.
+        dim_exprs: List[CppExpression] = []
+        bound_sets: List[Tuple[int, CppExpression]] = []
+        for _dim, _spec in enumerate(alloc.shape):
+            if isinstance(_spec, (list, tuple)):
+                _lo = lower_expr(_spec[0], ctx) if len(_spec) > 0 and _spec[0] is not None else None
+                _hi = lower_expr(_spec[1], ctx) if len(_spec) > 1 and _spec[1] is not None else None
+                if _lo is None and _hi is None:
+                    dim_exprs.append(CppLiteral(value="0"))
+                    continue
+                if _lo is None:
+                    # `:hi` — the lower bound defaults to 1.
+                    _lo = CppLiteral(value="1")
+                if _hi is None:
+                    # `lo:` with no upper bound is not a legal ALLOCATE shape;
+                    # fall back to the lower bound (visible, not silent).
+                    _hi = _lo
+                dim_exprs.append(CppBinaryOp(
+                    op=" - ",
+                    left=CppBinaryOp(op=" + ", left=_hi, right=CppLiteral(value="1")),
+                    right=_lo))
+                bound_sets.append((_dim, _lo))
+                continue
+            dim_exprs.append(lower_expr(_spec, ctx) or CppLiteral(value="0"))
         # ALLOCATE of a derived-type member chain (``eig_params(1)%eigen_val``):
         # the allocation target is a member array, lowered through the same
         # expression path as reads/writes so the generated C++ stays the
@@ -2417,6 +3226,7 @@ def _lower_hir_allocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]
             if tgt is not None:
                 stmts.append(_resize_stmt(CppMethodCall(
                     target=tgt, method="resize", args=dim_exprs)))
+                stmts.extend(_bound_stmts(tgt, bound_sets))
                 continue
         # ALLOCATE(CHARACTER(LEN=expr) :: var) — type-spec allocation of a
         # deferred-length allocatable string: the type-spec length is the
@@ -2437,6 +3247,7 @@ def _lower_hir_allocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]
         if ext_ref is not None and not isinstance(ext_ref, CppLiteral):
             stmts.append(_resize_stmt(CppMethodCall(
                 target=ext_ref, method="resize", args=dim_exprs)))
+            stmts.extend(_bound_stmts(ext_ref, bound_sets))
             continue
         # Replace Fortran % with C++ . for struct member access
         safe_name = alloc.name.lower().replace('%', '.')
@@ -2449,14 +3260,55 @@ def _lower_hir_allocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]
         tgt_ref = _own_module_ref_or_ident(alloc.name.lower(), ctx, safe_name)
         stmts.append(_resize_stmt(CppMethodCall(
             target=tgt_ref, method="resize", args=dim_exprs)))
+        stmts.extend(_bound_stmts(tgt_ref, bound_sets))
     return stmts if stmts else None
 
 
-def _lower_hir_deallocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
-    """Lower HirDeallocate."""
+def _lower_hir_deallocate(stmt: HirDeallocate, ctx: LowerContext) -> Optional[List[CppStatement]]:
+    """Lower HirDeallocate.
+
+    ``STAT=`` is honoured (round-24 audit, F-7).  It was ignored outright, so
+    ``DEALLOCATE(B, STAT=IOST)`` emitted a bare ``b.deallocate();`` and the
+    program printed the STALE ``IOST`` while gfortran printed the real status
+    — a silent wrong answer, not a build failure.
+
+    The shape cannot simply mirror ALLOCATE: ``resize()`` returns ``int`` so
+    ``ierr = x.resize(n)`` is well typed, but every ``deallocate()`` overload
+    returns ``void`` (array_v2.h, f2c_ptr_array.h, fortran_descriptor.h,
+    fortran_string.h).  On the success path that leaves reach here the status
+    IS zero, so the emission is ``ierr = 0;``; targets after the first are
+    guarded by ``if (ierr == 0)``, the same stop-at-the-first-failure rule
+    ALLOCATE uses.
+    """
     if not stmt.names:
         return None
-    stmts = []
+    from src.lowering.io_hir import _cpp_var_name
+
+    stmts: List[CppStatement] = []
+    stat_ref = CppVariableRef(name=_cpp_var_name(stmt.stat_var, ctx)) \
+        if stmt.stat_var else None
+    stat_assigned = False
+
+    def _emit(expr: CppExpression) -> None:
+        """Append the deallocate for *expr*, plus the STAT write when asked."""
+        nonlocal stat_assigned
+        call = CppExprStmt(expr_obj=CppMethodCall(
+            target=expr, method="deallocate", args=[]))
+        if stat_ref is None:
+            stmts.append(call)
+            return
+        assign = CppExprStmt(expr_obj=CppBinaryOp(
+            left=stat_ref, op=" = ", right=CppLiteral(value="0")))
+        if not stat_assigned:
+            stat_assigned = True
+            stmts.append(call)
+            stmts.append(assign)
+            return
+        stmts.append(CppIf(
+            cond_obj=CppBinaryOp(
+                left=stat_ref, op=" == ", right=CppLiteral(value="0")),
+            then_body=[call, assign]))
+
     for i, name in enumerate(stmt.names):
         # Member-chain target with an outer subscript (``P(1)%A``): release
         # the resolved target expression ``p(1).a`` — the same expression
@@ -2468,16 +3320,14 @@ def _lower_hir_deallocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement
         if tgt is not None:
             te = lower_expr(tgt, ctx)
             if te is not None:
-                stmts.append(CppExprStmt(expr_obj=CppMethodCall(
-                    target=te, method="deallocate", args=[])))
+                _emit(te)
                 continue
         # USE-imported external-module ALLOCATABLE/POINTER (deferred-shape)
         # array: DEALLOCATE targets its Fortran array descriptor — mangle the
         # reference exactly like ALLOCATE (see _lower_hir_allocate).
         ext_ref = external_module_var_ref(name.lower(), ctx)
         if ext_ref is not None and not isinstance(ext_ref, CppLiteral):
-            stmts.append(CppExprStmt(expr_obj=CppMethodCall(
-                target=ext_ref, method="deallocate", args=[])))
+            _emit(ext_ref)
             continue
         # Replace Fortran % with C++ . for struct member access;
         # use .deallocate() to properly free memory (ptr_array::deallocate).
@@ -2489,8 +3339,7 @@ def _lower_hir_deallocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement
         # (gap_module_save_init_and_alloc).
         safe_name = name.lower().replace('%', '.')
         tgt_ref = _own_module_ref_or_ident(name.lower(), ctx, safe_name)
-        stmts.append(CppExprStmt(expr_obj=CppMethodCall(
-            target=tgt_ref, method="deallocate", args=[])))
+        _emit(tgt_ref)
     return stmts if stmts else None
 
 
@@ -2498,12 +3347,17 @@ def _lower_hir_deallocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement
 # WHERE construct
 # ═══════════════════════════════════════════════════════════════════
 
-def _make_element_wise(expr, ctx: LowerContext, index_var: str = "_f2c_wi") -> Any:
+def _make_element_wise(expr: Optional[HirExpr], ctx: LowerContext,
+                       index_var: str = "_f2c_wi") -> Any:
     """Transform HIR expression for element-wise evaluation in WHERE context.
 
     Replaces ``HirVariable(name)`` with ``HirArrayRef(name, [HirVariable(index_var)])``
     for array variables, so the lowered expression uses element-wise index access.
     Recurses into expression children (binary ops, function calls, etc.).
+
+    ``expr`` is Optional because most callers forward an OPTIONAL child slot
+    (``HirBinaryOp.left/right``, ``HirUnaryOp.operand``) guarded by ``if
+    child``; a None passes straight through.
     """
     from src.hir.nodes import (
         HirVariable, HirArrayRef, HirBinaryOp, HirUnaryOp,
@@ -2547,7 +3401,7 @@ def _make_element_wise(expr, ctx: LowerContext, index_var: str = "_f2c_wi") -> A
     return expr
 
 
-def _element_wise_var(expr, ctx, index_var) -> Any:
+def _element_wise_var(expr: HirVariable, ctx: LowerContext, index_var: str) -> Any:
     """Wrap an array variable reference element-wise in WHERE context."""
     name = expr.name.lower()
     sym = ctx.global_symbols.get(name)
@@ -2556,7 +3410,7 @@ def _element_wise_var(expr, ctx, index_var) -> Any:
     return expr
 
 
-def _element_wise_call_args(expr, ctx, index_var) -> list:
+def _element_wise_call_args(expr: HirFunctionCall, ctx: LowerContext, index_var: str) -> list:
     """Transform a function call's args for element-wise evaluation."""
     from src.hir.nodes import HirCallArg
     new_args = []
@@ -2571,7 +3425,7 @@ def _element_wise_call_args(expr, ctx, index_var) -> list:
     return new_args
 
 
-def _element_wise_substring(expr, ctx, index_var) -> Any:
+def _element_wise_substring(expr: HirSubstringRef, ctx: LowerContext, index_var: str) -> Any:
     """Transform a substring reference element-wise."""
     return HirSubstringRef(
         name=expr.name,
@@ -2584,7 +3438,7 @@ def _element_wise_substring(expr, ctx, index_var) -> Any:
     )
 
 
-def _element_wise_member(expr, ctx, index_var) -> Any:
+def _element_wise_member(expr: Any, ctx: LowerContext, index_var: str) -> Any:
     """Transform a member access element-wise."""
     from src.hir.nodes import HirMemberAccess
     return HirMemberAccess(
@@ -2594,7 +3448,7 @@ def _element_wise_member(expr, ctx, index_var) -> Any:
     )
 
 
-def _first_array_name_in_expr(ctx, expr) -> Optional[str]:
+def _first_array_name_in_expr(ctx: LowerContext, expr: Any) -> Optional[str]:
     """Return the cpp_name of the first array variable in an HIR expression."""
     from src.hir.nodes import (
         HirVariable, HirArrayRef, HirBinaryOp, HirUnaryOp,
@@ -2626,7 +3480,7 @@ def _first_array_name_in_expr(ctx, expr) -> Optional[str]:
     return None
 
 
-def _find_where_loop_bound(stmt, ctx: LowerContext) -> str:
+def _find_where_loop_bound(stmt: HirWhere, ctx: LowerContext) -> str:
     """Find the loop bound expression from arrays in a WHERE construct.
 
     Returns ``<first_array_cpp_name>.size()`` or empty string if no arrays found.
@@ -2654,8 +3508,8 @@ def _find_where_loop_bound(stmt, ctx: LowerContext) -> str:
     return ""
 
 
-def _lower_where_body(body_stmts, hu, ctx: LowerContext, declared: dict,
-                       call_lowerer, flow_info, index_var: str) -> List[CppStatement]:
+def _lower_where_body(body_stmts: List[HirStmt], hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],
+                       call_lowerer: Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]], flow_info: Optional[Dict[Any, Any]], index_var: str) -> List[CppStatement]:
     """Lower a WHERE body with element-wise transformation applied.
 
     Nested WHERE constructs are lowered as if-else chains (no loop).
@@ -2687,8 +3541,9 @@ def _lower_where_body(body_stmts, hu, ctx: LowerContext, declared: dict,
     return result
 
 
-def _lower_hir_where(stmt, hu, ctx: LowerContext, declared: dict,
-                     call_lowerer=None, flow_info=None,
+def _lower_hir_where(stmt: HirWhere, hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],
+                     call_lowerer: Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]] = None,
+                     flow_info: Optional[Dict[Any, Any]] = None,
                      is_nested: bool = False) -> Optional[List[CppStatement]]:
     """Lower HirWhere to CppWhereStmt.
 
@@ -2704,9 +3559,14 @@ def _lower_hir_where(stmt, hu, ctx: LowerContext, declared: dict,
     """
     index_var = "_f2c_wi"
 
-    # Transform mask expression to element-wise form
+    # Transform mask expression to element-wise form.  ``mask_var`` is a
+    # plain str on CppWhereStmt, so an unlowerable mask must not reach it as
+    # None (which the emitter would render as the literal text "None").
     ew_mask = _make_element_wise(stmt.mask, ctx, index_var)
     mask_s = expr_to_str(ew_mask, ctx) if ew_mask else ""
+    if mask_s is None:
+        raise PipelineError(
+            f"cannot lower WHERE mask {stmt.mask!r} in {ctx.unit_name}")
 
     # For nested WHERE, skip loop bound to emit if-else chain only
     loop_bound = "" if is_nested else _find_where_loop_bound(stmt, ctx)
@@ -2731,6 +3591,7 @@ def _lower_hir_where(stmt, hu, ctx: LowerContext, declared: dict,
         loop_var=index_var,
         body=body_stmts,
         elsewhere=elsewhere_list,
+        int_width=ctx.int_width,
     )]
 
 
@@ -2738,8 +3599,9 @@ def _lower_hir_where(stmt, hu, ctx: LowerContext, declared: dict,
 # FORALL construct
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_hir_forall(stmt, hu, ctx: LowerContext, declared: dict,
-                      call_lowerer=None, flow_info=None) -> Optional[List[CppStatement]]:
+def _lower_hir_forall(stmt: HirForall, hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],
+                      call_lowerer: Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]] = None,
+                      flow_info: Optional[Dict[Any, Any]] = None) -> Optional[List[CppStatement]]:
     """Lower HirForall to CppForallStmt.
 
     Emits nested for-loops with optional mask::
@@ -2749,21 +3611,29 @@ def _lower_hir_forall(stmt, hu, ctx: LowerContext, declared: dict,
         }
     """
     body_stmts = _lower_body(stmt.body, hu, ctx, declared, call_lowerer, flow_info)
+    # Default bounds are "1" (the Fortran triple's default bounds/stride);
+    # CppForallIndex declares its bounds as str, so an unlowerable bound is
+    # an error rather than a None that would render as the text "None".
     indices = []
     for idx in stmt.indices:
         start_s = expr_to_str(idx.start, ctx) if idx.start else "1"
         end_s = expr_to_str(idx.end, ctx) if idx.end else "1"
         step_s = expr_to_str(idx.step, ctx) if idx.step else "1"
+        if start_s is None or end_s is None or step_s is None:
+            raise PipelineError(
+                f"cannot lower FORALL index {idx.var!r} bounds in "
+                f"{ctx.unit_name}")
         indices.append(CppForallIndex(var=idx.var, start=start_s, end=end_s, step=step_s))
     mask_s = expr_to_str(stmt.mask, ctx) if stmt.mask else None
-    return [CppForallStmt(indices=indices, mask_var=mask_s, body=body_stmts)]
+    return [CppForallStmt(indices=indices, mask_var=mask_s,
+                          body=body_stmts, int_width=ctx.int_width)]
 
 
 # ═══════════════════════════════════════════════════════════════════
 # F90 POINTER assignment / NULLIFY
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_hir_pointer_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+def _lower_hir_pointer_assign(stmt: HirPointerAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirPointerAssignment to CppExprStmt.
 
     Scalar: p => target → p = &target;  (if target is not an F90 pointer)
@@ -2809,7 +3679,7 @@ def _lower_hir_pointer_assign(stmt, ctx: LowerContext) -> Optional[List[CppState
         right=CppAddrOf(inner=CppVariableRef(name=tname))))]
 
 
-def _fallback_ptr_assign(safe_p, target_expr) -> List[CppStatement]:
+def _fallback_ptr_assign(safe_p: str, target_expr: CppExpression) -> List[CppStatement]:
     """Fallback pointer assignment using the lowered target expression."""
     return [CppExprStmt(expr_obj=CppBinaryOp(
         left=CppVariableRef(name=safe_p), op=" = ",
@@ -2834,7 +3704,7 @@ def _own_module_ref_or_ident(name: str, ctx: LowerContext,
     return CppVariableRef(name=fallback)
 
 
-def _pointer_is_array(psym) -> bool:
+def _pointer_is_array(psym: Any) -> bool:
     """True when a pointer symbol is an ``arr<T,N>`` or ``ptr_array<T>`` type."""
     if psym is None or psym.cpp_type is None:
         return False
@@ -2845,8 +3715,8 @@ def _pointer_is_array(psym) -> bool:
         isinstance(psym.cpp_type, _CTplType) and psym.cpp_type.kind == _KPA)
 
 
-def _lower_array_ptr_bind(stmt, ctx, p_ref: CppExpression,
-                          t_ref: CppExpression, tsym) -> List[CppStatement]:
+def _lower_array_ptr_bind(stmt: HirPointerAssignment, ctx: LowerContext, p_ref: CppExpression,
+                          t_ref: CppExpression, tsym: Any) -> List[CppStatement]:
     """Lower an array-pointer assignment: ``p => target`` → bind_to/bind_slice.
 
     ``p_ref``/``t_ref`` are the lowered pointer and target references — each
@@ -2877,7 +3747,7 @@ def _lower_array_ptr_bind(stmt, ctx, p_ref: CppExpression,
         target=p_ref, method="bind_to", args=[t_ref]))]
 
 
-def _lower_ptr_to_array(safe_p, tsafe) -> List[CppStatement]:
+def _lower_ptr_to_array(safe_p: str, tsafe: str) -> List[CppStatement]:
     """Scalar/array pointer to an array: ``p => arr`` → ``p = &arr[1]``."""
     return [CppExprStmt(expr_obj=CppBinaryOp(
         left=CppVariableRef(name=safe_p), op=" = ",
@@ -2885,13 +3755,13 @@ def _lower_ptr_to_array(safe_p, tsafe) -> List[CppStatement]:
             name=tsafe, indices=[CppLiteral(value="1")]))))]
 
 
-def _lower_hir_nullify(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+def _lower_hir_nullify(stmt: HirNullify, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirNullify to clear pointer variable.
 
     For arr<T,N> / ptr_array<T> array pointers: call p.nullify()
     For scalar_ptr<T> / raw scalar pointers:     p = nullptr;
     """
-    stmts = []
+    stmts: List[CppStatement] = []
     gs = ctx.global_symbols
     for name in stmt.names:
         sym = gs.get(name.lower())
@@ -2920,7 +3790,7 @@ def _lower_hir_nullify(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
 # CYCLE / EXIT
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_hir_cycle(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+def _lower_hir_cycle(stmt: HirCycle, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirCycle → continue; for unnamed, goto f2c_continue_{name} for named."""
     name = stmt.construct_name
     if name:
@@ -2928,7 +3798,7 @@ def _lower_hir_cycle(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     return [CppContinue()]
 
 
-def _lower_hir_exit(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+def _lower_hir_exit(stmt: HirExit, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirExit → break; for unnamed, goto f2c_exit_{name} for named."""
     name = stmt.construct_name
     if name:
@@ -2940,11 +3810,11 @@ def _lower_hir_exit(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
 # DATA statement
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_hir_data(stmt, hu, ctx: LowerContext) -> Optional[List[CppStatement]]:
+def _lower_hir_data(stmt: HirDataStmt, hu: HirUnit, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirDataStmt."""
     from src.hir.nodes import HirUnitKind
 
-    stmts = []
+    stmts: List[CppStatement] = []
     for pair in stmt.pairs:
         target_low = pair.target.lower()
         target_base = target_low.split('(')[0] if '(' in target_low else target_low
@@ -2976,7 +3846,8 @@ def _lower_hir_data(stmt, hu, ctx: LowerContext) -> Optional[List[CppStatement]]
     return stmts if stmts else None
 
 
-def _lower_data_array_values(pair, ctx, target_base) -> list:
+def _lower_data_array_values(pair: Any, ctx: LowerContext, target_base: str
+                             ) -> List[CppStatement]:
     """Lower a DATA pair with array-valued initializers."""
     val_exprs = [e for e in (lower_expr(av, ctx)
                              for av in pair.array_values if av)
@@ -2990,8 +3861,7 @@ def _lower_data_array_values(pair, ctx, target_base) -> list:
     target_name = tsym.cpp_name if tsym and tsym.cpp_name else pair.target
     # f2c::arr is not assignable from an initializer_list — use individual
     # element assignments.
-    use_element_assign = (tsym and isinstance(tsym.cpp_type, _CArrDt))
-    if not use_element_assign:
+    if tsym is None or not isinstance(tsym.cpp_type, _CArrDt):
         return [CppExprStmt(expr_obj=CppBinaryOp(
             left=CppVariableRef(name=target_name), op=" = ",
             right=CppInitializerList(elements=val_exprs)))]
@@ -2999,7 +3869,7 @@ def _lower_data_array_values(pair, ctx, target_base) -> list:
     if tsym.cpp_type.lower_bounds:
         lb = _try_int(tsym.cpp_type.lower_bounds[0])
         arr_lb = lb if lb is not None else 1
-    stmts = []
+    stmts: List[CppStatement] = []
     for vi, ve in enumerate(val_exprs):
         idx = CppLiteral(value=str(arr_lb + vi), lit_type="INTEGER")
         stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
@@ -3009,7 +3879,8 @@ def _lower_data_array_values(pair, ctx, target_base) -> list:
     return stmts
 
 
-def _lower_data_scalar(pair, ctx, target_base, tsym) -> list:
+def _lower_data_scalar(pair: Any, ctx: LowerContext, target_base: str,
+                       tsym: Any) -> List[CppStatement]:
     """Lower a DATA pair with a single scalar value."""
     val_expr = lower_expr(pair.value, ctx)
     if val_expr is None:
@@ -3021,9 +3892,11 @@ def _lower_data_scalar(pair, ctx, target_base, tsym) -> list:
         inner = pair.target[pair.target.index('(') + 1:
                             pair.target.rindex(')')]
         idx_strs = [s.strip() for s in inner.split(',')]
-        idx_exprs = [CppLiteral(value=s, lit_type="INTEGER")
-                     for s in idx_strs]
-        left_expr = _CppFC(name=target_name, args=idx_exprs)
+        # A CppFunctionCall renders "name(args)" — the index literals go
+        # through the common expression list type.
+        idx_exprs: List[CppExpression] = [
+            CppLiteral(value=s, lit_type="INTEGER") for s in idx_strs]
+        left_expr: CppExpression = _CppFC(name=target_name, args=idx_exprs)
     else:
         left_expr = CppVariableRef(name=target_name)
     return [CppExprStmt(expr_obj=CppBinaryOp(
@@ -3034,20 +3907,20 @@ def _lower_data_scalar(pair, ctx, target_base, tsym) -> list:
 # I/O statement (delegates to src/lowering/io.py)
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_hir_io(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+def _lower_hir_io(stmt: HirIoStmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirIoStmt — delegates to io_hir with format_labels."""
     from src.lowering.io_hir import lower_io
     return lower_io(stmt, ctx,
                     format_labels=ctx.format_labels or {})
 
-def _all_numeric_dims(dimensions) -> bool:
+def _all_numeric_dims(dimensions: List[Any]) -> bool:
     """Check if all HirDim dimensions have numeric upper bounds."""
     for d in dimensions:
         if d.upper is None or d.upper <= 0:
             return False
     return True
 
-def _decl_should_skip(vname, sym, ctx: LowerContext) -> Optional[str]:
+def _decl_should_skip(vname: str, sym: Any, ctx: LowerContext) -> Optional[str]:
     """Return a skip reason when this symbol must not be lowered as a CppVarDecl."""
     hu_name = ctx.unit_name
     # Skip function return variable
@@ -3098,14 +3971,15 @@ def _decl_should_skip(vname, sym, ctx: LowerContext) -> Optional[str]:
     # (PARAMETER does not leak across units; gap_parameter_global_conflict).
     if cur_sym is not None and cur_sym.is_parameter:
         return "PARAMETER global"
+    return None
 
 
 
-def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Optional[List[CppStatement]]:
+def _lower_hir_decl(stmt: HirDeclaration, ctx: LowerContext, declared: Dict[str, Any]) -> Optional[List[CppStatement]]:
     """Lower HirDeclaration to CppVarDecl list."""
     from src.cpp_ir.cpp_types import is_void_cpp_type
 
-    stmts = []
+    stmts: List[CppStatement] = []
 
     for sym in stmt.variables:
         vname = sym.name.lower()
@@ -3126,7 +4000,7 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
     return stmts if stmts else None
 
 
-def _decl_already_declared(vname, sym, stmt, ctx, declared, stmts) -> bool:
+def _decl_already_declared(vname: str, sym: Any, stmt: HirDeclaration, ctx: LowerContext, declared: Dict[str, Any], stmts: List[CppStatement]) -> bool:
     """Handle a name already in *declared*; True when the name is done.
 
     Allows DIMENSION-only declarations (var_type "") to upgrade a scalar to
@@ -3155,7 +4029,7 @@ def _decl_already_declared(vname, sym, stmt, ctx, declared, stmts) -> bool:
     return True
 
 
-def _decl_resolve_cpp_type(vname, sym, ctx) -> tuple:
+def _decl_resolve_cpp_type(vname: str, sym: Any, ctx: LowerContext) -> tuple:
     """Resolve a declaration variable's cpp_type (with global fallback)."""
     from src.cpp_ir.cpp_types import (CppArrayType as _CppArrType,
                                       is_void_cpp_type)
@@ -3202,7 +4076,7 @@ def _decl_resolve_cpp_type(vname, sym, ctx) -> tuple:
     return cpp_type, _gs_fallback
 
 
-def _decl_safe_name(vname, ctx) -> str:
+def _decl_safe_name(vname: str, ctx: LowerContext) -> str:
     """Resolve a declaration's cpp_name (DeclResolutionPass) or safe_ident."""
     gs_sym = ctx.global_symbols.get(vname)
     if gs_sym and gs_sym.cpp_name:
@@ -3210,7 +4084,7 @@ def _decl_safe_name(vname, ctx) -> str:
     return _safe_ident(vname)
 
 
-def _decl_array_type(cpp_type, sym, gs_fallback, ctx) -> Any:
+def _decl_array_type(cpp_type: Any, sym: Any, gs_fallback: Any, ctx: LowerContext) -> Any:
     """Build the array CppType for an array declaration (extents from dims)."""
     from src.cpp_ir.cpp_types import CppArrayType as _CppArrType
     if isinstance(cpp_type, _CppArrType):
@@ -3246,7 +4120,7 @@ def _decl_array_type(cpp_type, sym, gs_fallback, ctx) -> Any:
     return _CppArrType(element_type=cpp_type, extents=extents)
 
 
-def _decl_append_init(safe_name, sym, ctx, stmts) -> None:
+def _decl_append_init(safe_name: str, sym: Any, ctx: LowerContext, stmts: List[CppStatement]) -> None:
     """Append a scalar init assignment for a declared variable."""
     if not sym.init_value:
         return
@@ -3256,7 +4130,7 @@ def _decl_append_init(safe_name, sym, ctx, stmts) -> None:
             left=CppVariableRef(name=safe_name), op=" = ", right=val_expr)))
 
 
-def _is_deferred_char_object(cpp_type, sym) -> bool:
+def _is_deferred_char_object(cpp_type: Any, sym: Any) -> bool:
     """True for a deferred-length CHARACTER object (array or scalar).
 
     The element/type renders ``f2c::fstring_dyn`` (the ``deferred`` flag).
@@ -3282,7 +4156,7 @@ def _is_deferred_char_object(cpp_type, sym) -> bool:
     return not (sym.is_dummy or sym.is_allocatable or sym.is_f90_pointer)
 
 
-def _is_auto_len_char(cpp_type, sym, stmt) -> bool:
+def _is_auto_len_char(cpp_type: Any, sym: Any, stmt: HirDeclaration) -> bool:
     """True for an automatic-length CHARACTER local object.
 
     ``CHARACTER(LEN=<run-time expr>)`` with no compile-time length (the
@@ -3292,13 +4166,15 @@ def _is_auto_len_char(cpp_type, sym, stmt) -> bool:
     deferred-length allocatables/pointers (``CHARACTER(LEN=:)``), whose
     length is set at ALLOCATE time by a different lowering path.
     """
-    return (_is_deferred_char_object(cpp_type, sym)
-            and not sym.is_array
-            and not stmt.length_deferred
-            and (stmt.length_name or stmt.length_expr is not None))
+    # ``bool(...)``: the length authority is "a name OR an expression" — the
+    # bare string would make the whole conjunction return ``str | bool``.
+    return bool(_is_deferred_char_object(cpp_type, sym)
+                and not sym.is_array
+                and not stmt.length_deferred
+                and (stmt.length_name or stmt.length_expr is not None))
 
 
-def _is_auto_len_char_arr(cpp_type, sym, stmt) -> bool:
+def _is_auto_len_char_arr(cpp_type: Any, sym: Any, stmt: HirDeclaration) -> bool:
     """True for an automatic-length CHARACTER array declaration.
 
     The array analogue of ``_is_auto_len_char``: ``CHARACTER(LEN=<run-time
@@ -3311,12 +4187,12 @@ def _is_auto_len_char_arr(cpp_type, sym, stmt) -> bool:
     from src.cpp_ir.cpp_types import CppArrayType as _CppArrT
     if not isinstance(cpp_type, _CppArrT):
         return False
-    return (_is_deferred_char_object(cpp_type.element_type, sym)
-            and not stmt.length_deferred
-            and (stmt.length_name or stmt.length_expr is not None))
+    return bool(_is_deferred_char_object(cpp_type.element_type, sym)
+                and not stmt.length_deferred
+                and (stmt.length_name or stmt.length_expr is not None))
 
 
-def _auto_len_expr(stmt, ctx) -> CppExpression:
+def _auto_len_expr(stmt: HirDeclaration, ctx: LowerContext) -> CppExpression:
     """Lower the run-time length expression of an automatic CHARACTER.
 
     The length authority is the marker CharLenResolutionPass retained:
@@ -3335,8 +4211,12 @@ def _auto_len_expr(stmt, ctx) -> CppExpression:
             return expr
     if stmt.length_name:
         if stmt.length_inquiry:
+            # HirFunctionCall args are HirCallArg wrappers (the ABI-annotated
+            # argument form), so the LEN operand is wrapped rather than passed
+            # as a bare expression.
             expr = lower_expr(HirFunctionCall(
-                name="LEN", args=[HirVariable(name=stmt.length_name)],
+                name="LEN",
+                args=[HirCallArg(expr=HirVariable(name=stmt.length_name))],
                 is_intrinsic=True), ctx)
         else:
             expr = lower_expr(HirVariable(name=stmt.length_name), ctx)
@@ -3347,8 +4227,8 @@ def _auto_len_expr(stmt, ctx) -> CppExpression:
     return CppLiteral(value="0")
 
 
-def _decl_emit_var(vname, sym, cpp_type, safe_name, gs_fallback, ctx,
-                   declared, stmts, stmt) -> None:
+def _decl_emit_var(vname: str, sym: Any, cpp_type: Any, safe_name: str, gs_fallback: Any, ctx: LowerContext,
+                   declared: Dict[str, Any], stmts: List[CppStatement], stmt: HirDeclaration) -> None:
     """Emit the CppVarDecl(s) for one declaration variable."""
     _is_ptr_array = isinstance(cpp_type, CppTemplateType) \
         and cpp_type.kind == KIND_PTR_ARRAY
@@ -3358,6 +4238,23 @@ def _decl_emit_var(vname, sym, cpp_type, safe_name, gs_fallback, ctx,
             arr_type, ctx.external_module_use, ctx.file_id, ctx.unit_name,
             ctx.parent_unit_name, ctx.global_symbols, ctx.own_module_vars)
         init_str = expr_to_str(sym.init_value, ctx) if sym.init_value else None
+        # --finit-local-zero: declaration = assignment (zero fill), mirroring
+        # gfortran's opt-in flag.  Default (flag off): the owning constructors
+        # leave the array uninitialized, exactly gfortran's default.  Only an
+        # owning explicit-shape local without its own initializer qualifies —
+        # dummies are views, and an explicit init_value has its own semantics.
+        # The ELEMENT type must also be one the flag actually covers: it
+        # initializes the numeric fundamentals and CHARACTER, while
+        # derived-type components are the separate -finit-derived switch
+        # (is_zero_fillable_local_element_type carries the measurement).
+        if (isinstance(arr_type, CppArrayType)
+                and getattr(ctx, 'finit_local_zero', False) and init_str is None
+                and not arr_type.view_base and not arr_type.is_c_array
+                and not arr_type.is_assumed_size and not arr_type.is_assumed_shape
+                and arr_type.extents
+                and is_zero_fillable_local_element_type(arr_type.element_type)
+                and vname not in (ctx.unit_param_names or set())):
+            arr_type.zero_init = True
         stmts.append(CppVarDecl(name=safe_name, type=arr_type, init=init_str))
         declared[vname] = arr_type
         # Array with initial value — fill all elements via scalar assignment.

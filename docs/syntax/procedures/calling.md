@@ -14,7 +14,7 @@ CALL SUB(A, B, (C))
 | Fortran | C++ |
 |---------|-----|
 | Variable: `A` | `&a` (pass by reference) |
-| Expression: `A+1` | `f2c_real tmp = a+1; &tmp` |
+| Expression: `A+1` | `f2c_r4 tmp = a+1; &tmp` |
 | Paren-wrapped: `(A)` | Same as expression |
 | Array element: `A(3)` | `&a[2]` |
 | Array name: `A` | `a` (decays to pointer) |

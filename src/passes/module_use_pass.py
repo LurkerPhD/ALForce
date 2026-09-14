@@ -18,7 +18,7 @@ Populates:
 from __future__ import annotations
 import os
 import re
-from typing import Dict, List, Tuple, Any, Optional, Set
+from typing import Dict, List, Tuple, Any, Optional, Set, Iterable
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import (
@@ -29,15 +29,27 @@ from src.cpp_ir.nodes import CppStructDef
 from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import (
     HirUnitKind, HirDeclaration, HirUseStmt, HirLiteral, HirUnaryOp,
+    HirSymbol, HirUnit, HirExpr,
 )
-from src.ast_nodes import FortranType
+from src.ast_nodes import FortranType, NodeType
 from src.intrinsics import INTRINSIC_MODULE_NAMES
 from src.type_mapping import (
     fortran_to_cpp_type, TypeMappingFlags, derived_type_member_to_cpp_member,
-    REAL8_CPP_TYPE, DOUBLE_CPP_TYPE,
 )
 from src.param_expr import resolve_hir_param_expr
 from src.pipeline_utils import is_fortran_file, is_free_format
+
+# ── Native-module index bounds ──────────────────────────────────────
+# Tier 2 of the search roots a walk at a converted unit's PARENT directory, so
+# its radius is a property of where the deck lives, not of the project: an
+# ordinary layout puts the project's own tree inside it, and a deck in a
+# scratch directory under /tmp puts the whole filesystem there (measured:
+# 244,131 Fortran files, no .cpp ever produced — round-20 audit, C-4).  These
+# bounds are far above any real project's module-search radius (MYSTRAN's is
+# ~2000 files over ~6 levels) while keeping the failure a slow search instead
+# of a hang.  Hitting either reports W044.
+MAX_NATIVE_INDEX_DEPTH = 8
+MAX_NATIVE_INDEX_FILES = 20000
 
 
 class ModuleUsePass(Pass):
@@ -49,9 +61,25 @@ class ModuleUsePass(Pass):
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols"}
     produces: Set[str] = {"module_vars", "module_use_map", "module_proc_map",
-                          "module_rename_map", "module_visibility", "global_symbols",
+                          "module_rename_map", "module_rename_owner",
+                          "module_visibility", "global_symbols",
                           "external_module_use", "external_struct_defs",
                           "mixed_build"}
+
+    # The diagnostic collector, created at construction rather than in
+    # ``run`` so a derivation entry point called on its own (the native-module
+    # index, and the unit tests that drive it directly) reports the same way
+    # the pass does instead of raising AttributeError on its failure path.
+    # A usable pre-``run()`` fallback, not ``None``: a derivation entry point
+    # (``_build_native_module_index``, driven directly by unit tests) may emit
+    # diagnostics before ``run`` installs its own collector, and ``None`` would
+    # turn that into an AttributeError.  ``__init__`` shadows this per instance,
+    # so no two instances ever share the fallback.
+    _dc: DiagnosticCollector = DiagnosticCollector()
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._dc = DiagnosticCollector()
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
@@ -72,6 +100,16 @@ class ModuleUsePass(Pass):
         module_use_map: Dict[Tuple[str, str], List[str]] = {}
         module_rename_map: Dict[Tuple[str, str], Dict[str, str]] = {}
         external_module_use: Dict[Tuple[str, str], Dict[str, Dict]] = {}
+        # (local_alias, original_name) -> the module the alias was imported
+        # from.  A local alias names at most one module (Fortran forbids two
+        # imports of the same local name), so this pairing identifies the
+        # source module exactly where ``module_proc_map`` (original name ->
+        # module) cannot: two modules may each export a procedure of the same
+        # name, and a caller that needs both must rename one (F2018 11.2.2 —
+        # without the rename the reference is ambiguous and rejected).
+        # ``module_rename_map`` records the alias -> original half; this
+        # records the half that says WHICH module the alias came from.
+        rename_owner: Dict[Tuple[str, str], str] = {}
         # Names of modules converted in this run — anything a USE references
         # outside this set is an external (native-Fortran) module.
         converted_modules = {hu.name.lower() for hu in h_units
@@ -99,11 +137,12 @@ class ModuleUsePass(Pass):
                                module_vars, module_visibility,
                                external_module_vars, external_module_use,
                                converted_modules, module_file_map,
-                               converted_exports)
+                               converted_exports, rename_owner)
 
         ctx.module_vars = module_vars
         ctx.module_use_map = module_use_map
         ctx.module_rename_map = module_rename_map
+        ctx.module_rename_owner = rename_owner
         ctx.external_module_use = external_module_use
         # Derived-type struct definitions the using units need in their own
         # .h — the defining module stays native Fortran and never emits a
@@ -163,8 +202,17 @@ class ModuleUsePass(Pass):
                         (fid, uname), {}).get(vn)
                     if ext is None:
                         continue
-                    mod_sym = gs.lookup_in_unit(
-                        ext.get("module"), ext.get("name"))
+                    # ``ext`` is a record whose shape is declared in the
+                    # lowering layer (``ExternalModuleVarInfo``); this layer
+                    # may not import it (layer guard), so the two keys the
+                    # lookup needs are narrowed explicitly.  ``lookup_in_unit``
+                    # calls ``.lower()`` on both, so a record missing either
+                    # key would crash rather than miss.
+                    ext_module = ext.get("module")
+                    ext_name = ext.get("name")
+                    if not ext_module or not ext_name:
+                        continue
+                    mod_sym = gs.lookup_in_unit(ext_module, ext_name)
                     if mod_sym is None:
                         continue
                     gsym = mod_sym
@@ -179,10 +227,15 @@ class ModuleUsePass(Pass):
                     ext = (external_module_use or {}).get(
                         (fid, uname), {}).get(vn)
                     if ext is not None:
-                        mod_sym = gs.lookup_in_unit(
-                            ext.get("module"), ext.get("name"))
-                        if mod_sym is not None:
-                            gsym = mod_sym
+                        # Same shape/narrowing as the COMMON branch above:
+                        # the record type lives in the lowering layer, so the
+                        # keys the lookup dereferences are checked here.
+                        ext_module = ext.get("module")
+                        ext_name = ext.get("name")
+                        if ext_module and ext_name:
+                            mod_sym = gs.lookup_in_unit(ext_module, ext_name)
+                            if mod_sym is not None:
+                                gsym = mod_sym
                 cur = gs.lookup_current(vn)
                 if cur is None or (cur.cpp_type is None
                                    and not cur.fortran_type
@@ -213,7 +266,9 @@ class ModuleUsePass(Pass):
 
         return PassResult.success(input_data, diagnostics=self._dc)
 
-    def _collect_module_vars(self, h_units, ctx) -> tuple:
+    def _collect_module_vars(self, h_units: List[HirUnit],
+                             ctx: PassContext
+                             ) -> Tuple[Dict[str, List[Dict]], Dict[str, Dict[str, str]]]:
         """Phase 1: collect module-level variables and their visibility."""
         module_vars: Dict[str, List[Dict]] = {}
         module_visibility: Dict[str, Dict[str, str]] = {}
@@ -271,9 +326,11 @@ class ModuleUsePass(Pass):
             return "public"
         return "private" if default_private else "public"
 
-    def _record_module_var(self, sym, stmt, visibility, info_list, ctx,
-                           default_private, explicit_public,
-                           explicit_private) -> None:
+    def _record_module_var(self, sym: HirSymbol, stmt: HirDeclaration,
+                           visibility: Dict[str, str], info_list: List[Dict],
+                           ctx: PassContext, default_private: bool,
+                           explicit_public: Set[str],
+                           explicit_private: Set[str]) -> None:
         """Record one module variable's visibility/type/param/init."""
         vname = sym.name.lower()
         # PRIVATE attribute on the declaration (captured onto the symbol by
@@ -345,7 +402,7 @@ class ModuleUsePass(Pass):
             gs_sym.is_parameter = True
 
     @staticmethod
-    def _build_module_proc_map(h_units) -> dict:
+    def _build_module_proc_map(h_units: List[HirUnit]) -> Dict[str, str]:
         """Build the procedure → parent module map."""
         module_proc_map: Dict[str, str] = {}
         for hu in h_units:
@@ -357,16 +414,17 @@ class ModuleUsePass(Pass):
                     module_proc_map[child.name.lower()] = mname
         return module_proc_map
 
-    def _scan_hir_use(self, hu,
+    def _scan_hir_use(self, hu: HirUnit,
                        module_use_map: Dict[Tuple[str, str], List[str]],
                        module_rename_map: Dict[Tuple[str, str], Dict[str, str]],
                        module_vars: Dict[str, List[Dict]],
-                       module_visibility: Dict[str, Dict[str, str]] = None,
-                       external_module_vars: Dict[str, Dict[str, Any]] = None,
-                       external_module_use: Dict[Tuple[str, str], Dict[str, Dict]] = None,
-                       converted_modules: Set[str] = None,
-                       module_file_map: Dict[str, str] = None,
-                       converted_exports: Dict[str, Dict[str, Dict]] = None) -> None:
+                       module_visibility: Optional[Dict[str, Dict[str, str]]] = None,
+                       external_module_vars: Optional[Dict[str, Dict[str, Any]]] = None,
+                       external_module_use: Optional[Dict[Tuple[str, str], Dict[str, Dict]]] = None,
+                       converted_modules: Optional[Set[str]] = None,
+                       module_file_map: Optional[Dict[str, str]] = None,
+                       converted_exports: Optional[Dict[str, Dict[str, Dict]]] = None,
+                       rename_owner: Optional[Dict[Tuple[str, str], str]] = None) -> None:
         """Recursively scan a HIR unit (and its CONTAINS) for USE statements.
 
         PRIVATE module variables are never imported (Fortran visibility rules).
@@ -403,7 +461,7 @@ class ModuleUsePass(Pass):
             mod_vars = module_vars.get(module_name, [])
             visibility = module_visibility.get(module_name, {})
             imported, rename_updates = self._use_imported_names(
-                stmt, mod_vars, visibility)
+                stmt, mod_vars, visibility, rename_owner)
             if rename_updates:
                 if key not in module_rename_map:
                     module_rename_map[key] = {}
@@ -473,6 +531,11 @@ class ModuleUsePass(Pass):
                         # Converted declarations carry the HIR init
                         # expression; re-exports from external modules already
                         # carry the C++ literal string.
+                        # ``init_str`` is Optional: the HIR renderer returns
+                        # (None, "") for a non-literal initializer, which the
+                        # guard below turns into a fall-through to the legacy
+                        # path — the string branch can never yield None.
+                        init_str: Optional[str]
                         if isinstance(init_value, str):
                             init_str, lit_type = \
                                 init_value, info.get("lit_type", "")
@@ -483,15 +546,11 @@ class ModuleUsePass(Pass):
                             continue  # non-literal initializer: legacy path
                         # The inlined literal's kind is the DECLARATION's
                         # storage type (``cpp_type``), not the initializer
-                        # literal's own kind: ``REAL*8, PARAMETER :: ONE =
-                        # 1.0D0`` declares an 8-byte constant whose 1.0D0
-                        # literal is a DOUBLE PRECISION value (16 bytes under
-                        # gfortran -r8).  Inlining with lit_type "DOUBLE"
-                        # widens the ABI temporary to f2c_double (16B) while
-                        # the REAL*8 dummy reads f2c_r8 (8B) → garbage
-                        # (gap_module_const_scalar_arg i8 DIFF).
-                        lit_type = self._normalize_param_lit_type(
-                            cpp_type, lit_type)
+                        # literal's own kind.  The declaration is the semantic
+                        # authority for the constant's storage; the literal
+                        # kind only selects the C++ literal text, and REAL and
+                        # DOUBLE render identically (``literal_to_cpp``), so
+                        # no storage-kind correction is needed here.
                         ext_var_entries[vname] = {
                             "cpp_type": cpp_type,
                             "is_parameter": True,
@@ -555,8 +614,11 @@ class ModuleUsePass(Pass):
                                converted_modules, module_file_map,
                                converted_exports)
 
-    def _record_external_module_imports(self, key, stmt, module_name,
-                                        ext_vars, external_module_use) -> None:
+    def _record_external_module_imports(self, key: Tuple[str, str],
+                                        stmt: HirUseStmt, module_name: str,
+                                        ext_vars: Dict[str, Any],
+                                        external_module_use: Dict[Tuple[str, str], Dict[str, Dict]]
+                                        ) -> None:
         """Record USE-imported variables whose symbol lives in another TU.
 
         Applies to (a) external (unconverted) modules and (b) converted modules
@@ -614,8 +676,8 @@ class ModuleUsePass(Pass):
             }
 
     def _collect_external_module_vars(
-            self, ctx, converted_modules: Set[str]
-    ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, CppStructDef]]:
+            self, ctx: PassContext, converted_modules: Set[str]
+    ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, CppStructDef], Dict[str, str]]:
         """Resolve variables + derived-type structs for modules referenced via
         USE but not converted.
 
@@ -643,7 +705,7 @@ class ModuleUsePass(Pass):
         converted_paths = {hu.source_file for hu in ctx.hir_units if hu.source_file}
         used_modules: Set[str] = set()
 
-        def _collect(unit) -> None:
+        def _collect(unit: HirUnit) -> None:
             for stmt in getattr(unit, 'body', []):
                 if isinstance(stmt, HirUseStmt) and stmt.module_name:
                     used_modules.add(stmt.module_name)
@@ -666,24 +728,40 @@ class ModuleUsePass(Pass):
         # using unit does ``use a_mod, only: x`` → the owner is b_mod).  Walk
         # the same two tiers as the historical search, but record a full
         # module→path map instead of stopping at the first external name hit.
+        # ── Two-phase native-module index (tier 1, then tier 2) ──
+        # Every native module is derived through Path A in ONE shared context,
+        # so a selector whose value is declared in another file still resolves
+        # (see _build_native_module_index).  This replaces a per-file scan that
+        # could not see across files — the D1 divergence.
+        #
+        # Phase 1 runs per TIER, sharing one parse cache and one name→file map
+        # (the historical search order, first-wins: the converted units' own
+        # trees, then their parents for a module in a SIBLING directory).
+        # Phase 2 runs ONCE over the union — deriving per tier would build the
+        # same shared context twice.  It lowers only the closure of the
+        # referenced modules, never every indexed file: the index spans
+        # sibling directories, and lowering unrelated modules into one shared
+        # context lets their like-named variables collide in Path A's global
+        # scope (see _closure_sources).
+        parsed: Dict[str, list] = {}
         module_sources: Dict[str, str] = {}
+        for _roots in (unit_dirs, {os.path.dirname(d) for d in unit_dirs}):
+            self._index_native_sources(_roots, converted_paths, parsed,
+                                       module_sources)
+        native: Dict[str, Dict[str, Any]] = self._build_indexed(
+            ctx, parsed, module_sources, external_names)
 
-        def _index_roots(roots) -> None:
-            for d in sorted(roots):
-                if not d or not os.path.isdir(d):
-                    continue
-                for root, dirs, filenames in os.walk(d):
-                    dirs.sort()
-                    for fn in sorted(filenames):
-                        path = os.path.join(root, fn)
-                        if not is_fortran_file(path) or path in converted_paths:
-                            continue
-                        for mname in self._scan_module_file(path, ctx).keys():
-                            if mname not in module_sources:
-                                module_sources[mname] = path
-
-        _index_roots(unit_dirs)
-        _index_roots({os.path.dirname(d) for d in unit_dirs})
+        def _scan_cached(path: str, _ctx: PassContext,
+                         warn: bool = False) -> Dict[str, Dict[str, Any]]:
+            # The closure is lowered up front; anything outside it is resolved
+            # on demand, one file at a time (a USE may name a module the
+            # closure walk did not reach).  That path cannot see another
+            # file's selectors, which is why the closure exists — but it is
+            # also the ONLY correct way to derive a file that shares no
+            # symbols with the converted units' closure.
+            if path not in native:
+                native[path] = self._scan_module_file(path, _ctx, warn)
+            return native[path]
 
         # ── Recursively resolve each external module's exports ──
         # A module's exported-variable set is its OWN declarations PLUS every
@@ -709,8 +787,7 @@ class ModuleUsePass(Pass):
             if not path:
                 memo[mname] = ({}, {}, {})
                 return ({}, {}, {})
-            mod_info = self._scan_module_file(
-                path, ctx, warn=True).get(mname, {})
+            mod_info = _scan_cached(path, ctx, warn=True).get(mname, {})
             # An external module's struct body is only ever used to reference
             # a type the NATIVE Fortran compiler defines, so its layout must
             # mirror the Fortran ABI regardless of session mode — mixed_build
@@ -755,19 +832,24 @@ class ModuleUsePass(Pass):
                     if self._use_imports_name(use, pname):
                         procs.setdefault(pname, owner)
             self._resolve_char_lengths(exports)
-            # A derived-type member may use a USE-imported kind selector
-            # (REAL(DOUBLE)); the single-file scanner cannot fold it, but the
-            # assembled export set can — the native-module analogue of
-            # KindResolutionPass (mirrors ``_resolve_char_lengths`` above).
-            self._resolve_struct_kinds(
-                structs, mod_info.get("struct_kinds") or {}, exports, flags)
-            # A derived-type member may also use a USE-imported CHARACTER
-            # length specifier (CHARACTER(LEN=JCARD_LEN)); the assembled
-            # export set resolves it the same way — the native-module
-            # analogue of CharLenResolutionPass (mirrors
-            # ``_resolve_struct_kinds`` above).
-            self._resolve_struct_char_lens(
-                structs, mod_info.get("struct_char_lens") or {}, exports, flags)
+            # A MODULE-SCOPE declaration may carry a USE-imported kind
+            # selector (REAL(dp)); resolve it against the assembled export
+            # set exactly as the members below are.  Ordering matters: the
+            # selector's own value must be resolvable first, and
+            # ``_resolve_char_lengths`` above may have just supplied it.
+            self._resolve_module_var_kinds(exports, flags)
+            # NOTE: a derived-type member whose kind selector or CHARACTER
+            # length is imported via USE is resolved by the SHARED-CONTEXT
+            # derivation now, not here.  `71a3d110` ("one derivation for
+            # native modules — drop the second scanner") removed the
+            # hand-written AST scanner that fed the
+            # ``struct_kinds``/``struct_char_lens`` tables, because the
+            # shared context resolves those facts itself (its commit message
+            # names exactly the three cross-file cases it adds: the D1 kind
+            # selector, a LEN() inquiry against another module's CHARACTER,
+            # and INTEGER(LONG)).  The two consumers were left behind and are
+            # removed here — their inputs had no producer, so their bodies
+            # never executed.
             # Only PUBLIC entities belong to the module's export set — a
             # PRIVATE variable is inaccessible to USE association (F2018
             # 8.4.1.2), so it must never be imported by a bare ``USE`` and
@@ -855,36 +937,80 @@ class ModuleUsePass(Pass):
                 changed = True
 
     @staticmethod
-    def _resolve_struct_kinds(structs, struct_kinds, exports, flags) -> None:
-        """Resolve USE-imported kind selectors in derived-type members.
+    def _wrap_ast_dims(element_type: CppType, dims: List[Any]) -> "CppArrayType":
+        """Wrap a scalar element type in a CppArrayType from raw AST dims.
 
-        A native module may declare ``REAL(DOUBLE) :: x`` inside a ``TYPE``
-        block where ``DOUBLE`` is imported via USE.  The single-file scanner
-        (``_scan_module_file``) maps such a member to the default-width type
-        (``f2c_real``) because it cannot see ``DOUBLE``; here the full export
-        set is assembled, so the kind symbol resolves the same way
-        ``_resolve_char_lengths`` resolves a CHARACTER length symbol: the
-        value is the target PARAMETER's ``init_value`` (the same authority
-        ``KindResolutionPass`` reads for converted-module declarations).
-        The resolved member is re-mapped with ``derived_type_member_to_cpp_member``
-        so the struct body and the converted-module representation lower
-        byte-identically.
+        The AST spells each dimension as a one-element list: ``[[3]]`` for
+        ``a(3)``, ``[[':']]`` for ``a(:)``, ``[[2], [3]]`` for ``a(2,3)``.
+        A symbolic or deferred extent is carried through as an expression
+        string, matching the shape ``CppArrayType`` already uses elsewhere —
+        this adapter only lifts the AST spelling into that form, it does not
+        invent layout rules.
         """
-        from src.ast_nodes import TypeMember as _ASTTypeMember
-        for sname, m_map in (struct_kinds or {}).items():
-            sdef = structs.get(sname)
-            if sdef is None:
+        from src.cpp_ir.cpp_types import CppArrayType
+
+        extents: List[str] = []
+        lower_bounds: List[str] = []
+        is_assumed_size = False
+        for d in dims:
+            inner = d[0] if isinstance(d, (list, tuple)) and len(d) == 1 else d
+            if isinstance(inner, (list, tuple)):
+                # Explicit bounds ``lo:hi`` (or ``lo:`` when hi is absent).
+                lo = str(inner[0]) if inner and inner[0] is not None else "1"
+                hi = str(inner[1]) if len(inner) > 1 and inner[1] is not None \
+                    else ""
+                lower_bounds.append(lo)
+                if not hi:
+                    is_assumed_size = True
+                    extents.append("0")
+                else:
+                    extents.append(hi)
                 continue
-            for member in sdef.members:
-                info = m_map.get(member.name)
-                if info is None:
-                    continue
-                kname = info.get("kind_name")
+            text = str(inner).strip()
+            lower_bounds.append("1")
+            if text in (":", "*"):
+                is_assumed_size = True
+                extents.append("0")
+            else:
+                extents.append(text)
+        return CppArrayType(element_type=element_type, extents=extents,
+                            lower_bounds=lower_bounds,
+                            is_assumed_size=is_assumed_size)
+
+    def _resolve_module_var_kinds(self, exports: Dict[str, Any],
+                                  flags: TypeMappingFlags) -> None:
+        """Rewrite ``cpp_type`` of MODULE-SCOPE variables whose kind selector
+        is a symbol.
+
+        A native module may declare ``REAL(dp) :: x`` where ``dp`` is a
+        PARAMETER imported via USE from another module.  The single-file
+        scanner (``_scan_module_file``) cannot see ``dp``, so it maps the
+        declaration with the default width; here the full export set is
+        assembled, so the selector resolves to the target PARAMETER's
+        ``init_value`` — the same shape as ``_resolve_char_lengths`` for
+        CHARACTER lengths (the native-module analogue of
+        ``KindResolutionPass``).
+
+        A derived-type MEMBER with such a selector is NOT resolved here: the
+        shared-context derivation owns that (see the note at the call site in
+        ``_collect_external_module_vars``).
+
+        Without this, a module-scope declaration kept the default width while
+        a member was resolved correctly — the divergence
+        ``gap_native_module_scope_kind`` pins, which is invisible in exactly
+        the configurations where the default happens to match the selector.
+        """
+        # Iterate: a selector may itself be defined in terms of another.
+        changed = True
+        while changed:
+            changed = False
+            for info in exports.values():
+                kname = info.get("kind_name") or ""
                 if not kname:
                     continue
                 target = exports.get(kname)
                 if target is None:
-                    continue
+                    continue          # not visible here — leave unresolved
                 init = target.get("init_value")
                 try:
                     kind = int(init) if init is not None else None
@@ -892,77 +1018,36 @@ class ModuleUsePass(Pass):
                     kind = None
                 if not kind:
                     continue
-                tm = _ASTTypeMember(
-                    name=member.name, var_type=info["var_type"], kind=kind,
-                    char_len=info["char_len"], dimension=info["dimension"],
-                    initial_value=info["initial_value"],
-                    is_pointer=info["is_pointer"],
-                    is_allocatable=info["is_allocatable"])
-                new_member = derived_type_member_to_cpp_member(tm, flags)
-                member.type = new_member.type
-                member.array_extents = new_member.array_extents
-                member.init = new_member.init
+                var_type = info.get("_var_type") or ""
+                if not var_type:
+                    continue
+                try:
+                    new_type = fortran_to_cpp_type(
+                        FortranType.from_decl(
+                            var_type, kind, info.get("_length", 0),
+                            info.get("_dims") or [],
+                            deferred=bool(info.get("_deferred", False))),
+                        flags)
+                except Exception as e:
+                    # The declaration keeps its default width.  Report it: a
+                    # silently-skipped kind selector is the "wrong width, no
+                    # diagnostic" class this pass family has been fixing, and
+                    # the surrounding loop cannot tell "nothing to resolve"
+                    # from "resolution failed" (audit 19-6; bandit B112).
+                    self._dc.warning(
+                        "W050",
+                        f"could not resolve the kind selector of module "
+                        f"variable '{info.get('_var_type', '')}' — it keeps "
+                        f"the default width ({e})")
+                    continue
+                if new_type is None:
+                    continue
+                info["cpp_type"] = new_type
+                info["kind_name"] = ""   # resolved — clear the marker
+                changed = True
 
     @staticmethod
-    def _resolve_struct_char_lens(structs, struct_char_lens, exports,
-                                  flags) -> None:
-        """Resolve USE-imported CHARACTER lengths in derived-type members.
-
-        A native module may declare ``CHARACTER(LEN=JCARD_LEN) :: method``
-        inside a ``TYPE`` block where ``JCARD_LEN`` is imported via USE.  The
-        single-file scanner (``_scan_module_file``) maps such a member to the
-        placeholder width (``fstring<1>``) because it cannot see
-        ``JCARD_LEN``; here the full export set is assembled, so the length
-        symbol resolves the same way ``_resolve_char_lengths`` resolves a
-        CHARACTER length symbol: a ``LEN(sym)`` inquiry yields *sym*'s
-        CHARACTER length, a bare *sym* yields *sym*'s value (an integer named
-        constant), and a specification expression is folded over those
-        values.  The resolved member is re-mapped with
-        ``derived_type_member_to_cpp_member`` so the struct body and the
-        converted-module representation lower byte-identically.
-        """
-        from src.ast_nodes import TypeMember as _ASTTypeMember
-        for sname, m_map in (struct_char_lens or {}).items():
-            sdef = structs.get(sname)
-            if sdef is None:
-                continue
-            for member in sdef.members:
-                info = m_map.get(member.name)
-                if info is None:
-                    continue
-                length = None
-                if info.get("length_expr") is not None:
-                    length = ModuleUsePass._eval_export_len_expr(
-                        info["length_expr"], exports)
-                else:
-                    ln = info.get("length_name") or ""
-                    target = exports.get(ln) if ln else None
-                    if info.get("length_inquiry"):
-                        length = ModuleUsePass._char_len(
-                            target.get("cpp_type")) \
-                            if target is not None else None
-                    else:
-                        init = target.get("init_value") \
-                            if target is not None else None
-                        try:
-                            length = int(init) if init is not None else None
-                        except (ValueError, TypeError):
-                            length = None
-                if not length or length < 1:
-                    continue
-                tm = _ASTTypeMember(
-                    name=member.name, var_type=info["var_type"],
-                    char_len=length, dimension=info["dimension"],
-                    initial_value=info["initial_value"],
-                    is_pointer=info["is_pointer"],
-                    is_allocatable=info["is_allocatable"])
-                new_member = derived_type_member_to_cpp_member(tm, flags)
-                member.type = new_member.type
-                member.array_extents = new_member.array_extents
-                member.init = new_member.init
-
-    @staticmethod
-    def _char_len(cpp_type) -> Optional[int]:
+    def _char_len(cpp_type: Optional[CppType]) -> Optional[int]:
         """CHARACTER length of a scalar or array Cpp type; None if not CHARACTER.
 
         An array of CHARACTER carries its element length on the element type —
@@ -978,7 +1063,7 @@ class ModuleUsePass(Pass):
         return None
 
     @staticmethod
-    def _with_char_len(cpp_type, new_len: int) -> CppType:
+    def _with_char_len(cpp_type: Optional[CppType], new_len: int) -> CppType:
         """Rewrite a CHARACTER scalar/array type to the given element length.
 
         Preserves the array shape, replacing only the element type — mirrors
@@ -999,7 +1084,7 @@ class ModuleUsePass(Pass):
         return new_scalar
 
     @staticmethod
-    def _eval_export_len_expr(expr, exports: Dict[str, Any]) -> Optional[int]:
+    def _eval_export_len_expr(expr: Any, exports: Dict[str, Any]) -> Optional[int]:
         """Evaluate a native-module length specification expression.
 
         Mirrors ``CharLenResolutionPass`` for the native-module export set:
@@ -1049,7 +1134,9 @@ class ModuleUsePass(Pass):
         return None
 
     @staticmethod
-    def _collect_external_struct_defs(external_module_use, all_structs) -> Dict[str, list]:
+    def _collect_external_struct_defs(
+            external_module_use: Dict[Tuple[str, str], Dict[str, Dict]],
+            all_structs: Dict[str, CppStructDef]) -> Dict[str, list]:
         """Collect the derived-type struct bodies each using unit must re-emit.
 
         ``external_module_use`` maps ``(file_id, unit) → {local → info}``; an
@@ -1061,13 +1148,16 @@ class ModuleUsePass(Pass):
         """
         per_file: Dict[str, Dict[str, CppStructDef]] = {}
 
-        def _collect_member_structs(member_type, into, visiting) -> None:
+        def _collect_member_structs(member_type: Optional[CppType],
+                                    into: Dict[str, CppStructDef],
+                                    visiting: Set[str]) -> None:
             if isinstance(member_type, CppNamedType):
                 _collect(member_type.name, into, visiting)
             elif isinstance(member_type, CppArrayType):
                 _collect_member_structs(member_type.element_type, into, visiting)
 
-        def _collect(struct_name: str, into, visiting) -> None:
+        def _collect(struct_name: str, into: Dict[str, CppStructDef],
+                     visiting: Set[str]) -> None:
             struct_name = struct_name.lower()
             if struct_name in into or struct_name in visiting:
                 return
@@ -1086,318 +1176,448 @@ class ModuleUsePass(Pass):
             into = per_file.setdefault(file_id, {})
             visiting: Set[str] = set()
             for info in vars_map.values():
-                ct = info.get("cpp_type")
-                if isinstance(ct, CppNamedType):
-                    _collect(ct.name, into, visiting)
+                # Recurse through the SAME helper used for members: a variable
+                # whose type is an ARRAY of a derived type (e.g. an
+                # allocatable ``type(pt) :: arr(:)``) needs the struct body
+                # emitted just as a scalar one does.  Testing only for a bare
+                # CppNamedType here silently skipped arrays, because the
+                # element type is one level down.
+                _collect_member_structs(info.get("cpp_type"), into, visiting)
 
         return {fid: list(structs.values()) for fid, structs in per_file.items()}
 
-    def _scan_module_file(self, path: str, ctx,
-                          warn: bool = False) -> Dict[str, Dict[str, Any]]:
-        """Parse one unconverted Fortran file; return ``{module → module_info}``.
+    def _index_native_sources(self, roots: Iterable[str], converted_paths: Set[str],
+                              parsed: Dict[str, list],
+                              module_sources: Dict[str, str],
+                              max_files: int = MAX_NATIVE_INDEX_FILES,
+                              max_depth: int = MAX_NATIVE_INDEX_DEPTH) -> None:
+        """Phase 1 of the native-module index: parse, and record who owns what.
 
-        Each ``module_info`` is ``{"vars": {var → info}, "uses": [UseStmt, ...],
-        "structs": ..., "visibility": {var → "public"|"private"}}``.
-        Each ``info`` is ``{cpp_type, is_parameter, init_value, lit_type}``;
-        for PARAMETER constants ``init_value`` holds the inlined C++ literal
-        (``None`` when the initializer is not a scalar literal).  The ``uses``
-        list is the module's own USE statements, used by the caller to resolve
-        transitive re-exports down to their owning module.  ``visibility`` is
-        the per-name PRIVATE/PUBLIC visibility of the module's own
-        declarations, resolved by ``_var_visibility`` — the AST analogue of
-        ``module_visibility`` in ``_collect_module_vars``.
+        Records into the two accumulators the caller owns, so several search
+        TIERS (the converted units' own trees, then their parents — a module
+        defined in a SIBLING directory) can share one parse cache and one
+        name→file map instead of re-parsing each other's files.
 
-        ``warn`` enables degradation diagnostics: the directory-tree probe
-        (``_index_roots``) keeps silent because it scans unrelated candidate
-        files, but when a *needed* module's source is being resolved
-        (``_resolve``), a scan failure is a real degradation and is surfaced
-        as a WARNING carrying the source path.
+        ``module_sources`` keeps the FIRST file that defines a name, so a
+        duplicate module definition resolves exactly where the historical
+        search would have found it.  Only the winning files are lowered in
+        phase 2, so a duplicate cannot enter the shared context and shadow the
+        winner.
+
+        The walk is BOUNDED (``MAX_NATIVE_INDEX_DEPTH`` / ``_FILES``) and
+        reports ``W044`` when a bound stops it.  Tier 2 roots a walk at a
+        converted unit's PARENT, so an ordinary project layout puts a whole
+        source tree — or, for a deck in a scratch directory, the entire
+        filesystem under ``/tmp`` — inside the search radius.  Unbounded, that
+        is a silent hang: measured 244,131 Fortran files read and lexed with no
+        ``.cpp`` ever produced (round-20 audit, group C finding 4).  Reporting
+        is part of the fix, not a courtesy: a silently truncated walk is the
+        same defect with a smaller radius, because the pass would stop finding
+        modules and the resulting "no type info" would be blamed on a missing
+        module.
         """
         from src.lexer.lexer import FortranLexer
         from src.parser.parser import FortranParser
-        from src.ast_nodes import Module as _ASTModule, Declaration as _ASTDeclaration
-        from src.ast_nodes import UseStmt as _ASTUse
-        from src.ast_nodes import (
-            TypeDeclaration as _ASTType, StructureDeclaration as _ASTStructure,
-        )
 
-        result: Dict[str, Dict[str, Any]] = {}
+        n_indexed = 0
+        capped_files = False
+        capped_depth = False
+
+        for d in sorted(roots):
+            if not d or not os.path.isdir(d):
+                continue
+            base_depth = d.rstrip(os.sep).count(os.sep)
+            for root, dirs, filenames in os.walk(d):
+                if capped_files:
+                    break
+                if root.rstrip(os.sep).count(os.sep) - base_depth \
+                        >= max_depth:
+                    # Do not descend further, but keep scanning this level:
+                    # the cap should truncate the SEARCH SPACE, not starve the
+                    # level that happens to sit at the boundary.
+                    dirs[:] = []
+                    capped_depth = True
+                dirs.sort()
+                for fn in sorted(filenames):
+                    if n_indexed >= max_files:
+                        capped_files = True
+                        break
+                    path = os.path.join(root, fn)
+                    if not is_fortran_file(path) or path in converted_paths:
+                        continue
+                    if path in parsed:
+                        continue
+                    try:
+                        text = open(path, 'r', errors='replace').read()
+                        lexer = FortranLexer(text, path,
+                                             free_format=is_free_format(path))
+                        units = FortranParser(lexer.tokenize(), path).parse()
+                    except Exception as e:
+                        # The candidate never enters ``module_sources``, so
+                        # every USE of it degrades to "no type info".  Report
+                        # it, like the sibling ``_scan_external_module`` does
+                        # for the single-file path (W043) — a silent skip here
+                        # hides a module behind an unrelated parse failure.
+                        self._dc.warning(
+                            "W043", f"could not parse module source "
+                                    f"'{path}' — its exports degrade to no "
+                                    f"type info ({e})")
+                        continue
+                    parsed[path] = units
+                    n_indexed += 1
+                    # MODULE units ONLY: a SUBROUTINE/FUNCTION/PROGRAM unit
+                    # also has a ``name``, and recording it here would put a
+                    # procedure name in the module table — where a file walked
+                    # earlier could claim a name that a real MODULE elsewhere
+                    # owns, silently hiding that module's exports.
+                    for u in units:
+                        if getattr(u, 'node_type', None) is not NodeType.MODULE:
+                            continue
+                        mname = (getattr(u, 'name', '') or '').lower()
+                        if mname and mname not in module_sources:
+                            module_sources[mname] = path
+
+        if capped_files or capped_depth:
+            # Say what was NOT searched, and why.  A caller reading "module not
+            # found, no type info" needs to know the search was truncated
+            # rather than complete — otherwise a cap silently becomes a
+            # correctness bug.  The roots are named because the cap is a
+            # property of the SEARCH (tier 2 roots at a parent directory), not
+            # of the project.
+            _limits = []
+            if capped_depth:
+                _limits.append(f"depth {max_depth}")
+            if capped_files:
+                _limits.append(f"{max_files} files")
+            self._dc.warning(
+                "W044",
+                f"native-module index stopped at the {' and '.join(_limits)} "
+                f"limit after {n_indexed} file(s) — modules defined beyond "
+                f"that bound are not indexed and their exports degrade to no "
+                f"type info (searched from: "
+                f"{', '.join(sorted(r for r in roots if r))})")
+    @staticmethod
+    def _closure_sources(parsed: Dict[str, list], module_sources: Dict[str, str],
+                         seeds: Iterable[str]) -> Set[str]:
+        """Files defining a module REACHABLE from *seeds* through USE.
+
+        Phase 2 lowers the closure rather than every indexed file, and that is
+        a CORRECTNESS requirement, not an optimization.  The index spans
+        sibling directories (a module may live beside the converted unit, not
+        under it), so "every indexed file" can be thousands of unrelated
+        modules; lowering them into one shared context makes them collide
+        through Path A's GLOBAL module-variable scope — first declaration wins,
+        so an unrelated module's like-named variable supplies the type for
+        this one's.  Observed: a scalar ``integer :: x`` derived as an
+        ``f2c_r8`` array of extent ``(0)-(0)+1`` because some other test tree
+        declares an array ``x``.
+
+        The closure is exactly the set whose symbols must be mutually visible
+        (a selector's value may live in a module the used module itself USEs),
+        and nothing else can influence the result.
+        """
+        from src.ast_nodes import NodeType as _NT
+
+        uses_of: Dict[str, list] = {}
+        for path, units in parsed.items():
+            for u in units:
+                if getattr(u, 'node_type', None) is not _NT.MODULE:
+                    continue
+                mname = (getattr(u, 'name', '') or '').lower()
+                if not mname:
+                    continue
+                targets = []
+                for st in getattr(u, 'body', []):
+                    if getattr(st, 'node_type', None) is not _NT.USE:
+                        continue
+                    t = (getattr(st, 'module_name', '') or '').lower()
+                    if t:
+                        targets.append(t)
+                uses_of.setdefault(mname, targets)
+
+        seen: Set[str] = set()
+        stack = [s for s in seeds if s in module_sources]
+        while stack:
+            m = stack.pop()
+            if m in seen:
+                continue
+            seen.add(m)
+            for t in uses_of.get(m, []):
+                if t in module_sources and t not in seen:
+                    stack.append(t)
+        return {module_sources[m] for m in seen}
+
+    def _build_indexed(self, ctx: PassContext, parsed: Dict[str, list],
+                       module_sources: Dict[str, str],
+                       seeds: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+        """Derive the closure of *seeds* out of an already-indexed tree."""
+        wanted = self._closure_sources(parsed, module_sources, seeds)
+        return self._derive_native_modules(
+            {p: u for p, u in parsed.items() if p in wanted}, ctx)
+
+    def _build_native_module_index(self, ctx: PassContext, roots: Iterable[str],
+                                   converted_paths: Set[str],
+                                   seeds: Optional[Iterable[str]] = None
+                                   ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
+        """Both phases of the native-module index over one set of roots.
+
+        A native module's facts are not independent of its neighbours, so the
+        index has two phases:
+
+          Phase 1  parse every native source, recording which module each file
+                   defines (``_index_native_sources``);
+          Phase 2  lower the sources REACHABLE from *seeds* into ONE HIR
+                   context and run Path A's derivation chain over it
+                   (``_derive_native_modules``).
+
+        One shared context is the point.  A selector's VALUE may live in
+        another file (``mod_b`` says ``REAL(dp)`` and ``dp`` is declared in
+        ``mod_kinds``), so a per-file derivation cannot resolve it — that was
+        the D1 divergence, and the reason a bare ``ast_to_hir`` swap regressed
+        it.  Restricting that context to the closure is equally essential; see
+        ``_closure_sources``.
+
+        ``seeds`` are the module names to derive; ``None`` derives every
+        indexed module (correct only when the roots are already narrow).
+
+        Callers searching several tiers should call ``_index_native_sources``
+        per tier and ``_derive_native_modules`` once on the union, rather than
+        calling this per tier (which would derive the same context twice).
+
+        Returns ``(by_path, module_sources)``: ``by_path`` maps a native source
+        path to ``{module -> module_info}`` in the historical schema (so
+        consumers are unchanged), and ``module_sources`` maps module name to
+        the file that defines it.
+        """
+        parsed: Dict[str, list] = {}
+        module_sources: Dict[str, str] = {}
+        self._index_native_sources(roots, converted_paths, parsed,
+                                   module_sources)
+        if seeds is None:
+            wanted = set(module_sources.values())
+        else:
+            wanted = self._closure_sources(parsed, module_sources, seeds)
+        return self._derive_native_modules(
+            {p: u for p, u in parsed.items() if p in wanted},
+            ctx), module_sources
+
+    def _derive_native_modules(self, parsed: Dict[str, list],
+                               ctx: PassContext) -> Dict[str, Dict[str, Any]]:
+        """Lower every native source into ONE context and derive all modules."""
+        from src.passes.ast_to_hir import FortranASTToHIRPass
+        from src.passes.kind_resolution import KindResolutionPass
+        from src.passes.char_len_resolution import CharLenResolutionPass
+        from src.passes.type_decl_pass import TypeDeclPass
+        import dataclasses as _dc
+
+        def _to_dict(o: Any) -> Any:
+            if _dc.is_dataclass(o):
+                d = {'__type__': type(o).__name__}
+                for f in _dc.fields(o):
+                    d[f.name] = _to_dict(getattr(o, f.name))
+                return d
+            if isinstance(o, (list, tuple)):
+                return [_to_dict(x) for x in o]
+            return o
+
+        sub = ctx.__class__()
+        # This context must see the SAME compilation configuration as the
+        # session, or every implied width comes out wrong: a bare
+        # ``PassContext()`` defaults to int_width 4 / real_width 8, so under
+        # -i8 a module's ``INTEGER`` would be derived as 4 bytes and under -r4
+        # its ``REAL`` as 8 — a silent ABI mismatch against the native Fortran
+        # that actually defines the storage.  The historical single-file
+        # scanner read these from the session ctx; the shared context is
+        # configured from it for the same reason.
+        sub.int_width = ctx.int_width
+        sub.real_width = ctx.real_width
+        sub.fortran_compiler = ctx.fortran_compiler
+        sub.name_suffix = ctx.name_suffix
+        sub.fno_automatic = ctx.fno_automatic
+        # A native module's declarations carry the NATIVE ABI layout: a struct
+        # a module variable is typed by is cross-unit shared, so its field
+        # offsets must mirror the Fortran compiler regardless of session mode.
+        sub.mixed_build = True
+        files = [{'status': 'ok', 'source_path': path, 'id': path,
+                  'units': [_to_dict(u) for u in units]}
+                 for path, units in parsed.items()]
+        if not files:
+            return {}
+        FortranASTToHIRPass().run(sub, {'files': files})
+        if not sub.hir_units:
+            return {}
+
+        module_vars, module_visibility = self._collect_module_vars(
+            sub.hir_units, sub)
+        sub.module_vars = module_vars
+        # Path A's remaining chain, in the real pipeline's order.  The kind and
+        # length resolvers read the SHARED symbol table, which is exactly why
+        # this must be one context: their inputs may be declared in another
+        # file.
+        #
+        # A failure here is NOT swallowed: these passes are a degradation
+        # path, not an optional extra.  Skipping one leaves every selector it
+        # resolves at its DEFAULT — a silent wrong-width module that would
+        # then be consumed as fact.  It is reported and the derivation
+        # abandons the whole context, which is the same "degrade to no type
+        # info" contract the callers already handle (the module's exports
+        # become empty rather than wrong).
+        for _p in (KindResolutionPass(), CharLenResolutionPass(),
+                   TypeDeclPass()):
+            try:
+                _p.run(sub, {})
+            except Exception as _e:
+                self._dc.warning(
+                    "W048",
+                    f"native-module derivation: {type(_p).__name__} failed "
+                    f"({_e}) — module type info is unavailable for "
+                    f"{len(sub.hir_units)} native unit(s) rather than "
+                    f"silently defaulted")
+                return {}
+        # Re-read after resolution: the resolvers rewrite the HIR types in
+        # place, so the pre-resolution snapshot above is stale.
+        module_vars, module_visibility = self._collect_module_vars(
+            sub.hir_units, sub)
+        struct_defs = getattr(sub, 'struct_defs', None) or {}
+
+        by_path: Dict[str, Dict[str, Any]] = {}
+        by_file: Dict[str, list] = {}
+        for hu in sub.hir_units:
+            if hu.kind != HirUnitKind.MODULE:
+                continue
+            mname = (hu.name or '').lower()
+            if not mname:
+                continue
+            # A struct a module variable is typed by is produced per FILE
+            # (``TypeDeclPass`` keys ``struct_defs`` by file id).  Only THIS
+            # file's structs may enter this module's export set — handing it
+            # every struct in the session would leak an unrelated module's
+            # type into the USE chain and let a name collision pick the wrong
+            # body.
+            structs_by_name = {
+                sd.name.lower(): sd
+                for sd in struct_defs.get(hu.file_id, [])
+            }
+            vars_: Dict[str, Dict[str, Any]] = {}
+            # A module's own PARAMETERs, already rendered, in DECLARATION
+            # ORDER — the folding table for a chained definition
+            # (``total = base * 21``).  Without it the constant has no value,
+            # the consumer treats it as an ordinary module variable, and the
+            # generated reference to ``F2C_ABI_MODULE(mod, name)`` does not
+            # link (no symbol exists for a named constant).  This is the
+            # native-module counterpart of the same table
+            # ``_build_converted_module_exports`` seeds for a converted
+            # module — the constants are rendered here rather than there only
+            # because a native module's facts are derived in this context.
+            param_values: Dict[str, str] = {}
+            for info in module_vars.get(mname, []):
+                vname = info.get('name') or ''
+                if not vname:
+                    continue
+                cpp_type = info.get('cpp_type')
+                # A PARAMETER is a named constant Fortran inlines (no link
+                # symbol), so its value must reach the consumer as a RENDERED
+                # C++ LITERAL — never the HIR expression this derivation
+                # carries.  ``init_value`` is the same authority the converted
+                # path uses (``_hir_param_init_to_cpp``).
+                is_param = bool(info.get('is_parameter'))
+                init_str, lit_type = None, ""
+                if is_param:
+                    init_str, lit_type = self._hir_param_init_to_cpp(
+                        info.get('init_value'), param_values)
+                    # A SCALAR constant seeds the folding table for the
+                    # module's later constants.  A PARAMETER ARRAY does not:
+                    # its ``{...}`` initializer is not a scalar value, and
+                    # folding a reference to it would corrupt the expression.
+                    if init_str is not None \
+                            and not isinstance(cpp_type, CppArrayType):
+                        param_values[vname] = init_str
+                vars_[vname] = {
+                    'cpp_type': cpp_type,
+                    'is_parameter': is_param,
+                    'init_value': init_str,
+                    'lit_type': lit_type,
+                    'kind_name': '',
+                    'length_name': '',
+                    'length_expr': None,
+                    'length_inquiry': False,
+                }
+            uses = [st for st in getattr(hu, 'body', [])
+                    if isinstance(st, HirUseStmt)]
+            # A PRIVATE module procedure is inaccessible to USE association
+            # (F2018 8.4.1.2), so it never enters the export set — the same
+            # visibility rule the variables get, through the same authority.
+            explicit_public = {n.lower() for n in hu.public_names}
+            explicit_private = {n.lower() for n in hu.private_names}
+            procs = []
+            for c in getattr(hu, 'contains', []):
+                pname = (getattr(c, 'name', '') or '').lower()
+                if not pname:
+                    continue
+                if self._var_visibility(
+                        pname, False, False, hu.private_default,
+                        explicit_public, explicit_private) == "private":
+                    continue
+                procs.append(pname)
+            by_file.setdefault(hu.file_id, []).append({
+                'name': mname,
+                'vars': vars_,
+                'uses': uses,
+                'structs': structs_by_name,
+                'visibility': {k.lower(): v for k, v in
+                               (module_visibility.get(mname) or {}).items()},
+                'procs': procs,
+            })
+        for path, infos in by_file.items():
+            by_path[path] = {i['name']: i for i in infos}
+        return by_path
+
+    def _scan_module_file(self, path: str, ctx: PassContext,
+                          warn: bool = False) -> Dict[str, Dict[str, Any]]:
+        """Derive ONE native module file's facts through Path A.
+
+        The single-file entry point, used for a source the two-phase index did
+        not reach (it walks the converted units' trees; a module outside them
+        is still resolvable when a USE names it).  It is the same derivation as
+        the index — ``lex + parse -> ast_to_hir -> _collect_module_vars +
+        KindResolutionPass + CharLenResolutionPass + TypeDeclPass`` — just over
+        one file, so a file reached this way cannot yield different facts than
+        the same file reached through the index.
+
+        Limitation: a single file cannot resolve a selector declared in
+        ANOTHER file (see ``_derive_native_modules``); a selector that stays
+        unresolved keeps its default width here.  A file whose selectors are
+        cross-file must be reached through the index.
+
+        Returns ``{module -> module_info}`` in the shared 7-key schema.
+        """
+        from src.lexer.lexer import FortranLexer
+        from src.parser.parser import FortranParser
+
         try:
-            with open(path, 'r', errors='replace') as f:
-                text = f.read()
+            text = open(path, 'r', errors='replace').read()
         except OSError:
             if warn:
                 self._dc.warning(
                     "W042", f"could not read external module source "
                             f"'{path}' — its exports degrade to no type info")
-            return result
-        flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
-                                 compiler=ctx.fortran_compiler, mixed_build=True)
+            return {}
         try:
             lexer = FortranLexer(text, path, free_format=is_free_format(path))
-            tokens = lexer.tokenize()
-            units = FortranParser(tokens, path).parse()
+            units = FortranParser(lexer.tokenize(), path).parse()
         except Exception:
             if warn:
                 self._dc.warning(
                     "W043", f"could not parse external module source "
                             f"'{path}' — its exports degrade to no type info")
-            return result
-        for unit in units:
-            if not isinstance(unit, _ASTModule):
-                continue
-            mname = (getattr(unit, 'name', '') or '').lower()
-            if not mname:
-                continue
-            vars_: Dict[str, Any] = {}
-            uses: List[Any] = []
-            structs: Dict[str, CppStructDef] = {}
-            # Unresolved kind selectors (REAL(DOUBLE)) of derived-type members
-            # — the single-file scanner cannot fold a USE-imported symbol, so
-            # it records the raw member info here and the caller resolves it
-            # against the assembled export set (see ``_resolve_struct_kinds``).
-            struct_kinds: Dict[str, Dict[str, Dict[str, Any]]] = {}
-            # Unresolved CHARACTER length specifiers of derived-type members
-            # (``CHARACTER(LEN=JCARD_LEN)``) — the same deferred-resolution
-            # contract as ``struct_kinds``, for lengths (see
-            # ``_resolve_struct_char_lens``).
-            struct_char_lens: Dict[str, Dict[str, Dict[str, Any]]] = {}
-            # Per-name PRIVATE/PUBLIC visibility (the AST analogue of the
-            # converted-module ``module_visibility`` computed by
-            # ``_collect_module_vars``) — the external-module export set
-            # must exclude PRIVATE entities, which are inaccessible to USE
-            # association (gap_bare_use_imports_private_var).
-            default_private = bool(getattr(unit, 'private_default', False))
-            explicit_public = {n.lower() for n in
-                               getattr(unit, 'public_names', [])}
-            explicit_private = {n.lower() for n in
-                                getattr(unit, 'private_names', [])}
-            visibility: Dict[str, str] = {}
-            for stmt in getattr(unit, 'body', []):
-                if isinstance(stmt, _ASTUse):
-                    uses.append(stmt)
-                    continue
-                if isinstance(stmt, (_ASTType, _ASTStructure)):
-                    try:
-                        sdef = self._ast_struct_def_to_cpp(stmt, flags)
-                    except Exception:
-                        # Same best-effort contract as the variable loop below:
-                        # an unmappable member degrades to "no struct" — the
-                        # extern declaration then references a bare type name
-                        # and fails loudly at C++ compile time, never silently.
-                        if warn:
-                            self._dc.warning(
-                                "W044",
-                                f"could not map derived type in external "
-                                f"module source '{path}' — degrading to no "
-                                f"struct (a bare type name fails loudly at "
-                                f"C++ compile time if referenced)")
-                        sdef = None
-                    if sdef is not None:
-                        structs[sdef.name.lower()] = sdef
-                        sk = self._ast_struct_kinds(stmt)
-                        if sk:
-                            struct_kinds[sdef.name.lower()] = sk
-                        scl = self._ast_struct_char_lens(stmt)
-                        if scl:
-                            struct_char_lens[sdef.name.lower()] = scl
-                    continue
-                if not isinstance(stmt, _ASTDeclaration):
-                    continue
-                stmt_attrs = [a.upper() for a in getattr(stmt, 'attributes', []) or []]
-                for vi in getattr(stmt, 'variables', []):
-                    vname = (getattr(vi, 'name', '') or '').lower()
-                    if not vname:
-                        continue
-                    visibility[vname] = self._var_visibility(
-                        vname, "PRIVATE" in stmt_attrs, "PUBLIC" in stmt_attrs,
-                        default_private, explicit_public, explicit_private)
-                    dims = list(getattr(vi, 'dimension', []) or stmt.dimension or [])
-                    # Derived-type names are case-insensitive in Fortran, but
-                    # the re-emitted C++ struct is lower-cased (see
-                    # _ast_struct_def_to_cpp), so normalize the reference here —
-                    # the external-module name-resolution analogue of the
-                    # case-folding ast_to_hir / symbol_collector / type_decl_pass
-                    # do for converted modules.  Without this the extern
-                    # declaration names an UPPER-CASE spelling that no struct
-                    # defines (gap_derived_type_case_mismatch).
-                    var_type = stmt.var_type or ""
-                    if var_type.upper().startswith("TYPE(") \
-                            and var_type.upper().endswith(")"):
-                        # Inner name extraction — no magic indices on the
-                        # TYPE(...) spelling.
-                        _tname = re.match(r'TYPE\((.*)\)', var_type, re.I)
-                        if _tname:
-                            var_type = f"TYPE({_tname.group(1).strip().lower()})"
-                    try:
-                        cpp_type = fortran_to_cpp_type(
-                            FortranType.from_decl(var_type, stmt.kind,
-                                                  stmt.length, dims,
-                                                  deferred=bool(getattr(
-                                                      stmt, 'length_deferred', False))),
-                            flags)
-                    except Exception:
-                        if warn:
-                            self._dc.warning(
-                                "W045",
-                                f"could not map external module variable "
-                                f"'{vname}' in '{path}' — it degrades to no "
-                                f"type info")
-                        continue
-                    if cpp_type is None or is_void_cpp_type(cpp_type):
-                        continue
-                    # Deferred-shape (``:`` bounds) module variables are
-                    # ALLOCATABLE/POINTER arrays → native-Fortran descriptor.
-                    deferred = any(
-                        (isinstance(d, str) and d.strip() == ':')
-                        or (isinstance(d, (list, tuple)) and ':' in d)
-                        for d in dims)
-                    if (deferred and isinstance(cpp_type, CppArrayType)
-                            and not cpp_type.is_assumed_shape):
-                        cpp_type = CppArrayType(
-                            element_type=cpp_type.element_type,
-                            extents=list(cpp_type.extents),
-                            lower_bounds=list(cpp_type.lower_bounds),
-                            is_c_array=cpp_type.is_c_array,
-                            is_assumed_size=cpp_type.is_assumed_size,
-                            is_assumed_shape=True,
-                            view_base=cpp_type.view_base)
-                    # A PARAMETER (compile-time) constant emits no link-time
-                    # symbol — Fortran inlines it at every use site.  Record
-                    # its literal value so lowering can inline it instead of
-                    # emitting an extern reference (which would be unresolved).
-                    is_param = (getattr(stmt, 'var_type', '') or '').upper() == "PARAMETER" \
-                        or "PARAMETER" in stmt_attrs
-                    init_str = None
-                    lit_type = ""
-                    if is_param:
-                        init_str, lit_type = self._ast_param_init_to_cpp(
-                            getattr(vi, 'initial_value', None))
-                        lit_type = self._normalize_param_lit_type(
-                            cpp_type, lit_type)
-                    # A CHARACTER length specifier the parser could not fold
-                    # (a USE-imported named constant, or the target of a
-                    # ``LEN()`` inquiry) is carried forward — the single-file
-                    # scanner cannot resolve it, but the caller assembles the
-                    # transitive export set and resolves it there (the
-                    # native-module analogue of CharLenResolutionPass).
-                    length_name = (getattr(stmt, 'length_name', '') or '').lower()
-                    vars_[vname] = {
-                        "cpp_type": cpp_type,
-                        "is_parameter": is_param,
-                        "init_value": init_str,
-                        "lit_type": lit_type,
-                        "length_name": length_name,
-                        "length_inquiry": bool(getattr(stmt, 'length_inquiry', False)),
-                        "length_expr": getattr(stmt, 'length_expr', None),
-                    }
-            # Module procedures (CONTAINS subprograms) are callable from a
-            # using unit exactly like module variables are referenceable: a
-            # native-Fortran module procedure's linker symbol is the
-            # Fortran-mangled ``F2C_ABI_MODULE(module, proc)`` symbol, so a
-            # converted caller must know the procedure's owning module to
-            # mangle the call (gap_char_dummy_shadow_module_array: the
-            # CONTAINS dummy shadowed the module array, and the forwarded
-            # CALL to the module's own ``callee`` lowered to the bare
-            # ``F2C_ABI_PROC`` spelling → ``callee_`` undefined).  PRIVATE
-            # module procedures are inaccessible to USE association (F2018
-            # 8.4.1.2), so they never enter the export set — the same
-            # visibility rule as the variables.
-            procs: List[str] = []
-            for proc in getattr(unit, 'contains', []):
-                pname = (getattr(proc, 'name', '') or '').lower()
-                if not pname:
-                    continue
-                if self._var_visibility(
-                        pname, False, False, default_private,
-                        explicit_public, explicit_private) == "private":
-                    continue
-                procs.append(pname)
-            result[mname] = {"vars": vars_, "uses": uses, "structs": structs,
-                             "struct_kinds": struct_kinds,
-                             "struct_char_lens": struct_char_lens,
-                             "visibility": visibility, "procs": procs}
-        return result
+            return {}
+        return self._derive_native_modules({path: units}, ctx).get(path, {})
 
-    @staticmethod
-    def _ast_struct_char_lens(tdecl) -> Dict[str, Dict[str, Any]]:
-        """Collect derived-type members whose CHARACTER length is a symbol.
-
-        The single-file scanner cannot fold a USE-imported length
-        (``CHARACTER(LEN=JCARD_LEN)``), so it records every such member's raw
-        declaration info here; the caller (``_resolve_struct_char_lens``)
-        resolves the length against the assembled export set and re-maps the
-        member with ``derived_type_member_to_cpp_member``.  Returns
-        ``{member_name → info}`` — empty when no member carries an unresolved
-        length symbol.
-        """
-        lengths: Dict[str, Dict[str, Any]] = {}
-        for m in getattr(tdecl, 'members', []) or []:
-            ln = (getattr(m, 'length_name', '') or '').lower()
-            lx = getattr(m, 'length_expr', None)
-            if not ln and lx is None:
-                continue
-            lengths[(getattr(m, 'name', '') or '').lower()] = {
-                "length_name": ln,
-                "length_inquiry": bool(getattr(m, 'length_inquiry', False)),
-                "length_expr": lx,
-                "var_type": getattr(m, 'var_type', ''),
-                "char_len": getattr(m, 'char_len', 0),
-                "dimension": list(getattr(m, 'dimension', []) or []),
-                "initial_value": getattr(m, 'initial_value', None),
-                "is_pointer": bool(getattr(m, 'is_pointer', False)),
-                "is_allocatable": bool(getattr(m, 'is_allocatable', False)),
-            }
-        return lengths
-
-    @staticmethod
-    def _ast_struct_kinds(tdecl) -> Dict[str, Dict[str, Any]]:
-        """Collect derived-type members whose kind selector is a symbol.
-
-        The single-file scanner cannot fold a USE-imported kind (``REAL(DOUBLE)``),
-        so it records every such member's raw declaration info here; the
-        caller (``_resolve_struct_kinds``) resolves the kind against the
-        assembled export set and re-maps the member with
-        ``derived_type_member_to_cpp_member``.  Returns ``{member_name →
-        info}`` — empty when no member carries an unresolved kind symbol.
-        """
-        kinds: Dict[str, Dict[str, Any]] = {}
-        for m in getattr(tdecl, 'members', []) or []:
-            kn = (getattr(m, 'kind_name', '') or '').lower()
-            if not kn:
-                continue
-            kinds[(getattr(m, 'name', '') or '').lower()] = {
-                "kind_name": kn,
-                "var_type": getattr(m, 'var_type', ''),
-                "char_len": getattr(m, 'char_len', 0),
-                "dimension": list(getattr(m, 'dimension', []) or []),
-                "initial_value": getattr(m, 'initial_value', None),
-                "is_pointer": bool(getattr(m, 'is_pointer', False)),
-                "is_allocatable": bool(getattr(m, 'is_allocatable', False)),
-            }
-        return kinds
-
-    @staticmethod
-    def _ast_struct_def_to_cpp(tdecl, flags) -> Optional[CppStructDef]:
-        """Map an AST ``TYPE``/``STRUCTURE`` block to a ``CppStructDef``.
-
-        The member mapping is shared with ``TypeDeclPass`` (converted modules)
-        via ``derived_type_member_to_cpp_member``: a ``TypeMember`` and a
-        ``HirStructureMember`` carry the same fields, so the native-Fortran and
-        converted representations of a derived type lower byte-identically.
-        """
-        name = (getattr(tdecl, 'name', '') or '').lower()
-        if not name:
-            return None
-        members = [
-            derived_type_member_to_cpp_member(m, flags)
-            for m in (getattr(tdecl, 'members', []) or [])
-        ]
-        return CppStructDef(name=name, members=members)
-
-    def _build_converted_module_exports(self, h_units, module_vars,
-                                        external_module_vars,
-                                        module_visibility) -> dict:
+    def _build_converted_module_exports(self, h_units: List[HirUnit],
+                                        module_vars: Dict[str, List[Dict]],
+                                        external_module_vars: Dict[str, Dict[str, Any]],
+                                        module_visibility: Dict[str, Dict[str, str]]
+                                        ) -> Dict[str, Dict[str, dict]]:
         """Transitive public-entity set of each CONVERTED module.
 
         A module's public entities are its own declarations PLUS every
@@ -1504,7 +1724,7 @@ class ModuleUsePass(Pass):
         return exports
 
     @staticmethod
-    def _use_imports_name(use, var: str) -> bool:
+    def _use_imports_name(use: HirUseStmt, var: str) -> bool:
         """True when a USE statement makes ``var`` accessible in the using unit.
 
         For an ``ONLY:`` list only the listed/renamed original names are
@@ -1520,30 +1740,7 @@ class ModuleUsePass(Pass):
             return var in {orig.lower() for (_local, orig) in rename_pairs}
         return True
 
-    def _ast_param_init_to_cpp(self, init_node) -> Tuple[Optional[str], str]:
-        """Render a PARAMETER initializer (AST) to ``(C++ literal, lit_type)``.
-
-        Only scalar literals and simple unary negation are inlined — anything
-        more complex (binary expressions, intrinsic calls, array constructors)
-        returns ``(None, "")`` so the caller keeps the historical extern path
-        (a loud link failure) instead of emitting a wrong constant.
-        """
-        from src.ast_nodes import Literal as _ASTLiteral, UnaryOp as _ASTUnaryOp
-        if init_node is None:
-            return None, ""
-        if isinstance(init_node, _ASTUnaryOp):
-            if (init_node.op or "").strip() != "-":
-                return None, ""
-            inner_str, lit_type = self._ast_param_init_to_cpp(init_node.operand)
-            if inner_str is None or inner_str.startswith("-"):
-                return None, ""
-            return "-" + inner_str, lit_type
-        if not isinstance(init_node, _ASTLiteral):
-            return None, ""
-        return self._param_init_literal_to_cpp(
-            init_node.lit_type, init_node.value)
-
-    def _hir_param_init_to_cpp(self, init_expr,
+    def _hir_param_init_to_cpp(self, init_expr: Optional[HirExpr],
                                param_values: Optional[Dict[str, str]] = None
                                ) -> Tuple[Optional[str], str]:
         """Render a PARAMETER initializer (HIR) to ``(C++ literal, lit_type)``.
@@ -1570,13 +1767,12 @@ class ModuleUsePass(Pass):
         return init_str, self._infer_hir_param_lit_type(init_expr)
 
     @staticmethod
-    def _infer_hir_param_lit_type(expr) -> str:
-        """Infer the initializer's own Fortran kind for ABI normalization.
+    def _infer_hir_param_lit_type(expr: Optional[HirExpr]) -> str:
+        """Classify the initializer's own Fortran kind.
 
-        The DECLARATION's storage type (``cpp_type``) is the semantic
-        authority for a named constant's kind (see
-        ``_normalize_param_lit_type``); this helper only classifies the
-        initializer's own kind so the normalization has a starting point.
+        The declaration's storage type is the semantic authority for a named
+        constant; this only labels the initializer so ``literal_to_cpp`` can
+        render its value (a ``REAL`` and a ``DOUBLE`` literal render the same).
         """
         if isinstance(expr, HirLiteral):
             return (expr.lit_type or "").upper()
@@ -1600,30 +1796,32 @@ class ModuleUsePass(Pass):
             return None, ""
         return rendered, (lit_type or "").upper()
 
-    @staticmethod
-    def _normalize_param_lit_type(cpp_type, lit_type: str) -> str:
-        """Map a PARAMETER's inlined-literal kind to its DECLARED storage type.
+    def _use_imported_names(self, stmt: HirUseStmt, mod_vars: List[Dict],
+                            visibility: Dict[str, str],
+                            rename_owner: Optional[Dict[Tuple[str, str], str]] = None
+                            ) -> Tuple[List[str], Dict[str, str]]:
+        """Compute imported names and rename updates for one USE statement.
 
-        A named constant's storage is its declaration's ``cpp_type``, not the
-        initializer literal's own kind: ``REAL*8, PARAMETER :: ONE = 1.0D0``
-        declares an 8-byte constant, but the ``1.0D0`` literal is a DOUBLE
-        PRECISION value (16 bytes under gfortran -r8).  Inlining with the
-        literal kind (``lit_type="DOUBLE"``) widens the ABI temporary to
-        ``f2c_double`` (16B) while a REAL*8 dummy reads ``f2c_r8`` (8B) —
-        the high bytes are garbage (gap_module_const_scalar_arg i8 DIFF).
-        The declaration is the semantic authority for the constant's
-        storage; the literal kind only selects the C++ literal text.
+        When *rename_owner* is given, every ``local => original`` pair is
+        recorded against this USE's module, so lowering can tell WHICH module
+        an alias denotes — the question ``module_proc_map`` (original name →
+        module) cannot answer when two modules export the same original name.
         """
-        if isinstance(cpp_type, CppFundamentalType):
-            if cpp_type.name == REAL8_CPP_TYPE:
-                return "REAL"
-            if cpp_type.name == DOUBLE_CPP_TYPE:
-                return "DOUBLE"
-        return lit_type
-
-    def _use_imported_names(self, stmt, mod_vars, visibility) -> tuple:
-        """Compute imported names and rename updates for one USE statement."""
         rename_pairs = stmt.rename_pairs
+        if rename_owner is not None and stmt.module_name:
+            _owner = stmt.module_name.lower()
+            for _l, _o in rename_pairs:
+                # An ``ONLY:`` list is parsed into identity pairs
+                # (``only: tset`` -> ('tset', 'tset')), which are not
+                # renames: the name is imported under its own spelling and
+                # every consumer already resolves it the ordinary way.
+                # Recording them here made the alias path claim ordinary
+                # imports and emit a second declaration for a name that
+                # already had one (round-20 C-3 follow-up: 8 remaining
+                # CPP_BUILD_FAIL, all plain ``only:`` lists).
+                if _l.lower() == _o.lower():
+                    continue
+                rename_owner[(_l.lower(), _o.lower())] = _owner
 
         def _is_public(mv_name: str) -> bool:
             return visibility.get(mv_name, "public") != "private"
@@ -1663,7 +1861,7 @@ class ModuleUsePass(Pass):
                         if _is_public(mv["name"])]
         return imported, rename_updates
 
-    def _detect_use_cycles(self, h_units) -> List[List[str]]:
+    def _detect_use_cycles(self, h_units: List[HirUnit]) -> List[List[str]]:
         """Detect USE dependency cycles between MODULE units.
 
         Builds a directed graph module → {modules it USEs}, then runs DFS

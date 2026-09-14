@@ -48,7 +48,7 @@ def test_gfortran_offset_negative_total_minus_one():
 #include "runtime/fortran_descriptor.h"
 #include <cstdio>
 int main() {
-    f2c::fortran_array<f2c_real, 2> g;
+    f2c::fortran_array<f2c_r4, 2> g;
     g.resize(2, 2);
     std::printf("offset=%td size=%td\n", g.offset, g.size());
     g(1, 1) = 10;
@@ -72,7 +72,7 @@ def test_ifort_base_addr_and_flags():
 #include "runtime/fortran_descriptor.h"
 #include <cstdio>
 int main() {
-    f2c::fortran_array<f2c_real, 2> g;
+    f2c::fortran_array<f2c_r4, 2> g;
     g.resize(2, 2);
     std::printf("flags=%td rank=%td size=%td\n",
                 g._flags, g._rank, g.size());

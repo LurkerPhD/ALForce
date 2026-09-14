@@ -9,6 +9,7 @@ import pytest
 from src.cpp_ir.nodes import (
     CppTranslationUnit, CppExternBlock, CppFunction, CppCompound,
     CppVarDecl, CppGoto, CppLabel, CppFor, CppIf, CppSwitch, CppCase,
+    CppWhile,
     CppParam, CppGlobalVar,
 )
 from src.cpp_ir.cpp_types import CppFundamentalType
@@ -141,3 +142,63 @@ class TestValidateTranslationUnit:
         assert "V005" in codes
 
 
+
+
+# ── V001 must see EVERY statement container ──────────────────────
+
+class TestLabelTraversalCoversEveryContainer:
+    """An orphan goto must be found wherever it sits.
+
+    Round-20 audit (group D, finding 2): ``_collect`` recursed into
+    CppCompound / CppFor / CppIf / CppSwitch but not CppWhile, so a goto inside
+    a DO WHILE body was invisible to V001 — the check silently did not run for
+    a whole statement class.  Measured before the fix: an orphan goto fired
+    V001 at top level and inside For/If/Switch, and was MISSED inside While.
+
+    Each container is tested with the same orphan goto so a new container type
+    that is added without updating the walker fails here rather than becoming
+    an unchecked hole.
+    """
+
+    ORPHAN = 99   # no matching CppLabel anywhere
+
+    def _codes(self, stmt):
+        diags = validate_translation_unit(_tu(_func(body=[stmt])))
+        return {d.code for d in diags}
+
+    def test_top_level(self):
+        assert "V001" in self._codes(CppGoto(label=self.ORPHAN))
+
+    def test_inside_compound(self):
+        assert "V001" in self._codes(
+            CppCompound(stmts=[CppGoto(label=self.ORPHAN)]))
+
+    def test_inside_for(self):
+        assert "V001" in self._codes(
+            CppFor(init="int i=0", incr="++i", body=[CppGoto(label=self.ORPHAN)]))
+
+    def test_inside_if(self):
+        assert "V001" in self._codes(
+            CppIf(then_body=[CppGoto(label=self.ORPHAN)]))
+
+    def test_inside_if_else(self):
+        assert "V001" in self._codes(
+            CppIf(else_body=[CppGoto(label=self.ORPHAN)]))
+
+    def test_inside_switch_case(self):
+        assert "V001" in self._codes(
+            CppSwitch(cases=[CppCase(value="1", body=[CppGoto(label=self.ORPHAN)])]))
+
+    def test_inside_while(self):
+        """The audited hole: a goto in a DO WHILE body."""
+        assert "V001" in self._codes(
+            CppWhile(body=[CppGoto(label=self.ORPHAN)])), (
+            "V001 did not fire for an orphan goto inside CppWhile — the walker "
+            "does not cover that container, so the label check does not run "
+            "for DO WHILE bodies")
+
+    def test_matched_label_stays_clean(self):
+        """The control: goto + matching label reports nothing, in While too."""
+        stmt = CppWhile(body=[CppGoto(label=7), CppLabel(label=7)])
+        assert "V001" not in validate_translation_unit(
+            _tu(_func(body=[stmt]))) and True

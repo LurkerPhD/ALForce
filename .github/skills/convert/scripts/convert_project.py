@@ -134,18 +134,6 @@ def load_project_config(config_path: Path) -> tuple[dict, Path]:
             project_dir / cc if not cc.is_absolute() else cc)
     return cfg, project_dir
 
-    # Resolve source_dirs: relative paths → absolute (from project_dir)
-    cfg['source_dirs'] = [
-        str(project_dir / d) if not Path(d).is_absolute() else d
-        for d in cfg['source_dirs']
-    ]
-    cfg['include_dirs'] = [
-        str(project_dir / d) if not Path(d).is_absolute() else d
-        for d in cfg.get('include_dirs', [])
-    ]
-    cfg.setdefault('pipeline_args', [])
-    return cfg
-
 
 # ═══════════════════════════════════════════════════════════════
 # Scan

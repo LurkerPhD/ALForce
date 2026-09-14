@@ -11,7 +11,9 @@ ctx.assumed_char_params, etc.
 
 from __future__ import annotations
 import re
-from typing import Dict, Set, Optional
+from typing import AbstractSet, Any, Dict, Optional, Set
+
+from src.symbol_table import ScopedSymbolTable
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.passes.hir_utils import collect_hir_var_names
@@ -21,6 +23,10 @@ from src.hir.nodes import (
     HirUnit, HirCall, HirCallArg,
     HirFunctionCall, HirExpr, HirVariable, HirLiteral,
     HirArrayRef,
+    # The shared authority for "which attributes hold a sub-expression" —
+    # re-exported by hir_utils; defined beside the dataclasses in the HIR
+    # layer, which is where the node shape is owned.
+    HIR_EXPR_CHILD_ATTRS, HIR_EXPR_ITEM_ATTRS, CONSTRUCT_BODY_ATTRS,
 )
 
 
@@ -92,7 +98,9 @@ class CallABIClassifierPass(Pass):
 
         return PassResult.success(input_data)
 
-    def _classify_unit(self, hu: HirUnit, gs, unit_names, all_params, ac_index, char_index) -> None:
+    def _classify_unit(self, hu: HirUnit, gs: ScopedSymbolTable, unit_names: Set[str],
+                       all_params: Dict[str, Set[str]], ac_index: Dict[str, Set[int]],
+                       char_index: Dict[str, Dict[int, int]]) -> None:
         # Resolve symbols against this unit's own scope (innermost-first) so a
         # same-named variable in an unrelated unit cannot skew the ABI class
         # (flat-table pollution, see scope_nested).
@@ -115,9 +123,12 @@ class CallABIClassifierPass(Pass):
             self._classify_unit(contained, gs, unit_names, all_params,
                                 ac_index, char_index)
 
-    def _classify_stmt(self, node, gs, unit_names, current_params, current_name,
-                          all_params, ac_index, char_index, entry_names: set = None,
-                          local_var_refs: set = frozenset()) -> None:
+    def _classify_stmt(self, node: Any, gs: ScopedSymbolTable, unit_names: Set[str],
+                          current_params: Set[str], current_name: str,
+                          all_params: Dict[str, Set[str]], ac_index: Dict[str, Set[int]],
+                          char_index: Dict[str, Dict[int, int]],
+                          entry_names: Optional[Set[str]] = None,
+                          local_var_refs: AbstractSet[str] = frozenset()) -> None:
         if isinstance(node, (HirCall, HirFunctionCall)):
             # Array-element reference modeled as HirFunctionCall (Fortran
             # ``name(expr)`` ambiguity): not a procedure call — do not
@@ -139,8 +150,12 @@ class CallABIClassifierPass(Pass):
         # branches are reached the same way through `cases` — each HirCase
         # carries its own `body` — and `default_body` holds the CASE DEFAULT
         # block, so CALL statements there are classified too).
-        for attr in ('body', 'then_body', 'else_body', 'else_if_blocks',
-                     'cases', 'default_body'):
+        # Through the shared authority (src/hir/nodes.py): a private list here
+        # omitted `elsewhere`, so a CHARACTER actual in an ELSEWHERE branch
+        # was left unclassified — no hidden length slot — while the count
+        # side (call_counts) had the same gap, so the two agreed on a WRONG
+        # convention rather than failing to build (round-21 audit, H-2).
+        for attr in CONSTRUCT_BODY_ATTRS:
             for s in getattr(node, attr, []) or []:
                 self._classify_stmt(s, gs, unit_names,
                                     current_params, current_name, all_params,
@@ -159,16 +174,27 @@ class CallABIClassifierPass(Pass):
         # computed GOTO / WHERE mask is a call in expression context just
         # like a binary-op operand, and its CHARACTER actuals need the same
         # hidden-length classification.
-        for attr in ('left', 'right', 'operand', 'target', 'start', 'end',
-                     'step', 'base', 'condition', 'expression',
-                     'while_condition', 'computed_expr', 'mask'):
+        # The attribute list is the shared authority (src/hir/nodes.py) — see
+        # the note there.  It used to be spelled out here and omitted the I/O
+        # attributes, so ``PRINT *, FF(C)`` classified no CHARACTER actual
+        # while ``X = FF(C)`` did: the I/O-statement call emitted one ABI slot
+        # against a two-slot declaration (round-20 audit, group C finding 2).
+        for attr in HIR_EXPR_CHILD_ATTRS + HIR_EXPR_ITEM_ATTRS:
             child = getattr(node, attr, None)
-            if isinstance(child, HirExpr):
+            if isinstance(child, list):
+                for _el in child:
+                    _ea = _el.expr if isinstance(_el, HirCallArg) else _el
+                    if isinstance(_ea, HirExpr):
+                        self._classify_stmt(_ea, gs, unit_names,
+                                            current_params, current_name, all_params,
+                                            ac_index, char_index, entry_names,
+                                            local_var_refs)
+            elif isinstance(child, HirExpr):
                 self._classify_stmt(child, gs, unit_names,
                                     current_params, current_name, all_params,
                                     ac_index, char_index, entry_names,
                                     local_var_refs)
-        for attr in ('indices', 'args', 'body', 'elements'):
+        for attr in ('args', 'body'):
             for child in getattr(node, attr, []) or []:
                 ea = child.expr if isinstance(child, HirCallArg) else child
                 if isinstance(ea, HirExpr):
@@ -177,16 +203,17 @@ class CallABIClassifierPass(Pass):
                                         ac_index, char_index, entry_names,
                                         local_var_refs)
 
-        # Also descend into HirAssignment values (which may contain HirFunctionCall)
-        if hasattr(node, 'value') and node.value is not None:
-            self._classify_stmt(node.value, gs, unit_names,
-                                current_params, current_name, all_params,
-                                ac_index, char_index, entry_names,
-                                local_var_refs)
+        # (`HirAssignment.value` used to be visited by a trailing block here;
+        # it is in the shared attribute authority now, and a second visit
+        # would be a duplicated walk rather than a second opinion.)
 
-    def _classify_call_args(self, node, gs, unit_names, current_params,
-                            current_name, all_params, ac_index, char_index,
-                            entry_names, local_var_refs) -> None:
+    def _classify_call_args(self, node: Any, gs: ScopedSymbolTable,
+                            unit_names: Set[str], current_params: Set[str],
+                            current_name: str, all_params: Dict[str, Set[str]],
+                            ac_index: Dict[str, Set[int]],
+                            char_index: Dict[str, Dict[int, int]],
+                            entry_names: Optional[Set[str]],
+                            local_var_refs: AbstractSet[str]) -> None:
         """Classify one call's argument ABIs (CALL and function calls)."""
         callee_name = node.name.lower()
         callee_char_dict = char_index.get(callee_name, {})
@@ -229,12 +256,13 @@ class CallABIClassifierPass(Pass):
                 # semantic length otherwise.
                 a.char_len = self._get_char_len(a.expr, declared_char_len)
 
-    def _classify_arg(self, expr, idx, ac_set, gs,
-                       unit_names, current_params, all_params,
+    def _classify_arg(self, expr: Any, idx: int, ac_set: Set[int],
+                       gs: ScopedSymbolTable, unit_names: Set[str],
+                       current_params: Set[str], all_params: Dict[str, Set[str]],
                        declared_char_len: int = 0,
                        current_name: str = "",
-                       entry_names: set = None,
-                       local_var_refs: set = frozenset()) -> str:
+                       entry_names: Optional[Set[str]] = None,
+                       local_var_refs: AbstractSet[str] = frozenset()) -> str:
         """Classify a single call argument's ABI."""
         if expr is None:
             return "scalar"
@@ -277,8 +305,9 @@ class CallABIClassifierPass(Pass):
         # Default: scalar (pass by pointer)
         return "scalar"
 
-    def _classify_char_arg(self, expr, idx, ac_set, gs,
-                           declared_char_len) -> Optional[str]:
+    def _classify_char_arg(self, expr: Any, idx: int, ac_set: Set[int],
+                           gs: ScopedSymbolTable,
+                           declared_char_len: int) -> Optional[str]:
         """Classify a CHARACTER call argument; None when not a char case."""
         # CHARACTER*(*) param → char_star (assumed-length: need hidden len).
         if idx in ac_set:
@@ -330,7 +359,7 @@ class CallABIClassifierPass(Pass):
         return None
 
     @staticmethod
-    def _is_char_array_arg(expr, gs) -> bool:
+    def _is_char_array_arg(expr: Any, gs: ScopedSymbolTable) -> bool:
         """True when *expr* is a CHARACTER ARRAY variable (not a scalar).
 
         A whole CHARACTER array actual (incl. assumed-size ``CHARACTER*1
@@ -354,7 +383,7 @@ class CallABIClassifierPass(Pass):
         return isinstance(_ct.element_type, _CppStringType)
 
     @staticmethod
-    def _is_character_expr(expr, gs) -> bool:
+    def _is_character_expr(expr: Any, gs: ScopedSymbolTable) -> bool:
         """True when *expr* is a CHARACTER-typed expression.
 
         Type authority by node kind: a CHARACTER literal is identified by
@@ -377,7 +406,7 @@ class CallABIClassifierPass(Pass):
         return _ct is not None and isinstance(_ct, _CppStringType)
 
     @staticmethod
-    def _is_non_character_arg(expr, gs) -> bool:
+    def _is_non_character_arg(expr: Any, gs: ScopedSymbolTable) -> bool:
         """Whether the actual argument is definitively NOT a CHARACTER expression.
 
         Fortran compilers accept a non-character scalar where a
@@ -406,7 +435,7 @@ class CallABIClassifierPass(Pass):
         return False
 
     @staticmethod
-    def _get_char_len(expr, declared_char_len: int = 0) -> int:
+    def _get_char_len(expr: Any, declared_char_len: int = 0) -> int:
         """Get CHARACTER length for a HirExpr.
 
         Prefers the callee's declared parameter length; falls back to the

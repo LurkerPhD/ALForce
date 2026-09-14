@@ -20,7 +20,14 @@ Usage:
   python3 scripts_v2/test_perf.py --max-ratio 1.1   # gate at 1.1
   python3 scripts_v2/test_perf.py --runs 5 [name_filter]
 """
-import argparse, math, pathlib, shutil, subprocess, sys, tempfile, time
+import argparse
+import math
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PERF_DIR = ROOT / 'tests' / 'perf'
@@ -143,25 +150,30 @@ def one_case(src: pathlib.Path, args) -> dict:
         r = subprocess.run(['gfortran', *FFLAGS, '-o', str(td/'fort_exe'), str(src)],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if r.returncode != 0:
-            res.update(verdict='FORT_BUILD_FAIL', limit=limit); return res
+            res.update(verdict='FORT_BUILD_FAIL', limit=limit)
+            return res
 
         # ── deepf2c convert ──
-        out = td / 'out'; out.mkdir()
+        out = td / 'out'
+        out.mkdir()
         r = subprocess.run(['python3', str(ROOT/'scripts_v2/run_pipeline.py'),
                             str(src), '--work-dir', str(td/'work'),
                             '--output-dir', str(out), '--force', '--fc', 'gfortran',
-                            '--fno-automatic'],
+                            '--fno-automatic',
+                            '--finit-local-zero'],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         cpp = out / f'{name}.cpp'
         if r.returncode != 0 or not cpp.exists():
-            res.update(verdict='CONVERT_FAIL', limit=limit); return res
+            res.update(verdict='CONVERT_FAIL', limit=limit)
+            return res
 
         # ── C++ compile ──
         incs = ['-I', str(out), '-I', str(SRC_RUNTIME), '-I', str(SRC_RUNTIME/'runtime')]
         r = subprocess.run(['g++', *CXXFLAGS, *incs, '-o', str(td/'cpp_exe'), str(cpp)],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if r.returncode != 0:
-            res.update(verdict='CPP_BUILD_FAIL', limit=limit); return res
+            res.update(verdict='CPP_BUILD_FAIL', limit=limit)
+            return res
 
         # ── ABAB timing: alternate fort/cpp to cancel drift ──
         pairs = max(1, args.runs // 2)
@@ -169,7 +181,8 @@ def one_case(src: pathlib.Path, args) -> dict:
             [str(td/'fort_exe')], [str(td/'cpp_exe')], td, pairs,
             pin=args.pin)
         if fort_t is None or cpp_t is None:
-            res.update(verdict='RUN_FAIL', limit=limit); return res
+            res.update(verdict='RUN_FAIL', limit=limit)
+            return res
 
         # Ratios: wall always; cycle only when both counts captured.
         wall_ratio = cpp_t / fort_t
@@ -209,7 +222,8 @@ def main():
     cases = sorted(PERF_DIR.glob('*.f'))
     cases = [c for c in cases if args.filter in c.stem]
     if not cases:
-        print(f'No perf cases in {PERF_DIR}'); sys.exit(1)
+        print(f'No perf cases in {PERF_DIR}')
+        sys.exit(1)
 
     results = []
     for c in cases:

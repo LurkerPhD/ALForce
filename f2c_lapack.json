@@ -1,0 +1,29 @@
+{
+  "comment": "Reference-LAPACK Fortran-to-C++ project config (deepf2c benchmark corpus)",
+  "setup_script": ".github/skills/lapack-build/scripts/setup_lapack.py",
+  "build_script": ".github/skills/lapack-build/scripts/build_lapack.py",
+  "benchmark_script": ".github/skills/lapack-benchmark/scripts/benchmark_lapack.py",
+  "jobs": null,
+  "source_dirs": [
+    "benchmarks/lapack/SRC",
+    "benchmarks/lapack/BLAS/SRC",
+    "benchmarks/lapack/INSTALL"
+  ],
+  "include_dirs": [
+    "benchmarks/lapack/SRC",
+    "benchmarks/lapack/BLAS/SRC",
+    "benchmarks/lapack/INSTALL",
+    "build_lapack/curr/src_overlay/SRC",
+    "build_lapack/curr/src_overlay/BLAS/SRC"
+  ],
+  "fc": "gfortran",
+  "module_dirs": [
+    "src_overlay/SRC"
+  ],
+  "target_dir": "build_lapack",
+  "compile_commands": "build_lapack/compile_commands.json",
+  "pipeline_args": [
+    "--fc", "gfortran",
+    "--fno-automatic"
+  ]
+}

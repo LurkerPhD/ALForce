@@ -48,6 +48,21 @@ ELEMENTAL_ARRAY_DIRECT = frozenset({
     "CDABS", # f2c::abs
 })
 
+# Inquiry intrinsics whose result is a DEFAULT INTEGER.  Fortran decides
+# `x**n` by the exponent's type, so rendering an unfoldable constant
+# expression needs to know whether a call is an integer: the alternative is
+# to let overload resolution pick `pow(r8, r8)` and evaluate a REAL power
+# (LAPACK's `2.0**max(minexponent(0)-1, ...)` then overflowed to 0/inf
+# instead of 1.17e-38/1.70e+38).  Names are the FORTRAN spelling (铁律 6c).
+INTEGER_RETURNING_INTRINSICS = frozenset({
+    "RADIX", "DIGITS", "PRECISION", "RANGE",
+    "MINEXPONENT", "MAXEXPONENT",
+    "LEN", "LEN_TRIM", "ICHAR", "IACHAR", "INDEX", "SCAN", "VERIFY",
+    "KIND", "SIZE", "COUNT", "LBOUND", "UBOUND", "SHAPE", "STORAGE_SIZE",
+    "INT", "NINT", "FLOOR", "CEILING", "AINT", "ANINT",
+    "BIT_SIZE", "EXPONENT", "SELECTED_INT_KIND", "SELECTED_REAL_KIND",
+})
+
 ELEMENTAL_ARRAY_IMPLIED_DO = frozenset({
     "DABS", "SQRT", "DSQRT",
     "SIN", "DSIN", "COS", "DCOS", "TAN", "DTAN",
@@ -235,6 +250,15 @@ FORTRAN_INTRINSIC_TO_C = {
     "HUGE":   "f2c::huge",
     "TINY":   "f2c::tiny",
     "EPSILON": "f2c::epsilon",
+    # The numeric MODEL inquiry functions.  A PARAMETER is normally built
+    # from these, and an initializer that does not resolve drops the whole
+    # PARAMETER (LAPACK's safmin/safmax = real(radix(0._wp),wp)**max(...)).
+    "RADIX":       "f2c::model_radix",
+    "DIGITS":      "f2c::model_digits",
+    "PRECISION":   "f2c::model_precision",
+    "RANGE":       "f2c::model_range",
+    "MINEXPONENT": "f2c::model_minexponent",
+    "MAXEXPONENT": "f2c::model_maxexponent",
     "SHAPE":  "f2c::shape",
     "PRESENT": "present_",
     # ── IEEE_ARITHMETIC intrinsic-module procedures (USE, INTRINSIC :: ...) ──

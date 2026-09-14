@@ -49,6 +49,28 @@ _BODY = r'''
     W a3 = f2c::ichar<W>('A');
     W a4 = f2c::index<W>(s, "CD");
     W a5 = f2c::index<W>(cc, "LL");
+
+    // LEN_TRIM must accept every CHARACTER shape the generator emits, not
+    // only the ones a corpus happened to use first.  LAPACK's XERBLA has
+    // CHARACTER*(*) SRNAME -> fstring_view, and its COMMON CHARACTER*32
+    // -> common_ref<fstring<32>>; neither had an overload, so 518 of
+    // LAPACK's translation units failed to compile with
+    // "no matching function for call to len_trim<f2c_i4>(...)".
+    char srname_buf[8] = {'A', 'B', ' ', ' ', ' ', ' ', ' ', ' '};
+    f2c::fstring_view sv(srname_buf, sizeof(srname_buf));
+    W a9 = f2c::len_trim<W>(sv);
+    W a10 = f2c::len_trim<W>(cc);
+
+    // The numeric inquiry intrinsics a PARAMETER is built from.  LAPACK
+    // writes `safmin = real(radix(0._wp),wp)**max(minexponent(0._wp)-1, ...)`
+    // and the whole PARAMETER was silently dropped when these resolved to
+    // nothing, leaving bare `safmin` references that do not compile.
+    W q1 = f2c::model_radix(0.0f);
+    W q2 = f2c::model_digits(0.0f);
+    W q3 = f2c::model_precision(0.0f);
+    W q4 = f2c::model_range(0.0f);
+    W q5 = f2c::model_minexponent(0.0f);
+    W q6 = f2c::model_maxexponent(0.0f);
     W a6 = f2c::nint<W>(2.7);
     W a7 = f2c::floor<W>(2.7);
     W a8 = f2c::ceiling<W>(2.7);
@@ -77,7 +99,8 @@ _BODY = r'''
     W b10 = f2c::ibset(ci, 1);
     f2c_l4 b11 = f2c::btest(ci, 1);
 
-    W total = a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8
+    W total = a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10
+            + q1 + q2 + q3 + q4 + q5 + q6
             + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8
             + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9 + b10 + W(b11);
 '''
@@ -157,3 +180,64 @@ def test_parameter_renderer_resolves_the_placeholder_once():
         inner, HirLiteral(lit_type="INTEGER", value="-1")])
     assert _resolve_call(outer, {}, _T()) == (
         "f2c::ishft<f2c_i8>(f2c::ishft<f2c_i8>(0, 1), -1)")
+
+
+# ── the numeric MODEL inquiries must agree with gfortran ──────────
+# The compile-only body above proves the calls exist; this proves they
+# answer what Fortran says.  `minexponent`/`maxexponent`/`digits`/
+# `precision`/`radix`/`range` all dispatch on the ARGUMENT's type, so a
+# literal that reaches them as the wrong width silently answers for the
+# wrong type — `model_minexponent(0.)` is -1021 where gfortran's
+# `minexponent(0._wp)` on a REAL*4 is -125.  These are the gfortran
+# outputs, captured from the equivalent Fortran program.
+_MODEL_EXPECTED = {
+    "radix(0._wp)":        2,    "digits(0._wp)":      24,
+    "precision(0._wp)":    6,    "range(0._wp)":       37,
+    "minexponent(0._wp)": -125,  "maxexponent(0._wp)": 128,
+    "radix(0._wd)":        2,    "digits(0._wd)":      53,
+    "precision(0._wd)":    15,   "range(0._wd)":       307,
+    "minexponent(0._wd)": -1021, "maxexponent(0._wd)": 1024,
+}
+
+_MODEL_PROGRAM = r'''
+#include "runtime/common.h"
+#include <cstdio>
+int main() {
+    const float  f = 0.f;      // REAL*4, as the emitter spells a default real
+    const double d = 0.0;      // REAL*8
+    std::printf("radix(0._wp)=%d\n", (int)f2c::model_radix(f));
+    std::printf("digits(0._wp)=%d\n", (int)f2c::model_digits(f));
+    std::printf("precision(0._wp)=%d\n", (int)f2c::model_precision(f));
+    std::printf("range(0._wp)=%d\n", (int)f2c::model_range(f));
+    std::printf("minexponent(0._wp)=%d\n", (int)f2c::model_minexponent(f));
+    std::printf("maxexponent(0._wp)=%d\n", (int)f2c::model_maxexponent(f));
+    std::printf("radix(0._wd)=%d\n", (int)f2c::model_radix(d));
+    std::printf("digits(0._wd)=%d\n", (int)f2c::model_digits(d));
+    std::printf("precision(0._wd)=%d\n", (int)f2c::model_precision(d));
+    std::printf("range(0._wd)=%d\n", (int)f2c::model_range(d));
+    std::printf("minexponent(0._wd)=%d\n", (int)f2c::model_minexponent(d));
+    std::printf("maxexponent(0._wd)=%d\n", (int)f2c::model_maxexponent(d));
+    return 0;
+}
+'''
+
+
+def test_model_inquiry_intrinsics_match_gfortran():
+    """Every model inquiry answers what gfortran answers, at both widths."""
+    with tempfile.TemporaryDirectory() as td:
+        cpp = os.path.join(td, "m.cpp")
+        exe = os.path.join(td, "m")
+        with open(cpp, "w") as f:
+            f.write(_MODEL_PROGRAM)
+        build = subprocess.run(
+            [GXX, "-std=c++17", "-I", SRC_DIR, "-o", exe, cpp],
+            capture_output=True, text=True)
+        assert build.returncode == 0, build.stderr[:2000]
+        run = subprocess.run([exe], capture_output=True, text=True)
+        for line in run.stdout.splitlines():
+            key, _, val = line.partition("=")
+            assert key in _MODEL_EXPECTED, f"unexpected line {line!r}"
+            assert int(val) == _MODEL_EXPECTED[key], (
+                f"{key} answered {val}, gfortran answers "
+                f"{_MODEL_EXPECTED[key]} — the inquiry dispatched on the "
+                f"wrong width")

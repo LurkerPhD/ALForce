@@ -283,6 +283,20 @@ inline f2c_r8 real(f2c_i8 a)            { return static_cast<f2c_r8>(a); }
 inline f2c_r4   real(const f2c_c8& z)    { return z.r; }
 inline f2c_r8 real(const f2c_c16& z)   { return z.r; }
 
+// REAL(A, KIND) — the two-argument form selects the result KIND
+// (F2018 16.9.163).  The KIND value is a compile-time selector, not a
+// runtime operand, so it is ignored: the generated file has exactly one
+// default real width, and a caller needing the other names the type.
+// LAPACK's `real(radix(0._wp),wp)` is this form, and without the overload
+// the whole PARAMETER that contains it failed to compile.
+//
+// The KIND parameter is a template so it binds the argument exactly: a
+// plain `int` left `real(x, f2c_i8_kind)` ambiguous between this overload
+// and the one-argument forms under ISO rules (the KIND value is usually an
+// INTEGER(KIND=4/8) expression, not a literal 4).
+template<typename A, typename K>
+inline f2c_r4 real(A a, K) { return real(a); }
+
 inline f2c_r4   real_complex(const f2c_c8& z)  { return z.r; }
 inline f2c_r8 dreal(const f2c_c8& z)         { return z.r; }
 inline f2c_r8 dreal(const f2c_c16& z)        { return z.r; }
@@ -790,6 +804,68 @@ inline T tiny(T) {
 template<typename T>
 inline T epsilon(T) {
     return std::numeric_limits<T>::epsilon();
+}
+
+// ── MODEL(x) — the numeric model of x's type (F2018 16.9.132) ───
+//
+// These are the inquiry intrinsics a PARAMETER is normally written from.
+// LAPACK's `safmin`/`safmax` are exactly
+//
+//     real(wp), parameter :: safmin = real(radix(0._wp),wp)**max( &
+//        minexponent(0._wp)-1, 1-maxexponent(0._wp))
+//
+// and with no resolution for RADIX/MINEXPONENT/MAXEXPONENT the initializer
+// rendered empty, which dropped the whole PARAMETER (param_collect_pass
+// skips an entry whose initializer resolves to nothing) — leaving bare
+// `safmin` references that do not compile.  Half of LAPACK's BLAS failed
+// on this one shape.
+//
+// The argument's VALUE is never used, only its type, which is what the
+// ignored parameter encodes.  All four return the default integer kind;
+// the emitter names the width it wants, so they are templated on the
+// result type like LEN_TRIM.
+// Named ``model_*`` rather than ``radix``/``digits``/... because ``range``
+// is already a struct in this namespace (array_v2.h) — an unqualified
+// ``f2c::range`` function made every ``range`` type reference in the
+// runtime fail to compile ("'range' is not a type").  The prefix keeps the
+// Fortran spelling in the table and the C++ name collision-free.
+template<typename R = f2c_i4, typename T>
+inline R model_radix(T) {
+    return static_cast<R>(std::numeric_limits<T>::radix);
+}
+
+// DIGITS(x): significant digits of the model (F2018 16.9.72).
+template<typename R = f2c_i4, typename T>
+inline R model_digits(T) {
+    return static_cast<R>(std::numeric_limits<T>::digits);
+}
+
+// PRECISION(x): decimal precision (F2018 16.9.159).
+template<typename R = f2c_i4, typename T>
+inline R model_precision(T) {
+    return static_cast<R>(std::numeric_limits<T>::digits10);
+}
+
+// RANGE(x): decimal exponent range (F2018 16.9.166).
+// The standard defines it as the largest r with 10**r representable —
+// NOT floor(log10(huge)), which rounds up (log10(3.4028e38) = 38.5 -> 38
+// where gfortran answers 37).  ``max_exponent10`` is the exponent of the
+// largest power of ten, one more than r, so r = max_exponent10 - 1:
+// 37 for REAL*4, 307 for REAL*8, matching gfortran.
+template<typename R = f2c_i4, typename T>
+inline R model_range(T) {
+    return static_cast<R>(std::numeric_limits<T>::max_exponent10 - 1);
+}
+
+// MINEXPONENT(x) / MAXEXPONENT(x): the model's exponent limits
+// (F2018 16.9.116 / 16.9.110).
+template<typename R = f2c_i4, typename T>
+inline R model_minexponent(T) {
+    return static_cast<R>(std::numeric_limits<T>::min_exponent);
+}
+template<typename R = f2c_i4, typename T>
+inline R model_maxexponent(T) {
+    return static_cast<R>(std::numeric_limits<T>::max_exponent);
 }
 
 // ── SIZEOF(x) — storage size of a value ──────────────────────────

@@ -239,8 +239,15 @@ struct arr {
 
     // Multi-dim fill constructor — the --finit-local-zero conversion emits
     // this (declaration = assignment), mirroring gfortran's opt-in flag:
-    // locals of INTEGER/REAL/COMPLEX kind initialize to zero.
-    template<typename U = T, std::enable_if_t<_is_eigen_type_v<U> && (N >= 2) && (N <= 7), int> = 0>
+    // locals of INTEGER/REAL/COMPLEX kind initialize to zero and CHARACTER
+    // to null bytes, so the element type is deliberately unconstrained —
+    // a rank>=2 CHARACTER local takes this same path, and the by-value
+    // overload above stays Eigen-only, so there is no ambiguity.
+    // The condition must mention U: a constraint reading only the CLASS
+    // parameter N is evaluated when arr<T,N> is instantiated (a hard error
+    // for N==1) instead of during overload resolution.
+    template<typename U = T,
+             std::enable_if_t<(N >= 2) && std::is_same_v<U, T>, int> = 0>
     arr(std::array<int, N> dims, const U& fill_val) : _dims(dims) {
         int s = 1; for (auto d : dims) s *= d;
         _data.resize(s);

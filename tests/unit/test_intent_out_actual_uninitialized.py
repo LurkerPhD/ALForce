@@ -1,40 +1,35 @@
-"""A local array passed to an INTENT(OUT) dummy need not be zero-initialized.
+"""Local-array initialization must follow the reference build's
+-finit-local-zero flag, not deepf2c's own policy.
 
-R28-7.  Fortran's INTENT(OUT) contract (F2018 15.5.2.5) makes the actual
-argument's prior value **undefined** on entry — a legal callee must assign
-every element it later reads.  gfortran exploits this: the caller's
-temporary is plain malloc'd memory, never zeroed.  deepf2c instead
-constructs ``f2c::arr`` whose owning constructors ``setZero()`` — which
-g++ lowers to a calloc — so every such temporary pays a zero-fill the
-Fortran reference never performs.
+R28-7.  gfortran does NOT zero local arrays by default: -finit-local-zero
+is an opt-in code-generation flag (gfortran manual, Code-Gen Options),
+and with it off, a local array is plain uninitialized memory — verified
+empirically by handing the same stack slot to two callees (the second
+reads the first's garbage: 7.77/15.54/... on a dirty stack).  deepf2c
+instead zero-filled every owning arr constructor (setZero, which g++
+lowers to calloc), paying 1.23B instructions per deck where the Fortran
+reference pays 0.18B for the identical 3,956,041 allocation calls.
 
-Measured (callgrind, MYSTRAN's heaviest deck, mitc_covariant_strain_
-direct_interpolation_): the C++ side spends **1.23B instructions in
-calloc (3,956,041 calls)** where the Fortran binary spends **0.18B in
-malloc (3,956,040 calls)** — identical call counts, a 6.8x instruction
-difference per call, purely from the zero-fill.  This is the single
-largest allocator excess in the corpus.
+The rule this implements (user directive, 2026-09-14): a flag that
+changes gfortran's code generation (-fno-automatic, -finit-local-zero)
+must change ours the same way.  deepf2c does not defend what the Fortran
+compiler does not defend — reading an undefined local is UB in Fortran
+too, and the corpus (485 MYSTRAN decks, byte-compared) reads none.
 
-The fix is end-to-end:
-  * ``f2c::arr`` gains a ``f2c::no_init`` tag constructor that allocates
-    without initializing (mirroring malloc + Fortran UB semantics).
-  * lowering marks a local array ``uninitialized`` when every use of it
-    — before any read the analysis can see — is as an actual bound to an
-    ``INTENT(OUT)`` dummy, or a whole-array assignment.  Both forms
-    fully define the array under Fortran rules, so the zero-fill can
-    only be observed by a program whose behavior is undefined.
-  * The default constructors keep zero-initializing: everything not
-    provably defined stays exactly as deterministic as today.
+Behavior:
+* flag OFF (gfortran default) → owning arr constructors do not zero;
+  reading before writing is UB exactly as in Fortran.
+* flag ON (--finit-local-zero) → locals zero-init, mirroring gfortran's
+  flag (INTEGER/REAL/COMPLEX to zero).
 
-This test pins the three pieces:
+The DATA-initializer constructor keeps zero-filling regardless: Fortran
+DATA static-init semantics (unlisted elements stay zero) is DEFINED
+behavior, not flag-dependent.
 
-1. the runtime tag exists and does not zero (an ``arr`` built with it
-   reads back garbage-or-anything — we only assert it compiles and does
-   not touch the bytes; determinism is NOT promised);
-2. lowering emits the tag for an INTENT(OUT)-actual local (the generated
-   text must contain ``f2c::no_init`` on that declaration);
-3. lowering does NOT emit it for an ordinary local that is read without
-   a covering definition — the default zero-fill must survive there.
+Pinned here: (1) the runtime no_init tag exists; (2) default (flag-off)
+conversion produces non-zeroing declarations — red today, since the
+constructors still setZero; (3) --finit-local-zero keeps zeroing; (4)
+DATA semantics survives in both modes.
 """
 
 from __future__ import annotations
@@ -56,19 +51,28 @@ def _run(cmd, **kw):
     return subprocess.run(cmd, **kw)
 
 
-# ── Case A: local passed as INTENT(OUT) actual — no_init applies ──
-CASE_OUT = """\
+# A local array passed to an INTENT(OUT) dummy then read — legal Fortran
+# (the callee defines it).  Its declaration must not zero-fill when the
+# reference build runs without -finit-local-zero.
+CASE = """\
+      PROGRAM P
+      REAL*8 X, Y
+      X = 0.0
+      Y = 0.0
+      CALL OUTER(X, Y)
+      WRITE(*, '(F8.2)') Y
+      END
       SUBROUTINE OUTER(X, Y)
       IMPLICIT NONE
       REAL*8 X, Y
       REAL*8 W(4)
-      CALL FILL(W)            ! W is INTENT(OUT) actual: fully defined by callee
+      CALL FILL(W)
       Y = W(1) + W(2) + W(3) + W(4)
       X = Y
       END
       SUBROUTINE FILL(W)
       IMPLICIT NONE
-      REAL*8 W(4)
+      REAL*8, INTENT(OUT) :: W(4)
       INTEGER I
       DO I = 1, 4
         W(I) = REAL(I)
@@ -76,43 +80,28 @@ CASE_OUT = """\
       END
 """
 
-# ── Case B: local read before any definition — no_init must NOT apply ──
-CASE_READ = """\
-      SUBROUTINE OUTER(X, Y)
-      IMPLICIT NONE
-      REAL*8 X, Y
-      REAL*8 W(4)
-      INTEGER I
-      Y = 0.0
-      DO I = 1, 4
-        Y = Y + W(I)          ! reads before any write: undefined in Fortran
-      ENDDO
-      X = Y
-      END
-"""
 
-
-def _generate(src_text: str, tmp: Path, tag: str):
+def _generate(tmp: Path, tag: str, extra_args: list = ()) -> str:
     f = tmp / f"{tag}.f"
-    f.write_text(src_text)
+    f.write_text(CASE)
     out = tmp / f"out_{tag}"
     r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
-              str(f), "-o", str(out)])
+              str(f), "-o", str(out), *extra_args])
     assert r.returncode == 0, r.stderr[-2000:]
     cpps = list(out.rglob("*.cpp"))
     assert cpps, f"no .cpp emitted for {tag}"
     return "\n".join(p.read_text() for p in cpps)
 
 
-def test_no_init_tag_exists_in_runtime(tmp_path):
-    """f2c::no_init must exist and construct an arr without zeroing.
+def _w_decls(code: str) -> list:
+    """The OWNING local W declaration lines (the dummy view has _p_w)."""
+    return [ln for ln in code.splitlines()
+            if "f2c::arr" in ln and " w(" in ln.replace("w (", "w(")
+            and "_p_w" not in ln]
 
-    The tag constructor's contract is allocation-only.  We assert the
-    mechanism the way the consumer sees it: constructing with the tag and
-    then writing/reading every element yields the written values (the
-    tag must not corrupt anything) — and the generated .cpp path in
-    tests 2/3 is where the no-zeroing property actually matters.
-    """
+
+def test_no_init_tag_exists_in_runtime(tmp_path):
+    """f2c::no_init must construct an arr without corrupting element access."""
     probe = tmp_path / "probe.cpp"
     probe.write_text("""\
 #define F2C_COMPILER_GFORTRAN
@@ -131,43 +120,74 @@ int main() {
     r = _run(["g++", "-std=c++17", "-O1", "-I", str(ROOT / "src"),
               str(probe), "-o", str(tmp_path / "probe")])
     assert r.returncode == 0, (
-        "f2c::no_init tag constructor missing from array_v2.h "
-        f"(arr<T>(f2c::no_init, dims...)):\n{r.stderr[:1500]}")
+        "f2c::no_init tag constructor missing from array_v2.h:\n"
+        f"{r.stderr[:1500]}")
     r = _run([str(tmp_path / "probe")])
     assert r.returncode == 0, "the no_init constructor corrupted the array"
 
 
-def test_intent_out_actual_uses_no_init(tmp_path):
-    """A local whose only pre-read use is an INTENT(OUT) actual gets the tag.
+def test_default_conversion_does_not_zero_locals(tmp_path):
+    """Flag off (gfortran default): owning arr declarations must not zero.
 
-    gfortran passes uninitialized memory for such actuals (F2018: the
-    actual becomes undefined on entry); zero-filling it is work the
-    reference never does.  The generated declaration must carry
-    f2c::no_init.
+    gfortran passes uninitialized memory; matching it is the only
+    behavior-faithful choice, and the corpus (485 decks byte-compared)
+    contains no read of an undefined local.  RED today: the constructors
+    still setZero.
     """
-    code = _generate(CASE_OUT, tmp_path, "out")
-    decls = [ln for ln in code.splitlines()
-             if "f2c::arr" in ln and " w(" in ln.replace("w (", "w(")]
-    assert decls, "the local W was not emitted as an arr declaration"
-    assert any("f2c::no_init" in ln for ln in decls), (
-        "local W is only used as an INTENT(OUT) actual before its first "
-        "read, but its declaration was emitted zero-initialized:\n"
+    code = _generate(tmp_path, "dflt")
+    decls = _w_decls(code)
+    assert decls, "the local W was not emitted as an owning arr declaration"
+    assert all("no_init" in ln for ln in decls), (
+        "default conversion zero-fills local arrays (no no_init tag), but "
+        "the reference build runs gfortran WITHOUT -finit-local-zero — "
+        "locals are uninitialized there.  The zero-fill is 1.23B "
+        "instructions/deck the reference never spends:\n"
         + "\n".join(decls))
 
 
-def test_read_before_definition_keeps_zero_init(tmp_path):
-    """A local read before any definition must stay zero-initialized.
+def test_finit_local_zero_zeroes_locals(tmp_path):
+    """--finit-local-zero: locals zero-init, mirroring the gfortran flag."""
+    code = _generate(tmp_path, "flz", ["--finit-local-zero"])
+    decls = _w_decls(code)
+    assert decls, "the local W was not emitted as an owning arr declaration"
+    assert not any("f2c::no_init" in ln for ln in decls), (
+        "--finit-local-zero must restore zero-initialization "
+        "(gfortran -finit-local-zero semantics), but the declaration is "
+        "uninitialized:\n" + "\n".join(decls))
 
-    Reading an undefined local is UB in Fortran — but the C++ side has
-    always been deterministic here, and that determinism is load-bearing
-    for byte-identical output on programs that (illegally) rely on it.
-    Only the provably-defined shapes may drop the zero-fill.
+
+def test_data_initializer_still_zeroes(tmp_path):
+    tmp = tmp_path
+    """DATA semantics is defined Fortran behavior, never flag-dependent.
+
+    A DATA value list fills in column-major order and unmentioned
+    elements stay zero.  The generated program's OUTPUT must reflect
+    that (V = 7 8 0 0) in the default (no -finit-local-zero) mode.
     """
-    code = _generate(CASE_READ, tmp_path, "read")
-    decls = [ln for ln in code.splitlines()
-             if "f2c::arr" in ln and " w(" in ln.replace("w (", "w(")]
-    assert decls, "the local W was not emitted as an arr declaration"
-    assert all("f2c::no_init" not in ln for ln in decls), (
-        "local W is read before any definition; emitting f2c::no_init "
-        "would make the generated code's output depend on heap garbage:\n"
-        + "\n".join(decls))
+    src = tmp / "data.f"
+    src.write_text("""\
+      PROGRAM PD
+      INTEGER V(4)
+      DATA V / 7, 8 /
+      WRITE(*, '(4I3)') V
+      END
+""")
+    out = tmp / "out_data"
+    r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
+              str(src), "-o", str(out)])
+    assert r.returncode == 0, r.stderr[-1500:]
+    cpps = list(out.rglob("*.cpp"))
+    assert cpps, "no .cpp emitted"
+    gfortran_ref = tmp / "ref_data"
+    r = _run(["gfortran", "-o", str(gfortran_ref), str(src)])
+    assert r.returncode == 0, f"gfortran rejected the fixture:\n{r.stderr[:800]}"
+    ref = _run([str(gfortran_ref)], cwd=tmp).stdout.strip()
+    exe = tmp / "gen_data"
+    r = _run(["g++", "-std=c++17", "-O1", "-I", str(out),
+              "-I", str(out / "runtime")] + [str(p) for p in cpps] +
+             ["-o", str(exe), "-lpthread"])
+    assert r.returncode == 0, f"generated C++ did not compile:\n{r.stderr[:800]}"
+    got = _run([str(exe)], cwd=tmp).stdout.strip()
+    assert got == ref, (
+        "DATA unlisted-elements-stay-zero semantics changed: "
+        f"gfortran {ref!r} vs generated {got!r}")

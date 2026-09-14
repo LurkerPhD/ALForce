@@ -737,7 +737,7 @@ struct read_builder {
 
     bool _is_stream() const {
         if (unit_num <= 0) return false;
-        try { auto& _i = units().get_info(unit_num); return strcasecmp(_i.access.c_str(), "STREAM") == 0; }
+        try { return units().get_info(unit_num).is_stream; }
         catch (...) { return false; }
     }
 
@@ -2290,8 +2290,7 @@ inline read_builder read(int unit) {
     auto r = read_builder(units().get_fp(unit), unit);
     // Auto-detect unformatted mode from unit info
     try {
-        auto& _i = units().get_info(unit);
-        if (strcasecmp(_i.form.c_str(), "UNFORMATTED") == 0)
+        if (units().get_info(unit).is_unformatted)
             r.is_unformatted = true;
     } catch (...) {}
     return r;
@@ -2676,7 +2675,7 @@ struct inquire_unit_builder {
             // connections (× RECL unit); FORMATTED RECL is in characters
             // (== bytes) and stored as-is.  INQUIRE(RECL=) must answer in
             // the user's original unit.
-            bool _unf = (strcasecmp(info2.form.c_str(), "UNFORMATTED") == 0);
+            bool _unf = info2.is_unformatted;
             recl_.assign(info2.recl / (_unf ? f2c_unformatted_recl_unit() : 1));
             if (recl_.value() <= 0) recl_.assign(40);  // default from test case
         }
@@ -2963,7 +2962,7 @@ struct inquire_file_builder {
             // (× RECL unit); FORMATTED RECL is in characters (== bytes) and
             // stored as-is.  INQUIRE(RECL=) must answer in the user's
             // original unit.
-            bool _unf = (strcasecmp(info.form.c_str(), "UNFORMATTED") == 0);
+            bool _unf = info.is_unformatted;
             recl_.assign(info.recl / (_unf ? f2c_unformatted_recl_unit() : 1));
             nextrec_.assign(0);
             // POS=/SIZE= for an OPEN file (round-24 audit, F-8).

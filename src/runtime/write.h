@@ -2244,7 +2244,7 @@ struct write_builder {
 
     bool _is_stream() const {
         if (unit_num <= 0) return false;
-        try { auto& _i = units().get_info(unit_num); return strcasecmp(_i.access.c_str(), "STREAM") == 0; }
+        try { return units().get_info(unit_num).is_stream; }
         catch (...) { return false; }
     }
 
@@ -2427,7 +2427,7 @@ struct write_builder {
         if (unit_num <= 0) return false;
         try {
             auto& _i = units().get_info(unit_num);
-            if (strcasecmp(_i.access.c_str(), "SEQUENTIAL") != 0) return false;
+            if (!_i.is_sequential) return false;
             return true;
         } catch (...) { return false; }
     }
@@ -4144,7 +4144,7 @@ inline __attribute__((noinline)) write_builder write(int unit) {
     UnitManager& U = units();
     try {
         auto& _i = U.get_info(unit);
-        if (strcasecmp(_i.form.c_str(), "UNFORMATTED") == 0) {
+        if (_i.is_unformatted) {
             return write_builder(U.get_fp(unit), unit, true);
         }
     } catch (...) {}

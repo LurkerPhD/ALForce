@@ -125,3 +125,65 @@ def test_loader_applies_the_projects_codegen_flags(name, fn):
         f"{name}.{fn} does not apply the NASTRAN reference build's "
         "-finit-local-zero to the conversion; the reference zeroes its "
         "locals and the generated C++ would not:\n" + repr(args))
+
+
+# ── every harness that compiles a reference AND converts must pair them ──
+#
+# The two loaders above are not the only consumers: a harness may invoke
+# run_pipeline.py itself while compiling its own reference Fortran.  That
+# is a second, structurally identical way for the pair to drift, and it is
+# not covered by anything above — TEST 2 (test_perf.py) compiled its
+# reference with -finit-local-zero and converted without it.
+
+HARNESSES = [
+    ("scripts_v2/test_perf.py", {"-finit-local-zero", "-fno-automatic"}),
+    ("scripts_v2/util/verify_gap.sh", {"-finit-local-zero", "-fno-automatic"}),
+]
+
+
+@pytest.mark.parametrize("rel,codes", HARNESSES, ids=[h[0] for h in HARNESSES])
+def test_harness_pairs_reference_and_conversion_flags(rel, codes):
+    """A harness whose reference Fortran build uses a code-generation flag
+    must pass its pipeline equivalent to run_pipeline.py."""
+    text = (ROOT / rel).read_text()
+    assert "run_pipeline.py" in text, (
+        f"{rel} no longer invokes the pipeline — update this list")
+    convert = _conversion_invocation(text, rel)
+    for fortran in codes:
+        assert fortran in text, (
+            f"{rel} no longer builds its reference with {fortran} — update "
+            "this list")
+        assert f"--{fortran.lstrip('-')}" in convert, (
+            f"{rel} builds its reference with {fortran} but does not pass "
+            f"--{fortran.lstrip('-')} to the conversion; the two builds "
+            "diverge (R28-9)")
+
+    # And the converse: a flag absent from the reference must be absent here.
+    for fortran in ("-finit-local-zero", "-fno-automatic"):
+        if fortran in text and fortran not in codes:
+            assert f"--{fortran.lstrip('-')}" not in convert, (
+                f"{rel} converts with --{fortran.lstrip('-')} but its "
+                "reference does not use it")
+
+
+def _conversion_invocation(text: str, rel: str) -> str:
+    """The text of the run_pipeline.py invocation in a harness.
+
+    Bounded to the call, not the whole file: a flag may legitimately
+    appear in a reference FFLAGS string elsewhere in the same file.
+    """
+    i = text.index("run_pipeline.py")
+    # Walk to the end of the statement: the shell line, or the first ')'
+    # that closes the subprocess.run([...]) list.
+    if rel.endswith(".sh"):
+        j = text.find("\n", i)
+        return text[i:j if j > 0 else len(text)]
+    depth = 0
+    for j in range(i, len(text)):
+        if text[j] in "[(":
+            depth += 1
+        elif text[j] in "])":
+            depth -= 1
+            if depth <= 0:
+                return text[i:j]
+    return text[i:]

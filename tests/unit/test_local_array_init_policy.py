@@ -392,6 +392,197 @@ def test_finit_local_zero_covers_multidim_character(tmp_path):
         "does not compile:\n" + "\n".join(decls) + "\n" + r.stderr[:1200])
 
 
+# ── R31: the flag's SCOPE — derived types are not in it ─────────────
+#
+# -finit-local-zero and -finit-derived are orthogonal switches.  Measured
+# against gfortran 13.3.0 on a routine whose only local is derived-typed:
+#
+#   -S with no flag               ==  -S with -finit-local-zero   (IDENTICAL)
+#   -S with -finit-derived        !=  the same                     (DIFFERS)
+#
+# and on a routine whose only local is a numeric array, -finit-local-zero
+# DOES change the assembly.  So the flag's element-type scope is an
+# enumerated set, and a derived type is outside it.  deepf2c's zero_init
+# mark ignored that distinction and zero-filled derived-type arrays too.
+
+_DERIVED_ONLY = """\
+MODULE MT
+  IMPLICIT NONE
+  TYPE :: T
+    REAL*8 :: A
+    REAL*8 :: B(8)
+    INTEGER :: N
+  END TYPE T
+END MODULE MT
+SUBROUTINE ONLYDER(V)
+  USE MT
+  IMPLICIT NONE
+  TYPE(T), INTENT(INOUT) :: V
+  TYPE(T) :: L
+  L%A = V%A
+  L%B(2) = V%B(2)
+  L%N = V%N
+  V%A = L%A
+END SUBROUTINE ONLYDER
+"""
+
+_NUMERIC_ONLY = """\
+SUBROUTINE ONLYNUM(V)
+  IMPLICIT NONE
+  REAL*8, INTENT(INOUT) :: V
+  REAL*8 :: L(8)
+  L(1) = V
+  V = L(1)
+END SUBROUTINE ONLYNUM
+"""
+
+
+def _asm(tmp_path, src_text: str, tag: str, flags: tuple) -> str:
+    src = tmp_path / f"{tag}.f90"
+    src.write_text(src_text)
+    obj = tmp_path / f"{tag}_{'_'.join(f.lstrip('-') for f in flags) or 'none'}.s"
+    r = _run(["gfortran", "-O0", *flags, "-S", "-o", str(obj), str(src)])
+    assert r.returncode == 0, f"gfortran rejected the probe:\n{r.stderr[:600]}"
+    return obj.read_text()
+
+
+def test_reference_flag_ignores_derived_type_locals(tmp_path):
+    """gfortran's -finit-local-zero is a no-op for derived-type locals.
+
+    The probe is its own control: -finit-derived MUST change the same
+    assembly, or the comparison is blind and proves nothing.
+    """
+    base = _asm(tmp_path, _DERIVED_ONLY, "der", ())
+    flz = _asm(tmp_path, _DERIVED_ONLY, "der", ("-finit-local-zero",))
+    assert flz == base, (
+        "the premise is wrong: gfortran's -finit-local-zero changed the code "
+        "generated for a routine whose only local is derived-typed, so the "
+        "flag is not the derived-type switch this test assumes")
+    derv = _asm(tmp_path, _DERIVED_ONLY, "der", ("-finit-derived",))
+    assert derv != base, (
+        "-finit-derived left the derived-local assembly unchanged either, so "
+        "this probe cannot detect derived-type initialization at all and the "
+        "assertion above is vacuous")
+    # Control: for a numeric-only routine the same flag DOES change code.
+    nbase = _asm(tmp_path, _NUMERIC_ONLY, "num", ())
+    nflz = _asm(tmp_path, _NUMERIC_ONLY, "num", ("-finit-local-zero",))
+    assert nflz != nbase, (
+        "the flag changed nothing even for a numeric array local — the probe "
+        "is not observing -finit-local-zero at all")
+
+
+_DERIVED_ARRAY = """\
+MODULE MT
+  IMPLICIT NONE
+  TYPE :: T
+    REAL*8 :: A
+    REAL*8 :: B(8)
+  END TYPE T
+END MODULE MT
+PROGRAM PDT
+  USE MT
+  IMPLICIT NONE
+  CALL SHOW
+END PROGRAM PDT
+SUBROUTINE SHOW
+  USE MT
+  IMPLICIT NONE
+  TYPE(T) :: ARR(3)
+  REAL*8  :: R(3)
+  INTEGER :: K
+  K = 0
+  IF (ARR(1)%A .NE. 0.0D0) K = K + 1
+  IF (R(1)   .NE. 0.0D0)   K = K + 2
+  WRITE(*,'(A,I2)') 'flags=', K
+END SUBROUTINE SHOW
+"""
+
+
+def test_finit_local_zero_covers_only_fundamental_element_types(tmp_path):
+    """--finit-local-zero must not fill an array OF a derived type.
+
+    The reference flag does not touch derived types (test above), so filling
+    them is a divergence: the C++ side reads zeros where gfortran reads
+    whatever the stack held.  The numeric array in the same unit is the
+    control — the flag must still fill that one.
+    """
+    src = tmp_path / "da.f90"
+    src.write_text(_DERIVED_ARRAY)
+    out = tmp_path / "out_da"
+    r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
+              str(src), "-o", str(out), "--finit-local-zero"])
+    assert r.returncode == 0, r.stderr[-1500:]
+    code = "\n".join(p.read_text() for p in out.rglob("*.cpp"))
+    decls = [ln for ln in code.splitlines() if "f2c::arr" in ln]
+    assert decls, "neither local array was emitted as an owning arr"
+
+    derived = [ln for ln in decls if "arr<t>" in ln]
+    numeric = [ln for ln in decls if "arr<f2c_r8>" in ln]
+    assert derived, "the derived-type array local was not emitted as arr<t>"
+    assert numeric, "the numeric array local was not emitted as arr<f2c_r8>"
+    assert all(", t{})" not in ln for ln in derived), (
+        "--finit-local-zero filled an array of DERIVED type.  gfortran's flag "
+        "does not touch derived types (-finit-derived is a separate switch; "
+        "measured: the flag's assembly for a derived-only routine is "
+        "byte-identical to the no-flag one), so the generated code reads "
+        "zeros where the reference reads the stack:\n" + "\n".join(derived))
+    assert all(", f2c_r8{})" in ln for ln in numeric), (
+        "--finit-local-zero stopped filling the NUMERIC array local, which "
+        "the reference flag does initialize:\n" + "\n".join(numeric))
+
+
+def test_zero_fillable_element_types_are_a_guarded_partition():
+    """The element-type scope of -finit-local-zero is an enumerated set.
+
+    Derived from the code, not re-listed: every concrete CppType subclass is
+    enumerated by reflection and must land on exactly one side of the
+    partition, so adding a type kind cannot silently default into (or out
+    of) the zero-fill set.
+    """
+    import inspect
+
+    from src.cpp_ir import cpp_types as ct
+
+    subclasses = {
+        name: obj for name, obj in vars(ct).items()
+        if inspect.isclass(obj) and issubclass(obj, ct.CppType)
+        and obj is not ct.CppType and obj.__module__ == ct.__name__
+    }
+    # Non-trivial lower bound: the partition covers the whole hierarchy, and
+    # a build-time accident that installs only part of it must not pass.
+    assert len(subclasses) >= 7, (
+        f"reflection found only {len(subclasses)} CppType subclasses "
+        f"({sorted(subclasses)}) — the extractor is broken, not the code")
+
+    fillable, other = set(), set()
+    for name, cls in subclasses.items():
+        probe = _instance_of(cls)
+        (fillable if ct.is_zero_fillable_local_element_type(probe)
+         else other).add(name)
+
+    assert not (fillable & other), "a type is on both sides of the partition"
+    assert fillable | other == set(subclasses), "a type fell out of the partition"
+    # No stale names: both sides name real classes.
+    for name in fillable | other:
+        assert name in subclasses, f"stale name {name} in the partition"
+    # The two sides are the ones the reference implementation separates.
+    assert fillable == {"CppFundamentalType", "CppStringType"}, (
+        "the zero-fillable element-type set drifted; gfortran's "
+        "-finit-local-zero initializes numeric fundamentals (INTEGER/REAL/"
+        f"COMPLEX/LOGICAL) and CHARACTER only, got {sorted(fillable)}")
+    assert "CppNamedType" in other, (
+        "derived types (CppNamedType) must NOT be zero-fillable — that is "
+        "the whole point of this guard")
+
+
+def _instance_of(cls):
+    """A default-constructed instance of *cls*, or a bare one if it needs args."""
+    try:
+        return cls()
+    except TypeError:
+        return object.__new__(cls)
+
+
 def test_data_initializer_still_zeroes(tmp_path):
     """DATA semantics is defined Fortran behavior, never flag-dependent.
 

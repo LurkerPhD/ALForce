@@ -4101,3 +4101,43 @@ diff 审查确认本改动纯机械（`units().X` → `U.X`，一次提升的引
 剩余差距（全语料 5.3s）的下一杠杆按证据排序：
 ① 分配器 29%（MITC 内核的整数组表达式临时量，runtime 界）；
 ② write 路径残余（`strcasecmp("UNFORMATTED")` 每语句一次，可缓存为布尔）。
+
+### R28-6 连接属性标志取代 per-statement strcasecmp（已落地，**all_pass 前移**）
+
+**实证**（callgrind，最大 deck）：`UnitInfo.form/.access` 在连接生命周期内
+不变，但 per-statement 路径每条语句都 strcasecmp 它们：
+
+| 调用点 | 次数 |
+|---|---|
+| `f2c::write(int)`（form） | 20,886,921 |
+| `write_builder` dtor `_is_stream`（STREAM） | ~23M |
+| `_unformatted_begin_record`（SEQUENTIAL） | 15,874,770 |
+| `_unformatted_read_marker` | 6,277,654 |
+
+合计 **~68M 次/deck ≈ 0.6B cycles**（差距的 11%），gfortran 侧为零
+（其运行时用 C 枚举存连接属性）。
+
+**修复**（`d6084d96`）：`UnitInfo` 增加 `is_unformatted`/`is_stream`/
+`is_sequential`，只在 `set_form`/`set_access` 里派生；全部 7 个赋值点
+（init_defaults、open_unit、三处 unit-5 采纳、_record_adopted_unit ——
+其中两处聚合初始化改写为显式赋值+setter）走 setter。热点路径读标志；
+open-time/INQUIRE 一次性路径仍比较字符串（本应如此）。
+
+**红测试** `tests/unit/test_unit_info_connection_flags.py`（`9f9b3118`）：
+规则 1（字符串只能在 setter 内赋值——扫描是全体的，新赋值点必须走 setter）
++ 规则 2（write.h/io.h 不得 strcasecmp 连接词）+ 两条变异验证。
+排除了 gfortran ABI 参数结构体 `op`/`iq` 的同名成员（它们不是 UnitInfo）。
+
+**门禁 `d6084d96`：ALL 4 PASS，TEST 4 = 47.363s，all_pass 47.751 → 前移**。
+
+| TEST | 结果 |
+|---|---|
+| TEST 1 e2e | PASS（6123 results: 5915 PASS / 208 SKIP / 0 DIFF） |
+| TEST 2 效率复现 | 13 项 0 FAIL |
+| TEST 3 NASTRAN | PASS，3.438s cpu |
+| TEST 4 MYSTRAN | PASS，**47.363s cpu = 0.992× all_pass（原 47.751s）** |
+
+辅证：全量交替 A/B（2 轮，485 deck）NEW 47.729/47.751 vs OLD（7108056e
+二进制）48.127/48.003；最大 deck 指令数 −2.9%、cycle −1.9%。
+**Round 28 四处修复至此全部落地，且首次跨过基线。**
+`all_pass` → `d6084d96`，归档 `20260914-020535_d6084d96`。

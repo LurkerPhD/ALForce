@@ -164,17 +164,68 @@ int main() {
     assert abs(float(got[1]) - 614.25) < 1e-9
 
 
-def test_runtime_shape_keeps_operator(tmp_path):
-    """An extent that depends on a variable must keep operator().
+def test_runtime_trailing_extent_still_folds(tmp_path):
+    """A runtime extent in the LAST dimension must not block the fold.
 
-    The fold needs every extent to be a compile-time constant; WORK(N)
-    with N a dummy has no constant stride, and operator() is exactly the
-    form that carries the runtime shape.
+    The flat offset is ``sum_d (idx_d - 1) * prod_{k<d} extent_k``: the
+    stride of each dimension is fixed by the extents BEFORE it, so a
+    runtime last extent never enters the addressing at all.  MITC8_B's
+    real shape is ``B(6, 6*elgp)`` — the hot loops there are exactly the
+    rows 1..6 over a runtime column count, and the stride is the literal 6.
+
+    This is the shape the whole lever exists for: measured 0.244B -> 0.175B
+    instructions (-28%) for the operator()/flat pair on it.
     """
-    out, code = _generate(tmp_path, "rt")
-    lines = [ln for ln in code.splitlines() if re.search(r"\bwork\d*\s*\(", ln)]
-    assert lines, (
-        "the runtime-shaped access (WORK(N), N a dummy) lost its "
-        "operator() form; only statically-shaped arrays may fold:\n"
-        + "\n".join(ln for ln in code.splitlines()
-                    if "work" in ln.lower() and "=" in ln))
+    src = tmp_path / "rtext.f90"
+    src.write_text("""\
+      SUBROUTINE RTE(B, N)
+      IMPLICIT NONE
+      INTEGER N
+      REAL*8, INTENT(INOUT) :: B(6,N)
+      INTEGER I, J
+      DO J = 1, N
+        DO I = 1, 6
+          B(I,J) = 0.0D0
+        ENDDO
+      ENDDO
+      END
+""")
+    out = tmp_path / "o_rtext"
+    r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
+              str(src), "-o", str(out)])
+    assert r.returncode == 0, r.stderr[-1500:]
+    code = "\n".join(p.read_text() for p in out.rglob("*.cpp"))
+    assert not [ln for ln in code.splitlines() if "b(i, j)" in ln], (
+        "B(6,N) with a runtime trailing extent kept operator(); its stride "
+        "for dimension 1 is the literal 6, so the access folds:\n"
+        + "\n".join(ln for ln in code.splitlines() if "b(" in ln.lower()))
+    assert [ln for ln in code.splitlines() if ".data()[" in ln], (
+        "no flat access was emitted for B(6,N):\n" + code)
+
+
+def test_double_index_keeps_operator(tmp_path):
+    """A double-valued MAX/MIN index must keep operator().
+
+    operator() takes int, so it truncates the fraction; a raw [] on
+    data() would not, and would address a different element
+    (gap_arpack_lanczos_mij).
+    """
+    src = tmp_path / "dbl.f90"
+    src.write_text("""\
+      SUBROUTINE DBLIDX(A, X, Y)
+      IMPLICIT NONE
+      REAL*8, INTENT(INOUT) :: A(2,2)
+      REAL*8, INTENT(IN)    :: X, Y
+      A(MAX(1,X), MIN(2,Y)) = 1.0D0
+      END
+""")
+    out = tmp_path / "o_dbl"
+    r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
+              str(src), "-o", str(out)])
+    assert r.returncode == 0, r.stderr[-1500:]
+    code = "\n".join(p.read_text() for p in out.rglob("*.cpp"))
+    lines = [ln for ln in code.splitlines() if "a(" in ln.lower()]
+    assert lines and not [ln for ln in lines if ".data()" in ln], (
+        "a double-valued MAX/MIN index was folded to a raw [] on data(), "
+        "which does not truncate the way operator()'s int parameter does:\n"
+        + "\n".join(lines))

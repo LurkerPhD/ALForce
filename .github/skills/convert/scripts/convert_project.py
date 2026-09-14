@@ -128,11 +128,58 @@ def load_project_config(config_path: Path) -> tuple[dict, Path]:
         for d in cfg.get('include_dirs', [])
     ]
     cfg.setdefault('pipeline_args', [])
+    _append_codegen_conversion_flags(cfg, project_dir)
     if cfg.get('compile_commands'):
         cc = Path(cfg['compile_commands'])
         cfg['compile_commands'] = str(
             project_dir / cc if not cc.is_absolute() else cc)
     return cfg, project_dir
+
+
+# Fortran flags that change CODE GENERATION and must therefore be applied on
+# the conversion side too, in the pipeline's spelling.  Kept in step with the
+# project build scripts' own copy of this map.
+_CODEGEN_FLAG_MAP = (
+    ('-fno-automatic', '--fno-automatic'),
+    ('-finit-local-zero', '--finit-local-zero'),
+)
+
+
+def _append_codegen_conversion_flags(cfg: dict, project_dir: Path) -> None:
+    """Add the pipeline flags implied by the project's reference FFLAGS.
+
+    The reference flags live in the project's ``build_script`` module
+    (``_get_flags``) — one authority.  Deriving the conversion's flags from
+    that same string is what keeps a corpus converted under the flags its
+    reference binary was built with; a second hand-written list in the
+    config drifts (only NASTRAN's reference passes -finit-local-zero).
+
+    Best-effort: a config without a resolvable ``build_script`` keeps the
+    ``pipeline_args`` it declares.
+    """
+    rel = cfg.get('build_script')
+    if not rel:
+        return
+    path = project_dir / rel
+    if not path.exists():
+        return
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        f"_projcfg_{path.stem}", path)
+    if spec is None or spec.loader is None:
+        return
+    mod = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        return
+    derive = getattr(mod, 'codegen_conversion_flags', None)
+    if derive is None:
+        return
+    args = cfg['pipeline_args']
+    for flag in derive():
+        if flag not in args:
+            args.append(flag)
 
     # Resolve source_dirs: relative paths → absolute (from project_dir)
     cfg['source_dirs'] = [

@@ -128,75 +128,11 @@ def load_project_config(config_path: Path) -> tuple[dict, Path]:
         for d in cfg.get('include_dirs', [])
     ]
     cfg.setdefault('pipeline_args', [])
-    _append_codegen_conversion_flags(cfg, project_dir)
     if cfg.get('compile_commands'):
         cc = Path(cfg['compile_commands'])
         cfg['compile_commands'] = str(
             project_dir / cc if not cc.is_absolute() else cc)
     return cfg, project_dir
-
-
-# Fortran flags that change CODE GENERATION and must therefore be applied on
-# the conversion side too, in the pipeline's spelling.  Kept in step with the
-# project build scripts' own copy of this map.
-_CODEGEN_FLAG_MAP = (
-    ('-fno-automatic', '--fno-automatic'),
-    ('-finit-local-zero', '--finit-local-zero'),
-)
-
-
-def derived_codegen_flags(build_script: Path) -> list:
-    """The pipeline flags implied by a project's reference FFLAGS.
-
-    The reference flags live in the project's ``build_script`` module
-    (``_get_flags``) — one authority.  Deriving the conversion's flags from
-    that same string is what keeps a corpus converted under the flags its
-    reference binary was built with; a second hand-written list in a config
-    drifts (only NASTRAN's reference passes -finit-local-zero).
-
-    Shared with the edd gate's loader (scripts_v2/edd/config), which drives
-    the same conversion through a different config path.
-
-    Best-effort: a build script that cannot be loaded or does not expose
-    the derivation yields no flags.
-    """
-    if not build_script.exists():
-        return []
-    import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        f"_projcfg_{build_script.stem}", build_script)
-    if spec is None or spec.loader is None:
-        return []
-    mod = importlib.util.module_from_spec(spec)
-    try:
-        spec.loader.exec_module(mod)
-    except Exception:
-        return []
-    derive = getattr(mod, 'codegen_conversion_flags', None)
-    return list(derive()) if derive is not None else []
-
-
-def _append_codegen_conversion_flags(cfg: dict, project_dir: Path) -> None:
-    """Add the project's derived code-generation flags to ``pipeline_args``."""
-    rel = cfg.get('build_script')
-    if not rel:
-        return
-    args = cfg['pipeline_args']
-    for flag in derived_codegen_flags(project_dir / rel):
-        if flag not in args:
-            args.append(flag)
-
-    # Resolve source_dirs: relative paths → absolute (from project_dir)
-    cfg['source_dirs'] = [
-        str(project_dir / d) if not Path(d).is_absolute() else d
-        for d in cfg['source_dirs']
-    ]
-    cfg['include_dirs'] = [
-        str(project_dir / d) if not Path(d).is_absolute() else d
-        for d in cfg.get('include_dirs', [])
-    ]
-    cfg.setdefault('pipeline_args', [])
-    return cfg
 
 
 # ═══════════════════════════════════════════════════════════════

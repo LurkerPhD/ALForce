@@ -86,39 +86,8 @@ def load_config(config_path: Path) -> dict:
     cfg.setdefault('fc', 'gfortran')
     cfg.setdefault('pipeline_args', [])
     cfg.setdefault('module_dirs', [])
-    _apply_codegen_conversion_flags(cfg)
     return cfg
 
-
-def _apply_codegen_conversion_flags(cfg: dict) -> None:
-    """Add the pipeline flags implied by the project's reference FFLAGS.
-
-    A Fortran flag that changes CODE GENERATION (-fno-automatic,
-    -finit-local-zero) has to be applied on the conversion side too, or the
-    generated C++ stops matching the reference binary.  The reference
-    flags live in the project's ``build_script`` module — one authority;
-    this shares the derivation with the skills' convert_project loader
-    rather than keeping a second list, which is how the two drifted.
-
-    Best-effort: a config without a resolvable ``build_script`` keeps the
-    ``pipeline_args`` it declares.
-    """
-    cfg_dir = cfg.get('_config_dir')
-    rel = cfg.get('build_script')
-    if not cfg_dir or not rel:
-        return
-    path = Path(cfg_dir) / rel
-    if not path.exists():
-        return
-    try:
-        import convert_project  # skills/convert scripts (see edd/__init__)
-        derive = convert_project.derived_codegen_flags
-    except (ImportError, AttributeError):
-        return
-    args = cfg['pipeline_args']
-    for flag in derive(path):
-        if flag not in args:
-            args.append(flag)
 
 
 def resolve_script(path_str: str, cfg: dict) -> Path:

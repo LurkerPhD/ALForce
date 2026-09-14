@@ -122,31 +122,6 @@ def _get_flags(mode: str) -> tuple[str, str]:
         return '-O0 -g -fcheck=bounds', '-O0 -g'
     return ('-O2 -fno-automatic', '-O2')
 
-
-# Fortran flags that change CODE GENERATION and therefore must be applied
-# on the conversion side too: deepf2c reproduces the reference build, so a
-# corpus whose reference compiler ran with one of these must be converted
-# with it.  The reference flags above are the authority — this maps them to
-# the pipeline's spelling, so the two can never drift apart.
-_CODEGEN_FLAG_MAP = (
-    ('-fno-automatic', '--fno-automatic'),
-    ('-finit-local-zero', '--finit-local-zero'),
-)
-
-
-def codegen_conversion_flags(mode: str = 'release') -> list[str]:
-    """The pipeline flags implied by this project's reference FFLAGS.
-
-    Single authority for "which code-generation flags does this corpus's
-    reference build use": the conversion derives them from the same
-    ``_get_flags`` string the reference compile uses, instead of keeping a
-    second hand-written list that can drift (test_project_conversion_flags).
-    """
-    fflags, _ = _get_flags(mode)
-    return [pipeline for fortran, pipeline in _CODEGEN_FLAG_MAP
-            if fortran in fflags]
-
-
 def _infer_build_type(fflags: str) -> str:
     return 'Debug' if '-O0' in fflags else 'Release'
 

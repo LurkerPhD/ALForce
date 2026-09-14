@@ -181,55 +181,6 @@ def _strip_managed_block(text: str) -> str:
     return text
 
 
-def _filter_fortran_source_lists(cmake_path: Path, replaced: set[str]) -> int:
-    """Remove replaced sources from CMake's Fortran source lists.
-
-    **Token-level, not line-level.**  LAPACK writes these as
-
-        set(ALLAUX ilaenv.f ilaenv2stage.f ieeeck.f ...)
-
-    — many file names per line, spread over continuation lines.  A line-level
-    filter that expects one file name per line matches nothing at all, which is
-    exactly the bug this replaces: the overlay swapped ``ilaenv.f`` for
-    ``ilaenv.cpp`` and CMake then failed with "Cannot find source file:
-    ilaenv.f".  Filtering per whitespace-separated token drops the entry
-    wherever it appears and leaves the list's structure intact.
-
-    Only tokens that look like a Fortran source path are considered, so
-    ``set(ALLAUX`` and continuation indentation are never touched.
-
-    A token may carry a trailing ``)`` — ``set(SBLAS1 ... srotm.f)`` and
-    ``add_executable(testversion ilaver.f LAPACK_version.f)`` both put a
-    ``.f)`` in the stream.  That paren belongs to the enclosing command, not
-    to the source name, so it is stripped for the stem comparison — but if
-    the token is DROPPED the paren must stay, or the command loses its
-    closing paren (``set(SBLAS1 ...`` with no ``)``) and CMake reports
-    "Parse error. Function missing ending ')'".
-    """
-    text = _strip_managed_block(cmake_path.read_text())
-    out_lines, dropped = [], 0
-    for line in text.splitlines(keepends=True):
-        eol = '\n' if line.endswith('\n') else ''
-        body = line[:-1] if eol else line
-        pieces, kept = body.split(' '), []
-        for piece in pieces:
-            stem = piece.strip()
-            trailing = ''
-            while stem.endswith(')') and stem.count(')') > stem.count('('):
-                stem, trailing = stem[:-1], trailing + ')'
-            if (stem and _is_fortran_src(Path(stem))
-                    and Path(stem).stem.lower() in replaced):
-                dropped += 1
-                # Keep the enclosing command's closing paren.
-                if trailing:
-                    kept.append(trailing)
-                continue
-            kept.append(piece)
-        out_lines.append(' '.join(kept) + eol)
-    cmake_path.write_text(''.join(out_lines))
-    return dropped
-
-
 def _cmake_files_naming_sources(overlay_dir: Path) -> list[Path]:
     """Every CMakeLists.txt that names Fortran sources directly.
 

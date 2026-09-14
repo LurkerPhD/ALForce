@@ -4380,3 +4380,51 @@ R29-2 的门要求**每个** extent 都是编译期常量。算术上这是过�
 **R29-2 本身是站得住的**：严格条件下的折叠在两个独立门禁 + 两轮交替 A/B
 （4/4 次比较）中一致优于 all_pass（约 -0.5s）。`all_pass` 本轮仍**不动** ——
 前一次门禁单样本是 47.667s（噪声高样本），本次门禁结束后按规则判定。
+
+### R30：零参数按文件落地（`e3146d5d`）+ 门禁单样本噪声的实证
+
+#### 真正的缺口只有一个 elif
+
+`-finit-local-zero` 早就有字段、序列化、`flags_for_file`、`LowerContext`，
+但 `src/compile_commands.py` 的 argv 解析里**没有对应分支** ——
+所以 `compile_commands.json` 中的 per-file 写法被静默忽略。
+而 flag 是**按文件**的属性（`-fno-automatic` 就是这么走的，既有夹具
+`gap_compile_commands_per_file` 正是这个形状：`auto_counter.f90` 单独带
+`-finit-local-zero`）。修复 = 一个 `elif`，与 `-fno-automatic` 分支并列。
+
+验证：per-file flag 现在确实改变生成码（`w({4}, f2c_r8{})` vs `w(4)`）。
+
+#### 删除我造的机制（净 −308 行）
+
+`-fno-automatic` 的落地只有**两处**：argv 分支 + 各项目 `pipeline_args` 一行。
+我为 `-finit-local-zero` 造了 `codegen_conversion_flags()` /
+`derived_codegen_flags()` / 两个 loader 钩子 / 202 行守卫文件 ——
+**全部多余**，且正是它们把我拖进"哪个消费者漏了"的循环。已删除。
+两个直接调用 `run_pipeline.py` 的 harness（`test_perf.py`、`verify_gap.sh`）
+改为普通字面量传参，与 `-fno-automatic` 一致。
+
+顺带修好：`test_perf.py`（门禁 TEST 2）此前**参考编译带 `-finit-local-zero`
+而转换不带** —— TEST 2 一直在比较"局部数组零初始化"不一致的两个构建。
+`verify_gap.sh` 此前两个 flag 都不传（参考却都用），gap 验证工具一直在测错的 C++。
+
+#### 门禁 `e3146d5d`：ALL 4 PASS，但 TEST 4 是**同一二进制的噪声**
+
+| TEST | 结果 |
+|---|---|
+| TEST 1 e2e | PASS（0 DIFF / 0 FAIL） |
+| TEST 2 效率复现 | 13 项 0 FAIL（**C++ 侧首次与参考同 flag**） |
+| TEST 3 NASTRAN | PASS，3.420s cpu |
+| TEST 4 MYSTRAN | PASS，**47.441s** |
+
+TEST 4 = 1.027× `all_pass`（46.189s）⇒ 按规则 **`all_pass` 不动**。
+但该数字**不含任何性能信号**：本次 MYSTRAN 二进制与 `all_pass` 的
+**sha256 完全相同**（`0f5b441232939426`），本轮的改动
+（一个 argv 分支 + 两个 harness 脚本）根本进不了 MYSTRAN 的构建路径。
+
+**同一二进制重复测量（3 次）：46.070 / 47.431 / 47.820 —— 极差 1.75s（±1.9%）。**
+即 46.189（`all_pass` 的取值）与 47.441（本次）都是同一分布里的样本，
+前者是偏低的那次。**门禁单样本的 MYSTRAN 数字分辨不了 ~2% 以下的效应**，
+而近期几个杠杆的效应（R29-2 约 0.5s ≈ 1%）正在这个量级之下 ——
+**R29-2 那类改动只能靠多轮交替 A/B 判定，不能靠门禁单样本。**
+`all_pass` 保持在 `2dd0ccdc`（规则如此）；但其 46.189s 不可复现，
+不应被当作"当前性能水平"引用。

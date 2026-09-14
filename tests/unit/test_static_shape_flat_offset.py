@@ -1,0 +1,172 @@
+"""Statically-shaped array element access must emit a flat offset.
+
+R29-2.  perf record on the largest MYSTRAN deck, both binaries: the MITC
+shell-element family costs 5.43% of Fortran's instructions and 10.85% of
+ours (+5.4 points) against a total gap of 5.6% — that family is
+essentially the whole remaining difference, at identical IPC (4.06 vs
+4.02), so it is extra work rather than stalls.
+
+Mechanism, read off the generated code: ``EMG4/MITC_ADD_TO_B.cpp`` is six
+statements, each touching ``b(k, col, point)`` twice.  Every access runs
+the variadic ``operator()`` whose offset is computed by a loop over the
+rank with ``_lb[d]``/``_dims[d]`` member loads, while gfortran folds the
+same access to ``(k-1) + (col-1)*6 + (point-1)*36`` with immediate
+constants.  ``_dims``/``_lb`` are runtime members, so g++ cannot fold
+them.
+
+Measured on the real shape (B(6,48,4) dummy + TENSOR(3,3), the six
+statements of MITC_ADD_TO_B):
+
+    form A (variadic operator())   2.177B instructions  0.391B cycles
+    form B (flat data()[base+k])   0.796B instructions  0.161B cycles
+
+2.7x / 2.4x, matching the 2.4x seen on mitc8_b_.  The flat form is
+provably identical when the extents are compile-time constants and every
+lower bound is 1: no index can go negative, so ``operator()``'s
+owning-only negative-index sink is unreachable, and its view path is
+exactly ``_p[idx]``.  Dummies (non-owning ``arr(T*, dims)`` views) are the
+common shape here.
+
+Pinned here:
+  1. a statically-shaped element access emits the flat form;
+  2. the flat and operator() forms agree on a real compiled program;
+  3. runtime-shaped arrays (extent depends on a variable) keep operator().
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+
+def _run(cmd, **kw):
+    kw.setdefault("capture_output", True)
+    kw.setdefault("text", True)
+    kw.setdefault("timeout", 600)
+    return subprocess.run(cmd, **kw)
+
+
+# A statically-shaped dummy with unit lower bounds — the MITC kernel shape
+# (B(6,48,4) and TENSOR(3,3) are the real MYSTRAN declarations), plus a
+# runtime-shaped array that must NOT take the flat path.
+CASE = """\
+      SUBROUTINE ADDT(B, POINT, COL, SCALAR, TENSOR, N, WORK)
+      IMPLICIT NONE
+      INTEGER N
+      REAL*8, INTENT(INOUT) :: B(6,48,4)
+      REAL*8, INTENT(IN)    :: TENSOR(3,3)
+      REAL*8, INTENT(IN)    :: SCALAR
+      REAL*8                :: WORK(N)
+      INTEGER, INTENT(IN)   :: POINT, COL
+      B(1,COL,POINT) = B(1,COL,POINT) + SCALAR*TENSOR(1,1)
+      B(2,COL,POINT) = B(2,COL,POINT) + SCALAR*TENSOR(2,2)
+      B(3,COL,POINT) = B(3,COL,POINT) + SCALAR*TENSOR(3,3)
+      B(4,COL,POINT) = B(4,COL,POINT) + SCALAR*TENSOR(1,2)
+      B(5,COL,POINT) = B(5,COL,POINT) + SCALAR*TENSOR(2,3)
+      B(6,COL,POINT) = B(6,COL,POINT) + SCALAR*TENSOR(1,3)
+      WORK(COL) = B(1,COL,POINT)
+      END
+"""
+
+
+def _generate(tmp: Path, tag: str = "flat") -> str:
+    f = tmp / f"{tag}.f"
+    f.write_text(CASE)
+    out = tmp / f"out_{tag}"
+    r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
+              str(f), "-o", str(out)])
+    assert r.returncode == 0, r.stderr[-2000:]
+    cpps = list(out.rglob("*.cpp"))
+    assert cpps, f"no .cpp emitted for {tag}"
+    return out, "\n".join(p.read_text() for p in cpps)
+
+
+def test_static_shape_emits_flat_offset(tmp_path):
+    """A compile-time-shaped element access must fold to a flat offset.
+
+    The flat form is what lets g++ compute ``(k-1) + (col-1)*6 +
+    (point-1)*36`` once, with immediate constants, instead of running the
+    variadic offset loop and loading ``_lb``/``_dims`` per access.
+    """
+    out, code = _generate(tmp_path)
+    # The 2-D/3-D accesses on statically-shaped arrays:
+    assert re.search(r"B\d*\[[^\]]*\+[^\]]*\]", code), (
+        "statically-shaped 3-D access did not fold to a flat subscript — "
+        "the variadic operator() loop is still emitted:\n"
+        + "\n".join(ln for ln in code.splitlines()
+                    if "B(" in ln or "B[" in ln))
+    bad = [ln for ln in code.splitlines()
+           if re.search(r"\bB\d*\s*\(\s*1\s*,", ln)]
+    assert not bad, (
+        "3-D access still goes through operator() (offset loop + _lb/_dims "
+        "loads per access); the MITC kernels are 2.4x Fortran's cost "
+        "because of exactly this:\n" + "\n".join(bad))
+
+
+def test_flat_and_operator_forms_agree(tmp_path):
+    """The folded access must compute the same element as operator().
+
+    Compiles the generated unit and runs it against a small driver, so a
+    wrong stride constant cannot pass by looking right.
+    """
+    out, code = _generate(tmp_path, "agree")
+    drv = tmp_path / "drv.cpp"
+    drv.write_text("""\
+#include <cstdio>
+#include <cmath>
+#include <cstdint>
+#define F2C_COMPILER_GFORTRAN
+#define F2C_ABI_GFORTRAN
+#define F2C_FC_GFORTRAN
+#include "runtime/common.h"
+#include "runtime/abi_mangle.h"
+#include "agree.h"
+int main() {
+    double b[6*48*4], t[9], work[10];
+    for (int i = 0; i < 6*48*4; ++i) b[i] = 0.25 + i;
+    for (int i = 0; i < 9; ++i) t[i] = 1.0 + i;
+    f2c_i4 point = 3, col = 7, n = 10;
+    double scalar = 2.0;
+    F2C_ABI_PROC(addt)(b, &point, &col, &scalar, t, &n, work);
+    // B(6,48,4): strides are 1, 6, 288, so B(1,7,3) is
+    // (1-1) + (7-1)*6 + (3-1)*288 = 612.
+    printf("%.6f %.6f\\n", b[612], work[6]);
+    return 0;
+}
+""")
+    exe = tmp_path / "agree"
+    r = _run(["g++", "-std=c++17", "-O1", "-I", str(out),
+              "-I", str(out / "runtime")] + [str(p) for p in out.rglob("*.cpp")]
+             + [str(drv), "-o", str(exe), "-lpthread"])
+    assert r.returncode == 0, f"generated C++ did not compile:\n{r.stderr[:1200]}"
+    r = _run([str(exe)])
+    assert r.returncode == 0, r.stderr[:400]
+    got = r.stdout.split()
+    # b[612] = 0.25 + 612 = 612.25, plus scalar*t(1,1) = 2.0*1.0 -> 614.25
+    assert abs(float(got[0]) - 614.25) < 1e-9, (
+        f"folded access read the wrong element: {r.stdout!r} "
+        "(expected 614.250000 at flat index 612)")
+    assert abs(float(got[1]) - 614.25) < 1e-9
+
+
+def test_runtime_shape_keeps_operator(tmp_path):
+    """An extent that depends on a variable must keep operator().
+
+    The fold needs every extent to be a compile-time constant; WORK(N)
+    with N a dummy has no constant stride, and operator() is exactly the
+    form that carries the runtime shape.
+    """
+    out, code = _generate(tmp_path, "rt")
+    lines = [ln for ln in code.splitlines() if re.search(r"\bwork\d*\s*\(", ln)]
+    assert lines, (
+        "the runtime-shaped access (WORK(N), N a dummy) lost its "
+        "operator() form; only statically-shaped arrays may fold:\n"
+        + "\n".join(ln for ln in code.splitlines()
+                    if "work" in ln.lower() and "=" in ln))

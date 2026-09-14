@@ -579,6 +579,16 @@ def _fallback_to_fortran(ctx, key: str) -> None:
                     if p.is_file():
                         p.unlink()
                         n_removed += 1
+        # 3) A corpus whose cpp_candidates is FLAT (no per-source dirs — the
+        #    e2e fixtures, and any corpus that writes beside the output root)
+        #    keeps its file at ``<root>/<stem>.cpp`` while the key still
+        #    carries a directory.  Try the key's own name at the root too.
+        #    Only when the key HAS a directory: a root-level key is step 1.
+        if sub.as_posix() not in ('', '.'):
+            for flat in (root / f'{base}.cpp', root / f'{base}.h'):
+                if flat.is_file():
+                    flat.unlink()
+                    n_removed += 1
     build_out = ctx.build_curr / '_build'
     if build_out.is_dir():
         # The object sits at ``<build>/<key's dir>/CMakeFiles/<target>.dir/

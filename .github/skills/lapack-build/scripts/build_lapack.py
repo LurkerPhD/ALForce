@@ -282,24 +282,115 @@ def _rewrite_fortran_sources(cmake: Path) -> int:
     the CMake file that names it (relative tokens such as ``../INSTALL/x.f``
     resolve against that file's directory).  ``lsame.f`` in ``BLAS/SRC`` is
     NOT rewritten just because ``lsame`` converted somewhere else.
+
+    **It is a re-derivation, not a one-way edit.**  Each source token is
+    replaced by whichever of its spellings exists beside the CMake file —
+    ``.cpp`` when the stem is converted, the Fortran name otherwise — so a
+    stem that leaves the PASS set gets its token back.  An append-only
+    rewrite could not: ``_restore_overlay_stem`` brings ``ilaver.f`` back,
+    and the token stayed ``ilaver.cpp``, pointing at a file that no longer
+    existed (configure: ``Cannot find source file: ilaver.cpp``).  Reading
+    the tree each time also means the result depends only on the current
+    overlay, never on how many batches have run through it.
     """
     text = cmake.read_text()
     base_dir = cmake.parent
     count = 0
 
+    _SRC_TOKEN = re.compile(
+        r'(?<![\w./-])(?P<name>(?:\.\./)*[A-Za-z0-9_][A-Za-z0-9_./+-]*?)'
+        r'\.(?P<ext>cpp|f90|F90|f95|F95|f03|F03|f08|F08|f77|F77|for|FOR|f|F)'
+        r'(?=$|[\s)])')
+
     def _sub(m: re.Match) -> str:
         nonlocal count
-        name, ext = m.group('name'), m.group('ext')
+        name = m.group('name')
+        if Path(name).suffix:
+            return m.group(0)       # already carries a directory/dot form
         cpp = base_dir / f'{name}.cpp'
-        if cpp.is_file():
+        fsrc = _fortran_sibling(base_dir, name)
+        if cpp.is_file() and fsrc is None:
+            want = f'{name}.cpp'
+        elif fsrc is not None:
+            want = f'{name}{fsrc.suffix}'
+        else:
+            # Neither spelling is beside the CMake file.  The overlay can be
+            # left this way by an earlier run (a .cpp applied and then
+            # retired without the .f coming back, which is the state this
+            # fix exists for): the token still names one of them, so resolve
+            # it against the corpus tree and bring the file in, rather than
+            # leaving CMake to fail on a name that cannot be satisfied.
+            if not _restore_pristine_into(base_dir, name):
+                return m.group(0)
+            want = f'{name}{_RESTORED_SUFFIX[0]}'
+        if want != m.group(0):
             count += 1
-            return f'{name}.cpp'
-        return m.group(0)
+        return want
 
-    out = _F_SOURCE_TOKEN.sub(_sub, text)
+    out = _SRC_TOKEN.sub(_sub, text)
     if count:
         cmake.write_text(out)
     return count
+
+
+def _restore_pristine_into(directory: Path, name: str) -> bool:
+    """Copy the corpus's Fortran source for *name* into *directory*.
+
+    Used when a CMake file names a source that the overlay has lost
+    entirely — a stem whose ``.cpp`` was applied and then retired, with the
+    original ``.f`` never copied back (see ``_restore_overlay_stem``).
+    Returns True when a file was placed.
+    """
+    stem = Path(name).name
+    matches = [p for p in LAPACK_ROOT.rglob(f'{stem}.[fF]*')
+               if p.is_file() and _is_fortran_src(p)]
+    if len(matches) > 1:
+        # Prefer the one whose directory mirrors this CMake file's own path
+        # below the overlay root, so two `lsame.f` (BLAS/SRC and INSTALL)
+        # each resolve to their own.  The overlay lives outside the corpus
+        # tree (build_lapack/curr/src_overlay/<same layout>), so the path
+        # below the overlay is the key to match on.
+        rel_dir = _below_overlay(directory)
+        if rel_dir is not None:
+            for p in matches:
+                if str(p.parent).endswith(str(rel_dir)):
+                    matches = [p]
+                    break
+    if len(matches) != 1:
+        return False
+    dst = directory / matches[0].name
+    if not dst.exists():
+        shutil.copy2(matches[0], dst)
+    _RESTORED_SUFFIX[0] = matches[0].suffix
+    return True
+
+
+def _below_overlay(directory: Path) -> Path | None:
+    """*directory*'s path below the ``src_overlay`` root, if it is under one."""
+    parts = directory.parts
+    if 'src_overlay' in parts:
+        i = parts.index('src_overlay')
+        rest = parts[i + 1:]
+        return Path(*rest) if rest else Path('.')
+    return None
+
+
+# The suffix of the file _restore_pristine_into just placed (the corpus may
+# spell it .f, .f90, .F90, ...).  A one-slot handoff keeps the substitution
+# body readable; the rewrite is single-threaded within one process.
+_RESTORED_SUFFIX = ['.f']
+
+
+def _fortran_sibling(directory: Path, name: str) -> Path | None:
+    """The Fortran source *name* refers to in *directory*, if any."""
+    base = Path(name).name
+    for p in directory.glob(f'{base}.[fF]*'):
+        if p.is_file() and _is_fortran_src(p):
+            return p
+    for p in directory.glob(f'{base}.[fF]'):
+        if p.is_file() and _is_fortran_src(p):
+            return p
+    return None
 
 
 def _overlay_cmake(overlay_dir: Path) -> None:
@@ -547,6 +638,21 @@ def _restore_overlay_stem(overlay_dir: Path, stem: str) -> bool:
     bisect bug made necessary: a .cpp applied by an earlier batch must not
     linger in the overlay once the stem leaves the converted set, or it keeps
     building as C++ in every later batch and contaminates the comparison.
+
+    **Both halves of the replacement are undone.**  ``_apply_cpp_replacement``
+    DELETES the overlay's Fortran source when it writes the ``.cpp``, so
+    removing only the ``.cpp`` leaves the stem with no source at all — and
+    the CMake token, which the rewrite already turned into ``.cpp``, then
+    names a file that does not exist:
+
+        CMake Error at .../INSTALL/CMakeLists.txt:20 (add_executable):
+          Cannot find source file: ilaver.cpp
+
+    Observed live on 2026-09-14: ``INSTALL/ilaver.f`` was TODO (never in the
+    PASS set), the overlay held neither ``ilaver.f`` nor ``ilaver.cpp``, and
+    configure failed for the whole project.  MYSTRAN's version copies the
+    source back (``shutil.copy2``); this one only checked that a pristine
+    copy existed somewhere, which is not the same thing.
     """
     cpp = _find_cpp_destination(overlay_dir, stem)
     if cpp is None:
@@ -557,27 +663,41 @@ def _restore_overlay_stem(overlay_dir: Path, stem: str) -> bool:
     # the overlay disagree with the state table, so a later inspection (or a
     # glob-based CMake change) sees a converted stem that is not in the PASS set.
     cpp.with_suffix('.h').unlink(missing_ok=True)
-    want = cpp.stem.lower()
-    for base in ('SRC', 'BLAS/SRC', 'INSTALL'):
-        d = overlay_dir / base
-        if not d.is_dir():
-            continue
-        for p in d.rglob('*'):
-            if p.is_file() and _is_fortran_src(p) and p.stem.lower() == want:
-                cpp.unlink()
-                return True
-    # No Fortran sibling in the overlay — restore from the pristine tree.
-    stem_path, _, name = stem.partition('/')
-    for base in ('SRC', 'BLAS/SRC', 'INSTALL'):
-        cand = LAPACK_ROOT / base / Path(stem).name
-        if cand.exists():
-            cpp.unlink()
-            return True
-        for p in (LAPACK_ROOT / base).rglob('*'):
-            if p.is_file() and _is_fortran_src(p) and p.stem.lower() == want:
-                cpp.unlink()
-                return True
-    return False
+    # Find the pristine Fortran source to restore.  The overlay's copy is
+    # gone (the apply deleted it), so this comes from the corpus tree.
+    src_f = _find_pristine_source(stem)
+    cpp.unlink()
+    if src_f is not None:
+        dst_f = cpp.with_suffix(src_f.suffix)
+        if not dst_f.exists():
+            shutil.copy2(src_f, dst_f)
+    return True
+
+
+def _find_pristine_source(stem: str) -> Path | None:
+    """The corpus's untouched Fortran source for *stem*.
+
+    ``stem`` is the state key (``INSTALL/ilaver.f``); its directory is the
+    one to look in, so two sources of the same name in different directories
+    resolve to their own file.  Falls back to a name search only when the
+    key's own directory has no answer.
+    """
+    rel = Path(stem)
+    want = rel.stem.lower()
+    direct = LAPACK_ROOT / rel
+    if direct.is_file() and _is_fortran_src(direct):
+        return direct
+    # The key may carry a promoted directory (BLAS/SRC) or a bare name.
+    candidates = [p for p in LAPACK_ROOT.rglob(f'{rel.stem}.[fF]*')
+                  if p.is_file() and _is_fortran_src(p)
+                  and p.stem.lower() == want]
+    if len(candidates) == 1:
+        return candidates[0]
+    # Several homonyms: prefer the one whose directory ends with the key's.
+    for p in candidates:
+        if str(p.parent).endswith(str(rel.parent)):
+            return p
+    return None
 
 
 def _cmake_build(src_dir: Path, build_dir: Path, jobs: int,

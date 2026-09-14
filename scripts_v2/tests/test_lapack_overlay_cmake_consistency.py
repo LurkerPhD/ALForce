@@ -257,3 +257,73 @@ def test_the_real_lapack_builder_filters_install(tmp_path):
 
 if __name__ == '__main__':
     raise SystemExit(pytest.main([__file__, '-q']))
+
+
+# ── the inverse direction: a stem that LEAVES the converted set ────
+
+def test_restoring_a_stem_brings_its_fortran_source_back(tmp_path):
+    """Leaving the PASS set must undo the replacement, both halves of it.
+
+    ``_apply_cpp_replacement`` deletes the overlay's ``.f`` as well as
+    writing the ``.cpp``, so a restore that only removes the ``.cpp``
+    leaves the stem with NO source at all — and the CMake token, which the
+    rewrite already turned into ``.cpp``, then names a file that does not
+    exist.  Observed live: ``INSTALL/ilaver.f`` was TODO in the state (never
+    in PASS), yet the overlay had no ``ilaver.f`` and no ``ilaver.cpp``,
+    and configure failed with ``Cannot find source file: ilaver.cpp``.
+
+    The regression is invisible in MYSTRAN, whose ``_restore_overlay_stem``
+    copies the Fortran source back; LAPACK's only checked that a pristine
+    copy exists somewhere.
+    """
+    overlay = _make_overlay(
+        tmp_path, PER_DEPTH_LAYOUT,
+        ['SRC/ilaenv.f', 'SRC/ieeeck.f',
+         'INSTALL/ilaver.f', 'INSTALL/LAPACK_version.f'])
+    _replace_with_cpp(overlay, ['INSTALL/ilaver.f'])
+    assert not (overlay / 'INSTALL/ilaver.f').exists()
+
+    assert build_lapack._restore_overlay_stem(overlay, 'INSTALL/ilaver.f')
+
+    # The Fortran source is back...
+    assert (overlay / 'INSTALL/ilaver.f').exists(), (
+        'restore removed the .cpp but did not bring the .f back — the stem '
+        'now has no source at all')
+    # ...and the generated pair is gone.
+    assert not (overlay / 'INSTALL/ilaver.cpp').exists()
+    assert not (overlay / 'INSTALL/ilaver.h').exists()
+
+
+def test_a_token_reverts_when_its_stem_leaves_the_pass_set(tmp_path):
+    """The rewrite is a re-derivation, so a restore reverts the CMake token.
+
+    Live failure this pins: the all-C++ probe converted ``INSTALL/ilaver.f``,
+    the rewrite turned the token into ``ilaver.cpp`` and the apply deleted
+    the ``.f``; a later build (a batch whose PASS set excludes ``ilaver``)
+    restored the ``.f`` — but the token stayed ``ilaver.cpp``, and configure
+    died with ``Cannot find source file: ilaver.cpp``.  An append-only
+    rewrite cannot pass this: the second call has nothing new to write.
+    """
+    overlay = _make_overlay(
+        tmp_path, PER_DEPTH_LAYOUT,
+        ['SRC/ilaenv.f', 'SRC/ieeeck.f',
+         'INSTALL/ilaver.f', 'INSTALL/LAPACK_version.f'])
+
+    # The probe: ilaver converts.
+    _replace_with_cpp(overlay, ['INSTALL/ilaver.f'])
+    build_lapack._enable_cxx_in_cmake(overlay)
+    inst = overlay / 'INSTALL' / 'CMakeLists.txt'
+    assert 'ilaver.cpp' in inst.read_text()
+
+    # A later batch: ilaver is NOT in the PASS set, so it is restored.
+    assert build_lapack._restore_overlay_stem(overlay, 'INSTALL/ilaver.f')
+    build_lapack._enable_cxx_in_cmake(overlay)
+
+    text = inst.read_text()
+    assert 'ilaver.f' in text, (
+        'the CMake token still names ilaver.cpp after the stem was restored '
+        'to Fortran — configure will fail on a file that does not exist')
+    assert 'ilaver.cpp' not in text
+    assert not _violations(overlay), (
+        'the overlay references a source it does not have:\n  '
+        + '\n  '.join(_violations(overlay)))

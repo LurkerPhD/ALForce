@@ -12,6 +12,7 @@ import time
 
 from pathlib import Path
 
+from . import bench_hooks
 from . import config as cfg_mod
 from . import count
 from . import log
@@ -22,7 +23,8 @@ from .config import PROJECT_ROOT
 def run_benchmark_suite(exe_path: Path, cfg: dict,
                         origin_dir: Path | None = None,
                         keep_going: bool = False,
-                        timeout: int = 1800) -> tuple[str, bool]:
+                        timeout: int = 1800,
+                        build_dir: Path | None = None) -> tuple[str, bool]:
     """Run the configured benchmark suite. Returns ``(output, ok)``.
 
     *origin_dir*, when given, is passed as ``--baseline`` so comparisons
@@ -33,16 +35,16 @@ def run_benchmark_suite(exe_path: Path, cfg: dict,
     timeouts like ``--timeout 10 --max-test-time 30 --retry 3`` are its
     own loop), so a tight process timeout (120s) kills a legitimate
     full-suite run mid-way (audit finding 7.2.1).
+
+    The argv is built by the corpus's ``bench_argv`` hook, resolved from
+    *cfg*; the harness supplies no corpus-specific flags of its own.  See
+    :mod:`edd.bench_hooks` for the contract.
     """
     bscript = cfg_mod.benchmark_script_path(cfg or {})
-    cmd = [sys.executable, '-u', str(bscript), '-x', str(exe_path),
-           '--timeout', '10']
-    if origin_dir is not None:
-        cmd += ['--baseline', str(origin_dir)]
-    if keep_going:
-        cmd += ['-k']
-    if 'nastran95' in str(bscript):
-        cmd += ['--max-test-time', '30', '--retry', '3']
+    env = bench_hooks.BenchEnv(
+        exe=exe_path, build_dir=build_dir, origin_dir=origin_dir,
+        results_dir=None, timeout=timeout, keep_going=keep_going)
+    cmd = [sys.executable, '-u', str(bscript)] + bench_hooks.resolve(cfg).argv(env)
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, cwd=PROJECT_ROOT, start_new_session=True)
     try:
@@ -58,30 +60,14 @@ def run_benchmark_suite(exe_path: Path, cfg: dict,
         return (stdout or '') + '\n' + (stderr or ''), False
 
 
-def parse_total_cpu(bench_output: str) -> float | None:
-    """Parse the ``Total CPU time: N.NNNs`` line benchmark.py now prints.
+def parse_total_cpu(bench_output: str, cfg: dict | None = None) -> float | None:
+    """Load-immune CPU seconds from the benchmark output, if it reports any.
 
-    This is the load-immune deck-compute aggregate (sum of each deck's child
-    CPU user+sys), the value the regression gate compares for C++-vs-Fortran
-    parity.  Returns None when the line is absent (older benchmark.py /
-    non-nastran suite), so callers fall back to wall elapsed.
+    Delegates to the corpus's ``bench_parse_cpu`` hook (default: the
+    ``Total CPU time: N.NNNs`` convention).  Returns None when nothing is
+    reported, so callers fall back to wall elapsed.
     """
-    for line in bench_output.splitlines():
-        # NASTRAN benchmark.py prints "Total CPU time:"; the MYSTRAN
-        # benchmark prints "Benchmark Total CPU time:" (the bare "Total CPU
-        # time =" is MYSTRAN's OWN per-run output line, filtered from .f06).
-        if 'Total CPU time' in line and 'Benchmark Total' not in line \
-                and not line.strip().startswith('Total CPU time ='):
-            try:
-                return float(line.split(':')[1].strip().rstrip('s'))
-            except (IndexError, ValueError):
-                return None
-        if 'Benchmark Total CPU time' in line:
-            try:
-                return float(line.split(':')[1].strip().rstrip('s'))
-            except (IndexError, ValueError):
-                return None
-    return None
+    return bench_hooks.resolve(cfg or {}).parse_cpu(bench_output)
 
 
 def extract_fail_details(bench_output: str, bench_ok: bool) -> str:
@@ -95,29 +81,32 @@ def extract_fail_details(bench_output: str, bench_ok: bool) -> str:
 
 
 # ── Origin (generated golden) management ──────────────────────
-def origin_ready(origin_dir: Path) -> bool:
-    """True if *origin_dir* already holds generated golden .out files."""
-    return bool(origin_dir.exists()) and any(origin_dir.rglob('*.out'))
+# Both delegate to the corpus's hooks for the origin's own shape.  What an
+# "origin" IS differs by corpus: a golden-file corpus stores reference
+# outputs, a self-verifying corpus (one whose drivers check their own
+# residuals and print a verdict) has no golden to store and records that the
+# reference build ran green instead.  That is the corpus's decision to make,
+# so it lives in the corpus's hooks — never in a branch here.
+def origin_ready(origin_dir: Path, cfg: dict | None = None) -> bool:
+    """True if *origin_dir* already holds a usable origin for this corpus."""
+    env = bench_hooks.BenchEnv(
+        exe=Path(), build_dir=None, origin_dir=origin_dir,
+        results_dir=None, timeout=0, keep_going=False)
+    return bench_hooks.resolve(cfg or {}).origin_ready(env)
 
 
-def save_origin(results_dir: Path, origin_dir: Path) -> int:
-    """Copy generated .out files from *results_dir* to *origin_dir*.
+def save_origin(results_dir: Path, origin_dir: Path, cfg: dict | None = None,
+                ok: bool = True) -> int:
+    """Capture the origin from this run; returns the number of entries saved.
 
-    Layout: ``<name>/<stem>.out`` (same layout the benchmark expects from
-    ``--baseline``).  Returns the number of files copied.
+    A return of 0 means "nothing usable was captured" and the caller aborts —
+    that is why a self-verifying corpus must record something explicit rather
+    than vacuously copying nothing.
     """
-    if not results_dir.exists():
-        return 0
-    n = 0
-    for out in results_dir.rglob('*.out'):
-        if out.name == 'golden.out':
-            continue  # benchmark helper symlink — not a test output
-        rel = out.relative_to(results_dir)
-        dst = origin_dir / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(str(out), str(dst))
-        n += 1
-    return n
+    env = bench_hooks.BenchEnv(
+        exe=Path(), build_dir=None, origin_dir=origin_dir,
+        results_dir=results_dir, timeout=0, keep_going=False, ok=ok)
+    return bench_hooks.resolve(cfg or {}).save_origin(env)
 
 
 def origin_jobs(ctx) -> int:
@@ -145,7 +134,7 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
     as-is when already present.  Returns True when ready.
     """
     origin_dir = ctx.origin_dir
-    if origin_ready(origin_dir):
+    if origin_ready(origin_dir, ctx.cfg):
         log.action(f"origin {origin_dir} already exists — using directly",
                    action=Action.INFO)
         return True
@@ -182,8 +171,8 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
     _bench_t0 = time.monotonic()
     bench_output, bench_ok = run_benchmark_suite(
         exe_path, timeout=timeout, cfg=ctx.cfg,
-        origin_dir=origin_dir, keep_going=True)
-    _cpu = parse_total_cpu(bench_output)
+        origin_dir=origin_dir, keep_going=True, build_dir=build_dir)
+    _cpu = parse_total_cpu(bench_output, ctx.cfg)
     _ts = _cpu if _cpu is not None else time.monotonic() - _bench_t0
     log.action(f"benchmark OK — {_ts:.3f}s"
                + (" (cpu)" if _cpu is not None else " (wall)"),
@@ -194,23 +183,27 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
                    f"({bc.crash} crash, {bc.timeout} timeout) — cannot proceed",
                    action=Action.ERROR)
         return False
-    n = save_origin(build_dir / 'benchmark_results', origin_dir)
+    n = save_origin(build_dir / 'benchmark_results', origin_dir,
+                    ctx.cfg, ok=bench_ok)
     if n == 0:
-        log.action(f"origin run produced no .out files "
-                   f"(bench_ok={bench_ok}, {n} captured) — aborting; "
+        log.action(f"origin run captured nothing "
+                   f"(bench_ok={bench_ok}, {n} entries) — aborting; "
                    f"see {build_dir / 'benchmark_results'}",
                    action=Action.ERROR)
         return False
     # Keep the origin EXECUTABLE with the baseline: the _origin_*_tmp dir
     # is a scratch area rmtree'd on regeneration, but the pure-Fortran
     # reference binary is what regression/perf tooling compares against
-    # (baseline timing, mixed-vs-pure syscall profiles).
-    try:
-        exe_dst = origin_dir / 'bin' / builder.BINARY_NAME
-        exe_dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(exe_path, exe_dst)
-    except OSError as exc:
-        log.action(f"origin exe copy failed: {exc}", action=Action.WARN)
-    log.action(f"origin generated: {origin_dir} ({n} .out files, "
+    # (baseline timing, mixed-vs-pure syscall profiles).  Only a corpus
+    # whose run target IS an executable has one to copy.
+    exe_dst = None
+    if exe_path.is_file():
+        try:
+            exe_dst = origin_dir / 'bin' / builder.BINARY_NAME
+            exe_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(exe_path, exe_dst)
+        except OSError as exc:
+            log.action(f"origin exe copy failed: {exc}", action=Action.WARN)
+    log.action(f"origin generated: {origin_dir} ({n} entries, "
                f"exe {exe_dst})", action=Action.INFO)
     return True

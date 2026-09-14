@@ -104,12 +104,22 @@ def resolve_script(path_str: str, cfg: dict) -> Path:
 
 
 # ── External scripts ──────────────────────────────────────────
+# The build-script contract.  A corpus supplies these; the harness uses them
+# and knows nothing else about the corpus.  Checked at import so a corpus that
+# is missing one fails here, by name, instead of at some later call site.
+BUILDER_CONTRACT = ('BINARY_NAME', '_get_flags', '_setup_build_dir',
+                    '_build_fort', '_build_mixed', '_regenerate_makefiles')
+
+
 def import_builder(cfg: dict):
     """Import the build script module from cfg['build_script'].
 
-    Contract (same as v1): the module must export ``BINARY_NAME`` and
-    ``_get_flags`` / ``_setup_build_dir`` / ``_build_fort`` / ``_build_mixed``
-    / ``_regenerate_makefiles``.
+    Contract: the module must export every name in :data:`BUILDER_CONTRACT`.
+    A missing one is an error naming the corpus module and the gap — it is
+    NOT defaulted.  (This used to fall back to ``BINARY_NAME = 'nastran'``,
+    a corpus name baked into the generic loader: a new corpus that forgot to
+    declare its binary silently inherited NASTRAN's and failed much later,
+    pointing at the wrong file.)
     """
     script = cfg.get('build_script')
     if not script:
@@ -118,8 +128,12 @@ def import_builder(cfg: dict):
     script_path = resolve_script(script, cfg)
     sys.path.insert(0, str(script_path.parent))
     mod = importlib.import_module(script_path.stem)
-    if not hasattr(mod, 'BINARY_NAME'):
-        mod.BINARY_NAME = 'nastran'
+    missing = [n for n in BUILDER_CONTRACT if not hasattr(mod, n)]
+    if missing:
+        log.action(f"build script {script_path.name} does not implement the "
+                   f"builder contract — missing: {', '.join(missing)}",
+                   action=Action.ERROR)
+        sys.exit(1)
     return mod
 
 

@@ -45,6 +45,11 @@ RUNTIME_DIR  = PROJECT_ROOT / 'src'
 
 DEFAULT_BUILD_DIR = PROJECT_ROOT / 'build_nastran' / 'nastran_cpp'
 
+# The harness looks for the built binary here; declared rather than assumed.
+# (edd/config.import_builder used to default a missing BINARY_NAME to
+# 'nastran', which is this corpus's name living in the generic loader.)
+BINARY_NAME = 'nastran'
+
 # ── ANSI colors ────────────────────────────────────────────────
 _C = {
     'green': '\033[32m',
@@ -1258,6 +1263,24 @@ def main() -> None:
         if not ok:
             sys.exit(1)
         print(f"{_C['green']}{_ts()} BUILD SUCCESS{_C['reset']} — {build_dir / 'bin' / 'nastran'}")
+
+
+# ── EDD benchmark hooks ───────────────────────────────────────
+# This corpus's benchmark suite needs flags no other corpus uses.  Declaring
+# them HERE is the point of the hook contract (edd/bench_hooks.py): the EDD
+# harness must not know any corpus's specifics, so it previously branched on
+# this file's *name* to add them.  Same argv shape as the convention default,
+# plus this suite's own per-test budget and retry count.
+
+def bench_argv(env):
+    """See edd.bench_hooks — the convention shape plus NASTRAN's own knobs."""
+    argv = ['-x', str(env.exe), '--timeout', str(env.timeout)]
+    if env.origin_dir is not None:
+        argv += ['--baseline', str(env.origin_dir)]
+    if env.keep_going:
+        argv += ['-k']
+    argv += ['--max-test-time', '30', '--retry', '3']
+    return argv
 
 
 if __name__ == '__main__':

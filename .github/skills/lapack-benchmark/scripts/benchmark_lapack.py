@@ -209,6 +209,13 @@ def _selftest() -> bool:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run the LAPACK verification suite")
+    # `-x` is the shared corpus-suite handle (see edd/bench_hooks.py): the EDD
+    # harness passes the RUN TARGET there for every corpus.  For a
+    # single-executable corpus that is the binary; this suite runs in a built
+    # tree, so it is accepted as the build dir — same flag, corpus's own
+    # meaning, no special case in the harness.
+    ap.add_argument("-x", "--exe", dest="run_target", nargs="?", default=None,
+                    help=argparse.SUPPRESS)
     ap.add_argument("-b", "--build-dir", type=Path, default=DEFAULT_BUILD_DIR)
     ap.add_argument("-j", "--jobs", type=int, default=8)
     ap.add_argument("--test", type=str, default=None,
@@ -221,6 +228,10 @@ def main() -> int:
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
+
+    # A run target wins over the default build dir; -b still wins over both.
+    if args.run_target and args.build_dir == DEFAULT_BUILD_DIR:
+        args.build_dir = Path(args.run_target)
 
     if args.selftest:
         ok = _selftest()

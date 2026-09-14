@@ -120,7 +120,7 @@ def build_and_bench(ctx, clean: bool = False, prev_converted=None,
     bench_start = time.monotonic()
     bench_output, bench_ok = bench.run_benchmark_suite(
         exe_path, cfg=ctx.cfg, origin_dir=ctx.origin_dir,
-        keep_going=keep_going)
+        keep_going=keep_going, build_dir=ctx.build_curr)
     bench_elapsed = time.monotonic() - bench_start
     build_output += '\n' + bench_output
     fail_details = bench.extract_fail_details(bench_output, bench_ok)
@@ -134,7 +134,7 @@ def build_and_bench(ctx, clean: bool = False, prev_converted=None,
     # benchmark.py provides it — the number the regression gate compares for
     # C++-vs-Fortran parity — falling back to wall elapsed.  Wall is
     # contaminated by competing load and frequency scaling.
-    bench_cpu = bench.parse_total_cpu(bench_output)
+    bench_cpu = bench.parse_total_cpu(bench_output, ctx.cfg)
     time_s = bench_cpu if bench_cpu is not None else bench_elapsed
     suffix = ' (cpu)' if bench_cpu is not None else ' (wall)'
     if bench_ok and not fail_details:

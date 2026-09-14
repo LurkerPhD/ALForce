@@ -49,7 +49,7 @@ def test_ensure_origin_creates_origin_dir_before_benchmark(tmp_path, monkeypatch
     seen = {}
 
     def fake_run(exe_path, origin_dir=None, timeout=1800, cfg=None,
-                 keep_going=False):
+                 keep_going=False, build_dir=None):
         seen['origin_exists'] = Path(origin_dir).is_dir()
         if not seen['origin_exists']:
             return ('ERROR: baseline directory not found: '

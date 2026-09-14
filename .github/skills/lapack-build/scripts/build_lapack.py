@@ -570,5 +570,52 @@ def main() -> int:
     return 0
 
 
+# ── EDD benchmark hooks ───────────────────────────────────────
+# This corpus is SELF-VERIFYING, which changes three of the four hook slots.
+# Each driver computes its own residuals and prints a verdict, so there is no
+# golden file to store and nothing for a `--baseline` to point at; and the run
+# target is the built tree (the suite drives its own CTest registration), not
+# a single executable.  Declaring that here keeps EDD corpus-agnostic — see
+# edd/bench_hooks.py for the contract and the default (golden-file) shape.
+
+_ORIGIN_STAMP = 'self_verifying.origin'   # marker: the reference build ran green
+
+
+def bench_argv(env):
+    """The suite runs in a built tree, not on one executable.
+
+    ``-x`` receives that tree; the suite discovers its own registrations.
+    No ``--baseline``: there is no golden to compare against — each driver
+    already checks itself, so a baseline flag would be meaningless rather
+    than merely ignored.
+    """
+    target = env.build_dir if env.build_dir is not None else env.exe
+    return ['-x', str(target), '--timeout', str(env.timeout)]
+
+
+def bench_origin_ready(env):
+    """The origin here is a recorded green reference run, not stored output."""
+    return (env.origin_dir / _ORIGIN_STAMP).is_file()
+
+
+def bench_save_origin(env):
+    """Record that the pure-Fortran reference build ran green.
+
+    There is no golden to copy: the suite's own verdict IS the reference
+    (measured on the pure-Fortran build: 215/215 CTest, 0 numerical / 0 other
+    errors across 5,444,421 LAPACK and 315,872 BLAS checks).  A run that did
+    NOT come back green must record nothing — returning a count for a failed
+    run would hand the EDD loop an origin that silently misjudges every
+    later batch, which is exactly the failure the golden corpora avoid by
+    storing nothing when the run is unclean.
+    """
+    if not env.ok:
+        return 0
+    env.origin_dir.mkdir(parents=True, exist_ok=True)
+    (env.origin_dir / _ORIGIN_STAMP).write_text(
+        'reference (pure-Fortran) build reported a clean run\n')
+    return 1
+
+
 if __name__ == '__main__':
     sys.exit(main())

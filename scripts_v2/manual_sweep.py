@@ -63,7 +63,7 @@ def main() -> int:
     exe_path = ctx.build_curr / 'bin' / ctx.builder.BINARY_NAME
     bench_output, bench_ok = bench.run_benchmark_suite(
         exe_path, cfg=ctx.cfg, origin_dir=ctx.origin_dir,
-        timeout=args.bench_timeout)
+        timeout=args.bench_timeout, build_dir=ctx.build_curr)
     sys.stdout.write(bench_output)
     if bench_ok:
         log.action("BENCH OK", action=Action.OK)

@@ -99,7 +99,8 @@ def _build_and_maybe_benchmark(ctx, stem_status) -> tuple[bool, str, str]:
         return True, output, ''
     exe_path = ctx.build_curr / 'bin' / ctx.builder.BINARY_NAME
     bench_output, bench_ok = bench.run_benchmark_suite(
-        exe_path, cfg=ctx.cfg, origin_dir=ctx.origin_dir)
+        exe_path, cfg=ctx.cfg, origin_dir=ctx.origin_dir,
+        build_dir=ctx.build_curr)
     output += '\n' + bench_output
     bc = count.BenchCounts.parse(bench_output)
     if bc.crash > 0:

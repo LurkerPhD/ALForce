@@ -196,7 +196,8 @@ def bl_build_bench(ctx) -> str:
         if ctx.bl_ok:
             exe = ctx.build_curr / 'bin' / ctx.builder.BINARY_NAME
             bench_out, bench_ok = bench.run_benchmark_suite(
-                exe, timeout=1800, cfg=ctx.cfg, origin_dir=ctx.origin_dir)
+                exe, timeout=1800, cfg=ctx.cfg, origin_dir=ctx.origin_dir,
+                build_dir=ctx.build_curr)
             ctx.bl_output = fort_out + '\n' + bench_out
             ctx.bl_fail_details = bench.extract_fail_details(bench_out,
                                                              bench_ok)

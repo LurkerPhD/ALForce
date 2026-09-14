@@ -80,15 +80,22 @@ def _build_manifest(paths: list, args: argparse.Namespace,
         "total_count": len(files),
         "skipped": [],
     }
+    # The compile database is invariant across the loop: parse it once.
+    # Calling ``compile_command_map`` per file re-read and re-parsed the whole
+    # file (and resolved every entry) once per source — O(files x db).  On
+    # LAPACK's 6980-file tree against its 2.9 MB database that is ~4542 s of
+    # discovery, which reads as a hang; corpora that never set
+    # ``compile_commands`` never entered the branch and so never showed it.
+    cc_map: Dict[str, FileCompileFlags] = (
+        compile_command_map(Path(args.compile_commands))
+        if args.compile_commands else {})
     for i, fpath in enumerate(files):
         # The map's values are FileCompileFlags objects, but an entry may be
         # missing ({} from the .get default) — and `.as_dict()` is what turns
         # either into the JSON-able mapping the manifest stores.  The empty
         # dict default is the "no compile command for this file" case.
-        flags: Union[FileCompileFlags, Dict[str, Any]] = {}
-        if args.compile_commands:
-            flags = compile_command_map(Path(args.compile_commands)).get(
-                os.path.abspath(fpath), {})
+        flags: Union[FileCompileFlags, Dict[str, Any]] = cc_map.get(
+            os.path.abspath(fpath), {})
         flags_dict = flags.as_dict() if isinstance(flags, FileCompileFlags) \
             else flags
         fixed = flags_dict.get('fixed_format')

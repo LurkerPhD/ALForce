@@ -59,8 +59,21 @@ class Tuning:
 
 
 # ── Config loading ────────────────────────────────────────────
-def load_config(config_path: Path) -> dict:
-    """Load project config JSON, resolve paths relative to its directory."""
+def load_config(config_path: Path, *,
+                resolve_plan_now: bool = True) -> dict:
+    """Load project config JSON, resolve paths relative to its directory.
+
+    *resolve_plan_now*: resolve the corpus plan as part of loading.  That is
+    the right default — every driver reads the plan and nothing after the
+    front end re-parses the config.  It is also EARLY: for a corpus whose
+    plan comes from a compile database (LAPACK), the database is a build
+    artifact that does not exist until the reference build has run, so a
+    caller that builds before it converts passes ``False`` and resolves
+    later via :func:`ensure_plan`.  Ordering is the whole point, hence an
+    explicit switch rather than a silent fallback: a consumer that resolves
+    from the raw config is one that will eventually disagree with the front
+    end about the plan.
+    """
     if not config_path.exists():
         log.action(f"config not found: {config_path}", action=Action.ERROR)
         sys.exit(1)
@@ -86,12 +99,28 @@ def load_config(config_path: Path) -> dict:
     cfg.setdefault('fc', 'gfortran')
     cfg.setdefault('pipeline_args', [])
     cfg.setdefault('module_dirs', [])
+    if not resolve_plan_now:
+        return cfg
     # The front end resolves the corpus ONCE, here.  Everything downstream —
     # the state keys, the dependency index, the emitter's placement — reads
     # the plan this adds, so nothing after this point parses the config JSON
     # or the compile database again.
     from src.build_plan import resolve as resolve_plan
     return resolve_plan(cfg)
+
+
+def ensure_plan(ctx) -> None:
+    """Resolve the corpus plan if it has not been resolved yet.
+
+    For a deferred-resolution run (see :func:`load_config`): the plan is
+    resolved once, here, at the point the caller knows its inputs exist.
+    Idempotent — a second call is a no-op, because the front end resolves ONCE
+    and every later reader must see the same answer.
+    """
+    if 'sources' in ctx.cfg:
+        return
+    from src.build_plan import resolve as resolve_plan
+    resolve_plan(ctx.cfg)
 
 
 

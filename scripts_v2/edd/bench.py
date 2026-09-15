@@ -126,6 +126,38 @@ def origin_jobs(ctx) -> int:
     return _resolve_jobs(None)
 
 
+def _publish_compile_commands(cfg: dict, build_dir: Path) -> None:
+    """Copy the reference build's compile database to the path the config names.
+
+    A corpus that needs per-file compiler flags gets them from a compile
+    database, and for LAPACK that database is a BUILD ARTIFACT: CMake writes
+    it next to the build it configured (``-DCMAKE_EXPORT_COMPILE_COMMANDS=ON``
+    in ``build_lapack.py::_cmake_build``).  For the reference build that
+    directory is the scratch ``_origin_<mode>_tmp`` — not the path a consumer
+    reads — so without this the file the config declares is never created on a
+    clean tree, and the run dies at startup before its first step.
+
+    Best-effort by design: a corpus that exports nothing (MYSTRAN, NASTRAN-95
+    — neither passes the export flag) is a no-op, and an absent database is
+    reported by whoever RESOLVES the plan, where the failure has a cause to
+    name.  An existing target is left alone: rewriting it would move its mtime
+    and could force a needless downstream reconciliation.
+    """
+    declared = (cfg or {}).get('compile_commands')
+    if not declared:
+        return  # this corpus does not use a database
+    produced = Path(build_dir) / 'compile_commands.json'
+    target = Path(declared)
+    if target.exists() or not produced.exists():
+        return
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(produced, target)
+    except OSError as exc:
+        log.action(f"compile database publish failed: {exc}",
+                   action=Action.WARN)
+
+
 def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
     """Make sure ``$BUILD_DIR/origin_<mode>/`` exists before the EDD loop runs.
 
@@ -134,9 +166,17 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
     as-is when already present.  Returns True when ready.
     """
     origin_dir = ctx.origin_dir
+    # The reference build's CMake dir: the sibling scratch dir, and where
+    # CMake exports its compile database.  Derived once, before the early
+    # return, so the publish path and the build path cannot drift.
+    build_dir = Path(origin_dir).parent / f'_origin_{mode}_tmp'
     if origin_ready(origin_dir, ctx.cfg):
         log.action(f"origin {origin_dir} already exists — using directly",
                    action=Action.INFO)
+        # An already-good origin can still be missing the PUBLISHED database
+        # (the file is what gets deleted, not the build tree), so publish on
+        # this path too rather than only after a build.
+        _publish_compile_commands(ctx.cfg, build_dir)
         return True
 
     origin_dir = Path(origin_dir).resolve()
@@ -145,7 +185,6 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
     builder = ctx.builder
     fflags, _cxxflags = builder._get_flags(mode)
     jobs = origin_jobs(ctx)
-    build_dir = origin_dir.parent / f'_origin_{mode}_tmp'
     if build_dir.exists():
         shutil.rmtree(build_dir)
     build_dir.mkdir(parents=True, exist_ok=True)
@@ -206,4 +245,8 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
             log.action(f"origin exe copy failed: {exc}", action=Action.WARN)
     log.action(f"origin generated: {origin_dir} ({n} entries, "
                f"exe {exe_dst})", action=Action.INFO)
+    # The reference build is what PRODUCES the compile database the config
+    # declares (CMake exports it into this build dir).  Publish it now, so the
+    # plan can be resolved after this step — see edd_mods.edd_resolve_plan.
+    _publish_compile_commands(ctx.cfg, build_dir)
     return True

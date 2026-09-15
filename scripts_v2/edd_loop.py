@@ -81,7 +81,11 @@ def main() -> None:
     args.retry = args.start == 'retry'
     args.all_cpp = args.start == 'allcpp'
 
-    cfg = config.load_config(Path(args.config))
+    # Resolution is DEFERRED: a corpus whose plan comes from a compile
+    # database (LAPACK) declares a file that is a BUILD ARTIFACT — it appears
+    # only when the flow's reference build runs.  The flow resolves the plan
+    # in edd_resolve_plan, between that build and the conversion that reads it.
+    cfg = config.load_config(Path(args.config), resolve_plan_now=False)
     target_dir = cfg['target_dir']
     # All logical cores, always — see the same note in find_bad_apples.py.
     # No --jobs flag, no config override.

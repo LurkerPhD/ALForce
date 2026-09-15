@@ -11,6 +11,7 @@ from pathlib import Path
 import convert_project  # noqa: F401  (sys.path set by edd/__init__)
 
 from .. import bench, count
+from .. import config
 from .. import dependency
 from .. import build
 from .. import decision
@@ -109,6 +110,35 @@ def edd_setup_sources(ctx) -> str:
     with the benchmark sources downloaded.
     """
     run_setup_if_needed(ctx.cfg)
+    return NEXT
+
+
+@register
+def edd_resolve_plan(ctx) -> str:
+    """Resolve the corpus plan — now that the reference build has run.
+
+    The plan is normally resolved at config load.  For a corpus whose per-file
+    flags come from a compile database (LAPACK), that database is a BUILD
+    ARTIFACT: it exists only after the reference build, which is why
+    ``edd_loop.py`` loads its config with ``resolve_plan_now=False`` and the
+    resolution happens here instead — after ``edd_ensure_origin`` produced the
+    database and before ``edd_ensure_candidates`` reads the plan.
+
+    A missing database at this point is a real, nameable failure (the
+    reference build did not export one), so it is an ABORT with a cause
+    rather than the FileNotFoundError a startup resolve would have raised.
+    """
+    try:
+        config.ensure_plan(ctx)
+    except FileNotFoundError as exc:
+        log.action(f"compile database missing after the reference build: {exc}",
+                   action=Action.ERROR)
+        log.action("the corpus declares 'compile_commands' but the reference "
+                   "build did not produce it — check that the corpus builder "
+                   "exports one (CMAKE_EXPORT_COMPILE_COMMANDS)", action=Action.ERROR)
+        return ABORT
+    log.action(f"plan resolved: {len(ctx.cfg['sources'])} source file(s)",
+               action=Action.INFO)
     return NEXT
 
 
@@ -555,6 +585,10 @@ def edd_flow(ctx) -> list:
         # (wiped) tree, failing any source that #includes them
         # (PRINT_BUILD_INFO) — a latent order bug only --fresh exposed.
         'edd_ensure_origin',
+        # The plan comes from the reference build's compile database (when the
+        # corpus declares one), so it is resolved HERE — after that build
+        # produced it, before anything reads it.
+        'edd_resolve_plan',
         'edd_ensure_candidates',
         'edd_load_state',
         {'loop': 'edd_loop',

@@ -121,25 +121,20 @@ def save_origin(results_dir: Path, origin_dir: Path) -> int:
 
 
 def origin_jobs(ctx) -> int:
-    """Parallelism for the origin (pure-original) build.
+    """Parallelism for the origin (pure-original) build: every logical core.
 
-    The entry points (``edd_loop`` / ``find_bad_apples``) already resolve
-    ``--jobs``: the CLI default is every logical core, and a config ``jobs``
-    value overrides it.  Reading ``cfg['jobs']`` directly here instead
-    returned 1 for every config that leaves it null — which is the normal
-    spelling, and what ``f2c_lapack.json`` and ``f2c_nastran95.json`` both
-    ship — so the origin build ran single-threaded on a 24-core box: one
-    ``f951`` at a time, ~6% CPU, tens of minutes per project.
+    Reading ``cfg['jobs'] or 1`` here instead pinned this build to **one**
+    worker for every config that leaves the field null — the normal spelling,
+    and what all three corpora ship — so a 6980-file LAPACK origin built one
+    ``f951`` at a time on a 24-core box: ~6% CPU and tens of minutes.
 
-    ``ctx.args`` is the already-resolved value; ``cfg`` is the fallback for
-    callers that build a context without going through those entry points.
-    The None ⇒ all-cores rule itself lives in ``runner._resolve_jobs``.
+    There is no longer anything to read: parallelism is a policy with no
+    override, defined once in ``runner._resolve_jobs``.  ``ctx`` is kept as
+    the parameter because every call site has one and this is the origin
+    path's name for the answer.
     """
     from .runner import _resolve_jobs
-    jobs = getattr(ctx.args, 'jobs', None)
-    if jobs is None:
-        jobs = ctx.cfg.get('jobs')
-    return _resolve_jobs(jobs)
+    return _resolve_jobs(None)
 
 
 def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:

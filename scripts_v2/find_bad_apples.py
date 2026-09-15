@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / 'util'))
 
-from edd import config, log  # noqa: E402
+from edd import config, log, runner  # noqa: E402
 from edd.log import Action  # noqa: E402
 from edd.context import EddContext  # noqa: E402
 from edd.mod import ABORT, run_flow  # noqa: E402
@@ -55,15 +55,20 @@ def main() -> None:
     agent_choices = list_agent_names()
     ap.add_argument('--agent', default=agent_choices[0], choices=agent_choices,
                     help='Agent profile name (default: config.json first profile)')
-    ap.add_argument('--jobs', '-j', type=int, default=os.cpu_count())
     ap.add_argument('--mode', '-m', choices=['debug', 'release'],
                     default='release')
     args = ap.parse_args()
 
     cfg = config.load_config(Path(args.config))
-    if cfg.get('jobs'):
-        # null/missing → keep CLI default (all logical cores).
-        args.jobs = cfg['jobs']
+    # Parallelism is a policy, not a knob: every build task takes all
+    # logical cores.  There is no --jobs flag and no config override, so no
+    # caller can quietly pin this to 1 (which `cfg['jobs'] or 1` did for
+    # every config shipping a null "jobs" — the normal spelling — and made
+    # the LAPACK origin build run one f951 at a time on a 24-core box).
+    # The multi-config split in runner._run_configs still divides the cores
+    # among its workers; that is resource allocation, not a parallelism
+    # setting.
+    args.jobs = runner._resolve_jobs(None)
     log.install_tee(Path(cfg['target_dir']) / 'find_bad_apples.log')
     log.reset_ts()
     log.action(f"Config: {Path(args.config).name}", action=Action.INFO)

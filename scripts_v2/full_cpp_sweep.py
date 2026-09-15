@@ -176,15 +176,14 @@ def main() -> int:
     agent_choices = list_agent_names()
     ap.add_argument('--agent', default=agent_choices[0], choices=agent_choices,
                     help='Agent profile name (default: config.json first profile)')
-    ap.add_argument('--jobs', '-j', type=int, default=16,
-                    help='Parallel jobs (default: 16)')
     ap.add_argument('--mode', '-m', choices=['debug', 'release'], default='debug',
                     help='Build mode')
     args = ap.parse_args()
 
     cfg = config.load_config(Path(args.config))
-    if 'jobs' in cfg:
-        args.jobs = cfg['jobs']
+    # All logical cores, always (see runner._resolve_jobs).
+    from edd import runner
+    args.jobs = runner._resolve_jobs(None)
 
     log.install_tee(Path(cfg['target_dir']) / 'full_cpp_sweep.log')
     log.reset_ts()

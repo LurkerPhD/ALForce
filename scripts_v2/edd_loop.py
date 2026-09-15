@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / '
 
 from agent_runner import list_agent_names  # noqa: E402
 
-from edd import config, log  # noqa: E402
+from edd import config, log, runner  # noqa: E402
 from edd.log import Action  # noqa: E402
 from edd.context import EddContext  # noqa: E402
 from edd.mod import ABORT, run_flow  # noqa: E402
@@ -68,8 +68,6 @@ def main() -> None:
     ap.add_argument('-s', '--strategy', choices=['clean', 'overwrite', 'rotate'],
                     default='overwrite',
                     help='Build strategy (default: overwrite)')
-    ap.add_argument('--jobs', '-j', type=int, default=os.cpu_count(),
-                    help=f'Parallel jobs (default: {os.cpu_count()})')
     ap.add_argument('--mode', '-m', choices=['debug', 'release'], default='debug',
                     help='Build mode')
     ap.add_argument('--advance', type=int, default=None,
@@ -85,11 +83,9 @@ def main() -> None:
 
     cfg = config.load_config(Path(args.config))
     target_dir = cfg['target_dir']
-    if cfg.get('jobs'):
-        # A null/missing jobs leaves the CLI default (all logical cores) —
-        # the "force highest core count" policy.  Only an explicit positive
-        # value pins the parallelism.
-        args.jobs = cfg['jobs']
+    # All logical cores, always — see the same note in find_bad_apples.py.
+    # No --jobs flag, no config override.
+    args.jobs = runner._resolve_jobs(None)
 
     log.install_tee(Path(target_dir) / 'edd_loop.log')
     log.reset_ts()

@@ -312,15 +312,27 @@ def _cmake_source_fp() -> list:
     return [h.hexdigest()]
 
 
-def _resolve_jobs(jobs: int | None) -> int:
-    """Resolve a jobs value to a concrete parallelism count.
+def _resolve_jobs(jobs: int | None = None) -> int:
+    """Parallelism for one build task: every logical core.
 
-    ``None`` → all logical cores (the user's "force highest core count"
-    directive); an explicit value is kept as-is.  Never below 1.
+    This is a **policy, not a knob**.  Build tasks are CPU-bound and there is
+    no reason to run one on fewer cores than the machine has, so a jobs value
+    no longer selects anything — the parameter is kept only so the few
+    internal callers that pass one (and the tests that exercise the
+    multi-config split) do not have to change shape.
+
+    The reason it is *enforced* here rather than merely defaulted: a null
+    ``jobs`` in the corpus config used to reach ``cfg['jobs'] or 1`` in
+    ``bench.ensure_origin`` and pin that build to **one** worker, on a
+    24-core box, for every config that omits the field — which is all of
+    them.  A default is something a caller can fail to apply; a policy with
+    no override cannot be silently lost.
+
+    Parallelism *across* configs is a different decision and stays in
+    :func:`_run_configs`, which divides the cores among its workers so the
+    total does not exceed them.
     """
-    if jobs is None:
-        return max(1, os.cpu_count() or 1)
-    return max(1, jobs)
+    return max(1, os.cpu_count() or 1)
 
 
 def run_config(fc: str, int8: bool, selected: list[str],

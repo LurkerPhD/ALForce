@@ -3,7 +3,6 @@
   "setup_script": ".github/skills/lapack-build/scripts/setup_lapack.py",
   "build_script": ".github/skills/lapack-build/scripts/build_lapack.py",
   "benchmark_script": ".github/skills/lapack-benchmark/scripts/benchmark_lapack.py",
-  "jobs": null,
   "source_dirs": [
     "benchmarks/lapack/SRC",
     "benchmarks/lapack/BLAS/SRC",

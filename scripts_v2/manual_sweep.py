@@ -26,7 +26,6 @@ from full_cpp_sweep import _build_all_cpp  # noqa: E402
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument('--config', '-c', default='f2c_nastran95.json')
-    ap.add_argument('--jobs', '-j', type=int, default=16)
     ap.add_argument('--mode', '-m', choices=['debug', 'release'], default='debug')
     ap.add_argument('--build-only', action='store_true',
                     help='Build only; do not run the benchmark suite')
@@ -35,8 +34,11 @@ def main() -> int:
     args = ap.parse_args()
 
     cfg = config.load_config(Path(args.config))
-    if 'jobs' in cfg:
-        args.jobs = cfg['jobs']
+    # All logical cores, always: parallelism is a policy with no override
+    # (see runner._resolve_jobs).  The old flag defaulted to 16, silently
+    # leaving a third of a 24-core box idle even when nobody passed it.
+    from edd import runner
+    args.jobs = runner._resolve_jobs(None)
 
     log.install_tee(Path(cfg['target_dir']) / 'manual_sweep.log')
     log.reset_ts()

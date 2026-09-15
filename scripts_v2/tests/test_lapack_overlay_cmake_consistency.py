@@ -405,3 +405,48 @@ def test_a_relative_token_resolves_against_its_own_directory(tmp_path):
     assert '../INSTALL/sroundup_lwork.cpp' in text, (
         f'the relative token was not rewritten:\n{text}')
     assert not _violations(overlay), '\n  '.join(_violations(overlay))
+
+
+def test_homonyms_do_not_collapse_when_the_overlay_is_scanned(tmp_path):
+    """N same-named files must not reduce to one name.
+
+    ``_overlay_cpp_stems`` returned ``{p.stem.lower()}`` — the BARE name — and
+    its result is fed to ``_restore_overlay_stem``, which resolves by state
+    KEY.  LAPACK has 18 ``chkxer_64.f`` (one per ``x*_64_sources`` group), so
+    they collapsed to the single name ``chkxer_64``, and
+    ``_find_cpp_destination(overlay, 'chkxer_64')`` returns None because the
+    exact path does not match and the rglob fallback is ambiguous.
+
+    Every one of those 18 keys is F2C_FAIL, so none is ever converted — but
+    the restore still ran, failed to locate them, and left the overlay with
+    NEITHER a ``.cpp`` nor a ``.f``.  The test binaries then referenced
+    ``chkxer_64_`` with nothing defining it:
+
+        /usr/bin/ld: ... undefined reference to `chkxer_64_'
+
+    which is a link failure naming no file, so the bisect judged it global and
+    aborted after finding 33 bad apples.
+
+    The scan must therefore return what the restore consumes: the key.
+    """
+    layout = {'CMakeLists.txt': 'project(LAPACK C)\nadd_subdirectory(TESTING)\n',
+              'TESTING/CMakeLists.txt': 'add_subdirectory(a)\n'}
+    sources = ['TESTING/a/chkxer_64.f', 'TESTING/b/chkxer_64.f']
+    overlay = _make_overlay(tmp_path, layout, sources)
+    # Both become .cpp (the state of the probe before the stems are retired).
+    for name in sources:
+        p = overlay / name
+        p.with_suffix('.cpp').write_text('// generated\n')
+        p.unlink()
+
+    stems = build_lapack._overlay_cpp_stems(overlay)
+    assert len(stems) == 2, (
+        'two same-named files collapsed to one entry '
+        f'({sorted(stems)}), so a restore cannot tell them apart and will '
+        'locate neither')
+    # And each must be resolvable by the function that consumes them.
+    for key in stems:
+        assert build_lapack._find_cpp_destination(overlay, key) is not None, (
+            f'the scanned name {key!r} does not resolve to a file, so '
+            '_restore_overlay_stem would skip it and leave the overlay with '
+            'no source for that stem at all')

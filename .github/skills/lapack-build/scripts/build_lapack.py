@@ -572,15 +572,34 @@ def _ensure_overlay(build_dir: Path,
 
 
 def _overlay_cpp_stems(overlay_dir: Path) -> set[str]:
-    """Bare stem names (``foo``) of every .cpp currently in the overlay.
+    """State KEYS (``TESTING/LIN/chkxer.f``) of every .cpp in the overlay.
 
     Walked over the WHOLE overlay, not a fixed ('SRC', 'BLAS/SRC') pair: the
     conversion is corpus-wide, so .cpp land in INSTALL/ and TESTING/ as well,
     and a stem missing from this set is a stem the CMake filter below will not
     remove — leaving ``add_executable(... ilaver.f ...)`` pointing at a file
     the overlay deleted and failing configure for the whole project.
+
+    **Keys, not bare names.**  The caller feeds these to
+    :func:`_restore_overlay_stem`, which resolves by key.  Returning
+    ``{p.stem.lower()}`` collapsed every homonym to one name: LAPACK has 18
+    ``chkxer_64.f`` (one per ``x*_64_sources`` group), so
+    ``_find_cpp_destination(overlay, 'chkxer_64')`` found nothing (the exact
+    path missed, the rglob fallback was ambiguous), the restore skipped them
+    all, and the overlay was left with neither their ``.cpp`` nor their
+    ``.f``.  The test binaries then referenced ``chkxer_64_`` with nothing
+    defining it:
+
+        /usr/bin/ld: ... undefined reference to `chkxer_64_'
+
+    which names no file, so the bisect read it as a global error and aborted
+    after 33 bad apples.  A key has no homonym problem: it is a path.
     """
-    return {p.stem.lower() for p in overlay_dir.rglob('*.cpp')}
+    out: set[str] = set()
+    for p in overlay_dir.rglob('*.cpp'):
+        rel = p.relative_to(overlay_dir).with_suffix('.f')
+        out.add(rel.as_posix())
+    return out
 
 
 def _find_source_path(overlay_dir: Path, stem: str) -> Path | None:
@@ -802,8 +821,10 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
         removed = prev_converted - pass_wip
     else:
         overlay_cpp = _overlay_cpp_stems(overlay_dir)
-        pass_bare = {Path(k).stem.lower() for k in pass_wip}
-        removed = overlay_cpp - pass_bare
+        # Both sides are KEYS now (see _overlay_cpp_stems): comparing keys
+        # against bare names would put every converted stem in ``removed``
+        # and restore the whole overlay to Fortran.
+        removed = overlay_cpp - {Path(k).as_posix() for k in pass_wip}
     for stem in sorted(removed):
         if _restore_overlay_stem(overlay_dir, stem):
             restored.append(stem)

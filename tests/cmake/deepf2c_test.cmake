@@ -164,6 +164,12 @@ function(deepf2c_pipeline_cmd out_var name source_files gen_dir work_dir)
     # Per-test flags declared via marker comments in source:
     #   NEEDS_FNO_AUTOMATIC  → add --fno-automatic to pipeline
     foreach(f ${source_files})
+        # A GENERATED fixture does not exist at configure time — it is
+        # produced by the build — so it can carry no marker and none is
+        # needed: the generator decides its own flags.
+        if(NOT EXISTS "${f}")
+            continue()
+        endif()
         file(STRINGS "${f}" _fno_lines REGEX "NEEDS_FNO_AUTOMATIC")
         if(_fno_lines)
             list(APPEND cmd "--fno-automatic")
@@ -459,4 +465,101 @@ function(deepf2c_add_fallback NAME)
     else()
         message(WARNING "  [${NAME}] target f2c_${NAME}_cpp not found")
     endif()
+endfunction()
+# ─────────────────────────────────────────────────────────────────────
+#  deepf2c_add_generated_single(NAME GENERATOR CHECKER)
+#
+#  An e2e test whose fixture is GENERATED, not checked in.
+#
+#  deepf2c_add_single takes a source that already exists in the tree.  This
+#  one runs a generator during the build to produce the fixture under
+#  gen/<NAME>/, then does the same three things (gfortran reference, deepf2c
+#  conversion, C++ build) and judges the result with a checker of its own,
+#  because the reference and the candidate are compared by the matrix's rule
+#  rather than by f2c_diff.py's.
+#
+#  Why generate at all: a hand-listed case set is the same shape as the
+#  defect it is meant to catch — a combination nobody thought of is silently
+#  not covered and the fixture reports green.  A generated matrix is the
+#  cross product of declared authorities, so its coverage is a property of
+#  those authorities rather than of someone's enumeration.  See
+#  tests/e2e_gen/gen_fmtmatrix.py.
+#
+#  Why it is not in tests/unit: the check is an e2e (gfortran + deepf2c + g++
+#  over thousands of cells) and cost 160s of a 4:46 unit run.  The suite has
+#  two layers and this belongs to the build layer — the framework decides
+#  which targets are stale (runner._cmake_source_fp fingerprints the cmake
+#  sources and cmake/*.py, which is exactly what a generator edit changes),
+#  and CMake's DEPENDS graph decides what to rebuild.  No third mechanism.
+# ─────────────────────────────────────────────────────────────────────
+function(deepf2c_add_generated_single NAME GENERATOR CHECKER)
+    get_filename_component(GEN_SCRIPT "${GENERATOR}" ABSOLUTE)
+    get_filename_component(CHECK_SCRIPT "${CHECKER}" ABSOLUTE)
+
+    set(GEN_DIR  "${CMAKE_BINARY_DIR}/gen/${NAME}")
+    set(WORK_DIR "${CMAKE_BINARY_DIR}/work/${NAME}")
+    set(FORT_SRC "${GEN_DIR}/${NAME}.f90")
+    set(CPP_OUT  "${GEN_DIR}/${NAME}.cpp")
+    set(HDR_OUT  "${GEN_DIR}/${NAME}.h")
+    set(FORT_EXE "${GEN_DIR}/f2c_${NAME}_${FC_COMPILER}")
+    set(CPP_EXE  "${GEN_DIR}/f2c_${NAME}_cpp")
+
+    # ── 0. Generate the fixture ────────────────────────────────
+    add_custom_command(
+        OUTPUT "${FORT_SRC}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${GEN_DIR}"
+        COMMAND "${F2C_PYTHON_EXECUTABLE}" "${GEN_SCRIPT}" -o "${FORT_SRC}"
+        DEPENDS "${GEN_SCRIPT}"
+        COMMENT "[gen] ${NAME}"
+        VERBATIM)
+    add_custom_target(f2c_${NAME}_gen DEPENDS "${FORT_SRC}")
+
+    # ── 1. Fortran reference executable ────────────────────────
+    add_executable(f2c_${NAME}_${FC_COMPILER} "${FORT_SRC}")
+    set_source_files_properties("${FORT_SRC}" PROPERTIES GENERATED TRUE)
+    set_target_properties(f2c_${NAME}_${FC_COMPILER} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
+        Fortran_MODULE_DIRECTORY "${GEN_DIR}/modules")
+    add_dependencies(f2c_${NAME}_${FC_COMPILER} f2c_${NAME}_gen)
+    add_dependencies(all_fortran f2c_${NAME}_${FC_COMPILER})
+
+    # ── 2. Convert: .f90 -> .cpp + .h ──────────────────────────
+    deepf2c_pipeline_cmd(PCMD "${NAME}" "${FORT_SRC}" "${GEN_DIR}" "${WORK_DIR}")
+    add_custom_command(
+        OUTPUT "${CPP_OUT}" "${HDR_OUT}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${GEN_DIR}" "${WORK_DIR}"
+        COMMAND ${CMAKE_COMMAND} -E create_symlink
+            "${FORT_SRC}" "${GEN_DIR}/${NAME}.f90.gen"
+        COMMAND ${PCMD}
+        COMMAND ${CMAKE_COMMAND} -E remove_directory "${GEN_DIR}/runtime"
+        COMMAND ${CMAKE_COMMAND} -E remove -f
+            "${GEN_DIR}/${NAME}.f90.gen"
+            "${GEN_DIR}/f2c_report.json" "${GEN_DIR}/success_manifest.json"
+        DEPENDS "${FORT_SRC}" ${F2C_PIPELINE_DEPS} ${F2C_RUNTIME_HDRS}
+        COMMENT "[f2c] ${NAME}"
+        VERBATIM)
+    add_custom_target(f2c_${NAME}_convert DEPENDS "${CPP_OUT}" "${HDR_OUT}")
+    add_dependencies(f2c_${NAME}_convert f2c_${NAME}_gen)
+    add_dependencies(all_convert f2c_${NAME}_convert)
+
+    # ── 3. C++ executable ──────────────────────────────────────
+    add_executable(f2c_${NAME}_cpp "${CPP_OUT}")
+    set_source_files_properties("${CPP_OUT}" PROPERTIES GENERATED TRUE)
+    set_target_properties(f2c_${NAME}_cpp PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
+    target_include_directories(f2c_${NAME}_cpp PRIVATE "${F2C_PROJ_ROOT}/src")
+    target_link_libraries(f2c_${NAME}_cpp PRIVATE m)
+    add_dependencies(f2c_${NAME}_cpp f2c_${NAME}_convert)
+    add_dependencies(all_cpp f2c_${NAME}_cpp)
+
+    # ── 4. Judge: gfortran output vs generated output ──────────
+    add_test(NAME "${NAME}"
+        COMMAND "${F2C_PYTHON_EXECUTABLE}" "${CHECK_SCRIPT}"
+            --src "${FORT_SRC}"
+            --ref-exe "${FORT_EXE}"
+            --cpp-exe "${CPP_EXE}")
+    set_tests_properties("${NAME}" PROPERTIES
+        TIMEOUT 900
+        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
+    message(STATUS "  + generated e2e: ${NAME}")
 endfunction()

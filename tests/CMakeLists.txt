@@ -91,6 +91,28 @@ endforeach()
 #  Multi-file tests  (subdirectories with own CMakeLists.txt)
 # ═════════════════════════════════════════════════════════════════════════
 
+# ═════════════════════════════════════════════════════════════════════════
+#  Generated e2e tests  (fixture generated from a Python authority)
+#
+#  Each test declares a generator and a checker; see
+#  deepf2c_add_generated_single for why these are not checked in.
+# ═════════════════════════════════════════════════════════════════════════
+
+set(E2E_GEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/e2e_gen")
+
+# One entry per test:  NAME  GENERATOR  CHECKER  (whitespace-separated —
+# a semicolon here would be a CMake list separator and split the entry).
+foreach(_entry IN ITEMS
+        "fmtmatrix ${E2E_GEN_DIR}/gen_fmtmatrix.py ${E2E_GEN_DIR}/check_fmtmatrix.py")
+    separate_arguments(_parts UNIX_COMMAND "${_entry}")
+    list(GET _parts 0 _name)
+    list(GET _parts 1 _gen)
+    list(GET _parts 2 _chk)
+    deepf2c_add_generated_single(${_name} "${_gen}" "${_chk}")
+endforeach()
+
+# ═════════════════════════════════════════════════════════════════════════
+
 file(GLOB SUBDIRS LIST_DIRECTORIES true "${CMAKE_CURRENT_SOURCE_DIR}/e2e_multi/*")
 foreach(D ${SUBDIRS})
     if(IS_DIRECTORY "${D}" AND EXISTS "${D}/CMakeLists.txt")

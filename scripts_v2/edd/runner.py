@@ -301,11 +301,19 @@ def _cmake_source_fp() -> list:
     these files, so the configure fingerprint has to carry their content —
     otherwise a warm build dir keeps building against the flags the edit
     replaced.
+
+    ``e2e_gen/`` is included because a generated test's *fixture* comes from
+    a Python generator in there: editing that generator changes what the test
+    exercises, and nothing else in the build graph notices, so the edit has
+    to reach the build through this fingerprint (which forces a reconfigure)
+    rather than through a file mtime.
     """
     import hashlib
     h = hashlib.sha256()
-    files = sorted(TEST_DIR.glob('*.txt')) + sorted((TEST_DIR / 'cmake').glob('*.cmake')) \
-        + sorted((TEST_DIR / 'cmake').glob('*.py'))
+    files = (sorted(TEST_DIR.glob('*.txt'))
+             + sorted((TEST_DIR / 'cmake').glob('*.cmake'))
+             + sorted((TEST_DIR / 'cmake').glob('*.py'))
+             + sorted((TEST_DIR / 'e2e_gen').glob('*.py')))
     for f in files:
         h.update(f.name.encode())
         h.update(f.read_bytes())

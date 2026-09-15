@@ -151,6 +151,13 @@ LOGICAL_VALUES = {
 }
 CHAR_VALUES = {
     "c_short": "'AB'", "c_long": "'ABCDEFGHIJ'",
+    # Exactly the width of the widest A field in the lattice (A12).  The
+    # two classes above are strictly shorter or longer, so neither reaches
+    # the boundary where the value fills its field exactly -- no padding,
+    # no truncation -- which is the case a retired A-descriptor unit test
+    # pinned with a 12-character variable.  Found by comparing that test's
+    # own output shapes against every matrix cell.
+    "c_exact": "'ABCDEFGHIJKL'",
 }
 
 
@@ -225,7 +232,7 @@ def _build_cases():
                     cases.append((dname, vclass, tmpl.format(w=w), expr, "logical"))
         else:
             for vclass, expr in CHAR_VALUES.items():
-                for w in (2, 4, 12):
+                for w in (2, 4, 10, 12):
                     cases.append((dname, vclass, tmpl.format(w=w), expr, "character"))
     return cases
 

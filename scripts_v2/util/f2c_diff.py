@@ -99,6 +99,29 @@ def save_diff(name: str, diffs: list, fort_exe: str, cpp_exe: str, fc: str):
                 shutil.copy2(src, dst)
 
 def run_exe(path: str, timeout: int = 60) -> tuple[bool, str]:
+    """Run an executable; (ok, output).
+
+    A NON-ZERO EXIT IS A FAILURE.  The previous version returned True
+    unconditionally and folded stderr into the text it compared, on the
+    theory that "some programs produce valid output before crashing".  That
+    made a crash invisible to this judge, in the worst possible way:
+
+      * a program that aborts midway still produced output, so the diff it
+        was compared against could pass;
+      * stderr became part of the compared text, so two DIFFERENT crashes
+        whose exception messages resembled each other compared as EQUAL —
+        verified: a reference exiting 134 and a generated binary exiting 139
+        with similar stderr compared as match=True.
+
+    A crashed program has not produced a record, so there is nothing to
+    compare: the caller must see the failure.  stderr is no longer folded
+    into the output — it is diagnostics, not the program's stdout record.
+
+    Found by moving a unit test that asserts "the generated program does not
+    abort" (R26-12: an uncaught std::invalid_argument from the list-directed
+    formatter) into tests/e2e_single, where the assertion became a string
+    comparison that a crash satisfies.
+    """
     env = os.environ.copy()
     intel = _get_intel_env()
     if intel:
@@ -108,13 +131,15 @@ def run_exe(path: str, timeout: int = 60) -> tuple[bool, str]:
     try:
         p = subprocess.run([path], capture_output=True,
                            timeout=timeout, stdin=subprocess.DEVNULL, env=env)
-        # Accept stdout even if process exited with signal/error,
-        # as some programs produce valid output before crashing.
         out = p.stdout.decode('utf-8', errors='replace')
-        if p.stderr:
-            err = p.stderr.decode('utf-8', errors='replace')
+        if p.returncode != 0:
+            err = ''
+            if p.stderr:
+                err = p.stderr.decode('utf-8', errors='replace').strip()
+            detail = f'abnormal exit {p.returncode}'
             if err:
-                out += "\n" + err
+                detail += ': ' + err.splitlines()[0][:200]
+            return False, detail
         return True, out
     except subprocess.TimeoutExpired:
         return False, "TIMEOUT"

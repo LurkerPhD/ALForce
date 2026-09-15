@@ -56,6 +56,11 @@ class EddContext:
         # MODULE/USE dependency index, built after f2c_state is loaded.
         self.deps = None
         self.dep_order = None
+        # stem key -> Fortran source line count.  Filled by the scheduler
+        # (edd_mods builds it for the EDD loop, bisect_mods for the bisect)
+        # and read by dependency.layered_groups to order a layer
+        # smallest-first.  Declared here so both flows share one field.
+        self.stem_line_counts: dict[str, int] = {}
 
     # ── Convenience wrappers ──────────────────────────────────
     def save(self) -> None:

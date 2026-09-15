@@ -80,3 +80,45 @@ def advance_next(stem_status: dict[str, str], build_curr: Path,
     sd, fn = key.split('/', 1)
     (build_curr / sd / f'{Path(fn).stem}.o').unlink(missing_ok=True)
     return key
+
+
+def unconvertible_producers(stem_status: dict[str, str], deps) -> list[str]:
+    """Mark TODO producers that can never convert; return the keys marked.
+
+    A MODULE producer is only replaceable once every project-internal consumer
+    of every module it defines has PASSed — that is ``producer_ready``.  When
+    the loop finds nothing left to do, any producer still waiting is waiting
+    on consumers that will never arrive; the run is over for it.  Marking it
+    ``F2C_FAIL`` (the same terminal state ``find_bad_apples`` gives a bad
+    apple) records WHY the run stopped, instead of leaving a TODO that looks
+    identical to "not reached yet".
+
+    The gate on *settled* consumers is what keeps this honest.  This loop
+    re-scans from the top every iteration and pre-promotes the next stem to
+    WIP, so a consumer in TODO/WIP is the normal mid-flight state of a chain
+    that is working.  Only when EVERY consumer is terminal
+    (:meth:`StemState.is_terminal` — PASS or a failure) is the producer's fate
+    decided, and only a non-PASS consumer makes it unconvertible: all-PASS
+    consumers mean it is READY, not dead.
+
+    No side effects beyond the status map: the caller owns saving and logging.
+    """
+    marked: list[str] = []
+    for key, status in stem_status.items():
+        if status != st.STATE_TODO or not deps.is_producer(key):
+            continue
+        consumers = deps.consumers(key)
+        if not consumers:
+            continue
+        states = [stem_status.get(c) for c in consumers]
+        if any(s is None for s in states):
+            continue  # an unknown consumer cannot settle the producer
+        # Every consumer must be terminal (PASS or a failure).  Anything
+        # else — TODO, WIP, not-yet-recorded — is still in flight.
+        if not all(st.StemState(s).is_terminal() for s in states):
+            continue
+        if all(s == st.STATE_PASS for s in states):
+            continue  # every consumer passed: this producer is READY
+        stem_status[key] = st.STATE_F2C_FAIL
+        marked.append(key)
+    return marked

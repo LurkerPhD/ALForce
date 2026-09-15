@@ -28,6 +28,7 @@ from .. import bench
 from .. import build
 from .. import count
 from .. import decision
+from .. import dependency
 from .. import reconcile
 from .. import state as st
 from .. import log
@@ -92,19 +93,11 @@ def _batch_stems_verified(ctx, batch) -> bool:
 def _build_line_counts(all_sources, stem_to_subdir) -> dict[str, int]:
     """Map each stem key to its Fortran source line count.
 
-    Used to order stems within a dependency layer smallest-first, so the
-    bisect isolates the cheapest bad apples (and builds the cheapest
-    batches) early.
+    Thin alias for the shared implementation in ``edd.dependency`` — the same
+    ordering is what ``edd_loop`` now schedules by, so it lives with the
+    dependency index both flows read rather than in this module.
     """
-    counts: dict[str, int] = {}
-    for src in all_sources:
-        key = f"{stem_to_subdir[src]}/{src.name}"
-        try:
-            with src.open('r', errors='replace') as fh:
-                counts[key] = sum(1 for _ in fh)
-        except OSError:
-            counts[key] = 0
-    return counts
+    return dependency.build_line_counts(all_sources, stem_to_subdir)
 
 
 def _effective_statuses(ctx) -> dict[str, str]:
@@ -183,17 +176,17 @@ def _publish_web(ctx) -> None:
 
 def _build_layer_queue(ctx) -> list[tuple[int, list[str]]]:
     """Group the current suspect set into dependency-ordered DFS layers,
-    ordering each layer's stems by source line count ascending."""
-    _, groups = ctx.deps.conversion_layers()
-    suspect = {k for k in ctx.suspect if k in ctx.stem_status}
-    counts = getattr(ctx, 'stem_line_counts', {})
-    queue = []
-    for layer_idx, keys in enumerate(groups):
-        layer_keys = [k for k in keys if k in suspect]
-        if layer_keys:
-            layer_keys.sort(key=lambda k: counts.get(k, 0))
-            queue.append((layer_idx, layer_keys))
-    return queue
+    ordering each layer's stems by source line count ascending.
+
+    Thin wrapper over ``dependency.layered_groups`` — the shared ordering that
+    ``edd_loop`` now schedules by too.  The suspect/status pre-filter is
+    applied HERE (not inside the shared helper) so this flow keeps its exact
+    semantics: only stems that are both suspects and known are scheduled.
+    """
+    return dependency.layered_groups(
+        ctx.deps,
+        {k for k in ctx.suspect if k in ctx.stem_status},
+        getattr(ctx, 'stem_line_counts', {}))
 
 
 def _normalize_states(states) -> set[str]:

@@ -156,6 +156,23 @@ def edd_load_state(ctx) -> str:
         log.action(f"module dependency analysis failed: {exc}",
                    action=Action.ERROR)
         return ABORT
+    # Schedule in the SAME order find_bad_apples works in: dependency layers
+    # first, then smallest source first inside a layer (shared via
+    # dependency.layered_groups).  The EDD loop converts one stem at a time,
+    # so this flat sequence IS its schedule — select_next_stem scans it and
+    # takes the first ready stem.  Computed here rather than inside
+    # build_dependency_index because that function is shared with
+    # find_bad_apples, which does its own ordering and must not pay for a
+    # per-file line count.
+    ctx.stem_line_counts = dependency.build_line_counts(all_sources,
+                                                        stem_to_subdir)
+    ctx.dep_order = [k for _layer, keys in dependency.layered_groups(
+        ctx.deps, None, ctx.stem_line_counts) for k in keys]
+    # Keep the status map's own key order aligned with the schedule:
+    # _eligible_key falls back to `list(stem_status)` when passed no
+    # dep_order, and f2c_state.json is written in this order, so a reader of
+    # the file sees the same sequence the loop works in.
+    ctx.stem_status = {k: ctx.stem_status[k] for k in ctx.dep_order}
     ctx.save()
     log.action(f"EDD — {len(ctx.stem_status)} stems, "
                f"strategy={ctx.strategy}", action=Action.INFO)
@@ -254,6 +271,7 @@ def bl_apply(ctx) -> str:
         dep_order=getattr(ctx, 'dep_order', None),
         deps=getattr(ctx, 'deps', None),
     ):
+        _mark_unconvertible(ctx)
         log.action("All stems processed — exiting", action=Action.INFO)
         ctx.save()
         return EXIT
@@ -277,6 +295,26 @@ def _run_fix(ctx) -> str:
 
 
 # ── single-stem iteration ─────────────────────────────────────
+def _mark_unconvertible(ctx) -> None:
+    """Land the producers nothing can ever unblock, before the loop exits.
+
+    Called when the scan finds no stem to convert.  A still-TODO MODULE
+    producer at that point is waiting on consumers that are all settled and
+    not all PASS — its module can never be replaced, so it stays Fortran.
+    Recording F2C_FAIL (find_bad_apples' bad-apple state) says why the run
+    stopped; leaving it TODO would look identical to "not reached yet".
+    """
+    marked = decision.unconvertible_producers(ctx.stem_status, ctx.deps)
+    if not marked:
+        return
+    ctx.save()
+    log.action(f"{len(marked)} producer stem(s) can never convert — their "
+               f"consumers did not all PASS; left as "
+               f"{st.color_status(st.STATE_F2C_FAIL)}", action=Action.WARN)
+    for key in marked:
+        log.raw(f"    {key}")
+
+
 @register
 def stem_select(ctx) -> str:
     if ctx.advance is not None and ctx.n_processed >= ctx.advance:
@@ -289,6 +327,7 @@ def stem_select(ctx) -> str:
         deps=getattr(ctx, 'deps', None),
     )
     if key is None:
+        _mark_unconvertible(ctx)
         return EXIT
     ctx.key = key
     ctx.stem = Path(key.split('/', 1)[1]).stem

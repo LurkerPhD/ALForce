@@ -21,6 +21,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Optional
 
 
 @dataclass
@@ -96,6 +97,61 @@ class ModuleDependencies:
             by_layer.setdefault(layer, []).append(stem)
         groups = [by_layer[layer] for layer in sorted(by_layer)]
         return layer_of, groups
+
+
+def build_line_counts(all_sources, stem_to_subdir) -> dict[str, int]:
+    """Map each stem key to its Fortran source line count.
+
+    The size proxy both scheduling flows order by inside a dependency layer:
+    smallest-first converts the cheap stems (and, for the bisect, isolates the
+    cheapest bad apples) early.
+
+    Shared by ``find_bad_apples`` (which sorts each layer's batch queue by it)
+    and ``edd_loop`` (which orders its one-at-a-time conversion by it), so the
+    two schedules agree on stem order.
+    """
+    counts: dict[str, int] = {}
+    for src in all_sources:
+        key = f"{stem_to_subdir[src]}/{src.name}"
+        try:
+            with src.open('r', errors='replace') as fh:
+                counts[key] = sum(1 for _ in fh)
+        except OSError:
+            counts[key] = 0
+    return counts
+
+
+def layered_groups(deps: 'ModuleDependencies',
+                   stems: Optional[set] = None,
+                   counts: Optional[dict] = None) -> list[tuple[int, list[str]]]:
+    """``(layer, keys)`` pairs, layers ascending, keys by line count ascending.
+
+    The scheduling order both flows share: dependency layers first (a
+    producer's layer is always deeper than every one of its consumers', so a
+    consumer is offered before the module it uses), then smallest-first inside
+    a layer.  It is the single authority for "what order do we work in" —
+    ``find_bad_apples`` consumes it as its batch queue, ``edd_loop`` flattens
+    it into the one-stem-at-a-time scan.
+
+    *stems*: optional membership filter.  ``None`` means "every stem" (not an
+    empty filter) — the caller that wants all of them passes nothing.  A layer
+    left empty by the filter is omitted entirely, so layer numbers stay the
+    real dependency depths and gaps are meaningful.
+
+    *counts*: ``stem key -> line count`` (see :func:`build_line_counts`).  A
+    stem with no count sorts as 0, i.e. first — the same fallback the bisect
+    has always used.
+    """
+    _, groups = deps.conversion_layers()
+    counts = counts or {}
+    queue: list[tuple[int, list[str]]] = []
+    for layer_idx, keys in enumerate(groups):
+        layer_keys = [k for k in keys if stems is None or k in stems]
+        if layer_keys:
+            # Stable sort: equal counts keep the layer's topological order.
+            layer_keys.sort(key=lambda k: counts.get(k, 0))
+            queue.append((layer_idx, layer_keys))
+    return queue
 
 
 def _source_to_stem_key(source_path: str, all_sources, stem_to_subdir,

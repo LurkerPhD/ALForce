@@ -138,12 +138,6 @@ _SELECTOR_ARRAY = """\
 """
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="unfixed: the computed-GO-TO selector's subscript is dropped — "
-           "`GO TO (a,b,c) ARR(i)` emits `switch (arr)`, so the switch "
-           "reads the array object instead of element i. Wrong code, not a "
-           "compile error, wherever the array decays to a pointer.")
 def test_computed_goto_selector_keeps_its_subscript(tmp_path):
     """The switch must select on the element, not the array.
 
@@ -155,6 +149,14 @@ def test_computed_goto_selector_keeps_its_subscript(tmp_path):
     ("switch quantity not an integer", 116 error lines); where it leaves a
     scalar the same lowering is correct, which is what isolates the defect
     to the subscript.
+
+    FIXED: the parser's computed-GOTO branch consumed ONE token for the
+    selector (``Identifier(name=...)``), so a subscripted or call selector
+    lost everything after its first name.  It now parses the selector as the
+    F2018 11.1.8.2 integer EXPRESSION it is, which keeps the subscript — and
+    the same change fixed the ``GO TO (...) ABS( MODE )`` family that failed
+    conversion outright (see
+    tests/unit/test_gap_computed_goto_selector_expression.py).
     """
     produced = _run_pipeline(tmp_path, {"shape.f90": _SELECTOR_ARRAY})
     cpp = "\n".join(produced.values())

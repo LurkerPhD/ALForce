@@ -16,6 +16,37 @@ from src.compile_commands import FileCompileFlags
 _FIXED_FORM_COL_WIDTH = 72  # F77 fixed-format code field width (columns 1-72)
 
 
+def _is_cpp_directive(line: str) -> bool:
+    """True when *line* is a cpp directive rather than Fortran source.
+
+    A ``#`` in column 1 begins a directive (F2018 6.3.2 / the C
+    preprocessor's own rule for Fortran), and a directive is NOT Fortran
+    source: fixed-form's label/continuation columns do not apply to it, and
+    the C preprocessor consumes it before the Fortran compiler ever applies
+    column rules.  So it must never be truncated at column 72 and never be
+    read as a continuation of the preceding line.
+
+    LAPACK's ``*chkee`` files are the reason this exists::
+
+        PROGRAM DCHKEE
+        #if defined(_OPENMP)
+              use omp_lib
+        #endif
+        INTEGER NMAX
+
+    Read as Fortran, ``#if defined(_OPENMP)`` has a non-blank column 6
+    (``f``), i.e. it looked like a continuation: the first six columns were
+    dropped and ``fined(_OPENMP)`` was appended to the PROGRAM line.  The
+    result is not a valid PROGRAM statement, so the unit degraded to the
+    parser's ``implied_program`` and every declaration in the file was lost
+    (``error[H007]``).  Only column 1 counts — that is where the standard
+    requires the directive's ``#``, and it is what keeps this from
+    misfiring on a ``#`` inside a character literal in the statement field.
+    """
+    return line.startswith("#")
+
+
+
 def _is_fixed_format(filepath: str) -> bool:
     """Determine if a Fortran file uses fixed format based on extension and content."""
     import os
@@ -309,7 +340,8 @@ def _merge_fixed_continuation(line: str, result: List[str], cont_char: str,
     Returns ``(line, result, prev_pad, prev_overflow)`` with the
     post-merge state (result may have a new logical line appended).
     """
-    if (cont_char not in (' ', '0', '\t') or prev_in_string) and result:
+    if (cont_char not in (' ', '0', '\t') or prev_in_string) and result \
+            and not _is_cpp_directive(result[-1]):
         # Continuation: check if previous logical line is inside a string
         # literal or a Hollerith constant.  In either case, do NOT strip
         # inline comments (!), and strip column-72 filler (ifort does not
@@ -369,6 +401,12 @@ def _normalize_fixed_lines(lines: List[str], fc: str) -> List[str]:
     processed = []
     for line in lines:
         stripped = line.rstrip('\n\r')
+        # A cpp directive is opaque: it is not fixed-form source, so neither
+        # tab expansion nor the column-72 truncation may touch it (see
+        # _is_cpp_directive).
+        if _is_cpp_directive(stripped):
+            processed.append(stripped)
+            continue
         had_dollar = stripped.endswith('$')
         stripped = stripped.rstrip('$')
         if had_dollar:
@@ -438,6 +476,17 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran",
     prev_pad = 0  # padding added to the PREVIOUS physical line (72 - orig_len)
     prev_overflow = 0  # chars past col 72 kept from the PREVIOUS physical line
     for line in processed:
+        # A cpp directive stands on its own and terminates the continuation
+        # chain (see _is_cpp_directive).  It is emitted verbatim, and it must
+        # not become the merge target for the line that follows — hence the
+        # explicit clear of the pending filler state rather than the
+        # None-return the blank/comment path uses (that path SKIPS the line;
+        # a directive has to survive).
+        if _is_cpp_directive(line):
+            result.append(line)
+            prev_pad = 0
+            prev_overflow = 0
+            continue
         analyzed = _analyze_fixed_line(line, result)
         if analyzed is None:
             continue

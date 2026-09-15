@@ -5136,15 +5136,20 @@ class FortranParser(_ExprMixin):
             # Consume the expression after )
             if self.match(TokenKind.DELIMITER, ","):
                 self.advance()
-            # The selector is a variable name or an integer literal — the
-            # two branches bind different node types to the same local.
-            selector: Union[Identifier, Literal]
-            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                selector = Identifier(name=self.advance().value)
-                return ComputedGoto(labels=labels, expression=selector)
-            elif self.peek().kind == TokenKind.INTEGER_LIT:
-                selector = self.parse_literal()
-                return ComputedGoto(labels=labels, expression=selector)
+            # F2018 11.1.8.2: the selector is a scalar INTEGER EXPRESSION,
+            # not merely a name.  Parsing one token and returning produced
+            # ``Identifier(name='ABS')`` for ``ABS( MODE )`` and left
+            # ``( MODE )`` in the stream, so the reference resolved as a
+            # VARIABLE named ``abs``:
+            #   error[H007]: references variable 'abs' which resolves to no
+            #   symbol ... [FAIL] slatm1.cpp — no .cpp produced
+            # LAPACK's MATGEN generators all select a path that way
+            # (GO TO ( 10, 30, ... )ABS( MODE )), so the whole family failed.
+            # The general expression parser already handles every legal
+            # form — a bare name (Identifier), an integer literal (Literal),
+            # a call, and arithmetic — so there is no reason to special-case.
+            selector = self.parse_expression()
+            return ComputedGoto(labels=labels, expression=selector)
 
         # Assigned GOTO: GOTO var [, (l1, l2, ...)]
         if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):

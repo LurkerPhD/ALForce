@@ -69,9 +69,9 @@ def test_bisect_flow_writes_web_artifacts(tmp_path):
     ctx = EddContext(cfg, _Args())
     sig = run_flow(ctx, bm.bisect_flow(ctx))
 
-    graph_path = root / 'bisect_graph.json'
-    events_path = root / 'bisect_events.jsonl'
-    html_path = root / 'bisect_progress.html'
+    graph_path = root / 'progress_graph.json'
+    events_path = root / 'progress_events.jsonl'
+    html_path = root / 'progress.html'
     assert graph_path.exists()
     assert events_path.exists()
     assert html_path.exists()
@@ -108,7 +108,7 @@ def test_bisect_flow_writes_web_artifacts(tmp_path):
 
 def test_all_clean_fast_path_writes_checkpoint(tmp_path):
     """An --all-cpp run whose probe passes immediately (nothing to bisect)
-    must still write bisect_ckpt.json — the web page reads it and would
+    must still write progress_ckpt.json — the web page reads it and would
     otherwise fall back to empty clean/suspect/bad (clean 0, all yellow)."""
     from edd import config
     from edd.context import EddContext
@@ -121,7 +121,7 @@ def test_all_clean_fast_path_writes_checkpoint(tmp_path):
     sig = run_flow(ctx, bm.bisect_flow(ctx))
 
     assert sig == NEXT
-    ckpt_path = root / 'bisect_ckpt.json'
+    ckpt_path = root / 'progress_ckpt.json'
     assert ckpt_path.exists(), 'fast-path run must persist a checkpoint'
     ckpt = json.loads(ckpt_path.read_text())
     assert len(ckpt['clean']) == 40

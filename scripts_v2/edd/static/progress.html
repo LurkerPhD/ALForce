@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>针对Fortran项目的增量式转换流程实时进度(layered DFS bisect)</title>
+<title>针对Fortran项目的增量式转换流程实时进度</title>
 <style>
   :root {
     --clean: #2e7d32;
@@ -90,7 +90,7 @@
 </style>
 </head>
 <body>
-  <h1>针对Fortran项目的增量式转换流程实时进度(layered DFS bisect) <a href="../index.html" id="home">← 回到主页</a></h1>
+  <h1>针对Fortran项目的增量式转换流程实时进度 <a href="../index.html" id="home">← 回到主页</a></h1>
   <p class="subtitle">需要几秒钟进行数据更新</p>
 
   <div id="status">
@@ -108,29 +108,33 @@
     <h2>Dependency layers (consumer → producer)</h2>
     <div class="legend">
       <span><span class="sw sw-clean"></span>clean</span>
-      <span><span class="sw sw-bad"></span>bad apple</span>
-      <span><span class="sw sw-suspect"></span>suspect</span>
+      <span><span class="sw sw-bad"></span>failed</span>
+      <span><span class="sw sw-suspect"></span>pending</span>
       <span><span class="sw sw-other"></span>not in scope</span>
     </div>
     <div id="layers"></div>
   </div>
 
   <div class="card">
-    <h2>Search tree (depth-first)</h2>
+    <h2>Work tree</h2>
     <ul class="tree" id="tree"></ul>
   </div>
 
   <div class="card">
-    <h2>Bad apples</h2>
+    <h2>Failed stems</h2>
     <div id="badlist"></div>
   </div>
 
   <div class="card" id="log-card">
-    <h2>Raw log — find_bad_apples.log</h2>
+    <h2 id="log-title">Raw log</h2>
     <pre id="log"></pre>
   </div>
 
 <script>
+// The flows that publish this page, each teeing its console to its own log
+// file.  Order is the probe order in loadLog().
+const LOG_NAMES = ['edd_loop.log', 'find_bad_apples.log'];
+
 function fmt(n) { return n.toLocaleString(); }
 
 async function loadJSON(name) {
@@ -141,7 +145,7 @@ async function loadJSON(name) {
 
 async function loadEvents() {
   try {
-    const r = await fetch('bisect_events.jsonl', {cache: 'no-store'});
+    const r = await fetch('progress_events.jsonl', {cache: 'no-store'});
     if (!r.ok) return [];
     const text = await r.text();
     return text.split('\n').filter(l => l.trim())
@@ -151,13 +155,21 @@ async function loadEvents() {
 }
 
 async function loadLog() {
-  try {
-    const r = await fetch('find_bad_apples.log', {cache: 'no-store'});
-    if (!r.ok) return null;
-    const text = await r.text();
-    // strip ANSI color/control codes
-    return text.replace(/\[[0-9;]*m/g, '');
-  } catch (e) { return null; }
+  // The tee target is named after the flow that produced it
+  // (edd_loop.log / find_bad_apples.log).  This page serves both flows, so
+  // it tries each candidate rather than hardcoding one — a miss just means
+  // no log card, which is the same graceful degradation as before.
+  for (const name of LOG_NAMES) {
+    try {
+      const r = await fetch(name, {cache: 'no-store'});
+      if (!r.ok) continue;
+      const text = await r.text();
+      document.getElementById('log-title').textContent = 'Raw log \u2014 ' + name;
+      // strip ANSI color/control codes
+      return text.replace(/\u001b\[[0-9;]*m/g, '');
+    } catch (e) { /* try the next candidate */ }
+  }
+  return null;
 }
 
 function renderLog(text) {
@@ -297,8 +309,8 @@ function renderStatus(graph, ckpt, events) {
 async function render() {
   try {
     const [graph, ckptRaw, events, logText] = await Promise.all([
-      loadJSON('bisect_graph.json'),
-      loadJSON('bisect_ckpt.json').catch(() => ({clean: [], suspect: [], bad: []})),
+      loadJSON('progress_graph.json'),
+      loadJSON('progress_ckpt.json').catch(() => ({clean: [], suspect: [], bad: []})),
       loadEvents(),
       loadLog(),
     ]);

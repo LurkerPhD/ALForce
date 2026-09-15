@@ -127,7 +127,7 @@ def test_resume_with_nondefault_target_aborts(tmp_path, monkeypatch):
     import json
     (tmp_path / 'f2c_state.json').write_text(json.dumps(
         {'stem_status': {'a.f': st.STATE_PASS, 'b.f': st.STATE_TODO}}))
-    (tmp_path / 'bisect_ckpt.json').write_text(json.dumps(
+    (tmp_path / 'progress_ckpt.json').write_text(json.dumps(
         {'clean': ['a.f'], 'suspect': ['b.f'], 'bad': [],
          'log_seq': 3, 'pending': []}))
     ctx = _ctx(tmp_path, monkeypatch, states=['TODO'], resume=True)
@@ -141,7 +141,7 @@ def test_resume_with_default_target_ok(tmp_path, monkeypatch):
     import json
     (tmp_path / 'f2c_state.json').write_text(json.dumps(
         {'stem_status': {'a.f': st.STATE_PASS, 'b.f': st.STATE_TODO}}))
-    (tmp_path / 'bisect_ckpt.json').write_text(json.dumps(
+    (tmp_path / 'progress_ckpt.json').write_text(json.dumps(
         {'clean': ['a.f'], 'suspect': ['b.f'], 'bad': [],
          'log_seq': 3, 'pending': []}))
     ctx = _ctx(tmp_path, monkeypatch, states=['PASS'], resume=True)
@@ -508,9 +508,9 @@ def test_bisect_flow_fresh_skips_baseline():
 
 def test_fresh_start_purges_previous_checkpoint_files(tmp_path, monkeypatch):
     """A fresh (non-resume) bisect_prepare must delete the previous run's
-    bisect_ckpt.json.
+    progress_ckpt.json.
 
-    --resume restores from bisect_ckpt.json, so the file is load-bearing
+    --resume restores from progress_ckpt.json, so the file is load-bearing
     for resume; but a fresh --all-cpp start must not inherit the prior run's
     settled sets / cur_converted (a leftover cur_converted misjudged an
     innocent stem CHK_OGEL_ZEROS_USE_IFs as a bad apple).  This pins the
@@ -523,7 +523,7 @@ def test_fresh_start_purges_previous_checkpoint_files(tmp_path, monkeypatch):
     assert (tmp_path / bm.CKPT_NAME).exists()
     assert bm.bisect_prepare(ctx) == NEXT
     assert not (tmp_path / bm.CKPT_NAME).exists(), \
-        "fresh start should purge bisect_ckpt.json"
+        "fresh start should purge progress_ckpt.json"
 
 
 # ── retiring a bad apple must not touch its namesakes ────────────────────

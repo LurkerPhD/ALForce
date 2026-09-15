@@ -16,6 +16,7 @@ from .. import build
 from .. import decision
 from .. import f2c as f2c_mod
 from .. import log
+from .. import webprogress
 from .. import reconcile
 from .. import state as st
 from ..config import PROJECT_ROOT, run_setup_if_needed
@@ -174,6 +175,14 @@ def edd_load_state(ctx) -> str:
     # the file sees the same sequence the loop works in.
     ctx.stem_status = {k: ctx.stem_status[k] for k in ctx.dep_order}
     ctx.save()
+    # Publish the progress page once, here: the artifacts (graph, page) are
+    # static per run and the event stream is truncated by this call, so it
+    # must not run per stem.  Failure to publish must never stop a run — the
+    # page is an observer.
+    try:
+        _progress_publish(ctx)
+    except Exception as exc:  # noqa: BLE001 — observability, not correctness
+        log.action(f"progress page not published: {exc}", action=Action.WARN)
     log.action(f"EDD — {len(ctx.stem_status)} stems, "
                f"strategy={ctx.strategy}", action=Action.INFO)
     return NEXT
@@ -294,6 +303,52 @@ def _run_fix(ctx) -> str:
     return sig
 
 
+# ── progress page ─────────────────────────────────────────────
+def _progress_publish(ctx) -> None:
+    """Write the progress page + graph + a fresh event stream (once a run).
+
+    The EDD loop's "scope" is its whole stem population: PASS stems are the
+    clean set, F2C_FAIL ones the bad set, everything else is still in flight
+    and counts as suspect.  That is the same partition the bisect passes as
+    clean/bad/suspect, expressed with the states this flow uses.
+    """
+    if getattr(ctx, 'deps', None) is None:
+        return  # no dependency index: nothing to draw a layer grid from
+    clean = [k for k, v in ctx.stem_status.items() if v == st.STATE_PASS]
+    bad = [k for k, v in ctx.stem_status.items() if v == st.STATE_F2C_FAIL]
+    suspect = [k for k, v in ctx.stem_status.items()
+               if v not in (st.STATE_PASS, st.STATE_F2C_FAIL)]
+    webprogress.publish_web(ctx, suspect=suspect, clean=clean, bad=bad)
+
+
+def _progress_stem(ctx) -> None:
+    """Emit one ``batch`` event for the stem just landed.
+
+    One stem per event, which the page renders as a first-class case — the
+    EDD loop converts one at a time, so a "batch" of one IS the unit here.
+    The outcome vocabulary is the page's: ``clean`` for PASS, ``bad`` for a
+    terminal failure (F2C_FAIL, or the failure this pass just recorded).
+    """
+    if getattr(ctx, 'deps', None) is None:
+        return
+    layer_of, _groups = ctx.deps.conversion_layers()
+    status = ctx.stem_status.get(ctx.key)
+    outcome = ('clean' if status == st.STATE_PASS
+               else 'bad' if status in st.ALL_FAILS
+               else 'pending')
+    webprogress.emit_event(ctx, webprogress.batch_event(
+        ctx, [ctx.key], outcome, layer=layer_of.get(ctx.key)))
+    _progress_ckpt(ctx)
+
+
+def _progress_ckpt(ctx) -> None:
+    """Refresh the checkpoint the page's counters read."""
+    clean = [k for k, v in ctx.stem_status.items() if v == st.STATE_PASS]
+    bad = [k for k, v in ctx.stem_status.items() if v in st.ALL_FAILS]
+    suspect = [k for k in ctx.stem_status if k not in set(clean) | set(bad)]
+    webprogress.write_ckpt(ctx, clean=clean, suspect=suspect, bad=bad)
+
+
 # ── single-stem iteration ─────────────────────────────────────
 def _mark_unconvertible(ctx) -> None:
     """Land the producers nothing can ever unblock, before the loop exits.
@@ -405,6 +460,7 @@ def stem_apply_pass(ctx) -> str:
     log.action(f"{ctx.key} → {st.color_status(st.STATE_PASS)}",
                action=Action.VERIFY)
     log.raw(f"    {ctx.stats_line()}")  # stats after landing
+    _progress_stem(ctx)
     if ctx.use_latest:
         _copy_curr_to_latest(ctx)
     return NEXT
@@ -445,6 +501,10 @@ def stem_apply_fail(ctx) -> str:
             deps=getattr(ctx, 'deps', None),
         )
         ctx.save()
+    # One event for the stem's terminal state this pass.  Emitted after every
+    # branch so a fix that ends in 'retry'/'done' (stem still WIP, re-run next
+    # iteration) reports 'pending' rather than a failure it did not land.
+    _progress_stem(ctx)
     return NEXT
 
 
@@ -466,6 +526,17 @@ def edd_summary(ctx) -> str:
                indent=0, action=Action.OK)
     if ctx.build_latest.exists():
         log.action(f"Latest: {ctx.build_latest}", action=Action.INFO)
+    # Closing event: the page reads its TYPE to mark the run finished.
+    try:
+        if getattr(ctx, 'deps', None) is not None:
+            webprogress.emit_event(ctx, {
+                'type': 'report',
+                'pass': n_pass,
+                'fail': n_fail,
+                'total': len(ctx.stem_status),
+            })
+    except Exception:  # noqa: BLE001 — observability, not correctness
+        pass
     return NEXT
 
 

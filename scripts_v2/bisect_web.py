@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""scripts_v2/bisect_web.py — daemonized static server for the bisect page.
+"""scripts_v2/bisect_web.py — daemonized static server for the progress page.
 
-Serves a target dir (default ``build_nastran``) over HTTP so the layered-DFS
-progress page (``bisect_progress.html``) can be watched in a browser while
-``find_bad_apples`` runs.  The page polls ``bisect_ckpt.json`` /
-``bisect_graph.json`` / ``bisect_events.jsonl`` in place, so this server only
-needs to serve static files — no push channel required.
+Serves a target dir (default ``build_nastran``) over HTTP so the conversion
+progress page (``progress.html``) can be watched in a browser while
+``find_bad_apples`` or ``edd_loop`` runs.  The page polls
+``progress_ckpt.json`` / ``progress_graph.json`` / ``progress_events.jsonl``
+in place, so this server only needs to serve static files — no push channel
+required.
 
 The served dir (a ``build_*`` target) is git-ignored, so neither the page nor
 its data artifacts touch git.
@@ -59,7 +60,7 @@ def _serve(directory: Path, port: int, bind: str) -> None:
     server = http.server.ThreadingHTTPServer((bind, port), handler)
     print(f"[bisect_web] serving {directory} on http://{bind}:{port}/",
           flush=True)
-    print(f"[bisect_web] page:   http://<host>:{port}/bisect_progress.html",
+    print(f"[bisect_web] page:   http://<host>:{port}/progress.html",
           flush=True)
     try:
         server.serve_forever()

@@ -32,16 +32,19 @@ from .. import dependency
 from .. import reconcile
 from .. import state as st
 from .. import log
+from .. import webprogress
 from ..log import C
 from ..log import Action
 from ..mod import NEXT, ABORT, register, run_flow
 
-CKPT_NAME = 'bisect_ckpt.json'
+# The web-progress artifacts are shared with edd_loop (see edd/progress.py):
+# same page, same file names, same event stream.  The bisect keeps its own
+# LOG_DIR — the per-batch logs it writes are its own diagnostic artifact.
 LOG_DIR = 'bisect_logs'
-EVENTS_NAME = 'bisect_events.jsonl'
-GRAPH_NAME = 'bisect_graph.json'
-HTML_NAME = 'bisect_progress.html'
-HTML_SRC = Path(__file__).resolve().parent.parent / 'static' / HTML_NAME
+CKPT_NAME = webprogress.CKPT_NAME
+EVENTS_NAME = webprogress.EVENTS_NAME
+GRAPH_NAME = webprogress.GRAPH_NAME
+HTML_NAME = webprogress.HTML_NAME
 
 
 def bisect_has_batch(ctx) -> bool:
@@ -121,57 +124,18 @@ def _save_state(ctx) -> None:
 
 
 # ── web progress artifacts ─────────────────────────────────────
+# Thin delegations to edd/progress.py, which edd_loop shares.  The bisect's
+# own scope (ctx.suspect / ctx.clean / ctx.bad) is passed in here; the shared
+# module knows nothing about bisect state.
 def _emit_event(ctx, event: dict) -> None:
-    """Append one JSON event to the bisect event stream (append-only)."""
-    event['ts'] = log.now_str()
-    path = ctx.target_dir / EVENTS_NAME
-    with path.open('a', encoding='utf-8') as fh:
-        fh.write(json.dumps(event) + '\n')
-
-
-def _init_events(ctx) -> None:
-    """(Re)create the event stream and write the initial snapshot event."""
-    (ctx.target_dir / EVENTS_NAME).write_text('')
-    _emit_event(ctx, {
-        'type': 'init',
-        'total': len(ctx.stem_status),
-        'mode': 'all_cpp' if getattr(ctx.args, 'all_cpp', False) else 'target',
-        'suspect': sorted(ctx.suspect),
-        'clean': sorted(ctx.clean),
-        'bad': sorted(ctx.bad),
-    })
-
-
-def _write_graph(ctx) -> None:
-    """Write the static MODULE/USE graph (layers, producers, edges)."""
-    _, groups = ctx.deps.conversion_layers()
-    edges = []
-    for consumer, used in ctx.deps.module_uses.items():
-        for module_name in used:
-            producer = ctx.deps.module_to_stem.get(module_name)
-            if producer is not None and producer != consumer:
-                edges.append([consumer, producer])
-    graph = {
-        'total': len(ctx.stem_status),
-        'mode': 'all_cpp' if getattr(ctx.args, 'all_cpp', False) else 'target',
-        'layers': groups,
-        'producers': {k: sorted(v) for k, v in ctx.deps.module_defs.items()},
-        'edges': edges,
-    }
-    (ctx.target_dir / GRAPH_NAME).write_text(json.dumps(graph, indent=2))
-
-
-def _publish_html(ctx) -> None:
-    """Copy the progress page template into the target dir."""
-    if HTML_SRC.exists():
-        shutil.copy(HTML_SRC, ctx.target_dir / HTML_NAME)
+    """Append one JSON event to the shared progress stream (append-only)."""
+    webprogress.emit_event(ctx, event)
 
 
 def _publish_web(ctx) -> None:
-    """Write every web-progress artifact (graph, events, page)."""
-    _write_graph(ctx)
-    _init_events(ctx)
-    _publish_html(ctx)
+    """Write every web-progress artifact (graph, fresh events, page, ckpt)."""
+    webprogress.publish_web(ctx, suspect=ctx.suspect, clean=ctx.clean,
+                         bad=ctx.bad)
 
 
 def _build_layer_queue(ctx) -> list[tuple[int, list[str]]]:

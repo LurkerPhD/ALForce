@@ -76,8 +76,14 @@ def _ensure_tmp_nastran_home(nastran_root):
     return tmp_dir
 
 # ── Blacklist ──────────────────────────────────────────────────────
-# BLACKLIST = {"D03-03-1A", "D12-01-1A", "T00-00-1A"}
-BLACKLIST = {"D07-02-1A"}
+# Empty: every deck in the verification tree is run and judged.  A deck that
+# cannot pass belongs in the report as FAIL, where it is visible, rather than
+# in a list that quietly removes it from the total — a blacklist entry and a
+# passing deck look identical in a run's summary line, and only one of them
+# is.
+# History: {"D03-03-1A", "D12-01-1A", "T00-00-1A"} (pre-2026-06), then
+# {"D07-02-1A"}.
+BLACKLIST: set[str] = set()
 
 # ── Canonical state names (aligned with edd_loop.py) ─────────────
 BENCH_PASS    = 'PASS'

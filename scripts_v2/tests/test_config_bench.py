@@ -154,6 +154,64 @@ def _code_strings(path):
             and id(n) not in docstrings]
 
 
+def test_origin_jobs_is_a_policy_with_no_override():
+    """Parallelism for the origin build is all cores, and cannot be dialled down.
+
+    The defect this pins is the opposite of a knob: ``ensure_origin`` used to
+    read ``cfg['jobs'] or 1``, so every config that leaves the field null —
+    the normal spelling, shipped by both f2c_lapack.json and
+    f2c_nastran95.json — built the origin single-threaded, one f951 at a time
+    on a 24-core box (~6% CPU, tens of minutes).
+
+    The fix was not to make the read correct but to DELETE the read:
+    ``origin_jobs`` now delegates to ``runner._resolve_jobs``, which returns
+    every logical core and takes no override.  So the guard is that no input
+    can lower it — a cfg value, an args value, or a disagreement between them
+    all resolve to the same answer.  A future change that reintroduces a knob
+    fails here.
+    """
+    import os
+
+    class _Ctx:
+        def __init__(self, cfg_jobs, args_jobs=_NO_ATTR):
+            self.cfg = {'jobs': cfg_jobs}
+            ns = {} if args_jobs is _NO_ATTR else {'jobs': args_jobs}
+            self.args = type('A', (), ns)()
+
+    cores = max(1, os.cpu_count() or 1)
+    for cfg_jobs, args_jobs in [(None, _NO_ATTR), (None, None), (None, 0),
+                                (None, 1), (1, 1), (8, 3), (8, 24), (24, 1)]:
+        assert bench.origin_jobs(_Ctx(cfg_jobs, args_jobs)) == cores, (
+            f'cfg={cfg_jobs!r} args={args_jobs!r} lowered the origin build '
+            f'below {cores} cores')
+
+
+def test_ensure_origin_builds_with_every_core(tmp_path):
+    """The wiring, not just the helper: the defect was ``ensure_origin``
+    reading cfg directly, so a test that only calls ``origin_jobs`` cannot
+    see it."""
+    import os
+
+    got = {}
+    b = type('B', (), {})()
+    b._get_flags = lambda mode: ('-O2', '-O2')
+    b._setup_build_dir = lambda d, cpp_candidates_dir=None: None
+
+    def _build_fort(build_dir, jobs, fflags, clean=False):
+        got['jobs'] = jobs
+        return False, 'stop here — the recorded jobs is all we assert'
+    b._build_fort = _build_fort
+
+    ctx = type('C', (), {})()
+    ctx.cfg = {'jobs': None}
+    ctx.args = type('A', (), {'jobs': None})()
+    ctx.origin_dir = tmp_path / 'origin'
+    ctx.builder = b
+    ctx.binary_name = 'x'
+    assert bench.ensure_origin(ctx) is False
+    assert got['jobs'] == max(1, os.cpu_count() or 1)
+
+
 def test_benchmark_contract_does_not_know_any_corpus_name():
     """The benchmark contract must not name a corpus.
 

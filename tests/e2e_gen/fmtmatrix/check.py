@@ -57,12 +57,43 @@ from tests.e2e_gen.fmtmatrix.gen import CASES  # noqa: E402
 #           the field (``A2`` on 'ABCDEFGHIJ' must give ``AB``).
 #   I    1  field overflow again, for an INTEGER.
 #
-# EMPTY IS THE GOAL, and it is now empty — all 4952 cells agree.  Entries are
-# removed only by fixing the divergence, never by trimming the matrix.  The
-# check enforces BOTH directions, so this cannot rot: an entry that starts
-# passing fails until it is deleted, and a new divergence fails until it is
-# recorded.
-KNOWN_DIVERGENCES: set = set()
+# EMPTY IS THE GOAL, and the gfortran column is empty — all 15650 cells agree.
+# Entries are removed only by fixing the divergence, never by trimming the
+# matrix.  The check enforces BOTH directions, so this cannot rot: an entry
+# that starts passing fails until it is deleted, and a new divergence fails
+# until it is recorded.
+#
+# Per compiler, because the reference IS the compiler: a cell where ifort and
+# gfortran differ is not a defect in either, and only one of them can be the
+# oracle a given run compares against (`--fc`).  A flat list would either
+# fail every ifort run or hide real gfortran defects.
+KNOWN_DIVERGENCES: dict[str, set] = {
+    'gfortran': set(),
+    # G with a CARRYING significand and d = 5: ifort and gfortran disagree on
+    # how many fraction digits the rounded value gets.
+    #
+    #     V = 9.99995D0   G12.5   ifort " 10.0000"   gfortran "  10.000"
+    #     V = 9.99995D0   G15.5   ifort "    10.0000" gfortran "     10.000"
+    #
+    # Only d = 5: d = 4 agrees on both compilers despite also carrying, and so
+    # does d = 6 (which does not carry at all).  That is what makes this a
+    # rule rather than a rounding difference, and the rule is NOT yet
+    # derived — a candidate model ("ifort does not re-read the exponent after
+    # the carry") was measured against a 130-case G sweep and predicted only
+    # 16 of them, so it is wrong.  Registered rather than guessed at; the
+    # check fails the moment these start passing, which is the signal to
+    # delete them.
+    'ifort': {
+        ('(G10.5)', 'midpoint_carry'), ('(G12.5)', 'midpoint_carry'),
+        ('(G15.5)', 'midpoint_carry'), ('(G20.5)', 'midpoint_carry'),
+        ('(G25.5)', 'midpoint_carry'),
+        ('(G12.5)', 'neg_carry'), ('(G15.5)', 'neg_carry'),
+        ('(G20.5)', 'neg_carry'), ('(G25.5)', 'neg_carry'),
+        ('(G10.5)', 'carry_fraction'), ('(G12.5)', 'carry_fraction'),
+        ('(G15.5)', 'carry_fraction'), ('(G20.5)', 'carry_fraction'),
+        ('(G25.5)', 'carry_fraction'),
+    },
+}
 
 
 def _run(cmd, **kw):
@@ -80,7 +111,12 @@ def main(argv: list[str] | None = None) -> int:
                     help='the gfortran reference executable')
     ap.add_argument('--cpp-exe', required=True,
                     help='the deepf2c-generated executable')
+    ap.add_argument('--fc', default='gfortran',
+                    help='the compiler the reference was built with; selects '
+                         'which XFAIL column applies (a cell where the two '
+                         'compilers differ is not a defect in either)')
     args = ap.parse_args(argv)
+    xfail = KNOWN_DIVERGENCES.get(args.fc, set())
 
     src = Path(args.src)
     ref_exe, cpp_exe = Path(args.ref_exe), Path(args.cpp_exe)
@@ -122,8 +158,8 @@ def main(argv: list[str] | None = None) -> int:
         if ref[i] != got[i]:
             diverging.add((fmt, _vc))
 
-    newly = diverging - KNOWN_DIVERGENCES
-    stale = KNOWN_DIVERGENCES - diverging
+    newly = diverging - xfail
+    stale = xfail - diverging
     report = []
     if newly:
         report.append(f'{len(newly)} NEW divergence(s) not in the XFAIL list:')

@@ -567,7 +567,8 @@ function(deepf2c_add_generated NAME GENERATOR CHECKER)
         COMMAND "${F2C_PYTHON_EXECUTABLE}" "${CHECK_SCRIPT}"
             --src "${FORT_SRC}"
             --ref-exe "${FORT_EXE}"
-            --cpp-exe "${CPP_EXE}")
+            --cpp-exe "${CPP_EXE}"
+            --fc "${FC_COMPILER}")
     set_tests_properties("${NAME}" PROPERTIES
         TIMEOUT 900
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

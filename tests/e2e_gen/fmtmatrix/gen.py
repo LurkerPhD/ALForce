@@ -56,7 +56,9 @@ DESCRIPTOR_FORMS = [
     ("EN", "(EN{w}.{d})",     "real"),
     ("1PE", "(1PE{w}.{d})",   "real"),
     ("2PE", "(2PE{w}.{d})",   "real"),
+    ("3PE", "(3PE{w}.{d})",   "real"),
     ("-1PE", "(-1PE{w}.{d})", "real"),
+    ("-2PE", "(-2PE{w}.{d})", "real"),
     ("I",  "(I{w})",          "integer"),
     ("L",  "(L{w})",          "logical"),
     ("A",  "(A{w})",          "character"),
@@ -64,8 +66,19 @@ DESCRIPTOR_FORMS = [
 
 # Width / digit lattice.  Small widths are where the field-overflow and
 # compact-form rules live, which is where R26-2/8/9 hid.
-WIDTHS_REAL = [8, 9, 10, 12, 15, 20, 25]
-DIGITS = [1, 2, 4, 6, 10]
+#
+# The narrow widths 2..7 are not decoration: the "Infinity"/"Inf"/asterisk
+# ladder for a non-finite value in an F field is decided ENTIRELY there
+# (F7.4 -> "    Inf", F4.4 -> " Inf", F3.4 -> "Inf", F2.4 -> "**"), and a
+# lattice starting at 8 cannot reach any of those cells.  They were covered
+# by hand-written unit tests until this matrix subsumed them; the closure
+# below is what let those tests be retired rather than left as the only
+# guard.  Measured against the unit tests' own case lists: 32 of their
+# formats were outside this lattice.
+WIDTHS_REAL = [2, 3, 4, 5, 7, 8, 9, 10, 12, 15, 20, 25]
+# d=5 was the other half of that gap: the kP unit cases pin (1PE15.5),
+# (2PE15.5), (3PE15.5) and (-2PE15.5) specifically.
+DIGITS = [1, 2, 4, 5, 6, 10]
 
 
 # ── Authority 2: the value classes ──────────────────────────────────
@@ -96,6 +109,38 @@ REAL_VALUES = {
     "one":         "1.0D0",
     "hundred":     "100.0D0",
     "tiny_round":  "0.5D-323",
+    # The five classes below close the gaps left when the format unit tests
+    # were folded into this matrix (task: retire them without losing
+    # coverage).  Each is a BEHAVIOUR the matrix had no instance of, not a
+    # different spelling of one it had:
+    #   * carry under a NEGATIVE sign (the matrix only had +9.99995, and the
+    #     sign interacts with the carry: "-.9999" vs "-1.000" field widths)
+    #   * a NEGATIVE extreme (only extreme_hi was positive)
+    #   * an integer part wider than 3 digits (largest was 100.0)
+    #   * a non-terminating decimal, which is what exercises the digit-string
+    #     rounding rather than a short exact value
+    #   * a second subnormal, at a different exponent from 1.5D-323
+    "neg_carry":   "-9.99995D0",
+    "extreme_neg": "-1.0D308",
+    "big_int":     "1234567.0D0",
+    "irrational":  "3.14159265358979D0",
+    "subnormal_lo": "5.0D-324",
+    # Rounding-carry at the OTHER scale, and the fraction side of the
+    # midpoint question.  Each was an instance in the E-descriptor unit test
+    # whose output SHAPE is not reproduced by any class above -- measured,
+    # they are not the same behaviour in different units:
+    #   * 0.999995 carries into a new decade from BELOW 1, where 9.99995
+    #     carries from below 10; the exponent and the digit count both move.
+    #   * 0.12345 / 0.12355 sit either side of an exact decimal midpoint with
+    #     a leading fraction, which 0.012345 does not exercise.
+    #   * 1235.5 is the same midpoint question one decade up from 1234.5.
+    #   * -6.02D23 is a large NEGATIVE exponent with a short significand.
+    "carry_fraction": "0.999995D0",
+    "lead_mid_lo": "0.12345D0",
+    "lead_mid_hi": "0.12355D0",
+    "midpoint_up": "1235.5D0",
+    "neg_sci":     "-6.02D23",
+    "short_frac":  "1.2345D0",
 }
 
 INT_VALUES = {
@@ -176,7 +221,7 @@ def _build_cases():
                     cases.append((dname, vclass, tmpl.format(w=w), expr, "integer"))
         elif axis == "logical":
             for vclass, expr in LOGICAL_VALUES.items():
-                for w in (1, 2, 4):
+                for w in (1, 2, 4, 10):
                     cases.append((dname, vclass, tmpl.format(w=w), expr, "logical"))
         else:
             for vclass, expr in CHAR_VALUES.items():
@@ -195,15 +240,16 @@ CASES = _build_cases()
 #
 # Why: deepf2c turns one Fortran PROGRAM into ONE C++ function, and g++'s
 # per-function work (SSA, alias analysis, exception edges, register
-# allocation) is superlinear in that function's statement count.  4952 cases
-# in one program body became a 9915-line MAIN__(), and cc1plus peaked at
-# 13-20 GB under -O3 (the kernel OOM reports are a floor: those runs were
-# killed).  Four configs compile in PARALLEL, so that was 4 x 13-20 GB on a
-# 58 GB machine — which OOMed, repeatedly, because there was no memory
-# cgroup.  Splitting the same code into 18 subroutines, measured at -O3:
+# allocation) is superlinear in that function's statement count.  At the size
+# this matrix had when the split was made (4952 cases), one program body
+# became a 9915-line MAIN__() and cc1plus peaked at 13-20 GB under -O3 — the
+# kernel OOM reports are a floor, those runs were killed.  Four configs
+# compile in PARALLEL, so that was 4 x 13-20 GB on a 58 GB machine, which
+# OOMed repeatedly because there was no memory cgroup.  The same code split
+# into subroutines, measured at -O3:
 #
-#     one 9915-line function     13200-20070 MB   8:44
-#     18 functions (~1110 max)        1575 MB   1:29
+#     one 9915-line function      13200-20070 MB   8:44
+#     9 functions (~550 max)           1575 MB   1:29
 #
 # Byte-identical output, same total object size — the cost is per-FUNCTION,
 # not per-statement.  Subroutines rather than separate programs because the
@@ -215,7 +261,11 @@ CASES = _build_cases()
 # wants more cells emits more subroutines, never a longer one.
 #
 # 600 is the measured-safe end of the run above (551 cases/subroutine peaked
-# at 1575 MB); it leaves ~10x headroom under a 16 GB per-config budget.
+# at 1575 MB); it leaves ~10x headroom under a 16 GB per-config budget.  The
+# matrix has since grown past that measurement (the width, digit, descriptor
+# and value-class lattices were widened to subsume the hand-written format
+# tests), which raises the SUBROUTINE COUNT and not the unit size — exactly
+# what this budget is for.
 CASES_PER_SUBROUTINE = 600
 
 

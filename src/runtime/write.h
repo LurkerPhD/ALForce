@@ -492,7 +492,21 @@ inline bool _leading_zero_droppable(const std::string& s, size_t dot) {
     if (s[dot - 1] != '0') return false;
     // Integer part must be just that zero (optionally signed).
     size_t start = (s[0] == '-' || s[0] == '+') ? 1 : 0;
-    return dot - start == 1;
+    if (dot - start != 1) return false;
+    // Dropping it must leave a FRACTION, not a bare point: the compact form
+    // exists to carry the digits, so "0." (d == 0, nothing after the point)
+    // has nothing to carry and gfortran asterisk-fills instead.
+    //
+    // Measured on 0.0D0 with G's F field width fw = w-4::
+    //
+    //     G6.1 fw=2  "0."   fits as-is        G5.1 fw=1  "*****" (NOT ".")
+    //     G8.4 fw=4  ".000" compact           G7.4 fw=3  "*******"
+    //
+    // The old rule returned true here and emitted a lone "." for G5.1: a
+    // field holding nothing but a decimal point.  Found by the format
+    // matrix once its width lattice reached below 8 (the narrow widths that
+    // the F/G overflow ladder lives in).
+    return dot + 1 < s.size();
 }
 
 // ── Fortran E/D format ──────────────────────────────────────────

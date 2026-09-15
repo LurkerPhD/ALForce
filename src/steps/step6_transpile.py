@@ -9,6 +9,8 @@ import json
 import shutil
 
 import argparse
+from pathlib import Path
+from collections.abc import Iterable
 from typing import Dict, List, Optional, Set, Tuple
 from src.pipeline_utils import read_json, write_json, setup_logging, StepError
 from src.diagnostics import DiagnosticCollector, E_CODEGEN_TYPE
@@ -47,13 +49,44 @@ def _bundle_runtime(output_dir: str) -> None:
                         ignore=_ignore_build_artifacts, symlinks=True)
 
 
+def _output_subdirs(emitted_paths: Iterable[str], source_paths: List[str],
+                    tree_roots: Optional[List[str]] = None) -> dict:
+    """Map each emitted source path to the directory below the output root.
+
+    The rule is :mod:`src.output_layout`'s; the roots are supplied by the
+    caller that knows the corpus (``--tree-root``), so this step never has to
+    know *how* they were found.  With no roots the rule falls back to the
+    sources' own common parent, which is the single-tree case.
+    """
+    from src.output_layout import assign_dirs
+    paths = [Path(p) for p in dict.fromkeys(
+        list(emitted_paths) + list(source_paths)) if p]
+    if not paths:
+        return {}
+    return assign_dirs(paths, tree_roots or None)
+
+
 def _write_output_files(emitted: dict, inplace: bool, src_dir_map: dict,
                         output_dir: str,
-                        failed_sources: Set[str]
+                        failed_sources: Set[str],
+                        subdirs: Optional[dict] = None
                         ) -> Tuple[List[dict], List[str]]:
-    """Write emitted .cpp/.h files; returns (result_files, outputs)."""
+    """Write emitted .cpp/.h files; returns (result_files, outputs).
+
+    Each file goes to the directory :func:`src.output_layout.stem_key`
+    names for it — the source's path below the root of its own tree.  The
+    driver's state keys are spelled the same way, so a file is written where
+    the key says it is and the ``cpp_candidates`` filing step has nothing to
+    move.
+
+    Writing flat instead is *lossy*, not merely unsorted: the output name
+    carries no directory, so two same-named sources in different directories
+    claim one path and the last writer wins.  LAPACK has 96 such basenames
+    (238 files), and the loser's ``.cpp``/``.h`` simply never existed.
+    """
     result_files = []
     outputs = []
+    subdirs = subdirs or {}
     for sp, src in emitted.items():
         if sp in failed_sources:
             continue  # failed file → fallback header only (see below)
@@ -61,9 +94,13 @@ def _write_output_files(emitted: dict, inplace: bool, src_dir_map: dict,
         cpp_src, hdr_src = src["cpp"], src["h"]
 
         if not inplace:
-            os.makedirs(os.path.join(output_dir, os.path.dirname(base)), exist_ok=True)
-            p_cpp = os.path.join(output_dir, f"{base}.cpp")
-            p_h = os.path.join(output_dir, f"{base}.h")
+            # ``assign_dirs`` keys by resolved Path; ``sp`` is the spelling
+            # the parse step recorded, so resolve before looking up.
+            d = subdirs.get(Path(sp).resolve(), "")
+            out_sub = os.path.join(output_dir, d) if d else output_dir
+            os.makedirs(out_sub, exist_ok=True)
+            p_cpp = os.path.join(out_sub, f"{base}.cpp")
+            p_h = os.path.join(out_sub, f"{base}.h")
         else:
             p_cpp = os.path.join(src_dir_map.get(base, ""), f"{base}.cpp")
             p_h = os.path.join(src_dir_map.get(base, ""), f"{base}.h")
@@ -88,14 +125,15 @@ def _write_output_files(emitted: dict, inplace: bool, src_dir_map: dict,
     return result_files, outputs
 
 def _write_fallback_headers(errors: list, output_dir: str,
-                            outputs: List[str]) -> None:
+                            outputs: List[str],
+                            tree_roots: Optional[List[str]] = None) -> None:
     """Write fallback headers for failed files (no .cpp produced)."""
     if not errors:
         return
     from src.steps.step_fallback import _fallback_header, _scan_source, _rel_output_path
     for sp, err in errors:
         print(f"  [WARN] {sp}: {err}", file=sys.stderr)
-        rel_base = _rel_output_path(sp)
+        rel_base = _rel_output_path(sp, tree_roots)
         hdr_path = os.path.join(output_dir, f"{rel_base}.h")
         os.makedirs(os.path.dirname(hdr_path), exist_ok=True)
         func_names = _scan_source(sp)
@@ -125,7 +163,8 @@ def _run_pipeline_and_report(work_dir: str, output_dir: str, parse_result: dict,
                              pass_filter: Optional[str] = None,
                              bisect_limit: Optional[int] = None,
                              debug_pipeline: bool = False,
-                             source_map: bool = False, dump_ir: bool = False
+                             source_map: bool = False, dump_ir: bool = False,
+                             tree_roots: Optional[List[str]] = None
                              ) -> Tuple[PassContext, DiagnosticCollector]:
     """Run the full pass pipeline and report diagnostics; returns (ctx, dc)."""
     from src.passes.infrastructure import PassContext
@@ -141,6 +180,7 @@ def _run_pipeline_and_report(work_dir: str, output_dir: str, parse_result: dict,
     ctx = PassContext.from_config(config)
     ctx.work_dir = work_dir
     ctx.output_dir = output_dir
+    ctx.tree_roots = [str(r) for r in (tree_roots or [])]
     ctx.file_flags = {
         fi.get("id"): FileCompileFlags.from_dict(fi.get("flags", {}))
         for fi in parse_result.get("files", [])
@@ -226,7 +266,8 @@ def run_transpile(work_dir: str, output_dir: str,
                  pass_filter: Optional[str] = None,
                  bisect_limit: Optional[int] = None,
                  debug_pipeline: bool = False,
-                 source_map: bool = False, dump_ir: bool = False) -> dict:
+                 source_map: bool = False, dump_ir: bool = False,
+                 tree_roots: Optional[List[str]] = None) -> dict:
     global _RUN_TRANSPILE_LOG_SETUP
     if not _RUN_TRANSPILE_LOG_SETUP:
         setup_logging(work_dir, "step6_transpile")
@@ -253,7 +294,7 @@ def run_transpile(work_dir: str, output_dir: str,
         fno_automatic, stop_after=stop_after, pass_filter=pass_filter,
         finit_local_zero=finit_local_zero,
         bisect_limit=bisect_limit, debug_pipeline=debug_pipeline,
-        source_map=source_map, dump_ir=dump_ir)
+        source_map=source_map, dump_ir=dump_ir, tree_roots=tree_roots)
 
     # ── Emitted source text (already produced by EmitPass in pipeline) ──
     emitted, shared, errors = _collect_emitted_and_errors(
@@ -287,11 +328,12 @@ def run_transpile(work_dir: str, output_dir: str,
 
     # ── Write output files ──
     failed_sources = {sp for sp, _ in errors}
+    subdirs = _output_subdirs(emitted.keys(), source_paths, tree_roots)
     result_files, outputs = _write_output_files(
-        emitted, inplace, src_dir_map, output_dir, failed_sources)
+        emitted, inplace, src_dir_map, output_dir, failed_sources, subdirs)
 
     # ── Per-file fallback: failed files get a header only, no .cpp ──
-    _write_fallback_headers(errors, output_dir, outputs)
+    _write_fallback_headers(errors, output_dir, outputs, tree_roots)
 
     # ── Shared headers ──
     _write_shared_headers(shared, output_dir, outputs)
@@ -320,12 +362,16 @@ def main() -> None:
     p.add_argument("--source-map", action="store_true",
                    help="Emit #line source-mapping directives in generated C++")
     p.add_argument("--fc", default="gfortran")
+    p.add_argument("--tree-root", action="append", default=[],
+                   help="Root of a source tree; each generated file keeps its "
+                        "path below the root that contains it (repeatable)")
     args = p.parse_args()
     run_transpile(work_dir=args.work_dir, output_dir=args.output_dir,
         int8=args.int8, real8=args.real8,
         fno_automatic=args.fno_automatic, finit_local_zero=args.finit_local_zero,
         fc=args.fc, inplace=args.inplace,
-        source_map=args.source_map)
+        source_map=args.source_map,
+        tree_roots=args.tree_root or None)
 
 
 if __name__ == "__main__":

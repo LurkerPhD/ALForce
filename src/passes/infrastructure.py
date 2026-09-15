@@ -169,6 +169,12 @@ class PassContext:
     work_dir: str = ".f2c_work"
     output_dir: str = ".f2c_output"
 
+    # Roots of the source trees this run converts (see src.output_layout).
+    # The emitter places each file below the root that contains it; the value
+    # is DATA, so a pass never has to know how the roots were discovered
+    # (compile database, declared source dirs).
+    tree_roots: List[str] = field(default_factory=list)
+
     # ── Cross-file data (populated by passes) ──
     global_symbols: ScopedSymbolTable = field(default_factory=ScopedSymbolTable)
 

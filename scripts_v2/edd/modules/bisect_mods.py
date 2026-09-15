@@ -17,6 +17,7 @@ the bisect progresses.
 
 
 import json
+import os
 import shutil
 import time
 from pathlib import Path
@@ -105,7 +106,7 @@ def _build_line_counts(all_sources, stem_to_subdir) -> dict[str, int]:
     """
     counts: dict[str, int] = {}
     for src in all_sources:
-        key = f"{stem_to_subdir[src.stem]}/{src.name}"
+        key = f"{stem_to_subdir[src]}/{src.name}"
         try:
             with src.open('r', errors='replace') as fh:
                 counts[key] = sum(1 for _ in fh)
@@ -253,7 +254,7 @@ def bisect_prepare(ctx) -> str:
                    action=Action.ERROR)
         return ABORT
     for src in all_sources:
-        ctx.stem_status.setdefault(f"{stem_to_subdir[src.stem]}/{src.name}",
+        ctx.stem_status.setdefault(f"{stem_to_subdir[src]}/{src.name}",
                                    st.STATE_TODO)
     # Rebuild after newly-discovered stems were appended; the helper is the
     # same dependency-indexing code used by the EDD loop.
@@ -506,21 +507,53 @@ def _fallback_to_fortran(ctx, key: str) -> None:
     makes dependency gating treat it as a still-Fortran consumer, so its
     producers stay deferred.  Artifacts are regenerated only by the next
     reconvert (src/ change), never hand-restored.
+
+    **By the key's own path, never by basename.**  A ``rglob(f'{stem}.cpp')``
+    from a directory root deletes every file of that name anywhere below it,
+    which for a corpus with duplicate basenames means retiring ONE bad apple
+    destroys its namesakes as well: LAPACK has 18 ``chkxer_64`` (one per
+    ``x*_64_sources`` group) and two ``chkxer``, so retiring one retired all
+    of them.  Their own targets then had no artifact at all and the link
+    failed on ``undefined reference to `chkxer_64_'`` — an error naming no
+    file, which the bisect could only read as a global build failure, and the
+    run aborted after 33 bad apples.
     """
-    stem = Path(key.split('/', 1)[1]).stem
+    rel = Path(key)                       # e.g. TESTING/LIN/chkxer.f
+    sub = Path(key).parent
+    base = rel.stem                       # for the overlay's own layout
     roots = [getattr(ctx, 'cpp_candidates', None),
              ctx.build_curr / 'src_overlay' / 'Source']
     n_removed = 0
     for root in roots:
         if root is None:
             continue
-        for pat in (f'{stem}.cpp', f'{stem}.h'):
-            for p in list(root.rglob(pat)):
-                p.unlink(missing_ok=True)
+        # 1) The exact path the key names, relative to this root.  A key that
+        #    does not mirror the root's layout simply does not exist here.
+        for exact in (root / sub / f'{base}.cpp', root / sub / f'{base}.h'):
+            if exact.is_file():
+                exact.unlink()
                 n_removed += 1
+        # 2) The overlay groups sources by their own tree's layout, which is
+        #    not always the key's: a generated mirror lives under
+        #    ``<target>_64_sources/``.  Match the whole relative path, so a
+        #    namesake in another directory is never touched.
+        for cand in root.rglob(f'{base}.cpp'):
+            if cand.relative_to(root).with_suffix('.f').as_posix() == key:
+                for p in (cand, cand.with_suffix('.h')):
+                    if p.is_file():
+                        p.unlink()
+                        n_removed += 1
     build_out = ctx.build_curr / '_build'
     if build_out.is_dir():
-        for o in list(build_out.rglob(f'{stem}.cpp.o')):
+        # The object sits at ``<build>/<key's dir>/CMakeFiles/<target>.dir/
+        # <srcs>/<stem>.cpp.o``, so its path repeats the key's directory.
+        # Match on that directory rather than the basename: an object for a
+        # namesake in another directory must survive.
+        want = str(sub) if str(sub) != '.' else ''
+        for o in list(build_out.rglob(f'{base}.cpp.o')):
+            rel = o.relative_to(build_out).as_posix()
+            if want and not rel.startswith(want + '/'):
+                continue
             o.unlink(missing_ok=True)
             n_removed += 1
     log.action(f"retired {n_removed} artifacts for {key} (fallback to Fortran)",

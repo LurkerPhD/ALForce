@@ -81,6 +81,7 @@ def run_step(step_name: str, script: str, work_dir: str,
              finit_local_zero: bool = False,
              fc: str = "gfortran", include_dirs: Optional[List[str]] = None,
              compile_commands: Optional[str] = None,
+             tree_roots: Optional[List[str]] = None,
              quiet: bool = False, inplace: bool = False,
              stop_after: Optional[str] = None,
              pass_filter: Optional[str] = None,
@@ -108,6 +109,7 @@ def run_step(step_name: str, script: str, work_dir: str,
             kwargs["debug_pipeline"] = debug_pipeline
             kwargs["source_map"] = source_map
             kwargs["dump_ir"] = dump_ir
+            kwargs["tree_roots"] = tree_roots
             # Skip re-reading parse.json when run_parse produced it in-process.
             kwargs["parse_result"] = _IN_PROCESS_RESULTS.pop(work_dir, None)
         result = step_fn(**kwargs)
@@ -120,7 +122,7 @@ def run_step(step_name: str, script: str, work_dir: str,
     cmd = _build_step_cmd(step_name, script, work_dir, paths, config_path,
                           output_dir, include_dirs, fc, int8, real8,
                           fno_automatic, finit_local_zero, inplace, force,
-                          compile_commands,
+                          compile_commands, tree_roots,
                           source_map)
 
     if not quiet:
@@ -148,6 +150,7 @@ def _build_step_cmd(step_name: str, script: str, work_dir: str,
                     finit_local_zero: bool,
                     inplace: bool, force: bool,
                     compile_commands: Optional[str] = None,
+                    tree_roots: Optional[List[str]] = None,
                     source_map: bool = False) -> List[str]:
     """Build the subprocess command for an external pipeline step.
 
@@ -170,6 +173,10 @@ def _build_step_cmd(step_name: str, script: str, work_dir: str,
     if step_name == "transpile":
         cmd.extend(["--output-dir", output_dir])
         cmd.extend(["--fc", fc])
+        # Tree roots are data the emitter consumes; how they were found (a
+        # compile database, declared source dirs) is the caller's business.
+        for root in tree_roots or []:
+            cmd.extend(["--tree-root", str(root)])
         if int8:
             cmd.append("--int8")
         if real8:
@@ -271,6 +278,9 @@ Examples:
                         help="Additional directory to search for INCLUDE files (may be repeated)")
     parser.add_argument("--compile-commands", default=None,
                         help="compile_commands.json with per-file compiler flags")
+    parser.add_argument("--tree-root", action="append", default=[],
+                        help="Root of a source tree (repeatable); each file "
+                             "keeps its path below the root containing it")
     parser.add_argument("--stop-after", default=None,
                         help="Transpile: run the pipeline up to and including this pass name, then stop")
     parser.add_argument("--pass-filter", default=None,
@@ -386,6 +396,7 @@ def _run_pipeline_steps(args: argparse.Namespace, paths: List[str],
                 fc=args.fc,
                 include_dirs=args.include_dir,
                 compile_commands=args.compile_commands,
+                tree_roots=args.tree_root,
                 quiet=args.quiet,
                 inplace=args.inplace,
                 stop_after=args.stop_after,

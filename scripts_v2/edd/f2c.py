@@ -80,16 +80,16 @@ def run(ctx, reset: bool = False, force: bool = False,
     cfg = ctx.cfg
     target_dir = ctx.target_dir
     cpp_candidates = ctx.cpp_candidates
-    source_dirs = cfg['source_dirs']
     state_path = ctx.state_path
 
-    # Scan
-    log.action("Scanning source tree ...", action=Action.INFO)
-    all_sources = convert_project.scan_sources_for_config(cfg)
-    stem_to_subdir = convert_project.build_stem_map(all_sources, source_dirs)
+    # Read the plan resolved at config load (see src.build_plan.resolve).
+    from src.build_plan import from_plan
+    log.action("Reading the resolved source plan ...", action=Action.INFO)
+    all_sources, stem_to_subdir = from_plan(cfg)
     per_dir = {}
     for s in all_sources:
-        per_dir[s.parent.name] = per_dir.get(s.parent.name, 0) + 1
+        d = stem_to_subdir.get(s) or s.parent.name
+        per_dir[d] = per_dir.get(d, 0) + 1
     dir_summary = ', '.join(f'{k}={v}' for k, v in sorted(per_dir.items()))
     log.action(f"Found {len(all_sources)} Fortran files ({dir_summary})",
                action=Action.INFO)
@@ -154,13 +154,14 @@ def run(ctx, reset: bool = False, force: bool = False,
         log.action(f"Reading {state_path}", action=Action.INFO)
         state = json.loads(state_path.read_text())
         modified = False
-        for stem in pipeline_failed:
-            for key in list(state.get('stem_status', {}).keys()):
-                if Path(key).stem == stem and state['stem_status'][key] \
-                        not in (st.STATE_PASS, st.STATE_F2C_FAIL):
-                    state['stem_status'][key] = st.STATE_F2C_FAIL
-                    modified = True
-                    break
+        # Keyed by the failed file's own directory: a bare-stem match marked
+        # whichever same-named file came first and left the rest TODO.
+        for key in list(state.get('stem_status', {}).keys()):
+            if Path(key).with_suffix('').as_posix() in pipeline_failed and \
+                    state['stem_status'][key] not in (st.STATE_PASS,
+                                                      st.STATE_F2C_FAIL):
+                state['stem_status'][key] = st.STATE_F2C_FAIL
+                modified = True
         if modified:
             state['updated'] = log.now_str()
             state_path.write_text(json.dumps(state, indent=2) + '\n')
@@ -170,8 +171,9 @@ def run(ctx, reset: bool = False, force: bool = False,
     # Summary
     categorize = []
     for src in sources:
-        sub = stem_to_subdir[src.stem]
-        if src.stem in pipeline_failed:
+        sub = stem_to_subdir[src]
+        if convert_project.stem_key(src, stem_to_subdir).rsplit(
+                '.', 1)[0] in pipeline_failed:
             categorize.append(src)
             continue
         if not (cpp_candidates / sub / (src.stem + '.cpp')).exists():

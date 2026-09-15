@@ -1,22 +1,28 @@
-"""Regression: ``CrossFileMapPass`` must emit the callee header path with the
-callee's IMMEDIATE parent directory (matching the incremental build's
-``cpp_candidates`` layout), not the full path relative to the common source root.
+"""Regression: the callee's ``#include`` path must be where the header is
+actually written — one rule, both sides (see :mod:`src.output_layout`).
 
-Source: benchmarks/MYSTRAN/Source/EMG/EMG1/ELMDAT1.f90  (CALL GET_ELEM_AGRID_BGRID)
-Prod cycle: EMG1/ELMDAT1   Failure: BUILD_FAIL
-  ELMDAT1.cpp:9:10: fatal error: EMG/EMG1/GET_ELEM_AGRID_BGRID.h: No such file or directory
+History, because this file once asserted the opposite.  At that time
+``CrossFileMapPass`` derived the header path from the sources' common parent
+(keeping every component) while the build organized ``cpp_candidates`` by the
+immediate parent only (``stem_to_subdir = src.parent.name``).  The two
+disagreed, and the build failed:
 
-Root cause: ``CrossFileMapPass`` derives each header path as the source path
-relative to ``os.path.commonpath`` of all converted source directories.  With
-nested ``source_dirs`` (both ``EMG`` and ``EMG/EMG1`` are listed), the common
-root collapses to ``benchmarks/MYSTRAN/Source``, so a callee in ``EMG/EMG1``
-gets the multi-level path ``EMG/EMG1/GET_ELEM_AGRID_BGRID.h``.  The
-incremental build, however, organizes ``cpp_candidates`` by the immediate
-parent directory (``stem_to_subdir = src.parent.name``), placing the header at
-``cpp_candidates/EMG1/GET_ELEM_AGRID_BGRID.h`` and resolving it through
-``-I<cpp_candidates>``.  The include must therefore be single-level:
-``<immediate-parent>/<stem>.h`` (e.g. ``EMG1/GET_ELEM_AGRID_BGRID.h``).
+    ELMDAT1.cpp:9:10: fatal error: EMG/EMG1/GET_ELEM_AGRID_BGRID.h: No such file or directory
+
+The fix at the time made the *include* single-level, matching the writer.
+That was the right answer to the wrong question: it made one side imitate the
+other instead of giving both the same rule.  The multi-level spelling was
+never wrong in itself — it was wrong only because nothing was written there.
+
+Both sides now use the same rule (a file's path below its tree's root), so
+``EMG/EMG1/GET_ELEM_AGRID_BGRID.h`` is correct *and* present: the emitter
+writes it to ``cpp_candidates/EMG/EMG1/`` and the include names that path.
+MYSTRAN survived the old flattening only because none of its 1964 sources
+share a basename, so the wrong directory names never collided with anything;
+LAPACK's ``BLAS/SRC`` against ``SRC`` did, and 3444 of its keys named files
+that did not exist.
 """
+
 
 import pytest
 
@@ -31,29 +37,52 @@ def _unit(name, file_id, source_file):
 
 
 class TestCrossFileHeaderPathDepth:
-    def test_nested_callee_header_path_is_single_level(self):
-        """A callee two levels below the source root must get an immediate-
-        parent (single-level) header path, matching the cpp_candidates layout.
+    def test_nested_callee_header_path_is_the_callee_s_own_relative_path(self):
+        """A callee's header path is where the emitter actually writes it.
 
-        ``EMG/EMG1/callee.f90`` is reached by the caller as
-        ``#include "EMG1/callee.h"`` (the header lives at
-        ``cpp_candidates/EMG1/callee.h``), NOT ``#include "EMG/EMG1/callee.h"``.
+        The include and the placement come from ONE rule
+        (:mod:`src.output_layout`), so the two cannot disagree — the failure
+        this guards is a file written to one directory and included from
+        another.  ``EMG/EMG1/callee.f90`` is therefore reached as
+        ``#include "EMG/EMG1/callee.h"``, the same path below the tree root
+        the emitter uses.
+
+        The previous spelling (``EMG1/callee.h``, the immediate parent only)
+        was correct only while the writer was also flattening to the last
+        component; MYSTRAN happened to survive that because none of its 1964
+        sources share a basename, so nothing ever collided.  LAPACK's
+        ``BLAS/SRC`` against ``SRC`` did collide.
         """
         root = "/proj/Source"
         caller = _unit("caller", "caller.f90",
                        f"{root}/EMG/EMG1/caller.f90")
         callee = _unit("get_elem_agrid_bgrid", "callee.f90",
                        f"{root}/EMG/EMG1/callee.f90")
-        # A third file in a sibling top-level dir anchors the common source
-        # root at /proj/Source, exactly as the nested source_dirs do.
+        # A file in a sibling top-level dir: the tree the layout is relative
+        # to, supplied as data exactly as the pipeline supplies it.
         other = _unit("other", "other.f90", f"{root}/UTIL/other.f90")
 
         ctx = PassContext()
         ctx.hir_units = [caller, callee, other]
+        ctx.tree_roots = [root]
         CrossFileMapPass().run(ctx, {})
 
-        assert ctx.file_id_to_header["callee.f90"] == "EMG1/callee.h", (
-            "cross-file header path must be single-level (immediate parent), "
-            "matching the cpp_candidates/<parent>/<stem>.h build layout; got "
+        assert ctx.file_id_to_header["callee.f90"] == "EMG/EMG1/callee.h", (
+            "the include spelling must be the callee's path below its tree "
+            "root — the same directory the emitter writes the header to; got "
             f"{ctx.file_id_to_header.get('callee.f90')!r}"
         )
+
+    def test_a_single_level_callee_is_unaffected(self):
+        """A flat tree keeps the bare spelling, which is why the old rule
+        looked right everywhere it was exercised before LAPACK."""
+        root = "/proj/source"
+        caller = _unit("caller", "caller.f90", f"{root}/mis/caller.f")
+        callee = _unit("na12if", "na12if.f", f"{root}/mis/na12if.f")
+
+        ctx = PassContext()
+        ctx.hir_units = [caller, callee]
+        ctx.tree_roots = [root]
+        CrossFileMapPass().run(ctx, {})
+
+        assert ctx.file_id_to_header["na12if.f"] == "mis/na12if.h"

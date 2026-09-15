@@ -33,7 +33,8 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-from src.compile_commands import parse_compile_commands
+from src.compile_commands import parse_compile_commands  # noqa: E402
+from src.output_layout import stem_key  # noqa: E402
 
 RUN_PIPELINE = PROJECT_ROOT / 'scripts_v2' / 'run_pipeline.py'
 STATE_FILE = 'f2c_state.json'
@@ -132,7 +133,10 @@ def load_project_config(config_path: Path) -> tuple[dict, Path]:
         cc = Path(cfg['compile_commands'])
         cfg['compile_commands'] = str(
             project_dir / cc if not cc.is_absolute() else cc)
-    return cfg, project_dir
+    # Resolve the corpus once, through the SAME resolver the EDD front end
+    # uses — one plan, one answer, and nothing downstream re-derives it.
+    from src.build_plan import resolve as resolve_plan
+    return resolve_plan(cfg, project_dir), project_dir
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -140,43 +144,38 @@ def load_project_config(config_path: Path) -> tuple[dict, Path]:
 # ═══════════════════════════════════════════════════════════════
 
 def scan_sources(source_dirs: list[str]) -> list[Path]:
-    """Return all Fortran source files from *source_dirs*, sorted by path."""
-    sources: list[Path] = []
-    # Both upper- and lower-case extensions: `Path.glob` is case-sensitive on
-    # POSIX, and MYSTRAN ships .F90/.F03 sources (e.g. L1A-BD/BD_PARAM.F90).
-    # Dropping them made the dependency index miss their MODULE/USE edges —
-    # a producer (USE_IFs/BD_PARAM_USE_IFs) then had no consumer recorded,
-    # landed in the wrong layer, and was converted to C++ while its Fortran
-    # consumer still needed the .mod (false bad apple / false clean).
-    _FORTRAN_PATS = ('*.f', '*.F', '*.f90', '*.F90', '*.f95', '*.F95',
-                     '*.f03', '*.F03', '*.f08', '*.F08', '*.for', '*.FOR',
-                     '*.f77', '*.F77')
-    for d in source_dirs:
-        dp = Path(d)
-        if not dp.is_dir():
-            print(f"{_ts()} {_C['yellow']}[WARNING]{_C['reset']} source dir not found: {d}")
-            continue
-        for pat in _FORTRAN_PATS:
-            for f in sorted(dp.glob(pat)):
-                sources.append(f)
-    return sources
+    """Every Fortran source below *source_dirs*, sorted by path.
+
+    Thin alias for the front-end scan, kept for callers that hold a bare
+    ``source_dirs`` list rather than a resolved plan.
+    """
+    from src.build_plan import scan_sources as _scan
+    return _scan(source_dirs)
 
 
 def scan_sources_for_config(cfg: dict) -> list[Path]:
-    """Scan from ``compile_commands`` when present, else from ``source_dirs``."""
-    cc = cfg.get('compile_commands')
-    if cc:
-        return [c.file for c in parse_compile_commands(Path(cc))]
-    return scan_sources(cfg.get('source_dirs', []))
+    """The files *cfg* names — the plan's answer, resolved once at load."""
+    plan = cfg.get('sources')
+    if plan is not None:
+        return list(plan)
+    from src.build_plan import resolve as resolve_plan
+    return list(resolve_plan(dict(cfg)).get('sources', []))
 
 
-def build_stem_map(sources: list[Path], source_dirs: list[str]) -> dict[str, str]:
-    """Build {stem: subdir_name} from source paths.
+def build_stem_map(sources: list[Path] | None = None,
+                   cfg: dict | None = None) -> dict[Path, str]:
+    """``{source: output directory}`` — the plan's answer.
 
-    subdir_name is the last component of the parent directory
-    (e.g. ``mis``, ``mds``, ``bd`` for NASTRAN-95).
+    Reads ``cfg['source_to_dir']`` when the corpus was resolved by
+    :func:`load_project_config` / :func:`src.build_plan.resolve`; a caller
+    that only has a file list re-derives through the same rule rather than
+    a second implementation of it.
     """
-    return {src.stem: src.parent.name for src in sources}
+    if cfg is not None and 'source_to_dir' in cfg:
+        return dict(cfg['source_to_dir'])
+    from src.output_layout import final_dirs, roots_from_config
+    srcs = list(sources or [])
+    return final_dirs(srcs, roots_from_config(cfg))
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -194,7 +193,7 @@ def generate_state(sources: list[Path], stem_to_subdir: dict[str, str],
     stem_status: dict[str, str] = {}
 
     # Build set of valid keys from current sources
-    valid_keys = {f"{stem_to_subdir[src.stem]}/{src.name}" for src in sources}
+    valid_keys = {f"{stem_to_subdir[src]}/{src.name}" for src in sources}
 
     if existing and 'stem_status' in existing:
         old_status = existing['stem_status']
@@ -204,12 +203,12 @@ def generate_state(sources: list[Path], stem_to_subdir: dict[str, str],
                 stem_status[key] = val
         # Append any new sources not yet in the state
         for src in sources:
-            key = f"{stem_to_subdir[src.stem]}/{src.name}"
+            key = f"{stem_to_subdir[src]}/{src.name}"
             if key not in stem_status:
                 stem_status[key] = 'TODO'
     else:
         for src in sources:
-            key = f"{stem_to_subdir[src.stem]}/{src.name}"
+            key = f"{stem_to_subdir[src]}/{src.name}"
             stem_status[key] = 'TODO'
 
     return {
@@ -272,6 +271,12 @@ def run_pipeline(sources: list[Path], output_dir: Path, cfg: dict,
         cmd.append(arg)
     if cfg.get('compile_commands'):
         cmd += ['--compile-commands', cfg['compile_commands']]
+    # The tree roots are DATA the downstream steps consume — the emitter
+    # places each file below the root that contains it.  Resolving them here,
+    # once, keeps the database itself from being threaded through steps that
+    # have no business parsing it.
+    for root in cfg.get('tree_roots') or []:
+        cmd += ['--tree-root', str(root)]
     cmd += [str(s) for s in sources]
 
     log_path = output_dir.parent / 'pipeline.log'
@@ -291,25 +296,54 @@ def run_pipeline(sources: list[Path], output_dir: Path, cfg: dict,
     return log_path
 
 
-def organize_pipeline_output(cpp_candidates: Path, stem_to_subdir: dict[str, str]) -> None:
-    """Move flat pipeline output into cpp_candidates/<subdir>/ folders."""
-    # Collect all subdir names
-    subdirs = set(stem_to_subdir.values())
-    for subname in subdirs:
-        (cpp_candidates / subname).mkdir(parents=True, exist_ok=True)
+def organize_pipeline_output(cpp_candidates: Path,
+                             src_to_subdir: dict[Path, str]) -> None:
+    """Move flat pipeline output into ``cpp_candidates/<dir>/`` folders.
+
+    A repair path, not the normal one: the emitter writes each file to the
+    directory its key names, so a correct run leaves nothing at the top
+    level and this function moves nothing.  It exists for output written by
+    an older pipeline (or by a caller that passed its own ``--output-dir``),
+    where everything landed flat.
+
+    **Keyed by output name, and only when that name is unique.**  The map is
+    ``{source: dir}``, but the files here are named after their *output*
+    (``saxpy.cpp``), so the source spelling has to be translated.  A name
+    claimed by two sources is left alone rather than guessed at: moving it
+    would put one source's conversion where another source's build looks —
+    the defect this whole path exists to avoid, and LAPACK has 96 such
+    basenames.
+    """
+    for sub in set(src_to_subdir.values()):
+        if sub:
+            (cpp_candidates / sub).mkdir(parents=True, exist_ok=True)
+
+    by_output: dict[str, set[str]] = {}
+    for src, sub in src_to_subdir.items():
+        stem = Path(src).stem
+        by_output.setdefault(stem + '.cpp', set()).add(sub)
+        by_output.setdefault(stem + '.h', set()).add(sub)
+
     for f in list(cpp_candidates.iterdir()):
         if f.suffix not in ('.cpp', '.h') or f.parent != cpp_candidates:
             continue
-        stem = f.stem
-        if stem in stem_to_subdir:
-            sub = stem_to_subdir[stem]
-            dst = cpp_candidates / sub / f.name
-            if not dst.exists():
-                shutil.move(str(f), str(dst))
+        subs = by_output.get(f.name)
+        if not subs or len(subs) != 1:
+            continue                       # unknown, or ambiguous: do not guess
+        dst = cpp_candidates / subs.pop() / f.name
+        if not dst.exists():
+            shutil.move(str(f), str(dst))
 
 
 def parse_pipeline_failures(pipeline_log: Path) -> set[str]:
-    """Parse pipeline log for [FAIL] and [SKIP] markers (no .cpp produced)."""
+    """Parse pipeline log for [FAIL] and [SKIP] markers (no .cpp produced).
+
+    Returns the failed files' **state keys** (``mis/bound.cpp``,
+    ``TESTING/LIN/chkxer.cpp``), not bare stems: the marker line already
+    carries the key, and reducing it to the stem made every same-named file
+    claim the failure.  LAPACK has 96 such basenames, so one ``chkxer.cpp``
+    failing marked all 18 of them.
+    """
     failed: set[str] = set()
     if not pipeline_log.exists():
         return failed
@@ -318,12 +352,12 @@ def parse_pipeline_failures(pipeline_log: Path) -> set[str]:
         if line.startswith('[FAIL]'):
             parts = line.split()
             if len(parts) >= 2:
-                failed.add(Path(parts[1]).stem)
+                failed.add(Path(parts[1]).with_suffix('').as_posix())
         elif line.startswith('[SKIP]') and 'no .cpp produced' in line:
             # [SKIP] mis/bound.cpp — generator error, no .cpp produced
             parts = line.split()
             if len(parts) >= 2:
-                failed.add(Path(parts[1]).stem)
+                failed.add(Path(parts[1]).with_suffix('').as_posix())
     return failed
 
 
@@ -342,8 +376,8 @@ def write_failure_logs(project_dir: Path, pipeline_failed: set[str],
         with failed_log.open('w') as f:
             f.write("# Pipeline-failed files (excluded from C++ build/benchmark)\n")
             f.write(f"# Total: {len(pipeline_failed)}\n")
-            for stem in sorted(pipeline_failed):
-                f.write(f"#   {stem}\n")
+            for key in sorted(pipeline_failed):
+                f.write(f"#   {key}\n")
         print(f"    {_ts()} Pipeline [FAIL]: {len(pipeline_failed)} files → {failed_log}")
 
     if fallback_srcs:
@@ -351,9 +385,11 @@ def write_failure_logs(project_dir: Path, pipeline_failed: set[str],
         lines = ["# Pipeline-failed files (excluded from C++ build/benchmark)\n"]
         lines.append("# These files do NOT have valid .cpp output.\n")
         lines.append(f"# Total: {len(fallback_srcs)}\n")
-        for src in sorted(fallback_srcs, key=lambda s: s.name):
-            marker = " [FAIL]" if src.stem in pipeline_failed else ""
-            lines.append(f"#   {src.parent.name}/{src.name}{marker}\n")
+        for src in sorted(fallback_srcs, key=lambda s: str(s)):
+            marker = (" [FAIL]"
+                      if stem_key(src, stem_to_subdir).rsplit('.', 1)[0]
+                      in pipeline_failed else "")
+            lines.append(f"#   {stem_key(src, stem_to_subdir)}{marker}\n")
         fb_log.write_text(''.join(lines))
         print(f"    {_ts()} Fallback: {len(fallback_srcs)} files → {fb_log}")
 
@@ -395,12 +431,13 @@ def main() -> None:
     print(f"{_ts()} Config:  {config_path.name} (fc={cfg['fc']}, sources={len(source_dirs)} dirs)")
 
     # ── Scan ──
-    print(f"{_ts()} Scanning source tree ...")
+    print(f"{_ts()} Reading the resolved source plan ...")
     all_sources = scan_sources_for_config(cfg)
-    stem_to_subdir = build_stem_map(all_sources, source_dirs)
+    stem_to_subdir = build_stem_map(all_sources, cfg)
     per_dir = {}
     for s in all_sources:
-        per_dir[s.parent.name] = per_dir.get(s.parent.name, 0) + 1
+        d = stem_to_subdir.get(s) or s.parent.name
+        per_dir[d] = per_dir.get(d, 0) + 1
     dir_summary = ', '.join(f'{k}={v}' for k, v in sorted(per_dir.items()))
     print(f"{_ts()} Found {len(all_sources)} Fortran files ({dir_summary})")
 
@@ -467,13 +504,14 @@ def main() -> None:
     # ── Mark pipeline-failed as F2C_FAIL in state ──
     if not args.no_state and pipeline_failed and state_path.exists():
         modified = False
-        for stem in pipeline_failed:
-            for key in list(state.get('stem_status', {}).keys()):
-                if Path(key).stem == stem:
-                    if state['stem_status'][key] not in ('PASS', 'F2C_FAIL'):
-                        state['stem_status'][key] = 'F2C_FAIL'
-                        modified = True
-                    break
+        # Keyed by the failed file's own directory: matching on the bare stem
+        # marked whichever same-named file came FIRST and left the others
+        # TODO, and one failure could not be told from another's.
+        for key in list(state.get('stem_status', {}).keys()):
+            if Path(key).with_suffix('').as_posix() in pipeline_failed:
+                if state['stem_status'][key] not in ('PASS', 'F2C_FAIL'):
+                    state['stem_status'][key] = 'F2C_FAIL'
+                    modified = True
         if modified:
             state['updated'] = time.strftime('%Y-%m-%d %H:%M:%S')
             state_path.write_text(json.dumps(state, indent=2) + '\n')
@@ -481,8 +519,8 @@ def main() -> None:
 
     categorize = []
     for src in sources:
-        sub = stem_to_subdir[src.stem]
-        if src.stem in pipeline_failed:
+        sub = stem_to_subdir[src]
+        if stem_key(src, stem_to_subdir).rsplit('.', 1)[0] in pipeline_failed:
             categorize.append(src)
             continue
         cpp = cpp_candidates / sub / (src.stem + '.cpp')

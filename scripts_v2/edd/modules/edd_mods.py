@@ -34,11 +34,11 @@ def build_dependency_index(ctx):
     ``parse.json``; the function returns ``(all_sources, stem_to_subdir)`` so
     callers that need the scan result can reuse it instead of rescanning.
     """
-    scan_sources = getattr(convert_project, 'scan_sources_for_config',
-                           convert_project.scan_sources)
-    all_sources = scan_sources(ctx.cfg)
-    stem_to_subdir = convert_project.build_stem_map(
-        all_sources, ctx.cfg['source_dirs'])
+    # Read the plan resolved at config load.  No fallback that re-scans: a
+    # consumer able to rebuild this from the raw config is one that will
+    # eventually disagree with the front end about it.
+    from src.build_plan import from_plan
+    all_sources, stem_to_subdir = from_plan(ctx.cfg)
 
     cpp_candidates = getattr(ctx, 'cpp_candidates', None)
     if cpp_candidates is None:
@@ -46,7 +46,8 @@ def build_dependency_index(ctx):
             order=list(ctx.stem_status))
     else:
         ctx.deps = dependency.build_index(
-            cpp_candidates, ctx.stem_status, all_sources, stem_to_subdir)
+            cpp_candidates, ctx.stem_status, all_sources, stem_to_subdir,
+            ctx.cfg.get('tree_roots'))
     ctx.dep_order = ctx.deps.order
 
     if ctx.dep_order:
@@ -145,7 +146,7 @@ def edd_load_state(ctx) -> str:
                    action=Action.ERROR)
         return ABORT
     for src in all_sources:
-        key = f"{stem_to_subdir[src.stem]}/{src.name}"
+        key = f"{stem_to_subdir[src]}/{src.name}"
         ctx.stem_status.setdefault(key, st.STATE_TODO)
     # build_dependency_index used the state before newly-discovered stems
     # were appended, so refresh the index once after the append.

@@ -1,0 +1,332 @@
+"""The output layout is one rule: a file's path below its own tree's root.
+
+Every consumer of the layout — the emitter that writes the file, the driver
+that names the state key, and the pass that spells a callee's ``#include`` —
+must reach the same directory, or a file lands where nobody looks.
+
+These tests pin the rule against the REAL corpora rather than hand-written
+expectations, because the defect this replaced was a *plausible* rule that
+happened to be wrong: ``src.parent.name`` (the last directory component) is
+exactly right for a one-component tree and silently lossy for anything
+deeper.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / '.github' / 'skills' / 'convert' / 'scripts'))
+
+from src.output_layout import (  # noqa: E402
+    assign_dirs, final_dirs, roots_from_compile_commands, roots_from_config,
+    stem_key,
+)
+
+
+# ── the rule, on synthetic trees ──────────────────────────────────────────
+
+def test_a_one_component_tree_keeps_the_last_directory(tmp_path):
+    """A flat corpus is unaffected — this is why the old rule looked right."""
+    root = tmp_path / 'src'
+    (root / 'mis').mkdir(parents=True)
+    a = root / 'mis' / 'a.f'
+    a.write_text('')
+    assert assign_dirs([a], [root]) == {a.resolve(): 'mis'}
+
+
+def test_a_nested_tree_keeps_the_whole_relative_path(tmp_path):
+    """The component the old rule dropped is the whole point."""
+    root = tmp_path / 'Source'
+    (root / 'EMG' / 'EMG1').mkdir(parents=True)
+    a = root / 'EMG' / 'EMG1' / 'x.f90'
+    a.write_text('')
+    assert assign_dirs([a], [root]) == {a.resolve(): 'EMG/EMG1'}
+
+
+def test_a_file_at_the_root_is_flat(tmp_path):
+    root = tmp_path / 'src'
+    root.mkdir()
+    a = root / 'u.f'
+    a.write_text('')
+    assert assign_dirs([a], [root]) == {a.resolve(): ''}
+    # final_dirs names it after the root itself, which is what a state key
+    # and the cpp_candidates layout use.
+    assert final_dirs([a], [root]) == {a: 'src'}
+
+
+def test_two_same_named_files_keep_their_own_directories(tmp_path):
+    """Two sources, one basename — the case the flat rule lost outright."""
+    root = tmp_path / 'corpus'
+    for sub in ('TESTING/LIN', 'TESTING/EIG'):
+        (root / sub).mkdir(parents=True)
+        (root / sub / 'chkxer.f').write_text('')
+    lin = root / 'TESTING' / 'LIN' / 'chkxer.f'
+    eig = root / 'TESTING' / 'EIG' / 'chkxer.f'
+
+    dirs = assign_dirs([lin, eig], [root])
+    assert dirs[lin.resolve()] == 'TESTING/LIN'
+    assert dirs[eig.resolve()] == 'TESTING/EIG'
+    assert stem_key(lin, dirs) != stem_key(eig, dirs)
+
+
+def test_the_longest_matching_root_owns_the_file(tmp_path):
+    """A generated mirror lives in a second tree; its own root must win.
+
+    LAPACK converts both the corpus and a build tree that holds a generated
+    `_64` mirror of every source.  Rooting a mirror at the corpus would strip
+    the directories the build that reads it actually has.
+    """
+    corpus = tmp_path / 'benchmarks' / 'lapack'
+    build = tmp_path / 'build_lapack'
+    (corpus / 'TESTING' / 'LIN').mkdir(parents=True)
+    (build / 'TESTING' / 'LIN' / 'xlintstds_64_sources').mkdir(parents=True)
+    src = corpus / 'TESTING' / 'LIN' / 'chkxer.f'
+    twin = build / 'TESTING' / 'LIN' / 'xlintstds_64_sources' / 'chkxer_64.f'
+    for p in (src, twin):
+        p.write_text('')
+
+    dirs = assign_dirs([src, twin], [build, corpus])
+    assert dirs[src.resolve()] == 'TESTING/LIN'
+    assert dirs[twin.resolve()] == 'TESTING/LIN/xlintstds_64_sources'
+
+
+def test_a_source_under_no_root_keeps_its_parent_name(tmp_path):
+    """Nothing says where its tree begins, so the old answer is the only one."""
+    outside = tmp_path / 'elsewhere' / 'deep' / 'x.f'
+    outside.parent.mkdir(parents=True)
+    outside.write_text('')
+    root = tmp_path / 'src'
+    root.mkdir()
+    assert assign_dirs([outside], [root]) == {outside.resolve(): 'deep'}
+
+
+# ── where the roots come from: cc is a front-end, and only that ───────────
+
+def test_roots_come_from_the_compile_database(tmp_path):
+    """The database names BOTH trees: the build one and the corpus one.
+
+    Nothing is declared.  The build tree is the entries' ``directory``; the
+    corpus tree is the common prefix of the entries outside it.  A corpus
+    root read off the database cannot drift from the build that produced it,
+    which is the whole reason the database is the authority.
+
+    The corpus here spans more than one directory below its root, which is
+    what lets the common prefix be found at all and is the shape every real
+    corpus has (LAPACK's files sit in seven directories under its root,
+    MYSTRAN's in 35, NASTRAN-95's in three).  See
+    ``test_a_single_directory_corpus_cannot_be_rooted`` for what a corpus
+    that does not span one directory costs.
+    """
+    corpus = tmp_path / 'corpus'
+    build = tmp_path / 'build'
+    for d in (corpus / 'TESTING' / 'LIN', corpus / 'SRC',
+              build / 'TESTING' / 'LIN' / 'g_64_sources'):
+        d.mkdir(parents=True)
+    src = corpus / 'TESTING' / 'LIN' / 'chkxer.f'
+    lib = corpus / 'SRC' / 'saxpy.f'
+    twin = build / 'TESTING' / 'LIN' / 'g_64_sources' / 'chkxer_64.f'
+    for p in (src, lib, twin):
+        p.write_text('')
+    cc = tmp_path / 'compile_commands.json'
+    cc.write_text(json.dumps([
+        {'directory': str(build), 'file': str(src), 'command': 'gfortran -c'},
+        {'directory': str(build), 'file': str(lib), 'command': 'gfortran -c'},
+        {'directory': str(build), 'file': str(twin), 'command': 'gfortran -c'},
+    ]))
+
+    # Both roots, from the database alone.
+    assert roots_from_compile_commands(cc) == [build, corpus]
+    # ...and no declaration participates: a config that adds one gets the
+    # same two answers, because cc short-circuits the fallback.
+    assert roots_from_config({'compile_commands': str(cc)}) == [build, corpus]
+    assert roots_from_config({'compile_commands': str(cc),
+                              'source_dirs': [str(corpus / 'TESTING')]}) \
+        == [build, corpus]
+
+    # The point of having both: each file keeps its path below ITS OWN root,
+    # so the corpus file and its generated mirror land in different trees'
+    # directories instead of colliding.
+    dirs = final_dirs([src, lib, twin], roots_from_compile_commands(cc))
+    assert dirs[src] == 'TESTING/LIN'
+    assert dirs[lib] == 'SRC'
+    assert dirs[twin] == 'TESTING/LIN/g_64_sources'
+
+
+def test_a_single_directory_corpus_cannot_be_rooted(tmp_path):
+    """A documented limit of reading the corpus root off the database.
+
+    The root is the common prefix of the corpus entries' directories, so a
+    corpus whose files all sit in ONE directory answers with that directory:
+    the file itself cannot say how far above it the tree begins.  Every
+    corpus that needs a layout rule spans more than one directory (that is
+    why it needs one), so this is recorded rather than worked around — an
+    invented root would be a guess, and a guess is what the database is here
+    to replace.
+    """
+    corpus = tmp_path / 'corpus'
+    build = tmp_path / 'build'
+    (corpus / 'src').mkdir(parents=True)
+    build.mkdir()
+    one = corpus / 'src' / 'only.f'
+    one.write_text('')
+    cc = tmp_path / 'compile_commands.json'
+    cc.write_text(json.dumps([
+        {'directory': str(build), 'file': str(one), 'command': 'gfortran -c'},
+    ]))
+    # The deepest directory that certainly contains it — not an invention.
+    assert roots_from_compile_commands(cc) == [build, corpus / 'src']
+
+
+def test_a_corpus_without_a_database_falls_back_to_its_source_dirs(tmp_path):
+    """No cc and no declared root: the common parent of ``source_dirs``."""
+    root = tmp_path / 'Source'
+    for sub in ('mis', 'mds'):
+        (root / sub).mkdir(parents=True)
+    cfg = {'source_dirs': [str(root / 'mis'), str(root / 'mds')]}
+    assert roots_from_config(cfg) == [root]
+
+
+def test_no_config_means_no_declared_roots(tmp_path):
+    assert roots_from_config(None) is None
+
+
+# ── the contract, against the real corpora ───────────────────────────────
+
+def _cfg(name: str) -> dict | None:
+    p = REPO / name
+    if not p.exists():
+        return None
+    cfg = json.loads(p.read_text())
+    cfg['source_dirs'] = [
+        str(REPO / d) if not Path(d).is_absolute() else d
+        for d in cfg.get('source_dirs', [])]
+    if cfg.get('compile_commands'):
+        cfg['compile_commands'] = str(REPO / cfg['compile_commands'])
+    return cfg
+
+
+def _scan(cfg: dict) -> list[Path]:
+    import convert_project
+    return sorted(set(convert_project.scan_sources_for_config(cfg)))
+
+
+def _keys(cfg: dict) -> set[str]:
+    srcs = _scan(cfg)
+    dirs = final_dirs(srcs, roots_from_config(cfg))
+    return {stem_key(s, dirs) for s in srcs}
+
+
+@pytest.mark.skipif(not (REPO / 'build_lapack' / 'compile_commands.json').exists(),
+                    reason='LAPACK build tree not present')
+def test_every_lapack_key_resolves_to_a_real_file():
+    """The regression: 3444 of 6794 keys named files that did not exist.
+
+    A key that resolves nowhere is a file the builder cannot place — the
+    overlay ended up holding neither the source nor its conversion, and the
+    link failed on a symbol nothing defined.
+    """
+    cfg = _cfg('f2c_lapack.json')
+    assert cfg is not None
+    roots = roots_from_config(cfg)
+    missing = [k for k in _keys(cfg)
+               if not any(os.path.isfile(os.path.join(r, k)) for r in roots)]
+    assert missing == [], f'{len(missing)} keys resolve nowhere, e.g. {missing[:5]}'
+
+
+@pytest.mark.skipif(not (REPO / 'build_lapack' / 'compile_commands.json').exists(),
+                    reason='LAPACK build tree not present')
+def test_lapack_scans_every_participating_file():
+    """The member set is the database's, not a hand-written directory list."""
+    cfg = _cfg('f2c_lapack.json')
+    assert cfg is not None
+    from src.compile_commands import parse_compile_commands
+    in_db = {c.file for c in parse_compile_commands(Path(cfg['compile_commands']))}
+    assert set(_scan(cfg)) == in_db
+
+
+@pytest.mark.skipif(not (REPO / 'f2c_nastran95.json').exists(),
+                    reason='NASTRAN-95 corpus not present')
+def test_a_single_level_corpus_is_untouched():
+    """NASTRAN-95's dirs are one component, so the new rule is the old one."""
+    cfg = _cfg('f2c_nastran95.json')
+    assert cfg is not None
+    srcs = _scan(cfg)
+    old = {f"{s.parent.name}/{s.name}" for s in srcs}
+    assert _keys(cfg) == old
+
+
+@pytest.mark.skipif(not (REPO / 'f2c_mystran.json').exists(),
+                    reason='MYSTRAN corpus not present')
+def test_mystran_keys_are_root_relative_not_last_component():
+    """MYSTRAN nests (Source/EMG/EMG1); the old rule dropped ``EMG``.
+
+    Its keys were wrong-but-self-consistent (no two of its 1964 sources
+    share a basename, so nothing collided and the build looked in the same
+    wrong place the pipeline wrote), which is why it went unnoticed.
+    """
+    cfg = _cfg('f2c_mystran.json')
+    assert cfg is not None
+    srcs = _scan(cfg)
+    keys = _keys(cfg)
+    assert any(k.startswith('EMG/EMG1/') for k in keys), \
+        'the nested component is missing — the rule fell back to the last one'
+    # Everything still has a key: the change renames, it does not drop.
+    assert len(keys) == len(srcs)
+
+
+# ── the decoupling contract: the config dies at the front end ─────────────
+
+def test_nothing_downstream_parses_the_config_or_the_database():
+    """Past the front end, code reads the PLAN — never the raw config.
+
+    The failure this prevents is silent and remote: a consumer that rebuilds
+    the file list or the layout from the raw config can disagree with the
+    front end about it, and the disagreement shows up as a file placed where
+    nobody looks.  The whole point of resolving once is that there is one
+    answer.
+
+    So: only the two front-end entry points may parse a compile database,
+    scan a source tree, or build the source→dir map.  A new caller anywhere
+    else fails here rather than in a build log months later.
+    """
+    import re
+    from pathlib import Path as _P
+
+    FRONT_END = {
+        # resolves the plan (the only place a config becomes data)
+        _P('src/build_plan.py'),
+        # the layout rule itself
+        _P('src/output_layout.py'),
+        # the database parser
+        _P('src/compile_commands.py'),
+        # the CLI's own argument handling (--compile-commands with no paths)
+        _P('src/pipeline.py'),
+        # the standalone driver's loader
+        _P('.github/skills/convert/scripts/convert_project.py'),
+    }
+    # Names that re-derive what the front end already resolved.  Matched as
+    # a bare substring, not with \b: the offending call is as likely to be
+    # ``scan_sources_for_config(...)`` as ``scan_sources(...)``, and a word
+    # boundary after ``scan_sources`` does not exist there (``_`` is a word
+    # character), so a \b-anchored pattern misses the very call this guards.
+    FORBIDDEN = ('parse_compile_commands', 'scan_sources', 'build_stem_map')
+
+    offenders = []
+    for base in ('src', 'scripts_v2'):
+        for path in sorted((REPO / base).rglob('*.py')):
+            rel = path.relative_to(REPO)
+            if rel in FRONT_END or 'test' in path.name:
+                continue
+            text = path.read_text()
+            for name in FORBIDDEN:
+                if re.search(rf'{name}[A-Za-z_]*\s*\(', text):
+                    offenders.append(f'{rel}: calls {name}...()')
+    assert not offenders, (
+        'the config/database must be resolved once, at the front end; these '
+        'call sites re-derive it downstream:\n  ' + '\n  '.join(offenders))

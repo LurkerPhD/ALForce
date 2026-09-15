@@ -98,17 +98,25 @@ class ModuleDependencies:
         return layer_of, groups
 
 
-def _source_to_stem_key(source_path: str, all_sources, stem_to_subdir) -> str | None:
+def _source_to_stem_key(source_path: str, all_sources, stem_to_subdir,
+                        roots_hint=None) -> str | None:
     """Map parse.json's source path to the f2c_state stem key."""
     norm_source = os.path.normpath(source_path)
     for src in all_sources:
         if os.path.normpath(str(src)) == norm_source:
-            return f"{stem_to_subdir[src.stem]}/{src.name}"
+            return f"{stem_to_subdir[src]}/{src.name}"
 
     # Fallback for source paths that were not in the current scan snapshot:
-    # the state key is always immediate-parent/basename.
+    # the key is the file's path below the root that contains it, which for a
+    # one-component layout is the immediate parent — the same answer as
+    # before, and the right one for a nested tree.
     try:
         p = Path(source_path)
+        roots = [Path(r) for r in (roots_hint or [])]
+        for r in sorted(roots, key=lambda x: -len(x.parts)):
+            if p.parent == r or r in p.parents:
+                rel = p.parent.relative_to(r).as_posix()
+                return f"{rel}/{p.name}" if rel not in ('', '.') else p.name
         return f"{p.parent.name}/{p.name}"
     except (OSError, ValueError):
         return None
@@ -244,6 +252,7 @@ def build_index(
     stem_status: dict[str, str],
     all_sources,
     stem_to_subdir: dict[str, str],
+    tree_roots=None,
 ) -> ModuleDependencies:
     """Build a dependency index from the pipeline parse output."""
     empty = ModuleDependencies(order=list(stem_status.keys()))
@@ -262,7 +271,8 @@ def build_index(
         source_path = file_info.get("source_path", "")
         if not source_path:
             continue
-        key = _source_to_stem_key(source_path, all_sources, stem_to_subdir)
+        key = _source_to_stem_key(source_path, all_sources, stem_to_subdir,
+                                  tree_roots)
         if key is None or key not in stem_status:
             continue
 

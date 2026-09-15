@@ -27,16 +27,29 @@ _RE_FUNC_TYPED = re.compile(
     r'(?:\s*\*?\s*\d+)?\s+\w+\s*function\s+(\w+)\s*\(', re.I | re.M)
 
 
-def _rel_output_path(source_path: str) -> str:
-    """Compute relative output path preserving /source/ subdirectory structure.
-    
-    Matches output filename convention: mis/alg.f → mis/alg.
+def _rel_output_path(source_path: str,
+                     tree_roots: list[str] | None = None) -> str:
+    """The output-relative path of *source_path*, without its extension.
+
+    Uses the one layout rule (see src.output_layout): the file's path below
+    the root of its own tree, so ``Source/mis/alg.f`` → ``mis/alg``.
+
+    This used to split the path on the literal ``/source/`` component, which
+    is one corpus's directory name rather than a rule: a tree that does not
+    happen to contain a component spelled exactly ``source`` (case-sensitive)
+    fell through to the bare basename, and a two-level tree lost its first
+    component.  The roots are supplied by the caller when it has them; with
+    none, the file's own parent is the "root", which is the flat case.
     """
-    normalized = source_path.replace(os.sep, '/')
-    if '/source/' in normalized:
-        rel = normalized.split('/source/', 1)[1]
-        return os.path.splitext(rel)[0]
-    return os.path.splitext(os.path.basename(source_path))[0]
+    from pathlib import Path
+    from src.output_layout import assign_dirs
+
+    src = Path(source_path)
+    if not str(source_path).strip():
+        return ''
+    d = assign_dirs([src], tree_roots or None).get(src.resolve(), '')
+    base = os.path.splitext(src.name)[0]
+    return f"{d}/{base}" if d else base
 
 
 def _fallback_header(filename: str, func_names: list,

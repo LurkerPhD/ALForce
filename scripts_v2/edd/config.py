@@ -86,7 +86,12 @@ def load_config(config_path: Path) -> dict:
     cfg.setdefault('fc', 'gfortran')
     cfg.setdefault('pipeline_args', [])
     cfg.setdefault('module_dirs', [])
-    return cfg
+    # The front end resolves the corpus ONCE, here.  Everything downstream —
+    # the state keys, the dependency index, the emitter's placement — reads
+    # the plan this adds, so nothing after this point parses the config JSON
+    # or the compile database again.
+    from src.build_plan import resolve as resolve_plan
+    return resolve_plan(cfg)
 
 
 

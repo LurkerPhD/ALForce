@@ -36,7 +36,14 @@ def _ctx(tmp_path, monkeypatch):
         cpp_candidates = tmp_path / 'cpp_candidates'
         build_curr = tmp_path / 'curr'
         args = Args()
-        cfg = {'source_dirs': [tmp_path]}
+        # A resolved plan, as the front end produces (src.build_plan): the
+        # downstream reads the plan and never the raw config, so a fixture
+        # that hands over only 'source_dirs' is not a config any code past
+        # the front end accepts.  This one describes a corpus with no
+        # sources, which is what these tests exercise.
+        cfg = {'source_dirs': [tmp_path], 'sources': [],
+               'source_to_dir': {}, 'tree_roots': [tmp_path],
+               'file_flags': {}}
         stem_status = {}
         fflags = []
         cxxflags = []
@@ -45,10 +52,8 @@ def _ctx(tmp_path, monkeypatch):
             return {s for s, v in self.stem_status.items()
                     if v in ('PASS', 'WIP')}
 
-    import types
-    fake_cp = types.SimpleNamespace(scan_sources=lambda *a: [],
-                                    build_stem_map=lambda *a: {})
-    monkeypatch.setattr(edd_mods, 'convert_project', fake_cp)
+    # No scan stub: scanning is the front end's job, and the fixture's cfg
+    # carries the plan it produced (see src.build_plan).
     cpp = tmp_path / 'cpp_candidates'
     cpp.mkdir(exist_ok=True)
     (cpp / 'placeholder.cpp').write_text('int x;')

@@ -32,7 +32,13 @@ def _ctx(tmp_path, monkeypatch, states=None, bfs=False,
         target_dir = tmp_path
         state_path = tmp_path / 'f2c_state.json'
         args = Args()
-        cfg = {'source_dirs': [tmp_path]}
+        # A resolved plan, as the front end produces (src.build_plan): the
+        # downstream reads the plan and never the raw config, so a fixture
+        # that hands over only 'source_dirs' is not a config any code past
+        # the front end accepts.  Tests that need sources assign them here.
+        cfg = {'source_dirs': [tmp_path], 'sources': [],
+               'source_to_dir': {}, 'tree_roots': [tmp_path],
+               'file_flags': {}}
         stem_status = {}
         cpp_candidates = tmp_path / 'cpp_candidates'
         fflags = []
@@ -42,12 +48,8 @@ def _ctx(tmp_path, monkeypatch, states=None, bfs=False,
             return {s for s, v in self.stem_status.items()
                     if v in ('PASS', 'WIP')}
 
-    import types
-    fake_cp = types.SimpleNamespace(scan_sources=lambda *a: [],
-                                    build_stem_map=lambda *a: {})
-    # edd_mods binds convert_project at import time, so patch the module
-    # attribute itself (a sys.modules entry would be ignored).
-    monkeypatch.setattr(edd_mods, 'convert_project', fake_cp)
+    # No scan stub: the scan is the front end's job now, and the fixture's
+    # cfg carries the resolved plan it produced.
     # A present candidates dir with output makes the prepare-time ensure a
     # no-op, keeping the target-filter tests focused on state filtering.
     cpp = tmp_path / 'cpp_candidates'
@@ -303,12 +305,6 @@ def test_prepare_records_line_counts_and_orders_layer(tmp_path, monkeypatch):
             'updated': 'x'}))
 
     monkeypatch.setattr(edd_mods.f2c_mod, 'run', fake_f2c_run)
-    fake_cp = types.SimpleNamespace(
-        scan_sources=lambda cfg: [consumer_a, consumer_c, producer_b],
-        build_stem_map=lambda sources, dirs: {'a': 'consumer',
-                                              'c': 'consumer',
-                                              'b': 'producer'})
-    monkeypatch.setattr(edd_mods, 'convert_project', fake_cp)
 
     class Args:
         all_cpp = True
@@ -319,7 +315,13 @@ def test_prepare_records_line_counts_and_orders_layer(tmp_path, monkeypatch):
         state_path = tmp_path / 'f2c_state.json'
         cpp_candidates = tmp_path / 'cpp_candidates'
         args = Args()
-        cfg = {'source_dirs': [tmp_path]}
+        # A resolved plan, as the front end produces (src.build_plan): the
+        # downstream reads the plan and never the raw config, so a fixture
+        # that hands over only 'source_dirs' is not a config any code past
+        # the front end accepts.  Tests that need sources assign them here.
+        cfg = {'source_dirs': [tmp_path], 'sources': [],
+               'source_to_dir': {}, 'tree_roots': [tmp_path],
+               'file_flags': {}}
         stem_status = {}
         fflags = []
         cxxflags = []
@@ -328,6 +330,11 @@ def test_prepare_records_line_counts_and_orders_layer(tmp_path, monkeypatch):
             return set()
 
     ctx = Ctx()
+    # The three sources this test counts arrive the way they do in a real
+    # run: in the plan the front end resolved, not by a re-scan here.
+    ctx.cfg['sources'] = [consumer_a, consumer_c, producer_b]
+    ctx.cfg['source_to_dir'] = {consumer_a: 'consumer', consumer_c: 'consumer',
+                                producer_b: 'producer'}
     assert bm.bisect_prepare(ctx) == NEXT
     assert ctx.stem_line_counts == {'consumer/a.f': 300,
                                     'consumer/c.f': 5,
@@ -517,3 +524,75 @@ def test_fresh_start_purges_previous_checkpoint_files(tmp_path, monkeypatch):
     assert bm.bisect_prepare(ctx) == NEXT
     assert not (tmp_path / bm.CKPT_NAME).exists(), \
         "fresh start should purge bisect_ckpt.json"
+
+
+# ── retiring a bad apple must not touch its namesakes ────────────────────
+
+def _retire_ctx(tmp_path):
+    """A ctx good enough for _fallback_to_fortran (it only needs paths)."""
+    class Ctx:
+        cpp_candidates = tmp_path / 'cpp_candidates'
+        build_curr = tmp_path / 'build_curr'
+    return Ctx()
+
+
+def test_retiring_a_bad_apple_leaves_same_named_files_alone(tmp_path):
+    """A bare-stem rglob deleted every namesake, not just the retired stem.
+
+    LAPACK has 18 ``chkxer_64`` (one per ``x*_64_sources`` group) and two
+    ``chkxer``.  Retiring one destroyed all of them; their own targets then
+    had no artifact and the link failed on ``undefined reference to
+    `chkxer_64_'`` — an error naming no file, which the bisect could only
+    read as a global build failure.
+    """
+    ctx = _retire_ctx(tmp_path)
+    for group in ('xlintstds', 'xlintstc', 'xeigtstz'):
+        d = ctx.cpp_candidates / 'TESTING/LIN' / f'{group}_64_sources'
+        d.mkdir(parents=True)
+        (d / 'chkxer_64.cpp').write_text('')
+        (d / 'chkxer_64.h').write_text('')
+    victim = 'TESTING/LIN/xlintstds_64_sources/chkxer_64.f'
+
+    bm._fallback_to_fortran(ctx, victim)
+
+    assert not (ctx.cpp_candidates / 'TESTING/LIN/xlintstds_64_sources'
+                / 'chkxer_64.cpp').exists(), 'the retired stem kept its .cpp'
+    for group in ('xlintstc', 'xeigtstz'):
+        namesake = (ctx.cpp_candidates / 'TESTING/LIN'
+                    / f'{group}_64_sources' / 'chkxer_64.cpp')
+        assert namesake.exists(), f'retiring one stem also retired {group}'
+
+
+def test_retiring_a_corpus_stem_keeps_its_mirror(tmp_path):
+    """The corpus file and its generated twin are different stems."""
+    ctx = _retire_ctx(tmp_path)
+    corpus = ctx.cpp_candidates / 'TESTING/LIN'
+    corpus.mkdir(parents=True)
+    (corpus / 'chkxer.cpp').write_text('')
+    eig = ctx.cpp_candidates / 'TESTING/EIG'
+    eig.mkdir(parents=True)
+    (eig / 'chkxer.cpp').write_text('')
+
+    bm._fallback_to_fortran(ctx, 'TESTING/LIN/chkxer.f')
+
+    assert not (corpus / 'chkxer.cpp').exists()
+    assert (eig / 'chkxer.cpp').exists(), 'the namesake in another dir went too'
+
+
+def test_retiring_also_clears_the_matching_object(tmp_path):
+    """The stale .cpp.o would otherwise be reused by the next build."""
+    ctx = _retire_ctx(tmp_path)
+    src = ctx.cpp_candidates / 'TESTING/LIN'
+    src.mkdir(parents=True)
+    (src / 'chkxer.cpp').write_text('')
+    obj_dir = ctx.build_curr / '_build' / 'TESTING/LIN/CMakeFiles/x.dir'
+    obj_dir.mkdir(parents=True)
+    (obj_dir / 'chkxer.cpp.o').write_text('')
+    other = ctx.build_curr / '_build' / 'TESTING/EIG/CMakeFiles/y.dir'
+    other.mkdir(parents=True)
+    (other / 'chkxer.cpp.o').write_text('')
+
+    bm._fallback_to_fortran(ctx, 'TESTING/LIN/chkxer.f')
+
+    assert not (obj_dir / 'chkxer.cpp.o').exists()
+    assert (other / 'chkxer.cpp.o').exists(), "another dir's object was removed"

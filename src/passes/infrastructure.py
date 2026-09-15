@@ -447,6 +447,24 @@ class PassPipeline:
     # Set this to the number of Phase 1 passes (currently 8) to enable.
     purge_ast_after_n_passes: int = 0  # 0 = disabled
 
+    # ── Pass timing ──
+    # Per-pass wall time, collected only when asked for.  Default off so a
+    # normal run pays nothing (two clock reads per pass) and prints nothing.
+    # Set by ``--time-passes``, or by ``F2C_TIME_PASSES=1`` so a caller that
+    # cannot pass an argument (the e2e/edd path builds its own pipeline)
+    # still gets the measurement.
+    #
+    # Why it exists: the LAPACK corpus (2339 files) spends minutes in
+    # ``transpile`` with NO output at all — the step writes its files only at
+    # the end — so "which pass is the time going to" was unanswerable, and a
+    # parallelisation plan for the step had no profile to target.  Measured
+    # on the format matrix's own conversion, the whole pipeline is one
+    # sequential walk over a SHARED PassContext, which is also why the step
+    # cannot be parallelised per file the way step3_parse is.
+    time_passes: bool = False
+    # (name, seconds, n_units) per executed pass, in run order.
+    _pass_times: list = field(default_factory=list, repr=False)
+
     # ── Internal tracking ──
     _completed: set = field(default_factory=set, repr=False)
     _produced: set = field(default_factory=set, repr=False)  # ctx fields produced so far
@@ -495,7 +513,19 @@ class PassPipeline:
                 return PassResult.failure(dc, partial_output=data)
             if self.debug:
                 self._dump_debug_snapshot(p.name, i, ctx, data, self.dump_ir)
+            if self.time_passes:
+                import sys
+                import time
+                # Announce BEFORE running: a pass that takes minutes (LAPACK's
+                # whole-corpus run) otherwise gives no sign of where it is.
+                print(f"  [pass] {p.name} ...", file=sys.stderr, flush=True)
+                t0 = time.perf_counter()
             result = p.run(ctx, data)
+            if self.time_passes:
+                dt = time.perf_counter() - t0
+                self._pass_times.append((p.name, dt))
+                print(f"  [pass] {p.name} {dt:.2f}s", file=sys.stderr,
+                      flush=True)
             if result.diagnostics is not None:
                 _absorb(agg_dc, result.diagnostics)
             if not result.ok and fail_fast:
@@ -508,7 +538,29 @@ class PassPipeline:
                 break
             if self.bisect_limit is not None and ran >= self.bisect_limit:
                 break
+        if self.time_passes:
+            self._report_pass_times()
         return PassResult.success(data, diagnostics=agg_dc)
+
+    def _report_pass_times(self) -> None:
+        """Print the per-pass breakdown, slowest first.
+
+        The tail is what a reader wants: one pass usually dominates, and
+        knowing which is the difference between optimising it and
+        parallelising the step (which the shared PassContext forbids).
+        """
+        import sys
+        total = sum(dt for _n, dt in self._pass_times)
+        # Percentages against a zero total would divide by zero on an empty
+        # pass list; the guard is on the total, not on len(), so a list of
+        # very fast passes still reports honest sub-millisecond numbers.
+        denom = total if total > 0 else 1.0
+        print(f"\n  [pass-times] {len(self._pass_times)} passes, "
+              f"{total * 1000:.1f} ms total", file=sys.stderr)
+        for name, dt in sorted(self._pass_times, key=lambda t: -t[1])[:12]:
+            print(f"      {dt * 1000:9.2f} ms  {100 * dt / denom:5.1f}%  {name}",
+                  file=sys.stderr)
+        sys.stderr.flush()
 
     def _dependency_gate(self, p: Pass) -> bool:
         """Gate a pass on its ``requires``; True when the pass may run.

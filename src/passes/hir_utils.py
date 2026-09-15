@@ -265,99 +265,68 @@ def _record_call_name(node: Any, result: Set[str], include_names: Optional[Set[s
             result.add(node.name.lower())
 
 
-def collect_func_calls(node: Any, result: Set[str],
-                       include_names: Optional[Set[str]] = None,
-                       call_stmt_result: Optional[Set[str]] = None,
-                       gs: Optional[ScopedSymbolTable] = None) -> None:
-    """Recursively collect HirFunctionCall/HirCall names from a HIR tree.
+def _collect_func_calls_walk(node: Any, result: Set[str],
+                             include_names: Optional[Set[str]],
+                             call_stmt_result: Optional[Set[str]],
+                             gs: Optional[ScopedSymbolTable]) -> None:
+    """Collect HirFunctionCall/HirCall names from one HIR tree.
 
-    Traverses assignment targets/values, IF/DO children, I/O lists, and
-    generic body/target/value/args attributes.  ``include_names`` are kept
-    even when they shadow intrinsics (EXTERNAL); ``call_stmt_result``
-    collects CALL targets without intrinsic filtering.  *gs* (optional) is
-    passed through to ``_record_call_name`` for array-vs-call disambiguation.
+    ``include_names`` are kept even when they shadow intrinsics (EXTERNAL);
+    ``call_stmt_result`` collects CALL targets without intrinsic filtering.
+    *gs* (optional) is passed to ``_record_call_name`` for array-vs-call
+    disambiguation.
+
+    Every node is visited EXACTLY ONCE.  The previous version descended into
+    each sub-block TWICE -- once through an explicit ``then_body`` /
+    ``else_body`` / ``cases`` loop and again through ``CONSTRUCT_BODY_ATTRS``,
+    which lists those very attributes -- so the visit count grew as roughly
+    4**depth: measured on synthetic nesting, a 5-statement chain at depth 5
+    recorded 5802 calls.  LAPACK's deeply nested kernels turned that into
+    187s of a 462s conversion for a function whose whole output is a set of
+    call names.  The rule is now: bodies through the shared authority ONCE,
+    expressions through ``hir_expr_positions`` ONCE, and nothing hand-written
+    that either of those already covers.
     """
-    from src.hir.nodes import HirAssignment, HirIf, HirDoLoop, HirIoStmt
     _record_call_name(node, result, include_names, call_stmt_result, gs)
-    if isinstance(node, HirAssignment):
-        collect_func_calls(node.target, result, include_names, call_stmt_result, gs)
-        collect_func_calls(node.value, result, include_names, call_stmt_result, gs)
-    if isinstance(node, HirIf):
-        collect_func_calls(node.condition, result, include_names, call_stmt_result, gs)
-        for s in node.then_body:
-            collect_func_calls(s, result, include_names, call_stmt_result, gs)
-        for eb in node.else_if_blocks:
-            collect_func_calls(eb, result, include_names, call_stmt_result, gs)
-        for s in node.else_body:
-            collect_func_calls(s, result, include_names, call_stmt_result, gs)
-    if isinstance(node, HirElseIf):
-        # ELSE IF branch: same traversal as HirIf (condition + body)
-        collect_func_calls(node.condition, result, include_names, call_stmt_result, gs)
-        for s in node.body:
-            collect_func_calls(s, result, include_names, call_stmt_result, gs)
-    if isinstance(node, HirDoLoop):
-        collect_func_calls(node.start, result, include_names, call_stmt_result, gs)
-        collect_func_calls(node.end, result, include_names, call_stmt_result, gs)
-        # A DO WHILE's condition is an ordinary expression position and can
-        # hold a call (``DO WHILE (f(i) < n)``); omitting it dropped the
-        # call's fallback forward declaration (round-20 audit, group C).
-        collect_func_calls(node.while_condition, result, include_names,
-                           call_stmt_result, gs)
-        for s in node.body:
-            collect_func_calls(s, result, include_names, call_stmt_result, gs)
-    if isinstance(node, HirSelectCase):
-        # The selector expression AND every CASE branch body.  The selector is
-        # the case the audit reproduced: a call there produced no extern
-        # declaration and the generated .cpp did not compile.  ``HirCase`` has
-        # no ``body`` handling of its own beyond the generic ``hasattr`` walk
-        # below, so it is traversed explicitly here to keep selector handling
-        # and branch handling together.
-        collect_func_calls(node.expression, result, include_names,
-                           call_stmt_result, gs)
-        for _case in getattr(node, 'cases', []) or []:
-            collect_func_calls(_case, result, include_names, call_stmt_result, gs)
-        for s in getattr(node, 'default_body', []) or []:
-            collect_func_calls(s, result, include_names, call_stmt_result, gs)
-    if isinstance(node, HirIoStmt):
-        for item in getattr(node, 'io_list', []):
-            collect_func_calls(item, result, include_names, call_stmt_result, gs)
-    # Nested bodies through the shared authority.  This used to be a bare
-    # ``hasattr(node, 'body')`` plus an explicit HirSelectCase case — which
-    # covered IF/DO bodies and CASE branches but NOT ``HirWhere.elsewhere``,
-    # so a call in an ELSEWHERE branch produced no fallback forward
-    # declaration at all and the generated .cpp did not compile
-    # (round-21 audit, H-2 — the third walker with this gap).
+
+    # -- Nested statement bodies, through the shared authority --
+    # CONSTRUCT_BODY_ATTRS is the authority for "which attributes hold a
+    # nested body" and already lists body/then_body/else_body/
+    # else_if_blocks/cases/default_body/elsewhere, so no construct needs a
+    # body loop of its own.
     for _ba in CONSTRUCT_BODY_ATTRS:
         _block = getattr(node, _ba, None)
         if isinstance(_block, list):
             for s in _block:
-                collect_func_calls(s, result, include_names,
-                                   call_stmt_result, gs)
-    if hasattr(node, 'target'):
-        collect_func_calls(node.target, result, include_names, call_stmt_result, gs)
-    if hasattr(node, 'value'):
-        collect_func_calls(node.value, result, include_names, call_stmt_result, gs)
-    if hasattr(node, 'args'):
-        for a in node.args:
-            collect_func_calls(a.expr if hasattr(a, 'expr') else a,
-                               result, include_names, call_stmt_result, gs)
-    # Expression children (HirBinaryOp.left/right, HirUnaryOp.operand,
-    # subscripts, substring bounds, member target, implied-DO) — a call
-    # nested inside an expression (e.g. `Y = 2.0D0*F('S')`) is a real call
-    # target: the fallback fwd decl must be emitted for it (same root cause
-    # as call_abi_classifier._classify_stmt / max_call_arg_counts (src/hir/call_counts)
-    # expression recursion — an incomplete HIR expression walk silently
-    # drops calls, leaving the generated header without the declaration the
-    # call site needs).
-    # Expression children, through the class-keyed authority.  Rounds 20-23
-    # kept completing this copy of a FLAT, name-keyed tuple; round 24 showed
-    # why that never converged — a name in the tuple means "some node has this
-    # field", so a wrapper field (``HirAllocation.shape``,
-    # ``HirCaseSelector.low``) is on the list yet unreachable from the
-    # statement that owns the wrapper, and a range subscript
-    # (``a(i:j)`` -> ``indices=[[lo, hi]]``) is a bare python list the
-    # item loop handed straight back to a walker that cannot read it.
-    for _child in hir_expr_positions(node):
-        collect_func_calls(_child, result, include_names,
-                           call_stmt_result, gs)
+                _collect_func_calls_walk(s, result, include_names,
+                                         call_stmt_result, gs)
 
+    # -- CALL argument expressions --
+    # Not an expression position: a call's arguments are HirCallArg wrappers
+    # the shared table does not model, and an argument that is itself a call
+    # (``CALL A(F(X))``) is a real target.
+    if isinstance(node, HirCall):
+        for a in getattr(node, 'args', []) or []:
+            _collect_func_calls_walk(a.expr if hasattr(a, 'expr') else a,
+                                     result, include_names, call_stmt_result, gs)
+
+    # -- Expression children, through the class-keyed authority --
+    # Covers condition/start/end/step/while_condition/expression/io_list and
+    # binary/unary operands, subscripts, substring bounds, member targets.  A
+    # call nested in an expression (``Y = 2.0D0*F('S')``) is a real call
+    # target: without it the generated header lacks the declaration the call
+    # site needs.  (Rounds 20-24 kept completing a FLAT, name-keyed tuple
+    # here and never converged: a name in that tuple means "some node has
+    # this field", so wrapper fields and bare range-pair lists were
+    # unreachable.  The class-keyed table is the authority now.)
+    for _child in hir_expr_positions(node):
+        _collect_func_calls_walk(_child, result, include_names,
+                                 call_stmt_result, gs)
+
+
+def collect_func_calls(node: Any, result: Set[str],
+                       include_names: Optional[Set[str]] = None,
+                       call_stmt_result: Optional[Set[str]] = None,
+                       gs: Optional[ScopedSymbolTable] = None) -> None:
+    """Collect call names from *node*'s tree (see the walker for details)."""
+    _collect_func_calls_walk(node, result, include_names, call_stmt_result, gs)

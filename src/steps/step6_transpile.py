@@ -190,6 +190,11 @@ def _run_pipeline_and_report(work_dir: str, output_dir: str, parse_result: dict,
     pipeline.stop_after = stop_after
     pipeline.pass_filter = pass_filter
     pipeline.bisect_limit = bisect_limit
+    # Pass-level timing, off unless asked for.  Read from the environment
+    # rather than threaded through the CLI: the callers that need it most
+    # (the e2e and edd paths) build this pipeline deep inside their own
+    # machinery and have no argument to pass.  ``F2C_TIME_PASSES=1``.
+    pipeline.time_passes = os.environ.get('F2C_TIME_PASSES', '') not in ('', '0')
     if debug_pipeline:
         pipeline.debug = True
         pipeline.debug_dir = os.path.join(output_dir, "pass_dumps")

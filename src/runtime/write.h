@@ -1109,6 +1109,12 @@ inline std::string fortran_format_to_printf(const char* fmt) {
     // "always +" form needs state: SS (default) is printf's normal
     // behaviour, and S restores that default.
     bool sign_plus = false;
+    // DC/DP decimal-point mode for the rest of the format.  Sticky per
+    // statement like sign_plus.  DP (the default) writes a period; DC writes
+    // a COMMA, which is the only thing that distinguishes them -- the parser
+    // consumed both as "a modifier, no output" and dropped the difference, so
+    // '(DC,F8.3)' on 12.3456 gave "12.346" where gfortran gives "12,346".
+    bool decimal_comma = false;
 
     // Fortran ignores blank characters inside a format specification
     // (e.g. "E1 2. 4" is the same as "E12.4").  Blank-embedded numeric
@@ -1314,7 +1320,11 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         p = skip_blanks(p);
                         if (*p == '.') { p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                         if (w == 0) w = 12; if (d == 0) d = 6;
-                        for (int r = 0; r < repeat; r++) result += "%" + std::string(sign_plus ? "+" : "") + std::to_string(w) + "." + std::to_string(d) + "f";
+                        // DC turns this into the comma-separated form: the
+                        // 'c' conversion is _fmt_numeric_field's marker for
+                        // "build it with '.' and swap the separator"
+                        // (printf has no locale-free comma spelling).
+                        for (int r = 0; r < repeat; r++) result += "%" + std::string(sign_plus ? "+" : "") + std::to_string(w) + "." + std::to_string(d) + (decimal_comma ? "c" : "f");
                         break;
                     }
                     case 'E': case 'e': {
@@ -1345,6 +1355,17 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         // instead of an F one (round-26 audit, R26-8).
                         if ((p[1] == 'C' || p[1] == 'c' || p[1] == 'P' || p[1] == 'p')
                                 && !(p[2] >= '0' && p[2] <= '9') && p[2] != '.' && p[2] != ' ') {
+                            // DC and DP differ in exactly one thing, and it is
+                            // the whole point of the pair: DC selects a comma
+                            // as the decimal separator, DP (the default) a
+                            // period.  Consuming both and dropping the
+                            // difference left '(DC,F8.3)' printing "12.346"
+                            // against gfortran's "12,346" (found when the
+                            // R26-8 modifier test was turned into an e2e file
+                            // that pins DC -- its docstring claimed DC was
+                            // "covered separately below" and no such test
+                            // existed).
+                            decimal_comma = (p[1] == 'C' || p[1] == 'c');
                             p += 2;   // modifier consumed; no output, no data item
                             break;
                         }
@@ -4500,8 +4521,15 @@ inline std::string _fmt_numeric_field(const char* spec, bool is_int,
     int d = -1;
     if (*q == '.') { q++; d = 0; while (*q >= '0' && *q <= '9') { d = d * 10 + (*q - '0'); q++; } }
     const char conv = *q;
+    // A trailing 'c' marks the DC decimal-comma mode (see
+    // fortran_format_to_printf): the field is built with the usual '.' and
+    // the separator is swapped at the end, so the width arithmetic and the
+    // overflow rule see the same character count either way (',' and '.' are
+    // both one byte).
+    bool comma = (conv == 'c');
     if (w <= 0) return std::string();          // no field: nothing to overflow
-    if (is_int ? (conv != 'd' && conv != 'i') : (conv != 'f'))
+    if (is_int ? (conv != 'd' && conv != 'i')
+               : (conv != 'f' && conv != 'c'))
         return std::string();
 
     char buf[256];
@@ -4512,9 +4540,21 @@ inline std::string _fmt_numeric_field(const char* spec, bool is_int,
                       d < 0 ? 6 : d, target_zero_sign(dval));
     }
     std::string s(buf);
+    // DC: swap the separator on the finished digits.  Done here, on the
+    // assembled field, rather than by teaching printf a ',': the width
+    // arithmetic and the overflow rule below must measure the same string
+    // the record will hold, and ',' and '.' are both one byte, so the swap
+    // can happen at either end — this keeps it in one place.
+    auto sep = [comma](std::string t) {
+        if (comma) {
+            size_t p = t.find('.');
+            if (p != std::string::npos) t[p] = ',';
+        }
+        return t;
+    };
     if ((int)s.size() <= w) {
         // Fits: right-justify.  The caller appends the field verbatim.
-        return std::string(w - s.size(), ' ') + s;
+        return std::string(w - s.size(), ' ') + sep(s);
     }
     // Overflow.  The compact form drops the '0' immediately before the
     // decimal point — only for the "0.xxx"/"-0.xxx" shapes, where that zero
@@ -4522,7 +4562,7 @@ inline std::string _fmt_numeric_field(const char* spec, bool is_int,
     const size_t dot = s.find('.');
     if (dot != std::string::npos && _leading_zero_droppable(s, dot)) {
         std::string c = s.substr(0, dot - 1) + s.substr(dot);
-        if ((int)c.size() <= w) return std::string(w - c.size(), ' ') + c;
+        if ((int)c.size() <= w) return std::string(w - c.size(), ' ') + sep(c);
     }
     return std::string(w, '*');
 }

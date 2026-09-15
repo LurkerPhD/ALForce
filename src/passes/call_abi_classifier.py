@@ -22,11 +22,11 @@ from src.hir.entries import entry_names_of
 from src.hir.nodes import (
     HirUnit, HirCall, HirCallArg,
     HirFunctionCall, HirExpr, HirVariable, HirLiteral,
-    HirArrayRef,
-    # The shared authority for "which attributes hold a sub-expression" —
-    # re-exported by hir_utils; defined beside the dataclasses in the HIR
-    # layer, which is where the node shape is owned.
-    HIR_EXPR_CHILD_ATTRS, HIR_EXPR_ITEM_ATTRS, CONSTRUCT_BODY_ATTRS,
+    HirArrayRef, HirStmt, hir_expr_positions,
+    # The shared authority for "which attributes hold a statement body" —
+    # the expression side now goes through ``hir_expr_positions`` instead of
+    # a flat attribute tuple (see ``_classify_stmt``).
+    CONSTRUCT_BODY_ATTRS,
 )
 
 
@@ -155,53 +155,44 @@ class CallABIClassifierPass(Pass):
         # was left unclassified — no hidden length slot — while the count
         # side (call_counts) had the same gap, so the two agreed on a WRONG
         # convention rather than failing to build (round-21 audit, H-2).
-        for attr in CONSTRUCT_BODY_ATTRS:
-            for s in getattr(node, attr, []) or []:
-                self._classify_stmt(s, gs, unit_names,
-                                    current_params, current_name, all_params,
-                                    ac_index, char_index, entry_names,
-                                    local_var_refs)
-        # Recurse into expression children — a HirFunctionCall nested inside
-        # a HirBinaryOp / HirUnaryOp / subscript / substring / member access
-        # (e.g. `Y = 2.0D0*F('S')`) must be classified too: its CHARACTER
-        # literal actual carries a hidden length slot that the fallback
-        # declaration reserves (max_call_arg_counts), so the
-        # call site and the declaration must agree.  Enumerate the HIR
-        # expression child attributes explicitly — a blanket hasattr walk
-        # would recurse into non-expression scalar fields.  Statement-level
-        # expression fields are part of the same enumeration: a call in an
-        # IF condition / SELECT CASE expression / DO WHILE condition /
-        # computed GOTO / WHERE mask is a call in expression context just
-        # like a binary-op operand, and its CHARACTER actuals need the same
-        # hidden-length classification.
-        # The attribute list is the shared authority (src/hir/nodes.py) — see
-        # the note there.  It used to be spelled out here and omitted the I/O
-        # attributes, so ``PRINT *, FF(C)`` classified no CHARACTER actual
-        # while ``X = FF(C)`` did: the I/O-statement call emitted one ABI slot
-        # against a two-slot declaration (round-20 audit, group C finding 2).
-        for attr in HIR_EXPR_CHILD_ATTRS + HIR_EXPR_ITEM_ATTRS:
-            child = getattr(node, attr, None)
-            if isinstance(child, list):
-                for _el in child:
-                    _ea = _el.expr if isinstance(_el, HirCallArg) else _el
-                    if isinstance(_ea, HirExpr):
-                        self._classify_stmt(_ea, gs, unit_names,
-                                            current_params, current_name, all_params,
-                                            ac_index, char_index, entry_names,
-                                            local_var_refs)
-            elif isinstance(child, HirExpr):
-                self._classify_stmt(child, gs, unit_names,
-                                    current_params, current_name, all_params,
-                                    ac_index, char_index, entry_names,
-                                    local_var_refs)
-        for attr in ('args', 'body'):
-            for child in getattr(node, attr, []) or []:
-                ea = child.expr if isinstance(child, HirCallArg) else child
-                if isinstance(ea, HirExpr):
-                    self._classify_stmt(ea, gs, unit_names,
+        # Bodies: only a STATEMENT owns a statement body.  ``HirImpliedDo``
+        # also carries a ``body``, but it holds EXPRESSIONS and is reached
+        # through the expression authority below — descending it here as well
+        # walked every implied-DO body twice, compounding with nesting depth
+        # (2^depth).  That is the same defect class as a53fd4cf: an explicit
+        # body loop plus a shared attribute list that already names the
+        # attribute.
+        if isinstance(node, HirStmt):
+            for attr in CONSTRUCT_BODY_ATTRS:
+                for s in getattr(node, attr, []) or []:
+                    self._classify_stmt(s, gs, unit_names,
                                         current_params, current_name, all_params,
                                         ac_index, char_index, entry_names,
                                         local_var_refs)
+        # Expressions: through the class-keyed authority, which asks about
+        # THIS node's class instead of probing every name in a flat 44-entry
+        # tuple on every node.  The flat sweep cost ~101 builtin calls per
+        # node visit (44 getattr + their isinstance) whatever the node's
+        # class, and it reached a CALL's arguments twice — once there and
+        # once in the ('args','body') loop that used to follow, which
+        # ``hir_expr_positions`` already covers (it lists ``args`` for the
+        # call classes and ``body`` for HirImpliedDo).
+        #
+        # Equivalent, not merely faster: the flat tuple's every name is
+        # covered by some class's entry (verified against the dataclass
+        # fields — the six attributes a class owns but its entry omits —
+        # HirCallArg.char_len, HirDataPair.target, HirLiteral.value,
+        # HirEquivMember.indices, HirStructureMember.char_len,
+        # HirCrayPointerStmt.pairs — all hold int/str/list values, never a
+        # HirExpr, so the ``isinstance(ea, HirExpr)`` filter below skipped
+        # them before and still does).
+        for child in hir_expr_positions(node):
+            ea = child.expr if isinstance(child, HirCallArg) else child
+            if isinstance(ea, HirExpr):
+                self._classify_stmt(ea, gs, unit_names,
+                                    current_params, current_name, all_params,
+                                    ac_index, char_index, entry_names,
+                                    local_var_refs)
 
         # (`HirAssignment.value` used to be visited by a trailing block here;
         # it is in the shared attribute authority now, and a second visit

@@ -51,6 +51,17 @@ from src.pipeline_utils import is_fortran_file, is_free_format
 MAX_NATIVE_INDEX_DEPTH = 8
 MAX_NATIVE_INDEX_FILES = 20000
 
+# The textual gate ``_index_native_sources`` applies before it lexes a
+# candidate file: a file that defines no MODULE contributes nothing to the
+# index, and asking the raw text is ~100x cheaper than lexing+parsing it to
+# find that out.  Deliberately over-broad — MODULE PROCEDURE, END MODULE and
+# SUBMODULE headers also match — so the gate can only cost an extra parse,
+# never hide a module definition.  MULTILINE is required: it anchors at the
+# start of every line, not just the file.  Leading whitespace is allowed
+# because fixed-form statements begin after the label columns.
+_MODULE_HEADER_RE = re.compile(r'^[ \t]*(?:SUB)?MODULE\b',
+                               re.IGNORECASE | re.MULTILINE)
+
 
 class ModuleUsePass(Pass):
     """Analyze module-level variables and USE statement imports."""
@@ -1249,6 +1260,22 @@ class ModuleUsePass(Pass):
                         continue
                     try:
                         text = open(path, 'r', errors='replace').read()
+                        # A cheap textual gate before the lexer.  This walk
+                        # exists to find files that DEFINE a module, and a
+                        # file can only do that if it contains a MODULE
+                        # header.  Lexing and parsing every candidate to
+                        # discover that is ~100x the cost of asking the text:
+                        # on LAPACK, 3599 files are walked and exactly ONE
+                        # defines a MODULE, so the index spent ~42 s
+                        # lex+parsing 3598 files whose answer was "no".  The
+                        # gate is conservative (it also matches MODULE
+                        # PROCEDURE / END MODULE / SUBMODULE), so it can only
+                        # cause EXTRA parses, never a missed module
+                        # definition — the first-wins walk order below is
+                        # unchanged because a skipped file contributes no
+                        # MODULE unit anyway.
+                        if not _MODULE_HEADER_RE.search(text):
+                            continue
                         lexer = FortranLexer(text, path,
                                              free_format=is_free_format(path))
                         units = FortranParser(lexer.tokenize(), path).parse()

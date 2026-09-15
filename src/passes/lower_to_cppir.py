@@ -587,6 +587,20 @@ class LowerToCppIRPass(Pass):
         self._temp_do_trip_counter: int = 0
         self._temp_char_ret_counter: int = 0
 
+        # ── Per-run PARAMETER index (see _params_by_file / _all_param_values_cached) ──
+        # Every consumer below filters ``ctx.param_globals`` by the declaring
+        # file, and each one re-derived ``os.path.normpath`` for every entry on
+        # every file/unit.  That is O(files x params) — measured 61.8 s of a
+        # 103.6 s ``lower-to-cppir`` on LAPACK (23.5 + 21.3 + 17.1), for an
+        # index that cannot change during lowering.  Keyed by the identity of
+        # the list it was built from, so a second run of the pipeline (unit
+        # tests reuse the pass instance) rebuilds rather than serving stale
+        # data from a previous context.
+        self._param_index: Dict[str, list] = {}
+        self._param_index_key: object = None
+        self._pv_all: Dict[str, str] = {}
+        self._pv_all_key: object = None
+
     def _harvest_lctx_counters(self) -> None:
         """Copy the cached ctx's temp counters back to the pass authority.
 
@@ -1298,6 +1312,52 @@ class LowerToCppIRPass(Pass):
                 forward_decls.append(decl)
                 seen_fwd.add(decl)
 
+    def _params_by_file(self, ctx: PassContext) -> Dict[str, list]:
+        """``normpath(declaring file)`` → that file's PARAMETER entries.
+
+        Built once per run.  ``ctx.param_globals`` is project-wide while every
+        consumer below wants one file's slice, so each used to walk the whole
+        list and call ``os.path.normpath`` on every entry — for every file and
+        every unit.  The entries are stored as-is (the consumers apply their
+        own ``is_module`` / declaring-unit filters, including the
+        ``len(_entry) > 6`` default those filters depend on), so this only
+        moves the normpath out of the loop; it cannot change which entries a
+        consumer sees.
+
+        Entries without an initializer are dropped: a PARAMETER with no init
+        value is never emitted by either consumer, and dropping it here is the
+        same test they each applied first.
+        """
+        entries = getattr(ctx, 'param_globals', None) or []
+        key = id(entries)
+        if self._param_index_key == key:
+            return self._param_index
+        index: Dict[str, list] = {}
+        for _e in entries:
+            if len(_e) < 5 or not _e[2]:
+                continue
+            index.setdefault(os.path.normpath(_e[3] or ""), []).append(_e)
+        self._param_index = index
+        self._param_index_key = key
+        return index
+
+    def _all_param_values_cached(self, ctx: PassContext) -> Dict[str, str]:
+        """``_all_param_values(ctx)``, computed once per run.
+
+        The result depends only on ``ctx.param_values_by_unit`` and
+        ``ctx.param_globals`` — not on the file being lowered — so the
+        per-file call site was rebuilding an identical project-wide dict
+        6794 times (17.1 s on LAPACK).
+        """
+        sources = (getattr(ctx, 'param_values_by_unit', None),
+                   getattr(ctx, 'param_globals', None))
+        key = (id(sources[0]), id(sources[1]))
+        if self._pv_all_key == key:
+            return self._pv_all
+        self._pv_all = _all_param_values(ctx)
+        self._pv_all_key = key
+        return self._pv_all
+
     def _build_param_globals(self, ctx: PassContext,
                              source_path: str) -> List[CppGlobalVar]:
         """Build THIS file's own file-scope PARAMETER constant definitions.
@@ -1320,17 +1380,11 @@ class LowerToCppIRPass(Pass):
         # Must come BEFORE SAVE statics that reference PARAMETER names
         # to avoid static initialization order fiasco.
         global_vars = []
-        param_globals = ctx.param_globals or []
         src_norm = os.path.normpath(source_path)
-        for _entry in param_globals:
-            pname, ptype, pinit, psrc, pcpp_name = _entry[:5]
-            unit_low, is_module = (_entry[5], _entry[6]) if len(_entry) > 6 \
-                else ("", True)
-            # Skip parameters with no init value
-            if not pinit:
-                continue
-            if os.path.normpath(psrc or "") != src_norm:
-                continue  # declared in a different file — independent entity
+        for _entry in self._params_by_file(ctx).get(src_norm, ()):
+            pname, ptype, pinit, _psrc, pcpp_name = _entry[:5]
+            _unit_low, is_module = (_entry[5], _entry[6]) \
+                if len(_entry) > 6 else ("", True)
             # A program-unit PARAMETER is scoped to that unit (F2018 19.3.1)
             # and is emitted INSIDE its body by ``_build_unit_param_decls`` —
             # only a MODULE constant belongs at file scope, where the module's
@@ -1414,14 +1468,14 @@ class LowerToCppIRPass(Pass):
         src_norm = os.path.normpath(getattr(hu, 'source_file', '') or "")
         unit_low = (hu.name or "").lower()
         decls: List[CppVarDecl] = []
-        for _entry in (ctx.param_globals or []):
+        for _entry in self._params_by_file(ctx).get(src_norm, ()):
             pname, ptype, pinit, psrc, pcpp_name = _entry[:5]
             _unit, _is_module = (_entry[5], _entry[6]) if len(_entry) > 6 \
                 else ("", True)
-            if not pinit or _is_module:
+            if _is_module:
                 continue
-            if os.path.normpath(psrc or "") != src_norm or _unit != unit_low:
-                continue  # another file's, or another unit's, constant
+            if _unit != unit_low:
+                continue  # another unit's constant
             emit_type = ptype
             if isinstance(ptype, CppArrayType) and ptype.extents:
                 # Same raw-C-array form a file-scope PARAMETER array uses, so
@@ -1601,7 +1655,7 @@ class LowerToCppIRPass(Pass):
         # here, so folding at this single point covers init, array extents and
         # COMMON member shapes alike — rather than one hand-placed fold per
         # producer, where the next producer added is the next leak.
-        _pv_all = _all_param_values(ctx)
+        _pv_all = self._all_param_values_cached(ctx)
         if _pv_all:
             for _gv in global_vars:
                 _gv.type = _fold_param_type_extents(_gv.type, _pv_all)
@@ -1746,12 +1800,11 @@ class LowerToCppIRPass(Pass):
         # lesson as param_global_is_bare_array / gap_param_global_name_shadow).
         param_global_names = {
             (_e[4] if _e[4] else _e[0]).lower()
-            for _e in (ctx.param_globals or [])
+            for _e in self._params_by_file(ctx).get(
+                os.path.normpath(hu.source_file or ""), ())
             # Only a MODULE constant is emitted at file scope, so only those
             # can shadow a same-named module variable.
-            if _e[2] and (len(_e) < 7 or _e[6])
-            and os.path.normpath(_e[3] or "")
-            == os.path.normpath(hu.source_file or "")
+            if (len(_e) < 7 or _e[6])
         }
         # Per-name PRIVATE/PUBLIC visibility — the single semantic authority
         # (ModuleUsePass) also used to filter USE imports.  A PRIVATE module

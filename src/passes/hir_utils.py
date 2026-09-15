@@ -15,15 +15,13 @@ from src.hir.nodes import (HirDataStmt, HirVariable, HirArrayRef,
                             HirDoLoop, HirIf, HirElseIf, HirArithmeticIf,
                             HirGoto, HirSelectCase, HirWhere, HirElsewhere,
                             HirForall, HirPointerAssignment, HirAllocate,
-                            HIR_IO_CHAR_EXPR_ATTRS, HIR_EXPR_CHILD_ATTRS,
-                            HIR_EXPR_ITEM_ATTRS, CONSTRUCT_BODY_ATTRS,
+                            HIR_IO_CHAR_EXPR_ATTRS, CONSTRUCT_BODY_ATTRS,
                             hir_expr_positions)
 
 # Statement attributes that hold nested construct bodies (IF/ELSEIF/ELSE
 # chains, DO/WHERE/FORALL bodies, SELECT CASE cases + default block,
 # ELSEWHERE branches).  DEFINED in src/hir/nodes.py beside the dataclasses it
-# describes and re-exported here (imported above), exactly like
-# HIR_EXPR_CHILD_ATTRS / HIR_EXPR_ITEM_ATTRS: the HIR layer owns the node
+# describes and re-exported here (imported above): the HIR layer owns the node
 # shape, so a walker in src/passes must not be where "which fields are
 # bodies" is decided.
 #
@@ -32,23 +30,14 @@ from src.hir.nodes import (HirDataStmt, HirVariable, HirArrayRef,
 # read it while eight others hand-wrote their own four-name version.  See
 # the note at the definition in src/hir/nodes.py for what that cost.
 
-# HIR statement/expression attributes that hold a SUB-EXPRESSION (as opposed
-# to a body), and their list-valued counterparts.  Both are DEFINED in
-# src/hir/nodes.py, beside the dataclasses whose shape they describe, and
-# re-exported here (imported above) because this module is where the HIR
-# walkers that share them live: call scanning here, plus the rewriting
-# walkers in generic_interface_resolve / operator_overload_resolve and the
-# ABI classifier / call counter.
-#
-# The tuples used to be defined here, and each walker kept its own copy.
-# Copies drifted: a fix completed the list here and left the siblings behind
-# (round-20 audit, group C finding 6), and ``io_list``/``fmt_expr``/
-# ``file_expr`` were missing from two of them outright (finding 2 — measured:
-# ``PRINT *, FF(C)`` emitted one ABI slot where ``X = FF(C)`` emitted two,
-# so the generated file did not compile against its own header).  Moving the
-# definition into the layer that owns the node shape, plus the reflection
-# test tests/unit/test_hir_child_attr_completeness.py, is what stops the next
-# field from being added in one place only.
+# The flat HIR_EXPR_CHILD_ATTRS / HIR_EXPR_ITEM_ATTRS tuples still live in
+# src/hir/nodes.py, but nothing in src/passes reads them any more: the
+# walkers here and the ABI classifier now descend through
+# ``hir_expr_positions``, the CLASS-keyed authority that asks about a node's
+# own class instead of probing every name in the flat tuple (and that reaches
+# the wrapper positions the flat list drops).  tests/unit/
+# test_hir_child_attr_completeness.py still holds the tuples to the dataclass
+# fields, so they stay correct for any consumer that returns.
 #
 # Callers must guard on the value's type rather than assume an attribute name
 # implies a node — an I/O list item may be a plain string and ``rec`` is

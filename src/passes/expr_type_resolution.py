@@ -27,6 +27,7 @@ the pre-lowering gate's H008 check is the enforcement point.
 """
 
 from __future__ import annotations
+import dataclasses
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
@@ -54,6 +55,26 @@ def _is_numeric_literal(name: str) -> bool:
     import re as _re
     return bool(_re.match(r'^[+-]?(\d+(\.\d*)?|\.\d+)([eEdD][+-]?\d+)?$',
                           name))
+
+
+# Field names per class, for the ``_walk`` descent.  ``dataclasses.fields``
+# allocates a fresh tuple of ``Field`` objects on every call and ``_walk``
+# asked it once per VISITED OBJECT — ~2.8M times on the LAPACK corpus, for an
+# answer that is fixed per class.  Caching it restores a per-class cost to a
+# per-class computation, with no change to WHICH objects are descended: the
+# cache is keyed on the exact type, and a non-dataclass caches the empty tuple
+# that ``is_dataclass(v)`` would have answered False for.
+_FIELDS_BY_TYPE: Dict[type, tuple] = {}
+
+
+def _cached_fields(t: type) -> tuple:
+    """Field names of *t*, or ``()`` when *t* is not a dataclass."""
+    names = _FIELDS_BY_TYPE.get(t)
+    if names is None:
+        names = _FIELDS_BY_TYPE[t] = (
+            tuple(f.name for f in dataclasses.fields(t))
+            if dataclasses.is_dataclass(t) else ())
+    return names
 
 
 def _promote(lt: Optional[CppType], rt: Optional[CppType]) -> Optional[CppType]:
@@ -167,23 +188,20 @@ class ExprTypeResolutionPass(Pass):
 
     def _walk(self, node: object) -> None:
         """Recursively resolve every HirExpr in a statement tree."""
-        from dataclasses import fields, is_dataclass
-
         if isinstance(node, HirExpr):
             if node.cpp_type is None:
                 node.cpp_type = self._resolve_expr(node)
                 if node.cpp_type is None:
                     self._unresolved += 1
             # Nested expression children are walked below regardless.
-        if is_dataclass(node):
-            for f in fields(node):
-                val = getattr(node, f.name)
-                if isinstance(val, list):
-                    for v in val:
-                        if is_dataclass(v):
-                            self._walk(v)
-                elif is_dataclass(val):
-                    self._walk(val)
+        for fname in _cached_fields(type(node)):
+            val = getattr(node, fname)
+            if isinstance(val, list):
+                for v in val:
+                    if _cached_fields(type(v)):
+                        self._walk(v)
+            elif _cached_fields(type(val)):
+                self._walk(val)
 
     # ── Per-kind semantic resolution ─────────────────────────────
 

@@ -535,7 +535,17 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
         // kP moves the decimal point on zero too: max(1, k) zeros before it
         // and d + 1 - max(1, k) after, with exponent +00 throughout (2PE12.4
         // on 0.0 is "00.000E+00", -1PE12.4 is "0.0000E+00").
-        int before = scale_factor > 1 ? scale_factor : 1;
+        //
+        // ifort ignores the scale factor for a zero (2PE8.2 on 0.0 is
+        // "0.00E+00" where gfortran gives "00.0E+00").  Measured across the
+        // whole kPE lattice on both compilers; the difference is only visible
+        // for k >= 2, because max(1, k) is 1 either way below that.
+        int before;
+#if defined(F2C_FC_GFORTRAN)
+        before = scale_factor > 1 ? scale_factor : 1;
+#else
+        before = 1;
+#endif
         int after = decimals + 1 - before;
         if (after < 0) after = 0;
         std::string s = std::string(neg_zero ? "-" : "")
@@ -557,7 +567,17 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
         // gfortran never produces (ES9.4 on 0.0 -> ".0000E+00" against
         // gfortran's "*********").  A leading zero exists only when the
         // significand is "0.ddd", i.e. k <= 0.
-        if (decimals > 0 && scale_factor <= 0) {
+        //
+        // ifort is the opposite: it drops the leading zero whenever that
+        // makes the field fit, whatever the scale factor.  Measured, zero in
+        // ES9.4 / 1PE9.4 / 2PE9.4: ifort prints the compact form where
+        // gfortran asterisk-fills.
+#if defined(F2C_FC_GFORTRAN)
+        const bool compact_ok = (scale_factor <= 0);
+#else
+        const bool compact_ok = true;
+#endif
+        if (decimals > 0 && compact_ok) {
             std::snprintf(buf, sizeof(buf), "%s.%0*d%c+00",
                           neg_zero ? "-" : "", decimals, 0, exp_char);
             std::string cs(buf);
@@ -786,6 +806,34 @@ inline std::string fortran_en_format(double val, int width, int decimals) {
     return std::string(width, '*');
 }
 
+// ── Zero sign, per target compiler ──────────────────────────────
+//
+// gfortran (-fsign-zero default) prints the sign bit of a negative zero;
+// ifort drops it.  Measured on the real compilers, ``-0.0`` in F8.2:
+//
+//     gfortran "   -0.00"        ifort "    0.00"
+//
+// libc's ``%.*f`` follows the gfortran convention, so every place that hands
+// a value straight to snprintf has to normalize the bit pattern for an ifort
+// build.  (``val == 0.0`` is true for -0.0 as well, so no signbit test is
+// needed — assigning 0.0 produces a positive zero.)
+//
+// The E/D/G-via-E and EN formatters decide the sign themselves and already
+// branch on F2C_FC_GFORTRAN; this is for the F-edited paths (the standalone
+// F descriptor and G's F branch), which are the ones that reach for libc.
+//
+// Found when the format matrix became a generated e2e and ran in the ifort
+// configuration for the first time: tests/unit drove g++ directly, with no
+// compiler macro defined, so only the gfortran behaviour had ever been
+// exercised.
+inline double target_zero_sign(double val) {
+#if defined(F2C_FC_GFORTRAN)
+    return val;
+#else
+    return (val == 0.0) ? 0.0 : val;
+#endif
+}
+
 // ── Fortran G format: Gw.d → F(w-4).(d-1) + 4 trailing spaces, or Ew.d ──
 inline std::string fortran_g_format(double val, int width, int decimals) {
     // F2018 13.10.5.  Write |val| rounded to d significant digits as
@@ -827,11 +875,11 @@ inline std::string fortran_g_format(double val, int width, int decimals) {
         char num[1024];
         if (fd == 0) {
             // Fortran F editing with d=0 still writes the decimal point.
-            snprintf(num, sizeof(num), "%.0f", val);
+            snprintf(num, sizeof(num), "%.0f", target_zero_sign(val));
             size_t n = strlen(num);
             if (n + 1 < sizeof(num)) { num[n] = '.'; num[n + 1] = '\0'; }
         } else {
-            snprintf(num, sizeof(num), "%.*f", fd, val);
+            snprintf(num, sizeof(num), "%.*f", fd, target_zero_sign(val));
         }
         std::string s(num);
         // F(w-4) is the field the digits must fit; the last 4 columns are
@@ -2517,6 +2565,9 @@ struct write_builder {
             fwrite(txt.data(), 1, txt.size(), fp);
             return;
         }
+        // Negative zero: the sign belongs to the target compiler, not to
+        // libc — see target_zero_sign.
+        val = target_zero_sign(val);
         // '+' widens the field by one digit for a positive value, so the
         // sign-aware field is w, not w+1 — %+*.*f does that itself.
         const char* _sign = plus ? "+" : "";
@@ -4444,7 +4495,7 @@ inline std::string _fmt_numeric_field(const char* spec, bool is_int,
         std::snprintf(buf, sizeof(buf), plus ? "%+lld" : "%lld", ival);
     } else {
         std::snprintf(buf, sizeof(buf), plus ? "%+.*f" : "%.*f",
-                      d < 0 ? 6 : d, dval);
+                      d < 0 ? 6 : d, target_zero_sign(dval));
     }
     std::string s(buf);
     if ((int)s.size() <= w) {

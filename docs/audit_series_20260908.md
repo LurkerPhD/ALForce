@@ -4571,3 +4571,336 @@ TEST 4 = 45.557 / 46.189(`all_pass` 取值) = **0.986 ≤ 1.0** ⇒ 按规则
 前移按规则执行(门禁不低于 all_pass ⇒ 前移),但**不要把 45.557 当作
 "性能变好了"引用**;要看性能须走 `docs/reference/mystran-perf-baseline.md`
 的多轮协议 + 交错 A/B。
+
+---
+
+## Round 32 —— EDD 通用化:语料注入,harness 不认识任何语料
+
+### 起因(用户)
+
+> 「lapack 是新的语料,跟门禁目前没关系。它 100% 后才加入门禁」
+> 「不能对语料项目有固定的要求。应该是语料的基础设施去注入信息,来接入 edd 流程。
+>   edd 流程不应该有任何的和具体语料项目设计相关的内容,它是个通用的」
+> 「改完之后今后再集成新的语料项目不应该有任何问题了,要考虑通用性」
+
+### 症状:LAPACK 的 origin 生成 100% 失败
+
+`find_bad_apples --all-cpp -c f2c_lapack.json` 卡在 cmake configure。实测两个
+**互相独立**的缺陷叠加:
+
+| 阶段 | 实测 | 根因 |
+|---|---|---|
+| 构建 | **675.0s**,`-j 1` | `bench.py` 读 `cfg['jobs'] or 1`;`f2c_lapack.json` 的 `jobs` 是 null |
+| benchmark | **0.022s** 后报错退出 | harness 硬编码 MYSTRAN 形状的 argv,LAPACK 的 CLI 不接受 |
+| origin | 空目录,0 个 `.out` ⇒ abort | 上一步没产出 |
+
+**缺陷 1**(已修 `4acef4f1`):入口已把 `--jobs` 解析到 `args`(CLI 默认全核,
+config 覆盖也 applied 到 args),而 origin 路径去读 `cfg['jobs']` —— 那是**同一个
+决定的第二份、会漂移的副本**。三个构建调用点里只有它错。
+
+**缺陷 2**:`run_benchmark_suite` 里
+```python
+cmd = [..., '-x', str(exe_path), '--timeout', '10']
+if origin_dir: cmd += ['--baseline', ...]
+if keep_going: cmd += ['-k']
+if 'nastran95' in str(bscript): cmd += ['--max-test-time','30','--retry','3']
+```
+**最后一行的 `if 'nastran95' in ...` 本身就是铁律 1 违规**(按标识符名文本前缀
+分支),而它正是"参数按语料写死"这个形状的症状。实测三个 benchmark 脚本:
+MYSTRAN/NASTRAN 接受这串参数,LAPACK 的 CLI 是 `-b/-j/--test/--json`,
+**一个都不接受**。
+
+**为什么 MYSTRAN/NASTRAN 一直没暴露**:`ensure_origin` 在
+`origin_ready()` 为真时提前 return。两者都早有 `origin_release`
+(nastran 09-11、mystran 09-13),门禁日志里 `origin missing` 出现 **0 次**;
+LAPACK 从没有过,是唯一的实例。`--fresh` 不暴露它,恰恰因为
+`shutil.rmtree(target_dir)` 之后 MYSTRAN 这条路是**通的**(它会重新生成成功)。
+
+### 处置:把语料知识从 harness 移到语料自己的 build 脚本
+
+新增 `scripts_v2/edd/bench_hooks.py`。harness 定义**默认的、约定形状**的
+benchmark 接口(不含任何语料身份);语料在**自己的 build 脚本**里定义同名函数
+即覆盖该槽位 —— 那个模块 harness 本来就会加载(取 `BINARY_NAME` 等)。
+解析结果(`bench_hooks.overridden`):
+
+| 语料 | 覆盖的槽位 |
+|---|---|
+| `f2c_mystran.json` | (无,全默认) |
+| `f2c_nastran95.json` | `argv` |
+| `f2c_lapack.json` | `argv`, `origin_ready`, `save_origin` |
+
+LAPACK 覆盖这三个是因为它**自校验**:driver 自己算残差自己判决,**没有 golden
+可存**,`--baseline` 无意义;运行目标是**构建树**不是单个可执行文件。
+它的 origin 语义是"参考构建跑绿了",且**只在跑绿时才记录** ——
+给失败的 run 返回计数会把一个会静默误判后续所有批次的 origin 交给循环。
+
+`benchmark_lapack.py` 现在接受 `-x` 作为那个共享运行目标(每个语料同一个 flag,
+各自解释自己的含义,harness 里没有特例)。
+
+### 通用性收口(顺带发现)
+
+`import_builder` 用 `mod.BINARY_NAME = 'nastran'` **兜底** —— 语料名写在通用
+loader 里。新语料忘声明就静默继承 NASTRAN 的名字,很久以后才以"文件不对"的
+形式炸开。改为**按名报错的契约检查**(`BUILDER_CONTRACT` 六项);NASTRAN 的
+build 脚本补上自己的 `BINARY_NAME`。
+
+### 验证
+
+```
+benchmark_lapack.py -x build_lapack/_origin_release_tmp --timeout 10
+  LAPACK checks: 5444421 run, 0 numerical error, 0 other error
+  BLAS   checks:  315872 run, 0 numerical error, 0 other error
+  ctest: 215 passed, 0 failed        PASS: 215, FAIL: 0, TOTAL: 215
+```
+= 参考构建的实测基线(与脚本 docstring 记载一致)。
+
+`find_bad_apples --all-cpp -c f2c_lapack.json` 端到端:
+
+| 阶段 | 修复前 | 修复后 |
+|---|---|---|
+| 并行度 | `-j 1` | **`-j 24`** |
+| 构建 | 675.0s | **51.3s**(13×) |
+| benchmark | 0.022s → 报错 | **16.674s**(绿) |
+| origin | 空目录 ⇒ abort | `self_verifying.origin` ⇒ 继续,进入全量转换 |
+
+(修复验证到 origin 生成即止;**6980 文件的全量转换未跑完**,交给用户决定何时跑。)
+
+### 守卫
+
+`scripts_v2/tests/test_config_bench.py` 新增 5 条,409 passed:
+
+1. **benchmark 契约的代码里不得出现语料名**(AST 取字符串常量,**排除
+   docstring** —— 注释里为解释历史缺陷而提到语料是文档,不是分派);
+2. 默认 hook 集合仍构成完整 argv;
+3. `import_builder` 拒绝残缺契约;
+4. 完整契约被接受;
+5. **遍历磁盘上所有 `f2c_*.json`** 逐个查契约 —— 新语料配置一加入即被覆盖。
+
+守卫**范围限定在 benchmark 契约**(`bench.py` + `bench_hooks.py`)。全 edd rglob
+会额外命中三处**同类但不同子系统**的既存债:`config.import_builder` 的
+BINARY_NAME 兜底(本轮已修)、`gitguard.CRITICAL_PATHS` 的
+`benchmarks/NASTRAN-95/` 硬编码、`error_to_test_mods` 的 NASTRAN 源码守卫。
+**记为待办,不在本轮 import**(它们不属于 benchmark 路径,且 gitguard 的
+语料路径本就是"哪些路径不许 agent 改"的配置,性质不同)。
+
+---
+
+## Round 33 —— LAPACK 驱动 EDD 的两个流程缺陷(监控者视角)
+
+### 起因(用户)
+
+> 「mystran/nastran95 作为语料库已经 100%,完成了使命,只剩门禁作用。现在新加入
+>  lapack 作为新语料,地位一样,所有流程、基础设施一视同仁。但
+>  `find_bad_apples.py --all-cpp --mode release -c f2c_lapack.json` 可能还有问题,
+>  这个问题可能是流程上的,不能通过 edd 自己解决。你是监控者,运行它,如果正确
+>  工作就不要干扰,如果出问题且不是 deepf2c 的问题而是流程 bug,从最高层修改。」
+> 「compile_commands.json 很重要,正好修复所有暴露的问题」
+
+R32 修完 origin 生成后,`find_bad_apples -c f2c_lapack.json` 仍有问题。本轮
+以"外部监控者"身份跑它,观察到两个**流程层**缺陷(非 deepf2c 转换器问题)。
+
+### 缺陷 A —— step1_discover 每个文件重解析整个 compile_commands.json
+
+**症状**:命令启动后,`find_bad_apples.py` 进程消失(子进程被 reparent 给
+systemd),只剩孤立的 `run_pipeline.py` + `step1_discover.py` 子进程,
+**一个 .cpp 都不产出**。子进程状态 `R`、**99.9% CPU 烧了 11 分钟**、
+`rchar=2,405,248,036`。
+
+**根因**(`src/steps/step1_discover.py:90`):
+
+```python
+for i, fpath in enumerate(files):           # 6980 个文件
+    if args.compile_commands:
+        flags = compile_command_map(Path(args.compile_commands)).get(...)
+```
+
+`compile_command_map` 每次调用都 `json.loads` 整个 2.9MB 数据库,并对其中
+**每一条**(6980 条)做 `Path.resolve()`。放在循环内 ⇒ O(files × db)。
+
+实测单次 `compile_command_map` = **0.651s**,× 6980 文件 = **4542s ≈ 76 分钟**。
+`rchar / 文件大小 = 2,405,248,036 / 2,934,766 = 819.6` ⇒ 恰好 819 次整数迭代,
+与"每文件重新读一遍"吻合。
+
+**为何 MYSTRAN/NASTRAN 从未暴露**:两者的 `f2c_*.json` 都**没有
+`compile_commands` 字段**,永不进入该分支。LAPACK 是第一个设了该字段的语料
+(ILP64 变体需要它),于是第一次走到这条路就撞上了。这是 R32 同一主题:
+**harness 对语料基础设施的不对称假设**。
+
+**修复**(`44928b8c`):把不变的解析提升到循环外。
+
+```python
+cc_map = (compile_command_map(Path(args.compile_commands))
+          if args.compile_commands else {})
+for i, fpath in enumerate(files):
+    flags = cc_map.get(os.path.abspath(fpath), {})
+```
+
+实测:200 文件样本 **128.7s → 0.65s(198×)**;全量 2310 文件 **1504s → 0.70s**。
+生成物**逐字节相同**(200 文件样本,覆盖库中有/无条目的两类)。
+
+**测试**(`tests/unit/test_step1_discover_compile_commands_hoist.py`):判据是
+**解析次数**(N 文件 → 1 次解析),不是墙钟(负载敏感会 flake);另用
+"只有某个文件携带的 flag"锁住逐文件查表,使"缓存一次解析但所有文件共用同一
+条结果"无法蒙混。
+
+### 缺陷 B —— 假绿守卫(bisect)硬编码 MYSTRAN 的构建树形状
+
+**症状**:`bisect_mods._batch_stems_verified` 是专门用来**阻止 false clean** 的
+守卫(batch 被判 clean 但其实从没编译成 C++)。它硬编码:
+
+```python
+overlay   = ctx.build_curr / 'src_overlay' / 'Source'
+build_out = ctx.build_curr / '_build'
+if not overlay.is_dir() or not build_out.is_dir():
+    return True          # ← "不适用" ⇒ 判为已验证
+```
+
+**三个语料实测**(构建树在磁盘上逐个确认):
+
+| 语料 | `src_overlay` | `Source/` | `_build` | 守卫 |
+|---|---|---|---|---|
+| MYSTRAN | ✅ | ✅ | ✅ | 有效 |
+| NASTRAN-95 | ❌(用 `mis/mds/bd`) | — | ✅ | **死**(返回 True) |
+| LAPACK | ✅ | ❌(用 `SRC/`,`BLAS/SRC/`) | ❌(树内 CMake/Ninja) | **死**(返回 True) |
+
+**三个语料里两个的守卫是死的。** 已实证:传一个**根本不存在的 stem**,
+守卫照样返回 `True`。
+
+同一守卫的对象检查 `rglob(f"{stem}.cpp.o")` 对 LAPACK 也是第二次死:LAPACK 的
+目标文件叫 `isamax.f.o`,从不叫 `<stem>.cpp.o`。
+
+`_fallback_to_fortran`(`bisect_mods.py:511`)有同样的两个字面量,因此对 LAPACK
+**无法清除**退役坏苹果的陈旧 C++ 目标文件 —— 下一个 batch 可能复用未经测试的
+产物,正是它上面"Freshness gate"注释描述的那类 false clean。
+
+**为何 R32 的守卫没抓到**:R32 的守卫测试
+(`test_config_bench.py:240`)只扫描**语料名**(AST 字符串常量),不扫**路径形状**。
+守卫与缺陷不同形 ⇒ 漏掉。这是既有教训
+「守卫必须与缺陷同形」的又一例。
+
+**修复方向**(待运行结束后落地):给 builder 契约加一个能力函数(如
+`_overlay_stem_verified(build_dir, stem)`),由**各语料自己**用已有的定位函数
+(`_find_cpp_destination` / `_find_source_path`)实现;harness 删除全部
+`src_overlay`/`Source`/`_build`/`.cpp.o` 字面量。契约加入
+`config.BUILDER_CONTRACT`,缺失即按名报错 —— 与 R32 的修法同构。
+
+### 旁证:同类的既存债(本轮未修,记待办)
+
+R32 的文档已记录 `gitguard.CRITICAL_PATHS` 的 `benchmarks/NASTRAN-95/` 硬编码
+与 `error_to_test_mods` 的 NASTRAN 源码守卫。本轮独立扫描又补出:
+
+- `bench.ensure_origin` 硬编码 `build_dir/'bin'/BINARY_NAME` 与
+  `build_dir/'benchmark_results'`(LAPACK 无该可执行文件,`BINARY_NAME='lapack'`
+  本身就在注释里承认"只是要个名字")。
+- `bench_hooks.corpus_module` 的 `except Exception: mod = None` —— 语料脚本
+  导入期任何异常会**一次性丢弃全部 4 个 hook** 并静默回退到默认约定,
+  失败被归因到语料产物而非导入错误。
+- `reconcile._reconcile_stale` 硬编码 `('mis','mds','bd')`:对 MYSTRAN/LAPACK
+  删 0 个对象却仍写 marker,使 runtime `.h` 改动永远不触发它该触发的重编。
+- `gitguard` / `error_to_test_mods`(R32 已记)。
+- `verify.py` 的 `gen/`、`f2c_<name>_<fc>`、`cmake_build.log` 是 tests/ 树约定。
+
+**共性**:全部是"harness 认识某个语料的内部形状",且多为**静默**
+(返回 True / 回退默认 / 删 0 个仍报成功)而非响亮失败。
+
+---
+
+## Round 33 续 —— LAPACK overlay 的 C++ 集成是三处叠加的坏设计
+
+### 症状:configure 对整个项目失败,探针必挂,bisect 误标无辜 stem
+
+`find_bad_apples --all-cpp -c f2c_lapack.json` 走到 `--all-cpp` 探针时:
+
+```
+[WARN] Full C++ has failures (0 diff, 0 crash, 0 timeout) — bisecting all 6556 stems
+```
+
+`diff/crash/timeout` 全 0 却"有 failure" —— 这个自相矛盾的读数就是线索:**benchmark 根本没跑**,
+build 在 CMake configure 阶段就失败了。探针日志(`bisect_logs/001_all_cpp.log`):
+
+```
+CMake Error at .../src_overlay/INSTALL/CMakeLists.txt:14 (add_executable):
+  Cannot find source file: second_INT_ETIME.f
+```
+
+随后 bisect 忠实地把 6556 切成 2185 → 729 → 243 → … → 单 stem,每个 batch(002.log、003.log…)
+**报同一个错误**,最后:
+
+```
+[PURGE] retired 2 artifacts for SRC/slabad.f (fallback to Fortran)
+[WARN] SRC/slabad.f not in fix target — fallback to Fortran (bad=45, suspect=6511)
+```
+
+**45 个无辜 stem 被标为坏苹果**(`SRC/slabad.f`、`SRC/ilaprec.f`、`lapack_64_sources/slabad_64.f` …),
+state 文件里 F2C_FAIL 从 28(真实转换失败)涨到 73。若带 `--fix`,每个无辜 stem 都会烧一整轮
+error-to-test/fix 流程。
+
+### 根因:overlay 用"删源 + glob 回对象库"冒充集成,三处都错
+
+**1. `f2c_generated` 无人链接。** overlay 把被替换的 `.f` 从 CMake 列表里删掉,再把生成的 `.cpp`
+`file(GLOB_RECURSE)` 进一个 `add_library(f2c_generated OBJECT ...)`。全仓库 grep:
+该 target 从未被任何 `target_link_libraries` 引用 —— 转换后的目标文件编译进一个孤儿库,
+永远到不了需要它们的 target。
+
+**2. 只处理 `SRC/`。** `INSTALL/CMakeLists.txt` 写死
+`add_executable(testversion ilaver.f LAPACK_version.f)`。`ilaver.f` 被替换后 CMake 在
+**configure 阶段**报 "Cannot find source file",这对**整个项目**是致命的,不是某一个 target。
+于是每一批 build 都以同样方式失败,与批次里是哪些 stem 无关。
+
+**3. 处理不了宏组装的源列表。** `TESTING/EIG/CMakeLists.txt` 的 348 个源经
+`add_eig_executable(...)`/`set(SEIGTST` 组装,文件名不在 `set(` 那一行上。
+逐行 token 过滤扫不到,于是数百个 "Cannot find source file" 同时出现。
+
+### 修复(`0a5e0c85`):就地重写 token
+
+不再删源、不再 glob,而是把 `foo.f` 直接改写成 `foo.cpp` —— **仅当 `.cpp` 就在命名它的那个
+CMake 文件旁边**(相对 token 如 `../INSTALL/x.f` 按该文件目录解析)。这样:
+
+- 每个列表/宏/target 保持 LAPACK 原样,转换后的源成为**本来就命名它的 target** 的源,
+  链接位置与 Fortran 源一致 —— 孤儿库问题消失;
+- 按**文件**扫描而非按目录枚举,`INSTALL`/`TESTING`/任何未预料到的目录都被覆盖;
+- 局部性让 `BLAS/SRC` 里的 `lsame.f` **不会**因为 `INSTALL/lsame` 转换了而被改。
+
+实测:**3318 处引用重写,configure rc=0**(此前是数百个 "Cannot find source file")。
+
+同批修掉的三个次生问题,都是同一类"位置/作用域"错误:
+
+- `enable_language(CXX)` 只能加在**自带 `project()`** 的文件里(子目录会继承;在
+  `project()` 之前裸调 `enable_language` 是错误)。
+- runtime include 路径与 `F2C_*` 定义必须插在 `project()` **之后、`add_subdirectory` 之前**:
+  `include_directories` 是**目录属性**,只对**之后**添加的子目录生效。原先追加到文件末尾,
+  位于 `add_subdirectory(BLAS)` 之下,于是 BLAS/SRC 编译时报
+  `fatal error: runtime/common.h: No such file or directory`。
+- 扩展 API 的 `_64` 生成器:`generate_suffixed_sources` 只接受 Fortran 扩展名的输入,
+  基源转成 `.cpp` 后它派不出 `_64`,target 的 `sources_64` 为空 →
+  `No SOURCES given to target: test_wq_zrwork_64`。改为**采用已转换的 `<name>_64.cpp` 孪生**
+  (位于 `cpp_candidates/<target>_64_sources/`,经 overlay 的 `cpp_candidates` 软链可达)。
+
+### 第四个缺陷(已确证,待修):构建生成的 `_64_sources` 镜像被当成语料
+
+`f2c_lapack.json` 的 `scan_sources_for_config` 优先用 `compile_commands.json`。该库有
+**6980 条**,其中 **3489 条指向构建时生成的镜像**
+(`build_lapack/SRC/lapack_64_sources/dgesvd_64.f` 等 34 个目录),它们在
+`build_lapack/`(构建产物)下,**不在** `source_dirs`(`benchmarks/lapack/…`)里。
+于是 **6556 个 stem 里 3277 个是派生镜像**,不是真语料;转成 `.cpp` 后 CMake 的
+`_64` 生成器再无法从 Fortran 派生它们。
+
+MYSTRAN/NASTRAN 从不暴露这一条:**两者的 config 都没有 `compile_commands` 字段**,
+`scan_sources_for_config` 直接走 `source_dirs`。这是 R32/R33 反复出现的同一主题 ——
+**harness 对语料基础设施的不对称假设,只有新语料才会撞上**。
+
+### 守卫
+
+`scripts_v2/tests/test_lapack_overlay_cmake_consistency.py`:判据是"**没有任何 CMake 文件
+命名它已经删掉的 Fortran 源**",遍历 toy 树(顶层/SRC/INSTALL/嵌套四种深度)**以及真实的
+`INSTALL/CMakeLists.txt`**。每个用例先断言**判据能看见缺陷**(否则后两步证明不了任何东西) ——
+避免"夹具与被测假设同形"的老问题。
+
+### 教训
+
+这个缺陷能潜伏,是因为**没有测试驱动过 builder 的 overlay 集成**:
+`scripts_v2/tests/` 下没有任何针对 `build_lapack.py` 的测试,而三处错误里有两处在
+**configure 阶段**就致命、却在 MYSTRAN/NASTRAN 上从不触发(它们的 overlay 由各自的
+builder 以不同方式实现)。新语料接入时,"能 configure + 能构建"必须成为**语料无关的
+接入验收项**,而不是留给 `find_bad_apples` 在第一轮 bisect 里用"误标 45 个无辜 stem"
+来发现。

@@ -95,20 +95,26 @@ endforeach()
 #  Generated e2e tests  (fixture generated from a Python authority)
 #
 #  Each test declares a generator and a checker; see
-#  deepf2c_add_generated_single for why these are not checked in.
+#  deepf2c_add_generated for why these are not checked in, and for why a
+#  generator may emit several programs judged as one test.
 # ═════════════════════════════════════════════════════════════════════════
 
 set(E2E_GEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/e2e_gen")
 
-# One entry per test:  NAME  GENERATOR  CHECKER  (whitespace-separated —
-# a semicolon here would be a CMake list separator and split the entry).
-foreach(_entry IN ITEMS
-        "fmtmatrix ${E2E_GEN_DIR}/gen_fmtmatrix.py ${E2E_GEN_DIR}/check_fmtmatrix.py")
-    separate_arguments(_parts UNIX_COMMAND "${_entry}")
-    list(GET _parts 0 _name)
-    list(GET _parts 1 _gen)
-    list(GET _parts 2 _chk)
-    deepf2c_add_generated_single(${_name} "${_gen}" "${_chk}")
+# One DIRECTORY per test, the directory name being the test name — the same
+# convention e2e_multi uses and the same one scripts_v2/edd/runner.py scans,
+# so neither side keeps a list that can drift from the other.  A directory
+# qualifies when it holds both halves of the pair.
+file(GLOB GEN_TEST_DIRS LIST_DIRECTORIES true "${E2E_GEN_DIR}/*")
+foreach(D ${GEN_TEST_DIRS})
+    if(NOT IS_DIRECTORY "${D}")
+        continue()
+    endif()
+    if(NOT EXISTS "${D}/gen.py" OR NOT EXISTS "${D}/check.py")
+        continue()
+    endif()
+    get_filename_component(_name "${D}" NAME)
+    deepf2c_add_generated(${_name} "${D}/gen.py" "${D}/check.py")
 endforeach()
 
 # ═════════════════════════════════════════════════════════════════════════

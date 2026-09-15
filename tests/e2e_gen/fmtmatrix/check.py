@@ -1,9 +1,16 @@
 """Score the format matrix: generated output must equal gfortran's, cell by cell.
 
 Run by ctest as this test's judgement.  The fixture and the case list both
-come from :mod:`tests.e2e_gen.gen_fmtmatrix` — the matrix the fixture
+come from :mod:`tests.e2e_gen.fmtmatrix.gen` — the matrix the fixture
 contains and the matrix scored here are the same object, so a cell cannot
 be exercised without being scored or scored without being exercised.
+
+The fixture is one program whose cases are grouped into SUBROUTINEs (the
+generator does that to bound the compilation unit — see
+``CASES_PER_SUBROUTINE``).  The grouping is invisible here: the subroutines
+run in order and print the GLOBAL case index, so the whole program's stdout
+is line ``i`` = ``CASES[i]``, exactly as when the cases were one long body.
+A divergence still names its cell by its position in the matrix.
 
 The check is an e2e by necessity: gfortran IS the oracle.  Any other judge
 would have to be a hand-written expectation per cell, which is the shape
@@ -16,9 +23,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+# check.py lives at tests/e2e_gen/<test>/check.py, so the repo root — the
+# directory that makes `tests` importable as a package — is THREE levels up,
+# not two.  (Two was right while the checker sat at tests/e2e_gen/; moving it
+# into its own test directory silently broke this import until it was caught.)
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from tests.e2e_gen.gen_fmtmatrix import CASES  # noqa: E402
+from tests.e2e_gen.fmtmatrix.gen import CASES  # noqa: E402
 
 # ── The divergence list ─────────────────────────────────────────────
 #
@@ -83,7 +94,8 @@ def main(argv: list[str] | None = None) -> int:
     if lines_of_src != len(CASES):
         print(f'FIXTURE/MATRIX MISMATCH: {src} has {lines_of_src} WRITE '
               f'statements, the matrix has {len(CASES)} cells.  The fixture '
-              f'is stale — it was not regenerated from gen_fmtmatrix.py.',
+              f'is stale — it was not regenerated from '
+              f'tests/e2e_gen/fmtmatrix/gen.py.',
               file=sys.stderr)
         return 2
 

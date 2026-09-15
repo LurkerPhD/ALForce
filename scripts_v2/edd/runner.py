@@ -31,9 +31,10 @@ from git_utils import newest_mtime
 FORTRAN_EXTS = ('.f', '.f90', '.F', '.F90', '.for', '.f77')
 TEST_DIR = PROJECT_ROOT / 'tests'
 SINGLE_DIR = TEST_DIR / 'e2e_single'
-CONVERT_DIR = TEST_DIR / 'e2e_convert_only'
+CONVERT_DIR = TEST_DIR / 'convert_only'
 MULTI_DIR = TEST_DIR / 'e2e_multi'
 UNIT_DIR = TEST_DIR / 'unit'
+GEN_DIR_TESTS = TEST_DIR / 'e2e_gen'
 BLACKLIST_PATH = TEST_DIR / 'blacklist.json'
 CACHE_DIR = TEST_DIR / 'cache'
 # Results cache lives with the Fortran output cache under
@@ -176,6 +177,13 @@ def find_sources(name: str) -> list[Path]:
         all_src = sorted({p for ext in FORTRAN_EXTS for p in d.rglob(f'*{ext}')})
         if all_src:
             return all_src
+    # A generated test has no .f in the tree — its fixture is produced at
+    # build time.  What decides its output is the generator, so that is what
+    # the fingerprint must carry: two runs with the same generator produce
+    # the same fixture, and an edit to it must miss the cache.
+    gen = GEN_DIR_TESTS / name
+    if (gen / 'gen.py').is_file():
+        return sorted(p for p in gen.iterdir() if p.suffix == '.py')
     src = find_source(name)
     return [src] if src is not None else []
 
@@ -194,6 +202,15 @@ def discover_tests() -> list[str]:
         for entry in MULTI_DIR.iterdir():
             if entry.is_dir() and (entry / 'CMakeLists.txt').exists():
                 tests.add(entry.name)
+    if GEN_DIR_TESTS.is_dir():
+        # One directory per test, its NAME being the test name — the same
+        # convention e2e_multi uses, and the same one tests/CMakeLists.txt
+        # scans, so neither side keeps a list that can drift from the other.
+        # A test is a directory holding both halves of the pair.
+        for entry in GEN_DIR_TESTS.iterdir():
+            if entry.is_dir() and (entry / 'gen.py').is_file() \
+                    and (entry / 'check.py').is_file():
+                tests.add(entry.name)
     if UNIT_DIR.is_dir():
         for entry in UNIT_DIR.iterdir():
             if entry.suffix == '.py' and entry.name.startswith('test_') \
@@ -208,8 +225,9 @@ KIND_E2E_MULTI = 'e2e_multi'
 KIND_CUSTOM = 'custom'
 KIND_CONVERT_ONLY = 'convert_only'
 KIND_UNIT = 'unit'
+KIND_E2E_GEN = 'e2e_gen'
 ALL_KINDS = (KIND_E2E_SINGLE, KIND_E2E_MULTI, KIND_CUSTOM,
-             KIND_CONVERT_ONLY, KIND_UNIT)
+             KIND_CONVERT_ONLY, KIND_UNIT, KIND_E2E_GEN)
 
 
 def classify_test(name: str) -> str:
@@ -234,6 +252,9 @@ def classify_test(name: str) -> str:
     src = find_source(name)
     if src is not None and 'CONVERT_ONLY' in src.read_text(errors='replace'):
         return KIND_CONVERT_ONLY
+    gen = GEN_DIR_TESTS / name
+    if gen.is_dir() and (gen / 'gen.py').is_file():
+        return KIND_E2E_GEN
     d = MULTI_DIR / name
     if d.is_dir() and (d / 'CMakeLists.txt').exists():
         if 'deepf2c_add_convert' not in (d / 'CMakeLists.txt') \
@@ -313,7 +334,8 @@ def _cmake_source_fp() -> list:
     files = (sorted(TEST_DIR.glob('*.txt'))
              + sorted((TEST_DIR / 'cmake').glob('*.cmake'))
              + sorted((TEST_DIR / 'cmake').glob('*.py'))
-             + sorted((TEST_DIR / 'e2e_gen').glob('*.py')))
+             + sorted(p for p in (TEST_DIR / 'e2e_gen').rglob('*.py')
+                      if '__pycache__' not in p.parts))
     for f in files:
         h.update(f.name.encode())
         h.update(f.read_bytes())
@@ -859,17 +881,100 @@ def _target_label(t: str, fc_short: str) -> tuple[str, str]:
     return 'Fortran', t.removeprefix('f2c_').removesuffix(f'_{fc_short}')
 
 
+# ── Resource limits ─────────────────────────────────────────────────
+#
+# A build must not be able to take the machine down.  Two things already
+# bound it: parallelism (one worker per config, the cores split between them,
+# so the number of concurrent compile jobs never exceeds the core count) and
+# each job's size (a GENERATED test emits its cases as several SUBROUTINEs so
+# no single C++ function gets big enough for the optimizer to explode on —
+# see tests/e2e_gen/*/gen.py).
+#
+# Neither is a WALL, and this machine OOMed four times proving it: a 4952-case
+# matrix became ONE 9915-line C++ function, cc1plus peaked at 13-20 GB on it,
+# and with no cgroup in the way the kernel's global OOM killer roamed the
+# machine and killed unrelated processes.  A test that ignores its unit
+# budget, or a future generator that does, must fail ITSELF — not the desktop.
+#
+# So every external command runs inside a memory cgroup whose budget is
+# derived from what the machine HAS, not from a constant tuned to this box.
+# Exceeding it kills that command (exit 137) and the build reports a failure.
+_MEM_BUDGET: int | None = None      # per-config bytes; None = no wall
+_MEM_BUDGET_MIN = 1 << 30           # a build needs at least this much
+_MEM_BUDGET_MAX = 32 << 30          # ...and never needs more than this
+_CAN_CGROUP: bool | None = None
+
+
+def _mem_budget_bytes(configs: int = 1) -> int:
+    """Per-config memory budget derived from the machine, not a constant.
+
+    ``MemAvailable`` is what the kernel believes it can hand out without
+    swapping — the honest measure of "what this machine has free right now",
+    and the same number means the right thing on a 16 GB laptop and on a
+    512 GB server.  Four fifths of it, split across the configs that build in
+    parallel, leaves room for the desktop and for the test framework itself.
+    """
+    try:
+        for line in Path('/proc/meminfo').read_text().splitlines():
+            if line.startswith('MemAvailable:'):
+                avail = int(line.split()[1]) * 1024
+                break
+        else:
+            return _MEM_BUDGET_MAX
+    except (OSError, ValueError, IndexError):
+        return _MEM_BUDGET_MAX
+    per = int(avail * 0.8) // max(1, configs)
+    return max(_MEM_BUDGET_MIN, min(per, _MEM_BUDGET_MAX))
+
+
+def _systemd_run_available() -> bool:
+    """Whether a transient user scope can be created (probed once)."""
+    global _CAN_CGROUP
+    if _CAN_CGROUP is None:
+        try:
+            r = subprocess.run(['systemd-run', '--user', '--scope', '-q',
+                                '-p', 'MemoryMax=1G', 'true'],
+                               capture_output=True, timeout=30)
+            _CAN_CGROUP = r.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            _CAN_CGROUP = False
+    return _CAN_CGROUP
+
+
+def _mem_capped(cmd: list[str]) -> list[str]:
+    """*cmd*, wrapped so it and its descendants cannot exceed the budget.
+
+    Verified before relying on it: a scope preserves the environment (so the
+    Intel PATH from :func:`intel_env` survives), the cwd, and the command's
+    exit code.
+
+    A no-op when there is no budget or no cgroup support (a container, a
+    non-systemd host): the wall is best-effort infrastructure, the build is
+    not, and losing the wall must never lose the build.
+    """
+    if not _MEM_BUDGET or not _systemd_run_available():
+        return cmd
+    return ['systemd-run', '--user', '--scope', '-q',
+            '-p', f'MemoryMax={_MEM_BUDGET}', '-p', 'MemorySwapMax=0',
+            *cmd]
+
+
 def _cmake(cmd: list[str], env: dict, log_path: Path,
            cwd: Path = PROJECT_ROOT,
            on_line=None) -> tuple[int, list[str]]:
     """Run a subprocess, tee output to *log_path*, return (rc, lines).
+
+    Every external command goes through here, so this is where the memory
+    cgroup is applied (see _MEM_BUDGET).  A command the kernel kills for
+    exceeding it surfaces as rc 137, which the callers already handle as a
+    build failure.
 
     ``on_line`` — optional ``Callable[[str], None]`` invoked per output
     line as it is produced (live progress parsing, e.g. ctest status).
     """
     lines: list[str] = []
     with log_path.open('w', encoding='utf-8') as lf:
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+        p = subprocess.Popen(_mem_capped(cmd), stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True,
                              bufsize=1, env=env, cwd=cwd)
         assert p.stdout is not None
@@ -1107,6 +1212,11 @@ def _run_configs(configs: list[tuple[str, bool]], tests: list[str],
     the streaming display.
     """
     import concurrent.futures
+
+    # Size the per-config memory wall against the configs that will build
+    # CONCURRENTLY, so the wall covers the whole run and not one worker.
+    global _MEM_BUDGET
+    _MEM_BUDGET = _mem_budget_bytes(len(configs))
 
     single = len(configs) == 1
     # Split total cores across configs so 4 configs don't oversubscribe

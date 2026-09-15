@@ -467,7 +467,7 @@ function(deepf2c_add_fallback NAME)
     endif()
 endfunction()
 # ─────────────────────────────────────────────────────────────────────
-#  deepf2c_add_generated_single(NAME GENERATOR CHECKER)
+#  deepf2c_add_generated(NAME GENERATOR CHECKER)
 #
 #  An e2e test whose fixture is GENERATED, not checked in.
 #
@@ -483,7 +483,17 @@ endfunction()
 #  not covered and the fixture reports green.  A generated matrix is the
 #  cross product of declared authorities, so its coverage is a property of
 #  those authorities rather than of someone's enumeration.  See
-#  tests/e2e_gen/gen_fmtmatrix.py.
+#  tests/e2e_gen/fmtmatrix/gen.py.
+#
+#  A GENERATED test must also bound its COMPILATION UNIT, and that is the
+#  generator's job, not this function's: deepf2c turns one Fortran PROGRAM
+#  into ONE C++ function, and g++'s per-function work is superlinear in the
+#  statement count, so thousands of cases in one program body become a
+#  multi-gigabyte cc1plus under -O3 — times four configs compiling in
+#  parallel.  The format matrix OOMed exactly that way.  It now emits its
+#  cases as several SUBROUTINEs (one small C++ function each); a new
+#  generated test must do the same, or keep its case count small enough that
+#  one function is safe.  Budget the unit, never the coverage.
 #
 #  Why it is not in tests/unit: the check is an e2e (gfortran + deepf2c + g++
 #  over thousands of cells) and cost 160s of a 4:46 unit run.  The suite has
@@ -492,7 +502,7 @@ endfunction()
 #  sources and cmake/*.py, which is exactly what a generator edit changes),
 #  and CMake's DEPENDS graph decides what to rebuild.  No third mechanism.
 # ─────────────────────────────────────────────────────────────────────
-function(deepf2c_add_generated_single NAME GENERATOR CHECKER)
+function(deepf2c_add_generated NAME GENERATOR CHECKER)
     get_filename_component(GEN_SCRIPT "${GENERATOR}" ABSOLUTE)
     get_filename_component(CHECK_SCRIPT "${CHECKER}" ABSOLUTE)
 

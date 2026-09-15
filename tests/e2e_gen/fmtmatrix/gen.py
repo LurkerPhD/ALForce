@@ -4,7 +4,9 @@ This module is the SINGLE AUTHORITY for the descriptor x value-class cross
 product, and it emits the Fortran program that exercises every cell.  It is
 imported by the checker and, separately, RUN by CMake to produce the fixture
 inside the build tree — one definition, two consumers, so the matrix the
-checker scores cannot drift from the matrix the fixture contains.
+checker scores cannot drift from the matrix the fixture contains.  It emits
+the cases as several SUBROUTINEs rather than one long program body for
+reasons that have nothing to do with coverage; see CASES_PER_SUBROUTINE.
 
 Why the fixture is generated rather than checked in:
 
@@ -124,20 +126,36 @@ def _gfortran_has_a_reference(dname: str, d: int) -> bool:
     is the same rule as the ``Ew.0`` exclusion documented in
     ``test_e_edit_descriptor.py``.
 
-    Measured 2026-09-13, ``WRITE(S,'(kPE20.d)')``::
+    Measured 2026-09-15 by sweeping ``kPE12.d`` over k in +-1..+-5 and
+    d in 1..6 on gfortran, compiling AND running each (a rejection is a
+    RUNTIME abort, not a compile error, so a compile-only probe would call
+    every one of them acceptable)::
 
-        k = +1/+2   d >= 1     ok
-        k = -1      d = 1      ABORT   d >= 2  ok
-        k = -2      d <= 2     ABORT   d >= 3  ok
-        k = -3      d <= 3     ABORT   d >= 4  ok
+        k = +1  d >= 1        k = -1  d >= 2
+        k = +2  d >= 1        k = -2  d >= 3
+        k = +3  d >= 2        k = -3  d >= 4
+        k = +4  d >= 3        k = -4  d >= 5
+        k = +5  d >= 4
 
-    i.e. a negative scale factor needs ``d > |k|``.  gfortran's message is
-    "Scale factor out of range in format specifier 'E' or 'D'".
+    i.e. symmetric in |k|, one looser on the positive side:
+    ``d >= max(1, k - 1)`` for k > 0 and ``d >= |k| + 1`` for k < 0.
+    gfortran's message is "Scale factor out of range in format specifier
+    'E' or 'D'".
+
+    The negative half was the only half implemented here, which held while
+    DESCRIPTOR_FORMS listed no positive k above 2 (max(1, k-1) is 1 for both
+    k=1 and k=2, so those never needed the rule).  Adding 3PE would have
+    emitted a fixture that aborts mid-run — the failure the sweep was run to
+    pin down.
     """
     if d < 1:
         return False
     k = _scale_factor(dname)
-    return not (k < 0 and d <= -k)
+    if k < 0:
+        return d >= -k + 1
+    if k > 0:
+        return d >= max(1, k - 1)
+    return True
 
 
 def _build_cases():
@@ -170,9 +188,70 @@ def _build_cases():
 CASES = _build_cases()
 
 
+# ── The compilation-unit budget ─────────────────────────────────────
+#
+# The matrix is emitted as N Fortran SUBROUTINES under one PROGRAM, not as
+# one long program body.
+#
+# Why: deepf2c turns one Fortran PROGRAM into ONE C++ function, and g++'s
+# per-function work (SSA, alias analysis, exception edges, register
+# allocation) is superlinear in that function's statement count.  4952 cases
+# in one program body became a 9915-line MAIN__(), and cc1plus peaked at
+# 13-20 GB under -O3 (the kernel OOM reports are a floor: those runs were
+# killed).  Four configs compile in PARALLEL, so that was 4 x 13-20 GB on a
+# 58 GB machine — which OOMed, repeatedly, because there was no memory
+# cgroup.  Splitting the same code into 18 subroutines, measured at -O3:
+#
+#     one 9915-line function     13200-20070 MB   8:44
+#     18 functions (~1110 max)        1575 MB   1:29
+#
+# Byte-identical output, same total object size — the cost is per-FUNCTION,
+# not per-statement.  Subroutines rather than separate programs because the
+# rest of the framework keys on ONE artifact set per test (runner looks for
+# `f2c_<name>_<fc>` and `gen/<name>/f2c_<name>_cpp`); one source file keeps
+# that contract intact, and the reference, conversion and judgement all stay
+# single.  So the rule is about the unit, never about coverage: CAP the cases
+# per SUBROUTINE, and let the matrix grow without bound.  A shape test that
+# wants more cells emits more subroutines, never a longer one.
+#
+# 600 is the measured-safe end of the run above (551 cases/subroutine peaked
+# at 1575 MB); it leaves ~10x headroom under a 16 GB per-config budget.
+CASES_PER_SUBROUTINE = 600
+
+
+def n_parts(total: int | None = None,
+            per: int = CASES_PER_SUBROUTINE) -> int:
+    """How many SUBROUTINEs the matrix is emitted as."""
+    total = len(CASES) if total is None else total
+    return max(1, -(-total // per))
+
+
+def _slice_of(part: int, parts: int) -> tuple[list, int]:
+    """The cases of *part*, and the GLOBAL index of the part's first case.
+
+    Contiguous and order-preserving by construction: the parts run in order,
+    so concatenating their output reproduces the whole matrix's output
+    exactly.  That is what lets the checker keep comparing line ``i`` against
+    ``CASES[i]`` with its loop untouched — a split that reordered or
+    interleaved would silently mis-attribute every divergence.
+    """
+    total = len(CASES)
+    per = -(-total // parts)          # ceil, so per <= CASES_PER_SUBROUTINE
+    start = part * per
+    return CASES[start:start + per], start
+
+
 PROG_HEADER = """\
 PROGRAM FMTMATRIX
   INTEGER I
+"""
+
+# Each subroutine needs its own locals: S is the internal-WRITE buffer and
+# O/ZR exist only so the Inf/NaN classes are runtime arithmetic rather than a
+# folded literal gfortran would reject.  Same declarations the single-program
+# fixture had, repeated per subroutine because a Fortran subroutine does not
+# see the caller's locals.
+SUB_HEADER = """\
   CHARACTER(LEN=60) S
   DOUBLE PRECISION O, ZR
   O = 1.0D0
@@ -183,16 +262,26 @@ PROGRAM FMTMATRIX
 def _program() -> str:
     """The fixture: one internal WRITE per case, printed with its index.
 
-    Each value class is written as an inline expression, so no per-class
-    variable is needed and the declaration/executable ordering question does
-    not arise.  ``O`` and ``ZR`` exist only so the Inf/NaN classes are
-    runtime arithmetic rather than a folded literal gfortran would reject.
+    The cases are grouped into subroutines purely to bound the COMPILATION
+    UNIT (see CASES_PER_SUBROUTINE) — the matrix, its order and its coverage
+    are exactly what they were as a single body.  The printed index is the
+    GLOBAL case index, so a divergence still names its cell by its position
+    in ``CASES``.
     """
-    body = []
-    for i, (_dn, _vc, fmt, expr, _axis) in enumerate(CASES):
-        body.append(f"  WRITE(S,'{fmt}') {expr}\n"
-                    f"  PRINT '(A)', '<{i}|'//S//'|>'\n")
-    return PROG_HEADER + "".join(body) + "END\n"
+    parts = n_parts()
+    out = [PROG_HEADER]
+    for k in range(parts):
+        out.append(f"  CALL PART_{k}\n")
+    out.append("  END\n")
+    for k in range(parts):
+        cases, start = _slice_of(k, parts)
+        out.append(f"  SUBROUTINE PART_{k}\n")
+        out.append(SUB_HEADER)
+        for i, (_dn, _vc, fmt, expr, _axis) in enumerate(cases):
+            out.append(f"  WRITE(S,'{fmt}') {expr}\n"
+                       f"  PRINT '(A)', '<{start + i}|'//S//'|>'\n")
+        out.append("  END\n")
+    return "".join(out)
 
 
 def main(argv: list[str] | None = None) -> int:

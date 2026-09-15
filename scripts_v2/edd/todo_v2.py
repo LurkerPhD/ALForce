@@ -36,6 +36,7 @@ from pathlib import Path
 import yaml
 
 from . import log
+from . import runner
 
 
 class TodoStatus(str, Enum):
@@ -57,10 +58,11 @@ class FailType(str, Enum):
 
 REQUIRED_FIELDS = ('id', 'kind')
 VALID_STATUS = tuple(s.value for s in TodoStatus)
-# Four test kinds (kind-dispatched verification in tdd/verify) plus
-# human-managed requirements.
-VALID_KIND = ('e2e_single', 'e2e_multi', 'custom', 'convert_only', 'unit',
-              'requirement')
+# Test kinds (kind-dispatched verification in tdd/verify) plus human-managed
+# requirements.  The kinds are declared ONCE, in the runner (runner.ALL_KINDS):
+# a second copy here silently drifts the moment a kind is added -- the sync
+# writes the new kind and the *next* parse rejects the file as "bad kind".
+VALID_KIND = tuple(runner.ALL_KINDS) + ('requirement',)
 
 
 class TodoFormatError(Exception):
@@ -379,7 +381,7 @@ def generate(failures: dict[str, dict], unit_failures: list[str],
 
 
 # ── Full status table sync (update) ───────────────────────────
-MANAGED_KINDS = {'e2e_single', 'e2e_multi', 'custom', 'convert_only', 'unit'}
+MANAGED_KINDS = set(runner.ALL_KINDS)
 
 
 def sync_with_results(entries: list[Entry], results: list,

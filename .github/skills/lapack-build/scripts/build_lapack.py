@@ -842,11 +842,57 @@ def _find_pristine_source(stem: str) -> Path | None:
     return None
 
 
+def _cache_home_dir(cache: Path) -> Path | None:
+    """The source directory a CMake cache was generated from, or None."""
+    try:
+        text = cache.read_text(errors='replace')
+    except OSError:
+        return None
+    m = re.search(r'^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$', text, re.MULTILINE)
+    return Path(m.group(1).strip()) if m else None
+
+
+def _discard_foreign_cache(src_dir: Path, build_dir: Path) -> None:
+    """Drop a CMake cache that names a DIFFERENT source directory.
+
+    CMake refuses to reconfigure a build dir whose cache came from another
+    source tree — ``The source "<new>" does not match the source "<old>" used
+    to generate cache`` — and that check runs BEFORE the configure, so
+    ``reconfigure=True`` cannot rescue it: the build just fails.
+
+    edd_loop drives TWO entry points over ONE build dir (``ctx.build_curr``):
+    the pure-Fortran baseline, whose source dir is the corpus root, and the
+    mixed build, whose source dir is the overlay
+    (``<build_dir>/src_overlay``).  The first stem promoted after a baseline
+    therefore died at configure and was recorded BUILD_FAIL — every stem did,
+    because the failure is the cache's identity and not anything about the
+    sources (the overlay's ``0/1 applied`` line is only printed because the
+    configure never happened).
+
+    Only the CACHE is removed, never the build dir: it holds the overlay the
+    caller just materialised, and deleting it here would leave this very call
+    pointing at a path that no longer exists.
+    """
+    cache = build_dir / 'CMakeCache.txt'
+    if not cache.exists():
+        return
+    home = _cache_home_dir(cache)
+    want = Path(src_dir).resolve()
+    if home is None or home == want:
+        return
+    _info(f"cmake cache rooted at {home} — discarding it for {want}")
+    cache.unlink(missing_ok=True)
+    shutil.rmtree(build_dir / 'CMakeFiles', ignore_errors=True)
+
+
 def _cmake_build(src_dir: Path, build_dir: Path, jobs: int,
                  build_type: str, reconfigure: bool = False,
                  extra_fflags: str = '') -> tuple[bool, str]:
     """Configure (if needed) and build.  Returns ``(ok, output)``."""
     cache = build_dir / 'CMakeCache.txt'
+    # A cache generated from another source tree cannot be reused at all, so
+    # clear it before deciding whether a configure is needed.
+    _discard_foreign_cache(src_dir, build_dir)
     if reconfigure or not cache.exists():
         cmd = [
             'cmake', '-S', str(src_dir), '-B', str(build_dir), '-G', 'Ninja',

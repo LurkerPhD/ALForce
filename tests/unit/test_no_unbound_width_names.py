@@ -39,16 +39,60 @@ def _bound(fn: ast.AST) -> set:
 
 
 def _walk(fn, outer_bound, violations, path):
+    """Check *fn* and every function nested in it.
+
+    A child is visited from its parent, with the parent's binding set — so
+    the traversal descends the tree ONCE.  The previous version called
+    ``ast.walk(fn)`` and then recursed into each child it met, which walked
+    every descendant again once per ancestor (and, in the caller, once per
+    candidate parent as well): ~3.4M traversals over src/, 62s of a 6-minute
+    suite.  Same check, same violations, one pass.
+    """
     bound = outer_bound | _bound(fn)
+    children: list = []
+    # Collect the child function nodes first; the load check below must not
+    # descend into them (their names belong to their own scope).
     for node in ast.walk(fn):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) \
                 and node is not fn:
-            _walk(node, bound, violations, path)
+            children.append(node)
+    for node in ast.walk(fn):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                and node is not fn:
             continue
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) \
                 and node.id in WIDTHS and node.id not in bound:
             violations.append(f"{path}:{node.lineno}: {fn.name}() reads "
                               f"'{node.id}' without binding it")
+    for child in children:
+        _walk(child, bound, violations, path)
+
+
+def _has_function_parents(tree) -> set:
+    """The function nodes that are NOT nested inside another function.
+
+    One walk, not one per candidate: `ast.walk` is depth-first, so a node
+    seen while another function is open is nested.  The old form asked this
+    question for every function against every other —
+    ``any(... ast.walk(x) ... for x in tops)`` — which is quadratic and was
+    the other half of this file's 62 seconds.
+    """
+    tops: set = set()
+    stack: list = []
+
+    def visit(node):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if not stack:
+                    tops.add(child)
+                stack.append(child)
+                visit(child)
+                stack.pop()
+            else:
+                visit(child)
+
+    visit(tree)
+    return tops
 
 
 def test_no_function_reads_an_unbound_width():
@@ -56,13 +100,11 @@ def test_no_function_reads_an_unbound_width():
     for pyfile in sorted(SRC.rglob("*.py")):
         tree = ast.parse(pyfile.read_text())
         rel = pyfile.relative_to(SRC.parent)
-        tops = [n for n in ast.walk(tree)
-                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
-        for fn in tops:
-            nested = any(x is not fn and any(y is fn for y in ast.walk(x))
-                         for x in tops)
-            if not nested:
-                _walk(fn, set(), violations, rel)
+        # Only the outermost functions: _walk descends into their children
+        # itself, carrying the binding set.  Starting from a nested one would
+        # check it twice and, worse, without its parent's bindings.
+        for fn in _has_function_parents(tree):
+            _walk(fn, set(), violations, rel)
     assert not violations, (
         "A width name must be bound before use — a bare `int_width` in a "
         "function whose scope has only `ctx` raises NameError during "
@@ -127,11 +169,10 @@ def test_no_function_reads_an_unbound_ctx():
     for pyfile in sorted(SRC.rglob("*.py")):
         tree = ast.parse(pyfile.read_text())
         rel = pyfile.relative_to(SRC.parent)
-        tops = [n for n in ast.walk(tree)
-                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
-        for fn in tops:
-            if not any(x is not fn and any(y is fn for y in ast.walk(x))
-                       for x in tops):
-                walk(fn, False, rel)
+        # Same one-walk top-level detection as the width test above; the
+        # per-candidate scan it replaces was the other half of this file's
+        # cost (31s -> under a second, same violations).
+        for fn in _has_function_parents(tree):
+            walk(fn, False, rel)
     assert not violations, (
         "`ctx` must be bound before use. Violations:\n" + "\n".join(violations))

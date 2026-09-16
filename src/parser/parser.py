@@ -5552,6 +5552,24 @@ class FortranParser(_ExprMixin):
             if attr not in ("file", "name"):
                 val = val.strip("'\"")
         elif self.peek().kind == TokenKind.INTEGER_LIT:
+            # FMT=<int> is a FORMAT-statement label, never a format value.
+            # A specifier's value may be a statement label (F2018 R1211), and
+            # the position form — READ( NIN, 9984 ) — already records it in
+            # ``fmt_label`` (see _parse_read_write_specifiers); Fortran makes
+            # the two spellings the same program, so they must land in the
+            # same field.  Storing the integer in ``fmt`` instead kept the
+            # label NUMBER where a format string belongs — ``fmt`` is a str
+            # and ``_resolve_fmt`` looks a label up in ``format_labels``
+            # (keyed by int) — so the emitted call was:
+            #     f2c::read(nin, 9984);        // sblat2.cpp:3267
+            #   error: no matching function for call to 'read(f2c_i8&, int)'
+            #   io.h: candidate: 'f2c::read(int, const char*)' (near match)
+            # The internal-unit path hides this: its ``f2c::sscanf`` has a
+            # Hollerith overload taking an int, which compiles and reads
+            # garbage, so only the external-unit form fails loudly.
+            if attr == "fmt":
+                io.fmt_label = int(self.advance().value)
+                return
             val = int(self.advance().value)
         elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             saved_pos = self.pos

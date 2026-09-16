@@ -314,6 +314,151 @@ fail"。只是**比较**这一类此前没有对应的重载。
 
 ---
 
+---
+
+## R8 — 文件自己的过程被当成跨文件（默认实参重复）
+
+**症状**（`build_lapack/f2c_log/baseline.log`，23 处）：
+
+```
+zblat3.h:21: error: default argument given for parameter 6 of
+  'chkxer_(void*, ..., f2c_i4)' [-fpermissive]
+TESTING/LIN/chkxer.h:9: note: previous declaration
+```
+
+**根因**：LAPACK 的 BLAS 测试驱动**每个都是自包含的** —— `zblat3.f` 自带
+`SUBROUTINE CHKXER`（3701 行）和 `SUBROUTINE XERBLA`（3740 行）。而
+`TESTING/LIN/` 里有**另一个**签名恰好相同的 `CHKXER`。转换后的调用方仍然
+include 了别处那份的头文件 → 同一 TU 里同一符号两份声明、**两份默认实参**。
+C++ 规定一个函数在给定作用域内**只能有一处**默认实参（[dcl.fct.default]/4），
+所以这是错误而非无害重复。
+
+机制在 `CrossFileIncludePass`：
+
+```python
+def_fid = sc.func_def_file.get(cname_lower)   # 一个名字 → 一个文件（first wins）
+if def_fid:
+    if def_fid != sc.current_fid:             # 只比对了 first-wins 的那一个
+        sc.includes.append(f'"{hdr}"')        # ← 于是加了别处的头
+```
+
+`func_def_file` **表达不了"两个文件都定义了这个名字"**，所以当"别处那份"赢了
+这张表时，本文件**自己定义**的名字被当成了跨文件。
+
+**修复**：`_ScanContext` 增加 `local_proc_names`（本文件定义的各程序单元名），
+是本文件自己的过程就不 include —— 调用会解析到本文件自己的定义，同一 TU 就会
+发出它。字段**带默认值**（空集），因为它是被七个既有测试发现的：那些测试直接
+构造 `_ScanContext`，加必填字段会 TypeError。
+
+顺带修掉同一族的上层缺陷：`_merge_external_fwd_decls` 被传的是 `includes`
+而不是 `cpp_includes`。前者初始为空、之后只装 struct include，所以那条
+"被调方头文件已 include，其带类型声明即权威"的守卫**从未生效**。
+
+**红测试**：`tests/unit/test_fwd_decl_no_default_arg.py` —— 复现**形状**（驱动
+自带 CHKXER + 兄弟子树里一份同签名 CHKXER），**逐 TU 编译**（该缺陷是单 TU 内
+的声明冲突）。已用"禁用修复"验证为红：报出的正是语料原话。
+不链接：语料里两个 CHKXER 属于不同可执行文件、从不在链接期相遇。
+
+**提交**：`1a283093`
+
+---
+
+---
+
+## R9 — 字面 FORMAT 标签没被解析成格式串
+
+**症状**（`build_lapack/f2c_log/baseline.log`，15 处）：
+
+```
+sblat2.cpp:3267: error: no matching function for call to ‘read(f2c_i8&, int)’
+ 3267 |         auto _f2c_r = f2c::read(nin, 9984);
+```
+
+**根因**（最小复现：`READ(NIN, FMT=9984)` + `9984 FORMAT( A10, L2 )`）：
+
+解析出的 IO 节点是 `fmt: 9984`（**int**）、`fmt_label: 0` —— 标签存进了 `fmt`，
+而 `fmt_label` 仍是 0。下游 `io_hir._resolve_io_fmt` 里那条标签解析分支的判据是：
+
+```python
+if (fmt_raw and fmt_raw != "*" and not stmt.fmt_label and
+    fmt_raw in ctx.assigned_targets):     # ← 只为 ASSIGN label TO var 准备
+```
+
+`FMT = 9984` 是**字面标签**，`fmt_raw` 是字符串 `"9984"`，永远不在
+`assigned_targets` 里。于是落到 `else` 分支：因为 `"9984"` 不以引号或 `(` 开头，
+被当成**变量名**处理 → 原样输出 → `f2c::read(nin, 9984)`。
+
+**正确判据**应是：`FMT=<int>` 里的整数只能是语句标签，必须与位置形式
+`READ( NIN, 9984 )` 落到**同一个字段** `fmt_label`。
+
+**注意 `write` 侧是同一缺陷、但被掩盖了**：`write.h:4317` 有个
+`write(int unit, f2c_i4 fmt_val)` 重载（注释说是给 Hollerith 用的），它把标签
+`9999` 当**打包字符**解码 → **能编译但静默读成垃圾格式**。所以修法**不是**给
+`read` 补对称重载（那只会让它也静默读错），而是修标签解析本身。
+
+**修法**（`src/parser/parser.py`，`_parse_io_specifier_value` 的 INTEGER_LIT 分支）：
+specifier 是 `FMT` 且值是整数字面量时写 `io.fmt_label` 而非 `io.fmt`。这与位置形式
+（`_parse_read_write_specifiers:5407`）和 `PRINT 9984`（:5280）的既有处理一致，
+是三个入口统一到同一语义。
+
+**红测试**：`tests/unit/test_fmt_keyword_label.py`（2 例）。断言形式选的是
+**两种拼写的相等性**而非硬编码格式串——两个 fixture 是同一个程序做一次
+`FMT = ` 替换得到的，所以 Fortran 保证它们语义相同，测的是语言规则本身，
+不是我读 FORMAT 语法的结论：
+
+| 拼写 | 修前 | 修后 |
+| --- | --- | --- |
+| `READ( NIN, FMT = 9984 )` | `f2c::read(nin, 9984)` ❌ 编译失败 | `"A10"` ✔ |
+| `READ( NIN, 9984 )` | `f2c::read(nin, "A10")` ✔ | `"A10"` ✔ |
+
+第二例单独钉住**外部 unit**形状（`baseline.log` 的原始报错类）：内部 unit 走
+`f2c::sscanf`，它有 Hollerith 重载，整数字面量能编译且静默读错，**编译通过不构成证据**；
+外部 unit 没有这个重载，所以语料是响亮地失败而不是安静地错。
+
+**验证**：真实语料 `benchmarks/lapack/BLAS/TESTING/sblat2.f` 转译后
+`g++ -fsyntax-only` **0 错误**（此前 15×2 条），且输出中不再有
+`f2c::(read|write|sscanf|sprintf)(…, <整数>)` 形状（0 处）。
+
+---
+
+## R10（撤销）— 尾部 FORMAT 标签导致重复 `MAIN__`？
+
+**结论：不成立，是我的 fixture 非法。**
+
+一度以为"带标签的 FORMAT 语句出现在程序单元末尾会让 emitter 产出两个
+`MAIN__()` 和两个 `int main`"（对应 `baseline.log` 的 4×`redefinition of 'void MAIN__()'`、
+4×`redefinition of 'int main(int, char**)'`、4×`return-statement with a value`）。
+
+探针确实复现了重复，但 **fixture 把 `9984 FORMAT( A10, L2 )` 写在了 `END` 之后**。
+gfortran 同样拒绝该输入（`Error: Two main PROGRAMs at (1) and (2)`）—— 即
+deepf2c 的行为与 gfortran **一致**，不是缺陷。
+
+把 FORMAT 放回 `END` 之前（真实源 `sblat2.f` 的形状：`9984 FORMAT` 在 431 行、
+单元 `END` 在 3448 行）后，read 侧与 write 侧都只产出 1 个 `MAIN__`。
+
+`baseline.log` 里那 4 处 `redefinition` 属于 `BLAS/TESTING/dblat1.f` 一类，
+**另有原因**，仍待查（见下方"待查"）。教训与
+[measure-the-input-you-think-you-are-measuring] 同源：fixture 本身非法时，
+"复现"到的是自己造出来的假象。
+
+---
+
+## 待查（R9 修复过程中新发现，独立于 R9）
+
+1. **`L2` 逻辑字段的运行时解析**。修好 R9 后，`READ( LINE, 9984 )SNAMET, LTEST` +
+   `9984 FORMAT( A10, L2 )` 在 `LINE='DGEMM     T'` 下：`SNAMET` 正确得到
+   `"DGEMM     "`，但 `LTEST` 为 `.FALSE.`，而 gfortran 为 `.TRUE.`。
+   字符字段对、逻辑字段错 → 是 `f2c::sscanf` 的 `L` 字段解析问题，
+   与标签解析无关。**注意错误方向是"丢真"（false negative），比"误真"安全**。
+2. **`baseline.log` 剩余类别**（`data` 成员 16×、`operator=`/`operator+` on `f2c_c8`、
+   `real(f2c::arr<double…` 4×、`conflicting declaration of C function 'sdiff_'` 6×）。
+   注意该 log 生成于 23:16、overlay 生成于 22:16，**都早于 R8（23:30）**，
+   所以其中的 `default argument given`（chkxer/xerbla/schk* 等 100+ 处）
+   大概率已被 R8 修掉，需重跑 edd 后才能确认下一批。
+
+
+---
+
 ## 门禁（`./regression_test.sh`）
 
 每次修改 `src/` 后必跑。当前状态（提交 `0ced2c07`）：

@@ -1973,3 +1973,18 @@ _build_module_proc_map`），所以 `la_xisnan` 的模块过程 `SISNAN` 把这�
 反向用例（`USE` 导入的模块过程 `LA_ISNAN`→`SISNAN`）**仍然是 mangle 后的模块符号**，
 即没有把正常路径一起改坏；新红测试 `tests/unit/test_external_beats_module_proc.py`
 经"去掉修复→失败、加回修复→通过"双向验证。
+
+### 门禁记录：R20 + R21 之后（提交 `c1aaef97`）
+
+| TEST | 内容 | 状态 |
+| --- | --- | --- |
+| 1 | 最小复现案例回归 | ✔ PASS |
+| 2 | 效率复现案例现状 | ✔ PASS |
+| 3 | NASTRAN95 all-C++（1846 文件） | ✔ PASS |
+| 4 | MYSTRAN 流程 all-C++（1964 文件） | ✔ PASS |
+
+**ALL TESTS PASSED (4 passed, 0 failed, 0 status-only)**
+
+R21 动的是**名字解析**，TEST 3/4 正是它的检验（NASTRAN/MYSTRAN 的跨文件过程极多），
+两处都过。单元测试 `1363 → 1366 passed`，xfail `3 → 2`
+（仓库自带的 R21 形状测试从 xfail 转正）。

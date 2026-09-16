@@ -21,7 +21,8 @@ from src.cpp_ir.expressions import (
     CppSliceRef, CppSubstringRef, CppBinaryOp,
 )
 from src.cpp_ir.nodes import CppStatement, CppVarDecl
-from src.cpp_ir.cpp_types import CppFundamentalType, CppPointerType
+from src.cpp_ir.cpp_types import (CppFundamentalType, CppPointerType, CppType,
+                                  is_numeric_fundamental_cpp_type)
 from src.type_mapping import fstring_type_name
 
 
@@ -54,6 +55,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   callee_is_assumed_char: bool = False,
                   is_const_lvalue: bool = False,
                   is_substr_lvalue: bool = False,
+                  declared_cpp_type: Optional[CppType] = None,
                   int_width: int = 4,
                   real_width: int = 4,
                   ) -> Tuple[CppExpression, List[CppStatement], int, Optional[CppExpression]]:
@@ -75,6 +77,10 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
     *is_const_lvalue* marks a scalar actual that is a ``const T&`` alias
     (an INTENT(IN) dummy restored by the ABI deref block): ``&x`` would be
     ``const T*``, which cannot convert to the callee's ``void*`` parameter.
+    *declared_cpp_type* is the type the CALLER's unit declared this actual
+    with, when it declares it itself; for an array-classified slot it outranks
+    the symbol-table answer, because it is the type the accompanying
+    declaration was emitted from (see ``expr_hir._unit_declared_cpp_type``).
     Returns ``(wrapped_expr, extra_stmts, new_temp_counter, second_arg)``
     where *second_arg* is the char_star length (``CppLiteral`` or
     ``.size()``).
@@ -118,6 +124,21 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
             return CppF2CArg(inner=arg_expr, int_width=int_width, real_width=real_width), extra_stmts, tc, None
         return CppAddrOf(inner=arg_expr), extra_stmts, tc, None
     if abi == "array":
+        # The actual's OWN declaration wins the shape decision: when this unit
+        # declared the name a numeric SCALAR, its declaration reads `T name`,
+        # so the name IS the storage — `&name` is the pointer Fortran passes
+        # and `.data()` does not exist on it.  (An actual CLASSIFIED as an
+        # array can be a scalar here: the symbol-table answer came from a
+        # same-named unit in another file — R12.)
+        #
+        # Deliberately narrowed to the numeric fundamentals (integer, real,
+        # complex, logical kinds), where `&name` is unambiguously the value's
+        # address.  A declared common_ref / pointer / fstring reaches its
+        # storage some other way (`._ptr`, a pointee abi), so those keep the
+        # existing classification rather than getting a wrong `&name`.
+        if declared_cpp_type is not None \
+                and is_numeric_fundamental_cpp_type(declared_cpp_type):
+            return CppAddrOf(inner=arg_expr), extra_stmts, tc, None
         # Raw T* pointer (assumed-size array param) passes through directly.
         if is_raw_ptr:
             wrapped = arg_expr

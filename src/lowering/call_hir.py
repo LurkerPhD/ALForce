@@ -20,7 +20,8 @@ from src.cpp_ir.expressions import (
     CppLiteral, CppFunctionCall, CppFunctionPtrCall, CppStringLen,
     CppBinaryOp, CppF2CArg, CppFortranArrayRef,
 )
-from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType as _CppArrType
+from src.cpp_ir.cpp_types import (CppFundamentalType, CppArrayType as _CppArrType,
+                                  CppType)
 from src.hir.nodes import (
     HirCall, HirCallArg, HirExpr, HirParam, HirSubstringRef,
     HirVariable, HirVariable as _HirVar,
@@ -94,6 +95,20 @@ def _call_arg_is_raw_ptr(ea: Optional[HirExpr], ctx: LowerContext) -> bool:
         if isinstance(a_gs.cpp_type, _CppArrType) and getattr(a_gs.cpp_type, 'is_assumed_size', False):
             return True
     return False
+
+def _call_arg_declared_type(ea: Optional[HirExpr],
+                            ctx: LowerContext) -> Optional[CppType]:
+    """The type the CURRENT unit declared *ea* with, or None.
+
+    Only a named variable this unit declares itself can answer late — the
+    symbol table would hand back a same-named unit's type from another file,
+    which is the type the OTHER unit's declaration was emitted from (R12).
+    """
+    if not _arg_is_named_var(ea):
+        return None
+    from src.lowering.expr_hir import _unit_declared_cpp_type
+    return _unit_declared_cpp_type(ea.name.lower(), ctx)
+
 
 def _call_arg_is_descriptor_view(ea: Optional[HirExpr], ctx: LowerContext) -> bool:
     """True when *ea* is a whole-array reference to a cross-file module
@@ -215,6 +230,7 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
         is_raw_ptr = _call_arg_is_raw_ptr(ea, ctx)
         is_descriptor_view = _call_arg_is_descriptor_view(ea, ctx)
         is_bare_c_array = _call_arg_is_bare_c_array(ea, ctx)
+        declared_cpp_type = _call_arg_declared_type(ea, ctx)
         callee_is_assumed_char = _callee_param_is_char(callee_params, i, a)
         # INTENT(IN) dummies are restored by the ABI deref block as const T&
         # aliases; forwarding one through the void* ABI needs the
@@ -310,6 +326,7 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             char_len=chl, is_raw_ptr=is_raw_ptr,
             is_descriptor_view=is_descriptor_view,
             is_bare_c_array=is_bare_c_array,
+            declared_cpp_type=declared_cpp_type,
             callee_is_assumed_char=callee_is_assumed_char,
             is_const_lvalue=is_const_lvalue,
             is_substr_lvalue=_is_variable_substring(ea, ctx),

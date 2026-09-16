@@ -721,6 +721,7 @@ class LowerToCppIRPass(Pass):
         return LowerContext(
             unit_name=cur_unit,
             file_id=cur_file_id,
+            current_hu=getattr(self, '_current_hu', None),
             parent_unit_name=getattr(self, '_current_parent_unit_name', ''),
             result_name=cur_result_name,
             entry_names=getattr(self, '_current_entry_names', set()).copy(),
@@ -2622,6 +2623,10 @@ class LowerToCppIRPass(Pass):
         """Switch the lowering context to a CONTAINS child subprogram."""
         c_name = child_hu.name.lower()
         self._current_unit_name = c_name
+        # A CONTAINS child owns its OWN body, so it owns its declarations:
+        # `_current_hu` is the per-unit authority the argument classifier
+        # reads (_unit_declared_cpp_type), and it must follow the child.
+        self._current_hu = child_hu
         # The child's direct host is the lowering context's current parent —
         # passed explicitly so host-association lookup is exact even when a
         # same-named child exists under another host (gap_same_name_contains).

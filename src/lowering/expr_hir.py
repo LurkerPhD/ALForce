@@ -92,6 +92,11 @@ class LowerContext:
     # ── Current unit identity ──
     unit_name: str = ""                     # lowercased Fortran unit name
     parent_unit_name: str = ""              # parent function name (for ENTRY context)
+    # The HirUnit whose body is being lowered, for the declarations THIS unit
+    # owns (see _unit_declared_cpp_type).  The symbol table cannot answer that
+    # question: it keys a unit by NAME alone, so two same-named units in
+    # different files share one dict and one declares for the other (R12).
+    current_hu: Any = None
     result_name: str = ""                   # RESULT clause variable (empty if none)
     entry_names: Set[str] = field(default_factory=set)  # ENTRY point names
     optional_params: Set[str] = field(default_factory=set)  # OPTIONAL param names
@@ -231,6 +236,35 @@ class LowerContext:
 # ═══════════════════════════════════════════════════════════════════
 # Main dispatcher
 # ═══════════════════════════════════════════════════════════════════
+
+def _unit_declared_cpp_type(name: str, ctx: LowerContext) -> Optional[CppType]:
+    """The type THIS unit declared *name* with, from its own declarations.
+
+    The same source the declaration emitter reads (``_lower_hir_decl`` walks
+    ``HirDeclaration.variables``), so an argument's shape can never disagree
+    with the declaration it accompanies.  The symbol table CANNOT answer it:
+    it keys a unit by NAME alone, so two same-named units in different files
+    share one dict and one of them answers for the other — the merged table
+    is deliberate (a second registration must not REPLACE the first unit's
+    declarations) and is depended on elsewhere, so the fix is to read the
+    declarations instead of changing the table.
+
+    None means "this unit does not declare it here" — a CONTAINS child's host
+    local, a USE-imported name, a dummy — and the caller then keeps the
+    existing symbol-table classification.
+    """
+    from src.hir.nodes import HirDeclaration as _HirDecl
+    hu = getattr(ctx, 'current_hu', None)
+    if hu is None:
+        return None
+    low = name.lower()
+    for stmt in (getattr(hu, 'body', []) or []):
+        if isinstance(stmt, _HirDecl):
+            for v in (getattr(stmt, 'variables', []) or []):
+                if v.name.lower() == low:
+                    return getattr(v, 'cpp_type', None)
+    return None
+
 
 def _is_unit_param(name: str, ctx: LowerContext) -> bool:
     """Whether *name* is a dummy parameter of the current program unit.

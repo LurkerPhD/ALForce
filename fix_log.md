@@ -1518,3 +1518,38 @@ unit='schk1'..'schk6','smmch','schke'  is_dummy=True/False
 "**本单元符号优先，但必须保证当前单元的符号确实在表内**"，
 而不是"只认 own 作用域"——即 R12 需要在**写入侧**保证每个单元的 dummy
 都落进它自己的作用域（本轮已做），并**验证读取时的当前单元与写入时一致**。
+
+
+### R12 完整定位：第三个读写不对称点 —— **降级阶段进入单元时没带 file_id**
+
+隔离 worktree（`97bcebb1`）上的探针给出了确凿答案。在**整个 `BLAS/TESTING` 集合**下：
+
+```
+DBG arrayref a: unit='smake' file=None dummy=False cpp=CppArrayType   ×29
+```
+
+**`file=None`** —— 降级期间符号表的"当前文件"是 None，于是 `_own_scope=None`，
+`lookup_current` 回落到**合并作用域**，取到的是**别的单元那个非哑元 `a`**。
+（单文件时同一位置打印 `dummy=True`、`sym_is_same=True`，所以单文件全部正常。）
+
+**缺失点**（`src/passes/lower_to_cppir.py`）：
+
+| 位置 | 调用 | 问题 |
+| --- | --- | --- |
+| `:2628` `_enter_child_context` | `set_current_unit(c_name, host_name=…)` | 进入 CONTAINS 子程序时**没带 `file_id`** |
+
+`ctx.file_id` 在该 pass 里已经就位（`:722` `file_id=cur_file_id`），
+所以这是**纯粹的遗漏**，不是设计冲突。
+
+**R12 的读写不对称点共三处**，前两处已在第二次实现里补上，这一处是最后一处：
+
+1. `symbol_collector` 的声明/属性路径（已补）
+2. `call_abi_classifier` 的分类路径（已补）
+3. **`lower_to_cppir` 的降级进入路径（漏了）** ← 本次定位
+
+**这解释了 R12 两次失败的完整图景**：第一次只补了 0 处（只改读侧语义），
+第二次补了 1、2 但漏了 3，于是"进入 smake 体内做降级"时文件上下文丢失 →
+`is_param=False` → `a(i,j)` → 507 条错误。
+
+**下一次实现 R12 的清单**：三处一起补 file_id，再用三类夹具验证
+（R12 红测试 + 两个 e2e_multi 夹具 + **整个 `BLAS/TESTING` 集**）。

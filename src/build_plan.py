@@ -74,6 +74,7 @@ def resolve(cfg: dict, project_dir: Path | None = None) -> dict:
         cfg['_config_dir'] = Path(project_dir).resolve()
 
     cc = cfg.get('compile_commands')
+    cmds = []
     if cc:
         cmds = parse_compile_commands(Path(cc))
         sources = sorted({c.file for c in cmds})
@@ -90,6 +91,15 @@ def resolve(cfg: dict, project_dir: Path | None = None) -> dict:
     cfg['tree_roots'] = list(roots)
     cfg['source_to_dir'] = final_dirs(sources, roots)
     cfg['file_flags'] = file_flags
+    # `fc` is the DATABASE's answer when there is one: every entry records the
+    # compiler it ran, so a corpus described by its build does not restate it,
+    # and must not silently get a default.  (`gfortran` happens to be right
+    # for LAPACK only because LAPACK IS gfortran; an ifort corpus would have
+    # been converted as gfortran.)  This is the one place the database is
+    # parsed, so it is the one place the answer can come from.  A corpus that
+    # DOES declare `fc` is not second-guessed.
+    if 'fc' not in cfg and cmds:
+        cfg['fc'] = cmds[0].flags.compiler
     cfg.setdefault('fc', 'gfortran')
     cfg.setdefault('pipeline_args', [])
     cfg.setdefault('module_dirs', [])

@@ -209,3 +209,56 @@ def _ctx(tmp_path, cfg):
     ctx.args = Args()
     ctx.target_dir = Path(cfg['target_dir'])
     return ctx
+
+
+class TestCompilerComesFromTheDatabase:
+    """`fc` is the DATABASE's answer, not a config field or a default.
+
+    A corpus described by its compile database must not have to restate which
+    compiler it uses: every entry records it.  The config used to carry `fc`,
+    and with that field removed the value fell back to
+    ``setdefault('fc', 'gfortran')`` — which is correct for LAPACK only
+    because LAPACK happens to BE gfortran.  An ifort corpus would have been
+    silently converted as gfortran.
+    """
+
+    def _ifort_cc(self, path: Path, src: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps([{
+            'directory': str(src.parent),
+            'command': f'/opt/intel/bin/ifort -c {src}',
+            'file': str(src),
+        }]))
+
+    def test_fc_is_read_from_the_database(self, tmp_path):
+        cfg_path, target, src = _project(tmp_path)
+        cfg = json.loads(cfg_path.read_text())
+        cfg.pop('fc', None)                      # the shape after the slimming
+        cfg_path.write_text(json.dumps(cfg))
+        self._ifort_cc(target / 'compile_commands.json', src)
+
+        got = config.load_config(cfg_path)
+        assert got['fc'] == 'ifort', (
+            f"the database says ifort; a default would have said gfortran "
+            f"(got {got['fc']!r})")
+
+    def test_an_explicit_fc_still_wins(self, tmp_path):
+        """A corpus that declares `fc` is not second-guessed by the database."""
+        cfg_path, target, src = _project(tmp_path)
+        cfg = json.loads(cfg_path.read_text())
+        cfg['fc'] = 'ifort'
+        cfg_path.write_text(json.dumps(cfg))
+        _write_cc(target / 'compile_commands.json', src)   # gfortran entries
+
+        assert config.load_config(cfg_path)['fc'] == 'ifort'
+
+    def test_a_corpus_without_a_database_keeps_the_default(self, tmp_path):
+        src = tmp_path / 'src' / 'a.f'
+        src.parent.mkdir(parents=True)
+        src.write_text('      SUBROUTINE A\n      END\n')
+        cfg_path = tmp_path / 'proj.json'
+        cfg_path.write_text(json.dumps({
+            'source_dirs': [str(src.parent)],
+            'target_dir': str(tmp_path / 'build_x'),
+        }))
+        assert config.load_config(cfg_path)['fc'] == 'gfortran'

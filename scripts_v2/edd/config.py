@@ -96,7 +96,13 @@ def load_config(config_path: Path, *,
     cfg['include_dirs'] = [resolve(d) for d in cfg.get('include_dirs', [])]
     if cfg.get('compile_commands'):
         cfg['compile_commands'] = resolve(cfg['compile_commands'])
-    cfg.setdefault('fc', 'gfortran')
+    # `fc` is deliberately NOT defaulted here.  The front end is the only
+    # place the compile database is parsed, and it answers `fc` from the
+    # database's own compiler field before falling back to a default — so
+    # defaulting it here would pre-empt that answer and hand the front end a
+    # config that looks like it declared `gfortran`.  (A guard test forbids
+    # this module from parsing the database, so the answer cannot come from
+    # here either way.)  Downstream readers all run after `resolve`.
     cfg.setdefault('pipeline_args', [])
     cfg.setdefault('module_dirs', [])
     if not resolve_plan_now:

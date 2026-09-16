@@ -44,6 +44,30 @@ def et_task_prompt(stem: str, subdir: str, fail_summary: str,
 
 
 def _find_src_file(cfg: dict, stem: str) -> str:
+    """The source file a stem key names, for the error-to-test prompt.
+
+    The plan is the answer, not a directory list the plan replaced.  A corpus
+    with a compile database gets its sources FROM the database
+    (:func:`src.build_plan.resolve`), and the database also names the BUILD
+    tree — so LAPACK's generated ``_64`` mirrors are in the plan and were
+    never in any ``source_dirs``.  Walking ``source_dirs`` therefore answered
+    '' both for a corpus that (correctly) declares none and for every mirror.
+
+    ``source_dirs`` is kept as a fallback for callers that hold a raw config
+    with no resolved plan; the plan wins whenever it is present.
+    """
+    srcs = cfg.get('sources')
+    if srcs:
+        for s in srcs:
+            p = Path(s)
+            if f'{p.parent.name}/{p.name}' == stem:
+                return str(p.resolve())
+        # A bare stem may still be what a caller holds.
+        name = stem.rsplit('/', 1)[-1]
+        for s in srcs:
+            if Path(s).name == name:
+                return str(Path(s).resolve())
+        return ''
     for sd in cfg.get('source_dirs', []):
         for ext in ('.f', '.f90', '.F', '.F90'):
             p = Path(sd) / f'{stem}{ext}'

@@ -321,23 +321,6 @@ function(deepf2c_add_single NAME FORT_SRC)
     add_executable(f2c_${NAME}_cpp ${CPP_SOURCES})
     set_target_properties(f2c_${NAME}_cpp PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
-    # A GENERATED correctness matrix is judged cell-by-cell against gfortran
-    # (`deepf2c_add_generated` runs its check.py; nothing about it measures
-    # speed), and its translation unit is the biggest in the suite by
-    # construction.  Optimizing it buys nothing and costs both memory and
-    # wall clock, measured on fmtmatrix's 2.3 MB unit:
-    #
-    #     -O0  2.60 GB   37 s
-    #     -O2  2.97 GB  381 s
-    #     -O3  3.57 GB  253 s
-    #
-    # The peak is what the memory wall has to accommodate while several
-    # configs build at once, so -O0 here is what keeps the ordinary build from
-    # being killed for a reason that has nothing to do with the code under
-    # test.  Keyed on the generated-target marker, never on a test's name.
-    if(TARGET f2c_${NAME}_gen)
-        target_compile_options(f2c_${NAME}_cpp PRIVATE -O0)
-    endif()
     set_source_files_properties("${CPP_OUT}" PROPERTIES GENERATED TRUE)
     if(HAS_COMMON)
         set_source_files_properties("${GEN_DIR}/common_blocks.cpp" PROPERTIES GENERATED TRUE)
@@ -574,6 +557,25 @@ function(deepf2c_add_generated NAME GENERATOR CHECKER)
     set_source_files_properties("${CPP_OUT}" PROPERTIES GENERATED TRUE)
     set_target_properties(f2c_${NAME}_cpp PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
+    # Compile the matrix UNOPTIMIZED, and this is the only place the decision
+    # can live: a generated test is judged cell-by-cell against gfortran by its
+    # own check.py (nothing about it measures speed), while its translation unit
+    # is the biggest in the suite by construction — fmtmatrix multiplies its two
+    # authorities into 20120 cases and cc1plus goes past 2 GB on the 2.3 MB unit
+    # this produces, times the configs building at once.  Optimizing it buys
+    # nothing and costs both memory and wall clock, measured on that unit:
+    #
+    #     -O0  2.60 GB   37 s
+    #     -O2  2.97 GB  381 s
+    #     -O3  3.57 GB  254 s
+    #
+    # Putting this in `deepf2c_add_single` instead does NOT work: this function
+    # creates its own targets and never calls it, so a guard there is dead code
+    # that reads as correct.  (It was, until tests/unit/
+    # test_generated_e2e_compiles_unoptimized.py started asking CMake for the
+    # command instead of reading this file.)  Ordinary e2e tests keep their -O3
+    # via the configure, which is the control that test also pins.
+    target_compile_options(f2c_${NAME}_cpp PRIVATE -O0)
     target_include_directories(f2c_${NAME}_cpp PRIVATE "${F2C_PROJ_ROOT}/src")
     target_link_libraries(f2c_${NAME}_cpp PRIVATE m)
     add_dependencies(f2c_${NAME}_cpp f2c_${NAME}_convert)

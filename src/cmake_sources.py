@@ -141,6 +141,9 @@ _SET_COMMAND = re.compile(
 # extension is ``}``, not a name.
 _EXPANSION = '${'
 
+_F2C_INCLUDE_BEGIN = '# ── deepf2c runtime include (managed block) ──'
+_F2C_INCLUDE_END = '# ── end deepf2c runtime include ──'
+
 
 def cmake_files_naming_sources(overlay_dir: Path) -> list[Path]:
     """Every CMakeLists.txt that names a source this pass may respell.
@@ -241,6 +244,63 @@ def ensure_cxx_enabled(cmake: Path) -> None:
             '\n\n# ── deepf2c overlay: enable C++ for the generated sources ──\n'
             'enable_language(CXX)' + text[m.end():])
     cmake.write_text(text)
+
+
+def ensure_runtime_include(cmake: Path, runtime_dir: Path,
+                           extra_includes: list[Path] | None = None) -> None:
+    """Give *cmake* the headers its own converted sources include.
+
+    A CMake file that names a converted source must be compilable ON ITS OWN,
+    because that is how LAPACK reaches three of them.  ``INSTALL/`` is its own
+    ``project(TIMING Fortran)`` and ``CheckTimeFunction`` probes it with the
+    second form of ``try_compile`` — ``(RES <bindir> <srcdir> <project>
+    <target>)`` — which configures that subdirectory as a TOP-LEVEL project.
+    A nested ``project()`` does not inherit the enclosing file's
+    ``include_directories``, so the include path the overlay states once at the
+    root is invisible there and the probe's compile died on the first line:
+
+        CMakeConfigureLog.yaml:
+          Run Build Command(s): ninja -v secondtst_INT_ETIME
+          [1/5] /usr/bin/c++ -o .../second_INT_ETIME.cpp.o -c \
+                .../INSTALL/second_INT_ETIME.cpp
+          .../INSTALL/second_INT_ETIME.cpp:7:10: fatal error:
+            runtime/common.h: No such file or directory
+
+    LAPACK uses that probe to CHOOSE its timing function, so the failure moved
+    the choice: the pure-Fortran origin lands on ``TIME_FUNC=INT_ETIME`` and
+    the overlay fell through to the next candidate, ``INT_CPU_TIME``.  The
+    overlay was silently building a different configuration from the
+    reference — a comparison the whole all-cpp bisect rests on.  It also left
+    the four probed stems with no object, so ``_stem_compiled_as_cpp``
+    answered False for conversions that were fine and ``find_bad_apples``
+    aborted rather than record a clean batch.
+
+    Placed after ``project()`` for the reason :func:`ensure_cxx_enabled`
+    documents: that is the one spot both unconditional and early enough to
+    cover every target the file defines.  A file with no ``project()`` of its
+    own inherits the parent's directories, so nothing is added — the injection
+    is per-file exactly because the builds are per-file.
+    """
+    text = cmake.read_text()
+    if _F2C_INCLUDE_BEGIN in text:
+        return
+    m = re.search(r'^[ \t]*project\s*\([^)]*\)', text, re.MULTILINE)
+    if not m:
+        return
+    paths = [runtime_dir] + list(extra_includes or [])
+    spelled = ' '.join(f'"{str(p).replace(chr(92), "/")}"' for p in paths)
+    block = (f'\n\n{_F2C_INCLUDE_BEGIN}\n'
+             '# Added by deepf2c: this file names a converted source, and it\n'
+             '# may be configured on its own (try_compile), which does not\n'
+             '# inherit the enclosing include_directories.\n'
+             f'include_directories({spelled})\n'
+             f'{_F2C_INCLUDE_END}')
+    cut = m.end()
+    marker = 'enable_language(CXX)'
+    tail = text[cut:]
+    if marker in tail:
+        cut = text.index(marker, cut) + len(marker)
+    cmake.write_text(text[:cut] + block + text[cut:])
 
 
 def rewrite_fortran_sources(cmake: Path, corpus_root: Path) -> int:

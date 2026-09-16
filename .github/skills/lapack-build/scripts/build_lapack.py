@@ -64,6 +64,7 @@ from src.cmake_build import CACHE_NAME, discard_foreign_caches  # noqa: E402
 from src.cmake_sources import (  # noqa: E402
     cmake_files_naming_sources as _cmake_files_naming_sources,
     ensure_cxx_enabled as _ensure_cxx_enabled,
+    ensure_runtime_include as _ensure_runtime_include,
     is_fortran_source as _is_fortran_src,
     rewrite_fortran_sources as _rewrite_fortran_sources,
 )
@@ -394,7 +395,18 @@ def _enable_cxx_in_cmake(overlay_dir: Path,
         # A subdirectory can be its own `project(... <langs>)` (INSTALL is
         # `project(TIMING Fortran)`); it needs C++ enabled for itself.
         _ensure_cxx_enabled(cmake)
-        total += _rewrite_fortran_sources(cmake, LAPACK_ROOT)
+        rewritten = _rewrite_fortran_sources(cmake, LAPACK_ROOT)
+        total += rewritten
+        if rewritten:
+            # ... and the runtime include path for itself too, for the same
+            # reason and for one more: LAPACK probes INSTALL with a
+            # try_compile that configures it as a top-level project, so the
+            # root's include_directories are not in scope there.  Only a file
+            # that actually names a converted source gets the path — a
+            # subdirectory that converted nothing has no header to find, and
+            # every LAPACK subdirectory is its own project(), so a root-only
+            # block reaches none of them and a blanket rewrite is noise.
+            _ensure_runtime_include(cmake, RUNTIME_DIR, [overlay_dir])
     if total:
         _info(f"overlay: {total} Fortran source reference(s) point at their "
               f"converted .cpp")

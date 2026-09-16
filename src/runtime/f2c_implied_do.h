@@ -17,6 +17,7 @@
 #include <tuple>
 #include <utility>
 #include <type_traits>
+#include <vector>
 
 namespace f2c {
 
@@ -50,6 +51,54 @@ struct implied_do {
 
     implied_do(int s, int e, int st, Func f)
         : start(s), end(e), step(st), func(f) {}
+
+    // ── Materializing accessor ────────────────────────────────────
+    //
+    // An implied-DO is a GENERATOR: it holds a callable and produces values
+    // on demand, so it has no storage of its own.  Handing one to a callee
+    // therefore used to take `f2c_arg`'s fallback overload — `&val`, the
+    // address of the generator OBJECT — and the callee read an `int`, an
+    // `int` and a lambda as if they were the array.  Measured:
+    //
+    //     R = FSUM( N, SQRT( SX ) )      gfortran 10.0000 | generated 0.0000
+    //
+    // A compile error would have been the better failure; it was SILENT.
+    //
+    // `data()` materializes on first use and returns the buffer.
+    // `f2c_has_data_ptr` looks for exactly this (a member `data()` returning
+    // a pointer), so `f2c_arg` then takes its data-pointer overload for an
+    // implied-DO just as it does for `f2c::arr` — the generator's own storage
+    // now crosses the ABI instead of the generator.  The buffer lives in the
+    // object, and the relevant object is a temporary in the full-expression
+    // that contains the call, so the callee sees valid storage for exactly as
+    // long as Fortran allows it to read (same lifetime argument as the
+    // scalar `&val` overload).
+    //
+    // Disabled for a NESTED expansion (a func that returns another
+    // implied_do): its leaves are the INNER generator's values, so one buffer
+    // entry per outer iteration would be the wrong shape.  Such a call keeps
+    // the previous `&val` behaviour rather than silently inventing a layout
+    // (the SFINAE below makes `f2c_has_data_ptr` false for it).
+    using value_type = std::decay_t<decltype(std::declval<const Func&>()(0))>;
+
+    template<typename V = value_type,
+             std::enable_if_t<!is_implied_do<std::decay_t<V>>::value, int> = 0>
+    value_type* data() const {
+        if (!_materialized) {
+            _buf.clear();
+            for_each([&](auto&& v) {
+                _buf.push_back(static_cast<value_type>(v));
+            });
+            _materialized = true;
+        }
+        return _buf.data();
+    }
+
+private:
+    mutable std::vector<value_type> _buf;
+    mutable bool _materialized = false;
+
+public:
 
     // Recursively flatten and call visitor for each leaf value.  Walks in the
     // stride's own direction: an implied-DO with a negative step

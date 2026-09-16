@@ -185,13 +185,6 @@ PROG_IDO_ARG = """\
 """
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="unfixed (R17): f2c_arg(f2c::ido(...)) passes the ADDRESS OF THE "
-           "GENERATOR, not an array — implied_do has no data(), so f2c_arg "
-           "takes &val.  gfortran prints 10.0000; the generated program prints "
-           "0.0000.  Needs the implied-DO materialized into an f2c::arr at the "
-           "call site (the to_arr() precedent used for bounded slices).")
 @pytest.mark.skipif(shutil.which("gfortran") is None or shutil.which("g++") is None,
                     reason="gfortran pins the reference and g++ compiles the output")
 def test_an_elemental_expansion_passed_as_a_call_argument(tmp_path):

@@ -1634,3 +1634,39 @@ DBG classify sa: unit='check1' own=SET ownhas=True is_array=True   ×4
 
 **四次尝试、四种不同形态，全部失败。** 这已不是"还没找对改法"，
 而是**该方向与现有架构不兼容**的强证据。**已回退，树 = 门禁验证态。**
+
+
+---
+
+## R17 — 已修：`implied_do` 获得物化访问器（`data()`）
+
+**修法（只动 runtime 头，最小面）**：给 `implied_do` 加一个**物化访问器**：
+
+```cpp
+using value_type = std::decay_t<decltype(std::declval<const Func&>()(0))>;
+template<typename V = value_type,
+         std::enable_if_t<!is_implied_do<std::decay_t<V>>::value, int> = 0>
+value_type* data() const {           // 首次调用时物化，返回缓冲区
+    if (!_materialized) { _buf.clear();
+        for_each([&](auto&& v){ _buf.push_back(static_cast<value_type>(v)); });
+        _materialized = true; }
+    return _buf.data();
+}
+```
+
+**为什么这样就够**：`f2c_arg` 用 `f2c_has_data_ptr<T>` 分流——它检测的正是
+"有 `data()` 成员且返回指针"。所以 `f2c_arg(f2c::ido(...))` 从此走**数据指针**分支，
+交给被调方的是**生成器的缓冲区**而不是**生成器对象本身**。
+
+嵌套展开（lambda 返回另一个 `implied_do`）被 SFINAE 排除：其叶子是内层生成器的值，
+一层缓冲的布局是错的，那样会静默编造结构——保持旧的 `&val` 行为更好。
+
+**验证**：`tests/unit/test_elemental_conversion_intrinsic.py::
+test_an_elemental_expansion_passed_as_a_call_argument` 由 `xfail` 转 **PASS**
+（该测试与 gfortran 比对打印值：`FSUM(N, SQRT(SX))` = 10.0000）。
+全量单测 **1358 passed, 5 xfailed, 0 failed**。
+
+**R14 回退说明**：把 `REAL/DBLE/SNGL` 加入逐元素路径后**编译通过但值错**
+（35.3750 vs gfortran 130.0000）——即把"响亮的编译错误"变成"静默错值"，
+与上次判断一致地**更糟**。已回退该改动（R17 的 runtime 修复保留），
+R14 的 xfail 恢复为 strict。

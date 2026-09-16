@@ -33,6 +33,7 @@ constant table.
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -42,6 +43,225 @@ from src.hir.nodes import (
 )
 from src.intrinsics import FORTRAN_INTRINSIC_TO_C
 from src.type_mapping import split_literal_kind_suffix
+
+
+# ── The numeric MODEL, as VALUES ──────────────────────────────────
+# RADIX/DIGITS/PRECISION/RANGE/MINEXPONENT/MAXEXPONENT answer a property of
+# their ARGUMENT's type, and a constant expression needs the VALUE of that
+# answer: `2.0**ceiling((minexponent(0._wp) - 1) * 0.5_wp)` is a number the
+# source already fixed, not a runtime computation.
+#
+# Leaving the call in place is wrong twice over.  It cannot be folded (no
+# operator can consume a call), so `_resolve_binary` returns None, the
+# initializer renders empty, and param_collect_pass drops the whole
+# PARAMETER — the half of LAPACK's BLAS whose constants hit this
+# (`'tbig' was not declared in this scope`).  And a call asks the RUNTIME
+# for the type its C++ argument happens to have, which need not be the
+# argument's Fortran type: `0._wp` renders as the double literal `0.`, so
+# `f2c::model_minexponent(0.)` answers -1021 where the source, a
+# single-precision constant, means -125.
+#
+# These are the values `std::numeric_limits<T>` holds at the two widths the
+# runtime supports — the numbers src/runtime/intrinsics.h answers and
+# tests/unit/test_runtime_width_paths_compile.py pins against gfortran.
+# tests/unit/test_param_model_inquiry_fold.py pins THIS fold against the
+# same reference end-to-end, so either side drifting from gfortran fails
+# loudly instead of silently mis-scaling a norm.
+#
+# Keyed by the ARGUMENT's resolved C++ type name, and only for the real
+# widths: an INTEGER argument has a different model (``digits`` is 31, not
+# 24), and a type this table does not know — an unresolved type, or r16 —
+# must keep the call rather than answer for the wrong model.
+_MODEL_BY_TYPE = {
+    "f2c_r4": {"RADIX": 2, "DIGITS": 24, "PRECISION": 6, "RANGE": 37,
+               "MINEXPONENT": -125, "MAXEXPONENT": 128},
+    "f2c_r8": {"RADIX": 2, "DIGITS": 53, "PRECISION": 15, "RANGE": 307,
+               "MINEXPONENT": -1021, "MAXEXPONENT": 1024},
+}
+_MODEL_INQUIRIES = frozenset(
+    {"RADIX", "DIGITS", "PRECISION", "RANGE", "MINEXPONENT", "MAXEXPONENT"})
+
+# Intrinsics whose RESULT VALUE is a function of their argument's VALUE, so
+# a constant expression can be folded through them.  Only the FIRST
+# argument carries the value: the rest are KIND selectors, a compile-time
+# choice the declaration has already made — ``REAL(A, KIND)``,
+# ``INT(A, KIND)``, ``CEILING(A, KIND)`` all return A converted, whatever
+# the selector names (F2018 16.9.163).  Demanding a value for the selector
+# would fail on exactly the LAPACK shape this fold exists for, because a
+# kind selector is usually a named PARAMETER (``wp``) whose rendered form is
+# a model inquiry (``f2c::kind(1.e0)``) and therefore has no value to read.
+_VALUE_OF_FIRST_ARG: Dict[str, Any] = {
+    "REAL": float, "DBLE": float, "SNGL": float, "FLOAT": float,
+    "INT": int, "ABS": abs, "CEILING": math.ceil, "FLOOR": math.floor,
+}
+_VALUE_OF_ALL_ARGS: Dict[str, Any] = {"MAX": max, "MIN": min}
+
+
+def _numeral_value(text: Any) -> Optional[Union[int, float]]:
+    """The numeric value of an already-rendered constant, or None.
+
+    A named constant's entry in ``param_values`` is the C++ text it rendered
+    to — an integer literal (``6``), a real literal (``2.5E0``) or a call
+    (``f2c::kind(1.e0)``).  Only the literal forms carry a value; a call is
+    not a numeral and must not be guessed at, so it reports None and the
+    caller keeps its loud fallback.
+    """
+    s = str(text).strip()
+    if not s:
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        pass
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _literal_value(expr: HirLiteral) -> Optional[Union[int, float]]:
+    """The numeric value of a scalar literal, or None (CHARACTER/COMPLEX)."""
+    lit_type = (expr.lit_type or "").upper()
+    if lit_type == "INTEGER":
+        try:
+            return int(str(expr.value).strip())
+        except (ValueError, TypeError):
+            return None
+    if lit_type in ("REAL", "DOUBLE"):
+        v = _numeral_value(split_literal_kind_suffix(str(expr.value))[0])
+        return v
+    return None
+
+
+def _model_inquiry_value(name: str, expr: HirFunctionCall
+                         ) -> Optional[int]:
+    """The integer value of a MODEL inquiry call, or None when its model is
+    not one this table holds (see ``_MODEL_BY_TYPE``)."""
+    if not expr.args:
+        return None
+    first = expr.args[0]
+    inner = first.expr if isinstance(first, HirCallArg) else first
+    type_name = getattr(getattr(inner, 'cpp_type', None), 'name', '') or ''
+    model = _MODEL_BY_TYPE.get(type_name)
+    if model is None:
+        return None
+    return model.get(name)
+
+
+def _value_of(expr: Optional[HirExpr],
+              param_values: Optional[Dict[str, str]]
+              ) -> Optional[Union[int, float]]:
+    """The numeric VALUE of a constant expression, or None when unknown.
+
+    This is the FOLD's value channel, and it is deliberately separate from
+    rendering: what an expression *renders* to (``f2c::model_radix(0.)``) and
+    what it *equals* (``2``) are different questions, and arithmetic can only
+    be folded through the second.  ``_resolve_binary`` used to answer the
+    second by parsing the first (``int(lv)`` on rendered text), which works
+    only while the two coincide — so any operand that rendered as a call made
+    every operator above it unresolvable.
+
+    Every result is EXACT: Python's integers are arbitrary-precision and its
+    floats are IEEE doubles, so an integer value and a correctly-rounded
+    float value are what the C++ literal will hold.  An expression whose
+    value is not exactly determined here returns None — never a guess.
+    """
+    if expr is None:
+        return None
+    if isinstance(expr, HirLiteral):
+        return _literal_value(expr)
+    if isinstance(expr, HirVariable):
+        name = expr.name.lower()
+        if not param_values or name not in param_values:
+            return None
+        return _numeral_value(param_values[name])
+    if isinstance(expr, HirUnaryOp):
+        v = _value_of(expr.operand, param_values)
+        if v is None:
+            return None
+        return -v if expr.op.strip() == "-" else v
+    if isinstance(expr, HirBinaryOp):
+        return _binary_value(expr, param_values)
+    if isinstance(expr, HirFunctionCall):
+        return _call_value(expr, param_values)
+    return None
+
+
+def _binary_value(expr: HirBinaryOp,
+                  param_values: Optional[Dict[str, str]]
+                  ) -> Optional[Union[int, float]]:
+    """Fold a constant binary operation to its numeric value, or None.
+
+    The operator semantics are Fortran's, not Python's: ``/`` between two
+    INTEGERs is integer division (kept as floor division — the behaviour the
+    text-based fold this replaces already had, so no existing rendering
+    changes), and an INTEGER raised to a negative INTEGER is integer
+    arithmetic whose value this fold does not model at all (it returns None
+    rather than a float the source never asked for).
+    """
+    lv = _value_of(expr.left, param_values)
+    rv = _value_of(expr.right, param_values)
+    if lv is None or rv is None:
+        return None
+    op = expr.op.strip()
+    both_int = isinstance(lv, int) and isinstance(rv, int)
+    if op == "+":
+        return lv + rv
+    if op == "-":
+        return lv - rv
+    if op == "*":
+        return lv * rv
+    if op == "/":
+        if rv == 0:
+            return None
+        return lv // rv if both_int else lv / rv
+    if op == "**":
+        if both_int and rv < 0:
+            return None
+        try:
+            return lv ** rv
+        except (OverflowError, ZeroDivisionError):
+            return None
+    return None
+
+
+def _call_value(expr: HirFunctionCall,
+                param_values: Optional[Dict[str, str]]
+                ) -> Optional[Union[int, float]]:
+    """Fold an intrinsic call to its numeric value, or None.
+
+    Only the intrinsics whose value is fully determined by their arguments'
+    VALUES are folded (``_MODEL_BY_TYPE``, ``_VALUE_OF_FIRST_ARG``,
+    ``_VALUE_OF_ALL_ARGS``); everything else — including ``HUGE``/``TINY``/
+    ``EPSILON``, whose result type is the DECLARATION's rather than an
+    argument's — keeps its existing rendered form.
+    """
+    name = (expr.name or "").upper()
+    if name in _MODEL_INQUIRIES:
+        return _model_inquiry_value(name, expr)
+    if name not in _VALUE_OF_FIRST_ARG and name not in _VALUE_OF_ALL_ARGS:
+        return None
+    if not expr.args:
+        return None
+    # Only the arguments that carry the value are resolved: MAX/MIN fold
+    # over every argument, the conversion family over the first alone (its
+    # remainder is a KIND selector — see ``_VALUE_OF_FIRST_ARG``).
+    wanted = expr.args if name in _VALUE_OF_ALL_ARGS else expr.args[:1]
+    vals: List[Union[int, float]] = []
+    for a in wanted:
+        inner = a.expr if isinstance(a, HirCallArg) else a
+        v = _value_of(inner, param_values)
+        if v is None:
+            return None
+        vals.append(v)
+    try:
+        if name in _VALUE_OF_ALL_ARGS:
+            return _VALUE_OF_ALL_ARGS[name](*vals)
+        return _VALUE_OF_FIRST_ARG[name](vals[0])
+    except (OverflowError, ValueError, TypeError):
+        # A non-finite argument (FLOOR(inf) → OverflowError) has no value
+        # this fold can state exactly: fall back to the rendered call.
+        return None
 
 
 def resolve_hir_param_expr(expr: Optional[HirExpr], param_values: Optional[Dict[str, str]] = None,
@@ -227,67 +447,16 @@ def _resolve_binary(expr: HirBinaryOp, param_values: Optional[Dict[str, str]]) -
     """Resolve a constant HirBinaryOp to its folded C++ literal."""
     if _has_non_constexpr_dep(expr, param_values):
         return None
-    op = expr.op.strip()
-    lv = resolve_hir_param_expr(expr.left, param_values)
-    rv = resolve_hir_param_expr(expr.right, param_values)
-    if lv is None or rv is None:
-        return None
-    try:
-        li = int(lv)
-        ri = int(rv)
-        if op == "+":
-            return str(li + ri)
-        if op == "-":
-            return str(li - ri)
-        if op == "*":
-            return str(li * ri)
-        if op == "/":
-            return str(li // ri) if ri != 0 else None
-        if op == "**":
-            return str(li ** ri) if ri >= 0 else None
-    except (ValueError, TypeError):
-        pass
-    try:
-        lf = float(lv)
-        rf = float(rv)
-        if op == "+":
-            return str(lf + rf)
-        if op == "-":
-            return str(lf - rf)
-        if op == "*":
-            return str(lf * rf)
-        if op == "/":
-            return str(lf / rf)
-        if op == "**":
-            return str(lf ** rf)
-    except (ValueError, TypeError):
-        pass
-    return None
+    v = _binary_value(expr, param_values)
+    return None if v is None else str(v)
 
 
 def _resolve_unary(expr: HirUnaryOp, param_values: Optional[Dict[str, str]]) -> Optional[str]:
     """Resolve a constant HirUnaryOp to its folded C++ literal."""
-    op = expr.op.strip()
-    ov = resolve_hir_param_expr(expr.operand, param_values)
-    if ov is None:
+    v = _value_of(expr.operand, param_values)
+    if v is None:
         return None
-    try:
-        oi = int(ov)
-        if op == "-":
-            return str(-oi)
-        if op == "+":
-            return str(oi)
-    except (ValueError, TypeError):
-        pass
-    try:
-        of = float(ov)
-        if op == "-":
-            return str(-of)
-        if op == "+":
-            return str(of)
-    except (ValueError, TypeError):
-        pass
-    return None
+    return str(-v if expr.op.strip() == "-" else v)
 
 
 # Bit operations whose C++ runtime helper is TEMPLATED on the operand type
@@ -321,6 +490,16 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
         if p is not None:
             return "8" if p > 9 else "4"
         return None
+    # A MODEL inquiry is a property of its ARGUMENT's type, so in a constant
+    # expression it is a literal (see ``_MODEL_BY_TYPE``) — and rendering it
+    # as the runtime call would ask for whatever width the C++ literal
+    # happens to have, which is how a single-precision `minexponent(0._wp)`
+    # answered for a double.  An argument whose model this fold does not
+    # hold keeps the call, as before.
+    if name in _MODEL_INQUIRIES:
+        _mv = _model_inquiry_value(name, expr)
+        if _mv is not None:
+            return str(_mv)
     # A table entry may carry a ``{w}`` placeholder for a helper whose result
     # or operand kind is the file's DEFAULT kind (the bit family, LEN, NINT,
     # FLOOR, ...).  In a PARAMETER the width is the DECLARATION's, so it is

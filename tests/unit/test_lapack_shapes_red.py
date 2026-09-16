@@ -183,12 +183,6 @@ _PARAMETER_CONTINUED = """\
 """
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="unfixed: a PARAMETER whose initializer is CONTINUED is dropped "
-           "whole. The parser is correct (parse.json holds the complete "
-           "BinaryOp), so the loss is in lowering/emission; the single-line "
-           "PARAMETER beside it emits fine.")
 def test_continued_parameter_initializer_is_emitted(tmp_path):
     """A continued PARAMETER must be declared, like a single-line one.
 
@@ -196,6 +190,14 @@ def test_continued_parameter_initializer_is_emitted(tmp_path):
     ``WP`` (one line) declares, ``SAFMIN`` (continued) does not.  The
     emitted code then references an undeclared name — 91 error lines in the
     real build, all of them this one shape.
+
+    The continuation was never the cause: the initializer's arithmetic
+    could not be folded once an operand rendered as a call
+    (``REAL(RADIX(0._WP),WP)``, ``MINEXPONENT(0._WP)``), so the whole
+    initializer rendered empty and the PARAMETER was dropped.  The
+    single-line sibling survived only because its ``KIND(1.E0)`` needs no
+    arithmetic.  See tests/unit/test_param_model_inquiry_fold.py, which pins
+    the folded values against gfortran at both widths.
     """
     produced = _run_pipeline(tmp_path, {"shape.f90": _PARAMETER_CONTINUED})
     cpp = "\n".join(produced.values())

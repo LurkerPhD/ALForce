@@ -36,42 +36,7 @@ class ScopedSymbolTable:
         self._scopes: List[Dict[str, HirSymbol]] = [{}]  # index 0 = global
         self._scope_units: List[str] = [""]
         self._unit_scope: Dict[str, Dict[str, HirSymbol]] = {}
-        # (file_id, unit_name) → that unit's OWN scope.
-        #
-        # A unit NAME is not unique across a corpus, and ``_unit_scope`` (keyed
-        # by name alone) is deliberately MERGED when two units share one (see
-        # ``enter_scope``).  The merge is right for the existence question —
-        # a same-named unit's declarations must not REPLACE the first unit's,
-        # or the first host's locals vanish from the shared dict — but it is
-        # wrong for a TYPE question: with one shared dict a lookup reaches
-        # across, which is what let `cblat1.f`'s scalar `SA` resolve to
-        # `sblat1.f`'s `SA(10)` (four files define ``SUBROUTINE CHECK1``) and
-        # emit ``sa.data()`` on a float:
-        #
-        #     cblat1.cpp:356: error: request for member 'data' in 'sa',
-        #       which is of non-class type 'f2c_r4' {aka 'float'}
-        #
-        # Measured in benchmarks/lapack: 102 cross-file duplicate unit names
-        # (``xerbla`` in 9 files, ``header``/``check1``/``check2``/``stest``/
-        # ``itest1`` in 8 each) — the 24 isomorphic ``?blat?`` drivers make
-        # this the densest place the "names are unique" assumption breaks.
-        #
-        # So the table keeps BOTH: the merged name-keyed view (unchanged, for
-        # callers that supply no file) and this per-(file, name) view for
-        # callers that do.  Populated together in ``enter_scope``.
-        self._qualified_unit_scope: Dict[Tuple[str, str], Dict[str, HirSymbol]] = {}
         self._current_unit: Optional[str] = None
-        self._current_unit_file: Optional[str] = None  # current unit's file_id
-        # The current unit's OWN scope dict (the (file, name) entry), or None
-        # when the caller could not name a file — then reads fall back to the
-        # merged, name-keyed view.  Set by enter_scope / set_current_unit.
-        self._own_scope: Optional[Dict[str, HirSymbol]] = None
-        # The name-keyed MERGED scope for the current unit (the union across
-        # every file that defines a unit of this name).  Declarations are
-        # written to BOTH it and ``_own_scope`` when they differ, so the
-        # existence view (host-association lookups, H007) stays complete while
-        # the type view stays file-correct.
-        self._merged_scope: Optional[Dict[str, HirSymbol]] = None
         self._current_host: Optional[str] = None  # current unit's direct host
         self._host_unit: Dict[str, str] = {}  # CONTAINS child unit → host unit
         self._intrinsics: Dict[str, HirSymbol] = {}
@@ -95,51 +60,35 @@ class ScopedSymbolTable:
 
     # ── Scope management ──────────────────────────────────────────
 
-    def enter_scope(self, unit_name: str = "",
-                    file_id: Optional[str] = None) -> None:
+    def enter_scope(self, unit_name: str = "") -> None:
         """Push a new scope for *unit_name* and make it the current unit.
 
-        The per-unit scope dict keyed by the unit NAME alone is MERGED when two
-        units share a name (MYSTRAN has three CONTAINS ``GET_MAX_MIN_ABS`` in
-        different host units; a second registration must not REPLACE the first
-        unit's scope or the first host's local declarations — e.g. its ``ll`` —
-        vanish from the shared dict and H007 reports them unresolved).  That
-        merge answers "does this name exist anywhere" and is kept unchanged.
-
-        *file_id*, when the caller knows it, ALSO records this unit's own
-        scope under ``(file_id, unit_name)``.  Same-named units then resolve
-        precisely for callers that name their file (``set_current_unit(...,
-        file_id=...)``), while callers that cannot keep today's merged
-        behaviour via the fallback in ``lookup_current``.  A merged dict is
-        one shared object, so without this a lookup reaches across files — see
-        ``_qualified_unit_scope``.
+        The per-unit scope dict is keyed by the unit NAME alone (the original
+        design assumed unique unit names).  Cross-file internal subprograms
+        may share a name (MYSTRAN has three CONTAINS ``GET_MAX_MIN_ABS`` in
+        different host units); a second registration must not REPLACE the
+        first unit's scope or the first host's local declarations (e.g. its
+        ``ll``) vanish from the shared dict and H007 reports them unresolved.
+        Reuse the existing dict so declarations accumulate — the same-named
+        units never reference each other's locals (host association only
+        reaches the enclosing host), so accumulation is safe.
         """
-        name = unit_name.lower() if unit_name else ""
-        merged = self._unit_scope.get(name) if name else None
-        if merged is None:
-            merged = {}
-            if name:
-                self._unit_scope[name] = merged
-        self._scopes.append(merged)
+        existing = self._unit_scope.get(unit_name.lower()) \
+            if unit_name else None
+        if existing is not None:
+            self._scopes.append(existing)
+            self._scope_units.append(unit_name or "")
+            self._current_unit = unit_name.lower() or self._current_unit
+            return
+        self._scopes.append({})
         self._scope_units.append(unit_name or "")
-        if name and file_id is not None:
-            key = (file_id, name)
-            own = self._qualified_unit_scope.get(key)
-            if own is None:
-                own = {}
-                self._qualified_unit_scope[key] = own
-        else:
-            own = None
-        self._own_scope = own
-        self._merged_scope = merged
-        self._current_unit = name or self._current_unit
-        self._current_unit_file = file_id if file_id is not None \
-            else self._current_unit_file
+        if unit_name:
+            self._unit_scope[unit_name.lower()] = self._scopes[-1]
+        self._current_unit = unit_name.lower() or self._current_unit
 
 
     def set_current_unit(self, unit_name: Optional[str],
-                         host_name: Optional[str] = None,
-                         file_id: Optional[str] = None) -> None:
+                         host_name: Optional[str] = None) -> None:
         """Set the current unit (used by per-unit passes / lowering).
 
         *host_name* is the current unit's direct host when it is a CONTAINS
@@ -151,15 +100,6 @@ class ScopedSymbolTable:
         """
         self._current_unit = unit_name.lower() if unit_name else None
         self._current_host = host_name.lower() if host_name else None
-        # This unit's own scope, when both its name and its file are known —
-        # see _qualified_unit_scope.  Absent (None) means "fall back to the
-        # merged, name-keyed view", which is today's behaviour.
-        self._current_unit_file = file_id if file_id is not None else None
-        self._merged_scope = (self._unit_scope.get(self._current_unit)
-                              if self._current_unit else None)
-        self._own_scope = (
-            self._qualified_unit_scope.get((file_id, self._current_unit))
-            if (file_id and self._current_unit) else None)
 
     def set_host(self, child_name: str, host_name: str) -> None:
         """Record the host-association parent of a CONTAINS child unit.
@@ -269,16 +209,8 @@ class ScopedSymbolTable:
         return self._scopes[0].get(low)
 
     def lookup_current(self, name: str) -> Optional[HirSymbol]:
-        """Lookup restricted to the current unit's OWN scope.
-
-        When the caller named a file (``set_current_unit(..., file_id=...)``),
-        this reads the unit's own dict — so a same-named unit in another file
-        cannot answer.  Otherwise it falls back to the merged name-keyed view
-        (today's behaviour), since a name-only key cannot distinguish them.
-        """
+        """Lookup restricted to the current unit's scope."""
         low = name.lower()
-        if self._own_scope is not None:
-            return self._own_scope.get(low)
         if self._current_unit:
             sc = self._unit_scope.get(self._current_unit)
             if sc and low in sc:
@@ -298,10 +230,6 @@ class ScopedSymbolTable:
         return None
 
     def _current_scope(self) -> Dict[str, HirSymbol]:
-        if self._own_scope is not None:
-            return self._own_scope
-        if self._merged_scope is not None:
-            return self._merged_scope
         if self._current_unit:
             sc = self._unit_scope.get(self._current_unit)
             if sc is not None:
@@ -317,25 +245,8 @@ class ScopedSymbolTable:
     # ── Declaration ───────────────────────────────────────────────
 
     def declare_current(self, name: str, sym: HirSymbol) -> None:
-        """Declare *sym* in the current unit's scope (global if no unit).
-
-        When the unit is file-qualified, the declaration goes into BOTH the
-        unit's own scope and the name-keyed merged one.  Two views, two
-        questions: the merged scope answers "is this name declared anywhere
-        under this unit name" (host association, the H007 existence check),
-        while the own scope answers "what is it HERE" — the one a lookup that
-        knows its file must get, or a same-named unit in another file answers
-        for it (the ``sa.data()`` defect).
-        """
-        low = name.lower()
-        own = self._own_scope
-        merged = self._merged_scope
-        if own is not None:
-            own[low] = sym
-            if merged is not None and merged is not own:
-                merged[low] = sym
-            return
-        self._current_scope()[low] = sym
+        """Declare *sym* in the current unit's scope (global if no unit)."""
+        self._current_scope()[name.lower()] = sym
 
     def declare_global(self, name: str, sym: HirSymbol) -> None:
         """Declare *sym* in the global scope (scope 0)."""

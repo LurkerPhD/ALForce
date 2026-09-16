@@ -407,8 +407,7 @@ class SymbolCollectorPass(Pass):
         if hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION,
                        HirUnitKind.PROGRAM, HirUnitKind.MODULE,
                        HirUnitKind.BLOCK_DATA):
-            self._symbols.enter_scope(self._scope_name_for(hu),
-                                      file_id=hu.file_id or None)
+            self._symbols.enter_scope(self._scope_name_for(hu))
 
         # ── Register unit symbols ──
         self._register_unit_symbols(hu, uname)

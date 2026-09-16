@@ -69,6 +69,14 @@ ELEMENTAL_ARRAY_IMPLIED_DO = frozenset({
     "ASIN", "ACOS", "ATAN", "DATAN",
     "EXP", "DEXP", "LOG", "ALOG", "DLOG",
     "LOG10", "ALOG10", "DLOG10",
+    # The kind-less conversions have scalar overloads only — but REAL must NOT
+    # go through its own: `f2c::real(f2c_r8)` returns `f2c_r8` (the identity),
+    # so it keeps the WIDTH while dropping the literal type.  Fortran's default
+    # real kind comes from the file's -r4/-r8, so `REAL(dp_array)` is a
+    # NARROWING and the element written must be the default-width one.  The
+    # lowering supplies that width explicitly (conversion_cast_width below);
+    # DBLE/SNGL need no such help, their result kind is fixed.
+    "REAL", "DBLE", "SNGL",
 })
 
 # Union of both groups: the element-wise scalarization recursion inside the
@@ -340,6 +348,43 @@ TYPE_DIRECTED_INTRINSICS = {
             "f2c_r4": "f2c::min_real", "f2c_r8": "f2c::min_double",
             "f2c_r16": "f2c::min_double"},
 }
+
+# The C++ component widths the lowering's conversion cast needs to name.
+# Keyed by the runtime complex type, whose NAME carries the complex size, not
+# the component width (COMPLEX*16 = f2c_c16 = two 8-byte reals) — so the map
+# is spelled out here rather than derived by halving the rendered name.
+_COMPLEX_COMPONENT_WIDTH = {"f2c_c8": 4, "f2c_c16": 8, "f2c_c32": 16}
+
+
+def conversion_cast_width(fortran_name: str, operand_cpp_name: "Optional[str]",
+                          real_width: int) -> "Optional[int]":
+    """Target width of a kind-less conversion intrinsic, or None.
+
+    ``REAL``/``FLOAT`` convert to the OPERAND's kind by default (F2018
+    16.9.163): a COMPLEX takes its COMPONENT kind, every other numeric type the
+    kind set by ``-r4``/``-r8`` (``real_width``).  The runtime overloads cannot
+    express that — ``f2c::real(f2c_r8)`` returns ``f2c_r8``, so a caller whose
+    dummy is declared ``REAL`` read 8 bytes where it wanted 4 and printed
+    0.0000 where gfortran printed 1.5000 — so the lowering emits a
+    width-explicit cast instead.
+
+    None means "the runtime overload is already right": a same-width operand,
+    a type this table does not model, and every conversion whose result kind
+    is fixed regardless of the operand (``DBLE``/``SNGL``, whose overloads
+    already select the width the standard requires).
+    """
+    name = (fortran_name or "").upper()
+    if name not in ("REAL", "FLOAT"):
+        return None
+    key = (operand_cpp_name or "").lower()
+    component = _COMPLEX_COMPONENT_WIDTH.get(key)
+    if component is not None:
+        return component
+    if key == f"f2c_r{real_width}":
+        return None
+    if key.startswith("f2c_") or key == "int":
+        return real_width
+    return None
 
 
 def type_directed_runtime_name(fortran_name: str,

@@ -100,16 +100,6 @@ def _run(cmd, **kw):
     return subprocess.run(cmd, **kw)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="unfixed, blocked on R17: adding REAL/DBLE/SNGL to the element-wise "
-           "path makes the corpus' `DSDOT(N, REAL(SX), ...)` COMPILE — but the "
-           "expansion is f2c::ido, and f2c_arg(implied_do) hands the callee the "
-           "address of the GENERATOR object (implied_do has no data()), so the "
-           "call silently computes garbage.  Measured with the existing SQRT "
-           "path: gfortran prints 10.0000, the generated program prints 0.0000.  "
-           "A compile error is the better failure until impl-ied-DO can be "
-           "materialized into an f2c::arr at the call site.")
 @pytest.mark.skipif(shutil.which("gfortran") is None or shutil.which("g++") is None,
                     reason="gfortran pins the reference and g++ compiles the output")
 def test_elemental_conversion_intrinsic_on_a_whole_array(tmp_path):

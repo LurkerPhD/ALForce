@@ -241,6 +241,79 @@ def _is_unit_param(name: str, ctx: LowerContext) -> bool:
     return ctx.global_symbols.is_dummy_param(name)
 
 
+# The kind-less conversions whose runtime overload is NOT enough on its own —
+# ``f2c::real`` keeps its operand's WIDTH (``real(f2c_r8)`` returns
+# ``f2c_r8``), while Fortran's default real kind comes from the file's flags.
+# The lowering spells the target width for these (intrinsics.
+# conversion_cast_width) and leaves the others alone.
+KIND_LESS_CONVERSIONS = ("REAL", "FLOAT", "DBLE", "SNGL")
+
+
+def _runtime_name_of_conversion(fortran_name: str) -> str:
+    """Resolved runtime name declared for a conversion intrinsic.
+
+    Derived from ``FORTRAN_INTRINSIC_TO_C`` so the spelling lives in ONE place
+    (铁律 2 / 6c) — hand-writing the runtime name here would be a second
+    authority that drifts from the table the emitter actually uses.
+    """
+    from src.intrinsics import FORTRAN_INTRINSIC_TO_C
+    return FORTRAN_INTRINSIC_TO_C.get(fortran_name.upper(), "")
+
+
+def _conversion_fortran_name(c_name: str) -> str:
+    """The Fortran conversion *c_name* resolves to, or "".
+
+    The inverse of ``_runtime_name_of_conversion`` for the conversions whose
+    runtime overload cannot carry the kind; used by the elemental expansion,
+    which is handed the resolved name rather than the Fortran spelling.
+    """
+    if not c_name:
+        return ""
+    for fname in KIND_LESS_CONVERSIONS:
+        if _runtime_name_of_conversion(fname) == c_name:
+            return fname
+    return ""
+
+
+def _operand_cpp_type_name(expr: Any, ctx: LowerContext) -> Optional[str]:
+    """C++ fundamental type name of *expr*'s operand, or None.
+
+    The symbol's ``cpp_type`` for a named variable, else the expression's own
+    resolved ``cpp_type`` (a nested elemental call carries the arr<> type its
+    leaves share).  An array type reports its ELEMENT type: the conversion is
+    applied element-wise, so the element is what decides the result's kind.
+    """
+    from src.hir.nodes import HirVariable as _HirVar, HirCallArg as _HirCallArg
+    from src.cpp_ir.cpp_types import CppArrayType as _CAT, CppFundamentalType as _CFT
+    e = expr.expr if isinstance(expr, _HirCallArg) else expr
+    if e is None:
+        return None
+    t = None
+    if isinstance(e, _HirVar) and e.name:
+        sym = ctx.global_symbols.get(e.name.lower())
+        t = getattr(sym, 'cpp_type', None) if sym is not None else None
+    if t is None:
+        t = getattr(e, 'cpp_type', None)
+    if isinstance(t, _CAT):
+        t = t.element_type
+    return t.name if isinstance(t, _CFT) else None
+
+
+def _conversion_result_cast(name: str, operand: Any, ctx: LowerContext,
+                            call: CppExpression) -> CppExpression:
+    """Wrap a kind-less conversion in a width-explicit cast when it needs one.
+
+    ``real_cast_type_name`` is the existing authority for the kind-suffixed
+    form (``REAL(x, KIND)``) — reused here rather than re-spelled (铁律 6c).
+    """
+    from src.intrinsics import conversion_cast_width as _ccw
+    from src.abi.names import real_cast_type_name as _rctn
+    width = _ccw(name, _operand_cpp_type_name(operand, ctx), ctx.real_width)
+    if width is None:
+        return call
+    return CppFunctionCall(name=_rctn(width), args=[call], is_intrinsic=True)
+
+
 def lower_expr(expr: Optional[HirExpr],
                ctx: LowerContext) -> Optional[CppExpression]:
     """Convert a HIR expression to a CppExpression node.
@@ -2588,7 +2661,15 @@ def _lower_intrinsic_elemental_call(c_name: str, raw_args: list,
     loop_var = CppVariableRef(name="_i")
     array_size = _elemental_loop_size_expr(raw_args, ctx)
     call_args = [_elementalize_expr(a, ctx, loop_var) for a in raw_args]
-    call_expr = CppFunctionCall(name=c_name, args=call_args, is_intrinsic=True)
+    call_expr: CppExpression = CppFunctionCall(
+        name=c_name, args=call_args, is_intrinsic=True)
+    # A conversion's width goes on the LAMBDA BODY — this function renders
+    # `c_name(args)` without knowing whether an argument is an array, so the
+    # cast must be applied to the scalar element the body produces, never to
+    # the f2c::ido expansion it returns (which is not convertible).
+    call_expr = _conversion_result_cast(
+        _conversion_fortran_name(c_name),
+        raw_args[0] if raw_args else None, ctx, call_expr)
     lambda_body = CppLambdaExpr(
         capture="&",
         params=["int _i"],
@@ -2666,8 +2747,17 @@ def _elementalize_expr(expr: HirExpr, ctx: LowerContext,
                     args.append(CppLiteral(value="0", lit_type="INTEGER"))
                     continue
                 args.append(_elementalize_expr(inner, ctx, loop_var))
-            return CppFunctionCall(name=c_name or name_u, args=args,
+            call = CppFunctionCall(name=c_name or name_u, args=args,
                                    is_intrinsic=True)
+            # A nested conversion (SQRT(REAL(dp_array))) narrows its own
+            # element too — the outer loop variable reaches it unchanged, so
+            # without this the inner values stayed 8 bytes wide and the outer
+            # intrinsic read them as the narrower type.
+            if name_u in KIND_LESS_CONVERSIONS and len(expr.args) == 1:
+                _a0: Any = expr.args[0]
+                inner = _a0.expr if isinstance(_a0, _HirCallArg) else _a0
+                return _conversion_result_cast(name_u, inner, ctx, call)
+            return call
     return lower_expr(expr, ctx) or CppLiteral(value="0")
 
 
@@ -3116,6 +3206,20 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
         if expr.name.upper() == "RESHAPE" and len(args_exprs) >= 2 \
                 and isinstance(args_exprs[1], CppInitializerList):
             c_name = f"{c_name}<{len(args_exprs[1].elements)}>"
+        # A SCALAR conversion operand: the runtime's REAL overload keeps its
+        # operand's width, so the default kind's width must be spelled (see
+        # intrinsics.conversion_cast_width).  Keyed on the Fortran name and
+        # the resolved c_name, which keeps an ARRAY-valued operand out: that
+        # one returned above as an f2c::ido expansion whose lambda body
+        # already carries its cast.
+        _conv = expr.name.upper()
+        if _conv in KIND_LESS_CONVERSIONS \
+                and len(raw_args) == 1 \
+                and str(c_name) == _runtime_name_of_conversion(_conv):
+            return _conversion_result_cast(
+                _conv, raw_args[0], ctx,
+                CppFunctionCall(name=c_name, args=args_exprs,
+                                is_intrinsic=True))
         return CppFunctionCall(name=c_name, args=args_exprs, is_intrinsic=True)
     return CppFunctionCall(name=name, args=args_exprs, is_intrinsic=True)
 

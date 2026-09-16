@@ -914,12 +914,24 @@ def _stem_compiled_as_cpp(build_dir: Path, stem: str,
     rel = Path(stem)
     cpp = overlay / rel.parent / f'{rel.stem}.cpp'
     if not cpp.is_file():
-        # Fall back to a basename search only when the stem's own directory
-        # has no answer (a stem whose key does not mirror its overlay path).
-        found = _find_cpp_destination(overlay, stem)
-        if found is None:
-            return False
-        cpp = found
+        # A stem of the BUILD tree lands somewhere else.  LAPACK generates its
+        # `_64` mirrors into the build tree, and only while their input is
+        # still Fortran — once the overlay holds the base as `.cpp` the CMake
+        # helper has no Fortran input and generates no mirror.  So there is
+        # nothing at `<overlay>/<dir>/<stem>.f` to replace, and the overlay
+        # adopts the converted twin IN PLACE from the `cpp_candidates` tree it
+        # links in (see _link_cpp_candidates).  That tree is the twin's home;
+        # a corpus source's is the overlay itself.  Which one a stem uses is a
+        # property of the corpus's build, so the guard accepts either rather
+        # than re-deriving the rule and drifting from it.
+        cand = overlay / 'cpp_candidates' / rel.parent / f'{rel.stem}.cpp'
+        if cand.is_file():
+            cpp = cand
+        else:
+            found = _find_cpp_destination(overlay, stem)
+            if found is None:
+                return False
+            cpp = found
     for sib in cpp.parent.glob(f'{rel.stem}.[fF]*'):
         if sib != cpp:
             return False

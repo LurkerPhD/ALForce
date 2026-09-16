@@ -207,6 +207,8 @@
         "claude",
         "-p",
         "{prompt}",
+        "--model",
+        "CommandCode/GLM-5.3",
         "--dangerously-skip-permissions"
       ]
     },

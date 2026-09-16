@@ -1988,3 +1988,49 @@ _build_module_proc_map`），所以 `la_xisnan` 的模块过程 `SISNAN` 把这�
 R21 动的是**名字解析**，TEST 3/4 正是它的检验（NASTRAN/MYSTRAN 的跨文件过程极多），
 两处都过。单元测试 `1363 → 1366 passed`，xfail `3 → 2`
 （仓库自带的 R21 形状测试从 xfail 转正）。
+
+
+---
+
+## R22 — 已修：`EXTERNAL` 的**属性写法**被丢掉（`REAL, EXTERNAL :: X`）
+
+第 6 轮 baseline 从 8 条降到 **5 条**，其中 1 条是 R21 的**第二种写法**：
+
+```
+slaqz1.cpp:56: error: '__la_xisnan_MOD_sisnan' was not declared in this scope
+```
+
+`slaqz1.f:141-142` 用的是**属性写法**（逗号在类型之后）：
+
+```fortran
+      REAL, EXTERNAL :: SLAMCH
+      LOGICAL, EXTERNAL :: SISNAN
+```
+
+而 `sgebal.f` 用的是**语句写法**（`EXTERNAL SISNAN`）。R21 的规则读的是符号上的
+`is_external`，而该标志只由 `_collect_external_flags` 从**语句写法**设置 ——
+属性写法在这里被**整个丢掉**了（实测 `slaqz1.f` 的声明解析出来是
+`var_type='LOGICAL'`，`attributes=[]`）。
+
+**根因**：`_capture_declaration_attributes` 白名单只收
+`ALLOCATABLE/PARAMETER/INTENT/POINTER/TARGET/SAVE/PRIVATE/PUBLIC/VALUE`，
+其余属性**静默丢弃** —— `EXTERNAL` 不在名单里。
+
+**修法（两端）**：
+1. `parser.py` 的 `_capture_declaration_attributes` 增加 `EXTERNAL` 分支；
+2. `symbol_collector.py` 的 `_apply_decl_attributes` 增加 `EXTERNAL` → `is_external = True`
+   （R21 的 `module_proc_owner` 规则随即生效，无需再改）。
+
+**顺带修掉一个潜在崩溃**：改完之后 `forward_decls._extern_fwd_decls` 抛
+`KeyError: 'slamch'` —— 它用 `gs[name]`（**取值**，会抛），而 `_resolve_ret`
+本就接受 `Optional[HirSymbol]`。此前不崩只是因为 `is_external` 从来没被置上、
+这条路径压根没被走到。改成 `gs.get(name.lower())`：**缺依赖不应该中止整次转换**。
+
+**验证**：`slaqz1.cpp` 现在 3 处 `F2C_ABI_PROC(sisnan)`、0 处模块符号、
+`g++ -fsyntax-only` 0 错。红测试 `tests/unit/test_external_attribute_form.py`
+（两个断言：属性写法不得走模块符号、属性写法不得丢掉 REAL 返回类型）
+经"去掉修复→失败、加回修复→通过"验证。
+
+**这一条最能说明"计数会骗人"**：R21 修好之后错误从 8 条变成 5 条，
+但其中 1 条**并不是新伤**，而是同一个根因的另一种写法 —— 只按"错误数下降"
+判断会以为修完了。同源教训见 `symptom-count-hides-root-cause-count`。

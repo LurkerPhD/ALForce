@@ -751,6 +751,14 @@ class SymbolCollectorPass(Pass):
                 existing.is_private = True
             elif _au == "PUBLIC":
                 existing.is_public = True
+            elif _au == "EXTERNAL":
+                # ``LOGICAL, EXTERNAL :: SISNAN`` is the attribute spelling of
+                # ``EXTERNAL SISNAN`` (slaqz1.f:142) — the same declaration the
+                # statement form makes, so it must set the same flag.  Without
+                # it the name was mangled to a same-named module procedure's
+                # symbol (`__la_xisnan_MOD_sisnan`), which that module does not
+                # define; see module_proc_owner.
+                existing.is_external = True
 
     def _collect_regular_decl(self, sym: HirSymbol, flags: TypeMappingFlags,
                               kind: int, length: int,

@@ -2797,6 +2797,15 @@ class FortranParser(_ExprMixin):
                     captured_attrs.append(attr_upper)
                 elif attr_upper == "VALUE":
                     captured_attrs.append(attr_upper)
+                elif attr_upper == "EXTERNAL":
+                    # EXTERNAL is an attribute as well as a statement:
+                    # ``LOGICAL, EXTERNAL :: SISNAN`` (slaqz1.f:142) declares
+                    # the name the same way ``EXTERNAL SISNAN`` does.  Dropping
+                    # it left the symbol without is_external, so a name that a
+                    # module procedure elsewhere also uses was mangled to that
+                    # module's symbol — the same defect as the statement form,
+                    # for the `?laqz1`/`?laqz3` families.
+                    captured_attrs.append(attr_upper)
                 elif attr_upper in ("INTENT", "INTENTIN", "INTENTOUT", "INTENTINOUT"):
                     captured_attrs.append(self._capture_intent_attribute())
                     continue

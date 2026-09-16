@@ -172,7 +172,14 @@ class ForwardDeclPass(Pass):
                 # Called via CALL statement → subroutine → void return.
                 ret = "void"
             else:
-                ret = _resolve_ret(name, gs[name])
+                # ``gs[name]`` raised KeyError for an EXTERNAL name that the
+                # loaded set does not define (e.g. slaqz1.f's
+                # ``REAL, EXTERNAL :: SLAMCH`` converted without slamch.f):
+                # a missing dependency must not abort the whole conversion.
+                # ``_resolve_ret`` already takes an Optional symbol and falls
+                # back to the implicit type, which is what a bare external
+                # with no visible definition can be known by.
+                ret = _resolve_ret(name, gs.get(name.lower()))
             n_args = call_arg_counts.get(name, 1)
             # A BIND(C) procedure's linker symbol is its bare C name — the
             # declared_symbol authority must see is_bind_c here, or the

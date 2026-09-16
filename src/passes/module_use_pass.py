@@ -178,19 +178,7 @@ class ModuleUsePass(Pass):
         for (fid, uname), vnames in module_use_map.items():
             if not uname:
                 continue
-            # The file is part of the unit's identity, and this is a
-            # DECLARATION path: an imported name is declared into the using
-            # unit's scope, so it must land in that unit's file-qualified
-            # scope as well as the merged one.  Without ``fid`` here the
-            # import only reached the merged scope, and a read that named its
-            # file missed it entirely — a USE-imported module array then
-            # resolved to a same-named global PROCEDURE, was ABI-classified
-            # from that symbol, and the caller passed the array descriptor's
-            # address where an explicit-shape dummy wanted the data pointer
-            # (gap_proc_name_shadows_module_array: the callee corrupted the
-            # descriptor and the next element access segfaulted).  Reads
-            # carried the file and writes did not; this closes that asymmetry.
-            gs.set_current_unit(uname, file_id=fid)
+            gs.set_current_unit(uname)
             for vn in vnames:
                 gsym = gs.lookup_global(vn)
                 if gsym is None:

@@ -304,7 +304,7 @@ class SymbolCollectorPass(Pass):
                     vname = sym.name.lower()
                     if not vname:
                         continue
-                    _local = self._symbols.lookup_own(vname)
+                    _local = self._symbols.lookup_current(vname)
                     if _local is not None:
                         _local.is_external = True
 
@@ -407,8 +407,7 @@ class SymbolCollectorPass(Pass):
         if hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION,
                        HirUnitKind.PROGRAM, HirUnitKind.MODULE,
                        HirUnitKind.BLOCK_DATA):
-            self._symbols.enter_scope(self._scope_name_for(hu),
-                                      file_id=hu.file_id or None)
+            self._symbols.enter_scope(self._scope_name_for(hu))
 
         # ── Register unit symbols ──
         self._register_unit_symbols(hu, uname)
@@ -482,7 +481,7 @@ class SymbolCollectorPass(Pass):
             # the real symbol into the using unit's scope afterwards.
             collect_func_calls(s, call_names, gs=self._symbols)
         for cname in sorted(call_names):
-            sym = self._symbols.lookup_own(cname)
+            sym = self._symbols.lookup_current(cname)
             if sym is None:
                 # Do NOT mint an is_external scope symbol for a name that is
                 # already defined anywhere (host variable, global procedure,
@@ -509,7 +508,7 @@ class SymbolCollectorPass(Pass):
             sym.used_as_function = True
 
         for vname in sorted(collect_hir_var_names(hu.body)):
-            sym = self._symbols.lookup_own(vname)
+            sym = self._symbols.lookup_current(vname)
             if sym is not None:
                 sym.used_as_variable = True
 
@@ -535,7 +534,7 @@ class SymbolCollectorPass(Pass):
         ft_sym = (sym.fortran_type or "").upper()
         cpp_type, imp_type = self._common_member_type(
             vname, ft_sym, stmt, flags)
-        cur = self._symbols.lookup_own(vname)
+        cur = self._symbols.lookup_current(vname)
         # A unit-scope explicit type declaration (e.g. `character*8 cc`
         # before `common /g/ cc`) is authoritative for the member type.
         _eff_cpp = cpp_type
@@ -609,7 +608,7 @@ class SymbolCollectorPass(Pass):
                                  eff_cpp: Optional[CppType], eff_ft: str,
                                  stored_common_name: str) -> None:
         """Register the unit-scope COMMON symbol (per-unit dims/types)."""
-        cur = self._symbols.lookup_own(vname)
+        cur = self._symbols.lookup_current(vname)
         if cur is None:
             cur = HirSymbol(
                 name=vname, cpp_name=vname, fortran_type=eff_ft,
@@ -699,7 +698,7 @@ class SymbolCollectorPass(Pass):
             # procedure.  Only non-param EXTERNAL names are cross-unit call
             # targets → global scope.
             if vname in dummy_names:
-                _local = self._symbols.lookup_own(vname)
+                _local = self._symbols.lookup_current(vname)
                 if _local is not None:
                     _local.is_external = True
                 continue
@@ -789,7 +788,7 @@ class SymbolCollectorPass(Pass):
         # by another unit) — otherwise this unit's declaration would only
         # update the global symbol and its scope lookup would fall back to an
         # implicit type.
-        existing = self._symbols.lookup_own(vname)
+        existing = self._symbols.lookup_current(vname)
         if existing is None:
             existing = HirSymbol(name=vname, cpp_name=vname)
             self._symbols.declare_current(vname, existing)

@@ -97,6 +97,38 @@ class TestPublish:
         assert init['bad'] == ['Source/f002.f90']
         assert init['suspect'] == ['Source/f001.f90']
 
+    def test_publish_snapshots_the_baseline_checkpoint(self, tmp_path):
+        """The page's counters read the CHECKPOINT, not the init event.
+
+        The checkpoint is otherwise written per landed stem, so a run that
+        starts with every stem already PASS lands none, the file never
+        exists, and the page paints every stem "pending" with the header
+        reading clean 0 on a run that is finished and green.
+        """
+        root, ctx = _publish_fixture(tmp_path)
+        for key in list(ctx.stem_status):
+            ctx.stem_status[key] = st.STATE_PASS
+        edd_mods._progress_publish(ctx)
+
+        ckpt_path = root / webprogress.CKPT_NAME
+        assert ckpt_path.exists(), (
+            'the baseline state must be snapshotted at publish time; the '
+            'per-stem checkpoint never fires when no stem lands')
+        ckpt = json.loads(ckpt_path.read_text())
+        assert len(ckpt['clean']) == len(ctx.stem_status)
+        assert ckpt['suspect'] == []
+        assert ckpt['bad'] == []
+
+    def test_publish_checkpoint_matches_the_mixed_baseline(self, tmp_path):
+        """A partial baseline is snapshotted truthfully, not as all-or-nothing."""
+        root, ctx = _publish_fixture(tmp_path)
+        edd_mods._progress_publish(ctx)
+
+        ckpt = json.loads((root / webprogress.CKPT_NAME).read_text())
+        assert ckpt['clean'] == ['Source/f000.f90']
+        assert ckpt['bad'] == ['Source/f002.f90']
+        assert ckpt['suspect'] == ['Source/f001.f90']
+
 
 class TestStemEvents:
     def test_landing_a_stem_appends_one_batch_event(self, tmp_path):

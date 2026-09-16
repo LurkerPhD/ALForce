@@ -207,7 +207,6 @@
         "claude",
         "-p",
         "{prompt}",
-        "--verbose",
         "--dangerously-skip-permissions"
       ]
     },

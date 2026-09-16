@@ -335,7 +335,8 @@ def _run_fix(ctx) -> str:
 
 # ── progress page ─────────────────────────────────────────────
 def _progress_publish(ctx) -> None:
-    """Write the progress page + graph + a fresh event stream (once a run).
+    """Write the progress page + graph + a fresh event stream and a
+    baseline checkpoint (once a run).
 
     The EDD loop's "scope" is its whole stem population: PASS stems are the
     clean set, F2C_FAIL ones the bad set, everything else is still in flight
@@ -349,6 +350,12 @@ def _progress_publish(ctx) -> None:
     suspect = [k for k, v in ctx.stem_status.items()
                if v not in (st.STATE_PASS, st.STATE_F2C_FAIL)]
     webprogress.publish_web(ctx, suspect=suspect, clean=clean, bad=bad)
+    # The page's counters read the CHECKPOINT, and the only other writer is
+    # _progress_stem — one per stem LANDED.  A run that starts with every stem
+    # already PASS lands none, so without this the file never exists: the grid
+    # paints every stem "pending" and the header reads clean 0 on a run that is
+    # finished and green.  The baseline is a real state; snapshot it here.
+    _progress_ckpt(ctx)
 
 
 def _progress_stem(ctx) -> None:

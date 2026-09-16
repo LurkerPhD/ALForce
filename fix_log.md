@@ -263,14 +263,19 @@ R1 改善了本地路径（`ParamCollectPass` 是 #34，跑在 #28 之后，类�
 
 ## 门禁（`./regression_test.sh`）
 
-每次修改 `src/` 后必跑。当前状态：
+每次修改 `src/` 后必跑。当前状态（提交 `0ced2c07`）：
 
 | TEST | 内容 | 状态 |
 | --- | --- | --- |
 | 1 | 最小复现案例回归 | ✔ PASS |
 | 2 | 效率复现案例现状 | ✔ PASS |
 | 3 | NASTRAN95 all-C++ | ✔ PASS |
-| 4 | MYSTRAN 流程 all-C++ | 见下 |
+| 4 | MYSTRAN 流程 all-C++ | ✔ PASS |
+
+**ALL TESTS PASSED (4 passed, 0 failed, 0 status-only)**
+
+单元测试：`tests/unit` 1350 passed, 3 xfailed（= 三个已知缺口：
+R5、R6，以及 test_lapack_shapes_red.py 里另一条既有 shape）。
 
 **注意**：EDD 循环会拒绝在 `src/` 或 `tests/` 有**未提交改动**时启动
 （`scripts_v2/edd/gitguard.py`，"Uncommitted changes in critical paths"）。

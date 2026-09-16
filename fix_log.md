@@ -177,7 +177,15 @@ g++ + 与 gfortran 比对打印值，所以"能编译但值错"的那一半也�
 
 **状态**：**既有已知缺口**，不是本次改动引入。已在
 `tests/unit/test_lapack_shapes_red.py:277` 以 `xfail(strict)` 钉住。
-这是 LAPACK 构建里最大的单一类别（288 行错误）。**待做**：让两种解析一致。
+这是 LAPACK 构建里最大的单一类别（288 行错误）。
+
+**机制（新查到，给后续修的人）**：调用点的拼写由 `ctx.module_proc_map`
+（`src/passes/forward_decls.py`，一张扁平的 `名字 → 模块` 表）决定：查到
+`sisnan → la_xisnan` 就发模块拼写。而 `src/passes/forward_decls.py:96` 的注释
+自己承认了这个问题 —— 同名过程有多个时，扁平表只装得下一个。
+
+**待做**：让两种解析一致。方向是：调用方有显式 `EXTERNAL`（或无该模块的
+`USE`）时，模块拼写不得胜出。
 
 ---
 

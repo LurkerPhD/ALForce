@@ -107,25 +107,41 @@ CMakeConfigureLog.yaml:
 
 ---
 
-## 待处理（已定位，未修复）
-
-### R3 — COMPLEX PARAMETER 用实数字面量初始化
+## R3 — COMPLEX PARAMETER 用实数值初始化时丢失类型
 
 **症状**：`crotg.cpp:16: error: conversion from 'double' to 'f2c_c8' is ambiguous`
 
-**状态**：R1 之前这个文件死在更早的 `safmin`，所以这是被 R1 解封的**既有**
-缺陷，不是 R1 引入的。已定位到生成代码：
+**根因**：Fortran 的 COMPLEX 常量是**有类型**的值 —— 实数初始化式在 COMPLEX
+语境下是"实部为该值、虚部为 0"。只渲染那个标量就丢掉了声明给的类型。
+二义性只是这个丢失在此处的**表现形式**：`f2c_c8` 同时有 `(int)` 与
+`(f2c_r4, f2c_r4=0)`，`double` 到两者是**等秩**的一次标准转换，所以编译不过；
+换个构造函数不二义的地方，同一个丢失就会变成**值错但能编译**。
+
+两条路径都中招，且是折叠里两个不同分支：
 
 ```cpp
-static f2c_c8 czero = 0.0;      // 源：complex(wp), parameter :: czero = 0.0_wp
+static f2c_c8 czero = 0.0;      // 实数 LITERAL：czero = 0.0_wp
+static f2c_c8 chalf = 0.5;      // 命名 REAL 常量引用：chalf = rhalf
 ```
 
-`f2c::c8` 同时有 `c8(int)` 与 `c8(f2c_r4, f2c_r4=0)`，`double` 到两者
-rank 相同 → 二义。**待做**：红测试 + 根因修复（考虑 `_value_of`/
-`literal_to_cpp` 的 COMPLEX 目标类型处理）。
+**修复**：`_as_complex`（单一 helper，两条分支共用）；包装类型名由声明自身的
+类型决定（`_complex_type_name`），与 `FORTRAN_INTRINSIC_TO_C` 里 `{w}` 占位符
+读的是同一个权威。
+
+**性质**：R1 解封的**既有**缺陷 —— `crotg` 以前更早死在未声明的 `safmin` 上，
+根本没走到这一行。
+
+**红测试**：`tests/unit/test_param_complex_from_real.py` —— 真实 pipeline +
+g++ + 与 gfortran 比对打印值，所以"能编译但值错"的那一半也过不了。
+
+**提交**：`a247beeb`
+
+---
+
+## 待处理（已定位，未修复）
 
 ### R4 — 数值 DIFF（批次 016，未隔离）
 
 **症状**：`BENCHMARK FAILED: 36 ctest test(s) failed; 77 LAPACK other error(s)`，
-二分报 `DIFF (unknown)`。R1 之前该批次死在编译阶段，所以这也是被解封的既有差异。
-**待做**：等二分隔离到单 stem，再判断是转换缺陷还是基准噪声。
+二分报 `DIFF (unknown)`，正在逐层拆分。R1 之前该批次死在编译阶段，所以这也是
+被解封的既有差异。**待做**：等二分隔离到单 stem，再判断是转换缺陷还是基准噪声。

@@ -120,16 +120,22 @@ def _numeral_value(text: Any) -> Optional[Union[int, float]]:
 
 
 def _literal_value(expr: HirLiteral) -> Optional[Union[int, float]]:
-    """The numeric value of a scalar literal, or None (CHARACTER/COMPLEX)."""
+    """The numeric value of a scalar literal, or None (CHARACTER/COMPLEX).
+
+    The KIND suffix is stripped through the same authority the REAL branch
+    uses.  An integer literal's ``value`` is its SOURCE text, so ``2_8`` is
+    plain ``2`` with kind 8 — reading it whole gives 28, which would fold
+    ``2_8 + 1`` to ``29``.  (The previous text-parsing fold returned None
+    there, so this is a case where the value channel must be at least as
+    careful as the rendering it replaced.)
+    """
     lit_type = (expr.lit_type or "").upper()
     if lit_type == "INTEGER":
-        try:
-            return int(str(expr.value).strip())
-        except (ValueError, TypeError):
-            return None
+        text, _kind = split_literal_kind_suffix(str(expr.value).strip())
+        v = _numeral_value(text)
+        return int(v) if isinstance(v, float) and v.is_integer() else v
     if lit_type in ("REAL", "DOUBLE"):
-        v = _numeral_value(split_literal_kind_suffix(str(expr.value))[0])
-        return v
+        return _numeral_value(split_literal_kind_suffix(str(expr.value))[0])
     return None
 
 

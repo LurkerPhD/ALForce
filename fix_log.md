@@ -164,12 +164,97 @@ g++ + 与 gfortran 比对打印值，所以"能编译但值错"的那一半也�
 
 ---
 
-## 待处理（已定位，未修复）
+## R5 — 裸 EXTERNAL 名与模块过程重名（已知，288 行错误）
 
-### R5 — 数值 DIFF（批次 016，未隔离）
+**症状**：`slapy2.cpp:30: error: '__la_xisnan_MOD_sisnan' was not declared`
+（另有 `disnan.cpp:18: 'dlaisnan_' was not declared`）。
 
-**症状**：`BENCHMARK FAILED: 36 ctest test(s) failed; 77 LAPACK other error(s)`，
-二分报 `DIFF (unknown)`，正在逐层拆分。R1 之前该批次死在编译阶段，所以这也是
-被解封的既有差异。**待做**：等二分隔离到单 stem，再判断是转换缺陷还是基准噪声。
-（当前正在跑的 sweep 是在多次 `src/` 改动**中途**跑的，批次状态是混合的；
-需要在当前提交上重跑一次干净的。）
+**根因**：LAPACK 有两个 SISNAN：`SRC/sisnan.f`（普通 external，mangled
+`sisnan`）与 `SRC/la_xisnan.F90`（模块 LA_XISNAN 的模块过程，mangled
+`__la_xisnan_MOD_sisnan`）。无 `USE` 的调用方（所有测试驱动：
+`EXTERNAL LSAME, SCASUM, SISNAN, SLAMCH`）把 **CALL 解析成模块拼写**、把
+**INCLUDE 解析成普通 external 的头文件**，两种解析不一致，调用没有声明。
+
+**状态**：**既有已知缺口**，不是本次改动引入。已在
+`tests/unit/test_lapack_shapes_red.py:277` 以 `xfail(strict)` 钉住。
+这是 LAPACK 构建里最大的单一类别（288 行错误）。**待做**：让两种解析一致。
+
+---
+
+## R6 — 模块 PARAMETER 的 MODEL 查询初始化式无法内联
+
+**症状**：`slartg.cpp:28: error: 'ssafmin' was not declared in this scope`
+
+**根因**：`la_constants.f90` 的 `ssafmin = real(radix(0._sp),sp)**max(...)`
+经 `USE ... only: safmin=>ssafmin` 导入后**没有内联**，消费者直接引用了模块的
+原始名字。模块 PARAMETER 没有链接符号（转换后的模块把它发成 `constexpr`，
+即内部链接），所以内联是唯一正确的渲染方式。
+
+**已隔离到初始化式的"形状"**，不是模块路径、也不是 rename 子句：
+
+| 初始化式 | 是否内联 |
+| --- | --- |
+| `sone = 1.0_sp`（字面量） | ✅ |
+| `a_cont = 1.0_sp + 2.0_sp`（续行） | ✅ |
+| `ssafmin = real(radix(0._sp),sp)**max(...)`（MODEL 查询） | ❌ |
+
+**机制**（探针实测，比初版判断更准确）：折叠发生在 `ModuleUsePass` 里
+（`_hir_param_init_to_cpp`，被 `_build_converted_module_exports` 调用），
+而那条路径拿到的表达式树**每个节点都没有类型**：
+
+```
+HirBinaryOp ct=None op=**
+  HirFunctionCall ct=None call=real
+        HirFunctionCall ct=None call=radix
+              HirLiteral ct=None lit=REAL:'0._sp' kind=0   <- 实参无类型
+        HirVariable ct=None var=sp
+```
+
+原因在流水线**顺序**：
+
+| 顺序 | Pass | 作用 |
+| --- | --- | --- |
+| #23 | `ModuleUsePass` | 折叠模块 PARAMETER 初始化式（**需要类型**） |
+| #28 | `ExprTypeResolutionPass` | 给每个 HIR 表达式盖上语义类型 |
+
+折叠跑在盖类型**之前**。而 #28 的 `requires` 里就有 `module_rename_map` /
+`external_module_use` —— 那正是 #23 的产物，所以**不能**把 #28 提前到 #23 之前，
+存在循环依赖。实测把 #28 塞进那条派生的迷你链（`_derive_native_modules`）也没用：
+这个用例走的是**已转换模块**路径（`_build_converted_module_exports`），根本不经过
+那个方法。
+
+**性质**：这是我 R1 改动**引入的新依赖** —— 原先的文本解析折叠不需要类型。
+R1 改善了本地路径（`ParamCollectPass` 是 #34，跑在 #28 之后，类型齐全），
+但模块路径跑得更早，所以 MODEL 折叠在那里拿不到宽度。
+
+**正解方向**（留给后续，不是本轮）：把「已导入 PARAMETER 值的渲染」**推迟**到
+#28 之后 —— 即 `ModuleUsePass` 只记录该常量的形态，等类型齐全后由后面的 pass
+（或它自己的一个后置阶段）再折叠。这是设计改动，不是补丁。
+
+**为什么不先修**：单看这条常量，`ssafmin` 与其实参恰好同宽，直接用声明的类型
+回答就能"修好"；但实参宽度与声明宽度不一致时那会**静默猜错宽度**，比现在这个
+响亮的编译错误更糟。
+
+
+**红测试**：`tests/unit/test_module_param_model_inquiry.py`（`xfail(strict)`，
+与 `test_lapack_shapes_red.py` 的约定一致）。
+
+**提交**：`36134f7c`（pin 为已知缺口）
+
+---
+
+## 门禁（`./regression_test.sh`）
+
+每次修改 `src/` 后必跑。当前状态：
+
+| TEST | 内容 | 状态 |
+| --- | --- | --- |
+| 1 | 最小复现案例回归 | ✔ PASS |
+| 2 | 效率复现案例现状 | ✔ PASS |
+| 3 | NASTRAN95 all-C++ | ✔ PASS |
+| 4 | MYSTRAN 流程 all-C++ | 见下 |
+
+**注意**：EDD 循环会拒绝在 `src/` 或 `tests/` 有**未提交改动**时启动
+（`scripts_v2/edd/gitguard.py`，"Uncommitted changes in critical paths"）。
+第一次跑 TEST 4 失败就是这个原因，不是回归 —— 当时新写的红测试还没提交。
+所以流程是：**先提交，再跑门禁**。

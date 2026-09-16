@@ -179,23 +179,28 @@ g++ + 与 gfortran 比对打印值，所以"能编译但值错"的那一半也�
 `tests/unit/test_lapack_shapes_red.py:277` 以 `xfail(strict)` 钉住。
 这是 LAPACK 构建里最大的单一类别（288 行错误）。
 
-**机制（新查到，给后续修的人）**：调用点的拼写由 `ctx.module_proc_map`
-（`src/passes/forward_decls.py`，一张扁平的 `名字 → 模块` 表）决定：查到
-`sisnan → la_xisnan` 就发模块拼写。而 `src/passes/forward_decls.py:96` 的注释
-自己承认了这个问题 —— 同名过程有多个时，扁平表只装得下一个。
+**机制（已查到两端，给后续修的人）**：两处独立地回退到那张扁平表，所以**必须
+同时改**，否则两边拼写又会不一致：
 
-**正解方向**（已定位到具体机制）：代码里**已经**有一个专门用来消歧的结构 ——
-`alias_owners`（`forward_decls.py:96`，`_alias_target_fwd_decls`），它为
-`USE, ONLY: alias => name` 这种通过 rename 消歧的引用按文件记录了
-"原始名 → 它在此文件里解析到哪些模块"。R5 的调用方**没有** `USE`，只有
-`EXTERNAL SISNAN`，所以 `alias_owners` 是空的，扁平表胜出。
+| 端 | 位置 | 行为 |
+| --- | --- | --- |
+| 调用点 | `src/lowering/expr_hir.py:476`（`_module_owner_for`） | `resolve_rename` 之后 `module_proc_map.get(name, "")` |
+| 前向声明 | `src/passes/forward_decls.py:187`（`_extern_fwd_decls`） | `emit_abi_fwd_decl(..., mod_name=module_proc_map.get(name, ""))` |
 
-修法应该是：**调用方显式声明了 `EXTERNAL name` 时，模块拼写不得胜出**
-（F2018：EXTERNAL 声明的是外部过程；除非该模块被 use-associated，否则它不指
-模块过程）。作用域符号上有 `is_external` 可用（`_is_void_ptr_param` 就在用）。
+`forward_decls.py:96` 的注释自己承认了这个限制：同名过程有多个时，扁平表只装得
+下一个。**已有的消歧机制**是 `alias_owners` / `module_rename_owner`
+（`_alias_target_fwd_decls`、`expr_hir.py:465`），但它只覆盖
+`USE, ONLY: alias => name` 这种通过 rename 消歧的引用。R5 的调用方**没有**
+`USE`，只有 `EXTERNAL SISNAN`，所以两张表都是空的，扁平表胜出。
+
+**正解方向**：F2018 —— 一个名字被声明为 `EXTERNAL` 时，它指的是外部过程；除非
+该模块被 use-associated，否则不指模块过程。所以规则应是：**该 unit 显式声明了
+`EXTERNAL name` 时，`module_proc_map` 的答案不得胜出**（作用域符号上有
+`is_external` 可用，`_is_void_ptr_param` 就在用）。两端都要加同一个判断。
 
 **注意**：这动的是核心名字解析，影响面大（288 行错误的来源），必须红测试先行、
-小步验证，不能顺手改。
+小步验证，不能顺手改。**红测试已经存在** —— `test_lapack_shapes_red.py` 的
+shape 3，修好后把它从 `xfail` 转正即可，不需要新写。
 
 ---
 

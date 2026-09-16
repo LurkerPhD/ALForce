@@ -1670,3 +1670,33 @@ test_an_elemental_expansion_passed_as_a_call_argument` 由 `xfail` 转 **PASS**
 （35.3750 vs gfortran 130.0000）——即把"响亮的编译错误"变成"静默错值"，
 与上次判断一致地**更糟**。已回退该改动（R17 的 runtime 修复保留），
 R14 的 xfail 恢复为 strict。
+
+
+---
+
+### 门禁记录：R17 之后（提交 `42910b8f`）
+
+| TEST | 内容 | 状态 |
+| --- | --- | --- |
+| 1 | 最小复现案例回归 | ✔ PASS |
+| 2 | 效率复现案例现状 | ✔ PASS |
+| 3 | NASTRAN95 all-C++（1846 文件） | ✔ PASS |
+| 4 | MYSTRAN 流程 all-C++（1964 文件） | ✔ PASS |
+
+**ALL TESTS PASSED (4 passed, 0 failed, 0 status-only)**
+
+**这一轮门禁跑了 4 次才拿到干净结果，两次失败都不是代码问题，值得记下来**：
+
+| 第几跑 | 结果 | 原因 |
+| --- | --- | --- |
+| 1 | ✘ TEST 1：2 DIFF（均 `[i8_ifort]`） | **我和自己并发**：以为旧 gate 死了，又起了一个，两份共用 `build_test_v2_i8_ifort/`；而 `gap_unf_fortran_open` 会在工作目录写 1300 万条记录的 `d.dat`，两份进程互相读对方的残缺文件。第 2 跑在同一棵树上 TEST 1 全过，即证。 |
+| 2 | 进程消失，无裁决 | 启动方式是 `nohup … &`，gate 变孤儿（该次 TEST 3 的实质已通过：NASTRAN build OK / 1846 stems PASS / benchmark OK，只是没来得及打印裁决） |
+| 3 | 进程消失，无裁决 | 同上（同样的孤儿启动方式，同样死在 TEST 3 EDD 之后） |
+| 4 | ✔ 4/4 | 把 gate 作为后台任务的**前台进程**启动，生命周期归任务所有 |
+
+**教训（操作层，与代码无关）**：
+1. **门禁不要并发跑**，判"是不是真回归"之前先确认只有一份在跑。
+2. 启动长任务不要用 `nohup … &`（Bash 调用瞬间返回 → 任务变孤儿）；用
+   `run_in_background` 让 gate 成为该任务的前台进程。
+3. 判门禁结果一律**读日志里的 `PASSED`/`FAILED`**，不看进程退出码 ——
+   第 2/3 跑的启动命令都报了 "completed (exit code 0)"，而 gate 其实没跑完。

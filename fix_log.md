@@ -793,7 +793,63 @@ gfortran 接受。deepf2c 把它原样发成 `f2c::real(sx)`（`sx` 是 `f2c::ar
 生成：`r = f2c::real(F2C_ABI_PROC(sdot)(f2c_arg(n), f2c_arg(f2c::real(sx))));`
 —— `f2c::real(sx)` 无重载（`sx` 是数组视图）。
 
-**状态**：已诊断 + 已复现，待修（不在本轮）。
+**状态**：已诊断 + 已复现。**修法试过又撤回**，原因见下（R17）。
+
+---
+
+## R17 — `f2c_arg(f2c::ido(...))` 把**生成器对象**交给了被调方
+
+**这是 R14 修法的前置阻塞项，且比 R14 本身更严重。**
+
+**实证**（用**既有**的 `SQRT` 路径，与我的 R14 改动无关）：
+
+```fortran
+      R = FSUM( N, SQRT( SX ) )      ! FSUM 的哑元是数组
+```
+
+生成：`F2C_ABI_PROC(fsum)(f2c_arg(n), f2c_arg(f2c::ido(1, 4, [&](int _i){ return std::sqrt(sx[(_i-1)]); })));`
+
+| | 输出 |
+| --- | --- |
+| gfortran | `10.0000` |
+| deepf2c 生成程序 | **`0.0000`** |
+
+**机制**（`src/runtime/common.h:945` 起）：`f2c_arg` 有两条路径——
+
+```cpp
+// 有 data() 的（f2c::arr / slice_proxy …）→ 取数据指针   ✔
+// 没有的 → 取这个临时对象自身的地址
+template<... !f2c_has_data_ptr<D> ...> inline void* f2c_arg(T&& val) {
+    return const_cast<void*>(&val);        // ← implied_do 没有 data()
+}
+```
+
+而 `implied_do`（`f2c_implied_do.h:47`）是**惰性生成器**：只有 `for_each(Visitor)`，
+没有 `data()`/`capacity()`。于是交给被调方的是**生成器对象自己的地址**，被调方
+按数组去读它 → 全错。
+
+**为什么没在语料里爆出来**：`f2c::sum(ido(...))` 会**编译不过**（`sum` 要 `data()`
+/`capacity()`），所以在被构建的语料里，这个形状此前都是**响亮的编译失败**。
+R14 的 4 处 `REAL(SX)` 恰好是**传给 `DSDOT` 的实参**（`REAL(DSDOT(N, REAL(SX), …))`），
+一旦 R14 改成走 ido，它们就会从"编译失败"变成"**编译通过但静默算错**"。
+
+**这正是本项目反复要挖的那类转换**（响亮失败 → 静默错值），所以**试过的 R14 修法
+已撤回**（`git checkout src/lowering/expr_hir.py`）。
+
+**R14 的正确修法必须先解决 R17**，二选一：
+
+1. 给 `implied_do` 一个**物化**路径：调用点遇到 `ido` 实参时先 `to_arr()`
+   落到 `f2c::arr`（拥有所有权、有 `data()`），再 `f2c_arg`。
+   （`expr_hir` 里对"有界切片"已有同类物化先例：`to_arr()`。）
+2. 让 `f2c_arg` **识别** `implied_do` 并拒绝/物化，使其不能静默取错指针。
+
+方向 1 更贴近既有机制（切片物化），且能同时修好 `SQRT(SX)` 作为实参这条既有缺陷。
+
+**红测试**：`tests/unit/test_elemental_conversion_intrinsic.py` **已就位**（按语料形状：
+`REAL/DBLE` 数组实参传给数组哑元，与 gfortran 比**打印值**）——它对 R14 是红的，
+且修好 R17 之前**不该**变绿。另需补一条 `SQRT(SX)` 作为实参的用例（R17 的独立证据）。
+
+**性质**：**既有缺陷**，非本轮引入；但它是 R14 的前提。
 
 ### R8 的独立验证（含一处措辞纠正）
 

@@ -805,6 +805,19 @@ class SymbolCollectorPass(Pass):
         if sym.is_array and not existing.is_array:
             existing.is_array = True
             existing.dimensions = sym.dimensions
+        # The declaration's PARAMETER value belongs to the symbol exactly as its
+        # type and array-ness do.  This function declares the symbol FIRST and
+        # syncs the declaration's facts onto it, so a field that is not synced
+        # is absent from the table — while the emitter, which reads the HIR
+        # declaration, still carries it.  Dropping this one made the two
+        # disagree: ``integer, parameter :: wp = 4`` emitted its initializer
+        # but answered None to every table lookup that resolves a named
+        # constant, so ``real(m, wp)`` never folded to its kind cast and left
+        # ``wp`` in the emitted C++ with nothing declaring it.  The USE-imported
+        # path (``module_use_pass``) already carried the value, which is why an
+        # imported constant worked and a local one did not.
+        if sym.init_value is not None and existing.init_value is None:
+            existing.init_value = sym.init_value
         self._apply_decl_attributes(existing, attributes)
         for _a in attributes:
             _au = _a.upper()

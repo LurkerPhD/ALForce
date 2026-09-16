@@ -1599,3 +1599,38 @@ DBG arrayref a: unit='smake' file=None dummy=False cpp=CppArrayType   ×29
 而不是让符号表换答案。这条路不触碰合并作用域，破坏面可控。
 
 **状态**：R12 未修，测试保持 `xfail(strict)`，树 = 门禁验证态（`BLAS/TESTING` 10 条）。
+
+
+---
+
+## R12 第四次尝试（**纯增量**形态）：仍是无效改动，已回退
+
+**思路（比 v1–v3 克制得多）**：既然 v1–v3 失败都源于改动 `lookup_current` 的**语义**
+（以及 `lower_to_cppir` 的单元进入点），这次只做**纯增量**：
+
+- `_qualified_unit_scope[(file_id, unit_name)]` 新表，**只被 `lookup_own` 读取**
+- **`lookup_current` 语义一字未动**（仍是合并视图）
+- **`lower_to_cppir` 一字未动**
+- 只让 ABI 分类器改问 `lookup_own`（该处正是缺陷现场）
+
+**结果**：`BLAS/TESTING` 集 **10 条 —— 与基线完全相同**，即**没有任何回归**
+（这是四次尝试里唯一一次不倒退的），但 **R12 本身也没修**：
+`cblat1` 仍发 `sa.data()`。
+
+**探针定位了为什么无效**：
+
+```
+DBG classify sa: unit='check1' own=SET ownhas=True is_array=True   ×4
+```
+
+`check1` 的 own 作用域**存在且含 `sa`**，但拿到的是 **`is_array=True`（数组那个）**。
+即使修掉了 `enter_scope` 里"只有第一个文件才创建 qualified 作用域"的 bug
+（第二个文件的同名单元此前**根本没有** own 表），结果依旧。
+
+**结论**：`declare_current` 写入 own 表的**时机**与分类器读取时**不是同一个作用域对象**——
+声明发生时的 `_own_scope` 与读取时的 `(file_id, unit_name)` 指向不同字典。
+要修就得让"当前文件"在**所有声明路径**上都是可靠的，而这又回到 v3 那条路
+（会破坏声明可见性）。
+
+**四次尝试、四种不同形态，全部失败。** 这已不是"还没找对改法"，
+而是**该方向与现有架构不兼容**的强证据。**已回退，树 = 门禁验证态。**

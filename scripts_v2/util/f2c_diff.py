@@ -19,6 +19,8 @@ _DEFAULT_BUILD_DIR = os.path.normpath(os.path.join(
 
 # ── Intel oneAPI environment setup (required for ifort-linked executables) ──
 _INTEL_ENV = None
+# Set from --expect-exit when given; None means "read the source marker".
+_ARGS_EXPECT_EXIT = None
 
 def _get_intel_env() -> dict:
     global _INTEL_ENV
@@ -98,29 +100,29 @@ def save_diff(name: str, diffs: list, fort_exe: str, cpp_exe: str, fc: str):
             if not os.path.isfile(dst) or os.path.getsize(src) != os.path.getsize(dst):
                 shutil.copy2(src, dst)
 
-def run_exe(path: str, timeout: int = 60) -> tuple[bool, str]:
-    """Run an executable; (ok, output).
+def run_exe(path: str, timeout: int = 60, expect: int = 0) -> tuple[bool, str]:
+    """Run an executable; (ok, stdout).
 
-    A NON-ZERO EXIT IS A FAILURE.  The previous version returned True
-    unconditionally and folded stderr into the text it compared, on the
-    theory that "some programs produce valid output before crashing".  That
-    made a crash invisible to this judge, in the worst possible way:
+    WHAT A TEST'S EXIT STATUS MEANS.  The status a test ends with is part of
+    what it asserts, and it is per test: `STOP 2345` terminates deliberately
+    and exits 41, `STOP 'Break'` exits 0, and an ordinary program exits 0.  So
+    the expected status is declared by the test (an ``F2C_EXPECT_EXIT n``
+    marker in its source, threaded here as *expect*) and defaults to 0.
 
-      * a program that aborts midway still produced output, so the diff it
-        was compared against could pass;
-      * stderr became part of the compared text, so two DIFFERENT crashes
-        whose exception messages resembled each other compared as EQUAL —
-        verified: a reference exiting 134 and a generated binary exiting 139
-        with similar stderr compared as match=True.
+    A CRASH IS STILL A FAILURE, and this must not be loosened to get the
+    above.  A program killed by a signal has produced no record, and Python
+    reports that as a NEGATIVE status (SIGABRT -> -6, SIGSEGV -> -11), which
+    can never equal an expected status — expected values are non-negative.  So
+    two crashes can never compare as equal, whatever the marker declares.  That
+    is the hole closed by 22613f33 ("a crashed program is a FAILURE, not output
+    to compare"), kept closed.
 
-    A crashed program has not produced a record, so there is nothing to
-    compare: the caller must see the failure.  stderr is no longer folded
-    into the output — it is diagnostics, not the program's stdout record.
-
-    Found by moving a unit test that asserts "the generated program does not
-    abort" (R26-12: an uncaught std::invalid_argument from the list-directed
-    formatter) into tests/e2e_single, where the assertion became a string
-    comparison that a crash satisfies.
+    stderr is NOT part of the record.  It is an implementation detail of the
+    compiler and runtime that deepf2c does not reproduce: for `STOP 2345`
+    gfortran writes "STOP 2345" and ifort writes "2345".  Comparing it would
+    demand byte-identical diagnostics, and folding it into the text would let
+    two different crashes compare equal whenever their messages resemble each
+    other.  stdout is what the program produced; stderr is diagnostics.
     """
     env = os.environ.copy()
     intel = _get_intel_env()
@@ -132,11 +134,16 @@ def run_exe(path: str, timeout: int = 60) -> tuple[bool, str]:
         p = subprocess.run([path], capture_output=True,
                            timeout=timeout, stdin=subprocess.DEVNULL, env=env)
         out = p.stdout.decode('utf-8', errors='replace')
-        if p.returncode != 0:
-            err = ''
-            if p.stderr:
-                err = p.stderr.decode('utf-8', errors='replace').strip()
-            detail = f'abnormal exit {p.returncode}'
+        err = ''
+        if p.stderr:
+            err = p.stderr.decode('utf-8', errors='replace').strip()
+        if p.returncode < 0:
+            detail = f'killed by signal {-p.returncode}'
+            if err:
+                detail += ': ' + err.splitlines()[0][:200]
+            return False, detail
+        if p.returncode != expect:
+            detail = f'exit {p.returncode}, expected {expect}'
             if err:
                 detail += ': ' + err.splitlines()[0][:200]
             return False, detail
@@ -242,6 +249,39 @@ def _cache_looks_bad(text: str) -> bool:
     """True when cached Fortran output is actually a runtime failure text."""
     return any(p in text for p in _BAD_CACHE_PATTERNS)
 
+# ── F2C_EXPECT_EXIT: the exit status a test asserts ──────────────────────
+# Written as a comment marker in the test source, the same way NEEDS_* is:
+#   ! F2C_EXPECT_EXIT 41     (STOP 2345)
+# Read here rather than passed on the command line so the assertion lives
+# next to the program that makes it, and a copy of a test carries it along.
+_EXPECT_RE = re.compile(r'F2C_EXPECT_EXIT\s+(\d+)')
+
+def read_expected_exit(name: str) -> int:
+    """The source-declared exit status for *name*, or 0.
+
+    Looks in tests/e2e_single (and e2e_multi) for a file whose stem is *name*.
+    A test that does not declare one asserts the default, a clean exit 0.
+    """
+    if _ARGS_EXPECT_EXIT is not None:
+        return _ARGS_EXPECT_EXIT
+    root = _test_dir()
+    for sub in ("e2e_single", "e2e_multi"):
+        d = os.path.join(root, "tests", sub)
+        if not os.path.isdir(d):
+            continue
+        for fn in os.listdir(d):
+            stem = fn.rsplit('.', 1)[0]
+            if stem != name:
+                continue
+            try:
+                with open(os.path.join(d, fn), errors='replace') as f:
+                    m = _EXPECT_RE.search(f.read())
+            except OSError:
+                continue
+            if m:
+                return int(m.group(1))
+    return 0
+
 def main():
     p = argparse.ArgumentParser(description="DeepF2C diff runner")
     p.add_argument("--name", required=True, help="Test name")
@@ -249,13 +289,19 @@ def main():
     p.add_argument("--build-dir", default=_DEFAULT_BUILD_DIR,
                    help="Build directory (default: %(default)s)")
     p.add_argument("--int8", action="store_true", help="INTEGER is 8 bytes (Fortran -i8)")
+    p.add_argument("--expect-exit", type=int, default=None,
+                   help="Override the exit status this test asserts.  Default: "
+                        "the source's F2C_EXPECT_EXIT marker, else 0.  A signal "
+                        "death fails whatever this says.")
     args = p.parse_args()
-    global _ARGS_BUILD_DIR
+    global _ARGS_BUILD_DIR, _ARGS_EXPECT_EXIT
     _ARGS_BUILD_DIR = args.build_dir
+    _ARGS_EXPECT_EXIT = args.expect_exit
 
     fort_exe = resolve_fort_exe(args.name, args.fc)
     cpp_exe  = resolve_cpp_exe(args.name)
     int8_suffix = "_i8" if args.int8 else "_i4"
+    expected_exit = read_expected_exit(args.name)
 
     # Get Fortran output: from cached .txt (a verified PASS reference) or
     # by running the Fortran executable.  A cache that looks like a runtime
@@ -268,13 +314,21 @@ def main():
             out_f = f.read()
         if _cache_looks_bad(out_f):
             out_f = None
+
+    def _fresh_reference():
+        """Run the reference executable; None when there is none to run."""
+        if not os.path.isfile(fort_exe):
+            return None
+        ok, out = run_exe(fort_exe, expect=expected_exit)
+        if not ok:
+            print(f"FAIL: Fortran runtime error: {out[:120]}", file=sys.stderr)
+            sys.exit(1)
+        return out
+
+    from_cache = out_f is not None
     if out_f is None:
-        if os.path.isfile(fort_exe):
-            ok_f, out_f = run_exe(fort_exe)
-            if not ok_f:
-                print(f"FAIL: Fortran runtime error: {out_f[:120]}", file=sys.stderr)
-                sys.exit(1)
-        else:
+        out_f = _fresh_reference()
+        if out_f is None:
             print(f"FAIL: Fortran exe not found and no valid cached {cache_path}",
                   file=sys.stderr)
             sys.exit(1)
@@ -283,12 +337,28 @@ def main():
         print(f"FAIL: C++ executable not found: {cpp_exe}", file=sys.stderr)
         sys.exit(1)
 
-    ok_c, out_c = run_exe(cpp_exe)
+    ok_c, out_c = run_exe(cpp_exe,  expect=expected_exit)
     if not ok_c:
         print(f"FAIL: C++ runtime error: {out_c[:120]}", file=sys.stderr)
         sys.exit(1)
 
     matched, diffs = compare_outputs(out_c, out_f)
+
+    # The cache is a FAST PATH, not the authority.  A cached reference can be
+    # stale in a way no content check can see: it was written under the old
+    # judge, which folded the reference's stderr into the record, so a test
+    # whose program writes to stderr carries text in its cache that the record
+    # no longer has.  Such a cache can never self-correct — a PASS is what
+    # rewrites it — so a mismatch falls back to running the reference NOW and
+    # comparing against that.  The fresh reference wins; the cache is rewritten
+    # from it.  A genuine difference re-runs one process and still fails.
+    if not matched and from_cache:
+        fresh = _fresh_reference()
+        if fresh is not None:
+            matched, diffs = compare_outputs(out_c, fresh)
+            if matched:
+                out_f = fresh
+
     if matched:
         # PASS: persist the verified Fortran reference.  Writing only here
         # guarantees a cache file always holds output that matched the C++

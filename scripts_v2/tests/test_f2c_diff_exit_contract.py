@@ -1,0 +1,164 @@
+"""f2c_diff judge: what a test's exit status MEANS, and what is compared.
+
+Two things are pinned here, and both were wrong in opposite directions.
+
+1. A FORTRAN `STOP` IS NOT A CRASH.  `STOP 2345` terminates deliberately and
+   exits 41; `STOP 'Break'` exits 0.  Treating any non-zero exit as a failure
+   failed `stop_integer` / `f90_no_head_space` in all four configs.  So the
+   expected exit status is PER TEST (default 0) and a test declares its own
+   with an `F2C_EXPECT_EXIT n` marker in the source.
+
+2. A CRASH IS STILL A FAILURE, and detection must not be loosened to get (1).
+   A test that dies from a signal has NOT produced a record: its exit status is
+   negative in Python (SIGABRT -> -6, SIGSEGV -> -11), and it can never equal
+   an expected status, which is a non-negative integer.  That keeps the hole
+   22613f33 closed — two crashes can no longer compare as equal, whatever the
+   marker says.
+
+3. stderr IS NOT PART OF THE RECORD.  It is a compiler/runtime implementation
+   detail: for `STOP 2345` gfortran writes "STOP 2345" and ifort writes "2345".
+   Comparing it would demand that deepf2c reproduce gfortran's stderr byte for
+   byte, and would let two different crashes compare equal when their messages
+   resemble each other.  stdout is the record.
+"""
+
+import os
+import stat
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'util'))
+
+import f2c_diff  # noqa: E402
+
+
+def _script(tmp_path: Path, name: str, body: str) -> str:
+    """A tiny executable that behaves like a test program: stdout, stderr, exit."""
+    p = tmp_path / name
+    p.write_text('#!/bin/sh\n' + body + '\n')
+    p.chmod(p.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+    return str(p)
+
+
+@pytest.fixture
+def prog(tmp_path):
+    return lambda name, body: _script(tmp_path, name, body)
+
+
+def test_a_declared_nonzero_exit_is_a_pass(prog):
+    """`STOP 2345` -> exit 41.  The test declares it; that is a pass."""
+    exe = prog('stop41', 'echo "iteration 1"\necho "STOP 2345" >&2\nexit 41')
+    ok, out = f2c_diff.run_exe(exe, expect=41)
+    assert ok, f'a declared exit status must pass, got {out!r}'
+    assert out == 'iteration 1\n', 'stdout is the record'
+
+
+def test_a_nonzero_exit_without_a_declaration_still_fails(prog):
+    """The default is 0: an undeclared non-zero exit is a real failure."""
+    exe = prog('boom', 'echo "some output"\nexit 1')
+    ok, detail = f2c_diff.run_exe(exe)
+    assert not ok, 'a non-zero exit with no F2C_EXPECT_EXIT must still fail'
+    assert '1' in detail
+
+
+def test_a_signal_death_fails_whatever_the_marker_says(prog):
+    """A crash produces no record.  -6 can never equal a declared status."""
+    exe = prog('crash', 'echo "partial output"\nkill -ABRT $$')
+    for expect in (0, 41, 134):
+        ok, detail = f2c_diff.run_exe(exe, expect=expect)
+        assert not ok, (
+            f'a program killed by a signal must fail even with expect={expect}; '
+            f'otherwise two similar crashes compare as equal again')
+        assert 'signal' in detail.lower(), detail
+
+
+def test_stderr_is_not_part_of_the_record(prog):
+    """Two programs differing only in stderr compare as the same record."""
+    a = prog('a', 'echo "value 1"\necho "noise A" >&2\nexit 0')
+    b = prog('b', 'echo "value 1"\necho "completely different noise" >&2\nexit 0')
+    ok_a, out_a = f2c_diff.run_exe(a)
+    ok_b, out_b = f2c_diff.run_exe(b)
+    assert ok_a and ok_b
+    assert out_a == out_b == 'value 1\n', (
+        'stderr must not enter the compared text; it differs per compiler '
+        '(gfortran "STOP 2345" vs ifort "2345") and per crash message')
+
+
+# ── the marker is how a test declares its expectation ────────────────────
+
+def test_the_marker_is_read_from_the_test_source():
+    """`F2C_EXPECT_EXIT n` in the source is the test's own assertion."""
+    assert f2c_diff.read_expected_exit('stop_integer') == 41
+    assert f2c_diff.read_expected_exit('f90_no_head_space') == 1
+
+
+def test_a_test_without_a_marker_expects_zero():
+    """Default 0: an ordinary test asserts a clean exit."""
+    assert f2c_diff.read_expected_exit('acos') == 0
+
+
+def test_a_test_that_stops_cleanly_needs_no_marker():
+    """`STOP 'Break'` exits 0, so stop_string declares nothing and still passes."""
+    assert f2c_diff.read_expected_exit('stop_string') == 0
+
+
+# ── a stale cache must not be able to hold a test broken ─────────────────
+# The cache is written only on PASS, so a cache that is stale in a way the
+# content check cannot see (written under the old judge, which folded the
+# reference's stderr into the record) can never self-correct: its staleness
+# IS the mismatch that prevents the PASS that would rewrite it.
+
+def test_a_stale_cache_falls_back_to_a_fresh_reference(tmp_path, monkeypatch):
+    """A cache whose content no longer matches must not fail the test.
+
+    The reference is re-run and the fresh record is what the C++ side is
+    compared against, and what the cache is rewritten with.
+    """
+    cpp = tmp_path / 'cpp'
+    cpp.write_text('#!/bin/sh\necho "iteration 1"\nexit 41\n')
+    ref = tmp_path / 'ref'
+    ref.write_text('#!/bin/sh\necho "iteration 1"\nexit 41\n')
+    for f in (cpp, ref):
+        f.chmod(0o755)
+    cache = tmp_path / 'stale.txt'
+    cache.write_text('iteration 1\nSTOP 2345\n')   # stale: holds old stderr
+
+    monkeypatch.setattr(f2c_diff, 'resolve_cpp_exe', lambda n: str(cpp))
+    monkeypatch.setattr(f2c_diff, 'resolve_fort_exe', lambda n, fc: str(ref))
+    monkeypatch.setattr(f2c_diff, '_cache_txt_path', lambda n, fc, s: str(cache))
+    monkeypatch.setattr(f2c_diff, 'read_expected_exit', lambda n: 41)
+    monkeypatch.setattr(sys, 'argv',
+                        ['f2c_diff.py', '--name', 'x', '--fc', 'gfortran'])
+
+    with pytest.raises(SystemExit) as e:
+        f2c_diff.main()
+    assert e.value.code == 0, 'a stale cache must not fail a passing test'
+    assert cache.read_text() == 'iteration 1\n', (
+        'the cache must be rewritten from the fresh reference, dropping the '
+        'stderr the old judge folded in')
+
+
+def test_a_genuine_mismatch_still_fails_with_a_fresh_reference(tmp_path, monkeypatch):
+    """The fallback must not turn a real difference into a pass."""
+    cpp = tmp_path / 'cpp'
+    cpp.write_text('#!/bin/sh\necho "wrong"\nexit 0\n')
+    ref = tmp_path / 'ref'
+    ref.write_text('#!/bin/sh\necho "right"\nexit 0\n')
+    for f in (cpp, ref):
+        f.chmod(0o755)
+    cache = tmp_path / 'stale.txt'
+    cache.write_text('right\n')
+
+    monkeypatch.setattr(f2c_diff, 'resolve_cpp_exe', lambda n: str(cpp))
+    monkeypatch.setattr(f2c_diff, 'resolve_fort_exe', lambda n, fc: str(ref))
+    monkeypatch.setattr(f2c_diff, '_cache_txt_path', lambda n, fc, s: str(cache))
+    monkeypatch.setattr(f2c_diff, 'read_expected_exit', lambda n: 0)
+    monkeypatch.setattr(f2c_diff, 'save_diff', lambda *a, **k: None)
+    monkeypatch.setattr(sys, 'argv',
+                        ['f2c_diff.py', '--name', 'x', '--fc', 'gfortran'])
+
+    with pytest.raises(SystemExit) as e:
+        f2c_diff.main()
+    assert e.value.code != 0, 'a real difference must still fail'

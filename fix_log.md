@@ -1325,3 +1325,33 @@ R12 之后使用侧解析到**本文件自己的** `A(NMAX,*)`，索引改走 `o
 **给下一次修的人**：R12 不能只改符号表 —— 必须同时检查/统一
 `_emit_array_derefs`（声明侧）与数组索引降级（使用侧）对**假定大小**形态的判定。
 两处对 `is_assumed_size` 的处理必须一起定，否则修好一处就在另一处炸。
+
+---
+
+## edd 第 4 轮（树 = `7ea6f6e4`，R12 已回退、R16 在内）：32 行，3 个根因
+
+```
+total error lines: 32
+  16  request for member 'data' in 'sa'                  → R12（两次尝试两次回退）
+  12  redefinition of 'void MAIN__()' / int main /       → R15（第二个 MAIN__）
+      return-statement with a value
+   4  no matching function for call to 'real(f2c::arr<double, 1>&)'  → R14（受阻于 R17）
+```
+
+**误差收敛轨迹**：450 → 44 →（R12 回归 531，已回退）→ **32**。
+
+**已修复并过门禁**：R8（同文件自带过程的孪生声明）· R9（`FMT=<标签>`）·
+R11（`COMPLEX*N` 的 kind）· R16（runtime 整数→复数赋值、混合宽度逻辑运算符）。
+
+**剩余三个根因的性质**（都不是"改一行"）：
+
+| 根因 | 为什么难 |
+| --- | --- |
+| R12 | 方向对但**爆炸半径 = 全局名字解析**：两次尝试分别打坏 USE 导入的名字与假定大小数组。修它必须**同时统一声明侧与使用侧**对 `is_assumed_size` 的判定（`_emit_array_derefs` 与索引降级）。 |
+| R15 | 已确证"文件末尾 CONTAINS 子函数的体被发成第二个 `MAIN__`"（`zblat1.f` 的 `DXVALS`，含类型也丢了），但两次最小 arrange（末尾函数 / CONTAINS 子函数）都**不触发**，还缺一个成分。 |
+| R14 | 修它会让语料的 `DSDOT(N, REAL(SX), …)` 从"编译失败"变成"静默错值"，因为 R17：`f2c_arg(f2c::ido(...))` 把**生成器对象的地址**交给被调方。必须先给 `implied_do` 一条物化路径（`to_arr()` 先例在 `expr_hir.py:3105`）。 |
+
+**方法论收获（本批最重要的产出）**：R8/R12/R5 是**同一个错误假设的三次重复**——
+"名字是唯一的"。实测 `benchmarks/lapack` 有 **102 个跨文件重名单元**（`xerbla` 9 个文件、
+`header`/`check1`/`check2`/`stest`/`itest1` 各 8 个），24 个 `?blat?` 驱动是同构的，
+所以这个假设在那里被违反得最密集。

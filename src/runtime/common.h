@@ -165,6 +165,18 @@ struct f2c_l8 {
     friend f2c_l8 operator!=(f2c_l8 a, bool b) { return f2c_l8(a.val != static_cast<int64_t>(b) ? -1 : 0); }
     friend f2c_l8 operator==(bool a, f2c_l8 b) { return f2c_l8(static_cast<int64_t>(a) == b.val ? -1 : 0); }
     friend f2c_l8 operator!=(bool a, f2c_l8 b) { return f2c_l8(static_cast<int64_t>(a) != b.val ? -1 : 0); }
+    // Mixed LOGICAL*8 / LOGICAL*4.  Without these exact matches, `l8 || l4`
+    // is AMBIGUOUS: the built-in `operator||(bool, bool)` is viable (|| takes
+    // a CONTEXTUAL conversion to bool, which does consider the explicit
+    // `operator bool` both types declare) and so are `operator||(f2c_l8,bool)`
+    // and `operator||(bool,f2c_l4)` — no single candidate is better, so g++
+    // rejects it (zblat3_64.cpp:1300, only in the ILP64 variants, which is
+    // where the two logical widths meet).  An exact match beats all of them.
+    // The result is the WIDER type so a chained `a || b || c` stays in l8.
+    friend f2c_l8 operator&&(f2c_l8 a, f2c_l4 b) { return f2c_l8(a.val && b.val ? -1 : 0); }
+    friend f2c_l8 operator||(f2c_l8 a, f2c_l4 b) { return f2c_l8(a.val || b.val ? -1 : 0); }
+    friend f2c_l8 operator&&(f2c_l4 a, f2c_l8 b) { return f2c_l8(a.val && b.val ? -1 : 0); }
+    friend f2c_l8 operator||(f2c_l4 a, f2c_l8 b) { return f2c_l8(a.val || b.val ? -1 : 0); }
 };
 
 using f2c_l16     = __int128;    // LOGICAL*16 (GNU extension; gfortran-only)
@@ -182,6 +194,19 @@ struct f2c_c16 {
     f2c_c16(const f2c_c8& o);
     f2c_c16& operator=(f2c_r8 v) { r = v; i = 0; return *this; }
     f2c_c16& operator=(int v) { r = static_cast<f2c_r8>(v); i = 0; return *this; }
+    // Any other integer width (f2c_i8/long on an ILP64 build, char, ...).
+    // Without this, `z = i8` is AMBIGUOUS: `operator=(f2c_r8)` and
+    // `operator=(int)` each need one conversion from `long` and the two are
+    // equally ranked (zblat3_64.cpp:5281 — `‘f2c_c16’ and ‘f2c_i8’`).  The
+    // template deduces the exact type, so its conversion sequence is the
+    // identity — strictly better than either non-template candidate.
+    // Integral only: a REAL*16 (f2c_r16) assignment must keep going through
+    // the f2c_r8 overload, not silently truncate through this one.
+    template<typename I,
+             typename = std::enable_if_t<std::is_integral<I>::value>>
+    f2c_c16& operator=(I v) {
+        r = static_cast<f2c_r8>(v); i = 0; return *this;
+    }
     f2c_c16& operator=(const f2c_c8& o);
     // Fortran COMPLEX-to-REAL assignment: take real part
     operator f2c_r8() const { return r; }
@@ -194,6 +219,15 @@ struct f2c_c8  {
     f2c_c8& operator=(f2c_r4 v) { r = v; i = 0; return *this; }
     f2c_c8& operator=(f2c_r8 v) { r = static_cast<f2c_r4>(v); i = 0; return *this; }
     f2c_c8& operator=(int v) { r = static_cast<f2c_r4>(v); i = 0; return *this; }
+    // Any other integer width — see the note on f2c_c16's template.  Here it
+    // is not a corner case: ALL THREE non-template overloads above are
+    // conversions from any integer other than `int`, so `z8 = i8` has no
+    // unique best candidate at all.
+    template<typename I,
+             typename = std::enable_if_t<std::is_integral<I>::value>>
+    f2c_c8& operator=(I v) {
+        r = static_cast<f2c_r4>(v); i = 0; return *this;
+    }
     // Fortran COMPLEX-to-REAL assignment: take real part
     operator f2c_r4() const { return r; }
     // Allow implicit conversion from f2c_c16 (narrowing double → float for COMPLEX*8)

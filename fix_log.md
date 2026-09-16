@@ -1415,3 +1415,42 @@ R11（`COMPLEX*N` 的 kind）· R16（runtime 整数→复数赋值、混合宽�
 
 教训不是"小改就好"，而是：**当一个改动换掉全局假设时，必须把它的下游一致性一起处理**
 （R12 的两次失败都是"声明侧与使用侧各自决策"的下游没跟上）。
+
+
+---
+
+## edd 第 5 轮（树含 R15）：**20 行**，仅余 2 个根因
+
+```
+total error lines: 20
+  16  request for member 'data' in 'sa'                     → R12
+   4  no matching function for call to 'real(f2c::arr<double, 1>&)'  → R14（受阻于 R17）
+```
+
+**收敛轨迹：450 → 44 → 32 → 20。** R15 的 12 条已消失。
+
+### R12 的关键新线索：使用侧**本已**正确处理假定大小
+
+`_lower_array_ref`（`src/lowering/expr_hir.py`）的注释写明了正确规则：
+
+> an assumed-size host dummy is a raw pointer (T*), so the element access must
+> be C-style `[]` (flat, lower-bound-adjusted), never `f2c::arr operator()`.
+> … ``a(imid, i)`` on the host's assumed-size dummy emitted as a call).
+
+**所以 R12 第二次失败的耦合点不在"使用侧缺判据"**，而在**它解析到的符号变了**：
+R12 之后使用侧解析到**本文件自己的** `A(NMAX,*)` 符号，而该符号的
+`is_dummy` / `is_assumed_size` 属性与它此前解析到的那个不同，
+于是 `_lower_array_ref` 走了 `operator()` 分支。
+
+**这把 R12 的修复面从"统一两处判定"缩小到"符号归属"一处** —— 下一步应做的是：
+让使用侧与声明侧**解析到同一个符号**（或让两处对"这个符号是不是假定大小哑元"
+给出同一答案），而不是去改判定规则本身。
+
+### R17 的修复位置（R14 的前置）
+
+`f2c_arg(f2c::ido(...))` 走的是 `src/abi/call_lowering.py: wrap_call_arg` 的
+**非命名变量**分支（`implied_do` 是表达式，ABI 分类为 `literal`），最终
+`CppF2CArg` → `f2c_arg` 的 `&val` 重载（`implied_do` 没有 `data()`）。
+物化已被运行时支持：`src/runtime/array_v2.h:471` 的
+`arr& operator=(const implied_do<Func>&)`。缺的是在**实参位置**建一个
+`f2c::arr<T,N>` 临时量再传——`extra_stmts` 通道正是为此存在。

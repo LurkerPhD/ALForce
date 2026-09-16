@@ -184,8 +184,18 @@ g++ + 与 gfortran 比对打印值，所以"能编译但值错"的那一半也�
 `sisnan → la_xisnan` 就发模块拼写。而 `src/passes/forward_decls.py:96` 的注释
 自己承认了这个问题 —— 同名过程有多个时，扁平表只装得下一个。
 
-**待做**：让两种解析一致。方向是：调用方有显式 `EXTERNAL`（或无该模块的
-`USE`）时，模块拼写不得胜出。
+**正解方向**（已定位到具体机制）：代码里**已经**有一个专门用来消歧的结构 ——
+`alias_owners`（`forward_decls.py:96`，`_alias_target_fwd_decls`），它为
+`USE, ONLY: alias => name` 这种通过 rename 消歧的引用按文件记录了
+"原始名 → 它在此文件里解析到哪些模块"。R5 的调用方**没有** `USE`，只有
+`EXTERNAL SISNAN`，所以 `alias_owners` 是空的，扁平表胜出。
+
+修法应该是：**调用方显式声明了 `EXTERNAL name` 时，模块拼写不得胜出**
+（F2018：EXTERNAL 声明的是外部过程；除非该模块被 use-associated，否则它不指
+模块过程）。作用域符号上有 `is_external` 可用（`_is_void_ptr_param` 就在用）。
+
+**注意**：这动的是核心名字解析，影响面大（288 行错误的来源），必须红测试先行、
+小步验证，不能顺手改。
 
 ---
 

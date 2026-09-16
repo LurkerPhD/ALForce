@@ -266,6 +266,54 @@ R1 改善了本地路径（`ParamCollectPass` 是 #34，跑在 #28 之后，类�
 
 ---
 
+## R7 — COMMON 成员与未包装值无法比较
+
+**症状**：
+`xerbla_64.cpp:37: error: no match for 'operator!=' (operand types are
+'f2c::fstring<0>' and 'f2c::common_ref<f2c::fstring<32> >')`
+—— 这个错误让整条二分中止（"build failed for a reason that names none of this
+batch's stems — not bisectable"）。
+
+**根因**：`TESTING/EIG/xerbla.f`（每个 `xeigtst*` / `xdmdeigtst*` 及其 `_64`
+镜像都链接它）把期望的子程序名放在 COMMON 里，然后与调用方的名字比较：
+
+```fortran
+CHARACTER*(*)      SRNAME
+CHARACTER*32       SRNAMT
+COMMON             / SRNAMC / SRNAMT
+IF( SRNAME.NE.SRNAMT ) THEN
+```
+
+转换后的两侧类型都是**对的**（assumed-length dummy → `fstring_view`，
+COMMON 成员 → `common_ref<fstring<32>>`），但比较**没有任何候选**：
+`common_ref<T>` 只通过 `operator T&()` 暴露值，而 C++ 在**推导模板实参时不考虑
+用户定义转换**，所以 `fstring_view::operator!=(const fstring<M>&)` 无法从
+`common_ref<f2c::fstring<32>>` 推出 `M`；内建运算符又要求算术/指针操作数。
+
+**性质**：这正是 `common.h` 自己已经记录过的限制 ——
+"without these, pow_int(common_ref<T>, int) would deduce T=common_ref<T> and
+fail"。只是**比较**这一类此前没有对应的重载。
+
+**修复**：在 `common.h` 里为 `==` / `!=` 补两个方向的 `common_ref<T>` 重载，
+用 SFINAE 约束"另一个操作数不能也是 `common_ref`"，所以两侧都包装的情形仍走
+`operator T&()`，标量比较的解析也不变。
+
+包装侧**解包后按成员运算符的操作数顺序**比较（`b == value`，不是
+`value == b`）：`fstring_view` 声明的是 `fstring<M>` 方向，而 `fstring<M>` 没有
+反向声明，所以只有一个方向有候选。`==`/`!=` 对称，反转不可见；这里**不定义**
+非对称运算符，因为反转在那里就会显形。
+
+顺带：`is_common_ref` 从 `write.h` 移到 `common_ref` 旁边 —— 单一权威。
+`write.h` 是被 `common.h` include 的，两份就是每个翻译单元里的重定义。
+
+**红测试**：`tests/unit/test_common_char_compare.py` —— 真实 pipeline + g++
+编译 + 与 gfortran 比对**打印的判定**。这个缺陷有一半是静默的：比较解析到错误
+操作数照样能编译，只会悄悄改掉 XERBLA 对每个失败测试的判定，所以必须比答案。
+
+**提交**：`0bb24bdf`
+
+---
+
 ## 门禁（`./regression_test.sh`）
 
 每次修改 `src/` 后必跑。当前状态（提交 `0ced2c07`）：
@@ -279,8 +327,10 @@ R1 改善了本地路径（`ParamCollectPass` 是 #34，跑在 #28 之后，类�
 
 **ALL TESTS PASSED (4 passed, 0 failed, 0 status-only)**
 
-单元测试：`tests/unit` 1350 passed, 3 xfailed（= 三个已知缺口：
-R5、R6，以及 test_lapack_shapes_red.py 里另一条既有 shape）。
+单元测试：`tests/unit` 1351 passed, 3 xfailed（= 三个已知缺口：R5、R6，
+以及 test_lapack_shapes_red.py 里另一条既有 shape）。
+
+R7 之后又跑了一次门禁（提交 `0bb24bdf`），结果见下。
 
 **注意**：EDD 循环会拒绝在 `src/` 或 `tests/` 有**未提交改动**时启动
 （`scripts_v2/edd/gitguard.py`，"Uncommitted changes in critical paths"）。

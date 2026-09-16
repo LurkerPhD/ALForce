@@ -481,3 +481,143 @@ R7 之后又跑了一次门禁（提交 `0bb24bdf`），结果见下。
 （`scripts_v2/edd/gitguard.py`，"Uncommitted changes in critical paths"）。
 第一次跑 TEST 4 失败就是这个原因，不是回归 —— 当时新写的红测试还没提交。
 所以流程是：**先提交，再跑门禁**。
+
+---
+
+## R11 — `COMPLEX*N` 函数返回类型的 kind 没归一化（字节数 ≠ 分量宽）
+
+**症状**（`build_lapack/f2c_log/baseline.log`，7 处）：
+
+```
+zblat1.cpp:1002: error: no match for 'operator=' (operand types are 'f2c_c16' and 'f2c_c32')
+zblat2.cpp:2588: error: no match for 'operator+' (operand types are 'f2c_c32' and 'f2c_c16')
+zblat3.cpp:4298: error: no match for 'operator+' (operand types are 'f2c_c32' and 'f2c_c16')
+```
+
+生成代码：`a[...] = F2C_ABI_PROC(zbeg)(...) + transl;`，头文件里是
+**`f2c_c32 F2C_ABI_PROC(zbeg)(void* _p_reset);`** —— 而源里写的是
+`COMPLEX*16 FUNCTION ZBEG( RESET )`（zblat2.f:2891/3271），应为 `f2c_c16`。
+`ZDOTC`/`ZDOTU` 同理（zblat1.f:389 `COMPLEX*16 ZDOTC, ZDOTU` + `EXTERNAL`）。
+
+**最小复现**：
+
+```fortran
+      COMPLEX*16 Z
+      COMPLEX*16 ZBEG
+      EXTERNAL   ZBEG
+      Z = ZBEG( 1 )
+      END
+      COMPLEX*16 FUNCTION ZBEG( RESET )
+```
+
+parse.json 对比（同一个 `COMPLEX*16`，两条路径不一致）：
+
+| 位置 | 字段 | 值 |
+| --- | --- | --- |
+| 变量 `Z` | `fortran_type.kind` | **8** ✔ 已归一化 |
+| 函数 `ZBEG` | `return_kind` | **16** ✘ 原样存了字节数 |
+
+`_scalar_cpp_type` 把 kind 交给 `type_mapping`，而该权威（实测）把 COMPLEX 的
+`kind` 解释为**分量宽度**：
+
+```
+COMPLEX kind=0  -> f2c_c8      (默认)
+COMPLEX kind=8  -> f2c_c16
+COMPLEX kind=16 -> f2c_c32
+COMPLEX kind=32 -> 报错 "no C++ type for 'COMPLEX*64' — refusing to silently drop the kind"
+```
+
+于是 16 被当成 kind → 32 字节 → `f2c_c32`。**REAL 无此歧义**（`*N` 即字节数即分量宽），
+只有 COMPLEX 需要 `÷2`。
+
+**根因：同一段语法有两个解析器，规则只写在其中一个。**
+
+- `parser.py:_parse_kind_suffix`（变量声明路径，:2613-2620）**有**：
+  ```python
+  if var_type == "COMPLEX":
+      kind = kind // 2      # COMPLEX*8 = 8 bytes = 2 × 4-byte components → kind=4
+  ```
+- `parser.py:_parse_return_type_suffix`（函数头路径，:997-1002）**没有**。
+
+两处代码形状相同、注释都在讲 `*n` 后缀，所以漏掉的那份读起来完全正常。
+
+**修法**：把规则提成模块级具名权威 `star_suffix_kind(var_type, size)`
+（`src/parser/parser.py`），`_parse_kind_suffix` 与 `_parse_return_type_suffix`
+（`*N` 与 `*(N)` 两个分支，共三处）都改调它。**不是在函数头那份再抄一遍** ——
+抄写正是本次漂移的成因。
+
+**红测试**：`tests/unit/test_typed_function_star_suffix.py` —— 同一个
+`COMPLEX*16` 同时声明为**变量**和**函数结果**，要求两者得到同一个 C++ 类型；
+再带上 `REAL*8` 的两种角色作对照：REAL 的字节数与分量宽重合，所以"无条件 ÷2"
+的修法会让它失败，这条对照把那种修法挡在门外。断言是编译 + 与 gfortran 比打印值
+（数值依赖返回值的实数部分），所以"能编译但类型窄了"也过不了。
+
+**验证**：真实语料 `zblat2.f` 的 `zblat2.h` 由
+`f2c_c32 F2C_ABI_PROC(zbeg)` 变为 **`f2c_c16`**。
+
+**提交**：见下一节门禁记录。
+
+---
+
+## R12 — 同名单元跨文件串味：`SA` 被当成数组（`sa.data()`）
+
+**症状**（`build_lapack/f2c_log/baseline.log`，16 处）：
+
+```
+cblat1.cpp:356:45: error: request for member 'data' in 'sa', which is of
+  non-class type 'f2c_r4' {aka 'float'}
+    F2C_ABI_PROC(csscal)(&n, sa.data(), cx.data(), &incx);
+                                ^^^^^^^^^^
+```
+
+同一行里 `n` / `incx` 用了 `&`（发射器知道它们是标量），**唯独 `sa` 用了 `.data()`**。
+
+**决定性证据：隔离实验**。只转 `cblat1.f` 一个文件：
+
+```
+$ run_pipeline.py <只有 cblat1.f 的目录>
+F2C_ABI_PROC(csscal)(&n, &sa, cx.data(), &incx);      ← 正确
+```
+
+全量转换同一行变成 `sa.data()`。**单文件正确、进语料就错 → 是跨文件污染，不是该文件的语义问题。**
+
+**根因**：分类器的作用域按**单元名**索引，而单元名不唯一。
+
+| 文件 | `SUBROUTINE CHECK1` 里的 `SA` |
+| --- | --- |
+| `sblat1.f` | `SA(10)` — **数组** |
+| `dblat1.f` | `SA(10)` — **数组** |
+| `cblat1.f` | `REAL SA` — 标量 |
+| `zblat1.f` | `DOUBLE PRECISION SA` — 标量 |
+
+四个单元**都叫 `check1`**。`src/symbol_table.py` 里
+`self._unit_scope[unit_name.lower()] = self._scopes[-1]` —— 键只有单元名，
+同名单元互相覆盖。于是给 `cblat1` 的 `check1` 分类时，
+`gs.get("sa")` 解析到 `sblat1`/`dblat1` 的**数组** `SA` → `sym.is_array` 为真
+→ `_classify_arg` 返回 `"array"` → `arg_abi="array"` → `sa.data()`。
+
+`call_abi_classifier._classify_unit` 的注释声称这能防住：
+
+> Resolve symbols against this unit's own scope (innermost-first) so a
+> same-named variable in an unrelated unit cannot skew the ABI class
+> (flat-table pollution, see scope_nested).
+
+**它防住了同文件内的同名单元，没防住跨文件的。** 键少了"文件"这一维。
+
+`set_host` 的 docstring 里其实已经承认了同一机制（"same-named CONTAINS
+children under different hosts would overwrite each other in the name-keyed
+map"）—— 那里用显式 `host_name` 绕开了；跨文件这一维没有对应机制。
+
+**性质**：与 R8（`func_def_file` 每名字只装一个文件）**同一类**：一张按名字索引的
+表被当成了"名字 → 唯一实体"。LAPACK 里同名单元遍地（4 个 `CHECK1`、
+多个 `CHKXER`/`XERBLA`/`SDIFF`），所以这可能不止 `sa.data()` 一处症状。
+
+**修法方向**：`_unit_scope` 的键要含文件维度（`(file_id, unit_name)`），
+而不是名字；或分类器按单元**身份**（HirUnit 对象 / 其 `file_id`）取符号。
+这是符号表的结构性改动，影响面大，**必须红测试先行、小步验证**。
+
+**红测试**：需要**两个文件各定义一个同名单元**，其中一个里面同名变量是数组、
+另一个是标量。单文件夹具**必然测不出来**（这正是我的首版探针一次次"通过"的原因）
+—— 夹具必须双文件，这是本条的关键。
+
+**状态**：已诊断，待修。

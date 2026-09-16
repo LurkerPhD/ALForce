@@ -53,6 +53,33 @@ _PrefixFlags = Union[Subroutine, Function]
 _HasContains = Union[Program, Subroutine, Function]
 
 
+def star_suffix_kind(var_type: str, size: int) -> int:
+    """The ``kind`` a ``*N`` suffix denotes, given the type it is attached to.
+
+    ``COMPLEX`` is the one type whose ``*N`` counts something other than the
+    kind: the suffix is TOTAL storage bytes (``COMPLEX*16`` = two 8-byte
+    components), while the kind every consumer reads — and ``type_mapping``'s
+    ``COMPLEX`` row — is the COMPONENT width.  ``REAL*8`` and ``INTEGER*8``
+    need no adjustment: there the two coincide.
+
+    The rule lives here, once, because it has two callers — the declaration
+    path (:meth:`_parse_kind_suffix`) and the FUNCTION return-type path
+    (:meth:`_parse_return_type_suffix`) — and they had drifted: only the
+    declaration side divided, so ``COMPLEX*16 FUNCTION ZBEG(...)`` carried a
+    byte count (16) into a kind consumer and produced the 32-byte quad
+    ``f2c_c32`` where ``f2c_c16`` was meant::
+
+        zblat2.cpp:2588: error: no match for 'operator+' (operand types are
+          'f2c_c32' and 'f2c_c16')
+
+    Two parsers of one syntax is what made the drift possible; a single
+    authority is what makes this instance unrepeatable.
+    """
+    if var_type == "COMPLEX":
+        return size // 2
+    return size
+
+
 class ParseError(Exception):
     def __init__(self, msg: str, token: Optional[Token] = None) -> None:
         if token:
@@ -999,7 +1026,7 @@ class FortranParser(_ExprMixin):
             if return_type == "CHARACTER":
                 return_length = val
             else:
-                return_kind = val
+                return_kind = star_suffix_kind(return_type, val)
         elif self.match(TokenKind.DELIMITER, "("):
             self.advance()
             if self.match(TokenKind.OPERATOR, "*"):
@@ -1011,7 +1038,7 @@ class FortranParser(_ExprMixin):
                 if return_type == "CHARACTER":
                     return_length = val
                 else:
-                    return_kind = val
+                    return_kind = star_suffix_kind(return_type, val)
             if self.match(TokenKind.DELIMITER, ")"):
                 self.advance()
         return return_kind, return_length
@@ -2613,11 +2640,7 @@ class FortranParser(_ExprMixin):
         elif self.match(TokenKind.OPERATOR, "*"):
             self.advance()
             if self.peek().kind == TokenKind.INTEGER_LIT:
-                kind = int(self.advance().value)
-                # COMPLEX*N: N is total storage bytes, component kind = N/2
-                # (e.g., COMPLEX*8 = 8 total bytes = 2 × 4-byte components → kind=4)
-                if var_type == "COMPLEX":
-                    kind = kind // 2
+                kind = star_suffix_kind(var_type, int(self.advance().value))
         return kind, kind_name
 
     def _capture_intent_attribute(self) -> str:

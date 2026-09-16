@@ -467,6 +467,60 @@ inline T pow_int(common_ref<T> x, f2c_i4 m) {
     return f2c::pow_int(static_cast<T>(x), m);
 }
 
+// ── common_ref<T> comparisons ────────────────────────────────────
+// The same deduction limitation as pow_int above, for `==` / `!=`.  A type
+// whose comparison is a MEMBER operator template (fstring / fstring_view)
+// finds NO candidate at all when the other operand is wrapped: deduction does
+// not consider common_ref's `operator T&()`, and the built-in operators need
+// arithmetic or pointer operands.  Observed live, in the file every LAPACK
+// test driver links (TESTING/EIG/xerbla.f, where the expected subroutine name
+// lives in a COMMON block):
+//
+//     xerbla_64.cpp:37: error: no match for 'operator!=' (operand types are
+//       'f2c::fstring<0>' and 'f2c::common_ref<f2c::fstring<32> >')
+//
+// The trait lives HERE, beside the wrapper it describes, and is the single
+// definition — write.h used to carry its own copy, which is a redefinition
+// the moment both are visible in one translation unit.
+template<typename T> struct is_common_ref : std::false_type {};
+template<typename T> struct is_common_ref<common_ref<T>> : std::true_type {};
+
+// The operand that is NOT a common_ref is constrained by SFINAE so these can
+// never compete with the built-in operators: two wrapped values still compare
+// through `operator T&()` exactly as before, and wrapping does not change how
+// a scalar comparison resolves.
+//
+// The wrapped side is unwrapped and compared in the MEMBER's operand order
+// (`b == value`, not `value == b`) — `fstring_view` declares the comparison
+// against `fstring<M>` and `fstring<M>` does not declare the reverse, so only
+// one of the two orders has a candidate.  `==` / `!=` are symmetric, so the
+// reversal is invisible; no other operator is defined here, because an
+// asymmetric one would make the reversal observable.
+template<typename T, typename U,
+         typename = std::enable_if_t<
+             !is_common_ref<typename std::decay<U>::type>::value>>
+inline bool operator==(const common_ref<T>& a, const U& b) {
+    return b == static_cast<const T&>(a);
+}
+template<typename T, typename U,
+         typename = std::enable_if_t<
+             !is_common_ref<typename std::decay<U>::type>::value>>
+inline bool operator==(const U& a, const common_ref<T>& b) {
+    return a == static_cast<const T&>(b);
+}
+template<typename T, typename U,
+         typename = std::enable_if_t<
+             !is_common_ref<typename std::decay<U>::type>::value>>
+inline bool operator!=(const common_ref<T>& a, const U& b) {
+    return b != static_cast<const T&>(a);
+}
+template<typename T, typename U,
+         typename = std::enable_if_t<
+             !is_common_ref<typename std::decay<U>::type>::value>>
+inline bool operator!=(const U& a, const common_ref<T>& b) {
+    return a != static_cast<const T&>(b);
+}
+
 
 // common_ref<f2c_l4> overloads for logical operators.
 // Without these, `a || b` where both are common_ref<f2c_l4> is ambiguous

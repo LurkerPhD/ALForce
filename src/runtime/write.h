@@ -1557,8 +1557,10 @@ template<typename U> struct is_common_arr : std::false_type {};
 // New Eigen-based array types
 template<typename U, int N> struct is_common_arr<f2c::arr<U, N>> : std::true_type {};
 
-template<typename U> struct is_common_ref : std::false_type {};
-template<typename U> struct is_common_ref<f2c::common_ref<U>> : std::true_type {};
+// ``is_common_ref`` is defined in common.h, beside the ``common_ref`` wrapper
+// it describes, and is the SINGLE definition: this header used to carry its
+// own copy, which is a redefinition whenever both are visible in one
+// translation unit (common.h includes this one).
 
 namespace detail {
 // Unwrap common_ref<T> to T, otherwise identity.

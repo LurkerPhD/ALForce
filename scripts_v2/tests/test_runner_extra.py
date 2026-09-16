@@ -373,6 +373,8 @@ def test_run_config_results_include_streamed_tests(tmp_path, monkeypatch):
                        " 2/2 Test #2: t2 ......***Failed 0.01 sec"]:
                 if on_line:
                     on_line(ln)
+        else:
+            _produce_artifacts(cmd, tmp_path)
         log_path.write_text('')
         return 0, []
 
@@ -454,6 +456,8 @@ def test_run_config_target_progress_spans_all_phases(tmp_path, monkeypatch):
             for i, t in enumerate(('t1', 't2', 't3'), 1):
                 if on_line:
                     on_line(f" {i}/3 Test #{i}: {t} ...... Passed 0.01 sec")
+        else:
+            _produce_artifacts(cmd, tmp_path)
         log_path.write_text('')
         return 0, []
 
@@ -510,6 +514,8 @@ def test_partial_cache_hit_results_include_cached(tmp_path, monkeypatch):
             for i, t in enumerate(('fresh_t',), 1):
                 if on_line:
                     on_line(f" 1/1 Test #1: {t} ...... Passed 0.01 sec")
+        else:
+            _produce_artifacts(cmd, tmp_path)
         log_path.write_text('')
         return 0, []
 
@@ -541,6 +547,29 @@ def test_partial_cache_hit_results_include_cached(tmp_path, monkeypatch):
 
 
 # ── stage statuses + chain-break ─────────────────────────────
+def _produce_artifacts(cmd, tmp_path):
+    """Leave the artifact every build target in *cmd* claims to produce.
+
+    A build that SUCCEEDS leaves the artifact the runner's success check looks
+    for, so a fake returning 0 must leave one too.  Without this the fake
+    models a build that produced nothing — which is exactly the memory-pressure
+    victim the runner now re-queues, so the fake would be exercising the
+    opposite of what it means to test.
+    """
+    bd = tmp_path / 'build_test_v2_i4_gfortran'
+    for tgt in cmd:
+        if not tgt.startswith('f2c_') or tgt.endswith('_convert'):
+            continue
+        name = tgt[len('f2c_'):]
+        for suffix in ('_cpp', '_gfortran', '_ifort'):
+            if name.endswith(suffix):
+                name = name[: -len(suffix)]
+                break
+        d = bd / 'gen' / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / tgt).write_text('exe')
+
+
 def _mk_run_env(tmp_path, monkeypatch, tests):
     """Scratch project env for run_config stage tests: one source + gen dir
     per test, standard ninja targets, no caches."""
@@ -571,9 +600,20 @@ def _mk_run_env(tmp_path, monkeypatch, tests):
     return bd
 
 
-def _fake_cmake_recording(cmds):
+def _fake_cmake_recording(cmds, tmp_path=None, produce=True):
+    """Record commands; optionally leave the artifacts a SUCCESSFUL build
+    leaves.
+
+    The artifact IS the build's success criterion, so a fake that returns 0
+    without writing one is modelling a build that produced nothing — the
+    memory-pressure victim the runner re-queues.  A test that wants a GIVEN
+    artifact to be missing (a real build failure) writes whatever else it
+    needs itself and leaves *produce* False.
+    """
     def fake_cmake(cmd, env, log_path, cwd=None, on_line=None, append=False):
         cmds.append(list(cmd))
+        if produce and tmp_path is not None:
+            _produce_artifacts(cmd, tmp_path)
         log_path.write_text('')
         return 0, []
     return fake_cmake
@@ -618,9 +658,12 @@ def test_run_config_fortran_build_fail_short_circuits(tmp_path, monkeypatch):
     bd = _mk_run_env(tmp_path, monkeypatch, ['t1'])
     (bd / 'gen' / 't1' / 't1.cpp').write_text('a')           # converted
     (bd / 'gen' / 't1' / 'f2c_t1_cpp').write_text('exe')     # C++ ok
-    # f2c_t1_gfortran NOT created → Fortran reference build fails
+    # f2c_t1_gfortran NOT created → Fortran reference build fails.  The fake
+    # must not produce it either, or it would silently build the very artifact
+    # this test says is missing.
     cmds = []
-    monkeypatch.setattr(runner, '_cmake', _fake_cmake_recording(cmds))
+    monkeypatch.setattr(runner, '_cmake',
+                        _fake_cmake_recording(cmds, tmp_path, produce=False))
     results = runner.run_config('gfortran', False, ['t1'], jobs=1)
     assert [(r.test, r.status) for r in results] == \
         [('t1', runner.FORTRAN_BUILD_FAIL)], results

@@ -321,6 +321,23 @@ function(deepf2c_add_single NAME FORT_SRC)
     add_executable(f2c_${NAME}_cpp ${CPP_SOURCES})
     set_target_properties(f2c_${NAME}_cpp PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
+    # A GENERATED correctness matrix is judged cell-by-cell against gfortran
+    # (`deepf2c_add_generated` runs its check.py; nothing about it measures
+    # speed), and its translation unit is the biggest in the suite by
+    # construction.  Optimizing it buys nothing and costs both memory and
+    # wall clock, measured on fmtmatrix's 2.3 MB unit:
+    #
+    #     -O0  2.60 GB   37 s
+    #     -O2  2.97 GB  381 s
+    #     -O3  3.57 GB  253 s
+    #
+    # The peak is what the memory wall has to accommodate while several
+    # configs build at once, so -O0 here is what keeps the ordinary build from
+    # being killed for a reason that has nothing to do with the code under
+    # test.  Keyed on the generated-target marker, never on a test's name.
+    if(TARGET f2c_${NAME}_gen)
+        target_compile_options(f2c_${NAME}_cpp PRIVATE -O0)
+    endif()
     set_source_files_properties("${CPP_OUT}" PROPERTIES GENERATED TRUE)
     if(HAS_COMMON)
         set_source_files_properties("${GEN_DIR}/common_blocks.cpp" PROPERTIES GENERATED TRUE)

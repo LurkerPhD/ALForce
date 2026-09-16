@@ -676,11 +676,11 @@ def run_config(fc: str, int8: bool, selected: list[str],
         _prog_phase('build', len(targets))
     t2 = time.monotonic()
     if targets:  # never run bare `ninja` — it would build ALL
-        def _ninja_for(n_jobs: int) -> list[str]:
+        def _ninja_for(n_jobs: int, tgts: list[str]) -> list[str]:
             cmd = ['ninja', '-k', '0']
             if n_jobs > 1:
                 cmd += ['-j', str(n_jobs)]
-            return cmd + targets
+            return cmd + list(tgts)
 
         _linked = 0
 
@@ -693,27 +693,28 @@ def run_config(fc: str, int8: bool, selected: list[str],
                     _build_done(1)
                 if _prog_op is not None:
                     _prog_op(m.group(1), 'building')
-                return
-            if line.startswith('FAILED:'):
-                # ninja prints "FAILED: <target>" for every failed build
-                # step.  The target path embeds the test stem as
-                # f2c_<stem>_cpp / f2c_<stem>_<fc>; record it so a stale
-                # artifact from a previous successful build can never mask
-                # the failure (gap_matmul_module_array_rhs: a leftover exe
-                # made a C++ build failure look like PASS).
-                m = re.search(
-                    r'f2c_([^/ \t]+?)_(?:cpp|' + fc_short + r')(?=[/.]|$)',
-                    line)
-                if m and m.group(1) not in build_failed_live:
-                    build_failed_live.add(m.group(1))
-                    if on_result:
-                        on_result(RunResult(m.group(1), fc, int8, BUILD_FAIL,
-                                            detail='build failed'))
-                return
 
-        code, _jobs_used = _build_with_backoff(
-            _ninja_for, build_env, build_log, build_dir, jobs,
-            on_line=_on_build_line)
+        still_failed = _build_with_victim_requeue(
+            _ninja_for, build_env, build_log, build_dir, jobs, list(targets),
+            fc_short=fc_short, on_line=_on_build_line)
+        # Reported HERE, not as the FAILED line scrolled by: a failure
+        # announced during the batch cannot be taken back, and a victim that
+        # completes when re-run alone must leave no failure behind
+        # (see _build_with_victim_requeue).
+        #
+        # Keyed by TARGET, not by test: one test owns several targets (the
+        # conversion, the C++ executable, the Fortran reference), and a
+        # failure of one must not mark the others failed — recording it under
+        # the test's name made the Fortran reference's failure also condemn
+        # the C++ target, which then reported CPP_BUILD_FAIL for a test whose
+        # C++ had built fine.
+        for _t in sorted(still_failed):
+            if _t in build_failed_live:
+                continue
+            build_failed_live.add(_t)
+            if on_result:
+                on_result(RunResult(_target_label(_t, fc_short)[1], fc, int8,
+                                    BUILD_FAIL, detail='build failed'))
     if _build_done:
         # ninja skips already-built targets — reconcile so the bar
         # reaches the announced phase total.
@@ -736,7 +737,7 @@ def run_config(fc: str, int8: bool, selected: list[str],
             art = build_dir / 'gen' / name / f'f2c_{name}_cpp'
         else:
             art = build_dir / 'gen' / name / f'f2c_{name}_{fc_short}'
-        if art and art.exists() and name not in build_failed_live:
+        if art and art.exists() and t not in build_failed_live:
             ok_targets.add(t)
 
     fail_targets = set(targets) - ok_targets
@@ -843,7 +844,10 @@ def run_config(fc: str, int8: bool, selected: list[str],
             status, detail = CPP_BUILD_FAIL, 'c++ build failed'
         elif t in to_build and t in fortran_failed:
             status, detail = FORTRAN_BUILD_FAIL, 'fortran build failed'
-        elif t in build_failed_live:
+        elif t in build_failed_live or any(
+                tg in build_failed_live
+                for tg in (f'f2c_{t}_cpp', f'f2c_{t}_{fc_short}',
+                           f'f2c_{t}_convert')):
             status, detail = BUILD_FAIL, 'build failed'
         elif t in ctest_seen:
             if t in timed_out:
@@ -865,7 +869,10 @@ def run_config(fc: str, int8: bool, selected: list[str],
         r = RunResult(t, fc, int8, status,
                       elapsed=build_elapsed, detail=detail)
         results.append(r)
-        if on_result and t not in ctest_seen and t not in build_failed_live:
+        if on_result and t not in ctest_seen and not any(
+                tg in build_failed_live
+                for tg in (f'f2c_{t}_cpp', f'f2c_{t}_{fc_short}',
+                           f'f2c_{t}_convert')):
             on_result(r)
     return results
 
@@ -999,66 +1006,111 @@ def _cmake(cmd: list[str], env: dict, log_path: Path,
 def _cgroup_kill(rc: int) -> bool:
     """Did the memory wall WE set kill this command?
 
-    SIGKILL is 137 (128 + 9).  A bare 137 proves nothing on its own — any
-    SIGKILL looks identical, including one from systemd's own scope teardown.
-    What makes it the wall is the conjunction pinned here: the command ran
-    under a cgroup budget we applied (``_MEM_BUDGET``) that systemd actually
-    honoured.  Asserting only then is the difference between reading a number
-    and guessing at it.
+    SIGKILL is 137 (128 + 9), and a bare 137 proves nothing about WHO sent it
+    — any SIGKILL looks identical, including systemd's own scope teardown.  So
+    this is only true when the command ran under a cgroup budget we applied
+    that systemd actually honoured.
 
-    Callers act on this by RETRYING with a smaller footprint, never by
-    reporting it as a failure of the work the command was doing — see
-    :func:`_build_with_backoff`.
+    It is NOT the build's failure verdict, and nothing retries on it.  A
+    pressure kill is told apart from a real error by RE-RUNNING the failed
+    target alone and reading the outcome — see
+    :func:`_build_with_victim_requeue` for why that beats any inference from
+    the exit code.
     """
     return rc == 137 and bool(_MEM_BUDGET) and _systemd_run_available()
 
 
-def _build_with_backoff(cmd_for_jobs, env: dict, log_path: Path, cwd: Path,
-                        jobs: int, on_line=None) -> tuple[int, int]:
-    """Run the build, halving its parallelism until it fits the memory wall.
+def _build_with_victim_requeue(cmd_for, env: dict, log_path: Path, cwd: Path,
+                               jobs: int, targets: list[str],
+                               fc_short: str = '', on_line=None,
+                               is_victim=None) -> set[str]:
+    """Run the batch, re-run what it failed ALONE, and return only what still
+    fails — the targets that are genuinely broken.
 
-    The wall (``_MEM_BUDGET``) is sized from what the machine has, but WHICH
-    parallelism fits under it depends on what is being compiled, and no
-    constant can size that: a generated test can make one translation unit
-    arbitrarily heavy.  So the build measures it instead of predicting it —
-    the first attempt fits or is killed, and a kill only ever means "too many
-    at once", which is answered by running fewer at once.
+    Under memory pressure a compile is killed and writes nothing, so the
+    artifact check reports CPP_BUILD_FAIL for a stem whose code is fine — 38 of
+    them in one measured run, moving with scheduling and vanishing when the
+    same tests ran alone.  A healthy build pays nothing: the batch goes out
+    whole at the requested parallelism and only its failures are re-run.
 
-    This is the whole of the fix for the failure that motivated it: 4 configs
-    × `-j 6` under a 7.98 GB cgroup had each compile holding 1.33 GB, and one
-    cc1plus peaking at 2.1 GB got the process killed — leaving no artifact, so
-    the stem was reported CPP_BUILD_FAIL and read as a transpiler bug in a
-    test that had done nothing wrong.  Halving until it fits turns that into a
-    slower build on a small machine, which is the correct trade, and it needs
-    no per-machine knowledge: any memory capacity converges, and on a machine
-    where the first attempt fits, nothing changes at all.
+    **Why this needs no OOM detection.**  Every attempt to identify a pressure
+    kill from outside has failed: systemd reported ``Result=success`` for a
+    scope a process had been OOM-killed in; the scope's cgroup — the only place
+    ``memory.events`` lives — is reclaimed when it exits, and with
+    ``memory.oom.group`` set the reader is killed with the group; a bare rc 137
+    is any SIGKILL.  The outcome decides instead:
 
-    Ninja is incremental, so a retry resumes where the kill stopped it rather
-    than starting over — the cost of the killed attempt is the work it managed
-    to do.
+        killed by pressure -> nothing written -> the work is still pending
+                           -> running it alone completes it
+        genuine error      -> the compiler wrote ``error:`` -> it fails the
+                              same way when it is the only thing running
 
-    Returns ``(rc, jobs_used)``.  ``cmd_for_jobs(n)`` builds the argv for *n*
-    parallel jobs.
+    So a victim is re-queued once, ALONE — which is the terminal condition:
+    failing with nothing else running is a real failure.  Nothing is inferred
+    from the exit code, and a genuine failure costs only the one extra attempt
+    that proves it.
+
+    **Nothing is reported from the batch.**  ``on_line`` is used for progress
+    display only; the caller reports BUILD_FAIL from the set this returns, so
+    a victim that completes on its own leaves no failure behind — which is the
+    point, and cannot be done while the failure is announced as it scrolls by.
+
+    *is_victim* may narrow which failures are worth re-running; the default
+    re-runs every one, because the isolation attempt is what distinguishes
+    them and costs nothing when it succeeds.
     """
-    cur = max(1, jobs)
-    attempt = 0
-    while True:
-        rc, _ = _cmake(cmd_for_jobs(cur), env, log_path, cwd=cwd,
-                       on_line=on_line, append=attempt > 0)
-        if not _cgroup_kill(rc):
-            return rc, cur
-        if cur <= 1:
-            # One compile at a time is the floor; the wall stays behind it for
-            # the single translation unit too heavy to fit at all, which is
-            # what it is for.
-            return rc, cur
-        nxt = max(1, cur // 2)
+    failed: set[str] = set()
+
+    def _watch(line: str) -> None:
+        if line.startswith('FAILED:'):
+            # ninja names the failing step's output path, which embeds the
+            # target; match against the targets we asked for rather than
+            # re-deriving a name from the path.
+            failed.update(t for t in targets if t in line)
+        if on_line is not None:
+            on_line(line)
+
+    _cmake(cmd_for(jobs, targets), env, log_path, cwd=cwd, on_line=_watch)
+    # A step that died without a recognizable FAILED line is caught by its
+    # missing artifact — the same criterion the caller's success check uses.
+    failed |= {t for t in targets
+               if not _artifact_present(cwd, t, fc_short)}
+    if is_victim is not None:
+        failed = {t for t in failed if is_victim(t)}
+    if not failed:
+        return set()
+
+    still: set[str] = set()
+    for t in sorted(failed):
         log.action(
-            f"the memory wall killed the build at -j {cur}; retrying at "
-            f"-j {nxt} (ninja resumes where the kill stopped it)",
+            f'build target {t} failed in the batch — re-running it alone to '
+            f'tell memory pressure from a real error',
             action=Action.INFO)
-        cur = nxt
-        attempt += 1
+        rc, _ = _cmake(cmd_for(1, [t]), env, log_path, cwd=cwd,
+                       on_line=on_line, append=True)
+        if rc != 0 or not _artifact_present(cwd, t, fc_short):
+            still.add(t)
+    return still
+
+
+def _artifact_present(build_dir: Path, target: str, fc_short: str) -> bool:
+    """Does *target*'s artifact exist?  The build's own success criterion.
+
+    *fc_short* is required to read a Fortran target's name back out of its
+    label — ``f2c_<name>_<fc>`` cannot be split without knowing ``<fc>``, and
+    passing '' silently leaves the suffix on the name, which then never
+    matches an artifact and reports a healthy target as failed.
+    """
+    label, name = _target_label(target, fc_short)
+    if label == 'f2c':
+        gd = build_dir / 'gen' / name
+        return bool(next(gd.glob('*.cpp'), None)) if gd.is_dir() else False
+    if label == 'C++':
+        return (build_dir / 'gen' / name / f'f2c_{name}_cpp').exists()
+    # A Fortran target's file is named by its COMPILER (f2c_<name>_gfortran),
+    # not by the 'Fortran' label this function gets back — spelling the label
+    # here looks for f2c_<name>_Fortran, which never exists.
+    return (build_dir / 'gen' / name / f'f2c_{name}_{fc_short}').exists()
 
 
 def _convert_error(test: str, *logs: Path) -> str:

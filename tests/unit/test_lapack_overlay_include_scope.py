@@ -147,6 +147,74 @@ def test_a_converted_source_builds_from_its_own_cmake_subdirectory(
 
 @pytest.mark.skipif(shutil.which('cmake') is None,
                     reason='cmake is required to drive the overlay tree')
+def test_the_path_is_added_even_when_the_rewrite_had_nothing_to_do(
+        bl, tmp_path, monkeypatch):
+    """A second pass over an already-rewritten overlay must still add it.
+
+    ``rewrite_fortran_sources`` is idempotent, so on the second build it
+    reports zero respellings for a file that already names its ``.cpp`` —
+    which is every file, since the overlay persists (``_ensure_overlay``
+    copies the corpus only when the overlay is absent).  Gating the include
+    block on that count left every subdirectory without the path from the
+    SECOND build onward, so this asks the file what it names instead.
+    """
+    overlay = _overlay(tmp_path)
+    monkeypatch.setattr(bl, 'LAPACK_ROOT', tmp_path / 'corpus')
+    monkeypatch.setattr(bl, 'RUNTIME_DIR', ROOT / 'src')
+
+    bl._enable_cxx_in_cmake(overlay)
+    first = (overlay / 'SUB' / 'CMakeLists.txt').read_text()
+    assert 'runtime' in first, 'the first pass must add the path'
+    assert 'converted.cpp' in first, 'the first pass must respell the source'
+
+    # Drop the block to model the re-run's starting state, leaving the file
+    # already respelled — exactly what a persistent overlay looks like.
+    stripped = '\n'.join(
+        ln for ln in first.splitlines()
+        if 'deepf2c runtime include' not in ln
+        and not ln.strip().startswith('include_directories('))
+    (overlay / 'SUB' / 'CMakeLists.txt').write_text(stripped + '\n')
+    assert 'converted.cpp' in stripped and 'runtime' not in stripped
+
+    bl._enable_cxx_in_cmake(overlay)
+    assert 'runtime' in (overlay / 'SUB' / 'CMakeLists.txt').read_text(), (
+        'the path was not re-added: the rewrite reports 0 changes for a file '
+        'that already says .cpp, so "did anything change" cannot decide it')
+
+
+@pytest.mark.skipif(shutil.which('cmake') is None,
+                    reason='cmake is required to drive the overlay tree')
+def test_the_path_is_dropped_when_the_file_stops_naming_a_conversion(
+        bl, tmp_path, monkeypatch):
+    """A stem leaving the converted set must take the block with it.
+
+    The rewrite is bidirectional — it turns a ``.cpp`` token back into ``.f``
+    when the stem leaves the converted set — so a file can stop naming a
+    conversion.  A block that only ever grew would linger there and leave the
+    overlay disagreeing with the state table, which is the drift
+    ``_restore_overlay_stem`` exists to prevent.
+    """
+    overlay = _overlay(tmp_path)
+    monkeypatch.setattr(bl, 'LAPACK_ROOT', tmp_path / 'corpus')
+    monkeypatch.setattr(bl, 'RUNTIME_DIR', ROOT / 'src')
+    bl._enable_cxx_in_cmake(overlay)
+    sub = overlay / 'SUB' / 'CMakeLists.txt'
+    assert 'runtime' in sub.read_text()
+
+    # The conversion leaves the set: the .cpp is gone and the file says .f.
+    (overlay / 'SUB' / 'converted.cpp').unlink()
+    (overlay / 'SUB' / 'converted.f').write_text('      SUBROUTINE CONVERTED\n')
+    sub.write_text(sub.read_text().replace('converted.cpp', 'converted.f'))
+
+    bl._enable_cxx_in_cmake(overlay)
+    text = sub.read_text()
+    assert 'runtime' not in text, (
+        'the file stopped naming a conversion, so the runtime path it was '
+        'given must be removed:\n' + text)
+
+
+@pytest.mark.skipif(shutil.which('cmake') is None,
+                    reason='cmake is required to drive the overlay tree')
 def test_only_the_file_naming_the_conversion_is_given_the_path(
         bl, tmp_path, monkeypatch):
     """A CMake file with no converted source is left alone.

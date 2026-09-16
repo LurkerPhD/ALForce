@@ -395,18 +395,22 @@ def _enable_cxx_in_cmake(overlay_dir: Path,
         # A subdirectory can be its own `project(... <langs>)` (INSTALL is
         # `project(TIMING Fortran)`); it needs C++ enabled for itself.
         _ensure_cxx_enabled(cmake)
-        rewritten = _rewrite_fortran_sources(cmake, LAPACK_ROOT)
-        total += rewritten
-        if rewritten:
-            # ... and the runtime include path for itself too, for the same
-            # reason and for one more: LAPACK probes INSTALL with a
-            # try_compile that configures it as a top-level project, so the
-            # root's include_directories are not in scope there.  Only a file
-            # that actually names a converted source gets the path — a
-            # subdirectory that converted nothing has no header to find, and
-            # every LAPACK subdirectory is its own project(), so a root-only
-            # block reaches none of them and a blanket rewrite is noise.
-            _ensure_runtime_include(cmake, RUNTIME_DIR, [overlay_dir])
+        total += _rewrite_fortran_sources(cmake, LAPACK_ROOT)
+        # The runtime include path, for the reason `ensure_runtime_include`
+        # documents: LAPACK probes INSTALL with a try_compile that configures
+        # it as a top-level project, so the root's include_directories are not
+        # in scope there.
+        #
+        # Called UNCONDITIONALLY, for two separate traps.  The function strips
+        # its own block and re-adds it only when the file names a conversion,
+        # so gating the call on that predicate would mean a file that STOPS
+        # naming one never gets the block removed — the rewrite is
+        # bidirectional, so that really happens.  And the predicate must be
+        # asked of the FILE rather than of the rewrite's return value: the
+        # rewrite is idempotent, so on a re-run over a persistent overlay it
+        # reports 0 for a file that already names its `.cpp`, and the path
+        # would never be added at all.
+        _ensure_runtime_include(cmake, RUNTIME_DIR, [overlay_dir])
     if total:
         _info(f"overlay: {total} Fortran source reference(s) point at their "
               f"converted .cpp")

@@ -246,6 +246,36 @@ def ensure_cxx_enabled(cmake: Path) -> None:
     cmake.write_text(text)
 
 
+def names_converted_source(cmake: Path) -> bool:
+    """True when *cmake* names a converted ``.cpp`` source.
+
+    This is a property of the FILE, not of a rewrite, and the distinction is
+    the whole point: :func:`rewrite_fortran_sources` is idempotent, so on a
+    re-run it reports zero respellings for a file that already says ``.cpp``
+    — which is every file, because the overlay persists across builds
+    (``_ensure_overlay`` only copies the corpus when the overlay is absent).
+    Reading "did I change something" as "does this file name a conversion"
+    left every subdirectory without the runtime include path after the first
+    build, which is exactly the state the path exists to fix.
+
+    A ``.cpp`` reference in a LAPACK CMake file IS a converted source: the
+    corpus is pure Fortran, so the overlay only ever writes ``.cpp`` where a
+    stem converted.  Matched as a whole token or as a suffix of one, because
+    the variable-mediated form embeds it — ``set(DSECOND_SRC
+    ${LAPACK_SOURCE_DIR}/INSTALL/dsecnd_${TIME_FUNC}.cpp)`` — and that form
+    is the one the top-level file uses.
+    """
+    for line in cmake.read_text(errors='replace').splitlines():
+        s = line.strip()
+        if not s or s.startswith('#'):
+            continue
+        for tok in s.split():
+            tok = tok.strip('()"')
+            if tok.endswith('.cpp'):
+                return True
+    return False
+
+
 def ensure_runtime_include(cmake: Path, runtime_dir: Path,
                            extra_includes: list[Path] | None = None) -> None:
     """Give *cmake* the headers its own converted sources include.
@@ -280,12 +310,24 @@ def ensure_runtime_include(cmake: Path, runtime_dir: Path,
     cover every target the file defines.  A file with no ``project()`` of its
     own inherits the parent's directories, so nothing is added — the injection
     is per-file exactly because the builds are per-file.
+
+    Applied unconditionally by the caller, and it strips any earlier block
+    before deciding: the rewrite below it is bidirectional (a stem leaving
+    the converted set turns its ``.cpp`` token back into ``.f``), so a file
+    can STOP naming a conversion, and a block that only ever grew would
+    linger and leave the overlay disagreeing with the state table.
     """
     text = cmake.read_text()
     if _F2C_INCLUDE_BEGIN in text:
+        start = text.index(_F2C_INCLUDE_BEGIN)
+        end = text.index(_F2C_INCLUDE_END) + len(_F2C_INCLUDE_END)
+        text = text[:start].rstrip('\n') + '\n' + text[end:].lstrip('\n')
+    if not names_converted_source(cmake):
+        cmake.write_text(text)
         return
     m = re.search(r'^[ \t]*project\s*\([^)]*\)', text, re.MULTILINE)
     if not m:
+        cmake.write_text(text)
         return
     paths = [runtime_dir] + list(extra_includes or [])
     spelled = ' '.join(f'"{str(p).replace(chr(92), "/")}"' for p in paths)

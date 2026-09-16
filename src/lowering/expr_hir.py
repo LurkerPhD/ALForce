@@ -575,6 +575,20 @@ def module_proc_owner(name: str, ctx: LowerContext) -> str:
     """
     if not name:
         return ""
+    # An explicit EXTERNAL declaration in the CALLING unit outranks the map.
+    # ``module_proc_map`` is keyed by procedure name alone, so it is global:
+    # a module procedure claims its name everywhere, and a caller that
+    # declares the same name EXTERNAL means the TOP-LEVEL procedure.  LAPACK
+    # has both — ``sisnan`` is a public module procedure of ``la_xisnan``
+    # (SRC/la_xisnan.F90) AND a standalone ``SRC/sisnan.f`` — and sgebal.f
+    # says ``EXTERNAL SISNAN``, so mangling it to ``__la_xisnan_MOD_sisnan``
+    # referenced a symbol that module never defines
+    # (``'__la_xisnan_MOD_sisnan' was not declared in this scope``).
+    # The dependency direction is not derivable from the callee, so the
+    # caller's own declaration is the authority (same shape as the R12 fix).
+    _caller = ctx.global_symbols.lookup_current(name.lower())
+    if _caller is not None and getattr(_caller, 'is_external', False):
+        return ""
     if ctx.module_rename_owner:
         orig = resolve_rename(name, ctx)
         owner = ctx.module_rename_owner.get((name, orig))
@@ -3573,9 +3587,18 @@ def _lower_func_ptr_call(name: str, args_with_len: list,
                          ctx: LowerContext) -> CppExpression:
     """Function pointer parameter → call through its void* slot."""
     from src.abi.calling import param_void_ptr_name as _pvn
+    from src.abi.mangle import safe_ident as _si
     from src.cpp_ir.nodes import CppParam as _CppParam
     from src.cpp_ir.expressions import CppFunctionPtrCall
-    ptr_name = _pvn(_CppParam(name=name, type=CppFundamentalType("void", 0), is_void_ptr=True))
+    # The parameter's void* slot is named from the ESCAPED identifier: the
+    # signature builder (unit_hir) spells the param `safe_ident(name)`, so a
+    # dummy whose name collides with a C++ keyword or a C library global gets
+    # a trailing '_' there.  Building `_p_{name}` from the raw Fortran name
+    # made the call site say `_p_select` where the parameter is
+    # `_p_select_` — `select` is a stdlib global name
+    # (`logical function SELECT(wr, wi)` in sgees.f/sgeesx.f).
+    ptr_name = _pvn(_CppParam(name=_si(name), type=CppFundamentalType("void", 0),
+                              is_void_ptr=True))
     # Determine return type from the function's declared type
     sym = ctx.global_symbols.get(name)
     ret_type = default_real_type_name(ctx.real_width)  # F77 implicit REAL

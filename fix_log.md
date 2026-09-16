@@ -1917,3 +1917,59 @@ R19 改的是 **parser**（每个文件都要过的路径），所以 TEST 3/4 �
 才第一次看到 `unterminated #else`，因为在那之前 `la_xisnan.F90` 排在
 别的失败文件后面，根本没轮到它编译。**"错误计数下降"不是收敛的同义词，
 计数会把还没轮到的根因藏起来**。
+
+
+---
+
+## R20 + R21 — R19 修完之后才露出来的两个根因
+
+修好 R19（`la_xisnan.cpp` 不再失败）之后，baseline 错误从 2 条变成 **8 条**、
+两个新类别 —— 它们一直都在，只是此前 `la_xisnan.cpp` 先失败，编译没轮到它们。
+
+### R20：函数指针槽位名没有转义（4 条，`sgees` / `sgeesx`）
+
+```
+sgees.cpp:188: error: ‘_p_select’ was not declared in this scope;
+               did you mean ‘_p_select_’?
+```
+
+`sgees.f` 的哑元名叫 `SELECT`，而 `select` 在 `CLIB_GLOBAL_FUNCTION_NAMES` 里
+（C 标准库全局函数名，`src/abi/target.py:335`），所以 `safe_ident` 把它转义成
+`select_`：
+
+| 侧 | 代码 | 结果 |
+| --- | --- | --- |
+| 声明 | `unit_hir.py:71` `safe_ident(hp.name.lower())` → `param_void_ptr_name` | `_p_select_` ✅ |
+| 使用 | `_lower_func_ptr_call` 用**原始 Fortran 名**建 `_p_{name}` | `_p_select` ❌ |
+
+修法：`_lower_func_ptr_call` 也走 `safe_ident`，与签名侧同一个转义。
+
+### R21：显式 `EXTERNAL` 应当压过 `module_proc_map`（4 条，`sgebal` 一族）
+
+```
+sgebal.cpp:161: error: ‘__la_xisnan_MOD_sisnan’ was not declared in this scope
+```
+
+`module_proc_map` **按过程名**建键、且是全局的（`module_use_pass.
+_build_module_proc_map`），所以 `la_xisnan` 的模块过程 `SISNAN` 把这个名字**全局认领**了；
+而 `sgebal.f` 写的是 `EXTERNAL SISNAN`，指的是**独立的 `SRC/sisnan.f`**
+（同一份语料里两者并存：`la_xisnan` 是 `LA_ISNAN` 的接口实现，`sisnan.f` 是老的顶层例程）。
+于是调用被 mangle 成模块符号 —— 那个模块**根本不导出**这个名字。
+
+**这不是"少个声明"那么简单**：如果模块恰好也导出这个名字，调用就会**静默走到另一个例程**。
+
+**最小复现**：`sgebal.f` **单独**转换时 `module_proc_owner` 返回 `''`（正确！）；
+把 `la_xisnan.F90` 一起放进去才变成 `la_xisnan` —— 单文件探针因此永远测不到它。
+
+**修法**：`module_proc_owner` 里，**调用方自己声明了 EXTERNAL 就返回 `''`**
+（调用方自己的声明是权威 —— 与 R12 同一个手法：读"记录"而不是读"全局派生视图"）。
+
+**独立佐证（这次最有力的证据）**：仓库里**别人为别的目的写的**红测试
+`tests/unit/test_lapack_shapes_red.py::test_bare_external_colliding_with_a_module_procedure_resolves`
+一直以 `xfail(strict)` 挂着，reason 里写着 **"288 error lines, the largest single class"**。
+本次改动让它 **XPASS** —— 即该缺陷正是它当年要钉的那个。xfail 已摘除，转正通过。
+
+**验证**：`sgees.cpp`/`sgeesx.cpp`/`sgebal.cpp` 全部 0 错；
+反向用例（`USE` 导入的模块过程 `LA_ISNAN`→`SISNAN`）**仍然是 mangle 后的模块符号**，
+即没有把正常路径一起改坏；新红测试 `tests/unit/test_external_beats_module_proc.py`
+经"去掉修复→失败、加回修复→通过"双向验证。

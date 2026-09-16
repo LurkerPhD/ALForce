@@ -274,13 +274,6 @@ end module LA_XISNAN
 }
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="unfixed: a bare EXTERNAL name that a module procedure elsewhere "
-           "also uses resolves two ways — the call site picks the module "
-           "spelling (`__la_xisnan_MOD_sisnan`) while the include picks the "
-           "plain external's header (`SRC/sisnan.h`), so the call has no "
-           "declaration. 288 error lines, the largest single class.")
 def test_bare_external_colliding_with_a_module_procedure_resolves(tmp_path):
     """The spelling the caller emits must be the spelling some header declares.
 

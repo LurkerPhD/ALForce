@@ -1355,3 +1355,40 @@ R11（`COMPLEX*N` 的 kind）· R16（runtime 整数→复数赋值、混合宽�
 "名字是唯一的"。实测 `benchmarks/lapack` 有 **102 个跨文件重名单元**（`xerbla` 9 个文件、
 `header`/`check1`/`check2`/`stest`/`itest1` 各 8 个），24 个 `?blat?` 驱动是同构的，
 所以这个假设在那里被违反得最密集。
+
+
+---
+
+## R15 — `END IF` 结束整个单元，尾部语句泄漏成第二个 `MAIN__`（12 条）
+
+**症状**：`zblat1.cpp:1385: redefinition of 'void MAIN__()'` + `int main` 重复 +
+`return-statement with a value, in function returning 'void'`（12 条 = 3 组 × 4 文件）。
+
+**最小复现**（PROGRAM + FUNCTION + CONTAINS 子函数，子函数体里一个普通 `IF` 块）：
+`zblat1.f` 的 `ZB1NRM2` → `CONTAINS` → `DOUBLE PRECISION FUNCTION DXVALS`，其体含
+`IF / ELSE IF / END IF`。parse.json 里多出一个
+`UNIT Program 'implied_program' nbody=2`，体正是 `DXVALS = X` 与 `RETURN`
+**（`END IF` 之后的语句）** → 发射时按主程序命名为 `MAIN__`。
+
+**两个独立缺陷**（都修了，缺一不可）：
+
+| # | 位置 | 问题 |
+| --- | --- | --- |
+| 1 | `_parse_one_contained` | 判断"类型前缀 + FUNCTION"时**只看紧跟类型词的第一个 token**。`DOUBLE PRECISION FUNCTION` 里 `DOUBLE` 后面是 `PRECISION`，于是被判定为**不是函数** → 整个子函数被**逐行跳过**，体泄漏进外层单元。 |
+| 2 | `_parse_contains_section` | 循环里 `match(KEYWORD,"END")` 会匹配 **`END IF`** → 在第一个 `END IF` 处**截断 CONTAINS 段**。 |
+
+**修法**：新增模块级权威 `_BLOCK_END_KEYWORDS`（`IF`/`DO`/`SELECT`/`WHERE`/
+`FORALL`/`BLOCK`/`ASSOCIATE`/`CRITICAL`/`INTERFACE`/`TYPE`/`ENUM`/`TEAM`/`PROCEDURE`），
+三处共用：`_parse_unit_end`（构造结束 ≠ 单元结束）、`_parse_contains_section`
+（构造结束 ≠ 段结束）、`_parse_module_end`（原本自带一份同样的清单，
+现改为共用，消除第二份抄写）。缺陷 1 改为**扫描**类型前缀（容许 `PRECISION`/
+`COMPLEX`）后再判断 `FUNCTION`。
+
+**红测试**：`tests/unit/test_contains_child_end_if.py` —— 断言生成单元里
+**`void MAIN__()` 恰好出现一次**（结构性断言，即使泄漏体恰好也能编译也能抓到），
+并与 gfortran 比对打印值。
+
+**验证**：
+- 真实 `zblat1.f`/`dblat1.f`：`MAIN__` 计数 **2 → 1**
+- **整个 `BLAS/TESTING` 集**（13 个 .cpp，非同构样本）：错误 **10 条**（余下为 R14/其他根因）
+- 全量单测 **1357 passed, 6 xfailed, 0 failed**

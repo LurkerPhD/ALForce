@@ -53,6 +53,16 @@ _PrefixFlags = Union[Subroutine, Function]
 _HasContains = Union[Program, Subroutine, Function]
 
 
+# Block-END keywords: `END IF` / `END DO` / ... close a CONSTRUCT, not the
+# program unit.  Every site that consumes a bare `END` must consult this,
+# because the token stream is identical — `END` then a keyword — whether the
+# keyword is `IF` or `SUBROUTINE`.
+_BLOCK_END_KEYWORDS = frozenset({
+    "IF", "DO", "SELECT", "WHERE", "FORALL", "BLOCK", "ASSOCIATE",
+    "CRITICAL", "INTERFACE", "TYPE", "ENUM", "TEAM", "PROCEDURE",
+})
+
+
 def star_suffix_kind(var_type: str, size: int) -> int:
     """The ``kind`` a ``*N`` suffix denotes, given the type it is attached to.
 
@@ -653,6 +663,26 @@ class FortranParser(_ExprMixin):
             return False  # fall through to parse_statement
         self.advance()  # consume END
         if self.peek().kind == TokenKind.KEYWORD:
+            # `END IF` / `END DO` / `END SELECT` close a CONSTRUCT inside this
+            # unit, not the unit.  Without this check the keyword was swallowed
+            # as if it were the unit type and the function ended right there:
+            # zblat1.f's CONTAINS child DXVALS holds an IF block, so its
+            # `END IF` ended DXVALS, and the statements after it (DXVALS = X,
+            # RETURN) leaked out as a NEW top-level unit that the emitter named
+            # MAIN__ —
+            #   zblat1.cpp:1385: error: redefinition of 'void MAIN__()'
+            # — 12 lines across zblat1/dblat1 (x2 for ILP64).
+            if self.peek().value.upper() in _BLOCK_END_KEYWORDS:
+                if self.peek().value.upper() in ("IF", "DO", "SELECT",
+                                                 "WHERE", "FORALL"):
+                    self.advance()  # END IF — this unit continues
+                # END INTERFACE / END TYPE / END ENUM belong to a declaration
+                # block opened inside the unit, which its own parser consumed
+                # already; treat them the same way and stay in the unit.
+                else:
+                    self.advance()
+                self.skip_to_eol()
+                return False
             self.advance()  # END PROGRAM / END SUBROUTINE ...
         if self.peek().kind == TokenKind.IDENTIFIER:
             self.advance()  # optional program name
@@ -1107,7 +1137,18 @@ class FortranParser(_ExprMixin):
         self.skip_to_eol()
         self.skip_eol()
         while self.peek().kind not in (TokenKind.EOF,):
-            if self.match(TokenKind.KEYWORD, "END"):
+            # `END IF` / `END DO` inside a contained procedure close a
+            # CONSTRUCT, not the CONTAINS section.  Breaking on the bare `END`
+            # keyword truncated the section at the first `END IF` and left the
+            # child's remaining statements to be parsed as a new top-level
+            # unit (the second MAIN__).
+            if self.peek().kind == TokenKind.KEYWORD \
+                    and self.peek().value.upper() == "END" \
+                    and not (self.pos + 1 < len(self.tokens)
+                             and self.tokens[self.pos + 1].kind
+                             == TokenKind.KEYWORD
+                             and self.tokens[self.pos + 1].value.upper()
+                             in _BLOCK_END_KEYWORDS):
                 break
             if self.peek().kind != TokenKind.KEYWORD:
                 self.skip_to_eol()
@@ -1153,9 +1194,27 @@ class FortranParser(_ExprMixin):
             return
         if kw in _CONTAINS_TYPE_KEYWORDS:
             save = self.pos
-            self.advance()
-            is_func = (self.peek().kind == TokenKind.KEYWORD
-                       and self.peek().value.upper() == "FUNCTION")
+            # A type prefix can be TWO words: DOUBLE PRECISION FUNCTION,
+            # DOUBLE COMPLEX FUNCTION (and the unspaced DOUBLEPRECISION).
+            # Checking only the token right after the type keyword read
+            # `DOUBLE PRECISION FUNCTION INNER(...)` as something that is not a
+            # function, so the whole child was skipped line by line and its
+            # body leaked into the ENCLOSING unit — zblat1.f's CONTAINS child
+            # is exactly `DOUBLE PRECISION FUNCTION DXVALS`, and the leak was
+            # emitted as a second MAIN__ (12 lines across zblat1/dblat1).
+            is_func = False
+            _scan = self.pos + 1
+            while _scan < len(self.tokens):
+                _t = self.tokens[_scan]
+                if _t.kind == TokenKind.KEYWORD \
+                        and _t.value.upper() == "FUNCTION":
+                    is_func = True
+                    break
+                if _t.kind == TokenKind.KEYWORD \
+                        and _t.value.upper() in ("PRECISION", "COMPLEX"):
+                    _scan += 1
+                    continue
+                break
             self.pos = save
             if is_func:
                 child = self._parse_typed_function()
@@ -1191,9 +1250,11 @@ class FortranParser(_ExprMixin):
             return False
         self.advance()
         # END INTERFACE / END TYPE / END IF / ... — not the module end.
-        if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() in \
-           ("INTERFACE", "TYPE", "IF", "SELECT", "DO", "WHERE", "FORALL", "BLOCK",
-            "FUNCTION", "SUBROUTINE"):
+        # (FUNCTION/SUBROUTINE are listed here too: `END FUNCTION` at this
+        # point is a contained procedure's end, not the module's.)
+        if self.peek().kind == TokenKind.KEYWORD and (
+                self.peek().value.upper() in _BLOCK_END_KEYWORDS
+                or self.peek().value.upper() in ("FUNCTION", "SUBROUTINE")):
             self.advance()
             self.skip_to_eol()
             return False

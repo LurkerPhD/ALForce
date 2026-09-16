@@ -1489,3 +1489,32 @@ R12 让 `gs.get(name)` 换了答案，属性随之翻转。
 （很可能是**另一个文件同名单元**的 `a`，其 `is_dummy=False`），
 若是，则 R12 的正确形态是"**局部符号优先，但 USE 导入/宿主/外层作用域仍须可达**"，
 而不是"只认 own 作用域"。
+
+
+### R12 探针实测：同名**程序单元**也声明了 `a`
+
+在 `sblat2.f + sblat3.f` 集合上探针 `declare_current`，`a` 的声明分布：
+
+```
+unit='sblat2'  is_dummy=False      ← PROGRAM SBLAT2 里的一个局部数组 a
+unit='smake'   is_dummy=True       ← SMAKE 的哑元 A(NMAX,*)（正确）
+unit='schk1'..'schk6','smmch','schke'  is_dummy=True/False
+```
+
+**两个事实**：
+
+1. `smake` 自己的 `a` **正确地**带 `is_dummy=True` —— 所以当前树里
+   `is_param=True` → C 风格扁平 `a[...]` → 编译通过。
+2. **同名程序单元 `sblat2` 也声明了一个 `a`（`is_dummy=False`）**。今天它俩在
+   不同作用域（`'smake'` vs `'sblat2'`），所以不冲突。
+
+**这解释了 R12 第二次为何失败**：R12 改变了 `gs.get('a')` 的答案，
+使 smake 体内该查询命中了**另一个单元的 `a`**（`is_dummy=False`）→
+`is_param=False` → `_use_cstyle_subscript` 返回 False → 落回
+`CppFortranArrayRef` → `a(i,j)` → 507 条错误。
+
+**下一步该验的**（未做，留给后续）：R12 版本下在 smake 体内打印
+`gs.get('a')` 命中的单元归属。若确为 `sblat2`，则 R12 的正确形态是
+"**本单元符号优先，但必须保证当前单元的符号确实在表内**"，
+而不是"只认 own 作用域"——即 R12 需要在**写入侧**保证每个单元的 dummy
+都落进它自己的作用域（本轮已做），并**验证读取时的当前单元与写入时一致**。

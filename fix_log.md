@@ -415,9 +415,28 @@ specifier 是 `FMT` 且值是整数字面量时写 `io.fmt_label` 而非 `io.fmt
 `f2c::sscanf`，它有 Hollerith 重载，整数字面量能编译且静默读错，**编译通过不构成证据**；
 外部 unit 没有这个重载，所以语料是响亮地失败而不是安静地错。
 
-**验证**：真实语料 `benchmarks/lapack/BLAS/TESTING/sblat2.f` 转译后
-`g++ -fsyntax-only` **0 错误**（此前 15×2 条），且输出中不再有
-`f2c::(read|write|sscanf|sprintf)(…, <整数>)` 形状（0 处）。
+**验证（两侧都验，不只编译）**：
+
+1. **read 侧（外部 unit）**：真实语料 `benchmarks/lapack/BLAS/TESTING/sblat2.f`
+   转译后 `g++ -fsyntax-only` **0 错误**（此前 15×2 条），且输出中不再有
+   `f2c::(read|write|sscanf|sprintf)(…, <整数>)` 形状（0 处）。
+2. **write 侧（内部 unit）**：这一侧此前被 Hollerith 重载**掩盖**——能编译、
+   静默读成垃圾，所以"编译通过"对它**不构成任何证据**。端到端跑了一次：
+
+   ```fortran
+   N = 42
+   WRITE( LINE, FMT = 9984 )N          ! 9984 FORMAT( 'N=', I4 )
+   WRITE( LINE, 9985 )N, N+1           ! 9985 FORMAT( 2I5 )
+   ```
+
+   生成 `f2c::sprintf(line, "('N=',I4)"), n;`，输出与 gfortran **逐字符一致**：
+
+   ```
+   gfortran: [N=  42    ]  [   42   43  ]
+   deepf2c:  [N=  42    ]  [   42   43  ]
+   ```
+
+   即标签真的解析成了格式串，而不是被解码成别的东西后侥幸编译。
 
 ---
 
@@ -471,6 +490,24 @@ deepf2c 的行为与 gfortran **一致**，不是缺陷。
 | 4 | MYSTRAN 流程 all-C++ | ✔ PASS |
 
 **ALL TESTS PASSED (4 passed, 0 failed, 0 status-only)**
+
+### 门禁记录：R8 + R9 + R11 之后（提交 `95cd3872` 起的冻结树）
+
+| TEST | 内容 | 状态 |
+| --- | --- | --- |
+| 1 | 最小复现案例回归 | ✔ PASS |
+| 2 | 效率复现案例现状 | ✔ PASS |
+| 3 | NASTRAN95 all-C++（1846 文件全流程） | ✔ PASS |
+| 4 | MYSTRAN 流程 all-C++（1964 文件全流程） | ✔ PASS |
+
+**ALL TESTS PASSED (4 passed, 0 failed, 0 status-only)**
+
+**一次失败的操作教训**：该门禁的第一次尝试在 TEST 3 失败于
+`[ERROR] Uncommitted changes in critical paths`（`scripts_v2/edd/gitguard.py`，
+关键路径 = `src/`、`tests/`、`benchmarks/NASTRAN-95/`、`build_nastran`）。
+**那不是回归** —— 是我在门禁运行期间新写了红测试（未提交），gitguard 挡住了
+TEST 3 的 edd 启动。所以流程必须严格是：
+**先提交完 → 起门禁 → 跑动期间不碰 `src/`/`tests/` → 拿到 verdict → 再动下一批**。
 
 单元测试：`tests/unit` 1351 passed, 3 xfailed（= 三个已知缺口：R5、R6，
 以及 test_lapack_shapes_red.py 里另一条既有 shape）。
@@ -621,3 +658,191 @@ map"）—— 那里用显式 `host_name` 绕开了；跨文件这一维没有�
 —— 夹具必须双文件，这是本条的关键。
 
 **状态**：已诊断，待修。
+
+### R12 补充：作用域是**故意合并**的，所以修法不是"加一维键"
+
+`src/symbol_table.py: enter_scope` 的 docstring 写明了设计意图与理由：
+
+> The per-unit scope dict is keyed by the unit NAME alone (the original design
+> assumed unique unit names). Cross-file internal subprograms may share a name
+> (MYSTRAN has three CONTAINS `GET_MAX_MIN_ABS` in different host units); a
+> second registration must not REPLACE the first unit's scope or the first
+> host's local declarations (e.g. its `ll`) vanish from the shared dict and
+> H007 reports them unresolved. **Reuse the existing dict so declarations
+> accumulate** — the same-named units never reference each other's locals
+> (host association only reaches the enclosing host), **so accumulation is
+> safe**.
+
+最后那句"safe"的**前提被证伪了**：合并的是**同一个 dict**，
+`self._unit_scope[unit_name.lower()]` 两边指向同一张表，所以
+`cblat1` 的 `check1` 里 `gs.get("sa")` 会拿到 `sblat1` 的数组 `SA`。
+docstring 论证的是 host association 范畴（同名单元不互相看局部变量），
+但实际效果是**共享字典**，查找确实会穿过去。
+
+于是有**两条对拉的需求**：
+
+| 来源 | 需求 |
+| --- | --- |
+| MYSTRAN | 同名 CONTAINS 子程序必须**累积**，否则声明消失、H007 误报未解析 |
+| LAPACK | 同名跨文件顶层单元**不得**互相泄漏类型（本条症状） |
+
+所以修法**不是**把键改成 `(file_id, unit_name)` —— 那会把 MYSTRAN 那条
+累积需求打掉。可选的正确方向有两类，需权衡后选一：
+
+1. **让调用点拿被调方自己的声明**：分类器已经有 `callee_params`
+   （`_build_call_args` 里在用），从**被调方**的参数类型判定 ABI，
+   而不是从本单元的名字查找推。文件正确性由"被调方是谁"天然保证，
+   不依赖符号表的作用域键。
+2. **符号表按身份累积**：同名单元各留一张表，但"解析"时按
+   （文件, 单元）选表；H007 的存在性检查走**并集**视图，类型解析走**本单元**视图。
+
+方向 1 改动面小且不碰核心符号表，**优先验证**。无论哪条，都必须：
+双文件夹具的红测试 + MYSTRAN 的 H007 不能回归（`test_lapack_shapes_red.py`
+之外的既有 MYSTRAN 用例）。
+
+**状态**：已诊断到机制与约束，**待定修法**（需先做方向 1 的可行性验证）。
+
+---
+
+## R13 — `SDIFF` 冲突声明（6 处，**跨模块变体**）
+
+**症状**：
+
+```
+dblat1_64.cpp:24:  #include "…/xblat1z_64_sources/zblat1_64.h"
+zblat1_64.h:14:25: error: conflicting declaration of C function
+                   'f2c_r8 sdiff_64_(void*, void*)'
+```
+
+**要点**：症状出现在 **`_64` 变体**里，且是 `dblat1` 的 TU 包含了 **`zblat1` 的头文件**。
+`SDIFF` 在 `{s,d,c,z}blat1.f` 四个文件里各定义一次，签名按类型不同
+（`REAL FUNCTION SDIFF` / `DOUBLE PRECISION FUNCTION SDIFF`），
+而 `_64` 变体的 mangling 让它们**在 C 链接层面同名**（`sdiff_64_`）。
+
+所以这**不是** R8 那种"每名字只装一个文件"的简单重复，而是：
+**跨 kind 变体的名字碰撞**。在本批次（`--mode release` 非 `_64`）里 6 处的
+完整成因要等重跑后确认——`baseline.log` 是 **R8 之前**生成的，
+其中 `_64` 路径是否仍受影响未知。
+
+**状态**：已见症状，**待重跑确认**（不在本轮修）。
+
+---
+
+## R14 — elemental 内建函数施加在整数组实参上（4 处）
+
+**症状**（`dblat1.cpp:1271`，`_64` 与非 `_64` 各 2 处）：
+
+```
+error: no matching function for call to 'real(f2c::arr<double, 1>&)'
+  F2C_ABI_PROC(testdsdot)(… f2c_arg(f2c::real(sx)) … f2c_arg(f2c::real(sy)) …)
+```
+
+**源**（`dblat1.f:781`）：
+
+```fortran
+CALL TESTDSDOT(REAL(DSDOT(N,REAL(SX),INCX,REAL(SY),INCY)),
+     $             REAL(DT7(KN,KI)),REAL(SSIZE1(KN)), .3125E-1)
+```
+
+`DSDOT` 的哑元 `SX`/`SY` 声明为数组，所以 `REAL(SX)` 是 **elemental 内建函数
+施加在整个数组上** —— Fortran 语义是逐元素，结果是与 `SX` 同形状的数组。
+gfortran 接受。deepf2c 把它原样发成 `f2c::real(sx)`（`sx` 是 `f2c::arr`），
+没有对应重载。
+
+注意同一行里 `REAL(DT7(KN,KI))`、`REAL(SSIZE1(KN))` 是**标量元素**，
+发成 `f2c::real(dt7[...])` 是**正确**的 —— 所以这不是"REAL 映射错了"，
+而是"**数组实参**没走 elemental 展开"。
+
+**最小复现**（哑元是数组时）：
+
+```fortran
+      SUBROUTINE T(N, SX)
+      REAL SX(N)
+      R = REAL(SDOT(N, REAL(SX)))
+```
+
+生成：`r = f2c::real(F2C_ABI_PROC(sdot)(f2c_arg(n), f2c_arg(f2c::real(sx))));`
+—— `f2c::real(sx)` 无重载（`sx` 是数组视图）。
+
+**状态**：已诊断 + 已复现，待修（不在本轮）。
+
+### R8 的独立验证（含一处措辞纠正）
+
+早先我用"`sblat2.f` 转译后 0 错误"作为 R8 有效的证据 —— **那不是 R8 的证据**：
+单独转 `sblat2.f` 时输入里**没有** `TESTING/LIN/chkxer.f`，也就**没有孪生声明可撞**，
+所以那次编译本来就不涉及 R8 的机制。
+
+真正能验证 R8 的实验是把两者放一起（`sblat2.f` 在 :3316 定义了自己的 `CHKXER`、
+:3388 `XERBLA`，正是该形状）：
+
+```
+$ run_pipeline.py <sblat2.f + TESTING/LIN/chkxer.f>
+$ grep '#include' out/sblat2.cpp
+  #include "runtime/common.h"
+  #include "runtime/abi_mangle.h"
+  #include "common_blocks.h"
+  #include "sblat2.h"          ← 没有 TESTING/LIN/chkxer.h ✔
+$ g++ -fsyntax-only out/sblat2.cpp
+  0 条 error
+```
+
+第 28 行的 `#include "TESTING/LIN/chkxer.h"` 已经消失 —— 那是 R8 的修法在起作用。
+
+---
+
+## 本轮之后仍需重跑才能确定的类别
+
+`baseline.log` 生成于 **23:16**、overlay 生成于 **22:16**，**都早于 R8（23:30）**。
+所以下列类别**必须先重跑 edd** 才知道还剩多少：
+
+| 类别 | log 中条数 | 判断 |
+| --- | --- | --- |
+| `default argument given for parameter N of 'void chkxer_…'` | 100+ | R8 大概率已修（正是它针对的形状），待确认 |
+| `no matching function for call to 'read(f2c_i8&, int)'` | 15 | **R9 已修** |
+| `invalid conversion from 'int' to 'const char*'` | 15 | **R9 已修**（同站点的第二条诊断） |
+| `request for member 'data' in 'sa'` | 16 | R12，待修 |
+| `real(f2c::arr<double, 1>&)` | 4 | R14，待修 |
+| `conflicting declaration of C function '… sdiff_'` | 6 | R13，待确认 |
+| `no match for 'operator='/'operator+'` on `f2c_cN` | 7 | **R11 已修** |
+| `'__la_xisnan_MOD_sisnan' was not declared` 等 | 288 | R5，待修（最大类别） |
+| `'ssafmin' was not declared` | — | R6，待修 |
+
+### R5 复现与修法（已可执行，待门禁通过后落地）
+
+**精确复现**（用 `test_lapack_shapes_red.py:277` 的夹具，四个文件一起转）：
+
+```
+usenan.cpp:10:  #include "SRC/sisnan.h"                            ← 普通 external 的头
+usenan.cpp:19:  F2C_ABI_MODULE(la_xisnan, sisnan)(f2c_arg(temp));  ← 模块拼写
+$ g++ -fsyntax-only usenan.cpp
+error: '__la_xisnan_MOD_sisnan' was not declared in this scope
+```
+
+调用点与包含**各选了一个 SISNAN**，所以调用没有声明。这就是 288 行的来源。
+
+**修法**：`usenan.f` 里 `EXTERNAL SISNAN` 是**显式声明**，按 F2018 该名字指外部过程
+（除非该模块被 use-associated，而这里没有）。所以**显式 EXTERNAL 必须压过
+`module_proc_map`** —— 那张表是全局的 name→module 映射，无法表达"两个过程同名"，
+不该为被显式声明为 external 的名字作答。
+
+主改点（`src/lowering/expr_hir.py: _module_owner_for`），在回退到扁平表**之前**：
+
+```python
+    # 该 unit 显式声明为 EXTERNAL 的名字不得由 module_proc_map 作答：
+    # 后者是全局 name→module 表，装不下"两个过程同名"，而显式 EXTERNAL
+    # 按 F2018 就指外部过程。lookup_current 只看本单元自己的作用域。
+    _sym = ctx.global_symbols.lookup_current(name) if ctx.global_symbols else None
+    if _sym is not None and getattr(_sym, 'is_external', False):
+        return ""
+    return ctx.module_proc_map.get(resolve_rename(name, ctx), "")
+```
+
+配对改点（`src/passes/forward_decls.py:189`）：同一个判断，`mod_name` 传 `""`，
+否则调用点与前向声明又会各说各话（**两端必须一起改**，这是 R5 的原始机制）。
+
+**验收**：把 `test_lapack_shapes_red.py` 的 shape 3 从 `xfail(strict)` 转正，
+不需要新写测试。**另需确认**：`lookup_current` 走的是本单元作用域，
+所以这个改动**顺带**对 R12 的跨单元泄漏免疫（不是修它，但不会被它带偏）。
+
+⚠️ **风险**：这是核心名字解析，影响面 288 行错误。必须小步：先只改 `_module_owner_for`
+一处 → 转正 xfail 测试 → 跑门禁，确认 NASTRAN/MYSTRAN 不回归，再改 forward_decls 那端。

@@ -729,7 +729,55 @@ symbol`；改成"写入两张表"后消除）。
 
 **编译**：`cblat1.cpp` 与 `sblat1.cpp` **0 错误**。
 
-**状态**：🔶 **已回退**（代码退回 `e9985731^`，红测试标 `xfail(strict)`）。
+**状态**：✔ **已修（重做版）**。首次尝试被门禁否决并回退，下面是根因与正解。
+
+### R12 重做：根因是"声明用覆盖层判定存在性"
+
+回退后探针给出决定性事实：`enter_scope` 两次都拿到 `file_id` 且 own=SET，
+但 **`declare_current('sa')` 只发生了 1 次**（两个文件都该声明）。
+追到 `symbol_collector.py:793`：
+
+```python
+existing = self._symbols.lookup_current(vname)   # ← 被当作"存在性"判定
+if existing is None:
+    existing = HirSymbol(...)
+    self._symbols.declare_current(vname, existing)   # ← "没找到"才声明
+```
+
+`lookup_current` 成了**覆盖层**之后，它会从**合并表**里找到另一个文件的 `sa`
+→ `existing` 非空 → **根本不声明** → 本文件 own 表永远为空 → R12 原缺陷复现。
+**同一个方法被当成两个问句用**："我的作用域里有吗"（声明用）与
+"这个名字指向什么"（读用）。
+
+**正解**：把这两个问句分开。
+
+| 方法 | 语义 | 使用者 |
+| --- | --- | --- |
+| `lookup_own`（新增） | **只看本单元自己的（文件限定）作用域** | 声明路径的存在性判定 |
+| `lookup_current` | **覆盖层**：own 先，未命中回落合并表 | 读/解析 |
+
+并把**写入侧**也补齐（此前只有读侧带文件）：
+
+- `module_use_pass.py:193`：`set_current_unit(uname)` → `set_current_unit(uname, file_id=fid)`
+  —— 该循环本就是 `for (fid, uname), vnames in module_use_map.items():`，`fid` 在手
+  （`key = (fid, uname)`，见 :446）。USE 导入的名字从此进 own 表。
+- `symbol_collector.py` 的 **7 处** `lookup_current` 改为 `lookup_own`：声明门
+  （局部变量、COMMON 成员、dummy）以及"找到就改"的四处
+  （`is_external = True`、`used_as_variable = True`、COMMON 成员类型）
+  —— 它们若走覆盖层就会去改**别的文件**的同名符号，那正是污染本身。
+
+**验证（三类同跑，这是上次失败的教训）**：
+
+| 验证项 | 结果 |
+| --- | --- |
+| R12 红测试 `test_same_named_unit_scope.py` | ✔ PASS（移除 xfail 后） |
+| `e2e_multi/gap_proc_name_shadows_module_array` | ✔ `999 1 2`（上次在此崩溃） |
+| `e2e_multi/gap_common_member_module_array_abi` | ✔ `me/ke = 3.0`（上次 DIFF） |
+| 真实语料四驱动 | ✔ `cblat1` → `&sa`（标量）、`sblat1` → `sa[...]`（数组） |
+| 全量单测 | ✔ **1357 passed, 5 xfailed, 0 failed** |
+
+上次只用 `?blat1` 四个同构驱动验——它们**各有自己的声明**，所以"USE 导入的名字"
+那条路径完全没被覆盖，而那两个 e2e_multi 夹具恰好只走那条路。
 
 ### R12 回退记录：它确实修好了症状，但打坏了 USE 导入的名字
 

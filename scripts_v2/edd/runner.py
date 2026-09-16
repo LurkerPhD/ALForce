@@ -676,10 +676,11 @@ def run_config(fc: str, int8: bool, selected: list[str],
         _prog_phase('build', len(targets))
     t2 = time.monotonic()
     if targets:  # never run bare `ninja` — it would build ALL
-        ninja_cmd = ['ninja', '-k', '0']
-        if jobs > 1:
-            ninja_cmd += ['-j', str(jobs)]
-        ninja_cmd += targets
+        def _ninja_for(n_jobs: int) -> list[str]:
+            cmd = ['ninja', '-k', '0']
+            if n_jobs > 1:
+                cmd += ['-j', str(n_jobs)]
+            return cmd + targets
 
         _linked = 0
 
@@ -710,8 +711,9 @@ def run_config(fc: str, int8: bool, selected: list[str],
                                             detail='build failed'))
                 return
 
-        code, lines = _cmake(ninja_cmd, build_env, build_log, cwd=build_dir,
-                             on_line=_on_build_line)
+        code, _jobs_used = _build_with_backoff(
+            _ninja_for, build_env, build_log, build_dir, jobs,
+            on_line=_on_build_line)
     if _build_done:
         # ninja skips already-built targets — reconcile so the bar
         # reaches the announced phase total.
@@ -961,19 +963,24 @@ def _mem_capped(cmd: list[str]) -> list[str]:
 
 def _cmake(cmd: list[str], env: dict, log_path: Path,
            cwd: Path = PROJECT_ROOT,
-           on_line=None) -> tuple[int, list[str]]:
+           on_line=None, append: bool = False) -> tuple[int, list[str]]:
     """Run a subprocess, tee output to *log_path*, return (rc, lines).
 
     Every external command goes through here, so this is where the memory
     cgroup is applied (see _MEM_BUDGET).  A command the kernel kills for
-    exceeding it surfaces as rc 137, which the callers already handle as a
-    build failure.
+    exceeding it surfaces as rc 137 — see :func:`_cgroup_kill`, which is what
+    a caller should ask; a bare 137 does not by itself say the wall fired.
 
     ``on_line`` — optional ``Callable[[str], None]`` invoked per output
     line as it is produced (live progress parsing, e.g. ctest status).
+
+    ``append`` — keep what is already in the log instead of truncating it, so
+    a retry after a kill leaves the killed attempt's output in place.  The
+    evidence of WHY it was killed is the first thing a later reading looks
+    for, and truncating on retry would throw it away.
     """
     lines: list[str] = []
-    with log_path.open('w', encoding='utf-8') as lf:
+    with log_path.open('a' if append else 'w', encoding='utf-8') as lf:
         p = subprocess.Popen(_mem_capped(cmd), stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True,
                              bufsize=1, env=env, cwd=cwd)
@@ -987,6 +994,71 @@ def _cmake(cmd: list[str], env: dict, log_path: Path,
                 on_line(line)
         rc = p.wait()
     return rc, lines
+
+
+def _cgroup_kill(rc: int) -> bool:
+    """Did the memory wall WE set kill this command?
+
+    SIGKILL is 137 (128 + 9).  A bare 137 proves nothing on its own — any
+    SIGKILL looks identical, including one from systemd's own scope teardown.
+    What makes it the wall is the conjunction pinned here: the command ran
+    under a cgroup budget we applied (``_MEM_BUDGET``) that systemd actually
+    honoured.  Asserting only then is the difference between reading a number
+    and guessing at it.
+
+    Callers act on this by RETRYING with a smaller footprint, never by
+    reporting it as a failure of the work the command was doing — see
+    :func:`_build_with_backoff`.
+    """
+    return rc == 137 and bool(_MEM_BUDGET) and _systemd_run_available()
+
+
+def _build_with_backoff(cmd_for_jobs, env: dict, log_path: Path, cwd: Path,
+                        jobs: int, on_line=None) -> tuple[int, int]:
+    """Run the build, halving its parallelism until it fits the memory wall.
+
+    The wall (``_MEM_BUDGET``) is sized from what the machine has, but WHICH
+    parallelism fits under it depends on what is being compiled, and no
+    constant can size that: a generated test can make one translation unit
+    arbitrarily heavy.  So the build measures it instead of predicting it —
+    the first attempt fits or is killed, and a kill only ever means "too many
+    at once", which is answered by running fewer at once.
+
+    This is the whole of the fix for the failure that motivated it: 4 configs
+    × `-j 6` under a 7.98 GB cgroup had each compile holding 1.33 GB, and one
+    cc1plus peaking at 2.1 GB got the process killed — leaving no artifact, so
+    the stem was reported CPP_BUILD_FAIL and read as a transpiler bug in a
+    test that had done nothing wrong.  Halving until it fits turns that into a
+    slower build on a small machine, which is the correct trade, and it needs
+    no per-machine knowledge: any memory capacity converges, and on a machine
+    where the first attempt fits, nothing changes at all.
+
+    Ninja is incremental, so a retry resumes where the kill stopped it rather
+    than starting over — the cost of the killed attempt is the work it managed
+    to do.
+
+    Returns ``(rc, jobs_used)``.  ``cmd_for_jobs(n)`` builds the argv for *n*
+    parallel jobs.
+    """
+    cur = max(1, jobs)
+    attempt = 0
+    while True:
+        rc, _ = _cmake(cmd_for_jobs(cur), env, log_path, cwd=cwd,
+                       on_line=on_line, append=attempt > 0)
+        if not _cgroup_kill(rc):
+            return rc, cur
+        if cur <= 1:
+            # One compile at a time is the floor; the wall stays behind it for
+            # the single translation unit too heavy to fit at all, which is
+            # what it is for.
+            return rc, cur
+        nxt = max(1, cur // 2)
+        log.action(
+            f"the memory wall killed the build at -j {cur}; retrying at "
+            f"-j {nxt} (ninja resumes where the kill stopped it)",
+            action=Action.INFO)
+        cur = nxt
+        attempt += 1
 
 
 def _convert_error(test: str, *logs: Path) -> str:

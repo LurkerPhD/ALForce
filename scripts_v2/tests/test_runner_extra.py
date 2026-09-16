@@ -365,7 +365,7 @@ def test_run_config_results_include_streamed_tests(tmp_path, monkeypatch):
     streamed = []
     collected = []
 
-    def fake_cmake(cmd, env, log_path, cwd=None, on_line=None):
+    def fake_cmake(cmd, env, log_path, cwd=None, on_line=None, append=False):
         # Convert phase (ninja f2c_*_convert) → produce artifacts; ctest
         # phase → emit Passed lines the runner parses live.
         if 'ctest' in cmd:
@@ -447,7 +447,7 @@ def test_run_config_target_progress_spans_all_phases(tmp_path, monkeypatch):
 
     fp2 = FakeProg()
 
-    def fake_cmake(cmd, env, log_path, cwd=None, on_line=None):
+    def fake_cmake(cmd, env, log_path, cwd=None, on_line=None, append=False):
         if 'convert' in str(cmd):
             pass  # convert batch — runner counts whole phase after
         elif 'ctest' in cmd:
@@ -505,7 +505,7 @@ def test_partial_cache_hit_results_include_cached(tmp_path, monkeypatch):
         (bd / 'gen' / t / f'f2c_{t}_gfortran').write_text('exe')
         (bd / 'gen' / t / f'f2c_{t}_cpp').write_text('exe')
 
-    def fake_cmake(cmd, env, log_path, cwd=None, on_line=None):
+    def fake_cmake(cmd, env, log_path, cwd=None, on_line=None, append=False):
         if 'ctest' in cmd:
             for i, t in enumerate(('fresh_t',), 1):
                 if on_line:
@@ -572,7 +572,7 @@ def _mk_run_env(tmp_path, monkeypatch, tests):
 
 
 def _fake_cmake_recording(cmds):
-    def fake_cmake(cmd, env, log_path, cwd=None, on_line=None):
+    def fake_cmake(cmd, env, log_path, cwd=None, on_line=None, append=False):
         cmds.append(list(cmd))
         log_path.write_text('')
         return 0, []

@@ -1454,3 +1454,38 @@ R12 之后使用侧解析到**本文件自己的** `A(NMAX,*)` 符号，而该�
 物化已被运行时支持：`src/runtime/array_v2.h:471` 的
 `arr& operator=(const implied_do<Func>&)`。缺的是在**实参位置**建一个
 `f2c::arr<T,N>` 临时量再传——`extra_stmts` 通道正是为此存在。
+
+
+### R12 机制完全定位：`is_param` 是唯一的开关
+
+追到底了。`src/lowering/expr_hir.py` 的降级链：
+
+```
+_lower_array_ref
+  sym = ctx.global_symbols.get(name)                       ← R12 改变了这里的答案
+  is_param = _is_unit_param(name, ctx) or sym.is_dummy
+  cstyle = _lower_cstyle_ref(name, indices, sym, ctx, safe_name, is_param)
+              └─ if not _use_cstyle_subscript(sym, is_param, name, ctx): return None
+                                                                  ↓ None 落回
+                                                        CppFortranArrayRef → a(i,j)
+```
+
+而 `_use_cstyle_subscript` 的**最后一行**：
+
+```python
+return (_cpp_t is None
+        or (_has_name and not _is_ptr_array)
+        or (isinstance(_cpp_t, _CAT) and is_param))      # ← is_param 为真必然 True
+```
+
+**`is_param` 为真 ⇒ 必然走 C 风格扁平 `a[...]`**，与假定大小一致。
+所以那 507 条错误里 `a(i,j)` 的产生，唯一原因就是 **`is_param` 变成了 False**
+（`_is_unit_param` 与 `sym.is_dummy` 双双为假）。
+
+**结论（比上一版更收窄）**：R12 的修复点**不是**改判定规则（规则本来就是对的），
+而是让**使用侧解析到与声明侧同一个符号**——`sym.is_dummy` 是符号属性，
+R12 让 `gs.get(name)` 换了答案，属性随之翻转。
+下一步应验证：R12 版本下 SMAKE 里 `a` 的 `gs.get` 命中的到底是什么符号
+（很可能是**另一个文件同名单元**的 `a`，其 `is_dummy=False`），
+若是，则 R12 的正确形态是"**局部符号优先，但 USE 导入/宿主/外层作用域仍须可达**"，
+而不是"只认 own 作用域"。

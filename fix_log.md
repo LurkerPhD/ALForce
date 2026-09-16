@@ -1700,3 +1700,129 @@ R14 的 xfail 恢复为 strict。
    `run_in_background` 让 gate 成为该任务的前台进程。
 3. 判门禁结果一律**读日志里的 `PASSED`/`FAILED`**，不看进程退出码 ——
    第 2/3 跑的启动命令都报了 "completed (exit code 0)"，而 gate 其实没跑完。
+## R14 + R18 — 已定位（同一个根因）：转换内建函数**不携带默认 kind 的宽度**
+
+**证据链**（全部先测量、后修改）：
+
+1. **R14 的现象**：`real(f2c::arr<double,1>&)`，4 条（dblat1/zblat1 各 2，
+   含 64 位变体共 4 行）。源码 `dblat1.f:781`：
+   `CALL TESTDSDOT(REAL(DSDOT(N,REAL(SX),INCX,REAL(SY),INCY)), REAL(DT7(KN,KI)), REAL(SSIZE1(KN)), .3125E-1)`
+   而 `TESTDSDOT` 的 `SCOMP,STRUE,SSIZE,SFAC` 全是 `REAL`。
+2. **第一次尝试（上一批）回退的真因**：把 REAL/DBLE/SNGL 加进
+   `ELEMENTAL_ARRAY_IMPLIED_DO` 后**能编译**，但算出 **35.3750**（gfortran
+   130.0000）。当时结论是"f2c_arg(ido) 交出去的是生成器地址"。**这个结论是错的**：
+   35.3750 **恰好**是从 8 字节 double 缓冲区里按 4 字节 float 读出来的结果
+   （0+1.9375+0+2.125，float 位型 (3,0,4,2)），也就是传给被调方的**是 8 字节元素**。
+3. **真正的机制**：`f2c::real(f2c_r8)` 返回 `f2c_r8`（恒等）。所以
+   `REAL(double)` 只丢掉了字面类型，**没丢宽度**。Fortran 里 `REAL(x)` 的
+   默认 kind 由 `-r8/-r4` 决定；gfortran 实测 `REAL(1d0/3d0)` 在无 `-r8` 时
+   得到 `0.33333334326744080`（4 字节），即**这是一次收窄**。
+4. **R18（新发现，比 R14 更严重）**：同一个根因在**已经能编译**的标量路径上。
+   `CALL SUBR(REAL(D))`（D 为 DP，哑元 `REAL A`）生成
+   `subr(f2c_arg(f2c::real(d)))`，实测打印 **0.0000**，gfortran 打印 **1.5000**。
+   即：**静默算错值**，而它一直在门的样本之外。
+
+**修法（类型导向的显式宽度转换）**：
+
+- `intrinsics.conversion_cast_width(name, operand_cpp_name, real_width)` 是新的
+  唯一权威：`REAL/FLOAT` 取**操作数的 kind**（COMPLEX 取**分量** kind），
+  其余数值类型取文件默认宽度（`-r8` 时为 8）；`DBLE/SNGL` 的结果 kind 与操作数
+  无关，仍然交给运行时重载（返回 None）。
+- `FORTRAN_INTRINSIC_TO_C["REAL"]` **保持 "f2c::real" 不动** ——
+  `tests/unit/test_intrinsics.py:130` 直接断言了这张表的值，而且参数化 KIND 形式
+  （`REAL(a,8)`）走的 `real_cast_type_name` 本来就正确。
+- 四个站点各挂一次：元素化展开的 **lambda body**、嵌套转换的**内层**调用、
+  标量站点的直接调用；标量站点另加一条"只包转换调用本身"的守卫，
+  否则会把 `f2c::ido(...)` 整个包进 cast（非法）。
+- **`REAL(COMPLEX*16)` 必须仍是 double**（F2018 16.9.163：取分量 kind）。
+  第一次的"一刀切 cast"在这里把 1/3 收窄到 0.33333334326744080 —— 实测发现、
+  未提交。现在由 `conversion_cast_width` 的 COMPLEX 分支处理。
+
+**验证（进程内补丁，未改树）**：5 个用例全部与 gfortran 一致 ——
+R14 夹具(130.0000)、标量收窄(1.5000)、COMPLEX 分量 kind(两个值都保精度)、
+`REAL(dp)` 赋给 dp(41.2500)、嵌套 `SQRT(REAL(dp 数组))`(10.0000)。
+
+**为什么这一次没有重演"能编译但算错"**：上一次只把名字加进了集合，
+把**宽度**留给了运行时那个 kind-unaware 的重载；这一次宽度在 lowering 里被显式写出。
+
+
+## R12 — 已定位（第四次尝试之后终于有最小复现）
+
+**最小复现**：`cblat1.f` 与 `sblat1.f` 同时转换 —— 两文件的 `SUBROUTINE CHECK1`
+同名，`sblat1.f` 声明 `REAL SA(10)`（数组），`cblat1.f` 声明 `REAL SA`（标量）。
+批量转换时 `cblat1.cpp:356` 发 `sa.data()`，而它自己的声明是 `static f2c_r4 sa`。
+单独转换 `cblat1.f` 时 **0 条** —— 缺陷需要**同批的另一个文件**才出现。
+
+**根因（把 v1–v4 的失败一次性解释清楚）**：
+
+| 阶段 | 数据来源 | 是否正确 |
+|---|---|---|
+| 声明侧 | `HirDeclaration.variables[i]` —— **单元自己的符号对象** | ✅ 每文件正确（实测 `cblat1.cpp` 是 `f2c_r4 sa`，`sblat1.cpp` 是 `f2c::arr<f2c_r4> sa`） |
+| 参数侧 | `ctx.global_symbols.get(name)` —— **按名字合并**的符号表 | ❌ 同名单元互相顶替 |
+
+`enter_scope`（`symbol_table.py:79`）**故意**为同名单元复用同一个 dict
+（MYSTRAN 三处同名 CONTAINS 的宿主局部变量依赖它），所以这个合并不该动 ——
+**这正是 v1–v4 全部失败的共同点：它们都在改符号表/作用域键，于是下游
+（USE 导入、假定大小数组、声明可见性）各断一条**。
+
+**修法（让参数侧读声明侧的数据源，不碰符号表）**：
+`LowerContext.current_hu` 携带"正在降低的单元"，参数分类器先查该单元
+**自己的** `HirDeclaration`；只有当本单元**确实声明了**这个名字时才以此为准
+（否则保持既有符号表判定 —— 因此 USE 导入/模块数组/宿主关联的路径
+**根本走不到新分支**）。
+
+**验证（进程内补丁，未改树）**：
+- `cblat1.f` + `sblat1.f` 同批：**恰好 4 处**改写（`sa` → `&sa`），
+  同名标量 `size`/`icheck` 仍是 `.data()`；两个单元 `g++ -fsyntax-only` **全清**（基线 4 条错）。
+- **三次尝试都打坏的 3 个夹具**（`gap_proc_name_shadows_module_array`、
+  `_variant`、`gap_common_member_module_array_abi`）：10 个 `.cpp`
+  **逐字节相同**（带修 vs 不带修）。
+
+
+## R12 + R14/R18 合并后的收敛测量（进程内补丁，未改树）
+
+在 `benchmarks/lapack/BLAS/TESTING` **全集**（13 个 .cpp，即 `?blat1/?blat2/?blat3`
+与 xblat 变体）上：
+
+| 状态 | g++ -fsyntax-only 错误行 |
+| --- | --- |
+| 基线（当前树 `42910b8f`） | **10**（cblat1 4 + zblat1 4 条 `.data()`；dblat1 2 条 `real(f2c::arr<double,1>&)`） |
+| 只上 R12 | **2**（R12 的 8 条全清，**零新增**） |
+| R12 + R14/R18 一起 | **0**（`g++ rc=0`） |
+
+语料全量（6794 文件）里同一批站点因 `_64` 变体而翻倍，
+所以两处修完，`build_lapack/f2c_log/baseline.log` 里那 **20 行应全部消失** ——
+这正是本轮 goal 的收敛目标。当然**以门禁 + 下一次 edd 为准**，
+进程内补丁只用来在改树之前确定方向。
+
+**"只上 R12 时零新增"是这次和 v1–v4 的关键差别**：前四次每一次都在
+别的夹具上新增错误（USE 导入 2 DIFF / 507 条 / 300 条），因为它们在动
+全局名字解析；这次新分支只在本单元**确实声明过**该名字时触发，
+所以碰不到那些路径。
+
+
+---
+
+## 门禁记录：R14/R18 与 R12 之后（提交 `8dfeb248`、`9d6c8f50`）
+
+| TEST | 内容 | `8dfeb248`（R14/R18） | `9d6c8f50`（R12） |
+| --- | --- | --- | --- |
+| 1 | 最小复现案例回归 | ✔ PASS | ✔ PASS |
+| 2 | 效率复现案例现状 | ✔ PASS | ✔ PASS |
+| 3 | NASTRAN95 all-C++（1846 文件） | ✔ PASS | ✔ PASS |
+| 4 | MYSTRAN 流程 all-C++（1964 文件） | ✔ PASS | ✔ PASS |
+
+两次都是 **ALL TESTS PASSED (4 passed, 0 failed, 0 status-only)**。
+
+**这两次通过的分量不一样**：
+
+- R14/R18 的 TEST 3/4 是"转换内建函数改动"在**大语料**上的检验 ——
+  改的是每个文件都会走到的内建函数路径，所以要靠 NASTRAN/MYSTRAN 才压得住。
+- R12 的 TEST 3/4 是**针对性**的：第二次尝试在 NASTRAN 上炸出 **507 条**、
+  第三次 **300 条**；而 TEST 4 的 MYSTRAN 正是"同名 CONTAINS 单元"
+  （`GET_MAX_MIN_ABS` 三处）所在，也就是**当初不得不合并作用域的原因**。
+  两处都过，说明"不动符号表、只让参数侧改读声明侧"这个方向确实躲开了所有下游。
+
+单元测试同步：`1361 passed, 4 xfailed` → `1362 passed, 3 xfailed`（R12 那条转正）。
+
+**累计**：R8 · R9 · R11 · R15 · R16 · R17 · R14 · R18 · R12 全部已修且过门禁。

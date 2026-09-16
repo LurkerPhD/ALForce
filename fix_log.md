@@ -846,3 +846,189 @@ error: '__la_xisnan_MOD_sisnan' was not declared in this scope
 
 ⚠️ **风险**：这是核心名字解析，影响面 288 行错误。必须小步：先只改 `_module_owner_for`
 一处 → 转正 xfail 测试 → 跑门禁，确认 NASTRAN/MYSTRAN 不回归，再改 forward_decls 那端。
+
+---
+
+## 贯穿性主线：三处"按名字索引的表"都假设了名字唯一，语料在 102 处违反
+
+R8、R12、R5 看着是三个 bug，实测是**同一个错误假设的三次重复**：
+
+| 项 | 被名字索引的表 | 键 | 语料事实 |
+| --- | --- | --- | --- |
+| R8 | `func_def_file` | 过程名 → **一个**文件 | 同文件自带的 `CHKXER` 与 `TESTING/LIN` 的另一份同名 |
+| R12 | 符号表单元作用域 `_unit_scope` | 单元名 → **一张**作用域 | `check1` 在 8 个文件里 |
+| R5 | `module_proc_map` | 过程名 → **一个**模块 | `SISNAN` 既是 external 又是模块过程 |
+
+**实测语料规模**（`benchmarks/lapack`，3612 个文件 / 3338 个单元）：
+
+```
+cross-file duplicate unit names: 102
+  xerbla   in 9 files      chkxer  in 9 files
+  header   in 8 files      check1  in 8 files
+  check2   in 8 files      stest   in 8 files
+  stest1   in 8 files      itest1  in 8 files
+  schk1..schk6, smake  in 4 files each
+```
+
+**这正是这些缺陷反复出现在 BLAS/TESTING 的原因**：那 24 个 `?blat?` 测试驱动
+是**同构**的（每个都自带 `HEADER`/`CHECK1`/`CHECK2`/`STEST`/`XERBLA`/`CHKXER`），
+所以"名字唯一"的假设在那里被违反得最密集。
+
+**方法论含义**：修这类缺陷时，**"这个名字在本语料里唯一吗"必须是一个被问出来的问题**，
+而不是默认成立。我的 R12 探针数次"通过"就是因为夹具只有一个文件
+（见 [determinism-needs-independent-samples] 的同源教训）。
+
+**因此 R12 的修法（按 (文件, 单元名) 建作用域键）优先级上调**：它不是修 16 处
+`sa.data()`，而是拔掉这一类里最深的一根。R8 已修、R5 有方案，R12 是剩下那根。
+
+### R12 的可执行改法（向后兼容，等 edd 跑完再落地）
+
+**调用点形状实测**（`grep set_current_unit`，共 75 处）：
+
+| 实参 | 处数 | 说明 |
+| --- | --- | --- |
+| `None` | 25 | 复位/清除当前单元 —— **无需改** |
+| `hu.name.lower()` | 16 | **`hu` 在手**，可顺带传 `hu.file_id` |
+| `uname` / `unit_name` / `saved…` 等 | 34 | 字符串形式，多为复位或降级；文件上下文已建立 |
+
+**改法（不破坏 MYSTRAN 的 H007 累积需求）**：注册时**同时**建两张索引 ——
+精确键 `(file_id, unit_name)` 与今天的合并键 `unit_name`：
+
+```python
+enter_scope(unit_name, file_id=None)
+    # 精确：self._unit_scope[(file_id, name)] = scope      （file_id 给定时）
+    # 合并：self._unit_scope_merged.setdefault(name, {}).update(...)  ← 今天的行为
+set_current_unit(unit_name, host_name=None, file_id=None)
+    # file_id 给定 → 用精确作用域；省略 → 用合并作用域（**即今天的行为**）
+```
+
+于是：
+
+- **16 处** 传 `hu.name.lower()` 的改为传 `file_id=hu.file_id` → 拿到精确作用域
+  （其中包括 ABI 分类器那处，正是 R12 症状的现场）。
+- **其余 59 处** 一字不改，行为与今天**逐位相同** → MYSTRAN 的 H007 不可能因此回归。
+- **增量可验证**：先只改分类器那一处 → 跑 R12 红测试转绿 → 跑门禁确认
+  MYSTRAN 不回归，再逐步把其余 15 处切过去。
+
+**为什么这是"拔根"而不是"补症状"**：R12 的症状是 16 处 `sa.data()`，但按实测
+**102 个跨文件重名单元**，同一个错误假设还会以别的形式冒出来。精确作用域是
+"名字不唯一"这个事实的正确表达。
+
+⚠️ **纪律**：`edd_loop.py` 自身调用 gitguard（关键路径含 `src/`、`tests/`），
+**跑动期间改这两个目录会让本轮 edd 失败** —— 与门禁同一条纪律。
+
+---
+
+## 本轮 edd（提交 `97af508b` 之后）：错误 450 → 44 行，剩 4 个根因
+
+`python3 scripts_v2/edd_loop.py allcpp --mode release -c f2c_lapack.json`
+（提交 `97af508b`，冻结树）结果：
+
+| 阶段 | 结果 |
+| --- | --- |
+| 转译 | `6794 / 6794 files have .cpp`，`pipeline.log` 0 错误 |
+| overlay | 10067 文件；3427 处 Fortran 引用指向 `.cpp` |
+| baseline 构建 | **`StemState.BUILD` → aborting** |
+
+**消失的类别**（证明前几轮修复生效）：
+
+| 类别 | 修前条数 | 现在 |
+| --- | --- | --- |
+| `default argument given … chkxer_/xerbla_/schk*` | 100+ | **0**（R8） |
+| `no matching function for call to 'read(f2c_i8&, int)'` | 15 | **0**（R9） |
+| `invalid conversion from 'int' to 'const char*'` | 15 | **0**（R9） |
+| `no match for 'operator='/'operator+'` on `f2c_c16`←`f2c_c32` | 7 | **0**（R11） |
+| `'__la_xisnan_MOD_sisnan' was not declared` 等（R5 类） | 288 | **0** |
+| `'ssafmin' was not declared` | — | **0** |
+
+**剩余 44 行，集中在 9 个文件（`?blat1`/`zblat2`/`zblat3`，各有 `_64` 与非 `_64` 两份），4 个根因**：
+
+| 根因 | 条数 | 状态 |
+| --- | --- | --- |
+| **R12** `request for member 'data' in 'sa'` | 16 | 红测试+夹具已备、改法已设计 |
+| **R15** `redefinition of MAIN__` + `return-statement with a value` | 12 | 已见证据，最小 arrange 未找到 |
+| **R16** `ambiguous overload`（`operator=` c16←i8、`operator\|\|` l8/l4） | 12 | 根因已定位（见下） |
+| **R14** `real(f2c::arr<double,1>&)` | 4 | 已复现 |
+
+---
+
+## R15 — 文件最后一个单元的体被发成第二个 `MAIN__`
+
+**症状**（`zblat1.cpp`，12 条 = 3 组 × 4 文件）：
+
+```
+zblat1.cpp:1385:6: error: redefinition of 'void MAIN__()'
+zblat1.cpp:1389:12: error: return-statement with a value, in function returning 'void'
+zblat1.cpp:1399:27: error: redefinition of 'int main(int, char**)'
+```
+
+`zblat1.f` 只有一个 `PROGRAM ZBLAT1`，但生成的 `.cpp` 里 `void MAIN__()` 出现**两次**，
+且 `int main` 也两次。第二个 `MAIN__`（1385）的体是：
+
+```cpp
+void MAIN__() {
+    f2c_r4 dxvals = {0};
+    f2c_r4 x = {0};
+    dxvals = x;
+    return 0;          // ← void 里 return 0，即那条 return-statement 报错
+}
+```
+
+**它来自 `zblat1.f` 末尾的 CONTAINS 子函数**：
+
+```fortran
+      RETURN
+      CONTAINS
+      DOUBLE PRECISION FUNCTION DXVALS(XX,K)     ! zblat1.f:1090
+      ...
+      DXVALS = X
+      RETURN
+      END
+      END
+```
+
+`DXVALS` 是 `ZB1NRM2` 的内部函数，**没有**出现在 `F2C_ABI_PROC(...)` 名单里，
+却以 `MAIN__` 的名字发射了一遍。注意生成体里的类型是 `f2c_r4`，而源里是
+`DOUBLE PRECISION` —— 类型也丢了。
+
+**已排除的假设**（都做了夹具，均**不触发**）：
+
+1. 单纯"函数是文件末尾"（`PROGRAM` + 末尾 `DOUBLE PRECISION FUNCTION`）→ 正确发射。
+2. `CONTAINS` 子函数（`SUBROUTINE OUTER` + `CONTAINS FUNCTION INNER`）→
+   `INNER` 干脆**不发射**（另一种缺陷），`MAIN__` 只有一个。
+
+所以触发条件还要别的成分（`ZB1NRM2` 的 `PARAMETER`/`INTRINSIC HUGE`/多处 `RETURN`？）。
+**红测试可直接用真实文件** `benchmarks/lapack/BLAS/TESTING/zblat1.f` 作 fixture
+（该缺陷就是"这个文件产出两个 `MAIN__`"），不必等 arrange 找齐。
+
+---
+
+## R16 — 复数/逻辑类型的 `operator=` 与 `operator||` 二义
+
+**根因（已定位）**：`f2c_c16` 只声明了
+
+```cpp
+f2c_c16& operator=(f2c_r8 v);   // common.h:183
+f2c_c16& operator=(int   v);    // common.h:184
+```
+
+赋一个 `long int` 时，两者都需**一次转换**（`long→double` 与 `long→int`），
+**等秩 → 二义**；字面量 `0` 同理。`f2c_c8` 更甚（三个重载 `f2c_r4`/`f2c_r8`/`int`
+**全是转换**，任何算术类型都二义）。
+
+行 5306 报的是 `‘f2c_c16’ and ‘long int’`（**甚至连复数都不是**）——说明同一行上
+还叠了别的类型问题。
+
+`operator||` 同理：`f2c_l8 || f2c_l4` 对
+`operator||(f2c_l8, f2c_l8)` 与 `operator||(f2c_l8, bool)` 都需一次转换
+（`f2c_l4→f2c_l8` / `f2c_l4→bool`），等秩 → 二义。只有 `?blat3` 的 `_64` 变体命中，
+因为那里 `f2c_l8` 与 `f2c_l4` 相遇。
+
+**修法方向**（与 R7 同类，属 runtime 头文件自包含修复）：
+
+- `operator=` 用**模板 + 约束**（或给整型宽度补非模板精确重载），使
+  `T=整数` 走一条**非转换**路径，消掉等秩。
+- `operator||`/`&&` 对 `(l8, l4)` 补一个精确重载，或同样改模板。
+
+⚠️ 这是 runtime 头（`src/runtime/`），改动影响**所有**生成代码，必须红测试先行
+（g++ 编译一个含 `c16 = <long>` 与 `l8 || l4` 的最小单元）。

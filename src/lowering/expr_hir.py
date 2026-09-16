@@ -2895,6 +2895,54 @@ def _type_directed_name(name: str, raw_args: List[Optional[HirExpr]]) -> Optiona
     return None
 
 
+def _builtin_arg_strategy(name: str) -> Optional[str]:
+    """The registered ABI strategy for builtin runtime *name*, if any.
+
+    The authority is ``intrinsics.BUILTIN_ARG_STRATEGY`` — the single place a
+    builtin runtime subroutine's argument ABI is written down.  Shared so the
+    statement path (``call_hir._lower_builtin_runtime``) and this expression
+    path ask the same question of the same table; the table's own lookup keys
+    the strategy by the LOWER-CASE name (``"etime"``), and every caller here
+    passes a name that may be upper-case, so the normalisation lives in one
+    spot.
+    """
+    from src.intrinsics import BUILTIN_ARG_STRATEGY
+    return BUILTIN_ARG_STRATEGY.get((name or "").lower())
+
+
+def _wrap_runtime_arg(args_exprs: List[CppExpression],
+                      raw_args: List[Optional[HirExpr]],
+                      ctx: LowerContext) -> List[CppExpression]:
+    """Pass each actual the way its runtime helper expects it.
+
+    A builtin whose registered strategy is ``addr_for_scalar`` takes a raw
+    data pointer: the runtime declares ``f2c_r4*`` (its array convention), so
+    an ARRAY actual must arrive as ``.data()`` and never as the ``f2c::arr``
+    object.  The statement path already applies this
+    (``call_hir._wrap_arg_addr_for_scalar``); this is the same rule for the
+    expression path, which built its argument list straight from ``lower_expr``
+    and so compiled a C++ type error instead —
+
+        INSTALL/dsecnd_INT_ETIME.cpp:16:21: error: cannot convert
+          'f2c::arr<float>' to 'f2c_r4*' {aka 'float*'}
+            t1 = f2c::etime(tarray);
+
+    A non-array scalar keeps its address-of (that same strategy's other leg),
+    but only for a named variable: a literal or an expression has no address
+    the callee may write through, so it stays as it is and the runtime's
+    scalar overload is chosen instead.
+    """
+    from src.hir.nodes import HirVariable as _HirVar
+    out = list(args_exprs)
+    for i, a in enumerate(raw_args):
+        if not isinstance(a, _HirVar) or i >= len(out):
+            continue
+        sym = ctx.global_symbols.get(a.name.lower())
+        if sym is not None and sym.is_array:
+            out[i] = CppDataRef(inner=out[i])
+    return out
+
+
 def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
                           raw_args: List[Optional[HirExpr]],
                           ctx: LowerContext) -> CppExpression:
@@ -2922,6 +2970,13 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
             if _info is not None and is_bare_array_view(_info.get("cpp_type")):
                 ae = _wrap_bare_array_view(ae, _info)
         args_exprs.append(ae)
+    # A builtin runtime helper's argument ABI is registered once
+    # (intrinsics.BUILTIN_ARG_STRATEGY) and applies to BOTH forms of the call.
+    # The statement path applies it; without this the expression path passed
+    # the f2c::arr object where the runtime declares a raw pointer, and the
+    # generated C++ did not compile (ETIME, see _wrap_runtime_arg).
+    if _builtin_arg_strategy(expr.name) == "addr_for_scalar":
+        args_exprs = _wrap_runtime_arg(args_exprs, raw_args, ctx)
     from src.intrinsics import FORTRAN_INTRINSIC_TO_C
 
     # A kind-less conversion intrinsic (INT(x), FLOAT(x)) stores through the

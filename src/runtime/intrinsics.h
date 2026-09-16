@@ -980,6 +980,18 @@ inline void etime(f2c_r4* array, f2c_r4* totim) {
     *totim = array[0] + array[1];
 }
 
+// The FUNCTION form of the same intrinsic: ``T = ETIME(ARRAY)`` fills the
+// ARRAY slots exactly as the subroutine does and RETURNS the total.  One
+// computation, two shapes — gfortran provides both, and the corpus uses this
+// one (LAPACK INSTALL/dsecnd_INT_ETIME.f, whose ``T1 = ETIME(TARRAY)``
+// previously emitted a call no overload accepted).  Delegating to the
+// subroutine keeps the two answers identical by construction.
+inline f2c_r4 etime(f2c_r4* array) {
+    f2c_r4 total;
+    etime(array, &total);
+    return total;
+}
+
 // RAND — Sun/HP Fortran extension, returns uniform random in [0, 1)
 // Takes an integer seed argument; returns REAL.
 inline f2c_r4 rand(f2c_i4 seed) {

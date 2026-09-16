@@ -1743,8 +1743,25 @@ class LowerToCppIRPass(Pass):
         seen_fwd, seen_fwd_names = self._collect_generated_fwd_decls(
             extern_blocks, forward_decls)
         # Pre-computed external/cross-file forward decls (from ForwardDeclPass)
+        #
+        # ``cpp_includes`` — NOT ``includes`` — is the list that carries the
+        # ``#include`` directives this guard must search.  ``includes`` is
+        # seeded empty and then holds only STRUCT includes
+        # (``_header_struct_includes``); the real list is built in
+        # ``_init_file_lowering_state`` from ``ctx.file_includes`` and is what
+        # the translation unit actually emits.  Passing the wrong one made
+        # ``included_headers`` empty at every call site, so the guard's
+        # "the callee's own header is already included, its typed declaration
+        # is authoritative" branch could never fire — and a converted callee's
+        # header (``TESTING/LIN/chkxer.h``) plus the caller's fallback
+        # declaration (``zblat3.h``) both landed in one translation unit with
+        # the SAME trailing hidden-length default argument:
+        #
+        #     zblat3.h:21: error: default argument given for parameter 6 of
+        #       'chkxer_(void*, ..., f2c_i4)' [-fpermissive]
+        #     TESTING/LIN/chkxer.h:9: note: previous declaration
         self._merge_external_fwd_decls(ctx, source_path, forward_decls,
-                                       seen_fwd, seen_fwd_names, includes)
+                                       seen_fwd, seen_fwd_names, cpp_includes)
 
         return self._build_translation_unit(
             source_path, base, includes, cpp_includes, extern_blocks, global_vars,

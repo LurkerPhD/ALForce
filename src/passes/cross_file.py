@@ -19,7 +19,7 @@ from src.hir.nodes import (HirCall, HirFunctionCall, HirStmt,
                             HIR_IO_CHAR_EXPR_ATTRS, CONSTRUCT_BODY_ATTRS,
                             hir_expr_positions)
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -39,6 +39,21 @@ class _ScanContext:
     sf_names: Set[str]
     struct_names: Set[str]
     local_var_names: Set[str]
+    # Procedures THIS file defines, by lowercase name.
+    #
+    # ``func_def_file`` answers "which file defines this name" with ONE file
+    # (first wins), so it cannot express "two files define it".  LAPACK's
+    # BLAS test drivers are each self-contained — ``zblat3.f`` carries its own
+    # ``SUBROUTINE CHKXER`` AND ``SUBROUTINE XERBLA`` beside the driver — while
+    # ``TESTING/LIN/`` ships a different ``CHKXER`` with a coincidentally
+    # identical signature.  Comparing only against the single recorded file
+    # let the caller include the OTHER one's header, putting two declarations
+    # of the same symbol in one translation unit.
+    #
+    # Defaulted (empty) so a direct ``_ScanContext(...)`` construction that
+    # predates this field keeps working: an empty set is the behaviour before
+    # it existed, so such a caller sees no change rather than a TypeError.
+    local_proc_names: Set[str] = field(default_factory=set)
 
 
 class CrossFileIncludePass(Pass):
@@ -93,6 +108,7 @@ class CrossFileIncludePass(Pass):
                     sf_names=sf_names_by_unit.get(hu.name.lower(), set()),
                     struct_names=struct_names,
                     local_var_names=local_var_names,
+                    local_proc_names={u.name.lower() for u in units if u.name},
                 )
                 self._scan_hir_unit(hu, sc)
 
@@ -389,7 +405,23 @@ class CrossFileIncludePass(Pass):
         # function calls, not array references.
         def_fid = sc.func_def_file.get(cname_lower)
         if def_fid:
-            if def_fid != sc.current_fid:
+            # A name THIS file also defines is not cross-file, whatever
+            # ``func_def_file`` recorded for it.  That map holds one file per
+            # name (first wins), so when two files define the same procedure —
+            # LAPACK's self-contained BLAS drivers carry their own CHKXER and
+            # XERBLA beside TESTING/LIN's — ``def_fid`` may name the OTHER one
+            # and this branch pulled its header in.  The TU then held two
+            # declarations of the symbol, and both carried the same trailing
+            # hidden-length default argument:
+            #
+            #   zblat3.h:21: error: default argument given for parameter 6 of
+            #     'chkxer_(void*, ..., f2c_i4)' [-fpermissive]
+            #   TESTING/LIN/chkxer.h:9: note: previous declaration
+            #
+            # The call site resolves to this file's own definition, which the
+            # same TU emits, so no include is needed.
+            if def_fid != sc.current_fid \
+                    and cname_lower not in sc.local_proc_names:
                 hdr = sc.file_id_to_header.get(def_fid)
                 if hdr and hdr not in sc.includes:
                     sc.includes.append(f'"{hdr}"')

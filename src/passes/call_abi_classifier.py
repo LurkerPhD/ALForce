@@ -103,8 +103,14 @@ class CallABIClassifierPass(Pass):
                        char_index: Dict[str, Dict[int, int]]) -> None:
         # Resolve symbols against this unit's own scope (innermost-first) so a
         # same-named variable in an unrelated unit cannot skew the ABI class
-        # (flat-table pollution, see scope_nested).
-        gs.set_current_unit(hu.name.lower())
+        # (flat-table pollution, see scope_nested).  The FILE is part of the
+        # unit's identity: a unit name alone is not unique in a corpus (four
+        # files define ``CHECK1``; 102 such names in benchmarks/lapack), and
+        # the name-keyed scope is MERGED across them, so without file_id a
+        # lookup reaches into another file's same-named unit — which is how
+        # ``cblat1.f``'s scalar ``SA`` was classified from ``sblat1.f``'s
+        # ``SA(10)`` and emitted as ``sa.data()``.
+        gs.set_current_unit(hu.name.lower(), file_id=hu.file_id or None)
         current_params = {hp.name.lower() for hp in hu.params}
         current_name = hu.name.lower()
         current_entry_names = entry_names_of(hu)

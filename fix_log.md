@@ -700,7 +700,36 @@ docstring 论证的是 host association 范畴（同名单元不互相看局部�
 双文件夹具的红测试 + MYSTRAN 的 H007 不能回归（`test_lapack_shapes_red.py`
 之外的既有 MYSTRAN 用例）。
 
-**状态**：已诊断到机制与约束，**待定修法**（需先做方向 1 的可行性验证）。
+**修法（已落地）**：符号表同时维护**两张**视图，一张回答问题、"另一张回答"是什么"：
+
+| 视图 | 键 | 回答的问题 | 消费者 |
+| --- | --- | --- | --- |
+| `_unit_scope`（不变） | 单元名 | "这个名字在该单元名下**存在**吗" | host 链查找、H007 存在性检查 |
+| `_qualified_unit_scope`（新） | `(file_id, 单元名)` | "它在这里**是什么**" | 知道自己在哪个文件的调用点 |
+
+`declare_current` 写入**两张**（own 优先，合并表同步），所以存在性视图仍然完整
+（MYSTRAN 的 H007 不受影响），而带文件的查找拿到本文件自己的声明。
+`set_current_unit`/`enter_scope` 新增**可选** `file_id`：
+**省略即今天的合并行为**，因此不需要文件上下文的调用点行为逐位不变。
+
+只改了两处调用点（最小面）：`symbol_collector`（注册时带上 `hu.file_id`）与
+`call_abi_classifier`（症状现场，`hu` 就在形参里）。
+
+**验证**（真实语料，四个同构驱动一起转）：
+
+```
+cblat1.cpp:  F2C_ABI_PROC(csscal)(&n, &sa, cx.data(), &incx);            ← 标量 sa 用 & ✔
+sblat1.cpp:  F2C_ABI_PROC(sscal)(&n, f2c_arg(sa[(incx-1)*5+np1-1]), …)  ← 数组 SA 仍正确 ✔
+```
+
+**关键是两半都对**：修好标量那半的同时，数组那半没有被打坏
+（曾出现一次中间态回归 —— 我把 own 作用域做成**新空字典**，声明落进合并表、
+读取读 own 表，于是 `unit 'CHECK1' references variable 'n' which resolves to no
+symbol`；改成"写入两张表"后消除）。
+
+**编译**：`cblat1.cpp` 与 `sblat1.cpp` **0 错误**。
+
+**状态**：✔ 已修（16 条全消）。
 
 ---
 

@@ -278,7 +278,12 @@ def resolve_hir_param_expr(expr: Optional[HirExpr], param_values: Optional[Dict[
         name = expr.name.lower()
         if param_values and name in param_values:
             val = param_values[name]
-            return str(val) if val is not None else None
+            # A named REAL constant in a COMPLEX PARAMETER's initializer
+            # needs the same wrapper a real LITERAL does (``chalf = rhalf``),
+            # so this is routed through the one helper rather than answering
+            # the scalar directly.
+            return _as_complex(
+                str(val) if val is not None else None, target_cpp_type)
         return None
     if isinstance(expr, HirBinaryOp):
         return _resolve_binary(expr, param_values)
@@ -386,6 +391,45 @@ def literal_to_cpp(lit_type: str, value: Any) -> Optional[str]:
     return None
 
 
+def _complex_type_name(target_cpp_type: Optional[Any]) -> Optional[str]:
+    """The ``f2c_c8``/``f2c_c16`` the declaration asks for, or None.
+
+    A COMPLEX PARAMETER whose initializer is a REAL expression keeps its
+    complex-ness (the real part is the expression, the imaginary part is
+    zero), so the declaration's type decides the wrapper — the same
+    authority the ``{w}`` placeholders in ``FORTRAN_INTRINSIC_TO_C`` read.
+    """
+    name = getattr(target_cpp_type, 'name', '') or ''
+    if name.startswith('f2c_c'):
+        return name
+    return None
+
+
+def _as_complex(text: Optional[str],
+                target_cpp_type: Optional[Any]) -> Optional[str]:
+    """Wrap a rendered REAL value for a COMPLEX declaration (see below).
+
+    Two ways a COMPLEX PARAMETER's initializer reaches here as a real value: a
+    real LITERAL, and a reference to a named REAL PARAMETER (LAPACK has both —
+    ``czero = 0.0_wp`` and ``chalf = rhalf``).  Both must render as the
+    complex form, so the wrapping is one helper rather than a rule applied at
+    one of the two.
+
+    A ``f2c_c8`` offers ``(int)`` and ``(f2c_r4, f2c_r4 = 0)``, and a bare
+    ``double`` converts to either in one standard conversion of EQUAL rank, so
+    ``static f2c_c8 czero = 0.0;`` is an ambiguity error rather than a wrong
+    value (crotg/zrotg/clartg/zlartg/clarnd).  Rendering the scalar loses the
+    type the declaration stated; this restores it, and leaves an
+    already-complex text alone.
+    """
+    if text is None:
+        return None
+    cname = _complex_type_name(target_cpp_type)
+    if cname is None or text.startswith('f2c_c'):
+        return text
+    return f"{cname}{{{text}, 0.0}}"
+
+
 def _resolve_literal(expr: HirLiteral, target_cpp_type: Optional[Any], param_values: Optional[Dict[str, str]]) -> Optional[str]:
     """Resolve a HirLiteral to its C++ literal text."""
     lit_type = (expr.lit_type or "").upper()
@@ -397,8 +441,11 @@ def _resolve_literal(expr: HirLiteral, target_cpp_type: Optional[Any], param_val
             re_str = resolve_hir_param_expr(value[0], param_values)
             im_str = resolve_hir_param_expr(value[1], param_values)
             if re_str is not None and im_str is not None:
-                return f"f2c_c8{{{re_str}, {im_str}}}"
+                cname = _complex_type_name(target_cpp_type) or "f2c_c8"
+                return f"{cname}{{{re_str}, {im_str}}}"
     rendered = literal_to_cpp(lit_type, value)
+    if rendered is not None and lit_type in ("REAL", "DOUBLE", "INTEGER"):
+        return _as_complex(rendered, target_cpp_type)
     # Unknown literal kinds fall back to the raw value, matching the
     # historical HIR renderer; the scalar core itself returns None (no
     # speculative rendering) for the AST path.
@@ -453,10 +500,17 @@ def _resolve_binary(expr: HirBinaryOp, param_values: Optional[Dict[str, str]]) -
 
 def _resolve_unary(expr: HirUnaryOp, param_values: Optional[Dict[str, str]]) -> Optional[str]:
     """Resolve a constant HirUnaryOp to its folded C++ literal."""
+    op = expr.op.strip()
+    # Only the sign operators fold to a NUMBER.  A unary node is also how the
+    # parser spells ``.NOT.``, and its result is a logical, not the operand's
+    # value — answering the operand here would be silently wrong rather than
+    # merely unresolved.
+    if op not in ("+", "-"):
+        return None
     v = _value_of(expr.operand, param_values)
     if v is None:
         return None
-    return str(-v if expr.op.strip() == "-" else v)
+    return str(-v if op == "-" else v)
 
 
 # Bit operations whose C++ runtime helper is TEMPLATED on the operand type

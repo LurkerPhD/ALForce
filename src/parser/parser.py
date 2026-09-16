@@ -1150,6 +1150,13 @@ class FortranParser(_ExprMixin):
                              and self.tokens[self.pos + 1].value.upper()
                              in _BLOCK_END_KEYWORDS):
                 break
+            if self.peek().kind == TokenKind.CPP_DIRECTIVE:
+                from src.ast_nodes import CppDirective as _CppDirective
+                func.body.append(_CppDirective(text=self.peek().value))
+                self.advance()
+                self.skip_to_eol()
+                self.skip_eol()
+                continue
             if self.peek().kind != TokenKind.KEYWORD:
                 self.skip_to_eol()
                 self.skip_eol()

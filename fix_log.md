@@ -1826,3 +1826,66 @@ R14 夹具(130.0000)、标量收窄(1.5000)、COMPLEX 分量 kind(两个值都�
 单元测试同步：`1361 passed, 4 xfailed` → `1362 passed, 3 xfailed`（R12 那条转正）。
 
 **累计**：R8 · R9 · R11 · R15 · R16 · R17 · R14 · R18 · R12 全部已修且过门禁。
+
+
+---
+
+## R19 — 已定位并修复：CONTAINS 子程序之后的 `#endif` 被丢掉
+
+**症状**（第 5 轮 edd 之后**新的唯一根因**，2 条）：
+
+```
+la_xisnan.cpp:57: error: unterminated #else
+la_xisnan.cpp:31: error: unterminated #else
+```
+
+**语料定位**：`benchmarks/lapack/SRC/la_xisnan.F90` —— 这是**整个 LAPACK 语料里
+唯一**带预处理指令的文件（`grep -rlE '^#' --include='*.F90' .` 只命中它）。
+
+**源码形状**（把整段 body 包在条件编译里，并让 `#else` 分支引出内部函数）：
+
+```fortran
+logical function SISNAN( x )
+#ifdef USE_IEEE_INTRINSIC
+   sisnan = ieee_is_nan(x)
+#elif USE_ISNAN
+   sisnan = isnan(x)
+#else
+   sisnan = SLAISNAN(x,x)
+
+   contains
+   logical function SLAISNAN( x, y )     ! CONTAINS 子程序
+   ...
+   end function SLAISNAN
+#endif                                   ! ← 宿主单元的最后一条语句
+   end function SISNAN
+```
+
+**机制（精确到行）**：`_parse_contains_section`（`parser.py:1132`）里那个
+"只解析子程序、其余跳过"的分支：
+
+```python
+if self.peek().kind != TokenKind.KEYWORD:
+    self.skip_to_eol()      # ← 宿主的 #endif 在这里被丢掉
+    self.skip_eol()
+    continue
+```
+
+`#endif` 不是 KEYWORD，于是被当成噪声跳过 —— **子程序体内部**的指令因为
+`_parse_one_contained` 走的是语句解析路径，所以能保住（每个子程序各留下
+`#ifdef/#elif/#endif` 三条），唯独**子程序之后、仍属于宿主**的那一条丢了。
+实测：源码 14 条指令，AST 里只剩 **12** 条。
+
+**为什么会"unterminated"**：缺了 `#endif`，`unit_trailing_return` 补的
+`return _ret_sisnan_;` 和函数的收尾 `}` 就都落在 `#else` 分支里面，
+于是 `#else` 没有 `#endif`（报错），花括号也不平衡（把下一个函数一起吞掉）。
+
+**修法**：把该分支拆成两半 —— `CPP_DIRECTIVE` 追加进宿主 body（它是宿主的语句），
+其余非关键字仍然跳过。指令总数 12 → **14**，与实际相符。
+
+**验证**：`la_xisnan.cpp` 现在 `#endif` 齐全、`return` 与 `}` 在条件之外，
+`g++ -fsyntax-only` **0 错**。红测试 `tests/unit/test_endif_after_contains.py`
+用同样的形状（`#else` 分支里带 CONTAINS 子程序、`#endif` 在子程序之后），
+同时断言"`#endif` 不少于 `#ifdef`"（结构性）与"打印值等于 gfortran"（行为性）。
+
+**意义**：这是本轮 goal 的**最后一个**根因 —— 20 条 → 2 条 → 0 条。

@@ -1553,3 +1553,49 @@ DBG arrayref a: unit='smake' file=None dummy=False cpp=CppArrayType   ×29
 
 **下一次实现 R12 的清单**：三处一起补 file_id，再用三类夹具验证
 （R12 红测试 + 两个 e2e_multi 夹具 + **整个 `BLAS/TESTING` 集**）。
+
+
+---
+
+## R12 第三次尝试：**同样失败**，且第三次的破坏面与第二次不同
+
+按上一节定位的"三处读写不对称点"全部补齐（`symbol_collector`、`call_abi_classifier`、
+`module_use_pass`、**以及 `lower_to_cppir` 的单元进入点**——含主进入路径
+`set_current_unit(...)` 在 `_current_file_id` 赋值**之前**调用的顺序错误），
+单测 `test_same_named_unit_scope.py` **通过**，但整个 `BLAS/TESTING` 集：
+
+| 版本 | `BLAS/TESTING` 总错误 |
+| --- | --- |
+| 回退态（HEAD） | **10** |
+| R12 v1（只改读侧） | 被门禁否决（2 DIFF ×4） |
+| R12 v2（读+写侧） | 507 条（`a(i,j)` on raw pointer） |
+| **R12 v3（补全三处 file_id）** | **300 条** |
+
+且**错误类别又变了**：
+
+```
+5  redeclaration of 'f2c_i4 nout'
+1  'sa' was not declared in this scope; did you mean 'sfac'?
+1  'ns' was not declared in this scope; did you mean 'n'?
+1  'len_' was not declared in this scope; did you mean 'len'?
+```
+
+即：**每次补全一处不对称，破坏面就转移到另一处**，且症状各不相同
+（第一次是 USE 导入、第二次是假定大小数组、第三次是**声明可见性**）。
+
+### 结论：R12 的这个方向**不应再以"给读侧加文件维度"的形式尝试**
+
+三次尝试、三种不同的破坏机制，是"该假设不可局部替换"的强证据。
+`_unit_scope` 的**按名字合并**不是遗留缺陷，而是被多处**依赖**的既有约定：
+
+- 声明侧靠合并避免同名单元互相替换（MYSTRAN 的 H007）
+- `_is_unit_param` / `is_dummy` 等属性查询**默认**当前作用域能回答
+- 宿主回退、USE 导入、模块过程解析都建立在"合并视图可达"之上
+
+**若将来仍要修 R12**，应当换一个**不改变全局名字解析**的形态，
+例如：**只改 `_lower_array_ref` 一处**——当 `is_param` 为假、但该名字在
+**本单元的参数列表**（`_is_unit_param`）或**宿主链**中时，仍走 C 风格扁平下标；
+即把"是否假定大小哑元"的判断与"符号表解析到谁"**解耦**，
+而不是让符号表换答案。这条路不触碰合并作用域，破坏面可控。
+
+**状态**：R12 未修，测试保持 `xfail(strict)`，树 = 门禁验证态（`BLAS/TESTING` 10 条）。

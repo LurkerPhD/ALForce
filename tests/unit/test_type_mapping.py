@@ -158,8 +158,28 @@ class TestTypeNameHelpers:
     def test_arr_type_name(self):
         assert arr_type_name("f2c_real", 2) == "f2c::arr<f2c_real, 2>"
 
-    def test_arr_assumed_size(self):
-        assert arr_type_name("f2c_real", 1, assumed_size=True) == "f2c::arr<f2c_real, 0>"
+    def test_arr_assumed_size_keeps_the_fortran_rank(self):
+        """假定大小没有"无秩"形式 —— 秩永远等于 Fortran 秩。
+
+        本条原先断言 ``arr_type_name("f2c_real", 1, assumed_size=True) ==
+        "f2c::arr<f2c_real, 0>"``，即"末维不存在"。那正是唯一能命名无界末维
+        的口子：末维 extent 的每个读者（`_range_end` 的开放式 `:`、
+        `row_proxy`、`capacity()`）都对应一个 gfortran 直接拒绝的写法
+        （实测 `a = 0.0` / `a(:, :)` / `a(1:lda, :)` 全被拒），所以末维的
+        **值**无所谓；但"没有它"不行 —— 源码写的是 ``A(i,j)``，而
+        ``operator()`` 要求 ``sizeof...(I) == N``。
+
+        末维由 ABI binder 写成**有界占位**（``abi.calling._emit_array_derefs``）：
+        占位取 1 时 ``capacity() = ∏(已知维)``，恰是第一个 slab 的大小，落在
+        调用方 ``LDA*N`` 存储之内；任意占位则会越界（ASan 实测）。
+        """
+        import inspect
+        assert "assumed_size" not in inspect.signature(
+            arr_type_name).parameters, (
+            "还有 `assumed_size` 参数就等于还留着 `f2c::arr<T, 0>` 这条"
+            "无秩命名路径；秩必须永远等于 Fortran 秩")
+        assert arr_type_name("f2c_real", 1) == "f2c::arr<f2c_real, 1>"
+        assert arr_type_name("f2c_real", 2) == "f2c::arr<f2c_real, 2>"
 
     def test_arr_omit_rank(self):
         assert arr_type_name("f2c_real", 1, omit_rank=True) == "f2c::arr<f2c_real>"

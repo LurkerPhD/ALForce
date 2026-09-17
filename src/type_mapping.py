@@ -546,15 +546,22 @@ def resolve_len_name() -> str:
 
 
 def arr_type_name(elem_name: str, ndim: int,
-                  assumed_size: bool = False, omit_rank: bool = False) -> str:
-    """C++ runtime array type name (f2c::arr).
+                  omit_rank: bool = False) -> str:
+    """C++ runtime array type name (``f2c::arr``).
 
-    ``assumed_size`` emits a 0 rank (unknown extent); ``omit_rank`` emits
-    the single-argument form ``f2c::arr<elem>`` (default rank template arg).
+    The rank is ALWAYS the Fortran rank.  There is no "unknown extent" form:
+    an assumed-size dummy (``REAL A(LDA,*)``) keeps its rank because the
+    source says ``A(i,j)`` and ``operator()`` requires ``sizeof...(I) == N``,
+    and its last extent is emitted as a bounded placeholder by the ABI
+    binder (see ``abi.calling._emit_array_derefs``).  A rank-less
+    ``f2c::arr<T, 0>`` would mean "the last extent does not exist", which is
+    the one shape a bounded placeholder cannot cover — so no producer may
+    name it.
+
+    ``omit_rank`` emits the single-argument form ``f2c::arr<elem>`` (default
+    rank template arg) for rank 1.
     """
     prefix = ARR_TEMPLATE
-    if assumed_size:
-        return f"{prefix}<{elem_name}, 0>"
     if omit_rank:
         return f"{prefix}<{elem_name}>"
     return f"{prefix}<{elem_name}, {ndim}>"

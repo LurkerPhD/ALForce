@@ -39,8 +39,7 @@ def type_to_string(t: CppType) -> str:
     if isinstance(t, CppArrayType):
         elem = type_to_string(t.element_type)
         return arr_type_name(elem, len(t.extents),
-                             assumed_size=t.is_assumed_size,
-                             omit_rank=(len(t.extents) == 1 and not t.is_assumed_size))
+                             omit_rank=(len(t.extents) == 1))
     if isinstance(t, CppPointerType):
         if t.is_function:
             return t.signature

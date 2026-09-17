@@ -2192,3 +2192,191 @@ pre-A 不出错是因为 `IGNOR` 里那些 `INT(*)`/`LIST(*)`/`ILD(*)`/`INV(...)
   `test_local_array_no_heap`）在改成 `f2c_arg(p)` 后转绿 —— 它们正是抓住
   第一版错误修法的那道网。
 * 全量单测 1377 passed / 0 failed。
+
+---
+
+## R37 —— 哑元名的定义者，是本单元自己的声明（commit `d720ab2f`）
+
+**症状**（eddE 的 baseline，abort 在 `[707/7045]`，2 条错误）：
+
+```
+BLAS/TESTING/dblat2.h:24:23: error: default argument given for
+  parameter 3 of 'void xerbla_(void*, void*, f2c_i4)'
+BLAS/SRC/xerbla.h:9:23: note: previous specification here
+```
+
+`stgsyl.cpp` 同时 include 了 `BLAS/SRC/xerbla.h` 和 `BLAS/TESTING/dblat2.h`，
+两个头各声明一次 `xerbla_`、都带同一个尾部默认实参，C++ 只允许出现一次。
+`censusA.log`（B 步之前）没有这条错误 → 是 B 步引入的回归。
+
+**定位过程（第一个假设是错的）**：先怀疑 `LDE` —— `stgsyl.f` 声明
+`INTEGER LDE` 哑元，而 `dblat2.f:3155` 有 `LOGICAL FUNCTION LDE`。但把
+STGSYL 单元里所有 `HirFunctionCall`/`HirCall` 的名字打出来，`LDE` **不在里面**，
+假设被证伪。改成在 `_check_call_target` 上挂钩子，把**每一个到达的名字**打出来：
+
+```
+Counter({'sscal': 16, 'slacpy': 8, 'sgemm': 8, 'slaset': 6, 'lde': 5, ...})
+```
+
+`lde` 到达 5 次（走 `_scan_call_stmt` 里"EXTERNAL 实参"那条支路，
+如 `E(JS,JE+1), LDE` 这样的传参位置）。再挂 `_pick_definer` 的钩子：
+
+```
+picked f172 BLAS/TESTING/dblat2.f
+   from [f172 dblat2.f, f173 dblat3.f]      ← 两次，正是 LDE
+picked f129 ...
+```
+
+`LDE` 的定义者恰好是 `{f172, f173}`，所以那两次 pick 就是它 ——
+**dblat2.h 是 `LDE` 引来的**，而它顺带声明的 `xerbla_` 撞车。假设复活，
+且这次有直接观测支撑。
+
+**根因**：`_check_call_target` 本来就有"哑元不是跨文件调用"的判据，
+但它把这个判断**外包给了被扁平化的全局符号表**：
+
+```python
+if cname_lower in sc.unit_param_names:
+    _csym = self._gs.lookup(cname_lower)          # 全程序只有一个 lde
+    if not (_csym.is_external or ...):
+        return
+```
+
+全局表按**名字**存，`lde` 只有一个位置，`dblat2.f` 那个函数赢了
+（`is_external=True, is_procedure=True`），于是判据放行。实测：
+
+```
+global  lde: is_external=True,  is_procedure=True    ← dblat2 的函数
+in_unit lde: is_external=False, is_dummy=True, cpp_type=f2c_i4  ← 本单元的哑元
+```
+
+**修法**：单元作用域本来就有权威来源（`enter_scope(unit_name)` 分单元，
+`lookup_in_unit` 只查一个单元的作用域、**不做全局回退**，其注释写明就是给
+这类消费方用的）。判据改问它。本单元作用域没有的哑元也**不是**跨文件调用
+—— 保守答案，且保住调用点按声明来的 ABI。
+
+扫描上下文新增 `unit_name`（`_scan_hir_unit` 每个单元设一次），让这个问题
+能问到对的单元。
+
+**影响面实测（不是"改一个实例"）**：对语料里**全部 82592 个哑元位点**同时
+问新旧两个判据，**80 处翻转**，三个名字：
+
+| 名字 | 处数 | 方向 | 结论 |
+|---|---|---|---|
+| `lde` | 40 | 旧包含 → 新不包含 | 正是本次修复 |
+| `select` | 16 | 旧此处跳过 → 新放行 | `func_def_file` 里**无定义者**，不产生 include |
+| `selctg` | 24 | 同上 | 同上 |
+
+`select`/`selctg` 无定义者 ⇒ 那条分支根本不会进入，新旧结论只是"在守卫处
+返回"与"在后面的 `local_var_names` 处返回"的区别，include 结果不变。
+（这些声明是现代写法 `INTERFACE ... PROCEDURE(SELECT_PROC_TYPE) :: SELECT`，
+**没有** `EXTERNAL`，所以单元作用域里 `is_external=False`。）方向单侧，安全。
+
+**验证**：
+* 红测试 `tests/unit/test_dummy_name_is_not_a_procedure.py` —— 真实语料
+  （`stgsyl.f` 转换后不得 include `dblat2.h`、必须仍 include `xerbla.h`、
+  `g++ -fsyntax-only` 通过），修前红、修后绿；外加一条表示测试
+  （单元作用域必须把同名哑元与别处的同名过程分开）。
+* 相关单测 41 passed。
+* 门禁 E 跑在 `d720ab2f`（结果见下）。
+
+---
+
+## 末维统一：被忽略的末维只能是有界占位，且不允许命名"无末维"（本批）
+
+**前提（用户给定）**：deepf2c 接收到的 Fortran 源码**不存在不符合合法性的写法**。
+
+**实测前提本身**（gfortran -std=f2018，开放式末维 `a(lda,*)`）：
+
+```
+a = 0.0        -> Error: The upper bound in the last dimension must appear
+b = a          -> 同上（两侧都报）
+a(:, :) = 0.0  -> Error: Rightmost upper bound of assumed size array
+                  section not specified
+a(1:lda, :)    -> 同上
+──────────────────────────────────────────────
+a(1:lda, 1:n)  -> OK        ← 唯一合法的整段写法
+a(1, 2)        -> OK
+```
+
+**末维 extent 的读者审计**（唯一被末维影响的索引量是 `capacity() = ∏dims`）：
+
+| 读者 | 触发的写法 | gfortran |
+|---|---|---|
+| `operator()(i...)` 的 `_stride *= _dims[d]` | — | 读，**丢弃**（乘完出循环） |
+| `slice` 的 `stride_src[d]=acc; acc*=_dims[d]` | — | 先取后乘，**丢弃** |
+| `_slice_contiguous` 的 `stride *= dims[k]` | — | 先取后乘，**丢弃** |
+| `_range_end`（末维开放式 `:`） | `a(1:lda,:)` | 拒绝 |
+| `row_proxy`（整行） | `a.row(i)` | 拒绝 |
+| `capacity()`（整数组赋值/深拷贝） | `a = 0.0` / `a = b` | 拒绝 |
+
+**注意区分**：死的是末维的 **extent**；末维的 **lower bound** 是活的
+（`operator()` 与 `.col()` 都读 `_lb[N-1]`）—— 这就是 `_lb.fill(1)` 有意义
+而 `_dims[N-1]` 只是占位的原因。实测语料 `.col(` 20 处（如
+`claqz2.cpp:194`），读的都是 `_dims[0]` + `_lb[1]`。
+
+**"有界"为什么是必需的**（不是洁癖）：视图的整数组赋值
+`if (_is_view()) for (i < capacity()) _view_ptr[i] = val;` 会按 `capacity()`
+写。占位取 1 时 `capacity()` 退化成 ∏(已知维)，恰好是**第一个 slab** 的大小，
+而调用方声明 `A(LDA,N)` 时存储 `LDA*N ≥ LDA` —— 即使写了非法源码也不越界。
+任意占位则越界（改正则跑过，ASan 实测）：
+
+```
+占位=1     : capacity=5      survived
+占位=99999 : AddressSanitizer: global-buffer-overflow  WRITE of size 8
+```
+
+**own 模式不需要任何检查**：`*` 只可能出现在哑元上。实测全作用域
+**31692 个 `is_assumed_size` 符号，全部是哑元，非哑元 0 个**。
+
+**本次改动（纯收敛，行为不变）**：`arr_type_name` 删掉 `assumed_size`
+参数（它唯一的作用就是产出 `f2c::arr<T, 0>` —— "末维不存在"）。秩永远等于
+Fortran 秩；末维永远由 ABI binder 写成有界占位。三个调用点随之统一
+（`calling.py` ×2、`abi/types.py`、`lower_to_cppir.py`）。
+
+关于那个 escape 的**更正**：我先前说它"无活调用者"是错的。
+`decl_resolution.py:291` 确实会把数组类型传进 `type_to_string`，分支会被执行，
+只是结果随即被 296 行用元素类型覆盖丢弃 —— 所以它在 5153 个已生成文件里
+出现 **0** 次（eddF 于 15:23 生成的 6795 文件语料同样为 0）。**输出必被丢弃**，
+但路径是通的，删掉它才让"末维有界"没有例外。
+
+**验证**：
+* 红测试 `tests/unit/test_assumed_size_last_dim_is_bounded.py`：修前 1 failed
+  （`arr_type_name` 仍暴露 `assumed_size`）/ 2 passed；修后 3 passed。
+* 机理测试用 ASan 钉住"占位=1 不越界"。
+* 语料中性：改动前后 `arr<T,0>` 均为 0 次。
+
+### 流程失误（同一批，已 amend 进 634e263b）
+
+删 `arr_type_name` 的 `assumed_size` 参数前，我**只 grep 了 `src/` 的调用点，
+没查 `tests/`**，提交前**也没跑全量单测**。门禁 F 的 TEST 1 当场抓出来：
+
+```
+FAILED tests/unit/test_type_mapping.py::TestTypeNameHelpers::test_arr_assumed_size
+TypeError: arr_type_name() got an unexpected keyword argument 'assumed_size'
+```
+
+这跟 R12 那次"同构样本只证明一条代码路径"是同一类错误：**我把"改了调用方"
+当成了"改了契约"**。两处契约都要改，而且**不能删**（删掉就抹掉了"这里曾经
+是一条契约、为什么改"的记录）：
+
+| 契约 | 原断言 | 改为 |
+|---|---|---|
+| `test_type_mapping.py::test_arr_assumed_size` | `arr<T,0>` 是假定大小 | 钉住"秩永远等于 Fortran 秩"，并断言签名里不再有 `assumed_size` |
+| `test_abi_types.py::test_assumed_size_keeps_rank` | `extents=[]` + `is_assumed_size` → `arr<T,0>` | 用**实测形状**（`extents=['4']` + `is_assumed_size=True`）钉住秩不塌 |
+
+**第二处同时纠正了一条会撒谎的契约**：`CppArrayType` 的 docstring 写着
+"Empty extents means assumed-size"，而实测假定大小携带的是
+`['lda','0']` + `is_assumed_size=True`，**不是空表**。仪器化 `type_to_string`
+跑全量转换（6794 文件）：
+
+```
+(type_to_string 收到的数组类型, 共 10750 次)
+  (1,False,False,False,False) 7894   (2,False,False,False,False) 1490
+  (2,False,True, ...)          752   (1,False,True, ...)          324
+  (1,False,False,False,True)   202   (3,False,False,False,False)   80
+  (1,False,False,True,False)     8
+RANK-0 (empty extents) calls: 0      is_assumed_size calls: 0
+```
+
+→ `arr<T,0>` 这条路径**实测不可达**，且空 extents 无产出者。契约按实测改写，
+`arr_type_name` 的 `assumed_size` 参数成为**多余**（无消费者需要它）。

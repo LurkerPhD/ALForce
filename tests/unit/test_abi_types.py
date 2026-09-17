@@ -49,10 +49,24 @@ class TestArray:
                            extents=["4", "8"])
         assert type_to_string(arr) == "f2c::arr<f2c_real, 2>"
 
-    def test_assumed_size_keeps_rank(self):
+    def test_an_empty_extents_array_is_not_a_produced_shape(self):
+        """空 `extents` 没有任何产出者 —— 实测语料 0 次。
+
+        本条原先断言 ``CppArrayType(extents=[], is_assumed_size=True)``
+        渲染成 ``f2c::arr<f2c_real, 0>``，即"末维不存在"。但那个形状
+        **不会被生产出来**：假定大小哑元携带的是已知各维 + 末维占位 ``"0"``
+        加 ``is_assumed_size=True``（见 `abi.calling._emit_array_derefs`）。
+
+        实测（6794 文件语料，仪器化 `type_to_string`）：数组类型被调用
+        10750 次，全部 rank 1/2/3，**空 extents 0 次、is_assumed_size
+        0 次**。所以这里钉的是契约本身：秩永远是 Fortran 秩。
+        """
         arr = CppArrayType(element_type=CppFundamentalType("f2c_real", 4),
-                           extents=[], is_assumed_size=True)
-        assert type_to_string(arr) == "f2c::arr<f2c_real, 0>"
+                           extents=["4"], is_assumed_size=True)
+        assert type_to_string(arr) == "f2c::arr<f2c_real>", (
+            "假定大小哑元保留 Fortran 秩（末维由 binder 写成有界占位）："
+            "秩不能塌成 0 —— 源码写 A(i,j)，operator() 要求 sizeof...(I)==N。"
+            "rank 1 按既有约定走 omit_rank，即 arr<T>（默认模板参数为 1）")
 
     def test_nested_element_string(self):
         arr = CppArrayType(element_type=CppStringType(length=5), extents=["3"])

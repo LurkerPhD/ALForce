@@ -57,6 +57,12 @@ class DefSite:
     """
     file_id: str
     module_child: bool = False
+    # For a MODULE's CONTAINS subprogram, which module it belongs to — the
+    # unit a caller must ``USE`` for this definition to be the one its call
+    # binds to.  Decides between same-named definers: ``SISNAN`` is a top-level
+    # external in ``SRC/sisnan.f`` AND a ``LA_XISNAN`` module procedure, and a
+    # caller that wrote ``use LA_XISNAN`` wants the module-mangled one.
+    owner_module: str = ""
 
 
 def _hir_unit_to_dict(hu: HirUnit) -> Dict[str, Any]:

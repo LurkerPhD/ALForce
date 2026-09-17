@@ -17,7 +17,7 @@ from src.hir.nodes import (HirCall, HirFunctionCall, HirStmt,
                             HirIoStmt, HirVariable, HirUnit, HirExpr,
                             HirCase, HirElseIf, HirElsewhere,
                             HIR_IO_CHAR_EXPR_ATTRS, CONSTRUCT_BODY_ATTRS,
-                            hir_expr_positions)
+                            HirUseStmt, hir_expr_positions)
 
 from dataclasses import dataclass, field
 
@@ -79,6 +79,14 @@ class _ScanContext:
     # ``lookup_in_unit`` never falls back to the global scope — it is the
     # authority for "this unit's own declaration".
     unit_name: str = ""
+    # Modules THIS unit USEs (lowercased).  A name may be defined by several
+    # files, and when one of them is a MODULE's CONTAINS subprogram, a caller
+    # that USEs that module binds to the module-mangled symbol — so the module
+    # definer is the right one even though a top-level definer exists too.
+    # ``SISNAN`` is the corpus case: top-level in ``SRC/sisnan.f`` (``sisnan_``)
+    # and a ``LA_XISNAN`` module procedure (``__la_xisnan_MOD_sisnan``), and
+    # ``slassq`` USEs ``LA_XISNAN``.
+    used_modules: Set[str] = field(default_factory=set)
 
 
 class CrossFileIncludePass(Pass):
@@ -290,6 +298,14 @@ class CrossFileIncludePass(Pass):
         # function pointers, not real external functions.
         sc.unit_param_names = {p.name.lower() for p in hu.params if p.name}
         sc.unit_name = (hu.name or "").lower()
+        # Modules this unit USEs — collected from its OWN body.  A CONTAINS
+        # child inherits the host's USE set (use association), and
+        # ``_scan_hir_unit`` recurses into children with the same ``sc``, so
+        # the set accumulates the host's modules before the child is scanned.
+        sc.used_modules = {st.module_name.lower()
+                           for st in hu.body
+                           if isinstance(st, HirUseStmt)
+                           and getattr(st, 'module_name', None)}
 
         self._scan_hir_body(hu.body, sc)
         for child in getattr(hu, 'contains', []):
@@ -516,9 +532,25 @@ class CrossFileIncludePass(Pass):
             # the module's header in the TU (280 x "disnan_ was not declared
             # in this scope").  A plain definition, when one exists, is the
             # answer; the module child is right only when it is all there is.
-            cands = {d.file_id for d in def_sites if not d.module_child}
-            if not cands:
-                cands = {d.file_id for d in def_sites}
+            # A module CONTAINS subprogram whose module THIS unit USEs is the
+            # definer the call binds to: use association makes the
+            # module-mangled symbol visible, so that is what lowering emits.
+            # ``SISNAN`` is the corpus case — ``SRC/sisnan.f`` defines the
+            # top-level external (``sisnan_``) and ``LA_XISNAN`` a module
+            # procedure (``__la_xisnan_MOD_sisnan``); ``slassq`` writes
+            # ``use LA_XISNAN``, so the module header is the one it needs.
+            # Preferring the top-level definer unconditionally is R26's fix
+            # (right there, because ``EXTERNAL DISNAN`` means ``disnan_``) but
+            # it is only half the rule: the caller's USE decides.
+            mod_cands = {d.file_id for d in def_sites
+                         if d.module_child and d.owner_module
+                         and d.owner_module in sc.used_modules}
+            if mod_cands:
+                cands = mod_cands
+            else:
+                cands = {d.file_id for d in def_sites if not d.module_child}
+                if not cands:
+                    cands = {d.file_id for d in def_sites}
             cands.discard(sc.current_fid)
             if not cands:
                 return

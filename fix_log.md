@@ -2446,3 +2446,69 @@ kind）。`module_use_pass` 的**三处**调用点补传 `cpp_type`
   修后 3 passed。
 * 既有 xfail 转正后 1 passed；**全量单测 1389 passed / 1 xfailed / 0 failed**。
 * 端到端实测：`slassq.cpp` 四个常数全部内联成字面量，`g++` 通过。
+
+---
+
+## R38 —— `use LA_XISNAN` 的调用方（两个独立缺陷，同批）
+
+**症状**（eddI baseline，R29 修好之后才露出来；`SRC/slassq.cpp`，共 3 条）：
+
+```
+SRC/slassq.cpp:30:9: error: 'la_isnan' was not declared in this scope
+SRC/slassq.cpp:88:27: error: '__la_xisnan_MOD_sisnan' was not declared in this scope
+SRC/slassq.cpp:94:27: 同上
+```
+
+**同一份源码里两个独立缺陷**，且 baseline 在第一个错误就 abort，所以报出的
+条数掩盖了根因数。
+
+### A —— include 选了错的定义者（模块过程 vs 顶层同名）
+
+`SISNAN` 有两个同名定义，**连接名不同**：
+* `SRC/sisnan.f` 顶层 `LOGICAL FUNCTION SISNAN` → `sisnan_`
+* `SRC/la_xisnan.F90` 的 `MODULE LA_XISNAN` 模块过程 → `__la_xisnan_MOD_sisnan`
+
+`slassq` 写 `use LA_XISNAN`（**没有** `EXTERNAL SISNAN`），要的是**后者**，
+而 include 决策的判据是"非模块子程序优先"（R26 的修法）→ 选了 `sisnan.h`。
+
+**R26 与本条是镜像**：R26 里 `dgebal` 写 `EXTERNAL DISNAN` ⇒ 要顶层
+`disnan_`，顶层优先是对的；这里调用方 `USE` 了模块 ⇒ 要模块 mangled 名。
+判据缺的那一条是"**调用方是否 USE 了该模块**"。
+
+**修法**：`DefSite` 加 `owner_module`（`_scan_contains` 递归时带**模块名**，
+不是直接父单元名）；`_ScanContext` 加 `used_modules`（从本单元 body 的
+`HirUseStmt.module_name` 收集）；`_check_call_target` 里"所属模块在调用方
+USE 列表里"的候选最优先，其次才是原来的顶层优先。
+
+### B —— 泛型接口名漏进生成代码（扁平类型表的又一个受害者）
+
+`_get_arg_types` 读 `type_cache`，而它是 `gs.items()` 建成的**按名字扁平**表：
+
+```
+# 全语料实测
+CALL la_isnan scale ['f2c_r8']   ← 取到了 dlassq 的 DOUBLE scale
+NOMATCH ['sisnan','disnan'] ['f2c_r8'] {'sisnan':[('X','f2c_r4')], ...}
+CALL la_isnan amed  ['f2c_r4']   ← 局部变量，类型正确 → 解析成功
+```
+`scale`/`sumsq` 是极常见的哑元名，被大量双精度例程共用；扁平表里"最后写者胜"
+→ 单精度 `LA_ISNAN(scale)` 拿到 `f2c_r8` → 与 `SISNAN` 的 `f2c_r4` 形参不匹配
+→ **泛型调用留在原地**，裸名字进生成代码。小树（只有 slassq）里是 `f2c_r4`，
+所以小树看不见 —— 这也是"同构样本只证明一条代码路径"的又一例。
+
+**修法**：与本轮 R37 同一条规则 —— **哑元的类型由它自己的单元回答**。
+`_get_arg_types` 先问 `lookup_in_unit(unit_name, name)`，扁平表只作兜底；
+`unit_name` 从 `run()` 逐层穿到 `_walk_expr_calls` 的闭包。
+
+### 过程中我自己引入并经守卫抓出的两个问题
+
+1. 用 `getattr(_gs, 'lookup_in_unit', None)` 做能力探测 —— 被
+   `test_hir_body_attr_authority` 判为"HIR walker 探测不存在的字段"（死代码
+   守卫）。改成 `isinstance(_gs, ScopedSymbolTable)`，语义也更明确。
+2. 第一版删掉 `@staticmethod` 后忘了 `_get_arg_types` 需要 `self`，
+   且单元测试会直接传**普通 dict** 当符号表 —— 6 个测试报
+   `'dict' object has no attribute 'lookup_in_unit'`。加类型判断后消失。
+
+**验证**：
+* 新红测试 `tests/unit/test_generic_interface_name_resolves.py`：修前 2 failed
+  （裸泛型名 + include 错头），修后 2 passed。
+* 全量单测 **1391 passed / 1 xfailed / 0 failed**。

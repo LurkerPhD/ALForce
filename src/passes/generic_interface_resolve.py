@@ -18,6 +18,7 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.implicit import default_implicit_type_name
 from src.abi.names import (default_int_type_name, default_real_type_name,
                            default_logical_type_name, complex_ctor_name)
+from src.symbol_table import ScopedSymbolTable
 from src.hir.nodes import (
     HirUnit, HirStmt, HirCall, HirCallArg,
     HirFunctionCall, HirVariable, HirLiteral,
@@ -73,6 +74,11 @@ class GenericInterfaceResolvePass(Pass):
                           "module_proc_map"}
     produces: Set[str] = {"hir_units"}
 
+    # The symbol table the walk resolves variable types against.  Assigned
+    # in ``run``; a unit test that drives the walk without ``run`` leaves it
+    # ``None``, and the flat ``type_cache`` answers instead.
+    _gs: Optional[ScopedSymbolTable] = None
+
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         interface_map: Dict[str, List[str]] = ctx.interface_map or {}
         if not interface_map:
@@ -90,6 +96,21 @@ class GenericInterfaceResolvePass(Pass):
                     contained_index[cname] = child
 
         # ── Build variable → CppType name cache ──
+        #
+        # This is a NAME-keyed FLAT view (every scope's symbols merged, last
+        # writer wins) and is only a FALLBACK: a dummy named ``scale`` exists
+        # in dozens of routines, single- and double-precision alike, so the
+        # flat answer for it is whichever routine was registered last.
+        # ``_get_arg_types`` asks the CALLING UNIT's own scope first
+        # (``lookup_in_unit``, the authority a dummy must be answered by) and
+        # reaches here only when that scope has nothing.
+        #
+        # Measured (full LAPACK): ``LA_ISNAN(scale)`` in ``slassq`` took the
+        # DOUBLE ``scale`` that ``dlassq`` registered, so the argument no
+        # longer matched the single-precision ``SISNAN`` specific and the
+        # generic call was left unresolved — the bare ``la_isnan`` reached the
+        # emitter ('la_isnan' was not declared in this scope).
+        self._gs = gs
         type_cache: Dict[str, str] = {}
         for name, sym in gs.items():
             if sym.cpp_type is not None and hasattr(sym.cpp_type, 'name') and sym.cpp_type.name:
@@ -103,11 +124,13 @@ class GenericInterfaceResolvePass(Pass):
                 hu, h_units, interface_map, contained_index)
             self._walk_body(hu.body, unit_interface_map, unit_contained,
                             type_cache, ctx.int_width, ctx.real_width,
-                            module_proc_map)
+                            module_proc_map, (hu.name or "").lower())
             for child in getattr(hu, 'contains', []):
+                # A CONTAINS child has its OWN scope; its dummies must be
+                # answered by it, not by the host.
                 self._walk_body(child.body, unit_interface_map, unit_contained,
                                 type_cache, ctx.int_width, ctx.real_width,
-                                module_proc_map)
+                                module_proc_map, (child.name or "").lower())
 
         return PassResult.success(input_data)
 
@@ -180,16 +203,23 @@ class GenericInterfaceResolvePass(Pass):
     def _walk_body(self, body: List[HirStmt], interface_map: Dict[str, List[str]],
                    contained_index: Dict[str, HirUnit], type_cache: Dict[str, str],
                    int_width: int = 4, real_width: int = 4,
-                   module_proc_map: Optional[Dict[str, str]] = None) -> None:
-        """Walk body statements, resolving generic calls in-place."""
+                   module_proc_map: Optional[Dict[str, str]] = None,
+                   unit_name: str = "") -> None:
+        """Walk body statements, resolving generic calls in-place.
+
+        *unit_name* is the unit whose scope answers for the walk's variables —
+        a dummy's type is that unit's declaration, never another file's
+        same-named one (the flat ``type_cache`` is only a fallback).
+        """
         for stmt in body:
             self._walk_stmt(stmt, interface_map, contained_index, type_cache,
-                        int_width, real_width, module_proc_map)
+                        int_width, real_width, module_proc_map, unit_name)
 
     def _walk_stmt(self, stmt: HirStmt, interface_map: Dict[str, List[str]],
                    contained_index: Dict[str, HirUnit], type_cache: Dict[str, str],
                    int_width: int = 4, real_width: int = 4,
-                   module_proc_map: Optional[Dict[str, str]] = None) -> None:
+                   module_proc_map: Optional[Dict[str, str]] = None,
+                   unit_name: str = "") -> None:
         """Rewrite every generic call reachable from *stmt*.
 
         Every expression-bearing attribute is walked through the SHARED
@@ -201,11 +231,11 @@ class GenericInterfaceResolvePass(Pass):
         """
         if isinstance(stmt, (HirCall, HirFunctionCall)):
             self._resolve_call(stmt, interface_map, contained_index, type_cache,
-                               int_width, real_width, module_proc_map)
+                               int_width, real_width, module_proc_map, unit_name)
 
         def _visit(call: Union[HirCall, HirFunctionCall]) -> None:
             self._resolve_call(call, interface_map, contained_index, type_cache,
-                               int_width, real_width, module_proc_map)
+                               int_width, real_width, module_proc_map, unit_name)
 
         # Expressions: every position this STATEMENT's class holds, through
         # the class-keyed authority.  There used to be two more loops here —
@@ -223,21 +253,23 @@ class GenericInterfaceResolvePass(Pass):
             if isinstance(children, list):
                 self._walk_body(children, interface_map, contained_index,
                                 type_cache, int_width, real_width,
-                                module_proc_map)
+                                module_proc_map, unit_name)
 
     def _resolve_call(self, call: Union[HirCall, HirFunctionCall],
                       interface_map: Dict[str, List[str]],
                       contained_index: Dict[str, HirUnit],
                       type_cache: Dict[str, str],
                       int_width: int = 4, real_width: int = 4,
-                      module_proc_map: Optional[Dict[str, str]] = None) -> None:
+                      module_proc_map: Optional[Dict[str, str]] = None,
+                      unit_name: str = "") -> None:
         """If the call targets a generic interface, resolve to specific procedure."""
         cname = call.name.lower()
         specific_procs = interface_map.get(cname)
         if not specific_procs:
             return
 
-        arg_types = self._get_arg_types(call, type_cache, int_width, real_width)
+        arg_types = self._get_arg_types(call, type_cache, int_width, real_width,
+                                        unit_name)
         if not arg_types:
             return
 
@@ -246,11 +278,22 @@ class GenericInterfaceResolvePass(Pass):
         if matched:
             call.name = matched
 
-    @staticmethod
-    def _get_arg_types(call: Union[HirCall, HirFunctionCall],
+    def _get_arg_types(self, call: Union[HirCall, HirFunctionCall],
                        type_cache: Dict[str, str],
-                       int_width: int = 4, real_width: int = 4) -> Optional[List[str]]:
-        """Get C++ type names for each argument in the call."""
+                       int_width: int = 4, real_width: int = 4,
+                       unit_name: str = "") -> Optional[List[str]]:
+        """Get C++ type names for each argument in the call.
+
+        A variable's type is its OWNING UNIT's declaration.  ``type_cache`` is
+        name-keyed and flat, so a dummy as ordinary as ``scale`` resolves to
+        whichever of the dozens of same-named symbols was registered last —
+        measured: ``LA_ISNAN(scale)`` in ``slassq`` took ``dlassq``'s DOUBLE
+        ``scale``, stopped matching the single-precision ``SISNAN``, and the
+        generic call reached the emitter unresolved.  Ask the unit's own scope
+        first (``lookup_in_unit`` — the authority a dummy is answered by, the
+        same rule ``cross_file`` uses), and fall back to the flat cache only
+        when that scope has nothing.
+        """
         arg_types: List[str] = []
         for a in call.args:
             expr = a.expr if isinstance(a, HirCallArg) else a
@@ -258,7 +301,20 @@ class GenericInterfaceResolvePass(Pass):
                 arg_types.append("void")
             elif isinstance(expr, HirVariable):
                 vname = expr.name.lower()
-                atype = type_cache.get(vname)
+                atype = None
+                # The scoped table the full pipeline installs resolves a name
+                # against the CALLING UNIT's own scope.  A unit test may hand
+                # the pass a plain dict, which has no notion of units — fall
+                # through to the flat cache there (the behaviour before this
+                # lookup existed).
+                _gs = self._gs
+                if isinstance(_gs, ScopedSymbolTable) and unit_name:
+                    _own = _gs.lookup_in_unit(unit_name, vname)
+                    if _own is not None:
+                        _ct = _own.cpp_type
+                        atype = getattr(_ct, 'name', None) or None
+                if atype is None:
+                    atype = type_cache.get(vname)
                 if atype:
                     arg_types.append(atype)
                 else:

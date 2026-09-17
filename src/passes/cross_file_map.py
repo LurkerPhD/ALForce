@@ -112,13 +112,23 @@ class CrossFileMapPass(Pass):
         return PassResult.success(input_data)
 
     def _scan_contains(self, hu: HirUnit, fid: str,
-                       func_def_file: Dict[str, Set[DefSite]]) -> None:
+                       func_def_file: Dict[str, Set[DefSite]],
+                       owner_module: str = "") -> None:
+        """Register CONTAINS subprograms, carrying the OWNING MODULE name.
+
+        *owner_module* is the module this subtree belongs to; it is what a
+        caller ``USE``s, and it decides between same-named definers (see
+        ``DefSite.owner_module``).  Nested CONTAINS children inherit it rather
+        than the immediate parent, because the owning module is what provides
+        the linkage name.
+        """
+        owner = owner_module or (hu.name or "").lower()
         for child in getattr(hu, 'contains', []):
             if child.name:
                 func_def_file.setdefault(child.name.lower(), set()).add(
-                    DefSite(fid, module_child=True))
+                    DefSite(fid, module_child=True, owner_module=owner))
             for entry in child.entries:
                 if entry.name:
                     func_def_file.setdefault(entry.name.lower(), set()).add(
-                        DefSite(fid, module_child=True))
-            self._scan_contains(child, fid, func_def_file)
+                        DefSite(fid, module_child=True, owner_module=owner))
+            self._scan_contains(child, fid, func_def_file, owner)

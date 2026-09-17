@@ -2090,3 +2090,55 @@ build_lapack.py::_find_cpp_in_candidates` —— 它把状态键（`TESTING/LIN/
 **还没修、但已定位（下一轮）**：`_f2c_len_subnam_safe`（144 条）**不是**名字解析
 问题 —— 10 份 `alaerh_64.cpp` 候选**全都**用了这个变量而没有声明它，即
 **转换产物自身**缺声明，属于 lowering 的一类。
+
+---
+
+## R35 — 已修：同名单元只有第一个被标注（"按名字回查到第一个就 break"）
+
+**症状**：144 条
+```
+cpp_candidates/TESTING/LIN/xlintsts_64_sources/alaerh_64.cpp:73: error:
+  '_f2c_len_subnam_safe' was not declared in this scope
+  F2C_ABI_PROC(lsamen_64)(..., _f2c_len_subnam_safe, 5)
+```
+分布在 `TESTING/LIN/` 下 **9 个** `xlintst*_64_sources/alaerh_64.cpp`。
+
+**为什么是 9 个**（这个数字就是根因的形状）：LAPACK 的 `_64` 镜像把
+`TESTING/LIN/alaerh.f` **复制**到 10 个 `xlintst*_64_sources/` 目录，10 份
+`SUBROUTINE ALAERH_64` **同名同体**（源文件 md5 只有一个值）。而 `CharLenPass`
+虽然**逐个单元**扫出了"哪些哑元是 `CHARACTER*(*)`"，却把这个信息丢进一张按
+**裸名字**索引的表：
+
+```python
+result: Dict[str, List[int]] = {}      # {名字: [参数下标]}
+...
+for func_name, param_indexes in result.items():
+    for hu in h_units:
+        if _mark_unit(hu, func_name, param_indexes):
+            break                       # ← 第一个同名单元中标，其余永远不标
+```
+
+于是只有第一份（`xlintstc_64_sources`）的 `SUBNAM`/`OPTS` 被标成 assumed-char，
+另外 9 份退化成定长 `f2c::fstring<0>`：签名里给它们的隐藏长度槽名字退回占位名
+（`_f2c_len__extra_14`），而**函数体**仍然引用 `_f2c_len_subnam_safe`。
+**10 份里坏 9 份**，正是 `break` 的形状。
+
+**根因与 R26/R28 同类**：把"每个单元各自的答案"压成"按名字查的一个答案"。
+这一族在本轮共出现 **5 次**（`func_def_file`、overlay 的
+`_find_cpp_in_candidates`、`assumed_char_params` 的写回、以及下节 R29 的
+`param_values`）；反过来 `lower_to_cppir` 的 EQUIVALENCE 用的是
+`(file_id, unit)` 复合键，是**规范**写法 —— 说明这个项目里正确形状早已存在。
+
+**修法（改类，不改实例）**：标注**落在此刻正在扫的那个单元上**，不经任何按名字
+的回查。`_scan_unit`/`_scan_entries` 在写 `result` 的同一处调用
+`_mark_params(hu.params, assumed, gs)`；`assumed` 的下标本来就来自
+**它自己的** `param_index` 和 body，所以落点唯一且不会串味。
+`result` 仍照原样产出（它是 `produces` 字段，消费方读的是别的信息）。
+
+**验证**：
+* 红测试 `tests/unit/test_char_len_marks_each_unit.py` —— 4 个同名单元，
+  修前实测只有第一个被标注（`['xlintstd_64','xlintsts_64','xlintstz_64']` 未标注），
+  修后全部标注。
+* 语料实测：三份同名单元现在都拿到 `f2c_i4 _f2c_len_subnam`（修前是
+  `f2c_i4 _f2c_len__extra_14`）。
+* 全量单测 1375 passed / 0 failed。

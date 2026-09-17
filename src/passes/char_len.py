@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.symbol_table import ScopedSymbolTable
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirDeclaration, HirParam, HirStmt,
 )
@@ -32,53 +33,13 @@ class CharLenPass(Pass):
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         result: Dict[str, List[int]] = {}
         char_returns: Set[str] = set()
+        gs = ctx.global_symbols
 
         for hu in ctx.hir_units:
-            self._scan_units(hu, result, char_returns)
+            self._scan_units(hu, result, char_returns, gs)
 
         ctx.assumed_char_params = result
         ctx.assumed_char_returns = char_returns
-
-        # ── Write is_assumed_char onto HirSymbol and HirParam nodes ──
-        gs = ctx.global_symbols
-        h_units = ctx.hir_units or []
-
-        # Mark assumed-char params on HirParam and global symbol.
-        # ``_scan_units`` recurses into CONTAINS subprograms, so the assumed
-        # set may name a contained unit — the write-back must search those too
-        # (a contained subprogram's assumed-length dummy, e.g.
-        # ``CHARACTER(LEN=host_dummy) :: word``, would otherwise be collected
-        # but never annotated, leaving its ``cpp_type`` cleared by
-        # CharLenResolutionPass and the H008 gate failing on every reference).
-        def _mark_unit(hu: HirUnit, func_name: str, param_indexes: List[int]) -> bool:
-            if hu.name and hu.name.lower() == func_name:
-                for idx in param_indexes:
-                    if idx < len(hu.params):
-                        hu.params[idx].is_assumed_char = True
-                        pname = hu.params[idx].name.lower()
-                        if pname in gs:
-                            gs[pname].is_assumed_char = True
-                return True
-            # ENTRY points of this unit
-            for entry in getattr(hu, 'entries', []):
-                if entry.name.lower() == func_name:
-                    for idx in param_indexes:
-                        if idx < len(entry.params):
-                            entry.params[idx].is_assumed_char = True
-                            pname = entry.params[idx].name.lower()
-                            if pname in gs:
-                                gs[pname].is_assumed_char = True
-                    return True
-            # CONTAINS subprograms
-            for child in getattr(hu, 'contains', []):
-                if _mark_unit(child, func_name, param_indexes):
-                    return True
-            return False
-
-        for func_name, param_indexes in result.items():
-            for hu in h_units:
-                if _mark_unit(hu, func_name, param_indexes):
-                    break
 
         # Mark assumed-char return functions on global symbol
         for func_name in char_returns:
@@ -87,15 +48,43 @@ class CharLenPass(Pass):
 
         return PassResult.success(input_data)
 
+    @staticmethod
+    def _mark_params(params: List[HirParam], indexes: List[int],
+                     gs: ScopedSymbolTable) -> None:
+        """Write the flag onto the params of the unit that was just scanned.
+
+        The annotation lands HERE, on the unit whose own body produced these
+        indexes, and never through a lookup by name.  ``result`` is keyed by
+        bare lowercase name, so a name several units share — LAPACK's ``_64``
+        mirrors copy ``TESTING/LIN/alaerh.f`` into ten ``xlintst*_64_sources/``
+        directories, ten identical ``SUBROUTINE ALAERH_64`` — collapses to one
+        entry, and the write-back that re-found the unit by name annotated
+        only the FIRST and stopped.  The other nine kept fixed-length dummies
+        while their bodies still referenced the assumed-length slot, so the
+        hidden length parameter they were never given fell back to a padding
+        placeholder:
+
+            alaerh_64.cpp:73: error: '_f2c_len_subnam_safe' was not declared
+            F2C_ABI_PROC(lsamen_64)(..., _f2c_len_subnam_safe, 5)
+
+        144 errors, in exactly 9 of the 10 copies — the shape of that ``break``.
+        """
+        for idx in indexes:
+            if idx < len(params):
+                params[idx].is_assumed_char = True
+                pname = params[idx].name.lower()
+                if pname in gs:
+                    gs[pname].is_assumed_char = True
+
     def _scan_units(self, hu: HirUnit, result: Dict[str, List[int]],
-                    char_returns: Set[str]) -> None:
+                    char_returns: Set[str], gs: ScopedSymbolTable) -> None:
         """Scan a HirUnit (and its contains) for CHARACTER*(*) params and returns."""
         if hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION):
-            self._scan_unit(hu, result)
-            self._scan_entries(hu, result)
+            self._scan_unit(hu, result, gs)
+            self._scan_entries(hu, result, gs)
             self._scan_return(hu, char_returns)
         for child in hu.contains:
-            self._scan_units(child, result, char_returns)
+            self._scan_units(child, result, char_returns, gs)
 
     def _scan_return(self, hu: HirUnit, char_returns: Set[str]) -> None:
         """Detect CHARACTER*(*) function return."""
@@ -104,7 +93,8 @@ class CharLenPass(Pass):
             if isinstance(hu.return_type, CppStringType) and hu.return_type.length == -1:
                 char_returns.add(hu.name.lower())
 
-    def _scan_unit(self, hu: HirUnit, result: Dict[str, List[int]]) -> None:
+    def _scan_unit(self, hu: HirUnit, result: Dict[str, List[int]],
+                   gs: ScopedSymbolTable) -> None:
         """Scan a single Subroutine/Function unit for CHARACTER*(*) params."""
         uname = hu.name.lower()
         param_index = self._build_param_index(hu.params)
@@ -113,8 +103,10 @@ class CharLenPass(Pass):
         assumed = self._find_assumed_char_params(hu.body, param_index)
         if assumed:
             result[uname] = sorted(set(assumed))
+            self._mark_params(hu.params, assumed, gs)
 
-    def _scan_entries(self, hu: HirUnit, result: Dict[str, List[int]]) -> None:
+    def _scan_entries(self, hu: HirUnit, result: Dict[str, List[int]],
+                      gs: ScopedSymbolTable) -> None:
         """Scan ENTRY points within a unit for CHARACTER*(*) params."""
         for entry in hu.entries:
             ename = entry.name.lower()
@@ -126,6 +118,7 @@ class CharLenPass(Pass):
             eassumed = self._find_assumed_char_params(hu.body, eparam_index)
             if eassumed:
                 result[ename] = sorted(set(eassumed))
+                self._mark_params(entry.params, eassumed, gs)
 
     @staticmethod
     def _build_param_index(params: List[HirParam]) -> Dict[str, int]:

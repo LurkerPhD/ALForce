@@ -2619,3 +2619,53 @@ common.h**。baseline 构建**没有 `-k`**，停在**第一个**失败 —— �
 * 红测试 `tests/unit/test_scalar_vs_complex_comparison.py`（机理：完整有序矩阵；
   语料：真实 `clahqr.f`）。修前 2 failed，修后 2 passed。
 * 完整有序矩阵 **0 error**；真实语料 `chkout/clahqr.cpp` **0 error**。
+
+---
+
+## R41 — 嵌套的 INTEGER MAX/MIN 退化成浮点内建（eddK census）
+
+**普查方法改了**：baseline 构建没有 `-k`（`build_lapack.py:782` 是
+`['cmake','--build',...,'-j',jobs]`），所以它**停在第一个失败** —— 过去每轮
+edd 只暴露一个错误。这次对已配置的 `build_lapack/curr` 直接跑
+`ninja -k 0` 做**完整错误普查**（跑完 7005/7045），一次拿到全部 3 类：
+
+| 处数 | 错误 |
+|---|---|
+| 12 | `call of overloaded 'max_int(f2c_iN&, f2c_rN)' is ambiguous` |
+| 4 | `'wp' was not declared in this scope` |
+| 2 | `'zzero' was not declared in this scope` |
+
+**R41 是第一条**（`SRC/cgedmd.cpp:182`，源码 `cgedmd.f90:680-683`）：
+
+```fortran
+MWRSDD = 2*MIN(M,N)*MIN(M,N)+2*MIN(M,N)+MAX(M,N)   ! 675 裸变量实参
+MLRWRK = MAX( MLRWRK,  N +                          ! 680 MAX 是 MAX 的实参
+         MAX( 5*MIN(M,N)*MIN(M,N)+7*MIN(M,N), &     ! 681
+              2*MAX(M,N)*MIN(M,N) + 2*MIN(M,N)*MIN(M,N) + MIN(M,N) ) )
+```
+
+同一文件里两种内建名并存：675 发射 `f2c::max_int`（对），680 的内层发射
+`f2c::max_double`（错）→ 外层 `max_int(i4, r8)` 歧义。
+
+**根因是权威缺席**：`ExprTypeResolutionPass._call_type` 对
+`expr.is_intrinsic` **直接返回 None**（注释写明 result type "lives in the
+runtime/intrinsic domain, resolved during lowering"），而 lowering 的
+`_type_directed_name` 恰恰要按实参 `cpp_type` 选 `max_int`/`max_double`：
+
+* `MAX(M,N)` 的实参是**裸变量** → `_symbol_type` 填过类型 → 选对；
+* `MAX(expr,expr,expr)` 的实参是**表达式**，而内建调用没有 `cpp_type`
+  → `_keys` 空 → 回落扁平表的 `max_double`。
+
+**递归正好在嵌套处断掉**。修在**权威**上：`_call_type` 为泛型归约
+（MAX/MIN）给出结果类型 —— Fortran 的规则本就是"结果类型即实参中最大者"
+（F2018 16.9.116），即 `_promote` 在实参表上的折叠，**复用现成的提升权威**，
+不另造。新常量 `REDUCTION_TYPE_INTRINSICS` 由 `TYPE_DIRECTED_INTRINSICS`
+**导出**而非重写，两处不会漂移（有单测钉住）。
+
+**验证**：
+* 新增 `tests/unit/test_nested_integer_reduction_keeps_kind.py` —— 三种形状
+  （扁平 / 经算术嵌套 / 直接嵌套）+ 一条**反向红线**（REAL 不得被拖成整数）
+  + 一条集合同源断言。
+* **红测试属性已验证**：把 `src/` 的改动 `git diff` 存成 patch 再
+  `git checkout` 回退，测试 **3 failed**（两种嵌套形状 + 集合同源），
+  恢复 patch 后 **5 passed**。

@@ -349,6 +349,15 @@ TYPE_DIRECTED_INTRINSICS = {
             "f2c_r16": "f2c::min_double"},
 }
 
+# The subset above whose result type is a pure function of its ARGUMENTS'
+# types — the generic reductions, where Fortran says the result type and kind
+# are those of the argument with the greatest type and kind (F2018 16.9.116).
+# ``ExprTypeResolutionPass`` needs exactly this set to type the CALL node, so
+# that a nested reduction's type is readable by its enclosing reduction; the
+# set is derived from TYPE_DIRECTED_INTRINSICS rather than written twice, so
+# the two can never disagree about which intrinsics are reductions.
+REDUCTION_TYPE_INTRINSICS = frozenset(TYPE_DIRECTED_INTRINSICS)
+
 # The C++ component widths the lowering's conversion cast needs to name.
 # Keyed by the runtime complex type, whose NAME carries the complex size, not
 # the component width (COMPLEX*16 = f2c_c16 = two 8-byte reals) — so the map

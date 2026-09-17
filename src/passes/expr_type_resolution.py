@@ -513,6 +513,26 @@ class ExprTypeResolutionPass(Pass):
         # in the runtime/intrinsic domain (resolved during lowering), so the
         # semantic field stays None and H008 exempts them.
         if expr.is_intrinsic:
+            # EXCEPT the generic REDUCTIONS whose result type is a pure
+            # function of the arguments' types: MAX/MIN.  Their runtime
+            # helper is chosen by the operand type class
+            # (intrinsics.TYPE_DIRECTED_INTRINSICS), and lowering reads that
+            # class off the ARGUMENTS' cpp_type — so if the arguments are
+            # themselves calls (``MAX(a, N + MAX(...))``) there was no type
+            # to read and the whole thing fell back to the flat table's
+            # r8 helper: an INTEGER MAX emitted as f2c::max_double, which
+            # then made the enclosing f2c::max_int(i4, r8) ambiguous
+            # (SRC/cgedmd.cpp:182).  Typing the node here is what makes the
+            # argument-type question answerable at any nesting depth, and
+            # it is the same place Fortran's own rule lives (F2018 16.9.116:
+            # the result type is the type of the arguments).
+            #
+            # ``_promote`` is the existing authority for "the type of an
+            # arithmetic combination of these operands", so reuse it rather
+            # than re-derive a kind order here.
+            _t = self._reduction_intrinsic_type(expr)
+            if _t is not None:
+                return _t
             return None
         sig = (self._ctx.callee_signatures or {}).get(expr.name.lower())
         if sig is not None:
@@ -564,6 +584,41 @@ class ExprTypeResolutionPass(Pass):
         from src.hir.implicit import default_implicit_cpp_type
         return default_implicit_cpp_type(
             expr.name.lower(), self._ctx.int_width, self._ctx.real_width)
+
+    def _reduction_intrinsic_type(self, expr: HirFunctionCall) -> Optional[CppType]:
+        """Result type of a generic REDUCTION intrinsic (MAX/MIN), or None.
+
+        Fortran fixes these by the arguments alone (F2018 16.9.116: the
+        result type and kind are those of the argument with the greatest
+        type and kind) — which is exactly ``_promote`` folded over the
+        argument list.  The explicit-kind forms (MAX0/MAX1/AMAX0/AMAX1/
+        DMAX1 and the MIN family) are NOT reductions of this kind: their
+        declaration already fixes the result type, so they are excluded
+        here and keep the flat table's entry (``intrinsics`` documents that
+        split on ``TYPE_DIRECTED_INTRINSICS``, and this uses the same set).
+
+        An argument that cannot be typed makes the whole reduction
+        untypable rather than guessed, so a case the model does not cover
+        keeps the pre-existing flat-table behaviour instead of silently
+        changing helper.
+        """
+        from src.intrinsics import REDUCTION_TYPE_INTRINSICS
+        if expr.name.upper() not in REDUCTION_TYPE_INTRINSICS:
+            return None
+        result: Optional[CppType] = None
+        for a in expr.args:
+            e = getattr(a, 'expr', None)
+            if e is None:
+                continue
+            t = getattr(e, 'cpp_type', None)
+            if t is None:
+                t = self._resolve_expr(e)
+            if t is None:
+                return None
+            result = t if result is None else _promote(result, t)
+            if result is None:
+                return None
+        return result
 
     def _is_struct_name(self, name: str) -> bool:
         """Whether *name* is a derived type defined in this conversion."""

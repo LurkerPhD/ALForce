@@ -2736,54 +2736,46 @@ def _lower_intrinsic_elemental_call(c_name: str, raw_args: list,
 def _has_array_expr_arg(raw_args: List[Optional[HirExpr]], ctx: LowerContext) -> bool:
     """True when any argument is an array expression.
 
-    A whole-array variable reference (``ABS(d)`` with ``d(:)``), an array
-    SECTION (``SQRT(ABS(x(1:n)))`` — a section is an array value, and the
-    ONLY place this shows in the HIR is a range subscript: a section's
-    ``cpp_type`` is its ELEMENT type, so the shape has to be read off the
-    node), or a nested elemental intrinsic call over either.
+    A whole-array variable reference (``ABS(d)`` with ``d(:)``) or a nested
+    elemental intrinsic call over array args (``SQRT(ABS(d))`` — the inner
+    call is an array expression even though it is not a bare variable).
     Recursion is bounded to elemental intrinsic calls: a reduction
     (``SUM(d)``) is a SCALAR result and must never classify as an array
     expression.
 
     A rank-1 array SECTION (``x(1:n)``) is deliberately NOT classified here.
     It is a different node (``HirSubstringRef`` — the same node a CHARACTER
-    substring uses, so only the base symbol can tell them apart), and the
+    substring uses, so only the base symbol could tell them apart), and the
     expansion that consumes this predicate elementizes a bare array VARIABLE
-    only: calling a section an array sent the whole section to a scalar
-    intrinsic with loop size 0 (measured on ``SQRT(ABS(x(1:n)))``), a silent
-    wrong answer rather than a loud failure.  Sections are served by the
-    runtime's own array overloads instead (``f2c::abs`` / ``f2c::conjg`` over
-    ``arr``), which take a section as a whole, and no corpus site applies an
-    element-wise intrinsic to a section.
+    only: classifying a section as an array sends the whole section to a
+    scalar intrinsic with loop size 0 (measured on ``SQRT(ABS(x(1:n)))``), a
+    silent wrong answer rather than a loud failure.  Sections are served by
+    the runtime's own array overloads instead (``f2c::abs`` / ``f2c::conjg``
+    over ``arr``), which take a section as a whole.
+
+    The nested-call branch below is load-bearing and was once deleted by
+    accident: without it ``SQRT(ABS(d))`` sees a non-array inner call, the
+    outer ``SQRT`` never expands, and ``std::sqrt`` is handed a whole ``arr``
+    (``tests/e2e_single/gap_module_alloc_array_abs`` is the guard, and its
+    ``_variant`` sibling — ``SIN(COS(d))`` — exists so that a per-intrinsic
+    patch cannot pass).
     """
     from src.hir.nodes import (HirVariable as _HirVar, HirFunctionCall as _HFC,
-                               HirCallArg as _HirCallArg,
-                               HirArrayRef as _HirArrRef)
+                               HirCallArg as _HirCallArg)
     gs = ctx.global_symbols
 
     def _is_array_expr(e: Any) -> bool:
         if isinstance(e, _HirVar) and e.name:
             sym = gs.get(e.name.lower())
             return bool(sym and sym.is_array and not sym.is_procedure)
-        if isinstance(e, _HirArrRef):
-            # A RANGE subscript is a ``[lo, hi]`` pair (``see HirArrayRef``) —
-            # a multi-dimensional section with a mixed subscript
-            # (``qc(1, 1:jw-nd)``) is spelled this way.  A rank-1 section
-            # (``x(1:n)``) is a DIFFERENT node (``HirSubstringRef``) and is
-            # deliberately NOT classified here: the expansion that consumes
-            # this predicate elementizes only a bare array VARIABLE, so
-            # calling a section an array would send the whole section to a
-            # scalar intrinsic (measured: ``std::sqrt(f2c::abs(x.slice(...)))``
-            # with loop size 0) — a silent wrong answer rather than a loud
-            # failure.  Sections are served by the runtime's own array
-            # overloads instead (``f2c::abs``/``f2c::conjg`` over ``arr``),
-            # which take the section as a whole.  No corpus site applies an
-            # element-wise intrinsic to a section (the four that exist are
-            # ``CONJG(qc.slice(...))``, served by the array overload).
-            return any(isinstance(i, (list, tuple)) for i in e.indices)
+        if isinstance(e, _HFC) and e.is_intrinsic \
+                and (e.name or "").upper() in ELEMENTAL_INTRINSICS:
+            return any(_is_array_expr(a.expr if isinstance(a, _HirCallArg) else a)
+                       for a in e.args)
         return False
 
     return any(_is_array_expr(a) for a in raw_args)
+
 
 
 def _elementalize_expr(expr: HirExpr, ctx: LowerContext,

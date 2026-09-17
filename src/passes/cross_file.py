@@ -61,6 +61,24 @@ class _ScanContext:
     # falls back to picking by file id, which is stable and was the old
     # behaviour.
     ctx: Optional[PassContext] = None
+    # The unit currently being scanned, so a dummy-argument question can be
+    # answered from THAT unit's own scope (``lookup_in_unit``) instead of the
+    # flattened global table.
+    #
+    # The global table is keyed by NAME, so it holds one ``lde`` for the whole
+    # program: ``stgsyl.f``'s ``INTEGER LDE`` dummy and ``dblat2.f``'s
+    # ``LOGICAL FUNCTION LDE`` collide, and the procedure identity wins
+    # (``is_external=True, is_procedure=True``).  Asking it "is this dummy a
+    # procedure?" therefore answered with ANOTHER file's definition, and the
+    # caller was sent to that file's header:
+    #
+    #   BLAS/TESTING/dblat2.h:24:23: error: default argument given for
+    #     parameter 3 of 'void xerbla_(void*, void*, f2c_i4)'
+    #
+    # (dblat2.h also declares xerbla_, so it collided with BLAS/SRC/xerbla.h).
+    # ``lookup_in_unit`` never falls back to the global scope — it is the
+    # authority for "this unit's own declaration".
+    unit_name: str = ""
 
 
 class CrossFileIncludePass(Pass):
@@ -271,6 +289,7 @@ class CrossFileIncludePass(Pass):
         # Collect param names — call targets that are params are dummy
         # function pointers, not real external functions.
         sc.unit_param_names = {p.name.lower() for p in hu.params if p.name}
+        sc.unit_name = (hu.name or "").lower()
 
         self._scan_hir_body(hu.body, sc)
         for child in getattr(hu, 'contains', []):
@@ -446,9 +465,27 @@ class CrossFileIncludePass(Pass):
         # EXTERNAL + CALL MTIMSU(...)) — their defining header must be
         # included so the call site sees the declaration.
         if cname_lower in sc.unit_param_names:
-            _csym = self._gs.lookup(cname_lower) if self._gs else None
-            if not (getattr(_csym, 'is_external', False)
-                    or getattr(_csym, 'used_as_function', False)):
+            # "Is this dummy a procedure?" must be asked of THIS unit's own
+            # scope, not the global table: the table is keyed by name, so a
+            # dummy that collides with some other file's procedure resolves to
+            # that procedure.  ``stgsyl.f``'s ``INTEGER LDE`` against
+            # ``dblat2.f``'s ``LOGICAL FUNCTION LDE`` is the corpus case — the
+            # global answer is "external procedure", which pulled in
+            # ``BLAS/TESTING/dblat2.h`` and with it a second ``xerbla_``
+            # declaration carrying the same default argument as
+            # ``BLAS/SRC/xerbla.h``.
+            #
+            # ``lookup_in_unit`` is the authority here: it reads the unit's own
+            # scope with no global fallback, so it answers with the dummy this
+            # unit actually declared (``is_external=False``).  A dummy the unit
+            # scope does not account for is not a cross-file call either —
+            # that is the conservative answer, and the one that keeps the call
+            # site's ABI as declared.
+            _own = None
+            if self._gs is not None and sc.unit_name:
+                _own = self._gs.lookup_in_unit(sc.unit_name, cname_lower)
+            if _own is None or not (getattr(_own, 'is_external', False)
+                                    or getattr(_own, 'used_as_function', False)):
                 return
         # If the target is a defined function (in func_def_file), always process
         # it regardless of local_var_names — module procedure names, ENTRY names,

@@ -2669,3 +2669,86 @@ runtime/intrinsic domain, resolved during lowering"），而 lowering 的
 * **红测试属性已验证**：把 `src/` 的改动 `git diff` 存成 patch 再
   `git checkout` 回退，测试 **3 failed**（两种嵌套形状 + 集合同源），
   恢复 patch 后 **5 passed**。
+
+---
+
+## R42 / R43 — PARAMETER 常量在两处表达式位置未内联（eddK census，**已修**）
+
+普查剩两类错误，各 4/2 处，**同一族**：PARAMETER 常量在表达式里被当成变量发射，
+而 PARAMETER **没有存储**（Fortran 不为其发链接符号），于是未声明。
+
+### R42 — `wp`：内建的关键字选择子实参被当作位置值
+
+`SRC/cgedmd.cpp:494`（源码 `cgedmd.f90:1012`）：
+
+```fortran
+INTEGER, PARAMETER :: WP = real32          ! 511，本单元自己的 PARAMETER
+W(i,j) = CMPLX(RWORK(N+i),ZERO,KIND=WP)*W(i,j)   ! 1012
+```
+
+发射 `f2c::cmplx_float(rwork[...], zero, wp)` —— **`wp` 从未声明**。
+
+**根因**：`_intrinsic_kind_arg` 是 kind 选择子的权威，但它**只有一个调用点**
+（expr_hir.py:3211），服务于 `_CAST_INTRINSICS = (INT, IFIX, IDINT, FLOAT, REAL)`。
+`CMPLX` 不在其中，于是 `KIND=WP` 走**通用实参组装**，被当成第三个位置值。
+实测 `intrinsic_module_kind('real32') = 4`、`eval_kind_constant` 也能算
+`wp = 4`（它注释里就写明支持 ISO_FORTRAN_ENV kind 名）——**权威数据都是对的，
+只是没有人问它**。
+
+**修法**：`KIND=` 关键字实参在**任何**内建调用里都不是值实参（Fortran 规定它是
+类型选择子）。应在通用实参组装处识别并剔除，而不是给 CMPLX 加特例。
+先确认影响面：`grep -rn "KIND *=" benchmarks/lapack/SRC/*.f90` 数一遍。
+
+**最小复现**（已确认）：
+
+```fortran
+use, intrinsic :: iso_fortran_env, only: real32
+integer, parameter :: wp = real32
+w(1) = CMPLX(rw(n+1), 0.0_wp, KIND=wp) * w(1)
+```
+→ `f2c::cmplx_float(rw[...], 0.0f, wp)`，`error: 'wp' was not declared`。
+
+### R43 — `zzero`：USE-rename 的本地别名解析到了模块里的同名符号
+
+`SRC/zlartg.cpp:38`（源码 `zlartg.f90:148`）：
+
+```fortran
+use LA_CONSTANTS, &
+only: wp=>dp, zero=>dzero, one=>done, two=>dtwo, czero=>zzero, &   ! 117
+...
+if( g == czero ) then                                              ! 148
+```
+
+发射裸标识符 `zzero`（模块原名），既无声明也不可见。
+
+**触发条件是 `only:` 子句**（受控差分实测）：
+
+| 变体 | 发射 |
+|---|---|
+| `use LA_CONSTANTS, only: czero=>zzero` | **`zzero`**（裸名）← bug |
+| `use LA_CONSTANTS`（无 only） | `f2c_c16{0.0, 0.0}`（正确内联） |
+
+**根因链**（逐层实测确认，非推断）：
+
+1. `la_constants.f90` **同时**定义 `czero = complex(sp)`（`f2c_c8`）与
+   `zzero = complex(dp)`（`f2c_c16`）——同名不同 kind。
+2. `external_module_use` 表**是正确的**：实测
+   `('f002','zt') -> {'czero': {name:'zzero', is_parameter:True,
+   init_value:'f2c_c16{0.0, 0.0}'}}`，键用本地名 `czero`（`_record_external_module_imports`
+   自己做 rename 映射）。
+3. 但 `_external_module_var_info_shadowed`（expr_hir.py:696）的遮蔽规则
+   `symbols.lookup('czero')` 解析出**模块自己的 `czero`（sp, f2c_c8）**
+   ——它**不在 ONLY 列表里、不该被导入**——该符号 `is_parameter=True`，
+   于是第 3 关判定"被本地实体遮蔽"→ 返回 None → 退化裸名。
+4. 两条身份检查（case a）本该认出"这个符号就是该导入"，但它们查
+   `lookup_in_unit(info['module'], info['name'])` = `lookup_in_unit('lc','zzero')`
+   → **None**（模块名大小写/唯一性不符），`lookup_global('zzero')` 也
+   命中的是**另一个对象**，于是没能否决第 3 关。
+
+**这是 R12 家族**（名字解析到了别处的同名物），但触发它的是**本单元自己的
+`lookup_current` 里存在一个同名的、未被导入的模块常量**。
+
+**修法方向**：遮蔽规则要能区分"这个符号是 USE 导入本身"与"是同名的本地/模块
+声明"。`external_module_use` 的记录里有 `module`+`name`（原名）足以判定，
+但 case a 的两次身份比对都要**按导入的原名（`zzero`）与实际声明对象**比，
+而不是按本地名去模块作用域找。

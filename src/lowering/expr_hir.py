@@ -661,7 +661,25 @@ def external_module_var_info(
         ext_imports = external_module_use.get((file_id, uname), {})
         info = ext_imports.get(lname)
         if info is not None:
-            return _external_module_var_info_shadowed(info, name, symbols)
+            # A USE-RENAME alias (``use m, only: czero => zzero``) is recorded
+            # under its LOCAL spelling, and that spelling IS this import — a
+            # local declaration cannot shadow a name that exists only in the
+            # ONLY list.  The shadow rule must not run for it: the alias is
+            # not a declaration, so resolving it through the symbol table
+            # finds whatever same-named entity the scope happens to hold and
+            # vetoes the import (LA_CONSTANTS declares BOTH ``czero``
+            # (complex(sp)) and ``zzero`` (complex(dp)); the unit's scope
+            # materialised the alias ``czero`` pointing at the module's own
+            # ``czero``, so ``lookup('czero')`` returned a declared entity and
+            # the import of ``zzero`` was dropped — SRC/zlartg.cpp emitted a
+            # bare ``zzero`` with no declaration anywhere).
+            #
+            # The discriminator is the record itself: it stores the ORIGINAL
+            # module name, so a mismatch against the local key is exactly
+            # "this is a rename alias".
+            if info.get("name", "").lower() == lname:
+                return _external_module_var_info_shadowed(info, name, symbols)
+            return info
     return None
 
 
@@ -3105,7 +3123,35 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     """Lower an intrinsic function call to C++ runtime call."""
     from src.hir.nodes import HirVariable as _HirVar
     args_exprs = []
-    for a in raw_args:
+    # A ``KIND=`` keyword argument is a TYPE SELECTOR, never a value: Fortran
+    # fixes the result kind from it (F2018 16.9.x), and the runtime helper's
+    # C++ return type already carries that width.  Passing it through as a
+    # positional argument both changes the arity and emits the selector NAME
+    # as an operand — and a selector is almost always a PARAMETER constant
+    # (``INTEGER, PARAMETER :: WP = real32``), which has no storage, so the
+    # emitted ``wp`` was an undeclared identifier
+    # (SRC/cgedmd.cpp: ``CMPLX(RWORK(N+i),ZERO,KIND=WP)`` →
+    # ``f2c::cmplx_float(rwork[...], zero, wp)``).
+    #
+    # Dropping it here is generic on purpose: the intrinsics that RESOLVE the
+    # selector to retype their result (INT/FLOAT/REAL/IFIX/IDINT, see
+    # ``_intrinsic_kind_arg`` below) read ``raw_args`` themselves and so are
+    # unaffected, while every other intrinsic simply stops receiving a
+    # non-operand.  A per-intrinsic special case would leave the next such
+    # intrinsic broken.
+    _kind_selector_idx: set = set()
+    from src.hir.nodes import HirBinaryOp as _HirBinOp
+    for _i, _a in enumerate(raw_args):
+        # The parser models a keyword argument as an assignment-shaped node
+        # (``kind = <selector>``) — the same shape ``_intrinsic_kind_arg``
+        # consumes.
+        if isinstance(_a, _HirBinOp) and _a.op == "=" \
+                and isinstance(_a.left, _HirVar) \
+                and str(_a.left.name).lower() == "kind":
+            _kind_selector_idx.add(_i)
+    for _i, a in enumerate(raw_args):
+        if _i in _kind_selector_idx:
+            continue
         ae = lower_expr(a, ctx) or CppLiteral(value="0")
         # A USE-imported external-module EXPLICIT-shape array operand is a
         # bare C array (``extern T F2C_ABI_MODULE(mod, name)[]``, no

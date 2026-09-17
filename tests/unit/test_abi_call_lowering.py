@@ -61,10 +61,18 @@ class TestArray:
         assert isinstance(wrapped, CppDataRef)
         assert wrapped.render() == "a.data()"
 
-    def test_raw_ptr_passthrough(self):
+    def test_assumed_size_actual_goes_through_data(self):
+        # is_raw_ptr marks an ASSUMED-SIZE actual.  It used to mean "already a
+        # raw T* — pass it through", because the ABI deref block restored such
+        # a dummy as a raw pointer.  It now binds as a non-owning f2c::arr
+        # like every other array dummy, so the actual must reach the callee's
+        # void* through .data(); passing it through is what stopped compiling:
+        #
+        #   sbdsvdx.cpp:153: error: cannot convert 'f2c::arr<float, 1>' to 'void*'
+        #     i = F2C_ABI_PROC(isamax)(f2c_arg(n), d, f2c_arg(f2c_i4(1)));
         wrapped, _, tc, second = wrap_call_arg("array", _cv("p"), is_raw_ptr=True)
         assert wrapped is not None
-        assert wrapped.render() == "p"
+        assert wrapped.render() == "p.data()"
 
 
 # ── literal ─────────────────────────────────────────────────────

@@ -3367,10 +3367,21 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
             elif a_gs and a_gs.is_array:
                 from src.hir.nodes import HirVariable as _HirVar
                 if isinstance(ea, _HirVar):
-                    # Whole array variable → pass raw data pointer
-                    if a_gs.cpp_type and isinstance(a_gs.cpp_type, _CAT) and getattr(a_gs.cpp_type, 'is_assumed_size', False):
-                        args_with_len.append(arg_expr)
-                    elif external_module_var_is_descriptor(ea.name.lower(), ctx):
+                    # Whole array variable → pass its data pointer.
+                    #
+                    # An assumed-size dummy used to be passed THROUGH here,
+                    # because the ABI restored it as a raw T*.  It now binds
+                    # as a non-owning f2c::arr like every other array dummy,
+                    # so it needs .data() and the pass-through is exactly what
+                    # stopped compiling:
+                    #
+                    #   sbdsvdx.cpp:153: error: cannot convert
+                    #     'f2c::arr<float, 1>' to 'void*'
+                    #     i = F2C_ABI_PROC(isamax)(f2c_arg(n), d, ...);
+                    #
+                    # Same change as wrap_call_arg's array arm (the statement
+                    # form's wrapper); this is the expression form's.
+                    if external_module_var_is_descriptor(ea.name.lower(), ctx):
                         # Native-Fortran descriptor → .base(), not .data()
                         args_with_len.append(CppMethodCall(
                             target=arg_expr, method="base", args=[]))

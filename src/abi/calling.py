@@ -217,11 +217,43 @@ def _emit_array_derefs(void_params: Iterable[CppParam],
         safe_pname = _safe_param_name(p)
         elem_type = _emit_type_str(p.type.element_type)
 
-        # Assumed-size arrays → raw pointer cast (no f2c::arr wrapper).
+        # Assumed-size arrays (``REAL A(LDA,*)``, ``INTEGER IWORK(*)``).
+        #
+        # They bind as a NON-OWNING ``f2c::arr`` view, exactly like every other
+        # array dummy — not as a raw pointer.  The last dimension's extent is
+        # unknown, and that is harmless: nothing that addresses a section reads
+        # it.  ``arr::operator()`` computes ``sum_d (idx_d - lb_d) * prod_{k<d}
+        # dim_k``, so ``_dims[N-1]`` is multiplied into a stride that no later
+        # dimension consumes; ``slice(range)`` reads only the section's own
+        # bounds; ``_slice_variadic_impl`` fills ``stride_src[d]`` before
+        # multiplying by ``_dims[d]``, so the last one is again unread.  The
+        # one place it IS read is ``capacity()`` (``prod_d dims``), i.e. the
+        # whole-array contexts — and those are ILLEGAL Fortran for an
+        # assumed-size dummy.  gfortran rejects them outright:
+        #
+        #     A = 0    -> "The upper bound in the last dimension must appear in
+        #                 the reference to the assumed size array"
+        #     B = A    -> same
+        #     A(1:N)=0 -> accepted
+        #
+        # So the extent is emitted as 1 (a legal, non-zero value that keeps
+        # ``capacity()`` meaningful for anything that still asks) and the
+        # trailing '*' becomes 1 in the extents list.
+        #
+        # This replaces a raw-pointer cast that made EVERY section operation a
+        # special case: a pointer has no ``.slice()`` and no ``operator()``, so
+        # reads, row/column sections and whole-section writes each needed their
+        # own raw-storage path, and each fix covered only the path it was
+        # written for.  Binding the view once lets all of them use the same
+        # member as an ordinary array dummy.
         if getattr(p.type, 'is_assumed_size', False):
+            n = len(p.type.extents)
+            _ext = [str(e) for e in p.type.extents]
+            if _ext:
+                _ext[-1] = "1"
+            dim_exprs = ", ".join(_ext)
             deref_lines.append(
-                f"{elem_type}* {safe_pname} "
-                f"= static_cast<{elem_type}*>({vname});")
+                _arr_view_deref(p, safe_pname, vname, elem_type, n, dim_exprs))
             continue
 
         n = len(p.type.extents)

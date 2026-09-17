@@ -120,13 +120,34 @@ class TestArrayDerefs:
         joined = "\n".join(deref)
         assert "std::array<int, 2>{4, 8}" in joined
 
-    def test_assumed_size_raw_pointer(self):
-        # assumed-size arrays must produce a raw pointer deref, NOT a
-        # scalar deref of the f2c::arr wrapper.
-        p = _vp("a", type=_arr(CppFundamentalType("f2c_r4", 4), [],
+    def test_assumed_size_binds_as_a_non_owning_arr_view(self):
+        # assumed-size arrays bind the SAME non-owning f2c::arr view every
+        # other array dummy gets, NOT a raw pointer.  A raw pointer has no
+        # .slice() and no operator(), so every section operation on such a
+        # dummy became its own special case (reads, row/column sections and
+        # whole-section writes each grew a separate raw-storage path, and each
+        # fix covered only the path it was written for).
+        #
+        # The last dimension's extent is unknown; it is emitted as 1 because
+        # nothing that ADDRESSES a section reads it — operator() multiplies
+        # _dims[d] into a stride no later dimension consumes, slice(range)
+        # reads only the section's own bounds, and _slice_variadic_impl fills
+        # stride_src[d] before multiplying.  The one reader is capacity()
+        # (prod_d dims), i.e. whole-array contexts, and those are ILLEGAL
+        # Fortran for an assumed-size dummy — gfortran rejects ``A = 0`` and
+        # ``B = A`` with "The upper bound in the last dimension must appear in
+        # the reference to the assumed size array".
+        p = _vp("a", type=_arr(CppFundamentalType("f2c_r4", 4), ["0"],
                                is_assumed_size=True))
         deref, _ = expand_void_params([p])
-        assert "f2c_r4* a = static_cast<f2c_r4*>(_p_a);" in deref
+        joined = "\n".join(deref)
+        assert "f2c_r4* a = static_cast<f2c_r4*>(_p_a);" not in joined, (
+            "an assumed-size dummy must not come back as a raw pointer — that "
+            f"is what made every section operation a special case:\n{joined}")
+        assert ("f2c::arr<f2c_r4, 1> a"
+                "(static_cast<f2c_r4*>(_p_a), std::array<int, 1>{1});"
+                in joined), (
+            f"expected a non-owning arr view with the last extent as 1:\n{joined}")
 
     def test_assumed_shape(self):
         # Assumed-shape arrays bind the native-Fortran descriptor view

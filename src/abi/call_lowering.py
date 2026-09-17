@@ -64,8 +64,11 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
     *abi*: a member of ``abi.arg_classes.ARG_ABI_CLASSES`` — that module owns
     the vocabulary; do not restate it here, where it would drift (this list
     used to name ``subroutine_dummy``, which has no producer, and omit
-    ``omitted``, which does).  *is_raw_ptr* marks
-    an already-raw T* pointer (pass through); *is_descriptor_view* marks a
+    ``omitted``, which does).  *is_raw_ptr* marks an ASSUMED-SIZE array
+    actual — a marker kept for the set of actuals it names, though it no
+    longer means "already a raw T*": such a dummy binds as a non-owning
+    ``f2c::arr``, so it reaches the callee through ``.data()`` like every
+    other array actual; *is_descriptor_view* marks a
     native-Fortran array descriptor (whole-array → ``.base()``);
     *is_bare_c_array* marks a cross-file module explicit-shape array whose
     C++ view is a bare C array (whole-array → the array name itself, which
@@ -139,12 +142,29 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         if declared_cpp_type is not None \
                 and is_numeric_fundamental_cpp_type(declared_cpp_type):
             return CppAddrOf(inner=arg_expr), extra_stmts, tc, None
-        # Raw T* pointer (assumed-size array param) passes through directly.
-        if is_raw_ptr:
-            wrapped = arg_expr
+        # A whole array actual reaches the callee's void* through its data
+        # pointer.  ``is_raw_ptr`` used to mean "this is already a raw T*
+        # assumed-size dummy, pass it through" — because the ABI deref block
+        # restored such a dummy as a raw pointer.  It no longer does: an
+        # assumed-size dummy binds as a NON-OWNING f2c::arr, the same view
+        # every other array dummy gets, so it needs ``.data()`` like the rest
+        # and passing it through is what now fails:
+        #
+        #   sbdsvdx.cpp:153: error: cannot convert 'f2c::arr<float, 1>' to 'void*'
+        #     i = F2C_ABI_PROC(isamax)(f2c_arg(n), d, f2c_arg(f2c_i4(1)));
+        #
+        # (is_raw_ptr still names the same set of actuals — assumed-size
+        # dummies — which is why it is kept as the marker rather than
+        # removed; only the wrapping it implies has changed.)
         # Native-Fortran array descriptor (cross-file ALLOCATABLE/POINTER
         # module array): its raw-pointer accessor is .base(), not .data().
-        elif is_descriptor_view:
+        #
+        # Declared as the CppExpression base up front: the branches assign
+        # different concrete types (CppMethodCall / the bare name /
+        # CppDataRef), and letting the first one fix the inferred type made
+        # the others an assignment error.
+        wrapped: CppExpression
+        if is_descriptor_view:
             wrapped = CppMethodCall(target=arg_expr, method="base", args=[])
         # Cross-file module explicit-shape array: the C++ view is a bare C
         # array (no .data() member) — the array name itself decays to the
@@ -253,13 +273,7 @@ def _wrap_char_star_lvalue(arg_expr: CppExpression, ea: object,
                            int_width: int = 4, real_width: int = 4,
                            ) -> Tuple[CppExpression, Optional[CppExpression]]:
     """Wrap an addressable CHARACTER lvalue (no temporary copy)."""
-    if is_raw_ptr:
-        # Assumed-size CHARACTER array dummy (CHARACTER*1 IFMT(*)): the
-        # ABI deref block restored it as a raw T* pointer (no .data()
-        # member on a pointer) — pass it through, and still append the
-        # hidden element length below.
-        wrapped = arg_expr
-    elif is_bare_c_array:
+    if is_bare_c_array:
         # Cross-file module explicit-shape CHARACTER array: the C++ view is
         # a bare C array (``extern f2c::fstring<N> ...[M]``, no ``.data()``
         # member) — the array name itself decays to the data pointer, the

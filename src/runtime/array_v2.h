@@ -414,6 +414,36 @@ struct arr {
         return *this;
     }
 
+    // Cross-RANK copy: ``arr<T,N> = arr<T,1>``, i.e. a whole array (or the
+    // rank-1 view a section lowers to) assigned to a rank-N target.  The
+    // elements copy linearly, which is exactly Fortran's rule for the
+    // contiguous column-major storage both sides are views of.
+    //
+    // Needed because a rank-1 operand IS an arr, so the to_arr()-based
+    // overload below — guarded by ``!_is_arr_type`` — does not accept it, and
+    // the same-N overload above requires N to match.  Without this, a legal
+    // section assignment had no candidate:
+    //
+    //   slaqz2.cpp:45: error: no match for 'operator=' (operand types are
+    //     'f2c::arr<float, 2>' and 'f2c::arr<float, 1>')
+    //     h = b.slice(f2c::range{ihi-1,ihi}, f2c::range{ihi-2,ihi});
+    //   <- slaqz2.f:192  H = B( IHI-1:IHI, IHI-2:IHI )
+    //
+    // The operand is constrained to BE an arr with a DIFFERENT rank; a
+    // scalar must not deduce this template (an early version defaulted the
+    // parameter type and made every ``a = 0`` ambiguous), and same-rank
+    // operands keep the dedicated overload above.
+    template<int M, typename U,
+             std::enable_if_t<(M != N) && _is_arr_type<arr<U, M>>::value, int> = 0>
+    arr& operator=(const arr<U, M>& other) {
+        int cap = capacity();
+        int n = cap < other.capacity() ? cap : other.capacity();
+        T* dest = _is_view() ? _view_ptr : _data.data();
+        const U* src = other.data();
+        for (int i = 0; i < n; ++i) dest[i] = static_cast<T>(src[i]);
+        return *this;
+    }
+
     // Assign from any array-shaped operand exposing to_arr() (a
     // fortran_array section slice_view or materialized descriptor) — the
     // assignment-side mirror of the materialization hook (arr::to_arr /

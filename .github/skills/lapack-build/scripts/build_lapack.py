@@ -918,9 +918,22 @@ def bench_argv(env):
     No ``--baseline``: there is no golden to compare against — each driver
     already checks itself, so a baseline flag would be meaningless rather
     than merely ignored.
+
+    Deliberately does NOT forward ``env.timeout`` as ``--timeout``: those are
+    two different bounds, and conflating them was a real defect.  ``env.timeout``
+    is the EDD harness's bound on the whole benchmark PROCESS (generous, since
+    it must outlast every per-test timeout), while the benchmark script's
+    ``--timeout`` is CTest's PER-TEST bound — which for this corpus is derived
+    from the measured reference (~60s, see PER_TEST_TIMEOUT in
+    benchmark_lapack.py).  Passing the process bound through made the per-test
+    bound 1800s, so ONE hung driver (ctest keeps the other 7 slots working, but
+    a hang still costs its slot for the full 1800s) stretched the gate by half
+    an hour per hang.  Measured on a tree with 2 hung drivers: ~30min before,
+    277s after.  Letting the benchmark script's own default apply keeps each
+    bound owned by the layer that knows what it measures.
     """
     target = env.build_dir if env.build_dir is not None else env.exe
-    return ['-x', str(target), '--timeout', str(env.timeout)]
+    return ['-x', str(target)]
 
 
 def bench_origin_ready(env):

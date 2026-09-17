@@ -3198,3 +3198,40 @@ eddQ 里 checkpoint 停在 **131**，`ced.out`/`csep.out` 增长到 3.3MB/674KB
 **教训（我第五次判断失误）**：用"输出大于参考"作为失控判据过宽；
 `sec.out`（同一行重复到 4GB）与 `ced.out`（120KB 真实日志 + 不终止）
 是两类问题，必须分别确认。
+
+### R52 —— `SQRT`(泛型) 对复数实参发射了 `std::sqrt`，不是 `f2c::csqrt`
+
+`ced`/`csep` 挂起的根因，一路收窄到最小可复现：
+
+**最小对照**（同一个 2×2 复数矩阵，直接调 `chseqr`）：
+
+```
+参考:     chseqr info=0  W=(1.56916,1.1486) (3.43084,-3.1486)
+deepf2c:  chseqr info=2  W=(nan,nan) (nan,nan)
+```
+
+`info=2` = `clahqr` 迭代次数超限。插桩 `clahqr` 的位移计算，第一次就出现：
+
+```
+SHIFT s=2.5 x=(-1.5,1) u=(-nan,0) ...
+```
+
+`u = SQRT(H(I-1,I))*SQRT(H(I,I-1))`（`clahqr.f:408`）—— **`u` 一开始就是 NaN**。
+
+**根因**：`intrinsics.py:96` 把 `SQRT` **无条件**映射到 `std::sqrt`。而 `f2c_c8` 是
+`struct { f2c_r4 r, i; }`（**不是 `std::complex`**），`std::sqrt(复数)` 于是匹配到
+算术重载、逐分量开方：
+
+```
+std::sqrt(-1,1) = (nan, ...)      应为 (0.786, 1.272)
+std::sqrt(2,3)  = (1.41421, ~0)   应为 (1.674, 0.896)
+```
+
+运行期**已有**正确的复数实现 `f2c::csqrt`（`intrinsics.h:520`），且 `CSQRT` 已正确
+映射到它 —— 但语料用的是**泛型 `SQRT`**，没有类型定向。
+
+**修法方向**：让 `SQRT` 像 `MAX`/`MIN` 一样类型定向 —— 实参为 `f2c_c8`/`f2c_c16`
+时发 `f2c::csqrt`，否则 `std::sqrt`。
+
+**已排除**（都实测过）：`cladiv`/`sladiv` 数值正确、`f2c::pow` 对复数正确、
+`n` 传参正确、`cgees` 的 `-4` 出自测试自身的错误出口用例。

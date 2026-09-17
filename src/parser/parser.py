@@ -5647,10 +5647,32 @@ class FortranParser(_ExprMixin):
         val: Any
         if self.peek().kind == TokenKind.STRING_LIT:
             val = self.advance().value
-            # For FILE/NAME, preserve Fortran quotes to distinguish string
-            # literals from variable references.
-            if attr not in ("file", "name"):
-                val = val.strip("'\"")
+            # Which specifiers keep their Fortran quotes is decided by the
+            # CONSUMER's contract, and the two contracts genuinely differ:
+            #
+            # * FILE/NAME keep them to distinguish a string literal from a
+            #   variable reference (unchanged).
+            # * FMT keeps them because its consumer DECODES them —
+            #   ``io_hir._resolve_fmt`` strips the outer pair and folds
+            #   Fortran's doubled ``''`` into one ``'``.  Stripping here broke
+            #   that precondition, so the doubled quotes were never folded and
+            #   the format reached the runtime MANGLED: ``'( '' Matrix
+            #   types:'' )'`` stayed ``( '' Matrix types:'' )``, whose bare
+            #   ``r`` (in "ratios") the format parser read as a descriptor.
+            #   The POSITIONAL form already keeps its quotes for exactly this
+            #   reason (``io.fmt = self.advance().value``), so the two
+            #   spellings of one program now agree.
+            # * Everything else (STATUS/ACCESS/FORM/BLANK/POSITION/ACTION/
+            #   DELIM/PAD/ADVANCE) is consumed as a bare keyword with no
+            #   decoder downstream, so their quotes must still come off.
+            #
+            # ``strip("'\"")`` was also the wrong tool even for the bare
+            # keywords: it removes every leading/trailing quote CHARACTER
+            # rather than one outer pair, so a value legitimately ending in a
+            # quote lost it.
+            if attr not in ("file", "name", "fmt"):
+                val = val[1:-1] if len(val) >= 2 and val[0] == val[-1] \
+                    and val[0] in "'\"" else val
         elif self.peek().kind == TokenKind.INTEGER_LIT:
             # FMT=<int> is a FORMAT-statement label, never a format value.
             # A specifier's value may be a statement label (F2018 R1211), and

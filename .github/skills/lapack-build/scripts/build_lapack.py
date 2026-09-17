@@ -579,12 +579,45 @@ def _cpp_index(overlay_dir: Path) -> dict[str, Path]:
 
 
 def _find_cpp_in_candidates(cpp_candidates: Path, stem: str) -> Path | None:
-    want = Path(stem).stem.lower()
+    """Locate *stem*'s converted .cpp in ``cpp_candidates``.
+
+    *stem* is a state key (``SRC/ilaenv.f``, ``TESTING/LIN/chkxer.f``,
+    ``SRC/lapack_64_sources/ilaenv_64.f``), so — exactly as
+    ``_find_cpp_destination`` documents for the overlay side — its own
+    directory is the answer and no search is needed.
+
+    This used to reduce *stem* to its basename (``Path(stem).stem``) and take
+    the first ``rglob`` hit, which answered a homonym with another
+    directory's conversion.  LAPACK has three different ``ilaenv.f`` — the
+    library's in ``SRC/`` and one per test tree in ``TESTING/LIN/`` and
+    ``TESTING/EIG/`` — so ``TESTING/LIN/ilaenv.f`` adopted ``SRC/``'s
+    conversion.  The overlay then held ONE conversion at three paths, and the
+    translation units built from it called the library's ``ILAENV2STAGE``
+    where their own source calls the test tree's:
+
+        TESTING/LIN/ilaenv.cpp:548: error: 'iparmq_' was not declared in this scope
+        _ret_ilaenv_ = F2C_ABI_PROC(iparmq)(...)
+
+    (the test trees' ``ilaenv.f`` defines ``ILAENV`` and ``ILAENV2STAGE`` and
+    no ``IPARMQ``; ``SRC/ilaenv.f`` is the one that calls it).
+
+    The basename fallback is kept for callers that pass a bare stem, but only
+    when it names ONE file: the whole point of keying by path is that a
+    homonym must not be answered for by another directory's conversion.
+    """
     if not cpp_candidates.is_dir():
         return None
-    for p in cpp_candidates.rglob('*.cpp'):
-        if p.stem.lower() == want:
-            return p
+    rel = Path(stem)
+    direct = cpp_candidates / rel.parent / f'{rel.stem}.cpp'
+    if direct.is_file():
+        return direct
+    index = _cpp_index(cpp_candidates)
+    hit = index.get((rel.parent / rel.stem).as_posix())
+    if hit is not None:
+        return hit
+    hits = [p for p in index.values() if p.stem.lower() == rel.stem.lower()]
+    if len(hits) == 1:
+        return hits[0]
     return None
 
 

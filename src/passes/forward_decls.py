@@ -17,7 +17,7 @@ import os
 from typing import Any, Callable, Dict, List, Set, Optional, Tuple
 
 from src.symbol_table import ScopedSymbolTable, HirSymbol
-from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.passes.infrastructure import Pass, PassContext, PassResult, DefSite
 from src.cpp_ir.cpp_types import CppType, is_void_cpp_type
 from src.cpp_ir.emitter import emit_abi_fwd_decl
 from src.hir.implicit import default_implicit_type_name
@@ -79,7 +79,7 @@ class ForwardDeclPass(Pass):
     produces: Set[str] = {"_external_fwd_decls"}
 
     def _emit_file_fwd_decls(self, source_path: str, file_id_map: Dict[str, str], file_call_targets: Dict[str, Set[str]],
-                              call_stmt_targets: Dict[str, Set[str]], external_names: List[str], func_def_file: Dict[str, str],
+                              call_stmt_targets: Dict[str, Set[str]], external_names: List[str], func_def_file: Dict[str, Set[DefSite]],
                               all_param_names: Set[str], h_unit_names: Set[str], sf_names_by_source: Dict[str, Set[str]],
                               struct_names: Set[str], _resolve_ret: Callable[[str, Optional[HirSymbol]], str], call_arg_counts: Dict[str, int],
                               param_count_by_name: Dict[str, int], result: Dict[str, List[Tuple[str, str]]], gs: ScopedSymbolTable, all_units_lower: Set[str],
@@ -148,7 +148,7 @@ class ForwardDeclPass(Pass):
         return decls
 
     def _extern_fwd_decls(self, local_targets: Set[str], sf_call_stmts: Set[str], external_names: List[str],
-                          func_def_file: Dict[str, str], all_param_names: Set[str], h_unit_names: Set[str],
+                          func_def_file: Dict[str, Set[DefSite]], all_param_names: Set[str], h_unit_names: Set[str],
                           _resolve_ret: Callable[[str, Optional[HirSymbol]], str], call_arg_counts: Dict[str, int], gs: ScopedSymbolTable, seen: Set[str],
                           module_proc_map: Dict[str, str],
                           bind_c_interface_names: Optional[Dict[str, str]] = None) -> List[Tuple[str, str]]:
@@ -197,7 +197,7 @@ class ForwardDeclPass(Pass):
                 seen.add(sig)
         return decls
 
-    def _call_target_fwd_decls(self, local_targets: Set[str], func_def_file: Dict[str, str],
+    def _call_target_fwd_decls(self, local_targets: Set[str], func_def_file: Dict[str, Set[DefSite]],
                                all_units_lower: Set[str], all_param_names: Set[str],
                                sf_names_by_source: Dict[str, Set[str]], source_path: str, struct_names: Set[str],
                                seen: Set[str], _resolve_ret: Callable[[str, Optional[HirSymbol]], str], param_count_by_name: Dict[str, int],
@@ -506,7 +506,7 @@ class ForwardDeclPass(Pass):
         return sf_names_by_source, file_callee_types
 
     def _emit_all_file_fwd_decls(self, h_units: List[HirUnit], file_id_map: Dict[str, str], file_call_targets: Dict[str, Set[str]],
-                                 call_stmt_targets: Dict[str, Set[str]], func_def_file: Dict[str, str],
+                                 call_stmt_targets: Dict[str, Set[str]], func_def_file: Dict[str, Set[DefSite]],
                                  all_param_names: Set[str], h_unit_names: Set[str], sf_names_by_source: Dict[str, Set[str]],
                                  struct_names: Set[str], impl_type_by_name: Dict[str, CppType], unit_by_name: Dict[str, HirUnit],
                                  entry_by_name: Set[str], alt_return_targets: Set[str], array_result_funcs: Set[str],
@@ -591,7 +591,7 @@ class ForwardDeclPass(Pass):
             self._collect_stmt_func_callee_types(h_units, gs)
 
         # ── Build decls per source file ──
-        func_def_file: Dict[str, str] = ctx.func_def_file or {}
+        func_def_file: Dict[str, Set[DefSite]] = ctx.func_def_file or {}
         result = self._emit_all_file_fwd_decls(
             h_units, file_id_map, file_call_targets,
             call_stmt_targets, func_def_file,

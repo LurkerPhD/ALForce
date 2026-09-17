@@ -2034,3 +2034,59 @@ slaqz1.cpp:56: error: '__la_xisnan_MOD_sisnan' was not declared in this scope
 **这一条最能说明"计数会骗人"**：R21 修好之后错误从 8 条变成 5 条，
 但其中 1 条**并不是新伤**，而是同一个根因的另一种写法 —— 只按"错误数下降"
 判断会以为修完了。同源教训见 `symptom-count-hides-root-cause-count`。
+
+---
+
+## R26 + R28 + R34 — 已修：把"一个名字定义在哪"压成一个答案是**不必要的扁平化**
+
+**症状**（A 步之后 `ninja -k 0` 的真实清单，780 条）：
+
+| 条数 | 症状 | 调用方 |
+|---|---|---|
+| 280 | `'disnan_' was not declared in this scope` | `SRC/dgebal.cpp` 等 |
+| 44 | `'ilaenv2stage_' was not declared in this scope` | `SRC/ssytrd_2stage.cpp` 等 |
+| 13 | `'iparmq_' was not declared in this scope` | `TESTING/{LIN,EIG}/ilaenv.cpp` |
+| 2 | `'__la_xisnan_MOD_sisnan' was not declared`（反向） | `SRC/sgebal.cpp` |
+
+**根因（一处，不是四处）**：`func_def_file` 是 `{名字: file_id}` —— **一个**答案，
+后写覆盖先写。它自己的注释就写着"cannot express 'two files define it'"。四个
+消费方全都被这个压缩绑住了手脚，谁也没得选。**语料的事实是名字可以有多份定义**：
+
+* `SRC/disnan.f` 是**顶层外部** `DISNAN`；`SRC/la_xisnan.F90` 的
+  `MODULE LA_XISNAN` 里另有一个**模块子程序** `DISNAN`。`dgebal.f` 只写
+  `EXTERNAL DISNAN`（**没有** `USE`）→ 它要的是 `disnan_`，而 include 解析到了
+  `la_xisnan.h`（只声明 `__la_xisnan_MOD_disnan`）。**调用的符号与声明的符号是
+  两个名字** —— 280 条正是这个。
+* 三份**内容不同**的 `ilaenv.f`：库的在 `SRC/`，两个测试树各一份在
+  `TESTING/LIN/`、`TESTING/EIG/`。
+
+**修法（改类，不改实例）**：值改成**定义点集合** `{名字: {DefSite(file_id,
+module_child)}}`，让每个消费方按**自己的判据**选：
+
+* `cross_file.py` 的 include 决策：本文件也定义 → 不算跨文件（原规则保留）；
+  否则**优先非模块子程序的定义**（`EXTERNAL` 要的正是那个），全无则退回模块子程序。
+* `forward_decls.py` 的两处、`lower_to_cppir.py` 的一处只问**存在性**，集合语义
+  天然兼容。
+
+**顺带发现并修掉真正的扁平化**：overlay 里 `TESTING/LIN/ilaenv.cpp` 的第一行
+写着它生成自 `SRC/ilaenv.f`。凶手在 `.github/skills/lapack-build/scripts/
+build_lapack.py::_find_cpp_in_candidates` —— 它把状态键（`TESTING/LIN/ilaenv.f`）
+压成 basename（`Path(stem).stem`）再取 `rglob` 的第一个同名命中。同一个文件里
+`_find_cpp_destination`（overlay 一侧）的注释已经把规则写清楚了（"状态键自带
+目录，就是答案"），**候选树这一侧没照同一条规则写**。修成"先按相对路径取，
+裸名回退只在同名唯一时"。
+
+**"顶层优先"为什么不够**：它对 R26 有效（顶层 vs 模块子程序，有天然优先序），
+对 R28 **无效** —— 两个候选都是顶层。所以表示必须能容纳多份定义。
+
+**验证（都跑了红→绿）**：
+* `tests/unit/test_name_may_have_several_definers.py` —— 真实语料转换 `dgebal`
+  并 g++ 编译（修前实际 include `SRC/la_xisnan.h`）；加上表示本身（保全集合并
+  区分 `module_child`）。
+* `tests/unit/test_candidate_cpp_keeps_its_directory.py` —— 三份同名
+  `ilaenv.cpp` 的候选树上，`TESTING/LIN/ilaenv.f` 必须拿到自己目录那份；旧
+  实现实测返回 `SRC/ilaenv.cpp`。
+
+**还没修、但已定位（下一轮）**：`_f2c_len_subnam_safe`（144 条）**不是**名字解析
+问题 —— 10 份 `alaerh_64.cpp` 候选**全都**用了这个变量而没有声明它，即
+**转换产物自身**缺声明，属于 lowering 的一类。

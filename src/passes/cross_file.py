@@ -9,7 +9,7 @@ Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
 from __future__ import annotations
 from typing import Dict, List, Optional, Set, Tuple
 
-from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.passes.infrastructure import Pass, PassContext, PassResult, DefSite
 from src.cpp_ir.cpp_types import collect_named_type_names
 from src.hir.nodes import (HirCall, HirFunctionCall, HirStmt,
                             HirAssignment, HirIf, HirDoLoop, HirSelectCase,
@@ -32,7 +32,7 @@ class _ScanContext:
     current_fid: str
     includes: List[str]
     forward_decls: List[str]
-    func_def_file: Dict[str, str]
+    func_def_file: Dict[str, Set[DefSite]]
     file_id_to_header: Dict[str, str]
     unit_param_names: Set[str]
     interface_map: Dict[str, list]
@@ -41,19 +41,26 @@ class _ScanContext:
     local_var_names: Set[str]
     # Procedures THIS file defines, by lowercase name.
     #
-    # ``func_def_file`` answers "which file defines this name" with ONE file
-    # (first wins), so it cannot express "two files define it".  LAPACK's
-    # BLAS test drivers are each self-contained — ``zblat3.f`` carries its own
-    # ``SUBROUTINE CHKXER`` AND ``SUBROUTINE XERBLA`` beside the driver — while
-    # ``TESTING/LIN/`` ships a different ``CHKXER`` with a coincidentally
-    # identical signature.  Comparing only against the single recorded file
-    # let the caller include the OTHER one's header, putting two declarations
-    # of the same symbol in one translation unit.
+    # ``func_def_file`` now keeps EVERY defining file, so it can express "two
+    # files define it" — but a name THIS file defines is not cross-file at
+    # all, whatever else defines it too.  LAPACK's BLAS test drivers are each
+    # self-contained — ``zblat3.f`` carries its own ``SUBROUTINE CHKXER`` AND
+    # ``SUBROUTINE XERBLA`` beside the driver — while ``TESTING/LIN/`` ships a
+    # different ``CHKXER`` with a coincidentally identical signature.  Without
+    # this set the caller included the OTHER one's header, putting two
+    # declarations of the same symbol in one translation unit.
     #
     # Defaulted (empty) so a direct ``_ScanContext(...)`` construction that
     # predates this field keeps working: an empty set is the behaviour before
     # it existed, so such a caller sees no change rather than a TypeError.
     local_proc_names: Set[str] = field(default_factory=set)
+    # The pass context, so a choice among several definers can be made on
+    # each candidate's own compile flags (``flags_for_file``) rather than on
+    # the order the map happened to be written in.  Optional for the same
+    # reason as ``local_proc_names``: a direct construction that predates it
+    # falls back to picking by file id, which is stable and was the old
+    # behaviour.
+    ctx: Optional[PassContext] = None
 
 
 class CrossFileIncludePass(Pass):
@@ -103,6 +110,7 @@ class CrossFileIncludePass(Pass):
                     forward_decls=forward_decls,
                     func_def_file=func_def_file,
                     file_id_to_header=file_id_to_header,
+                    ctx=ctx,
                     unit_param_names=set(),
                     interface_map=interface_map,
                     sf_names=sf_names_by_unit.get(hu.name.lower(), set()),
@@ -121,6 +129,49 @@ class CrossFileIncludePass(Pass):
 
         ctx.file_includes = file_includes
         return PassResult.success(input_data)
+
+    @staticmethod
+    def _pick_definer(cands: Set[str], sc: "_ScanContext") -> str:
+        """Which of several equally-valid definers to take the header from.
+
+        A name may be defined in several files, and nothing about the NAME
+        picks between them — a bare name is one thing to the Fortran compiler.
+        What the caller needs is a declaration whose ABI matches the call the
+        lowering emitted, and a declaration period.  Two shapes of "several"
+        turn up in the corpus:
+
+        * an i8 twin generated beside an i4 original (``SRC/lsamen.f`` +
+          ``SRC/lapack_64_sources/lsamen_64.f``; the ``TESTING/LIN/
+          xlintst*_64_sources/`` families).  The twin is generated for the
+          caller's own flags (compile_commands is the authority on those), so
+          its declaration is the one that matches — the originals say
+          ``f2c_l4 F2C_ABI_PROC(lsamen)`` and the twins
+          ``f2c_l8 F2C_ABI_PROC(lsamen_64)``, and a caller compiled as i8
+          must see the latter.
+        * the same function kept separately by the library and by its test
+          suites (``SRC/ilaenv.f`` vs ``TESTING/LIN/ilaenv.f`` vs
+          ``TESTING/EIG/ilaenv.f`` — different CONTENT, not just different
+          paths: the test trees' ``ilaenv.f`` defines ILAENV and
+          ILAENV2STAGE and never calls IPARMQ).  The caller's own tree is the
+          answer there, since that is the file its body was lowered from.
+
+        So: prefer a candidate generated under the caller's own flags, then
+        one in the caller's own tree, then the first by file id (stable).
+        """
+        from src.passes.infrastructure import flags_for_file
+
+        if sc.ctx is not None:
+            want = flags_for_file(sc.ctx, sc.current_fid)
+            same_flags = [f for f in cands if flags_for_file(
+                sc.ctx, f).int_width == want.int_width]
+            pool = same_flags or sorted(cands)
+        else:
+            pool = sorted(cands)
+        own_dir = sc.current_fid.split('/')[0] if '/' in sc.current_fid else ''
+        for f in sorted(pool):
+            if own_dir and f.split('/')[0] == own_dir:
+                return f
+        return sorted(pool)[0]
 
     def _stmt_func_names_by_unit(self, ctx: PassContext) -> Dict[str, Set[str]]:
         """Statement-function names per unit (from unit-scope symbols).
@@ -403,28 +454,43 @@ class CrossFileIncludePass(Pass):
         # it regardless of local_var_names — module procedure names, ENTRY names,
         # and other callable symbols may appear in global_symbols but are real
         # function calls, not array references.
-        def_fid = sc.func_def_file.get(cname_lower)
-        if def_fid:
-            # A name THIS file also defines is not cross-file, whatever
-            # ``func_def_file`` recorded for it.  That map holds one file per
-            # name (first wins), so when two files define the same procedure —
-            # LAPACK's self-contained BLAS drivers carry their own CHKXER and
-            # XERBLA beside TESTING/LIN's — ``def_fid`` may name the OTHER one
-            # and this branch pulled its header in.  The TU then held two
-            # declarations of the symbol, and both carried the same trailing
-            # hidden-length default argument:
+        def_sites = sc.func_def_file.get(cname_lower)
+        if def_sites:
+            # A name THIS file also defines is not cross-file, whatever else
+            # defines it too.  LAPACK's self-contained BLAS drivers carry
+            # their own CHKXER and XERBLA beside TESTING/LIN's, and the call
+            # site resolves to this file's own definition, which the same TU
+            # emits — including another file's header for it put two
+            # declarations of the symbol in one TU, both carrying the same
+            # trailing hidden-length default argument:
             #
             #   zblat3.h:21: error: default argument given for parameter 6 of
             #     'chkxer_(void*, ..., f2c_i4)' [-fpermissive]
             #   TESTING/LIN/chkxer.h:9: note: previous declaration
             #
-            # The call site resolves to this file's own definition, which the
-            # same TU emits, so no include is needed.
-            if def_fid != sc.current_fid \
-                    and cname_lower not in sc.local_proc_names:
-                hdr = sc.file_id_to_header.get(def_fid)
-                if hdr and hdr not in sc.includes:
-                    sc.includes.append(f'"{hdr}"')
+            if cname_lower in sc.local_proc_names:
+                return
+            # Among the files that DO define it, the caller wants the one
+            # whose declaration names the symbol it will actually call.  A
+            # MODULE's CONTAINS subprogram is the module-mangled name
+            # (``__la_xisnan_MOD_disnan``); a caller that wrote
+            # ``EXTERNAL DISNAN`` with no ``USE`` calls the plain external
+            # (``disnan_``), so resolving it to the module child's file put
+            # the module's header in the TU (280 x "disnan_ was not declared
+            # in this scope").  A plain definition, when one exists, is the
+            # answer; the module child is right only when it is all there is.
+            cands = {d.file_id for d in def_sites if not d.module_child}
+            if not cands:
+                cands = {d.file_id for d in def_sites}
+            cands.discard(sc.current_fid)
+            if not cands:
+                return
+            # Several files STILL define it plainly (``ILAENV`` in ``SRC/``
+            # and in both test trees).  See _pick_definer for the tie-break.
+            def_fid = self._pick_definer(cands, sc)
+            hdr = sc.file_id_to_header.get(def_fid)
+            if hdr and hdr not in sc.includes:
+                sc.includes.append(f'"{hdr}"')
             return
         # Skip generic interface names
         if cname_lower in sc.interface_map:

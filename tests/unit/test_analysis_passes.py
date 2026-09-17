@@ -3,7 +3,7 @@ Unit tests for Phase-2 analysis passes (audit C3) plus the C1 call-arity
 diagnostic folded into CalleeSignaturePass.
 """
 
-from src.passes.infrastructure import PassContext
+from src.passes.infrastructure import PassContext, DefSite
 from src.passes.callee_signature_pass import CalleeSignaturePass
 from src.passes.array_result_pass import ArrayResultPass
 from src.passes.call_arg_count import CallArgCountPass
@@ -140,6 +140,8 @@ class TestCrossFileMapPass:
         ctx = PassContext()
         ctx.hir_units = [hu, hu2]
         CrossFileMapPass().run(ctx, {})
-        assert ctx.func_def_file["sub1"] == "f1"
-        assert ctx.func_def_file["sub2"] == "f2"
+        # The value is the SET of places the name is defined — one entry per
+        # defining file, since a name may have several (see DefSite).
+        assert ctx.func_def_file["sub1"] == {DefSite("f1")}
+        assert ctx.func_def_file["sub2"] == {DefSite("f2")}
         assert ctx.file_id_to_header["f1"] == "sub1.h"

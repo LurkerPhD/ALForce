@@ -24,10 +24,13 @@ given scope ([dcl.fct.default]/4), which makes this an error rather than a
 harmless repeat.
 
 The mechanism is `CrossFileIncludePass`: it resolves a call target through
-`func_def_file`, a **single** file per name (first wins), and includes that
-header whenever it differs from the current file.  That map cannot express
-"two files define this name", so a name this file defines ITSELF was treated
-as cross-file whenever the other definition happened to win the map.
+`func_def_file`.  That map used to hold a **single** file per name (first
+wins) — which cannot express "two files define this name" — so a name this
+file defines ITSELF was treated as cross-file whenever the other definition
+happened to win the map.  It now keeps every defining file and the pass
+skips the whole branch for a name the calling file defines, so this test
+pins the caller-local rule; `test_name_may_have_several_definers.py` pins
+the representation that rule needs.
 
 The fixture reproduces the shape rather than the instance: a driver that
 defines and calls its own CHKXER, plus a same-signature CHKXER in a sibling

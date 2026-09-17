@@ -2,7 +2,9 @@
 CrossFileMapPass — Build function → defining file mapping for cross-file includes.
 
 Populates:
-  - ``ctx.func_def_file``  — {func_name_lower: file_id}
+  - ``ctx.func_def_file``  — {func_name_lower: {DefSite(file_id, module_child)}}
+    i.e. EVERY file that defines the name, not one.  See ``DefSite`` and
+    ``CrossFileMapPass.run`` for why a single answer cannot work.
   - ``ctx.file_id_to_header`` — {file_id: "<dir>/stem.h"}, where ``<dir>``
     is the callee's path below the root of its own tree — the same rule the
     emitter writes with (see src.output_layout).  e.g. "mis/na12if.h", or
@@ -17,7 +19,7 @@ import os
 from pathlib import Path
 from typing import Dict, Set
 
-from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.passes.infrastructure import Pass, PassContext, PassResult, DefSite
 from src.hir.nodes import HirUnit, HirUnitKind
 
 
@@ -32,7 +34,32 @@ class CrossFileMapPass(Pass):
     produces: Set[str] = {"func_def_file", "file_id_to_header"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        func_def_file: Dict[str, str] = {}
+        # A name may be defined in SEVERAL files, so the value is a SET of
+        # file ids — the map answers "which files define this name", and the
+        # consumer picks by its own criterion.
+        #
+        # It used to hold ONE file (``{name: file_id}``, last writer wins).
+        # Collapsing was never required by a consumer, and it was the root of
+        # four separate error families in one corpus (~537 of 780 errors):
+        #
+        #   * a module's CONTAINS subprogram shadowed a same-named PLAIN
+        #     EXTERNAL, so the caller's #include named the module's header
+        #     while its call lowered to the external symbol — two different
+        #     names (SRC/disnan.f's SUBROUTINE DISNAN vs MODULE LA_XISNAN's
+        #     DISNAN; dgebal.f's ``EXTERNAL DISNAN``).
+        #   * nine files each defining SUBROUTINE ALAERH_64 (the i8 mirrors).
+        #   * ILAENV2STAGE / IPARMQ defined TOP-LEVEL in both SRC/ and
+        #     TESTING/, belonging to different CMake targets — where no
+        #     ordering helps, because every candidate is equally a top-level
+        #     definition.
+        #   * a dummy argument (stgsyl.f's INTEGER LDE) resolved to another
+        #     file's LOGICAL FUNCTION LDE.
+        #
+        # This is the same rule the rest of this module's family already
+        # follows — ``_cpp_index`` ("Keyed by the whole relative path so two
+        # same-named sources in different directories stay distinct"),
+        # ``_overlay_cpp_stems`` ("Keys, not bare names").
+        func_def_file: Dict[str, Set[DefSite]] = {}
         file_id_to_header: Dict[str, str] = {}
         seen_files: Dict[str, str] = {}  # file_id → source_path, for header derivation
 
@@ -62,16 +89,20 @@ class CrossFileMapPass(Pass):
                 header = f"{parent}/{base}.h" if parent else f"{base}.h"
                 file_id_to_header[fid] = header
 
-            # Register unit name
+            # Register unit name.  A MODULE's own name and its CONTAINS
+            # children go into the same set: the consumer distinguishes them
+            # by the unit it is resolving FOR, not by which pass wrote first.
             if hu.kind in (HirUnitKind.PROGRAM, HirUnitKind.SUBROUTINE,
                           HirUnitKind.FUNCTION, HirUnitKind.MODULE):
                 if hu.name:
-                    func_def_file[hu.name.lower()] = fid
+                    func_def_file.setdefault(hu.name.lower(), set()).add(
+                        DefSite(fid, module_child=False))
 
             # Register ENTRY point names
             for entry in hu.entries:
                 if entry.name:
-                    func_def_file[entry.name.lower()] = fid
+                    func_def_file.setdefault(entry.name.lower(), set()).add(
+                        DefSite(fid, module_child=False))
 
             # Register CONTAINS subprograms recursively
             self._scan_contains(hu, fid, func_def_file)
@@ -80,11 +111,14 @@ class CrossFileMapPass(Pass):
         ctx.file_id_to_header = file_id_to_header
         return PassResult.success(input_data)
 
-    def _scan_contains(self, hu: HirUnit, fid: str, func_def_file: Dict[str, str]) -> None:
+    def _scan_contains(self, hu: HirUnit, fid: str,
+                       func_def_file: Dict[str, Set[DefSite]]) -> None:
         for child in getattr(hu, 'contains', []):
             if child.name:
-                func_def_file[child.name.lower()] = fid
+                func_def_file.setdefault(child.name.lower(), set()).add(
+                    DefSite(fid, module_child=True))
             for entry in child.entries:
                 if entry.name:
-                    func_def_file[entry.name.lower()] = fid
+                    func_def_file.setdefault(entry.name.lower(), set()).add(
+                        DefSite(fid, module_child=True))
             self._scan_contains(child, fid, func_def_file)

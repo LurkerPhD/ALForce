@@ -42,6 +42,7 @@ from src.hir.nodes import (  # noqa: E402
     HirPointerAssignment, HirSelectCase, HirSubstringRef, HirVariable,
 )
 from src.passes.cross_file import CrossFileIncludePass, _ScanContext  # noqa: E402
+from src.passes.infrastructure import DefSite  # noqa: E402
 from src.passes.hir_utils import collect_func_calls  # noqa: E402
 from src.passes.generic_interface_resolve import _walk_expr_calls  # noqa: E402
 from src.passes.implicit_resolver import ImplicitResolverPass  # noqa: E402
@@ -109,7 +110,7 @@ def _drive_cross_file(node) -> set:
         interface_map={}, sf_names=set(), struct_names=set(),
         local_var_names=set())
     # record every call target the scan reaches
-    sc.func_def_file = {MARK: "f_other"}
+    sc.func_def_file = {MARK: {DefSite("f_other")}}
     sc.file_id_to_header = {"f_other": f"{MARK}.h"}
     CrossFileIncludePass()._scan_expr_for_calls(node, sc)
     if f'"{MARK}.h"' in sc.includes:

@@ -1303,13 +1303,15 @@ class LowerToCppIRPass(Pass):
                 if decl_fname and decl_fname in seen_fwd_names:
                     continue
                 # Skip if this function's definition header is already included
-                # (the properly-typed decl from that header is authoritative)
+                # (the properly-typed decl from that header is authoritative).
+                # ANY definer counts: a name may have several, and this is a
+                # "would that declaration already be visible" test — the one
+                # whose header the include pass chose is among them.
                 if decl_fname:
-                    def_fid = func_def_file.get(decl_fname)
-                    if def_fid:
-                        def_hdr = file_id_to_header.get(def_fid, "")
-                        if def_hdr in included_headers:
-                            continue
+                    def_sites = func_def_file.get(decl_fname) or ()
+                    if any(file_id_to_header.get(d.file_id, "") in included_headers
+                           for d in def_sites):
+                        continue
                 forward_decls.append(decl)
                 seen_fwd.add(decl)
 

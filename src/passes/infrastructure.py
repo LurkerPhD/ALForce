@@ -39,6 +39,26 @@ from src.symbol_table import ScopedSymbolTable
 from src.compile_commands import FileCompileFlags
 
 
+@dataclass(frozen=True)
+class DefSite:
+    """One place a name is defined: which file, and what kind of symbol.
+
+    ``func_def_file`` maps a name to the SET of these, because a name may be
+    defined in several files and only the consumer knows which one it wants.
+    The map used to be ``{name: file_id}`` — one file, last writer wins —
+    which cannot express "two files define it"; the four error families that
+    came out of that collapsing are listed at ``CrossFileMapPass.run``.
+
+    ``module_child`` says the definition is a subprogram of a MODULE
+    (``CONTAINS``), so its linkage name is the module-mangled one
+    (``__la_xisnan_MOD_disnan``) and NOT the plain external (``disnan_``).
+    A caller that wrote ``EXTERNAL DISNAN`` — no ``USE`` — calls the latter,
+    so a module child is the wrong definer to resolve such a call to.
+    """
+    file_id: str
+    module_child: bool = False
+
+
 def _hir_unit_to_dict(hu: HirUnit) -> Dict[str, Any]:
     """Serialize one HirUnit (and nested nodes) to a JSON-compatible dict.
 
@@ -210,7 +230,7 @@ class PassContext:
     call_arg_counts: Dict[str, int] = field(default_factory=dict)
     call_arg_visible_counts: Dict[str, int] = field(default_factory=dict)
     call_arg_hidden_counts: Dict[str, int] = field(default_factory=dict)
-    func_def_file: Dict[str, str] = field(default_factory=dict)
+    func_def_file: Dict[str, Set["DefSite"]] = field(default_factory=dict)
     file_id_to_header: Dict[str, str] = field(default_factory=dict)
     file_includes: Dict[str, Dict] = field(default_factory=dict)
 

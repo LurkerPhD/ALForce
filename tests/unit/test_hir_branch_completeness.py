@@ -43,6 +43,7 @@ from src.hir.nodes import (  # noqa: E402
     HirElsewhere, HirFunctionCall, HirIf, HirSelectCase, HirVariable, HirWhere,
 )
 from src.passes.cross_file import CrossFileIncludePass, _ScanContext  # noqa: E402
+from src.passes.infrastructure import DefSite  # noqa: E402
 from src.passes.implicit_resolver import ImplicitResolverPass  # noqa: E402
 
 CALLEE = "gap_ufun"
@@ -150,7 +151,7 @@ def _scan_ctx() -> _ScanContext:
         current_fid="f_we",
         includes=[],
         forward_decls=[],
-        func_def_file={CALLEE: "f_callee"},
+        func_def_file={CALLEE: {DefSite("f_callee")}},
         file_id_to_header={"f_callee": f"{CALLEE}.h"},
         unit_param_names=set(),
         interface_map={},

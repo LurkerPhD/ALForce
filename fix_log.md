@@ -2820,3 +2820,25 @@ nthreads = F2C_ABI_PROC(omp_get_num_threads)();   // 本应整块消失
   真组保留 / else 分支 / 指令不进解析器 / USE 不造成孤儿 / 真实语料编译）。
 * **红测试属性已验证**：回退两处 `src/` 改动后 **2 failed**（另 1 条 xfail 独立）。
 * 真实语料 `iparam2stage.F` 转换后**不再引用** `omp_get_num_threads`，编译通过。
+
+### R45 补 — `defined(X) && <比较>` 也要能求值（eddM 复现）
+
+上一轮我把 `#if defined(_OPENMP) && _OPENMP >= 201307` 当"不可判定"记成
+**已知限制**，并断言"语料里的条件都可判定"。**eddM 证明我错了**：
+`ssytrd_sb2st.F` 正是这个形式，于是它被逐字保留，而它的 `#endif` 位于单元
+末尾、被解析器丢掉 → `g++: error: unterminated #if`（旧日志停在 794/7045）。
+
+**修法**：给求值器加 `&&` / `||` 的**短路求值**（C 预处理器语义）。宏集为空 →
+`defined(_OPENMP)` 为假 → `&&` 短路为假 → 整组丢弃，与参考构建一致。
+按最低优先级先拆 `||` 再拆 `&&`，括号只在**整串**包住时才剥（部分剥离会把
+`(A) && (B)` 拆错）。
+
+8 个用例单测通过；真实语料 `ssytrd_sb2st.F` 编译通过、指令全消。
+
+**同时删掉那条理由已不成立的 `xfail`**（它测 `defined(A) && defined(B)`，
+现在可判定），换成**真不可判定**的 `#if SOME_MACRO > 1` 继续钉住"不可猜"这条
+红线。
+
+**教训**：我先前用"实测语料里没有这个形状"支撑一个假设，但**没查全**
+——`grep "#if.*defined"` 我只看了一种拼写。这正是
+`measure-the-input-you-think-you-are-measuring` 的同型错误。

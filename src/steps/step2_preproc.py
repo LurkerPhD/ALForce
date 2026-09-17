@@ -652,22 +652,93 @@ def _evaluate_cpp_conditionals(text: str) -> str:
 def _cpp_condition_value(body: str, word: str) -> Optional[bool]:
     """One conditional directive's value, or None when not decidable.
 
-    Decided from the EMPTY macro set (see the caller): ``#ifdef X`` -> False,
-    ``#ifndef X`` -> True, ``#if 0``/``#if 1`` -> that literal, and
-    ``#if defined(X)`` (that being the WHOLE expression) -> False.  Anything
-    else returns None so the caller keeps it verbatim.
+    Decided from the EMPTY macro set (see the caller), following the C
+    preprocessor's own rules: ``#ifdef X`` -> False, ``#ifndef X`` -> True,
+    ``#if 0``/``#if 1`` -> that literal, ``defined(X)`` -> False, and
+    ``||``/``&&`` with short-circuit over those.  Anything else returns None
+    so the caller keeps it verbatim rather than guessing.
+
+    The ``&&``/``||`` forms are not decoration: LAPACK writes
+    ``#if defined(_OPENMP) && _OPENMP >= 201307``, and with an empty macro
+    set the first operand is false, so ``&&`` short-circuits the whole
+    condition to false without needing to evaluate the comparison — exactly
+    what the C preprocessor does.  Treating it as undecidable instead left
+    the group in the output, where its ``#endif`` (a unit-trailing
+    directive) was dropped and g++ reported ``unterminated #if``.
     """
     rest = body[len(word):].strip()
     if word == "ifdef":
         return False
     if word == "ifndef":
         return True
-    expr = rest.strip()
-    if expr in ("0", "1"):
-        return expr == "1"
-    if _DEFINED_RE.fullmatch(expr):
-        return False
+    return _cpp_expr_value(rest.strip())
+
+
+def _cpp_expr_value(expr: str) -> Optional[bool]:
+    """Value of a ``#if`` expression over the empty macro set, or None.
+
+    Splits on the lowest-precedence operator first (``||``, then ``&&``), so
+    the empty-macro-set short-circuit rules apply at every level.  Parentheses
+    are unwrapped only when they enclose the WHOLE expression — a partial
+    unwrap would mis-split ``(A) && (B)``.
+    """
+    e = expr.strip()
+    if not e:
+        return None
+    while e.startswith("(") and _matching_paren(e, 0) == len(e) - 1:
+        e = e[1:-1].strip()
+    parts = _split_top(e, "||")
+    if len(parts) > 1:
+        vals = [_cpp_expr_value(p) for p in parts]
+        if any(v is True for v in vals):
+            return True
+        return False if all(v is False for v in vals) else None
+    parts = _split_top(e, "&&")
+    if len(parts) > 1:
+        vals = [_cpp_expr_value(p) for p in parts]
+        if any(v is False for v in vals):
+            return False
+        return True if all(v is True for v in vals) else None
+    if e in ("0", "1"):
+        return e == "1"
+    if _DEFINED_RE.fullmatch(e):
+        return False  # no macro is defined in the generated-code build
     return None
+
+
+def _matching_paren(s: str, i: int) -> int:
+    """Index of the ``)`` matching the ``(`` at *i*, or -1."""
+    depth = 0
+    for j in range(i, len(s)):
+        if s[j] == "(":
+            depth += 1
+        elif s[j] == ")":
+            depth -= 1
+            if depth == 0:
+                return j
+    return -1
+
+
+def _split_top(s: str, op: str) -> List[str]:
+    """Split *s* on *op* at paren depth 0."""
+    out: List[str] = []
+    depth = 0
+    start = 0
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0 and s.startswith(op, i):
+            out.append(s[start:i])
+            i += len(op)
+            start = i
+            continue
+        i += 1
+    out.append(s[start:])
+    return out
 
 
 _DEFINED_RE = re.compile(r"defined\s*\(?\s*[A-Za-z_]\w*\s*\)?")

@@ -134,16 +134,13 @@ def test_a_provably_false_group_is_dropped_whole(tmp_path):
     assert rc.returncode == 0, rc.stderr[:1500]
 
 
-@pytest.mark.xfail(
-    reason="既有缺陷（非本次引入）：解析器会丢单元末尾的 `#endif`，"
-           "自由格式同样如此（实测）。语料里的 `#if defined(_OPENMP)` 可判定，"
-           "走整组丢弃那条路，不受影响。",
-    strict=True)
-def test_an_undecidable_group_reaches_cpp_with_its_guard(tmp_path):
-    """无法判定的条件 → 守卫与块体**一起**到达 C++，由编译器裁剪。
+def test_a_compound_defined_condition_is_evaluated(tmp_path):
+    """`defined(X) && <comparison>` 可判定（短路），必须整组丢弃。
 
-    ``xfail(strict)``：见 reason —— 这是一个已存在的解析器缺陷，本文件
-    记录它，但本轮的修复不依赖它。
+    语料事实：`ssytrd_sb2st.F` 写
+    ``#if defined(_OPENMP) && _OPENMP >= 201307``。宏集为空 → 左操作数为假
+    → `&&` 短路为假 → 整组丢弃，与参考 gfortran 构建一致。若当成"不可判定"
+    而保留，它的 `#endif` 会因位于单元末尾而丢失，g++ 报 `unterminated #if`。
     """
     if shutil.which("g++") is None:
         pytest.skip("needs g++")
@@ -152,18 +149,47 @@ def test_an_undecidable_group_reaches_cpp_with_its_guard(tmp_path):
         "      IMPLICIT NONE\n"
         "      INTEGER N\n"
         "      N = 1\n"
-        "#if defined(A) && defined(B)\n"
+        "#if defined(SOME_MACRO) && SOME_MACRO >= 201307\n"
+        "      N = NO_SUCH_FUNCTION(N)\n"
+        "#endif\n"
+        "      F = N\n"
+        "      END\n")
+    text = cpp.read_text()
+    assert "NO_SUCH_FUNCTION" not in text, (
+        "`defined(X) && ...` 可判定（短路为假），必须整组丢弃：\n" + text)
+    assert "#if" not in text, "该组不该留下任何指令：\n" + text
+    rc = _compiles(out, cpp)
+    assert rc.returncode == 0, rc.stderr[:1500]
+
+
+@pytest.mark.xfail(
+    reason="既有缺陷（非本次引入）：真不可判定的条件被逐字保留时，若该组以 "
+           "`#endif` 结尾（单元末尾），解析器会丢掉那个 `#endif`，g++ 报 "
+           "`unterminated #if`。自由格式同样如此（实测）。语料里的条件都是"
+           "可判定的，走整组丢弃那条路。",
+    strict=True)
+def test_a_truly_undecidable_group_keeps_its_guard(tmp_path):
+    """真不可判定（如 `#if FOO > 1`）→ 逐字保留，且配对完整。
+
+    ``xfail(strict)``：见 reason。本文件钉住这个既有缺陷；本轮修复不依赖它。
+    """
+    if shutil.which("g++") is None:
+        pytest.skip("needs g++")
+    out, cpp = _convert(tmp_path,
+        "      INTEGER FUNCTION F()\n"
+        "      IMPLICIT NONE\n"
+        "      INTEGER N\n"
+        "      N = 1\n"
+        "#if SOME_MACRO > 1\n"
         "      N = 2\n"
         "#endif\n"
         "      N = 3\n"
         "      F = N\n"
         "      END\n")
     text = cpp.read_text()
-    assert "#if defined(A) && defined(B)" in text, (
-        "无法判定的条件必须逐字保留（猜错会静默改掉哪些语句存在），"
-        "且守卫必须到达 C++：\n" + text)
+    assert "#if SOME_MACRO > 1" in text, (
+        "不可判定的条件不能猜 —— 必须逐字保留：\n" + text)
     assert "#endif" in text, "配对必须完整（否则 `unterminated #if`）：\n" + text
-    assert "n = 2" in text, "块体在守卫内：\n" + text
     rc = _compiles(out, cpp)
     assert rc.returncode == 0, rc.stderr[:1500]
 

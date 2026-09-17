@@ -1135,6 +1135,7 @@ inline std::string fortran_format_to_printf(const char* fmt) {
         for (int rep = 0; rep < outer_repeat; rep++) {
             const char* start = p;
             while (*p && *p != ')') {
+                const char* start_of_iter = p;
                 char c = *p;
 
                 // Skip whitespace (spaces between format specifiers)
@@ -1522,6 +1523,36 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         p++;
                         break;
                     }
+                }
+
+                // ── INVARIANT: every iteration must consume at least one
+                // character ──────────────────────────────────────────────
+                // The loop condition is `*p && *p != ')'`, so an iteration
+                // that leaves p where it was re-reads the SAME character
+                // forever — a hang, not a wrong result.  That is reachable:
+                // a descriptor case that recognizes only some spellings can
+                // fall out of its `break` without advancing (the B/R cases
+                // did exactly this, and their comment claimed they fell
+                // through to `default:` — which a `break` does not do).
+                //
+                // Guarding here rather than in each case makes the property
+                // hold for EVERY case, including ones added later: an
+                // unhandled spelling degrades to "print the character",
+                // which is what `default:` does and what Fortran's own
+                // revision of an unrecognized descriptor amounts to — never
+                // to "spin at 100% CPU".  A malformed format must stay
+                // diagnosable (wrong output) instead of becoming an
+                // undiagnosable hang.
+                //
+                // Reachable with a MANGLED format, not just a hand-written
+                // one: the parser can hand down `( '' Matrix types:'' )`
+                // whose bare `r` in "ratios" hits `case 'R'` (that spelling
+                // bug is fixed separately; this guard is what keeps its
+                // symptom observable rather than fatal).
+                if (p == start_of_iter) {
+                    if (c == '%') result += "%%";
+                    else result += c;
+                    p++;
                 }
             }
             if (*p == ')') p++; // skip closing ')'

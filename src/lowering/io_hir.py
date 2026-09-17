@@ -195,8 +195,19 @@ def _lower_iostat_spec(value: Any, ctx: LowerContext
     return lower_expr(value, ctx) or ""
 
 
-def _unit_str(unit: Any, ctx: Optional[LowerContext] = None) -> str:
+def _unit_str(unit: Any, ctx: Optional[LowerContext] = None,
+              io_type: str = "") -> str:
     """Resolve I/O unit to a C++ string.
+
+    *io_type* decides what a ``*`` unit means, and it is NOT the same for both
+    directions: in the unit position ``*`` is INPUT_UNIT for an input
+    statement and OUTPUT_UNIT for an output one (F2018 12.5.6.2).  The runtime
+    already names both (``f2c::input_unit`` = 5, ``f2c::output_unit`` = 6) and
+    ``ISO_FORTRAN_ENV``'s INPUT_UNIT/OUTPUT_UNIT already map onto them, so this
+    asks that authority rather than spelling a number.  Emitting 6 for a READ
+    sent it to stdout, where it read nothing: `READ(*,*) M` in the `*dmd`
+    drivers left M at 0 and they stopped with "Bad dimensions" while the
+    reference build ran the whole test (`ddmd.in` supplies M=10, N=5).
 
     ``ctx`` is Optional in the signature for the unit-literal callers
     (``*`` / numeric unit); every path that reaches ``lower_expr`` or the
@@ -204,11 +215,13 @@ def _unit_str(unit: Any, ctx: Optional[LowerContext] = None) -> str:
     absent — a call site that wants a name resolved must pass the context.
     """
     if unit is None:
-        return "6"
+        # The unit was omitted entirely (`READ fmt, list` / `WRITE fmt, list`).
+        # Same rule as `*`: input for READ, output otherwise.
+        return "5" if io_type.upper() == "READ" else "6"
     if isinstance(unit, (int, float)):
         return str(int(unit))
     if isinstance(unit, str) and unit == "*":
-        return "6"          # * → stdout (unit 6 in gfortran)
+        return "5" if io_type.upper() == "READ" else "6"
     if ctx is None:
         # Only the literal cases above can be resolved without a context.
         raise ValueError(
@@ -720,7 +733,7 @@ def lower_io(stmt: HirIoStmt, ctx: LowerContext,
         format_labels = {}
 
     io_type = stmt.io_type.upper()
-    unit = _unit_str(stmt.unit, ctx)
+    unit = _unit_str(stmt.unit, ctx, io_type)
     fmt_raw_orig = stmt.fmt or "*"
 
     fmt_raw, fmt_expr, fmt = _resolve_io_fmt(

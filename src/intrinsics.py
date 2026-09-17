@@ -389,8 +389,11 @@ TYPE_DIRECTED_INTRINSICS = {
 # kind rather than a PROMOTION over the argument list.  Typing SQRT as a
 # reduction would fold `_promote` over one argument — harmless today, but it
 # would also let a multi-argument call type as a reduction, and the two rules
-# are genuinely different statements about Fortran.  The two tables are
-# asserted to agree on their common members instead (see the unit test).
+# are genuinely different statements about Fortran.  What IS asserted is the
+# containment that actually matters — every reduction must be type-directed,
+# or the pass would look up a name the dispatch table does not have; the
+# element-wise generics may legally sit outside the reduction subset.  See
+# tests/unit/test_nested_integer_reduction_keeps_kind.py.
 REDUCTION_TYPE_INTRINSICS = frozenset({"MAX", "MIN"})
 
 # The C++ component widths the lowering's conversion cast needs to name.
@@ -455,13 +458,15 @@ def type_directed_runtime_name(fortran_name: str,
 
 
 def type_key_of_cpp_type(cpp_type: Any) -> str | None:
-    """The TYPE_DIRECTED_INTRINSICS key for a C++ operand type, or None.
+    """The TYPE_DIRECTED_INTRINSICS key for a single C++ operand type, or None.
 
-    The single place that maps an operand's declared type to the key the
-    type-directed table is looked up by, so every consumer agrees: the
-    expression lowering and the dimension-bound renderer both call this
-    rather than each deciding for itself (they did, and the array extent
-    said ``max_double`` while the loop over the same bound said ``max_int``).
+    The single place that maps ONE operand's declared type to that table's
+    key, so every consumer agrees on the vocabulary.  Its consumer is
+    ``dominant_type_key`` (the multi-operand chooser); a caller that already
+    knows the operand is INTEGER — the dimension-bound renderer, where a
+    Fortran dimension bound is integer by construction — asks
+    ``type_directed_runtime_name(name, "int")`` directly rather than dressing
+    that fact up as a type query.
 
     Integer widths share one helper, so they key as "int"; a real keys on its
     exact type name, which is what lets the TABLE decide which widths share a
@@ -485,6 +490,57 @@ def type_key_of_cpp_type(cpp_type: Any) -> str | None:
     if is_float_cpp_type(_t):
         return _t.name or None
     return None
+
+
+# A type-directed generic looks its helper up by ONE key, but a call may carry
+# operands of several types (``MAX(A_real, B_integer)``).  That key must be the
+# DOMINANT operand's, and which operand dominates is a fact about the TYPES —
+# not about how their runtime names happen to be spelled.  Ranking here, next
+# to the table it feeds, is what keeps every caller from comparing type names
+# itself (铁律 1); the callers did, and one of them ranked COMPLEX below REAL
+# because it ordered the keys as strings.
+#
+# The order is the Fortran numeric-class order, and it is load-bearing for
+# SQRT: a COMPLEX operand must outrank a REAL one, because for SQRT the two
+# classes pick different helpers (`f2c::csqrt` vs `std::sqrt`).  Within one
+# class the wider kind wins.  A class absent from this map is not a numeric
+# operand and contributes no key.
+_NUMERIC_CLASS_RANK = {"int": 1, "real": 2, "complex": 3}
+
+
+def dominant_type_key(cpp_types: Any) -> str | None:
+    """The ``TYPE_DIRECTED_INTRINSICS`` key of the dominant operand type.
+
+    *cpp_types* is an iterable of operand ``CppType``s (``None`` and
+    non-numeric entries are ignored, arrays key on their element type).  The
+    winner is the widest numeric class present, then the widest kind within
+    it — exactly the key ``type_key_of_cpp_type`` gives for that one operand.
+
+    Returns ``None`` when no operand carries a usable numeric type; the caller
+    reads that as "no type-directed answer, keep the flat table's".
+    """
+    from src.cpp_ir.cpp_types import (CppArrayType, is_complex_cpp_type,
+                                      is_float_cpp_type, is_integer_cpp_type)
+    best_rank = None
+    best_key = None
+    for _t in cpp_types:
+        if isinstance(_t, CppArrayType):
+            _t = _t.element_type
+        _key = type_key_of_cpp_type(_t)
+        if _key is None:
+            continue
+        if is_complex_cpp_type(_t):
+            _cls = "complex"
+        elif is_float_cpp_type(_t):
+            _cls = "real"
+        elif is_integer_cpp_type(_t):
+            _cls = "int"
+        else:
+            continue
+        _rank = (_NUMERIC_CLASS_RANK[_cls], getattr(_t, "size", 0) or 0)
+        if best_rank is None or _rank > best_rank:
+            best_rank, best_key = _rank, _key
+    return best_key
 
 # ── Runtime arithmetic primitives (not Fortran intrinsics) ────────
 # Fortran integer + - * follow two's-complement wrap-around semantics, while

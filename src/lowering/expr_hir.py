@@ -3050,27 +3050,17 @@ def _type_directed_name(name: str, raw_args: List[Optional[HirExpr]]) -> Optiona
     operand carries a usable type, so the caller keeps the flat table's entry
     rather than guessing.
     """
-    from src.intrinsics import type_directed_runtime_name, type_key_of_cpp_type
-    _keys: set = set()
-    for _a in raw_args:
-        if _a is None:
-            continue
-        _k = type_key_of_cpp_type(getattr(_a, 'cpp_type', None))
-        if _k is not None:
-            _keys.add(_k)
-    if not _keys:
+    from src.intrinsics import type_directed_runtime_name, dominant_type_key
+    _key = dominant_type_key(getattr(_a, 'cpp_type', None) for _a in raw_args)
+    if _key is None:
         return None
-    # A non-integral operand makes the whole expression real, as in Fortran —
-    # and among reals the widest decides.  Ordered by the authority's own
-    # promotion rank rather than by name comparison here.  Complex ranks
-    # widest of all: a complex operand is what makes SQRT pick `f2c::csqrt`
-    # (the complex square root), so its key must be reachable before the
-    # real/integer keys would answer for it.
-    for _k in ("f2c_c32", "f2c_c16", "f2c_c8",
-               "f2c_r16", "f2c_r8", "f2c_r4", "int"):
-        if _k in _keys:
-            return type_directed_runtime_name(name, _k)
-    return None
+    # A non-integral operand makes the whole expression real, as in Fortran,
+    # and among reals the widest decides — but a COMPLEX operand outranks a
+    # REAL one, because for SQRT the two pick different helpers (`f2c::csqrt`
+    # vs `std::sqrt`).  That ranking is the authority's own
+    # (``intrinsics.dominant_type_key``), so this function does not compare
+    # type names or order keys itself (铁律 1).
+    return type_directed_runtime_name(name, _key)
 
 
 def _builtin_arg_strategy(name: str) -> Optional[str]:

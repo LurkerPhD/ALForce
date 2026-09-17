@@ -144,14 +144,34 @@ def test_a_real_reduction_is_not_dragged_to_integer():
         "REAL*8 的 MAX 被拖成了整数内建：\n" + text[:800])
 
 
-def test_the_reduction_set_is_derived_not_restated():
-    """`REDUCTION_TYPE_INTRINSICS` 与 TYPE_DIRECTED_INTRINSICS 同源，防漂移。"""
+def test_the_reduction_set_is_a_subset_of_the_type_directed_set():
+    """`REDUCTION_TYPE_INTRINSICS` ⊆ `TYPE_DIRECTED_INTRINSICS`，防漂移。
+
+    这里**曾经断言两者相等**，那是"同源防漂移"的一个代理 —— 在两个表
+    恰好重合时成立。R52 让它们合法地分开了：`TYPE_DIRECTED_INTRINSICS`
+    装的是"需要类型定向分派的泛型内建"，其中既有归约（MAX/MIN），也有
+    逐元素（SQRT）；`REDUCTION_TYPE_INTRINSICS` 只是其中的**归约子集**。
+
+    真正需要守的不变式是**包含**，不是相等：
+    `ExprTypeResolutionPass` 只对归约子集里的名字做结果类型推导；一个
+    归约若不在类型定向表里，推导就会去查一个分派表里没有的名字 —— 那才
+    是漂移。反向不成立：SQRT 是逐元素的，按归约给单实参做 `_promote`
+    虽然今天无害，却是对 Fortran 的错误陈述（归约结果类型是实参列表上
+    的提升，逐元素结果 kind 就是它那一个实参的 kind）。
+    """
     sys.path.insert(0, str(ROOT))
     from src.intrinsics import (REDUCTION_TYPE_INTRINSICS,
                                 TYPE_DIRECTED_INTRINSICS)
-    assert REDUCTION_TYPE_INTRINSICS == frozenset(TYPE_DIRECTED_INTRINSICS), (
-        "两处各写一份集合就会漂移；REDUCTION_TYPE_INTRINSICS 必须由 "
-        "TYPE_DIRECTED_INTRINSICS 导出。")
+    _directed = frozenset(TYPE_DIRECTED_INTRINSICS)
+    assert REDUCTION_TYPE_INTRINSICS <= _directed, (
+        "归约子集里出现了分派表没有的名字；两边各写一份集合就会漂移：\n"
+        f"  只在 REDUCTION 里: {sorted(REDUCTION_TYPE_INTRINSICS - _directed)}\n"
+        f"  分派表全体: {sorted(_directed)}")
+    assert REDUCTION_TYPE_INTRINSICS, "归约子集不能为空"
+    # 反向红线：逐元素的泛型不得混进归约子集。
+    assert "SQRT" not in REDUCTION_TYPE_INTRINSICS, (
+        "SQRT 是逐元素的（F2018 16.9.185 结果 kind = 实参 kind），"
+        "不是归约（F2018 16.9.116 结果类型 = 实参列表上的提升）")
 
 
 if __name__ == "__main__":

@@ -2897,3 +2897,76 @@ nthreads = F2C_ABI_PROC(omp_get_num_threads)();   // 本应整块消失
   （用户 `EXTERNAL :: exponent` 过程不被劫持）。
 * **红测试属性已验证**：回退 `src/` 后 2 failed（反向红线仍通过）。
 * 真实语料 `strsyl3.f` 与 `ieeeck.f` 均编译通过。
+
+---
+
+## R46 — benchmark 挂起：列表读取认不出 Fortran 的 `D` 指数
+
+**现象**（eddN）：**首次构建成功**（7045/7045 目标，704.9s），随后 benchmark
+在 `bench.py` 的 1800s 进程护栏上被 SIGKILL：`benchmark FAIL — 1800.102s
+(DIFF (unknown))`。
+
+**定位**（不是"总时长久"，是**真挂起**）：`Testing/Temporary/CTestCheckpoint.txt`
+的 mtime 停在基准开始的第一秒，215 个测试只完成 94 个（#2–95）后**零进展**。
+把 #96–215 单独重跑（per-test 超时收到 120s）：
+
+```
+Test  #96..#103  LAPACK-xeigtstd[_64]_{dbal,dbak,dgbal,dgbak}  ***Timeout 120.18 sec
+Test  #104..#215 其余 200+ 个测试                                Passed 0.01 sec
+```
+
+**决定性对照**：同一份 `dbal.in`，gfortran 参考构建 **0.00 秒**跑完 13 个算例；
+deepf2c 构建烧 95s+ CPU 未完。
+
+**根因**：`TESTING/EIG/dchkbl.f:104-154` 的驱动循环靠**读到 0** 退出
+
+```fortran
+   10 CONTINUE
+      READ( NIN, FMT = * )N
+      IF( N.EQ.0 ) GO TO 70
+      ...
+      GO TO 10
+```
+
+而 `dbal.in` 里是 Fortran 的 **D 指数**（`0.1000D+01 0.0000D+00 …`），列表读取
+分支用的却是裸 `fscanf(fp, "%lf", &val)`。`%lf` **不认 `D`**：读到 `0.1000` 就
+停在 `D`，而 **`fscanf` 转换失败时一个字符都不消费** → 流永久卡在同一个 `D` 上
+→ `N` 一直是上一次的 5 → `IF (N.EQ.0)` 永不成立。
+
+gdb 断在 `dgebal_` 上数调用次数：
+
+```
+DGEBAL called: N=5      ← 141,495 次，N 恒为 5
+```
+
+（不是内存/swap —— 挂起的进程 RSS 仅 8.5MB、`RN` 状态纯烧 CPU。）
+
+**修法**：列表读取不再用 `fscanf`，改为**先取一个 token 再自己解析**。
+新增 `f2c::fortran_number_to_c` / `read_list_token` / `parse_fortran_number`
+（`io.h`），覆盖 C 没有而 Fortran 有的三种拼写：
+
+* `D`/`d` 指数字母（语料里每个 `.in` 文件都这么写 DOUBLE）；
+* **省略指数字母**（`2.5+1` == 2.5e1，F2018 13.7.2.3.2）；
+* 前导/后继空白由 `read_list_token` 跳过。
+
+**关键的第二个性质**：失败时**一定要消费**。原来的 `fscanf` 失败即空转，这正是
+挂起的机制；新实现把坏 token 吃掉再报错，所以任何"读直到哨兵"的循环都会前进。
+
+**验证**：
+* `tests/unit/test_list_directed_d_exponent.py`（3 条）：**逐例对照 gfortran**
+  的 11 种拼写（D/d、省略字母、E、小数、次正规）；**循环形状测试**
+  （`READ N; IF (N.EQ.0) GOTO 70`，超时即 fail 并打印挂起解释）；
+  **反向红线**：坏 token 必须被消费。
+* **红测试属性已验证**：回退 `src/runtime/io.h` 后 2 failed（第 3 条仍通过 ——
+  它钉的是"前进"这个性质，坏 token 路径原本就会前进）。
+* 既有 I/O 单测 58 条全过。
+
+**顺带发现、暂未处理的两个独立 bug**（都不影响本次挂起，列此备查）：
+
+* **R47** `READ(*,*)` 被降级成单元 **6**（stdout）而不是 5（stdin）。
+  `tests/unit/test_list_directed_d_exponent.py` 的夹具因此改用与语料一致的
+  显式单元 `READ(5,*)`。语料里 `{c,z,d,s}chkdmd.f90` **4 个文件**用了
+  `READ(*,*)`，仍是活的。
+* **R48** 写侧 `Ew.dEe` 的指数字数 `e` 被忽略：`ES16.8E3` 打印
+  `  5.00000000E+00`（gfortran：` 5.00000000E+000` —— 宽度 16，右对齐）。
+  比 `***` 更早的偏差。

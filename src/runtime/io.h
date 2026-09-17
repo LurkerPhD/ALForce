@@ -626,6 +626,118 @@ inline void read_fmt_cache_store(const char* fmt, ParsedReadFmt&& in) {
 }
 
 // ═══════════════════════════════════════════════════════════════
+// Fortran numeric input token → C numeric form
+//
+// Fortran accepts two numeric spellings C's `strtod`/`fscanf` do not:
+//
+//   * a `D`/`d` exponent letter   0.1000D+01  (every LAPACK `.in` file
+//     spells DOUBLE PRECISION this way)
+//   * an omitted exponent letter  2.5+1       (the sign IS the exponent,
+//     F2018 13.7.2.3.2)
+//
+// Leaving them unhandled is not merely a wrong value: feeding `D+01` to
+// `fscanf("%lf")` makes the conversion stop at `D`, and a failed `fscanf`
+// conversion consumes NOTHING, so the stream never advances.  A driver
+// loop of the shape `READ N; IF (N.EQ.0) GOTO 70; ...; GOTO 10`
+// (`dchkbl.f`, `dchkba.f`, ...) then never sees its sentinel and spins
+// forever — the observed eddN hang: `dgebal_` called 141,495 times with
+// N stuck at 5 while the pure-Fortran build finished in 0.00s.
+//
+// Returns the end of the numeric text, or nullptr when *tok* does not
+// start a number.
+inline const char* fortran_number_to_c(const char* tok, char* out,
+                                       size_t cap) {
+    size_t o = 0;
+    const char* p = tok;
+    if ((*p == '+' || *p == '-') && o + 1 < cap) out[o++] = *p++;
+    bool seen_digit = false;
+    while (*p >= '0' && *p <= '9') {
+        seen_digit = true;
+        if (o + 1 < cap) out[o++] = *p;
+        ++p;
+    }
+    if (*p == '.') {
+        if (o + 1 < cap) out[o++] = *p;
+        ++p;
+        while (*p >= '0' && *p <= '9') {
+            seen_digit = true;
+            if (o + 1 < cap) out[o++] = *p;
+            ++p;
+        }
+    }
+    if (!seen_digit) return nullptr;
+    // Exponent: `E`/`e` (C already), `D`/`d` (Fortran), or a bare sign
+    // directly after the mantissa (`2.5+1` == 2.5e1).
+    const char* mantissa_end = p;
+    if (*p == 'E' || *p == 'e' || *p == 'D' || *p == 'd') {
+        if (o + 1 < cap) out[o++] = 'E';
+        ++p;
+        if (*p == '+' || *p == '-') {
+            if (o + 1 < cap) out[o++] = *p;
+            ++p;
+        }
+        while (*p >= '0' && *p <= '9') {
+            if (o + 1 < cap) out[o++] = *p;
+            ++p;
+        }
+    } else if (*p == '+' || *p == '-') {
+        if (o + 1 < cap) out[o++] = 'E';
+        if (o + 1 < cap) out[o++] = *p;
+        ++p;
+        while (*p >= '0' && *p <= '9') {
+            if (o + 1 < cap) out[o++] = *p;
+            ++p;
+        }
+    }
+    out[o < cap ? o : cap - 1] = '\0';
+    // A `D`/`d`/sign that yielded no exponent digits is not part of the
+    // number: give those characters back to the caller.
+    if (o > 0 && (out[o - 1] == 'E' || out[o - 1] == '+'
+                  || out[o - 1] == '-')) {
+        size_t drop = 1;
+        if (o >= 2 && out[o - 2] == 'E') drop = 2;
+        o -= drop;
+        out[o] = '\0';
+        return mantissa_end;
+    }
+    return p;
+}
+
+// Skip blanks, then read one list-directed token into *tok*.  Returns
+// false on a failed conversion (nothing consumed — NOT an end-of-file
+// indicator; the caller decides), true otherwise.  Any failing input is
+// consumed so the stream always advances: a list-directed read edits a
+// value from the next record, so a malformed token costs that record.
+inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
+    int c;
+    do {
+        c = std::getc(fp);
+        if (c == EOF) return false;
+    } while (c == ' ' || c == '\t');
+    size_t n = 0;
+    if (n + 1 < cap) tok[n++] = (char)c;
+    while ((c = std::getc(fp)) != EOF) {
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') break;
+        if (n + 1 < cap) tok[n++] = (char)c;
+    }
+    tok[n] = '\0';
+    return n > 0;
+}
+
+// Parse the token already in *tok* (see read_list_token) as a Fortran
+// numeric value.  Returns true when the token is a complete number.
+inline bool parse_fortran_number(const char* tok, double& value) {
+    char norm[512];
+    const char* end = fortran_number_to_c(tok, norm, sizeof(norm));
+    if (end == nullptr) return false;
+    for (const char* p = end; *p; ++p)
+        if (*p != ' ' && *p != '\t') return false;   // trailing junk
+    char* stop = nullptr;
+    value = std::strtod(norm, &stop);
+    return stop != norm && *stop == '\0';
+}
+
+// ═══════════════════════════════════════════════════════════════
 // READ builder — chainable like write_builder
 //
 //   Fortran:  READ(10, '(I5)') num
@@ -1999,24 +2111,47 @@ struct read_builder {
                 ++item_index;
             }
         } else {
-            // List-directed read
+            // List-directed read.  A single token is read and then parsed
+            // here rather than with `fscanf("%lf")` because Fortran's
+            // numeric input syntax is wider than C's: `D`/`d` exponents
+            // (every LAPACK `.in` file) and the exponent letter omitted
+            // (`2.5+1`).  `fscanf` not only mis-parses those, it consumes
+            // NOTHING on a failed conversion — so a driver loop reading
+            // until its `0` sentinel spins forever.  See
+            // fortran_number_to_c above.
             int n = 0;
             if constexpr (is_fstring<T>::value) {
                 std::memset(val.data(), ' ', val.capacity());
                 n = fscanf(fp, "%s", val.data());
-            } else if constexpr (std::is_same_v<T, f2c_i4>)
-                n = fscanf(fp, "%d", &val);
-            else if constexpr (std::is_same_v<T, f2c_i8>)
-                n = fscanf(fp, "%lld", (long long*)&val);
-            else if constexpr (std::is_same_v<T, int>)
-                n = fscanf(fp, "%d", &val);
-            else if constexpr (std::is_same_v<T, f2c_r4>)
-                n = fscanf(fp, "%f", &val);
-            else if constexpr (std::is_same_v<T, float>)
-                n = fscanf(fp, "%f", &val);
-            else if constexpr (std::is_same_v<T, f2c_r8> || std::is_same_v<T, double>)
-                n = fscanf(fp, "%lf", &val);
-            else
+            } else if constexpr (std::is_same_v<T, f2c_i4>
+                                 || std::is_same_v<T, int>) {
+                char tok[256];
+                if (read_list_token(fp, tok, sizeof(tok))) {
+                    char* stop = nullptr;
+                    long long iv = std::strtoll(tok, &stop, 10);
+                    // A REAL-looking token assigned to an INTEGER is a
+                    // conversion error, not a silent truncation.
+                    if (stop != tok && *stop == '\0') { val = (T)iv; n = 1; }
+                }
+            } else if constexpr (std::is_same_v<T, f2c_i8>) {
+                char tok[256];
+                if (read_list_token(fp, tok, sizeof(tok))) {
+                    char* stop = nullptr;
+                    long long iv = std::strtoll(tok, &stop, 10);
+                    if (stop != tok && *stop == '\0') { val = (T)iv; n = 1; }
+                }
+            } else if constexpr (std::is_same_v<T, f2c_r4>
+                                 || std::is_same_v<T, float>
+                                 || std::is_same_v<T, f2c_r8>
+                                 || std::is_same_v<T, double>) {
+                char tok[256];
+                double dv = 0.0;
+                if (read_list_token(fp, tok, sizeof(tok))
+                        && parse_fortran_number(tok, dv)) {
+                    val = (T)dv;
+                    n = 1;
+                }
+            } else
                 n = fscanf(fp, "%s", reinterpret_cast<char*>(&val));
             if (n >= 1) clearerr(fp);
             else if (n == 0 && !feof(fp)) read_error = true;

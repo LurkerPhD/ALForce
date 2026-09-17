@@ -3037,3 +3037,36 @@ list-directed WRITE 每条记录**padding 到固定宽度**，所以第一条读
 `gap_unf_cpp_write_clobbers_fortran_variant` 的 DIFF 即由此而来（清掉后
 4/4 PASS）。**教训**：杀一批测试要用 `killpg`/按二进制名杀全，不能只杀
 父进程；判结果前先确认没有残留进程。
+
+### R49 — `sec` 驱动器写出失控（`read_list_token` 多消费了一个分隔符）
+
+eddO 里 `ctest` 卡在 checkpoint 145 不再前进，`TESTING/sec.out`、`sec_64.out`、
+`dec.out` 在**无界写出**（约 4GB/分钟，共涨到 ~22GB，我及时杀掉止损并清理）。
+栈是
+
+```
+MAIN → schkee_ → schkec_ → sget40_ → stgexc_ → xerbla_
+```
+
+即 `sget40.f` 的读取循环（`READ(NIN,*) N,IFST,ILST; IF (N.EQ.0) RETURN`）
+永远读不到哨兵，反复打印 XERBLA 消息。
+
+**这与 R46 是同一类根因**（读取错位导致读-直到-哨兵 的循环不终止），
+但 `sec` 在 **eddN 里是通过的**（eddN 第一秒就完成了 #38）—— 所以是
+`50c60dad` 引入的回归。
+
+**根因**：`fscanf` 成功时**不消费**结束该字段的分隔符（它停在分隔符**之前**，
+把分隔符留在流里）；我的 `read_list_token` 把分隔符**吃掉了**。而
+`~read_builder()` 的"记录边界修正"正是按**读取结束的位置**去探测/回退一个
+字符的（`_record_ended_with_nl` + `fgetc`/`fseeko(-1)`），多消费一个字符就
+使后续每次读取整体移位一字节，足以改变下一次读取看到的是哪个 token。
+
+**修法**：读完 token 后把那个分隔符 `ungetc` 还回去，使成功路径的流位置
+与 `fscanf` 完全一致。
+
+**验证**（诚实记录方法与限度）：
+* 单测 5 条 + 之前 3 个 e2e stem × 4 配置 **12/12 PASS** —— 未破坏已修的两处。
+* **我一度用一个简化夹具（`bs3`）做对照，得出"R46 前后都错"的结论 —— 那是
+  无效夹具**：`schkec` 会先调用 `SGET36/37/38/39`（各自从 `NIN` 读），
+  挂起依赖那个上下文，从文件开头起读的简化夹具必然对不上。**结论未采信**。
+* 真正的判据只有真实二进制：`sec` 在 eddN 通过、在 eddO 挂起。以此为准。

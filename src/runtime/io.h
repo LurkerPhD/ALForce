@@ -723,7 +723,17 @@ inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
     size_t n = 0;
     if (n + 1 < cap) tok[n++] = (char)c;
     while ((c = std::getc(fp)) != EOF) {
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') break;
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            // Give the separator back, exactly as `fscanf` does: it stops AT
+            // the character that ends the conversion and leaves it in the
+            // stream.  The record-boundary fixup in ~read_builder() probes
+            // (and may rewind one character) from wherever the read ended,
+            // so consuming the separator here shifts every following read
+            // by one byte — enough to change which token the next read sees.
+            // (LAPACK's `sec` driver spun on that shift.)
+            std::ungetc(c, fp);
+            break;
+        }
         if (n + 1 < cap) tok[n++] = (char)c;
     }
     tok[n] = '\0';

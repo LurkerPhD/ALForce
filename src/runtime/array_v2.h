@@ -1354,39 +1354,52 @@ inline arr<T,N> operator-(const arr<T,N>& a) {
 
 // Scalar-array operators (arithmetic element types only)
 template<typename T, int N, typename S,
-         std::enable_if_t<_is_eigen_type_v<T> && std::is_arithmetic_v<S>, int> = 0>
+         std::enable_if_t<_is_eigen_type_v<T> && (std::is_arithmetic_v<S> || std::is_same_v<S, T>), int> = 0>
 inline arr<T,N> operator+(const arr<T,N>& a, S s) {
     arr<T,N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() + static_cast<T>(s)).matrix();
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, typename S,
-         std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+         std::enable_if_t<(std::is_arithmetic_v<S> || std::is_same_v<S, T>), int> = 0>
 inline arr<T,N> operator-(const arr<T,N>& a, S s) {
     arr<T,N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() - static_cast<T>(s)).matrix();
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, typename S,
-         std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+         std::enable_if_t<(std::is_arithmetic_v<S> || std::is_same_v<S, T>), int> = 0>
 inline arr<T,N> operator*(const arr<T,N>& a, S s) {
     arr<T,N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() * static_cast<T>(s)).matrix();
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, typename S,
-         std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+         std::enable_if_t<(std::is_arithmetic_v<S> || std::is_same_v<S, T>), int> = 0>
 inline arr<T,N> operator/(const arr<T,N>& a, S s) {
     arr<T,N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() / static_cast<T>(s)).matrix();
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 
+// Scalar on the LEFT.  ``std::is_arithmetic_v<S>`` excluded the COMPLEX
+// scalar, and Fortran's array-expression rules make `s * array` ordinary —
+// LAPACK's `A(KWTOP:KWBOT,KWTOP-1) = A(KWTOP,KWTOP-1)*CONJG(QC(1,1:JW-ND))`
+// (claqz2) multiplies a COMPLEX scalar by a complex array, and the only
+// candidate was the plain `T*T` one:
+//
+//   claqz2.cpp:185: error: no match for 'operator*' (operand types are
+//     'f2c_c8' and 'f2c::arr<f2c_c8, 1>')
+//
+// `is_arithmetic_v<S> || is_same_v<S, T>` admits the same-type scalar
+// (f2c_c8/f2c_c16) while still refusing an unrelated type.
 template<typename T, int N, typename S,
-         std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+         std::enable_if_t<std::is_arithmetic_v<S>
+                          || std::is_same_v<S, T>, int> = 0>
 inline arr<T,N> operator+(S s, const arr<T,N>& a) { return a + static_cast<T>(s); }
 template<typename T, int N, typename S,
-         std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+         std::enable_if_t<std::is_arithmetic_v<S>
+                          || std::is_same_v<S, T>, int> = 0>
 inline arr<T,N> operator*(S s, const arr<T,N>& a) { return a * static_cast<T>(s); }
 
 // Comparison operators return arr<f2c_l4, N> (arithmetic element types only)

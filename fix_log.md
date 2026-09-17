@@ -2512,3 +2512,62 @@ CALL la_isnan amed  ['f2c_r4']   ← 局部变量，类型正确 → 解析成�
 * 新红测试 `tests/unit/test_generic_interface_name_resolves.py`：修前 2 failed
   （裸泛型名 + include 错头），修后 2 passed。
 * 全量单测 **1391 passed / 1 xfailed / 0 failed**。
+
+---
+
+## R39 —— 复数数组表达式：一条语句里叠了三层（本批）
+
+**症状**（eddJ baseline，越过 R38 后才露出来）：
+
+```
+SRC/claqz2.cpp:185: error: no matching function for call to
+  'conjg(f2c::arr<f2c_c8, 1>)'
+```
+
+源码（`claqz2.f`）：
+
+```fortran
+A( KWTOP:KWBOT, KWTOP-1 ) = A( KWTOP, KWTOP-1 ) *CONJG( QC( 1, 1:JW-ND ) )
+```
+
+**一条表达式里三层**，每层单独都要修，且**后一层被前一层掩盖**（只编译到
+第一层就停）：① `f2c::conjg` 只有标量重载；② `operator*(S, arr)` 的
+`enable_if` 是 `std::is_arithmetic_v<S>`，挡掉 **COMPLEX 标量**；
+③ `operator*(arr, S)` 同一个约束，在②放行后才露出来。
+
+**修法**：这三件事在 Fortran 的数组表达式语义里都是普通写法
+（F2018 10.2：标量与数组运算逐元素进行），缺的是**运行期能力**。
+* `array_intrinsics_v2.h` 加 `arr` 版 `conjg`（`dconjg` 共用）——
+  **照抄 `abs` 的先例**：`expr_hir` 的 SQRT/ABS 分发注释写明"ABS 不在
+  `ELEMENTAL_ARRAY_IMPLIED_DO` 里，因为它有直接的 `f2c::abs` 数组重载，
+  所以裸 `ABS(d)` 保持直接数组调用"。`CONJG` 是同一处境。
+* `array_v2.h` 的四个"arr OP 标量"守卫从 `std::is_arithmetic_v<S>` 放宽到
+  `(std::is_arithmetic_v<S> || std::is_same_v<S, T>)` —— 同类型标量
+  （`f2c_c8`/`f2c_c16`）放行，无关类型仍然拒绝。
+
+**验证**：真实语料 `claqz2.f` 转换后 `g++ -fsyntax-only` **通过**。
+
+### 试过并回退的一条路（记录以免再走）
+
+把数组**区段**也判成数组表达式，让 `SQRT(ABS(x(1:n)))` 走 `f2c::ido` 标量化。
+**回退原因**：`_elementalize_expr` 与 `_elemental_loop_size` 都只认**裸数组
+变量**，于是发出
+
+```cpp
+f2c::ido(1, 0, [&](int _i) -> auto{ return std::sqrt(f2c::abs(x.slice({1,n}))); });
+```
+
+—— **循环长度 0，且整区段被当标量传参**，是**静默错答**而非报错，比不生效更
+危险。实测语料里**没有**"elemental 内建作用于区段"的站点（仅有的 4 处
+`CONJG(section)` 由本条新增的数组重载承担；另有 8 处
+`f2c::abs(f2c::maxval(s.slice(...)))` 是**标量归约**的结果，合法）。所以正确
+做法是回退，而不是补齐一条无人使用、且需连带改两处展开逻辑的路径。
+
+**顺带纠正的两处我自己的错误**：
+* 一次普查里我只看 `most_common(10)` 就断言"区段下标不是 list 对"——
+  `('HirLiteral','list')` 恰好只出现 1 次没进前十，**我把"没进前十"当成了
+  "不存在"**。改用 `claqz2` 定点探测后立刻看到它。
+* 又一次我 `grep` 了发射结果就宣布"SQRT 那条其实是好的"——**没有编译**。
+  实际编译才暴露 `no matching function for call to 'sqrt(arr)'`。
+
+**验证数据**：全量单测 **1391 passed / 1 xfailed / 0 failed**。

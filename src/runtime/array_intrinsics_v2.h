@@ -16,6 +16,32 @@ inline arr<T, N> abs(const arr<T, N>& a) {
     return r;
 }
 
+// ── CONJG (and DCONJG) ───────────────────────────────────────────
+// The complex conjugate is ELEMENTAL (F2018 13.8.3), so `CONJG(a)` on an
+// array is an array of the element-wise conjugates — LAPACK's
+// ``A(KWTOP:KWBOT,KWTOP-1) = A(KWTOP,KWTOP-1)*CONJG(QC(1,1:JW-ND))``
+// (claqz2) is exactly that, and it reached the scalar-only
+// ``f2c::conjg(const f2c_c8&)``:
+//
+//   claqz2.cpp:194: error: no matching function for call to
+//     'conjg(f2c::arr<f2c_c8, 1>)'
+//
+// A direct array overload is the precedent ABS already sets (see the note
+// at the SQRT/ABS dispatch in ``expr_hir``): the runtime owns the array
+// form, so no lowering expansion is involved and a section argument works
+// unchanged.  DCONJG is the same operation at the wider kind, so it shares
+// the implementation.
+template<typename T, int N>
+inline arr<T, N> conjg(const arr<T, N>& a) {
+    arr<T, N> r; int n = a.capacity();
+    r._data.resize(n); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
+    for (int i = 0; i < n; i++) r._data[i] = conjg(a.data()[i]);
+    return r;
+}
+
+template<typename T, int N>
+inline arr<T, N> dconjg(const arr<T, N>& a) { return conjg(a); }
+
 // ── Array-kind accepts ───────────────────────────────────────────
 // Every rank-1 array runtime class exposes data()/capacity(), so the
 // element-wise intrinsics below are written once over that shape instead

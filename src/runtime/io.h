@@ -2288,6 +2288,36 @@ struct read_builder {
                         }
                     }
                 }
+            } else if (!is_unformatted) {
+                // List-directed (fmt == nullptr, formatted only).  An
+                // UNFORMATTED read also has fmt == nullptr, and its bytes are
+                // binary record data — eating them here corrupts the stream
+                // (gap_unf_cpp_write_clobbers_fortran_variant).  A list-directed
+                // READ
+                // statement consumes the WHOLE record once its input list is
+                // satisfied — the remainder is discarded and the next READ
+                // starts at the next record (F2018 12.6.4.2 / the "the
+                // record is skipped" rule; the same is why a driver's
+                // `READ(u,*) N` never leaves `,IFST,ILST` behind for the
+                // following statement).
+                //
+                // Without this, `READ(u,*) N` on the record `8 2 7` leaves
+                // `2 7` in the stream and every later read is offset by two
+                // fields — enough to turn a read-until-sentinel loop into a
+                // spin (LAPACK's `sec` driver: schkec -> sget36/sget37 read
+                // `N,IFST,ILST` records with a single-integer list, so the
+                // leftover shifted `sget40` past the two sentinels and it
+                // consumed the whole file, then spun reading EOF).
+                //
+                // Discard to the end of the current record.  Nothing to do
+                // when the read already ended at its newline (or the record
+                // is exhausted, where the file is simply exhausted too).
+                if (!end_of_file) {
+                    int c = fgetc(fp);
+                    while (c != '\n' && c != EOF)
+                        c = fgetc(fp);
+                    clearerr(fp);
+                }
             }
             // Unformatted sequential: handle record boundary (skip remaining bytes + end marker)
             // An empty READ (no I/O list — Fortran `READ(unit)` skips the next

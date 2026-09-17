@@ -3062,8 +3062,12 @@ def _type_directed_name(name: str, raw_args: List[Optional[HirExpr]]) -> Optiona
         return None
     # A non-integral operand makes the whole expression real, as in Fortran —
     # and among reals the widest decides.  Ordered by the authority's own
-    # promotion rank rather than by name comparison here.
-    for _k in ("f2c_r16", "f2c_r8", "f2c_r4", "int"):
+    # promotion rank rather than by name comparison here.  Complex ranks
+    # widest of all: a complex operand is what makes SQRT pick `f2c::csqrt`
+    # (the complex square root), so its key must be reachable before the
+    # real/integer keys would answer for it.
+    for _k in ("f2c_c32", "f2c_c16", "f2c_c8",
+               "f2c_r16", "f2c_r8", "f2c_r4", "int"):
         if _k in _keys:
             return type_directed_runtime_name(name, _k)
     return None

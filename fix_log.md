@@ -3235,3 +3235,22 @@ std::sqrt(2,3)  = (1.41421, ~0)   应为 (1.674, 0.896)
 
 **已排除**（都实测过）：`cladiv`/`sladiv` 数值正确、`f2c::pow` 对复数正确、
 `n` 传参正确、`cgees` 的 `-4` 出自测试自身的错误出口用例。
+
+**修法**（`intrinsics.py` + `expr_hir.py`）：
+* `SQRT` 加入 `TYPE_DIRECTED_INTRINSICS`：实数 → `std::sqrt`，
+  复数（`f2c_c8`/`f2c_c16`/`f2c_c32`）→ **`f2c::csqrt`**；
+* `type_key_of_cpp_type` 现在也接受**复数**类型名（此前复数键被刻意排除，
+  是为 MAX/MIN 设计的 —— 运行期没有复数 MAX/MIN，gfortran 也拒绝）；
+* `_type_directed_name` 的优先级链加入复数键（在实数之前，复数最宽），
+  否则复数实参永远轮不到查表；
+* **`REDUCTION_TYPE_INTRINSICS` 不再由 `TYPE_DIRECTED_INTRINSICS` 整体派生**
+  —— `SQRT` 是**逐元素**泛型（结果 kind 等于其唯一实参的 kind），
+  与 MAX/MIN 的**归约**规则（对实参列表做 kind 提升）不是同一条规则。
+  改回显式 `frozenset({"MAX","MIN"})`，并加断言测试保证两表在公共成员上一致。
+
+**验证**：
+* 受控对照：`sqrt((-1,1))` → deepf2c `0.455090 1.098684` **与 gfortran 逐位一致**
+  （修复前因分量级开方得到 NaN）；`sqrt(4.0)` 仍走 `std::sqrt`（**反向红线**）；
+* 真实语料：`clahqr.cpp:181` 现发射 `f2c::csqrt(...) * f2c::csqrt(...)`
+  （修复前是 `std::sqrt` 两次），`y` 那行的 `std::sqrt` 是实数、保持正确；
+* `ced`/`csep` 的端到端确认需全量重建（约 12 分钟）后跑 edd。

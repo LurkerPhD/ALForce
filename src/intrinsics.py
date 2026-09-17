@@ -362,16 +362,36 @@ TYPE_DIRECTED_INTRINSICS = {
     "MIN": {"int": "f2c::min_int",
             "f2c_r4": "f2c::min_real", "f2c_r8": "f2c::min_double",
             "f2c_r16": "f2c::min_double"},
+    # SQRT is generic (F2018 16.9.185): the result kind is the ARGUMENT's,
+    # and a COMPLEX argument takes the complex square root.  The flat table
+    # maps SQRT to `std::sqrt`, which is only correct for a REAL — `f2c_c8`
+    # is `struct { f2c_r4 r, i; }`, NOT `std::complex`, so `std::sqrt` of one
+    # resolves to the arithmetic overload and takes the square root of each
+    # COMPONENT: `std::sqrt((-1,1))` gave (nan, ...) instead of (0.786,1.272).
+    # In `clahqr`'s Wilkinson shift (`U = SQRT(H(I-1,I))*SQRT(H(I,I-1))`,
+    # clahqr.f:408) that made U NaN on the first iteration, so the complex
+    # QR iteration never converged (`info=2`) and `ced`/`csep` hung.  The
+    # complex helper already exists as `f2c::csqrt` and CSQRT already used it.
+    "SQRT": {"f2c_r4": "std::sqrt", "f2c_r8": "std::sqrt",
+             "f2c_r16": "std::sqrt",
+             "f2c_c8": "f2c::csqrt", "f2c_c16": "f2c::csqrt",
+             "f2c_c32": "f2c::csqrt"},
 }
 
 # The subset above whose result type is a pure function of its ARGUMENTS'
 # types — the generic reductions, where Fortran says the result type and kind
 # are those of the argument with the greatest type and kind (F2018 16.9.116).
 # ``ExprTypeResolutionPass`` needs exactly this set to type the CALL node, so
-# that a nested reduction's type is readable by its enclosing reduction; the
-# set is derived from TYPE_DIRECTED_INTRINSICS rather than written twice, so
-# the two can never disagree about which intrinsics are reductions.
-REDUCTION_TYPE_INTRINSICS = frozenset(TYPE_DIRECTED_INTRINSICS)
+# that a nested reduction's type is readable by its enclosing reduction.
+#
+# NOT derived from TYPE_DIRECTED_INTRINSICS as a whole: that table also carries
+# element-wise generics like SQRT, whose result kind is its (single) argument's
+# kind rather than a PROMOTION over the argument list.  Typing SQRT as a
+# reduction would fold `_promote` over one argument — harmless today, but it
+# would also let a multi-argument call type as a reduction, and the two rules
+# are genuinely different statements about Fortran.  The two tables are
+# asserted to agree on their common members instead (see the unit test).
+REDUCTION_TYPE_INTRINSICS = frozenset({"MAX", "MIN"})
 
 # The C++ component widths the lowering's conversion cast needs to name.
 # Keyed by the runtime complex type, whose NAME carries the complex size, not
@@ -425,10 +445,11 @@ def type_directed_runtime_name(fortran_name: str,
     table, so an unmodelled case keeps its existing behaviour rather than
     silently picking a wrong helper.
 
-    ``complex`` is deliberately absent: the runtime has no complex MAX/MIN,
-    and gfortran rejects ``MAX`` on complex operands, so there is no correct
-    answer to fall back to and adding a guess would be worse than the
-    existing behaviour.
+    COMPLEX keys are covered only where the table has a complex entry (SQRT
+    → ``f2c::csqrt``).  The runtime deliberately has no complex MAX/MIN —
+    gfortran rejects those on complex operands — so there is no correct
+    answer to fall back to for them, and an absent key keeps the existing
+    behaviour rather than guessing.
     """
     return TYPE_DIRECTED_INTRINSICS.get(fortran_name.upper(), {}).get(type_key)
 
@@ -444,15 +465,21 @@ def type_key_of_cpp_type(cpp_type: Any) -> str | None:
 
     Integer widths share one helper, so they key as "int"; a real keys on its
     exact type name, which is what lets the TABLE decide which widths share a
-    helper instead of every caller comparing type names (铁律 1).
+    helper instead of every caller comparing type names (铁律 1).  A complex
+    keys on its own runtime name (``f2c_c8``/``f2c_c16``/``f2c_c32``), which is
+    what lets SQRT pick the complex square root; the table decides which
+    intrinsics actually have a complex entry.
     """
     from src.cpp_ir.cpp_types import (CppArrayType, CppFundamentalType,
-                                      is_integer_cpp_type, is_float_cpp_type)
+                                      is_complex_cpp_type, is_integer_cpp_type,
+                                      is_float_cpp_type)
     _t = cpp_type
     if isinstance(_t, CppArrayType):
         _t = _t.element_type
     if not isinstance(_t, CppFundamentalType):
         return None
+    if is_complex_cpp_type(_t):
+        return _t.name or None
     if is_integer_cpp_type(_t):
         return "int"
     if is_float_cpp_type(_t):

@@ -81,16 +81,13 @@ def _run(cmd, **kw):
     return subprocess.run(cmd, **kw)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="unfixed: a USE-imported module PARAMETER whose initializer is a "
-           "MODEL inquiry does not inline.  `_hir_param_init_to_cpp` folds it "
-           "from the export index, and that index's expression tree carries "
-           "NO resolved types (`cpp_type=None` throughout) because it is "
-           "derived from a fresh parse rather than from the typed HIR — so "
-           "the inquiry cannot answer for an argument width and the constant "
-           "is dropped.  A sibling with a literal initializer folds fine.  "
-           "LAPACK: `ssafmin`/`ssafmax` in la_constants.f90.")
+# This was carried as ``xfail(strict=True)`` while the defect was open: a
+# USE-imported module PARAMETER whose initializer is a MODEL inquiry did not
+# inline, because ``_hir_param_init_to_cpp`` folded it from an export index
+# whose expression tree carries no resolved types (``cpp_type=None``), so the
+# inquiry could not answer for an argument width and the constant was dropped
+# (LAPACK: ``ssafmin``/``ssafmax``).  The declaration's type is now threaded
+# into the fold, so it passes and guards the behaviour instead of the bug.
 @pytest.mark.skipif(
     shutil.which("gfortran") is None or shutil.which("g++") is None,
     reason="gfortran and g++ are both required to pin the reference side")

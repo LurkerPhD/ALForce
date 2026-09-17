@@ -2380,3 +2380,69 @@ RANK-0 (empty extents) calls: 0      is_assumed_size calls: 0
 
 → `arr<T,0>` 这条路径**实测不可达**，且空 extents 无产出者。契约按实测改写，
 `arr_type_name` 的 `assumed_size` 参数成为**多余**（无消费者需要它）。
+
+---
+
+## R29 —— 跨文件模块 PARAMETER 含 MODEL 查询时未内联（本批）
+
+**症状**（eddF/eddH 两次 baseline 完全相同，abort）：
+
+```
+SRC/slartg.cpp:28: error: 'ssafmin' was not declared in this scope
+SRC/slartg.cpp:29: error: 'ssafmax' was not declared in this scope
+```
+
+源：`slartg.f90` 的 `use LA_CONSTANTS, only: ..., safmin=>ssafmin, safmax=>ssafmax`。
+PARAMETER 没有链接符号，跨文件必须内联成字面量。
+
+**两次推翻自己的假设**（都靠实测）：
+1. "没传 `param_values`" —— 挂 `_hir_param_init_to_cpp` 钩子跑全量，
+   所有失败调用点 **`pv=True`**，假设不成立。
+2. "消费者侧拿不到类型" —— `la_constants.f90` **单独转换是对的**
+   （`constexpr f2c_r4 ssafmin = 1.1754943508222875e-38;`），
+   断点不在类型本身。
+
+**真根因**：`_model_inquiry_value` 靠 `inner.cpp_type.name` 判模型，而这条
+入口（`module_use_pass` 构造导出集）跑在**表达式类型解析之前**，
+`0._sp` 的 `cpp_type` 是 None → 模型判不出 → 整个 `**` 折叠失败 →
+该 PARAMETER 既不进 `external_module_use`、也不进 include 判据，**无声消失**。
+
+实测失败形状（`_hir_param_init_to_cpp` 返回 None 的真实 HIR）：
+```
+[42] (Call(real[Call(radix[Lit('0._sp',REAL,ct=None)]),HirVariable]) ** HirUnaryOp)
+[21] (Call(real[Call(radix[Lit('0._dp',...)]),...) ** Call(max[(minexponent[...])-1,...]))
+```
+
+**修法**：`resolve_hir_param_expr` **本来就接受 `target_cpp_type`** ——
+`ParamCollectPass` 传了、`module_use_pass` 没传。把**声明的类型**贯通到值通道：
+`_value_of` / `_binary_value` / `_call_value` / `_resolve_binary` /
+`_resolve_unary` 各加 `target_cpp_type`，`_model_inquiry_value` 在
+`inner.cpp_type is None` **且实参是字面量**时用它兜底（字面量的 kind 就是声明的
+kind）。`module_use_pass` 的**三处**调用点补传 `cpp_type`
+（554 / 1553 / **1732 —— 就在 `_build_converted_module_exports` 里面**，
+那才是消费者真正读的那张表）。
+
+**约束**（既有测试钉着，修法必须满足）：类型判不出时**不许猜** ——
+`DIGITS` 对 REAL 是 24、对 INTEGER 是 31，猜错是**静默的错值**，比不折叠更糟。
+所以兜底只在"实参是字面量"时启用：非字面量的实参类型未知 ⇒ 继续返回 None。
+
+**过程中我自己犯的两个错**：
+* `_resolve_binary` 里漏传一次 `target_cpp_type`（改了签名没改这一处调用），
+  症状是"值通道好了、渲染通道仍失败"。
+* 验证时**搜了名字**（`grep ssbig`）而常数已被内联成**值**，于是得出
+  "一处都不引用"的假结论。改看发射出的代码才对：
+  `if (ax > 4503599627370496.0) { ... ax * 1.3234889800848443e-23 ... }`
+  —— 四个常数全部正确内联（tbig/sbig/tsml/ssml）。
+
+**既有 xfail 转正**：`tests/unit/test_module_param_model_inquiry.py` 里有一条
+`xfail(strict=True)`，reason 直接写着这个缺陷（含 `ssafmin`/`ssafmax`）。
+修好后它 XPASS(strict) 被算作失败 —— 按惯例**摘掉标记**，让它从"记录 bug"
+变成"守护行为"。它是合成 fixture + **与 gfortran 逐值比对**，比新增的语料
+测试更强。
+
+**验证**：
+* 新红测试 `tests/unit/test_module_param_model_inquiry_inlined.py`：修前
+  2 failed / 1 passed（真实语料 `slassq.cpp` 发裸名字 + 导入集合缺常数），
+  修后 3 passed。
+* 既有 xfail 转正后 1 passed；**全量单测 1389 passed / 1 xfailed / 0 failed**。
+* 端到端实测：`slassq.cpp` 四个常数全部内联成字面量，`g++` 通过。

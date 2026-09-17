@@ -552,7 +552,7 @@ class ModuleUsePass(Pass):
                                 init_value, info.get("lit_type", "")
                         else:
                             init_str, lit_type = self._hir_param_init_to_cpp(
-                                init_value)
+                                init_value, target_cpp_type=cpp_type)
                         if init_str is None:
                             continue  # non-literal initializer: legacy path
                         # The inlined literal's kind is the DECLARATION's
@@ -1551,7 +1551,8 @@ class ModuleUsePass(Pass):
                 init_str, lit_type = None, ""
                 if is_param:
                     init_str, lit_type = self._hir_param_init_to_cpp(
-                        info.get('init_value'), param_values)
+                        info.get('init_value'), param_values,
+                        target_cpp_type=cpp_type)
                     # A SCALAR constant seeds the folding table for the
                     # module's later constants.  A PARAMETER ARRAY does not:
                     # its ``{...}`` initializer is not a scalar value, and
@@ -1730,7 +1731,8 @@ class ModuleUsePass(Pass):
                 info["owner"] = mname
                 if info.get("is_parameter"):
                     init_str, lit_type = self._hir_param_init_to_cpp(
-                        info.get("init_value"), param_values)
+                        info.get("init_value"), param_values,
+                        target_cpp_type=info.get("cpp_type"))
                     if init_str is not None:
                         info["init_value"] = init_str
                         info["lit_type"] = lit_type
@@ -1768,7 +1770,8 @@ class ModuleUsePass(Pass):
         return True
 
     def _hir_param_init_to_cpp(self, init_expr: Optional[HirExpr],
-                               param_values: Optional[Dict[str, str]] = None
+                               param_values: Optional[Dict[str, str]] = None,
+                               target_cpp_type: Optional[Any] = None
                                ) -> Tuple[Optional[str], str]:
         """Render a PARAMETER initializer (HIR) to ``(C++ literal, lit_type)``.
 
@@ -1788,7 +1791,9 @@ class ModuleUsePass(Pass):
         """
         if init_expr is None:
             return None, ""
-        init_str = resolve_hir_param_expr(init_expr, param_values=param_values)
+        init_str = resolve_hir_param_expr(
+            init_expr, param_values=param_values,
+            target_cpp_type=target_cpp_type)
         if init_str is None:
             return None, ""
         return init_str, self._infer_hir_param_lit_type(init_expr)

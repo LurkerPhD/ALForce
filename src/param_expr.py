@@ -139,15 +139,38 @@ def _literal_value(expr: HirLiteral) -> Optional[Union[int, float]]:
     return None
 
 
-def _model_inquiry_value(name: str, expr: HirFunctionCall
+def _model_inquiry_value(name: str, expr: HirFunctionCall,
+                         target_cpp_type: Optional[Any] = None
                          ) -> Optional[int]:
     """The integer value of a MODEL inquiry call, or None when its model is
-    not one this table holds (see ``_MODEL_BY_TYPE``)."""
+    not one this table holds (see ``_MODEL_BY_TYPE``).
+
+    The model is the ARGUMENT's type (``RADIX(0._sp)`` is the single-precision
+    model).  The argument's resolved ``cpp_type`` is the authority, but it is
+    NOT always available: this fold also runs while a module's exports are
+    being built (``module_use_pass``), which is BEFORE expression type
+    resolution, so ``0._sp`` arrives with ``cpp_type is None`` and the whole
+    enclosing expression — ``ssafmin = real(radix(0._sp),sp)**max(...)`` —
+    stopped folding, which is how a cross-file module PARAMETER silently lost
+    both its inlined literal and its declaration.
+
+    ``target_cpp_type`` is the DECLARATION's type, which the caller already
+    holds in both paths.  It is used only when the argument carries no type of
+    its own, and only when the argument is a LITERAL: a bare literal's kind IS
+    the declaration's kind, so the model follows.  An argument the fold has no
+    evidence for keeps returning None — ``DIGITS`` is 24 for REAL and 31 for
+    INTEGER, so answering the wrong model is a silent wrong VALUE, worse than
+    not folding (pinned by
+    ``test_model_inquiry_must_not_guess_when_the_type_is_unknown``).
+    """
     if not expr.args:
         return None
     first = expr.args[0]
     inner = first.expr if isinstance(first, HirCallArg) else first
     type_name = getattr(getattr(inner, 'cpp_type', None), 'name', '') or ''
+    if not type_name and target_cpp_type is not None \
+            and isinstance(inner, HirLiteral):
+        type_name = getattr(target_cpp_type, 'name', '') or ''
     model = _MODEL_BY_TYPE.get(type_name)
     if model is None:
         return None
@@ -155,7 +178,8 @@ def _model_inquiry_value(name: str, expr: HirFunctionCall
 
 
 def _value_of(expr: Optional[HirExpr],
-              param_values: Optional[Dict[str, str]]
+              param_values: Optional[Dict[str, str]],
+              target_cpp_type: Optional[Any] = None
               ) -> Optional[Union[int, float]]:
     """The numeric VALUE of a constant expression, or None when unknown.
 
@@ -182,19 +206,20 @@ def _value_of(expr: Optional[HirExpr],
             return None
         return _numeral_value(param_values[name])
     if isinstance(expr, HirUnaryOp):
-        v = _value_of(expr.operand, param_values)
+        v = _value_of(expr.operand, param_values, target_cpp_type)
         if v is None:
             return None
         return -v if expr.op.strip() == "-" else v
     if isinstance(expr, HirBinaryOp):
-        return _binary_value(expr, param_values)
+        return _binary_value(expr, param_values, target_cpp_type)
     if isinstance(expr, HirFunctionCall):
-        return _call_value(expr, param_values)
+        return _call_value(expr, param_values, target_cpp_type)
     return None
 
 
 def _binary_value(expr: HirBinaryOp,
-                  param_values: Optional[Dict[str, str]]
+                  param_values: Optional[Dict[str, str]],
+                  target_cpp_type: Optional[Any] = None
                   ) -> Optional[Union[int, float]]:
     """Fold a constant binary operation to its numeric value, or None.
 
@@ -205,8 +230,8 @@ def _binary_value(expr: HirBinaryOp,
     arithmetic whose value this fold does not model at all (it returns None
     rather than a float the source never asked for).
     """
-    lv = _value_of(expr.left, param_values)
-    rv = _value_of(expr.right, param_values)
+    lv = _value_of(expr.left, param_values, target_cpp_type)
+    rv = _value_of(expr.right, param_values, target_cpp_type)
     if lv is None or rv is None:
         return None
     op = expr.op.strip()
@@ -232,7 +257,8 @@ def _binary_value(expr: HirBinaryOp,
 
 
 def _call_value(expr: HirFunctionCall,
-                param_values: Optional[Dict[str, str]]
+                param_values: Optional[Dict[str, str]],
+                target_cpp_type: Optional[Any] = None
                 ) -> Optional[Union[int, float]]:
     """Fold an intrinsic call to its numeric value, or None.
 
@@ -244,7 +270,7 @@ def _call_value(expr: HirFunctionCall,
     """
     name = (expr.name or "").upper()
     if name in _MODEL_INQUIRIES:
-        return _model_inquiry_value(name, expr)
+        return _model_inquiry_value(name, expr, target_cpp_type)
     if name not in _VALUE_OF_FIRST_ARG and name not in _VALUE_OF_ALL_ARGS:
         return None
     if not expr.args:
@@ -256,7 +282,7 @@ def _call_value(expr: HirFunctionCall,
     vals: List[Union[int, float]] = []
     for a in wanted:
         inner = a.expr if isinstance(a, HirCallArg) else a
-        v = _value_of(inner, param_values)
+        v = _value_of(inner, param_values, target_cpp_type)
         if v is None:
             return None
         vals.append(v)
@@ -292,9 +318,9 @@ def resolve_hir_param_expr(expr: Optional[HirExpr], param_values: Optional[Dict[
                 str(val) if val is not None else None, target_cpp_type)
         return None
     if isinstance(expr, HirBinaryOp):
-        return _resolve_binary(expr, param_values)
+        return _resolve_binary(expr, param_values, target_cpp_type)
     if isinstance(expr, HirUnaryOp):
-        return _resolve_unary(expr, param_values)
+        return _resolve_unary(expr, param_values, target_cpp_type)
     if isinstance(expr, HirFunctionCall):
         return _resolve_call(expr, param_values, target_cpp_type)
     if isinstance(expr, HirArrayConstructor):
@@ -496,15 +522,17 @@ def _has_non_constexpr_dep(expr: Optional[HirExpr], param_values: Optional[Dict[
     return False
 
 
-def _resolve_binary(expr: HirBinaryOp, param_values: Optional[Dict[str, str]]) -> Optional[str]:
+def _resolve_binary(expr: HirBinaryOp, param_values: Optional[Dict[str, str]],
+                    target_cpp_type: Optional[Any] = None) -> Optional[str]:
     """Resolve a constant HirBinaryOp to its folded C++ literal."""
     if _has_non_constexpr_dep(expr, param_values):
         return None
-    v = _binary_value(expr, param_values)
+    v = _binary_value(expr, param_values, target_cpp_type)
     return None if v is None else str(v)
 
 
-def _resolve_unary(expr: HirUnaryOp, param_values: Optional[Dict[str, str]]) -> Optional[str]:
+def _resolve_unary(expr: HirUnaryOp, param_values: Optional[Dict[str, str]],
+                   target_cpp_type: Optional[Any] = None) -> Optional[str]:
     """Resolve a constant HirUnaryOp to its folded C++ literal."""
     op = expr.op.strip()
     # Only the sign operators fold to a NUMBER.  A unary node is also how the
@@ -513,7 +541,7 @@ def _resolve_unary(expr: HirUnaryOp, param_values: Optional[Dict[str, str]]) -> 
     # merely unresolved.
     if op not in ("+", "-"):
         return None
-    v = _value_of(expr.operand, param_values)
+    v = _value_of(expr.operand, param_values, target_cpp_type)
     if v is None:
         return None
     return str(-v if op == "-" else v)
@@ -557,7 +585,7 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
     # answered for a double.  An argument whose model this fold does not
     # hold keeps the call, as before.
     if name in _MODEL_INQUIRIES:
-        _mv = _model_inquiry_value(name, expr)
+        _mv = _model_inquiry_value(name, expr, target_cpp_type)
         if _mv is not None:
             return str(_mv)
     # A table entry may carry a ``{w}`` placeholder for a helper whose result

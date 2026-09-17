@@ -708,12 +708,18 @@ inline const char* fortran_number_to_c(const char* tok, char* out,
 // indicator; the caller decides), true otherwise.  Any failing input is
 // consumed so the stream always advances: a list-directed read edits a
 // value from the next record, so a malformed token costs that record.
+//
+// The leading skip crosses RECORD boundaries as well as blanks: a
+// list-directed READ that exhausts the current record continues into the
+// next one (that is how `READ(10,*) r1` / `READ(10,*) r2` reads one value
+// per record).  Stopping at '\n' would hand the newline back as the next
+// token and fail the read — the regression this comment pins.
 inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
     int c;
     do {
         c = std::getc(fp);
         if (c == EOF) return false;
-    } while (c == ' ' || c == '\t');
+    } while (c == ' ' || c == '\t' || c == '\n' || c == '\r');
     size_t n = 0;
     if (n + 1 < cap) tok[n++] = (char)c;
     while ((c = std::getc(fp)) != EOF) {
@@ -2120,6 +2126,7 @@ struct read_builder {
             // until its `0` sentinel spins forever.  See
             // fortran_number_to_c above.
             int n = 0;
+            bool got_token = false;      // a token was read but not parsed
             if constexpr (is_fstring<T>::value) {
                 std::memset(val.data(), ' ', val.capacity());
                 n = fscanf(fp, "%s", val.data());
@@ -2132,6 +2139,7 @@ struct read_builder {
                     // A REAL-looking token assigned to an INTEGER is a
                     // conversion error, not a silent truncation.
                     if (stop != tok && *stop == '\0') { val = (T)iv; n = 1; }
+                    else got_token = true;
                 }
             } else if constexpr (std::is_same_v<T, f2c_i8>) {
                 char tok[256];
@@ -2139,6 +2147,7 @@ struct read_builder {
                     char* stop = nullptr;
                     long long iv = std::strtoll(tok, &stop, 10);
                     if (stop != tok && *stop == '\0') { val = (T)iv; n = 1; }
+                    else got_token = true;
                 }
             } else if constexpr (std::is_same_v<T, f2c_r4>
                                  || std::is_same_v<T, float>
@@ -2146,15 +2155,23 @@ struct read_builder {
                                  || std::is_same_v<T, double>) {
                 char tok[256];
                 double dv = 0.0;
-                if (read_list_token(fp, tok, sizeof(tok))
-                        && parse_fortran_number(tok, dv)) {
-                    val = (T)dv;
-                    n = 1;
+                if (read_list_token(fp, tok, sizeof(tok))) {
+                    if (parse_fortran_number(tok, dv)) { val = (T)dv; n = 1; }
+                    else got_token = true;
                 }
             } else
                 n = fscanf(fp, "%s", reinterpret_cast<char*>(&val));
             if (n >= 1) clearerr(fp);
-            else if (n == 0 && !feof(fp)) read_error = true;
+            // A token that arrived but would not convert is an error on its
+            // own account — the `!feof` test below must not excuse it.  It
+            // would: reading the token consumed it, so a malformed LAST
+            // token in the record leaves the stream at EOF, which is exactly
+            // the state this test reads as "nothing further to read" rather
+            // than "this field failed" (`read(str,*,err=) val1, val2` with
+            // the record "20. *" took the success branch).  The `!feof`
+            // form remains right for the `fscanf` branches above, where a
+            // failed conversion consumes nothing and so cannot reach EOF.
+            else if (got_token || !feof(fp)) read_error = true;
         }
         return *this;
     }

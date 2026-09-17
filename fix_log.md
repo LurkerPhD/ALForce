@@ -2970,3 +2970,70 @@ DGEBAL called: N=5      ← 141,495 次，N 恒为 5
 * **R48** 写侧 `Ew.dEe` 的指数字数 `e` 被忽略：`ES16.8E3` 打印
   `  5.00000000E+00`（gfortran：` 5.00000000E+000` —— 宽度 16，右对齐）。
   比 `***` 更早的偏差。
+
+### R46 续 —— 门禁抓到的两个回归（同一处改动的两个副作用）
+
+R46 提交后门禁 **TEST 1 FAILED**：1666 用例中 3 个 DIFF —— `read_err`、
+`open_replace`、`gap_unf_cpp_write_clobbers_fortran_variant`。
+
+**归因方法**（逐个回退 `src/runtime/io.h` 到 `50c60dad^` 对照）：
+
+| fixture | `50c60dad^` | HEAD / 我的版本 |
+|---|---|---|
+| `read_err` | PASS | **DIFF** |
+| `open_replace` | PASS | **DIFF** |
+| `gap_unf_cpp_write_clobbers_fortran_variant` | （受 CPU 争用影响，见下） | PASS |
+
+所以前两个是 R46 **真实引入的回归**（第三个是争用假象，见"并发"一节）。
+
+#### (a) `read_err` —— 记录末尾的坏 token 被判成"成功"
+
+`tests/e2e_single/read_err.f`：`read(str, *, err=10) val1, val2`，
+`str = '20. *'`，第二个字段不是数字，**期望走 `err=`**。
+
+列表分支的错误判定原来依赖 `feof`：
+
+```cpp
+else if (n == 0 && !feof(fp)) read_error = true;
+```
+
+旧 `fscanf` 失败时**不消费**字符，所以从来到不了 EOF，`!feof` 恒成立。
+我把"取一个 token"接上去之后，读 `*` 会一路消费到缓冲区末尾 → `feof` 为真
+→ `!feof` **把它挡掉了** → 判定成功。
+
+**修法**：区分"根本没取到 token"（仍是 `!feof`）与"取到了但解析失败"
+（直接 `read_error = true`，与新 token 读取是否撞到 EOF 无关）。
+
+#### (b) `open_replace` —— 逐条记录的读没有跨换行
+
+`tests/e2e_single/open_replace.f`：写三条记录（304/305/306）再
+`READ(10,*) r1` / `r2` / `r3` 逐条读回。
+
+list-directed WRITE 每条记录**padding 到固定宽度**，所以第一条读完时流停在
+该记录末尾的空白处；下一条 READ 必须**跨过换行**去下一条记录取值。
+旧 `fscanf("%lf")` 自带这个行为（它会跳过包括换行在内的前导空白），而我的
+`read_list_token` 前导跳过只认空格/制表符 → 把 `"\n"` 当成下一个 token →
+解析失败 → `r2=0`、`r3=305`。
+
+**修法**：前导空白跳过**包含换行**（`' '`/`\t`/`\n`/`\r`）—— 这就是
+"当前记录读完就取下一记录"的 list-directed 语义。
+
+**测试**（`tests/unit/test_list_directed_d_exponent.py`，现 5 条）：
+
+* `..._bad_token_at_the_end_of_the_record_is_still_an_error` —— **(a) 的守卫，
+  在 HEAD 上真红**（HEAD 打印 `OK`，应为 `ERR`）；
+* `..._successive_reads_cross_record_boundaries` —— **(b) 的护栏。注意它
+  在 HEAD 上是绿的**（HEAD 的 `fscanf` 本就跨记录），它拦的是"取 token 再
+  解析"这一实现丢掉了该行为 —— 我那个中间版本上它是红的。两条性质不同，
+  不应混称"红测试"。
+* 3 个 stem × 4 配置现 **12/12 PASS**；两个修复都在我未提交的版本里。
+
+#### 并发教训（第三次同类）
+
+门禁跑到 30 分钟仍停在 TEST 1，查明是**我自己留下的孤儿进程**：先前那次
+`sleep`/`ctest -I 96,215` 被 `pkill` 时只杀掉了 `ctest` 与 `xeigtstd`，
+**复数精度的 `xeigtstc/xeigtstz`（cbal/cgbal/zbal）成了孤儿**（PPID=1），
+8 个进程各烧了 45 分钟 CPU，与门禁抢核（load 一度 59–74）。
+`gap_unf_cpp_write_clobbers_fortran_variant` 的 DIFF 即由此而来（清掉后
+4/4 PASS）。**教训**：杀一批测试要用 `killpg`/按二进制名杀全，不能只杀
+父进程；判结果前先确认没有残留进程。

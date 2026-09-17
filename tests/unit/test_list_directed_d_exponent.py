@@ -133,6 +133,43 @@ ADVANCE_PROG = """\
       END
 """
 
+# 一条记录一个值：写三条记录，再逐条读回（list-directed WRITE 每条记录
+# 会 padding 到固定宽度，所以第一条读完时流停在该记录的空白处）。
+RECORD_PROG = """\
+      PROGRAM LDREC
+      IMPLICIT NONE
+      INTEGER R1, R2, R3
+      OPEN(UNIT=10, STATUS='replace', FILE='ldrec_tmp.txt')
+      WRITE(10,*) 304
+      WRITE(10,*) 305
+      WRITE(10,*) 306
+      CLOSE(10)
+      OPEN(UNIT=10, STATUS='old', FILE='ldrec_tmp.txt')
+      READ(10,*) R1
+      READ(10,*) R2
+      READ(10,*) R3
+      CLOSE(10)
+      PRINT '(A,3(1X,I0))', 'R', R1, R2, R3
+      END
+"""
+
+# 内部文件的 list-directed 读 + err=：记录末尾放一个坏 token（见测试说明）。
+INTERNAL_ERR_PROG = """\
+      PROGRAM LDINERR
+      IMPLICIT NONE
+      CHARACTER*5 STR
+      REAL V1, V2
+      STR = '20. *'
+      V1 = -1.0
+      V2 = -2.0
+      READ(STR, *, ERR=10) V1, V2
+      PRINT '(A)', 'OK'
+      GOTO 20
+   10 PRINT '(A)', 'ERR'
+   20 CONTINUE
+      END
+"""
+
 # dbal.in 的头两行 + 第一个算例（D 指数原文）+ 终止的 0。
 LOOP_INPUT = """\
   5
@@ -177,13 +214,18 @@ def _build_generated(src_text: str, tmp: Path, tag: str):
 
 
 def _run_with(exe: Path, stdin_text: str, tmp: Path, timeout=20):
-    """Run *exe* on *stdin_text*; a hang fails loudly instead of hanging."""
+    """Run *exe* on *stdin_text*; a hang fails loudly instead of hanging.
+
+    Runs in *exe*'s own directory: the generated programs open scratch files
+    by relative name (`ldrec_tmp.txt`), which must not land in the repo.
+    """
     inp = tmp / f"{exe.name}.in"
     inp.write_text(stdin_text)
     try:
         with open(inp) as fh:
             return subprocess.run([str(exe)], stdin=fh, capture_output=True,
-                                  text=True, timeout=timeout)
+                                  text=True, timeout=timeout,
+                                  cwd=str(exe.parent))
     except subprocess.TimeoutExpired:
         pytest.fail(
             f"`{exe.name}` 没有终止（{timeout}s 超时）—— 这正是挂起的形状：\n"
@@ -257,6 +299,10 @@ def test_a_failed_conversion_still_advances_the_stream(tmp_path):
     **流一定会前进**：两个 `READ(5,*)` 分别对着一个坏 token 和一个 `0`，
     第二次必须读到 `0`（说明第一个坏 token 被吃掉了），而不是永远卡在
     第一个 token 上、把 `0` 也读成非零。
+
+    **注意这条用的是外部单元**（`fp != nullptr`）。内部文件走的是另一条
+    路径（`fmemopen`），那里"坏 token 恰好是记录最后一个"时曾经被判成功
+    —— 见下条。
     """
     gen = _build_generated(ADVANCE_PROG, tmp_path, "ldadv")
     out = _run_with(gen, "XYZ\n0\n", tmp_path, timeout=20)
@@ -264,6 +310,59 @@ def test_a_failed_conversion_still_advances_the_stream(tmp_path):
     assert "ZERO2" in out.stdout, (
         "坏 token 没被消费：第二次 READ 仍停在同一个 token 上，流没有前进\n"
         "（这正是 `fscanf` 失败时不消费字符导致挂起的机制）：\n" + out.stdout)
+
+
+def test_successive_reads_cross_record_boundaries(tmp_path):
+    """反向红线：**一条记录一个值**的读法必须依次得到各记录的值。
+
+    `READ(10,*) r1` / `READ(10,*) r2` / `READ(10,*) r3` 是 LAPACK 测试与
+    用户代码里最常见的读法：每个 READ 是一条记录。第一条读完时流停在
+    **该记录末尾的空白**（写出侧每条记录都 padding 到固定宽度），所以
+    下一条 READ 必须**跨过换行**去下一条记录取值 —— 停在新行上会把 `"\\n"`
+    当成下一个 token、解析失败。
+
+    语料事实：`tests/e2e_single/open_replace.f`（门禁 TEST 1 的另一个 DIFF）。
+    旧实现用 `fscanf("%lf")`，它本来就会跳过换行；换成"先取 token 再解析"
+    之后必须显式保留这个行为。
+    """
+    gen = _build_generated(RECORD_PROG, tmp_path, "ldrec")
+    out = _run_with(gen, "", tmp_path, timeout=20)
+    assert out.returncode == 0, out.stderr[:600]
+    got = out.stdout.split()
+    # `PRINT '(A,3(1X,I0))', 'R', r1, r2, r3` → "R 304 305 306"
+    assert got[1:] == ["304", "305", "306"], (
+        "逐条记录的 READ 没有跨过换行：\n"
+        "  期望 304 305 306（写出去的就是这三个）\n"
+        f"  实得 {out.stdout!r}")
+
+
+def test_a_bad_token_at_the_end_of_the_record_is_still_an_error(tmp_path):
+    """`err=` 分支：**记录末尾**的坏 token 也必须算错误。
+
+    这是上面那条**够不到**的一条代码路径（外部单元 vs 内部文件），也是
+    我第一版修复漏掉、被门禁抓出来的：
+
+    `read(str, *, err=10) val1, val2`，`str = '20. *'`。第二个字段是 `*`，
+    不是数字 —— 期望走 `err=`。第一版把"取一个 token 再解析"接上去之后，
+    读 `*` 会**一路消费到缓冲区末尾**，于是 `feof()` 为真；而列表分支的
+    守卫是
+
+    ```cpp
+    else if (n == 0 && !feof(fp)) read_error = true;
+    ```
+
+    `!feof` 把它挡掉了 → 判定成功 → 打了 FAILURE 分支。旧的 `fscanf` 失败
+    时**不消费**字符，所以从来到不了 EOF，这个前提被我的改动破坏了。
+
+    语料事实：`tests/e2e_single/read_err.f`（门禁 TEST 1 的 3 个 DIFF 之一）。
+    """
+    gen = _build_generated(INTERNAL_ERR_PROG, tmp_path, "ldinterr")
+    out = _run_with(gen, "20. *\n", tmp_path, timeout=20)
+    assert out.returncode == 0, out.stderr[:600]
+    assert "ERR" in out.stdout, (
+        "记录末尾的坏 token 必须走 `err=` 分支（旧的 `!feof` 守卫会把它\n"
+        "误判为成功，因为 token 读取把流带到了 EOF）：\n" + out.stdout)
+    assert "OK" not in out.stdout, out.stdout
 
 
 if __name__ == "__main__":

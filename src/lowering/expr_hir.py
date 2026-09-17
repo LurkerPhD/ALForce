@@ -3391,7 +3391,22 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
                         # decays to the flat-storage data pointer.
                         args_with_len.append(arg_expr)
                     else:
-                        args_with_len.append(CppDataRef(inner=arg_expr))
+                        # ``f2c_arg``, not a bare ``.data()``: this is the
+                        # expression form of the same wrapping, and the
+                        # actual may be a CONST view — an implied-DO lambda
+                        # captures BY VALUE, so the copy inside the closure
+                        # is const and ``arr::data()`` then returns
+                        # ``const T*``, which the callee's ``void*`` slot
+                        # cannot bind:
+                        #
+                        #   BANDIT_MODULE.cpp:3455: error: invalid
+                        #     conversion from 'const void*' to 'void*'
+                        #
+                        # Stripping cv-qualifiers is what ``f2c_arg`` is for;
+                        # the CHARACTER and slice arms below already use it.
+                        args_with_len.append(CppF2CArg(
+                            inner=arg_expr,
+                            int_width=ctx.int_width, real_width=ctx.real_width))
                 else:
                     # Array element/slice → f2c_arg (pass by address).
                     # A USE-imported module ALLOCATABLE/POINTER slice

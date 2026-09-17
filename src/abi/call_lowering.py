@@ -172,7 +172,29 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         elif is_bare_c_array:
             wrapped = arg_expr
         else:
-            wrapped = CppDataRef(inner=arg_expr)
+            # ``f2c_arg``, not a bare ``.data()``: the actual may be a
+            # CONST view, and ``arr::data()`` has a const overload returning
+            # ``const T*``, which the callee's ``void*`` slot cannot bind.
+            # A const view is not an edge case — it is what an implied-DO
+            # lambda produces, because ``[=]`` captures BY VALUE and the
+            # copy inside the closure is const:
+            #
+            #   BANDIT_MODULE.cpp:3455: error: invalid conversion from
+            #     'const void*' to 'void*'
+            #   f2c::ido(1, nn, [=](f2c_i4 i){ return std::make_tuple(
+            #     int_[(i - 1)], i, F2C_ABI_MODULE(bandit_module, intern)(
+            #       f2c_arg(int_[(i - 1)]), inv.data(), ...)); });
+            #
+            # Stripping cv-qualifiers is exactly what ``f2c_arg`` is for,
+            # and the CHARACTER arm below has always used it for this reason
+            # (see ``_wrap_char_star_lvalue``'s is_const_lvalue branch).  The
+            # array arm skipped it because until assumed-size dummies also
+            # bound as ``f2c::arr`` these actuals never reached ``.data()``:
+            # in BANDIT_MODULE.f's IGNOR they went as raw ``f2c_i4*``
+            # (6 call sites before that change, 17 after), and a raw pointer
+            # carries no const for the copy to add.
+            wrapped = CppF2CArg(inner=arg_expr,
+                                int_width=int_width, real_width=real_width)
         # A whole CHARACTER array actual carries a hidden ELEMENT length
         # slot (the Fortran ABI passes a string length after every
         # CHARACTER argument, array actuals included — see

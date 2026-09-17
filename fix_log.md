@@ -2142,3 +2142,53 @@ for func_name, param_indexes in result.items():
 * 语料实测：三份同名单元现在都拿到 `f2c_i4 _f2c_len_subnam`（修前是
   `f2c_i4 _f2c_len__extra_14`）。
 * 全量单测 1375 passed / 0 failed。
+
+---
+
+## R36 — 已修：A 步引入的回归 —— const 副本的数组实参绑不上 `void*`
+
+**症状**（门禁 TEST 4 MYSTRAN 失败，唯一一条）：
+```
+MYSTRAN/Source/Modules/BANDIT/BANDIT_MODULE.cpp:3455: error:
+  invalid conversion from 'const void*' to 'void*' [-fpermissive]
+  ... f2c::ido(1, nn, [=](f2c_i4 i){ return std::make_tuple(
+        int_[(i-1)], i, F2C_ABI_MODULE(bandit_module, intern)(
+          f2c_arg(int_[(i-1)]), inv.data(), ...)); });
+```
+
+**这是 A 步（`97c0d79e`）引入的回归，而 A 步当时只跑了错误普查、没跑门禁** ——
+只看"错误数下降"会把新引入的错误掩盖在总数里。实测对比（同一份
+`BANDIT_MODULE.f`，同一套语料）：
+
+| | 假定大小哑元的调用点 | 编译 |
+|---|---|---|
+| `97c0d79e~1`（pre-A） | 6 处 `.data()` | **0 错误** |
+| HEAD | 17 处 `.data()` | **1 错误** |
+
+**根因**：`[=]` 按值捕获 → lambda 体内的数组是 **const 副本** →
+`arr::data()` 命中 `const T* data() const` → `const f2c_i4*` 绑不上 `void*`。
+pre-A 不出错是因为 `IGNOR` 里那些 `INT(*)`/`LIST(*)`/`ILD(*)`/`INV(...)`
+在假定大小哑元还是裸指针时走的是 `f2c_arg(arr)`（它自己 `const_cast`），
+`97c0d79e` 把假定大小也统一成 `f2c::arr` 之后，这些调用点**第一次开始
+走 `.data()`**，于是 const 被引入了。
+
+**修法**：取数据指针交给 void* ABI 的地方一律走 **`f2c_arg`** —— 它存在的
+理由就是剥 cv 限定（`f2c_has_data_ptr` 重载内部就 `const_cast`），CHARACTER
+的 `is_const_lvalue` 分支早就这么做了。这个假设在 A 步里被改了**四份拷贝**，
+本次把剩下两份（`call_lowering.wrap_call_arg` 的 array 分支、
+`expr_hir._collect_call_arg_exprs` 的数组分支）补齐。
+
+**我自己在修的过程中犯了一个错，被测试当场抓住**：第一版写成
+`f2c_arg(p.data())`。`p.data()` 是 `f2c_i4*`，**没有 `.data()` 成员**，于是
+命中 `f2c_arg` 的**标量**重载 → 返回**指针临时量的地址**，而不是数据地址。
+两个与 gfortran 逐值比对的测试立刻报"值不一致"。改成 `f2c_arg(p)` 即正确。
+**教训**：只做"能不能编译"的断言会放过这个 —— 编译完全通过，值是错的。
+
+**验证**：
+* 红测试 `tests/unit/test_const_captured_array_actual.py` —— 真实语料
+  （整份 `BANDIT_MODULE.f` 转换 + `g++ -fsyntax-only`），修前红、修后绿；
+  外加一条表示测试（const 的 `f2c::arr` 走 `f2c_arg` 必须能过）。
+* 两个原本报"值不一致"的数值测试（`test_assumed_size_binds_as_arr`、
+  `test_local_array_no_heap`）在改成 `f2c_arg(p)` 后转绿 —— 它们正是抓住
+  第一版错误修法的那道网。
+* 全量单测 1377 passed / 0 failed。

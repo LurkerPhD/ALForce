@@ -56,23 +56,44 @@ class TestScalar:
 # ── array ───────────────────────────────────────────────────────
 
 class TestArray:
-    def test_data_ref(self):
-        wrapped, _, tc, second = wrap_call_arg("array", _cv("a"))
-        assert isinstance(wrapped, CppDataRef)
-        assert wrapped.render() == "a.data()"
+    def test_array_actual_goes_through_f2c_arg(self):
+        """An array actual must reach the void* slot through ``f2c_arg``.
 
-    def test_assumed_size_actual_goes_through_data(self):
+        Not a bare ``a.data()``: the actual may be a CONST view, and
+        ``arr::data()`` has a const overload returning ``const T*``, which
+        the callee's ``void*`` cannot bind.  A const view is not an edge
+        case — ``[=]`` captures BY VALUE, so an implied-DO lambda's copy of
+        the array is const:
+
+            BANDIT_MODULE.cpp:3455: error: invalid conversion from
+              'const void*' to 'void*'
+            f2c::ido(1, nn, [=](f2c_i4 i){ return std::make_tuple(...,
+              F2C_ABI_MODULE(bandit_module, intern)(f2c_arg(int_[(i - 1)]),
+                inv.data(), ...)); });
+
+        ``f2c_arg`` is the runtime's const-safe void* adapter and already
+        dispatches on ``f2c_has_data_ptr`` — so it takes the ARRAY, never
+        ``.data()``.  Passing ``.data()`` would select the SCALAR overload
+        (a pointer has no ``.data()`` member), returning the address of the
+        pointer temporary instead of the data — a silent wrong answer that
+        only a value comparison against gfortran catches.
+        """
+        wrapped, _, tc, second = wrap_call_arg("array", _cv("a"))
+        assert isinstance(wrapped, CppF2CArg)
+        assert wrapped.render() == "f2c_arg(a)"
+
+    def test_assumed_size_actual_goes_through_f2c_arg(self):
         # is_raw_ptr marks an ASSUMED-SIZE actual.  It used to mean "already a
         # raw T* — pass it through", because the ABI deref block restored such
         # a dummy as a raw pointer.  It now binds as a non-owning f2c::arr
-        # like every other array dummy, so the actual must reach the callee's
-        # void* through .data(); passing it through is what stopped compiling:
+        # like every other array dummy, so it needs the same wrapping; passing
+        # it through is what stopped compiling:
         #
         #   sbdsvdx.cpp:153: error: cannot convert 'f2c::arr<float, 1>' to 'void*'
         #     i = F2C_ABI_PROC(isamax)(f2c_arg(n), d, f2c_arg(f2c_i4(1)));
         wrapped, _, tc, second = wrap_call_arg("array", _cv("p"), is_raw_ptr=True)
         assert wrapped is not None
-        assert wrapped.render() == "p.data()"
+        assert wrapped.render() == "f2c_arg(p)"
 
 
 # ── literal ─────────────────────────────────────────────────────

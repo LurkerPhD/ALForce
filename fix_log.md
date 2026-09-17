@@ -2842,3 +2842,58 @@ nthreads = F2C_ABI_PROC(omp_get_num_threads)();   // 本应整块消失
 **教训**：我先前用"实测语料里没有这个形状"支撑一个假设，但**没查全**
 ——`grep "#if.*defined"` 我只看了一种拼写。这正是
 `measure-the-input-you-think-you-are-measuring` 的同型错误。
+
+---
+
+## R46 — `EXPONENT` 与 `IEEE_SUPPORT_*` 被当外部过程（eddM2 链接失败）
+
+**进展**：eddM2 编译 **7031/7045 全过** —— `omp_*` 与 `unterminated #if`
+都消失了（R45 生效）。**只剩 2 类未定义符号**：
+
+```
+24 `ieee_support_nan_'   24 `ieee_support_inf_'   10+2 `exponent_'
+```
+
+**共同根因：Fortran 标准内建没被识别为内建，于是走用户过程调用。**
+
+### R46a — `EXPONENT`
+
+`EXPONENT` 只在 `INTEGER_RETURNING_INTRINSICS`（**"返回什么类型"**的表），
+**不在 `FORTRAN_INTRINSIC_TO_C` / `INTRINSIC_NAMES`**（**"这是不是内建"**的
+判据）→ `is_intrinsic=False` → 发 `F2C_ABI_PROC(exponent)(...)`。
+
+**`INTRINSIC` 属性声明不是原因** —— 受控实测：**去掉声明同样错**。
+
+**修法**：加运行期 `f2c::exponent`（`frexp` 的指数）+ 登记
+`"EXPONENT": "f2c::exponent<f2c_i{w}>"`。Fortran 规定 `EXPONENT(X)` 返回 e 使
+`X = f * 2**e` 且 `0.5 <= |f| < 1`（F2018 16.9.75），正是 `frexp` 的指数 ——
+**逐例对照 gfortran 验证**（含负号与量级）：
+
+```
+(1.0)=1 (0.5)=0 (2.0)=2 (0.75)=0 (8.0)=4 (0.125)=-2 (-3.0)=2 (0.0)=0
+```
+
+### R46b — `IEEE_SUPPORT_INF/NAN`
+
+经 `USE, INTRINSIC :: IEEE_ARITHMETIC` 引入，gfortran 给**模块 mangled 名**
+（`__ieee_arithmetic_MOD_ieee_support_inf_4`），deepf2c 发射的裸
+`ieee_support_inf_` **不存在于任何地方**。
+
+它们是 **INQUIRY 过程**：问处理器是否支持该类值，标准允许答案为编译期常量
+（F2018 16.11.11）。所有目标都支持，所以**恒为 `.TRUE.`** ——
+**gfortran 自己也折成常量**（`-O0` 实测，不是优化产物）。
+
+**修法**：加运行期 `f2c::ieee_support_{inf,nan}`（`f2c_l4(-1)`）+ 登记到
+`FORTRAN_INTRINSIC_TO_C` 里 IEEE_ARITHMETIC 过程那一段（`IEEE_VALUE` /
+`IEEE_IS_NAN` 已有先例）。
+
+**途中我犯的一个错误**：编辑 `intrinsics.py` 时把 `IDNINT` 那一行**连带删掉了**
+（我的 old_string 含它），`git diff --stat` 显示 `-1` 时发现并立即恢复。
+教训：改表时 `old_string` 只应含要改的那一行。
+
+**验证**：
+* `tests/unit/test_exponent_intrinsic_is_inlined.py`（5 条）：语义红线
+  （逐例对照 gfortran）、两处真实语料、**反向红线**
+  （用户 `EXTERNAL :: exponent` 过程不被劫持）。
+* **红测试属性已验证**：回退 `src/` 后 2 failed（反向红线仍通过）。
+* 真实语料 `strsyl3.f` 与 `ieeeck.f` 均编译通过。

@@ -128,6 +128,24 @@ inline f2c_r8 aint_double(f2c_r8 a) { return std::trunc(a); }
 inline f2c_r4   anint_real  (f2c_r4 a)   { return std::round(a); }
 inline f2c_r8 anint_double(f2c_r8 a) { return std::round(a); }
 
+// ── EXPONENT(x) — the exponent part of x, as an INTEGER ───────
+//
+// Fortran: ``EXPONENT(X)`` returns the exponent e such that X = f * 2**e
+// with 0.5 <= |f| < 1 (F2018 16.9.75).  That is exactly C's ``frexp``
+// exponent, verified against gfortran for both signs and for denormal-ish
+// magnitudes: EXPONENT(1.0)=1, (0.5)=0, (2.0)=2, (0.75)=0, (8.0)=4,
+// (0.125)=-2, (-3.0)=2, (0.0)=0.
+//
+// The result kind is the DEFAULT integer (it is an INTEGER-returning
+// inquiry, like LEN/NINT), so the generator names the width —
+// ``f2c::exponent<f2c_i4>(x)`` — rather than the runtime fixing it.
+template <typename R, typename X>
+inline R exponent(X a) {
+    int e = 0;
+    std::frexp(static_cast<double>(a), &e);
+    return static_cast<R>(e);
+}
+
 // Generic anint overloads (called by generated code via "f2c::anint")
 inline f2c_r4   anint(f2c_r4 a)         { return anint_real(a); }
 inline f2c_r8 anint(f2c_r8 a)       { return anint_double(a); }
@@ -1045,5 +1063,31 @@ template<typename T>
 inline f2c_l4 ieee_is_nan(T x) {
     return f2c_l4(std::isnan(x) ? -1 : 0);
 }
+
+// ── IEEE_SUPPORT_* — does the processor support the feature ───
+//
+// `IEEE_SUPPORT_INF(X)` / `IEEE_SUPPORT_NAN(X)` are INQUIRY procedures of
+// the intrinsic module IEEE_ARITHMETIC: they ask whether the processor
+// supports that class of value, and the standard lets the answer be a
+// constant known at compile time (F2018 16.11.11).  Every target deepf2c
+// emits for has IEEE infinities and NaNs, so the answer is TRUE — which is
+// also what gfortran itself folds them to (measured at -O0, so not merely
+// an optimisation).
+//
+// They are NOT in FORTRAN_INTRINSIC_TO_C: they arrive through
+// `USE, INTRINSIC :: IEEE_ARITHMETIC`, so gfortran gives them MODULE-mangled
+// linker names (`__ieee_arithmetic_MOD_ieee_support_inf_4`).  Emitting the
+// plain Fortran spelling instead produced `ieee_support_inf_`, a symbol that
+// exists nowhere — the link failure this fixes (SRC/ieeeck.cpp).
+//
+// The result is a DEFAULT LOGICAL (f2c_l4, -1 for true).
+inline f2c_l4 ieee_support_inf(const f2c_r4&)  { return f2c_l4(-1); }
+inline f2c_l4 ieee_support_inf(const f2c_r8&)  { return f2c_l4(-1); }
+inline f2c_l4 ieee_support_inf(const f2c_c8&)  { return f2c_l4(-1); }
+inline f2c_l4 ieee_support_inf(const f2c_c16&) { return f2c_l4(-1); }
+inline f2c_l4 ieee_support_nan(const f2c_r4&)  { return f2c_l4(-1); }
+inline f2c_l4 ieee_support_nan(const f2c_r8&)  { return f2c_l4(-1); }
+inline f2c_l4 ieee_support_nan(const f2c_c8&)  { return f2c_l4(-1); }
+inline f2c_l4 ieee_support_nan(const f2c_c16&) { return f2c_l4(-1); }
 
 } // namespace f2c

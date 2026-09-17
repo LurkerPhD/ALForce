@@ -164,6 +164,11 @@ FORTRAN_INTRINSIC_TO_C = {
     # result appears nowhere in the arguments, so the caller names the width.
     "NINT":   "f2c::nint<f2c_i{w}>",
     "IDNINT": "f2c::nint<f2c_i{w}>",
+    # EXPONENT(X) returns the DEFAULT integer kind — like NINT/LEN, the
+    # result kind appears nowhere in the argument, so the caller names the
+    # width.  The runtime body is frexp's exponent (verified equal to
+    # gfortran's EXPONENT for both signs and magnitudes).
+    "EXPONENT": "f2c::exponent<f2c_i{w}>",
     # LEN returns the DEFAULT integer kind — 8 bytes under -i8 — and the
     # result appears nowhere in the argument list, so the caller (which knows
     # the file's width) names it explicitly.  A 4-byte result handed to a
@@ -272,6 +277,16 @@ FORTRAN_INTRINSIC_TO_C = {
     # ── IEEE_ARITHMETIC intrinsic-module procedures (USE, INTRINSIC :: ...) ──
     "IEEE_VALUE":  "f2c::ieee_value",
     "IEEE_IS_NAN": "f2c::ieee_is_nan",
+    # IEEE_SUPPORT_INF/NAN are INQUIRY procedures: they ask whether the
+    # processor supports that class of value.  Every target deepf2c emits
+    # for does, so the runtime answers TRUE — which is also what gfortran
+    # folds them to (measured at -O0, so not an optimisation artefact).
+    # They arrive via `USE, INTRINSIC :: IEEE_ARITHMETIC`, so a plain
+    # spelling emitted `ieee_support_inf_`, a symbol that exists nowhere
+    # (gfortran gives module procedures MODULE-mangled names) — the link
+    # failure in SRC/ieeeck.cpp.
+    "IEEE_SUPPORT_INF": "f2c::ieee_support_inf",
+    "IEEE_SUPPORT_NAN": "f2c::ieee_support_nan",
     "SYSTEM":  "f2c::system",
     "IARGC": "f2c::iargc<f2c_i{w}>",
     "RAND":    "f2c::rand",

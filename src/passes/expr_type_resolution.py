@@ -78,15 +78,18 @@ def _cached_fields(t: type) -> tuple:
 
 
 def _promote(lt: Optional[CppType], rt: Optional[CppType]) -> Optional[CppType]:
-    """Fortran arithmetic result kind (F2018 10.1.5 + gfortran empirical).
+    """Fortran arithmetic result TYPE (F2018 10.1.5 + gfortran empirical).
 
     Rules (verified against gfortran for the complex/real boundary):
     - same type           → that type
     - integer + integer   → the wider kind
     - integer + real      → the real kind
     - real + real         → the wider kind
-    - complex + real      → the REAL operand's kind (gfortran KIND(C4+R8)=8,
-      KIND(C8+R4)=8 — the complex result inherits the real precision)
+    - complex + real      → a COMPLEX whose component takes the wider of the
+      two widths (gfortran: KIND(C4+R8)=8, KIND(C8+R4)=8 — the complex result
+      inherits the real precision).  The result is a complex even when the
+      real operand is the wider one: only the KIND is taken from the real, not
+      the type.
     - complex + complex   → the wider kind
 
     Conservative: unknown kinds (None / non-arithmetic) yield None rather
@@ -110,11 +113,19 @@ def _promote(lt: Optional[CppType], rt: Optional[CppType]) -> Optional[CppType]:
     lk, rk = _kind_of(lt), _kind_of(rt)
     if lk == 0 or rk == 0:
         return None
-    # complex + real → the real operand's kind (gfortran empirical).
+    # complex + real → a COMPLEX of the real operand's component kind
+    # (gfortran empirical).  Only the KIND comes from the real operand; the
+    # result stays complex.  Returning the real operand's type here made every
+    # mixed complex/real expression look real, so `(X/S)` was typed `f2c_r4`
+    # and an enclosing generic SQRT saw a real operand and emitted std::sqrt —
+    # in clahqr's `SQRT((X/S)**2 + (U/S)**2)` that produced NaN and the
+    # complex QR iteration never converged (R52 follow-up).
     if lk == 3 and rk == 2:
-        return rt
+        return _complex_of_width(max(_component_width(lt),
+                                     getattr(rt, 'size', 0)))
     if lk == 2 and rk == 3:
-        return lt
+        return _complex_of_width(max(getattr(lt, 'size', 0),
+                                     _component_width(rt)))
     # integer + real → the real kind.
     if lk == 1 and rk == 2:
         return rt
@@ -122,6 +133,27 @@ def _promote(lt: Optional[CppType], rt: Optional[CppType]) -> Optional[CppType]:
         return lt
     # complex + complex / real + real / integer + integer → wider kind.
     return lt if getattr(lt, 'size', 0) >= getattr(rt, 'size', 0) else rt
+
+
+def _component_width(complex_type: CppType) -> int:
+    """Component width in bytes of a COMPLEX type.
+
+    The runtime complex type's NAME carries the complex total (f2c_c8 = two
+    4-byte reals), so the component is half the size; ``size`` is authoritative
+    when it is set, and halving is the fallback for a type built without one.
+    """
+    from src.intrinsics import _COMPLEX_COMPONENT_WIDTH
+    by_name = _COMPLEX_COMPONENT_WIDTH.get(getattr(complex_type, 'name', ''))
+    if by_name is not None:
+        return by_name
+    return max(1, getattr(complex_type, 'size', 0) // 2)
+
+
+def _complex_of_width(component_width: int) -> CppType:
+    """A COMPLEX whose component is *component_width* bytes."""
+    from src.intrinsics import complex_type_name
+    return CppFundamentalType(complex_type_name(component_width),
+                              component_width * 2)
 
 
 class ExprTypeResolutionPass(Pass):

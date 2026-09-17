@@ -403,6 +403,27 @@ REDUCTION_TYPE_INTRINSICS = frozenset({"MAX", "MIN"})
 _COMPLEX_COMPONENT_WIDTH = {"f2c_c8": 4, "f2c_c16": 8, "f2c_c32": 16}
 
 
+def complex_type_name(component_width: int) -> str:
+    """The runtime COMPLEX type whose COMPONENT is *component_width* bytes.
+
+    The inverse of ``_COMPLEX_COMPONENT_WIDTH``, defined next to it so the two
+    cannot drift.  Needed wherever a complex is CONSTRUCTED from a result kind
+    rather than read off an operand — arithmetic promotion is the case that
+    matters: ``complex ⊕ real`` yields a complex whose component takes the
+    real operand's kind (gfortran: KIND(c4/r8)=8, KIND(c8/r4)=8), so the
+    result must be rebuilt as a complex of that width rather than handed back
+    as the real operand's type.
+
+    Falls back to ``f2c_c8`` for an unknown width: a caller that has a numeric
+    kind in hand always has one of the three, and a wrong-but-valid type is
+    better than an unnameable one.
+    """
+    for _name, _w in _COMPLEX_COMPONENT_WIDTH.items():
+        if _w == component_width:
+            return _name
+    return "f2c_c8"
+
+
 def conversion_cast_width(fortran_name: str, operand_cpp_name: "Optional[str]",
                           real_width: int) -> "Optional[int]":
     """Target width of a kind-less conversion intrinsic, or None.

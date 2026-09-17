@@ -31,15 +31,29 @@ class TestPromote:
 
     def test_complex_real_keeps_real_kind(self):
         # gfortran empirical: KIND(C4+R8)=8, KIND(C8+R4)=8 — the complex
-        # result inherits the REAL operand's kind (F2018 10.1.5 boundary).
+        # result takes the REAL operand's KIND.
+        #
+        # But KIND is the COMPONENT width, not the type: gfortran reports
+        # `c4+r8` as KIND 8 and the result is still a COMPLEX (verified:
+        # `print *, KIND(c4+r8)` prints 8, and assigning it to a complex
+        # succeeds while `c4+r8` used where a real is required is a type
+        # error).  Returning the real operand's TYPE here — which this test
+        # used to assert — is what made `SQRT((X/S)**2 + (U/S)**2)` in
+        # clahqr emit std::sqrt on a complex and produce NaN (R52 follow-up).
         c = CppFundamentalType("f2c_c8", 8)
         r4 = CppFundamentalType("f2c_r4", 4)
         r8 = CppFundamentalType("f2c_r8", 8)
         c8 = CppFundamentalType("f2c_c16", 16)
-        assert _promote(r4, c) == r4      # complex4 + real4 → real4
-        assert _promote(c, r8) == r8      # complex4 + real8 → real8
-        assert _promote(r4, c8) == r4     # complex8 + real4 → real4
-        assert _promote(c8, r8) == r8     # complex8 + real8 → real8
+        # complex4 + real4 → complex4  (component stays 4)
+        assert _promote(r4, c) == c
+        # complex4 + real8 → complex8  (component widens to 8, still COMPLEX)
+        assert _promote(c, r8) == c8
+        # complex8 + real4 → complex8
+        assert _promote(r4, c8) == c8
+        # complex8 + real8 → complex8
+        assert _promote(c8, r8) == c8
+        # The result must never be the bare real operand's type.
+        assert _promote(c, r8) != r8
 
     def test_complex_complex_wider_kind(self):
         c4 = CppFundamentalType("f2c_c8", 8)

@@ -53,6 +53,36 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
 DEFAULT_BUILD_DIR = PROJECT_ROOT / "build_lapack"
 
+# The ctest worker count, PINNED.  This number is part of the measurement, not
+# a convenience knob: the suite's wall time is compared against the recorded
+# pure-Fortran reference, and a run at a different width measures a different
+# machine shape (the suite is CPU-bound and its drivers contend).  Recording a
+# baseline at one width and comparing against a run at another silently
+# invalidates the ratio — the exact failure mode `--repeat`/median reporting
+# exists to avoid.
+#
+# So the default is a constant rather than "however many cores this box has",
+# `--jobs` stays available for deliberate experiments, and the value actually
+# used is PRINTED with every result so a persisted baseline says which width it
+# was measured at and any drift is visible rather than assumed away.
+CTEST_JOBS = 8
+
+# Per-test timeout, derived from the recorded pure-Fortran reference rather
+# than guessed.  Measured at CTEST_JOBS workers on the reference build: the
+# whole 215-test suite takes ~14.7s wall (median of 5 runs), and the SLOWEST
+# single test is `cnep` at ~11.0s.  A hang guard only has to be far enough
+# above "legitimately slow" that it never fires on a real run, while staying
+# near enough that a hang surfaces promptly — the alternative that was here
+# (1800s = plain "half an hour") let ONE hung test hold a worker slot for the
+# full half hour and stretched the gate by minutes for no diagnostic gain.
+#
+# 60s is ~5.5x the slowest reference test and ~4x the whole-suite wall: a
+# generous margin for a loaded machine (ctest counts wall, and the suite is
+# CPU-bound), yet a hang is caught in a minute.  Matching the per-test bound
+# to the process-level one makes the process bound the real cap, so the hang
+# is reported as a timeout rather than as a killed suite.
+PER_TEST_TIMEOUT = 60
+
 # "  REAL                       1630755          0   (0.00%)          0   (0.00%)"
 # "  --> ALL PRECISIONS         5444421          0   (0.00%)          0   (0.00%)"
 # The `--> ` prefix is optional because both spellings occur: per-precision
@@ -66,6 +96,37 @@ _RE_CTEST_TOTAL = re.compile(
     r"(\d+(?:\.\d+)?)%\s+tests passed,\s+(\d+)\s+tests failed out of\s+(\d+)")
 # A section heading that tells LAPACK checks from BLAS checks.
 _RE_SECTION = re.compile(r"^-+\s*(LAPACK|BLAS)\b.*$")
+# Each driver's own closing line: " Total time used =         1.59 seconds".
+# This is the driver's CPU time, self-reported — the piece the corpus-wide
+# total is summed from (see _sum_driver_cpu).
+_RE_DRIVER_TIME = re.compile(r"Total time used =\s*([0-9.]+)\s*seconds")
+
+
+def _sum_driver_cpu(build_dir: Path) -> tuple[float, int]:
+    """``(total CPU seconds, drivers counted)`` across the suite's driver logs.
+
+    Every driver ends by reporting its own ``Total time used = N seconds``.
+    Summed over the run, that is this corpus's load-immune compute aggregate —
+    the LAPACK analogue of the other corpora's ``Benchmark Total CPU time``
+    (ctest's own wall time, by contrast, moves with machine load).
+
+    Only a driver that RAN TO COMPLETION has the line, so a run that hangs or
+    dies part-way sums to less than a clean one.  The caller therefore reports
+    this only alongside the suite's verdict, and the EDD loop records it only
+    for a clean run — a partial total must never be read as a fast run.
+    """
+    total = 0.0
+    seen = 0
+    for out in sorted((build_dir / "TESTING").glob("*.out")):
+        try:
+            text = out.read_text(errors="replace")
+        except OSError:
+            continue
+        found = _RE_DRIVER_TIME.search(text)
+        if found:
+            total += float(found.group(1))
+            seen += 1
+    return round(total, 2), seen
 
 
 def _counts() -> dict:
@@ -138,7 +199,11 @@ def run_suite(build_dir: Path, jobs: int, test_pattern: str | None,
     passed, failed = parse_ctest(out)
     lap, blas = parse_summary(out)
 
+    driver_cpu, drivers = _sum_driver_cpu(build_dir)
+
     result = {
+        "jobs": jobs,
+        "timeout_s": timeout,
         "ctest_passed": passed,
         "ctest_failed": failed,
         "lapack_run": lap["run"],
@@ -148,6 +213,8 @@ def run_suite(build_dir: Path, jobs: int, test_pattern: str | None,
         "blas_numerr": blas["numerr"],
         "blas_otherr": blas["otherr"],
         "elapsed_s": round(elapsed, 2),
+        "driver_cpu_s": driver_cpu,
+        "drivers_timed": drivers,
     }
     result["ok"] = _ok_from(lap, blas, passed, failed)
     return result, out
@@ -217,13 +284,18 @@ def main() -> int:
     ap.add_argument("-x", "--exe", dest="run_target", nargs="?", default=None,
                     help=argparse.SUPPRESS)
     ap.add_argument("-b", "--build-dir", type=Path, default=DEFAULT_BUILD_DIR)
-    ap.add_argument("-j", "--jobs", type=int, default=8)
+    ap.add_argument("-j", "--jobs", type=int, default=CTEST_JOBS,
+                    help=f"ctest workers (PINNED at {CTEST_JOBS}: the reference "
+                         f"baseline was measured there, so a different width is "
+                         f"a different measurement — override only to experiment)")
     ap.add_argument("--test", type=str, default=None,
                     help="ctest -R REGEX (ctest uses regex, not glob: "
                          "'xeigtstd' matches, '.*eigtstd.*' too, but "
                          "'*eigtstd*' matches nothing)")
-    ap.add_argument("--timeout", type=int, default=600,
-                    help="per-test timeout in seconds (default 600)")
+    ap.add_argument("--timeout", type=int, default=PER_TEST_TIMEOUT,
+                    help=f"per-test timeout in seconds (default "
+                         f"{PER_TEST_TIMEOUT}s — ~5.5x the slowest reference "
+                         f"test at -j {CTEST_JOBS}; see PER_TEST_TIMEOUT)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -260,6 +332,22 @@ def main() -> int:
               f"{result['blas_otherr']} other error")
         print(f"ctest: {result['ctest_passed']} passed, "
               f"{result['ctest_failed']} failed")
+        # The corpus-wide compute aggregate, in the spelling the EDD harness's
+        # default `bench_parse_cpu` recognises — so LAPACK reports a total the
+        # same way MYSTRAN / NASTRAN-95 do, instead of falling back to wall
+        # time.  The driver COUNT goes on its own line: the harness parses the
+        # value by splitting on ':', so anything trailing it would break the
+        # float conversion (and silently cost us the CPU total).
+        print(f"drivers timed: {result['drivers_timed']}")
+        print(f"ctest jobs: {result['jobs']}   per-test timeout: "
+              f"{result['timeout_s']}s")
+        # The corpus-wide compute aggregate, in the spelling the EDD harness's
+        # default `bench_parse_cpu` recognises — so LAPACK reports a total the
+        # same way MYSTRAN / NASTRAN-95 do, instead of falling back to wall
+        # time.  The width goes on its own line above: the harness parses the
+        # value by splitting on ':', so anything trailing it would break the
+        # float conversion (and silently cost us the CPU total).
+        print(f"Benchmark Total CPU time: {result['driver_cpu_s']}s")
         print(f"elapsed: {result['elapsed_s']}s")
 
     total = result["ctest_passed"] + result["ctest_failed"]

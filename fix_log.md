@@ -3311,3 +3311,78 @@ _NUMERIC_CLASS_RANK = {"int": 1, "real": 2, "complex": 3}
 ⊆ + 非空 + 反向红线（`SQRT` 不得混进归约集）。
 
 **验证**：全量单测 `1432 passed, 2 xfailed`（2:45）。
+
+---
+
+## R47 — `READ(*,*)` 发射单元 6（`*` 在**输入**位置是 INPUT_UNIT=5）
+
+**语料事实**：`TESTING/EIG/{c,z,d,s}chkdmd.f90`（4 个文件）用
+
+```fortran
+      WRITE(*,*) 'M = '
+      READ(*,*) M
+```
+
+这是真的从 stdin 要输入的驱动（gfortran 下会等你敲 M、N）。
+
+**实测**（同一程序，stdin 给 `1 2 3`）：
+
+```
+源                     gfortran                deepf2c
+READ(*,*) A    →   A=1（读 stdin）      A=0（读了 stdout，什么都没读到）
+READ(5,*) B    →   B=2（读 stdin）      B=2（正确）
+READ(*,*) C    →   C=3（读 stdin）      C=0（同 A）
+WRITE(*,*) A,B,C →  1 2 3               0 2 0
+```
+
+**根因**（解析树已确认，非推断）：
+
+| 源 | 解析出的 `unit` | `fmt` | 发射 |
+|---|---|---|---|
+| `READ(*,*) A` | `'*'` | `'*'` | `f2c::read(6)` ← 错 |
+| `READ(5,*) B` | `5` | `'*'` | `f2c::read(5)` ✓ |
+| `WRITE(*,*) …` | `'*'` | `'*'` | `f2c::write(6)` ✓ |
+
+`io_hir._unit_str` 对 `"*"` **不分 io_type 一律返回 `"6"`**（`io_hir.py:210`），
+而单元位置的 `*` 对输入语句表示 `INPUT_UNIT`、对输出语句表示 `OUTPUT_UNIT`
+（F2018 12.5.6.2）。
+
+**权威早就在**：运行时 `io.h:41` 有 `input_unit = 5` / `output_unit = 6`，
+`ISO_FORTRAN_ENV` 的 `INPUT_UNIT`/`OUTPUT_UNIT` 已映射到它们
+（`intrinsics.py` 的 `INTRINSIC_MODULE_CONSTANTS`），且单元 5 在
+`unit_manager.get_fp` 里预连接 stdin（NASTRAN 混编路径正依赖 `READ(5,…)` 即
+stdin）。**只是单元位置的 `*` 没去问这个权威。**
+
+**修法**（一行，`_unit_str` 增加 io_type 判别）：READ → `f2c::input_unit`，
+WRITE/PRINT → `f2c::output_unit`。文件里 `io_type` 已是既有的判别惯用法。
+
+**为何一直没被门禁抓到**：`tests/` 里**没有任何**用例跨过这条路径
+（`grep -rl "READ(\*, \*)" tests/` 为空）—— 正是记忆
+`gate-samples-must-cross-the-code-path` 说的那种缺口。
+
+**红测试已备**（在作业 tmp，未落库）：
+`tests/unit/test_read_star_unit_is_input_unit.py` —— 发射红线（READ→5、
+WRITE→6 反向）+ 运行红线（与 gfortran 逐值对照，stdin `1 2 3`）。
+
+---
+
+## R53 — `READ *, B`（省略单元）整条被解析丢空
+
+**同一次探针发现，独立缺陷**：`READ` 不带括号时（`READ fmt [, io-list]`，
+F2018 R1214 的第二种形式），解析树给出
+
+```
+{'io_type': 'READ', 'unit': None, 'fmt': '', 'io_list': []}
+```
+
+`fmt` 空 → `io_hir.py:731` 的 `no_format = True` → 发射
+`f2c::read(6).unformatted()`，**并且 `b` 完全不在输出里**
+（`READ *, B` 那行生成代码里没有 `b`）。
+
+**语料影响：0** ——
+`find benchmarks/lapack -name '*.f' -o … | xargs grep -nE '^\s*([0-9]+\s+)?READ\s+[^(]'`
+计数为 0（命中的 16 行全是 `TESTING/*.in` **数据文件**里的英文说明，
+不是 Fortran）。所以这是一个**潜在**缺口，不阻塞语料，暂不修。
+
+**gfortran 语义**（实测）：`READ *, B` 从 stdin 读，即省略的单元 = 5，
+且 `*` 仍是 list-directed。修的时候这两点都要对。

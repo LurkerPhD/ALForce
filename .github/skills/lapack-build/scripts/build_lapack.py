@@ -901,6 +901,14 @@ def main() -> int:
 # edd/bench_hooks.py for the contract and the default (golden-file) shape.
 
 _ORIGIN_STAMP = 'self_verifying.origin'   # marker: the reference build ran green
+_REFERENCE_JSON = 'reference.json'        # the recorded reference measurement
+
+# How many times the reference suite is timed before its median is recorded.
+# MYSTRAN's timebench does the same (Phase B, `--repeat`, median); the reason
+# is the same here: a single wall time on a loaded machine is not a baseline.
+# Measured spread over 5 reference runs: 14.60 / 14.63 / 14.66 / 14.66 /
+# 14.69s — tight, but "tight when I happened to look" is not a recorded fact.
+_REFERENCE_RUNS = 5
 
 
 def bench_argv(env):
@@ -936,7 +944,78 @@ def bench_save_origin(env):
     env.origin_dir.mkdir(parents=True, exist_ok=True)
     (env.origin_dir / _ORIGIN_STAMP).write_text(
         'reference (pure-Fortran) build reported a clean run\n')
+    _record_reference_median(env)
     return 1
+
+
+def _benchmark_script() -> Path:
+    """This corpus's benchmark script, from the sibling skill directory."""
+    return (Path(__file__).resolve().parents[2]
+            / 'lapack-benchmark' / 'scripts' / 'benchmark_lapack.py')
+
+
+def _record_reference_median(env) -> None:
+    """Time the reference suite ``_REFERENCE_RUNS`` times; persist the median.
+
+    The stamp above answers "did the reference run green?" — this answers
+    "how long does it take?", which is what a later C++ run needs in order to
+    say anything about speed.  Recording ONE sample would make that baseline
+    a single observation of a load-sensitive quantity; recording the median of
+    several is the same defence MYSTRAN's timebench uses.
+
+    Diagnostics only: any failure here leaves the stamp (which is what makes
+    the origin usable) in place and records what it could.  Never raises —
+    an unusable reference *timing* must not cost us a usable reference *run*.
+    """
+    script = _benchmark_script()
+    if not script.is_file():
+        return
+    runs, cpu_runs, meta = [], [], {}
+    for _ in range(_REFERENCE_RUNS):
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(script), '-x', str(env.build_dir),
+                 '--json'],
+                capture_output=True, text=True, timeout=env.timeout,
+                cwd=str(PROJECT_ROOT))
+        except (subprocess.TimeoutExpired, OSError):
+            continue
+        try:
+            # --json prints the result object, but the PASS/FAIL summary line
+            # follows it on stdout.  Take the FIRST complete JSON value rather
+            # than assuming the object runs to EOF — a trailing line made
+            # json.loads reject the whole payload (silently, as a skipped run).
+            start = proc.stdout.index('{')
+            payload, _ = json.JSONDecoder().raw_decode(proc.stdout[start:])
+        except (ValueError, json.JSONDecodeError):
+            continue
+        if not payload.get('ok'):
+            continue
+        runs.append(float(payload['elapsed_s']))
+        cpu_runs.append(float(payload.get('driver_cpu_s') or 0.0))
+        meta = {k: payload.get(k) for k in
+                ('jobs', 'timeout_s', 'ctest_passed', 'lapack_run',
+                 'lapack_numerr', 'lapack_otherr', 'blas_run',
+                 'blas_numerr', 'blas_otherr')}
+    if not runs:
+        return
+    def _median(xs: list) -> float:
+        xs = sorted(xs)
+        n = len(xs)
+        return xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2.0
+    record = {
+        'check': str(env.build_dir),
+        'runs': len(runs),
+        'wall_runs_s': runs,
+        'wall_median_s': round(_median(runs), 2),
+        'driver_cpu_median_s': round(_median(cpu_runs), 2),
+        **{k: v for k, v in meta.items() if v is not None},
+    }
+    try:
+        (env.origin_dir / _REFERENCE_JSON).write_text(
+            json.dumps(record, indent=2) + '\n')
+    except OSError:
+        pass
 
 
 if __name__ == '__main__':

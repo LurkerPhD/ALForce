@@ -67,13 +67,21 @@ inline auto minval(const A& a) {
 }
 
 // ── MAXLOC / MINLOC (Fortran: 1-based) ──────────────────────────
+// The optional DIM argument is a compile-time selector (F2018 16.9.123):
+// MAXLOC(A, DIM) reduces that dimension, so for a rank-1 array it is the same
+// answer as the whole-array form.  The lowering emits it positionally —
+// `MAXLOC(WORK(l:u), 1)` (spstf2.f:257) — so the overload must exist or the
+// call does not compile.  `dim` defaults to 0 = "no DIM", mirroring `size`
+// just below, which is the same Fortran shape.
 template<typename R = f2c_i4, typename A, typename = array_like_rank1<A>>
-inline R maxloc(const A& a) {
+inline R maxloc(const A& a, int dim = 0) {
+    (void)dim;   // rank-1: the only dimension IS the one DIM selects
     int idx = 0; for (int i = 1; i < (int)a.capacity(); i++) if (a.data()[i] > a.data()[idx]) idx = i;
     return static_cast<R>(idx + 1);
 }
 template<typename R = f2c_i4, typename A, typename = array_like_rank1<A>>
-inline R minloc(const A& a) {
+inline R minloc(const A& a, int dim = 0) {
+    (void)dim;
     int idx = 0; for (int i = 1; i < (int)a.capacity(); i++) if (a.data()[i] < a.data()[idx]) idx = i;
     return static_cast<R>(idx + 1);
 }

@@ -146,6 +146,33 @@ class FortranLexer:
                 self.line += 1
                 continue
 
+            # A cpp directive (``#`` in COLUMN 1) is not Fortran source: the C
+            # preprocessor consumes it before fixed-form's label/continuation
+            # columns apply, so the first six columns must NOT be treated as a
+            # label field.  Without this the line reaches ``stmt_text =
+            # line[6:]`` below and ``#if defined(_OPENMP)`` is truncated to
+            # ``fined(_OPENMP)`` — parsed as a reference to an array named
+            # ``fined``.  The guard then vanished from the emitted C++ while
+            # its BODY (Fortran in the source, C++ in the output) survived,
+            # inverting the meaning: an OpenMP-free build emitted the guarded
+            # ``OMP_GET_NUM_THREADS()`` call and failed to link
+            # (src/iparam2stage.F; the same truncation is documented on
+            # ``step2_preproc._is_cpp_directive``).
+            #
+            # Only column 1 counts — that is where the standard requires the
+            # directive's ``#``, and it keeps this from misfiring on a ``#``
+            # inside a character literal in the statement field.  The token
+            # carries the whole line verbatim so the C++ compiler performs the
+            # same branch cut (the free-format branch does the same).
+            if raw_line[0] == "#":
+                self.tokens.append(Token(
+                    TokenKind.CPP_DIRECTIVE, raw_line.rstrip("\n"),
+                    self.line, 1, self.source_file))
+                self.tokens.append(Token(
+                    TokenKind.EOL, "\n", self.line, 72, self.source_file))
+                self.line += 1
+                continue
+
             line = self._strip_fixed_inline_comment(raw_line)
 
             # Tabs were already expanded (per compiler rules) and the line was

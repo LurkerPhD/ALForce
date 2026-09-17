@@ -2752,3 +2752,71 @@ if( g == czero ) then                                              ! 148
 声明"。`external_module_use` 的记录里有 `module`+`name`（原名）足以判定，
 但 case a 的两次身份比对都要**按导入的原名（`zzero`）与实际声明对象**比，
 而不是按本地名去模块作用域找。
+
+---
+
+## R45 — 固定格式源的 cpp 条件指令被当 Fortran 语句（eddL 链接失败）
+
+**现场**（eddL baseline，24 个链接目标失败，全部 `ld returned 1 exit status`）：
+
+```
+ld: lib/liblapack.a(iparam2stage.cpp.o): undefined reference to `omp_get_num_threads_'
+ld: lib/liblapack.a(ieeeck.cpp.o):        undefined reference to `ieee_support_inf_'
+```
+
+**编译阶段全过（7031/7045），失败全在链接** —— 这是**新阶段**的错误。
+
+**根因是词法层的格式分裂**。`iparam2stage.F`（**固定格式**）：
+
+```fortran
+      NTHREADS = 1
+#if defined(_OPENMP)
+!$OMP PARALLEL
+      NTHREADS = OMP_GET_NUM_THREADS()
+!$OMP END PARALLEL
+#endif
+```
+
+发射结果**自相矛盾**：守卫没了，两个赋值都在 ——
+
+```cpp
+nthreads = 1;
+nthreads = F2C_ABI_PROC(omp_get_num_threads)();   // 本应整块消失
+```
+
+**参考构建里两者都不存在**（实测
+`nm -u build_lapack/_origin_release_tmp/lib/liblapack.a | grep -i omp` 为空；
+转换后的库引用 2 次）。未开 OpenMP 时 gfortran 整块丢弃。
+
+`#` 指令的识别**只加在自由格式分支**（`lexer._tokenize_free_format`）；固定格式
+分支走到 `stmt_text = line[6:]`，前六列被当标签区丢弃 →
+`#if defined(_OPENMP)` 变成 `fined(_OPENMP)`，被解析成名为 `fined` 的**数组引用**
+（实测 parse.json：`{"name": "fined", "col": 7, "indices": [{"name": "_OPENMP"}]}`）。
+
+这正是 `step2_preproc._is_cpp_directive` docstring 描述的同一个 bug
+（"the first six columns were dropped and ``fined(_OPENMP)`` was appended"）——
+那里的修复、以及词法层的对应物，**都只覆盖了自由格式**。
+
+**两处改动**：
+
+1. `lexer._tokenize_fixed_format`：按同一条规则识别 `#` 在**第 1 列**的指令，
+   产出 ``CPP_DIRECTIVE`` token（整行逐字携带）。仓库既有链路接收它
+   （``ast_to_hir`` → ``HirCppDirective`` → ``CppPreprocDirective`` → emitter）。
+2. `step2_preproc._evaluate_cpp_conditionals`：**可判定**的条件在此求值 ——
+   宏集是空的（生成代码不用参考构建的预处理宏），所以 `#if defined(_OPENMP)`
+   为假、整组丢弃，与参考 gfortran 构建一致。
+
+第 2 条不是可选项，理由是实测出来的：单靠透传守卫**会产出 `unterminated #if`**。
+`iparam2stage.F:153-155` 的 `#if / use omp_lib / #endif` 里，`use` 被吸收进
+单元头而 `#endif` 没有，于是 `#if` 变成孤儿、吞掉整个函数体。
+
+**已知限制（如实记录，未修）**：不可判定条件的组若**以 `#endif` 结尾**，
+解析器会丢掉那个 `#endif`（自由格式**同样如此**，实测 —— 是本轮之前就有的
+缺陷，不是本次引入）。语料里可判定，不受影响。已用 `xfail(strict=True)`
+单测钉住。
+
+**验证**：
+* 新增 `tests/unit/test_cpp_conditionals_are_evaluated.py`（6 条：假组整组丢弃 /
+  真组保留 / else 分支 / 指令不进解析器 / USE 不造成孤儿 / 真实语料编译）。
+* **红测试属性已验证**：回退两处 `src/` 改动后 **2 failed**（另 1 条 xfail 独立）。
+* 真实语料 `iparam2stage.F` 转换后**不再引用** `omp_get_num_threads`，编译通过。

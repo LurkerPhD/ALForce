@@ -6,6 +6,7 @@ PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
 import sys
 import os
+import re
 
 import argparse
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -584,6 +585,94 @@ def _resolve_include_line(line: str, source_dir: str, include_dirs: List[str]) -
     return None
 
 
+def _evaluate_cpp_conditionals(text: str) -> str:
+    """Drop the cpp conditional groups whose condition is provably false.
+
+    A ``#`` directive in column 1 is NOT Fortran source: the C preprocessor
+    consumes it before the Fortran compiler applies column rules.  Leaving
+    the directive for the generated C++ to cut (as ``_extract_include_target``
+    documents) works only while the group stays BALANCED — but a USE inside
+    such a group is absorbed into the unit header and its ``#endif`` is not,
+    so the emitted C++ carried a lone ``#if`` that swallowed the whole body
+    (``error: unterminated #if``, ``iparam2stage.F``).
+
+    Evaluating the DECIDABLE conditions here removes the ambiguity: the macro
+    set is EMPTY (the generated C++ is not compiled with the reference
+    build's preprocessing macros), so ``#if defined(_OPENMP)`` is false and
+    its group is dropped WHOLE — exactly what the reference gfortran build
+    does (measured: ``nm -u`` on the reference ``liblapack.a`` shows no omp
+    symbol at all, while the converted library referenced
+    ``omp_get_num_threads_`` and failed to link).
+
+    A condition this evaluator cannot decide is kept VERBATIM together with
+    its body, so the C++ compiler still cuts it.  Guessing there would
+    silently change which statements exist.
+    """
+    lines = text.split("\n")
+    out: List[str] = []
+    # [currently_taking, any_branch_taken], outermost group first.
+    stack: List[List[bool]] = []
+    for line in lines:
+        if not line.startswith("#"):
+            if all(s[0] for s in stack):
+                out.append(line)
+            continue
+        body = line[1:].strip()
+        word = body.split(None, 1)[0].lower() if body.split() else ""
+        if word in ("if", "ifdef", "ifndef"):
+            cond = _cpp_condition_value(body, word)
+            if cond is None:
+                # Undecidable: keep the directive AND its group verbatim.
+                stack.append([True, True])
+                out.append(line)
+                continue
+            stack.append([cond, cond])
+            continue
+        if word == "elif" and stack:
+            top = stack[-1]
+            if top[1]:
+                top[0] = False
+            else:
+                top[0] = bool(_cpp_condition_value(body, "elif"))
+                top[1] = top[1] or top[0]
+            continue
+        if word == "else" and stack:
+            top = stack[-1]
+            top[0] = not top[1]
+            top[1] = True
+            continue
+        if word == "endif" and stack:
+            stack.pop()
+            continue
+        if all(s[0] for s in stack):
+            out.append(line)
+    return "\n".join(out)
+
+
+def _cpp_condition_value(body: str, word: str) -> Optional[bool]:
+    """One conditional directive's value, or None when not decidable.
+
+    Decided from the EMPTY macro set (see the caller): ``#ifdef X`` -> False,
+    ``#ifndef X`` -> True, ``#if 0``/``#if 1`` -> that literal, and
+    ``#if defined(X)`` (that being the WHOLE expression) -> False.  Anything
+    else returns None so the caller keeps it verbatim.
+    """
+    rest = body[len(word):].strip()
+    if word == "ifdef":
+        return False
+    if word == "ifndef":
+        return True
+    expr = rest.strip()
+    if expr in ("0", "1"):
+        return expr == "1"
+    if _DEFINED_RE.fullmatch(expr):
+        return False
+    return None
+
+
+_DEFINED_RE = re.compile(r"defined\s*\(?\s*[A-Za-z_]\w*\s*\)?")
+
+
 def _inline_includes(text: str, filepath: str,
                      include_dirs: List[str]) -> Tuple[str, List[Dict[str, Any]], List[str]]:
     """Resolve and inline INCLUDE directives in preprocessed text.
@@ -717,6 +806,9 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
     # 3. Resolve INCLUDE directives (inline included files)
     text, included_files, unresolved_includes = _inline_includes(
         text, filepath, include_dirs)
+
+    # 3b. Evaluate cpp CONDITIONAL directives (see _evaluate_cpp_conditionals).
+    text = _evaluate_cpp_conditionals(text)
 
     # 4. Detect encoding (simplified: assume utf-8 or ascii)
     encoding = "ascii"

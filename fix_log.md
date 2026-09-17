@@ -2571,3 +2571,51 @@ f2c::ido(1, 0, [&](int _i) -> auto{ return std::sqrt(f2c::abs(x.slice({1,n}))); 
   实际编译才暴露 `no matching function for call to 'sqrt(arr)'`。
 
 **验证数据**：全量单测 **1391 passed / 1 xfailed / 0 failed**。
+
+---
+
+## R40 — 标量与 COMPLEX 比较缺「标量在左」的镜像（eddK baseline）
+
+**现场**（`build_lapack/f2c_log/baseline.log`，`SRC/clahqr.cpp:145`）：
+
+```
+error: ambiguous overload for 'operator==' (operand types are 'f2c_r4' {aka 'float'} and 'f2c_c8')
+  145 |             if (tst == zero) {
+```
+
+**源码是合法的**（`SRC/clahqr.f`）：`ZERO` 是 `COMPLEX`（行 210），`TST` 是
+`REAL`（行 224），第 345 行就是 `IF( TST.EQ.ZERO )`。Fortran 规定
+`REAL == COMPLEX` 合法 —— 标量提升为虚部为零的 COMPLEX 再比
+（F2018 10.1.5.2.2 的数值类型表）。所以**缺的是运行期能力**。
+
+**根因是不对称**：`common.h` 的**算术**运算符有「标量在左」的镜像
+（`operator+(f2c_r4 s, f2c_c8 a)` 等，行 277-280 / 368 起），**比较**运算符没有
+—— 全部是「复在左」。于是 `float == c8` 在
+`operator==(float,float)`（内建）与 `operator==(c8,c8)`（float 转 c8）之间
+**两个候选都不占优** → 歧义。
+
+**不是回归**：`git log -- src/runtime/common.h` 显示本轮提交
+（`e2e7f5ce`/`57f4a196`/`9b292dbc`/`d620307b`/`25919da1`）**一个都没碰
+common.h**。baseline 构建**没有 `-k`**，停在**第一个**失败 —— 每轮 edd 修掉
+一个，就露出队列里的下一个。这是下一个根因，不是新引入的。
+
+**缺失集用有序矩阵探测精确刻画**（不是只补救火那一个）：遍历
+`{f2c_r4, f2c_r8, f2c_i4} × {f2c_c8, f2c_c16}` 两个方向共 12 个 `==`/`!=`
+组合，结果**恰好**是「标量在左 × 复在右」六个对**全部**失败、其余全部通过。
+所以补的是**整个叉积**（12 个重载），每个都是「复在左」对应重载的**实参对调
+孪生体**（保留同样的窄化）。
+
+**试过并回退的一条路**：我先把 `double`/`int` 当成**独立类型**又写了一遍
+（依据是 `using f2c_r8 = double;` 之类），结果 `redefinition of operator==`。
+**教训**：typedef 就是**同一类型**的别名 —— 我自己的矩阵探测把
+`f2c_r8` 与 `double` 当成两行，等于**同一个重载探了两次**，把我误导成
+"字面量类型需要单独声明"。`f2c_i4`/`f2c_r4`/`f2c_r8` 各写一次即覆盖全族。
+
+**顺带核对**：数组算子族是**对称**的（`operator*(arr,S)` 与 `operator*(S,arr)`
+都在，`slice_proxy` 同理）；复数的序关系（`<`/`>`/`<=`/`>=`）按 Fortran 规定
+本就禁止比较，**不应**存在。所以需要补的只有复数比较这一族。
+
+**验证**：
+* 红测试 `tests/unit/test_scalar_vs_complex_comparison.py`（机理：完整有序矩阵；
+  语料：真实 `clahqr.f`）。修前 2 failed，修后 2 passed。
+* 完整有序矩阵 **0 error**；真实语料 `chkout/clahqr.cpp` **0 error**。

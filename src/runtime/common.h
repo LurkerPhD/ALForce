@@ -330,6 +330,35 @@ inline f2c_l4 operator!=(f2c_c16 a, f2c_c8 b) { return f2c_l4(a.r != static_cast
 inline f2c_l4 operator==(f2c_c8 a, f2c_c16 b) { return f2c_l4(static_cast<f2c_r8>(a.r) == b.r && static_cast<f2c_r8>(a.i) == b.i ? -1 : 0); }
 inline f2c_l4 operator!=(f2c_c8 a, f2c_c16 b) { return f2c_l4(static_cast<f2c_r8>(a.r) != b.r || static_cast<f2c_r8>(a.i) != b.i ? -1 : 0); }
 
+// Scalar on the LEFT, complex on the RIGHT: the exact mirror of the
+// complex-left family above.  Fortran's numeric promotion (F2018
+// 10.1.5.2.2) makes REAL/INTEGER vs COMPLEX a legal comparison with the
+// scalar promoted to a COMPLEX of zero imaginary part, and the source
+// order is preserved in the emitted C++, so both orders must exist.  The
+// arithmetic operators already carry this mirror
+// (``operator+(f2c_r8 s, f2c_c8 a)`` et al. below); the comparisons did
+// not, so ``TST.EQ.ZERO`` (TST REAL, ZERO COMPLEX) lowered to
+// ``f2c_r4 == f2c_c8`` was ambiguous between the built-in
+// ``(float, float)`` and ``(c8, c8)`` (float converts to f2c_c8) —
+// neither candidate is better, hence "ambiguous overload"
+// (SRC/clahqr.cpp:145).  Three scalar types × two complex widths, both
+// relations: the six pairs the ordered-matrix probe found missing.
+//
+// ``f2c_r4``/``f2c_r8``/``f2c_i4`` are typedefs for float/double/int
+// (common.h:61-66), so one spelling each covers the whole scalar family.
+inline f2c_l4 operator==(f2c_r4 s, f2c_c8 a) { return f2c_l4(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
+inline f2c_l4 operator!=(f2c_r4 s, f2c_c8 a) { return f2c_l4(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
+inline f2c_l4 operator==(f2c_r8 s, f2c_c8 a) { return f2c_l4(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
+inline f2c_l4 operator!=(f2c_r8 s, f2c_c8 a) { return f2c_l4(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
+inline f2c_l4 operator==(f2c_i4 s, f2c_c8 a) { return f2c_l4(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
+inline f2c_l4 operator!=(f2c_i4 s, f2c_c8 a) { return f2c_l4(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
+inline f2c_l4 operator==(f2c_r4 s, f2c_c16 a) { return f2c_l4(a.r == static_cast<f2c_r8>(s) && a.i == f2c_r8{0} ? -1 : 0); }
+inline f2c_l4 operator!=(f2c_r4 s, f2c_c16 a) { return f2c_l4(a.r != static_cast<f2c_r8>(s) || a.i != f2c_r8{0} ? -1 : 0); }
+inline f2c_l4 operator==(f2c_r8 s, f2c_c16 a) { return f2c_l4(a.r == s && a.i == f2c_r8{0} ? -1 : 0); }
+inline f2c_l4 operator!=(f2c_r8 s, f2c_c16 a) { return f2c_l4(a.r != s || a.i != f2c_r8{0} ? -1 : 0); }
+inline f2c_l4 operator==(f2c_i4 s, f2c_c16 a) { return f2c_l4(a.r == static_cast<f2c_r8>(s) && a.i == f2c_r8{0} ? -1 : 0); }
+inline f2c_l4 operator!=(f2c_i4 s, f2c_c16 a) { return f2c_l4(a.r != static_cast<f2c_r8>(s) || a.i != f2c_r8{0} ? -1 : 0); }
+
 // f2c_c8 with f2c_r8: f2c_r4 (float) and f2c_r8 (double) are always distinct
 // types, so the f2c_r4 overloads above never cover an f2c_r8 operand.
 inline f2c_c8 operator+(f2c_c8 a, f2c_r8 s) { return {a.r + static_cast<f2c_r4>(s), a.i}; }

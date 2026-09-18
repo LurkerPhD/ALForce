@@ -302,6 +302,52 @@ def _expr_val(node: Any) -> str:
     return str(node)
 
 
+def _flat_equiv_pos(idx: Any,
+                    extents: Optional[List[Any]] = None,
+                    lower_bounds: Optional[List[Any]] = None
+                    ) -> Optional[int]:
+    """Flat column-major position of an EQUIVALENCE group member's subscript.
+
+    ``idx`` is the group member's index list (``DT19X(1,1,5)`` → ``[1,1,5]``).
+    With the primary's ``extents`` the position is ``1 + sum((i_k - lb_k) *
+    prod(extents[:k]))``; without them only a 1-D subscript can be converted
+    and a higher-rank one returns None so the caller keeps the runtime path
+    rather than silently collapsing the offset to 0.
+
+    Returns None when any index is not an integer constant (a variable
+    subscript needs runtime addressing) or when the rank exceeds the extents
+    we were given.
+    """
+    if idx is None:
+        return 1
+    if not isinstance(idx, (list, tuple)):
+        idx = [idx]
+    if not idx:
+        return 1
+    if len(idx) == 1:
+        return _try_int(_expr_val(idx[0]))
+    if extents is None or len(extents) < len(idx):
+        return None
+    pos = 1
+    stride = 1
+    lbs = lower_bounds or []
+    for k, ix in enumerate(idx):
+        iv = _try_int(_expr_val(ix))
+        if iv is None:
+            return None
+        lb = 1
+        if k < len(lbs):
+            lbv = _try_int(_expr_val(lbs[k]))
+            if lbv is not None:
+                lb = lbv
+        pos += (iv - lb) * stride
+        ev = _try_int(extents[k])
+        if ev is None:
+            return None
+        stride *= ev
+    return pos
+
+
 def _dim_to_str(d: Any, resolve_name: Optional[Callable[[str], str]] = None) -> str:
     """Convert a dimension spec to string. Handles HirDim and legacy formats.
 
@@ -3047,7 +3093,16 @@ def _apply_array_primary_data_inits(em: _EquivEmit) -> None:
             continue
         prim_elem_size = _elem_byte_size(ptype)
         prim_elem_name = _cpp_type_name(ptype) or F2C_INTEGER_NAME
-        p0i = _try_int(_expr_val(primary_idx[0]))
+        # A multi-dimensional subscript's FLAT position — not just its first
+        # index.  ``DT19X(1,1,5)`` with dims (7,4,16) sits at flat 113, while
+        # ``DT19XB(1,1,1)`` sits at 1, so the alias offset is 112.  Reading
+        # only ``indices[0]`` gave 1 for both, collapsing every offset to 0:
+        # each alias then wrote its values from position 0 and clobbered the
+        # previous one.  That is dblat1.f's DT19XA/B/C/D (four aliases into
+        # DT19X at flat 1/113/225/337) — all four came out 0 except the last,
+        # so 158 of DT19X's non-zero values shrank to 32 and DROTM's expected
+        # values were wrong (278 of its 320 checks).
+        p0i = _flat_equiv_pos(primary_idx, ptype.extents, ptype.lower_bounds)
         if p0i is None:
             continue
         for member in group[1:]:
@@ -3072,9 +3127,7 @@ def _apply_array_primary_data_inits(em: _EquivEmit) -> None:
                 # flat position (p0 - m0 + i).
                 m0 = 1
                 if member_idx:
-                    m0i = _try_int(_expr_val(member_idx[0]))
-                    if m0i is None:
-                        continue
+                    m0i = _flat_equiv_pos(member_idx) or 1
                     m0 = m0i
                 elems: Dict[int, str] = {}
                 ok = True

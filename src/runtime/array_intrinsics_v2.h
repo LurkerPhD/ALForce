@@ -3,6 +3,7 @@
 #include "array_v2.h"
 #include <cmath>
 #include <algorithm>
+#include <limits>
 #include <cstring>
 
 namespace f2c {
@@ -81,14 +82,25 @@ inline auto product(const A& a) {
 }
 
 // ── MAXVAL / MINVAL ─────────────────────────────────────────────
+// A zero-length ARRAY is legal and has a DEFINED result: MAXVAL gives
+// -HUGE(ARRAY) and MINVAL gives +HUGE(ARRAY) (F2018 16.9.122 / 16.9.124;
+// gfortran confirms -3.40282347E+38 / +3.40282347E+38 for default REAL).
+// Reading `data()[0]` first dereferenced a null pointer for such an array.
+//
+// LAPACK reaches this: `sbdsvdx.f:606` computes
+// `EMIN = ABS( MAXVAL( S( ISBEG:ISBEG+NSL-1 ) ) )` and SSTEVX is allowed to
+// return NSL = 0, making `S(2:1)` an empty section — that SIGSEGV is what
+// crashed the `se2` EIG driver.
 template<typename A, typename = array_like_rank1<A>>
 inline auto maxval(const A& a) {
     using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
+    if (a.capacity() <= 0) return static_cast<T>(-std::numeric_limits<T>::max());
     T m = a.data()[0]; for (int i = 1; i < (int)a.capacity(); i++) if (a.data()[i] > m) m = a.data()[i]; return m;
 }
 template<typename A, typename = array_like_rank1<A>>
 inline auto minval(const A& a) {
     using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
+    if (a.capacity() <= 0) return static_cast<T>(std::numeric_limits<T>::max());
     T m = a.data()[0]; for (int i = 1; i < (int)a.capacity(); i++) if (a.data()[i] < m) m = a.data()[i]; return m;
 }
 

@@ -3893,3 +3893,37 @@ pairs.append(HirDataPair(target=f"{arr_name}({idx})", value=ve))
   空切片。这是 `se2` 段错误的直接原因。
 * `SGEJSV` 的 test(19)/test(21)（`svd` 组 252/14820）在 R61 修好后从
   "被崩溃掩盖"变成可见，属**第三个独立缺陷**。
+
+---
+
+## R62 — `MAXVAL`/`MINVAL` 对零长数组解引用 nullptr（`se2` 组段错误）
+
+### 根因
+
+`src/runtime/array_intrinsics_v2.h` 的 `maxval`/`minval` 第一条语句就是
+`T m = a.data()[0];` —— `capacity() == 0` 时 `data()` 是 `nullptr`，直接段错误。
+
+Fortran 对零长数组有**定义好的**结果（gfortran 实测确认）：
+
+```
+ MAXVAL empty =  -3.40282347E+38   = -HUGE
+ MINVAL empty =   3.40282347E+38   =  HUGE
+```
+
+真实触发点 `benchmarks/lapack/SRC/sbdsvdx.f:606`（生成 `sbdsvdx.cpp:326`）：
+
+```fortran
+                  EMIN = ABS( MAXVAL( S( ISBEG:ISBEG+NSL-1 ) ) )
+```
+
+`SSTEVX` 在区间内没有特征值时**合法**返回 `NSL = 0`，此时 `S(2:1)` 是空切片。
+
+### 修复
+
+`capacity() <= 0` 时分别返回 `-numeric_limits<T>::max()` / `+max()`。
+补 `<limits>`。非空路径一字未改。
+
+### 验证
+
+红测试 `tests/unit/test_maxval_minval_empty.py`（2 例：零长返回 ±huge、
+非空反向红线）。修复前段错误（退出码 -11）→ 修复后 2 passed。

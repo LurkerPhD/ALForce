@@ -59,17 +59,38 @@ class KindResolutionPass(Pass):
                                  compiler=ctx.fortran_compiler)
 
         for hu in ctx.hir_units:
-            gs.set_current_unit(hu.name.lower(),
-                file_id=hu.file_id or "")
-            self._resolve_unit(hu, gs, flags, ctx)
-            for child in getattr(hu, 'contains', []):
-                gs.set_current_unit(child.name.lower(),
-                                    host_name=hu.name.lower(),
-                                    file_id=hu.file_id or "")
-                self._resolve_unit(child, gs, flags, ctx)
+            self._resolve_tree(hu, gs, flags, ctx, host_name=None)
 
         gs.set_current_unit(None)
         return PassResult.success(input_data)
+
+    def _resolve_tree(self, hu: HirUnit, gs: ScopedSymbolTable,
+                      flags: TypeMappingFlags, ctx: PassContext,
+                      host_name: Optional[str]) -> None:
+        """Resolve kinds for *hu* and every unit nested under it.
+
+        The walk MUST be recursive: F2018 11.1.4 lets a CONTAINS child
+        contain further children, and LA_XISNAN uses exactly that —
+        ``LA_XISNAN`` holds ``SISNAN``, which holds ``SLAISNAN``.  A
+        one-level walk resolved ``SISNAN``/``DISNAN`` and never reached
+        ``SLAISNAN``/``DLAISNAN``, so their ``kind_name='wp'`` was left
+        unresolved and the declaration stayed at the flag default width
+        (``f2c_r4``).  ``DLAISNAN``'s ``x != y`` then compared two
+        single-precision views of one 8-byte storage and was false for
+        every input, so ``DISNAN`` — the NaN predicate behind
+        ``dlange``/``dlanhs``/``dlansf``/``zlanhf`` and ?GGEVX's DIF test
+        — always answered ``.FALSE.``.
+
+        *host_name* is the enclosing unit's name, passed explicitly for the
+        same reason ``_enter_child_context`` does: host association must be
+        exact even when two hosts have a same-named child.
+        """
+        gs.set_current_unit(hu.name.lower(), host_name=host_name,
+                            file_id=hu.file_id or "")
+        self._resolve_unit(hu, gs, flags, ctx)
+        for child in getattr(hu, 'contains', []):
+            self._resolve_tree(child, gs, flags, ctx,
+                               host_name=hu.name.lower())
 
     def _resolve_unit(self, hu: HirUnit, gs: ScopedSymbolTable, flags: TypeMappingFlags, ctx: PassContext) -> None:
         unit_name = hu.name.lower()

@@ -3995,3 +3995,69 @@ def _d(name):
   不计入警告噪音；LAPACK 维度上界远小于 2^31，无实际风险。
 * `writing N bytes into a region of size N`（448 次，`-Wstringop-overflow`）——
   需逐个判断是否真越界，未展开。
+
+## R64 — 无 handler 的 READ 撞 EOF 必须终止，而不是留下陈旧值
+
+### 症状
+
+`edd_loop allcpp` 报 `ctest: 0 passed, 0 failed` / "no tests ran"。追下去是
+`ced` 一族写出 **GB 级**输出并拖垮 ctest：
+
+```
+cec.out 2.5G   cec_64.out 2.7G   zec.out 2.4G   zec_64.out 2.5G   (共约 16G)
+```
+
+ctest 自己 `std::bad_alloc` 退出（134），拿不到汇总行。
+
+### 根因
+
+`benchmarks/lapack/TESTING/EIG/cget36.f:135`（`cget38` 同）：
+
+```fortran
+   10 CONTINUE
+      READ( NIN, FMT = * )N, IFST, ILST       ← 没有 END=
+      IF( N.EQ.0 ) RETURN
+      ...
+      GO TO 10
+```
+
+它的终止**不靠** `N=0` 哨兵，而靠"输入耗尽时 READ 报错并终止程序"。gfortran 实测：
+
+```
+Fortran runtime error: End of file     (退出码 2，且不带 STOP 前缀)
+```
+
+运行期在 EOF 时只 `iostat = -1` 就返回，**不终止**。于是 `N` 保持上一轮的值，
+`IF (N.EQ.0) RETURN` 永不成立，驱动反复重读已耗尽的输入 —— 每次经
+`CTRSEN`→`XERBLA` 打两行。
+
+gdb 现场：`#0 _IO_feof  #1 cget36_  #2 cchkec_  #3 MAIN__`。
+
+这条路径**只有 R60 把复数矩阵读取修对之后才走得到** —— 在此之前 `cget36`
+读到的矩阵是垃圾，输入流早已错位，根本到不了耗尽那一步。
+
+### 修复
+
+* `src/runtime/stop.h` 新增 `f2c::runtime_error(msg)`：打印
+  `Fortran runtime error: <msg>` 并 `std::exit(2)`，**与 gfortran 逐字一致**。
+  刻意不复用 `f2c::stop` —— 那是 STOP 语句，退出码 0。
+* `src/runtime/io.h` 的 `~read_builder()` EOF 分支里，**只有在
+  `end_label == 0 && err_label == 0 && !iostat_ptr.is_bound()`** 时才终止。
+
+### 验证
+
+新增 `tests/unit/test_unhandled_eof_terminates.py`（3 passed），三个形态各一条，
+**只有"有没有 handler"这一处差别**：
+
+| 形态 | 期望 | 实测 |
+|---|---|---|
+| 无 `END=`/`ERR=`/`IOSTAT=` | 终止（非零退出），且不再继续执行 | ✅ rc=2 |
+| 有 `END=` | 不终止，走 END 分支 | ✅ rc=0，`END_BRANCH` |
+| 有 `IOSTAT=` | 不终止，由调用方判断 | ✅ rc=0，`iostat < 0` |
+
+端到端：`ced` 从 2.5G/exit 124 变成 `exit=2, 73KB`，stderr 与 gfortran 同文。
+
+**注意**：R64 之后，`tests/unit/test_list_directed_complex_and_eof.py` 里观察
+`was_eof()` 的那条探针**必须带 `END=`** 才能观察到（否则进程已终止）——
+这正是这条路径的真实契约，已按此更新。
+

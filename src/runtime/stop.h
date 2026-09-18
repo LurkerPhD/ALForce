@@ -106,4 +106,28 @@ inline void fortran_pause(int code) {
     (void)c; // suppress unused warning
 }
 
+// ── Runtime I/O error (not a STOP statement) ────────────────────
+
+// A READ/WRITE that cannot be satisfied and has NO handler terminates the
+// program, exactly as gfortran does for the same shape:
+//
+//   Fortran runtime error: End of file      (exit status 2)
+//
+// Distinct from both `f2c::stop` (a STOP statement, exit 0) and
+// `fortran_error_stop` (an ERROR STOP statement, SIGABRT): this is the
+// runtime's own diagnostic, and its exit status is 2 under gfortran.
+[[noreturn]] inline void runtime_error(const char* msg) {
+#if defined(F2C_COMPILER_GFORTRAN)
+    fprintf(stderr, "\nFortran runtime error: %s\n", msg);
+    fflush(stderr);
+    fflush(stdout);
+    std::exit(2);
+#else
+    fprintf(stderr, "%s\n", msg);
+    fflush(stderr);
+    fflush(stdout);
+    std::exit(2);
+#endif
+}
+
 } // namespace f2c

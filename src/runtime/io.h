@@ -22,6 +22,7 @@
 // ═══════════════════════════════════════════════════════════════
 #pragma once
 #include "unit_manager.h"
+#include "stop.h"          // f2c::stop — an unhandled EOF terminates (see ~read_builder)
 #include <cstring>
 #include <cstdlib>
 #include <string>
@@ -2542,6 +2543,22 @@ struct read_builder {
                 } else
 #endif
                 iostat_ptr.assign(-1);
+                // No handler at all — no END=, no ERR=, no IOSTAT= — means
+                // Fortran's own behaviour applies: a READ that runs out of
+                // input TERMINATES the program.  gfortran prints
+                // `Fortran runtime error: End of file` and exits non-zero.
+                //
+                // Leaving the list untouched instead (which is what happened)
+                // makes a driver loop spin forever: `cget36.f:135` is
+                // `READ( NIN, FMT = * )N, IFST, ILST` with no END=, so `N`
+                // kept its previous value, `IF (N.EQ.0) RETURN` never fired,
+                // and the driver re-read the exhausted unit — 2.7 GB of
+                // `XERBLA was called from CTRSEN` before CTest ran out of
+                // memory (`std::bad_alloc`).  Only reachable once R60 made the
+                // complex-matrix reads actually consume the input.
+                if (end_label == 0 && err_label == 0 && !iostat_ptr.is_bound()) {
+                    f2c::runtime_error("End of file");
+                }
             } else if (ferror(fp)) {
                 iostat_ptr.assign(5007);
             } else {

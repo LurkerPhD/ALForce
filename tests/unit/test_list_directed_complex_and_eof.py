@@ -152,10 +152,17 @@ int main() {
         std::printf("read2_eof=%d\n", (int)r.was_eof());
     }
     {
-        auto r = f2c::read(5);
-        r, n, a, b;
         // 第三次：文件已耗尽 → was_eof() 必须为真，END= 才会生效。
+        //
+        // 这一次**必须**带 `END=`：R64 之后，"无 handler 的 READ 撞 EOF"
+        // 会按 gfortran 语义终止进程（`Fortran runtime error: End of file`，
+        // 退出码 2），进程都没了也就无从观察 was_eof()。要求 `END=` 才能
+        // 观察，正是这条路径的真实契约 —— 见
+        // tests/unit/test_unhandled_eof_terminates.py。
+        auto r = f2c::read(5).end(99);
+        r, n, a, b;
         std::printf("read3_eof=%d\n", (int)r.was_eof());
+        if (r.was_eof()) std::printf("read3_end=1\n");
     }
     return 0;
 }

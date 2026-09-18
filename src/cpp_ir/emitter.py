@@ -631,7 +631,32 @@ def _read_chain_str(stmt: CppReadStmt, unit: str, fmt: str) -> str:
         chain += f".pos({stmt.pos})"
     if stmt.iostat_var:
         chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
+    chain += _handler_chain(stmt)
     return chain
+
+
+def _handler_chain(stmt: CppReadStmt) -> str:
+    """Record on the builder that this READ *has* somewhere to go on failure.
+
+    Fortran requires an unhandled read failure to terminate the program, and
+    the runtime does exactly that (``Fortran runtime error: End of file``,
+    exit 2 — see tests/unit/test_unhandled_eof_terminates.py).  The builder
+    cannot otherwise tell a READ with ``END=``/``ERR=``/``IOSTAT=`` from one
+    without, because the branches below are emitted *after* the read; this is
+    what carries that fact across.
+
+    It is not redundant with the emitted ``if (…was_eof()) goto …``: the
+    branch does the jumping, this only stops the runtime from exiting first.
+
+    Also emitted for an internal (``f2c::sscanf``) READ, which returns the
+    same builder type.
+    """
+    out = ""
+    if stmt.end_label:
+        out += f".end({stmt.end_label})"
+    if stmt.err_label:
+        out += f".err({stmt.err_label})"
+    return out
 
 
 def _emit_read_label_handling(stmt: CppReadStmt, chain: str,

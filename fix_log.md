@@ -4224,3 +4224,90 @@ gfortran -O0 -o probe drv.f cdrvsx_p.f "${objs[@]}" \
 
 `ced` 的 CSX 段测试数我 4419 / 参考 3994（多出的正是重复消费的记录），
 CVX 段 5172 个测试**完全没跑**。这是 `ced` 恢复通过的最后一道坎。
+
+## R67 — emitter 从不把 `END=`/`ERR=` 写进 chain，R64 因此误杀所有带 handler 的 READ
+
+### 症状
+
+R64 提交后门禁 TEST 1 从 **0 DIFF 变成 18 DIFF**：
+
+```
+read_end  read_end_empty  read_end_err  rewind   ← × 4 配置
+data_10                                          ← × ifort 两配置（既有，另见下）
+```
+
+全是"进程以 2 退出"，输出里连夹具自己的分支都没打。
+
+### 根因
+
+`src/cpp_ir/emitter.py` 的 `_read_chain_str` 生成
+
+```cpp
+auto _f2c_r = f2c::read(10, "(i1)");        // ← 没有 .end(10)
+_f2c_r, num1, num2;
+if (_f2c_r.was_eof()) goto label_10;
+```
+
+—— `END=` 只变成**读之后**的一句 `goto`，**从不告知 builder**。而 R64 的
+守卫恰恰是问 builder：
+
+```cpp
+if (end_label == 0 && err_label == 0 && !iostat_ptr.is_bound())
+    f2c::runtime_error("End of file");
+```
+
+运行期看到的 `end_label` 恒为 0 → 把**每一条**带 `END=` 的 READ 都当成无
+handler → 在它自己的 END 分支能跑之前就 `exit(2)`。
+
+**单元测试当时全绿**，因为既有断言只查 `goto label_10`，没有任何一条把带
+`END=` 的 Fortran 真跑一遍 —— 这是漏网的原因，也是本轮补测试的重点。
+
+### 修复
+
+新增 `_handler_chain(stmt)`，把 handler 写进 chain：
+
+```cpp
+auto _f2c_r = f2c::read(10, "(i1)").end(10);
+_f2c_r, num1, num2;
+if (_f2c_r.was_eof()) goto label_10;     // 分支照旧：跳转仍由它做
+```
+
+两者**不是冗余**：`goto` 负责跳，`.end()` 只负责让运行期别先退出。
+内部读（`f2c::sscanf`）返回同一个 `read_builder`，同样接上。
+
+### 验证
+
+* `tests/unit/test_cpp_emitter_io.py`：把两条既有断言从"只查 goto"收紧为
+  "还要查 chain 里有 `.end(N)` / `.err(N)`"，并补
+  `test_read_without_labels_declares_none`（反向红线：无 handler 时**不许**声明）。
+  48 passed。
+* **新增 `tests/unit/test_read_end_reaches_its_branch.py`** —— 本轮回溯补上的
+  端到端红线：转换 → 编译 → 运行 `READ(…,END=…)` / `READ(…,IOSTAT=…)` /
+  无 handler 三种形态。3 passed。
+* 全量单测 **1466 passed, 2 xfailed**。
+* 门禁 TEST 1：**18 DIFF → 2 DIFF**（`read_end*`、`rewind` 全部修好）。
+
+### 未处理：`data_10`（既有，与 R64/R67 无关）
+
+`tests/e2e_single/data_10.f` 只在 **ifort 配置**失败：
+
+```fortran
+data (num(ind), ind=1,one+one) /12,34/     ← 期望 12 34，实测 12 0
+```
+
+**它没有任何 READ**，所以 R64/R67 在逻辑上不可能影响它 —— gate7（R64 之前）
+里它就在 DIFF 列表里。根因已定位：
+
+`ast_to_hir._expand_implied_do_target` 取隐含 DO 的上界用的是
+
+```python
+end = end_raw.get("value", 1) if isinstance(end_raw, dict) else int(end_raw)
+```
+
+`end_raw` 是 `BinaryOp(one + one)`，**没有 `value` 键** → `.get("value", 1)`
+取到默认值 **1** → 循环只跑一次 → `num(2)` 从未被赋值。解析器给了正确的
+`BinaryOp` 节点（已核对 `parse.json`），是这里没做常量折叠。
+
+修它需要 AST 级的常量表达式求值器（`src/param_expr.py` 只认 HIR 节点，
+`lower_to_cppir` 里那个 `_const_int` 是 HIR 专用且依赖 `param_values`）。
+**这是 R61（DATA 隐含 DO）的同一片区域，单独一轮处理。**

@@ -169,12 +169,38 @@ class TestReadVariants:
         cpp = _emit_func(_func(body=[r]))
         assert "auto _f2c_r" in cpp
         assert "goto label_10" in cpp
+        # …and the handler must ALSO reach the builder.  The branch alone is
+        # what an earlier version emitted, and it is not enough: the runtime
+        # terminates the program on an unhandled read failure (Fortran
+        # semantics), and it can only tell "handled" from "unhandled" by what
+        # the chain declares.  Without `.end()` here every `READ(…,END=…)`
+        # in the corpus exited 2 before its own branch could run.
+        assert ".end(10)" in cpp, (
+            "`END=` 必须写进 chain —— 运行期靠它区分有没有 handler；"
+            "只发 `if (…was_eof()) goto` 会让运行期先终止进程：\n" + cpp)
 
     def test_read_with_err_label(self):
         r = CppReadStmt(unit="5", fmt="*", err_label=20,
                         items=[CppVariableRef(name="x")])
         cpp = _emit_func(_func(body=[r]))
         assert "goto label_20" in cpp
+        assert ".err(20)" in cpp, (
+            "`ERR=` 同样必须写进 chain：\n" + cpp)
+
+    def test_read_with_both_labels_declares_both(self):
+        """`END=` 与 `ERR=` 同时给出时两个都要告知运行期。"""
+        r = CppReadStmt(unit="5", fmt="*", end_label=10, err_label=20,
+                        items=[CppVariableRef(name="x")])
+        cpp = _emit_func(_func(body=[r]))
+        assert ".end(10)" in cpp and ".err(20)" in cpp, cpp
+
+    def test_read_without_labels_declares_none(self):
+        """反向红线：没有 handler 时**不许**声明 —— 那正是"应终止"的情形。"""
+        r = CppReadStmt(unit="5", fmt="*", items=[CppVariableRef(name="x")])
+        cpp = _emit_func(_func(body=[r]))
+        assert ".end(" not in cpp and ".err(" not in cpp, (
+            "无 handler 的 READ 声明了 handler —— 运行期就不会终止，"
+            "CGET36 那类靠 EOF 退出的循环会重新变成死循环：\n" + cpp)
 
     def test_read_no_items_with_err(self):
         r = CppReadStmt(unit="5", fmt="*", err_label=20)

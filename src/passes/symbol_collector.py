@@ -407,7 +407,12 @@ class SymbolCollectorPass(Pass):
         if hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION,
                        HirUnitKind.PROGRAM, HirUnitKind.MODULE,
                        HirUnitKind.BLOCK_DATA):
-            self._symbols.enter_scope(self._scope_name_for(hu))
+            # The scope is keyed by (file_id, unit name): same-named units in
+            # DIFFERENT files must not share a declaration table (14
+            # SUBROUTINE XERBLA, four PROGRAM DMD_TEST — see
+            # ScopedSymbolTable._unit_scope).
+            self._symbols.enter_scope(self._scope_name_for(hu),
+                                      file_id=hu.file_id or "")
 
         # ── Register unit symbols ──
         self._register_unit_symbols(hu, uname)

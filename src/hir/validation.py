@@ -176,7 +176,8 @@ def _validate_names(hu: HirUnit, symbols: ScopedSymbolTable,
     # a symbol; it resolves to the original module name.
     rename_local = (module_rename_map or {}).get(
         (hu.file_id, hu.name.lower()), {})
-    symbols.set_current_unit(hu.name.lower())
+    symbols.set_current_unit(hu.name.lower(),
+        file_id=hu.file_id or "")
     try:
         for stmt in hu.body:
             for node in _iter_var_refs(stmt):

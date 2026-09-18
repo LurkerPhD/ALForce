@@ -65,7 +65,8 @@ class ParamTypeResolutionPass(Pass):
         (gap_internal_subr_module_var_array_arg: the inner child's INTEGER
         dummy J lowered to nothing → 'j' not declared in this scope).
         """
-        gs.set_current_unit(hu.name.lower(), host_name=host_name)
+        gs.set_current_unit(hu.name.lower(), host_name=host_name,
+                            file_id=hu.file_id or "")
         self._resolve_unit_params(hu, file_id, gs, impl_types, ctx)
         for child in getattr(hu, 'contains', []):
             self._resolve_unit_tree(child, file_id, gs, impl_types, ctx,

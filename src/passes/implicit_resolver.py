@@ -122,7 +122,7 @@ class ImplicitResolverPass(Pass):
                               external_names_by_unit: Dict[Tuple[str, str], Set[str]]) -> None:
         """Write per-unit implicit types into global_symbols (unit scope)."""
         for (file_id, uname), var_types in implicit_types.items():
-            gs.set_current_unit(uname)
+            gs.set_current_unit(uname, file_id=file_id or "")
             unit_external = external_names_by_unit.get((file_id, uname), set())
             for vname, cpp_type in var_types.items():
                 self._write_unit_implicit_var(
@@ -172,7 +172,7 @@ class ImplicitResolverPass(Pass):
         ``sym.cpp_type``.
         """
         for (file_id, uname), f_types in func_call_types.items():
-            gs.set_current_unit(uname)
+            gs.set_current_unit(uname, file_id=file_id or "")
             for fname, cpp_type in f_types.items():
                 if gs.is_function(fname):
                     continue

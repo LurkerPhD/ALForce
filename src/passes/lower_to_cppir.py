@@ -888,7 +888,8 @@ class LowerToCppIRPass(Pass):
             for hu in _all:
                 if not hu.name:
                     continue
-                ctx.global_symbols.set_current_unit(hu.name.lower())
+                ctx.global_symbols.set_current_unit(hu.name.lower(),
+                    file_id=hu.file_id or "")
                 try:
                     for vn in ctx.global_symbols.current_scope_keys():
                         _s = ctx.global_symbols.lookup_current(vn)
@@ -901,7 +902,8 @@ class LowerToCppIRPass(Pass):
             for hu in _all:
                 if not hu.name:
                     continue
-                ctx.global_symbols.set_current_unit(hu.name.lower())
+                ctx.global_symbols.set_current_unit(hu.name.lower(),
+                    file_id=hu.file_id or "")
                 try:
                     for vn in ctx.global_symbols.current_scope_keys():
                         _s = ctx.global_symbols.lookup_current(vn)
@@ -2633,7 +2635,8 @@ class LowerToCppIRPass(Pass):
         # passed explicitly so host-association lookup is exact even when a
         # same-named child exists under another host (gap_same_name_contains).
         ctx.global_symbols.set_current_unit(
-            c_name, host_name=self._current_parent_unit_name)
+            c_name, host_name=self._current_parent_unit_name,
+            file_id=self._current_file_id or "")
         self._current_optional_params = {
             hp.name.lower() for hp in child_hu.params if hp.is_optional}
         self._current_unit_param_names = {
@@ -2748,7 +2751,8 @@ class LowerToCppIRPass(Pass):
                 contains_lambdas.append(lambda_node)
             # Restore parent naming context
             self._current_unit_name = saved_unit_name
-            ctx.global_symbols.set_current_unit(saved_unit_name)
+            ctx.global_symbols.set_current_unit(
+                saved_unit_name, file_id=self._current_file_id or "")
             self._current_optional_params = saved_optional_params
             self._current_entry_names = saved_entry_names
             self._current_contained_names = saved_contained_names
@@ -2836,8 +2840,9 @@ class LowerToCppIRPass(Pass):
         # StatementFunctionPass; removed, audit round 7 B1.)
 
         self._current_unit_name = hu.name.lower() if hu.name else ""
-        ctx.global_symbols.set_current_unit(self._current_unit_name)
         self._current_file_id = file_id
+        ctx.global_symbols.set_current_unit(self._current_unit_name,
+            file_id=file_id or "")
         self._current_optional_params = {hp.name.lower() for hp in hu.params
                                          if hp.is_optional}
         self._current_unit_param_names = {hp.name.lower() for hp in hu.params}

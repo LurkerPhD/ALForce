@@ -63,7 +63,8 @@ class ParamCollectPass(Pass):
         self._unit_param_values: Dict[Tuple[Optional[str], str],
                                       Dict[str, str]] = {}
         for hu in ctx.hir_units:
-            ctx.global_symbols.set_current_unit(hu.name.lower())
+            ctx.global_symbols.set_current_unit(hu.name.lower(),
+                file_id=hu.file_id or "")
             # Seed the constant table with THIS unit's USE-imported module
             # PARAMETERs so a local PARAMETER initializer that references one
             # (REAL*8, PARAMETER :: ALPHA = ONE, where ONE is USE CONSTANTS_1)
@@ -94,7 +95,8 @@ class ParamCollectPass(Pass):
         # `static f2c_r8 zero_` while the use sites read the local `zero`).
         if ctx is not None:
             ctx.global_symbols.set_current_unit(
-                hu.name.lower() if hu.name else None, host_name=host_name)
+                hu.name.lower() if hu.name else None, host_name=host_name,
+                file_id=hu.file_id or "")
         src_file = getattr(hu, 'source_file', None) or "_unknown_"
         if seen_by_file is not None:
             seen = seen_by_file.setdefault(src_file, set())

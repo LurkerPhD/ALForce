@@ -1007,7 +1007,8 @@ def _lower_entry_body(pass_inst: Any, hu: HirUnit, ctx: PassContext,
     # An ENTRY shares the parent unit's symbol scope: keep the scoped table on
     # the parent so the entry's own params (registered is_dummy there) and the
     # shared parent locals both resolve via lookup.
-    ctx.global_symbols.set_current_unit(saved_unit_name)
+    ctx.global_symbols.set_current_unit(
+        saved_unit_name, file_id=getattr(pass_inst, '_current_file_id', '') or "")
     saved_has_alt_return = getattr(pass_inst, '_current_has_alt_return', False)
     pass_inst._current_has_alt_return = has_alt_return
     pass_inst._invalidate_lctx()  # entry context differs from parent unit
@@ -1023,7 +1024,8 @@ def _lower_entry_body(pass_inst: Any, hu: HirUnit, ctx: PassContext,
     pass_inst._current_has_alt_return = saved_has_alt_return
     pass_inst._current_unit_name = saved_unit_name
     pass_inst._current_parent_unit_name = saved_parent_unit_name
-    ctx.global_symbols.set_current_unit(saved_unit_name)
+    ctx.global_symbols.set_current_unit(
+        saved_unit_name, file_id=getattr(pass_inst, '_current_file_id', '') or "")
     pass_inst._invalidate_lctx()  # parent context restored
     return entry_body
 

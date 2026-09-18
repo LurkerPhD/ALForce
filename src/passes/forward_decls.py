@@ -482,7 +482,8 @@ class ForwardDeclPass(Pass):
         file_callee_types: Dict[str, Dict[str, CppType]] = {}
         for hu in h_units:
             sf = hu.source_file or "_unknown_"
-            gs.set_current_unit(hu.name.lower() if hu.name else None)
+            gs.set_current_unit(hu.name.lower() if hu.name else None,
+                                file_id=hu.file_id or "")
             for n in gs.current_scope_keys():
                 _s = gs.lookup_current(n)
                 if _s is None:

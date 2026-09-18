@@ -178,7 +178,7 @@ class ModuleUsePass(Pass):
         for (fid, uname), vnames in module_use_map.items():
             if not uname:
                 continue
-            gs.set_current_unit(uname)
+            gs.set_current_unit(uname, file_id=fid or "")
             for vn in vnames:
                 gsym = gs.lookup_global(vn)
                 if gsym is None:

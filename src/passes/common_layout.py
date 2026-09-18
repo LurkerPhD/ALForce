@@ -54,7 +54,8 @@ class CommonLayoutPass(Pass):
         # DIMENSION/type declarations (kept in the scoped table) are
         # authoritative — no sidecar per-unit collection.
         if symbols is not None:
-            symbols.set_current_unit(hu.name.lower())
+            symbols.set_current_unit(hu.name.lower(),
+                file_id=hu.file_id or "")
 
         for stmt in hu.body:
             if not isinstance(stmt, HirDeclaration) \

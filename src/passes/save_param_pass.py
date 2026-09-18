@@ -29,7 +29,8 @@ class SaveParamPass(Pass):
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         for hu in ctx.hir_units:
-            ctx.global_symbols.set_current_unit(hu.name.lower())
+            ctx.global_symbols.set_current_unit(hu.name.lower(),
+                file_id=hu.file_id or "")
             self._scan_hir(hu, ctx)
         ctx.global_symbols.set_current_unit(None)
 
@@ -47,9 +48,12 @@ class SaveParamPass(Pass):
         for child in getattr(hu, 'contains', []):
             if getattr(child, 'name', None):
                 ctx.global_symbols.set_current_unit(
-                    child.name.lower(), host_name=hu.name.lower())
+                    child.name.lower(), host_name=hu.name.lower(),
+                    file_id=hu.file_id or "")
                 self._scan_hir(child, ctx)
-                ctx.global_symbols.set_current_unit(hu.name.lower() if hu.name else None)
+                ctx.global_symbols.set_current_unit(
+                    hu.name.lower() if hu.name else None,
+                    file_id=hu.file_id or "")
             else:
                 self._scan_hir(child, ctx)
 

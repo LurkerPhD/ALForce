@@ -59,7 +59,7 @@ class DeclResolutionPass(Pass):
         """Merge TypeDeclPass outputs into each scope's HirSymbol."""
         # ── Merge type_decls into HirSymbol ──
         for (file_id, uname), decls in type_decls.items():
-            gs.set_current_unit(uname)
+            gs.set_current_unit(uname, file_id=file_id or "")
             for vname, cpp_type in decls.items():
                 sym = gs.get(vname)
                 if sym:
@@ -75,7 +75,7 @@ class DeclResolutionPass(Pass):
         """Merge ImplicitResolverPass outputs into each scope's HirSymbol."""
         # ── Merge implicit_types into HirSymbol ──
         for (file_id, uname), decls in implicit_types.items():
-            gs.set_current_unit(uname)
+            gs.set_current_unit(uname, file_id=file_id or "")
             for vname, cpp_type in decls.items():
                 sym = gs.get(vname)
                 if sym:
@@ -230,7 +230,8 @@ class DeclResolutionPass(Pass):
                        for d in dims):
                 continue
             gs = ctx.global_symbols
-            gs.set_current_unit(hu.name.lower() or None)
+            gs.set_current_unit(hu.name.lower() or None,
+                                file_id=hu.file_id or "")
             extents, lower_bounds, is_assumed, is_assumed_shape_flag = \
                 array_layout(dims, gs)
             ct = getattr(sym, 'cpp_type', None)

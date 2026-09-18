@@ -2007,12 +2007,13 @@ def _host_associated_symbol(name: str,
     parent = getattr(ctx, 'parent_unit_name', '') or ''
     if not parent:
         return None
-    saved = getattr(gs, '_current_unit', None)
+    saved = gs.current_unit_key()
     try:
-        gs.set_current_unit(parent)
+        gs.set_current_unit(parent,
+                            file_id=getattr(ctx, 'parent_file_id', '') or '')
         return gs.lookup_current(low)
     finally:
-        gs.set_current_unit(saved)
+        gs.set_current_unit_key(saved)
 
 
 def _char_array_is_assumed_size(sym: HirSymbol, ctx: LowerContext,

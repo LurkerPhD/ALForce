@@ -62,7 +62,8 @@ class StatementFunctionPass(Pass):
             # purely local array), while the merged global symbol carries no
             # such flag.  Innermost-first lookup makes the unit declaration
             # authoritative, exactly as CommonLayoutPass resolves members.
-            gs.set_current_unit(hu.name.lower() if hu.name else None)
+            gs.set_current_unit(hu.name.lower() if hu.name else None,
+                                file_id=hu.file_id or "")
             # Scan body for statement function assignments
             for s in hu.body:
                 if not self._is_stmt_func_assignment(s, gs):

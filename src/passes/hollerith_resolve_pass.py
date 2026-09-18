@@ -406,12 +406,14 @@ class HollerithResolvePass(Pass):
         total_converted = 0
 
         for hu in hir_units:
-            global_symbols.set_current_unit(hu.name.lower())
+            global_symbols.set_current_unit(hu.name.lower(),
+                file_id=hu.file_id or "")
             total_converted += _walk_body(hu.body, global_symbols)
             # Walk contained subprograms
             for contained in getattr(hu, 'contains', []):
                 global_symbols.set_current_unit(
-                    contained.name.lower(), host_name=hu.name.lower())
+                    contained.name.lower(), host_name=hu.name.lower(),
+                    file_id=hu.file_id or "")
                 total_converted += _walk_body(contained.body, global_symbols)
         global_symbols.set_current_unit(None)
 

@@ -43,11 +43,13 @@ class ArrayResultPass(Pass):
         gs = ctx.global_symbols if ctx.global_symbols is not None else {}
 
         for hu in ctx.hir_units or []:
-            gs.set_current_unit(hu.name.lower())
+            gs.set_current_unit(hu.name.lower(),
+                file_id=hu.file_id or "")
             self._scan(hu, array_results, array_shapes, gs)
             for child in getattr(hu, 'contains', []):
                 gs.set_current_unit(child.name.lower(),
-                                    host_name=hu.name.lower())
+                                    host_name=hu.name.lower(),
+                                    file_id=hu.file_id or "")
                 self._scan(child, array_results, array_shapes, gs)
         gs.set_current_unit(None)
 

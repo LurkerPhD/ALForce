@@ -35,8 +35,23 @@ class ScopedSymbolTable:
     def __init__(self) -> None:
         self._scopes: List[Dict[str, HirSymbol]] = [{}]  # index 0 = global
         self._scope_units: List[str] = [""]
-        self._unit_scope: Dict[str, Dict[str, HirSymbol]] = {}
-        self._current_unit: Optional[str] = None
+        # Per-unit scopes are keyed by (file_id, unit_name), NOT by name
+        # alone.  LAPACK ships many same-named units across files — 14
+        # SUBROUTINE XERBLA, four PROGRAM DMD_TEST, cchk1..cchk6 in both
+        # cblat2.f and cblat3.f — and a name-keyed map made them share one
+        # dict, so a unit could read a SIBLING's declaration.  Measured:
+        # BLAS's XERBLA declares CHARACTER*10 SRNAMT while EIG's declares
+        # CHARACTER*32, and the BLAS one was lowered with 32 — LEN_TRIM then
+        # reported 32, SRLEN = MIN(LEN_TRIM(SRNAME), 32) stopped matching,
+        # and every error-exit test in the ILP64 build failed.  Same defect
+        # class as R59 (expression extents) and R75 (kind selectors).
+        self._unit_scope: Dict[Tuple[str, str], Dict[str, HirSymbol]] = {}
+        # name → its keys in registration order.  Falls back to the first
+        # for a caller that cannot supply a file id, which is exactly the
+        # pre-R76 behaviour (and still correct whenever the name is unique).
+        self._unit_name_keys: Dict[str, List[Tuple[str, str]]] = {}
+        self._current_unit: Optional[Tuple[str, str]] = None
+        self._current_unit_name: Optional[str] = None
         self._current_host: Optional[str] = None  # current unit's direct host
         self._host_unit: Dict[str, str] = {}  # CONTAINS child unit → host unit
         self._intrinsics: Dict[str, HirSymbol] = {}
@@ -60,36 +75,63 @@ class ScopedSymbolTable:
 
     # ── Scope management ──────────────────────────────────────────
 
-    def enter_scope(self, unit_name: str = "") -> None:
-        """Push a new scope for *unit_name* and make it the current unit.
+    def _resolve_scope_key(self,
+                           unit_name: str) -> Optional[Tuple[str, str]]:
+        """The (file_id, unit_name) scope key for *unit_name*.
 
-        The per-unit scope dict is keyed by the unit NAME alone (the original
-        design assumed unique unit names).  Cross-file internal subprograms
-        may share a name (MYSTRAN has three CONTAINS ``GET_MAX_MIN_ABS`` in
-        different host units); a second registration must not REPLACE the
-        first unit's scope or the first host's local declarations (e.g. its
-        ``ll``) vanish from the shared dict and H007 reports them unresolved.
-        Reuse the existing dict so declarations accumulate — the same-named
-        units never reference each other's locals (host association only
-        reaches the enclosing host), so accumulation is safe.
+        Exact when the caller supplied a file id; otherwise the first unit
+        registered under that name.  The fallback keeps every call site that
+        cannot name its file working — and it is still correct whenever the
+        name is unique, which is the overwhelming majority of units.
         """
-        existing = self._unit_scope.get(unit_name.lower()) \
-            if unit_name else None
+        if self._current_unit is not None:
+            return self._current_unit
+        if not unit_name:
+            return None
+        keys = self._unit_name_keys.get(unit_name.lower())
+        return keys[0] if keys else None
+
+    def enter_scope(self, unit_name: str = "",
+                    file_id: str = "") -> None:
+        """Push a new scope for *unit_name* of *file_id* and make it current.
+
+        The scope is keyed by ``(file_id, unit_name)``, so same-named units in
+        DIFFERENT files keep separate declaration tables.  They used to share
+        one (the original design assumed unique unit names), which let a unit
+        read a sibling's declaration — see the ``_unit_scope`` note in
+        ``__init__`` for the measured BLAS/XERBLA failure.
+
+        Same-named units in the SAME file still accumulate into one dict, as
+        before: a ``CONTAINS`` subprogram of the same name in the same file is
+        the case the old merge existed for, and its declarations must not
+        replace the outer unit's.
+        """
+        key: Optional[Tuple[str, str]] = (
+            (file_id, unit_name.lower()) if unit_name else None)
+        existing = self._unit_scope.get(key) if key is not None else None
         if existing is not None:
             self._scopes.append(existing)
             self._scope_units.append(unit_name or "")
-            self._current_unit = unit_name.lower() or self._current_unit
+            self._current_unit = key
+            self._current_unit_name = unit_name.lower() or None
             return
         self._scopes.append({})
         self._scope_units.append(unit_name or "")
-        if unit_name:
-            self._unit_scope[unit_name.lower()] = self._scopes[-1]
-        self._current_unit = unit_name.lower() or self._current_unit
-
+        if key is not None:
+            self._unit_scope[key] = self._scopes[-1]
+            self._unit_name_keys.setdefault(
+                unit_name.lower(), []).append(key)
+        self._current_unit = key
+        self._current_unit_name = unit_name.lower() or None
 
     def set_current_unit(self, unit_name: Optional[str],
-                         host_name: Optional[str] = None) -> None:
+                         host_name: Optional[str] = None,
+                         file_id: str = "") -> None:
         """Set the current unit (used by per-unit passes / lowering).
+
+        *file_id* selects WHICH unit when several files declare the same
+        name; omitted, the first registered under that name is used (the
+        pre-R76 behaviour — correct whenever the name is unique).
 
         *host_name* is the current unit's direct host when it is a CONTAINS
         child (host association).  It is authoritative over the registered
@@ -98,7 +140,33 @@ class ScopedSymbolTable:
         other in the name-keyed map, so the lowering/pass that ENTERS the
         child scope supplies the real host explicitly.
         """
-        self._current_unit = unit_name.lower() if unit_name else None
+        if unit_name:
+            low = unit_name.lower()
+            keys = self._unit_name_keys.get(low)
+            key: Tuple[str, str] = (file_id, low)
+            if keys:
+                if key not in keys:
+                    # The caller named a file that never registered this
+                    # unit.  Fall back to the unit that DID register under
+                    # this name instead of creating a second, empty scope —
+                    # enter_scope is the registration authority, so a
+                    # consumer that cannot pin the file (or pins it
+                    # differently) must still see the collected
+                    # declarations.  When the name really is ambiguous, the
+                    # exact key IS present and is taken above, which is what
+                    # keeps same-named units apart (R76).
+                    key = keys[0]
+            else:
+                # Never registered (a pass switching to a unit it did not
+                # collect): give it a scope so its declarations have
+                # somewhere to land.
+                self._unit_scope[key] = {}
+                self._unit_name_keys[low] = [key]
+            self._current_unit = key
+            self._current_unit_name = low
+        else:
+            self._current_unit = None
+            self._current_unit_name = None
         self._current_host = host_name.lower() if host_name else None
 
     def set_host(self, child_name: str, host_name: str) -> None:
@@ -135,15 +203,73 @@ class ScopedSymbolTable:
             cur = self._host_unit.get(cur)
         return result
 
-    def lookup_in_unit(self, unit_name: str, name: str) -> Optional[HirSymbol]:
+    def current_unit_key(self) -> Optional[Tuple[str, str]]:
+        """The current unit's scope key, for a caller that saves/restores it.
+
+        A plain name is not enough: ``set_current_unit(name)`` resolves to the
+        FIRST unit registered under that name, so restoring a name would move
+        a same-named unit's context to a sibling.  Save and restore the key.
+        """
+        return self._current_unit
+
+    def set_current_unit_key(self,
+                             key: Optional[Tuple[str, str]]) -> None:
+        """Restore a key returned by :meth:`current_unit_key` verbatim."""
+        if key is None:
+            self._current_unit = None
+            self._current_unit_name = None
+            self._current_host = None
+            return
+        low = key[1]
+        if key not in self._unit_name_keys.get(low, []):
+            self._unit_scope[key] = {}
+            self._unit_name_keys.setdefault(low, []).append(key)
+        self._current_unit = key
+        self._current_unit_name = low
+
+    def items_each_scope_keyed(
+            self) -> Iterator[Tuple[Tuple[str, str], str, HirSymbol]]:
+        """Like :meth:`items_each_scope`, keyed by ``(file_id, unit_name)``.
+
+        The name alone cannot identify a scope (14 SUBROUTINE XERBLA), so a
+        caller that re-enters a scope to resolve a symbol against its OWN
+        unit needs the key — ``set_current_unit_key`` takes it.
+        """
+        keys = list(self._unit_name_keys.items())
+        # _scope_units and _scopes are parallel; walk the keys in the same
+        # declaration order items_each_scope uses.
+        ordered: List[Tuple[str, str]] = []
+        for low, keys_for_name in keys:
+            for k in keys_for_name:
+                if k in self._unit_scope:
+                    ordered.append(k)
+        by_scope = {id(sc): k for k, sc in self._unit_scope.items()}
+        for unit, sc in zip(self._scope_units, self._scopes):
+            _k = by_scope.get(id(sc))
+            if _k is None:
+                continue
+            for name, sym in sc.items():
+                yield _k, name, sym
+
+    def lookup_in_unit(self, unit_name: str, name: str,
+                       file_id: str = "") -> Optional[HirSymbol]:
         """Look *name* up in *unit_name*'s OWN scope only (no host/global
         fallback).
 
         Host-association consumers read a host's locals through this
-        accessor instead of switching the current unit.
+        accessor instead of switching the current unit.  *file_id* selects
+        which unit when several files declare the same name (omitted, the
+        first registered under it).
         """
-        sc = self._unit_scope.get(unit_name.lower())
-        return sc.get(name.lower()) if sc else None
+        low_name = name.lower()
+        if file_id:
+            sc = self._unit_scope.get((file_id, unit_name.lower()))
+            return sc.get(low_name) if sc else None
+        for key in self._unit_name_keys.get(unit_name.lower(), []):
+            sc = self._unit_scope.get(key)
+            if sc and low_name in sc:
+                return sc[low_name]
+        return None
 
     def register_function(self, name: str) -> None:
         """Mark *name* as a subroutine/function/ENTRY.
@@ -192,11 +318,11 @@ class ScopedSymbolTable:
         if local is not None:
             return local
         low = name.lower()
-        if self._current_unit:
+        if self._current_unit_name:
             # Host association: an internal (CONTAINS) subprogram sees the
             # enclosing host unit's locals.  A child-local declaration
             # shadows the host's (lookup_current already returned it).
-            for host_name in self.host_chain_names(self._current_unit):
+            for host_name in self.host_chain_names(self._current_unit_name):
                 sym = self.lookup_in_unit(host_name, low)
                 if sym is not None and not (sym.is_common
                                             and not sym.is_procedure):
@@ -211,7 +337,7 @@ class ScopedSymbolTable:
     def lookup_current(self, name: str) -> Optional[HirSymbol]:
         """Lookup restricted to the current unit's scope."""
         low = name.lower()
-        if self._current_unit:
+        if self._current_unit is not None:
             sc = self._unit_scope.get(self._current_unit)
             if sc and low in sc:
                 return sc[low]
@@ -230,7 +356,7 @@ class ScopedSymbolTable:
         return None
 
     def _current_scope(self) -> Dict[str, HirSymbol]:
-        if self._current_unit:
+        if self._current_unit is not None:
             sc = self._unit_scope.get(self._current_unit)
             if sc is not None:
                 return sc

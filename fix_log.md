@@ -5013,3 +5013,118 @@ if (t.comma) {                            // `(3.0D+00,` → 虚部在下一个 
   都只消费**一个值**（下一个 token 不被吞）；反向断言稠密形与
   `( 1.5 , 2.5 )` 仍只算一个值。
 * 端到端：探针跑完 `zbal.in` 应得 **13 个例子**且停在第 355 行的 `0` 哨兵。
+
+---
+
+## R76 — 同名单元共用作用域，COMMON 成员长度取自别的单元（BLAS `_64` 的 error-exit 全灭）
+
+### 现象
+
+R74 让 BLAS 的 error-exit 测试**第一次真正执行**（此前 `TSTERR` 也读不进来），
+于是暴露出它们**全部失败** —— 只在 ILP64 变体上可见：
+
+```
+sblat2_64.out:21:  SGEMV      ERROR-EXIT TESTS:        6 RUN,        6 FAILED
+                    *** XERBLA_64 was called with SRNAME = SGEMV_64  instead of SGEMV ***
+```
+
+非 64 变体 0 FAILED。参考构建两边都是 0。
+
+### 根因
+
+生成代码里同一个 COMMON 成员在两个单元中长度不同（`sblat2.cpp`）：
+
+```cpp
+void xerbla(...) {                                     // 3074
+    f2c::common_ref<f2c::fstring<32>> srnamt = {};     // ← 错，应为 10
+void MAIN__() {                                        // 3112
+    f2c::common_ref<f2c::fstring<10>> srnamt = {};     // ← 对
+```
+
+Fortran 源两处都是 `CHARACTER*10 SRNAMT`（`sblat2.f:156` 与 `:3413`）。
+32 是 `COMMON /SRNAMC/` 块的**总字节数**，说明这一处的成员类型来自
+**块布局**而不是本单元的声明。
+
+`src/lowering/common_hir.py:_emit_common_member_binding` 的取值顺序是
+`per_unit_type = gs.lookup_current(mname)[.cpp_type]`，取不到才回退到
+`m.type`（合并布局）。**单文件**转 `sblat2.f` 得到正确的 `fstring<10>`；
+**整目录**转就变成 32。
+
+区别在于：`ScopedSymbolTable._unit_scope` 是**按单元名索引**的
+（`symbol_collector._scope_name_for` 只返回小写单元名）。语料里有
+**14 个 `SUBROUTINE XERBLA`**，其中
+
+```
+benchmarks/lapack/TESTING/EIG/xerbla.f:90    CHARACTER*32       SRNAMT
+benchmarks/lapack/BLAS/TESTING/sblat2.f:3413 CHARACTER*10       SRNAMT
+```
+
+两个 `XERBLA` 共用一个 scope，`enter_scope` **故意**合并同名单元 ——
+于是转 BLAS 的 `XERBLA` 时 `lookup_current('srnamt')` 命中的是 EIG 那个
+`CHARACTER*32`。`MAIN__` 不重名，所以它是对的。
+
+### 后果链
+
+`fstring<32>` 按 32 字符读 `/srnamc/_[10]`，其后的内存被定义成 NUL 而非空格
+→ `LEN_TRIM(SRNAMT) = 32` → `SRLEN = MIN(LEN_TRIM(SRNAME), 32)`。
+`SRNAME` 在 `_64` 里是 `'SGEMV_64 '`（`LEN_TRIM = 8`）→ `SRLEN = 8` →
+比较 `'SGEMV_64'` vs `'SGEMV   '` → 不等 → 每个 error-exit 用例都失败。
+非 64 变体 `SRNAME = 'SGEMV '`（`LEN_TRIM = 5`）→ `SRLEN = 5` → 比前 5 个
+字符相等 —— **侥幸躲过**，这就是为什么只有 `_64` 变体暴露。
+
+### 与 R59/R75 是同一个根因
+
+* **R59**：两个同名单元 → 表达式 extent 塌成 0
+* **R75**：四个同名 `PROGRAM DMD_TEST` → kind 取自兄弟单元
+* **R76**：两个同名 `XERBLA` → COMMON 成员长度取自兄弟单元
+
+三次都是 `_unit_scope` **按名字键控**。R75 的修法（在 pass 内自建本单元
+参数表）只治了 kind 一条路；R76 走的是 lowering 的
+`common_hir._emit_common_member_binding`，另一条路。
+
+### 修法（已落地）
+
+`_unit_scope` 从「按单元名」改成「按 `(file_id, unit_name)`」：
+
+* `enter_scope(unit_name, file_id="")` —— 注册端带上 `hu.file_id`
+  （`symbol_collector.py`），并维护
+  `_unit_name_keys: name -> [key, ...]`（注册顺序）。
+* `set_current_unit(unit_name, host_name=None, file_id="")` —— 精确键存在
+  就用它；**不存在则回退到该名字已注册的第一个键**（不是新建空 dict）。
+  这条回退是必须的：`enter_scope` 才是注册权威，消费方拿不到或给错文件时
+  必须仍能看到已收集的声明（否则 `ArrayResultPass` 那类"测试直接
+  `enter_scope("arr_fn")`"的用法会得到一个空作用域，声明全看不见）。
+  名字**确实**有歧义时精确键就在表里，走的是精确分支 —— 这才是 R76 修好的。
+* `lookup_current` / `lookup_in_unit(name, file_id="")` 按键查；
+  `lookup_in_unit` 不带 file_id 时按注册顺序扫所有同名键（保持"任一命中"
+  的旧语义，避免把唯一名字的解析弄丢）。
+* 新增 `current_unit_key()` / `set_current_unit_key(key)` ——
+  存/还原**键**而不是名字。`expr_hir` 原来存 `gs._current_unit` 再
+  `set_current_unit(saved)`，元组化后既会崩、按名字还原也会跳到兄弟单元。
+
+调用点：`set_current_unit` 真实单元名 50 处（其中 21 处原本就有
+`file_id`，只是被丢掉了），`enter_scope` 1 处。
+
+**踩到的坑**：第一次改完 3 个单测回归（`ArrayResultPass`、`la_isnan`、
+`sisnan`）。前者的成因就是上面那条回退缺失。后两者是 `hu.file_id` 没传
+到 `expr_type_resolution` / `param_resolution` / `stmt_func_detect` /
+`forward_decls` / `save_param_pass` —— 我的机械替换只匹配了
+`set_current_unit(X.name.lower()
+...host_name=...)` 的换行形态，
+`host_name=` 写在同一行的漏掉了。**逐个补齐后才真正修好**；只改"看来
+相关"的那几处是不够的。
+
+### 影响面（预估）
+
+BLAS `_64` 的 error-exit 全族（`cblat1_64` 1723、`sblat1_64` 1965、
+`zblat1_64` 604、`sblat2_64`/`dblat2_64` 96、`sblat3_64`/`dblat3_64` 229），
+以及任何「同名单元 + 该单元声明了同名 COMMON 成员」的组合。
+
+### 验证
+
+* 红线 `tests/unit/test_same_named_units_keep_their_own_scope.py`：
+  两个同名 `XERBLA` + 不同 `SRNAMT` 长度，**改动前 failed，改动后 passed**。
+* **真实语料形状**：整目录同时转 `BLAS/TESTING/sblat2.f` 与
+  `TESTING/EIG/xerbla.f`，`sblat2.cpp` 的 `xerbla` 两处都是
+  `f2c::fstring<10>`（改动前是 32）✅
+* 全量单测 **1489 passed, 2 xfailed**（含 R38-A/R38-B 两条原本被回归打红的）。

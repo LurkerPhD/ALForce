@@ -104,7 +104,8 @@ class CallABIClassifierPass(Pass):
         # Resolve symbols against this unit's own scope (innermost-first) so a
         # same-named variable in an unrelated unit cannot skew the ABI class
         # (flat-table pollution, see scope_nested).
-        gs.set_current_unit(hu.name.lower())
+        gs.set_current_unit(hu.name.lower(),
+            file_id=hu.file_id or "")
         current_params = {hp.name.lower() for hp in hu.params}
         current_name = hu.name.lower()
         current_entry_names = entry_names_of(hu)

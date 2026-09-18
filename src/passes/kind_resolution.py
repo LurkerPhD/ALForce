@@ -59,11 +59,13 @@ class KindResolutionPass(Pass):
                                  compiler=ctx.fortran_compiler)
 
         for hu in ctx.hir_units:
-            gs.set_current_unit(hu.name.lower())
+            gs.set_current_unit(hu.name.lower(),
+                file_id=hu.file_id or "")
             self._resolve_unit(hu, gs, flags, ctx)
             for child in getattr(hu, 'contains', []):
                 gs.set_current_unit(child.name.lower(),
-                                    host_name=hu.name.lower())
+                                    host_name=hu.name.lower(),
+                                    file_id=hu.file_id or "")
                 self._resolve_unit(child, gs, flags, ctx)
 
         gs.set_current_unit(None)

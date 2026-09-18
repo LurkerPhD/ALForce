@@ -208,7 +208,8 @@ class CrossFileIncludePass(Pass):
         sf_names_by_unit: Dict[str, Set[str]] = {}
         for hu in ctx.hir_units:
             ctx.global_symbols.set_current_unit(
-                hu.name.lower() if hu.name else None)
+                hu.name.lower() if hu.name else None,
+                file_id=hu.file_id or "")
             for n in ctx.global_symbols.current_scope_keys():
                 _s = ctx.global_symbols.lookup_current(n)
                 if _s is not None and getattr(_s, 'is_stmt_func', False):

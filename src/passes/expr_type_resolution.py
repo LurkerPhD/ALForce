@@ -209,7 +209,8 @@ class ExprTypeResolutionPass(Pass):
         # — the same host-association authority lookup() uses, so a
         # same-named child under a different host resolves exactly
         # (gap_same_name_contains).
-        gs.set_current_unit(hu.name.lower(), host_name=host_name)
+        gs.set_current_unit(hu.name.lower(), host_name=host_name,
+                            file_id=hu.file_id or "")
         try:
             for stmt in hu.body:
                 self._walk(stmt)

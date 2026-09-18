@@ -668,6 +668,18 @@ struct arr {
             for (int i = 0; i < _count; i++) _row_start[i * _stride] = val;
             return *this;
         }
+        // Copy from another ROW SECTION (``a(2,:) = b(3,:)``).  WITHOUT this
+        // the compiler's IMPLICIT copy assignment wins over every template
+        // below — a non-template exact match beats a template that needs a
+        // deduction — and merely re-points this proxy's members at the
+        // source's memory, leaving the destination's own elements untouched.
+        row_proxy& operator=(const row_proxy& src) {
+            if (this == &src) return *this;
+            int n = src._count < _count ? src._count : _count;
+            for (int i = 0; i < n; i++)
+                _row_start[i * _stride] = src._row_start[i * src._stride];
+            return *this;
+        }
         template<typename Src, std::enable_if_t<
             !std::is_arithmetic_v<Src>, int> = 0>
         row_proxy& operator+=(const Src& src) {
@@ -722,6 +734,15 @@ struct arr {
         // Scalar assignment: a(:,1) = val → broadcasts scalar to all elements
         col_proxy& operator=(T val) {
             for (int i = 0; i < _count; i++) _col_start[i] = val;
+            return *this;
+        }
+        // Copy from another COLUMN SECTION (``a(:,2) = b(:,4)``) — see the
+        // note on row_proxy: the implicit copy assignment would win over the
+        // templates below and copy the proxy, not the elements.
+        col_proxy& operator=(const col_proxy& src) {
+            if (this == &src) return *this;
+            int n = src._count < _count ? src._count : _count;
+            for (int i = 0; i < n; i++) _col_start[i] = src._col_start[i];
             return *this;
         }
         // Compound assignment (a(:,j) = a(:,j) + expr lowered to
@@ -793,6 +814,16 @@ struct arr {
             for (int i = 0; i < _count; i++) _start[i * _stride] = val;
             return *this;
         }
+        // Copy from another RANGE SECTION (``a(i, 2:5) = b(j, 1:4)``) — see
+        // the note on row_proxy: the implicit copy assignment would win over
+        // the templates below and copy the proxy, not the elements.
+        range_proxy& operator=(const range_proxy& src) {
+            if (this == &src) return *this;
+            int n = src._count < _count ? src._count : _count;
+            for (int i = 0; i < n; i++)
+                _start[i * _stride] = src._start[i * src._stride];
+            return *this;
+        }
         template<typename Src, std::enable_if_t<
             !std::is_arithmetic_v<Src>, int> = 0>
         range_proxy& operator+=(const Src& src) {
@@ -846,6 +877,21 @@ struct arr {
         // Scalar assignment: arr(2:4) = val → broadcasts scalar to all elements
         slice_proxy& operator=(T val) {
             for (int i = 0; i < _count; i++) _start[i] = val;
+            return *this;
+        }
+        // Copy from another SECTION SLICE (``x(1:n) = y(1:n)``).  WITHOUT this
+        // the compiler's IMPLICIT copy assignment wins over the templates
+        // below — a non-template exact match beats a template that needs a
+        // deduction — so the statement merely re-points THIS proxy at the
+        // source's memory and copies no elements at all.  Corpus:
+        // `dchkdmd.f90:385 SINGVX(1:N) = WORK(1:N)` left SINGVX holding
+        // uninitialised heap (read back as 5.13E-310), failing every DGEDMD
+        // check and, through the pass branch's `READ(5,*)`, the whole `dmd`
+        // driver with `End of file`.
+        slice_proxy& operator=(const slice_proxy& src) {
+            if (this == &src) return *this;
+            int n = src._count < _count ? src._count : _count;
+            for (int i = 0; i < n; i++) _start[i] = src._start[i];
             return *this;
         }
         // Assign from a rank-1 slice-like view (e.g.

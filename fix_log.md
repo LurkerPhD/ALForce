@@ -4505,3 +4505,72 @@ Fortran 列表制导读取**会跨记录继续**直到列表填满；需要确�
 
 `zbal`/`zbb`/`zsb` 共 6 个 ctest 用例（`_64` 各一），是 R66/R68 同一族
 「消费边界算错 → 读穿输入」的第三例。
+
+## R72 — 语句函数的调用被退回隐式类型（`zsb` 挂起 + 复数族大面积数值失败）
+
+### 症状
+
+`edd_loop allcpp` 重转后的 ctest：**201 passed / 14 failed**，其中
+
+* `zsb`/`zsb_64` **挂起**（参考构建 0.00 秒、810 个测试全过）；
+* 复数族（`zgd`/`zed`/`zsvd`/`znep`/`zsep`/`zse2`/`zgg`）**大面积**数值失败。
+
+### 根因
+
+`src/passes/expr_type_resolution.py` 的 `ExprTypeResolutionPass._call_type`：
+
+```python
+t = self._symbol_type(expr.name)      # 已经拿到正确的 f2c_r8
+if isinstance(t, CppNamedType): return t
+if isinstance(t, CppArrayType): return t
+...
+return default_implicit_cpp_type(...)  # ← 标量类型被这里无条件覆盖
+```
+
+**`t` 是 `CppFundamentalType`（标量）时没有 `return t` 分支**，声明好的类型被
+隐式规则顶掉。
+
+触发者是**语句函数**。`benchmarks/lapack/SRC/zlargv.f`：
+
+```fortran
+      DOUBLE PRECISION   CABSMAX, ABSSQ
+      CABSMAX( FF ) = MAX( ABS( DBLE( FF ) ), ABS( DIMAG( FF ) ) )
+```
+
+语句函数**不在** `callee_signatures` 里（该表只收 unit / entry / CONTAINS 子程序），
+于是走到最后一行；`CABSMAX` 以 `C` 开头 → 隐式 REAL → **`f2c_r4`**。
+
+### 后果链（逐步实测）
+
+1. `SCALE = MAX( CABSMAX( F ), CABSMAX( G ) )` 两个操作数 `cpp_type` 都是 `f2c_r4`；
+2. `src/lowering/expr_hir.py` 的 `_type_directed_name` 据此选 `f2c::max_real`；
+3. `f2c::max_real(f2c_r4, f2c_r4)` 把两个 **double 截成 4 字节** →
+   |值| < 1e-38 时 `scale` **下溢成 0**；
+4. `IF( SCALE.LE.SAFMN2 )`（`SAFMN2 = 2.002e-146`，double 常量）**恒真**，
+   缩放 `SCALE = SCALE * SAFMX2`（`4.99e145`）恒为 0 → `GOTO 20` 的缩放循环
+   **永不终止**；
+5. ZLARGV 死循环 → ZHBTRD 挂起 → **`zsb` 挂起**。
+
+这是**接口截断**，不是精度漂移。
+
+### 修复
+
+在 `_is_struct_name` 之后、隐式回退之前补上：
+
+```python
+if t is not None:
+    return t      # 符号表已给出的标量类型就是答案
+```
+
+### 验证
+
+* `tests/unit/test_statement_function_keeps_its_type.py`：**先跑红线**
+  （未修时 `1 failed`），修后 `1 passed`。断言 `max_real` 不出现、`max_double` 出现。
+* 端到端转换 `SRC/zlargv.f`：修前 `f2c::max_real`，修后 **`f2c::max_double`**。
+* 全量单测 **1472 passed, 2 xfailed**。
+
+### 影响面
+
+不止 `zlargv`：**任何"符号表里有类型、却没有 `callee_signatures` 条目"的调用**
+都会被退回隐式类型。语句函数是最典型的一类 —— 这个缺陷把所有语句函数的返回
+类型都按名字首字母猜了一遍。

@@ -606,6 +606,26 @@ class ExprTypeResolutionPass(Pass):
             return t
         if self._is_struct_name(expr.name.lower()):
             return CppNamedType(name=expr.name.lower())
+        if t is not None:
+            # A SCALAR type the symbol table already gave us (CppFundamentalType,
+            # CppStringType, ...) is the answer, exactly like the two branches
+            # above.  This case used to fall through to the implicit rule below
+            # and get overwritten unconditionally, which silently discarded a
+            # declared type.
+            #
+            # Measured on LAPACK SRC/zlargv.f, whose statement function
+            #
+            #     DOUBLE PRECISION CABSMAX, ABSSQ
+            #     CABSMAX( FF ) = MAX( ABS( DBLE( FF ) ), ABS( DIMAG( FF ) ) )
+            #
+            # is not in ``callee_signatures`` (that table holds units, entries
+            # and CONTAINS children only).  ``_symbol_type('cabsmax')`` returns
+            # the declared f2c_r8, but the implicit rule then made it f2c_r4
+            # because the name starts with 'c'.  ``SCALE = MAX(CABSMAX(F), ...)``
+            # consequently lowered to f2c::max_real, which TRUNCATES two doubles
+            # to 4 bytes: scale underflowed to 0, and the ``IF (SCALE.LE.SAFMN2)``
+            # rescale loop in ZLARGV never terminated — the zsb driver hung.
+            return t
         # GenericInterfaceResolvePass rewrote a generic call to its specific
         # procedure.  That happens AFTER SymbolCollectorPass, so no symbol
         # exists for the rewritten name and the lookup above returns None —

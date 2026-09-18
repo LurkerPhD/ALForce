@@ -1196,8 +1196,62 @@ def _make_cross_dim_replacer(covered_dims: Any, lv: Optional[str]
     return _replace
 
 
-def _make_range_replacer(dim_pos: int, lv: str
+def _lv_for_section(rhs_idx: Any, lv: str, lhs_lo: Optional[HirExpr]) -> HirExpr:
+    """``lv`` (running the LHS range) → the RHS section's own index.
+
+    A section index is ``[lo, hi, step]`` with any element possibly absent.
+    ``lv`` counts elements from the LHS lower bound, so the RHS index is
+    ``lv - lhs_lo + rhs_lo``; an absent ``rhs_lo`` means 1, and an absent
+    ``lhs_lo`` likewise.  A non-constant step would make the mapping
+    non-affine and is left to the caller's existing behaviour (the loop
+    emitter rejects strided writes before reaching here in every corpus case),
+    so it passes through as the bare loop variable.
+    """
+    from src.hir.nodes import HirLiteral
+    _one = lambda: HirLiteral(value=1, lit_type="INTEGER")   # noqa: E731
+    rhs_lo = rhs_idx[0] if len(rhs_idx) >= 1 and rhs_idx[0] is not None else None
+    step = rhs_idx[2] if len(rhs_idx) > 2 else None
+    _is_one = step is None or (isinstance(step, HirLiteral)
+                               and getattr(step, 'value', None) == 1)
+    if not _is_one:
+        return HirVariable(name=lv)
+
+    lv_expr: HirExpr = HirVariable(name=lv)
+    # Subtract the LHS lower bound: lv already runs [lhs_lo ..], so shifting
+    # to a 0-based element counter means subtracting (lhs_lo - 1).
+    if lhs_lo is not None and not (isinstance(lhs_lo, HirLiteral)
+                                   and getattr(lhs_lo, 'value', None) == 1):
+        lv_expr = HirBinaryOp(op="-", left=lv_expr,
+                              right=HirBinaryOp(op="-", left=lhs_lo,
+                                                right=_one()))
+    # Add (rhs_lo - 1) to land on the RHS section's own lower bound.
+    if rhs_lo is not None and not (isinstance(rhs_lo, HirLiteral)
+                                   and getattr(rhs_lo, 'value', None) == 1):
+        lv_expr = HirBinaryOp(op="+", left=lv_expr,
+                              right=HirBinaryOp(op="-", left=rhs_lo,
+                                                right=_one()))
+    return lv_expr
+
+
+def _make_range_replacer(dim_pos: int, lv: str, lhs_lo: Optional[HirExpr] = None
                          ) -> Callable[[Optional[HirExpr]], Optional[HirExpr]]:
+    """Map a section's ranged dim onto the loop variable ``lv``.
+
+    ``lv`` runs over the LEFT-hand section's range ``[lhs_lo, lhs_hi]``, so an
+    index that ranges over the SAME element count is ``lv - lhs_lo + rhs_lo``
+    — the right-hand section's own lower bound must survive.
+
+    Dropping it shifts the whole copy by a constant.  The corpus case is
+    ``dchkdmd.f90:301``'s
+
+        Y0(1:M,1:N) = F(1:M,2:N+1)
+
+    which came out as ``y0_(_lv0, _lv1) = f(_lv0, _lv1)`` instead of
+    ``f(_lv0, _lv1 + 1)``: ``Y0`` was the X data shifted one snapshot, so
+    DGEDMDQ's singular values no longer matched DGEDMD's (3.08 vs 2.04 on the
+    first one), the driver's failure branch ran, and its debug ``read(*,*)``
+    ate the remaining stdin — ``ddmd`` died with "End of file" at LLOOP=2.
+    """
     def _replace_ranges(expr: Optional[HirExpr]) -> Optional[HirExpr]:
         if isinstance(expr, HirArrayRef):
             # ``indices`` is a heterogeneous list by design (a range subscript
@@ -1205,7 +1259,7 @@ def _make_range_replacer(dim_pos: int, lv: str
             new_indices: List[Any] = []
             for j, idx in enumerate(expr.indices):
                 if isinstance(idx, (list, tuple)) and j == dim_pos:
-                    new_indices.append(HirVariable(name=lv))
+                    new_indices.append(_lv_for_section(idx, lv, lhs_lo))
                 elif isinstance(idx, (list, tuple)):
                     # Nested range: pass through unchanged (handled by outer loop)
                     new_indices.append(idx)
@@ -1604,7 +1658,7 @@ def _lower_array_slice_loops(tgt: HirArrayRef, range_indices: List[Any], stmt: H
                 hi_s = (_bsym.cpp_name if _bsym and _bsym.cpp_name
                         else d.dim_expr)
 
-        replacer = _make_range_replacer(ri, loop_var)
+        replacer = _make_range_replacer(ri, loop_var, lo_expr)
         # The default stride is 1.  Detect it structurally on the HIR step
         # (铁律 6): store None for the default so the loop emitter never
         # compares a rendered step string against "1".

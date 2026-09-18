@@ -75,6 +75,51 @@ def raw_array_names_from_param_globals(param_globals: List[tuple]) -> Set[str]:
     }
 
 
+# C++ binding strength of the operators this renderer emits, LOWEST number =
+# binds TIGHTEST.  A child operand must be parenthesised whenever it would
+# otherwise be re-grouped: that needs parens when the child is no tighter than
+# its parent, i.e. ``child_level >= parent_level``.  ``**`` is absent on
+# purpose — it renders as a ``pow(...)`` CALL, which is atomic.
+_BIN_LEVEL = {"*": 1, "/": 1, "+": 2, "-": 2}
+_UNARY_LEVEL = 0
+# The only same-operator pairs C++'s left-to-right associativity reproduces
+# exactly.  ``-`` and ``/`` are NOT associative — ``a - (b - c)`` is not
+# ``a - b - c``, and for INTEGER operands neither is ``a * (b / c)`` vs
+# ``a * b / c`` — so those always keep their parens.
+_ASSOCIATIVE = ("+", "*")
+
+
+def _operand_str(child: Optional[HirExpr], rendered: str,
+                 parent_op: Optional[str] = None) -> str:
+    """Wrap ``rendered`` in parens if C++ would otherwise re-group it.
+
+    ``parent_op`` is the operator it sits under (``None`` for a unary parent,
+    whose operand must still be guarded: ``-(A+B)`` is not ``-a + b``).
+    """
+    from src.hir.nodes import HirBinaryOp, HirUnaryOp
+
+    if not isinstance(child, (HirBinaryOp, HirUnaryOp)):
+        return rendered
+    if isinstance(child, HirUnaryOp):
+        child_level, child_op = _UNARY_LEVEL, child.op
+    elif child.op == "**":
+        return rendered  # renders as pow(a, b) — a call, already atomic
+    else:
+        level = _BIN_LEVEL.get(child.op)
+        if level is None:
+            return rendered  # unknown operator: leave the rendering alone
+        child_level, child_op = level, child.op
+    parent_level = (_UNARY_LEVEL if parent_op is None
+                    else _BIN_LEVEL.get(parent_op))
+    if parent_level is None:
+        return rendered
+    if child_level < parent_level:
+        return rendered
+    if (child_op == parent_op and parent_op in _ASSOCIATIVE):
+        return rendered
+    return f"({rendered})"
+
+
 def dim_bound_to_str(expr: Optional[HirExpr],
                      resolve_name: Callable[[str], Optional[str]],
                      is_raw_array: Optional[Callable[[str], bool]] = None
@@ -103,20 +148,29 @@ def dim_bound_to_str(expr: Optional[HirExpr],
     if isinstance(expr, HirVariable):
         name = (expr.name or "").lower()
         return resolve_name(name) or name
-    if isinstance(expr, (HirBinaryOp, HirUnaryOp)):
-        opnd = ((expr.left, expr.right) if isinstance(expr, HirBinaryOp)
-                else (expr.operand,))
-        parts = [dim_bound_to_str(o, resolve_name, is_raw_array) for o in opnd]
-        if any(p is None for p in parts):
+    if isinstance(expr, HirUnaryOp):
+        operand_str = dim_bound_to_str(expr.operand, resolve_name, is_raw_array)
+        if operand_str is None:
             return None
-        if isinstance(expr, HirUnaryOp):
-            return f"-{parts[0]}" if expr.op == "-" else f"+{parts[0]}"
+        # A unary parent is the tightest binding there is, so its operand is
+        # always guarded: ``-(A+B)`` is not ``-a + b``.
+        guarded = _operand_str(expr.operand, operand_str)
+        return f"-{guarded}" if expr.op == "-" else f"+{guarded}"
+    if isinstance(expr, HirBinaryOp):
+        left = dim_bound_to_str(expr.left, resolve_name, is_raw_array)
+        right = dim_bound_to_str(expr.right, resolve_name, is_raw_array)
+        if left is None or right is None:
+            return None
         if expr.op == "**":
-            return f"{runtime_name('POW')}({parts[0]}, {parts[1]})"
-        # No outer parens: precedence is C++-identical for the integer
-        # arithmetic subset, and every caller wraps the whole bound in
-        # parens when it participates in an extent formula.
-        return f"{parts[0]} {expr.op} {parts[1]}"
+            return f"{runtime_name('POW')}({left}, {right})"
+        # No OUTER parens: this string is spliced into a larger extent formula
+        # by the caller, which parenthesises the whole bound itself.  Every
+        # OPERAND is parenthesised here when C++ would otherwise re-group it —
+        # see ``_operand_str``.  Emitting a bare `a + b` as the right operand
+        # of `*` produced `nmax * nmax + maxrhs` for the Fortran
+        # `NMAX*(NMAX+MAXRHS)`, a silently undersized array.
+        return (f"{_operand_str(expr.left, left, expr.op)} {expr.op} "
+                f"{_operand_str(expr.right, right, expr.op)}")
     if isinstance(expr, HirArrayRef):
         return _array_element_to_str(expr, resolve_name, is_raw_array)
     if isinstance(expr, HirFunctionCall):

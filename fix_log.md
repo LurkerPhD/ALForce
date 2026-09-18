@@ -5205,3 +5205,89 @@ R76 的「回退到 keys[0]」是一条**顺序相关的**语义：调用点少�
 file_id 差异、发现顺序、CBLAS 的 `FUNCTION LSE` 撞名），因为**我先立结论再找证据**。
 真正的突破口是一个我早该先做的廉价测量：**直接 diff 两份全量产物** ——
 它一次性给出「只有 4 个文件、只差一行」。
+
+## R78 — 维度界的括号被 C++ 优先级吃掉（`dstest` SIGSEGV / `zctest` double free）
+
+### 现象
+
+三个尚未跑完的 ctest 里的两个，`xlintstds`（`dstest`）与 `xlintstzc`（`zctest`）
+—— 它们**不是**两个 bug，是同一个：
+
+```
+xlintstds  exit=139 (SIGSEGV core dumped)   ← 崩在 ddrvab_ 主循环内
+xlintstzc  exit=139   stderr: double free or corruption (out)
+```
+
+参考基准（`_origin_release_tmp`，纯 Fortran）两者全过：`DSGESV 324 / DSPOSV 488`
+与 `ZCGESV 324 / ZCPOSV 488`。我们的 `zctest` 反而打出 verbose 表格
+（`ZCPOSV: 75/396`）—— 因为只有**出错**才 verbose，测试数 396≠488 也是同一后果。
+
+### 定位（决定性测量：valgrind）
+
+```
+Invalid write of size 4
+   at dlag2s_          ← double→real 转换，第一个写就越界
+   by dsgesv_  by ddrvab_  by MAIN__
+ Address 0x4e9b310 is 0 bytes after a block of size 69,760
+```
+
+`DLAG2S` 写 `SA(LDSA,*)`，而 `SA` 就是 `SWORK(PTSA)`。堆被写坏之后
+`sgetrs_`/`strsm_` 读到垃圾 → SIGSEGV。`zctest` 的 `ZLAG2C` 同理。
+
+### 根因
+
+`dchkab.f:113` 声明：
+
+```fortran
+REAL  SWORK(NMAX*(NMAX+MAXRHS))     ! 132*(132+16) = 19536 个 REAL = 78144 B
+```
+
+生成代码只给了 **17440** 个（**69760 B —— 与 valgrind 报的块大小逐字节一致**）：
+
+```cpp
+f2c::arr<f2c_r4> swork(nmax * nmax + maxrhs);
+```
+
+`src/hir/dim_expr.py` 的 `dim_bound_to_str` 有意**不给子表达式加括号**：
+
+```python
+# No outer parens: precedence is C++-identical for the integer
+# arithmetic subset, and every caller wraps the whole bound in
+# parens when it participates in an extent formula.
+return f"{parts[0]} {expr.op} {parts[1]}"
+```
+
+那句注释只在**两侧都是叶子**时成立。递归到 `NMAX*(NMAX+MAXRHS)` 时，右操作数
+先渲染成 `"nmax + maxrhs"`（它自己也"最外层不加括号"），拼起来就成了
+`"nmax * nmax + maxrhs"` —— C++ 按 `*` 优先重新结合，语义变了。
+
+**凡是最外层运算符优先级低于任一子树最外层运算符的表达式都会中招**，
+一元 `-` 同理（`-(A+B)` → `-a + b`）。
+
+### 修法
+
+新增 `_operand_str(child, rendered, parent_op)`：按 C++ 结合力给每个**操作数**
+按需加括号。只有当子结点比父结点**更松**（或同松）时才加；同运算符时仅
+`+`/`*` 可免（左结合恰好复现同样分组），`-`/`/` 一律加括号 —— 对整数而言
+`a*(b/c) ≠ a*b/c`。`**` 渲染成 `pow(...)` 调用，本身就是原子的。
+
+刻意**不**"一律加括号"：多余的括号不会算错，但会让同一条维度表达式在
+**声明处**与重算处渲染成两个不同的串，而那正是 R59 的成因。
+
+### 验证
+
+* 红测试先失败：`N*(N+M)` → `'n * n + m'`、`SWORK` → `'nmax * nmax + maxrhs'` ✅
+* 修后 3 个断言全过（含反向红线：`N*M` 仍是 `'n * m'`、`N+M*K` 仍是 `'n + m * k'`）✅
+* **独立复现**：单独转译 `dchkab.f` / `zchkab.f`，两者都得到
+  `nmax * (nmax + maxrhs)`；`zchkab.f:114` 的 `COMPLEX SWORK(NMAX*(NMAX+MAXRHS))`
+  证实 `zctest` 同一根因 ✅
+* 全量单测 **1492 passed, 2 xfailed**（零回归）✅
+
+### 教训
+
+`dim_bound_to_str` 的注释把一个**未验证的前提**写成了结论（"precedence is
+C++-identical"）。这类"渲染成字符串"的代码没有类型系统兜底，前提一旦不成立
+就是**静默的**语义改变 —— 这里表现为"数组小了 8384 字节"，直到越界写把堆
+写坏、在另一个函数里崩掉，才以"信号"的形式暴露，离现场隔了三层调用栈。
+`src/cpp_ir/expressions.py` 的 `CppBinaryOp._render_child` 是同类功能的**正确**
+实现（右子同优先级即加括号），可以作为该子集的参照。

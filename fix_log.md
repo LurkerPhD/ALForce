@@ -4649,3 +4649,77 @@ if t is not None:
   修后 `2 passed`。两条断言分别钉住"别名被解引用"和"值被折出来"，
   并反向断言 `wp` / `kind(` 都不许漏进生成代码。
 * 全量单测 **1473 passed, 2 xfailed**。
+
+## R73 — 单元本地的 kind PARAMETER 查不到（`ddmd`/`zdmd` 的堆越界写，即悬置已久的 R57）
+
+### 症状
+
+`edd_loop allcpp` 第 2 轮：**205 passed / 10 failed**，其中 `ddmd`/`ddmd_64`/
+`zdmd`/`zdmd_64` 的 stderr 是
+
+```
+free(): invalid pointer        /   munmap_chunk(): invalid pointer
+double free or corruption (out)
+```
+
+这正是**悬置已久的 R57**（历次会话都记为"从未诊断"）。
+
+### 根因
+
+`benchmarks/lapack/TESTING/EIG/dchkdmd.f90`：
+
+```fortran
+      PROGRAM DMD_TEST
+      use iso_fortran_env, only: real64
+      integer, parameter :: WP = real64
+      REAL(KIND=WP), ALLOCATABLE, DIMENSION(:) :: DA, DL, DR
+```
+
+`eval_kind_constant` 解析 `HirVariable` 时**只查 global 作用域**：
+
+```python
+sym = gs.lookup_global(name)
+```
+
+而一个程序单元自己声明的 PARAMETER 在**当前单元**作用域里。实测：
+
+```
+lookup_global('wp')  = None
+lookup_current('wp') = HirSymbol(init_value=HirVariable(name='real64'), is_parameter=True)
+```
+
+查不到 → `DA`/`DL`/`DR` 停在标志默认宽度 **`f2c_r4`**（正确是 `f2c_r8`）。
+
+### 后果：堆越界写，不是精度问题
+
+`DLATM1` 按 `DOUBLE PRECISION` 往 4 字节分配里写 8 字节。valgrind 实测：
+
+```
+Invalid write of size 8
+   at dlatm1_ → dlatmr_ → MAIN__
+Address 0 bytes after a block of size 40 alloc'd
+   at f2c::arr<float,1>::resize(int)
+```
+
+损坏在之后**任意一次** `free()` 才暴露 —— gdb 显示崩在
+`dtrevc3_ ← dgeev_ ← MAIN__` 的 `free()`，与分配点相隔很远。这也是它长期
+难诊断的原因：**症状位置与根因位置无关**。
+
+### 修复
+
+`const_expr.eval_kind_constant` 按 Fortran 作用域**由内向外**查：
+`lookup_current` 优先，再回退 `lookup_global`。内层遮蔽外层正是 Fortran 语义。
+
+### 验证
+
+* 真实 `dchkdmd.f90`：`da`/`dl`/`dr`/`z` 从 `f2c_r4` 全部转 **`f2c_r8`**。
+* `tests/unit/test_local_kind_parameter_shadows.py`：**先跑红线**（未修时
+  `2 failed`），修后 `2 passed`。第二条是反向红线 —— 本地 `wp = real64`
+  必须**遮蔽**模块里的 `wp = real32`，防止把作用域顺序改反。
+* 全量单测 **1475 passed, 2 xfailed**。
+
+### 与 R71 的关系
+
+两者都在 `eval_kind_constant` 上，但**是独立的洞**：R71 是"别名不被解引用 +
+`KIND()` 不折叠"，R73 是"只查 global 不查当前单元"。R71 修完后 `WP=real64`
+这支**仍然**是 `f2c_r4`（已实测确认），所以必须分别修、分别钉。

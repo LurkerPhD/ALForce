@@ -92,7 +92,25 @@ def eval_kind_constant(expr: Optional[HirExpr],
         if name in seen:
             return None  # circular reference
         seen.add(name)
-        sym = gs.lookup_global(name)
+        # Innermost scope first, exactly as Fortran name resolution works: a
+        # unit's own PARAMETER shadows a USE-imported one of the same name.
+        # Only the global scope used to be consulted, so a kind parameter
+        # declared LOCALLY was invisible --
+        #
+        #     program p
+        #       use iso_fortran_env, only: real64
+        #       integer, parameter :: wp = real64
+        #       real(kind=wp), allocatable :: da(:)
+        #
+        # left ``da`` at the flag default (f2c_r4) instead of f2c_r8.  LAPACK's
+        # dchkdmd/zdchkdmd spell it that way, and ZLATM1 then wrote doubles
+        # through a 4-byte allocation: valgrind reports "Invalid write of size
+        # 8 ... 0 bytes after a block of size 40 alloc'd by
+        # f2c::arr<float,1>::resize", and the damage surfaced later as
+        # `free(): invalid pointer` in DTREVC3 (the ddmd/zdmd ctest failures).
+        sym = gs.lookup_current(name) if hasattr(gs, "lookup_current") else None
+        if sym is None:
+            sym = gs.lookup_global(name)
         if sym is None:
             # ISO_FORTRAN_ENV kind parameters (REAL32, INT64, ...) are
             # intrinsic-module entities, not symbols: their numeric value

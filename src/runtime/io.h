@@ -804,6 +804,13 @@ struct _cx_tok {
     // then belongs to the following value (or the following record).
     bool second = false;
     double second_value = 0.0;
+    // `t.comma` alone cannot say whether the imaginary part is still to
+    // come: it is true BOTH for `,2.0)` (comma before the number, so the
+    // value is complete) and for `(3.0,` (comma after the number, so the
+    // imaginary part is in the NEXT token).  The two need opposite handling.
+    // This flag is the "after" case: the number was already scanned when the
+    // comma was met.
+    bool comma_after_number = false;
 };
 
 inline bool _cx_take(FILE* fp, _cx_tok& t) {
@@ -824,6 +831,15 @@ inline bool _cx_take(FILE* fp, _cx_tok& t) {
         if (*q == ')' ) { t.closed = true; *q = '\0'; break; }
         if (*q == ',') {
             t.comma = true;
+            // `p` is where the number starts.  A non-empty run before the
+            // comma means the comma came AFTER the real part (`(3.0,`), so
+            // the imaginary part is still in the next token — the caller
+            // must take one more.  An empty run means the comma came FIRST
+            // (`,2.0)`), which happens when the input spells the value with
+            // a blank before the comma: `(3.0 ,4.0)`.  That splits into
+            // `(3.0` + `,4.0)`, and the second token already carries BOTH
+            // parts, so taking a further token swallows the next value.
+            t.comma_after_number = (q != p);
             *q = '\0';
             after_comma = q + 1;
             break;
@@ -884,6 +900,29 @@ inline int read_complex_pair(FILE* fp, double& re, double& im) {
         if (!_cx_take(fp, t)) return -1;
         if (t.empty) {
             if (!_cx_take(fp, t)) return -1;
+        }
+        if (t.comma && !t.comma_after_number) {
+            // `(3.0 ,4.0)` — the input used a blank before the comma, so the
+            // value split as `(3.0` + `,4.0)`.  The real part came from the
+            // first token and the imaginary part is THIS token's number, so
+            // the value is COMPLETE.  Taking one more token here swallowed
+            // the following value: measured on zbal.in:326, where every such
+            // spelling lost a value and the read drifted to EOF by the 13th
+            // example (zbal/zbal_64 died with gfortran's `End of file`).
+            //
+            // `comma_after_number` is what separates this from `(3.0,` +
+            // `4.0)`, where the comma ends the real part and the imaginary
+            // part really is in the next token — that form must still take
+            // one more.  Both have `t.comma` set; only the position of the
+            // comma relative to the number tells them apart.
+            im = t.value;
+            if (t.closed) return 1;
+            long pos = ftell(fp);
+            _cx_tok c;
+            if (_cx_take(fp, c) && !c.closed) {
+                if (pos >= 0) fseek(fp, pos, SEEK_SET);
+            }
+            return 1;
         }
         if (t.comma) {
             if (!_cx_take(fp, t)) return -1;

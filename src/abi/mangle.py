@@ -68,10 +68,18 @@ def compiler_header_macros(compiler: str, int_width: int = 4,
     authorities adjacent.
     """
     del int_width, real_width
+    # Guarded, because the build ALSO passes these on the command line
+    # (`-DF2C_ABI_GFORTRAN` …) and an unguarded `#define` of an already-defined
+    # macro is a redefinition warning on every one of the ~6800 generated
+    # translation units.  Guarding rather than dropping the command-line flags
+    # keeps the generated file self-describing: a unit compiled outside the
+    # build system still selects the right ABI.
+    def _d(name: str) -> list:
+        return [f'#ifndef {name}', f'#define {name}', '#endif']
     lines = []
     if compiler == "ifort":
-        lines.extend(['#define F2C_COMPILER_IFORT', '#define F2C_ABI_IFORT'])
+        lines.extend(_d('F2C_COMPILER_IFORT') + _d('F2C_ABI_IFORT'))
     else:
-        lines.extend(['#define F2C_COMPILER_GFORTRAN', '#define F2C_ABI_GFORTRAN',
-                      '#define F2C_FC_GFORTRAN'])
+        lines.extend(_d('F2C_COMPILER_GFORTRAN') + _d('F2C_ABI_GFORTRAN')
+                     + _d('F2C_FC_GFORTRAN'))
     return lines

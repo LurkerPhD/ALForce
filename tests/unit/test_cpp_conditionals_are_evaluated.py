@@ -157,7 +157,13 @@ def test_a_compound_defined_condition_is_evaluated(tmp_path):
     text = cpp.read_text()
     assert "NO_SUCH_FUNCTION" not in text, (
         "`defined(X) && ...` 可判定（短路为假），必须整组丢弃：\n" + text)
-    assert "#if" not in text, "该组不该留下任何指令：\n" + text
+    # The generated preamble carries `#ifndef <ABI macro>` guards so that the
+    # file compiles whether or not the build passes the same macros on the
+    # command line, so "no #if at all" would be the wrong test.  What must not
+    # survive is THIS group — the discarded `defined(SOME_MACRO)` condition and
+    # its dependent text.
+    assert "SOME_MACRO" not in text, (
+        "该组不该留下任何指令（条件本身的宏名也不该出现）：\n" + text)
     rc = _compiles(out, cpp)
     assert rc.returncode == 0, rc.stderr[:1500]
 

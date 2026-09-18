@@ -3927,3 +3927,71 @@ Fortran 对零长数组有**定义好的**结果（gfortran 实测确认）：
 
 红测试 `tests/unit/test_maxval_minval_empty.py`（2 例：零长返回 ±huge、
 非空反向红线）。修复前段错误（退出码 -11）→ 修复后 2 passed。
+
+---
+
+## R63 — 生成前导的 ABI 宏重定义警告（`baseline.log` 里 6980×3 条）
+
+### 症状
+
+`build_lapack/f2c_log/baseline.log`（gate6，09:52）里每个生成 TU 打三条：
+
+```
+warning: "F2C_COMPILER_GFORTRAN" redefined     (6980 次)
+warning: "F2C_ABI_GFORTRAN" redefined          (6980 次)
+warning: "F2C_FC_GFORTRAN" redefined           (6980 次)
+```
+
+`6980` == 该次转换的 TU 数 —— 是个常数级噪音，淹没真正有用的告警。
+
+### 根因
+
+`src/abi/mangle.py` 生成的前导**无条件** `#define` 这三个宏，而构建又通过
+命令行 `-DF2C_COMPILER_GFORTRAN -DF2C_ABI_GFORTRAN -DF2C_FC_GFORTRAN`
+各定义一次（见 `build_lapack/compile_commands.json` 的编译命令）。两处都定义
+→ gcc 报 redefinition。
+
+**全语料只有这三个宏**，核对过：生成文件里的 `#define` 只有
+`F2C_FC_GFORTRAN` / `F2C_COMPILER_GFORTRAN` / `F2C_ABI_GFORTRAN` 各 6794 次，
+其余 `#define FOO_H` 是 include guard，不冲突。
+
+### 修复
+
+给生成侧加 `#ifndef` 守卫：
+
+```python
+def _d(name):
+    return [f'#ifndef {name}', f'#define {name}', '#endif']
+```
+
+**为什么选"守卫生成侧"而不是"移除命令行 `-D`"**：后者要改 CMake 的
+`target_compile_options`（构建系统），且会让生成文件在脱离构建系统时
+**失去 ABI 自描述能力**。守卫让两条路径共存，生成文件保持自足。
+
+### 验证（两种模式都要过 —— 只验"没警告"是不够的）
+
+| 模式 | 宏是否定义 | 警告 |
+|---|---|---|
+| 带 `-D`（CMake 命令行） | ✅ | **无** |
+| 不带 `-D`（生成文件自足） | ✅ | 无 |
+
+关键是**不带 `-D` 时宏仍必须 defined** —— 否则等于用"能编译"换来了"ABI 选错"，
+比警告严重得多。用 `-E -dM` 直接查预处理结果确认：两种模式下
+`F2C_ABI_GFORTRAN` 都在，`F2C_ABI_PROC` 展开为 `name ## _`（gfortran 分支）。
+
+`test_abi.py` + `test_cpp_emitter.py` 70 passed（它们用 `in lines` 子串断言，
+守卫不影响）。
+
+### 未处理（另一类，不属本项）
+
+`baseline.log` 里还有两类警告，**与宏无关**，且修它们要动构建系统/数组形状：
+
+* `-fdefault-integer-8 is valid for Fortran but not for C++`（3489 次）——
+  **ifort 配置**把 Fortran-only 标志转发给了 C++ 编译器。GNU 侧已有
+  `test_compile_commands_per_file_flags.py` 在守，ifort 侧是漏网的
+  构建系统问题。
+* `narrowing conversion ... f2c_i8 → int`（约 4800 次）——
+  `std::array<int,2>{lda, 1}` 里 `lda` 是 `f2c_i8`。CLI 未开 `-Wnarrowing`，
+  不计入警告噪音；LAPACK 维度上界远小于 2^31，无实际风险。
+* `writing N bytes into a region of size N`（448 次，`-Wstringop-overflow`）——
+  需逐个判断是否真越界，未展开。

@@ -268,6 +268,39 @@ struct f2c_c32 {
     void* data() { return this; }
 };
 
+// ── Overflow-safe complex division (Smith's algorithm) ──
+//
+// The textbook formula
+//
+//     (a.r*b.r + a.i*b.i) / d,   d = b.r*b.r + b.i*b.i
+//
+// overflows in the *intermediate* products even when the quotient itself is
+// perfectly representable: (5.2E291 - 4.6E291i) / (1.74E146 - 0i) needs
+// a.r*b.r = 9.1E437, far past DBL_MAX = 1.8E308, while the answer is only
+// 3.0E145.  gfortran compiles COMPLEX/COMPLEX with the scaled form instead,
+// so the same source yields a finite result there.  The damage showed up as
+// ZTRSM writing Inf, ZHERK turning it into -Inf, and ZPOTRF2's `AJJ.LE.ZERO`
+// then reporting a positive definite matrix as indefinite (zcposv.f type 9,
+// ANORM = 1/SMALL ≈ 4.0E292 — the only matrix type large enough to reach it).
+//
+// Smith: divide numerator and denominator by t = max(|b.r|,|b.i|).  Every
+// product is then bounded by the quotient's own magnitude.  A zero
+// denominator still yields NaN/inf, exactly as the textbook form does.
+inline void f2c_complex_div_parts(double ar, double ai, double br, double bi,
+                                  double& qr, double& qi) {
+    if (std::fabs(br) >= std::fabs(bi)) {
+        double t = bi / br;
+        double d = br + bi * t;
+        qr = (ar + ai * t) / d;
+        qi = (ai - ar * t) / d;
+    } else {
+        double t = br / bi;
+        double d = bi + br * t;
+        qr = (ar * t + ai) / d;
+        qi = (ai * t - ar) / d;
+    }
+}
+
 // f2c_c8 arithmetic with scalars (components are always f2c_r4 = float)
 inline f2c_c8 operator+(f2c_c8 a, f2c_c8 b) { return {a.r + b.r, a.i + b.i}; }
 inline f2c_c8 operator-(f2c_c8 a, f2c_c8 b) { return {a.r - b.r, a.i - b.i}; }
@@ -275,10 +308,9 @@ inline f2c_c8 operator+(f2c_c8 a) { return a; }
 inline f2c_c8 operator-(f2c_c8 a) { return {-a.r, -a.i}; }
 inline f2c_c8 operator*(f2c_c8 a, f2c_c8 b) { return {a.r*b.r - a.i*b.i, a.r*b.i + a.i*b.r}; }
 inline f2c_c8 operator/(f2c_c8 a, f2c_c8 b) {
-    double d = static_cast<double>(b.r)*b.r + static_cast<double>(b.i)*b.i;
-    f2c_r4 rd = static_cast<f2c_r4>(d);
-    return {static_cast<f2c_r4>((static_cast<double>(a.r)*b.r + static_cast<double>(a.i)*b.i) / d),
-            static_cast<f2c_r4>((static_cast<double>(a.i)*b.r - static_cast<double>(a.r)*b.i) / d)};
+    double qr, qi;
+    f2c_complex_div_parts(a.r, a.i, b.r, b.i, qr, qi);
+    return {static_cast<f2c_r4>(qr), static_cast<f2c_r4>(qi)};
 }
 inline f2c_c8 operator+(f2c_c8 a, f2c_r4 s) { return {a.r + static_cast<f2c_r4>(s), a.i}; }
 inline f2c_c8 operator-(f2c_c8 a, f2c_r4 s) { return {a.r - static_cast<f2c_r4>(s), a.i}; }
@@ -289,9 +321,9 @@ inline f2c_c8 operator-(f2c_r4 s, f2c_c8 a) { return {static_cast<f2c_r4>(s) - a
 inline f2c_c8 operator*(f2c_r4 s, f2c_c8 a) { return {static_cast<f2c_r4>(s) * a.r, static_cast<f2c_r4>(s) * a.i}; }
 inline f2c_c8 operator/(f2c_r4 s, f2c_c8 a) {
     // s / (zr,zi) = (s,0) / (zr,zi) = complex division, NOT element-wise
-    double d = static_cast<double>(a.r)*a.r + static_cast<double>(a.i)*a.i;
-    double sd = static_cast<double>(s);
-    return {static_cast<f2c_r4>((sd * a.r) / d), static_cast<f2c_r4>((-sd * a.i) / d)};
+    double qr, qi;
+    f2c_complex_div_parts(static_cast<double>(s), 0.0, a.r, a.i, qr, qi);
+    return {static_cast<f2c_r4>(qr), static_cast<f2c_r4>(qi)};
 }
 // f2c_c8 with integer scalars
 inline f2c_c8 operator+(f2c_c8 a, int s) { return {a.r + static_cast<f2c_r4>(s), a.i}; }
@@ -303,18 +335,18 @@ inline f2c_c8 operator-(int s, f2c_c8 a) { return {static_cast<f2c_r4>(s) - a.r,
 inline f2c_c8 operator*(int s, f2c_c8 a) { return {static_cast<f2c_r4>(s) * a.r, static_cast<f2c_r4>(s) * a.i}; }
 inline f2c_c8 operator/(int s, f2c_c8 a) {
     // s / (zr,zi) = (s,0) / (zr,zi) = complex division, NOT element-wise
-    double d = static_cast<double>(a.r)*a.r + static_cast<double>(a.i)*a.i;
-    double sd = static_cast<double>(s);
-    return {static_cast<f2c_r4>((sd * a.r) / d), static_cast<f2c_r4>((-sd * a.i) / d)};
+    double qr, qi;
+    f2c_complex_div_parts(static_cast<double>(s), 0.0, a.r, a.i, qr, qi);
+    return {static_cast<f2c_r4>(qr), static_cast<f2c_r4>(qi)};
 }
 
 inline f2c_c16 operator+(int s, f2c_c16 a) { return {static_cast<f2c_r8>(s) + a.r, a.i}; }
 inline f2c_c16 operator-(int s, f2c_c16 a) { return {static_cast<f2c_r8>(s) - a.r, -a.i}; }
 inline f2c_c16 operator*(int s, f2c_c16 a) { return {static_cast<f2c_r8>(s) * a.r, static_cast<f2c_r8>(s) * a.i}; }
 inline f2c_c16 operator/(int s, f2c_c16 a) {
-    double d = a.r*a.r + a.i*a.i;
-    double sd = static_cast<double>(s);
-    return {(sd * a.r) / d, (-sd * a.i) / d};
+    double qr, qi;
+    f2c_complex_div_parts(static_cast<double>(s), 0.0, a.r, a.i, qr, qi);
+    return {qr, qi};
 }
 // f2c_c8 comparison operators
 inline f2c_l4 operator==(f2c_c8 a, f2c_c8 b) { return f2c_l4(a.r == b.r && a.i == b.i ? -1 : 0); }
@@ -379,8 +411,9 @@ inline f2c_c8 operator+(f2c_r8 s, f2c_c8 a) { return {static_cast<f2c_r4>(s + a.
 inline f2c_c8 operator-(f2c_r8 s, f2c_c8 a) { return {static_cast<f2c_r4>(s - a.r), static_cast<f2c_r4>(-a.i)}; }
 inline f2c_c8 operator*(f2c_r8 s, f2c_c8 a) { return {static_cast<f2c_r4>(s * a.r), static_cast<f2c_r4>(s * a.i)}; }
 inline f2c_c8 operator/(f2c_r8 s, f2c_c8 a) {
-    double d = static_cast<double>(a.r)*a.r + static_cast<double>(a.i)*a.i;
-    return {static_cast<f2c_r4>((s * a.r) / d), static_cast<f2c_r4>((-s * a.i) / d)};
+    double qr, qi;
+    f2c_complex_div_parts(s, 0.0, a.r, a.i, qr, qi);
+    return {static_cast<f2c_r4>(qr), static_cast<f2c_r4>(qi)};
 }
 
 // f2c_c16 conversion from f2c_c8 (defined after f2c_c8 is complete)
@@ -392,7 +425,13 @@ inline f2c_c16 to_dcomplex(const f2c_c8& o) { return {static_cast<f2c_r8>(o.r), 
 inline f2c_c16& operator+=(f2c_c16& a, f2c_c16 b) { a.r += b.r; a.i += b.i; return a; }
 inline f2c_c16& operator-=(f2c_c16& a, f2c_c16 b) { a.r -= b.r; a.i -= b.i; return a; }
 inline f2c_c16& operator*=(f2c_c16& a, f2c_c16 b) { f2c_r8 tr = a.r*b.r - a.i*b.i; a.i = a.r*b.i + a.i*b.r; a.r = tr; return a; }
-inline f2c_c16& operator/=(f2c_c16& a, f2c_c16 b) { f2c_r8 d = b.r*b.r + b.i*b.i; f2c_r8 tr = (a.r*b.r + a.i*b.i)/d; a.i = (a.i*b.r - a.r*b.i)/d; a.r = tr; return a; }
+inline f2c_c16& operator/=(f2c_c16& a, f2c_c16 b) {
+    double qr, qi;
+    f2c_complex_div_parts(a.r, a.i, b.r, b.i, qr, qi);
+    a.r = qr;
+    a.i = qi;
+    return a;
+}
 
 // f2c_c16 arithmetic with scalars
 inline f2c_c16 operator+(f2c_c16 a, f2c_c16 b) { return {a.r + b.r, a.i + b.i}; }
@@ -401,8 +440,9 @@ inline f2c_c16 operator+(f2c_c16 a) { return a; }
 inline f2c_c16 operator-(f2c_c16 a) { return {-a.r, -a.i}; }
 inline f2c_c16 operator*(f2c_c16 a, f2c_c16 b) { return {a.r*b.r - a.i*b.i, a.r*b.i + a.i*b.r}; }
 inline f2c_c16 operator/(f2c_c16 a, f2c_c16 b) {
-    f2c_r8 d = b.r*b.r + b.i*b.i;
-    return {(a.r*b.r + a.i*b.i)/d, (a.i*b.r - a.r*b.i)/d};
+    double qr, qi;
+    f2c_complex_div_parts(a.r, a.i, b.r, b.i, qr, qi);
+    return {qr, qi};
 }
 inline f2c_c16 operator+(f2c_c16 a, f2c_r8 s) { return {a.r + s, a.i}; }
 inline f2c_c16 operator-(f2c_c16 a, f2c_r8 s) { return {a.r - s, a.i}; }
@@ -412,8 +452,9 @@ inline f2c_c16 operator+(f2c_r8 s, f2c_c16 a) { return {s + a.r, a.i}; }
 inline f2c_c16 operator-(f2c_r8 s, f2c_c16 a) { return {s - a.r, -a.i}; }
 inline f2c_c16 operator*(f2c_r8 s, f2c_c16 a) { return {s * a.r, s * a.i}; }
 inline f2c_c16 operator/(f2c_r8 s, f2c_c16 a) {
-    double d = a.r*a.r + a.i*a.i;
-    return {(s * a.r) / d, (-s * a.i) / d};
+    double qr, qi;
+    f2c_complex_div_parts(s, 0.0, a.r, a.i, qr, qi);
+    return {qr, qi};
 }
 inline f2c_c16 operator+(f2c_c16 a, int s) { return {a.r + static_cast<f2c_r8>(s), a.i}; }
 inline f2c_c16 operator-(f2c_c16 a, int s) { return {a.r - static_cast<f2c_r8>(s), a.i}; }
@@ -425,15 +466,19 @@ inline f2c_c16 operator+(f2c_c16 a, f2c_c8 b) { return {a.r + static_cast<f2c_r8
 inline f2c_c16 operator-(f2c_c16 a, f2c_c8 b) { return {a.r - static_cast<f2c_r8>(b.r), a.i - static_cast<f2c_r8>(b.i)}; }
 inline f2c_c16 operator*(f2c_c16 a, f2c_c8 b) { return {a.r*static_cast<f2c_r8>(b.r) - a.i*static_cast<f2c_r8>(b.i), a.r*static_cast<f2c_r8>(b.i) + a.i*static_cast<f2c_r8>(b.r)}; }
 inline f2c_c16 operator/(f2c_c16 a, f2c_c8 b) {
-    f2c_r8 d = b.r*b.r + b.i*b.i;
-    return {(a.r*static_cast<f2c_r8>(b.r) + a.i*static_cast<f2c_r8>(b.i))/d, (a.i*static_cast<f2c_r8>(b.r) - a.r*static_cast<f2c_r8>(b.i))/d};
+    double qr, qi;
+    f2c_complex_div_parts(a.r, a.i, static_cast<f2c_r8>(b.r),
+                          static_cast<f2c_r8>(b.i), qr, qi);
+    return {qr, qi};
 }
 inline f2c_c16 operator+(f2c_c8 a, f2c_c16 b) { return {static_cast<f2c_r8>(a.r) + b.r, static_cast<f2c_r8>(a.i) + b.i}; }
 inline f2c_c16 operator-(f2c_c8 a, f2c_c16 b) { return {static_cast<f2c_r8>(a.r) - b.r, static_cast<f2c_r8>(a.i) - b.i}; }
 inline f2c_c16 operator*(f2c_c8 a, f2c_c16 b) { return {static_cast<f2c_r8>(a.r)*b.r - static_cast<f2c_r8>(a.i)*b.i, static_cast<f2c_r8>(a.r)*b.i + static_cast<f2c_r8>(a.i)*b.r}; }
 inline f2c_c16 operator/(f2c_c8 a, f2c_c16 b) {
-    f2c_r8 d = b.r*b.r + b.i*b.i;
-    return {(static_cast<f2c_r8>(a.r)*b.r + static_cast<f2c_r8>(a.i)*b.i)/d, (static_cast<f2c_r8>(a.i)*b.r - static_cast<f2c_r8>(a.r)*b.i)/d};
+    double qr, qi;
+    f2c_complex_div_parts(static_cast<f2c_r8>(a.r), static_cast<f2c_r8>(a.i),
+                          b.r, b.i, qr, qi);
+    return {qr, qi};
 }
 
 // f2c_c16 with C++ double — f2c_r8 is always `double`, so these would

@@ -784,6 +784,13 @@ struct _cx_tok {
     bool paren = false, comma = false, closed = false, empty = true;
     bool number = false;
     double value = 0.0;
+    // A single whitespace-delimited token can carry BOTH parts —
+    // `(-6.0,-6.0)` is one token, not three.  The text after the comma is
+    // parsed into `second` here rather than discarded: discarding it made
+    // the caller reach for the NEXT token for the imaginary part, which by
+    // then belongs to the following value (or the following record).
+    bool second = false;
+    double second_value = 0.0;
 };
 
 inline bool _cx_take(FILE* fp, _cx_tok& t) {
@@ -797,9 +804,25 @@ inline bool _cx_take(FILE* fp, _cx_tok& t) {
         if (*p == ')') { t.closed = true; continue; }
         break;                                   // start of the number
     }
+    // Split at the first ',' — before it is the real part, after it (if
+    // anything) is the imaginary part, both inside this one token.
+    char* after_comma = nullptr;
     for (char* q = p; *q; ++q) {
         if (*q == ')' ) { t.closed = true; *q = '\0'; break; }
-        if (*q == ',') { t.comma = true; *q = '\0'; break; }
+        if (*q == ',') {
+            t.comma = true;
+            *q = '\0';
+            after_comma = q + 1;
+            break;
+        }
+    }
+    if (after_comma != nullptr) {
+        for (char* q = after_comma; *q; ++q)
+            if (*q == ')') { t.closed = true; *q = '\0'; break; }
+        char* s = after_comma;
+        while (*s == ' ' || *s == '\t') ++s;
+        if (*s != '\0' && parse_fortran_number(s, t.second_value))
+            t.second = true;
     }
     for (char* q = p; *q; ++q)
         if (*q != ' ' && *q != '\t') { t.empty = false; break; }
@@ -820,6 +843,27 @@ inline int read_complex_pair(FILE* fp, double& re, double& im) {
     }
     if (!t.number) return -1;                    // consumed junk
     re = t.value;
+
+    // Both parts in ONE token: `(-6.0,-6.0)`.  Take the imaginary part from
+    // this same token.  Falling through to the comma branches below would
+    // read the NEXT token, which is the following value — measured on
+    // ced.in's CSX section, where that turned `(-6,-6) (-7,-7)` into
+    // `(-6,-7)` and misaligned every later record.
+    //
+    // This must be checked BEFORE the `t.closed` early-out below: the dense
+    // form's trailing `)` sits in the same token, so `closed` is set too and
+    // the early-out would return with the imaginary part still zero.
+    if (t.second) {
+        im = t.second_value;
+        if (t.closed) return 1;
+        long pos2 = ftell(fp);
+        _cx_tok c2;
+        if (_cx_take(fp, c2) && !c2.closed) {
+            if (pos2 >= 0) fseek(fp, pos2, SEEK_SET);
+        }
+        return 1;
+    }
+
     if (t.closed) return 1;                      // `1.5)` — imaginary part omitted
 
     if (!t.comma) {

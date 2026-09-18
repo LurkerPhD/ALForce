@@ -4311,3 +4311,74 @@ end = end_raw.get("value", 1) if isinstance(end_raw, dict) else int(end_raw)
 修它需要 AST 级的常量表达式求值器（`src/param_expr.py` 只认 HIR 节点，
 `lower_to_cppir` 里那个 `_const_int` 是 HIR 专用且依赖 `param_values`）。
 **这是 R61（DATA 隐含 DO）的同一片区域，单独一轮处理。**
+
+## R68 — 稠密复数 `(-6.0,-6.0)` 的虚部去读了下一个 token（`ced` CSX 段读穿输入）
+
+### 症状
+
+`ced` 的 CSX 段读穿输入，`Fortran runtime error: End of file` 终止，
+**CVX 段整个没跑**（参考里 CVX 有 5172 个测试）。CSX 段测试数我 4419 /
+参考 3994 —— 多出来的正是重复消费的记录。
+
+### 根因
+
+`benchmarks/lapack/TESTING/EIG/ced.in` 的 CSX 段用**两种**复数写法：
+
+```
+( 5.0000E+00, 9.0000E+00)      ← 逗号后有空格：三个 token  `(`, `5.0,`, `9.0)`
+(-6.0000E+00,-6.0000E+00)      ← 逗号后紧跟负号：**一个** token
+```
+
+R60 加的 `read_complex_pair`（`src/runtime/io.h`）把「逗号之后」一律当成
+**下一个 token**：
+
+```cpp
+if (*q == ',') { t.comma = true; *q = '\0'; break; }   // 后半段被丢弃
+...
+if (t.comma) { if (!_cx_take(fp, t)) return -1; }       // 去读下一个 token
+```
+
+稠密形式于是：实部读对（`-6`），虚部去读**下一个 token** —— 那已经是
+**下一条记录的实部**（`-7`）。最小复现：
+
+```
+输入                          实测       应为
+( 5.0000E+00, 9.0000E+00)    (5,9)      (5,9)      ✓ 稀疏：三个 token
+(-6.0000E+00,-6.0000E+00)    (-6,-7)    (-6,-6)    ✗ 稠密：一个 token
+```
+
+**位置流对但位置错**：每条记录多吃一个 token，累积到第 11 条记录整体错位，
+最终读穿输入。这与权威探针（把 `cdrvsx.f` 复制到 tmp 插桩、链接参考构建的
+`xeigtstc.dir/*.o`）给出的「记录 1–10 完全一致、**记录 11 分叉**」完全吻合；
+插桩显示我的构建在记录 11 读到的 `(1, 3)` 正是该记录自己的 `ISLCT` 行。
+
+### 修复
+
+让 `_cx_take` 把**同一个 token 内**逗号之后的部分解析出来，而不是丢弃：
+
+```cpp
+struct _cx_tok {
+    ...
+    bool second = false;          // 本 token 内含虚部
+    double second_value = 0.0;
+};
+```
+
+`read_complex_pair` 在 `t.comma` 分支之前先取它：
+
+```cpp
+if (t.second) { im = t.second_value; ... return 1; }
+```
+
+**顺序是关键**：必须在 `if (t.closed) return 1;` 之前判断 —— 稠密形式的收尾
+`)` 就在同一个 token 里，`closed` 也被置位，早退会让虚部停在 0。
+
+### 验证
+
+* 新增 `tests/unit/test_dense_complex_pair.py`：先跑**红线 3/3 命中**
+  （未修状态），修后全绿。覆盖：
+  1. 稠密形式两个分量都要读对（`(-6,-6)`、`(-7,-7)`、`(-1,-2)`）；
+  2. **四种合法写法**（`( 1.0, 2.0)` / `(1.0,2.0)` / `1.0,2.0` /
+     `( 1.0 , 2.0 )`）必须等价 —— 这正是 `read_complex_pair` 存在的理由；
+  3. 反向红线：修稠密形式时不许顺手多吃一条（第 4 条必须完好）。
+* 手工核对：省略虚部 `1.5)` 仍给 `(1.5, 0)`。

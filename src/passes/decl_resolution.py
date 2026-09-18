@@ -9,7 +9,7 @@ After this pass, _lower_hir_decl becomes a trivial CppVarDecl emitter.
 """
 
 from __future__ import annotations
-from typing import Set
+from typing import Any, Iterator, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.symbol_table import ScopedSymbolTable
@@ -194,6 +194,77 @@ class DeclResolutionPass(Pass):
                     elif lbs:
                         sym.cpp_type.lower_bounds = lbs
 
+    def _recompute_expr_extents(self, ctx: PassContext) -> None:
+        """Recompute expression-bound array extents on each declaration's OWN symbol.
+
+        An expression bound (``X( 5*NMAX )``) is not representable at the
+        type-mapping layer, so ``ast_to_hir`` writes a placeholder ``"0"``
+        extent and the authoritative value is recomputed here from the HIR
+        expression (see ``DeclResolutionPass._wrap_array_types``).
+
+        That recompute walks ``gs.items_each_scope()``, which cannot reach
+        every symbol: ``ScopedSymbolTable.enter_scope`` keys the per-unit
+        scope dict by unit NAME alone (it must — same-named CONTAINS
+        subprograms in one host share a scope), so when two FILES declare the
+        same unit name the second registration REUSES the first's dict and
+        its symbols overwrite the first file's under the same key.  The first
+        file's ``HirSymbol`` is then orphaned — absent from the dict, so
+        ``items_each_scope`` never yields it and the placeholder survives.
+        Lowering reads that orphan (``stmt_hir._decl_emit_var``), so the array
+        is emitted with extent 0 and any write to it is a heap overflow.
+
+        Corpus: ``schkee.F`` + ``xeigtsts_64_sources/schkee_64.F`` are both
+        ``PROGRAM SCHKEE`` (likewise ``sblat2.f`` + ``sblat2_64.f``), so the
+        32-bit twin kept ``x(0)`` while the ``_64`` twin got ``5 * nmax`` —
+        and ``sckglm``/``smvch`` segfaulted on the zero-extent one.
+
+        Walking the HIR tree reaches every declaration by construction, so no
+        symbol can be missed because a name-keyed table lost it.
+        """
+        for hu, sym in self._iter_decl_symbols(ctx):
+            dims = getattr(sym, 'dimensions', None)
+            if not (getattr(sym, 'is_array', False) and dims):
+                continue
+            if not any((d.upper is None and d.upper_expr is not None)
+                       or (d.lower is None and d.lower_expr is not None)
+                       for d in dims):
+                continue
+            gs = ctx.global_symbols
+            gs.set_current_unit(hu.name.lower() or None)
+            extents, lower_bounds, is_assumed, is_assumed_shape_flag = \
+                array_layout(dims, gs)
+            ct = getattr(sym, 'cpp_type', None)
+            if isinstance(ct, CppArrayType):
+                ct.extents = extents
+                ct.lower_bounds = lower_bounds
+                ct.is_assumed_size = is_assumed
+                ct.is_assumed_shape = is_assumed_shape_flag
+            elif ct is not None:
+                sym.cpp_type = CppArrayType(
+                    element_type=ct, extents=extents,
+                    lower_bounds=lower_bounds,
+                    is_assumed_size=is_assumed,
+                    is_assumed_shape=is_assumed_shape_flag)
+        ctx.global_symbols.set_current_unit(None)
+
+    @staticmethod
+    def _iter_decl_symbols(ctx: PassContext) -> Iterator[Tuple[Any, Any]]:
+        """Yield ``(unit, HirSymbol)`` for every declaration symbol in the HIR.
+
+        Recurses through ``HirUnit.contains`` (a nested internal subprogram is
+        a unit in its own right) and skips meta declarations — PARAMETER /
+        COMMON / EXTERNAL carry no array shape of their own.
+        """
+        from src.hir.nodes import HirDeclaration
+        stack = list(getattr(ctx, 'hir_units', None) or [])
+        while stack:
+            hu = stack.pop()
+            stack.extend(getattr(hu, 'contains', None) or [])
+            for stmt in (getattr(hu, 'body', None) or []):
+                if isinstance(stmt, HirDeclaration) and not stmt.is_meta:
+                    for sym in stmt.variables:
+                        yield hu, sym
+
     def _wrap_untyped_arrays(self, gs: ScopedSymbolTable,
                              ctx: PassContext) -> None:
         """Wrap arrays with cpp_type None but a Fortran type set."""
@@ -351,6 +422,7 @@ class DeclResolutionPass(Pass):
         self._set_cpp_names(gs)
         self._fix_array_extent_names(gs)
         self._wrap_array_types(gs, ctx)
+        self._recompute_expr_extents(ctx)
         self._wrap_untyped_arrays(gs, ctx)
         self._wrap_cray_pointee_types(gs, ctx)
         self._wrap_f90_pointer_types(gs)

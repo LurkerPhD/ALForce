@@ -3560,8 +3560,88 @@ WRITE/PRINT → `f2c::output_unit` 6），并问运行期已有的权威而不�
 | 组 | 数量 | 已知 |
 |---|---|---|
 | `*SVX` 家族（`GESVX`/`GTSVX`/`PPSVX`/`SYSVX`/`POSVX`…） | 40 测试 | LIN 测试器报 `test(4)` 失败；**参考端 0 行失败 vs C++ 端 4211 行**。链路 `*SVX → *GERFS → *LACON`。`test(4)=norm(X-XACT)/(norm(XACT)·FERR)`，实测值 `0.16777E+08` 与 `1/eps≈2^24` 吻合 —— 这提示 `FERR` 塌陷，但**该机制尚未验证**（探针链接参考库时 SIGSEGV，未取到 FERR 实测值）。 |
-| BLAS `xblat2/3` | 8 | 四种精度、实/复全失败；尚未定位 |
-| `glm` / `lse` | 8 | 四精度全失败；尚未定位 |
+| BLAS `xblat2/3` | 8 | **R59**（见下）—— R58 修好文件名后暴露的 `YY` 零长数组段错误 |
+| `glm` / `lse` | 8 | **R59**（见下）—— `X(5*NMAX)` 塌成 `x(0)`，`sckglm` 段错误 |
 | EIG 复数簇（`ced`/`cgd`/`cgbal`/`cgbak`/`zed`/`zgd`/`zsb`/`zbb`） | ~24 | 复数系偏多；`ced` 已由 R52 两半修掉挂死，但仍有数值失败；尚未逐个定位 |
 | `svd` / `se2` | 6 | 实/复皆有；尚未定位 |
 | `*dmd` | 4 | **R57**（本轮新暴露） |
+
+---
+
+## R59 — 同名程序单元共存时，表达式维度塌成 0（`glm`/`lse` + BLAS 共 16 个测试）
+
+### 症状
+
+* `TESTING/EIG/schkee.cpp:131`：`f2c::arr<f2c_r4> x(0);` —— 源码是
+  `X( 5*NMAX )`（`NMAX` = `PARAMETER (NMAX=132)`）。**同一语句**里的
+  `TAUA(NMAX)`/`TAUB(NMAX)` 都正确渲染成 132。
+  → `sckglm`/`scklse` 拿它当实参后写 `x[0]`，**SIGSEGV**（gdb:
+  `smvch_` 风格的越界写，首次迭代 i=1 → x[0]）。8 个测试。
+* `BLAS/TESTING/sblat2.cpp`：`aa(0)`、`xx(0)`、`yy(0)`（源
+  `AA(NMAX*NMAX)`、`XX(NMAX*INCMAX)`、`YY(NMAX*INCMAX)`）。
+  → `YY` 指针为 NULL（gdb 实测 `_p = 0x0`），`smvch_` 解引用 **SIGSEGV**。
+  8 个 BLAS 测试器。
+
+**规律**：纯标识符维度（`NMAX`）与二维（`D(NMAX,12)`）全对；
+**任何含 `*` 的维度表达式都塌成字面量 `0`**。
+
+### 根因 —— 占位符的"补写"打在了错的对象上（三处叠加）
+
+1. **`src/passes/ast_to_hir.py:1746`** —— 表达式维度界
+   （`d.upper_expr`，如 `5*NMAX`）在类型映射层无法表示，于是**有意**写入
+   占位符 `"0"`，注释声明"权威值由 DeclResolutionPass 从 HIR 表达式重算"。
+
+2. **`src/symbol_table.py:76-79`**（`enter_scope`）—— per-unit scope dict
+   只按**单元名**做键（这个设计本身是对的：MYSTRAN 有三个同名 CONTAINS
+   `GET_MAX_MIN_ABS` 必须共用一个 scope）。但两个**文件**声明同名单元时
+   也命中这条复用规则，于是第二个文件的 `x` 覆盖第一个文件的 `x`（同一 key）。
+
+3. **`src/passes/decl_resolution.py:143`** 的重算只遍历
+   `gs.items_each_scope()` —— 第一个文件的 `HirSymbol` 已被挤出该 dict，
+   成了**孤儿**，`items_each_scope` 再也看不到它，占位符 `"0"` 存活下来。
+   而 lowering 读的正是这个孤儿（`stmt_hir._decl_emit_var`）。
+
+**与批处理规模无关**：两个 7 行文件就能复现。LAPACK 里 32 位版先注册，
+所以 `schkee.cpp`/`sblat2.cpp` 坏，`schkee_64.cpp`/`sblat2_64.cpp` 正确
+（`sblat2.f` 与 `xblat2s_64_sources/sblat2_64.f` 都是 `PROGRAM SBLAT2`）。
+
+这也解释了为什么**单文件转译永远是对的**、为什么"两个不同名的文件一起
+转译"是个**假对照** —— 单元名不同就不冲突。
+
+### 修复
+
+`src/passes/decl_resolution.py` 新增 `_recompute_expr_extents(ctx)`：
+按 **HIR 树**遍历每个 `HirDeclaration` 的 `HirSymbol`（递归 `contains`，
+跳过 `is_meta`），对带表达式界的数组就地重算 extents。HIR 树按构造覆盖
+每一个声明，因此不会有符号因为"按名字做键的表丢了它"而被漏掉。
+
+放在 `_wrap_array_types` 之后：那时 `array_layout` 已经能从符号表查到
+PARAMETER（如 `NMAX` → `nmax`），所以得到的字符串与既有正常路径一致。
+
+### 验证
+
+| | 修复前 | 修复后 |
+|---|---|---|
+| `schkee.cpp` + `schkee_64.cpp` | `x(0)` / `x(5 * nmax)` | **`x(5 * nmax)` / `x(5 * nmax)`** |
+| `sblat2.cpp` + `sblat2_64.cpp` | `aa(0) xx(0) yy(0)` / 正确 | **两侧全部 `aa(nmax*nmax)` `xx/yy(nmax*incmax)` `z(2*nmax)`** |
+| 两个同名 `PROGRAM DUP`，`REAL A(2*N)` | `a(0)` / `a(2 * n)` | **`a(2 * n)` / `a(2 * n)`** |
+
+红测试：`tests/unit/test_same_unit_name_keeps_expr_extents.py`
+（3 个用例：最小复现、真实语料、异名反向红线）。修复前 2 failed，
+修复后 3 passed。
+
+### 排除的可疑点（有实测依据）
+
+* **不是"求值失败静默回退 0"**：`dim_bound_to_str` 在 `5*NMAX` 上**一次都没
+  被调用** —— 真值全程都在 HIR 里（`HirBinaryOp(5, *)`），没有任何求值发生。
+* `lower_to_cppir.py` 的 `_fold_param_type_extents` / `_fold_param_refs` /
+  `_fold_imported_array_extents`：`schkee` 是 PROGRAM 不是 USE 导入数组，
+  且这些只处理**已经正确**的 extent 文本。
+* `mangle_external_module_extents`：只重写标识符 token，`['0']` 里没有
+  标识符可匹配。
+* `type_decl_pass._fold_int` / `_wrap_decl_dims`：那里确实存在**第二个**同形
+  `"0"` 生产者（`d.dim_expr if d.dim_expr else "0"`，`upper_expr` 维度的
+  `dim_expr` 是 `""`），但它写进 pass 局部的 `declared` dict，从不回写
+  `global_symbols`，因此不是 emitter 读的那个对象。**原理上有同一个洞**
+  （同样不问 `upper_expr`），若该 dict 将来变成权威会复现同一症状 —— 留作
+  待观察，当前不是活因。

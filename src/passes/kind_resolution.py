@@ -24,7 +24,7 @@ never re-derives symbol information from the HIR.
 """
 
 from __future__ import annotations
-from typing import Set
+from typing import Any, Dict, Optional, Set
 
 from src.symbol_table import ScopedSymbolTable
 from src.passes.infrastructure import Pass, PassContext, PassResult
@@ -88,6 +88,43 @@ class KindResolutionPass(Pass):
         # key shape is used here rather than building a second alias table.
         rkey = (hu.file_id, unit_name)
         renames = (getattr(ctx, 'module_rename_map', None) or {}).get(rkey, {})
+
+        # The unit's OWN parameter declarations, keyed by name.  A kind
+        # selector must resolve against these first, and NOT through
+        # ``gs.lookup_current``: that scope is keyed by unit NAME, and LAPACK
+        # ships four same-named programs in one directory --
+        # TESTING/EIG/{d,s,c,z}chkdmd.f90 are all `PROGRAM DMD_TEST`, each
+        # declaring `WP` (s/c = real32, d/z = real64).  The name-keyed scope
+        # therefore collides and dchkdmd's `REAL(KIND=WP)` picked a sibling's
+        # real32: DA/DL/DR came out f2c_r4 (measured; the same file converted
+        # alone gives f2c_r8), and DLATM1 then wrote doubles through a 4-byte
+        # allocation -- "Invalid write of size 8 ... after a block of size 40",
+        # surfacing later as `free(): invalid pointer` in DTREVC3.
+        # Same defect class as R59: key by the unit itself, not by its name.
+        own_params: Dict[str, Any] = {}
+        for _stmt in hu.body:
+            if not isinstance(_stmt, HirDeclaration):
+                continue
+            # The declaration's own attribute list is the authority here, not
+            # HirSymbol.is_parameter: on a HIR declaration produced by
+            # ast_to_hir that flag is False even for `integer, parameter :: WP
+            # = real32` (the symbol-table copy carries it, the declaration
+            # copy does not), so filtering on it collected nothing at all.
+            _attrs = {str(a).upper() for a in (_stmt.attributes or [])}
+            if "PARAMETER" not in _attrs:
+                continue
+            for _sym in _stmt.variables:
+                own_params.setdefault(_sym.name.lower(), _sym)
+
+        def _resolve_kind(kind_name: str) -> Optional[int]:
+            """This unit's own PARAMETER first, then the alias/global path."""
+            low = kind_name.lower()
+            own = own_params.get(low)
+            if own is not None:
+                return _eval_kind_constant(own.init_value, gs)
+            return _eval_kind_constant(
+                HirVariable(name=renames.get(low, kind_name)), gs)
+
         for stmt in hu.body:
             if isinstance(stmt, HirStructureDef):
                 # A derived-type member may carry a USE-imported kind selector
@@ -100,9 +137,7 @@ class KindResolutionPass(Pass):
                 for member in stmt.members:
                     if not member.kind_name:
                         continue
-                    kind = _eval_kind_constant(
-                        HirVariable(name=renames.get(member.kind_name.lower(),
-                                                     member.kind_name)), gs)
+                    kind = _resolve_kind(member.kind_name)
                     if kind is None:
                         continue
                     member.kind = kind
@@ -111,9 +146,7 @@ class KindResolutionPass(Pass):
                 continue
             if not stmt.kind_name:
                 continue
-            kind = _eval_kind_constant(
-                HirVariable(name=renames.get(stmt.kind_name.lower(),
-                                             stmt.kind_name)), gs)
+            kind = _resolve_kind(stmt.kind_name)
             if kind is None:
                 continue
             stmt.kind = kind

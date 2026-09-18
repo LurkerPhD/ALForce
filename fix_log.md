@@ -4723,3 +4723,78 @@ Address 0 bytes after a block of size 40 alloc'd
 两者都在 `eval_kind_constant` 上，但**是独立的洞**：R71 是"别名不被解引用 +
 `KIND()` 不折叠"，R73 是"只查 global 不查当前单元"。R71 修完后 `WP=real64`
 这支**仍然**是 `f2c_r4`（已实测确认），所以必须分别修、分别钉。
+
+## R75 — 同名单元共存时 kind 取自兄弟单元（`ddmd`/`zdmd` 仍未修好的那一半）
+
+### 症状
+
+R73 提交后重跑 `edd_loop allcpp`（第 3 轮），ctest **仍是 205/10**，
+`ddmd`/`zdmd` 照旧 `free(): invalid pointer`。
+
+而**同一个源文件单独转换**已经是对的：
+
+| 转换范围 | `dchkdmd.cpp` 的 `DA` |
+|---|---|
+| 只有 `dchkdmd.f90` | `f2c_r8` ✅ |
+| 整个 `TESTING/EIG` 目录（6794 文件） | `f2c_r4` ❌ |
+
+### 根因
+
+`benchmarks/lapack/TESTING/EIG/` 下**有四个同名程序**：
+
+```
+dchkdmd.f90   PROGRAM DMD_TEST   integer, parameter :: WP = real64
+schkdmd.f90   PROGRAM DMD_TEST   integer, parameter :: WP = real32
+cchkdmd.f90   PROGRAM DMD_TEST   integer, parameter :: WP = real32
+zchkdmd.f90   PROGRAM DMD_TEST   integer, parameter :: WP = real64
+```
+
+而 `KindResolutionPass.run` 用的是
+
+```python
+gs.set_current_unit(hu.name.lower())     # ← 按**单元名**索引
+```
+
+四个单元都叫 `DMD_TEST` → 作用域互相覆盖 → `dchkdmd` 的 `REAL(KIND=WP)`
+拿到了兄弟单元的 `real32`。**R73 的 `lookup_current` 因此反而更危险**：它找到了
+一个符号，只是那是别人的。这也解释了为什么 R73 的独立验证通过、整目录却失败。
+
+与 **R59**（同名单元共存）同一类缺陷：**按名字键控，而不是按单元本身**。
+
+### 修复
+
+在 `_resolve_unit` 里先收集**该单元自己的** PARAMETER 声明成一张表，
+kind 选择器优先查它：
+
+```python
+own_params = {}
+for _stmt in hu.body:
+    if not isinstance(_stmt, HirDeclaration):
+        continue
+    # 用声明的 attributes，而不是 HirSymbol.is_parameter
+    _attrs = {str(a).upper() for a in (_stmt.attributes or [])}
+    if "PARAMETER" not in _attrs:
+        continue
+    for _sym in _stmt.variables:
+        own_params.setdefault(_sym.name.lower(), _sym)
+```
+
+**踩到的第二个坑**：HIR 声明的 `HirSymbol.is_parameter` 是 **False**，
+尽管源码写的是 `integer, parameter`（符号表里那份才是 True，声明里那份不是）。
+第一版按 `is_parameter` 过滤，`nparams=0` 一个都没收到。改用
+`Declaration.attributes` 才是权威。
+
+### 验证
+
+* 四文件一起转换：`dchkdmd` → `f2c_r8`、`schkdmd` → `f2c_r4`、
+  `zchkdmd` → `f2c_r8`、`cchkdmd` → `f2c_r4` —— **各自用自己的 `WP`** ✅
+* `tests/unit/test_local_kind_parameter_shadows.py` 新增第三条
+  `test_same_named_units_keep_their_own_kind`（四个同名单元放一起，
+  逐个断言宽度**且**反向断言没拿到兄弟的宽度）。**3 passed**。
+* 全量单测 **1477 passed, 2 xfailed**。
+
+### 教训
+
+"单文件转换正确"**不足以**证明修复生效 —— 缺陷只在**整目录**的符号表状态下
+才出现。R73 的验证正是栽在这里：我拿单文件转换当证据，而 6794 文件的真实
+转换路径从未被那条验证覆盖。

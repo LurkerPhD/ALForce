@@ -121,5 +121,56 @@ def test_a_local_parameter_shadows_an_imported_one(tmp_path):
         "取了外层（模块）的值 —— 作用域顺序反了：\n" + body)
 
 
+# ── R75: 同名单元共存时，kind 必须取自**该单元自己**的声明 ──────────
+
+# LAPACK 在一个目录里放四个同名程序：TESTING/EIG/{d,s,c,z}chkdmd.f90 都是
+# `PROGRAM DMD_TEST`，各自声明 `WP`（s/c = real32，d/z = real64）。
+# `gs.set_current_unit(hu.name.lower())` 按**名字**索引作用域，四个同名单元
+# 于是互相覆盖 —— dchkdmd 的 `REAL(KIND=WP)` 会拿到兄弟单元的 real32。
+_SIBLING_TEMPLATE = """\
+      PROGRAM DMD_TEST
+      use iso_fortran_env, only: {kind}
+      IMPLICIT NONE
+      integer, parameter :: WP = {kind}
+      REAL(KIND=WP), ALLOCATABLE, DIMENSION(:) :: DA
+      ALLOCATE(DA(2))
+      DA(1) = 1.0_WP
+      WRITE(6,*) DA(1)
+      END
+"""
+
+
+def test_same_named_units_keep_their_own_kind(tmp_path):
+    """红线：四个同名 `PROGRAM DMD_TEST` 放在一起，各自用自己的 `WP`。
+
+    单独转 `dchkdmd.f90` 是对的（f2c_r8），**一起转就退化成 f2c_r4** ——
+    因为作用域按单元名索引，sibling 的 `WP = real32` 把你的顶掉了。
+    这正是 `ddmd`/`zdmd` 堆越界写（`free(): invalid pointer`）的根因。
+    """
+    src = tmp_path / "src"
+    src.mkdir(parents=True, exist_ok=True)
+    want = {"d": "real64", "z": "real64", "s": "real32", "c": "real32"}
+    for tag, k in want.items():
+        (src / f"{tag}chkdmd.f90").write_text(
+            _SIBLING_TEMPLATE.format(kind=k))
+    out = tmp_path / "out"
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
+         str(src), "-o", str(out)],
+        capture_output=True, text=True, timeout=1800)
+    assert r.returncode == 0, (r.stdout or "")[-1500:] + (r.stderr or "")[-800:]
+    for tag, k in want.items():
+        cpp = out / f"{tag}chkdmd.cpp"
+        assert cpp.exists(), f"{tag}chkdmd.cpp 没生成"
+        body = _body(cpp.read_text())
+        expect = "f2c_r8" if k == "real64" else "f2c_r4"
+        other = "f2c_r4" if expect == "f2c_r8" else "f2c_r8"
+        assert expect in body, (
+            f"{tag}chkdmd 的 WP = {k}，`DA` 应为 {expect}：\n" + body)
+        assert other not in body, (
+            f"{tag}chkdmd 拿到了兄弟单元的宽度（{other}）—— "
+            f"作用域被同名单元覆盖了：\n" + body)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

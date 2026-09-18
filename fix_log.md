@@ -3645,3 +3645,57 @@ PARAMETER（如 `NMAX` → `nmax`），所以得到的字符串与既有正常�
   `global_symbols`，因此不是 emitter 读的那个对象。**原理上有同一个洞**
   （同样不问 `upper_expr`），若该 dict 将来变成权威会复现同一症状 —— 留作
   待观察，当前不是活因。
+
+### 同源缺口的两处排查结论（**不改代码**，依据见下）
+
+"孤儿符号"（被同名单元覆盖后挤出 scope dict 的那些）会同时漏掉
+`items_each_scope()` 做的**另外两件事**。两处都查了，**都不修**，理由是不同
+的：
+
+**（a）`_set_cpp_names`(97) —— 缺口结构上不存在。**
+所有取名字的地方（`stmt_hir._decl_safe_name` / `_decl_resolve_cpp_type`、
+`expr_hir` 的引用点）都走 `gs.get(vname)`，拿到的是**幸存者**那份（已加 `_`
+后缀）；而"能成为孤儿的名字"恰恰是那个 key 仍在 dict 里的名字。转义判定
+`if vname.upper() in FORTRAN_INTRINSIC_TO_C` 又是**按名字**做的，所以孤儿
+文件里对同一名字的每一处引用都通过 gs 得到同一个 `_` 后缀。孤儿对象里那份
+陈旧的 `cpp_name` 从头到尾无人读取。
+
+*实测*：327 个孤儿文件（由 manifest 算出；同名单元 248 个），其中 28 个声明
+了转义 intrinsic 名 —— 逐个检查"声明了 `X_` 却仍出现裸 `X`"，**裸用 0 处**。
+含 `sblat2.cpp`（真孤儿）的 `idim_` 正确。全语料再扫：582 文件 / 590 对
+→ 裸用 0 处。
+
+**（b）`_fix_array_extent_names`(125) —— 缺口是真的，但 LAPACK 触发不到。**
+孤儿自己的 `cpp_type` 已是 `CppArrayType`，于是 `stmt_hir._decl_resolve_cpp_type`
+直接用孤儿自己那份 extents、绕过 gs 幸存者，extent 里的**裸 Fortran 名**就不会
+被换成 `cpp_name`。
+
+*最小反例（7 行，两个文件同为 `SUBROUTINE DUP`，`DIM` 是哑元因此 extent 保持
+符号字符串）*：
+
+```fortran
+      SUBROUTINE DUP(DIM)
+      INTEGER DIM
+      REAL A(DIM)
+      A(1) = 1.0
+      END
+```
+
+```
+孤儿 l1.cpp:17    f2c::arr<f2c_r4> a(dim);     ← 裸 dim
+幸存 l2.cpp:17    f2c::arr<f2c_r4> a(dim_);
+l1.cpp:17:24: error: 'dim' was not declared in this scope; did you mean 'dim_'?
+```
+
+*但语料里这个形状不存在* —— 三重扫描均为 0：① 全语料 6795 个 .cpp 里**没有
+任何数组 extent 引用 intrinsic 同名标识符**（转义形式 0 次、裸形式 0 次）；
+② 枚举 extent 里所有未声明标识符，只剩 `static_cast` 里的类型名、
+`std::array<int,…>` 的 `int/std/array`、浮点字面量碎片、COMMON 基址
+`::sslct_`/`::claenv_`、runtime 调用 `f2c::max_int`、`_p_*` 形参 —— 无真实
+泄漏；③ 语料里转义过的 intrinsic 名共 17 个，全部出现在数值/参数维度或普通
+变量上，无一被用作数组 extent。
+
+**结论**：(a) 不存在；(b) 是**潜在缺陷（latent）**，需要两个文件同名单元 +
+哑元/变量作数组 extent 同时成立才会触发，LAPACK 不满足。不修 —— 没有语料
+证据的修复无法被门禁验证，只是把风险从"已知"换成"未知"。若将来有语料踩到，
+`_recompute_expr_extents` 的形状（按 HIR 树遍历）就是可复用的模板。

@@ -122,7 +122,20 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                 }
                 break;
             case 'L': case 'l':
-                { p++; for (int r = 0; r < repeat; r++) result += int_fmt; }
+                // Lw carries a field width exactly like Aw, and the width has
+                // to survive into _spec_widths: the reader takes the field's
+                // first non-blank character (T/t/F/f, with '.' skipped so the
+                // .TRUE./.FALSE. spellings work).  Emitting bare "%d" dropped
+                // the width AND asked scanf for an integer, so the field was
+                // never converted — `(A10,L2)` over "SGEMV     T ..." left the
+                // logical at 0.  The 'l' in "%<w>lc" also keeps the spec out
+                // of the A-format branch below (both end in 'c').
+                { int w = 0; p++; while (*p == ' ') p++;
+                  while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                  for (int r = 0; r < repeat; r++) {
+                    result += '%'; _append_uint(result, (unsigned)w); result += "lc";
+                  }
+                }
                 break;
             case 'X': case 'x': p++; break;
             case 'G': case 'g':
@@ -2028,8 +2041,15 @@ struct read_builder {
                             is_a_format = (last == 'c' || last == 's');
                         }
                     }
+                    // An Lw spec also ends in 'c' ("%<w>lc") but is NOT A
+                    // format — the target's own type decides, and the A path
+                    // would copy the field's raw bytes into the logical.
+                    constexpr bool is_logical = is_f2c_logical<T>::value;
+                    if (is_logical) is_a_format = false;
                     int w = _r_widths()[item_index];
-                    if (w <= 0) w = is_a_format ? 32 : 12;  // A format default width (no width = read up to variable size)
+                    // A format default width (no width = read up to variable
+                    // size); Lw without a width can only be one character.
+                    if (w <= 0) w = is_logical ? 1 : (is_a_format ? 32 : 12);
                     // avail derives from the tracked record length (_record_len),
                     // which counts NUL bytes — no strlen fallback needed.
                     int avail = std::max(0, _record_len - _record_offset);
@@ -2054,7 +2074,30 @@ struct read_builder {
                         field[0] = '\0';
                     }
                     int n = 0;
-                    if constexpr (std::is_integral_v<T>) {
+                    if constexpr (is_f2c_logical<T>::value) {
+                        // Lw edit descriptor.  The field is `w` characters and
+                        // the value is its first non-blank character: T/t →
+                        // .TRUE. (-1), F/f → .FALSE. (0).  Leading blanks are
+                        // legal and the '.' in the .TRUE./.FALSE. spellings is
+                        // skipped.  A blank field (an exhausted record, or
+                        // PAD='YES' past the end) is .FALSE., not an error.
+                        //
+                        // This branch is what the BLAS testers depend on:
+                        // `READ(NIN,FMT=9984)SNAMET,LTESTT` (9984 = (A10,L2))
+                        // carries the per-routine test flag in columns 11-12,
+                        // and leaving it untouched marked every routine
+                        // "WAS NOT TESTED".
+                        bool _t = false;
+                        for (int _i = 0; _i < w; _i++) {
+                            char _c = field[_i];
+                            if (_c == ' ' || _c == '.') continue;
+                            _t = (_c == 'T' || _c == 't');
+                            break;
+                        }
+                        val = static_cast<T>(_t ? -1 : 0);
+                        n = 1;
+                        _record_offset += w;
+                    } else if constexpr (std::is_integral_v<T>) {
                         if (is_a_format) {
                             // Fortran A format into integer: copy raw bytes
                             // directly into the variable (Hollerith semantics).
@@ -2305,6 +2348,20 @@ struct read_builder {
                     // CHARACTER result that is shorter than the variable).
                     std::memcpy(val.data(), src,
                                 std::min(std::strlen(src), val.capacity()));
+                    n = 1;
+                }
+            } else if constexpr (is_f2c_logical<T>::value) {
+                // List-directed LOGICAL: the token is T/t/F/f, or the
+                // .TRUE./.FALSE. spellings.  Only the first non-blank,
+                // non-'.' character decides, exactly as in the Lw edit
+                // descriptor above.  Without this branch the token fell to
+                // the bare `fscanf("%s")` at the end of this chain and its raw
+                // bytes were written straight into the logical object.
+                char tok[256];
+                if (read_list_token(fp, tok, sizeof(tok))) {
+                    const char* q = tok;
+                    while (*q == ' ' || *q == '.') ++q;
+                    val = static_cast<T>((*q == 'T' || *q == 't') ? -1 : 0);
                     n = 1;
                 }
             } else if constexpr (std::is_same_v<T, f2c_i4>

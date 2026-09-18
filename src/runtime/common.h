@@ -179,6 +179,16 @@ struct f2c_l8 {
     friend f2c_l8 operator||(f2c_l4 a, f2c_l8 b) { return f2c_l8(a.val || b.val ? -1 : 0); }
 };
 
+// LOGICAL widths that are DISTINCT types (f2c_l1/f2c_l2 are plain int8_t/
+// int16_t).  A read of one of these cannot ride the integral path: f2c_l4 and
+// f2c_l8 are class types, so `std::is_integral_v<T>` is false and the L edit
+// descriptor silently consumed nothing — `READ(NIN,FMT=9984)SNAMET,LTESTT`
+// with 9984 = (A10,L2) left LTESTT at .FALSE., and all 17 BLAS Level-2
+// routines printed "WAS NOT TESTED".
+template<typename T> struct is_f2c_logical : std::false_type {};
+template<> struct is_f2c_logical<f2c_l4> : std::true_type {};
+template<> struct is_f2c_logical<f2c_l8> : std::true_type {};
+
 using f2c_l16     = __int128;    // LOGICAL*16 (GNU extension; gfortran-only)
 
 struct f2c_c32;

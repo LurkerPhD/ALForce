@@ -4798,3 +4798,103 @@ for _stmt in hu.body:
 "单文件转换正确"**不足以**证明修复生效 —— 缺陷只在**整目录**的符号表状态下
 才出现。R73 的验证正是栽在这里：我拿单文件转换当证据，而 6794 文件的真实
 转换路径从未被那条验证覆盖。
+
+---
+
+## R74 — L 编辑描述符没有把 LOGICAL 读进来（BLAS `xblat2` 18 个例程 `WAS NOT TESTED`）
+
+### 现象
+
+`build_lapack/curr/BLAS/TESTING/sblat2.out` 全文只有标题、参数表和 17 行
+
+```
+ SGEMV      WAS NOT TESTED
+ SGBMV      WAS NOT TESTED
+ ... (17 行，到 SSKEWSYR2)
+```
+
+参考实现（`_origin_release_tmp/BLAS/TESTING/sblat2.out`）里这 17 个例程
+**每个都跑了** error-exit 与 computational 两段，`sblat2.out` 完全没有
+`WAS NOT TESTED`。**整个 Level-2 BLAS 的数值测试一个都没执行**。
+
+### 根因：LOGICAL 在读侧根本没有分支
+
+语料（`benchmarks/lapack/BLAS/TESTING/sblat2.f:276`）：
+
+```fortran
+   50 READ( NIN, FMT = 9984, END = 80 )SNAMET, LTESTT
+...
+ 9984 FORMAT( A10, L2 )
+```
+
+`L2` 的开关就在输入的第 11-12 列：
+
+```
+SGEMV     T PUT F FOR NO TEST. SAME COLUMNS.
+```
+
+**两处缺陷合起来**：
+
+1. `fortran_format_to_scanf` 把 `L` 翻成 `int_fmt`（`%d`），**宽度也被丢掉**：
+
+   ```cpp
+   case 'L': case 'l':
+       { p++; for (int r = 0; r < repeat; r++) result += int_fmt; }
+   ```
+
+   `(A10,L2)` → `%10c%d`。`%d` 要 scanf 去念整数，而第 11 列是字母 `T`
+   —— 转换失败。
+
+2. 消费端 `read_builder::operator,(T&)` 的格式化分派链**只有**
+   `is_integral_v<T>` 与 `is_floating_point_v<T>` 两支。`f2c_l4` 是包了
+   `int32_t` 的 **class**（`common.h:121`），两个 trait **都为 false** ——
+   两支都不进，`LTESTT` 一个字节都没被写过，停在初值 `0` = `.FALSE.`。
+
+第三条推论：`TSTERR` 用**同一条** 9984 读，所以 error-exit 测试也一并被跳过。
+
+物证（探针，改动前）：
+
+```
+scanf("(A10,L2)") = %10c%d
+line1: flag=0        <- 输入是 'T'，应为 -1
+line2: flag=0        <- 输入是 'F'，0 是巧合
+```
+
+### 修复
+
+1. `fortran_format_to_scanf` 的 `L` 分支带上宽度 → `%<w>lc`；
+2. `common.h` 加 `is_f2c_logical<T>`（`f2c_l1`/`f2c_l2` 是裸整数，不走这条）；
+3. 消费端补 LOGICAL 分支：取域内**第一个非空白、非 `.`** 的字符，
+   `T/t` → `.TRUE.`(-1)，`F/f` → `.FALSE.`(0)；空白域是 `.FALSE.` 而非错误；
+4. 宽度默认值 `w = 1`（`Lw` 不写宽度只能是一个字符）；
+5. **同一个缺陷类**在列表制导链（`READ(u,*)`）里也存在 —— 末尾是
+   `n = fscanf(fp, "%s", (char*)&val)`，token 的原始字节被当整数写进对象
+   （实测 `.TRUE.` 读出 `1431458862` = `'.','T','R','U'`）。一并补分支。
+
+### 验证
+
+* 红线 `tests/unit/test_formatted_logical_read.py`（6 条）：**改动前 5 failed**，
+  **改动后 6 passed**。其中 `test_the_name_field_is_untouched` 前后都过 ——
+  它是守卫（防止 L 分支把 A 的位置读错），不是红线。
+* 反向红线特意在读数**之前**把 flag 预置成 `.TRUE.`：否则 `F` 读出的 0 与
+  "根本没被写过"的初值 0 无法区分，断言会变成一条空样本。
+* 全量单测 **1484 passed, 2 xfailed**。
+* **端到端**：用新运行时把 `sblat2.cpp` 与它引用的 19 个 BLAS 实现重新链接，
+  喂 `sblat2.in`：
+
+  ```
+  参考实现 WAS NOT TESTED = 0
+  修复后   WAS NOT TESTED = 0
+  ```
+
+  17 个例程的 **CALLS / RUN / FAILED 计数与 Fortran 参考逐字一致**
+  （如 `SGEMV COMPUTATIONAL TESTS: 3456 RUN, 0 FAILED`、
+  `SGBMV ... 13824 RUN, 0 FAILED`），error-exit 段也全部执行。
+
+### 遗留（另记，不属本条）
+
+修复后的输出与参考仍有 **1 个前导空格**的差异：生成代码把
+`FORMAT(' ', A10, ...)`（变量 `SNAME` 是 `CHARACTER*10`）写成了 **`A11`**，
+`%11s` 右对齐于是名字右移一列。这是**翻译器**侧的 A 描述符宽度问题
+（Fortran 源里根本没有 `A11`），不是运行时读侧的问题，且 ctest 只判返回码
+—— 单列一条待修。

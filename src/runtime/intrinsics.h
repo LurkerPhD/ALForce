@@ -287,6 +287,28 @@ inline f2c_c8  cmplx_float(f2c_r4 r, f2c_r4 i = 0) { return {static_cast<f2c_r4>
 inline f2c_c16 dcmplx(f2c_r8 r, f2c_r8 i = 0)  { return {r, i}; }
 inline f2c_c16 cmplx_double(f2c_r8 r, f2c_r8 i = 0) { return {r, i}; }
 
+// ``CMPLX`` is mapped unconditionally to this family (src/intrinsics.py
+// FORTRAN_INTRINSIC_TO_C), so it must cover EVERY argument shape the
+// generated code can hand it — the single-argument forms are overloads of
+// one name, not separate entries.  Each form here is an EXACT match, so none
+// of them is ambiguous with another (a fix that relied on an implicit
+// c8 -> c16 conversion would have made ``cmplx_float(c8)`` ambiguous).
+//
+// WITHOUT the c16 case the downcast silently dropped the imaginary part:
+// ``ZLAG2C``'s ``SA(I,J) = CMPLX(A(I,J))`` called the two-float constructor
+// with one argument, taking its ``i = 0`` default.  ``SA`` then held a real
+// matrix, ``CPOTRF``/``CPOTRS`` solved the wrong system, and ``ZCPOSV``'s
+// single-precision refinement never met its stopping test — ``ITER`` came
+// back -31 ("30 iterations, no convergence") where the reference returns 1,
+// so ``ZDRVAB`` walked the "no solution computed" branch and every residual
+// check read garbage (`test(1) = 0.90072E+16` = 2/EPS).  Only COMPLEX16 was
+// affected: the real-precision twin ``DLAG2S`` has no imaginary part to lose,
+// which is why ``dstest`` passes while ``zctest`` failed.
+inline f2c_c8  cmplx_float(const f2c_c8& z)  { return z; }
+inline f2c_c8  cmplx_float(const f2c_c16& z) {
+    return {static_cast<f2c_r4>(z.r), static_cast<f2c_r4>(z.i)};
+}
+
 // ── CONJG — complex conjugate ──────────────────────────────────
 
 inline f2c_c8  conjg(const f2c_c8& z)   { return {z.r, -z.i}; }

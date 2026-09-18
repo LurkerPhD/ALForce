@@ -164,6 +164,22 @@ class CppF2CArg(CppExpression):
         if self._is_logical_literal_expr(self.inner):
             ct = default_logical_type_name(self.int_width)
             return f"{F2C_ARG_WRAPPER}({ct}({inner_str}))"
+        # A RELATIONAL expression is LOGICAL in Fortran but ``bool`` (1 byte)
+        # in C++.  The runtime defines ``f2c_l4``'s ``==``/``&&``/``||`` only
+        # for LOGICAL operands, so a comparison of INTEGER (or REAL, or
+        # CHARACTER) operands goes through C++'s BUILT-IN operator and yields
+        # a plain ``bool``.  ``f2c_arg`` then hands the callee the address of
+        # a 1-byte object while the callee's ABI deref block reads a 4-byte
+        # ``f2c_l4`` — the high bytes are stack garbage, so ``.FALSE.`` comes
+        # out ``.TRUE.``.  Not hypothetical: ``TESTING/MATGEN/slatms.f:797``
+        # passes ``JR+JKU.LT.N`` as SLAROT's LRIGHT, the garbage flipped it
+        # to TRUE, SLAROT rotated one pair instead of two and corrupted
+        # padding that SLATB4's "scaled near underflow" type 7 then turned
+        # into ``?gbsvx`` INFO=N+1 (51 error messages + 81 threshold failures
+        # in stest; the same matgen feeds the ssg/csg/zsg/dsg family).
+        if self._is_relational_expr(self.inner):
+            ct = default_logical_type_name(self.int_width)
+            return f"{F2C_ARG_WRAPPER}({ct}({inner_str}))"
         # DOUBLE PRECISION literals lower to a bare C++ double literal; widen
         # to f2c_r8 so the ABI temporary matches the Fortran DOUBLE PRECISION
         # dummy's storage (f2c_r8 is always 8 bytes).
@@ -200,9 +216,10 @@ class CppF2CArg(CppExpression):
         """True if e is a CppIR expression built solely from LOGICAL literals.
 
         Covers bare literals (true, false) and logical expressions over them
-        (!true, true && false).  Any non-literal operand yields a f2c_logical
-        result (via the runtime operators) or a C++ bool of matching width,
-        so no widening is needed there.
+        (!true, true && false).  A ``&&``/``||`` over NON-literals is not
+        covered here: whether such an expression needs widening is a WIDTH
+        question, and ``_is_relational_expr`` below owns that for every
+        expression whose C++ result is a plain ``bool``.
         """
         if e is None:
             return False
@@ -215,6 +232,34 @@ class CppF2CArg(CppExpression):
                 cls._is_logical_literal_expr(e.left) and cls._is_logical_literal_expr(e.right)
         if isinstance(e, CppParenExpr):
             return cls._is_logical_literal_expr(e.inner)
+        return False
+
+    # The operators whose C++ result is a plain ``bool`` — NOT an ``f2c_l4``.
+    # Every spelling here is one ``_FORTRAN_OP_MAP`` (src/lowering/expr_hir.py)
+    # can produce, including the padded form the renderer emits.
+    _RELATIONAL_OPS = frozenset({
+        " < ", " > ", " <= ", " >= ", " == ", " != ",
+    })
+
+    @classmethod
+    def _is_relational_expr(cls, e: Any) -> bool:
+        """True if e's C++ result is a plain ``bool``, not a 4-byte value.
+
+        Exactly the expressions built from a relational operator: C++
+        converts both operands and yields ``bool`` (1 byte).  ``&&``/``||``
+        are deliberately absent — for an ``f2c_l4`` operand the runtime's
+        overload returns ``f2c_l4``, and ``!x`` likewise.
+
+        An operand that is itself a relational expression is covered by the
+        recursion (``(a<b) == (c<d)`` is still a plain ``bool``), and so is a
+        parenthesized one.
+        """
+        if e is None:
+            return False
+        if isinstance(e, CppBinaryOp) and e.op in cls._RELATIONAL_OPS:
+            return True
+        if isinstance(e, CppParenExpr):
+            return cls._is_relational_expr(e.inner)
         return False
 
     @staticmethod

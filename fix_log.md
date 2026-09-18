@@ -3800,3 +3800,96 @@ Fortran（F2018 12.11.5）：`READ(u,*)(A(I,J),J=1,N)` 取 N 个**复数值**，
 **踩过的坑（记录以免重犯）**：第一次验证时我只重链了 `xeigtstc`，用的仍是
 09:35 编译的 `cdrvsx.cpp.o`，其中内联的是**旧 io.h** —— 于是"修复后仍死循环"。
 必须重编引用该头的**每一个** .o。
+
+---
+
+## R61 — DATA 命名隐含 DO 丢掉了 body 的下标表（LIN 12 个 + svd/se2 6 个 = 18 个测试）
+
+### 症状
+
+* **LIN 测试器 12 个**（`stest`/`dtest`/`ctest`/`ztest`/`dstest`/`zctest`
+  × 32 位与 `_64`）全部 **60s 超时挂起**，输出停在
+  ` SLS routines passed the tests of the error exits`（参考实现继续到
+  `SLS drivers 114660 tests` → `STS` → `SHH` → `End of tests`）。
+* **EIG 的 `svd`/`se2` 6 个**秒级失败：`SBDSVDX` 返回 `INFO=N*2+1`、
+  `test(1)=0.8389E+07`（= `1/eps`）、矩阵变 NaN、`se2` 还 SIGABRT。
+
+两者是**同一个根因**。两个独立的子代理分别从"挂起"和"数值失败"两个方向
+出发，各自走到同一行代码。
+
+### 根因
+
+`src/passes/ast_to_hir.py` 的两条**命名 DATA 隐含 DO** 路径只取 body 的
+`name`，**丢掉 ArrayRef 自带的下标表**，用隐含 DO 计数器当唯一下标：
+
+```python
+arr_name = t.get("body", {}).get("name", "").lower()   # 只留名字
+idx = int(start_val) + j * int(step_val)               # 计数器当唯一索引
+pairs.append(HirDataPair(target=f"{arr_name}({idx})", value=ve))
+```
+
+`benchmarks/lapack/SRC/slaruv.f`（`dlaruv.f` 同）用 128 行这样的 DATA 建
+乘同余发生器的乘子表：
+
+```fortran
+      DATA               ( MM( 1, J ), J = 1, 4 ) / 494, 322, 2508, 2549 /
+      ...
+      DATA               ( MM( 128, J ), J = 1, 4 ) / 545, 2366, 3801, 1537 /
+```
+
+正确展开是 `MM(1,1..4)`、`MM(2,1..4)`、…；实际生成的是 **128 组重复的
+`mm(1) mm(2) mm(3) mm(4)`，每组都从 1 重新开始**。
+
+**为什么无声**：`mm` 是 `f2c::arr<f2c_i4,2>`，单下标 `mm(1)` 落到
+`arr::operator()(int)` = **0 基平坦访问**，正好命中 `MM(1,1)` —— 是真实元素，
+所以既编译得过也跑得动。128 行全写进 `_p[0..3]`，**最后一行胜出**，
+`MM(5..128, ·)` 与 `MM(1..4, 2..4)` 全为 0。
+
+**后果链条**：`SLARUV` 读到 0 → `ISEED` 被写成 `(0,0,0,0)` → 这是 LCG 的
+**吸收态**，`SLARND` 从此恒返回 `0.0` → `SQRT15` 的拒绝采样
+（`IF (TEMP > SVMIN)`，`SVMIN = 0.1`）永不退出 → `stest` 挂起。
+`svd` 一侧同理：`SLATMS` 产出 NaN 的 A → `SBDT0x` 报 `1/eps` →
+`SBDSQR` 不收敛 → `SBDSVDX` 算出范数为 0 的奇异向量 → `INFO = N*2+1`。
+
+**这个 bug 能活这么久**：只有当 body 的唯一一个下标**恰好就是循环变量**时
+（`(A(I), I=1,N)`）才碰巧正确，而语料里绝大多数 DATA 隐含 DO 都是一维的。
+
+### 修复
+
+* `_expand_implied_do_target` 增加 `ArrayRef` body 分支：把 bound 变量代回
+  **body 自己的下标表**（`mm(1, J)` → `mm(1, 1) mm(1, 2) …`）。
+* `_pair_implied_do_array` 与 `_pair_data_named_implied` 都改为调用
+  `_expand_implied_do_target` —— 原本是同一份错逻辑的**两份副本**。
+* 顺带修掉一个潜伏缺陷：`new_vars[var] = val` 存的是**未规范化的** `"J"`，
+  而 `_implied_do_call_arg_str` 用小写查找 —— 一直没暴露是因为此前
+  `FunctionCall` body 的实参恰好都是数字字面量（查不到就原样返回，
+  数字本来就该原样）。改成 `.lower()`。
+
+### 验证
+
+红测试 `tests/unit/test_data_implied_do_subscripts.py`（4 例：二维下标、
+多行不互相覆盖、一维反向红线、语料前提）。修复前 2 failed → 修复后 4 passed。
+
+| | 修复前 | 修复后 |
+|---|---|---|
+| 小样例 `MM(1,2) MM(2,3) MM(3,1)` | `[0, 0, 33, 8]` | **`[12, 23, 31, 8]`**（= gfortran） |
+| `slaruv.cpp` 的 MM 表 | 128 组重复 `mm(1)…mm(4)` | **`mm(1,1)=494 … mm(128,4)=1537`**，512 项各不相同 |
+| `stest` | 60s 超时（退出码 124），停在 `SLS … error exits` | **退出码 0，491 行，`End of tests`，3.06s**（参考 3.19s） |
+
+全量单测 1453 passed, 2 xfailed。
+
+### 验证方法上的教训（与 R60 同一个坑，第二次踩）
+
+第一次验证失败是因为我重编了 `build_lapack/cpp_candidates/SRC/slaruv.cpp`
+—— 那是 **09:35 用旧翻译器生成的**文件，里面还是 `mm(1) mm(2)` 平铺形式。
+**改了翻译器就必须重新生成 .cpp**，不能只重编已有的 .cpp。R60 那次是
+"改了头文件只重链不重编"，这次是"改了翻译器只重编不重生成"——同一类错误。
+
+### 未修（已确认为独立缺陷）
+
+* `maxval`/`minval` 对**零长数组**解引用 nullptr
+  （`src/runtime/array_intrinsics_v2.h:87/92`）。Fortran 语义应返回
+  `-huge`/`+huge`。真实触发点 `sbdsvdx.f:606`：`NSL=0` 时 `S(2:1)` 是合法
+  空切片。这是 `se2` 段错误的直接原因。
+* `SGEJSV` 的 test(19)/test(21)（`svd` 组 252/14820）在 R61 修好后从
+  "被崩溃掩盖"变成可见，属**第三个独立缺陷**。

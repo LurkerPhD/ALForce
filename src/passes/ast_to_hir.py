@@ -127,7 +127,11 @@ class FortranASTToHIRPass(Pass):
         tt = t.get("__type__", "") if isinstance(t, dict) else ""
 
         if tt == "ImpliedDo":
-            var = t.get("var", "")
+            # Lower-case the key: `_implied_do_call_arg_str` looks names up
+            # lower-cased (Fortran is case-insensitive), so storing the raw
+            # `"J"` here made every lookup miss and the bound variable fell
+            # through to the generated code as a bare identifier.
+            var = (t.get("var", "") or "").lower()
             start_raw = t.get("start", {})
             end_raw = t.get("end", {})
             step_raw = t.get("step")
@@ -152,6 +156,25 @@ class FortranASTToHIRPass(Pass):
             args = t.get("args", [])
             idx_strs = [FortranASTToHIRPass._implied_do_call_arg_str(arg, bound_vars)
                         for arg in args]
+            if idx_strs:
+                return [f"{name}({', '.join(idx_strs)})"]
+            return [name]
+
+        # An ARRAY element target carries its OWN subscript list, and the
+        # bound variables must be substituted INTO it — not replaced by it.
+        # `DATA ( MM( 1, J ), J = 1, 4 )` is `MM(1,1) MM(1,2) MM(1,3) MM(1,4)`,
+        # not `MM(1) MM(2) MM(3) MM(4)`.  Getting this wrong is silent: the
+        # flattened form `mm(k)` on a rank-2 `f2c::arr` is a 0-based FLAT
+        # access, so it lands on a real element and compiles.  LAPACK's
+        # `slaruv.f` writes its 128x4 multiplier table that way, so all 128
+        # rows collapsed onto `MM(1..4, 1)` and only the last row survived —
+        # the RNG then produced `ISEED = (0,0,0,0)`, an absorbing state, and
+        # `SQRT15`'s rejection loop never terminated (12 LIN testers hung).
+        if tt == "ArrayRef":
+            name = t.get("name", "").lower()
+            indices = t.get("indices", [])
+            idx_strs = [FortranASTToHIRPass._implied_do_call_arg_str(idx, bound_vars)
+                        for idx in indices]
             if idx_strs:
                 return [f"{name}({', '.join(idx_strs)})"]
             return [name]
@@ -874,28 +897,26 @@ class FortranASTToHIRPass(Pass):
                                  vcount: int, group_values_consumed: int,
                                  values: List[Any], vi: int,
                                  pairs: List[HirDataPair]) -> Optional[Tuple[int, int]]:
-        """Pair a named ImpliedDo DATA target; returns (vi, consumed)."""
+        """Pair a named ImpliedDo DATA target; returns (vi, consumed).
+
+        Same expansion as ``_pair_implied_do_array`` — the targets come from
+        ``_expand_implied_do_target`` so the DO variable lands in the body's
+        own subscripts.  This was a second copy of the counter-as-only-
+        subscript logic; two copies of a wrong rule is one too many (R61).
+        """
         if not (isinstance(t, dict) and t.get("__type__") == "ImpliedDo"):
             return None
-        arr_name = t.get("body", {}).get("name", "").lower() \
-            if isinstance(t.get("body"), dict) else ""
-        start_val = t.get("start", {}).get("value", 1) \
-            if isinstance(t.get("start"), dict) else 1
         n_consume = nv - group_values_consumed \
             if ti_in_group == nt - 1 \
             else min(vcount, nv - group_values_consumed)
-        if n_consume > 0 and arr_name:
-            step_val = t.get("step", {}).get("value", 1) \
-                if isinstance(t.get("step"), dict) else 1
+        if n_consume > 0:
+            expanded = self._expand_implied_do_target(t)
             for j in range(n_consume):
                 ve = self._convert_expr(values[vi + j]) \
                     if vi + j < len(values) \
                     and isinstance(values[vi + j], dict) else None
-                if ve is not None:
-                    idx = int(start_val) + j * int(step_val) \
-                        if isinstance(start_val, int) else j + 1
-                    pairs.append(HirDataPair(target=f"{arr_name}({idx})",
-                                             value=ve))
+                if ve is not None and j < len(expanded):
+                    pairs.append(HirDataPair(target=expanded[j], value=ve))
         return vi + n_consume, group_values_consumed + n_consume
 
     def _convert_data_values(self, values: List[Any], vi: int,
@@ -980,24 +1001,24 @@ class FortranASTToHIRPass(Pass):
     def _pair_implied_do_array(self, t: Any, values: List[Any],
                                pairs: List[HirDataPair], vi: int,
                                vcount: int) -> Optional[int]:
-        """Expand a named ImpliedDo DATA target; returns new ``vi`` or None."""
+        """Expand a named ImpliedDo DATA target; returns new ``vi`` or None.
+
+        The expansion comes from ``_expand_implied_do_target``, which
+        substitutes the DO variable into the body's own subscript list.  This
+        method used to build ``f"{arr_name}({counter})"`` instead — dropping
+        the body's subscripts entirely and renumbering from 1 on every DATA
+        statement (see the ArrayRef note in ``_expand_implied_do_target``).
+        """
         if not isinstance(t, dict) or t.get("__type__") != "ImpliedDo":
             return None
-        arr_name = t.get("body", {}).get("name", "").lower() \
-            if isinstance(t.get("body"), dict) else ""
-        if not (arr_name and vcount > 1 and vi + vcount <= len(values)):
+        expanded = self._expand_implied_do_target(t)
+        if not (expanded and vcount > 1 and vi + vcount <= len(values)):
             return None
-        start_val = t.get("start", {}).get("value", 1) \
-            if isinstance(t.get("start"), dict) else 1
-        step_val = t.get("step", {}).get("value", 1) \
-            if isinstance(t.get("step"), dict) else 1
         for j in range(vcount):
             ve = self._convert_expr(values[vi + j]) \
                 if isinstance(values[vi + j], dict) else None
-            if ve is not None:
-                idx = int(start_val) + j * int(step_val) \
-                    if isinstance(start_val, int) else j + 1
-                pairs.append(HirDataPair(target=f"{arr_name}({idx})", value=ve))
+            if ve is not None and j < len(expanded):
+                pairs.append(HirDataPair(target=expanded[j], value=ve))
         return vi + vcount
 
     def _data_target_name(self, t: dict) -> str:

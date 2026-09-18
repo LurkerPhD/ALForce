@@ -6176,3 +6176,92 @@ ssg/csg/zsg/dsg + stest/ctest/dtest 及全部 _64 版本 → 全部 0
 剩余 57 处集中在两组，均已锁定在我们的 `liblapack`：
 - `dgd`/`zgd` 25×4 = 50（`?GGEVX` 的 RESULT(4) = `DIFest/DIFtru`）
 - `dtest_rfp` 2×2 + `ztest_rfp` 4×2 = 12（`DLANSF`/`ZLANHF`，只在 `NORM='F'`）
+
+---
+
+## R89 — kind selector 必须在**每一层** contains 子单元里解析
+
+**症状**：剩余的 57 处数值失败，两组 —— `dgd`/`zgd`/`dgd_64`/`zgd_64`
+各 25（`?GGEVX` 的 RESULT(4) = `DIFest/DIFtru`），
+`dtest_rfp`/`dtest_rfp_64` 各 2 + `ztest_rfp`/`ztest_rfp_64` 各 4
+（`DLANSF`/`ZLANHF`，只在 `NORM='F'`）。参考构建全部为 0。
+
+### 定位过程
+
+1. **驱动级对拍**（同一份参考 EIG 驱动对象）：四组合矩阵
+   `refLap_refTmg`→0、`refLap_curTmg`→0、`curLap_refTmg`→25、
+   `curLap_curTmg`→25 ⇒ **根因在我们的 `liblapack`**。
+2. **归档成员替换无效**（换 `dtgsna`/`dtgsyl`/`dtgsy2`/`dtgexc`/`dlags2`/
+   `dggevx`/`dtgevc` 都还是 25）。
+3. **把参考的 1937 个 SRC `.o` 直接放上链接命令行**（目标文件优先于归档）
+   → 仍 25。用 `-Wl,-Map` 看，我们的归档只剩 8 个成员被引用。
+   ⚠️ 这 8 个里有 6 个（`dlamch`/`slamch`/`lsame`/`droundup_lwork`/
+   `sroundup_lwork`/`ilaver`/`dsecnd_INT_ETIME`）的参考 `.o` 在
+   `SRC/CMakeFiles/lapack_obj.dir/__/INSTALL/`，**我的 glob 一开始漏了它们**，
+   于是"逐个替换"每次传空字符串、测试空转 —— 又是假实验。
+4. 补上后逐个试：只有 **`la_xisnan.F90.o`** 能让 25 → 0（单变量确认）。
+
+### 根因
+
+`SRC/la_xisnan.F90`：
+
+```fortran
+module LA_XISNAN
+   logical function SISNAN( x )
+   use LA_CONSTANTS, only: wp=>sp
+   contains
+      logical function SLAISNAN( x, y )      ! 孙辈
+      use LA_CONSTANTS, only: wp=>sp
+   end function SISNAN
+   logical function DISNAN( x )
+   use LA_CONSTANTS, only: wp=>dp
+   contains
+      logical function DLAISNAN( x, y )      ! 孙辈
+      use LA_CONSTANTS, only: wp=>dp
+   end function DISNAN
+end module LA_XISNAN
+```
+
+`KindResolutionPass.run` 的 contains 遍历**只有一层**：
+
+```python
+for child in getattr(hu, 'contains', []):     # 只到 SISNAN / DISNAN
+```
+
+F2018 11.1.4 允许 contains 再套 contains，`SLAISNAN`/`DLAISNAN` 因此
+**从未被访问**，它们的 `kind_name='wp'` 永远解析不了，声明停在映射 flag 的
+默认宽度 = `f2c_r4`（应该是 `f2c_r8`）。
+
+`DLAISNAN = ( x.ne.y )` 是**标准 NaN 检测**，两个实参同址且按 4 字节读，
+`x != y` 恒为假：
+
+```
+      gfortran   我们
+DISNAN(NaN)   T         F
+```
+
+`DISNAN` 被 `dlange`/`dlanhs`/`dlansf`/`zlanhf` 及 `?GGEVX` 的 DIF 路径使用，
+失效后正好解释这 57 处。
+
+### 修法
+
+`KindResolutionPass` 改成递归（`_resolve_tree`），并把外层单元名显式传下去
+做宿主关联（与 `_enter_child_context` 同理：两个宿主可能有同名子程序）。
+
+### 影响面（实测语料）
+
+只有 **9 个单元**嵌套 ≥2 层：`LA_XISNAN` + `{c,d,s,z}B1NRM2`（各含 `_64`）。
+后 8 个（`BLAS/TESTING/sblat1.f` 等）的嵌套子程序没有 kind selector，
+**不受影响** —— 所以 `LA_XISNAN` 就是全部受害集合。
+
+### 验证
+
+新测试 `tests/unit/test_contains_child_dummy_types.py`（2 条）：红线是上面
+那个两层模块，**修复前红（`DISNAN(NaN) = F`）、修复后绿**；第二条守卫探针
+本身（防止空转比较）。
+
+**过程中的自我纠正**：我先在两处非根因的位置做了改动
+（`decl_resolution._merge_type_decls` 的 `lookup_current`、
+`lower_to_cppir._child_lambda_params` 的 own-type 兜底），逐层调试确认
+真正的根因只在 `KindResolutionPass` 的一层递归后，**把这两处都撤掉了** ——
+最小修复只动一个文件。

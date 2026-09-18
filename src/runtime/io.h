@@ -2139,7 +2139,36 @@ struct read_builder {
             bool got_token = false;      // a token was read but not parsed
             if constexpr (is_fstring<T>::value) {
                 std::memset(val.data(), ' ', val.capacity());
-                n = fscanf(fp, "%s", val.data());
+                // A delimited character value: F2018 13.10.3.2 — in
+                // list-directed input a character value may be written as
+                // `'abc'` or `"abc"`, and the delimiters are NOT part of the
+                // value.  `fscanf("%s")` kept them, so `READ(nin,*) SUMMRY`
+                // turned the `.in` line `'cblat2.out'` into the FILE NAME
+                // `'cblat2.out'` (quotes included), and the BLAS testers
+                // wrote their summary to that literal name instead of the
+                // path ctest looks for — 8 tests failed on a missing file.
+                //
+                // Read the token, then strip ONE matching delimiter pair.
+                // Only a pair counts: a lone quote at either end is data
+                // (`the '90s` must survive), and the check that both ends
+                // carry the SAME character is what distinguishes a delimited
+                // value from a value that merely starts or ends with a quote.
+                char tok[512];
+                if (read_list_token(fp, tok, sizeof(tok))) {
+                    const char* src = tok;
+                    size_t len = std::strlen(tok);
+                    if (len >= 2 && (tok[0] == '\'' || tok[0] == '"')
+                            && tok[len - 1] == tok[0]) {
+                        tok[len - 1] = '\0';
+                        src = tok + 1;
+                    }
+                    // The target is blank-padded above; copy the value and
+                    // leave the remaining blanks (Fortran blank-pads a
+                    // CHARACTER result that is shorter than the variable).
+                    std::memcpy(val.data(), src,
+                                std::min(std::strlen(src), val.capacity()));
+                    n = 1;
+                }
             } else if constexpr (std::is_same_v<T, f2c_i4>
                                  || std::is_same_v<T, int>) {
                 char tok[256];

@@ -1696,21 +1696,101 @@ class FortranParser(_ExprMixin):
             # resolves (MYSTRAN UTIL/UNIX_TIME.f03 declares
             # ``INTERFACE FUNCTION C_TIME(TLOC) BIND(C,...)``), then skip the
             # signature/body lines up to the matching END.
+            # The head may also carry a TYPE PREFIX — ``LOGICAL FUNCTION
+            # SELECT_PROC_TYPE(WR, WI)`` in every LAPACK ?gees/?gges family
+            # routine.  That prefix is not decoration: it is the only place
+            # the procedure's result type is written down, and
+            # ``PROCEDURE(SELECT_PROC_TYPE) :: SELECT`` inherits it.  Dropping
+            # it left the interface EMPTY (see ``proc_return_types`` below)
+            # and every such dummy fell back to implicit REAL.
             elif self.peek().kind == TokenKind.KEYWORD \
-                    and self.peek().value.upper() in ("FUNCTION", "SUBROUTINE"):
-                self.advance()  # FUNCTION / SUBROUTINE
-                if self.peek().kind == TokenKind.IDENTIFIER:
-                    proc_name = self.advance().value
-                    iface.procedures.append(proc_name)
-                    # BIND(C, NAME='sym') — the C linker symbol (UNIX_TIME.f03
-                    # declares ``FUNCTION C_TIME(...) BIND(C, NAME='time')``).
-                    bind_name = self._parse_interface_bind_c_name()
-                    if bind_name:
-                        iface.bind_c_names[proc_name.lower()] = bind_name
+                    and (self.peek().value.upper() in ("FUNCTION", "SUBROUTINE")
+                         or self.peek().value.upper() in _TYPE_KEYWORDS):
+                ret_type, proc_name = self._parse_interface_proc_head(iface)
+                if proc_name is None:
+                    continue
+                if ret_type is not None:
+                    iface.proc_return_types[proc_name.lower()] = ret_type
                 self._skip_to_interface_proc_end(iface, proc_name)
             else:
                 self.skip_to_eol()
         return iface
+
+    def _parse_interface_proc_head(self, iface: "InterfaceBlock"
+                                   ) -> Tuple[Optional[str], Optional[str]]:
+        """Consume an interface procedure head.
+
+        Handles both the bare form (``FUNCTION F(...)`` / ``SUBROUTINE
+        S(...)``) and the type-prefixed form (``LOGICAL FUNCTION F(...)``),
+        recording the procedure name on *iface*.  Returns ``(result_type,
+        proc_name)``: the Fortran result type of a type-prefixed FUNCTION,
+        else None — a SUBROUTINE has no result type, and a bare FUNCTION
+        writes its type on a declaration line inside the body instead.
+        ``proc_name`` is None when no name could be parsed.
+        """
+        ret_type: Optional[str] = None
+        if self.peek().kind == TokenKind.KEYWORD \
+                and self.peek().value.upper() in _TYPE_KEYWORDS:
+            ret_type = self._parse_interface_type_prefix()
+        if self.peek().kind != TokenKind.KEYWORD:
+            return None, None
+        kw = self.peek().value.upper()
+        if kw not in ("FUNCTION", "SUBROUTINE"):
+            return None, None
+        self.advance()  # FUNCTION / SUBROUTINE
+        if self.peek().kind != TokenKind.IDENTIFIER:
+            return None, None
+        proc_name = self.advance().value
+        iface.procedures.append(proc_name)
+        # BIND(C, NAME='sym') — the C linker symbol (UNIX_TIME.f03
+        # declares ``FUNCTION C_TIME(TLOC) BIND(C, NAME='time')``).
+        bind_name = self._parse_interface_bind_c_name()
+        if bind_name:
+            iface.bind_c_names[proc_name.lower()] = bind_name
+        if kw == "SUBROUTINE":
+            return None, proc_name
+        return ret_type, proc_name
+
+    def _parse_interface_type_prefix(self) -> Optional[str]:
+        """Consume a type-spec at the head of an interface procedure.
+
+        Returns the Fortran type keyword (``LOGICAL``, ``DOUBLE PRECISION``,
+        ...) for the caller to hand to ``FortranType.from_decl``, or None
+        when no type keyword is present.  ``DOUBLE PRECISION`` is spelled
+        with a blank in the source, so it is joined here; a ``*N`` suffix and
+        a ``(KIND=...)`` selector are consumed but NOT folded into the
+        returned string — the corpus form is a default-kind ``LOGICAL``, and
+        a kind selector would need the full constant-expression machinery to
+        fold.  A token that is not a plain type keyword stops the scan
+        immediately without being consumed.
+        """
+        tok = self.peek()
+        if tok.kind != TokenKind.KEYWORD \
+                or tok.value.upper() not in _TYPE_KEYWORDS:
+            return None
+        base = self.advance().value.upper()
+        if base == "DOUBLE" and self.peek().kind == TokenKind.KEYWORD \
+                and self.peek().value.upper() == "PRECISION":
+            self.advance()
+            base = "DOUBLE PRECISION"
+        # Consume (but do not fold) a kind/length selector.
+        if self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(":
+            depth = 0
+            while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+                if self.peek().kind == TokenKind.DELIMITER:
+                    if self.peek().value == "(":
+                        depth += 1
+                    elif self.peek().value == ")":
+                        depth -= 1
+                        if depth == 0:
+                            self.advance()
+                            break
+                self.advance()
+        elif self.peek().value == "*":
+            self.advance()  # *
+            if self.peek().kind == TokenKind.INTEGER_LIT:
+                self.advance()
+        return base
 
     def _parse_interface_bind_c_name(self) -> str:
         """After an interface procedure name, parse ``BIND(C, NAME='sym')``.
@@ -3425,6 +3505,58 @@ class FortranParser(_ExprMixin):
             else:
                 break
         return DeclNode(var_type="SAVE", variables=vars_list)
+
+    def parse_procedure_decl(self) -> ASTNode:
+        """Parse a ``PROCEDURE(iface) [, ...] :: name[, name]...`` statement.
+
+        F2018 R1512.  ``iface`` names an abstract interface (the INTERFACE
+        block in the same unit, or a USE-imported one); the declared names
+        inherit that interface's result type.  LAPACK writes this in every
+        ?gees/?gges family routine::
+
+            INTERFACE
+              LOGICAL FUNCTION SELECT_PROC_TYPE(WR, WI)
+                REAL WR, WI
+              END FUNCTION SELECT_PROC_TYPE
+            END INTERFACE
+            PROCEDURE(SELECT_PROC_TYPE) :: SELECT
+
+        The statement used to fall through to "Unknown statement, skip" —
+        neither the keyword dispatch table nor _ASSIGNMENT_KEYWORDS had
+        PROCEDURE — so ``SELECT`` kept no type at all and every call through
+        it fell back to implicit REAL.  A LOGICAL result is returned in EAX
+        while an implicit-REAL call reads XMM0, so the caller read garbage
+        (sgees.f:412: BWORK came out .TRUE. for an eigenvalue SSLECT
+        rejects, SDIM 3 instead of 2, 414 failures across ``sed``).
+
+        Returns a Declaration with var_type=PROCEDURE, carrying the
+        interface name so the type-resolution pass can look its result type
+        up — this parser does not resolve USE-imported interfaces.
+        """
+        self.advance()  # PROCEDURE
+        iface_name = ""
+        if self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(":
+            self.advance()  # (
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                iface_name = self.advance().value
+            while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF) \
+                    and self.peek().value != ")":
+                self.advance()
+            if self.peek().value == ")":
+                self.advance()  # )
+        decl = Declaration(var_type="PROCEDURE",
+                           attributes=[f"PROCEDURE({iface_name})"])
+        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            tok = self.peek()
+            if tok.kind == TokenKind.DELIMITER and tok.value in (",", "::"):
+                self.advance()
+                continue
+            if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                decl.variables.append(
+                    VariableInfo(name=self.advance().value.lower()))
+                continue
+            self.advance()  # skip unexpected tokens
+        return decl
 
     def parse_external(self) -> ASTNode:
         """Parse EXTERNAL statement.
@@ -6090,6 +6222,7 @@ _KEYWORD_DISPATCH = {
     "PARAMETER": "parse_parameter",
     "IMPLICIT": "parse_implicit",
     "EXTERNAL": "parse_external",
+    "PROCEDURE": "parse_procedure_decl",
     "INTRINSIC": "parse_intrinsic",
     "EQUIVALENCE": "parse_equivalence",
     "POINTER": "parse_pointer",
@@ -6131,7 +6264,7 @@ _ASSIGNMENT_KEYWORDS = frozenset((
     "FORMAT", "WHERE", "FORALL", "SELECT", "ALLOCATE", "DEALLOCATE",
     "NULLIFY", "ASSIGN", "ENTRY", "NAMELIST", "ELSE", "ELSEIF", "ENDIF",
     "ENDDO", "CASE", "CONTAINS", "USE", "INCLUDE", "TYPE",
-    "DOUBLECOMPLEX", "STRUCTURE", "RECORD", "BLOCK",
+    "DOUBLECOMPLEX", "STRUCTURE", "RECORD", "BLOCK", "PROCEDURE",
 ))
 
 # Type keywords usable as array-assignment variable names (TYPE(1) = expr).

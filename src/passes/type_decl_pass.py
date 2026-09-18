@@ -67,7 +67,15 @@ class TypeDeclPass(Pass):
         abi_struct_names = self._module_var_struct_names(ctx)
         abi_struct_names = self._struct_nested_closure(ctx, abi_struct_names)
 
+        # Interface result types are UNIT-scoped: ``PROCEDURE(IFACE) :: p``
+        # may only name an interface declared in (or USE-imported by) its own
+        # unit, so the map is rebuilt per unit and read by
+        # ``_scan_hir_unit_decls`` below.  Keyed by interface PROCEDURE name
+        # (the name in the ``LOGICAL FUNCTION <name>(...)`` head).
+        self._iface_return_types: Dict[str, str] = {}
         for hu in ctx.hir_units:
+            self._iface_return_types = {}
+            self._collect_iface_return_types(hu)
             file_flags = flags_for_file(ctx, hu.file_id)
             flags = TypeMappingFlags(int_width=file_flags.int_width,
                                      real_width=file_flags.real_width,
@@ -131,7 +139,29 @@ class TypeDeclPass(Pass):
             # Meta statements carry a keyword, not a Fortran type — except
             # DIMENSION, whose variables still register as array symbols
             # (with no type of their own; the type comes from a separate
-            # type statement or implicit rules).
+            # type statement or implicit rules), and PROCEDURE, handled
+            # separately below.
+            #
+            # ``PROCEDURE(iface) :: name`` (F2018 R1512): the declared names
+            # take their result type from the named ABSTRACT INTERFACE, whose
+            # ``LOGICAL FUNCTION ..._PROC_TYPE(...)`` head is the only place
+            # that type is written down.  Nothing else types them, so a miss
+            # here leaves the symbol with no type at all and every call
+            # through it falls back to implicit REAL — a LOGICAL result lives
+            # in EAX, an implicit-REAL call reads XMM0 (sgees.f:412).
+            if var_type.upper() == "PROCEDURE":
+                iface_name = ""
+                for attr in (stmt.attributes or []):
+                    if isinstance(attr, str) and attr.upper().startswith("PROCEDURE("):
+                        iface_name = attr[len("PROCEDURE("):-1].strip().lower()
+                        break
+                for sym in stmt.variables:
+                    vname = sym.name.lower()
+                    if not vname:
+                        continue
+                    declared[vname] = self._procedure_decl_type(iface_name, flags)
+                continue
+
             if stmt.is_meta and var_type != "DIMENSION":
                 continue
 
@@ -151,6 +181,31 @@ class TypeDeclPass(Pass):
                     new_type = self._wrap_decl_dims(new_type, dims)
                 self._merge_declared_type(
                     declared, vname, new_type, dims, has_explicit_type)
+
+    def _procedure_decl_type(self, iface_name: str,
+                             flags: TypeMappingFlags) -> Optional[CppType]:
+        """Result type of an abstract interface named by ``PROCEDURE(iface)``.
+
+        The authority is ``TypeDeclPass._collect_hir_interfaces``'s
+        ``proc_return_types`` map, built during this pass's ``run`` and
+        keyed by the interface PROCEDURE's name.  A SUBROUTINE interface (and
+        a bare ``FUNCTION`` whose type is declared in its own body) has no
+        entry — None then, which leaves the symbol untyped rather than
+        guessing.
+        """
+        if not iface_name:
+            return None
+        ft = (self._iface_return_types or {}).get(iface_name)
+        if not ft:
+            return None
+        return self._decl_type_for_alias(ft, flags)
+
+    def _decl_type_for_alias(self, ft: str,
+                             flags: TypeMappingFlags) -> Optional[CppType]:
+        """CppType for a bare Fortran type keyword (no kind/length)."""
+        from src.type_mapping import FortranType, fortran_to_cpp_type
+        ft_obj = FortranType.from_decl(ft, 0, 0)
+        return fortran_to_cpp_type(ft_obj, flags)
 
     def _decl_type_for(self, sym: Any, ft: str, kind: Any, length: Any,
                        flags: TypeMappingFlags) -> Optional[CppType]:
@@ -445,6 +500,21 @@ class TypeDeclPass(Pass):
             nested.setdefault(stmt.name.lower(), []).extend(deps)
         for child in getattr(hu, 'contains', []):
             self._collect_struct_nesting(child, nested)
+
+    def _collect_iface_return_types(self, hu: HirUnit) -> None:
+        """Record ``proc name → result type`` for THIS unit's INTERFACE blocks.
+
+        A USE-imported module interface is not visible here (the module's own
+        unit was scanned separately, and the map is per-unit), so a
+        ``PROCEDURE(mod_iface)`` naming one resolves to None rather than to
+        some other unit's same-named interface.
+        """
+        for stmt in hu.body:
+            if isinstance(stmt, HirInterfaceBlock):
+                for proc, ft in (stmt.proc_return_types or {}).items():
+                    self._iface_return_types[proc.lower()] = ft
+        for child in getattr(hu, 'contains', []):
+            self._collect_iface_return_types(child)
 
     def _collect_hir_interfaces(self, hu: HirUnit,
                                 result: Dict[str, List[str]],

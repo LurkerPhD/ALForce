@@ -684,6 +684,21 @@ class SymbolCollectorPass(Pass):
             self._collect_external_decl(stmt, dummy_names)
             return
 
+        if var_type == "PROCEDURE":
+            # ``PROCEDURE(iface) :: name`` — register the name ONLY.  Its
+            # result type comes from the named abstract interface, which
+            # TypeDeclPass resolves at unit granularity; assigning a type
+            # here would run the IMPLICIT fallback first and hand a LOGICAL
+            # dummy an implicit-REAL type off the letter of its name
+            # (``select`` → S → REAL), which is the very bug that made a
+            # LOGICAL result be read out of XMM0 (sgees.f:412).
+            for sym in stmt.variables:
+                vname = sym.name.lower()
+                if vname:
+                    self._add_or_update_symbol(vname, is_dummy=vname in dummy_names,
+                                               used_as_function=True)
+            return
+
         if var_type == "SAVE":
             self._collect_save_decl(stmt)
             return

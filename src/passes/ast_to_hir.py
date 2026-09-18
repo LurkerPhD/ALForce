@@ -1551,9 +1551,13 @@ class FortranASTToHIRPass(Pass):
             bind_c_params = {
                 k.lower(): v
                 for k, v in (node.get("bind_c_params", {}) or {}).items()}
+            proc_ret = {
+                k.lower(): v
+                for k, v in (node.get("proc_return_types", {}) or {}).items()}
             return HirInterfaceBlock(name=name, procedures=procs,
                                      bind_c_names=bind_c,
-                                     bind_c_params=bind_c_params, label=label)
+                                     bind_c_params=bind_c_params,
+                                     proc_return_types=proc_ret, label=label)
         return None
 
     def _convert_stmt(self, node: dict) -> Optional[HirStmt]:
@@ -1607,7 +1611,7 @@ class FortranASTToHIRPass(Pass):
         vt_upper = var_type.upper()
         is_meta = vt_upper in (
             "DIMENSION", "SAVE", "EXTERNAL", "NAMELIST", "PARAMETER",
-            "COMMON", "IMPLICIT", "",
+            "COMMON", "IMPLICIT", "PROCEDURE", "",
         )
 
         raw_len_expr = node.get("length_expr")
@@ -1763,6 +1767,14 @@ class FortranASTToHIRPass(Pass):
                 return CppPointerType(
                     pointee_type=CppFundamentalType("void", 0))
             return CppNamedType(name=_tname)
+        if vt_upper == "PROCEDURE":
+            # ``PROCEDURE(iface) :: name`` — the result type lives in the
+            # named abstract interface, which is only reachable once a whole
+            # UNIT has been scanned.  TypeDeclPass resolves it there
+            # (``_procedure_decl_type``); resolving it here would have to
+            # guess, and a guess here is exactly the implicit-REAL fallback
+            # this declaration must not get.
+            return None
         if not vt_upper or is_meta:
             return None
         from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags

@@ -799,6 +799,13 @@ class InterfaceBlock(ASTNode):
     name: str = ""
     procedures: list = field(default_factory=list)  # list of specific procedure names
     bind_c_names: dict = field(default_factory=dict)  # proc_name → C symbol (BIND(C, NAME=...))
+    # proc_name → Fortran result type of a TYPE-PREFIXED interface function
+    # (``LOGICAL FUNCTION SELECT_PROC_TYPE(...)`` → "LOGICAL").  That prefix
+    # is the only statement of the dummy procedure's result type, so a
+    # ``PROCEDURE(SELECT_PROC_TYPE) :: SELECT`` declaration resolves through
+    # it.  A bare ``FUNCTION F(...)`` declares its type inside the body and
+    # is absent here.
+    proc_return_types: dict = field(default_factory=dict)
     bind_c_params: dict = field(default_factory=dict)  # proc_name → [(param, cpp_type_str, is_value)]
     # USE statements recovered from abstract-interface procedure bodies.
     # MYSTRAN *_Interface.f90 files put every real dependency here (inside

@@ -5570,3 +5570,491 @@ C++ 的默认参数把"少传一个参数"从编译错误降级成了语义错�
 失败模式在 C++ 里往往是静默的**。凡是"一个名字 + 一组重载"的运行时接口
 （`cmplx_float`、`dble`、`conjg`、`real`…），都要问一句：**语料会以哪种
 实参类型调它，而我这一族覆盖全了吗？**
+
+## R82 —— 复数除法的中间积溢出成 Inf（libblas 的 ztrsm 路径）
+
+### 症状
+
+`zctest` 的 ZCPOSV 段 80/416 失败，全部是 `type 8`、`ITER=-3`、
+`RESULT = 9.0072E+15`（= 2/EPS，阈值比较的饱和值），
+另有 9 条 `*** Error code from ZCPOSV= 2`。
+
+### 定位过程（关键是别读源码猜，要问工具要输出）
+
+1. **库级二分**（`bisect.sh`，探针复用参考构建的 `.f.o`，逐个换库）：
+
+   ```
+   onlyLapack    NRUN=720 NFAIL=0
+   onlyTmglib    NRUN=720 NFAIL=0
+   onlyBlas      NRUN=648 NFAIL=80     ← 根因在 libblas
+   allOurs       NRUN=648 NFAIL=80
+   allRef        NRUN=720 NFAIL=0
+   ```
+
+   R81 里我断言过"ZCPOSV 是根因"，是错的；这一轮才把范围缩到 libblas。
+
+2. **逐目标二分**（`perobj.sh`，24 个被链入的 BLAS 目标，每次只换回参考的那一个）：
+   只有 **ztrsm** 让 NFAIL 80→0、NRUN 648→720。其余 23 个换不换都一样。
+
+3. **步进复刻**（`tstep.f90`，按 `zpotrf2.f` 的递归算法逐步执行并十六进制打印）：
+
+   | 步骤 | 参考 | 我们 |
+   |---|---|---|
+   | 初始 A | A(1,1)=3.03E292, A(1,2)=8.80E291-4.68E291i | 逐位相同 |
+   | ①zpotrf2(n1=1) | A(1,1)=1.7419570622370545E146 | 逐位相同 |
+   | ②**ztrsm** | A(1,2)=**5.054E145 - 2.687E145i** | A(1,2)=**Inf + Infi** ← 分叉 |
+   | ③zherk | A(2,2)=7.25E145 | A(2,2)= -Inf |
+   | ④判定 | AJJ>0 → INFO=0 | AJJ=-Inf → INFO=1(+N1=1) |
+
+   注意 `A(NMAX,NMAX)` 配 `lda=NMAX` —— 探针第一版用了 `lda=MAX(N,1)`，一维解释与
+   二维解释不一致，读到未初始化内存，得出了假结论。
+
+### 根因
+
+`src/runtime/common.h` 的复数除法是朴素公式：
+
+```cpp
+inline f2c_c16 operator/(f2c_c16 a, f2c_c16 b) {
+    f2c_r8 d = b.r*b.r + b.i*b.i;
+    return {(a.r*b.r + a.i*b.i)/d, (a.i*b.r - a.r*b.i)/d};
+}
+```
+
+语料里 `ZLATB4('ZPO',...)` 的 PO 分支给 type 9 的 `ANORM = LARGE = 1/SMALL ≈ 4.0E292`
+（`zlatb4.f`），而 `ZPOTRF2` 内部的 `ZTRSM` 要算
+
+```
+A(1,2) / conjg(A(1,1))
+ = (8.80E291 - 4.68E291i) / (1.742E146 - 0i)
+```
+
+分子 `a.r*b.r = 8.80E291 × 1.742E146 = 1.53E438` **超出 double 上限
+1.8E308 → Inf**，而真正的商只有 5.05E145。连锁：
+
+```
+ZTRSM 写 Inf → ZHERK 得 A(2,2) = -|Inf|² = -Inf
+  → ZPOTRF2 的 AJJ.LE.ZERO 成立 → ZPOTRF 返回 INFO=2
+  → ZCPOSV 早已因 CPOTRF 失败置 ITER=-3，退回双精度后 INFO=2 直接 RETURN
+  → 80 个检查全报 2/EPS
+```
+
+type 9 是 `zdrvac` 里唯一足够大能触发上溢的矩阵类型，所以恰好只有这一段失败。
+
+### 修法
+
+Smith 缩放算法 —— 分子分母同除 `t = max(|b.r|,|b.i|)`，让每个中间积都被商本身
+的量级界住（这正是 gfortran 编译 `COMPLEX/COMPLEX` 的做法）：
+
+```cpp
+inline void f2c_complex_div_parts(double ar, double ai, double br, double bi,
+                                  double& qr, double& qi) {
+    if (std::fabs(br) >= std::fabs(bi)) {
+        double t = bi / br;
+        double d = br + bi * t;
+        qr = (ar + ai * t) / d;
+        qi = (ai - ar * t) / d;
+    } else {
+        double t = br / bi;
+        double d = bi + br * t;
+        qr = (ar * t + ai) / d;
+        qi = (ai * t - ar) / d;
+    }
+}
+```
+
+**九个入口一起改**（c8/c16 × complex/complex，加上 `s/z`、`int/z` 这些**各自独立
+复制了同一段朴素公式**的镜像路径）——只改 `c16/c16` 会漏掉一半。
+
+这与 `ABS(complex)` 早先必须走 `hypot`（`test_complex_abs_does_not_overflow.py`）
+是同一类缺陷：Fortran 的语义要求中间量不溢出。
+
+### 验证
+
+- 新测试 `tests/unit/test_complex_division_does_not_overflow.py`（4 条）。
+  先红灯：`c16_big_finite=0`、`1/(1E200+1E200i)` 的实部是 0（分母先溢出成 inf）。
+  期望值取自参考实现在同一份输入上的**逐位**输出
+  （`5.053999628448695E+145 / -2.687185826925803E+145`），不是我自己算的。
+- 覆盖"分母平方先溢出"和 `REAL/COMPLEX` 镜像两条独立路径。
+  **注意**：这两条最初我写成断言 `isfinite`，它们**假通过**了 ——
+  分母溢出成 inf 时结果是 0，0 是有限的。改成断言数值才对。
+- 全量单测：1505 passed / 3 xfailed。
+
+### 教训
+
+- **"换掉 X 就好了"不等于"X 算错了"**。ztrsm 单独对拍只有 1 ulp 差异（全部来自
+  相消），但它在特定量级上产出的 Inf 会让下游的**条件判定**翻转。先做逐位对拍排除
+  算术差异，再去看条件判定，顺序反了会白读很多代码。
+- 探针的内存布局必须自洽：`A(NMAX,NMAX)` 配 `lda=NMAX`。我第一次用
+  `lda=MAX(N,1)`，一维/二维解释不一致，读到未初始化内存，得到完全假的结论。
+- 断言 `isfinite` 往往不够 —— 溢出后的 0 是有限的。要断言**数值**。
+
+## R83 —— 区段赋值的右端区段丢掉了自己的下界
+
+### 症状
+
+`ddmd`/`ddmd_64` 两个 ctest 失败（门禁中止的直接原因，`bl_apply` 要求
+`ctest failed == 0`），`ddmd.out` 里 5376 处 `DGEDMD FAILED`，参考基线 0 处。
+
+### 定位（这一步做了**反向**验证，很关键）
+
+先按老办法做驱动级受控实验：拿**参考构建**的 `dchkdmd.f90.o`，逐个换库：
+
+```
+refLapack_refBlas   DGEDMDQ失败=0
+ourLapack_ourBlas   DGEDMDQ失败=0     ← 库不是问题
+refLapack_ourBlas   DGEDMDQ失败=0
+ourLapack_refBlas   DGEDMDQ失败=0
+```
+
+**四个组合全 0 失败** → 根因在生成的 `dchkdmd.cpp`，不在库里。
+若不做这一步，会顺着"输入耗尽"这条假线索一路查 I/O。
+
+### 根因
+
+`dchkdmd.f90:301`：
+
+```fortran
+X0(1:M,1:N) = F(1:M,1:N)
+Y0(1:M,1:N) = F(1:M,2:N+1)      ← 右端从第 2 列开始
+```
+
+`src/lowering/stmt_hir.py` 的 `_make_range_replacer` 把区段 `[lo, hi, step]`
+整体替换成循环变量，而循环变量从**左值**区段的下界起跑，右端区段自己的
+下界 2 就被吞掉了：
+
+```cpp
+y0_(_lv0, _lv1) = f(_lv0, _lv1);   // ← 应为 f(_lv0, _lv1 + 1)
+```
+
+两边元素个数都是 N，形状对得上、编译不报错，只是整条复制错位一列。
+已有的 `_rhs_offsets` 补偿只覆盖"右端是裸数组名"（`X(2:4,2:4) = A`）；
+右端**本身就是区段**没有补偿。
+
+连锁：Y0 错位 → DGEDMDQ 的奇异值对不上 DGEDMD 的
+（第 1 个 3.0804539027407309 vs 2.0379581875304336，差 51%）
+→ `TMP > M*N*EPS` 成立 → 进失败分支 → 分支里那句**源码自带**的调试
+`read(*,*)`（`dchkdmd.f90:590`）每次吃掉一行输入 → LLOOP=2 时 EOF。
+
+**输入耗尽只是下游症状**，转译那句 read 是对的。
+
+### 修法
+
+新增 `_lv_for_section(rhs_idx, lv, lhs_lo)`，把循环变量映射到右端区段
+自己的下标 `lv - (lhs_lo - 1) + (rhs_lo - 1)`；每一项为 1 时省略，
+所以零偏移的赋值生成的代码**逐字节不变**。非单位步长仍回退成裸循环变量
+（循环发射器在语料全部情形下都在到达这里之前就拒绝了跨步写入）。
+
+### 验证
+
+- 新测试 `tests/unit/test_section_rhs_keeps_its_lower_bound.py`（5 条）：
+  二维列偏移、二维行偏移（两个方向独立可失败）、一维同维（**本来就是绿的**
+  —— 它走 slice 代理那条 R79 修过的路径，留作回归哨兵）、cross-dim 反向红线、
+  零偏移反向红线。期望值全部取自 gfortran 直接跑同一份源码。
+- **教训**：最初那两条写成断言 `isfinite`，它们**假通过**了 ——
+  分母溢出成 inf 时结果是 0，0 是有限的。改成断言数值才对。
+- 结果：ddmd **5376 → 8** 处失败，ctest **215 passed / 0 failed**。
+
+## R84 —— 带标号的 END DO 没有闭合自己那一层
+
+### 症状
+
+8 个 svd driver（`ssvd/dsvd/csvd/zsvd` × i4/i8）各 1260 处失败
+= 全部 LAPACK 数值错误的 **70%**；失败签名都是 `test(19)` / `test(21)`，
+且 `test(21) = Infinity`。
+
+### 定位
+
+`ddrvbd.f` 里 DGEJSV 段（937-941）与 DGESVJ 段（878-882）是**结构完全相同、
+只差标号**的嵌套循环：
+
+```fortran
+! 878-882（DGESVJ）—— 一直正确
+DO J=1,N
+   DO I=1,N
+      VTSAV(J,I) = A(I,J)
+   END DO
+END DO
+
+! 937-941（DGEJSV）—— 错误
+DO 140 J=1,N
+   DO 130 I=1,N
+      VTSAV(J,I) = A(I,J)
+130   END DO
+140 END DO
+```
+
+"同一文件里 60 行前的相同结构是对的"这一点，直接把范围缩到**标号处理**，
+不用去查库、也不用查循环发射器。再用两个完整二进制跑同一份 `svd.in`
+对拍确认（参考 0 个失败汇总、我们 5 个）。
+
+### 根因
+
+`src/parser/parser.py` 的 `_parse_do_body`：
+
+```python
+label = 0
+if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
+    label = int(self.advance().value)     # ← 标号在这里就被吃掉了
+...
+if self._parse_do_end_marker():           # ← 于是这里永远看不到 END DO
+    break
+stmt = self.parse_statement()
+if stmt is not None:
+    ...
+    if end_label and (label == end_label or stmt_label == end_label):
+        break                             # ← 而这个 break 在 stmt 非 None 分支里
+else:
+    self.skip_to_eol()                    # ← END 经 parse_statement 返回 None，走到这里
+```
+
+`140 END DO` 的标号先被消费，`_parse_do_end_marker` 看到的是 `END` 而不是
+标号；语句落到 `parse_statement()`，`END` 返回 `None`，于是走
+`else: skip_to_eol()`，**后续所有语句被吞进这一层循环体**。
+而真正能捕获它的"命中结束标号就 break"检查被放在 `stmt is not None`
+分支内 —— None 永远到不了那里。
+
+后果：`RESULT(19)`/`RESULT(21)` 每次迭代都被覆盖，最终只反映最后一次
+迭代（`i=n`）；`DORT01('Rows', ...)` 在 `VTSAV` 只填了一行时就退出。
+
+### 修法
+
+在消费标号之后、`parse_statement()` 之前，用**本层**的 `end_label` 判断：
+
+```python
+if end_label and label == end_label and self._parse_do_end_marker():
+    break
+```
+
+每层只消费自己的终止语句，外层继续正常解析。限定必须是真正的 `END DO`：
+带标号的 `CONTINUE` 终止语句仍走 `parse_statement`（共享标号
+`do 20 … do 20 … 20 continue` 的 `stmt_label` 路径不受影响）。
+
+### 验证
+
+新测试 `tests/unit/test_labeled_nested_do_closes.py`（3 条）：两层标号嵌套、
+无标号反向红线、**三层**标号嵌套（只修两层的话这条会红）。
+用 `ACC = ACC + 1.0` 放在循环后来验证执行语义 —— 语句在循环里还是在循环外，
+跑出来是 9.0 还是 1.0，不是看花括号。
+
+**教训**：三层那条探针我第一版写成自由格式的 `WRITE(*,'(A,F6.1,3F6.1)')`
+却存成 `.f`（固定格式），第 16 行超列报 E010 —— 是我写错，不是工具错。
+
+### 结果
+
+八个 svd driver 全部清零；LAPACK 数值错误 14,349 → **4,269**。
+
+## R85 —— 一个走错的弯路（记下来免得重犯）
+
+BLAS 那 556 处（REAL/DOUBLE 各 278，完全对称）看起来是 `SROTM`/`DROTM`
+的问题，我按老办法写了一个**直接调 `DROTM`** 的探针逐位对拍 ——
+**两边输出完全一致（0 处差异）**，于是差点判定"DROTM 没问题、测试数据也
+没问题"，白跑一轮。
+
+错在哪：探针喂的是我自己手打的 `DX1`/`DY1`，**没有覆盖驱动自己的期望值
+`STX`**（来自 `DT19X`/`DT19Y`）。这正是
+[[gate-samples-must-cross-the-code-path]] 那条：同形样本只证明一条代码路径。
+`DROTM` 走对了、喂给它的数据是错的，只测前者就永远看不见后者。
+
+## R86 —— EQUIVALENCE 别名的偏移只读了第一个下标
+
+### 症状
+
+BLAS `SROTM`/`DROTM` 各 278/320 处失败（i4 与 i8 各一份）= 门禁里 BLAS 的
+全部 556 处数值错误，且 REAL 与 DOUBLE PRECISION 完全对称。
+
+### 定位
+
+**决定性的一步**：给 `dblat1.f` 打一个打印补丁 —— 在 `CALL DROTM` 与
+`CALL STEST` 之间打出 `SX`（实算输出）、`STX`（期望值）、`SSIZE`，
+gfortran 与我们的转译各跑一次对拍：
+
+```
+SX 差异 0 处      ← DROTM 算对了
+TX 差异 54 处     ← 期望值 STX 错了
+SZ 差异 63 处     ← SSIZE 跟着错
+```
+
+于是范围立刻缩到"测试数据"，与库、与 `DROTM` 都无关。
+再把 `dblat1.f` 四个 DATA 块（`DT19XA/B/C/D`，共 448 个值）与生成的初始化器
+逐元素对拍：**138 处不一致，源码 158 个非零 → 生成只剩 32 个非零**。
+
+### 根因
+
+`dblat1.f:416-436`：
+
+```fortran
+DOUBLE PRECISION DT19X(7,4,16), DT19XA(7,4,4), DT19XB(7,4,4), ...
+EQUIVALENCE (DT19X(1,1,1),DT19XA(1,1,1)),(DT19X(1,1,5),DT19XB(1,1,1)),
+     A      (DT19X(1,1,9),DT19XC(1,1,1)),(DT19X(1,1,13),DT19XD(1,1,1))
+```
+
+四个别名在 `DT19X` 里的**扁平位置**是 1/113/225/337（尺寸 7×4×16），
+彼此差 112。而 `src/lowering/equiv_hir.py` 的 `_apply_array_primary_data_inits`
+只读每个下标的**第一个分量**：
+
+```python
+p0i = _try_int(_expr_val(primary_idx[0]))   # DT19X(1,1,5) → 1（应为 113）
+m0i = _try_int(_expr_val(member_idx[0]))    # DT19XB(1,1,1) → 1
+flat = (p0i - m0) + i                       # 偏移 112 塌成 0
+```
+
+四个别名的偏移全变 0 → 每个都从位置 0 开始写、**互相覆盖** → 只剩 `DT19XD`。
+
+**关键在于声明本身是对的**：四个别名视图的字节偏移都正确
+（实测生成的是 `+0 / +896 / +1792 / +2688`），错的只有 DATA 值的位置。
+所以直接调 `DROTM` 的探针会全过（见 R85）。
+
+### 修法
+
+新增 `_flat_equiv_pos(idx, extents, lower_bounds)`，按主数组的 extents/lower
+bounds 做完整列主序展开；下标含非常量、或秩超出给定 extents 时返回 `None`
+**保留运行期路径，而不是静默塌成 0**（这一点是修法的要害 —— 静默的错答案比
+明确的"做不到"危险得多）。
+
+### 验证
+
+新测试 `tests/unit/test_data_on_equivalence_alias.py`（4 条）：二维别名、
+三维别名、一维基线、主名反向红线，期望值全部取自 gfortran。
+全量单测 1517 passed / 3 xfailed。
+
+**结果**：BLAS 四类全清零（315,872 项，0 失败），`SROTM`/`DROTM`
+各 320 RUN / 0 FAILED；门禁汇总里 `BLAS numerical error(s)` 这一段整体消失。
+
+---
+
+## R87 — `PROCEDURE(接口) :: 名` 的哑元必须继承接口的返回类型
+
+**症状**：`sed` 414 处失败（SES 210 + SSX 204）；再往前是 `ded`/`zed`/`ced`
+等共 33 个 driver。全部落在 `test(13)`（"0 if sorting successful"），
+值恒为 `ULPINV = 1/eps`。
+
+### 定位过程（三步，每步都推翻了上一步的假设）
+
+**第一步（错）**：先怀疑 `STRSEN` 自己。`bench/lapack/SRC/strsen.f:325` 写的是
+`LOGICAL SELECT( * )`、**没有** `EXTERNAL`，而 `sgees.f` 是
+`LOGICAL SELECT` + `EXTERNAL SELECT` 两种写法。生成代码里 `STRSEN` 把
+`SELECT` 当 `arr<f2c_l4,1>` 索引，`SGEES` 当函数指针调用 —— 看起来就是
+"过程哑元被当成了数组"。
+
+→ **这个假设是错的，而且是硬错误。** `strsen.f:79-84` 的文档白纸黑字：
+`SELECT is LOGICAL array, dimension (N)` / `SELECT(j) must be set to .TRUE.`。
+它是**数组**，生成的 `arr<f2c_l4,1>` 完全正确。我的"最小复现"探针
+（`LOGICAL SELECT(*)` + 无 EXTERNAL）拿 gfortran 一跑，参考自己也把它当数组
+读（`BAD M=5`）—— **语料里根本不存在"过程哑元被当数组"这个 bug**。
+差一点就照这个方向改，会把对的代码改坏。
+
+**第二步（有效）**：改成直接调 `STRSEN` 并自己传入固定的 `SELECT=(T,T,F)`：
+参考与实测**都是 `M=2`** → 我们的 `STRSEN` 没问题，差异在上游
+（`SGEES` 交给它的 `BWORK` 内容不同）。探针自身的两个错要先修：`M` 写成了
+`REAL`（应为 `INTEGER`），以及漏了 `WR`/`WI` 两个实参导致两边都段错误。
+**教训重申：探针自己错的时候，两边会错得一样。**
+
+**第三步（定位）**：`SGEES` 层把 `BWORK` 打出来：
+
+```
+             BWORK        SDIM
+参考         T T F          2
+实测         T T T          3      （SSLECT 两边都返回 F F F）
+```
+
+`SSLECT(WR(3),WI(3))` 两边都是 `.FALSE.`，所以 `BWORK(3)` 本应是 F。
+bug 在 `sgees.f:412` 的 `BWORK(I) = SELECT(WR(I), WI(I))` 这一行。
+
+### 根因
+
+`sgees.f:225-232`：
+
+```fortran
+      INTERFACE
+        LOGICAL FUNCTION SELECT_PROC_TYPE(WR, WI)
+          REAL WR, WI
+        END FUNCTION SELECT_PROC_TYPE
+      END INTERFACE
+      PROCEDURE(SELECT_PROC_TYPE) :: SELECT
+```
+
+两个 bug 叠在一起：
+
+1. `PROCEDURE` **既不在** `_KEYWORD_DISPATCH` **也不在** `_ASSIGNMENT_KEYWORDS`
+   → 落到 `_parse_keyword_statement` 末尾的 "Unknown statement, skip"，
+   整条声明被丢掉；
+2. `parse_interface` 的接口过程分支只匹配**裸** `FUNCTION` / `SUBROUTINE`，
+   认不出 `LOGICAL FUNCTION ...` 这种**带类型前缀**的函数头 →
+   `InterfaceBlock` 的 `procedures` 是空的，`LOGICAL` 这个返回类型
+   **在 AST 里根本不存在**。
+
+于是 `SELECT` 没有任何类型，`src/lowering/expr_hir.py:_lower_func_ptr_call`
+按设计回落到隐式 REAL（F77 隐式规则里 `select` 首字母 `S` 正是 REAL，
+这个回落"看着完全合理"）：
+
+```cpp
+// 错：LOGICAL 返回值在 EAX，按浮点读的是 XMM0 → 读到垃圾，非零即 .TRUE.
+bwork[(i-1)] = (*reinterpret_cast<f2c_r4(*)(void*, void*)>(_p_select_))(f2c_arg(wr[(i-1)]), f2c_arg(wi[(i-1)]));
+// 对：
+bwork[(i-1)] = (*reinterpret_cast<f2c_l4(*)(void*, void*)>(_p_select_))(f2c_arg(wr[(i-1)]), f2c_arg(wi[(i-1)]));
+```
+
+**决定性验证**：只手改这一处铸型（`f2c_r4` → `f2c_l4`），
+`BWORK` 从 `T T T` 变回 `T T F`、`SDIM` 从 3 变回 2，与参考完全一致。
+
+### 修法
+
+| 文件 | 改动 |
+|---|---|
+| `src/parser/parser.py` | 新增 `parse_procedure_decl`（`PROCEDURE(iface)[, ...] :: a, b`），注册进 `_KEYWORD_DISPATCH` + `_ASSIGNMENT_KEYWORDS`；接口过程头改走新的 `_parse_interface_proc_head`，它先吞类型前缀再认 `FUNCTION`/`SUBROUTINE`；新增 `_parse_interface_type_prefix` 取返回类型关键字 |
+| `src/ast_nodes.py` | `InterfaceBlock.proc_return_types: dict`（proc 名 → Fortran 返回类型） |
+| `src/hir/nodes.py` | `HirInterfaceBlock.proc_return_types` 同上 |
+| `src/passes/ast_to_hir.py` | 传播 `proc_return_types`；`PROCEDURE` 计入 `is_meta`；`_convert_decl_cpp_type` 对 `PROCEDURE` 返回 `None`（不在这一层猜） |
+| `src/passes/type_decl_pass.py` | `_collect_iface_return_types` **按 unit** 建表；`_scan_hir_body` 在 meta 跳过**之前**处理 `PROCEDURE`，经 `_procedure_decl_type` 把接口的返回类型落成 `CppType` |
+| `src/passes/symbol_collector.py` | `PROCEDURE` 只登记名字（`is_dummy` / `used_as_function`），**不落类型** —— 落在这里会先跑隐式回落，把 `select` 又变成 REAL |
+
+按 unit 建表是要害：`PROCEDURE(IFACE)` 只能指名**本单元**（或本单元 USE 进来）
+的接口，跨单元同名接口不许串味。
+
+### 验证
+
+新测试 `tests/unit/test_procedure_decl_dummy_result_type.py`（3 条）：
+真语料形状、`EXTERNAL` 老写法反向红线、`SUBROUTINE` 接口（无返回类型）不崩。
+期望值全部取自 gfortran。
+
+**测试自身的两个坑（都踩了）**：
+- 探针第一版把 `EXTERNAL SEL` 漏在 `PROGRAM` 里 → **两边都段错误、都没有输出**，
+  而两个空串比较相等 → 测试"通过"。已加 `assert want.strip()` /
+  `assert got.strip()`：崩溃不许冒充"一致"。
+- 探针第二版喂进循环的特征值**全是负的**，正确与错误两条路径结果相同
+  （`M=5`），同构样本again。改成 `WR = K - (N/2+1)` 有正有负，
+  错误路径必然 `M=0`、正确路径 `M=2`。
+
+**修复前**：`BAD M=0`（实测）vs `OK M=2`（gfortran）→ 红。
+**修复后**：3 passed。
+
+### 门禁结果（R87 提交 `1014021f` 后）
+
+权威测量（`build_lapack/curr/` 内 `python3 lapack_testing.py --fail-if-empty
+--fail-on-unrecognized --merge-apis`）：
+
+| 类别 | Default API 已跑 | 数值错 | 其他错 | 确定成功 |
+|---|---|---|---|---|
+| REAL | 1,630,330 | 86 | 3 | 1,630,241 |
+| DOUBLE PRECISION | 1,631,502 | 31 | 0 | 1,631,471 |
+| COMPLEX | 1,090,169 | 133 | 0 | 1,090,036 |
+| COMPLEX16 | 1,091,478 | 100 | 0 | 1,091,378 |
+| **合计** | **5,443,479** | **350** | **3** | **5,443,126** |
+
+Extended API (`_64`)：5,443,176 跑 / 471 数值错 + 50 其他错。
+BLAS（两套 API）：315,872 跑 / **0 数值错 + 0 其他错**。
+
+原目标 driver **全部清零**：
+
+```
+sed 414→0   ded 303→0   zed 269→0   ced 269→0
+（以及 sed_64 / ded_64 / zed_64 / ced_64 → 0，sgd 216→0）
+```
+
+门禁汇总的数值错从 **4,269 → 821**，其他错 57 → 53，ctest 0 failed（215 passed）。
+
+**进度**：LAPACK+BLAS 确定成功 5,443,126 + 315,872 = **5,759,998 / 5,760,293 = 99.9995%**。
+
+剩余失败（按 `.out` 汇总）转移到新的一批：`ssg`/`csg`/`zsg`/`dsg` 家族
+（`?sbgv`/`?sbgst` 带状广义特征值，KA=KB≥2 的 type 20/21）、`ctest` 48×2、
+`zgd`/`dgd` 25×2、`stest` 24×2。

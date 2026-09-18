@@ -6058,3 +6058,121 @@ sed 414→0   ded 303→0   zed 269→0   ced 269→0
 剩余失败（按 `.out` 汇总）转移到新的一批：`ssg`/`csg`/`zsg`/`dsg` 家族
 （`?sbgv`/`?sbgst` 带状广义特征值，KA=KB≥2 的 type 20/21）、`ctest` 48×2、
 `zgd`/`dgd` 25×2、`stest` 24×2。
+
+---
+
+## R88 — LOGICAL 哑元的**关系表达式**实参必须是 4 字节
+
+**症状**：`ssg`/`csg`/`zsg`/`dsg` 家族 + `stest`/`ctest`/`dtest`，共 293（Default）
++ 414（`_64`）处数值失败。参考构建在全部 188 个 `.out` 上都是 **0**，所以全是我们的。
+
+### 根因
+
+`LOGICAL` 哑元的实参若是**关系表达式**，C++ 里它是 **1 字节的 `bool`**：
+
+```cpp
+// 修复前 build_lapack/curr/src_overlay/TESTING/MATGEN/slatms.cpp:404
+F2C_ABI_PROC(slarot)(f2c_arg(f2c_l4(true)), f2c_arg(f2c_l4(false)),
+                     f2c_arg(f2c::iadd(jr, jku) < n), &il, ...);
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ 裸 bool
+```
+
+同一行前两个 LOGICAL **字面量**是规规矩矩加宽的 —— `CppF2CArg.render` 里有
+`_is_logical_literal_expr` 这一支。而那个判定的 docstring 断言：
+
+> 任何非字面量操作数都会产出 f2c_logical 结果（经由运行库运算符）
+> 或宽度匹配的 C++ bool，所以不需要加宽
+
+**后半句是错的**：运行库只为 **LOGICAL-vs-LOGICAL** 定义了 `f2c_l4` 的
+`==`/`&&`/`||`（`common.h:131-137`），INTEGER 之间的关系比较走 C++
+**内建**运算符，返回 1 字节 `bool`。`f2c_arg` 于是把这个 1 字节对象的地址
+交出去（`common.h:1033` 的 `&val`），而被调方按 4 字节读：
+
+```cpp
+f2c_l4& lright = *static_cast<f2c_l4*>(_p_lright);   // slarot.cpp:24
+```
+
+高 3 字节是**未初始化的栈垃圾** → `.FALSE.` 读成 `.TRUE.`。
+
+### 后果链
+
+`slatms.f:797` 的 `CALL SLAROT( .TRUE., .FALSE., JR+JKU.LT.N, IL, ... )`：
+
+```
+LRIGHT 被读成 .TRUE. → NT 从 2 变 1 → 只转一对（本该两对）
+  → A(12,50) 没被旋转、A(13,50) 丢了 -s*X 项
+  → 被污染的 padding 回读进算法
+  → ?gbsvx 的 RCOND 掉到 SLAMCH('Epsilon') 之下
+  → sgbsvx.f:638  IF( RCOND.LT.SLAMCH('Epsilon') ) INFO = N + 1
+  → stest.out: *** Error code from SGBSVX = 51  (= N+1 = 50+1)
+```
+
+只在 **N=50 / KL=KU=12 / type 7** 显形：type 7 = `SLATB4` 的
+"Scaled near underflow"，只有这一档让被污染的 padding 在数值上可见。
+
+### 决定性证据（两个子代理独立走不同路径得到同一结论）
+
+- **路径 A**（stest/ctest 线）：驱动级对拍 → 归档成员二分（换 `slatms.cpp.o`
+  为参考即清零）→ objcopy 符号改名做调用 trace，**第一处分歧在 SLAROT 第
+  8051 次调用的 LRIGHT**（参考 F / 我们 T），而前 8050 次调用与全部 9343 次
+  `SLARTG` 的入参**完全一致** —— 控制流没变，只有一个布尔被读错。
+- **路径 B**（ssg 线）：把 tmglib 的 `slatms.cpp.o` 换成参考 →
+  `ssg` 62→0、`csg` 85→0、`zsg` 71→0、`stest` 24→0、`ctest` 48→0、`dtest` 3→0；
+  并用 valgrind 直接拍到 `slarot.cpp` 的 `if(lleft)`/`if(lright)` 读
+  **未初始化栈值**，来源是 `slatms_` 的栈分配。
+
+两条路径都指向同一行 `slatms.f:797`。
+
+### 修法
+
+`src/cpp_ir/expressions.py` 的 `CppF2CArg.render` 新增一支
+`_is_relational_expr`：凡 C++ 结果**必为 `bool`** 的表达式（六个关系运算符，
+含括号与嵌套），一律先加宽成文件的 LOGICAL 类型
+（`f2c_arg(f2c_l4(expr))`），与字面量那一支同样处理。
+
+按值传 4 字节临时量是唯一安全形式：**不能**改成"按类型复用静态槽"——
+`common.h:1024-1031` 记录了那样做会把 `FIB(15)` 从 610 变成 26（递归重入 +
+同语句复用）。
+
+### 验证
+
+新测试 `tests/unit/test_logical_actual_widens_to_f2c_l4.py`（2 条）：
+- 红线：关系表达式**直接**作为 LOGICAL 哑元实参 → 修复前 `M=5`（5 次全真，
+  bool 垃圾非零），gfortran `M=23`（3 真 2 假）；修复后一致。
+- 反向红线：LOGICAL 字面量、LOGICAL 变量不许被改坏。
+
+**探针自身的坑（第二次踩）**：第一版把表达式先赋给 LOGICAL 变量再传参，
+不构成复现 —— `&var` 本来就是 4 字节。必须**直接**传表达式。
+
+语料侧：`slatms.cpp` 的裸 bool 实参 **6 → 0**，全部变成
+`f2c_arg(f2c_l4(...))`。修复前生成物里共 **114 处 / 40 个文件**受此影响
+（MATGEN 8 个 `?latm[st]` 各 6 处，另在 TESTING/LIN 与少数 SRC）。
+
+### 门禁结果（R88 提交 `e60c1702` 后）
+
+权威测量（`build_lapack/curr/` 内 `python3 lapack_testing.py --fail-if-empty
+--fail-on-unrecognized --merge-apis`）：
+
+| 类别 | 已跑 | 数值错 | 其他错 | 确定成功 |
+|---|---|---|---|---|
+| REAL | 1,630,755 | **0** | **0** | 1,630,755 |
+| DOUBLE PRECISION | 1,631,577 | 28 | 0 | 1,631,549 |
+| COMPLEX | 1,090,511 | **0** | **0** | 1,090,511 |
+| COMPLEX16 | 1,091,572 | 29 | 0 | 1,091,543 |
+| **合计** | **5,444,415** | **57** | **0** | **5,444,358** |
+
+BLAS（两套 API）：315,872 跑 / 0 / 0。ctest：215 passed / 0 failed。
+
+一次修复清掉**两个失败组**（同一根因）：
+
+```
+ssg/csg/zsg/dsg + stest/ctest/dtest 及全部 _64 版本 → 全部 0
+（约 700 处，两套 API 合计）
+```
+
+门禁数值错 **821 → 57**，其他错 **53 → 0**。
+**进度**：5,444,358 + 315,872 = **5,760,230 / 5,760,293 = 99.9989%**。
+
+剩余 57 处集中在两组，均已锁定在我们的 `liblapack`：
+- `dgd`/`zgd` 25×4 = 50（`?GGEVX` 的 RESULT(4) = `DIFest/DIFtru`）
+- `dtest_rfp` 2×2 + `ztest_rfp` 4×2 = 12（`DLANSF`/`ZLANHF`，只在 `NORM='F'`）

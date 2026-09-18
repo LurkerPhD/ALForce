@@ -14,6 +14,7 @@ from typing import Optional
 
 from src.hir.nodes import (
     HirLiteral, HirVariable, HirUnaryOp, HirBinaryOp, HirExpr,
+    HirFunctionCall,
 )
 from src.symbol_table import ScopedSymbolTable
 
@@ -58,6 +59,33 @@ def eval_kind_constant(expr: Optional[HirExpr],
             return left * right
         if expr.op == "/":
             return left // right if right != 0 else None
+        return None
+    if isinstance(expr, HirFunctionCall):
+        # ``KIND(1.d0)`` / ``KIND(1.0)`` — how LAPACK's own la_constants.f90
+        # spells its kind parameters (``dp = kind(1.d0)``, ``sp = kind(1.0)``).
+        # There was no branch for a call at all, so a kind selector reached
+        # through one (``use LA_CONSTANTS, only: wp=>dp`` then ``real(wp)``)
+        # never resolved: the declaration stayed at the flag default width.
+        # dlartg/zlartg/dlassq/zlassq came out with f2c_r4 formals while the
+        # caller passed doubles, and DGBBRD/DSBTRD then produced D=0 -- the
+        # dbb/dsb/svd families failed from their smallest case.
+        #
+        # Only KIND is folded, and only from the literal's own type: the width
+        # comes from the type-mapping authority so the -i8 / -r8 flag matrix
+        # stays in one place.
+        if (expr.name or "").lower() == "kind" and len(expr.args) == 1:
+            # The argument list holds HirCallArg wrappers, not bare expressions.
+            arg = getattr(expr.args[0], "expr", None)
+            if isinstance(arg, HirLiteral):
+                from src.type_mapping import double_precision_size
+                lit = str(arg.lit_type).upper()
+                if lit in ("DOUBLE", "DOUBLE PRECISION"):
+                    return double_precision_size()
+                if lit == "REAL":
+                    size = 8 if (arg.kind == 8) else 4
+                    return size
+                if lit in ("INTEGER", "COMPLEX"):
+                    return int(arg.kind) if arg.kind else 4
         return None
     if isinstance(expr, HirVariable):
         name = expr.name.lower()

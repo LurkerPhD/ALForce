@@ -4574,3 +4574,78 @@ if t is not None:
 不止 `zlargv`：**任何"符号表里有类型、却没有 `callee_signatures` 条目"的调用**
 都会被退回隐式类型。语句函数是最典型的一类 —— 这个缺陷把所有语句函数的返回
 类型都按名字首字母猜了一遍。
+
+## R71 — USE 重命名的 kind 别名解析不到（`dbb`/`dsb`/`svd` 等带状矩阵族全灭）
+
+### 症状
+
+`edd_loop allcpp` 重转后 ctest **201 passed / 14 failed**，且数值失败面巨大
+（LAPACK 183,681 个数值错误）。按失败**比例**排序，最高的全是带状矩阵例程：
+
+| 驱动 | 失败率 | 例程 |
+|---|---|---|
+| `dsb` | **40%** (253/625) | DSBTRD |
+| `dbb` | **35%** (1046/3000) | DGBBRD |
+| `zsb` | **挂起** | ZHBTRD |
+
+失败行全是 `ULPINV` 哨兵（`0.225E+16` = 1/eps），而且**从最小的用例
+（M=1 N=2 K=1）就开始**。
+
+### 根因（两处，缺一不可）
+
+**（1）别名不被解引用。** `benchmarks/lapack/SRC/la_constants.f90`：
+
+```fortran
+    integer, parameter :: sp = kind(1.0)
+    integer, parameter :: dp = kind(1.d0)
+```
+
+`SRC/dlartg.f90`：
+
+```fortran
+   use LA_CONSTANTS, only: wp=>dp, zero=>dzero, ...
+   real(wp) :: c, f, g, r, s
+```
+
+解析器把 `Declaration.kind_name` 记成**重命名后的局部名 `wp`**，而**别名从来不是
+符号**（`module_use_pass.py` 的注释就是这么写的）→ `eval_kind_constant` 的
+`gs.lookup_global('wp')` 返回 None → 声明停在标志默认宽度 **`f2c_r4`**。
+
+仓库**已有**这条真源：`ctx.module_rename_map`（`ModuleUsePass` 填、
+`ExprTypeResolutionPass._symbol_type` 已在读），**唯独 kind 解析这条路没接**。
+
+**（2）`KIND()` 不折叠。** `dp` 的值是 `HirFunctionCall(name='kind')`，而
+`eval_kind_constant` **完全没有 call 分支** → 即使符号找到了也求不出值。
+（`args` 里是 `HirCallArg` 包装，真正的表达式在 `.expr`。）
+
+**只修 (1) 的实测结果是 `name='dp' -> None`** —— 别名解引用了、符号也找到了，
+值仍求不出，宽度照旧错。所以两处必须一起修。
+
+### 后果：接口截断，不是精度漂移
+
+`DLARTG` 的 5 个形参按 4 字节编译，调用方在 XMM 里传 double，**被调方只读低
+32 位**。实测 `DLARTG(2.0,3.0)` 返回 `c=5.26e-315, s=0, r=0` → Q/P 没被旋转 →
+`DORT01` 的 `|1-0|=1` → `RESID = 1/ULP = 0.225E+16`。
+
+受影响文件正好 8 个（全是 `use LA_CONSTANTS, only: wp=>dp/sp`）：
+`dlartg`/`zlartg`/`dlassq`/`zlassq`（**错**）、`slartg`/`clartg`/`slassq`/`classq`
+（`wp=>sp`，**巧合正确**）。这四个错例程被 78 个 `SRC/*.cpp` +
+`TESTING/MATGEN/` 8 个调用。
+
+### 修复
+
+* `kind_resolution._resolve_unit`：用 `ctx.module_rename_map[(hu.file_id, unit)]`
+  把 `kind_name` 解引用成模块里的原名再求值（结构体成员与普通声明两条路都接）。
+* `const_expr.eval_kind_constant`：新增 `HirFunctionCall` 分支，折叠
+  `KIND(<字面量>)`；宽度取自 `type_mapping.double_precision_size()` 这个既有权威，
+  不自建宽度表。
+
+### 验证
+
+* 端到端：原样的 `dlartg.f90` + 原样的 `la_constants.f90`
+  （`dp = kind(1.d0)`）→ 形参从 `f2c_r4` 变 **`f2c_r8`**；
+  `zlartg`/`dlassq`/`zlassq` 三个同样转正。
+* `tests/unit/test_use_renamed_kind_alias.py`：**先跑红线**（未修时 `1 failed`），
+  修后 `2 passed`。两条断言分别钉住"别名被解引用"和"值被折出来"，
+  并反向断言 `wp` / `kind(` 都不许漏进生成代码。
+* 全量单测 **1473 passed, 2 xfailed**。

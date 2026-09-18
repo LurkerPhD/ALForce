@@ -71,6 +71,23 @@ class KindResolutionPass(Pass):
 
     def _resolve_unit(self, hu: HirUnit, gs: ScopedSymbolTable, flags: TypeMappingFlags, ctx: PassContext) -> None:
         unit_name = hu.name.lower()
+        # A kind selector is routinely a USE-RENAMED alias of the module's own
+        # constant -- LAPACK's SRC/*.f90 declare `use LA_CONSTANTS, only:
+        # wp=>dp` and then `real(wp) :: c, f, g`.  `Declaration.kind_name`
+        # records the LOCAL spelling (`wp`), and an alias is never a symbol, so
+        # eval_kind_constant's lookup misses and the declaration is left at the
+        # flag default width.  For dlartg/zlartg/dlassq/zlassq that default is
+        # f2c_r4 while the constant is real64: the routine is then compiled with
+        # 4-byte formal parameters, the caller passes doubles in XMM, and the
+        # callee reads the low half -- DLARTG(2.0,3.0) returned c=5.26e-315,
+        # s=0, r=0, so DGBBRD/DSBTRD produced D=0 and `dbb`/`dsb`/`svd` failed
+        # from their smallest case with a ULPINV sentinel.
+        #
+        # module_rename_map is the existing authority for this (ModuleUsePass
+        # fills it, ExprTypeResolutionPass already dereferences it); the same
+        # key shape is used here rather than building a second alias table.
+        rkey = (hu.file_id, unit_name)
+        renames = (getattr(ctx, 'module_rename_map', None) or {}).get(rkey, {})
         for stmt in hu.body:
             if isinstance(stmt, HirStructureDef):
                 # A derived-type member may carry a USE-imported kind selector
@@ -84,7 +101,8 @@ class KindResolutionPass(Pass):
                     if not member.kind_name:
                         continue
                     kind = _eval_kind_constant(
-                        HirVariable(name=member.kind_name), gs)
+                        HirVariable(name=renames.get(member.kind_name.lower(),
+                                                     member.kind_name)), gs)
                     if kind is None:
                         continue
                     member.kind = kind
@@ -93,7 +111,9 @@ class KindResolutionPass(Pass):
                 continue
             if not stmt.kind_name:
                 continue
-            kind = _eval_kind_constant(HirVariable(name=stmt.kind_name), gs)
+            kind = _eval_kind_constant(
+                HirVariable(name=renames.get(stmt.kind_name.lower(),
+                                             stmt.kind_name)), gs)
             if kind is None:
                 continue
             stmt.kind = kind

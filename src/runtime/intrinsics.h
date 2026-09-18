@@ -156,10 +156,21 @@ inline f2c_r4    abs_real   (f2c_r4 a)    { return std::fabs(a); }
 inline f2c_r8  abs_double (f2c_r8 a)  { return std::fabs(a); }
 inline f2c_i4 abs_int    (f2c_i4 a)  { return std::abs(a); }
 inline f2c_r4    abs_complex(const f2c_c8& z) {
-    return std::sqrt(z.r * z.r + z.i * z.i);
+    // Fortran's ABS(complex) is the modulus computed the way hypot does it:
+    // the result is the true magnitude, NOT sqrt(re*re + im*im) evaluated
+    // naively.  The naive form overflows the intermediate for a component
+    // beyond sqrt(HUGE), turning a perfectly representable magnitude into
+    // INF — measured on LAPACK's CDRVES, whose type-7 matrices have entries
+    // OVFL*ULP = 1.01412048E31 and whose CGEES calls CLANGE('M',...):
+    // ANRM came back INF, CLASCL then scaled by cto/INF = 0 (wiping the
+    // matrix) and the unscale left 0*INF = NaN, so every test comparing W
+    // against the diagonal of H failed.  gfortran prints 1.01412048E+31
+    // for the same input.  std::hypot does the scaling internally.
+    return static_cast<f2c_r4>(std::hypot(static_cast<double>(z.r),
+                                          static_cast<double>(z.i)));
 }
 inline f2c_r8  abs_dcomplex(const f2c_c16& z) {
-    return std::sqrt(z.r * z.r + z.i * z.i);
+    return std::hypot(z.r, z.i);
 }
 
 // Generic abs overloads (called by generated code via "f2c::abs")
@@ -710,8 +721,11 @@ inline f2c_r4 pow(int x, f2c_r4 y) {
 // For non-integer exponents, use std::pow or polar-form computation.
 
 inline f2c_c8 pow(f2c_c8 x, f2c_r4 y) {
-    // x^y = exp(y * log(x)) using polar form
-    f2c_r4 r = std::sqrt(x.r * x.r + x.i * x.i);
+    // x^y = exp(y * log(x)) using polar form.
+    // The modulus uses hypot, not sqrt(r*r+i*i): the naive form overflows
+    // the intermediate for a component beyond sqrt(HUGE) — see abs_complex.
+    f2c_r4 r = static_cast<f2c_r4>(std::hypot(static_cast<double>(x.r),
+                                              static_cast<double>(x.i)));
     f2c_r4 theta = std::atan2(x.i, x.r);
     f2c_r4 r_y = std::pow(r, y);
     f2c_r4 theta_y = theta * y;
@@ -738,7 +752,7 @@ inline f2c_c8 pow(f2c_c8 x, f2c_i4 m) {
 }
 
 inline f2c_c16 pow(f2c_c16 x, f2c_r8 y) {
-    f2c_r8 r = std::sqrt(x.r * x.r + x.i * x.i);
+    f2c_r8 r = std::hypot(x.r, x.i);   // see abs_complex: not sqrt(r*r+i*i)
     f2c_r8 theta = std::atan2(x.i, x.r);
     f2c_r8 r_y = std::pow(r, y);
     f2c_r8 theta_y = theta * y;

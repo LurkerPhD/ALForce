@@ -4061,3 +4061,82 @@ gdb 现场：`#0 _IO_feof  #1 cget36_  #2 cchkec_  #3 MAIN__`。
 `was_eof()` 的那条探针**必须带 `END=`** 才能观察到（否则进程已终止）——
 这正是这条路径的真实契约，已按此更新。
 
+## R65 — `ABS(complex)` 的中间量溢出（`ced` 的 CES 段 326/3750）
+
+### 症状
+
+`ced` 的 CES 段：我 326/3750 失败，参考 3822 全过。失败**高度集中在**
+test 4/5/6 与 10/11/12，且 **N=1 就开始**。
+
+### 根因
+
+`src/runtime/intrinsics.h`：
+
+```cpp
+inline f2c_r4 abs_complex(const f2c_c8& z) { return std::sqrt(z.r*z.r + z.i*z.i); }
+```
+
+Fortran 的 `ABS(complex)` 是**真模长**（`hypot` 语义），不会中间溢出；手写
+`sqrt(r²+i²)` 在分量超过 `sqrt(HUGE)` 时先把中间量算成 inf。
+
+语料路径（`SRC/cgees.f`）：
+
+```fortran
+anrm = CLANGE( 'M', n, n, a, lda, dum )        ← 类型 7 在 N=1 时元素 = OVFL*ULP = 1.01412048E31
+if( anrm > bignum ) then; scalea = .true.; cscale = bignum; end if
+if( scalea ) CALL CLASCL( 'G', 0,0, anrm, cscale, ... )   ← cfrom = inf
+   → cfromc = inf; cfrom1 = inf*smlnum = inf == cfromc
+   → mul = ctoc/cfromc = 1.0995e12 / inf = 0
+   → A *= 0                                   ← 矩阵被清空
+...
+if( scalea ) CALL CCOPY( n, a, lda+1, w, 1 )  ← W 由回缩后的对角线填
+```
+
+回缩 `CLASCL('U', cfrom=cscale, cto=inf)` 在 A≡0 上不发生，于是 `W(1)=0`；而
+`H` 已被 `*0` 清成 0、随后 `CHSEQR` 在 0 矩阵上产生 **NaN**（`SDIM` 与 `W`
+对不上也源于此）。test 4/5/6 比较 `H(i,i) != W(i)`，`NaN != NaN` 恒真 → 恒失败。
+
+gfortran 实测：
+
+```
+ABS(CMPLX(1.01412048E31, 0.0E0)) = 1.01412048E+31     ← 不溢出
+ABS(CMPLX(3.0E0, 4.0E0))         = 5.0
+ABS(CMPLX(1.0E30, 1.0E30))       = 1.41421351E+30
+```
+
+### 修复
+
+`abs_complex` / `abs_dcomplex` 改用 `std::hypot`（内部按最大分量归一化）。
+同类点一并修：`pow(f2c_c8, f2c_r4)` / `pow(f2c_c16, f2c_r8)` 的极坐标模长
+也手写了 `sqrt(r*r+i*i)`。
+
+### 验证
+
+新增 `tests/unit/test_complex_abs_does_not_overflow.py` —— 先跑**红线**
+（2 failed，第三条回归项本来就绿），修后 **3 passed**。
+
+端到端（全量重建 7045/7045，0 error 之后）：
+
+| 段 | 修前 | 修后 | 参考 |
+|---|---|---|---|
+| CEV | 110 out of 1122 | **All tests passed (1092)** | 1092 ✅ |
+| CES | 326 out of 3750 | 130 out of **3822** | 3822 |
+
+CEV 的测试数 1092 与参考**完全一致**；CES 的 3822 也对上了。
+
+### 未修（R65 暴露出的下一层）
+
+CES 剩下的 130 个失败**全部是 test(13)**，即排序段（`ISORT=1`），校验
+`SDIM == KNTEIG`：
+
+```fortran
+      DO 170 I = 1, N
+         IF( CSLECT( W( I ) ) ) KNTEIG = KNTEIG + 1
+         ...
+      END DO
+      IF( SDIM.NE.KNTEIG ) RESULT( 13 ) = ULPINV
+```
+
+`CSLECT` 与 `CLCTSX` 都持有 `COMMON /SSLCT/` 与 `COMMON /MN/`，且
+`CDRVES` 里的默认 `CSLECT` 依赖 `/SSLCT/` 的 `SELOPT`/`SELDIM`/`SELVAL/...`。
+两处**各失败一次（IWK=1、2 相同）**，指向共享状态而非数值精度。下一轮从这里接。

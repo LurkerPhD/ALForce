@@ -771,6 +771,31 @@ class FortranParser(_ExprMixin):
             if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
                 label = int(self.advance().value)
 
+            # A LABELED terminator: "130 END DO".  The label is consumed here,
+            # so the loop-top ``_parse_do_end_marker`` never sees the END DO
+            # keyword and the statement falls through to parse_statement(),
+            # which returns None for END — the ``else: skip_to_eol()`` below
+            # then swallowed the rest of the unit into this loop body.
+            #
+            # That is ddrvbd.f:937-941, and it is why the eight svd drivers
+            # each failed 1260 checks (70% of all remaining failures):
+            #
+            #     DO 140 J=1,N          <- outer, end_label 140
+            #        DO 130 I=1,N       <- inner, end_label 130
+            #           VTSAV(J,I) = A(I,J)
+            # 130    END DO             <- consumed by the INNER body
+            # 140 END DO                 <- must be consumed by the OUTER body
+            #     IF( IINFO.NE.0 ) ...   <- was swallowed into the inner body
+            #
+            # The label is matched against *this* body's end_label, so each
+            # level consumes exactly its own terminator and the enclosing
+            # level keeps parsing after it.  Only a genuine END DO qualifies:
+            # a labeled CONTINUE terminal statement still goes through
+            # parse_statement below (its ``stmt_label`` check terminates the
+            # loop while keeping the statement).
+            if end_label and label == end_label and self._parse_do_end_marker():
+                break
+
             # Check for F90 construct name: "inner: do ..."
             construct_name = self._try_parse_construct_name()
 

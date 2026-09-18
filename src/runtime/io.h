@@ -753,6 +753,99 @@ inline bool parse_fortran_number(const char* tok, double& value) {
     return stop != norm && *stop == '\0';
 }
 
+// Read ONE complex value for list-directed input: F2018 12.11.5 / 13.10.3.2,
+// a complex datum is a real part, a COMMA, and an imaginary part, any of
+// which may be delimited by parentheses.
+//
+//   `( 1.0, 2.0)`   `(1.0,2.0)`   `1.0,2.0`   `( 1.0 , 2.0 )`
+//
+// All four are one complex value and must consume the same input — that is
+// the whole point.  How many RECORDS a list-directed read advances by is
+// decided by how many VALUES it takes, not by how many whitespace-separated
+// tokens it happens to chew through: `TESTING/EIG/ced.in` puts one complex
+// value on each record, written as three tokens `( `, `0.0,` and `0.0)`.
+// Consuming one token per value left the stream ~2/3 of a record short per
+// value, so every later record was misaligned.
+//
+// Token-driven state machine, so the whitespace is never significant:
+//   1. take a token, skip any leading '(',
+//   2. parse the real part,
+//   3. if the token held a ',' (or we are inside parentheses) take the next
+//      token and parse the imaginary part,
+//   4. consume a closing ')' that stands alone in its own token.
+//
+// Returns 1 when a value was read, 0 when nothing was available (the stream
+// is left where it was), and -1 when a token arrived but was malformed (the
+// token was consumed, so the caller must not retry it).
+// Classify one token of a complex value: strip punctuation, remember which
+// punctuation was seen, and parse whatever number is left (if any).
+struct _cx_tok {
+    bool paren = false, comma = false, closed = false, empty = true;
+    bool number = false;
+    double value = 0.0;
+};
+
+inline bool _cx_take(FILE* fp, _cx_tok& t) {
+    char tok[512];
+    t = _cx_tok();
+    if (!read_list_token(fp, tok, sizeof(tok))) return false;
+    char* p = tok;
+    for (; *p; ++p) {
+        if (*p == '(') { t.paren = true; continue; }
+        if (*p == ',') { t.comma = true; continue; }
+        if (*p == ')') { t.closed = true; continue; }
+        break;                                   // start of the number
+    }
+    for (char* q = p; *q; ++q) {
+        if (*q == ')' ) { t.closed = true; *q = '\0'; break; }
+        if (*q == ',') { t.comma = true; *q = '\0'; break; }
+    }
+    for (char* q = p; *q; ++q)
+        if (*q != ' ' && *q != '\t') { t.empty = false; break; }
+    if (!t.empty) {
+        if (!parse_fortran_number(p, t.value)) return true;   // malformed, but consumed
+        t.number = true;
+    }
+    return true;
+}
+
+inline int read_complex_pair(FILE* fp, double& re, double& im) {
+    re = 0.0; im = 0.0;
+    _cx_tok t;
+    if (!_cx_take(fp, t)) return 0;              // nothing there at all
+    if (t.empty) {
+        // A bare `(` (or `,`) — the value continues in the next token.
+        if (!_cx_take(fp, t)) return -1;
+    }
+    if (!t.number) return -1;                    // consumed junk
+    re = t.value;
+    if (t.closed) return 1;                      // `1.5)` — imaginary part omitted
+
+    if (!t.comma) {
+        // `( 1.5` — the comma (and the imaginary part) is in the next token.
+        if (!_cx_take(fp, t)) return -1;
+        if (t.empty) {
+            if (!_cx_take(fp, t)) return -1;
+        }
+        if (t.comma) {
+            if (!_cx_take(fp, t)) return -1;
+        }
+    } else {
+        if (!_cx_take(fp, t)) return -1;
+    }
+    if (t.empty || !t.number) return -1;
+    im = t.value;
+    if (t.closed) return 1;
+
+    // `( 1.5 , 2.5 )` — the ')' stands alone in a further token.
+    long pos = ftell(fp);
+    _cx_tok c;
+    if (_cx_take(fp, c) && !c.closed) {
+        if (pos >= 0) fseek(fp, pos, SEEK_SET);
+    }
+    return 1;
+}
+
 // ═══════════════════════════════════════════════════════════════
 // READ builder — chainable like write_builder
 //
@@ -2198,6 +2291,18 @@ struct read_builder {
                     if (parse_fortran_number(tok, dv)) { val = (T)dv; n = 1; }
                     else got_token = true;
                 }
+            } else if constexpr (std::is_same_v<T, f2c_c8>
+                                 || std::is_same_v<T, f2c_c16>) {
+                // A COMPLEX element is a real part, a comma and an imaginary
+                // part — up to three tokens, whichever way the input chose to
+                // space them.  Falling through to the `fscanf("%s")` branch
+                // below took ONE token per element and wrote its bytes into
+                // the complex object, which both produced garbage values and
+                // left the stream short of the record boundary.
+                double cr = 0.0, ci = 0.0;
+                int r = read_complex_pair(fp, cr, ci);
+                if (r > 0) { val = T((decltype(val.r))cr, (decltype(val.r))ci); n = 1; }
+                else if (r < 0) got_token = true;
             } else
                 n = fscanf(fp, "%s", reinterpret_cast<char*>(&val));
             if (n >= 1) clearerr(fp);
@@ -2211,6 +2316,23 @@ struct read_builder {
             // form remains right for the `fscanf` branches above, where a
             // failed conversion consumes nothing and so cannot reach EOF.
             else if (got_token || !feof(fp)) read_error = true;
+            // Nothing was available because the input is exhausted: that is
+            // end-of-file, and `READ(u,*,END=n)` must be able to see it.
+            // The formatted paths set `end_of_file` themselves (via
+            // `_read_sequential_record`'s callers); this branch read tokens
+            // directly, so nothing had set it and `was_eof()` stayed false
+            // forever.  A driver looping `READ(...,END=)` on a `0` sentinel
+            // therefore never left the loop — `cdrvsx` spun until its `I3`
+            // counter overflowed.
+            else if (n == 0 && !got_token) {
+                if (feof(fp)) {
+                    end_of_file = true;
+                    iostat_ptr.assign(-1);
+                } else if (ferror(fp)) {
+                    read_error = true;
+                    iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
+                }
+            }
         }
         return *this;
     }

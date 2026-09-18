@@ -3724,3 +3724,79 @@ MYSTRAN 45.393s 的 CPU 总计时）。
 
 注：fix_log 更早那份"剩余失败清单"里的 `*SVX` 家族（40 个）**并不在 gate5
 的 61 个里** —— 那是从更早的 gate 抄下来的陈旧记录，已由实测清单取代。
+
+---
+
+## R60 — 列表制导的 COMPLEX 读取与 END= （`ced` 等 EIG 复数簇 19 个测试）
+
+### 症状
+
+`xeigtstc < ced.in` **死循环**（60s 超时被杀）。`build_lapack/curr/TESTING/ced.out`
+有 **3,223,930 行**，尾部 5 行一周期无限重复：
+
+```
+ N=    7, input example =***,  test( 3)=  654.
+ N=    7, input example =***,  test( 9)=  654.
+```
+
+`***` 是 `I3` 被 `jtype >= 1000` 撑爆。参考实现只有 125 行、0.13s、无此输出。
+
+### 两个缺陷，缺一不可
+
+**(A) 列表制导读 COMPLEX 只吃一个 token。**
+`src/runtime/io.h` 的 `read_builder::operator,(T&)` 类型分派链
+（`is_fstring` → `f2c_i4` → `f2c_i8` → `f2c_r4/r8`）落到**裸 `else`**
+`fscanf(fp, "%s", ...)`。整个 `io.h` 里 `f2c_c8` **一次都没出现**（`write.h`
+有，读侧没有）。于是一个 COMPLEX 元素 = 一个空白分隔 token，token 的字节
+被 `%s` 写进复数对象。
+
+`ced.in` 的 CSX 段每条记录恰好放一个复数值，写成 **3 个 token**：
+
+```
+   5  3  0                    <- N NSLCT ISRT
+ ( 0.0000E+00, 0.0000E+00)    <- 一个复数 = 1 条记录 = 3 个 token
+```
+
+Fortran（F2018 12.11.5）：`READ(u,*)(A(I,J),J=1,N)` 取 N 个**复数值**，一条
+记录一个值 → N 条记录。运行时一个元素取 1 个 token → 约 N/3 条记录。
+**每读一行少消费约 2N/3 条记录，流位置单向落后**，此后再也对不上，连终止
+记录 `   0  0  0` 都读不出来。物证：`a(1,1)` 读成 `5.60519e-44` = 浮点
+`0x00000028`，正是 token `(` 的首字节。
+
+**(B) 列表制导读在 EOF 不置 `end_of_file`。**
+列表制导分支（旧 2129-2218 行）**没有一处**给成员 `end_of_file` 赋值。EOF 时
+`read_list_token` 返回 false → `got_token=false`、`feof(fp)=true`，于是
+`else if (got_token || !feof(fp)) read_error = true;` **两边都不成立** —— 既不
+置 `read_error` 也不置 `end_of_file`。而 `was_eof()` 读的正是成员，恒为 false，
+生成代码里 `if (var.was_eof()) goto label_200;`（`END = 200`）**永不成立**。
+到 EOF 后变量保持陈旧值 → `IF (N.EQ.0)` 永不成立 → `jtype` 无限自增。
+
+### 修复
+
+* 新增 `read_complex_pair(fp, re, im)`：**token 状态机**，识别
+  `( 1.0, 2.0)` / `(1.0,2.0)` / `1.0,2.0` / `( 1.0 , 2.0 )` 四种写法都是
+  **一个**复数值。逐 token 走：跳过 `(`、解析实部、按需取下一个 token 当虚部、
+  吃掉独立的 `)`（不是 `)` 就回退，留给下一个值）。
+  返回 1=读到值 / 0=什么都没读到（流不动）/ -1=token 坏了但已消费。
+* `operator,(T&)` 加 `f2c_c8` / `f2c_c16` 分支。
+* 列表制导分支在 `n == 0 && !got_token` 时按 `feof(fp)` 置 `end_of_file` 并
+  `iostat_ptr.assign(-1)`，`ferror` 则置 `read_error`。**放在既有那条
+  `else if (got_token || !feof(fp)) read_error = true;` 之后**，不动它原来的语义。
+
+### 验证
+
+红测试 `tests/unit/test_list_directed_complex_and_eof.py`（3 例：复数元素+记录
+边界、EOF/was_eof 双向红线、语料记录形状前提）。修复前 2 failed → 修复后 3 passed。
+
+端到端（重编 `cdrvsx.cpp` 后重链，**必须重编** —— 旧 .o 里内联的是旧头文件）：
+
+| | 修复前 | 修复后 |
+|---|---|---|
+| 退出码 | 124（60s 超时） | **0** |
+| 输出行数 | 3,223,930 | **2,136** |
+| 结尾 | 5 行一周期无限重复 | **`End of tests`**（9.76s） |
+| `CSX` 段 | 从未到达 | `544 / 2917` 数值失败（**与挂起无关的既有数值问题**） |
+
+**踩过的坑（记录以免重犯）**：第一次验证时我只重链了 `xeigtstc`，用的仍是
+09:35 编译的 `cdrvsx.cpp.o`，其中内联的是**旧 io.h** —— 于是"修复后仍死循环"。
+必须重编引用该头的**每一个** .o。

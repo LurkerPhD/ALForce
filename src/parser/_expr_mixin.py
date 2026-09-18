@@ -10,6 +10,7 @@ Mixed into ``FortranParser`` via multiple inheritance.
 
 from typing import TYPE_CHECKING, Any, List, Optional
 from src.lexer.lexer import TokenKind
+from src.kind_defaults import KIND_SINGLE_REAL
 from src.ast_nodes import (
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
     SubstringRef, ArrayConstructor, MemberAccess,
@@ -49,6 +50,13 @@ class _ExprHost:
 
     def _try_parse_implied_do(self) -> Optional[Any]:
         raise NotImplementedError
+
+    # Folded PARAMETER values, ``name.lower() -> int``.  A literal's named
+    # KIND suffix is looked up here: ``WP = KIND(1.D0)`` puts 8 under "wp",
+    # and that is what makes ``0._wp`` a DOUBLE PRECISION literal rather than
+    # a default real.  Declared (not just documented) so the requirement is
+    # machine-checked like the methods above.
+    _param_values: dict
 
     def _make_member_array_ref(self, target: Any, member: str,
                                args: Any) -> Any:
@@ -410,12 +418,47 @@ class _ExprMixin(_ExprHost):
         elif lit_type in ("REAL", "DOUBLE"):
             parts = tok.value.split("_", 1)
             clean = parts[0].replace("D", "E").replace("d", "e")
+            kind = 0
             if len(parts) > 1:
                 clean = clean + "_" + parts[1]
                 ks = parts[1].lower()
-                if ks in ("dp", "r8", "d", "q", "dk", "rd", "dble"):
+                # A DIGIT suffix is the kind itself (``1.0_8``); it is kept on
+                # ``kind`` for the downstream width check.  Lowering's
+                # ``_lower_literal`` documents the division of labour: a
+                # digit suffix selects the C++ literal's width, while every
+                # NAMED suffix is folded into ``lit_type`` HERE.
+                if ks.isdigit():
+                    kind = int(ks)
+                elif ks in ("dp", "r8", "d", "q", "dk", "rd", "dble"):
                     lit_type = "DOUBLE"
-            return Literal(value=clean, lit_type=lit_type)
+                else:
+                    # A user-defined kind PARAMETER (``REAL(WP) :: X`` with
+                    # ``WP = KIND(1.D0)``).  ``self._param_values`` holds the
+                    # parser's already-folded KIND() value, and a literal
+                    # written with that name IS that kind — so resolve it by
+                    # VALUE, exactly as the whitelist above resolves the
+                    # standard spellings by NAME.
+                    #
+                    # Leaving it at the default width was a silent
+                    # mis-scaling, not a cosmetic difference: `dnrm2.f90`'s
+                    # ``tsml/tbig/ssml/sbig`` (the scaling thresholds of the
+                    # BLAS norm) folded to the SINGLE-precision machine
+                    # parameters, because ``0._wp`` looked like a default
+                    # real.  ``DNRM2`` then returned 0 for any entry below
+                    # ~1e-19 until the squaring underflowed, ``DGEQP3``'s QR
+                    # got an all-zero R, ``DGESVDQ`` produced garbage, and
+                    # ``DDRVBD`` bailed out with INFO=2 — one driver short of
+                    # 74,100 checks, and the same shape in 22 more files.
+                    #
+                    # ``KIND_SINGLE_REAL`` is the default real kind, so the
+                    # ``lit_type`` stays REAL for it and only a wider value
+                    # promotes — a ``_sp`` literal must remain single.
+                    kv = self._param_values.get(ks)
+                    if kv is not None:
+                        kind = kv
+                        if kv > KIND_SINGLE_REAL:
+                            lit_type = "DOUBLE"
+            return Literal(value=clean, lit_type=lit_type, kind=kind)
         else:
             return Literal(value=tok.value, lit_type=lit_type)
 

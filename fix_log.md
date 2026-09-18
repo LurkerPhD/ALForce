@@ -5366,3 +5366,120 @@ slice_proxy& operator=(const SliceLike& src) { ... }
 都必须问一句：同类型的隐式版本会不会赢？** 单元测试要测的正是
 "两个同类型对象之间赋值"这条最不起眼的路径 —— 语料里它恰恰是最常见的
 `A(1:N) = B(1:N)`。
+
+## R80 — 命名 KIND 后缀解析不出值，机器参数按单精度算（SVD 类 driver 早退，占缺口 79%）
+
+### 现象
+
+`dsvd`（DDRVBD）只跑了参考基准的 41%、`zsvd` 22%、`zec` 一个检查都没跑。
+逐 driver 对拍 `curr/TESTING/*.out` 与 `_origin_release_tmp/TESTING/*.out`
+的检查计数，缺口 **367,933**，其中 **SVD 两类占 79%**（dsvd 148,200、
+zsvd 143,400），且与汇总表按 API 分解后的 DOUBLE −87,551 / COMPLEX16
+−95,349 逐位吻合。
+
+`dsvd.out` 里印着原因：
+
+```
+DDRVBD: DGESVDQ returned INFO=     2.
+```
+
+`ddrvbd.f:829` 是 `IF( IINFO.NE.0 ) ... INFO = ABS(IINFO); RETURN` ——
+INFO=2 直接终止整个 driver。而在此之前 `test(16/20/24)` 已经炸成
+`0.8432E+15`（`|I - U**T U|`，U 的正交性），报 `test(21)= Infinity`。
+
+### 定位（决定性测量：与参考库对拍）
+
+`_origin_release_tmp/lib/liblapack.a` 是纯 Fortran 参考构建，可直接链接：
+
+```bash
+gfortran t.f90 -o t_ref  -L.../_origin_release_tmp/lib -llapack -lblas
+g++      t.f90 -x f95-cpp-input -o t_ours -L.../curr/lib -llapack -lblas -lstdc++ -lgfortran
+```
+
+同一个 `DGESVDQ` 调用、同一份输入，两边各跑一遍，得到稳定复现：
+
+| 输入量级 | 参考 | 我们 |
+|---|---|---|
+| 1e-100 | 2.236e-100 | 2.236e-100 |
+| **1e-200** | **2.236e-200** | **0.000000** |
+| **1e-300** | **2.236e-300** | **0.000000** |
+
+再往下二分到 BLAS 原语，`DNRM2` 自己就复现：
+
+```
+scale= 1.0-200  DNRM2= 0.000000000000000E+00   期望 2.236067977499790-200
+```
+
+链条：`DNRM2` 算错列范数 → `DGEQP3` 的 QR 得到全零 R → 奇异值退化成输入值
+→ `DGESVDQ` 返回垃圾 U/VT → `DDRVBD` INFO=2 早退。
+
+### 根因：`dnrm2.f90` 的四个缩放阈值是**单精度**的机器参数
+
+源码（`dnrm2.f90:90,104-111`）：
+
+```fortran
+integer, parameter :: wp = kind(1.d0)
+real(wp), parameter :: tsml = real(radix(0._wp), wp)**ceiling((minexponent(0._wp)-1)*0.5_wp)
+```
+
+生成出来：
+
+```cpp
+static f2c_i4 wp = f2c::kind(1.E0);          // wp 没折叠
+static f2c_r8 tsml = 1.0842021724855044e-19; // 2^-63  ← 单精度
+static f2c_r8 tbig = 4503599627370496.0;     // 2^52
+static f2c_r8 ssml = 3.777893186295716e+22;  // 2^75
+static f2c_r8 sbig = 1.3234889800848443e-23; // 2^-76
+```
+
+`radix/minexponent/maxexponent/digits` 都是**实参类型**的性质，实参
+`0._wp` 被当成默认实数（kind 4），于是四个常数全部按单精度取。后果：
+`tsml` 从 1e-154 变 1e-19，1e-200 这类小量被误判为"大数"、乘单精度的
+`ssml≈3.78e22` 后**平方下溢为 0**。
+
+`src/parser/_expr_mixin.py` 的 REAL/DOUBLE 字面量分支同时有三个缺陷：
+
+1. `parts[0].replace("D","E")` **无条件**改写：`1.D0` 的文本变成 `1.E0`，
+   "这是双精度"只剩 `lit_type` 一个载体，而下游看的是**文本**；
+2. 命名后缀只认硬编码的 `dp/r8/d/q/dk/rd/dble` 七个名字，`_wp`/`_sp` 这类
+   **用户自定义的 kind PARAMETER** 不在其中；
+3. **从不把 kind 写进 `Literal`**（对比 INTEGER 分支明确传了 `kind=kind`）。
+
+`expr_hir._lower_literal` 的注释早已写明分工：「digit 后缀选宽度，命名后缀
+由 parser 折进 `lit_type`」—— 缺的正是"用户自定义命名后缀"这一条。
+
+### 修法
+
+`_expr_mixin.parse_literal` 的 REAL/DOUBLE 分支：
+
+* **digit 后缀**：解析成数值并写进 `Literal.kind`（原来完全丢弃）；
+* **标准命名后缀**：保持原白名单行为；
+* **其余命名后缀**：用 `self._param_values` 查它的值（parser 折叠
+  `KIND()` 的既有成果），`> KIND_SINGLE_REAL(4)` 才提升为 `lit_type =
+  "DOUBLE"` —— `_sp`(=4) 必须**保持单精度**，这是反向红线。
+
+### 影响面
+
+语料里不可折叠的 kind 参数 **44 个 / 22 个文件**（`wp`/`sp`/`dp`）。修完后
+`wp` 自身仍是运行期的 `f2c::kind(1.e0)`，但已确认它**只出现在自己的声明处**，
+运行期值不参与任何计算 —— 关键的是折叠，而折叠现在走的是 parser 的
+`_param_values`。
+
+### 验证
+
+* 红测试先失败（`1.0E-200_WP` → `1.0E-200f`；`dnrm2.tsml` = 1.0842e-19）✅
+* 修后 3 个断言全过（含反向红线：`_SP`=4 仍带 `f`、`_8`/`_4`/裸字面量不变）✅
+* 独立复现：单独转译 `dnrm2.f90`，四个常数与双精度机器参数**逐位吻合**
+  （tsml 2^-511、tbig 2^486、ssml 2^537、sbig 2^-538）✅
+* 全量单测 **1498 passed, 3 xfailed**（零回归）✅
+
+### 教训
+
+这条 bug 的形状是「**同一个事实有两个载体，其中一个静默失真**」：
+`1.D0` 的"双精度"同时存在于**文本**和 `lit_type`；lexer/parser 把文本统一
+成 `1.E0`（为了让 C++ 能编译），却没保证 `lit_type` 覆盖所有消费方。
+于是任何**只看文本**的路径（命名后缀解析、`param_expr` 的常量折叠）都会
+退回默认宽度 —— 而默认宽度是**能算出结果**的，只是结果错，所以没人报错。
+
+教训是：**把"信息被规范化掉"当成一次契约变更**。`replace("D","E")` 那一行
+读起来只是个字符串清理，实际上它删掉了下游唯一的宽度证据。

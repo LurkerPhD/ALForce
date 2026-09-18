@@ -159,8 +159,17 @@ class SymbolCollectorPass(Pass):
 
         def _annotate(hu: HirUnit, inherited: Optional[Set[str]] = None,
                       host_name: Optional[str] = None) -> None:
+            # Pin the FILE as well as the name: the scope key is
+            # (file_id, unit name), and without the id a same-named unit
+            # resolves to the first one registered.  `_annotate_unit_usage`
+            # WRITES to this scope (it mints an is_external symbol for an
+            # implicit external call target), so annotating
+            # xeigtsts_64_sources/schkee_64.F would otherwise declare into
+            # the scope of TESTING/EIG/schkee.F — the defect class R76 fixed
+            # for reads, here on the write side.
             self._symbols.set_current_unit(
-                self._scope_name_for(hu), host_name=host_name)
+                self._scope_name_for(hu), host_name=host_name,
+                file_id=hu.file_id or "")
             imported = _use_imported_local_names(hu, inherited)
             self._annotate_unit_usage(hu, imported)
             for child in getattr(hu, 'contains', []):

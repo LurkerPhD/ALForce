@@ -5128,3 +5128,80 @@ BLAS `_64` 的 error-exit 全族（`cblat1_64` 1723、`sblat1_64` 1965、
   `TESTING/EIG/xerbla.f`，`sblat2.cpp` 的 `xerbla` 两处都是
   `f2c::fstring<10>`（改动前是 32）✅
 * 全量单测 **1489 passed, 2 xfailed**（含 R38-A/R38-B 两条原本被回归打红的）。
+
+---
+
+## R77 — 符号标注写错作用域（`schkee_64.cpp` 缺 `lse`，门禁 BUILD 阶段失败）
+
+### 现象
+
+`edd_loop allcpp` 连续两轮在 **BUILD 阶段**失败（不是测试失败）：
+
+```
+schkee_64.cpp:233:5: error: 'lse' was not declared in this scope
+```
+
+生成代码里 `lse` 只有使用、没有声明。全量产物比对（6794 个文件）：
+
+```
+schkee_64.F / dchkee_64.F / cchkee_64.F / zchkee_64.F    ← 只有这 4 个
+差异：仅一行 `    f2c_l8 lse = {0};` 缺失
+```
+
+这 4 个单元各声明 28 个 LOGICAL，**只有 `lse` 一个丢**，其余 52 个符号与非 64 版本逐个相同。
+源文件（`s/d/c/zchkee_64.F:1070`）里 `LSE` 声明得好好的；`parse.json` 里也在；
+Phase 1（pass 00-07）之后仍在（`"lse"` 引用数恒为 168）。
+
+### 触发条件
+
+**全量文件集 + `--tree-root` 同时**。二者缺一不复现：
+
+| 样本 | lse |
+|---|---|
+| 4 文件子集 + tree-root | 1 |
+| 全量，无 tree-root | 1 |
+| **全量 + tree-root** | **0** ← 复现 |
+
+### 根因
+
+`SymbolCollectorPass._annotate`（phase 2，给每个单元标注名字用法）设当前单元时
+**没带 file_id**：
+
+```python
+self._symbols.set_current_unit(self._scope_name_for(hu), host_name=host_name)
+```
+
+R76 把作用域键改成了 `(file_id, unit_name)`，并让「精确键不存在时回退到该名字
+第一个注册的键」。于是给 `xeigtsts_64_sources/schkee_64.F` 打标注时，解析到的是
+`TESTING/EIG/schkee.F` 的作用域。
+
+**为什么是写侧**：`_annotate_unit_usage` 会**铸造**符号
+（`self._symbols.declare_current(cname, sym)`，为隐式外部调用目标建 `is_external`
+符号）。R76 修的是**读**侧（同一缺陷的另一半）。
+
+**为什么只有 `lse`**：`LSE` 这个名字被该单元**既当变量又当函数地引用**
+（`LSE = LSAMEN(...)` 赋值 + `ELSE IF( LSE )` 判断），于是 `collect_func_calls`
+把它收进 `call_names`，`_annotate_unit_usage` 为它 `declare_current` 一个符号 ——
+而这个 write 落到了**另一个单元的作用域**。
+
+**为什么只有 `_64`**：非 64 的 `schkee.F` 排在前（`file_id f2322` vs `f5684`），
+它就是 `keys[0]`，所以非 64 单元自己是回退目标、看不出问题；`_64` 才被写偏。
+
+### 修法
+
+`_annotate` 带上 `file_id=hu.file_id or ""`（与 `_collect_from_hir_unit` 的
+`enter_scope` 一致）。
+
+### 验证
+
+* 全量转换：4 个文件全部恢复 `lse=1` ✅
+* 全量单测 **1489 passed, 2 xfailed**
+* 门禁构建通过（见下一轮）
+
+### 教训
+
+R76 的「回退到 keys[0]」是一条**顺序相关的**语义：调用点少传 file_id 时，
+结果由谁的声明先注册决定。我为此连续证伪了 5 个假设（R76 代码回归、同名作用域、
+file_id 差异、发现顺序、CBLAS 的 `FUNCTION LSE` 撞名），因为**我先立结论再找证据**。
+真正的突破口是一个我早该先做的廉价测量：**直接 diff 两份全量产物** ——
+它一次性给出「只有 4 个文件、只差一行」。

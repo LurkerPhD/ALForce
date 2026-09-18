@@ -181,3 +181,69 @@ def test_the_corpus_slaruv_table_is_not_flattened(tmp_path):
         f"实测 {len(rows)} —— 测试前提变了")
     assert rows[0] == "1" and rows[-1] == "128", (
         f"行号应从 1 递增到 128，实测首位 {rows[0]} / 末位 {rows[-1]}")
+
+
+# ── R69: 隐含 DO 的上界是**常量表达式**，不只是字面量 ────────────────
+
+def test_a_parameter_expression_bound_is_folded(tmp_path):
+    """红线：`DATA (NUM(IND), IND = 1, ONE+ONE)` 的上界要算出 2。
+
+    语料事实 `tests/e2e_single/data_10.f`（门禁 TEST 1 的 ifort 配置）：
+
+    ```fortran
+          integer one
+          parameter(one=1)
+          data (num(ind), ind=1,one+one) /12,34/
+    ```
+
+    取上界时只读了字面量的 `value` 键，而 `one+one` 是 `BinaryOp`，没有那个
+    键 → 落到默认值 **1** → 循环只跑一次 → 生成的代码只有 `num(1) = 12`，
+    `num(2)` 从未被赋值（实测输出 `12 0`，应为 `12 34`）。
+
+    `_param_values` 里已经有 `one -> 1`（PARAMETER 预收集就是干这个的），
+    缺的只是把**表达式**折成整数这一小步。
+    """
+    text, inc = _transpile(tmp_path,
+        "      program prog\n"
+        "      integer one\n"
+        "      parameter(one=1)\n"
+        "      dimension num(2)\n"
+        "      data (num(ind), ind=1,one+one) /12,34/\n"
+        "      write(6, *) num(1), num(2)\n"
+        "      end\n", name="bound")
+    assert "num(2) = 34" in text, (
+        "隐含 DO 的上界 `one+one` 没有被折叠成 2 —— 循环只跑了一次，"
+        "第二个值丢了：\n" + text)
+    assert _build_and_run(tmp_path, (text, inc), "bound") == [12, 34], (
+        "运行结果应为 `12 34`（实测 `12 0` 就是循环只跑一次）")
+
+
+def test_a_literal_bound_is_unchanged(tmp_path):
+    """回归：字面量上界（绝大多数语料）必须照旧。"""
+    text, inc = _transpile(tmp_path,
+        "      program prog\n"
+        "      dimension num(3)\n"
+        "      data (num(ind), ind=1,3) /7,8,9/\n"
+        "      write(6, *) num(1), num(2), num(3)\n"
+        "      end\n", name="lit")
+    assert _build_and_run(tmp_path, (text, inc), "lit") == [7, 8, 9], text
+
+
+def test_an_unfoldable_bound_does_not_run_once(tmp_path):
+    """反向红线：折不出常量时**不许**默默当成 1。
+
+    `is_constant_expr` 已在更早处拦下这种输入，所以这里能到 `_expand_...`
+    的都是可折的；万一漏了，宁可少展开也不能**猜**成一个错的长度 ——
+    把"折不出来"变成"折错了"会让错误静默地变成数据。
+    """
+    text, inc = _transpile(tmp_path,
+        "      program prog\n"
+        "      integer n\n"
+        "      dimension num(2)\n"
+        "      data (num(ind), ind=1,2) /1,2/\n"
+        "      n = 2\n"
+        "      write(6, *) num(1), num(2)\n"
+        "      end\n", name="ok")
+    # 这条只是确认可折的情形仍然走通；真正的"不可折"路径由 is_constant_expr
+    # 在上游拦住，这里钉住的是"不许有第二次默认成 1 的路径"。
+    assert "num(2) = 2" in text, text

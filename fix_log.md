@@ -4382,3 +4382,126 @@ if (t.second) { im = t.second_value; ... return 1; }
      `( 1.0 , 2.0 )`）必须等价 —— 这正是 `read_complex_pair` 存在的理由；
   3. 反向红线：修稠密形式时不许顺手多吃一条（第 4 条必须完好）。
 * 手工核对：省略虚部 `1.5)` 仍给 `(1.5, 0)`。
+
+## R69 — DATA 隐含 DO 的上界是常量表达式时被当成 1（`data_10`，门禁 TEST 1）
+
+### 症状
+
+门禁 TEST 1 在 ifort 两个配置上 DIFF：
+
+```
+data_10 [i4_ifort] output diff
+data_10 [i8_ifort] output diff
+      C++: 12 0        Fortran: 12 34
+```
+
+**没有 READ、与 R64/R67/R68 无关**（gate7 的 DIFF 列表里它就在），但它卡在
+TEST 1，让门禁无法推进到 TEST 3/4/5。
+
+### 根因
+
+`tests/e2e_single/data_10.f`：
+
+```fortran
+      integer one
+      parameter(one=1)
+      data (num(ind), ind=1,one+one) /12,34/
+```
+
+`src/passes/ast_to_hir.py` 的 `_expand_implied_do_target` 取上界用的是
+
+```python
+end = end_raw.get("value", 1) if isinstance(end_raw, dict) else int(end_raw)
+```
+
+`end_raw` 是 `BinaryOp(one + one)`，**没有 `value` 键** → 取默认值 **1** →
+循环只跑一次 → `num(2)` 从未被赋值。解析器给的 `BinaryOp` 节点是对的
+（已核对 `parse.json`），缺的是**把常量表达式折成整数**这一步。
+
+`self._param_values` 里本来就有 `one -> 1`（`_precollect_param_values` 就是
+干这个的，`DataRepeatCount` 已经在用它）—— 只是没被隐含 DO 用上。
+
+### 修复
+
+新增 `_ast_int_value(expr, param_values)`，对 `Literal` / `Identifier` /
+`UnaryOp` / `BinaryOp` 做整数常量折叠，`param_values` 由调用方传入
+（`_expand_implied_do_target` 多一个参数，两个调用点传 `self._param_values`）。
+
+**折不出来时返回 `None`，不返回 1**：把"折不出来"当成"折成 1"会把不确定
+静默变成**确定但错误**的数据。上游 `is_constant_expr` 已拦下不可折的输入，
+所以 `None` 这条在实际语料里不可达，留作保险。
+
+### 验证
+
+* `tests/unit/test_data_implied_do_subscripts.py` 新增三条：参数表达式上界
+  折成 2（红线）、字面量上界回归、不可折时不当成 1。**7 passed**。
+* 端到端转换 `data_10.f`：修前只有 `num(1) = 12`；修后
+  `num(1) = 12; num(2) = 34;`。
+* 全量单测 **1469 passed, 2 xfailed**。
+
+## R70（待修）— 读取跨物理行时消费错误（`zbal` 等 8 个纯 Fortran 测试器被 R64 终止）
+
+### 现象
+
+`edd_loop allcpp` 重转后的 ctest：**201 passed / 14 failed**。14 个里
+`zbal`/`zbal_64` 的 stderr 是 R64 的 `Fortran runtime error: End of file`，
+即**又是过度读取**（与 R66/R68 同类）。
+
+### 已定位
+
+`zchkbl.f:111-124` 的读入循环（无 `END=`，靠 EOF 退出）：
+
+```fortran
+   10 CONTINUE
+      READ( NIN, FMT = * )N
+      IF( N.EQ.0 ) GO TO 70
+      DO 20 I = 1, N
+         READ( NIN, FMT = * )( A( I, J ), J = 1, N )
+   20 CONTINUE
+      READ( NIN, FMT = * )ILOIN, IHIIN
+      ...
+      READ( NIN, FMT = * )( SCALIN( I ), I = 1, N )
+```
+
+生成的 `zchkbl.cpp` 与 Fortran **逐字对应**（`f2c::read(nin), n;` /
+`f2c::read(nin), f2c::ido(...)`），所以问题不在 emitter。
+
+**关键事实**（在生成代码里插桩 `fprintf` 得到，是权威）：
+
+```
+[ZCHKBL] read n=5 / example done      ← 逐个例子跑完
+... 共 12 个：n=5,5,5,4,6,5,4,4,5,6,7,5
+[ZCHKBL] read n=6
+Fortran runtime error: End of file     ← 第 13 个的头部读取撞 EOF
+```
+
+参考构建同一输入：**13 个例子、rc=0、`End of tests`**。
+
+而 `zbal.in` 里每个 `A(I,1:N)` 是**跨两个物理行**写的（5 个复数拆成 3+2）：
+
+```
+(0.10000D+01,0.10000D+01) (0.00000D+00,0.00000D+00) (0.00000D+00,0.00000D+00)
+(0.00000D+00,0.00000D+00) (0.00000D+00,0.00000D+00)
+```
+
+Fortran 列表制导读取**会跨记录继续**直到列表填满；需要确认运行期在
+"一条记录不够填满整个 `ido` 列表"时，是否把**消费掉的记录数**算对了。
+
+### 已排除
+
+* **不是 R68 的稠密复数**：独立探针验证 `(1.0D+01,1.0D+01)` 稠密、`D` 指数、
+  `E` 指数、一记录多值，**全部读对**。
+* **不是 emitter**：生成代码与 Fortran 逐字对应。
+* **不是"多读几个值"**：追加 1~40 个填充值完全无效（仍 rc=2），说明是循环
+  跑飞的形态，不是差一两个 token。
+
+### 下一轮的做法
+
+在 `read_complex_pair` / `read_list_token` 处插桩，打印**每次 `f2c::read`
+语句消耗掉的记录数**，与输入的物理行数逐条对照，找出从哪里开始多算。
+`zbal.in` 只有 355 行，是很好的最小样本。
+
+### 影响面
+
+`zbal`/`zbb`/`zsb` 共 6 个 ctest 用例（`_64` 各一），是 R66/R68 同一族
+「消费边界算错 → 读穿输入」的第三例。

@@ -110,7 +110,67 @@ class FortranASTToHIRPass(Pass):
         return total
 
     @staticmethod
-    def _expand_implied_do_target(t: dict, bound_vars: Optional[Dict[str, int]] = None) -> List[str]:
+    def _ast_int_value(expr: Any, param_values: Optional[Dict[str, Any]] = None) -> Optional[int]:
+        """Fold a compile-time INTEGER expression from the raw parse tree.
+
+        A DATA implied-DO bound is an arbitrary constant expression, not
+        necessarily a literal: `DATA ( NUM(IND), IND = 1, ONE + ONE ) /12,34/`
+        is the corpus shape (`tests/e2e_single/data_10.f`).  Reading only a
+        `value` key made every non-literal bound fall back to the default 1,
+        so the loop ran exactly once and the second value was never stored —
+        the generated code held `num(1) = 12` and nothing else.
+
+        Unknown identifiers return None (unknown is not 1): silently guessing
+        a bound would turn "cannot fold" into "folded wrong".
+        """
+        if not isinstance(expr, dict):
+            try:
+                return int(expr)
+            except (TypeError, ValueError):
+                return None
+        tt = expr.get("__type__", "")
+        if tt == "Literal":
+            v = expr.get("value")
+            return int(v) if isinstance(v, (int, float)) else None
+        if tt == "Identifier":
+            pv = param_values or {}
+            name = (expr.get("name") or "").lower()
+            val = pv.get(name)
+            if isinstance(val, int):
+                return val
+            if isinstance(val, float) and val.is_integer():
+                return int(val)
+            return None
+        if tt == "UnaryOp":
+            inner = FortranASTToHIRPass._ast_int_value(expr.get("operand"), param_values)
+            if inner is None:
+                return None
+            op = (expr.get("op") or "").strip()
+            if op == "-":
+                return -inner
+            if op in ("", "+"):
+                return inner
+            return None
+        if tt == "BinaryOp":
+            left = FortranASTToHIRPass._ast_int_value(expr.get("left"), param_values)
+            right = FortranASTToHIRPass._ast_int_value(expr.get("right"), param_values)
+            if left is None or right is None:
+                return None
+            op = (expr.get("op") or "").strip()
+            if op == "+":
+                return left + right
+            if op == "-":
+                return left - right
+            if op == "*":
+                return left * right
+            if op == "/":
+                return left // right if right else None
+            return None
+        return None
+
+    @staticmethod
+    def _expand_implied_do_target(t: dict, bound_vars: Optional[Dict[str, int]] = None,
+                                  param_values: Optional[Dict[str, Any]] = None) -> List[str]:
         """
         Recursively expand a (possibly nested) ImpliedDo into flat target strings.
 
@@ -122,7 +182,8 @@ class FortranASTToHIRPass(Pass):
         if isinstance(t, list):
             results = []
             for item in t:
-                results.extend(FortranASTToHIRPass._expand_implied_do_target(item, bound_vars))
+                results.extend(FortranASTToHIRPass._expand_implied_do_target(
+                    item, bound_vars, param_values))
             return results
         tt = t.get("__type__", "") if isinstance(t, dict) else ""
 
@@ -136,9 +197,15 @@ class FortranASTToHIRPass(Pass):
             end_raw = t.get("end", {})
             step_raw = t.get("step")
 
-            start = start_raw.get("value", 1) if isinstance(start_raw, dict) else int(start_raw)
-            end = end_raw.get("value", 1) if isinstance(end_raw, dict) else int(end_raw)
-            step = step_raw.get("value", 1) if isinstance(step_raw, dict) else (int(step_raw) if step_raw else 1)
+            start = FortranASTToHIRPass._ast_int_value(start_raw, param_values)
+            end = FortranASTToHIRPass._ast_int_value(end_raw, param_values)
+            step = (FortranASTToHIRPass._ast_int_value(step_raw, param_values)
+                    if step_raw is not None else 1)
+            if start is None or end is None or step is None:
+                # Not foldable — is_constant_expr already rejected it upstream,
+                # so this is unreachable for real corpus; return the single
+                # target rather than silently running a wrong-length loop.
+                return []
 
             body = t.get("body", {})
 
@@ -147,7 +214,8 @@ class FortranASTToHIRPass(Pass):
             while val <= end:
                 new_vars = dict(bound_vars)
                 new_vars[var] = val
-                results.extend(FortranASTToHIRPass._expand_implied_do_target(body, new_vars))
+                results.extend(FortranASTToHIRPass._expand_implied_do_target(
+                    body, new_vars, param_values))
                 val += step
             return results
 
@@ -880,7 +948,7 @@ class FortranASTToHIRPass(Pass):
                          and t["body"].get("__type__")
                          in ("ImpliedDo", "FunctionCall")))):
             return None
-        expanded = self._expand_implied_do_target(t)
+        expanded = self._expand_implied_do_target(t, None, self._param_values)
         n_consume = len(expanded)
         if ti_in_group != nt - 1:
             n_consume = min(n_consume, nv - group_values_consumed)
@@ -910,7 +978,7 @@ class FortranASTToHIRPass(Pass):
             if ti_in_group == nt - 1 \
             else min(vcount, nv - group_values_consumed)
         if n_consume > 0:
-            expanded = self._expand_implied_do_target(t)
+            expanded = self._expand_implied_do_target(t, None, self._param_values)
             for j in range(n_consume):
                 ve = self._convert_expr(values[vi + j]) \
                     if vi + j < len(values) \

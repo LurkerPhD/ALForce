@@ -3699,3 +3699,28 @@ l1.cpp:17:24: error: 'dim' was not declared in this scope; did you mean 'dim_'?
 哑元/变量作数组 extent 同时成立才会触发，LAPACK 不满足。不修 —— 没有语料
 证据的修复无法被门禁验证，只是把风险从"已知"换成"未知"。若将来有语料踩到，
 `_recompute_expr_extents` 的形状（按 HIR 树遍历）就是可复用的模板。
+
+### R59 的门禁实测效果（gate6，提交 9eee6404）
+
+| | gate5（修复前） | gate6（修复后） |
+|---|---|---|
+| ctest | 154 passed / **61 failed** | **174 passed / 41 failed** |
+| LAPACK other error | 3719183 | 3605049（−114134） |
+| LAPACK numerical error | 166010 | 166311 |
+| BLAS numerical error | 5042 | 5042 |
+
+**修掉 20 个**，与预测完全吻合：BLAS `xblat2/3` 8 个 + `glm`/`lse` 8 个 +
+`*test_rfp`（s/d/c/z）4 个。TEST 1–4 全绿（NASTRAN95 3.511s、
+MYSTRAN 45.393s 的 CPU 总计时）。
+
+**剩余 41 个失败**（R59 之后）：
+
+| 组 | 数量 | 备注 |
+|---|---|---|
+| EIG 复数簇 | 19 | `ced`/`cgd`/`cgbal`/`cgbak`/`zed`/`zgd`/`zsb`/`zgbal`/`zgbak`/`zbb`（32 与 `_64` 成对，`cgd` 只有 `_64`） |
+| LIN 测试器 | 12 | `stest`/`dtest`/`ctest`/`ztest`/`dstest`/`zctest`（32 与 `_64` 成对） |
+| `svd` / `se2` | 6 | 实/复皆有 |
+| `*dmd` | 4 | **R57**（`free(): invalid pointer`，ALLOCATABLE 零长数组是合法的，已排除与 R59 同源） |
+
+注：fix_log 更早那份"剩余失败清单"里的 `*SVX` 家族（40 个）**并不在 gate5
+的 61 个里** —— 那是从更早的 gate 抄下来的陈旧记录，已由实测清单取代。

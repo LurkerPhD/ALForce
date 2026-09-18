@@ -3504,3 +3504,64 @@ operand's **kind**"，然后断言的却是**返回类型是实数**。已改为
 
 **效果**：同一棵有 2 个挂住驱动的树，benchmark 从 **~30 分钟**降到 **277s**。
 自报也补上了 `ctest jobs: 8   per-test timeout: 60s`，让落盘的基线记录测量宽度。
+
+---
+
+## R47 已修 —— 并暴露出被它掩盖的 R57
+
+`_unit_str` 现在按 `io_type` 决定 `*` 的单元（READ → `f2c::input_unit` 5，
+WRITE/PRINT → `f2c::output_unit` 6），并问运行期已有的权威而不是写死数字。
+`dchkdmd.cpp` 现在发 `f2c::read(5)`，与参考端一致。
+
+### 门禁对照（gate4 → gate5）
+
+| | gate4 | gate5 |
+|---|---|---|
+| ctest | 158 passed / 57 failed | **154 passed / 61 failed** |
+| LAPACK other error | 3725348 | 3719183 |
+
+**154 比 158 少了 4 个 —— 这不是回归，是修复该有的效果。** 差的正是
+`xdmdeigtstd_ddmd` / `xdmdeigtstz_zdmd`（两精度 × 默认/`_64`）：
+
+* 修复前：`READ(*,*)` 读 stdout → 拿不到 → M=0 → `Bad dimensions` →
+  `STOP`（**返回 0**）→ ctest 判 **Passed**。测试**根本没跑**。
+* 修复后：读到 `ddmd.in` 的 M=10/N=5 → 真的跑 → 崩溃。
+
+也就是说：这 4 个之前是**假通过**，现在是**诚实的失败**。总失败数上升而
+正确性判定变准，这是好事 —— 正是把"通过返回码"换成"看输出"的意义。
+
+### R57 — `*dmd` 驱动 `free(): invalid pointer`（被 R47 掩盖的堆损坏）
+
+`ddmd.out` 现在读出正确的 M/N：
+
+```
+ L Loop Index =            1
+ M =           10
+ N =            5
+```
+
+然后停止，`ddmd.out.err` 只有一行：**`free(): invalid pointer`**。
+参考端同一个 `ddmd.in` 跑到 `Test completed.`（2.71s）。
+
+这是**堆损坏/重复释放**，不是数值问题 —— 它在转译后的 `dchkdmd`（或它调用的
+例程）里。修复前因为驱动在 `Bad dimensions` 就 `STOP` 了，这段代码从未被执行，
+所以缺陷被**掩盖**。
+
+**待查**：`free(): invalid pointer` 是 glibc 在 `free()` 时的判定，通常来自
+越界写破坏了堆元数据，或对非 malloc 指针调用 `free`。下一步用 ASAN 或
+`MALLOC_CHECK_` 定位第一次越界写，而不是直接猜是哪个 free。
+
+---
+
+## 门禁 TEST 5 剩余失败清单（gate5，61 个）
+
+按根因聚类（**多数尚未定位**，此处只记录已确认的对照事实）：
+
+| 组 | 数量 | 已知 |
+|---|---|---|
+| `*SVX` 家族（`GESVX`/`GTSVX`/`PPSVX`/`SYSVX`/`POSVX`…） | 40 测试 | LIN 测试器报 `test(4)` 失败；**参考端 0 行失败 vs C++ 端 4211 行**。链路 `*SVX → *GERFS → *LACON`。`test(4)=norm(X-XACT)/(norm(XACT)·FERR)`，实测值 `0.16777E+08` 与 `1/eps≈2^24` 吻合 —— 这提示 `FERR` 塌陷，但**该机制尚未验证**（探针链接参考库时 SIGSEGV，未取到 FERR 实测值）。 |
+| BLAS `xblat2/3` | 8 | 四种精度、实/复全失败；尚未定位 |
+| `glm` / `lse` | 8 | 四精度全失败；尚未定位 |
+| EIG 复数簇（`ced`/`cgd`/`cgbal`/`cgbak`/`zed`/`zgd`/`zsb`/`zbb`） | ~24 | 复数系偏多；`ced` 已由 R52 两半修掉挂死，但仍有数值失败；尚未逐个定位 |
+| `svd` / `se2` | 6 | 实/复皆有；尚未定位 |
+| `*dmd` | 4 | **R57**（本轮新暴露） |

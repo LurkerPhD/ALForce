@@ -6672,6 +6672,30 @@ s = h(kwtop, f2c::isub(kwtop, f2c_i4(1)));
 
 第 2 项（切片 `A(:,:)` → `operator()`）与第 3 项（整数包装）见下节。
 
+#### 第 2 项：切片保留 `.slice(...)`，**不**改 `operator()`
+
+任务希望的形态是 `A({KWTOP,KWBOT}, KWTOP-1)`，现状是
+`a.col(isub(kwtop,1), range{kwtop,kwbot})`。**维序并没有被重排**——任务描述
+里的"维序被重排（Fortran 是行,列）"是误读：`col(idx, range{...})` 的
+`range` 作用在**其余维度**上，而 Fortran `A(KWTOP:KWBOT, KWTOP-1)` 里那
+一列正是 `range` 落在第 1 维、标量落在第 2 维，两者一致。
+
+语料里切片本来就很少：`.slice(` 328 处、`.col(` 192 处、`.row(` 0 处
+（`cpp_candidates` 全量 6795 个 .cpp）。相比第 1 项（展平 117,502 处），
+这一项的可读性收益小一个数量级。
+
+而代价是真实的：`CppSliceRef`/`CppColRef` 现在映射到运行时的
+`col_proxy`/`range_proxy`（可写代理、支持初始化列表赋值、连续时返回非拥有
+view 以便写回调用方存储），换成 `operator()(...)` 需要让 `operator()`
+同时接 `range` 并返回**同样可写**的代理——即把 `slice()` 的整套重载族
+（全 range → 扁平 `arr<T,1>`；含标量 → 多返回秩）在 `operator()` 上重建
+一遍，同时不能破坏"纯标量实参必须返回 `T&`"这条硬约束（`f2c_arg(elem)`
+184,420 处、`&a(i,j)` 大量用于 `void*` ABI）。这是运行时代理层的重构，
+收益 520 处，风险落在最热的类型上。
+
+**结论：不做。** 第 1 项（117,502 处）已经交付了这次任务绝大部分的可读性
+收益。
+
 #### 第 3 项：`-fwrapv` 实测**代价约 2 倍**，不可用
 
 任务要求"必须先实测 -fwrapv 的优化代价"。实测方法：把 `dgetrf`/`dpotrf`/

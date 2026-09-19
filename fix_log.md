@@ -6719,3 +6719,19 @@ view 以便写回调用方存储），换成 `operator()(...)` 需要让 `operat
 已经正确的语义"，不划算。
 
 **结论：不加 `-fwrapv`。** 交付物是这份实测，不是改动。
+
+### 门禁结果（R92 提交 `d2aec2c9`，权威口径 `lapack_testing.py --merge-apis`）
+
+```
+  SUMMARY                nb test run      numerical error          other error
+  REAL                       1630755          0   (0.00%)          0   (0.00%)
+  DOUBLE PRECISION           1631577          0   (0.00%)          0   (0.00%)
+  COMPLEX                    1090511          0   (0.00%)          0   (0.00%)
+  COMPLEX16                  1091578          0   (0.00%)          0   (0.00%)
+  --> ALL PRECISIONS         5444421          0   (0.00%)          0   (0.00%)
+  BLAS ALL PRECISIONS         315872          0   (0.00%)          0   (0.00%)
+```
+
+LAPACK + BLAS = **5,760,293** 检查，**0 numerical error / 0 other error**。
+`build OK` / `benchmark OK — 122.170s (cpu)`（R91 基线 120.570s，差 +1.3%，
+在噪声内，与"假定大小哑元去扁平化性能中性"的全 perf 语料实测一致）。

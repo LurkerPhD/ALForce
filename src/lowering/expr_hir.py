@@ -3257,6 +3257,65 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
             else:
                 c_name = real_cast_type_name(kind_val)
 
+    # CMPLX(x, y, KIND) — the result KIND is COMPLEX's own, not REAL's or
+    # INT's: it names the COMPONENT width and picks a DIFFERENT constructor.
+    # Mapping CMPLX unconditionally to ``f2c::cmplx_float`` made the result a
+    # COMPLEX(4) whatever the selector said, so the two REAL(8) operands were
+    # narrowed to single precision first and the caller's COMPLEX(8) was
+    # assigned the rounded value — half the mantissa gone.
+    #
+    # Corpus: ``SRC/zgedmd.f90`` (and its single-precision twin
+    # ``cgedmd.f90``) build the scaled right singular vectors with
+    # ``W(i,j) = CMPLX(RWORK(N+i),ZERO,KIND=WP)*W(i,j)`` — WP is real64 there
+    # and real32 in cgedmd, so this is the one file pair in the corpus that
+    # depends on the selector at all (measured: 2 sites, both line 1012).
+    # The evidence that the width was being lost is arithmetic and
+    # self-contained: ``W(i,j) = (V_k/Σ_k)(i,j)``, so ``RAW_W(i,j)/Σ_i`` must
+    # reproduce it.  The reference reproduced it bit for bit
+    # (1.54551676320030640e-01); we returned 1.54551677874704613e-01 — the
+    # same quotient rounded to single precision.  ZGEEV then amplified that
+    # 1.6e-9 into a Rayleigh-quotient error, ``RES(i)`` no longer matched the
+    # driver's independently computed ``RES1(i)``, and ``zchkdmd`` failed with
+    # 7.3e-12 against a 1.1e-13 bound.  See
+    # tests/unit/test_cmplx_kind_selector_picks_result_kind.py.
+    #
+    # The selector arrives in two DETECTABLE forms, covering three call
+    # shapes.  A keyword argument is not rewritten to a position for
+    # intrinsics (only derived-type constructors get reordered): it comes as
+    # the assignment-shaped node ``kind = <selector>`` — the very shape
+    # ``_intrinsic_kind_arg`` already consumes for INT/FLOAT/REAL — which is
+    # ``CMPLX(x, KIND=wp)`` when it is the last of two arguments and
+    # ``CMPLX(x, y, KIND=wp)`` when it is the last of three.  The other form
+    # is a plain third operand, ``CMPLX(x, y, wp)``; CMPLX has no other third
+    # operand (F2018 16.9.49), so that position is always the selector.
+    #
+    # Neither could be left alone.  The pre-fix generated code shows both
+    # failures: the keyword form emitted ``f2c::cmplx_float(rwork[...], zero,
+    # wp)`` — a PARAMETER, which has no storage, so an undeclared name — and
+    # the positional form emitted ``f2c::cmplx_float(r, s, wp)``, three
+    # arguments against a two-argument constructor, so it did not compile at
+    # all.  Either way the selector is an OPERAND to drop, not a value to
+    # pass: the chosen constructor's return type already carries the width.
+    # A selector that does not resolve leaves the call exactly as it was.
+    if expr.name.upper() == "CMPLX":
+        from src.intrinsics import complex_ctor_for_kind
+        _kind_pos = None
+        if raw_args and isinstance(raw_args[-1], _HirBinOp) \
+                and raw_args[-1].op == "=" \
+                and isinstance(raw_args[-1].left, _HirVar) \
+                and str(raw_args[-1].left.name).lower() == "kind":
+            # ``CMPLX(x, KIND=wp)`` and ``CMPLX(x, y, KIND=wp)``
+            _kind_pos = len(raw_args) - 1
+        elif len(raw_args) == 3:
+            # ``CMPLX(x, y, wp)`` — positional.  CMPLX takes no other third
+            # operand (F2018 16.9.49), so this is always the selector.
+            _kind_pos = 2
+        if _kind_pos is not None:
+            kind_val = _intrinsic_kind_arg(raw_args[_kind_pos], ctx)
+            if kind_val is not None:
+                args_exprs = args_exprs[:_kind_pos]
+                c_name = complex_ctor_for_kind(kind_val)
+
     # PRESENT intrinsic: pass the void* pointer directly, not the dereferenced
     # typed reference (which doesn't exist for optional params).  Keyed on the
     # Fortran intrinsic name (铁律 6c) — the resolved table value may change.

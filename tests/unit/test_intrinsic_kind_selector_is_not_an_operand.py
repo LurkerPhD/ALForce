@@ -81,11 +81,15 @@ def _compile(out, name, extra_inc=""):
                 ([extra_inc] if extra_inc else []) + [str(cpp[0])]), cpp[0]
 
 
-# The three spellings of a kind selector, all of which must be dropped.
+# The three spellings of a kind selector, all of which must be dropped —
+# and, since R90, also determines WHICH complex constructor is used
+# (``CMPLX``'s KIND names the COMPONENT width, so it is a different runtime
+# helper, not a third operand).  The fixture's ``wp`` is real32, so
+# ``KIND=wp`` is a COMPLEX(4) and the other two are COMPLEX(8).
 _SPELLINGS = [
-    ("named_param", "KIND=wp"),
-    ("literal", "KIND=8"),
-    ("intrinsic_module", "KIND=real64"),
+    ("named_param", "KIND=wp", "cmplx_float"),
+    ("literal", "KIND=8", "cmplx_double"),
+    ("intrinsic_module", "KIND=real64", "cmplx_double"),
 ]
 
 _FIXTURE = """\
@@ -99,15 +103,16 @@ end subroutine
 """
 
 
-@pytest.mark.parametrize("tag,sel", _SPELLINGS, ids=[s[0] for s in _SPELLINGS])
-def test_a_kind_selector_never_reaches_the_runtime_call(tmp_path, tag, sel):
+@pytest.mark.parametrize("tag,sel,ctor", _SPELLINGS,
+                         ids=[s[0] for s in _SPELLINGS])
+def test_a_kind_selector_never_reaches_the_runtime_call(tmp_path, tag, sel, ctor):
     """`KIND=` 是类型选择子：剔除后调用只剩真正的操作数。"""
     if shutil.which("g++") is None:
         pytest.skip("needs g++")
     out, r = _convert(tmp_path, {"t.f90": _FIXTURE.format(sel=sel)})
     rc, cpp = _compile(out, "t")
     text = cpp.read_text()
-    call = [ln for ln in text.splitlines() if "cmplx_float" in ln]
+    call = [ln for ln in text.splitlines() if "cmplx_" in ln]
     assert call, "the fixture must still exercise CMPLX:\n" + text[:800]
     line = call[0]
     for leaked in ("wp", "real64", "KIND"):
@@ -115,6 +120,13 @@ def test_a_kind_selector_never_reaches_the_runtime_call(tmp_path, tag, sel):
             f"[{tag}] KIND 选择子 `{leaked}` 漏进了运行期调用 —— "
             "它是类型选择子、不是操作数，且 PARAMETER 常量没有存储，"
             "发射出来即未声明：\n" + line)
+    # …and it picks the constructor whose component width KIND asked for.
+    # Dropping the selector but keeping the single-precision helper was the
+    # second half of R90: the call compiled and looked fine, but a CMPLX
+    # declared COMPLEX(8) silently lost half its mantissa.
+    assert ctor in line, (
+        f"[{tag}] `{sel}` 应选 `f2c::{ctor}`（结果种类由 KIND 决定），实测：\n"
+        + line)
     assert rc.returncode == 0, f"[{tag}] " + rc.stderr[:2000]
 
 

@@ -716,6 +716,16 @@ def intrinsic_module_entity(fortran_name: str) -> bool:
             or intrinsic_module_constant_ref(fortran_name) is not None)
 
 
+def complex_ctor_for_kind(width: int) -> str:
+    """Runtime COMPLEX constructor name for a kind-parameterized CMPLX.
+
+    ``CMPLX(x, y, KIND=8)`` → ``"f2c::cmplx_double"``; ``KIND=4`` →
+    ``"f2c::cmplx_float"``.  The two constructors are the runtime's
+    authority for a COMPLEX result of the given component width.
+    """
+    return "f2c::cmplx_double" if width >= 8 else "f2c::cmplx_float"
+
+
 def runtime_name(fortran_name: str, int_width: int = 4,
                  real_width: int = 4) -> str:
     """Return the C++ runtime function name for a Fortran intrinsic.

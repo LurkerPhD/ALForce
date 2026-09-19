@@ -6305,3 +6305,129 @@ benchmark OK — 112.090s (cpu)
   被调方按 4 字节 `f2c_l4` 读 → `.FALSE.` 读成 `.TRUE.`。
 - **R89** kind selector 只在 contains 的**第一层**解析 → 孙辈子程序的
   `wp=>dp` 丢失 → NaN 检测恒假。
+
+---
+
+## R90 — `CMPLX(x, y, KIND=wp)` 的结果种类必须由 KIND 决定
+
+### 症状（门禁**看不见**）
+
+`zdmd` / `zdmd_64` 各 3 处 `ZGEDMD` 失败，且 `TMP_ZXW`/`TMP_AU` 两条
+汇总行之后整个程序就停了：
+
+```
+ L Loop Index =            1
+ M =  10      N =  5
+ :( .................ZGEDMD FAILED!...
+ The input parameters were SVRR  1 10 5 10 10 -1 2.2204460492503131E-015
+ :( ..................ZGEDMD FAILED!...
+ ................ ZGEDMDQ FAILED!...
+（参考：L=1..4 跑完，`ZGEDMD :: ALL TESTS PASSED` + `ZGEDMDQ :: ALL TESTS PASSED`）
+```
+
+**门禁的 `benchmark OK` 抓不到它**：DMD 的失败行不匹配
+`lapack_testing.py` 的数值错误正则（`^ ?Error in \w+`），那一行 `runs` 记 0，
+`--merge-apis` 的合并汇总表于是比锚点少 6 个检查
+（COMPLEX16 参考 1,091,578 vs 我们 1,091,572，其它三类一致）。
+这是上一轮用户指出的"个位数不一致"的真身，不是我当时以为的"探针口径差异"。
+
+程序停在 L=1 也**不是**第二个 bug：`zchkdmd.f90:655` 的 ZGEDMDQ 残差失败
+分支下有一个 `STOP`。所以"只跑一轮"是设计如此。
+
+### 定位（每一步都带对照）
+
+1. **四路换库**（同一份参考驱动 + 换 `liblapack`/`libtmglib`/`libblas`）：
+
+   | | 第一次调用 X(1,2) | ZGEDMD | ZGEDMDQ |
+   |---|---|---|---|
+   | 全参考 | -1.69258902427040614E-01 | 通过 | 通过 |
+   | 参考 lapack + **我们的 tmglib** | 2.13185745751436236E-02 | **通过** | **通过** |
+   | **我们的 lapack** + 参考 tmglib | -1.69258902427040614E-01 | 3 处失败 | 失败 |
+
+   ⇒ 我们的 tmglib 让 ZA 不同，但检验自洽通过；**元凶是我们的 liblapack**。
+
+2. **单目标文件替换**（参考一切 + 只把我们的 `zgedmd.cpp.o` 放链接行最前，
+   `--allow-multiple-definition`）：`1 block / 0 PASSED / 3 FAILED`
+   —— 精确复现。`zgedmdq.o` 单独换入无变化。
+
+3. **双向插桩**：源码 `zgedmd.f90` 与生成码 `zgedmd.cpp` 各插同样的 dump
+   （`GEDMD_DUMP` / unit 91），跑同一输入后逐点比对。**关键**：我们的
+   `X`、`Y`、`SINGV`、`RES` 的输入侧逐位相同，`t_or_n`/`whtsvd`/LWORK 相同，
+   调用的也是同一个 `zgesvd_`。但 `S`（Rayleigh 商）差 1e-8。
+   逐层推进：`X`/`Y` 相同 → **VK（缩放后的 V_k）开始分叉**。
+
+4. **决定性算术检验**（同一侧自洽，不依赖两侧对拍）：
+   `W(i,j) = (V_k/Σ_k)(i,j)`，所以必须有 `W(i,j) × RWORK(i) == 原始 W(i,j)`：
+
+   | | RAW_WR(1,1) / Σ₁ | 实际 VK(1,1) |
+   |---|---|---|
+   | 参考 | 1.5455167632003064e-01 | **1.54551676320030640e-01** ✓ |
+   | 我们 | 1.5455167632003064e-01 | **1.54551677874704613e-01** ✗ |
+
+   同一个商，参考逐位吻合、我们差 1.6e-9 ⇒ 差异**只在存进去的那一步**。
+
+### 根因
+
+`SRC/zgedmd.f90:1012`：
+
+```fortran
+W(i,j) = CMPLX(RWORK(N+i),ZERO,KIND=WP)*W(i,j)     ! WP = real64
+```
+
+`CMPLX` 在 `src/intrinsics.py` 被**无条件**映射到 `f2c::cmplx_float`
+（返回 `f2c_c8`）。两个 `f2c_r8` 实参先被降为单精度、再隐式升回 `f2c_c16`
+存进 `W` —— 白丢一半尾数。KIND 选择子被整个丢掉，而它**正是**
+`COMPLEX(KIND=WP)` 与 `COMPLEX` 的唯一区别（F2018 16.9.49）。
+
+1e-8 的相对误差随后被 `ZGEEV` 放大成 Rayleigh 商的 1e-8 偏差，
+`RES(i)` 与驱动**独立**算的 `RES1(i)` 差 ~1e-9，判据
+`|RES-RES1|·Σ_K/(ANORM·Σ_1) <= 10·M·N·EPS = 1.11e-13` 变成 `7.33e-12`。
+
+### 三个 arg 形态，都是同一个根因
+
+* `CMPLX(x, y, KIND=wp)` —— 语料形状。关键字实参**不被**重排到位置，
+  它以赋值形状的节点（`kind = wp`）到达 `_lower_intrinsic_call`
+  —— 与 `_intrinsic_kind_arg` 给 `INT/FLOAT/REAL` 消费的形状**完全相同**；
+* `CMPLX(x, y, wp)` —— 真位置形式。**原来这一种连编都编不过**：
+  `f2c::cmplx_float(r, s, wp)` 三个实参对两个形参；
+* `CMPLX(x, KIND=wp)` —— 单操作数（语料没有，F2018 16.9.49 允许）。
+
+修法：KIND 是**类型选择子**，剔除后由所选构造函数的返回类型承载宽度。
+选择子解析不出来时，调用原样不动。与 R42/R43 对 `INT(x, KIND)` 的处理同类。
+
+### 改的文件
+
+| 文件 | 改动 |
+|---|---|
+| `src/intrinsics.py` | 新增 `complex_ctor_for_kind(width)`（宽度→构造函数名字的单一权威） |
+| `src/lowering/expr_hir.py` | `CMPLX` 分支：定位 KIND 选择子 → `_intrinsic_kind_arg` 求值 → 丢弃该操作数 + 换构造函数名 |
+| `tests/unit/test_intrinsic_kind_selector_is_not_an_operand.py` | 旧断言把辅助函数名写死成 `cmplx_float`（那正是 bug 的一半），改为按 KIND 断言**具体宽度**的构造函数 |
+| `tests/unit/test_cmplx_kind_selector_picks_result_kind.py` | 新增 5 条 |
+
+### 验证
+
+新测试 `test_cmplx_kind_selector_picks_result_kind.py`（5 条）：
+红线三条（关键字两操作数 + 位置形式 + 关键字单操作数）**修复前红**
+（`3.33333343267440796E-01` vs 参考 `3.33333333333333315E-01`；
+位置形式报编译失败），修复后 5 条全绿。
+反向红线两条独立可失败：`DCMPLX` 不受影响；**省略** KIND 的
+`CMPLX(x4, y4)` 仍是单精度复数（防"一律双精度"的过度修正）。
+
+真实语料端到端：用重新生成的 `zgedmd.cpp` 替进参考链接（排在归档前必胜）：
+
+```
+PASSED=8 FAILED=0        （修复前 1 block / 0 PASSED / 3 FAILED）
+ >>>> ZGEDMD :: ALL TESTS PASSED.
+ >>>> ZGEDMDQ :: ALL TESTS PASSED.
+```
+
+### 过程中的错误与自我纠正
+
+* 手写探针连错三次（`RES` 分配 20 而不是 N；`TOL=-1.0` 越界；`WHTSVD`
+  声明成 CHARACTER），最后一次两边都崩 —— 我据此以为"越界写"，
+  实际是探针自己的 bug。**放弃手写探针，改用真实驱动 + 双实现插桩**，
+  一次就把范围从"某个越界写"缩到"VK 这一步"。
+* 早期把 `free(): invalid pointer` 当成我们侧的证据，而参考侧同样崩
+  —— 又一次"空输出/同形输出当成证据"。
+* 中间误判过"tmglib 也是元凶"（因为 ZA 确实不同），四路换库 + 看
+  最终判定才澄清：tmglib 只改变数据，检验自洽通过。

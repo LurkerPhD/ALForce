@@ -1517,6 +1517,32 @@ def _lower_cstyle_ref(name: str, indices: List[CppExpression],
     return CppArrayRef(name=safe_name, indices=_flatten_adj(adj_indices, _ext))
 
 
+def _is_assumed_char_elem_array(cat: Any) -> bool:
+    """True when *cat*'s elements go through the ``fstring_view`` slice ABI.
+
+    One spelling for a question two branches must answer identically: the
+    subscript path below (which must pick ``[]``) and the deref block that
+    builds the name (``abi.calling._emit_assumed_char_derefs``, driven by
+    ``CppParam.is_assumed_char``).  A CHARACTER array whose element length is
+    dynamic — ``-1`` from ``CharLenResolutionPass`` (``CHARACTER(LEN=dummy)``)
+    or ``0`` from ``type_mapping._map_character_type`` (``CHARACTER*(*)``) —
+    is passed as a flat char buffer plus a per-element hidden length, and
+    deref'd as a single ``fstring_view``, whose **0-based ``operator[]``**
+    yields the i-th element view.  ``operator()`` on it yields a plain
+    ``char&`` instead, so ``strs(i) = "AbCd"`` fails to compile
+    (``const char*`` → ``char&``) and ``getarg(i, buf(i))`` cannot bind an
+    ``fstring<N>&`` — both are real regressions when this shape is missed.
+
+    Deferred-length elements (ALLOCATABLE/POINTER CHARACTER, ``fstring_dyn``)
+    are excluded: those arrays are native descriptors addressed via the
+    1-based ``operator()``.
+    """
+    return (isinstance(cat, _CAT)
+            and isinstance(cat.element_type, CppStringType)
+            and not cat.element_type.deferred
+            and cat.element_type.length <= 0)
+
+
 def _param_subscript_info(_cpp_t: Any, is_param: bool) -> tuple:
     """Extract ``(lbs, extents, param_is_arr, is_assumed_ptr)`` for a param.
 
@@ -1767,7 +1793,7 @@ def _lower_cstyle_param(safe_name: str, sym: Optional[HirSymbol],
                         is_assumed_ptr: bool, param_is_arr: bool) -> CppExpression:
     """Lower a C-style parameter subscript (raw ptr / arr view / ptr arith)."""
     _cpp_t = getattr(sym, 'cpp_type', None) if sym else None
-    if is_assumed_ptr:
+    if is_assumed_ptr and not _is_assumed_char_elem_array(_cpp_t):
         # Assumed-size dummy (``A(LDA,*)``): keep the Fortran subscripts.
         # The void* deref block builds this dummy as an ``f2c::arr`` view
         # whose ``_lb`` IS this symbol's lower bound (one emission, see
@@ -1783,6 +1809,12 @@ def _lower_cstyle_param(safe_name: str, sym: Optional[HirSymbol],
         # which stays: there the flat deref is worth 2.7-2.9x because
         # ``_dims``/``_lb``/``_owns`` live in .bss and are reloaded per
         # access (perf_gauss2_complex, measured this round).
+        #
+        # ``not _is_assumed_char_elem_array`` is load-bearing, not a
+        # detail: an assumed-size CHARACTER array is ALSO ``is_assumed_ptr``,
+        # but its name is an ``fstring_view``, and only ``[]`` gives the
+        # element view this branch's ``()`` would take away.  R92 shipped
+        # without that guard and broke both e2e cases below.
         return CppFortranArrayRef(name=safe_name, indices=indices)
     # Assumed-length CHARACTER array param (``CHARACTER(LEN=MWLEN) ::
     # words(nmax)`` — automatic length from a dummy, or ``CHARACTER(LEN=*) ::

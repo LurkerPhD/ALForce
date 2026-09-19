@@ -302,5 +302,96 @@ def test_assumed_size_scalar_subscripts_still_agree_with_gfortran(tmp_path):
         "—— 去扁平化改变了寻址（_lb 与 lowering 用的下界不同源）")
 
 
+@pytest.mark.skipif(shutil.which("gfortran") is None, reason="needs gfortran")
+@pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
+def test_assumed_size_character_array_keeps_element_view_subscripts(tmp_path):
+    """假定大小的 **CHARACTER** 数组必须用 ``[]``，不能跟着数值哑元走 ``()``。
+
+    这条是 R92 的回归线。R92 把 ``is_assumed_ptr`` 无条件改成 ``()``，
+    但假定大小的字符数组**也是** ``is_assumed_ptr`` —— 而它的名字是一个
+    ``fstring_view``：``operator[]`` 给的是第 i 个**元素视图**，
+    ``operator()`` 给的是 ``char&``。于是
+
+        strs(i) = "AbCd"     -> error: invalid conversion from
+                                'const char*' to 'char'
+        getarg(i, buf(i))    -> no matching function; mismatched types
+                                'fstring<M>' and 'char'
+
+    这两条在 e2e 里就是 ``string_sub_array_passing`` 与
+    ``intrinsics_iargc_getarg``（i4/i8 × ifort，共 4 个 CPP_BUILD_FAIL）。
+
+    R92 自己的测试**没有**跨到这条路 —— 它只用 ``Z(LDZ,*)`` 数值数组，
+    所以同构样本放过了这个缺陷。语料里能跨到的样本一直存在（这两个 e2e
+    用例），这就是为什么要在这里值断言 + 编译断言一起上。
+    """
+    src = ROOT / "tests" / "e2e_single"
+    names = ("string_sub_array_passing", "intrinsics_iargc_getarg")
+    for name in names:
+        f = src / f"{name}.f"
+        if not f.is_file():
+            pytest.skip(f"missing fixture {f}")
+
+        out = tmp_path / name
+        r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
+                  str(f), "-o", str(out)])
+        cpp = list(out.glob("*.cpp"))
+        assert cpp, ("no .cpp emitted:\n"
+                     + (r.stdout or "")[-1200:] + (r.stderr or "")[-500:])
+        text = "\n".join(c.read_text() for c in cpp)
+
+        # 形态：**声明了 fstring_view 的那个单元内**，该名字的下标必须是
+        # ``name[...]``。范围必须收在这里 —— 同一个文件里 main 的 ``buf``
+        # 是**局部** ``f2c::arr<fstring<4>>``，它的 ``operator()`` 返回
+        # ``fstring<4>&``，``buf(i)`` 本来就对（不是本缺陷）。声明行自身也是
+        # ``fstring_view strs1(static_cast<char*>(...))`` 的形状，同样排除。
+        view_names: dict[str, str] = {}      # 当前单元里 fstring_view 的名字
+        call_form = []
+        for ln in text.splitlines():
+            s = ln.strip()
+            m = re.match(r'f2c::fstring_view\s+(\w+)\s*\(', s)
+            if m:
+                view_names[m.group(1)] = s
+                continue
+            if s == "}":
+                view_names.clear()
+                continue
+            for nm in view_names:
+                if re.search(rf'\b{nm}\s*\(', s):
+                    call_form.append(s)
+                    break
+        assert not call_form, (
+            f"{name}: 假定大小的字符数组用了 () 下标（应为 [] —— "
+            "fstring_view::operator() 给的是 char&，不是元素视图）：\n  "
+            + "\n  ".join(call_form))
+
+        rc = _run(["g++", "-std=c++17", "-fsyntax-only", "-I", str(out),
+                   "-I", str(ROOT / "src"), str(cpp[0])])
+        assert rc.returncode == 0, (
+            f"{name}: 生成的 C++ 未通过编译（() 形态的字符下标正是这个错）：\n"
+            + rc.stderr[:2000])
+
+
+def test_numeric_assumed_size_dummy_still_keeps_fortran_form(tmp_path):
+    """对照组：**数值**假定大小哑元仍然走 ``()``（R92 的收益不能被一起回退）。
+
+    与上一条同源但不同路：只有 ``f2c::arr`` 的 ``operator()`` 才与展平式
+    逐位等价，字符元素数组不是。两条一起绿才说明守卫分对了。
+    """
+    f = tmp_path / "w.f90"
+    f.write_text(SCALAR_SRC)          # SUBROUTINE FILLZ(Z, LDZ, N)，Z(LDZ,*)
+
+    out = tmp_path / "out"
+    r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
+              str(f), "-o", str(out)])
+    cpp = list(out.glob("*.cpp"))
+    assert cpp, ("no .cpp emitted:\n"
+                 + (r.stdout or "")[-1200:] + (r.stderr or "")[-500:])
+    body = _unit_body("\n".join(c.read_text() for c in cpp), "fillz")
+    assert "z(i, 1)" in body and "z(i, 2)" in body, (
+        "数值假定大小哑元被一并退回了 [] 形态 —— R92 的（）形态必须保留：\n  "
+        + "\n  ".join(ln.strip() for ln in body.splitlines()
+                      if re.search(r'\bz[\[(]', ln))[:800])
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

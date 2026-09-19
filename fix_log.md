@@ -6735,3 +6735,100 @@ view 以便写回调用方存储），换成 `operator()(...)` 需要让 `operat
 LAPACK + BLAS = **5,760,293** 检查，**0 numerical error / 0 other error**。
 `build OK` / `benchmark OK — 122.170s (cpu)`（R91 基线 120.570s，差 +1.3%，
 在噪声内，与"假定大小哑元去扁平化性能中性"的全 perf 语料实测一致）。
+
+---
+
+## R92-1 — R92 把下游那条 CHARACTER 守卫变成了死代码
+
+### 症状
+
+`regression_test.sh` TEST 1 挂：
+
+```
+CPP_BUILD_FAIL  intrinsics_iargc_getarg     [i4_ifort] / [i8_ifort]
+CPP_BUILD_FAIL  string_sub_array_passing    [i4_ifort] / [i8_ifort]
+RunStatus.DIFF  print                       [i4_ifort]
+6245 results: 6032 PASS, 1 DIFF, 4 CPP_BUILD_FAIL, 208 SKIP
+```
+
+**只有 `ifort` 变体挂，`gfortran` 变体全过** —— 这是第一条线索：不是数值问题
+（数值问题两侧都会挂），而是**某个 ABI 形状**在 ifort 下才走到。
+
+### 根因
+
+`_lower_cstyle_param` 的分支链**顺序**被 R92 改错了：
+
+```python
+if is_assumed_ptr:                      # ← R92 在这里加了无条件 return
+    return CppFortranArrayRef(...)      #   渲染成 name(...)
+# ↓ 永远到不了（死代码）
+if (isinstance(_cpp_t, _CAT) and isinstance(_cpp_t.element_type, CppStringType)
+        and not ...deferred and _cpp_t.element_type.length <= 0):
+    return CppArrayRef(name=safe_name, indices=adj_indices)   # 必须是 []
+```
+
+那条 CHARACTER 守卫的注释**早就写明**为什么必须用 `[]`：假定长度的字符
+数组由 ABI 传"扁平 char 缓冲 + 每元素隐藏长度"，`void*` deref 块把它暴露成
+一个 **`fstring_view`**，而 `fstring_view::operator[]` 给的是第 i 个**元素
+视图**；`operator()` 只给 `char&`。于是：
+
+```c
+strs1(i) = "AbCd";              // error: invalid conversion from 'const char*' to 'char'
+f2c::getarg(i, buf(i));         // error: no matching function; fstring<M> vs char
+```
+
+关键：**假定大小的字符数组恰好也是 `is_assumed_ptr`**。R92 把
+`is_assumed_ptr` 读成了"数值哑元"的同义词，而它的字面含义只是"末维是 `*`"；
+守卫又在**下游**、不在改动的那几行里，所以"读过这个文件"等于没看见。
+
+### 修复
+
+把下游那条守卫的谓词提成**具名函数 `_is_assumed_char_elem_array`**，
+两个分支共用（`()` 分支加 `and not _is_assumed_char_elem_array(_cpp_t)`），
+让二者不可能再答得不一样。数值哑元的 `()` 形态（R92 的收益）原样保留。
+
+### 决定性证据
+
+* 结构：修复后字符哑元回到 `[]` —— `strs1[(i - 1)] = "AbCd"`、
+  `f2c::getarg(i, buf[(i - 1)])`；数值的 `s = h(kwtop, isub(kwtop,1))` 不变。
+* 红测试：`tests/unit/test_assumed_size_binds_as_arr.py` 新增
+  `test_assumed_size_character_array_keeps_element_view_subscripts`
+  （形态 + 编译双断言），**移掉守卫即失败、加回即通过**；另加一条对照组
+  `test_numeric_assumed_size_dummy_still_keeps_fortran_form` 钉住 R92 的收益
+  没被一并回退。
+* 回归：`regression_test.sh` → **ALL TESTS PASSED (5 passed, 0 failed)**。
+
+### 为什么 R92 自己的测试没抓住
+
+R92 的测试只用 `Z(LDZ,*)`（**数值**）跨到新代码，而缺陷在**字符**那条路。
+R92 的 commit message 里我还写了"两个形状的测试"——那是数值/字符的
+**写法**不同，不是**代码路径**不同。跨路的样本（这两个 e2e 用例）**一直
+在仓库里**，这就是"样本必须跨到受影响的每条路"的又一个实例。
+
+### 我推翻的自己的错误假设
+
+1. **"删掉 `build_lapack/` 导致回归"** —— 错。`CPP_BUILD_FAIL` 是生成的
+   C++ 编译不过，与构建目录是否存在无关。我把"环境被动过"当成了"回归的
+   原因"，而真正的证据（编译错误文本）一开始就能拿到。
+2. **"假定大小哑元只有数值一种"** —— 错。语料里假定大小哑元 3307 处数值
+   + 5 处 CHARACTER，而 CHARACTER 正是不走 `()` 的那一支。
+
+### 性能
+
+TEST 2 十三个 perf 用例全 PASS，且逐项与修复前一致
+（`perf_gauss2_complex` 0.99|0.97、`perf_gmmats_smallmatmul` 1.14|1.13）；
+TEST 5 LAPACK 基准 121.540s (cpu)、参考 112.960s。改动只影响**字符数组的
+下标渲染**，数值路径逐字节不变，无性能影响。
+
+### 回归结果（`regression_test.sh`，本机）
+
+```
+✔ TEST 1 — 最小复现案例回归测试 PASS   (1699: 1670 PASS / 0 DIFF / 0 FAIL / 29 skip)
+✔ TEST 2 — 效率复现案例现状 PASS       (13 cases, 0 FAIL)
+✔ TEST 3 — NASTRAN95 回归测试 PASS
+✔ TEST 4 — MYSTRAN 流程 PASS
+✔ TEST 5 — LAPACK 回归测试 PASS
+ALL TESTS PASSED (5 passed, 0 failed, 0 status-only)
+```
+
+LAPACK 5,444,421 / BLAS 315,872，**0 numerical error / 0 other error**。

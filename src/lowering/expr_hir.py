@@ -7,6 +7,7 @@ never via mutable instance state.
 """
 
 from __future__ import annotations
+
 from dataclasses import dataclass, field
 from typing import (TYPE_CHECKING, Callable, Dict, List, Optional, Any, Set,
                     Tuple, TypeGuard, TypedDict)
@@ -1511,7 +1512,7 @@ def _lower_cstyle_ref(name: str, indices: List[CppExpression],
                 indices=_flatten_adj(adj_indices, _cpp_t.extents))
         return _lower_cstyle_param(
             safe_name, sym, indices, adj_indices, is_assumed_ptr,
-            _param_is_arr, _param_extents)
+            _param_is_arr)
     _ext = getattr(_cpp_t, 'extents', []) if isinstance(_cpp_t, _CAT) else []
     return CppArrayRef(name=safe_name, indices=_flatten_adj(adj_indices, _ext))
 
@@ -1763,15 +1764,26 @@ def _param_view_data_ok(cat: Any, indices: list) -> bool:
 
 def _lower_cstyle_param(safe_name: str, sym: Optional[HirSymbol],
                         indices: List[CppExpression], adj_indices: list,
-                        is_assumed_ptr: bool, param_is_arr: bool,
-                        param_extents: list) -> CppExpression:
+                        is_assumed_ptr: bool, param_is_arr: bool) -> CppExpression:
     """Lower a C-style parameter subscript (raw ptr / arr view / ptr arith)."""
     _cpp_t = getattr(sym, 'cpp_type', None) if sym else None
     if is_assumed_ptr:
-        _ext = param_extents or (getattr(_cpp_t, 'extents', [])
-                                 if isinstance(_cpp_t, _CAT) else [])
-        return CppArrayRef(name=safe_name,
-                           indices=_flatten_adj(adj_indices, _ext))
+        # Assumed-size dummy (``A(LDA,*)``): keep the Fortran subscripts.
+        # The void* deref block builds this dummy as an ``f2c::arr`` view
+        # whose ``_lb`` IS this symbol's lower bound (one emission, see
+        # ``abi.calling._arr_view_deref``; ``_param_subscript_info`` reads
+        # the same ``CppArrayType.lower_bounds``), so ``operator()``'s own
+        # ``(idx - _lb)`` reproduces the offset the flattened form spelled
+        # out -- for a default bound of 1 AND for a non-default one alike.
+        # Readability is the whole gain: ``A(J,J)`` otherwise renders as
+        # ``a[((j-1))*((1)*(lda))+((j-1))]``.  Measured perf-neutral on the
+        # corpus that exercises it (perf_gmmats_smallmatmul is 1.13x either
+        # way; all 13 perf cases unchanged).  That is NOT in tension with
+        # ``_use_cstyle_subscript``'s constant-extent NUMERIC LOCAL fold,
+        # which stays: there the flat deref is worth 2.7-2.9x because
+        # ``_dims``/``_lb``/``_owns`` live in .bss and are reloaded per
+        # access (perf_gauss2_complex, measured this round).
+        return CppFortranArrayRef(name=safe_name, indices=indices)
     # Assumed-length CHARACTER array param (``CHARACTER(LEN=MWLEN) ::
     # words(nmax)`` — automatic length from a dummy, or ``CHARACTER(LEN=*) ::
     # carray(nsize)`` — assumed length): the ABI passes a flat char buffer +

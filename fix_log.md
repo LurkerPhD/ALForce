@@ -6478,3 +6478,110 @@ sdmd_64 / ddmd_64 / cdmd_64 / zdmd_64 >>>> ?GEDMD_64 :: ALL TESTS PASSED.
 `zchkdmd.f90` 在 ZGEDMDQ 残差分支下有 `STOP`，于是 `runs` 记 0，
 合并汇总表少 6 个检查 —— 门禁仍报 PASS。**"0 错误"不等于"全部检查都跑了"**：
 分母（`nb test run`）本身也会被吃掉。
+
+---
+
+## R91 — FORMAT 标签属于**单元**，不属于它的**名字**
+
+### 症状
+
+`BLAS/TESTING/sblat2.f` 的输出每行比参考**多 1 字节**，`sed -n '14p'`
+对比：`43 vs 44`，10 字符的 `SGEMV` 右移一列。任务描述记为
+"A 描述符宽度被写成 `len+1`（`A10` → `A11`）"。
+
+### 定位（三次探针失败 → 找到真正的触发条件）
+
+单文件转译 **A11 = 0**（`A10` 65 处，全对）。三次逐字节复制语料行的探针
+都"通过"。真正的触发条件是**同目录两个文件一起转**：
+
+```
+sblat2.f 单独:        65 × A10,  0 × A11        ← 正确
+sblat2.f + sblat3.f:   3 × A10, 42 × A11        ← 串了
+```
+
+`sblat2.f` 与 `sblat3.f` **各有** `SCHK1`/`SCHK2`/`SCHK3`，且都用标签
+`9999` 打同一句话，但宽度不同（`sblat2` 的 `SNAME` 是 `CHARACTER*10` →
+`A10`；`sblat3` 是 `CHARACTER*11` → `A11`）。
+
+### 根因
+
+`FormatCollectorPass` 把表存成 `{unit_name: {label: fmt}}`，
+`lower_to_cppir._current_format_labels` 只用**单元名**查表：
+
+```python
+format_labels[hu.name.lower()] = unit_labels          # 生产
+fmt_labels = (ctx_pass.format_labels or {}).get(cur_unit, {})   # 消费
+```
+
+两个文件都有 `SCHK1` → 后收集的**覆盖**前一个 → `sblat2.f` 的 `9999`
+拿到了 `sblat3.f` 的 `A11`。
+
+**这是同一缺陷类的第三次出现**：
+
+| 轮次 | 表 | 症状 |
+|---|---|---|
+| R59 | 表达式界重算 | 第二个文件的同名单元覆盖第一个 → 数组开成 `x(0)` → 段错误 |
+| R12 | 名字解析 | 同名单元的名字答错单元 |
+| **R91** | `ctx.format_labels` | `sblat2` 的 `A10` 拿到 `sblat3` 的 `A11` |
+
+`infrastructure.py` 里那条注解**本来就写着 `file_id → ...`** —— 意图是对的、
+实现漏改了。`ScopedSymbolTable` 与 `module_rename_map` 早已用
+`(file_id, unit_name)` 键。
+
+### 改的文件
+
+| 文件 | 改动 |
+|---|---|
+| `src/passes/format_collector.py` | 键改 `(file_id, unit_name)`；新增 `_labels_key()` 作为**这对键的唯一拼写**（生产方与消费方共用，不可能漂移） |
+| `src/passes/lower_to_cppir.py` | `_current_format_labels` 接 `cur_file_id` 并按新键查表（父单元回退同理） |
+| `src/passes/infrastructure.py` | 注解改成 `Dict[tuple, ...]`，注释说明为什么不能用名字 |
+| `tests/unit/test_analysis_passes.py` | 旧契约断言更新到新键；**新增**"两个文件的同名 `chk1` 各留自己的表"用例 |
+| `tests/unit/test_format_labels_are_per_unit_not_per_name.py` | 新增 2 条（红线 + 单文件反向红线） |
+
+### 验证
+
+红线测试**修复前红**（双文件 `{'11': 42, '1': 20, '10': 3}` vs 单文件
+`{'10': 65, '1': 33}`），修复后绿。全量单测 **1533 passed / 0 failed**。
+
+**门禁构建里的真实产物**（比单测更有说服力）：
+
+```
+sblat2.cpp:  65 × A10,  0 × A11      （修复前 3 × A10, 42 × A11）
+sblat3.cpp:  45 × A11                （不变，它源里就是 A11）
+```
+
+端到端：`sblat2.out` 与参考**只差计时行**（`0.01` vs `0.00` 秒）：
+
+```
+<  Total time used =         0.01 seconds
+---
+>  Total time used =         0.00 seconds
+```
+
+原先的列位差异（43 vs 44 字节）**完全消失**，第 14 行逐字节相同。
+
+### 门禁结果（R91 提交 `bce9ca3e`）—— 全绿
+
+```
+build OK — curr        (718.8s)
+benchmark OK — 120.570s (cpu)
+GATE EXIT=0
+```
+
+| 类别 | 已跑 | 数值错 | 其他错 | 确定成功 |
+|---|---|---|---|---|
+| REAL | 1,630,755 | 0 | 0 | 1,630,755 |
+| DOUBLE PRECISION | 1,631,577 | 0 | 0 | 1,631,577 |
+| COMPLEX | 1,090,511 | 0 | 0 | 1,090,511 |
+| COMPLEX16 | 1,091,578 | 0 | 0 | 1,091,578 |
+| **LAPACK 合计** | **5,444,421** | **0** | **0** | **5,444,421** |
+| **BLAS 合计** | **315,872** | **0** | **0** | **315,872** |
+
+**进度**：5,444,421 + 315,872 = **5,760,293 / 5,760,293 = 100.00%**，失败 **0**。
+
+### 方法论教训
+
+**单文件转译永远复现不出这一类 bug。** 三次探针全部"通过"不是探针写错了，
+而是触发条件（同目录同名单元）在单文件下不存在。最小复现是
+**两个文件一起转** —— 这与 R59 的教训同形：症状在第二个文件里，
+而第一个文件看起来完全正常。

@@ -21,6 +21,23 @@ from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
 _STMT_BODY_ATTRS = CONSTRUCT_BODY_ATTRS
 
 
+def _labels_key(file_id: str, unit_name: str) -> tuple:
+    """Scope key for a unit's FORMAT label map.
+
+    A statement label lives in the *executable program unit* (F2018 6.2.5);
+    two files that each define a ``SCHK1`` are two unrelated scopes.  Keying
+    the map by the unit NAME alone let the later file overwrite the earlier
+    one's labels, so ``sblat2.f``'s ``9999`` (``A10``) was rendered with
+    ``sblat3.f``'s ``A11`` and every 10-character name shifted one column
+    right.  The same shape as R59: key by the unit itself, not by its name.
+
+    ``ScopedSymbolTable`` and ``module_rename_map`` already use
+    ``(file_id, unit_name)``; this is the pair's single spelling so the
+    producer and the consumer cannot drift apart.
+    """
+    return ((file_id or ""), (unit_name or "").lower())
+
+
 def _merge_adjacent_strings(fmt_str: str, str_lits: List[str]) -> str:
     """Merge adjacent Fortran string literals separated only by whitespace.
 
@@ -68,7 +85,7 @@ class FormatCollectorPass(Pass):
     produces: Set[str] = {"format_labels"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        format_labels: Dict[str, Dict[int, str]] = {}
+        format_labels: Dict[tuple, Dict[int, str]] = {}
 
         for hu in ctx.hir_units:
             unit_labels: Dict[int, str] = {}
@@ -76,7 +93,9 @@ class FormatCollectorPass(Pass):
             for child in hu.contains:
                 self._scan_hir_body(child.body, unit_labels)
             if unit_labels:
-                format_labels[hu.name.lower()] = unit_labels
+                # Keyed by (file_id, unit name), NOT by the unit name alone.
+                # See ``_labels_key`` for why the name alone loses labels.
+                format_labels[_labels_key(hu.file_id, hu.name)] = unit_labels
 
         ctx.format_labels = format_labels
         return PassResult.success(input_data)

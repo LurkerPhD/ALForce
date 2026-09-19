@@ -687,19 +687,28 @@ class LowerToCppIRPass(Pass):
         return assigned_targets, assign_label_codes
 
     def _current_format_labels(self, ctx_pass: PassContext,
-                               cur_unit: str) -> Dict[int, str]:
+                               cur_unit: str,
+                               cur_file_id: str = "") -> Dict[int, str]:
         """FORMAT labels for the current unit, falling back to its parent.
 
         The map is keyed by the integer statement label (that is the key the
-        FORMAT lowering resolves against — ``ctx.format_labels[label]``), which
-        is why the return type is ``Dict[int, str]`` and not the ``Dict[str,
-        Any]`` the untyped ``ctx`` field used to force here.
+        FORMAT lowering resolves against), which is why the return type is
+        ``Dict[int, str]`` and not the ``Dict[str, Any]`` the untyped ``ctx``
+        field used to force here.  It is looked up by
+        ``(file_id, unit_name)`` — the same key ``FormatCollectorPass``
+        writes — because a label belongs to one program unit, and two files
+        routinely define a same-named unit (``sblat2.f``/``sblat3.f`` both
+        have ``SCHK1``).  Keying by the name alone let one file's labels
+        answer for the other's.
         """
-        fmt_labels = (ctx_pass.format_labels or {}).get(cur_unit, {})
+        from src.passes.format_collector import _labels_key
+        labels = ctx_pass.format_labels or {}
+        fmt_labels = labels.get(_labels_key(cur_file_id, cur_unit), {})
         if not fmt_labels:
             parent_unit = getattr(self, '_current_parent_unit_name', '')
             if parent_unit:
-                fmt_labels = (ctx_pass.format_labels or {}).get(parent_unit, {})
+                fmt_labels = labels.get(
+                    _labels_key(cur_file_id, parent_unit), {})
         return fmt_labels
 
     def _build_lower_ctx_uncached(self) -> LowerContext:
@@ -714,7 +723,8 @@ class LowerToCppIRPass(Pass):
         cur_file_id = getattr(self, '_current_file_id', '')
         cur_result_name = getattr(self, '_current_result_name', '')
 
-        fmt_labels = self._current_format_labels(ctx_pass, cur_unit)
+        fmt_labels = self._current_format_labels(ctx_pass, cur_unit,
+                                                 cur_file_id)
 
         file_flags = flags_for_file(ctx_pass, cur_file_id)
 

@@ -223,12 +223,15 @@ class PassContext:
     bind_c_interface_names: Dict[str, str] = field(default_factory=dict)  # proc → C symbol
     bind_c_interface_params: Dict[str, list] = field(default_factory=dict)  # proc → [(param, cpp_type_str, is_value)]
     entry_info: Dict[tuple, list] = field(default_factory=dict)
-    # file_id → {label: format string}.  The inner map is keyed by the
-    # integer statement label (see ``LowerContext.format_labels``), not by str
-    # — the old ``Dict[str, ...]`` annotation was wrong and made the
-    # ``LowerContext`` construction at lower_to_cppir._build_lower_ctx_uncached
-    # look like an error.
-    format_labels: Dict[str, Dict[int, str]] = field(default_factory=dict)
+    # (file_id, unit_name) → {label: format string}.  The key is the unit
+    # ITSELF, not its name: two files routinely define a same-named unit
+    # (BLAS TESTING's sblat2.f/sblat3.f both have SCHK1), and a statement
+    # label belongs to one executable program unit (F2018 6.2.5).  The inner
+    # map is keyed by the integer statement label (see
+    # ``LowerContext.format_labels``), not by str — the old ``Dict[str, ...]``
+    # annotation was wrong and made the ``LowerContext`` construction at
+    # lower_to_cppir._build_lower_ctx_uncached look like an error.
+    format_labels: Dict[tuple, Dict[int, str]] = field(default_factory=dict)
     assumed_char_params: Dict[str, list] = field(default_factory=dict)
     assumed_char_returns: Set[str] = field(default_factory=set)
     array_result_functions: Set[str] = field(default_factory=set)

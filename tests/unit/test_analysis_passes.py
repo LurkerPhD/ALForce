@@ -124,11 +124,32 @@ class TestCallArgCountPass:
 class TestFormatCollectorPass:
     def test_collects_format_labels_per_unit(self):
         fmt = HirFormat(label=100, format_string="(I5)")
-        hu = _sub("unit_a", body=[fmt])
+        hu = _sub("unit_a", body=[fmt], file_id="fa")
         ctx = PassContext()
         ctx.hir_units = [hu]
         FormatCollectorPass().run(ctx, {})
-        assert ctx.format_labels["unit_a"][100] == "(I5)"
+        # Keyed by (file_id, unit name) — a label belongs to an executable
+        # program unit, and two FILES routinely define a same-named one
+        # (BLAS TESTING's sblat2.f/sblat3.f both have SCHK1).  See
+        # format_collector._labels_key.
+        assert ctx.format_labels[("fa", "unit_a")][100] == "(I5)"
+
+    def test_a_same_named_unit_in_another_file_does_not_overwrite(self):
+        """两个文件各有同名单元时，两份标签表都必须留存。
+
+        只用单元名做键时后者覆盖前者 —— sblat2.f 的 `9999`（`A10`）因此
+        拿到了 sblat3.f 的同名 `SCHK1` 的 `A11`。
+        """
+        ctx = PassContext()
+        ctx.hir_units = [
+            _sub("chk1", body=[HirFormat(label=9999, format_string="(A10)")],
+                 file_id="fa"),
+            _sub("chk1", body=[HirFormat(label=9999, format_string="(A11)")],
+                 file_id="fb"),
+        ]
+        FormatCollectorPass().run(ctx, {})
+        assert ctx.format_labels[("fa", "chk1")][9999] == "(A10)"
+        assert ctx.format_labels[("fb", "chk1")][9999] == "(A11)"
 
 
 class TestCrossFileMapPass:

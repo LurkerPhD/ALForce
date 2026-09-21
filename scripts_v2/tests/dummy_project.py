@@ -169,7 +169,18 @@ def generate_dummy_project(
         "comment": "dummy EDD project",
         "compilation": [
             {
-                "directory": "${TREE}/Source",
+                # The BUILD TREE ROOT, which is what a compile database's
+                # `directory` is: the working directory the command ran in.
+                # It used to be spelled `${TREE}/Source`, which made the
+                # derived root `Source/` and therefore made every source look
+                # like it sat AT its tree's root — a corpus shape no real one
+                # has, and the one case where the emitter (flat, via
+                # `assign_dirs`) and the state keys (root-named, via
+                # `final_dirs`) legitimately disagree.  The layout below is
+                # the one every real single-tree corpus has (`Source/x.f90`
+                # under the tree root is `Source/x.cpp`), so the fixture
+                # spells the same shape and all four consumers agree on it.
+                "directory": "${TREE}",
                 "command": f"gfortran -c {f['source_path']} -o {stem}.o",
                 "file": f['source_path'],
                 "output": f"{stem}.o",

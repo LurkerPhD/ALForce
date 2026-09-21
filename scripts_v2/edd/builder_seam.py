@@ -51,6 +51,14 @@ def layout_from_config(cfg: dict, *, target_dir: Path,
     runtime_include = cfg.get('runtime_include') or str(
         Path(__file__).resolve().parents[2] / 'src')
 
+    # Where the protocol's own `${TREE}` resolves.  Read through the same
+    # function the front end uses (`src/build_plan.protocol_tree`), so the
+    # tree the mapping places a source in is the tree the converter wrote it
+    # in — two derivations of this would be two answers, which is exactly
+    # the defect this closes.
+    from src.build_plan import protocol_tree
+    capture = protocol_tree(cfg)
+
     mode_flags = dict(DEFAULT_MODE_FLAGS)
     # A config may declare `(fflags, cxxflags)` per mode; a corpus that
     # declares one pair applies it to the modes the loops use.
@@ -78,6 +86,7 @@ def layout_from_config(cfg: dict, *, target_dir: Path,
         cpp_root=cfg.get('cpp_root', '${TREE}/cpp_candidates'),
         runtime_include=runtime_include,
         corpus_root=cfg.get('corpus_root', ''),
+        capture_tree=capture,
         driver_pair=cfg.get('driver_pair', 'gfortran->g++'),
         mode_flags=mode_flags,
         extra_includes=tuple(cfg.get('extra_includes', ())),

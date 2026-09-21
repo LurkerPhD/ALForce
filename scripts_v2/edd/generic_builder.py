@@ -75,6 +75,21 @@ class CorpusLayout:
     cpp_root: str = f'{TREE}/cpp_candidates'
     #: The directory CONTAINING ``runtime/`` — the deepf2c source root.
     runtime_include: str = ''
+    #: The tree the PROTOCOL's ``${TREE}`` means — the tree its paths were
+    #: RECORDED in, which is not the tree a build is made in.  MYSTRAN is
+    #: the case that separates them: the protocol was captured from
+    #: ``origin_release``, where its sources sit under
+    #: ``origin_release/src_overlay/...``, and a build happens in ``curr``.
+    #:
+    #: It is a DECLARATION because the derivation is silent when wrong: a
+    #: mapping that resolves the protocol's paths in the build tree measures
+    #: them against roots they are not under, and the placement rule falls
+    #: back to the source's last directory component — placing every unit
+    #: too high while looking entirely well-formed.
+    #:
+    #: ``None`` means the config declared no capture instance, and the build
+    #: tree is the only tree there is.
+    capture_tree: Path | None = None
     #: The corpus's own source root, when its sources live outside the build
     #: tree.  A run spans two trees whenever the build generates sources
     #: (LAPACK's ``_64`` mirrors); each file keeps its path below ITS OWN.
@@ -161,7 +176,15 @@ class CorpusLayout:
             corpus_root=self.corpus_root,
             object_rule=self.object_rule,
             policy_flags=self.policy_flags,
-            extra_includes=self.extra_includes)
+            extra_includes=self.extra_includes,
+            # Where the PROTOCOL's own paths live, and the protocol itself:
+            # placement is measured from both, because the converter
+            # measures its write path from both.  They travel as DATA rather
+            # than as a resolved root list — a config restating the roots is
+            # the bug class this exists to close, and the protocol is the
+            # only authority on which trees there are.
+            capture_tree=str(self.capture_tree or ''),
+            protocol_path=str(self.protocol_path(self.protocol_fortran)))
 
 
 def _tail_key(text: str) -> str:
@@ -585,6 +608,22 @@ class GenericBuilder:
         }
 
 
+def _capture_tree(cfg: dict):
+    """The tree this config's protocol paths were RECORDED in.
+
+    Delegated to the front end's own derivation rather than recomputed here:
+    two derivations of "which tree is this" would be two answers, which is
+    the defect the capture tree exists to close.  Returns ``None`` when the
+    config names no protocol or the derivation is unavailable, so the caller
+    falls back to the single-tree behaviour.
+    """
+    try:
+        from src.build_plan import protocol_tree
+        return protocol_tree(cfg)
+    except Exception:
+        return None
+
+
 def main(argv: list[str] | None = None) -> int:
     """Build one state from the command line.
 
@@ -629,6 +668,16 @@ def main(argv: list[str] | None = None) -> int:
         runtime_include=cfg.get('runtime_include')
         or str(Path(__file__).resolve().parents[2]),
         corpus_root=cfg.get('corpus_root', ''),
+        # The tree the PROTOCOL's paths were recorded in — read through the
+        # same function the front end uses, so this offline entry point
+        # places a source in the tree the converter wrote it in.  Omitting
+        # it leaves the legacy `[tree] + [corpus_root]` behaviour, which
+        # mis-places a corpus whose sources sit under an overlay
+        # (`origin_release/src_overlay/...`, MYSTRAN) — the same defect
+        # `convert_project` and the EDD flow no longer have.  This CLI is
+        # reachable (`rebuild_from_archive.py`, `timebench_mystran.py`,
+        # `benchmark_lapack.py`), so the gap is live, not dead code.
+        capture_tree=(_capture_tree(cfg) if cfg.get('protocol') else None),
         driver_pair=cfg.get('driver_pair', 'gfortran->g++'),
         mode_flags={args.mode: _split_pair(args, cfg, args.mode)},
         policy_flags=tuple(cfg.get('policy_flags', ())),

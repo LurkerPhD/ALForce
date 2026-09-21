@@ -286,20 +286,34 @@ def test_mystran_keys_are_root_relative_not_last_component():
     basename, so nothing collided and the build looked in the same wrong
     place the pipeline wrote), which is why it went unnoticed.
 
-    The prefix is asserted as a SHAPE, not as one literal: a corpus described
-    by its protocol is rooted at the tree the protocol names, so MYSTRAN's
-    keys carry the build overlay's own leading components
-    (``src_overlay/Source/EMG/EMG1/…``) rather than the corpus checkout's.
-    What must hold either way is that the nesting below the root survives —
-    ``EMG/EMG1`` must appear together, not ``EMG1`` alone.
+    The prefix is asserted CONCRETELY, because a ``any('EMG/EMG1/' in k)``
+    check cannot tell the right root from a wrong one: the substring is
+    present whether the key is ``EMG/EMG1/x.f90`` (rooted at the corpus
+    checkout) or ``Source/EMG/EMG1/x.f90`` (rooted at the tree the protocol
+    actually names).  Measured: the root is the CAPTURE tree's
+    ``src_overlay``, so the key carries ``src_overlay``'s own leading
+    components — ``Source/EMG/EMG1`` — and NOT ``src_overlay/`` itself,
+    which is the root and never a component of the relative path.
+
+    A wrong root is the expensive mistake here.  This corpus's protocol is
+    the layered shape (an overlay directory between the tree root and the
+    sources), and a mapping that roots at the build tree places all 3106
+    units one to three levels too high — see
+    ``test_a_converted_source_lands_where_the_build_looks``.
     """
     cfg = _cfg('f2c_mystran.json')
     assert cfg is not None
     srcs = _scan(cfg)
     keys = _keys(cfg)
-    assert any('EMG/EMG1/' in k for k in keys), (
-        'the nested component is missing — the rule fell back to the last '
-        f'one; keys look like {sorted(keys)[:3]}')
+    assert 'Source/EMG/EMG1/ELMDAT1.f90' in keys, (
+        'the key is not rooted where the protocol says the tree begins; '
+        f'keys look like {sorted(k for k in keys if "EMG1" in k)[:3]}')
+    assert not any(k.startswith('src_overlay/') for k in keys), (
+        'the RELATIVE key must not repeat the root it was measured from; '
+        f'e.g. {sorted(k for k in keys if k.startswith("src_overlay/"))[:2]}')
+    assert not any(k.startswith('EMG1/') for k in keys), (
+        'the rule fell back to the last component — the old, lossy '
+        f'answer; e.g. {sorted(k for k in keys if k.startswith("EMG1/"))[:2]}')
     # Everything still has a key: the change renames, it does not drop.
     assert len(keys) == len(srcs)
 

@@ -48,6 +48,7 @@ from __future__ import annotations
 import json
 import shlex
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
 from src.private_protocol import (TREE, CompileEntry, Product, Protocol,
@@ -215,6 +216,17 @@ class Deployment:
     policy_flags: tuple[str, ...] = ()
     #: Extra include dirs the corpus needs (an overlay tree, a build include/).
     extra_includes: tuple[str, ...] = ()
+    #: The tree the PROTOCOL's own ``${TREE}`` means — the tree its paths
+    #: were RECORDED in, which is not the tree being built into.  MYSTRAN
+    #: is the case that separates the two: its protocol was captured from
+    #: ``origin_release`` and its sources live under
+    #: ``origin_release/src_overlay/...``, while a build happens in
+    #: ``curr``.  Empty means "the same as *tree*", the single-tree case.
+    capture_tree: str = ''
+    #: The protocol the placement roots are derived from.  Empty means the
+    #: caller did not say, and placement falls back to *tree*/*corpus_root*
+    #: — the pre-capture-tree behaviour, for a fixture with one flat root.
+    protocol_path: str = ''
 
     def __post_init__(self) -> None:
         if self.object_rule not in OBJECT_RULES:
@@ -235,6 +247,31 @@ class Deployment:
                 'runtime_include is required — generated code includes '
                 '"runtime/common.h", which resolves against the directory '
                 'containing runtime/')
+
+    def placement_roots(self) -> list[str]:
+        """The tree roots a converted source is placed below.
+
+        Derived from the PROTOCOL — the authority on which trees exist and
+        where they begin — so this mapping measures from the same roots the
+        converter wrote the file under.  A caller that declared no protocol
+        falls back to *tree*/*corpus_root*, which is the single-root case a
+        hand-built fixture is in.
+
+        These are CAPTURE-space roots, deliberately: a path relative to its
+        own root is the same relative path in either tree, so the relative
+        answer — the only thing used — is unaffected by which tree the roots
+        are spelled under, while the sources are only under the roots when
+        the two are measured in the SAME space.
+        """
+        if self.protocol_path and self.capture_tree:
+            return list(_protocol_roots(self.protocol_path,
+                                        self.capture_tree))
+        roots = [str(self.tree)]
+        if self.corpus_root:
+            roots.append(expand_tree(self.corpus_root, self.tree)
+                         if self.corpus_root.startswith(TREE)
+                         else self.corpus_root)
+        return roots
 
 
 @dataclass
@@ -294,7 +331,8 @@ def object_path_for(cpp_source: str, cfg: Deployment) -> str:
 
 # ── source placement ──────────────────────────────────────────
 
-def _abs_source(source: str, directory: str, cfg: Deployment) -> str:
+def _abs_source(source: str, directory: str, cfg: Deployment,
+                tree: str | Path | None = None) -> str:
     """*source* as an absolute path, following the database's own rules.
 
     ``file`` may be relative, in which case it is relative to ``directory``
@@ -302,13 +340,40 @@ def _abs_source(source: str, directory: str, cfg: Deployment) -> str:
     spells the file ``${TREE}``-anchored and one that spells it absolutely
     must reach the SAME path, or one corpus onboarded two ways would place
     its converted sources differently.
+
+    *tree* is what ``${TREE}`` means for THIS lookup.  It defaults to the
+    build tree, and :func:`converted_source_for` passes the CAPTURE tree
+    instead: the protocol's spellings have to resolve where they were
+    recorded, or a source and the roots it is measured against end up in
+    two different trees and nothing owns it.
     """
-    src = expand_tree(source, cfg.tree) if source.startswith(TREE) else source
+    t = str(cfg.tree) if tree is None else str(tree)
+    src = expand_tree(source, t) if source.startswith(TREE) else source
     if src.startswith('/'):
         return src
-    base = (expand_tree(directory, cfg.tree) if directory.startswith(TREE)
+    base = (expand_tree(directory, t) if directory.startswith(TREE)
             else directory)
     return str(PurePosixPath(base) / src)
+
+
+@lru_cache(maxsize=None)
+def _protocol_roots(protocol_path: str,
+                    capture_tree: str) -> tuple[str, ...]:
+    """The trees *protocol_path* implies, in capture space — the converter's.
+
+    Derived exactly as the converter derives them (``src/build_plan.py``
+    passes ``protocol_tree(cfg)`` to ``roots_from_compile_commands``), so
+    the two sides cannot disagree about which root owns a source.
+
+    MEMOIZED because a protocol is a large document and placement is asked
+    once per unit: re-deriving per unit would re-parse it thousands of times
+    for one answer that cannot change within a run.  A tuple, not a list,
+    so a caller cannot mutate the cached value.
+    """
+    from src.output_layout import roots_from_compile_commands
+
+    return tuple(str(r) for r in roots_from_compile_commands(
+        Path(protocol_path), tree_root=capture_tree))
 
 
 def converted_source_for(fortran_source: str, cfg: Deployment,
@@ -319,6 +384,16 @@ def converted_source_for(fortran_source: str, cfg: Deployment,
     to the root of the tree it belongs to, placed under the conversion
     output root — and it is DELEGATED rather than restated, so a corpus
     cannot be placed one way by the converter and another by this mapping.
+
+    Both halves have to be delegated, and the second is the subtle one.
+    The converter measures its own write path with the source resolved in
+    the CAPTURE tree (``src/build_plan.py:167-200`` hands
+    ``protocol_tree(cfg)`` to both the reader and the roots derivation), so
+    resolving the source in the BUILD tree here — and measuring it against
+    the build tree's roots — leaves every source under no root at all, and
+    the rule quietly falls back to the source's last directory component.
+    Measured on MYSTRAN: 3106 of 3106 converted units were placed one to
+    three levels too high, and the build could not find a single one.
     """
     # `assign_dirs`, not `final_dirs`: the two differ for a source at its
     # tree's ROOT (`<out>/u.cpp` vs `<out>/<rootname>/u.cpp`), and this must
@@ -327,11 +402,12 @@ def converted_source_for(fortran_source: str, cfg: Deployment,
     # source where the build does not look for it.
     from src.output_layout import assign_dirs
 
-    src = _abs_source(fortran_source, directory, cfg)
-    roots = [str(cfg.tree)]
-    if cfg.corpus_root:
-        roots.append(expand_tree(cfg.corpus_root, cfg.tree)
-                     if cfg.corpus_root.startswith(TREE) else cfg.corpus_root)
+    # The tree the PROTOCOL's paths live in, not the tree being built into.
+    # `sub` is relative to a root, so it is the same relative path in either
+    # tree — which is why only the roots and the source have to agree.
+    capture = cfg.capture_tree or str(cfg.tree)
+    src = _abs_source(fortran_source, directory, cfg, tree=capture)
+    roots = cfg.placement_roots()
     sub = assign_dirs([Path(src)], roots)[Path(src)]
     stem = canonical_stem(PurePosixPath(src).name)
     base = PurePosixPath(expand_tree(cfg.cpp_root, cfg.tree))

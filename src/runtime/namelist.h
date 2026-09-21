@@ -6,7 +6,18 @@
 // namelist format.
 // ═══════════════════════════════════════════════════════════════
 #pragma once
-#include "common.h"
+// NOTE: this header is INCLUDED BY common.h, so it must not include
+// common.h back.  Every sibling in that position (fortran_string.h,
+// write.h, io.h, unit_manager.h, ...) depends on common.h instead.
+//
+// The back-include was not merely redundant, it BROKE THE BUILD: a
+// generated unit includes "runtime/common.h", which under the build's
+// `-I <cpp_candidates>` resolves through `cpp_candidates/runtime` — a
+// SYMLINK to src/runtime — while this header's own `#include "common.h"`
+// resolved through `-I src`.  Two spellings of one file defeat
+// `#pragma once`, so common.h was entered twice and every definition in
+// it was redefined.  370 LAPACK units died on it:
+//   error: redefinition of 'void f2c_strcpy(...)' etc., in TESTING/EIG/dget54.cpp
 #include "unit_manager.h"
 #include <cstdio>
 #include <cstring>

@@ -111,14 +111,21 @@ macro(deepf2c_setup)
     endif()
 
     # Runtime headers (re-convert when ABI-significant headers change)
-    file(GLOB_RECURSE F2C_RUNTIME_HDRS
+    #
+    # CONFIGURE_DEPENDS: re-glob at build time, so ADDING or REMOVING a file
+    # is seen.  Without it the glob is evaluated once and cached, so a
+    # deleted ``src/*.py`` stays in the dependency list forever and ninja
+    # stops with "missing and no known rule to make it" on a file that was
+    # deleted on purpose — which is the opposite of the re-convert this
+    # declaration exists to force.
+    file(GLOB_RECURSE F2C_RUNTIME_HDRS CONFIGURE_DEPENDS
         "${F2C_PROJ_ROOT}/src/runtime/*.h")
     set(F2C_RUNTIME_HDRS "${F2C_RUNTIME_HDRS}" CACHE INTERNAL "")
 
     # Pipeline Python scripts — every src/ .py (any change must re-run the
     # converter; a partial GLOB here silently masks src/ fixes behind stale
-    # generated artifacts).
-    file(GLOB_RECURSE F2C_PIPELINE_DEPS
+    # generated artifacts).  CONFIGURE_DEPENDS for the reason above.
+    file(GLOB_RECURSE F2C_PIPELINE_DEPS CONFIGURE_DEPENDS
         "${F2C_PROJ_ROOT}/scripts_v2/run_pipeline.py"
         "${F2C_PROJ_ROOT}/src/*.py")
     set(F2C_PIPELINE_DEPS "${F2C_PIPELINE_DEPS}" CACHE INTERNAL "")

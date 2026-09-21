@@ -510,6 +510,44 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
     lines.append('# The generated C++ includes the runtime by name, so its')
     lines.append('# parent directory has to be on the include path.')
     lines.append(f'include_directories("{_cmake_string(runtime_include)}")')
+
+    # ── the corpus's own TEST registrations ──
+    # A build that can be generated must also be RUNNABLE the way the project
+    # runs it, and for a self-verifying corpus the suite IS the verdict: its
+    # drivers check their own residuals and the aggregate table decides.  A
+    # generated build with no registrations therefore cannot be verified at
+    # all — measured, the tree built 7045/7045 objects and the benchmark died
+    # in 0.022s with "no CTest registration".
+    #
+    # Nothing here is invented: the entries are the protocol's, captured
+    # through the build system's own `ctest --show-only=json-v1`, re-spelled
+    # against THIS tree so a replay registers its own artifacts rather than
+    # the ones the protocol was captured from.
+    tests = list(getattr(protocol, 'tests', ()) or ())
+    if tests:
+        lines.append('')
+        lines.append('# The corpus\'s own test registrations, from the protocol.')
+        lines.append('enable_testing()')
+        for t in tests:
+            name = _cmake_string(str(t.get('name') or ''))
+            command = [expand_tree(_cmake_string(str(c)), tree)
+                       for c in (t.get('command') or ())]
+            if not name or not command:
+                continue
+            lines.append(f'add_test(NAME "{name}" COMMAND '
+                         + ' '.join(f'"{c}"' for c in command) + ')')
+            props: list[str] = []
+            wd = t.get('working_directory')
+            if wd:
+                props.append(
+                    f'WORKING_DIRECTORY "{expand_tree(_cmake_string(str(wd)), tree)}"')
+            deps = t.get('depends') or []
+            if deps:
+                joined = ';'.join(str(d) for d in deps)
+                props.append(f'DEPENDS "{joined}"')
+            if props:
+                lines.append(f'set_tests_properties("{name}" PROPERTIES '
+                             + ' '.join(props) + ')')
     return '\n'.join(lines) + '\n'
 
 

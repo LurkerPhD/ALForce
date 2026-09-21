@@ -355,6 +355,22 @@ class Protocol:
     #: Empty means the corpus declares no narrowing: every unit is its own,
     #: which is the case for a corpus whose build has no vendored libraries.
     own_roots: tuple[str, ...] = ()
+    #: The corpus's own TEST registrations, as the build system reports them.
+    #:
+    #: A build that can be generated must also be RUNNABLE the way the
+    #: project runs it, and for a self-verifying corpus that means its test
+    #: suite: LAPACK's drivers check their own residuals and the aggregate
+    #: table is the corpus's verdict, so a build with no registrations
+    #: cannot be verified at all.  Measured: the generated tree built
+    #: 7045/7045 objects and the benchmark died in 0.022s with "no CTest
+    #: registration", because the registrations live in the project's own
+    #: CMakeLists and this generator writes a new one from the protocol.
+    #:
+    #: Captured through the build system's OWN interface (`ctest
+    #: --show-only=json-v1`), never by parsing a generated Testfile: the
+    #: file is CMake's internal format and its escapes and ordering are
+    #: CMake's.
+    tests: list[dict] = field(default_factory=list)
     version: int = PROTOCOL_VERSION
     comment: str = ''
 
@@ -402,6 +418,8 @@ class Protocol:
             out['generated_inputs'] = list(self.generated_inputs)
         if self.own_roots:
             out['own_roots'] = list(self.own_roots)
+        if self.tests:
+            out['tests'] = list(self.tests)
         if self.comment:
             out['comment'] = self.comment
         return out
@@ -425,6 +443,7 @@ class Protocol:
             products=[Product.from_json(p) for p in d.get('products') or ()],
             generated_inputs=list(d.get('generated_inputs') or ()),
             own_roots=tuple(d.get('own_roots') or ()),
+            tests=list(d.get('tests') or ()),
             version=ver,
             comment=d.get('comment') or '',
         )

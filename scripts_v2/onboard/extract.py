@@ -54,6 +54,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1169,6 +1170,84 @@ def _vendored_stems(proto: Protocol, build: Path | str,
     return vendored
 
 
+
+def capture_tests(build: Path | str, tree_root: Path | str) -> list[dict]:
+    """The build's test registrations, through CTest's own JSON interface.
+
+    A generated build must be runnable the way the project runs it, and for a
+    self-verifying corpus the test suite IS the verdict — so the
+    registrations have to travel with the protocol.  They are read from
+    ``ctest --show-only=json-v1``, the interface CTest maintains for exactly
+    this, rather than from the generated ``CTestTestfile.cmake``: that is
+    CMake's internal format, and its escapes, variable expansion and ordering
+    belong to CMake.
+
+    Each entry keeps only what a generator needs to re-register it — the
+    name, the command as an argument vector, the working directory and the
+    ``DEPENDS`` list (LAPACK's summary test depends on all 214 drivers).  The
+    backtrace is dropped: it names the project's own CMakeLists line, which a
+    generated build does not have.
+
+    Paths are re-spelled against *tree_root* the same way every other path in
+    the protocol is, so a replay registers tests against ITS tree rather than
+    the one the protocol was captured from.  A build with no CTest
+    registration returns ``[]`` — an absent declaration, not an error.
+    """
+    build = Path(build).resolve()
+    ctest = shutil.which('ctest')
+    if ctest is None:
+        return []
+    if not (build / 'CTestTestfile.cmake').is_file():
+        return []
+    try:
+        proc = subprocess.run([ctest, '--show-only=json-v1'], cwd=str(build),
+                              capture_output=True, text=True, timeout=120)
+    except (subprocess.TimeoutExpired, OSError):
+        return []
+    if proc.returncode:
+        return []
+    text = proc.stdout
+    start = text.find('{')
+    if start < 0:
+        return []
+    try:
+        payload, _ = json.JSONDecoder().raw_decode(text[start:])
+    except (ValueError, json.JSONDecodeError):
+        return []
+
+    tree = Path(tree_root).resolve() if tree_root else build
+
+    def _spell(value: str) -> str:
+        return escape_tree(str(value), tree)
+
+    out: list[dict] = []
+    for t in payload.get('tests') or ():
+        name = str(t.get('name') or '')
+        command = [_spell(str(c)) for c in (t.get('command') or ())]
+        if not name or not command:
+            continue
+        entry: dict = {'name': name, 'command': command}
+        props = t.get('properties') or ()
+        for prop in props:
+            pname = str(prop.get('name') or '')
+            if pname == 'WORKING_DIRECTORY':
+                entry['working_directory'] = _spell(str(prop.get('value')))
+            elif pname == 'DEPENDS':
+                # CTest reports this one as a LIST already.  Stringifying it
+                # and splitting on ';' wrapped the whole list in a
+                # one-element list of its own repr, which a generator would
+                # then register as a single dependency on a nonsense name.
+                value = prop.get('value')
+                if isinstance(value, str):
+                    deps = [d for d in value.split(';') if d]
+                else:
+                    deps = [str(d) for d in (value or ())]
+                if deps:
+                    entry['depends'] = deps
+        out.append(entry)
+    return out
+
+
 def extract_protocol(build_dir: Path | str, *,
                      tree_root: Path | str | None = None,
                      comment: str = '',
@@ -1290,6 +1369,7 @@ def _read_ninja(build: Path, tree_root: Path | str | None,
     # in.  Recorded here so that every consumer reads ONE answer instead of
     # re-deriving one from a config field; see :func:`own_roots_for`.
     proto.own_roots = own_roots_for(proto, build, root, project_root)
+    proto.tests = capture_tests(build, root)
     return proto
 
 

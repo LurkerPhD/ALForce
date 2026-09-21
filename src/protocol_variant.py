@@ -698,14 +698,24 @@ def merge_variants(fortran: Protocol, cpp: Protocol) -> Protocol:
     PER STEM — so the selection needs both forms in one place, keyed by
     stem, which is exactly what :meth:`Protocol.variants` expects to find.
 
-    The products and generated inputs come from *fortran*: they are
-    identical in both (members are stems, a generated source is Fortran),
-    and taking them from one side keeps this a pairing rather than a merge
-    that could invent a third answer.
+    The products, generated inputs and tests come from *fortran*: they are
+    identical in both (members are stems, a generated source is Fortran, a
+    test registration names artifacts the build produces either way), and
+    taking them from one side keeps this a pairing rather than a merge that
+    could invent a third answer.
+
+    EVERY field that carries a fact about the corpus travels through here.
+    A field this drops is not "handled elsewhere" — it is GONE for every
+    consumer of the merged protocol, which is the generator.  Measured:
+    ``own_roots`` and ``tests`` were both left behind, so the scope was
+    silently the whole corpus again and the generated build registered no
+    tests, with neither failure naming this function.
     """
     return Protocol(
         compilation=[*fortran.compilation, *cpp.compilation],
         products=list(fortran.products),
         generated_inputs=list(fortran.generated_inputs),
+        own_roots=tuple(fortran.own_roots),
+        tests=list(fortran.tests),
         comment=fortran.comment,
     )

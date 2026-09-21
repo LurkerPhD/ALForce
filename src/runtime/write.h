@@ -4960,6 +4960,47 @@ struct sprintf_builder {
             }
             // Non-A format for fstring: fall through to snprintf
             snprintf(part, sizeof(part), spec, val.data());
+        } else if constexpr (std::is_same_v<std::decay_t<T>, std::string>) {
+            // A format (%Ns) for std::string — what TRIM returns, and what an
+            // internal WRITE such as NASTRAN-95's
+            // ``write (sdsn(ids), '(A,".sof",I1)') trim(basename), ids``
+            // passes as its first value.
+            //
+            // Without this arm the value reached the FINAL snprintf as a
+            // std::string where ``%s`` wants ``const char*``, so the field
+            // printed a garbage pointer instead of the string: the SOF files
+            // were named "<junk>.sof1", unit 90's file did not exist, and the
+            // subsequent direct READ failed OOB (IOSTAT 5002,
+            // "ERROR ENCOUNTERED IN DSREAD, UNIT= 90").  Mirrors the
+            // fstring<N> arm above: Fortran's A is width-based, leftmost w
+            // characters, right-justified in spaces only when the field is
+            // wider than the value.
+            size_t slen = std::strlen(spec);
+            if (slen >= 2 && spec[0] == '%' && spec[slen - 1] == 's') {
+                int w = 0;
+                for (size_t i = 1; i + 1 < slen; i++)
+                    if (spec[i] >= '0' && spec[i] <= '9') w = w * 10 + (spec[i] - '0');
+                if (w <= 0) w = (int)val.size();
+                if (w < (int)val.size()) {
+                    size_t cpy = std::min((size_t)w, sizeof(_buf) - _pos - 1);
+                    std::memcpy(_buf + _pos, val.data(), cpy);
+                    _pos += (int)cpy;
+                } else {
+                    if (w > (int)val.size()) {
+                        size_t pad = std::min((size_t)(w - val.size()),
+                                              sizeof(_buf) - _pos - 1);
+                        std::memset(_buf + _pos, ' ', pad);
+                        _pos += (int)pad;
+                    }
+                    size_t cpy = std::min(val.size(), sizeof(_buf) - _pos - 1);
+                    std::memcpy(_buf + _pos, val.data(), cpy);
+                    _pos += (int)cpy;
+                }
+                _buf[_pos] = '\0';
+                return *this;
+            }
+            // Non-A format for std::string: %s wants a C string
+            snprintf(part, sizeof(part), spec, val.c_str());
         } else if constexpr (std::is_arithmetic_v<std::decay_t<T>>) {
             // Fortran Fw.d / Iw field overflow, BEFORE the generic snprintf
             // (see _fmt_numeric_field).  An empty result means the spec is

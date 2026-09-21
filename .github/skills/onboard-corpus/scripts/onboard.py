@@ -54,6 +54,12 @@ def _parse(argv):
     ap.add_argument('--config', default=None,
                     help='corpus config to MERGE the protocol path into')
     ap.add_argument('--comment', default='')
+    ap.add_argument('--project-root', default=None,
+                    help="the project's own checkout, when it is not the "
+                         "build tree's neighbour.  Read to learn which "
+                         "directories the project VENDORED (its "
+                         "'.gitmodules'), so a corpus vendored together with "
+                         "the libraries it links does not convert them.")
     return ap.parse_args(argv)
 
 
@@ -69,7 +75,8 @@ def main(argv=None) -> int:
     # The extractor refuses with the gap named, which is the useful answer.
     print(f'extracting a protocol from {tree} ...')
     try:
-        proto = extract_protocol(tree, tree_root=root, comment=args.comment)
+        proto = extract_protocol(tree, tree_root=root, comment=args.comment,
+                                 project_root=args.project_root)
     except ExtractionError as exc:
         print(f'REFUSED: {exc}', file=sys.stderr)
         print('Record the gap and fix the extraction.  Do NOT hand-edit a '

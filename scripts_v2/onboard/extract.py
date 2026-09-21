@@ -944,11 +944,237 @@ def _generated(tc: Toolchain) -> list[dict]:
 
 # ── the whole thing ───────────────────────────────────────────
 
+
+def _cmake_cache(build: Path) -> Path | None:
+    """The CMake cache of *build*, if it is a CMake tree."""
+    direct = build / 'CMakeCache.txt'
+    if direct.is_file():
+        return direct
+    for sub in sorted(build.glob('*/CMakeCache.txt')):
+        return sub
+    return None
+
+
+def gitmodules_paths(project_root: Path | str) -> list[str]:
+    """The submodule paths the PROJECT declares, via git's own reader.
+
+    ``.gitmodules`` is where a project states "this directory is a library I
+    vendored", and ``git config -f`` is the interface git maintains for
+    reading it — the file's escapes and continuation rules are git's, not
+    ours, so it is asked rather than parsed.
+
+    Asked of the project checkout, which the onboarding run has: it is the
+    project it just built, and it passed its directory to cmake/make.  The
+    BUILD tree does not carry this file (MYSTRAN's build copies only
+    ``Source/`` and ``submodules/`` into its overlay), which is why the
+    build's own cache is the fallback rather than the other way round.
+    """
+    import subprocess
+    root = Path(project_root)
+    if not (root / '.gitmodules').is_file():
+        return []
+    r = subprocess.run(
+        ['git', 'config', '-f', str(root / '.gitmodules'),
+         '--get-regexp', r'^submodule\..*\.path$'],
+        capture_output=True, text=True)
+    if r.returncode or not r.stdout.strip():
+        return []
+    out = []
+    for line in r.stdout.splitlines():
+        _, _, val = line.partition(' ')
+        if val.strip():
+            out.append(val.strip().strip('/'))
+    return out
+
+def subproject_roots(build: Path | str,
+                     tree_root: Path | str) -> tuple[str, ...]:
+    """The source dirs the build pulled in as SUB-PROJECTS, in stem space.
+
+    A vendored library is a project the corpus called in and built, and a
+    CMake build says so in its own cache: ``CMAKE_HOME_DIRECTORY`` is the
+    project, and every other ``<Name>_SOURCE_DIR`` is a directory a
+    ``project()`` was declared in and ``add_subdirectory`` pulled in.
+
+    Measured, this is exactly the split and nothing else is:
+
+    * MYSTRAN — ``Mystran_SOURCE_DIR`` IS ``CMAKE_HOME_DIRECTORY``, beside
+      ``GKlib``/``LAPACK``/``METIS``/``SuperLU``.  The four are vendored.
+    * LAPACK — one entry, ``LAPACK_SOURCE_DIR``, the home directory itself.
+      Nothing is vendored, so all 6794 units are LAPACK's own.
+    * NASTRAN-95 — a Makefile build with no cache, so no sub-projects.
+
+    Every signal that was tried before this one and rejected on the real
+    corpora, each for a reason the data shows:
+
+    * **"compiled into an archive"** — ``liblapack.a``'s 4373 members ARE
+      LAPACK's own code, so it marks the one corpus that IS a library as
+      foreign.
+    * **the exe vs archive member sets** — disjoint for LAPACK, but they
+      intersect for MYSTRAN (the vendored SuperLU host code is in both).
+    * **object output paths, include flags, ``add_subdirectory`` in the
+      sources** — MYSTRAN compiles its own ``Source/`` AND its vendored
+      ``submodules/`` into the same ``CMakeFiles/mystran.dir/`` with the same
+      ``-J`` module directory; and LAPACK's own ``INSTALL/`` declares a
+      ``project()`` too, so "a nested project" alone is not provenance.
+    * **``.gitmodules``** — the right idea, but the build tree does not have
+      it: MYSTRAN's build copies only ``Source/`` and ``submodules/`` into
+      its overlay, and the protocol is captured from the BUILD tree, so
+      provenance has to be read from what the build itself recorded.
+
+    The result is returned as the corpus's OWN roots — the complement —
+    because that is what a consumer scopes TO.  A root is a prefix holding
+    one of the corpus's own units and no vendored one.  Empty means no
+    narrowing: every unit is the corpus's.
+    """
+    build = Path(build).resolve()
+    cache = _cmake_cache(build)
+    if cache is None:
+        return ()
+    values: dict[str, str] = {}
+    for line in cache.read_text(encoding='utf-8', errors='replace').splitlines():
+        if '=' not in line or line.startswith(('//', '#')):
+            continue
+        key, _, val = line.partition('=')
+        values[key.split(':')[0]] = val.strip()
+
+    def _norm(text: str) -> str:
+        return str(Path(text).resolve())
+
+    home = values.get('CMAKE_HOME_DIRECTORY', '')
+    subdirs = {
+        _norm(v) for k, v in values.items()
+        if k.endswith('_SOURCE_DIR') and v and _norm(v) != _norm(home)
+    } if home else set()
+    if not subdirs:
+        return ()
+    return tuple(sorted(subdirs))
+
+
+def own_roots_for(proto: Protocol, build: Path | str,
+                  tree_root: Path | str,
+                  project_root: Path | str | None = None) -> tuple[str, ...]:
+    """``proto``'s own roots — the complement of what the project VENDORED.
+
+    Two statements of the same fact, preferred in this order because they are
+    the same fact stated by the same party at different distances:
+
+    1. **``.gitmodules``**, read through ``git config -f``.  The project
+       says outright which directories are libraries it vendored.  This is
+       the authority, and the onboarding run can always read it: it is the
+       run that BUILT the project, so it knows the checkout it built.
+    2. **the build's CMake cache**, whose ``<Name>_SOURCE_DIR`` entries name
+       every directory a ``project()`` was declared in that the top-level
+       build pulled in.  The same answer, recorded by the build, for a run
+       that captured a tree without its checkout beside it.
+
+    Whichever states it, the vendored set is then closed under generation to
+    a fixed point: a unit made FROM a vendored unit is the vendored library's
+    too.  That closure is what a path test on a corpus root cannot see, and
+    it cuts both ways — MYSTRAN's 570 ``*_64.f`` are made from
+    ``submodules/lapack`` and go, while LAPACK's 3489 are made from LAPACK's
+    OWN ``BLAS/SRC`` and stay.
+
+    **Nothing here mentions a suffix.** A unit is kept iff it participates in
+    the build as the corpus's own, and the ``*_64`` units are just units: the
+    ones LAPACK generated are LAPACK's, the ones MYSTRAN generated are the
+    library's, and the rule says so without knowing what a suffix is.
+
+    Signals that were tried and REJECTED, each on the real corpora:
+
+    * **"compiled into an archive"** — ``liblapack.a``'s 4373 members ARE
+      LAPACK's own code, so it marks the one corpus that IS a library as
+      foreign.
+    * **the exe vs archive member sets** — disjoint for LAPACK, but they
+      intersect for MYSTRAN (the vendored SuperLU host code is in both).
+    * **object output paths, include flags, ``add_subdirectory`` in the
+      sources** — MYSTRAN compiles its own ``Source/`` AND its vendored
+      ``submodules/`` into the same ``CMakeFiles/mystran.dir/`` with the same
+      ``-J`` module directory.
+    * **a nested ``project()`` alone** — LAPACK's own ``INSTALL/`` declares
+      one too, so it is only usable together with the cache's record of what
+      the TOP-LEVEL build actually pulled in.
+
+    Empty means no narrowing: every unit is the corpus's.  A root is the
+    shortest prefix of an own unit that holds no vendored one.
+    """
+    vendored = _vendored_stems(proto, build, tree_root, project_root)
+    if not vendored:
+        return ()
+    own = [e.stem for e in proto.compilation if e.stem not in vendored]
+    if not own:
+        return ()
+    roots: set[str] = set()
+    for path in own:
+        parts = path.split('/')
+        for i in range(1, len(parts) + 1):
+            pref = '/'.join(parts[:i])
+            # Too shallow: an ancestor OF a vendored unit, so it holds the
+            # library too.  One level deeper.
+            if any(v == pref or v.startswith(pref + '/') for v in vendored):
+                continue
+            roots.add(pref)
+            break
+    return tuple(sorted(roots))
+
+
+def _vendored_stems(proto: Protocol, build: Path | str,
+                    tree_root: Path | str,
+                    project_root: Path | str | None) -> set[str]:
+    """The units that belong to a library the project vendored."""
+    vendored: set[str] = set()
+
+    declared = gitmodules_paths(project_root) if project_root else []
+    if declared:
+        # Project-relative paths, matched as whole path segments because the
+        # protocol spells the same directory through the build's overlay
+        # (`submodules/lapack` becomes `src_overlay/submodules/lapack/...`).
+        for e in proto.compilation:
+            seg = f'/{e.stem}/'
+            if any(f'/{d}/' in seg for d in declared):
+                vendored.add(e.stem)
+    else:
+        tree = Path(tree_root).resolve()
+        for d in subproject_roots(build, tree_root):
+            try:
+                rel = Path(d).relative_to(tree).as_posix()
+            except ValueError:
+                continue          # outside the tree: not ours to map
+            if rel:
+                vendored.update(
+                    e.stem for e in proto.compilation
+                    if e.stem == rel or e.stem.startswith(rel + '/'))
+
+    if not vendored:
+        return set()
+    by_file = {e.file: e.stem for e in proto.compilation}
+
+    def _stem(text: str) -> str:
+        if text.startswith(TREE):
+            return canonical_stem(text[len(TREE):].lstrip('/'))
+        return by_file.get(text) or canonical_stem(text)
+
+    order = list(proto.generated_inputs or ())
+    for _ in range(len(order) + 1):
+        changed = False
+        for g in order:
+            out = _stem(str(g.get('output') or ''))
+            if out in vendored:
+                continue
+            ins = [_stem(str(d)) for d in (g.get('depends') or ())]
+            if ins and any(i in vendored for i in ins):
+                vendored.add(out)
+                changed = True
+        if not changed:
+            break
+    return vendored
+
+
 def extract_protocol(build_dir: Path | str, *,
                      tree_root: Path | str | None = None,
                      comment: str = '',
                      work_root: Path | str | None = None,
-                     verify: bool = True) -> Protocol:
+                     verify: bool = True,
+                     project_root: Path | str | None = None) -> Protocol:
     """Read a whole protocol out of *build_dir* and PROVE it, whoever built it.
 
     The proof is not optional and it is not a separate step a caller can
@@ -976,7 +1202,7 @@ def extract_protocol(build_dir: Path | str, *,
     defaults to what each backend's own layout implies.
     """
     build = Path(build_dir).resolve()
-    proto = _read(build, tree_root, comment)
+    proto = _read(build, tree_root, comment, project_root)
     if not verify:
         return proto
     _prove(proto, build, tree_root, work_root)
@@ -984,7 +1210,8 @@ def extract_protocol(build_dir: Path | str, *,
 
 
 def _read(build: Path, tree_root: Path | str | None,
-          comment: str) -> Protocol:
+          comment: str,
+          project_root: Path | str | None = None) -> Protocol:
     """The protocol, from whichever way this tree can be read.
 
     Two shapes are read here and they are the same shape: ASK THE BUILD
@@ -994,7 +1221,7 @@ def _read(build: Path, tree_root: Path | str | None,
     both are the one question, asked of whichever tool the tree offers.
     """
     if _is_ninja_tree(build):
-        return _read_ninja(build, tree_root, comment)
+        return _read_ninja(build, tree_root, comment, project_root)
     from .make_extract import extract_make_protocol, make_directories
     if make_directories(build):
         return extract_make_protocol(
@@ -1009,7 +1236,8 @@ def _read(build: Path, tree_root: Path | str | None,
 
 
 def _read_ninja(build: Path, tree_root: Path | str | None,
-                comment: str) -> Protocol:
+                comment: str,
+                project_root: Path | str | None = None) -> Protocol:
     """The protocol of a ninja or CMake build tree."""
     root = (Path(tree_root).resolve() if tree_root
             else infer_tree_root(build))
@@ -1051,19 +1279,27 @@ def _read_ninja(build: Path, tree_root: Path | str | None,
     tc.produced = frozenset(produced)
     generated = _generated(tc)
     entries, by_object = _units(tc)
-    return Protocol(
+    proto = Protocol(
         compilation=entries,
         products=_products(tc, by_object),
         generated_inputs=generated,
         comment=comment or f'onboarded from {build}',
     )
+    # WHICH units are the corpus's own is a fact about the project, and the
+    # project states it: the build's cache names every sub-project it pulled
+    # in.  Recorded here so that every consumer reads ONE answer instead of
+    # re-deriving one from a config field; see :func:`own_roots_for`.
+    proto.own_roots = own_roots_for(proto, build, root, project_root)
+    return proto
 
 
 def extract_and_prove(build_dir: Path | str, *,
                       tree_root: Path | str | None = None,
                       comment: str = '',
                       work_root: Path | str | None = None,
-                      jobs: int = 8) -> tuple[Protocol, 'CheckReport']:
+                      jobs: int = 8,
+                      project_root: Path | str | None = None,
+                      ) -> tuple[Protocol, 'CheckReport']:
     """Extract, prove, and hand back BOTH the protocol and the evidence.
 
     :func:`extract_protocol` is this with the report thrown away; it exists
@@ -1073,7 +1309,7 @@ def extract_and_prove(build_dir: Path | str, *,
     needs the report itself.
     """
     build = Path(build_dir).resolve()
-    proto = _read(build, tree_root, comment)
+    proto = _read(build, tree_root, comment, project_root)
     work = (Path(work_root).resolve() if work_root
             else build.parent / '.selfcheck')
     report = _prove(proto, build, tree_root, work, jobs=jobs)

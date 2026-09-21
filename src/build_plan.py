@@ -25,16 +25,6 @@ from src.compile_commands import FileCompileFlags, parse_compile_commands
 from src.output_layout import final_dirs, roots_from_compile_commands
 from src.private_protocol import TREE, Protocol
 
-#: Extensions that are a translation unit's source, by language — the same
-#: set the protocol's own variants are split on (``onboard.extract``).  A
-#: generated unit's ``depends`` also names the rule that ran it and the
-#: headers it read, and those are not what decides whose unit it is.
-_SOURCE_EXTS = frozenset({
-    '.f', '.f77', '.for', '.f90', '.f95', '.f03', '.f08',
-    '.F', '.F77', '.FOR', '.F90', '.F95', '.F03', '.F08',
-    '.c', '.cc', '.cpp', '.cxx', '.C', '.CPP',
-})
-
 #: The instances the flow keeps under one corpus root.  `origin_<mode>` is
 #: the corpus's own build — the baseline everything is compared against —
 #: and `curr` is the mixed state a flip produced.  Both are TREES in the
@@ -116,134 +106,59 @@ def protocol_tree(cfg: dict) -> Path | None:
                                  if cfg.get('tree_root') else None)
 
 
-def corpus_source_root(cfg: dict) -> Path | None:
-    """Where the corpus's OWN sources live, as a path to test candidates against.
+def own_sources(proto: 'Protocol', sources: list[Any]) -> list[Any]:
+    """*sources* narrowed to the units the PROTOCOL says are the corpus's.
 
-    A corpus is vendored TOGETHER WITH the third-party libraries it links —
-    MYSTRAN ships ``submodules/{lapack,BLAS,superlu,metis,GKlib}`` beside its
-    own ``Source/``.  Those are not the corpus.  What must not happen is
-    CONVERTING them: conversion rewrites a unit into C++ and its Fortran form
-    stops being built, which turns a library the corpus links into thousands
-    of units of the corpus's own translation burden.  Measured on MYSTRAN, the
-    conversion set had gone from the corpus's 1964 own units to all 3106, and
-    LAPACK's ``dp`` (``la_constants.f90``) collided by name with MYSTRAN's own
-    ``dp`` (``LSQ_MYSTRAN.f90``), which is what broke TEST 4.
+    Membership is the protocol's answer, not the consumer's.  WHICH units are
+    the corpus's own is a fact about the project, established where the
+    project is read — by the onboarding skill, from the build's own record of
+    the sub-projects it pulled in — and recorded in ``own_roots``.  A
+    consumer that re-derived it from a config field was computing an answer
+    the protocol already held, which is how the same corpus came to be scoped
+    two different ways.
 
-    The root is the config's own ``corpus_root``, mapped into the protocol's
-    tree through the corpus's ``overlay`` — the same mapping that puts the
-    sources where the build looks for them.  A corpus that declares no
-    ``corpus_root`` gets ``None`` and keeps its whole protocol: this is a
-    NARROWING a corpus asks for, never a default applied behind its back.
+    ``own_roots`` empty means the corpus declares no narrowing: every unit is
+    its own.  That is the case for a corpus whose build vendors nothing —
+    LAPACK and NASTRAN-95 — so an absent declaration keeps the whole
+    protocol rather than converting nothing.
+
+    The roots are stated in the protocol's own spelling (``${TREE}`` anchored
+    stems), and the units are tested as stems, because that is the identity
+    the whole protocol is keyed on: a file path would have to be re-spelled
+    to match, which is a second answer that can drift.  A unit that matches
+    no root is refused rather than dropped, because a protocol whose roots
+    exclude everything is a protocol describing some other tree.
     """
-    own = cfg.get('corpus_root')
-    tree = protocol_tree(cfg)
-    if not own or tree is None:
-        return None
-    key = str(own).strip('/')
-    for src, dst in (cfg.get('overlay') or []):
-        src = str(src).strip('/')
-        if key != src and not key.startswith(src + '/'):
-            continue
-        tail = key[len(src):].lstrip('/')
-        return (Path(tree) / str(dst).strip('/') / tail).resolve()
-    # No overlay moves it: the checkout path IS where the build reads it, so
-    # the root is relative to the directory the config was read from.
-    base = Path(cfg.get('_config_dir') or '.')
-    return (base / key).resolve()
-
-
-def _under(path: Any, root: Path) -> bool:
-    """Is *path* *root* itself or below it?  Resolved, so spellings agree."""
-    p = Path(path)
-    try:
-        p = p.resolve()
-    except OSError:
-        return False
-    return p == root or root in p.parents
-
-
-def own_sources(cfg: dict, sources: list[Any],
-                generated: list[dict] | None = None) -> list[Any]:
-    """*sources* narrowed to the corpus's own units.
-
-    Membership is decided by the unit's DEPENDENCY CHAIN, not by where its
-    file happens to sit.  That distinction is not academic — a corpus whose
-    build GENERATES sources has units that are its own code living outside
-    its own tree:
-
-    * LAPACK's 3489 ``*_64.f`` units are made from its OWN ``BLAS/SRC``,
-      ``SRC`` and ``TESTING`` sources by ``GenerateSuffixedSource.cmake``.
-      They are LAPACK's code, built into ``liblapack.a`` and the 31 ``_64``
-      test executables, and converting them is the corpus's own regression
-      test — the vendored-MYSTRAN case just below shows what they look like
-      when they belong to someone else.
-    * MYSTRAN's 570 generated units are made from ``src_overlay/submodules/
-      lapack`` — a VENDORED library that MYSTRAN's own CMake compiles with
-      ``enable_language(Fortran)`` into ``Binaries/lapack/lib/liblapack.a``
-      and links.  Nothing in MYSTRAN's tree declares their inputs; they are
-      the library's.
-
-    A path test cannot tell those apart — both are ``*_64.f`` files in a
-    build directory — and measured, a ``corpus_root`` PREFIX keeps ZERO of
-    MYSTRAN's 3106 and wrongly drops all 3489 of LAPACK's own.  The protocol
-    already records what decides it: a generated unit's ``depends`` names the
-    source it was made from, so a unit is the corpus's iff its input is.
-
-    Two limits, both because the answer must be exact rather than optimistic:
-    a generated unit whose inputs are NOT all known (a rule with no recorded
-    inputs, or one depending on something outside the corpus) is kept, so the
-    narrowing never drops a unit it cannot justify dropping; and an empty
-    result is REFUSED rather than returned, because that means the corpus
-    root describes a different tree from the protocol and every unit would
-    silently stop being converted.
-    """
-    root = corpus_source_root(cfg)
-    if root is None:
+    roots = tuple(getattr(proto, 'own_roots', ()) or ())
+    if not roots:
         return sources
-    tree = protocol_tree(cfg)
 
-    def _abs(p: Any) -> Path:
-        text = str(p).replace(TREE, str(tree)) if tree is not None else str(p)
-        return Path(text)
+    # The unit's IDENTITY is the protocol's ``stem``, so the test is made in
+    # that space.  Deriving a stem from ``file`` does not work and fails
+    # QUIETLY in the worst direction: ``file`` is ABSOLUTE (the placeholder
+    # appears only in generated outputs and products), so a strip of
+    # ``${TREE}`` removes nothing, every unit keeps its whole absolute path,
+    # and NOTHING matches a root — measured, that refused all 3106 of
+    # MYSTRAN's units with "the roots hold none of them".
+    by_file: dict[str, str] = {}
+    for e in proto.compilation:
+        if not e.file or not e.stem:
+            continue
+        for key in (e.file, str(Path(e.file).resolve())):
+            by_file.setdefault(key, e.stem)
 
-    # Membership is transitive, so it is computed to a fixed point: a unit is
-    # the corpus's iff every source it was generated from is.  A generated
-    # unit feeding another generator (LAPACK's ``INSTALL/*_64`` preprocessing
-    # helpers do) would otherwise be decided before the unit it depends on.
-    #
-    # The status of a source that is NOT itself a compiled unit is not
-    # decided here: it is whatever its own inputs say, in Fortran or C, and a
-    # source nobody claims is not the corpus's.  That last clause is what
-    # keeps a vendored library's generated units out — their inputs exist,
-    # are compiled, and are located under the VENDOR's tree, not the
-    # corpus's, so the chain declines to claim them however deep it goes.
-    status: dict[str, bool] = {
-        str(Path(s).resolve()): _under(s, root) for s in sources}
-    order = list(generated or ())
-    for _ in range(len(order) + 1):
-        changed = False
-        for g in order:
-            key = str(_abs(g.get('output', '')).resolve())
-            if status.get(key):
-                continue
-            inputs = [str(_abs(d).resolve())
-                      for d in (g.get('depends') or ())
-                      if Path(str(d)).suffix in _SOURCE_EXTS]
-            if not inputs:
-                continue          # a rule with no recorded source: keep it
-            if all(status.get(i) is True for i in inputs):
-                status[key] = True
-                changed = True
-        if not changed:
-            break
+    def _stem(path: Any) -> str:
+        text = str(path)
+        return by_file.get(text) or by_file.get(str(Path(text).resolve()), '')
 
-    kept = [s for s in sources if status.get(str(Path(s).resolve()), False)]
+    kept = [s for s in sources
+            if any(_stem(s) == r or _stem(s).startswith(r + '/')
+                   for r in roots)]
     if not kept:
         raise ValueError(
-            f'the corpus root {root} (from corpus_root={cfg.get("corpus_root")!r}'
-            f' and overlay={cfg.get("overlay")!r}) holds none of the '
-            f'{len(sources)} units the protocol names; the two describe '
-            f'different trees, so nothing would be converted')
+            f"the protocol's own_roots {roots!r} hold none of the "
+            f'{len(sources)} units it names; the roots describe a different '
+            f'tree from the units, so nothing would be converted')
     return kept
 
 
@@ -316,8 +231,8 @@ def resolve(cfg: dict, project_dir: Path | None = None) -> dict:
     # BUILD still builds all of it; only the conversion set narrows.  The
     # generated inputs are read from the same file, because a generated unit's
     # ``depends`` is what decides whose code it actually is.
-    generated = Protocol.load(proto_file).generated_inputs
-    sources = own_sources(cfg, sources, generated)
+    proto = Protocol.load(proto_file)
+    sources = own_sources(proto, sources)
     roots = roots_from_compile_commands(proto_path, tree_root=tree_root)
     cfg['cc_roots'] = list(roots)
 

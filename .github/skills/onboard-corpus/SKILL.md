@@ -83,6 +83,47 @@ object the link line names without the product changing.
 without a rule to produce it looks for a file that is not there, and fails on
 one missing file among thousands.
 
+**`own_roots`** — which of those units are the CORPUS'S OWN, as opposed to a
+library it vendored and links. A corpus is routinely fetched together with
+its third-party dependencies (MYSTRAN ships `submodules/{lapack,BLAS,superlu,
+metis,GKlib}` beside its own `Source/`), and those must be BUILT natively, not
+converted: converting them rewrites a library the corpus links into thousands
+of units of the corpus's own translation burden, and it is not academic —
+measured, LAPACK's `dp` and MYSTRAN's own `dp` collided in a name-keyed
+constant table and the corpus's `dlartg` came out single precision.
+
+Record the corpus's own roots, and leave the field EMPTY when the project
+vendors nothing (LAPACK, NASTRAN-95): empty means "no narrowing", so a corpus
+that declares nothing keeps its whole protocol.
+
+Ask the PROJECT, not the build tree — it states this itself, in one of two
+ways, and neither needs you to know the project:
+
+| ask | for |
+|---|---|
+| `git config -f <checkout>/.gitmodules --get-regexp '^submodule\..*\.path$'` | the directories the project declares it vendored |
+| `<build>/CMakeCache.txt`, its `<Name>_SOURCE_DIR` entries | the sub-projects the top-level build actually pulled in (`CMAKE_HOME_DIRECTORY` is the project itself) |
+
+The checkout is available because it is what you just built; the build tree
+is the fallback for a run that captured a tree without its checkout beside
+it. Prefer the checkout: `.gitmodules` is the project's own declaration,
+while the cache is a build system's record of it.
+
+Then close the set under generation: a unit made FROM a vendored unit is the
+vendored library's too. That is not a detail — it is the case a path test
+cannot see, and it cuts both ways. MYSTRAN's `${TREE}/Binaries/.../*_64.f`
+are made from `submodules/lapack`, so they go; LAPACK's `*_64.f` are made
+from LAPACK's OWN `BLAS/SRC`, so they stay. **Nothing about this rule
+mentions a suffix**: the `_64` units are just units, and which side they
+belong to is decided by what they were generated FROM. A unit that
+participates in the build is part of the corpus unless the project says
+otherwise.
+
+Do NOT decide this from a directory scan, from "is it in an archive", or
+from the exe/archive member sets — all three were tried on the real corpora
+and all three are wrong. `liblapack.a`'s members are LAPACK's OWN code, so
+"in an archive" marks the one corpus that IS a library as foreign.
+
 **Two spellings of a path, and the difference decides whether the replay
 works:**
 

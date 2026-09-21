@@ -29,49 +29,40 @@
     "even where the compiler is not; only one extension comes off because a",
     "directory with a dot in its name is part of the path."
   ],
-
   "protocol_version": 1,
   "_protocol_version": "The only version this consumer reads. A file from another version is refused, not coerced: the format is the contract between the skill and the flow, and guessing at a newer one produces a build that is subtly not what the file describes.",
-
   "comment": "onboarded from /path/to/build/tree",
   "_comment": "Free text. Says where this came from, for a human reading it later.",
-
   "compilation": [
     {
       "_README": [
         "One entry per translation unit. The first four fields are the standard",
         "compile-database fields, unchanged, so a cc-only consumer works."
       ],
-
       "directory": "${TREE}/build",
       "_directory": "The directory the command ran in. Relative path operands in `command` are relative to THIS, which is why it is recorded rather than assumed.",
-
       "command": "/usr/bin/gfortran -O2 -J${TREE}/SRC -fPIC -c ${TREE}/SRC/isamax.f -o SRC/CMakeFiles/x.dir/isamax.f.o",
       "_command": "EXACTLY what the project's own build ran, re-rooted at `${TREE}`. This is the authority on the unit's flags: a consumer recovers them from here rather than from a second list that would drift.",
-
       "file": "${TREE}/SRC/isamax.f",
       "_file": "The unit's source. Under `${TREE}` when the build GENERATED it; absolute when the project ships it.",
-
       "output": "SRC/CMakeFiles/x.dir/isamax.f.o",
       "_output": "The object the command produces, as the build spelled it.",
-
       "stem": "SRC/isamax",
       "_stem": "The unit's extension-independent identity, and the protocol's KEY. A product's members are stems, so the link line follows a unit from one form to the other without the product changing.",
-
       "variant": "fortran",
       "_variant": "'fortran' or 'cpp' -- which form of this stem this entry describes. A protocol captured from a pure-Fortran build has one entry per stem, all 'fortran'. Two entries sharing a stem are the two forms a flip switches between.",
-
-      "provides": ["la_constants"],
+      "provides": [
+        "la_constants"
+      ],
       "_provides": "Fortran modules this unit DEFINES, lowercased. A unit converted to C++ emits no .mod, so this graph has to be known BEFORE anything compiles: a consumer whose provider was converted cannot build at all, and must be told rather than left to discover it at compile time. Omitted when empty.",
-
-      "uses": ["la_constants"],
+      "uses": [
+        "la_constants"
+      ],
       "_uses": "Fortran modules this unit USES, lowercased. The other half of the edge above. Omitted when empty.",
-
       "preprocess": "/usr/bin/gfortran -cpp -DFOO=1 -E ${TREE}/SRC/isamax.f -o SRC/x.dir/isamax.f-pp.f",
       "_preprocess": "The PREPROCESS step, when the build has one. A CMake Fortran build compiles a scanned source in TWO steps and does not give them the same flags: DEFINES go on this edge and only here. A consumer that re-runs only `command` drops every conditional block, silently. Omitted when the build has no separate preprocess step."
     }
   ],
-
   "generated_inputs": [
     {
       "_README": [
@@ -83,15 +74,15 @@
       ],
       "output": "${TREE}/BLAS/SRC/blas_64_sources/caxpby_64.f",
       "_output": "The file this rule produces. Under `${TREE}`, always: it is what the replay must make.",
-
       "command": "cd ${TREE}/BLAS/SRC && /usr/bin/cmake -DINPUT_FILE=/abs/caxpby.f -DOUTPUT_FILE=${TREE}/BLAS/SRC/blas_64_sources/caxpby_64.f -P /abs/GenerateSuffixedSource.cmake",
       "_command": "A SHELL LINE, not an argv list. It contains `cd X && ...` and its own quoting, so a consumer must run it through a shell rather than split it, and must not re-quote it on the way in.",
-
-      "depends": ["/abs/caxpby.f", "/abs/GenerateSuffixedSource.cmake"],
+      "depends": [
+        "/abs/caxpby.f",
+        "/abs/GenerateSuffixedSource.cmake"
+      ],
       "_depends": "What must exist to run the rule, in the build's own order. A consumer that ignores it re-runs the rule every build instead of when its inputs change."
     }
   ],
-
   "products": [
     {
       "_README": [
@@ -102,24 +93,31 @@
       ],
       "output": "${TREE}/bin/xlintstc",
       "_output": "The artifact. Where it lands is the PROJECT's convention, and a replay is under no obligation to reproduce it -- a consumer should key on the NAME, not on this path.",
-
       "kind": "exe",
       "_kind": "'exe' or 'archive'. The two are not interchangeable: an executable's own units are separate from the libraries it links, while an archive's members are exactly what goes INTO it.",
-
-      "objects": ["TESTING/LIN/xlintstc", "TESTING/LIN/chkxer"],
+      "objects": [
+        "TESTING/LIN/xlintstc",
+        "TESTING/LIN/chkxer"
+      ],
       "_objects": "For an 'exe': the STEMS of its own translation units. Stems, never file names -- a member recorded as `isamax.f.o` pins the link line to one form, and a unit converted to C++ would then drop out of the product while the link line still asked for it.",
-
-      "members": ["SRC/isamax", "SRC/sasum"],
+      "members": [
+        "SRC/isamax",
+        "SRC/sasum"
+      ],
       "_members": "For an 'archive': the STEMS that go into it. Same identity rule as `objects`, for the same reason.",
-
-      "libs": ["${TREE}/lib/libblas.a", "/usr/lib/libm.so"],
+      "libs": [
+        "${TREE}/lib/libblas.a",
+        "/usr/lib/libm.so"
+      ],
       "_libs": "For an 'exe': libraries it links, IN ORDER (`ld` resolves left to right, so a provider must come after its consumers). A library this protocol ALSO describes as a product is named by its path here; a consumer that produces that product itself should link it by target instead, so the link follows wherever the archive actually lands.",
-
       "driver": "gfortran",
       "_driver": "The command used to link. A consumer that re-links the product itself needs it; one that lets a build system assemble the link can ignore it.",
-
-      "flags": ["-O2"],
+      "flags": [
+        "-O2"
+      ],
       "_flags": "Link-time flags, when the recorded link line had any. Omitted when empty."
     }
-  ]
+  ],
+  "_own_roots": "The corpus's OWN source roots, in the protocol's own spelling. A corpus is vendored together with the third-party libraries its build links, and those are built natively rather than converted. Read from the PROJECT (its .gitmodules, via git config -f; or the build's CMakeCache <Name>_SOURCE_DIR entries), closed under generation. EMPTY means no narrowing: every unit is the corpus's own.",
+  "own_roots": []
 }

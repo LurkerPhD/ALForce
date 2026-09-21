@@ -311,6 +311,20 @@ class Protocol:
     #: here rather than discovered, because naming a source that does not
     #: exist yet and having nothing to create it is a build that cannot start.
     generated_inputs: list[dict] = field(default_factory=list)
+    #: The corpus's OWN source roots, in the protocol's own spelling.
+    #:
+    #: A corpus is vendored TOGETHER WITH the third-party libraries its build
+    #: links, and those are built into ARCHIVE products rather than converted.
+    #: WHICH units are the corpus's is a fact about the project, so it is
+    #: established where the project is read — by the onboarding skill, from
+    #: the build's own products and the inputs its generated sources were made
+    #: from — and recorded here.  A consumer that re-derives it from a config
+    #: field is computing an answer the protocol already holds, which is how
+    #: the same corpus came to be scoped two ways.
+    #:
+    #: Empty means the corpus declares no narrowing: every unit is its own,
+    #: which is the case for a corpus whose build has no vendored libraries.
+    own_roots: tuple[str, ...] = ()
     version: int = PROTOCOL_VERSION
     comment: str = ''
 
@@ -356,6 +370,8 @@ class Protocol:
             out['products'] = [p.to_json() for p in self.products]
         if self.generated_inputs:
             out['generated_inputs'] = list(self.generated_inputs)
+        if self.own_roots:
+            out['own_roots'] = list(self.own_roots)
         if self.comment:
             out['comment'] = self.comment
         return out
@@ -378,6 +394,7 @@ class Protocol:
             compilation=[CompileEntry.from_json(e) for e in comp],
             products=[Product.from_json(p) for p in d.get('products') or ()],
             generated_inputs=list(d.get('generated_inputs') or ()),
+            own_roots=tuple(d.get('own_roots') or ()),
             version=ver,
             comment=d.get('comment') or '',
         )

@@ -1016,6 +1016,33 @@ template<typename T>
 struct f2c_has_data_ptr<T, std::void_t<decltype(std::declval<T&>().data())>>
     : std::is_pointer<decltype(std::declval<T&>().data())> {};
 
+// A C string (CHARACTER literal, or a `const char*` from a lowered
+// CHARACTER expression) → the address of its CHARACTERS.
+//
+// The generic overload below returns `&val`, which for a `const char*` is
+// the address of the POINTER VARIABLE.  A CHARACTER dummy is restored as
+// `fstring<N>&` (or `fstring_view`), so the callee reads those bytes as
+// character storage — it got the pointer's own byte pattern instead of the
+// text.  Measured: `f2c_arg("U")` yielded a byte that is not 'U', so
+// `lsame(uplo, "U")` returned FALSE inside DSYEV, which then reported
+// `INFO = -2` ("argument 2, UPLO, is illegal") and returned garbage
+// eigenvalues.  MYSTRAN's bar_01 surfaced it as `ERROR 1612: DSYEV CANNOT
+// CONVERGE` in 540 benchmark cases — with the reference (native gfortran
+// LAPACK) reporting none.
+//
+// Two overloads so an array still decays to its own storage: a string
+// LITERAL arrives as `const char(&)[N]`, a `const char*` as itself.
+template<typename T, std::enable_if_t<
+             std::is_same_v<std::decay_t<T>, const char*> ||
+             std::is_same_v<std::decay_t<T>, char*>, int> = 0>
+inline void* f2c_arg(T&& val) {
+    return const_cast<void*>(static_cast<const volatile void*>(val));
+}
+template<size_t N>
+inline void* f2c_arg(const char (&val)[N]) {
+    return const_cast<void*>(static_cast<const volatile void*>(val));
+}
+
 // Plain scalar values → address of that value.
 //
 // This is safe for BOTH an lvalue and a prvalue: a temporary bound to a
@@ -1029,7 +1056,9 @@ struct f2c_has_data_ptr<T, std::void_t<decltype(std::declval<T&>().data())>>
 // FIB(15) from 610 to 26.  A test that appears to show a dangling prvalue
 // here is showing something else (verify with a direct micro-repro first).
 template<typename T, typename D = std::decay_t<T>,
-         std::enable_if_t<!f2c_has_data_ptr<D>::value, int> = 0>
+         std::enable_if_t<!f2c_has_data_ptr<D>::value, int> = 0,
+         std::enable_if_t<!std::is_same_v<D, const char*> &&
+                          !std::is_same_v<D, char*>, int> = 0>
 inline void* f2c_arg(T&& val) {
     return const_cast<void*>(static_cast<const volatile void*>(&val));
 }

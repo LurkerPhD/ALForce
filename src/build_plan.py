@@ -105,6 +105,80 @@ def protocol_tree(cfg: dict) -> Path | None:
                                  if cfg.get('tree_root') else None)
 
 
+def corpus_source_root(cfg: dict) -> Path | None:
+    """Where the corpus's OWN sources land in the tree the protocol names.
+
+    A corpus is vendored TOGETHER WITH the third-party libraries it links —
+    MYSTRAN ships ``submodules/{lapack,BLAS,superlu,metis,GKlib}`` beside its
+    own ``Source/``.  Those are not the corpus.  The reference build says so
+    itself: every third-party unit is compiled into an ARCHIVE product
+    (``Binaries/lapack/lib/liblapack.a``, ...) that the corpus's own
+    executable then links, and no executable product names one of them —
+    measured, the two sets are disjoint in all three corpora.  That is the
+    normal arrangement the user describes: LAPACK is built into a library and
+    MYSTRAN links it; MYSTRAN never compiles LAPACK's source as its own.
+
+    The protocol records the third-party units anyway, and it must: they are
+    what the reference build RUNS, so dropping them would make the protocol
+    an unfaithful capture whose own rebuild-from-protocol proof no longer
+    reproduces the build it was taken from.  What must not follow is
+    CONVERTING them.  Conversion rewrites a unit into C++ and its Fortran
+    form stops being built; applied to vendored LAPACK it turns a library the
+    corpus links into thousands of units of the corpus's own translation
+    burden.  Measured on MYSTRAN: the conversion set went from the corpus's
+    1964 own units to all 3106, and LAPACK's ``dp`` (``la_constants.f90``)
+    collided by name with MYSTRAN's own ``dp`` (``LSQ_MYSTRAN.f90``), which
+    is what broke TEST 4.
+
+    So the scope is the corpus's own ``corpus_root`` — the field the config
+    documents as "the root the CONVERTER measures from" — mapped into the
+    protocol's tree through the corpus's ``overlay``, which is the same
+    mapping that puts the sources where the build looks for them.  A corpus
+    that declares no ``corpus_root`` keeps the whole protocol: this is a
+    NARROWING a corpus asks for, never a default applied behind its back.
+    """
+    own = cfg.get('corpus_root')
+    tree = protocol_tree(cfg)
+    if not own or tree is None:
+        return None
+    key = str(own).strip('/')
+    for src, dst in (cfg.get('overlay') or []):
+        src = str(src).strip('/')
+        if key != src and not key.startswith(src + '/'):
+            continue
+        tail = key[len(src):].lstrip('/')
+        return (Path(tree) / str(dst).strip('/') / tail).resolve()
+    # No overlay moves it: the checkout path IS where the build reads it, so
+    # the root is relative to the directory the config was read from.
+    base = Path(cfg.get('_config_dir') or '.')
+    return (base / key).resolve()
+
+
+def own_sources(cfg: dict, sources: list[Any]) -> list[Any]:
+    """*sources* narrowed to the corpus's own, when it declares where they are.
+
+    The narrowing is by PATH PREFIX under the corpus root, and a source that
+    is not under it is third-party or generated — both of which the build
+    still builds, as Fortran, exactly as the reference build did.  An empty
+    result is REFUSED rather than returned: a root that matches nothing is a
+    mis-mapped ``corpus_root``/``overlay``, and the failure it would cause
+    downstream (a corpus with no units to convert) names nothing useful.
+    """
+    root = corpus_source_root(cfg)
+    if root is None:
+        return sources
+    kept = [s for s in sources
+            if Path(s).resolve() == root
+            or root in Path(s).resolve().parents]
+    if not kept:
+        raise ValueError(
+            f'the corpus root {root} (from corpus_root={cfg.get("corpus_root")!r}'
+            f' and overlay={cfg.get("overlay")!r}) holds none of the '
+            f'{len(sources)} units the protocol names; the two describe '
+            f'different trees, so nothing would be converted')
+    return kept
+
+
 def resolve(cfg: dict, project_dir: Path | None = None) -> dict:
     """Add the resolved plan to *cfg* and return it.
 
@@ -167,6 +241,12 @@ def resolve(cfg: dict, project_dir: Path | None = None) -> dict:
     tree_root = protocol_tree(cfg)
     cmds = parse_compile_commands(proto_file, tree_root=tree_root)
     sources = sorted({c.file for c in cmds})
+    # The corpus's OWN units, not every unit its build compiles.  A corpus is
+    # vendored with the third-party libraries it links, and those are built
+    # into archives rather than converted; see :func:`corpus_source_root`.
+    # The protocol stays whole — it is the build's faithful description — and
+    # the BUILD still builds all of it; only the conversion set narrows.
+    sources = own_sources(cfg, sources)
     roots = roots_from_compile_commands(proto_path, tree_root=tree_root)
     cfg['cc_roots'] = list(roots)
 

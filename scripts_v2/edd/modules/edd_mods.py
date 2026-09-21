@@ -72,6 +72,36 @@ def stem_result_sig(ctx) -> str:
     return 'pass' if ctx.stem_result == st.STATE_PASS else 'fail'
 
 
+def _prune_units_the_corpus_does_not_own(ctx) -> None:
+    """Drop from the state table any stem the corpus's own sources do not.
+
+    The state table is the authority for WHICH units get converted, so a
+    third-party unit left in it is converted no matter what the plan says —
+    the plan narrowing the conversion set would be silently undone for every
+    unit a previous run had already recorded.  Measured: MYSTRAN's table held
+    all 3106 units of its build, 1142 of them vendored LAPACK/BLAS/SuperLU/
+    METIS/GKlib and generated 64-bit sources that must be built natively, and
+    LAPACK's held 3489 generated ``*_64.f`` units the same way.
+
+    Pruning is exact in both directions and that is not an accident: every
+    stem the plan names is already a key in the table (the load path appends
+    them with ``setdefault``), so the difference is precisely the units that
+    stopped being the corpus's own.  The table is written back only when it
+    changed, so a healthy corpus pays one comparison and no write.
+    """
+    from src.build_plan import from_plan
+    sources, stem_to_subdir = from_plan(ctx.cfg)
+    owned = {f'{stem_to_subdir[s]}/{Path(s).name}' for s in sources}
+    extra = [k for k in ctx.stem_status if k not in owned]
+    if not extra:
+        return
+    for k in extra:
+        del ctx.stem_status[k]
+    log.action(f"pruned {len(extra)} unit(s) the corpus does not own from "
+               f"the state table ({len(ctx.stem_status)} remain)", action=Action.INFO)
+    st.save_state(ctx.state_path, ctx.stem_status)
+
+
 # ── setup modules ─────────────────────────────────────────────
 @register
 def edd_git_critical(ctx) -> str:
@@ -151,6 +181,7 @@ def edd_ensure_candidates(ctx) -> str:
 @register
 def edd_load_state(ctx) -> str:
     ctx.stem_status = st.load_state(ctx.state_path)
+    _prune_units_the_corpus_does_not_own(ctx)
     if ctx.args.all_cpp:
         # mode=allcpp: a quick pure-C++ regression check.  Assume every stem
         # is already converted (all PASS) so the baseline build+bench

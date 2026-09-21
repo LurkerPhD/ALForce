@@ -5052,9 +5052,31 @@ struct sprintf_builder {
                     return *this;
                 }
             } else {
+                // Arithmetic value, but the spec is NOT A-shaped (`%d` on an
+                // INTEGER, `%g` on a REAL): `snprintf` is exactly right, and
+                // no pointer can reach here because T is arithmetic.
                 snprintf(part, sizeof(part), spec, val);
             }
         } else {
+            // A type with NO arm at all.  `spec` may be A-shaped, in which
+            // case `snprintf` would hand it the POINTER and print its
+            // address — that is exactly how the SOF filename defect worked:
+            // `std::string` had no arm, fell through to here, and the pointer
+            // text became the name passed to `OPEN`.  A missing arm must be a
+            // BUILD ERROR, not a silent wrong answer.
+            //
+            // `const char*` is the one legitimate arrival (a CHARACTER
+            // literal, or a lowered CHARACTER dummy); an enum is harmless
+            // because `snprintf` promotes it to an integer.  Anything else
+            // means this dispatch is missing an arm.
+            static_assert(std::is_same_v<std::decay_t<T>, const char*> ||
+                          std::is_same_v<std::decay_t<T>, char*> ||
+                          std::is_enum_v<std::decay_t<T>>,
+                          "f2c::sprintf_builder: no arm for this type.  An "
+                          "internal-file WRITE of it would print the POINTER "
+                          "instead of the value.  Add an `else if constexpr` "
+                          "arm beside the fstring / std::string / arithmetic "
+                          "ones.");
             snprintf(part, sizeof(part), spec, val);
         }
         // Append to buffer

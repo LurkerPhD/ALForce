@@ -12,8 +12,11 @@ from src.cpp_ir.expressions import (
     CppF2CArg, CppLiteral, CppUnaryOp, CppBinaryOp, CppParenExpr,
     CppVariableRef, CppSubstringRef, CppSubstringWrite, CppSliceRef,
     CppSliceRange, CppRowRef, CppColRef, CppReinterpretCast, CppFortranArrayRef,
-    CppF2CCommonBind, CppStringLen,
+    CppF2CCommonBind, CppStringLen, FLAT, OP_CALL,
 )
+from src.cpp_ir.cpp_types import CppArrayType, CppStringType
+from src.lowering.expr_hir import elem_form_of
+from src.lowering.expr_hir import is_bare_array_view
 
 
 # ── f2c_arg width-widening edge cases ───────────────────────────
@@ -120,7 +123,7 @@ class TestSubstringEdges:
         # compile (that was the 28-case TEST 1 CPP_BUILD_FAIL).
         e = CppSubstringRef(name="strings", lo=CppLiteral(value="1"), hi=CppLiteral(value="2"),
                             is_char_array=True, indices=[CppLiteral(value="1")],
-                            flat_elem_indices=True)
+                            elem_form=FLAT)
         assert e.render() == "strings[(1) - 1].slice({1, 2})"
 
     def test_char_array_element_substr_uses_the_arrays_own_bound(self):
@@ -137,7 +140,7 @@ class TestSubstringEdges:
         # no operator(); it is flat 0-based and must offset by ITS bound.
         e = CppSubstringRef(name="m", lo=CppLiteral(value="1"), hi=CppLiteral(value="4"),
                             indices=[CppLiteral(value="15")],
-                            raw_array_elem="f2c::fstring<80>", raw_array_lb="11")
+                            elem_form=FLAT, raw_array_lb="11")
         assert e.render() == "m[(15) - 11].substr(1, 4)"
 
 
@@ -280,3 +283,62 @@ class TestPrecedenceBranches:
                             right=CppVariableRef(name="b"))
         outer = CppBinaryOp(left=CppVariableRef(name="x"), op=" + ", right=inner)
         assert outer.render() == "x + a * b"
+
+
+# ── The element form is DERIVED, not chosen ──────────────────────
+#
+# The defect this pins: three independent booleans, each set by a call site,
+# so a new container silently fell through to another container's spelling
+# and 28 TEST 1 cases broke.  The form must come from the DECLARED TYPE.
+
+class TestElemFormIsDerived:
+    def test_operator_call_is_the_default(self):
+        # f2c::arr / a native descriptor / a multi-dim local char array:
+        # the base carries its own bound, so a bare `a(i)` is right.
+        assert elem_form_of(None) == OP_CALL
+
+    def test_assumed_char_element_array_is_flat(self):
+        # The fstring_view slice ABI: `[i]` is the 0-based ELEMENT access,
+        # `operator()(i)` a 1-based character index returning `char`.
+        cat = CppArrayType(element_type=CppStringType(length=0),
+                           extents=["31"], lower_bounds=["1"])
+        assert elem_form_of(cat) == FLAT
+
+    def test_bare_array_view_is_flat_only_when_the_caller_says_module(self):
+        # ``extern T name[N]`` — no members at all.  The CppArrayType SHAPE
+        # alone cannot say this: the same shape also describes a LOCAL
+        # f2c::arr, which DOES have operator().  That is exactly why the old
+        # shape-based inference broke 28 cases, and why the module fact is
+        # the caller's to state.
+        cat = CppArrayType(element_type=CppStringType(length=8),
+                           extents=["31"], lower_bounds=["1"])
+        assert is_bare_array_view(cat) is True
+        assert elem_form_of(cat) == OP_CALL                    # local f2c::arr
+        assert elem_form_of(cat, module_array=True) == FLAT     # extern T n[N]
+
+    def test_assumed_size_is_flat(self):
+        assert elem_form_of(None, assumed_size=True) == FLAT
+
+    def test_both_containers_cannot_share_one_spelling(self):
+        # The two families render DIFFERENTLY from the same index — this is
+        # why one spelling could not serve both, and why the form must be
+        # carried rather than inferred at each call site.
+        op = CppSubstringRef(name="ftn", lo=CppLiteral(value="1"),
+                             hi=CppLiteral(value="4"),
+                             indices=[CppLiteral(value="15")])
+        flat = CppSubstringRef(name="ftn", lo=CppLiteral(value="1"),
+                               hi=CppLiteral(value="4"),
+                               indices=[CppLiteral(value="15")],
+                               elem_form=FLAT)
+        assert op.render() == "ftn(15).substr(1, 4)"
+        assert flat.render() == "ftn[(15) - 1].substr(1, 4)"
+        assert op.render() != flat.render()
+
+    def test_read_and_write_agree_on_the_form(self):
+        # One statement must not address two elements: the write prefix and
+        # its own `hi` resolution both key on elem_form.
+        w = CppSubstringWrite(name="s", lo=CppLiteral(value="1"),
+                              hi=CppLiteral(value="2"),
+                              value=CppLiteral(value='"y"'),
+                              indices=[CppLiteral(value="2")], elem_form=FLAT)
+        assert w.render() == 's[(2) - 1].write_substr(1, 2, "y")'

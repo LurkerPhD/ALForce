@@ -28,6 +28,34 @@ if TYPE_CHECKING:
 EmitTypeFn = Callable[['CppType'], str]
 
 
+# ── How an ELEMENT of a character array is subscripted ──────────────
+#
+# Four paths reach an element substring — read/write × single/multi index —
+# and they must agree, or one statement addresses two different elements.
+# The form is a property of the base's DECLARED TYPE, so it is carried as a
+# value on the node rather than re-derived from booleans at each call site.
+# The two container families are genuinely different:
+#
+#   OP_CALL — the base defines ``operator()`` and CARRIES its own lower
+#             bound, so a bare ``a(i)`` is correct for ANY declared bound.
+#             ``f2c::arr<T,N>`` (operator() subtracts ``_lb``) and
+#             ``f2c::fortran_array`` (1-based descriptor).
+#   FLAT    — the base has NO ``operator()`` at all, so the element is a
+#             flat C-array subscript that must subtract the bound itself.
+#             ``f2c::fstring_view`` (the assumed-length slice ABI, where
+#             ``operator()`` is a 1-based CHARACTER index returning
+#             ``char`` while ``[]`` is the 0-based element access), a
+#             fixed-size derived-type member ``T m[N]``, and an
+#             external-module explicit-shape array ``extern T n[N]``.
+#
+# Spelled as values, not booleans: a caller that forgets to set one gets the
+# default (``OP_CALL``), and the *container* decides — which is the whole
+# point.  Making them distinct strings (rather than True/False) is what lets
+# the emitter's branches be read as the container families they are.
+OP_CALL = "op_call"
+FLAT = "flat"
+
+
 @dataclass
 class CppExpression:
     """Base for all C++ expressions.
@@ -487,19 +515,15 @@ class CppSubstringRef(CppNamedBase):
                                          # 0-based column-major subscript (a bare
                                          # C array element) — render arr[idx] with
                                          # no -1 (the lowering did the 1→0 shift)
-    flat_elem_indices: bool = False      # True → the base has NO operator():
-                                         # select the element with a flat
-                                         # ``[i - raw_array_lb]``.  Two
-                                         # declarations lower this way — an
-                                         # ASSUMED-SIZE character array dummy
-                                         # (f2c::fstring_view, where ``[i]`` is
-                                         # the 0-based element access and
-                                         # ``operator()(i)`` a 1-based character
-                                         # index returning ``char``) and a
-                                         # USE-imported external-module
-                                         # explicit-shape array (flat C
-                                         # storage).  Both must not render
-                                         # ``()``/``.substr``.
+    #: HOW the base is subscripted for an ELEMENT — the one fact the four
+    #: element-substring paths must agree on.  It is a REQUIRED property of
+    #: the base's declared type, carried as a value rather than inferred from
+    #: flags at each call site, because the previous shape (three independent
+    #: booleans a caller had to remember to set) is what let the read path and
+    #: the write path disagree, and let a new container silently fall through
+    #: to another container's spelling.
+    elem_form: str = ""
+
     raw_array_elem: str = ""             # fixed-size member slice: base is a raw
                                          # C array ``T member[N]`` (no .slice()) —
                                          # render f2c::raw_array_slice<T>(base, ...)
@@ -566,17 +590,14 @@ class CppSubstringRef(CppNamedBase):
                 # exact mirror of CppSubstringWrite, keeping element substring
                 # READS and WRITES on the same subscripting form.
                 prefix = f"{sn}({', '.join(idx_strs)})"
-            elif self.flat_elem_indices:
-                # No operator() on the base: flat ``[i - lb]``, lb from
-                # raw_array_lb (1 for an assumed-size dummy, the declared
-                # bound for an external-module bare array).
-                _lb = self.raw_array_lb or "1"
-                c_indices = [f"({s}) - {_lb}" for s in idx_strs]
-                prefix = sn + "".join(f"[{ci}]" for ci in c_indices)
-            elif self.raw_array_elem:
-                # A raw C array (fixed-size derived-type member, or an
-                # external-module bare array) has no operator(); its Fortran
-                # bound is raw_array_lb, and the subscript is 0-based.
+            elif self.elem_form == FLAT:
+                # The base has NO operator(): an assumed-size character
+                # array dummy (f2c::fstring_view — its ``[i]`` is the 0-based
+                # ELEMENT access while ``operator()(i)`` is a 1-based
+                # character index returning ``char``) or a raw C array
+                # (fixed-size derived-type member / external-module
+                # explicit-shape storage).  Flat ``[i - lb]``, lb from
+                # raw_array_lb.
                 _lb = self.raw_array_lb or "1"
                 c_indices = [f"({s}) - {_lb}" for s in idx_strs]
                 prefix = sn + "".join(f"[{ci}]" for ci in c_indices)
@@ -697,19 +718,15 @@ class CppSubstringWrite(CppNamedBase):
                                          # 0-based column-major subscript (a bare
                                          # C array element) — render arr[idx] with
                                          # no -1 (the lowering did the 1→0 shift)
-    flat_elem_indices: bool = False      # True → the base has NO operator():
-                                         # select the element with a flat
-                                         # ``[i - raw_array_lb]``.  Two
-                                         # declarations lower this way — an
-                                         # ASSUMED-SIZE character array dummy
-                                         # (f2c::fstring_view, where ``[i]`` is
-                                         # the 0-based element access and
-                                         # ``operator()(i)`` a 1-based character
-                                         # index returning ``char``) and a
-                                         # USE-imported external-module
-                                         # explicit-shape array (flat C
-                                         # storage).  Both must not render
-                                         # ``()``/``.substr``.
+    #: HOW the base is subscripted for an ELEMENT — the one fact the four
+    #: element-substring paths must agree on.  It is a REQUIRED property of
+    #: the base's declared type, carried as a value rather than inferred from
+    #: flags at each call site, because the previous shape (three independent
+    #: booleans a caller had to remember to set) is what let the read path and
+    #: the write path disagree, and let a new container silently fall through
+    #: to another container's spelling.
+    elem_form: str = ""
+
     raw_array_elem: str = ""             # raw C array element substring: base is
                                          # a fixed-size ``T member[N]`` (no
                                          # operator()) — the mirror of
@@ -739,14 +756,11 @@ class CppSubstringWrite(CppNamedBase):
                 # flattened the multi-dim indices into one 0-based
                 # column-major subscript — use it as-is.
                 prefix = f"{base}[{idx_strs[0]}]"
-            elif self.flat_elem_indices:
-                # Base has no operator() (assumed-size dummy / external-module
-                # bare array) — the mirror of CppSubstringRef's same-named flag.
-                _lb = self.raw_array_lb or "1"
-                prefix = f"{base}[({idx_strs[0]}) - {_lb}]"
-            elif self.raw_array_elem:
-                # Raw C array (fixed-size member): offset by its OWN lower
-                # bound, not a hardcoded 1.
+            elif self.elem_form == FLAT:
+                # Base has no operator() (assumed-size dummy / fixed-size
+                # member / external-module explicit-shape storage) — the exact
+                # mirror of CppSubstringRef's branch, because both key on the
+                # same field with the same value.
                 _lb = self.raw_array_lb or "1"
                 prefix = f"{base}[({idx_strs[0]}) - {_lb}]"
             else:

@@ -1557,6 +1557,40 @@ def _is_assumed_char_elem_array(cat: Any) -> bool:
             and cat.element_type.length <= 0)
 
 
+def elem_form_of(cpp_type: Any, assumed_size: bool = False,
+                 module_array: bool = False) -> str:
+    """How an ELEMENT of *cpp_type* is subscripted — the ONE answer.
+
+    Every element-substring path (read/write × single/multi index) and the
+    plain-subscript path must agree on this, or one statement addresses two
+    different elements.  It is derived from the DECLARED TYPE, never chosen
+    by a call site: the defect it replaces was three independent booleans
+    that each caller had to remember to set, so a new container silently
+    fell through to another container's spelling (28 TEST 1 cases).
+
+    ``FLAT`` when the base has no ``operator()`` at all, so the element is a
+    flat C subscript that subtracts the bound itself:
+
+      * the ``fstring_view`` slice ABI (``_is_assumed_char_elem_array``) —
+        its ``operator()`` is a 1-based CHARACTER index, not an element;
+      * an assumed-size array;
+      * *module_array* — a USE-imported / own-module explicit-shape array,
+        which is ``extern T name[N]`` flat column-major storage.  This is
+        the caller's to state because the same ``CppArrayType`` shape also
+        describes a LOCAL ``f2c::arr`` (which does have ``operator()``), so
+        the type alone cannot tell them apart.
+
+    ``OP_CALL`` otherwise — ``f2c::arr``, a native-Fortran descriptor, a
+    multi-dim local character array: the base carries its own bound.
+    """
+    from src.cpp_ir.expressions import OP_CALL, FLAT
+    if _is_assumed_char_elem_array(cpp_type):
+        return FLAT
+    if assumed_size or module_array:
+        return FLAT
+    return OP_CALL
+
+
 def _param_subscript_info(_cpp_t: Any, is_param: bool) -> tuple:
     """Extract ``(lbs, extents, param_is_arr, is_assumed_ptr)`` for a param.
 
@@ -2265,13 +2299,18 @@ def _lower_substring_ref(expr: HirSubstringRef,
                                fortran_style_indices=fortran_style_indices,
                                flat_0based_indices=flat_0based,
                                raw_array_lb=raw_lb,
-                               flat_elem_indices=(
-                                   not flat_0based
-                                   and (ext_cpp_type is not None
-                                        and is_bare_array_view(ext_cpp_type)
-                                        or (sym is not None
-                                            and _is_assumed_char_elem_array(
-                                                sym.cpp_type)))))
+                               # Derived from the DECLARED TYPE, not chosen
+                               # here: `flat_0based` means the lowering
+                               # already flattened the subscript, so the form
+                               # no longer applies.
+                               elem_form=("" if flat_0based else elem_form_of(
+                                   sym.cpp_type if sym is not None
+                                   else ext_cpp_type,
+                                   assumed_size=(
+                                       sym is not None
+                                       and _char_array_is_assumed_size(
+                                           sym, ctx, sname)),
+                                   module_array=ext_info is not None)))
     if is_char_arr and lo is not None:
         # Character-element array accessed via substring: y(1:1)
         # For assumed-size char arrays (raw pointer), deref as y[lo-1].

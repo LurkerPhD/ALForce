@@ -40,11 +40,13 @@ from src.hir.nodes import (
     HirVariable, HirArrayRef, HirSubstringRef, HirBinaryOp,
     HirUnaryOp, HirFunctionCall, HirCallArg, HirImpliedDo, HirLiteral,
 )
+from src.cpp_ir.expressions import FLAT as _FLAT
 from src.lowering.expr_hir import (
     lower_expr, expr_to_str, LowerContext, _safe_array_name,
     external_module_var_info, external_module_var_ref, ExternalModuleVarInfo,
     mangle_external_module_extents, _member_array_info,
-    _member_is_scalar_string, _is_assumed_char_elem_array,
+    _member_is_scalar_string, _is_assumed_char_elem_array, elem_form_of,
+    _char_array_is_assumed_size,
     _flatten_adj, is_descriptor_view, is_bare_array_view,
     _char_ret_prelude, _wrap_bare_array_view,
     _arr_extents_constant_nonzero, _elem_is_numeric,
@@ -1031,28 +1033,24 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
         # two different elements: gap_module_char_array_arg_use_if emitted
         # ``cc_cmd_describers(i).write_substr(1, cc_cmd_describers[(i) - 1].len(), ...)``.
         _sym = ctx.global_symbols.get(raw_name)
-        # Two declarations reach here with NO operator() on the base, and both
-        # must select the element with a flat ``[i - lb]``:
-        #   * the fstring_view slice ABI — the ONE authority the read path and
-        #     the plain-subscript path share (_is_assumed_char_elem_array),
-        #     where ``[]`` is the 0-based element access and ``operator()``
-        #     yields a char;
-        #   * a USE-imported / own-module EXPLICIT-shape array, which is flat
-        #     column-major C storage (``extern T name[N]``).
-        # The element reference here MUST use the SAME form the write prefix
-        # uses, or one statement addresses two different elements:
-        # gap_module_char_array_arg_use_if emitted
-        # ``cc_cmd_describers(i).write_substr(1, cc_cmd_describers[(i) - 1].len(), ...)``.
-        flat_elem = (not flat_0based) and (
-            (_sym is not None and _is_assumed_char_elem_array(_sym.cpp_type))
-            or (ext_info is not None
-                and is_bare_array_view(ext_info.get("cpp_type"))))
+        # The element form is DERIVED from the declared type by the ONE
+        # authority (``expr_hir.elem_form_of``) — the read path asks the same
+        # function, which is what keeps a read and a write of one element on
+        # one spelling.  ``flat_0based`` means the lowering already flattened
+        # the subscript, so the form no longer applies and the field stays
+        # empty (its own default) rather than being set to a form.
+        flat_elem: str = "" if flat_0based else elem_form_of(
+            _sym.cpp_type if _sym is not None
+            else (ext_info.get("cpp_type") if ext_info else None),
+            assumed_size=(_sym is not None
+                          and _char_array_is_assumed_size(_sym, ctx, raw_name)),
+            module_array=ext_info is not None)
         if tgt.end is None:
             elem: CppExpression
             if fortran_style or len(idx_exprs) > 1:
                 elem = CppFortranArrayRef(
                     name=raw_name, module_name=mod, indices=idx_exprs)
-            elif flat_0based or flat_elem:
+            elif flat_0based or flat_elem == _FLAT:
                 elem = CppArrayRef(
                     name=raw_name, module_name=mod, indices=idx_exprs)
             else:
@@ -1066,7 +1064,7 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
             name=raw_name, module_name=mod, lo=lo, hi=hi, value=val,
             indices=idx_exprs, fortran_style_indices=fortran_style,
             flat_0based_indices=flat_0based,
-            flat_elem_indices=flat_elem,
+            elem_form=flat_elem,
             raw_array_elem=_member_raw_elem, raw_array_lb=raw_lb))]
     return _lower_simple_substring_assign(
         stmt, tgt, ctx, lo, hi, elem_lo_s, elem_hi_s)

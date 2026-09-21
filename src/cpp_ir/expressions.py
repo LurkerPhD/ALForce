@@ -554,9 +554,27 @@ class CppSubstringRef(CppNamedBase):
                 # READS and WRITES on the same subscripting form.
                 prefix = f"{sn}({', '.join(idx_strs)})"
             else:
-                # Fortran 1-based → C 0-based: arr(i) → arr[i-1]
-                c_indices = [f"({s}) - 1" for s in idx_strs]
-                prefix = sn + "".join(f"[{ci}]" for ci in c_indices)
+                # Fortran index → the array's OWN lower bound.
+                #
+                # The runtime `f2c::arr<T,N>` CARRIES its lbound and its
+                # operator() subtracts it, so `sn(i)` is correct for any
+                # declared bound.  `sn[(i) - 1]` assumed the bound was 1 and
+                # silently read the wrong element otherwise: NASTRAN-95
+                # declares `character(len=80), dimension(11:21) :: ftn`, and
+                # `ftn(15)(1:4) == 'NONE'` was computed from element 5
+                # (index 14 - 1 = 4), so every unit whose name came from the
+                # /funits/ deck was mis-read as its default (T00-00-1A printed
+                # `(NONE )` where the golden has `(t00001a.ftn15 )`).
+                #
+                # A raw C array (fixed-size derived-type member, or an
+                # external-module bare array) has no operator(); its Fortran
+                # bound is raw_array_lb, and the subscript is 0-based.
+                if self.raw_array_elem:
+                    _lb = self.raw_array_lb or "1"
+                    c_indices = [f"({s}) - {_lb}" for s in idx_strs]
+                    prefix = sn + "".join(f"[{ci}]" for ci in c_indices)
+                else:
+                    prefix = f"{sn}({', '.join(idx_strs)})"
 
         if self.is_char_array:
             if self.raw_array_elem:
@@ -686,8 +704,14 @@ class CppSubstringWrite(CppNamedBase):
                 # column-major subscript — use it as-is.
                 prefix = f"{base}[{idx_strs[0]}]"
             else:
-                # 1D character array element: flat 0-based `[]` access.
-                prefix = f"{base}[({idx_strs[0]}) - 1]"
+                # 1D character array element.  The runtime ``arr<T,N>``
+                # carries its lower bound and its operator() subtracts it, so
+                # ``base(i)`` is correct for ANY declared bound — the exact
+                # mirror of CppSubstringRef's read path, which this must stay
+                # in lockstep with.  A flat ``base[(i) - 1]`` silently wrote
+                # the wrong element for a non-1 bound (`character(len=80),
+                # dimension(11:21)`).
+                prefix = f"{base}({idx_strs[0]})"
         return f"{prefix}.write_substr({lo_s}, {hi_s}, {val_s})"
 
 

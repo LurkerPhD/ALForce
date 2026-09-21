@@ -110,7 +110,16 @@ class TestSubstringEdges:
     def test_char_array_with_indices(self):
         e = CppSubstringRef(name="arr", lo=CppLiteral(value="1"), hi=CppLiteral(value="2"),
                             is_char_array=True, indices=[CppLiteral(value="1")])
-        assert e.render() == "arr[(1) - 1].slice({1, 2})"
+        assert e.render() == "arr(1).slice({1, 2})"
+
+    def test_char_array_element_substr_uses_the_arrays_own_bound(self):
+        # ``character(len=80), dimension(11:21) :: ftn`` — the runtime arr
+        # CARRIES lbound 11 and its operator() subtracts it, so a flat
+        # ``[(i) - 1]`` reads element ``i - 11`` (NASTRAN-95 printed NONE for
+        # every /funits/ unit name: T00-00-1A).
+        e = CppSubstringRef(name="ftn", lo=CppLiteral(value="1"), hi=CppLiteral(value="4"),
+                            indices=[CppLiteral(value="15")])
+        assert e.render() == "ftn(15).substr(1, 4)"
 
 
 class TestSubstringWriteEdges:
@@ -122,7 +131,7 @@ class TestSubstringWriteEdges:
         e = CppSubstringWrite(name="s", lo=CppLiteral(value="1"), hi=CppLiteral(value="2"),
                               value=CppLiteral(value='"y"'),
                               indices=[CppLiteral(value="2")])
-        assert e.render() == 's[(2) - 1].write_substr(1, 2, "y")'
+        assert e.render() == 's(2).write_substr(1, 2, "y")'
 
     def test_no_value(self):
         e = CppSubstringWrite(name="s", lo=CppLiteral(value="1"), hi=CppLiteral(value="2"))

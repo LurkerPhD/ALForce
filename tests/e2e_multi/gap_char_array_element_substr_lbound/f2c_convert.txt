@@ -1,0 +1,4 @@
+# gap_char_array_element_substr_lbound — sub.f90 carries the character array
+# with the non-unity lower bound and is converted; driver.f90 stays native so
+# the two executables differ ONLY in how sub is compiled.
+sub.f90

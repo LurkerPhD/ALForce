@@ -212,7 +212,7 @@ class TestSubstringRef:
     def test_char_array_slice_with_indices(self):
         e = CppSubstringRef(name="arr", lo=CppLiteral(value="1"), hi=CppLiteral(value="2"),
                             is_char_array=True, indices=[CppLiteral(value="1")])
-        assert e.render() == "arr[(1) - 1].slice({1, 2})"
+        assert e.render() == "arr(1).slice({1, 2})"
 
     def test_keyword_name_escaped(self):
         e = CppSubstringRef(name="class", lo=CppLiteral(value="1"), hi=CppLiteral(value="2"))

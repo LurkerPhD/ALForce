@@ -993,6 +993,18 @@ inline void cpu_time(T& t) {
     t = static_cast<T>(std::clock()) / CLOCKS_PER_SEC;
 }
 
+// SECOND — gfortran/g77 extension: CPU time in seconds, SUBROUTINE form.
+//
+// gfortran accepts `CALL SECOND(t)` as a builtin but `S = SECOND()` as an
+// ordinary EXTERNAL function, and this runtime entry serves only the first
+// (see intrinsics.BUILTIN_RUNTIME_NAME — the name is deliberately absent
+// from the expression table).  Same value as CPU_TIME, which is what the
+// gfortran builtin returns (`_gfortran_second_sub`).
+template <typename T>
+inline void second(T& t) {
+    t = static_cast<T>(std::clock()) / CLOCKS_PER_SEC;
+}
+
 // DATE — gfortran/ifort extension, returns date string (CCYYMMDD or YYMMDD)
 inline void date(char* d, std::size_t len) {
     std::time_t now = std::time(nullptr);

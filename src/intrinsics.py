@@ -610,8 +610,24 @@ BUILTIN_ARG_STRATEGY = {
     "date_and_time":  "deref_array",
     "itime":          "addr_for_scalar",
     "idate":          "addr_for_scalar",
+    "second":         "passthrough",
     "getarg":         "passthrough",
     "get_command_argument": "passthrough",
+}
+
+#: C++ names for the SUBROUTINE-form builtins whose Fortran name is not an
+#: intrinsic in the EXPRESSION table (``FORTRAN_INTRINSIC_TO_C``).
+#:
+#: ``SECOND`` is gfortran's/g77's CPU-seconds extension, and gfortran accepts
+#: it ONLY as a subroutine: `CALL SECOND(t)` is the builtin, while
+#: `S = SECOND()` is an ordinary EXTERNAL function.  LAPACK spells it the
+#: second way (LAPACK/TESTING uses `S1 = SECOND()`, served by the build's own
+#: `INSTALL/second_INT_ETIME`), NASTRAN-95 the first (`mds/nastran.f90` has
+#: `CALL SECOND (SYSTM(18))`, served by gfortran's builtin — measured: the
+#: reference `nastran` binary holds `U _gfortran_second_sub`, not `second_`).
+#: Keeping the name out of the expression table is what preserves that split.
+BUILTIN_RUNTIME_NAME = {
+    "second": "f2c::second",
 }
 
 

@@ -699,11 +699,17 @@ def _lower_builtin_runtime(name: str, stmt: HirCall,
                            ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower special runtime calls to CppFunctionCall nodes. Returns None if not a builtin."""
 
-    from src.intrinsics import runtime_name as _rn, BUILTIN_ARG_STRATEGY as _BUILTIN_STRATEGY
+    from src.intrinsics import (runtime_name as _rn,
+                                BUILTIN_ARG_STRATEGY as _BUILTIN_STRATEGY,
+                                BUILTIN_RUNTIME_NAME as _BUILTIN_RUNTIME_NAME)
 
     strategy = _BUILTIN_STRATEGY.get(name)
     if strategy is None:
         return None
+    # A subroutine-form builtin may have no entry in the expression table
+    # (SECOND is gfortran's, accepted only as a subroutine) — see
+    # BUILTIN_RUNTIME_NAME.
+    cpp_name = _BUILTIN_RUNTIME_NAME.get(name) or _rn(name)
 
     if strategy == "flush_special":
         if not ctx.global_symbols.is_procedure(name):
@@ -727,7 +733,7 @@ def _lower_builtin_runtime(name: str, stmt: HirCall,
             args = [results[0], results[1]]
         else:
             args = [CppLiteral(value=""), CppStringLen(inner=CppLiteral(value=""))]
-        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn(name), args=args))]
+        return [CppExprStmt(expr_obj=CppFunctionCall(name=cpp_name, args=args))]
 
     # General: wrap each arg, collect into flat arg list
     args = []
@@ -740,7 +746,7 @@ def _lower_builtin_runtime(name: str, stmt: HirCall,
             args.extend(wrapped)
         else:
             args.append(wrapped)
-    return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn(name), args=args))]
+    return [CppExprStmt(expr_obj=CppFunctionCall(name=cpp_name, args=args))]
 
 
 # ── ELEMENTAL function call expansion ──────────────────────────────

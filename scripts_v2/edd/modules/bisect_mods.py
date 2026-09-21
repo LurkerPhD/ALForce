@@ -826,14 +826,24 @@ def bisect_final_probe(ctx) -> str:
     final probe closes that gap: it temporarily promotes every stem to PASS
     and runs the full build + benchmark once more.  A green result marks the
     state all-PASS; a red result aborts instead of reporting a false success.
+
+    A stem already retired to Fortran by a fallback keeps its own state
+    rather than being promoted: its ``.cpp`` was deliberately removed, so
+    PASS would ask the build for a file that is not there and the probe would
+    die at CMake configure ("Cannot find source file: <stem>.cpp") instead of
+    answering the question it exists to answer.
     """
     if not getattr(ctx.args, 'all_cpp', False) or \
             getattr(ctx, 'all_cpp_probe_passed', False):
         return NEXT
 
     saved_status = dict(ctx.stem_status)
+    retired = {k for k, v in saved_status.items()
+               if v == st.STATE_F2C_FAIL}
     for k in ctx.stem_status:
         ctx.stem_status[k] = st.STATE_PASS
+    for k in retired:
+        ctx.stem_status[k] = saved_status[k]
     try:
         build_ok, output, fail_details, _elapsed = build.build_and_bench(
             ctx, clean=False, prev_converted=None, incremental_override=False)

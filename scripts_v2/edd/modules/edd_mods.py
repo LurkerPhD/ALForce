@@ -124,18 +124,18 @@ def edd_resolve_plan(ctx) -> str:
     resolution happens here instead — after ``edd_ensure_origin`` produced the
     database and before ``edd_ensure_candidates`` reads the plan.
 
-    A missing database at this point is a real, nameable failure (the
-    reference build did not export one), so it is an ABORT with a cause
-    rather than the FileNotFoundError a startup resolve would have raised.
+    A missing protocol at this point is a real, nameable failure (no protocol
+    has been captured for this corpus), so it is an ABORT with a cause rather
+    than the exception a startup resolve would have raised.
     """
     try:
         config.ensure_plan(ctx)
-    except FileNotFoundError as exc:
-        log.action(f"compile database missing after the reference build: {exc}",
+    except (ValueError, FileNotFoundError) as exc:
+        log.action(f"corpus plan unresolved after the reference build: {exc}",
                    action=Action.ERROR)
-        log.action("the corpus declares 'compile_commands' but the reference "
-                   "build did not produce it — check that the corpus builder "
-                   "exports one (CMAKE_EXPORT_COMPILE_COMMANDS)", action=Action.ERROR)
+        log.action("a corpus is described by its private protocol; capture "
+                   "one with .github/skills/onboard-corpus and commit it "
+                   "beside the corpus", action=Action.ERROR)
         return ABORT
     log.action(f"plan resolved: {len(ctx.cfg['sources'])} source file(s)",
                action=Action.INFO)

@@ -149,24 +149,23 @@ def roots_from_compile_commands(cc_path: Path | str, *,
 
 
 def roots_from_config(cfg: dict | None) -> list[Path] | None:
-    """The tree roots for a corpus config, or ``None`` to derive them.
+    """The tree roots for a corpus config, or ``None``.
 
-    A config with a ``compile_commands`` answers from the database alone —
-    it is the authority on which trees exist and where they begin.  One
-    without falls back to the common parent of its ``source_dirs``, which
-    is the same value whenever those dirs describe the corpus honestly.
+    Answered from the corpus's private PROTOCOL alone — it is the authority
+    on which trees exist and where they begin, because it was captured from
+    the build.  A ``source_dirs`` scan cannot see the build tree at all, so
+    it was never a substitute; it used to stand here as a fallback, and the
+    fallback is what let the converter and the builder disagree.
     """
     if not cfg:
         return None
-    cc = cfg.get('compile_commands')
-    if cc:
-        roots = roots_from_compile_commands(cc)
-        if roots:
-            return roots
-    dirs = [Path(d).resolve() for d in cfg.get('source_dirs', [])]
-    if not dirs:
+    proto = cfg.get('protocol')
+    if not proto:
         return None
-    return [Path(os.path.commonpath([str(d) for d in dirs]))]
+    # Imported HERE, not at module scope: `build_plan` imports this module, so
+    # a top-level import would be a cycle.
+    from src.build_plan import protocol_tree
+    return roots_from_compile_commands(proto, tree_root=protocol_tree(cfg))
 
 
 def find_repo_root(start: Path | str) -> Path | None:

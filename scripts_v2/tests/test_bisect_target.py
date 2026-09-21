@@ -36,7 +36,7 @@ def _ctx(tmp_path, monkeypatch, states=None, bfs=False,
         # downstream reads the plan and never the raw config, so a fixture
         # that hands over only 'source_dirs' is not a config any code past
         # the front end accepts.  Tests that need sources assign them here.
-        cfg = {'source_dirs': [tmp_path], 'sources': [],
+        cfg = {'sources': [],
                'source_to_dir': {}, 'tree_roots': [tmp_path],
                'file_flags': {}}
         stem_status = {}
@@ -319,7 +319,7 @@ def test_prepare_records_line_counts_and_orders_layer(tmp_path, monkeypatch):
         # downstream reads the plan and never the raw config, so a fixture
         # that hands over only 'source_dirs' is not a config any code past
         # the front end accepts.  Tests that need sources assign them here.
-        cfg = {'source_dirs': [tmp_path], 'sources': [],
+        cfg = {'sources': [],
                'source_to_dir': {}, 'tree_roots': [tmp_path],
                'file_flags': {}}
         stem_status = {}

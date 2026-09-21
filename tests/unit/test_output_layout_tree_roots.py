@@ -142,12 +142,16 @@ def test_roots_come_from_the_compile_database(tmp_path):
 
     # Both roots, from the database alone.
     assert roots_from_compile_commands(cc) == [build, corpus]
-    # ...and no declaration participates: a config that adds one gets the
-    # same two answers, because cc short-circuits the fallback.
-    assert roots_from_config({'compile_commands': str(cc)}) == [build, corpus]
-    assert roots_from_config({'compile_commands': str(cc),
-                              'source_dirs': [str(corpus / 'TESTING')]}) \
-        == [build, corpus]
+    # ...and a config reaches the same answer through its PROTOCOL, which is
+    # the corpus's one description now.  The commands are the same array; it
+    # is wrapped because the config names a protocol and nothing else.
+    proto = tmp_path / 'protocol.json'
+    proto.write_text(json.dumps({
+        'protocol_version': 1,
+        'compilation': json.loads(cc.read_text()),
+        'products': [],
+    }))
+    assert roots_from_config({'protocol': str(proto)}) == [build, corpus]
 
     # The point of having both: each file keeps its path below ITS OWN root,
     # so the corpus file and its generated mirror land in different trees'
@@ -183,13 +187,18 @@ def test_a_single_directory_corpus_cannot_be_rooted(tmp_path):
     assert roots_from_compile_commands(cc) == [build, corpus / 'src']
 
 
-def test_a_corpus_without_a_database_falls_back_to_its_source_dirs(tmp_path):
-    """No cc and no declared root: the common parent of ``source_dirs``."""
-    root = tmp_path / 'Source'
-    for sub in ('mis', 'mds'):
-        (root / sub).mkdir(parents=True)
-    cfg = {'source_dirs': [str(root / 'mis'), str(root / 'mds')]}
-    assert roots_from_config(cfg) == [root]
+def test_a_corpus_without_a_protocol_declares_no_roots():
+    """No protocol means no answer — and a ``source_dirs`` scan is NOT one.
+
+    A directory scan cannot say which trees a build spans (it cannot see the
+    build tree at all), so it was never a substitute for the protocol.  It
+    used to stand here as a fallback; the fallback is what let the converter
+    and the builder disagree, so it is gone and this asserts its absence
+    rather than its behaviour.
+    """
+    root = Path('/tmp/some/corpus')
+    assert roots_from_config({'source_dirs': [str(root / 'mis'),
+                                             str(root / 'mds')]}) is None
 
 
 def test_no_config_means_no_declared_roots(tmp_path):
@@ -203,11 +212,10 @@ def _cfg(name: str) -> dict | None:
     if not p.exists():
         return None
     cfg = json.loads(p.read_text())
-    cfg['source_dirs'] = [
-        str(REPO / d) if not Path(d).is_absolute() else d
-        for d in cfg.get('source_dirs', [])]
-    if cfg.get('compile_commands'):
-        cfg['compile_commands'] = str(REPO / cfg['compile_commands'])
+    # The protocol is the corpus's ONE description; a relative spelling is
+    # resolved against the checkout, as the config loader does.
+    if cfg.get('protocol'):
+        cfg['protocol'] = str(REPO / cfg['protocol'])
     return cfg
 
 
@@ -242,12 +250,20 @@ def test_every_lapack_key_resolves_to_a_real_file():
 @pytest.mark.skipif(not (REPO / 'build_lapack' / 'compile_commands.json').exists(),
                     reason='LAPACK build tree not present')
 def test_lapack_scans_every_participating_file():
-    """The member set is the database's, not a hand-written directory list."""
+    """The member set is the PROTOCOL's, not a hand-written directory list.
+
+    The protocol is the only description a corpus has now, so what it names
+    and what the plan converts are the same set by construction — this pins
+    that they stay so, including the generated ``_64`` mirrors the protocol
+    records and a directory scan has never seen.
+    """
     cfg = _cfg('f2c_lapack.json')
     assert cfg is not None
     from src.compile_commands import parse_compile_commands
-    in_db = {c.file for c in parse_compile_commands(Path(cfg['compile_commands']))}
-    assert set(_scan(cfg)) == in_db
+    from src.build_plan import protocol_tree
+    in_proto = {c.file for c in parse_compile_commands(
+        Path(cfg['protocol']), tree_root=protocol_tree(cfg))}
+    assert set(_scan(cfg)) == in_proto
 
 
 @pytest.mark.skipif(not (REPO / 'f2c_nastran95.json').exists(),
@@ -264,18 +280,26 @@ def test_a_single_level_corpus_is_untouched():
 @pytest.mark.skipif(not (REPO / 'f2c_mystran.json').exists(),
                     reason='MYSTRAN corpus not present')
 def test_mystran_keys_are_root_relative_not_last_component():
-    """MYSTRAN nests (Source/EMG/EMG1); the old rule dropped ``EMG``.
+    """MYSTRAN nests; the old rule dropped every component but the last.
 
-    Its keys were wrong-but-self-consistent (no two of its 1964 sources
-    share a basename, so nothing collided and the build looked in the same
-    wrong place the pipeline wrote), which is why it went unnoticed.
+    Its keys were wrong-but-self-consistent (no two of its sources share a
+    basename, so nothing collided and the build looked in the same wrong
+    place the pipeline wrote), which is why it went unnoticed.
+
+    The prefix is asserted as a SHAPE, not as one literal: a corpus described
+    by its protocol is rooted at the tree the protocol names, so MYSTRAN's
+    keys carry the build overlay's own leading components
+    (``src_overlay/Source/EMG/EMG1/…``) rather than the corpus checkout's.
+    What must hold either way is that the nesting below the root survives —
+    ``EMG/EMG1`` must appear together, not ``EMG1`` alone.
     """
     cfg = _cfg('f2c_mystran.json')
     assert cfg is not None
     srcs = _scan(cfg)
     keys = _keys(cfg)
-    assert any(k.startswith('EMG/EMG1/') for k in keys), \
-        'the nested component is missing — the rule fell back to the last one'
+    assert any('EMG/EMG1/' in k for k in keys), (
+        'the nested component is missing — the rule fell back to the last '
+        f'one; keys look like {sorted(keys)[:3]}')
     # Everything still has a key: the change renames, it does not drop.
     assert len(keys) == len(srcs)
 
@@ -305,6 +329,10 @@ def test_nothing_downstream_parses_the_config_or_the_database():
         _P('src/output_layout.py'),
         # the database parser
         _P('src/compile_commands.py'),
+        # the front-end assembly of the run's compiler facts: it reads the
+        # database in order to fold it together with the caller's flags, so
+        # it is part of resolving, not a downstream re-derivation of it
+        _P('src/compile_facts.py'),
         # the CLI's own argument handling (--compile-commands with no paths)
         _P('src/pipeline.py'),
         # the standalone driver's loader

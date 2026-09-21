@@ -1,43 +1,29 @@
 """Turn a corpus config into the resolved plan the rest of the run consumes.
 
 A corpus describes itself in ``f2c_<name>.json``.  That file is the *front
-end*: it says where the sources are, which compiler, which flags, and
-optionally where a ``compile_commands.json`` records what the real build
-does.  Everything after this module works from the answer, not from the
-config — the JSON is read once, here, and nothing downstream needs it again.
+end*: it names the corpus's private protocol and its tree, and nothing else
+about the sources.  Everything after this module works from the answer, not
+from the config — the JSON is read once, here, and nothing downstream needs
+it again.
 
-The two ways a corpus can describe itself must produce **one** answer:
-
-* a corpus that exports ``compile_commands.json`` is described by its real
-  build — the files that actually get compiled, each one's own flags, and the
-  two trees a build can span (the source tree and the build tree, the latter
-  holding such generated sources as LAPACK's ``_64`` mirrors);
-* a corpus that does not is described by its ``source_dirs`` — the files are
-  what a scan finds, the flags are the corpus-wide ones, and there is a
-  single tree.
-
-Both paths fill the same fields, so a consumer never asks which one it got.
-That is the point: a hand-written declaration and a real build database
-disagree silently, and the disagreement surfaces far away as a file placed
-where nobody looks.
+There is ONE way a corpus describes itself: its **protocol**, the
+compile-database superset the build is generated from.  Reading the units
+from the same artifact the build is generated from is what keeps the
+converter and the builder from disagreeing; the two channels this replaced
+both did, silently — a bare ``compile_commands.json`` names what was
+compiled and nothing more, and a ``source_dirs`` scan answers "what is in
+the directory", which is not "what the build compiles".
 """
 
 from __future__ import annotations
 
-from typing import Any, Optional, Sequence
+from typing import Any
 
-import os
 from pathlib import Path
 
 from src.compile_commands import FileCompileFlags, parse_compile_commands
 from src.output_layout import final_dirs, roots_from_compile_commands
 
-# Both upper- and lower-case extensions: `Path.glob` is case-sensitive on
-# POSIX, and MYSTRAN ships .F90/.F03 sources (e.g. L1A-BD/BD_PARAM.F90).
-# Dropping them made the dependency index miss their MODULE/USE edges —
-# a producer (USE_IFs/BD_PARAM_USE_IFs) then had no consumer recorded,
-# landed in the wrong layer, and was converted to C++ while its Fortran
-# consumer still needed the .mod (false bad apple / false clean).
 #: The instances the flow keeps under one corpus root.  `origin_<mode>` is
 #: the corpus's own build — the baseline everything is compared against —
 #: and `curr` is the mixed state a flip produced.  Both are TREES in the
@@ -119,23 +105,6 @@ def protocol_tree(cfg: dict) -> Path | None:
                                  if cfg.get('tree_root') else None)
 
 
-FORTRAN_PATS = ('*.f', '*.F', '*.f90', '*.F90', '*.f95', '*.F95',
-                '*.f03', '*.F03', '*.f08', '*.F08', '*.for', '*.FOR',
-                '*.f77', '*.F77')
-
-
-def scan_sources(source_dirs: Any) -> list[Path]:
-    """Every Fortran source below *source_dirs*, sorted by path."""
-    sources: list[Path] = []
-    for d in source_dirs:
-        dp = Path(d)
-        if not dp.is_dir():
-            continue
-        for pat in FORTRAN_PATS:
-            sources.extend(sorted(dp.glob(pat)))
-    return sources
-
-
 def resolve(cfg: dict, project_dir: Path | None = None) -> dict:
     """Add the resolved plan to *cfg* and return it.
 
@@ -156,36 +125,50 @@ def resolve(cfg: dict, project_dir: Path | None = None) -> dict:
     if project_dir is not None:
         cfg['_config_dir'] = Path(project_dir).resolve()
 
-    # `protocol` is deliberately NOT read here yet.  A protocol IS a
-    # compile-database superset, so reading it as one is meant to work — but
-    # a corpus that declares `source_dirs` is described by THOSE (see the
-    # module docstring), and its protocol names what the BUILD compiled,
-    # which for MYSTRAN is the overlay copy the build made rather than the
-    # corpus's own sources.  Folding the two together moved MYSTRAN's units
-    # from `benchmarks/MYSTRAN/Source/**` to
-    # `build_mystran/_origin_release_tmp/src_overlay/**`, which shifts every
-    # state-table key by one component and re-roots where converted sources
-    # land.  That migration is a real change with a real consequence and it
-    # is not this module's to make silently; until it is made deliberately,
-    # a build-described corpus is one that declares `compile_commands`.
-    cc = cfg.get('compile_commands')
-    # What `${TREE}` means, when the database is a private protocol.  The
-    # protocol cannot carry it without pinning itself to one machine, so the
-    # corpus declares it — and a protocol read WITHOUT it resolves every
-    # placeholder as a relative path and names 3489 files that do not exist
-    # (measured, LAPACK).  `tree_root` is the config's, under those two
-    # names, because one is the protocol's vocabulary and one is the build's.
+    # ONE channel: the corpus's private protocol.  A protocol IS a
+    # compile-database superset and it is what the build is generated from,
+    # so the units that get converted and the units that get built come from
+    # the same list — which is the whole point.  Two other channels used to
+    # feed this and both are gone:
+    #
+    #   * ``compile_commands`` — a bare database a project's own build
+    #     exports.  It says what was compiled and nothing about products,
+    #     modules or generated sources, so the build could not be produced
+    #     from it; and LAPACK's entries named a different member set than the
+    #     protocol's units, so converter and builder disagreed about the
+    #     corpus.
+    #   * ``source_dirs`` — a directory scan.  It answers "what is IN the
+    #     directory", which is not "what the build compiles".  The difference
+    #     is not academic: NASTRAN-95 scans 1846 files and builds 1830, and
+    #     the extras are units no target references.
+    #
+    # A corpus that declares no protocol is a hard error rather than a
+    # fallback: falling back is what let the two disagree silently.
+    proto_path = cfg.get('protocol')
+    if not proto_path:
+        raise ValueError(
+            "corpus declares no 'protocol'; every corpus is described by its "
+            "private protocol now (see .github/skills/onboard-corpus)")
+    # ...and neither is a declared protocol that is not there.  The file is an
+    # INPUT the onboard skill wrote beside the corpus, so its absence has one
+    # cause worth naming — and a bare FileNotFoundError from the reader names
+    # the path without saying what was supposed to be at it.
+    proto_file = Path(proto_path)
+    if not proto_file.is_file():
+        raise ValueError(
+            f"the protocol {proto_file} is not there; it is captured from a "
+            f"reference build and committed beside the corpus "
+            f"(see .github/skills/onboard-corpus), so a missing one means "
+            f"this corpus has not been onboarded in this checkout")
+    # What `${TREE}` means.  The protocol cannot carry it without pinning
+    # itself to one machine, so the corpus declares it — and a protocol read
+    # WITHOUT it resolves every placeholder as a relative path and names files
+    # that do not exist (measured, LAPACK: 3489 of them).
     tree_root = protocol_tree(cfg)
-    if cc:
-        cmds = parse_compile_commands(Path(cc), tree_root=tree_root)
-        sources = sorted({c.file for c in cmds})
-        roots = roots_from_compile_commands(cc, tree_root=tree_root)
-        cfg['cc_roots'] = list(roots)
-    else:
-        cmds = []
-        sources = scan_sources(cfg.get('source_dirs', []))
-        roots = _roots_from_source_dirs(cfg.get('source_dirs', []))
-        cfg['cc_roots'] = []
+    cmds = parse_compile_commands(proto_file, tree_root=tree_root)
+    sources = sorted({c.file for c in cmds})
+    roots = roots_from_compile_commands(proto_path, tree_root=tree_root)
+    cfg['cc_roots'] = list(roots)
 
     # The per-file facts come from the SAME object every other consumer
     # reads, assembled once here from the database and the config's own
@@ -200,7 +183,7 @@ def resolve(cfg: dict, project_dir: Path | None = None) -> dict:
     stated = facts_from_pipeline_args(cfg.get('pipeline_args') or [])
     cfg['compile_facts'] = build_compile_facts(
         sources,
-        cc_path=cc,
+        cc_path=proto_path,
         tree_root=tree_root,
         fc=stated.get('fc') or cfg.get('fc'),
         int_width=stated.get('int_width'),
@@ -249,20 +232,6 @@ def from_plan(cfg: dict) -> tuple[list[Path], dict[Path, str]]:
             f"src.build_plan.resolve(cfg) at load time — code past the "
             f"front end reads the plan, never the raw config")
     return list(cfg['sources']), dict(cfg['source_to_dir'])
-
-
-def _roots_from_source_dirs(source_dirs: Any) -> list[Path]:
-    """The single tree a corpus without a compile database declares.
-
-    Its root is the common parent of the declared dirs — the same value
-    ``compile_commands`` would have implied for the corpus side, so the two
-    paths agree on layout even though only one of them knows about a build
-    tree.
-    """
-    dirs = [Path(d).resolve() for d in source_dirs]
-    if not dirs:
-        return []
-    return [Path(os.path.commonpath([str(d) for d in dirs]))]
 
 
 def flags_for(plan: dict, source: Any) -> FileCompileFlags:

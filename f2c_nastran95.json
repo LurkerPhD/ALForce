@@ -13,11 +13,6 @@
   ],
   "setup_script": ".github/skills/nastran95-build/scripts/setup_nastran95.py",
   "benchmark_script": ".github/skills/nastran95-benchmark/scripts/benchmark.py",
-  "source_dirs": [
-    "benchmarks/NASTRAN-95/source/mis",
-    "benchmarks/NASTRAN-95/source/mds",
-    "benchmarks/NASTRAN-95/source/bd"
-  ],
   "include_dirs": [
     "benchmarks/NASTRAN-95/source/mis",
     "benchmarks/NASTRAN-95/source/mds",
@@ -29,5 +24,6 @@
     "--fc",
     "gfortran",
     "--fno-automatic"
-  ]
+  ],
+  "origin_instance": "origin_release"
 }

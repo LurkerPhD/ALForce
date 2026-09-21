@@ -2,14 +2,31 @@
 
 The generated project has:
 
-* a configurable number of flat Fortran source files,
+* a configurable number of Fortran source files, compiled by a real compiler,
 * a MODULE/USE dependency graph with no cycles,
 * a ``cpp_candidates/`` tree (``.cpp``, ``.h`` and ``parse.json``),
-* a dummy builder, benchmark script, and fault-injection file.
+* a private PROTOCOL describing the build,
+* a benchmark script, and a fault-injection file.
 
-The dummy builder fails exactly when the current PASS/WIP set contains one of
-the injected ``bad`` stems, so ``find_bad_apples`` can be exercised end-to-end
-without compiling real Fortran or running a real agent.
+It is built for real: ``flat_cmake`` turns the protocol into a CMakeLists and
+CMake links the units, so a fault has to be a fault the COMPILER sees.  That
+is deliberate, and it is what the earlier version of this fixture got wrong.
+
+WHY IT WAS REWRITTEN.  The fixture used to drive a stub builder
+(``dummy_build.py``) whose ``_setup_build_dir`` wrote
+
+    #!/bin/sh
+    exit 0
+
+as the "executable" and whose ``_build_mixed`` reported a failure by reading
+a name out of ``dummy_faults.json``.  Nothing ever compiled or linked, so the
+corpus it generated was free to be illegal in three ways at once — every
+unit's procedure was named ``dummy`` (multiple definition at link), ``USE``
+came after ``IMPLICIT NONE`` (rejected by the compiler), and no unit was a
+``PROGRAM`` (no ``main``).  All three were invisible for as long as the stub
+stood, and all three surfaced the moment the flow began building from the
+protocol.  A fixture whose corpus cannot be built cannot test a flow that
+builds.
 """
 
 from __future__ import annotations
@@ -18,7 +35,19 @@ import json
 from pathlib import Path
 
 
-def _fortran_source(module_name: str | None, uses: list[str]) -> str:
+def _fortran_source(name: str, module_name: str | None,
+                    uses: list[str]) -> str:
+    """One unit's Fortran source, legal and uniquely named.
+
+    *name* is the unit's procedure name and must be UNIQUE across the corpus:
+    a Fortran procedure name IS its linker symbol, so two units sharing one
+    would collide at link with ``multiple definition of `name_'``.
+
+    ``USE`` precedes ``IMPLICIT NONE`` because Fortran requires that order —
+    the reverse is rejected ("USE statement cannot follow IMPLICIT NONE"),
+    and the bisect flow recompiles a unit as Fortran on a fallback, which is
+    where an illegal order shows up.
+    """
     if module_name:
         return (
             f"module {module_name}\n"
@@ -27,15 +56,14 @@ def _fortran_source(module_name: str | None, uses: list[str]) -> str:
             f"end module {module_name}\n"
         )
 
-    use_lines = "\n".join(
-        f"  use {name}" for name in uses
-    )
+    use_lines = "\n".join(f"  use {name}" for name in uses)
+    body = f"{use_lines}\n" if use_lines else ""
     return (
-        "subroutine dummy\n"
+        f"subroutine {name}\n"
+        f"{body}"
         "  implicit none\n"
-        f"{use_lines}\n"
-        "  print *, 'dummy'\n"
-        "end subroutine dummy\n"
+        f"  print *, '{name}'\n"
+        f"end subroutine {name}\n"
     )
 
 
@@ -60,6 +88,9 @@ def generate_dummy_project(
 ) -> dict:
     """Generate a dummy EDD project under *root*.
 
+    *bad_stems* are unit keys (``Source/f020.f90``) whose conversion output
+    does not COMPILE — the only kind of fault a real build can carry.
+
     Returns a dict with the generated config and paths.
     """
     root.mkdir(parents=True, exist_ok=True)
@@ -83,25 +114,86 @@ def generate_dummy_project(
         else:
             uses.append(f"m{(index - n_producers) % n_producers:03d}")
 
-        source_path.write_text(_fortran_source(module_name, uses))
+        source_path.write_text(
+            _fortran_source(f'u{index:03d}', module_name, uses))
 
-        subdir = "Source"
         stem_base = stem[:-4]
-        (cpp_dir / subdir).mkdir(parents=True, exist_ok=True)
-        (cpp_dir / subdir / f"{stem_base}.cpp").write_text(
+        (cpp_dir / "Source").mkdir(parents=True, exist_ok=True)
+        # An injected fault is a candidate the COMPILER refuses.  It used to
+        # be a name in `dummy_faults.json` that the stub builder read and
+        # turned into a fake failure; the build comes from the protocol now,
+        # so the fault has to be one the build can actually hit — otherwise
+        # the bisect is isolating a stem on the strength of a string.
+        injected = f'Source/{stem}' in (bad_stems or [])
+        (cpp_dir / "Source" / f"{stem_base}.cpp").write_text(
             "// dummy cpp\n"
+            + ("this is not valid C++\n" if injected else "")
         )
-        (cpp_dir / subdir / f"{stem_base}.h").write_text(
-            "#pragma once\n"
-        )
+        (cpp_dir / "Source" / f"{stem_base}.h").write_text("#pragma once\n")
 
         files.append({
             "source_path": str(source_path),
             "units": [_parse_unit(stem_base, module_name, uses)],
         })
 
+    # A PROGRAM unit: an executable needs one, and every other unit here is a
+    # module or a subroutine.  It is also the unit that makes the link
+    # meaningful — without it the "executable" is a library that nobody links
+    # and a link error would never be reported.
+    main_src = source_dir / "fmain.f90"
+    main_src.write_text(
+        "program dummy_main\n"
+        "  use m000\n"
+        "  implicit none\n"
+        "  print *, 'dummy'\n"
+        "end program dummy_main\n"
+    )
+    (cpp_dir / "Source" / "fmain.cpp").write_text(
+        "// dummy cpp\n"
+        "int main() { return 0; }\n")
+    (cpp_dir / "Source" / "fmain.h").write_text("#pragma once\n")
+    files.append({
+        "source_path": str(main_src),
+        "units": [{"__type__": "Program", "name": "dummy_main", "body": []}],
+    })
+
     (work_dir / "parse.json").write_text(json.dumps({"files": files}, indent=2))
     (cpp_dir / "_pipeline_done").touch()
+
+    # The corpus's PRIVATE PROTOCOL: the one description the flow reads
+    # (src.build_plan).  The units to convert and the units the build
+    # compiles come from the same artifact, which is what keeps them from
+    # disagreeing.  One tree here, so `${TREE}` is its root.
+    protocol = {
+        "protocol_version": 1,
+        "comment": "dummy EDD project",
+        "compilation": [
+            {
+                "directory": "${TREE}/Source",
+                "command": f"gfortran -c {f['source_path']} -o {stem}.o",
+                "file": f['source_path'],
+                "output": f"{stem}.o",
+                "stem": f"Source/{stem}",
+                "variant": "fortran",
+            }
+            for f, stem in zip(files, (Path(f['source_path']).stem
+                                       for f in files))
+        ],
+        "products": [{
+            "output": "${TREE}/bin/dummy",
+            "kind": "exe",
+            "objects": [f"Source/{Path(f['source_path']).stem}"
+                        for f in files],
+            "driver": "gfortran",
+        }],
+    }
+    (root / "protocol.json").write_text(json.dumps(protocol, indent=2))
+
+    # Recorded for a reader that wants to know what was injected.  It is NOT
+    # what makes a build fail — the bad stem's .cpp does not compile — so
+    # consulting this file cannot mistake a green build for a faulted one.
+    (root / "dummy_faults.json").write_text(
+        json.dumps({"bad": bad_stems or []}))
 
     state = {
         "stem_status": {
@@ -112,74 +204,13 @@ def generate_dummy_project(
     }
     (root / "f2c_state.json").write_text(json.dumps(state, indent=2))
 
-    bad = bad_stems or []
-    (root / "dummy_faults.json").write_text(json.dumps({"bad": bad}))
-
-    # An already-ready origin skips real benchmark generation — so it has to
-    # satisfy the whole contract by itself, INCLUDING the executable.  It did
-    # not used to: the fixture wrote its golden into `origin_release/` while
-    # the flow looked in `origin_<mode>/`, the two never matched, and the
-    # build ran anyway.  Now they are one directory (which is the point of
-    # the unified origin), the skip takes effect, and a golden without an
-    # executable is a corpus the benchmark cannot run.
+    # An ALREADY-READY origin: the flow reuses it instead of building, so it
+    # has to satisfy the whole contract by itself, executable included.
     origin = root / "origin_release"
     (origin / "dummy").mkdir(parents=True, exist_ok=True)
     (origin / "dummy" / "dummy.out").write_text("golden\n")
     (origin / "bin").mkdir(parents=True, exist_ok=True)
     (origin / "bin" / "dummy").write_text('#!/bin/sh\nexit 0\n')
-
-    build_script = root / "dummy_build.py"
-    build_script.write_text(
-        '"""Dummy builder for synthetic EDD tests."""\n'
-        "import json\n"
-        "from pathlib import Path\n\n"
-        "BINARY_NAME = 'dummy'\n\n\n"
-        "def _get_flags(mode):\n"
-        "    return [], []\n\n\n"
-        "def _setup_build_dir(build_dir, cpp_candidates_dir=None):\n"
-        "    bin_dir = build_dir / 'bin'\n"
-        "    bin_dir.mkdir(parents=True, exist_ok=True)\n"
-        "    (bin_dir / BINARY_NAME).write_text('#!/bin/sh\\nexit 0\\n')\n\n\n"
-        "def _build_fort(build_dir, jobs, fflags, clean=False):\n"
-        "    _setup_build_dir(build_dir)\n"
-        "    return True, 'dummy fortran build ok'\n\n\n"
-        "def _regenerate_makefiles(build_dir, converted, fflags, cxxflags):\n"
-        "    return None\n\n\n"
-        "def _stem_compiled_as_cpp(build_dir, stem, cpp_candidates=None):\n"
-        "    # The same rule _build_mixed uses: a stem compiles as C++ while\n"
-        "    # its candidate .cpp is present.\n"
-        "    base = cpp_candidates if cpp_candidates is not None \\\n"
-        "        else build_dir.parent / 'cpp_candidates'\n"
-        "    sub, fname = stem.split('/', 1)\n"
-        "    s = Path(fname).stem\n"
-        "    return ((base / sub / f'{s}.cpp').exists()\n"
-        "            or (base / f'{s}.cpp').exists())\n\n\n"
-        "def _build_mixed(build_dir, f2c_state, jobs, fflags, cxxflags,\n"
-        "                 clean=False, incremental=False,\n"
-        "                 cpp_candidates_dir=None, prev_converted=None):\n"
-        "    _setup_build_dir(build_dir)\n"
-        "    target_dir = build_dir.parent\n"
-        "    faults_path = target_dir / 'dummy_faults.json'\n"
-        "    faults = set(json.loads(faults_path.read_text()).get('bad', []))\n"
-        "    stem_status = f2c_state.get('stem_status', {})\n"
-        "    active = {s for s, st in stem_status.items()\n"
-        "              if st in ('PASS', 'WIP')}\n"
-        "    # Mirror the real build contract: PASS+WIP stems compile from\n"
-        "    # .cpp only while a candidate .cpp exists.  A stem whose .cpp\n"
-        "    # was retired (bisect fallback to Fortran) builds from .f and\n"
-        "    # cannot trigger an injected C++ fault.\n"
-        "    cpp_dir = target_dir / 'cpp_candidates'\n"
-        "    def _has_cpp(key):\n"
-        "        sub, fname = key.split('/', 1)\n"
-        "        stem = Path(fname).stem\n"
-        "        return ((cpp_dir / sub / f'{stem}.cpp').exists()\n"
-        "                or (cpp_dir / f'{stem}.cpp').exists())\n"
-        "    bad = sorted((active & faults) - {s for s in active\n"
-        "                                       if not _has_cpp(s)})\n"
-        "    if bad:\n"
-        "        return False, 'BUILD_FAIL: ' + ' '.join(bad)\n"
-        "    return True, 'dummy mixed build ok'\n"
-    )
 
     benchmark_script = root / "dummy_benchmark.py"
     benchmark_script.write_text(
@@ -195,9 +226,7 @@ def generate_dummy_project(
         # A GUARD, and not decoration: the harness IMPORTS this file to read
         # the corpus's hooks (see edd.bench_hooks.corpus_module), so
         # module-level argument parsing runs at import time and kills the
-        # process it was imported into.  Every shipped benchmark script
-        # already has one; the fixture did not, which is why it was the only
-        # place this showed up.
+        # process it was imported into.
         "def main():\n"
         "    args, _ = p.parse_known_args()\n"
         "    if not args.x or not Path(args.x).exists():\n"
@@ -212,24 +241,29 @@ def generate_dummy_project(
     fix_script = root / "dummy_fix.py"
     fix_script.write_text(
         "#!/usr/bin/env python3\n"
-        "import argparse\n"
+        '"""Dummy fixer: repair the stems named in dummy_faults.json."""\n'
         "import json\n"
+        "import sys\n"
         "from pathlib import Path\n\n"
-        "p = argparse.ArgumentParser()\n"
-        "p.add_argument('root')\n"
-        "p.add_argument('stem')\n"
-        "args = p.parse_args()\n"
-        "path = Path(args.root) / 'dummy_faults.json'\n"
-        "data = json.loads(path.read_text())\n"
-        "data['bad'] = [s for s in data.get('bad', []) if s != args.stem]\n"
-        "path.write_text(json.dumps(data))\n"
+        "root = Path(sys.argv[1])\n"
+        "faults = root / 'dummy_faults.json'\n"
+        "data = json.loads(faults.read_text())\n"
+        "stems = sys.argv[2:]\n"
+        "data['bad'] = [s for s in data.get('bad', []) if s not in stems]\n"
+        "faults.write_text(json.dumps(data))\n"
+        # ...and make the conversion output compile again.
+        "for s in stems:\n"
+        "    sub, name = s.split('/', 1)\n"
+        "    cpp = root / 'cpp_candidates' / sub / (Path(name).stem + '.cpp')\n"
+        "    if cpp.exists():\n"
+        "        cpp.write_text('// dummy cpp\\n')\n"
     )
 
     cfg = {
         "comment": "dummy EDD benchmark",
-        "build_script": "dummy_build.py",
         "benchmark_script": "dummy_benchmark.py",
-        "source_dirs": ["Source"],
+        "protocol": "protocol.json",
+        "tree_root": str(root),
         "target_dir": str(root),
         "module_dirs": ["mod"],
         "fc": "gfortran",
@@ -241,7 +275,7 @@ def generate_dummy_project(
         "config": root / "dummy.json",
         "source_dir": source_dir,
         "cpp_dir": cpp_dir,
-        "build_script": build_script,
+        "protocol": root / "protocol.json",
         "benchmark_script": benchmark_script,
         "fix_script": fix_script,
         "faults": root / "dummy_faults.json",
@@ -257,7 +291,7 @@ if __name__ == "__main__":
     parser.add_argument("--files", type=int, default=200,
                         help="number of Fortran files (default 200)")
     parser.add_argument("--bad", nargs="*", default=[],
-                        help="injected bad stem keys")
+                        help="stems to make fail")
     args = parser.parse_args()
     generate_dummy_project(args.root, n_files=args.files,
                            bad_stems=args.bad)

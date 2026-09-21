@@ -1,9 +1,12 @@
 """Config loading, EDD tuning knobs, external script resolution.
 
-The config JSON schema is identical to v1 (``source_dirs`` / ``target_dir``
-/ ``build_script`` / ``benchmark_script`` / ``setup_script`` / ``fc`` /
-``pipeline_args`` / ``include_dirs`` / ``jobs``), plus the root
-``config.json`` ``edd`` section for retry/fix tuning.
+The config carries where the corpus's private PROTOCOL is (``protocol``,
+plus ``tree_root`` for its ``${TREE}`` placeholder) and the deployment facts
+a protocol cannot: ``target_dir`` / ``benchmark_script`` / ``setup_script`` /
+``fc`` / ``pipeline_args`` / ``include_dirs`` / ``jobs``.  The v1 keys
+``source_dirs`` and ``build_script`` are gone — a directory scan cannot say
+what the build compiles, and the per-corpus builders were replaced by the
+protocol-driven one.
 """
 
 
@@ -92,10 +95,13 @@ def load_config(config_path: Path, *,
 
     def resolve(p):
         return str(cfg['_config_dir'] / p) if not Path(p).is_absolute() else p
-    cfg['source_dirs'] = [resolve(d) for d in cfg.get('source_dirs', [])]
     cfg['include_dirs'] = [resolve(d) for d in cfg.get('include_dirs', [])]
-    if cfg.get('compile_commands'):
-        cfg['compile_commands'] = resolve(cfg['compile_commands'])
+    # The protocol is the corpus's ONE description, so it is resolved like any
+    # other path the corpus declares.  `source_dirs` and `compile_commands`
+    # are gone: the former was a scan that could disagree with the build, the
+    # latter a bare database the build cannot be produced from.
+    if cfg.get('protocol'):
+        cfg['protocol'] = resolve(cfg['protocol'])
     # `fc` is deliberately NOT defaulted here.  The front end is the only
     # place the compile database is parsed, and it answers `fc` from the
     # database's own compiler field before falling back to a default — so
@@ -192,16 +198,23 @@ def benchmark_script_path(cfg: dict) -> Path:
 
 
 def run_setup_if_needed(cfg: dict) -> None:
-    """Run setup_script if any source_dir is missing or empty."""
+    """Run ``setup_script`` when the corpus itself is not present yet.
+
+    The guard is the corpus's own root — ``corpus_root``, the tree the
+    CONVERTER measures from — rather than the ``source_dirs`` scan that used
+    to stand here.  The question is the same in both spellings ("has this
+    corpus been fetched?"), but ``source_dirs`` no longer exists: the
+    protocol is the corpus's one description, and it is an output of setup
+    rather than an input, so it cannot answer this.
+    """
     script = cfg.get('setup_script')
     if not script:
         return
-    for sd in cfg.get('source_dirs', []):
-        d = Path(sd)
-        if not d.exists() or not any(d.iterdir()):
-            break
-    else:
-        return  # all source dirs present
+    root = cfg.get('corpus_root')
+    if root:
+        d = Path(root)
+        if d.exists() and any(d.iterdir()):
+            return  # the corpus is already here
 
     script_path = resolve_script(script, cfg)
     if not script_path.exists():

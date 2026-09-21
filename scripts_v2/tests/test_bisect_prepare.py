@@ -41,7 +41,7 @@ def _ctx(tmp_path, monkeypatch):
         # that hands over only 'source_dirs' is not a config any code past
         # the front end accepts.  This one describes a corpus with no
         # sources, which is what these tests exercise.
-        cfg = {'source_dirs': [tmp_path], 'sources': [],
+        cfg = {'sources': [],
                'source_to_dir': {}, 'tree_roots': [tmp_path],
                'file_flags': {}}
         stem_status = {}

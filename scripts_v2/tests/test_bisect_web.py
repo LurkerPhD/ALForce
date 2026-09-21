@@ -63,7 +63,9 @@ def test_bisect_flow_writes_web_artifacts(tmp_path):
     from edd.context import EddContext
 
     root = tmp_path / 'dummy'
-    generate_dummy_project(root, n_files=40, bad_stems=['Source/f020.f90'])
+    n_files = 40
+    generate_dummy_project(root, n_files=n_files,
+                           bad_stems=['Source/f020.f90'])
 
     cfg = config.load_config(root / 'dummy.json')
     ctx = EddContext(cfg, _Args())
@@ -77,7 +79,9 @@ def test_bisect_flow_writes_web_artifacts(tmp_path):
     assert html_path.exists()
 
     graph = json.loads(graph_path.read_text())
-    assert graph['total'] == 40
+    # n_files + 1: the fixture also emits the PROGRAM unit an executable
+    # needs (the dummy's other units are modules and subroutines).
+    assert graph['total'] == n_files + 1
     assert graph['layers']
     assert any(graph['producers'].values())  # dummy project has producers
     assert any(graph['edges'])  # consumers USE the producers
@@ -124,7 +128,7 @@ def test_all_clean_fast_path_writes_checkpoint(tmp_path):
     ckpt_path = root / 'progress_ckpt.json'
     assert ckpt_path.exists(), 'fast-path run must persist a checkpoint'
     ckpt = json.loads(ckpt_path.read_text())
-    assert len(ckpt['clean']) == 40
+    assert len(ckpt['clean']) == 41  # 40 files + the fixture's PROGRAM unit
     assert ckpt['suspect'] == []
     assert ckpt['bad'] == []
 

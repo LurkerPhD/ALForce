@@ -145,10 +145,19 @@ def test_find_bad_apples_fix_then_final_probe_passes(tmp_path, monkeypatch):
     ctx.args.fix = True
 
     def fake_fix(c, key):
+        # A fix must make the build pass again, and the fault IS a source that
+        # does not compile: the conversion output for *key*.  Rewriting only
+        # `dummy_faults.json` was enough while the fixture drove a stub
+        # builder that read that file; under a real build the stem is
+        # recompiled, fails again, and the flow re-fixes it forever.
         faults_path = root / "dummy_faults.json"
         data = json.loads(faults_path.read_text())
         data["bad"] = [s for s in data.get("bad", []) if s != key]
         faults_path.write_text(json.dumps(data))
+        sub, name = key.split("/", 1)
+        cpp = root / "cpp_candidates" / sub / (Path(name).stem + ".cpp")
+        if cpp.exists():
+            cpp.write_text("// dummy cpp\n")
         c.stem_status[key] = "WIP"
         return "done"
 
@@ -157,7 +166,8 @@ def test_find_bad_apples_fix_then_final_probe_passes(tmp_path, monkeypatch):
 
     assert sig == NEXT
     state = _state(root)
-    assert len(state) == 200
+    # n_files + 1: the fixture also emits the PROGRAM unit an executable needs.
+    assert len(state) == 201
     assert all(v == "PASS" for v in state.values())
 
 
@@ -296,12 +306,21 @@ def test_full_cpp_sweep_repairs_bad_stems_with_dummy_fix(tmp_path, monkeypatch):
         sweep.reconcile, "check_and_reconcile", lambda ctx: False)
 
     def dummy_fix(ctx, build_output, fail_status):
+        # Repairs one stem per round, and the repair is a SOURCE repair: the
+        # fault is a conversion output that does not compile, so rewriting the
+        # faults file alone leaves the build red and the sweep burns its
+        # iteration budget.
         faults_path = root / "dummy_faults.json"
         data = json.loads(faults_path.read_text())
         remaining = data.get("bad", [])
         if remaining:
+            fixed = remaining[0]
             data["bad"] = remaining[1:]
             faults_path.write_text(json.dumps(data))
+            sub, name = fixed.split("/", 1)
+            cpp = root / "cpp_candidates" / sub / (Path(name).stem + ".cpp")
+            if cpp.exists():
+                cpp.write_text("// dummy cpp\n")
         return "done" if data["bad"] else "retry"
 
     monkeypatch.setattr(sweep, "_run_baseline_fix", dummy_fix)

@@ -19,13 +19,13 @@ def test_load_config_missing_file():
 
 def test_load_config_minimal(tmp_path):
     p = tmp_path / 'c.json'
-    p.write_text('{"target_dir": "/tmp/x", "build_script": "b.py"}')
-    c = cfg.load_config(p)
+    p.write_text('{"target_dir": "/tmp/x"}')
+    c = cfg.load_config(p, resolve_plan_now=False)
     assert c['target_dir'] == Path('/tmp/x')
-    assert c['build_script'] == 'b.py'   # kept as str (resolved later)
     assert c['_config_dir'] == tmp_path.resolve()
     # defaults filled
-    assert c.get('source_dirs') == []
+    assert c.get('include_dirs') == []
+    assert c.get('pipeline_args') == []
     assert c.get('_config_dir') == tmp_path.resolve()
 
 

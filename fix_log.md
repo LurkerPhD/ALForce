@@ -7102,3 +7102,81 @@ NASTRAN 的语料里**确实有** `mds/second.f`(定义了 `SUBROUTINE SECOND`),
 3. **能在两种容器上都编译的写法,仍然可能语义错。** `fstring_view::operator()`
    编译得过,只是它给的是**字符**。判据要问「这个容器把 `()` 定义成什么」,
    不是「`()` 能不能编译」。
+
+## R93-3 — TEST 4/TEST 5 各暴露一个根因,都不是"落点"
+
+落点缺陷修好之后(MYSTRAN 从 112s 挂在 CMake configure → 509s 跑完构建进入基准),
+TEST 4 与 TEST 5 各暴露出一个**更深**的根因。两者都与落点无关。
+
+### 缺陷 10:TYPE/kind 的 `USE` 重命名没被解析 ⇒ DOUBLE 降级成 REAL
+
+MYSTRAN 基准 `DIFF(256)`,其中 **540 个用例**打出
+`*ERROR 1612: LAPACK DRIVER DSYEV CANNOT CONVERGE`(参考侧 0 个)。
+
+我用**归档里 09-20 的 C++ 二进制**(上次门禁 PASS 时保存的)做对拍,先得到
+"0 vs 4"—— 但那次探针看的是 stdout,而输出写进 `fort.6`,所以那个"0"是**假通过**
+(`empty-output-equality-is-a-false-pass` 的同族)。重做后才成立。
+
+逐层缩到最小复现:
+
+```
+转译版 dsteqr(d=(2,3,4), e=(1,1,0)) → info=2,特征值垃圾
+原生 gfortran dsteqr(同一输入)      → info=0,特征值 0.267949 2 3.732051
+触发条件:3×3 且 ≥2 个连续非零非对角元(需要 Givens 旋转)
+```
+
+再缩到**单一例程**:
+
+```
+dlartg(1, -1) → c=5.26e-315, s=0, r=0      期望 c=0.7071, s=-0.7071, r=1.4142
+```
+
+`r=0` 让每一次旋转都退化,数值必然发散。根因是**类型宽度**:
+
+```fortran
+use LA_CONSTANTS, only: wp=>dp        ! dlartg.f90:112
+integer, parameter :: dp = kind(1.d0) ! la_constants.f90:89  ⇒ 8 字节
+real(wp) :: c, f, g, r, s             ! dlartg.f90:122
+```
+```cpp
+f2c_r4& f = *static_cast<f2c_r4*>(_p_f);   // 错:应是 f2c_r8
+```
+
+转译器没解析 `only: wp=>dp` 这种**重命名导入**,于是 `real(wp)` 落回默认单精度。
+全语料只有 5 个文件用它,其中 3 个生成了错误的 `f2c_r4`:
+`dlartg`(13 处)、`dlassq`(9 处)、`la_xisnan`(6 处)。`dlartg` 在
+DSYEV→dsteqr→dlartg 这条链上,一错全倒。
+
+### 缺陷 11:`namelist.h` 反向 include `common.h`,击穿 `#pragma once`
+
+TEST 5(LAPACK)在**基线构建**挂,370 个单元:
+
+```
+error: redefinition of 'void f2c_strcpy(char*, size_t, const char*, size_t)'
+  ... TESTING/EIG/dget54.cpp
+```
+
+`common.h` 包含 `namelist.h`,而 `namelist.h` 又 include 回 `common.h`。
+这不是"多余",是**击穿 `#pragma once`**:同一个文件有**两种拼法**可达 ——
+
+* 生成单元写 `#include "runtime/common.h"`,在 `-I <cpp_candidates>` 下经
+  `cpp_candidates/runtime`(**符号链接**到 `src/runtime`)命中;
+* 头文件自己写 `#include "common.h"`,经 `-I src` 命中。
+
+同一文件两种拼法 ⇒ `#pragma once` 按路径去重失效 ⇒ `common.h` 进两次 ⇒ 全部重定义。
+NASTRAN/MYSTRAN **看不到**,因为它们的布局不把 `runtime/` 放在 include root 下 ——
+所以只有 TEST 5 能撞上。
+
+同族的 7 个头(`fortran_string`/`write`/`io`/`unit_manager`/`common_manager`/
+`stop`/`array_intrinsics`)**都不反向 include**;`namelist.h` 是唯一的例外,
+而那正是 R93 里我改过的文件。
+
+### 教训
+
+1. **"修好一处"会暴露下一处,而它们可能毫无关系。** 落点缺陷、kind 重命名、
+   include 环,三者机制完全不同,却串在同一次门禁里。TEST 4 的 509s 不是"差一点
+   就好",是新缺陷第一次可见。
+2. **对拍要看对地方。** 我的第一版归档对拍读了 stdout,而输出在 `fort.6` ——
+   于是"0 次 ERROR"是假的。空输出/错文件都能造出假通过。
+3. **同族里有一个异类,先查它。** `namelist.h` 是 8 个头里唯一反向 include 的;
+   `dlartg` 是 5 个 `wp=>dp` 文件里唯一在关键链上的。异类本身就是判据。

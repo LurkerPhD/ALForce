@@ -7005,3 +7005,100 @@ NASTRAN 用 `ftn(15)(1:4) == 'NONE'` 决定每个文件单元的名字。扁平�
 4. **DIFF 计数降下来不等于缺陷数降下来**。13 → 2 是两个根因去掉一个的
    结果（`symptom-count-hides-root-cause-count`）；剩下的 2 是**另一个**根因，
    而它和第一个既不同层（运行时 vs 转译器）也不同类。
+
+## R93-2 — 我上一版的修复按「形状」判定,打挂了 28 个用例
+
+R93-1 的缺陷 6 修好之后,第一次跑门禁 **TEST 1 挂了**:6263 个结果里
+28 个 `CPP_BUILD_FAIL`,是 **7 个 character 数组用例 × 4 个配置** ——
+改之前它们全是 PASS。**这 28 个是我自己弄出来的回归,不是既有缺陷。**
+
+### 根因:同一个下标点,有三种容器
+
+`ftn(i)(1:4)` 这种「数组元素 + 子串」的落点其实有**三种**容器,而只有一种
+有 `operator()`:
+
+| 容器 | 下界在哪 | 元素取法 |
+|---|---|---|
+| `f2c::arr<T,N>` | 自己带着(`set_lbound`),`operator()` 减 `_lb` | `a(i)` |
+| `f2c::fstring_view` | 无(元素长度是运行时值) | `a[i]`,**且 `operator()(i)` 是字符不是元素** |
+| 裸 C 数组 `extern T name[N]` | 声明里的 `lower_bounds` | `a[i - lb]` |
+
+我上一版写的是**形状判断**——「目标只有一个下标 ⇒ 它就是 `f2c::arr` ⇒
+`operator()` 对」——于是把后两种也发成了 `operator()`:
+
+```
+error: expression cannot be used as a function          (fstring_view)
+error: request for member 'substr' in
+       'jcard.f2c::fstring_view::operator()((size_t)i)',
+       which is of non-class type 'char'
+```
+
+`fstring_view` 尤其阴:它的 `operator()(i)` **能编译**,但它是**1-based 字符**
+访问(返回 `char`),所以 `jcard(i).substr(...)` 里的 `jcard(i)` 是 `char`,
+`.substr` 找不到 —— 错误信息指向 `.substr`,而真正的错在 `()`。
+
+`CHARACTER*(*) :: JCARD(10)`(显式形状 + 假定长度)也是这个容器,这就是为什么
+「假定尺寸」不是判据 —— 判据是**元素长度是不是编译期常量**。
+
+### 修法:问声明,不问形状
+
+仓库里**已经有**这个问题的唯一权威:
+
+```python
+_is_assumed_char_elem_array(cat)   # expr_hir.py
+"""True when *cat*'s elements go through the ``fstring_view`` slice ABI."""
+```
+
+普通下标路径和 deref 块早就在共用它(`CppParam.is_assumed_char` 驱动),
+**只有元素子串这两条路(读/写)漏了**。现在四条路都问同一个函数。
+外部模块裸数组由 `is_bare_array_view` 回答 —— 和 section 那几条路一致。
+
+> 这是 `unify-the-data-source-not-the-merge` 的正例:**权威早就存在**,
+> 我第一版没去找它,凭形状自己推了一个,于是多出第三种写法。
+
+### 附带发现的两个缺陷(都是「跑起来」才露出来的)
+
+**7a. 写路径的 `hi` 和它自己的前缀用了两种下标。** 省略上界的子串写
+`s(lo:)` 会把 `hi` 解析成元素的 `.len()`,而那段**单独**算了一遍元素引用,
+用的是老的扁平写法。于是一条语句里两个元素:
+
+```cpp
+cc_cmd_describers(i).write_substr(1, cc_cmd_describers[(i) - 1].len(), " ");
+```
+
+**读前缀和写前缀必须走同一个分支** —— 这条已经写进注释。
+
+**7b. `CALL SECOND(N)` 打到了用户自己的 `SUBROUTINE SECOND`。** R93 里为
+NASTRAN 的 `CALL SECOND(SYSTM(18))` 加的 builtin 映射是**无条件**的,于是
+`gap_save_hoist_same_name_shadow_variant` 里用户自己定义的
+`SUBROUTINE SECOND(N)` 被改写成运行时 `f2c::second(10)` ——
+非 const `int&` 绑字面量,编不过。修法与同一个函数里的 `flush` 一致:
+**程序自己的过程优先**(`is_procedure`)。
+
+**它为什么现在才露出来**:加新夹具改变了测试的 GLOB,逼出一次**全量重转译**;
+在那之前,对象是 `SECOND` 映射**之前**建的,一直没被重新生成。
+(`zero-references-is-blind-to-build-globs` 的镜像:构建缓存对源码变化也有一层盲。)
+
+### 一个必须留意的边界
+
+`is_procedure` 是**源码声明**级的事实,不是「这次编译里有这个符号」。
+NASTRAN 的语料里**确实有** `mds/second.f`(定义了 `SUBROUTINE SECOND`),
+但它**不在** compile database 的 1830 个单元里 —— 参考构建也没有它的 `.o`
+(实测:gfortran 的 `CALL SECOND` 由内建提供)。
+
+判据是 `sources = sorted({c.file for c in cmds})`(`build_plan.resolve`),
+即**协议**。语料目录里有这个文件,不等于它被编译过
+(`compile-commands-is-sole-authority`)。按这个判据:NASTRAN 的 `second`
+不是 procedure(内建生效),夹具的是(用户定义生效)—— 两边都对。
+
+### 教训
+
+1. **「形状对」不等于「契约对」。** 一个下标点可能在几种容器上都出现;按
+   形状推容器,就会在没样本的那几种上翻车。**先找权威谓词**——它往往已经
+   存在,因为别的路径早就需要回答同一个问题。
+2. **红色测试只证明了「这条路上有缺陷」,没证明「修法对别的路安全」。**
+   我的新夹具在缺陷上确实红了,而同一个提交打挂了 28 个它**没走到**的用例。
+   改 emitter 这种多路共用的点时,必须跑全量,不能只跑自己那条路。
+3. **能在两种容器上都编译的写法,仍然可能语义错。** `fstring_view::operator()`
+   编译得过,只是它给的是**字符**。判据要问「这个容器把 `()` 定义成什么」,
+   不是「`()` 能不能编译」。

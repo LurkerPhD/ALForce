@@ -717,5 +717,6 @@ def merge_variants(fortran: Protocol, cpp: Protocol) -> Protocol:
         generated_inputs=list(fortran.generated_inputs),
         own_roots=tuple(fortran.own_roots),
         tests=list(fortran.tests),
+        support_files=list(fortran.support_files),
         comment=fortran.comment,
     )

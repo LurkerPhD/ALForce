@@ -523,6 +523,31 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
     # through the build system's own `ctest --show-only=json-v1`, re-spelled
     # against THIS tree so a replay registers its own artifacts rather than
     # the ones the protocol was captured from.
+    # Files the tests READ that the build neither compiles nor generates.
+    # Written as text, because there is no command to replay: LAPACK's
+    # `*_64.in` are derived by a `string(REPLACE)` in the project's own
+    # CMakeLists, and `lapack_testing.py` is `file(COPY)`d in.  CMake writes
+    # them the same way, at configure time.
+    support = list(getattr(protocol, 'support_files', ()) or ())
+    for f in support:
+        rel = _cmake_string(str(f.get('path') or ''))
+        content = f.get('content')
+        if not rel or content is None:
+            continue
+        out_path = f'{tree}/{rel}'.replace('\\', '/')
+        # A CMake BRACKET argument, because the content is source code: quotes,
+        # semicolons and backslashes all survive it with no escaping at all.
+        # The delimiter carries as many `=` as it takes for its own closing
+        # sequence to be absent from the content — a fixed `[[...]]` breaks on
+        # any file containing `]]`, and the failure is a PARSE error naming
+        # the bracket rather than the file.
+        eq = ''
+        while f']{eq}]' in content:
+            eq += '='
+        lines.append('')
+        lines.append(f'file(WRITE "{_cmake_string(out_path)}" '
+                     f'[{eq}[{content}]{eq}])')
+
     tests = list(getattr(protocol, 'tests', ()) or ())
     if tests:
         lines.append('')

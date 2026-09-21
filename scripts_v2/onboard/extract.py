@@ -62,7 +62,7 @@ from typing import TYPE_CHECKING
 
 from src.output_layout import _owning_root
 from src.private_protocol import (TREE, CompileEntry, Product, Protocol,
-                                  canonical_stem, escape_tree)
+                                  canonical_stem, escape_tree, expand_tree)
 
 if TYPE_CHECKING:  # pragma: no cover
     from .selfcheck import CheckReport
@@ -1248,6 +1248,70 @@ def capture_tests(build: Path | str, tree_root: Path | str) -> list[dict]:
     return out
 
 
+
+def capture_support_files(tests: list[dict], build: Path | str,
+                          tree_root: Path | str) -> list[dict]:
+    """Files the registered tests READ that neither compile nor generate.
+
+    A test command names three kinds of path, and they must not be treated
+    alike:
+
+    * ``-DOUTPUT=`` — where the driver WRITES its results.  A file, not an
+      input; capturing it would hand the suite a run it did not perform.
+    * an executable under the tree — a build product, produced by the build
+      like any other.
+    * anything else the command READS — LAPACK's ``lapack_testing.py`` (the
+      aggregator the project's CMake ``file(COPY)``s in) and its eight
+      ``*_64.in`` inputs, which CMake derives from the corpus's own ``.in``
+      by substituting output names.
+
+    The last kind is what this captures, as CONTENT: there is no command to
+    replay, because the derivation is a ``string(REPLACE)`` in the project's
+    own CMakeLists, and reimplementing it here would be a second and worse
+    implementation of something CMake already ran.
+
+    Measured on LAPACK: 9 files, ~101 KB.  The registry's own inputs, not a
+    copy of the project.
+    """
+    build = Path(build).resolve()
+    tree = Path(tree_root).resolve() if tree_root else build
+    seen: dict[str, dict] = {}
+
+    def _add(src: Path, dest_rel: str) -> None:
+        if dest_rel in seen or not src.is_file():
+            return
+        try:
+            data = src.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            return
+        seen[dest_rel] = {'path': dest_rel, 'content': data}
+
+    for t in tests:
+        command = list(t.get('command') or ())
+        for arg in command:
+            if arg.startswith('-DOUTPUT=') or arg.startswith('/usr/') \
+                    or Path(arg).name in ('cmake', 'ctest'):
+                continue
+            value = arg.split('=', 1)[1] if arg.startswith('-D') \
+                and '=' in arg else arg
+            if value.startswith(TREE):
+                src = Path(expand_tree(value, tree))
+                try:
+                    rel = src.relative_to(tree).as_posix()
+                except ValueError:
+                    continue
+                if src.suffix == '' and src.is_file() and os.access(
+                        src, os.X_OK):
+                    continue          # a build product, not a support file
+                _add(src, rel)
+            elif not value.startswith('-') and '/' not in value \
+                    and value.endswith('.py'):
+                # A bare relative name: the command runs in its working
+                # directory, so the file sits in the tree root.
+                _add(build / value, value)
+    return [seen[k] for k in sorted(seen)]
+
+
 def extract_protocol(build_dir: Path | str, *,
                      tree_root: Path | str | None = None,
                      comment: str = '',
@@ -1370,6 +1434,7 @@ def _read_ninja(build: Path, tree_root: Path | str | None,
     # re-deriving one from a config field; see :func:`own_roots_for`.
     proto.own_roots = own_roots_for(proto, build, root, project_root)
     proto.tests = capture_tests(build, root)
+    proto.support_files = capture_support_files(proto.tests, build, root)
     return proto
 
 

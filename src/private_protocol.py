@@ -371,6 +371,27 @@ class Protocol:
     #: file is CMake's internal format and its escapes and ordering are
     #: CMake's.
     tests: list[dict] = field(default_factory=list)
+    #: Files the build must HAVE that it does not compile and does not
+    #: generate: each is ``{path, content}``, *path* under the tree.
+    #:
+    #: A test registration names files that are neither units nor build
+    #: products — LAPACK's ``lapack_testing.py`` (the suite's own aggregator,
+    #: which the project's CMake ``file(COPY)``s into the build) and the eight
+    #: ``*_64.in`` inputs its CMake derives from the corpus's own ``.in`` by
+    #: substituting output names.  Both are made by CONFIGURE-time CMake, so
+    #: neither is a build edge and neither can be recovered from
+    #: ``generated_inputs``.
+    #:
+    #: Carried as CONTENT rather than as a command, because there is no
+    #: command: the derivation belongs to the project's CMakeLists and
+    #: reimplementing its ``string(REPLACE)`` here would be a second, worse
+    #: implementation of something CMake already did.  Measured: 9 files,
+    #: ~101 KB — the registry's own inputs, not a copy of the project.
+    #:
+    #: Only what a test READS is captured.  Its ``-DOUTPUT=`` files are
+    #: results and are deliberately absent: writing them would hand the
+    #: suite a run it did not perform.
+    support_files: list[dict] = field(default_factory=list)
     version: int = PROTOCOL_VERSION
     comment: str = ''
 
@@ -420,6 +441,8 @@ class Protocol:
             out['own_roots'] = list(self.own_roots)
         if self.tests:
             out['tests'] = list(self.tests)
+        if self.support_files:
+            out['support_files'] = list(self.support_files)
         if self.comment:
             out['comment'] = self.comment
         return out
@@ -444,6 +467,7 @@ class Protocol:
             generated_inputs=list(d.get('generated_inputs') or ()),
             own_roots=tuple(d.get('own_roots') or ()),
             tests=list(d.get('tests') or ()),
+            support_files=list(d.get('support_files') or ()),
             version=ver,
             comment=d.get('comment') or '',
         )

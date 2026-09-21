@@ -110,3 +110,58 @@ def test_tests_survive_a_round_trip_through_the_file(tmp_path):
     back = Protocol.load(p)
     assert [t['name'] for t in back.tests] == ['driver_dec', 'summary']
     assert back.tests[1]['depends'] == ['driver_dec']
+
+
+# ── the files the tests READ ──────────────────────────────────
+
+def _proto_with_support() -> Protocol:
+    p = _proto(_TESTS)
+    p.support_files = [
+        {'path': 'TESTING/dec_64.in', 'content': "line one\n'x.out'\n"},
+        {'path': 'lapack_testing.py', 'content': 'print("x")\n'},
+    ]
+    return p
+
+
+def test_the_files_the_tests_read_are_written_out(tmp_path):
+    """Neither units nor products: CMake made these at CONFIGURE time.
+
+    LAPACK's eight `*_64.in` are derived by a `string(REPLACE)` in the
+    project's own CMakeLists and `lapack_testing.py` is `file(COPY)`d in, so
+    neither is a build edge and neither can be recovered from
+    `generated_inputs`.
+    """
+    text = _generate(tmp_path, _proto_with_support())
+    t = tmp_path / 't'
+    assert text.count('file(WRITE') == 2
+    assert f'file(WRITE "{t}/TESTING/dec_64.in"' in text
+    assert f'file(WRITE "{t}/lapack_testing.py"' in text
+
+
+def test_a_bracket_argument_carries_the_content_unescaped(tmp_path):
+    """`lapack_testing.py` is 91 KB of quotes, semicolons and backslashes.
+
+    A quoted CMake argument would need every one of them escaped; a bracket
+    argument needs none, and CMake has no escape inside one.
+    """
+    text = _generate(tmp_path, _proto_with_support())
+    assert "[[line one\n'x.out'\n]]" in text
+
+
+def test_a_protocol_with_no_support_files_writes_none(tmp_path):
+    text = _generate(tmp_path, _proto(_TESTS))
+    assert 'file(WRITE' not in text
+
+
+def test_the_bracket_delimiter_yields_to_the_content(tmp_path):
+    """A fixed `[[...]]` breaks on any file containing `]]`.
+
+    CMake has no escape inside a bracket argument, so the delimiter grows an
+    `=` until its own closing sequence is absent from the content.  The
+    failure without this is a PARSE error that names the bracket rather than
+    the file, which is why it is worth a case of its own.
+    """
+    p = _proto(_TESTS)
+    p.support_files = [{'path': 'a.in', 'content': 'x = y]]z\n'}]
+    text = _generate(tmp_path, p)
+    assert '[=[x = y]]z\n]=]' in text

@@ -7321,3 +7321,40 @@ capture 时的同一答案)。
 
 第 3 条最省:范围是个**小**事实(每语料一行),而协议是大的构建描述;
 把两者放在同一个文件里,就注定要么提交 23MB,要么丢失范围。
+
+## R95 — LAPACK 的自验证注册,新构建不生成
+
+TEST 5 首次跑到基准阶段就失败,而**构建是绿的**(7045/7045 链接成功):
+
+```
+[OK] build OK — curr
+benchmark FAIL — 0.022s (wall) (DIFF (unknown))
+```
+
+0.022s 说明根本没跑起来。两个独立原因,都指向同一处:
+
+**其一,LAPACK 的三个 bench 钩子在删 builder 时丢了。** 已修(`99bdd72f`,
+从 `c988d538^` 逐字迁回 benchmark 脚本)。它们从来不是 builder 代码——
+`bench_hooks.py` 的契约就写着钩子住在语料的 benchmark 脚本里。
+
+**其二(未修,是真正的大缺口):生成的构建没有 CTest 注册。**
+
+```
+$ python3 benchmark_lapack.py -x build_lapack/curr
+no CTest registration in build_lapack/curr
+```
+
+LAPACK 的自验证靠**语料自己 CMakeLists** 里的 `add_test`:
+`benchmarks/lapack/CMakeLists.txt` 的 `_collect_tests` 递归收集 215 个用例,
+并把 `lapack_testing.py` 拷进构建目录。新机制用 `flat_cmake` 从协议**重新生成**
+一份 CMakeLists,只有 `add_library`/`add_executable`,**不带任何测试注册**。
+
+旧机制没这个问题:它原地构建(改编语料自己的 CMakeLists),`enable_testing()`
+和 `add_test` 都在。
+
+规模:需要在协议里表达"测试注册",或让生成器保留语料的测试片段。两条路都要
+新增协议字段,属于**新机制尚未覆盖的一块**,不是本次范围修复引入的
+(`flat_cmake` 与协议机制同日引入:fe6ce13e)。
+
+验收影响:TEST 5 无法通过,直到这块补上。TEST 1–4 已全绿,且 TEST 4
+(MYSTRAN,本次修复的主战场)从 `DIFF(256)` 变为 PASS。

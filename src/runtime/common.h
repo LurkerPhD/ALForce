@@ -1147,6 +1147,39 @@ inline std::string trim(common_ref<fstring<N>> s) {
     return f2c::trim(static_cast<const fstring<N>&>(s));
 }
 
+// ── common_ref forwarding for CHARACTER concatenation ─────────
+// Fortran `//` maps to `+`, and `fstring<N>` carries a whole operator+
+// family (char / const char* / std::string / fstring, both sides) that
+// `common_ref<fstring<N>>` has none of.  Ordinary corpus code concatenates a
+// COMMON CHARACTER: NASTRAN-95's nastplot.f has `COMMON /EC/ ESC,CLEAR` with
+//
+//     CLEAR = ESC//CHAR(12)      -> common_ref<fstring<1>> + char
+//     LINCLR = ESC//'ML1'        -> common_ref<fstring<1>> + std::string
+//
+// and neither matches, for the deduction reason recorded on `pow_int` above
+// and on `trim` below it.
+//
+// SFINAE-constrained exactly like the `==`/`!=` forwarders below: the
+// non-wrapped operand must not itself be a common_ref, so two wrapped values
+// still concatenate through `operator T&()` and a numeric `common_ref + int`
+// is left to the built-in operators.  The return type is deduced from the
+// real expression rather than repeated, so each of fstring's overloads is
+// reached on its own terms.
+template<size_t N, typename U,
+         typename = std::enable_if_t<
+             !is_common_ref<typename std::decay<U>::type>::value>>
+inline auto operator+(const common_ref<fstring<N>>& a, const U& b)
+    -> decltype(static_cast<const fstring<N>&>(a) + b) {
+    return static_cast<const fstring<N>&>(a) + b;
+}
+template<size_t N, typename U,
+         typename = std::enable_if_t<
+             !is_common_ref<typename std::decay<U>::type>::value>>
+inline auto operator+(const U& a, const common_ref<fstring<N>>& b)
+    -> decltype(a + static_cast<const fstring<N>&>(b)) {
+    return a + static_cast<const fstring<N>&>(b);
+}
+
 } // namespace f2c
 
 // ── Undefine C macros that conflict with common Fortran variable names ──

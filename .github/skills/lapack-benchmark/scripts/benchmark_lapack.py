@@ -376,5 +376,135 @@ def main() -> int:
     return 0
 
 
+# ── EDD benchmark hooks ───────────────────────────────────────
+# This corpus is SELF-VERIFYING, which changes three of the four hook slots.
+# Each driver computes its own residuals and prints a verdict, so there is no
+# golden file to store and nothing for a `--baseline` to point at; and the run
+# target is the built tree (the suite drives its own CTest registrations), not
+# a single executable.
+#
+# These lived in `lapack-build/scripts/build_lapack.py` until the three
+# per-corpus builders were deleted.  They were never builder code — a hook
+# receives a BenchEnv the harness assembles and reads only its fields — so
+# they belong here, in the corpus's benchmark script, which is the module
+# `edd/bench_hooks.py` reads.  Losing them was silent: the harness fell back
+# to its convention default and invoked this script with `--baseline` and
+# `-k`, which it does not accept, so TEST 5 died at argument parsing with the
+# BUILD already green (measured: 7045/7045 objects linked, then
+# `benchmark_lapack.py: error: unrecognized arguments: --baseline ... -k`).
+
+#: Marker: the reference (pure-Fortran) build ran green.
+ORIGIN_STAMP = "self_verifying.origin"
+#: The recorded reference measurement, beside the marker.
+REFERENCE_JSON = "reference.json"
+#: How many times the reference suite is timed before its median is recorded.
+#: A single wall time on a loaded machine is not a baseline; MYSTRAN's
+#: timebench records a median for the same reason.  Measured spread over 5
+#: reference runs: 14.60 / 14.63 / 14.66 / 14.66 / 14.69s.
+REFERENCE_RUNS = 5
+
+
+def bench_argv(env):
+    """The suite runs in a built tree, not on one executable.
+
+    `-x` receives that tree; the suite discovers its own registrations.  No
+    `--baseline`: there is no golden to compare against — each driver already
+    checks itself, so the flag would be meaningless rather than ignored.
+
+    Deliberately does NOT forward `env.timeout` as `--timeout`: they are two
+    different bounds, and conflating them was a real defect.  `env.timeout` is
+    the harness's bound on the whole benchmark PROCESS, while this script's
+    `--timeout` is CTest's PER-TEST bound, derived here from the measured
+    reference.  Passing the process bound through made the per-test bound
+    1800s, so one hung driver cost its ctest slot for half an hour.  Measured
+    on a tree with 2 hung drivers: ~30min before, 277s after.
+    """
+    target = env.build_dir if env.build_dir is not None else env.exe
+    return ["-x", str(target)]
+
+
+def bench_origin_ready(env):
+    """The origin here is a recorded green reference run, not stored output."""
+    return (env.origin_dir / ORIGIN_STAMP).is_file()
+
+
+def bench_save_origin(env):
+    """Record that the pure-Fortran reference build ran green.
+
+    There is no golden to copy: the suite's own verdict IS the reference.  A
+    run that did NOT come back green must record nothing — returning a count
+    for a failed run would hand the EDD loop an origin that silently misjudges
+    every later batch.
+    """
+    if not env.ok:
+        return 0
+    env.origin_dir.mkdir(parents=True, exist_ok=True)
+    (env.origin_dir / ORIGIN_STAMP).write_text(
+        "reference (pure-Fortran) build reported a clean run\n")
+    _record_reference_median(env)
+    return 1
+
+
+def _record_reference_median(env) -> None:
+    """Time the reference suite REFERENCE_RUNS times; persist the median.
+
+    The stamp above answers "did the reference run green?" — this answers "how
+    long does it take?", which a later C++ run needs in order to say anything
+    about speed.
+
+    Diagnostics only: any failure leaves the stamp (which is what makes the
+    origin usable) in place.  Never raises — an unusable reference TIMING must
+    not cost us a usable reference RUN.
+    """
+    runs, cpu_runs, meta = [], [], {}
+    for _ in range(REFERENCE_RUNS):
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), "-x",
+                 str(env.build_dir), "--json"],
+                capture_output=True, text=True, timeout=env.timeout,
+                cwd=str(PROJECT_ROOT))
+        except (subprocess.TimeoutExpired, OSError):
+            continue
+        try:
+            # --json prints the result object, but the PASS/FAIL summary line
+            # follows it on stdout.  Take the FIRST complete JSON value rather
+            # than assuming the object runs to EOF — a trailing line made
+            # json.loads reject the whole payload (silently, as a skipped run).
+            start = proc.stdout.index("{")
+            payload, _ = json.JSONDecoder().raw_decode(proc.stdout[start:])
+        except (ValueError, json.JSONDecodeError):
+            continue
+        if not payload.get("ok"):
+            continue
+        runs.append(float(payload["elapsed_s"]))
+        cpu_runs.append(float(payload.get("driver_cpu_s") or 0.0))
+        meta = {k: payload.get(k) for k in
+                ("jobs", "timeout_s", "ctest_passed", "lapack_run",
+                 "lapack_numerr", "lapack_otherr", "blas_run",
+                 "blas_numerr", "blas_otherr")}
+    if not runs:
+        return
+
+    def _median(xs):
+        xs = sorted(xs)
+        n = len(xs)
+        return xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2.0
+
+    record = {
+        "check": str(env.build_dir),
+        "runs": len(runs),
+        "wall_runs_s": runs,
+        "wall_median_s": round(_median(runs), 2),
+        "driver_cpu_median_s": round(_median(cpu_runs), 2),
+        **{k: v for k, v in meta.items() if v is not None},
+    }
+    try:
+        (env.origin_dir / REFERENCE_JSON).write_text(
+            json.dumps(record, indent=2) + "\n")
+    except OSError:
+        pass
+
+
 if __name__ == "__main__":
     sys.exit(main())

@@ -1136,6 +1136,17 @@ inline R index(const fstring<N>& s, common_ref<fstring<M>> sub, bool back = fals
     return f2c::index<R>(s, static_cast<const fstring<M>&>(sub), back);
 }
 
+// ── common_ref forwarding for TRIM ────────────────────────────
+// Same reason as INDEX above: deduction cannot see through common_ref's
+// conversion operator, so `trim` on a COMMON-block CHARACTER — which
+// generated code writes constantly (`trim(rfdircty)`) — finds no overload.
+// Named by the ELEMENT type rather than a bare `T` so it stays unambiguous
+// beside the `fstring<N>` overload in fortran_string.h.
+template<size_t N>
+inline std::string trim(common_ref<fstring<N>> s) {
+    return f2c::trim(static_cast<const fstring<N>&>(s));
+}
+
 } // namespace f2c
 
 // ── Undefine C macros that conflict with common Fortran variable names ──

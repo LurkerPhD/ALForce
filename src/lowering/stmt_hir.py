@@ -2858,6 +2858,25 @@ def _lower_counted_do_tripcount(stmt: HirDoLoop, ctx: LowerContext, body: List[C
         [_vdecl(it_n), _vdecl(var)] + pre + [loop], stmt.construct_name)
 
 
+def _selects_on_character(stmt: HirSelectCase) -> bool:
+    """Is this SELECT CASE over a CHARACTER selector?
+
+    C++ `switch` requires an integral controlling expression, and Fortran's
+    `SELECT CASE` accepts a CHARACTER one — NASTRAN-95 parses its command line
+    with `select case (trim(theArg))`.  The case values record their own type,
+    which is what this reads: it is a fact about the SELECT, not a guess from
+    the expression, whose type is not always resolved at this point.
+    """
+    for case in stmt.cases:
+        for sel in case.selectors:
+            if sel.is_default:
+                continue
+            for bound in (sel.low, sel.high):
+                if getattr(bound, 'lit_type', None) == 'CHARACTER':
+                    return True
+    return False
+
+
 def _has_open_range_selector(stmt: HirSelectCase) -> bool:
     """Check if any case selector has open range (low is None or high is None).
 
@@ -2915,14 +2934,27 @@ def _lower_select_case_as_if_chain(stmt: HirSelectCase, expr_obj: CppExpression,
                                    hu: HirUnit, ctx: LowerContext, declared: Dict[str, Any],
                                    call_lowerer: Optional[Callable[[HirCall, LowerContext], Optional[List[CppStatement]]]] = None,
                                    flow_info: Optional[Dict[Any, Any]] = None) -> List[CppStatement]:
-    """Lower SELECT CASE with open ranges to if-else chain.
+    """Lower a SELECT CASE with no C++ switch equivalent to an if-else chain.
 
-    Fortran ``SELECT CASE`` supports open ranges like ``(: H)`` (<= H)
-    and ``(L :)`` (>= L) that have no C++ switch equivalent, so we
-    emit an if-else chain instead.
+    Two shapes have none, and both arrive here:
+
+      * open ranges like ``(: H)`` and ``(L :)`` — not expressible as C++
+        switch case labels;
+      * a CHARACTER selector — a C++ switch requires an integral controlling
+        expression, and Fortran's SELECT CASE does not.
     """
     temp_name = "_f2c_sw_val"
-    temp_type = CppFundamentalType(F2C_INTEGER_CTOR, ctx.int_width)
+    # The temporary takes the SELECTOR's type, not INTEGER: a CHARACTER
+    # select compares trimmed strings, and declaring the temp `f2c_i4` made
+    # `f2c_i4 == "-o"` a comparison between distinct pointer types.
+    #
+    # `auto` rather than a named type because the CHARACTER form's C++ type
+    # is whatever the expression produced (`f2c::fstring<N>`, a
+    # `common_ref<...>`, `std::string` from `trim`), and the expression is
+    # already lowered — deduction is exact where a lookup table would be a
+    # second opinion.
+    temp_type = (CppFundamentalType("auto", 0) if _selects_on_character(stmt)
+                 else CppFundamentalType(F2C_INTEGER_CTOR, ctx.int_width))
     temp_decl = CppVarDecl(name=temp_name, type=temp_type, init_expr=expr_obj)
     expr_ref = CppVariableRef(name=temp_name)
 
@@ -2963,7 +2995,7 @@ def _lower_hir_select_case(stmt: HirSelectCase, hu: HirUnit, ctx: LowerContext, 
     if expr_obj is None:
         return None
 
-    if _has_open_range_selector(stmt):
+    if _has_open_range_selector(stmt) or _selects_on_character(stmt):
         return _lower_select_case_as_if_chain(
             stmt, expr_obj, hu, ctx, declared, call_lowerer, flow_info)
 

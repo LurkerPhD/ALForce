@@ -187,9 +187,20 @@ class CompileEntry:
     """One translation unit: the standard four fields plus the superset."""
 
     directory: str
+    #: The command line, as the standard format spells it.  A database MAY
+    #: spell it as ``arguments`` instead and a protocol is a SUPERSET of that
+    #: format, so a reader that takes one spelling and refuses the other is
+    #: not a superset of anything.  Empty here means "the arguments carry it";
+    #: a caller that needs a command line asks :meth:`command_line`.
     command: str
     file: str
     output: str = ''
+    #: The command line as an ARGUMENT VECTOR, when the database spells it
+    #: that way.  Kept as written rather than joined into ``command`` on the
+    #: way in: an argument with a space in it is one argument here and two
+    #: after a join, and re-splitting to find out which was meant is exactly
+    #: the guessing the standard format exists to avoid.
+    arguments: tuple[str, ...] = ()
     #: The extension-independent identity; see :func:`canonical_stem`.
     stem: str = ''
     #: Fortran modules this unit DEFINES.  A converted unit defines none,
@@ -213,9 +224,19 @@ class CompileEntry:
         # spelling for a stem" holds for only one of the two ways in.
         object.__setattr__(self, 'stem', canonical_stem(self.stem))
 
+    def command_line(self) -> str:
+        """The command as one line, whichever way it was spelled."""
+        if self.command:
+            return self.command
+        import shlex
+        return shlex.join(self.arguments)
+
     def to_json(self) -> dict:
-        out: dict = {'directory': self.directory, 'command': self.command,
-                     'file': self.file}
+        out: dict = {'directory': self.directory, 'file': self.file}
+        if self.command:
+            out['command'] = self.command
+        elif self.arguments:
+            out['arguments'] = list(self.arguments)
         if self.output:
             out['output'] = self.output
         if self.stem:
@@ -232,13 +253,22 @@ class CompileEntry:
 
     @classmethod
     def from_json(cls, d: dict) -> 'CompileEntry':
-        missing = [k for k in ('directory', 'command', 'file')
-                   if not d.get(k)]
+        # The standard format allows EITHER ``command`` (a string) or
+        # ``arguments`` (a vector), and a protocol is its superset — so both
+        # are read here.  Refusing the vector spelling made the reader reject
+        # a file it claims to be a superset of, which is how the
+        # per-file-flags test went from passing to dead.
+        args = tuple(str(a) for a in (d.get('arguments') or ()))
+        if not d.get('command') and not args:
+            raise ProtocolError(
+                f'compile entry has neither command nor arguments: {d!r}')
+        missing = [k for k in ('directory', 'file') if not d.get(k)]
         if missing:
             raise ProtocolError(
                 f'compile entry missing {", ".join(missing)}: {d!r}')
         return cls(
-            directory=d['directory'], command=d['command'], file=d['file'],
+            directory=d['directory'], command=d.get('command') or '',
+            arguments=args, file=d['file'],
             output=d.get('output') or '',
             stem=canonical_stem(d.get('stem') or ''),
             provides=tuple(d.get('provides') or ()),
@@ -254,7 +284,7 @@ class CompileEntry:
         consumer that only understands the standard format reads these and
         ignores the rest.
         """
-        return {'directory': self.directory, 'command': self.command,
+        return {'directory': self.directory, 'command': self.command_line(),
                 'file': self.file, 'output': self.output}
 
 

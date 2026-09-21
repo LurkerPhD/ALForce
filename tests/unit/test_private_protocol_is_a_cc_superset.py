@@ -235,3 +235,42 @@ def test_the_placeholder_check_skips_escape_pairs(tmp_path):
     assert check_tree_invariant('a$$b') is None
     assert check_tree_invariant(f'{TREE}/x') is None
     assert check_tree_invariant('a$b') is not None
+
+
+def test_the_ARGUMENTS_spelling_of_a_command_is_accepted(tmp_path):
+    """A compile database may spell the command line as a vector.
+
+    That is the standard format's other legal spelling, and a protocol is
+    its superset — so refusing it makes the reader reject a file it claims
+    to describe.  Measured: `resolve()` reading the protocol through
+    `Protocol.load` refused `gap_compile_commands_per_file`'s checked-in
+    protocol, and four configurations of the smallest test in the suite
+    went from passing to dead.
+
+    The vector is KEPT as a vector rather than joined on the way in: an
+    argument containing a space is one argument here and two after a join.
+    """
+    from src.private_protocol import CompileEntry
+
+    entry = CompileEntry.from_json({
+        'directory': '/tmp', 'file': '/tmp/a.f90', 'output': '/tmp/a.o',
+        'arguments': ['gfortran', '-c', '/tmp/a.f90', '-o', '/tmp/a.o'],
+        'stem': 'a', 'variant': 'fortran'})
+    assert entry.command == ''
+    assert entry.arguments[0] == 'gfortran'
+    assert entry.command_line() == 'gfortran -c /tmp/a.f90 -o /tmp/a.o'
+
+    # An argument with a space stays ONE argument through a round trip.
+    spaced = CompileEntry.from_json({
+        'directory': '/tmp', 'file': '/tmp/a.f90',
+        'arguments': ['gfortran', '-I/tmp/a b', '-c', '/tmp/a.f90']})
+    assert spaced.to_json()['arguments'][1] == '-I/tmp/a b'
+
+    back = CompileEntry.from_json(spaced.to_json())
+    assert back.arguments == spaced.arguments
+
+
+def test_an_entry_with_neither_command_nor_arguments_is_refused():
+    from src.private_protocol import CompileEntry
+    with pytest.raises(ProtocolError):
+        CompileEntry.from_json({'directory': '/tmp', 'file': '/tmp/a.f90'})

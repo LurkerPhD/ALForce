@@ -633,7 +633,7 @@ def to_cpp(proto: Protocol, pair: str, cfg: Deployment) -> Mapping:
         cpp_source = converted_source_for(entry.file, cfg, entry.directory)
         cpp_output = object_path_for(cpp_source, cfg)
         command, dropped_here = _rewrite_command(
-            entry.command, cpp_source, cpp_output, cfg, table,
+            entry.command_line(), cpp_source, cpp_output, cfg, table,
             extra_defines=_defines_of(entry.preprocess))
         dropped.extend(dropped_here)
 

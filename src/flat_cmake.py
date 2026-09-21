@@ -423,7 +423,7 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
                      f'"{_cmake_string(_expand(e.file, tree))}")')
 
     for stem, e in sorted(selection.entries.items()):
-        flags = flags_from_command(e.command, e.file)
+        flags = flags_from_command(e.command_line(), e.file)
         if flags:
             # Each flag expanded, then joined as a CMake LIST.  Joined with
             # spaces inside one quoted argument they reach the compiler as a

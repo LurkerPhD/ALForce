@@ -7235,3 +7235,61 @@ lapack 系(含 superlu/metis/GKlib),570 个是它们的 64 位生成源。
    判据在依赖图上。先找"哪个结构定义了这件事",再写比较。
 3. **用户比我快。** "lapack 为什么要排除 64?它就是一个 .f 生成了两个 .f 最后进构建吧?"
    —— 一句话包含了正确答案。我的前缀规则连"它是本体生成的"这个基本事实都没验证。
+
+## R94-1 — 范围本是 skill 的事实,我把它算在了消费端
+
+R94 第一版把 `own_sources` 挂在 config 上:读 `corpus_root`,`overlay` 映射,再比路径。
+**这是架构错误**,而且 skill 的契约早就写明了:
+
+> You are producing one artifact: a **private protocol**. Everything downstream
+> reads that file and nothing else about the project.
+
+范围(哪些单元是语料自己的代码)是**关于项目的事实**,而"建立关于项目的事实"正是
+skill 存在的理由。让消费端拿 config 再推一遍,等于一份事实两个推导方——MYSTRAN
+两次被判错(第一次 0/3106,第二次误伤 LAPACK 3489)都出自这个结构。
+
+### 判据:读工程自己的声明
+
+skill 现在读到的是工程**自己的话**,分两级:
+
+| 来源 | 语义 |
+|---|---|
+| `git config -f <checkout>/.gitmodules --get-regexp '^submodule\..*\.path$'` | 工程显式声明 vendor 的目录 |
+| `<build>/CMakeCache.txt` 的 `<Name>_SOURCE_DIR` | 顶层构建实际拉进来的子项目(`CMAKE_HOME_DIRECTORY` 是工程自己) |
+
+checkout 够得到,因为 skill **就是把它构建出来的那个流程**;构建树是兜底(树被单独
+capture 时的同一答案)。
+
+然后沿生成关系做**闭包**:由 vendored 单元生成的单元也属于那个库。
+
+### 被实测否决的四个信号(全部试过,全部错)
+
+1. **"编进归档 = 三方"** —— `liblapack.a` 的 4373 个成员**就是 LAPACK 自己的代码**。
+   这条把一个"本身就是库"的语料整体判成外人。
+2. **exe 成员 vs archive 成员** —— LAPACK 不相交,MYSTRAN **相交**(vendored
+   SuperLU 的 host 代码 `c_fortran_dgssv.c` 两边都有)。
+3. **对象输出路径 / include flags / 源码里的 `add_subdirectory`** —— MYSTRAN 把自己的
+   `Source/` 和 vendored `submodules/` 编进**同一个** `CMakeFiles/mystran.dir/`,
+   同一个 `-J` 模块目录。
+4. **嵌套 `project()`** —— LAPACK 自己的 `INSTALL/` 也有一个。
+
+四个都是"形状/位置"信号,而归属是**来源**问题。这正是 R93-2 与 R94 的同一个教训
+的第三次出现:判据必须是"它是谁",而"它是谁"一直有权威记录。
+
+### 关于 `64` 的说明(用户的判据,我验证了)
+
+用户:"至于什么 64 不 64,只要它参与了构建就应该有,根本不需要特殊处理。"
+实测成立:规则里**没有一处提到后缀**。`*_64` 只是普通单元,归属由**生成它的输入**
+决定 —— MYSTRAN 的源自 `submodules/lapack`(走),LAPACK 的源自自己 `BLAS/SRC`(留)。
+一个单元只要参与构建就是语料的一部分,除非工程声明它不是。
+
+### 结果
+
+| 语料 | 协议单元 | `own_roots` | 转换 |
+|---|---|---|---|
+| MYSTRAN | 3349 | `('src_overlay/Source',)` | **1964** |
+| LAPACK | 6794 | `()` | **6794** |
+| NASTRAN | 1830 | `()` | **1830** |
+
+`own_roots` 为空 = **不缩小**(工程不 vendor 就不声明),不是"什么都不转"。
+三个协议重生成后逐字对拍:唯一变化的字段就是 `own_roots`。

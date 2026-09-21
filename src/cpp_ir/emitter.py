@@ -1363,8 +1363,22 @@ def emit_common_blocks_header(common_blocks: list) -> str:
     for cb in common_blocks:
         sym = cb.cpp_name
         sz = cb.size or 8
+        # A block whose storage symbol is also a PROCEDURE symbol in this
+        # project cannot be declared in a TU that defines that procedure: one
+        # translation unit cannot hold two entities with one linker name, and
+        # the C++ declaration alone already conflicts ("redeclared as
+        # different kind of entity").  NASTRAN-95 has `SUBROUTINE DRWAXS`
+        # (mds/nastplot.f) and `COMMON /DRWAXS/` (bd/plotbd.f and others) —
+        # legal Fortran, which keeps the two namespaces apart, and never a
+        # problem for gfortran because it never puts both in one TU.
+        #
+        # The guard lets such a TU opt out (see CppUnit.common_skip) while
+        # every other TU keeps the declaration.  Fortran's `SUBROUTINE DRWAXS`
+        # does not declare that COMMON, so opting out costs it nothing.
+        lines.append(f"#ifndef F2C_SKIP_COMMON_{sym}")
         lines.append(f"    // COMMON /{cb.name}/ ({sz} bytes)")
         lines.append(f"    F2C_ATTR_COMMON char {sym}[{sz}];")
+        lines.append("#endif")
     lines.append("} // extern \"C\"")
     return "\n".join(lines)
 
@@ -1461,7 +1475,13 @@ def _emit_translation_header(tu: CppTranslationUnit, compiler: str, int_width: i
     lines.append('#include "runtime/common.h"')
     lines.append('#include "runtime/abi_mangle.h"')
     for inc in sorted(tu.cpp_includes):
-        if inc.startswith('"') or inc.startswith("<"):
+        if inc.startswith('!'):
+            # '!' marks a preprocessor line, not a header: the opt-out for a
+            # COMMON block whose storage symbol is also a procedure symbol in
+            # this file (see emit_common_blocks_header).  Sorting puts it
+            # before the `"..."` includes, which is where it must be.
+            lines.append(f"#define {inc[1:]}")
+        elif inc.startswith('"') or inc.startswith("<"):
             lines.append(f"#include {inc}")
         else:
             lines.append(f'#include "{inc}"')

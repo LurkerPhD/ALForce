@@ -587,6 +587,11 @@ class LowerToCppIRPass(Pass):
         self._temp_do_trip_counter: int = 0
         self._temp_char_ret_counter: int = 0
         self._temp_select_counter: int = 0
+        # file_id -> the ABI symbols of the procedures that file defines.
+        # Built once per run (lazily, on the first file lowered) for the
+        # COMMON/procedure name-collision opt-out; see
+        # _init_file_lowering_state.
+        self._proc_syms_by_file: Optional[Dict[str, Set[str]]] = None
 
         # ── Per-run PARAMETER index (see _params_by_file / _all_param_values_cached) ──
         # Every consumer below filters ``ctx.param_globals`` by the declaring
@@ -960,6 +965,7 @@ class LowerToCppIRPass(Pass):
         self._temp_do_trip_counter = 0
         self._temp_char_ret_counter = 0
         self._temp_select_counter = 0
+        self._proc_syms_by_file = None
 
         # ── Direct HIR lowering (ONLY path) ──
         hir_units = ctx.hir_units or None
@@ -1153,6 +1159,27 @@ class LowerToCppIRPass(Pass):
         local_commons_all = file_common_blocks
         if local_commons_all and '"common_blocks.h"' not in cpp_includes:
             cpp_includes.append('"common_blocks.h"')
+        # ...and opt OUT of any block whose storage symbol this file also
+        # uses as a PROCEDURE symbol.  Fortran keeps those namespaces apart
+        # (NASTRAN-95 has `SUBROUTINE DRWAXS` and `COMMON /DRWAXS/`, in
+        # different files) and one C++ translation unit cannot hold both, so
+        # the shared header would otherwise declare `char drwaxs_[48]` beside
+        # this file's `void drwaxs_(void*)`.  The file never declares that
+        # COMMON (Fortran would not compile it if it did), so skipping it
+        # costs nothing.  See emit_common_blocks_header.
+        from src.cpp_ir.emitter import emit_abi_func_name
+        block_syms = {cb.cpp_name for cb in (ctx.common_blocks_ir or [])}
+        if block_syms:
+            if self._proc_syms_by_file is None:
+                m: Dict[str, Set[str]] = {}
+                for hu in (ctx.hir_units or []):
+                    if hu.name:
+                        m.setdefault(hu.file_id, set()).add(
+                            emit_abi_func_name(hu.name))
+                self._proc_syms_by_file = m
+            for sym in sorted(self._proc_syms_by_file.get(file_id, ())):
+                if sym in block_syms:
+                    cpp_includes.append(f'!F2C_SKIP_COMMON_{sym}')
         struct_defs = list(ctx.struct_defs.get(file_id, []))
         # Derived-type struct bodies whose defining module stays native
         # Fortran: the using unit's .h must re-emit them (there is no native

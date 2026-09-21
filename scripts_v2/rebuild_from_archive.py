@@ -73,7 +73,13 @@ HISTORY = ROOT / 'benchmarks' / 'history'
 # "build this state of this corpus" and "what corpus is this" — both of which
 # are that description, not code.
 BUILD_DRIVER = ROOT / 'scripts_v2' / 'edd' / 'generic_builder.py'
-CONFIG = ROOT / 'f2c_mystran.json'
+#: The config each archived corpus is described by.  Read from here rather
+#: than hardcoded: the driver is generic, so a `--project nastran` that kept
+#: MYSTRAN's config would build NASTRAN from MYSTRAN's protocol — a wrong
+#: binary or a confusing failure, in the tool you reach for when something is
+#: already wrong.
+CORPUS_CONFIG = {'mystran': ROOT / 'f2c_mystran.json',
+                 'nastran': ROOT / 'f2c_nastran95.json'}
 
 
 def _fail(msg: str) -> None:
@@ -376,7 +382,7 @@ def build(plan: dict, proj: str = 'mystran', jobs: int | None = None,
 
     cmd = [sys.executable, '-u', str(BUILD_DRIVER),
            '-b', str(build_dir),
-           '--config', str(CONFIG),
+           '--config', str(CORPUS_CONFIG.get(proj, CORPUS_CONFIG['mystran'])),
            '--mode', mode or 'release',
            '-j', str(jobs or (os.cpu_count() or 4)),
            '--project-root', plan['scratch'],

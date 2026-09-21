@@ -534,7 +534,12 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
         content = f.get('content')
         if not rel or content is None:
             continue
-        out_path = f'{tree}/{rel}'.replace('\\', '/')
+        # Written where CMake's own `file(COPY)` would have put it: the
+        # BINARY directory.  The tests reference these by paths spelled
+        # `CMAKE_CURRENT_BINARY_DIR` (see the re-rooting above), so writing
+        # them to the source tree puts them one level away from every reader
+        # — and the failure is a test that cannot find its input file.
+        out_path = '${CMAKE_CURRENT_BINARY_DIR}/' + rel.replace('\\', '/')
         # A CMake BRACKET argument, because the content is source code: quotes,
         # semicolons and backslashes all survive it with no escaping at all.
         # The delimiter carries as many `=` as it takes for its own closing
@@ -544,6 +549,17 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
         eq = ''
         while f']{eq}]' in content:
             eq += '='
+        # `file(WRITE)` does not create directories, and a registration
+        # whose working directory does not exist is "Failed to change
+        # working directory" rather than a missing file — the error names
+        # the directory and not what would have been in it.
+        parent = str(Path(out_path.replace('${CMAKE_CURRENT_BINARY_DIR}',
+                                           '.'))).replace('\\', '/')
+        parent = parent.rsplit('/', 1)[0]
+        if parent and parent != '.':
+            lines.append('')
+            lines.append(f'file(MAKE_DIRECTORY '
+                         f'"${{CMAKE_CURRENT_BINARY_DIR}}/{parent[2:]}")')
         lines.append('')
         lines.append(f'file(WRITE "{_cmake_string(out_path)}" '
                      f'[{eq}[{content}]{eq}])')
@@ -553,10 +569,80 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
         lines.append('')
         lines.append('# The corpus\'s own test registrations, from the protocol.')
         lines.append('enable_testing()')
+        # `${TREE}` means two different things to a test command, and the
+        # difference only shows when the build is out-of-source:
+        #
+        #   * a path under `<tree>/bin` names a product THIS generator makes,
+        #     and it lands where the generator puts it;
+        #   * every other path was written relative to the CAPTURE build's
+        #     BINARY directory (the project's CMakeLists spells them with
+        #     `CMAKE_CURRENT_BINARY_DIR`), which is `<tree>` only when the
+        #     build is configured in place.
+        #
+        # The reference trees are in-source, which is why `${TREE}` alone
+        # looked right — and why the generated tree failed with
+        # `Failed to change working directory to <tree>/TESTING` when its
+        # registrations pointed at `<tree>/build/TESTING`.  Spelling the
+        # second kind as `${CMAKE_CURRENT_BINARY_DIR}` makes them follow the
+        # configure directory, which is what they meant all along.
+        bin_prefix = f'{str(tree).replace(chr(92), "/")}/bin/'
+
+        tree_prefix = str(tree).replace('\\', '/') + '/'
+
+        def _rebase(path: str) -> str:
+            """*path*, re-rooted to the configure directory when it is ours."""
+            norm = path.replace('\\', '/').rstrip('/')
+            if norm.startswith(bin_prefix):
+                return path               # this generator's own product
+            if norm == str(tree).replace('\\', '/').rstrip('/'):
+                # The tree root ITSELF — LAPACK's summary test runs there.
+                # A prefix test with a trailing separator misses it, and the
+                # miss is silent: the registration keeps an absolute path to
+                # the SOURCE tree, where the results are not.
+                return '${CMAKE_CURRENT_BINARY_DIR}'
+            if norm.startswith(tree_prefix):
+                return '${CMAKE_CURRENT_BINARY_DIR}/' + norm[len(tree_prefix):]
+            return path
+
+        def _test_path(text: str) -> str:
+            # The tree placeholder can sit INSIDE an argument rather than at
+            # its start: `-DOUTPUT=${TREE}/TESTING/dec.out`.  Testing the
+            # whole token against a prefix therefore matches the bare paths
+            # and misses every `-D`, which is most of them — measured, 0 of
+            # 196 re-rooted.
+            spelled = expand_tree(_cmake_string(str(text)), tree)
+            head, sep, value = spelled.partition('=')
+            if sep and value.startswith('/'):
+                return head + '=' + _rebase(value)
+            return _rebase(spelled)
+
+        # A registration whose WORKING_DIRECTORY does not exist fails with
+        # "Failed to change working directory" — which names the directory
+        # and not the test, so it is worth creating them all up front.  The
+        # project's own CMakeLists gets them as a side effect of building
+        # there; a generated build has to say so.
+        # Every directory a test WRITES into, as well as the one it runs in.
+        # The suite's aggregator (`lapack_testing.py`) discovers its inputs by
+        # walking `<TESTING>/EIG`, `/LIN`, `/MATGEN`, so a directory that the
+        # drivers would have created by writing into it has to exist before
+        # the aggregator looks — otherwise it reports "testing directory
+        # TESTING not found" and the whole run reads as a failure while 214 of
+        # 215 tests passed.
+        out_dirs: set[str] = set()
+        for t in tests:
+            for arg in (t.get('command') or ()):
+                head, sep, value = _test_path(str(arg)).partition('=')
+                if sep and head.startswith('-DOUTPUT') and value:
+                    out_dirs.add(str(Path(value).parent))
+        wd_dirs = {
+            _test_path(str(t.get('working_directory')))
+            for t in tests if t.get('working_directory')} | out_dirs
+        for wd in sorted(wd_dirs):
+            if wd.startswith('${CMAKE_CURRENT_BINARY_DIR}'):
+                lines.append(f'file(MAKE_DIRECTORY "{_cmake_string(wd)}")')
         for t in tests:
             name = _cmake_string(str(t.get('name') or ''))
-            command = [expand_tree(_cmake_string(str(c)), tree)
-                       for c in (t.get('command') or ())]
+            command = [_test_path(c) for c in (t.get('command') or ())]
             if not name or not command:
                 continue
             lines.append(f'add_test(NAME "{name}" COMMAND '
@@ -565,7 +651,7 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
             wd = t.get('working_directory')
             if wd:
                 props.append(
-                    f'WORKING_DIRECTORY "{expand_tree(_cmake_string(str(wd)), tree)}"')
+                    f'WORKING_DIRECTORY "{_test_path(wd)}"')
             deps = t.get('depends') or []
             if deps:
                 joined = ';'.join(str(d) for d in deps)

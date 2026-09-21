@@ -65,12 +65,34 @@ def test_a_protocol_with_tests_registers_them(tmp_path):
 
 
 def test_the_registration_is_respelled_against_THIS_tree(tmp_path):
-    """A replay must register its OWN artifacts, not the captured tree's."""
+    """`${TREE}` means two things to a registration, and they differ.
+
+    A path under `<tree>/bin` names a product THIS generator makes, so it
+    stays where the generator puts it.  Every other path was written relative
+    to the CAPTURE build's BINARY directory — the project spells them with
+    `CMAKE_CURRENT_BINARY_DIR` — which is `<tree>` only when the build is
+    configured in place.  The generated build configures to `<tree>/build`,
+    so spelling the second kind absolutely pointed every working directory
+    one level away from where the results are: measured,
+    `Failed to change working directory to <tree>/TESTING`.
+    """
     text = _generate(tmp_path, _proto(_TESTS))
     t = tmp_path / 't'
-    assert f'-DTEST={t}/bin/xeigtstd' in text
-    assert f'WORKING_DIRECTORY "{t}/TESTING"' in text
+    assert f'-DTEST={t}/bin/xeigtstd' in text          # this build's product
+    assert 'WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/TESTING"' in text
     assert TREE not in text, 'the placeholder survived into the build'
+    assert f'WORKING_DIRECTORY "{t}/TESTING"' not in text
+
+
+def test_the_tree_root_itself_rebases(tmp_path):
+    """LAPACK's summary test runs IN the tree root.
+
+    A prefix test with a trailing separator misses it, and the miss is
+    silent: the registration keeps an absolute path to the SOURCE tree,
+    where the results are not.
+    """
+    text = _generate(tmp_path, _proto(_TESTS))
+    assert 'WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"' in text
 
 
 def test_a_dependency_list_is_emitted_as_one(tmp_path):
@@ -132,10 +154,13 @@ def test_the_files_the_tests_read_are_written_out(tmp_path):
     `generated_inputs`.
     """
     text = _generate(tmp_path, _proto_with_support())
-    t = tmp_path / 't'
     assert text.count('file(WRITE') == 2
-    assert f'file(WRITE "{t}/TESTING/dec_64.in"' in text
-    assert f'file(WRITE "{t}/lapack_testing.py"' in text
+    # Written where CMake's own `file(COPY)` would have put them: the BINARY
+    # directory.  The registrations reference them by paths spelled
+    # `CMAKE_CURRENT_BINARY_DIR`, so writing them to the source tree puts
+    # them one level away from every reader.
+    assert 'file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/TESTING/dec_64.in"' in text
+    assert 'file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/lapack_testing.py"' in text
 
 
 def test_a_bracket_argument_carries_the_content_unescaped(tmp_path):

@@ -87,6 +87,9 @@ PER_TEST_TIMEOUT = 60
 # "  --> ALL PRECISIONS         5444421          0   (0.00%)          0   (0.00%)"
 # The `--> ` prefix is optional because both spellings occur: per-precision
 # rows have none, the section total carries it.
+#: ctest -V prefixes each output line of a test with ``<test-number>: ``.
+_RE_CTEST_PREFIX = re.compile(r'^\s*\d+:\s?')
+
 _RE_SUMMARY_ROW = re.compile(
     r"^\s*(?:-->\s*)?"
     r"(REAL|DOUBLE PRECISION|COMPLEX16|COMPLEX|ALL PRECISIONS|ALL PRECISION)"
@@ -144,6 +147,11 @@ def parse_summary(text: str) -> tuple[dict, dict]:
     lapack, blas = _counts(), _counts()
     section = None
     for line in text.splitlines():
+        # ctest -V prefixes every line of a test's output with `<n>: `, so a
+        # pattern anchored at the line start matches nothing and every count
+        # reads 0 — a verdict with no checks behind it.  The prefix is
+        # ctest's, not the suite's, and it is stripped here.
+        line = _RE_CTEST_PREFIX.sub('', line)
         m = _RE_SECTION.match(line.strip())
         if m:
             section = m.group(1).lower()
@@ -179,6 +187,11 @@ def _ok_from(lap: dict, blas: dict, passed: int, failed: int) -> bool:
     return (
         failed == 0
         and passed > 0
+        # The table must actually have been READ.  Without this a run whose
+        # output never reached the parser is green on every count it could
+        # not see — a verdict with no checks behind it, which is the one
+        # shape a self-verifying corpus must never accept.
+        and lap["run"] > 0 and blas["run"] > 0
         and lap["numerr"] == 0 and lap["otherr"] == 0
         and blas["numerr"] == 0 and blas["otherr"] == 0
     )
@@ -187,8 +200,13 @@ def _ok_from(lap: dict, blas: dict, passed: int, failed: int) -> bool:
 def run_suite(build_dir: Path, jobs: int, test_pattern: str | None,
               timeout: int, verbose: bool) -> tuple[dict, str]:
     """Run ctest in *build_dir*; return ``(result_dict, raw_output)``."""
-    cmd = ["ctest", "-j", str(jobs), "--output-on-failure",
-           "--timeout", str(timeout)]
+    # `-V`, not `--output-on-failure`.  The suite's verdict is its OWN
+    # aggregate table, which the SUMMARY test prints to stdout — and
+    # `--output-on-failure` forwards a test's output only when it FAILED, so
+    # on a green run the table never reaches this parser and every count
+    # reads 0.  Measured: 215/215 passed with `lapack_run: 0`, i.e. a verdict
+    # with no checks behind it.
+    cmd = ["ctest", "-j", str(jobs), "-V", "--timeout", str(timeout)]
     if test_pattern:
         cmd += ["-R", test_pattern]
     started = time.monotonic()
@@ -310,13 +328,32 @@ def main() -> int:
         print("selftest:", "PASS" if ok else "FAIL")
         return 0 if ok else 1
 
-    if not (args.build_dir / "CTestTestfile.cmake").exists():
-        print(f"no CTest registration in {args.build_dir} — build first with "
+    # WHERE the registrations are depends on how the tree was configured, and
+    # the two arrangements in use are both legitimate:
+    #
+    #   in-source      — the project's own build (and the reference tree)
+    #                    configures in place, so CTestTestfile.cmake is in the
+    #                    tree root;
+    #   out-of-source  — the generated build runs `cmake -S <tree> -B
+    #                    <tree>/build`, so the registrations are one level
+    #                    down.
+    #
+    # Looking only at the root found the generated tree unregistered and told
+    # the operator to "build first" a tree that was already built — the
+    # build had succeeded, 7045/7045 objects linked, and the message named
+    # the wrong problem.
+    root = args.build_dir
+    if not (root / "CTestTestfile.cmake").exists() \
+            and (root / "build" / "CTestTestfile.cmake").exists():
+        root = root / "build"
+    if not (root / "CTestTestfile.cmake").exists():
+        print(f"no CTest registration in {args.build_dir} or "
+              f"{args.build_dir}/build — build first with "
               f"scripts_v2/edd/generic_builder.py --config f2c_lapack.json "
               f"-b {args.build_dir}")
         return 2
 
-    result, out = run_suite(args.build_dir, args.jobs, args.test,
+    result, out = run_suite(root, args.jobs, args.test,
                             args.timeout, args.verbose)
 
     if args.json:

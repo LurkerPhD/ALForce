@@ -99,15 +99,12 @@ def test_a_config_with_a_protocol_gets_the_generic_builder(cfg):
     assert isinstance(b, GenericBuilder)
 
 
-def test_a_config_with_only_a_build_script_keeps_its_own_module(tmp_path,
-                                                               monkeypatch):
-    """The transition path stays live until the last corpus is onboarded."""
+def test_a_config_with_no_protocol_is_refused(tmp_path):
+    """There is no second arm: the corpus's own module is deleted, so a
+    config that describes its build as nothing is an error, not a fallback."""
     from scripts_v2.edd import builder_seam
-    sentinel = object()
-    monkeypatch.setattr(builder_seam.cfg_mod, 'import_builder',
-                        lambda c: sentinel)
-    assert builder_seam.builder_for({'build_script': 'x.py'},
-                                    target_dir=tmp_path) is sentinel
+    with pytest.raises(SystemExit):
+        builder_seam.builder_for({'build_script': 'x.py'}, target_dir=tmp_path)
 
 
 def test_declares_protocol_is_the_one_question(cfg):

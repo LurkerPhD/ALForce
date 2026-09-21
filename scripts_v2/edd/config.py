@@ -5,12 +5,12 @@ plus ``tree_root`` for its ``${TREE}`` placeholder) and the deployment facts
 a protocol cannot: ``target_dir`` / ``benchmark_script`` / ``setup_script`` /
 ``fc`` / ``pipeline_args`` / ``include_dirs`` / ``jobs``.  The v1 keys
 ``source_dirs`` and ``build_script`` are gone — a directory scan cannot say
-what the build compiles, and the per-corpus builders were replaced by the
-protocol-driven one.
+what the build compiles, and a corpus's own Python build module is no longer
+how anything is built (``edd/builder_seam.py`` -> ``generic_builder``, from
+the protocol alone).
 """
 
 
-import importlib
 import json
 import subprocess
 import sys
@@ -68,14 +68,14 @@ def load_config(config_path: Path, *,
 
     *resolve_plan_now*: resolve the corpus plan as part of loading.  That is
     the right default — every driver reads the plan and nothing after the
-    front end re-parses the config.  It is also EARLY: for a corpus whose
-    plan comes from a compile database (LAPACK), the database is a build
-    artifact that does not exist until the reference build has run, so a
-    caller that builds before it converts passes ``False`` and resolves
-    later via :func:`ensure_plan`.  Ordering is the whole point, hence an
-    explicit switch rather than a silent fallback: a consumer that resolves
-    from the raw config is one that will eventually disagree with the front
-    end about the plan.
+    front end re-parses the config.  It is also EARLY: the plan is read from
+    the corpus's private protocol, and a flow that rebuilds a purged
+    ``build_<corpus>`` needs its setup to have produced that protocol first,
+    so a caller that runs before its inputs exist passes ``False`` and
+    resolves later via :func:`ensure_plan`.  Ordering is the whole point,
+    hence an explicit switch rather than a silent fallback: a consumer that
+    resolves from the raw config is one that will eventually disagree with
+    the front end about the plan.
     """
     if not config_path.exists():
         log.action(f"config not found: {config_path}", action=Action.ERROR)
@@ -145,47 +145,20 @@ def resolve_script(path_str: str, cfg: dict) -> Path:
 
 
 # ── External scripts ──────────────────────────────────────────
-# The build-script contract.  A corpus supplies these; the harness uses them
-# and knows nothing else about the corpus.  Checked at import so a corpus that
-# is missing one fails here, by name, instead of at some later call site.
+# The builder contract.  Every corpus described by a protocol gets the SAME
+# implementation (`edd/generic_builder.py`), so this is no longer a checklist
+# a corpus's Python module is validated against nor a fallback loader — the
+# three per-corpus builder modules are deleted.  It is kept as the NAMES the
+# generic builder exports, and the tests that pin its one signature read it
+# here rather than restating the list.
 #
 # ``_stem_compiled_as_cpp`` answers "did this stem actually build from its
-# .cpp in THIS tree?" — the question the false-clean guard asks.  It belongs
-# to the corpus because the answer depends on that corpus's build layout: a
-# CMake overlay (MYSTRAN), a source overlay with a different directory name
-# (LAPACK uses src_overlay/SRC, not src_overlay/Source), hand-written
-# Makefiles over mis/mds/bd (NASTRAN-95).  The harness cannot guess it, and
-# a hardcoded guess silently answers "not applicable -> verified" for every
-# corpus whose layout differs.
+# .cpp in THIS tree?" — the question the false-clean guard asks.  The answer
+# depends on the corpus's build layout, which the generic builder reads from
+# the layout the protocol describes rather than from a per-corpus module.
 BUILDER_CONTRACT = ('BINARY_NAME', '_get_flags', '_setup_build_dir',
                     '_build_fort', '_build_mixed', '_regenerate_makefiles',
                     '_stem_compiled_as_cpp')
-
-
-def import_builder(cfg: dict):
-    """Import the build script module from cfg['build_script'].
-
-    Contract: the module must export every name in :data:`BUILDER_CONTRACT`.
-    A missing one is an error naming the corpus module and the gap — it is
-    NOT defaulted.  (This used to fall back to ``BINARY_NAME = 'nastran'``,
-    a corpus name baked into the generic loader: a new corpus that forgot to
-    declare its binary silently inherited NASTRAN's and failed much later,
-    pointing at the wrong file.)
-    """
-    script = cfg.get('build_script')
-    if not script:
-        log.action("config must specify 'build_script'", action=Action.ERROR)
-        sys.exit(1)
-    script_path = resolve_script(script, cfg)
-    sys.path.insert(0, str(script_path.parent))
-    mod = importlib.import_module(script_path.stem)
-    missing = [n for n in BUILDER_CONTRACT if not hasattr(mod, n)]
-    if missing:
-        log.action(f"build script {script_path.name} does not implement the "
-                   f"builder contract — missing: {', '.join(missing)}",
-                   action=Action.ERROR)
-        sys.exit(1)
-    return mod
 
 
 def benchmark_script_path(cfg: dict) -> Path:

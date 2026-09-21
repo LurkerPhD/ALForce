@@ -71,15 +71,35 @@ def _parse_error_tag(fail_details: str, bc) -> str:
 
 def advance_next(stem_status: dict[str, str], build_curr: Path,
                  dep_order=None, deps=None) -> str | None:
-    """Mark the first ready TODO stem as WIP, delete stale .o, return key."""
+    """Mark the first ready TODO stem as WIP, delete its stale object, return key."""
     key = _eligible_key(stem_status, dep_order, deps,
                         include_wip=False, allow_fallback=False)
     if key is None:
         return None
     stem_status[key] = st.STATE_WIP
-    sd, fn = key.split('/', 1)
-    (build_curr / sd / f'{Path(fn).stem}.o').unlink(missing_ok=True)
+    _remove_stem_objects(build_curr, key)
     return key
+
+
+def _remove_stem_objects(build_curr: Path, key: str) -> None:
+    """Delete the objects a stem could have produced, wherever they are.
+
+    The stem's own object spelling is `generic_builder`'s
+    (``_stem_object_names``); this finds them by NAME under the build tree
+    rather than at a path built from the corpus's directory layout.  It used
+    to unlink ``build_curr/<dir>/<stem>.o`` — NASTRAN-95's old layout — which
+    under the flat build is a path that does not exist, and ``missing_ok``
+    swallowed it, so the step silently did nothing.
+    """
+    from .generic_builder import _stem_object_names
+    from src.private_protocol import canonical_stem
+    names = set(_stem_object_names(key)) | {f'{canonical_stem(Path(key).name)}.o'}
+    for name in names:
+        for f in build_curr.rglob(name):
+            try:
+                f.unlink()
+            except OSError:
+                pass
 
 
 def unconvertible_producers(stem_status: dict[str, str], deps) -> list[str]:

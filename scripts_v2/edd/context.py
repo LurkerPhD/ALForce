@@ -53,11 +53,9 @@ class EddContext:
         self.origin_dir = (instance_tree(self.target_dir, declared, mode)
                            if declared else self.target_dir / f'origin_{mode}')
 
-        # Tuning + builder.  The SEAM decides which builder, so a caller
-        # cannot tell whether this corpus is onboarded: a config that
-        # describes its build as data gets the generic implementation, and
-        # one that still carries a Python module keeps it until it is
-        # onboarded.  Reaching for `import_builder` here instead would make
+        # Tuning + builder.  The SEAM hands back the ONE builder every
+        # onboarded corpus uses — the generic implementation, from the
+        # corpus's protocol.  Reaching for a corpus module here would make
         # every call site corpus-specific again, which is how three builders
         # came to exist.
         self.tuning = cfg_mod.Tuning.load()

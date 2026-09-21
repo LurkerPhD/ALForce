@@ -1,24 +1,24 @@
 """The seam: hand a config's build duties to the right builder.
 
 `EddContext` used to reach straight for the corpus's own Python module.  It
-now asks this module for a builder, which answers one of two ways:
+now asks this module for a builder, which answers ONE way: the config
+declares a **private protocol** and gets the generic builder, which knows
+nothing about the corpus beyond the data it was onboarded with.
 
-* the config declares a **private protocol** — the generic builder, which
-  knows nothing about the corpus beyond the data it was onboarded with;
-* the config declares only a ``build_script`` — the corpus's own module, as
-  before.
-
-Both arms are live during the migration and the second is the transition
-path: it disappears when the last corpus is onboarded and its builder module
-is deleted.  One function decides, so a caller cannot tell which arm it got
-and the two cannot drift in what they promise.
+That is not a choice any more.  There used to be a second arm — a config
+that declared only a ``build_script`` kept the corpus's own module — and it
+was the transition path: it disappears when the last corpus is onboarded and
+its builder module is deleted.  All three corpora are onboarded and their
+modules are deleted, so the arm is gone.  A config with no ``protocol`` is
+REFUSED here, loudly, rather than falling back to a module that cannot exist.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from . import config as cfg_mod
+from . import log
+from .log import Action
 
 __all__ = ['builder_for', 'declares_protocol', 'layout_from_config']
 
@@ -26,9 +26,8 @@ __all__ = ['builder_for', 'declares_protocol', 'layout_from_config']
 def declares_protocol(cfg: dict | None) -> bool:
     """Does this config describe its build as DATA?
 
-    A protocol declaration is the new form.  Its presence is what separates
-    "onboarded" from "still carrying a Python builder", and it is asked here
-    rather than at each call site so the answer is one answer.
+    A protocol declaration is the only form now.  It is asked here rather
+    than at each call site so the answer is one answer.
     """
     return bool((cfg or {}).get('protocol'))
 
@@ -95,12 +94,16 @@ def layout_from_config(cfg: dict, *, target_dir: Path,
 def builder_for(cfg: dict, *, target_dir: Path, args=None):
     """The builder this config's build duties go to.
 
-    Protocol first: a config that describes its build as data gets the
-    generic implementation.  A config that does not keeps its own module
-    until it is onboarded.
+    A corpus that does not describe its build as data cannot be built.  The
+    refusal is a hard error rather than a fallback: the fallback was the
+    corpus's own Python module, and those are deleted, so a quiet fallback
+    would only produce a confusing failure later.
     """
-    if declares_protocol(cfg):
-        from .generic_builder import GenericBuilder
-        return GenericBuilder(layout_from_config(cfg, target_dir=target_dir,
-                                                 args=args))
-    return cfg_mod.import_builder(cfg)
+    if not declares_protocol(cfg):
+        log.action("config declares no 'protocol' — every corpus is described "
+                   "by its private protocol now (see "
+                   ".github/skills/onboard-corpus)", action=Action.ERROR)
+        raise SystemExit(1)
+    from .generic_builder import GenericBuilder
+    return GenericBuilder(layout_from_config(cfg, target_dir=target_dir,
+                                             args=args))

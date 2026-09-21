@@ -224,12 +224,11 @@ def test_benchmark_contract_does_not_know_any_corpus_name():
 
     Scoped to the benchmark contract (bench.py + bench_hooks.py): that is
     where this class of defect lives and where a new instance would appear.
-    Three other edd modules name corpora in code (config.import_builder's
-    BINARY_NAME fallback, gitguard's CRITICAL_PATHS, error_to_test_mods'
-    NASTRAN source guards).  Those are the same class in other subsystems and
-    are tracked separately — widening this guard to rglob('*.py') would fail
-    on pre-existing debt unrelated to the benchmark path rather than on a
-    regression here.
+    Two other edd modules name corpora in code (gitguard's CRITICAL_PATHS,
+    error_to_test_mods' NASTRAN source guards).  Those are the same class in
+    other subsystems and are tracked separately — widening this guard to
+    rglob('*.py') would fail on pre-existing debt unrelated to the benchmark
+    path rather than on a regression here.
     """
     import re
     from pathlib import Path as _P
@@ -262,55 +261,18 @@ def test_bench_hooks_default_is_the_convention_shape():
     assert hooks.parse_cpu('nothing here') is None
 
 
-# ── the builder contract is enforced, not defaulted ───────────
-def test_import_builder_requires_the_full_contract(tmp_path, monkeypatch):
-    """A corpus module missing a contract name fails here, by name.
-
-    It must NOT inherit a default.  The loader used to default a missing
-    BINARY_NAME to 'nastran' — one corpus's name inside the generic loader,
-    so a new corpus that forgot to declare its binary inherited NASTRAN's and
-    surfaced much later as a confusing wrong-file error.
-    """
-    from edd import config as cfg_mod
-    mod = tmp_path / 'build_partial.py'
-    mod.write_text('BINARY_NAME = "x"\n'
-                   'def _get_flags(mode): return ("-O2", "-O2")\n')
-    with pytest.raises(SystemExit):
-        cfg_mod.import_builder({'_config_dir': tmp_path,
-                                'build_script': str(mod)})
-
-
-def test_import_builder_accepts_a_complete_contract(tmp_path):
-    from edd import config as cfg_mod
-    mod = tmp_path / 'build_full.py'
-    # Every contract name, spelled exactly as the contract lists them, so a
-    # new contract entry fails here rather than in a corpus.
-    body = ['BINARY_NAME = "x"',
-            'def _get_flags(mode): return ("-O2", "-O2")',
-            'def _setup_build_dir(d, cpp_candidates_dir=None): pass',
-            'def _build_fort(d, jobs, fflags, clean=False): return True, ""',
-            'def _build_mixed(d, s, jobs, f, c, clean=False, incremental=False,'
-            ' cpp_candidates_dir=None): return True, ""',
-            'def _regenerate_makefiles(d, converted, fflags=None): pass',
-            'def _stem_compiled_as_cpp(d, stem, cpp_candidates=None):'
-            ' return True']
-    missing = [n for n in cfg_mod.BUILDER_CONTRACT
-               if not any(line.startswith(f'def {n}(') or
-                          line.startswith(f'{n} =') for line in body)]
-    assert not missing, f'the fixture below omits contract names: {missing}'
-    mod.write_text('\n'.join(body) + '\n')
-    got = cfg_mod.import_builder({'_config_dir': tmp_path,
-                                 'build_script': str(mod)})
-    assert got.BINARY_NAME == 'x'
-
-
-def test_every_shipped_corpus_satisfies_the_builder_contract():
+# ── the builder contract is the generic builder's ─────────────
+def test_every_shipped_corpus_builds_from_its_protocol():
     """Derived over the configs on disk, not a hand-kept list of names.
 
-    A new corpus config is covered the moment it is added.
+    A new corpus config is covered the moment it is added.  Each shipped
+    config must declare a ``protocol`` (the only way a corpus is built now)
+    that is actually there, and the builder the seam hands back must export
+    every :data:`BUILDER_CONTRACT` name.
     """
     import json as _json
     from edd import config as cfg_mod
+    from edd.builder_seam import builder_for
     root = Path(__file__).resolve().parents[2]
     configs = sorted(root.glob('f2c_*.json'))
     assert len(configs) >= 3, (
@@ -318,17 +280,17 @@ def test_every_shipped_corpus_satisfies_the_builder_contract():
     problems = []
     for c in configs:
         cfg = _json.loads(c.read_text())
-        if not cfg.get('build_script'):
+        if not cfg.get('protocol'):
+            problems.append(f'{c.name}: declares no protocol')
             continue
         cfg['_config_dir'] = root
-        try:
-            mod = cfg_mod.import_builder(cfg)
-        except SystemExit:
-            problems.append(f'{c.name}: import_builder rejected the module')
+        if not (root / cfg['protocol']).exists():
+            problems.append(f"{c.name}: protocol {cfg['protocol']} is not there")
             continue
-        missing = [n for n in cfg_mod.BUILDER_CONTRACT if not hasattr(mod, n)]
+        b = builder_for(cfg, target_dir=root / 'build_probe')
+        missing = [n for n in cfg_mod.BUILDER_CONTRACT if not hasattr(b, n)]
         if missing:
-            problems.append(f'{c.name}: {mod.__name__} missing {missing}')
+            problems.append(f'{c.name}: the generic builder is missing {missing}')
     assert not problems, (
         "a shipped corpus does not satisfy the builder contract:\n"
         + "\n".join(problems))

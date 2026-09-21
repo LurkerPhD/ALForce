@@ -34,7 +34,7 @@ from src.protocol_variant import merge_variants
 from src.private_protocol import Protocol, ProtocolError, TREE, expand_tree
 
 __all__ = ['CorpusLayout', 'GenericBuilder', 'BuildResult',
-           'DEFAULT_MODE_FLAGS', 'imported_names']
+           'DEFAULT_MODE_FLAGS']
 
 #: The flags a corpus gets when it declares none.  These are the values the
 #: three shipped corpora use, stated once here rather than three times
@@ -675,12 +675,6 @@ def _split_pair(args: 'argparse.Namespace', cfg: dict,
     fallback = DEFAULT_MODE_FLAGS.get(mode, DEFAULT_MODE_FLAGS['release'])
     return (args.extra_fflags or fallback[0],
             args.extra_cxx_flags or fallback[1])
-
-
-def imported_names() -> tuple:
-    """The contract members, so a validator and the loader agree."""
-    return ('BINARY_NAME', '_get_flags', '_setup_build_dir', '_build_fort',
-            '_build_mixed', '_regenerate_makefiles', '_stem_compiled_as_cpp')
 
 
 if __name__ == '__main__':  # pragma: no cover

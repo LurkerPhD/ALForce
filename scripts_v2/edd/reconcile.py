@@ -86,16 +86,32 @@ def _reconcile_stale(ctx, *, reset: bool) -> bool:
             return False
         log.action("runtime .h newer than cpp_candidates → purging all .o ...",
                    action=Action.PURGE)
-        n_purged = 0
-        for sub in ('mis', 'mds', 'bd'):
-            d = ctx.build_curr / sub
-            for f in d.glob('*.o'):
-                f.unlink(missing_ok=True)
-                n_purged += 1
+        n_purged = _purge_stale_objects(ctx.build_curr)
         log.action(f"purged {n_purged} .o files", action=Action.PURGE)
         marker.write_text('')
         return True
     return False
+
+
+def _purge_stale_objects(build_curr) -> int:
+    """Remove every object under the build so the next build recompiles.
+
+    The walk is over the WHOLE tree, not a corpus's directory names.  It used
+    to be an explicit ``('mis', 'mds', 'bd')`` loop — NASTRAN-95's old
+    hand-written-Makefile layout — and the flat build puts objects under
+    ``build/CMakeFiles/...`` instead, so the loop globbed three directories
+    that do not exist: it removed nothing, reported success, and wrote the
+    handled-marker, permanently suppressing the retry it exists to perform.
+    Asking the tree `rglob` finds the objects wherever the layout put them.
+    """
+    n = 0
+    for f in sorted(build_curr.rglob('*.o')):
+        try:
+            f.unlink()
+            n += 1
+        except OSError:
+            pass
+    return n
 
 
 def _reconvert(ctx, message: str, *, reset: bool, regenerate: bool) -> bool:

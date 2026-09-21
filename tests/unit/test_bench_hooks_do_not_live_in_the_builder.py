@@ -28,7 +28,12 @@ REPO = Path(__file__).resolve().parents[2]
 
 @pytest.fixture()
 def cfg(tmp_path: Path) -> dict:
-    """A corpus declaring both a build script and a benchmark script."""
+    """A corpus's benchmark script, which owns its hooks.
+
+    The fixture also plants a ``build_script`` module with a conflicting
+    hook, as a decoy: the builders are deleted and the harness must not look
+    there, so a hook found in one would be a leftover looking live.
+    """
     (tmp_path / 'bench_mod.py').write_text(
         'def bench_argv(env):\n'
         "    return ['-x', str(env.build_dir)]\n"

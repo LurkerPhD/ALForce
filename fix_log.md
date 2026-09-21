@@ -7358,3 +7358,51 @@ LAPACK 的自验证靠**语料自己 CMakeLists** 里的 `add_test`:
 
 验收影响:TEST 5 无法通过,直到这块补上。TEST 1–4 已全绿,且 TEST 4
 (MYSTRAN,本次修复的主战场)从 `DIFF(256)` 变为 PASS。
+
+### R95-1 — 补上:协议现在也携带测试注册
+
+实现为协议的两个新段,都由 skill 用**构建系统自己的接口**捕获:
+
+| 段 | 内容 | 来源 |
+|---|---|---|
+| `tests` | 215 条注册(name/command/working_directory/depends) | `ctest --show-only=json-v1` |
+| `support_files` | 9 个文件的内容,101 KB | 各测试命令**读取**的路径 |
+
+`support_files` 以**内容**携带而非命令,因为**没有命令可重放**:`lapack_testing.py`
+是项目 CMake `file(COPY)` 进去的,八个 `*_64.in` 是项目 CMake 用 `string(REPLACE)`
+从语料自己的 `.in` 派生的——两者都在 **configure 期**完成,不是构建边。在这里
+重写那个 `string(REPLACE)` 就是复刻 CMake,且会与项目自己的实现悄悄漂移。
+
+捕获时按语义区分(这是关键,否则会把 266 个路径全抄进来):
+
+* `-DOUTPUT=` **丢弃** —— 它是测试的**结果**,不是输入。把它写出来等于
+  交给套件一次"它没跑过"的运行,那正是假通过的形状。
+* 树下的**可执行文件**丢弃 —— 构建产物,和别的产物一样被构建。
+* 其余是文件的一律保留。
+
+实测:215 条注册命名了 266 个 `${TREE}` 路径,其中 **196 个是 `.out`、62 个是
+可执行文件**,真正需要的是 **9 个**。
+
+### R95-2 — 同一个 bug 的第二面:`merge_variants` 丢字段
+
+`merge_variants` 只传了 4 个字段(`compilation`/`products`/`generated_inputs`/
+`comment`),`own_roots` 和 `tests` **都被丢掉**——而 `flat_cmake` 消费的正是
+**合并后**的协议。
+
+这意味着 **R94 的 `own_roots` 修复在真实构建路径上一直是失效的**,只是我的探针
+走的是未合并协议,把这个事实掩盖了。同一个函数的同一个缺陷,同时废掉了范围修复
+和测试注册,而两次失败都不指向它。
+
+> 判据:一个字段被合并函数丢掉,不是"在别处处理了",而是**对所有消费者都不存在**。
+
+### 实证(不靠阅读代码)
+
+```
+configure rc = 0
+  BLAS/TESTING/cblat2_64.in: 1549 B      ← configure 期写出
+  lapack_testing.py: 91357 B
+ctest -N → Total Tests: 215             ← 与参考构建的 215 一致
+```
+
+顺带抓到一个**只有跑起来才会暴露**的 bug:`.in` 内容里的 `]]` 会终止 CMake 的
+`[[...]]` 括号参数,报的是**解析错误、指向括号而非文件**。改成按需增加 `=` 层数。

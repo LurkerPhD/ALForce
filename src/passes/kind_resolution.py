@@ -24,13 +24,13 @@ never re-derives symbol information from the HIR.
 """
 
 from __future__ import annotations
-from typing import Any, Dict, Optional, Set
+from typing import Dict, Optional, Set
 
 from src.symbol_table import ScopedSymbolTable
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.hir.nodes import (
-    HirDeclaration, HirVariable,
+    HirDeclaration, HirSymbol, HirVariable, HirUseStmt,
     HirUnit, HirUnitKind, HirStructureDef,
 )
 from src.hir.const_expr import eval_kind_constant as _eval_kind_constant
@@ -57,12 +57,107 @@ class KindResolutionPass(Pass):
         flags = TypeMappingFlags(int_width=ctx.int_width,
                                  real_width=ctx.real_width,
                                  compiler=ctx.fortran_compiler)
+        # A PARAMETER's value is the DEFINING module's to state, so the
+        # parameter table must be keyed by that module — never by the bare
+        # name.  ``global_symbols`` is name-keyed and therefore single-valued
+        # per spelling: when two modules declare the same constant name (LAPACK's
+        # ``dp`` in la_constants.f90 vs MYSTRAN's own ``dp`` in
+        # LSQ_MYSTRAN.f90), one declaration overwrites the other for EVERY
+        # reader.  Building the table here from ``hir_units`` keeps both, and
+        # makes "which module does this name come from" answerable per USE
+        # statement (F2018 8.4.1.2): the imported name denotes the entity of
+        # the module that was named, not whatever the flat table last held.
+        self._module_params = self._build_module_param_table(ctx.hir_units)
 
         for hu in ctx.hir_units:
             self._resolve_tree(hu, gs, flags, ctx, host_name=None)
 
         gs.set_current_unit(None)
         return PassResult.success(input_data)
+
+    @staticmethod
+    def _collect_params(hu: HirUnit) -> Dict[str, HirSymbol]:
+        """The unit's own PARAMETER declarations, keyed by name.
+
+        The declaration's own attribute list is the authority here, not
+        ``HirSymbol.is_parameter``: on a HIR declaration produced by
+        ast_to_hir that flag is False even for ``integer, parameter :: WP =
+        real32`` (the symbol-table copy carries it, the declaration copy does
+        not), so filtering on it collects nothing at all.
+        """
+        params: Dict[str, HirSymbol] = {}
+        for stmt in hu.body:
+            if not isinstance(stmt, HirDeclaration):
+                continue
+            attrs = {str(a).upper() for a in (stmt.attributes or [])}
+            if "PARAMETER" not in attrs:
+                continue
+            for sym in stmt.variables:
+                params.setdefault(sym.name.lower(), sym)
+        return params
+
+    @classmethod
+    def _build_module_param_table(cls, h_units: list) -> Dict[str, Dict[str, HirSymbol]]:
+        """module name (lower) → {PARAMETER name (lower): its declaration}."""
+        table: Dict[str, Dict[str, HirSymbol]] = {}
+        for hu in h_units:
+            if hu.kind != HirUnitKind.MODULE or not hu.name:
+                continue
+            params = cls._collect_params(hu)
+            if params:
+                table.setdefault(hu.name.lower(), {}).update(params)
+        return table
+
+    def _imported_params(self, hu: HirUnit) -> Dict[str, tuple]:
+        """Names this unit's USE statements import → (module, declaration).
+
+        Only names an ONLY: list (or a rename) spells out are recorded, and
+        that is sufficient for correctness: an ONLY: clause may name only a
+        PUBLIC entity, so the list itself is the authority for what is
+        imported — no visibility lookup is needed.  A bare ``USE m`` (no ONLY
+        clause) imports everything and carries no name list, so it is left to
+        the historical name-keyed path rather than guessed at here.
+
+        The module is carried alongside the declaration: a parameter defined in
+        terms of another parameter must be chained through ITS OWN module's
+        table, or the chain walks back into the polluted global one.
+        """
+        imported: Dict[str, tuple] = {}
+        for stmt in hu.body:
+            if not isinstance(stmt, HirUseStmt):
+                continue
+            mod = (stmt.module_name or "").lower()
+            mod_params = self._module_params.get(mod)
+            if not mod_params:
+                continue
+            for _local, _orig in (stmt.rename_pairs or []):
+                local = (_local or "").lower()
+                sym = mod_params.get((_orig or _local or "").lower())
+                # A USE-imported name that the module declares as a plain
+                # variable is NOT a constant expression; only a PARAMETER can
+                # be a kind selector.
+                if sym is not None and local not in imported:
+                    imported[local] = (mod, sym)
+        return imported
+
+    def _eval_param(self, sym: HirSymbol, params: Dict[str, HirSymbol],
+                    gs: ScopedSymbolTable,
+                    seen: Optional[set] = None) -> Optional[int]:
+        """Evaluate *sym*'s value against ITS OWN module's parameter table.
+
+        ``integer, parameter :: dp = sp`` is a chain, and each hop must also
+        be read from the defining module: handing the bare name to the shared
+        evaluator would send it back through the name-keyed global table, which
+        is exactly the pollution this table exists to avoid.
+        """
+        seen = set() if seen is None else seen
+        expr = getattr(sym, "init_value", None)
+        if isinstance(expr, HirVariable):
+            low = expr.name.lower()
+            target = params.get(low)
+            if target is not None and low not in seen:
+                return self._eval_param(target, params, gs, seen | {low})
+        return _eval_kind_constant(expr, gs)
 
     def _resolve_tree(self, hu: HirUnit, gs: ScopedSymbolTable,
                       flags: TypeMappingFlags, ctx: PassContext,
@@ -124,27 +219,42 @@ class KindResolutionPass(Pass):
         # allocation -- "Invalid write of size 8 ... after a block of size 40",
         # surfacing later as `free(): invalid pointer` in DTREVC3.
         # Same defect class as R59: key by the unit itself, not by its name.
-        own_params: Dict[str, Any] = {}
-        for _stmt in hu.body:
-            if not isinstance(_stmt, HirDeclaration):
-                continue
-            # The declaration's own attribute list is the authority here, not
-            # HirSymbol.is_parameter: on a HIR declaration produced by
-            # ast_to_hir that flag is False even for `integer, parameter :: WP
-            # = real32` (the symbol-table copy carries it, the declaration
-            # copy does not), so filtering on it collected nothing at all.
-            _attrs = {str(a).upper() for a in (_stmt.attributes or [])}
-            if "PARAMETER" not in _attrs:
-                continue
-            for _sym in _stmt.variables:
-                own_params.setdefault(_sym.name.lower(), _sym)
+        #
+        # The SAME rule one level out gives the USE-imported name its width:
+        # `use LA_CONSTANTS, only: wp=>dp` denotes LA_CONSTANTS' ``dp``, so the
+        # value must be read from LA_CONSTANTS' own declaration and not from
+        # the name-keyed global table.  That table holds ONE symbol per
+        # spelling, and MYSTRAN declares its own ``dp`` (Source/Modules/
+        # LSQ_MYSTRAN.f90:135, ``dp = SELECTED_REAL_KIND(12,60)``) beside
+        # LAPACK's (submodules/lapack/SRC/la_constants.f90:89, ``kind(1.d0)``):
+        # whichever module registered first owns the entry, and `SELECTED_REAL_
+        # KIND` is not a kind the shared evaluator folds, so `wp` resolved to
+        # ``None`` and the declaration kept the flag default.  DLARTG's
+        # formals came out f2c_r4 while the caller passed doubles -- "interface
+        # truncation", not precision drift: DLARTG returned c=5.26e-315, s=0,
+        # r=0 for (1.0, -1.0), so `r=0` made every Givens rotation degenerate
+        # and DSTEQR reported INFO=2 (no convergence) -- MYSTRAN's "ERROR 1612:
+        # LAPACK DRIVER DSYEV CANNOT CONVERGE" in 540 benchmark cases.
+        own_params = self._collect_params(hu)
+        imported_params = self._imported_params(hu)
 
         def _resolve_kind(kind_name: str) -> Optional[int]:
-            """This unit's own PARAMETER first, then the alias/global path."""
+            """Own PARAMETER, then the USE-imported one, then the flat table.
+
+            Order is Fortran name resolution: a unit's own declaration shadows
+            a USE-imported one, and a USE-imported entity belongs to the module
+            that was named — never to a same-named entity of another module.
+            """
             low = kind_name.lower()
             own = own_params.get(low)
             if own is not None:
-                return _eval_kind_constant(own.init_value, gs)
+                return self._eval_param(own, own_params, gs)
+            imported = imported_params.get(low)
+            if imported is not None:
+                mod, sym = imported
+                params = self._module_params.get(mod)
+                if params is not None:
+                    return self._eval_param(sym, params, gs)
             return _eval_kind_constant(
                 HirVariable(name=renames.get(low, kind_name)), gs)
 

@@ -1,0 +1,228 @@
+---
+name: onboard-corpus
+description: 'Read a private protocol out of a project that already builds, and PROVE it by rebuilding. The protocol is what lets a flow build any state of that project without knowing anything about it. Trigger words: onboard corpus, 接入语料, onboard-corpus, 私有协议.'
+argument-hint: '<build tree> [--out PATH]'
+user-invocable: true
+---
+
+# Onboard a Project
+
+Read a project's build as **data**, and prove the data by rebuilding from it.
+
+You are producing one artifact: a **private protocol**. Everything downstream
+reads that file and nothing else about the project — so the whole cost of
+adding a project is producing this one file correctly, and the whole cost of
+getting it wrong is paid later by every build that follows.
+
+## What you are actually doing
+
+**The build is the authority on the build.** Not your reading of its source
+tree, not its documentation, not your expectations of how a CMake project
+looks. Every project has some way to tell you what it would do without doing
+it, and that answer is the ground truth:
+
+| build system | ask it |
+|---|---|
+| ninja / CMake | `ninja -t compdb`, `-t commands <target>`, `-t targets all`, `-t query <target>` |
+| GNU make | `make -Bn <target>` |
+| meson | ninja underneath; `meson compile --dry-run` first |
+| scons | `scons -n` |
+| bazel | `bazel aquery` |
+| autotools | it generates a Makefile: `make -Bn` |
+
+**You are not limited to this table.** A project built by something else has
+its own equivalent, and finding it is part of the job — the shape to look for
+is "print the commands, run nothing". If you genuinely cannot find one, say
+so and stop; do not infer compile commands from the sources, because a
+guessed protocol is one whose flags are almost right, which is the most
+expensive kind of wrong.
+
+**Ask the build system's own sub-tools, never parse its files.** A manifest
+is an internal format whose escapes, variable expansion and ordering rules
+belong to that tool. `ninja -t compdb` and `make -Bn` are the interfaces the
+tool maintains for exactly this question.
+
+## The shape of the answer
+
+`reference/protocol-template.json` is the annotated form, and a real
+protocol from a real project is the best example. In brief:
+
+```
+{
+  "protocol_version": 1,
+  "compilation": [ {directory, command, file, output,
+                    stem, variant, provides, uses, preprocess}, ... ],
+  "generated_inputs": [ {output, command, depends}, ... ],
+  "products":         [ {output, kind, objects|members, libs, driver}, ... ]
+}
+```
+
+The first four fields of a compilation entry are the standard
+`compile_commands.json` fields, unchanged: a consumer that knows only that
+format can read this file. Everything else answers questions a compile
+database cannot, and each one is load-bearing:
+
+**`stem`** — the unit's identity with the extension removed and case kept.
+`isamax.f` and `isamax.cpp` are ONE unit and ONE link member; without a shared
+key, converting a unit makes the link line name an object nobody builds.
+
+**`provides` / `uses`** — the Fortran module graph. A unit converted to C++
+emits no `.mod`, so this has to be known BEFORE anything compiles. Read it
+from the sources; no build system records it.
+
+**`preprocess`** — the preprocess step, when there is one. **CMake Fortran
+compiles a scanned source in two steps and does not give them the same
+flags: the `-D` set arrives on the preprocess edge only.** A consumer that
+re-runs only `command` silently drops every conditional block.
+
+**`products`** — what links, with **members recorded as stems**. This is what
+makes a state-driven build possible at all: flipping a unit changes which
+object the link line names without the product changing.
+
+**`generated_inputs`** — sources the build MAKES. A replay that names one
+without a rule to produce it looks for a file that is not there, and fails on
+one missing file among thousands.
+
+**Two spellings of a path, and the difference decides whether the replay
+works:**
+
+* **under `${TREE}`** — a file the replay must MAKE for itself. It travels
+  with the protocol.
+* **absolute** — a file the replay READS. The project's own sources do not
+  move.
+
+A file being *inside the build tree* does not make it generated: NASTRAN-95's
+`common_blocks.cpp` is hand-written and sits in the build tree because the
+Makefile runs there. Spell it `${TREE}/...` and the replay dies on a file
+nothing will ever create. **The test is "does the build produce it?", not
+"where does it live?"**
+
+`$` is reserved. Write a literal dollar as `$$`; a bare `$` is a malformed
+placeholder and must be refused, not passed through — the consumer spells its
+own variables the same way and will expand it to nothing.
+
+## Procedure
+
+### 1. Build the project with its own toolchain, and keep the tree
+
+```bash
+cmake -S <project> -B <project>/build -G Ninja && ninja -C <project>/build
+# or: make -C <project>
+```
+
+An **unmodified** baseline is the ideal reference, because then every artifact
+the replay produces can be compared against a real one.
+
+### 2. Get the list of commands the build would run
+
+Whatever the interface is (see the table above), you want every command:
+compiles, links, archive steps, and any command that generates a source.
+
+Ask for the **whole** build, not its default target — a default target may
+build fewer products than the build has. For make that means `all`, and `-B`
+is not optional: without it an up-to-date tree prints "Nothing to be done"
+and you get an **empty answer with no error**, which reads exactly like a
+project with no translation units.
+
+**A Makefile at the root does not mean it is the whole build.** NASTRAN-95's
+root Makefile compiles ONE file; 1,872 units are built by `mis/`, `mds/` and
+`bd/`. Read the root *and* its subdirectories.
+
+### 3. Interpret the commands
+
+Group them by what they do. A compiler invocation with `-c` is a **compile**;
+one without it is a **link**; `ar`/`ranlib` is an **archive** step.
+
+For each compile, recover: the source it consumes, the object it produces,
+and the directory it runs in. Then two things need care.
+
+**A unit is not always one command.** CMake compiles a scanned Fortran source
+in two edges — a `PREPROCESS` edge whose `file` is the real source and whose
+`output` is a `<src>-pp.<ext>` intermediate, and a `COMPILER` edge that
+consumes that intermediate. Looping over the records sees **twice as many
+"sources" as there are units**, half of them files that exist only in the
+build tree. Join the two on the intermediate, which is the one path both
+edges agree on.
+
+**A source can be compiled inside a link line**, with no object of its own
+until the link runs. It is still a unit. Give it a synthesised compile — the
+link line's own flags minus everything that names an input or an output —
+because reusing the link line would carry every object of the product into
+that unit's options as bare paths.
+
+**Do not expand an archive into its members.** `ld` pulls only what it needs
+out of an archive, so an unreferenced member stays out of the product;
+listing every member as an input links them all. Measured: the expanded link
+defined a symbol the project's own executable does not have.
+
+### 4. Write the protocol, then PROVE it
+
+**A protocol that has not been rebuilt from is not a product.** Generate a
+build from the protocol ALONE, in a fresh tree, compile it, and compare
+against the project's own:
+
+* **inputs** — every unit the protocol describes must be one the project's
+  build compiles, and vice versa;
+* **generated sources** — every one must be produced, byte for byte;
+* **products** — compare by **defined symbols**.
+
+Symbols rather than bytes, deliberately. A Fortran object embeds its source
+path AS SPELLED ON THE COMMAND LINE, so a make build (relative) and a CMake
+build (absolute) can never produce identical objects however correct both
+are; archive member order and timestamps differ for the same reason. **And
+exclude versioned symbols** (`stdout@GLIBC_2.2.5`): whether an executable
+re-exports one is a fact about the linker, not about the protocol. Measured
+on MYSTRAN: with them, one product differed by exactly that symbol; without,
+3,563 symbols and none differing.
+
+**Compare products by NAME, not by the path the protocol records.** Where the
+project's build puts its artifacts is that build's convention; a replay is
+under no obligation to reproduce it.
+
+**When the proof fails, fix the protocol — never the comparison.** A wrong
+protocol is not a wrong answer; it is a wrong answer multiplied by every
+build that follows, each failing somewhere that names the project rather than
+the protocol.
+
+### 5. What the proof is looking for
+
+Four defects it has actually caught, each of which fails SILENTLY:
+
+* **the module directory was replayed.** `-J<dir>` (gfortran) or
+  `-module <dir>` (ifort) must be REMOVED from a unit's options, not carried
+  through. A module directory is not a per-unit fact — the build system needs
+  it to work out which unit must compile first, because a `.mod` is a
+  compile-time dependency and nothing in a flat list of sources says so.
+  Measured on LAPACK: `la_xisnan` and its `use la_constants` went unordered,
+  and the replay failed on a module file not yet written.
+* **a flag's arity was miscounted.** A flag that takes an operand and is
+  counted as taking none leaves the operand behind as a bare token, and the
+  compiler reads it as another input file. A flag WITH no operand counted as
+  taking one swallows what follows. **Both spellings of a path-taking flag
+  occur**: `-JSRC` and `-J SRC`.
+* **the preprocess intermediate leaked into the options.** It is the file the
+  capture build compiled INSTEAD of the source, so a string compare against
+  the source cannot catch it.
+* **output flags were kept.** `-o <path>` among a unit's options makes the
+  compiler answer "output filename specified twice".
+
+## Available tools
+
+`scripts_v2/onboard/` holds a working implementation of all of the above for
+ninja and make, and `scripts_v2/onboard/selfcheck.py` holds the proof. Read
+them as a reference for the method — and as something you may extend, replace
+or ignore if the project in front of you needs a different approach. The
+method above is the contract; those files are one way of meeting it.
+
+```bash
+python3 -c "
+from scripts_v2.onboard.extract import extract_protocol
+p = extract_protocol('<build tree>')     # runs the proof, refuses on failure
+p.save('<tree>/protocol_fortran.json')
+"          # run from the deepf2c checkout root
+```
+
+## What this skill does not do
+
+It does not convert anything, run any pipeline, or build the project. It reads
+one build and writes one file. Everything after that is the flow's.

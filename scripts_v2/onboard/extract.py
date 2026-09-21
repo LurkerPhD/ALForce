@@ -1,0 +1,1170 @@
+"""Read a protocol out of a build the corpus already has.
+
+Onboarding a new corpus must cost as little as possible: the skill runs
+once, produces a protocol, and everything after that is the flow's.  So this
+reads what the BUILD SYSTEM already knows, through the build system's own
+sub-tools, and never parses a manifest itself:
+
+* ``ninja -t targets all`` — enumerate targets, and name each edge's rule
+* ``ninja -t query``       — a target's inputs
+* ``ninja -t commands``    — the command an edge runs
+* ``ninja -t compdb``      — the compile database, as the build system
+                             itself cleans it
+
+(The archive's ``ar t`` is deliberately NOT consulted.  ``-t query`` already
+names an archive's members — they are its explicit inputs — and asking two
+tools for one fact is how two answers that disagree come to exist.)
+
+Using the sub-tools rather than reading ``build.ninja`` is not a stylistic
+choice.  A manifest is a build system's internal format: its escapes, its
+variable expansion and its ordering rules are its own, and a parser written
+here would be a second, worse implementation of something that already
+exists and that the build system will keep correct.
+
+Three of the four things below are shaped by what a CMake Fortran build
+actually emits, and each one fails silently if it is guessed at:
+
+**A unit is not a compdb entry.**  CMake compiles a scanned Fortran source
+in two edges — a ``PREPROCESS`` edge whose ``file`` is the real source and
+whose ``output`` is a ``<src>-pp.<ext>`` intermediate, and a ``COMPILER``
+edge that consumes that intermediate.  A file loop over the database
+therefore sees twice as many "sources" as there are units, half of them
+files that exist only in the build tree.  The two are joined on the
+intermediate, the one path both edges agree on.
+
+**The preprocess edge carries the DEFINES.**  CMake puts a target's
+``DEFINES`` property on the preprocess edge only, so a corpus can have an
+empty ``-D`` set on every compile edge while the preprocessor was handed
+nine.  ``preprocess`` is recorded per unit for that reason; a consumer that
+re-runs only ``command`` drops every conditional block.
+
+**A link edge's inputs are not its members.**  ``-t query`` separates the
+node's own objects from what sits behind ``|``: an executable's own units
+are the former and its libraries the latter, while an archive's members are
+its explicit inputs.
+
+For the small-corpus question — *why not just read the directory?* — see the
+test: a source no target references is in the tree and not in the build, and
+the protocol must describe the build.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from src.output_layout import _owning_root
+from src.private_protocol import (TREE, CompileEntry, Product, Protocol,
+                                  canonical_stem, escape_tree)
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .selfcheck import CheckReport
+
+__all__ = ['ExtractionError', 'Toolchain', 'extract_protocol']
+
+#: Extensions that are a translation unit's source, by language.  The split
+#: decides a stem's variant, and the variant is what a state table flips.
+FORTRAN_EXTS = frozenset({
+    '.f', '.f77', '.for', '.f90', '.f95', '.f03', '.f08',
+    '.F', '.F77', '.FOR', '.F90', '.F95', '.F03', '.F08',
+})
+CPP_EXTS = frozenset({'.c', '.cc', '.cpp', '.cxx', '.C', '.CPP'})
+SOURCE_EXTS = FORTRAN_EXTS | CPP_EXTS
+
+#: CMake's preprocessing intermediate: ``<src>-pp.<ext>``.  The extension is
+#: the SOURCE's, so ``.f``, ``.f90`` and ``.F90`` all occur.  It is an
+#: artifact of the dependency scan, not a translation unit.
+_PP_INTERMEDIATE = re.compile(r'-pp(\.[A-Za-z][A-Za-z0-9]*)?$')
+
+#: The object a preprocess edge feeds, as CMake spells it.
+_PP_OBJ_ARG = re.compile(r'--obj=(\S+)')
+
+#: A library a link edge names, and the rules that link.
+_LIB_EXT = ('.a', '.so', '.dylib', '.lib')
+_LINK_EXE = ('EXECUTABLE_LINKER',)
+_LINK_LIB = ('STATIC_LIBRARY_LINKER', 'SHARED_LIBRARY_LINKER',
+             'MODULE_LIBRARY_LINKER')
+
+_MODULE_PROVIDES = re.compile(
+    r'^\s*module\s+(?!procedure\b)([A-Za-z_]\w*)', re.I | re.M)
+_MODULE_USES = re.compile(r'^\s*use\s+(?:,\s*\w+\s*::\s*)?([A-Za-z_]\w*)',
+                          re.I | re.M)
+
+
+class ExtractionError(RuntimeError):
+    """The corpus's build cannot be expressed as a protocol.
+
+    Raised with the specific gap rather than returning a protocol that looks
+    complete.  An onboarding that produces a plausible-but-wrong protocol
+    fails much later, in a build whose error names nothing related to the
+    cause — which is the failure this module exists to prevent.
+    """
+
+
+# ── the toolchain ─────────────────────────────────────────────
+
+@dataclass
+class Toolchain:
+    """The build system of an already-built tree, as a queryable interface.
+
+    *root* is what :data:`src.private_protocol.TREE` will DENOTE: the tree
+    the protocol is meant to be replayed in.  Everything below it is
+    re-spelled with the placeholder, and everything else keeps its absolute
+    path — a path outside the tree names a file the replay READS rather than
+    one it recreates, and rewriting it would point at nothing.
+    """
+
+    build: Path
+    root: Path
+    ninja: str = 'ninja'
+    #: Every tree a unit's identity may be measured from.  :attr:`root` is
+    #: the primary — the one the placeholder denotes — and this is the wider
+    #: set when the build spans two trees (LAPACK compiles
+    #: `benchmarks/lapack/**` into `build_lapack/`).  Empty means "just
+    #: :attr:`root`".
+    roots: tuple[Path, ...] = ()
+    _targets: list[tuple[str, str]] | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        # ABSOLUTE, or refused.  The speller decides a path's spelling with
+        # `absolute.relative_to(root)`, which against a RELATIVE root raises
+        # for every path — and the speller then takes its "outside the tree"
+        # branch, so the whole protocol comes out absolute and looks
+        # perfectly well-formed.  Measured: 3489 generated sources and 65
+        # products, none of them replayable, no error anywhere.
+        for name in ('build', 'root'):
+            value = getattr(self, name)
+            if not Path(value).is_absolute():
+                raise ExtractionError(
+                    f'{name}={value!r} is relative; the tree root decides how '
+                    f'every path in the protocol is spelled, and a relative '
+                    f'one silently spells them ALL as absolute (a protocol '
+                    f'that cannot be replayed). Pass an absolute path.')
+
+    # ── the subtools ──
+    def run(self, *args: str) -> str:
+        r = subprocess.run([self.ninja, *args], cwd=str(self.build),
+                           capture_output=True, text=True)
+        if r.returncode:
+            raise ExtractionError(
+                f'`{self.ninja} {" ".join(args)}` failed in {self.build}: '
+                f'{r.stderr.strip()[:400]}')
+        return r.stdout
+
+    def targets(self) -> list[tuple[str, str]]:
+        """``(output, rule)`` for every edge, cached.
+
+        ``-t targets all`` is the one subtool that enumerates what a build
+        produces AND names the rule governing each, which is how the link
+        products and the generated sources are found without reading the
+        manifest.
+        """
+        if self._targets is None:
+            out: list[tuple[str, str]] = []
+            for line in self.run('-t', 'targets', 'all').splitlines():
+                path, sep, rule = line.rpartition(': ')
+                if sep and path and rule:
+                    out.append((path, rule))
+            self._targets = out
+        return self._targets
+
+    def rules_with(self, needle: str) -> list[str]:
+        """The distinct rule names containing *needle*, sorted."""
+        return sorted({r for _, r in self.targets() if needle in r})
+
+    def compdb(self, rules: list[str]) -> list[dict]:
+        """The compile database for *rules*, as the build system cleans it."""
+        if not rules:
+            return []
+        text = self.run('-t', 'compdb', *rules)
+        return json.loads(text) if text.strip() else []
+
+    def commands_for(self, targets: list[str]) -> list[str]:
+        """The command each target's rule runs, in ONE invocation.
+
+        Batched deliberately: a corpus this size has thousands of targets,
+        and a fork each turns an instant query into minutes.  The count is
+        checked because a short answer would silently misalign every command
+        after it against the wrong output.
+        """
+        if not targets:
+            return []
+        got = [c for c in self.run('-t', 'commands', *targets).splitlines()
+               if c.strip()]
+        if len(got) != len(targets):
+            raise ExtractionError(
+                f'asked for {len(targets)} commands and got {len(got)}; the '
+                f'output cannot be matched to the targets positionally')
+        return got
+
+    def inputs_many(self, targets: list[str]) -> list[tuple[list, list]]:
+        """``(explicit, implicit)`` inputs of each target, in ONE call.
+
+        Blocks are split first — a target line is one at column zero — and
+        parsed afterwards, so the same code serves one target or all of them
+        and a ``break`` cannot escape past the block it belongs to.
+
+        ``explicit`` are the node's own sources and objects; ``implicit`` is
+        everything behind a ``|`` or ``||``, which for a link is the
+        libraries.  Ninja distinguishes ``|`` (implicit, still ordered) from
+        ``||`` (order-only, not a rebuild trigger), but for reading a LINK
+        LINE they are one thing — and both keep the order the build gave
+        them, because ``ld`` is order-sensitive.
+        """
+        if not targets:
+            return []
+        text = self.run('-t', 'query', *targets)
+        blocks: list[list[str]] = []
+        for line in text.splitlines():
+            if line and not line[0].isspace():
+                blocks.append([])          # a new target's block
+                continue
+            if blocks:
+                blocks[-1].append(line)
+        if len(blocks) != len(targets):
+            raise ExtractionError(
+                f'asked for the inputs of {len(targets)} targets and got '
+                f'{len(blocks)} blocks; the output cannot be matched to the '
+                f'targets positionally')
+
+        out: list[tuple[list, list]] = []
+        for block in blocks:
+            explicit: list[str] = []
+            order: list[str] = []
+            bucket = explicit
+            for line in block:
+                token = line.strip()
+                if not token or token.startswith('input:'):
+                    continue
+                if token.startswith('outputs:'):
+                    # Everything from `outputs:` on is what this node
+                    # PRODUCES and what consumes it — a compile's `-pp.f`
+                    # and `.ddi`.  None of it may re-run the rule, and
+                    # taking it would make every generated build wait on
+                    # artifacts only the ORIGINAL build system makes.
+                    break
+                if token.startswith(('||', '|')):
+                    bucket = order
+                    token = token.lstrip('|').strip()
+                    if not token:
+                        continue
+                bucket.append(token)
+            out.append((explicit, order))
+        return out
+
+    # ── path handling ──
+    def to_abs(self, path: str | Path) -> Path:
+        p = Path(path)
+        return (p if p.is_absolute() else self.build / p).resolve()
+
+    #: Absolute paths the BUILD produces.  Filled before the units are read,
+    #: because what a path MEANS decides how it is spelled (see below).
+    produced: frozenset = frozenset()
+
+    def in_tree_space(self, path: str | Path) -> str:
+        """*path* in the protocol's spelling.
+
+        TWO CASES UNDER THE ROOT, and conflating them loses the build:
+
+        * the path is one the build PRODUCES — a generated source, an object
+          — so a replay must make it for itself and it is spelled
+          ``${TREE}/<rel>``;
+        * the path is one the project SHIPS and merely happens to sit under
+          the build tree — NASTRAN-95's hand-written ``common_blocks.cpp``
+          is in its build tree because the Makefile runs there.  That file
+          does not travel with the placeholder: nothing will regenerate it,
+          so ``${TREE}/common_blocks.cpp`` names a file the replay will
+          never have.  Measured: the replayed build died on it.
+
+        Anything above the root is absolute, because the replay reads it as
+        it stands.
+
+        The re-rooting escapes ``$`` (see
+        :func:`src.private_protocol.escape_tree`).  It has to: a build
+        system's own variables and a shell's are spelled with the same
+        character, and an unescaped one left in a recorded command is read
+        back as a placeholder nobody wrote.
+        """
+        a = self.to_abs(path)
+        if str(a) not in self.produced:
+            try:
+                a.relative_to(self.root)
+            except ValueError:
+                pass
+            else:
+                return escape_tree(str(a))
+        try:
+            rel = a.relative_to(self.root)
+        except ValueError:
+            return escape_tree(str(a))
+        text = rel.as_posix()
+        return TREE if text == '.' else f'{TREE}/{text}'
+
+    def stem_of(self, source: Path) -> str:
+        """*source*'s extension-independent identity below ITS OWN tree.
+
+        Below the LONGEST root that contains it, not below one root: a build
+        spans two trees whenever the corpus's sources live outside the build
+        tree, and each file's identity must be measured from its own.  With a
+        single root the out-of-tree files fall back to their basename, and a
+        corpus whose testing directories share helper names (LAPACK's
+        ``TESTING/EIG/alareq.f`` and ``TESTING/LIN/alareq.f``) collapses them
+        into one unit — 23 stems, measured.
+        """
+        return _stem_of(source, self.stem_roots)
+
+    @property
+    def stem_roots(self) -> list[Path]:
+        """Every tree a unit's identity may be measured from."""
+        return list(self.roots) if self.roots else [self.root]
+
+    def _spell_token(self, tok: str, directory: Path | None = None) -> str:
+        """One command token, re-rooted when the build produces it.
+
+        *directory* is where the command RUNS: a token spelled relative is
+        relative to it, and this method cannot answer without knowing that.
+        Leaving a relative token alone was a silent hole — the intermediate
+        `CMakeFiles/t/made.f90-pp.f90` is relative in the build's own record,
+        so it travelled as a relative path and the replay resolved it against
+        whatever directory it happened to run in.
+        """
+        # Separate the flag from its operand so `-I/tree/x` keeps its `-I`.
+        for prefix in ('-I', '-isystem', '-J', '-fmoddir', '-module'):
+            if tok.startswith(prefix) and len(tok) > len(prefix):
+                return prefix + self._spell_token(tok[len(prefix):], directory)
+        # A `-D`/`-U` OPERAND: its VALUE may be a path this build produces,
+        # and it must then be re-rooted like any other.  MYSTRAN's generators
+        # are driven entirely this way —
+        #
+        #     cmake -DINPUT_FILE=<src> -DOUTPUT_FILE=<generated> -P <script>
+        #
+        # — so leaving the value alone wrote the generated sources back into
+        # the CAPTURE tree, and the replay compiled files it had not made.
+        #
+        # The value is NOT resolved against the working directory when it is
+        # already absolute, and a bare macro (`-DNDEBUG`) has no `=` at all.
+        if tok.startswith(('-D', '-U')) and '=' in tok:
+            flag, _, value = tok.partition('=')
+            if value.startswith('/'):
+                try:
+                    resolved = Path(value).resolve()
+                except OSError:
+                    return tok
+                if str(resolved) in self.produced:
+                    return f'{flag}={self.in_tree_space(resolved)}'
+            return tok
+        if '/' not in tok:
+            return tok
+        if not tok.startswith('/') and directory is not None:
+            tok = str(Path(directory) / tok)
+        # A PREPROCESSED INTERMEDIATE is not in `produced` — the build writes
+        # `<src>-pp.f90` as a step of its own scan, and nothing records it as
+        # an output.  It is always the replay's own: a `-pp` file is the
+        # build system's scratch copy of a source, no corpus SHIPS one, and
+        # the two need not share a directory (CMake puts the intermediate
+        # under the target's `CMakeFiles/`).  A resource is never spelled
+        # this way, so the answer needs no other evidence.
+        if _PP_INTERMEDIATE.search(Path(tok).name):
+            a = Path(tok).resolve()
+            try:
+                rel = a.relative_to(Path(self.root).resolve())
+            except ValueError:
+                return str(a)            # outside the tree: not ours to make
+            text = rel.as_posix()
+            return TREE if text == '.' else f'{TREE}/{text}'
+        cand = Path(tok)
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            return escape_tree(tok, self.root)
+        if str(resolved) in self.produced:
+            return self.in_tree_space(resolved)
+        # Not produced: it is READ, so it keeps naming the capture tree.
+        return str(resolved)
+
+    def in_tree_space_cmd(self, command: str) -> str:
+        """*command* with the paths this build PRODUCES re-rooted.
+
+        TOKEN BY TOKEN, and only the produced ones.  Replacing the root as a
+        substring rewrites every path that mentions it, which conflates two
+        kinds of path a command carries:
+
+        * what the build WRITES — a generated source, an object, a product.
+          Those travel with the placeholder: a replay makes them again.
+        * what it only READS — a header in a directory the build generates at
+          CONFIGURE time, a third-party library, a resource.  Those stay
+          ABSOLUTE, because they name the tree the protocol was captured from
+          and that tree is the authority for everything that is not a stem.
+
+        Rewriting the second kind is silent and expensive: MYSTRAN's
+        `-I${TREE}/src_overlay/Binaries/METIS/include` sent the replay looking
+        for a directory nothing recreates, and the build died on a missing
+        `metis.h` — a header the capture tree had all along.
+
+        A token the root appears inside of but that is not a whole path (a
+        `-I` operand spelled relative, a shell fragment) still goes through
+        the substring rewrite, because the two cases cannot be told apart
+        without resolving it, and resolving loses the operands that are not
+        whole paths.
+        """
+        try:
+            argv = shlex.split(command)
+        except ValueError:
+            return escape_tree(command, self.root)
+        out: list[str] = []
+        for tok in argv:
+            out.append(self._spell_token(tok, self.build))
+        # Re-joined WITHOUT quoting the shell's own operators.  `shlex.join`
+        # quotes every token it does not consider safe, and `&&` is one of
+        # them — so a two-command line came back as
+        #
+        #     cd /tree '&&' cmake -E copy ...
+        #
+        # which the shell hands to `cd` as ARGUMENTS.  The command then never
+        # runs, produces nothing, and the failure surfaces much later as a
+        # missing file that has nothing to do with this line.  Every shipped
+        # generator command is a shell line of this shape.
+        return _join_command(out)
+
+
+_SHELL_OPERATORS = frozenset({'&&', '||', ';', '|', '&', '>', '>>', '<',
+                              '2>', '2>>', '<<'})
+
+
+def _join_command(argv: list[str]) -> str:
+    """*argv* as one shell line, leaving the shell's own operators alone."""
+    return ' '.join(tok if tok in _SHELL_OPERATORS else shlex.quote(tok)
+                    for tok in argv)
+
+    def _spell_token(self, tok: str, directory: Path | None = None) -> str:
+        """One command token, re-rooted when the build produces it.
+
+        *directory* is where the command RUNS: a token spelled relative is
+        relative to it, and this method cannot answer without knowing that.
+        Leaving a relative token alone was a silent hole — the intermediate
+        `CMakeFiles/t/made.f90-pp.f90` is relative in the build's own record,
+        so it travelled as a relative path and the replay resolved it against
+        whatever directory it happened to run in.
+        """
+        # Separate the flag from its operand so `-I/tree/x` keeps its `-I`.
+        for prefix in ('-I', '-isystem', '-J', '-fmoddir', '-module'):
+            if tok.startswith(prefix) and len(tok) > len(prefix):
+                return prefix + self._spell_token(tok[len(prefix):], directory)
+        if '/' not in tok:
+            return tok
+        if not tok.startswith('/') and directory is not None:
+            tok = str(Path(directory) / tok)
+        # A PREPROCESSED INTERMEDIATE is not in `produced` — the build writes
+        # `<src>-pp.f90` as a step of its own scan, and nothing records it as
+        # an output.  It must still follow its SOURCE: called out as an input
+        # it means "the prepared copy of a source this build makes", so a
+        # source that is produced makes its intermediate produced too.
+        # Left absolute, the replay is handed a path that only exists inside
+        # a build tree it never had.  Measured on the fixture: the compile
+        # step died on `.../CMakeFiles/demo.dir/made.f90-pp.f90`.
+        if _PP_INTERMEDIATE.search(Path(tok).name):
+            # Always the replay's own: a `-pp` file is the build system's
+            # scratch copy of a source, written inside its own build
+            # directory, and no corpus SHIPS one.  Asking `produced` is not
+            # enough — the record of what the build writes names the
+            # generated SOURCE, never the intermediate derived from it, and
+            # the two do not even share a directory (CMake puts the
+            # intermediate under the target's `CMakeFiles/`).  A resource is
+            # never spelled this way, so the answer needs no other evidence.
+            a = Path(tok).resolve()
+            try:
+                rel = a.relative_to(Path(self.root).resolve())
+            except ValueError:
+                return str(a)            # outside the tree: not ours to make
+            text = rel.as_posix()
+            return TREE if text == '.' else f'{TREE}/{text}'
+        cand = Path(tok if tok.startswith('/') else self.build / tok)
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            return escape_tree(tok, self.root)
+        if str(resolved) in self.produced:
+            return self.in_tree_space(resolved)
+        # Not produced: it is READ, so it keeps naming the capture tree.
+        return str(resolved) if cand.is_absolute() else tok
+
+
+# ── the compile half ──────────────────────────────────────────
+
+def _raw_entries(tc: Toolchain) -> list[dict]:
+    """The build's own compile records, both edges of a scanned compile.
+
+    The PREPROCESS edges are asked for whenever the build has that rule
+    family, whether or not a compile database exists, and asked of the BUILD
+    rather than of the database: the standard ``compile_commands.json``
+    records the compile edge only, so reading defines off the database alone
+    drops them.  Doing this only on the fallback path would make the
+    protocol depend on whether a corpus happened to keep a database, which
+    is a difference that has nothing to do with the build.
+    """
+    own = tc.build / 'compile_commands.json'
+    rules = tc.rules_with('_COMPILER__')
+    if own.is_file():
+        entries = json.loads(own.read_text(encoding='utf-8'))
+    elif rules:
+        entries = tc.compdb(rules)
+    else:
+        raise ExtractionError(
+            'the build has no compile rules: neither a '
+            'compile_commands.json nor any `*_COMPILER__*` rule was found, '
+            'so nothing here describes a translation unit')
+    # A rule with no command is a phony edge that happens to share the rule
+    # family (`cmake_object_order_depends_target_*` shows up this way); it
+    # describes no compile and would become a unit with an empty command.
+    entries = [e for e in entries if (e.get('command') or '').strip()]
+    scans = tc.rules_with('PREPROCESS')
+    if scans:
+        entries += [e for e in tc.compdb(scans)
+                    if (e.get('command') or '').strip()]
+    return entries
+
+
+@dataclass
+class _Edges:
+    """What the raw records say about one compiled object.
+
+    Kept as one structure because the facts arrive on different edges and
+    are useless apart: the object is what a link line names, the real source
+    is what the unit IS, and only the preprocess edge knows the defines.
+    """
+
+    obj: Path
+    real: Path | None = None
+    command: str = ''
+    preprocess: str = ''
+    directory: str = ''
+
+
+def _edges(tc: Toolchain, raw: list[dict]) -> dict[str, _Edges]:
+    """``object -> its edges``, joining the compile and preprocess records.
+
+    Joined on the INTERMEDIATE, which is the one path both edges agree on:
+    the compile edge names it as ``file`` and the preprocess edge as
+    ``output``.  Pairing them any other way — by stem, by basename — reads
+    correctly on the simple case and mispairs the moment a corpus builds one
+    source into several products, which is the common case.
+    """
+    out: dict[str, _Edges] = {}
+
+    def slot(obj: str) -> _Edges | None:
+        if not obj.endswith('.o'):
+            return None
+        key = str(tc.to_abs(obj))
+        if key not in out:
+            out[key] = _Edges(obj=tc.to_abs(obj))
+        return out[key]
+
+    for e in raw:
+        command = (e.get('command') or '').strip()
+        if not command:
+            continue
+        if ' -E ' in command:                      # a preprocess edge
+            m = _PP_OBJ_ARG.search(command)
+            got = slot(m.group(1) if m else (e.get('output') or ''))
+            if got is None:
+                continue
+            got.preprocess = command
+            # The preprocess edge's `file` IS the corpus's own source: this
+            # is the edge that reads it.  (Its `output` is the intermediate.)
+            src = tc.to_abs(e['file'])
+            if not _PP_INTERMEDIATE.search(src.name):
+                got.real = src
+            continue
+        got = slot(e.get('output') or '')
+        if got is None:
+            continue
+        got.command = command
+        got.directory = e.get('directory') or str(tc.build)
+        src = tc.to_abs(e['file'])
+        # The compile edge of a scanned source consumes the INTERMEDIATE.
+        # Recording that as the unit's source would name a file no build
+        # outside this build tree can compile, so it is only kept when the
+        # preprocess edge never turned up to supply the real one.
+        if not _PP_INTERMEDIATE.search(src.name):
+            got.real = src
+    return out
+
+
+def _stem_roots(tc: Toolchain) -> tuple[Path, ...]:
+    """Every tree this build's units belong to.
+
+    The build tree first, then the common parent of the sources it compiles
+    from OUTSIDE that tree — which is the corpus's own root.  Derived from
+    the build's edge list rather than declared, for the same reason
+    :func:`infer_tree_root` is: a declaration can drift from the build, and
+    this one drifts silently into basename identities.
+
+    A build whose sources are all inside it (an in-source build) gets one
+    root, which is correct for it.
+    """
+    inside, outside = [], []
+    for _, e in _edges(tc, _raw_entries(tc)).items():
+        src = e.real
+        if src is None:
+            continue
+        try:
+            src.resolve().relative_to(tc.root)
+        except ValueError:
+            outside.append(src.resolve().parent)
+        else:
+            inside.append(src.resolve().parent)
+    if not outside:
+        return (tc.root,)
+    common = os.path.commonpath([str(d) for d in outside])
+    corpus = Path(common)
+    return (tc.root,) if corpus == tc.root else (tc.root, corpus)
+
+
+def _stem_collisions(tc: Toolchain) -> dict[str, list[str]]:
+    """``{stem: [sources]}`` for every stem more than one source claims.
+
+    A stem is a source's path BELOW the tree root, and it is what a product's
+    member list and a state table's keys are written in.  Two sources that
+    share one stem therefore collapse into one entry: one of them is built
+    and the other is silently absent from the protocol, so a replay is
+    missing a translation unit and dies at link time on a symbol nothing
+    defines.
+
+    The usual cause is a tree root one level too LOW — the sources then lie
+    outside it, `stem_of` falls back to the basename, and the corpora's
+    submodules collide on names as ordinary as `memory.c`, `mmd.c`, `util.c`
+    (measured: MYSTRAN's metis / GKlib / superlu, 10 collisions, root set to
+    the build directory instead of the tree above it).
+
+    Reported rather than repaired: which source a stem SHOULD mean is a fact
+    about the corpus, and a reader that invents an answer here produces a
+    protocol that validates and cannot link.
+    """
+    by_stem: dict[str, list[str]] = {}
+    for _, e in sorted(_edges(tc, _raw_entries(tc)).items()):
+        src = e.real
+        if src is None or src.suffix not in SOURCE_EXTS:
+            continue
+        by_stem.setdefault(tc.stem_of(src), []).append(str(src))
+    return {k: sorted(set(v)) for k, v in by_stem.items() if len(set(v)) > 1}
+
+
+def _units(tc: Toolchain) -> tuple[list[CompileEntry], dict[str, str]]:
+    """``(entries, object -> stem)`` for the corpus's translation units.
+
+    Two things are returned because they answer different questions and must
+    not be conflated.  The ENTRIES are the protocol's view: one per stem,
+    because a stem is the protocol's key.  The MAP is the build's view: one
+    entry per compiled OBJECT, because a source built into several products
+    produces several objects and a link edge names whichever one it wants.
+
+    Deriving the map from the deduped entries loses all but one of those —
+    which is a protocol that validates and then cannot link.
+    """
+    collisions = _stem_collisions(tc)
+    if collisions:
+        worst = sorted(collisions.items())[:3]
+        raise ExtractionError(
+            f'{len(collisions)} stem(s) are claimed by more than one source, '
+            f'so a unit would be silently dropped:\n'
+            + '\n'.join(f'  {k}: {", ".join(v)}' for k, v in worst)
+            + f'\nThis usually means the tree root is one level too LOW — '
+              f'the sources lie outside {tc.root}, so their identity falls '
+              f'back to the basename. Pass the tree above it.')
+    out: list[CompileEntry] = []
+    by_object: dict[str, str] = {}
+    seen: dict[str, str] = {}
+    for key, e in sorted(_edges(tc, _raw_entries(tc)).items()):
+        src = e.real
+        if src is None or src.suffix not in SOURCE_EXTS:
+            continue                # an intermediate with no recoverable source
+        stem = tc.stem_of(src)
+        variant = 'fortran' if src.suffix in FORTRAN_EXTS else 'cpp'
+        by_object[key] = stem
+        if seen.get(stem) == variant:
+            # The same (stem, variant) twice is ONE translation unit compiled
+            # into several products: LAPACK builds 72 of TESTING's helpers
+            # into up to eight executables each.  The protocol keys on the
+            # stem, so one entry describes it.
+            continue
+        if stem in seen and seen[stem] != variant:
+            raise ExtractionError(
+                f'stem {stem!r} is compiled as BOTH variants in one build '
+                f'({seen[stem]} and {variant}); which one this tree built '
+                f'cannot be decided from the database alone')
+        seen[stem] = variant
+        provides, uses = _module_edges(src)
+        # Paths first, then the tree placeholder: absolutising uses the
+        # capture directory, which the placeholder would have erased.
+        cmd = _absolutise_paths(e.command, e.directory)
+        pp = _absolutise_paths(e.preprocess, e.directory) if e.preprocess else ''
+        out.append(CompileEntry(
+            directory=tc.in_tree_space(e.directory),
+            command=tc.in_tree_space_cmd(cmd),
+            file=tc.in_tree_space(src),
+            output=_rel(e.obj, tc.build),
+            stem=stem,
+            provides=provides,
+            uses=uses,
+            variant=variant,
+            preprocess=(tc.in_tree_space_cmd(pp)
+                        if variant == 'fortran' else ''),
+        ))
+    if not out:
+        raise ExtractionError(
+            'no translation units were found in the compile database')
+    return out, by_object
+
+
+def _stem_of(src: Path, roots: 'Path | list[Path]') -> str:
+    """The unit's identity below the tree it lives in.
+
+    Relative to that tree, not to the build directory: the same source can be
+    referenced from several places and its identity must not depend on which
+    one asked.  The extension comes off because ``isamax.f`` and
+    ``isamax.cpp`` are one unit and one link member.
+
+    *roots* may be several, and the LONGEST one containing *src* wins.  That
+    is not tidiness: a build spans two trees whenever the corpus's sources
+    sit outside the build tree, and measuring them from the build tree makes
+    every one of them fall back to its basename — LAPACK then collides on 23
+    names it shares between ``TESTING/EIG`` and ``TESTING/LIN``, and 23 units
+    are silently dropped.
+    """
+    candidates = [roots] if isinstance(roots, Path) else list(roots)
+    src = Path(src).resolve()
+    owning = _owning_root(src, [Path(r) for r in candidates])
+    if owning is not None:
+        rel = src.relative_to(owning)
+    else:
+        rel = Path(src.name)
+    return canonical_stem(rel.as_posix())
+
+
+def _rel(path: Path, base: Path) -> str:
+    """*path* relative to *base* where it can be, else absolute.
+
+    Objects are spelled relative to the build directory the way the build
+    system itself spells them, so the pair ``(directory, output)`` resolves
+    exactly as it did in the original build.
+    """
+    try:
+        return path.relative_to(base).as_posix()
+    except ValueError:
+        return str(path)
+
+
+#: Path-taking flags whose operand may be spelled RELATIVE to the directory
+#: the build ran in.  The compiler resolves such an operand against its own
+#: CWD, which is that directory — a fact the recorded command does not carry
+#: and a replay does not share.
+_RELATIVE_PATH_FLAGS = ('-J', '-I', '-module', '-isystem')
+
+
+def _absolutise_paths(command: str, directory: str) -> str:
+    """Re-spell a command's relative path operands, against *directory*.
+
+    A recorded command is only meaningful in the directory it was recorded
+    in: ``-JSRC`` names ``<capture>/SRC``, and a build generated elsewhere
+    resolves it against a directory that has nothing to do with the project.
+    The failure is a missing ``.mod`` — a module file written to one place
+    and looked for in another — which names neither the flag nor the
+    directory that is actually wrong.
+
+    Left as a relative path it is not merely incorrect, it is incorrect in
+    a way that LOOKS self-consistent: every unit in the replay shares one
+    working directory, so they all agree with each other and disagree only
+    with the project.
+    """
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return command
+    if len(argv) < 2:
+        return command
+    base = Path(directory)
+    out = [argv[0]]
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        for flag in _RELATIVE_PATH_FLAGS:
+            if tok == flag and i + 1 < len(argv):
+                operand = argv[i + 1]
+                if not operand.startswith(('${', '/')):
+                    operand = str((base / operand).resolve())
+                out += [tok, operand]
+                i += 2
+                break
+            if (len(tok) > len(flag) and tok.startswith(flag)
+                    and not tok[len(flag):].startswith(('${', '/'))):
+                out.append(flag + str((base / tok[len(flag):]).resolve()))
+                i += 1
+                break
+        else:
+            out.append(tok)
+            i += 1
+    return shlex.join(out)
+
+
+def _module_edges(src: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The Fortran modules *src* defines and uses.
+
+    Read from the source text, because the build system does not record it
+    and a CONVERTED unit emits no ``.mod``: the graph has to be known before
+    anything compiles, or a scheduled consumer finds no provider.
+    """
+    try:
+        text = src.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return (), ()
+    provides = tuple(dict.fromkeys(m.group(1).lower()
+                                   for m in _MODULE_PROVIDES.finditer(text)))
+    uses = tuple(dict.fromkeys(m.group(1).lower()
+                               for m in _MODULE_USES.finditer(text)))
+    return provides, uses
+
+
+# ── the link half ─────────────────────────────────────────────
+
+def _link_targets(tc: Toolchain) -> list[tuple[str, str]]:
+    """``(target, kind)`` for every link edge, deterministically ordered.
+
+    The KIND comes from the rule, not from inspecting the command: a build
+    system already knows whether it is making an executable or an archive,
+    and a command sniffing for ``ar`` in ``argv[0]`` reads that off a
+    convention rather than off the declaration.
+    """
+    out: list[tuple[str, str]] = []
+    for path, rule in tc.targets():
+        if any(k in rule for k in _LINK_EXE):
+            out.append((path, 'exe'))
+        elif any(k in rule for k in _LINK_LIB):
+            out.append((path, 'archive'))
+    return sorted(set(out))
+
+
+def _products(tc: Toolchain, by_object: dict[str, str]) -> list[Product]:
+    """The link products, with their members recorded as STEMS.
+
+    Members are stems, never file names: a member spelled ``isamax.f.o``
+    pins the link line to one form, and a unit converted to C++ would then
+    drop out of the archive while the link line still asked for it.
+
+    The inputs come from ``-t query``, which is the build system's own
+    answer about its own graph, rather than from the link command's operands
+    — a command may name a response file, or a library by a path that is not
+    an input edge at all.
+    """
+    targets = _link_targets(tc)
+    inputs = tc.inputs_many([t for t, _ in targets])
+    out: list[Product] = []
+    for (target, kind), (explicit, order) in zip(targets, inputs):
+        objects: list[str] = []
+        libs: list[str] = []
+        for tok in (*explicit, *order):
+            stem = by_object.get(str(tc.to_abs(tok)))
+            if stem is not None:
+                objects.append(stem)
+                continue
+            if Path(tok).suffix in _LIB_EXT:
+                libs.append(tc.in_tree_space(tok))
+        objects = list(dict.fromkeys(objects))
+        libs = list(dict.fromkeys(libs))
+        if not objects:
+            # A link edge with no unit of ours in it — a helper executable
+            # the build system makes for itself (CMake probes the compiler
+            # this way).  It is not part of the corpus's protocol.
+            continue
+        out.append(Product(
+            output=tc.in_tree_space(target),
+            kind=kind,
+            # An archive's members are what goes INTO it; an executable's own
+            # units are separate from the libraries it links, and the flat
+            # generator reads them as different fields.
+            members=tuple(objects) if kind == 'archive' else (),
+            objects=tuple(objects) if kind == 'exe' else (),
+            libs=tuple(libs) if kind == 'exe' else (),
+        ))
+    return out
+
+
+# ── the generated half ────────────────────────────────────────
+
+def _generated(tc: Toolchain) -> list[dict]:
+    """Sources the build produces, with the command and inputs that make them.
+
+    ``CUSTOM_COMMAND`` is the rule a build system gives a hand-written
+    generator, and the outputs that are SOURCES are the ones a generated
+    build must reproduce: it cannot compile a file that does not exist.
+
+    Deduped by ABSOLUTE path rather than by target name, and not just for
+    tidiness: a generator names each output twice, once relative to the tree
+    and once absolutely, as two separate targets.  Asking for a command per
+    SPELLING would ask twice for one file, which is the misalignment the
+    count check in :meth:`Toolchain.commands_for` exists to refuse.
+    """
+    pairs: dict[str, str] = {}
+    for path, rule in tc.targets():
+        if rule != 'CUSTOM_COMMAND':
+            continue
+        if Path(path).suffix not in SOURCE_EXTS:
+            continue
+        pairs.setdefault(str(tc.to_abs(path)), path)
+    if not pairs:
+        return []
+    ordered = sorted(pairs.items())
+    # Asked by the spelling `targets()` reported, not by the resolved path: a
+    # target has exactly the name its build system gave it, and asking for
+    # the absolute form fails on any generator that did not declare one.  The
+    # resolved path is for identity, not for asking.
+    spelled = [sp for _, sp in ordered]
+    commands = tc.commands_for(spelled)
+    inputs = tc.inputs_many(spelled)
+
+    out: list[dict] = []
+    for (abs_out, _), command, (explicit, order) in zip(ordered, commands,
+                                                        inputs):
+        # The rule's inputs are what must re-run it, deduped because the two
+        # spellings of one edge give its inputs twice.
+        depends = sorted({tc.in_tree_space(tc.to_abs(t))
+                          for t in (*explicit, *order)})
+        out.append({
+            'output': tc.in_tree_space(abs_out),
+            'command': tc.in_tree_space_cmd(command),
+            'depends': depends,
+        })
+    return out
+
+
+# ── the whole thing ───────────────────────────────────────────
+
+def extract_protocol(build_dir: Path | str, *,
+                     tree_root: Path | str | None = None,
+                     comment: str = '',
+                     work_root: Path | str | None = None,
+                     verify: bool = True) -> Protocol:
+    """Read a whole protocol out of *build_dir* and PROVE it, whoever built it.
+
+    The proof is not optional and it is not a separate step a caller can
+    forget: a protocol that has not been rebuilt from is not a product, so
+    this REFUSES to return one.  `problems()` empty means the file is well
+    formed, which says nothing about whether the build it describes can be
+    run — and the failures that matter here are exactly the ones that are
+    well formed and unrunnable.
+
+    *work_root* is where the proof's scratch trees go; it defaults to a
+    sibling of the build tree.  *verify=False* skips the proof and exists
+    only for iterating on the extractor itself, never for handing a protocol
+    to anything.
+
+    The backend is DECIDED here rather than passed in, and decided from the
+    TREE rather than from a flag: a tree holding ``build.ninja`` or
+    ``CMakeCache.txt`` is a ninja build, a tree holding Makefiles is a make
+    build, and a tree holding neither is refused with that said plainly.
+    A flag would move the question to the caller, and every caller that
+    guessed wrong would get an error naming the tool it did not use — which
+    is exactly how this used to fail for a make project.
+
+    *tree_root* is what :data:`src.private_protocol.TREE` will mean — the
+    tree the sources live in, which is what makes the result movable.  It
+    defaults to what each backend's own layout implies.
+    """
+    build = Path(build_dir).resolve()
+    proto = _read(build, tree_root, comment)
+    if not verify:
+        return proto
+    _prove(proto, build, tree_root, work_root)
+    return proto
+
+
+def _read(build: Path, tree_root: Path | str | None,
+          comment: str) -> Protocol:
+    """The protocol, from whichever way this tree can be read.
+
+    Two shapes are read here and they are the same shape: ASK THE BUILD
+    SYSTEM what it would run.  A ninja tree answers through its own
+    sub-tools; a tree whose build is a Makefile answers through `make -Bn`.
+    Neither is "a backend" in the sense of a plugin written in advance --
+    both are the one question, asked of whichever tool the tree offers.
+    """
+    if _is_ninja_tree(build):
+        return _read_ninja(build, tree_root, comment)
+    from .make_extract import extract_make_protocol, make_directories
+    if make_directories(build):
+        return extract_make_protocol(
+            build, tree_root=tree_root or build, comment=comment)
+    raise ExtractionError(
+        f'{build} does not answer "what would you run?" in any way this '
+        f'knows: no build.ninja, no CMakeCache.txt, and no Makefile in it or '
+        f'in an immediate subdirectory.  Ask the project how it is built, '
+        f'build it, and keep the tree it left behind.  Do NOT infer compile '
+        f'commands by reading the sources: a guessed protocol is one whose '
+        f'flags are almost right, which is the most expensive kind of wrong.')
+
+
+def _read_ninja(build: Path, tree_root: Path | str | None,
+                comment: str) -> Protocol:
+    """The protocol of a ninja or CMake build tree."""
+    root = (Path(tree_root).resolve() if tree_root
+            else infer_tree_root(build))
+    tc = Toolchain(build=build, root=root)
+    # The SECOND tree, when the build has one.  A build spans two trees
+    # whenever the corpus's sources live outside the build tree, and each
+    # file's identity must be measured from its own: measuring LAPACK's
+    # sources from `build_lapack/` drops every one of them to its basename,
+    # and the 23 names TESTING/EIG and TESTING/LIN share collapse into 23
+    # units.  Asked of the build — the sources it names ARE the answer — so
+    # nothing declares it and nothing can drift from it.
+    tc.roots = _stem_roots(tc)
+    # What the build PRODUCES must be known BEFORE anything is spelled: a
+    # path's meaning decides its spelling, and the speller asks `produced`.
+    #
+    # This set therefore cannot be built FROM `_generated`, which is itself a
+    # client of the speller — measured on the real LAPACK tree, that circular
+    # ordering emitted all 3489 generated sources and all 65 products as
+    # ABSOLUTE paths under the capture tree.  A replay from such a protocol
+    # writes 3489 files into the project it was supposed to be proving
+    # something about, which is the one thing a self-check must never do.
+    #
+    # Both sides come from the build's own edge list instead: `_edges` gives
+    # every output of every rule (objects, intermediates, generated sources,
+    # link targets), and the generated SOURCES are the edges whose rule is
+    # the build system's hand-written-generator rule.
+    produced: set[str] = {str(k) for k in _edges(tc, _raw_entries(tc))}
+    for path, rule in tc.targets():
+        # By RULE FAMILY, not by "ends in .o": the set has to hold every
+        # path this build WRITES, and the ones that are easy to forget are
+        # the very ones a replay must not aim at the capture tree — the
+        # generated sources and the link products.  (An `-o *.o` filter gave
+        # the compile objects and silently nothing else: measured, all 3489
+        # generated sources and all 65 products came out absolute.)
+        if (rule == 'CUSTOM_COMMAND' and Path(path).suffix in SOURCE_EXTS):
+            produced.add(str(tc.to_abs(path)))
+        elif any(k in rule for k in (*_LINK_EXE, *_LINK_LIB)):
+            produced.add(str(tc.to_abs(path)))
+    tc.produced = frozenset(produced)
+    generated = _generated(tc)
+    entries, by_object = _units(tc)
+    return Protocol(
+        compilation=entries,
+        products=_products(tc, by_object),
+        generated_inputs=generated,
+        comment=comment or f'onboarded from {build}',
+    )
+
+
+def extract_and_prove(build_dir: Path | str, *,
+                      tree_root: Path | str | None = None,
+                      comment: str = '',
+                      work_root: Path | str | None = None,
+                      jobs: int = 8) -> tuple[Protocol, 'CheckReport']:
+    """Extract, prove, and hand back BOTH the protocol and the evidence.
+
+    :func:`extract_protocol` is this with the report thrown away; it exists
+    for a caller that only wants the artifact and the refusal.  A caller that
+    has to SHOW someone the proof — which the onboarding skill does, because
+    a protocol nobody has seen rebuilt is a protocol nobody should trust —
+    needs the report itself.
+    """
+    build = Path(build_dir).resolve()
+    proto = _read(build, tree_root, comment)
+    work = (Path(work_root).resolve() if work_root
+            else build.parent / '.selfcheck')
+    report = _prove(proto, build, tree_root, work, jobs=jobs)
+    return proto, report
+
+
+def _prove(proto: Protocol, build: Path, tree_root: Path | str | None,
+           work_root: Path | str | None, *, jobs: int = 8) -> 'CheckReport':
+    """Rebuild from *proto* and refuse it if the rebuild does not match.
+
+    Refusing is the whole point.  A protocol is what every later build is
+    generated from, so a wrong one is not a wrong answer — it is a wrong
+    answer multiplied by every build that follows, each failing somewhere
+    that names the project rather than the protocol.
+    """
+    from .selfcheck import self_check
+    # The SAME answer the extraction used, from the same function.  A
+    # different one here compares the replay against the wrong tree, and the
+    # failure reads as "the protocol does not rebuild the project" when the
+    # build was fine.  `build.parent` was that wrong answer for an
+    # out-of-source CMake build whose tree root is the build directory
+    # itself: it pointed at the enclosing directory, where the products are
+    # NOT.
+    root = (Path(tree_root).resolve() if tree_root
+            else infer_tree_root(Path(build)))
+    work = (Path(work_root).resolve() if work_root
+            else build.parent / '.selfcheck')
+    report = self_check(proto, tree=root, reference_tree=root,
+                        work_root=work, jobs=jobs)
+    if not report.ok:
+        raise ExtractionError(
+            f'the protocol was extracted but did NOT rebuild the project, '
+            f'so it is not usable:\n{report.summary()}')
+    return report
+
+
+def infer_tree_root(build: Path) -> Path:
+    """What ``${TREE}`` should denote for an out-of-source CMake build.
+
+    Asked of the BUILD rather than left to the caller, because the caller has
+    no way to know and a wrong answer is silent: a placeholder one level off
+    names ``<root>/<root>/SRC/...``, and the extraction still reports
+    thousands of units with no problems.
+
+    The answer is the BUILD TREE, and the reason is what a build tree is
+    for.  A project's sources lie where the project keeps them — often
+    outside the build tree, sometimes in a separate checkout — and the
+    protocol leaves those ABSOLUTE, because they do not move and a replay
+    must read the very same files.  What the build tree holds, and what a
+    replay has to make for itself, is what the build GENERATED: LAPACK's
+    build tree contains 3,489 `_64` mirrors that exist nowhere else.
+
+    So the placeholder names the build tree, and the entries that live there
+    travel with the protocol; the entries that do not, do not.  In-source
+    builds make no difference here — their sources are inside the build tree
+    and are re-rooted, which is correct for them because a replay of an
+    in-source project is expected to be one.
+
+    WHEN THE BUILD HAS NO SOURCES OF ITS OWN, the answer moves UP.  MYSTRAN
+    is built as ``<tree>/_build`` while every source it compiles lives in
+    ``<tree>/src_overlay``; rooted at ``_build`` the sources are all OUTSIDE
+    the tree, so their identity falls back to the basename and the
+    submodules collide on names as ordinary as ``memory.c``, ``mmd.c`` and
+    ``util.c``.  Measured: 10 stems, 3349 units instead of 3339.  A tree
+    whose only source below it is a generated file names a subtree, not a
+    tree, and the answer is the directory above it.
+    """
+    build = Path(build).resolve()
+    # Only a NINJA build can be asked this way — the collision test reads the
+    # build's edge list through ninja's subtools.  A make tree is asked by its
+    # own backend (see `make_extract`), and running ninja at it would be a
+    # command that fails on a tree that is perfectly readable.
+    if not _is_ninja_tree(build):
+        return build
+    # Ask the question the root actually answers: do the units keep a
+    # DISTINCT identity below it?  A root one level too low puts the sources
+    # outside, their identity falls back to the basename, and submodules
+    # collide — so the test is the collisions themselves, not "are there
+    # sources here".  (MYSTRAN's `_build` DOES hold sources: the `_64`
+    # mirrors it generated.  A "has sources" test therefore says the root is
+    # fine while 10 stems are being silently merged.)
+    if not _stem_collisions(Toolchain(build=build, root=build)):
+        return build
+    parent = build.parent
+    if parent != build and parent.is_dir():
+        up = Toolchain(build=build, root=parent)
+        if not _stem_collisions(up):
+            return parent
+    return build
+
+
+def _is_ninja_tree(path: Path) -> bool:
+    """Does *path* hold a ninja build?  Asked of the tree, not of a flag."""
+    return (path / 'build.ninja').is_file() or (path / 'CMakeCache.txt').is_file()

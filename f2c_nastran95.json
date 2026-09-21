@@ -1,7 +1,17 @@
 {
   "comment": "NASTRAN-95 Fortran-to-C++ project config",
+  "tree_root": "/home/lurker/deepf2c/build_nastran",
+  "protocol": "build_nastran/protocol_fortran.json",
+  "binary_name": "nastran",
+  "driver_pair": "gfortran->g++",
+  "object_rule": "stem",
+  "cpp_root": "${TREE}/cpp_candidates",
+  "runtime_include": "/home/lurker/deepf2c/src",
+  "corpus_root": "benchmarks/NASTRAN-95/source",
+  "policy_flags": [
+    "-falign-functions=64"
+  ],
   "setup_script": ".github/skills/nastran95-build/scripts/setup_nastran95.py",
-  "build_script": ".github/skills/nastran95-build/scripts/build_nastran95.py",
   "benchmark_script": ".github/skills/nastran95-benchmark/scripts/benchmark.py",
   "source_dirs": [
     "benchmarks/NASTRAN-95/source/mis",
@@ -16,7 +26,8 @@
   "fc": "gfortran",
   "target_dir": "build_nastran",
   "pipeline_args": [
-    "--fc", "gfortran",
+    "--fc",
+    "gfortran",
     "--fno-automatic"
   ]
 }

@@ -1,7 +1,26 @@
 {
   "comment": "MYSTRAN Fortran-to-C++ project config",
+  "tree_root": "/home/lurker/deepf2c/build_mystran",
+  "protocol": "build_mystran/protocol_fortran.json",
+  "binary_name": "mystran",
+  "driver_pair": "gfortran->g++",
+  "cpp_root": "${TREE}/cpp_candidates",
+  "runtime_include": "/home/lurker/deepf2c/src",
+  "corpus_root": "benchmarks/MYSTRAN/Source",
+  "policy_flags": [
+    "-falign-functions=64"
+  ],
+  "overlay": [
+    [
+      "benchmarks/MYSTRAN/Source",
+      "src_overlay/Source"
+    ],
+    [
+      "benchmarks/MYSTRAN/submodules",
+      "src_overlay/submodules"
+    ]
+  ],
   "setup_script": ".github/skills/mystran-build/scripts/setup_mystran.py",
-  "build_script": ".github/skills/mystran-build/scripts/build_mystran.py",
   "benchmark_script": ".github/skills/mystran-benchmark/scripts/benchmark_mystran.py",
   "source_dirs": [
     "benchmarks/MYSTRAN/Source/ARPACK",
@@ -52,7 +71,8 @@
   ],
   "target_dir": "build_mystran",
   "pipeline_args": [
-    "--fc", "gfortran",
+    "--fc",
+    "gfortran",
     "--fno-automatic"
   ]
 }

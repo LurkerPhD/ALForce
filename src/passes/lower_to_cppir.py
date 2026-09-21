@@ -586,6 +586,7 @@ class LowerToCppIRPass(Pass):
         # seeded into every fresh ctx (_build_lower_ctx_uncached).
         self._temp_do_trip_counter: int = 0
         self._temp_char_ret_counter: int = 0
+        self._temp_select_counter: int = 0
 
         # ── Per-run PARAMETER index (see _params_by_file / _all_param_values_cached) ──
         # Every consumer below filters ``ctx.param_globals`` by the declaring
@@ -611,6 +612,7 @@ class LowerToCppIRPass(Pass):
         if self._lctx_cache is not None:
             self._temp_do_trip_counter = self._lctx_cache.do_trip_counter
             self._temp_char_ret_counter = self._lctx_cache.char_ret_temp_counter
+            self._temp_select_counter = self._lctx_cache.select_counter
 
     def _invalidate_lctx(self) -> None:
         """Discard the per-unit LowerContext cache.
@@ -777,6 +779,7 @@ class LowerToCppIRPass(Pass):
             # function (audit round 5 — ENTRY body + label-copy tail).
             do_trip_counter=self._temp_do_trip_counter,
             char_ret_temp_counter=self._temp_char_ret_counter,
+            select_counter=self._temp_select_counter,
         )
 
     def _current_unit_equiv_groups(self, ctx_pass: PassContext) -> List[list]:
@@ -956,6 +959,7 @@ class LowerToCppIRPass(Pass):
         self._lctx_cache = None
         self._temp_do_trip_counter = 0
         self._temp_char_ret_counter = 0
+        self._temp_select_counter = 0
 
         # ── Direct HIR lowering (ONLY path) ──
         hir_units = ctx.hir_units or None

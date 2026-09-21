@@ -107,3 +107,55 @@ end program p
     assert 'switch' in text, (
         'an INTEGER select lost its switch — it has a C++ equivalent and '
         'should keep it:\n' + text[-800:])
+
+
+def test_two_if_chain_selects_in_one_function_keep_distinct_temporaries(
+        tmp_path):
+    """Two SELECTs lowered to if-chains in ONE function scope must not share
+    the chain's temporary.
+
+    NASTRAN-95's `nastran_cmd_line` holds both shapes back to back:
+
+        select case (status)          ! open ranges -> if-chain, integer
+        case (1:) / case (:-1) / case default
+        ...
+        select case (trim(theArg))    ! CHARACTER -> if-chain
+        case ('-o') / case ('-l') / case default
+
+    The chain's temporary was the FIXED name `_f2c_sw_val`, and
+    `_dedup_unit_body` keeps only the first declaration of a repeated name in
+    a function scope — so the second chain's declaration was dropped and its
+    comparisons ran against the FIRST chain's `f2c_i4`:
+
+        nastran.cpp:191: error: ISO C++ forbids comparison between pointer
+                                and integer [-fpermissive]
+
+    A unique name per SELECT is what makes each chain's temporary its own.
+    """
+    r = _convert_and_compile(tmp_path, """program p
+  implicit none
+  integer :: status
+  character(len=80) :: thearg
+  status = 0
+  thearg = '-o'
+  select case (status)
+  case (1:)
+     print *, 'high'
+  case (:-1)
+     print *, 'low'
+  case default
+     print *, 'zero'
+  end select
+  select case (trim(thearg))
+  case ('-o')
+     print *, 'out'
+  case ('-l')
+     print *, 'log'
+  case default
+     print *, 'other'
+  end select
+end program p
+""")
+    assert r.returncode == 0, (
+        'two if-chain SELECTs in one function did not compile:\n'
+        + r.stderr[-1500:])

@@ -163,6 +163,20 @@ class LowerContext:
     # function and collide (audit round 5).
     do_trip_counter: int = 0
 
+    # ── SELECT CASE if-chain temporaries ──
+    # Snapshot of the pass-level _f2c_sw_val_<n> counter
+    # (LowerToCppIRPass._temp_select_counter).  A FIXED name is wrong for the
+    # same reason as _do_it_<n> above, and the failure is a hard compile
+    # error: two SELECTs in one function scope both declare `_f2c_sw_val`,
+    # _dedup_unit_body (one Fortran function scope) drops the second
+    # declaration, and the second chain's comparisons then run against the
+    # FIRST chain's variable — `f2c_i4 == "-o"` (NASTRAN nastran_cmd_line:
+    # `select case (status)` followed by `select case (trim(theArg))`, both
+    # lowered to an if-chain, the first by its open ranges and the second
+    # because a CHARACTER selector has no C++ switch).  Lives on the PASS for
+    # the audit-round-5 reason recorded on do_trip_counter.
+    select_counter: int = 0
+
     # ── Alternate return tracking ──
     has_alt_return: bool = False  # subroutine uses RETURN N (alt return mechanism)
 

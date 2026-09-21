@@ -2943,7 +2943,16 @@ def _lower_select_case_as_if_chain(stmt: HirSelectCase, expr_obj: CppExpression,
       * a CHARACTER selector — a C++ switch requires an integral controlling
         expression, and Fortran's SELECT CASE does not.
     """
-    temp_name = "_f2c_sw_val"
+    # A UNIQUE name per SELECT, not the fixed `_f2c_sw_val`: one Fortran
+    # function scope can hold two if-chain SELECTs (NASTRAN nastran_cmd_line
+    # has `select case (status)` with open ranges and `select case
+    # (trim(theArg))` over CHARACTER), `_dedup_unit_body` keeps only the
+    # first declaration of a repeated name, and the second chain would then
+    # compare against the first chain's variable.  The counter is per-unit
+    # monotonic on the pass, like `_do_it_<n>`; see LowerContext.select_counter
+    # for why it cannot be derived from the content or kept per-context.
+    ctx.select_counter += 1
+    temp_name = f"_f2c_sw_val_{ctx.select_counter}"
     # The temporary takes the SELECTOR's type, not INTEGER: a CHARACTER
     # select compares trimmed strings, and declaring the temp `f2c_i4` made
     # `f2c_i4 == "-o"` a comparison between distinct pointer types.

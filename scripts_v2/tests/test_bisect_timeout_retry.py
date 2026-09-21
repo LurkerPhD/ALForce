@@ -141,11 +141,19 @@ def test_mixed_timeout_and_diff_splits_immediately(tmp_path, monkeypatch):
 
 
 def _mystran_verify():
-    """MYSTRAN's `_stem_compiled_as_cpp`, where the freshness rule lives."""
-    import importlib
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]
-                           / '.github' / 'skills' / 'mystran-build' / 'scripts'))
-    return importlib.import_module('build_mystran')._stem_compiled_as_cpp
+    """MYSTRAN's `_stem_compiled_as_cpp`, where the freshness rule lives.
+
+    Through the SEAM: the corpus is described by data now, so the builder is
+    obtained from its config rather than imported from a corpus module.  The
+    member is the same `BUILDER_CONTRACT` slot it always was.
+    """
+    import json
+    root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(root))
+    from edd.builder_seam import builder_for
+    cfg = json.loads((root / 'f2c_mystran.json').read_text(encoding='utf-8'))
+    cfg['_config_dir'] = str(root)
+    return builder_for(cfg, target_dir=root / 'build_mystran')._stem_compiled_as_cpp
 
 
 def test_freshness_gate_rejects_stale_object(tmp_path):

@@ -9,6 +9,8 @@ globals and nested closures (``_save`` / ``_fmt_stats``).
 import shutil
 from pathlib import Path
 
+from src.build_plan import instance_tree
+from . import builder_seam
 from . import config as cfg_mod
 from . import state as st
 from . import log
@@ -34,11 +36,33 @@ class EddContext:
         # Project-declared Fortran module output dirs, relative to build_curr.
         self.module_dirs = [Path(p) for p in cfg.get('module_dirs', [])]
         mode = getattr(args, 'mode', 'debug')
-        self.origin_dir = self.target_dir / f'origin_{mode}'
+        # The ORIGIN instance — the corpus's own build, the baseline every
+        # flip is compared against.  Its name is the corpus's when the config
+        # says so, because the onboard skill captures its protocol from an
+        # ALREADY-BUILT tree and that tree is the one the protocol's paths
+        # point into: a relative `-I`, a header under `Binaries/`, a third
+        # party library.  Naming a different directory here would leave those
+        # absolute paths pointing at a tree the flow no longer maintains —
+        # and the fix is not to rewrite them but to agree on the directory.
+        #
+        # Deriving the origin this way also makes the two names THE SAME
+        # directory rather than two directories that happen to hold the same
+        # build, which is what lets a purged `build_<corpus>` be rebuilt
+        # without the protocol's paths going stale.
+        declared = cfg.get('origin_instance')
+        self.origin_dir = (instance_tree(self.target_dir, declared, mode)
+                           if declared else self.target_dir / f'origin_{mode}')
 
-        # Tuning + builder
+        # Tuning + builder.  The SEAM decides which builder, so a caller
+        # cannot tell whether this corpus is onboarded: a config that
+        # describes its build as data gets the generic implementation, and
+        # one that still carries a Python module keeps it until it is
+        # onboarded.  Reaching for `import_builder` here instead would make
+        # every call site corpus-specific again, which is how three builders
+        # came to exist.
         self.tuning = cfg_mod.Tuning.load()
-        self.builder = cfg_mod.import_builder(cfg)
+        self.builder = builder_seam.builder_for(
+            cfg, target_dir=Path(self.target_dir), args=args)
         self.fflags, self.cxxflags = self.builder._get_flags(args.mode)
 
         # Strategy

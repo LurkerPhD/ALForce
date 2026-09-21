@@ -87,6 +87,27 @@ def extract_fail_details(bench_output: str, bench_ok: bool) -> str:
 # residuals and print a verdict) has no golden to store and records that the
 # reference build ran green instead.  That is the corpus's decision to make,
 # so it lives in the corpus's hooks — never in a branch here.
+def builder_forget_build(builder, build_dir: Path) -> None:
+    """Discard what a BUILD derived, keeping what the corpus SHIPS.
+
+    The origin tree holds both, and they must not be confused: the sources,
+    the third-party libraries under it and its resources are the AUTHORITY
+    for every later state (nothing else can produce them), while the objects,
+    the CMake build directory and the products are derived and will be made
+    again.
+
+    Asked of the builder rather than hard-coded here, because which
+    subdirectories are derived is a fact about the corpus's layout — MYSTRAN
+    builds into `_build/`, a make corpus into `mis/`, `mds/` and `bd/` —
+    and a guess that removes too little leaves a stale build while one that
+    removes too much destroys the authority.
+    """
+    forget = getattr(builder, '_forget_build', None)
+    if forget is None:
+        return
+    forget(Path(build_dir))
+
+
 def origin_ready(origin_dir: Path, cfg: dict | None = None) -> bool:
     """True if *origin_dir* already holds a usable origin for this corpus."""
     env = bench_hooks.BenchEnv(
@@ -132,7 +153,7 @@ def _publish_compile_commands(cfg: dict, build_dir: Path) -> None:
     A corpus that needs per-file compiler flags gets them from a compile
     database, and for LAPACK that database is a BUILD ARTIFACT: CMake writes
     it next to the build it configured (``-DCMAKE_EXPORT_COMPILE_COMMANDS=ON``
-    in ``build_lapack.py::_cmake_build``).  For the reference build that
+    in the corpus's own CMake configure).  For the reference build that
     directory is the scratch ``_origin_<mode>_tmp`` — not the path a consumer
     reads — so without this the file the config declares is never created on a
     clean tree, and the run dies at startup before its first step.
@@ -165,11 +186,22 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
     full suite on it — NOT by using the project's bundled goldens.  Reused
     as-is when already present.  Returns True when ready.
     """
-    origin_dir = ctx.origin_dir
-    # The reference build's CMake dir: the sibling scratch dir, and where
-    # CMake exports its compile database.  Derived once, before the early
-    # return, so the publish path and the build path cannot drift.
-    build_dir = Path(origin_dir).parent / f'_origin_{mode}_tmp'
+    origin_dir = Path(ctx.origin_dir)
+    # The reference build's CMake dir IS the origin dir.  It used to be a
+    # sibling scratch (`_origin_<mode>_tmp`) that the build wrote and the
+    # benchmark then published from, and the split cost more than it bought:
+    #   * the onboard skill captures a corpus's protocol from an ALREADY-BUILT
+    #     tree, and the protocol's paths (a relative `-I`, a third-party
+    #     header, a bundled library) point into THAT tree.  A flow that builds
+    #     somewhere else leaves them pointing at a tree it no longer
+    #     maintains — and the cure is not to rewrite the paths but for both
+    #     to name the same directory;
+    #   * a purged `build_<corpus>` can be rebuilt, and the rebuild lands
+    #     where the protocol expects because there is only one place it could.
+    # So there is ONE origin tree: the build happens IN it, and the reference
+    # `.out` files stay in it too, exactly as before — the only thing that
+    # changed is WHERE THE BUILD WROTE, which was the whole point.
+    build_dir = origin_dir
     if origin_ready(origin_dir, ctx.cfg):
         log.action(f"origin {origin_dir} already exists — using directly",
                    action=Action.INFO)
@@ -179,14 +211,18 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
         _publish_compile_commands(ctx.cfg, build_dir)
         return True
 
-    origin_dir = Path(origin_dir).resolve()
+    build_dir = Path(build_dir).resolve()
     log.action("origin missing — generating from original build ...",
                action=Action.INFO)
     builder = ctx.builder
     fflags, _cxxflags = builder._get_flags(mode)
     jobs = origin_jobs(ctx)
-    if build_dir.exists():
-        shutil.rmtree(build_dir)
+    # NOT `rmtree(build_dir)`: the build dir IS the origin tree, and the
+    # origin tree is an AUTHORITY — it holds the corpus's sources, its
+    # third-party libraries and its resources, which nothing can regenerate.
+    # Only what a build DERIVES may be discarded, and the builder knows which
+    # that is (see `builder_forget_build`): `_build/`, `bin/`, the objects.
+    builder_forget_build(builder, build_dir)
     build_dir.mkdir(parents=True, exist_ok=True)
     builder._setup_build_dir(build_dir, cpp_candidates_dir=None)
     ok, build_output = builder._build_fort(build_dir, jobs, fflags, clean=True)

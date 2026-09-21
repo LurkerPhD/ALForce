@@ -115,10 +115,18 @@ def generate_dummy_project(
     bad = bad_stems or []
     (root / "dummy_faults.json").write_text(json.dumps({"bad": bad}))
 
-    # An already-ready origin skips real benchmark generation.
-    origin = root / "origin_release" / "dummy"
-    origin.mkdir(parents=True, exist_ok=True)
-    (origin / "dummy.out").write_text("golden\n")
+    # An already-ready origin skips real benchmark generation — so it has to
+    # satisfy the whole contract by itself, INCLUDING the executable.  It did
+    # not used to: the fixture wrote its golden into `origin_release/` while
+    # the flow looked in `origin_<mode>/`, the two never matched, and the
+    # build ran anyway.  Now they are one directory (which is the point of
+    # the unified origin), the skip takes effect, and a golden without an
+    # executable is a corpus the benchmark cannot run.
+    origin = root / "origin_release"
+    (origin / "dummy").mkdir(parents=True, exist_ok=True)
+    (origin / "dummy" / "dummy.out").write_text("golden\n")
+    (origin / "bin").mkdir(parents=True, exist_ok=True)
+    (origin / "bin" / "dummy").write_text('#!/bin/sh\nexit 0\n')
 
     build_script = root / "dummy_build.py"
     build_script.write_text(
@@ -183,12 +191,22 @@ def generate_dummy_project(
         "p.add_argument('-x')\n"
         "p.add_argument('--baseline')\n"
         "p.add_argument('--timeout')\n"
-        "p.add_argument('-k', action='store_true')\n"
-        "args, _ = p.parse_known_args()\n"
-        "if not args.x or not Path(args.x).exists():\n"
-        "    print('BENCH_ERROR: missing executable')\n"
-        "    sys.exit(1)\n"
-        "print('PASS: 1')\n"
+        "p.add_argument('-k', action='store_true')\n\n\n"
+        # A GUARD, and not decoration: the harness IMPORTS this file to read
+        # the corpus's hooks (see edd.bench_hooks.corpus_module), so
+        # module-level argument parsing runs at import time and kills the
+        # process it was imported into.  Every shipped benchmark script
+        # already has one; the fixture did not, which is why it was the only
+        # place this showed up.
+        "def main():\n"
+        "    args, _ = p.parse_known_args()\n"
+        "    if not args.x or not Path(args.x).exists():\n"
+        "        print('BENCH_ERROR: missing executable')\n"
+        "        return 1\n"
+        "    print('PASS: 1')\n"
+        "    return 0\n\n\n"
+        "if __name__ == '__main__':\n"
+        "    sys.exit(main())\n"
     )
 
     fix_script = root / "dummy_fix.py"

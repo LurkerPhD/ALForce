@@ -142,13 +142,28 @@ _MODULE_CACHE: dict = {}
 
 
 def corpus_module(cfg: dict):
-    """The corpus's own build-script module, or None when it declares none.
+    """The module a corpus keeps its benchmark hooks in, or ``None``.
 
-    Tolerant by design: the harness also runs with minimal configs (unit
-    tests, tooling), so a missing ``build_script`` yields no overrides rather
-    than an error.
+    The BENCHMARK script first, and the build script only as a fallback.
+
+    Hooks used to be looked for only in ``build_script``, which tied a
+    corpus's benchmark semantics to its builder — and the builders are being
+    deleted (a corpus described by a private protocol needs no Python).  A
+    deletion would have taken the hooks with it, silently: the harness falls
+    back to its defaults, which for a corpus whose suite does not accept
+    ``--baseline`` invokes it with one anyway.
+
+    They were never builder code.  A hook receives a :class:`BenchEnv` the
+    harness assembles — its own contract says "no corpus knowledge" — and the
+    hooks in question read ``build_dir``, ``origin_dir`` and ``ok`` as
+    PARAMETERS.  Nothing in them builds.
+
+    The fallback stays because a corpus may legitimately keep both in one
+    module, and because a config that declares only ``build_script`` (every
+    unit test, most tooling) must keep working.
     """
-    script = (cfg or {}).get('build_script')
+    script = ((cfg or {}).get('benchmark_script')
+              or (cfg or {}).get('build_script'))
     if not script:
         return None
     key = str(script)

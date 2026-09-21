@@ -67,8 +67,13 @@ HISTORY = ROOT / 'benchmarks' / 'history'
 # The build *driver* is this checkout's copy.  It is a driver, not an input to
 # the compiled result: the inputs are pinned by --project-root (MYSTRAN
 # sources + runtime) and --f2c-state/--cpp-candidates (the generated tree).
-BUILD_SCRIPT = (ROOT / '.github' / 'skills' / 'mystran-build' / 'scripts'
-                / 'build_mystran.py')
+#
+# It is the GENERIC driver, not a corpus module: a corpus is described by a
+# private protocol plus its config, and the two things a rebuild needs are
+# "build this state of this corpus" and "what corpus is this" — both of which
+# are that description, not code.
+BUILD_DRIVER = ROOT / 'scripts_v2' / 'edd' / 'generic_builder.py'
+CONFIG = ROOT / 'f2c_mystran.json'
 
 
 def _fail(msg: str) -> None:
@@ -369,8 +374,9 @@ def build(plan: dict, proj: str = 'mystran', jobs: int | None = None,
     scratch = Path(plan['scratch'])
     build_dir = scratch / f'build_{proj}'
 
-    cmd = [sys.executable, '-u', str(BUILD_SCRIPT),
+    cmd = [sys.executable, '-u', str(BUILD_DRIVER),
            '-b', str(build_dir),
+           '--config', str(CONFIG),
            '--mode', mode or 'release',
            '-j', str(jobs or (os.cpu_count() or 4)),
            '--project-root', plan['scratch'],

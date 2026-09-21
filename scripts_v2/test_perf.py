@@ -33,14 +33,14 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 PERF_DIR = ROOT / 'tests' / 'perf'
 SRC_RUNTIME = ROOT / 'src'
 
-# Release flags, mirroring the NASTRAN all-C++ build (build_nastran95.py).
+# Release flags, mirroring the NASTRAN all-C++ build.
 FFLAGS = ('-O2 -w -fno-range-check -fno-automatic -fcray-pointer '
           '-finit-local-zero -fallow-argument-mismatch -fallow-invalid-boz '
           '-fno-tree-copy-prop -fno-tree-dominator-opts -fno-tree-dse '
           '-fno-tree-fre -fno-code-hoisting -fno-tree-pre').split()
 # -fno-tree-loop-distribute-patterns: g++ turns runtime-bounded zero loops
 # into memset calls (gfortran inlines).  Keep perf cases on the same C++
-# flags as the NASTRAN release build (build_nastran95.py).
+# flags as the NASTRAN release build.
 CXXFLAGS = ('-std=c++17 -O2 -fcf-protection=none -fno-strict-aliasing '
             '-fno-tree-loop-distribute-patterns -w').split()
 

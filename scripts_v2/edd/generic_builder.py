@@ -1,0 +1,687 @@
+"""The seven ``BUILDER_CONTRACT`` members, for ANY corpus.
+
+A corpus is onboarded once — the skill reads its own build and writes a
+private protocol — and from then on it is described entirely by DATA: that
+protocol plus the deployment facts the protocol cannot carry (which driver
+pair to flip through, where converted sources live, which runtime to
+include).  Nothing is imported from the corpus's directory.
+
+That replaces three per-corpus modules that implemented one idea three
+times.  The idea: a state table says which form each unit takes; the two
+protocols say what those forms ARE (the C++ one DERIVED, not read); and the
+pair produces one flat ``CMakeLists.txt`` (:mod:`src.flat_cmake`).  This
+module is the adapter that puts that idea behind the interface the flow
+already calls.
+
+Why the C++ protocol is derived: it is not a fact about the corpus.  It is
+the same build with a different driver, so it is a pure function of the
+Fortran protocol plus the declared driver pair — see
+:mod:`src.protocol_variant`, where the mapping is a table.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from src.flat_cmake import CONVERTED_STATES, flat_cmake, select
+from src.protocol_variant import merge_variants
+from src.private_protocol import Protocol, ProtocolError, TREE, expand_tree
+
+__all__ = ['CorpusLayout', 'GenericBuilder', 'BuildResult',
+           'DEFAULT_MODE_FLAGS', 'imported_names']
+
+#: The flags a corpus gets when it declares none.  These are the values the
+#: three shipped corpora use, stated once here rather than three times
+#: inside three modules.
+DEFAULT_MODE_FLAGS = {
+    'debug': ('-O0 -g', '-O0 -g -std=c++17'),
+    'release': ('-O2 -fno-automatic', '-O2'),
+    'relwithdebinfo': ('-O2 -g -fno-automatic', '-O2 -g'),
+}
+
+
+@dataclass(frozen=True)
+class BuildResult:
+    """What a build attempt says: whether it worked, and everything it said.
+
+    *output* is the WHOLE output, not the tail: a compile error and the line
+    that caused it can be hundreds of lines apart, and a caller that shows
+    the last N lines is showing the linker's summary of a problem the
+    compiler described.
+    """
+
+    ok: bool
+    output: str = ''
+
+
+@dataclass
+class CorpusLayout:
+    """Everything the generic builder needs, all of it data."""
+
+    target_dir: Path
+    #: The protocol the skill produced.  Relative names resolve against
+    #: *target_dir*.
+    protocol_fortran: str = 'protocol_fortran.json'
+    #: An optional HAND-WRITTEN C++ protocol.  ``None`` — the normal case —
+    #: means "derive it", which is the only path any flow uses.
+    protocol_cpp: str | None = None
+    #: The conversion output root, ``${TREE}``-anchored or absolute.
+    cpp_root: str = f'{TREE}/cpp_candidates'
+    #: The directory CONTAINING ``runtime/`` — the deepf2c source root.
+    runtime_include: str = ''
+    #: The corpus's own source root, when its sources live outside the build
+    #: tree.  A run spans two trees whenever the build generates sources
+    #: (LAPACK's ``_64`` mirrors); each file keeps its path below ITS OWN.
+    corpus_root: str = ''
+    #: Which driver mapping the flip goes through — a KEY into
+    #: ``src/data/driver_map/pairs/``, so a third compiler is a third table
+    #: rather than a third branch.
+    driver_pair: str = 'gfortran->g++'
+    #: Declared per-mode ``(fflags, cxxflags)``.  Corpus policy.
+    mode_flags: dict = field(default_factory=dict)
+    #: Extra include dirs beyond the mandatory ones.
+    extra_includes: tuple[str, ...] = ()
+    #: Flags every converted unit gets, beyond the mandatory set.
+    policy_flags: tuple[str, ...] = ()
+    #: The DECLARED object-naming rule; the build system owns that namespace.
+    object_rule: str = 'source_name'
+    fc: str = 'gfortran'
+    #: Declared when the products do not name one — a corpus whose run target
+    #: is a whole test tree (LAPACK has 62 binaries) still needs "the exe".
+    binary_name: str = ''
+    #: Extra flags appended for the origin (pure-Fortran) build.
+    extra_fflags: str = ''
+    #: Trees to COPY into a fresh build tree, as ``(from, to)`` pairs, both
+    #: relative to the config dir and to the build tree respectively.
+    #:
+    #: This is a deployment fact and not a protocol one.  MYSTRAN's build
+    #: compiles sources it first copied into ``<tree>/src_overlay`` — the
+    #: copy carries the headers GKlib includes by name — and a replay that
+    #: makes only what the protocol names finds neither the headers nor the
+    #: directories.  The protocol cannot carry it: copying a tree is not a
+    #: command that produces a source, and a protocol that tried would be
+    #: describing a build system's step rather than the build.
+    overlay: tuple[tuple[str, str], ...] = ()
+    cmake_generator: str = 'Ninja'
+
+    #: Where a RELATIVE protocol name resolves from.  The corpus config's own
+    #: directory — the same base every other relative path in that file uses
+    #: (`compile_commands` is spelled the same way) — and NOT `target_dir`:
+    #: a corpus declares `build_lapack/protocol_fortran.json` while its
+    #: `target_dir` is already `build_lapack`, so resolving against the
+    #: latter asks for `build_lapack/build_lapack/...`.
+    config_dir: Path = field(default_factory=Path)
+
+    def protocol_path(self, name: str) -> Path:
+        p = Path(name)
+        if p.is_absolute():
+            return p
+        base = Path(self.config_dir) if str(self.config_dir) else Path.cwd()
+        return base / p
+
+    def load_fortran(self) -> Protocol:
+        """The Fortran protocol.  REQUIRED, so a missing file is an error
+        naming the path and the key — not a bare FileNotFoundError from
+        three frames down."""
+        path = self.protocol_path(self.protocol_fortran)
+        if not path.is_file():
+            raise ProtocolError(
+                f'the Fortran protocol is missing: {path} (declared by the '
+                f'config\'s `protocol` key). A build cannot be described '
+                f'without it; onboard the corpus first, or correct the '
+                f'declaration.')
+        return Protocol.load(path)
+
+    def load_cpp(self) -> Protocol:
+        """The hand-written C++ protocol, if one was declared.
+
+        Empty is the normal case and not an error: the C++ side is DERIVED
+        from the Fortran one, and a corpus that has not been converted
+        anywhere has nothing else to say.
+        """
+        if self.protocol_cpp is None:
+            return Protocol()
+        path = self.protocol_path(self.protocol_cpp)
+        if not path.is_file():
+            return Protocol()
+        return Protocol.load(path)
+
+    def deployment(self, tree: Path):
+        """The facts the protocol cannot carry, as :class:`Deployment`."""
+        from src.protocol_variant import Deployment
+        return Deployment(
+            tree=Path(tree), cpp_root=self.cpp_root,
+            runtime_include=self.runtime_include,
+            corpus_root=self.corpus_root,
+            object_rule=self.object_rule,
+            policy_flags=self.policy_flags,
+            extra_includes=self.extra_includes)
+
+
+def _tail_key(text: str) -> str:
+    """The comparison form of a stem or a state key.
+
+    Strip the extension, then the leading path: what both spellings of one
+    unit are guaranteed to share is the tail, because only the WIDTH of the
+    root they were measured from differs.  Lower-cased because the two
+    producers do not agree on case (a plan yields ``.F90`` where the source
+    is ``.f90``).
+    """
+    from src.private_protocol import canonical_stem
+    return canonical_stem(text).rsplit('/', 1)[-1].lower()
+
+
+def _state_for_stems(state_map: dict, fortran: Protocol) -> dict[str, str]:
+    """*state_map* keyed the way :func:`select` will look it up.
+
+    The state table's keys and the protocol's stems are spelled differently
+    and neither is wrong: the table comes from the plan (a source path
+    relative to the corpus's own root, WITH its extension), the stems from
+    the extractor (no extension, path below whatever root the protocol was
+    captured against).  So a state key is the TAIL of a stem, extension
+    aside — matching by exact string made every lookup miss, which left every
+    stem on the Fortran default and gave the state table NO effect.
+
+    A tail may denote SEVERAL stems (LAPACK's ``xerbla_64`` exists in twenty
+    products), so the index maps a tail to EVERY stem it denotes rather than
+    keeping whichever came last.
+    """
+    if not state_map:
+        return {}
+    by_tail: dict[str, list[str]] = {}
+    for e in fortran.compilation:
+        if (e.variant or 'fortran') == 'fortran':
+            by_tail.setdefault(_tail_key(e.stem), []).append(e.stem)
+    out: dict[str, str] = {}
+    for key, value in state_map.items():
+        for stem in by_tail.get(_tail_key(key), ()):
+            out[stem] = value
+    return out
+
+
+def _warn_on_unmatched_state(state_map: dict, layout: CorpusLayout) -> None:
+    """Say so when the state table cannot be matched to the protocol.
+
+    A table whose keys match nothing is a table with no effect, and the build
+    it produces — everything in Fortran — looks like a success.  That is how
+    a whole-tree all-C++ check came to pass while compiling no C++.
+    """
+    if not state_map:
+        return
+    try:
+        fortran = layout.load_fortran()
+    except ProtocolError:
+        return
+    if _state_for_stems(state_map, fortran):
+        return
+    stems = sorted(e.stem for e in fortran.compilation)[:2]
+    print(f'WARNING: none of the {len(state_map)} state-table keys match any '
+          f'of the {len(fortran.compilation)} protocol stems, so the state '
+          f'has NO effect on this build — every stem will build as Fortran. '
+          f'state key sample: {sorted(state_map)[:2]}; stem sample: {stems}',
+          file=sys.stderr)
+
+
+def _stem_object_names(stem: str) -> tuple[str, ...]:
+    """The object files a CONVERTED *stem* could have produced.
+
+    Both object rules, because which one applies is the corpus's declaration
+    and the guard's job is to answer "did this build as C++", not to insist
+    on a spelling.  A make build emits ``<stem>.o`` for both variants, so the
+    bare name has to be considered.
+    """
+    from src.private_protocol import canonical_stem
+    base = canonical_stem(Path(stem).name)
+    return (f'{base}.cpp.o', f'{base}.o')
+
+
+def _fortran_objects(stem: str) -> tuple[str, ...]:
+    """The objects a FORTRAN compile of *stem* could have produced.
+
+    Symmetric with :func:`_stem_object_names`: a stem that just left the
+    converted set strands its ``.cpp.o``, and one that just entered it
+    strands the Fortran object — which makes the conversions-on-disk check
+    answer on a file nothing will rebuild.
+    """
+    from src.private_protocol import canonical_stem
+    base = canonical_stem(Path(stem).name)
+    return (f'{base}.f.o', f'{base}.f90.o', f'{base}.F.o', f'{base}.F90.o',
+            f'{base}.for.o', f'{base}.f77.o')
+
+
+class GenericBuilder:
+    """The seven ``BUILDER_CONTRACT`` members, for any corpus."""
+
+    #: ONE signature for all corpora.  The per-corpus modules disagreed on
+    #: `clean`'s default and on which parameter sat third in
+    #: `_regenerate_makefiles`; a caller could not tell which it was talking
+    #: to, and the disagreement was invisible only because the bodies were
+    #: duck-typed.
+    SIGNATURE = ('build_dir', 'f2c_state', 'jobs', 'fflags', 'cxxflags',
+                 'clean', 'incremental', 'cpp_candidates_dir',
+                 'prev_converted')
+
+    def __init__(self, layout: CorpusLayout):
+        self.layout = layout
+        if not layout.runtime_include:
+            raise ProtocolError(
+                'runtime_include is required: generated C++ includes '
+                '"runtime/common.h", which resolves against the directory '
+                'containing runtime/')
+
+    # ── identity ──────────────────────────────────────────────
+    @property
+    def BINARY_NAME(self) -> str:
+        """The single executable a caller looks for, when the corpus has one.
+
+        Declared when the products do not name it; otherwise the first
+        executable product's file name.  A corpus whose run target is a whole
+        test tree declares one, because its products are many binaries and
+        the harness's "the exe" is a convention it still needs.
+        """
+        if self.layout.binary_name:
+            return self.layout.binary_name
+        for p in self.layout.load_fortran().products:
+            if p.kind == 'exe':
+                return Path(expand_tree(p.output,
+                                        self.layout.target_dir)).name
+        return ''
+
+    # ── flags ─────────────────────────────────────────────────
+    def _get_flags(self, mode: str) -> tuple[str, str]:
+        """``(fflags, cxxflags)`` — declared policy, or the baseline."""
+        declared = self.layout.mode_flags.get(mode)
+        if declared:
+            return (declared[0], declared[1])
+        return DEFAULT_MODE_FLAGS.get(mode, DEFAULT_MODE_FLAGS['release'])
+
+    # ── the tree ──────────────────────────────────────────────
+    def _setup_build_dir(self, build_dir: Path,
+                         cpp_candidates_dir: Path | None = None) -> None:
+        """Create the build tree and make the candidate sources reachable.
+
+        The candidates live outside it, and the generated CMake refers to
+        them through ``cpp_root``.  A LINK rather than a copy: the conversion
+        writes there continuously, and a copy would go stale mid-run.
+        """
+        build_dir = Path(build_dir)
+        build_dir.mkdir(parents=True, exist_ok=True)
+        self._deploy_overlay(build_dir)
+        cand = (Path(cpp_candidates_dir) if cpp_candidates_dir is not None
+                else Path(self.layout.target_dir) / 'cpp_candidates')
+        link = build_dir / 'cpp_candidates'
+        if not cand.is_dir():
+            return
+        if link.is_symlink():
+            if link.resolve() == cand.resolve():
+                return
+            link.unlink()
+        elif link.exists():
+            shutil.rmtree(link)
+        try:
+            link.symlink_to(cand.resolve(), target_is_directory=True)
+        except OSError:
+            # A filesystem without symlinks still builds; it just does not
+            # track later conversions.  Not silent: reported.
+            print(f'[generic_builder] could not link {link} -> {cand}; the '
+                  f'candidate tree will not track the conversion',
+                  file=sys.stderr)
+
+    def _deploy_overlay(self, build_dir: Path) -> None:
+        """Copy the declared overlay trees into a FRESH build tree.
+
+        Only when they are not already there: the copies are large, and a
+        rebuild that re-copied them would discard whatever the conversion
+        has since written into the tree.
+        """
+        import shutil as _sh
+        for src_rel, dst_rel in self.layout.overlay:
+            src = Path(self.layout.config_dir) / src_rel
+            dst = Path(build_dir) / dst_rel
+            if dst.exists() or not src.exists():
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if src.is_dir():
+                _sh.copytree(
+                    src, dst,
+                    ignore=_sh.ignore_patterns('.git', '*.git', '.git*'))
+            else:
+                _sh.copy2(src, dst)
+
+    # ── state ─────────────────────────────────────────────────
+    @staticmethod
+    def _state_map(f2c_state) -> dict:
+        """The state table, UNWRAPPED.
+
+        ``build.py`` passes ``{'stem_status': {...}}``; ``select`` wants the
+        inner mapping.  Doing this in one place is what keeps the wrapped and
+        unwrapped spellings from becoming two readers of one table.
+        """
+        if not f2c_state:
+            return {}
+        if isinstance(f2c_state, dict) and 'stem_status' in f2c_state:
+            return dict(f2c_state.get('stem_status') or {})
+        return dict(f2c_state)
+
+    # ── generation (the ONE expression of the selection) ──────
+    def _generate(self, build_dir: Path, state_map: dict,
+                  *, default: str = 'fortran') -> tuple[Path, object]:
+        """Write the flat CMakeLists for *state_map*; return its path + sel.
+
+        No build.  ``_regenerate_makefiles`` and both build paths call this,
+        so the selection is expressed in exactly one place.
+        """
+        from src.flat_cmake import reconcile_state
+
+        build_dir = Path(build_dir).resolve()
+        # The WRITER creates its own directory: `_regenerate_makefiles` is
+        # called directly (by reconcile) without going through
+        # `_setup_build_dir`, and a writer that assumes its destination
+        # exists fails exactly on the path that expresses a selection without
+        # building one.
+        build_dir.mkdir(parents=True, exist_ok=True)
+        fortran = self.layout.load_fortran()
+        # The C++ protocol is DERIVED unless one was declared by hand.
+        cpp = self.layout.load_cpp()
+        if not cpp.compilation:
+            cpp = self._derive_cpp(build_dir, fortran)
+        merged = merge_variants(fortran, cpp)
+        # The layering is part of the flow's contract with the loop, and the
+        # loop is not here to apply it: reconcile the state so a provider
+        # whose consumers stay Fortran goes back to TODO, and say which.
+        rec = reconcile_state(merged, _state_for_stems(state_map, fortran),
+                              default=default)
+        for message in rec.messages:
+            print(f'WARNING: {message}', file=sys.stderr)
+        selection = select(merged, rec.state, default=default)
+        flat_cmake(merged, rec.state, tree=build_dir,
+                   runtime_include=self.layout.runtime_include)
+        return build_dir / 'CMakeLists.txt', selection
+
+    def _regenerate_makefiles(self, build_dir: Path, converted,
+                              fflags: str = '', cxxflags: str = '') -> None:
+        """Express the selection, WITHOUT building.
+
+        ``reconcile`` calls this when it needs the build tree to reflect a
+        new selection but is not ready to compile.  It is the same generation
+        the build paths use, minus the build.
+        """
+        state = (converted if isinstance(converted, dict)
+                 else {stem: 'PASS' for stem in (converted or ())})
+        self._generate(build_dir, state)
+
+    # ── building ──────────────────────────────────────────────
+    def _cmake_build(self, build_dir: Path, jobs: int,
+                     *, clean: bool) -> BuildResult:
+        build_dir = Path(build_dir).resolve()
+        bdir = build_dir / 'build'
+        if clean and bdir.exists():
+            shutil.rmtree(bdir)
+        argv = ['cmake', '-S', str(build_dir), '-B', str(bdir),
+                '-G', self.layout.cmake_generator]
+        cfg = subprocess.run(argv, capture_output=True, text=True,
+                             timeout=1800)
+        if cfg.returncode != 0:
+            return BuildResult(False, f'CONFIGURE_FAIL:\n{cfg.stdout}\n'
+                                      f'{cfg.stderr}')
+        n = max(1, int(jobs or 1))
+        built = subprocess.run(['cmake', '--build', str(bdir), '--parallel',
+                                str(n)], capture_output=True, text=True,
+                               timeout=7200)
+        out = f'{built.stdout}\n{built.stderr}'
+        if built.returncode != 0:
+            return BuildResult(False, f'BUILD_FAIL:\n{out}')
+        return BuildResult(True, out)
+
+    def _build_fort(self, build_dir: Path, jobs: int, fflags: str,
+                    clean: bool = False, extra_fflags: str = '') -> tuple:
+        """The pure-Fortran state: every stem compiled from its source."""
+        self._setup_build_dir(build_dir)
+        self._generate(build_dir, {}, default='fortran')
+        r = self._cmake_build(build_dir, jobs, clean=clean)
+        return r.ok, r.output
+
+    def _build_mixed(self, build_dir: Path, f2c_state, jobs: int,
+                     fflags: str, cxxflags: str, clean: bool = False,
+                     incremental: bool = False,
+                     cpp_candidates_dir: Path | None = None,
+                     prev_converted=None) -> tuple:
+        """The state's own state: each stem from whichever form it says.
+
+        *incremental* keeps the existing build directory so unchanged objects
+        are reused — the difference between a one-file experiment and a full
+        rebuild.  *clean* overrides it.
+        """
+        build_dir = Path(build_dir)
+        self._setup_build_dir(build_dir, cpp_candidates_dir)
+        state_map = self._state_map(f2c_state)
+        self._generate(build_dir, state_map)
+        _warn_on_unmatched_state(state_map, self.layout)
+        r = self._cmake_build(build_dir, jobs,
+                              clean=clean and not incremental)
+        if r.ok and prev_converted is not None and not clean:
+            self._clear_stranded_objects(build_dir, state_map,
+                                         prev_converted)
+        return r.ok, r.output
+
+    # ── stranded objects ──────────────────────────────────────
+    def _clear_stranded_objects(self, build_dir: Path, state_map: dict,
+                                prev_converted) -> None:
+        """Remove the objects of stems that changed which side they build on.
+
+        Both directions strand something: a stem leaving the converted set
+        strands its ``.cpp.o``, and one entering it strands its Fortran
+        object.  Only stems that CHANGED are touched, so an unchanged tree
+        costs nothing and keeps its incremental reuse.
+        """
+        prev = (prev_converted
+                if isinstance(prev_converted, (set, frozenset))
+                else set(prev_converted or ()))
+        now = {s for s, v in (state_map or {}).items()
+               if v in CONVERTED_STATES}
+        for stem in sorted(prev ^ now):
+            stale = (_stem_object_names(stem) if stem in prev
+                     else _fortran_objects(stem))
+            for name in stale:
+                for obj in list(Path(build_dir).rglob(name)):
+                    try:
+                        obj.unlink()
+                    except OSError:
+                        pass
+
+    def _forget_build(self, build_dir: Path) -> None:
+        """Discard what this build DERIVED, keeping what the corpus ships.
+
+        The origin tree is an AUTHORITY and a build directory at once: it
+        holds the corpus's own resources (nothing can regenerate them) and
+        the objects, the CMake build dir and the products a build made (which
+        it can).  Rebuilding must remove the second and must not touch the
+        first — and "which is which" is a property of this layout, so it is
+        answered here rather than guessed by a caller.
+
+        The CMake build directory is named by the layout: `_build/` for
+        MYSTRAN, `<tree>/build` for an out-of-source CMake corpus.  Both are
+        found by looking, not assumed, so a corpus that names it something
+        else is served by the same rule as long as it passes `-B`.
+        """
+        build_dir = Path(build_dir)
+        for name in ('_build', 'build', 'CMakeFiles', 'bin'):
+            victim = build_dir / name
+            if victim.is_dir() or victim.is_symlink():
+                if victim.is_symlink():
+                    victim.unlink()
+                else:
+                    shutil.rmtree(victim, ignore_errors=True)
+        # A make corpus puts its objects BESIDE its sources, so the objects
+        # are removed by pattern rather than by directory.
+        for obj in build_dir.rglob('*.o'):
+            try:
+                obj.unlink()
+            except OSError:
+                pass
+
+    # ── the guard's question ──────────────────────────────────
+    def _stem_compiled_as_cpp(self, build_dir: Path, stem: str,
+                              cpp_candidates=None) -> bool:
+        """Did THIS tree build *stem* from its ``.cpp``?
+
+        Answered by LOOKING, not by reasoning about what should have
+        happened: a build system's object naming is its own, and a derivation
+        that disagrees with it would answer "verified" for a stem that never
+        compiled.  Both object spellings in use are accepted, so the answer
+        does not depend on which rule a corpus declared.
+
+        FRESHNESS is part of the question, and leaving it out is not a
+        simplification but a false clean: an object from an earlier batch
+        sits in the tree with the right name and was built from the previous
+        `.cpp`, so "an object exists" answers yes for a stem this build never
+        compiled.  When *cpp_candidates* is given, the object must be at
+        least as new as the candidate it should have come from.
+        """
+        build_dir = Path(build_dir)
+        if not build_dir.is_dir():
+            return False
+        objs = [p for name in _stem_object_names(stem)
+                for p in build_dir.rglob(name)]
+        if not objs:
+            return False
+        if cpp_candidates is None:
+            return True
+        src = Path(cpp_candidates) / Path(stem).parent / f'{Path(stem).stem}.cpp'
+        if not src.is_file():
+            return True
+        return max(o.stat().st_mtime for o in objs) >= src.stat().st_mtime
+
+    def _derive_cpp(self, build_dir: Path, fortran: Protocol) -> Protocol:
+        """The C++ protocol of the same build, through the declared pair."""
+        from src.protocol_variant import to_cpp
+        mapping = to_cpp(fortran, self.layout.driver_pair,
+                         self.layout.deployment(build_dir))
+        return mapping.protocol
+
+    # ── diagnostics ───────────────────────────────────────────
+    def describe(self) -> dict:
+        """What this builder will do, as data — for logs and for guards."""
+        fortran = self.layout.load_fortran()
+        cpp = self.layout.load_cpp()
+        return {
+            'target_dir': str(self.layout.target_dir),
+            'binary_name': self.BINARY_NAME,
+            'driver_pair': self.layout.driver_pair,
+            'fortran_stems': sum(
+                1 for e in fortran.compilation
+                if (e.variant or 'fortran') == 'fortran'),
+            'cpp_stems': sum(1 for e in cpp.compilation
+                             if e.variant == 'cpp'),
+            'products': len(fortran.products),
+            'object_rule': self.layout.object_rule,
+            'protocol_problems': fortran.problems() + cpp.problems(),
+        }
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Build one state from the command line.
+
+    A corpus is described by DATA now, so "build this corpus in this state"
+    is not a script each corpus ships — it is this entry point plus that
+    corpus's config.  Callers that used to exec a per-corpus build script
+    (a reproducible-build tool, an attribution check) call this instead, with
+    the same arguments.
+    """
+    ap = argparse.ArgumentParser(
+        description='Build one state of a corpus from its private protocol.')
+    ap.add_argument('-b', '--build-dir', type=Path, required=True,
+                    help='the tree to build in (the state it WILL hold)')
+    ap.add_argument('--config', type=Path, required=True,
+                    help="the corpus's f2c_<name>.json")
+    ap.add_argument('--mode', default='release')
+    ap.add_argument('-j', '--jobs', type=int, default=0)
+    ap.add_argument('--clean', action='store_true')
+    ap.add_argument('--f2c-state', type=Path, default=None,
+                    help='a state table; absent builds the pure-Fortran state')
+    ap.add_argument('--project-root', type=Path, default=None,
+                    help="the corpus's source root (overrides the config)")
+    ap.add_argument('--cpp-candidates', type=Path, default=None)
+    ap.add_argument('--extra-fflags', default='')
+    ap.add_argument('--extra-cxx-flags', default='')
+    args = ap.parse_args(argv)
+
+    import json
+    cfg = json.loads(args.config.read_text(encoding='utf-8'))
+    cfg['_config_dir'] = str(args.config.resolve().parent)
+    if args.project_root is not None:
+        cfg['corpus_root'] = str(args.project_root)
+    if args.cpp_candidates is not None:
+        cfg['cpp_root'] = str(args.cpp_candidates)
+
+    layout = CorpusLayout(
+        target_dir=args.build_dir,
+        config_dir=args.config.resolve().parent,
+        protocol_fortran=cfg.get('protocol', 'protocol_fortran.json'),
+        protocol_cpp=None,
+        cpp_root=cfg.get('cpp_root', f'{TREE}/cpp_candidates'),
+        runtime_include=cfg.get('runtime_include')
+        or str(Path(__file__).resolve().parents[2]),
+        corpus_root=cfg.get('corpus_root', ''),
+        driver_pair=cfg.get('driver_pair', 'gfortran->g++'),
+        mode_flags={args.mode: _split_pair(args, cfg, args.mode)},
+        policy_flags=tuple(cfg.get('policy_flags', ())),
+        extra_includes=tuple(cfg.get('extra_includes', ())),
+        object_rule=cfg.get('object_rule', 'source_name'),
+        binary_name=cfg.get('binary_name', ''),
+        overlay=tuple(tuple(x) for x in cfg.get('overlay', ())),
+    )
+    builder = GenericBuilder(layout)
+    jobs = args.jobs or (os.cpu_count() or 4)
+    fflags, cxxflags = layout.mode_flags[args.mode]
+
+    if args.f2c_state is None:
+        ok, out = builder._build_fort(args.build_dir, jobs, fflags,
+                                      clean=args.clean,
+                                      extra_fflags=args.extra_fflags)
+    else:
+        state = json.loads(args.f2c_state.read_text(encoding='utf-8'))
+        ok, out = builder._build_mixed(
+            args.build_dir, state, jobs, fflags, cxxflags,
+            clean=args.clean, incremental=False,
+            cpp_candidates_dir=args.cpp_candidates)
+    if out:
+        print(out)
+    if not ok:
+        print('BUILD_FAILED', file=sys.stderr)
+        return 1
+    return 0
+
+
+def _split_pair(args: 'argparse.Namespace', cfg: dict,
+                mode: str) -> tuple[str, str]:
+    """``(fflags, cxxflags)`` for *mode*, as this corpus spells them.
+
+    Each is ONE string (``'-O2 -fno-automatic'``), which is how the per-corpus
+    build scripts received them and how a shell already splits them: the
+    builder hands them to CMake or to a wrapper that does.  Returning a tuple
+    per flag was a mistake worth recording — the contract says ``str``, and a
+    tuple reached the compiler as a sequence of characters.
+    """
+    declared = (cfg.get('mode_flags') or {}).get(mode)
+    if declared:
+        return str(declared[0]), str(declared[1])
+    fallback = DEFAULT_MODE_FLAGS.get(mode, DEFAULT_MODE_FLAGS['release'])
+    return (args.extra_fflags or fallback[0],
+            args.extra_cxx_flags or fallback[1])
+
+
+def imported_names() -> tuple:
+    """The contract members, so a validator and the loader agree."""
+    return ('BINARY_NAME', '_get_flags', '_setup_build_dir', '_build_fort',
+            '_build_mixed', '_regenerate_makefiles', '_stem_compiled_as_cpp')
+
+
+if __name__ == '__main__':  # pragma: no cover
+    raise SystemExit(main())

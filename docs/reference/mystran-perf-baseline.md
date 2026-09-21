@@ -29,7 +29,7 @@ MYSTRAN_FORT_BASELINE = 41.393 s
 | sha256 | `440be21e1ba2ad9603d557de46e7bf71f00b56ce66138d937ac1ed48fb0d5947` |
 | 大小 / mtime | 6 185 448 B / 2026-09-13 17:47 |
 | 源码 | `benchmarks/MYSTRAN/Source/`(纯 Fortran,无 C++) |
-| 编译 | gfortran 13.3.0,-O2 release,**含 `-falign-functions=64`**(两侧同款,见 `build_mystran.py::DEFAULT_ALIGN_FLAGS`) |
+| 编译 | gfortran 13.3.0,-O2 release,**含 `-falign-functions=64`**(两侧同款,见 `f2c_mystran.json` 的 `policy_flags` / `generic_builder.DEFAULT_MODE_FLAGS`) |
 
 ## 3. 测量协议
 

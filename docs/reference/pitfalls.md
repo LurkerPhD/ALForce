@@ -48,7 +48,7 @@
 
 | Symptom | Fix |
 |---------|-----|
-| Instructions flat (+<2%) but cycles up >10% and `stalled-cycles-frontend` up several× | Suspect **code layout**, not the change under test. Check the hot function's address phase: `nm <bin> \| awk '$3=="<sym>"{print $1}'`, then `% 64`. A hot function runs ~35% slower at one of the four 64-byte phases. Reproduce with `tests/perf/repro_code_alignment/`; fix with `build_mystran.py --extra-cxx-flags=-falign-functions=64` |
+| Instructions flat (+<2%) but cycles up >10% and `stalled-cycles-frontend` up several× | Suspect **code layout**, not the change under test. Check the hot function's address phase: `nm <bin> \| awk '$3=="<sym>"{print $1}'`, then `% 64`. A hot function runs ~35% slower at one of the four 64-byte phases. Reproduce with `tests/perf/repro_code_alignment/`; fix with `--extra-cxx-flags=-falign-functions=64` (already the default via the corpus config's `policy_flags`) |
 | A microbenchmark says "no difference" but the corpus regresses >5% | Microbenchmarks are **blind to layout** — the effect is a function of where code lands in the real binary. Verify on the corpus (archived binaries, same-session alternating A/B) |
 | Two builds of the same revision differ in wall time by >1% | Check for layout drift before blaming the source change; the same "flat instructions / more cycles" signature applies |
 

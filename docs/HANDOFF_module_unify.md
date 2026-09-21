@@ -98,6 +98,7 @@
 
 ### C. MYSTRAN 构建链（阶段 5.5 的一部分）
 - `76ba0106` —— `.github/skills/mystran-build/scripts/build_mystran.py`
+  （**已删除**，其职责并入 `scripts_v2/edd/generic_builder.py`）
   给生成 TU 预编译 `runtime/common.h`（PCH）。
   **只改构建脚本，不改生成代码 → 不影响运行性能**；但它是**计划外的**（阶段 5 未做）。
 

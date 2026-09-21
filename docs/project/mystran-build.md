@@ -11,7 +11,7 @@ generated state and artifacts under `build_mystran/`.
 ### Pure Fortran (Manual)
 
 ```bash
-python3 .github/skills/mystran-build/scripts/build_mystran.py --clean
+python3 scripts_v2/edd/generic_builder.py -c f2c_mystran.json --clean
 ```
 
 Outputs `build_mystran/bin/mystran` — all Fortran, zero C++ contamination.

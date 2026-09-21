@@ -95,8 +95,8 @@ Rules:
 python3 scripts_v2/test_perf.py [--max-ratio 1.1] [--runs 5] [name_filter]
 ```
 
-- For each `tests/perf/*.f`: gfortran `-O2` (release fflags mirroring
-  build_nastran95.py: `-fno-automatic` + opt-caps) → fort_exe; deepf2c
+- For each `tests/perf/*.f`: gfortran `-O2` (release fflags mirroring the
+  corpus config's release `mode_flags`: `-fno-automatic` + opt-caps) → fort_exe; deepf2c
   `run_pipeline.py --fno-automatic` → g++ `-O2 -fno-strict-aliasing` → cpp_exe.
 - **ABAB timing** (`run_abab`): alternates fort/cpp `pairs` times to cancel
   system drift; reports min of each. Noise floor measured ~<3.5% (spread 0.03

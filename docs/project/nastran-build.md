@@ -37,7 +37,7 @@ State tracked in `f2c_state.json`.
 ### Single-File C++ Test
 
 ```bash
-pypy3 .github/skills/nastran95-build/scripts/build_nastran95.py --f2c-state f2c_state.json
+pypy3 scripts_v2/edd/generic_builder.py -c f2c_nastran95.json --f2c-state f2c_state.json
 ```
 
 ## Benchmark

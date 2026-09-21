@@ -35,7 +35,7 @@ Single-file / project conversion.  See `src/pipeline.py`.
 | Flag | Effect |
 |------|--------|
 | `paths` | Input files/dirs/globs or a JSON config |
-| `-c / --config JSON` | Project config (`source_dirs`, `target_dir`) |
+| `-c / --config JSON` | Project config (`protocol`, `target_dir`) |
 | `--project DIR` | Scan a project directory recursively |
 | `--manifest JSON` | Manifest file (with `--project`) |
 | `--single FILE` | Treat file's parent dir as project root |

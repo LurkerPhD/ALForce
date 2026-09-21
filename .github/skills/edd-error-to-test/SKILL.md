@@ -128,9 +128,14 @@ python3 .github/skills/nastran95-benchmark/scripts/benchmark.py \
    rm -rf build_nastran/debug_cpp
    ```
 
-> ⚠️ 此方法只使用「副本 + `build_nastran95.py` + `benchmark.py`」三件套，**不使用其它脚本，也不自建脚本**
+> ⚠️ 此方法只使用「副本 + `isolate_stem_check.py` + `benchmark.py`」三件套，**不使用其它脚本，也不自建脚本**
 > （不要用 `edd_loop.py` 触发，不要写临时构建脚本）。`f2c_state.json` 永不被污染，
 > 无需「备份 → 修改 → 恢复」。
+>
+> 构建不再由语料自带的 python 脚本完成：语料由其 **protocol** 描述，构建经
+> `scripts_v2/edd/builder_seam.py` → `generic_builder` → `src/flat_cmake.py` 一条路产生
+> （`build_nastran95.py` / `build_mystran.py` / `build_lapack.py` 已删除）。脚本已经把这件事
+> 接好了，无需在此传语料的构建脚本。
 
 ### 复核失败归因 — 只有目标 stem 转 cpp（区分「该 stem 的 cpp 缺陷」与「背景回归」）
 
@@ -162,7 +167,8 @@ python3 .github/skills/edd-error-to-test/scripts/isolate_stem_check.py \
 ```
 
 脚本 `isolate_stem_check.py` 自动完成：建临时 f2c_state（把转换集设 PASS，其余 TODO）
-→ 用 `build_mystran.py` 构建 → 用 `benchmark_mystran.py` 对比 `origin_release` golden 跑失败 deck。
+→ 经 `builder_seam` 用协议驱动的通用构建器构建 → 用 `benchmark_mystran.py` 对比
+`origin_release` golden 跑失败 deck。
 `--deck-dir` 可选（省略则跑全量，从输出 grep 该 deck）。`--keep` 保留构建目录以便复查；
 不加则复核完自动清理。脚本在构建/失败时返回非零退出码。
 
@@ -173,7 +179,7 @@ python3 .github/skills/edd-error-to-test/scripts/isolate_stem_check.py \
 > (producer + consumer closure)`。注意：深层被广泛依赖的生产者闭包可能很大（如 CONSTANTS_1
 > → 667 stems），此时复核已接近全量，请评估是否仍有意义。
 
-NASTRAN-95 用法：MYSTRAN 脚本换成 `build_nastran95.py`/`benchmark.py`，golden 目录同为
+NASTRAN-95 用法：换 `--config f2c_nastran95.json` 与对应的 benchmark，golden 目录同为
 `origin_release`。
 
 **复核纪律：**
@@ -576,7 +582,7 @@ convert_only 用 `C CONVERT_ONLY` + `C CHECK:` 断言，单元测试用 pytest �
 | `DIFF` — 仅当 ≥2 个特定 stem 都是 `.cpp` 时才失败 | 跨周期耦合：当前 `.cpp` + 之前 `.cpp` 交互 | 用二分法找到耦合伙伴；用两个 stem 创建多文件测试 |
 | `CRASHED` — 二进制文件在启动或执行早期崩溃 | 不同 `.cpp` 文件之间的 COMMON 块变量类型不匹配：由于 IMPLICIT 规则，同一个 COMMON 变量在不同文件中具有不同类型（例如 `/BLANK/ ZCOM` 在一个文件中是 INTEGER，在另一个文件中是 REAL）。每个 `.cpp` 生成一个弱 `char blockname_[SIZE]`——链接器选择一个缓冲区，但访问大小不同 → 内存损坏。 | 比较共享该 COMMON 块的所有 PASS stem 中的 `COMMON /name/ var1, var2` 声明。检查 IMPLICIT INTEGER 与默认 REAL 类型。在二进制文件上运行 `nm` 以确认是单个弱定义。无法通过单文件/多文件测试单独复现——需要大约 10+ 个 `.cpp` 文件的完整组合，所有这些文件都声明了重叠的 COMMON 块。修复：确保所有文件对同一个 COMMON 变量的类型一致。 |
 | `DIFF` / `BUILD_FAIL` — TDD 修改 deepf2c 后 EDD 的 stem 回归（之前 PASS 变 FAIL） | 最近的 TDD 循环对 `src/` 的修复改变了转换行为，导致该 stem 重新生成的 `.cpp` 行为变化 | **阅读 `tddlog/*` 中对应时间段的日志**，确认是哪次 `src/` 修改引起的（`tdd_*.log` 记录了修复过程与回归结果）；用 `git log` 定位该 fix commit，必要时回滚或缩小范围 |
-| 任何 FAIL（BUILD_FAIL / DIFF / CRASHED / TIMEOUT） | `build_nastran95.py` 与 `benchmark.py` 经过大量检验，不大可能出现构建/测试本身的问题 | **不要优先排查构建/测试工具**——问题基本出在 deepf2c 本身（lexer/parser/passes/lowering/runtime）；直接聚焦当前 stem 的 `.f`→`.cpp` 转换与生成的 `.cpp` 行为 |
+| 任何 FAIL（BUILD_FAIL / DIFF / CRASHED / TIMEOUT） | 协议驱动的构建（`builder_seam` → `generic_builder`）与 `benchmark.py` 经过大量检验，不大可能出现构建/测试本身的问题 | **不要优先排查构建/测试工具**——问题基本出在 deepf2c 本身（lexer/parser/passes/lowering/runtime）；直接聚焦当前 stem 的 `.f`→`.cpp` 转换与生成的 `.cpp` 行为 |
 
 ---
 

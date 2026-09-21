@@ -4,8 +4,9 @@
 > byte-identical to this branch's, so its line numbers were **re-verified against
 > `module_unify_v2` on 2026-09-12** and still hold.
 > Informational (Phase 5.5 include trimming / PCH). Its claim that MYSTRAN
-> PCH is a no-op is now out of date: build_mystran.py does emit
-> target_precompile_headers. Per-i4/i8 PCH configs are still not done.
+> PCH is a no-op is now out of date: the (since-deleted) MYSTRAN builder did
+> emit target_precompile_headers. The protocol-driven builder that replaced
+> it does not, so PCH is again unbuilt. Per-i4/i8 PCH configs are still not done.
 
 # Phase 5.5.1 测绘：运行时头使用率（只读）
 

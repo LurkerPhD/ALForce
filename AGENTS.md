@@ -522,11 +522,11 @@ Three rules these tools enforce, each learned from a silent failure:
   digest of the generated tree and of `src/`. A revision is not enough: a
   dirty tree has no revision at all. Materialization re-extracts and re-checks
   the digests, so an archive that is not a faithful copy fails loudly.
-* **A build must not silently use the main tree's runtime.** The build script
-  derives its runtime include path from its own location, so
-  `build_mystran.py --project-root <dir>` exists to repoint it. Without it a
-  build outside the checkout compiles against this checkout's `src/` and the
-  result is *not* the archived binary.
+* **A build must not silently use the main tree's runtime.** The build derives
+  its runtime include path from its own location, so
+  `scripts_v2/edd/generic_builder.py --project-root <dir>` exists to repoint it.
+  Without it a build outside the checkout compiles against this checkout's
+  `src/` and the result is *not* the archived binary.
 * **`--cpp-candidates` only takes effect together with `--f2c-state`.** Given
   alone, `main()` takes the pure-Fortran path and produces a plausible
   pure-Fortran binary with no error. Likewise the generated tree must be in
@@ -698,8 +698,9 @@ Do not relax timeouts or accept TIMEOUT/DIFF as "good enough."
 #### Global 64-byte function alignment is fixed build policy
 
 Both the generated C++ and Fortran are compiled with `-falign-functions=64`
-(`build_mystran.py`'s `DEFAULT_ALIGN_FLAGS`). This is **not optional** and is not
-to be removed or made conditional.
+(the corpus config's `policy_flags`; `DEFAULT_MODE_FLAGS` in
+`scripts_v2/edd/generic_builder.py` holds the default). This is **not optional**
+and is not to be removed or made conditional.
 
 Why: a hot function's speed depends on which 64-byte phase its code lands at.
 Same machine code, same data, only the link address moved → instructions

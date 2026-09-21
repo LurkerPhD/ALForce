@@ -65,7 +65,7 @@ Agent selection is configured once in `config.json["agent"]` — a list of named
 **Usage:** `python3 scripts_v2/run_pipeline.py <paths...> [options]`
 | Flag | Effect |
 |------|--------|
-| `--config JSON` | Project config with `source_dirs`, `target_dir` |
+| `--config JSON` | Project config with `protocol`, `target_dir` |
 | `--single FILE` | Single file mode (parent dir = project root) |
 | `--int8` / `--real8` / `--fno-automatic` | Fortran flags |
 | `--step S` / `--from-step S` / `--to-step S` | Run subset of stages |
@@ -87,16 +87,22 @@ Agent selection is configured once in `config.json["agent"]` — a list of named
 **Output:** `<build_dir>/bin/nastran`  
 **Flags:** `gfortran -g -w -fno-range-check -fno-automatic -fcray-pointer -fallow-argument-mismatch -fallow-invalid-boz` (debug) / add `-O2 ...` (release).
 
-## `build_nastran95.py` — Fortran & mixed Fortran/C++ build (Python)
+## `scripts_v2/edd/generic_builder.py` — Fortran & mixed Fortran/C++ build (Python)
 
-**Path:** `.github/skills/nastran95-build/scripts/build_nastran95.py`  
-**Purpose:** Unified build — pure Fortran or mixed (reads `f2c_state.json`). Called by `edd_loop.py` via `import build_nastran95`.  
-**Usage:** `python3 build_nastran95.py [-b DIR] [-j N] [--clean] [--mode debug|release] [--f2c-state PATH]`
+**Path:** `scripts_v2/edd/generic_builder.py`
+**Purpose:** ONE build for every corpus. A corpus is described by a private
+PROTOCOL (a compile-database superset) plus the deployment facts a protocol
+cannot carry, so this module knows nothing about the corpus beyond that data.
+`edd_loop.py` reaches it through the seam (`scripts_v2/edd/builder_seam.py`),
+which returns it for any config that declares a `protocol`. The three
+per-corpus builders it replaced (`build_lapack.py`, `build_mystran.py`,
+`build_nastran95.py`) are deleted.
+**Usage:** `python3 scripts_v2/edd/generic_builder.py [-b DIR] [-j N] [--clean] [--mode debug|release] [--f2c-state PATH]`
 | Key function | What it does |
 |-------------|--------------|
-| `_build_mixed(build_dir, f2c_state, jobs, fflags, cxxflags, clean, incremental, cpp_candidates_dir)` | Copies `.cpp`/`.h` for PASS+WIP stems, removes for others; regenerates Makefiles; builds native `bin/nastran`. |
+| `_build_mixed(build_dir, f2c_state, jobs, fflags, cxxflags, clean, incremental, cpp_candidates_dir)` | Builds through `src/flat_cmake.py`: the stems whose state is PASS/WIP compile from their `.cpp` in `cpp_candidates/`, the rest from Fortran; produces the corpus's `binary_name`. |
 | `_build_fort(build_dir, ...)` | Pure Fortran build. |
-**Critical detail:** Always DELETES all `.cpp`/`.h` in `curr/mis|mds|bd/` first, then copies from `cpp_candidates/` for PASS+WIP only. So the build dir is always in sync with `f2c_state.json`.
+**Critical detail:** The build is generated from the protocol, so the set of compiled units is the corpus's declaration, not a directory scan.
 
 ## `benchmark.py` — NASTRAN Verification Benchmark
 

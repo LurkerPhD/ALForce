@@ -1,8 +1,7 @@
 {
-  "comment": "Test project: file list and per-file flags come from compile_commands.json.",
-  "source_dirs": [],
+  "comment": "Test project: the file list and per-file flags come from the corpus's protocol.",
+  "protocol": "protocol_fortran.json",
   "include_dirs": [],
   "fc": "gfortran",
-  "compile_commands": "compile_commands.json",
   "pipeline_args": []
 }

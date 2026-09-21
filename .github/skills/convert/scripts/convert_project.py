@@ -8,11 +8,16 @@ Accepts a JSON config file that describes the project.
 
 Config JSON example (f2c_nastran95.json):
     {
-        "source_dirs": ["benchmarks/NASTRAN-95/source/mis", ...],
+        "protocol": "build_nastran/protocol_fortran.json",
+        "tree_root": "/home/you/deepf2c/build_nastran",
         "include_dirs": [...],
         "fc": "gfortran",
         "pipeline_args": ["--int8"]
     }
+
+The protocol is the corpus's ONE description — a compile-database superset,
+so it carries both what to convert and each file's compiler flags.  It is
+captured from a reference build by the onboard skill.
 
 Usage:
     pypy3 convert_project.py --project path/to/f2c_nastran95.json --init
@@ -104,6 +109,14 @@ def load_project_config(config_path: Path) -> tuple[dict, Path]:
     containing the config JSON — f2c_state.json and cpp_candidates/
     will be created here.  Relative paths in the config are resolved
     against *project_dir*.
+
+    The corpus is described by its private PROTOCOL, as it is everywhere
+    else now: ``source_dirs`` and ``compile_commands`` were the two other
+    channels and both are gone (a directory scan cannot say what the build
+    compiles; a bare database cannot describe the products).  A protocol IS
+    a compile-database superset, so it carries the per-file compiler flags
+    the pipeline's discover step reads, and this projects it back to that
+    role under ``compile_commands``.
     """
     if not config_path.exists():
         print(f"{_ts()} {_C['red']}ERROR:{_C['reset']} config not found: {config_path}",
@@ -112,31 +125,31 @@ def load_project_config(config_path: Path) -> tuple[dict, Path]:
     cfg = json.loads(config_path.read_text())
     project_dir = config_path.resolve().parent
 
-    required = ['source_dirs', 'include_dirs', 'fc']
-    for key in required:
-        if key not in cfg:
-            print(f"{_ts()} {_C['red']}ERROR:{_C['reset']} {config_path.name}: missing '{key}'",
-                  file=sys.stderr)
-            sys.exit(1)
+    if not cfg.get('protocol'):
+        print(f"{_ts()} {_C['red']}ERROR:{_C['reset']} {config_path.name}: missing "
+              f"'protocol' — every corpus is described by its private protocol "
+              f"now (see .github/skills/onboard-corpus)",
+              file=sys.stderr)
+        sys.exit(1)
 
-    # Resolve relative paths against project_dir
-    cfg['source_dirs'] = [
-        str(project_dir / d) if not Path(d).is_absolute() else d
-        for d in cfg['source_dirs']
-    ]
+    # Resolve relative paths against project_dir.  The protocol especially:
+    # `build_plan.resolve` opens it by the path as written, which for a
+    # relative one is the CWD, not the config's directory.
+    proto = Path(cfg['protocol'])
+    cfg['protocol'] = str(proto if proto.is_absolute() else project_dir / proto)
     cfg['include_dirs'] = [
         str(project_dir / d) if not Path(d).is_absolute() else d
         for d in cfg.get('include_dirs', [])
     ]
     cfg.setdefault('pipeline_args', [])
-    if cfg.get('compile_commands'):
-        cc = Path(cfg['compile_commands'])
-        cfg['compile_commands'] = str(
-            project_dir / cc if not cc.is_absolute() else cc)
     # Resolve the corpus once, through the SAME resolver the EDD front end
     # uses — one plan, one answer, and nothing downstream re-derives it.
     from src.build_plan import resolve as resolve_plan
-    return resolve_plan(cfg, project_dir), project_dir
+    cfg = resolve_plan(cfg, project_dir)
+    # The pipeline's discover step takes per-file flags from
+    # `--compile-commands`; the protocol is where they live now.
+    cfg['compile_commands'] = cfg['protocol']
+    return cfg, project_dir
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -425,10 +438,10 @@ def main() -> None:
     config_path = Path(args.project).resolve()
     cfg, project_dir = load_project_config(config_path)
     cpp_candidates = project_dir / 'cpp_candidates'
-    source_dirs = cfg['source_dirs']
 
     print(f"{_ts()} Project: {project_dir}")
-    print(f"{_ts()} Config:  {config_path.name} (fc={cfg['fc']}, sources={len(source_dirs)} dirs)")
+    print(f"{_ts()} Config:  {config_path.name} (fc={cfg['fc']}, "
+          f"protocol={Path(cfg['protocol']).name})")
 
     # ── Scan ──
     print(f"{_ts()} Reading the resolved source plan ...")

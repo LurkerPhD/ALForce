@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""Custom test: per-file conversion flags come from compile_commands.json.
+"""Custom test: per-file conversion flags come from the corpus's protocol.
 
-The test project declares an entry JSON (f2c_project.json) whose
-``compile_commands`` points at a standard compile_commands.json.  Each source
-file gets its own command line, and deepf2c must honour the flags that affect
-its conversion:
+The test project declares an entry JSON (f2c_project.json) whose ``protocol``
+is a compile-database superset.  Each source file gets its own command line in
+the protocol's ``compilation`` array, and deepf2c must honour the flags that
+affect its conversion:
 
   * -fdefault-integer-8 / -fdefault-integer-4
   * -fdefault-real-8    / -fdefault-real-4
   * -fno-automatic      (local SAVE semantics)
+  * -finit-local-zero   (uninitialized locals zeroed)
   * -I <dir>            (per-file INCLUDE resolution)
   * -ffixed-form        (format override)
 
-The Fortran reference is built from the same compile_commands.json, so the
-screen output proves both integer/real widths and the SAVE difference.
+The Fortran reference is built from that SAME array, so the screen output
+proves both integer/real widths and the SAVE difference — and there is only
+one description of the corpus for reference and converter to agree on.
 """
 
 from __future__ import annotations
@@ -28,8 +30,15 @@ from pathlib import Path
 
 
 def parse_commands(test_dir: Path) -> list[dict]:
-    """Parse and normalize the checked-in compile_commands.json."""
-    raw = json.loads((test_dir / "compile_commands.json").read_text())
+    """Parse and normalize the checked-in protocol's compilation half.
+
+    The protocol is a compile-database SUPERSET, so its ``compilation`` array
+    is exactly the standard format — the same file serves both the Fortran
+    reference build below and deepf2c, which is the point of there being one
+    description of the corpus.
+    """
+    raw = json.loads(
+        (test_dir / "protocol_fortran.json").read_text())["compilation"]
     commands: list[dict] = []
     for entry in raw:
         directory = Path(entry.get("directory", "."))
@@ -205,7 +214,7 @@ def main() -> None:
         print(f"FAIL: output differs\nexpected={expected!r} actual={actual!r}",
               file=sys.stderr)
         sys.exit(1)
-    print("PASS: per-file compile_commands.json flags honoured")
+    print("PASS: per-file protocol flags honoured")
 
 
 if __name__ == "__main__":

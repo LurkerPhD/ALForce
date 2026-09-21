@@ -1,0 +1,86 @@
+{
+  "protocol_version": 1,
+  "comment": "Test protocol: per-file flags, the way a corpus's own build states them. Each source file gets its own command line, and deepf2c must honour the flags that affect its conversion: -fdefault-integer-8/-4, -fdefault-real-8/-4, -fno-automatic, -finit-local-zero, -I <dir> (per-file INCLUDE resolution), -ffixed-form. The protocol IS a compile-database superset, so the Fortran reference is built from this same `compilation` array; there is no second file describing the corpus.",
+  "compilation": [
+    {
+      "directory": ".",
+      "file": "main.f90",
+      "arguments": ["gfortran", "-c", "main.f90", "-o", "main.o"],
+      "output": "main.o",
+      "stem": "main",
+      "variant": "fortran"
+    },
+    {
+      "directory": ".",
+      "file": "auto_counter.f90",
+      "arguments": ["gfortran", "-c", "-finit-local-zero", "auto_counter.f90", "-o", "auto_counter.o"],
+      "output": "auto_counter.o",
+      "stem": "auto_counter",
+      "variant": "fortran"
+    },
+    {
+      "directory": ".",
+      "file": "save_counter.f90",
+      "arguments": ["gfortran", "-c", "-fno-automatic", "save_counter.f90", "-o", "save_counter.o"],
+      "output": "save_counter.o",
+      "stem": "save_counter",
+      "variant": "fortran"
+    },
+    {
+      "directory": ".",
+      "file": "int_i4.f90",
+      "arguments": ["gfortran", "-c", "int_i4.f90", "-o", "int_i4.o"],
+      "output": "int_i4.o",
+      "stem": "int_i4",
+      "variant": "fortran"
+    },
+    {
+      "directory": ".",
+      "file": "int_i8.f90",
+      "arguments": ["gfortran", "-c", "-fdefault-integer-8", "int_i8.f90", "-o", "int_i8.o"],
+      "output": "int_i8.o",
+      "stem": "int_i8",
+      "variant": "fortran"
+    },
+    {
+      "directory": ".",
+      "file": "real_r4.f90",
+      "arguments": ["gfortran", "-c", "real_r4.f90", "-o", "real_r4.o"],
+      "output": "real_r4.o",
+      "stem": "real_r4",
+      "variant": "fortran"
+    },
+    {
+      "directory": ".",
+      "file": "real_r8.f90",
+      "arguments": ["gfortran", "-c", "-fdefault-real-8", "real_r8.f90", "-o", "real_r8.o"],
+      "output": "real_r8.o",
+      "stem": "real_r8",
+      "variant": "fortran"
+    },
+    {
+      "directory": ".",
+      "file": "inc_a.f90",
+      "arguments": ["gfortran", "-c", "-I", "inc_a", "inc_a.f90", "-o", "inc_a.o"],
+      "output": "inc_a.o",
+      "stem": "inc_a",
+      "variant": "fortran"
+    },
+    {
+      "directory": ".",
+      "file": "inc_b.f90",
+      "arguments": ["gfortran", "-c", "-I", "inc_b", "inc_b.f90", "-o", "inc_b.o"],
+      "output": "inc_b.o",
+      "stem": "inc_b",
+      "variant": "fortran"
+    },
+    {
+      "directory": ".",
+      "file": "fixed_form.f90",
+      "arguments": ["gfortran", "-c", "-ffixed-form", "fixed_form.f90", "-o", "fixed_form.o"],
+      "output": "fixed_form.o",
+      "stem": "fixed_form",
+      "variant": "fortran"
+    }
+  ]
+}

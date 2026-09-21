@@ -14,7 +14,8 @@ import urllib.request
 import tarfile
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
+# 4 levels: scripts_v2/util/corpus_setup/<this file> -> the checkout root.
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 NASTRAN_DIR = PROJECT_ROOT / "benchmarks" / "NASTRAN-95"
 
 TARBALL_URL = "https://api.github.com/repos/OdonataResearchLLC/NASTRAN-95/tarball/develop"
@@ -115,14 +116,14 @@ def setup() -> bool:
     NASTRAN_DIR.mkdir(parents=True, exist_ok=True)
     tar_path = PROJECT_ROOT / "/tmp/nastran95.tar.gz"
 
-    print(f"  下载 NASTRAN-95 (develop branch) ...")
+    print("  下载 NASTRAN-95 (develop branch) ...")
     try:
         urllib.request.urlretrieve(TARBALL_URL, tar_path)
     except Exception as e:
         print(f"  ❌ 下载失败: {e}")
         return False
 
-    print(f"  解压 ...")
+    print("  解压 ...")
     try:
         with tarfile.open(tar_path) as tar:
             tar.extractall(NASTRAN_DIR)

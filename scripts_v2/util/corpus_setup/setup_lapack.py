@@ -18,7 +18,8 @@ import tarfile
 import urllib.request
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
+# 4 levels: scripts_v2/util/corpus_setup/<this file> -> the checkout root.
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 LAPACK_DIR = PROJECT_ROOT / "benchmarks" / "lapack"
 
 # Pinned to the release tag rather than `master`: this corpus is a *baseline*,

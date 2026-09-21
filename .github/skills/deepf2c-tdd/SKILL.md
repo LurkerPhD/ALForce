@@ -106,7 +106,7 @@ those must be committed separately from the src/ fix.
     -F "kb=刀盾" -F "files=@<doc>.md;filename=<分类>/<doc>.md"
   ```
 - **同时写入 skill**：若该资料与生产算例（NASTRAN 混合构建）或问题处理流程
-  强相关，同步更新 `nastran95-build`（生产算例）与本 skill 的知识小节。
+  强相关，同步更新 `onboard-corpus`（语料协议）与本 skill 的知识小节。
 - 完成标准：`search_kb("刀盾", "<资料关键词>")` 能检索到新文档。
 - 反例（不要写入）：仅本次生效的临时 hack、未实证的猜测、与既有知识重复的内容。
 

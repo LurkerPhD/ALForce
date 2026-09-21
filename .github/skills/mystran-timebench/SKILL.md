@@ -71,9 +71,10 @@ python3 .github/skills/mystran-timebench/scripts/timebench_mystran.py \
   --deck-dir vic/10 --diagnose 1 --extra
 
 # 需要火焰图符号 (修 [unknown]): 先用 relwithdebinfo 重建再诊断
-python3 .github/skills/mystran-build/scripts/build_mystran.py \
+python3 scripts_v2/edd/generic_builder.py \
+  --config f2c_mystran.json \
   --build-dir build_mystran/curr --f2c-state build_mystran/f2c_state.json \
-  --mode relwithdebinfo --incremental
+  --mode relwithdebinfo
 ```
 
 > 注意: 脚本用 `python3` 运行 (与 benchmark 一致), 不需要 pypy3。
@@ -150,7 +151,7 @@ PASS 当  total_ratio <= --target-ratio  且  每个 deck 比值 <= --max-deck-r
 - `cache-misses` 比值显著高于 instructions 比值 ⇒ 内存访问模式问题
   (列主序遍历、伪共享)。
 - 火焰图符号是 `[unknown]` ⇒ 需要调试信息: 用 `--mode relwithdebinfo`
-  重建 (`mystran-build` 已支持, `-O2 -g`, perf 可符号化)。
+  重建 (`generic_builder.py --mode relwithdebinfo`, `-O2 -g`, perf 可符号化)。
 
 ## 修复循环 (达成 parity 的路径)
 
@@ -189,7 +190,7 @@ ONE 歧义 / USE PASS 模块), 必须 C++, 而其 C++ 转换版有数值缺陷�
 
 ## 与其他 skill 的关系
 
-- `mystran-build` — 重建二进制 (`--rebuild-mixed/--rebuild-ref` 内部调用它)。
+- `scripts_v2/edd/generic_builder.py` — 重建二进制 (任何 corpus, 任何状态)。
 - `mystran-benchmark` — 正确性对比 (PASS/FAIL);本 skill 只关心**耗时**,
   不比较输出数值。
 - `edd-loop` / `find_bad_apples` — EDD 混合构建与正确性二分;时间归因参考

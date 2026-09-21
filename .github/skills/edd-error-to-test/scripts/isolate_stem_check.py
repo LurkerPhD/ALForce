@@ -25,7 +25,7 @@ This is the scripted form of the "复核失败归因 — 只有目标 stem 转 c
 in .github/skills/edd-error-to-test/SKILL.md.
 
 Usage (from repo root):
-  python3 .github/skills/mystran-build/scripts/isolate_stem_check.py \
+  python3 .github/skills/edd-error-to-test/scripts/isolate_stem_check.py \
       --stem EMG4/MITC4.f90 \
       --deck-dir vic/7/S30 \
       --config f2c_mystran.json \
@@ -45,11 +45,17 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-sys.path.insert(0, str(PROJECT_ROOT / '.github' / 'skills' / 'mystran-build' / 'scripts'))
 sys.path.insert(0, str(PROJECT_ROOT / '.github' / 'skills' / 'mystran-benchmark' / 'scripts'))
 sys.path.insert(0, str(PROJECT_ROOT / 'scripts_v2'))
 
-import build_mystran  # noqa: E402
+# The builder comes from the SEAM, not from a corpus module: the corpus is
+# described by a private protocol plus its config, and the seam decides which
+# implementation that lands on (see scripts_v2/edd/builder_seam.py).  Importing
+# the corpus's own build script here was what made that script impossible to
+# delete.
+import json as _json  # noqa: E402
+
+from edd.builder_seam import builder_for  # noqa: E402
 from benchmark_mystran import main as bench_main  # noqa: E402
 from edd import dependency  # noqa: E402
 
@@ -213,8 +219,11 @@ def isolate_build(stem: str, state_path: Path, build_dir: Path,
     build_dir.mkdir(parents=True, exist_ok=True)
     tmp_state.write_text(json.dumps(state, indent=2))
 
-    fflags, cxxflags = build_mystran._get_flags('release')
-    ok, output = build_mystran._build_mixed(
+    cfg = _json.loads((PROJECT_ROOT / 'f2c_mystran.json').read_text())
+    cfg['_config_dir'] = str(PROJECT_ROOT)
+    builder = builder_for(cfg, target_dir=build_dir.parent)
+    fflags, cxxflags = builder._get_flags('release')
+    ok, output = builder._build_mixed(
         build_dir, state, jobs, fflags, cxxflags,
         clean=True, incremental=False,
         cpp_candidates_dir=cpp_candidates)

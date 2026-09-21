@@ -65,7 +65,7 @@ python3 scripts_v2/full_cpp_sweep.py --all-pass \
 
 ## 与其他 skill 的关系
 
-- **nastran95-build** — 底层构建脚本（`full_cpp_sweep.py` 复用其 builder）
+- **generic_builder** — 底层构建（`full_cpp_sweep.py` 复用同一个 builder）
 - **edd-error-to-test / deepf2c-tdd** — 提取测试案例与修复的流程
   （`full_cpp_sweep.py` 内部串联）
 - **edd-loop** — 正常逐个替换流程；本方法是其"快速全量预检"变体

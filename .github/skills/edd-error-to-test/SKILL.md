@@ -81,9 +81,9 @@ EDD 循环（`scripts_v2/edd_loop.py`）逐个将 Fortran `.f` 文件替换为 C
 **不要手动运行编译器，不要编写临时构建脚本。**
 
 标准方法：**`f2c_state.json` 保持不动，建立它的副本并修改副本的 `stem_status`，
-然后用 `build_nastran95.py` 直接构建、`benchmark.py` 直接测试。**
+然后用通用的 `scripts_v2/edd/generic_builder.py` 直接构建、`benchmark.py` 直接测试。**（构建不再有 per-corpus 脚本：corpus 由协议描述，builder 是同一个。）
 
-`stem_status` 语义（见 `nastran95-build`）：
+`stem_status` 语义：
 - `PASS` / `WIP` → 该 stem 用 `cpp_candidates/` 中的 `.cpp`/`.h` 编译
 - 其它任何值（`TODO`、`BUILD_FAIL`、删除条目）→ 该 stem 用原始 `.f` 编译
 
@@ -101,8 +101,10 @@ json.dump(s, open(p, 'w'), indent=2)
 print('副本中 akapm 切回 .f')
 "
 
-# 3. 标准构建入口：mixed build 直接读取副本的 stem_status
-pypy3 .github/skills/nastran95-build/scripts/build_nastran95.py \
+# 3. 标准构建入口：一个 corpus 的构建只有一条路——协议驱动的通用 builder。
+#    它接受任意的状态文件，所以副本的 stem_status 直接喂给它。
+pypy3 scripts_v2/edd/generic_builder.py \
+    --config f2c_nastran95.json \
     --f2c-state /tmp/f2c_state.debug.json \
     -b build_nastran/debug_cpp
 
@@ -152,7 +154,7 @@ REDUCE_G_NM 等多个无辜 stem）。
 
 ```bash
 # 只把目标 stem 转 cpp → 构建 → 跑失败 deck 对比 golden
-python3 .github/skills/mystran-build/scripts/isolate_stem_check.py \
+python3 .github/skills/edd-error-to-test/scripts/isolate_stem_check.py \
     --stem EMG4/MITC4.f90 \
     --config f2c_mystran.json \
     --deck-dir vic/7/S30 \
@@ -656,7 +658,7 @@ convert_only 用 `C CONVERT_ONLY` + `C CHECK:` 断言，单元测试用 pytest �
 | [`deepf2c-tdd`](../deepf2c-tdd/SKILL.md) | 下一步：修复 deepf2c 使此测试通过 |
 | [`edd-loop`](../edd-loop/SKILL.md) | 在 FAIL 时调用此技能的外层循环 |
 | [`nastran95-benchmark`](../nastran95-benchmark/SKILL.md) | 用于检测 DIFF 的基准测试套件 |
-| [`nastran95-build`](../nastran95-build/SKILL.md) | 构建 NASTRAN-95（纯 Fortran 或混合模式） |
+| [`onboard-corpus`](../onboard-corpus/SKILL.md) | 语料的私有协议：构建的唯一描述 |
 
 ## Module .mod pollution guard
 

@@ -768,7 +768,7 @@ pass pipeline — never bypass the existing lowering structure. Not yet implemen
 | [`docs/syntax/`](docs/syntax/) | Per-feature Fortran→C++ mapping documentation |
 | [`docs/reference/pitfalls.md`](docs/reference/pitfalls.md) | Common pitfalls |
 | [`docs/scripts.md`](docs/scripts.md) | Full usage & flags for every script |
-| [`.github/skills/`](.github/skills/) | Skill definitions (EDD layers, code-review, convert, nastran95-build, nastran95-benchmark) |
+| [`.github/skills/`](.github/skills/) | Skill definitions (EDD layers, code-review, convert, onboard-corpus, corpus-setup) |
 
 ---
 

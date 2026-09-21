@@ -54,7 +54,11 @@ DEFAULT_BUILD_DIR = PROJECT_ROOT / "build_mystran"
 STATE_FILE = DEFAULT_BUILD_DIR / "f2c_state.json"
 DEFAULT_MIXED = DEFAULT_BUILD_DIR / "curr" / "bin" / "mystran"
 DEFAULT_REF = DEFAULT_BUILD_DIR / "origin_release" / "bin" / "mystran"
-BUILD_SCRIPT = PROJECT_ROOT / ".github" / "skills" / "mystran-build" / "scripts" / "build_mystran.py"
+# The build entry point is the GENERIC one: a corpus is described by its
+# private protocol and built through the same path as every other corpus
+# (src/flat_cmake.py).  The per-corpus builder this used to name is gone.
+BUILD_SCRIPT = PROJECT_ROOT / "scripts_v2" / "edd" / "generic_builder.py"
+MYSTRAN_CONFIG = PROJECT_ROOT / "f2c_mystran.json"
 
 _C = {
     "green": "\033[32m", "red": "\033[31m",
@@ -879,9 +883,10 @@ def main() -> None:
             sys.exit(1)
         print(f"{_C['cyan']}重建混合版 (按当前 f2c_state.json, 写入 curr)...{_C['reset']}")
         cmd = [sys.executable, str(BUILD_SCRIPT),
+               "--config", str(MYSTRAN_CONFIG),
                "--build-dir", str(DEFAULT_BUILD_DIR / "curr"),
                "--f2c-state", str(STATE_FILE),
-               "--mode", args.build_mode, "--incremental"]
+               "--mode", args.build_mode]
         if args.jobs:
             cmd += ["-j", str(args.jobs)]
         r = subprocess.run(cmd, cwd=PROJECT_ROOT)
@@ -895,6 +900,7 @@ def main() -> None:
         print(f"{_C['cyan']}重建纯 Fortran 参考 (Release)...{_C['reset']}")
         tmp_build = DEFAULT_BUILD_DIR / f"_timebench_ref_tmp"
         cmd = [sys.executable, str(BUILD_SCRIPT),
+               "--config", str(MYSTRAN_CONFIG),
                "--build-dir", str(tmp_build),
                "--mode", args.build_mode]
         if args.jobs:

@@ -312,8 +312,8 @@ def main() -> int:
 
     if not (args.build_dir / "CTestTestfile.cmake").exists():
         print(f"no CTest registration in {args.build_dir} — build first with "
-              f"lapack-build (python3 .github/skills/lapack-build/scripts/"
-              f"build_lapack.py -b {args.build_dir})")
+              f"scripts_v2/edd/generic_builder.py --config f2c_lapack.json "
+              f"-b {args.build_dir}")
         return 2
 
     result, out = run_suite(args.build_dir, args.jobs, args.test,

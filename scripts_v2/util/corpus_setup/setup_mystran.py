@@ -15,7 +15,8 @@ import urllib.request
 import tarfile
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
+# 4 levels: scripts_v2/util/corpus_setup/<this file> -> the checkout root.
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 MYSTRAN_DIR = PROJECT_ROOT / "benchmarks" / "MYSTRAN"
 VALIDATION_DIR = PROJECT_ROOT / "benchmarks" / "MYSTRAN_Validation"
 
@@ -76,7 +77,7 @@ def setup() -> bool:
         MYSTRAN_DIR.mkdir(parents=True, exist_ok=True)
         if not _download_and_extract(SOURCES[0][4], MYSTRAN_DIR):
             return False
-        print(f"  ✅ MYSTRAN 源码就绪")
+        print("  ✅ MYSTRAN 源码就绪")
 
     # ── Step 1b: 子模块（SuperLU, METIS, LAPACK）──
     submod_dir = MYSTRAN_DIR / "submodules"
@@ -92,7 +93,7 @@ def setup() -> bool:
         if not _download_and_extract(url, target):
             print(f"  ⚠ submodule {name} 下载失败")
             continue
-    print(f"  ✅ 子模块就绪")
+    print("  ✅ 子模块就绪")
 
     # ── Step 2: MYSTRAN_Validation ──
     if VALIDATION_DIR.exists() and any(VALIDATION_DIR.iterdir()):
@@ -101,7 +102,7 @@ def setup() -> bool:
         VALIDATION_DIR.mkdir(parents=True, exist_ok=True)
         if not _download_and_extract(SOURCES[1][4], VALIDATION_DIR):
             return False
-        print(f"  ✅ MYSTRAN_Validation 就绪")
+        print("  ✅ MYSTRAN_Validation 就绪")
 
     return True
 

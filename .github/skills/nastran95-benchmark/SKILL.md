@@ -19,7 +19,7 @@ user-invocable: true
 
 ## How It Works
 
-The script does **not** build NASTRAN — build separately with `nastran95-build-fort` first. It:
+The script does **not** build NASTRAN — build separately first (`scripts_v2/edd/generic_builder.py`, driven by the corpus's protocol). It:
 
 1. Discovers test cases under `benchmarks/NASTRAN-95/verification/`
 2. Runs each test through the `nastran` executable
@@ -58,7 +58,7 @@ The structure (position of numbers vs text) must also match — this catches mis
 cd /path/to/deepf2c
 
 # Build NASTRAN first (benchmark does NOT build)
-pypy3 .github/skills/nastran95-build-fort/scripts/build_nastran95_fort.py --clean
+pypy3 scripts_v2/edd/generic_builder.py --config f2c_nastran95.json -b build_nastran/origin_release --clean
 
 # Full benchmark run
 pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py
@@ -141,7 +141,7 @@ Exit code is 0 if all tests pass, 1 if any test fails.
 
 ## Requirements
 
-- **Pre-built NASTRAN executable** at `{build_dir}/bin/nastran` (build with `nastran95-build-fort` skill)
+- **Pre-built NASTRAN executable** at `{build_dir}/bin/nastran` (build first — `generic_builder.py`)
 - **Python 3.8+** (prefer `pypy3` for speed)
 - **NASTRAN-95 source tree** with `verification/` directory
 
@@ -149,7 +149,7 @@ Exit code is 0 if all tests pass, 1 if any test fails.
 
 | Symptom | Likely Cause | Fix |
 |---------|-------------|-----|
-| `NASTRAN executable not found` | NASTRAN not built yet | Run `nastran95-build-fort` first |
+| `NASTRAN executable not found` | NASTRAN not built yet | Build it first (`generic_builder.py`) |
 | Test FAIL with many diffs | Baseline outdated | Run with `--update-baselines` after verifying correctness |
 | Test TIMEOUT | Test takes too long | Increase `--timeout` (e.g. `--timeout 600`) |
 | Test SKIP (blacklist) | Test on blacklist | Run with `--test <name>` to force |
@@ -200,7 +200,7 @@ Prerequisites:
 
 ## Related Skills
 
-- `nastran95-build-fort` — Build NASTRAN-95 executables from source (prerequisite)
+- `scripts_v2/edd/generic_builder.py` — Build a corpus from its protocol (prerequisite)
 - `nastran95-debug` — Debug Fortran 77 compilation errors
 - `f2c-error-to-test` — Extract minimal failing test cases from NASTRAN source
 

@@ -63,7 +63,8 @@ python3 .github/skills/lapack-benchmark/scripts/benchmark_lapack.py --selftest
 preceding character). A pattern that matches no test is reported as a failure
 with the reason, never as a silent `PASS: 0`.
 
-The script does **not** build — build first with the `lapack-build` skill.
+The script does **not** build — the flow builds from the corpus's protocol
+(`scripts_v2/edd/generic_builder.py`), one path for every corpus.
 
 ## Output
 

@@ -66,7 +66,7 @@ pypy3 convert/scripts/convert_project.py \
 | Skill | Purpose |
 |-------|---------|
 | [`edd-loop`](../edd-loop/SKILL.md) | 1-by-1 incremental replacement |
-| [`nastran95-build`](../nastran95-build/SKILL.md) | Compile from state |
+| [`onboard-corpus`](../onboard-corpus/SKILL.md) | 语料的私有协议 — 构建的唯一描述 |
 
 ## 临时文件约束 (Temp-file constraint)
 

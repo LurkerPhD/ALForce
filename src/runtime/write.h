@@ -5057,6 +5057,22 @@ struct sprintf_builder {
                 // no pointer can reach here because T is arithmetic.
                 snprintf(part, sizeof(part), spec, val);
             }
+        } else if constexpr (is_common_ref<std::decay_t<T>>::value) {
+            // A COMMON-block member.  `common_ref<T>` is not T — it holds a
+            // pointer and converts through `operator T&()`, which a varargs
+            // call CANNOT use, so `snprintf(spec, ref)` would print the
+            // POINTER.  That was a live defect in NASTRAN's `mis/strscn.cpp`
+            // (`f2c::sprintf(chead, 69, 100, "('EXCLUDING TO ',2(F8.1))"),
+            // amin, amax`, with amin/amax bound to COMMON REALs), found by
+            // the assert below rather than by a wrong number in a report.
+            //
+            // Re-enter the dispatch with the referenced value, so this arm
+            // carries no formatting logic of its own and cannot drift from
+            // the arms it lands on.  The explicit `value_type` cast — NOT
+            // `*val` — because `common_ref` has no `operator*`; it converts
+            // through `operator const T&()`.
+            using _cr_t = std::decay_t<T>;
+            return operator,(static_cast<const typename _cr_t::value_type&>(val));
         } else {
             // A type with NO arm at all.  `spec` may be A-shaped, in which
             // case `snprintf` would hand it the POINTER and print its

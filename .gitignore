@@ -59,6 +59,12 @@ htmlcov/
 build_testtasks_done.txt
 build_test*/
 build_nastran*/
+# The directory rule above ignores the tree ITSELF, and a file inside an
+# ignored directory cannot be re-included by a later rule — so the
+# exception has to re-open the directory first.
+!build_nastran*/
+build_nastran*/*
+!build_nastran*/protocol_fortran.json.gz
 
 *.bak
 *.gch
@@ -76,6 +82,11 @@ debug_nastran
 f2c_nastran95*
 todo.md
 build_*/*
+# ...except the corpus's protocol, which is the input the whole flow is
+# reproducible from.  It is committed gzipped because it is megabytes of
+# repeated absolute paths; `src/build_plan.py` expands it into place on first
+# use, so every reader's path is unchanged.
+!build_*/protocol_fortran.json.gz
 *.d
 
 todo*

@@ -212,11 +212,26 @@ def resolve(cfg: dict, project_dir: Path | None = None) -> dict:
     # the path without saying what was supposed to be at it.
     proto_file = Path(proto_path)
     if not proto_file.is_file():
-        raise ValueError(
-            f"the protocol {proto_file} is not there; it is captured from a "
-            f"reference build and committed beside the corpus "
-            f"(see .github/skills/onboard-corpus), so a missing one means "
-            f"this corpus has not been onboarded in this checkout")
+        # A corpus's protocol is COMMITTED, gzipped, beside the tree it is
+        # expanded into: it is the input the whole flow is reproducible from,
+        # and the raw form is megabytes of repeated absolute paths that
+        # compress to a few per cent.  A fresh checkout therefore has the
+        # `.gz` and not the `.json`, and expanding it here keeps every other
+        # reader's path exactly as it was.
+        #
+        # Refusing instead is what happened before, and the refusal named a
+        # file the checkout was never going to have — "committed beside the
+        # corpus" was true of the intent and not of the layout.
+        packed = Path(str(proto_file) + '.gz')
+        if packed.is_file():
+            proto_file.parent.mkdir(parents=True, exist_ok=True)
+            Protocol.load(packed).save(proto_file)
+        else:
+            raise ValueError(
+                f"the protocol {proto_file} is not there, and neither is its "
+                f"committed form {packed}; it is captured from a reference "
+                f"build by the onboard-corpus skill, so a missing one means "
+                f"this corpus has not been onboarded in this checkout")
     # What `${TREE}` means.  The protocol cannot carry it without pinning
     # itself to one machine, so the corpus declares it — and a protocol read
     # WITHOUT it resolves every placeholder as a relative path and names files

@@ -46,7 +46,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 __all__ = ['assign_dirs', 'final_dirs', 'stem_key', 'roots_from_config',
-           'roots_from_compile_commands']
+           'roots_from_compile_commands', 'find_repo_root']
 
 
 def assign_dirs(sources: Iterable[Path],
@@ -112,7 +112,9 @@ def _owning_root(source: Path, roots: list[Path]) -> Path | None:
     return best
 
 
-def roots_from_compile_commands(cc_path: Path | str) -> list[Path]:
+def roots_from_compile_commands(cc_path: Path | str, *,
+                                tree_root: Path | str | None = None,
+                                ) -> list[Path]:
     """Every tree root a compile database implies — both of them.
 
     The build tree is the entries' ``directory``: every command ran there,
@@ -128,7 +130,7 @@ def roots_from_compile_commands(cc_path: Path | str) -> list[Path]:
     """
     from src.compile_commands import parse_compile_commands
 
-    cmds = parse_compile_commands(Path(cc_path))
+    cmds = parse_compile_commands(Path(cc_path), tree_root=tree_root)
     if not cmds:
         return []
     build_roots = sorted({str(c.directory) for c in cmds})
@@ -165,6 +167,23 @@ def roots_from_config(cfg: dict | None) -> list[Path] | None:
     if not dirs:
         return None
     return [Path(os.path.commonpath([str(d) for d in dirs]))]
+
+
+def find_repo_root(start: Path | str) -> Path | None:
+    """The version-controlled root above *start*, or ``None``.
+
+    Asked of the FILESYSTEM rather than of git, so it works in a checkout
+    without a ``.git`` directory (a tarball, a CI export) and costs one walk
+    instead of a subprocess.  It exists because "is this file one the project
+    SHIPS?" has to be answered against the project, and a build tree is not
+    the project: every build tree holds copies of the corpus's files, which
+    is what an overlay IS.
+    """
+    p = Path(start).resolve()
+    for cand in (p, *p.parents):
+        if (cand / '.git').exists() or (cand / '.github').is_dir():
+            return cand
+    return None
 
 
 def stem_key(source: Path, dirs: dict) -> str:

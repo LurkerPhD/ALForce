@@ -24,6 +24,8 @@ where nobody looks.
 
 from __future__ import annotations
 
+from typing import Any, Optional, Sequence
+
 import os
 from pathlib import Path
 
@@ -36,12 +38,93 @@ from src.output_layout import final_dirs, roots_from_compile_commands
 # a producer (USE_IFs/BD_PARAM_USE_IFs) then had no consumer recorded,
 # landed in the wrong layer, and was converted to C++ while its Fortran
 # consumer still needed the .mod (false bad apple / false clean).
+#: The instances the flow keeps under one corpus root.  `origin_<mode>` is
+#: the corpus's own build — the baseline everything is compared against —
+#: and `curr` is the mixed state a flip produced.  Both are TREES in the
+#: protocol's sense: `${TREE}` denotes whichever one a given build is for.
+ORIGIN_PREFIX = 'origin_'
+CURR_NAME = 'curr'
+
+
+def instance_tree(tree_root: str | Path, instance: str,
+                  mode: str = 'release') -> Path:
+    """The tree a named instance of *tree_root* lives in.
+
+    *tree_root* is the corpus's BASE root — the directory the flow owns —
+    and the instances are the trees under it that a protocol's `${TREE}` can
+    denote.  Splitting them this way is what lets one protocol serve both:
+    the placeholder means "the tree this build is for", so a baseline build
+    binds it to ``origin_<mode>`` and a flip binds it to ``curr``, with no
+    edit to the protocol in between.
+
+    A name that is not one of the two is REFUSED rather than joined onto the
+    root: a typo would otherwise create a tree nothing reads, and the
+    protocol would be resolved against an empty directory instead of failing.
+    """
+    base = Path(tree_root)
+    if instance == CURR_NAME:
+        return base / CURR_NAME
+    if instance == 'origin' or instance.startswith(ORIGIN_PREFIX):
+        name = instance if instance.startswith(ORIGIN_PREFIX) \
+            else f'{ORIGIN_PREFIX}{mode}'
+        return base / name
+    # A name the flow does not mint is still honoured when the tree is
+    # THERE.  The guard against a typo exists because a wrong name would
+    # create an empty tree nobody reads; a name that names a real tree is
+    # a declaration, and a corpus whose build writes its own instance name
+    # (`_origin_release_tmp`) can say so.
+    if (base / instance).is_dir():
+        return base / instance
+    raise ValueError(
+        f'unknown instance {instance!r}; under {base} the flow keeps '
+        f'{CURR_NAME!r} and {ORIGIN_PREFIX}<mode>, and there is no '
+        f'{instance!r} tree to use instead')
+
+
+def capture_tree(cfg: dict) -> Path | None:
+    """The tree the corpus's protocol was captured from, if it says.
+
+    ``origin_instance`` is a path RELATIVE TO :func:`instance_tree`'s base —
+    where the onboarded protocol's ``${TREE}`` resolves — and it is not one
+    of the flow's two instance names: until a corpus's build script writes
+    to the canonical ``origin_<mode>``, it writes to a scratch of its own
+    (``_origin_release_tmp``, and for MYSTRAN ``_origin_release_tmp/_build``,
+    because its build tree is one level down).  Recorded rather than derived,
+    because the derivation is silent when wrong.
+
+    Refused if it escapes the base: a value that walks out of the corpus root
+    would point the protocol at a tree this corpus does not own, and the
+    mistake would surface as thousands of files that do not exist.
+    """
+    root = cfg.get('tree_root') or cfg.get('build_tree')
+    inst = cfg.get('origin_instance')
+    if not root or not inst:
+        return None
+    base, sub = Path(root), Path(inst)
+    if sub.is_absolute() or '..' in sub.parts:
+        raise ValueError(
+            f'origin_instance {inst!r} must be a path UNDER tree_root '
+            f'({base}); an absolute one or one with `..` points the protocol '
+            f'at a tree this corpus does not own')
+    return base / sub
+
+
+def protocol_tree(cfg: dict) -> Path | None:
+    """What ``${TREE}`` means for the protocol *cfg* names, or ``None``.
+
+    The one place a caller asks this, so the answer cannot differ between
+    the reader of the protocol and the generator of a build from it.
+    """
+    return capture_tree(cfg) or (Path(cfg['tree_root'])
+                                 if cfg.get('tree_root') else None)
+
+
 FORTRAN_PATS = ('*.f', '*.F', '*.f90', '*.F90', '*.f95', '*.F95',
                 '*.f03', '*.F03', '*.f08', '*.F08', '*.for', '*.FOR',
                 '*.f77', '*.F77')
 
 
-def scan_sources(source_dirs) -> list[Path]:
+def scan_sources(source_dirs: Any) -> list[Path]:
     """Every Fortran source below *source_dirs*, sorted by path."""
     sources: list[Path] = []
     for d in source_dirs:
@@ -73,19 +156,61 @@ def resolve(cfg: dict, project_dir: Path | None = None) -> dict:
     if project_dir is not None:
         cfg['_config_dir'] = Path(project_dir).resolve()
 
+    # `protocol` is deliberately NOT read here yet.  A protocol IS a
+    # compile-database superset, so reading it as one is meant to work — but
+    # a corpus that declares `source_dirs` is described by THOSE (see the
+    # module docstring), and its protocol names what the BUILD compiled,
+    # which for MYSTRAN is the overlay copy the build made rather than the
+    # corpus's own sources.  Folding the two together moved MYSTRAN's units
+    # from `benchmarks/MYSTRAN/Source/**` to
+    # `build_mystran/_origin_release_tmp/src_overlay/**`, which shifts every
+    # state-table key by one component and re-roots where converted sources
+    # land.  That migration is a real change with a real consequence and it
+    # is not this module's to make silently; until it is made deliberately,
+    # a build-described corpus is one that declares `compile_commands`.
     cc = cfg.get('compile_commands')
-    cmds = []
+    # What `${TREE}` means, when the database is a private protocol.  The
+    # protocol cannot carry it without pinning itself to one machine, so the
+    # corpus declares it — and a protocol read WITHOUT it resolves every
+    # placeholder as a relative path and names 3489 files that do not exist
+    # (measured, LAPACK).  `tree_root` is the config's, under those two
+    # names, because one is the protocol's vocabulary and one is the build's.
+    tree_root = protocol_tree(cfg)
     if cc:
-        cmds = parse_compile_commands(Path(cc))
+        cmds = parse_compile_commands(Path(cc), tree_root=tree_root)
         sources = sorted({c.file for c in cmds})
-        file_flags = {str(c.file): c.flags for c in cmds}
-        roots = roots_from_compile_commands(cc)
+        roots = roots_from_compile_commands(cc, tree_root=tree_root)
         cfg['cc_roots'] = list(roots)
     else:
+        cmds = []
         sources = scan_sources(cfg.get('source_dirs', []))
-        file_flags = {}
         roots = _roots_from_source_dirs(cfg.get('source_dirs', []))
         cfg['cc_roots'] = []
+
+    # The per-file facts come from the SAME object every other consumer
+    # reads, assembled once here from the database and the config's own
+    # loose flags -- instead of a `{path: flags}` dict built beside it, which
+    # is how the plan and the pipeline could describe one source two ways.
+    from src.compile_facts import build_compile_facts, facts_from_pipeline_args
+    # The corpus's own two spellings, merged.  `pipeline_args` is a real
+    # channel (convert_project appends it to the run_pipeline command), so a
+    # fact stated only there must be read from there -- reading a
+    # nonexistent `cfg['fno_automatic']` instead recorded False for two
+    # corpora that plainly say `--fno-automatic`.
+    stated = facts_from_pipeline_args(cfg.get('pipeline_args') or [])
+    cfg['compile_facts'] = build_compile_facts(
+        sources,
+        cc_path=cc,
+        tree_root=tree_root,
+        fc=stated.get('fc') or cfg.get('fc'),
+        int_width=stated.get('int_width'),
+        real_width=stated.get('real_width'),
+        fno_automatic=stated.get('fno_automatic'),
+        finit_local_zero=stated.get('finit_local_zero'),
+        include_dirs=tuple(cfg.get('include_dirs') or ()),
+    )
+    file_flags = {str(Path(s).resolve()):
+                  cfg['compile_facts'].for_file(s) for s in sources}
 
     cfg['sources'] = sources
     cfg['tree_roots'] = list(roots)
@@ -126,7 +251,7 @@ def from_plan(cfg: dict) -> tuple[list[Path], dict[Path, str]]:
     return list(cfg['sources']), dict(cfg['source_to_dir'])
 
 
-def _roots_from_source_dirs(source_dirs) -> list[Path]:
+def _roots_from_source_dirs(source_dirs: Any) -> list[Path]:
     """The single tree a corpus without a compile database declares.
 
     Its root is the common parent of the declared dirs — the same value
@@ -140,7 +265,7 @@ def _roots_from_source_dirs(source_dirs) -> list[Path]:
     return [Path(os.path.commonpath([str(d) for d in dirs]))]
 
 
-def flags_for(plan: dict, source) -> FileCompileFlags:
+def flags_for(plan: dict, source: Any) -> FileCompileFlags:
     """The resolved flags for *source*, or the corpus-wide defaults."""
     entry = plan.get('file_flags', {}).get(str(source))
     return entry if isinstance(entry, FileCompileFlags) else FileCompileFlags()

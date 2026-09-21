@@ -44,7 +44,7 @@ from src.lowering.expr_hir import (
     lower_expr, expr_to_str, LowerContext, _safe_array_name,
     external_module_var_info, external_module_var_ref, ExternalModuleVarInfo,
     mangle_external_module_extents, _member_array_info,
-    _member_is_scalar_string,
+    _member_is_scalar_string, _is_assumed_char_elem_array,
     _flatten_adj, is_descriptor_view, is_bare_array_view,
     _char_ret_prelude, _wrap_bare_array_view,
     _arr_extents_constant_nonzero, _elem_is_numeric,
@@ -983,6 +983,14 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
         mod = ""
         fortran_style = False
         flat_0based = False
+        # Fixed-size derived-type member (``T member[N]``): a raw C array with
+        # no operator(), so its element is selected by a flat ``[i - lb]``.
+        _member_raw_elem = ""
+        raw_lb = "1"
+        if tgt.target is not None and tgt.name:
+            _minfo = _member_array_info(ctx, tgt.target, tgt.name)
+            if _minfo is not None and _minfo[1]:
+                _member_raw_elem = _minfo[0]
         ext_info = external_module_var_info(
             raw_name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
             ctx.parent_unit_name, ctx.global_symbols)
@@ -1017,25 +1025,49 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
         # element — resolve it to the element's declared length, mirroring
         # the plain-string branch in _lower_simple_substring_assign.  Using
         # lo alone would clear only the first character.
+        #
+        # The element reference here MUST use the SAME subscripting form the
+        # write prefix uses (the flag set below), or one statement addresses
+        # two different elements: gap_module_char_array_arg_use_if emitted
+        # ``cc_cmd_describers(i).write_substr(1, cc_cmd_describers[(i) - 1].len(), ...)``.
+        _sym = ctx.global_symbols.get(raw_name)
+        # Two declarations reach here with NO operator() on the base, and both
+        # must select the element with a flat ``[i - lb]``:
+        #   * the fstring_view slice ABI — the ONE authority the read path and
+        #     the plain-subscript path share (_is_assumed_char_elem_array),
+        #     where ``[]`` is the 0-based element access and ``operator()``
+        #     yields a char;
+        #   * a USE-imported / own-module EXPLICIT-shape array, which is flat
+        #     column-major C storage (``extern T name[N]``).
+        # The element reference here MUST use the SAME form the write prefix
+        # uses, or one statement addresses two different elements:
+        # gap_module_char_array_arg_use_if emitted
+        # ``cc_cmd_describers(i).write_substr(1, cc_cmd_describers[(i) - 1].len(), ...)``.
+        flat_elem = (not flat_0based) and (
+            (_sym is not None and _is_assumed_char_elem_array(_sym.cpp_type))
+            or (ext_info is not None
+                and is_bare_array_view(ext_info.get("cpp_type"))))
         if tgt.end is None:
             elem: CppExpression
             if fortran_style or len(idx_exprs) > 1:
                 elem = CppFortranArrayRef(
                     name=raw_name, module_name=mod, indices=idx_exprs)
-            elif flat_0based:
+            elif flat_0based or flat_elem:
                 elem = CppArrayRef(
                     name=raw_name, module_name=mod, indices=idx_exprs)
             else:
-                elem = CppArrayRef(
-                    name=raw_name, module_name=mod,
-                    indices=[CppLiteral(
-                        value=f"({idx_exprs[0].render()}) - 1")])
+                # Lower-bound-carrying arr<T,N>: operator() subtracts its own
+                # lbound, so the bare index is correct (mirrors the prefix).
+                elem = CppFortranArrayRef(
+                    name=raw_name, module_name=mod, indices=idx_exprs)
             hi = CppMethodCall(target=elem, method="len")
         from src.cpp_ir.expressions import CppSubstringWrite as _CppSubstringWrite
         return [CppExprStmt(expr_obj=_CppSubstringWrite(
             name=raw_name, module_name=mod, lo=lo, hi=hi, value=val,
             indices=idx_exprs, fortran_style_indices=fortran_style,
-            flat_0based_indices=flat_0based))]
+            flat_0based_indices=flat_0based,
+            flat_elem_indices=flat_elem,
+            raw_array_elem=_member_raw_elem, raw_array_lb=raw_lb))]
     return _lower_simple_substring_assign(
         stmt, tgt, ctx, lo, hi, elem_lo_s, elem_hi_s)
 

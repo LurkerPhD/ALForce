@@ -108,9 +108,20 @@ class TestSubstringEdges:
         assert e.render() == "arr.slice({1, 5})"
 
     def test_char_array_with_indices(self):
+        # An array that CARRIES its own lower bound (f2c::arr) → operator().
         e = CppSubstringRef(name="arr", lo=CppLiteral(value="1"), hi=CppLiteral(value="2"),
                             is_char_array=True, indices=[CppLiteral(value="1")])
         assert e.render() == "arr(1).slice({1, 2})"
+
+    def test_assumed_size_char_array_with_indices(self):
+        # ASSUMED-SIZE character array dummy (f2c::fstring_view): its ``[i]``
+        # is the 0-based ELEMENT access; ``operator()(i)`` is a 1-based
+        # character index returning ``char``, so ``(1).slice(...)`` cannot
+        # compile (that was the 28-case TEST 1 CPP_BUILD_FAIL).
+        e = CppSubstringRef(name="strings", lo=CppLiteral(value="1"), hi=CppLiteral(value="2"),
+                            is_char_array=True, indices=[CppLiteral(value="1")],
+                            flat_elem_indices=True)
+        assert e.render() == "strings[(1) - 1].slice({1, 2})"
 
     def test_char_array_element_substr_uses_the_arrays_own_bound(self):
         # ``character(len=80), dimension(11:21) :: ftn`` — the runtime arr
@@ -120,6 +131,14 @@ class TestSubstringEdges:
         e = CppSubstringRef(name="ftn", lo=CppLiteral(value="1"), hi=CppLiteral(value="4"),
                             indices=[CppLiteral(value="15")])
         assert e.render() == "ftn(15).substr(1, 4)"
+
+    def test_raw_array_element_substr_offsets_by_its_own_bound(self):
+        # A raw C array (fixed-size member / external-module bare array) has
+        # no operator(); it is flat 0-based and must offset by ITS bound.
+        e = CppSubstringRef(name="m", lo=CppLiteral(value="1"), hi=CppLiteral(value="4"),
+                            indices=[CppLiteral(value="15")],
+                            raw_array_elem="f2c::fstring<80>", raw_array_lb="11")
+        assert e.render() == "m[(15) - 11].substr(1, 4)"
 
 
 class TestSubstringWriteEdges:

@@ -711,6 +711,19 @@ def _lower_builtin_runtime(name: str, stmt: HirCall,
     # BUILTIN_RUNTIME_NAME.
     cpp_name = _BUILTIN_RUNTIME_NAME.get(name) or _rn(name)
 
+    # A SUBROUTINE-form builtin whose name the PROGRAM may legitimately
+    # define itself.  ``SECOND`` is gfortran's CPU-seconds extension, but it
+    # is an ordinary external name, not a reserved one: LAPACK's TESTING
+    # calls ``S = SECOND()`` (an EXTERNAL function) and a program may declare
+    # ``SUBROUTINE SECOND(N)`` outright — gap_save_hoist_same_name_shadow_variant
+    # does exactly that.  The program's own procedure wins, exactly as
+    # ``flush`` yields to one below; without this the call is rewritten to the
+    # runtime helper with the wrong arity, so ``CALL SECOND(10)`` became
+    # ``f2c::second(10)`` — a non-const ``int&`` bound to a literal — and the
+    # generated C++ did not compile.
+    if name in _BUILTIN_RUNTIME_NAME and ctx.global_symbols.is_procedure(name):
+        return None
+
     if strategy == "flush_special":
         if not ctx.global_symbols.is_procedure(name):
             u = _wrap_arg_passthrough(stmt.args[0], ctx) if stmt.args else CppLiteral(value="6")

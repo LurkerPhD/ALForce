@@ -487,6 +487,19 @@ class CppSubstringRef(CppNamedBase):
                                          # 0-based column-major subscript (a bare
                                          # C array element) — render arr[idx] with
                                          # no -1 (the lowering did the 1→0 shift)
+    flat_elem_indices: bool = False      # True → the base has NO operator():
+                                         # select the element with a flat
+                                         # ``[i - raw_array_lb]``.  Two
+                                         # declarations lower this way — an
+                                         # ASSUMED-SIZE character array dummy
+                                         # (f2c::fstring_view, where ``[i]`` is
+                                         # the 0-based element access and
+                                         # ``operator()(i)`` a 1-based character
+                                         # index returning ``char``) and a
+                                         # USE-imported external-module
+                                         # explicit-shape array (flat C
+                                         # storage).  Both must not render
+                                         # ``()``/``.substr``.
     raw_array_elem: str = ""             # fixed-size member slice: base is a raw
                                          # C array ``T member[N]`` (no .slice()) —
                                          # render f2c::raw_array_slice<T>(base, ...)
@@ -553,6 +566,20 @@ class CppSubstringRef(CppNamedBase):
                 # exact mirror of CppSubstringWrite, keeping element substring
                 # READS and WRITES on the same subscripting form.
                 prefix = f"{sn}({', '.join(idx_strs)})"
+            elif self.flat_elem_indices:
+                # No operator() on the base: flat ``[i - lb]``, lb from
+                # raw_array_lb (1 for an assumed-size dummy, the declared
+                # bound for an external-module bare array).
+                _lb = self.raw_array_lb or "1"
+                c_indices = [f"({s}) - {_lb}" for s in idx_strs]
+                prefix = sn + "".join(f"[{ci}]" for ci in c_indices)
+            elif self.raw_array_elem:
+                # A raw C array (fixed-size derived-type member, or an
+                # external-module bare array) has no operator(); its Fortran
+                # bound is raw_array_lb, and the subscript is 0-based.
+                _lb = self.raw_array_lb or "1"
+                c_indices = [f"({s}) - {_lb}" for s in idx_strs]
+                prefix = sn + "".join(f"[{ci}]" for ci in c_indices)
             else:
                 # Fortran index → the array's OWN lower bound.
                 #
@@ -565,16 +592,7 @@ class CppSubstringRef(CppNamedBase):
                 # (index 14 - 1 = 4), so every unit whose name came from the
                 # /funits/ deck was mis-read as its default (T00-00-1A printed
                 # `(NONE )` where the golden has `(t00001a.ftn15 )`).
-                #
-                # A raw C array (fixed-size derived-type member, or an
-                # external-module bare array) has no operator(); its Fortran
-                # bound is raw_array_lb, and the subscript is 0-based.
-                if self.raw_array_elem:
-                    _lb = self.raw_array_lb or "1"
-                    c_indices = [f"({s}) - {_lb}" for s in idx_strs]
-                    prefix = sn + "".join(f"[{ci}]" for ci in c_indices)
-                else:
-                    prefix = f"{sn}({', '.join(idx_strs)})"
+                prefix = f"{sn}({', '.join(idx_strs)})"
 
         if self.is_char_array:
             if self.raw_array_elem:
@@ -679,6 +697,24 @@ class CppSubstringWrite(CppNamedBase):
                                          # 0-based column-major subscript (a bare
                                          # C array element) — render arr[idx] with
                                          # no -1 (the lowering did the 1→0 shift)
+    flat_elem_indices: bool = False      # True → the base has NO operator():
+                                         # select the element with a flat
+                                         # ``[i - raw_array_lb]``.  Two
+                                         # declarations lower this way — an
+                                         # ASSUMED-SIZE character array dummy
+                                         # (f2c::fstring_view, where ``[i]`` is
+                                         # the 0-based element access and
+                                         # ``operator()(i)`` a 1-based character
+                                         # index returning ``char``) and a
+                                         # USE-imported external-module
+                                         # explicit-shape array (flat C
+                                         # storage).  Both must not render
+                                         # ``()``/``.substr``.
+    raw_array_elem: str = ""             # raw C array element substring: base is
+                                         # a fixed-size ``T member[N]`` (no
+                                         # operator()) — the mirror of
+                                         # CppSubstringRef's same-named field
+    raw_array_lb: str = "1"              # Fortran lower bound of that raw array
 
     def __post_init__(self) -> None:
         if not self.safe_name:
@@ -703,6 +739,16 @@ class CppSubstringWrite(CppNamedBase):
                 # flattened the multi-dim indices into one 0-based
                 # column-major subscript — use it as-is.
                 prefix = f"{base}[{idx_strs[0]}]"
+            elif self.flat_elem_indices:
+                # Base has no operator() (assumed-size dummy / external-module
+                # bare array) — the mirror of CppSubstringRef's same-named flag.
+                _lb = self.raw_array_lb or "1"
+                prefix = f"{base}[({idx_strs[0]}) - {_lb}]"
+            elif self.raw_array_elem:
+                # Raw C array (fixed-size member): offset by its OWN lower
+                # bound, not a hardcoded 1.
+                _lb = self.raw_array_lb or "1"
+                prefix = f"{base}[({idx_strs[0]}) - {_lb}]"
             else:
                 # 1D character array element.  The runtime ``arr<T,N>``
                 # carries its lower bound and its operator() subtracts it, so

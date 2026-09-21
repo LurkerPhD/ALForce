@@ -2252,14 +2252,26 @@ def _lower_substring_ref(expr: HirSubstringRef,
 
     if is_char or (is_char_arr and indices):
         # Character (or character-element array) substring with an array
-        # index: arr(i)(lo:hi) → arr[i-1].substr(lo, hi) (or arr(i).substr
-        # for native-Fortran descriptor arrays).  The array index selects the
-        # element, then the substring range applies to it.
+        # index: arr(i)(lo:hi) → arr(i).substr(lo, hi) for an array that
+        # carries its own lower bound; arr[i-1].substr for an ASSUMED-SIZE
+        # character array dummy, which is an f2c::fstring_view — its ``[i]``
+        # is the 0-based element access and its ``operator()(i)`` a 1-based
+        # character index (returns ``char``), so ``()`` there cannot compile.
+        # The array index selects the element, then the substring range
+        # applies to it.
         return CppSubstringRef(name=sname, module_name=module_name, lo=lo,
                                hi=hi, step=step, is_char_array=False,
                                indices=indices,
                                fortran_style_indices=fortran_style_indices,
-                               flat_0based_indices=flat_0based)
+                               flat_0based_indices=flat_0based,
+                               raw_array_lb=raw_lb,
+                               flat_elem_indices=(
+                                   not flat_0based
+                                   and (ext_cpp_type is not None
+                                        and is_bare_array_view(ext_cpp_type)
+                                        or (sym is not None
+                                            and _is_assumed_char_elem_array(
+                                                sym.cpp_type)))))
     if is_char_arr and lo is not None:
         # Character-element array accessed via substring: y(1:1)
         # For assumed-size char arrays (raw pointer), deref as y[lo-1].

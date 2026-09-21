@@ -1,0 +1,30 @@
+{
+  "_role": "SOURCE side, Intel classic (ifort / ifx). Its Fortran-only vocabulary is almost disjoint from gfortran's -- `-assume`, `-integer-size`, `-real-size`, `-heap-arrays`, `-fpp` -- so it is a separate file rather than a longer list, which is the point of splitting source-side from target-side.",
+  "name": "ifort",
+  "_aliases": "ifx speaks the same classic option grammar; it is listed here so a driver named `ifx` resolves rather than falling back to gfortran's table, where every flag would be mis-classified.",
+  "aliases": ["ifx"],
+  "drop": [
+    "-module", "-assume", "-integer-size", "-real-size", "-complex-size",
+    "-heap-arrays", "-auto", "-noauto", "-recursive", "-norecursive",
+    "-fpp", "-nofpp", "-cpp", "-f77rtl", "-nostand", "-standard-semantics",
+    "-fp-model", "-fp-stack-check", "-check", "-nocheck", "-warn",
+    "-nowarn", "-diag-disable", "-diag-enable", "-diag-error",
+    "-fpe", "-fpe-all", "-fpconstant", "-ftz", "-no-ftz", "-fast",
+    "-align", "-pad", "-nopad", "-convert", "-extend-source",
+    "-fixed", "-free", "-nofixed", "-nofree", "-extfor", "-fpscomp",
+    "-names", "-altparam", "-nolib-inline", "-lib-inline",
+    "-safe-cray-ptr", "-threads", "-tprofile", "-x", "-ax",
+    "-qopt-report", "-qopt-report-phase", "-vec", "-novec", "-qopenmp",
+    "-qopenmp-lib", "-qopenmp-link", "-qopenmp-threadprivate",
+    "-qoverride-limits", "-qversion", "-qno-", "-q", "-ipo", "-noipo",
+    "-static", "-dynamic", "-shared-intel", "-mkl", "-tbb",
+    "-fimf-", "-complex-limited-range", "-no-complex-limited-range",
+    "-assume2", "-stand", "-w90", "-w95", "-w03", "-w08", "-w18"
+  ],
+  "structural_pair": ["-o"],
+  "structural_single": ["-c", "-S", "-E", "-MMD", "-MP"],
+  "_value_flags": "A separate-element operand. `-I` and `-D` are spelled the same as gfortran's; `-module` takes the module directory, and it is handled as a module_dir below so it is not listed here.",
+  "value_flags": ["-I", "-D", "-U", "-include", "-isystem"],
+  "module_dir": ["-module", "-module:"],
+  "defines": ["-DF2C_COMPILER_IFORT", "-DF2C_ABI_IFORT"]
+}

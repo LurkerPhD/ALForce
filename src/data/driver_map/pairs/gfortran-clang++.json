@@ -1,0 +1,15 @@
+{
+  "_role": "PAIR. `keep` here is DERIVED (source flags the target also accepts) and written out so the intersection is reviewable; the authoritative lists live in drivers/<name>.json. A pair carries only what neither side alone can say.",
+  "from": "gfortran",
+  "to": "clang++",
+  "_cpp_std": "From the TARGET driver.",
+  "cpp_std": "-std=c++17",
+  "runtime_flags": [
+    "-fno-strict-aliasing"
+  ],
+  "defines": [
+    "-DF2C_COMPILER_GFORTRAN",
+    "-DF2C_ABI_GFORTRAN",
+    "-DF2C_FC_GFORTRAN"
+  ]
+}

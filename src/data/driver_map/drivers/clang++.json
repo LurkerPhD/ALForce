@@ -1,0 +1,15 @@
+{
+  "_role": "TARGET side, clang. Kept in its own file even though its list is close to g++'s: `close` is not `identical`, and a shared file would make the next divergence a silent one.",
+  "name": "clang++",
+  "aliases": ["clang", "clang++-", "c++"],
+  "keep": [
+    "-O", "-g", "-D", "-U", "-I", "-w", "-W", "-m", "-pthread", "-std=",
+    "-fPIC", "-fPIE", "-fcf-protection", "-fno-strict-aliasing",
+    "-fno-tree-", "-falign-", "-fvisibility", "-fstack-",
+    "-fomit-frame-pointer", "-fno-omit-frame-pointer", "-pipe",
+    "-isystem", "-include", "-fopenmp", "-funroll-", "-finline-",
+    "-fno-math-errno", "-fexceptions", "-fno-exceptions"
+  ],
+  "cpp_std": "-std=c++17",
+  "runtime_flags": ["-fno-strict-aliasing"]
+}

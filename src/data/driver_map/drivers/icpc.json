@@ -1,0 +1,17 @@
+{
+  "_role": "TARGET side, Intel classic C++ (icpc / icpx). Very unlike g++: it takes `-q`-prefixed spellings, `-x`/`-ax` for ISA selection, and rejects several GNU-only `-f` flags loudly.",
+  "name": "icpc",
+  "aliases": ["icpx", "icc", "icpc-"],
+  "keep": [
+    "-O", "-g", "-D", "-U", "-I", "-w", "-W", "-m", "-pthread", "-std=",
+    "-fPIC", "-fPIE", "-fno-strict-aliasing", "-fomit-frame-pointer",
+    "-fno-omit-frame-pointer", "-pipe", "-isystem", "-include",
+    "-qopenmp", "-qopt-", "-qoverride-limits", "-qversion", "-vec",
+    "-novec", "-x", "-ax", "-ipo", "-noipo", "-fvisibility",
+    "-fstack-", "-falign-", "-fexceptions", "-fno-exceptions",
+    "-mkl", "-tbb", "-static", "-shared-intel"
+  ],
+  "_drops_vs_gpp": "`-fno-tree-*`, `-falign-functions`, `-ffp-contract=`, `-fcf-protection` are GNU-only; icpc rejects them. They are ABSENT here rather than listed as drops, because the drop set is the SOURCE driver's property and keeping them out of `keep` already drops them.",
+  "cpp_std": "-std=c++17",
+  "runtime_flags": ["-fno-strict-aliasing"]
+}

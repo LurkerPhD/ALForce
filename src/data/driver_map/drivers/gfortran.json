@@ -1,0 +1,27 @@
+{
+  "_role": "SOURCE side. This list is a property of THIS driver: the flags it accepts that a C++ target does not -- or, worse, that a target silently ignores while the generated code assumed the Fortran semantics. Reported, never swallowed.",
+  "name": "gfortran",
+  "drop": [
+    "-J", "-fmoddir", "-fno-automatic", "-fautomatic", "-frecursive",
+    "-fdefault-", "-freal-", "-finteger-", "-fcharacter-",
+    "-ffixed-form", "-ffree-form", "-ffixed-line-length-",
+    "-ffree-line-length-", "-finit-", "-fcheck", "-fcheck-",
+    "-frange-check", "-fno-range-check", "-fbounds-check",
+    "-fbackslash", "-fno-backslash", "-fsecond-underscore",
+    "-fno-underscoring", "-funderscoring", "-ff2c", "-fno-f2c",
+    "-fmax-errors", "-ffpe-", "-fimplicit-none", "-fd-lines-as-",
+    "-fmodule-private", "-fmodule-", "-fsyntax-only", "-fdec-",
+    "-fexternal-", "-fcoarray", "-fconvert=", "-frecord-marker=",
+    "-fmax-subrecord-length=", "-fintrinsic-modules-path",
+    "-fpre-include", "-fno-sign-zero", "-fsign-zero", "-funsigned-char",
+    "-fexternal-blas", "-fblas-matmul-limit=", "-fwhole-file",
+    "-fno-whole-file", "-std=f", "-std=gnu"
+  ],
+  "structural_pair": ["-o", "-MT", "-MF", "-MQ"],
+  "structural_single": ["-c", "-S", "-E"],
+  "value_flags": ["-I", "-D", "-U", "-isystem", "-include"],
+  "module_dir": ["-J", "-fmoddir"],
+  "_defines": "What the generated code requires of the compiler it came FROM. Driven by this side, because that is what the ABI macros describe.",
+  "defines": ["-DF2C_COMPILER_GFORTRAN", "-DF2C_ABI_GFORTRAN",
+              "-DF2C_FC_GFORTRAN"]
+}

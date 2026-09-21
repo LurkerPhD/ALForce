@@ -1,0 +1,17 @@
+{
+  "_role": "TARGET side. This list is a property of THIS driver: which of the flags a corpus carries it understands, and what the generated code requires OF IT.",
+  "name": "g++",
+  "aliases": ["gcc", "c++", "g++-"],
+  "keep": [
+    "-O", "-g", "-D", "-U", "-I", "-w", "-W", "-m", "-pthread", "-std=",
+    "-fPIC", "-fPIE", "-fcf-protection", "-fno-strict-aliasing",
+    "-fno-tree-", "-falign-", "-fvisibility", "-fstack-", "-fno-plt",
+    "-fomit-frame-pointer", "-fno-omit-frame-pointer", "-pipe",
+    "-isystem", "-include", "-fopenmp", "-funroll-", "-finline-",
+    "-fno-math-errno", "-ffp-contract=", "-fexceptions", "-fno-exceptions"
+  ],
+  "_cpp_std": "The runtime uses C++17 inline variables.",
+  "cpp_std": "-std=c++17",
+  "_runtime_flags": "Mandatory for the generated ABI: the void* ABI type-puns by design.",
+  "runtime_flags": ["-fno-strict-aliasing"]
+}

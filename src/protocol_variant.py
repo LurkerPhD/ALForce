@@ -1,0 +1,635 @@
+"""Derive the pure-C++ protocol from the pure-Fortran one.
+
+**Where this sits.**  The onboard skill reads a corpus's own build and
+reports what that build does: its units, their commands, its link products.
+That answer is a pure-Fortran protocol, and it is a *fact about the corpus*
+— which is why a skill that generalizes over corpora can produce it and
+nothing else.
+
+The C++ half is not a fact about the corpus.  It is the same build with a
+different driver, and it exists because the EDD loop flips individual stems
+between their two forms and then rebuilds: the intermediate state is
+neither pure Fortran nor pure C++, and a build for it needs both commands
+for every stem it might have flipped.  So the flow derives the C++ side,
+deterministically, from the Fortran one.
+
+    纯 Fortran 协议 + 部署事实  --(映射表)-->  纯 C++ 协议
+    纯 Fortran 协议 + 纯 C++ 协议 + 状态表  --(扁平 CMake)-->  一份构建
+
+**Why the mapping is a TABLE.**  A driver's option grammar is fixed and
+documented, so it is enumerable — and enumerable is exactly why it belongs
+in `src/data/driver_map/<from>-<to>.json` rather than in an if-chain.
+Several mappings are legitimate at once (`gfortran->g++`,
+`gfortran->clang++`, eventually `ifort->g++`), so the PAIR is the key and a
+second pair is a second FILE.  Hard-coded, one pair would be one compiler's
+habit wearing a general name, and every other pair would be silently
+mis-parsed.
+
+**The two kinds of fact, kept apart.**  Conflating them is what makes a
+mapping right in one corpus and wrong in another:
+
+* **Grammar** — which of the corpus's flags the target driver accepts, and
+  what the generated code needs (`-std=c++17`, the `F2C_*` macros, the
+  runtime include).  This is the table's, because it depends only on the
+  driver pair.
+* **Deployment** — which tree, where converted sources live, which runtime
+  to include, what strategy flags the corpus sets.  This is
+  :class:`Deployment`'s, because the protocol cannot carry it and no table
+  can invent it.
+
+**The object path is the build system's, not ours.**  The corpora name
+objects more than one way, so the naming is a declared rule the table names
+(`object_rule`) and this module APPLIES — never a computed convention
+dressed up as a fact.
+"""
+
+from __future__ import annotations
+
+import json
+import shlex
+from dataclasses import dataclass, field, replace
+from pathlib import Path, PurePosixPath
+
+from src.private_protocol import (TREE, CompileEntry, Product, Protocol,
+                                  ProtocolError, canonical_stem, expand_tree)
+
+__all__ = ['OBJECT_RULES', 'Deployment', 'Mapping', 'available_maps',
+           'to_cpp', 'merge_variants', 'object_path_for', 'converted_source_for']
+
+
+#: The declared object-naming rules.  Not a deepf2c convention: the corpora
+#: genuinely differ, and this names the shapes actually in use rather than
+#: inventing one.
+OBJECT_RULES = {
+    # CMake's rule, and the one a mixed build has: the object keeps the
+    # source's own filename, so the two forms do not collide
+    # (`isamax.f.o` vs `isamax.cpp.o`) and flipping a stem neither deletes
+    # nor clobbers the other side's object.
+    'source_name': '{source_name}.o',
+    # A hand-written make's rule: one extensionless object per stem
+    # (`isamax.o`); safe only where a stem is compiled by one language per
+    # build.
+    'stem': '{stem}.o',
+}
+
+_MAP_DIR = Path(__file__).resolve().parent / 'data' / 'driver_map'
+_DRIVER_DIR = _MAP_DIR / 'drivers'
+_PAIR_DIR = _MAP_DIR / 'pairs'
+
+_CACHE: dict[str, dict] = {}
+
+
+def _drivers() -> dict[str, dict]:
+    """Every declared driver, by name AND by alias."""
+    if 'drivers' not in _CACHE:
+        out: dict[str, dict] = {}
+        for path in sorted(_DRIVER_DIR.glob('*.json')):
+            d = json.loads(path.read_text(encoding='utf-8'))
+            if not d.get('name'):
+                raise ProtocolError(f'{path.name}: driver table has no name')
+            for key in (d['name'], *d.get('aliases', ())):
+                out[key] = d
+        if not out:
+            raise ProtocolError(f'no driver tables under {_DRIVER_DIR}')
+        _CACHE['drivers'] = out
+    return _CACHE['drivers']
+
+
+def driver_family(driver: str) -> dict:
+    """The declared table for *driver*, by name or by alias.
+
+    By basename, so ``/usr/bin/gfortran-13`` and ``gfortran`` reach the same
+    table.  An unknown driver REFUSES rather than falling back: a driver
+    nobody has described is one whose flag vocabulary nobody knows, and
+    guessing one silently mis-classifies every flag it carries.
+    """
+    name = Path(driver).name
+    table = _drivers().get(name)
+    if table is not None:
+        return table
+    # A versioned or prefixed spelling (`gfortran-13`, `icpc-2021`): longest
+    # declared name that the basename starts with wins.
+    hits = [(n, t) for n, t in _drivers().items() if name.startswith(n)]
+    if hits:
+        return max(hits, key=lambda kv: len(kv[0]))[1]
+    raise ProtocolError(
+        f'no driver table for {driver!r}; known: '
+        f'{", ".join(sorted(set(_drivers())))}')
+
+
+def available_maps() -> list[str]:
+    """Every driver pair there is a table for, as ``'<from>-><to>'``.
+
+    Read from the directory rather than listed here: a pair a table exists
+    for is a pair that works, and a pair listed here with no table behind it
+    would be a name that fails at the one moment it is reached.  With N
+    source drivers and M targets that is N*M FILES, not N*M branches — which
+    is why ``ifort->icpc`` costs nothing but one more list.
+    """
+    out = []
+    for path in sorted(_PAIR_DIR.glob('*.json')):
+        d = json.loads(path.read_text(encoding='utf-8'))
+        out.append(f"{d['from']}->{d['to']}")
+    return out
+
+
+def _pair(pair: str) -> dict:
+    """The combined table for *pair*.
+
+    The two halves come from DIFFERENT places, and that is the design:
+
+    * ``keep`` is the TARGET driver's — whether a flag survives the flip
+      depends on whether the compiler receiving it understands it, whatever
+      the source was;
+    * ``drop`` is the SOURCE driver's — which flags belong to the Fortran
+      side is a property of that Fortran compiler.
+
+    Reading both off the pair would make N*M mappings N*M hand-written
+    lists; splitting them makes a new pair one small file.
+    """
+    if pair in _CACHE:
+        return _CACHE[pair]
+    src_name, _, tgt_name = pair.partition('->')
+    if not src_name or not tgt_name:
+        raise ProtocolError(
+            f'a driver pair is spelled "<from>-><to>", not {pair!r}; '
+            f'known: {", ".join(available_maps())}')
+    pfile = _PAIR_DIR / f'{src_name}-{tgt_name}.json'
+    if not pfile.is_file():
+        raise ProtocolError(
+            f'no driver mapping for {pair!r}; known: '
+            f'{", ".join(available_maps())}')
+    pdoc = json.loads(pfile.read_text(encoding='utf-8'))
+    src = driver_family(src_name)
+    tgt = driver_family(tgt_name)
+    table = {
+        'from': src_name, 'to': tgt_name,
+        'keep': list(tgt['keep']),
+        'drop': list(src['drop']),
+        'structural_pair': list(src.get('structural_pair') or ()),
+        'structural_single': list(src.get('structural_single') or ()),
+        'value_flags': list(src.get('value_flags') or ()),
+        'module_dir': list(src.get('module_dir') or ()),
+        'defines': list(src['defines']),
+        'cpp_std': tgt['cpp_std'],
+        'runtime_flags': list(tgt['runtime_flags']),
+        # The TARGET driver's name is what the rewritten command runs.
+        'driver': tgt['name'],
+    }
+    # The pair file may override a shared field (a target whose mandatory
+    # set differs for one source); it may not invent one.
+    for key in ('cpp_std', 'runtime_flags', 'defines'):
+        if key in pdoc:
+            table[key] = pdoc[key]
+    _CACHE[pair] = table
+    return table
+
+
+@dataclass(frozen=True)
+class Deployment:
+    """The facts the protocol cannot carry, so a caller must state them.
+
+    All paths are absolute or ``${TREE}``-anchored; which tree the
+    placeholder means is the caller's, decided by expanding it.
+    """
+
+    #: The BUILD tree: products land in it, generated sources are made in it.
+    tree: Path
+    #: Where converted ``.cpp``/``.h`` live.  Anchored, because it becomes
+    #: an ``-I`` path: a bare relative name would be an include directory in
+    #: whatever directory the command happened to run in.
+    cpp_root: str
+    #: The directory CONTAINING ``runtime/`` — the generated
+    #: ``#include "runtime/common.h"`` resolves against it.
+    runtime_include: str
+    #: The corpus's source root, when its sources live outside *tree*.  A
+    #: run spans two trees whenever the build generates sources, and each
+    #: file must keep its path below ITS OWN root — that is the pipeline's
+    #: placement rule, and collapsing the two roots onto one puts files
+    #: where nobody looks.
+    corpus_root: str = ''
+    #: The declared object-naming rule; see :data:`OBJECT_RULES`.
+    object_rule: str = 'source_name'
+    obj_dir: str = f'{TREE}/obj'
+    #: Corpus policy, passed through verbatim.  Never invented here.
+    policy_flags: tuple[str, ...] = ()
+    #: Extra include dirs the corpus needs (an overlay tree, a build include/).
+    extra_includes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.object_rule not in OBJECT_RULES:
+            raise ProtocolError(
+                f'unknown object_rule {self.object_rule!r}; known: '
+                f'{", ".join(sorted(OBJECT_RULES))}')
+        if not self.cpp_root:
+            raise ProtocolError('cpp_root is required — a converted source '
+                                'has to have somewhere to live')
+        if not self.cpp_root.startswith(('/', TREE, '$$')):
+            raise ProtocolError(
+                f'cpp_root {self.cpp_root!r} must be absolute or '
+                f'{TREE}-anchored: it becomes an include directory, and a '
+                f'bare relative one means different things to different '
+                f'commands')
+        if not self.runtime_include:
+            raise ProtocolError(
+                'runtime_include is required — generated code includes '
+                '"runtime/common.h", which resolves against the directory '
+                'containing runtime/')
+
+
+@dataclass
+class Mapping:
+    """A converted protocol, plus what the flip had to leave behind.
+
+    *dropped* is reported rather than swallowed: a flag silently discarded
+    is a build that is subtly not the one the corpus asked for, and the
+    caller is the only one who can say whether that matters.
+    """
+
+    protocol: Protocol
+    dropped: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+# ── the mandatory flag set ────────────────────────────────────
+
+def cpp_flags_for(fortran_command: str, cfg: Deployment, table: dict) -> list[str]:
+    """The flags EVERY converted translation unit of this corpus needs.
+
+    Split out from the command rewrite so it can be asserted directly: this
+    list is corpus-independent apart from what *cfg* declares.
+
+    ORDER IS LOAD-BEARING — last wins on a compiler command line.  The
+    corpus's policy comes first and the mandatory set last, so a corpus
+    cannot override what the generated code requires: a stray `-std=c++11`
+    in a corpus's flags would otherwise select a standard the runtime does
+    not compile under, and the error would land in `common.h`, a file the
+    corpus never wrote.
+    """
+    flags: list[str] = list(cfg.policy_flags)
+    flags += [table['cpp_std'], *table['runtime_flags'], *table['defines'],
+              # Ours before the corpus's, so `runtime/common.h` and a
+              # callee's `<dir>/<stem>.h` resolve against the directories
+              # this mapping just named.
+              f'-I{cfg.runtime_include}', f'-I{cfg.cpp_root}']
+    flags += [f'-I{d}' for d in cfg.extra_includes]
+    return flags
+
+
+# ── the object rule ───────────────────────────────────────────
+
+def object_path_for(cpp_source: str, cfg: Deployment) -> str:
+    """Apply the DECLARED object rule to a converted source path.
+
+    Kept as a function over a declared rule rather than a computed
+    convention: the build system owns this namespace, and pretending
+    otherwise is how a generator ends up reporting an object that does not
+    exist.
+    """
+    name = PurePosixPath(cpp_source).name
+    stem = canonical_stem(name)
+    pattern = OBJECT_RULES[cfg.object_rule]
+    return f'{cfg.obj_dir.rstrip("/")}/{pattern.format(source_name=name, stem=stem)}'
+
+
+# ── source placement ──────────────────────────────────────────
+
+def _abs_source(source: str, directory: str, cfg: Deployment) -> str:
+    """*source* as an absolute path, following the database's own rules.
+
+    ``file`` may be relative, in which case it is relative to ``directory``
+    — the working directory the command must run in.  A protocol that
+    spells the file ``${TREE}``-anchored and one that spells it absolutely
+    must reach the SAME path, or one corpus onboarded two ways would place
+    its converted sources differently.
+    """
+    src = expand_tree(source, cfg.tree) if source.startswith(TREE) else source
+    if src.startswith('/'):
+        return src
+    base = (expand_tree(directory, cfg.tree) if directory.startswith(TREE)
+            else directory)
+    return str(PurePosixPath(base) / src)
+
+
+def converted_source_for(fortran_source: str, cfg: Deployment,
+                         directory: str = TREE) -> str:
+    """Where the converted ``.cpp`` of *fortran_source* lives.
+
+    The rule is the conversion pipeline's own — the source's path relative
+    to the root of the tree it belongs to, placed under the conversion
+    output root — and it is DELEGATED rather than restated, so a corpus
+    cannot be placed one way by the converter and another by this mapping.
+    """
+    # `assign_dirs`, not `final_dirs`: the two differ for a source at its
+    # tree's ROOT (`<out>/u.cpp` vs `<out>/<rootname>/u.cpp`), and this must
+    # agree with the one the EMITTER uses (src/steps/step6_transpile.py
+    # writes through `assign_dirs`).  Disagreeing would place the converted
+    # source where the build does not look for it.
+    from src.output_layout import assign_dirs
+
+    src = _abs_source(fortran_source, directory, cfg)
+    roots = [str(cfg.tree)]
+    if cfg.corpus_root:
+        roots.append(expand_tree(cfg.corpus_root, cfg.tree)
+                     if cfg.corpus_root.startswith(TREE) else cfg.corpus_root)
+    sub = assign_dirs([Path(src)], roots)[Path(src)]
+    stem = canonical_stem(PurePosixPath(src).name)
+    base = PurePosixPath(expand_tree(cfg.cpp_root, cfg.tree))
+    path = base / sub / f'{stem}.cpp' if sub else base / f'{stem}.cpp'
+    return in_tree_space(str(path), cfg)
+
+
+def in_tree_space(text: str, cfg: Deployment) -> str:
+    """*text* re-spelled under the ``${TREE}`` placeholder.
+
+    The whole mapping is computed in ``${TREE}`` space and never escaped
+    back: the protocol's convention is that the placeholder names the tree,
+    so a value that already uses it is already correct.  Escaping a second
+    time is what turns ``${TREE}`` into ``$${TREE}`` — a literal dollar
+    followed by the text "TREE", which validates and is completely wrong.
+    """
+    if text.startswith(TREE):
+        return text
+    root = str(cfg.tree).rstrip('/')
+    if root and text == root:
+        return TREE
+    if root and text.startswith(root + '/'):
+        return f'{TREE}/{text[len(root) + 1:]}'
+    return text          # outside the tree (a runtime include, a system lib)
+
+
+# ── the command rewrite ───────────────────────────────────────
+
+def _split_flags(argv: list[str], table: dict) -> tuple[list[str], list[str]]:
+    """``(kept, dropped)`` — the corpus's policy vs the Fortran-only flags.
+
+    The decision is the TABLE's: `drop` is checked first, then `keep`, and a
+    flag in neither is dropped and reported.  A whitelist rather than a
+    blacklist for the kept set, because a flag nobody has seen before is one
+    whose meaning on the target driver nobody knows — and silently
+    forwarding it is how a build acquires an option it never wanted.
+    """
+    drop = tuple(table['drop'])
+    keep = tuple(table['keep'])
+    module_dir = tuple(table.get('module_dir') or ())
+    value_flags = tuple(table.get('value_flags') or ())
+    struct_pair = tuple(table.get('structural_pair') or ())
+    struct_single = tuple(table.get('structural_single') or ())
+
+    kept: list[str] = []
+    dropped: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        # The module directory goes with its operand.  Checked before
+        # `keep`, because in the target command these are removed TOGETHER:
+        # a converted unit emits no `.mod`, so a directory to write them in
+        # is a directory the C++ build would write files it never reads —
+        # and the OPERAND left behind is a bare path the driver reads as
+        # another input file.
+        if tok in module_dir:
+            dropped.append(tok)
+            i += 2
+            continue
+        if any(tok.startswith(m) and len(tok) > len(m) for m in module_dir):
+            dropped.append(tok)
+            i += 1
+            continue
+        # A flag whose value is a SEPARATE element.  Without this the
+        # operand is skipped as a non-flag and `-I /dir` silently loses its
+        # path — an include directory that vanishes is a compile error far
+        # from here, or worse, a build that finds a different header.
+        if tok in value_flags and i + 1 < len(argv):
+            kept += [tok, argv[i + 1]]
+            i += 2
+            continue
+        if tok in struct_pair:
+            i += 2          # re-emitted by the rewrite, both halves
+            continue
+        if tok in struct_single or not tok.startswith('-'):
+            i += 1          # re-emitted, or an operand already consumed
+            continue
+        if tok.startswith(drop):
+            dropped.append(tok)
+        elif tok.startswith(keep):
+            kept.append(tok)
+        else:
+            dropped.append(tok)
+        i += 1
+    return kept, dropped
+
+
+def _defines_of(command: str) -> list[str]:
+    """The ``-D``/``-U`` tokens of *command*, in order, operands attached."""
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return []
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in ('-D', '-U') and i + 1 < len(argv):
+            out += [tok, argv[i + 1]]
+            i += 2
+            continue
+        if tok.startswith(('-D', '-U')) and len(tok) > 2:
+            out.append(tok)
+        i += 1
+    return out
+
+
+def _macro_name(spec: str) -> str:
+    """The NAME a ``-D`` operand defines: ``NAME=value`` and ``NAME`` alike.
+
+    Comparing whole operands would treat ``-DFEATURE=1`` and ``-DFEATURE=2``
+    as unrelated, and the merge would then emit both — two definitions of
+    one macro, where the corpus asked for one.
+    """
+    return spec.split('=', 1)[0]
+
+
+def _macro_ops(tokens: list[str]) -> tuple[set[str], set[str]]:
+    """``(defined, undefined)`` macro NAMES in *tokens*, both spellings.
+
+    ``-D NAME`` and ``-DNAME`` both occur in real command lines, so a scan
+    that understood only the attached form would see an empty set and let a
+    merge re-define a macro the corpus had undefined.
+    """
+    defined: set[str] = set()
+    undefined: set[str] = set()
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == '-D' and i + 1 < len(tokens):
+            defined.add(_macro_name(tokens[i + 1]))
+            i += 2
+            continue
+        if tok == '-U' and i + 1 < len(tokens):
+            undefined.add(_macro_name(tokens[i + 1]))
+            i += 2
+            continue
+        if tok.startswith('-D') and len(tok) > 2:
+            defined.add(_macro_name(tok[2:]))
+        elif tok.startswith('-U') and len(tok) > 2:
+            undefined.add(_macro_name(tok[2:]))
+        i += 1
+    return defined, undefined
+
+
+def _merge_defines(kept: list[str], extra: list[str]) -> list[str]:
+    """*extra*'s defines folded into *kept*, with *kept* winning a clash.
+
+    Merging is more than concatenation, because ``-U MACRO`` cancels a
+    ``-D MACRO``: a macro the compile command undefines must not be
+    re-defined by the preprocess step it was merged from, or the merge
+    reverses the decision the corpus made.  Only genuine ``-D`` tokens are
+    added — an *extra* carrying ``-U`` would be undefining a macro the
+    compile step had already settled.
+    """
+    if not extra:
+        return kept
+    defined, undefined = _macro_ops(kept)
+    add = [t for t in _defines_of(' '.join(extra))
+           if t.startswith('-D')
+           and (name := _macro_name(t[2:])) not in defined
+           and name not in undefined]
+    return [*kept, *add]
+
+
+def _rewrite_command(fortran_command: str, cpp_source: str, cpp_output: str,
+                     cfg: Deployment, table: dict,
+                     extra_defines: list[str] | None = None,
+                     ) -> tuple[str, list[str]]:
+    """The C++ command for one converted unit.
+
+    Rebuilt in a canonical order rather than edited in place: the Fortran
+    command has a different driver, a different source, a different object
+    and Fortran-only flags, so every position shifts.  Policy flags are
+    re-emitted before the mandatory ones so a corpus cannot accidentally
+    override what the generated code requires.
+    """
+    try:
+        argv = shlex.split(fortran_command)
+    except ValueError as exc:
+        raise ProtocolError(f'unparsable Fortran command: {exc}') from exc
+
+    kept, dropped = _split_flags(argv, table)
+    # The `-o <path>` pair is structural; `_split_flags` already ignored
+    # both halves (the flag by table, the path as a non-flag), so a stray
+    # object path cannot survive into the rebuilt command.
+    #
+    # `-D`/`-U` carried by the PREPROCESS step, which for a Fortran build is
+    # where they live: CMake's `DEFINES` property reaches only that step, so
+    # the compile command's own `-D` set can be empty while the source is
+    # conditionally compiled with several.  A converted unit has no Fortran
+    # scan in front of it, so those defines have to be spelled into the C++
+    # command or the generated code sees a different program.
+    kept = _merge_defines(kept, extra_defines or [])
+    parts = [table['to'], *kept, *cpp_flags_for(fortran_command, cfg, table),
+             '-c', cpp_source, '-o', cpp_output]
+    return shlex.join(parts), dropped
+
+
+def to_cpp(proto: Protocol, pair: str, cfg: Deployment) -> Mapping:
+    """The pure-C++ protocol of the same build, through the table for *pair*.
+
+    Same stems, same products, same generated inputs — the Fortran commands
+    replaced by the commands that compile their transpiled C++ instead.  The
+    stems are what pair the two protocols up, and that pairing is what makes
+    a state table mean anything: `select()` chooses a FORM of a stem, so a
+    protocol with one form per stem cannot be switched at all.
+    """
+    table = _pair(pair)
+    compilation: list[CompileEntry] = []
+    dropped: list[str] = []
+    notes: list[str] = []
+
+    for entry in proto.compilation:
+        if entry.variant not in ('', 'fortran'):
+            # Already the C++ side; carrying it through would make the
+            # result not a *pure* variant.
+            notes.append(f'{entry.stem}: variant {entry.variant!r} carried '
+                         f'through unchanged')
+            compilation.append(entry)
+            continue
+
+        cpp_source = converted_source_for(entry.file, cfg, entry.directory)
+        cpp_output = object_path_for(cpp_source, cfg)
+        command, dropped_here = _rewrite_command(
+            entry.command, cpp_source, cpp_output, cfg, table,
+            extra_defines=_defines_of(entry.preprocess))
+        dropped.extend(dropped_here)
+
+        compilation.append(replace(
+            entry,
+            directory=in_tree_space(entry.directory, cfg),
+            command=in_tree_space(command, cfg),
+            file=in_tree_space(cpp_source, cfg),
+            output=in_tree_space(cpp_output, cfg),
+            # The converted unit emits no Fortran module and needs none: the
+            # module interface belongs to the Fortran source.  Closure is
+            # evaluated per STEM (see `closure_violations`), so dropping
+            # these here cannot hide a violation.
+            provides=(),
+            uses=(),
+            variant='cpp',
+            # A converted unit goes through the C++ compiler with no CMake
+            # Fortran scan in front of it, so there is no separate
+            # preprocess step to carry defines.  The mapping re-spells them
+            # into the C++ command's flag set instead.
+            preprocess='',
+        ))
+
+    products = [
+        replace(p,
+                output=in_tree_space(p.output, cfg),
+                # Members are STEMS and do not change: that is the invariant
+                # the whole flip rests on.  Only the driver differs.
+                libs=tuple(in_tree_space(lib, cfg) for lib in p.libs),
+                driver=table['to'] if p.kind == 'exe' else p.driver)
+        for p in proto.products
+    ]
+
+    # Generated inputs survive the flip UNCHANGED in substance: they produce
+    # Fortran sources, and a converted unit stops reading them.  They are
+    # re-spelled into ${TREE} space like every other path, `depends` being a
+    # list of paths and so needing the same treatment element-wise.
+    def _respelled(value: object) -> object:
+        if isinstance(value, str):
+            return in_tree_space(value, cfg)
+        if isinstance(value, (list, tuple)):
+            return [_respelled(v) for v in value]
+        return value
+
+    generated = [{k: _respelled(v) for k, v in g.items()}
+                 for g in proto.generated_inputs]
+
+    return Mapping(
+        protocol=Protocol(compilation=compilation, generated_inputs=generated,
+                          products=products,
+                          comment=f'pure C++ variant of: {proto.comment}'.strip()),
+        dropped=sorted(set(dropped)),
+        notes=notes,
+    )
+
+
+def merge_variants(fortran: Protocol, cpp: Protocol) -> Protocol:
+    """Both forms of every stem, as ONE protocol a flip can select from.
+
+    This is the shape the flat generator consumes.  A pair of protocols is
+    two complete descriptions of one build, and a state table chooses a form
+    PER STEM — so the selection needs both forms in one place, keyed by
+    stem, which is exactly what :meth:`Protocol.variants` expects to find.
+
+    The products and generated inputs come from *fortran*: they are
+    identical in both (members are stems, a generated source is Fortran),
+    and taking them from one side keeps this a pairing rather than a merge
+    that could invent a third answer.
+    """
+    return Protocol(
+        compilation=[*fortran.compilation, *cpp.compilation],
+        products=list(fortran.products),
+        generated_inputs=list(fortran.generated_inputs),
+        comment=fortran.comment,
+    )

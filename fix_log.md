@@ -6832,3 +6832,113 @@ ALL TESTS PASSED (5 passed, 0 failed, 0 status-only)
 ```
 
 LAPACK 5,444,421 / BLAS 315,872，**0 numerical error / 0 other error**。
+
+---
+
+## R93 — 新构建机制让 `nastran.f90` 第一次真正被编译，暴露它自己的 4 个缺陷
+
+### 背景：为什么这些缺陷以前看不见
+
+`mds/nastran.f90` 是 NASTRAN 的**主程序**。旧的 per-corpus builder 把
+`nastran.f90` 放在**链接行**上交给 gfortran 编，从不把它转成 C++，所以这个
+文件里的缺陷一直不可见。`c988d538` 删掉三个 per-corpus builder 后，构建由
+协议驱动（`builder_seam` → `generic_builder` → `src/flat_cmake.py`），
+`nastran.cpp` 像任何单元一样被编译 —— 于是它编不过。
+
+这是"**新机制完全取代旧机制**"这条线暴露出来的第一批缺陷：不是新机制引入的
+bug，而是旧机制一直遮着的 bug。
+
+### 缺陷 1：CHARACTER 选择子的 `SELECT CASE` 发了 C++ `switch`
+
+Fortran 的 `SELECT CASE` 接受 CHARACTER 选择子，C++ `switch` 要求整型：
+
+```
+nastran.cpp:191: error: switch quantity not an integer
+```
+
+lowering 本来就有 if-else 链（开区间 `(: H)` 用它），但**派发只问了"有没有
+开区间"**，于是没有区间的 CHARACTER 选择走了 `switch` 分支。修法是把问题问全
+（`_selects_on_character`），并让链的临时量取**选择子的类型**（`auto`）而不是
+`INTEGER`。
+
+### 缺陷 2：`TRIM` 不接受 COMMON 块里的 CHARACTER
+
+模板实参推导不考虑用户定义的隐式转换，`trim(rfdircty)`（`rfdircty` 是
+`common_ref<fstring<72>>`）找不到重载。`INDEX` 早就带着这个转发器（`common.h`
+里注释写了为什么），`TRIM` 漏了。
+
+### 缺陷 3（**唯一也是运行时的**）：namelist 读取器读不了语料自己的卡
+
+这一条编译期看不见，能链接成功，然后在**第一个 deck** 上失败
+（`nastran.f90` 的 `case default` 会 `print "Error reading the memory
+namelist."` 然后 `stop`）。
+
+读取器匹配的是**字面量 `NAME=`**，而语料自己的卡
+（`benchmarks/NASTRAN-95/bin/nastran.nml`）写的是：
+
+```
+&memory
+  dbmem = 12000000        ← `=` 两侧都有空格
+  ocmem =  2000000
+/
+&funits
+  ftn(11) = 'NONE'        ← 每行一个**带下标**的元素
+  ...
+  ftn(21) = 'NONE'
+/
+```
+
+**实测（不是推断）**：对着真实卡跑探针，四个组全部读失败 —— 包括早就有重载的
+标量 `memory` 和 `directories`。所以这根本不是"少一个数组重载"：**卡里没有
+一个名字匹配得上**。改成按**名字**匹配（再要求 `=`、下标、右边界），并让
+**组头也按名字匹配**（一个流里连着几个组，每个 `.add()` 要跳到自己的组）。
+
+> 这一条是靠**把读取器指向真实卡**发现的，不是靠照着重写器猜格式写测试。
+> 数组重载的第一版是照**猜的**格式（`FTN = 'a','b','c'`）写的 —— 那个格式
+> 树里没有任何一份卡在用 —— 它的测试通过，而语料照样什么都读不出来。
+
+### 缺陷 4：同一个函数里两个 if 链 SELECT 共用临时量
+
+**这条是缺陷 1 的修法之外，构建继续往前推进才露出来的**（TEST 3 在 baseline
+构建阶段挂）。`nastran_cmd_line` 里连着两个 SELECT，**恰好都降成 if 链**：
+
+```fortran
+select case (status)        ! 开区间        → if 链，整型
+case (1:) / case (:-1) / case default
+select case (trim(theArg))  ! CHARACTER     → if 链
+case ('-o') / case ('-l') / case default
+```
+
+链的临时量名字是**固定的** `_f2c_sw_val`，而 `_dedup_unit_body` 在**一个
+Fortran 函数作用域**内按名字去重 `CppVarDecl`，只留第一个 —— 第二个链的声明
+被丢掉，它的比较落在了**第一个链的** `f2c_i4` 上：
+
+```
+nastran.cpp:191: error: ISO C++ forbids comparison between pointer and integer
+```
+
+于是缺陷 1 的类型修复**在这里完全没生效**：第二个声明根本没进输出。
+
+修法与既有的 counted-DO 临时量（`_do_it_<n>`）同构 —— **按 SELECT 唯一**，
+计数器放在 **pass 上**。`expr_hir.py` 里 `do_trip_counter` 的注释已经写死了
+"不能从内容推导、也不能放在 ctx 上"的原因（`LowerContext` 在
+unit/ENTRY/label-copy 边界会重建，per-ctx 计数器会重启并碰撞，审计 round 5）。
+`select_counter` 照它的样子 seed / harvest / reset。
+
+### 教训
+
+1. **"零引用"不等于"没人在用"** —— 同批次的另一个发现：`src/cmake_build.py`
+   与 `src/cmake_sources.py` 确实没有任何 import，但 `deepf2c_test.cmake` 的
+   `file(GLOB_RECURSE ... src/*.py)` + `CACHE INTERNAL` 把它们列成了 ninja
+   依赖。删掉之后**陈旧缓存**仍指着它们，`ninja` 报
+   `missing and no known rule to make it`，1439 个用例 CONVERT_FAIL。清缓存即
+   恢复；已加 `CONFIGURE_DEPENDS` 让 glob 随树变化重扫。
+2. **固定名字的合成临时量 + 按名去重 = 跨语句碰撞**。同作用域两个 SELECT
+   会撞；这和 `dostep_samecontent_siblings.f` 是同一类。新加合成临时量时，
+   先问"同一函数里会不会出现两次"。
+3. **修复要对着真实输入验，不是对着自己猜的输入验**。缺陷 3 的第一版测试通过
+   而语料读不出任何东西。
+
+### 回归结果（`regression_test.sh`，本机）
+
+见下方 R93 gate 小节。

@@ -65,3 +65,22 @@ def test_trim_still_accepts_a_plain_character(tmp_path):
     (void)t;
 ''')
     assert r.returncode == 0, r.stderr[-1200:]
+
+
+def test_open_file_accepts_what_trim_returns(tmp_path):
+    """`open(unit=n, file=trim(name))` — TRIM's result must reach `file()`.
+
+    Another ordinary corpus spelling (NASTRAN-95's `nastran.f90` opens eight
+    units this way).  `f2c::trim` returns `std::string`, and `open_builder`
+    had `file()` overloads for `const char*`, `fstring<N>` and
+    `fstring_view` — none of which a `std::string` converts to:
+
+        nastran.cpp:385: error: no matching function for call to
+            'f2c::open_builder::file(std::string)'
+    """
+    r = _compile(tmp_path, '''
+    f2c::fstring<8> nm = "OUT.TXT ";
+    f2c::open(10).file(f2c::trim(nm)).status("UNKNOWN");
+''')
+    assert r.returncode == 0, (
+        'open(...).file(trim(...)) did not compile:\n' + r.stderr[-1200:])

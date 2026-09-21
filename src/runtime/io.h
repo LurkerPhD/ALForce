@@ -220,6 +220,20 @@ struct open_builder {
         return *this;
     }
 
+    // Overload for std::string — what `f2c::trim(...)` returns.
+    //
+    // `open(unit=n, file=trim(name))` is ordinary corpus code (NASTRAN-95's
+    // `nastran.f90` opens eight units that way), and TRIM returns
+    // `std::string`.  Without this overload that expression has no match:
+    // `const char*` needs `.c_str()` and `fstring<N>`/`fstring_view` are not
+    // constructed from a `std::string` implicitly.  Same gap, same fix, as
+    // the COMMON-CHARACTER `trim` forwarder in common.h.
+    open_builder& file(const std::string& s) {
+        filename_ = s;
+        trim_filename(filename_);
+        return *this;
+    }
+
     // Overload for fstring<N> — handles non-null-terminated space-padded strings
     template<size_t N>
     open_builder& file(const fstring<N>& s) {

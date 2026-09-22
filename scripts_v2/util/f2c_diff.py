@@ -157,12 +157,11 @@ def run_exe(path: str, timeout: int = 60, expect: int = 0) -> tuple[bool, str]:
 #  Output filtering & fuzzy numerical comparison
 #
 #  Delegated to scripts_v2/edd/compare.py.  This WAS the third copy of an
-#  algorithm that also lived in nastran95-benchmark/scripts/benchmark.py and
-#  mystran-benchmark/scripts/benchmark_mystran.py — this file's own comment
-#  said "aligned with benchmark.py", which is how a copy announces itself.
-#  The primitives are identical; only the volatile-line lists differ, and
-#  that is now an argument.  See
-#  tests/unit/test_the_comparison_matches_the_scripts_it_replaces.py.
+#  algorithm that also lived in the NASTRAN and MYSTRAN benchmark programs.
+#  The primitives are identical; only the volatile-line lists differed, and
+#  that is now an argument.  Those programs are gone.  See
+#  tests/unit/test_the_comparison_matches_the_scripts_it_replaces.py, which
+#  pins the behaviour against a recording of them.
 #
 #  The wrappers stay because CTest calls this file by path and because the
 #  names are this module's own: `filter_lines` takes LINES here, not text.

@@ -1599,7 +1599,7 @@ def capture_verification(proto: Protocol, build: Path | str,
     root = Path(tree_root).resolve()
     proj = Path(project_root).resolve() if project_root else build.parent
 
-    rules = _corpus_rules(Path(declaration)) if declaration else {}
+    rules = _corpus_rules(declaration)
     if isinstance(facts, (str, Path)):
         facts = json.loads(Path(facts).read_text(encoding='utf-8'))
     if proto.tests:
@@ -1852,82 +1852,51 @@ def _widest_record(cases_file: Path) -> str:
 #: What a corpus's benchmark script calls its volatile-line list and its
 #: tolerance.  Read by NAME because a name is what a module constant has; the
 #: shapes below are the two the corpora actually use.
-_VOLATILE_NAMES = ('VOLATILE_PATTERNS', 'FILTERS', '_FILTERS',
-                   '_VOLATILE_PATTERNS', 'FILTER_PATTERNS')
-_TOLERANCE_NAMES = ('RTOL', 'rtol', 'ATOL', 'atol')
-
-
-def _corpus_rules(script: Path | None) -> dict:
-    """The corpus's own comparison rules, read from the script that states them.
+def _corpus_rules(declaration: Path | str | None) -> dict:
+    """The corpus's own comparison rules, READ from the file that states them.
 
     Which lines are volatile cannot be inferred from the outputs: a date
     differs from a date, and at the corpus's own tolerance a one-day
     difference sits inside the numeric slack, so the comparison would call it
-    a match.  So it is READ from the corpus's own benchmark script — the
-    place the corpus declares it — exactly as ``capture_tests`` asks ``ctest``
-    rather than guessing at a registration.
+    a match.  So it is read from the corpus's own declaration — the place the
+    corpus states it — exactly as ``capture_tests`` asks ``ctest`` rather
+    than guessing at a registration.
 
-    Importing the module is how the values are obtained, and it happens ONCE,
-    here, at capture time; the plan then carries them as data and no run
-    imports the script again.  That is the whole difference between this and
-    the mechanism it replaces, which imported the corpus's hooks on every
-    run.
+    It is a file of VALUES, and that is the point.  The rules used to live
+    inside the corpus's benchmark script, which this imported, so the corpus
+    could not be onboarded without that script and the script could not be
+    deleted while it was the only place the rules existed.  A declaration
+    written as code is refused by name rather than executed: a mechanism
+    that runs a corpus's Python to learn a number is the mechanism this
+    replaces.
 
-    A corpus with no such script declares nothing: the result is empty, not
+    A corpus that declares none gets none — the result is empty rather than
     filled in.  Inventing a pattern list would drop lines the corpus never
     said were volatile, which is a comparison that accepts a difference.
     """
     found: dict = {}
-    if script is None or not Path(script).is_file():
+    if declaration is None:
         return found
-    script = Path(script)
-    mod = _import_module(script)
-    if mod is None:
+    path = Path(declaration)
+    if not path.is_file():
         return found
-    for name in _VOLATILE_NAMES:
-        got = getattr(mod, name, None)
-        if got:
-            found['drop'] = [p.pattern if hasattr(p, 'pattern') else str(p)
-                             for p in got]
-            break
-    for name in _TOLERANCE_NAMES:
-        got = getattr(mod, name, None)
-        if isinstance(got, (int, float)):
-            found[name.lower()] = float(got)
-    # The section heading pattern, VERBATIM from the corpus's declaration.
-    # Recording the pattern rather than a parsed list of names keeps the
-    # attribution identical to the corpus's own and needs no assumption about
-    # how it spells a heading.
-    for name in ('_RE_SECTION', 'RE_SECTION', 'SECTION_RE'):
-        got = getattr(mod, name, None)
-        if got is not None and hasattr(got, 'pattern'):
-            found['section_pattern'] = got.pattern
-            break
-    return found
-
-
-def _import_module(path: Path):
-    """Import *path* as a module, or ``None`` if it will not import.
-
-    A capture-time read of a declaration.  It is deliberately tolerant: a
-    script that needs its own dependencies to import declares its rules in a
-    form this cannot read, and that is recorded as "no rules declared" rather
-    than by refusing the whole capture.
-    """
-    import importlib.util
-    import sys
-    spec = importlib.util.spec_from_file_location(
-        f'_corpus_decl_{path.stem}', path)
-    if spec is None or spec.loader is None:
-        return None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
+    text = path.read_text(encoding='utf-8')
     try:
-        spec.loader.exec_module(mod)
-    except Exception:
-        sys.modules.pop(spec.name, None)
-        return None
-    return mod
+        raw = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f'{path} is not a data declaration ({exc}).  A corpus states its '
+            f'comparison rules as VALUES — a JSON object with a "comparison" '
+            f'key — never as code for the capture to execute.') from exc
+    spec = raw.get('comparison') or {}
+    if isinstance(spec.get('drop'), list):
+        found['drop'] = [str(p) for p in spec['drop']]
+    for key in ('rtol', 'atol'):
+        if isinstance(spec.get(key), (int, float)):
+            found[key] = float(spec[key])
+    if spec.get('section_pattern'):
+        found['section_pattern'] = str(spec['section_pattern'])
+    return found
 
 
 def _lockstep_rules(rules: dict | None) -> dict:

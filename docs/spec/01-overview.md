@@ -62,5 +62,6 @@ Layering rules:
   CppIR nodes/emitter/validation, ABI, lexer, arch guards
 - `tests/e2e_single` (916 files) and `tests/e2e_multi` (59 dirs) — end-to-end
   output-diff tests
-- `.github/skills/nastran95-benchmark/scripts/benchmark.py` — NASTRAN-95
-  verification benchmark (must show `PASS: 129, FAIL: 0`)
+- `python3 -m scripts_v2.edd.bench_cli <build_dir>` — run a corpus's declared
+  acceptance plan (`verification_plan.json`); NASTRAN's must show `FAIL: 0`
+  with `TOTAL` equal to what the plan discovers

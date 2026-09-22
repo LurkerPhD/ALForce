@@ -127,7 +127,7 @@ takes minutes and mixes many effects. Fix repros to 1.x, then confirm the deck.
 | [`f2c-error-to-test`](../f2c-error-to-test/SKILL.md) | Correctness gap extraction (the model this mirrors) |
 | [`deepf2c-tdd`](../deepf2c-tdd/SKILL.md) | Fix src/ via TDD after a repro is committed |
 | [`edd-loop`](../edd-loop/SKILL.md) | Outer loop over real projects |
-| [`nastran95-benchmark`](../nastran95-benchmark/SKILL.md) | Full NASTRAN-95 benchmark (final gate) |
+| [`onboard-corpus`](../onboard-corpus/SKILL.md) | A corpus's acceptance plan (the final gate) |
 
 ## 禁止"无案例下结论"
 

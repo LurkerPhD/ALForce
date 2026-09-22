@@ -160,7 +160,7 @@ PASS 当  total_ratio <= --target-ratio  且  每个 deck 比值 <= --max-deck-r
    修 `src/` 对应位置 — 修复必须 generic (不分支于具体变量/文件名),
    且遵循"有失败测试先行"的 TDD 约定 (性能修复也要有能复现的测试)。
 3. 每轮修复后: 重建 → 重跑 timebench → 比较总比值。
-   同时跑正确性 benchmark (`mystran-benchmark`) 确认输出仍一致。
+   同时跑正确性验证 (`scripts_v2.edd.bench_cli build_mystran`) 确认输出仍一致。
 4. 达成 `total_ratio ≤ 1.15x` 后提交 (skill 改动与修复分开提交)。
 
 ## 已消除的系统性 I/O 瓶颈 (2026-08-31)
@@ -191,7 +191,7 @@ ONE 歧义 / USE PASS 模块), 必须 C++, 而其 C++ 转换版有数值缺陷�
 ## 与其他 skill 的关系
 
 - `scripts_v2/edd/generic_builder.py` — 重建二进制 (任何 corpus, 任何状态)。
-- `mystran-benchmark` — 正确性对比 (PASS/FAIL);本 skill 只关心**耗时**,
+- `scripts_v2.edd.bench_cli` — 正确性对比 (PASS/FAIL);本 skill 只关心**耗时**,
   不比较输出数值。
 - `edd-loop` / `find_bad_apples` — EDD 混合构建与正确性二分;时间归因参考
   其二分机制。

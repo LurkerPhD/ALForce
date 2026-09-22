@@ -45,7 +45,6 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-sys.path.insert(0, str(PROJECT_ROOT / '.github' / 'skills' / 'mystran-benchmark' / 'scripts'))
 sys.path.insert(0, str(PROJECT_ROOT / 'scripts_v2'))
 
 # The builder comes from the SEAM, not from a corpus module: the corpus is
@@ -56,7 +55,6 @@ sys.path.insert(0, str(PROJECT_ROOT / 'scripts_v2'))
 import json as _json  # noqa: E402
 
 from edd.builder_seam import builder_for  # noqa: E402
-from benchmark_mystran import main as bench_main  # noqa: E402
 from edd import dependency  # noqa: E402
 
 
@@ -304,13 +302,14 @@ def main() -> None:
                         cpp_candidates, args.jobs)
     print(f"[isolate] built: {exe}  (converted: {scope}, lead {args.stem})")
 
-    # Re-run the benchmark against the golden baseline.
-    bench_argv = [sys.executable,
-                  str(PROJECT_ROOT / '.github' / 'skills' /
-                      'mystran-benchmark' / 'scripts' / 'benchmark_mystran.py'),
-                  '-x', str(exe), '-b', str(baseline), '-k']
+    # Re-run the plan against the golden baseline.  The corpus's own plan
+    # says how it is verified; this passes the ONE binary just built as the
+    # product under test, and the deck filter when the caller gave one.
+    bench_argv = [sys.executable, '-m', 'scripts_v2.edd.bench_cli',
+                  str(state_path.parent),
+                  '-x', str(exe), '-b', str(baseline)]
     if args.deck_dir:
-        bench_argv += ['-d', args.deck_dir]
+        bench_argv += ['--case', args.deck_dir]
     import subprocess
     rc = subprocess.run(bench_argv, cwd=PROJECT_ROOT).returncode
     if not args.keep:

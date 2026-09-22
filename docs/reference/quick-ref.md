@@ -24,7 +24,7 @@ pypy3 scripts_v2/run_pipeline.py src/ --to-step parse
 
 ```bash
 ./scripts_v2/build_nastran_manual.sh -r -b /path/to/build
-pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py -x <nastran_binary>
+python3 -m scripts_v2.edd.bench_cli build_nastran -x <nastran_binary>
 pypy3 scripts_v2/edd_loop.py resume -c f2c_nastran95.json -a edd
 ```
 

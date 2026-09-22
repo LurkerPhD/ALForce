@@ -43,13 +43,14 @@ import time
 from shutil import which
 from pathlib import Path
 
-# 复用 benchmark_mystran 的 deck 发现 (read_deck_files)
-_BENCH_SCRIPTS = Path(__file__).resolve().parent.parent.parent.parent.parent \
-    / ".github" / "skills" / "mystran-benchmark" / "scripts"
-sys.path.insert(0, str(_BENCH_SCRIPTS))
-from benchmark_mystran import read_deck_files, CASES_FILE, DECKS_ROOT  # noqa: E402
-
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+# 语料的 deck 清单位于它自己的验收计划里 (verification_plan.json)。
+# 旧写法 import benchmark_mystran 的 read_deck_files/CASES_FILE/DECKS_ROOT ——
+# 那正是让那个脚本无法删除的原因:清单只存在于它的 Python 里。
+from scripts_v2.edd import bench_suite  # noqa: E402
+from src.verification_plan import VerificationPlan  # noqa: E402
 DEFAULT_BUILD_DIR = PROJECT_ROOT / "build_mystran"
 STATE_FILE = DEFAULT_BUILD_DIR / "f2c_state.json"
 DEFAULT_MIXED = DEFAULT_BUILD_DIR / "curr" / "bin" / "mystran"
@@ -105,10 +106,47 @@ def _safe_rel(deck_rel: str) -> Path:
     return Path(deck_rel.replace("\\", "/"))
 
 
+def _plan():
+    return VerificationPlan.load(DEFAULT_BUILD_DIR / 'verification_plan.json')
+
+
+def _plan_env(plan):
+    """The run-time roots the plan's discovery needs."""
+    from scripts_v2.edd import bench
+    build = DEFAULT_BUILD_DIR
+    cfg = {'target_dir': str(build), 'tree_root': str(build),
+           'protocol': str(build / 'protocol_fortran.json'),
+           '_config_dir': build}
+    return bench.plan_env(plan, build, cfg, origin_dir=build / 'origin_release')
+
+
+def _plan_cases():
+    """The corpus's cases, as the plan's own discovery resolves them.
+
+    Not re-parsed here: the case list has an INCLUDE chain and a record
+    layout, and the runner already implements both.  A second reader would be
+    a second answer to "which decks does this corpus have", and the one that
+    drifted would be the one nobody looked at.
+    """
+    plan = _plan()
+    return bench_suite.discover(plan, _plan_env(plan))
+
+
+def _plan_decks() -> list:
+    """The decks to time: every case the plan discovers, deepest paths first."""
+    return [str(c.deck_rel or c.input.name) for c in _plan_cases()]
+
+
+def _decks_root() -> Path:
+    """The directory the plan's deck paths are relative to."""
+    spec = _plan().cases or {}
+    return Path(spec.get('deck_root') or spec.get('root', ''))
+
+
 def run_one(exe: Path, deck_rel: str, work_root: Path,
             timeout: int) -> dict:
     """跑一个 deck,返回 {ok, reason, wall, cpu, f06}."""
-    deck_path = DECKS_ROOT / deck_rel
+    deck_path = _decks_root() / deck_rel
     if not deck_path.exists():
         return {"ok": False, "reason": "MISSING", "wall": 0.0, "cpu": None,
                 "f06": b""}
@@ -374,7 +412,7 @@ def profile_deck(exe: Path, deck_rel: str, work_root: Path,
     工具缺失时各项为 {"missing": reason},不阻塞报告。
     """
     out: dict = {"strace": None, "perf": None, "wall": None}
-    deck_path = DECKS_ROOT / deck_rel
+    deck_path = _decks_root() / deck_rel
     if not deck_path.exists():
         return out
 
@@ -929,7 +967,7 @@ def main() -> None:
             sys.exit(1)
 
     state = _load_state()
-    decks = read_deck_files(CASES_FILE)
+    decks = _plan_decks()
     if args.deck_dir:
         prefix = args.deck_dir.strip("/")
         # 前缀匹配三种形态: "dir/subdir"、"dir/subdir/deck"、"deck"、

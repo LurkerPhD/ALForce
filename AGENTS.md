@@ -555,7 +555,7 @@ revision reproduces the archived binary — `edd_loop` reports `build hash:
 | Convert Fortran→C++ | `pypy3 scripts_v2/run_pipeline.py <path>` |
 | Build pure Fortran NASTRAN | `./scripts_v2/build_nastran_manual.sh` |
 | EDD loop (incremental replacement) | `pypy3 scripts_v2/edd_loop.py resume -c <config>.json -a edd` |
-| Benchmark NASTRAN | `python3 .github/skills/nastran95-benchmark/scripts/benchmark.py -x <nastran_exe>` |
+| Run a corpus's acceptance plan | `python3 -m scripts_v2.edd.bench_cli build_nastran` (`--case ID`, `--list`, `-x <exe>`) |
 | Auto-TDD loop | `python3 scripts_v2/tdd_loop.py` (backend from `config.json["agent"]`) |
 
 > **⚠️ 关于 `-i`：** `-i 4` = 只跑 4-byte 整数。并行度没有开关 —— `test.py` 恒用全部逻辑核。

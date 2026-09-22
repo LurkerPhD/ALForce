@@ -91,6 +91,30 @@
       ]
     }
   },
+  "comparison": {
+    "_comment": "Which output lines are volatile, and how much numeric slack its physics allows.  Neither is inferable from the outputs: a date differs from a date, and at this tolerance a one-day difference is inside the slack, so the comparison would call it a match.",
+    "drop": [
+      "/ 95 X86_64 Windows_NT NASTRAN\\s+/\\s+\\w+\\s+\\d{1,2},\\s+\\d{2}\\s+/ PAGE",
+      "^\\s*DATE:\\s+\\d{1,2}/\\s*\\d{1,2}/\\d{2}",
+      "^\\s*END TIME:\\s+\\d{1,2}:\\s*\\d{1,2}:\\s*\\d{1,2}",
+      "^\\s*TOTAL WALL CLOCK TIME",
+      "USER INFORMATION MESSAGE\\s*(?:\\d+)?",
+      "^\\s*C\\s*=\\s*\\d+\\s+CBAR\\s*=\\s*\\d+",
+      "^\\s*R\\s*=\\s*\\d+",
+      "TIME ESTIMATE\\s*=",
+      "^\\d",
+      "USER WARNING MESSAGE, UNABLE TO OPEN",
+      "USER WARNING MESSAGE \\d+",
+      "ITEMS WHICH ALREADY EXIST WILL NOT BE REGENERATED",
+      "RESTART\\s+\\S+\\s*,\\s*NASTRAN\\s*,",
+      "SYSTEM BUFFSIZE=\\s*\\d+",
+      "COMPUTER SYSTEMS\\s*$",
+      "(Windows_NT|SOLARIS|LINUX|ULTRIX|AIX|HP-UX|IRIX|SUNOS)\\s+VERSION",
+      "SYSTEM RELEASE\\s*-\\s*\\d+\\s*ED\\.",
+      "^\\s*$",
+      "^\\[f2c\\]"
+    ]
+  },
   "preparation": {
     "_comment": "Read from the corpus's own tree and config: the resource directory it symlinks in, the config whose scratch path must be redirected, and the environment its programs are run with.",
     "alias_upper": true,

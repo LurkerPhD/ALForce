@@ -135,7 +135,7 @@ active and a stem fails, the agent is prompted to:
 | [`deepf2c-tdd`](../deepf2c-tdd/SKILL.md) | Inner loop: fix deepf2c via TDD |
 | [`f2c-error-to-test`](../f2c-error-to-test/SKILL.md) | Bridge: reduce failures to minimal test cases |
 | [`onboard-corpus`](../onboard-corpus/SKILL.md) | 语料的私有协议 — 构建的唯一描述 |
-| [`nastran95-benchmark`](../nastran95-benchmark/SKILL.md) | Benchmark verification |
+| [`onboard-corpus`](../onboard-corpus/SKILL.md) | Benchmark verification (the corpus's acceptance plan) |
 
 ## 临时文件约束 (Temp-file constraint)
 

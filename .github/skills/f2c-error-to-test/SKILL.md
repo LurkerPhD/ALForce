@@ -326,7 +326,7 @@ test case more precise.
 |-------|---------|
 | [`deepf2c-tdd`](../deepf2c-tdd/SKILL.md) | Next step: fix deepf2c to make this test case pass |
 | [`edd-loop`](../edd-loop/SKILL.md) | Outer loop: consumes test cases produced here |
-| [`nastran95-benchmark`](../nastran95-benchmark/SKILL.md) | Full NASTRAN-95 benchmark suite |
+| [`onboard-corpus`](../onboard-corpus/SKILL.md) | The corpus's acceptance plan (how it is run and judged) |
 | [`onboard-corpus`](../onboard-corpus/SKILL.md) | 语料的私有协议 — 构建的唯一描述 |
 
 ## 禁止"只转生产者、不转消费者"的 gap

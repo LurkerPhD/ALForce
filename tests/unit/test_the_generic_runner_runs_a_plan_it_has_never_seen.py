@@ -641,6 +641,13 @@ else printf 'MISSING\\n' > "$out"; fi
 """
 
 
+#: The alias tests stage the whole case directory, which is where a corpus's
+#: supporting decks live — the input alone would never carry ``rscards``.
+def _alias_plan(tree: Path, cases_dir: Path, staging, **over):
+    return _staging_plan(tree, cases_dir, staging,
+                         inputs={'from': 'case_dir'}, **over)
+
+
 def _alias_corpus(tmp_path: Path):
     tree, origin, cases = _corpus(tmp_path)
     runner = tree / 'bin' / 'runner'
@@ -660,7 +667,7 @@ def test_a_staged_file_is_also_reachable_under_its_uppercase_name(tmp_path):
     a golden captured by the older harness has nothing to compare against.
     """
     tree, origin, cases = _alias_corpus(tmp_path)
-    plan = _staging_plan(tree, cases, staging=(
+    plan = _alias_plan(tree, cases, staging=(
         {'op': 'alias', 'in': '{work}'},))
 
     res = bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
@@ -673,7 +680,7 @@ def test_an_alias_never_replaces_a_file_that_is_already_there(tmp_path):
     """A corpus that ships both spellings means them as two files."""
     tree, origin, cases = _alias_corpus(tmp_path)
     (cases / 'RSCARDS').write_text('REAL\n')
-    plan = _staging_plan(tree, cases, staging=(
+    plan = _alias_plan(tree, cases, staging=(
         {'op': 'alias', 'in': '{work}'},))
 
     bench_suite.run(plan, _env(tmp_path, tree, origin, cases))

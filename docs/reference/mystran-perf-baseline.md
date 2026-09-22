@@ -34,9 +34,13 @@ MYSTRAN_FORT_BASELINE = 41.393 s
 ## 3. 测量协议
 
 **指标:** `Benchmark Total CPU time` —— 即
-`.github/skills/mystran-benchmark/scripts/benchmark_mystran.py` 结尾打印的
-"各 deck 子进程 CPU (user+sys) 之和"。它**不是 wall clock**:harness 的文件准备
+`python3 -m scripts_v2.edd.bench_cli` 结尾打印的
+"各 deck 子进程 CPU (user+sys) 之和"。它**不是 wall clock**:机制的文件准备
 时间不计入,其他进程抢核也不计入,因此对负载免疫。
+
+> **格式未变,所以历史标杆数字仍可比。** 这行由
+> `scripts_v2/edd/bench_suite.py` 的渲染器打印,与它取代的
+> `benchmark_mystran.py` 逐字符同格式 —— 替换的是产生它的程序,不是这行本身。
 
 **唯一合法命令(只跑纯 Fortran 侧 —— 标杆只由它定义):**
 
@@ -44,7 +48,7 @@ MYSTRAN_FORT_BASELINE = 41.393 s
 cd /home/lurker/deepf2c
 T=$CLAUDE_JOB_DIR/tmp/baseline
 run() { timeout 900 .venv/bin/python \
-  .github/skills/mystran-benchmark/scripts/benchmark_mystran.py -x "$1" 2>&1 \
+  -m scripts_v2.edd.bench_cli build_mystran -x "$1" 2>&1 \
   | grep "Total CPU time" | grep -oE "[0-9]+\.[0-9]+"; }
 for i in $(seq 1 9); do run build_mystran/origin_release/bin/mystran >> $T/fort.txt; done
 python3 -c "import statistics as s; v=[float(x) for x in open('$T/fort.txt')]; print(min(v), s.median(v), max(v))"

@@ -36,13 +36,14 @@ basename, so nested source trees work without changing the state schema.
 ## Benchmark
 
 ```bash
-python3 .github/skills/mystran-benchmark/scripts/benchmark_mystran.py \
-  -x build_mystran/bin/mystran --baseline build_mystran/origin
+python3 -m scripts_v2.edd.bench_cli build_mystran \
+  -x build_mystran/bin/mystran -b build_mystran/origin
 ```
 
-- 470 unique validation decks (from `cases.txt` includes)
-- Origin generated once from the pure Fortran build
-- Per-deck fuzzy `.out` comparison; volatile header/timing lines are filtered
+- 485 cases, discovered from the corpus's own `cases.txt` (with its INCLUDE chain)
+- Origin generated once, by running the reference build through the same plan
+- Per-deck fuzzy `.out` comparison; the volatile lines and the tolerance are
+  declared by the corpus in `scripts_v2/util/corpus_setup/facts_mystran.json`
 
 ## Canonical Layout
 

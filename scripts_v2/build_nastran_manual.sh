@@ -1979,10 +1979,12 @@ echo "  Running NASTRAN-95 Benchmark"
 echo "============================================"
 
 PYTHON="$(command -v pypy3 || command -v python3)"
-BENCHMARK="$PROJECT_ROOT/.github/skills/nastran95-benchmark/scripts/benchmark.py"
+# The acceptance is the corpus's own plan: the build directory carries
+# verification_plan.json and the origin it was captured against.
+PLAN="$BUILD_DIR/verification_plan.json"
 
-if [[ -f "$BENCHMARK" ]]; then
-    "$PYTHON" "$BENCHMARK" -b "$BUILD_DIR"
+if [[ -f "$PLAN" || -f "$PLAN.gz" ]]; then
+    "$PYTHON" -m scripts_v2.edd.bench_cli "$BUILD_DIR" -b "$BUILD_DIR/origin_release"
 else
-    echo "  [SKIP] benchmark script not found: $BENCHMARK"
+    echo "  [SKIP] no acceptance plan: $PLAN"
 fi

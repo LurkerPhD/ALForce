@@ -675,8 +675,8 @@ def main(argv: list[str] | None = None) -> int:
         # mis-places a corpus whose sources sit under an overlay
         # (`origin_release/src_overlay/...`, MYSTRAN) — the same defect
         # `convert_project` and the EDD flow no longer have.  This CLI is
-        # reachable (`rebuild_from_archive.py`, `timebench_mystran.py`,
-        # `benchmark_lapack.py`), so the gap is live, not dead code.
+        # reachable (`rebuild_from_archive.py`, `timebench_mystran.py`),
+        # so the gap is live, not dead code.
         capture_tree=(_capture_tree(cfg) if cfg.get('protocol') else None),
         driver_pair=cfg.get('driver_pair', 'gfortran->g++'),
         mode_flags={args.mode: _split_pair(args, cfg, args.mode)},

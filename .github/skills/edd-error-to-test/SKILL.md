@@ -108,10 +108,10 @@ pypy3 scripts_v2/edd/generic_builder.py \
     --f2c-state /tmp/f2c_state.debug.json \
     -b build_nastran/debug_cpp
 
-# 4. benchmark.py 直接测试
-python3 .github/skills/nastran95-benchmark/scripts/benchmark.py \
+# 4. 直接按验收计划跑单个 case
+python3 -m scripts_v2.edd.bench_cli build_nastran \
     -x build_nastran/debug_cpp/bin/nastran \
-    -t <TEST>
+    --case <TEST>
 ```
 
 > ✅ 副本放 `/tmp`，被 `.gitignore` 忽略，严禁进入 git。`cpp_candidates` 由构建脚本自动回退到
@@ -167,8 +167,9 @@ python3 .github/skills/edd-error-to-test/scripts/isolate_stem_check.py \
 ```
 
 脚本 `isolate_stem_check.py` 自动完成：建临时 f2c_state（把转换集设 PASS，其余 TODO）
-→ 经 `builder_seam` 用协议驱动的通用构建器构建 → 用 `benchmark_mystran.py` 对比
-`origin_release` golden 跑失败 deck。
+→ 经 `builder_seam` 用协议驱动的通用构建器构建 → 用 `scripts_v2.edd.bench_cli` 按该语料
+的验收计划（`verification_plan.json`）对比 `origin_release` golden 跑失败 deck
+（`--deck-dir` 直接映射为 `--case`，前置重启用例会自动带上）。
 `--deck-dir` 可选（省略则跑全量，从输出 grep 该 deck）。`--keep` 保留构建目录以便复查；
 不加则复核完自动清理。脚本在构建/失败时返回非零退出码。
 
@@ -345,7 +346,7 @@ for line in (result.stdout + result.stderr).split(chr(10)):
 在花费大量精力构建最小案例之前，先检查这个 diff 是不是**对 ULP 敏感、但不影响仿真结果**的噪声。若是，正确的做法是**谨慎地在 benchmark diff 流程中排除**（需充足证据证明不影响仿真结果），而不是强行构造一个注定无法稳定复现的 gap 案例。
 
 **判定步骤：**
-1. **精确逐字段分析 diff 行**（不是笼统看整行）。用 `benchmark_mystran.py` 的 `_numclose` 逻辑或独立脚本，把 diff 行按字段拆开，看每个字段的相对差和**绝对量级**。
+1. **精确逐字段分析 diff 行**（不是笼统看整行）。用 `scripts_v2/edd/compare.py` 的 `numclose` 逻辑或独立脚本，把 diff 行按字段拆开，看每个字段的相对差和**绝对量级**。
 2. **分类字段**，区分：
    - **真实物理量**（位移、应力主值、应变分量、von Mises 等）——相对差大（>5%）且绝对量级非近零 → 可能是真实转换缺陷，深挖。
    - **近零物理量**（绝对值 ~1e-6 或更小）——相对差再大也物理可忽略（例如自由膨胀 deck 的应力本就是数值伪影，物理上应接近零）。
@@ -663,7 +664,7 @@ convert_only 用 `C CONVERT_ONLY` + `C CHECK:` 断言，单元测试用 pytest �
 | [`f2c-error-to-test`](../f2c-error-to-test/SKILL.md) | 通用差距提取（不限于 edd loop） |
 | [`deepf2c-tdd`](../deepf2c-tdd/SKILL.md) | 下一步：修复 deepf2c 使此测试通过 |
 | [`edd-loop`](../edd-loop/SKILL.md) | 在 FAIL 时调用此技能的外层循环 |
-| [`nastran95-benchmark`](../nastran95-benchmark/SKILL.md) | 用于检测 DIFF 的基准测试套件 |
+| [`onboard-corpus`](../onboard-corpus/SKILL.md) | 语料的验收计划：跑法与判据的唯一描述 |
 | [`onboard-corpus`](../onboard-corpus/SKILL.md) | 语料的私有协议：构建的唯一描述 |
 
 ## Module .mod pollution guard

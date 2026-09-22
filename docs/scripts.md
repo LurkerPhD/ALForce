@@ -104,27 +104,56 @@ per-corpus builders it replaced (`build_lapack.py`, `build_mystran.py`,
 | `_build_fort(build_dir, ...)` | Pure Fortran build. |
 **Critical detail:** The build is generated from the protocol, so the set of compiled units is the corpus's declaration, not a directory scan.
 
-## `benchmark.py` — NASTRAN Verification Benchmark
+## `scripts_v2/edd/bench_cli.py` — run a corpus's acceptance plan
 
-**Path:** `.github/skills/nastran95-benchmark/scripts/benchmark.py`  
-**Purpose:** Run NASTRAN test cases, compare output vs baseline with fuzzy numerical matching.  
-**Usage:** `python3 .github/skills/nastran95-benchmark/scripts/benchmark.py -x NASTRAN_EXE [-t TEST] [--timeout N] [--max-test-time N]`
+**Path:** `scripts_v2/edd/bench_cli.py`
+**Purpose:** Run the verification a corpus declares for itself, and report the
+verdict.  This replaces the three per-corpus benchmark programs
+(`benchmark.py`, `benchmark_mystran.py`, `benchmark_lapack.py`): the facts they
+hardcoded — how the corpus is run, what its inputs are, which lines are
+volatile, how much numeric slack it allows, which cases restart from which —
+are now DATA in the corpus's own plan.
+**Usage:** `python3 -m scripts_v2.edd.bench_cli <build_dir> [--case ID] [--list] [-x EXE] [-b ORIGIN] [-j N]`
+
 | Flag | Effect |
 |------|--------|
-| `-x / --nastran-exe PATH` | Path to the NASTRAN binary (required) |
-| `--test / -t PAT` | Test name or glob |
-| `--timeout N` | Per-test timeout (default: 300) |
-| `--max-test-time N` | Auto-fail after N wall-clock seconds |
-| `--verbose / -v` | Show detailed diff |
-| `--keep-temps` | Don't clean working directories |
-**Architecture:**
-- `find_tests(pattern)` → discovers tests from `verification/<name>/` subdirectories
-- `run_nastran(inp_file, nastran_exe, work_dir, timeout)` → runs NASTRAN, returns `{ok, elapsed, reason, stderr, outputs}`
-- `_compare_outputs(gen_text, base_text, rtol)` → tokenizes, normalizes floats, compares
-- **BLACKLIST** → do NOT touch. User controls it.
-- **Scratch** → `benchmarks/NASTRAN-95/scratch/`; cleaned before each test.
-- **Restart chains** → `TEST_DEPENDENCIES` dict for tests needing prior `.sof1` files.
-- Baseline `.out` files live in `verification/<name>/<stem>.out`.
+| `build_dir` (positional) | The build tree holding `verification_plan.json` |
+| `--case / -t ID` | Run only this case (repeatable). Its restart prerequisites are included automatically. |
+| `--list` | Print the cases the plan discovers, and stop |
+| `--exe / -x PATH` | The binary under test (default: `<build>/curr/bin/<product>`, then `<build>/bin/<product>`) |
+| `--origin / -b PATH` | The golden origin (default: `<build>/origin_release`) |
+| `--jobs / -j N` | Parallelism for a suite run (default: every logical core) |
+
+**Exit status:** 0 when the plan's own summary is met, 1 when it is not, 2 on a
+crash.  Callers that branch on the status — `isolate_stem_check.py`,
+`build_nastran_manual.sh` — rely on this.
+
+**The plan it reads** — `build_<corpus>/verification_plan.json` (committed
+gzipped, expanded on load):
+
+| Field | Meaning |
+|-------|---------|
+| `target` | `{kind: product, product: <name>}` (an executable) or `{kind: tree}` (a build tree) |
+| `cases` | Where cases come from: `one_per_dir` / `case_list` / `build_system_tests` |
+| `inputs` | What is staged into the case's work dir: `input_only` or `case_dir` |
+| `staging` | The corpus's own preparation, a closed vocabulary of ops: `env`, `mkdir`, `symlink`, `substitute`, `alias` |
+| `run` | `process` (argv template, accepted exit codes, per-case budget) or `suite` (the build system's runner) |
+| `produced` | The artifacts this run writes, named against `{work}` |
+| `golden` | `reference_run` (the reference instance run through THIS plan) or `none` (self-verifying, stamped) |
+| `assertions` | `artifact`, `text_lockstep`, `self_report`, `metric`, `field_assertion` |
+| `chains` | Restart chains: `order` (what precedes what) plus `carry` (which artifact is handed forward) |
+| `summary` | `require_zero` and `require_min`. A plan with no `require_min` is REFUSED — a run with no checks behind it must not read as clean. |
+
+**The mechanism it drives** — `scripts_v2/edd/bench_suite.py`: the only code that
+turns a plan into a run.  The comparison primitives live in
+`scripts_v2/edd/compare.py` (with the corpus's rules passed in), and
+`scripts_v2/util/f2c_diff.py` delegates to them.
+
+**Corpus-side input.**  What a reference harness knows that the corpus tree
+does not state machine-readably — restart chains, the preparation facts, the
+volatile-line and tolerance declarations — lives in the corpus's own file:
+`scripts_v2/util/corpus_setup/facts_<corpus>.json`.  It is passed explicitly to
+the capture, never searched for, and its `_comment` records where it came from.
 
 ## `edd_loop.py` — Production-Driven Incremental Replacement Engine
 

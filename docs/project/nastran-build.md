@@ -43,12 +43,16 @@ pypy3 scripts_v2/edd/generic_builder.py -c f2c_nastran95.json --f2c-state f2c_st
 ## Benchmark
 
 ```bash
-pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py -x <nastran_binary>
+python3 -m scripts_v2.edd.bench_cli build_nastran -x <nastran_binary>
 ```
 
-- 132 test cases (T and D series)
-- Must show `PASS: 129, FAIL: 0` (3 SKIP allowed)
-- Compare against baseline `.out` files
+- 132 cases (T and D series), discovered from `verification/` minus `Archive`
+- Must show `FAIL: 0` with `TOTAL: 132` — the count is what the plan discovers,
+  not a pinned literal.  A case the plan cannot run is REFUSED, not skipped.
+- 19 of the cases are members of restart chains; the plan declares them
+- Compared against the origin, which the reference build produced through the
+  same plan; the volatile lines and the tolerance come from
+  `scripts_v2/util/corpus_setup/facts_nastran95.json`
 
 ## Flag Reference
 

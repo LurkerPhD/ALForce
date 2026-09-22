@@ -1,0 +1,16 @@
+{
+  "_comment": "What the reference harness knows about this corpus that its tree does not state machine-readably.",
+  "comparison": {
+    "_comment": "Which output lines are volatile, and the numeric slack the comparison allows.  Read from the corpus, never invented.",
+    "drop": [
+      "^\\s*\\d+\\s*$",
+      "\\sMYSTRAN Version\\s",
+      "MYSTRAN BEGIN\\s",
+      "MYSTRAN END\\s",
+      "Total CPU time\\s*=",
+      "The input file is\\s",
+      "MAXIMUM DIAGONAL TERM IN MATRIX",
+      "MINIMUM DIAGONAL TERM IN MATRIX"
+    ]
+  }
+}

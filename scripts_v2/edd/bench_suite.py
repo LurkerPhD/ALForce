@@ -897,15 +897,23 @@ def _run_chain(plan, env: Env, case: Case, by_id: dict,
     return _run_process(plan, env, case)
 
 
-def run(plan, env: Env) -> SuiteResult:
-    """Discover, run, judge.  The plan decides everything."""
+def run(plan, env: Env, only=None) -> SuiteResult:
+    """Discover, run, judge.  The plan decides everything.
+
+    *only* limits the run to the named cases.  It exists because attributing
+    ONE symptom means running the decks that can show it, not the corpus: the
+    gap-extraction flow builds a single mixed stem and compares it against the
+    origin, and a full 485-deck suite to answer a question about one stem is
+    the difference between a minute and an hour.
+    """
     problems = plan.problems()
     if problems:
         raise PlanRunError('the plan is not executable: ' + '; '.join(problems))
 
-    cases = discover(plan, env)
-    known = {c.id for c in cases}
-    for case_id, deps in (plan.chains.get('order') or {}).items():
+    all_cases = discover(plan, env)
+    known = {c.id for c in all_cases}
+    order = plan.chains.get('order') or {}
+    for case_id, deps in order.items():
         if case_id not in known:
             raise PlanRunError(
                 f'the plan declares a chain for {case_id!r}, which is not a '
@@ -916,6 +924,26 @@ def run(plan, env: Env) -> SuiteResult:
                 raise PlanRunError(
                     f'the chain for {case_id!r} names {dep!r} as a '
                     'prerequisite, which is not a case this plan discovers')
+
+    cases = all_cases
+    if only:
+        # A filter selects a case AND its prerequisites: asking for the
+        # restart that depends on a checkpoint means running the checkpoint,
+        # and a selection that dropped it would fail the case for a reason
+        # the filter created.
+        wanted = set(only)
+        frontier = [c for c in wanted if c in order]
+        while frontier:
+            for dep in order.get(frontier.pop(), ()):
+                if dep not in wanted:
+                    wanted.add(dep)
+                    frontier.append(dep)
+        unknown = sorted(wanted - known)
+        if unknown:
+            raise PlanRunError(
+                f'{unknown} are not cases this plan discovers — a filter that '
+                f'matches nothing would run an empty suite and report it clean')
+        cases = [c for c in all_cases if c.id in wanted]
     if env.results.exists():
         shutil.rmtree(env.results)
     env.results.mkdir(parents=True, exist_ok=True)

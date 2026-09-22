@@ -1,11 +1,11 @@
 """Comparing a produced artifact against a golden — with the rules passed IN.
 
-Three copies of this lived in the repo: ``nastran95-benchmark/scripts/
-benchmark.py``, ``mystran-benchmark/scripts/benchmark_mystran.py`` and
-``scripts_v2/util/f2c_diff.py``.  The first two differ only in their
-volatile-line lists; the algorithm — ``_numclose`` and the lockstep loop — is
-character-identical between them, and the third says so in its docstring
-("aligned with benchmark.py"), which is how a copy announces itself.
+Three copies of this lived in the repo: the NASTRAN and MYSTRAN benchmark
+programs and ``scripts_v2/util/f2c_diff.py``.  The first two differed only in
+their volatile-line lists; the algorithm — ``_numclose`` and the lockstep
+loop — was character-identical between them, and the third said so in its
+docstring, which is how a copy announces itself.  Those programs are gone;
+this module and its tests are what remains of them.
 
 So the algorithm lives here once, and the two things that are genuinely a
 corpus's own — which lines are volatile, and how much numeric slack the

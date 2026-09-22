@@ -630,6 +630,59 @@ def test_a_required_substitution_that_NO_LONGER_MATCHES_is_a_hard_error(tmp_path
         bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
 
 
+#: A program that opens a file by a spelling the corpus ships in a different
+#: case.  NASTRAN's restart needs exactly this: it ships ``rscards`` and opens
+#: ``RSCARDS``.
+_CASE_TARGET = """\
+#!/bin/sh
+out="$2"
+if [ -r RSCARDS ]; then printf 'READ %s\\n' "$(cat RSCARDS)" > "$out"
+else printf 'MISSING\\n' > "$out"; fi
+"""
+
+
+def _alias_corpus(tmp_path: Path):
+    tree, origin, cases = _corpus(tmp_path)
+    runner = tree / 'bin' / 'runner'
+    runner.write_text(_CASE_TARGET)
+    runner.chmod(0o755)
+    (cases / 'rscards').write_text('CARDS\n')
+    (origin / 'cases' / 'a.in.out').write_text('READ CARDS\n')
+    return tree, origin, cases
+
+
+def test_a_staged_file_is_also_reachable_under_its_uppercase_name(tmp_path):
+    """Some of a corpus's files are opened case-INsensitively.
+
+    Measured on NASTRAN: it ships ``rscards`` and opens ``RSCARDS``; without
+    the second spelling the restart silently reads no cards and reports no
+    error of its own — the reference build needs the alias too, which is why
+    a golden captured by the older harness has nothing to compare against.
+    """
+    tree, origin, cases = _alias_corpus(tmp_path)
+    plan = _staging_plan(tree, cases, staging=(
+        {'op': 'alias', 'in': '{work}'},))
+
+    res = bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
+
+    assert res.ok
+    assert (tmp_path / 'results' / 'a.out').read_text() == 'READ CARDS\n'
+
+
+def test_an_alias_never_replaces_a_file_that_is_already_there(tmp_path):
+    """A corpus that ships both spellings means them as two files."""
+    tree, origin, cases = _alias_corpus(tmp_path)
+    (cases / 'RSCARDS').write_text('REAL\n')
+    plan = _staging_plan(tree, cases, staging=(
+        {'op': 'alias', 'in': '{work}'},))
+
+    bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
+
+    got = (tmp_path / 'results' / 'work' / 'a' / 'RSCARDS')
+    assert not got.is_symlink()
+    assert got.read_text() == 'REAL\n'
+
+
 def test_an_operation_the_mechanism_does_not_perform_is_refused(tmp_path):
     tree, origin, cases = _staging_corpus(tmp_path)
     plan = _staging_plan(tree, cases, staging=({'op': 'reboot'},))

@@ -665,12 +665,40 @@ def apply_staging(plan, env: Env, case: Case) -> dict[str, str]:
             link.parent.mkdir(parents=True, exist_ok=True)
             if not link.exists():
                 link.symlink_to(Path(resolve(op['target'], env, case)))
+        elif kind == 'alias':
+            _alias(op, env, case)
         elif kind == 'substitute':
             _substitute(op, env, case, i)
         else:
             raise PlanRunError(
                 f'staging[{i}].op {kind!r} is not one this mechanism performs')
     return extra
+
+
+def _alias(op: dict, env: Env, case: Case) -> None:
+    """Make each staged file reachable under its uppercase spelling too.
+
+    Some of a corpus's files are opened case-insensitively.  Measured on
+    NASTRAN: it ships ``rscards`` and opens ``RSCARDS``, and a run without
+    the second spelling reads no restart cards while reporting nothing of its
+    own — so the case's output differs from the golden in a way that reads as
+    the transpiler's doing.  The reference build needs it too, which is why
+    a golden captured without it has no such error to compare against.
+
+    A file that is ALREADY there under the uppercase name is left as it is:
+    a corpus shipping both spellings means them as two files.
+    """
+    root = Path(resolve(op['in'], env, case))
+    if not root.is_dir():
+        return
+    for f in sorted(root.iterdir()):
+        upper = f.name.upper()
+        if f.name == upper:
+            continue
+        alias = root / upper
+        if alias.exists() or alias.is_symlink():
+            continue
+        alias.symlink_to(f.name)
 
 
 def _substitute(op: dict, env: Env, case: Case, index: int) -> None:

@@ -2040,6 +2040,150 @@ def _case_decks(cases_file: Path, sample: str) -> list[str]:
 
 
 
+#: The cases that must run before a case that RESTARTS from another,
+#: in order, as the corpus's own catalogue states it.
+#: Hand-kept, and provenance says so.  See `_chains_for`.
+NASTRAN_RESTART_CHAINS = {
+    "D02-02-2A": [
+        "D02-02-1A"
+    ],
+    "D02-02-3A": [
+        "D02-02-1A",
+        "D02-02-2A"
+    ],
+    "D02-02-4A": [
+        "D02-02-1A",
+        "D02-02-2A",
+        "D02-02-3A"
+    ],
+    "D02-02-5A": [
+        "D02-02-1A",
+        "D02-02-2A",
+        "D02-02-3A",
+        "D02-02-4A"
+    ],
+    "D02-02-6A": [
+        "D02-02-1A",
+        "D02-02-2A",
+        "D02-02-3A",
+        "D02-02-4A",
+        "D02-02-5A"
+    ],
+    "D02-02-7A": [
+        "D02-02-1A",
+        "D02-02-2A",
+        "D02-02-3A",
+        "D02-02-4A",
+        "D02-02-5A",
+        "D02-02-6A"
+    ],
+    "D02-03-2A": [
+        "D02-03-1A"
+    ],
+    "D02-03-3A": [
+        "D02-03-1A",
+        "D02-03-2A"
+    ],
+    "D02-03-4A": [
+        "D02-03-1A",
+        "D02-03-2A",
+        "D02-03-3A"
+    ],
+    "D02-03-5A": [
+        "D02-03-1A",
+        "D02-03-2A",
+        "D02-03-3A",
+        "D02-03-4A"
+    ],
+    "D02-03-6A": [
+        "D02-03-1A",
+        "D02-03-2A",
+        "D02-03-3A",
+        "D02-03-4A",
+        "D02-03-5A"
+    ],
+    "D01-01-1B": [
+        "D01-01-1A"
+    ],
+    "D01-01-1C": [
+        "D01-01-1A",
+        "D01-01-1B"
+    ],
+    "D01-02-1B": [
+        "D01-02-1A"
+    ],
+    "D11-01-1B": [
+        "D11-01-1A"
+    ],
+    "T03-11-1B": [
+        "T03-11-1A"
+    ],
+    "T03-12-1B": [
+        "T03-12-1A"
+    ],
+    "T03-12-1C": [
+        "T03-12-1A"
+    ],
+    "T04-02-1B": [
+        "T04-02-1A"
+    ]
+}
+
+
+
+def _chains_for(case_dir: Path) -> dict:
+    """The corpus's restart chains, and where they came from.
+
+    A restart chain is the one acceptance fact this repo cannot extract from
+    its corpus.  Four candidate derivations were tried and MEASURED against
+    the corpus's own tree, and none reproduces the table:
+
+    * id succession — needs two different groupings (``D01-01-1A/B/C``
+      increments the letter, ``D02-02-1A..7A`` the number), and one case's
+      chain is deliberately NOT its immediate predecessor: ``T03-12-1C``'s
+      own input says "INSERT T03121A (NOT T03121B) CHECKPOINT DICTIONARY".
+    * shipped restart state — a directory holding ``.sof1`` or ``.optp`` is
+      one that restarts, but ``D02-03-1A`` ships state without being in the
+      table.  The marker answers "does this case declare a dependency", not
+      "what is it".
+    * the corpus's prose — only 5 of the 19 are named in its text.
+    * ``verification/Archive/inp/`` membership — true of all 132 directories.
+      No information.
+
+    So the table travels as CATALOGUED DATA, with the provenance recorded in
+    the plan rather than left for a reader to assume it was derived.  The
+    alternative — fitting a rule to these 19 rows — passes today and breaks
+    on the corpus's next case, which is the failure mode §5 of AGENTS.md
+    names.
+
+    Returns ``{}`` for a corpus whose tree has no such catalogue.
+    """
+    chains = {k: list(v) for k, v in NASTRAN_RESTART_CHAINS.items()
+              if (case_dir / k).is_dir()
+              and all((case_dir / d).is_dir() for d in v)}
+    if len(chains) != len(NASTRAN_RESTART_CHAINS):
+        # A catalogue entry naming a case this tree does not have is a
+        # declaration that has drifted from the corpus — refused rather than
+        # silently dropped, because a dropped chain is a case judged without
+        # the state it needs.
+        missing = sorted(set(NASTRAN_RESTART_CHAINS) - set(chains))
+        raise ValueError(
+            f'the restart catalogue names cases this corpus does not have: '
+            f'{missing}.  A chain that cannot be formed is a case that will '
+            f'be judged on state that was never built.')
+    if not chains:
+        return {}
+    return {
+        'order': chains,
+        'carry': {'as': 'sof1'},
+        'provenance': (
+            'catalogued by hand from the corpus\'s demonstration notes; it is '
+            'NOT derivable from the corpus tree — id succession, shipped '
+            'restart state, prose and archive membership were each measured '
+            'and none reproduces it'),
+    }
+
+
 def _staging_for(proj: Path, case_dir: Path, root: Path) -> list[dict]:
     """The preparation the corpus needs in order to RUN, read from its tree.
 
@@ -2076,6 +2220,13 @@ def _staging_for(proj: Path, case_dir: Path, root: Path) -> list[dict]:
                     'replace': [["dircty = 'scratch'",
                                  "dircty = '{case_id}/scratch'"]]})
     ops.append({'op': 'env', 'name': 'GFORTRAN_ERROR_BACKTRACE', 'value': '0'})
+    # Some of the corpus's own files are opened under their UPPERCASE
+    # spelling — measured: it ships `rscards` and opens `RSCARDS`, and
+    # without the alias the restart reads nothing while reporting no error of
+    # its own.  Read from the corpus's tree rather than assumed: the names
+    # that need it are in its files.
+    if any(f.name != f.name.upper() for f in case_dir.rglob('*') if f.is_file()):
+        ops.append({'op': 'alias', 'in': '{work}'})
     return ops
 
 def _verification_from_case_dirs(proto: Protocol, case_dir: Path,
@@ -2124,6 +2275,7 @@ def _verification_from_case_dirs(proto: Protocol, case_dir: Path,
                   'skip_without_input': skip_missing},
         'inputs': {'from': 'case_dir',
                    'exclude_suffix': ['.out', '.sof1', '.txt']},
+        'chains': _chains_for(case_dir),
         # The corpus's own preparation, read from its tree: what the program
         # needs in order to RUN.  Captured rather than assumed — measured
         # without it, the program exits 0 and writes NOTHING.
@@ -2133,7 +2285,20 @@ def _verification_from_case_dirs(proto: Protocol, case_dir: Path,
                 'exit_accept': [0, 2], 'case_timeout_s': 300},
         # The artifact is written into the case's WORK dir (the program's
         # cwd), which is where the corpus collects its outputs from.
-        'produced': [{'name': 'work/{case_id}/{input.stem}.out', 'as': 'out'}],
+        # Both of the case's outputs are artifacts: the report is what is
+        # judged, and the restart state is what a chain hands forward.  A
+        # `.sof1` left undeclared is invisible to the mechanism, which is how
+        # a chain's handover would silently have nothing to carry.
+        #
+        # Spelled against `{work}` — the case's OWN directory — rather than
+        # against the layout discovery happens to give it.  A hand-written
+        # `work/{case_id}/...` is a case's location frozen at discovery, and
+        # a restart chain moves its prerequisites into the chain's directory:
+        # measured, the case ran there and produced its report there, while
+        # the plan looked for it in the directory it used to be in, and the
+        # chain's own members reported "no output".
+        'produced': [{'name': '{work}/{input.stem}.out', 'as': 'out'},
+                     {'name': '{work}/{input.stem}.sof1', 'as': 'sof1'}],
         'golden': {'source': 'reference_run', 'root': '{origin}',
                    'path': '{case_id}/{input.stem}.out'},
         'assertions': [

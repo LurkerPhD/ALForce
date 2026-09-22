@@ -291,3 +291,98 @@ def test_two_candidate_declarations_are_REFUSED_not_guessed(tmp_path):
 
     with pytest.raises(ValueError, match='[Aa]mbiguous'):
         capture_verification(_proto(), tree, tree, proj)
+
+
+# ── the values the corpus declares, recorded as data ──────────
+
+#: A corpus's benchmark script, in the shape the corpora actually ship: the
+#: volatile-line list and the tolerance are module constants.
+_CORPUS_SCRIPT = '''
+import re
+
+VOLATILE_PATTERNS = [
+    re.compile(r"^\\s*DATE:\\s+\\d{1,2}/"),
+    re.compile(r"^\\s*END TIME:"),
+    re.compile(r"^\\d"),
+]
+
+RTOL = 0.02
+ATOL = 0.25
+'''
+
+
+def _corpus_with_script(tmp: Path) -> Path:
+    proj = _one_per_dir_tree(tmp)
+    (proj / 'benchmark.py').write_text(_CORPUS_SCRIPT)
+    return proj
+
+
+def test_the_volatile_lines_are_captured_from_the_corpus_not_invented(tmp_path):
+    """Which lines are volatile is the CORPUS's declaration.
+
+    It cannot be inferred from the outputs — a date differs from a date, and
+    at the corpus's own tolerance a one-day difference is inside the numeric
+    slack, so the comparison would call it a match.  It is read from the
+    corpus's own benchmark script, which is where the corpus states it, and
+    recorded as data so no run imports that script again.
+    """
+    tree, proj = _tree(tmp_path), _corpus_with_script(tmp_path)
+
+    v = capture_verification(_proto(), tree, tree, proj,
+                             declaration=proj / 'benchmark.py')
+
+    lockstep = [a for a in v['assertions']
+                if a['kind'] == 'text_lockstep'][0]
+    assert lockstep['drop'] == [r'^\s*DATE:\s+\d{1,2}/', r'^\s*END TIME:',
+                                r'^\d']
+
+
+def test_the_tolerance_is_captured_from_the_corpus_too(tmp_path):
+    """``rtol``/``atol`` are real measurements for the corpus that made them.
+
+    Hardcoding them in the mechanism would move one corpus's numbers into the
+    shared code and call that unification.
+    """
+    tree, proj = _tree(tmp_path), _corpus_with_script(tmp_path)
+
+    v = capture_verification(_proto(), tree, tree, proj,
+                             declaration=proj / 'benchmark.py')
+
+    lockstep = [a for a in v['assertions']
+                if a['kind'] == 'text_lockstep'][0]
+    # NOT the mechanism's defaults (0.05/0.5): the fixture's values differ so
+    # that a capture which ignored the corpus could not pass.
+    assert lockstep['rtol'] == 0.02
+    assert lockstep['atol'] == 0.25
+
+
+def test_a_declaration_that_is_not_passed_is_not_searched_for(tmp_path):
+    """The rules come from the caller, never from a guess.
+
+    Searching would be how a capture reads ANOTHER corpus's rules: these
+    scripts live with the tool rather than beside the corpus, so a search
+    rooted at the project finds nothing and a search that widened until it
+    found something would find a neighbour's.
+    """
+    tree, proj = _tree(tmp_path), _corpus_with_script(tmp_path)
+
+    v = capture_verification(_proto(), tree, tree, proj)
+
+    lockstep = [a for a in v['assertions']
+                if a['kind'] == 'text_lockstep'][0]
+    assert lockstep['drop'] == []
+
+
+def test_a_corpus_with_no_script_declares_NO_volatile_lines(tmp_path):
+    """An absent declaration is recorded as absent, not filled in.
+
+    Inventing a pattern list would drop lines the corpus never said were
+    volatile, which is a comparison that accepts a difference.
+    """
+    tree, proj = _tree(tmp_path), _one_per_dir_tree(tmp_path)
+
+    v = capture_verification(_proto(), tree, tree, proj)
+
+    lockstep = [a for a in v['assertions']
+                if a['kind'] == 'text_lockstep'][0]
+    assert lockstep['drop'] == []

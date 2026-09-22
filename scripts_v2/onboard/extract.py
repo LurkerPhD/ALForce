@@ -1562,7 +1562,8 @@ _CASE_DIR_NAMES = ('verification', 'Verification', 'tests/cases')
 
 def capture_verification(proto: Protocol, build: Path | str,
                          tree_root: Path | str,
-                         project_root: Path | str | None = None) -> dict:
+                         project_root: Path | str | None = None,
+                         declaration: Path | str | None = None) -> dict:
     """How this project declares that a run of it was CORRECT.
 
     The build half of onboarding asks the build system what it would do; this
@@ -1583,6 +1584,13 @@ def capture_verification(proto: Protocol, build: Path | str,
     neutral answer: every case it would fail to find is a case that cannot
     fail, so the refusal is the only honest outcome.
 
+    *declaration* names the file where the corpus states its comparison
+    rules — which lines are volatile, and how much numeric slack its physics
+    allows.  It is passed IN rather than searched for, because guessing at it
+    is how a capture reads another corpus's rules: in this repo those scripts
+    live with the tool rather than beside the corpus, so a search rooted at
+    the project finds nothing and the honest answer is the caller's.
+
     Returns the plan as JSON-ready data; :class:`src.verification_plan` is
     what reads it.
     """
@@ -1592,11 +1600,13 @@ def capture_verification(proto: Protocol, build: Path | str,
 
     if proto.tests:
         return _verification_from_registry(proto, build, root)
+    rules = _corpus_rules(Path(declaration)) if declaration else {}
     found = _locate(proj, (_find_case_lists, _find_case_dirs))
     if found is not None:
         if found.is_dir():
-            return _verification_from_case_dirs(proto, found, build, root)
-        return _verification_from_case_list(proto, found, build, root)
+            return _verification_from_case_dirs(proto, found, build, root,
+                                                rules)
+        return _verification_from_case_list(proto, found, build, root, rules)
     raise ValueError(
         f'{proj} declares no way to verify a run: no registered tests, no '
         f'case list ({" / ".join(_CASE_LIST_NAMES)}), and no per-case '
@@ -1810,8 +1820,91 @@ def _widest_record(cases_file: Path) -> str:
     return max(records, key=lambda r: len(r.split(';')))
 
 
+
+#: What a corpus's benchmark script calls its volatile-line list and its
+#: tolerance.  Read by NAME because a name is what a module constant has; the
+#: shapes below are the two the corpora actually use.
+_VOLATILE_NAMES = ('VOLATILE_PATTERNS', 'FILTERS', '_FILTERS',
+                   '_VOLATILE_PATTERNS', 'FILTER_PATTERNS')
+_TOLERANCE_NAMES = ('RTOL', 'rtol', 'ATOL', 'atol')
+
+
+def _corpus_rules(script: Path | None) -> dict:
+    """The corpus's own comparison rules, read from the script that states them.
+
+    Which lines are volatile cannot be inferred from the outputs: a date
+    differs from a date, and at the corpus's own tolerance a one-day
+    difference sits inside the numeric slack, so the comparison would call it
+    a match.  So it is READ from the corpus's own benchmark script — the
+    place the corpus declares it — exactly as ``capture_tests`` asks ``ctest``
+    rather than guessing at a registration.
+
+    Importing the module is how the values are obtained, and it happens ONCE,
+    here, at capture time; the plan then carries them as data and no run
+    imports the script again.  That is the whole difference between this and
+    the mechanism it replaces, which imported the corpus's hooks on every
+    run.
+
+    A corpus with no such script declares nothing: the result is empty, not
+    filled in.  Inventing a pattern list would drop lines the corpus never
+    said were volatile, which is a comparison that accepts a difference.
+    """
+    found: dict = {}
+    if script is None or not Path(script).is_file():
+        return found
+    script = Path(script)
+    mod = _import_module(script)
+    if mod is None:
+        return found
+    for name in _VOLATILE_NAMES:
+        got = getattr(mod, name, None)
+        if got:
+            found['drop'] = [p.pattern if hasattr(p, 'pattern') else str(p)
+                             for p in got]
+            break
+    for name in _TOLERANCE_NAMES:
+        got = getattr(mod, name, None)
+        if isinstance(got, (int, float)):
+            found[name.lower()] = float(got)
+    return found
+
+
+def _import_module(path: Path):
+    """Import *path* as a module, or ``None`` if it will not import.
+
+    A capture-time read of a declaration.  It is deliberately tolerant: a
+    script that needs its own dependencies to import declares its rules in a
+    form this cannot read, and that is recorded as "no rules declared" rather
+    than by refusing the whole capture.
+    """
+    import importlib.util
+    import sys
+    spec = importlib.util.spec_from_file_location(
+        f'_corpus_decl_{path.stem}', path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(spec.name, None)
+        return None
+    return mod
+
+
+def _lockstep_rules(rules: dict | None) -> dict:
+    """A ``text_lockstep`` assertion's parameters, as the corpus declares them."""
+    rules = rules or {}
+    out = {'drop': rules.get('drop', []),
+           'rtol': rules.get('rtol', 0.05),
+           'atol': rules.get('atol', 0.5)}
+    return out
+
+
 def _verification_from_case_list(proto: Protocol, cases_file: Path,
-                                 build: Path, root: Path) -> dict:
+                                 build: Path, root: Path,
+                                 rules: dict | None = None) -> dict:
     """A case list: per-deck runs, each judged against the reference's output."""
     sample = _widest_record(cases_file)
     proj_root = cases_file.parent
@@ -1839,7 +1932,7 @@ def _verification_from_case_list(proto: Protocol, cases_file: Path,
         'assertions': [
             {'kind': 'artifact', 'path': '{out}', 'exists': True},
             {'kind': 'text_lockstep', 'produced': '{out}',
-             'reference': '{golden}', 'drop': [], 'rtol': 0.05, 'atol': 0.5},
+             'reference': '{golden}', **_lockstep_rules(rules)},
         ],
         'report': {'repeats': 1},
         'summary': {'require_zero': ['diff', 'crash', 'timeout'],
@@ -1854,7 +1947,8 @@ def _verification_from_case_list(proto: Protocol, cases_file: Path,
 
 
 def _verification_from_case_dirs(proto: Protocol, case_dir: Path,
-                                 build: Path, root: Path) -> dict:
+                                 build: Path, root: Path,
+                                 rules: dict | None = None) -> dict:
     """One directory per case, staged whole.
 
     The directory is staged rather than the input alone, because a case's
@@ -1889,7 +1983,7 @@ def _verification_from_case_dirs(proto: Protocol, case_dir: Path,
         'assertions': [
             {'kind': 'artifact', 'path': '{out}', 'exists': True},
             {'kind': 'text_lockstep', 'produced': '{out}',
-             'reference': '{golden}', 'drop': [], 'rtol': 0.05, 'atol': 0.5},
+             'reference': '{golden}', **_lockstep_rules(rules)},
         ],
         'report': {'repeats': 1},
         'summary': {'require_zero': ['diff', 'crash', 'timeout'],

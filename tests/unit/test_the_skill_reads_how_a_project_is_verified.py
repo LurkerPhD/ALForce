@@ -23,6 +23,7 @@ code names a corpus; what it keys on is the shape of the declaration.
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -367,9 +368,41 @@ ATOL = 0.25
 
 
 def _corpus_with_script(tmp: Path) -> Path:
+    """A corpus that states its comparison rules AS DATA.
+
+    It used to state them as a Python module the capture IMPORTED.  That put
+    the corpus's rules in executable code the mechanism has to run, and it is
+    why the three benchmark scripts could not be deleted: the rules lived
+    only inside them.  The declaration is now read, for the reason the whole
+    capture reads rather than imports — a file of values cannot execute.
+    """
     proj = _one_per_dir_tree(tmp)
-    (proj / 'benchmark.py').write_text(_CORPUS_SCRIPT)
+    (proj / 'benchmark_facts.json').write_text(json.dumps({
+        'comparison': {
+            'drop': [r'^\s*DATE:\s+\d{1,2}/', r'^\s*END TIME:', r'^\d'],
+            'rtol': 0.02,
+            'atol': 0.25,
+        },
+    }))
     return proj
+
+
+def test_a_declaration_written_as_CODE_is_REFUSED(tmp_path):
+    """A corpus's rules are values, and values are data.
+
+    Measured: the rules lived only in the corpus's benchmark script, so the
+    capture had to import it — which is what kept three per-corpus Python
+    programs alive after the mechanism they drove was gone.  A declaration
+    that would have to be executed is refused by name, so a corpus cannot
+    silently reintroduce one.
+    """
+    tree, proj = _tree(tmp_path), _one_per_dir_tree(tmp_path)
+    (proj / 'benchmark_facts.json').write_text(
+        'VOLATILE_PATTERNS = [r"^DATE"]\n')
+
+    with pytest.raises(ValueError, match='code'):
+        capture_verification(_proto(), tree, tree, proj,
+                             declaration=proj / 'benchmark_facts.json')
 
 
 def test_the_volatile_lines_are_captured_from_the_corpus_not_invented(tmp_path):
@@ -384,7 +417,7 @@ def test_the_volatile_lines_are_captured_from_the_corpus_not_invented(tmp_path):
     tree, proj = _tree(tmp_path), _corpus_with_script(tmp_path)
 
     v = capture_verification(_proto(), tree, tree, proj,
-                             declaration=proj / 'benchmark.py')
+                             declaration=proj / 'benchmark_facts.json')
 
     lockstep = [a for a in v['assertions']
                 if a['kind'] == 'text_lockstep'][0]
@@ -401,7 +434,7 @@ def test_the_tolerance_is_captured_from_the_corpus_too(tmp_path):
     tree, proj = _tree(tmp_path), _corpus_with_script(tmp_path)
 
     v = capture_verification(_proto(), tree, tree, proj,
-                             declaration=proj / 'benchmark.py')
+                             declaration=proj / 'benchmark_facts.json')
 
     lockstep = [a for a in v['assertions']
                 if a['kind'] == 'text_lockstep'][0]

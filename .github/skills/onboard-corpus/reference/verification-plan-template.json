@@ -190,6 +190,38 @@
     ],
     "_exclude_suffix": "Suffixes of files the run GENERATES, which are therefore not inputs. MEASURED: a rule rather than a fact drifts silently, so materialise it against the real directory when capturing and refuse a rule that does not match."
   },
+  "staging": [
+    {
+      "op": "env",
+      "name": "HOME_FOR_THE_RUN",
+      "value": "{home}"
+    },
+    {
+      "op": "mkdir",
+      "path": "{home}/{case_id}/scratch"
+    },
+    {
+      "op": "symlink",
+      "link": "{home}/resources",
+      "target": "<absolute path to a resource the project ships>"
+    },
+    {
+      "op": "substitute",
+      "from": "<absolute path to a config it ships>",
+      "to": "{work}/<its name>",
+      "required": true,
+      "replace": [
+        [
+          "<literal search text>",
+          "<replacement>"
+        ]
+      ]
+    },
+    {
+      "op": "alias",
+      "in": "{work}"
+    }
+  ],
   "run": {
     "_README": [
       "HOW one case (or the whole suite) is executed. Two kinds:",

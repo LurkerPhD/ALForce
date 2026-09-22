@@ -344,6 +344,23 @@ def test_the_template_is_a_plan_the_mechanism_ACCEPTS():
     assert VerificationPlan.from_json(plan).problems() == []
 
 
+def test_the_template_declares_EVERY_section():
+    """A template missing a section cannot teach that section.
+
+    Measured: `staging` was dropped by a reshape and every test still passed,
+    because the schema has a default for it — so the one section a skill most
+    needs the SHAPE of (the project's own preparation, the difference between
+    a run and a run that writes nothing) was silently absent from the
+    template.  Every section the mechanism reads must be present.
+    """
+    import dataclasses
+    from src.verification_plan import VerificationPlan
+    tmpl = _template()
+    missing = [f.name for f in dataclasses.fields(VerificationPlan)
+               if f.name not in tmpl and f.name not in ('provenance', 'comment')]
+    assert not missing, f'the template omits: {missing}'
+
+
 def test_the_template_NAMES_no_corpus():
     """It is the shape of a plan, not any corpus's plan.
 
@@ -384,3 +401,36 @@ def test_every_section_carries_its_own_annotation():
     empty = [k for k in free_text if not (tmpl.get(k) or '').strip()]
     assert not missing, f'sections with no annotation: {missing}'
     assert not empty, f'free-text fields left empty: {empty}'
+
+
+def test_a_tree_target_is_found_from_EITHER_root(tmp_path):
+    """The two callers hand `plan_env` different roots.
+
+    The EDD flow passes `<target>/curr` — the build it just made — and a
+    caller with the whole corpus passes `<target>`.  Resolving only from the
+    tree root meant the EDD flow looked for `<target>/curr/curr/build`, found
+    no registrations, and reported the suite clean with ZERO checks behind
+    it.  Measured on the gate's LAPACK run.
+    """
+    from scripts_v2.edd import bench
+    from src.verification_plan import Golden, Run, Target
+
+    # A corpus whose build system put its registrations under `curr/build`.
+    (tmp_path / 'curr' / 'build').mkdir(parents=True)
+    (tmp_path / 'curr' / 'build' / 'CTestTestfile.cmake').write_text('')
+    plan = VerificationPlan(
+        target=Target(kind='tree'),
+        cases={'kind': 'build_system_tests', 'tests': 'protocol.tests'},
+        inputs={},
+        run=Run(kind='suite', argv=('ctest', '-V'), cwd='{target}',
+                jobs=1, exit_accept=(0,), case_timeout_s=10),
+        golden=Golden(source='none', root='{origin}', path='', stamp='s'),
+        summary={'require_zero': ('diff',), 'require_min': {'pass': 1}})
+    cfg = {'target_dir': str(tmp_path), '_config_dir': tmp_path}
+
+    for root in (tmp_path, tmp_path / 'curr'):
+        env = bench.plan_env(plan, root, cfg,
+                             origin_dir=tmp_path / 'origin_release')
+        assert (env.target / 'CTestTestfile.cmake').is_file(), (
+            f'handed {root.name!r}, the tree target resolved to '
+            f'{env.target} — where there are no registrations')

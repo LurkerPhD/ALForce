@@ -76,17 +76,37 @@ def plan_env(plan, build_dir: Path, cfg: dict,
         # assumed: `curr/build` here, but the tree root for a corpus built in
         # place.  Assuming the tree root found no registrations at all and
         # reported the suite clean with zero checks behind it.
-        target = build_dir
-        for candidate in (build_dir / 'curr' / 'build',
-                          build_dir / 'curr', build_dir):
-            if (candidate / 'CTestTestfile.cmake').is_file():
-                target = candidate
-                break
+        target = _tree_target(build_dir)
     return bench_suite.Env(
         target=target, tree=build_dir,
         origin=Path(origin_dir) if origin_dir else Path(cfg['target_dir']),
         results=build_dir / 'benchmark_results',
         jobs=_resolve_jobs(None), protocol_tests=protocol_tests(cfg))
+
+
+def _tree_target(build_dir: Path) -> Path:
+    """The tree a suite corpus is judged in: where its test registrations are.
+
+    Where the build system put them, and the two callers hand this function
+    different roots:
+
+      * the EDD flow passes `<target>/curr` — the build it just made;
+      * a caller with the whole corpus passes `<target>`.
+
+    So the candidates are derived from whatever was handed in, rather than
+    assumed to be one of those two.  Measured: resolving only from the tree
+    root meant the EDD flow looked for `<target>/curr/curr/build`, found no
+    registrations, and reported the suite clean with ZERO checks behind it —
+    the plan's own floor turned that into a failure, which is what the floor
+    is for, but the resolution was still wrong.
+    """
+    for rel in ('build', 'curr/build', 'curr'):
+        candidate = build_dir / rel
+        if (candidate / 'CTestTestfile.cmake').is_file():
+            return candidate
+    # Nothing found: name the conventional place rather than the root, so the
+    # failure says where it looked.
+    return build_dir / 'build'
 
 
 def protocol_tests(cfg: dict) -> list:

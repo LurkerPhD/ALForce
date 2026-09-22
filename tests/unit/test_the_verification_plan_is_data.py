@@ -114,6 +114,28 @@ def test_the_valid_plan_has_no_problems():
     assert _plan().problems() == []
 
 
+def test_a_per_case_run_must_say_what_to_STAGE():
+    """Otherwise the workload reads no input and can report a clean pass.
+
+    Measured on the runner's first version: with staging ignored, all three
+    fixture cases passed, including one whose input asked for a value that
+    must differ from the golden.
+    """
+    bad = _plan(inputs={})
+
+    assert any('inputs.from' in p for p in bad.problems())
+
+
+def test_a_suite_run_need_not_stage_anything():
+    """Its registrations carry their own commands (LAPACK)."""
+    ok = _plan(run=Run(kind='suite', argv=('ctest', '-V'), cwd='{target}',
+                       exit_accept=(0,), case_timeout_s=60), inputs={},
+               golden=Golden(source='none', root='{origin}', path='',
+                             stamp='self_verifying.origin'),
+               assertions=())
+    assert ok.problems() == []
+
+
 # ── the corpus's own product is the target ────────────────────
 
 def test_a_product_target_must_name_the_product():

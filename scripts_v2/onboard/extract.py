@@ -1549,3 +1549,362 @@ def infer_tree_root(build: Path) -> Path:
 def _is_ninja_tree(path: Path) -> bool:
     """Does *path* hold a ninja build?  Asked of the tree, not of a flag."""
     return (path / 'build.ninja').is_file() or (path / 'CMakeCache.txt').is_file()
+
+
+# ── the acceptance declaration ────────────────────────────────
+
+#: The order the shapes are tried, most explicit first.  A build system's own
+#: registry is the project's clearest statement, so it outranks a file the
+#: corpus maintains by hand.
+_CASE_LIST_NAMES = ('cases.txt', 'cases.files', 'testcases.txt')
+_CASE_DIR_NAMES = ('verification', 'Verification', 'tests/cases')
+
+
+def capture_verification(proto: Protocol, build: Path | str,
+                         tree_root: Path | str,
+                         project_root: Path | str | None = None) -> dict:
+    """How this project declares that a run of it was CORRECT.
+
+    The build half of onboarding asks the build system what it would do; this
+    asks the project how it says a run is right.  Three answers are known,
+    and they are told apart by what the project HAS, never by its name:
+
+    * **the build system registered tests** (``proto.tests`` is non-empty) —
+      the most explicit declaration there is, and already captured.  A suite
+      the build system runs is self-verifying: nothing to store.
+    * **a case list** — records in a file, with an ``INCLUDE`` chain and
+      per-record fields.  The record layout is READ FROM THE FILE rather than
+      assumed: the project's own columns.
+    * **one directory per case** — a fixed-named input inside each.  The
+      whole directory is staged, because a case's supporting decks and its
+      restart state sit beside it.
+
+    A project that declares none of these is REFUSED.  An empty plan is not a
+    neutral answer: every case it would fail to find is a case that cannot
+    fail, so the refusal is the only honest outcome.
+
+    Returns the plan as JSON-ready data; :class:`src.verification_plan` is
+    what reads it.
+    """
+    build = Path(build).resolve()
+    root = Path(tree_root).resolve()
+    proj = Path(project_root).resolve() if project_root else build.parent
+
+    if proto.tests:
+        return _verification_from_registry(proto, build, root)
+    found = _locate(proj, (_find_case_lists, _find_case_dirs))
+    if found is not None:
+        if found.is_dir():
+            return _verification_from_case_dirs(proto, found, build, root)
+        return _verification_from_case_list(proto, found, build, root)
+    raise ValueError(
+        f'{proj} declares no way to verify a run: no registered tests, no '
+        f'case list ({" / ".join(_CASE_LIST_NAMES)}), and no per-case '
+        f'directory ({" / ".join(_CASE_DIR_NAMES)}).  An empty plan is not a '
+        f'neutral answer — every case it fails to find is a case that cannot '
+        f'fail — so this is refused rather than returned.')
+
+
+def _tree_spelling(path: Path, root: Path) -> str:
+    """*path* spelled against ``${TREE}`` when it is under it, else absolute.
+
+    The protocol's own two spellings, for the protocol's own reason: a path
+    under the tree travels with the capture; one outside it does not move.
+    """
+    path = Path(path).resolve()
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        return str(path)
+    return f'${{TREE}}/{rel}' if str(rel) != '.' else '${TREE}'
+
+
+def _verification_from_registry(proto: Protocol, build: Path,
+                                root: Path) -> dict:
+    """A suite the build system runs: a tree, self-verifying, no golden."""
+    return {
+        'plan_version': 1,
+        'target': {'kind': 'tree'},
+        'cases': {'kind': 'build_system_tests', 'tests': 'protocol.tests'},
+        'inputs': {},
+        'staging': [],
+        'run': {'kind': 'suite',
+                'argv': ['ctest', '-j', '{jobs}', '-V',
+                         '--timeout', '60'],
+                'cwd': '{target}', 'jobs': 8, 'exit_accept': [0],
+                'case_timeout_s': 60},
+        'produced': [{'name': 'TESTING/**/*.out', 'as': 'driver_logs'}],
+        'golden': {'source': 'none', 'root': '{origin}', 'path': '',
+                   'stamp': 'self_verifying.origin'},
+        'assertions': [
+            {'kind': 'self_report', 'in': 'suite_stdout',
+             'reader': {'pattern':
+                        r'(?P<pct>[\d.]+)%\s+tests passed,\s+'
+                        r'(?P<failed>\d+)\s+tests failed out of\s+'
+                        r'(?P<total>\d+)'},
+             'require_min': {'total': 1}, 'require_zero': ['failed']},
+        ],
+        'report': {'repeats': 1},
+        'summary': {'require_zero': ['diff', 'crash', 'timeout'],
+                    'require_min': {'pass': 1}},
+        'provenance': ('the reference build itself reported a clean run; '
+                       'there is no stored golden, so this judges stability '
+                       'against the corpus\'s own self-check tables'),
+        'comment': f'captured from {build}',
+    }
+
+
+def _tiers(proj: Path) -> list[list[Path]]:
+    """Where a project's acceptance declaration may live, in precedence order.
+
+    Tier 0 is the project itself; tier 1 is the siblings that are ITS OWN.  A
+    validation suite maintained as its own repository is a sibling, not a
+    subdirectory — measured on MYSTRAN, whose decks live in
+    ``MYSTRAN_Validation`` beside ``MYSTRAN`` — so a search rooted only at the
+    project refuses a project that is in fact fully equipped.
+
+    A sibling counts as this project's when it is NAMED AFTER IT, which is how
+    such a suite is named in practice.  The association is not a detail:
+    searching every sibling instead measured a NASTRAN plan built from
+    MYSTRAN's case list, because the parent directory is shared by every
+    corpus in this repo.  That is exactly the failure this mechanism exists to
+    prevent, and it was reproduced by the code meant to prevent it.
+
+    Tiers rather than one flat search because the project's own declaration
+    must outrank a neighbour's, and ambiguity must be judged WITHIN a tier: a
+    short-circuit per search root would take the alphabetically first of two
+    equally valid candidates without saying so.
+    """
+    tiers = [[proj]]
+    parent = proj.parent
+    if parent == proj:
+        return tiers
+    stems = {proj.name, proj.name.replace('-', '_'), proj.name.replace('_', '-')}
+    siblings = [s for s in sorted(parent.iterdir())
+                if s != proj and s.is_dir()
+                and any(s.name.startswith(stem) for stem in stems)]
+    if siblings:
+        tiers.append(siblings)
+    return tiers
+
+
+def _find_case_lists(root: Path) -> list[Path]:
+    """Every case list *root* declares, in the project's own file names."""
+    out: list[Path] = []
+    for name in _CASE_LIST_NAMES:
+        for cand in sorted(root.glob(f'**/{name}')):
+            if cand.is_file() and cand not in out:
+                out.append(cand)
+    return out
+
+
+def _find_case_dirs(root: Path) -> list[Path]:
+    """Every directory under *root* shaped like one-subdirectory-per-case."""
+    out: list[Path] = []
+    for name in _CASE_DIR_NAMES:
+        for cand in sorted(root.glob(f'**/{name}')):
+            if cand.is_dir() and any(d.is_dir() for d in cand.iterdir()) \
+                    and cand not in out:
+                out.append(cand)
+    return out
+
+
+def _locate(proj: Path, finders) -> Path | None:
+    """The one declaration the project means, or a refusal naming the many.
+
+    Ambiguity is REFUSED rather than resolved by picking one: picking
+    silently is how a corpus comes to be verified against another project's
+    cases, and the failure then looks like a wrong answer instead of a wrong
+    choice.
+    """
+    for tier in _tiers(proj):
+        found: list[Path] = []
+        for root in tier:
+            for finder in finders:
+                for cand in finder(root):
+                    if cand not in found:
+                        found.append(cand)
+        if not found:
+            continue
+        if len(found) > 1:
+            names = ', '.join(str(f) for f in found[:5])
+            raise ValueError(
+                f'ambiguous: {len(found)} acceptance declarations are '
+                f'reachable from {proj} ({names}).  Which one is this '
+                f"project's is not something to guess — picking silently "
+                f"verifies the corpus against another project's cases and "
+                f'the result reads as a wrong answer rather than a wrong '
+                f'choice.')
+        return found[0]
+    return None
+
+
+def _record_layout(sample: str) -> dict:
+    """The record's own columns, read from a line of it.
+
+    Read rather than assumed: ``MYSTRAN``'s list is ``type; deck; selector;
+    operation; reference; tolerance`` and a corpus that gains a column must
+    be a plan change, not a parser change.
+    """
+    fields = [f.strip() for f in sample.split(';')]
+    n = len(fields)
+    layout = {'sep': ';', 'comment': '#',
+              'types': {'field': 0, 'accept': ['mys', 'msc', 'pth']},
+              'deck': {'field': 1}, 'group_by': 'deck'}
+    if n >= 3:
+        layout['selector'] = {'field': 2}
+    if n >= 4:
+        layout['operation'] = {'field': 3}
+    if n >= 5:
+        layout['expected'] = {'field': 4}
+    if n >= 6:
+        layout['tolerance'] = {'field': 5}
+    return layout
+
+
+def _chain_records(cases_file: Path) -> list[str]:
+    """Every record a case list declares, THROUGH its INCLUDE chain.
+
+    Not the first record-looking line of the top-level file: a corpus whose
+    list is a table of contents — which is what MYSTRAN's ``cases.txt`` is —
+    has no records in it at all, only ``INCLUDE`` lines.  Reading a layout
+    from that file yields one empty field and a plan with no columns, and the
+    absence is silent: the fields simply are not there.
+    """
+    seen: set[Path] = set()
+    out: list[str] = []
+
+    def _walk(path: Path) -> None:
+        if path in seen or not path.is_file():
+            return
+        seen.add(path)
+        for raw in path.read_text(encoding='utf-8',
+                                  errors='replace').splitlines():
+            line = raw.strip()
+            if not line or line.startswith('#'):
+                continue
+            if line.upper().startswith('INCLUDE'):
+                parts = line.split()
+                if len(parts) >= 2:
+                    _walk(path.parent / parts[1])
+                continue
+            out.append(line)
+
+    _walk(cases_file)
+    return out
+
+
+def _widest_record(cases_file: Path) -> str:
+    """The record that shows the most columns — the corpus's real layout.
+
+    Not the first record: a corpus's list mixes asserted and unasserted
+    entries, and an unasserted one simply omits its trailing fields (MYSTRAN
+    writes ``mys; deck;`` for a deck judged only by running).  The layout is
+    the WIDEST shape the corpus uses; reading it off a narrow record would
+    drop the per-quantity criteria for the whole corpus, which is exactly the
+    information the plan exists to carry.
+    """
+    records = _chain_records(cases_file)
+    if not records:
+        return ''
+    return max(records, key=lambda r: len(r.split(';')))
+
+
+def _verification_from_case_list(proto: Protocol, cases_file: Path,
+                                 build: Path, root: Path) -> dict:
+    """A case list: per-deck runs, each judged against the reference's output."""
+    sample = _widest_record(cases_file)
+    proj_root = cases_file.parent
+    product = ''
+    for p in proto.products:
+        if p.kind == 'exe':
+            product = Path(p.output).name
+            break
+    return {
+        'plan_version': 1,
+        'target': {'kind': 'product', 'product': product},
+        'cases': {'kind': 'case_list',
+                  'root': _tree_spelling(proj_root, root),
+                  'files': [cases_file.name],
+                  'include': {'directive': 'INCLUDE', 'resolve': 'relative'},
+                  'record': _record_layout(sample)},
+        'inputs': {'from': 'input_only'},
+        'staging': [],
+        'run': {'kind': 'process',
+                'argv': ['{target}', '{input.name}'], 'cwd': '{work}',
+                'exit_accept': [0], 'case_timeout_s': 60},
+        'produced': [{'name': '{input.stem}.F06', 'as': 'out'}],
+        'golden': {'source': 'reference_run', 'root': '{origin}',
+                   'path': '{case_id}.out'},
+        'assertions': [
+            {'kind': 'artifact', 'path': '{out}', 'exists': True},
+            {'kind': 'text_lockstep', 'produced': '{out}',
+             'reference': '{golden}', 'drop': [], 'rtol': 0.05, 'atol': 0.5},
+        ],
+        'report': {'repeats': 1},
+        'summary': {'require_zero': ['diff', 'crash', 'timeout'],
+                    'require_min': {'pass': 1}},
+        'provenance': ('the golden is the reference build run through this '
+                       'same plan, so an agreement proves stability; the '
+                       'corpus also ships per-quantity criteria, which are '
+                       'declared in cases.record and are its only external '
+                       'truth'),
+        'comment': f'captured from {cases_file}',
+    }
+
+
+def _verification_from_case_dirs(proto: Protocol, case_dir: Path,
+                                 build: Path, root: Path) -> dict:
+    """One directory per case, staged whole.
+
+    The directory is staged rather than the input alone, because a case's
+    supporting decks and the restart state it hands forward sit beside it —
+    staging just the input produces a case that cannot run, which then reads
+    as a failure of the transpiler.
+    """
+    sample_dir = next(d for d in sorted(case_dir.iterdir()) if d.is_dir())
+    inputs = sorted(f.name for f in sample_dir.iterdir() if f.is_file())
+    name_t = inputs[0] if inputs else '{id}.inp'
+    product = ''
+    for p in proto.products:
+        if p.kind == 'exe':
+            product = Path(p.output).name
+            break
+    return {
+        'plan_version': 1,
+        'target': {'kind': 'product', 'product': product},
+        'cases': {'kind': 'one_per_dir',
+                  'root': _tree_spelling(case_dir, root),
+                  'id': {'from': 'dirname'},
+                  'input': {'name': _id_spelling(name_t)}},
+        'inputs': {'from': 'case_dir',
+                   'exclude_suffix': ['.out', '.sof1', '.txt']},
+        'staging': [],
+        'run': {'kind': 'process',
+                'argv': ['{target}', '{input.name}'], 'cwd': '{work}',
+                'exit_accept': [0, 2], 'case_timeout_s': 300},
+        'produced': [{'name': '{input.stem}.out', 'as': 'out'}],
+        'golden': {'source': 'reference_run', 'root': '{origin}',
+                   'path': '{case_id}/{input.stem}.out'},
+        'assertions': [
+            {'kind': 'artifact', 'path': '{out}', 'exists': True},
+            {'kind': 'text_lockstep', 'produced': '{out}',
+             'reference': '{golden}', 'drop': [], 'rtol': 0.05, 'atol': 0.5},
+        ],
+        'report': {'repeats': 1},
+        'summary': {'require_zero': ['diff', 'crash', 'timeout'],
+                    'require_min': {'pass': 1}},
+        'provenance': ('the golden is the reference build run through this '
+                       'same plan, so an agreement proves stability, not '
+                       'correctness — the corpus ships no reference output'),
+        'comment': f'captured from {case_dir}',
+    }
+
+
+def _id_spelling(sample_name: str) -> str:
+    """The input's name with the case's own id put back as a placeholder."""
+    base = sample_name.lower().replace('-', '').replace('_', '')
+    if base and base in sample_name.lower().replace('-', '').replace('_', ''):
+        stem = sample_name.rsplit('.', 1)[0]
+        return '{id}' + sample_name[len(stem):]
+    return sample_name

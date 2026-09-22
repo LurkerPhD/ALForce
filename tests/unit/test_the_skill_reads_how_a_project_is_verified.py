@@ -243,3 +243,51 @@ def test_a_project_with_no_acceptance_declaration_is_REFUSED(tmp_path):
 
     with pytest.raises(ValueError, match='declar'):
         capture_verification(_proto(), tree, tree, empty)
+
+
+# ── where the declaration LIVES ───────────────────────────────
+
+def _sibling_validation_tree(tmp: Path) -> Path:
+    """A project whose acceptance suite is maintained as a SIBLING.
+
+    This is the normal arrangement when the suite has its own life: MYSTRAN's
+    sources are under ``benchmarks/MYSTRAN`` and its validation decks under
+    ``benchmarks/MYSTRAN_Validation``, fetched by a separate setup step.  A
+    search rooted only at the project finds nothing, and the refusal then
+    names a project that is in fact fully equipped.
+    """
+    (tmp / 'proj' / 'src').mkdir(parents=True)
+    val = tmp / 'proj_Validation'
+    (val / 'decks').mkdir(parents=True)
+    (val / 'decks' / 'a.DAT').write_text('deck\n')
+    (val / 'cases.txt').write_text('mys; decks/a.DAT;\n')
+    return tmp / 'proj'
+
+
+def test_acceptance_material_beside_the_project_is_found(tmp_path):
+    """The search reaches a sibling, because that is where it often is."""
+    proj = _sibling_validation_tree(tmp_path)
+    tree = _tree(tmp_path)
+
+    v = capture_verification(_proto(), tree, tree, proj)
+
+    assert v['cases']['kind'] == 'case_list'
+    assert 'proj_Validation' in v['cases']['root']
+
+
+def test_two_candidate_declarations_are_REFUSED_not_guessed(tmp_path):
+    """Ambiguity is named, never resolved by picking one.
+
+    Picking silently is how a corpus comes to be verified against another
+    project's cases — and the failure looks like a wrong answer rather than a
+    wrong choice.
+    """
+    proj = _sibling_validation_tree(tmp_path)
+    other = tmp_path / 'proj_validation'
+    (other / 'decks').mkdir(parents=True)
+    (other / 'decks' / 'b.DAT').write_text('deck\n')
+    (other / 'cases.txt').write_text('mys; decks/b.DAT;\n')
+    tree = _tree(tmp_path)
+
+    with pytest.raises(ValueError, match='[Aa]mbiguous'):
+        capture_verification(_proto(), tree, tree, proj)

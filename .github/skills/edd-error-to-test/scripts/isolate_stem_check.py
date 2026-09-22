@@ -305,13 +305,13 @@ def main() -> None:
     # Re-run the plan against the golden baseline.  The corpus's own plan
     # says how it is verified; this passes the ONE binary just built as the
     # product under test, and the deck filter when the caller gave one.
-    bench_argv = [sys.executable, '-m', 'scripts_v2.edd.bench_cli',
+    bench_cmd = [sys.executable, '-m', 'scripts_v2.edd.bench_cli',
                   str(state_path.parent),
                   '-x', str(exe), '-b', str(baseline)]
     if args.deck_dir:
-        bench_argv += ['--case', args.deck_dir]
+        bench_cmd += ['--case', args.deck_dir]
     import subprocess
-    rc = subprocess.run(bench_argv, cwd=PROJECT_ROOT).returncode
+    rc = subprocess.run(bench_cmd, cwd=PROJECT_ROOT).returncode
     if not args.keep:
         shutil.rmtree(build_dir, ignore_errors=True)
     sys.exit(rc)

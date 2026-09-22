@@ -822,3 +822,102 @@ def test_a_FAILING_prerequisite_fails_the_chain(tmp_path):
 
     assert not res.ok
     assert res.counts.crash >= 1
+
+
+# ── a corpus's per-table column model ─────────────────────────
+
+#: A model in the corpus's own terms: which table titles exist, and for each
+#: row shape which tokens are PHYSICAL QUANTITIES.
+_COLUMN_MODEL = {
+    'near_zero': 1e-3,
+    'elemtype_line': r'\bF O R E L E M E N T T Y P E (.+)',
+    'tables': [
+        {'titles': ['DISPLACEMENTS'],
+         'rows': [{'match': {'first_int': True, 'second_int': True},
+                   'fields': {'slice': [2, 8]}}]},
+        {'titles': ['ELEMENTSTRESSESINLOCALELEMENTCOORDINATESYSTEM'],
+         'by_elemtype': {'': [
+             {'match': {'first_eq': 'GRD'}, 'min_tokens': 10,
+              'fields': {'indices': [3, 4, 5, 7, 8, 9]}},
+         ]}},
+    ],
+}
+
+
+def _field_plan(tree: Path, cases_dir: Path, **over):
+    model = {k: v for k, v in _COLUMN_MODEL.items()}
+    return _plan(tree, cases_dir,
+                 assertions=({'kind': 'artifact', 'path': '{out}',
+                              'exists': True},
+                             {'kind': 'field_assertion', 'produced': '{out}',
+                              'reference': '{golden}', 'drop': [],
+                              'rtol': 0.05, 'model': model}),
+                 **over)
+
+
+def _run_pair(tmp_path: Path, gen: str, ref: str):
+    """Run one case whose output the target writes verbatim."""
+    tree, origin, cases = _corpus(tmp_path)
+    target = tree / 'bin' / 'runner'
+    target.write_text('#!/bin/sh\ncat "$1" > "$2"\n')
+    target.chmod(0o755)
+    (cases / 'a.in').write_text(gen)
+    (origin / 'cases' / 'a.in.out').write_text(ref)
+    return bench_suite.run(_field_plan(tree, cases),
+                           _env(tmp_path, tree, origin, cases))
+
+
+def test_the_column_model_skips_identifier_columns(tmp_path):
+    """The GRID/COORD ids identify a row; they are not quantities.
+
+    `GRD 9 ...` and `GRD 8 ...` name different rows, so a value-only
+    comparison inside the table is what the corpus declares — comparing the
+    identifiers instead rejects every row of a table whose numbering moved.
+    """
+    res = _run_pair(tmp_path,
+                    '  DISPLACEMENTS\nGRD 9 1 1.0 2.0 3.0 0.0 0.0 0.0\n',
+                    '  DISPLACEMENTS\nGRD 8 1 1.2 2.0 3.0 0.0 0.0 0.0\n')
+    assert res.ok, res.output
+
+
+def test_a_near_zero_component_is_compared_ABSOLUTELY(tmp_path):
+    """A theoretical zero's relative error is meaningless.
+
+    The free-expansion thermal decks are exactly this: components of ~1e-6
+    whose ratio wobbles by 40%, with no physical consequence.  A comparison
+    that used rtol on them rejects the deck; one that used only atol would
+    stop catching a real difference on a REAL magnitude.
+    """
+    res = _run_pair(tmp_path,
+                    '  DISPLACEMENTS\nGRD 9 1 1.0 2.0 3.0 1.0E-6 1.0E-6 1.0E-6\n',
+                    '  DISPLACEMENTS\nGRD 9 1 1.0 2.0 3.0 1.4E-6 1.4E-6 1.4E-6\n')
+    assert res.ok, res.output
+
+
+def test_a_real_difference_on_a_REAL_magnitude_still_fails(tmp_path):
+    """The near-zero rule must not become a general amnesty."""
+    res = _run_pair(tmp_path,
+                    '  DISPLACEMENTS\nGRD 9 1 1.0 2.0 3.0 0.0 0.0 0.0\n',
+                    '  DISPLACEMENTS\nGRD 9 1 1.0 2.0 9.0 0.0 0.0 0.0\n')
+    assert not res.ok
+    assert res.counts.diff == 1
+
+
+def test_the_angle_column_is_skipped_but_the_stresses_are_not(tmp_path):
+    """The principal-stress ANGLE is derived; the stresses are not.
+
+    Measured: a ULP wobble in a near-zero denominator flips the angle by tens
+    of degrees, so a deck whose stresses agree to 1e-4 differs in the angle.
+    Reading the column model as "drop this line" instead would also stop
+    comparing the stresses on it, which is a gate relaxed by another name.
+    """
+    head = '  ELEMENT STRESSES IN LOCAL ELEMENT COORDINATE SYSTEM\n'
+    ok = _run_pair(tmp_path,
+                   head + 'GRD 9 Z 1.0 2.0 3.0 -999.0 4.0 5.0 6.0 0.0 0.0\n',
+                   head + 'GRD 9 Z 1.0 2.0 3.0 85.5 4.0 5.0 6.0 0.0 0.0\n')
+    assert ok.ok, ok.output
+
+    bad = _run_pair(tmp_path,
+                    head + 'GRD 9 Z 1.0 2.0 3.0 -999.0 4.0 5.0 6.0 0.0 0.0\n',
+                    head + 'GRD 9 Z 1.0 2.0 3.0 -999.0 4.0 5.0 99.0 0.0 0.0\n')
+    assert not bad.ok, 'a real stress difference must still fail'

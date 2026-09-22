@@ -1,0 +1,245 @@
+"""The skill reads a project's acceptance the way it reads its build.
+
+The onboarding skill's first principle is "the build is the authority on the
+build" — ask the build system's own interfaces, never parse its files.  The
+acceptance half has the same principle and it was not being applied: a
+corpus's cases, its criteria and its tolerances are things the PROJECT
+declares, and the skill must read those declarations rather than let three
+Python scripts hardcode a guess at them.
+
+Three corpora declare it three ways, and the ladder below is the inference —
+from what the project HAS, not from its name:
+
+* a built tree whose build system registered tests (LAPACK: 215 CTest
+  registrations, already captured into ``Protocol.tests``);
+* a case list with an INCLUDE chain and per-record fields (MYSTRAN's
+  ``cases.txt``: ``type; deck; selector; operation; reference; tolerance``);
+* one directory per case with a fixed-named input inside (NASTRAN's
+  ``verification/<NAME>/<stem>.inp``).
+
+Each fixture below is a tree in one of those shapes.  Nothing in the capture
+code names a corpus; what it keys on is the shape of the declaration.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from scripts_v2.onboard.extract import capture_verification
+from src.private_protocol import Product, Protocol
+
+# ── the three declaration shapes, as fixtures ─────────────────
+
+def _registered_tree(tmp: Path) -> Path:
+    """A tree whose build system registered its tests."""
+    tree = tmp / 'build'
+    (tree / 'bin').mkdir(parents=True)
+    (tree / 'liblapack.a').write_bytes(b'')
+    return tree
+
+
+def _case_list_tree(tmp: Path) -> Path:
+    """A checkout declaring cases as records in a file, with INCLUDEs."""
+    proj = tmp / 'proj'
+    (proj / 'decks').mkdir(parents=True)
+    (proj / 'decks' / 'bar_01.DAT').write_text('deck\n')
+    (proj / 'decks' / 'bar_02.DAT').write_text('deck\n')
+    (proj / 'cases_new.txt').write_text(
+        '# a comment\n'
+        'mys;    decks/bar_01.DAT;   ;  \n'
+        'mys;    decks/bar_02.DAT;   SC/1/DISPLACEMENTS/GID/900/TX;;  0.1394;  1e-3%;\n')
+    (proj / 'cases.txt').write_text(
+        '# Put new cases here.\n'
+        'INCLUDE cases_new.txt\n')
+    return proj
+
+
+def _one_per_dir_tree(tmp: Path) -> Path:
+    """A checkout declaring one case per directory."""
+    proj = tmp / 'proj'
+    for name in ('D01-00-0A', 'D02-01-1A'):
+        d = proj / 'verification' / name
+        d.mkdir(parents=True)
+        (d / f'{name.lower().replace("-", "")}.inp').write_text('INP\n')
+    (proj / 'verification' / 'D02-01-1A' / 'rscards').write_text('SUP\n')
+    return proj
+
+
+def _proto(tests: list | None = None) -> Protocol:
+    return Protocol(
+        compilation=[], generated_inputs=[],
+        products=[Product(output='${TREE}/bin/prog', kind='exe',
+                          objects=('a',))],
+        tests=tests or [], comment='t')
+
+
+def _tree(tmp: Path) -> Path:
+    tree = tmp / 'build'
+    tree.mkdir(parents=True, exist_ok=True)
+    return tree
+
+
+# ── 1. the build system's own registry ────────────────────────
+
+def test_a_registered_suite_is_the_most_explicit_declaration(tmp_path):
+    """What the build system registered outranks anything else found.
+
+    It is the project's own statement, taken through the interface the build
+    system maintains for the question — the same reason `capture_tests` asks
+    `ctest --show-only=json-v1` rather than parsing a Testfile.
+    """
+    tree, proj = _registered_tree(tmp_path), _case_list_tree(tmp_path)
+    proto = _proto(tests=[{'name': 'LAPACK_Test_Summary', 'command': ['x']},
+                          {'name': 'BLAS-xblat1c', 'command': ['y']}])
+
+    v = capture_verification(proto, tree, tree, proj)
+
+    assert v['cases']['kind'] == 'build_system_tests'
+    assert v['target']['kind'] == 'tree'
+    assert v['run']['kind'] == 'suite'
+
+
+def test_a_registered_suite_carries_NO_golden(tmp_path):
+    """A self-verifying corpus: its drivers compute their own residuals."""
+    tree = _registered_tree(tmp_path)
+    proto = _proto(tests=[{'name': 't', 'command': ['x']}])
+
+    v = capture_verification(proto, tree, tree, None)
+
+    assert v['golden']['source'] == 'none'
+    assert v['golden']['stamp']
+
+
+# ── 2. a case list, read as the project writes it ─────────────
+
+def test_a_case_list_is_read_with_its_INCLUDE_chain(tmp_path):
+    tree, proj = _tree(tmp_path), _case_list_tree(tmp_path)
+
+    v = capture_verification(_proto(), tree, tree, proj)
+
+    assert v['cases']['kind'] == 'case_list'
+    assert v['cases']['files'] == ['cases.txt']
+    # INCLUDE is what makes the real list reachable; without following it the
+    # capture sees a file of comments.
+    assert v['cases']['include']['directive'] == 'INCLUDE'
+
+
+def test_the_case_list_columns_are_the_PROJECTS_own_fields(tmp_path):
+    """The record layout is data, so a corpus that gains a column is a plan
+    change rather than a parser change."""
+    tree, proj = _tree(tmp_path), _case_list_tree(tmp_path)
+
+    v = capture_verification(_proto(), tree, tree, proj)
+
+    rec = v['cases']['record']
+    assert rec['sep'] == ';'
+    assert rec['types']['field'] == 0
+    assert set(rec['types']['accept']) == {'mys', 'msc', 'pth'}
+    assert rec['deck']['field'] == 1
+
+
+def test_the_per_quantity_criteria_are_kept_not_dropped(tmp_path):
+    """MYSTRAN declares ``selector ; operation ; reference ; tolerance`` per
+    record, and NOTHING in this repo reads it today.
+
+    It is the project's own fine-grained criterion, and the only external
+    truth available for that corpus.
+    """
+    tree, proj = _tree(tmp_path), _case_list_tree(tmp_path)
+
+    v = capture_verification(_proto(), tree, tree, proj)
+
+    rec = v['cases']['record']
+    assert rec['selector']['field'] == 2
+    assert rec['operation']['field'] == 3
+    assert rec['expected']['field'] == 4
+    assert rec['tolerance']['field'] == 5
+    # One deck per case, not one per assertion record.
+    assert rec['group_by'] == 'deck'
+
+
+def test_a_case_list_corpus_judges_a_PRODUCT_not_a_tree(tmp_path):
+    tree, proj = _tree(tmp_path), _case_list_tree(tmp_path)
+
+    v = capture_verification(_proto(), tree, tree, proj)
+
+    assert v['target']['kind'] == 'product'
+    assert v['run']['kind'] == 'process'
+    assert v['inputs']['from'] == 'input_only'
+
+
+# ── 3. one directory per case ─────────────────────────────────
+
+def test_a_one_per_dir_declaration_is_detected_and_read(tmp_path):
+    tree, proj = _tree(tmp_path), _one_per_dir_tree(tmp_path)
+
+    v = capture_verification(_proto(), tree, tree, proj)
+
+    assert v['cases']['kind'] == 'one_per_dir'
+    assert v['cases']['id']['from'] == 'dirname'
+    assert '{id}' in v['cases']['input']['name']
+
+
+def test_a_one_per_dir_corpus_stages_the_WHOLE_case_dir(tmp_path):
+    """NASTRAN's cases carry support decks and restart state beside the input,
+    so ``input_only`` would stage a case that cannot run.
+
+    The excluded suffixes are the project's own derived artifacts, and they
+    are declared rather than inferred.
+    """
+    tree, proj = _tree(tmp_path), _one_per_dir_tree(tmp_path)
+
+    v = capture_verification(_proto(), tree, tree, proj)
+
+    assert v['inputs']['from'] == 'case_dir'
+    assert set(v['inputs']['exclude_suffix']) == {'.out', '.sof1', '.txt'}
+
+
+# ── what every plan must carry, whatever the shape ────────────
+
+@pytest.mark.parametrize('shape', ['registered', 'case_list', 'one_per_dir'])
+def test_every_captured_plan_is_EXECUTABLE(tmp_path, shape):
+    """A captured plan goes straight to the runner, so it must be complete —
+    and `problems()` is what decides that, not a hope."""
+    from src.verification_plan import VerificationPlan
+    tree = _tree(tmp_path)
+    if shape == 'registered':
+        proto, proj = _proto(tests=[{'name': 't', 'command': ['x']}]), None
+    elif shape == 'case_list':
+        proto, proj = _proto(), _case_list_tree(tmp_path)
+    else:
+        proto, proj = _proto(), _one_per_dir_tree(tmp_path)
+
+    v = capture_verification(proto, tree, tree, proj)
+
+    assert VerificationPlan.from_json(v).problems() == []
+
+
+@pytest.mark.parametrize('shape', ['registered', 'case_list', 'one_per_dir'])
+def test_every_captured_plan_requires_something_to_have_happened(tmp_path, shape):
+    """V0, at the capture end: the skill may not emit a plan that a run whose
+    results nobody could read would satisfy."""
+    tree = _tree(tmp_path)
+    if shape == 'registered':
+        proto, proj = _proto(tests=[{'name': 't', 'command': ['x']}]), None
+    elif shape == 'case_list':
+        proto, proj = _proto(), _case_list_tree(tmp_path)
+    else:
+        proto, proj = _proto(), _one_per_dir_tree(tmp_path)
+
+    v = capture_verification(proto, tree, tree, proj)
+
+    assert v['summary']['require_min']
+    assert all(n >= 1 for n in v['summary']['require_min'].values())
+
+
+def test_a_project_with_no_acceptance_declaration_is_REFUSED(tmp_path):
+    """Silence is not a plan.  A corpus whose cases the skill cannot find
+    must be refused, not given an empty plan that passes vacuously."""
+    tree = _tree(tmp_path)
+    empty = tmp_path / 'nothing'
+
+    with pytest.raises(ValueError, match='declar'):
+        capture_verification(_proto(), tree, tree, empty)

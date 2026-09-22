@@ -1,0 +1,198 @@
+"""A corpus's ACCEPTANCE is data, like its build already is.
+
+The build half of this repo moved its per-corpus facts out of Python and into
+a committed protocol: which units are the corpus's own (``own_roots``), what
+links (``products``), what the build system registers (``tests``), what a test
+READS (``support_files``).  The verification half did not — three corpora keep
+700~800 lines of Python each that hardcode the run command, the input list,
+the comparison algorithm, the tolerances, the volatile-line filters and the
+verdict rules, and the harness asks those scripts four questions through
+imported callables (``bench_argv`` / ``bench_origin_ready`` /
+``bench_save_origin`` / ``bench_parse_cpu``, see ``scripts_v2/edd/bench_hooks``).
+
+This module is the shape that replaces that: one declaration per corpus, read
+by ONE mechanism.  It is a standalone file rather than a field of the private
+protocol because the plan has NO variant dimension — ``merge_variants`` exists
+to merge a protocol's fortran and cpp halves, and it silently dropped
+``own_roots`` and ``tests`` once already.  A file with no variants cannot
+repeat that.
+
+What these tests pin is the part that decides whether the mechanism can be
+trusted at all: the plan is REFUSED when it could produce a vacuous verdict.
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+from pathlib import Path
+
+import pytest
+
+from src.private_protocol import TREE
+from src.verification_plan import (
+    Golden,
+    PlanError,
+    Run,
+    Target,
+    VerificationPlan,
+)
+
+
+def _plan(**over) -> VerificationPlan:
+    """A minimal plan that is VALID, so each test can spoil one thing."""
+    kw = dict(
+        plan_version=1,
+        target=Target(kind='product', product='nastran'),
+        cases={'kind': 'one_per_dir', 'root': '${TREE}/../verification',
+               'id': {'from': 'dirname'}, 'input': {'name': '{id}.inp'}},
+        inputs={'from': 'case_dir'},
+        staging=(),
+        run=Run(kind='process', argv=('{target}', '{input.name}'),
+                cwd='{work}', exit_accept=(0, 2), case_timeout_s=300),
+        produced=({'name': '{input.stem}.out', 'as': 'out'},),
+        golden=Golden(source='reference_run', root='{origin}',
+                      path='{case_id}/{input.stem}.out'),
+        assertions=({'kind': 'artifact', 'path': '{out}', 'exists': True},),
+        report={'repeats': 1},
+        summary={'require_zero': ('diff', 'crash', 'timeout'),
+                 'require_min': {'pass': 1}},
+    )
+    kw.update(over)
+    return VerificationPlan(**kw)
+
+
+# ── the round trip ────────────────────────────────────────────
+
+def test_a_plan_survives_a_json_round_trip():
+    plan = _plan()
+    back = VerificationPlan.from_json(json.loads(json.dumps(plan.to_json())))
+    assert back.to_json() == plan.to_json()
+
+
+def test_a_plan_rides_the_same_gzip_the_protocol_does(tmp_path):
+    """Committed gzipped, expanded on use — the protocol's own treatment."""
+    packed = tmp_path / 'verification_nastran.json.gz'
+    with gzip.open(packed, 'wt', encoding='utf-8') as fh:
+        json.dump(_plan().to_json(), fh)
+
+    plain = tmp_path / 'verification_nastran.json'
+    assert not plain.is_file()
+    loaded = VerificationPlan.load(plain)
+
+    assert loaded.target.product == 'nastran'
+    # Expanding it is what makes the plain file the thing downstream reads.
+    assert plain.is_file()
+
+
+# ── V0: a verdict with no checks behind it is not a pass ──────
+
+def test_a_plan_that_declares_no_minimum_is_REFUSED():
+    """The rule the whole mechanism hangs on.
+
+    Measured today: two of the three corpora's summary lines are read as
+    ``p=0`` by ``edd.count.BenchCounts.parse`` — ``PASS: 215, FAIL: 0,
+    TOTAL: 215`` fails on ``int('215,')``, and MYSTRAN's is ANSI-wrapped.
+    With ``diff=0, crash=0, timeout=0`` as well, ``is_clean()`` returns True,
+    so a run nobody could see the results of reads as a clean one.  A plan
+    must therefore say what it requires to have happened, and a plan that
+    says nothing must be rejected rather than defaulted to zero.
+    """
+    bad = _plan(summary={'require_zero': ('diff', 'crash', 'timeout')})
+
+    assert any('require_min' in p for p in bad.problems())
+
+
+def test_a_minimum_that_requires_nothing_is_also_refused():
+    """``{'pass': 0}`` reads as a declaration and is not one."""
+    bad = _plan(summary={'require_zero': ('diff',), 'require_min': {'pass': 0}})
+
+    assert any('require_min' in p for p in bad.problems())
+
+
+def test_the_valid_plan_has_no_problems():
+    assert _plan().problems() == []
+
+
+# ── the corpus's own product is the target ────────────────────
+
+def test_a_product_target_must_name_the_product():
+    """MYSTRAN and NASTRAN are executables; LAPACK is a built tree."""
+    bad = _plan(target=Target(kind='product', product=''))
+    assert any('product' in p for p in bad.problems())
+
+    assert _plan(target=Target(kind='tree')).problems() == []
+
+
+def test_a_target_kind_that_is_neither_is_refused():
+    bad = _plan(target=Target(kind='whatever'))
+    assert any('kind' in p for p in bad.problems())
+
+
+# ── path spelling, the rule the protocol already enforces ─────
+
+def test_a_bare_dollar_is_refused_wherever_it_appears():
+    """Same rule, same reason: a shell would read it as its own variable."""
+    bad = _plan(produced=({'name': '$HOME/out', 'as': 'out'},))
+
+    assert any('bare "$"' in p for p in bad.problems())
+
+
+def test_a_root_must_be_a_binding_not_a_literal_path():
+    """``{origin}`` / ``${TREE}`` name a ROOT; an absolute path does not.
+
+    Written the other way the plan is not portable and, worse, reads as if it
+    were: it points at whichever tree happened to be beside the capture.
+    """
+    bad = _plan(golden=Golden(source='reference_run', root='/tmp/somewhere',
+                              path='{case_id}/{input.stem}.out'))
+
+    assert any('root' in p for p in bad.problems())
+    assert _plan(golden=Golden(source='reference_run', root=TREE,
+                              path='{case_id}/{input.stem}.out')).problems() == []
+
+
+def test_a_golden_source_that_is_neither_is_refused():
+    bad = _plan(golden=Golden(source='hmm', root='{origin}', path='x'))
+    assert any('source' in p for p in bad.problems())
+
+
+def test_a_self_verifying_corpus_declares_no_golden_without_a_stamp():
+    """``source: none`` still has to say what makes the origin usable."""
+    bad = _plan(golden=Golden(source='none', root='{origin}', path=''))
+    assert any('stamp' in p for p in bad.problems())
+
+
+# ── the run shape ─────────────────────────────────────────────
+
+def test_a_process_run_needs_argv_and_an_accept_set():
+    bad = _plan(run=Run(kind='process', argv=(), cwd='{work}',
+                        exit_accept=(), case_timeout_s=300))
+    assert any('argv' in p for p in bad.problems())
+
+
+def test_a_run_kind_that_is_neither_process_nor_suite_is_refused():
+    bad = _plan(run=Run(kind='fork', argv=('x',), cwd='{work}',
+                        exit_accept=(0,), case_timeout_s=1))
+    assert any('kind' in p for p in bad.problems())
+
+
+def test_a_plan_from_another_version_is_refused_not_coerced():
+    with pytest.raises(PlanError, match='version'):
+        VerificationPlan.from_json({**_plan().to_json(), 'plan_version': 99})
+
+
+def test_missing_required_sections_are_named():
+    d = _plan().to_json()
+    del d['run']
+    with pytest.raises(PlanError, match='run'):
+        VerificationPlan.from_json(d)
+
+
+def test_a_plan_is_readable_by_a_consumer_that_knows_only_json(tmp_path: Path):
+    """Written to disk it is plain JSON, not a Python repr."""
+    p = tmp_path / 'verification_demo.json'
+    _plan().save(p)
+    d = json.loads(p.read_text())
+    assert d['target'] == {'kind': 'product', 'product': 'nastran'}
+    assert d['run']['exit_accept'] == [0, 2]

@@ -322,6 +322,7 @@ class VerificationPlan:
         bad: list[str] = []
 
         bad.extend(self._chain_problems())
+        bad.extend(self._run_problems())
 
         req_min = self.summary.get('require_min')
         if not isinstance(req_min, dict) or not req_min:
@@ -426,6 +427,30 @@ class VerificationPlan:
         for where, why in self._spelling_problems():
             bad.append(f'{where}: {why}')
 
+        return bad
+
+    def _run_problems(self) -> list[str]:
+        """What is wrong with how the plan says its cases are executed.
+
+        One rule, learned by measuring it: a ``suite`` run's WIDTH is part of
+        its measurement, not a harness default.  Its drivers are CPU-bound and
+        contend, so the same `src/`-independent corpus measured 218.5s at one
+        width and 152.2s at another — a 1.4x spread that is pure measurement
+        artifact and would read as a performance regression.
+
+        A plan that binds ``{jobs}`` must therefore say what it is.  It used to
+        bind the BUILD policy instead ("every logical core"): the field below
+        existed, was serialized, and was read by nothing, so the declared width
+        was silently discarded in favour of whatever the machine had.
+        """
+        bad: list[str] = []
+        if self.run.kind == 'suite' and '{jobs}' in ' '.join(self.run.argv):
+            if self.run.jobs < 1:
+                bad.append(
+                    'run.jobs is missing or zero but run.argv binds {jobs}: a '
+                    'suite\'s width is part of its measurement (its drivers '
+                    'contend), so binding it without declaring it measures '
+                    'whatever the machine happens to have')
         return bad
 
     def _chain_problems(self) -> list[str]:

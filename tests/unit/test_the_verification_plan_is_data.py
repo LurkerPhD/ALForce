@@ -39,6 +39,9 @@ from src.verification_plan import (
 )
 
 
+_REPO = Path(__file__).resolve().parents[2]
+
+
 def _plan(**over) -> VerificationPlan:
     """A minimal plan that is VALID, so each test can spoil one thing."""
     kw = dict(
@@ -134,6 +137,76 @@ def test_a_suite_run_need_not_stage_anything():
                              stamp='self_verifying.origin'),
                assertions=())
     assert ok.problems() == []
+
+
+def test_a_suite_that_BINDS_a_width_must_declare_it():
+    """The width is part of the measurement, so it cannot be left to the box.
+
+    Measured: the same ``src/``-independent Fortran corpus reported 162.62s
+    when its 215 drivers ran 24-wide and 113.58s when they ran 8-wide — a
+    1.43x spread that is pure measurement artifact.  The plan declared
+    ``jobs: 8`` and the harness bound the BUILD policy ("every logical core")
+    instead, so the declared width was read by nothing and every number this
+    corpus produced was at a width nobody chose.
+    """
+    undeclared = _plan(
+        run=Run(kind='suite', argv=('ctest', '-j', '{jobs}', '-V'),
+                cwd='{target}', exit_accept=(0,), case_timeout_s=60),
+        inputs={},
+        golden=Golden(source='none', root='{origin}', path='',
+                      stamp='self_verifying.origin'),
+        assertions=())
+
+    assert any('run.jobs' in p for p in undeclared.problems())
+
+    declared = _plan(
+        run=Run(kind='suite', argv=('ctest', '-j', '{jobs}', '-V'),
+                cwd='{target}', jobs=8, exit_accept=(0,),
+                case_timeout_s=60),
+        inputs={},
+        golden=Golden(source='none', root='{origin}', path='',
+                      stamp='self_verifying.origin'),
+        assertions=())
+
+    assert declared.problems() == []
+
+
+def test_a_suite_that_does_NOT_bind_a_width_need_not_declare_one():
+    """Only a plan that actually binds ``{jobs}`` owes a width."""
+    quiet = _plan(
+        run=Run(kind='suite', argv=('ctest', '-V', '--timeout', '60'),
+                cwd='{target}', exit_accept=(0,), case_timeout_s=60),
+        inputs={},
+        golden=Golden(source='none', root='{origin}', path='',
+                      stamp='self_verifying.origin'),
+        assertions=())
+
+    assert quiet.problems() == []
+
+
+def test_the_declared_width_is_what_the_runner_BINDS():
+    """The guard is worth nothing if the binding still ignores the plan.
+
+    This is the half that actually broke: `env.jobs` came from the build
+    policy, so a plan could declare any width and the run would use the core
+    count.  Pinned against the committed LAPACK plan rather than a fixture,
+    because the fixture is not what the gate runs.
+    """
+    from scripts_v2.edd import bench
+
+    cfg = {'protocol': 'build_lapack/protocol_fortran.json',
+           'tree_root': 'build_lapack', 'target_dir': 'build_lapack',
+           'jobs': 1}
+    plan = bench.load_plan(cfg)
+    if plan is None:                       # a corpus that has not been onboarded
+        pytest.skip('no LAPACK plan committed')
+
+    env = bench.plan_env(plan, _REPO / 'build_lapack', cfg)
+
+    assert plan.run.jobs >= 1, 'the committed plan must declare its width'
+    assert env.jobs == plan.run.jobs, (
+        f'the plan declares {plan.run.jobs} but the runner would use '
+        f'{env.jobs} — the declared width is being discarded')
 
 
 # ── the corpus's own product is the target ────────────────────

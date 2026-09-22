@@ -38,6 +38,7 @@ passing cases for as long as it did.
 
 from __future__ import annotations
 
+import json
 import re
 import resource
 import shutil
@@ -148,6 +149,257 @@ def resolve(text: str, env: Env, case: Case | None = None) -> str:
     for key in sorted(values, key=len, reverse=True):
         spelled = spelled.replace('{' + key + '}', values[key])
     return spelled
+
+
+
+# ── a corpus that verifies ITSELF ─────────────────────────────
+
+#: ``ctest -V`` prefixes every line with ``<n>: ``.  Unstripped, a table
+#: reader finds nothing and every count reads 0 — a verdict with no checks
+#: behind it, which is the one shape a self-verifying corpus must never
+#: accept.  Measured on LAPACK before it was stripped.
+_CTEST_PREFIX = re.compile(r'^\s*\d+:\s?')
+
+#: The suite's own aggregate row: a precision label, then the check count and
+#: the two error counts, each error followed by its percentage.
+_TABLE_ROW = re.compile(
+    r'^\s*(?:-->\s*)?'
+    r'(REAL|DOUBLE PRECISION|COMPLEX16|COMPLEX|ALL PRECISIONS|ALL PRECISION)'
+    r'\s+(\d+)\s+(\d+)\s*\(\s*[\d.]+%\)\s+'
+    r'(\d+)\s*\(\s*[\d.]+%\)\s*$')
+
+#: A section heading: dashes wrapping an authority's name, as such a suite
+#: prints it.  Which names to look for comes from the PLAN — this module may
+#: not name a corpus's sections any more than it may name a corpus, and
+#: hardcoding them here was caught by the runner's own no-corpus-name guard.
+#: The heading is a SEPARATE line from the counts: reading the counts off it
+#: was this reader's first bug, and the corpus's own captured sample showed it.
+#: A heading line begins with a run of dashes; the name is the first word
+#: after them.  Deliberately reads ANY such heading and compares its name
+#: against the plan's, rather than matching the wanted names directly: a
+#: heading the plan does not track must END attribution, not be skipped over.
+#: Measured without that: reading only ``LAPACK`` summed BLAS's 315,872
+#: checks into it (5,760,293 instead of 5,444,421), because the BLAS heading
+#: did not match and the rows under it stayed attributed to LAPACK.
+_DASHES = re.compile(r'^\s*-{3,}\s*')
+
+
+def _heading_name(line: str) -> str | None:
+    if not _DASHES.match(line):
+        return None
+    rest = _DASHES.sub('', line, count=1).strip()
+    if not rest:
+        return None
+    return rest.split()[0].rstrip(':') or None
+
+#: Which row within a section carries the section's total.
+_TOTAL_LABEL = 'ALL PRECISION'
+
+
+def read_table(text: str, sections) -> dict:
+    """The suite's own tally, per section — from the corpus's real output.
+
+    Two authorities are read out of one run: this aggregate table, which
+    counts individual numerical CHECKS, and the runner summary, which counts
+    whole TESTS.  Neither subsumes the other — the table cannot see a driver
+    that crashed before printing, and the runner does not inspect the checks a
+    completed driver reported.
+
+    Only the ``ALL PRECISIONS`` row is taken per section, which is what the
+    corpus's own reader does and what its captured sample shows: the
+    per-precision rows are the breakdown of that same total, so summing the
+    section and its rows would double it.
+    """
+    out: dict[str, dict] = {name: {'run': 0, 'numerr': 0, 'otherr': 0}
+                            for name in sections}
+    current: str | None = None
+    want = set(sections)
+    for raw in text.splitlines():
+        line = _CTEST_PREFIX.sub('', raw).rstrip()
+        name = _heading_name(line)
+        if name is not None:
+            # A heading the plan does not track ends attribution rather than
+            # being skipped: its rows are another authority's.
+            current = name if name in want else None
+            continue
+        m = _TABLE_ROW.match(line)
+        if m and current in want and _TOTAL_LABEL in m.group(1):
+            out[current]['run'] += int(m.group(2))
+            out[current]['numerr'] += int(m.group(3))
+            out[current]['otherr'] += int(m.group(4))
+    return out
+
+
+def _read_pattern(text: str, pattern: str) -> dict:
+    """Every named group of every match, as ints where they are numeric."""
+    got: dict = {}
+    for m in re.finditer(pattern, text):
+        for k, v in m.groupdict().items():
+            if v is None:
+                continue
+            try:
+                got[k] = int(v)
+            except ValueError:
+                try:
+                    got[k] = float(v)
+                except ValueError:
+                    got[k] = v
+    return got
+
+
+def check_self_reports(plan, suite_stdout: str) -> list[str]:
+    """Every reason the suite's own report does not support a pass.
+
+    Empty means the report was read AND met its floors.  The floors are the
+    point: a self-verifying corpus's whole verdict comes from here, so a
+    report that could not be read must fail rather than pass vacuously.
+    """
+    problems: list[str] = []
+    for i, a in enumerate(plan.assertions):
+        if a.get('kind') != 'self_report':
+            continue
+        reader = a.get('reader') or {}
+        if 'sections' in a:
+            got = read_table(suite_stdout, a['sections'])
+            for section, counts in got.items():
+                for key, floor in (a.get('require_min') or {}).items():
+                    if counts.get(key, 0) < floor:
+                        problems.append(
+                            f'assertions[{i}] {section}.{key} is '
+                            f'{counts.get(key, 0)}, below the required '
+                            f'{floor} — a report that could not be read is '
+                            f'not a pass')
+                for key in a.get('require_zero', ()) or ():
+                    if counts.get(key, 0):
+                        problems.append(
+                            f'assertions[{i}] {section}.{key} is '
+                            f'{counts[key]}, required to be zero')
+        elif reader.get('pattern'):
+            got = _read_pattern(suite_stdout, reader['pattern'])
+            if not got:
+                problems.append(
+                    f'assertions[{i}] the suite report matched nothing: a '
+                    f'verdict with no checks behind it is not a pass')
+            for key, floor in (a.get('require_min') or {}).items():
+                if got.get(key, 0) < floor:
+                    problems.append(
+                        f'assertions[{i}].{key} is {got.get(key, 0)}, below '
+                        f'the required floor {floor}')
+            for key in a.get('require_zero', ()) or ():
+                if got.get(key, 0):
+                    problems.append(
+                        f'assertions[{i}].{key} is {got[key]}, required to be '
+                        f'zero')
+        else:
+            problems.append(
+                f'assertions[{i}] is a self_report with no reader: nothing '
+                f'says which part of the report to believe')
+    return problems
+
+
+# ── metrics against a stored reference ────────────────────────
+
+REFERENCE_JSON = 'reference.json'
+
+
+def _statistic(values, statistic: str) -> float:
+    vals = sorted(float(v) for v in values)
+    if not vals:
+        return 0.0
+    if statistic == 'median':
+        mid = len(vals) // 2
+        return vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2
+    return sum(vals) / len(vals)
+
+
+def record_reference(origin: Path, metrics: dict, *, runs: int = 1,
+                     statistic: str = 'median') -> None:
+    """Persist a metric's reference underneath *origin*.
+
+    The corpus's own script recorded a five-run median for LAPACK and, on the
+    only production path, never wrote the file at all — the hook it lived in
+    was handed a ``None`` build dir.  Recording here means the criterion
+    actually has a reference to compare against.
+    """
+    origin = Path(origin)
+    origin.mkdir(parents=True, exist_ok=True)
+    stored: dict = {}
+    path = origin / REFERENCE_JSON
+    if path.is_file():
+        try:
+            stored = json.loads(path.read_text(encoding='utf-8'))
+        except ValueError:
+            stored = {}
+    for name, value in metrics.items():
+        vals = value if isinstance(value, (list, tuple)) else [value]
+        stored[name] = {'statistic': statistic, 'runs': runs or len(vals),
+                        'value': _statistic(vals, statistic)}
+    path.write_text(json.dumps(stored, indent=2, sort_keys=True) + '\n',
+                    encoding='utf-8')
+
+
+def reference_value(origin: Path, metric: str) -> float | None:
+    """The stored reference for *metric*, or ``None`` if none was recorded."""
+    path = Path(origin) / REFERENCE_JSON
+    if not path.is_file():
+        return None
+    try:
+        stored = json.loads(path.read_text(encoding='utf-8'))
+    except ValueError:
+        return None
+    entry = stored.get(metric)
+    if isinstance(entry, dict):
+        return entry.get('value')
+    return entry if isinstance(entry, (int, float)) else None
+
+
+def compare_metric(origin: Path, metric: str, value: float, *,
+                   ratio: float) -> list[str]:
+    """Whether *value* is within *ratio* of the stored reference.
+
+    A metric with NO reference is not "fine": it is a criterion that cannot be
+    evaluated, and reporting that is the honest outcome.
+    """
+    ref = reference_value(origin, metric)
+    if ref is None:
+        return [f'metric {metric!r} has no reference under {origin} — a '
+                f'criterion with nothing to compare against was not applied']
+    if ref <= 0:
+        return [f'metric {metric!r} has a reference of {ref}, which no ratio '
+                f'can be taken against']
+    got = value / ref
+    if got > ratio:
+        return [f'metric {metric!r} is {value:.4f} against a reference of '
+                f'{ref:.4f} (ratio {got:.4f} > {ratio})']
+    return []
+
+
+def reduce_metric(root: Path, *, reduce: str, pattern: str,
+                  name: str = '') -> float:
+    """One number, reduced from lines the run's artifacts carry.
+
+    A different primitive from a value the suite prints: this is a reduction
+    OVER what the run produced (LAPACK's per-driver ``Total time used`` lines
+    live in the drivers' own logs).
+    """
+    values: list[float] = []
+    root = Path(root)
+    if not root.is_dir():
+        return 0.0
+    rx = re.compile(pattern)
+    for f in sorted(root.rglob('*')):
+        if not f.is_file():
+            continue
+        try:
+            text = f.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            continue
+        values += [float(m) for m in rx.findall(text)]
+    if reduce == 'sum':
+        return float(sum(values))
+    if reduce in ('median', 'mean'):
+        return _statistic(values, reduce)
+    raise PlanRunError(f'reduce {reduce!r} is not one this mechanism knows')
 
 
 # ── discovery ─────────────────────────────────────────────────
@@ -390,10 +642,22 @@ def _check_assertions(plan, env: Env, case: Case) -> CaseResult | None:
             if diffs:
                 return CaseResult(case.id, 'diff', 0.0,
                                   f'({len(diffs)} diffs)', diffs)
-        elif kind in ('self_report', 'field_assertion', 'suite'):
+        elif kind == 'metric':
+            got = (reduce_metric(Path(resolve(a['from'], env, case)),
+                                 reduce=a.get('reduce', 'sum'),
+                                 pattern=a['pattern'])
+                   if a.get('pattern') else a.get('value', 0.0))
+            problems = compare_metric(Path(resolve('{origin}', env, case)),
+                                      a['name'], got,
+                                      ratio=a.get('ratio', 1.10))
+            if problems:
+                return CaseResult(case.id, 'diff', 0.0,
+                                  '(' + '; '.join(problems) + ')')
+        elif kind == 'field_assertion':
             raise PlanRunError(
                 f'assertion kind {kind!r} is declared but this mechanism '
-                f'does not run it yet')
+                f'does not run it yet — a plan may not declare a criterion '
+                f'that nothing applies')
         else:
             raise PlanRunError(f'assertion kind {kind!r} is not one this '
                                f'mechanism knows')
@@ -412,8 +676,9 @@ def run(plan, env: Env) -> SuiteResult:
     env.results.mkdir(parents=True, exist_ok=True)
 
     results: list[CaseResult] = []
+    suite_stdout = ''
     if plan.run.kind == 'suite':
-        results = _run_suite(plan, env, cases)
+        results, suite_stdout = _run_suite(plan, env, cases)
     else:
         for case in cases:
             case.work.mkdir(parents=True, exist_ok=True)
@@ -428,7 +693,7 @@ def run(plan, env: Env) -> SuiteResult:
                 res.detail = f'({res.seconds:.1f}s)'
             results.append(res)
 
-    return _finish(plan, results, env)
+    return _finish(plan, results, env, suite_stdout=suite_stdout)
 
 
 def _run_suite(plan, env: Env, cases: list[Case]) -> list[CaseResult]:
@@ -446,7 +711,7 @@ def _run_suite(plan, env: Env, cases: list[Case]) -> list[CaseResult]:
                                       60))
     elapsed = time.monotonic() - started
     out = (proc.stdout or '') + (proc.stderr or '')
-    return _parse_suite(plan, out, proc.returncode, elapsed, cases)
+    return _parse_suite(plan, out, proc.returncode, elapsed, cases), out
 
 
 #: The suite runner's own per-test vocabulary, as the build systems print it.
@@ -475,8 +740,20 @@ def _parse_suite(plan, out: str, rc: int, elapsed: float,
 # ── judging ───────────────────────────────────────────────────
 
 def _finish(plan, results: list[CaseResult], env: Env,
-            captured: int = 0) -> SuiteResult:
+            captured: int = 0, suite_stdout: str = '') -> SuiteResult:
     counts = _count(results)
+
+    # The suite-level assertions judge the RUN, not a case: the corpus's own
+    # summary table is what a self-verifying corpus's verdict actually rests
+    # on, and it is read from the runner's stdout.  A failure here is reported
+    # against the suite's own id, because that is what failed to hold.
+    complaint = check_self_reports(plan, suite_stdout) if suite_stdout else []
+    if complaint:
+        results = list(results) + [
+            CaseResult(plan.target.product or 'suite', 'diff', 0.0,
+                       '(' + '; '.join(complaint) + ')')]
+        counts = _count(results)
+
     ok = _meets(plan, results, counts)
     suite = SuiteResult(results=results, counts=counts, ok=ok,
                         captured=captured)

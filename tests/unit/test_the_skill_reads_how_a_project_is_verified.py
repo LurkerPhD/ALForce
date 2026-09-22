@@ -23,6 +23,7 @@ code names a corpus; what it keys on is the shape of the declaration.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -440,3 +441,80 @@ def test_a_corpus_with_no_script_declares_NO_volatile_lines(tmp_path):
     lockstep = [a for a in v['assertions']
                 if a['kind'] == 'text_lockstep'][0]
     assert lockstep['drop'] == []
+
+
+# ── restart chains: a catalogue passed in, never a corpus name in code ──
+
+def test_no_catalogue_means_no_chains(tmp_path):
+    """A corpus without one declares no chains — the honest answer.
+
+    And the capture may not SEARCH for a catalogue: which corpus is being
+    onboarded is the caller's fact, and a search would read another corpus's
+    — the failure the declaration parameter already exists to prevent.
+    """
+    tree, proj = _tree(tmp_path), _one_per_dir_tree(tmp_path)
+
+    v = capture_verification(_proto(), tree, tree, proj)
+
+    assert v['chains'] == {}
+
+
+def test_a_catalogue_is_read_and_needs_the_cases_to_be_there(tmp_path):
+    """An entry naming a case the tree does not have is REFUSED.
+
+    Dropping it silently is the failure mode: the chain would not be formed,
+    and the case it belongs to is then judged on state that was never built —
+    which is exactly how 19 of a corpus's 132 cases reported differences.
+    """
+    tree, proj = _tree(tmp_path), _one_per_dir_tree(tmp_path)
+    facts = {'chains': {'carry': {'as': 'out'},
+                        'order': {'A01-A': ['A01-B']}}}
+
+    with pytest.raises(ValueError, match='does not have'):
+        capture_verification(_proto(), tree, tree, proj, facts=facts)
+
+
+def test_the_catalogue_names_which_artifact_is_handed_forward(tmp_path):
+    """The carry rule travels with the table: order alone is half a chain."""
+    tree, proj = _tree(tmp_path), _one_per_dir_tree(tmp_path)
+    # The fixture's own cases: a catalogue about cases the tree does not have
+    # is refused (pinned above), so this one names what is there.
+    facts = {'chains': {'carry': {'as': 'sof1'},
+                        'order': {'D02-01-1A': ['D01-00-0A']}}}
+
+    v = capture_verification(_proto(), tree, tree, proj, facts=facts)
+
+    assert v['chains']['carry'] == {'as': 'sof1'}
+    assert v['chains']['order'] == {'D02-01-1A': ['D01-00-0A']}
+
+
+def test_the_generic_module_names_no_corpus(tmp_path):
+    """The catalogue's OWN data lives with the corpus, not in the extractor.
+
+    Measured: the table was first written into this module, and every capture
+    of every corpus then failed with "the restart catalogue names cases this
+    corpus does not have" — one corpus's facts firing for all of them.
+    """
+    import ast
+    from pathlib import Path as _P
+    src = _P(__file__).resolve().parents[2] / 'scripts_v2' / 'onboard' / 'extract.py'
+    tree = ast.parse(src.read_text())
+    # A docstring explaining a past defect may name the corpus it was measured
+    # on — that is documentation.  What must not exist is a corpus name in an
+    # EXPRESSION, which is what a dispatch branch or a defaulted table is made
+    # of, so docstrings are excluded exactly as the benchmark-contract guard
+    # excludes them.
+    docs = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.ClassDef)):
+            body = getattr(node, 'body', None)
+            if body and isinstance(body[0], ast.Expr) \
+                    and isinstance(body[0].value, ast.Constant) \
+                    and isinstance(body[0].value.value, str):
+                docs.add(id(body[0].value))
+    bad = [(n.lineno, n.value[:60]) for n in ast.walk(tree)
+           if isinstance(n, ast.Constant) and isinstance(n.value, str)
+           and id(n) not in docs
+           and re.search(r'nastran|mystran|lapack', n.value, re.I)]
+    assert not bad, f'the extractor names a corpus: {bad}'

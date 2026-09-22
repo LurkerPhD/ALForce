@@ -1,0 +1,112 @@
+{
+  "_comment": "What the reference harness knows about this corpus that its tree does not state in a machine-readable form.  CATALOGUED BY HAND and passed to the capture explicitly; see _chains_from and _staging_for in scripts_v2/onboard/extract.py.",
+  "chains": {
+    "_comment": "Cases that must run before a case that restarts from another, in order.  CATALOGUED BY HAND from the corpus's own demonstration notes; it is NOT derivable from the corpus tree \u2014 id succession, shipped restart state, prose and archive membership were each measured and none reproduces it.  See _chains_from in scripts_v2/onboard/extract.py.",
+    "carry": {
+      "as": "sof1"
+    },
+    "order": {
+      "D01-01-1B": [
+        "D01-01-1A"
+      ],
+      "D01-01-1C": [
+        "D01-01-1A",
+        "D01-01-1B"
+      ],
+      "D01-02-1B": [
+        "D01-02-1A"
+      ],
+      "D02-02-2A": [
+        "D02-02-1A"
+      ],
+      "D02-02-3A": [
+        "D02-02-1A",
+        "D02-02-2A"
+      ],
+      "D02-02-4A": [
+        "D02-02-1A",
+        "D02-02-2A",
+        "D02-02-3A"
+      ],
+      "D02-02-5A": [
+        "D02-02-1A",
+        "D02-02-2A",
+        "D02-02-3A",
+        "D02-02-4A"
+      ],
+      "D02-02-6A": [
+        "D02-02-1A",
+        "D02-02-2A",
+        "D02-02-3A",
+        "D02-02-4A",
+        "D02-02-5A"
+      ],
+      "D02-02-7A": [
+        "D02-02-1A",
+        "D02-02-2A",
+        "D02-02-3A",
+        "D02-02-4A",
+        "D02-02-5A",
+        "D02-02-6A"
+      ],
+      "D02-03-2A": [
+        "D02-03-1A"
+      ],
+      "D02-03-3A": [
+        "D02-03-1A",
+        "D02-03-2A"
+      ],
+      "D02-03-4A": [
+        "D02-03-1A",
+        "D02-03-2A",
+        "D02-03-3A"
+      ],
+      "D02-03-5A": [
+        "D02-03-1A",
+        "D02-03-2A",
+        "D02-03-3A",
+        "D02-03-4A"
+      ],
+      "D02-03-6A": [
+        "D02-03-1A",
+        "D02-03-2A",
+        "D02-03-3A",
+        "D02-03-4A",
+        "D02-03-5A"
+      ],
+      "D11-01-1B": [
+        "D11-01-1A"
+      ],
+      "T03-11-1B": [
+        "T03-11-1A"
+      ],
+      "T03-12-1B": [
+        "T03-12-1A"
+      ],
+      "T03-12-1C": [
+        "T03-12-1A"
+      ],
+      "T04-02-1B": [
+        "T04-02-1A"
+      ]
+    }
+  },
+  "preparation": {
+    "_comment": "Read from the corpus's own tree and config: the resource directory it symlinks in, the config whose scratch path must be redirected, and the environment its programs are run with.",
+    "alias_upper": true,
+    "config_env": "NASTRANCFG",
+    "config_glob": "nastran.nml",
+    "env": {
+      "GFORTRAN_ERROR_BACKTRACE": "0"
+    },
+    "home_env": "NASTRANHOME",
+    "resource_dir": "dmap",
+    "scratch_subdir": "scratch",
+    "substitutions": [
+      [
+        "dircty = 'scratch'",
+        "dircty = '{case_id}/scratch'"
+      ]
+    ]
+  }
+}

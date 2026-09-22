@@ -1563,7 +1563,8 @@ _CASE_DIR_NAMES = ('verification', 'Verification', 'tests/cases')
 def capture_verification(proto: Protocol, build: Path | str,
                          tree_root: Path | str,
                          project_root: Path | str | None = None,
-                         declaration: Path | str | None = None) -> dict:
+                         declaration: Path | str | None = None,
+                         facts: Path | str | dict | None = None) -> dict:
     """How this project declares that a run of it was CORRECT.
 
     The build half of onboarding asks the build system what it would do; this
@@ -1599,13 +1600,15 @@ def capture_verification(proto: Protocol, build: Path | str,
     proj = Path(project_root).resolve() if project_root else build.parent
 
     rules = _corpus_rules(Path(declaration)) if declaration else {}
+    if isinstance(facts, (str, Path)):
+        facts = json.loads(Path(facts).read_text(encoding='utf-8'))
     if proto.tests:
         return _verification_from_registry(proto, build, root, rules)
     found = _locate(proj, (_find_case_lists, _find_case_dirs))
     if found is not None:
         if found.is_dir():
             return _verification_from_case_dirs(proto, found, build, root,
-                                                rules, proj)
+                                                rules, proj, facts)
         return _verification_from_case_list(proto, found, build, root, rules)
     raise ValueError(
         f'{proj} declares no way to verify a run: no registered tests, no '
@@ -2040,99 +2043,11 @@ def _case_decks(cases_file: Path, sample: str) -> list[str]:
 
 
 
-#: The cases that must run before a case that RESTARTS from another,
-#: in order, as the corpus's own catalogue states it.
-#: Hand-kept, and provenance says so.  See `_chains_for`.
-NASTRAN_RESTART_CHAINS = {
-    "D02-02-2A": [
-        "D02-02-1A"
-    ],
-    "D02-02-3A": [
-        "D02-02-1A",
-        "D02-02-2A"
-    ],
-    "D02-02-4A": [
-        "D02-02-1A",
-        "D02-02-2A",
-        "D02-02-3A"
-    ],
-    "D02-02-5A": [
-        "D02-02-1A",
-        "D02-02-2A",
-        "D02-02-3A",
-        "D02-02-4A"
-    ],
-    "D02-02-6A": [
-        "D02-02-1A",
-        "D02-02-2A",
-        "D02-02-3A",
-        "D02-02-4A",
-        "D02-02-5A"
-    ],
-    "D02-02-7A": [
-        "D02-02-1A",
-        "D02-02-2A",
-        "D02-02-3A",
-        "D02-02-4A",
-        "D02-02-5A",
-        "D02-02-6A"
-    ],
-    "D02-03-2A": [
-        "D02-03-1A"
-    ],
-    "D02-03-3A": [
-        "D02-03-1A",
-        "D02-03-2A"
-    ],
-    "D02-03-4A": [
-        "D02-03-1A",
-        "D02-03-2A",
-        "D02-03-3A"
-    ],
-    "D02-03-5A": [
-        "D02-03-1A",
-        "D02-03-2A",
-        "D02-03-3A",
-        "D02-03-4A"
-    ],
-    "D02-03-6A": [
-        "D02-03-1A",
-        "D02-03-2A",
-        "D02-03-3A",
-        "D02-03-4A",
-        "D02-03-5A"
-    ],
-    "D01-01-1B": [
-        "D01-01-1A"
-    ],
-    "D01-01-1C": [
-        "D01-01-1A",
-        "D01-01-1B"
-    ],
-    "D01-02-1B": [
-        "D01-02-1A"
-    ],
-    "D11-01-1B": [
-        "D11-01-1A"
-    ],
-    "T03-11-1B": [
-        "T03-11-1A"
-    ],
-    "T03-12-1B": [
-        "T03-12-1A"
-    ],
-    "T03-12-1C": [
-        "T03-12-1A"
-    ],
-    "T04-02-1B": [
-        "T04-02-1A"
-    ]
-}
 
 
 
-def _chains_for(case_dir: Path) -> dict:
-    """The corpus's restart chains, and where they came from.
+def _chains_from(case_dir: Path, facts: dict | None) -> dict:
+    """The corpus's restart chains, read from the catalogue it is given.
 
     A restart chain is the one acceptance fact this repo cannot extract from
     its corpus.  Four candidate derivations were tried and MEASURED against
@@ -2150,89 +2065,112 @@ def _chains_for(case_dir: Path) -> dict:
     * ``verification/Archive/inp/`` membership — true of all 132 directories.
       No information.
 
-    So the table travels as CATALOGUED DATA, with the provenance recorded in
-    the plan rather than left for a reader to assume it was derived.  The
-    alternative — fitting a rule to these 19 rows — passes today and breaks
-    on the corpus's next case, which is the failure mode §5 of AGENTS.md
-    names.
+    So it travels as CATALOGUED DATA, and the catalogue is passed IN for the
+    same reason *declaration* is: only the caller knows which corpus it is
+    onboarding, and a search for one would find another's.  A corpus with no
+    catalogue declares no chains — which is the honest answer, not a
+    fallback — and the plan says whose data it is via `provenance`.
 
-    Returns ``{}`` for a corpus whose tree has no such catalogue.
+    An entry naming a case this tree does not have is REFUSED rather than
+    dropped: a dropped chain is a case judged without the state it needs.
     """
-    chains = {k: list(v) for k, v in NASTRAN_RESTART_CHAINS.items()
+    raw = (facts or {}).get('chains') or {}
+    table = raw.get('order') or {}
+    if not table:
+        return {}
+    chains = {k: list(v) for k, v in table.items()
               if (case_dir / k).is_dir()
               and all((case_dir / d).is_dir() for d in v)}
-    if len(chains) != len(NASTRAN_RESTART_CHAINS):
-        # A catalogue entry naming a case this tree does not have is a
-        # declaration that has drifted from the corpus — refused rather than
-        # silently dropped, because a dropped chain is a case judged without
-        # the state it needs.
-        missing = sorted(set(NASTRAN_RESTART_CHAINS) - set(chains))
+    if len(chains) != len(table):
         raise ValueError(
             f'the restart catalogue names cases this corpus does not have: '
-            f'{missing}.  A chain that cannot be formed is a case that will '
-            f'be judged on state that was never built.')
-    if not chains:
-        return {}
-    return {
-        'order': chains,
-        'carry': {'as': 'sof1'},
-        'provenance': (
-            'catalogued by hand from the corpus\'s demonstration notes; it is '
-            'NOT derivable from the corpus tree — id succession, shipped '
-            'restart state, prose and archive membership were each measured '
-            'and none reproduces it'),
-    }
+            f'{sorted(set(table) - set(chains))}.  A chain that '
+            f'cannot be formed is a case that will be judged on state that '
+            f'was never built.')
+    return {'order': chains, **({'carry': raw['carry']} if raw.get('carry') else {}),
+            'provenance': raw.get('_comment', 'catalogued by hand')}
 
 
-def _staging_for(proj: Path, case_dir: Path, root: Path) -> list[dict]:
-    """The preparation the corpus needs in order to RUN, read from its tree.
+def _staging_facts(facts: dict | None) -> dict:
+    """The corpus's own description of what its programs need in order to RUN.
 
-    Only what the tree declares is captured.  A corpus that ships a program
-    config whose scratch directory must be redirected, and a resource
-    directory its program looks for through an environment variable, has
-    those facts IN the files it ships — so they are read from there rather
-    than typed.
+    Read from the corpus's declaration rather than typed here, for the reason
+    the whole capture exists: the names of a corpus's environment variables,
+    its program config, and the text inside that config are facts about THAT
+    corpus.  Measured without them, a program exits 0 and writes nothing, and
+    every case reports "no output" — which reads as a broken transpiler.
 
-    Measured on NASTRAN: without this, the program exits 0 and writes
-    nothing, and all 132 cases report "no output" — which reads as a broken
-    transpiler and is a missing preparation.
+    A corpus that declares none gets none: an empty value is a plan that
+    stages nothing, which is the honest answer rather than a fallback.
     """
-    ops: list[dict] = []
-    # A program config that names a scratch directory: redirect it into the
-    # per-run home, so the corpus's own tree is never written into.
-    configs = [f for f in sorted(proj.rglob('*.nml')) if f.is_file()]
-    dmaps = [d for d in proj.rglob('dmap') if d.is_dir()]
-    if not configs and not dmaps:
-        return ops
+    return (facts or {}).get('preparation') or {}
 
-    ops.append({'op': 'env', 'name': 'NASTRANHOME', 'value': '{home}'})
-    if dmaps:
-        ops.append({'op': 'symlink', 'link': '{home}/dmap',
-                    'target': str(dmaps[0].resolve())})
-    # The scratch subdirectory is named per case, so two cases cannot share
-    # one program's intermediate state.
-    ops.append({'op': 'mkdir', 'path': '{home}/{case_id}/scratch'})
-    if configs:
-        ops.append({'op': 'env', 'name': 'NASTRANCFG',
+
+def _staging_for(proj: Path, case_dir: Path, root: Path,
+                 facts: dict | None = None) -> list[dict]:
+    """The preparation ops the corpus's declaration calls for.
+
+    The SEARCH is generic — the corpus's own tree says where the resources
+    are — while the NAMES are the corpus's.  A declaration that names a
+    resource the tree does not have is refused rather than skipped: a missing
+    resource is a program that cannot run, and a run that cannot start must
+    not report a difference as if it had.
+    """
+    spec = _staging_facts(facts)
+    if not spec:
+        return []
+    ops: list[dict] = []
+    home = spec.get('home_env')
+    if home:
+        ops.append({'op': 'env', 'name': home, 'value': '{home}'})
+    resource = spec.get('resource_dir')
+    if resource:
+        found = [d for d in proj.rglob(resource) if d.is_dir()]
+        if not found:
+            raise ValueError(
+                f'the corpus declares a resource directory {resource!r} that '
+                f'its tree does not have under {proj} — a program that looks '
+                f'for it cannot run.')
+        ops.append({'op': 'symlink', 'link': '{home}/' + resource,
+                    'target': str(found[0].resolve())})
+    scratch = spec.get('scratch_subdir')
+    if scratch:
+        # Named per case, so two cases cannot share one program's
+        # intermediate state.
+        ops.append({'op': 'mkdir', 'path': '{home}/{case_id}/' + scratch})
+    config_env = spec.get('config_env')
+    configs = []
+    if config_env or spec.get('substitutions'):
+        glob = spec.get('config_glob')
+        if not glob:
+            raise ValueError(
+                'the corpus declares a config environment variable or a '
+                'substitution but no config_glob, so there is no file to '
+                'find it in')
+        configs = [f for f in sorted(proj.rglob(glob)) if f.is_file()]
+        if not configs:
+            raise ValueError(
+                f'the corpus declares a config file {glob!r}, which its tree '
+                f'does not have under {proj}')
+    if config_env:
+        ops.append({'op': 'env', 'name': config_env,
                     'value': str(configs[0].resolve())})
+    if spec.get('substitutions'):
         ops.append({'op': 'substitute', 'from': str(configs[0]),
                     'to': '{work}/' + configs[0].name, 'required': True,
-                    'replace': [["dircty = 'scratch'",
-                                 "dircty = '{case_id}/scratch'"]]})
-    ops.append({'op': 'env', 'name': 'GFORTRAN_ERROR_BACKTRACE', 'value': '0'})
-    # Some of the corpus's own files are opened under their UPPERCASE
-    # spelling — measured: it ships `rscards` and opens `RSCARDS`, and
-    # without the alias the restart reads nothing while reporting no error of
-    # its own.  Read from the corpus's tree rather than assumed: the names
-    # that need it are in its files.
-    if any(f.name != f.name.upper() for f in case_dir.rglob('*') if f.is_file()):
+                    'replace': spec['substitutions']})
+    for name, value in sorted((spec.get('env') or {}).items()):
+        ops.append({'op': 'env', 'name': name, 'value': str(value)})
+    if spec.get('alias_upper'):
         ops.append({'op': 'alias', 'in': '{work}'})
     return ops
+
 
 def _verification_from_case_dirs(proto: Protocol, case_dir: Path,
                                  build: Path, root: Path,
                                  rules: dict | None = None,
-                                 proj_root_of: Path | None = None) -> dict:
+                                 proj_root_of: Path | None = None,
+                                 facts: dict | None = None) -> dict:
     """One directory per case, staged whole.
 
     The directory is staged rather than the input alone, because a case's
@@ -2275,11 +2213,11 @@ def _verification_from_case_dirs(proto: Protocol, case_dir: Path,
                   'skip_without_input': skip_missing},
         'inputs': {'from': 'case_dir',
                    'exclude_suffix': ['.out', '.sof1', '.txt']},
-        'chains': _chains_for(case_dir),
+        'chains': _chains_from(case_dir, facts),
         # The corpus's own preparation, read from its tree: what the program
         # needs in order to RUN.  Captured rather than assumed — measured
         # without it, the program exits 0 and writes NOTHING.
-        'staging': _staging_for(proj_root_of, case_dir, root),
+        'staging': _staging_for(proj_root_of, case_dir, root, facts),
         'run': {'kind': 'process',
                 'argv': ['{target}', '{input.name}'], 'cwd': '{work}',
                 'exit_accept': [0, 2], 'case_timeout_s': 300},

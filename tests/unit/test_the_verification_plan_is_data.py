@@ -218,3 +218,45 @@ def test_a_plan_is_readable_by_a_consumer_that_knows_only_json(tmp_path: Path):
     d = json.loads(p.read_text())
     assert d['target'] == {'kind': 'product', 'product': 'nastran'}
     assert d['run']['exit_accept'] == [0, 2]
+
+
+# ── restart chains: order AND handover ────────────────────────
+
+def test_a_chain_with_no_carry_rule_is_refused():
+    """A shared work directory is half of it; the handover is the other half.
+
+    Measured on NASTRAN: its SOF subsystem looks for the restart state under
+    the CURRENT case's own name, so prerequisites that run in one directory
+    and hand nothing forward reproduce exactly the 19 failures the chains
+    exist to fix.  A plan that declares the first half and not the second is
+    a plan that does not run.
+    """
+    bad = _plan(chains={'order': {'c': ['a', 'b']}}).problems()
+    assert any('carry' in p for p in bad), bad
+
+
+def test_a_carry_rule_naming_an_artifact_that_does_not_exist_is_refused():
+    """The carried file IS one of the plan's produced artifacts.
+
+    Naming it by a raw suffix instead would let the plan and the artifacts
+    disagree about what is being handed forward, silently.
+    """
+    bad = _plan(chains={'order': {'c': ['a']},
+                        'carry': {'as': 'sof1'}}).problems()
+    assert any('sof1' in p for p in bad), bad
+
+
+def test_a_declared_chain_is_accepted_and_survives_a_round_trip():
+    plan = _plan(chains={'order': {'c': ['a', 'b']}, 'carry': {'as': 'out'}})
+    assert plan.problems() == []
+
+    again = VerificationPlan.from_json(plan.to_json())
+    assert again.chains == {'order': {'c': ['a', 'b']},
+                            'carry': {'as': 'out'}}
+    assert again.problems() == []
+
+
+def test_a_case_that_is_its_own_prerequisite_is_refused():
+    bad = _plan(chains={'order': {'c': ['c']},
+                        'carry': {'as': 'out'}}).problems()
+    assert any('itself' in p for p in bad), bad

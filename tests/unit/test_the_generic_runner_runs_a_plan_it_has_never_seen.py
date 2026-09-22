@@ -636,3 +636,129 @@ def test_an_operation_the_mechanism_does_not_perform_is_refused(tmp_path):
 
     with pytest.raises(bench_suite.PlanRunError, match='reboot'):
         bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
+
+
+# ── restart chains ────────────────────────────────────────────
+
+#: A program that records the order it ran in, and hands a `.sof1` forward
+#: when one was carried to it — the shape NASTRAN's SOF subsystem has.
+_CHAIN_TARGET = """\
+#!/bin/sh
+set -e
+in="$1"; out="$2"
+stem=$(basename "$in" .in)
+echo "ran $stem" >> "$(dirname "$out")/order.txt"
+if [ -f "$stem.sof1" ]; then
+  cat "$stem.sof1" >> "$stem.seen"
+fi
+printf 'STATE-%s\\n' "$stem" > "$stem.sof1"
+printf 'VALUE 1.0\\n' > "$out"
+"""
+
+
+def _chain_corpus(tmp_path: Path, names=('a', 'b', 'c')):
+    tree = tmp_path / 'build'
+    (tree / 'bin').mkdir(parents=True)
+    runner = tree / 'bin' / 'runner'
+    runner.write_text(_CHAIN_TARGET)
+    runner.chmod(0o755)
+    cases = tmp_path / 'cases'
+    cases.mkdir(parents=True)
+    origin = tmp_path / 'origin'
+    (origin / 'cases').mkdir(parents=True)
+    for n in names:
+        (cases / f'{n}.in').write_text('GOOD\n')
+        (origin / 'cases' / f'{n}.in.out').write_text('VALUE 1.0\n')
+    return tree, origin, cases
+
+
+def _chain_plan(tree: Path, cases_dir: Path, order, **over):
+    return _plan(tree, cases_dir,
+                 chains={'order': order, 'carry': {'as': 'sof1'}},
+                 produced=({'name': '{work}/{input.stem}.out', 'as': 'out'},
+                           {'name': '{work}/{input.stem}.sof1', 'as': 'sof1'},
+                           {'name': '{work}/order.txt', 'as': 'order'}),
+                 **over)
+
+
+def test_a_chained_case_runs_its_prerequisites_FIRST(tmp_path):
+    """NASTRAN's restart chains: a case needs its prerequisites' state.
+
+    Measured on the real corpus: exactly the 19 chain members failed (of 132)
+    while everything else passed — 113 PASS / 19 FAIL.
+    """
+    tree, origin, cases = _chain_corpus(tmp_path)
+    plan = _chain_plan(tree, cases, {'c': ['a', 'b']})
+
+    res = bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
+
+    order = (tmp_path / 'results' / 'work' / 'chain_c' / 'order.txt').read_text()
+    assert order.split() == ['ran', 'a', 'ran', 'b', 'ran', 'c']
+    assert res.ok
+
+
+def test_the_chain_shares_one_work_directory(tmp_path):
+    """The prerequisites and the final case must NOT be split.
+
+    NASTRAN's SOF subsystem creates interconnected database files (POOL,
+    ``.sof1``) that have to reside in the same working directory; running the
+    prerequisites separately breaks the database linkage.
+    """
+    tree, origin, cases = _chain_corpus(tmp_path)
+    plan = _chain_plan(tree, cases, {'c': ['a', 'b']})
+
+    bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
+
+    chain = tmp_path / 'results' / 'work' / 'chain_c'
+    assert (chain / 'order.txt').is_file()
+    assert not (tmp_path / 'results' / 'work' / 'a').exists()
+
+
+def test_the_state_is_CARRIED_forward_under_the_next_stem(tmp_path):
+    """``<prev>.sof1`` is copied to ``<next>.sof1`` before the next run.
+
+    NASTRAN's SOF subsystem looks for a file named after the CURRENT input's
+    stem, so a state carried forward under its old name is not found — the
+    case runs, produces nothing useful, and reports a difference.
+    """
+    tree, origin, cases = _chain_corpus(tmp_path)
+    plan = _chain_plan(tree, cases, {'c': ['a', 'b']})
+
+    bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
+
+    chain = tmp_path / 'results' / 'work' / 'chain_c'
+    # b saw a's state (carried to b.sof1) …
+    assert (chain / 'b.seen').read_text().strip() == 'STATE-a'
+    # … and c saw b's (carried to c.sof1).
+    assert (chain / 'c.seen').read_text().strip() == 'STATE-b'
+
+
+def test_only_the_FINAL_case_is_judged(tmp_path):
+    """A prerequisite's own output is scaffolding, not a verdict.
+
+    NASTRAN's own chain runner judges the final test only; judging a
+    prerequisite would report a difference against a golden that describes a
+    different deck.
+    """
+    tree, origin, cases = _chain_corpus(tmp_path)
+    plan = _chain_plan(tree, cases, {'c': ['a', 'b']})
+
+    res = bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
+
+    assert [r.id for r in res.results] == ['a', 'b', 'c']
+    assert [r.verdict for r in res.results] == ['pass', 'pass', 'pass']
+    # a and b have no golden of their own here; they are not compared.
+    assert res.counts.diff == 0
+
+
+def test_a_FAILING_prerequisite_fails_the_chain(tmp_path):
+    """The final case never runs on state that was never built."""
+    tree, origin, cases = _chain_corpus(tmp_path)
+    plan = _chain_plan(tree, cases, {'c': ['a', 'b']}, run=Run(
+        kind='process', argv=('sh', '-c', 'exit 4'), cwd='{work}',
+        exit_accept=(0,), case_timeout_s=5))
+
+    res = bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
+
+    assert not res.ok
+    assert res.counts.crash >= 1

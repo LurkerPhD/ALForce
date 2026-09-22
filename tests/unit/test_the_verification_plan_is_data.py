@@ -302,3 +302,85 @@ def test_the_declaration_is_READ_never_imported():
     assert not bad, (
         f'extract.py imports a module to read a declaration (lines {bad}); a '
         'declaration is data, and code must not be executed to read it')
+
+
+# ── the template the skill fills in ───────────────────────────
+
+def _template() -> dict:
+    import json
+    from pathlib import Path
+    return json.loads(
+        (Path(__file__).resolve().parents[2] / '.github' / 'skills'
+         / 'onboard-corpus' / 'reference'
+         / 'verification-plan-template.json').read_text())
+
+
+def _without_prose(node):
+    """The template with every ``_``-prefixed key removed, recursively.
+
+    ``_README`` and its siblings are the annotations; every other key is the
+    plan.  What is left must be a plan the mechanism ACCEPTS, which is the
+    only way an annotated template can be trusted: a shape a reader would
+    copy but `problems()` refuses is worse than no template.
+    """
+    if isinstance(node, dict):
+        return {k: _without_prose(v) for k, v in node.items()
+                if not k.startswith('_')}
+    if isinstance(node, list):
+        return [_without_prose(x) for x in node]
+    return node
+
+
+def test_the_template_is_a_plan_the_mechanism_ACCEPTS():
+    """The skill's job is to fill this in, so it must be an accepted plan.
+
+    Annotated, and every annotation is a `_`-prefixed key that the schema
+    ignores.  Stripping them leaves a plan — and it has to be one that
+    `problems()` passes, because a template whose shape is refused teaches
+    the skill a shape it will have to unlearn.
+    """
+    plan = _without_prose(_template())
+
+    assert VerificationPlan.from_json(plan).problems() == []
+
+
+def test_the_template_NAMES_no_corpus():
+    """It is the shape of a plan, not any corpus's plan.
+
+    A template naming a corpus is one a reader copies the corpus's facts out
+    of — and the mechanism would then be carrying that corpus's numbers,
+    which is the whole thing the plan exists to stop.
+    """
+    import re
+    text = json.dumps(_template())
+    found = re.findall(r'\b(nastran|mystran|lapack)\b', text, re.I)
+    assert not found, (
+        f'the template names a corpus ({sorted(set(found))}); it must '
+        'describe the SHAPE, with placeholders')
+
+
+def test_every_section_carries_its_own_annotation():
+    """Every top-level section explains itself.
+
+    The protocol template's convention, and load-bearing here: the value of a
+    field like `atol` is a measurement only its project can make, so what the
+    skill needs is not the example but the reason.
+    """
+    tmpl = _template()
+    # `provenance` and `comment` are free text: their VALUE is the guidance,
+    # so they are required to be non-empty rather than to have a sibling.
+    free_text = {'provenance', 'comment'}
+
+    def annotated(value) -> bool:
+        # Either a sibling `_<section>`, or a `_`-key inside it — the two
+        # conventions the protocol template already uses.
+        return (isinstance(value, dict)
+                and any(kk.startswith('_') for kk in value))
+
+    missing = [k for k, v in tmpl.items()
+               if not k.startswith('_') and k not in free_text
+               and not annotated(v)
+               and f'_{k}' not in tmpl]
+    empty = [k for k in free_text if not (tmpl.get(k) or '').strip()]
+    assert not missing, f'sections with no annotation: {missing}'
+    assert not empty, f'free-text fields left empty: {empty}'

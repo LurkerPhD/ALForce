@@ -255,6 +255,36 @@ produced by the SAME onboarding pass and committed the same way (gzipped,
 expanded on use).  It is one mechanism for every project, so getting it right
 is the same kind of work as the protocol and getting it wrong costs the same.
 
+**`reference/verification-plan-template.json` is the shape to fill in.**  It is
+an annotated plan: every section carries a `_README` explaining what the field
+means, what the project must declare for it, and what was MEASURED when it was
+got wrong — read it before filling anything, because a field like `atol` is a
+measurement only this project can make.  Stripping every `_`-prefixed key
+leaves a plan `problems()` accepts, and a test pins that, so the template
+cannot teach a shape the mechanism refuses.
+
+**The deliverable is the filled-in JSON.**  Two ways to produce it, in this
+order of preference:
+
+1. **Extract it.**  `scripts_v2/onboard/extract.py` implements the reading of
+   all three case shapes, the record layout, the comparison rules and the
+   preparation facts — the call is in "Running it" below.  Extend it when the
+   project declares something it does not yet read: an extractor that reads
+   the project's own declaration is the whole point, and a value typed by hand
+   is a value nobody can re-derive.
+2. **Write it, then PROVE it.**  When the project's declaration has a shape the
+   extractor cannot read, fill the template in directly — and then make the
+   proof: `VerificationPlan.problems()` must return `[]`, and
+   `python3 -m scripts_v2.edd.bench_cli <build tree>` must give the same
+   verdict the project's own benchmark gives.  A plan that merely loads is not
+   a plan that judges.
+
+Either way the facts that are NOT derivable from the tree — a restart chain,
+the preparation a program needs in order to run — go in the project's own
+facts file beside its other onboarding inputs
+(`scripts_v2/util/corpus_setup/facts_<project>.json`), passed IN to the
+capture, with `_comment` recording where each came from.
+
 **Ask the project how it says a run is correct — do not infer it from the
 outputs.**  Three declarations exist in practice, and they are told apart by
 what the project HAS, never by its name:

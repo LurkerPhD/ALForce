@@ -305,7 +305,8 @@ If `f2c_state.json` becomes corrupted, the only valid fix is to delete it and le
 - Do not relax timeout thresholds (`--timeout`, `--max-test-time`, benchmark timeouts).
 - Do not weaken PASS criteria (e.g., accepting TIMEOUT or DIFF as "good enough").
 - Do not change benchmark or test infrastructure parameters without explicit authorization.
-- NASTRAN benchmark must always show `PASS: 129, FAIL: 0` — no exceptions.
+- NASTRAN benchmark must always show `FAIL: 0` and `TOTAL: 132` (measured;
+  see below why the number moved off 129) — no exceptions.
 - If a constraint seems overly strict, ask the author rather than assuming it can be relaxed.
 
 ## 10. TDD-Driven: No Change Without a Failing Test Case
@@ -671,8 +672,20 @@ Each layer has its own skill definition in `.github/skills/`.
 
 ### NASTRAN Benchmark Criterion
 
-The NASTRAN benchmark must always show `PASS: 129, FAIL: 0` — no exceptions.
-Do not relax timeouts or accept TIMEOUT/DIFF as "good enough."
+The NASTRAN benchmark must always show `FAIL: 0`, with `TOTAL` equal to the
+number of cases the plan discovers — 132 as measured, and NOT pinned as a
+literal. Do not relax timeouts or accept TIMEOUT/DIFF as "good enough."
+
+**Why the number moved off 129.** The acceptance moved from three per-corpus
+Python scripts to a data-driven plan (`build_<corpus>/verification_plan.json`,
+schema in `src/verification_plan.py`, one mechanism in
+`scripts_v2/edd/bench_suite.py`). The old scripts counted cases they could
+form a run for; the plan discovers every case the corpus declares
+(`verification/` minus `Archive` = 132) and REFUSES a case it cannot run
+rather than skipping it. That is strictly more cases judged, not a relaxed
+criterion — which is why the invariant is now `FAIL: 0` plus
+`TOTAL == discovered`, and why pinning 129 would have hidden the recovery of
+the 19 restart-chain members and the 3 cases that had been silently skipped.
 
 ### Efficiency Criterion — `all_pass` Is a Rolling Baseline
 

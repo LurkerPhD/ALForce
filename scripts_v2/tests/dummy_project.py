@@ -223,8 +223,8 @@ def generate_dummy_project(
     (origin / "bin").mkdir(parents=True, exist_ok=True)
     (origin / "bin" / "dummy").write_text('#!/bin/sh\nexit 0\n')
 
-    benchmark_script = root / "dummy_benchmark.py"
-    benchmark_script.write_text(
+    runner = root / "dummy_benchmark.py"
+    runner.write_text(
         "#!/usr/bin/env python3\n"
         "import argparse\n"
         "import sys\n"
@@ -284,7 +284,7 @@ def generate_dummy_project(
         "inputs": {"from": "input_only"},
         "staging": [],
         "run": {"kind": "process",
-                "argv": ["python3", str(benchmark_script), "-x", "{target}"],
+                "argv": ["python3", str(runner), "-x", "{target}"],
                 "cwd": "{work}", "exit_accept": [0], "case_timeout_s": 60},
         "produced": [],
         "golden": {"source": "none", "root": "{origin}", "path": "",
@@ -315,7 +315,6 @@ def generate_dummy_project(
         "source_dir": source_dir,
         "cpp_dir": cpp_dir,
         "protocol": root / "protocol.json",
-        "benchmark_script": benchmark_script,
         "fix_script": fix_script,
         "faults": root / "dummy_faults.json",
     }

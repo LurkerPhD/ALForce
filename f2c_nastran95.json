@@ -12,7 +12,6 @@
     "-falign-functions=64"
   ],
   "setup_script": "scripts_v2/util/corpus_setup/setup_nastran95.py",
-  "benchmark_script": ".github/skills/nastran95-benchmark/scripts/benchmark.py",
   "include_dirs": [
     "benchmarks/NASTRAN-95/source/mis",
     "benchmarks/NASTRAN-95/source/mds",

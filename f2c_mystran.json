@@ -21,7 +21,6 @@
     ]
   ],
   "setup_script": "scripts_v2/util/corpus_setup/setup_mystran.py",
-  "benchmark_script": ".github/skills/mystran-benchmark/scripts/benchmark_mystran.py",
   "include_dirs": [
     "benchmarks/MYSTRAN/Source/INCLUDE",
     "benchmarks/MYSTRAN/Source/Modules",

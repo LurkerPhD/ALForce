@@ -11,7 +11,6 @@
     "-falign-functions=64"
   ],
   "setup_script": "scripts_v2/util/corpus_setup/setup_lapack.py",
-  "benchmark_script": ".github/skills/lapack-benchmark/scripts/benchmark_lapack.py",
   "target_dir": "build_lapack",
   "origin_instance": "origin_release"
 }

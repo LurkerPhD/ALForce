@@ -155,67 +155,39 @@ def run_exe(path: str, timeout: int = 60, expect: int = 0) -> tuple[bool, str]:
 
 # ═══════════════════════════════════════════════════════════════════
 #  Output filtering & fuzzy numerical comparison
-#  (aligned with benchmark.py)
+#
+#  Delegated to scripts_v2/edd/compare.py.  This WAS the third copy of an
+#  algorithm that also lived in nastran95-benchmark/scripts/benchmark.py and
+#  mystran-benchmark/scripts/benchmark_mystran.py — this file's own comment
+#  said "aligned with benchmark.py", which is how a copy announces itself.
+#  The primitives are identical; only the volatile-line lists differ, and
+#  that is now an argument.  See
+#  tests/unit/test_the_comparison_matches_the_scripts_it_replaces.py.
+#
+#  The wrappers stay because CTest calls this file by path and because the
+#  names are this module's own: `filter_lines` takes LINES here, not text.
 # ═══════════════════════════════════════════════════════════════════
 
-_FILTER_PATTERNS = [
-    r'^\s*$',
-]
+# This file runs as a SCRIPT (CTest invokes it by path), so the package
+# holding the shared primitives is not on sys.path yet.
+sys.path.insert(0, os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')))
 
-_FILTERS = [re.compile(p) for p in _FILTER_PATTERNS]
+from edd.compare import lockstep, normalize  # noqa: E402
+
 
 def filter_lines(lines):
     """Strip noise lines; normalise whitespace."""
-    out = []
-    for line in lines:
-        s = line.rstrip('\n').rstrip()
-        if not s:
-            continue
-        if any(flt.search(s) for flt in _FILTERS):
-            continue
-        out.append(re.sub(r'\s+', ' ', s))
-    return out
+    return normalize(''.join(lines), drop=())
 
-_FLOAT_RE = re.compile(r'[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?|[-+]?\d*\.?\d+')
-
-def _numclose(gen_line, base_line, rtol=0.05, atol=0.5):
-    """Fuzzy numerical comparison of two lines (benchmark.py compatible)."""
-    if gen_line == base_line:
-        return True
-    gn = [float(m) for m in _FLOAT_RE.findall(gen_line)]
-    bn = [float(m) for m in _FLOAT_RE.findall(base_line)]
-    if len(gn) != len(bn) or len(gn) == 0:
-        return False
-    for g, b in zip(gn, bn):
-        if g == b:
-            continue
-        d = abs(g - b)
-        if d <= atol:
-            continue
-        if d / max(abs(b), abs(g), 1e-30) > rtol:
-            return False
-    return (re.sub(r'[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?', '#', gen_line) ==
-            re.sub(r'[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?', '#', base_line))
 
 def compare_outputs(gen_text, base_text, rtol=0.05):
     """Line-by-line comparison with fuzzy numerical matching.
-    
+
     Returns (match, diffs) where diffs is a list of
     (lineno, gen_line, base_line) tuples, matching benchmark.py's format.
     """
-    gl = filter_lines(gen_text.splitlines(True))
-    bl = filter_lines(base_text.splitlines(True))
-    diffs = []
-    for i in range(max(len(gl), len(bl))):
-        if i >= len(gl):
-            diffs.append((i, '(missing)', bl[i]))
-        elif i >= len(bl):
-            diffs.append((i, gl[i], '(missing)'))
-        elif gl[i] != bl[i] and not _numclose(gl[i], bl[i], rtol):
-            diffs.append((i, gl[i], bl[i]))
-        if len(diffs) >= 20:
-            diffs.append((None, '...', f'({max(len(gl), len(bl)) - i - 1} more lines)'))
-            break
+    diffs = lockstep(gen_text, base_text, drop=(), rtol=rtol, max_diffs=20)
     return (len(diffs) == 0, diffs)
 
 def _test_dir() -> str:

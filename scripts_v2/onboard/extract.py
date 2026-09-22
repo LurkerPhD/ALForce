@@ -1598,9 +1598,9 @@ def capture_verification(proto: Protocol, build: Path | str,
     root = Path(tree_root).resolve()
     proj = Path(project_root).resolve() if project_root else build.parent
 
-    if proto.tests:
-        return _verification_from_registry(proto, build, root)
     rules = _corpus_rules(Path(declaration)) if declaration else {}
+    if proto.tests:
+        return _verification_from_registry(proto, build, root, rules)
     found = _locate(proj, (_find_case_lists, _find_case_dirs))
     if found is not None:
         if found.is_dir():
@@ -1629,8 +1629,19 @@ def _tree_spelling(path: Path, root: Path) -> str:
     return f'${{TREE}}/{rel}' if str(rel) != '.' else '${TREE}'
 
 
+def _rule_sections(rules: dict | None) -> list[str]:
+    """The report's sections, as the corpus's own reader names them.
+
+    Taken from the corpus's declaration rather than typed here: this module
+    may not name a corpus's sections any more than it may name a corpus.
+    """
+    got = (rules or {}).get('sections')
+    return list(got) if got else []
+
+
 def _verification_from_registry(proto: Protocol, build: Path,
-                                root: Path) -> dict:
+                                root: Path,
+                                rules: dict | None = None) -> dict:
     """A suite the build system runs: a tree, self-verifying, no golden."""
     return {
         'plan_version': 1,
@@ -1647,6 +1658,20 @@ def _verification_from_registry(proto: Protocol, build: Path,
         'golden': {'source': 'none', 'root': '{origin}', 'path': '',
                    'stamp': 'self_verifying.origin'},
         'assertions': [
+            # Two authorities, and neither subsumes the other: the corpus's
+            # own table counts individual numerical CHECKS, the runner
+            # summary counts whole TESTS.  The table cannot see a driver that
+            # crashed before printing; the runner does not inspect the checks
+            # a completed driver reported.
+            #
+            # `require_min: {run: <floor>}` is the corpus's own magnitude and
+            # is the conjunct that makes the others mean anything: without it
+            # a run whose output never reached the reader is green on every
+            # count it could not see.
+            {'kind': 'self_report', 'in': 'suite_stdout',
+             'section_pattern': (rules or {}).get('section_pattern', ''),
+             'require_min': {'run': 1},
+             'require_zero': ['numerr', 'otherr']},
             {'kind': 'self_report', 'in': 'suite_stdout',
              'reader': {'pattern':
                         r'(?P<pct>[\d.]+)%\s+tests passed,\s+'
@@ -1866,6 +1891,15 @@ def _corpus_rules(script: Path | None) -> dict:
         got = getattr(mod, name, None)
         if isinstance(got, (int, float)):
             found[name.lower()] = float(got)
+    # The section heading pattern, VERBATIM from the corpus's declaration.
+    # Recording the pattern rather than a parsed list of names keeps the
+    # attribution identical to the corpus's own and needs no assumption about
+    # how it spells a heading.
+    for name in ('_RE_SECTION', 'RE_SECTION', 'SECTION_RE'):
+        got = getattr(mod, name, None)
+        if got is not None and hasattr(got, 'pattern'):
+            found['section_pattern'] = got.pattern
+            break
     return found
 
 

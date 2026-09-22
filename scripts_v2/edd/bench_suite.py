@@ -168,35 +168,28 @@ _TABLE_ROW = re.compile(
     r'\s+(\d+)\s+(\d+)\s*\(\s*[\d.]+%\)\s+'
     r'(\d+)\s*\(\s*[\d.]+%\)\s*$')
 
-#: A section heading: dashes wrapping an authority's name, as such a suite
-#: prints it.  Which names to look for comes from the PLAN — this module may
-#: not name a corpus's sections any more than it may name a corpus, and
-#: hardcoding them here was caught by the runner's own no-corpus-name guard.
+#: A section heading, matched with the CORPUS'S OWN pattern, which the plan
+#: carries.  This module may not name a corpus's sections any more than it may
+#: name a corpus — hardcoding ``LAPACK|BLAS`` here was caught by the runner's
+#: own no-corpus-name guard — and using the corpus's pattern makes the
+#: attribution exactly the one the corpus made.
+#:
 #: The heading is a SEPARATE line from the counts: reading the counts off it
-#: was this reader's first bug, and the corpus's own captured sample showed it.
-#: A heading line begins with a run of dashes; the name is the first word
-#: after them.  Deliberately reads ANY such heading and compares its name
-#: against the plan's, rather than matching the wanted names directly: a
-#: heading the plan does not track must END attribution, not be skipped over.
-#: Measured without that: reading only ``LAPACK`` summed BLAS's 315,872
-#: checks into it (5,760,293 instead of 5,444,421), because the BLAS heading
-#: did not match and the rows under it stayed attributed to LAPACK.
-_DASHES = re.compile(r'^\s*-{3,}\s*')
-
-
-def _heading_name(line: str) -> str | None:
-    if not _DASHES.match(line):
+#: was this reader's first bug, and the corpus's own captured sample is what
+#: showed it.
+def _heading_name(line: str, pattern: re.Pattern) -> str | None:
+    m = pattern.match(line.strip())
+    if not m:
         return None
-    rest = _DASHES.sub('', line, count=1).strip()
-    if not rest:
-        return None
-    return rest.split()[0].rstrip(':') or None
+    got = [g for g in m.groups() if g]
+    return got[0] if got else m.group(0)
+
 
 #: Which row within a section carries the section's total.
 _TOTAL_LABEL = 'ALL PRECISION'
 
 
-def read_table(text: str, sections) -> dict:
+def read_table(text: str, section_pattern: str) -> dict:
     """The suite's own tally, per section — from the corpus's real output.
 
     Two authorities are read out of one run: this aggregate table, which
@@ -210,20 +203,18 @@ def read_table(text: str, sections) -> dict:
     per-precision rows are the breakdown of that same total, so summing the
     section and its rows would double it.
     """
-    out: dict[str, dict] = {name: {'run': 0, 'numerr': 0, 'otherr': 0}
-                            for name in sections}
+    out: dict[str, dict] = {}
     current: str | None = None
-    want = set(sections)
+    heading = re.compile(section_pattern)
     for raw in text.splitlines():
         line = _CTEST_PREFIX.sub('', raw).rstrip()
-        name = _heading_name(line)
+        name = _heading_name(line, heading)
         if name is not None:
-            # A heading the plan does not track ends attribution rather than
-            # being skipped: its rows are another authority's.
-            current = name if name in want else None
+            current = name
+            out.setdefault(current, {'run': 0, 'numerr': 0, 'otherr': 0})
             continue
         m = _TABLE_ROW.match(line)
-        if m and current in want and _TOTAL_LABEL in m.group(1):
+        if m and current is not None and _TOTAL_LABEL in m.group(1):
             out[current]['run'] += int(m.group(2))
             out[current]['numerr'] += int(m.group(3))
             out[current]['otherr'] += int(m.group(4))
@@ -259,8 +250,8 @@ def check_self_reports(plan, suite_stdout: str) -> list[str]:
         if a.get('kind') != 'self_report':
             continue
         reader = a.get('reader') or {}
-        if 'sections' in a:
-            got = read_table(suite_stdout, a['sections'])
+        if a.get('section_pattern'):
+            got = read_table(suite_stdout, a['section_pattern'])
             for section, counts in got.items():
                 for key, floor in (a.get('require_min') or {}).items():
                     if counts.get(key, 0) < floor:

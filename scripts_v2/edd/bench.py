@@ -13,11 +13,82 @@ import time
 from pathlib import Path
 
 from . import bench_hooks
+from . import bench_suite
 from . import config as cfg_mod
 from . import count
 from . import log
 from .log import Action
 from .config import PROJECT_ROOT
+
+
+#: The acceptance plan, beside the protocol it belongs to.  Named for what it
+#: IS rather than for the corpus: the flow may not know a corpus's name, and a
+#: plan that has to be found by guessing one is a plan the mechanism is
+#: coupled to.
+PLAN_NAME = 'verification_plan.json'
+
+
+def plan_path(cfg: dict) -> Path:
+    """Where this corpus's acceptance plan would be, whether or not it is."""
+    proto = Path(cfg.get('protocol', ''))
+    if not proto.is_absolute():
+        proto = Path(cfg.get('_config_dir', PROJECT_ROOT)) / proto
+    return proto.parent / PLAN_NAME
+
+
+def load_plan(cfg: dict):
+    """The corpus's acceptance plan, or ``None`` if it has none yet.
+
+    ``None`` is a real answer: a corpus that has not been onboarded keeps the
+    old path.  What must NOT happen is a corpus that HAS a plan quietly using
+    the old path, so the callers below dispatch on this rather than on
+    availability of anything else.
+    """
+    path = plan_path(cfg)
+    if not path.is_file() and not Path(str(path) + '.gz').is_file():
+        return None
+    from src.verification_plan import VerificationPlan
+    return VerificationPlan.load(path)
+
+
+def plan_env(plan, build_dir: Path, cfg: dict,
+             origin_dir: Path | None = None) -> 'bench_suite.Env':
+    """The run-time roots a plan is executed against.
+
+    ``target`` is the plan's own answer, not the harness's: a product corpus's
+    target is that product, and a tree corpus's is the tree.  The harness used
+    to hand every corpus ``<tree>/bin/<binary_name>``, which for the one
+    corpus that is a library named a path that does not exist.
+    """
+    from .runner import _resolve_jobs
+    build_dir = Path(build_dir)
+    if plan.target.kind == 'product':
+        target = build_dir / 'bin' / plan.target.product
+    else:
+        target = build_dir
+    return bench_suite.Env(
+        target=target, tree=build_dir,
+        origin=Path(origin_dir) if origin_dir else Path(cfg['target_dir']),
+        results=build_dir / 'benchmark_results',
+        jobs=_resolve_jobs(None), protocol_tests=protocol_tests(cfg))
+
+
+def protocol_tests(cfg: dict) -> list:
+    """The build system's registered tests, from the committed protocol.
+
+    Read here rather than passed around because the plan names them
+    (``cases.kind: build_system_tests``) and the protocol is where they live.
+    An absent protocol yields an empty list: a corpus whose cases are its
+    build system's registrations and which has no protocol has no cases, and
+    ``require_min`` is what makes that visible.
+    """
+    path = Path(cfg.get('protocol', ''))
+    if not path.is_absolute():
+        path = Path(cfg.get('_config_dir', PROJECT_ROOT)) / path
+    if not path.is_file() and not Path(str(path) + '.gz').is_file():
+        return []
+    from src.private_protocol import Protocol
+    return list(Protocol.load(path).tests or [])
 
 
 def run_benchmark_suite(exe_path: Path, cfg: dict,
@@ -40,6 +111,11 @@ def run_benchmark_suite(exe_path: Path, cfg: dict,
     *cfg*; the harness supplies no corpus-specific flags of its own.  See
     :mod:`edd.bench_hooks` for the contract.
     """
+    plan = load_plan(cfg or {})
+    if plan is not None:
+        return _run_planned(plan, cfg, exe_path, origin_dir, keep_going,
+                            build_dir)
+
     bscript = cfg_mod.benchmark_script_path(cfg or {})
     env = bench_hooks.BenchEnv(
         exe=exe_path, build_dir=build_dir, origin_dir=origin_dir,
@@ -108,8 +184,32 @@ def builder_forget_build(builder, build_dir: Path) -> None:
     forget(Path(build_dir))
 
 
+def _run_planned(plan, cfg: dict, exe_path: Path,
+                 origin_dir: Path | None, keep_going: bool,
+                 build_dir: Path | None) -> tuple[str, bool]:
+    """Run the suite the plan describes.  Returns ``(output, ok)``.
+
+    ``keep_going`` is the plan's ``report.repeats``-era flag and is not
+    forwarded: whether a suite continues past a failure is a property of the
+    suite the corpus describes, not of one caller's wish.
+    """
+    del keep_going
+    build = Path(build_dir) if build_dir else Path(exe_path).parent.parent
+    result = bench_suite.run(plan, plan_env(plan, build, cfg, origin_dir))
+    return result.output, result.ok
+
+
 def origin_ready(origin_dir: Path, cfg: dict | None = None) -> bool:
     """True if *origin_dir* already holds a usable origin for this corpus."""
+    plan = load_plan(cfg or {})
+    if plan is not None:
+        # COMPLETELY, not approximately: the old check was "any .out under
+        # here", so a killed reference run leaving one file of 132 reported
+        # ready and the rest were then scored as runtime-only passes.
+        return bench_suite.origin_ready(
+            plan, plan_env(plan, Path(origin_dir), cfg or {},
+                           Path(origin_dir)))
+
     env = bench_hooks.BenchEnv(
         exe=Path(), build_dir=None, origin_dir=origin_dir,
         results_dir=None, timeout=0, keep_going=False)
@@ -124,6 +224,17 @@ def save_origin(results_dir: Path, origin_dir: Path, cfg: dict | None = None,
     that is why a self-verifying corpus must record something explicit rather
     than vacuously copying nothing.
     """
+    plan = load_plan(cfg or {})
+    if plan is not None:
+        if not ok:
+            # A failed reference run captures NOTHING.  One rule, here,
+            # instead of a guard each corpus's hook had to remember.
+            return 0
+        build = Path((cfg or {}).get('target_dir', Path(origin_dir).parent))
+        env = plan_env(plan, build, cfg or {}, Path(origin_dir))
+        env.results = Path(results_dir)
+        return bench_suite.ensure_reference(plan, env)
+
     env = bench_hooks.BenchEnv(
         exe=Path(), build_dir=None, origin_dir=origin_dir,
         results_dir=results_dir, timeout=0, keep_going=False, ok=ok)

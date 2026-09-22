@@ -32,6 +32,10 @@ import pytest
 from scripts_v2.edd import bench_suite
 from src.verification_plan import Golden, Run, Target, VerificationPlan
 
+#: The section-heading pattern, exactly as the corpus's own reader declares
+#: it.  The mechanism is given the PATTERN, never a list of names.
+_SECTION_RE = r'^-+\s*(LAPACK|BLAS)\b.*$'
+
 #: LAPACK's REAL summary, copied from the corpus's own captured sample (the
 #: one `benchmark_lapack._selftest` verifies its parser against).  A fixture
 #: invented here would only prove the reader agrees with its author.
@@ -95,7 +99,7 @@ def _plan(**over) -> VerificationPlan:
                       stamp='self_verifying.origin'),
         assertions=(
             {'kind': 'self_report', 'in': 'suite_stdout',
-             'sections': ['LAPACK', 'BLAS'],
+             'section_pattern': _SECTION_RE,
              'require_min': {'run': 1}, 'require_zero': ['numerr', 'otherr']},
             {'kind': 'self_report', 'in': 'suite_stdout',
              'reader': {'pattern':
@@ -115,7 +119,7 @@ def _plan(**over) -> VerificationPlan:
 # ── the table reader ──────────────────────────────────────────
 
 def test_a_clean_table_is_read_per_section():
-    got = bench_suite.read_table(_TABLE, sections=['LAPACK', 'BLAS'])
+    got = bench_suite.read_table(_TABLE, _SECTION_RE)
 
     assert got['LAPACK']['run'] == 5444421
     assert got['BLAS']['run'] == 315872
@@ -127,8 +131,7 @@ def test_the_ctest_VERBOSE_line_prefix_is_stripped():
     Without stripping it "every count reads 0 — a verdict with no checks
     behind it", which is measured, not hypothetical.
     """
-    assert '5444421' in str(bench_suite.read_table(_TABLE,
-                                                   sections=['LAPACK']))
+    assert '5444421' in str(bench_suite.read_table(_TABLE, _SECTION_RE))
 
 
 # ── each conjunct, separately ─────────────────────────────────
@@ -178,7 +181,7 @@ def test_the_MAGNITUDES_are_floors_not_just_nonzero():
     """
     plan = _plan(assertions=(
         {'kind': 'self_report', 'in': 'suite_stdout',
-         'sections': ['LAPACK', 'BLAS'],
+         'section_pattern': _SECTION_RE,
          'require_min': {'run': 300000}, 'require_zero': ['numerr', 'otherr']},
     ))
     # Both sections clear their floor at the real magnitudes (LAPACK 5,444,421
@@ -291,7 +294,7 @@ def test_the_reader_agrees_with_the_corpus_OWN_parser():
     spec.loader.exec_module(mod)
 
     lap, blas = mod.parse_summary(_SAMPLE)
-    mine = bench_suite.read_table(_TABLE, sections=['LAPACK', 'BLAS'])
+    mine = bench_suite.read_table(_TABLE, _SECTION_RE)
 
     assert mine['LAPACK'] == lap
     assert mine['BLAS'] == blas

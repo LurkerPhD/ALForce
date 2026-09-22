@@ -87,6 +87,11 @@ build_*/*
 # repeated absolute paths; `src/build_plan.py` expands it into place on first
 # use, so every reader's path is unchanged.
 !build_*/protocol_fortran.json.gz
+# ...and the corpus's ACCEPTANCE, for the same reason and by the same
+# mechanism: it is what says a run of that corpus was correct, so it is
+# an input the flow is reproducible from.  Expanded on use by
+# `src/verification_plan.py`.
+!build_*/verification_plan.json.gz
 *.d
 
 todo*

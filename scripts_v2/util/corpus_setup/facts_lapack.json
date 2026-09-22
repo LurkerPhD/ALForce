@@ -1,5 +1,12 @@
 {
   "_comment": "What the reference harness knows about this corpus that its tree does not state machine-readably.",
+  "suite_jobs": 8,
+  "_suite_jobs_comment": "The ctest width LAPACK is measured at, and part of the measurement rather than a convenience: its drivers are CPU-bound and contend, so a baseline recorded at one width and compared against a run at another silently invalidates the ratio.  The reference harness pinned it (CTEST_JOBS = 8) and printed it with every result.",
+  "_optimize_comment": "The optimization level the converted C++ is built at, replacing whatever level the source command carried.  THIS corpus needs it and the other two do not: LAPACK's own CMake lowers its Fortran from -O3 to -O2 (CheckLAPACKCompilerFlags.cmake, Fortran only), so its Fortran command lines say -O2 while the old build compiled the converted C++ at -O3.  Inheriting the Fortran spelling put every converted unit a level too low -- measured 1.21x slower at equal ctest width.",
+  "optimize": {
+    "-O2": "-O3",
+    "-O3": "-O3"
+  },
   "comparison": {
     "_comment": "Which output lines are volatile, and the numeric slack the comparison allows.  Read from the corpus, never invented.",
     "section_pattern": "^-+\\s*(LAPACK|BLAS)\\b.*$"

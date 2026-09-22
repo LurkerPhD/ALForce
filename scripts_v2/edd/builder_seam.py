@@ -91,6 +91,12 @@ def layout_from_config(cfg: dict, *, target_dir: Path,
         mode_flags=mode_flags,
         extra_includes=tuple(cfg.get('extra_includes', ())),
         policy_flags=tuple(cfg.get('policy_flags', ())),
+        # Source optimization levels that must NOT carry to the converted
+        # C++, mapped to the level the corpus is built at instead
+        # (``{"-O2": "-O3"}``).  Corpus-level, because only the corpus whose
+        # converted level is actually wrong should move: a pair-level rule
+        # would rewrite it for every corpus sharing the pair.
+        optimize=dict(cfg.get('optimize', {}) or {}),
         object_rule=cfg.get('object_rule', 'source_name'),
         fc=cfg.get('fc', 'gfortran'),
         binary_name=cfg.get('binary_name', ''),

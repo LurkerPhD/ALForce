@@ -104,6 +104,11 @@ class CorpusLayout:
     extra_includes: tuple[str, ...] = ()
     #: Flags every converted unit gets, beyond the mandatory set.
     policy_flags: tuple[str, ...] = ()
+    #: Source optimization levels that must NOT carry to the converted C++,
+    #: mapped to the level the corpus builds at instead (``{"-O2": "-O3"}``).
+    #: Corpus-level, not pair-level: only the corpus whose converted level is
+    #: actually wrong should move.
+    optimize: dict = field(default_factory=dict)
     #: The DECLARED object-naming rule; the build system owns that namespace.
     object_rule: str = 'source_name'
     fc: str = 'gfortran'
@@ -176,6 +181,7 @@ class CorpusLayout:
             corpus_root=self.corpus_root,
             object_rule=self.object_rule,
             policy_flags=self.policy_flags,
+            optimize=dict(self.optimize or {}),
             extra_includes=self.extra_includes,
             # Where the PROTOCOL's own paths live, and the protocol itself:
             # placement is measured from both, because the converter

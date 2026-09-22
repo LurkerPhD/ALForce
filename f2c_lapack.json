@@ -10,6 +10,13 @@
   "policy_flags": [
     "-falign-functions=64"
   ],
+  "optimize": {
+    "-O2": "-O3",
+    "-O3": "-O3"
+  },
+  "comments": {
+    "optimize": "The level the CONVERTED C++ is built at, replacing whatever the source command carried.  LAPACK's own CMake lowers its Fortran from -O3 to -O2 (CheckLAPACKCompilerFlags.cmake, Fortran only), so its Fortran command lines say -O2 while the old build compiled the converted C++ at -O3; inheriting the Fortran spelling put every converted unit a level too low (measured 1.21x at equal ctest width).  Declared per corpus, not per driver pair: only the corpus whose converted level is actually wrong should move."
+  },
   "setup_script": "scripts_v2/util/corpus_setup/setup_lapack.py",
   "target_dir": "build_lapack",
   "origin_instance": "origin_release"

@@ -214,6 +214,14 @@ class Deployment:
     obj_dir: str = f'{TREE}/obj'
     #: Corpus policy, passed through verbatim.  Never invented here.
     policy_flags: tuple[str, ...] = ()
+    #: Source optimization levels whose value does NOT carry to the converted
+    #: C++, mapped to the level the corpus is built at instead — same shape as
+    #: ``{"-O2": "-O3"}``.  Empty (the default) leaves every level exactly as
+    #: the source command spelled it, which is the right answer for a corpus
+    #: whose C++ level already matches its old build.  Enumerated rather than
+    #: prefix-matched: ``-O0``/``-Os`` are a corpus asking for no optimization
+    #: or for size, and promoting those would override a stated intent.
+    optimize: dict = field(default_factory=dict)
     #: Extra include dirs the corpus needs (an overlay tree, a build include/).
     extra_includes: tuple[str, ...] = ()
     #: The tree the PROTOCOL's own ``${TREE}`` means — the tree its paths
@@ -309,6 +317,16 @@ def cpp_flags_for(fortran_command: str, cfg: Deployment, table: dict) -> list[st
               # callee's `<dir>/<stem>.h` resolve against the directories
               # this mapping just named.
               f'-I{cfg.runtime_include}', f'-I{cfg.cpp_root}']
+    # The TARGET's optimization level, in place of whatever level the source
+    # command carried (see `_split_flags`, which drops the source's).  Looked
+    # up from the level the unit ACTUALLY had, so a unit that declared none
+    # gets none, and the result is emitted ONCE however many times the source
+    # spelled it (`gfortran -O2 ... -O2` is one level, not two).
+    for tok in shlex.split(fortran_command or ''):
+        mapped = (cfg.optimize or {}).get(tok)
+        if mapped:
+            flags.append(mapped)
+            break
     flags += [f'-I{d}' for d in cfg.extra_includes]
     return flags
 
@@ -436,7 +454,8 @@ def in_tree_space(text: str, cfg: Deployment) -> str:
 
 # ── the command rewrite ───────────────────────────────────────
 
-def _split_flags(argv: list[str], table: dict) -> tuple[list[str], list[str]]:
+def _split_flags(argv: list[str], table: dict,
+                 optimize: dict | None = None) -> tuple[list[str], list[str]]:
     """``(kept, dropped)`` — the corpus's policy vs the Fortran-only flags.
 
     The decision is the TABLE's: `drop` is checked first, then `keep`, and a
@@ -451,6 +470,7 @@ def _split_flags(argv: list[str], table: dict) -> tuple[list[str], list[str]]:
     value_flags = tuple(table.get('value_flags') or ())
     struct_pair = tuple(table.get('structural_pair') or ())
     struct_single = tuple(table.get('structural_single') or ())
+    optimized = tuple(optimize or ())
 
     kept: list[str] = []
     dropped: list[str] = []
@@ -484,6 +504,17 @@ def _split_flags(argv: list[str], table: dict) -> tuple[list[str], list[str]]:
             continue
         if tok in struct_single or not tok.startswith('-'):
             i += 1          # re-emitted, or an operand already consumed
+            continue
+        # A level the pair REMAPS: the source's does not carry, and the
+        # target's is emitted in its place (once, by `cpp_flags_for`).  Ahead
+        # of `keep` because `keep` would forward it — the target does
+        # understand `-O2`, and that is how a level describing the SOURCE's
+        # build came to decide the target's.  Matched EXACTLY: `-O0`/`-Os` are
+        # a corpus asking for no optimization or for size, and are not in the
+        # table, so they pass through untouched.
+        if tok in optimized:
+            dropped.append(tok)
+            i += 1
             continue
         if tok.startswith(drop):
             dropped.append(tok)
@@ -590,7 +621,7 @@ def _rewrite_command(fortran_command: str, cpp_source: str, cpp_output: str,
     except ValueError as exc:
         raise ProtocolError(f'unparsable Fortran command: {exc}') from exc
 
-    kept, dropped = _split_flags(argv, table)
+    kept, dropped = _split_flags(argv, table, cfg.optimize)
     # The `-o <path>` pair is structural; `_split_flags` already ignored
     # both halves (the flag by table, the path as a non-flag), so a stray
     # object path cannot survive into the rebuilt command.

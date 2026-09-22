@@ -1647,17 +1647,28 @@ def _verification_from_registry(proto: Protocol, build: Path,
                                 root: Path,
                                 rules: dict | None = None) -> dict:
     """A suite the build system runs: a tree, self-verifying, no golden."""
+    # The width the corpus measured at, when it declared one.  It is a corpus
+    # fact, not a harness constant: the drivers are CPU-bound, so a run at a
+    # different width is a different measurement.  Bound into argv only when
+    # declared — a plan that bound `{jobs}` without a value would measure
+    # whatever the machine happens to have, and `problems()` refuses exactly
+    # that.
+    suite_jobs = int((rules or {}).get('suite_jobs') or 0)
+    argv = ['ctest']
+    if suite_jobs:
+        argv += ['-j', '{jobs}']
+    argv += ['-V', '--timeout', '60']
+    run: dict = {'kind': 'suite', 'argv': argv, 'cwd': '{target}',
+                 'exit_accept': [0], 'case_timeout_s': 60}
+    if suite_jobs:
+        run['jobs'] = suite_jobs
     return {
         'plan_version': 1,
         'target': {'kind': 'tree'},
         'cases': {'kind': 'build_system_tests', 'tests': 'protocol.tests'},
         'inputs': {},
         'staging': [],
-        'run': {'kind': 'suite',
-                'argv': ['ctest', '-j', '{jobs}', '-V',
-                         '--timeout', '60'],
-                'cwd': '{target}', 'jobs': 8, 'exit_accept': [0],
-                'case_timeout_s': 60},
+        'run': run,
         'produced': [{'name': 'TESTING/**/*.out', 'as': 'driver_logs'}],
         'golden': {'source': 'none', 'root': '{origin}', 'path': '',
                    'stamp': 'self_verifying.origin'},

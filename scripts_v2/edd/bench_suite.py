@@ -973,8 +973,9 @@ def run(plan, env: Env, only=None) -> SuiteResult:
 
     results: list[CaseResult] = []
     suite_stdout = ''
+    suite_cpu: float | None = None
     if plan.run.kind == 'suite':
-        results, suite_stdout = _run_suite(plan, env, cases)
+        results, suite_stdout, suite_cpu = _run_suite(plan, env, cases)
     else:
         by_id = {c.id: c for c in cases}
         # A chained case and its prerequisites share ONE directory, named for
@@ -1031,7 +1032,8 @@ def run(plan, env: Env, only=None) -> SuiteResult:
 
         results = [judged[c.id] for c in cases]
 
-    return _finish(plan, results, env, suite_stdout=suite_stdout)
+    return _finish(plan, results, env, suite_stdout=suite_stdout,
+                   cpu=suite_cpu)
 
 
 def _run_suite(plan, env: Env, cases: list[Case]) -> list[CaseResult]:
@@ -1044,12 +1046,20 @@ def _run_suite(plan, env: Env, cases: list[Case]) -> list[CaseResult]:
             for tok in plan.run.argv]
     cwd = Path(resolve(plan.run.cwd, env)) if plan.run.cwd else Path(env.target)
     started = time.monotonic()
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
     proc = subprocess.run(argv, cwd=str(cwd), capture_output=True, text=True,
                           timeout=max(plan.run.case_timeout_s * max(len(cases), 1),
                                       60))
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
     elapsed = time.monotonic() - started
+    # The suite's CPU is the invoked runner's own (user+sys), so it is
+    # load-immune the way the per-case measurement is.  Measured here because
+    # this path makes exactly ONE invocation: without it the reported total
+    # was 0.000s — a number nothing measured, printed into the line the
+    # performance comparison reads.
+    cpu = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
     out = (proc.stdout or '') + (proc.stderr or '')
-    return _parse_suite(plan, out, proc.returncode, elapsed, cases), out
+    return _parse_suite(plan, out, proc.returncode, elapsed, cases), out, cpu
 
 
 #: The suite runner's own per-test vocabulary, as the build systems print it.
@@ -1058,7 +1068,7 @@ _SUITE_FAILED_RE = re.compile(r'^\s*Failed\s+(\S+)\s*$', re.M)
 
 
 def _parse_suite(plan, out: str, rc: int, elapsed: float,
-                 cases: list[Case]) -> list[CaseResult]:
+                 cases: list[Case], cpu: float = 0.0) -> list[CaseResult]:
     """One result per registered case, judged by the plan's suite assertions."""
     declared = [c.id for c in cases]
     if rc != 0 and rc not in tuple(plan.run.exit_accept):
@@ -1078,7 +1088,8 @@ def _parse_suite(plan, out: str, rc: int, elapsed: float,
 # ── judging ───────────────────────────────────────────────────
 
 def _finish(plan, results: list[CaseResult], env: Env,
-            captured: int = 0, suite_stdout: str = '') -> SuiteResult:
+            captured: int = 0, suite_stdout: str = '',
+            cpu: float | None = None) -> SuiteResult:
     counts = _count(results)
 
     # The suite-level assertions judge the RUN, not a case: the corpus's own
@@ -1095,7 +1106,10 @@ def _finish(plan, results: list[CaseResult], env: Env,
     ok = _meets(plan, results, counts)
     suite = SuiteResult(results=results, counts=counts, ok=ok,
                         captured=captured)
-    suite.output = render(results, counts, cpu_total=_cpu_total(results))
+    # A suite's CPU is the ONE invocation it made; a per-case run's is the sum
+    # of its cases.  Both are measurements; neither is a default.
+    suite.output = render(results, counts,
+                          cpu_total=_cpu_total(results) if cpu is None else cpu)
     return suite
 
 

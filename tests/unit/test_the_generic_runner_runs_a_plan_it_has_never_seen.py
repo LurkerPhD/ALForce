@@ -981,3 +981,76 @@ def test_a_row_no_rule_matches_is_COMPARED_not_skipped(tmp_path):
                     head + 'SOME UNKNOWN ROW 1.0 2.0\n',
                     head + 'SOME UNKNOWN ROW 1.0 9.0\n')
     assert not res.ok, 'an unrecognised row must still be compared'
+
+
+# ── a suite run's own CPU ─────────────────────────────────────
+
+def test_a_suite_run_reports_a_MEASURED_cpu_not_zero(tmp_path):
+    """The printed CPU total must be a number something measured.
+
+    Measured on the real corpus: a suite corpus printed `Benchmark Total CPU
+    time: 0.000s` while its ctest run took minutes — the per-case path
+    measured, the suite path never did, and `_cpu_total` summed the zeros it
+    found.  That line is what the performance comparison READS, so a
+    fabricated zero is worse than no line: it reads as a fast run.
+    """
+    tree, origin, cases = _corpus(tmp_path)
+    target = tree / 'bin' / 'runner'
+    # A suite runner: it burns CPU, then reports one test per case.
+    target.write_text(
+        '#!/bin/sh\n'
+        'i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done\n'
+        'echo "1: test a ... Passed"\n'
+        'echo "1: test b ... Passed"\n'
+        'echo "1: test c ... Passed"\n'
+        'echo "100% tests passed, 0 tests failed out of 3"\n')
+    target.chmod(0o755)
+    plan = _plan(tree, cases,
+                 cases={'kind': 'build_system_tests', 'tests': 'protocol.tests'},
+                 inputs={},
+                 run=Run(kind='suite', argv=('{target}',), cwd='{tree}',
+                         jobs=1, exit_accept=(0,), case_timeout_s=60),
+                 produced=(), golden=Golden(source='none', root='{origin}',
+                                            path='', stamp='s'),
+                 assertions=())
+
+    res = bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
+
+    cpu = float(res.output.split('Benchmark Total CPU time:')[1].split('s')[0])
+    assert cpu > 0.0, (
+        f'the suite path reported {cpu}s for a run that did work — the total '
+        f'is not measured on this path')
+
+
+def test_a_suite_cpu_is_not_counted_ONCE_PER_CASE(tmp_path):
+    """The measurement belongs to the RUN, not to each case in it.
+
+    Handing the suite's CPU to every case makes the printed total N times the
+    real one for an N-case suite, which is the same fabricated number in the
+    other direction.
+    """
+    tree, origin, cases = _corpus(tmp_path)
+    target = tree / 'bin' / 'runner'
+    target.write_text(
+        '#!/bin/sh\n'
+        'i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done\n'
+        'for t in a b c; do echo "1: test $t ... Passed"; done\n'
+        'echo "100% tests passed, 0 tests failed out of 3"\n')
+    target.chmod(0o755)
+    plan = _plan(tree, cases,
+                 cases={'kind': 'build_system_tests', 'tests': 'protocol.tests'},
+                 inputs={},
+                 run=Run(kind='suite', argv=('{target}',), cwd='{tree}',
+                         jobs=1, exit_accept=(0,), case_timeout_s=60),
+                 produced=(), golden=Golden(source='none', root='{origin}',
+                                            path='', stamp='s'),
+                 assertions=())
+
+    res = bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
+
+    cpu = float(res.output.split('Benchmark Total CPU time:')[1].split('s')[0])
+    # ONE invocation, so the total is one run's CPU — not three.  A bound
+    # rather than an equality: the exact figure depends on the machine.
+    assert 0.0 < cpu < 5.0, (
+        f'the suite ran ONCE but reported {cpu}s — the run-level measurement '
+        f'is being counted per case')

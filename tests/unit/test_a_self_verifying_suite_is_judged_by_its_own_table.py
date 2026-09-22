@@ -275,6 +275,24 @@ def _case(tmp_path: Path):
     return bench_suite.Case(id='c', input=Path(), work=tmp_path)
 
 
+def test_the_printed_cpu_total_is_never_a_DEFAULT():
+    """A corpus whose run took minutes must not report 0.000s.
+
+    Measured: LAPACK printed `Benchmark Total CPU time: 0.000s` while its
+    ctest run took 240s.  The per-case path measured its children; the suite
+    path measured nothing, and the printer summed the zeros.  This is the
+    line the performance comparison reads, so a fabricated zero is worse than
+    no line at all — it reads as an extremely fast run.
+    """
+    import inspect
+    from scripts_v2.edd import bench_suite
+    src = inspect.getsource(bench_suite._run_suite)
+
+    assert 'getrusage' in src, (
+        'the suite path does not measure its own child CPU, so the total it '
+        'prints is a default rather than a reading')
+
+
 def test_the_reader_agrees_with_the_corpus_OWN_readings():
     """The verdict moved, the reading must not have.
 

@@ -18,16 +18,25 @@ either failure into a loud one instead of a verdict nobody can contradict.
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
-import pytest
+from scripts_v2.edd import bench_suite
+from src.verification_plan import VerificationPlan
 
-SCRIPTS = (Path(__file__).resolve().parents[2] / '.github' / 'skills'
-           / 'lapack-benchmark' / 'scripts')
-sys.path.insert(0, str(SCRIPTS))
+#: The corpus's own plan: where its section pattern and its floors live now.
+_REPO = Path(__file__).resolve().parents[2]
+_PLAN = VerificationPlan.load(_REPO / 'build_lapack' / 'verification_plan.json')
 
-import benchmark_lapack as bench  # noqa: E402
+
+def _section_pattern() -> str:
+    for a in _PLAN.assertions:
+        if a.get('section_pattern'):
+            return a['section_pattern']
+    raise AssertionError('the plan declares no section pattern')
+
+
+def _read(text: str) -> dict:
+    return bench_suite.read_table(text, _section_pattern())
 
 
 _TABLE = """\
@@ -42,48 +51,30 @@ _TABLE = """\
 
 def test_the_ctest_line_prefix_is_stripped():
     """`ctest -V` writes `<n>: ` in front of every line of test output."""
-    lap, blas = bench.parse_summary(_TABLE)
-    assert lap['run'] == 5444421
-    assert blas['run'] == 315872
+    got = _read(_TABLE)
+    assert got['LAPACK']['run'] == 5444421
+    assert got['BLAS']['run'] == 315872
 
 
 def test_an_unread_table_is_not_a_pass():
     """The counts being zero means the table was NOT READ, not that it was
     clean — and a self-verifying corpus must never accept that."""
-    empty = bench._counts()
-    assert not bench._ok_from(empty, empty, passed=215, failed=0)
+    empty = _TABLE.replace('5444421', '0').replace('315872', '0')
+    assert bench_suite.check_self_reports(_PLAN, empty)
 
 
 def test_a_read_table_with_no_errors_is_a_pass():
-    lap = {'run': 5444421, 'numerr': 0, 'otherr': 0}
-    blas = {'run': 315872, 'numerr': 0, 'otherr': 0}
-    assert bench._ok_from(lap, blas, passed=215, failed=0)
+    assert bench_suite.check_self_reports(_PLAN, _TABLE) == []
 
 
 def test_a_numerical_error_still_fails():
-    lap = {'run': 5444421, 'numerr': 7, 'otherr': 0}
-    blas = {'run': 315872, 'numerr': 0, 'otherr': 0}
-    assert not bench._ok_from(lap, blas, passed=215, failed=0)
+    bad = _TABLE.replace('5444421          0', '5444421          7')
+    assert bench_suite.check_self_reports(_PLAN, bad)
 
 
-def test_the_suite_is_run_VERBOSELY(tmp_path):
+def test_the_suite_is_run_VERBOSELY():
     """`--output-on-failure` hides the table on exactly the runs that matter."""
-    seen: list[list[str]] = []
+    argv = list(_PLAN.run.argv)
 
-    class _Proc:
-        returncode = 0
-        stdout = ''
-        stderr = ''
-
-    def _run(cmd, **kw):
-        seen.append(list(cmd))
-        return _Proc()
-
-    real = bench.subprocess.run
-    bench.subprocess.run = _run
-    try:
-        bench.run_suite(tmp_path, 4, None, 60, False)
-    finally:
-        bench.subprocess.run = real
-    assert '-V' in seen[0], seen[0]
-    assert '--output-on-failure' not in seen[0]
+    assert '-V' in argv, argv
+    assert '--output-on-failure' not in argv, argv

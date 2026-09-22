@@ -1,13 +1,13 @@
 """The comparison primitives, with the corpus's rules passed IN.
 
-Three copies of this exist today — ``nastran95-benchmark/scripts/benchmark.py``,
-``mystran-benchmark/scripts/benchmark_mystran.py`` and
-``scripts_v2/util/f2c_diff.py`` (whose docstring says it is "aligned with
-benchmark.py", which is how a copy announces itself).  The first two differ
-only in their volatile-line lists; the algorithm is character-identical.
+Three copies of this existed — the NASTRAN and MYSTRAN benchmark programs and
+``scripts_v2/util/f2c_diff.py`` (whose docstring said it was "aligned with
+benchmark.py", which is how a copy announces itself).  The first two differed
+only in their volatile-line lists; the algorithm was character-identical.
+Those programs are gone.
 
-So the algorithm moves here and the two things that are actually the corpus's
-— the volatile-line patterns and the tolerance — become parameters.  That is
+The algorithm moves here and the two things that are actually the corpus's —
+the volatile-line patterns and the tolerance — become parameters.  That is
 the whole difference between the old mechanism and this one: not a better
 comparator, but a comparator that does not carry a corpus's numbers inside it.
 

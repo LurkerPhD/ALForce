@@ -6,7 +6,7 @@ reading that table — and the whole danger of a self-verifying corpus is that
 a run whose output never reached the reader is green on every count it could
 not see.
 
-``benchmark_lapack._ok_from`` states the rule in five conjuncts:
+The rule is five conjuncts, and the corpus's own program stated them:
 
     failed == 0
     and passed > 0
@@ -36,9 +36,9 @@ from src.verification_plan import Golden, Run, Target, VerificationPlan
 #: it.  The mechanism is given the PATTERN, never a list of names.
 _SECTION_RE = r'^-+\s*(LAPACK|BLAS)\b.*$'
 
-#: LAPACK's REAL summary, copied from the corpus's own captured sample (the
-#: one `benchmark_lapack._selftest` verifies its parser against).  A fixture
-#: invented here would only prove the reader agrees with its author.
+#: LAPACK's REAL summary, copied from the corpus's own captured sample — the
+#: one its program verified its parser against before it was retired.  A
+#: fixture invented here would only prove the reader agrees with its author.
 #:
 #: Note the shape: the section NAME is on a dashes-wrapped heading line of its
 #: own, and the counts are on the precision rows beneath it, of which
@@ -275,29 +275,25 @@ def _case(tmp_path: Path):
     return bench_suite.Case(id='c', input=Path(), work=tmp_path)
 
 
-def test_the_reader_agrees_with_the_corpus_OWN_parser():
+def test_the_reader_agrees_with_the_corpus_OWN_readings():
     """The verdict moved, the reading must not have.
 
-    The corpus's script parsed this exact sample and asserted these exact
-    magnitudes; the mechanism now reads the same output.  Disagreement here
-    would mean the gate had silently changed its criterion, which is the one
-    thing the whole gate rests on.
+    The corpus's own program read this exact sample and asserted these exact
+    magnitudes, and its readings were RECORDED before the program was
+    retired.  Disagreement here would mean the gate had silently changed its
+    criterion, which is the one thing the whole gate rests on.
     """
-    import importlib.util
+    import json
     from pathlib import Path
-    script = (Path(__file__).resolve().parents[2] / '.github' / 'skills'
-              / 'lapack-benchmark' / 'scripts' / 'benchmark_lapack.py')
-    spec = importlib.util.spec_from_file_location('_bl_orig', script)
-    mod = importlib.util.module_from_spec(spec)
-    import sys
-    sys.modules['_bl_orig'] = mod
-    spec.loader.exec_module(mod)
+    record = json.loads(
+        (Path(__file__).resolve().parent / 'fixtures'
+         / 'comparison_recorded.json').read_text())
+    theirs = record['corpora']['lapack']
 
-    lap, blas = mod.parse_summary(_SAMPLE)
     mine = bench_suite.read_table(_TABLE, _SECTION_RE)
 
-    assert mine['LAPACK'] == lap
-    assert mine['BLAS'] == blas
-    # And the magnitudes the corpus's own selftest pins, as floor bounds.
-    assert lap['run'] == 5444421
-    assert blas['run'] == 315872
+    assert mine['LAPACK'] == {k: v for k, v in theirs['lapack'].items()}
+    assert mine['BLAS'] == {k: v for k, v in theirs['blas'].items()}
+    # And the magnitudes its own self-check pins, as floor bounds.
+    assert theirs['lapack']['run'] == 5444421
+    assert theirs['blas']['run'] == 315872

@@ -1,0 +1,279 @@
+{
+  "_comment": "Recorded behaviour of the three per-corpus benchmark programs at the moment they were retired.  The one mechanism must still agree with every value here: \"it runs green\" is not evidence that a move was faithful, because a comparator that is slightly more permissive passes everything the old one passed and stops catching something.",
+  "corpora": {
+    "lapack": {
+      "blas": {
+        "numerr": 0,
+        "otherr": 0,
+        "run": 315872
+      },
+      "lapack": {
+        "numerr": 0,
+        "otherr": 0,
+        "run": 5444421
+      },
+      "section_pattern": "^-+\\s*(LAPACK|BLAS)\\b.*$"
+    },
+    "mystran": {
+      "drop": [
+        "^\\s*\\d+\\s*$",
+        "\\sMYSTRAN Version\\s",
+        "MYSTRAN BEGIN\\s",
+        "MYSTRAN END\\s",
+        "Total CPU time\\s*=",
+        "The input file is\\s",
+        "MAXIMUM DIAGONAL TERM IN MATRIX",
+        "MINIMUM DIAGONAL TERM IN MATRIX"
+      ],
+      "leading_space": {
+        "filtered": [
+          " A 1.0"
+        ],
+        "text": "   A 1.0\n"
+      },
+      "lockstep": {
+        "cases": [
+          {
+            "base": "A 1.0\nB 2.0\n",
+            "diffs": [],
+            "gen": "A 1.0\nB 2.0\n",
+            "ok": true
+          },
+          {
+            "base": "A 1.0\nB 2.0\n",
+            "diffs": [
+              [
+                1,
+                "(missing)",
+                "B 2.0"
+              ]
+            ],
+            "gen": "A 1.0\n",
+            "ok": false
+          },
+          {
+            "base": "A 1.0\n",
+            "diffs": [
+              [
+                1,
+                "C 9.0",
+                "(missing)"
+              ]
+            ],
+            "gen": "A 1.0\nC 9.0\n",
+            "ok": false
+          },
+          {
+            "base": "A 1.0\nB 2.0\n",
+            "diffs": [
+              [
+                1,
+                "B 200.0",
+                "B 2.0"
+              ]
+            ],
+            "gen": "A 1.0\nB 200.0\n",
+            "ok": false
+          },
+          {
+            "base": "  PAGE 1\nA 1.0\n",
+            "diffs": [],
+            "gen": "  PAGE 1\nA 1.0\n",
+            "ok": true
+          },
+          {
+            "base": "A 1.0\n",
+            "diffs": [],
+            "gen": "\n\nA 1.0\n",
+            "ok": true
+          }
+        ],
+        "rtol": 0.05
+      },
+      "normalize": {
+        "filtered": [
+          " PAGE 1",
+          " DATE: 09/22/26",
+          " END TIME: 12: 0: 0",
+          " TOTAL WALL CLOCK TIME = 1.0",
+          " R = 3",
+          " C = 1 CBAR = 2",
+          "MYSTRAN Version 15.0",
+          "MYSTRAN BEGIN",
+          " DISPLACEMENT 1.0 2.0",
+          " ELEMENT STRESSES IN LOCAL COORD SYSTEM",
+          " 1.0 2.0",
+          "NORMAL TERMINATION"
+        ],
+        "probe": "  PAGE 1\n  DATE: 09/22/26\n  END TIME: 12: 0: 0\n  TOTAL WALL CLOCK TIME = 1.0\n1234567\n  R  = 3\n  C  = 1  CBAR  = 2\nMYSTRAN Version 15.0\nMYSTRAN BEGIN\nTotal CPU time = 3.191s\n  DISPLACEMENT  1.0   2.0\n  ELEMENT STRESSES IN LOCAL COORD SYSTEM\n  1.0   2.0\nNORMAL TERMINATION\n"
+      },
+      "numclose": {
+        "atol": 0.5,
+        "results": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          false,
+          false,
+          false,
+          false,
+          true,
+          false,
+          true,
+          false,
+          true,
+          false,
+          true
+        ],
+        "rtol": 0.05
+      },
+      "numclose_tight": {
+        "atol": 0.0,
+        "results": [
+          true,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          true,
+          false,
+          true,
+          false,
+          true,
+          false,
+          false
+        ],
+        "rtol": 1e-09
+      }
+    },
+    "nastran95": {
+      "drop": [
+        "/ 95 X86_64 Windows_NT NASTRAN\\s+/\\s+\\w+\\s+\\d{1,2},\\s+\\d{2}\\s+/ PAGE",
+        "^\\s*DATE:\\s+\\d{1,2}/\\s*\\d{1,2}/\\d{2}",
+        "^\\s*END TIME:\\s+\\d{1,2}:\\s*\\d{1,2}:\\s*\\d{1,2}",
+        "^\\s*TOTAL WALL CLOCK TIME",
+        "USER INFORMATION MESSAGE\\s*(?:\\d+)?",
+        "^\\s*C\\s*=\\s*\\d+\\s+CBAR\\s*=\\s*\\d+",
+        "^\\s*R\\s*=\\s*\\d+",
+        "TIME ESTIMATE\\s*=",
+        "^\\d",
+        "USER WARNING MESSAGE, UNABLE TO OPEN",
+        "USER WARNING MESSAGE \\d+",
+        "ITEMS WHICH ALREADY EXIST WILL NOT BE REGENERATED",
+        "RESTART\\s+\\S+\\s*,\\s*NASTRAN\\s*,",
+        "SYSTEM BUFFSIZE=\\s*\\d+",
+        "COMPUTER SYSTEMS\\s*$",
+        "(Windows_NT|SOLARIS|LINUX|ULTRIX|AIX|HP-UX|IRIX|SUNOS)\\s+VERSION",
+        "SYSTEM RELEASE\\s*-\\s*\\d+\\s*ED\\.",
+        "^\\s*$",
+        "^\\[f2c\\]"
+      ],
+      "leading_space": {
+        "filtered": [
+          " A 1.0"
+        ],
+        "text": "   A 1.0\n"
+      },
+      "lockstep": {
+        "cases": [
+          {
+            "base": "A 1.0\nB 2.0\n",
+            "diffs": [],
+            "gen": "A 1.0\nB 2.0\n",
+            "ok": true
+          },
+          {
+            "base": "A 1.0\nB 2.0\n",
+            "diffs": [
+              [
+                1,
+                "(missing)",
+                "B 2.0"
+              ]
+            ],
+            "gen": "A 1.0\n",
+            "ok": false
+          },
+          {
+            "base": "A 1.0\n",
+            "diffs": [
+              [
+                1,
+                "C 9.0",
+                "(missing)"
+              ]
+            ],
+            "gen": "A 1.0\nC 9.0\n",
+            "ok": false
+          },
+          {
+            "base": "A 1.0\nB 2.0\n",
+            "diffs": [
+              [
+                1,
+                "B 200.0",
+                "B 2.0"
+              ]
+            ],
+            "gen": "A 1.0\nB 200.0\n",
+            "ok": false
+          },
+          {
+            "base": "  PAGE 1\nA 1.0\n",
+            "diffs": [],
+            "gen": "  PAGE 1\nA 1.0\n",
+            "ok": true
+          },
+          {
+            "base": "A 1.0\n",
+            "diffs": [],
+            "gen": "\n\nA 1.0\n",
+            "ok": true
+          }
+        ],
+        "rtol": 0.05
+      },
+      "normalize": {
+        "filtered": [
+          " PAGE 1",
+          "MYSTRAN Version 15.0",
+          "MYSTRAN BEGIN",
+          "Total CPU time = 3.191s",
+          " DISPLACEMENT 1.0 2.0",
+          " ELEMENT STRESSES IN LOCAL COORD SYSTEM",
+          " 1.0 2.0",
+          "NORMAL TERMINATION"
+        ],
+        "probe": "  PAGE 1\n  DATE: 09/22/26\n  END TIME: 12: 0: 0\n  TOTAL WALL CLOCK TIME = 1.0\n1234567\n  R  = 3\n  C  = 1  CBAR  = 2\nMYSTRAN Version 15.0\nMYSTRAN BEGIN\nTotal CPU time = 3.191s\n  DISPLACEMENT  1.0   2.0\n  ELEMENT STRESSES IN LOCAL COORD SYSTEM\n  1.0   2.0\nNORMAL TERMINATION\n"
+      },
+      "numclose": {
+        "atol": 0.5,
+        "results": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          false,
+          false,
+          false,
+          false,
+          true,
+          false,
+          true,
+          false,
+          true,
+          false,
+          true
+        ],
+        "rtol": 0.05
+      }
+    }
+  }
+}

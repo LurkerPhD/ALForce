@@ -44,7 +44,6 @@ LOG_DIR = 'bisect_logs'
 CKPT_NAME = webprogress.CKPT_NAME
 EVENTS_NAME = webprogress.EVENTS_NAME
 GRAPH_NAME = webprogress.GRAPH_NAME
-HTML_NAME = webprogress.HTML_NAME
 
 
 def bisect_has_batch(ctx) -> bool:

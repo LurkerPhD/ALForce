@@ -444,7 +444,7 @@ e2e_multi    tests/e2e_multi/<name>/…           test.py FAIL + Fortran 二进�
 继续拆分直到单个 stem 被隔离(`bad`)。
 
 **关键文件**: `scripts_v2/find_bad_apples.py`, `edd/modules/bisect_mods.py`,
-`edd/dependency.py`, `scripts_v2/edd/static/bisect_progress.html`。
+`edd/dependency.py`。
 
 ### 4.1 主流程伪代码
 
@@ -554,8 +554,9 @@ bisect_final_probe        # 仅 --all-cpp: 最终全 C++ 探测; 红→ABORT(不
 - **最终探测**: `--all-cpp` 二分完毕后,`bisect_final_probe` 把全部 stem
   提升为 PASS 再做一次全 C++ 构建+基准,证明修复后的整体能绿;失败则 ABORT,
   不许谎报成功。
-- 进度可视化: 目标目录下生成 `bisect_progress.html` + `bisect_events.jsonl`
-  + `bisect_graph.json`。
+- 进度输出: 目标目录下写出三个 JSON(`progress_graph.json` /
+  `progress_events.jsonl` / `progress_ckpt.json`)。本仓库**不**渲染也不 serve
+  页面——外部进程读这几个文件自行呈现。
 
 ---
 

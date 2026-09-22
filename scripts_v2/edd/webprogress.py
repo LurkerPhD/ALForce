@@ -17,10 +17,13 @@ Four files land in ``ctx.target_dir``:
                           line).  Truncated once at run start.
 ``progress_ckpt.json``    the flow's own clean/bad/suspect snapshot, which is
                           what the page's counters read.
-``progress.html``         a copy of ``static/progress.html``.
 
-The page is served from the target directory (see ``scripts_v2/bisect_web.py``
-for the server), so the names must be plain and relative.
+THREE JSON FILES, AND NOTHING ELSE.  The page itself is not written here: it
+is a static template, and copying a template into a build directory made
+every run carry a second copy of a file that never changes.  Rendering and
+serving it is done by a process OUTSIDE this repo, which reads these files
+straight out of ``build_<corpus>/`` — so the names below are the interface,
+they must be plain and relative, and they must stay where they are.
 """
 
 from __future__ import annotations
@@ -36,8 +39,6 @@ from . import log
 EVENTS_NAME = 'progress_events.jsonl'
 GRAPH_NAME = 'progress_graph.json'
 CKPT_NAME = 'progress_ckpt.json'
-HTML_NAME = 'progress.html'
-HTML_SRC = Path(__file__).resolve().parent / 'static' / HTML_NAME
 
 
 def mode_label(ctx) -> str:
@@ -167,15 +168,9 @@ def write_ckpt(ctx, clean: Iterable[str], suspect: Iterable[str],
     (ctx.target_dir / CKPT_NAME).write_text(json.dumps(ckpt))
 
 
-def publish_html(ctx) -> None:
-    """Copy the page template into the target dir."""
-    if HTML_SRC.exists():
-        (ctx.target_dir / HTML_NAME).write_bytes(HTML_SRC.read_bytes())
-
-
 def publish_web(ctx, suspect: Iterable[str] = (),
                 clean: Iterable[str] = (), bad: Iterable[str] = ()) -> None:
-    """Write a run's START artifacts: graph, fresh event stream, page.
+    """Write a run's START artifacts: the graph and a fresh event stream.
 
     The checkpoint is deliberately NOT written here.  It is the flow's
     cumulative progress snapshot (``write_ckpt``), owned by the flow's own
@@ -189,4 +184,3 @@ def publish_web(ctx, suspect: Iterable[str] = (),
     """
     write_graph(ctx)
     init_events(ctx, suspect=suspect, clean=clean, bad=bad)
-    publish_html(ctx)

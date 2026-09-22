@@ -71,8 +71,7 @@ class TestPublish:
         root, ctx = _publish_fixture(tmp_path)
         edd_mods._progress_publish(ctx)
 
-        for name in (webprogress.GRAPH_NAME, webprogress.EVENTS_NAME,
-                     webprogress.HTML_NAME):
+        for name in (webprogress.GRAPH_NAME, webprogress.EVENTS_NAME):
             assert (root / name).exists(), f'{name} was not published'
 
     def test_graph_carries_the_dependency_layers(self, tmp_path):
@@ -209,6 +208,5 @@ class TestPublishIsObservabilityOnly:
         generate_dummy_project(root, n_files=20)
         ctx = EddContext(config.load_config(root / 'dummy.json'), _Args())
         assert edd_mods.edd_load_state(ctx) == NEXT
-        for name in (webprogress.GRAPH_NAME, webprogress.EVENTS_NAME,
-                     webprogress.HTML_NAME):
+        for name in (webprogress.GRAPH_NAME, webprogress.EVENTS_NAME):
             assert (root / name).exists(), f'{name} was not published'

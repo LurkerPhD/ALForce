@@ -46,7 +46,17 @@ def _target(plan, build_dir: Path, exe: Path | None) -> Path | None:
     if exe is not None:
         return Path(exe)
     if plan.target.kind != 'product':
-        return None
+        # A tree corpus is judged where the build system put it: the edd flow
+        # passes `<tree>/curr` as the build directory, so `curr` is where the
+        # CTest registrations live.  Taking the build root here found no
+        # registrations at all and reported the suite clean with zero checks
+        # behind it — which is the failure the plan's own floors exist to
+        # catch, caught by them.
+        for candidate in (build_dir / 'curr' / 'build',
+                          build_dir / 'curr', build_dir):
+            if (candidate / 'CTestTestfile.cmake').is_file():
+                return candidate
+        return build_dir / 'curr' / 'build'
     name = plan.target.product
     for candidate in (build_dir / 'curr' / 'bin' / name,
                       build_dir / 'bin' / name):
@@ -66,6 +76,42 @@ def _plan_and_env(build_dir: Path, origin: Path | None,
                          origin_dir=origin or build_dir / 'origin_release',
                          exe_path=_target(plan, build_dir, exe))
     return plan, env
+
+
+def _resolve_selectors(selectors: list[str], cases: list) -> list[str]:
+    """Turn each ``--case`` selector into the case ids it names.
+
+    A selector is a case id, or the DECK's own relative path — the spelling
+    the flow that attributes a single symptom has, because it is looking at
+    one deck's output (``vic/7/S30``).  A prefix matches, as the flag this
+    replaces did.
+
+    It is resolved HERE rather than in the runner so that the runner's
+    contract stays "a set of case ids", and it is refused when it names
+    nothing: a selector that matched no case would run an empty suite and
+    report it clean, which is the one failure attribution cannot survive.
+    """
+    picked: list[str] = []
+    for sel in selectors:
+        exact = [c.id for c in cases if c.id == sel]
+        if exact:
+            hits = exact
+        else:
+            low = sel.lower().rstrip('/')
+            hits = [c.id for c in cases
+                    if str(c.deck_rel or '').lower().startswith(low)
+                    or c.id.lower().startswith(low)]
+        if not hits:
+            raise SystemExit(
+                f'ERROR: --case {sel!r} names no case this plan discovers.\n'
+                f'       A case id looks like {cases[0].id!r}; a deck prefix '
+                f'like a deck_rel, e.g. {next((str(c.deck_rel) for c in cases if c.deck_rel), "<<none>>")!r}')
+        if len(hits) > 1:
+            print(f'[bench] {sel!r} matched {len(hits)} cases: '
+                  f'{", ".join(sorted(hits)[:6])}'
+                  f'{" ..." if len(hits) > 6 else ""}', file=sys.stderr)
+        picked.extend(hits)
+    return picked
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -100,12 +146,14 @@ def main(argv: list[str] | None = None) -> int:
     else:
         env.jobs = _resolve_jobs(None)
 
+    cases = bench_suite.discover(plan, env)
     if args.list:
-        for case in bench_suite.discover(plan, env):
+        for case in cases:
             print(case.id)
         return 0
 
-    result = bench_suite.run(plan, env, only=args.case or None)
+    only = _resolve_selectors(args.case, cases) if args.case else None
+    result = bench_suite.run(plan, env, only=only)
     print(result.output, end='')
     if not result.ok and result.counts.crash:
         # A crash is not a difference: say so in the status too, so a caller

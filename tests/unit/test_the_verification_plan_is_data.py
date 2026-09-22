@@ -260,3 +260,45 @@ def test_a_case_that_is_its_own_prerequisite_is_refused():
     bad = _plan(chains={'order': {'c': ['c']},
                         'carry': {'as': 'out'}}).problems()
     assert any('itself' in p for p in bad), bad
+
+
+# ── the old mechanism must not come back ──────────────────────
+
+def test_no_per_corpus_benchmark_program_exists():
+    """A corpus's acceptance is a PLAN, not a program.
+
+    Each corpus had 700~800 lines of Python describing how it is run and
+    judged, and the harness imported four callables out of them.  All of it
+    is data now.  A per-corpus benchmark program reappearing means the
+    mechanism has an escape hatch again — and the one it had is what made
+    three programs impossible to delete: the facts existed only inside them.
+    """
+    repo = Path(__file__).resolve().parents[2]
+    found = sorted(
+        str(p.relative_to(repo)) for p in repo.glob('.github/skills/*benchmark*'))
+    assert not found, (
+        'a per-corpus benchmark skill is back; corpus acceptance belongs in '
+        f'the corpus\'s plan (build_<corpus>/verification_plan.json): {found}')
+    for stray in ('scripts_v2/edd/bench_hooks.py',):
+        assert not (repo / stray).exists(), stray
+
+
+def test_the_declaration_is_READ_never_imported():
+    """A corpus states its comparison rules as VALUES.
+
+    The capture used to `import` the corpus's Python to read them, which is a
+    mechanism that runs a corpus's code to learn a number.  The extractor
+    therefore may not import a declaration module at all.
+    """
+    import ast
+    repo = Path(__file__).resolve().parents[2]
+    src = repo / 'scripts_v2' / 'onboard' / 'extract.py'
+    tree = ast.parse(src.read_text())
+    bad = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in ('exec_module', 'spec_from_file_location'):
+                bad.append(node.lineno)
+    assert not bad, (
+        f'extract.py imports a module to read a declaration (lines {bad}); a '
+        'declaration is data, and code must not be executed to read it')

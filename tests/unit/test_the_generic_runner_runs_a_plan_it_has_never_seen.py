@@ -827,37 +827,64 @@ def test_a_FAILING_prerequisite_fails_the_chain(tmp_path):
 # ── a corpus's per-table column model ─────────────────────────
 
 #: A model in the corpus's own terms: which table titles exist, and for each
-#: row shape which tokens are PHYSICAL QUANTITIES.
+#: row SHAPE which token positions are physical quantities.  Taken from the
+#: corpus's real output, not invented — a fixture with the wrong token count
+#: only proves the model agrees with its author.
 _COLUMN_MODEL = {
     'near_zero': 1e-3,
-    'elemtype_line': r'\bF O R E L E M E N T T Y P E (.+)',
+    'elemtype_line': r'F O R E L E M E N T T Y P E (.+)',
     'tables': [
         {'titles': ['DISPLACEMENTS'],
          'rows': [{'match': {'first_int': True, 'second_int': True},
+                   'min_tokens': 8,
                    'fields': {'slice': [2, 8]}}]},
         {'titles': ['ELEMENTSTRESSESINLOCALELEMENTCOORDINATESYSTEM'],
+         # `QUAD4` is deliberately NOT a key: the shapes below are the
+         # DEFAULT, and a model is written that way because only some element
+         # types differ.  A lookup that missed the default sent the whole
+         # table down the fallback, which is how a declared model silently
+         # stopped applying — measured on the real corpus, 3 decks.
          'by_elemtype': {'': [
+             {'match': {'first_int': True, 'second_eq': 'CENTER'},
+              'min_tokens': 10, 'fields': {'indices': [3, 4, 5, 7, 8, 9]}},
              {'match': {'first_eq': 'GRD'}, 'min_tokens': 10,
               'fields': {'indices': [3, 4, 5, 7, 8, 9]}},
+             # A continuation row: the fiber distance leads, and the element
+             # id is not repeated.  Its first token is a float.
+             {'match': {'first_float': True, 'n_tokens': 8},
+              'fields': {'indices': [1, 2, 3, 5, 6, 7]}},
          ]}},
     ],
 }
 
+#: The corpus's own title spellings, spaced as it prints them.
+_STRESS_TITLE = ('  E L E M E N T   S T R E S S E S   I N   L O C A L   '
+                 'E L E M E N T   C O O R D I N A T E   S Y S T E M')
+_ELEM_QUAD4 = '                                         F O R   E L E M E N T   T Y P E   Q U A D 4'
+
 
 def _field_plan(tree: Path, cases_dir: Path, **over):
-    model = {k: v for k, v in _COLUMN_MODEL.items()}
     return _plan(tree, cases_dir,
                  assertions=({'kind': 'artifact', 'path': '{out}',
                               'exists': True},
                              {'kind': 'field_assertion', 'produced': '{out}',
                               'reference': '{golden}', 'drop': [],
-                              'rtol': 0.05, 'model': model}),
+                              'rtol': 0.05, 'model': _COLUMN_MODEL}),
                  **over)
 
 
 def _run_pair(tmp_path: Path, gen: str, ref: str):
-    """Run one case whose output the target writes verbatim."""
+    """One case whose target copies its input to the artifact.
+
+    A SINGLE-case corpus on purpose: the shared fixture's other two cases
+    would be judged too, and their diffs would be read as this test's.
+    """
+    tmp_path = tmp_path / f'pair{abs(hash((gen, ref))) % 10**6}'
+    tmp_path.mkdir(parents=True, exist_ok=True)
     tree, origin, cases = _corpus(tmp_path)
+    for other in ('b', 'c'):
+        (cases / f'{other}.in').unlink()
+        (origin / 'cases' / f'{other}.in.out').unlink()
     target = tree / 'bin' / 'runner'
     target.write_text('#!/bin/sh\ncat "$1" > "$2"\n')
     target.chmod(0o755)
@@ -868,56 +895,89 @@ def _run_pair(tmp_path: Path, gen: str, ref: str):
 
 
 def test_the_column_model_skips_identifier_columns(tmp_path):
-    """The GRID/COORD ids identify a row; they are not quantities.
+    """The GRID id identifies a row; it is not a quantity.
 
-    `GRD 9 ...` and `GRD 8 ...` name different rows, so a value-only
-    comparison inside the table is what the corpus declares — comparing the
-    identifiers instead rejects every row of a table whose numbering moved.
+    `GRD 1 ...` and `GRD 2 ...` are different rows of the same table, so
+    comparing the identifier rejects a table whose numbering moved while
+    every stress on it is identical.
     """
+    head = _STRESS_TITLE + '\n' + _ELEM_QUAD4 + '\n'
     res = _run_pair(tmp_path,
-                    '  DISPLACEMENTS\nGRD 9 1 1.0 2.0 3.0 0.0 0.0 0.0\n',
-                    '  DISPLACEMENTS\nGRD 8 1 1.2 2.0 3.0 0.0 0.0 0.0\n')
+                    head + 'GRD       1  -5.000E-02  1.0  2.0  3.0  -0.73  4.0  5.0  6.0\n',
+                    head + 'GRD       2  -5.000E-02  1.0  2.0  3.0  -0.73  4.0  5.0  6.0\n')
     assert res.ok, res.output
+
+
+def test_the_ANGLE_column_is_skipped_but_the_stresses_are_not(tmp_path):
+    """The principal-stress ANGLE is derived; the stresses are not.
+
+    Measured on the real corpus: a ULP wobble in a near-zero denominator
+    flips the angle by tens of degrees while every stress on the row agrees.
+    A model read as "drop this line" would also stop comparing those
+    stresses, which is the gate quietly relaxed — so the model names COLUMN
+    POSITIONS, and this pins both halves.
+    """
+    head = _STRESS_TITLE + '\n' + _ELEM_QUAD4 + '\n'
+    angle_only = _run_pair(tmp_path,
+                           head + 'GRD  1  -5.000E-02  1.0  2.0  3.0  -0.73  4.0  5.0  6.0\n',
+                           head + 'GRD  1  -5.000E-02  1.0  2.0  3.0  85.50  4.0  5.0  6.0\n')
+    assert angle_only.ok, angle_only.output
+
+    a_stress = _run_pair(tmp_path,
+                         head + 'GRD  1  -5.000E-02  1.0  2.0  3.0  -0.73  4.0  5.0  6.0\n',
+                         head + 'GRD  1  -5.000E-02  1.0  2.0  9.0  -0.73  4.0  5.0  6.0\n')
+    assert not a_stress.ok, 'a real stress difference must still fail'
 
 
 def test_a_near_zero_component_is_compared_ABSOLUTELY(tmp_path):
     """A theoretical zero's relative error is meaningless.
 
-    The free-expansion thermal decks are exactly this: components of ~1e-6
-    whose ratio wobbles by 40%, with no physical consequence.  A comparison
+    The free-expansion thermal decks are exactly this: components of ~1e-7
+    whose ratio wobbles by 40% with no physical consequence.  A comparison
     that used rtol on them rejects the deck; one that used only atol would
     stop catching a real difference on a REAL magnitude.
     """
+    head = _STRESS_TITLE + '\n' + _ELEM_QUAD4 + '\n'
     res = _run_pair(tmp_path,
-                    '  DISPLACEMENTS\nGRD 9 1 1.0 2.0 3.0 1.0E-6 1.0E-6 1.0E-6\n',
-                    '  DISPLACEMENTS\nGRD 9 1 1.0 2.0 3.0 1.4E-6 1.4E-6 1.4E-6\n')
+                    head + 'GRD  1  -5.000E-02  9.53E-07  2.38E-07  1.0  0.0  4.0  5.0  6.0\n',
+                    head + 'GRD  1  -5.000E-02  1.34E-06  3.33E-07  1.0  0.0  4.0  5.0  6.0\n')
     assert res.ok, res.output
 
 
 def test_a_real_difference_on_a_REAL_magnitude_still_fails(tmp_path):
     """The near-zero rule must not become a general amnesty."""
+    head = _STRESS_TITLE + '\n' + _ELEM_QUAD4 + '\n'
     res = _run_pair(tmp_path,
-                    '  DISPLACEMENTS\nGRD 9 1 1.0 2.0 3.0 0.0 0.0 0.0\n',
-                    '  DISPLACEMENTS\nGRD 9 1 1.0 2.0 9.0 0.0 0.0 0.0\n')
+                    head + 'GRD  1  -5.000E-02  1.0  2.0  3.0  0.0  4.0  5.0  6.0\n',
+                    head + 'GRD  1  -5.000E-02  1.0  2.0  3.0  0.0  4.0  5.0  99.0\n')
     assert not res.ok
     assert res.counts.diff == 1
 
 
-def test_the_angle_column_is_skipped_but_the_stresses_are_not(tmp_path):
-    """The principal-stress ANGLE is derived; the stresses are not.
+def test_an_elemtype_the_model_does_not_name_takes_the_DEFAULT(tmp_path):
+    """Measured: the real corpus's model names only `BAR`.
 
-    Measured: a ULP wobble in a near-zero denominator flips the angle by tens
-    of degrees, so a deck whose stresses agree to 1e-4 differs in the angle.
-    Reading the column model as "drop this line" instead would also stop
-    comparing the stresses on it, which is a gate relaxed by another name.
+    Every other element type (QUAD4, TRIA3, ...) must take the default row
+    shapes.  Requiring the model to enumerate them made `_fields_for` return
+    nothing, the whole table fell through to the line comparison, and three
+    decks that the retired program passed reported diffs.
     """
-    head = '  ELEMENT STRESSES IN LOCAL ELEMENT COORDINATE SYSTEM\n'
-    ok = _run_pair(tmp_path,
-                   head + 'GRD 9 Z 1.0 2.0 3.0 -999.0 4.0 5.0 6.0 0.0 0.0\n',
-                   head + 'GRD 9 Z 1.0 2.0 3.0 85.5 4.0 5.0 6.0 0.0 0.0\n')
-    assert ok.ok, ok.output
+    head = _STRESS_TITLE + '\n' + _ELEM_QUAD4 + '\n'
+    res = _run_pair(tmp_path,
+                    head + 'GRD  1  -5.000E-02  6.6E-05  2.0E-06  1.0  -85.53  4.0  5.0  6.0\n',
+                    head + 'GRD  1  -5.000E-02  6.7E-05  1.6E-06  1.0  -85.59  4.0  5.0  6.0\n')
+    assert res.ok, res.output
 
-    bad = _run_pair(tmp_path,
-                    head + 'GRD 9 Z 1.0 2.0 3.0 -999.0 4.0 5.0 6.0 0.0 0.0\n',
-                    head + 'GRD 9 Z 1.0 2.0 3.0 -999.0 4.0 5.0 99.0 0.0 0.0\n')
-    assert not bad.ok, 'a real stress difference must still fail'
+
+def test_a_row_no_rule_matches_is_COMPARED_not_skipped(tmp_path):
+    """An unrecognised row falls back to the numeric comparison.
+
+    The alternative — treat it as "not declared, therefore not judged" —
+    turns every shape the model forgot into a region nobody checks, which
+    reads exactly like a region that passed.
+    """
+    head = _STRESS_TITLE + '\n' + _ELEM_QUAD4 + '\n'
+    res = _run_pair(tmp_path,
+                    head + 'SOME UNKNOWN ROW 1.0 2.0\n',
+                    head + 'SOME UNKNOWN ROW 1.0 9.0\n')
+    assert not res.ok, 'an unrecognised row must still be compared'

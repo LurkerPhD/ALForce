@@ -1,5 +1,10 @@
 {
   "_comment": "What the reference harness knows about this corpus that its tree does not state machine-readably.",
+  "artifact": {
+    "_comment": "What this corpus's program WRITES, and what a saved golden is called.  The two differ: the run writes `.F06` and the reference harness stored it as `.out`.  Read rather than assumed \u2014 a plan that guessed `.out` found no artifact and reported \"no output\" for every case.",
+    "golden_suffix": ".out",
+    "suffix": ".F06"
+  },
   "comparison": {
     "_comment": "Which output lines are volatile, and the numeric slack the comparison allows.  Read from the corpus, never invented.",
     "drop": [
@@ -11,6 +16,167 @@
       "The input file is\\s",
       "MAXIMUM DIAGONAL TERM IN MATRIX",
       "MINIMUM DIAGONAL TERM IN MATRIX"
+    ]
+  },
+  "field_model": {
+    "_comment": "The corpus's output is a sequence of TABLES, and what is comparable in one is not 'the line': within a row some columns identify it (element id, GRID, MODE), some are DERIVED from the quantities (the principal-stress ANGLE, margin-of-safety ratios, % fit error), and the rest are the physical quantities.  A derived column can differ wildly while the quantities it derives from agree, so it is SKIPPED \u2014 but the row also carries real quantities, so 'drop the line' would stop comparing those too.  Hence column positions, not patterns.",
+    "elemtype_line": "\\bF O R E L E M E N T T Y P E (.+)",
+    "near_zero": 0.001,
+    "tables": [
+      {
+        "rows": [
+          {
+            "fields": {
+              "slice": [
+                2,
+                8
+              ]
+            },
+            "match": {
+              "first_int": true,
+              "second_int": true
+            },
+            "min_tokens": 8
+          }
+        ],
+        "titles": [
+          "APPLIEDFORCES",
+          "DISPLACEMENTS",
+          "EIGENVECTOR",
+          "MPCFORCES",
+          "SPCFORCES"
+        ]
+      },
+      {
+        "rows": [
+          {
+            "fields": {
+              "slice": [
+                2,
+                7
+              ]
+            },
+            "match": {
+              "first_int": true,
+              "second_int": true
+            },
+            "min_tokens": 7
+          }
+        ],
+        "titles": [
+          "REALEIGENVALUES"
+        ]
+      },
+      {
+        "by_elemtype": {
+          "": [
+            {
+              "fields": {
+                "slice": [
+                  2,
+                  10
+                ]
+              },
+              "match": {
+                "first_eq_any": [
+                  "MAX*",
+                  "MIN*",
+                  "ABS*"
+                ]
+              },
+              "min_tokens": 11
+            },
+            {
+              "fields": {
+                "indices": [
+                  3,
+                  4,
+                  5,
+                  7,
+                  8,
+                  9
+                ]
+              },
+              "match": {
+                "first_eq": "GRD"
+              },
+              "min_tokens": 10
+            },
+            {
+              "fields": {
+                "indices": [
+                  3,
+                  4,
+                  5,
+                  7,
+                  8,
+                  9
+                ]
+              },
+              "match": {
+                "first_int": true,
+                "second_eq": "CENTER"
+              },
+              "min_tokens": 10
+            },
+            {
+              "fields": {
+                "indices": [
+                  1,
+                  2,
+                  3,
+                  5,
+                  6,
+                  7
+                ]
+              },
+              "match": {
+                "first_float": true
+              },
+              "n_tokens": 8
+            }
+          ],
+          "BAR": [
+            {
+              "fields": {
+                "slice": [
+                  2,
+                  9
+                ]
+              },
+              "match": {
+                "first_eq_any": [
+                  "MAX*",
+                  "MIN*",
+                  "ABS*"
+                ]
+              },
+              "min_tokens": 10
+            },
+            {
+              "fields": {
+                "slice": [
+                  1,
+                  8
+                ]
+              },
+              "match": {
+                "first_int": true
+              },
+              "n_tokens_any": [
+                8,
+                9
+              ]
+            }
+          ]
+        },
+        "titles": [
+          "ELEMENTSTRAINSINLOCALELEMENTCOORDINATESYSTEM",
+          "ELEMENTSTRAINSINMATERIALCOORDINATESYSTEM",
+          "ELEMENTSTRESSESINLOCALELEMENTCOORDINATESYSTEM",
+          "ELEMENTSTRESSESINMATERIALCOORDINATESYSTEM"
+        ]
+      }
     ]
   }
 }

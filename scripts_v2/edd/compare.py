@@ -137,3 +137,180 @@ def lockstep(gen_text: str, base_text: str, *, drop,
                 diffs.append((None, '...', f'({more} more lines)'))
             break
     return diffs
+
+
+# ── a corpus's per-table column model ─────────────────────────
+#
+# Some corpora print their results as TABLES with a fixed column layout, and
+# what is comparable in such a table is not "the line".  Within one row, some
+# columns identify it (a GRID id, a MODE number, an element id), some are
+# DERIVED from the quantities (a principal-stress ANGLE, a margin-of-safety
+# ratio, a percentage fit error), and the rest are the physical quantities
+# themselves.
+#
+# Two things make this a TABLE rather than a pattern list, and the difference
+# is the whole point:
+#
+#   * a derived column can differ wildly while the quantities it derives from
+#     agree — a ULP wobble in a near-zero denominator flips an angle by tens
+#     of degrees — so it must be SKIPPED, not compared;
+#   * but the row it sits on also carries real quantities, so "drop this
+#     line" would stop comparing those too.  That is the gate quietly
+#     relaxed, which is why the model names COLUMN POSITIONS.
+#
+# ``near_zero`` is the other half: a component of magnitude below it is a
+# theoretical zero (a free-expansion thermal deck is full of them) whose
+# relative error is meaningless, so it is compared absolutely.  Real
+# magnitudes are still held to ``rtol``.
+
+def _row_fields(rule: dict, tokens: list[str]) -> list[float] | None:
+    """The physical fields of one row, per *rule*; ``None`` if the rule does
+    not apply to this row."""
+    m = rule.get('match') or {}
+    if m.get('first_eq') is not None and (not tokens
+                                          or tokens[0] != m['first_eq']):
+        return None
+    if m.get('first_eq_any') is not None and (not tokens
+                                              or tokens[0] not in m['first_eq_any']):
+        return None
+    if m.get('first_int') and not (tokens
+                                   and tokens[0].lstrip('+-').isdigit()):
+        return None
+    if m.get('second_eq') is not None and (len(tokens) < 2
+                                           or tokens[1] != m['second_eq']):
+        return None
+    if m.get('second_int') and not (len(tokens) >= 2
+                                    and tokens[1].lstrip('+-').isdigit()):
+        return None
+    if m.get('first_float') and not (tokens and _FLOAT_RE.match(tokens[0])):
+        return None
+    if m.get('n_tokens') is not None and len(tokens) != m['n_tokens']:
+        return None
+    if m.get('n_tokens_any') is not None and len(tokens) not in m['n_tokens_any']:
+        return None
+    if m.get('min_tokens') is not None and len(tokens) < m['min_tokens']:
+        return None
+    if m.get('max_tokens') is not None and len(tokens) > m['max_tokens']:
+        return None
+    fields = rule.get('fields') or {}
+    if 'slice' in fields:
+        lo, hi = fields['slice']
+        if len(tokens) < hi:
+            return None
+        picked = tokens[lo:hi]
+    else:
+        indices = fields['indices']
+        # A rule naming token 9 cannot apply to an 8-token row: the row is a
+        # different shape, and reading past its end is an IndexError, not a
+        # comparison.  The retired extractors each stated their own length;
+        # this is that check, once.
+        if len(tokens) <= max(indices):
+            return None
+        picked = [tokens[i] for i in indices]
+    try:
+        return [float(t) for t in picked]
+    except ValueError:
+        return None
+
+
+def _fields_close(gen: list[float], base: list[float], *,
+                  rtol: float, near_zero: float) -> bool:
+    """Magnitude-aware compare of two aligned field lists."""
+    if len(gen) != len(base):
+        return False
+    for g, b in zip(gen, base):
+        if g == b:
+            continue
+        d = abs(g - b)
+        if abs(b) >= near_zero:
+            if d / max(abs(b), abs(g), 1e-30) > rtol:
+                return False
+        elif d > near_zero:
+            return False
+    return True
+
+
+def field_lockstep(gen_text: str, base_text: str, *, model: dict,
+                   drop=(), rtol: float = DEFAULT_RTOL,
+                   max_diffs: int | None = 20) -> list[tuple]:
+    """Lockstep, comparing the declared PHYSICAL columns of each table.
+
+    Rows outside a declared table, and rows of a table whose shape matches no
+    rule, fall back to ``numclose`` — so an unrecognised row is compared
+    rather than skipped, and a corpus's unknown table cannot become a region
+    nobody checks.
+    """
+    gl = normalize(gen_text, drop)
+    bl = normalize(base_text, drop)
+    near_zero = float(model.get('near_zero', 1e-3))
+    titles: dict[str, dict] = {}
+    for table in model.get('tables', ()):
+        for title in table.get('titles', ()):
+            titles[title] = table
+    elem_re = re.compile(model['elemtype_line']) \
+        if model.get('elemtype_line') else None
+
+    diffs: list[tuple] = []
+    gen_ctx = ('', '')
+    base_ctx = ('', '')
+    for i in range(max(len(gl), len(bl))):
+        # The context advances on EVERY line, not only on a line that
+        # differs: a table's title and its element-type lines are usually
+        # identical on both sides, and tracking them only while looking at a
+        # difference leaves every row of such a table with no context —
+        # which silently sends the whole table down the fallback.
+        if i < len(gl):
+            gen_ctx = _advance(gen_ctx, gl[i], titles, elem_re)
+        if i < len(bl):
+            base_ctx = _advance(base_ctx, bl[i], titles, elem_re)
+        if i >= len(gl):
+            diffs.append((i, '(missing)', bl[i]))
+        elif i >= len(bl):
+            diffs.append((i, gl[i], '(missing)'))
+        elif gl[i] != bl[i]:
+            gf = _fields_for(titles, gen_ctx, gl[i])
+            bf = _fields_for(titles, base_ctx, bl[i])
+            if gf is not None and bf is not None:
+                if not _fields_close(gf, bf, rtol=rtol, near_zero=near_zero):
+                    diffs.append((i, gl[i], bl[i]))
+            elif not numclose(gl[i], bl[i], rtol=rtol, atol=near_zero):
+                diffs.append((i, gl[i], bl[i]))
+        if max_diffs is not None and len(diffs) >= max_diffs:
+            more = max(len(gl), len(bl)) - i - 1
+            if more > 0:
+                diffs.append((None, '...', f'({more} more lines)'))
+            break
+    return diffs
+
+
+def _advance(ctx: tuple, line: str, titles: dict, elem_re) -> tuple:
+    """The table/element-type context after *line*."""
+    if elem_re:
+        m = elem_re.search(line)
+        if m:
+            return (ctx[0], m.group(1).replace(' ', ''))
+    flat = line.replace(' ', '')
+    return (flat, '') if flat in titles else ctx
+
+
+def _fields_for(titles: dict, ctx: tuple, line: str) -> list[float] | None:
+    """Apply the context's table rules to *line*, in the order declared."""
+    table = titles.get(ctx[0])
+    if table is None:
+        return None
+    # An element type the model does not name takes the DEFAULT branch (the
+    # '' key), which is how such a model is written: `BAR` has its own row
+    # shapes and every other element falls through to the shared ones.  A
+    # lookup that found nothing here would send the whole table down the
+    # fallback, which is how a declared model silently stops applying.
+    if table.get('by_elemtype'):
+        by_type = table['by_elemtype']
+        rules = by_type.get(ctx[1], by_type.get(''))
+    else:
+        rules = table.get('rows')
+    tokens = line.split()
+    for rule in rules or ():
+        got = _row_fields(rule, tokens)
+        if got is not None:
+            return got
+    return None

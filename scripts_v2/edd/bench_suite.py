@@ -141,6 +141,11 @@ def _bindings(env: Env, case: Case | None = None) -> dict[str, str]:
         if case.deck_out:
             out['deck_rel'] = case.deck_rel
             out['deck_out'] = case.deck_out
+            # The deck's own relative path WITHOUT its suffix.  A corpus that
+            # saves its report under a different extension than it reads the
+            # deck from needs the stem, not the path: `foo.bdf` -> `foo.F06`,
+            # where `{deck_rel}` would give `foo.bdf.F06`.
+            out['deck_stem'] = str(Path(case.deck_rel).with_suffix(''))
         for name, path in case.produced.items():
             out[name] = str(path)
         if case.golden is not None:
@@ -472,8 +477,17 @@ def rebind(plan, env: Env, case: Case) -> Case:
         # outside the chain that runs it.
         spelled = _spell(str(entry['name']), bind)
         path = Path(spelled)
+        # Rooted already if the template named a root binding (`{work}`,
+        # `{results}`, ...) or is absolute.  Judging by `is_absolute()` alone
+        # is wrong: a build dir given as a RELATIVE path makes every spelled
+        # binding relative too, and the name then gets the results root
+        # prefixed a second time — measured with the CLI, which takes the
+        # build dir exactly as the caller typed it.
+        rooted = path.is_absolute() or \
+            spelled.startswith(str(env.results) + '/') or \
+            spelled == str(env.results)
         case.produced[entry.get('as', 'out')] = \
-            path if path.is_absolute() else Path(env.results) / path
+            path if rooted else Path(env.results) / path
     if plan.golden.source == 'reference_run' and plan.golden.path:
         case.golden = Path(_spell(
             str(Path(resolve(plan.golden.root, env)) / plan.golden.path), bind))
@@ -835,10 +849,19 @@ def _check_assertions(plan, env: Env, case: Case) -> CaseResult | None:
             # would apply the same criterion N times.
             continue
         elif kind == 'field_assertion':
-            raise PlanRunError(
-                f'assertion kind {kind!r} is declared but this mechanism '
-                f'does not run it yet — a plan may not declare a criterion '
-                f'that nothing applies')
+            produced = Path(resolve(a['produced'], env, case))
+            golden = Path(resolve(a['reference'], env, case))
+            if not golden.is_file():
+                return CaseResult(case.id, 'diff', 0.0,
+                                  f'(no golden for {case.id})')
+            diffs = compare.field_lockstep(
+                produced.read_text(encoding='utf-8', errors='replace'),
+                golden.read_text(encoding='utf-8', errors='replace'),
+                model=a.get('model') or {}, drop=a.get('drop', ()),
+                rtol=a.get('rtol', compare.DEFAULT_RTOL))
+            if diffs:
+                return CaseResult(case.id, 'diff', 0.0,
+                                  f'({len(diffs)} diffs)', diffs)
         else:
             raise PlanRunError(f'assertion kind {kind!r} is not one this '
                                f'mechanism knows')

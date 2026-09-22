@@ -70,8 +70,18 @@ def plan_env(plan, build_dir: Path, cfg: dict,
             build_dir / 'bin' / plan.target.product
     else:
         # A tree corpus: the harness used to hand it `<tree>/bin/<binary>`,
-        # which for a library names a path that does not exist.
+        # which for a library names a path that does not exist.  What it IS
+        # is the directory the build system put its test registrations in —
+        # a fact about where the build ran, so it is READ rather than
+        # assumed: `curr/build` here, but the tree root for a corpus built in
+        # place.  Assuming the tree root found no registrations at all and
+        # reported the suite clean with zero checks behind it.
         target = build_dir
+        for candidate in (build_dir / 'curr' / 'build',
+                          build_dir / 'curr', build_dir):
+            if (candidate / 'CTestTestfile.cmake').is_file():
+                target = candidate
+                break
     return bench_suite.Env(
         target=target, tree=build_dir,
         origin=Path(origin_dir) if origin_dir else Path(cfg['target_dir']),

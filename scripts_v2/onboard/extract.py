@@ -1609,7 +1609,8 @@ def capture_verification(proto: Protocol, build: Path | str,
         if found.is_dir():
             return _verification_from_case_dirs(proto, found, build, root,
                                                 rules, proj, facts)
-        return _verification_from_case_list(proto, found, build, root, rules)
+        return _verification_from_case_list(proto, found, build, root,
+                                            rules, facts)
     raise ValueError(
         f'{proj} declares no way to verify a run: no registered tests, no '
         f'case list ({" / ".join(_CASE_LIST_NAMES)}), and no per-case '
@@ -1933,7 +1934,8 @@ def _deck_root(cases_file: Path, decks: list[str]) -> Path:
 
 def _verification_from_case_list(proto: Protocol, cases_file: Path,
                                  build: Path, root: Path,
-                                 rules: dict | None = None) -> dict:
+                                 rules: dict | None = None,
+                                 facts: dict | None = None) -> dict:
     """A case list: per-deck runs, each judged against the reference's output.
 
     The paths MIRROR the deck's own relative path, which is what the corpus
@@ -1965,16 +1967,15 @@ def _verification_from_case_list(proto: Protocol, cases_file: Path,
         'run': {'kind': 'process',
                 'argv': ['{target}', '{input.name}'], 'cwd': '{work}',
                 'exit_accept': [0], 'case_timeout_s': 60},
-        # The artifact keeps the deck's relative path, exactly as the corpus
-        # saves it: `results_dir / out_rel`.
-        'produced': [{'name': '{deck_out}', 'as': 'out'}],
+        # The artifact keeps the deck's relative path, and is named what the
+        # program actually WRITES.  The golden is named what the reference
+        # harness SAVED, which is a different suffix on this corpus: a plan
+        # that assumed the two agree found no artifact and reported "no
+        # output" for all 485 cases.
+        'produced': [{'name': _artifact_spelling(facts), 'as': 'out'}],
         'golden': {'source': 'reference_run', 'root': '{origin}',
-                   'path': '{deck_out}'},
-        'assertions': [
-            {'kind': 'artifact', 'path': '{out}', 'exists': True},
-            {'kind': 'text_lockstep', 'produced': '{out}',
-             'reference': '{golden}', **_lockstep_rules(rules)},
-        ],
+                   'path': _golden_spelling(facts)},
+        'assertions': _case_list_assertions(facts, rules),
         'report': {'repeats': 1},
         'summary': {'require_zero': ['diff', 'crash', 'timeout'],
                     'require_min': {'pass': 1}},
@@ -1985,6 +1986,56 @@ def _verification_from_case_list(proto: Protocol, cases_file: Path,
                        'truth'),
         'comment': f'captured from {cases_file}',
     }
+
+
+def _case_list_assertions(facts: dict | None, rules: dict | None) -> list:
+    """How a case-list corpus's output is judged.
+
+    A corpus whose output is TABLES is judged by its column model: which
+    token positions of each table are physical quantities.  A corpus with no
+    such model is judged line by line.  The model is the corpus's own — it is
+    read from the declaration, never inferred from the output, because which
+    column is DERIVED and which is physical is a fact about the physics.
+    """
+    model = (facts or {}).get('field_model')
+    if model:
+        return [
+            {'kind': 'artifact', 'path': '{out}', 'exists': True},
+            {'kind': 'field_assertion', 'produced': '{out}',
+             'reference': '{golden}', 'model': model,
+             **_lockstep_rules(rules)},
+        ]
+    return [
+        {'kind': 'artifact', 'path': '{out}', 'exists': True},
+        {'kind': 'text_lockstep', 'produced': '{out}',
+         'reference': '{golden}', **_lockstep_rules(rules)},
+    ]
+
+
+def _artifact_spelling(facts: dict | None) -> str:
+    """Where this corpus's program WRITES its report, per deck.
+
+    ``{deck_out}`` is the deck's relative path with the suffix the corpus
+    writes; a corpus whose program writes something else says so in its own
+    facts.  The default is the deck's own suffix, which is what a program
+    that writes next to its input does.
+    """
+    suffix = ((facts or {}).get('artifact') or {}).get('suffix')
+    # Written into the case's own work dir, named after the input it was
+    # given — which is where a program run with `cwd={work}` writes.
+    return '{deck_out}' if not suffix else '{work}/{input.stem}' + suffix
+
+
+def _golden_spelling(facts: dict | None) -> str:
+    """What the reference harness SAVED a golden as, per deck.
+
+    Kept separate from the artifact's name because on this corpus they are
+    different suffixes for the same bytes, and only the corpus knows that.
+    """
+    suffix = ((facts or {}).get('artifact') or {}).get('golden_suffix')
+    # Mirrors the DECK's own relative path, under the origin — which is where
+    # the reference harness saved it (`out_rel = deck_rel.with_suffix('.out')`).
+    return '{deck_out}' if not suffix else '{deck_stem}' + suffix
 
 
 def _case_decks(cases_file: Path, sample: str) -> list[str]:

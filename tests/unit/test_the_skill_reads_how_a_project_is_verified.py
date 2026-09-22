@@ -179,7 +179,8 @@ def test_a_one_per_dir_declaration_is_detected_and_read(tmp_path):
 
     assert v['cases']['kind'] == 'one_per_dir'
     assert v['cases']['id']['from'] == 'dirname'
-    assert '{id}' in v['cases']['input']['name']
+    # `{stem}` is the id in the corpus's own spelling; `{id}` is verbatim.
+    assert v['cases']['input']['name'] in ('{id}.inp', '{stem}.inp')
 
 
 def test_a_one_per_dir_corpus_stages_the_WHOLE_case_dir(tmp_path):
@@ -195,6 +196,59 @@ def test_a_one_per_dir_corpus_stages_the_WHOLE_case_dir(tmp_path):
 
     assert v['inputs']['from'] == 'case_dir'
     assert set(v['inputs']['exclude_suffix']) == {'.out', '.sof1', '.txt'}
+
+
+# ── the input naming rule, derived from the project's own tree ─
+
+def _nastran_like_tree(tmp: Path) -> Path:
+    """The shape that defeated the first two attempts: a directory per case
+    holding its input BESIDE support files, plus a directory that is not a
+    case, plus a case whose input is missing."""
+    proj = tmp / 'proj'
+    v = proj / 'verification'
+    for name, extra in (('D01-00-0A', ()), ('D02-01-1A', ('rscards',))):
+        d = v / name
+        d.mkdir(parents=True)
+        (d / f'{name.lower().replace("-", "")}.inp').write_text('INP\n')
+        for e in extra:
+            (d / e).write_text('support\n')
+    (v / 'Archive').mkdir(parents=True)          # empty: not a case
+    return proj
+
+
+def test_the_input_spelling_is_DERIVED_from_the_projects_own_tree(tmp_path):
+    """``D01-00-0A`` holds ``d01000a.inp`` — a normalisation no ``{id}``
+    template can express, and no assumption can be trusted to guess."""
+    tree, proj = _tree(tmp_path), _nastran_like_tree(tmp_path)
+
+    v = capture_verification(_proto(), tree, tree, proj)
+
+    assert v['cases']['input']['name'] == '{stem}.inp'
+    assert v['cases']['input']['id_spelling'] == {'lower': True, 'remove': '-'}
+
+
+def test_a_support_file_does_not_make_a_case_look_like_a_non_case(tmp_path):
+    """The directory holds its input BESIDE ``rscards``/``COSHYD1``/``.optp``.
+
+    Choosing the file by name order marked 13 real cases of the real corpus
+    as non-cases; the rule has to match ANY file in the directory.
+    """
+    tree, proj = _tree(tmp_path), _nastran_like_tree(tmp_path)
+
+    v = capture_verification(_proto(), tree, tree, proj)
+
+    assert 'D02-01-1A' not in v['cases']['exclude']
+
+
+def test_a_directory_the_rule_cannot_explain_is_not_a_case(tmp_path):
+    """Including it would invent a case the corpus never declared, and it
+    would then have no golden.  Measured: 133 discovered where the corpus's
+    own discovery finds 132."""
+    tree, proj = _tree(tmp_path), _nastran_like_tree(tmp_path)
+
+    v = capture_verification(_proto(), tree, tree, proj)
+
+    assert v['cases']['exclude'] == ['Archive']
 
 
 # ── what every plan must carry, whatever the shape ────────────

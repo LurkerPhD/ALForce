@@ -209,6 +209,126 @@ def test_an_input_that_is_not_staged_cannot_produce_a_false_pass(tmp_path):
         bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
 
 
+def _dirs_corpus(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """The REAL one-per-directory shape.
+
+    A directory per case, holding an input whose name is the corpus's own
+    normalisation of the directory's (NASTRAN: ``D01-00-0A`` holding
+    ``d01000a.inp``), plus a directory that is NOT a case and must not be
+    discovered as one (``Archive``).
+    """
+    tree = tmp_path / 'build'
+    (tree / 'bin').mkdir(parents=True)
+    runner = tree / 'bin' / 'runner'
+    runner.write_text(_TARGET)
+    runner.chmod(0o755)
+    cases = tmp_path / 'verification'
+    origin = tmp_path / 'origin'
+    (origin / 'cases').mkdir(parents=True)
+    for name, body in (('D01-00-0A', 'GOOD'), ('D02-01-1A', 'GOOD')):
+        d = cases / name
+        d.mkdir(parents=True)
+        (d / f'{name.lower().replace("-", "")}.inp').write_text(body + '\n')
+        (origin / 'cases' / f'{name}.out').write_text('VALUE 1.0\n')
+    # …and a directory that is a case in nobody's sense.
+    (cases / 'Archive').mkdir(parents=True)
+    (cases / 'Archive' / 'inp').write_text('not a case\n')
+    return tree, origin, cases
+
+
+#: NASTRAN's own rule, spelled as data: the input is the case id lowercased
+#: with its dashes removed, plus the extension.
+_INPUT = {'name': '{stem}.inp', 'id_spelling': {'lower': True, 'remove': '-'}}
+
+
+def _dirs_plan(tree: Path, cases_dir: Path, **over) -> VerificationPlan:
+    kw = dict(
+        cases={'kind': 'one_per_dir', 'root': str(cases_dir),
+               'exclude': ['Archive'],
+               'id': {'from': 'dirname'}, 'input': dict(_INPUT),
+               'skip_without_input': True},
+        produced=({'name': '{input.stem}.out', 'as': 'out'},),
+        golden=Golden(source='reference_run', root='{origin}',
+                      path='cases/{case_id}.out'),
+    )
+    kw.update(over)
+    return _plan(tree, cases_dir, **kw)
+
+
+def test_the_input_name_is_the_id_in_the_CORPUS_spelling(tmp_path):
+    """A case directory whose input is not named after it verbatim.
+
+    NASTRAN's real shape: the directory is ``D01-00-0A`` and the input inside
+    it is ``d01000a.inp`` — the corpus's own normalisation.  The first
+    captured plan said ``{id}.inp``, which looks for a file that does not
+    exist, so the corpus's whole suite discovered zero cases.
+    """
+    tree, origin, cases = _dirs_corpus(tmp_path)
+    plan = _dirs_plan(tree, cases)
+
+    found = bench_suite.discover(plan, _env(tmp_path, tree, origin, cases))
+
+    assert [c.id for c in found] == ['D01-00-0A', 'D02-01-1A']
+    assert found[0].input.name == 'd01000a.inp'
+    assert all(c.input.is_file() for c in found)
+    # The generic `{stem}` binding is the SAME normalisation, so a plan can
+    # name the artifact after the same stem the corpus did.
+    assert plan.produced[0]['name'] == '{input.stem}.out'
+
+
+def test_a_directory_that_is_not_a_case_is_NOT_discovered(tmp_path):
+    """``Archive`` holds inputs and is not a case; discovering it would add a
+    case the corpus never declared, and it would then have no golden."""
+    tree, origin, cases = _dirs_corpus(tmp_path)
+    plan = _dirs_plan(tree, cases)
+
+    ids = [c.id for c in bench_suite.discover(
+        plan, _env(tmp_path, tree, origin, cases))]
+
+    assert 'Archive' not in ids
+
+
+def test_a_case_without_its_declared_input_is_SKIPPED_when_the_plan_says_so(
+        tmp_path):
+    """The corpus's own rule: a directory whose input is missing is not a
+    case.  Measured on NASTRAN: 132 of 133 directories have their input.
+
+    Declared, not assumed — a corpus that wants the gap to show up instead
+    leaves this off, and `require_min` makes it visible.
+    """
+    tree, origin, cases = _dirs_corpus(tmp_path)
+    (cases / 'D02-01-1A' / 'd02011a.inp').unlink()
+    plan = _dirs_plan(tree, cases)
+
+    assert [c.id for c in bench_suite.discover(
+        plan, _env(tmp_path, tree, origin, cases))] == ['D01-00-0A']
+
+
+def test_a_missing_input_is_a_GAP_when_the_plan_does_not_skip(tmp_path):
+    tree, origin, cases = _dirs_corpus(tmp_path)
+    (cases / 'D02-01-1A' / 'd02011a.inp').unlink()
+    # No `skip_without_input`: the gap is kept, and `require_min` shows it.
+    plan = _dirs_plan(tree, cases, cases={
+        'kind': 'one_per_dir', 'root': str(cases), 'exclude': ['Archive'],
+        'id': {'from': 'dirname'}, 'input': dict(_INPUT)})
+
+    found = bench_suite.discover(plan, _env(tmp_path, tree, origin, cases))
+
+    assert len(found) == 2
+    assert sum(1 for c in found if not c.input.is_file()) == 1
+
+
+def test_a_real_case_per_directory_run_passes(tmp_path):
+    """End to end on the shape: staged whole, compared against the golden."""
+    tree, origin, cases = _dirs_corpus(tmp_path)
+    plan = _dirs_plan(tree, cases, inputs={'from': 'case_dir'})
+
+    res = bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
+
+    assert res.ok
+    assert res.counts.p == 2
+
+
 # ── the plan's own requirements decide, not a convention ──────
 
 def test_a_run_that_reported_nothing_is_not_ok(tmp_path):

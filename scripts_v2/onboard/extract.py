@@ -1936,12 +1936,44 @@ def _lockstep_rules(rules: dict | None) -> dict:
     return out
 
 
+def _deck_root(cases_file: Path, decks: list[str]) -> Path:
+    """The directory the case list's deck paths are relative to.
+
+    NOT necessarily the directory the list itself is in: measured on MYSTRAN,
+    ``cases.txt`` sits in ``MYSTRAN_Validation/`` and the decks it names live
+    in ``MYSTRAN_Validation/decks/``, so a plan that resolved them against the
+    list's own directory looked for 485 files that are not there.
+
+    Derived from the tree rather than assumed, and rather than read from the
+    corpus's Python: the answer is whichever directory actually holds the
+    decks, which is a fact about the project.
+    """
+    base = cases_file.parent
+    if not decks:
+        return base
+    best, best_n = base, 0
+    for cand in [base] + sorted(d for d in base.iterdir() if d.is_dir()):
+        n = sum(1 for rel in decks[:40] if (cand / rel).is_file())
+        if n > best_n:
+            best, best_n = cand, n
+    return best
+
+
 def _verification_from_case_list(proto: Protocol, cases_file: Path,
                                  build: Path, root: Path,
                                  rules: dict | None = None) -> dict:
-    """A case list: per-deck runs, each judged against the reference's output."""
+    """A case list: per-deck runs, each judged against the reference's output.
+
+    The paths MIRROR the deck's own relative path, which is what the corpus
+    does (``out_rel = deck_rel.with_suffix('.out')``): a deck named
+    ``Benchmark/bar_01.DAT`` produces ``Benchmark/bar_01.out``.  Measured
+    without that: a plan looking for ``<stem>.out`` found none of the
+    reference's 973 golden files, because they keep the deck's subdirectory.
+    """
     sample = _widest_record(cases_file)
+    decks = _case_decks(cases_file, sample)
     proj_root = cases_file.parent
+    decks_root = _deck_root(cases_file, decks)
     product = ''
     for p in proto.products:
         if p.kind == 'exe':
@@ -1952,6 +1984,7 @@ def _verification_from_case_list(proto: Protocol, cases_file: Path,
         'target': {'kind': 'product', 'product': product},
         'cases': {'kind': 'case_list',
                   'root': _tree_spelling(proj_root, root),
+                  'deck_root': _tree_spelling(decks_root, root),
                   'files': [cases_file.name],
                   'include': {'directive': 'INCLUDE', 'resolve': 'relative'},
                   'record': _record_layout(sample)},
@@ -1960,9 +1993,11 @@ def _verification_from_case_list(proto: Protocol, cases_file: Path,
         'run': {'kind': 'process',
                 'argv': ['{target}', '{input.name}'], 'cwd': '{work}',
                 'exit_accept': [0], 'case_timeout_s': 60},
-        'produced': [{'name': '{input.stem}.F06', 'as': 'out'}],
+        # The artifact keeps the deck's relative path, exactly as the corpus
+        # saves it: `results_dir / out_rel`.
+        'produced': [{'name': '{deck_out}', 'as': 'out'}],
         'golden': {'source': 'reference_run', 'root': '{origin}',
-                   'path': '{case_id}.out'},
+                   'path': '{deck_out}'},
         'assertions': [
             {'kind': 'artifact', 'path': '{out}', 'exists': True},
             {'kind': 'text_lockstep', 'produced': '{out}',
@@ -1980,6 +2015,30 @@ def _verification_from_case_list(proto: Protocol, cases_file: Path,
     }
 
 
+def _case_decks(cases_file: Path, sample: str) -> list[str]:
+    """The deck paths the case list names, through its INCLUDE chain.
+
+    Read with the record layout so the right column is taken: the deck is a
+    named field, not "the second thing on the line".
+    """
+    rec = _record_layout(sample)
+    sep = rec.get('sep', ';')
+    deck_field = int((rec.get('deck') or {}).get('field', 1))
+    accept = set((rec.get('types') or {}).get('accept') or ())
+    type_field = int((rec.get('types') or {}).get('field', 0))
+    out: list[str] = []
+    for line in _chain_records(cases_file):
+        fields = [f.strip() for f in line.split(sep)]
+        if len(fields) <= max(deck_field, type_field):
+            continue
+        if accept and fields[type_field] not in accept:
+            continue
+        deck = fields[deck_field].replace('\\', '/')
+        if deck and deck not in out:
+            out.append(deck)
+    return out
+
+
 def _verification_from_case_dirs(proto: Protocol, case_dir: Path,
                                  build: Path, root: Path,
                                  rules: dict | None = None) -> dict:
@@ -1990,9 +2049,25 @@ def _verification_from_case_dirs(proto: Protocol, case_dir: Path,
     staging just the input produces a case that cannot run, which then reads
     as a failure of the transpiler.
     """
-    sample_dir = next(d for d in sorted(case_dir.iterdir()) if d.is_dir())
-    inputs = sorted(f.name for f in sample_dir.iterdir() if f.is_file())
-    name_t = inputs[0] if inputs else '{id}.inp'
+    # A case directory is one that HOLDS the input its own id spells.  The
+    # spelling is the corpus's — NASTRAN's `D01-00-0A` holds `d01000a.inp` —
+    # and it is read here rather than guessed: a plan that said `{id}.inp`
+    # discovered zero cases for that corpus.
+    dirs = [d for d in sorted(case_dir.iterdir())
+            if d.is_dir() and not d.name.startswith('.')]
+    exclude, dispositions, name_t = _case_dir_rules(dirs)
+    spelling = {}
+    for d in dispositions:
+        if d == 'lower':
+            spelling['lower'] = True
+        elif d.startswith('remove:'):
+            spelling['remove'] = d.split(':', 1)[1]
+    # Whether a case missing its input is skipped is the corpus's own
+    # behaviour.  A corpus that excludes directories at all is one whose
+    # discovery requires the input; one that excludes nothing is one that
+    # treats every directory as a case.
+    skip_missing = bool(exclude)
+
     product = ''
     for p in proto.products:
         if p.kind == 'exe':
@@ -2003,8 +2078,10 @@ def _verification_from_case_dirs(proto: Protocol, case_dir: Path,
         'target': {'kind': 'product', 'product': product},
         'cases': {'kind': 'one_per_dir',
                   'root': _tree_spelling(case_dir, root),
+                  'exclude': exclude,
                   'id': {'from': 'dirname'},
-                  'input': {'name': _id_spelling(name_t)}},
+                  'input': {'name': name_t, 'id_spelling': spelling},
+                  'skip_without_input': skip_missing},
         'inputs': {'from': 'case_dir',
                    'exclude_suffix': ['.out', '.sof1', '.txt']},
         'staging': [],
@@ -2027,6 +2104,85 @@ def _verification_from_case_dirs(proto: Protocol, case_dir: Path,
                        'correctness — the corpus ships no reference output'),
         'comment': f'captured from {case_dir}',
     }
+
+
+def _case_dir_rules(dirs) -> tuple[list[str], list[str], str]:
+    """How a corpus names a case's input, derived from the corpus's OWN tree.
+
+    Returns ``(excluded_names, spelling_dispositions, input_template)``.
+
+    The rule is the normalisation that explains the MOST directories: a
+    corpus's tree contains the cases and possibly a directory that is not one
+    (NASTRAN's ``Archive``), so the test is coverage, not unanimity.  Measured:
+    requiring every directory to fit rejected all four candidate spellings and
+    fell through to a template that matched nothing, and only a glob fallback
+    in the runner kept the corpus discoverable — a plan that works by accident
+    is a plan that stops working silently.
+
+    Deriving it rather than assuming it matters because guessing wrong is
+    silent: every case simply fails to be found.  Measured: a plan that said
+    ``{id}.inp`` discovered zero cases for this corpus, whose directory is
+    ``D01-00-0A`` and whose input is ``d01000a.inp``.
+    """
+    # EVERY file in each directory, not the alphabetically first: a case
+    # directory holds its input beside support files (``COSHYD1``,
+    # ``rscards``, ``t03111a.optp``), and picking by name order marked 13
+    # real cases as non-cases.  A directory is explained when ANY file in it
+    # is what the rule spells.
+    tree: list[tuple[str, list[Path]]] = []
+    for d in dirs:
+        files = sorted(f for f in d.iterdir()
+                       if f.is_file() and not f.name.startswith('.'))
+        if files:
+            tree.append((d.name, files))
+    if not tree:
+        return [], [], '{id}.inp'
+
+    candidates: list[tuple[list[str], object]] = [
+        ([], lambda c: c),                              # verbatim
+        (['lower'], str.lower),
+    ]
+    for ch in ('-', '_', '.'):
+        candidates.append(([f'remove:{ch}'],
+                           lambda c, ch=ch: c.replace(ch, '')))
+        candidates.append((['lower', f'remove:{ch}'],
+                           lambda c, ch=ch: c.lower().replace(ch, '')))
+
+    def spell(cid: str, dispositions) -> str:
+        out = cid
+        if 'lower' in dispositions:
+            out = out.lower()
+        for d in dispositions:
+            if d.startswith('remove:'):
+                out = out.replace(d.split(':', 1)[1], '')
+        return out
+
+    scored = []
+    for dispositions, _fn in candidates:
+        hits, suffix = 0, ''
+        for cid, files in tree:
+            want = spell(cid, dispositions)
+            for f in files:
+                if f.stem == want:
+                    hits += 1
+                    suffix = suffix or f.suffix
+                    break
+        scored.append((hits, dispositions, suffix))
+    hits, dispositions, suffix = max(scored, key=lambda t: t[0])
+    if hits == 0:
+        return [], [], '{id}.inp'
+
+    explained = {cid for cid, files in tree
+                 if any(f.stem == spell(cid, dispositions) for f in files)}
+    # A directory the rule cannot explain is NOT a case — and that includes a
+    # directory holding nothing at all, which is how NASTRAN's ``Archive`` is
+    # excluded: the corpus's own discovery reads a fixed-named input inside
+    # each directory and a directory without one is not a case.  Measured:
+    # leaving it in discovered 133 where the corpus finds 132.
+    excluded = [d.name for d in dirs
+                if not d.name.startswith('.') and d.name not in explained]
+    template = ('{stem}' if dispositions else '{id}') + (suffix or '.inp')
+    return excluded, dispositions, template
 
 
 def _id_spelling(sample_name: str) -> str:

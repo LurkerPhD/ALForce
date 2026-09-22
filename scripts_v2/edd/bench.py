@@ -12,7 +12,6 @@ import time
 
 from pathlib import Path
 
-from . import bench_hooks
 from . import bench_suite
 from . import config as cfg_mod
 from . import count
@@ -52,7 +51,8 @@ def load_plan(cfg: dict):
 
 
 def plan_env(plan, build_dir: Path, cfg: dict,
-             origin_dir: Path | None = None) -> 'bench_suite.Env':
+             origin_dir: Path | None = None,
+             exe_path: Path | None = None) -> 'bench_suite.Env':
     """The run-time roots a plan is executed against.
 
     ``target`` is the plan's own answer, not the harness's: a product corpus's
@@ -63,8 +63,14 @@ def plan_env(plan, build_dir: Path, cfg: dict,
     from .runner import _resolve_jobs
     build_dir = Path(build_dir)
     if plan.target.kind == 'product':
-        target = build_dir / 'bin' / plan.target.product
+        # The caller's answer wins when it has one: `exe_path` is the
+        # harness's long-standing convention for where a product lands, and
+        # the plan's job is to say WHICH product, not to second-guess where.
+        target = Path(exe_path) if exe_path else \
+            build_dir / 'bin' / plan.target.product
     else:
+        # A tree corpus: the harness used to hand it `<tree>/bin/<binary>`,
+        # which for a library names a path that does not exist.
         target = build_dir
     return bench_suite.Env(
         target=target, tree=build_dir,
@@ -107,43 +113,35 @@ def run_benchmark_suite(exe_path: Path, cfg: dict,
     own loop), so a tight process timeout (120s) kills a legitimate
     full-suite run mid-way (audit finding 7.2.1).
 
-    The argv is built by the corpus's ``bench_argv`` hook, resolved from
-    *cfg*; the harness supplies no corpus-specific flags of its own.  See
-    :mod:`edd.bench_hooks` for the contract.
+    The command line comes from the plan — entries that do not exist yet
+    simply have no benchmark, which is the honest answer.
     """
+    del timeout, keep_going  # the plan's own case_timeout_s is the bound
     plan = load_plan(cfg or {})
-    if plan is not None:
-        return _run_planned(plan, cfg, exe_path, origin_dir, keep_going,
-                            build_dir)
-
-    bscript = cfg_mod.benchmark_script_path(cfg or {})
-    env = bench_hooks.BenchEnv(
-        exe=exe_path, build_dir=build_dir, origin_dir=origin_dir,
-        results_dir=None, timeout=timeout, keep_going=keep_going)
-    cmd = [sys.executable, '-u', str(bscript)] + bench_hooks.resolve(cfg).argv(env)
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, cwd=PROJECT_ROOT, start_new_session=True)
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-        return (stdout or '') + '\n' + (stderr or ''), (proc.returncode == 0)
-    except subprocess.TimeoutExpired:
-        try:
-            pgid = os.getpgid(proc.pid)
-            os.killpg(pgid, signal.SIGKILL)
-        except (ProcessLookupError, OSError):
-            proc.kill()
-        stdout, stderr = proc.communicate()
-        return (stdout or '') + '\n' + (stderr or ''), False
+    if plan is None:
+        return '', True
+    return _run_planned(plan, cfg, exe_path, origin_dir, build_dir)
 
 
 def parse_total_cpu(bench_output: str, cfg: dict | None = None) -> float | None:
     """Load-immune CPU seconds from the benchmark output, if it reports any.
 
-    Delegates to the corpus's ``bench_parse_cpu`` hook (default: the
-    ``Total CPU time: N.NNNs`` convention).  Returns None when nothing is
-    reported, so callers fall back to wall elapsed.
+    The mechanism MEASURES its own aggregate (a ``RUSAGE_CHILDREN`` delta
+    around each case) and prints ``Benchmark Total CPU time:``, so there is
+    one spelling to read.  It used to delegate to a per-corpus
+    ``bench_parse_cpu`` hook whose default then had to exclude two other
+    spellings the corpora also print — a parsing problem that existed only
+    because three scripts each printed their own.
     """
-    return bench_hooks.resolve(cfg or {}).parse_cpu(bench_output)
+    del cfg
+    for line in (bench_output or '').splitlines():
+        if 'Benchmark Total CPU time' not in line:
+            continue
+        try:
+            return float(line.split(':')[1].strip().rstrip('s'))
+        except (IndexError, ValueError):
+            return None
+    return None
 
 
 def extract_fail_details(bench_output: str, bench_ok: bool) -> str:
@@ -185,35 +183,25 @@ def builder_forget_build(builder, build_dir: Path) -> None:
 
 
 def _run_planned(plan, cfg: dict, exe_path: Path,
-                 origin_dir: Path | None, keep_going: bool,
+                 origin_dir: Path | None,
                  build_dir: Path | None) -> tuple[str, bool]:
-    """Run the suite the plan describes.  Returns ``(output, ok)``.
-
-    ``keep_going`` is the plan's ``report.repeats``-era flag and is not
-    forwarded: whether a suite continues past a failure is a property of the
-    suite the corpus describes, not of one caller's wish.
-    """
-    del keep_going
+    """Run the suite the plan describes.  Returns ``(output, ok)``."""
     build = Path(build_dir) if build_dir else Path(exe_path).parent.parent
-    result = bench_suite.run(plan, plan_env(plan, build, cfg, origin_dir))
+    result = bench_suite.run(
+        plan, plan_env(plan, build, cfg, origin_dir, exe_path))
     return result.output, result.ok
 
 
 def origin_ready(origin_dir: Path, cfg: dict | None = None) -> bool:
     """True if *origin_dir* already holds a usable origin for this corpus."""
     plan = load_plan(cfg or {})
-    if plan is not None:
-        # COMPLETELY, not approximately: the old check was "any .out under
-        # here", so a killed reference run leaving one file of 132 reported
-        # ready and the rest were then scored as runtime-only passes.
-        return bench_suite.origin_ready(
-            plan, plan_env(plan, Path(origin_dir), cfg or {},
-                           Path(origin_dir)))
-
-    env = bench_hooks.BenchEnv(
-        exe=Path(), build_dir=None, origin_dir=origin_dir,
-        results_dir=None, timeout=0, keep_going=False)
-    return bench_hooks.resolve(cfg or {}).origin_ready(env)
+    if plan is None:
+        return False
+    # COMPLETELY, not approximately: the old check was "any .out under here",
+    # so a killed reference run leaving one file of 132 reported ready and
+    # the cases without a golden were then scored as runtime-only passes.
+    return bench_suite.origin_ready(
+        plan, plan_env(plan, Path(origin_dir), cfg or {}, Path(origin_dir)))
 
 
 def save_origin(results_dir: Path, origin_dir: Path, cfg: dict | None = None,
@@ -225,20 +213,48 @@ def save_origin(results_dir: Path, origin_dir: Path, cfg: dict | None = None,
     than vacuously copying nothing.
     """
     plan = load_plan(cfg or {})
-    if plan is not None:
-        if not ok:
-            # A failed reference run captures NOTHING.  One rule, here,
-            # instead of a guard each corpus's hook had to remember.
-            return 0
-        build = Path((cfg or {}).get('target_dir', Path(origin_dir).parent))
-        env = plan_env(plan, build, cfg or {}, Path(origin_dir))
-        env.results = Path(results_dir)
-        return bench_suite.ensure_reference(plan, env)
+    plan = load_plan(cfg or {})
+    if plan is None:
+        return 0
+    if not ok:
+        # A failed reference run captures NOTHING.  One rule, here, instead of
+        # a guard each corpus's hook had to remember.
+        return 0
+    build = Path((cfg or {}).get('target_dir', Path(origin_dir).parent))
+    env = plan_env(plan, build, cfg or {}, Path(origin_dir))
+    env.results = Path(results_dir)
+    return bench_suite.ensure_reference(plan, env)
 
-    env = bench_hooks.BenchEnv(
-        exe=Path(), build_dir=None, origin_dir=origin_dir,
-        results_dir=results_dir, timeout=0, keep_going=False, ok=ok)
-    return bench_hooks.resolve(cfg or {}).save_origin(env)
+
+def _ensure_origin_from_plan(ctx, build_dir: Path, exe_path: Path,
+                             origin_dir: Path) -> bool:
+    """Capture the reference's own output, by running the plan ONCE.
+
+    The plan's `ensure_reference` is both the run and the capture, so the
+    verdict and the goldens come from the same execution.  A reference run
+    that is not green captures nothing — by construction, not by a guard.
+    """
+    plan = load_plan(ctx.cfg or {})
+    env = plan_env(plan, build_dir, ctx.cfg or {}, origin_dir, exe_path)
+    _t0 = time.monotonic()
+    n = bench_suite.ensure_reference(plan, env)
+    log.action(f"benchmark OK — {time.monotonic() - _t0:.3f}s (wall)",
+               action=Action.OK)
+    if n == 0:
+        log.action("origin run captured nothing — aborting; see "
+                   f"{env.results}", action=Action.ERROR)
+        return False
+    # Keep the origin EXECUTABLE with the baseline: the pure-Fortran binary
+    # beside the goldens is what regression/perf tooling compares against.
+    # Nothing to do when the build happened IN the origin — which is the
+    # normal case, and where a copy would be the file copying onto itself
+    # (`SameFileError`, measured).
+    dst = origin_dir / 'bin' / exe_path.name
+    if exe_path.is_file() and not dst.exists():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(exe_path), str(dst))
+    log.action(f"origin ready — {n} goldens captured", action=Action.OK)
+    return True
 
 
 def origin_jobs(ctx) -> int:
@@ -318,6 +334,13 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
     origin_dir.mkdir(parents=True, exist_ok=True)
     # Run the FULL suite on the original.  No golden is compared; -k keeps
     # going so every test's .out is captured.
+    #
+    # WITH A PLAN the capture IS the run: `bench_suite.ensure_reference` runs
+    # the plan against the reference and keeps what the plan calls golden, so
+    # calling `run_benchmark_suite` here as well ran the whole suite TWICE —
+    # once for a verdict nothing consumes, once for the goldens.
+    if load_plan(ctx.cfg or {}) is not None:
+        return _ensure_origin_from_plan(ctx, build_dir, exe_path, origin_dir)
     _bench_t0 = time.monotonic()
     bench_output, bench_ok = run_benchmark_suite(
         exe_path, timeout=timeout, cfg=ctx.cfg,

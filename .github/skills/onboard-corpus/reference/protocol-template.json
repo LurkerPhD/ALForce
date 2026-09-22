@@ -118,6 +118,10 @@
       "_flags": "Link-time flags, when the recorded link line had any. Omitted when empty."
     }
   ],
+  "_tests": "Tests the BUILD SYSTEM registered, captured through its own interface (`ctest --show-only=json-v1`), never by parsing a generated Testfile.  Each is {name, command, working_directory?, depends?}; `depends` is the build system's own ordering.  A consumer that can register these can run the project's suite against a build it generated -- measured without this: the generated tree built 7045/7045 objects and the benchmark died in 0.022s with 'no CTest registration'.  Omitted when the build registers nothing.",
+  "tests": [],
+  "_support_files": "Files the registered tests READ that the build neither compiles nor generates, carried as CONTENT ({path, content}) because there is no command to replay -- the derivation is a string(REPLACE) in the project's own CMakeLists, and reimplementing it here would be a second and worse implementation of something the build already ran.  Only what a test READS is captured: its `-DOUTPUT=` files are results, and writing them would hand the suite a run it did not perform.  Measured on LAPACK: 9 files, ~101 KB.  Omitted when there are none.",
+  "support_files": [],
   "_own_roots": "The corpus's OWN source roots, in the protocol's own spelling. A corpus is vendored together with the third-party libraries its build links, and those are built natively rather than converted. Read from the PROJECT (its .gitmodules, via git config -f; or the build's CMakeCache <Name>_SOURCE_DIR entries), closed under generation. EMPTY means no narrowing: every unit is the corpus's own.",
   "own_roots": []
 }

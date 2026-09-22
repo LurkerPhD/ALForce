@@ -235,9 +235,8 @@ def generate_dummy_project(
         "p.add_argument('--timeout')\n"
         "p.add_argument('-k', action='store_true')\n\n\n"
         # A GUARD, and not decoration: the harness IMPORTS this file to read
-        # the corpus's hooks (see edd.bench_hooks.corpus_module), so
-        # module-level argument parsing runs at import time and kills the
-        # process it was imported into.
+        # the plan runs it as a SUBPROCESS with its own argv, so the
+        # parsing must happen under `__main__` and not at import.
         "def main():\n"
         "    args, _ = p.parse_known_args()\n"
         "    if not args.x or not Path(args.x).exists():\n"
@@ -270,9 +269,38 @@ def generate_dummy_project(
         "        cpp.write_text('// dummy cpp\\n')\n"
     )
 
+    # The corpus's ACCEPTANCE, as data — the same shape the real corpora use.
+    # The dummy's own verdict is what its script prints, so the plan reads
+    # that rather than the harness importing the script for hooks.
+    decks = root / "decks"
+    decks.mkdir(parents=True, exist_ok=True)
+    (decks / "case1.in").write_text("dummy\n")
+    (origin / "self_verifying.origin").write_text("reference run was clean\n")
+    (root / "verification_plan.json").write_text(json.dumps({
+        "plan_version": 1,
+        "target": {"kind": "product", "product": "dummy"},
+        "cases": {"kind": "one_per_dir", "root": str(decks),
+                  "id": {"from": "stem"}, "input": {"name": "{id}.in"}},
+        "inputs": {"from": "input_only"},
+        "staging": [],
+        "run": {"kind": "process",
+                "argv": ["python3", str(benchmark_script), "-x", "{target}"],
+                "cwd": "{work}", "exit_accept": [0], "case_timeout_s": 60},
+        "produced": [],
+        "golden": {"source": "none", "root": "{origin}", "path": "",
+                   "stamp": "self_verifying.origin"},
+        "assertions": [{"kind": "self_report", "in": "suite_stdout",
+                        "reader": {"pattern": r"PASS: (?P<passed>\d+)"},
+                        "require_min": {"passed": 1},
+                        "require_zero": ["failed"]}],
+        "report": {"repeats": 1},
+        "summary": {"require_zero": ["diff", "crash", "timeout"],
+                    "require_min": {"pass": 1}},
+        "comment": "synthetic corpus",
+    }, indent=2))
+
     cfg = {
         "comment": "dummy EDD benchmark",
-        "benchmark_script": "dummy_benchmark.py",
         "protocol": "protocol.json",
         "tree_root": str(root),
         "target_dir": str(root),

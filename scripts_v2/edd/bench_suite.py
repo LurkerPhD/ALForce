@@ -84,6 +84,8 @@ class Case:
     work: Path
     produced: dict[str, Path] = field(default_factory=dict)
     golden: Path | None = None
+    deck_rel: str = ''
+    deck_out: str = ''
 
 
 @dataclass
@@ -94,6 +96,7 @@ class CaseResult:
     detail: str = ''
     diffs: list = field(default_factory=list)
     cpu: float = 0.0
+    stdout: str = ''
 
 
 @dataclass
@@ -127,8 +130,13 @@ def _bindings(env: Env, case: Case | None = None) -> dict[str, str]:
             'work': str(case.work),
             'case_id': case.id,
             'input.name': case.input.name,
-            'input.stem': case.input.stem,
+            # The corpus's spelling of the id, so an artifact named after the
+            # case matches the name the corpus gave it.
+            'input.stem': case.input.stem or case.id,
         })
+        if case.deck_out:
+            out['deck_rel'] = case.deck_rel
+            out['deck_out'] = case.deck_out
         for name, path in case.produced.items():
             out[name] = str(path)
         if case.golden is not None:
@@ -416,7 +424,8 @@ def discover(plan, env: Env) -> list[Case]:
     raise PlanRunError(f'cases.kind {kind!r} is not one this mechanism runs')
 
 
-def _make_case(case_id: str, input_path: Path, env: Env, plan) -> Case:
+def _make_case(case_id: str, input_path: Path, env: Env, plan,
+               deck_rel: str = '') -> Case:
     """A case, with the plan's ``produced`` and ``golden`` spelled out.
 
     Every discovery path returns through here, so a case always carries its
@@ -426,6 +435,13 @@ def _make_case(case_id: str, input_path: Path, env: Env, plan) -> Case:
     """
     work = env.results / 'work' / case_id
     case = Case(id=case_id, input=input_path, work=work)
+    if deck_rel:
+        # Set BEFORE the templates are spelled: an artifact mirrors the
+        # deck's own relative path (`Benchmark/bar_01.DAT` ->
+        # `Benchmark/bar_01.out`), and a binding assigned after the fact is a
+        # binding the plan's `{deck_out}` never saw.
+        case.deck_rel = deck_rel
+        case.deck_out = str(Path(deck_rel).with_suffix('.out'))
     bind = _bindings(env, case)
     bind.setdefault('golden', '')
     for entry in plan.produced:
@@ -445,6 +461,47 @@ def _spell(template: str, bindings: dict[str, str]) -> str:
     return out
 
 
+
+def _id_spelling(case_id: str, spec: dict | None) -> str:
+    """The case id in the CORPUS's own spelling.
+
+    A corpus names its case directories one way and the inputs inside them
+    another: NASTRAN's directory is ``D01-00-0A`` and its input is
+    ``d01000a.inp``.  The spelling is part of the declaration — inferred from
+    nothing — which is what makes ``{stem}`` usable in both the input's name
+    and the artifact's.  Measured: a captured plan that said ``{id}.inp``
+    discovered zero cases for that whole corpus.
+    """
+    out = case_id
+    spec = spec or {}
+    if spec.get('lower'):
+        out = out.lower()
+    for ch in spec.get('remove', '') or '':
+        out = out.replace(ch, '')
+    return out
+
+
+def _find_input(case_dir: Path, case_id: str,
+                inp_spec: dict) -> Path | None:
+    """The case's input file, or ``None`` when the corpus's rule finds none.
+
+    ``None`` is a real answer: the corpus's own discovery SKIPS a directory
+    whose input is absent (NASTRAN: 132 of 133 directories are cases).  What
+    it must not be is a silent skip — the plan says ``skip_without_input`` or
+    the gap is kept and `require_min` makes it visible.
+    """
+    name_t = inp_spec.get('name')
+    if not name_t:
+        return None
+    stem = _id_spelling(case_id, inp_spec.get('id_spelling'))
+    cand = case_dir / name_t.replace('{stem}', stem).replace('{id}', case_id)
+    if cand.is_file():
+        return cand
+    globbed = sorted(case_dir.glob(name_t.replace('{stem}', '*')
+                                   .replace('{id}', '*')))
+    return globbed[0] if globbed else None
+
+
 def _discover_one_per_dir(spec, root: Path, env: Env, plan) -> list[Case]:
     """A case per entry under *root*: a directory (NASTRAN), or a file.
 
@@ -452,15 +509,24 @@ def _discover_one_per_dir(spec, root: Path, env: Env, plan) -> list[Case]:
     inside it; a flat directory of inputs is the same declaration with the
     stem as the id.
     """
-    name_t = (spec.get('input') or {}).get('name', '{id}')
+    inp_spec = spec.get('input') or {}
     id_from = (spec.get('id') or {}).get('from', 'dirname')
+    exclude = set(spec.get('exclude') or ())
+    skip_missing = bool(spec.get('skip_without_input'))
     out: list[Case] = []
     if not root.is_dir():
         return out
     for entry in sorted(root.iterdir()):
+        if entry.name in exclude or entry.name.startswith('.'):
+            # A directory the corpus declares is not a case: discovering it
+            # would invent a case the corpus never declared, with no golden.
+            continue
         if entry.is_dir():
             case_id = entry.name
-            inp = entry / name_t.replace('{id}', case_id)
+            inp = _find_input(entry, case_id, inp_spec)
+            if inp is None and skip_missing:
+                continue
+            inp = inp or entry / (inp_spec.get('name') or '{id}')
         elif entry.is_file():
             case_id = entry.stem if id_from == 'stem' else entry.name
             inp = entry
@@ -507,6 +573,7 @@ def _discover_case_list(spec, root: Path, env: Env, plan) -> list[Case]:
     for f in files:
         _read(root / f)
 
+    deck_root = _root(spec.get('deck_root') or spec.get('root', ''), env)
     seen: dict[str, Case] = {}
     for line in lines:
         fields = [f.strip() for f in line.split(sep)]
@@ -518,7 +585,7 @@ def _discover_case_list(spec, root: Path, env: Env, plan) -> list[Case]:
         if deck in seen:
             continue
         case_id = Path(deck).stem
-        seen[deck] = _make_case(case_id, root / deck, env, plan)
+        seen[deck] = _make_case(case_id, deck_root / deck, env, plan, deck)
     return [seen[k] for k in sorted(seen)]
 
 
@@ -586,8 +653,7 @@ def _run_process(plan, env: Env, case: Case) -> CaseResult:
     except subprocess.TimeoutExpired:
         elapsed = time.monotonic() - started
         return CaseResult(case.id, 'timeout', elapsed,
-                          f'({elapsed:.1f}s > {budget}s)',
-                          [])
+                          f'({elapsed:.1f}s > {budget}s)', [])
     elapsed = time.monotonic() - started
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     cpu = ((after.ru_utime - before.ru_utime)
@@ -600,8 +666,9 @@ def _run_process(plan, env: Env, case: Case) -> CaseResult:
         # one it was is in the detail.
         why = f'signal {-rc}' if rc < 0 else f'exit {rc}'
         return CaseResult(case.id, 'crashed', elapsed,
-                          f'({why}, {elapsed:.1f}s)  {out.strip()[:200]}')
-    return CaseResult(case.id, 'pass', elapsed, cpu=cpu)
+                          f'({why}, {elapsed:.1f}s)  {out.strip()[:200]}',
+                          stdout=out)
+    return CaseResult(case.id, 'pass', elapsed, cpu=cpu, stdout=out)
 
 
 def _check_assertions(plan, env: Env, case: Case) -> CaseResult | None:
@@ -644,6 +711,11 @@ def _check_assertions(plan, env: Env, case: Case) -> CaseResult | None:
             if problems:
                 return CaseResult(case.id, 'diff', 0.0,
                                   '(' + '; '.join(problems) + ')')
+        elif kind in ('self_report', 'suite'):
+            # Judged ONCE over the whole run, in `_finish`: a corpus's report
+            # is about the run, not about one case, and reading it per case
+            # would apply the same criterion N times.
+            continue
         elif kind == 'field_assertion':
             raise PlanRunError(
                 f'assertion kind {kind!r} is declared but this mechanism '
@@ -675,6 +747,10 @@ def run(plan, env: Env) -> SuiteResult:
             case.work.mkdir(parents=True, exist_ok=True)
             _stage(plan, env, case)
             res = _run_process(plan, env, case)
+            # A per-case run's own output is where such a corpus states its
+            # report, exactly as a suite's is: collecting it here is what lets
+            # `self_report` judge either shape without a second code path.
+            suite_stdout += getattr(res, 'stdout', '') or ''
             if res.verdict == 'pass':
                 failed = _check_assertions(plan, env, case)
                 if failed is not None:

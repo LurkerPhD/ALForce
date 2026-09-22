@@ -24,9 +24,17 @@ from edd.modules import edd_mods  # noqa: E402
 
 # ── Bug A: ensure_origin must materialize the origin dir first ──
 def test_ensure_origin_creates_origin_dir_before_benchmark(tmp_path, monkeypatch):
-    """The generation run must pass an EXISTING baseline dir to benchmark.
-    A missing dir makes benchmark.py exit(1) before running any test, so no
-    .out is captured and origin comes out empty (the 0-file bug)."""
+    """The generation run must pass an EXISTING baseline dir.
+
+    A missing dir makes the old script exit(1) before running any test, so no
+    output is captured and the origin comes out empty (the 0-file bug).  The
+    mechanism's own runner creates the results dir it writes into, so the
+    contract it must keep is the one that mattered: the directory the origin
+    will FILL exists when the reference runs, and the run's output lands in
+    it.
+    """
+    import json
+
     class Builder:
         BINARY_NAME = 'nastran'
 
@@ -38,34 +46,69 @@ def test_ensure_origin_creates_origin_dir_before_benchmark(tmp_path, monkeypatch
 
         def _build_fort(self, d, jobs, fflags, clean=False):
             (d / 'bin').mkdir(parents=True, exist_ok=True)
-            (d / 'bin' / 'nastran').write_text('exe')
+            exe = d / 'bin' / 'nastran'
+            exe.write_text('#!/bin/sh\ncp "$(dirname "$0")/../d01000a.out" .\n'
+                           'exit 0\n')
+            exe.chmod(0o755)
+            (d / 'd01000a.out').write_text('OUT\n')
             return True, 'ok'
+
+    build = tmp_path / 'build'
+    (build / 'bin').mkdir(parents=True, exist_ok=True)
+    # A REAL executable: the plan runs it, so the fixture must run too.
+    exe = build / 'bin' / 'nastran'
+    exe.write_text('#!/bin/sh\ncp "$(dirname "$0")/../d01000a.out" .\n'
+                   'exit 0\n')
+    exe.chmod(0o755)
+    (build / 'd01000a.out').write_text('OUT\n')
+    case_dir = tmp_path / 'verification' / 'D01-00-0A'
+    case_dir.mkdir(parents=True)
+    (case_dir / 'd01000a.inp').write_text('INP\n')
+    proto = build / 'protocol_fortran.json'
+    proto.write_text(json.dumps({
+        'protocol_version': 1, 'compilation': [], 'generated_inputs': [],
+        'products': [{'output': '${TREE}/bin/nastran', 'kind': 'exe',
+                      'objects': ['a']}]}))
+    (build / 'verification_plan.json').write_text(json.dumps({
+        'plan_version': 1,
+        'target': {'kind': 'product', 'product': 'nastran'},
+        'cases': {'kind': 'one_per_dir', 'root': str(tmp_path / 'verification'),
+                  'id': {'from': 'dirname'},
+                  'input': {'name': '{stem}.inp',
+                            'id_spelling': {'lower': True, 'remove': '-'}}},
+        'inputs': {'from': 'case_dir'},
+        'staging': [],
+        'run': {'kind': 'process', 'argv': ['{target}', '{input.name}'],
+                'cwd': '{work}', 'exit_accept': [0], 'case_timeout_s': 60},
+        # The fixture's program writes into its cwd, so the artifact is
+        # named where that lands — a legitimate plan shape, and the
+        # simplest one for a synthetic corpus.
+        'produced': [{'name': 'work/{case_id}/{input.stem}.out', 'as': 'out'}],
+        'golden': {'source': 'reference_run', 'root': '{origin}',
+                   'path': '{input.stem}.out'},
+        'assertions': [],
+        'report': {'repeats': 1},
+        'summary': {'require_zero': ['diff'], 'require_min': {'pass': 1}},
+    }))
 
     class Ctx:
         origin_dir = tmp_path / 'origin'
-        cfg = {'jobs': 1}
+        cfg = {'jobs': 1, 'protocol': str(proto),
+               'target_dir': str(build), 'tree_root': str(build),
+               '_config_dir': tmp_path}
         builder = Builder()
 
-    seen = {}
-
-    def fake_run(exe_path, origin_dir=None, timeout=1800, cfg=None,
-                 keep_going=False, build_dir=None):
-        seen['origin_exists'] = Path(origin_dir).is_dir()
-        if not seen['origin_exists']:
-            return ('ERROR: baseline directory not found: '
-                    f'{origin_dir}', False)
-        res = Path(exe_path).parent.parent / 'benchmark_results'
-        (res / 'D11-01-1A').mkdir(parents=True, exist_ok=True)
-        (res / 'D11-01-1A' / 'D11-01-1A.out').write_text('{}')
-        return 'PASS: 1', True
-
-    monkeypatch.setattr(bench, 'run_benchmark_suite', fake_run)
+    # The plan path runs and captures in ONE step (`ensure_reference`), so
+    # there is no seam to intercept — and nothing to intercept: what matters
+    # is that the reference's own output ends up IN the origin, which is
+    # asserted directly.  A seam that had to exist for the assertion to fire
+    # was the old mechanism's shape.
     ok = bench.ensure_origin(Ctx())
+
     assert ok
-    assert seen['origin_exists']   # the regression: dir existed when benchmark ran
-    assert (tmp_path / 'origin' / 'D11-01-1A' / 'D11-01-1A.out').exists()
-    # the origin executable must be preserved alongside the .out baseline
-    assert (tmp_path / 'origin' / 'bin' / 'nastran').read_text() == 'exe'
+    assert (tmp_path / 'origin' / 'd01000a.out').read_text() == 'OUT\n', \
+        'the reference run\'s output must be what the origin holds'
+    assert (tmp_path / 'origin' / 'bin' / 'nastran').is_file()
 
 
 def test_ensure_origin_zero_out_fails(tmp_path, monkeypatch):

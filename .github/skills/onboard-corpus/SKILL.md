@@ -247,6 +247,75 @@ Four defects it has actually caught, each of which fails SILENTLY:
 * **output flags were kept.** `-o <path>` among a unit's options makes the
   compiler answer "output filename specified twice".
 
+## The OTHER half: how the project says a run was CORRECT
+
+A protocol answers "how is this built?".  The flow also asks "how do we know a
+run of it was right?", and that is a **separate artifact**, `verification_plan.json`,
+produced by the SAME onboarding pass and committed the same way (gzipped,
+expanded on use).  It is one mechanism for every project, so getting it right
+is the same kind of work as the protocol and getting it wrong costs the same.
+
+**Ask the project how it says a run is correct — do not infer it from the
+outputs.**  Three declarations exist in practice, and they are told apart by
+what the project HAS, never by its name:
+
+| the project has | the plan says | who judges |
+|---|---|---|
+| tests its build system registered (`protocol.tests`) | `cases.kind: build_system_tests`, `target: tree`, `run.kind: suite` | the suite's own report (`self_report`) |
+| a case list with an `INCLUDE` chain and per-record fields | `cases.kind: case_list` (+ the record layout, read from the file) | per-case, against the reference's own output |
+| one directory per case | `cases.kind: one_per_dir` | per-case, against the reference's own output |
+
+**What "the project's own declaration" means here.**  For the case list the
+RECORD LAYOUT is the project's — which column is the deck, which is a
+selector, which is a reference value and a tolerance — read THROUGH the
+`INCLUDE` chain and from the **widest** record, because a corpus mixes
+asserted and unasserted entries and a narrow one would drop the criteria for
+the whole corpus.  For the volatile-line list and the numeric tolerance
+(`rtol`/`atol`), pass the file that states them as `declaration=`; do NOT
+search for it, because a search that widened until it found something would
+find a NEIGHBOUR's.
+
+**A declaration may live in a SIBLING.**  A validation suite maintained as its
+own repository is a sibling directory named after the project
+(`MYSTRAN` / `MYSTRAN_Validation`), so the search looks at the project and then
+at the siblings whose names begin with it.  Ambiguity is REFUSED, never
+resolved by picking one: picking silently verifies a corpus against another
+project's cases, and the result reads as a wrong answer instead of a wrong
+choice.
+
+**Completeness is not optional, and `problems()` is the authority.**  A plan
+is refused when it could produce a verdict with nothing behind it:
+
+* no `summary.require_min` — a run whose results nobody could read would pass;
+* a `process` run with no `inputs` — the workload is handed a bare input name
+  with its cwd in a work dir, so a plan that does not say what to stage
+  describes a run that reads nothing.  Measured: every case "passed";
+* a `golden.source: none` with no `stamp` — then every origin counts as ready,
+  including one a killed reference run left half written;
+* a bare `$` in a path (`$$` is a literal dollar), or a `golden.root` that is a
+  literal path rather than a binding.
+
+**The origin is one rule for every project**: run the REFERENCE instance
+through this same plan and keep what the plan calls golden.  The reference and
+the candidate therefore traverse the same code path, and "a failed reference
+run captures nothing" is true by construction instead of remembered per
+project.
+
+```bash
+python3 -c "
+from pathlib import Path
+from scripts_v2.onboard.extract import capture_verification
+from src.private_protocol import Protocol
+from src.verification_plan import VerificationPlan
+proto = Protocol.load('<build tree>/protocol_fortran.json')
+plan = VerificationPlan.from_json(capture_verification(
+    proto, '<build tree>', '<build tree>', '<project root>',
+    declaration='<the file that states its comparison rules>'))
+print(plan.problems())          # [] is the only acceptable answer
+plan.save(Path('<build tree>') / 'verification_plan.json')
+"          # run from the deepf2c checkout root
+```
+
 ## Available tools
 
 `scripts_v2/onboard/` holds a working implementation of all of the above for

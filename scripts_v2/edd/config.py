@@ -162,10 +162,16 @@ BUILDER_CONTRACT = ('BINARY_NAME', '_get_flags', '_setup_build_dir',
 
 
 def benchmark_script_path(cfg: dict) -> Path:
+    """Where a corpus's benchmark script is, when it still has one.
+
+    The flow no longer calls this.  The harness asks the corpus's
+    ``verification_plan.json`` how to run and judge it, so no corpus's Python
+    is imported to answer.  Kept because the skill definitions and the
+    corpus's own CLI still name the script by path; delete with them.
+    """
     script = cfg.get('benchmark_script')
     if not script:
-        log.action("config must specify 'benchmark_script'",
-                   action=Action.ERROR)
+        log.action("config must specify 'benchmark_script'", action=Action.ERROR)
         sys.exit(1)
     return resolve_script(script, cfg)
 

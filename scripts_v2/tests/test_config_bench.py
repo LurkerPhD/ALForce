@@ -7,7 +7,6 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from edd import bench  # noqa: E402
-from edd import bench_hooks  # noqa: E402
 from edd import config as cfg  # noqa: E402
 
 
@@ -98,27 +97,89 @@ def test_extract_fail_details_ok_empty():
     assert bench.extract_fail_details('PASS: 131', True) == ''
 
 
-def test_origin_ready():
-    import tempfile
-    with tempfile.TemporaryDirectory() as d:
-        p = Path(d)
-        assert not bench.origin_ready(p)
-        sub = p / 'D11-01-1A'
-        sub.mkdir(parents=True)
-        (sub / 'D11-01-1A.out').write_text('{}')
-        assert bench.origin_ready(p)
+def _planned_corpus(tmp_path, name='D01-00-0A'):
+    """A corpus described by a plan, with one case and one golden slot.
+
+    The origin path is the PLAN's now, so these contracts are pinned against a
+    plan rather than against a benchmark script the harness used to import.
+    """
+    import json
+    build = tmp_path / 'build'
+    (build / 'bin').mkdir(parents=True)
+    (build / 'bin' / 'nastran').write_text('#!/bin/sh\nexit 0\n')
+    (build / 'bin' / 'nastran').chmod(0o755)
+    case_dir = tmp_path / 'verification' / name
+    case_dir.mkdir(parents=True)
+    # The corpus's own spelling: lowercased with its dashes removed,
+    # which is what the capture derives and what the plan declares.
+    (case_dir / f"{name.lower().replace('-', '')}.inp").write_text('INP\n')
+    proto = build / 'protocol_fortran.json'
+    proto.write_text(json.dumps({
+        'protocol_version': 1, 'compilation': [], 'generated_inputs': [],
+        'products': [{'output': '${TREE}/bin/nastran', 'kind': 'exe',
+                      'objects': ['a']}]}))
+    plan = build / 'verification_plan.json'
+    plan.write_text(json.dumps({
+        'plan_version': 1,
+        'target': {'kind': 'product', 'product': 'nastran'},
+        'cases': {'kind': 'one_per_dir', 'root': str(tmp_path / 'verification'),
+                  'id': {'from': 'dirname'},
+                  'input': {'name': '{stem}.inp',
+                            'id_spelling': {'lower': True,
+                                            'remove': '-'}}},
+        'inputs': {'from': 'case_dir'},
+        'staging': [],
+        'run': {'kind': 'process', 'argv': ['{target}', '{input.name}'],
+                'cwd': '{work}', 'exit_accept': [0], 'case_timeout_s': 60},
+        'produced': [{'name': '{input.stem}.out', 'as': 'out'}],
+        # Same spelling as the artifact, which is the corpus's own:
+        # a golden is the reference run's output, so it is named
+        # whatever the run named it.
+        'golden': {'source': 'reference_run', 'root': '{origin}',
+                   'path': '{input.stem}.out'},
+        'assertions': [],
+        'report': {'repeats': 1},
+        'summary': {'require_zero': ['diff'], 'require_min': {'pass': 1}},
+    }))
+    return {'protocol': str(proto), 'target_dir': str(build),
+            '_config_dir': tmp_path, 'tree_root': str(build)}
 
 
-def test_save_origin(tmp_path):
+def test_origin_ready(tmp_path):
+    """An origin is ready only when EVERY declared case has its golden.
+
+    The old check was "is there any .out under here", which read a killed
+    reference run leaving one file of many as ready — and the cases without a
+    golden were then scored as runtime-only passes.
+    """
+    cfg = _planned_corpus(tmp_path)
+    origin = tmp_path / 'origin'
+    origin.mkdir()
+    assert not bench.origin_ready(origin, cfg)
+
+    (origin / 'd01000a.out').write_text('{}')
+    assert bench.origin_ready(origin, cfg)
+
+
+def test_a_corpus_with_no_plan_has_no_origin(tmp_path):
+    """No plan means no declared origin: the honest answer, not a fallback."""
+    assert not bench.origin_ready(tmp_path, {'_config_dir': tmp_path})
+
+
+def test_save_origin_is_a_no_op_when_the_reference_FAILED(tmp_path):
+    """A failed reference run captures NOTHING.
+
+    Returning a count for a failed run would hand the ED loop an origin that
+    silently misjudges every later batch — the rule the corpus's own hook had
+    to remember, now true by construction.
+    """
+    cfg = _planned_corpus(tmp_path)
     results = tmp_path / 'results'
     (results / 'D11-01-1A').mkdir(parents=True)
     (results / 'D11-01-1A' / 'D11-01-1A.out').write_text('{}')
-    (results / 'D11-01-1A' / 'golden.out').write_text('{}')  # skipped
-    origin = tmp_path / 'origin'
-    n = bench.save_origin(results, origin)
-    assert n == 1
-    assert (origin / 'D11-01-1A' / 'D11-01-1A.out').exists()
-    assert not (origin / 'D11-01-1A' / 'golden.out').exists()
+
+    assert bench.save_origin(results, tmp_path / 'origin', cfg, ok=False) == 0
+    assert not (tmp_path / 'origin' / 'D11-01-1A').exists()
 
 
 # ── origin build parallelism ──────────────────────────────────
@@ -220,9 +281,9 @@ def test_benchmark_contract_does_not_know_any_corpus_name():
     (``if 'nastran95' in str(bscript)``).  That is both a corpus name and a
     text prefix match in the harness — and it is why a corpus with a
     different benchmark CLI shape could not be driven at all.  The contract
-    is now a hook the corpus injects (edd/bench_hooks.py).
+    is now DATA the corpus declares (verification_plan.json).
 
-    Scoped to the benchmark contract (bench.py + bench_hooks.py): that is
+    Scoped to the benchmark contract (bench.py + bench_suite.py): that is
     where this class of defect lives and where a new instance would appear.
     Two other edd modules name corpora in code (gitguard's CRITICAL_PATHS,
     error_to_test_mods' NASTRAN source guards).  Those are the same class in
@@ -236,32 +297,26 @@ def test_benchmark_contract_does_not_know_any_corpus_name():
     # Corpus name fragments: the directory/config stem vocabulary.
     bad = re.compile(r'mystran|nastran|lapack', re.IGNORECASE)
     offenders = []
-    for src in [edd / 'bench.py', edd / 'bench_hooks.py']:
+    for src in [edd / 'bench.py', edd / 'bench_suite.py']:
         for value, lineno in _code_strings(src):
             if bad.search(value):
                 offenders.append(f'{src.relative_to(edd.parent)}:{lineno}  {value!r}')
     assert not offenders, (
         "the benchmark contract names a corpus in its code — corpus "
-        "specifics belong in the corpus's own hooks (edd/bench_hooks.py), "
+        "specifics belong in the corpus's own plan (verification_plan.json), "
         "never in the generic flow:\n" + "\n".join(offenders))
 
 
-def test_bench_hooks_default_is_the_convention_shape():
-    """Sanity: with no corpus module, the defaults still form a full argv."""
-    hooks = bench_hooks.resolve({})
-    env = bench_hooks.BenchEnv(exe=Path('/b/bin/x'), build_dir=Path('/b'),
-                               origin_dir=Path('/b/origin'),
-                               results_dir=Path('/b/results'),
-                               timeout=10, keep_going=True, ok=True)
-    argv = hooks.argv(env)
-    assert argv[0] == '-x' and '/b/bin/x' in argv
-    assert '--baseline' in argv and '-k' in argv
-    assert hooks.parse_cpu('Total CPU time: 1.500s') == 1.5
-    assert hooks.parse_cpu('Benchmark Total CPU time: 2.500s') == 2.5
-    assert hooks.parse_cpu('nothing here') is None
+def test_the_old_hook_module_is_gone():
+    """``bench_hooks`` was the harness IMPORTING a corpus's Python on every
+    run to ask four questions.  The answers are data now, and a module that
+    creeps back is the mechanism regressing."""
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    assert not (root / 'edd' / 'bench_hooks.py').exists(), \
+        'the harness must not import a corpus to ask how to verify it'
 
 
-# ── the builder contract is the generic builder's ─────────────
 def test_every_shipped_corpus_builds_from_its_protocol():
     """Derived over the configs on disk, not a hand-kept list of names.
 

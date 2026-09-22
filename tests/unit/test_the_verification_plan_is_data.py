@@ -8,7 +8,7 @@ READS (``support_files``).  The verification half did not — three corpora keep
 the comparison algorithm, the tolerances, the volatile-line filters and the
 verdict rules, and the harness asks those scripts four questions through
 imported callables (``bench_argv`` / ``bench_origin_ready`` /
-``bench_save_origin`` / ``bench_parse_cpu``, see ``scripts_v2/edd/bench_hooks``).
+``bench_save_origin`` / ``bench_parse_cpu``).
 
 This module is the shape that replaces that: one declaration per corpus, read
 by ONE mechanism.  It is a standalone file rather than a field of the private

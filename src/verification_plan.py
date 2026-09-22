@@ -209,6 +209,12 @@ class VerificationPlan:
     produced: tuple[dict, ...] = ()
     golden: Golden = field(default_factory=lambda: Golden(source=''))
     assertions: tuple[dict, ...] = ()
+    #: Restart chains: ``order[case_id]`` lists the cases that must run
+    #: BEFORE it, in one shared work dir, with state carried forward.
+    #: Declared because only the corpus knows which of its cases depend on
+    #: another's intermediate state — NASTRAN's 19 chains are why exactly
+    #: those 19 failed (of 132) while everything else passed.
+    chains: dict = field(default_factory=dict)
     report: dict = field(default_factory=dict)
     summary: dict = field(default_factory=dict)
     provenance: str = ''
@@ -233,6 +239,7 @@ class VerificationPlan:
             'produced': [dict(p) for p in self.produced],
             'golden': self.golden.to_json(),
             'assertions': [dict(a) for a in self.assertions],
+            'chains': dict(self.chains),
             'report': dict(self.report),
             'summary': dict(self.summary),
             'provenance': self.provenance,
@@ -260,6 +267,7 @@ class VerificationPlan:
             produced=tuple(dict(p) for p in d.get('produced', ())),
             golden=Golden.from_json(_require(d, 'golden', 'plan')),
             assertions=tuple(dict(a) for a in d.get('assertions', ())),
+            chains=dict(d.get('chains', {})),
             report=dict(d.get('report', {})),
             summary=dict(_require(d, 'summary', 'plan')),
             provenance=d.get('provenance', ''),
@@ -312,6 +320,8 @@ class VerificationPlan:
         zero failures, zero crashes and zero timeouts made them read clean.
         """
         bad: list[str] = []
+
+        bad.extend(self._chain_problems())
 
         req_min = self.summary.get('require_min')
         if not isinstance(req_min, dict) or not req_min:
@@ -416,6 +426,59 @@ class VerificationPlan:
         for where, why in self._spelling_problems():
             bad.append(f'{where}: {why}')
 
+        return bad
+
+    def _chain_problems(self) -> list[str]:
+        """What is wrong with the declared restart chains.
+
+        A chain is ORDER plus HANDOVER, and only the corpus knows either —
+        NASTRAN's 19 chains are exactly why 19 of its 132 cases failed while
+        everything else passed.  Both halves must be declared: a shared work
+        directory without the handover rule reproduces the same 19 failures,
+        because the subsystem looks for the state under the CURRENT case's
+        own name.
+        """
+        bad: list[str] = []
+        order = self.chains.get('order')
+        if order is None:
+            if self.chains:
+                bad.append(f'chains has {sorted(self.chains)} but no "order" — a '
+                           'chain that does not say what precedes what is not a '
+                           'chain')
+            return bad
+        if not isinstance(order, dict):
+            return [f'chains.order is {type(order).__name__}, not a mapping of '
+                    'case to its prerequisites']
+        for case_id, deps in order.items():
+            if not isinstance(deps, (list, tuple)):
+                bad.append(f'chains.order[{case_id!r}] is not a list — one case '
+                           'to one ordered list of prerequisites')
+                continue
+            if case_id in deps:
+                bad.append(f'chains.order[{case_id!r}] lists itself as its own '
+                           'prerequisite')
+            seen = set()
+            for dep in deps:
+                if dep in seen:
+                    bad.append(f'chains.order[{case_id!r}] names {dep!r} twice '
+                               '— a repeated prerequisite is a declaration that '
+                               'disagrees with itself')
+                seen.add(dep)
+        carry = self.chains.get('carry') or {}
+        named = carry.get('as')
+        if not named:
+            if order:
+                bad.append('chains declares prerequisites but no "carry": the '
+                           'prerequisites would share a work directory and hand '
+                           'nothing forward — which is the failure the chains '
+                           'exist to fix, since the state must be re-presented '
+                           'under the NEXT case\'s own name')
+        elif named not in {a.get('as') for a in self.produced}:
+            bad.append(f'chains.carry.as is {named!r}, which is not one of this '
+                       f"plan's produced artifacts "
+                       f'{[a.get("as") for a in self.produced]} — the carried '
+                       'file is an artifact the plan declares, and a carry rule '
+                       'naming one that does not exist hands forward nothing')
         return bad
 
     def _binding_problem(self, text: str, where: str) -> str | None:

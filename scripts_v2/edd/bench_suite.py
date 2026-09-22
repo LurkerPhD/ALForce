@@ -437,8 +437,8 @@ def _make_case(case_id: str, input_path: Path, env: Env, plan,
     discovery branch is how a binding goes unspelled and every comparison
     then looks for a file literally named ``{out}``.
     """
-    work = env.results / 'work' / case_id
-    case = Case(id=case_id, input=input_path, work=work)
+    case = Case(id=case_id, input=input_path,
+                work=env.results / 'work' / case_id)
     if deck_rel:
         # Set BEFORE the templates are spelled: an artifact mirrors the
         # deck's own relative path (`Benchmark/bar_01.DAT` ->
@@ -446,11 +446,34 @@ def _make_case(case_id: str, input_path: Path, env: Env, plan,
         # binding the plan's `{deck_out}` never saw.
         case.deck_rel = deck_rel
         case.deck_out = str(Path(deck_rel).with_suffix('.out'))
+    return rebind(plan, env, case)
+
+
+def rebind(plan, env: Env, case: Case) -> Case:
+    """Spell the plan's paths for *case* against its CURRENT work dir.
+
+    Split out because a case's work dir can change after it is built: a
+    restart chain's prerequisites run in the chain's own directory, and their
+    artifacts must follow.  Bound only once, a prerequisite writes to a path
+    that the chain never created, the program fails on its very first write,
+    and the chain reports a failure that is the harness's (measured: the
+    chain never got as far as its first prerequisite).
+    """
     bind = _bindings(env, case)
     bind.setdefault('golden', '')
+    case.produced.clear()
     for entry in plan.produced:
+        # A name that spells itself against ``{work}`` (or ``{results}``, or
+        # an absolute path) is taken as written; a bare relative name is
+        # results-relative.  The distinction matters because a chained case's
+        # work dir is not where discovery first put it: a plan that hand-wrote
+        # the work layout (`work/{case_id}/{input.stem}.out`) keeps pointing at
+        # the directory the case USED to be in, and its artifacts then land
+        # outside the chain that runs it.
+        spelled = _spell(str(entry['name']), bind)
+        path = Path(spelled)
         case.produced[entry.get('as', 'out')] = \
-            Path(_spell(str(env.results / entry['name']), bind))
+            path if path.is_absolute() else Path(env.results) / path
     if plan.golden.source == 'reference_run' and plan.golden.path:
         case.golden = Path(_spell(
             str(Path(resolve(plan.golden.root, env)) / plan.golden.path), bind))
@@ -794,6 +817,58 @@ def _check_assertions(plan, env: Env, case: Case) -> CaseResult | None:
     return None
 
 
+def _chain_of(plan, case: Case) -> list[str]:
+    """The prerequisites this case declares, in order."""
+    order = (plan.chains or {}).get('order') or {}
+    return list(order.get(case.id, ()))
+
+
+def _run_chain(plan, env: Env, case: Case, by_id: dict,
+               carried: dict) -> CaseResult:
+    """Run a case's prerequisites in ONE shared dir, then the case itself.
+
+    Both halves of this are the corpus's own semantics, transcribed:
+
+    * SHARED DIRECTORY.  NASTRAN's SOF subsystem creates interconnected
+      database files (POOL, ``.sof1``) that must all reside in the same
+      working directory; running a prerequisite separately breaks the
+      linkage.
+    * HANDOVER UNDER THE NEXT NAME.  ``<prev>.sof1`` is copied to
+      ``<next>.sof1`` before that case runs, because the subsystem looks for
+      a file named after the CURRENT input's stem.  State left under its old
+      name is simply not found, and the case then reports a difference
+      (measured: 19 of 132, exactly the chain members).
+
+    Only the FINAL case is judged — a prerequisite's output is scaffolding
+    and its golden describes a different deck.
+    """
+    named = (plan.chains.get('carry') or {}).get('as')
+    suffix = Path(case.produced[named]).suffix if named else ''
+    prev = None
+    for dep_id in _chain_of(plan, case):
+        dep = by_id[dep_id]
+        dep.work = case.work
+        rebind(plan, env, dep)
+        if prev is not None and suffix:
+            shutil.copy2(str(prev), str(case.work / f'{dep.input.stem}{suffix}'))
+        _stage(plan, env, dep)
+        dep.env = apply_staging(plan, env, dep)
+        r = _run_process(plan, env, dep)
+        carried[dep_id] = r
+        if r.verdict != 'pass':
+            # The final case never runs on state that was never built.
+            return CaseResult(case.id, r.verdict, r.seconds,
+                              f'(prerequisite {dep_id} {r.verdict})')
+        state = case.work / f'{dep.input.stem}{suffix}' if suffix else None
+        prev = state if state is not None and state.is_file() else None
+
+    if prev is not None:
+        shutil.copy2(str(prev), str(case.work / f'{case.input.stem}{suffix}'))
+    _stage(plan, env, case)
+    case.env = apply_staging(plan, env, case)
+    return _run_process(plan, env, case)
+
+
 def run(plan, env: Env) -> SuiteResult:
     """Discover, run, judge.  The plan decides everything."""
     problems = plan.problems()
@@ -801,6 +876,18 @@ def run(plan, env: Env) -> SuiteResult:
         raise PlanRunError('the plan is not executable: ' + '; '.join(problems))
 
     cases = discover(plan, env)
+    known = {c.id for c in cases}
+    for case_id, deps in (plan.chains.get('order') or {}).items():
+        if case_id not in known:
+            raise PlanRunError(
+                f'the plan declares a chain for {case_id!r}, which is not a '
+                'case it discovers — a chain whose head does not exist judges '
+                'nothing')
+        for dep in deps:
+            if dep not in known:
+                raise PlanRunError(
+                    f'the chain for {case_id!r} names {dep!r} as a '
+                    'prerequisite, which is not a case this plan discovers')
     if env.results.exists():
         shutil.rmtree(env.results)
     env.results.mkdir(parents=True, exist_ok=True)
@@ -810,7 +897,42 @@ def run(plan, env: Env) -> SuiteResult:
     if plan.run.kind == 'suite':
         results, suite_stdout = _run_suite(plan, env, cases)
     else:
+        by_id = {c.id: c for c in cases}
+        # A chained case and its prerequisites share ONE directory, named for
+        # the case — the final one — so two chains cannot collide.  Only the
+        # cases that actually run there get a directory: a prerequisite is
+        # run by its chain, never on its own, and creating a work dir for it
+        # would leave the empty directory of a run that never happened.
         for case in cases:
+            if _chain_of(plan, case):
+                case.work = env.results / 'work' / f'chain_{case.id}'
+                rebind(plan, env, case)
+                case.work.mkdir(parents=True, exist_ok=True)
+
+        judged: dict[str, CaseResult] = {}
+        carried: dict[str, CaseResult] = {}
+        for case in cases:
+            if not _chain_of(plan, case):
+                continue
+            res = _run_chain(plan, env, case, by_id, carried)
+            if res.verdict == 'pass':
+                failed = _check_assertions(plan, env, case)
+                if failed is not None:
+                    failed.seconds = res.seconds
+                    res = failed
+            if not res.detail:
+                res.detail = f'({res.seconds:.1f}s)'
+            judged[case.id] = res
+
+        for case in cases:
+            if case.id in judged:
+                continue
+            if case.id in carried:
+                # It ran as some chain's prerequisite, and reporting it is
+                # all that is left: running it again would be a second
+                # execution of a case the plan already placed in a chain.
+                judged[case.id] = carried[case.id]
+                continue
             case.work.mkdir(parents=True, exist_ok=True)
             _stage(plan, env, case)
             case.env = apply_staging(plan, env, case)
@@ -826,7 +948,9 @@ def run(plan, env: Env) -> SuiteResult:
                     res = failed
             if not res.detail:
                 res.detail = f'({res.seconds:.1f}s)'
-            results.append(res)
+            judged[case.id] = res
+
+        results = [judged[c.id] for c in cases]
 
     return _finish(plan, results, env, suite_stdout=suite_stdout)
 

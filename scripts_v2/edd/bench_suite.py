@@ -39,6 +39,7 @@ passing cases for as long as it did.
 from __future__ import annotations
 
 import json
+import os
 import re
 import resource
 import shutil
@@ -75,6 +76,7 @@ class Env:
     jobs: int = 1
     cases_root: Path | None = None   # overrides a plan's relative case root
     protocol_tests: list | None = None   # for cases.kind=build_system_tests
+    home: Path | None = None      # a per-run scratch root the plan may stage into
 
 
 @dataclass
@@ -86,6 +88,7 @@ class Case:
     golden: Path | None = None
     deck_rel: str = ''
     deck_out: str = ''
+    env: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -124,6 +127,7 @@ def _bindings(env: Env, case: Case | None = None) -> dict[str, str]:
         'results': str(env.results),
         'jobs': str(env.jobs),
         'scratch': str(Path.cwd()),
+        'home': str(env.home or env.results / '_home'),
     }
     if case is not None:
         out.update({
@@ -603,6 +607,68 @@ def _discover_registered(spec, env: Env, plan) -> list[Case]:
 
 # ── staging ───────────────────────────────────────────────────
 
+def apply_staging(plan, env: Env, case: Case) -> dict[str, str]:
+    """Perform the corpus's declared preparation; return the environment.
+
+    This is what "the corpus-side preparation must be complete" means in
+    practice, and it is not cosmetic.  Measured on NASTRAN: without it the
+    program exits 0 and produces NOTHING, so all 132 cases fail with "no
+    output" — a result that reads as a broken transpiler and is actually a
+    missing preparation.
+
+    The vocabulary is closed and generic.  Each op is a thing a corpus
+    genuinely has to do to make its program runnable:
+
+    ``env``        set an environment variable for the case's process
+    ``mkdir``      create a directory the program will write into
+    ``symlink``    point a path at something the corpus ships
+    ``substitute`` write a copy of a shipped file with text replaced
+
+    ``substitute`` is the fragile one and defaults to ``required``: its
+    search text is a literal against a file the corpus ships, so a corpus
+    that renames or reflows that file must fail loudly rather than proceed
+    with a config that no longer says what it said.
+    """
+    extra: dict[str, str] = {}
+    for i, op in enumerate(plan.staging):
+        kind = op.get('op')
+        if kind == 'env':
+            extra[op['name']] = resolve(op.get('value', ''), env, case)
+        elif kind == 'mkdir':
+            Path(resolve(op['path'], env, case)).mkdir(parents=True,
+                                                       exist_ok=True)
+        elif kind == 'symlink':
+            link = Path(resolve(op['link'], env, case))
+            link.parent.mkdir(parents=True, exist_ok=True)
+            if not link.exists():
+                link.symlink_to(Path(resolve(op['target'], env, case)))
+        elif kind == 'substitute':
+            _substitute(op, env, case, i)
+        else:
+            raise PlanRunError(
+                f'staging[{i}].op {kind!r} is not one this mechanism performs')
+    return extra
+
+
+def _substitute(op: dict, env: Env, case: Case, index: int) -> None:
+    """Write a copy of a shipped file with declared text replaced."""
+    src = Path(resolve(op['from'], env, case))
+    dst = Path(resolve(op['to'], env, case))
+    if not src.is_file():
+        raise PlanRunError(f'staging[{index}] reads {src}, which is not there')
+    text = src.read_text(encoding='utf-8', errors='replace')
+    for pair in op.get('replace', ()):
+        old, new = pair[0], resolve(pair[1], env, case)
+        if old not in text and op.get('required', True):
+            raise PlanRunError(
+                f'staging[{index}] was to replace {old!r} in {src}, and that '
+                f'text is not in it — the file the corpus ships has changed, '
+                f'so this preparation no longer says what it said')
+        text = text.replace(old, new)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(text, encoding='utf-8')
+
+
 def _stage(plan, env: Env, case: Case) -> None:
     """Put in the work dir whatever the case needs to RUN.
 
@@ -648,7 +714,8 @@ def _run_process(plan, env: Env, case: Case) -> CaseResult:
     started = time.monotonic()
     try:
         proc = subprocess.run(argv, cwd=str(cwd), capture_output=True,
-                              text=True, timeout=budget)
+                              text=True, timeout=budget,
+                              env={**os.environ, **(case.env or {})})
         rc, out = proc.returncode, (proc.stdout or '') + (proc.stderr or '')
     except subprocess.TimeoutExpired:
         elapsed = time.monotonic() - started
@@ -746,6 +813,7 @@ def run(plan, env: Env) -> SuiteResult:
         for case in cases:
             case.work.mkdir(parents=True, exist_ok=True)
             _stage(plan, env, case)
+            case.env = apply_staging(plan, env, case)
             res = _run_process(plan, env, case)
             # A per-case run's own output is where such a corpus states its
             # report, exactly as a suite's is: collecting it here is what lets

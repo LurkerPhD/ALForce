@@ -516,3 +516,123 @@ def test_lockstep_is_the_assertion_the_runner_uses(tmp_path):
     assert lockstep('VALUE 1.0\n', 'VALUE 1.0\n', drop=plan.assertions[1]['drop'],
                     rtol=plan.assertions[1]['rtol'],
                     atol=plan.assertions[1]['atol']) == []
+
+
+# ── the corpus's declared preparation ─────────────────────────
+
+#: A program that reports what its environment and its cwd gave it.
+_PROBE_TARGET = """\
+#!/bin/sh
+printf 'FROM_ENV=%s\\n' "$MYVAR" > "$2"
+printf 'CONFIG=%s\\n' "$(cat nastran.nml 2>/dev/null)" >> "$2"
+"""
+
+
+def _staging_corpus(tmp_path: Path):
+    tree, origin, cases = _corpus(tmp_path)
+    # The plan's target is `_env`'s, so the PROBE replaces the fixture's
+    # runner rather than sitting beside it.
+    runner = tree / 'bin' / 'runner'
+    runner.write_text(_PROBE_TARGET)
+    runner.chmod(0o755)
+    (tmp_path / 'shipped.nml').write_text("name = 'x'\ndircty = 'scratch'\n")
+    (tmp_path / 'shipped_dmap').mkdir()
+    return tree, origin, cases
+
+
+def _staging_plan(tree: Path, cases_dir: Path, staging, **over):
+    """A plan whose only criterion is that the case RAN.
+
+    The staging tests assert on side effects (an env var seen, a file
+    written), so the golden comparison is left out — it would fail first and
+    hide what is being pinned.
+    """
+    return _plan(tree, cases_dir, staging=staging,
+                 assertions=({'kind': 'artifact', 'path': '{out}',
+                              'exists': True},),
+                 run=Run(kind='process',
+                         argv=('{target}', '{input.name}', '{out}'),
+                         cwd='{work}', exit_accept=(0,), case_timeout_s=5),
+                 **over)
+
+
+def test_the_declared_environment_reaches_the_process(tmp_path):
+    tree, origin, cases = _staging_corpus(tmp_path)
+    plan = _staging_plan(tree, cases, staging=(
+        {'op': 'env', 'name': 'MYVAR', 'value': 'hello-{case_id}'},))
+
+    bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
+
+    got = (tmp_path / 'results' / 'a.out').read_text()
+    assert 'FROM_ENV=hello-a' in got
+
+
+def test_a_declared_directory_is_created(tmp_path):
+    tree, origin, cases = _staging_corpus(tmp_path)
+    plan = _staging_plan(tree, cases, staging=(
+        {'op': 'mkdir', 'path': '{home}/{case_id}/scratch'},))
+
+    bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
+
+    assert (tmp_path / 'results' / '_home' / 'a' / 'scratch').is_dir()
+
+
+def test_a_declared_symlink_points_at_what_the_corpus_ships(tmp_path):
+    tree, origin, cases = _staging_corpus(tmp_path)
+    plan = _staging_plan(tree, cases, staging=(
+        {'op': 'symlink', 'link': '{home}/dmap',
+         'target': str(tmp_path / 'shipped_dmap')},))
+
+    bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
+
+    link = tmp_path / 'results' / '_home' / 'dmap'
+    assert link.is_symlink()
+
+
+def test_a_substitution_writes_the_copy_into_the_case_work_dir(tmp_path):
+    """A corpus ships a config whose scratch path must be redirected.
+
+    Measured on NASTRAN: without the redirect the program writes its scratch
+    outside the per-run home, and without the CAPTURE at all it exits 0 and
+    produces NOTHING — 132 cases reporting "no output", which reads as a
+    broken transpiler and is a missing preparation.
+    """
+    tree, origin, cases = _staging_corpus(tmp_path)
+    plan = _staging_plan(tree, cases, staging=(
+        {'op': 'substitute', 'from': str(tmp_path / 'shipped.nml'),
+         'to': '{work}/nastran.nml', 'required': True,
+         'replace': [["dircty = 'scratch'", "dircty = '{case_id}/scratch'"]]},))
+
+    res = bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
+
+    assert res.ok
+    got = (tmp_path / 'results' / 'a.out').read_text()
+    assert "dircty = 'a/scratch'" in got
+    # The shipped file itself is untouched.
+    assert (tmp_path / 'shipped.nml').read_text() == \
+        "name = 'x'\ndircty = 'scratch'\n"
+
+
+def test_a_required_substitution_that_NO_LONGER_MATCHES_is_a_hard_error(tmp_path):
+    """Its search text is a literal against a file the corpus ships.
+
+    A corpus that renames or reflows that file must fail loudly rather than
+    proceed with a config that no longer says what it said — the file is
+    shipped, so the mismatch is silent by nature.
+    """
+    tree, origin, cases = _staging_corpus(tmp_path)
+    plan = _staging_plan(tree, cases, staging=(
+        {'op': 'substitute', 'from': str(tmp_path / 'shipped.nml'),
+         'to': '{work}/nastran.nml', 'required': True,
+         'replace': [['a line that is not there', 'x']]},))
+
+    with pytest.raises(bench_suite.PlanRunError, match='not in it'):
+        bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
+
+
+def test_an_operation_the_mechanism_does_not_perform_is_refused(tmp_path):
+    tree, origin, cases = _staging_corpus(tmp_path)
+    plan = _staging_plan(tree, cases, staging=({'op': 'reboot'},))
+
+    with pytest.raises(bench_suite.PlanRunError, match='reboot'):
+        bench_suite.run(plan, _env(tmp_path, tree, origin, cases))

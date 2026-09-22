@@ -1605,7 +1605,7 @@ def capture_verification(proto: Protocol, build: Path | str,
     if found is not None:
         if found.is_dir():
             return _verification_from_case_dirs(proto, found, build, root,
-                                                rules)
+                                                rules, proj)
         return _verification_from_case_list(proto, found, build, root, rules)
     raise ValueError(
         f'{proj} declares no way to verify a run: no registered tests, no '
@@ -2039,9 +2039,49 @@ def _case_decks(cases_file: Path, sample: str) -> list[str]:
     return out
 
 
+
+def _staging_for(proj: Path, case_dir: Path, root: Path) -> list[dict]:
+    """The preparation the corpus needs in order to RUN, read from its tree.
+
+    Only what the tree declares is captured.  A corpus that ships a program
+    config whose scratch directory must be redirected, and a resource
+    directory its program looks for through an environment variable, has
+    those facts IN the files it ships — so they are read from there rather
+    than typed.
+
+    Measured on NASTRAN: without this, the program exits 0 and writes
+    nothing, and all 132 cases report "no output" — which reads as a broken
+    transpiler and is a missing preparation.
+    """
+    ops: list[dict] = []
+    # A program config that names a scratch directory: redirect it into the
+    # per-run home, so the corpus's own tree is never written into.
+    configs = [f for f in sorted(proj.rglob('*.nml')) if f.is_file()]
+    dmaps = [d for d in proj.rglob('dmap') if d.is_dir()]
+    if not configs and not dmaps:
+        return ops
+
+    ops.append({'op': 'env', 'name': 'NASTRANHOME', 'value': '{home}'})
+    if dmaps:
+        ops.append({'op': 'symlink', 'link': '{home}/dmap',
+                    'target': str(dmaps[0].resolve())})
+    # The scratch subdirectory is named per case, so two cases cannot share
+    # one program's intermediate state.
+    ops.append({'op': 'mkdir', 'path': '{home}/{case_id}/scratch'})
+    if configs:
+        ops.append({'op': 'env', 'name': 'NASTRANCFG',
+                    'value': str(configs[0].resolve())})
+        ops.append({'op': 'substitute', 'from': str(configs[0]),
+                    'to': '{work}/' + configs[0].name, 'required': True,
+                    'replace': [["dircty = 'scratch'",
+                                 "dircty = '{case_id}/scratch'"]]})
+    ops.append({'op': 'env', 'name': 'GFORTRAN_ERROR_BACKTRACE', 'value': '0'})
+    return ops
+
 def _verification_from_case_dirs(proto: Protocol, case_dir: Path,
                                  build: Path, root: Path,
-                                 rules: dict | None = None) -> dict:
+                                 rules: dict | None = None,
+                                 proj_root_of: Path | None = None) -> dict:
     """One directory per case, staged whole.
 
     The directory is staged rather than the input alone, because a case's
@@ -2084,11 +2124,16 @@ def _verification_from_case_dirs(proto: Protocol, case_dir: Path,
                   'skip_without_input': skip_missing},
         'inputs': {'from': 'case_dir',
                    'exclude_suffix': ['.out', '.sof1', '.txt']},
-        'staging': [],
+        # The corpus's own preparation, read from its tree: what the program
+        # needs in order to RUN.  Captured rather than assumed — measured
+        # without it, the program exits 0 and writes NOTHING.
+        'staging': _staging_for(proj_root_of, case_dir, root),
         'run': {'kind': 'process',
                 'argv': ['{target}', '{input.name}'], 'cwd': '{work}',
                 'exit_accept': [0, 2], 'case_timeout_s': 300},
-        'produced': [{'name': '{input.stem}.out', 'as': 'out'}],
+        # The artifact is written into the case's WORK dir (the program's
+        # cwd), which is where the corpus collects its outputs from.
+        'produced': [{'name': 'work/{case_id}/{input.stem}.out', 'as': 'out'}],
         'golden': {'source': 'reference_run', 'root': '{origin}',
                    'path': '{case_id}/{input.stem}.out'},
         'assertions': [

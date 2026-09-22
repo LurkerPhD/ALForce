@@ -213,7 +213,6 @@ def save_origin(results_dir: Path, origin_dir: Path, cfg: dict | None = None,
     than vacuously copying nothing.
     """
     plan = load_plan(cfg or {})
-    plan = load_plan(cfg or {})
     if plan is None:
         return 0
     if not ok:

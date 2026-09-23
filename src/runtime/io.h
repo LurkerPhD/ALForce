@@ -2954,32 +2954,26 @@ inline read_builder read(int unit, const f2c::fixed_arr<f2c_r4, N>& fmt_arr) {
 // are concatenated (in array order, each at its declared length) into a
 // format string.  Trailing blanks in a format specification are ignored
 // by the Fortran format processor, so they are trimmed here.
-template<size_t M, int N>
-inline read_builder read(int unit, const f2c::arr<f2c::fstring<M>, N>& fmt_arr) {
+//
+// Constrained on the ELEMENT type, not the container name, for the reason
+// spelled out at the matching WRITE overload (write.h): naming containers
+// makes every new array family silently match nothing.  Whatever array
+// arrives — arr, fixed_arr, farrs, or a farrs_view dummy — its elements are
+// fstring<M> and it answers capacity() + 0-based operator[].
+template<typename FmtArr,
+         typename E = std::decay_t<decltype(
+             std::declval<const FmtArr&>()[0])>,
+         std::enable_if_t<is_fstring<E>::value, int> = 0>
+inline read_builder read(int unit, const FmtArr& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
-    int cap = fmt_arr.capacity();
+    int cap = (int)fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        const f2c::fstring<M>& el = fmt_arr[ai];
-        _fmt_buf.append(el.data(), M);
-    }
-    // Trim trailing spaces
-    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
-    // Mixed build: pull the Fortran runtime's logical position before
-    // reading (see read(int, const char*) above).
-    f2c::f2c_sync_position_from_fortran(unit);
-    return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
-}
-
-// ── Character array format from fixed_arr<f2c::fstring<M>> (SAVE local) ──
-template<size_t M, int N>
-inline read_builder read(int unit, const f2c::fixed_arr<f2c::fstring<M>, N>& fmt_arr) {
-    static thread_local std::string _fmt_buf;
-    _fmt_buf.clear();
-    int cap = fmt_arr.capacity();
-    for (int ai = 0; ai < cap; ++ai) {
-        const f2c::fstring<M>& el = fmt_arr[ai];
-        _fmt_buf.append(el.data(), M);
+        const E& el = fmt_arr[ai];
+        // ``el.capacity()`` rather than ``E::capacity()``: the trait also
+        // admits proxies whose capacity() is non-static, and an ill-formed
+        // call in the BODY is a hard error, not a SFINAE rejection.
+        _fmt_buf.append(el.data(), el.capacity());
     }
     // Trim trailing spaces
     while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();

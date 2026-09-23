@@ -4485,31 +4485,29 @@ inline write_builder write(int unit, const f2c::fixed_arr<f2c_r4, N>& fmt_arr) {
 // are concatenated (in array order, each at its declared length) into a
 // format string.  Trailing blanks in a format specification are ignored
 // by the Fortran format processor, so they are trimmed here.
-template<size_t M, int N>
-inline write_builder write(int unit, const f2c::arr<f2c::fstring<M>, N>& fmt_arr) {
+//
+// The constraint is on the ELEMENT type, not on the container: what makes an
+// array a format specification is that its elements are ``fstring<M>``.  An
+// earlier version named the containers instead (``arr``, then ``fixed_arr``),
+// so each new array family silently matched no overload — a CHARACTER dummy
+// declared ``f2c::farrs_view`` made ``WRITE (L,FMT)`` a hard error in 1830-
+// stem NASTRAN (mis/ofppnt.f: ``CHARACTER*1 FMT(1200)``).  Every container
+// answers ``capacity()`` and 0-based ``operator[]``, which is the whole
+// surface the concatenation needs.
+template<typename FmtArr,
+         typename E = std::decay_t<decltype(
+             std::declval<const FmtArr&>()[0])>,
+         std::enable_if_t<is_fstring<E>::value, int> = 0>
+inline write_builder write(int unit, const FmtArr& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
-    int cap = fmt_arr.capacity();
+    int cap = (int)fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        const f2c::fstring<M>& el = fmt_arr[ai];
-        _fmt_buf.append(el.data(), M);
-    }
-    // Trim trailing spaces
-    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
-    _mark_write_transfer(unit);
-    f2c_sync_position_from_fortran(unit);
-    return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
-}
-
-// ── Character array format from fixed_arr<f2c::fstring<M>> (SAVE local) ──
-template<size_t M, int N>
-inline write_builder write(int unit, const f2c::fixed_arr<f2c::fstring<M>, N>& fmt_arr) {
-    static thread_local std::string _fmt_buf;
-    _fmt_buf.clear();
-    int cap = fmt_arr.capacity();
-    for (int ai = 0; ai < cap; ++ai) {
-        const f2c::fstring<M>& el = fmt_arr[ai];
-        _fmt_buf.append(el.data(), M);
+        const E& el = fmt_arr[ai];
+        // ``el.capacity()`` rather than ``E::capacity()``: the trait also
+        // admits proxies whose capacity() is non-static, and an ill-formed
+        // call in the BODY is a hard error, not a SFINAE rejection.
+        _fmt_buf.append(el.data(), el.capacity());
     }
     // Trim trailing spaces
     while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();

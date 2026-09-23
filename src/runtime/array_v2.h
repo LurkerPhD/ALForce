@@ -1925,6 +1925,23 @@ public:
     T* data() { return _p; }
     const T* data() const { return _p; }
     void set_ptr(T* src) { _p = src; }
+    // ``&view`` is the ARRAY, not the view object.
+    //
+    // Generated code passes a dummy to a callee as ``&x`` (the Fortran
+    // "pass by reference" spelling), and while a dummy was bound as
+    // ``f2c::arr`` that spelled the data pointer, because arr declares
+    // this operator (see its own definition) — as does common_ref.  Bound
+    // as a view instead, ``&x`` fell back to the built-in address-of and
+    // handed the callee the address of the VIEW OBJECT, whose first member
+    // is the very pointer being handed over.  The callee then wrote
+    // elements straight through it: measured on BANDIT's GIBSTK, where
+    // renumbering wrote into ``_p`` and the next dereference faulted
+    // (SIGSEGV, 5 of 132 NASTRAN cases).
+    //
+    // Same contract as the other two: for a Fortran array object, ``&`` is
+    // its first element's address.
+    T* operator&() { return data(); }
+    const T* operator&() const { return data(); }
     // ── The rest of the f2c::arr surface, non-owning ─────────────────
     // A dummy is bound as this view rather than an ``f2c::arr&``, so it
     // must answer everything generated code does to an array dummy: a

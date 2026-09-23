@@ -40,6 +40,8 @@ template<typename T, int R> class arrs_section;
 // header for why that matters.
 template<typename T, int R, typename S, int Op, bool Rev = false>
 struct arrs_section_scalar_op;
+template<typename T, int R, typename S, int SOp, bool SRev, int Op>
+struct arrs_section_scalar_op2;
 template<int R, typename Shape>
 void _sec_scan(const Shape&, int*, int*, int*, int*);
 template<int R, typename Shape, typename A0, typename... An>
@@ -2159,6 +2161,10 @@ template<typename V>
 inline constexpr bool _is_arrs_section_v = false;
 template<typename T, int R>
 inline constexpr bool _is_arrs_section_v<arrs_section<T, R>> = true;
+template<typename T, int R, typename S, int SOp, bool SRev>
+inline constexpr bool _is_arrs_section_v<arrs_section_scalar_op<T, R, S, SOp, SRev>> = true;
+template<typename T, int R, typename S, int SOp, bool SRev, int Op>
+inline constexpr bool _is_arrs_section_v<arrs_section_scalar_op2<T, R, S, SOp, SRev, Op>> = true;
 
 template<typename A, typename S,
          std::enable_if_t<_has_to_arr<A>::value
@@ -3036,6 +3042,30 @@ public:
         return *this;
     }
 
+    // ``sec = sec OP (sec OPscalar k)`` fused — three sections walked in one
+    // pass, no materialization.  See arrs_section_scalar_op2.
+    template<typename S, int SOp, bool SRev, int Op>
+    arrs_section& operator=(const arrs_section_scalar_op2<T, R, S, SOp, SRev, Op>& e) {
+        int n = _count();
+        int an = e._a._count();
+        int bn = e._b._s._count();
+        int m = n < an ? n : an;
+        if (bn < m) m = bn;
+        _sec_odo<R> lw(_off, _step, _cnt);
+        _sec_odo<R> aw(e._a._off, e._a._step, e._a._cnt);
+        _sec_odo<R> bw(e._b._s._off, e._b._s._step, e._b._s._cnt);
+        int lo = lw.first(), ao = aw.first(), bo = bw.first();
+        for (int i = 0; i < m; ++i) {
+            T av = e._a._p[ao];
+            T bv = static_cast<T>(e._b._apply(e._b._s._p[bo], e._b._k));
+            _p[lo] = static_cast<T>(e._apply(av, bv));
+            lo = lw.next();
+            ao = aw.next();
+            bo = bw.next();
+        }
+        return *this;
+    }
+
     // Read as a value in column-major order — the order slice() produced.
     arr<T, 1> to_arr() const {
         int n = _count();
@@ -3063,6 +3093,15 @@ public:
     arrs_section_scalar_op<T, R, S, 2, true> friend operator*(S s, const arrs_section& a) { return {a, s}; }
     template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
     arrs_section_scalar_op<T, R, S, 3, true> friend operator/(S s, const arrs_section& a) { return {a, s}; }
+
+    // ``sec OP (sec OPscalar k)`` — the MITC8 ke-assembly shape.  Both nodes
+    // stay lazy; the destination fuses them.
+    template<typename S, int SOp, bool SRev>
+    arrs_section_scalar_op2<T, R, S, SOp, SRev, 0>
+    operator+(const arrs_section_scalar_op<T, R, S, SOp, SRev>& b) const { return {*this, b}; }
+    template<typename S, int SOp, bool SRev>
+    arrs_section_scalar_op2<T, R, S, SOp, SRev, 1>
+    operator-(const arrs_section_scalar_op<T, R, S, SOp, SRev>& b) const { return {*this, b}; }
 
 private:
     int _flat_stride(int d) const {
@@ -3129,6 +3168,27 @@ struct arrs_section_scalar_op {
         for (int i = 0; i < n; ++i)
             r._data[i] = static_cast<T>(_apply(r._data[i], _k));
         return r;
+    }
+};
+
+// A section combined with a LAZY scalar-op section (``ke(:,:) + dum2(:,:)*k``
+// — MYSTRAN's MITC8 ke assembly, EMG4/MITC8.f90).  Carried lazily and folded
+// by the destination's fused write, exactly like the scalar-op node above:
+// without this the expression fell to the eager generic path, which
+// materialized BOTH sections and an Eigen result (measured: the two frames
+// `operator+<arr, arrs_section_scalar_op>` and `arrs_section::to_arr()` were
+// ~10% of the worst-regressed MYSTRAN case, and absent from the pre-refactor
+// profile entirely).
+//
+//   Op: 0 = +, 1 = -
+template<typename T, int R, typename S, int SOp, bool SRev, int Op>
+struct arrs_section_scalar_op2 {
+    const arrs_section<T, R>& _a;
+    const arrs_section_scalar_op<T, R, S, SOp, SRev>& _b;
+    template<typename L, typename Rt>
+    L _apply(L l, Rt r) const {
+        if constexpr (Op == 0) return static_cast<L>(l + r);
+        else return static_cast<L>(l - r);
     }
 };
 

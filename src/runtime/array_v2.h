@@ -814,6 +814,19 @@ struct arr {
             for (int i = 0; i < n; i++) _row_start[i * _stride] = src(i + 1);
             return *this;
         }
+        // Assign from any other 1-D slice-shaped operand (``a(i,:) = c``
+        // where c is a fixed-size module array or any other array type).
+        // Mirrors col_proxy's generic overload — see the note there.
+        template<typename Src, std::enable_if_t<
+            !std::is_arithmetic_v<std::decay_t<Src>>
+            && !std::is_same_v<std::decay_t<Src>, row_proxy>, int> = 0>
+        row_proxy& operator=(const Src& src) {
+            auto av = src.to_arr();
+            int n = static_cast<int>(av.size()) < _count
+                ? static_cast<int>(av.size()) : _count;
+            for (int i = 0; i < n; i++) _row_start[i * _stride] = av(i + 1);
+            return *this;
+        }
         // Scalar assignment: a(1,:) = val → broadcasts scalar to all elements
         row_proxy& operator=(T val) {
             for (int i = 0; i < _count; i++) _row_start[i * _stride] = val;
@@ -880,6 +893,24 @@ struct arr {
         col_proxy& operator=(const arr<T, 1>& src) {
             int n = src.size() < _count ? src.size() : _count;
             for (int i = 0; i < n; i++) _col_start[i] = src(i + 1);
+            return *this;
+        }
+        // Assign from any other 1-D slice-shaped operand (``a(:,j) = c``
+        // where c is a fixed-size module array or any other array type —
+        // the rhs is not an arr<T,1>).  Same contract and same placement
+        // rule as range_proxy's generic overload: after the arr<T,1> case
+        // so the common path stays exact, and constrained away from
+        // arithmetic so ``a(:,j) = 1.0`` still broadcasts.  Without it,
+        // ``STRESS_RAW(:,M) = STRESS(:)`` with STRESS a module array of
+        // literal extent (f2c::farrs<double,9,1>) failed to compile.
+        template<typename Src, std::enable_if_t<
+            !std::is_arithmetic_v<std::decay_t<Src>>
+            && !std::is_same_v<std::decay_t<Src>, col_proxy>, int> = 0>
+        col_proxy& operator=(const Src& src) {
+            auto av = src.to_arr();
+            int n = static_cast<int>(av.size()) < _count
+                ? static_cast<int>(av.size()) : _count;
+            for (int i = 0; i < n; i++) _col_start[i] = av(i + 1);
             return *this;
         }
         // Scalar assignment: a(:,1) = val → broadcasts scalar to all elements

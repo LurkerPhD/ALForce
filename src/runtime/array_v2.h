@@ -34,6 +34,12 @@ struct range {
 // header, where both array types are complete).  Forward-declared here
 // because the brace-subscript overloads inside those classes return one.
 template<typename T, int R> class arrs_section;
+// A LAZY scalar-op on a section (``sec / 2``).  Forward-declared so
+// arrs_section can accept it in operator= and fuse the whole
+// read-op-write into ONE pass; see the definition at the end of the
+// header for why that matters.
+template<typename T, int R, typename S, int Op, bool Rev = false>
+struct arrs_section_scalar_op;
 template<int R, typename Shape>
 void _sec_scan(const Shape&, int*, int*, int*, int*);
 template<int R, typename Shape, typename A0, typename... An>
@@ -2142,26 +2148,49 @@ template<typename A, typename B,
 inline auto operator/(const A& a, const B& b) { return _arr_ew_div(a.to_arr(), b.to_arr()); }
 template<typename A, std::enable_if_t<_has_to_arr<A>::value, int> = 0>
 inline auto operator-(const A& a) { return _arr_ew_neg(a.to_arr()); }
+// A section carries its own LAZY scalar operators (see
+// arrs_section_scalar_op): ``sec = sec / 2`` must fuse into one
+// read-modify-write pass rather than materialize the section.  The family
+// below is constrained on to_arr() alone, and a section HAS to_arr(), so
+// without this exclusion it wins the overload for ``sec / 2`` (it takes the
+// scalar by value, needing no conversion) and the eager path is taken
+// anyway — which is exactly what it did until this trait was added.
+template<typename V>
+inline constexpr bool _is_arrs_section_v = false;
+template<typename T, int R>
+inline constexpr bool _is_arrs_section_v<arrs_section<T, R>> = true;
+
 template<typename A, typename S,
          std::enable_if_t<_has_to_arr<A>::value
+                          && !_is_arrs_section_v<std::decay_t<A>>
                           && (std::is_arithmetic_v<S>
                               || std::is_same_v<std::decay_t<S>,
                                                 typename std::decay_t<decltype(std::declval<A>().to_arr())>::value_type>), int> = 0>
 inline auto operator*(const A& a, S s) { return a.to_arr() * s; }
 template<typename A, typename S,
-         std::enable_if_t<_has_to_arr<A>::value && std::is_arithmetic_v<S>, int> = 0>
+         std::enable_if_t<_has_to_arr<A>::value
+                          && !_is_arrs_section_v<std::decay_t<A>>
+                          && std::is_arithmetic_v<S>, int> = 0>
 inline auto operator+(const A& a, S s) { return a.to_arr() + s; }
 template<typename A, typename S,
-         std::enable_if_t<_has_to_arr<A>::value && std::is_arithmetic_v<S>, int> = 0>
+         std::enable_if_t<_has_to_arr<A>::value
+                          && !_is_arrs_section_v<std::decay_t<A>>
+                          && std::is_arithmetic_v<S>, int> = 0>
 inline auto operator-(const A& a, S s) { return a.to_arr() - s; }
 template<typename A, typename S,
-         std::enable_if_t<_has_to_arr<A>::value && std::is_arithmetic_v<S>, int> = 0>
+         std::enable_if_t<_has_to_arr<A>::value
+                          && !_is_arrs_section_v<std::decay_t<A>>
+                          && std::is_arithmetic_v<S>, int> = 0>
 inline auto operator/(const A& a, S s) { return a.to_arr() / s; }
 template<typename A, typename S,
-         std::enable_if_t<_has_to_arr<A>::value && std::is_arithmetic_v<S>, int> = 0>
+         std::enable_if_t<_has_to_arr<A>::value
+                          && !_is_arrs_section_v<std::decay_t<A>>
+                          && std::is_arithmetic_v<S>, int> = 0>
 inline auto operator*(S s, const A& a) { return a.to_arr() * s; }
 template<typename A, typename S,
-         std::enable_if_t<_has_to_arr<A>::value && std::is_arithmetic_v<S>, int> = 0>
+         std::enable_if_t<_has_to_arr<A>::value
+                          && !_is_arrs_section_v<std::decay_t<A>>
+                          && std::is_arithmetic_v<S>, int> = 0>
 inline auto operator+(S s, const A& a) { return a.to_arr() + s; }
 
 // ── Binary operators for arr<T,N> (return new owning arr) ────
@@ -2927,6 +2956,47 @@ public:
         for (int i = 0; i < n; ++i) _p[_flat(i)] = s._p[s._flat(i)];
         return *this;
     }
+    // ``sec = sec / 2`` in ONE pass, reading and writing each element once.
+    //
+    // The generic operator= above would take the RHS's implicit
+    // ``operator arr<T,1>()`` — a heap allocation plus a full copy of the
+    // section — and then call to_arr() on it AGAIN.  On MYSTRAN's MITC4
+    // shell path (EMG4/MITC4.f90:352, once per element per integration
+    // point) that was ~9x the cost of the loop the refactor replaced:
+    // measured on tests/perf/perf_section_lo_offset.f's shape, 870ms vs
+    // 101ms per 2M iterations.  Fusing removes both temporaries while the
+    // business code keeps spelling it as a section expression.
+    template<typename S, int Op, bool Rev>
+    arrs_section& operator=(const arrs_section_scalar_op<T, R, S, Op, Rev>& e) {
+        int n = _count();
+        int sn = e._s._count();
+        int m = n < sn ? n : sn;
+        // A contiguous section's elements are linear in storage, so its flat
+        // offsets are base + i.  Deciding that ONCE here (rather than paying
+        // _flat's per-dimension %// per element, twice per element) is what
+        // takes this loop from ~6x the hand-written form to ~1x: _flat is
+        // only needed for a genuinely strided section (a row of a 2-D
+        // array, a stepped slice).
+        if (_contiguous()) {
+            T* lp = _p + _flat_start();
+            const T* rp = e._s._p + e._s._flat_start();
+            for (int i = 0; i < m; ++i) {
+                T rv = rp[i];
+                lp[i] = static_cast<T>(e._apply(rv, e._k));
+            }
+            return *this;
+        }
+        for (int i = 0; i < m; ++i) {
+            // The RHS SECTION supplies the element; the scalar is the other
+            // operand (``sec / 2`` reads rv/2, not rv/rv).  Read rv into a
+            // local BEFORE writing l, so the self-assignment form
+            // (``sec = sec / 2``, same storage on both sides) reads the old
+            // value.
+            T rv = e._s._p[e._s._flat(i)];
+            _p[_flat(i)] = static_cast<T>(e._apply(rv, e._k));
+        }
+        return *this;
+    }
 
     // Read as a value in column-major order — the order slice() produced.
     arr<T, 1> to_arr() const {
@@ -2936,6 +3006,25 @@ public:
         return r;
     }
     operator arr<T, 1>() const { return to_arr(); }
+
+    // Lazy scalar ops: keep the section (and the operands, reversed or not)
+    // without materializing, so operator= above can fuse them.
+    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+    arrs_section_scalar_op<T, R, S, 0, false> operator+(S s) const { return {*this, s}; }
+    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+    arrs_section_scalar_op<T, R, S, 1, false> operator-(S s) const { return {*this, s}; }
+    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+    arrs_section_scalar_op<T, R, S, 2, false> operator*(S s) const { return {*this, s}; }
+    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+    arrs_section_scalar_op<T, R, S, 3, false> operator/(S s) const { return {*this, s}; }
+    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+    arrs_section_scalar_op<T, R, S, 0, true> friend operator+(S s, const arrs_section& a) { return {a, s}; }
+    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+    arrs_section_scalar_op<T, R, S, 1, true> friend operator-(S s, const arrs_section& a) { return {a, s}; }
+    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+    arrs_section_scalar_op<T, R, S, 2, true> friend operator*(S s, const arrs_section& a) { return {a, s}; }
+    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+    arrs_section_scalar_op<T, R, S, 3, true> friend operator/(S s, const arrs_section& a) { return {a, s}; }
 
 private:
     int _flat_stride(int d) const {
@@ -2957,8 +3046,66 @@ private:
         }
         return o;
     }
+    // A section is contiguous when every dimension's step equals its flat
+    // stride, so its elements occupy base, base+1, ... in storage order.
+    // (The same condition data() asserts for the rank-1 intrinsics.)
+    bool _contiguous() const {
+        for (int d = 0; d < R; ++d)
+            if (_step[d] != _flat_stride(d)) return false;
+        return true;
+    }
+    // The flat offset of element 0 — the sum of the per-dimension offsets.
+    int _flat_start() const {
+        int o = 0;
+        for (int d = 0; d < R; ++d) o += _off[d];
+        return o;
+    }
     T* _p;
     int _off[R], _step[R], _cnt[R], _ext[R];
+};
+
+// A section with a pending scalar operation (``sec / 2``), carried lazily so
+// the assignment that consumes it can do one fused read-modify-write pass.
+//
+// Why this exists rather than plain eager arithmetic: arrs_section has an
+// implicit ``operator arr<T,1>()``, so an eager ``operator/`` would have to
+// return SOMETHING, and every candidate — a new arr<T,1>, an expression
+// template, a view into a temporary — either allocates per statement or
+// dangles.  Held lazily, nothing is materialized at all: the only thing that
+// ever reads the elements is the assignment, which walks the destination once
+// and applies the operation in place.  The operator set is exactly the
+// Fortran arithmetic a scalar RHS can carry; element-wise section-to-section
+// arithmetic is a separate (unmeasured) case and is deliberately not here.
+//
+//   Op: 0 = +, 1 = -, 2 = *, 3 = /
+//   Rev: false for ``sec OP scalar``, true for ``scalar OP sec``
+template<typename T, int R, typename S, int Op, bool Rev>
+struct arrs_section_scalar_op {
+    const arrs_section<T, R>& _s;
+    S _k;
+    template<typename L, typename Rt>
+    L _apply(L l, Rt r) const {
+        if constexpr (Op == 0) return Rev ? static_cast<L>(r + l) : static_cast<L>(l + r);
+        else if constexpr (Op == 1) return Rev ? static_cast<L>(r - l) : static_cast<L>(l - r);
+        else if constexpr (Op == 2) return Rev ? static_cast<L>(r * l) : static_cast<L>(l * r);
+        else return Rev ? static_cast<L>(r / l) : static_cast<L>(l / r);
+    }
+    // The materialized value, for the contexts that are NOT a direct
+    // assignment to a same-shaped section — ``b = b + sec*h[k]``, an
+    // intrinsic argument, anything that READS the expression rather than
+    // storing into it.  Those pay one allocation; the common
+    // ``sec = sec OP k`` form does not, because arrs_section's fused
+    // operator= claims it before this is ever reached.
+    //
+    // Same result the pre-fusion eager arithmetic produced: the section's
+    // own flattened value (rank 1, column-major) with the scalar applied.
+    arr<T, 1> to_arr() const {
+        arr<T, 1> r = _s.to_arr();
+        int n = r.size();
+        for (int i = 0; i < n; ++i)
+            r._data[i] = static_cast<T>(_apply(r._data[i], _k));
+        return r;
+    }
 };
 
 // Turn section arguments into (offset, step, count) per dimension, in FLAT

@@ -2881,6 +2881,41 @@ struct fixed_arr {
 // ``_lb`` vs template ``Spec``), but a section is the same object either
 // way, and a per-class copy is exactly how the two drift apart: changing
 // only one of them made ``a({2,3},{2,3}) = 7.0`` a silent no-op on the other.
+// Fortran-element-order walk over a section's flat offsets: one addition per
+// element, no per-element index arithmetic.
+//
+// The obvious way to reach element i is _flat(i), but that costs an R-deep
+// %// per call, and the fused section assignment needs an offset for BOTH
+// sides on every element.  The odometer advances the fastest dimension by its
+// own step and carries into the next when that dimension runs out, so the
+// cost is one add per element for EVERY section shape — a contiguous section
+// simply happens to advance by 1 each step.
+//
+// This deliberately replaces an "is the section contiguous?" predicate.  Such
+// a predicate needs the product of the section's COUNTS (a row of a 2-D array
+// has step != extent yet is not contiguous), and getting it wrong does not
+// fail to compile — it silently walks the wrong elements.
+template<int R>
+struct _sec_odo {
+    const int* _step;
+    const int* _cnt;
+    int _idx[R];
+    int _o;
+    _sec_odo(const int* off, const int* step, const int* cnt)
+        : _step(step), _cnt(cnt), _o(0) {
+        for (int d = 0; d < R; ++d) { _idx[d] = 0; _o += off[d]; }
+    }
+    int first() const { return _o; }
+    int next() {
+        for (int d = 0; d < R; ++d) {
+            if (++_idx[d] < _cnt[d]) { _o += _step[d]; return _o; }
+            _o -= _step[d] * (_cnt[d] - 1);
+            _idx[d] = 0;
+        }
+        return _o;
+    }
+};
+
 template<typename T, int R>
 class arrs_section {
 public:
@@ -2971,29 +3006,32 @@ public:
         int n = _count();
         int sn = e._s._count();
         int m = n < sn ? n : sn;
-        // A contiguous section's elements are linear in storage, so its flat
-        // offsets are base + i.  Deciding that ONCE here (rather than paying
-        // _flat's per-dimension %// per element, twice per element) is what
-        // takes this loop from ~6x the hand-written form to ~1x: _flat is
-        // only needed for a genuinely strided section (a row of a 2-D
-        // array, a stepped slice).
-        if (_contiguous()) {
-            T* lp = _p + _flat_start();
-            const T* rp = e._s._p + e._s._flat_start();
-            for (int i = 0; i < m; ++i) {
-                T rv = rp[i];
-                lp[i] = static_cast<T>(e._apply(rv, e._k));
-            }
-            return *this;
-        }
+        // Walk both sections in Fortran element order with an odometer: one
+        // addition per element, no per-element index arithmetic.
+        //
+        // _flat(i) is the obvious way to reach element i, but it costs an
+        // R-deep %// per call and this loop needs it TWICE per element (both
+        // sides); on MYSTRAN's MITC4 shape that alone was ~6x the
+        // hand-written loop.  The odometer advances the fastest dimension by
+        // its step, carrying into the next when it runs out, so the cost is
+        // one add per element for EVERY section shape — including a
+        // contiguous one, where it degenerates to exactly base, base+1, ...
+        // There is deliberately no "is it contiguous?" fast path: deriving
+        // that predicate correctly needs the product of COUNTS (a row of a
+        // 2-D array has step != extent but is not contiguous), and getting
+        // it wrong silently reads the wrong elements — which is what 91
+        // MYSTRAN shell cases caught.  One walk, no predicate.
+        _sec_odo<R> lw(_off, _step, _cnt);
+        _sec_odo<R> rw(e._s._off, e._s._step, e._s._cnt);
+        int lo = lw.first(), ro = rw.first();
         for (int i = 0; i < m; ++i) {
-            // The RHS SECTION supplies the element; the scalar is the other
-            // operand (``sec / 2`` reads rv/2, not rv/rv).  Read rv into a
-            // local BEFORE writing l, so the self-assignment form
-            // (``sec = sec / 2``, same storage on both sides) reads the old
+            // Read rv BEFORE writing, so the self-assignment form
+            // (``sec = sec / 2``, same storage on both sides) sees the old
             // value.
-            T rv = e._s._p[e._s._flat(i)];
-            _p[_flat(i)] = static_cast<T>(e._apply(rv, e._k));
+            T rv = e._s._p[ro];
+            _p[lo] = static_cast<T>(e._apply(rv, e._k));
+            lo = lw.next();
+            ro = rw.next();
         }
         return *this;
     }
@@ -3044,20 +3082,6 @@ private:
             rem = _cnt[d] ? rem / _cnt[d] : 0;
             o += _off[d] + k * _step[d];
         }
-        return o;
-    }
-    // A section is contiguous when every dimension's step equals its flat
-    // stride, so its elements occupy base, base+1, ... in storage order.
-    // (The same condition data() asserts for the rank-1 intrinsics.)
-    bool _contiguous() const {
-        for (int d = 0; d < R; ++d)
-            if (_step[d] != _flat_stride(d)) return false;
-        return true;
-    }
-    // The flat offset of element 0 — the sum of the per-dimension offsets.
-    int _flat_start() const {
-        int o = 0;
-        for (int d = 0; d < R; ++d) o += _off[d];
         return o;
     }
     T* _p;

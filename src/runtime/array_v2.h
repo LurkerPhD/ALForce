@@ -2902,6 +2902,69 @@ struct fixed_arr {
 // a predicate needs the product of the section's COUNTS (a row of a 2-D array
 // has step != extent yet is not contiguous), and getting it wrong does not
 // fail to compile — it silently walks the wrong elements.
+// Lockstep column-major walk of two sections, one running flat offset each.
+//
+// Same element order a per-element carry produces, but expressed as a nested
+// loop: the innermost dimension advances by a constant, so the compiler
+// unrolls and vectorizes it, while an ``if (++idx < cnt) ... else unwind``
+// carry branch does not.  That difference is not academic — on
+// perf_section_lo_offset's shape (a 3-of-6 by 6 section of a runtime-extent
+// array, 2M iterations) the carry form measured 164ms against 29ms here, and
+// the fused write exists precisely to make this shape fast.
+//
+// The offsets are taken BY VALUE for exactly one reason: the recursive call
+// advances its OWN copy, so when it returns the caller's offset is still at
+// the start of the row it just walked and ``+= step[D]`` moves it to the next
+// row.  By reference, the inner walk's final increment would land on top of
+// the outer one and the walk would run past the end — 0..5, 12..17, 24..29,
+// 36..41 for a full 6x6, which is a heap overflow, not a short walk.
+//
+// PRECONDITION: both sections have the SAME COUNT in every dimension, so that
+// element i of one is element i of the other.  _sec_walk2_ok is the test;
+// _sec_odo below is the general fallback for sections whose shapes differ.
+template<int D, typename F>
+inline void _sec_walk2(const int* ls, const int* lc, int lo,
+                       const int* rs, const int* rc, int ro, F&& f) {
+    for (int i = 0; i < lc[D]; ++i) {
+        if constexpr (D == 0) f(lo, ro);
+        else _sec_walk2<D - 1>(ls, lc, lo, rs, rc, ro, f);
+        lo += ls[D];
+        ro += rs[D];
+    }
+}
+
+// True when both sections have the same count in every dimension — the
+// precondition of the nested walk above.
+template<int R>
+inline bool _sec_walk2_ok(const int* lc, const int* rc) {
+    for (int d = 0; d < R; ++d) if (lc[d] != rc[d]) return false;
+    return true;
+}
+
+// Three-way form, for a section expression with TWO section leaves.  Same
+// by-value rule and same precondition, all three agreeing: _sec_walk3_ok.
+template<int D, typename F>
+inline void _sec_walk3(const int* as, const int* ac, int ao,
+                       const int* bs, const int* bc, int bo,
+                       const int* cs, const int* cc, int co, F&& f) {
+    for (int i = 0; i < ac[D]; ++i) {
+        if constexpr (D == 0) f(ao, bo, co);
+        else _sec_walk3<D - 1>(as, ac, ao, bs, bc, bo, cs, cc, co, f);
+        ao += as[D];
+        bo += bs[D];
+        co += cs[D];
+    }
+}
+
+template<int R>
+inline bool _sec_walk3_ok(const int* ac, const int* bc, const int* cc) {
+    for (int d = 0; d < R; ++d) if (ac[d] != bc[d] || ac[d] != cc[d]) return false;
+    return true;
+}
+
+// The general walk: each side advances through its OWN element order and the
+// pair stops after the smallest TOTAL.  Correct for any two sections, which
+// is why it is the fallback, but its per-element carry branch costs ~6x.
 template<int R>
 struct _sec_odo {
     const int* _step;
@@ -2988,8 +3051,10 @@ public:
         for (int d = 0; d < R; ++d) n *= _cnt[d];
         return n;
     }
-    _sec_odo<R> _odo() const { return _sec_odo<R>(_off, _step, _cnt); }
     T _read(int o) const { return _p[o]; }
+    const int* _step_ptr() const { return _step; }
+    const int* _cnt_ptr() const { return _cnt; }
+    const int* _off_ptr() const { return _off; }
 
     // Whole-section write, from a scalar or from any array operand.
     template<typename V,
@@ -3031,35 +3096,42 @@ public:
     // two-operation chain with no match at all.
     template<typename E, typename S, int Op, bool Rev>
     arrs_section& operator=(const arrs_section_scalar_op<T, R, E, S, Op, Rev>& e) {
-        int n = _count();
-        int sn = e._count();
-        int m = n < sn ? n : sn;
-        // Walk both sections in Fortran element order with an odometer: one
-        // addition per element, no per-element index arithmetic.
+        // Walk both sections in Fortran element order, pairing element i of
+        // one with element i of the other.  Two walks reach that order:
         //
-        // _flat(i) is the obvious way to reach element i, but it costs an
-        // R-deep %// per call and this loop needs it TWICE per element (both
-        // sides); on MYSTRAN's MITC4 shape that alone was ~6x the
-        // hand-written loop.  The odometer advances the fastest dimension by
-        // its step, carrying into the next when it runs out, so the cost is
-        // one add per element for EVERY section shape — including a
-        // contiguous one, where it degenerates to exactly base, base+1, ...
-        // There is deliberately no "is it contiguous?" fast path: deriving
-        // that predicate correctly needs the product of COUNTS (a row of a
-        // 2-D array has step != extent but is not contiguous), and getting
-        // it wrong silently reads the wrong elements — which is what 91
-        // MYSTRAN shell cases caught.  One walk, no predicate.
-        _sec_odo<R> lw(_off, _step, _cnt);
-        _sec_odo<R> rw = e._odo();
-        int lo = lw.first(), ro = rw.first();
-        for (int i = 0; i < m; ++i) {
-            // Read rv BEFORE writing, so the self-assignment form
-            // (``sec = sec / 2``, same storage on both sides) sees the old
-            // value.
-            T rv = e._read(ro);
-            _p[lo] = rv;
-            lo = lw.next();
-            ro = rw.next();
+        //  - when the two sections have the same count in every dimension the
+        //    nested walk does it with a constant per dimension, which the
+        //    compiler vectorizes (~6x faster; see _sec_walk2);
+        //  - otherwise each side advances through its own element order and
+        //    the pair stops after the smaller total — the only correct
+        //    pairing when the shapes differ.
+        //
+        // (_flat(i), the original, was worse than either: an R-deep %// per
+        // element, twice per element.)
+        const int* lstep = _step; const int* lcnt = _cnt;
+        const int* rstep = e._step_ptr(); const int* rcnt = e._cnt_ptr();
+        int lo = 0, ro = 0;
+        for (int d = 0; d < R; ++d) { lo += _off[d]; ro += e._off_ptr()[d]; }
+        if (_sec_walk2_ok<R>(lcnt, rcnt)) {
+            _sec_walk2<R - 1>(lstep, lcnt, lo, rstep, rcnt, ro,
+                              [&](int lo2, int ro2) {
+                                  // Read BEFORE writing, so the
+                                  // self-assignment form (``sec = sec / 2``,
+                                  // same storage on both sides) sees the old
+                                  // value.
+                                  _p[lo2] = e._read(ro2);
+                              });
+        } else {
+            _sec_odo<R> lw(_off, lstep, lcnt);
+            _sec_odo<R> rw(e._off_ptr(), rstep, rcnt);
+            int n = _count(), sn = e._count();
+            int m = n < sn ? n : sn;
+            lo = lw.first(); ro = rw.first();
+            for (int i = 0; i < m; ++i) {
+                _p[lo] = e._read(ro);
+                lo = lw.next();
+                ro = rw.next();
+            }
         }
         return *this;
     }
@@ -3069,20 +3141,35 @@ public:
     // arrs_section_scalar_op2.
     template<typename E, typename S, int SOp, bool SRev, int Op>
     arrs_section& operator=(const arrs_section_scalar_op2<T, R, E, S, SOp, SRev, Op>& e) {
-        int n = _count();
-        int an = e._a._count();
-        int bn = e._b._count();
-        int m = n < an ? n : an;
-        if (bn < m) m = bn;
-        _sec_odo<R> lw(_off, _step, _cnt);
-        _sec_odo<R> aw = e._a._odo();
-        _sec_odo<R> bw = e._b._odo();
-        int lo = lw.first(), ao = aw.first(), bo = bw.first();
-        for (int i = 0; i < m; ++i) {
-            _p[lo] = e._read(ao, bo);
-            lo = lw.next();
-            ao = aw.next();
-            bo = bw.next();
+        // Same two-walk dispatch as the single-leaf form, three ways.
+        const int* lstep = _step; const int* lcnt = _cnt;
+        const int* astep = e._a._step_ptr(); const int* acnt = e._a._cnt_ptr();
+        const int* bstep = e._b._step_ptr(); const int* bcnt = e._b._cnt_ptr();
+        int lo = 0, ao = 0, bo = 0;
+        for (int d = 0; d < R; ++d) {
+            lo += _off[d];
+            ao += e._a._off_ptr()[d];
+            bo += e._b._off_ptr()[d];
+        }
+        if (_sec_walk3_ok<R>(lcnt, acnt, bcnt)) {
+            _sec_walk3<R - 1>(lstep, lcnt, lo, astep, acnt, ao, bstep, bcnt, bo,
+                              [&](int lo2, int ao2, int bo2) {
+                                  _p[lo2] = e._read(ao2, bo2);
+                              });
+        } else {
+            _sec_odo<R> lw(_off, lstep, lcnt);
+            _sec_odo<R> aw(e._a._off_ptr(), astep, acnt);
+            _sec_odo<R> bw(e._b._off_ptr(), bstep, bcnt);
+            int m = _count();
+            int an = e._a._count(); if (an < m) m = an;
+            int bn = e._b._count(); if (bn < m) m = bn;
+            lo = lw.first(); ao = aw.first(); bo = bw.first();
+            for (int i = 0; i < m; ++i) {
+                _p[lo] = e._read(ao, bo);
+                lo = lw.next();
+                ao = aw.next();
+                bo = bw.next();
+            }
         }
         return *this;
     }
@@ -3189,11 +3276,13 @@ struct arrs_section_scalar_op {
         else if constexpr (Op == 2) return Rev ? static_cast<T>(_k * v) : static_cast<T>(v * _k);
         else return Rev ? static_cast<T>(_k / v) : static_cast<T>(v / _k);
     }
-    // The two things a fused write needs: how many elements, and the value at
-    // one flat storage offset of the single leaf.
+    // The two things a fused write needs: the value at one flat storage
+    // offset of the single leaf, and that leaf's flat walk.
     int _count() const { return _e._count(); }
-    _sec_odo<R> _odo() const { return _e._odo(); }
     T _read(int o) const { return _op(_e._read(o)); }
+    const int* _step_ptr() const { return _e._step_ptr(); }
+    const int* _cnt_ptr() const { return _e._cnt_ptr(); }
+    const int* _off_ptr() const { return _e._off_ptr(); }
 
     // The materialized value, for the contexts that are NOT a direct
     // assignment to a same-shaped section — ``b = b + sec*h[k]``, an
@@ -3262,6 +3351,9 @@ struct arrs_section_scalar_op2 {
         return an < bn ? an : bn;
     }
     T _read(int oa, int ob) const { return _op(_a._read(oa), _b._read(ob)); }
+    const int* _step_ptr() const { return _b._step_ptr(); }
+    const int* _cnt_ptr() const { return _b._cnt_ptr(); }
+    const int* _off_ptr() const { return _b._off_ptr(); }
 
     // Materialized value, for the contexts that read rather than store —
     // same reason and same ordering as the single-leaf node's to_arr().

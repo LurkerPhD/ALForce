@@ -34,13 +34,14 @@ struct range {
 // header, where both array types are complete).  Forward-declared here
 // because the brace-subscript overloads inside those classes return one.
 template<typename T, int R> class arrs_section;
-// A LAZY scalar-op on a section (``sec / 2``).  Forward-declared so
-// arrs_section can accept it in operator= and fuse the whole
-// read-op-write into ONE pass; see the definition at the end of the
-// header for why that matters.
-template<typename T, int R, typename S, int Op, bool Rev = false>
+// A LAZY section expression (``sec / 2``, ``sec * a / b``).  Forward-declared
+// so arrs_section can accept it in operator= and fuse the whole
+// read-op-write into ONE pass; the definition at the end of the header says
+// why that matters, and why the node is RECURSIVE rather than one type per
+// depth.  ``E`` is the section itself or another node.
+template<typename T, int R, typename E, typename S, int Op, bool Rev = false>
 struct arrs_section_scalar_op;
-template<typename T, int R, typename S, int SOp, bool SRev, int Op>
+template<typename T, int R, typename E, typename S, int SOp, bool SRev, int Op>
 struct arrs_section_scalar_op2;
 template<int R, typename Shape>
 void _sec_scan(const Shape&, int*, int*, int*, int*);
@@ -2161,10 +2162,10 @@ template<typename V>
 inline constexpr bool _is_arrs_section_v = false;
 template<typename T, int R>
 inline constexpr bool _is_arrs_section_v<arrs_section<T, R>> = true;
-template<typename T, int R, typename S, int SOp, bool SRev>
-inline constexpr bool _is_arrs_section_v<arrs_section_scalar_op<T, R, S, SOp, SRev>> = true;
-template<typename T, int R, typename S, int SOp, bool SRev, int Op>
-inline constexpr bool _is_arrs_section_v<arrs_section_scalar_op2<T, R, S, SOp, SRev, Op>> = true;
+template<typename T, int R, typename E, typename S, int SOp, bool SRev>
+inline constexpr bool _is_arrs_section_v<arrs_section_scalar_op<T, R, E, S, SOp, SRev>> = true;
+template<typename T, int R, typename E, typename S, int SOp, bool SRev, int Op>
+inline constexpr bool _is_arrs_section_v<arrs_section_scalar_op2<T, R, E, S, SOp, SRev, Op>> = true;
 
 template<typename A, typename S,
          std::enable_if_t<_has_to_arr<A>::value
@@ -2977,6 +2978,19 @@ public:
     }
     T& operator[](int i) const { return _p[_flat(i)]; }
 
+    // ── Lazy-expression protocol ──────────────────────────────────────
+    // What the lazy nodes above call, and what a fused operator= walks.
+    // ``_read(o)`` takes a FLAT storage offset — the thing an odometer
+    // yields — not a logical element index, which is why the destination
+    // can use it without paying _flat()'s per-element %-chain.
+    int _count() const {
+        int n = 1;
+        for (int d = 0; d < R; ++d) n *= _cnt[d];
+        return n;
+    }
+    _sec_odo<R> _odo() const { return _sec_odo<R>(_off, _step, _cnt); }
+    T _read(int o) const { return _p[o]; }
+
     // Whole-section write, from a scalar or from any array operand.
     template<typename V,
              std::enable_if_t<!std::is_same_v<std::decay_t<V>, arrs_section>, int> = 0>
@@ -2997,7 +3011,8 @@ public:
         for (int i = 0; i < n; ++i) _p[_flat(i)] = s._p[s._flat(i)];
         return *this;
     }
-    // ``sec = sec / 2`` in ONE pass, reading and writing each element once.
+    // ``sec = <section expression>`` in ONE pass, reading and writing each
+    // element once.
     //
     // The generic operator= above would take the RHS's implicit
     // ``operator arr<T,1>()`` — a heap allocation plus a full copy of the
@@ -3007,10 +3022,17 @@ public:
     // measured on tests/perf/perf_section_lo_offset.f's shape, 870ms vs
     // 101ms per 2M iterations.  Fusing removes both temporaries while the
     // business code keeps spelling it as a section expression.
-    template<typename S, int Op, bool Rev>
-    arrs_section& operator=(const arrs_section_scalar_op<T, R, S, Op, Rev>& e) {
+    //
+    // ONE overload covers a chain of ANY length: every node in the family is
+    // ``arrs_section_scalar_op<T, R, E, ...>`` with T and R fixed by the
+    // enclosing class and only ``E`` (the operand) differing, so the same
+    // template binds ``sec / 2``, ``sec * a / b`` and deeper alike.  That is
+    // the point of the recursion — a type per depth is what left the
+    // two-operation chain with no match at all.
+    template<typename E, typename S, int Op, bool Rev>
+    arrs_section& operator=(const arrs_section_scalar_op<T, R, E, S, Op, Rev>& e) {
         int n = _count();
-        int sn = e._s._count();
+        int sn = e._count();
         int m = n < sn ? n : sn;
         // Walk both sections in Fortran element order with an odometer: one
         // addition per element, no per-element index arithmetic.
@@ -3028,37 +3050,36 @@ public:
         // it wrong silently reads the wrong elements — which is what 91
         // MYSTRAN shell cases caught.  One walk, no predicate.
         _sec_odo<R> lw(_off, _step, _cnt);
-        _sec_odo<R> rw(e._s._off, e._s._step, e._s._cnt);
+        _sec_odo<R> rw = e._odo();
         int lo = lw.first(), ro = rw.first();
         for (int i = 0; i < m; ++i) {
             // Read rv BEFORE writing, so the self-assignment form
             // (``sec = sec / 2``, same storage on both sides) sees the old
             // value.
-            T rv = e._s._p[ro];
-            _p[lo] = static_cast<T>(e._apply(rv, e._k));
+            T rv = e._read(ro);
+            _p[lo] = rv;
             lo = lw.next();
             ro = rw.next();
         }
         return *this;
     }
 
-    // ``sec = sec OP (sec OPscalar k)`` fused — three sections walked in one
-    // pass, no materialization.  See arrs_section_scalar_op2.
-    template<typename S, int SOp, bool SRev, int Op>
-    arrs_section& operator=(const arrs_section_scalar_op2<T, R, S, SOp, SRev, Op>& e) {
+    // ``secA = secB OP (secC OPscalar k)`` fused — the only shape with TWO
+    // section leaves, so it needs two odometers.  See
+    // arrs_section_scalar_op2.
+    template<typename E, typename S, int SOp, bool SRev, int Op>
+    arrs_section& operator=(const arrs_section_scalar_op2<T, R, E, S, SOp, SRev, Op>& e) {
         int n = _count();
         int an = e._a._count();
-        int bn = e._b._s._count();
+        int bn = e._b._count();
         int m = n < an ? n : an;
         if (bn < m) m = bn;
         _sec_odo<R> lw(_off, _step, _cnt);
-        _sec_odo<R> aw(e._a._off, e._a._step, e._a._cnt);
-        _sec_odo<R> bw(e._b._s._off, e._b._s._step, e._b._s._cnt);
+        _sec_odo<R> aw = e._a._odo();
+        _sec_odo<R> bw = e._b._odo();
         int lo = lw.first(), ao = aw.first(), bo = bw.first();
         for (int i = 0; i < m; ++i) {
-            T av = e._a._p[ao];
-            T bv = static_cast<T>(e._b._apply(e._b._s._p[bo], e._b._k));
-            _p[lo] = static_cast<T>(e._apply(av, bv));
+            _p[lo] = e._read(ao, bo);
             lo = lw.next();
             ao = aw.next();
             bo = bw.next();
@@ -3076,43 +3097,42 @@ public:
     operator arr<T, 1>() const { return to_arr(); }
 
     // Lazy scalar ops: keep the section (and the operands, reversed or not)
-    // without materializing, so operator= above can fuse them.
+    // without materializing, so operator= above can fuse them.  A node's own
+    // operators do the same thing one level up, which is how a CHAIN stays
+    // lazy: ``sec * a / b`` is div(mul(sec, a), b).
     template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    arrs_section_scalar_op<T, R, S, 0, false> operator+(S s) const { return {*this, s}; }
+    arrs_section_scalar_op<T, R, arrs_section, S, 0, false> operator+(S s) const { return {*this, s}; }
     template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    arrs_section_scalar_op<T, R, S, 1, false> operator-(S s) const { return {*this, s}; }
+    arrs_section_scalar_op<T, R, arrs_section, S, 1, false> operator-(S s) const { return {*this, s}; }
     template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    arrs_section_scalar_op<T, R, S, 2, false> operator*(S s) const { return {*this, s}; }
+    arrs_section_scalar_op<T, R, arrs_section, S, 2, false> operator*(S s) const { return {*this, s}; }
     template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    arrs_section_scalar_op<T, R, S, 3, false> operator/(S s) const { return {*this, s}; }
+    arrs_section_scalar_op<T, R, arrs_section, S, 3, false> operator/(S s) const { return {*this, s}; }
     template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    arrs_section_scalar_op<T, R, S, 0, true> friend operator+(S s, const arrs_section& a) { return {a, s}; }
+    arrs_section_scalar_op<T, R, arrs_section, S, 0, true> friend operator+(S s, const arrs_section& a) { return {a, s}; }
     template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    arrs_section_scalar_op<T, R, S, 1, true> friend operator-(S s, const arrs_section& a) { return {a, s}; }
+    arrs_section_scalar_op<T, R, arrs_section, S, 1, true> friend operator-(S s, const arrs_section& a) { return {a, s}; }
     template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    arrs_section_scalar_op<T, R, S, 2, true> friend operator*(S s, const arrs_section& a) { return {a, s}; }
+    arrs_section_scalar_op<T, R, arrs_section, S, 2, true> friend operator*(S s, const arrs_section& a) { return {a, s}; }
     template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-    arrs_section_scalar_op<T, R, S, 3, true> friend operator/(S s, const arrs_section& a) { return {a, s}; }
+    arrs_section_scalar_op<T, R, arrs_section, S, 3, true> friend operator/(S s, const arrs_section& a) { return {a, s}; }
 
-    // ``sec OP (sec OPscalar k)`` — the MITC8 ke-assembly shape.  Both nodes
-    // stay lazy; the destination fuses them.
-    template<typename S, int SOp, bool SRev>
-    arrs_section_scalar_op2<T, R, S, SOp, SRev, 0>
-    operator+(const arrs_section_scalar_op<T, R, S, SOp, SRev>& b) const { return {*this, b}; }
-    template<typename S, int SOp, bool SRev>
-    arrs_section_scalar_op2<T, R, S, SOp, SRev, 1>
-    operator-(const arrs_section_scalar_op<T, R, S, SOp, SRev>& b) const { return {*this, b}; }
+    // ``sec OP <section expression>`` — MYSTRAN's MITC8 ke-assembly shape
+    // (``ke = ke + dum2 * intfac``) and MITC8_B's
+    // ``g.col(i) = g({1,3},i) - g({1,3},j) * g_rs / g_jj``.  Both sides stay
+    // lazy; the destination fuses them.
+    template<typename E, typename S, int SOp, bool SRev>
+    arrs_section_scalar_op2<T, R, E, S, SOp, SRev, 0>
+    operator+(const arrs_section_scalar_op<T, R, E, S, SOp, SRev>& b) const { return {*this, b}; }
+    template<typename E, typename S, int SOp, bool SRev>
+    arrs_section_scalar_op2<T, R, E, S, SOp, SRev, 1>
+    operator-(const arrs_section_scalar_op<T, R, E, S, SOp, SRev>& b) const { return {*this, b}; }
 
 private:
     int _flat_stride(int d) const {
         int fs = 1;
         for (int q = 0; q < d; ++q) fs *= _ext[q];
         return fs;
-    }
-    int _count() const {
-        int n = 1;
-        for (int d = 0; d < R; ++d) n *= _cnt[d];
-        return n;
     }
     int _flat(int i) const {
         int o = 0, rem = i;
@@ -3127,8 +3147,8 @@ private:
     int _off[R], _step[R], _cnt[R], _ext[R];
 };
 
-// A section with a pending scalar operation (``sec / 2``), carried lazily so
-// the assignment that consumes it can do one fused read-modify-write pass.
+// A LAZY section expression (``sec / 2``, ``sec * a / b``), carried so the
+// assignment that consumes it can do one fused read-modify-write pass.
 //
 // Why this exists rather than plain eager arithmetic: arrs_section has an
 // implicit ``operator arr<T,1>()``, so an eager ``operator/`` would have to
@@ -3140,19 +3160,41 @@ private:
 // Fortran arithmetic a scalar RHS can carry; element-wise section-to-section
 // arithmetic is a separate (unmeasured) case and is deliberately not here.
 //
+// The node is RECURSIVE — ``E`` is the section itself or another node — so a
+// chain of ANY length is this ONE type.  Enumerating depths instead (one node
+// type per shape) is what stopped the MYSTRAN build: MITC4 and MITC8_B both
+// write two operations on one section
+// (``director({1,3},gp) * val / val``, ``g({1,3},j) * g_rs / g_jj``) and the
+// second operation had no overload to bind to.  With E, the same operator= on
+// arrs_section binds every depth.
+//
+// Every leaf is an arrs_section<T,R> — these operators accept only scalars,
+// so T and R are uniform across the tree — which is why a chain always has
+// exactly ONE leaf and hence needs exactly one odometer.
+//
 //   Op: 0 = +, 1 = -, 2 = *, 3 = /
-//   Rev: false for ``sec OP scalar``, true for ``scalar OP sec``
-template<typename T, int R, typename S, int Op, bool Rev>
+//   Rev: false for ``expr OP scalar``, true for ``scalar OP expr``
+template<typename T, int R, typename E, typename S, int Op, bool Rev>
 struct arrs_section_scalar_op {
-    const arrs_section<T, R>& _s;
+    E _e;
     S _k;
-    template<typename L, typename Rt>
-    L _apply(L l, Rt r) const {
-        if constexpr (Op == 0) return Rev ? static_cast<L>(r + l) : static_cast<L>(l + r);
-        else if constexpr (Op == 1) return Rev ? static_cast<L>(r - l) : static_cast<L>(l - r);
-        else if constexpr (Op == 2) return Rev ? static_cast<L>(r * l) : static_cast<L>(l * r);
-        else return Rev ? static_cast<L>(r / l) : static_cast<L>(l / r);
+
+    // Chain applied to one already-read element, innermost first.  Rev puts
+    // the scalar on the LEFT, which is the only way ``2 / sec`` differs from
+    // ``sec / 2`` — and the reason Rev has to be carried rather than folded
+    // into _k.
+    T _op(T v) const {
+        if constexpr (Op == 0) return Rev ? static_cast<T>(_k + v) : static_cast<T>(v + _k);
+        else if constexpr (Op == 1) return Rev ? static_cast<T>(_k - v) : static_cast<T>(v - _k);
+        else if constexpr (Op == 2) return Rev ? static_cast<T>(_k * v) : static_cast<T>(v * _k);
+        else return Rev ? static_cast<T>(_k / v) : static_cast<T>(v / _k);
     }
+    // The two things a fused write needs: how many elements, and the value at
+    // one flat storage offset of the single leaf.
+    int _count() const { return _e._count(); }
+    _sec_odo<R> _odo() const { return _e._odo(); }
+    T _read(int o) const { return _op(_e._read(o)); }
+
     // The materialized value, for the contexts that are NOT a direct
     // assignment to a same-shaped section — ``b = b + sec*h[k]``, an
     // intrinsic argument, anything that READS the expression rather than
@@ -3160,35 +3202,76 @@ struct arrs_section_scalar_op {
     // ``sec = sec OP k`` form does not, because arrs_section's fused
     // operator= claims it before this is ever reached.
     //
-    // Same result the pre-fusion eager arithmetic produced: the section's
-    // own flattened value (rank 1, column-major) with the scalar applied.
+    // Same result the pre-fusion eager arithmetic produced: the operand's own
+    // flattened value (rank 1, column-major), operation by operation, so the
+    // rounding of a chain is identical to evaluating it eagerly.
     arr<T, 1> to_arr() const {
-        arr<T, 1> r = _s.to_arr();
+        arr<T, 1> r = _e.to_arr();
         int n = r.size();
-        for (int i = 0; i < n; ++i)
-            r._data[i] = static_cast<T>(_apply(r._data[i], _k));
+        for (int i = 0; i < n; ++i) r._data[i] = _op(r._data[i]);
         return r;
     }
+
+    // One more scalar operation on the chain.  Same operator set as
+    // arrs_section's, so ``sec * a / b * c`` keeps composing without ever
+    // materializing.
+    template<typename S2, std::enable_if_t<std::is_arithmetic_v<S2>, int> = 0>
+    arrs_section_scalar_op<T, R, arrs_section_scalar_op<T, R, E, S, Op, Rev>, S2, 0, false>
+    operator+(S2 s) const { return {*this, s}; }
+    template<typename S2, std::enable_if_t<std::is_arithmetic_v<S2>, int> = 0>
+    arrs_section_scalar_op<T, R, arrs_section_scalar_op<T, R, E, S, Op, Rev>, S2, 1, false>
+    operator-(S2 s) const { return {*this, s}; }
+    template<typename S2, std::enable_if_t<std::is_arithmetic_v<S2>, int> = 0>
+    arrs_section_scalar_op<T, R, arrs_section_scalar_op<T, R, E, S, Op, Rev>, S2, 2, false>
+    operator*(S2 s) const { return {*this, s}; }
+    template<typename S2, std::enable_if_t<std::is_arithmetic_v<S2>, int> = 0>
+    arrs_section_scalar_op<T, R, arrs_section_scalar_op<T, R, E, S, Op, Rev>, S2, 3, false>
+    operator/(S2 s) const { return {*this, s}; }
+    template<typename S2, std::enable_if_t<std::is_arithmetic_v<S2>, int> = 0>
+    arrs_section_scalar_op<T, R, arrs_section_scalar_op<T, R, E, S, Op, Rev>, S2, 0, true>
+    friend operator+(S2 s, const arrs_section_scalar_op& a) { return {a, s}; }
+    template<typename S2, std::enable_if_t<std::is_arithmetic_v<S2>, int> = 0>
+    arrs_section_scalar_op<T, R, arrs_section_scalar_op<T, R, E, S, Op, Rev>, S2, 1, true>
+    friend operator-(S2 s, const arrs_section_scalar_op& a) { return {a, s}; }
+    template<typename S2, std::enable_if_t<std::is_arithmetic_v<S2>, int> = 0>
+    arrs_section_scalar_op<T, R, arrs_section_scalar_op<T, R, E, S, Op, Rev>, S2, 2, true>
+    friend operator*(S2 s, const arrs_section_scalar_op& a) { return {a, s}; }
+    template<typename S2, std::enable_if_t<std::is_arithmetic_v<S2>, int> = 0>
+    arrs_section_scalar_op<T, R, arrs_section_scalar_op<T, R, E, S, Op, Rev>, S2, 3, true>
+    friend operator/(S2 s, const arrs_section_scalar_op& a) { return {a, s}; }
 };
 
-// A section combined with a LAZY scalar-op section (``ke(:,:) + dum2(:,:)*k``
-// — MYSTRAN's MITC8 ke assembly, EMG4/MITC8.f90).  Carried lazily and folded
-// by the destination's fused write, exactly like the scalar-op node above:
-// without this the expression fell to the eager generic path, which
-// materialized BOTH sections and an Eigen result (measured: the two frames
-// `operator+<arr, arrs_section_scalar_op>` and `arrs_section::to_arr()` were
-// ~10% of the worst-regressed MYSTRAN case, and absent from the pre-refactor
-// profile entirely).
+// TWO section leaves (``secA OP <section expression>``) — the only shape the
+// recursion above cannot carry, because no single odometer reaches both.  It
+// is a separate type for that reason alone, and not per operator: this is
+// MYSTRAN's MITC8 ke assembly (EMG4/MITC8.f90) and MITC8_B's
+// ``g.col(i) = g({1,3},i) - g({1,3},j) * g_rs / g_jj``.
 //
 //   Op: 0 = +, 1 = -
-template<typename T, int R, typename S, int SOp, bool SRev, int Op>
+template<typename T, int R, typename E, typename S, int SOp, bool SRev, int Op>
 struct arrs_section_scalar_op2 {
-    const arrs_section<T, R>& _a;
-    const arrs_section_scalar_op<T, R, S, SOp, SRev>& _b;
-    template<typename L, typename Rt>
-    L _apply(L l, Rt r) const {
-        if constexpr (Op == 0) return static_cast<L>(l + r);
-        else return static_cast<L>(l - r);
+    arrs_section<T, R> _a;
+    arrs_section_scalar_op<T, R, E, S, SOp, SRev> _b;
+
+    T _op(T av, T bv) const {
+        if constexpr (Op == 0) return static_cast<T>(av + bv);
+        else return static_cast<T>(av - bv);
+    }
+    int _count() const {
+        int an = _a._count(), bn = _b._count();
+        return an < bn ? an : bn;
+    }
+    T _read(int oa, int ob) const { return _op(_a._read(oa), _b._read(ob)); }
+
+    // Materialized value, for the contexts that read rather than store —
+    // same reason and same ordering as the single-leaf node's to_arr().
+    arr<T, 1> to_arr() const {
+        arr<T, 1> ra = _a.to_arr();
+        arr<T, 1> rb = _b.to_arr();
+        int n = ra.size();
+        if (rb.size() < n) n = rb.size();
+        for (int i = 0; i < n; ++i) ra._data[i] = _op(ra._data[i], rb._data[i]);
+        return ra;
     }
 };
 

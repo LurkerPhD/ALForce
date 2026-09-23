@@ -3175,10 +3175,30 @@ public:
     }
 
     // Read as a value in column-major order — the order slice() produced.
+    //
+    // The walk is the same nested-loop shape as the fused writes, and for the
+    // same reason: _flat(i) reaches the same element but pays an R-deep %//
+    // chain for it, once per element.  This is the materialization path every
+    // context that READS a section takes (``b = b + sec*k``, an intrinsic
+    // argument), so on MYSTRAN's MITC8_B — which does exactly that once per
+    // integration point — the difference showed up as 7.7% of the whole run
+    // in arrs_section<...>::to_arr self time, against 0.01% before the
+    // section form was introduced.
+    //
+    // Both sides advance by a constant: the source by its own steps, the
+    // destination by the flat strides of the contiguous result.  A captured
+    // ``k++`` instead leaves the counter in memory and gives back most of the
+    // win (measured on the (6, 6*elgp, 1) shape: 9.5ms via _flat, 6.7ms with
+    // such a counter, 4.2ms walking both).
     arr<T, 1> to_arr() const {
-        int n = _count();
-        arr<T, 1> r(n);
-        for (int i = 0; i < n; ++i) r(i + 1) = _p[_flat(i)];
+        arr<T, 1> r(_count());
+        int dstep[R];
+        int acc = 1;
+        for (int d = 0; d < R; ++d) { dstep[d] = acc; acc *= _cnt[d]; }
+        int so = 0;
+        for (int d = 0; d < R; ++d) so += _off[d];
+        _sec_walk2<R - 1>(_step, _cnt, so, dstep, _cnt, 0,
+                          [&](int so2, int do2) { r._data[do2] = _p[so2]; });
         return r;
     }
     operator arr<T, 1>() const { return to_arr(); }

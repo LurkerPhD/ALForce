@@ -565,35 +565,35 @@ inline f2c_c16 csqrt(f2c_c16 z) {
 // Returns .TRUE. if the vector (representing an allocated pointer) is non-empty.
 template<typename T>
 inline f2c_l4 associated(const std::vector<T>& v) {
-    return f2c_l4(!v.empty() ? -1 : 0);
+    return f2c_l4(!v.empty() ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
 // Associated for ptr_array (F90 POINTER array)
 template<typename T>
 inline f2c_l4 associated(const f2c::ptr_array<T>& p) {
-    return f2c_l4(p.data() != nullptr ? -1 : 0);
+    return f2c_l4(p.data() != nullptr ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
 // Associated for scalar pointers (f2c_r4*, f2c_i4*, etc.)
 template<typename T>
 inline f2c_l4 associated(T* ptr) {
-    return f2c_l4(ptr != nullptr ? -1 : 0);
+    return f2c_l4(ptr != nullptr ? F2C_LOGICAL_TRUE_4 : 0);
 }
 // Associated with target comparison for scalar pointers
 template<typename T>
 inline f2c_l4 associated(T* ptr, T& target) {
-    return f2c_l4(ptr == &target ? -1 : 0);
+    return f2c_l4(ptr == &target ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
 // Associated for F90 scalar_ptr (scalar POINTER)
 template<typename T>
 inline f2c_l4 associated(const f2c::scalar_ptr<T>& p) {
-    return f2c_l4(p.data() != nullptr ? -1 : 0);
+    return f2c_l4(p.data() != nullptr ? F2C_LOGICAL_TRUE_4 : 0);
 }
 // Associated with target comparison for scalar_ptr
 template<typename T>
 inline f2c_l4 associated(const f2c::scalar_ptr<T>& p, T& target) {
-    return f2c_l4(p.data() == &target ? -1 : 0);
+    return f2c_l4(p.data() == &target ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
 // ── Degree-based trig functions ──────────────────────────────
@@ -1109,7 +1109,7 @@ inline T ieee_value(T, f2c_ieee_class cls) {
 
 template<typename T>
 inline f2c_l4 ieee_is_nan(T x) {
-    return f2c_l4(std::isnan(x) ? -1 : 0);
+    return f2c_l4(std::isnan(x) ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
 // ── IEEE_SUPPORT_* — does the processor support the feature ───
@@ -1129,13 +1129,13 @@ inline f2c_l4 ieee_is_nan(T x) {
 // exists nowhere — the link failure this fixes (SRC/ieeeck.cpp).
 //
 // The result is a DEFAULT LOGICAL (f2c_l4, -1 for true).
-inline f2c_l4 ieee_support_inf(const f2c_r4&)  { return f2c_l4(-1); }
-inline f2c_l4 ieee_support_inf(const f2c_r8&)  { return f2c_l4(-1); }
-inline f2c_l4 ieee_support_inf(const f2c_c8&)  { return f2c_l4(-1); }
-inline f2c_l4 ieee_support_inf(const f2c_c16&) { return f2c_l4(-1); }
-inline f2c_l4 ieee_support_nan(const f2c_r4&)  { return f2c_l4(-1); }
-inline f2c_l4 ieee_support_nan(const f2c_r8&)  { return f2c_l4(-1); }
-inline f2c_l4 ieee_support_nan(const f2c_c8&)  { return f2c_l4(-1); }
-inline f2c_l4 ieee_support_nan(const f2c_c16&) { return f2c_l4(-1); }
+inline f2c_l4 ieee_support_inf(const f2c_r4&)  { return F2C_TRUE4; }
+inline f2c_l4 ieee_support_inf(const f2c_r8&)  { return F2C_TRUE4; }
+inline f2c_l4 ieee_support_inf(const f2c_c8&)  { return F2C_TRUE4; }
+inline f2c_l4 ieee_support_inf(const f2c_c16&) { return F2C_TRUE4; }
+inline f2c_l4 ieee_support_nan(const f2c_r4&)  { return F2C_TRUE4; }
+inline f2c_l4 ieee_support_nan(const f2c_r8&)  { return F2C_TRUE4; }
+inline f2c_l4 ieee_support_nan(const f2c_c8&)  { return F2C_TRUE4; }
+inline f2c_l4 ieee_support_nan(const f2c_c16&) { return F2C_TRUE4; }
 
 } // namespace f2c

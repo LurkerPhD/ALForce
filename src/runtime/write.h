@@ -1605,6 +1605,13 @@ struct unwrap_common_ref<T, true> { using type = typename T::value_type; };
 template<typename T> struct is_fstring : std::false_type {};
 template<size_t N> struct is_fstring<fstring<N>> : std::true_type {};
 template<> struct is_fstring<fstring_view> : std::true_type {};
+// A substring section (s(1:4), the Fortran s(lo:hi)) is a CHARACTER value
+// with the same read surface — data()/capacity()/size() — and Fortran
+// writes it exactly like one (``write(*,'(2a)') s(1:4), 'Q'``).  Without
+// this the write path fell through to its ``%s`` default, which hands the
+// proxy OBJECT to printf: it reads the proxy's own bytes as a C string and
+// faults.  The proxy is declared in fortran_string.h, above this header.
+template<typename S> struct is_fstring<substr_proxy<S>> : std::true_type {};
 
 // fstring_dyn (deferred-length allocatable CHARACTER) has the same
 // read-only surface (data()/capacity()/len()) as fstring<N>, so it shares
@@ -1662,7 +1669,7 @@ namespace detail {
 // Canonical logical element: f2c_l4's Fortran .TRUE. representation
 // (-1) / .FALSE. (0).  Only truthiness is carried across — the source kind
 // is irrelevant to list-directed output, which prints T/F for every kind.
-inline f2c_l4 logical_elem(bool b) { return f2c_l4(b ? -1 : 0); }
+inline f2c_l4 logical_elem(bool b) { return f2c_l4(b ? F2C_LOGICAL_TRUE_4 : 0); }
 
 template<typename Container>
 inline std::vector<f2c_l4> logical_vec(const Container& c, int n) {

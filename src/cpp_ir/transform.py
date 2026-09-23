@@ -47,6 +47,7 @@ from src.abi.types import type_to_string
 from src.type_mapping import (
     common_ref_type_name,
     int_type_name,
+    module_array_is_farrs,
 )
 
 
@@ -1065,9 +1066,20 @@ def rewrite_loc_expr(gs: ScopedSymbolTable, s: CppExprStmt, safe_ptr: str,
         # f2c::arr carries no module and needs ``.data()``.
         # Either the bare name (a module bare C array decays to its data
         # pointer) or an explicit ``.data()`` call: both are CppExpression.
+        #
+        # A ``f2c::farrs`` module array is NOT in the first group even though
+        # it carries a module: it is a class, and a class object does not
+        # decay to a pointer, so the bare name would produce
+        # ``reinterpret_cast<f2c_i8>(farrs_object)`` — which does not
+        # compile.  It has ``data()``, so it takes the same spelling a local
+        # ``f2c::arr`` takes.  The declaration decides (one authority:
+        # ``type_mapping.module_array_is_farrs``), exactly as it does for the
+        # lowering's bare-vs-readable decision.
+        _is_farrs_decl = _symbol_is_farrs(gs, loc_target)
         inner_expr: CppExpression = (
-            target_ref if loc_module
-            and not _symbol_is_descriptor_view(gs, loc_target)
+            target_ref if (loc_module
+                           and not _symbol_is_descriptor_view(gs, loc_target)
+                           and not _is_farrs_decl)
             else CppDataRef(inner=target_ref))
     else:
         inner_expr = CppAddrOf(inner=target_ref)
@@ -1076,6 +1088,19 @@ def rewrite_loc_expr(gs: ScopedSymbolTable, s: CppExprStmt, safe_ptr: str,
         op=" = ",
         right=CppReinterpretCast(target_type=int_type_name(8),
                                  inner=inner_expr))
+
+
+def _symbol_is_farrs(gs: ScopedSymbolTable, name: str) -> bool:
+    """True when *name*'s symbol is declared as an inline-storage ``farrs``.
+
+    The structural counterpart of ``_symbol_is_descriptor_view`` above, and
+    the reader of the same authority the emitter writes from
+    (``type_mapping.module_array_is_farrs``): a class object does not decay to
+    a pointer, so every site that used to rely on "the array name IS the
+    address" must spell ``.data()`` instead.
+    """
+    sym = gs.lookup_flat(name.lower())
+    return module_array_is_farrs(getattr(sym, 'cpp_type', None))
 
 
 def _symbol_is_descriptor_view(gs: ScopedSymbolTable, name: str) -> bool:

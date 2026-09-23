@@ -39,12 +39,13 @@ from src.cpp_ir.cpp_types import (
 )
 from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.call_lowering import pack_descriptor_slice as _pack_descriptor_slice
-from src.intrinsics import runtime_name as _rn, F2C_IADD, F2C_ISUB, F2C_IMUL, \
+from src.intrinsics import runtime_name as _rn, \
     intrinsic_module_constant_ref, ELEMENTAL_ARRAY_IMPLIED_DO, \
     ELEMENTAL_INTRINSICS, FORTRAN_INTRINSIC_TO_C
 from src.type_mapping import (hollerith_type_name, hollerith_chars,
                               f2c_len_type_name, int_type_name,
-                              split_literal_kind_suffix)
+                              split_literal_kind_suffix,
+                              module_array_is_farrs)
 from src.abi.names import (int_cast_type_name, real_cast_type_name,
                            complex_ctor_name, default_int_type_name,
                            default_real_type_name, F2C_REAL_CTOR,
@@ -892,10 +893,19 @@ def is_bare_array_view(cat: Any) -> TypeGuard[_CAT]:
     (non-ALLOCATABLE/non-POINTER) module arrays are flat column-major C
     storage, not descriptors.
 
+    An explicit-shape array declared as ``f2c::farrs`` is NOT one of these
+    any more (``type_mapping.module_array_is_farrs`` is the authority for
+    that declaration): it carries the same readable interface every other
+    array in the body has, so it takes the ordinary path rather than the
+    raw-storage one.  Keeping this predicate and the emitter's declaration
+    decision on ONE function is what stops a translation unit from
+    disagreeing with its own header about a cross-unit symbol's type.
+
     Declared ``TypeGuard[CppArrayType]`` for the same reason as its
     counterpart: a true result means the value really is a ``CppArrayType``.
     """
-    return isinstance(cat, _CAT) and not cat.is_assumed_shape
+    return (isinstance(cat, _CAT) and not cat.is_assumed_shape
+            and not module_array_is_farrs(cat))
 
 
 def _wrap_bare_array_view(base: CppExpression,
@@ -914,11 +924,26 @@ def _wrap_bare_array_view(base: CppExpression,
     whole-array semantics (src/runtime/array_v2.h).
     """
     from src.type_mapping import ARR_TEMPLATE as _ARR_TPL
+    from src.type_mapping import module_array_is_farrs as _is_farrs
     # The record's cpp_type is a bare (non-descriptor) CppArrayType — that is
     # the precondition of this helper, checked by the caller's
     # ``is_bare_array_view``.
     cat = info["cpp_type"]
     assert isinstance(cat, _CAT)
+    # A module array declared ``f2c::farrs`` needs NO wrapping: the whole
+    # reason this helper exists is that a bare C array has no ``.to_arr()``,
+    # no ``operator()`` and no write-back, so the intrinsics and whole-array
+    # assignment must be handed a view instead.  ``farrs`` IS that view —
+    # inline storage, with the section operators and the assignment
+    # operators already on it — so wrapping it in ``f2c::arr<T,N>(base,
+    # dims)`` fails to compile (that constructor takes a raw pointer) and
+    # would be a second, redundant view if it did.  Handing back the name
+    # unchanged keeps this function's contract ("make the operand usable")
+    # while the DECLARATION decides which type that is — the same split
+    # ``is_bare_array_view`` implements, sharing one authority
+    # (``module_array_is_farrs``) so the two can never disagree.
+    if _is_farrs(cat):
+        return base
     _rank = len(cat.extents)
     _elem = _emit_type_str(cat.element_type)
     _dims = ", ".join(str(e) for e in cat.extents)
@@ -1449,9 +1474,24 @@ def _lower_array_slice(expr: HirArrayRef, sym: Optional[HirSymbol],
             # slice(range, int, range) — each rank-reducing (A(K,:) /
             # A(K,:,:) / A(:,K,:), array_intrinsics / gap_3d_partial_slice).
             slice_args.append(CppSliceRange(kind="index", lo=ss))
-    # USE-imported external-module explicit-shape array: bare C array — the
-    # flattened slice is a runtime helper over the raw storage (no .slice()).
-    if ext_info is not None and is_bare_array_view(ext_cat):
+    # USE-imported external-module explicit-shape array.  Two storage forms,
+    # and BOTH must name the import the same way the scalar-subscript path
+    # does — by the record's ``{module, name}``, which is the key
+    # ``bind_module_aliases`` matches to emit ``auto &local = F2C_ABI_MODULE(orig)``
+    # for the USE-rename alias.  Using ``safe_name`` here (the resolve_rename'd
+    # ORIGINAL module name) instead drops the alias and emits an undeclared
+    # ``table(...)`` for ``use m, only: tbl => table``
+    # (gap_char_ret_module_array_elem_arg_variant_slice).
+    #   * declared ``f2c::farrs`` (inline storage) — carries the readable
+    #     interface, so it takes the ordinary ``.slice()`` form;
+    #   * a bare C array — no members at all, so the section is a runtime
+    #     helper over the raw storage.
+    if ext_info is not None and not is_descriptor \
+            and isinstance(ext_cat, _CAT) and not ext_cat.is_assumed_shape:
+        if module_array_is_farrs(ext_cat):
+            return CppSliceRef(
+                name=ext_info["name"], module_name=ext_info["module"],
+                slices=slice_args)
         # raw_array_slice reads the structured lo/hi/step directly — the
         # emitter spells the range; lowering never touches f2c:: strings.
         return CppSliceRef(
@@ -1462,11 +1502,14 @@ def _lower_array_slice(expr: HirArrayRef, sym: Optional[HirSymbol],
             raw_lower_bounds=[str(b) for b in (ext_cat.lower_bounds
                                                or (["1"] * len(extents)))])
     # USE-imported external-module deferred-shape array: native descriptor —
-    # its own .slice() (mangled base + runtime full-range markers).
+    # its own .slice() (mangled base + runtime full-range markers).  Marked
+    # so a pass as an actual argument packs it (a descriptor section is a
+    # ``slice_view`` with no ``data()``); the explicit-shape forms above are
+    # already non-owning views and must NOT be copied.
     if ext_info is not None and is_descriptor:
         return CppSliceRef(
             name=ext_info["name"], module_name=ext_info["module"],
-            slices=slice_args)
+            slices=slice_args, descriptor_slice=True)
     return CppSliceRef(name=safe_name, slices=slice_args)
 
 
@@ -1513,21 +1556,45 @@ def _lower_cstyle_ref(name: str, indices: List[CppExpression],
         lb = lbs[i] if i < len(lbs) else "1"
         adj_indices.append(CppLiteral(value=f"({idx.render()} - {lb})"))
     if is_param:
-        # Multi-dim statically-shaped dummy (the MITC shell-element shape
-        # B(6,6*8,4)): fold to a flat data()[...] with constant strides,
-        # exactly as the local-owning path above does.  _lower_cstyle_param
-        # keeps operator() for everything else; the fold needs ctx (extent
-        # constancy is a symbol-table question), so it is decided here.
-        if (isinstance(_cpp_t, _CAT) and _static_shape_unit_lb(_cpp_t, ctx)
+        # Multi-dim dummy bound as a LOCAL f2c::farrs_view (the MITC
+        # shell-element shape B(6,6*8,4)): write it the way Fortran does.
+        # Its template extents/lower bounds fold the offset to a constant,
+        # so ``B(i, j)`` costs exactly what the flattened form did — measured
+        # equal to a hand-written flat index.  The old ``.data()[...]`` fold
+        # existed because f2c::arr keeps its extents in runtime members and
+        # g++ cannot fold them under -fno-strict-aliasing (2.8x on
+        # tests/perf/perf_gauss2_complex.f); for THESE dummies that reason is
+        # gone, so the readable form is now also the fast one.
+        #
+        # WHO qualifies is asked of the ABI layer, not re-decided here:
+        # ``farrs_view_spec`` is the same predicate ``_arr_view_deref`` used
+        # to choose the declaration's type.  A re-derived predicate would
+        # drift from it — and the drifting case is exactly the one where the
+        # declaration is an ``f2c::arr&`` and ``()`` costs 2.7x, so the
+        # question "which shapes are readable AND free?" has one answer in
+        # two places or it is wrong.
+        from src.abi.calling import farrs_view_spec as _farrs_spec
+        if (_farrs_spec(_cpp_t) is not None
                 and len(adj_indices) == len(indices)
                 and _indices_are_integral(indices)):
-            return CppArrayRef(
-                name=f"{safe_name}.data()",
-                indices=_flatten_adj(adj_indices, _cpp_t.extents))
+            # ``indices`` (the FORTRAN subscripts), not ``adj_indices``:
+            # farrs_view::operator() subtracts the declared lower bound the
+            # same way f2c::arr does, so pre-shifting here would subtract it
+            # twice — the mirror of _lower_cstyle_param's own convention.
+            return CppFortranArrayRef(name=safe_name, indices=indices)
         return _lower_cstyle_param(
             safe_name, sym, indices, adj_indices, is_assumed_ptr,
             _param_is_arr)
     _ext = getattr(_cpp_t, 'extents', []) if isinstance(_cpp_t, _CAT) else []
+    # A statically-shaped LOCAL keeps the flat form.  Only a DUMMY is bound
+    # as an inline f2c::farrs_view whose template extents fold the offset to
+    # a constant (abi.calling._arr_view_deref); a local is still an f2c::arr
+    # holding its extents in runtime members, and under the build's
+    # -fno-strict-aliasing g++ cannot fold those — the STATIC local
+    # ``f2c::arr<f2c_c16,2> DA`` of tests/perf/perf_gauss2_complex.f is
+    # exactly the measured 2.8x (SOL9: 7% -> 16% of the deck).  Writing
+    # ``DA(i,j)`` here would re-import that.  Locals follow once their
+    # declaration binds an inline farrs the same way dummies do.
     return CppArrayRef(name=safe_name, indices=_flatten_adj(adj_indices, _ext))
 
 
@@ -1586,8 +1653,18 @@ def elem_form_of(cpp_type: Any, assumed_size: bool = False,
     from src.cpp_ir.expressions import OP_CALL, FLAT
     if _is_assumed_char_elem_array(cpp_type):
         return FLAT
-    if assumed_size or module_array:
+    if assumed_size:
         return FLAT
+    if module_array:
+        # A module explicit-shape array is FLAT only while it is a bare C
+        # array (``extern T name[N]``).  When its extents are compile-time
+        # literals the emitter declares it ``f2c::farrs`` — inline storage,
+        # byte-identical, but with the readable ``operator()`` every other
+        # array has — so it takes OP_CALL like its local counterpart.  Asking
+        # the same authority the emitter asks is what keeps this answer and
+        # ``is_bare_array_view`` from disagreeing about one declaration.
+        from src.type_mapping import module_array_is_farrs as _farrs
+        return FLAT if not _farrs(cpp_type) else OP_CALL
     return OP_CALL
 
 
@@ -1704,70 +1781,6 @@ def _use_cstyle_subscript(sym: Optional[HirSymbol], is_param: bool,
     return (_cpp_t is None
             or (_has_name and not _is_ptr_array)
             or (isinstance(_cpp_t, _CAT) and is_param))
-
-
-_EXTENT_IDENT_RE = re.compile(r"[A-Za-z_]\w*")
-
-
-def _static_shape_unit_lb(cat: Any, ctx: Any) -> bool:
-    """True when a multi-dim access can fold to a flat offset.
-
-    The flat offset is ``sum_d (idx_d - 1) * prod_{k<d} extent_k``: what
-    the fold needs is a fixed ZERO POINT and fixed STRIDES, which is
-
-      * every lower bound 1 (otherwise the zero point sits elsewhere), and
-      * the extents BEFORE each dimension known well enough to fix that
-        dimension's stride.
-
-    A runtime extent in the LAST dimension satisfies the second condition
-    trivially — it enters only the bounds, never the addressing.  That is
-    exactly the MITC shell-element shape, ``B(6, 6*elgp)``, whose hot loops
-    (``do j = 1, 6*elgp; do i = 1, 6``) fold to ``(i-1) + (j-1)*6`` with
-    the literal 6 (measured 0.244B -> 0.175B instructions, -28%).
-    Extent TEXT is left for the compiler to fold or hoist (``"6 * 8"``,
-    ``elgp * 6``) rather than re-evaluated here, so there is no second
-    evaluator.
-
-    Also required: a numeric element (``fstring``/``common_ref`` have
-    different ``operator[]`` assignment semantics) and a real rank>=2
-    explicit shape (an assumed-size/shape array has no declared extents).
-
-    Callers must restrict this to NON-OWNING views (dummies): the fold
-    drops ``operator()``'s null/negative-index sink, which is live only for
-    owning arrays (a zero-extent owning array has a null ``_p``).
-    """
-    if not isinstance(cat, _CAT):
-        return False
-    exts = list(getattr(cat, 'extents', []) or [])
-    if len(exts) < 2:
-        return False
-    if getattr(cat, 'is_assumed_size', False) or \
-            getattr(cat, 'is_assumed_shape', False):
-        return False
-    lbs = list(getattr(cat, 'lower_bounds', []) or [])
-    if lbs and not all(str(lb) == "1" for lb in lbs):
-        return False
-    if not _elem_is_numeric(cat):
-        return False
-    # Every extent must be a compile-time constant.  Relaxing this to "the
-    # extents BEFORE the last" is arithmetically sound — a trailing runtime
-    # extent enters only the bounds, never the addressing — and the
-    # synthetic microbenchmark confirmed the flat form is 28% cheaper
-    # there.  It still measured as a REGRESSION at corpus scale
-    # (46.895/48.785 vs 46.543/47.529 for the unrelaxed build, two
-    # interleaved rounds), so the strict condition stands: fold only where
-    # the whole shape is known, and leave the rest to operator().
-    gs = getattr(ctx, 'global_symbols', None)
-    if gs is None:
-        return False
-    for e in exts:
-        if not isinstance(e, str) or not e.strip():
-            return False
-        for tok in _EXTENT_IDENT_RE.findall(e.lower()):
-            sym = gs.lookup(tok)
-            if sym is None or not getattr(sym, 'is_parameter', False):
-                return False
-    return True
 
 
 def _indices_are_integral(indices: list) -> bool:
@@ -2435,91 +2448,6 @@ _SUBSTR_COMPARE_RUNTIME = {
     ">": "STR_GT", ">=": "STR_GE", "/=": "STR_NE",
 }
 
-# Fortran integer + - * wrap around (two's-complement); C++ signed overflow
-# is UB.  These ops are routed through the runtime helpers when both operands
-# resolve to the SAME integer kind — mixed-kind operands keep C++'s usual
-# arithmetic conversions (and its kind-promotion semantics) instead.
-_INT_WRAP_OPS = ("+", "-", "*")
-_INT_WRAP_RUNTIME = {"+": F2C_IADD, "-": F2C_ISUB, "*": F2C_IMUL}
-
-
-def _widen_int_literal(e: Optional[CppExpression],
-                       int_width: int) -> Optional[CppExpression]:
-    """Wrap a pure integer-literal expression in ``f2c_integer(...)``.
-
-    A bare C++ integer literal is ``int`` (4 bytes) even under
-    ``F2C_INTEGER_IS_I8``, whereas a Fortran integer literal has the file's
-    default INTEGER kind (``f2c_integer``, 8 bytes there).  The wrap-around
-    helpers ``f2c::iadd/isub/imul`` are single-kind templates
-    (``template <typename T> T iadd(T, T)``), so a bare literal would make
-    template deduction fail against an ``f2c_integer`` operand — the widened
-    literal keeps the emitted expression's C++ type consistent with the kind
-    that ``_hir_expr_cpp_type`` assigned to it.
-    """
-    if e is None:
-        return None
-    if CppF2CArg._is_integer_literal_expr(e):
-        return CppFunctionCall(name=default_int_type_name(int_width), args=[e])
-    return e
-
-
-def _hir_expr_cpp_type(expr: Optional[HirExpr],
-                       ctx: LowerContext) -> Optional[CppType]:
-    """Best-effort scalar integer C++ type of a HIR expression.
-
-    Used ONLY by the integer wrap-around decision in ``_lower_binary_op``.
-    Reads the semantic type from ``expr.cpp_type`` (filled by
-    ExprTypeResolutionPass before the pre-lowering gate, audit 3.5 H008) and
-    applies the emission-form context filters: COMMON scalar members lower to
-    ``common_ref<T>`` and Cray pointees to a dereferenced pointer, so their
-    actual C++ type differs and wrap-around must not apply; a bare array name
-    is a whole-array reference (the runtime arr operators handle it).
-    Binary/unary keep the historical same-kind rule (mixed-kind stays plain
-    C++ operators with usual arithmetic conversions).
-    """
-    from src.hir.nodes import (
-        HirVariable, HirArrayRef, HirLiteral, HirBinaryOp, HirUnaryOp,
-    )
-    if expr is None:
-        return None
-    if isinstance(expr, HirBinaryOp):
-        if expr.op in ("+", "-", "*", "/", "**"):
-            lt = _hir_expr_cpp_type(expr.left, ctx)
-            rt = _hir_expr_cpp_type(expr.right, ctx)
-            # Same-kind arithmetic keeps the kind; otherwise unknown.
-            if lt is not None and lt == rt:
-                return lt
-        return None
-    if isinstance(expr, HirUnaryOp):
-        if expr.op == "-":
-            return _hir_expr_cpp_type(expr.operand, ctx)
-        return None
-    if isinstance(expr, HirLiteral):
-        t = expr.cpp_type  # filled by ExprTypeResolutionPass (H008)
-        return t if is_integer_cpp_type(t) else None
-    if isinstance(expr, HirVariable):
-        sym = ctx.global_symbols.get(expr.name.lower())
-        if sym is None:
-            return None
-        if sym.is_common or sym.is_cray_pointee:
-            return None
-        # A bare array name is a whole-array reference (runtime arr
-        # operators) — never route through the scalar wrap helpers.
-        t = expr.cpp_type  # filled by ExprTypeResolutionPass (H008)
-        if isinstance(t, _CAT):
-            return None
-        return t if is_integer_cpp_type(t) else None
-    if isinstance(expr, HirArrayRef):
-        sym = ctx.global_symbols.get(expr.name.lower())
-        if sym is None:
-            return None
-        if sym.is_cray_pointee:
-            return None
-        # HirArrayRef.cpp_type is the element type (ExprTypeResolutionPass).
-        t = expr.cpp_type  # element type (ExprTypeResolutionPass, H008)
-        return t if is_integer_cpp_type(t) else None
-    return None
-
 
 def _lower_binary_op(expr: HirBinaryOp,
                      ctx: LowerContext) -> Optional[CppExpression]:
@@ -2584,66 +2512,54 @@ def _lower_binary_op(expr: HirBinaryOp,
         def _is_one_char_lit(ce: CppExpression) -> bool:
             """True when ce is a string literal of exactly one character
             (e.g. ``" "``, ``"$"``, ``"+"``)."""
+            return _as_char_lit(ce) is not None
+        def _as_char_lit(ce: CppExpression) -> Optional[CppExpression]:
+            """A 1-character string literal as a CHARACTER literal.
+
+            The other side of such a comparison is a single character (the
+            Fortran ``s(J:J)``), so the literal has to be a ``char`` too —
+            ``s(1) == "G"`` compares a char against a ``const char*`` and does
+            not compile.  Returns None when ce is not a 1-char literal.
+            """
             if not isinstance(ce, CppStringLiteral):
-                return False
+                return None
             v = ce.value
-            # value is the quoted C++ literal; strip surrounding quotes.
             if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
                 inner = v[1:-1]
-                return len(inner) == 1 and inner not in ('\\', '"')
-            return False
+                if len(inner) == 1 and inner not in ('\\', '"'):
+                    return CppLiteral(value=f"'{inner}'", lit_type="CHARACTER")
+            return None
         lsc = _sc(left)
         rsc = _sc(right)
+        # A 1-char substring still lowers to the character access s(J) (no
+        # std::string construction), but the COMPARISON is written as the C++
+        # operator the reader expects rather than a runtime call: the runtime
+        # defines operator==/</* on char and on substr_proxy with Fortran's
+        # space-padded semantics, so `s(1:3) == "abc"` says what the Fortran
+        # said.  Hot sites: MYSTRAN's ALLOCATED_MEMORY linear scan
+        # (ARRAY_NAME(J:J) == ALLOCATED_ARRAY_NAMES(I)(J:J) per char) and the
+        # L1U card readers (token.substr(i,i) against ' '/'$'/'+').
+        cpp_op = _FORTRAN_OP_MAP.get(op)
+        if cpp_op is None:
+            return None
         if lsc is not None and rsc is not None:
-            # Both length-1 substrings → str_eq(char, char).
-            return CppFunctionCall(
-                name=_rn(_SUBSTR_COMPARE_RUNTIME[op]),
-                args=[lsc, rsc],
-                is_intrinsic=True,
-            )
-        # Single-char substring vs 1-char literal (s(J:J) == ' '): the
-        # substring side becomes s(J) (char); str_eq(char, " ") compares the
-        # 1-char window against the 1-char literal with correct semantics and
-        # no substr allocation.  Hot in the L1U card readers (TOKCHK/R8FLD/
-        # I4FLD checking token.substr(i,i) against ' '/'$'/'+').
-        if lsc is not None and _is_one_char_lit(right):
-            return CppFunctionCall(
-                name=_rn(_SUBSTR_COMPARE_RUNTIME[op]),
-                args=[lsc, right],
-                is_intrinsic=True,
-            )
-        if _is_one_char_lit(left) and rsc is not None:
-            return CppFunctionCall(
-                name=_rn(_SUBSTR_COMPARE_RUNTIME[op]),
-                args=[left, rsc],
-                is_intrinsic=True,
-            )
-        return CppFunctionCall(
-            name=_rn(_SUBSTR_COMPARE_RUNTIME[op]),
-            args=[left, right],
-            is_intrinsic=True,
-        )
+            return CppBinaryOp(left=lsc, op=cpp_op, right=rsc)
+        rcl = _as_char_lit(right)
+        if lsc is not None and rcl is not None:
+            return CppBinaryOp(left=lsc, op=cpp_op, right=rcl)
+        lcl = _as_char_lit(left)
+        if lcl is not None and rsc is not None:
+            return CppBinaryOp(left=lcl, op=cpp_op, right=rsc)
+        return CppBinaryOp(left=left, op=cpp_op, right=right)
 
-    # Fortran integer + - * wrap around (two's-complement).  C++ signed
-    # overflow is UB, so route same-kind integer arithmetic through the
-    # runtime helpers — this keeps overflow from being optimized away
-    # (e.g. `a - b < 0` → `a < b` under -O2/-O3), which changes the branch
-    # taken by an arithmetic IF.  Only when both operands resolve to the
-    # SAME integer kind; mixed-kind / unresolved operands keep the plain
-    # C++ operator (usual arithmetic conversions).
-    if op in _INT_WRAP_OPS:
-        lt = _hir_expr_cpp_type(expr.left, ctx)
-        rt = _hir_expr_cpp_type(expr.right, ctx)
-        if (lt is not None and rt is not None
-                and is_integer_cpp_type(lt) and lt == rt):
-            return CppFunctionCall(
-                name=_INT_WRAP_RUNTIME[op],
-                args=[_widen_int_literal(left, ctx.int_width)
-                      or CppLiteral(value="0", lit_type="INTEGER"),
-                      _widen_int_literal(right, ctx.int_width)
-                      or CppLiteral(value="0", lit_type="INTEGER")],
-            )
-
+    # Fortran INTEGER + - * wrap around (two's-complement).  That IS what the
+    # emitted C++ does, because the build carries `-fwrapv` (the g++ driver
+    # table's runtime_flags, and tests/CMakeLists.txt): the compiler is told
+    # the overflow is defined, so it may not rewrite `a - b < 0` into `a < b`
+    # the way it would under the default signed-overflow-is-UB assumption.
+    # The plain operator is therefore both correct and what a reader expects
+    # to see — the runtime wrappers this used to emit (f2c::iadd/isub/imul)
+    # said the same thing in a form Fortran never spells.
     cpp_op = _FORTRAN_OP_MAP.get(op)
     if cpp_op is None:
         return None
@@ -3471,6 +3387,22 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
                 and not _ae.whole_array \
                 and (_ae.step is None or is_one_literal(_ae.step)):
             args_exprs[_i] = CppMethodCall(target=_ae, method="to_arr", args=[])
+        # The MULTI-subscript section form (``a(i, {0,0})`` — a CppSliceRef,
+        # not a CppSubstringRef) needs the same materialization, and it is the
+        # form that actually needs it MOST: its runtime result is the lazy
+        # ``arrs_section``, which has no contiguous ``data()`` buffer whenever
+        # a dimension's section is non-unity and non-degenerate — so the
+        # buffer-reading intrinsics (dot_product, sum, ...) summed the same
+        # first element over and over instead of the section.  Measured:
+        # ``dot_product(r(i,{0,0}), r(i,{0,0}))`` returned 1.0 for a row
+        # (1,2,2) whose dot product is 9, failing
+        # tests/e2e_single/gap_dot_product_array_slice.f90 (which passed
+        # before, when this section still went through ``.slice()`` and
+        # materialized).  to_arr() is the existing materialization hook, and
+        # it returns an owning 1-based arr in column-major order — exactly
+        # what these intrinsics read.
+        elif isinstance(_ae, CppSliceRef) and not _ae.raw_array:
+            args_exprs[_i] = CppMethodCall(target=_ae, method="to_arr", args=[])
 
     if c_name:
         # Rank-generic RESHAPE: derive the result rank R from the
@@ -3990,34 +3922,66 @@ def _array_ret_temp_name(name: str, ctx: LowerContext) -> str:
     return f"_f2c_retbuf_{name}_{n}"
 
 
-def _array_result_slot_expr(data_expr: CppExpression,
+def _array_result_slot_expr(buf_expr: CppExpression,
                             extents_shape: _CAT,
                             lbound_shape: _CAT) -> CppExpression:
     """Build the hidden result slot expression for an array-valued return.
 
     gfortran passes the result through a hidden FIRST descriptor argument
-    (ifort: address of the data pointer).  The runtime's ``f2c::array_result``
-    builds the compiler-specific slot over the caller's buffer; constructing
-    it inline keeps the call site a single expression:
-        ``f_(f2c::array_result<f2c_r8, 2>(e.data(), {3, 3}).abi_arg(), ...)``
-    ``extents_shape`` supplies the buffer dimensions (caller-visible values);
+    (ifort: address of the data pointer), so the call site carries the slot
+    as its first actual:
+        ``f_(f2c::result_slot<f2c_r8, 2>(t, {1, 1}), ...)``
+
+    ``extents_shape`` supplies the buffer (caller-visible values — its
+    extents are read from the array itself by the runtime helper);
     ``lbound_shape`` supplies the descriptor lower bounds — always the
     DEFINING side's, because the native callee addresses its result as
     ``(i - desc.lbound) * stride`` per its own declaration.
     """
     from src.abi.types import type_to_string as _emit_type
-    from src.type_mapping import array_result_type_name as _arn
     _elem = _emit_type(extents_shape.element_type)
     _rank = len(extents_shape.extents)
-    _dims = ', '.join(str(e) for e in extents_shape.extents)
-    _lbs = lbound_shape.lower_bounds or ["1"] * _rank
-    _lb_str = ', '.join(str(e) for e in _lbs)
+    # Element type and rank stay explicit: inferring them would need a trait
+    # that recognizes array types by name, and every such mechanism in this
+    # runtime has failed silently rather than at compile time.
+    #
+    # The EXTENTS, though, come from the array object itself — it is the
+    # thing being handed over, so its shape IS the descriptor's shape, and
+    # spelling it again here was a second place that had to stay in step
+    # with the array's own declaration.  Only the lower bounds are still
+    # passed: they belong to the DEFINING side (the native callee addresses
+    # its result as ``(i - desc.lbound) * stride`` per its own declaration),
+    # so they may differ from the buffer's own bounds and cannot be read
+    # off the array.
+    _lbs = [str(e) for e in (lbound_shape.lower_bounds or ["1"] * _rank)]
+    # When the DEFINING side's lower bounds are the standard 1-based ones,
+    # the runtime overload's default ("the array's own bounds") is the same
+    # thing, so the argument is dropped and the call site reads
+    # ``result_slot<f2c_r8, 2>(t)``.  Only a genuinely different defining-side
+    # bound is passed, because only then does the value differ from what the
+    # array itself carries.
+    _lb_arg: List[CppExpression] = []
+    if any(b != "1" for b in _lbs):
+        _lb_arg = [CppLiteral(value="{" + ", ".join(_lbs) + "}")]
+    # The template arguments ride the NAME, exactly as the array_result
+    # spelling did before — CppFunctionCall has no separate slot for them,
+    # and the emitter prints the name verbatim.
+    # ``.abi_arg()`` stays on the call site: the helper returns the slot BY
+    # VALUE, so the temporary lives until the end of the call expression —
+    # ``abi_arg()`` points into it and must not outlive it.
+    from src.abi.names import result_slot_name as _rsn
+    _arr_ref: CppExpression = buf_expr
+    if isinstance(buf_expr, CppDataRef):
+        # CppDataRef is ``<array>.data()`` — drop the accessor so the runtime
+        # overload can read the shape from the array itself.  ``inner`` is
+        # Optional on the node, but a CppDataRef the lowering built always
+        # carries its base; ``buf_expr`` is the fallback that keeps the
+        # argument list non-empty rather than emitting ``result_slot()``.
+        _arr_ref = buf_expr.inner if buf_expr.inner is not None else buf_expr
     return CppMethodCall(
         target=CppFunctionCall(
-            name=_arn(_elem, _rank),
-            args=[data_expr,
-                  CppLiteral(value=f"std::array<int, {_rank}>{{{_dims}}}"),
-                  CppLiteral(value=f"std::array<int, {_rank}>{{{_lb_str}}}")]),
+            name=_rsn(_elem, _rank),
+            args=[_arr_ref] + _lb_arg),
         method="abi_arg")
 
 
@@ -4359,10 +4323,9 @@ def _implied_do_var_type(var_name: str, ctx: LowerContext) -> str:
     The loop variable is a Fortran INTEGER scalar (explicit or implicit),
     whose C++ type is ``f2c_integer`` — 8 bytes under ``-i8``.  Emitting the
     lambda parameter as a bare ``int`` mismatches that kind, so a body that
-    uses the variable in same-kind integer arithmetic (``4*I`` →
-    ``f2c::imul(f2c_integer(4), i)``) fails template deduction against the
-    int parameter.  Read the type from the symbol table — the semantic
-    authority — rather than hard-coding ``int``.
+    mixes the variable with an ``f2c_integer`` operand in integer arithmetic
+    (``4*I``) computes in the wrong width.  Read the type from the symbol
+    table — the semantic authority — rather than hard-coding ``int``.
     """
     sym = ctx.global_symbols.get(var_name)
     if sym is None:

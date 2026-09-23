@@ -180,12 +180,110 @@ def _emit_scalar_derefs(void_params: Iterable[CppParam],
             f"= *static_cast<{cpp_type_name}*>({vname});")
 
 
+def farrs_view_spec(cpp_type: Any) -> Optional[str]:
+    """Template argument list for an array dummy's inline view, or None.
+
+    THE authority for "this dummy is bound as a ``f2c::farrs_view``":
+    ``_arr_view_deref`` builds the declaration from it and
+    ``lowering.expr_hir._lower_cstyle_ref`` asks it whether the declaration
+    can carry a readable ``A(i, j)``.  One predicate, so the two sides cannot
+    disagree about which shapes take that subscript — and they are exactly
+    the shapes where the readable form is free.
+
+    A shape qualifies only as a COMPILE-TIME FACT: every extent and every
+    lower bound a literal.  Then the extents become template arguments and
+    the offset folds to a constant, measured equal to a hand-written flat
+    index.  Every other shape keeps the ``f2c::arr`` reference, whose
+    extents live in runtime members and which g++ cannot fold under the
+    build's ``-fno-strict-aliasing`` (2.8x on
+    tests/perf/perf_gauss2_complex.f) — writing ``A(i, j)`` there would buy
+    readability by re-importing that cost.
+
+    Two exclusions are load-bearing rather than stylistic:
+
+    * an ASSUMED-SIZE dummy (``A(LDA,*)``) — its last extent is the
+      binder's placeholder ``1``, not the array's size, so a view built
+      from it is one element long and every ``A(i)`` past that reads out of
+      bounds;
+    * a non-literal extent or lower bound — nothing to put in a template
+      argument.
+
+    A third shape is refused because its DECLARATION is not this type at
+    all: an array whose elements carry a dynamic CHARACTER length
+    (``CHARACTER(LEN=*) :: STR(10)``) is bound as a single ``f2c::fstring_view``
+    over the flat char buffer — ``_emit_assumed_char_derefs``, driven by
+    ``CppParam.is_assumed_char`` — and indexes with the **0-based
+    ``operator[]``** that yields the i-th element view. Asking for a spec
+    here would tell the lowering side it may write ``STR(i)``, and
+    ``fstring_view::operator()`` yields a bare ``char&``: ``STR(i) = "AbCd"``
+    and ``getarg(i, STR(i))`` both fail to compile.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType, CppStringType
+    if not isinstance(cpp_type, CppArrayType):
+        return None
+    if getattr(cpp_type, 'is_assumed_size', False):
+        return None
+    # The dynamic-CHARACTER-element shape: the same condition
+    # ``expr_hir._is_assumed_char_elem_array`` states (and the same one
+    # ``CppParam.is_assumed_char`` drives the deref block with).  Spelled
+    # here rather than imported because ``expr_hir`` imports this module —
+    # the condition is three fields of CppArrayType, and ``expr_hir``'s
+    # helper remains the named authority for the subscript side.
+    _elem = cpp_type.element_type
+    if (isinstance(_elem, CppStringType) and not _elem.deferred
+            and _elem.length <= 0):
+        return None
+    n = len(cpp_type.extents)
+    if n < 1:
+        return None
+
+    def _lits(parts: List[str]) -> bool:
+        return len(parts) == n and all(
+            t.lstrip('-').isdigit() for t in parts)
+
+    exts = [str(e).strip() for e in cpp_type.extents]
+    if not _lits(exts):
+        return None
+    lbs = [str(lb).strip() for lb in (getattr(cpp_type, 'lower_bounds', []) or [])]
+    if lbs and not _lits(lbs):
+        return None
+    return ", ".join(exts + (lbs if len(lbs) == n else ["1"] * n))
+
+
 def _arr_view_deref(p: CppParam, safe_pname: str, vname: str,
                     elem_type: str, n: int, extent_args: str) -> str:
-    """Build an ``f2c::arr`` view deref line, incl. non-standard lower bounds."""
+    """Build the array-view deref line for a ``void*`` array dummy.
+
+    Two forms, chosen by whether the SHAPE is a compile-time fact:
+    :func:`farrs_view_spec` decides, and it is the same predicate
+    ``lowering.expr_hir`` uses to decide which dummies may be subscripted
+    the way Fortran writes them:
+
+    * it answers → bind a LOCAL ``f2c::farrs_view`` (inline
+      ``operator()`` folding the offset to a constant).  Measured equal to
+      a hand-written flat index, whereas the ``f2c::arr&`` form below costs
+      2.2-6.3x on the same loop: with the build's ``-fno-strict-aliasing``,
+      member metadata in the object stops g++ folding the offset (see
+      tests/perf/perf_gauss2_complex.f — 2.8x, 7%->16% of the SOL9 deck).
+    * it declines → the existing ``f2c::arr`` reference; a runtime extent has
+      no template argument to hold it.
+
+    BOTH are non-owning views over the caller's storage, so the ABI is
+    untouched (the slot stays ``void*``, #4 unchanged).
+    """
     from src.type_mapping import arr_type_name
     lbs = getattr(p.type, 'lower_bounds', []) or []
     has_non_std_lb = any(lb != "1" for lb in lbs)
+
+    spec = farrs_view_spec(p.type)
+    if spec is not None:
+        from src.abi.names import farrs_view_type_name
+        # A LOCAL object, NOT a reference: `b._p` through a reference is an
+        # indirect load the compiler cannot prove loop-invariant (measured
+        # 0.92 ms vs 0.42 ms for the local form).
+        return (f"{farrs_view_type_name(elem_type, spec)} {safe_pname}"
+                f"{{static_cast<{elem_type}*>({vname})}};")
+
     if has_non_std_lb and len(lbs) == n:
         lb_exprs = ", ".join(lbs)
         return (f"{arr_type_name(elem_type, n)} {safe_pname}"
@@ -284,7 +382,7 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
                               deref_lines: List[str]) -> None:
     """Deref assumed-CHARACTER params with a hidden-length fixup."""
     from src.type_mapping import (
-        fstring_view_type_name, f2c_len_type_name, resolve_len_name,
+        fstring_view_type_name, f2c_len_type_name,
     )
     for p in assumed_char_params:
         vname = param_void_ptr_name(p, used_void_names)
@@ -297,12 +395,15 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
         # expression-form call site (hidden_len_safe_name) agree even when
         # the dummy name needs escaping (e.g. ``access`` → ``access_``).
         len_var = hidden_len_param_name(safe_pname)
-        # Hidden length -1 (unspecified) → compute from strlen.  Runtime
-        # names come from type_mapping helpers (no hardcoded f2c:: strings).
+        # The hidden length IS the length: pass the ABI slot straight through.
+        # The old `resolve_len(ptr, slot)` also handled slot == -1 (unspecified)
+        # by calling strlen on the buffer — dead in every corpus (measured: 847
+        # call sites, all passing a variable, none passing -1), and an assumed
+        # CHARACTER has no NUL terminator to measure anyway.  Runtime names come
+        # from type_mapping helpers (no hardcoded f2c:: strings).
         deref_lines.append(
             f"{f2c_len_type_name()} {hidden_len_safe_name(safe_pname)}"
-            f" = {resolve_len_name()}"
-            f"(static_cast<const char*>({vname}), {len_var});")
+            f" = {len_var};")
         deref_lines.append(
             f"{fstring_view_type_name()} {safe_pname}"
             f"(static_cast<char*>({vname}), {hidden_len_safe_name(safe_pname)});")

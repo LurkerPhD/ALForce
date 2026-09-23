@@ -246,6 +246,53 @@ struct fortran_array {
         for (ptrdiff_t i = 0; i < n; ++i) *_elem_ptr(i) = src[i];
     }
 
+    // Whole-array assignment from an ARRAY CONSTRUCTOR: ``bgrid = (/2,3,1/)``
+    // lowers to ``bgrid.fill({2, 3, 1})``.  Element-wise in the target's own
+    // storage order, the same rule the scalar and array-operand fills above
+    // follow, and the same thing f2c::arr's ``operator=(initializer_list)``
+    // does — the constructor is just an array value whose length the
+    // statement already guarantees matches.
+    void fill(std::initializer_list<T> il) {
+        ptrdiff_t n = size();
+        ptrdiff_t k = 0;
+        for (const T& v : il) {
+            if (k >= n) break;
+            *_elem_ptr(k++) = v;
+        }
+    }
+
+    // Whole-array assignment from an ARRAY CONSTRUCTOR with an implied-do:
+    // ``a = (/(i, i = 1, 9)/)`` lowers to ``a = f2c::ido_ref(1, 9, i)``.
+    // f2c::arr has carried this operator for the same statement; without it
+    // here the lowering had no whole-array route for a descriptor and fell
+    // back to element-wise assignment, which put the WHOLE implied-do into
+    // each element (mod_array_desc_read).  Element order and addressing are
+    // the same as the fills above.
+    // The lowering routes a descriptor whole-array assignment through
+    // ``.fill(val)`` (see _lower_module_array_whole_assign), so the
+    // implied-do case must be a fill overload as well — operator= alone
+    // would leave ``a = (/(i, i=1,9)/)`` unmatched.
+    template<typename ValT>
+    void fill(const implied_do_ref<ValT>& ido) {
+        ptrdiff_t n = size();
+        ptrdiff_t k = 0;
+        ido.for_each([&](auto val) {
+            if (k >= n) return;
+            *_elem_ptr(k++) = static_cast<T>(val);
+        });
+    }
+
+    template<typename ValT>
+    fortran_array& operator=(const implied_do_ref<ValT>& ido) {
+        ptrdiff_t n = size();
+        ptrdiff_t k = 0;
+        ido.for_each([&](auto val) {
+            if (k >= n) return;
+            *_elem_ptr(k++) = static_cast<T>(val);
+        });
+        return *this;
+    }
+
     // ── Whole-array materialization into a contiguous f2c::arr ──
     // Bridge from the descriptor mirror into the unified array type for
     // array EXPRESSIONS (e.g. unary ``-a`` → ``-a.to_arr()``, mirror of
@@ -282,6 +329,24 @@ struct fortran_array {
         ptrdiff_t extents[Rank] = {N};
         ptrdiff_t lbs[Rank] = {1};
         *this = from_contiguous(target, extents, lbs);
+    }
+    // Any array-shaped target that carries its own extent (an
+    // ``f2c::farrs`` module array — a class, so it neither is an
+    // ``f2c::arr`` nor decays like a flat C array) binds through the same
+    // structural route as the two overloads above: read the extent off the
+    // target, rebuild the descriptor from its contiguous data.  Constrained
+    // on the operations actually used, so it cannot capture a scalar.
+    template <typename Arr,
+              typename = decltype(std::declval<Arr&>().data()),
+              typename = decltype(std::declval<const Arr&>().extent(0))>
+    void bind_to(Arr& target) {
+        ptrdiff_t extents[Rank];
+        ptrdiff_t lbs[Rank];
+        for (int k = 0; k < Rank; ++k) {
+            extents[k] = target.extent(k);
+            lbs[k] = 1;
+        }
+        *this = from_contiguous(target.data(), extents, lbs);
     }
 
     arr<T, Rank> to_arr() const {
@@ -667,6 +732,120 @@ struct fortran_array {
         return _slice_desc_impl(std::index_sequence_for<Args...>{}, args...);
     }
 
+    // ── Fortran section notation on the descriptor too ───────────────
+    // The element accessor above mirrors f2c::arr's spelling, so the
+    // SECTION accessor must as well: a module ALLOCATABLE array's section
+    // is written ``aa(1, {2,4})`` in the source, and emitting the brace
+    // notation while only the other array type accepts it makes the same
+    // Fortran compile under one declaration and not the other (audit
+    // 3.14/3.14a: every operation mirrored on BOTH array types).
+    //
+    // Same conversion as arr's family: a brace becomes a ``range``, a fixed
+    // subscript stays an ``int`` and folds into the view's flat offset,
+    // dropping that dimension — what ``.slice(2, f2c::range{1,5})`` did
+    // before braces existed.  The result is the writeable ``slice_view``
+    // (see slice() above), so a LHS section still reaches the storage.
+    //
+    // The arity must be spelled out because a braced-init-list is not
+    // deduced, and each overload is guarded to ``Rank`` so a section can
+    // never select a different number of dimensions than the array has.
+#define F2C_DESC_SEC_R std::initializer_list<int>
+#define F2C_DESC_SEC_I int
+    static int _sec_arg(int v) { return v; }
+    static range _sec_arg(F2C_DESC_SEC_R il) {
+        auto it = il.begin();
+        switch (il.size()) {
+            case 0:  return range(1, 0);                  // empty section
+            case 1:  return range(*it, *it);
+            case 2:  return range(it[0], it[1]);          // {lo, hi}
+            default: return range(it[0], it[1], it[2]);   // {lo, hi, step}
+        }
+    }
+#define F2C_DESC_SEC_OP1(T1)                                                \
+    template<int _R = Rank, std::enable_if_t<_R == 1, int> = 0>   \
+    auto operator()(T1 x1) {\
+        return this->slice(_sec_arg(x1));                                 \
+    }
+#define F2C_DESC_SEC_OP2(T1, T2)                                            \
+    template<int _R = Rank, std::enable_if_t<_R == 2, int> = 0>   \
+    auto operator()(T1 x1, T2 x2) {\
+        return this->slice(_sec_arg(x1), _sec_arg(x2));                   \
+    }
+#define F2C_DESC_SEC_OP3(T1, T2, T3)                                        \
+    template<int _R = Rank, std::enable_if_t<_R == 3, int> = 0>   \
+    auto operator()(T1 x1, T2 x2, T3 x3) {\
+        return this->slice(_sec_arg(x1), _sec_arg(x2), _sec_arg(x3));     \
+    }
+#define F2C_DESC_SEC_OP4(T1, T2, T3, T4)                                    \
+    template<int _R = Rank, std::enable_if_t<_R == 4, int> = 0>   \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) {\
+        return this->slice(_sec_arg(x1), _sec_arg(x2), _sec_arg(x3), _sec_arg(x4));\
+    }
+#define F2C_DESC_SEC_OP5(T1, T2, T3, T4, T5)                                \
+    template<int _R = Rank, std::enable_if_t<_R == 5, int> = 0>   \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) {\
+        return this->slice(_sec_arg(x1), _sec_arg(x2), _sec_arg(x3), _sec_arg(x4), _sec_arg(x5));\
+    }
+
+    // One overload per (brace, fixed) combination in use.
+    F2C_DESC_SEC_OP1(F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP2(F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP2(F2C_DESC_SEC_R, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP2(F2C_DESC_SEC_I, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP3(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP3(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP3(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP3(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP3(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP3(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP3(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP4(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP4(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP4(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP4(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP4(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP4(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP4(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP4(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP4(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP4(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP4(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP4(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP4(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP4(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP4(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_R)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R, F2C_DESC_SEC_I)
+    F2C_DESC_SEC_OP5(F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_I, F2C_DESC_SEC_R)
+
     template<typename... Args, size_t... Is>
     slice_view<_slice_range_count<Args...>> _slice_desc_impl(
         std::index_sequence<Is...>, Args... args) {
@@ -980,9 +1159,9 @@ inline typename SV::value_type dot_product(const SV& a, const SV& b) {
 template<typename T, int Rank>
 inline f2c_l4 allocated(const fortran_array<T, Rank>& a) {
 #ifdef F2C_ABI_IFORT
-    return f2c_l4(a.base_addr != nullptr ? -1 : 0);
+    return f2c_l4(a.base_addr != nullptr ? F2C_LOGICAL_TRUE_4 : 0);
 #else
-    return f2c_l4(a.data != nullptr ? -1 : 0);
+    return f2c_l4(a.data != nullptr ? F2C_LOGICAL_TRUE_4 : 0);
 #endif
 }
 
@@ -1108,6 +1287,88 @@ struct array_result {
 
 // Callee side of an array-valued function: recover the result buffer from the
 // hidden FIRST argument (descriptor / data-ptr slot above).
+// ── The hidden result slot of an array-valued function call ──────────
+// A Fortran function returning an array is called with the result buffer as
+// a hidden FIRST argument (gfortran: a descriptor; ifort: the address of the
+// data pointer).  ``array_result`` builds that slot and ``abi_arg()`` exposes
+// it, so every call site reads
+//
+//     f_(f2c::array_result<f2c_r8, 2>(t.data(), std::array<int, 2>{3, 3},
+//                                     std::array<int, 2>{1, 1}).abi_arg(), ...)
+//
+// ``result_slot`` is that same object behind a name that says what it is.
+// The extents come from the caller's BUFFER — the shape the caller is
+// handing over — so only the lower bounds are spelled.  They stay an
+// argument because the native callee addresses its result as
+// ``(i - desc.lbound) * stride`` per ITS OWN declaration, so they come from
+// the defining side and may differ from the buffer's own bounds.
+//
+// The element type and rank stay explicit template arguments on purpose.
+// Inferring them would need a trait keyed on the array type, i.e. a THIRD
+// place that recognizes array types by name — and every such mechanism
+// missed so far has failed silently rather than at compile time.
+//
+// ABI: unchanged.  The slot is still an opaque ``void*`` argument and its
+// layout still comes from array_result; this only renames the construction.
+// Returns the SLOT BY VALUE, deliberately: ``abi_arg()`` points into the
+// object, so a helper that returned ``abi_arg()`` would hand back a pointer
+// to its own dead local — a dangling pointer that is invisible at -O0 and a
+// SIGSEGV inside the callee at -O2 (the callee writes through it).  Letting
+// the caller call ``abi_arg()`` on the returned temporary reproduces the
+// original expression's lifetime exactly: the temporary lives until the end
+// of the full expression, i.e. past the call.
+template<typename T, int Rank>
+inline array_result<T, Rank> result_slot(T* buf,
+                                         std::initializer_list<int> dims,
+                                         std::initializer_list<int> lbs) {
+    std::array<int, Rank> dim_arr{}, lb_arr{};
+    auto di = dims.begin();
+    auto li = lbs.begin();
+    for (int k = 0; k < Rank; ++k) {
+        dim_arr[k] = (di != dims.end()) ? *di++ : 1;
+        lb_arr[k]  = (li != lbs.end())  ? *li++ : 1;
+    }
+    return array_result<T, Rank>(buf, dim_arr, lb_arr);
+}
+
+// ── The IMPLICIT form: the slot is built from the array itself ────────
+// The call site's result buffer is an ordinary array object that already
+// carries its shape, so the descriptor's extents do not have to be spelled
+// out again at every call.  This overload is what lets a call read
+//
+//     basis(result_slot<f2c_r8, 2>(t), r, s, t)
+//
+// instead of repeating ``t.data(), {3, 3}, {1, 1}`` — the same shape, said
+// twice, and a second place that must stay in step with the first.
+//
+// The ELEMENT TYPE and RANK stay explicit template arguments, on the same
+// ground the three-argument form states: inferring them needs a trait keyed
+// on the array type, i.e. a third place that recognizes array types by
+// name, and every such mechanism in this runtime that missed has failed
+// silently rather than at compile time.  What is inferred here is only what
+// the object itself knows for certain — its own extents.
+//
+// Lower bounds stay an explicit argument because they do NOT always belong
+// to this array: a native callee addresses its result as
+// ``(i - desc.lbound) * stride`` per its OWN declaration, so a result whose
+// defining side declares ``X(0:2)`` while the caller's buffer is ``X(3)``
+// must carry the DEFINING side's bound.  Omitting the argument means "the
+// array's own bounds"; the lowering passes the defining side's bounds when
+// the two differ.
+template<typename T, int Rank, typename Arr,
+         typename = decltype(std::declval<Arr&>().data()),
+         typename = decltype(std::declval<Arr&>().shape())>
+inline array_result<T, Rank> result_slot(Arr& a,
+                                         std::initializer_list<int> lbs = {}) {
+    std::array<int, Rank> dim_arr{};
+    for (int k = 0; k < Rank; ++k) dim_arr[k] = a.shape()[k];
+    std::array<int, Rank> lb_arr{};
+    auto li = lbs.begin();
+    for (int k = 0; k < Rank; ++k) lb_arr[k] = (li != lbs.end()) ? *li++ : 1;
+    return array_result<T, Rank>(
+        const_cast<T*>(static_cast<const T*>(a.data())), dim_arr, lb_arr);
+}
+
 template <typename T, int Rank>
 inline T* result_data(void* p) {
 #ifdef F2C_ABI_IFORT

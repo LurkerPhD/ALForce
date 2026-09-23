@@ -30,6 +30,15 @@ struct range {
     range(int s, int e, int st) : start(s), end(e), step(st) {} // {s, e, st} strided
 };
 
+// A writable SECTION of a column-major array (defined at the end of this
+// header, where both array types are complete).  Forward-declared here
+// because the brace-subscript overloads inside those classes return one.
+template<typename T, int R> class arrs_section;
+template<int R, typename Shape>
+void _sec_scan(const Shape&, int*, int*, int*, int*);
+template<int R, typename Shape, typename A0, typename... An>
+void _sec_scan(const Shape&, int*, int*, int*, int*, A0, An...);
+
 template<typename T, int N = 1> struct arr;
 
 // ── Traits: unified array-operand detection for assignment ────
@@ -123,6 +132,15 @@ bool _slice_contiguous(int R, const S& start, const E& end, const ST& step,
 template<typename T, int N>
 struct arr {
     static constexpr bool _is_arithmetic_elem = _is_eigen_type_v<T>;
+    // The element type, as a standard container typedef.  The array-wise
+    // scalar operators below are constrained on
+    // ``decltype(<operand>.to_arr())::value_type`` to admit an element-typed
+    // scalar (a COMPLEX or LOGICAL value, which ``is_arithmetic_v`` rejects);
+    // without this typedef that clause is a hard SFINAE failure, so those
+    // overloads were silently unusable and an operand that reaches them
+    // (f2c::farrs_view, f2c::arrs_section) failed to compile with
+    // ``no match for operator*``.
+    using value_type = T;
     // Use Eigen::Matrix for compatible types (arithmetic + complex + logical),
     // std::vector for others (e.g. f2c::fstring<N>).
     using Storage = std::conditional_t<_is_arithmetic_elem,
@@ -399,6 +417,131 @@ struct arr {
         return _p[_idx];
     }
 
+// ── Fortran section notation: A(2:3) → A({2,3}) ────────────────────
+// A section is written the way Fortran writes it, not as a .slice() call,
+// so the translated business code reads like its source.
+//
+// The arity must be written out because a braced-init-list does NOT
+// participate in template argument deduction: `a({2,3})` can only bind to a
+// parameter whose TYPE is spelled `std::initializer_list<int>`.  That is
+// exactly why the emitter previously had to write the type itself
+// (`f2c::range{2,3}`).  These macros generate the family for every arity a
+// corpus uses — measured: 1 range argument 148 sites, 2 args 247, 3 args 22,
+// 4+ args ZERO (NASTRAN/MYSTRAN/LAPACK).  Each overload only converts and
+// forwards to slice(), which stays the ONE implementation.
+#define F2C_SEC_R std::initializer_list<int>
+#define F2C_SEC_I int
+#define F2C_SEC_OP1(T1)                                                        \
+    auto operator()(T1 x1) {                                                   \
+        return this->slice(_as_range(x1));                                     \
+    }
+#define F2C_SEC_OP2(T1, T2)                                             \
+    auto operator()(T1 x1, T2 x2) {                                   \
+        int _o[N], _s[N], _c[N], _e[N];                                      \
+        _sec_scan<N>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2));\
+        return arrs_section<T, N>(_p, _o, _s, _c, _e); }
+#define F2C_SEC_OP3(T1, T2, T3)                                         \
+    auto operator()(T1 x1, T2 x2, T3 x3) {                            \
+        int _o[N], _s[N], _c[N], _e[N];                                      \
+        _sec_scan<N>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3));\
+        return arrs_section<T, N>(_p, _o, _s, _c, _e); }
+#define F2C_SEC_OP4(T1, T2, T3, T4)                                     \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) {                     \
+        int _o[N], _s[N], _c[N], _e[N];                                      \
+        _sec_scan<N>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3), _as_range(x4));\
+        return arrs_section<T, N>(_p, _o, _s, _c, _e); }
+#define F2C_SEC_OP5(T1, T2, T3, T4, T5)                                 \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) {              \
+        int _o[N], _s[N], _c[N], _e[N];                                      \
+        _sec_scan<N>(_shape_of(), _o, _s, _c, _e, _as_range(x1), _as_range(x2), _as_range(x3), _as_range(x4), _as_range(x5));\
+        return arrs_section<T, N>(_p, _o, _s, _c, _e); }
+
+    // The brace → range conversion, plus one overload per arity in use.
+    // `_as_range(int)` makes a FIXED subscript a one-element section, which
+    // reads the same element the scalar operator() would; `slice()` folds it
+    // into the flat offset exactly as it does a bare int.
+    static range _as_range(int v) { return range(v, v); }
+    static range _as_range(F2C_SEC_R il) {
+        auto it = il.begin();
+        switch (il.size()) {
+            case 0:  return range(1, 0);                  // empty section
+            case 1:  return range(*it, *it);
+            case 2:  return range(it[0], it[1]);          // {lo, hi}
+            default: return range(it[0], it[1], it[2]);   // {lo, hi, step}
+        }
+    }
+    F2C_SEC_OP1(F2C_SEC_R)
+    F2C_SEC_OP2(F2C_SEC_R, F2C_SEC_R)
+    F2C_SEC_OP2(F2C_SEC_R, F2C_SEC_I)
+    F2C_SEC_OP2(F2C_SEC_I, F2C_SEC_R)
+    F2C_SEC_OP3(F2C_SEC_R, F2C_SEC_R, F2C_SEC_R)
+    F2C_SEC_OP3(F2C_SEC_I, F2C_SEC_R, F2C_SEC_R)
+    F2C_SEC_OP3(F2C_SEC_R, F2C_SEC_I, F2C_SEC_R)
+    F2C_SEC_OP3(F2C_SEC_R, F2C_SEC_R, F2C_SEC_I)
+    F2C_SEC_OP3(F2C_SEC_R, F2C_SEC_I, F2C_SEC_I)
+    F2C_SEC_OP3(F2C_SEC_I, F2C_SEC_R, F2C_SEC_I)
+    F2C_SEC_OP3(F2C_SEC_I, F2C_SEC_I, F2C_SEC_R)
+    F2C_SEC_OP4(F2C_SEC_R, F2C_SEC_R, F2C_SEC_R, F2C_SEC_R)
+    F2C_SEC_OP4(F2C_SEC_R, F2C_SEC_R, F2C_SEC_R, F2C_SEC_I)
+    F2C_SEC_OP4(F2C_SEC_R, F2C_SEC_R, F2C_SEC_I, F2C_SEC_R)
+    F2C_SEC_OP4(F2C_SEC_R, F2C_SEC_R, F2C_SEC_I, F2C_SEC_I)
+    F2C_SEC_OP4(F2C_SEC_R, F2C_SEC_I, F2C_SEC_R, F2C_SEC_R)
+    F2C_SEC_OP4(F2C_SEC_R, F2C_SEC_I, F2C_SEC_R, F2C_SEC_I)
+    F2C_SEC_OP4(F2C_SEC_R, F2C_SEC_I, F2C_SEC_I, F2C_SEC_R)
+    F2C_SEC_OP4(F2C_SEC_R, F2C_SEC_I, F2C_SEC_I, F2C_SEC_I)
+    F2C_SEC_OP4(F2C_SEC_I, F2C_SEC_R, F2C_SEC_R, F2C_SEC_R)
+    F2C_SEC_OP4(F2C_SEC_I, F2C_SEC_R, F2C_SEC_R, F2C_SEC_I)
+    F2C_SEC_OP4(F2C_SEC_I, F2C_SEC_R, F2C_SEC_I, F2C_SEC_R)
+    F2C_SEC_OP4(F2C_SEC_I, F2C_SEC_R, F2C_SEC_I, F2C_SEC_I)
+    F2C_SEC_OP4(F2C_SEC_I, F2C_SEC_I, F2C_SEC_R, F2C_SEC_R)
+    F2C_SEC_OP4(F2C_SEC_I, F2C_SEC_I, F2C_SEC_R, F2C_SEC_I)
+    F2C_SEC_OP4(F2C_SEC_I, F2C_SEC_I, F2C_SEC_I, F2C_SEC_R)
+    F2C_SEC_OP5(F2C_SEC_R, F2C_SEC_R, F2C_SEC_R, F2C_SEC_R, F2C_SEC_R)
+    F2C_SEC_OP5(F2C_SEC_R, F2C_SEC_R, F2C_SEC_R, F2C_SEC_R, F2C_SEC_I)
+    F2C_SEC_OP5(F2C_SEC_R, F2C_SEC_R, F2C_SEC_R, F2C_SEC_I, F2C_SEC_R)
+    F2C_SEC_OP5(F2C_SEC_R, F2C_SEC_R, F2C_SEC_R, F2C_SEC_I, F2C_SEC_I)
+    F2C_SEC_OP5(F2C_SEC_R, F2C_SEC_R, F2C_SEC_I, F2C_SEC_R, F2C_SEC_R)
+    F2C_SEC_OP5(F2C_SEC_R, F2C_SEC_R, F2C_SEC_I, F2C_SEC_R, F2C_SEC_I)
+    F2C_SEC_OP5(F2C_SEC_R, F2C_SEC_R, F2C_SEC_I, F2C_SEC_I, F2C_SEC_R)
+    F2C_SEC_OP5(F2C_SEC_R, F2C_SEC_R, F2C_SEC_I, F2C_SEC_I, F2C_SEC_I)
+    F2C_SEC_OP5(F2C_SEC_R, F2C_SEC_I, F2C_SEC_R, F2C_SEC_R, F2C_SEC_R)
+    F2C_SEC_OP5(F2C_SEC_R, F2C_SEC_I, F2C_SEC_R, F2C_SEC_R, F2C_SEC_I)
+    F2C_SEC_OP5(F2C_SEC_R, F2C_SEC_I, F2C_SEC_R, F2C_SEC_I, F2C_SEC_R)
+    F2C_SEC_OP5(F2C_SEC_R, F2C_SEC_I, F2C_SEC_R, F2C_SEC_I, F2C_SEC_I)
+    F2C_SEC_OP5(F2C_SEC_R, F2C_SEC_I, F2C_SEC_I, F2C_SEC_R, F2C_SEC_R)
+    F2C_SEC_OP5(F2C_SEC_R, F2C_SEC_I, F2C_SEC_I, F2C_SEC_R, F2C_SEC_I)
+    F2C_SEC_OP5(F2C_SEC_R, F2C_SEC_I, F2C_SEC_I, F2C_SEC_I, F2C_SEC_R)
+    F2C_SEC_OP5(F2C_SEC_R, F2C_SEC_I, F2C_SEC_I, F2C_SEC_I, F2C_SEC_I)
+    F2C_SEC_OP5(F2C_SEC_I, F2C_SEC_R, F2C_SEC_R, F2C_SEC_R, F2C_SEC_R)
+    F2C_SEC_OP5(F2C_SEC_I, F2C_SEC_R, F2C_SEC_R, F2C_SEC_R, F2C_SEC_I)
+    F2C_SEC_OP5(F2C_SEC_I, F2C_SEC_R, F2C_SEC_R, F2C_SEC_I, F2C_SEC_R)
+    F2C_SEC_OP5(F2C_SEC_I, F2C_SEC_R, F2C_SEC_R, F2C_SEC_I, F2C_SEC_I)
+    F2C_SEC_OP5(F2C_SEC_I, F2C_SEC_R, F2C_SEC_I, F2C_SEC_R, F2C_SEC_R)
+    F2C_SEC_OP5(F2C_SEC_I, F2C_SEC_R, F2C_SEC_I, F2C_SEC_R, F2C_SEC_I)
+    F2C_SEC_OP5(F2C_SEC_I, F2C_SEC_R, F2C_SEC_I, F2C_SEC_I, F2C_SEC_R)
+    F2C_SEC_OP5(F2C_SEC_I, F2C_SEC_R, F2C_SEC_I, F2C_SEC_I, F2C_SEC_I)
+    F2C_SEC_OP5(F2C_SEC_I, F2C_SEC_I, F2C_SEC_R, F2C_SEC_R, F2C_SEC_R)
+    F2C_SEC_OP5(F2C_SEC_I, F2C_SEC_I, F2C_SEC_R, F2C_SEC_R, F2C_SEC_I)
+    F2C_SEC_OP5(F2C_SEC_I, F2C_SEC_I, F2C_SEC_R, F2C_SEC_I, F2C_SEC_R)
+    F2C_SEC_OP5(F2C_SEC_I, F2C_SEC_I, F2C_SEC_R, F2C_SEC_I, F2C_SEC_I)
+    F2C_SEC_OP5(F2C_SEC_I, F2C_SEC_I, F2C_SEC_I, F2C_SEC_R, F2C_SEC_R)
+    F2C_SEC_OP5(F2C_SEC_I, F2C_SEC_I, F2C_SEC_I, F2C_SEC_R, F2C_SEC_I)
+    F2C_SEC_OP5(F2C_SEC_I, F2C_SEC_I, F2C_SEC_I, F2C_SEC_I, F2C_SEC_R)
+    template<typename... A,
+             std::enable_if_t<(sizeof...(A) >= 4) && (sizeof...(A) <= N)
+                 && ((std::is_same_v<std::decay_t<A>, F2C_SEC_R> ||
+                      std::is_convertible_v<std::decay_t<A>, int>) && ...)
+                 && (std::is_same_v<std::decay_t<A>, F2C_SEC_R> || ...),
+                 int> = 0>
+    auto operator()(A... a) { return this->slice(_as_range(a)...); }
+    template<typename... A,
+             std::enable_if_t<(sizeof...(A) >= 4) && (sizeof...(A) <= N)
+                 && ((std::is_same_v<std::decay_t<A>, F2C_SEC_R> ||
+                      std::is_convertible_v<std::decay_t<A>, int>) && ...)
+                 && (std::is_same_v<std::decay_t<A>, F2C_SEC_R> || ...),
+                 int> = 0>
+    auto operator()(A... a) const { return this->slice(_as_range(a)...); }
+
     // 0-based flat access (DEPRECATED — use operator() instead)
     T& operator[](int i) { return _p[i]; }
     const T& operator[](int i) const { return _p[i]; }
@@ -620,6 +763,14 @@ struct arr {
     }
 
     // Dimension queries
+    // Shape adapter for the shared section scan (see arrs_section).
+    struct _shape_a {
+        const int* d; const int* l;
+        int ext(int k) const { return d[k]; }
+        int lb(int k) const { return l[k]; }
+    };
+    _shape_a _shape_of() const { return _shape_a{_dims.data(), _lb.data()}; }
+
     int extent(int dim) const { return _dims[dim]; }
     const std::array<int, N>& shape() const { return _dims; }
     int lbound(int dim) const { return _lb[dim]; }
@@ -807,6 +958,23 @@ struct arr {
         range_proxy& operator=(const arr<T, 1>& src) {
             int n = src.size() < _count ? src.size() : _count;
             for (int i = 0; i < n; i++) _start[i * _stride] = src(i + 1);
+            return *this;
+        }
+        // Assign from any other 1-D slice-shaped operand (a section read:
+        // ``a(2:4,5) = c(1:3)`` — the rhs lowers to a slice_proxy, which is
+        // not an arr<T,1>).  Materialize through the same to_arr() hook every
+        // other array operand uses and write it in Fortran order.  Placing
+        // this AFTER the arr<T,1> overload keeps the common case exact; the
+        // constraint excludes arithmetic/scalar types so
+        // ``a(i, 2:5) = 1.0`` still selects the broadcast overload.
+        template<typename Src, std::enable_if_t<
+            !std::is_arithmetic_v<std::decay_t<Src>>
+            && !std::is_same_v<std::decay_t<Src>, range_proxy>, int> = 0>
+        range_proxy& operator=(const Src& src) {
+            auto av = src.to_arr();
+            int n = static_cast<int>(av.size()) < _count
+                ? static_cast<int>(av.size()) : _count;
+            for (int i = 0; i < n; i++) _start[i * _stride] = av(i + 1);
             return *this;
         }
         // Scalar assignment: a(i, 2:5) = val → broadcasts to all elements
@@ -1365,35 +1533,622 @@ struct arr {
     }
 };
 
+// ═══════════════════════════════════════════════════════════════════
+//  arrs — array with COMPILE-TIME extents
+// ═══════════════════════════════════════════════════════════════════
+//
+// Why this exists (measured, 3 rounds each, machine idle):
+//
+//   rank 2 (6x48)      arr<T,2> operator()   3.512 / 3.725 / 3.571 ms
+//                      Map<MatrixXd>        0.306 / 0.311 / 0.309 ms
+//                      arrs<T,6,48>         0.309 / 0.308 / 0.307 ms
+//                      flat data()[const]   0.296 / 0.295 / 0.301 ms
+//
+//   rank 3 (6x48x4)    arr<T,3> operator()   1.296 / 1.340 / 1.346 ms
+//                      precomputed strides  1.068 / 1.097 / 1.078 ms
+//                      arrs<T,6,48,4>       0.424 / 0.426 / 0.419 ms
+//                      flat data()[const]   0.431 / 0.435 / 0.431 ms
+//
+// `arr<T,N>` keeps its extents in a runtime member, so each subscript
+// multiplies by a value g++ cannot know — it cannot strength-reduce, and
+// at rank 3 even a precomputed-stride member access stays 2.5x off the
+// constant form.  Promoting the extents to TEMPLATE PARAMETERS is what
+// reproduces the flat form exactly (rank 3: 0.419 vs 0.421).
+//
+// This is why the generated code may spell `b(k, col, point)` for a
+// statically-shaped array: the notation costs nothing.  Reading and
+// writing go through `_p`; an owning one owns its storage, a view one
+// (a dummy argument, a section) does not.
+//
+// Storage stays the flat 1-D buffer, deliberately: the layout must remain
+// byte-identical to Fortran's column-major, and every existing runtime
+// routine (`_is_view`, `data()`, the raw section helpers) keeps working.
+// Eigen does not appear here — it has nothing to add to an element access
+// whose index is already a constant multiply-add.
+template<typename T, int A, int... Rest>
+class arrs {
+    static_assert(sizeof...(Rest) <= 4, "arrs: rank > 5 is not needed");
+public:
+    static constexpr int N = 1 + sizeof...(Rest);
+
+    // Extent of each dimension (compile time) and the total element count.
+    static constexpr int _ext[1 + sizeof...(Rest)] = {A, Rest...};
+    static constexpr int _total = [] {
+        int t = 1;
+        for (int d = 0; d < 1 + (int)sizeof...(Rest); ++d) t *= _ext[d];
+        return t;
+    }();
+
+    // Column-major offset, folded at COMPILE TIME by recursion over the
+    // extent pack — this is what makes the access cost equal to a hand
+    // written `p[(i-1) + (j-1)*A + ...]`.  It MUST be a template recursion:
+    // a constexpr function taking the dimension as a RUNTIME argument
+    // (`_stride(d)` in a loop) does not fold, and measured 1.079 ms against
+    // the 0.422 ms constant form.  No per-rank overloads either — the pack
+    // carries the ranks.
+    template<int D, int E0, int... Er>
+    static int _off(const int* is, const int* lb) {
+        const int cur = is[D] - lb[D];
+        if constexpr (sizeof...(Er) == 0) {
+            return cur;
+        } else {
+            return cur + E0 * _off<D + 1, Er...>(is, lb);
+        }
+    }
+
+    int _lb[1 + sizeof...(Rest)];
+    T* _p;
+    bool _owns;
+    std::vector<T> _data;
+
+    // ── Construction ──
+    arrs() : _p(nullptr), _owns(true) {
+        _data.assign(_total, T{});
+        _p = _data.data();
+        for (int d = 0; d < N; ++d) _lb[d] = 1;
+    }
+    // Non-owning view over caller storage (a dummy argument's descriptor).
+    arrs(T* src) : _p(src), _owns(false) {
+        for (int d = 0; d < N; ++d) _lb[d] = 1;
+    }
+    arrs(T* src, std::array<int, N> lb) : _p(src), _owns(false) {
+        for (int d = 0; d < N; ++d) _lb[d] = lb[d];
+    }
+    arrs(std::initializer_list<T> il) : _p(nullptr), _owns(true) {
+        _data.assign(_total, T{});
+        int i = 0;
+        for (const T& v : il) { if (i < _total) _data[i++] = v; }
+        _p = _data.data();
+        for (int d = 0; d < N; ++d) _lb[d] = 1;
+    }
+
+    bool _is_view() const { return !_owns; }
+    int size() const { return _total; }
+    int capacity() const { return _total; }
+    const T* data() const { return _p; }
+    T* data() { return _p; }
+    int extent(int d) const { return _ext[d]; }
+    int lbound(int d) const { return _lb[d]; }
+    void set_lb(int d, int v) { _lb[d] = v; }
+    // Rebind a view (Cray pointer support): same shape, new storage.
+    void set_ptr(T* src) { _p = src; _owns = false; }
+
+    // ── Element access: one constant multiply-add per subscript ──
+    template<typename... I>
+    T& operator()(I... idx) {
+        static_assert(sizeof...(I) == N, "arrs: subscript count must equal rank");
+        int is[N] = {static_cast<int>(idx)...};
+        return _p[_off<0, A, Rest...>(is, _lb)];
+    }
+    template<typename... I>
+    const T& operator()(I... idx) const {
+        static_assert(sizeof...(I) == N, "arrs: subscript count must equal rank");
+        int is[N] = {static_cast<int>(idx)...};
+        return _p[_off<0, A, Rest...>(is, _lb)];
+    }
+};
+
+// ═══════════════════════════════════════════════════════════════════
+//  farrs — statically-shaped array: inline storage, template extents
+// ═══════════════════════════════════════════════════════════════════
+//
+// The generated code writes `a(i,j,k)` for every array, as Fortran does.
+// This type makes that notation cost nothing.  Measured (machine idle, 3
+// rounds, rank-3 6x48x4 access loop):
+//
+//     hand-written flat  p[(k-1)+(c-1)*6+(pt-1)*288]  0.430 0.423 0.430 ms
+//     farrs (inline storage, template extents)        0.423 0.431 0.430 ms
+//     farrs with template LOWER bounds too            0.419 0.425 0.436 ms
+//     --- for contrast ---
+//     arr<T,N>::operator()  (member metadata)          4.8   ms
+//     _p + std::vector member                          0.93  ms
+//     ... + int _lb[] member                           2.69  ms
+//     ... + __restrict                                 2.73  ms  (no help)
+//
+// WHY the contrast: the build carries -fno-strict-aliasing (the void* ABI
+// type-puns by design), so when anything besides the pointer being written
+// lives in the object, g++ cannot prove the stores do not alias it and
+// recomputes the offset after every store — blocking induction-variable
+// simplification and vectorization.  With the storage INLINE and every
+// extent/lower bound a template parameter, there is no metadata to alias:
+// inlining leaves `_buf[constant offset]`, which is the flat form.
+//
+// One design, four measured defects (see tests/perf/):
+//   perf_gauss2_complex   2.8x, SOL9 in-deck 7%->16%  — offset folded
+//   perf_small_local_arr  ~600K malloc/free, ~11% of deck — storage inline
+//   perf_gmmats_smallmatmul  "arr view carries Eigen _data member" — no Eigen
+//   readability           a(i,j) instead of a[flat index]
+//
+// NOT a general array.  A runtime-extent array (DIMENSION A(N)) has no
+// compile-time extent to put in a template parameter and keeps `arr<T,N>`;
+// so does a shape that participates in whole-array/implied-DO assignment
+// (converting those wholesale was measured to regress 136 e2e tests).
+template<typename T, int... Spec>
+class farrs;
+
+namespace detail {
+template<int... V> struct pack {};
+template<int L, int... R> struct head { static constexpr int value = L; };
+template<int... R> struct tail_q;
+template<int L, int... R> struct tail_q<L, R...> { using type = pack<R...>; };
+}  // namespace detail
+
+template<typename T, int... Spec>
+class farrs {
+    static_assert(sizeof...(Spec) >= 2 && sizeof...(Spec) % 2 == 0,
+                  "farrs: extents and lower bounds must pair up");
+    static constexpr int R = (int)sizeof...(Spec) / 2;
+    // Extents first, then lower bounds — the same order farrs_view takes,
+    // so one spec string spells both types.
+    static constexpr int _spec[sizeof...(Spec)] = {Spec...};
+    template<int D>
+    static constexpr int _off(const int* is) {
+        if constexpr (D == R - 1) return is[D] - _spec[R + D];
+        else return (is[D] - _spec[R + D]) + _spec[D] * _off<D + 1>(is);
+    }
+    template<int D>
+    static constexpr int _prod() {
+        if constexpr (D == R) return 1;
+        else return _spec[D] * _prod<D + 1>();
+    }
+    static constexpr int _total = _prod<0>();
+
+public:
+    // The ONLY member, deliberately.  A module explicit-shape array's linker
+    // symbol IS the flat column-major data (emitter.py: "the Fortran ABI for
+    // an explicit-shape module variable"), so this type must be exactly that
+    // storage — sizeof == _total*sizeof(T) with the data at offset 0.  Any
+    // second member (a pointer, a vector, an `_lb[]`) would change the
+    // symbol's content and break the byte-for-byte aliasing against a native
+    // Fortran object; it is also what made `arr` 2.2-6.3x slower than the
+    // flat form (see the measurements block above).
+    T _buf[_total > 0 ? _total : 1]{};
+
+    // The element accessor is this class's OWN: the compile-time offset fold
+    // is the entire reason the type exists (measured 0.42 ms vs arr's 4.8).
+    template<typename... I>
+    __attribute__((always_inline)) T& operator()(I... idx) {
+        static_assert(sizeof...(I) == R, "farrs: one subscript per dimension");
+        int is[R] = {static_cast<int>(idx)...};
+        return _buf[_off<0>(is)];
+    }
+    template<typename... I>
+    __attribute__((always_inline)) const T& operator()(I... idx) const {
+        static_assert(sizeof...(I) == R, "farrs: one subscript per dimension");
+        int is[R] = {static_cast<int>(idx)...};
+        return _buf[_off<0>(is)];
+    }
+
+    // Shape adapter for the shared section scan (see arrs_section).
+    struct _shape_v {
+        int ext(int d) const { return _spec[d]; }
+        int lb(int d) const { return _spec[R + d]; }
+    };
+    _shape_v _shape_of() const { return _shape_v{}; }
+
+    static constexpr int rank = R;
+    static constexpr int extent(int d) { return _spec[d]; }
+    static constexpr int lbound(int d) { return _spec[R + d]; }
+    static constexpr int size() { return _total; }
+    static constexpr int capacity() { return _total; }
+    static constexpr bool _is_view() { return false; }
+    T* data() { return _buf; }
+    const T* data() const { return _buf; }
+
+    // ``fill`` — the whole-array assignment the module-array path emits
+    // (``X = 0`` on a module array lowers to ``x.fill(0)`` for a descriptor
+    // and to this for a static-shape one).  Inline storage, so it is a plain
+    // loop with no resize: the shape is a compile-time fact.
+    void fill(const T& v) { for (int i = 0; i < _total; ++i) _buf[i] = v; }
+
+    // ``set_lbound`` — a module array may declare a non-1 lower bound
+    // (``DIMENSION X(0:9)``); the bounds are template arguments here, so
+    // there is nothing to set at runtime.  The member exists so a generated
+    // call site that is written uniformly for every array type still
+    // compiles; an out-of-range dim is a no-op rather than UB.
+    void set_lbound(int, int) {}
+
+    // ``set_ptr`` / a rebind have no meaning for inline storage (the array
+    // IS its storage).  Present for the same uniformity reason.
+    void set_ptr(T*) {}
+
+    // ── The rest of the array surface, forwarded ──────────────────────
+    // Every non-element operation delegates to a temporary NON-OWNING
+    // ``f2c::arr`` over this same storage — the identical arrangement
+    // farrs_view uses.  That is safe, not lucky: arr's section proxies hold
+    // only a raw element pointer, a stride and a count, so they never
+    // reference the arr they came from and outlive the temporary.  Keeping
+    // ONE set of proxies is the point; a second copy is how the two drift.
+    arr<T, R> to_arr() const { return _as_arr(); }
+    arr<T, R> to_arr() { return _as_arr(); }
+    template<typename... Rs>
+    auto slice(Rs... rs) { return _as_arr().slice(rs...); }
+    // Strided 1-D slice — part of the surface a module array must answer once
+    // it is declared as this type rather than as a bare C array.  Forwarded,
+    // like every other non-element operation: arr's own implementation is the
+    // one authority for the strided walk (ascending, descending, and the
+    // legal-empty cases).
+    arr<T, 1> slice_stride(range r) { return _as_arr().slice_stride(r); }
+    auto row(int i) { return _as_arr().row(i); }
+    auto col(int j) { return _as_arr().col(j); }
+    auto row(int i, range r) { return _as_arr().row(i, r); }
+    auto col(int j, range r) { return _as_arr().col(j, r); }
+    T& operator[](int i) { return _buf[i]; }
+    const T& operator[](int i) const { return _buf[i]; }
+    template<typename V,
+             std::enable_if_t<!std::is_same_v<std::decay_t<V>, farrs>, int> = 0>
+    farrs& operator=(const V& v) { _as_arr() = v; return *this; }
+    // Copy assignment must write the ELEMENTS (the implicit one would be
+    // deleted anyway since the operand is an lvalue array member), so a
+    // module array copy in generated code lands in storage, not in a
+    // rebinding.
+    farrs& operator=(const farrs& v) {
+        for (int i = 0; i < _total; ++i) _buf[i] = v._buf[i];
+        return *this;
+    }
+    template<typename V, typename = decltype(std::declval<V>().to_arr())>
+    farrs& operator+=(const V& v) { _as_arr() += v; return *this; }
+    template<typename V, typename = decltype(std::declval<V>().to_arr())>
+    farrs& operator-=(const V& v) { _as_arr() -= v; return *this; }
+    farrs& operator+=(const T& s) { _as_arr() += s; return *this; }
+    farrs& operator-=(const T& s) { _as_arr() -= s; return *this; }
+
+    // Fortran section notation A(2:3) → A({2,3}), exactly as arr/farrs_view.
+    static range _as_range(int v) { return range(v, v); }
+    static range _as_range(F2C_SEC_R il) {
+        auto it = il.begin();
+        switch (il.size()) {
+            case 0:  return range(1, 0);
+            case 1:  return range(*it, *it);
+            case 2:  return range(it[0], it[1]);
+            default: return range(it[0], it[1], it[2]);
+        }
+    }
+#define F2C_FARRS_SEC_OP1(T1)                                              \
+    auto operator()(T1 x1) {                                               \
+        return _as_arr().slice(_as_range(x1)); }
+#define F2C_FARRS_SEC_OP2(T1, T2)                                          \
+    auto operator()(T1 x1, T2 x2) {                                        \
+        int _o[R], _s[R], _c[R], _e[R];                                    \
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e,                          \
+                     _as_range(x1), _as_range(x2));                        \
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+#define F2C_FARRS_SEC_OP3(T1, T2, T3)                                      \
+    auto operator()(T1 x1, T2 x2, T3 x3) {                                 \
+        int _o[R], _s[R], _c[R], _e[R];                                    \
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e,                          \
+                     _as_range(x1), _as_range(x2), _as_range(x3));         \
+        return arrs_section<T, R>(_buf, _o, _s, _c, _e); }
+    F2C_FARRS_SEC_OP1(F2C_SEC_R)
+    F2C_FARRS_SEC_OP2(F2C_SEC_R, F2C_SEC_R)
+    F2C_FARRS_SEC_OP2(F2C_SEC_R, F2C_SEC_I)
+    F2C_FARRS_SEC_OP2(F2C_SEC_I, F2C_SEC_R)
+    F2C_FARRS_SEC_OP3(F2C_SEC_R, F2C_SEC_R, F2C_SEC_R)
+    F2C_FARRS_SEC_OP3(F2C_SEC_I, F2C_SEC_R, F2C_SEC_R)
+    F2C_FARRS_SEC_OP3(F2C_SEC_R, F2C_SEC_I, F2C_SEC_R)
+    F2C_FARRS_SEC_OP3(F2C_SEC_R, F2C_SEC_R, F2C_SEC_I)
+    F2C_FARRS_SEC_OP3(F2C_SEC_R, F2C_SEC_I, F2C_SEC_I)
+    F2C_FARRS_SEC_OP3(F2C_SEC_I, F2C_SEC_R, F2C_SEC_I)
+    F2C_FARRS_SEC_OP3(F2C_SEC_I, F2C_SEC_I, F2C_SEC_R)
+#undef F2C_FARRS_SEC_OP1
+#undef F2C_FARRS_SEC_OP2
+#undef F2C_FARRS_SEC_OP3
+
+private:
+    arr<T, R> _as_arr() const {
+        std::array<int, R> dims{}, lbs{};
+        for (int d = 0; d < R; ++d) { dims[d] = _spec[d]; lbs[d] = _spec[R + d]; }
+        return arr<T, R>(const_cast<T*>(_buf), dims, lbs);
+    }
+};
+
+// ── Non-owning counterpart: a statically-shaped VIEW ──
+// A dummy argument must point at the caller's storage, so it cannot carry
+// the storage itself.  Same template extents/lower bounds as farrs, minus
+// the buffer — measured equal to the flat form when passed by reference
+// (0.92-0.93 ms vs flat 0.93-0.95 on the rank-3 loop above; the whole
+// by-value/by-reference gap is the compiler's inability to prove a
+// reference-bound pointer is loop-invariant, and it costs the flat form
+// exactly the same).
+//
+// This is the "non-own" half of the split.  The two are separate types on
+// purpose: a type that carries BOTH a written pointer and metadata is the
+// shape measured at 2.69 ms.
+template<typename T, int... Spec>
+class farrs_view {
+    static_assert(sizeof...(Spec) >= 2 && sizeof...(Spec) % 2 == 0,
+                  "farrs_view: need E0..En-1, L0..Ln-1");
+public:
+    static constexpr int R = (int)sizeof...(Spec) / 2;
+    static constexpr int _spec[sizeof...(Spec)] = {Spec...};
+    template<int D>
+    static constexpr int _off(const int* is) {
+        if constexpr (D == R - 1) return is[D] - _spec[R + D];
+        else return (is[D] - _spec[R + D]) + _spec[D] * _off<D + 1>(is);
+    }
+    template<int D>
+    static constexpr int _prod() {
+        if constexpr (D == R) return 1;
+        else return _spec[D] * _prod<D + 1>();
+    }
+    static constexpr int _total = _prod<0>();
+
+    T* _p;
+    farrs_view() : _p(nullptr) {}
+    explicit farrs_view(T* src) : _p(src) {}
+
+    template<typename... I>
+    __attribute__((always_inline)) T& operator()(I... idx) {
+        static_assert(sizeof...(I) == R, "farrs_view: one subscript per dimension");
+        int is[R] = {static_cast<int>(idx)...};
+        return _p[_off<0>(is)];
+    }
+    template<typename... I>
+    __attribute__((always_inline)) const T& operator()(I... idx) const {
+        static_assert(sizeof...(I) == R, "farrs_view: one subscript per dimension");
+        int is[R] = {static_cast<int>(idx)...};
+        return _p[_off<0>(is)];
+    }
+
+    // Shape adapter for the shared section scan (see arrs_section).
+    struct _shape_v {
+        int ext(int d) const { return _spec[d]; }
+        int lb(int d) const { return _spec[R + d]; }
+    };
+    _shape_v _shape_of() const { return _shape_v{}; }
+
+    static constexpr int extent(int d) { return _spec[d]; }
+    static constexpr int lbound(int d) { return _spec[R + d]; }
+    static constexpr int size() { return _total; }
+    static constexpr int capacity() { return _total; }
+    static constexpr bool _is_view() { return true; }
+    T* data() { return _p; }
+    const T* data() const { return _p; }
+    void set_ptr(T* src) { _p = src; }
+    // ── The rest of the f2c::arr surface, non-owning ─────────────────
+    // A dummy is bound as this view rather than an ``f2c::arr&``, so it
+    // must answer everything generated code does to an array dummy: a
+    // section, a row/column, whole-array assignment, an element-wise
+    // expression, and an actual argument to an array-valued intrinsic.
+    // Each forwards to a TEMPORARY non-owning ``f2c::arr`` over the same
+    // storage.  That is safe, not lucky: arr's section proxies hold only a
+    // raw element pointer, a stride and a count — they never reference the
+    // arr they came from.  Keeping ONE set of proxies is the point; a
+    // second copy is how the two drift apart.
+    //
+    // The element accessor above stays this class's OWN: it is the one
+    // operation the compile-time offset fold exists for.
+    arr<T, R> to_arr() const { return _as_arr(); }
+    arr<T, R> to_arr() { return _as_arr(); }
+    template<typename... Rs>
+    auto slice(Rs... rs) { return _as_arr().slice(rs...); }
+    // Strided 1-D slice — part of the surface a module array must answer once
+    // it is declared as this type rather than as a bare C array.  Forwarded,
+    // like every other non-element operation: arr's own implementation is the
+    // one authority for the strided walk (ascending, descending, and the
+    // legal-empty cases).
+    arr<T, 1> slice_stride(range r) { return _as_arr().slice_stride(r); }
+    auto row(int i) { return _as_arr().row(i); }
+    auto col(int j) { return _as_arr().col(j); }
+    auto row(int i, range r) { return _as_arr().row(i, r); }
+    auto col(int j, range r) { return _as_arr().col(j, r); }
+    T& operator[](int i) { return _p[i]; }
+    const T& operator[](int i) const { return _p[i]; }
+    template<typename V,
+             std::enable_if_t<!std::is_same_v<std::decay_t<V>, farrs_view>, int> = 0>
+    farrs_view& operator=(const V& v) { _as_arr() = v; return *this; }
+
+    // ── Section notation, the same spelling as f2c::arr's family ───────
+    // The arity must be spelled out because a braced-init-list is not
+    // deduced; only brace-CONTAINING combinations are declared, so ``a(i,j)``
+    // keeps selecting the variadic element accessor (the fast path).
+#define F2C_VIEW_SEC_R std::initializer_list<int>
+#define F2C_VIEW_SEC_I int
+    static range _sec_arg(int v) { return range(v, v); }
+    static range _sec_arg(F2C_VIEW_SEC_R il) {
+        auto it = il.begin();
+        switch (il.size()) {
+            case 0:  return range(1, 0);
+            case 1:  return range(*it, *it);
+            case 2:  return range(it[0], it[1]);
+            default: return range(it[0], it[1], it[2]);
+        }
+    }
+#define F2C_VIEW_SEC_OP1(T1)                                                    \
+    template<int _R = R, std::enable_if_t<_R == 1, int> = 0>                    \
+    auto operator()(T1 x1) { return _as_arr().slice(_sec_arg(x1)); }
+#define F2C_VIEW_SEC_OP2(T1, T2)                                        \
+    template<int _R = R, std::enable_if_t<_R == 2, int> = 0>          \
+    auto operator()(T1 x1, T2 x2) {                                   \
+        int _o[R], _s[R], _c[R], _e[R];                                      \
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2));\
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+#define F2C_VIEW_SEC_OP3(T1, T2, T3)                                    \
+    template<int _R = R, std::enable_if_t<_R == 3, int> = 0>          \
+    auto operator()(T1 x1, T2 x2, T3 x3) {                            \
+        int _o[R], _s[R], _c[R], _e[R];                                      \
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3));\
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+#define F2C_VIEW_SEC_OP4(T1, T2, T3, T4)                                \
+    template<int _R = R, std::enable_if_t<_R == 4, int> = 0>          \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4) {                     \
+        int _o[R], _s[R], _c[R], _e[R];                                      \
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3), _sec_arg(x4));\
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+#define F2C_VIEW_SEC_OP5(T1, T2, T3, T4, T5)                            \
+    template<int _R = R, std::enable_if_t<_R == 5, int> = 0>          \
+    auto operator()(T1 x1, T2 x2, T3 x3, T4 x4, T5 x5) {              \
+        int _o[R], _s[R], _c[R], _e[R];                                      \
+        _sec_scan<R>(_shape_of(), _o, _s, _c, _e, _sec_arg(x1), _sec_arg(x2), _sec_arg(x3), _sec_arg(x4), _sec_arg(x5));\
+        return arrs_section<T, R>(const_cast<T*>(_p), _o, _s, _c, _e); }
+    F2C_VIEW_SEC_OP1(F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP2(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP2(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP2(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP3(F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP4(F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_R)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R, F2C_VIEW_SEC_I)
+    F2C_VIEW_SEC_OP5(F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_I, F2C_VIEW_SEC_R)
+
+    template<typename... A,
+             std::enable_if_t<(sizeof...(A) >= 2) && (sizeof...(A) < R)
+                 && (std::is_convertible_v<std::decay_t<A>, int> && ...), int> = 0>
+    auto operator()(A... a) { return _as_arr().slice(a...); }
+private:
+    arr<T, R> _as_arr() const {
+        std::array<int, R> dims{}, lbs{};
+        for (int d = 0; d < R; ++d) { dims[d] = _spec[d]; lbs[d] = _spec[R + d]; }
+        return arr<T, R>(const_cast<T*>(_p), dims, lbs);
+    }
+
+
+};
+
+// ── Element-wise operators over ANY array operand ───────────────────
+// Keyed on the to_arr() materialization hook rather than the arr<T,N>
+// class, so ONE definition covers every array type this runtime exposes
+// (arr, farrs_view, fortran_array's slice_view) — the same hook the
+// assignment operator uses.  Spelling these per class is what left
+// farrs_view without them: a dummy bound as a view could be read
+// element-wise but not multiplied.
+template<typename A, typename B,
+         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value, int> = 0>
+inline auto operator+(const A& a, const B& b) { return _arr_ew_add(a.to_arr(), b.to_arr()); }
+template<typename A, typename B,
+         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value, int> = 0>
+inline auto operator-(const A& a, const B& b) { return _arr_ew_sub(a.to_arr(), b.to_arr()); }
+template<typename A, typename B,
+         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value, int> = 0>
+inline auto operator*(const A& a, const B& b) { return _arr_ew_mul(a.to_arr(), b.to_arr()); }
+template<typename A, typename B,
+         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value, int> = 0>
+inline auto operator/(const A& a, const B& b) { return _arr_ew_div(a.to_arr(), b.to_arr()); }
+template<typename A, std::enable_if_t<_has_to_arr<A>::value, int> = 0>
+inline auto operator-(const A& a) { return _arr_ew_neg(a.to_arr()); }
+template<typename A, typename S,
+         std::enable_if_t<_has_to_arr<A>::value
+                          && (std::is_arithmetic_v<S>
+                              || std::is_same_v<std::decay_t<S>,
+                                                typename std::decay_t<decltype(std::declval<A>().to_arr())>::value_type>), int> = 0>
+inline auto operator*(const A& a, S s) { return a.to_arr() * s; }
+template<typename A, typename S,
+         std::enable_if_t<_has_to_arr<A>::value && std::is_arithmetic_v<S>, int> = 0>
+inline auto operator+(const A& a, S s) { return a.to_arr() + s; }
+template<typename A, typename S,
+         std::enable_if_t<_has_to_arr<A>::value && std::is_arithmetic_v<S>, int> = 0>
+inline auto operator-(const A& a, S s) { return a.to_arr() - s; }
+template<typename A, typename S,
+         std::enable_if_t<_has_to_arr<A>::value && std::is_arithmetic_v<S>, int> = 0>
+inline auto operator/(const A& a, S s) { return a.to_arr() / s; }
+template<typename A, typename S,
+         std::enable_if_t<_has_to_arr<A>::value && std::is_arithmetic_v<S>, int> = 0>
+inline auto operator*(S s, const A& a) { return a.to_arr() * s; }
+template<typename A, typename S,
+         std::enable_if_t<_has_to_arr<A>::value && std::is_arithmetic_v<S>, int> = 0>
+inline auto operator+(S s, const A& a) { return a.to_arr() + s; }
+
 // ── Binary operators for arr<T,N> (return new owning arr) ────
 // Use Eigen::Map to support both owning and view arrs.
 // Only defined for arithmetic element types.
-template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<T,N> operator+(const arr<T,N>& a, const arr<T,N>& b) {
+template<typename T, int N, int M,
+         std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
+inline arr<T,N> _arr_ew_add(const arr<T,N>& a, const arr<T,M>& b) {
     arr<T,N> r; r._data = Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity())
                           + Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity());
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
-template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<T,N> operator-(const arr<T,N>& a, const arr<T,N>& b) {
+template<typename T, int N, int M,
+         std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
+inline arr<T,N> _arr_ew_sub(const arr<T,N>& a, const arr<T,M>& b) {
     arr<T,N> r; r._data = Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity())
                           - Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity());
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
-template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<T,N> operator*(const arr<T,N>& a, const arr<T,N>& b) {
+template<typename T, int N, int M,
+         std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
+inline arr<T,N> _arr_ew_mul(const arr<T,N>& a, const arr<T,M>& b) {
     arr<T,N> r; r._data = Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity())
                           .cwiseProduct(Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()));
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
-template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<T,N> operator/(const arr<T,N>& a, const arr<T,N>& b) {
+template<typename T, int N, int M,
+         std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
+inline arr<T,N> _arr_ew_div(const arr<T,N>& a, const arr<T,M>& b) {
     arr<T,N> r; r._data = Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity())
                           .cwiseQuotient(Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()));
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<T,N> operator-(const arr<T,N>& a) {
+inline arr<T,N> _arr_ew_neg(const arr<T,N>& a) {
     arr<T,N> r; r._data = -Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity());
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
@@ -1595,9 +2350,16 @@ template<typename T> using arr3d_v2 = arr<T, 3>;
 
 // ── ASSOCIATED intrinsic for f2c::arr ──
 // Returns true if arr has allocated storage (capacity > 0)
+//
+// The .TRUE. is the TARGET COMPILER's canonical value, not a literal -1: a
+// non-canonical true escapes across the ABI when the result is passed to a
+// native Fortran unit (gfortran's .TRUE. is 1), and `.EQV.`/`.NEQV.` on the
+// far side may compare representations.  Same class as the f2c_l4/f2c_l8
+// constructors — every producer of a logical value must take the value from
+// F2C_LOGICAL_TRUE_*, never spell it (`-1` here was the last such literal).
 template<typename T, int N>
 inline f2c_l4 associated(const arr<T, N>& a) {
-    return f2c_l4(a.capacity() > 0 ? -1 : 0);
+    return f2c_l4(a.capacity() > 0 ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
 // ── ALLOCATED intrinsic for f2c::arr ──
@@ -1606,7 +2368,7 @@ inline f2c_l4 associated(const arr<T, N>& a) {
 // array: false right after declaration, true after ALLOCATE (.resize).
 template<typename T, int N>
 inline f2c_l4 allocated(const arr<T, N>& a) {
-    return f2c_l4(a.capacity() > 0 ? -1 : 0);
+    return f2c_l4(a.capacity() > 0 ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
 // ── EQUIVALENCE: wire a non-owning view into an owning array ──
@@ -1901,7 +2663,35 @@ inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
                           [&](T& v) { v = src(++out); });
     }
 }
-template<typename T, typename S>
+// An ARRAY-VALUED RHS (``tbl(1:2, j) = f(...)`` where f returns a section or
+// a view): distribute one SOURCE ELEMENT per visited position, in the same
+// order the initializer-list overload above does.  Without this the call
+// fails to bind at all (the scalar overload is constrained away, and the
+// list overload takes initializer_list<T>).
+template<typename T, typename A,
+         std::enable_if_t<_has_to_arr<std::decay_t<A>>::value, int> = 0>
+inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
+                                  std::initializer_list<int> lb,
+                                  std::initializer_list<int> lo,
+                                  std::initializer_list<int> hi,
+                                  std::initializer_list<int> step,
+                                  const A& src_arr) {
+    arr<T, 1> src = src_arr.to_arr();
+    int out = 0;
+    if (_section_has_descending(step)) {
+        _raw_section_walk_desc(base, extents, lb, lo, hi, step,
+                               [&](T& v) { v = src(++out); });
+    } else {
+        _raw_section_walk(base, extents, lb, lo, hi, step,
+                          [&](T& v) { v = src(++out); });
+    }
+}
+
+// ``S`` must be a SCALAR: an array operand (f2c::arr, a view, a section —
+// all convertible to arr through to_arr()) would bind here and then fail on
+// ``static_cast<T>(val)``.  The array-RHS overload below takes those.
+template<typename T, typename S,
+         std::enable_if_t<!_has_to_arr<std::decay_t<S>>::value, int> = 0>
 inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
                                   std::initializer_list<int> lb,
                                   std::initializer_list<int> lo,
@@ -1949,6 +2739,21 @@ inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
     _raw_section_walk(base, extents, lb, lo, hi, ones,
                       [&](T& v) { v = src(++out); });
 }
+// Array-operand RHS for the no-step form: same walk, one SOURCE ELEMENT per
+// visited position (mirror of the stepped twin above).
+template<typename T, typename A,
+         std::enable_if_t<_has_to_arr<std::decay_t<A>>::value, int> = 0>
+inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
+                                  std::initializer_list<int> lb,
+                                  std::initializer_list<int> lo,
+                                  std::initializer_list<int> hi,
+                                  const A& src_arr) {
+    arr<T, 1> src = src_arr.to_arr();
+    int out = 0;
+    std::initializer_list<int> ones{1};
+    _raw_section_walk(base, extents, lb, lo, hi, ones,
+                      [&](T& v) { v = src(++out); });
+}
 
 // ── fixed_arr: inline-storage fixed-size array for SAVE locals ──
 // A file-static f2c::arr stores its data in a heap Eigen::Matrix, so for a
@@ -1980,5 +2785,171 @@ struct fixed_arr {
     fixed_arr& operator=(const T& v) { _d.fill(v); return *this; }
     fixed_arr& operator=(const fixed_arr& o) { _d = o._d; return *this; }
 };
+
+
+// ── A writable SECTION of a column-major array ─────────────────────────
+// ``A(2:4, 3:5) = X`` must reach the caller's storage, so a brace subscript
+// has to yield something writable rather than a copy (``slice()`` returns
+// ``arr<T,1>`` — a copy — which is why multi-range section assignment used
+// to be lowered as an element-by-element loop).
+//
+// A section is an affine map: element (k0..kr) sits at
+// ``_p[_off[0] + k0*_step[0] + ...]``, with offsets/steps in FLAT elements.
+// They are runtime values because a section copy is not the hot path this
+// runtime's compile-time offset folding exists for (that is single-element
+// access), and a runtime section needs no arity-by-arity family.
+//
+// ONE class serves BOTH array types — that is the point.  ``f2c::arr`` and
+// ``f2c::farrs_view`` describe their shape differently (runtime ``_dims``/
+// ``_lb`` vs template ``Spec``), but a section is the same object either
+// way, and a per-class copy is exactly how the two drift apart: changing
+// only one of them made ``a({2,3},{2,3}) = 7.0`` a silent no-op on the other.
+template<typename T, int R>
+class arrs_section {
+public:
+    arrs_section(T* base, const int* off, const int* step, const int* cnt,
+                 const int* ext)
+        : _p(base) {
+        for (int d = 0; d < R; ++d) {
+            _off[d] = off[d]; _step[d] = step[d]; _cnt[d] = cnt[d];
+            _ext[d] = ext[d];
+        }
+    }
+    static constexpr int rank() { return R; }
+    int extent(int d) const { return _cnt[d]; }
+    int lbound(int) const { return 1; }
+    int size() const { return _count(); }
+    int capacity() const { return _count(); }
+    // A CONTIGUOUS section (every step == the dimension's flat stride) is
+    // already linear in storage, so its first element is a valid buffer and
+    // the rank-1 intrinsics (sum/product/maxval — they read data()+capacity)
+    // see the right elements.  A strided section is NOT contiguous, and
+    // handing out a pointer would make those intrinsics read the gaps; the
+    // lowering's fast path is guarded to unit-stride sections, and this
+    // asserts the invariant rather than silently mis-summing.
+    T* data() const {
+        // Handing out a buffer is only meaningful for a CONTIGUOUS section
+        // (every step equal to that dimension's flat stride): then the
+        // elements lie in storage order and the rank-1 intrinsics that read
+        // data()+capacity see exactly the section.  A strided section has
+        // gaps, so its buffer would NOT be the section — assert rather than
+        // silently mis-read (the lowering's section fast path is guarded to
+        // unit-stride sections; to_arr() is the general route).
+        //
+        // The start is the SUM of every dimension's offset, not _off[0]:
+        // ``a({0,9}, 3)`` offsets 0 in dim 0 and 20 in dim 1 (column 3), so
+        // _off[0] alone hands back column 1.  The per-dimension offsets are
+        // additive because a unit-stride section is what the loop above
+        // just asserted.
+        int o = 0;
+        for (int d = 0; d < R; ++d) {
+            assert(_step[d] == _flat_stride(d) && "strided section has no contiguous buffer");
+            o += _off[d];
+        }
+        return _p + o;
+    }
+
+    template<typename... I>
+    T& operator()(I... idx) const {
+        static_assert(sizeof...(I) == R, "section: one subscript per dimension");
+        int is[R] = {static_cast<int>(idx)...};
+        int o = 0;
+        for (int d = 0; d < R; ++d) o += _off[d] + (is[d] - 1) * _step[d];
+        return _p[o];
+    }
+    T& operator[](int i) const { return _p[_flat(i)]; }
+
+    // Whole-section write, from a scalar or from any array operand.
+    template<typename V,
+             std::enable_if_t<!std::is_same_v<std::decay_t<V>, arrs_section>, int> = 0>
+    arrs_section& operator=(const V& v) {
+        if constexpr (std::is_convertible_v<V, T>) {
+            int n = _count();
+            for (int i = 0; i < n; ++i) _p[_flat(i)] = static_cast<T>(v);
+        } else {
+            auto av = v.to_arr();
+            int n = _count();
+            for (int i = 0; i < n && i < av.size(); ++i) _p[_flat(i)] = av(i + 1);
+        }
+        return *this;
+    }
+    arrs_section& operator=(const arrs_section& s) {
+        if (this == &s) return *this;
+        int n = _count() < s._count() ? _count() : s._count();
+        for (int i = 0; i < n; ++i) _p[_flat(i)] = s._p[s._flat(i)];
+        return *this;
+    }
+
+    // Read as a value in column-major order — the order slice() produced.
+    arr<T, 1> to_arr() const {
+        int n = _count();
+        arr<T, 1> r(n);
+        for (int i = 0; i < n; ++i) r(i + 1) = _p[_flat(i)];
+        return r;
+    }
+    operator arr<T, 1>() const { return to_arr(); }
+
+private:
+    int _flat_stride(int d) const {
+        int fs = 1;
+        for (int q = 0; q < d; ++q) fs *= _ext[q];
+        return fs;
+    }
+    int _count() const {
+        int n = 1;
+        for (int d = 0; d < R; ++d) n *= _cnt[d];
+        return n;
+    }
+    int _flat(int i) const {
+        int o = 0, rem = i;
+        for (int d = 0; d < R; ++d) {
+            int k = _cnt[d] ? rem % _cnt[d] : 0;
+            rem = _cnt[d] ? rem / _cnt[d] : 0;
+            o += _off[d] + k * _step[d];
+        }
+        return o;
+    }
+    T* _p;
+    int _off[R], _step[R], _cnt[R], _ext[R];
+};
+
+// Turn section arguments into (offset, step, count) per dimension, in FLAT
+// elements.  ``shape`` supplies this array's extent/lbound per dimension
+// (see each class's ``_shape_of``), so one scan serves arr and farrs_view.
+// A brace is a range (0 in lo/hi means "the array's own bound"); a fixed
+// subscript contributes one element and folds into the offset.
+template<int R, typename Shape>
+inline void _sec_scan(const Shape& shape, int* off, int* step, int* cnt, int* ext) {
+    for (int d = 0; d < R; ++d) ext[d] = shape.ext(d);
+}
+
+template<int R, typename Shape, typename A0, typename... An>
+inline void _sec_scan(const Shape& shape, int* off, int* step, int* cnt,
+                      int* ext, A0 a0, An... an) {
+    const int d = R - 1 - (int)sizeof...(An);
+    int fs = 1;
+    for (int q = 0; q < d; ++q) fs *= shape.ext(q);
+    const int lb = shape.lb(d), ub = lb + shape.ext(d) - 1;
+    using AT = std::decay_t<A0>;
+    int lo, hi, st;
+    if constexpr (std::is_same_v<AT, range>) {
+        lo = (a0.start == 0) ? lb : a0.start;
+        hi = (a0.end == 0) ? ub : a0.end;
+        st = a0.step ? a0.step : 1;
+    } else if constexpr (std::is_same_v<AT, std::initializer_list<int>>) {
+        auto it = a0.begin();
+        lo = (a0.size() >= 1 && it[0] != 0) ? it[0] : lb;
+        hi = (a0.size() >= 2 && it[1] != 0) ? it[1] : ub;
+        st = (a0.size() >= 3 && it[2]) ? it[2] : 1;
+    } else {
+        off[d] = (int(a0) - lb) * fs; step[d] = 0; cnt[d] = 1;
+        _sec_scan<R>(shape, off, step, cnt, ext, an...);
+        return;
+    }
+    off[d] = (lo - lb) * fs;
+    step[d] = st * fs;
+    cnt[d] = (hi - lo) / st + 1;
+    _sec_scan<R>(shape, off, step, cnt, ext, an...);
+}
 
 } // namespace f2c

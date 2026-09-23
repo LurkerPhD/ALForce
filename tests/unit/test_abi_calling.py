@@ -112,13 +112,13 @@ class TestArrayDerefs:
         p = _vp("arr", type=_arr(CppFundamentalType("f2c_r4", 4), ["10"]))
         deref, _ = expand_void_params([p])
         joined = "\n".join(deref)
-        assert "f2c::arr<f2c_r4, 1> arr(static_cast<f2c_r4*>(_p_arr), std::array<int, 1>{10});" in joined
+        assert "f2c::farrs_view<f2c_r4, 10, 1> arr{static_cast<f2c_r4*>(_p_arr)};" in joined
 
     def test_multi_dim_array(self):
         p = _vp("a", type=_arr(CppFundamentalType("f2c_r4", 4), ["4", "8"]))
         deref, _ = expand_void_params([p])
         joined = "\n".join(deref)
-        assert "std::array<int, 2>{4, 8}" in joined
+        assert "f2c::farrs_view<f2c_r4, 4, 8, 1, 1> a{static_cast<f2c_r4*>(_p_a)};" in joined
 
     def test_assumed_size_binds_as_a_non_owning_arr_view(self):
         # assumed-size arrays bind the SAME non-owning f2c::arr view every
@@ -168,7 +168,7 @@ class TestArrayDerefs:
                                lower_bounds=["0"]))
         deref, _ = expand_void_params([p])
         joined = "\n".join(deref)
-        assert "std::array<int, 1>{0}" in joined
+        assert "f2c::farrs_view<f2c_r4, 10, 0> a{static_cast<f2c_r4*>(_p_a)};" in joined
 
 
 # ── expand_void_params: assumed-character ───────────────────────

@@ -24,6 +24,11 @@
 #include <vector>
 #include <algorithm>
 
+// ABI constants.  Included here (not only by the generated file, which
+// includes it AFTER this header) because the LOGICAL types below need
+// F2C_LOGICAL_TRUE_* at their point of definition.
+#include "runtime/abi_mangle.h"
+
 // ── Platform export macros ──
 #if defined(_WIN32) || defined(_WIN64)
   #ifdef F2C_EXPORTS
@@ -113,7 +118,13 @@ struct iostat_var {
     }
 };
 
-// LOGICAL: distinct type for template dispatch (Fortran .TRUE. = -1, .FALSE. = 0)
+// LOGICAL: distinct type for template dispatch.  The stored .TRUE. pattern is
+// the TARGET COMPILER's (F2C_LOGICAL_TRUE_4 — 1 for gfortran, -1 for ifort),
+// not a hardcoded one: the value is observable, since it is what crosses the
+// void* ABI and what a LOGICAL→INTEGER assignment yields.  Both compilers
+// agree .FALSE. = 0 and agree that truth is "storage is non-zero", so every
+// operator below returns the canonical pattern, and equality compares TRUTH
+// (not the raw pattern — 1 and -1 are both .TRUE. and must compare equal).
 // One type per width, named explicitly, so generated code never depends on
 // which configuration compiled it.  gfortran/ifort promote LOGICAL with
 // -fdefault-integer-8, so a bare LOGICAL declaration becomes f2c_l8 there and
@@ -121,50 +132,91 @@ struct iostat_var {
 struct f2c_l4 {
     int32_t val;
     constexpr f2c_l4() : val(0) {}
-    constexpr f2c_l4(int32_t v) : val(v) {}
+    // Any integral width keeps its bits: the LOGICAL→INTEGER round trip, and
+    // INTEGER→LOGICAL (a widespread extension we mirror).  Templated rather
+    // than an int32_t overload so that ANY integral argument is an EXACT match
+    // — with a plain int32_t ctor the bool overload below would make `long`,
+    // `size_t` and every other width ambiguous (the fix is_integral_v excludes
+    // f2c_l4 itself, so the implicit copy ctor is unaffected).
+    template<typename I, std::enable_if_t<
+                 std::is_integral_v<I> && !std::is_same_v<I, bool>, int> = 0>
+    constexpr f2c_l4(I v) : val(static_cast<int32_t>(v)) {}
+    // A C++ bool is what every relational and logical expression yields.  It is
+    // NOT a LOGICAL value yet — it must become the target's canonical pattern,
+    // or `l = (i .LT. n)` would store 1 under ifort (whose .TRUE. is -1), so
+    // LOGICAL→INTEGER would read the wrong integer.
+    constexpr f2c_l4(bool v) : val(v ? F2C_LOGICAL_TRUE_4 : 0) {}
     constexpr operator int32_t() const { return val; }
     explicit constexpr operator bool() const { return val != 0; }
-    f2c_l4& operator=(int32_t v) { val = v; return *this; }
-    f2c_l4 operator!() const { return f2c_l4(val ? 0 : -1); }
-    friend f2c_l4 operator&&(f2c_l4 a, f2c_l4 b) { return f2c_l4(a.val && b.val ? -1 : 0); }
-    friend f2c_l4 operator||(f2c_l4 a, f2c_l4 b) { return f2c_l4(a.val || b.val ? -1 : 0); }
-    friend f2c_l4 operator&&(bool a, f2c_l4 b) { return f2c_l4(a && b.val ? -1 : 0); }
-    friend f2c_l4 operator||(bool a, f2c_l4 b) { return f2c_l4(a || b.val ? -1 : 0); }
-    friend f2c_l4 operator&&(f2c_l4 a, bool b) { return f2c_l4(a.val && b ? -1 : 0); }
-    friend f2c_l4 operator||(f2c_l4 a, bool b) { return f2c_l4(a.val || b ? -1 : 0); }
-    friend f2c_l4 operator==(f2c_l4 a, f2c_l4 b) { return f2c_l4(a.val == b.val ? -1 : 0); }
-    friend f2c_l4 operator!=(f2c_l4 a, f2c_l4 b) { return f2c_l4(a.val != b.val ? -1 : 0); }
-    friend f2c_l4 operator==(f2c_l4 a, bool b) { return f2c_l4(static_cast<bool>(a) == b ? -1 : 0); }
-    friend f2c_l4 operator!=(f2c_l4 a, bool b) { return f2c_l4(static_cast<bool>(a) != b ? -1 : 0); }
-    friend f2c_l4 operator==(bool a, f2c_l4 b) { return f2c_l4(a == static_cast<bool>(b) ? -1 : 0); }
-    friend f2c_l4 operator!=(bool a, f2c_l4 b) { return f2c_l4(a != static_cast<bool>(b) ? -1 : 0); }
+    template<typename I, std::enable_if_t<
+                 std::is_integral_v<I> && !std::is_same_v<I, bool>, int> = 0>
+    f2c_l4& operator=(I v) { val = static_cast<int32_t>(v); return *this; }
+    f2c_l4& operator=(bool v) { val = v ? F2C_LOGICAL_TRUE_4 : 0; return *this; }
+    f2c_l4 operator!() const { return f2c_l4(val ? 0 : F2C_LOGICAL_TRUE_4); }
+    friend f2c_l4 operator&&(f2c_l4 a, f2c_l4 b) { return f2c_l4(a.val && b.val ? F2C_LOGICAL_TRUE_4 : 0); }
+    friend f2c_l4 operator||(f2c_l4 a, f2c_l4 b) { return f2c_l4(a.val || b.val ? F2C_LOGICAL_TRUE_4 : 0); }
+    friend f2c_l4 operator&&(bool a, f2c_l4 b) { return f2c_l4(a && b.val ? F2C_LOGICAL_TRUE_4 : 0); }
+    friend f2c_l4 operator||(bool a, f2c_l4 b) { return f2c_l4(a || b.val ? F2C_LOGICAL_TRUE_4 : 0); }
+    friend f2c_l4 operator&&(f2c_l4 a, bool b) { return f2c_l4(a.val && b ? F2C_LOGICAL_TRUE_4 : 0); }
+    friend f2c_l4 operator||(f2c_l4 a, bool b) { return f2c_l4(a.val || b ? F2C_LOGICAL_TRUE_4 : 0); }
+    friend f2c_l4 operator==(f2c_l4 a, f2c_l4 b) { return f2c_l4((a.val != 0) == (b.val != 0) ? F2C_LOGICAL_TRUE_4 : 0); }
+    friend f2c_l4 operator!=(f2c_l4 a, f2c_l4 b) { return f2c_l4((a.val != 0) != (b.val != 0) ? F2C_LOGICAL_TRUE_4 : 0); }
+    friend f2c_l4 operator==(f2c_l4 a, bool b) { return f2c_l4(static_cast<bool>(a) == b ? F2C_LOGICAL_TRUE_4 : 0); }
+    friend f2c_l4 operator!=(f2c_l4 a, bool b) { return f2c_l4(static_cast<bool>(a) != b ? F2C_LOGICAL_TRUE_4 : 0); }
+    friend f2c_l4 operator==(bool a, f2c_l4 b) { return f2c_l4(a == static_cast<bool>(b) ? F2C_LOGICAL_TRUE_4 : 0); }
+    friend f2c_l4 operator!=(bool a, f2c_l4 b) { return f2c_l4(a != static_cast<bool>(b) ? F2C_LOGICAL_TRUE_4 : 0); }
 };
+
+// The global LOGICAL literals emitted into generated code.  Named by WIDTH
+// (F2C_TRUE4 / F2C_TRUE8) because a 4-byte LOGICAL and an 8-byte LOGICAL are
+// different types on the ABI — passing the 4-byte one where the callee reads
+// 8 bytes is the same width bug f2c_arg widening exists to prevent.
+inline constexpr f2c_l4 F2C_TRUE4  = F2C_LOGICAL_TRUE_4;
+inline constexpr f2c_l4 F2C_FALSE4 = 0;
 
 using f2c_l1      = int8_t;      // LOGICAL*1
 using f2c_l2      = int16_t;     // LOGICAL*2
 
 // LOGICAL*8: distinct type (like f2c_l4) so list-directed output
 // prints T/F.  gfortran and ifort both support LOGICAL*8 (8-byte logical).
+// Same canonical-pattern and compare-truth rules as f2c_l4 above.
 struct f2c_l8 {
     int64_t val;
     constexpr f2c_l8() : val(0) {}
-    constexpr f2c_l8(int64_t v) : val(v) {}
+    // See f2c_l4: templated so every integral width is an exact match.
+    template<typename I, std::enable_if_t<
+                 std::is_integral_v<I> && !std::is_same_v<I, bool>, int> = 0>
+    constexpr f2c_l8(I v) : val(static_cast<int64_t>(v)) {}
+    // A C++ bool must become the target's canonical pattern (see f2c_l4).
+    constexpr f2c_l8(bool v) : val(v ? F2C_LOGICAL_TRUE_8 : 0) {}
     constexpr operator int64_t() const { return val; }
     explicit constexpr operator bool() const { return val != 0; }
-    f2c_l8& operator=(int64_t v) { val = v; return *this; }
-    f2c_l8 operator!() const { return f2c_l8(val ? 0 : -1); }
-    friend f2c_l8 operator&&(f2c_l8 a, f2c_l8 b) { return f2c_l8(a.val && b.val ? -1 : 0); }
-    friend f2c_l8 operator||(f2c_l8 a, f2c_l8 b) { return f2c_l8(a.val || b.val ? -1 : 0); }
-    friend f2c_l8 operator&&(bool a, f2c_l8 b) { return f2c_l8(a && b.val ? -1 : 0); }
-    friend f2c_l8 operator||(bool a, f2c_l8 b) { return f2c_l8(a || b.val ? -1 : 0); }
-    friend f2c_l8 operator&&(f2c_l8 a, bool b) { return f2c_l8(a.val && b ? -1 : 0); }
-    friend f2c_l8 operator||(f2c_l8 a, bool b) { return f2c_l8(a.val || b ? -1 : 0); }
-    friend f2c_l8 operator==(f2c_l8 a, f2c_l8 b) { return f2c_l8(a.val == b.val ? -1 : 0); }
-    friend f2c_l8 operator!=(f2c_l8 a, f2c_l8 b) { return f2c_l8(a.val != b.val ? -1 : 0); }
-    friend f2c_l8 operator==(f2c_l8 a, bool b) { return f2c_l8(a.val == static_cast<int64_t>(b) ? -1 : 0); }
-    friend f2c_l8 operator!=(f2c_l8 a, bool b) { return f2c_l8(a.val != static_cast<int64_t>(b) ? -1 : 0); }
-    friend f2c_l8 operator==(bool a, f2c_l8 b) { return f2c_l8(static_cast<int64_t>(a) == b.val ? -1 : 0); }
-    friend f2c_l8 operator!=(bool a, f2c_l8 b) { return f2c_l8(static_cast<int64_t>(a) != b.val ? -1 : 0); }
+    template<typename I, std::enable_if_t<
+                 std::is_integral_v<I> && !std::is_same_v<I, bool>, int> = 0>
+    f2c_l8& operator=(I v) { val = static_cast<int64_t>(v); return *this; }
+    f2c_l8& operator=(bool v) { val = v ? F2C_LOGICAL_TRUE_8 : 0; return *this; }
+    f2c_l8 operator!() const { return f2c_l8(val ? 0 : F2C_LOGICAL_TRUE_8); }
+    friend f2c_l8 operator&&(f2c_l8 a, f2c_l8 b) { return f2c_l8(a.val && b.val ? F2C_LOGICAL_TRUE_8 : 0); }
+    friend f2c_l8 operator||(f2c_l8 a, f2c_l8 b) { return f2c_l8(a.val || b.val ? F2C_LOGICAL_TRUE_8 : 0); }
+    friend f2c_l8 operator&&(bool a, f2c_l8 b) { return f2c_l8(a && b.val ? F2C_LOGICAL_TRUE_8 : 0); }
+    friend f2c_l8 operator||(bool a, f2c_l8 b) { return f2c_l8(a || b.val ? F2C_LOGICAL_TRUE_8 : 0); }
+    friend f2c_l8 operator&&(f2c_l8 a, bool b) { return f2c_l8(a.val && b ? F2C_LOGICAL_TRUE_8 : 0); }
+    friend f2c_l8 operator||(f2c_l8 a, bool b) { return f2c_l8(a.val || b ? F2C_LOGICAL_TRUE_8 : 0); }
+    friend f2c_l8 operator==(f2c_l8 a, f2c_l8 b) { return f2c_l8((a.val != 0) == (b.val != 0) ? F2C_LOGICAL_TRUE_8 : 0); }
+    friend f2c_l8 operator!=(f2c_l8 a, f2c_l8 b) { return f2c_l8((a.val != 0) != (b.val != 0) ? F2C_LOGICAL_TRUE_8 : 0); }
+    // Comparison against a C++ ``bool`` — the shape EVERY relational and
+    // logical expression has — must compare TRUTH, not the raw pattern.
+    // ``bool`` materializes to F2C_LOGICAL_TRUE_8 (-1 on ifort), while
+    // ``static_cast<int64_t>(true)`` is 1, so the old ``a.val ==
+    // static_cast<int64_t>(b)`` called two equal .TRUE. values unequal:
+    // measured ``(x && y) == true`` → 0 under the ifort ABI while both
+    // operands held -1 (tests/e2e_single/logical_true_pattern_is_canonical.f,
+    // i8_ifort).  f2c_l4 already compared through ``static_cast<bool>`` (the
+    // same fix, #7); l8 kept the raw comparison.
+    friend f2c_l8 operator==(f2c_l8 a, bool b) { return f2c_l8(static_cast<bool>(a) == b ? F2C_LOGICAL_TRUE_8 : 0); }
+    friend f2c_l8 operator!=(f2c_l8 a, bool b) { return f2c_l8(static_cast<bool>(a) != b ? F2C_LOGICAL_TRUE_8 : 0); }
+    friend f2c_l8 operator==(bool a, f2c_l8 b) { return f2c_l8(a == static_cast<bool>(b) ? F2C_LOGICAL_TRUE_8 : 0); }
+    friend f2c_l8 operator!=(bool a, f2c_l8 b) { return f2c_l8(a != static_cast<bool>(b) ? F2C_LOGICAL_TRUE_8 : 0); }
     // Mixed LOGICAL*8 / LOGICAL*4.  Without these exact matches, `l8 || l4`
     // is AMBIGUOUS: the built-in `operator||(bool, bool)` is viable (|| takes
     // a CONTEXTUAL conversion to bool, which does consider the explicit
@@ -173,11 +225,14 @@ struct f2c_l8 {
     // rejects it (zblat3_64.cpp:1300, only in the ILP64 variants, which is
     // where the two logical widths meet).  An exact match beats all of them.
     // The result is the WIDER type so a chained `a || b || c` stays in l8.
-    friend f2c_l8 operator&&(f2c_l8 a, f2c_l4 b) { return f2c_l8(a.val && b.val ? -1 : 0); }
-    friend f2c_l8 operator||(f2c_l8 a, f2c_l4 b) { return f2c_l8(a.val || b.val ? -1 : 0); }
-    friend f2c_l8 operator&&(f2c_l4 a, f2c_l8 b) { return f2c_l8(a.val && b.val ? -1 : 0); }
-    friend f2c_l8 operator||(f2c_l4 a, f2c_l8 b) { return f2c_l8(a.val || b.val ? -1 : 0); }
+    friend f2c_l8 operator&&(f2c_l8 a, f2c_l4 b) { return f2c_l8(a.val && b.val ? F2C_LOGICAL_TRUE_8 : 0); }
+    friend f2c_l8 operator||(f2c_l8 a, f2c_l4 b) { return f2c_l8(a.val || b.val ? F2C_LOGICAL_TRUE_8 : 0); }
+    friend f2c_l8 operator&&(f2c_l4 a, f2c_l8 b) { return f2c_l8(a.val && b.val ? F2C_LOGICAL_TRUE_8 : 0); }
+    friend f2c_l8 operator||(f2c_l4 a, f2c_l8 b) { return f2c_l8(a.val || b.val ? F2C_LOGICAL_TRUE_8 : 0); }
 };
+
+inline constexpr f2c_l8 F2C_TRUE8  = F2C_LOGICAL_TRUE_8;
+inline constexpr f2c_l8 F2C_FALSE8 = 0;
 
 // LOGICAL widths that are DISTINCT types (f2c_l1/f2c_l2 are plain int8_t/
 // int16_t).  A read of one of these cannot ride the integral path: f2c_l4 and
@@ -349,28 +404,28 @@ inline f2c_c16 operator/(int s, f2c_c16 a) {
     return {qr, qi};
 }
 // f2c_c8 comparison operators
-inline f2c_l4 operator==(f2c_c8 a, f2c_c8 b) { return f2c_l4(a.r == b.r && a.i == b.i ? -1 : 0); }
-inline f2c_l4 operator!=(f2c_c8 a, f2c_c8 b) { return f2c_l4(a.r != b.r || a.i != b.i ? -1 : 0); }
-inline f2c_l4 operator==(f2c_c16 a, f2c_c16 b) { return f2c_l4(a.r == b.r && a.i == b.i ? -1 : 0); }
-inline f2c_l4 operator!=(f2c_c16 a, f2c_c16 b) { return f2c_l4(a.r != b.r || a.i != b.i ? -1 : 0); }
+inline f2c_l4 operator==(f2c_c8 a, f2c_c8 b) { return f2c_l4(a.r == b.r && a.i == b.i ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator!=(f2c_c8 a, f2c_c8 b) { return f2c_l4(a.r != b.r || a.i != b.i ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator==(f2c_c16 a, f2c_c16 b) { return f2c_l4(a.r == b.r && a.i == b.i ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator!=(f2c_c16 a, f2c_c16 b) { return f2c_l4(a.r != b.r || a.i != b.i ? F2C_LOGICAL_TRUE_4 : 0); }
 // f2c_c8 comparison with scalar (Fortran: imaginary part treated as zero)
-inline f2c_l4 operator==(f2c_c8 a, f2c_r4 s) { return f2c_l4(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
-inline f2c_l4 operator!=(f2c_c8 a, f2c_r4 s) { return f2c_l4(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
+inline f2c_l4 operator==(f2c_c8 a, f2c_r4 s) { return f2c_l4(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator!=(f2c_c8 a, f2c_r4 s) { return f2c_l4(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? F2C_LOGICAL_TRUE_4 : 0); }
 // double → f2c_r4 (=float) and double → int are equally valid conversions,
 // making operator==(f2c_c8, double) ambiguous without this overload.
-inline f2c_l4 operator==(f2c_c8 a, double s) { return f2c_l4(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
-inline f2c_l4 operator!=(f2c_c8 a, double s) { return f2c_l4(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
-inline f2c_l4 operator==(f2c_c16 a, f2c_r8 s) { return f2c_l4(a.r == s && a.i == f2c_r8{0} ? -1 : 0); }
-inline f2c_l4 operator!=(f2c_c16 a, f2c_r8 s) { return f2c_l4(a.r != s || a.i != f2c_r8{0} ? -1 : 0); }
-inline f2c_l4 operator==(f2c_c8 a, int s) { return f2c_l4(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
-inline f2c_l4 operator!=(f2c_c8 a, int s) { return f2c_l4(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
-inline f2c_l4 operator==(f2c_c16 a, int s) { return f2c_l4(a.r == static_cast<f2c_r8>(s) && a.i == f2c_r8{0} ? -1 : 0); }
-inline f2c_l4 operator!=(f2c_c16 a, int s) { return f2c_l4(a.r != static_cast<f2c_r8>(s) || a.i != f2c_r8{0} ? -1 : 0); }
+inline f2c_l4 operator==(f2c_c8 a, double s) { return f2c_l4(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator!=(f2c_c8 a, double s) { return f2c_l4(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator==(f2c_c16 a, f2c_r8 s) { return f2c_l4(a.r == s && a.i == f2c_r8{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator!=(f2c_c16 a, f2c_r8 s) { return f2c_l4(a.r != s || a.i != f2c_r8{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator==(f2c_c8 a, int s) { return f2c_l4(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator!=(f2c_c8 a, int s) { return f2c_l4(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator==(f2c_c16 a, int s) { return f2c_l4(a.r == static_cast<f2c_r8>(s) && a.i == f2c_r8{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator!=(f2c_c16 a, int s) { return f2c_l4(a.r != static_cast<f2c_r8>(s) || a.i != f2c_r8{0} ? F2C_LOGICAL_TRUE_4 : 0); }
 // Mixed f2c_c16 ↔ f2c_c8 comparisons
-inline f2c_l4 operator==(f2c_c16 a, f2c_c8 b) { return f2c_l4(a.r == static_cast<f2c_r8>(b.r) && a.i == static_cast<f2c_r8>(b.i) ? -1 : 0); }
-inline f2c_l4 operator!=(f2c_c16 a, f2c_c8 b) { return f2c_l4(a.r != static_cast<f2c_r8>(b.r) || a.i != static_cast<f2c_r8>(b.i) ? -1 : 0); }
-inline f2c_l4 operator==(f2c_c8 a, f2c_c16 b) { return f2c_l4(static_cast<f2c_r8>(a.r) == b.r && static_cast<f2c_r8>(a.i) == b.i ? -1 : 0); }
-inline f2c_l4 operator!=(f2c_c8 a, f2c_c16 b) { return f2c_l4(static_cast<f2c_r8>(a.r) != b.r || static_cast<f2c_r8>(a.i) != b.i ? -1 : 0); }
+inline f2c_l4 operator==(f2c_c16 a, f2c_c8 b) { return f2c_l4(a.r == static_cast<f2c_r8>(b.r) && a.i == static_cast<f2c_r8>(b.i) ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator!=(f2c_c16 a, f2c_c8 b) { return f2c_l4(a.r != static_cast<f2c_r8>(b.r) || a.i != static_cast<f2c_r8>(b.i) ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator==(f2c_c8 a, f2c_c16 b) { return f2c_l4(static_cast<f2c_r8>(a.r) == b.r && static_cast<f2c_r8>(a.i) == b.i ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator!=(f2c_c8 a, f2c_c16 b) { return f2c_l4(static_cast<f2c_r8>(a.r) != b.r || static_cast<f2c_r8>(a.i) != b.i ? F2C_LOGICAL_TRUE_4 : 0); }
 
 // Scalar on the LEFT, complex on the RIGHT: the exact mirror of the
 // complex-left family above.  Fortran's numeric promotion (F2018
@@ -388,18 +443,18 @@ inline f2c_l4 operator!=(f2c_c8 a, f2c_c16 b) { return f2c_l4(static_cast<f2c_r8
 //
 // ``f2c_r4``/``f2c_r8``/``f2c_i4`` are typedefs for float/double/int
 // (common.h:61-66), so one spelling each covers the whole scalar family.
-inline f2c_l4 operator==(f2c_r4 s, f2c_c8 a) { return f2c_l4(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
-inline f2c_l4 operator!=(f2c_r4 s, f2c_c8 a) { return f2c_l4(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
-inline f2c_l4 operator==(f2c_r8 s, f2c_c8 a) { return f2c_l4(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
-inline f2c_l4 operator!=(f2c_r8 s, f2c_c8 a) { return f2c_l4(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
-inline f2c_l4 operator==(f2c_i4 s, f2c_c8 a) { return f2c_l4(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
-inline f2c_l4 operator!=(f2c_i4 s, f2c_c8 a) { return f2c_l4(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
-inline f2c_l4 operator==(f2c_r4 s, f2c_c16 a) { return f2c_l4(a.r == static_cast<f2c_r8>(s) && a.i == f2c_r8{0} ? -1 : 0); }
-inline f2c_l4 operator!=(f2c_r4 s, f2c_c16 a) { return f2c_l4(a.r != static_cast<f2c_r8>(s) || a.i != f2c_r8{0} ? -1 : 0); }
-inline f2c_l4 operator==(f2c_r8 s, f2c_c16 a) { return f2c_l4(a.r == s && a.i == f2c_r8{0} ? -1 : 0); }
-inline f2c_l4 operator!=(f2c_r8 s, f2c_c16 a) { return f2c_l4(a.r != s || a.i != f2c_r8{0} ? -1 : 0); }
-inline f2c_l4 operator==(f2c_i4 s, f2c_c16 a) { return f2c_l4(a.r == static_cast<f2c_r8>(s) && a.i == f2c_r8{0} ? -1 : 0); }
-inline f2c_l4 operator!=(f2c_i4 s, f2c_c16 a) { return f2c_l4(a.r != static_cast<f2c_r8>(s) || a.i != f2c_r8{0} ? -1 : 0); }
+inline f2c_l4 operator==(f2c_r4 s, f2c_c8 a) { return f2c_l4(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator!=(f2c_r4 s, f2c_c8 a) { return f2c_l4(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator==(f2c_r8 s, f2c_c8 a) { return f2c_l4(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator!=(f2c_r8 s, f2c_c8 a) { return f2c_l4(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator==(f2c_i4 s, f2c_c8 a) { return f2c_l4(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator!=(f2c_i4 s, f2c_c8 a) { return f2c_l4(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator==(f2c_r4 s, f2c_c16 a) { return f2c_l4(a.r == static_cast<f2c_r8>(s) && a.i == f2c_r8{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator!=(f2c_r4 s, f2c_c16 a) { return f2c_l4(a.r != static_cast<f2c_r8>(s) || a.i != f2c_r8{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator==(f2c_r8 s, f2c_c16 a) { return f2c_l4(a.r == s && a.i == f2c_r8{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator!=(f2c_r8 s, f2c_c16 a) { return f2c_l4(a.r != s || a.i != f2c_r8{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator==(f2c_i4 s, f2c_c16 a) { return f2c_l4(a.r == static_cast<f2c_r8>(s) && a.i == f2c_r8{0} ? F2C_LOGICAL_TRUE_4 : 0); }
+inline f2c_l4 operator!=(f2c_i4 s, f2c_c16 a) { return f2c_l4(a.r != static_cast<f2c_r8>(s) || a.i != f2c_r8{0} ? F2C_LOGICAL_TRUE_4 : 0); }
 
 // f2c_c8 with f2c_r8: f2c_r4 (float) and f2c_r8 (double) are always distinct
 // types, so the f2c_r4 overloads above never cover an f2c_r8 operand.
@@ -565,17 +620,28 @@ struct common_ref {
     template<typename U = T>
     auto len() const -> decltype(std::declval<U>().len(), size_t()) { return _ptr->len(); }
 
-    // Forward substr() for string types (e.g. common_ref<fstring<N>>)
+    // Forward the section notation for string members.  A CHARACTER member
+    // of a COMMON block is subscripted the way Fortran writes it —
+    // ``HDR(1:4)`` — and the emitter renders that as braces for every
+    // string type but this wrapper, which reached the string's own
+    // ``operator()`` through ``operator T&`` before the section operator
+    // existed on it.  Delegating keeps COMMON members written exactly like
+    // module and local CHARACTER variables.
     template<typename U = T>
-    auto substr(size_t lo, size_t hi) -> decltype(std::declval<U>().substr(lo, hi)) {
-        return _ptr->substr(lo, hi);
+    auto operator()(std::initializer_list<int> il)
+        -> decltype(std::declval<U>()(il)) {
+        return (*_ptr)(il);
+    }
+    template<typename U = T>
+    auto operator()(std::initializer_list<int> il) const
+        -> decltype(std::declval<const U&>()(il)) {
+        return (*_ptr)(il);
     }
 
-    // Forward substr_from() for string types
-    template<typename U = T>
-    auto substr_from(size_t lo) -> decltype(std::declval<U>().substr_from(lo)) {
-        return _ptr->substr_from(lo);
-    }
+    // (No substr()/substr_from() forwarding: lowering writes a section the
+    // way Fortran does — ``hdr(2:4)`` — and that reaches the string's own
+    // operator() through ``operator T&`` or the section operator above.
+    // Measured: zero call sites in generated code.)
 };
 
 // common_ref<T> overloads for intrinsics that use template argument deduction.
@@ -831,63 +897,6 @@ template<typename T, typename S,
 constexpr typename std::common_type<T, S>::type bit_xor(T a, S b)
     { using R = typename std::common_type<T, S>::type; return bit_xor<R>(static_cast<R>(a), static_cast<R>(b)); }
 
-// ── Fortran integer arithmetic (wrap-around) ──────────────────────
-// Fortran integer + - * are two's-complement wrap-around, but C++ signed
-// overflow is undefined behaviour — under -O2/-O3 the compiler may rewrite
-// `a - b < 0` into `a < b` (valid only when overflow cannot happen), which
-// changes the branch taken (e.g. arithmetic IF).  Lowering routes same-kind
-// integer + - * through these helpers: they compute in the unsigned domain
-// and cast back, which is well-defined and matches Fortran semantics.
-template <typename T>
-constexpr T iadd(T a, T b) {
-    using U = typename std::make_unsigned<T>::type;
-    return static_cast<T>(static_cast<U>(a) + static_cast<U>(b));
-}
-template <typename T>
-constexpr T isub(T a, T b) {
-    using U = typename std::make_unsigned<T>::type;
-    return static_cast<T>(static_cast<U>(a) - static_cast<U>(b));
-}
-template <typename T>
-constexpr T imul(T a, T b) {
-    using U = typename std::make_unsigned<T>::type;
-    return static_cast<T>(static_cast<U>(a) * static_cast<U>(b));
-}
-
-// Mixed-width integer operands.  A Fortran expression may combine the file's
-// default INTEGER (f2c_i4, or f2c_i8 under -i8) with an explicitly-kinded one
-// (``INTEGER*4`` value in an -i8 file, a loop counter, a literal widened by
-// the emitter).  The single-type template above cannot deduce T for such a
-// pair.  Result type follows the WIDER operand — where a Fortran expression
-// mixes kinds, one operand is converted to the other's kind, and the wider
-// one wins for every pair a program can legally write.
-template <typename A, typename B,
-          typename std::enable_if<std::is_integral<A>::value &&
-                                  std::is_integral<B>::value &&
-                                  !std::is_same<A, B>::value, int>::type = 0>
-constexpr auto iadd(A a, B b)
-    -> typename std::common_type<A, B>::type {
-    using T = typename std::common_type<A, B>::type;
-    return iadd<T>(static_cast<T>(a), static_cast<T>(b));
-}
-template <typename A, typename B,
-          typename std::enable_if<std::is_integral<A>::value &&
-                                  std::is_integral<B>::value &&
-                                  !std::is_same<A, B>::value, int>::type = 0>
-constexpr auto isub(A a, B b)
-    -> typename std::common_type<A, B>::type {
-    using T = typename std::common_type<A, B>::type;
-    return isub<T>(static_cast<T>(a), static_cast<T>(b));
-}
-template <typename A, typename B,
-          typename std::enable_if<std::is_integral<A>::value &&
-                                  std::is_integral<B>::value &&
-                                  !std::is_same<A, B>::value, int>::type = 0>
-constexpr auto imul(A a, B b)
-    -> typename std::common_type<A, B>::type {
-    using T = typename std::common_type<A, B>::type;
-    return imul<T>(static_cast<T>(a), static_cast<T>(b));
-}
 
 // ── Hollerith constant helper ──────────────────────────────
 // Packs characters from a string literal into the target type,
@@ -980,7 +989,7 @@ struct logical_sink {
     template<typename T>
     void bind(T& v) {
         _ptr = &v;
-        _put = [](void* p, bool x) { *static_cast<T*>(p) = T(x ? -1 : 0); };
+        _put = [](void* p, bool x) { *static_cast<T*>(p) = T(x ? F2C_LOGICAL_TRUE_4 : 0); };
     }
 
     void assign(bool x) {

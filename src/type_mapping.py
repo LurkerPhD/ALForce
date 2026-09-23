@@ -540,11 +540,6 @@ def int_type_name(width: int) -> str:
     return _BASE_MAP.get(f"INTEGER*{width}", f"f2c_i{width}")
 
 
-def resolve_len_name() -> str:
-    """C++ runtime helper that resolves a hidden CHARACTER length."""
-    return "::f2c::resolve_len"
-
-
 def arr_type_name(elem_name: str, ndim: int,
                   omit_rank: bool = False) -> str:
     """C++ runtime array type name (``f2c::arr``).
@@ -610,6 +605,39 @@ def array_result_data_name(elem_name: str, rank: int) -> str:
     ``f2c::result_data`` returns the underlying data pointer.
     """
     return f"f2c::result_data<{elem_name}, {rank}>"
+
+
+def module_array_is_farrs(cpp_type: Any) -> bool:
+    """True when a module explicit-shape array is declared as ``f2c::farrs``.
+
+    THE authority for that declaration decision.  The emitter asks it which
+    type to write (``farrs`` vs a raw C array) and the lowering asks it
+    whether the name may be subscripted the way Fortran writes it — one
+    predicate, so the two sides cannot disagree about a symbol whose type
+    they must agree on across translation units.
+
+    The shape qualifies only as a COMPILE-TIME fact: every extent and every
+    lower bound a literal.  Then the extents become template arguments and
+    the offset folds to a constant.  ``farrs`` is inline storage whose ONLY
+    member is ``T _buf[N]``, so the mangled ``F2C_ABI_MODULE`` symbol is
+    still the flat column-major data a native Fortran object defines (the
+    ABI the raw C array spelling also provides) — the difference is only
+    that the body can then write ``stress(i)`` / ``stress({1,9})``.
+
+    Every other shape keeps the raw C array: a non-literal extent has no
+    template argument to hold it, and the unknown-bound form (``T x[]``,
+    whose extent is a symbol the native module owns) is not a compile-time
+    shape at all.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType
+    if not isinstance(cpp_type, CppArrayType):
+        return False
+    if not cpp_type.extents or getattr(cpp_type, 'is_assumed_shape', False):
+        return False
+    if not all(str(e).strip().isdigit() for e in cpp_type.extents):
+        return False
+    lbs = [str(b).strip() for b in (getattr(cpp_type, 'lower_bounds', []) or [])]
+    return not lbs or all(b.isdigit() for b in lbs)
 
 
 def common_ref_type_name(inner_name: str) -> str:

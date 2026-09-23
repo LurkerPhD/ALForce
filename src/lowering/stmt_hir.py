@@ -601,31 +601,62 @@ def _lower_strided_ctor_write_1d(stmt: HirAssignment, ctx: LowerContext, sym: An
     # and turning this whole strided-write path into dead code
     # (slice_1d_ctor_strided: silently fell through to the contiguous emit,
     # ignoring the step).
-    if not isinstance(stmt.value, _HAC):
-        return None   # caller routes only array constructors here
+    # Two rhs forms reach this strided writer, and they are the only two the
+    # runtime can walk positionally:
+    #   * an array CONSTRUCTOR (the case this path was written for), and
+    #   * a BARE ARRAY VARIABLE (``A(1:9:2) = B``).  Fortran requires the
+    #     shapes to conform — gfortran REJECTS ``SIZE(B) /= 5`` here
+    #     ("Different shape for array assignment ... (5 and 4)") — so the
+    #     source's own shape agreement is the alignment, exactly as it is for
+    #     the whole-section path.  A SUBSCRIPTED rhs (``A(1:9:2) = C(1:3)``)
+    #     is deliberately NOT routed here: it carries an extra offset and a
+    #     step of its own that this walker has no way to express, so it keeps
+    #     the fall-through rather than emitting a wrong walk.
+    from src.hir.nodes import HirVariable as _HV
+    _ctor = stmt.value if isinstance(stmt.value, _HAC) else None
+    _bare = stmt.value if isinstance(stmt.value, _HV) else None
+    if _ctor is None and _bare is None:
+        return None
+    if _bare is not None:
+        _bs = ctx.global_symbols.get(_bare.name.lower()) if _bare.name else None
+        if _bs is None or not getattr(_bs, 'is_array', False):
+            return None   # not an array name → not positionally aligned
     if sym is not None and (sym.is_common or sym.is_equivalence
                             or sym.is_dummy or sym.is_allocatable
                             or sym.is_f90_pointer):
         return None   # aliasing / runtime-only extents → not raw-writable
-    elems = stmt.value.elements
-    if len(elems) == 1 and isinstance(elems[0], HirImpliedDo):
-        return None
-    val_strs = []
-    for el in elems:
-        le = lower_expr(el, ctx)
-        if le is None:
+    if _ctor is not None:
+        elems = _ctor.elements
+        if len(elems) == 1 and isinstance(elems[0], HirImpliedDo):
             return None
-        val_strs.append(le.render() if hasattr(le, 'render') else str(le))
     extents = list(_ct.extents)
     lbs = list(_ct.lower_bounds or (["1"] * len(extents)))
     base = CppMethodCall(target=CppVariableRef(name=sname), method="data")
-    call_args = [
+    _hdr = [
         base,
         CppLiteral(value="{" + ", ".join(extents) + "}"),
         CppLiteral(value="{" + ", ".join(lbs) + "}"),
         CppLiteral(value="{" + lo_s + "}"),
         CppLiteral(value="{" + hi_s + "}"),
         CppLiteral(value="{" + step_s + "}"),
+    ]
+    if _bare is not None:
+        # Bare array variable: pass it whole.  The runtime has an
+        # element-type overload taking any ``_has_to_arr`` operand, which
+        # reads it in the walker's own (column-major positional) order — the
+        # same order the conforming section has.
+        _rhs = lower_expr(_bare, ctx)
+        if _rhs is None:
+            return None
+        return [CppExprStmt(expr_obj=CppFunctionCall(
+            name=_rn("raw_array_slice_write"), args=_hdr + [_rhs]))]
+    val_strs = []
+    for el in elems:
+        le = lower_expr(el, ctx)
+        if le is None:
+            return None
+        val_strs.append(le.render() if hasattr(le, 'render') else str(le))
+    call_args = _hdr + [
         CppLiteral(value="{" + ", ".join(val_strs) + "}"),
     ]
     return [CppExprStmt(expr_obj=CppFunctionCall(
@@ -807,8 +838,17 @@ def _lower_nonstring_substring_assign(stmt: HirAssignment, tgt: HirSubstringRef,
     # to every element — audit round 12 F3).  Emit an element loop over the
     # stride.  Array-constructor / arr RHS with a step falls through to the
     # strided runtime write; only the scalar broadcast needs this loop.
-    from src.hir.nodes import HirArrayConstructor
-    if step_s is not None and not isinstance(stmt.value, HirArrayConstructor):
+    #
+    # The bare-array-variable rhs (``A(1:9:2) = B``) is EXCLUDED from the
+    # scalar loop for the same reason the constructor is: broadcasting an
+    # array to one element is not what the statement means, and the runtime's
+    # positional walker has an overload for it.  Routing happens below, next
+    # to the constructor's, once ``mod`` is in scope.
+    from src.hir.nodes import HirArrayConstructor, HirVariable as _HirVarStrided
+    _strided_arr_rhs = (step_s is not None
+                        and isinstance(stmt.value, _HirVarStrided))
+    if step_s is not None and not isinstance(
+            stmt.value, (HirArrayConstructor, _HirVarStrided)):
         _sv = lower_expr(stmt.value, ctx)
         if _sv is None:
             return None
@@ -847,11 +887,16 @@ def _lower_nonstring_substring_assign(stmt: HirAssignment, tgt: HirSubstringRef,
     #   f2c::arr<T,1> _c{1,2,3,4,5};
     #   for (_lv_st = lo, _lv_ck = 1; <dir cond>; _lv_st += step, ++_lv_ck)
     #       a(_lv_st) = _c(_lv_ck);
-    from src.hir.nodes import HirArrayConstructor
+    from src.hir.nodes import HirArrayConstructor, HirVariable as _HirVarStrided
+    # A STRIDED section write takes the positional runtime walker for either
+    # rhs the walker can express: an array constructor, or a whole array
+    # VARIABLE (``A(1:9:2) = B``).  Both are positionally aligned with the
+    # section, so the walker's own column-major order is the section's.
+    if step_s is not None and isinstance(
+            stmt.value, (HirArrayConstructor, _HirVarStrided)):
+        return _lower_strided_ctor_write_1d(
+            stmt, ctx, sym, sname, mod, lo_s, hi_s, step_s)
     if isinstance(stmt.value, HirArrayConstructor):
-        if step_s is not None:
-            return _lower_strided_ctor_write_1d(
-                stmt, ctx, sym, sname, mod, lo_s, hi_s, step_s)
         ctor_val = lower_expr(stmt.value, ctx)
         if ctor_val is not None:
             _rng = (CppSliceRange(lo=lo_s, hi=hi_s, step=step_s)
@@ -1131,7 +1176,17 @@ def _lower_external_array_slice_assign(
         return None
     extents = [str(e) for e in (cat.extents or [])]
     lbs = [str(b) for b in (cat.lower_bounds or (["1"] * len(extents)))]
-    base = CppVariableRef(name=info["name"], module_name=info["module"])
+    # A raw C array's name decays to a pointer, so the runtime's ``T* base``
+    # takes it directly; a ``f2c::farrs`` is a class and does not decay, so it
+    # hands over ``.data()`` — the same pointer.  The spelling follows the
+    # DECLARATION, and the declaration's authority is the one predicate that
+    # decides it (``type_mapping.module_array_is_farrs``; its readers are
+    # ``expr_hir.is_bare_array_view`` and every site that needs the buffer).
+    from src.type_mapping import module_array_is_farrs as _is_farrs
+    base: CppExpression = CppVariableRef(name=info["name"],
+                                         module_name=info["module"])
+    if _is_farrs(info.get("cpp_type")):
+        base = CppMethodCall(target=base, method="data")
     lo_s = lo.render() if hasattr(lo, 'render') else str(lo)
     hi_s = hi.render() if hasattr(hi, 'render') else str(hi)
     if is_descriptor_view(cat):
@@ -1449,7 +1504,7 @@ def _lower_descriptor_array_slice_assign(
         call = CppMethodCall(target=fill_target, method="fill", args=[val])
         return [CppExprStmt(expr_obj=call)]
     desc_target = CppSliceRef(name=name, module_name=module,
-                              slices=slice_args)
+                              slices=slice_args, descriptor_slice=True)
     return [CppExprStmt(expr_obj=CppBinaryOp(
         left=desc_target, op=" = ", right=val))]
 
@@ -1483,6 +1538,17 @@ def _lower_single_range_ctor_raw_write(
         lbs = list(ext_cat.lower_bounds or (["1"] * len(extents)))
         extern_base: CppExpression = CppVariableRef(
             name=ext_info["name"], module_name=ext_info["module"])
+        # A raw C array's NAME decays to its first element, so the runtime's
+        # ``T* base`` parameter takes it directly.  A ``f2c::farrs`` is a
+        # CLASS, not an array: it does not decay, and handing the object to a
+        # ``T*`` parameter does not compile.  It carries ``data()``, which is
+        # the same pointer the array name would have produced — so the
+        # spelling follows the DECLARATION, and the declaration's authority is
+        # the one predicate that decides it.
+        from src.type_mapping import module_array_is_farrs as _is_farrs
+        if _is_farrs(ext_cat):
+            extern_base = CppMethodCall(
+                target=extern_base, method="data")
         base = extern_base
     else:
         _ct = getattr(sym, 'cpp_type', None) if sym is not None else None
@@ -1625,9 +1691,76 @@ def _lower_array_slice_loops(tgt: HirArrayRef, range_indices: List[Any], stmt: H
     # ``.data()``) and for a bare external-module array (mangled symbol
     # base).  Multi-range sections (the constructor fills a 2-D+ block) and
     # non-constructor RHS keep the generic loop below.
+    # HIR node types used by the section fast path.  Imported here because
+    # the names are otherwise bound much later in this function.
+    from src.hir.nodes import (HirVariable as _HirVar2,
+                               HirArrayRef as _HirRef2,
+                               HirArrayConstructor as _HirCtor2)
+    # ── Multi-range section: ONE section assignment, not a nested loop ──
+    # ``A(2:4, 3:5) = 0`` / ``= B(1:3, 1:3)`` reads the way Fortran reads.
+    # The brace overloads on ``f2c::arr``/``farrs_view`` return a WRITABLE
+    # section (runtime ``arrs_section``: an affine map over the same storage),
+    # so the statement becomes one assignment into the caller's array instead
+    # of an element-by-element walk.
+    #
+    # Guarded narrowly, because a wrong section offset would be a VALUE bug
+    # that a compile-clean build cannot catch:
+    #   * at least two ranged dims (the 1-D case already lowers to a single
+    #     assignment and has its own tests);
+    #   * a scalar RHS, or a bare array VARIABLE.  Any other RHS keeps the
+    #     loop, which evaluates it per element — the hoisting machinery there
+    #     exists for exactly that;
+    #   * no step on any ranged dim: a strided section is 0 sites in every
+    #     corpus and the runtime slice ignores a step on the 1-D path.
+    # Left alone: the bare external-module branch (a raw C array has no brace
+    # notation) and the descriptor branch, both handled earlier.
+    _sec_ok = (len(range_indices) >= 2
+               and not is_bare
+               and not any(len(ri) > 2 and ri[2] for _, ri in range_indices)
+               and not isinstance(stmt.value, _HirCtor2))
+    if _sec_ok:
+        _v = stmt.value
+        if isinstance(_v, _HirVar2):
+            # A bare array name: the whole array, positionally aligned with
+            # the section — no index shifting involved.
+            _vs = ctx.global_symbols.get(_v.name.lower()) if _v.name else None
+            _sec_ok = bool(_vs is not None and getattr(_vs, 'is_array', False))
+        elif isinstance(_v, _HirRef2):
+            # A SUBSCRIPTED array RHS (``A(1:2,3:4) = B(2:3,1:2)``).  An
+            # earlier version kept the loop here on the stated ground that "an
+            # unshifted single assignment reads the wrong elements".  That was
+            # true of the emission it was written against, not of this one:
+            # each side now lowers to its OWN section object (runtime
+            # ``arrs_section``: an affine map holding that side's own offset,
+            # step and count), so the shift the loop computed per dimension is
+            # carried by the section itself.  Measured against gfortran on the
+            # shapes tests/unit/test_section_rhs_keeps_its_lower_bound.py
+            # records (column offset, row offset, cross-dim, zero offset).
+            #
+            # Still guarded, because a section whose shape this path cannot
+            # express must keep the loop: every dimension of the RHS has to be
+            # a range or a fixed subscript, with NO step (a strided section is
+            # 0 sites in every corpus, and the runtime's 1-D slice ignores a
+            # step — see _lower_strided_ctor_write_1d), and the rank must
+            # match the target's (Fortran requires conformable shapes, so a
+            # mismatch means the parse is not what it looks like).
+            _rhs_idx = getattr(_v, 'indices', None) or []
+            _sec_ok = bool(
+                len(_rhs_idx) == len(range_indices)
+                and all(
+                    (not isinstance(_ri, (list, tuple)))
+                    or not (len(_ri) > 2 and _ri[2])
+                    for _ri in _rhs_idx))
+    if _sec_ok:
+        _lhs_expr = lower_expr(tgt, ctx)
+        _rhs_expr = lower_expr(_v, ctx)
+        if _lhs_expr is not None and _rhs_expr is not None:
+            return [CppExprStmt(expr_obj=CppBinaryOp(
+                left=_lhs_expr, op=" = ", right=_rhs_expr))]
+
     from src.hir.nodes import HirArrayConstructor
     if len(range_indices) == 1 \
-            and isinstance(stmt.value, HirArrayConstructor):
+            and isinstance(stmt.value, _HirCtor2):
         _raw = _lower_single_range_ctor_raw_write(
             tgt, tgt_name, range_indices, stmt, ctx, is_bare, ext_info,
             ext_cat)
@@ -1635,11 +1768,18 @@ def _lower_array_slice_loops(tgt: HirArrayRef, range_indices: List[Any], stmt: H
             return _raw
 
     # ``TypeGuard`` does not survive the intervening statements, so the
-    # bare-array branch is re-established here: the value is unchanged, and
-    # the extents/bounds below are only valid for that branch.
+    # record's type is re-narrowed here; the value is unchanged.
+    # The imported array's OWN declaration is the authority for a ':' dim's
+    # extent — the defining module stays native, so the per-unit symbol table
+    # has no dims for it.  Deliberately NOT gated on ``is_bare``: the record's
+    # cpp_type carries the same declaration extents whether the emitter
+    # declares the array as a bare C array or as ``f2c::farrs``, and the read
+    # path (``_lower_array_slice``) reads them off this same record.  Gating
+    # on ``is_bare`` made ':' collapse to the lower bound — one element
+    # written instead of the extent (gap_module_array_slice_bare).
     extents: List[str] = []
     lbs: List[str] = []
-    if is_bare and isinstance(ext_cat, CppArrayType):
+    if isinstance(ext_cat, CppArrayType):
         extents = list(ext_cat.extents or [])
         lbs = list(ext_cat.lower_bounds or [])
 
@@ -2506,7 +2646,16 @@ def _lower_external_row_col_slice(tgt: HirArrayRef, tgt_name: str, range_indices
         return None
     extents = [str(e) for e in (ext_cat.extents or [])]
     lbs = [str(b) for b in (ext_cat.lower_bounds or (["1"] * len(extents)))]
-    base = CppVariableRef(name=ext_info["name"], module_name=ext_info["module"])
+    # A raw C array's name decays to a pointer, so the runtime's ``T* base``
+    # takes it directly; a ``f2c::farrs`` is a class and does not decay, so it
+    # hands over ``.data()`` — the same pointer.  The spelling follows the
+    # declaration, and the declaration's authority is the one predicate that
+    # decides it (see expr_hir.is_bare_array_view, its reader).
+    from src.type_mapping import module_array_is_farrs as _is_farrs
+    base: CppExpression = CppVariableRef(name=ext_info["name"],
+                                         module_name=ext_info["module"])
+    if _is_farrs(ext_info.get("cpp_type")):
+        base = CppMethodCall(target=base, method="data")
     (ri, (lo_expr, hi_expr)) = range_indices[0]
     los: List[str] = []
     his: List[str] = []
@@ -3952,16 +4101,23 @@ def _lower_hir_data(stmt: HirDataStmt, hu: HirUnit, ctx: LowerContext) -> Option
             # by _lower_hir_stmt in lower_to_cppir.py — skip here
             continue
 
-        # ── Substring DATA: s4(lo:hi) /val/ → s4.write_substr(lo, hi, val) ──
+        # ── Substring DATA: s4(lo:hi) /val/ → s4({lo, hi}) = val ──
         if pair.target_substr_lo is not None and pair.target_substr_hi is not None:
             lo_expr = lower_expr(pair.target_substr_lo, ctx)
             hi_expr = lower_expr(pair.target_substr_hi, ctx)
             val_expr = lower_expr(pair.value, ctx)
             if lo_expr is not None and hi_expr is not None and val_expr is not None:
-                from src.cpp_ir.expressions import CppFunctionCall
-                stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
-                    name=f"{pair.target}.write_substr",
-                    args=[lo_expr, hi_expr, val_expr])))
+                from src.cpp_ir.expressions import (
+                    CppSliceRef as _CppSliceRef, CppSliceRange as _CppSliceRange,
+                    CppBinaryOp as _CppBinaryOp,
+                )
+                stmts.append(CppExprStmt(expr_obj=_CppBinaryOp(
+                    left=_CppSliceRef(
+                        name=pair.target,
+                        slices=[_CppSliceRange(kind="range",
+                                               lo=str(lo_expr.render()),
+                                               hi=str(hi_expr.render()))]),
+                    op=" = ", right=val_expr)))
             continue
 
         if pair.array_values:

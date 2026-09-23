@@ -6,6 +6,8 @@ Extracted from ``LowerToCppIRPass._lower_hir_decl`` and
 """
 
 from __future__ import annotations
+
+import dataclasses
 from typing import Dict, List, Optional, Tuple
 
 from src.cpp_ir.nodes import CppStatement, CppVarDecl

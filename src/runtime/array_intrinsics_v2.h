@@ -43,6 +43,19 @@ inline arr<T, N> conjg(const arr<T, N>& a) {
 template<typename T, int N>
 inline arr<T, N> dconjg(const arr<T, N>& a) { return conjg(a); }
 
+// The same generic forward the other array intrinsics carry (matmul,
+// transpose, abs): keyed on to_arr(), so a view or a section reaches the
+// arr implementation.  CONJG(section) is a real corpus site (claqz2),
+// where the section is a 1-D window of a complex row.
+template<typename A>
+inline auto conjg(const A& a) -> decltype(f2c::conjg(a.to_arr())) {
+    return f2c::conjg(a.to_arr());
+}
+template<typename A>
+inline auto dconjg(const A& a) -> decltype(f2c::dconjg(a.to_arr())) {
+    return f2c::dconjg(a.to_arr());
+}
+
 // ── Array-kind accepts ───────────────────────────────────────────
 // Every rank-1 array runtime class exposes data()/capacity(), so the
 // element-wise intrinsics below are written once over that shape instead
@@ -198,6 +211,15 @@ inline arr<T, 2> transpose(const arr<T, 2>& a) {
     Mat tm = am.transpose();
     arr<T, 2> r; r._data = Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(tm.data(), tm.size());
     r._dims = {static_cast<int>(tm.rows()), static_cast<int>(tm.cols())}; r._lb.fill(1); r._p = r._data.data(); return r;
+}
+
+// The generic forward, mirroring matmul's above: a dummy bound as a view
+// must reach the same intrinsic the arr form does.  SFINAE-bound to
+// operands exposing to_arr(), so the arr overload stays unambiguous.
+template<typename A>
+inline auto transpose(const A& a)
+    -> decltype(f2c::transpose(a.to_arr())) {
+    return f2c::transpose(a.to_arr());
 }
 
 // ── ANY / ALL / COUNT ───────────────────────────────────────────
@@ -458,7 +480,7 @@ inline arr<T, 1> pack(const arr<T, N>& a, const arr<L, N>& mask) {
     m._dims = mask.dims(); m._lb = mask._lb;
     m._data.resize((int)mask.capacity()); m._p = m._data.data();
     for (long long i = 0; i < (long long)mask.capacity(); ++i)
-        m._data.data()[i] = f2c_l4(mask.data()[i] ? -1 : 0);
+        m._data.data()[i] = f2c_l4(mask.data()[i] ? F2C_LOGICAL_TRUE_4 : 0);
     return pack(a, m);
 }
 
@@ -492,7 +514,7 @@ inline arr<T, N> unpack(const arr<T, 1>& vec, const arr<L, N>& mask,
     m._dims = mask.dims(); m._lb = mask._lb;
     m._data.resize((int)mask.capacity()); m._p = m._data.data();
     for (long long i = 0; i < (long long)mask.capacity(); ++i)
-        m._data.data()[i] = f2c_l4(mask.data()[i] ? -1 : 0);
+        m._data.data()[i] = f2c_l4(mask.data()[i] ? F2C_LOGICAL_TRUE_4 : 0);
     return unpack(vec, m, field);
 }
 

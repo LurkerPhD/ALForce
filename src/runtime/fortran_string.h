@@ -35,19 +35,169 @@ inline int fortran_str_compare(const char* a, size_t alen,
     return 0;
 }
 
-// ── Helper: resolve CHARACTER length (used by generated code) ──
-/// If ``hint`` is not -1, returns hint.  Otherwise computes the length
-/// of the null-terminated string at ``ptr`` via ``strlen``.
-inline f2c_i4 resolve_len(const char* ptr, f2c_i4 hint) noexcept {
-    return (hint != -1) ? hint : static_cast<f2c_i4>(std::strlen(ptr));
+// Convert the emitted brace notation to 1-based (lo, hi).  {lo, hi} where
+// hi == -1 means "to the end" — the emitter's spelling for an open upper
+// bound (``s(3:)`` → ``s({3, -1})``).  Shared by every string class's
+// ``operator()``, which exists once per class only because a braced-init-list
+// is not deduced (the same reason arr writes out one overload per arity).
+inline void substr_bounds(std::initializer_list<int> il, size_t cap,
+                          size_t& lo, size_t& hi) {
+    auto it = il.begin();
+    if (il.size() == 0) { lo = 1; hi = 0; return; }          // s() → empty
+    lo = (size_t)(it[0] < 1 ? 1 : it[0]);
+    int h = (il.size() >= 2) ? it[1] : it[0];
+    if (h < 0) { hi = cap; }                                  // -1 → to the end
+    else { hi = (size_t)h; }   // 0 is a REAL bound: s(1:0) is empty, not one char
+    if (hi > cap) hi = cap;
+    if (hi < lo) hi = lo - 1;                                 // empty
 }
 
+// ── Substring view: the Fortran section notation ``s(lo:hi)`` ──
+// One class serves every string type that exposes data()/len(): the emitted
+// business code writes the section the way Fortran writes it, and the SAME
+// object is both readable (``s(1:3) == 'abc'``) and writable
+// (``s(1:3) = 'abc'``), because Fortran's notation does not distinguish.
+// Owner is possibly const (a read through a const string).
+//
+// Semantics copied from the write_substr/substr members it replaces:
+//   read  — a window of the owner's storage, length hi-lo+1, space-padded
+//           by the comparison helpers (Fortran CHARACTER rules);
+//   write — at most (hi-lo+1) chars, the remainder of the range BLANKED
+//           (not left alone) — that is what Fortran's substring assignment
+//           does, and what the old write_substr did.
+template<size_t N> class fstring;   // forward: the proxy's assignment overloads
 // ── Forward declaration of fstring_view (defined after fstring<N>) ──
 class fstring_view;
 // fstring_dyn is defined after fstring_view; fstring_view declares an
 // assignment operator taking it (a local automatic-length CHARACTER
 // variable writing into an assumed-length CHARACTER array element).
 class fstring_dyn;
+
+template<typename S>
+class substr_proxy {
+public:
+    using owner = std::remove_const_t<S>;
+    substr_proxy(S& o, size_t lo, size_t hi) : _o(&o), _lo(lo), _hi(hi) {}
+    // A proxy from an array element's `arr(i)` is built the same way.
+
+    size_t size() const { return _hi >= _lo ? _hi - _lo + 1 : 0; }
+    size_t len() const { return size(); }
+    const char* data() const { return _o->data() + (_lo ? _lo - 1 : 0); }
+    size_t capacity() const { return size(); }
+    // Fortran CHARACTER surface: a section IS a CHARACTER of length
+    // ``size()``, and I/O needs both spellings.  ``capacity`` is the one
+    // the write path reads under an A edit descriptor (write.h's is_fstring
+    // branch), so a section can share that branch instead of falling
+    // through to the ``%s`` default — which passes the PROXY to printf and
+    // makes it read the object's own bytes as a C string (SIGSEGV; caught
+    // by ``inquire``/``len_trim``).
+
+    // The window as a string (reads a value, allocates nothing for <=15 chars).
+    std::string str() const { return std::string(data(), size()); }
+    operator std::string() const { return str(); }
+
+    // ── Assignment (the Fortran substring write) ──
+    substr_proxy& operator=(const char* s) {
+        write(s, s ? std::strlen(s) : 0);
+        return *this;
+    }
+    substr_proxy& operator=(const std::string& s) { write(s.data(), s.size()); return *this; }
+    template<size_t M>
+    substr_proxy& operator=(const fstring<M>& s) { write(s.data(), s.len()); return *this; }
+    substr_proxy& operator=(char c) {
+        if (size() == 0) return *this;
+        char* d = const_cast<char*>(_o->data()) + (_lo ? _lo - 1 : 0);
+        std::memset(d, ' ', size());
+        d[0] = c;
+        return *this;
+    }
+    substr_proxy& operator=(const substr_proxy& s) {
+        if (this == &s) return *this;
+        write(s.data(), s.size());
+        return *this;
+    }
+
+    // ── Comparison (Fortran space-padded CHARACTER rules) ──
+    friend bool operator==(const substr_proxy& p, const char* s) {
+        return s && fortran_str_compare(p.data(), p.size(), s, std::strlen(s)) == 0;
+    }
+    friend bool operator==(const char* s, const substr_proxy& p) { return p == s; }
+    friend bool operator!=(const substr_proxy& p, const char* s) { return !(p == s); }
+    friend bool operator!=(const char* s, const substr_proxy& p) { return !(p == s); }
+    friend bool operator==(const substr_proxy& p, const std::string& s) {
+        return fortran_str_compare(p.data(), p.size(), s.data(), s.size()) == 0;
+    }
+    friend bool operator==(const std::string& s, const substr_proxy& p) { return p == s; }
+    friend bool operator!=(const substr_proxy& p, const std::string& s) { return !(p == s); }
+    friend bool operator!=(const std::string& s, const substr_proxy& p) { return !(p == s); }
+    template<size_t M>
+    friend bool operator==(const substr_proxy& p, const fstring<M>& s) {
+        return fortran_str_compare(p.data(), p.size(), s.data(), s.len()) == 0;
+    }
+    template<size_t M>
+    friend bool operator==(const fstring<M>& s, const substr_proxy& p) { return p == s; }
+    template<size_t M>
+    friend bool operator!=(const substr_proxy& p, const fstring<M>& s) { return !(p == s); }
+    template<size_t M>
+    friend bool operator!=(const fstring<M>& s, const substr_proxy& p) { return !(p == s); }
+    friend bool operator<(const substr_proxy& p, const char* s) {
+        return fortran_str_compare(p.data(), p.size(), s, std::strlen(s)) < 0;
+    }
+    friend bool operator>(const substr_proxy& p, const char* s) {
+        return fortran_str_compare(p.data(), p.size(), s, std::strlen(s)) > 0;
+    }
+    friend bool operator<=(const substr_proxy& p, const char* s) {
+        return fortran_str_compare(p.data(), p.size(), s, std::strlen(s)) <= 0;
+    }
+    friend bool operator>=(const substr_proxy& p, const char* s) {
+        return fortran_str_compare(p.data(), p.size(), s, std::strlen(s)) >= 0;
+    }
+    // Two substrings compared to each other (s(1:3) == t(2:4)).  The owner
+    // type is matched by a DETECTOR, not by ``owner``: a section of a
+    // CHARACTER(80) and one of an assumed-length CHARACTER are different
+    // ``substr_proxy<S>`` instantiations, and the source compares them
+    // freely (``tcard(1:4) /= card(1:4)``) — keying on the same S would leave
+    // that case with no viable overload, and pairing an S-specific overload
+    // with the generic one makes the same-owner case ambiguous.
+    template<typename Q>
+    friend bool operator==(const substr_proxy& p, const substr_proxy<Q>& q) {
+        return fortran_str_compare(p.data(), p.size(), q.data(), q.size()) == 0;
+    }
+    template<typename Q>
+    friend bool operator!=(const substr_proxy& p, const substr_proxy<Q>& q) { return !(p == q); }
+    // A single character: Fortran compares it space-padded, so ``card(i:i)
+    // == ACHAR(9)`` is true only when the one-character window IS that
+    // character.  fstring_view::operator() yields a char for exactly this
+    // comparison (see the note there), so the proxy must accept one.
+    friend bool operator==(const substr_proxy& p, char c) {
+        return p.size() >= 1 && fortran_str_compare(p.data(), p.size(), &c, 1) == 0;
+    }
+    friend bool operator==(char c, const substr_proxy& p) { return p == c; }
+    friend bool operator!=(const substr_proxy& p, char c) { return !(p == c); }
+    friend bool operator!=(char c, const substr_proxy& p) { return !(p == c); }
+
+    // Declared here, defined after fstring_view (which is declared below):
+    // the proxy writes through to any Fortran string owner.
+    substr_proxy& operator=(const fstring_view& s);
+
+    // The window as a std::string — the shape concatenation works on, and
+    // what this class's predecessor (std::string substr) already produced.
+    static std::string join(const substr_proxy& a, const substr_proxy& b) {
+        return a.str() + b.str();
+    }
+
+private:
+    void write(const char* src, size_t n) {
+        size_t r = size();
+        if (r == 0) return;
+        char* d = const_cast<char*>(_o->data()) + (_lo ? _lo - 1 : 0);
+        size_t copy = n < r ? n : r;
+        if (copy) std::memmove(d, src, copy);
+        if (copy < r) std::memset(d + copy, ' ', r - copy);
+    }
+    S* _o;
+    size_t _lo, _hi;
+};
 
 // ── Fixed-length Fortran string ────────────────────────────────
 
@@ -138,6 +288,18 @@ public:
 
     char& at(size_t i) { return (*this)(i); }
     char  at(size_t i) const { return (*this)(i); }
+
+    // ── Section notation: s({lo, hi}) — the Fortran s(lo:hi) ──
+    // Readable and writable through the same proxy, exactly as in Fortran.
+    // One overload per class because a braced-init-list is not deduced.
+    substr_proxy<fstring<N>> operator()(std::initializer_list<int> il) {
+        size_t lo, hi; substr_bounds(il, N, lo, hi);
+        return substr_proxy<fstring<N>>(*this, lo, hi);
+    }
+    substr_proxy<const fstring<N>> operator()(std::initializer_list<int> il) const {
+        size_t lo, hi; substr_bounds(il, N, lo, hi);
+        return substr_proxy<const fstring<N>>(*this, lo, hi);
+    }
 
     // ── Substring: s(i:j) ──
     // Returns as std::string for convenience (Fortran substring is a value)
@@ -584,6 +746,12 @@ public:
         return data_[i - 1];
     }
 
+    // Section notation s({lo, hi}) — the Fortran s(lo:hi), read+write.
+    substr_proxy<fstring_view> operator()(std::initializer_list<int> il) {
+        size_t lo, hi; substr_bounds(il, len_, lo, hi);
+        return substr_proxy<fstring_view>(*this, lo, hi);
+    }
+
     // ── Bracket indexing (0-based, for assumed-size character arrays) ──
     // In CHARACTER*(*) arr(*), each element is len_ chars long.
     // operator[] returns a mutable view of the i-th element.
@@ -829,6 +997,12 @@ public:
 
     // 1-based indexing (Fortran convention)
     char& operator()(size_t i) { return data_[i - 1]; }
+
+    // Section notation s({lo, hi}) — the Fortran s(lo:hi), read+write.
+    substr_proxy<fstring_dyn> operator()(std::initializer_list<int> il) {
+        size_t lo, hi; substr_bounds(il, data_.size(), lo, hi);
+        return substr_proxy<fstring_dyn>(*this, lo, hi);
+    }
     char operator()(size_t i) const { return data_[i - 1]; }
 
     // 0-based indexing (generated-code compatibility)
@@ -1137,6 +1311,12 @@ public:
 
     // 1-based indexing (Fortran convention)
     char& operator()(size_t i) { return static_cast<char*>(data_)[i - 1]; }
+
+    // Section notation s({lo, hi}) — the Fortran s(lo:hi), read+write.
+    substr_proxy<fortran_char> operator()(std::initializer_list<int> il) {
+        size_t lo, hi; substr_bounds(il, len_, lo, hi);
+        return substr_proxy<fortran_char>(*this, lo, hi);
+    }
     char operator()(size_t i) const { return static_cast<const char*>(data_)[i - 1]; }
 
     // 0-based indexing (generated-code compatibility)
@@ -1732,7 +1912,7 @@ inline R len_trim(const common_ref<T>& s) {
 // state native ALLOCATE writes and DEALLOCATE resets (the same rule as
 // f2c::allocated(fortran_array), fortran_descriptor.h).
 inline f2c_l4 allocated(const fortran_char& s) {
-    return f2c_l4(s.data() != nullptr ? -1 : 0);
+    return f2c_l4(s.data() != nullptr ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
 // ── LEN() — Fortran LEN intrinsic ──
@@ -1777,6 +1957,19 @@ inline R len(const arr<fstring<N>, ND>&) {
 // length (gap_module_char_array_len_arg).
 template<typename R = f2c_i4, size_t N, size_t M>
 inline R len(const fstring<N> (&)[M]) {
+    return static_cast<R>(N);
+}
+// The same module array, declared as an inline-storage ``f2c::farrs`` (that
+// spelling replaced the bare C array for the compile-time shapes this
+// overload's predecessor covered).  LEN() is the ELEMENT length — a
+// compile-time template argument of the element type, so it is readable off
+// the type without touching the object.
+template<typename R = f2c_i4, size_t N, int... Spec>
+inline R len(const farrs<fstring<N>, Spec...>&) {
+    return static_cast<R>(N);
+}
+template<typename R = f2c_i4, size_t N, int... Spec>
+inline R len(const farrs_view<fstring<N>, Spec...>&) {
     return static_cast<R>(N);
 }
 template<typename R = f2c_i4>
@@ -2212,56 +2405,48 @@ inline std::string trim(const fstring<N>& s) {
     return std::string(s.data(), s.len_trim());
 }
 
-// ── Fortran space-padded comparison for substring operands ──
-// CHARACTER substring expressions lower to std::string.  The native
-// std::string comparison operators compare exact byte lengths and do NOT
-// pad the shorter operand with spaces the way Fortran CHARACTER
-// comparison does.  These helpers apply the same padding rule as
-// fstring::operator==(const char*), and accept any mix of std::string,
-// C string literal, and fstring<N> operands.
-struct str_buf {
-    const char* data;
-    size_t len;
-};
-inline str_buf as_str_buf(const std::string& s) { return {s.data(), s.size()}; }
-inline str_buf as_str_buf(const char* s) {
-    return s ? str_buf{s, std::strlen(s)} : str_buf{"", 0};
-}
-inline str_buf as_str_buf(const char& c) { return {&c, 1}; }
-inline str_buf as_str_buf(const fstring_view& s) { return {s.data(), s.len()}; }
-inline str_buf as_str_buf(const fstring_dyn& s) { return {s.data(), s.len()}; }
-inline str_buf as_str_buf(const fortran_char& s) { return {s.data(), s.len()}; }
-template<size_t N>
-inline str_buf as_str_buf(const fstring<N>& s) { return {s.data(), N}; }
 
-template<typename A, typename B>
-inline bool str_eq(const A& a, const B& b) {
-    str_buf ab = as_str_buf(a), bb = as_str_buf(b);
-    return fortran_str_compare(ab.data, ab.len, bb.data, bb.len) == 0;
-}
-template<typename A, typename B>
-inline bool str_ne(const A& a, const B& b) {
-    return !str_eq(a, b);
-}
-template<typename A, typename B>
-inline bool str_lt(const A& a, const B& b) {
-    str_buf ab = as_str_buf(a), bb = as_str_buf(b);
-    return fortran_str_compare(ab.data, ab.len, bb.data, bb.len) < 0;
-}
-template<typename A, typename B>
-inline bool str_le(const A& a, const B& b) {
-    str_buf ab = as_str_buf(a), bb = as_str_buf(b);
-    return fortran_str_compare(ab.data, ab.len, bb.data, bb.len) <= 0;
-}
-template<typename A, typename B>
-inline bool str_gt(const A& a, const B& b) {
-    str_buf ab = as_str_buf(a), bb = as_str_buf(b);
-    return fortran_str_compare(ab.data, ab.len, bb.data, bb.len) > 0;
-}
-template<typename A, typename B>
-inline bool str_ge(const A& a, const B& b) {
-    str_buf ab = as_str_buf(a), bb = as_str_buf(b);
-    return fortran_str_compare(ab.data, ab.len, bb.data, bb.len) >= 0;
+
+// ── substr_proxy: the definitions that need a complete string type ──
+// The proxy is defined before every string class it wraps, so anything that
+// names one of those types in its BODY must be defined here, after them.
+// Giving a section the same operations its std::string predecessor had is
+// the point: the source writes ``a(1:2) // b(2:6)``, and the translated
+// line has to keep saying that.
+template<typename S>
+substr_proxy<S>& substr_proxy<S>::operator=(const fstring_view& s) {
+    write(s.data(), s.size());
+    return *this;
 }
 
+// Fortran ``//`` concatenation on a section.  The result is a VALUE (a new
+// string), which is what concatenation means.  Operands are matched by a
+// proxy DETECTOR rather than by owner type: a section of a CHARACTER(3) and
+// one of a CHARACTER(7) are different ``substr_proxy<S>`` instantiations,
+// and the source mixes them freely (``a(1:2) // c(2:6)``), so keying on S
+// would leave that case with no viable overload and make the same-owner case
+// ambiguous.
+template<typename X> struct _is_substr_proxy : std::false_type {};
+template<typename S> struct _is_substr_proxy<substr_proxy<S>> : std::true_type {};
+template<typename X>
+inline constexpr bool _is_substr_proxy_v = _is_substr_proxy<std::decay_t<X>>::value;
+
+// A proxy, or any string type convertible to std::string (fstring<N>,
+// fstring_view, fstring_dyn, std::string, a literal).
+template<typename X, typename = void>
+struct _is_strish : std::false_type {};
+template<typename X>
+struct _is_strish<X, std::void_t<decltype(std::string(std::declval<const X&>()))>>
+    : std::true_type {};
+template<typename X>
+inline constexpr bool _is_strish_v = _is_strish<std::decay_t<X>>::value;
+
+template<typename A, typename B,
+         std::enable_if_t<(_is_substr_proxy_v<A> || _is_strish_v<A>)
+                          && (_is_substr_proxy_v<B> || _is_strish_v<B>)
+                          && (_is_substr_proxy_v<A> || _is_substr_proxy_v<B>), int> = 0>
+inline std::string operator+(const A& a, const B& b) {
+    std::string lhs = std::string(a);
+    return lhs + std::string(b);
+}
 } // namespace f2c

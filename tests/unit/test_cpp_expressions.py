@@ -189,53 +189,53 @@ class TestStringLiteral:
 class TestSubstringRef:
     def test_full_range(self):
         e = CppSubstringRef(name="s", lo=CppLiteral(value="1"), hi=CppLiteral(value="3"))
-        assert e.render() == "s.substr(1, 3)"
+        assert e.render() == "s({1, 3})"
 
     def test_open_end(self):
         e = CppSubstringRef(name="s", lo=CppLiteral(value="2"))
-        assert e.render() == "s.substr_from(2)"
+        assert e.render() == "s({2, -1})"
 
     def test_open_start(self):
         e = CppSubstringRef(name="s", hi=CppLiteral(value="3"))
-        assert e.render() == "s.substr(1, 3)"
+        assert e.render() == "s({1, 3})"
 
     def test_open_start_uses_substr_from(self):
         # lo present → substr_from even for a "single char" access
         e = CppSubstringRef(name="s", lo=CppLiteral(value="1"))
-        assert e.render() == "s.substr_from(1)"
+        assert e.render() == "s({1, -1})"
 
     def test_char_array_slice(self):
         e = CppSubstringRef(name="arr", lo=CppLiteral(value="1"), hi=CppLiteral(value="2"),
                             is_char_array=True)
-        assert e.render() == "arr.slice({1, 2})"
+        assert e.render() == "arr({1, 2})"
 
     def test_char_array_slice_with_indices(self):
         e = CppSubstringRef(name="arr", lo=CppLiteral(value="1"), hi=CppLiteral(value="2"),
                             is_char_array=True, indices=[CppLiteral(value="1")])
-        assert e.render() == "arr(1).slice({1, 2})"
+        assert e.render() == "arr(1)({1, 2})"
 
     def test_keyword_name_escaped(self):
         e = CppSubstringRef(name="class", lo=CppLiteral(value="1"), hi=CppLiteral(value="2"))
-        assert e.render() == "class_.substr(1, 2)"
+        assert e.render() == "class_({1, 2})"
 
 
 class TestSubstringWrite:
     def test_write(self):
         e = CppSubstringWrite(name="s", lo=CppLiteral(value="1"), hi=CppLiteral(value="2"),
                               value=CppStringLiteral(value='"x"'))
-        assert e.render() == 's.write_substr(1, 2, "x")'
+        assert e.render() == 's({1, 2}) = "x"'
 
 
 class TestSliceRef:
     def test_render(self):
         e = CppSliceRef(name="a", slices=[CppSliceRange(lo="1", hi="3")])
-        assert e.render() == "a.slice(f2c::range{1, 3})"
+        assert e.render() == "a({1, 3})"
 
     def test_render_index_dim(self):
         # Scalar subscript → bare index on the mixed slice() overload.
         e = CppSliceRef(name="a", slices=[CppSliceRange(kind="index", lo="2"),
                                           CppSliceRange(lo="1", hi="3")])
-        assert e.render() == "a.slice(2, f2c::range{1, 3})"
+        assert e.render() == "a(2, {1, 3})"
 
     def test_render_strided(self):
         e = CppSliceRef(name="a", slices=[CppSliceRange(lo="1", hi="9", step="2")])

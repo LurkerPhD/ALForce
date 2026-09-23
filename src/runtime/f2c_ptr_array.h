@@ -56,6 +56,27 @@ struct ptr_array {
         return data_[i - 1];
     }
 
+    // Section notation over the pointer-array view: ``p({2, 3})`` is the
+    // Fortran ``p(2:3)``.  This type is what a POINTER/allocatable alias
+    // binds to, so the same section a real array accepts has to work here —
+    // the emitter writes braces for every array shape.  A section is a
+    // non-owning f2c::arr over the same storage, so it reads and writes the
+    // pointee exactly as ``p(i)`` does.
+    f2c::arr<T, 1> operator()(std::initializer_list<int> il) {
+        auto it = il.begin();
+        int lo = il.size() >= 1 ? it[0] : 1;
+        int hi = il.size() >= 2 ? it[1] : lo;
+        assert(lo >= 1 && hi <= size_);
+        return f2c::arr<T, 1>(data_ + (lo - 1), hi - lo + 1);
+    }
+    f2c::arr<T, 1> operator()(std::initializer_list<int> il) const {
+        auto it = il.begin();
+        int lo = il.size() >= 1 ? it[0] : 1;
+        int hi = il.size() >= 2 ? it[1] : lo;
+        assert(lo >= 1 && hi <= size_);
+        return f2c::arr<T, 1>(const_cast<T*>(data_ + (lo - 1)), hi - lo + 1);
+    }
+
     T* begin() { return data_; }
     T* end() { return data_ + size_; }
     const T* begin() const { return data_; }

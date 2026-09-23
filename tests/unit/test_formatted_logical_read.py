@@ -75,6 +75,7 @@ _PROBE = r"""
 #include "runtime/common.h"
 #include <cstdio>
 int main() {
+    std::printf("TRUE4=%d\n", (int)F2C_TRUE4.val);
     std::printf("scanf=%s\n",
                 f2c::fortran_format_to_scanf("(A10,L2)").c_str());
     FILE* f = std::fopen("blat.in", "w");
@@ -95,8 +96,9 @@ int main() {
         std::printf("t_flag=%d\n", (int)flag.val);
         auto r2 = f2c::read(5, "(A10,L2)");
         // 读第二条前先把 flag 置成 .TRUE.：否则 `F` 读出的 0 和"根本没被写过"
-        // 的初值 0 无法区分，断言就成了一条空样本。
-        flag = -1;
+        // 的初值 0 无法区分，断言就成了一条空样本。用运行库的规范 .TRUE.
+        // 而不是字面量 -1（那是 ifort 的位模式，gfortran 是 1）。
+        flag = F2C_TRUE4;
         r2, name, flag;
         std::printf("f_name=[%.10s]\n", name.data());
         std::printf("f_flag=%d\n", (int)flag.val);
@@ -110,7 +112,7 @@ int main() {
         r3, lg;
         std::printf("list_true=%d\n", (int)lg.val);
         auto r4 = f2c::read(5);
-        lg = -1;              // 同 test_a_false_flag 的理由：逼它真的覆写
+        lg = F2C_TRUE4;       // 同 test_a_false_flag 的理由：逼它真的覆写
         r4, lg;
         std::printf("list_false=%d\n", (int)lg.val);
     }
@@ -150,21 +152,24 @@ def test_l_keeps_its_width(probe):
 
 
 def test_a_true_flag_is_read_as_true(probe):
-    """红线：`T` 要读成 -1（Fortran `.TRUE.`），不是留在初值 0。
+    """红线：`T` 要读成 `.TRUE.`（规范值），不是留在初值 0。
 
     停在 0 就是 `ltestt` 一个字节都没被写过 —— 于是 17 个例程全部
     "WAS NOT TESTED"，Level-2 BLAS 的数值测试一个都没跑。
+
+    比对 `F2C_TRUE4` 而非字面量 `-1`：`.TRUE.` 的位模式按目标编译器不同
+    （gfortran = 1 / ifort = -1，两者都实测过）。
     """
-    assert probe["t_flag"] == "-1", (
-        f"输入是 'T'，flag={probe['t_flag']}（期望 -1）—— "
+    assert probe["t_flag"] == probe["TRUE4"], (
+        f"输入是 'T'，flag={probe['t_flag']}（期望 {probe['TRUE4']}）—— "
         "LOGICAL 在读侧没有分支，值根本没被写过")
 
 
 def test_a_false_flag_is_read_as_false(probe):
     """反向红线：`F` 要把预置的 `.TRUE.` **覆写**成 0。
 
-    探针在第二条记录前把 flag 置成 -1：`F` 读出 0 才说明真的写了值，否则
-    0 只是"从没被写过"的初值，测不出任何东西。
+    探针在第二条记录前把 flag 置成 `.TRUE.`：`F` 读出 0 才说明真的写了值，
+    否则 0 只是"从没被写过"的初值，测不出任何东西。
     """
     assert probe["f_flag"] == "0", (
         f"输入是 'F'，flag={probe['f_flag']}（期望 0）—— 预置的 .TRUE. 没被覆写")
@@ -184,9 +189,9 @@ def test_list_directed_logical_reads_true(probe):
     这条链末尾是 `n = fscanf(fp, "%s", (char*)&val)` —— LOGICAL 落到那里
     时，token 的原始字节（`'.'`=0x2E）会被当整数写进对象。
     """
-    assert probe["list_true"] == "-1", (
-        f"列表制导读 '.TRUE.' 得到 {probe['list_true']}（期望 -1）—— "
-        "LOGICAL 落到了 fscanf(\"%s\") 分支")
+    assert probe["list_true"] == probe["TRUE4"], (
+        f"列表制导读 '.TRUE.' 得到 {probe['list_true']}"
+        f"（期望 {probe['TRUE4']}）—— LOGICAL 落到了 fscanf(\"%s\") 分支")
 
 
 def test_list_directed_logical_reads_false(probe):

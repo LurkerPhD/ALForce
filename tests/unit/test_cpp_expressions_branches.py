@@ -17,6 +17,7 @@ from src.cpp_ir.expressions import (
 from src.cpp_ir.cpp_types import CppArrayType, CppStringType
 from src.lowering.expr_hir import elem_form_of
 from src.lowering.expr_hir import is_bare_array_view
+from src.type_mapping import module_array_is_farrs
 
 
 # ── f2c_arg width-widening edge cases ───────────────────────────
@@ -86,12 +87,12 @@ class TestSubstringEdges:
     def test_no_bounds_defaults_to_substr_from(self):
         # no lo, no hi → defaults through the lo branch (substr_from(1))
         e = CppSubstringRef(name="s", lo=None, hi=None)
-        assert e.render() == "s.substr_from(1)"
+        assert e.render() == "s({1, -1})"
 
     def test_open_start_only_hi(self):
         # hi present, lo absent
         e = CppSubstringRef(name="s", lo=None, hi=CppLiteral(value="3"))
-        assert e.render() == "s.substr(1, 3)"
+        assert e.render() == "s({1, 3})"
 
     def test_char_array_no_bounds(self):
         # is_char_array with no lo/hi → just the name
@@ -108,13 +109,13 @@ class TestSubstringEdges:
         # step defaults to None → slice, not slice_stride
         e = CppSubstringRef(name="arr", lo=CppLiteral(value="1"), hi=CppLiteral(value="5"),
                             is_char_array=True)
-        assert e.render() == "arr.slice({1, 5})"
+        assert e.render() == "arr({1, 5})"
 
     def test_char_array_with_indices(self):
         # An array that CARRIES its own lower bound (f2c::arr) → operator().
         e = CppSubstringRef(name="arr", lo=CppLiteral(value="1"), hi=CppLiteral(value="2"),
                             is_char_array=True, indices=[CppLiteral(value="1")])
-        assert e.render() == "arr(1).slice({1, 2})"
+        assert e.render() == "arr(1)({1, 2})"
 
     def test_assumed_size_char_array_with_indices(self):
         # ASSUMED-SIZE character array dummy (f2c::fstring_view): its ``[i]``
@@ -124,7 +125,7 @@ class TestSubstringEdges:
         e = CppSubstringRef(name="strings", lo=CppLiteral(value="1"), hi=CppLiteral(value="2"),
                             is_char_array=True, indices=[CppLiteral(value="1")],
                             elem_form=FLAT)
-        assert e.render() == "strings[(1) - 1].slice({1, 2})"
+        assert e.render() == "strings[(1) - 1]({1, 2})"
 
     def test_char_array_element_substr_uses_the_arrays_own_bound(self):
         # ``character(len=80), dimension(11:21) :: ftn`` — the runtime arr
@@ -133,7 +134,7 @@ class TestSubstringEdges:
         # every /funits/ unit name: T00-00-1A).
         e = CppSubstringRef(name="ftn", lo=CppLiteral(value="1"), hi=CppLiteral(value="4"),
                             indices=[CppLiteral(value="15")])
-        assert e.render() == "ftn(15).substr(1, 4)"
+        assert e.render() == "ftn(15)({1, 4})"
 
     def test_raw_array_element_substr_offsets_by_its_own_bound(self):
         # A raw C array (fixed-size member / external-module bare array) has
@@ -141,23 +142,23 @@ class TestSubstringEdges:
         e = CppSubstringRef(name="m", lo=CppLiteral(value="1"), hi=CppLiteral(value="4"),
                             indices=[CppLiteral(value="15")],
                             elem_form=FLAT, raw_array_lb="11")
-        assert e.render() == "m[(15) - 11].substr(1, 4)"
+        assert e.render() == "m[(15) - 11]({1, 4})"
 
 
 class TestSubstringWriteEdges:
     def test_default_bounds(self):
         e = CppSubstringWrite(name="s", value=CppLiteral(value='"x"'))
-        assert e.render() == 's.write_substr(1, 1, "x")'
+        assert e.render() == 's({1, 1}) = "x"'
 
     def test_with_indices(self):
         e = CppSubstringWrite(name="s", lo=CppLiteral(value="1"), hi=CppLiteral(value="2"),
                               value=CppLiteral(value='"y"'),
                               indices=[CppLiteral(value="2")])
-        assert e.render() == 's(2).write_substr(1, 2, "y")'
+        assert e.render() == 's(2)({1, 2}) = "y"'
 
     def test_no_value(self):
         e = CppSubstringWrite(name="s", lo=CppLiteral(value="1"), hi=CppLiteral(value="2"))
-        assert e.render() == "s.write_substr(1, 2, )"
+        assert e.render() == "s({1, 2}) = "
 
 
 # ── Slice / Row / Col nil index fallback ─────────────────────────
@@ -165,7 +166,7 @@ class TestSubstringWriteEdges:
 class TestSliceRowColEdges:
     def test_slice_empty(self):
         e = CppSliceRef(name="a")
-        assert e.render() == "a.slice()"
+        assert e.render() == "a()"
 
     def test_row_nil_index(self):
         e = CppRowRef(name="a")
@@ -203,7 +204,7 @@ class TestNilInnerEdges:
     def test_char_array_hi_without_lo(self):
         # is_char_array with only hi → lo defaults to "1" → slice({1, 3})
         e = CppSubstringRef(name="arr", hi=CppLiteral(value="3"), is_char_array=True)
-        assert e.render() == "arr.slice({1, 3})"
+        assert e.render() == "arr({1, 3})"
 
     def test_reinterpret_with_inner_non_void_target(self):
         e = CppReinterpretCast(target_type="f2c_r4*", inner=CppLiteral(value="p"))
@@ -218,18 +219,18 @@ class TestSafeNameShortCircuit:
 
     def test_substring_ref_explicit_safe_name(self):
         e = CppSubstringRef(name="s", safe_name="s_x", lo=CppLiteral(value="1"))
-        assert e.render() == "s_x.substr_from(1)"
+        assert e.render() == "s_x({1, -1})"
 
     def test_substring_write_explicit_safe_name(self):
         e = CppSubstringWrite(name="s", safe_name="s_x",
                               lo=CppLiteral(value="1"), hi=CppLiteral(value="2"),
                               value=CppLiteral(value='"z"'))
-        assert e.render() == 's_x.write_substr(1, 2, "z")'
+        assert e.render() == 's_x({1, 2}) = "z"'
 
     def test_slice_ref_explicit_safe_name(self):
         e = CppSliceRef(name="a", safe_name="a_x",
                         slices=[CppSliceRange(lo="1", hi="2")])
-        assert e.render() == "a_x.slice(f2c::range{1, 2})"
+        assert e.render() == "a_x({1, 2})"
 
     def test_row_ref_explicit_safe_name(self):
         e = CppRowRef(name="a", safe_name="a_x", row_index=CppLiteral(value="2"))
@@ -310,11 +311,25 @@ class TestElemFormIsDerived:
         # f2c::arr, which DOES have operator().  That is exactly why the old
         # shape-based inference broke 28 cases, and why the module fact is
         # the caller's to state.
+        #
+        # A LITERAL-extent module array is no longer a bare C array: the
+        # emitter declares it ``f2c::farrs`` (inline storage, same bytes), so
+        # it keeps the readable interface and is NOT a bare view
+        # (type_mapping.module_array_is_farrs is the authority).
         cat = CppArrayType(element_type=CppStringType(length=8),
                            extents=["31"], lower_bounds=["1"])
-        assert is_bare_array_view(cat) is True
+        assert module_array_is_farrs(cat) is True
+        assert is_bare_array_view(cat) is False
         assert elem_form_of(cat) == OP_CALL                    # local f2c::arr
-        assert elem_form_of(cat, module_array=True) == FLAT     # extern T n[N]
+        assert elem_form_of(cat, module_array=True) == OP_CALL  # f2c::farrs
+        # A NON-literal extent has no template argument to hold it, so it
+        # stays a raw C array — and THAT is the shape where the bare view
+        # (``extern T n[N]``, no members) still applies.
+        cat_dyn = CppArrayType(element_type=CppStringType(length=8),
+                               extents=["n"], lower_bounds=["1"])
+        assert module_array_is_farrs(cat_dyn) is False
+        assert is_bare_array_view(cat_dyn) is True
+        assert elem_form_of(cat_dyn, module_array=True) == FLAT
 
     def test_assumed_size_is_flat(self):
         assert elem_form_of(None, assumed_size=True) == FLAT
@@ -330,8 +345,8 @@ class TestElemFormIsDerived:
                                hi=CppLiteral(value="4"),
                                indices=[CppLiteral(value="15")],
                                elem_form=FLAT)
-        assert op.render() == "ftn(15).substr(1, 4)"
-        assert flat.render() == "ftn[(15) - 1].substr(1, 4)"
+        assert op.render() == "ftn(15)({1, 4})"
+        assert flat.render() == "ftn[(15) - 1]({1, 4})"
         assert op.render() != flat.render()
 
     def test_read_and_write_agree_on_the_form(self):
@@ -341,4 +356,4 @@ class TestElemFormIsDerived:
                               hi=CppLiteral(value="2"),
                               value=CppLiteral(value='"y"'),
                               indices=[CppLiteral(value="2")], elem_form=FLAT)
-        assert w.render() == 's[(2) - 1].write_substr(1, 2, "y")'
+        assert w.render() == 's[(2) - 1]({1, 2}) = "y"'

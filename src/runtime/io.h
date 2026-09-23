@@ -2147,7 +2147,7 @@ struct read_builder {
                             _t = (_c == 'T' || _c == 't');
                             break;
                         }
-                        val = static_cast<T>(_t ? -1 : 0);
+                        val = static_cast<T>(_t ? F2C_LOGICAL_TRUE_4 : 0);
                         n = 1;
                         _record_offset += w;
                     } else if constexpr (std::is_integral_v<T>) {
@@ -2414,7 +2414,7 @@ struct read_builder {
                 if (read_list_token(fp, tok, sizeof(tok))) {
                     const char* q = tok;
                     while (*q == ' ' || *q == '.') ++q;
-                    val = static_cast<T>((*q == 'T' || *q == 't') ? -1 : 0);
+                    val = static_cast<T>((*q == 'T' || *q == 't') ? F2C_LOGICAL_TRUE_4 : 0);
                     n = 1;
                 }
             } else if constexpr (std::is_same_v<T, f2c_i4>

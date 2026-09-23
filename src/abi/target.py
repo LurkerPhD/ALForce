@@ -30,6 +30,15 @@ CXX_KEYWORDS: FrozenSet[str] = frozenset({
     "xor_eq", "override", "final", "import", "module", "requires",
     "concept", "consteval", "constinit", "co_await", "co_return",
     "co_yield", "char8_t", "char16_t", "char32_t",
+    # Global constants the generated code itself references (the ABI-domain
+    # LOGICAL literals defined in the runtime).  A Fortran name that collides
+    # with one of these must be escaped, or `F2C_FALSE4` in a generated body
+    # would silently resolve to the constant instead of the variable.  Both
+    # spellings are listed: Fortran identifiers are case-insensitive and
+    # `safe_ident` callers pass either the source spelling (calling.py) or its
+    # lowercased form (decl_hir.py / unit_hir.py / equiv_hir.py).
+    "F2C_TRUE4", "F2C_TRUE8", "F2C_FALSE4", "F2C_FALSE8",
+    "f2c_true4", "f2c_true8", "f2c_false4", "f2c_false8",
 })
 
 # ── C standard library global function names ─────────────────────

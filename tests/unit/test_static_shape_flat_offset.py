@@ -1,36 +1,41 @@
-"""Statically-shaped array element access must emit a flat offset.
+"""A dummy whose shape is a compile-time fact is written the way Fortran is.
 
-R29-2.  perf record on the largest MYSTRAN deck, both binaries: the MITC
-shell-element family costs 5.43% of Fortran's instructions and 10.85% of
-ours (+5.4 points) against a total gap of 5.6% — that family is
-essentially the whole remaining difference, at identical IPC (4.06 vs
-4.02), so it is extra work rather than stalls.
-
-Mechanism, read off the generated code: ``EMG4/MITC_ADD_TO_B.cpp`` is six
-statements, each touching ``b(k, col, point)`` twice.  Every access runs
-the variadic ``operator()`` whose offset is computed by a loop over the
-rank with ``_lb[d]``/``_dims[d]`` member loads, while gfortran folds the
-same access to ``(k-1) + (col-1)*6 + (point-1)*36`` with immediate
-constants.  ``_dims``/``_lb`` are runtime members, so g++ cannot fold
-them.
-
-Measured on the real shape (B(6,48,4) dummy + TENSOR(3,3), the six
-statements of MITC_ADD_TO_B):
+R29-2 measured the problem this file guards: on the largest MYSTRAN deck the
+MITC shell-element family cost 5.43% of Fortran's instructions and 10.85% of
+ours (+5.4 points) against a total gap of 5.6% — essentially the whole
+remaining difference, at identical IPC, so extra work rather than stalls.
+``EMG4/MITC_ADD_TO_B.cpp`` was six statements each touching ``b(k, col,
+point)`` twice, every access running the variadic ``operator()`` whose offset
+loop reloads ``_lb[d]``/``_dims[d]``, where gfortran folds the same access to
+``(k-1) + (col-1)*6 + (point-1)*36`` with immediate constants.
 
     form A (variadic operator())   2.177B instructions  0.391B cycles
     form B (flat data()[base+k])   0.796B instructions  0.161B cycles
 
-2.7x / 2.4x, matching the 2.4x seen on mitc8_b_.  The flat form is
-provably identical when the extents are compile-time constants and every
-lower bound is 1: no index can go negative, so ``operator()``'s
-owning-only negative-index sink is unreachable, and its view path is
-exactly ``_p[idx]``.  Dummies (non-owning ``arr(T*, dims)`` views) are the
-common shape here.
+The fix is NOT the flat spelling.  It is to put the shape where the compiler
+can fold it: a dummy whose extents and lower bounds are all literals is bound
+as a LOCAL ``f2c::farrs_view<T, E..., L...>`` (abi.calling._arr_view_deref),
+whose ``operator()`` folds the offset to a constant.  Measured equal to a
+hand-written flat index, so ``B(i, j)`` is now both the readable AND the fast
+form and the flat spelling was retired for dummies.
 
-Pinned here:
-  1. a statically-shaped element access emits the flat form;
-  2. the flat and operator() forms agree on a real compiled program;
-  3. runtime-shaped arrays (extent depends on a variable) keep operator().
+What still separates the two forms is WHO may be subscripted that way, and
+that is what this file pins:
+
+  1. a dummy whose shape is a compile-time fact emits ``b(1, col, point)``
+     — no ``.data()[``, no flat arithmetic;
+  2. that access computes the same element as the flat form would (compiled
+     and run, so a wrong stride constant cannot pass by looking right);
+  3. a dummy whose shape is NOT a compile-time fact keeps the flat form —
+     it is bound as an ``f2c::arr`` reference whose extents are runtime
+     members, and writing ``B(i, j)`` there re-imports the 2.7x above;
+  4. the same for a constant-extent NUMERIC LOCAL, which is an ``f2c::arr``
+     (owning, with the negative-index/null sink) and is the shape of
+     tests/perf/perf_gauss2_complex.f — 2.8x, 7%->16% of the SOL9 deck.
+
+The predicate that decides 1 vs 3 is shared with the declaration builder
+(``abi.calling.farrs_view_spec``) rather than re-derived here, because the
+question "which shapes are readable AND free?" has exactly one answer.
 """
 
 from __future__ import annotations
@@ -55,7 +60,7 @@ def _run(cmd, **kw):
 
 # A statically-shaped dummy with unit lower bounds — the MITC kernel shape
 # (B(6,48,4) and TENSOR(3,3) are the real MYSTRAN declarations), plus a
-# runtime-shaped array that must NOT take the flat path.
+# runtime-shaped array that must NOT take the readable-subscript path.
 CASE = """\
       SUBROUTINE ADDT(B, POINT, COL, SCALAR, TENSOR, N, WORK)
       IMPLICIT NONE
@@ -88,38 +93,43 @@ def _generate(tmp: Path, tag: str = "flat") -> str:
     return out, "\n".join(p.read_text() for p in cpps)
 
 
-def test_static_shape_emits_flat_offset(tmp_path):
-    """A compile-time-shaped element access must fold to a flat offset.
+def test_static_shape_dummy_uses_fortran_subscripts(tmp_path):
+    """A compile-time-shaped dummy must emit ``b(1, col, point)``.
 
-    The flat form is what lets g++ compute ``(k-1) + (col-1)*6 +
-    (point-1)*36`` once, with immediate constants, instead of running the
-    variadic offset loop and loading ``_lb``/``_dims`` per access.
+    The declaration is a LOCAL ``f2c::farrs_view`` whose template extents
+    fold the offset to a constant, so this spelling costs what the flat
+    arithmetic did — while a reader no longer has to reconstruct the
+    column-major offset ``(k-1) + (col-1)*6 + (point-1)*36`` mentally.
     """
     out, code = _generate(tmp_path)
-    # The 3-D accesses must fold to a flat, constant-stride address:
-    #   b.data()[(point-1)*288 + (col-1)*6 + (1-1)]
-    # Every factor in that address has to be a literal, or g++ is back to
-    # loading _lb/_dims per access.
-    flat = [ln for ln in code.splitlines()
-            if re.search(r"\.data\(\)\[[^\]]*\+[^\]]*\]", ln)]
-    assert flat, (
-        "statically-shaped 3-D access did not fold to a flat subscript — "
-        "the variadic operator() loop is still emitted:\n"
+    # The dummy was bound as an inline view carrying its shape as template
+    # arguments.
+    view = [ln for ln in code.splitlines() if "farrs_view" in ln]
+    assert view, (
+        "the compile-time-shaped dummy was not bound as an inline view:\n"
+        + "\n".join(ln for ln in code.splitlines() if "_p_b" in ln or "_p_tensor" in ln))
+    assert any("6, 48, 4, 1, 1, 1" in ln for ln in view), (
+        "the view does not carry the declared shape as template arguments, so "
+        "nothing can fold the offset:\n" + "\n".join(view))
+
+    # ... and every access is written the way Fortran writes it.
+    accesses = [ln for ln in code.splitlines()
+                if re.search(r"\bb\(\s*1\s*,\s*col\s*,\s*point\s*\)", ln)]
+    assert accesses, (
+        "the statically-shaped dummy is not subscripted as b(1, col, point); "
+        "its accesses are:\n"
         + "\n".join(ln for ln in code.splitlines()
-                    if "b(" in ln or "tensor(" in ln))
-    assert any(re.search(r"\* *\(*48\)*", ln) for ln in flat), (
-        "the folded address lacks the outermost constant stride (48) — "
-        "an extent is still a runtime value:\n" + "\n".join(flat))
-    bad = [ln for ln in code.splitlines()
-           if re.search(r"\bB\d*\s*\(\s*1\s*,", ln)]
-    assert not bad, (
-        "3-D access still goes through operator() (offset loop + _lb/_dims "
-        "loads per access); the MITC kernels are 2.4x Fortran's cost "
-        "because of exactly this:\n" + "\n".join(bad))
+                    if "b(" in ln or "b[" in ln or "tensor" in ln))
+    flat = [ln for ln in code.splitlines()
+            if re.search(r"\.data\(\)\[", ln) or re.search(r"\bb\[", ln)]
+    assert not flat, (
+        "a compile-time-shaped dummy still carries the flat form — its shape "
+        "is a template argument now, so the flat spelling buys nothing and "
+        "only costs the reader:\n" + "\n".join(flat))
 
 
 def test_flat_and_operator_forms_agree(tmp_path):
-    """The folded access must compute the same element as operator().
+    """The readable access must compute the same element the flat form did.
 
     Compiles the generated unit and runs it against a small driver, so a
     wrong stride constant cannot pass by looking right.
@@ -159,27 +169,31 @@ int main() {
     got = r.stdout.split()
     # b[612] = 0.25 + 612 = 612.25, plus scalar*t(1,1) = 2.0*1.0 -> 614.25
     assert abs(float(got[0]) - 614.25) < 1e-9, (
-        f"folded access read the wrong element: {r.stdout!r} "
+        f"the folded access read the wrong element: {r.stdout!r} "
         "(expected 614.250000 at flat index 612)")
     assert abs(float(got[1]) - 614.25) < 1e-9
 
 
 def test_runtime_extent_keeps_operator(tmp_path):
-    """A runtime extent must keep operator() — folding it REGRESSED.
+    """A runtime extent keeps ``operator()`` — folding it measured as a LOSS.
 
-    Relaxing the gate to "the extents before the last must be constant" is
-    arithmetically sound (a trailing runtime extent enters only the bounds,
-    never the addressing) and the synthetic microbenchmark confirmed the
-    flat form is 28% cheaper on that shape.  At corpus scale it still lost:
+    ``B(6,N)`` cannot be an inline view: ``N`` is a dummy, not a compile-time
+    constant, so its declaration stays an ``f2c::arr`` (extents are runtime
+    members).  That is also why it must keep ``operator()`` — relaxing the
+    fold to "the extents before the last must be constant" is arithmetically
+    sound (a trailing runtime extent enters only the bounds, never the
+    addressing) and the synthetic microbenchmark confirmed the flat form is
+    28% cheaper on that shape, yet at corpus scale it still lost:
 
         interleaved A/B, MYSTRAN 485 decks, CPU seconds
             all_pass (c10a733e)   46.543   47.529
             strict fold (R29-2)   45.916   47.226
             relaxed fold (R29-2b) 46.895   48.785
 
-    So the strict condition stands and this test pins it: only a fully
-    known shape folds, and anything reading a non-PARAMETER symbol keeps
-    operator() (which also carries the runtime bounds).
+    So ``B(i, j)`` here is NOT the readable-subscript path (that one is for
+    dummies whose shape is a compile-time fact).  It is ``operator()`` on an
+    ``f2c::arr`` — which happens to spell the same, and this test pins that
+    it stays that way rather than being folded to ``.data()[``.
     """
     src = tmp_path / "rtext.f90"
     src.write_text("""\
@@ -200,17 +214,64 @@ def test_runtime_extent_keeps_operator(tmp_path):
               str(src), "-o", str(out)])
     assert r.returncode == 0, r.stderr[-1500:]
     code = "\n".join(p.read_text() for p in out.rglob("*.cpp"))
+    view = [ln for ln in code.splitlines() if "farrs_view" in ln]
+    assert not view, (
+        "B(6,N) has a runtime extent, so it cannot be an inline view — its "
+        "extents are runtime members:\n" + "\n".join(view))
     assert [ln for ln in code.splitlines() if re.search(r"\bb\(i, j\)", ln)], (
-        "B(6,N) with a runtime extent was folded; that relaxation measured "
-        "as a regression at corpus scale (see the docstring):\n"
-        + "\n".join(ln for ln in code.splitlines() if "b(" in ln.lower()))
+        "the runtime-shaped dummy lost operator(); its accesses are:\n"
+        + "\n".join(ln for ln in code.splitlines() if "b(" in ln.lower()
+                    or "b[" in ln.lower()))
+    folded = [ln for ln in code.splitlines()
+              if re.search(r"\bb\.data\(\)\[", ln)]
+    assert not folded, (
+        "a runtime extent was folded to a flat .data()[…]; that relaxation "
+        "measured as a regression at corpus scale (see the docstring):\n"
+        + "\n".join(folded))
+
+
+def test_constant_extent_numeric_local_keeps_flat_form(tmp_path):
+    """A constant-extent numeric LOCAL must keep the flat ``[]`` form.
+
+    The READABLE-subscript path is for DUMMIES only, because a dummy with a
+    compile-time shape is bound as an inline view.  A local is still an
+    owning ``f2c::arr`` — its extents live in runtime members (along with
+    ``_lb``/``_owns``) and g++ cannot fold those, which is exactly the
+    measured 2.8x on the STATIC local ``f2c::arr<f2c_c16,2> DA`` of
+    tests/perf/perf_gauss2_complex.f (SOL9: 7% -> 16% of the deck).
+    """
+    src = tmp_path / "local.f90"
+    src.write_text("""\
+      SUBROUTINE LOC(N)
+      IMPLICIT NONE
+      INTEGER N
+      REAL*8 :: DA(6,8)
+      INTEGER I, J
+      DO J = 1, 8
+        DO I = 1, 6
+          DA(I,J) = 0.0D0
+        ENDDO
+      ENDDO
+      END
+""")
+    out = tmp_path / "o_local"
+    r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
+              str(src), "-o", str(out)])
+    assert r.returncode == 0, r.stderr[-1500:]
+    code = "\n".join(p.read_text() for p in out.rglob("*.cpp"))
+    assert [ln for ln in code.splitlines() if re.search(r"\bda\[", ln)], (
+        "a constant-extent numeric local was converted to da(i, j); it is an "
+        "f2c::arr whose extents are runtime members, and the flat form is "
+        "worth 2.7-2.9x there (perf_gauss2_complex):\n"
+        + "\n".join(ln for ln in code.splitlines() if "da" in ln.lower()))
 
 
 def test_double_index_keeps_operator(tmp_path):
-    """A double-valued MAX/MIN index must keep operator().
+    """A double-valued MAX/MIN index must not be folded to a raw ``[]``.
 
-    operator() takes int, so it truncates the fraction; a raw [] on
-    data() would not, and would address a different element
+    The readable path takes Fortran subscripts through ``operator()``, whose
+    int parameter truncates a double the way a raw ``[]`` on data() would
+    NOT — a raw index would address a different element
     (gap_arpack_lanczos_mij).
     """
     src = tmp_path / "dbl.f90"
@@ -232,3 +293,4 @@ def test_double_index_keeps_operator(tmp_path):
         "a double-valued MAX/MIN index was folded to a raw [] on data(), "
         "which does not truncate the way operator()'s int parameter does:\n"
         + "\n".join(lines))
+

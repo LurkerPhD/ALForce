@@ -4,9 +4,6 @@
   "to": "clang++",
   "_cpp_std": "From the TARGET driver.",
   "cpp_std": "-std=c++17",
-  "runtime_flags": [
-    "-fno-strict-aliasing"
-  ],
   "defines": [
     "-DF2C_COMPILER_GFORTRAN",
     "-DF2C_ABI_GFORTRAN",

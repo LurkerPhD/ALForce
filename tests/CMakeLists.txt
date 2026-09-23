@@ -31,6 +31,11 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # DeepF2C's void* ABI fundamentally relies on type-punning.
 # Strict aliasing breaks this pattern - disable it at all optimization levels.
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-strict-aliasing")
+# Fortran INTEGER + - * wrap around (two's-complement); C++ signed overflow is
+# UB, so gcc may rewrite `a - b < 0` into `a < b` when it cannot prove the
+# operands non-overflowing — changing the branch an arithmetic IF takes.
+# Same flag the corpora's g++ driver table carries in runtime_flags.
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fwrapv")
 # g++ distributes runtime-bounded zero loops into memset calls; keep the e2e
 # C++ codegen on the same flags as the NASTRAN release build.
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-tree-loop-distribute-patterns")

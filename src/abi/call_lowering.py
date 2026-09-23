@@ -37,10 +37,17 @@ def pack_descriptor_slice(arg_expr: CppExpression) -> CppExpression:
     so ``f2c_arg`` can hand its data buffer to the callee (mirror of the
     ``f2c::arr`` slice_proxy path, which already exposes ``data()``).
     ``raw_array`` slices return a contiguous ``f2c::arr`` already and are
-    left untouched, as are all non-slice expressions.
+    left untouched, as are all non-slice expressions.  So is an explicit-shape
+    module array's section, whether the emitter declares the array as a bare C
+    array (``raw_array``, a contiguous ``f2c::arr``) or as ``f2c::farrs``
+    (inline storage — a contiguous section is a NON-OWNING view with
+    ``data()``): only a NATIVE descriptor's section is a ``slice_view`` that
+    needs materializing, which is what ``descriptor_slice`` marks.  Keying on
+    ``module_name`` instead copied the ``farrs`` view too, so the callee's
+    write-back landed in the temporary and was discarded
+    (gap_module_array_slice_out_arg).
     """
-    if isinstance(arg_expr, CppSliceRef) and arg_expr.module_name \
-            and not arg_expr.raw_array:
+    if isinstance(arg_expr, CppSliceRef) and arg_expr.descriptor_slice:
         return CppMethodCall(target=arg_expr, method="to_arr", args=[])
     return arg_expr
 
@@ -340,11 +347,11 @@ def _wrap_char_star_lvalue(arg_expr: CppExpression, ea: object,
     if char_len > 0:
         # Fixed-length callee dummy (CHARACTER(n)): pass the declared
         # length; CHARACTER*(*) callee dummies receive the element length
-        # so resolve_len uses the correct stride.
+        # as the callee's hidden-length ABI slot.
         second_arg = CppLiteral(value=str(char_len))
     elif _is_simple_var(ea) and isinstance(arg_expr, CppVariableRef):
         # Assumed-length actual: only the runtime length is known — pass the
-        # view's .size() so the callee's resolve_len restores the length.
+        # view's .size() as the callee's hidden-length ABI slot.
         second_arg = CppFunctionCall(
             name=f"{arg_expr.safe_name}.size", args=[])
     elif _is_array_elem_var(ea):
@@ -352,7 +359,7 @@ def _wrap_char_star_lvalue(arg_expr: CppExpression, ea: object,
         # (CHARACTER(LEN=*) :: A(N) element) as the actual: its length is
         # a runtime value, not the compile-time 0 the classifier can
         # resolve — pass the ELEMENT VIEW's .size() (Fortran
-        # LEN(A(I))), so the callee's resolve_len restores it.  A true
+        # LEN(A(I))), as the callee's hidden-length ABI slot.  A true
         # CHARACTER(LEN=0) element yields .size() == 0, so the
         # empty-string case stays correct.
         second_arg = CppMethodCall(target=arg_expr, method="size", args=[])

@@ -12,6 +12,6 @@
   ],
   "_cpp_std": "The runtime uses C++17 inline variables.",
   "cpp_std": "-std=c++17",
-  "_runtime_flags": "Mandatory for the generated ABI: the void* ABI type-puns by design.",
-  "runtime_flags": ["-fno-strict-aliasing"]
+  "_runtime_flags": "Mandatory for the generated code: the void* ABI type-puns by design, and Fortran integer + - * wrap around (two's-complement) which C++ signed overflow makes undefined — without -fwrapv gcc rewrites `a - b < 0` into `a < b` when the operands cannot be proven non-overflowing, changing the branch an arithmetic IF takes (tests/e2e_single/gap_arith_if_overflow.f).",
+  "runtime_flags": ["-fno-strict-aliasing", "-fwrapv"]
 }

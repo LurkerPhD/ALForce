@@ -7,12 +7,12 @@ the C++ source text, given a type-to-string emitter function.
 """
 
 from dataclasses import dataclass, field, fields as dataclass_fields
-from typing import Optional, Callable, List, Any, TYPE_CHECKING
+from typing import Optional, Callable, List, Any, TYPE_CHECKING, TypeGuard
 
 from src.abi.names import (
     F2C_ARG_WRAPPER,
     default_int_type_name, default_logical_type_name,
-    default_real_type_name,
+    default_real_type_name, logical_literal_name,
     F2C_DOUBLE_CTOR,
 )
 from src.abi.target import DEFAULT_TARGET
@@ -186,10 +186,19 @@ class CppF2CArg(CppExpression):
         if self._is_integer_literal_expr(self.inner):
             ct = default_int_type_name(self.int_width)
             return f"{F2C_ARG_WRAPPER}({ct}({inner_str}))"
-        # LOGICAL literals lower to C++ bool (1 byte); widen to the file's
-        # LOGICAL type so the ABI temporary matches the Fortran dummy's
-        # storage — otherwise the callee reads uninitialized high bytes.
+        # LOGICAL literals lower to C++ bool (1 byte).  A BARE literal becomes
+        # the runtime's named constant (F2C_TRUE4 / F2C_FALSE4), a named static
+        # object rather than a temporary: it is what the callee receives by
+        # address, and it carries the target compiler's canonical .TRUE.
+        # pattern, so it agrees with every .TRUE. the runtime's own operators
+        # build.  Widening to the file's LOGICAL type instead (``f2c_l4(true)``)
+        # produced a value that only agreed with the width, not with the rest
+        # of the type; a COMPOSITE literal expression (``.NOT..TRUE.``) still
+        # goes through the constructor, which now also yields the canonical
+        # pattern.
         if self._is_logical_literal_expr(self.inner):
+            if self._is_bare_logical_literal(self.inner):
+                return f"{F2C_ARG_WRAPPER}({logical_literal_name(self.int_width, self.inner.value == 'true')})"
             ct = default_logical_type_name(self.int_width)
             return f"{F2C_ARG_WRAPPER}({ct}({inner_str}))"
         # A RELATIONAL expression is LOGICAL in Fortran but ``bool`` (1 byte)
@@ -261,6 +270,20 @@ class CppF2CArg(CppExpression):
         if isinstance(e, CppParenExpr):
             return cls._is_logical_literal_expr(e.inner)
         return False
+
+    @classmethod
+    def _is_bare_logical_literal(cls, e: Any) -> TypeGuard[CppLiteral]:
+        """True only for a literal with no operator over it.
+
+        A bare literal maps to a named constant; a composite (``!true``,
+        ``true && false``) is built by the runtime's overloads, which apply
+        the canonical pattern themselves.
+
+        Declared ``TypeGuard[CppLiteral]`` so the caller may read ``.value``
+        off the node it just tested: ``inner`` is Optional on the dataclass,
+        and a plain ``bool`` result would leave mypy unable to narrow it.
+        """
+        return isinstance(e, CppLiteral) and e.lit_type == "LOGICAL"
 
     # The operators whose C++ result is a plain ``bool`` — NOT an ``f2c_l4``.
     # Every spelling here is one ``_FORTRAN_OP_MAP`` (src/lowering/expr_hir.py)
@@ -656,18 +679,23 @@ class CppSubstringRef(CppNamedBase):
                         _nls = "0"
                     if _nhs is None:
                         _nhs = "0"
+                    # NOT ``({lo,hi,step})``: the 1-D ``arr::slice(range)``
+                    # path ignores a step, so a section notation here would
+                    # silently select the wrong elements.  Strided sections
+                    # are 0 in every corpus and move to the writable-view
+                    # runtime in #9, which is where the step becomes real.
                     return f"{prefix}.slice_stride({{{_nls}, {_nhs}, {step_s}}})"
                 if _nls is not None and _nhs is not None:
-                    return f"{prefix}.slice({{{_nls}, {_nhs}}})"
+                    return f"{prefix}({{{_nls}, {_nhs}}})"
                 if _nls is not None:
-                    return f"{prefix}.slice({{{_nls}, 0}})"
+                    return f"{prefix}({{{_nls}, 0}})"
                 if _nhs is not None:
-                    return f"{prefix}.slice({{0, {_nhs}}})"
+                    return f"{prefix}({{0, {_nhs}}})"
                 return prefix
             if lo_s and hi_s:
                 if self.step is not None and not is_one_literal(self.step):
                     return f"{prefix}.slice_stride({{{lo_s}, {hi_s}, {step_s}}})"
-                return f"{prefix}.slice({{{lo_s}, {hi_s}}})"
+                return f"{prefix}({{{lo_s}, {hi_s}}})"
             return prefix
         if self.address_mode:
             # Address of the substring's first character (1-based).  The
@@ -679,12 +707,17 @@ class CppSubstringRef(CppNamedBase):
             # s(J:J) → s(J): runtime 1-based operator() char access (no
             # std::string allocation).  Used by string-comparison lowering.
             return f"{prefix}({lo_s})"
+        # A substring is a SECTION, written the way Fortran writes it:
+        # ``s(1:3)`` → ``s({1, 3})``.  The runtime's substr_proxy is both
+        # readable and writable, so the read and write paths of an assignment
+        # spell the same thing.  An open upper bound (``s(3:)``) is the
+        # runtime's ``-1`` marker, the same convention as a full array dim.
         if lo_s and hi_s:
-            return f"{prefix}.substr({lo_s}, {hi_s})"
-        elif lo_s:
-            return f"{prefix}.substr_from({lo_s})"
-        elif hi_s:
-            return f"{prefix}.substr(1, {hi_s})"
+            return f"{prefix}({{{lo_s}, {hi_s}}})"
+        if lo_s:
+            return f"{prefix}({{{lo_s}, -1}})"
+        if hi_s:
+            return f"{prefix}({{1, {hi_s}}})"
         # Single character access
         return f"{prefix}({lo_s})"
 
@@ -772,7 +805,7 @@ class CppSubstringWrite(CppNamedBase):
                 # the wrong element for a non-1 bound (`character(len=80),
                 # dimension(11:21)`).
                 prefix = f"{base}({idx_strs[0]})"
-        return f"{prefix}.write_substr({lo_s}, {hi_s}, {val_s})"
+        return f"{prefix}({{{lo_s}, {hi_s}}}) = {val_s}"
 
 
 @dataclass
@@ -811,6 +844,20 @@ class CppSliceRef(CppNamedBase):
     ``f2c::raw_array_slice<T>(base, {extents}, {lbs}, {los}, {his})`` over
     the raw storage instead.  ``raw_extents``/``raw_lower_bounds`` carry the
     per-dimension extents / Fortran lower bounds (``dimension(0:9)`` → 0).
+
+    ``descriptor_slice`` marks a section of a NATIVE-FORTRAN DESCRIPTOR
+    (USE-imported ALLOCATABLE/POINTER array).  That section is a
+    ``slice_view`` with NO ``data()`` member, so passing it as an actual
+    argument needs ``.to_arr()`` to materialize the contiguous temporary the
+    Fortran ABI requires (``abi.call_lowering.pack_descriptor_slice``).  The
+    marker is set where the SHAPE is known — the ``is_descriptor_view``
+    branch of ``expr_hir._lower_array_slice`` — so the pack keys on the
+    declaration rather than on ``module_name``, which only ever IMPLIED a
+    descriptor while every explicit-shape module array was a bare C array.
+    An explicit-shape module array declared ``f2c::farrs`` is not a
+    descriptor: its contiguous section is already a non-owning view with
+    ``data()``, exactly like a bare array's, and copying it would discard
+    the callee's write-back (gap_module_array_slice_out_arg).
     """
     name: str = ""
     safe_name: str = ""                  # precomputed in __post_init__
@@ -819,6 +866,7 @@ class CppSliceRef(CppNamedBase):
     raw_array: str = ""                  # bare C array element type (no .slice())
     raw_extents: List[str] = field(default_factory=list)  # per-dim extents
     raw_lower_bounds: List[str] = field(default_factory=list)  # per-dim lbs
+    descriptor_slice: bool = False       # native-descriptor section → pack on pass
 
     def __post_init__(self) -> None:
         if not self.safe_name:
@@ -826,7 +874,30 @@ class CppSliceRef(CppNamedBase):
             self.safe_name = safe_ident(self.name)
 
     def _range_text(self, r: CppSliceRange) -> str:
-        """Render one slice dimension for the arr::slice() member path."""
+        """Render one dimension for the ``A({lo,hi})`` member path.
+
+        A section is bare braces (``{lo, hi}``), NOT ``f2c::range{lo, hi}``:
+        the subscript is written the way Fortran writes the section, and the
+        type name would also defeat the overload — a braced-init-list is not
+        deduced, so it binds to the runtime's ``std::initializer_list<int>``
+        overloads (see arr::_as_range).
+        """
+        if r.kind == "index":
+            # A fixed subscript stays BARE (``director({1,-1}, gp)``): Fortran
+            # writes it bare, and the runtime's mixed (range, int) overloads
+            # take it that way.
+            return r.lo
+        inner = f"{r.lo}, {r.hi}" if r.hi is not None else r.lo
+        if r.step is not None:
+            inner += f", {r.step}"
+        return f"{{{inner}}}"
+
+    def _range_text_typed(self, r: CppSliceRange) -> str:
+        """The typed ``f2c::range{...}`` spelling, for ``.slice(...)`` calls.
+
+        Only the STRIDED path still needs it (see ``render``): a step cannot
+        ride the brace notation yet.
+        """
         if r.kind == "index":
             return r.lo
         inner = f"{r.lo}, {r.hi}" if r.hi is not None else r.lo
@@ -857,7 +928,16 @@ class CppSliceRef(CppNamedBase):
                     f"{{{', '.join(lbs)}}}, "
                     f"{{{', '.join(los)}}}, {{{', '.join(his)}}}, "
                     f"{{{', '.join(steps)}}})")
-        return f"{base}.slice({', '.join(self._range_text(r) for r in self.slices)})"
+        if any(r.step is not None for r in self.slices):
+            # A STRIDED section keeps the explicit ``.slice(f2c::range{...})``
+            # spelling.  The brace notation cannot carry a step yet: the 1-D
+            # ``arr::slice(range)`` path IGNORES it, so ``a({1,9,2})`` would
+            # silently select the wrong elements — worse than the old form.
+            # (Strided sections are 0 in every corpus; the writable-view
+            # runtime of #9 is where the step becomes real.)
+            return (f"{base}.slice("
+                    f"{', '.join(self._range_text_typed(r) for r in self.slices)})")
+        return f"{base}({', '.join(self._range_text(r) for r in self.slices)})"
 
 
 @dataclass

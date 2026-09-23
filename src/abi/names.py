@@ -80,6 +80,56 @@ def default_logical_type_name(int_width: int) -> str:
     return f"f2c_l{int_width}"
 
 
+def farrs_view_type_name(elem_name: str, spec: str) -> str:
+    """C++ name for a statically-shaped NON-OWNING array view.
+
+    ``spec`` is the runtime type's whole template argument list, already
+    spelled out (extents then lower bounds) — this helper exists so no
+    caller hand-concatenates the ``f2c::farrs_view`` spelling.
+    """
+    return f"f2c::farrs_view<{elem_name}, {spec}>"
+
+
+def farrs_type_name(elem_name: str, spec: str) -> str:
+    """C++ name for a statically-shaped OWNING array (inline storage).
+
+    The owning half of the ``farrs_view`` pair, and the type a module
+    explicit-shape array is declared as: its ONLY member is ``T _buf[N]``,
+    so the mangled ``F2C_ABI_MODULE`` symbol stays the flat column-major
+    data a native Fortran object defines — byte-identical, which is what
+    lets a converted unit and a native one share the symbol.  The element
+    accessor folds the offset at compile time, so ``A(i, j)`` reads like
+    Fortran at the cost of a flat index (measured 0.42 ms vs arr's 4.8).
+    """
+    return f"f2c::farrs<{elem_name}, {spec}>"
+
+
+def result_slot_name(elem_name: str, rank: int) -> str:
+    """C++ name of the hidden result-slot builder for an array-valued function.
+
+    ``f2c::result_slot<f2c_r8, 2>`` — the object whose ``abi_arg()`` is the
+    opaque first argument a Fortran function returning an array expects.  The
+    element type and rank are spelled by the caller rather than deduced, so no
+    third place has to recognize array types by name (see
+    fortran_descriptor.h's result_slot).  Owned here so lowering never
+    hand-concatenates the spelling (铁律 2).
+    """
+    return f"f2c::result_slot<{elem_name}, {rank}>"
+
+
+def logical_literal_name(int_width: int, value: bool) -> str:
+    """Global constant for a bare Fortran ``.TRUE.``/``.FALSE.`` literal.
+
+    Named by WIDTH because a 4-byte and an 8-byte LOGICAL are different ABI
+    types — handing the 4-byte object to a callee that reads 8 bytes is the
+    same width bug ``f2c_arg`` widening exists to prevent.  The runtime
+    defines these from the target compiler's canonical ``.TRUE.`` pattern
+    (see F2C_LOGICAL_TRUE_4/8 in abi_mangle.h), so the emitted name stays
+    the same for every target.
+    """
+    return f"F2C_{'TRUE' if value else 'FALSE'}{int_width}"
+
+
 # ── Resolved default-kind names ──────────────────────────────────────
 # The CTOR constants above are TEMPLATES whose ``{w}`` only
 # ``CppFundamentalType`` resolves (from the type's ``size``).  A site that

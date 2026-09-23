@@ -52,3 +52,33 @@
   #define F2C_ABI_CHAR_LEN_SYM(mod, name) F2C_ABI_MODULE(mod, name)
 #endif
 
+// ── Canonical LOGICAL .TRUE. representation ────────────────────────
+// What a Fortran compiler stores for .TRUE. differs per target, and the
+// difference is observable rather than cosmetic: it is what a LOGICAL
+// travels as through the void* ABI and what an assignment of LOGICAL to
+// INTEGER yields (a widespread extension).  Measured on this machine:
+//
+//   gfortran 13.3 : .TRUE. = 0x00000001 / 0x0000000000000001
+//   ifort 2021.4  : .TRUE. = 0xFFFFFFFF / 0xFFFFFFFFFFFFFFFF
+//
+// Both agree .FALSE. = 0, and both test the truth of a LOGICAL as
+// "storage is non-zero".  So the two never disagree about a BRANCH — but
+// they do disagree about the stored pattern, which is why f2c_l4/f2c_l8
+// must produce THIS value from their &&, || and ! (and F2C_TRUE4/F2C_TRUE8
+// must BE it): a .TRUE. built by an operator and a .TRUE. written as a
+// literal have to be the same object, or comparing them (Fortran .EQV.)
+// is wrong.  Getting this from the ABI layer rather than hardcoding one
+// target's value is the point: the same generated C++ is correct for both.
+//
+// The #else is gfortran, matching the F2C_ABI_PROC default above.  Every
+// generated translation unit defines one of the two macros (the emitter
+// writes them ahead of this include); the default only serves standalone
+// runtime probes compiled natively.
+#ifdef F2C_ABI_IFORT
+  #define F2C_LOGICAL_TRUE_4  (-1)
+  #define F2C_LOGICAL_TRUE_8  (-1LL)
+#else
+  #define F2C_LOGICAL_TRUE_4  (1)
+  #define F2C_LOGICAL_TRUE_8  (1LL)
+#endif
+

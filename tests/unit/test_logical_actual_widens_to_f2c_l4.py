@@ -13,8 +13,8 @@ CALL SLAROT( .TRUE., .FALSE., JR+JKU.LT.N, IL, C, S, ... )
 ```cpp
 // 生成结果（build_lapack/curr/src_overlay/TESTING/MATGEN/slatms.cpp:404）
 F2C_ABI_PROC(slarot)(f2c_arg(f2c_l4(true)), f2c_arg(f2c_l4(false)),
-                     f2c_arg(f2c::iadd(jr, jku) < n), &il, ...);
-                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ 裸 C++ bool（1 字节）
+                     f2c_arg(jr + jku < n), &il, ...);
+                     ^^^^^^^^^^^^^^^^^ 裸 C++ bool（1 字节）
 ```
 
 前两个是 LOGICAL **字面量**，`CppF2CArg._is_logical_literal_expr` 认得，

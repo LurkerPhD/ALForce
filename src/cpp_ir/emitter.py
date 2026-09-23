@@ -57,6 +57,18 @@ def emit_type(t: CppType) -> str:
     return type_to_string(t)
 
 
+def module_array_is_farrs(t: CppType) -> bool:
+    """Whether a module explicit-shape array is declared ``f2c::farrs``.
+
+    Thin forwarder to the single authority in ``src.type_mapping`` — the
+    LOWERING calls the same function to decide whether the name may be
+    subscripted the Fortran way, and the two must never disagree about a
+    symbol whose type every translation unit shares.
+    """
+    from src.type_mapping import module_array_is_farrs as _f
+    return _f(t)
+
+
 class _LineBuffer(list):
     """A list of emitted source lines carrying per-emission state.
 
@@ -1293,7 +1305,30 @@ def _emit_header_global_vars(tu: CppTranslationUnit, lines: List[str]) -> None:
         # decay on the incomplete array type still satisfies.
         if isinstance(gv_type, CppArrayType) and gv_type.extents and gv.module_name:
             elem = emit_type(gv_type.element_type)
-            if all(str(e).strip().isdigit() for e in gv_type.extents):
+            _lbs = [str(b).strip() for b in (gv_type.lower_bounds or [])]
+            # A module explicit-shape array whose extents AND lower bounds are
+            # all compile-time integers becomes an inline-storage
+            # ``f2c::farrs``.  Its ONLY member is ``T _buf[N]``, so the
+            # mangled symbol is still the flat column-major data a native
+            # Fortran object defines (verified: a converted unit writing
+            # through the declaration and a native gfortran unit reading it
+            # agree element for element) — the ABI is untouched, and the body
+            # gains the Fortran spelling ``stress({1,9})`` / ``stress(i)``
+            # instead of ``f2c::raw_array_slice(stress, 1, 9, 1, 1)`` over a
+            # bare pointer.  Every other shape keeps the raw C array: a
+            # non-literal extent has no template argument to hold it, and the
+            # unknown-bound form (``T x[]``) is not a compile-time shape at
+            # all.
+            if module_array_is_farrs(gv_type):
+                from src.abi.names import farrs_type_name
+                _spec = ", ".join(
+                    [str(e).strip() for e in gv_type.extents]
+                    + (_lbs if len(_lbs) == len(gv_type.extents)
+                       else ["1"] * len(gv_type.extents)))
+                lines.append(
+                    f"{prefix}{farrs_type_name(elem, _spec)} "
+                    f"{_global_var_name(gv)};")
+            elif all(str(e).strip().isdigit() for e in gv_type.extents):
                 size_expr = " * ".join(gv_type.extents)
                 lines.append(
                     f"{prefix}{elem} {_global_var_name(gv)}[{size_expr}];")
@@ -1550,6 +1585,25 @@ def _emit_global_var(gv: CppGlobalVar, lines: List[str]) -> None:
     # static storage, matching Fortran's default.
     if (isinstance(gv_type, CppArrayType) and gv_type.extents
             and gv.module_name and not gv_type.is_assumed_shape):
+        _lbs_d = [str(b).strip() for b in (gv_type.lower_bounds or [])]
+        # Same choice as the declaration side, and it MUST be the same type
+        # or the two translation units disagree about the symbol's type.
+        # ``farrs`` keeps the layout byte-identical (its only member is
+        # ``T _buf[N]``), so this is still the flat column-major data the
+        # native Fortran object defines.
+        if module_array_is_farrs(gv_type):
+            from src.abi.names import farrs_type_name
+            _spec_d = ", ".join(
+                [str(e).strip() for e in gv_type.extents]
+                + (_lbs_d if len(_lbs_d) == len(gv_type.extents)
+                   else ["1"] * len(gv_type.extents)))
+            init_suffix = ""
+            if gv.init and gv.init != "{0}":
+                init_suffix = f" = {gv.init}"
+            lines.append(
+                f"{prefix}{farrs_type_name(emit_type(gv_type.element_type), _spec_d)} "
+                f"{_global_var_name(gv)}{init_suffix};")
+            return
         size_expr = " * ".join(gv_type.extents)
         init_suffix = ""
         if gv.init and gv.init != "{0}":

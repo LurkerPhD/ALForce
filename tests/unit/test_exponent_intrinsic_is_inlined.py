@@ -183,7 +183,12 @@ def test_the_real_corpus_inlines_ieee_support(tmp_path):
 
 
 def test_ieee_support_is_true_like_gfortran(tmp_path):
-    """语义红线：`IEEE_SUPPORT_INF/NAN` 恒为 `.TRUE.`（gfortran 实测）。"""
+    """语义红线：`IEEE_SUPPORT_INF/NAN` 恒为 `.TRUE.`。
+
+    断言比对的是运行库的**规范 `.TRUE.` 值**（`F2C_TRUE4`），不是字面量
+    `-1`：`.TRUE.` 的位模式按目标编译器不同（gfortran = 1 / ifort = -1，
+    两者都实测过），把它钉成某一个目标的数字会让测试只在那个目标下成立。
+    """
     if shutil.which("g++") is None:
         pytest.skip("needs g++")
     src = tmp_path / "t.cpp"
@@ -191,6 +196,7 @@ def test_ieee_support_is_true_like_gfortran(tmp_path):
         '#include "runtime/common.h"\n#include <cstdio>\n'
         "int main() {\n"
         "    float f = 0; double d = 0; f2c_c8 c{}; f2c_c16 z{};\n"
+        "    printf(\"TRUE=%d\\n\", (int)F2C_TRUE4.val);\n"
         "    printf(\"%d %d %d %d\\n\",\n"
         "        (int)f2c::ieee_support_inf(f), (int)f2c::ieee_support_inf(d),\n"
         "        (int)f2c::ieee_support_inf(c), (int)f2c::ieee_support_inf(z));\n"
@@ -204,9 +210,13 @@ def test_ieee_support_is_true_like_gfortran(tmp_path):
     assert rc.returncode == 0, rc.stderr[:2000]
     out = _run([str(exe)])
     lines = out.stdout.strip().splitlines()
-    assert lines == ["-1 -1 -1 -1", "-1 -1 -1 -1"], (
-        "两个查询都必须为 `.TRUE.`（f2c_l4 的 -1）—— gfortran 实测如此：\n"
-        + out.stdout)
+    assert lines, "探针没有输出（多半是段错误）"
+    true_val = [ln.split("=", 1)[1] for ln in lines if ln.startswith("TRUE=")]
+    assert true_val, "探针没报出规范 .TRUE. 值：\n" + out.stdout
+    want = " ".join([true_val[0]] * 4)
+    assert lines[1:] == [want, want], (
+        "两个查询都必须为 `.TRUE.`（即运行库的规范值 "
+        f"{true_val[0]}）—— 实测：\n" + out.stdout)
 
 
 if __name__ == "__main__":

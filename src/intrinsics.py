@@ -176,12 +176,6 @@ FORTRAN_INTRINSIC_TO_C = {
     "LEN":    "f2c::len<f2c_i{w}>",
     "LEN_TRIM": "f2c::len_trim<f2c_i{w}>",
     "TRIM": "f2c::trim",
-    "STR_EQ": "f2c::str_eq",
-    "STR_NE": "f2c::str_ne",
-    "STR_LT": "f2c::str_lt",
-    "STR_LE": "f2c::str_le",
-    "STR_GT": "f2c::str_gt",
-    "STR_GE": "f2c::str_ge",
     "INDEX": "f2c::index<f2c_i{w}>",
     "ICHAR": "f2c::ichar<f2c_i{w}>",
     "IACHAR": "f2c::ichar<f2c_i{w}>",
@@ -562,18 +556,6 @@ def dominant_type_key(cpp_types: Any) -> str | None:
         if best_rank is None or _rank > best_rank:
             best_rank, best_key = _rank, _key
     return best_key
-
-# ── Runtime arithmetic primitives (not Fortran intrinsics) ────────
-# Fortran integer + - * follow two's-complement wrap-around semantics, while
-# C++ signed overflow is UB.  Lowering (src/lowering/expr_hir.py) routes
-# same-kind integer + - * through these runtime helpers (defined in
-# src/runtime/common.h) to preserve Fortran semantics at every optimization
-# level.  Kept out of FORTRAN_INTRINSIC_TO_C on purpose: these are operator
-# semantics, not intrinsic names, so a user function literally named
-# IADD/ISUB/IMUL must still resolve as a user function via runtime_name().
-F2C_IADD = "f2c::iadd"
-F2C_ISUB = "f2c::isub"
-F2C_IMUL = "f2c::imul"
 
 # ── Complete set of Fortran intrinsic names handled by deepf2c ────
 # This is the union of:

@@ -1707,14 +1707,39 @@ struct read_builder {
 
     // ── Comma operator: read each item ──
     // ── Array read (Fortran DIMENSION) ──
-    template<typename T, size_t N>
-    read_builder& operator,(T (&arr)[N]) {
+    //
+    // ONE overload for every array representation, constrained on the shape a
+    // read needs — ``data()`` returning a pointer plus ``capacity()`` — so a
+    // new array family cannot silently fall through to the SCALAR overload
+    // below and read ONE element where the source read a whole array.
+    //
+    // The shape test ALONE is not the predicate, because f2c's own string
+    // types answer it too: a ``fstring<8>`` has both ``data()`` and
+    // ``capacity()``.  A single CHARACTER sent to the array branch is then
+    // recursed over as if it were 8 elements, consuming one format item per
+    // *character*: ``READ (7,'(10A8)') CARD`` (NASTRAN's FFREAD control-card
+    // read, reached from XREAD -> every control card of the deck) filled word
+    // 1 and left words 2..10 blank, so the deck was unparseable and the job
+    // died in XRCARD.  ``is_fstring`` is the trait the scalar STRING branch
+    // dispatches on, so this predicate and that branch cannot disagree.
+    template<typename X>
+    struct is_read_array
+        : std::integral_constant<bool,
+              f2c_has_data_ptr<std::decay_t<X>>::value
+              && !is_fstring<std::decay_t<X>>::value
+              && !is_fstring_dyn<std::decay_t<X>>::value> {};
+
+    template<typename Arr,
+             std::enable_if_t<is_read_array<Arr>::value, int> = 0>
+    read_builder& operator,(Arr& arr) {
         if (!fp && !_src) {
             // Reading from an unopened unit: always treat as an error (not EOF)
             read_error = true;
             end_of_file = false;
             return *this;
         }
+        using T = std::remove_pointer_t<decltype(std::declval<Arr&>().data())>;
+        size_t n = static_cast<size_t>(arr.capacity());
         if (is_unformatted) {
             _unformatted_read_marker();
             _seek_to_record();
@@ -1723,84 +1748,31 @@ struct read_builder {
             // fread(ptr, size, 0) always returns 0, which would be misread
             // as "record does not exist" (_direct_record_oob).  Short-circuit
             // the request before calling fread.
-            if (N == 0) return *this;
+            if (n == 0) return *this;
             if (_unf_pread()) {
-                size_t _want = sizeof(T) * N;
-                size_t _got = _unf_pread_bytes(arr, _want);
+                size_t _want = sizeof(T) * n;
+                size_t _got = _unf_pread_bytes(arr.data(), _want);
                 if (_got == 0) _direct_record_oob();
                 else if (_got < _want) _direct_record_short();
             } else {
-                size_t _got = fread(arr, sizeof(T), N, fp);
+                size_t _got = fread(arr.data(), sizeof(T), n, fp);
                 if (_got == 0) _direct_record_oob();
-                else if (_got < N) _direct_record_short();
+                else if (_got < n) _direct_record_short();
             }
         } else {
-            for (size_t _i = 0; _i < N; ++_i) {
+            for (size_t _i = 0; _i < n; ++_i) {
                 (*this), arr[_i];
             }
         }
         return *this;
     }
 
-    // ── operator, for f2c::arr (Eigen-based array type, owns or view) ──
-    template<typename T, int N>
-    read_builder& operator,(f2c::arr<T, N>& arr) {
-        if (!fp && !_src) { read_error = true; end_of_file = false; return *this; }
-        if (is_unformatted) {
-            _unformatted_read_marker();
-            _seek_to_record();
-            size_t _want = static_cast<size_t>(arr.capacity());
-            // Zero-size array: no-op success (see the T(&)[N] branch above).
-            if (_want == 0) return *this;
-            if (_unf_pread()) {
-                size_t _bytes = sizeof(T) * _want;
-                size_t _got = _unf_pread_bytes(arr.data(), _bytes);
-                if (_got == 0) _direct_record_oob();
-                else if (_got < _bytes) _direct_record_short();
-            } else {
-                size_t _got = fread(arr.data(), sizeof(T), _want, fp);
-                if (_got == 0) _direct_record_oob();
-                else if (_got < _want) _direct_record_short();
-            }
-        } else {
-            for (int _i = 0; _i < arr.capacity(); ++_i) {
-                (*this), arr[_i];
-            }
-        }
-        return *this;
-    }
-
-    // ── operator, for f2c::fixed_arr (inline-storage SAVE-local array) ──
-    // Mirrors the f2c::arr branch above; fixed_arr exposes the same
-    // .data()/.capacity()/operator[] surface used here.
-    template<typename T, int N>
-    read_builder& operator,(f2c::fixed_arr<T, N>& arr) {
-        if (!fp && !_src) { read_error = true; end_of_file = false; return *this; }
-        if (is_unformatted) {
-            _unformatted_read_marker();
-            _seek_to_record();
-            size_t _want = static_cast<size_t>(arr.capacity());
-            // Zero-size array: no-op success (see the T(&)[N] branch above).
-            if (_want == 0) return *this;
-            if (_unf_pread()) {
-                size_t _bytes = sizeof(T) * _want;
-                size_t _got = _unf_pread_bytes(arr.data(), _bytes);
-                if (_got == 0) _direct_record_oob();
-                else if (_got < _bytes) _direct_record_short();
-            } else {
-                size_t _got = fread(arr.data(), sizeof(T), _want, fp);
-                if (_got == 0) _direct_record_oob();
-                else if (_got < _want) _direct_record_short();
-            }
-        } else {
-            for (int _i = 0; _i < arr.capacity(); ++_i) {
-                (*this), arr[_i];
-            }
-        }
-        return *this;
-    }
-
-    template<typename T>
+    // Scalar item.  Explicitly NOT for an array-shaped operand: the array
+    // overload above deduces equally well for ``f2c::arr`` / ``farrs_view``,
+    // so without this the two are ambiguous.  Both sides ask the SAME
+    // predicate (``is_read_array``), so an operand can never satisfy both.
+    template<typename T,
+             std::enable_if_t<!is_read_array<T>::value, int> = 0>
     read_builder& operator,(T& val) {
         if (!fp && !_src) {
             // No file attached / no internal source: reading from an unopened unit.

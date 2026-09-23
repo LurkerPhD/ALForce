@@ -305,8 +305,9 @@ If `f2c_state.json` becomes corrupted, the only valid fix is to delete it and le
 - Do not relax timeout thresholds (`--timeout`, `--max-test-time`, benchmark timeouts).
 - Do not weaken PASS criteria (e.g., accepting TIMEOUT or DIFF as "good enough").
 - Do not change benchmark or test infrastructure parameters without explicit authorization.
-- NASTRAN benchmark must always show `FAIL: 0` and `TOTAL: 132` (measured;
-  see below why the number moved off 129) — no exceptions.
+- NASTRAN benchmark must always show `FAIL: 0` with `TOTAL` equal to the number
+  of cases the plan discovers (measured at 132; see below why it moved off 129) —
+  no exceptions.
 - If a constraint seems overly strict, ask the author rather than assuming it can be relaxed.
 
 ## 10. TDD-Driven: No Change Without a Failing Test Case
@@ -378,7 +379,7 @@ If the `kb_rag` MCP service is unavailable (connection failure), you must explic
 | **Tools**   | [`docs/scripts.md`](docs/scripts.md)             | Script flag/usage reference (test, tdd, edd, build, benchmark) |
 | **Bottom**  | [`docs/syntax/`](docs/syntax/)                   | Fortran syntax → C++ mappings (grouped by feature)            |
 | **Project** | [`docs/project/`](docs/project/)                 | NASTRAN-95 build, edd loop workflow                            |
-| **Ref**     | [`docs/reference/`](docs/reference/)             | Quick reference, common pitfalls, **MYSTRAN perf baseline + rules** (`mystran-perf-baseline.md`) |
+| **Ref**     | [`docs/reference/`](docs/reference/)             | Quick reference, common pitfalls, **MYSTRAN / LAPACK perf baselines + rules** (`mystran-perf-baseline.md`, `lapack-perf-baseline.md`) |
 | **Skills**  | `.github/skills/`                               | Skill breakdown for each EDD layer                             |
 
 ---

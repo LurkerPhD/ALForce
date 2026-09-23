@@ -880,9 +880,9 @@ def bisect_ensure_origin(ctx) -> str:
     """Ensure the benchmark baseline (origin) exists before bisecting.
 
     Every batch build runs the benchmark against --baseline; without it
-    benchmark.py exits with 'ERROR: baseline directory not found' and every
-    batch is misjudged a failure.  Generate the origin from the original
-    build once up front, like the EDD loop does.
+    the benchmark runner finds no golden and every batch is misjudged a
+    failure.  Generate the origin from the original build once up front,
+    like the EDD loop does.
     """
     if not bench.ensure_origin(ctx, mode=getattr(ctx.args, 'mode', 'debug'),
                                timeout=1800):

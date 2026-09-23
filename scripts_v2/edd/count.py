@@ -2,7 +2,7 @@
 summary.  All counting/formatting in scripts_v2 lives here — bench.py /
 state.py / runner.py just delegate or call back.
 
-    BenchCounts   — parse benchmark.py output (external contract)
+    BenchCounts   — parse the benchmark summary output (external contract)
     StemStats     — PASS/BUILD_FAIL/runtime/F2C_FAIL over f2c_state.json
     test_summary  — one-line summary over test.py v2 RunResults
 """
@@ -56,7 +56,7 @@ class BenchCounts:
 
     @classmethod
     def parse(cls, output: str) -> 'BenchCounts':
-        """Parse benchmark.py output lines into counts.
+        """Parse the benchmark runner's output lines into counts.
 
         Recognized lines: ``CRASHED(...)``, ``TIMEOUT``/``SLOW``,
         ``FAIL <name>``, and the summary ``PASS: N, FAIL: M, TOTAL: T``.

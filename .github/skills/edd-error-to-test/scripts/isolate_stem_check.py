@@ -89,7 +89,7 @@ def _default_state_path(config_path: Path) -> Path:
 
 def _default_baseline(config_path: Path) -> Path:
     """target_dir/origin_release (the golden .out dir the benchmark diffs
-    against).  MYSTRAN's benchmark.py generates it; NASTRAN-95 uses
+    against).  MYSTRAN's acceptance plan captures it; NASTRAN-95 uses
     origin_release too."""
     cfg = json.loads(config_path.read_text())
     return PROJECT_ROOT / cfg['target_dir'] / 'origin_release'

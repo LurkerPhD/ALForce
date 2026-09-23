@@ -81,7 +81,14 @@ def plan_env(plan, build_dir: Path, cfg: dict,
         target=target, tree=build_dir,
         origin=Path(origin_dir) if origin_dir else Path(cfg['target_dir']),
         results=build_dir / 'benchmark_results',
-        jobs=_resolve_jobs(None), protocol_tests=protocol_tests(cfg))
+        # The MEASUREMENT width, not the build policy.  A suite corpus's width
+        # is part of its measurement — its drivers are CPU-bound and contend,
+        # so a baseline recorded at one width and compared against a run at
+        # another silently invalidates the ratio.  The plan declares it
+        # (`run.jobs`); `_resolve_jobs` is the *build* policy ("every logical
+        # core") and is only the fallback for a plan that declares none.
+        jobs=plan.run.jobs or _resolve_jobs(None),
+        protocol_tests=protocol_tests(cfg))
 
 
 def _tree_target(build_dir: Path) -> Path:
@@ -134,14 +141,12 @@ def run_benchmark_suite(exe_path: Path, cfg: dict,
                         build_dir: Path | None = None) -> tuple[str, bool]:
     """Run the configured benchmark suite. Returns ``(output, ok)``.
 
-    *origin_dir*, when given, is passed as ``--baseline`` so comparisons
+    *origin_dir*, when given, is passed as the run's golden root so comparisons
     use the generated origin instead of the project's bundled goldens.
 
-    ``timeout`` bounds the whole benchmark.py *process* (a hang guard).
-    It must be generous: benchmark.py runs the suite serially (per-test
-    timeouts like ``--timeout 10 --max-test-time 30 --retry 3`` are its
-    own loop), so a tight process timeout (120s) kills a legitimate
-    full-suite run mid-way (audit finding 7.2.1).
+    ``timeout`` bounds the whole benchmark *process* (a hang guard).
+    It must be generous: the runner runs the suite serially (a tight process
+    timeout kills a legitimate full-suite run mid-way — audit finding 7.2.1).
 
     The command line comes from the plan — entries that do not exist yet
     simply have no benchmark, which is the honest answer.
@@ -355,11 +360,8 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
     log.action(f"build OK — {build_dir.name}",
                action=Action.OK)
     exe_path = build_dir / 'bin' / builder.BINARY_NAME
-    # The origin dir IS the --baseline this run is generating.  benchmark.py
-    # hard-errors (exit 1) on a missing baseline dir, so it must exist (as an
-    # empty dir) BEFORE the suite runs — otherwise every test errors out, no
-    # .out is captured, and origin comes out empty.  With an empty baseline
-    # every test has output_golden=None → runtime-only PASS → .out saved.
+    # The origin dir is where this run's goldens are written, so it must exist
+    # (as an empty dir) BEFORE the suite runs — the reference run fills it.
     origin_dir.mkdir(parents=True, exist_ok=True)
     # Run the FULL suite on the original.  No golden is compared; -k keeps
     # going so every test's .out is captured.

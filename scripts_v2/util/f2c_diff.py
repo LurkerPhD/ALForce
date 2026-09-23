@@ -184,7 +184,7 @@ def compare_outputs(gen_text, base_text, rtol=0.05):
     """Line-by-line comparison with fuzzy numerical matching.
 
     Returns (match, diffs) where diffs is a list of
-    (lineno, gen_line, base_line) tuples, matching benchmark.py's format.
+    (lineno, gen_line, base_line) tuples, matching the benchmark runner's format.
     """
     diffs = lockstep(gen_text, base_text, drop=(), rtol=rtol, max_diffs=20)
     return (len(diffs) == 0, diffs)

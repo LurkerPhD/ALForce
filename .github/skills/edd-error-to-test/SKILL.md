@@ -81,7 +81,8 @@ EDD 循环（`scripts_v2/edd_loop.py`）逐个将 Fortran `.f` 文件替换为 C
 **不要手动运行编译器，不要编写临时构建脚本。**
 
 标准方法：**`f2c_state.json` 保持不动，建立它的副本并修改副本的 `stem_status`，
-然后用通用的 `scripts_v2/edd/generic_builder.py` 直接构建、`benchmark.py` 直接测试。**（构建不再有 per-corpus 脚本：corpus 由协议描述，builder 是同一个。）
+然后用通用的 `scripts_v2/edd/generic_builder.py` 直接构建、按语料的验收计划直接测试
+(`python3 -m scripts_v2.edd.bench_cli`)。**（构建不再有 per-corpus 脚本：corpus 由协议描述，builder 是同一个。）
 
 `stem_status` 语义：
 - `PASS` / `WIP` → 该 stem 用 `cpp_candidates/` 中的 `.cpp`/`.h` 编译
@@ -128,7 +129,7 @@ python3 -m scripts_v2.edd.bench_cli build_nastran \
    rm -rf build_nastran/debug_cpp
    ```
 
-> ⚠️ 此方法只使用「副本 + `isolate_stem_check.py` + `benchmark.py`」三件套，**不使用其它脚本，也不自建脚本**
+> ⚠️ 此方法只使用「副本 + `isolate_stem_check.py` + `scripts_v2.edd.bench_cli`」三件套，**不使用其它脚本，也不自建脚本**
 > （不要用 `edd_loop.py` 触发，不要写临时构建脚本）。`f2c_state.json` 永不被污染，
 > 无需「备份 → 修改 → 恢复」。
 >
@@ -583,7 +584,7 @@ convert_only 用 `C CONVERT_ONLY` + `C CHECK:` 断言，单元测试用 pytest �
 | `DIFF` — 仅当 ≥2 个特定 stem 都是 `.cpp` 时才失败 | 跨周期耦合：当前 `.cpp` + 之前 `.cpp` 交互 | 用二分法找到耦合伙伴；用两个 stem 创建多文件测试 |
 | `CRASHED` — 二进制文件在启动或执行早期崩溃 | 不同 `.cpp` 文件之间的 COMMON 块变量类型不匹配：由于 IMPLICIT 规则，同一个 COMMON 变量在不同文件中具有不同类型（例如 `/BLANK/ ZCOM` 在一个文件中是 INTEGER，在另一个文件中是 REAL）。每个 `.cpp` 生成一个弱 `char blockname_[SIZE]`——链接器选择一个缓冲区，但访问大小不同 → 内存损坏。 | 比较共享该 COMMON 块的所有 PASS stem 中的 `COMMON /name/ var1, var2` 声明。检查 IMPLICIT INTEGER 与默认 REAL 类型。在二进制文件上运行 `nm` 以确认是单个弱定义。无法通过单文件/多文件测试单独复现——需要大约 10+ 个 `.cpp` 文件的完整组合，所有这些文件都声明了重叠的 COMMON 块。修复：确保所有文件对同一个 COMMON 变量的类型一致。 |
 | `DIFF` / `BUILD_FAIL` — TDD 修改 deepf2c 后 EDD 的 stem 回归（之前 PASS 变 FAIL） | 最近的 TDD 循环对 `src/` 的修复改变了转换行为，导致该 stem 重新生成的 `.cpp` 行为变化 | **阅读 `tddlog/*` 中对应时间段的日志**，确认是哪次 `src/` 修改引起的（`tdd_*.log` 记录了修复过程与回归结果）；用 `git log` 定位该 fix commit，必要时回滚或缩小范围 |
-| 任何 FAIL（BUILD_FAIL / DIFF / CRASHED / TIMEOUT） | 协议驱动的构建（`builder_seam` → `generic_builder`）与 `benchmark.py` 经过大量检验，不大可能出现构建/测试本身的问题 | **不要优先排查构建/测试工具**——问题基本出在 deepf2c 本身（lexer/parser/passes/lowering/runtime）；直接聚焦当前 stem 的 `.f`→`.cpp` 转换与生成的 `.cpp` 行为 |
+| 任何 FAIL（BUILD_FAIL / DIFF / CRASHED / TIMEOUT） | 协议驱动的构建（`builder_seam` → `generic_builder`）与验收机制（`bench_suite.py`）经过大量检验，不大可能出现构建/测试本身的问题 | **不要优先排查构建/测试工具**——问题基本出在 deepf2c 本身（lexer/parser/passes/lowering/runtime）；直接聚焦当前 stem 的 `.f`→`.cpp` 转换与生成的 `.cpp` 行为 |
 
 ---
 

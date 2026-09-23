@@ -116,7 +116,7 @@ python3 scripts_v2/test_perf.py [--max-ratio 1.1] [--runs 5] [name_filter]
 
 `tests/perf/` repros are the fast iteration surface. The FINAL acceptance for
 the overall efficiency goal remains the real-deck benchmark (NASTRAN
-`benchmark.py --baseline build_nastran/_origin_release_tmp/benchmark_results`,
+`python3 -m scripts_v2.edd.bench_cli build_nastran -x build_nastran/curr/bin/nastran`,
 MYSTRAN timebench) — but repros must come first, because a full-deck benchmark
 takes minutes and mixes many effects. Fix repros to 1.x, then confirm the deck.
 

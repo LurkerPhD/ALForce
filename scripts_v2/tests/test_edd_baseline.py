@@ -1,11 +1,11 @@
 """Regression tests: origin generation must create the origin dir before
-running the benchmark (a missing --baseline dir makes benchmark.py exit(1)
-before any .out is captured), and the baseline must never be judged PASS
-when the benchmark process itself failed (fail_details non-empty).
+running the benchmark (a missing golden dir leaves the origin empty), and
+the baseline must never be judged PASS when the benchmark process itself
+failed (fail_details non-empty).
 
 Both were broken together: ensure_origin passed the not-yet-existing
-origin dir as --baseline, so generation produced 0 files, every later
-benchmark exited with "ERROR: baseline directory not found", and
+origin dir as the golden root, so generation produced 0 files, every later
+benchmark found no golden at all, and
 bl_classify turned that ERROR output into a false PASS (no FAIL/CRASH/
 TIMEOUT markers to count).  The EDD loop then ran against no baseline at
 all while reporting PASS — dsread's "DIFF (unknown)" was the same phantom.

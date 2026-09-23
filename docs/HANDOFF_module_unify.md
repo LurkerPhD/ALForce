@@ -229,12 +229,11 @@ git rev-list --count all_pass..HEAD      # 39
 
 # 正确性
 python3 scripts_v2/test.py run           # 期望 0 FAIL / 0 DIFF
-./regression_test.sh                     # 期望 ALL TESTS PASSED (4/4)
+./regression_test.sh                     # 期望 ALL TESTS PASSED (5/5)
 
 # 性能（交替测，负载低时）
-B=.github/skills/mystran-benchmark/scripts/benchmark_mystran.py
-python3 -u $B -x build_mystran/curr/bin/mystran --timeout 10 -k    | grep "Total CPU time"
-python3 -u $B -x build_mystran/origin_release/bin/mystran --timeout 10 -k | grep "Total CPU time"
+python3 -m scripts_v2.edd.bench_cli build_mystran -x build_mystran/curr/bin/mystran          | grep "Total CPU time"
+python3 -m scripts_v2.edd.bench_cli build_mystran -x build_mystran/origin_release/bin/mystran | grep "Total CPU time"
 
 # 生成代码差异面（176 文件）
 #   用 git worktree 检出 all_pass，用其 scripts_v2/run_pipeline.py 转换同一批 MYSTRAN 源，

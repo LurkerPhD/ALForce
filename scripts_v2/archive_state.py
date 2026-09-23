@@ -15,10 +15,17 @@ So one archive directory captures everything a run consisted of::
                                         content digests, source inventory
       nastran_curr, nastran_chkfil, …   the binaries that were measured
       mystran_curr, mystran_origin
+      lapack_bin.tar.zst                LAPACK is a directory of 62 test
+      lapack_ref_bin.tar.zst            drivers rather than one binary; the
+                                        tar of the runnable files is what CTest
+                                        ran (…_ref_… is the pure-Fortran side).
+                                        The .a files beside them are linked in.
       mystran_cpp_candidates.tar.zst    generated C++ tree (1964 stems)
       mystran_f2c_state.json            stem state at that moment
       nastran_cpp_candidates.tar.zst    (same, for NASTRAN)
       nastran_f2c_state.json
+      lapack_cpp_candidates.tar.zst     (same, for LAPACK)
+      lapack_f2c_state.json
       src.tar.zst                       the compiler's src/, including the
                                         runtime/ headers the generated code
                                         includes as "runtime/common.h"
@@ -57,6 +64,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -75,14 +83,21 @@ SOURCES_JSON = 'sources.json'
 # reference, <proj>_curr = the C++ build, <proj>_ratio = curr/origin.
 INDEX_HEADER = '\t'.join([
     'dir', 'rev', 'branch', 'state', 'label',
-    'mystran_sha', 'nastran_sha',
+    'mystran_sha', 'nastran_sha', 'lapack_sha',
     'mystran_origin_s', 'mystran_curr_s', 'mystran_ratio',
     'nastran_origin_s', 'nastran_curr_s', 'nastran_ratio',
+    'lapack_origin_s', 'lapack_curr_s', 'lapack_ratio',
     'src_sha', 'gate', 'srcs',
 ])
 
 # (label in the archive, source path).  Missing sources are reported, not
 # fatal: a partial run archives what it has.
+#
+# A path is normally one file, copied in.  It may also be a DIRECTORY of
+# programs, which is tarred — LAPACK has no single binary: CTest runs its 62
+# test drivers, so the directory holding them is the artifact.  The ``.a``
+# files beside them are not executables and are left out; they were linked
+# INTO those drivers.
 ARTIFACTS = [
     ('nastran_curr',   'build_nastran/curr/bin/nastran'),
     ('nastran_chkfil', 'build_nastran/curr/bin/chkfil'),
@@ -90,11 +105,14 @@ ARTIFACTS = [
     ('nastran_libfcom.so', 'build_nastran/curr/bin/libfcom.so'),
     ('mystran_curr',   'build_mystran/curr/bin/mystran'),
     ('mystran_origin', 'build_mystran/origin_release/bin/mystran'),
+    ('lapack_bin.tar.zst',     'build_lapack/curr/bin'),
+    ('lapack_ref_bin.tar.zst', 'build_lapack/origin_release/bin'),
 ]
 
 # Project → its build dir.  Drives both the binary paths above and the
 # per-project state (generated tree, stem state, flags) captured below.
-PROJECT_DIRS = {'nastran': 'build_nastran', 'mystran': 'build_mystran'}
+PROJECT_DIRS = {'nastran': 'build_nastran', 'mystran': 'build_mystran',
+                'lapack': 'build_lapack'}
 
 # CMakeCache entries that fix how a build was compiled.  Read from the build
 # itself rather than re-derived from the mode, so a hand-edited or unusual
@@ -156,26 +174,47 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _tar_zst(src_dir: Path, dest: Path, member: str) -> None:
+def _tar_zst(src_dir: Path, dest: Path, member: str,
+             executables_only: bool = False) -> None:
     """``tar --zstd`` *src_dir* into *dest*, stored under the name *member*.
 
     GNU tar rather than Python's tarfile: the tree is 185 MB of highly
     redundant text, the external zstd streams it without a Python-level copy,
     and the result is a plain .tar.zst that tar can list and extract by hand
     if a rebuild ever needs debugging.
+
+    ``executables_only`` archives just the runnable files, for a directory of
+    programs beside the static libraries they were linked from.
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run(
-        ['tar', '--zstd', '-cf', str(dest), '-C', str(src_dir.parent),
-         member], capture_output=True, text=True)
+    if executables_only:
+        names = sorted(f'{src_dir.name}/{f.name}' for f in src_dir.iterdir()
+                       if f.is_file() and os.access(f, os.X_OK))
+        if not names:
+            raise RuntimeError(f'no executables under {src_dir}')
+        cmd = ['tar', '--zstd', '-cf', str(dest),
+               '-C', str(src_dir.parent)] + names
+    else:
+        cmd = ['tar', '--zstd', '-cf', str(dest),
+               '-C', str(src_dir.parent), member]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f'tar failed for {src_dir}: {proc.stderr.strip()}')
 
 
 def _cache_flags(build_dir: Path) -> dict:
-    """Compiler/linker flags recorded by the build's own CMakeCache."""
-    cache = build_dir / 'curr' / '_build' / 'CMakeCache.txt'
-    if not cache.exists():
+    """Compiler/linker flags recorded by the build's own CMakeCache.
+
+    Where the build put it is a fact about the corpus's layout, not something
+    to assume: MYSTRAN builds into ``curr/_build``, LAPACK into ``curr/build``.
+    Read whichever the corpus actually made.
+    """
+    cache = None
+    for rel in ('curr/_build/CMakeCache.txt', 'curr/build/CMakeCache.txt'):
+        if (build_dir / rel).exists():
+            cache = build_dir / rel
+            break
+    if cache is None:
         return {}
     out = {}
     for line in cache.read_text(errors='replace').splitlines():
@@ -296,9 +335,13 @@ def _gate_timings(root: Path | None = None) -> dict:
     # ordinally then shifted MYSTRAN's time into NASTRAN's column.
     out = {'gate': verdict}
     blocks = re.split(r'^\s+TEST (\d+) — ', text, flags=re.M)
+    # TEST number → the project whose benchmark it runs.  TEST 5 is LAPACK,
+    # a tree corpus: its product is a set of 62 test drivers rather than one
+    # binary, so the gate measures the registered suite (215 CTest cases).
+    _by_test = {'3': 'nastran', '4': 'mystran', '5': 'lapack'}
     for i in range(1, len(blocks) - 1, 2):
         num, body = blocks[i], blocks[i + 1]
-        proj = 'nastran' if num == '3' else 'mystran' if num == '4' else None
+        proj = _by_test.get(num)
         if proj is None:
             continue
         origin = re.findall(
@@ -380,11 +423,14 @@ def archive(label: str = '', root: Path | None = None,
     copied, missing = [], []
     for art, rel in ARTIFACTS:
         src = src_root / rel
-        if not src.exists():
+        if src.is_dir():
+            _tar_zst(src, dest / art, src.name, executables_only=True)
+            copied.append(art)
+        elif src.exists():
+            shutil.copy2(src, dest / art)
+            copied.append(art)
+        else:
             missing.append(rel)
-            continue
-        shutil.copy2(src, dest / art)
-        copied.append(art)
 
     meta = {
         'revision': rev,
@@ -400,6 +446,12 @@ def archive(label: str = '', root: Path | None = None,
         # two builds of the same revision can differ (~1.6s of variance).
         'sha256': {n: _sha256_file(dest / n) for n in copied},
     }
+    # A tarred directory's own sha would be a fact about the tar — its
+    # timestamps move on every run.  The drivers' CONTENT digest is the one
+    # that answers "was this the same artifact", so it is recorded too.
+    for art, rel in ARTIFACTS:
+        if (src_root / rel).is_dir():
+            meta['sha256'][f'{art}:drivers'] = _dir_digest(src_root / rel)[0]
     if with_sources:
         _archive_sources(src_root, dest, meta)
 
@@ -458,17 +510,31 @@ def _index_row(name, rev, branch, dirty, label, sha, timings,
     reference sources measured 47.504s and 49.503s on consecutive gates), so
     a ``curr`` number is uninterpretable without the origin measured
     alongside it.  ``curr/origin`` is the figure to compare across rows.
+
+    LAPACK is carried for its ``curr`` number only: the gate does not build a
+    pure-Fortran reference of it, so its origin and ratio are ``-``.  That is
+    a real absence, not a missing measurement — writing a number there would
+    invent a denominator.  (A reference build of it CAN be made, and was, for
+    the LAPACK perf baseline — see ``docs/reference/lapack-perf-baseline.md``.
+    The gate simply does not, so no gate row has one.)
     """
     mo, mc = timings.get('mystran_origin_s', '-'), timings.get('mystran_curr_s', '-')
     no, nc = timings.get('nastran_origin_s', '-'), timings.get('nastran_curr_s', '-')
+    lo, lc = timings.get('lapack_origin_s', '-'), timings.get('lapack_curr_s', '-')
     mr = timings.get('mystran_ratio') or _ratio(mc, mo)
     nr = timings.get('nastran_ratio') or _ratio(nc, no)
+    lr = timings.get('lapack_ratio') or _ratio(lc, lo)
     return '\t'.join([
         name, rev, branch, 'dirty' if dirty else 'clean', label,
         sha.get('mystran_curr', '-')[:12],
         sha.get('nastran_curr', '-')[:12],
+        # LAPACK has no single binary: its artifact is the set of 62 test
+        # drivers, so the drivers' content digest identifies it (not the tar
+        # sha, which moves with the tar's timestamps).
+        sha.get('lapack_bin.tar.zst:drivers', '-')[:12],
         mo, mc, mr,
         no, nc, nr,
+        lo, lc, lr,
         src_sha[:12] if src_sha else '-',
         timings.get('gate', '-'),
         sources or '-',

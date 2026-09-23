@@ -28,7 +28,6 @@ import sys
 from pathlib import Path
 
 from . import bench, bench_suite
-from .runner import _resolve_jobs
 
 #: Where a corpus's plan lives, under its build directory.
 PLAN_NAME = 'verification_plan.json'
@@ -141,10 +140,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     plan, env = _plan_and_env(build_dir, args.origin, args.exe)
+    # `-j` is a DELIBERATE override for an experiment.  Without it the width
+    # stays whatever the plan declares, because a suite's width is part of its
+    # measurement — re-deriving it from the core count here would discard the
+    # declared value a second time, after `bench.plan_env` had already
+    # honoured it.
     if args.jobs:
         env.jobs = args.jobs
-    else:
-        env.jobs = _resolve_jobs(None)
 
     cases = bench_suite.discover(plan, env)
     if args.list:

@@ -2441,12 +2441,47 @@ struct _is_strish<X, std::void_t<decltype(std::string(std::declval<const X&>()))
 template<typename X>
 inline constexpr bool _is_strish_v = _is_strish<std::decay_t<X>>::value;
 
+// A fixed-length CHARACTER buffer: it knows its own element pointer and its
+// declared length (fstring<N>, fstring_view, fortran_char, ...).
+template<typename X, typename = void>
+struct _has_data_and_size : std::false_type {};
+template<typename X>
+struct _has_data_and_size<X, std::void_t<decltype(std::declval<const X&>().data()),
+                                         decltype(std::declval<const X&>().size())>>
+    : std::true_type {};
+
+// One concatenation operand, as characters.
+//
+// Fortran CHARACTER storage is space-padded and NOT NUL-terminated, so
+// ``std::string(x)`` on such a buffer runs ``strlen`` PAST the end of the
+// declaration and picks up whatever follows it in memory.  Measured: a
+// ``fstring<6>`` holding 'DISP6 ' converted to SEVEN characters, and a
+// 1-byte COMMON member to zero of them, because the byte after it happened
+// to be NUL.  That made ``RFDIR(1:LENR)//pthsep//MB6`` yield
+// '/a/b/rfDISP6' instead of '/a/b/rf/DISP6' -- and, being an out-of-bounds
+// read, it gave DIFFERENT answers in two builds of the same source.
+//
+// The declared length is the authority: it is what Fortran defines the
+// value's width to be, and each of these types already carries it.  A
+// proxy answers through its own str(), and a bare std::string / char
+// literal / char has no padding to get wrong.
+template<typename X>
+inline std::string _concat_operand(const X& x) {
+    if constexpr (_is_substr_proxy_v<X>) {
+        return x.str();
+    } else if constexpr (_has_data_and_size<std::decay_t<X>>::value) {
+        return std::string(x.data(), x.size());
+    } else {
+        return std::string(x);
+    }
+}
+
 template<typename A, typename B,
          std::enable_if_t<(_is_substr_proxy_v<A> || _is_strish_v<A>)
                           && (_is_substr_proxy_v<B> || _is_strish_v<B>)
                           && (_is_substr_proxy_v<A> || _is_substr_proxy_v<B>), int> = 0>
 inline std::string operator+(const A& a, const B& b) {
-    std::string lhs = std::string(a);
-    return lhs + std::string(b);
+    std::string lhs = _concat_operand(a);
+    return lhs + _concat_operand(b);
 }
 } // namespace f2c

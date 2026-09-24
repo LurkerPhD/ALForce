@@ -98,6 +98,32 @@ template<int R, typename Shape, typename A0, typename... An>
 void _sec_scan(const Shape&, int*, int*, int*, int*, A0, An...);
 
 template<typename T, int N = 1> struct arr;
+// The column-major odometer the fused walks use (defined with the section
+// machinery below; named here because arr's fused assignment needs it).
+template<int R> struct _sec_odo;
+
+// ``arr OP (section OPscalar k)`` — the whole array on the left, a lazy
+// section expression on the right.  Held so ONE assignment walks the
+// destination once, applying the operation in place; the alternative is
+// materializing the section into a fresh arr<T,1> per statement.  See
+// arr::operator= for the walk and the measured cost.
+template<typename T, int N, int R, typename E, typename S, int SOp, bool SRev, int Op>
+struct arr_accum_section {
+    T* _dst;                 // destination storage, already view-resolved
+    const int* _dim;         // destination extents (N of them)
+    int _cap;
+    // R is the SECTION's rank, deliberately independent of the destination's
+    // N: MITC8_B accumulates the trailing PLANE of a rank-3 array into a
+    // rank-2 array (``B = B + B_1(:,:,POINT)*h``), so the two walks run over
+    // different ranks.  Pinning R == N here is what made the first version of
+    // this overload silently not apply.
+    arrs_section_scalar_op<T, R, E, S, SOp, SRev> _rhs;
+    T _read(int i) const { return _rhs._read(i); }
+    int _count() const { return _rhs._count(); }
+    const int* _step_ptr() const { return _rhs._step_ptr(); }
+    const int* _cnt_ptr() const { return _rhs._cnt_ptr(); }
+    const int* _off_ptr() const { return _rhs._off_ptr(); }
+};
 
 // ── Traits: unified array-operand detection for assignment ────
 // Any type exposing to_arr() (f2c::arr itself, fortran_array's
@@ -1013,6 +1039,116 @@ struct arr {
             }
         });
         return *this;
+    }
+
+    // ── Fused RHS: ``arr = arr OP (section OPscalar k)`` ──────────
+    //
+    // MITC8_B writes, once per integration point inside a point loop:
+    //     B = B + B_1(:,:,POINT) * H_IS(POINT)
+    // The RHS node is LAZY, but without these overloads the generic
+    // ``operator=(const V&)`` below claims it and calls ``to_arr()`` —
+    // allocating a full ``arr<T,1>`` and walking the section a second time,
+    // once per statement.  Measured on that exact statement: 28.6ms
+    // materialized vs 16.7ms fused (1.7x), so the node's own comment
+    // ("those pay one allocation") was describing this text.
+    //
+    // Both walks visit the destination in COLUMN-MAJOR STORAGE ORDER, which
+    // is the order the section leaf reports its elements in and the order the
+    // eager form produced (``to_arr()`` is read back linearly).  The pairing
+    // is therefore identical to the materialized path.
+    template<typename E, typename S, int Op, bool Rev>
+    arr& operator=(const arrs_section_scalar_op<T, N, E, S, Op, Rev>& e) {
+        T* dst = _is_view() ? _view_ptr : _data.data();
+        _sec_odo<N> w = _storage_odo();
+        _sec_odo<N> ew(e._off_ptr(), e._step_ptr(), e._cnt_ptr());
+        const int m = capacity() < e._count() ? capacity() : e._count();
+        int b = w.first(), r = ew.first();
+        for (int i = 0; i < m; ++i) {
+            dst[b] = e._read(r);
+            b = w.next();
+            r = ew.next();
+        }
+        return *this;
+    }
+    // Accumulating form: ``arr +/- node`` is held lazily by
+    // ``arr_accum_section`` so the assignment below fuses it.
+    // NON-const on purpose: this form is only ever a WRITE destination
+    // (``b = b + sec*s``), and the fused walk writes through the pointer it
+    // hands out.  A const ``arr`` cannot supply a mutable data pointer, so
+    // ``b + sec*s`` on a const array correctly fails to compile.
+    template<typename E, typename S, int SOp, bool SRev, int R>
+    arr_accum_section<T, N, R, E, S, SOp, SRev, 0>
+    operator+(const arrs_section_scalar_op<T, R, E, S, SOp, SRev>& b) {
+        return {_is_view() ? _view_ptr : _data.data(), _dims.data(),
+                capacity(), b};
+    }
+    template<typename E, typename S, int SOp, bool SRev, int R>
+    arr_accum_section<T, N, R, E, S, SOp, SRev, 1>
+    operator-(const arrs_section_scalar_op<T, R, E, S, SOp, SRev>& b) {
+        return {_is_view() ? _view_ptr : _data.data(), _dims.data(),
+                capacity(), b};
+    }
+    template<int R, typename E, typename S, int SOp, bool SRev, int Op>
+    arr& operator=(const arr_accum_section<T, N, R, E, S, SOp, SRev, Op>& x) {
+        // WRITE this, READ the accumulator's left operand.  Those are the
+        // same array for the self-accumulating form this exists for
+        // (``b = b + sec*k``), and DIFFERENT for ``c = a + sec*k`` — writing
+        // through the accumulator's own pointer would silently store into
+        // ``a`` there.  Reading the old value from the left operand is what
+        // the eager form meant too: ``a + sec*k`` reads ``a``.
+        T* dst = _is_view() ? _view_ptr : _data.data();
+        const T* acc = x._dst;
+        const int* es = x._step_ptr();
+        const int* ec = x._cnt_ptr();
+        const int* eo = x._off_ptr();
+        int cap = capacity();
+        if (x._cap < cap) cap = x._cap;
+        const int m = cap < x._count() ? cap : x._count();
+        // CONTIGUOUS section: every dimension's step is exactly the running
+        // product of the counts before it, so the section is one linear run of
+        // storage.  That is the common shape — MITC8_B's trailing plane
+        // ``B_1(:,:,POINT)`` is counts (6,36,1) with steps (1,6,216), i.e. 216
+        // consecutive elements — and it must walk as a counter, not an
+        // odometer: the odometer's per-element carry branch blocks
+        // vectorization and measured SLOWER than the materialized form it was
+        // meant to beat (35ms vs 28ms).
+        bool contig = true;
+        int expect = 1, start = 0;
+        for (int d = 0; d < R; ++d) {
+            start += eo[d];
+            if (es[d] != expect) contig = false;
+            expect *= ec[d];
+        }
+        if (contig) {
+            // Element i of the section sits at storage offset start + i.
+            for (int i = 0; i < m; ++i) {
+                const T v = x._read(start + i);
+                dst[i] = Op == 0 ? static_cast<T>(acc[i] + v)
+                                 : static_cast<T>(acc[i] - v);
+            }
+            return *this;
+        }
+        _sec_odo<R> ew(eo, es, ec);
+        int r = ew.first();
+        for (int i = 0; i < m; ++i) {
+            const T v = x._read(r);
+            dst[i] = Op == 0 ? static_cast<T>(acc[i] + v)
+                             : static_cast<T>(acc[i] - v);
+            r = ew.next();
+        }
+        return *this;
+    }
+
+    // The destination's own storage walk (its section is the whole array).
+    _sec_odo<N> _storage_odo() const { return _storage_odo(_dims.data()); }
+    _sec_odo<N> _storage_odo(const int* dim) const {
+        int off[N], step[N], cnt[N];
+        int stride = 1;
+        for (int d = 0; d < N; ++d) {
+            off[d] = 0; step[d] = stride; cnt[d] = dim[d];
+            stride *= dim[d];
+        }
+        return _sec_odo<N>(off, step, cnt);
     }
 
     // write.h compatibility

@@ -71,20 +71,6 @@ constexpr bool _is_eigen_type_v = std::is_arithmetic_v<T> ||
     std::is_same_v<T, f2c_c8> || std::is_same_v<T, f2c_c16> ||
     std::is_same_v<T, f2c_l4>;
 
-// ── Helper: compute column-major flat index ───────────────────
-namespace detail {
-    template<typename Index>
-    inline Index flat_index(Index i1, Index d1) { return i1; }
-    template<typename Index>
-    inline Index flat_index(Index i1, Index d1, Index i2, Index d2) {
-        return i2 * d1 + i1;
-    }
-    template<typename Index>
-    inline Index flat_index(Index i1, Index d1, Index i2, Index d2, Index i3, Index d3) {
-        return (i3 * d2 + i2) * d1 + i1;
-    }
-} // namespace detail
-
 // ── Multi-dim slice contiguity (column-major) ──
 // A section is a contiguous run of the backing store iff its elements
 // in Fortran (column-major) order occupy a consecutive block: the flat
@@ -1574,121 +1560,6 @@ struct arr {
 };
 
 // ═══════════════════════════════════════════════════════════════════
-//  arrs — array with COMPILE-TIME extents
-// ═══════════════════════════════════════════════════════════════════
-//
-// Why this exists (measured, 3 rounds each, machine idle):
-//
-//   rank 2 (6x48)      arr<T,2> operator()   3.512 / 3.725 / 3.571 ms
-//                      Map<MatrixXd>        0.306 / 0.311 / 0.309 ms
-//                      arrs<T,6,48>         0.309 / 0.308 / 0.307 ms
-//                      flat data()[const]   0.296 / 0.295 / 0.301 ms
-//
-//   rank 3 (6x48x4)    arr<T,3> operator()   1.296 / 1.340 / 1.346 ms
-//                      precomputed strides  1.068 / 1.097 / 1.078 ms
-//                      arrs<T,6,48,4>       0.424 / 0.426 / 0.419 ms
-//                      flat data()[const]   0.431 / 0.435 / 0.431 ms
-//
-// `arr<T,N>` keeps its extents in a runtime member, so each subscript
-// multiplies by a value g++ cannot know — it cannot strength-reduce, and
-// at rank 3 even a precomputed-stride member access stays 2.5x off the
-// constant form.  Promoting the extents to TEMPLATE PARAMETERS is what
-// reproduces the flat form exactly (rank 3: 0.419 vs 0.421).
-//
-// This is why the generated code may spell `b(k, col, point)` for a
-// statically-shaped array: the notation costs nothing.  Reading and
-// writing go through `_p`; an owning one owns its storage, a view one
-// (a dummy argument, a section) does not.
-//
-// Storage stays the flat 1-D buffer, deliberately: the layout must remain
-// byte-identical to Fortran's column-major, and every existing runtime
-// routine (`_is_view`, `data()`, the raw section helpers) keeps working.
-// Eigen does not appear here — it has nothing to add to an element access
-// whose index is already a constant multiply-add.
-template<typename T, int A, int... Rest>
-class arrs {
-    static_assert(sizeof...(Rest) <= 4, "arrs: rank > 5 is not needed");
-public:
-    static constexpr int N = 1 + sizeof...(Rest);
-
-    // Extent of each dimension (compile time) and the total element count.
-    static constexpr int _ext[1 + sizeof...(Rest)] = {A, Rest...};
-    static constexpr int _total = [] {
-        int t = 1;
-        for (int d = 0; d < 1 + (int)sizeof...(Rest); ++d) t *= _ext[d];
-        return t;
-    }();
-
-    // Column-major offset, folded at COMPILE TIME by recursion over the
-    // extent pack — this is what makes the access cost equal to a hand
-    // written `p[(i-1) + (j-1)*A + ...]`.  It MUST be a template recursion:
-    // a constexpr function taking the dimension as a RUNTIME argument
-    // (`_stride(d)` in a loop) does not fold, and measured 1.079 ms against
-    // the 0.422 ms constant form.  No per-rank overloads either — the pack
-    // carries the ranks.
-    template<int D, int E0, int... Er>
-    static int _off(const int* is, const int* lb) {
-        const int cur = is[D] - lb[D];
-        if constexpr (sizeof...(Er) == 0) {
-            return cur;
-        } else {
-            return cur + E0 * _off<D + 1, Er...>(is, lb);
-        }
-    }
-
-    int _lb[1 + sizeof...(Rest)];
-    T* _p;
-    bool _owns;
-    std::vector<T> _data;
-
-    // ── Construction ──
-    arrs() : _p(nullptr), _owns(true) {
-        _data.assign(_total, T{});
-        _p = _data.data();
-        for (int d = 0; d < N; ++d) _lb[d] = 1;
-    }
-    // Non-owning view over caller storage (a dummy argument's descriptor).
-    arrs(T* src) : _p(src), _owns(false) {
-        for (int d = 0; d < N; ++d) _lb[d] = 1;
-    }
-    arrs(T* src, std::array<int, N> lb) : _p(src), _owns(false) {
-        for (int d = 0; d < N; ++d) _lb[d] = lb[d];
-    }
-    arrs(std::initializer_list<T> il) : _p(nullptr), _owns(true) {
-        _data.assign(_total, T{});
-        int i = 0;
-        for (const T& v : il) { if (i < _total) _data[i++] = v; }
-        _p = _data.data();
-        for (int d = 0; d < N; ++d) _lb[d] = 1;
-    }
-
-    bool _is_view() const { return !_owns; }
-    int size() const { return _total; }
-    int capacity() const { return _total; }
-    const T* data() const { return _p; }
-    T* data() { return _p; }
-    int extent(int d) const { return _ext[d]; }
-    int lbound(int d) const { return _lb[d]; }
-    void set_lb(int d, int v) { _lb[d] = v; }
-    // Rebind a view (Cray pointer support): same shape, new storage.
-    void set_ptr(T* src) { _p = src; _owns = false; }
-
-    // ── Element access: one constant multiply-add per subscript ──
-    template<typename... I>
-    T& operator()(I... idx) {
-        static_assert(sizeof...(I) == N, "arrs: subscript count must equal rank");
-        int is[N] = {static_cast<int>(idx)...};
-        return _p[_off<0, A, Rest...>(is, _lb)];
-    }
-    template<typename... I>
-    const T& operator()(I... idx) const {
-        static_assert(sizeof...(I) == N, "arrs: subscript count must equal rank");
-        int is[N] = {static_cast<int>(idx)...};
-        return _p[_off<0, A, Rest...>(is, _lb)];
-    }
-};
-
-// ═══════════════════════════════════════════════════════════════════
 //  farrs — statically-shaped array: inline storage, template extents
 // ═══════════════════════════════════════════════════════════════════
 //
@@ -1725,13 +1596,6 @@ public:
 // (converting those wholesale was measured to regress 136 e2e tests).
 template<typename T, int... Spec>
 class farrs;
-
-namespace detail {
-template<int... V> struct pack {};
-template<int L, int... R> struct head { static constexpr int value = L; };
-template<int... R> struct tail_q;
-template<int L, int... R> struct tail_q<L, R...> { using type = pack<R...>; };
-}  // namespace detail
 
 template<typename T, int... Spec>
 class farrs {

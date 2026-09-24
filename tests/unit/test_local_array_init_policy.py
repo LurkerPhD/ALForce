@@ -294,7 +294,7 @@ CASE = """\
 def _w_decls(code: str) -> list:
     """The OWNING local W declaration lines (the dummy view has _p_w)."""
     return [ln for ln in code.splitlines()
-            if "f2c::arr" in ln and " w(" in ln.replace("w (", "w(")
+            if "f2c::array" in ln and " w(" in ln.replace("w (", "w(")
             and "_p_w" not in ln]
 
 
@@ -362,7 +362,7 @@ def test_finit_local_zero_covers_multidim(tmp_path):
         "  real*8 :: a(3, 4)\n"
         "  write(*,'(F8.2)') sum(a)\n"
         "end program pm\n")
-    assert re.search(r"f2c::arr<f2c_r8, 2> a\(\{3, 4\}, f2c_r8\{\}\)", code), (
+    assert re.search(r"f2c::array<f2c_r8, 2> a\(\{3, 4\}, f2c_r8\{\}\)", code), (
         "rank-2 local was not emitted with the multi-dim fill "
         "constructor:\n" + "\n".join(
             ln for ln in code.splitlines() if " a(" in ln))
@@ -385,7 +385,7 @@ def test_finit_local_zero_covers_multidim_character(tmp_path):
         "  names(1,1) = 'ab'\n"
         "  write(*,'(A)') names(1,1)\n"
         "end program pc\n")
-    decls = [ln for ln in code.splitlines() if "names(" in ln and "f2c::arr" in ln]
+    decls = [ln for ln in code.splitlines() if "names(" in ln and "f2c::array" in ln]
     assert decls, "the rank-2 CHARACTER local was not emitted"
     assert r.returncode == 0, (
         "the --finit-local-zero declaration for a rank>=2 CHARACTER local "
@@ -513,11 +513,14 @@ def test_finit_local_zero_covers_only_fundamental_element_types(tmp_path):
               str(src), "-o", str(out), "--finit-local-zero"])
     assert r.returncode == 0, r.stderr[-1500:]
     code = "\n".join(p.read_text() for p in out.rglob("*.cpp"))
-    decls = [ln for ln in code.splitlines() if "f2c::arr" in ln]
+    decls = [ln for ln in code.splitlines() if "f2c::array" in ln]
     assert decls, "neither local array was emitted as an owning arr"
 
-    derived = [ln for ln in decls if "arr<t>" in ln]
-    numeric = [ln for ln in decls if "arr<f2c_r8>" in ln]
+    # Key on the ELEMENT type inside the unified ``f2c::array<...>``
+    # spelling — the old ``arr<t>`` / ``arr<f2c_r8>`` split was the same
+    # fact observed through the pre-unification type name.
+    derived = [ln for ln in decls if "f2c::array<t>" in ln]
+    numeric = [ln for ln in decls if "f2c::array<f2c_r8>" in ln]
     assert derived, "the derived-type array local was not emitted as arr<t>"
     assert numeric, "the numeric array local was not emitted as arr<f2c_r8>"
     assert all(", t{})" not in ln for ln in derived), (

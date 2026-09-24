@@ -104,7 +104,7 @@ def test_static_shape_dummy_uses_fortran_subscripts(tmp_path):
     out, code = _generate(tmp_path)
     # The dummy was bound as an inline view carrying its shape as template
     # arguments.
-    view = [ln for ln in code.splitlines() if "farrs_view" in ln]
+    view = [ln for ln in code.splitlines() if "f2c::ext<" in ln]
     assert view, (
         "the compile-time-shaped dummy was not bound as an inline view:\n"
         + "\n".join(ln for ln in code.splitlines() if "_p_b" in ln or "_p_tensor" in ln))
@@ -214,7 +214,7 @@ def test_runtime_extent_keeps_operator(tmp_path):
               str(src), "-o", str(out)])
     assert r.returncode == 0, r.stderr[-1500:]
     code = "\n".join(p.read_text() for p in out.rglob("*.cpp"))
-    view = [ln for ln in code.splitlines() if "farrs_view" in ln]
+    view = [ln for ln in code.splitlines() if "f2c::ext<" in ln]
     assert not view, (
         "B(6,N) has a runtime extent, so it cannot be an inline view — its "
         "extents are runtime members:\n" + "\n".join(view))

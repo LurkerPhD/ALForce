@@ -373,7 +373,7 @@ class TestVarDeclEdges:
         arr = CppArrayType(element_type=_int32(), extents=["10"])
         d = CppVarDecl(name="a", type=arr)
         cpp = _emit_func(_func(body=[d]))
-        assert "f2c::arr<f2c_integer> a(10);" in cpp
+        assert "f2c::array<f2c_integer> a(10);" in cpp
 
     def test_array_var_decl_lower_bound(self):
         arr = CppArrayType(element_type=_int32(), extents=["10"], lower_bounds=["0"])

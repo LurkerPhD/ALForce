@@ -145,7 +145,7 @@ class TestGlobalVars:
         gv = CppGlobalVar(name="g", type=arr, is_static=True, init="{0}")
         cpp = emit_translation_unit(_tu(global_vars=[gv]))
         # single-extent arr emits the omit_rank form: f2c::arr<f2c_i4>
-        assert "f2c::arr<f2c_i4> g(10);" in cpp
+        assert "f2c::array<f2c_i4> g(10);" in cpp
 
 
 # ── Function emission ────────────────────────────────────────────
@@ -308,11 +308,11 @@ class TestEmitType:
     def test_array(self):
         arr = CppArrayType(element_type=_int32(), extents=["10"])
         # single-extent → omit_rank form
-        assert emit_type(arr) == "f2c::arr<f2c_i4>"
+        assert emit_type(arr) == "f2c::array<f2c_i4>"
 
     def test_array_multi_extent(self):
         arr = CppArrayType(element_type=_int32(), extents=["4", "8"])
-        assert emit_type(arr) == "f2c::arr<f2c_i4, 2>"
+        assert emit_type(arr) == "f2c::array<f2c_i4, 2>"
 
 
 # ── Header emission ──────────────────────────────────────────────

@@ -76,7 +76,7 @@ def test_assumed_size_view_keeps_rank_and_bounds_the_last_dim():
     _emit_array_derefs([p], set(), lines)
     text = "\n".join(lines)
 
-    assert "f2c::arr<f2c_r8, 2>" in text, (
+    assert "f2c::array<f2c_r8, 2>" in text, (
         "秩必须等于 Fortran 秩（源码写 A(i,j)，operator() 要求 "
         f"sizeof...(I) == N）：\n{text}")
     # 末维必须是一个有界的占位（1），不能是 0 / 空 / 无界
@@ -102,7 +102,7 @@ def test_a_bogus_last_extent_overruns_while_the_placeholder_does_not(tmp_path):
         "#include <array>\n"
         "static f2c_r8 store[64] = {};\n"
         "void f() {\n"
-        "    f2c::arr<f2c_r8, 2> a(store, std::array<int, 2>{5, 1});\n"
+        "    f2c::array<f2c_r8, 2> a(store, std::array<int, 2>{5, 1});\n"
         "    a = 7.0;   // whole-array on a VIEW -> capacity() = 5*1 = 5\n"
         "}\n")
     rc = _run(["g++", "-std=c++17", "-O0", "-fsanitize=address", "-I",
@@ -131,8 +131,8 @@ def test_no_producer_can_name_a_rank_less_arr():
         "末维永远是一个**有界占位**，而不是缺失。"
         f"实际签名: {sig}")
     # 无论怎么调，都得不到 0 秩
-    assert arr_type_name("f2c_r8", 1) != "f2c::arr<f2c_r8, 0>"
-    assert arr_type_name("f2c_r8", 2) == "f2c::arr<f2c_r8, 2>"
+    assert arr_type_name("f2c_r8", 1) != "f2c::array<f2c_r8, 0>"
+    assert arr_type_name("f2c_r8", 2) == "f2c::array<f2c_r8, 2>"
 
 
 if __name__ == "__main__":

@@ -238,8 +238,13 @@ class TestSliceRef:
         assert e.render() == "a(2, {1, 3})"
 
     def test_render_strided(self):
+        # A stepped section takes the SAME brace notation as a unit-step one
+        # — ``{lo, hi, step}`` — because the runtime's brace overload routes
+        # a stepped triple to slice_stride.  The old explicit
+        # ``.slice(f2c::range{...})`` spelling existed only because the brace
+        # form used to drop the step silently.
         e = CppSliceRef(name="a", slices=[CppSliceRange(lo="1", hi="9", step="2")])
-        assert e.render() == "a.slice(f2c::range{1, 9, 2})"
+        assert e.render() == "a({1, 9, 2})"
 
 
 class TestRowRef:

@@ -156,7 +156,7 @@ class TestTypeNameHelpers:
         assert fstring_type_name(10) == "f2c::fstring<10>"
 
     def test_arr_type_name(self):
-        assert arr_type_name("f2c_real", 2) == "f2c::arr<f2c_real, 2>"
+        assert arr_type_name("f2c_real", 2) == "f2c::array<f2c_real, 2>"
 
     def test_arr_assumed_size_keeps_the_fortran_rank(self):
         """假定大小没有"无秩"形式 —— 秩永远等于 Fortran 秩。
@@ -178,11 +178,11 @@ class TestTypeNameHelpers:
             arr_type_name).parameters, (
             "还有 `assumed_size` 参数就等于还留着 `f2c::arr<T, 0>` 这条"
             "无秩命名路径；秩必须永远等于 Fortran 秩")
-        assert arr_type_name("f2c_real", 1) == "f2c::arr<f2c_real, 1>"
-        assert arr_type_name("f2c_real", 2) == "f2c::arr<f2c_real, 2>"
+        assert arr_type_name("f2c_real", 1) == "f2c::array<f2c_real, 1>"
+        assert arr_type_name("f2c_real", 2) == "f2c::array<f2c_real, 2>"
 
     def test_arr_omit_rank(self):
-        assert arr_type_name("f2c_real", 1, omit_rank=True) == "f2c::arr<f2c_real>"
+        assert arr_type_name("f2c_real", 1, omit_rank=True) == "f2c::array<f2c_real>"
 
     def test_common_ref_type_name(self):
         assert common_ref_type_name("f2c_real") == "f2c::common_ref<f2c_real>"
@@ -198,7 +198,7 @@ class TestTypeNameHelpers:
 
     def test_arr_template_constants(self):
         from src.type_mapping import ARR_TEMPLATE
-        assert ARR_TEMPLATE == "f2c::arr"
+        assert ARR_TEMPLATE == "f2c::array"
 
 
 

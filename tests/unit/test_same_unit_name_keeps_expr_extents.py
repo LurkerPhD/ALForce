@@ -81,7 +81,7 @@ def _decls(cpp: Path) -> dict:
     """`{变量名: 方括号里的整个形状原文}` —— 只看声明行。"""
     out = {}
     for m in re.finditer(
-            r"f2c::arr<\s*[\w:]+(?:\s*,\s*\d+)?\s*>\s+(\w+)\s*\((.*?)\)\s*;",
+            r"f2c::array<\s*[\w:]+(?:\s*,\s*\d+)?\s*>\s+(\w+)\s*\((.*?)\)\s*;",
             cpp.read_text()):
         out[m.group(1)] = m.group(2).strip()
     return out

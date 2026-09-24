@@ -112,13 +112,13 @@ class TestArrayDerefs:
         p = _vp("arr", type=_arr(CppFundamentalType("f2c_r4", 4), ["10"]))
         deref, _ = expand_void_params([p])
         joined = "\n".join(deref)
-        assert "f2c::farrs_view<f2c_r4, 10, 1> arr{static_cast<f2c_r4*>(_p_arr)};" in joined
+        assert "f2c::array<f2c_r4, 1, f2c::ext<10, 1>> arr{static_cast<f2c_r4*>(_p_arr)};" in joined
 
     def test_multi_dim_array(self):
         p = _vp("a", type=_arr(CppFundamentalType("f2c_r4", 4), ["4", "8"]))
         deref, _ = expand_void_params([p])
         joined = "\n".join(deref)
-        assert "f2c::farrs_view<f2c_r4, 4, 8, 1, 1> a{static_cast<f2c_r4*>(_p_a)};" in joined
+        assert "f2c::array<f2c_r4, 2, f2c::ext<4, 8, 1, 1>> a{static_cast<f2c_r4*>(_p_a)};" in joined
 
     def test_assumed_size_binds_as_a_non_owning_arr_view(self):
         # assumed-size arrays bind the SAME non-owning f2c::arr view every
@@ -144,7 +144,7 @@ class TestArrayDerefs:
         assert "f2c_r4* a = static_cast<f2c_r4*>(_p_a);" not in joined, (
             "an assumed-size dummy must not come back as a raw pointer — that "
             f"is what made every section operation a special case:\n{joined}")
-        assert ("f2c::arr<f2c_r4, 1> a"
+        assert ("f2c::array<f2c_r4, 1> a"
                 "(static_cast<f2c_r4*>(_p_a), std::array<int, 1>{1});"
                 in joined), (
             f"expected a non-owning arr view with the last extent as 1:\n{joined}")
@@ -160,7 +160,7 @@ class TestArrayDerefs:
                                is_assumed_shape=True))
         deref, _ = expand_void_params([p])
         joined = "\n".join(deref)
-        assert "f2c::fortran_array<f2c_r4, 2>& a = *static_cast<f2c::fortran_array<f2c_r4, 2>*>(_p_a);" in joined
+        assert "f2c::array<f2c_r4, 2, f2c::abi>& a = *static_cast<f2c::array<f2c_r4, 2, f2c::abi>*>(_p_a);" in joined
         assert "_f2c_dim_a_0" not in joined
 
     def test_array_with_non_std_lower_bound(self):
@@ -168,7 +168,7 @@ class TestArrayDerefs:
                                lower_bounds=["0"]))
         deref, _ = expand_void_params([p])
         joined = "\n".join(deref)
-        assert "f2c::farrs_view<f2c_r4, 10, 0> a{static_cast<f2c_r4*>(_p_a)};" in joined
+        assert "f2c::array<f2c_r4, 1, f2c::ext<10, 0>> a{static_cast<f2c_r4*>(_p_a)};" in joined
 
 
 # ── expand_void_params: assumed-character ───────────────────────

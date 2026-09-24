@@ -37,17 +37,17 @@ class TestArray:
     def test_single_extent_omit_rank(self):
         arr = CppArrayType(element_type=CppFundamentalType("f2c_real", 4),
                            extents=["10"])
-        assert type_to_string(arr) == "f2c::arr<f2c_real>"
+        assert type_to_string(arr) == "f2c::array<f2c_real>"
 
     def test_multi_extent(self):
         arr = CppArrayType(element_type=CppFundamentalType("f2c_real", 4),
                            extents=["4", "8"])
-        assert type_to_string(arr) == "f2c::arr<f2c_real, 2>"
+        assert type_to_string(arr) == "f2c::array<f2c_real, 2>"
 
     def test_view(self):
         arr = CppArrayType(element_type=CppFundamentalType("f2c_real", 4),
                            extents=["4", "8"])
-        assert type_to_string(arr) == "f2c::arr<f2c_real, 2>"
+        assert type_to_string(arr) == "f2c::array<f2c_real, 2>"
 
     def test_an_empty_extents_array_is_not_a_produced_shape(self):
         """空 `extents` 没有任何产出者 —— 实测语料 0 次。
@@ -63,14 +63,14 @@ class TestArray:
         """
         arr = CppArrayType(element_type=CppFundamentalType("f2c_real", 4),
                            extents=["4"], is_assumed_size=True)
-        assert type_to_string(arr) == "f2c::arr<f2c_real>", (
+        assert type_to_string(arr) == "f2c::array<f2c_real>", (
             "假定大小哑元保留 Fortran 秩（末维由 binder 写成有界占位）："
             "秩不能塌成 0 —— 源码写 A(i,j)，operator() 要求 sizeof...(I)==N。"
             "rank 1 按既有约定走 omit_rank，即 arr<T>（默认模板参数为 1）")
 
     def test_nested_element_string(self):
         arr = CppArrayType(element_type=CppStringType(length=5), extents=["3"])
-        assert type_to_string(arr) == "f2c::arr<f2c::fstring<5>>"
+        assert type_to_string(arr) == "f2c::array<f2c::fstring<5>>"
 
 
 class TestPointer:

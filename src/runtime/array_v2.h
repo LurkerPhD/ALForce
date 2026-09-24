@@ -3311,13 +3311,28 @@ struct arrs_section_scalar_op {
     // ``sec = sec OP k`` form does not, because arrs_section's fused
     // operator= claims it before this is ever reached.
     //
-    // Same result the pre-fusion eager arithmetic produced: the operand's own
-    // flattened value (rank 1, column-major), operation by operation, so the
-    // rounding of a chain is identical to evaluating it eagerly.
+    // ONE pass: the chain is applied as each element is read, straight into
+    // the fresh array.  Gathering into a temporary and then rewriting it in
+    // place is the same result for two passes over the data, and this is the
+    // shape MYSTRAN's MITC8_B runs once per integration point.
+    //
+    // The result is always an INDEPENDENT array, never a view of the
+    // section's storage — the write below would otherwise land in the
+    // source.  Same result the pre-fusion eager arithmetic produced: the
+    // operand's own flattened value (rank 1, column-major), operation by
+    // operation, so the rounding of a chain is identical to evaluating it
+    // eagerly.
     arr<T, 1> to_arr() const {
-        arr<T, 1> r = _e.to_arr();
-        int n = r.size();
-        for (int i = 0; i < n; ++i) r._data[i] = _op(r._data[i]);
+        arr<T, 1> r(_count());
+        int dstep[R];
+        int acc = 1;
+        const int* cnt = _cnt_ptr();
+        for (int d = 0; d < R; ++d) { dstep[d] = acc; acc *= cnt[d]; }
+        const int* off = _off_ptr();
+        int so = 0;
+        for (int d = 0; d < R; ++d) so += off[d];
+        _sec_walk2<R - 1>(_step_ptr(), cnt, so, dstep, cnt, 0,
+                          [&](int so2, int do2) { r._data[do2] = _read(so2); });
         return r;
     }
 

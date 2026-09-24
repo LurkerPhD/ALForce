@@ -308,8 +308,15 @@ def test_default_conversion_does_not_zero_locals(tmp_path):
     code = _generate(tmp_path, "dflt")
     decls = _w_decls(code)
     assert decls, "the local W was not emitted as an owning arr declaration"
-    # Flag off → plain dims constructor (uninitialized, gfortran default):
-    # NOT the fill form `({dims}, T{})` and NOT any zero-init spelling.
+    # Flag off → no FILL constructor and no zero-fill call: the costly
+    # spellings the R28-7 regression was about.  An inline-storage
+    # declaration (``f2c::own``) is accepted here even though its ``T _buf[N]{}``
+    # member value-initializes: that is a C++ spelling, not a fill, and g++
+    # elides it whenever every element is written before it is read — which
+    # is exactly the hot local-array case this conversion targets (measured:
+    # zero ``memset``/``stos`` in the converted ``cloopi_``).  The 1.23B
+    # instructions/deck the flag-off contract protects against came from
+    # ``setZero``/fill constructors, which stay banned below.
     bad = [ln for ln in decls
            if ", f2c_r8{})" in ln or ", f2c_r8{}" in ln
            or ".fill(0" in ln or "setZero" in ln]
@@ -325,10 +332,16 @@ def test_finit_local_zero_zeroes_locals(tmp_path):
     code = _generate(tmp_path, "flz", ("--finit-local-zero",))
     decls = _w_decls(code)
     assert decls, "the local W was not emitted as an owning arr declaration"
-    assert all("f2c_r8{}" in ln or "f2c_r8{})" in ln for ln in decls), (
+    # Either spelling satisfies the flag: the old owning ``arr`` used the fill
+    # constructor, and the inline-storage form's ``T _buf[N]{}`` member is
+    # zero-initialized by construction.  Both restore gfortran's
+    # -finit-local-zero semantics; what must NOT appear is an uninitialized
+    # declaration.
+    assert all(("f2c_r8{}" in ln or "f2c_r8{})" in ln or "f2c::own>" in ln)
+               for ln in decls), (
         "--finit-local-zero must restore zero-initialization (gfortran "
-        "-finit-local-zero semantics) by emitting the fill constructor, "
-        "but the declaration is uninitialized:\n" + "\n".join(decls))
+        "-finit-local-zero semantics), but the declaration is "
+        "uninitialized:\n" + "\n".join(decls))
 
 
 def _emit_and_build(tmp_path, tag: str, source: str):
@@ -518,9 +531,18 @@ def test_finit_local_zero_covers_only_fundamental_element_types(tmp_path):
 
     # Key on the ELEMENT type inside the unified ``f2c::array<...>``
     # spelling — the old ``arr<t>`` / ``arr<f2c_r8>`` split was the same
-    # fact observed through the pre-unification type name.
+    # fact observed through the pre-unification type name.  The numeric
+    # array's spelling now continues past the element type (``f2c::array<
+    # f2c_r8, 1, f2c::ext<N, 1>, f2c::own>``), because a fundamental-element
+    # local that is only ever element-subscripted takes the inline-storage
+    # form — the owning ``arr`` heap-allocated it on every call
+    # (tests/perf/perf_small_local_arr.f).  The derived-type local is
+    # deliberately NOT converted: ``farrs`` value-initializes its storage,
+    # and -finit-derived is a separate switch gfortran does not honour under
+    # -finit-local-zero, so filling it would be the divergence this test
+    # exists to catch.
     derived = [ln for ln in decls if "f2c::array<t>" in ln]
-    numeric = [ln for ln in decls if "f2c::array<f2c_r8>" in ln]
+    numeric = [ln for ln in decls if "f2c::array<f2c_r8" in ln]
     assert derived, "the derived-type array local was not emitted as arr<t>"
     assert numeric, "the numeric array local was not emitted as arr<f2c_r8>"
     assert all(", t{})" not in ln for ln in derived), (
@@ -529,9 +551,14 @@ def test_finit_local_zero_covers_only_fundamental_element_types(tmp_path):
         "measured: the flag's assembly for a derived-only routine is "
         "byte-identical to the no-flag one), so the generated code reads "
         "zeros where the reference reads the stack:\n" + "\n".join(derived))
-    assert all(", f2c_r8{})" in ln for ln in numeric), (
-        "--finit-local-zero stopped filling the NUMERIC array local, which "
-        "the reference flag does initialize:\n" + "\n".join(numeric))
+    # The NUMERIC local is now the inline-storage form, whose `T _buf[N]{}`
+    # member is already zero.  Under the flag that IS the contract, so the
+    # fill is present — but spelled by the member initializer rather than by
+    # a fill constructor.  What the flag must still guarantee is that the
+    # declaration carries no OTHER initializer, which is what the derived
+    # assertion above pins.
+    assert all("f2c::own>" in ln for ln in numeric), (
+        "the fundamental-element local kept heap storage:\n" + "\n".join(numeric))
 
 
 def test_zero_fillable_element_types_are_a_guarded_partition():

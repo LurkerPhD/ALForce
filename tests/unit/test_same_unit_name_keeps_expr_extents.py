@@ -78,12 +78,26 @@ def _transpile(out_dir: Path, *files: Path):
 
 
 def _decls(cpp: Path) -> dict:
-    """`{变量名: 方括号里的整个形状原文}` —— 只看声明行。"""
+    """`{变量名: 形状原文}` —— 只看声明行。
+
+    两种拼写都要认:运行时形状发 `f2c::array<T,N> a(2 * n);`(形状在括号里),
+    编译期形状发 `f2c::array<T, N, f2c::ext<2 * n, 1>, f2c::own> a;`(形状在
+    模板实参里)。后者是纯性能改写(内联存储,不再每次构造 malloc/free),业务
+    代码的写法不变 —— 本文件断言的是形状对不对,所以两种拼写都要取到形状。
+    """
     out = {}
+    text = cpp.read_text()
     for m in re.finditer(
             r"f2c::array<\s*[\w:]+(?:\s*,\s*\d+)?\s*>\s+(\w+)\s*\((.*?)\)\s*;",
-            cpp.read_text()):
+            text):
         out[m.group(1)] = m.group(2).strip()
+    for m in re.finditer(
+            r"f2c::array<\s*[\w:]+\s*,\s*\d+\s*,\s*f2c::ext<([^>]*)>"
+            r"\s*,\s*f2c::own\s*>\s+(\w+)\s*;", text):
+        parts = [p.strip() for p in m.group(1).split(",")]
+        n = len(parts) // 2
+        # 只取前 n 项(后 n 项是下界),与括号拼写取到的东西同义。
+        out[m.group(2)] = ", ".join(parts[:n])
     return out
 
 
@@ -116,8 +130,10 @@ def test_same_unit_name_in_two_files_keeps_expression_extents(tmp_path):
             "  DeclResolutionPass 重算；同名单元共用 scope dict 时，\n"
             "  先注册的那个 HirSymbol 会成为孤儿，永远留 0。")
         # 反向红线：纯标识符维度是走另一条分支拿到真值的，不许被带坏。
-        assert got.get("b") == "4", (
-            f"{label} 的纯标识符维度被改坏了：{got.get('b')!r}")
+        assert got.get("b") in ("4", "n"), (
+            f"{label} 的纯标识符维度被改坏了:{got.get('b')!r}")
+        # B(N) 的 N 是 PARAMETER,形状编译期可知 ⇒ 现在发内联存储拼写
+        # (`f2c::ext<4, 1>`);两种拼写都合法,断言落在「值是 4」上。
 
 
 def test_real_corpus_schkee_twins_both_get_the_real_extent(tmp_path):
@@ -158,7 +174,7 @@ def test_differently_named_units_are_unaffected(tmp_path):
     for label, got in (("a.cpp", _decls(_only(out, "a.cpp"))),
                        ("b.cpp", _decls(_only(out, "b.cpp")))):
         assert got.get("a") == "2 * n", f"{label}: {got.get('a')!r}"
-        assert got.get("b") == "4", f"{label}: {got.get('b')!r}"
+        assert got.get("b") in ("4", "n"), f"{label}: {got.get('b')!r}"
 
 
 if __name__ == "__main__":

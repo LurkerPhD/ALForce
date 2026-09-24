@@ -33,12 +33,20 @@ elemental application, reshape) stops compiling.  The shape that broke it
 is a section assignment: ``M(2:3) = L(1:2)`` emitted as
 ``m.slice(f2c::range{2, 3}) = l.slice({1, 2})``.
 
-So the contracts below are necessary but NOT sufficient.  A future attempt
-must either narrow the conversion to a structurally detectable subset (the
-body must reference the name only through scalar subscripts and whole-array
-argument passing) or extend ``fixed_arr`` to the full local surface, and
-must be validated against the full e2e corpus — not only against this file.
-The revert is 944320b3.
+So the contracts below are necessary but NOT sufficient: any attempt must be
+validated against the full e2e corpus, not only against this file.
+
+**FIXED.** The first option above is what landed: the conversion is narrowed
+to a structurally detectable subset, decided from the HIR by
+``src/hir/array_use.py`` — a local converts only when every reference to it
+is a scalar element subscript of matching arity, and every other use (a bare
+name, an intrinsic or I/O argument, a section, a vector subscript, a
+DATA-initialized array, a flat subscript on a rank>=2 array) keeps it on
+``arr``.  The subset is an ALLOW-LIST, so a use the walk does not recognize
+costs a missed optimization rather than a mistyped declaration.  Measured:
+the blanket form gave 170 build failures and 6 DIFFs across the e2e suite;
+the narrowed form gives 0 and 0, with ``perf_small_local_arr`` at ~1.0x
+(4.64ms -> 1.70ms per run against gfortran's 1.47ms).
 """
 
 from __future__ import annotations
@@ -154,11 +162,6 @@ def test_small_local_arrays_agree_with_gfortran(tmp_path):
         f"  generated : {b.stdout!r}")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="R27-4 unfixed: the conversion is reverted (944320b3) — the "
-           "mechanism is verified but the shape guard is not. See the module "
-           "docstring; strict=True so a real fix must unmark this.")
 def test_hot_local_array_does_not_allocate_per_iteration(tmp_path):
     """The cost contract: a call must not malloc the local, measured directly.
 

@@ -1,0 +1,5 @@
+# gap_module_descriptor_section_bounds — both files are converted (the
+# module that declares AA and the program that sections it), so the
+# elided-bound spelling of f2c::fortran_array is exercised end to end.
+md.f90
+p.f90

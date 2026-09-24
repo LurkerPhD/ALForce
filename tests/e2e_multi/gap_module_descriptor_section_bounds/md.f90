@@ -1,0 +1,4 @@
+      MODULE MD
+      IMPLICIT NONE
+      REAL*8, ALLOCATABLE :: AA(:,:)
+      END MODULE MD

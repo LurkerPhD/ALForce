@@ -57,6 +57,17 @@ def emit_type(t: CppType) -> str:
     return type_to_string(t)
 
 
+def local_array_is_farrs(t: CppType) -> bool:
+    """Whether a body-local array is declared ``f2c::farrs``.
+
+    Thin forwarder to the single authority in ``src.type_mapping``, so the
+    declaration side and any lowering reader share one answer — the same
+    arrangement ``module_array_is_farrs`` below has.
+    """
+    from src.type_mapping import local_array_is_farrs as _f
+    return _f(t)
+
+
 def module_array_is_farrs(t: CppType) -> bool:
     """Whether a module explicit-shape array is declared ``f2c::farrs``.
 
@@ -210,6 +221,37 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
                 init = f"({dim_args}, {_iv})"
             lines.append("    " * indent
                          + f"{prefix}{cpp_type_str} {stmt.name}{init};{comment}")
+        elif local_array_is_farrs(cpp_type):
+            # A body-local array whose shape is a compile-time fact AND
+            # whose every reference is a scalar element subscript takes the
+            # same inline-storage type a module explicit-shape array gets:
+            # the extents become template arguments and the offset folds to
+            # a constant.  What distinguishes it from the ``f2c::arr`` it
+            # replaces is STORAGE — ``farrs``'s only member is ``T _buf[N]``,
+            # so the declaration allocates nothing, where ``arr`` holds an
+            # Eigen ``Dynamic`` matrix and malloc/frees on every
+            # construction.  For the NASTRAN cdcomp/cloop idiom
+            # (``cloop``/``cxloop`` called ~200K times per deck) that is
+            # ~600K malloc/free pairs, ~11% of D07-02-2A's instructions
+            # (tests/perf/perf_small_local_arr.f: 4.64ms -> 1.70ms per run,
+            # against gfortran's 1.47ms).
+            #
+            # No dims argument is written: the extents ARE the type, so the
+            # declaration reads as the Fortran ``DOUBLE PRECISION X1(2)``
+            # does minus the repeated shape.  That also keeps ``farrs`` an
+            # AGGREGATE — declaring any constructor here would silently kill
+            # the braced initialization generated code uses for character
+            # arrays (``= {"A0", ...}``), which cost 25 e2e cases when tried.
+            elem_str = emit_type(cpp_type.element_type)
+            _lbs = [str(b).strip() for b in (cpp_type.lower_bounds or [])]
+            _spec = ", ".join(
+                [str(e).strip() for e in cpp_type.extents]
+                + (_lbs if len(_lbs) == len(cpp_type.extents)
+                   else ["1"] * len(cpp_type.extents)))
+            from src.abi.names import farrs_type_name
+            lines.append("    " * indent
+                         + f"{prefix}{farrs_type_name(elem_str, _spec)} "
+                           f"{stmt.name};{comment}")
         else:
             # --finit-local-zero: declaration = assignment (fill ctor),
             # mirroring gfortran's opt-in flag.  Default (flag off):

@@ -432,5 +432,72 @@ class DeclResolutionPass(Pass):
         # lowering (which reads ``module_vars`` to emit module globals) sees
         # the same extents as the symbol table.
         self._sync_module_var_types(gs, ctx)
+        self._mark_local_inline_arrays(gs, ctx)
 
         return PassResult.success(input_data)
+
+    def _mark_local_inline_arrays(self, gs: ScopedSymbolTable,
+                                  ctx: PassContext) -> None:
+        """Clear body-local arrays for the inline-storage declaration.
+
+        A local array with a compile-time shape is declared ``f2c::farrs``
+        (inline storage, no allocation) instead of the owning ``f2c::arr``
+        (an Eigen ``Dynamic`` matrix, malloc/free on every construction)
+        when it is never used as a whole array.  See
+        ``src/hir/array_use.py`` for why that clearance is required and why
+        it can only be computed here: this pass holds both the symbol table
+        (the shape) and the HIR (the uses), while ``decl_hir`` — the file
+        that lowers the declaration — sees an empty symbol table.
+
+        Conservative by construction: a name absent from the walk's result
+        is NOT cleared, so an unrecognized use keeps the ``arr`` declaration
+        rather than converting it.
+        """
+        from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType
+        from src.hir.array_use import names_used_whole
+
+        # The walk needs each name's rank to tell a rank-matching element
+        # subscript from a flat one, so publish the ranks it asks for.  Keyed
+        # by (unit, name) — a name alone cannot identify a scope.
+        rank_map = {}
+        for unit, _vname, sym in gs.items_each_scope():
+            if sym.is_array and sym.dimensions:
+                rank_map[((unit or "").lower(), sym.name.lower())] = len(sym.dimensions)
+
+        def _rank_of(ulow: str, name_lower: str) -> int:
+            return rank_map.get((ulow, name_lower), 0)
+
+        whole = names_used_whole(getattr(ctx, 'hir_units', None) or [], _rank_of)
+        if not whole:
+            return
+        for unit, _vname, sym in gs.items_each_scope():
+            if not sym.is_array or not isinstance(sym.cpp_type, CppArrayType):
+                continue
+            if (sym.is_dummy or sym.is_common or sym.is_parameter
+                    or sym.is_cray_pointee or sym.is_equivalence
+                    or sym.init_value is not None
+                    or sym.storage_class not in ("", "LOCAL")):
+                continue
+            # Only a FUNDAMENTAL element type (numeric / logical) converts.
+            # ``farrs`` declares ``T _buf[N]{}``, so its storage is
+            # value-initialized; two contracts depend on which element types
+            # are in scope here:
+            #
+            # * a CHARACTER element has no zero-fill of its own — the
+            #   ``--finit-local-zero`` path reaches it through the runtime's
+            #   fill constructor, and a dynamic-length element additionally
+            #   needs ``resize_each``, which only ``arr`` has
+            #   (gap_char_array_len_dummy_substr_write);
+            # * a DERIVED-type element is OUTSIDE the flag's scope entirely
+            #   (-finit-derived is a separate switch, measured byte-identical
+            #   assembly), so value-initializing it is the divergence
+            #   ``test_finit_local_zero_covers_only_fundamental_element_types``
+            #   pins.
+            #
+            # Excluding them is the conservative direction: a missed
+            # optimization, never a mistyped declaration.
+            if not isinstance(sym.cpp_type.element_type, CppFundamentalType):
+                continue
+            if sym.name.lower() in whole.get((unit or "").lower(), ()):
+                continue
+            sym.cpp_type.local_inline_storage = True

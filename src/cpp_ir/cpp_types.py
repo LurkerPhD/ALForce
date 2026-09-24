@@ -229,6 +229,14 @@ class CppArrayType(CppType):
     # under --finit-local-zero, mirroring gfortran's opt-in flag; the
     # default (flag off) is gfortran's default — uninitialized locals.
     zero_init: bool = False
+    # True → this is a BODY-LOCAL array whose shape is a compile-time fact
+    # and whose every reference is a scalar element subscript, so the
+    # declaration may take the inline-storage ``f2c::farrs`` instead of the
+    # owning ``f2c::arr`` (no malloc per construction).  Set by
+    # DeclResolutionPass from ``src/hir/array_use.py``; the authority for
+    # whether a given declaration may be written that way is
+    # ``type_mapping.module_array_is_farrs`` plus this flag.
+    local_inline_storage: bool = False
 
 
 # ── String types ────────────────────────────────────────────────────

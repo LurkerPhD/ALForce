@@ -635,12 +635,60 @@ def module_array_is_farrs(cpp_type: Any) -> bool:
     whose extent is a symbol the native module owns) is not a compile-time
     shape at all.
     """
+    return _array_shape_is_compile_time(cpp_type)
+
+
+def local_array_is_farrs(cpp_type: Any) -> bool:
+    """True when a BODY-LOCAL array is declared as the inline-storage type.
+
+    The local half of :func:`module_array_is_farrs`, and deliberately a
+    separate decision rather than a wider ``module_array_is_farrs``: a
+    module array's declaration is shared with every other translation unit
+    and so must follow from its SHAPE alone, while a local's may follow
+    from its USES — which only the pass that owns both the symbol table and
+    the HIR can judge (``src/hir/array_use.py``).  Both read the shape fact
+    from one helper, so the two can never disagree about what a
+    compile-time shape is.
+
+    The use clearance is required, not optional: the whole-array intrinsics
+    and operators are a family of overloads written against ``arr``
+    (``abs``, ``any``/``all``/``count``, ``cshift``/``eoshift``, ``pow``,
+    the relational operators, ``reshape``, ``vector_subscript`` ...), so a
+    ``farrs`` fed to one of them does not compile.  Converting every
+    literal-extent local was measured to produce 170 build failures and 6
+    DIFFs across the e2e suite.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType
+    if not isinstance(cpp_type, CppArrayType):
+        return False
+    if not getattr(cpp_type, 'local_inline_storage', False):
+        return False
+    # A descriptor view / raw C buffer / externally-owned member is not this
+    # type's job even when its shape is literal: those spellings carry their
+    # own storage source (``view_base``) and their own declaration path.
+    if getattr(cpp_type, 'view_base', '') or getattr(cpp_type, 'is_c_array', False):
+        return False
+    return _array_shape_is_compile_time(cpp_type)
+
+
+def _array_shape_is_compile_time(cpp_type: Any) -> bool:
+    """THE shape fact both array-inline-storage decisions read.
+
+    Every extent and every lower bound a literal, and every extent a real
+    size.  ``"0"`` is NOT a size: ``CppArrayType`` writes it for an extent
+    that is not known at compile time (the assumed-size placeholder, and the
+    expression-bound fallback in ``decl_hir``), and it is a digit, so a
+    plain ``isdigit`` accepts it — the declaration then becomes a
+    zero-length inline buffer (observed as ``farrs<f2c_i8, 0, 1>`` with
+    every subscript out of range).
+    """
     from src.cpp_ir.cpp_types import CppArrayType
     if not isinstance(cpp_type, CppArrayType):
         return False
     if not cpp_type.extents or getattr(cpp_type, 'is_assumed_shape', False):
         return False
-    if not all(str(e).strip().isdigit() for e in cpp_type.extents):
+    if not all(str(e).strip().isdigit() and int(str(e).strip()) > 0
+               for e in cpp_type.extents):
         return False
     lbs = [str(b).strip() for b in (getattr(cpp_type, 'lower_bounds', []) or [])]
     return not lbs or all(b.isdigit() for b in lbs)

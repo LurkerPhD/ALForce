@@ -3554,7 +3554,15 @@ public:
     // template binds ``sec / 2``, ``sec * a / b`` and deeper alike.  That is
     // the point of the recursion — a type per depth is what left the
     // two-operation chain with no match at all.
+    // ALWAYS INLINE, deliberately: this is a 216-element walk in the hot
+    // element loops (MITC4/MITC8_B call it per integration point per
+    // element).  Left to the inliner's budget it is inlined when one array is
+    // in scope and NOT when two are — measured, same probe, same source:
+    // 11.3ms inlined vs 34.0ms as a call, and the generated code showed four
+    // out-of-line ``arrs_section::operator=<...>`` calls in the slow build.
+    // The call is not the cost; rebuilding the odometer per statement is.
     template<typename E, typename S, int Op, bool Rev>
+    __attribute__((always_inline))
     arrs_section& operator=(const arrs_section_scalar_op<T, R, E, S, Op, Rev>& e) {
         // Walk both sections in Fortran element order, pairing element i of
         // one with element i of the other.  Two walks reach that order:

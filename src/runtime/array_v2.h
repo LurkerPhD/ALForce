@@ -515,8 +515,34 @@ struct arr {
         return this->slice(_as_range(x1));
     }
 
+    // A section whose dims are all BARE — no braced bound anywhere, at least
+    // one open-bound tag (``B(2, :)`` → ``b(2, f2c::sec::all)``).
+    //
+    // The braced family below already mixes ints and tags, because its
+    // non-brace slots are deduced and ``_is_sec_slot`` accepts either.  But
+    // every one of its overloads takes at least one ``std::initializer_list``
+    // parameter, and a call with no brace at all can never bind to one.  This
+    // single variadic overload is that missing case: every slot is deduced
+    // (ints and tags alike), constrained so that at least one tag is present
+    // — which is also what keeps it clear of element access, whose slots must
+    // all be convertible to int.
+    template<typename... A,
+             std::enable_if_t<(sizeof...(A) == N)
+                 && (_is_sec_slot<std::decay_t<A>>::value && ...)
+                 && (_is_open_tag<std::decay_t<A>>::value || ...), int> = 0>
+    auto operator()(A... a) {
+        int _o[N], _s[N], _c[N], _e[N];
+        _sec_scan<N>(_shape_of(), _o, _s, _c, _e, _as_range(a)...);
+        return arrs_section<T, N>(_p, _o, _s, _c, _e); }
+
     auto operator()(F2C_SEC_B x1) {
-        return this->slice(_as_range(x1));
+        // A one-dimension section.  ``{lo, hi}`` forwards to slice(); a
+        // stepped ``{lo, hi, step}`` MUST take slice_stride, because
+        // ``slice`` treats its range as a contiguous run and would silently
+        // select every element between the bounds instead of every step-th
+        // one.  Both return slice_proxy, so the choice is a runtime one.
+        range r = _as_range(x1);
+        return r.step == 1 ? this->slice(r) : this->slice_stride(r);
     }
 
     auto operator()(F2C_SEC_B x1, F2C_SEC_B x2) {
@@ -1384,21 +1410,30 @@ struct arr {
     struct slice_proxy {
         T* _start;
         int _count;
-        slice_proxy(T* start, int count) : _start(start), _count(count) {}
+        // Flat distance between consecutive section elements.  Defaults to 1,
+        // so a contiguous section (``slice({2,4})``) is unchanged and stays a
+        // plain run of storage.  A STEPPED section (``a(1:9:2)``) is the same
+        // walk with a wider stride — which is what lets it keep the readable
+        // section notation instead of dropping to the flat
+        // ``raw_array_slice_write`` helper, whose extents/bounds/lo/hi/step
+        // argument list appears nowhere in the Fortran.
+        int _stride;
+        slice_proxy(T* start, int count, int stride = 1)
+            : _start(start), _count(count), _stride(stride) {}
         slice_proxy& operator=(std::initializer_list<T> il) {
             int n = static_cast<int>(il.size()) < _count ? static_cast<int>(il.size()) : _count;
-            std::copy(il.begin(), il.begin() + n, _start);
+            for (int i = 0; i < n; i++) _start[i * _stride] = il.begin()[i];
             return *this;
         }
         // Assign from a 1D array (result of element-wise expression like a(1:3) = b(1:3) + c(1:3))
         slice_proxy& operator=(const arr<T, 1>& src) {
             int n = src.size() < _count ? src.size() : _count;
-            for (int i = 0; i < n; i++) _start[i] = src(i + 1);
+            for (int i = 0; i < n; i++) _start[i * _stride] = src(i + 1);
             return *this;
         }
         // Scalar assignment: arr(2:4) = val → broadcasts scalar to all elements
         slice_proxy& operator=(T val) {
-            for (int i = 0; i < _count; i++) _start[i] = val;
+            for (int i = 0; i < _count; i++) _start[i * _stride] = val;
             return *this;
         }
         // Copy from another SECTION SLICE (``x(1:n) = y(1:n)``).  WITHOUT this
@@ -1413,7 +1448,7 @@ struct arr {
         slice_proxy& operator=(const slice_proxy& src) {
             if (this == &src) return *this;
             int n = src._count < _count ? src._count : _count;
-            for (int i = 0; i < n; i++) _start[i] = src._start[i];
+            for (int i = 0; i < n; i++) _start[i * _stride] = src._start[i * src._stride];
             return *this;
         }
         // Assign from a rank-1 slice-like view (e.g.
@@ -1436,7 +1471,7 @@ struct arr {
             arr<T, 1> av = src.to_arr();
             int n = static_cast<int>(av.size()) < _count
                 ? static_cast<int>(av.size()) : _count;
-            for (int i = 0; i < n; i++) _start[i] = av(i + 1);
+            for (int i = 0; i < n; i++) _start[i * _stride] = av(i + 1);
             return *this;
         }
         int size() const { return _count; }
@@ -1449,11 +1484,11 @@ struct arr {
         // directions (``x(lo:hi) = r(lo:hi)`` and ``r(lo:hi) = x(lo:hi)``).
         arr<T, 1> to_arr() const {
             arr<T, 1> result(_count);
-            for (int i = 0; i < _count; i++) result(i + 1) = _start[i];
+            for (int i = 0; i < _count; i++) result(i + 1) = _start[i * _stride];
             return result;
         }
-        T& operator[](int i) { return _start[i]; }
-        const T& operator[](int i) const { return _start[i]; }
+        T& operator[](int i) { return _start[i * _stride]; }
+        const T& operator[](int i) const { return _start[i * _stride]; }
     };
 
     // ── slice_proxy arithmetic operators (return arr<T,1>) ──
@@ -1611,19 +1646,47 @@ struct arr {
         return arr<T, 1>(base + start_flat, (int)count);
     }
 
-    // 1D slice: arr.slice({3, 10}) → elements 3..10 (contiguous).
-    // Takes a range OR one of the open-bound tags (see f2c::sec).
-    template<int M = N, typename B,
-             std::enable_if_t<M == 1
-                              && (std::is_same_v<std::decay_t<B>, range>
-                                  || _is_open_tag<std::decay_t<B>>::value), int> = 0>
-    slice_proxy slice(B b) {
-        int s, e;
-        _bound_of(b, 0, s, e);
+    // The write-handle for a 1-D section [s, e].  Shared by every 1-D
+    // section entry point so ``A(l:h)``, ``A(:h)`` and ``A(l:)`` cannot
+    // disagree about where the section starts or how long it is.
+    slice_proxy _slice_proxy_of(int s, int e, int st = 1) {
         int idx = s - _lb[0];
-        int cnt = e - s + 1;
-        if (_is_view()) return {_view_ptr + idx, cnt};
-        return {_data.data() + idx, cnt};
+        int cnt = (e - s) / st + 1;
+        if (_is_view()) return {_view_ptr + idx, cnt, st};
+        return {_data.data() + idx, cnt, st};
+    }
+
+    // 1D slice: arr.slice({3, 10}) → elements 3..10 (contiguous).
+    // Takes a range, a brace pair, OR one of the open-bound tags (f2c::sec).
+    // The range form is a separate NON-DEDUCED overload on purpose: a
+    // braced-init-list never participates in template argument deduction, so
+    // ``slice({1, n})`` can only bind to a parameter whose TYPE is concrete.
+    // Folding these into one deduced template accepted ``slice(f2c::range{..})``
+    // and rejected ``slice({1, n})``.
+    template<int M = N, std::enable_if_t<M == 1, int> = 0>
+    slice_proxy slice(range r) {
+        int s, e;
+        _bound_of(r, 0, s, e);
+        return _slice_proxy_of(s, e);
+    }
+
+    // Open-bound tag (``A(:)`` / ``A(:hi)`` / ``A(lo:)``): only the array
+    // knows the elided bound, so it is resolved here, not by the lowering.
+    template<int M = N, typename Tag,
+             std::enable_if_t<M == 1
+                              && _is_open_tag<std::decay_t<Tag>>::value, int> = 0>
+    slice_proxy slice(Tag t) {
+        int s, e;
+        _bound_of(t, 0, s, e);
+        return _slice_proxy_of(s, e);
+    }
+
+    // Brace form: ``slice({lo, hi})``.  Forwards to the range overload after
+    // the list is materialized (``_as_range``), which is also where a
+    // ``{lo, hi, step}`` triple is rejected/reduced the way it always was.
+    template<int M = N, std::enable_if_t<M == 1, int> = 0>
+    slice_proxy slice(std::initializer_list<int> il) {
+        return this->slice(_as_range(il));
     }
 
     // Strided 1D slice: arr.slice_stride({1, 10, 3}) → elements 1, 4, 7, 10;
@@ -1632,27 +1695,22 @@ struct arr {
     // negative step descending from s down to e.  A wrong-direction section
     // (e.g. {1, 9, -2} — lo<hi with a negative step) is legal-Fortran EMPTY
     // and yields zero elements (count clamps to 0).
+    // Returning the SECTION (not a materialised copy) is what lets a stepped
+    // section keep the readable ``a({1,9,2}) = x`` spelling: a copy would
+    // make the assignment write into a temporary and silently drop it.
+    // The proxy's stride is signed, so a descending section
+    // (``a({9,1,-2})`` → elements 9,7,5,3,1) is the same walk.  A
+    // wrong-direction section (``{1,9,-2}`` — lo<hi with a negative step) is
+    // legal-Fortran EMPTY and yields a zero-count proxy.
     template<int M = N, std::enable_if_t<M == 1, int> = 0>
-    arr<T, 1> slice_stride(range r) {
-                int s, e;
+    slice_proxy slice_stride(range r) {
+        int s, e;
         _bound_of(r, 0, s, e);
         int st = r.step;
-        if (st == 0) return arr<T, 1>(0);      // degenerate stride — no elements
-        int cnt;
-        if (st > 0) {
-            if (s > e) return arr<T, 1>(0);    // ascending, empty
-            cnt = (e - s) / st + 1;
-        } else {
-            if (s < e) return arr<T, 1>(0);    // descending, empty
-            cnt = (s - e) / (-st) + 1;
-        }
-        arr<T, 1> result(cnt);
-        int out = 0;
-        for (int i = s; st > 0 ? i <= e : i >= e; i += st) {
-            int flat = i - _lb[0];
-            result._data[out++] = _is_view() ? _view_ptr[flat] : _data.data()[flat];
-        }
-        return result;
+        if (st == 0) return _slice_proxy_of(s, s - 1);          // no elements
+        if (st > 0 && s > e) return _slice_proxy_of(s, s - 1);  // ascending, empty
+        if (st < 0 && s < e) return _slice_proxy_of(s, s - 1);  // descending, empty
+        return _slice_proxy_of(s, e, st);
     }
 
     // ── All-range slice: one variadic template (any rank >= 2) ──
@@ -1831,25 +1889,52 @@ struct arr {
     // a(lo:hi, j) = rhs → the range_proxy keeps the lo..hi bounds
     // (a plain row(i)/col(j) would write from the section's first
     // column/row onward and land in the wrong place).
-    template<int M = N, std::enable_if_t<M == 2, int> = 0>
-    range_proxy row(int i, range r) {
+    // Partial row/column section: row ``i`` over columns [lo, hi] stepping
+    // ``st`` (and the transposed form for ``col``).  Shared by the range and
+    // open-bound-tag entry points so the two cannot disagree about where the
+    // section starts or how many elements it spans.
+    range_proxy _row_section(int i, int lo, int hi, int st) {
         T* base = _is_view() ? _view_ptr : _data.data();
-                int lo, hi;
-        _bound_of(r, 1, lo, hi);
-        int cnt = (hi - lo) / r.step + 1;
         return range_proxy(
             base + (i - _lb[0]) + (lo - _lb[1]) * _dims[0],
-            _dims[0] * r.step, cnt);
+            _dims[0] * st, (hi - lo) / st + 1);
+    }
+    range_proxy _col_section(int j, int lo, int hi, int st) {
+        T* base = _is_view() ? _view_ptr : _data.data();
+        return range_proxy(
+            base + (j - _lb[1]) * _dims[0] + (lo - _lb[0]),
+            st, (hi - lo) / st + 1);
+    }
+    template<int M = N, std::enable_if_t<M == 2, int> = 0>
+    range_proxy row(int i, range r) {
+        int lo, hi;
+        _bound_of(r, 1, lo, hi);
+        return _row_section(i, lo, hi, r.step);
+    }
+    // The same section with an ELIDED bound (``b(i, :)`` / ``b(i, 3:)``):
+    // the missing bound is resolved against THIS array's own extent, which is
+    // the whole reason it cannot be spelled as a value (or as a 0) upstream.
+    template<int M = N, typename Tag,
+             std::enable_if_t<M == 2
+                              && _is_open_tag<std::decay_t<Tag>>::value, int> = 0>
+    range_proxy row(int i, Tag t) {
+        int lo, hi;
+        _bound_of(t, 1, lo, hi);
+        return _row_section(i, lo, hi, 1);
     }
     template<int M = N, std::enable_if_t<M == 2, int> = 0>
     range_proxy col(int j, range r) {
-        T* base = _is_view() ? _view_ptr : _data.data();
-                int lo, hi;
+        int lo, hi;
         _bound_of(r, 0, lo, hi);
-        int cnt = (hi - lo) / r.step + 1;
-        return range_proxy(
-            base + (j - _lb[1]) * _dims[0] + (lo - _lb[0]),
-            r.step, cnt);
+        return _col_section(j, lo, hi, r.step);
+    }
+    template<int M = N, typename Tag,
+             std::enable_if_t<M == 2
+                              && _is_open_tag<std::decay_t<Tag>>::value, int> = 0>
+    range_proxy col(int j, Tag t) {
+        int lo, hi;
+        _bound_of(t, 0, lo, hi);
+        return _col_section(j, lo, hi, 1);
     }
 
     // Compound assignment (arithmetic types only)
@@ -2036,11 +2121,17 @@ public:
     // like every other non-element operation: arr's own implementation is the
     // one authority for the strided walk (ascending, descending, and the
     // legal-empty cases).
-    arr<T, 1> slice_stride(range r) { return _as_arr().slice_stride(r); }
+    auto slice_stride(range r) { return _as_arr().slice_stride(r); }
     auto row(int i) { return _as_arr().row(i); }
     auto col(int j) { return _as_arr().col(j); }
     auto row(int i, range r) { return _as_arr().row(i, r); }
     auto col(int j, range r) { return _as_arr().col(j, r); }
+    template<typename Tag,
+             std::enable_if_t<_is_open_tag<std::decay_t<Tag>>::value, int> = 0>
+    auto row(int i, Tag t) { return _as_arr().row(i, t); }
+    template<typename Tag,
+             std::enable_if_t<_is_open_tag<std::decay_t<Tag>>::value, int> = 0>
+    auto col(int j, Tag t) { return _as_arr().col(j, t); }
     T& operator[](int i) { return _buf[i]; }
     const T& operator[](int i) const { return _buf[i]; }
     template<typename V,
@@ -2212,11 +2303,17 @@ public:
     // like every other non-element operation: arr's own implementation is the
     // one authority for the strided walk (ascending, descending, and the
     // legal-empty cases).
-    arr<T, 1> slice_stride(range r) { return _as_arr().slice_stride(r); }
+    auto slice_stride(range r) { return _as_arr().slice_stride(r); }
     auto row(int i) { return _as_arr().row(i); }
     auto col(int j) { return _as_arr().col(j); }
     auto row(int i, range r) { return _as_arr().row(i, r); }
     auto col(int j, range r) { return _as_arr().col(j, r); }
+    template<typename Tag,
+             std::enable_if_t<_is_open_tag<std::decay_t<Tag>>::value, int> = 0>
+    auto row(int i, Tag t) { return _as_arr().row(i, t); }
+    template<typename Tag,
+             std::enable_if_t<_is_open_tag<std::decay_t<Tag>>::value, int> = 0>
+    auto col(int j, Tag t) { return _as_arr().col(j, t); }
     T& operator[](int i) { return _p[i]; }
     const T& operator[](int i) const { return _p[i]; }
     template<typename V,
@@ -3275,6 +3372,25 @@ public:
             auto av = v.to_arr();
             int n = _count();
             for (int i = 0; i < n && i < av.size(); ++i) _p[_flat(i)] = av(i + 1);
+        }
+        return *this;
+    }
+    // Whole-section write from an ARRAY CONSTRUCTOR (``a(1, 1:5, 2) =
+    // (/1,2,3,4,5/)``).  Fortran distributes the constructor's elements
+    // positionally over the section in column-major order — exactly the
+    // order ``_flat(lin)`` walks — so the whole statement stays the single
+    // readable line it is in the source, instead of dropping to the
+    // ``raw_array_slice_write`` helper (which spells out extents, bounds,
+    // lo/hi/step and a flattened element list, none of which appear in the
+    // Fortran).  Without this overload the compiler's implicit copy
+    // assignment would be the only candidate and the constructor could not
+    // bind at all.
+    arrs_section& operator=(std::initializer_list<T> il) {
+        int n = _count();
+        int i = 0;
+        for (const T& v : il) {
+            if (i >= n) break;
+            _p[_flat(i++)] = v;
         }
         return *this;
     }

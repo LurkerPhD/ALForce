@@ -7,6 +7,8 @@ shared by ``type_mapping`` (the Fortran→C++ type-name authority) and
 is standalone and must not import ``src.type_mapping`` or ``src.cpp_ir``.
 """
 
+from typing import Optional
+
 F2C_ARG_WRAPPER = "f2c_arg"
 # Default-kind ABI type names carry a ``{w}`` placeholder: every construction
 # site already passes the effective width as the type's ``size``, so
@@ -85,9 +87,13 @@ def farrs_view_type_name(elem_name: str, spec: str) -> str:
 
     ``spec`` is the runtime type's whole template argument list, already
     spelled out (extents then lower bounds) — this helper exists so no
-    caller hand-concatenates the ``f2c::farrs_view`` spelling.
+    caller hand-concatenates the array spelling.  Emitted as
+    ``f2c::array<T, N, f2c::ext<...>>``: the declaration names the shape,
+    never the storage family (see runtime/array_dispatch.h).
     """
-    return f"f2c::farrs_view<{elem_name}, {spec}>"
+    parts = [p.strip() for p in spec.split(",") if p.strip()]
+    rank = len(parts) // 2
+    return f"f2c::array<{elem_name}, {rank}, f2c::ext<{spec}>>"
 
 
 def farrs_type_name(elem_name: str, spec: str) -> str:
@@ -100,8 +106,14 @@ def farrs_type_name(elem_name: str, spec: str) -> str:
     lets a converted unit and a native one share the symbol.  The element
     accessor folds the offset at compile time, so ``A(i, j)`` reads like
     Fortran at the cost of a flat index (measured 0.42 ms vs arr's 4.8).
+
+    Emitted as ``f2c::array<T, N, f2c::ext<...>, f2c::own>`` — ``own`` is
+    what selects inline storage, since a static extent alone cannot tell
+    an owner from a view.
     """
-    return f"f2c::farrs<{elem_name}, {spec}>"
+    parts = [p.strip() for p in spec.split(",") if p.strip()]
+    rank = len(parts) // 2
+    return f"f2c::array<{elem_name}, {rank}, f2c::ext<{spec}>, f2c::own>"
 
 
 def result_slot_name(elem_name: str, rank: int) -> str:
@@ -158,6 +170,34 @@ def range_type_name() -> str:
     name authority both may share.
     """
     return "f2c::range"
+
+
+def open_section_arg(lo: Optional[str], hi: Optional[str]) -> str:
+    """C++ spelling of ONE dimension of an array section.
+
+    Fortran's subscript-triplet allows either bound to be omitted, and an
+    omitted bound is NOT a value: it is the array's OWN lbound/ubound, which
+    only the array knows — a deferred-shape array's bound is whatever
+    ``ALLOCATE`` last set.  So an elided bound becomes a TAG the runtime
+    resolves, and the tag REPLACES the brace pair rather than sitting in it:
+    a braced-init-list carries ``int``s only, so no tag type can ride in one.
+
+    The four forms are exactly the four runtime overloads:
+
+        A(:)    -> f2c::sec::all           A(:hi) -> f2c::sec::upto(hi)
+        A(lo:)  -> f2c::sec::from(lo)      A(l:h) -> {lo, hi}
+
+    Living here (rather than in the renderer) for the same reason as
+    ``range_type_name``: the runtime overload set IS the naming contract, so
+    the spelling and the overloads stay one decision in one place.
+    """
+    if lo is None and hi is None:
+        return "f2c::sec::all"
+    if lo is None:
+        return f"f2c::sec::upto({hi})"
+    if hi is None:
+        return f"f2c::sec::from({lo})"
+    return f"{{{lo}, {hi}}}"
 
 
 def as_logical_fn_name() -> str:

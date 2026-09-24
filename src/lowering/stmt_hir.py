@@ -629,38 +629,32 @@ def _lower_strided_ctor_write_1d(stmt: HirAssignment, ctx: LowerContext, sym: An
         elems = _ctor.elements
         if len(elems) == 1 and isinstance(elems[0], HirImpliedDo):
             return None
-    extents = list(_ct.extents)
-    lbs = list(_ct.lower_bounds or (["1"] * len(extents)))
-    base = CppMethodCall(target=CppVariableRef(name=sname), method="data")
-    _hdr = [
-        base,
-        CppLiteral(value="{" + ", ".join(extents) + "}"),
-        CppLiteral(value="{" + ", ".join(lbs) + "}"),
-        CppLiteral(value="{" + lo_s + "}"),
-        CppLiteral(value="{" + hi_s + "}"),
-        CppLiteral(value="{" + step_s + "}"),
-    ]
+    # The write is ONE section assignment: ``a({lo, hi, step}) = <rhs>``.
+    # The runtime's slice_proxy carries the section's stride, so a stepped
+    # write lands on exactly the stepped positions (it used to be impossible
+    # here, which is why this path spelled out the whole walker call with
+    # extents/bounds/lo/hi/step — none of which appear in the Fortran).
+    rng = CppSliceRange(lo=lo_s, hi=hi_s, step=step_s)
+    ref = CppSliceRef(name=sname, module_name=mod or "", slices=[rng])
     if _bare is not None:
-        # Bare array variable: pass it whole.  The runtime has an
-        # element-type overload taking any ``_has_to_arr`` operand, which
-        # reads it in the walker's own (column-major positional) order — the
-        # same order the conforming section has.
+        # Bare array variable: assigned whole.  The runtime's array-operand
+        # overload reads it in the walker's own (column-major positional)
+        # order — the same order the conforming section has.
         _rhs = lower_expr(_bare, ctx)
         if _rhs is None:
             return None
-        return [CppExprStmt(expr_obj=CppFunctionCall(
-            name=_rn("raw_array_slice_write"), args=_hdr + [_rhs]))]
+        return [CppExprStmt(expr_obj=CppBinaryOp(
+            left=ref, op=" = ", right=_rhs))]
     val_strs = []
     for el in elems:
         le = lower_expr(el, ctx)
         if le is None:
             return None
         val_strs.append(le.render() if hasattr(le, 'render') else str(le))
-    call_args = _hdr + [
-        CppLiteral(value="{" + ", ".join(val_strs) + "}"),
-    ]
-    return [CppExprStmt(expr_obj=CppFunctionCall(
-        name=_rn("raw_array_slice_write"), args=call_args))]
+    return [CppExprStmt(expr_obj=CppBinaryOp(
+        left=ref, op=" = ",
+        right=CppInitializerList(elements=[
+            CppLiteral(value=v) for v in val_strs])))]
 
 
 def _resolve_numeric_slice_bounds(tgt: HirSubstringRef, sym: Any, ctx: LowerContext, lo_s: str, hi_s: str) -> tuple:
@@ -1512,15 +1506,21 @@ def _lower_descriptor_array_slice_assign(
 def _lower_single_range_ctor_raw_write(
         tgt: HirArrayRef, tgt_name: str, range_indices: List[Any], stmt: HirAssignment, ctx: LowerContext, is_bare: bool, ext_info: Any,
         ext_cat: Any) -> Optional[List[CppStatement]]:
-    """Lower a single-ranged-dim section with array-constructor RHS to
-    ``raw_array_slice_write`` (audit round 9 F1).
+    """Lower a single-ranged-dim section with an array-constructor RHS
+    (audit round 9 F1): ``c(1, 1:5, 2) = (/1,2,3,4,5/)`` on a 3-D array —
+    one ranged dim plus scalar dims fixed at their values.
 
-    The section selects a strided line on a rank>=2 target: one ranged dim
-    plus scalar dims fixed at their values (``c(1, 1:5, 2) = (/1,2,3,4,5/)``
-    on a 3-D array).  The runtime column-major section walk writes one
-    constructor element per selected position — the only correct distribution
-    for a strided line.  Returns None when the extents are not statically
-    known (the caller falls through to the generic loop / descriptor path).
+    The section selects a strided line, and it is written as a SECTION, the
+    way the Fortran source writes it.  The runtime distributes the
+    constructor's elements positionally in column-major order, which is
+    exactly the order a strided line visits its positions.  (This used to
+    spell out the whole ``raw_array_slice_write`` argument list — extents,
+    lower bounds, lo/hi and per-dimension steps — none of which appear in
+    the source; that became unnecessary once the section proxy could carry a
+    stride, which is what the argument list was working around.)
+
+    Returns None when the extents are not statically known (the caller falls
+    through to the generic loop / descriptor path).
     """
     from src.cpp_ir.cpp_types import CppArrayType as _CAT
     # Extents + lower bounds: bare external → ext_cat; local owning f2c::arr
@@ -1536,20 +1536,6 @@ def _lower_single_range_ctor_raw_write(
     if is_bare:
         extents = list(ext_cat.extents or [])
         lbs = list(ext_cat.lower_bounds or (["1"] * len(extents)))
-        extern_base: CppExpression = CppVariableRef(
-            name=ext_info["name"], module_name=ext_info["module"])
-        # A raw C array's NAME decays to its first element, so the runtime's
-        # ``T* base`` parameter takes it directly.  A ``f2c::farrs`` is a
-        # CLASS, not an array: it does not decay, and handing the object to a
-        # ``T*`` parameter does not compile.  It carries ``data()``, which is
-        # the same pointer the array name would have produced — so the
-        # spelling follows the DECLARATION, and the declaration's authority is
-        # the one predicate that decides it.
-        from src.type_mapping import module_array_is_farrs as _is_farrs
-        if _is_farrs(ext_cat):
-            extern_base = CppMethodCall(
-                target=extern_base, method="data")
-        base = extern_base
     else:
         _ct = getattr(sym, 'cpp_type', None) if sym is not None else None
         if not isinstance(_ct, _CAT) or not _ct.extents:
@@ -1578,9 +1564,6 @@ def _lower_single_range_ctor_raw_write(
             _dimn = len(extents)
             extents = [f"{tgt_name}.extent({d + 1})" for d in range(_dimn)]
             lbs = [f"{tgt_name}.lbound({d + 1})" for d in range(_dimn)]
-        data_base: CppExpression = CppMethodCall(
-            target=CppVariableRef(name=tgt_name), method="data")
-        base = data_base
     if not extents:
         return None
 
@@ -1639,20 +1622,31 @@ def _lower_single_range_ctor_raw_write(
         if le is None:
             return None
         val_strs.append(le.render() if hasattr(le, 'render') else str(le))
-    # A stepped section (any step != 1 on the ranged dim) needs the step list
-    # threaded (the runtime's 7-arg overload); a unit-step section omits it.
-    _stepped = any(s != "1" for s in steps)
-    call_args = [base,
-                 CppLiteral(value="{" + ", ".join(extents) + "}"),
-                 CppLiteral(value="{" + ", ".join(lbs) + "}"),
-                 CppLiteral(value="{" + ", ".join(los) + "}"),
-                 CppLiteral(value="{" + ", ".join(his) + "}")]
-    if _stepped:
-        call_args.append(CppLiteral(
-            value="{" + ", ".join(steps) + "}"))
-    call_args.append(CppLiteral(value="{" + ", ".join(val_strs) + "}"))
-    return [CppExprStmt(expr_obj=CppFunctionCall(
-        name=_rn("raw_array_slice_write"), args=call_args))]
+    # ONE section assignment, written the way the Fortran source writes it:
+    # ``c(1, {1,5}, 2) = {1,2,3,4,5}``.  Every dimension goes through the
+    # runtime's brace overloads — a fixed subscript bare, a ranged one in
+    # braces (with its step when there is one) — so the statement no longer
+    # spells out extents, lower bounds, lo/hi and per-dimension steps, none
+    # of which appear in the source.  The runtime distributes the
+    # constructor's elements positionally in column-major order, and
+    # arrs_section::operator=(initializer_list) writes exactly that order.
+    slices = []
+    for _lo, _hi, _st in zip(los, his, steps):
+        if _lo == _hi and _st == "1":
+            slices.append(CppSliceRange(kind="index", lo=_lo))
+        elif _st == "1":
+            slices.append(CppSliceRange(lo=_lo, hi=_hi))
+        else:
+            slices.append(CppSliceRange(lo=_lo, hi=_hi, step=_st))
+    # The reference base follows the DECLARATION, exactly as ``base`` above
+    # does: a USE-imported external-module array is named through its
+    # mangled module symbol, everything else by its own identifier.
+    _mod_name = ext_info["module"] if ext_info is not None else ""
+    ref = CppSliceRef(name=tgt_name, module_name=_mod_name, slices=slices)
+    return [CppExprStmt(expr_obj=CppBinaryOp(
+        left=ref, op=" = ",
+        right=CppInitializerList(elements=[
+            CppLiteral(value=v) for v in val_strs])))]
 
 
 def _lower_array_slice_loops(tgt: HirArrayRef, range_indices: List[Any], stmt: HirAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
@@ -2604,19 +2598,19 @@ def _lower_partial_slice_range(idx: Any, ctx: LowerContext) -> Optional[CppSlice
 
     Returns None for a full ``:`` section (no explicit lo/hi) — the caller
     then keeps the whole-row/column ``.row(i)``/``.col(j)`` form.  A
-    one-sided open range (``lo:`` / ``:hi``) emits the runtime full-range
-    marker 0 for the missing bound — the same convention the ``arr::slice()``
-    read path uses (runtime ``_range_start``/``_range_end`` resolve 0 to
-    the array's own lbound/ubound, which the compile-time loop path cannot
-    know for deferred-shape arrays).
+    one-sided open range (``lo:`` / ``:hi``) leaves the missing bound EMPTY,
+    which the renderer spells as the runtime's open-bound tag
+    (``f2c::sec::from`` / ``upto``): only the array knows its own lbound /
+    ubound, and for a deferred-shape one that is whatever ALLOCATE last set.
+    A 0 there is not a marker but a real subscript.
     """
     lo_expr = idx[0] if idx else None
     hi_expr = idx[1] if len(idx) > 1 else None
     step_expr = idx[2] if len(idx) > 2 else None
     if lo_expr is None and hi_expr is None:
         return None
-    lo_s = expr_to_str(lo_expr, ctx) if lo_expr else "0"
-    hi_s = expr_to_str(hi_expr, ctx) if hi_expr else "0"
+    lo_s = expr_to_str(lo_expr, ctx) if lo_expr else ""
+    hi_s = expr_to_str(hi_expr, ctx) if hi_expr else ""
     if lo_s is None or hi_s is None:
         # A bound that cannot be lowered: fail loudly rather than substitute
         # the runtime full-range marker, which would silently widen the

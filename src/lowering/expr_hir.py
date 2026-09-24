@@ -1350,6 +1350,14 @@ def _lower_array_slice(expr: HirArrayRef, sym: Optional[HirSymbol],
     # only be true when the record itself is present — which is why the two
     # shape branches below read ``ext_info`` directly.
     ext_cat = ext_info.get("cpp_type") if ext_info is not None else None
+    # Both storage families can have deferred bounds, and they spell an ELIDED
+    # one differently — the difference is the CONTAINER's, not lowering's:
+    #   * a USE-imported module ALLOCATABLE is ``f2c::fortran_array``, the
+    #     byte-exact native-descriptor mirror, which keeps its established
+    #     ``0`` marker (its slices feed other converted units through the
+    #     native ABI, so that marker is a contract, not a spelling);
+    #   * a local ALLOCATABLE/POINTER is ``f2c::arr``, which resolves an
+    #     open-bound TAG, so its elided bound is left EMPTY.
     is_descriptor = is_descriptor_view(ext_cat)
     # An ``external_module_use`` record's cpp_type is a CppArrayType whenever
     # it is set at all (ModuleUsePass writes a descriptor or a bare
@@ -1390,6 +1398,8 @@ def _lower_array_slice(expr: HirArrayRef, sym: Optional[HirSymbol],
                 # defaults to "1" so a local array's ':' (no extents/lbs)
                 # still emits lo=1.
                 if is_descriptor:
+                    # Module descriptor (``f2c::fortran_array``): its ':' keeps
+                    # the ``0`` marker that type has always resolved.
                     hi_s = "0"
                 else:
                     hi_s = "1"
@@ -1417,14 +1427,15 @@ def _lower_array_slice(expr: HirArrayRef, sym: Optional[HirSymbol],
                                     d.upper_expr,
                                     lambda n: cpp_name_of(ctx.global_symbols, n)) or "0"
                             elif d.dim_expr in (":", "*"):
-                                # Deferred / assumed-size dimension: the
-                                # extent is known only at runtime → the
-                                # full-range marker {0, 0} (runtime
-                                # lbound/ubound), mirroring the descriptor
-                                # path above.  A local ALLOCATABLE/POINTER
-                                # array's ':' must not collapse to {1, 1}.
-                                hi_s = "0"
-                                _lb_s = "0"
+                                # Deferred / assumed-size dimension: the extent
+                                # is known only at runtime, so the bound is
+                                # ELIDED and resolved by the ARRAY itself: the
+                                # renderer spells it as the open-bound tag.  A
+                                # local ALLOCATABLE/POINTER array's ':' must not
+                                # collapse to {1, 1} — nor to a 0, which is a
+                                # real subscript, not a marker.
+                                hi_s = ""
+                                _lb_s = ""
                             elif d.dim_expr:
                                 # Symbolic upper bound (e.g. A(N)).  A
                                 # USE-imported external-module variable bound
@@ -1448,6 +1459,11 @@ def _lower_array_slice(expr: HirArrayRef, sym: Optional[HirSymbol],
                                     _bsym = ctx.global_symbols.get(d.dim_expr)
                                     hi_s = (_bsym.cpp_name if _bsym
                                             and _bsym.cpp_name else d.dim_expr)
+            # An ELIDED lower bound is the open-bound tag on ``f2c::arr`` —
+            # which is why the deferred LOCAL branch above sets ``_lb_s`` to
+            # empty — and the ``0`` marker on a module descriptor (a local
+            # ALLOCATABLE's lbound is whatever ALLOCATE last set, so only the
+            # array itself can resolve it).
             lo_s = lo.render() if lo else ("0" if is_descriptor else _lb_s)
             # Stride
             if len(i) > 2 and i[2] is not None:
@@ -2393,25 +2409,36 @@ def _lower_substring_ref(expr: HirSubstringRef,
                     # Genuine partial read: resolve the missing upper bound so
                     # the renderer can emit the cutoff (never the bare array).
                     if lo is None:
-                        # A(:) with a stride (A(::st)): lo starts at declared lb.
-                        lo = (CppLiteral(value=str(d0.lower))
-                              if getattr(d0, 'lower', None) is not None
-                              else CppLiteral(value="0"))
+                        # A(::st) — both bounds elided but STRIDED.  A stride
+                        # cannot ride an open-form tag (slice_stride takes a
+                        # concrete f2c::range), so both bounds must be values
+                        # here: the declared lower bound, or the language
+                        # default 1 when the dim is deferred (same convention
+                        # as ``_decl_lb`` above).
+                        lo = CppLiteral(value=str(
+                            d0.lower if getattr(d0, 'lower', None) is not None
+                            else 1))
                     if hi is None:
                         up = getattr(d0, 'upper', None)
                         if up is not None:
                             hi = CppLiteral(value=str(up))
-                        elif getattr(d0, 'dim_expr', None) in (":", "*"):
-                            # Deferred: full-range marker 0 (runtime ubound).
-                            hi = CppLiteral(value="0")
+                        # A deferred (``:``/``*``) upper stays None — an ELIDED
+                        # bound, rendered as the open-form tag and resolved by
+                        # the array to its OWN ubound.  A 0 here is a literal
+                        # subscript once the runtime stopped reading 0 as
+                        # "elided", and would silently truncate the section.
             elif lo is None:
-                # Bare-':' lower bound with a present upper: resolve to the
-                # declared lower (NOT a fabricated 1 — A(:5) on A(0:9) must
-                # read row 0..5).  Unresolvable (deferred lb) → the runtime
-                # 0 marker (start==0 → lbound), correct for any declared lb.
-                lo = (CppLiteral(value=str(d0.lower))
-                      if getattr(d0, 'lower', None) is not None
-                      else CppLiteral(value="0"))
+                # Bare-':' lower bound with a present upper (A(:hi)): resolve to
+                # the declared lower bound WHEN THERE IS ONE (NOT a fabricated
+                # 1 — A(:5) on A(0:9) must read row 0..5).  A dim with no
+                # declared lower leaves ``lo`` None on purpose: that is an
+                # ELIDED bound, rendered as the open-form tag and resolved by
+                # the array itself.  A fabricated 0 there is not a marker but a
+                # real subscript — it made ``B(:3)`` (lbound 1) read element 0
+                # and made ``Z(:-2)`` on Z(-5:5) read as a whole-dimension
+                # section (4 elements, not 11).
+                if getattr(d0, 'lower', None) is not None:
+                    lo = CppLiteral(value=str(d0.lower))
     # Array slice (no indices for slices)
     return CppSubstringRef(name=sname, module_name=module_name, lo=lo,
                            hi=hi, step=step, is_char_array=True,

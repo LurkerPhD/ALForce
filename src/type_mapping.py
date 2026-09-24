@@ -505,10 +505,11 @@ def split_literal_kind_suffix(text: str) -> "tuple[str, int]":
 # Runtime C++ type name helpers — single source of truth
 # ═══════════════════════════════════════════════════════════════
 
-# Template identifiers for runtime array wrappers (used without <args>).
-# f2c::arr is the single runtime array type: owning when constructed from
-# storage, non-owning view when constructed from a raw pointer.
-ARR_TEMPLATE = "f2c::arr"
+# The ONE array name generated code declares: ``f2c::array`` is an alias
+# template dispatching to whichever implementation the shape calls for
+# (arr / farrs / farrs_view / fortran_array).  See runtime/array_dispatch.h
+# for why a declaration should not have to name the storage family.
+ARR_TEMPLATE = "f2c::array"
 
 
 def fstring_type_name(length: int) -> str:
@@ -568,8 +569,13 @@ def fortran_descriptor_type_name(elem_name: str, rank: int) -> str:
     Used for USE-imported ALLOCATABLE (deferred-shape) module variables whose
     defining module stays native Fortran: the linker symbol is a compiler-
     specific descriptor object, referenced through ``f2c::fortran_array``.
+
+    Spelled as ``f2c::array<T, N, f2c::abi>`` — the one declaration name —
+    and NOT by inference from the shape: the ``abi`` marker records that the
+    bytes belong to the native ABI, so the type can never be picked by
+    guessing from an extent list.
     """
-    return f"f2c::fortran_array<{elem_name}, {rank}>"
+    return f"{ARR_TEMPLATE}<{elem_name}, {rank}, f2c::abi>"
 
 
 def fortran_char_type_name() -> str:

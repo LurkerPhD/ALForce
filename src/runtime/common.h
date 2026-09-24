@@ -1116,6 +1116,9 @@ inline void* f2c_arg(T&& val) {
 
 // ── Runtime includes ──
 #include "array.h"
+// After fortran_descriptor.h (above), which pulls in array_v2.h: the
+// dispatch needs arr / farrs / farrs_view / fortran_array in scope.
+#include "array_dispatch.h"
 #include "array_intrinsics.h"
 #include "unit_manager.h"
 #include "fortran_string.h"   // before write.h: write_list needs fstring<N>

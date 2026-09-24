@@ -17,7 +17,8 @@ from src.abi.names import (
 )
 from src.abi.target import DEFAULT_TARGET
 from src.intrinsics import runtime_name as _runtime_name
-from src.abi.names import as_logical_fn_name, range_type_name
+from src.abi.names import (as_logical_fn_name, range_type_name,
+                           open_section_arg)
 
 
 if TYPE_CHECKING:
@@ -667,31 +668,34 @@ class CppSubstringRef(CppNamedBase):
                 #  - otherwise the section is a genuine sub-range and the
                 #    .slice() proxy (or .slice_stride() owning arr for a
                 #    stride) carries the cutoff.  A bound left None after
-                #    lowering (deferred/symbolic extent) is the runtime
-                #    full-range marker 0 (start==0 → lbound, end==0 →
-                #    ubound); 0 is never a legal Fortran index.
+                #    lowering is an ELIDED bound and renders as the open-form
+                #    tag (f2c::sec::all / upto / from) resolved by the array
+                #    itself — never 0: 0 IS a legal Fortran subscript when
+                #    lbound <= 0, so Z(-5:0) is a 6-element section.
                 if self.whole_array:
                     return prefix
                 _nls = self.lo.render(emit_type) if self.lo is not None else None
                 _nhs = self.hi.render(emit_type) if self.hi is not None else None
                 if self.step is not None and not is_one_literal(self.step):
                     if _nls is None:
-                        _nls = "0"
+                        # Lowering resolves BOTH bounds of a strided section to
+                        # a value (a stride cannot ride an open-form tag), so a
+                        # None here would be a lowering bug — fail loudly rather
+                        # than fabricate a bound.
+                        raise ValueError(
+                            f"strided section {self.safe_name!r} needs a "
+                            f"concrete lower bound, got None")
                     if _nhs is None:
-                        _nhs = "0"
-                    # NOT ``({lo,hi,step})``: the 1-D ``arr::slice(range)``
-                    # path ignores a step, so a section notation here would
-                    # silently select the wrong elements.  Strided sections
-                    # are 0 in every corpus and move to the writable-view
-                    # runtime in #9, which is where the step becomes real.
-                    return f"{prefix}.slice_stride({{{_nls}, {_nhs}, {step_s}}})"
-                if _nls is not None and _nhs is not None:
-                    return f"{prefix}({{{_nls}, {_nhs}}})"
-                if _nls is not None:
-                    return f"{prefix}({{{_nls}, 0}})"
-                if _nhs is not None:
-                    return f"{prefix}({{0, {_nhs}}})"
-                return prefix
+                        raise ValueError(
+                            f"strided section {self.safe_name!r} needs a "
+                            f"concrete upper bound, got None")
+                    # ``{lo, hi, step}`` — the runtime's brace overload
+                    # routes a stepped triple to slice_stride (a plain
+                    # ``slice`` treats its range as a contiguous run and would
+                    # silently take every element between the bounds).  The
+                    # section notation keeps the shape the Fortran source has.
+                    return f"{prefix}({{{_nls}, {_nhs}, {step_s}}})"
+                return f"{prefix}({open_section_arg(_nls, _nhs)})"
             if lo_s and hi_s:
                 if self.step is not None and not is_one_literal(self.step):
                     return f"{prefix}.slice_stride({{{lo_s}, {hi_s}, {step_s}}})"
@@ -887,20 +891,35 @@ class CppSliceRef(CppNamedBase):
             # writes it bare, and the runtime's mixed (range, int) overloads
             # take it that way.
             return r.lo
-        inner = f"{r.lo}, {r.hi}" if r.hi is not None else r.lo
         if r.step is not None:
-            inner += f", {r.step}"
-        return f"{{{inner}}}"
+            # A STEPPED section is ``{lo, hi, step}``.  All three must be
+            # concrete: an open-form tag cannot carry a stride, and the
+            # runtime's brace overload routes a stepped triple to
+            # slice_stride (a plain slice() would take the gaps too).
+            return f"{{{r.lo}, {r.hi}, {r.step}}}"
+        # A bound that lowering left EMPTY is ELIDED and becomes the open-form
+        # tag, which replaces the brace pair (``a(f2c::sec::upto(3))``) — the
+        # tag cannot ride inside the braces, which carry ints only.  A "0"
+        # here is a real subscript, not a marker: the runtime resolves an
+        # elided bound against the array's OWN lbound/ubound, and Z(-5:0) is
+        # a 6-element section.
+        return open_section_arg(r.lo or None, r.hi or None)
 
     def _range_text_typed(self, r: CppSliceRange) -> str:
         """The typed ``f2c::range{...}`` spelling, for ``.slice(...)`` calls.
 
         Only the STRIDED path still needs it (see ``render``): a step cannot
-        ride the brace notation yet.
+        ride the brace notation yet.  A stride also cannot ride an open-form
+        tag, so both bounds must be concrete here.
         """
         if r.kind == "index":
             return r.lo
-        inner = f"{r.lo}, {r.hi}" if r.hi is not None else r.lo
+        if not r.lo or not r.hi:
+            raise ValueError(
+                f"strided section {self.safe_name!r} needs concrete bounds, "
+                f"got lo={r.lo!r} hi={r.hi!r} — a stride cannot ride an "
+                f"open-form tag")
+        inner = f"{r.lo}, {r.hi}"
         if r.step is not None:
             inner += f", {r.step}"
         return f"{range_type_name()}{{{inner}}}"
@@ -928,15 +947,11 @@ class CppSliceRef(CppNamedBase):
                     f"{{{', '.join(lbs)}}}, "
                     f"{{{', '.join(los)}}}, {{{', '.join(his)}}}, "
                     f"{{{', '.join(steps)}}})")
-        if any(r.step is not None for r in self.slices):
-            # A STRIDED section keeps the explicit ``.slice(f2c::range{...})``
-            # spelling.  The brace notation cannot carry a step yet: the 1-D
-            # ``arr::slice(range)`` path IGNORES it, so ``a({1,9,2})`` would
-            # silently select the wrong elements — worse than the old form.
-            # (Strided sections are 0 in every corpus; the writable-view
-            # runtime of #9 is where the step becomes real.)
-            return (f"{base}.slice("
-                    f"{', '.join(self._range_text_typed(r) for r in self.slices)})")
+        # One spelling for every section, stepped or not: ``a({1,9,2})`` and
+        # ``a({2,3})`` are written the way the Fortran source writes them.
+        # The step rides in the braces because the runtime's brace overload
+        # routes a stepped triple to slice_stride — a plain slice() treats
+        # its range as a contiguous run and would take the gaps too.
         return f"{base}({', '.join(self._range_text(r) for r in self.slices)})"
 
 
@@ -963,11 +978,17 @@ class CppRowRef(CppExpression):
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
         idx = self.row_index.render(emit_type) if self.row_index else "1"
         if self.slice_range is not None:
-            inner = f"{self.slice_range.lo}, {self.slice_range.hi}" \
-                if self.slice_range.hi is not None else self.slice_range.lo
-            if self.slice_range.step is not None:
-                inner += f", {self.slice_range.step}"
-            return f"{self.safe_name}.row({idx}, {range_type_name()}{{{inner}}})"
+            # An EMPTY bound is ELIDED: the runtime resolves it against THIS
+            # array's own extent (``f2c::sec::all`` / ``from`` / ``upto``).
+            # Only a strided section needs the typed ``f2c::range{...}``
+            # spelling — a stride cannot ride an open-form tag.
+            r = self.slice_range
+            if r.step is not None:
+                return (f"{self.safe_name}.row({idx}, "
+                        f"{range_type_name()}"
+                        f"{{{r.lo or 1}, {r.hi or 1}, {r.step}}})")
+            return (f"{self.safe_name}.row({idx}, "
+                    f"{open_section_arg(r.lo or None, r.hi or None)})")
         return f"{self.safe_name}.row({idx})"
 
 
@@ -994,11 +1015,17 @@ class CppColRef(CppExpression):
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
         idx = self.col_index.render(emit_type) if self.col_index else "1"
         if self.slice_range is not None:
-            inner = f"{self.slice_range.lo}, {self.slice_range.hi}" \
-                if self.slice_range.hi is not None else self.slice_range.lo
-            if self.slice_range.step is not None:
-                inner += f", {self.slice_range.step}"
-            return f"{self.safe_name}.col({idx}, {range_type_name()}{{{inner}}})"
+            # An EMPTY bound is ELIDED: the runtime resolves it against THIS
+            # array's own extent (``f2c::sec::all`` / ``from`` / ``upto``).
+            # Only a strided section needs the typed ``f2c::range{...}``
+            # spelling — a stride cannot ride an open-form tag.
+            r = self.slice_range
+            if r.step is not None:
+                return (f"{self.safe_name}.col({idx}, "
+                        f"{range_type_name()}"
+                        f"{{{r.lo or 1}, {r.hi or 1}, {r.step}}})")
+            return (f"{self.safe_name}.col({idx}, "
+                    f"{open_section_arg(r.lo or None, r.hi or None)})")
         return f"{self.safe_name}.col({idx})"
 
 

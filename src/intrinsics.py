@@ -90,6 +90,12 @@ ELEMENTAL_INTRINSICS = ELEMENTAL_ARRAY_DIRECT | ELEMENTAL_ARRAY_IMPLIED_DO
 # Values are the C++ runtime function (or expression) to call.
 
 FORTRAN_INTRINSIC_TO_C = {
+    # The arithmetic IF's wrapped-difference tests (runtime/common.h).  Not a
+    # Fortran intrinsic name — it is the mapping for the construct's two
+    # comparisons, kept here because this table is the single place a
+    # Fortran-level construct names its C++ runtime spelling.
+    "ARITH_IF_NEG":  "f2c::arith_if_neg",
+    "ARITH_IF_ZERO": "f2c::arith_if_zero",
     "ABS":    "f2c::abs",
     "IABS":   "f2c::abs",
     "DABS":   "std::fabs",

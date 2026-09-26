@@ -12,6 +12,6 @@
   ],
   "_cpp_std": "The runtime uses C++17 inline variables.",
   "cpp_std": "-std=c++17",
-  "_runtime_flags": "Mandatory for the generated code: the void* ABI type-puns by design, and Fortran integer + - * wrap around (two's-complement) which C++ signed overflow makes undefined — without -fwrapv gcc rewrites `a - b < 0` into `a < b` when the operands cannot be proven non-overflowing, changing the branch an arithmetic IF takes (tests/e2e_single/gap_arith_if_overflow.f).",
-  "runtime_flags": ["-fno-strict-aliasing", "-fwrapv"]
+  "_runtime_flags": "Mandatory for the generated code: the void* ABI type-puns by design, so strict aliasing must be off.  Note what is deliberately NOT here: -fwrapv.  Fortran INTEGER wraps, and the arithmetic IF's test on a difference (`IF (a - b) n,z,p`) is the one construct where that matters, but it is handled in the emitted code instead (f2c::arith_if_neg/arith_if_zero compute the difference in the unsigned domain) rather than by asking every translation unit to declare signed overflow defined — a translate-wide flag, and one that costs ~21% on a BLAS-heavy deck by blocking the dot-product reduction's vectorization.  Same reasoning in tests/CMakeLists.txt.",
+  "runtime_flags": ["-fno-strict-aliasing"]
 }

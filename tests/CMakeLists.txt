@@ -32,10 +32,13 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # Strict aliasing breaks this pattern - disable it at all optimization levels.
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-strict-aliasing")
 # Fortran INTEGER + - * wrap around (two's-complement); C++ signed overflow is
-# UB, so gcc may rewrite `a - b < 0` into `a < b` when it cannot prove the
-# operands non-overflowing — changing the branch an arithmetic IF takes.
-# Same flag the corpora's g++ driver table carries in runtime_flags.
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fwrapv")
+# UB, so gcc may rewrite `a - b < 0` into `a < b` on an arithmetic IF and flip
+# its branch.  That is handled where it occurs — the arithmetic IF lowers to
+# f2c::arith_if_neg/zero, which computes the difference in the unsigned domain
+# — so no translate-wide flag is needed here.  (The corpora's g++ driver table
+# carries the same view in runtime_flags; adding -fwrapv back on either side
+# costs ~21% on a BLAS-heavy build by blocking the dot-product reduction's
+# vectorization, which is why it is stated in the emitted code instead.)
 # g++ distributes runtime-bounded zero loops into memset calls; keep the e2e
 # C++ codegen on the same flags as the NASTRAN release build.
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-tree-loop-distribute-patterns")

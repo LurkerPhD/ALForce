@@ -3381,15 +3381,52 @@ def _lower_assigned_goto_var(stmt: HirGoto, ctx: LowerContext) -> Optional[List[
 
 
 def _lower_hir_arithmetic_if(stmt: HirArithmeticIf, ctx: LowerContext) -> Optional[List[CppStatement]]:
-    """Lower HirArithmeticIf to three CppIf nodes."""
+    """Lower HirArithmeticIf to three CppIf nodes.
+
+    Fortran defines the branch by the SIGN of ``e`` evaluated in INTEGER's
+    two's-complement wrap-around arithmetic, so ``e = A - B`` is decided by
+    the difference modulo 2**32 — not by comparing A and B.  Emitting the
+    plain ``A - B < 0`` leaves that meaning to the compiler's signed-overflow
+    assumption: g++ at -O2/-O3 rewrites it into ``A < B`` (valid only where
+    overflow cannot happen) and the branch flips whenever the subtraction
+    wraps — NASTRAN's xsort2 builds its sort keys as ``SUM + SIGN*2000000000``
+    and subtracts opposite-sign keys, and MYSTRAN's BANDIT does the same.
+
+    A - B is therefore handed to the runtime's wrapped-difference test, which
+    computes the subtraction in the unsigned domain: same value, no undefined
+    behaviour, and the branch is the one Fortran defines without depending on
+    a translate-wide build flag.  The generated text reads
+    ``if (f2c::arith_if_neg(a, b))``.
+
+    The operand split is STRUCTURAL and the fallback is not an oversight: the
+    runtime helper takes two operands, so only a difference can use it.  Any
+    other expression (``IF (x) ...``, ``IF (f(i) - g(j)*2) ...``) keeps the
+    previous spelling, whose value is decided by the same arithmetic — the
+    helper would silently change a non-difference expression's meaning.
+    """
     cond_expr = lower_expr(stmt.condition, ctx)
     if cond_expr is None:
         return None
+
+    def _cmp(op: str, fn: str, label: int) -> CppIf:
+        # Both operands must exist to hand them to the helper: CppBinaryOp's
+        # sides are Optional (a half-built node renders as empty), and passing
+        # a None through would emit a call with a missing argument.  A
+        # difference with a missing side falls back like any other expression.
+        if (isinstance(cond_expr, CppBinaryOp) and cond_expr.op == " - "
+                and cond_expr.left is not None
+                and cond_expr.right is not None):
+            return CppIf(
+                cond_obj=CppFunctionCall(name=_rn(fn),
+                                         args=[cond_expr.left, cond_expr.right]),
+                then_body=[CppGoto(label=label)])
+        return CppIf(cond_obj=CppBinaryOp(left=cond_expr, op=op,
+                                          right=CppLiteral(value="0")),
+                     then_body=[CppGoto(label=label)])
+
     return [
-        CppIf(cond_obj=CppBinaryOp(left=cond_expr, op=" < ", right=CppLiteral(value="0")),
-              then_body=[CppGoto(label=stmt.neg_label)]),
-        CppIf(cond_obj=CppBinaryOp(left=cond_expr, op=" == ", right=CppLiteral(value="0")),
-              then_body=[CppGoto(label=stmt.zero_label)]),
+        _cmp(" < ", "ARITH_IF_NEG", stmt.neg_label),
+        _cmp(" == ", "ARITH_IF_ZERO", stmt.zero_label),
         CppGoto(label=stmt.pos_label),
     ]
 

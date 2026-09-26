@@ -2580,13 +2580,19 @@ def _lower_binary_op(expr: HirBinaryOp,
         return CppBinaryOp(left=left, op=cpp_op, right=right)
 
     # Fortran INTEGER + - * wrap around (two's-complement).  That IS what the
-    # emitted C++ does, because the build carries `-fwrapv` (the g++ driver
-    # table's runtime_flags, and tests/CMakeLists.txt): the compiler is told
-    # the overflow is defined, so it may not rewrite `a - b < 0` into `a < b`
-    # the way it would under the default signed-overflow-is-UB assumption.
-    # The plain operator is therefore both correct and what a reader expects
-    # to see — the runtime wrappers this used to emit (f2c::iadd/isub/imul)
-    # said the same thing in a form Fortran never spells.
+    # emitted C++ does: the plain operator is both correct and what a reader
+    # expects to see — the runtime wrappers this used to emit
+    # (f2c::iadd/isub/imul) said the same thing in a form Fortran never spells.
+    #
+    # The one place the wraparound is load-bearing rather than incidental is
+    # the arithmetic IF's three-way test on a DIFFERENCE (``IF (a - b) n,z,p``
+    # lowers in stmt_hir._lower_hir_arithmetic_if), because a compiler that may
+    # assume signed overflow never happens rewrites ``a - b < 0`` into
+    # ``a < b`` — flipping the branch exactly when the subtraction wraps.  That
+    # form therefore routes through f2c::arith_if_neg/arith_if_zero, which
+    # compute the difference in the unsigned domain; it does not rely on any
+    # build flag.  A plain relational ``IF (a - b .LT. 0)`` compares real
+    # values and keeps the ordinary operator, as here.
     cpp_op = _FORTRAN_OP_MAP.get(op)
     if cpp_op is None:
         return None

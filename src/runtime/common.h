@@ -802,6 +802,83 @@ template<typename T> constexpr T ibclr(T i, T pos) {
     return static_cast<T>(i & ~(static_cast<T>(1) << pos));
 }
 
+// ── Arithmetic IF's three-way test, without relying on a build flag ──
+//
+// ``IF (e) n,z,p`` branches on the sign of ``e``, and Fortran evaluates ``e``
+// in the two's-complement wrap-around arithmetic INTEGER always has.  C++
+// makes signed overflow undefined, so a build that carries ``-fwrapv`` is
+// needed for the plain ``e < 0`` spelling to keep that meaning — and without
+// it g++ at -O2/-O3 rewrites ``a - b < 0`` into ``a < b``, which flips the
+// branch exactly when the subtraction wraps (tests/e2e_multi/
+// gap_arith_if_overflow_cross_tu, from NASTRAN's xsort2: sort keys built as
+// ``SUM + SIGN*2000000000``, so subtracting two opposite-sign keys overflows).
+//
+// Computing the difference in the UNSIGNED domain and converting back gives
+// the same wrapped value with no undefined behaviour, so the comparison holds
+// whatever the compiler assumes.  This is the rule Fortran defines, stated
+// where it is used, so the generated code no longer depends on a translate-
+// wide flag for its meaning.
+//
+// Only the arithmetic IF routes through these: a plain relational
+// ``IF (a - b < 0)`` compares real values and keeps the ordinary operator.
+// The operand width is the file's INTEGER width (f2c_i4 or f2c_i8), so the
+// helper is a template and wraps in the operand's OWN unsigned type — spelling
+// these as ``int`` made the -i8 build compare a truncated difference.
+// Two INDEPENDENT operand types: the operands are arbitrary expressions, and
+// one side is routinely wider or narrower than the other — a COMMON member
+// against an integer literal (``f2c::common_ref<f2c_i8>`` - ``4``), or a REAL
+// expression.  The arithmetic IF's expression may be INTEGER *or* REAL, and
+// the two cases differ: only INTEGER wraps, so only INTEGER needs the unsigned
+// domain.  A REAL difference is decided by its ordinary sign, and routing it
+// through ``make_unsigned`` would not even be well-formed.
+//
+// The difference's type is the operands' arithmetic type, which is NOT always
+// ``std::common_type<A, B>``: a COMMON member is a ``common_ref<T>`` proxy that
+// hands out a ``T&``, and ``std::common_type`` of two of them is the proxy
+// itself — which has no subtraction, so ``static_cast<T>(0)`` would try to
+// construct one (NASTRAN curv2.f:247 ``IF (IDOES1 - IDSCR1)``, both COMMON
+// members).  A proxy advertises its arithmetic type as ``value_type``; read
+// that where it exists, and fall back to the operand itself otherwise (a plain
+// scalar is its own arithmetic type).
+template<typename T, typename = void>
+struct arith_operand { using type = std::decay_t<T>; };
+
+template<typename T>
+struct arith_operand<T, std::void_t<typename std::decay_t<T>::value_type>> {
+    using type = typename std::decay_t<T>::value_type;
+};
+
+template<typename T>
+using arith_operand_t =
+    typename arith_operand<std::conditional_t<std::is_arithmetic<T>::value,
+                                              T, std::decay_t<T>>>::type;
+
+template<typename A, typename B>
+inline auto arith_if_neg(A a, B b) -> bool {
+    using T = typename std::common_type<arith_operand_t<A>,
+                                        arith_operand_t<B>>::type;
+    if constexpr (std::is_integral<T>::value) {
+        using U = typename std::make_unsigned<T>::type;
+        return static_cast<T>(static_cast<U>(static_cast<T>(a))
+                              - static_cast<U>(static_cast<T>(b))) < 0;
+    } else {
+        return static_cast<T>(a) - static_cast<T>(b) < static_cast<T>(0);
+    }
+}
+template<typename A, typename B>
+inline auto arith_if_zero(A a, B b) -> bool {
+    using T = typename std::common_type<arith_operand_t<A>,
+                                        arith_operand_t<B>>::type;
+    if constexpr (std::is_integral<T>::value) {
+        using U = typename std::make_unsigned<T>::type;
+        return static_cast<T>(static_cast<U>(static_cast<T>(a))
+                              - static_cast<U>(static_cast<T>(b))) == 0;
+    } else {
+        return static_cast<T>(a) - static_cast<T>(b) == static_cast<T>(0);
+    }
+}
+
+
 // Fortran IBSET(i, pos): set (to 1) bit at position pos
 template<typename T> constexpr T ibset(T i, T pos) {
     return static_cast<T>(i | (static_cast<T>(1) << pos));

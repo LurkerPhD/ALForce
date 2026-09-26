@@ -40,7 +40,16 @@ add_custom_command(
     # ("-fno-strict-aliasing\ -fwrapv\ ..."), i.e. an unrecognized option —
     # the exact failure this case is supposed to detect, produced by the
     # harness instead of the compiler's optimizer.
-    COMMAND ${CMAKE_CXX_COMPILER} -std=c++17 -g ${_F2C_CXX_FLAGS_LIST}
+    # -O2 is REQUIRED for this case to test anything.  gcc performs the
+    # `a - b < 0` -> `a < b` rewrite only under optimization: at -O0 both
+    # spellings agree, so a command without an -O level passes with or
+    # without -fwrapv and the case cannot fail.  It was written that way
+    # (plain `-g`, i.e. -O0) and was therefore vacuous — measured: with
+    # -fwrapv deleted from the project flags the -O0 binary still printed
+    # the correct RESULT=-1, while the -O2 one printed RESULT=1.  Do not
+    # drop this flag; an optimization-level change here silently disarms
+    # the guard.
+    COMMAND ${CMAKE_CXX_COMPILER} -std=c++17 -O2 -g ${_F2C_CXX_FLAGS_LIST}
             -I"${GEN_DIR}" -I"${F2C_PROJ_ROOT}/src"
             "${GEN_DIR}/main.cpp" "${GEN_DIR}/sorter.cpp"
             -o "${GEN_DIR}/f2c_gap_arith_if_overflow_cross_tu_cpp" -lm

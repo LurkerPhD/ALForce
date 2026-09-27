@@ -162,24 +162,25 @@ BUILDER_CONTRACT = ('BINARY_NAME', '_get_flags', '_setup_build_dir',
 
 
 def run_setup_if_needed(cfg: dict) -> None:
-    """Run ``setup_script`` when the corpus itself is not present yet.
+    """Run ``setup_script`` so the corpus is COMPLETE, not merely present.
 
-    The guard is the corpus's own root — ``corpus_root``, the tree the
-    CONVERTER measures from — rather than the ``source_dirs`` scan that used
-    to stand here.  The question is the same in both spellings ("has this
-    corpus been fetched?"), but ``source_dirs`` no longer exists: the
-    protocol is the corpus's one description, and it is an output of setup
-    rather than an input, so it cannot answer this.
+    The setup script is not only what fetches the corpus: it is also what
+    keeps it usable — NASTRAN-95's Linux portability patches and its timing
+    constants, MYSTRAN's CMake-generated headers.  Those are qualities of the
+    tree, not of the checkout, and a tree can be present and incomplete at the
+    same time (measured: wiping MYSTRAN's build tree left it without
+    ``Binaries/METIS/include/metis.h`` and ``superlu_config.h``, and the
+    rebuild died on both).
+
+    So this does NOT skip when the corpus root exists.  It used to, and that
+    made every such fix unreachable on the path the gate actually takes: the
+    script ran once, on the first download, and never again.  Running it is
+    cheap when everything is there — each of its steps checks for its own
+    target first — and it is the only place that knows what "complete" means.
     """
     script = cfg.get('setup_script')
     if not script:
         return
-    root = cfg.get('corpus_root')
-    if root:
-        d = Path(root)
-        if d.exists() and any(d.iterdir()):
-            return  # the corpus is already here
-
     script_path = resolve_script(script, cfg)
     if not script_path.exists():
         log.action(f"{C['yellow']}WARNING:{C['reset']} setup_script not found: "

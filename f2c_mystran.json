@@ -18,6 +18,10 @@
     [
       "benchmarks/MYSTRAN/submodules",
       "src_overlay/submodules"
+    ],
+    [
+      "benchmarks/MYSTRAN/Binaries",
+      "src_overlay/Binaries"
     ]
   ],
   "setup_script": "scripts_v2/util/corpus_setup/setup_mystran.py",

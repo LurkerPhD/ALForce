@@ -33,8 +33,9 @@
 判据必须来自这里，而不是一张按名字合并的表。
 
 本文件断言两件不同的事：
-1. **真实语料**：``stgsyl.f`` 转换后不得 include ``BLAS/TESTING/dblat2.h``，
-   并且 ``g++ -fsyntax-only`` 通过；真正的依赖 ``xerbla.h`` 仍必须在。
+1. **同一形状的夹具**：``caller`` 的 INTEGER 哑元 ``LDE`` 撞上别处的同名
+   ``LOGICAL FUNCTION LDE``；``caller.cpp`` 不得 include 那个定义者的头，
+   并且 ``g++ -fsyntax-only`` 通过；真正的依赖 ``SRC/xerbla.h`` 仍必须在。
 2. **表示本身**：单元作用域必须把同名哑元与别处的同名过程分开。
 """
 
@@ -48,22 +49,58 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-LAPACK = ROOT / "benchmarks" / "lapack"
 
-# stgsyl 真正依赖的（它 include 的每个头都在这里）+ 同名过程的提供者。
-NEEDED = (
-    "SRC/stgsyl.f",
-    "SRC/stgsy2.f",
-    "SRC/slacpy.f",
-    "SRC/slaset.f",
-    "SRC/ilaenv.f",
-    "BLAS/SRC/lsame.f",
-    "BLAS/SRC/xerbla.f",
-    "BLAS/SRC/sscal.f",
-    "BLAS/SRC/sgemm.f",
-    "INSTALL/sroundup_lwork.f",
-    "BLAS/TESTING/dblat2.f",
-)
+# 与语料同形的最小夹具（原来的 NEEDED 列表读的是 benchmarks/lapack，
+# 那是 git-ignored 的语料目录，测试因此可以整片地被跳过）：
+#
+#   SRC/caller.f       —— stgsyl 的位置：INTEGER 哑元 ``LDE``，并且把 ``LDE``
+#                         当作实参传给跨文件调用（语料里是
+#                         ``CALL STGSY2(..., LDE, ...)``）—— 正是这一步让
+#                         include 决策去问"``LDE`` 是过程吗"。
+#   SRC/helper.f       —— 那个被调用的外部过程。
+#   SRC/xerbla.f       —— caller 真正调用的外部过程（错误处理），它的头
+#                         必须仍然被 include。
+#   TESTING/lde_def.f  —— dblat2 的位置：``EXTERNAL LDE``（使 ``lde`` 在全局表
+#                         里成为"外部过程"）+ 同名 ``LOGICAL FUNCTION LDE``
+#                         + 它自己那份 ``XERBLA``（正是这份声明与
+#                         ``SRC/xerbla.h`` 撞同一个默认实参）。
+_FIXTURE = {
+    "SRC/caller.f": (
+        "      SUBROUTINE CALLER( N, A, LDE )\n"
+        "      INTEGER            N, LDE\n"
+        "      REAL               A( LDE, * )\n"
+        "      IF( LDE.LT.MAX( 1, N ) ) THEN\n"
+        "         CALL XERBLA( 'CALLER', -3 )\n"
+        "      END IF\n"
+        "      CALL HELPER( N, LDE )\n"
+        "      END\n"),
+    "SRC/helper.f": (
+        "      SUBROUTINE HELPER( N, LD )\n"
+        "      INTEGER            N, LD\n"
+        "      END\n"),
+    "SRC/xerbla.f": (
+        "      SUBROUTINE XERBLA( SRNAME, INFO )\n"
+        "      CHARACTER*(*)      SRNAME\n"
+        "      INTEGER            INFO\n"
+        "      END\n"),
+    "TESTING/lde_def.f": (
+        "      SUBROUTINE LDEUSE( X, Y, N, F )\n"
+        "      LOGICAL            LDE, F\n"
+        "      EXTERNAL           LDE\n"
+        "      INTEGER            N\n"
+        "      REAL               X( N ), Y( N )\n"
+        "      F = LDE( X, Y, N )\n"
+        "      END\n"
+        "      LOGICAL FUNCTION LDE( X, Y, N )\n"
+        "      INTEGER            N\n"
+        "      REAL               X( N ), Y( N )\n"
+        "      LDE = X( 1 ).EQ.Y( 1 )\n"
+        "      END\n"
+        "      SUBROUTINE XERBLA( SRNAME, INFO )\n"
+        "      CHARACTER*(*)      SRNAME\n"
+        "      INTEGER            INFO\n"
+        "      END\n"),
+}
 
 
 def _run(cmd, **kw):
@@ -73,40 +110,38 @@ def _run(cmd, **kw):
     return subprocess.run(cmd, **kw)
 
 
-@pytest.mark.skipif(
-    not all((LAPACK / r).exists() for r in NEEDED),
-    reason="needs the reference-LAPACK sources")
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
 def test_a_dummy_name_is_not_a_cross_file_procedure(tmp_path):
-    """``LDE`` 是 stgsyl 自己的 INTEGER 哑元，不得引来 dblat2.h。
+    """``LDE`` 是 caller 自己的 INTEGER 哑元，不得引来同名过程那个头。
 
-    red（修前）：include 列表里 10 个头，其中有 ``BLAS/TESTING/dblat2.h``；
-    那个头与 ``BLAS/SRC/xerbla.h`` 各带一份默认实参，g++ 直接报
+    red（修前）：include 列表里多出 ``TESTING/lde_def.h``；那个头与
+    ``SRC/xerbla.h`` 各带一份默认实参，g++ 直接报
     ``default argument given for parameter 3``。
     """
     src = tmp_path / "src"
-    for rel in NEEDED:
+    for rel, text in _FIXTURE.items():
         dst = src / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(LAPACK / rel, dst)
+        dst.write_text(text)
 
     out = tmp_path / "out"
     r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
               str(src), "-o", str(out)])
-    cpp = list(out.glob("**/stgsyl.cpp"))
-    assert cpp, ("no stgsyl.cpp emitted:\n"
+    cpp = list(out.glob("**/caller.cpp"))
+    assert cpp, ("no caller.cpp emitted:\n"
                  + (r.stdout or "")[-1500:] + (r.stderr or "")[-500:])
     incs = [ln.strip() for ln in cpp[0].read_text().splitlines()
             if ln.startswith("#include")]
     # 正例：真正的依赖必须还在（防"对所有哑元一律 return"过度修复）。
     assert any("xerbla.h" in ln and "TESTING" not in ln for ln in incs), (
-        "xerbla 是 stgsyl 真正调用的外部过程，声明它的头必须还在。"
+        "xerbla 是 caller 真正调用的外部过程，声明它的头必须还在。"
         "实际 include:\n  " + "\n  ".join(incs))
-    assert not any("dblat2.h" in ln for ln in incs), (
-        "`LDE` 是 stgsyl 自己的 INTEGER 哑元，不是跨文件调用；"
-        "dblat2.h 只因为 dblat2.f 里有个同名 `LOGICAL FUNCTION LDE` 才被拉进来，"
-        "而它顺带声明的 xerbla_ 与 xerbla.h 的重复默认实参直接让编译失败：\n"
-        "  BLAS/TESTING/dblat2.h:24:23: error: default argument given for "
+    assert not any("lde_def.h" in ln for ln in incs), (
+        "`LDE` 是 caller 自己的 INTEGER 哑元，不是跨文件调用；"
+        "lde_def.h 只因为 TESTING/lde_def.f 里有个同名 `LOGICAL FUNCTION LDE` "
+        "才被拉进来，"
+        "而它顺带声明的 xerbla_ 与 SRC/xerbla.h 的重复默认实参直接让编译失败：\n"
+        "  TESTING/lde_def.h:11:23: error: default argument given for "
         "parameter 3 of 'void xerbla_(void*, void*, f2c_i4)'\n"
         "实际 include:\n  " + "\n  ".join(incs))
 
@@ -127,19 +162,19 @@ def test_lookup_in_unit_separates_same_named_symbols():
     from src.hir.nodes import HirSymbol
 
     st = ScopedSymbolTable()
-    # 全局作用域（scope 0）：别处的同名过程（dblat2.f 的
-    # LOGICAL FUNCTION LDE）。扫描 stgsyl 时它就在这里。
+    # 全局作用域（scope 0）：别处的同名过程（lde_def.f 的
+    # LOGICAL FUNCTION LDE）。扫描 caller 时它就在这里。
     st._scopes[0]["lde"] = HirSymbol(name="lde", cpp_name="lde",
                                      is_external=True, is_procedure=True)
-    # stgsyl 自己的作用域：一个 INTEGER 哑元。
-    st.enter_scope("stgsyl")
+    # caller 自己的作用域：一个 INTEGER 哑元。
+    st.enter_scope("caller")
     st._scopes[-1]["lde"] = HirSymbol(name="lde", cpp_name="lde")
 
-    own = st.lookup_in_unit("stgsyl", "lde")
+    own = st.lookup_in_unit("caller", "lde")
     assert own is not None and not own.is_external, (
-        "stgsyl 自己的 `lde` 是 INTEGER 哑元，不是外部过程；"
+        "caller 自己的 `lde` 是 INTEGER 哑元，不是外部过程；"
         f"实际: {own!r}")
-    # 从**别的**单元看（它的作用域里没有 lde），扁平回退命中的是 dblat2 那个
+    # 从**别的**单元看（它的作用域里没有 lde），扁平回退命中的是 lde_def 那个
     # —— 也就是 `_check_call_target` 走全局表时会得到的答案。
     st.enter_scope("someother")
     assert st.lookup("lde").is_external, (

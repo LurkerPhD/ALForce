@@ -49,7 +49,9 @@ common.h**。baseline 构建**没有 `-k`**，所以它停在**第一个**失败
 
 本文件断言两件事：
 1. **机理**：完整有序矩阵在一个 TU 里全部可编译（不经过整个管线）；
-2. **语料**：真实 `clahqr.f` 转换后编译通过。
+2. **同一形状的夹具**（原来转译的是 git-ignored 的
+   ``benchmarks/lapack/SRC/clahqr.f``）：``REAL`` 与 ``COMPLEX`` 参数比较的
+   单元转换后编译通过。
 """
 
 from __future__ import annotations
@@ -62,7 +64,6 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-LAPACK = ROOT / "benchmarks" / "lapack"
 
 
 def _run(cmd, **kw):
@@ -128,23 +129,36 @@ def test_the_runtime_compares_a_scalar_against_a_complex_both_ways():
         + rc.stderr[:3000])
 
 
-@pytest.mark.skipif(not (LAPACK / "SRC" / "clahqr.f").exists(),
-                    reason="needs the reference-LAPACK sources")
+# `clahqr.f:210-213,345` 的形状，最小化：`TST` 是 REAL、`ZERO` 是
+# ``PARAMETER`` 的 COMPLEX，`IF( TST.EQ.ZERO )` 在 Fortran 下合法
+# （F2018 10.1.5.2.2 把 REAL 提升为虚部为零的 COMPLEX）。
+_CMP_SRC = """\
+      SUBROUTINE CMP( TST )
+      COMPLEX            ZERO
+      REAL               TST
+      PARAMETER          ( ZERO = ( 0.0e0, 0.0e0 ) )
+      IF( TST.EQ.ZERO ) THEN
+         TST = 1.0e0
+      END IF
+      END
+"""
+
+
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
 def test_a_real_vs_complex_comparison_compiles(tmp_path):
-    """真实语料：`clahqr.f` 的 `IF( TST.EQ.ZERO )`（REAL vs COMPLEX）。
+    """`IF( TST.EQ.ZERO )`（REAL vs COMPLEX）必须可编译。
 
     修前（eddK baseline）在发射出的 `clahqr.cpp:145` 报歧义，见本文件 docstring。
     """
     src = tmp_path / "src"
     (src / "SRC").mkdir(parents=True)
-    shutil.copy(LAPACK / "SRC" / "clahqr.f", src / "SRC" / "clahqr.f")
+    (src / "SRC" / "cmp.f").write_text(_CMP_SRC)
 
     out = tmp_path / "out"
     r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
               str(src), "-o", str(out)])
-    cpp = list(out.glob("**/clahqr.cpp"))
-    assert cpp, ("no clahqr.cpp emitted:\n"
+    cpp = list(out.glob("**/cmp.cpp"))
+    assert cpp, ("no cmp.cpp emitted:\n"
                  + (r.stdout or "")[-1500:] + (r.stderr or "")[-500:])
     text = cpp[0].read_text()
     # The fixture must still exercise the REAL-vs-COMPLEX comparison.

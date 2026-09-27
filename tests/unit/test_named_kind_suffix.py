@@ -45,8 +45,9 @@ static f2c_r8 sbig = 1.3234889800848443e-23; // 2^-76
 本文件钉住三件**各自独立可失败**的事：
 1. 命名后缀解析出的 kind 必须是 `kind(1.d0)` 的**值**（8），不是默认 4；
 2. 反向红线：原本正确的 `_8`、`_4`、裸 `1.0`、`1.d0` 不许被带坏；
-3. 真实语料：单独转译 `dnrm2.f90`，四个缩放常数必须是**双精度**的
-   （`tsml` 约 1.5e-154，不是 1.08e-19）。
+3. **同一形状的最小夹具**（原来单独转译的是 git-ignored 的
+   ``benchmarks/lapack/BLAS/SRC/dnrm2.f90``）：`TSML` / `TBIG` 两个缩放常数
+   必须是**双精度**的（`tsml` 约 1.49e-154，不是 1.08e-19）。
 """
 
 from __future__ import annotations
@@ -59,7 +60,6 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-LAPACK = ROOT / "benchmarks" / "lapack"
 
 _PROBE_SRC = """\
       SUBROUTINE KINDPROBE(A, B, C, D, E, F)
@@ -75,6 +75,21 @@ _PROBE_SRC = """\
       E = 1.0_8
       F = 1.0_4
       END
+"""
+
+# `dnrm2.f90` 的两个缩放常数，逐字搬过来（其余部分与本性质无关）：命名 kind
+# 后缀 `_wp` 必须解析成 `WP = KIND(1.D0)` 的值 8，参数折叠才是双精度的。
+_CONST_SRC = """\
+subroutine kindconst( a )
+   implicit none
+   integer, parameter :: wp = kind(1.d0)
+   real(wp), parameter :: tsml = real(radix(0._wp), wp)**ceiling( &
+       (minexponent(0._wp) - 1) * 0.5_wp)
+   real(wp), parameter :: tbig = real(radix(0._wp), wp)**floor( &
+       (maxexponent(0._wp) - digits(0._wp) + 1) * 0.5_wp)
+   real(wp) :: a
+   a = a + tsml + tbig
+end subroutine kindconst
 """
 
 
@@ -144,26 +159,26 @@ def test_explicit_and_default_kinds_are_untouched(tmp_path):
         f"`1.0_4` 渲染成了 {got.get('f')!r}")
 
 
-def test_real_corpus_dnrm2_scaling_constants_are_double(tmp_path):
-    """真实语料：`dnrm2.f90` 的四个缩放常数必须是**双精度**的机器参数。
+def test_the_scaling_constants_of_a_named_kind_are_double(tmp_path):
+    """同一形状的最小夹具：`TSML` / `TBIG` 必须是**双精度**的机器参数。
 
-    单精度那组（2^-63 / 2^52 / 2^75 / 2^-76）让 `DNRM2` 在 1e-200 量级
-    返回 0，是 SVD 类 driver 早退、吃掉 79% 检查缺口的上游。
+    单精度那组（2^-63 / 2^52）就是 `dnrm2` 的 `tsml`/`tbig` 被按单精度折叠
+    的结果，它让 `DNRM2` 在 1e-200 量级返回 0，是 SVD 类 driver 早退、
+    吃掉 79% 检查缺口的上游。
     """
-    src = LAPACK / "BLAS" / "SRC" / "dnrm2.f90"
-    if not src.exists():
-        pytest.skip("needs the reference-LAPACK sources")
+    src = tmp_path / "kindconst.f90"
+    src.write_text(_CONST_SRC)
 
     out = tmp_path / "out"
     _transpile(out, src)
-    cpp = _only(out, "dnrm2.cpp").read_text()
+    cpp = _only(out, "kindconst.cpp").read_text()
 
     # `tsml = 2**ceiling((minexponent(0._wp)-1)*0.5)` —— 双精度是 2^-511。
     m = re.search(r"tsml\s*=\s*([0-9.eE+-]+)", cpp)
     assert m, "找不到 tsml 的声明"
     tsml = float(m.group(1))
     assert tsml < 1e-100, (
-        f"dnrm2 的 `tsml` = {tsml:g}（期望约 1.5e-154，双精度 2^-511）。\n"
+        f"`tsml` = {tsml:g}（期望约 1.49e-154，双精度 2^-511）。\n"
         "  1.08e-19 是**单精度**的 2^-63 —— 说明 `0._wp` 被当成了单精度，\n"
         "  因为 `wp = kind(1.d0)` 没有折叠、`_wp` 也就解析不出 8。\n"
         "  后果：1e-200 这类小量被误判为『大数』、乘单精度 ssml 后平方下溢，\n"
@@ -173,7 +188,7 @@ def test_real_corpus_dnrm2_scaling_constants_are_double(tmp_path):
     assert m, "找不到 tbig 的声明"
     tbig = float(m.group(1))
     assert tbig > 1e100, (
-        f"dnrm2 的 `tbig` = {tbig:g}（期望约 2e146，双精度 2^486）。\n"
+        f"`tbig` = {tbig:g}（期望约 2e146，双精度 2^486）。\n"
         "  4.5e15 是单精度的 2^52。")
 
 

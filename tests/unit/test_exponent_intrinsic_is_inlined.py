@@ -41,8 +41,10 @@ EXPONENT(1.0)=1  (0.5)=0  (2.0)=2  (0.75)=0  (8.0)=4  (0.125)=-2  (-3.0)=2  (0.0
 
 本文件断言：
 1. **语义**：运行期 `f2c::exponent` 与 gfortran 逐例一致；
-2. **发射**：真实语料里 `EXPONENT(x)` 是内建调用，不是 `exponent_`；
-3. **编译**：真实语料转换后可编译（这正是原链接错误）。
+2. **发射**：同一形状的最小夹具里 `EXPONENT(x)` 是内建调用，不是 `exponent_`；
+3. **发射**：同一形状的最小夹具里 `IEEE_SUPPORT_*` 也不是同名外部符号。
+   （原来转译的是 git-ignored 的 ``benchmarks/lapack/SRC/strsyl3.f`` 与
+   ``ieeeck.f``。）
 """
 
 from __future__ import annotations
@@ -55,7 +57,35 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-LAPACK = ROOT / "benchmarks" / "lapack"
+
+# `strsyl3.f:238,488` 的两行，逐字搬过来。
+_EXP_SRC = """\
+      SUBROUTINE EXPINT( SCALOC, BUF )
+      REAL               SCALOC, BUF
+      INTRINSIC          ABS, EXPONENT, MAX, MIN, REAL
+      BUF = BUF*2.E0**EXPONENT( SCALOC )
+      END
+"""
+
+# `ieeeck.f:80-82,100,113` 的查询，逐字搬过来。
+_IEEE_SRC = """\
+      INTEGER FUNCTION IEEPROBE( ISPEC, ONE )
+      USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY:
+     &                                     IEEE_SUPPORT_INF,
+     &                                     IEEE_SUPPORT_NAN
+      IMPLICIT NONE
+      INTEGER            ISPEC
+      REAL               ONE
+      IEEPROBE = 1
+      IF ( .NOT.IEEE_SUPPORT_INF(ONE) ) THEN
+         IEEPROBE = 0
+      END IF
+      IF ( .NOT.IEEE_SUPPORT_NAN(ONE) ) THEN
+         IEEPROBE = 0
+      END IF
+      RETURN
+      END
+"""
 
 # (argument, gfortran EXPONENT) — measured by compiling and running the
 # values through gfortran, not from the standard's prose.
@@ -96,19 +126,17 @@ def test_the_runtime_exponent_matches_gfortran(tmp_path):
         + out.stdout)
 
 
-@pytest.mark.skipif(not (LAPACK / "SRC" / "strsyl3.f").exists(),
-                    reason="needs the reference-LAPACK sources")
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
-def test_the_real_corpus_inlines_exponent(tmp_path):
-    """真实语料：`strsyl3.f` 的 `EXPONENT(SCALOC)`。"""
+def test_the_inlined_exponent_is_a_builtin_call(tmp_path):
+    """同一形状的夹具：`BUF = BUF*2.E0**EXPONENT( SCALOC )`。"""
     src = tmp_path / "src" / "SRC"
     src.mkdir(parents=True)
-    shutil.copy(LAPACK / "SRC" / "strsyl3.f", src / "strsyl3.f")
+    (src / "expint.f").write_text(_EXP_SRC)
     out = tmp_path / "out"
     r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
               str(tmp_path / "src"), "-o", str(out)])
-    cpp = list(out.glob("**/strsyl3.cpp"))
-    assert cpp, ("no strsyl3.cpp emitted:\n"
+    cpp = list(out.glob("**/expint.cpp"))
+    assert cpp, ("no expint.cpp emitted:\n"
                  + (r.stdout or "")[-1200:] + (r.stderr or "")[-400:])
     text = cpp[0].read_text()
     assert "F2C_ABI_PROC(exponent)" not in text, (
@@ -153,11 +181,9 @@ def test_a_user_procedure_named_exponent_is_not_hijacked(tmp_path):
         + text[:800])
 
 
-@pytest.mark.skipif(not (LAPACK / "SRC" / "ieeeck.f").exists(),
-                    reason="needs the reference-LAPACK sources")
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
-def test_the_real_corpus_inlines_ieee_support(tmp_path):
-    """真实语料：`ieeeck.f` 的 `USE, INTRINSIC :: IEEE_ARITHMETIC` 查询。
+def test_the_inlined_ieee_support_is_not_an_external_symbol(tmp_path):
+    """同一形状的夹具：`USE, INTRINSIC :: IEEE_ARITHMETIC` 的查询。
 
     gfortran 给模块过程 **mangled** 名
     （`__ieee_arithmetic_MOD_ieee_support_inf_4`），deepf2c 发射的裸
@@ -165,12 +191,12 @@ def test_the_real_corpus_inlines_ieee_support(tmp_path):
     """
     src = tmp_path / "src" / "SRC"
     src.mkdir(parents=True)
-    shutil.copy(LAPACK / "SRC" / "ieeeck.f", src / "ieeeck.f")
+    (src / "ieeprobe.f").write_text(_IEEE_SRC)
     out = tmp_path / "out"
     r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
               str(tmp_path / "src"), "-o", str(out)])
-    cpp = list(out.glob("**/ieeeck.cpp"))
-    assert cpp, ("no ieeeck.cpp emitted:\n"
+    cpp = list(out.glob("**/ieeprobe.cpp"))
+    assert cpp, ("no ieeprobe.cpp emitted:\n"
                  + (r.stdout or "")[-1200:] + (r.stderr or "")[-400:])
     text = cpp[0].read_text()
     assert "F2C_ABI_PROC(ieee_support" not in text, (

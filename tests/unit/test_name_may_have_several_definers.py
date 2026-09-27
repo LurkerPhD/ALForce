@@ -25,8 +25,9 @@
 能容纳"多个定义"，让消费方按**自己的判据**选。
 
 本文件断言两件不同的事：
-1. **R26 的形状**：`EXTERNAL DISNAN` 的调用方 include 到 ``disnan.h``
-   （声明 ``F2C_ABI_PROC(disnan)``），而不是 ``la_xisnan.h``。
+1. **R26 的形状**（同形的最小夹具，原来读的是 git-ignored 的
+   ``benchmarks/lapack``）：``EXTERNAL DISNAN`` 的调用方 include 到
+   ``disnan.h``（声明 ``F2C_ABI_PROC(disnan)``），而不是 ``la_xisnan.h``。
 2. **表示本身**：`func_def_file` 对同名多定义**保留全部**，不是一个。
 """
 
@@ -40,7 +41,37 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-LAPACK = ROOT / "benchmarks" / "lapack"
+
+# R26 的最小形状：一个名字，两个定义者，两种符号。
+#
+#   SRC/disnan.f       —— 顶层 ``LOGICAL FUNCTION DISNAN``（连接名 ``disnan_``）
+#   SRC/la_xisnan.F90  —— ``MODULE LA_XISNAN`` 的 CONTAINS 子程序（连接名
+#                         ``__la_xisnan_MOD_disnan``）
+#   SRC/caller.f       —— ``dgebal`` 的位置：只写 ``EXTERNAL DISNAN``、**没有**
+#                         ``USE``，所以它调用的是前者。
+_FIXTURE = {
+    "SRC/disnan.f": (
+        "      LOGICAL FUNCTION DISNAN( DIN )\n"
+        "      DOUBLE PRECISION   DIN\n"
+        "      DISNAN = DIN.NE.DIN\n"
+        "      END\n"),
+    "SRC/la_xisnan.F90": (
+        "module LA_XISNAN\n"
+        "contains\n"
+        "   logical function DISNAN( x )\n"
+        "   double precision :: x\n"
+        "   DISNAN = x.ne.x\n"
+        "   end function DISNAN\n"
+        "end module LA_XISNAN\n"),
+    "SRC/caller.f": (
+        "      SUBROUTINE CALLER( N, A )\n"
+        "      INTEGER            N\n"
+        "      DOUBLE PRECISION   A( N )\n"
+        "      LOGICAL            DISNAN, T\n"
+        "      EXTERNAL           DISNAN\n"
+        "      T = DISNAN( A( 1 ) )\n"
+        "      END\n"),
+}
 
 
 def _run(cmd, **kw):
@@ -50,38 +81,26 @@ def _run(cmd, **kw):
     return subprocess.run(cmd, **kw)
 
 
-@pytest.mark.skipif(
-    not (LAPACK / "SRC" / "disnan.f").exists()
-    or not (LAPACK / "SRC" / "la_xisnan.F90").exists(),
-    reason="needs the reference-LAPACK sources")
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
 def test_external_disnan_gets_the_external_header(tmp_path):
     """``EXTERNAL DISNAN`` 的调用方必须 include 声明 ``disnan_`` 的头。
 
-    真实语料（不是合成夹具）：``dgebal.f`` 只写 ``EXTERNAL DISNAN``，没有
-    ``USE LA_XISNAN``，所以它调用的是**顶层外部** ``disnan_``。若 include 到了
-    模块的 ``la_xisnan.h``，那个 TU 里就没有 ``disnan_`` 的声明。
+    ``caller.f`` 只写 ``EXTERNAL DISNAN``，没有 ``USE LA_XISNAN``，所以它调用
+    的是**顶层外部** ``disnan_``。若 include 到了模块的 ``la_xisnan.h``，那个
+    TU 里就没有 ``disnan_`` 的声明（这正是语料的 ``'disnan_' was not
+    declared in this scope``）。
     """
     src = tmp_path / "src"
-    (src / "SRC").mkdir(parents=True)
-    (src / "TESTING" / "LIN").mkdir(parents=True)
-    # 只搬这个 fixture 需要的：调用方 + 两个同名定义者 + 它真正依赖的
-    # （xerbla 用 TESTING/LIN 那份，正是语料里 dgebal 要的那个）。
-    for rel in ("SRC/dgebal.f", "SRC/disnan.f", "SRC/la_xisnan.F90",
-                "SRC/dnrm2.f", "SRC/dscal.f", "SRC/dswap.f", "SRC/idamax.f",
-                "SRC/dlamch.f", "SRC/lsame.f",
-                "TESTING/LIN/xerbla.f"):
-        p = LAPACK / rel
-        if p.exists():
-            dst = src / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(p, dst)
+    for rel, text in _FIXTURE.items():
+        dst = src / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(text)
 
     out = tmp_path / "out"
     r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
               str(src), "-o", str(out)])
-    cpp = list(out.glob("**/dgebal.cpp"))
-    assert cpp, ("no dgebal.cpp emitted:\n"
+    cpp = list(out.glob("**/caller.cpp"))
+    assert cpp, ("no caller.cpp emitted:\n"
                  + (r.stdout or "")[-1500:] + (r.stderr or "")[-500:])
     text = cpp[0].read_text()
 
@@ -92,7 +111,7 @@ def test_external_disnan_gets_the_external_header(tmp_path):
         "la_xisnan.h 只声明模块形式 `__la_xisnan_MOD_disnan`，两者是不同符号。"
         "实际 include:\n  " + "\n  ".join(incs))
     assert not any("la_xisnan.h" in ln for ln in incs), (
-        "dgebal 没有 USE LA_XISNAN，include 模块头是张冠李戴：\n  "
+        "caller 没有 USE LA_XISNAN，include 模块头是张冠李戴：\n  "
         + "\n  ".join(incs))
 
     rc = _run(["g++", "-std=c++17", "-fsyntax-only", "-I", str(out),

@@ -38,7 +38,9 @@ error: 'wp' was not declared in this scope; did you mean 'w'?
 
 本文件断言三件事：
 1. **机理**：`KIND=` 不进入运行期调用的实参表（各种拼写）；
-2. **语料**：真实 `cgedmd.f90` 转换后编译通过；
+2. **同一形状的夹具**（原来转译的是 git-ignored 的
+   ``benchmarks/lapack/SRC/cgedmd.f90``）：三种拼写**写在同一个 TU 里**，
+   整个单元转换后编译通过；
 3. **反向红线**：真正的第二个操作数（非 KIND）**不能**被误删。
 """
 
@@ -52,7 +54,6 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-LAPACK = ROOT / "benchmarks" / "lapack"
 
 
 def _run(cmd, **kw):
@@ -102,6 +103,22 @@ subroutine t( rw, w )
 end subroutine
 """
 
+# 三种拼写同处一个 TU（端到端"整个单元编得过"）：选择子被剔除之后，各拼写
+# 之间不能互相干扰。
+_ALL_FIXTURE = """\
+subroutine tall( rw, zi, w )
+  use, intrinsic :: iso_fortran_env, only: real32, real64
+  implicit none
+  integer, parameter :: wp = real32
+  real(wp) :: rw(*), w(*)
+  real(8)  :: zi
+  w(1) = CMPLX(rw(1), 0.0_wp, KIND=wp)     * w(1)
+  w(2) = CMPLX(rw(2), 0.0_wp, KIND=8)      * w(2)
+  w(3) = CMPLX(rw(3), 0.0_wp, KIND=real64) * w(3)
+  w(4) = CMPLX(rw(4), zi)                  * w(4)
+end subroutine
+"""
+
 
 @pytest.mark.parametrize("tag,sel,ctor", _SPELLINGS,
                          ids=[s[0] for s in _SPELLINGS])
@@ -147,17 +164,20 @@ def test_a_real_second_operand_survives(tmp_path):
         + line)
 
 
-@pytest.mark.skipif(not (LAPACK / "SRC" / "cgedmd.f90").exists(),
-                    reason="needs the reference-LAPACK sources")
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
-def test_the_real_corpus_unit_compiles(tmp_path):
-    """真实语料：`cgedmd.f90` 的 `CMPLX(...,KIND=WP)`。"""
-    out, r = _convert(tmp_path, {
-        "la_constants.f90": (LAPACK / "SRC" / "la_constants.f90").read_text(),
-        "cgedmd.f90": (LAPACK / "SRC" / "cgedmd.f90").read_text(),
-    })
-    cpp = list(out.glob("**/cgedmd.cpp"))
-    assert cpp, ("no cgedmd.cpp emitted:\n"
+def test_a_unit_using_every_spelling_compiles(tmp_path):
+    """同一形状的夹具：`cgedmd.f90:1012` 的
+
+        W(i,j) = CMPLX(RWORK(N+i),ZERO,KIND=WP)*W(i,j)
+
+    三种拼写**同处一个 TU**，整个单元必须编译通过。
+
+    `WP` 是 `INTEGER, PARAMETER :: WP = real32`，没有存储；`KIND=` 选择子只要
+    漏出一个名字，整个 TU 就编不过 —— 这正是语料里 8 个文件 228 处的形状。
+    """
+    out, r = _convert(tmp_path, {"tall.f90": _ALL_FIXTURE})
+    cpp = list(out.glob("**/tall.cpp"))
+    assert cpp, ("no tall.cpp emitted:\n"
                  + (r.stdout or "")[-1200:] + (r.stderr or "")[-400:])
     rc = _run(["g++", "-std=c++17", "-fsyntax-only", "-I", str(out),
                "-I", str(ROOT / "src"), str(cpp[0])])

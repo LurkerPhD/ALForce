@@ -31,7 +31,13 @@ std::sqrt(2,3)  = (1.41421, ~0)    应为 (1.674, 0.896)
 本文件断言：
 1. **发射**：`SQRT(复数)` → `f2c::csqrt`；`SQRT(实数)` 仍是 `std::sqrt`（反向红线）；
 2. **语义**：与 gfortran 逐位一致（用 gfortran 自己算期望值，不写死常量）；
-3. **真实语料**：`clahqr.f` 转换后发射 `f2c::csqrt`，且不再对复数用 `std::sqrt`。
+3. **同一形状的夹具**（原来转译的是 git-ignored 的
+   ``benchmarks/lapack/SRC/clahqr.f``）：`U = SQRT(H(I-1,I))*SQRT(H(I,I-1))`
+   转换后发射 `f2c::csqrt`。
+
+> 第 3 条是**回归守卫**：它是本提交修的上一个缺陷（R52）的端到端形状，本提交
+> （支配排名按类型而非名字序）前后都成立。本提交的判别性红线是文件末尾
+> `dominant_type_key` 的两条断言 —— 那才是"排名是类型的事实"这条性质本身。
 """
 
 from __future__ import annotations
@@ -46,7 +52,6 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-LAPACK = ROOT / "benchmarks" / "lapack"
 
 # 复数与实数并列，两者必须在同一个程序里各自走对的重载。
 PROG = """\
@@ -150,15 +155,24 @@ def test_complex_sqrt_value_matches_gfortran(tmp_path):
     assert g["R"] == pytest.approx(w["R"], rel=1e-6), (g["R"], w["R"])
 
 
-@pytest.mark.skipif(not (LAPACK / "SRC" / "clahqr.f").exists(),
-                    reason="needs the reference-LAPACK sources")
-def test_the_real_corpus_unit_uses_the_complex_helper(tmp_path):
-    """真实语料：`clahqr.f:408` 的 `U = SQRT(H(I-1,I))*SQRT(H(I,I-1))`。"""
-    out, cpp = _convert(tmp_path, (LAPACK / "SRC" / "clahqr.f").read_text(),
-                        name="clahqr.f")
+# `clahqr.f:408` 的位移表达式，最小化到只留触发性质的那一行。
+_CSQ_SRC = """\
+      SUBROUTINE CSQ( H, U )
+      COMPLEX            H( 2, 2 ), U
+      U = SQRT( H( 1, 2 ) )*SQRT( H( 2, 1 ) )
+      END
+"""
+
+
+def test_a_complex_sqrt_dispatch_unit_uses_the_complex_helper(tmp_path):
+    """同一形状的夹具：`U = SQRT(H(I-1,I))*SQRT(H(I,I-1))` 必须走复数开方。
+
+    修复前（R52）`U` 首轮即 NaN，复数 QR 迭代永不收敛、`ced` 挂起。
+    """
+    out, cpp = _convert(tmp_path, _CSQ_SRC, name="csq.f")
     text = cpp.read_text()
     assert "f2c::csqrt" in text, (
-        "`clahqr` 的 Wilkinson 位移必须用复数开方（修复前 `U` 首轮即 NaN，\n"
+        "复数开方必须用 `f2c::csqrt`（修复前 `U` 首轮即 NaN，\n"
         "复数 QR 迭代永不收敛、`ced` 挂起）：\n"
         + "\n".join(ln for ln in text.splitlines() if "sqrt" in ln.lower())[:600])
 

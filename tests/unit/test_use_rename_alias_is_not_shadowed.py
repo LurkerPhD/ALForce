@@ -49,7 +49,10 @@ ONLY 列表里），所以遮蔽规则对别名不适用。
 
 本文件断言三件事：
 1. **机理**：别名必须解析到**被导入那个**（按 kind 可辨：`f2c_c16`）；
-2. **语料**：真实 `zlartg.f90` 转换后编译通过；
+2. **同一形状的夹具**（原来转译的是 git-ignored 的
+   ``benchmarks/lapack/SRC/zlartg.f90``）：`zlartg` 那份**多别名**
+   `use ..., only: wp=>dp, zero=>dzero, ..., czero=>zzero, ...` 转换后
+   不出现裸 `zzero`，并且编译通过；
 3. **反向红线**：**非**别名的导入仍要接受遮蔽规则（本地同名声明胜出）。
 """
 
@@ -63,19 +66,38 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-LAPACK = ROOT / "benchmarks" / "lapack"
 
-# The module mirrors the real LA_CONSTANTS shape: TWO constants whose names
-# collide, so the alias points at the one the ONLY list actually names.
+# The module mirrors the real LA_CONSTANTS shape: constants whose names collide
+# across kinds, so an alias points at the one the ONLY list actually names.
 _MOD = """\
 module MC
    integer, parameter :: sp = kind(1.0e0)
    integer, parameter :: dp = kind(1.0d0)
    real(sp),    parameter :: rzero = 0.0_sp
    real(dp),    parameter :: dzero = 0.0_dp
+   real(dp),    parameter :: done  = 1.0_dp
+   real(dp),    parameter :: dtwo  = 2.0_dp
    complex(sp), parameter :: czero = (0.0_sp, 0.0_sp)
    complex(dp), parameter :: zzero = (0.0_dp, 0.0_dp)
+   real(dp),    parameter :: dsafmin = 2.2250738585072014e-308_dp
+   real(dp),    parameter :: dsafmax = 8.988465674311579e+307_dp
 end module MC
+"""
+
+# `zlartg.f90:117-118` 的那份 ONLY 列表，逐字搬过来。
+_ZLARTG_SRC = """\
+subroutine u( f, g, c, s, r )
+   use MC, only: wp=>dp, zero=>dzero, one=>done, two=>dtwo, &
+                 czero=>zzero, safmin=>dsafmin, safmax=>dsafmax
+   implicit none
+   complex(wp) :: f, g, c, s, r
+   if( g == czero ) then
+      c = one
+      s = zero
+   end if
+   r = f + two
+   if( abs( f ) < safmin .or. abs( g ) > safmax ) c = s
+end subroutine u
 """
 
 
@@ -150,17 +172,17 @@ def test_a_non_renamed_import_still_obeys_the_shadow_rule(tmp_path):
         "本地声明的 `zzero` 必须遮蔽同名的 USE 导入：\n" + text[:800])
 
 
-@pytest.mark.skipif(not (LAPACK / "SRC" / "zlartg.f90").exists(),
-                    reason="needs the reference-LAPACK sources")
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
-def test_the_real_corpus_unit_compiles(tmp_path):
-    """真实语料：`zlartg.f90` 的 `use LA_CONSTANTS, only: czero=>zzero`。"""
-    out, r = _convert(tmp_path, {
-        "la_constants.f90": (LAPACK / "SRC" / "la_constants.f90").read_text(),
-        "zlartg.f90": (LAPACK / "SRC" / "zlartg.f90").read_text(),
-    })
-    cpp = list(out.glob("**/zlartg.cpp"))
-    assert cpp, ("no zlartg.cpp emitted:\n"
+def test_a_unit_using_every_rename_alias_compiles(tmp_path):
+    """同一形状的夹具：`zlartg.f90:117` 那份**多别名** ONLY 列表。
+
+    列表里既有 `czero=>zzero` 这种同名异 kind 的别名，也有 `wp=>dp` 这种
+    KIND 别名和 `safmin=>dsafmin` 这种不同名的别名 —— 逐个都要解析到被导入
+    的那个 PARAMETER 并内联。
+    """
+    out, r = _convert(tmp_path, {"mc.f90": _MOD, "u.f90": _ZLARTG_SRC})
+    cpp = list(out.glob("**/u.cpp"))
+    assert cpp, ("no u.cpp emitted:\n"
                  + (r.stdout or "")[-1200:] + (r.stderr or "")[-400:])
     text = cpp[0].read_text()
     assert "zzero" not in text, (

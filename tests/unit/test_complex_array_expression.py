@@ -33,6 +33,12 @@ Fortran 的数组表达式语义里这三件事都是**普通写法**（F2018 10
 实测语料里没有"elemental 内建作用于区段"的站点（仅有的 4 处
 `CONJG(section)` 由本条新增的数组重载承担），所以正确做法是回退，
 而不是补齐一条无人使用、且需要连带改两处展开逻辑的路径。
+
+本文件断言两件事：
+1. **同一形状的夹具**（原来转译的是 git-ignored 的
+   ``benchmarks/lapack/SRC/claqz2.f``）：``scalar * CONJG(section)`` 与
+   ``数组 * 复数标量`` 转换后编译通过；
+2. **机理**：三条能力由一个小 TU 直接钉住（不经过整个管线）。
 """
 
 from __future__ import annotations
@@ -45,7 +51,16 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-LAPACK = ROOT / "benchmarks" / "lapack"
+
+# `claqz2.f:185` 那个表达式的形状，最小化：复数标量 × CONJG(复数区段)，
+# 外加反方向（数组 × 复数标量），三层各来一次。
+_CARR_SRC = """\
+      SUBROUTINE CARR( A, QC, Z, N )
+      COMPLEX            A( N ), QC( N ), Z
+      A( 1:N ) = A( 1 )*CONJG( QC( 1:N ) )
+      A( 1:N ) = A( 1:N )*Z
+      END
+"""
 
 
 def _run(cmd, **kw):
@@ -55,23 +70,21 @@ def _run(cmd, **kw):
     return subprocess.run(cmd, **kw)
 
 
-@pytest.mark.skipif(not (LAPACK / "SRC" / "claqz2.f").exists(),
-                    reason="needs the reference-LAPACK sources")
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
 def test_complex_scalar_times_conjg_of_a_section_compiles(tmp_path):
-    """`scalar * CONJG(section)` 必须编译 —— 真实语料 `claqz2.f`。
+    """`scalar * CONJG(section)` 必须编译（语料 `claqz2.f` 的形状）。
 
     修前（eddJ baseline）三层依次报错，见本文件 docstring。
     """
     src = tmp_path / "src"
     (src / "SRC").mkdir(parents=True)
-    shutil.copy(LAPACK / "SRC" / "claqz2.f", src / "SRC" / "claqz2.f")
+    (src / "SRC" / "carr.f").write_text(_CARR_SRC)
 
     out = tmp_path / "out"
     r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
               str(src), "-o", str(out)])
-    cpp = list(out.glob("**/claqz2.cpp"))
-    assert cpp, ("no claqz2.cpp emitted:\n"
+    cpp = list(out.glob("**/carr.cpp"))
+    assert cpp, ("no carr.cpp emitted:\n"
                  + (r.stdout or "")[-1500:] + (r.stderr or "")[-500:])
     text = cpp[0].read_text()
     assert "conjg(" in text, "the fixture must still exercise CONJG"

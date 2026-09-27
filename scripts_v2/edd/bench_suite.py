@@ -109,6 +109,13 @@ class SuiteResult:
     ok: bool = False
     output: str = ''
     captured: int = 0
+    #: The Case objects this run actually executed, by id.  `case.produced`
+    #: is bound when the case RUNS (and a restart chain binds it to the
+    #: chain's own work dir), so a goldens capture that re-discovers cases
+    #: instead of reading these gets an EMPTY `produced` and silently skips
+    #: every case it needed.  Handing them back is the difference between
+    #: capturing a chain member's output and reporting "no golden".
+    cases: dict[str, Case] = field(default_factory=dict)
 
     def by_id(self, case_id: str) -> CaseResult | None:
         for r in self.results:
@@ -1042,7 +1049,7 @@ def run(plan, env: Env, only=None) -> SuiteResult:
         results = [judged[c.id] for c in cases]
 
     return _finish(plan, results, env, suite_stdout=suite_stdout,
-                   cpu=suite_cpu)
+                   cpu=suite_cpu, cases=cases)
 
 
 def _run_suite(plan, env: Env, cases: list[Case]) -> list[CaseResult]:
@@ -1098,7 +1105,8 @@ def _parse_suite(plan, out: str, rc: int, elapsed: float,
 
 def _finish(plan, results: list[CaseResult], env: Env,
             captured: int = 0, suite_stdout: str = '',
-            cpu: float | None = None) -> SuiteResult:
+            cpu: float | None = None,
+            cases: list[Case] | None = None) -> SuiteResult:
     counts = _count(results)
 
     # The suite-level assertions judge the RUN, not a case: the corpus's own
@@ -1114,7 +1122,8 @@ def _finish(plan, results: list[CaseResult], env: Env,
 
     ok = _meets(plan, results, counts)
     suite = SuiteResult(results=results, counts=counts, ok=ok,
-                        captured=captured)
+                        captured=captured,
+                        cases={c.id: c for c in (cases or ())})
     # A suite's CPU is the ONE invocation it made; a per-case run's is the sum
     # of its cases.  Both are measurements; neither is a default.
     suite.output = render(results, counts,
@@ -1256,7 +1265,13 @@ def ensure_reference(plan, env: Env) -> int:
         return 1
 
     n = 0
-    for case in discover(plan, env):
+    # The cases the run actually EXECUTED, not a fresh discovery.  `produced`
+    # is bound when a case runs, and a restart chain binds it to the chain's
+    # own work dir (`work/chain_<id>/`), which is where the artifact lands.
+    # Re-discovering here returned bare cases whose `produced` was empty, so
+    # every such case was skipped and reported as "no golden" -- measured:
+    # 19 of 132, exactly the chain members.
+    for case in suite.cases.values():
         case = _with_golden(plan, env, case)
         src = case.produced.get('out')
         if src is None or case.golden is None or not Path(src).is_file():

@@ -392,6 +392,41 @@ def test_the_reference_run_captures_what_the_plan_calls_golden(tmp_path):
     assert (origin / 'cases' / 'a.in.out').read_text() == 'VALUE 1.0\n'
 
 
+def test_a_restart_chain_member_captures_its_own_golden(tmp_path):
+    """A chain member's output IS its golden, wherever the chain ran it.
+
+    A chained case runs in ONE directory, named for the FINAL case
+    (``work/chain_<id>/``), together with its prerequisites — that is the
+    corpus's own semantics (NASTRAN's SOF subsystem needs the interconnected
+    database files in one directory, and the state is handed over under the
+    next case's name).
+
+    The capture used to re-`discover()` its cases.  `produced` is bound when
+    a case RUNS — and for a chain member it is bound to the chain's work dir
+    — so a re-discovered case carried an EMPTY `produced`, every chain member
+    was skipped, and the case was then judged "no golden".  Measured on
+    NASTRAN: 19 of 132, exactly the case ids the plan's `chains.order` names.
+    """
+    tree, origin, cases = _corpus(tmp_path)
+    for f in (origin / 'cases').glob('*.out'):
+        f.unlink()
+
+    plan = _plan(tree, cases,
+                 produced=({'name': '{work}/{input.stem}.out', 'as': 'out'},
+                           {'name': '{work}/{input.stem}.sof1', 'as': 'sof1'}),
+                 chains={'order': {'b': ['a']}, 'carry': {'as': 'sof1'}})
+
+    n = bench_suite.ensure_reference(plan, _env(tmp_path, tree, origin, cases))
+
+    assert n == 3, (
+        'every case ran, so every case must have a golden — the chain member '
+        'included')
+    assert (origin / 'cases' / 'b.in.out').is_file(), (
+        "the chain member's golden was not captured: it ran, but the capture "
+        'looked where a re-discovered case would have been instead of where '
+        'the chain actually put it')
+
+
 def test_a_reference_run_that_fails_captures_NOTHING(tmp_path):
     """A failed reference must not become the thing every later run is judged by.
 

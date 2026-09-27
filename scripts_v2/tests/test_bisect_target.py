@@ -427,8 +427,8 @@ def test_bisect_flow_starts_with_git_check():
 
 
 def test_bisect_git_critical_aborts_on_dirty(tmp_path, monkeypatch):
-    """bisect_flow aborts when critical paths (src/, tests/) are dirty —
-    same guard as edd_loop, so uncommitted code never pollutes a bisect."""
+    """With ``--fix`` a dirty critical path (src/, tests/) aborts the flow —
+    the run is about to commit to them, so it must start clean."""
     from edd.modules import edd_mods
     monkeypatch.setattr(
         edd_mods, 'check_critical_clean',
@@ -437,8 +437,31 @@ def test_bisect_git_critical_aborts_on_dirty(tmp_path, monkeypatch):
                         lambda root: {'all': ['src/runtime/write.h'],
                                       'untracked': [], 'deleted': [],
                                       'staged': []})
+
+    class _FixCtx:
+        fix = True
+
     assert bm.bisect_flow(None)[0] == 'edd_git_critical'
-    assert edd_mods.edd_git_critical(None) == ABORT
+    assert edd_mods.edd_git_critical(_FixCtx()) == ABORT
+
+
+def test_without_fix_a_dirty_critical_path_is_only_a_warning(monkeypatch):
+    """Without ``--fix`` the run only READS: it converts, builds and compares,
+    and commits nothing.  Refusing to start made a verification run
+    impossible without committing work-in-progress first."""
+    from edd.modules import edd_mods
+    monkeypatch.setattr(
+        edd_mods, 'check_critical_clean',
+        lambda root: ['src/runtime/write.h'])
+    monkeypatch.setattr(edd_mods, 'git_status_all',
+                        lambda root: {'all': ['src/runtime/write.h'],
+                                      'untracked': [], 'deleted': [],
+                                      'staged': []})
+
+    class _ReadOnlyCtx:
+        fix = False
+
+    assert edd_mods.edd_git_critical(_ReadOnlyCtx()) == NEXT
 
 
 # ── baseline: clean set as one version before N-way split (resume only) ──

@@ -304,7 +304,7 @@ if sig == ABORT: 退出码 1
 ### 3.2 流程定义 (`edd_flow`)
 
 ```text
-edd_git_critical        # 关键路径(如 src/)有未提交改动 → ABORT
+edd_git_critical        # --fix 时关键路径(如 src/)有未提交改动 → ABORT；无 --fix 仅告警
 edd_prepare             # 清空日志目录、清理过期的 build_test_v2 构建目录
 edd_setup_sources       # 源目录缺失时执行配置里的 setup_script
 edd_ensure_candidates   # cpp_candidates 缺失时自动重跑 f2c 转换管线
@@ -467,7 +467,7 @@ sig = run_flow(ctx, bisect_flow(ctx))
 ### 4.2 流程定义 (`bisect_flow`)
 
 ```text
-edd_git_critical         # 关键路径必须干净
+edd_git_critical         # 关键路径必须干净（仅 --fix：该运行会写并提交它们）
 bisect_ensure_origin     # 基准 origin 存在
 bisect_prepare           # 建 stem 全集 + suspect 集; --resume 从检查点恢复
 bisect_all_cpp_probe     # 仅 --all-cpp: 全 C++ 构建一次; 绿→直接退出, 红→继续二分

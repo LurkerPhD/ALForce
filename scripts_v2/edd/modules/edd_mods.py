@@ -105,15 +105,33 @@ def _prune_units_the_corpus_does_not_own(ctx) -> None:
 # ── setup modules ─────────────────────────────────────────────
 @register
 def edd_git_critical(ctx) -> str:
+    """Refuse a dirty critical path only when this run may CHANGE it.
+
+    ``--fix`` (``ctx.fix``) is the run that converts gaps into committed
+    tests and edits ``src/``.  Such a run must start from a clean tree, or
+    its commit scoping is ambiguous — the reason this guard exists.
+
+    Without ``--fix`` the run only READS: it converts, builds and compares,
+    and commits nothing.  A dirty ``tests/`` or ``src/`` then threatens
+    nothing, and refusing to start made a verification run impossible
+    without committing work-in-progress first.  It is announced as a
+    warning instead, so the state the numbers came from is still visible.
+    """
     critical_dirty = check_critical_clean(PROJECT_ROOT)
     if critical_dirty:
-        log.action("Uncommitted changes in "
-                   "critical paths:", action=Action.ERROR)
-        for f in critical_dirty[:20]:
-            log.raw(f"      {f}")
-        if len(critical_dirty) > 20:
-            log.raw(f"      ... and {len(critical_dirty) - 20} more")
-        return ABORT
+        will_write = ctx is not None and getattr(ctx, 'fix', False)
+        if will_write:
+            log.action("Uncommitted changes in "
+                       "critical paths:", action=Action.ERROR)
+            for f in critical_dirty[:20]:
+                log.raw(f"      {f}")
+            if len(critical_dirty) > 20:
+                log.raw(f"      ... and {len(critical_dirty) - 20} more")
+            return ABORT
+        log.action(f"Uncommitted changes in critical paths "
+                   f"({len(critical_dirty)} file(s)) — continuing: this run "
+                   f"does not write them (no --fix)", action=Action.WARN)
+        return NEXT
     gs = git_status_all(PROJECT_ROOT)
     non_critical = [f for f in gs['all'] if f not in critical_dirty]
     if non_critical:

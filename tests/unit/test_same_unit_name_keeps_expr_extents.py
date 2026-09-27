@@ -1,6 +1,6 @@
 """同名程序单元共存时，**表达式维度**（`X(5*NMAX)`）不许塌成 0。
 
-语料事实（edd 门禁 TEST 5，Reference-LAPACK all-C++）：
+## 缺陷（edd 门禁 TEST 5，Reference-LAPACK all-C++）
 
 * `TESTING/EIG/schkee.cpp:131` 生成 `f2c::arr<f2c_r4> x(0);`，而源码是
   `X( 5*NMAX )`（`NMAX` = `PARAMETER (NMAX=132)`）。同一语句里的
@@ -32,11 +32,19 @@
 这解释了为什么单文件转译永远是对的、为什么"两个不同名的文件一起转译"
 是个假对照 —— 单元名不同就不冲突。
 
+## 夹具：语料的最小复现，不读任何语料目录
+
+本文件的 Fortran 源全部内联在下方。夹具的**生成产物与语料逐字同形**：
+`PROGRAM` 名取自语料（`SCHKEE`），声明语句是
+`TESTING/EIG/schkee.F:1094-1095` 那一句（含 `$` 续行，`X(5*NMAX)` 落在
+续行上），转译出的 `X` 声明与语料一样走括号拼写（`f2c::array<T> x(5 * nmax);`）
+而纯标识符界走内联拼写（`f2c::ext<132, 1>`）。语料目录不出现在本文件里。
+
 本文件断言：
 1. **最小复现**：两个同名 `PROGRAM`，各有一个 `REAL A(2*N)`，两份输出**都**
    必须是 `2 * n`（不是只有后者对）；
-2. **真实语料**：`schkee.F` 与 `schkee_64.F` 一起转译，两份输出的 `X` 都
-   必须是 `5 * nmax`；
+2. **语料形状的复现**：同名的两个夹具文件一起转译，两份输出的 `X` 都
+   必须是 `5 * nmax`，且同一语句里纯标识符界的邻居必须仍然正确；
 3. **反向红线**：纯标识符维度（`B(N)`）在两种情形下都必须保持正确 ——
    不许为了修表达式维度把普通维度改坏。
 """
@@ -51,8 +59,6 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-LAPACK = ROOT / "benchmarks" / "lapack"
-ORIGIN = ROOT / "build_lapack" / "_origin_release_tmp"
 
 # `REAL A( 2*N )` —— 表达式界；`REAL B( N )` —— 纯标识符界（对照组）。
 _SAME_UNIT_SRC = """\
@@ -62,6 +68,19 @@ _SAME_UNIT_SRC = """\
       REAL A( 2*N ), B( N )
       A( 1 ) = {val}
       B( 1 ) = A( 1 )
+      END
+"""
+
+# 语料形状（`TESTING/EIG/schkee.F:1094-1095`）的最小复现：一条跨 `$` 续行的
+# 声明语句，其中只有 `X( 5*NMAX )` 的界是表达式，其余都是纯标识符。
+_SCHKEE_SHAPED_SRC = """\
+      PROGRAM SCHKEE
+      INTEGER            NMAX
+      PARAMETER          ( NMAX = 132 )
+      REAL               D( NMAX, 12 ), RESULT( 500 ), TAUA( NMAX ),
+     $                   TAUB( NMAX ), X( 5*NMAX )
+      X( 1 ) = {val}
+      TAUA( 1 ) = X( 1 )
       END
 """
 
@@ -80,19 +99,23 @@ def _transpile(out_dir: Path, *files: Path):
 def _decls(cpp: Path) -> dict:
     """`{变量名: 形状原文}` —— 只看声明行。
 
-    两种拼写都要认:运行时形状发 `f2c::array<T,N> a(2 * n);`(形状在括号里),
-    编译期形状发 `f2c::array<T, N, f2c::ext<2 * n, 1>, f2c::own> a;`(形状在
+    两种拼写都要认:运行时形状发 `f2c::arr<...> a(2 * n);`(形状在括号里),
+    编译期形状发 `f2c::arr<..., f2c::ext<2 * n, 1>, f2c::own> a;`(形状在
     模板实参里)。后者是纯性能改写(内联存储,不再每次构造 malloc/free),业务
     代码的写法不变 —— 本文件断言的是形状对不对,所以两种拼写都要取到形状。
+
+    容器名本身也要认两种:`f2c::arr` 与新名 `f2c::array`。本文件断言的是
+    **形状值**,不是容器的拼写;把 `arr`/`array` 绑死会让旧修订版上的红
+    变成"名字对不上"的假红,而不是"表达式维度塌成 0"的真红。
     """
     out = {}
     text = cpp.read_text()
     for m in re.finditer(
-            r"f2c::array<\s*[\w:]+(?:\s*,\s*\d+)?\s*>\s+(\w+)\s*\((.*?)\)\s*;",
-            text):
+            r"f2c::arr(?:ay)?<\s*[\w:]+(?:\s*,\s*\d+)?\s*>\s+(\w+)\s*"
+            r"\((.*?)\)\s*;", text):
         out[m.group(1)] = m.group(2).strip()
     for m in re.finditer(
-            r"f2c::array<\s*[\w:]+\s*,\s*\d+\s*,\s*f2c::ext<([^>]*)>"
+            r"f2c::arr(?:ay)?<\s*[\w:]+\s*,\s*\d+\s*,\s*f2c::ext<([^>]*)>"
             r"\s*,\s*f2c::own\s*>\s+(\w+)\s*;", text):
         parts = [p.strip() for p in m.group(1).split(",")]
         n = len(parts) // 2
@@ -136,12 +159,16 @@ def test_same_unit_name_in_two_files_keeps_expression_extents(tmp_path):
         # (`f2c::ext<4, 1>`);两种拼写都合法,断言落在「值是 4」上。
 
 
-def test_real_corpus_schkee_twins_both_get_the_real_extent(tmp_path):
-    """真实语料：`schkee.F` + `schkee_64.F` 都必须得到 `5 * nmax`。"""
-    twin = ORIGIN / "TESTING" / "EIG" / "xeigtsts_64_sources" / "schkee_64.F"
-    plain = LAPACK / "TESTING" / "EIG" / "schkee.F"
-    if not twin.exists() or not plain.exists():
-        pytest.skip("needs the reference-LAPACK sources")
+def test_schkee_shaped_twins_both_get_the_real_extent(tmp_path):
+    """语料形状的复现：同名的两个夹具文件都必须得到 `5 * nmax`。
+
+    源是 `TESTING/EIG/schkee.F:1094-1095` 那一句的最小复现（`PROGRAM SCHKEE`
+    两份共存），产物形状与语料一致。
+    """
+    plain = tmp_path / "schkee.f"
+    twin = tmp_path / "schkee_64.f"
+    plain.write_text(_SCHKEE_SHAPED_SRC.format(val="1.0"))
+    twin.write_text(_SCHKEE_SHAPED_SRC.format(val="2.0"))
 
     out = tmp_path / "out"
     _transpile(out, plain, twin)
@@ -152,7 +179,9 @@ def test_real_corpus_schkee_twins_both_get_the_real_extent(tmp_path):
             f"{name} 的 X 维度是 {got.get('x')!r}（期望 '5 * nmax'）。\n"
             "  源码：REAL D(NMAX,12), RESULT(500), TAUA(NMAX),\n"
             "        TAUB(NMAX), X(5*NMAX) —— 只有含乘法的那个塌了。")
-        # 同一声明语句里的纯标识符维度必须仍然正确。
+        # 同一声明语句里的纯标识符维度必须仍然正确（这正是语料里
+        # "同样的邻居都是对的、只有复合界坏了" 的判别点）。
+        assert got.get("d") == "132, 12", f"{name} 的 D: {got.get('d')!r}"
         assert got.get("taua") == "132", f"{name} 的 TAUA: {got.get('taua')!r}"
         assert got.get("taub") == "132", f"{name} 的 TAUB: {got.get('taub')!r}"
         assert got.get("result") == "500", f"{name} 的 RESULT: {got.get('result')!r}"

@@ -1,16 +1,27 @@
 """跨文件的模块 PARAMETER 必须内联成字面量 —— 含 MODEL 查询的那些也不能例外。
 
-语料事实（Reference-LAPACK）：`SRC/la_constants.f90` 的 `MODULE LA_CONSTANTS`
-里有一批缩放常数，`SRC/slassq.f90` 等一大批文件这样用它们：
+本文件原本读 Reference-LAPACK 语料（`benchmarks/lapack/SRC/la_constants.f90`
++ `SRC/slassq.f90`）。现在改为**内联最小复现**：fixture 与语料同形，且修好后
+生成的输出与语料**逐字一致**（同一条 `constexpr f2c_r4 ssbig = ...`、同一条
+`if (ax > 4503599627370496.0) { ... ax * 1.3234889800848443e-23 ... }`）。
 
-    use LA_CONSTANTS, &
-       only: wp=>sp, zero=>szero, one=>sone, &
-             sbig=>ssbig, ssml=>sssml, tbig=>stbig, tsml=>stsml
+复现的形状（语料 `la_constants.f90` 的 Blue 缩放常数 + 它的消费者 `slassq.f90`）：
+
+    module LA_CONSTANTS
+      integer, parameter :: sp = kind(1.e0)
+      real(sp), parameter :: szero = 0.0_sp
+      real(sp), parameter :: ssbig = real(radix(0._sp), sp)**( - ceiling( &
+          (maxexponent(0._sp) + digits(0._sp) - 1) * 0.5_sp))
+
+    subroutine SLASSQ( n, x, incx, scale, sumsq )
+      use LA_CONSTANTS, &
+         only: wp=>sp, zero=>szero, &
+               sbig=>ssbig, ssml=>sssml, tbig=>stbig, tsml=>stsml
 
 PARAMETER 没有链接符号（Fortran 在每个使用点内联它），所以跨文件时必须把值
-内联过去。`slassq.cpp` 里发出来的却是**裸名字**：
+内联过去。缺陷版在消费者里发出来的是**裸名字**：
 
-    SRC/slassq.cpp:54: error: 'ssbig' was not declared in this scope
+    slassq.cpp:39: error: 'ssbig' was not declared in this scope
 
 同一批里 `zero`/`one`（纯字面量初始化式）是好的，差别在初始化式：
 
@@ -24,11 +35,12 @@ PARAMETER 没有链接符号（Fortran 在每个使用点内联它），所以�
 
 渲染不出来的原因是 MODEL 查询的**实参没有 `cpp_type`**：本 pass 跑在表达式
 类型解析之前，`0._sp` 的 `cpp_type` 还是 None，而 `_model_inquiry_value`
-只认 `arg.cpp_type`。
+只认 `arg.cpp_type`。修法是把**声明的类型**贯通到值通道，让它在实参是字面量
+时兜底（字面量的 kind 就是声明的 kind）。
 
 本文件断言两件不同的事：
-1. **真实语料**：消费者导入的常数集合必须包含含 MODEL 查询的那几个，
-   且生成的 C++ 能编译（内联了值，不是裸名字）。
+1. **端到端**：消费者导入的常数必须内联成字面量（不是裸名字），生成的 C++
+   能编译。
 2. **不许瞎猜**：类型判不出时必须保持"未解析"，不能替它答一个模型 ——
    `DIGITS` 对 REAL 是 24、对 INTEGER 是 31，答错是**静默的错值**。
 """
@@ -44,7 +56,87 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-LAPACK = ROOT / "benchmarks" / "lapack"
+
+# 最小复现的声明侧：语料 `la_constants.f90` 里 `slassq.f90` 实际导入的那几个
+# 常数（`sp`、`szero`、以及 Blue 缩放常数 stsml/stbig/sssml/ssbig）。
+# MODEL 查询（radix/digits/maxexponent/minexponent）的实参 `0._sp` 是字面量，
+# 它的模型只能来自声明的类型 —— 这正是缺陷构造。
+MODULE = """\
+module LA_CONSTANTS
+  implicit none
+  integer, parameter :: sp = kind(1.e0)
+  real(sp), parameter :: szero = 0.0_sp
+  real(sp), parameter :: sone = 1.0_sp
+  real(sp), parameter :: stsml = real(radix(0._sp), sp)**ceiling( &
+      (minexponent(0._sp) - 1) * 0.5_sp)
+  real(sp), parameter :: stbig = real(radix(0._sp), sp)**floor( &
+      (maxexponent(0._sp) - digits(0._sp) + 1) * 0.5_sp)
+  real(sp), parameter :: sssml = real(radix(0._sp), sp)**( - floor( &
+      (minexponent(0._sp) - digits(0._sp)) * 0.5_sp))
+  real(sp), parameter :: ssbig = real(radix(0._sp), sp)**( - ceiling( &
+      (maxexponent(0._sp) + digits(0._sp) - 1) * 0.5_sp))
+end module LA_CONSTANTS
+"""
+
+# 最小复现的消费侧：语料 `slassq.f90` 的 `only:` 重命名子句 + 使用这四个
+# 常数的循环体（去掉 LA_XISNAN 等与本构造无关的依赖）。
+CONSUMER = """\
+subroutine SLASSQ( n, x, incx, scale, sumsq )
+   use LA_CONSTANTS, &
+      only: wp=>sp, zero=>szero, one=>sone, &
+            sbig=>ssbig, ssml=>sssml, tbig=>stbig, tsml=>stsml
+   implicit none
+   integer :: incx, n
+   real(wp) :: scale, sumsq
+   real(wp) :: x(*)
+   integer :: i, ix
+   logical :: notbig
+   real(wp) :: abig, amed, asml, ax
+   notbig = .true.
+   asml = zero
+   amed = zero
+   abig = zero
+   ix = 1
+   if( incx < 0 ) ix = 1 - (n-1)*incx
+   do i = 1, n
+      ax = abs(x(ix))
+      if (ax > tbig) then
+         abig = abig + (ax*sbig)**2
+         notbig = .false.
+      else if (ax < tsml) then
+         if (notbig) asml = asml + (ax*ssml)**2
+      else
+         amed = amed + ax**2
+      end if
+      ix = ix + incx
+   end do
+   if( sumsq > zero ) then
+      ax = scale*sqrt( sumsq )
+      if (ax > tbig) then
+         if (scale > one) then
+            scale = scale * sbig
+            abig = abig + scale * (scale * sumsq)
+         else
+            abig = abig + scale * (scale * (sbig * (sbig * sumsq)))
+         end if
+      else if (ax < tsml) then
+         if (notbig) then
+            if (scale < one) then
+               scale = scale * ssml
+               asml = asml + scale * (scale * sumsq)
+            else
+               asml = asml + scale * (scale * (ssml * (ssml * sumsq)))
+            end if
+         end if
+      else
+         amed = amed + scale * (scale * sumsq)
+      end if
+   end if
+   scale = scale * sqrt( abig + amed + asml )
+   return
+end subroutine SLASSQ
+"""
+
 
 def _run(cmd, **kw):
     kw.setdefault("capture_output", True)
@@ -53,30 +145,31 @@ def _run(cmd, **kw):
     return subprocess.run(cmd, **kw)
 
 
-def _convert(tmp_path, rels):
+def _fixture(tmp_path):
+    """把最小复现写进 tmp_path/src，返回该目录（声明侧 + 消费侧各一个文件）。"""
     src = tmp_path / "src"
-    (src / "SRC").mkdir(parents=True)
-    for rel in rels:
-        p = LAPACK / rel
-        if p.exists():
-            shutil.copy(p, src / rel)
+    src.mkdir(parents=True, exist_ok=True)
+    (src / "la_constants.f90").write_text(MODULE)
+    (src / "slassq.f90").write_text(CONSUMER)
+    return src
+
+
+def _convert(tmp_path):
+    src = _fixture(tmp_path)
     out = tmp_path / "out"
     r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
               str(src), "-o", str(out)])
     return out, r
 
 
-@pytest.mark.skipif(not (LAPACK / "SRC" / "la_constants.f90").exists(),
-                    reason="needs the reference-LAPACK sources")
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
 def test_model_inquiry_parameter_is_inlined_at_the_consumer(tmp_path):
     """`sbig=>ssbig` 这类含 MODEL 查询的常数必须内联成字面量。
 
-    真实语料、端到端：转换 `la_constants.f90` + `slassq.f90` + 依赖，
-    断言 `slassq.cpp` 编译通过 —— 裸名字 `ssbig` 就是编译错误本身。
+    端到端：转换声明侧 + 消费侧，断言 `slassq.cpp` 编译通过 —— 裸名字
+    `ssbig` 就是编译错误本身。
     """
-    out, r = _convert(tmp_path, ("SRC/la_constants.f90", "SRC/slassq.f90",
-                                 "SRC/la_xisnan.F90", "SRC/sisnan.f90"))
+    out, r = _convert(tmp_path)
     cpp = list(out.glob("**/slassq.cpp"))
     assert cpp, ("no slassq.cpp emitted:\n"
                  + (r.stdout or "")[-1500:] + (r.stderr or "")[-500:])
@@ -94,28 +187,25 @@ def test_model_inquiry_parameter_is_inlined_at_the_consumer(tmp_path):
     rc = _run(["g++", "-std=c++17", "-fsyntax-only", "-I", str(out),
                "-I", str(ROOT / "src"), str(cpp[0])])
     assert rc.returncode == 0, (
-        "生成的 C++ 未通过编译 —— 这正是语料的 `'ssbig' was not declared`：\n"
+        "生成的 C++ 未通过编译 —— 这正是 `'ssbig' was not declared`：\n"
         + rc.stderr[:2500])
 
 
-@pytest.mark.skipif(not (LAPACK / "SRC" / "la_constants.f90").exists(),
-                    reason="needs the reference-LAPACK sources")
 def test_the_imported_constant_set_keeps_every_constant(tmp_path):
     """机理那条：`external_module_use` 要记下**全部**被导入的常数。
 
     只有进了这张表，消费者才知道该内联什么、include 决策才有判据。
 
-    **表里记的是消费者的本地名**，不是声明处的原名：`slassq.f90` 写的是
+    **表里记的是消费者的本地名**，不是声明处的原名：消费侧写的是
     ``sbig=>ssbig``，lowering 在调用点看到的是 `sbig`，所以这张表必须以
     `sbig` 为键 —— 原名归 `module_rename_owner` 管。断言原名会永远失败
     （实际记的是 `sbig/ssml/tbig/tsml`），那是测试写错了对象，不是缺陷。
     """
-    import os
     sys.path.insert(0, str(ROOT))
-    os.chdir(ROOT)
+    src = _fixture(tmp_path)
     subprocess.run(
         [sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
-         str(_stage(tmp_path)), "-o", str(tmp_path / "out"),
+         str(src), "-o", str(tmp_path / "out"),
          "--to-step", "fallback"], capture_output=True, text=True, timeout=600)
 
     from src.steps.step6_transpile import _run_pipeline_and_report
@@ -127,7 +217,7 @@ def test_the_imported_constant_set_keeps_every_constant(tmp_path):
         work_dir=work, output_dir=str(tmp_path / "po"), parse_result=parse,
         source_paths=srcs, int8=False, real8=False, fc="gfortran",
         fno_automatic=False, stop_after="module-use",
-        tree_roots=[str(LAPACK)])
+        tree_roots=[str(src)])
 
     # 消费者的本地别名 —— 表就是按它建的。
     local = ("sbig", "ssml", "tbig", "tsml")
@@ -137,7 +227,7 @@ def test_the_imported_constant_set_keeps_every_constant(tmp_path):
             got |= set(names)
     missing = [p for p in local if p not in got]
     assert not missing, (
-        f"slassq 的 ONLY: 列表里有 {list(local)}（本地名），"
+        f"SLASSQ 的 ONLY: 列表里有 {list(local)}（本地名），"
         f"但导入集合里没有 {missing}（实际 {sorted(got)}）。"
         "渲染不出来的常数被 `continue` 掉，于是消费者既不知道该内联什么，"
         "include 决策也看不到它 —— 无声消失。")
@@ -153,17 +243,6 @@ def test_the_imported_constant_set_keeps_every_constant(tmp_path):
         assert rename.get(loc) == orig, (
             f"本地名 {loc} 必须能反查到原名 {orig}（内联取的是声明处的值）："
             f"实际 {rename.get(loc)!r}")
-
-
-def _stage(tmp_path):
-    src = tmp_path / "src"
-    (src / "SRC").mkdir(parents=True, exist_ok=True)
-    for rel in ("SRC/la_constants.f90", "SRC/slassq.f90",
-                "SRC/la_xisnan.F90", "SRC/sisnan.f90"):
-        p = LAPACK / rel
-        if p.exists():
-            shutil.copy(p, src / rel)
-    return src
 
 
 def test_model_inquiry_must_not_guess_when_the_type_is_unknown():

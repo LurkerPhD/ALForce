@@ -4,11 +4,17 @@ Every consumer of the layout — the emitter that writes the file, the driver
 that names the state key, and the pass that spells a callee's ``#include`` —
 must reach the same directory, or a file lands where nobody looks.
 
-These tests pin the rule against the REAL corpora rather than hand-written
-expectations, because the defect this replaced was a *plausible* rule that
-happened to be wrong: ``src.parent.name`` (the last directory component) is
-exactly right for a one-component tree and silently lossy for anything
-deeper.
+These tests build the trees they assert on.  A corpus checkout is not an
+input: ``benchmarks/`` and ``build_*/`` are both git-ignored, so a test that
+reads one is not runnable from a fresh checkout and its skip turns "the
+corpus is absent" into a pass.  Each tree below is a minimal reproduction of
+the SHAPE the rule was measured on, and the corpus numbers the fixtures are
+cut down from are quoted as the history that motivates the rule, never read
+as a value.
+
+What the defect was is still the point: the rule used to be
+``src.parent.name`` (the last directory component), which is exactly right
+for a one-component tree and silently lossy for anything deeper.
 """
 from __future__ import annotations
 
@@ -17,16 +23,40 @@ import os
 import sys
 from pathlib import Path
 
-import pytest
-
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
-sys.path.insert(0, str(REPO / '.github' / 'skills' / 'convert' / 'scripts'))
 
 from src.output_layout import (  # noqa: E402
     assign_dirs, final_dirs, roots_from_compile_commands, roots_from_config,
     stem_key,
 )
+
+
+# ── building a tree to assert on ──────────────────────────────────────────
+
+def _fortran(path: Path) -> Path:
+    """A source at *path*, with the least that makes it one.
+
+    The layout rule reads PATHS only — no file's content enters it — so the
+    body is here to keep the fixture a real tree rather than to be compiled.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'      SUBROUTINE {path.stem.upper()}\n      END\n')
+    return path
+
+
+def _protocol(tmp_path: Path, entries: list[dict],
+              name: str = 'protocol_fortran.json') -> Path:
+    """A corpus's private protocol holding *entries*.
+
+    A protocol is a compile-database SUPERSET — the same ``compilation``
+    array under a versioned object — so every test here exercises the reader
+    the pipeline actually uses, not a hand-made dictionary.
+    """
+    proto = tmp_path / name
+    proto.write_text(json.dumps({'protocol_version': 1,
+                                 'compilation': entries, 'products': []}))
+    return proto
 
 
 # ── the rule, on synthetic trees ──────────────────────────────────────────
@@ -201,85 +231,135 @@ def test_a_corpus_without_a_protocol_declares_no_roots():
                                              str(root / 'mds')]}) is None
 
 
-def test_no_config_means_no_declared_roots(tmp_path):
+def test_no_config_means_no_declared_roots():
     assert roots_from_config(None) is None
 
 
-# ── the contract, against the real corpora ───────────────────────────────
+# ── the contract, on trees of the corpora's own shape ─────────────────────
 
-def _cfg(name: str) -> dict | None:
-    p = REPO / name
-    if not p.exists():
-        return None
-    cfg = json.loads(p.read_text())
-    # The protocol is the corpus's ONE description; a relative spelling is
-    # resolved against the checkout, as the config loader does.
-    if cfg.get('protocol'):
-        cfg['protocol'] = str(REPO / cfg['protocol'])
-    return cfg
-
-
-def _scan(cfg: dict) -> list[Path]:
-    import convert_project
-    return sorted(set(convert_project.scan_sources_for_config(cfg)))
-
-
-def _keys(cfg: dict) -> set[str]:
-    srcs = _scan(cfg)
-    dirs = final_dirs(srcs, roots_from_config(cfg))
-    return {stem_key(s, dirs) for s in srcs}
-
-
-@pytest.mark.skipif(not (REPO / 'build_lapack' / 'compile_commands.json').exists(),
-                    reason='LAPACK build tree not present')
-def test_every_lapack_key_resolves_to_a_real_file():
+def test_every_lapack_key_resolves_to_a_real_file(tmp_path):
     """The regression: 3444 of 6794 keys named files that did not exist.
 
     A key that resolves nowhere is a file the builder cannot place — the
     overlay ended up holding neither the source nor its conversion, and the
     link failed on a symbol nothing defined.
+
+    The tree is LAPACK's shape at its smallest.  It has to be a tree of that
+    shape and not a hand-written expectation, because the defect was a
+    *plausible* rule that happened to be wrong: ``src.parent.name`` is
+    exactly right for a one-component tree.  LAPACK breaks it twice over —
+    two directories whose last component differs but whose nesting does not
+    (``TESTING/LIN`` against ``TESTING/EIG``), two whose last component is
+    the SAME (``BLAS/SRC`` against ``SRC``, measured: 96 basenames live in
+    two or more of them, 238 files), and a generated ``_64`` mirror that
+    lives in the BUILD tree rather than in the corpus.
     """
-    cfg = _cfg('f2c_lapack.json')
-    assert cfg is not None
-    roots = roots_from_config(cfg)
-    missing = [k for k in _keys(cfg)
+    corpus = tmp_path / 'benchmarks' / 'lapack'
+    build = tmp_path / 'build_lapack'
+    sources = [
+        _fortran(corpus / 'TESTING' / 'LIN' / 'chkxer.f'),
+        _fortran(corpus / 'TESTING' / 'EIG' / 'chkxer.f'),
+        _fortran(corpus / 'BLAS' / 'SRC' / 'saxpy.f'),
+        _fortran(corpus / 'SRC' / 'saxpy.f'),
+        _fortran(build / 'TESTING' / 'LIN' / 'xlintstds_64_sources'
+                 / 'chkxer_64.f'),
+    ]
+    cc = tmp_path / 'compile_commands.json'
+    cc.write_text(json.dumps([
+        {'directory': str(build), 'file': str(s), 'command': 'gfortran -c'}
+        for s in sources]))
+
+    # Both trees, from the database alone: the build tree is the entries'
+    # ``directory``, the corpus root the common prefix of the files outside
+    # it.
+    roots = roots_from_compile_commands(cc)
+    assert roots == [build, corpus]
+
+    dirs = final_dirs(sources, roots)
+    keys = [stem_key(s, dirs) for s in sources]
+    # One key per file.  The flat rule gave the two `saxpy.f` ONE answer
+    # (both are `SRC`), which is the collision that lost 17 of 18 files
+    # claiming a single path.
+    assert len(set(keys)) == len(sources)
+    # ...and every key names a file that is THERE, below the root that owns
+    # it.  This is the assertion the 3444 failures were found by.
+    missing = [k for k in keys
                if not any(os.path.isfile(os.path.join(r, k)) for r in roots)]
     assert missing == [], f'{len(missing)} keys resolve nowhere, e.g. {missing[:5]}'
 
 
-@pytest.mark.skipif(not (REPO / 'build_lapack' / 'compile_commands.json').exists(),
-                    reason='LAPACK build tree not present')
-def test_lapack_scans_every_participating_file():
+def test_lapack_scans_every_participating_file(tmp_path):
     """The member set is the PROTOCOL's, not a hand-written directory list.
 
     The protocol is the only description a corpus has now, so what it names
     and what the plan converts are the same set by construction — this pins
     that they stay so, including the generated ``_64`` mirrors the protocol
     records and a directory scan has never seen.
+
+    The fixture is that two-channel shape: the corpus ships
+    ``BLAS/SRC/saxpy.f``, and its build GENERATES the ``_64`` mirror of it a
+    level below, in the build tree, spelled ``${TREE}`` — which is what
+    makes the protocol replayable in a tree other than the one it was
+    captured from.  No scan of the corpus can reach the mirror, so a member
+    set that contains it cannot have come from a scan.
     """
-    cfg = _cfg('f2c_lapack.json')
-    assert cfg is not None
+    from src.build_plan import resolve
     from src.compile_commands import parse_compile_commands
-    from src.build_plan import protocol_tree
-    in_proto = {c.file for c in parse_compile_commands(
-        Path(cfg['protocol']), tree_root=protocol_tree(cfg))}
-    assert set(_scan(cfg)) == in_proto
+    from src.private_protocol import TREE
+
+    tree = tmp_path / 'origin_release'
+    corpus = tmp_path / 'benchmarks' / 'lapack'
+    generated = _fortran(tree / 'BLAS' / 'SRC' / 'blas_64_sources'
+                         / 'saxpy_64.f')
+    shipped = _fortran(corpus / 'BLAS' / 'SRC' / 'saxpy.f')
+    test_driver = _fortran(corpus / 'TESTING' / 'LIN' / 'chkxer.f')
+
+    proto = _protocol(tmp_path, [
+        {'directory': str(tree),
+         'file': f'{TREE}/BLAS/SRC/blas_64_sources/saxpy_64.f',
+         'command': 'gfortran -c'},
+        {'directory': str(tree), 'file': str(shipped), 'command': 'gfortran -c'},
+        {'directory': str(tree), 'file': str(test_driver),
+         'command': 'gfortran -c'},
+    ])
+    tree_root = Path(tree)
+    in_proto = {c.file for c in parse_compile_commands(proto,
+                                                       tree_root=tree_root)}
+
+    plan = resolve({'protocol': str(proto), 'tree_root': str(tree)})
+    assert set(plan['sources']) == in_proto
+    # The mirror is a member, and it is nowhere under the corpus.
+    assert generated in set(plan['sources'])
+    assert not any(corpus.rglob('saxpy_64.f'))
 
 
-@pytest.mark.skipif(not (REPO / 'f2c_nastran95.json').exists(),
-                    reason='NASTRAN-95 corpus not present')
-def test_a_single_level_corpus_is_untouched():
-    """NASTRAN-95's dirs are one component, so the new rule is the old one."""
-    cfg = _cfg('f2c_nastran95.json')
-    assert cfg is not None
-    srcs = _scan(cfg)
-    old = {f"{s.parent.name}/{s.name}" for s in srcs}
-    assert _keys(cfg) == old
+def test_a_single_level_corpus_is_untouched(tmp_path):
+    """NASTRAN-95's dirs are one component, so the new rule is the old one.
+
+    The fixture is its shape: three source directories, each one level below
+    the corpus root, compiled from a build tree that records a ``directory``
+    per directory it compiles from — 1830 units over ``mis``, ``mds`` and
+    ``bd``.  Every key here is what the last component would have said, so
+    the rule change cost this corpus nothing; the same rule must therefore
+    leave it exactly as it was.
+    """
+    from src.compile_commands import parse_compile_commands
+
+    tree = tmp_path / 'origin_release'
+    corpus = tmp_path / 'benchmarks' / 'NASTRAN-95' / 'source'
+    proto = _protocol(tmp_path, [
+        {'directory': str(tree / sub),
+         'file': str(_fortran(corpus / sub / f'{sub}1.f')),
+         'command': 'gfortran -c'}
+        for sub in ('mis', 'mds', 'bd')])
+
+    srcs = sorted({c.file for c in parse_compile_commands(proto)})
+    dirs = final_dirs(srcs, roots_from_compile_commands(proto))
+    old = {f'{s.parent.name}/{s.name}' for s in srcs}
+    assert {stem_key(s, dirs) for s in srcs} == old
 
 
-@pytest.mark.skipif(not (REPO / 'f2c_mystran.json').exists(),
-                    reason='MYSTRAN corpus not present')
-def test_mystran_keys_are_root_relative_not_last_component():
+def test_mystran_keys_are_root_relative_not_last_component(tmp_path):
     """MYSTRAN nests; the old rule dropped every component but the last.
 
     Its keys were wrong-but-self-consistent (no two of its sources share a
@@ -290,10 +370,16 @@ def test_mystran_keys_are_root_relative_not_last_component():
     check cannot tell the right root from a wrong one: the substring is
     present whether the key is ``EMG/EMG1/x.f90`` (rooted at the corpus
     checkout) or ``Source/EMG/EMG1/x.f90`` (rooted at the tree the protocol
-    actually names).  Measured: the root is the CAPTURE tree's
+    actually names).  Measured on the corpus: the root is the CAPTURE tree's
     ``src_overlay``, so the key carries ``src_overlay``'s own leading
     components — ``Source/EMG/EMG1`` — and NOT ``src_overlay/`` itself,
     which is the root and never a component of the relative path.
+
+    The fixture is that layering: a build tree one level DOWN
+    (``origin_release/_build``, the entries' ``directory``) and the sources
+    under ``origin_release/src_overlay`` — beside the vendored submodules
+    the protocol also records, which is what makes the common prefix
+    ``src_overlay`` rather than ``src_overlay/Source``.
 
     A wrong root is the expensive mistake here.  This corpus's protocol is
     the layered shape (an overlay directory between the tree root and the
@@ -301,10 +387,25 @@ def test_mystran_keys_are_root_relative_not_last_component():
     units one to three levels too high — see
     ``test_a_converted_source_lands_where_the_build_looks``.
     """
-    cfg = _cfg('f2c_mystran.json')
-    assert cfg is not None
-    srcs = _scan(cfg)
-    keys = _keys(cfg)
+    from src.compile_commands import parse_compile_commands
+
+    tree = tmp_path / 'build_mystran' / 'origin_release'
+    overlay = tree / 'src_overlay'
+    (tree / '_build').mkdir(parents=True)
+    srcs = sorted({
+        _fortran(overlay / 'Source' / 'EMG' / 'EMG1' / 'ELMDAT1.f90'),
+        _fortran(overlay / 'Source' / 'ARPACK' / 'ARPACK_INFO_MSG.f90'),
+        _fortran(overlay / 'submodules' / 'superlu' / 'SRC' / 'slamch.f'),
+    })
+    proto = _protocol(tmp_path, [
+        {'directory': str(tree / '_build'), 'file': str(s),
+         'command': 'gfortran -c'} for s in srcs])
+
+    roots = roots_from_compile_commands(proto)
+    assert roots == [tree / '_build', overlay]
+
+    dirs = final_dirs(srcs, roots)
+    keys = {stem_key(s, dirs) for s in srcs}
     assert 'Source/EMG/EMG1/ELMDAT1.f90' in keys, (
         'the key is not rooted where the protocol says the tree begins; '
         f'keys look like {sorted(k for k in keys if "EMG1" in k)[:3]}')

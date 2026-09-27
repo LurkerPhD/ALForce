@@ -37,9 +37,11 @@
 
 所以 extent 取 1（合法、非零，让 ``capacity()`` 对有意义的用法仍然成立）。
 
-本文件用**真实语料文件**（不是合成夹具）断言：既断言结构（不得出现裸指针
-声明），又断言**与 gfortran 逐值相同** —— 结构断言只证明"不再是裸指针"，
-值断言才证明"区段写对了位置、用对了主维"。
+本文件的夹具全部**内联**（不再读取 ``benchmarks/`` 下的语料）：每一条都是
+语料中首次暴露该缺陷那一处的**最小复现**，生成的代码与语料那一处**同一
+形态**（见各夹具旁的出处注释）。既断言结构（不得出现裸指针声明），又断言
+**与 gfortran 逐值相同** —— 结构断言只证明"不再是裸指针"，值断言才证明
+"区段写对了位置、用对了主维"。
 """
 
 from __future__ import annotations
@@ -53,17 +55,6 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-LAPACK = ROOT / "benchmarks" / "lapack"
-
-# 语料里覆盖三种形状的文件（都曾被逐条路径补丁分别修过）:
-#   sgejsv   rank-1 整段写 (IWORK(1:3)=0) + 一个正常 arr 的对照
-#   sbdsvdx  rank-2 区段 (Z(1:N*2,K+1:NS)=ZERO) + ISAMAX 传假定大小哑元
-#   slaqz2   整体赋值 H = B(ihi-1:ihi, ihi-2:ihi)（rank-2 目标 ← rank-1 视图）
-CORPUS = [
-    ("SRC/sgejsv.f", "SRC/sgejsv.f"),
-    ("SRC/sbdsvdx.f", "SRC/sbdsvdx.f"),
-    ("SRC/slaqz2.f", "SRC/slaqz2.f"),
-]
 
 
 def _run(cmd, **kw):
@@ -73,42 +64,109 @@ def _run(cmd, **kw):
     return subprocess.run(cmd, **kw)
 
 
-@pytest.mark.skipif(not all((LAPACK / s).exists() for s, _ in CORPUS),
-                    reason="needs the reference-LAPACK sources")
+# 语料里覆盖四种形状的假定大小哑元（都曾被逐条路径补丁分别修过）。每条
+# 下面的子程序是那一处的最小复现 —— 生成形态与语料同一处相同：
+#   SETIW   sgejsv.f:590   IWORK(1:3) = 0          rank-1 整段写
+#   SETZ    sbdsvdx.f:775  Z(1:N*2,K+1:NS) = ZERO  rank-2 区段写
+#   SCALED  （提交信息里"合法"的那条）D(1:N) = 0   rank-1 区段写
+#   AMAX    sbdsvdx.f:357  I = ISAMAX(N, D, 1)     表达式形态：整个哑元作实参
+#   PASSD   sgejsv.f:413   CALL SGEQP3(..., IWORK, .) 语句形态：整个哑元作实参
+#   CPYH    slaqz2.f:192   H = B(IHI-1:IHI,IHI-2:IHI) rank-2 目标 ← rank-1 视图
+ASSUMED_SRC = """\
+      SUBROUTINE SETIW( IWORK, N )
+      INTEGER N
+      INTEGER IWORK(*)
+      IWORK(1:3) = 0
+      END
+
+      SUBROUTINE SETZ( Z, LDZ, N, K, NS )
+      INTEGER LDZ, N, K, NS
+      REAL    Z(LDZ, *)
+      Z( 1:N*2, K+1:NS ) = 0.0
+      END
+
+      SUBROUTINE AMAX( N, D, I )
+      INTEGER N, I, ISAMAX
+      REAL    D(*)
+      EXTERNAL ISAMAX
+      I = ISAMAX( N, D, 1 )
+      END
+
+      SUBROUTINE SCALED( N, D )
+      INTEGER N
+      REAL    D(*)
+      D( 1:N ) = 0.0
+      END
+
+      SUBROUTINE PASSD( N, D )
+      INTEGER N
+      REAL    D(*)
+      CALL SCALED( N, D )
+      END
+
+      SUBROUTINE CPYH( B, LDB, IHI, H )
+      INTEGER LDB, IHI
+      REAL    B(LDB, *), H(2, 3)
+      H = B( IHI-1:IHI, IHI-2:IHI )
+      END
+"""
+
+# (单元, 假定大小哑元) —— 每一个都必须由 ``void*`` 槽位**构造**出视图，
+# 而不是由裸指针强转恢复。
+ASSUMED_UNITS = (
+    ("setiw", "iwork"),
+    ("setz", "z"),
+    ("amax", "d"),
+    ("scaled", "d"),
+    ("passd", "d"),
+    ("cpyh", "b"),
+)
+
+
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
 def test_assumed_size_dummies_bind_as_non_owning_arr(tmp_path):
-    """假定大小哑元必须是 f2c::arr 视图，且生成代码可编译。"""
-    src = tmp_path / "src"
-    for rel, dest in CORPUS:
-        dst = src / dest
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(LAPACK / rel, dst)
+    """假定大小哑元必须是非拥有数组视图，且生成代码可编译。"""
+    f = tmp_path / "assumed.f"
+    f.write_text(ASSUMED_SRC)
 
     out = tmp_path / "out"
     r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
-              str(src), "-o", str(out)])
-    assert list(out.glob("**/*.cpp")), (
-        "no .cpp emitted:\n" + (r.stdout or "")[-1500:] + (r.stderr or "")[-500:])
+              str(f), "-o", str(out)])
+    cpp = list(out.glob("*.cpp"))
+    assert cpp, ("no .cpp emitted:\n"
+                 + (r.stdout or "")[-1500:] + (r.stderr or "")[-500:])
+    text = "\n".join(c.read_text() for c in cpp)
 
-    for stem in ("sgejsv", "sbdsvdx", "slaqz2"):
-        cpp = next(out.glob(f"**/{stem}.cpp"))
-        text = cpp.read_text()
+    # 结构：不得再出现"假定大小哑元是裸指针"的 deref。
+    # 该形态是 ``T* name = static_cast<T*>(_p_name);``，只针对哑元
+    # （局部变量也用 static_cast，但源是别的），所以按 _p_ 限定。
+    bare = [ln.strip() for ln in text.splitlines()
+            if re.search(r'\w+\*\s+\w+\s*=\s*static_cast<\w+\*>\(_p_\w+\)', ln)]
+    assert not bare, (
+        "假定大小哑元仍被恢复成裸指针 —— 它没有 .slice()/operator()，"
+        "会让每个区段操作都成为特例：\n  " + "\n  ".join(bare))
 
-        # 结构：不得再出现"假定大小哑元是裸指针"的 deref。
-        # 该形态是 ``T* name = static_cast<T*>(_p_name);``，只针对哑元
-        # （局部变量也用 static_cast，但源是别的），所以按 _p_ 限定。
-        bare = [ln.strip() for ln in text.splitlines()
-                if re.search(r'\w+\*\s+\w+\s*=\s*static_cast<\w+\*>\(_p_\w+\)', ln)]
-        assert not bare, (
-            f"{stem}: 假定大小哑元仍被恢复成裸指针 —— 它没有 .slice()/"
-            "operator()，会让每个区段操作都成为特例：\n  "
-            + "\n  ".join(bare))
+    # 正向：每个（单元, 哑元）都要有"从 void* 槽位构造视图"的那条语句。
+    # 只有它存在，"不得是裸指针"才有意义 —— 否则单元缺失时上面的断言空过。
+    for unit, dummy in ASSUMED_UNITS:
+        body = _unit_body(text, unit)
+        assert body, f"{unit} 没有出现在生成代码里"
+        bind = [ln.strip() for ln in body.splitlines()
+                if re.search(rf'_p_{dummy}\b', ln) and "static_cast<" in ln]
+        assert bind, (
+            f"{unit}: 生成代码里找不到由 void* 槽位绑定哑元 {dummy} 的语句"
+            " —— 夹具没有被真正转译，结构断言会空过")
+        assert all(re.search(rf'\b{dummy}\s*\(', ln) for ln in bind), (
+            f"{unit}: 假定大小哑元 {dummy} 由裸指针恢复，而不是从 void* 槽位"
+            "构造的数组视图（裸指针没有 .slice()/operator()）：\n  "
+            + "\n  ".join(bind))
 
-        # 行为：能编译（裸指针形态在这三个文件上正是编译错）
-        rc = _run(["g++", "-std=c++17", "-fsyntax-only", "-I", str(out),
-                   "-I", str(ROOT / "src"), str(cpp)])
-        assert rc.returncode == 0, (
-            f"{stem}: 生成的 C++ 未通过编译：\n" + rc.stderr[:2500])
+    # 行为：能编译（裸指针形态在这几个单元上正是编译错 —— iwork.slice /
+    # z(_lv0,_lv1) / b.slice）
+    rc = _run(["g++", "-std=c++17", "-fsyntax-only", "-I", str(out),
+               "-I", str(ROOT / "src"), str(cpp[0])])
+    assert rc.returncode == 0, (
+        "生成的 C++ 未通过编译：\n" + rc.stderr[:2500])
 
 
 # ── 值断言：区段写必须落在正确的列（用声明的主维，不是区段长度）──────────
@@ -144,6 +202,8 @@ def test_assumed_size_section_write_lands_in_the_right_columns(tmp_path):
 
     主维用**声明的 LDZ**（=6），不是区段长度 —— 用区段长度会假定连续步长
     而写进错误的列（R23 量过 42.0/13.0 vs gfortran 的 24.0/34.0）。
+
+    夹具出处：sbdsvdx.f:775 ``Z(1:N*2,K+1:NS) = ZERO``。
     """
     f = tmp_path / "v.f90"
     f.write_text(VALUE_SRC)
@@ -302,7 +362,60 @@ def test_assumed_size_scalar_subscripts_still_agree_with_gfortran(tmp_path):
         "—— 去扁平化改变了寻址（_lb 与 lowering 用的下界不同源）")
 
 
-@pytest.mark.skipif(shutil.which("gfortran") is None, reason="needs gfortran")
+# 假定大小 **CHARACTER** 数组哑元 ``CHARACTER*(*) STRS(*)``：它的名字是一
+# 个元素视图（``fstring_view``），``operator[]`` 给的是第 i 个**元素视图**，
+# ``operator()`` 给的是 ``char&``。所以下标必须是 ``strs[...]``。
+#
+# 语料里跨到这条路的两条样本（``tests/e2e_single`` 的
+# ``string_sub_array_passing`` 与 ``intrinsics_iargc_getarg``）在这里内联成
+# 最小复现：``strs1(i)`` 的读/写，以及 ``getarg(i, buf(i))``。生成形态与那
+# 两个样本同一处相同。
+# (名字, 假定大小字符哑元, 源码)
+CHAR_FIXTURES = (
+    ("sub_array_passing", "strs", """\
+      SUBROUTINE SHOWC( STRS )
+      CHARACTER*(*) STRS(*)
+      INTEGER I
+      DO I = 1, 2
+        WRITE(6, '(A)') STRS(I)
+      END DO
+      END
+
+      SUBROUTINE FILLC( STRS )
+      CHARACTER*(*) STRS(*)
+      INTEGER I
+      DO I = 1, 2
+        STRS(I) = 'AbCd'
+      END DO
+      END
+
+      PROGRAM SCP
+      CHARACTER STRS2*4(2, 3)
+      INTEGER J
+      DO J = 1, 3
+        CALL SHOWC( STRS2(1, J) )
+        CALL FILLC( STRS2(1, J) )
+      END DO
+      END
+"""),
+    ("getarg", "buf", """\
+      SUBROUTINE GRABC( N, BUF )
+      CHARACTER BUF*(*)(*)
+      INTEGER N, I
+      N = IARGC()
+      DO I = 1, N
+        CALL GETARG( I, BUF(I) )
+      END DO
+      END
+
+      PROGRAM GCP
+      CHARACTER*4 BUFF(10)
+      CALL GRABC( 1, BUFF )
+      END
+"""),
+)
+
+
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
 def test_assumed_size_character_array_keeps_element_view_subscripts(tmp_path):
     """假定大小的 **CHARACTER** 数组必须用 ``[]``，不能跟着数值哑元走 ``()``。
@@ -318,18 +431,15 @@ def test_assumed_size_character_array_keeps_element_view_subscripts(tmp_path):
                                 'fstring<M>' and 'char'
 
     这两条在 e2e 里就是 ``string_sub_array_passing`` 与
-    ``intrinsics_iargc_getarg``（i4/i8 × ifort，共 4 个 CPP_BUILD_FAIL）。
+    ``intrinsics_iargc_getarg``（i4/i8 × ifort，共 4 个 CPP_BUILD_FAIL）；
+    本文件把这两个样本内联成最小复现。
 
     R92 自己的测试**没有**跨到这条路 —— 它只用 ``Z(LDZ,*)`` 数值数组，
-    所以同构样本放过了这个缺陷。语料里能跨到的样本一直存在（这两个 e2e
-    用例），这就是为什么要在这里值断言 + 编译断言一起上。
+    所以同构样本放过了这个缺陷。这就是为什么要在这里值断言 + 编译断言一起上。
     """
-    src = ROOT / "tests" / "e2e_single"
-    names = ("string_sub_array_passing", "intrinsics_iargc_getarg")
-    for name in names:
-        f = src / f"{name}.f"
-        if not f.is_file():
-            pytest.skip(f"missing fixture {f}")
+    for name, view, source in CHAR_FIXTURES:
+        f = tmp_path / f"{name}.f"
+        f.write_text(source)
 
         out = tmp_path / name
         r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
@@ -339,26 +449,33 @@ def test_assumed_size_character_array_keeps_element_view_subscripts(tmp_path):
                      + (r.stdout or "")[-1200:] + (r.stderr or "")[-500:])
         text = "\n".join(c.read_text() for c in cpp)
 
-        # 形态：**声明了 fstring_view 的那个单元内**，该名字的下标必须是
+        # 形态：**声明了元素视图的那个单元内**，该名字的下标必须是
         # ``name[...]``。范围必须收在这里 —— 同一个文件里 main 的 ``buf``
-        # 是**局部** ``f2c::arr<fstring<4>>``，它的 ``operator()`` 返回
+        # 是**局部** ``f2c::array<fstring<4>>``，它的 ``operator()`` 返回
         # ``fstring<4>&``，``buf(i)`` 本来就对（不是本缺陷）。声明行自身也是
-        # ``fstring_view strs1(static_cast<char*>(...))`` 的形状，同样排除。
-        view_names: dict[str, str] = {}      # 当前单元里 fstring_view 的名字
+        # ``... fstring_view strs1(static_cast<char*>(...))`` 的形状，同样排除。
+        all_views: set[str] = set()          # 文件里所有被声明的元素视图名
+        in_unit: dict[str, str] = {}         # 当前单元里声明过的名字
         call_form = []
         for ln in text.splitlines():
             s = ln.strip()
-            m = re.match(r'f2c::fstring_view\s+(\w+)\s*\(', s)
+            m = re.match(r'[\w:]*fstring_view\s+(\w+)\s*\(', s)
             if m:
-                view_names[m.group(1)] = s
+                in_unit[m.group(1)] = s
+                all_views.add(m.group(1))
                 continue
             if s == "}":
-                view_names.clear()
+                in_unit.clear()
                 continue
-            for nm in view_names:
+            for nm in in_unit:
                 if re.search(rf'\b{nm}\s*\(', s):
                     call_form.append(s)
                     break
+        # 正向：假定大小的字符哑元确实被绑定成元素视图。缺了它，下面的
+        # "不得出现 ()"会空过（夹具没被真正转译时也一样绿）。
+        assert view in all_views, (
+            f"{name}: 生成代码里没有把假定大小的字符数组哑元 {view} 绑定成"
+            "元素视图 —— 夹具没有被真正转译")
         assert not call_form, (
             f"{name}: 假定大小的字符数组用了 () 下标（应为 [] —— "
             "fstring_view::operator() 给的是 char&，不是元素视图）：\n  "

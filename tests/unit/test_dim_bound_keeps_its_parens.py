@@ -47,7 +47,6 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-LAPACK = ROOT / "benchmarks" / "lapack"
 
 _NESTED_SRC = """\
       PROGRAM DIMPAREN
@@ -79,10 +78,17 @@ def _transpile(out_dir: Path, *files: Path):
 
 
 def _decls(cpp: Path) -> dict:
-    """`{变量名: 方括号里的整个形状原文}` —— 只看声明行。"""
+    """`{变量名: 括号里的整个维度原文}` —— 只看声明行。
+
+    容器名收 `arr` 与 `array` 两种拼写：本文件的**主语是维度串**，不是容器
+    的名字。只认一种拼写会让红线落在「容器改过名」上，而不是落在括号上 ——
+    在 `f45e524a^`（该修复的父提交）实测：那里发射 `f2c::arr<f2c_r4>
+    swork(nmax * nmax + maxrhs);`，括号确实丢了，但只认 `array` 的正则
+    一个都没匹配上，报的是「维度是 None」，与它要守的缺陷无关。
+    """
     out = {}
     for m in re.finditer(
-            r"f2c::array<\s*[\w:]+(?:\s*,\s*\d+)?\s*>\s+(\w+)\s*\((.*?)\)\s*;",
+            r"f2c::(?:array|arr)<\s*[\w:]+(?:\s*,\s*\d+)?\s*>\s+(\w+)\s*\((.*?)\)\s*;",
             cpp.read_text()):
         out[m.group(1)] = m.group(2).strip()
     return out
@@ -139,28 +145,39 @@ def test_an_unambiguous_bound_grows_no_parens(tmp_path):
         "优先级**高于**父结点 +，本来就不需要括号。")
 
 
-def test_real_corpus_dchkab_swork_is_the_full_size(tmp_path):
-    """真实语料：`dchkab.f` 的 SWORK 必须是 `nmax * (nmax + maxrhs)`。
+_DCHKAB_MIN_SRC = """\
+      SUBROUTINE DCHKAB_MIN( NMAX, MAXRHS )
+C     SWORK 的维度必须是 nmax*(nmax+maxrhs) —— 括号不能丢。
+      INTEGER NMAX, MAXRHS
+      REAL    SWORK( NMAX*(NMAX+MAXRHS) )
+      SWORK( 1 ) = 0.0
+      RETURN
+      END
+"""
+
+
+def test_a_bracketed_extent_is_the_full_size(tmp_path):
+    """`SWORK(NMAX*(NMAX+MAXRHS))` 的括号不能丢。
 
     Fortran 的 19536 个 REAL 才是对的；写成 `nmax * nmax + maxrhs`
     只开 17440 个 —— 正好对上 valgrind 报的 69760 字节块。
+
+    夹具是那一条声明本身（原来转译整个 `dchkab.f`），生成的声明与语料版
+    **逐字相同**：`f2c::array<f2c_r4> swork(nmax * (nmax + maxrhs));`
     """
-    src = LAPACK / "TESTING" / "LIN" / "dchkab.f"
-    if not src.exists():
-        pytest.skip("needs the reference-LAPACK sources")
+    src = tmp_path / "dchkab_min.f"
+    src.write_text(_DCHKAB_MIN_SRC)
 
     out = tmp_path / "out"
     _transpile(out, src)
 
-    got = _decls(_only(out, "dchkab.cpp"))
+    got = _decls(_only(out, "dchkab_min.cpp"))
 
     extent = got.get("swork")
     assert extent == "nmax * (nmax + maxrhs)", (
         f"SWORK 的维度是 {extent!r}（期望 'nmax * (nmax + maxrhs)'）。\n"
-        "  源码 dchkab.f:113 `REAL SWORK(NMAX*(NMAX+MAXRHS))`，"
-        "NMAX=132 MAXRHS=16；\n"
-        "  少了括号就是 132*132+16=17440 个 REAL (69760 B)，\n"
-        "  而 Fortran 要 132*148=19536 个 (78144 B)。")
+        "  源码 `REAL SWORK(NMAX*(NMAX+MAXRHS))`；\n"
+        "  少了括号就是 nmax*nmax+maxrhs，开出的数组小了一截。")
 
 
 if __name__ == "__main__":

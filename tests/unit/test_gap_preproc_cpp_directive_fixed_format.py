@@ -27,25 +27,66 @@ parser's ``implied_program`` and EVERY declaration in it was lost —
 resolves to no symbol``.  Eight files (c/d/s/z chkee, plus their _64
 variants) failed conversion for this one reason.
 
+``_DCHKEE_HEAD`` below is a minimal reproduction of that defect: the head of
+the corpus file verbatim, in genuine fixed-form columns (``#`` in column 1,
+the statement field from column 7, ``$`` in column 6 for a real continuation).
+Preprocessing it reproduces the corpus file's own preprocessed output for that
+region line for line (its first 20 lines — the directive stands alone and the
+``PROGRAM`` statement it follows is not modified), so the test pins the same
+defect without reading the benchmark tree.
+
 These tests judge the DIRECTIVE LINE itself (the root), not the downstream
 symptom, so they fail on the real defect rather than on a proxy.
 """
-
-import os
-
-import pytest
 
 from src.steps.step2_preproc import (
     preprocess_file,
     _join_fixed_format,
 )
 
-# The real corpus file, if the benchmark tree is present.  The regression it
-# pins is the reason this test exists; a unit test on a synthetic snippet
-# could pass while the corpus file still broke.
-_DCHKEE = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-    "benchmarks", "lapack", "TESTING", "EIG", "dchkee.F")
+# The head of LAPACK's ``TESTING/EIG/dchkee.F`` (its lines 1039-1075), kept
+# verbatim: the PROGRAM statement, the ``#if defined(_OPENMP)`` block, the
+# PARAMETER declarations, and a ``$``-continued LOGICAL declaration.  Trailing
+# blanks are significant — they are part of the fixed-form columns.
+_DCHKEE_HEAD = "\n".join([
+    "      PROGRAM DCHKEE      ",
+    "*",
+    "#if defined(_OPENMP)",
+    "      use omp_lib",
+    "#endif",
+    "*",
+    "*  -- LAPACK test routine --",
+    "*  -- LAPACK is a software package provided by Univ. of Tennessee,    --",
+    "*  -- Univ. of California Berkeley, Univ. of Colorado Denver and NAG Ltd..--",
+    "*",
+    "*  =====================================================================",
+    "*",
+    "*     .. Parameters ..",
+    "      INTEGER            NMAX",
+    "      PARAMETER          ( NMAX = 132 )",
+    "      INTEGER            NCMAX",
+    "      PARAMETER          ( NCMAX = 20 )",
+    "      INTEGER            NEED",
+    "      PARAMETER          ( NEED = 14 )",
+    "      INTEGER            LWORK",
+    "      PARAMETER          ( LWORK = NMAX*( 5*NMAX+5 )+1 )",
+    "      INTEGER            LIWORK",
+    "      PARAMETER          ( LIWORK = NMAX*( 5*NMAX+20 ) )",
+    "      INTEGER            MAXIN",
+    "      PARAMETER          ( MAXIN = 20 )",
+    "      INTEGER            MAXT",
+    "      PARAMETER          ( MAXT = 30 )",
+    "      INTEGER            NIN, NOUT",
+    "      PARAMETER          ( NIN = 5, NOUT = 6 )",
+    "*     ..",
+    "*     .. Local Scalars ..",
+    "      LOGICAL            CSD, DBB, DGG, DSB, FATAL, GLM, GQR, GSV, LSE,",
+    "     $                   NEP, DBK, DBL, SEP, DES, DEV, DGK, DGL, DGS,",
+    "     $                   DGV, DGX, DSX, SVD, DVX, DXV, TSTCHK, TSTDIF,",
+    "     $                   TSTDRV, TSTERR",
+    "      CHARACTER          C1",
+    "      CHARACTER*3        C3, PATH",
+]) + "\n"
 
 
 class TestCppDirectiveInFixedFormat:
@@ -129,14 +170,19 @@ class TestCppDirectiveInFixedFormat:
                     + repr(out))
 
 
-class TestDchkeeRegression:
-    """The corpus file that exposed this must preprocess to valid Fortran."""
+class TestFixedFormatFileRegression:
+    """The fixed-form file that exposed this must preprocess to valid Fortran.
 
-    @pytest.mark.skipif(not os.path.exists(_DCHKEE),
-                        reason="LAPACK benchmark tree not present")
-    def test_program_statement_survives_preprocessing(self):
-        res = preprocess_file(_DCHKEE)
-        lines = res["preprocessed_text"].split("\n")
+    ``_DCHKEE_HEAD`` is the corpus file's own head, so the run below exercises
+    the whole preprocess step (format detection, tab/column-72 normalization,
+    continuation joining, cpp conditional evaluation) on the construct that
+    used to break — not the join helper alone.
+    """
+
+    def test_program_statement_survives_preprocessing(self, tmp_path):
+        src = tmp_path / "dchkee_head.f"
+        src.write_text(_DCHKEE_HEAD, encoding="utf-8")
+        lines = preprocess_file(str(src))["preprocessed_text"].split("\n")
         # The PROGRAM statement must be a line of its own — exact match, so
         # an appended fragment of any spelling is caught (a substring test
         # cannot be used: the intact directive contains "fined(" itself).

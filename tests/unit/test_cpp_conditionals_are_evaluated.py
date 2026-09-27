@@ -1,7 +1,7 @@
 """固定格式源里的 cpp 条件指令必须作为**指令**到达 C++（守卫与块体一起）。
 
-语料事实（eddL baseline 链接失败，`src_overlay/SRC/iparam2stage.cpp:50`，
-源码 `iparam2stage.F:194-198`）：
+缺陷出处（语料 `benchmarks/lapack/SRC/iparam2stage.F`，eddL baseline 链接失败，
+`src_overlay/SRC/iparam2stage.cpp:50`，源码 `iparam2stage.F:194-198`）：
 
 ```fortran
       NTHREADS = 1
@@ -25,6 +25,12 @@ ld: lib/liblapack.a(iparam2stage.cpp.o): undefined reference to `omp_get_num_thr
 
 **参考构建里两者都不存在**：实测
 `nm -u build_lapack/_origin_release_tmp/lib/liblapack.a | grep -i omp` 为空。
+
+**本文件不依赖任何语料目录**：每个用例的 fixture 都是写在本文件里的 Fortran
+源码字符串，是对上述语料构造的**最小复现**。复现是忠实的 —— 实测其发射结果
+与语料在相关构造上一致（宏集为空 → 可判定为假 → 整组丢弃，没有任何 omp 符号
+存活）；`_OPENMP_UNIT` 逐字保留了语料的两处 `#if defined(_OPENMP)`（一处裹
+`USE`、一处裹被守卫的调用），因为正是这个组合让"整组丢弃"成为必需。
 
 **根因是词法层的格式分裂**：`#` 指令的识别只加在**自由格式**分支
 （`lexer._tokenize_free_format`），而 `iparam2stage.F` 是**固定格式**（大写
@@ -51,11 +57,11 @@ stmt_text = line[6:]          # cols 7+
 预处理阶段丢弃块体，那会**丢掉守卫**，与设计相反 —— 保留守卫才是对的。
 
 本文件断言：
-1. 未定义时块体不参与编译（**且** 定义时参与 —— 两者都测，才证明是条件而非删除）；
+1. 可判定为假的组**整组**丢弃（守卫与块体一起）—— 未定义符号不得进入发射码；
 2. `#else` 分支的取舍；
 3. 指令行不进 Fortran 解析器（`fined(_OPENMP)` 那个历史 bug）；
-4. 真实语料 `iparam2stage.F` 转换后编译通过，且 `omp_get_num_threads`
-   位于 `#if` 之内。
+4. 固定格式里第 1 列的 `#if defined(_OPENMP)` 组（上述语料构造的最小复现）
+   转换后不再引用 `omp_get_num_threads`，且编译通过。
 """
 
 from __future__ import annotations
@@ -68,7 +74,6 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-LAPACK = ROOT / "benchmarks" / "lapack"
 
 
 def _run(cmd, **kw):
@@ -101,6 +106,8 @@ def _compiles(out, cpp, defines=()):
 # The body calls an UNDEFINED function, so "did it survive to the compiler"
 # is a link/syntax question with an unambiguous answer: with the guard in
 # place the call is cpp-conditional, and under -D_OPENMP ... it is present.
+# Name matching below is case-insensitive (the emitter lowers identifiers) --
+# the point is that the construct is GONE, not how it is spelled.
 _GUARDED = """\
       INTEGER FUNCTION F()
       IMPLICIT NONE
@@ -110,6 +117,27 @@ _GUARDED = """\
       N = NO_SUCH_FUNCTION(N)
 #endif
       F = N
+      END
+"""
+
+
+# Minimal reproduction of the corpus unit's construct (a fixed-format `.F`
+# whose `#if defined(_OPENMP)` sits in COLUMN 1, once around a `USE` and once
+# around the guarded call).  Under the empty macro set the whole group is
+# false and must be dropped; measured identical to what `iparam2stage.F`
+# produces for that construct.
+_OPENMP_UNIT = """\
+      INTEGER FUNCTION NTH(N)
+#if defined(_OPENMP)
+      USE OMP_LIB
+#endif
+      IMPLICIT NONE
+      INTEGER NTH, N
+      NTH = 1
+#if defined(_OPENMP)
+      NTH = OMP_GET_NUM_THREADS()
+#endif
+      NTH = NTH + N
       END
 """
 
@@ -124,10 +152,10 @@ def test_a_provably_false_group_is_dropped_whole(tmp_path):
         pytest.skip("needs g++")
     out, cpp = _convert(tmp_path, _GUARDED)
     text = cpp.read_text()
-    assert "fined" not in text, (
+    assert "fined" not in text.lower(), (
         "`#` 行被按固定格式当语句解析了（前六列被吃掉 → `fined(...)`）：\n"
         + text)
-    assert "NO_SUCH_FUNCTION" not in text, (
+    assert "no_such_function" not in text.lower(), (
         "可判定为假的组必须整组丢弃（连块体一起），"
         "否则未定义符号会进入链接：\n" + text)
     rc = _compiles(out, cpp)
@@ -137,10 +165,10 @@ def test_a_provably_false_group_is_dropped_whole(tmp_path):
 def test_a_compound_defined_condition_is_evaluated(tmp_path):
     """`defined(X) && <comparison>` 可判定（短路），必须整组丢弃。
 
-    语料事实：`ssytrd_sb2st.F` 写
-    ``#if defined(_OPENMP) && _OPENMP >= 201307``。宏集为空 → 左操作数为假
-    → `&&` 短路为假 → 整组丢弃，与参考 gfortran 构建一致。若当成"不可判定"
-    而保留，它的 `#endif` 会因位于单元末尾而丢失，g++ 报 `unterminated #if`。
+    语料 `ssytrd_sb2st.F` 写 ``#if defined(_OPENMP) && _OPENMP >= 201307``；
+    下面是它的最小复现。宏集为空 → 左操作数为假 → `&&` 短路为假 → 整组丢弃，
+    与参考 gfortran 构建一致。若当成"不可判定"而保留，它的 `#endif` 会因位于
+    单元末尾而丢失，g++ 报 `unterminated #if`。
     """
     if shutil.which("g++") is None:
         pytest.skip("needs g++")
@@ -155,14 +183,14 @@ def test_a_compound_defined_condition_is_evaluated(tmp_path):
         "      F = N\n"
         "      END\n")
     text = cpp.read_text()
-    assert "NO_SUCH_FUNCTION" not in text, (
+    assert "no_such_function" not in text.lower(), (
         "`defined(X) && ...` 可判定（短路为假），必须整组丢弃：\n" + text)
     # The generated preamble carries `#ifndef <ABI macro>` guards so that the
     # file compiles whether or not the build passes the same macros on the
     # command line, so "no #if at all" would be the wrong test.  What must not
     # survive is THIS group — the discarded `defined(SOME_MACRO)` condition and
     # its dependent text.
-    assert "SOME_MACRO" not in text, (
+    assert "some_macro" not in text.lower(), (
         "该组不该留下任何指令（条件本身的宏名也不该出现）：\n" + text)
     rc = _compiles(out, cpp)
     assert rc.returncode == 0, rc.stderr[:1500]
@@ -222,13 +250,14 @@ def test_a_use_inside_a_false_group_does_not_orphan_the_guard(tmp_path):
 
 
 def test_the_else_branch_is_what_compiles_when_undefined(tmp_path):
-    """`#if defined(X)` / `#else` 未定义 → 编译的是 else 分支。"""
+    """`#if defined(X)` / `#else` 未定义 → 编译的只有 else 分支。"""
     if shutil.which("g++") is None:
         pytest.skip("needs g++")
     out, cpp = _convert(tmp_path,
         "      INTEGER FUNCTION F()\n"
         "      IMPLICIT NONE\n"
         "      INTEGER N\n"
+        "      N = 1\n"
         "#ifdef SOME_UNDEFINED_MACRO\n"
         "      N = NO_SUCH_FUNCTION(1)\n"
         "#else\n"
@@ -236,6 +265,10 @@ def test_the_else_branch_is_what_compiles_when_undefined(tmp_path):
         "#endif\n"
         "      F = N\n"
         "      END\n")
+    text = cpp.read_text()
+    assert "no_such_function" not in text.lower(), (
+        "未定义时应只保留 `#else` 分支 —— 被丢弃的 then 分支不能留在发射结果里"
+        "（固定格式把 `#ifdef` 截断后，两个分支都会留下）：\n" + text)
     rc = _compiles(out, cpp)
     assert rc.returncode == 0, (
         "未定义时应编译 `#else` 分支（它不引用未定义函数）：\n"
@@ -263,26 +296,29 @@ def test_a_cpp_style_hash_inside_the_statement_field_is_not_a_directive(
         "语句区里的 `#` 不能被当成指令：\n" + rc.stderr[:1500])
 
 
-@pytest.mark.skipif(not (LAPACK / "SRC" / "iparam2stage.F").exists(),
-                    reason="needs the reference-LAPACK sources")
-@pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
-def test_the_real_corpus_unit_compiles(tmp_path):
-    """真实语料：`iparam2stage.F` 的 `#if defined(_OPENMP)` 块。"""
-    out, cpp = _convert(tmp_path,
-        (LAPACK / "SRC" / "iparam2stage.F").read_text(), name="iparam2stage.F")
+def test_the_fixed_format_openmp_group_never_reaches_the_compiler(tmp_path):
+    """固定格式里第 1 列的 `#if defined(_OPENMP)` 组 → 整组丢弃。
+
+    这是语料 `iparam2stage.F` 构造的最小复现（见模块 docstring）：宏集为空时
+    `#if defined(_OPENMP)` 可判定为假，守卫与块体必须一起消失 —— 参考 gfortran
+    构建里没有任何 omp 符号，裸调用会让未链 OpenMP 的构建链接失败。
+
+    缺陷下 `line[6:]` 把 `#if defined(_OPENMP)` 截成 `fined(_OPENMP)`，守卫
+    消失而块体留下，发射码里就出现 `omp_get_num_threads`。
+    """
+    if shutil.which("g++") is None:
+        pytest.skip("needs g++")
+    out, cpp = _convert(tmp_path, _OPENMP_UNIT, name="nth.F")
     text = cpp.read_text()
-    if "omp_get_num_threads" in text:
-        lines = text.splitlines()
-        i = next(n for n, ln in enumerate(lines)
-                 if "omp_get_num_threads" in ln)
-        # It must sit INSIDE the conditional group, not bare.
-        assert any("#if" in ln for ln in lines[max(0, i - 6):i]), (
-            "`omp_get_num_threads` 必须在 `#if` 组内 —— 参考构建里它整块消失，"
-            "裸调用会让未链 OpenMP 的构建链接失败：\n"
-            + "\n".join(lines[max(0, i - 6):i + 2]))
+    assert "omp_get_num_threads" not in text.lower(), (
+        "`omp_get_num_threads` 必须随 `#if defined(_OPENMP)` 整组消失 —— "
+        "守卫被截断而块体存活，就会留下未定义符号：\n" + text)
+    # A lone #if whose #endif was absorbed would swallow the body.
+    assert text.count("#if") == text.count("#endif"), (
+        "`#if` 与 `#endif` 必须配对（孤儿守卫会吞掉整个函数体）：\n" + text)
     rc = _compiles(out, cpp)
     assert rc.returncode == 0, (
-        "`iparam2stage.F` 应编译通过（未定义 `_OPENMP` 时该块被裁掉）：\n"
+        "该单元应编译通过（未定义 `_OPENMP` 时整组被裁掉）：\n"
         + rc.stderr[:2000])
 
 

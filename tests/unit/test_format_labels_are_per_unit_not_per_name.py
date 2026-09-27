@@ -1,9 +1,13 @@
 """同名程序单元里的 FORMAT 标签必须各归各的单元，不能跨文件串。
 
-### 语料事实（BLAS xblat2/xblat3 系列，8 个文件）
+### 构造（内联最小复现，不是语料摘抄）
 
-`benchmarks/lapack/BLAS/TESTING/sblat2.f` 与 `sblat3.f` **各有** `SCHK1` /
-`SCHK2` / `SCHK3`，且都用标签 `9999` 打同一句话，但字段宽度不同：
+本文件自带一个最小复现：两个文件各定义一个**同名** `SCHK1`，各用**同一个**
+语句标签 `9999`，但 A 描述符宽度不同（`A10` / `A11`）。它与真实语料
+（BLAS TESTING 的 `sblat2.f` / `sblat3.f`）是**同一个构造**，生成物逐字符
+同形 —— 语料里 `sblat2.f` 与 `sblat3.f` **各有** `SCHK1` / `SCHK2` /
+`SCHK3`，都用标签 `9999` 打同一句话，宽度一个是 `A10`（`SNAME` 是
+`CHARACTER*10`）一个是 `A11`：
 
 ```fortran
 ! sblat2.f:463    （A10 —— SNAME 是 CHARACTER*10）
@@ -24,7 +28,7 @@
 于是后收集的那个**覆盖**前一个：`sblat2.f` 的 `9999` 拿到了
 `sblat3.f` 的 `A11`。
 
-实测（转译 `sblat2.f` + `sblat3.f` 两个文件）：
+修复提交 `bce9ca3e` 记录的语料实测（转译 `sblat2.f` + `sblat3.f`）：
 
 ```
 sblat2.cpp:  3 处 A10（原本 45 处）  +  42 处 A11   ← 串了
@@ -43,8 +47,8 @@ sblat3.cpp: 45 处 A11                                ← 自己是对的
 ### 判据
 
 F2018 6.2.5 / 19.4：语句标签在**可执行程序单元**作用域内有效。两个文件
-（两个独立的可执行程序单元里的内部过程）同名的 `SCHK1` 是**两个不同的
-作用域**，各自的标签 9999 互不可见。
+（两个独立的可执行程序单元）同名的 `SCHK1` 是**两个不同的**作用域，
+各自的标签 9999 互不可见。
 
 本文件钉两件各自独立可失败的事：
 1. 同目录两个文件各有同名单元、同名标签但**不同** FORMAT 时，
@@ -54,7 +58,6 @@ F2018 6.2.5 / 19.4：语句标签在**可执行程序单元**作用域内有效�
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -62,11 +65,22 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-BLAS_TESTING = ROOT / "benchmarks" / "lapack" / "BLAS" / "TESTING"
+
+# 内联最小复现：一个文件一个单元，两个文件**同名** `SCHK1`，同一个标签
+# `9999`，唯一差别是 A 描述符宽度（也就是语料里 `CHARACTER*10` 与
+# `CHARACTER*11` 的 `SNAME`）。FORMAT 跨两行续行，与语料同形。
+_DUP_UNIT_SRC = """\
+      SUBROUTINE SCHK1( SNAME )
+      CHARACTER*{w}       SNAME
+      WRITE( *, 9999 )SNAME
+ 9999 FORMAT( ' ', A{w}, ' PASSED THE COMPUTATIONAL TESTS (', I6, ' CAL',
+     $      'LS)' )
+      RETURN
+      END
+"""
 
 
-def _translate(tmp_path: Path, files: list) -> Path:
-    out = tmp_path / "out"
+def _translate(out: Path, files: list) -> Path:
     r = subprocess.run(
         [sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
          *[str(f) for f in files], "--to-step", "transpile",
@@ -86,40 +100,39 @@ def _a_widths(cpp: Path) -> dict:
 
 
 def test_same_named_units_keep_their_own_format_labels(tmp_path):
-    """红线：两个文件的同名 SCHK* 各有自己的 A10 / A11。"""
-    s2 = BLAS_TESTING / "sblat2.f"
-    s3 = BLAS_TESTING / "sblat3.f"
-    if not (s2.exists() and s3.exists()):
-        pytest.skip("needs the BLAS testing corpus")
+    """红线：两个文件的同名 SCHK1 各有自己的 A10 / A11。"""
+    a = tmp_path / "a.f"
+    b = tmp_path / "b.f"
+    a.write_text(_DUP_UNIT_SRC.format(w=10))
+    b.write_text(_DUP_UNIT_SRC.format(w=11))
 
-    # 单文件基线：sblat2.f 自己只有 A10（源里 A11 零处）
-    out1 = _translate(tmp_path / "one", [s2])
-    w1 = _a_widths(out1 / "sblat2.cpp")
+    # 单文件基线：a.f 自己只有 A10（源里 A11 零处）
+    out1 = _translate(tmp_path / "one" / "out", [a])
+    w1 = _a_widths(out1 / "a.cpp")
     assert "11" not in w1, (
-        f"单独转译 sblat2.f 就已经出现 A11 —— 探针前提不成立：{w1}")
-    assert w1.get("10", 0) > 0, f"sblat2.f 单转译没有 A10？{w1}"
+        f"单独转译 a.f 就已经出现 A11 —— 探针前提不成立：{w1}")
+    assert w1.get("10", 0) > 0, f"a.f 单转译没有 A10？{w1}"
 
-    # 两文件同转：sblat2.cpp 不许拿到 sblat3.f 的 A11
-    out2 = _translate(tmp_path / "two", [s2, s3])
-    w2 = _a_widths(out2 / "sblat2.cpp")
-    w3 = _a_widths(out2 / "sblat3.cpp")
+    # 两文件同转：a.cpp 不许拿到 b.f 的 A11
+    out2 = _translate(tmp_path / "two" / "out", [a, b])
+    w2 = _a_widths(out2 / "a.cpp")
+    w3 = _a_widths(out2 / "b.cpp")
     assert w3.get("11", 0) > 0, (
-        f"sblat3.cpp 应有 A11（它源里就是 A11）—— 探针前提：{w3}")
+        f"b.cpp 应有 A11（它源里就是 A11）—— 探针前提：{w3}")
     assert "11" not in w2, (
-        "sblat2.cpp 里出现了 A11 —— 它自己的 9999/9996/… 都是 A10。\n"
-        "  它拿到了同目录 sblat3.f 里**同名**子程序 SCHK1/SCHK2/SCHK3 的\n"
+        "a.cpp 里出现了 A11 —— 它自己的 9999 是 A10。\n"
+        "  它拿到了同目录 b.f 里**同名**子程序 SCHK1 的\n"
         f"  FORMAT 表（后收集的覆盖了前一个）。实测宽度分布：{w2}\n"
         f"  单独转译时是：{w1}")
     assert w2 == w1, (
-        f"两文件同转改变了 sblat2.cpp 的 A 宽度分布 —— 单文件 {w1}，"
+        f"两文件同转改变了 a.cpp 的 A 宽度分布 —— 单文件 {w1}，"
         f"双文件 {w2}")
 
 
 def test_a_lone_file_is_unchanged(tmp_path):
     """反向红线：没有同名单元时（单文件）不许被改坏。"""
-    s3 = BLAS_TESTING / "sblat3.f"
-    if not s3.exists():
-        pytest.skip("needs the BLAS testing corpus")
-    out = _translate(tmp_path, [s3])
-    w = _a_widths(out / "sblat3.cpp")
-    assert w.get("11", 0) > 0, f"sblat3.f 源里就是 A11，丢了？{w}"
+    b = tmp_path / "b.f"
+    b.write_text(_DUP_UNIT_SRC.format(w=11))
+    out = _translate(tmp_path / "out", [b])
+    w = _a_widths(out / "b.cpp")
+    assert w.get("11", 0) > 0, f"b.f 源里就是 A11，丢了？{w}"

@@ -574,7 +574,7 @@ def test_a_declared_directory_is_created(tmp_path):
 
     bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
 
-    assert (tmp_path / 'results' / '_home' / 'a' / 'scratch').is_dir()
+    assert (tree / '_home' / 'a' / 'scratch').is_dir()
 
 
 def test_a_declared_symlink_points_at_what_the_corpus_ships(tmp_path):
@@ -585,8 +585,56 @@ def test_a_declared_symlink_points_at_what_the_corpus_ships(tmp_path):
 
     bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
 
-    link = tmp_path / 'results' / '_home' / 'dmap'
+    link = tree / '_home' / 'dmap'
     assert link.is_symlink()
+
+
+def test_home_is_a_short_root_not_the_results_dir(tmp_path):
+    """`{home}` must be `{tree}/_home`, never `{results}/_home`.
+
+    It is handed to the corpus as an ABSOLUTE path, and the corpus stores it
+    in a fixed-length buffer.  Measured on NASTRAN: `rfdir` (character*80) is
+    `home // '/' // 'dmap/rf'`, and the longest scratch path is
+    `home/<chain_case_id>/scratch`.  Building `home` under
+    `results` (which itself ends in `benchmark_results`) overflowed both by
+    one character, so the REFERENCE build could not open its own scratch and
+    every golden it captured was the RFOPEN failure instead of the run's
+    output.  `{tree}` sits one level up and leaves room.
+    """
+    tree, origin, cases = _staging_corpus(tmp_path)
+    plan = _staging_plan(tree, cases, staging=(
+        {'op': 'mkdir', 'path': '{home}/{case_id}/scratch'},))
+
+    bench_suite.run(plan, _env(tmp_path, tree, origin, cases))
+
+    assert not (tmp_path / 'results' / '_home').exists(), (
+        '`{home}` moved back under `{results}` — that is the path length '
+        'that overflowed NASTRAN\'s character*80 rfdir and corrupted every '
+        'captured golden.')
+
+
+def test_home_leaves_room_for_the_corpus_fixed_length_buffers():
+    """The numeric form of the rule above, checked without running anything.
+
+    `character*80` is the corpus's constraint, not ours, so the budget is:
+    `len(home) + len('/' + 'dmap/rf')` and
+    `len(home) + len('/' + id + '/scratch')` must both stay within 80 for the
+    longest id the corpus declares.  NASTRAN's longest is `chain_D02-02-5A`.
+
+    The home measured here is THIS checkout's (`<repo>/build_nastran/
+    origin_release/_home`), derived from `__file__` rather than spelled out,
+    so it is a canary for the repo growing into the budget -- the failure it
+    prevents is a 33-minute gate run discovering it instead.
+    """
+    longest_id = 'chain_D02-02-5A'
+    repo = Path(__file__).resolve().parents[2]
+    home = str(repo / 'build_nastran' / 'origin_release' / '_home')
+
+    for suffix in ('/dmap/rf', f'/{longest_id}/scratch'):
+        assert len(home) + len(suffix) <= 80, (
+            f'`{{home}}{suffix}` is {len(home) + len(suffix)} characters and '
+            f'must fit a character*80 buffer.  `{{home}}` is '
+            f'`{{tree}}/_home`; the tree has grown too deep.')
 
 
 def test_a_substitution_writes_the_copy_into_the_case_work_dir(tmp_path):

@@ -127,7 +127,16 @@ def _bindings(env: Env, case: Case | None = None) -> dict[str, str]:
         'results': str(env.results),
         'jobs': str(env.jobs),
         'scratch': str(Path.cwd()),
-        'home': str(env.home or env.results / '_home'),
+        # NOT `env.results / '_home'`.  `{home}` is handed to the corpus as an
+        # ABSOLUTE path that the corpus stores in a fixed-length buffer, and
+        # `results` already ends in `benchmark_results`.  Measured on NASTRAN:
+        # `rfdir` is `character*80` and built as `home // '/' // 'dmap/rf'`,
+        # so a home of 73 characters overflowed it by one; the REFERENCE build
+        # then could not open its own scratch, and every golden it captured
+        # was the RFOPEN failure report instead of the run's output (124 of
+        # 132 cases).  `{tree}` is one level up, which keeps the longest
+        # required path (`home/<case_id>/scratch`, chains included) inside 80.
+        'home': str(env.home or env.tree / '_home'),
     }
     if case is not None:
         out.update({

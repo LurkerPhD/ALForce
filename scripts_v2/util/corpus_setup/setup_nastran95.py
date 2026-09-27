@@ -44,8 +44,31 @@ def _apply_linux_patches() -> None:
          OS banner and the path separator are derived from the PATH
          environment variable ('/' => LINUX, '\\' => Windows) at run time.
       2. bin/nastran.nml — ``rfdircty = 'dmap\\rf'`` -> ``'dmap/rf'``.
+      3. dmap/rf/NASINFO — ``TIM =    -99`` -> ``TIM =     16``, which makes
+         NASTRAN USE the 16 GINO timing constants already listed on the two
+         lines below it instead of computing them.
 
-    Idempotent: already-patched files are detected and left untouched.
+    Patch 3 is not portability but REPRODUCIBILITY.  NASTRAN measures those
+    constants at run time with CPUTIM (subroutine TMTSIO) whenever TIM is not
+    16, and they feed TIMEEQ's cost model for the candidate bandwidths that
+    GENVEC picks between.  Measured values drift with machine load, so on a
+    near-tie the choice flips: the same reference binary run 10 times on
+    D10-01-1A chose BBAR=4 six times and BBAR=5 four times, and a different
+    bandwidth reorders the pivot sequence, which changes the EIGENVECTORS
+    (the eigenvalues themselves matched either way).  With TIM = 16 the
+    computation is skipped by construction (TMTSIO returns immediately) and
+    the same run chose BBAR=5 ten times out of ten.
+
+    The NASINFO file's own section 2 documents exactly this switch:
+    "IF THESE CONSTANTS ARE ALREADY AVAILABLE TO NASTRAN, THE TIMING
+    COMPUTATIONS ARE SKIPPED, THUS SAVING CPU TIME IN ALL NASTRAN JOBS."
+    The values shipped in the file are the ones the corpus lists for this
+    machine class; they are not invented here.
+
+    The reference and the generated C++ both read this one file (staging
+    symlinks ``{home}/dmap`` to ``benchmarks/NASTRAN-95/dmap`` and
+    ``rfdircty`` is ``dmap/rf``), so pinning it pins both sides — the
+    comparison stays honest.
     """
     patches = [
         (NASTRAN_DIR / "source" / "mds" / "btstrp.f",
@@ -88,6 +111,8 @@ def _apply_linux_patches() -> None:
          ]),
         (NASTRAN_DIR / "bin" / "nastran.nml",
          [("rfdircty = 'dmap\\rf'", "rfdircty = 'dmap/rf'")]),
+        (NASTRAN_DIR / "dmap" / "rf" / "NASINFO",
+         [("TIM =    -99", "TIM =     16")]),
     ]
     for path, replacements in patches:
         if not path.exists():
@@ -96,10 +121,17 @@ def _apply_linux_patches() -> None:
         text = path.read_text(encoding="utf-8", errors="replace")
         changed = False
         for old, new in replacements:
+            # `new in text` FIRST, then `old in text`.  Testing `old` alone
+            # is not idempotent when the patch text CONTAINS the anchor it
+            # replaced -- btstrp.f's does, because the marker line is kept --
+            # so a second run would append the block again (measured: three
+            # copies of the declaration after three runs).
+            if new in text:
+                continue
             if old in text:
                 text = text.replace(old, new)
                 changed = True
-            elif new not in text:
+            else:
                 print(f"  ⚠ 未找到待替换文本: {path.name}")
         if changed:
             path.write_text(text, encoding="utf-8")
@@ -110,7 +142,12 @@ def _apply_linux_patches() -> None:
 
 def setup() -> bool:
     if NASTRAN_DIR.exists() and any(NASTRAN_DIR.iterdir()):
-        print(f"  ✅ {NASTRAN_DIR} 已存在，跳过")
+        print(f"  ✅ {NASTRAN_DIR} 已存在，跳过下载")
+        # The patches are idempotent, so they run on an ALREADY-SET-UP tree
+        # too.  Skipping them here meant a patch added later never reached a
+        # checkout that had been prepared once — the tree looks ready, so
+        # nothing ever applies it again.
+        _apply_linux_patches()
         return True
 
     NASTRAN_DIR.mkdir(parents=True, exist_ok=True)

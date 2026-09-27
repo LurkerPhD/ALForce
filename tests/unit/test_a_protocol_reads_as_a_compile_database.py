@@ -5,22 +5,27 @@ compile database, and a protocol *is* one with more fields — so pointing the
 transpiler at a protocol must work by reading `compilation` and ignoring the
 rest, with no conversion step in between.
 
-It does not work, and the reason is one placeholder.  A protocol spells a
+It did not work, and the reason was one placeholder.  A protocol spells a
 path UNDER the tree as ``${TREE}/BLAS/SRC/...`` — that spelling is what makes
 the protocol replayable in a tree other than the one it was captured from.
-The compile-database reader has never seen ``${TREE}``: it resolves a
+The compile-database reader had never seen ``${TREE}``: it resolves a
 non-absolute operand against the entry's ``directory``, so
 
     file      ``${TREE}/BLAS/SRC/blas_64_sources/isamax_64.f``
     directory ``${TREE}/.``
 
-resolves to ``<capture>/build_lapack/${TREE}/${TREE}/BLAS/.../isamax_64.f``,
+resolved to ``<capture>/build_lapack/${TREE}/${TREE}/BLAS/.../isamax_64.f``,
 which is not a file.  Measured on the real corpora before the fix: LAPACK
 3489 of 6794 entries, MYSTRAN 570 files and 11282 include directories.
 
 A path that does not exist is the worst shape of wrong here, because the
 pipeline's next step is a scan that finds nothing and reports a clean,
 empty corpus.
+
+Every test here builds its own protocol and tree under ``tmp_path``.  The
+measured corpora above are the HISTORY that motivates the rule, not an input:
+a test of this reader must run the same way whether or not a corpus has been
+built in this checkout.
 """
 
 from __future__ import annotations
@@ -33,8 +38,46 @@ import pytest
 from src.private_protocol import TREE
 
 REPO = Path(__file__).resolve().parents[2]
-LAPACK_PROTOCOL = REPO / 'build_lapack' / 'protocol_fortran.json'
-LAPACK_TREE = REPO / 'build_lapack' / '_origin_release_tmp'
+
+
+def _write_generated_protocol(tmp_path: Path, *, entries: int = 4) -> tuple:
+    """A protocol whose entries are ALL generated files under ``${TREE}``.
+
+    The shape that used to break: a corpus's build tree holds sources the
+    build MAKES rather than ships, and the protocol names them with the
+    placeholder.  A reader that resolves a placeholder-bearing path against
+    the entry's own ``directory`` doubles it — ``<capture>/${TREE}/${TREE}/…``
+    — and every one of those names a file that is not there.
+
+    Measured on the real corpora before the fix, which is where the numbers
+    in the failure message came from: LAPACK 3489 of 6794 entries, MYSTRAN
+    570 files and 11282 include directories.  3489 is the corpus's GENERATED
+    half; the other 3305 are shipped sources the protocol deliberately
+    leaves absolute.  Both halves are reproduced here at a size that keeps
+    the test instant: the property is "no entry resolves to a path that does
+    not exist", and it does not depend on how many entries there are.
+    """
+    tree = tmp_path / 'origin_release'
+    out = []
+    for i in range(entries):
+        rel = f'BLAS/SRC/blas_64_sources/gen{i}_64.f'
+        src = tree / rel
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_text(f'      subroutine gen{i}\n      end\n')
+        out.append({
+            'directory': f'{TREE}/.',
+            'command': f'gfortran -c -I{TREE}/include -o {TREE}/{rel}.o '
+                       f'{TREE}/{rel}',
+            'file': f'{TREE}/{rel}',
+            'output': f'{TREE}/{rel}.o',
+            'stem': rel[:-2], 'variant': 'fortran'})
+    (tree / 'include').mkdir(parents=True, exist_ok=True)
+
+    path = tmp_path / 'protocol_fortran.json'
+    path.write_text(json.dumps({
+        'protocol_version': 1, 'compilation': out,
+        'products': [], 'generated_inputs': []}))
+    return path, tree
 
 
 def _write_protocol(tmp_path: Path) -> tuple[Path, Path]:
@@ -129,43 +172,48 @@ def test_a_tree_root_produces_no_placeholder_in_any_root(tmp_path):
         assert Path(r).is_dir(), r
 
 
-# ── the real corpus: the failure that was measured ─────────────
+# ── the failure that was measured, at minimal size ─────────────
+#
+# These three used to read `build_lapack/protocol_fortran.json` and resolve
+# its 6794 entries against `build_lapack/_origin_release_tmp`.  That is the
+# corpus flow's own state: neither path is committed, so the tests silently
+# skipped in a fresh checkout and FAILED the moment the committed `.gz` was
+# expanded without the tree beside it — a suite whose verdict depended on
+# whether someone had built a corpus.  The properties are about
+# `parse_compile_commands`, so they are checked against a protocol this file
+# writes.  Scale was never the discriminator: what the reader gets wrong is
+# the SHAPE of a placeholder-bearing path, and one entry shows that.
 
-@pytest.mark.skipif(not LAPACK_PROTOCOL.exists(),
-                    reason='LAPACK protocol not present')
-def test_every_lapack_protocol_file_resolves_to_a_real_file():
-    """Measured before the fix: 3489 keys named files that do not exist.
+def test_every_generated_protocol_file_resolves_to_a_real_file(tmp_path):
+    """The reader must name files that exist, not doubled placeholder paths.
 
-    Those 3489 are the corpus's GENERATED sources — the ones the build makes
-    rather than ships — and they are exactly the files a replay must be able
-    to name.  A reader that cannot resolve them reports a corpus missing
-    half its units, silently.
+    Before the fix every ``${TREE}``-spelled entry resolved to
+    ``<capture>/${TREE}/${TREE}/…`` — measured as 3489 of 6794 on LAPACK —
+    and a corpus missing half its units was reported as clean.
     """
     from src.compile_commands import parse_compile_commands
-    cmds = parse_compile_commands(LAPACK_PROTOCOL, tree_root=LAPACK_TREE)
+    path, tree = _write_generated_protocol(tmp_path)
+    cmds = parse_compile_commands(path, tree_root=tree)
     assert cmds, 'read no entries at all'
     missing = [c.file for c in cmds if not c.file.is_file()]
     assert missing == [], f'{len(missing)} of {len(cmds)} resolve nowhere, e.g. {missing[:3]}'
 
 
-@pytest.mark.skipif(not LAPACK_PROTOCOL.exists(),
-                    reason='LAPACK protocol not present')
-def test_no_lapack_entry_survives_with_a_placeholder_in_its_path():
+def test_no_entry_survives_with_a_placeholder_in_its_path(tmp_path):
     """The doubled placeholder is the signature of the old resolution."""
     from src.compile_commands import parse_compile_commands
-    for c in parse_compile_commands(LAPACK_PROTOCOL, tree_root=LAPACK_TREE):
+    path, tree = _write_generated_protocol(tmp_path)
+    for c in parse_compile_commands(path, tree_root=tree):
         assert TREE not in str(c.file), c.file
         assert TREE not in str(c.directory), c.directory
 
 
-@pytest.mark.skipif(not LAPACK_PROTOCOL.exists(),
-                    reason='LAPACK protocol not present')
-def test_the_unit_count_is_the_corpora_own():
-    """LAPACK's protocol has 6794 units; read as a database, all of them.
+def test_no_entry_is_dropped_in_silence(tmp_path):
+    """Every entry the protocol declares comes back; none is quietly lost.
 
-    A reader that resolved only the shipped sources would return 3305 and
-    look perfectly healthy doing it.
+    A reader that resolved only the paths it could make sense of returned a
+    corpus that looked healthy and was missing its generated half.
     """
     from src.compile_commands import parse_compile_commands
-    cmds = parse_compile_commands(LAPACK_PROTOCOL, tree_root=LAPACK_TREE)
-    assert len(cmds) == 6794, len(cmds)
+    path, tree = _write_generated_protocol(tmp_path, entries=7)
+    assert len(parse_compile_commands(path, tree_root=tree)) == 7

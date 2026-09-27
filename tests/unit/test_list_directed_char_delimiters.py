@@ -77,13 +77,23 @@ int main() {
     one<32>("double=");
     one<32>("bare=");
     one<32>("spaced=");
+    one<32>("corpus=");
     return 0;
 }
 """
 
 # `spaced=` checks that skipping leading blanks still happens and that a token
 # with no delimiters is taken verbatim.
-STDIN = "'quoted.out'\n\"dquoted.out\"\nbare.out\n   indented.out\n"
+#
+# The last line is the corpus's own: `sblat2.in` opens with
+#     'sblat2.out'      NAME OF SUMMARY OUTPUT FILE
+# and the reader must take the QUOTED first token — delimiters stripped, the
+# trailing prose ignored — because that name is what the reference build
+# writes and what ctest then looks for.  Inlined rather than read from the
+# corpus so the property is checked against the runtime itself; the previous
+# version re-implemented the stripping in Python and so tested the test.
+STDIN = ("'quoted.out'\n\"dquoted.out\"\nbare.out\n   indented.out\n"
+         "'sblat2.out'      NAME OF SUMMARY OUTPUT FILE\n")
 
 
 def _build_and_run(tmp_path: Path):
@@ -129,26 +139,24 @@ def test_bare_tokens_are_unchanged(tmp_path):
 
 
 def test_the_corpus_input_line_reads_as_the_reference_filename(tmp_path):
-    """真实语料：`sblat2.in` 首行读出来必须是 `sblat2.out`（无引号）。
+    """真实语料那一行：`'sblat2.out'      NAME OF SUMMARY OUTPUT FILE`
+    读出来必须是 `sblat2.out`（去定界符、且不吃掉后面的说明文字）。
 
-    参考构建产出的正是这个名字；C++ 构建产出 `'sblat2.out'`，于是 ctest
-    按预期路径找不到输出文件，8 个 BLAS 测试器全部失败。
+    参考构建产出的正是这个名字；C++ 构建若读成 `'sblat2.out'`（带引号）
+    或把整行吞进去，ctest 就按预期路径找不到输出文件，8 个 BLAS 测试器
+    全部失败。
+
+    这一行现在内联在 STDIN 里，走**运行时**读一遍 —— 之前是在 Python 里
+    重新实现一遍去定界符再断言，那测的是测试自己。
     """
-    fin = ROOT / "benchmarks" / "lapack" / "BLAS" / "TESTING" / "sblat2.in"
-    if not fin.exists():
-        pytest.skip("needs the reference-LAPACK sources")
-    first = fin.read_text().splitlines()[0]
-    assert "'" in first, ("夹具的前提不成立：首行应带引号\n  " + first)
+    got = _build_and_run(tmp_path)
+    assert got.returncode == 0, got.stderr[:600]
+    out = dict(ln.split("=", 1) for ln in got.stdout.splitlines() if "=" in ln)
 
-    # The line as the driver would read it: the quoted filename first.
-    name = first.split()[0]
-    assert name.startswith("'") and name.endswith("'"), name
-    stripped = name[1:-1]
-    assert stripped == "sblat2.out", (
-        f"`sblat2.in` 首行的文件名应为 sblat2.out，实测 {stripped!r}")
-    # And that is exactly the name the reference build writes.
-    assert not stripped.startswith("'") and not stripped.endswith("'"), (
-        "去定界符后仍残留引号 —— ctest 会找不到输出文件")
+    assert out.get("corpus") == "[sblat2.out]", (
+        "语料首行的文件名读出来应为 sblat2.out（去定界符、忽略行内说明文字），"
+        f"实测 {out.get('corpus')!r}\n"
+        "  带引号 ⇒ ctest 会找不到输出文件；含说明文字 ⇒ 读超了一个 token。")
 
 
 if __name__ == "__main__":

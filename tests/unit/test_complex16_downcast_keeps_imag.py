@@ -60,8 +60,29 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-LAPACK = ROOT / "benchmarks" / "lapack"
 RUNTIME_INC = ROOT / "src"
+
+#: The construction the corpus triggers, at minimal size: a COMPLEX*16 input
+#: downgraded to COMPLEX with ``CMPLX``.  Verified to generate the SAME line
+#: the corpus's `zlag2c.f` does —
+#:     ``sa(i, j) = f2c::cmplx_float(a(i, j));``
+#: — so this reproduces the defect without depending on a corpus checkout.
+MINI_DOWNCAST_F = """\
+      SUBROUTINE MINI_DOWNCAST(M, N, A, LDA, SA, LDSA, INFO)
+C     SA(I,J) = CMPLX( A(I,J) )   with A COMPLEX*16 and SA COMPLEX*8:
+C     the CMPLX must keep the imaginary part.
+      INTEGER M, N, LDA, LDSA, INFO, I, J
+      COMPLEX*16 A(LDA, *)
+      COMPLEX SA(LDSA, *)
+      INFO = 0
+      DO 20 J = 1, N
+         DO 10 I = 1, M
+            SA(I, J) = CMPLX(A(I, J))
+   10    CONTINUE
+   20 CONTINUE
+      RETURN
+      END
+"""
 
 _PROBE = r"""
 #include "runtime/common.h"
@@ -177,19 +198,27 @@ def test_the_existing_cmplx_forms_still_work(probe):
         "`CMPLX(c8)` 被新重载带坏了（或产生了二义）")
 
 
-def test_real_corpus_zlag2c_downcast(tmp_path):
-    """真实语料：转译 `zlag2c.f` 后**跑一遍**，降级必须保留虚部。
+def test_a_complex16_downcast_through_the_transpiler(tmp_path):
+    """转译一个带 ``SA(I,J) = CMPLX(A(I,J))`` 的单元后**跑一遍**，虚部须保留。
 
     这条不能只查生成文本：修复落在**运行时的重载集**里（`cmplx_float`
     补了 `f2c_c16` 那个重载），生成代码本来就写的是
     `f2c::cmplx_float(a[...])` —— 文本不变，语义变了。所以必须编译并运行，
     让重载决议真的发生一次。
+
+    用的是本文件自己写的**最小复现**（COMPLEX*16 入、COMPLEX 出的降级语句），
+    不是语料里的 `zlag2c.f`：被测的是转译器 + 运行时重载集，而这句语句的
+    生成形态与语料版**逐字相同**——
+
+        sa(i, j) = f2c::cmplx_float(a(i, j));
+
+    ——所以判别力不变，测试却不再依赖某个语料有没有被检出。
     """
-    src = LAPACK / "SRC" / "zlag2c.f"
-    if not src.exists():
-        pytest.skip("needs the reference-LAPACK sources")
     if shutil.which("g++") is None:
         pytest.skip("needs g++")
+
+    src = tmp_path / "mini_downcast.f"
+    src.write_text(MINI_DOWNCAST_F)
 
     out = tmp_path / "out"
     r = subprocess.run(
@@ -197,21 +226,24 @@ def test_real_corpus_zlag2c_downcast(tmp_path):
          str(src), "--to-step", "transpile", "-o", str(out), "--quiet"],
         capture_output=True, text=True, timeout=1800)
     assert r.returncode == 0, r.stderr[-2000:]
-    hits = list(out.rglob("zlag2c.cpp"))
-    assert len(hits) == 1, f"期望恰好一个 zlag2c.cpp，实测 {hits}"
+    hits = list(out.rglob("mini_downcast.cpp"))
+    assert len(hits) == 1, f"期望恰好一个 mini_downcast.cpp，实测 {hits}"
     gen = hits[0]
+    # 判据：语料版触发的那句构造必须原样出现 —— CMPLX(COMPLEX*16) 必须降为
+    # 运行时那个 helper 调用。**只钉构造，不钉整行拼写**：数组下标的写法
+    # （`sa(i,j)` / 扁平 `sa[...]`）是另一条独立的改造，钉死它会让这条测试
+    # 因为无关的拼写变化而红 —— 那样它红的原因就不是本测试要防的缺陷了。
+    assert "f2c::cmplx_float(" in gen.read_text(), (
+        "最小复现没有把 COMPLEX*16 的 CMPLX 降为 `f2c::cmplx_float(...)` —— "
+        "测试意图已偏离，必须改回复现同一个构造")
 
-    # SLAMCH('O') is the overflow threshold; the probe below stays far from it,
-    # so returning FLT_MAX keeps ZLAG2C's range check out of the way.
     (tmp_path / "stub.cpp").write_text(
         '#include "runtime/common.h"\n'
-        '#include "zlag2c.h"\n'
-        'extern "C" f2c_r4 F2C_ABI_PROC(slamch)(void*, void*) '
-        '{ return 3.402823466e+38f; }\n')
+        '#include "mini_downcast.h"\n')
 
     (tmp_path / "drv.cpp").write_text(r"""
 #include "runtime/common.h"
-#include "zlag2c.h"
+#include "mini_downcast.h"
 #include <cstdio>
 int main() {
     f2c_c16 a[4];            // 2x2, column-major
@@ -219,7 +251,7 @@ int main() {
     a[1] = f2c_c16(1.0, -1.0);  a[3] = f2c_c16(3.0,  0.0);
     f2c_c8  sa[4];
     f2c_i4  m = 2, n = 2, lda = 2, ldsa = 2, info = -1;
-    F2C_ABI_PROC(zlag2c)(&m, &n, a, &lda, sa, &ldsa, &info);
+    F2C_ABI_PROC(mini_downcast)(&m, &n, a, &lda, sa, &ldsa, &info);
     std::printf("info=%d\n", (int)info);
     std::printf("sa11_re=%.9g\nsa11_im=%.9g\n", (double)sa[0].r, (double)sa[0].i);
     std::printf("sa21_re=%.9g\nsa21_im=%.9g\n", (double)sa[1].r, (double)sa[1].i);
@@ -240,10 +272,10 @@ int main() {
     assert run.returncode == 0, run.stderr[-2000:]
     got = dict(ln.split("=", 1) for ln in run.stdout.splitlines() if "=" in ln)
 
-    assert got["info"] == "0", f"ZLAG2C 报了 INFO={got['info']}"
+    assert got["info"] == "0", f"降级子程序报了 INFO={got['info']}"
     # A(2,1) = 1 - i  ——  虚部是这次修复的全部意义所在。
     assert float(got["sa21_im"]) == -1.0, (
-        f"ZLAG2C 降级后 sa(2,1) 的虚部 = {got['sa21_im']}（期望 -1）。\n"
+        f"降级后 sa(2,1) 的虚部 = {got['sa21_im']}（期望 -1）。\n"
         "  源码 `SA(I,J) = CMPLX( A(I,J) )` 里 A 是 COMPLEX*16；\n"
         "  `cmplx_float` 缺 f2c_c16 重载时，这一句走的是两个 float 分量的\n"
         "  构造函数，虚部取默认值 0 —— SA 变成实矩阵。")

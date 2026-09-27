@@ -233,31 +233,23 @@ def test_list_directed_read_sets_eof_so_end_branch_can_fire(tmp_path):
         "  而 was_eof() 读的正是成员。")
 
 
-def test_the_corpus_record_shape_is_the_one_the_driver_uses(tmp_path):
-    """真实语料：`ced.in` 里的复数记录**一条只有一个复数值**。
+def test_the_corpus_record_shape_is_read_one_element_per_record(tmp_path):
+    """语料那一段的形状：**一条记录只有一个复数值**，且 `( ` 与 `, ` 是独立 token。
 
-    这是本修复的前提：若语料里一条记录放多个复数，症状机制就不成立。
-    `5 3 0` 这种表头在文件里出现多次（各段都有），所以只按**形状**断言，
-    不去锚定某一段。
+    这是本修复的前提 —— 若一条记录里放多个复数，症状机制就不成立。所以这里
+    把那个形状（`ced.in` 的原始写法，已内联在 STDIN_COMPLEX）**交给运行时读
+    一遍**，断言它按一条一个复数解析、并干净消费到 FINISH。
+
+    之前这一条只是用 Python 在语料文件上数行、看形状，从不调 `src`：语料不在
+    就 skip，等于不执行。
     """
-    fin = ROOT / "benchmarks" / "lapack" / "TESTING" / "ced.in"
-    if not fin.exists():
-        pytest.skip("needs the reference-LAPACK sources")
-    lines = fin.read_text().splitlines()
+    got = _build_and_run(tmp_path, PROG_COMPLEX, STDIN_COMPLEX, "cx_shape")
+    assert got.returncode == 0, got.stderr[:600]
+    out = _vals(got.stdout)
 
-    rows = [ln.strip() for ln in lines if ln.strip().startswith("(")]
-    assert len(rows) >= 100, (
-        f"ced.in 里以 '(' 开头的记录太少（{len(rows)}），语料形状可能变了")
-
-    bad = []
-    for s in rows:
-        if not (s.endswith(")") and "," in s):
-            bad.append(s)
-            continue
-        # 关键：「( 」与「, 」是各自独立的 token —— 一个元素 ≠ 一个 token。
-        toks = s.replace("(", " ( ").replace(")", " ) ").replace(",", " , ").split()
-        if len(toks) < 2:
-            bad.append(s)
-    assert not bad, (
-        "存在只含一个 token 的复数记录，本修复的前提不成立：\n  "
-        + "\n  ".join(bad[:5]))
+    assert out.get("tail") == "FINISH", (
+        "该形状的记录没有被逐条消费干净（流位置错位），实测 "
+        f"tail={out.get('tail')!r}")
+    # 每条记录 = 一个复数：`( r, i )`，`( ` / `, ` 各自是 token。
+    assert out.get("a1") == "1,0", f"首条复数读错了：{out.get('a1')!r}"
+    assert out.get("a2") == "2,3", f"第二条复数读错了：{out.get('a2')!r}"

@@ -2663,8 +2663,6 @@ inline auto operator*(const A& a, const B& b) { return _arr_ew_mul(a.to_arr(), b
 template<typename A, typename B,
          std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value, int> = 0>
 inline auto operator/(const A& a, const B& b) { return _arr_ew_div(a.to_arr(), b.to_arr()); }
-template<typename A, std::enable_if_t<_has_to_arr<A>::value, int> = 0>
-inline auto operator-(const A& a) { return _arr_ew_neg(a.to_arr()); }
 // A section carries its own LAZY scalar operators (see
 // arrs_section_scalar_op): ``sec = sec / 2`` must fuse into one
 // read-modify-write pass rather than materialize the section.  The family
@@ -2680,6 +2678,20 @@ template<typename T, int R, typename E, typename S, int SOp, bool SRev>
 inline constexpr bool _is_arrs_section_v<arrs_section_scalar_op<T, R, E, S, SOp, SRev>> = true;
 template<typename T, int R, typename E, typename S, int SOp, bool SRev, int Op>
 inline constexpr bool _is_arrs_section_v<arrs_section_scalar_op2<T, R, E, S, SOp, SRev, Op>> = true;
+
+// Unary minus over any array operand, EXCEPT a section.
+//
+// The exclusion is the same shape of bug as the scalar operators below, one
+// operator over: a section has to_arr(), so this generic form claimed
+// ``-(sec)`` and materialized a heap array to negate three elements.
+// Measured on tests/perf/perf_section_arith.f: for the single unary
+// ``-(V2(:,GP))`` the profile charged 9.68% to to_arr()'s allocation and
+// 10.18% to freeing it, against 5.33% for the negation itself.  A section
+// answers it itself now (arrs_section::operator-, lazy, == sec * -1), which
+// the fused operator= then writes in one pass.
+template<typename A, std::enable_if_t<_has_to_arr<A>::value
+                                      && !_is_arrs_section_v<std::decay_t<A>>, int> = 0>
+inline auto operator-(const A& a) { return _arr_ew_neg(a.to_arr()); }
 
 template<typename A, typename S,
          std::enable_if_t<_has_to_arr<A>::value
@@ -3699,6 +3711,19 @@ public:
         return r;
     }
     operator arr<T, 1>() const { return to_arr(); }
+
+    // Unary minus stays LAZY: negation is a multiply by -1, which this
+    // class's scalar-operator chain already carries without materializing,
+    // and the fused operator= then reads each element once and writes it
+    // once.  Defined here rather than left to the generic array operator-
+    // (which is now excluded for sections) because that one had to build an
+    // array to negate it — see the note on that exclusion.
+    // Signed only: ``static_cast<T>(-1)`` is not -1 for an unsigned T, and
+    // negating an unsigned array is not a meaningful Fortran operation.
+    template<typename U = T, std::enable_if_t<std::is_signed_v<U>, int> = 0>
+    arrs_section_scalar_op<T, R, arrs_section, T, 2, false> operator-() const {
+        return {*this, static_cast<T>(-1)};
+    }
 
     // Lazy scalar ops: keep the section (and the operands, reversed or not)
     // without materializing, so operator= above can fuse them.  A node's own

@@ -1436,6 +1436,27 @@ def _nest_slice_loops(loop_vars: List[tuple], inner_body: List[CppStatement], in
     # multi-range section write (slice_whole_array_rhs: ``X(1:5,1:5) = A``
     # emitted an empty loop nest, leaving X unassigned).
     body: List[CppStatement] = inner_body
+    # A runtime bound is evaluated ONCE, into a local, exactly as Fortran
+    # fixes the section's bounds before the loop (and as the counted-DO path
+    # already does).  Keeping it in the comparison re-reads it every trip:
+    # with -fno-strict-aliasing (required by the void* ABI) g++ cannot prove
+    # the body's store to the section misses the variable the bound reads, so
+    # it rebuilds the bound in the loop body.  Measured on MYSTRAN's
+    # MITC_TRANSFORM_B shape (perf_runtime_extent_local.f), `_lv0 <= 6 * elgp`
+    # cost 15% of the function's instructions there; hoisting it was -14.5%.
+    # A compile-time-constant bound stays inline: re-reading one is free and
+    # the loop is emitted byte-identically.
+    pre: List[CppStatement] = []
+    for _i, (_lv, _lo, _hi, _st, _rp) in enumerate(loop_vars):
+        if _is_compile_time_constant(_hi):
+            continue
+        _bn = f"_do_end_sl{_i}"
+        pre.append(CppVarDecl(
+            name=_bn,
+            type=CppFundamentalType(default_int_type_name(int_width),
+                                    int_width),
+            init_expr=CppLiteral(value=f"({_hi})")))
+        loop_vars[_i] = (_lv, _lo, _bn, _st, _rp)
     for loop_var, lo_s, hi_s, step_s, _ in reversed(loop_vars):
         # step_s is None for the default stride 1 (set structurally at the
         # append site) — emit ++; otherwise += step.  The loop CONDITION must
@@ -1455,7 +1476,15 @@ def _nest_slice_loops(loop_vars: List[tuple], inner_body: List[CppStatement], in
             body=body)
         result_loop = [loop]
         body = result_loop
-    return result_loop
+    if not pre:
+        return result_loop
+    # Bind the hoisted bounds where the surrounding architecture already
+    # binds statement-local synthesized code: a CppCompound, which the
+    # declaration dedup resets its seen-set at (the boundary the caller's
+    # own `pre` path uses for the same reason).  Without it a later section
+    # statement's identically-named bound local could be deduped against
+    # this one while its references bind these values.
+    return [CppCompound(stmts=pre + result_loop)]
 
 
 def _lower_descriptor_array_slice_assign(

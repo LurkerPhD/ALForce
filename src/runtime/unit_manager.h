@@ -637,12 +637,14 @@ struct UnitInfo {
 class UnitManager {
 public:
     static UnitManager& instance() {
-        // Heap-allocated on purpose: never destroyed at exit.  The
-        // process-exit flush (_f2c_flush_unf_bufs_at_exit) runs after the
-        // main-program static teardown would have destroyed a stack/Meyers
-        // singleton, so the manager must outlive every exit hook.
-        static UnitManager* mgr = new UnitManager();
-        return *mgr;
+        // Guard-free fast path: `_singleton` below is constant-initialized, so
+        // reading it costs a load with no dynamic-init check.  The obvious
+        // spelling (`static UnitManager* mgr = new UnitManager();`) makes the
+        // accessor DYNAMICALLY initialized, so every call had to test the
+        // guard variable first — measured as instance() 0.53% of total CPU on
+        // the MYSTRAN suite, and it is called ~4x per WRITE through units().
+        if (_singleton) return *_singleton;
+        return _create();
     }
 
     // ── Default units (always available) ──
@@ -2178,11 +2180,15 @@ public:
     }
 
     // ── Get UnitInfo reference ──
+    // The "unknown unit" answer is a MEMBER, not a function-local static: a
+    // local static needs a guarded-init check on every call, which kept this
+    // (otherwise trivial) accessor out of line — it showed as get_info 1.98%
+    // of total CPU on the MYSTRAN suite with the MRU branch hitting every
+    // time.  Same object either way, so the semantics are unchanged.
     UnitInfo& get_info(int unit) {
-        static UnitInfo empty;
         if (unit == _mru_unit && _mru_ptr) return *_mru_ptr;
         auto it = units_.find(unit);
-        if (it == units_.end()) return empty;
+        if (it == units_.end()) return _empty_info;
         _mru_unit = unit;
         _mru_ptr = &it->second;
         return it->second;
@@ -2301,7 +2307,26 @@ public:
     // ── Access all units (for INQUIRE by filename) ──
     const std::unordered_map<int, UnitInfo>& all_units() const { return units_; }
 
+    // MRU-cached probe for a connected unit (nullptr when absent).  The hot
+    // I/O factories only need to TEST a flag before deciding which builder to
+    // construct; going through get_info() for that made them copy a whole
+    // UnitInfo by value on every WRITE (a reference is not enough to keep the
+    // copy off — the empty-object answer has to come from somewhere).
+    UnitInfo* find_info(int unit) { return _find_info_ptr(unit); }
+
 private:
+    // One-time construction of the singleton instance() publishes.  Still a
+    // function-local static (thread-safe init) but reached at most once.
+    static UnitManager& _create() {
+        // Heap-allocated on purpose: never destroyed at exit.  The
+        // process-exit flush (_f2c_flush_unf_bufs_at_exit) runs after the
+        // main-program static teardown would have destroyed a stack/Meyers
+        // singleton, so the manager must outlive every exit hook.
+        static UnitManager* mgr = new UnitManager();
+        _singleton = mgr;
+        return *mgr;
+    }
+
     UnitManager() { init_defaults(); }
 
     // Byte offset of the record start one record before the LOGICAL
@@ -2525,6 +2550,10 @@ private:
     }
 
     std::unordered_map<int, UnitInfo> units_;
+    // The "unknown unit" object get_info() hands out (its callers may write
+    // through the reference, e.g. `.delim = x`), so it is one shared member
+    // rather than a per-call temporary.
+    UnitInfo _empty_info{};
     // Most-recently-used unit cache for get_info(): converted I/O statements
     // query the same unit's UnitInfo several times per statement (write()
     // factory unformatted check, ctor can_write/flush_unf_buf, dtor
@@ -2536,6 +2565,9 @@ private:
     int _mru_unit = -1;
     UnitInfo* _mru_ptr = nullptr;
     void _mru_clear() { _mru_unit = -1; _mru_ptr = nullptr; }
+    // The instance() fast-path pointer: constant-initialized, so reading it
+    // costs a plain load and no dynamic-init guard test (see instance()).
+    inline static UnitManager* _singleton = nullptr;
     // Units for which the Fortran-runtime lazy sync (_sync_fortran_unit)
     // has SETTLED — the connection was adopted, or the gfortran INQUIRE
     // named a real file that could not be adopted, or the ifort fd-table

@@ -4266,14 +4266,16 @@ inline void _mark_write_transfer(int unit) {
 inline __attribute__((noinline)) write_builder write(int unit) {
     _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
-    // Auto-detect unformatted mode from unit info
+    // Auto-detect unformatted mode from unit info.  A POINTER probe, not
+    // get_info(): this path only branches on `is_unformatted`, and taking a
+    // reference forced a UnitInfo copy per WRITE (the unknown-unit answer is
+    // not the caller's object).  The try/catch was dead as well - no callee
+    // in this chain throws.
     UnitManager& U = units();
-    try {
-        auto& _i = U.get_info(unit);
-        if (_i.is_unformatted) {
-            return write_builder(U.get_fp(unit), unit, true);
-        }
-    } catch (...) {}
+    UnitInfo* _ip = U.find_info(unit);
+    if (_ip && _ip->is_unformatted) {
+        return write_builder(U.get_fp(unit), unit, true);
+    }
     return write_builder(U.get_fp(unit), unit);
 }
 

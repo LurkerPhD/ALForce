@@ -733,6 +733,30 @@ def _resolve_numeric_slice_bounds(tgt: HirSubstringRef, sym: Any, ctx: LowerCont
 # fixed comparison operator.  Literal steps keep the static comparison —
 # codegen for the hot literal-step loops is unchanged.
 # ─────────────────────────────────────────────────────────────────────
+def _is_compile_time_constant(rendered: Optional[str]) -> bool:
+    """True when a rendered expression is a pure numeric literal.
+
+    Used to decide whether a DO loop's terminal bound needs hoisting into a
+    local evaluated once.  A constant needs no hoist: re-reading it is free
+    and the emitted loop stays byte-identical, so the common ``DO I = 1, 5``
+    does not change shape.  Anything else -- a variable, a component
+    reference, an intrinsic call -- must be evaluated once at entry.
+
+    Deliberately the SAME "pure numeric literal" test ``_step_sign_class``
+    uses: peel enclosing parentheses, drop whitespace, then require digits
+    (with an optional fraction/exponent) and nothing more.  Anything
+    carrying a variable or an operator is NOT constant and is hoisted, so
+    an unrecognised spelling errs toward the semantically correct form.
+    """
+    if rendered is None:
+        return True                 # absent bound defaults to the literal 1
+    s = str(rendered).strip()
+    while len(s) >= 2 and s.startswith("(") and s.endswith(")"):
+        s = s[1:-1].strip()
+    compact = re.sub(r"\s+", "", s)
+    return bool(re.match(r"^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$", compact))
+
+
 def _step_sign_class(step_s: Optional[str]) -> str:
     """Classify a rendered slice/DO step string's direction.
 
@@ -2886,15 +2910,54 @@ def _lower_counted_do(stmt: HirDoLoop, ctx: LowerContext, body: List[CppStatemen
             stmt, ctx, body, var, start_s, end_s, step_s,
             is_common_loop_var)
 
+    # Fortran fixes the loop control parameters ONCE, before the loop is
+    # entered (F2018 11.1.7.4.3); the terminal bound is not re-read per
+    # iteration.  A C for-comparison re-evaluates it, which is wrong twice
+    # over: it changes the trip count when the body assigns to a variable
+    # the bound reads (``DO I = 1, N`` with ``N = 3`` in the body ran 3
+    # trips where gfortran runs 5 -- do_bound_evaluated_once.f), and with
+    # -fno-strict-aliasing (required by the void* ABI) g++ cannot prove the
+    # body's store misses the bound, so it REBUILDS it in the loop body on
+    # every iteration.  Hoisting it into a local evaluated once fixes both.
+    #
+    # A compile-time-constant bound is exempt: re-reading one costs nothing
+    # and leaves the emitted loop byte-identical, which keeps the common
+    # ``DO I = 1, 5`` out of the diff.
+    pre: List[CppStatement] = []
+    bound_ref: CppExpression = (end_expr if end_expr is not None
+                                else CppLiteral(value="1"))
+    if not _is_compile_time_constant(end_s):
+        ctx.do_trip_counter += 1
+        end_n = f"_do_end_{ctx.do_trip_counter}"
+        # The initializer keeps the STRUCTURED end expression when lowering
+        # produced one: the ENTRY unused-declaration sweep collects variable
+        # references by walking CppIR nodes, and it deliberately skips str
+        # fields, so a name that survives only inside a CppLiteral's value
+        # is invisible to it and the declaration backing it gets pruned
+        # (gap_baseline_15: `DO N = 1, NCOLB` inside an ENTRY lost `ncolb`).
+        # `end_expr` is what the for-condition used before, so this only
+        # moves the same node one statement earlier.
+        _init_rhs: CppExpression = (end_expr if end_expr is not None
+                                    else CppLiteral(value=f"({end_s})"))
+        pre = [
+            CppVarDecl(name=end_n,
+                       type=CppFundamentalType(
+                           default_int_type_name(ctx.int_width),
+                           ctx.int_width)),
+            CppExprStmt(expr_obj=CppBinaryOp(
+                left=CppVariableRef(name=end_n), op=" = ",
+                right=_init_rhs)),
+        ]
+        bound_ref = CppVariableRef(name=end_n)
+
     loop_cond = CppBinaryOp(
-        left=CppVariableRef(name=var), op=comp_op,
-        right=end_expr if end_expr is not None else CppLiteral(value="1"))
+        left=CppVariableRef(name=var), op=comp_op, right=bound_ref)
     loop = CppFor(init=f"{var} = {start_s}", cond_obj=loop_cond,
                   incr=incr, body=body)
     if is_common_loop_var:
-        return _wrap_construct_name_for([loop], stmt.construct_name)
+        return _wrap_construct_name_for(pre + [loop], stmt.construct_name)
     decl = CppVarDecl(name=var, type=CppFundamentalType(F2C_INTEGER_CTOR, ctx.int_width))
-    return _wrap_construct_name_for([decl, loop], stmt.construct_name)
+    return _wrap_construct_name_for(pre + [decl, loop], stmt.construct_name)
 
 
 def _wrap_construct_name_for(stmts: List[CppStatement], cname: str) -> List[CppStatement]:

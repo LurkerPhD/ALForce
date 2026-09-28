@@ -152,42 +152,181 @@ inline auto dot_product(const A& a, const B& b) {
 }
 
 // ── MATMUL ──────────────────────────────────────────────────────
+// Fortran's MATMUL is generic over INTEGER, REAL, COMPLEX and LOGICAL
+// element types (gfortran accepts all four; CHARACTER and derived types are
+// rejected).  BLAS implements exactly four of those kinds — s/d/c/z — so the
+// dispatch is by element type:
+//
+//   f2c_r4/f2c_r8/f2c_c8/f2c_c16  ->  cblas_sgemm/dgemm/cgemm/zgemm
+//   everything else              ->  the portable loop below
+//
+// CBLAS rather than the Fortran entry points on purpose.  A corpus that ships
+// its own BLAS defines `dgemm_` (MYSTRAN and LAPACK both compile the netlib
+// reference into their binaries), and a definition in an object file always
+// wins the link over one in a library — silently, with no diagnostic.  The
+// CBLAS names are a different symbol namespace and no corpus builds CBLAS
+// (`cblas_dgemm` is defined nowhere in any of the three), so the call can only
+// resolve to the BLAS we link.  CBLAS is also a C ABI: by-value ints and enum
+// constants instead of Fortran's by-reference args and hidden character
+// lengths.  Prototypes are declared here rather than by including cblas.h, so
+// the runtime stays header-only and needs no -I for the BLAS.
+//
+// The BLAS is an OPTIONAL link dependency.  Nothing under f2c::matmul is
+// ODR-used unless generated code actually calls MATMUL, so a build whose
+// sources never mention it does not link the BLAS at all (measured: NASTRAN
+// and LAPACK emit zero matmul/transpose calls; MYSTRAN emits nine).
+
+#if defined(F2C_NO_BLAS)
+// A build that has no BLAS at all: every element type takes the portable
+// kernel.  Same results, lower throughput; nothing else changes.
+#define F2C_HAS_CBLAS 0
+#else
+#define F2C_HAS_CBLAS 1
+extern "C" {
+// CBLAS_LAYOUT / CBLAS_TRANSPOSE values from the CBLAS standard, not from a
+// header: CblasColMajor == 102, CblasNoTrans == 111.  Declared for C++ so the
+// names are not mangled (without the extern "C" the call fails to LINK, with
+// undefined references to cblas_dgemm(int,int,...) — which is how this was
+// found, and is at least a loud failure rather than the silent netlib trap).
+//
+// CBLAS_INT is `int` in the reference interface.  An ILP64 build renames its
+// entry points (`cblas_dgemm64_`) rather than changing this one's width, and
+// neither OpenBLAS build here exports the 64-bit spelling, so `int` is right;
+// `openblas_get_config()` reporting no USE64BITINT is the check for that.
+void cblas_sgemm(int, int, int, int, int, int, float, const float*, int,
+                 const float*, int, float, float*, int);
+void cblas_dgemm(int, int, int, int, int, int, double, const double*, int,
+                 const double*, int, double, double*, int);
+void cblas_cgemm(int, int, int, int, int, int, const void*, const void*, int,
+                 const void*, int, const void*, void*, int);
+void cblas_zgemm(int, int, int, int, int, int, const void*, const void*, int,
+                 const void*, int, const void*, void*, int);
+}
+#endif
+
+// ── The portable kernel: C(m,n) = A(m,k) * B(k,n), all column-major ──
+// This is the fallback for the element types BLAS does not cover (INTEGER,
+// LOGICAL, REAL*16, COMPLEX*32), and the only kernel when F2C_NO_BLAS is
+// defined.  A plain ikj triple loop: it walks both operands and the
+// destination by their contiguous index, so it needs no blocking to be
+// memory-friendly, and it is trivially correct for element types that have
+// only * and +.
 template<typename T>
-inline arr<T, 2> matmul(const arr<T, 2>& a, const arr<T, 2>& b) {
-    using Mat = Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>;
-    Eigen::Map<const Mat> am(a.data(), a.extent(0), a.extent(1));
-    Eigen::Map<const Mat> bm(b.data(), b.extent(0), b.extent(1));
-    Mat cm = am * bm;
-    arr<T, 2> r; r._data = Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(cm.data(), cm.size());
-    r._dims = {static_cast<int>(cm.rows()), static_cast<int>(cm.cols())}; r._lb.fill(1); r._p = r._data.data(); return r;
+inline void _mm_portable(T* __restrict c, const T* __restrict a,
+                         const T* __restrict b, int m, int k, int n) {
+    for (int i = 0; i < m * n; ++i) c[i] = T(0);
+    for (int l = 0; l < k; ++l) {
+        const T* __restrict ap = a + (size_t)l * m;
+        for (int j = 0; j < n; ++j) {
+            const T bv = b[(size_t)l + (size_t)j * k];
+            T* __restrict cp = c + (size_t)j * m;
+            for (int i = 0; i < m; ++i) cp[i] += ap[i] * bv;
+        }
+    }
 }
 
-// Fortran MATMUL(matrix, vector) → vector: A(m,n) * x(n) = y(m).
+#if F2C_HAS_CBLAS
+// The four BLAS-covered kinds.  Each maps straight onto its CBLAS entry
+// point; the COMPLEX structs are two like-typed members in standard layout,
+// so their address is the address of the interleaved real/imaginary pair the
+// CBLAS interface expects (asserted below).
+inline void _mm_blas(float* c, const float* a, const float* b, int m, int k, int n) {
+    cblas_sgemm(102, 111, 111, m, n, k, 1.0f, a, m, b, k, 0.0f, c, m);
+}
+inline void _mm_blas(double* c, const double* a, const double* b, int m, int k, int n) {
+    cblas_dgemm(102, 111, 111, m, n, k, 1.0, a, m, b, k, 0.0, c, m);
+}
+inline void _mm_blas(f2c_c8* c, const f2c_c8* a, const f2c_c8* b, int m, int k, int n) {
+    const f2c_r4 one = 1.0f, zero = 0.0f;
+    cblas_cgemm(102, 111, 111, m, n, k, &one, a, m, b, k, &zero, c, m);
+}
+inline void _mm_blas(f2c_c16* c, const f2c_c16* a, const f2c_c16* b, int m, int k, int n) {
+    const f2c_r8 one = 1.0, zero = 0.0;
+    cblas_zgemm(102, 111, 111, m, n, k, &one, a, m, b, k, &zero, c, m);
+}
+#endif
+
+// The dispatch: the generic form takes the portable kernel, and the four
+// BLAS-covered kinds have an exact-match overload that takes the BLAS one.
+// Overload resolution — not a `if constexpr` on the element type — because
+// the kernel is selected on the POINTER type, which is what the call has.
 template<typename T>
-inline arr<T, 1> matmul(const arr<T, 2>& a, const arr<T, 1>& b) {
-    using Mat = Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>;
-    using Vec = Eigen::Matrix<T, Eigen::Dynamic, 1>;
-    Eigen::Map<const Mat> am(a.data(), a.extent(0), a.extent(1));
-    Eigen::Map<const Vec> bv(b.data(), b.extent(0));
-    Vec rv = am * bv;
-    arr<T, 1> r; r._data = Eigen::Map<const Vec>(rv.data(), rv.size());
-    r._dims = {static_cast<int>(rv.size())}; r._lb.fill(1); r._p = r._data.data(); return r;
+inline void _mm_kernel(T* c, const T* a, const T* b, int m, int k, int n) {
+    _mm_portable(c, a, b, m, k, n);
+}
+#if F2C_HAS_CBLAS
+inline void _mm_kernel(float* c, const float* a, const float* b, int m, int k, int n) {
+    _mm_blas(c, a, b, m, k, n);
+}
+inline void _mm_kernel(double* c, const double* a, const double* b, int m, int k, int n) {
+    _mm_blas(c, a, b, m, k, n);
+}
+inline void _mm_kernel(f2c_c8* c, const f2c_c8* a, const f2c_c8* b, int m, int k, int n) {
+    _mm_blas(c, a, b, m, k, n);
+}
+inline void _mm_kernel(f2c_c16* c, const f2c_c16* a, const f2c_c16* b, int m, int k, int n) {
+    _mm_blas(c, a, b, m, k, n);
+}
+// The COMPLEX structs must be usable as the interleaved pair CBLAS reads and
+// writes.  If a member is ever added to either, matmul would silently read
+// the padding as data — so the layout is asserted here, not assumed.
+static_assert(sizeof(f2c_c8) == 2 * sizeof(f2c_r4) &&
+              offsetof(f2c_c8, i) == sizeof(f2c_r4),
+              "f2c_c8 must stay an interleaved COMPLEX*8 for cblas_cgemm");
+static_assert(sizeof(f2c_c16) == 2 * sizeof(f2c_r8) &&
+              offsetof(f2c_c16, i) == sizeof(f2c_r8),
+              "f2c_c16 must stay an interleaved COMPLEX*16 for cblas_zgemm");
+#endif
+
+// C(m,n) = A(m,k) * B(k,n).  Column-major, 1-based bounds restored on the
+// result; the operand bounds do not enter the product (a section's own lower
+// bound is baked into the pointer the caller passes).
+template<typename T>
+inline arr<T, 2> _matmul_2d(const arr<T, 2>& a, const arr<T, 2>& b) {
+    const int m = a.extent(0), k = a.extent(1), n = b.extent(1);
+    arr<T, 2> r(std::array<int, 2>{m, n});
+    _mm_kernel(r._data.data(), a.data(), b.data(), m, k, n);
+    return r;
 }
 
-// Fortran MATMUL(vector, matrix) → vector: x(1,n) * A(n,m) = y(1,m).
+// Fortran MATMUL(matrix, vector) -> vector: A(m,n) * x(n) = y(m).
 template<typename T>
-inline arr<T, 1> matmul(const arr<T, 1>& a, const arr<T, 2>& b) {
-    using Mat = Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>;
-    using Vec = Eigen::Matrix<T, Eigen::Dynamic, 1>;
-    Eigen::Map<const Vec> av(a.data(), a.extent(0));
-    Eigen::Map<const Mat> bm(b.data(), b.extent(0), b.extent(1));
-    // Row-vector × matrix: y(j) = Σ_i a(i) * b(i,j).  bm.transpose() is a true
-    // transpose expression; re-mapping the same memory with reversed extents
-    // (bmt(k,i) = data[k+i*m]) would mis-index column-major elements.
-    Vec rv = bm.transpose() * av;
-    arr<T, 1> r; r._data = Eigen::Map<const Vec>(rv.data(), rv.size());
-    r._dims = {static_cast<int>(rv.size())}; r._lb.fill(1); r._p = r._data.data(); return r;
+inline arr<T, 1> _matmul_mv(const arr<T, 2>& a, const arr<T, 1>& b) {
+    const int m = a.extent(0), n = a.extent(1);
+    arr<T, 1> r(std::array<int, 1>{m});
+    // A * x is A * (x as an n x 1 matrix); the destination is m x 1, so the
+    // same column-major kernel serves it with no copy of either operand.
+    _mm_kernel(r._data.data(), a.data(), b.data(), m, n, 1);
+    return r;
 }
+
+// Fortran MATMUL(vector, matrix) -> vector: x(1,n) * A(n,m) = y(m).
+// y(j) = sum_i x(i) * A(i,j).  This is A transposed times x, which the
+// column-major kernel cannot express directly (it computes A*B, not Aᵀ*B), so
+// the dot product is written out: it walks A by column, which is A's
+// contiguous direction.
+template<typename T>
+inline arr<T, 1> _matmul_vm(const arr<T, 1>& a, const arr<T, 2>& b) {
+    const int n = a.extent(0), m = b.extent(1);
+    arr<T, 1> r(std::array<int, 1>{m});
+    T* __restrict rp = r._data.data();
+    for (int j = 0; j < m; ++j) {
+        const T* __restrict bp = b.data() + (size_t)j * n;
+        T s = T(0);
+        for (int i = 0; i < n; ++i) s += a.data()[i] * bp[i];
+        rp[j] = s;
+    }
+    return r;
+}
+
+// The three public overloads.  These keep their names and signatures; only
+// the body changed, so no call site is affected.
+template<typename T>
+inline arr<T, 2> matmul(const arr<T, 2>& a, const arr<T, 2>& b) { return _matmul_2d(a, b); }
+template<typename T>
+inline arr<T, 1> matmul(const arr<T, 2>& a, const arr<T, 1>& b) { return _matmul_mv(a, b); }
+template<typename T>
+inline arr<T, 1> matmul(const arr<T, 1>& a, const arr<T, 2>& b) { return _matmul_vm(a, b); }
 
 // ── MATMUL over any materializable array operand (descriptor slices) ──
 // A section of a deferred-shape module array (XEL(:ELGP,1:3)) is a
@@ -195,7 +334,7 @@ inline arr<T, 1> matmul(const arr<T, 1>& a, const arr<T, 2>& b) {
 // do not match (gap_matmul_slice_view / MYSTRAN JAC3D).  Materialize every
 // operand through to_arr() — arr returns itself, slice views materialize
 // shape-preserving in column-major element order, the same layout the arr
-// overloads map — then dispatch to the arr overloads.  SFINAE-bound to
+// overloads read — then dispatch to the arr overloads.  SFINAE-bound to
 // operands exposing to_arr(), so the arr overloads stay unambiguous.
 template <typename A, typename B>
 inline auto matmul(const A& a, const B& b)
@@ -204,13 +343,20 @@ inline auto matmul(const A& a, const B& b)
 }
 
 // ── TRANSPOSE ───────────────────────────────────────────────────
+// A pure memory rearrangement, and one BLAS has no routine for (it takes a
+// Trans flag, it does not expose a transpose).  Written as the index walk it
+// is: the result is column-major (n,m), and its row i is the source's column
+// i read contiguously.
 template<typename T>
 inline arr<T, 2> transpose(const arr<T, 2>& a) {
-    using Mat = Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>;
-    Eigen::Map<const Mat> am(a.data(), a.extent(0), a.extent(1));
-    Mat tm = am.transpose();
-    arr<T, 2> r; r._data = Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(tm.data(), tm.size());
-    r._dims = {static_cast<int>(tm.rows()), static_cast<int>(tm.cols())}; r._lb.fill(1); r._p = r._data.data(); return r;
+    const int m = a.extent(0), n = a.extent(1);
+    arr<T, 2> r(std::array<int, 2>{n, m});
+    const T* __restrict ap = a.data();
+    T* __restrict rp = r._data.data();
+    for (int j = 0; j < m; ++j)
+        for (int i = 0; i < n; ++i)
+            rp[(size_t)i + (size_t)j * n] = ap[(size_t)j + (size_t)i * m];
+    return r;
 }
 
 // The generic forward, mirroring matmul's above: a dummy bound as a view

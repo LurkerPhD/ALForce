@@ -74,7 +74,7 @@ else()
 endif()
 target_include_directories(f2c_multi_common_so_cpp PRIVATE
     "${GEN_DIR}" "${F2C_PROJ_ROOT}/src")
-target_link_libraries(f2c_multi_common_so_cpp PRIVATE m)
+target_link_libraries(f2c_multi_common_so_cpp PRIVATE m ${F2C_BLAS_LINK_FLAGS})
 add_dependencies(f2c_multi_common_so_cpp f2c_multi_common_so_convert)
 add_dependencies(all_cpp f2c_multi_common_so_cpp)
 

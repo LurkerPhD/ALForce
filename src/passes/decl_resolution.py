@@ -442,7 +442,7 @@ class DeclResolutionPass(Pass):
 
         A local array with a compile-time shape is declared ``f2c::farrs``
         (inline storage, no allocation) instead of the owning ``f2c::arr``
-        (an Eigen ``Dynamic`` matrix, malloc/free on every construction)
+        (heap storage, malloc/free on every construction)
         when it is never used as a whole array.  See
         ``src/hir/array_use.py`` for why that clearance is required and why
         it can only be computed here: this pass holds both the symbol table

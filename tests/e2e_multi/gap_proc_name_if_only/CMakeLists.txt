@@ -38,7 +38,7 @@ set_target_properties(f2c_gap_proc_name_if_only_cpp PROPERTIES
 target_include_directories(f2c_gap_proc_name_if_only_cpp PRIVATE
     "${GEN_DIR}" "${F2C_PROJ_ROOT}/src"
 )
-target_link_libraries(f2c_gap_proc_name_if_only_cpp PRIVATE m stdc++)
+target_link_libraries(f2c_gap_proc_name_if_only_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 
 # Wire into parent aggregate targets
 add_dependencies(all_fortran f2c_gap_proc_name_if_only_${FC_COMPILER})

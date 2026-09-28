@@ -229,7 +229,7 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
             # a constant.  What distinguishes it from the ``f2c::arr`` it
             # replaces is STORAGE — ``farrs``'s only member is ``T _buf[N]``,
             # so the declaration allocates nothing, where ``arr`` holds an
-            # Eigen ``Dynamic`` matrix and malloc/frees on every
+            # heap storage and malloc/frees on every
             # construction.  For the NASTRAN cdcomp/cloop idiom
             # (``cloop``/``cxloop`` called ~200K times per deck) that is
             # ~600K malloc/free pairs, ~11% of D07-02-2A's instructions
@@ -1656,7 +1656,7 @@ def _emit_global_var(gv: CppGlobalVar, lines: List[str]) -> None:
         return
     if isinstance(gv_type, CppArrayType) and gv_type.extents:
         # ── Inline-storage fixed_arr for rank-1 owning static SAVE arrays ──
-        # A file-scope static f2c::arr stores its data in a heap Eigen
+        # A file-scope static f2c::arr stores its data in heap
         # Matrix; for a static object g++ cannot keep the data pointer in a
         # register (a store could modify the object), so every element access
         # reloads the object's members (measured 3.8x penalty on the NASTRAN

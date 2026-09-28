@@ -27,7 +27,7 @@ set_target_properties(f2c_gap_ai_2_cpp PROPERTIES
 target_include_directories(f2c_gap_ai_2_cpp PRIVATE
     "${GEN_DIR}" "${F2C_PROJ_ROOT}/src"
 )
-target_link_libraries(f2c_gap_ai_2_cpp PRIVATE m stdc++)
+target_link_libraries(f2c_gap_ai_2_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 
 add_dependencies(all_fortran f2c_gap_ai_2_${FC_COMPILER})
 add_dependencies(all_cpp     f2c_gap_ai_2_cpp)

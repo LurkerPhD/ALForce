@@ -44,7 +44,7 @@ set_target_properties(f2c_gap_module_char_deferred_cross_file_cpp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
 target_include_directories(f2c_gap_module_char_deferred_cross_file_cpp PRIVATE
     "${GEN_DIR}" "${F2C_PROJ_ROOT}/src")
-target_link_libraries(f2c_gap_module_char_deferred_cross_file_cpp PRIVATE m stdc++)
+target_link_libraries(f2c_gap_module_char_deferred_cross_file_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 add_dependencies(f2c_gap_module_char_deferred_cross_file_cpp f2c_gap_module_char_deferred_cross_file_convert)
 add_dependencies(all_cpp f2c_gap_module_char_deferred_cross_file_cpp)
 

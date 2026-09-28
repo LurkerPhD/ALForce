@@ -8,7 +8,8 @@
   "runtime_include": "/home/lurker/deepf2c/src",
   "corpus_root": "benchmarks/MYSTRAN/Source",
   "policy_flags": [
-    "-falign-functions=64"
+    "-falign-functions=64",
+    "-DF2C_NO_BLAS"
   ],
   "overlay": [
     [

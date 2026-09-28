@@ -86,7 +86,7 @@ add_executable(f2c_multi_common_all_cpp ${GENERATED_CPP} ${NATIVE_SRCS})
 set_source_files_properties(${NATIVE_SRCS} PROPERTIES COMPILE_FLAGS "-fPIE")
 target_include_directories(f2c_multi_common_all_cpp PRIVATE
     "${GEN_DIR}" "${F2C_PROJ_ROOT}/src")
-target_link_libraries(f2c_multi_common_all_cpp PRIVATE m)
+target_link_libraries(f2c_multi_common_all_cpp PRIVATE m ${F2C_BLAS_LINK_FLAGS})
 
 # CRITICAL: Allow multiple definitions of COMMON block symbols.
 # The shared library (libf2c_common_data.so) defines the same

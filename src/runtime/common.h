@@ -4,12 +4,6 @@
 // ═══════════════════════════════════════════════════════════════
 #pragma once
 
-// Disable Eigen internal assertions (bounds checking in operator() etc.)
-// so that generated code can match Fortran's out-of-bounds semantics.
-#ifndef EIGEN_NO_DEBUG
-#define EIGEN_NO_DEBUG
-#endif
-
 // ── Standard headers ──
 #include <cstdint>
 #include <cstddef>   // for nullptr_t
@@ -476,7 +470,7 @@ inline f2c_c16::f2c_c16(const f2c_c8& o) : r(static_cast<f2c_r8>(o.r)), i(static
 inline f2c_c16& f2c_c16::operator=(const f2c_c8& o) { r = static_cast<f2c_r8>(o.r); i = static_cast<f2c_r8>(o.i); return *this; }
 inline f2c_c16 to_dcomplex(const f2c_c8& o) { return {static_cast<f2c_r8>(o.r), static_cast<f2c_r8>(o.i)}; }
 
-// f2c_c16 compound assignment (needed by Eigen matmul)
+// f2c_c16 compound assignment (needed by the matmul kernels)
 inline f2c_c16& operator+=(f2c_c16& a, f2c_c16 b) { a.r += b.r; a.i += b.i; return a; }
 inline f2c_c16& operator-=(f2c_c16& a, f2c_c16 b) { a.r -= b.r; a.i -= b.i; return a; }
 inline f2c_c16& operator*=(f2c_c16& a, f2c_c16 b) { f2c_r8 tr = a.r*b.r - a.i*b.i; a.i = a.r*b.i + a.i*b.r; a.r = tr; return a; }

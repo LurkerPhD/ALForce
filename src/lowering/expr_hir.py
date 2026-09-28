@@ -1709,7 +1709,7 @@ def _param_subscript_info(_cpp_t: Any, is_param: bool) -> tuple:
 def _elem_is_numeric(cpp_type: Optional[CppType]) -> bool:
     """True when a CppArrayType's element is a fundamental numeric type.
 
-    Mirrors the runtime's Eigen-type set (arithmetic + complex + logical)
+    Mirrors the runtime's array-element set (arithmetic + complex + logical)
     that decides owning ``f2c::arr`` storage.  Character/string elements
     (``f2c::fstring<N>`` / ``fstring_dyn``) are excluded: their
     ``operator[]`` has different conversion semantics from ``operator()``

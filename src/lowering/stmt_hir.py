@@ -2507,7 +2507,7 @@ def _lower_row_col_slice(tgt: HirArrayRef, tgt_name: str, range_indices: List[An
     # 0.5*(...)*BM_A(1,:) + ...``).  Emitting ``a.row(i) = <materialized
     # RHS>`` allocates a heap slice temp per ``:`` section + per scalar* +
     # per + (the runtime slice_proxy/operator* /operator+ all return owning
-    # Eigen arrs) — the malloc churn in element hot loops (~16% of a MITC4
+    # owning arrs) — the malloc churn in element hot loops (~16% of a MITC4
     # deck).  Falling through to the fused scalar loop (the range replacer
     # maps each section's ranged dim onto the loop var) emits one elementwise
     # statement with no temporaries — the same win the compound ``+=`` branch

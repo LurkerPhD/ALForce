@@ -7,7 +7,7 @@
 # with the remaining Fortran files.  fortran_array has no unary
 # operator-, so `CALL DSBGVX_GIV_MGIV(..., -BBAND, ...)` lowers to
 # f2c_arg(-(F2C_ABI_MODULE(...))) -> C++ compile error.  Local and
-# explicit-shape arrays lower to f2c::arr<T,N> (Eigen) which does have
+# explicit-shape arrays lower to f2c::arr<T,N> which does have
 # operator-, so single-file tests do not reproduce the failure.
 
 include(../../cmake/deepf2c_test.cmake)
@@ -41,7 +41,7 @@ set_target_properties(f2c_gap_array_negation_alloc_arg_cpp PROPERTIES
 target_include_directories(f2c_gap_array_negation_alloc_arg_cpp PRIVATE
     "${GEN_DIR}" "${F2C_PROJ_ROOT}/src"
 )
-target_link_libraries(f2c_gap_array_negation_alloc_arg_cpp PRIVATE m stdc++)
+target_link_libraries(f2c_gap_array_negation_alloc_arg_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 
 add_dependencies(all_fortran f2c_gap_array_negation_alloc_arg_${FC_COMPILER})
 add_dependencies(all_cpp     f2c_gap_array_negation_alloc_arg_cpp)

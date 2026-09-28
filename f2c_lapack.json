@@ -8,7 +8,8 @@
   "runtime_include": "/home/lurker/deepf2c/src",
   "corpus_root": "benchmarks/lapack",
   "policy_flags": [
-    "-falign-functions=64"
+    "-falign-functions=64",
+    "-DF2C_NO_BLAS"
   ],
   "optimize": {
     "-O2": "-O3",

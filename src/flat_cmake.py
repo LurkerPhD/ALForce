@@ -499,6 +499,23 @@ def _render(protocol: Protocol, selection: Selection, tree: str,
                 lines.append(
                     f'target_link_libraries(_prod_{i} PRIVATE '
                     f'"{_lib_ref(lib, protocol, selection, tree)}")')
+            blas_so = _blas_so(runtime_include)
+            if blas_so is not None:
+                # LAST on the line, and that ordering is load-bearing rather
+                # than tidy.  The vendored OpenBLAS exports `dgemm_` as well
+                # as `cblas_dgemm`, and a corpus that ships its own BLAS
+                # links it as an archive of INDIVIDUAL units, not one object
+                # file — so the linker only pulls the members an undefined
+                # symbol still asks for.  Measured on a two-library link
+                # with the corpus archive first: the corpus's `dgemm_` won;
+                # with OpenBLAS first, OpenBLAS won and the substitution was
+                # SILENT (no diagnostic, no duplicate-symbol error).  The
+                # corpus's own BLAS must therefore be resolved before
+                # OpenBLAS is consulted.
+                lines.append(
+                    f'target_link_libraries(_prod_{i} PRIVATE '
+                    f'"{_cmake_string(str(blas_so))}" '
+                    f'"-Wl,-rpath,{_cmake_string(str(blas_so.parent))}")')
             lines.append(f'set_target_properties(_prod_{i} PROPERTIES '
                          f'OUTPUT_NAME "{Path(out).name}" '
                          f'RUNTIME_OUTPUT_DIRECTORY "{bin_dir}")')
@@ -761,6 +778,30 @@ def _lib_ref(lib: str, protocol: Protocol, selection: Selection,
         if prod.members and all(m in selection.entries for m in prod.members):
             return f'_prod_{i}'
     return _cmake_string(lib)
+
+
+def _blas_so(runtime_include: str | Path) -> Path | None:
+    """The vendored BLAS to put on a corpus executable's link line, or None.
+
+    `f2c::matmul` dispatches REAL*4/REAL*8/COMPLEX*8/COMPLEX*16 to the CBLAS
+    entry points (`src/runtime/array_intrinsics_v2.h`), so a converted unit
+    that calls MATMUL has an undefined `cblas_dgemm` and a corpus's own
+    Fortran BLAS cannot satisfy it — that exports `dgemm_`, not the C
+    interface.  Without this the link fails.
+
+    Derived from *runtime_include*, which every caller already supplies and
+    which is by definition `<checkout>/src`: the BLAS sits beside it at
+    `<checkout>/3rd/openblas/lib/`.  A second parameter would have to be
+    threaded through the corpus layout and the self-check to say the same
+    thing, and the two could then disagree.
+
+    None when the file is absent, so a checkout without the vendored library
+    still configures.  That is not a silent degradation: `F2C_NO_BLAS` is
+    *not* defined here, so the call is still emitted and the link fails
+    naming `cblas_dgemm`.
+    """
+    so = Path(runtime_include).parent / '3rd' / 'openblas' / 'lib' / 'libopenblas.so'
+    return so if so.is_file() else None
 
 
 def _resolve(path: str, tree: str) -> str:

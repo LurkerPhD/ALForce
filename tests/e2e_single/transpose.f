@@ -1,5 +1,5 @@
         PROGRAM TRANSPOSE_DEMO
-        INTEGER A(2,3), B(3,2)
+        DOUBLE PRECISION A(2,3), B(3,2)
         INTEGER I, J
 
         ! 初始化2x3矩阵A
@@ -21,6 +21,6 @@
 40    CONTINUE
 
 10    FORMAT(A)
-30    FORMAT(3I5)
-50    FORMAT(2I5)
+30    FORMAT(3F8.1)
+50    FORMAT(2F8.1)
         END

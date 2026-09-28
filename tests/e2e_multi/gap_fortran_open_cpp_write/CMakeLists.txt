@@ -44,7 +44,7 @@ set_target_properties(f2c_gap_fortran_open_cpp_write_cpp PROPERTIES
 target_include_directories(f2c_gap_fortran_open_cpp_write_cpp PRIVATE
     "${GEN_DIR}" "${F2C_PROJ_ROOT}/src"
 )
-target_link_libraries(f2c_gap_fortran_open_cpp_write_cpp PRIVATE m stdc++)
+target_link_libraries(f2c_gap_fortran_open_cpp_write_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 
 add_dependencies(all_fortran f2c_gap_fortran_open_cpp_write_${FC_COMPILER})
 add_dependencies(all_cpp     f2c_gap_fortran_open_cpp_write_cpp)

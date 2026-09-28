@@ -34,7 +34,7 @@ set_target_properties(f2c_gap_call_vs_stmt_cpp PROPERTIES
 target_include_directories(f2c_gap_call_vs_stmt_cpp PRIVATE
     "${GEN_DIR}" "${F2C_PROJ_ROOT}/src"
 )
-target_link_libraries(f2c_gap_call_vs_stmt_cpp PRIVATE m stdc++)
+target_link_libraries(f2c_gap_call_vs_stmt_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 
 # Wire into parent aggregate targets
 get_property(_TNAME GLOBAL PROPERTY DEEPF2C_TARGET_NAME)

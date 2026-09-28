@@ -40,7 +40,7 @@ set_target_properties(f2c_gap_write_unit_module_alias_cpp PROPERTIES
     LINKER_LANGUAGE Fortran)
 target_include_directories(f2c_gap_write_unit_module_alias_cpp PRIVATE
     "${GEN_DIR}" "${F2C_PROJ_ROOT}/src")
-target_link_libraries(f2c_gap_write_unit_module_alias_cpp PRIVATE m stdc++)
+target_link_libraries(f2c_gap_write_unit_module_alias_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 add_dependencies(f2c_gap_write_unit_module_alias_cpp f2c_gap_write_unit_module_alias_convert)
 add_dependencies(all_cpp f2c_gap_write_unit_module_alias_cpp)
 

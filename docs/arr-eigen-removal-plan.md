@@ -1,5 +1,18 @@
 # arr 视图访问加速规格 (perf-arr-inline 分支)
 
+> ## ⛔ 2026-09-27：本档已过时，两个中心论断都被实测推翻，勿据其决策
+>
+> 1. **「不需要去 Eigen」不再成立。** Eigen 已从 `src/runtime/` 完整移除
+>    （2026-09-27；`src/runtime/eigen3/` 318 个文件删除，数组存储改为
+>    `std::vector<T>`，MATMUL 走 `src/runtime/array_intrinsics_v2.h` 的
+>    可移植内核）。
+> 2. **「Eigen 保留时 owning 局部 arr 也快（1128 vs 1120ms）」反了。** 更干净
+>    的测量给出相反方向：`std::vector` 成员 **4.40ms** vs `Eigen::Matrix` 成员
+>    **11.03ms** —— vector 快 **2.5×**。本节下面那句"对象含 Eigen → g++ ..."
+>    的机制描述因此是**错的**。
+>
+> 保留原文仅供追溯当年结论是怎么得出的。
+
 > 2026-09-05。**范围已缩小**：实验证明 `arr.data()` 拷到局部裸指针后访问
 > = 137ms(1.40x)，Eigen 无需移除。真正慢的是 operator() 视图路径。
 > 本档从"arr 去 Eigen 重构"降级为"codegen 视图访问优化 + 残留项"。

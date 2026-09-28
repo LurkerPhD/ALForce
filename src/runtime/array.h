@@ -17,7 +17,7 @@ namespace f2c {
 template<typename T> struct data_var;
 }
 
-#include "array_v2.h"  // Unified Eigen-based array types (f2c::arr with owning/view modes)
+#include "array_v2.h"  // Unified array types (f2c::arr with owning/view modes)
 
 
 // ── data_var<T>: wrapper for DATA-initialized scalars ─────────

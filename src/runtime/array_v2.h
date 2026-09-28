@@ -2,14 +2,13 @@
 // deepf2c runtime — Unified Array Type (owning + view)
 //
 // Single type f2c::arr<T, N> with _is_view flag:
-//   _view_ptr==nullptr  — owning (Eigen::Matrix backend)
+//   _view_ptr==nullptr  — owning (std::vector backend)
 //   _view_ptr!=nullptr  — non-owning view (raw pointer, _lb support)
 //
 // 1-based Fortran-style () indexing everywhere.
 // ═══════════════════════════════════════════════════════════════
 #pragma once
 
-#include "runtime/eigen3/Eigen/Dense"
 #include <array>
 #include <vector>
 #include <cstring>
@@ -140,9 +139,14 @@ struct _has_to_arr<V, std::void_t<decltype(std::declval<const V&>().to_arr())>>
 template <typename V> struct _is_arr_type : std::false_type {};
 template <typename T, int N> struct _is_arr_type<arr<T, N>> : std::true_type {};
 
-// ── Trait: types compatible with Eigen storage ────────────────
+// ── Trait: element types the whole-array operators are defined for ──────
+// These are the types `arr` may back with a numeric kernel: the intrinsic
+// integer/real kinds, the two COMPLEX structs, and f2c_l4.  It is NOT a
+// statement about storage — `arr` stores every element type in the same
+// std::vector — but about which element types the array-wise arithmetic and
+// comparison operators below can be instantiated for.
 template<typename T>
-constexpr bool _is_eigen_type_v = std::is_arithmetic_v<T> ||
+constexpr bool _is_array_elem_v = std::is_arithmetic_v<T> ||
     std::is_same_v<T, f2c_c8> || std::is_same_v<T, f2c_c16> ||
     std::is_same_v<T, f2c_l4>;
 
@@ -180,9 +184,10 @@ bool _slice_contiguous(int R, const S& start, const E& end, const ST& step,
 // ═══════════════════════════════════════════════════════════════
 //  arr<T, N> — unified Fortran array (owning or non-owning view)
 //
-// Uses Eigen::Matrix for arithmetic element types (optimized
-// vector math), std::vector for non-arithmetic types (e.g.
-// f2c::fstring<N>) so all arrays use the same arr interface.
+// Every element type stores in the same std::vector<T>; there is one
+// storage kind, not two.  The array-wise operators below are constrained
+// on _is_array_elem_v, so a type with no arithmetic meaning (e.g.
+// f2c::fstring<N>) simply does not get them.
 // ═══════════════════════════════════════════════════════════════
 
 // ── Local-array initialization policy ──────────────────────────────
@@ -199,9 +204,46 @@ bool _slice_contiguous(int R, const S& start, const E& end, const ST& step,
 // resize+setZero to calloc) cost 1.23B instructions/deck vs the Fortran
 // reference's 0.18B at identical allocation counts.
 
+// An allocator whose `construct` default-initializes instead of
+// VALUE-initializing.  `std::vector<T>::resize` value-initializes, which for
+// a scalar T is a memset; the Eigen storage this replaced did not, so every
+// owning construction was paying for a memset Fortran never promised.  Only
+// the fill path may rely on zeros, and it writes them explicitly.
+//
+// The raw-buffer alternative (`_buf`) was implemented and MEASURED, and is
+// NOT used: it took MYSTRAN's instruction ratio from 1.0361 to 1.0166 but
+// cost NASTRAN 3.09s -> 4.29s (1.39x, alternating A/B, same binary
+// otherwise).  A 39% loss on one corpus is not worth 2 points on another.
+template<typename T>
+struct _no_init_allocator {
+    using value_type = T;
+    _no_init_allocator() = default;
+    template<typename U>
+    _no_init_allocator(const _no_init_allocator<U>&) noexcept {}
+    // Needed explicitly: inheriting std::allocator's rebind would hand back
+    // std::allocator<U>, and allocator_traits asserts
+    // rebind_alloc<value_type> is the same type.
+    template<typename U>
+    struct rebind { using other = _no_init_allocator<U>; };
+
+    T* allocate(std::size_t n) {
+        return static_cast<T*>(::operator new(n * sizeof(T)));
+    }
+    void deallocate(T* p, std::size_t) noexcept { ::operator delete(p); }
+
+    template<typename U, typename... Args>
+    void construct(U* p, Args&&... args) {
+        if constexpr (sizeof...(Args) == 0) ::new (static_cast<void*>(p)) U;
+        else ::new (static_cast<void*>(p)) U(std::forward<Args>(args)...);
+    }
+
+    bool operator==(const _no_init_allocator&) const noexcept { return true; }
+    bool operator!=(const _no_init_allocator&) const noexcept { return false; }
+};
+
 template<typename T, int N>
 struct arr {
-    static constexpr bool _is_arithmetic_elem = _is_eigen_type_v<T>;
+    static constexpr bool _is_arithmetic_elem = _is_array_elem_v<T>;
     // The element type, as a standard container typedef.  The array-wise
     // scalar operators below are constrained on
     // ``decltype(<operand>.to_arr())::value_type`` to admit an element-typed
@@ -211,13 +253,11 @@ struct arr {
     // (f2c::farrs_view, f2c::arrs_section) failed to compile with
     // ``no match for operator*``.
     using value_type = T;
-    // Use Eigen::Matrix for compatible types (arithmetic + complex + logical),
-    // std::vector for others (e.g. f2c::fstring<N>).
-    using Storage = std::conditional_t<_is_arithmetic_elem,
-        Eigen::Matrix<T, Eigen::Dynamic, 1>,
-        std::vector<T>>;
+    // One storage for every element type, with growth that does NOT zero —
+    // see `_no_init_allocator` above.
+    using Storage = std::vector<T, _no_init_allocator<T>>;
 
-    Storage _data;              // backing storage (Eigen or std::vector)
+    Storage _data;              // backing storage
     T* _view_ptr = nullptr;     // raw pointer (non-null = non-owning view)
     bool _owns = true;          // true = _data owns storage (view rebind sets false)
     T* _p = nullptr;            // unified data pointer: owning->_data.data(),
@@ -231,9 +271,24 @@ struct arr {
     arr() { _lb.fill(1); _p = _data.data(); }
     // Custom copy: default member-wise copy would leave _p pointing at the
     // source's storage.  Rebuild _p from the copied _data / _view_ptr.
-    arr(const arr& o) : _data(o._data), _view_ptr(o._view_ptr),
-                        _owns(o._owns), _dims(o._dims), _lb(o._lb) {
-        _p = _is_view() ? _view_ptr : _data.data();
+    // The copy is NOT `_data(o._data)`.  std::vector's copy for a custom
+    // allocator runs `__uninitialized_copy_a`, i.e. a per-element call to
+    // `construct` — through the allocator, so it cannot be vectorized or
+    // turned into a memcpy, and `arr` is copied by value throughout the
+    // generated code.  Measured on MYSTRAN: this path is the largest single
+    // term in the remaining regression (`_M_default_append` +1.28e9
+    // instructions, `operator new` +0.45e9, together ~55% of the delta).
+    // A bulk copy for a trivially copyable T costs nothing to promise.
+    arr(const arr& o) : _view_ptr(o._view_ptr), _owns(o._owns),
+                        _dims(o._dims), _lb(o._lb) {
+        if (_is_view()) {
+            _p = _view_ptr;
+        } else {
+            const int n = o.capacity();
+            _data.resize(static_cast<std::size_t>(n));
+            _bulk_copy(_data.data(), o.data(), n);
+            _p = _data.data();
+        }
     }
     arr(arr&& o) noexcept : _data(std::move(o._data)), _view_ptr(o._view_ptr),
                             _owns(o._owns), _dims(o._dims), _lb(o._lb) {
@@ -258,10 +313,13 @@ struct arr {
             if (other._is_view()) {
                 int total = other.capacity();
                 _data.resize(total);
-                std::copy(other._view_ptr, other._view_ptr + total,
-                          _data.data());
+                _bulk_copy(_data.data(), other._view_ptr, total);
             } else {
-                _data = other._data;
+                // Bulk, not `_data = other._data`: see the copy constructor
+                // for why the vector's own copy is the expensive path here.
+                const int total = other.capacity();
+                _data.resize(total);
+                _bulk_copy(_data.data(), other._data.data(), total);
             }
             _view_ptr = nullptr;
         }
@@ -308,7 +366,7 @@ struct arr {
 
     // Fill constructor: create 1D array of given size, fill all elements with val
     // Constrained to N==1 so multi-dim variadic constructor is not shadowed.
-    template<typename U = T, std::enable_if_t<_is_eigen_type_v<U> && N == 1, int> = 0>
+    template<typename U = T, std::enable_if_t<_is_array_elem_v<U> && N == 1, int> = 0>
     arr(int d1, U fill_val) : _dims{d1} {
         int s = d1;
         _data.resize(s);
@@ -316,7 +374,7 @@ struct arr {
         _lb.fill(1);
         std::fill(_data.begin(), _data.end(), fill_val);
     }
-    template<typename U = T, std::enable_if_t<!_is_eigen_type_v<U> && N == 1, int> = 0>
+    template<typename U = T, std::enable_if_t<!_is_array_elem_v<U> && N == 1, int> = 0>
     arr(int d1, const U& fill_val) : _dims{d1} {
         int s = d1;
         _data.resize(s);
@@ -330,7 +388,8 @@ struct arr {
     // locals of INTEGER/REAL/COMPLEX kind initialize to zero and CHARACTER
     // to null bytes, so the element type is deliberately unconstrained —
     // a rank>=2 CHARACTER local takes this same path, and the by-value
-    // overload above stays Eigen-only, so there is no ambiguity.
+    // overload above is constrained to the array element types, so there is
+    // no ambiguity.
     // The condition must mention U: a constraint reading only the CLASS
     // parameter N is evaluated when arr<T,N> is instantiated (a hard error
     // for N==1) instead of during overload resolution.
@@ -361,7 +420,8 @@ struct arr {
         int s = 1; for (auto d : dims) s *= d;
         _data.resize(s);
         _p = _data.data();
-        if constexpr (_is_arithmetic_elem) _data.setZero();
+        if constexpr (_is_arithmetic_elem)
+            std::fill(_data.begin(), _data.end(), T(0));
         else std::fill(_data.begin(), _data.end(), T{});
         std::copy(il.begin(), il.end(), _data.data());
     }
@@ -397,6 +457,19 @@ struct arr {
     // ── Ownership query ──
     bool _is_view() const { return _view_ptr != nullptr; }
 
+    // Bulk element copy.  For a trivially copyable T this is memcpy, which
+    // is what the storage's own copy would NOT give us through a custom
+    // allocator — see the copy constructor.
+    static void _bulk_copy(T* dst, const T* src, int n) {
+        if constexpr (std::is_trivially_copyable_v<T>) {
+            if (n > 0) std::memcpy(static_cast<void*>(dst),
+                                   static_cast<const void*>(src),
+                                   static_cast<std::size_t>(n) * sizeof(T));
+        } else {
+            std::copy(src, src + n, dst);
+        }
+    }
+
     // ── Materialization hook ──
     // An f2c::arr is already the materialized form: return itself.  Generic
     // intrinsic overloads (e.g. matmul over native-Fortran descriptor slice
@@ -411,13 +484,13 @@ struct arr {
     // out-of-range index as a plain memory access, so a negative index reads
     // the adjacent memory (e.g. the preceding COMMON variable) exactly like
     // the original program.  Only the owning storage keeps the negative-index
-    // sink: reading before an Eigen buffer is genuine UB that cannot be made
+    // sink: reading before the storage is genuine UB that cannot be made
     // reproducible, so it stays a safe zero.
     // Single-index access on any rank: 1-based with the array's lower
     // bound (the historical dedicated 1-arg overload's semantics) — this
     // is the runtime-internal fill idiom ``result(++out)`` on any rank.
     // The negative-index sink is kept for the owning path, matching the
-    // original 1-D behavior (reading before an Eigen buffer is genuine UB).
+    // original 1-D behavior (reading before the storage is genuine UB).
     // A zero-extent owning array (``arr<T> a(0)`` — e.g. an automatic array
     // sized by a module variable that still holds 0 at procedure entry) has
     // no backing storage (``data() == nullptr``); an index write is a
@@ -432,7 +505,7 @@ struct arr {
         // fall through to `_p[_idx]` branch-free; owning is the rare path
         // that takes the negative-index sink.  This was 2x faster than the
         // old per-access view/sink branching on the perf_gmmats repro (g++
-        // could not hoist _view_ptr/_lb when the Eigen _data member stayed
+        // could not hoist _view_ptr/_lb when the _data member stayed
         // reachable in the same path).
         if (__builtin_expect(_owns, 0)) {
             if (__builtin_expect(_idx < 0 || _p == nullptr, 0)) { static T _sink{}; return _sink; }
@@ -985,7 +1058,7 @@ struct arr {
     }
 
     // Scalar assignment (copies value to all elements)
-    template<typename U = T, std::enable_if_t<_is_eigen_type_v<U>, int> = 0>
+    template<typename U = T, std::enable_if_t<_is_array_elem_v<U>, int> = 0>
     void operator=(U val) {
         if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] = val; }
         else { std::fill(_data.begin(), _data.end(), val); }
@@ -994,7 +1067,7 @@ struct arr {
     // Array-shaped operands (any type exposing to_arr(), e.g. a
     // fortran_array slice_view) are excluded — they bind the
     // to_arr()-based array assignment instead of this scalar path.
-    template<typename U = T, std::enable_if_t<!_is_eigen_type_v<U>
+    template<typename U = T, std::enable_if_t<!_is_array_elem_v<U>
         && !_has_to_arr<std::decay_t<U>>::value, int> = 0>
     void operator=(const U& val) {
         if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] = val; }
@@ -2074,49 +2147,49 @@ struct arr {
     }
 
     // Compound assignment (arithmetic types only)
-    template<typename U = T, std::enable_if_t<_is_eigen_type_v<U>, int> = 0>
+    template<typename U = T, std::enable_if_t<_is_array_elem_v<U>, int> = 0>
     arr& operator+=(const arr& o) {
         if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] += o.data()[i]; }
         else { _data += o._data; }
         return *this;
     }
-    template<typename U = T, std::enable_if_t<_is_eigen_type_v<U>, int> = 0>
+    template<typename U = T, std::enable_if_t<_is_array_elem_v<U>, int> = 0>
     arr& operator-=(const arr& o) {
         if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] -= o.data()[i]; }
         else { _data -= o._data; }
         return *this;
     }
-    template<typename U = T, std::enable_if_t<_is_eigen_type_v<U>, int> = 0>
+    template<typename U = T, std::enable_if_t<_is_array_elem_v<U>, int> = 0>
     arr& operator*=(const arr& o) {
         if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] *= o.data()[i]; }
         else { _data = _data.cwiseProduct(o._data); }
         return *this;
     }
-    template<typename U = T, std::enable_if_t<_is_eigen_type_v<U>, int> = 0>
+    template<typename U = T, std::enable_if_t<_is_array_elem_v<U>, int> = 0>
     arr& operator/=(const arr& o) {
         if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] /= o.data()[i]; }
         else { _data = _data.cwiseQuotient(o._data); }
         return *this;
     }
-    template<typename U = T, std::enable_if_t<_is_eigen_type_v<U>, int> = 0>
+    template<typename U = T, std::enable_if_t<_is_array_elem_v<U>, int> = 0>
     arr& operator+=(U s) {
         if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] += s; }
         else { _data.array() += s; }
         return *this;
     }
-    template<typename U = T, std::enable_if_t<_is_eigen_type_v<U>, int> = 0>
+    template<typename U = T, std::enable_if_t<_is_array_elem_v<U>, int> = 0>
     arr& operator-=(U s) {
         if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] -= s; }
         else { _data.array() -= s; }
         return *this;
     }
-    template<typename U = T, std::enable_if_t<_is_eigen_type_v<U>, int> = 0>
+    template<typename U = T, std::enable_if_t<_is_array_elem_v<U>, int> = 0>
     arr& operator*=(U s) {
         if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] *= s; }
         else { _data.array() *= s; }
         return *this;
     }
-    template<typename U = T, std::enable_if_t<_is_eigen_type_v<U>, int> = 0>
+    template<typename U = T, std::enable_if_t<_is_array_elem_v<U>, int> = 0>
     arr& operator/=(U s) {
         if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] /= s; }
         else { _data.array() /= s; }
@@ -2152,7 +2225,7 @@ struct arr {
 // One design, four measured defects (see tests/perf/):
 //   perf_gauss2_complex   2.8x, SOL9 in-deck 7%->16%  — offset folded
 //   perf_small_local_arr  ~600K malloc/free, ~11% of deck — storage inline
-//   perf_gmmats_smallmatmul  "arr view carries Eigen _data member" — no Eigen
+//   perf_gmmats_smallmatmul  "arr view carries a heap member" — none now
 //   readability           a(i,j) instead of a[flat index]
 //
 // NOT a general array.  A runtime-extent array (DIMENSION A(N)) has no
@@ -2642,71 +2715,59 @@ template<typename A, typename S,
 inline auto operator+(S s, const A& a) { return a.to_arr() + s; }
 
 // ── Binary operators for arr<T,N> (return new owning arr) ────
-// Use Eigen::Map to support both owning and view arrs.
-// Only defined for arithmetic element types.
-template<typename T, int N, int M,
-         std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<T,N> _arr_ew_add(const arr<T,N>& a, const arr<T,M>& b) {
-    arr<T,N> r; r._data = Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity())
-                          + Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity());
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
-}
-template<typename T, int N, int M,
-         std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<T,N> _arr_ew_sub(const arr<T,N>& a, const arr<T,M>& b) {
-    arr<T,N> r; r._data = Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity())
-                          - Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity());
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
-}
-template<typename T, int N, int M,
-         std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<T,N> _arr_ew_mul(const arr<T,N>& a, const arr<T,M>& b) {
-    arr<T,N> r; r._data = Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity())
-                          .cwiseProduct(Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()));
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
-}
-template<typename T, int N, int M,
-         std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<T,N> _arr_ew_div(const arr<T,N>& a, const arr<T,M>& b) {
-    arr<T,N> r; r._data = Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity())
-                          .cwiseQuotient(Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()));
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
-}
-template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
+// Plain element loops.  An operand may be an owning arr or a view; both expose
+// the same data()/capacity(), so one loop serves both — which is what the
+// former mapped-expression wrapper was for, minus the intermediate object.
+// Only defined for element types the arithmetic means something for.
+#define F2C_ARR_EW_BINOP(NAME, OP)                                            \
+    template<typename T, int N, int M,                                       \
+             std::enable_if_t<_is_array_elem_v<T>, int> = 0>                  \
+    inline arr<T,N> NAME(const arr<T,N>& a, const arr<T,M>& b) {              \
+        arr<T,N> r(a.dims());                                                 \
+        const int n = a.capacity();                                           \
+        const T* __restrict ap = a.data();                                    \
+        const T* __restrict bp = b.data();                                    \
+        T* __restrict rp = r.data();                                          \
+        for (int i = 0; i < n; ++i) rp[i] = ap[i] OP bp[i];                   \
+        return r;                                                             \
+    }
+F2C_ARR_EW_BINOP(_arr_ew_add, +)
+F2C_ARR_EW_BINOP(_arr_ew_sub, -)
+F2C_ARR_EW_BINOP(_arr_ew_mul, *)
+F2C_ARR_EW_BINOP(_arr_ew_div, /)
+#undef F2C_ARR_EW_BINOP
+
+template<typename T, int N, std::enable_if_t<_is_array_elem_v<T>, int> = 0>
 inline arr<T,N> _arr_ew_neg(const arr<T,N>& a) {
-    arr<T,N> r; r._data = -Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity());
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
+    arr<T,N> r(a.dims());
+    const int n = a.capacity();
+    const T* __restrict ap = a.data();
+    T* __restrict rp = r.data();
+    for (int i = 0; i < n; ++i) rp[i] = -ap[i];
+    return r;
 }
 
-// Scalar-array operators (arithmetic element types only)
-template<typename T, int N, typename S,
-         std::enable_if_t<_is_eigen_type_v<T> && (std::is_arithmetic_v<S> || std::is_same_v<S, T>), int> = 0>
-inline arr<T,N> operator+(const arr<T,N>& a, S s) {
-    arr<T,N> r;
-    r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() + static_cast<T>(s)).matrix();
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
-}
-template<typename T, int N, typename S,
-         std::enable_if_t<(std::is_arithmetic_v<S> || std::is_same_v<S, T>), int> = 0>
-inline arr<T,N> operator-(const arr<T,N>& a, S s) {
-    arr<T,N> r;
-    r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() - static_cast<T>(s)).matrix();
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
-}
-template<typename T, int N, typename S,
-         std::enable_if_t<(std::is_arithmetic_v<S> || std::is_same_v<S, T>), int> = 0>
-inline arr<T,N> operator*(const arr<T,N>& a, S s) {
-    arr<T,N> r;
-    r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() * static_cast<T>(s)).matrix();
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
-}
-template<typename T, int N, typename S,
-         std::enable_if_t<(std::is_arithmetic_v<S> || std::is_same_v<S, T>), int> = 0>
-inline arr<T,N> operator/(const arr<T,N>& a, S s) {
-    arr<T,N> r;
-    r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() / static_cast<T>(s)).matrix();
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
-}
+// Scalar-array operators (arithmetic element types only).  Same shape as the
+// binary ones: one loop over the backing store, written element by element.
+#define F2C_ARR_SCALAR_OP(OP)                                                 \
+    template<typename T, int N, typename S,                                   \
+             std::enable_if_t<_is_array_elem_v<T>                             \
+                 && (std::is_arithmetic_v<S> || std::is_same_v<S, T>),        \
+                 int> = 0>                                                    \
+    inline arr<T,N> operator OP(const arr<T,N>& a, S s) {                     \
+        arr<T,N> r(a.dims());                                                 \
+        const T sv = static_cast<T>(s);                                       \
+        const int n = a.capacity();                                           \
+        const T* __restrict ap = a.data();                                    \
+        T* __restrict rp = r.data();                                          \
+        for (int i = 0; i < n; ++i) rp[i] = ap[i] OP sv;                      \
+        return r;                                                             \
+    }
+F2C_ARR_SCALAR_OP(+)
+F2C_ARR_SCALAR_OP(-)
+F2C_ARR_SCALAR_OP(*)
+F2C_ARR_SCALAR_OP(/)
+#undef F2C_ARR_SCALAR_OP
 
 // Scalar on the LEFT.  ``std::is_arithmetic_v<S>`` excluded the COMPLEX
 // scalar, and Fortran's array-expression rules make `s * array` ordinary —
@@ -2728,112 +2789,64 @@ template<typename T, int N, typename S,
                           || std::is_same_v<S, T>, int> = 0>
 inline arr<T,N> operator*(S s, const arr<T,N>& a) { return a * static_cast<T>(s); }
 
-// Comparison operators return arr<f2c_l4, N> (arithmetic element types only)
-template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<f2c_l4, N> operator>(const arr<T,N>& a, const arr<T,N>& b) {
-    arr<f2c_l4, N> r;
-    r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array()
-              > Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()).array())
-              .template cast<f2c_l4>() * (-1);
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
-}
-template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<f2c_l4, N> operator<(const arr<T,N>& a, const arr<T,N>& b) {
-    arr<f2c_l4, N> r;
-    r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array()
-              < Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()).array())
-              .template cast<f2c_l4>() * (-1);
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
-}
-template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<f2c_l4, N> operator>=(const arr<T,N>& a, const arr<T,N>& b) {
-    arr<f2c_l4, N> r;
-    r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array()
-              >= Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()).array())
-              .template cast<f2c_l4>() * (-1);
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
-}
-template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<f2c_l4, N> operator<=(const arr<T,N>& a, const arr<T,N>& b) {
-    arr<f2c_l4, N> r;
-    r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array()
-              <= Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()).array())
-              .template cast<f2c_l4>() * (-1);
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
-}
-template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<f2c_l4, N> operator==(const arr<T,N>& a, const arr<T,N>& b) {
-    arr<f2c_l4, N> r;
-    r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array()
-              == Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()).array())
-              .template cast<f2c_l4>() * (-1);
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
-}
-template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<f2c_l4, N> operator!=(const arr<T,N>& a, const arr<T,N>& b) {
-    arr<f2c_l4, N> r;
-    r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array()
-              != Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()).array())
-              .template cast<f2c_l4>() * (-1);
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
-}
+// Comparison operators return arr<f2c_l4, N>.  The true value must be the
+// TARGET COMPILER's canonical one, taken from F2C_LOGICAL_TRUE_4 — not a
+// spelled `-1`.  These six (and their scalar twins below) used to compute an
+// mapped bool array, cast it to f2c_l4 and multiply by a literal `-1`, which
+// is gfortran's false and ifort's true; the reference compiler here is
+// gfortran, whose .TRUE. is 1 (`transfer(.true.,0_4)`).  Same class of defect
+// the f2c_l4 constructors and `associated`/`allocated` below already fixed.
+#define F2C_ARR_CMP_OP(OP)                                                    \
+    template<typename T, int N, std::enable_if_t<_is_array_elem_v<T>, int> = 0>\
+    inline arr<f2c_l4, N> operator OP(const arr<T,N>& a, const arr<T,N>& b) {  \
+        arr<f2c_l4, N> r(a.dims());                                            \
+        const int n = a.capacity();                                            \
+        const T* __restrict ap = a.data();                                     \
+        const T* __restrict bp = b.data();                                     \
+        f2c_l4* __restrict rp = r.data();                                      \
+        for (int i = 0; i < n; ++i)                                            \
+            rp[i] = f2c_l4((ap[i] OP bp[i]) ? F2C_LOGICAL_TRUE_4 : 0);         \
+        return r;                                                              \
+    }
+F2C_ARR_CMP_OP(>)
+F2C_ARR_CMP_OP(<)
+F2C_ARR_CMP_OP(>=)
+F2C_ARR_CMP_OP(<=)
+F2C_ARR_CMP_OP(==)
+F2C_ARR_CMP_OP(!=)
+#undef F2C_ARR_CMP_OP
 
 // Scalar comparison (arithmetic element types only)
-template<typename T, int N, typename S,
-         std::enable_if_t<_is_eigen_type_v<T> && std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_l4, N> operator>(const arr<T,N>& a, S s) {
-    arr<f2c_l4, N> r;
-    r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() > static_cast<T>(s))
-              .template cast<f2c_l4>() * (-1);
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
-}
-template<typename T, int N, typename S,
-         std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_l4, N> operator<(const arr<T,N>& a, S s) {
-    arr<f2c_l4, N> r;
-    r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() < static_cast<T>(s))
-              .template cast<f2c_l4>() * (-1);
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
-}
+#define F2C_ARR_CMP_SCALAR_OP(OP)                                             \
+    template<typename T, int N, typename S,                                   \
+             std::enable_if_t<_is_array_elem_v<T>                             \
+                              && std::is_arithmetic_v<S>, int> = 0>            \
+    inline arr<f2c_l4, N> operator OP(const arr<T,N>& a, S s) {                \
+        arr<f2c_l4, N> r(a.dims());                                            \
+        const T sv = static_cast<T>(s);                                        \
+        const int n = a.capacity();                                            \
+        const T* __restrict ap = a.data();                                     \
+        f2c_l4* __restrict rp = r.data();                                      \
+        for (int i = 0; i < n; ++i)                                            \
+            rp[i] = f2c_l4((ap[i] OP sv) ? F2C_LOGICAL_TRUE_4 : 0);            \
+        return r;                                                              \
+    }
+F2C_ARR_CMP_SCALAR_OP(>)
+F2C_ARR_CMP_SCALAR_OP(<)
+F2C_ARR_CMP_SCALAR_OP(>=)
+F2C_ARR_CMP_SCALAR_OP(<=)
+F2C_ARR_CMP_SCALAR_OP(==)
+F2C_ARR_CMP_SCALAR_OP(!=)
+#undef F2C_ARR_CMP_SCALAR_OP
+
+// Scalar on the left is the same comparison with the operands swapped, which
+// is why `s > a` is `a < s`: swapping the operands swaps the relation.
 template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
 inline arr<f2c_l4, N> operator>(S s, const arr<T,N>& a) { return a < static_cast<T>(s); }
 template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
 inline arr<f2c_l4, N> operator<(S s, const arr<T,N>& a) { return a > static_cast<T>(s); }
-
-template<typename T, int N, typename S,
-         std::enable_if_t<_is_eigen_type_v<T> && std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_l4, N> operator>=(const arr<T,N>& a, S s) {
-    arr<f2c_l4, N> r;
-    r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() >= static_cast<T>(s))
-              .template cast<f2c_l4>() * (-1);
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
-}
-template<typename T, int N, typename S,
-         std::enable_if_t<_is_eigen_type_v<T> && std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_l4, N> operator<=(const arr<T,N>& a, S s) {
-    arr<f2c_l4, N> r;
-    r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() <= static_cast<T>(s))
-              .template cast<f2c_l4>() * (-1);
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
-}
-template<typename T, int N, typename S,
-         std::enable_if_t<_is_eigen_type_v<T> && std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_l4, N> operator==(const arr<T,N>& a, S s) {
-    arr<f2c_l4, N> r;
-    r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() == static_cast<T>(s))
-              .template cast<f2c_l4>() * (-1);
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
-}
-template<typename T, int N, typename S,
-         std::enable_if_t<_is_eigen_type_v<T> && std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_l4, N> operator!=(const arr<T,N>& a, S s) {
-    arr<f2c_l4, N> r;
-    r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() != static_cast<T>(s))
-              .template cast<f2c_l4>() * (-1);
-    r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
-}
 template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
 inline arr<f2c_l4, N> operator>=(S s, const arr<T,N>& a) { return a <= static_cast<T>(s); }
@@ -3281,14 +3294,14 @@ inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
 }
 
 // ── fixed_arr: inline-storage fixed-size array for SAVE locals ──
-// A file-static f2c::arr stores its data in a heap Eigen::Matrix, so for a
+// A file-static f2c::arr stores its data in heap storage, so for a
 // static object g++ cannot keep the data pointer in registers (a store could
 // modify the object) — every element access reloads the object's members.
 // Measured 13.2G vs 3.45G instr on the NASTRAN scattered-access pattern
 // (3.8x).  fixed_arr stores elements INLINE (std::array member) so the base
 // is compile-time known → plain-C speed.  Mirrors the f2c::arr surface
 // generated code uses on SAVE arrays.  NOT for views/COMMON-overlay arrays
-// (those need f2c::arr's _view_ptr/Eigen owning) — only for fixed-size owning
+// (those need f2c::arr's _view_ptr/owning) — only for fixed-size owning
 // file-scope SAVE locals.
 template<typename T, int N>
 struct fixed_arr {
@@ -3660,6 +3673,22 @@ public:
     // such a counter, 4.2ms walking both).
     arr<T, 1> to_arr() const {
         arr<T, 1> r(_count());
+        // A section of an UNASSOCIATED array materializes empty instead of
+        // walking it.  Reading through an unassociated pointer is undefined in
+        // Fortran too, so any value here is as good as another — but a walk is
+        // not: the base pointer is null, the flattened offsets are whatever the
+        // subscripts computed, and dereferencing null is a SIGSEGV.
+        //
+        // Not hypothetical: tests/e2e_single/sizeRev.f declares a Cray pointer,
+        // never assigns it, and slices it.  The generated code is
+        // `sfdamvect1.set_ptr((f2c_r8*)(intptr_t)0, {3, 10, 0})` followed by
+        // `uvect0({1,3}) = sfdamvect1({1,3}, icut, md)` with both scalar
+        // subscripts 0 — offsets of -33 into a null base.  That program used to
+        // survive only because its whole computation is dead (uvect0 is never
+        // used) and g++ >= -O2 deleted the loop; at -O0 and -O1 it segfaulted.
+        // Changing the array's storage moved it off the deletable path, and the
+        // test then crashed at every level.
+        if (_p == nullptr) return r;
         int dstep[R];
         int acc = 1;
         for (int d = 0; d < R; ++d) { dstep[d] = acc; acc *= _cnt[d]; }

@@ -1585,7 +1585,7 @@ inline std::string first_printf_spec(const char* fmt) {
 
 // ── Traits for type detection ─────────────────────────────────
 template<typename U> struct is_common_arr : std::false_type {};
-// New Eigen-based array types
+// The array types
 template<typename U, int N> struct is_common_arr<f2c::arr<U, N>> : std::true_type {};
 
 // ``is_common_ref`` is defined in common.h, beside the ``common_ref`` wrapper
@@ -3525,7 +3525,7 @@ struct write_builder {
         return *this;
     }
 
-    // ── operator, for f2c::arr (unified Eigen-based array type, owns or view) ──
+    // ── operator, for f2c::arr (unified array type, owns or view) ──
     template<typename T, int N>
     write_builder& operator,(const f2c::arr<T, N>& arr) {
         if (!fp || _suppressed) return *this;
@@ -5137,7 +5137,7 @@ struct sprintf_builder {
         return *this;
     }
 
-    // ── operator, for f2c::arr (unified Eigen-based array type) ──
+    // ── operator, for f2c::arr (unified array type) ──
     template<typename T, int D>
     sprintf_builder& operator,(const f2c::arr<T, D>& arr) {
         for (int _i = 0; _i < arr.capacity(); ++_i) {

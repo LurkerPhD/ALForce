@@ -3,7 +3,7 @@
 A body-local array whose shape is a compile-time fact *may* be declared as
 the inline-storage ``f2c::farrs`` instead of the owning ``f2c::arr`` —
 ``farrs`` holds its elements inline, so a declaration allocates nothing,
-where ``arr`` holds an Eigen ``Dynamic`` matrix and mallocs/frees on every
+where ``arr`` holds heap storage and mallocs/frees on every
 construction.  That is the whole cost of the NASTRAN ``cdcomp``/``cloop``
 idiom, where ``cloop``/``cxloop`` are called ~200K times per deck
 (``tests/perf/perf_small_local_arr.f``: 4.64ms -> 1.70ms per run).

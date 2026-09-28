@@ -43,7 +43,7 @@ set_target_properties(f2c_gap_unit5_fortran_cpp_stream_cpp PROPERTIES
 target_include_directories(f2c_gap_unit5_fortran_cpp_stream_cpp PRIVATE
     "${GEN_DIR}" "${F2C_PROJ_ROOT}/src"
 )
-target_link_libraries(f2c_gap_unit5_fortran_cpp_stream_cpp PRIVATE m stdc++)
+target_link_libraries(f2c_gap_unit5_fortran_cpp_stream_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 
 # Input file for unit 5 — lives under build/<test>/data/ (NOT gen/) so that
 # _prune_gen_dirs (which rmtree's gen/<test>/ when a single test runs) never

@@ -69,7 +69,7 @@ parse.json (dict AST)
 | ` ├─ equiv_hir.py` | EQUIVALENCE alias generation |
 | ` └─ entry_hir.py` | ENTRY point lowering (incl. shared label code) |
 | `src/abi/` | ABI adaptation (calling conventions, name mangling, types) |
-| `src/runtime/` | Header-only C++ runtime (20 headers, incl. Eigen3) |
+| `src/runtime/` | Header-only C++ runtime (20 headers; MATMUL has a CBLAS path and a portable kernel) |
 | `src/steps/` | S1–S7 pipeline step scripts |
 | `src/diagnostics.py` | Unified diagnostic system |
 | `src/symbol_table.py` | Symbol table (legacy, being replaced by HIR symbols) |

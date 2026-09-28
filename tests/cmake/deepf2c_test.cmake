@@ -9,6 +9,7 @@
 #   f2c_<name>_<FC>    — Fortran reference executable
 #   f2c_<name>_convert — Pipeline (Fortran → C++), creates .cpp + .h
 #   f2c_<name>_cpp     — C++ executable (uses add_executable with GENERATED sources)
+
 #
 # Dependency chain (Ninja tracks these automatically):
 #   .f ──→ convert ──→ .cpp ──→ compile ──→ exe ──→ ctest diff
@@ -98,6 +99,97 @@ macro(deepf2c_setup)
     # Project root
     get_filename_component(_ROOT "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
     set(F2C_PROJ_ROOT "${_ROOT}" CACHE INTERNAL "" FORCE)
+
+# ── BLAS for the runtime's MATMUL ───────────────────────────────────────────
+# f2c::matmul dispatches REAL*4/REAL*8/COMPLEX*8/COMPLEX*16 to the CBLAS
+# entry points and uses a portable kernel for every other element type.  Only
+# a translation unit that actually calls MATMUL has an undefined cblas_*
+# reference, so linking the library unconditionally is harmless for the tests
+# that do not (the linker drops it).
+#
+# The library is VENDORED (`3rd/openblas/`, OpenBLAS 0.3.34, BSD-3) rather
+# than taken from the system: the generated code's numerics are compared
+# against a reference, so the BLAS version is part of the measurement and must
+# not drift with the machine.
+# rpath is spelled ABSOLUTELY, not as $ORIGIN: a test executable is written
+# several directories below the project root, so $ORIGIN would not reach it.
+set(F2C_BLAS_DIR "${F2C_PROJ_ROOT}/3rd/openblas/lib")
+if(EXISTS "${F2C_BLAS_DIR}/libopenblas.so" AND FC_COMPILER MATCHES "gfortran")
+    # Handed to the GENERATED-CODE targets only, never to a reference, and only
+    # in a gfortran configuration.
+    #
+    # (1) Not to a reference.  The reference executable is where the goldens
+    #     come from, and OpenBLAS also exports `dgemm_`; were it on that link
+    #     line it could displace a corpus's own BLAS.  --as-needed (gfortran's
+    #     default) drops an unused library, so that looked harmless — but it is
+    #     not universal, and ifort keeps it.  So the BLAS goes on each _cpp
+    #     target's own target_link_libraries, including the 205 files that set
+    #     LINKER_LANGUAGE Fortran (a CMAKE_CXX_STANDARD_LIBRARIES would miss
+    #     those).
+    #
+    # (2) gfortran configurations only, and this is the load-bearing part.
+    #     The vendored OpenBLAS is a gfortran build: its DT_NEEDED lists
+    #     `libgfortran.so.5`.  Linking it into an IFORT-linked program puts
+    #     Intel's Fortran runtime and GNU's in the same process at once, and
+    #     they both own Fortran I/O units.  Measured: the i*_ifort builds of
+    #     gap_unit5_fortran_cpp_stream and gap_unformatted_reopen_lost failed
+    #     with "End of file" / "severe (104): incorrect POSITION= specifier"
+    #     the moment the BLAS joined their link line — while the same tests
+    #     passed under gfortran, where --as-needed drops the unused library
+    #     before it is ever loaded.
+    #
+    #     So an ifort build keeps the portable kernel for MATMUL: the same
+    #     results, lower throughput, and no second Fortran runtime.  Guarded by
+    #     tests/unit/test_no_reference_binary_links_the_blas.py.
+    set(F2C_BLAS_LINK "${F2C_BLAS_DIR}/libopenblas.so")
+    set(F2C_BLAS_LINK_FLAGS
+        "${F2C_BLAS_DIR}/libopenblas.so" "-Wl,-rpath,${F2C_BLAS_DIR}")
+    set(F2C_BLAS_DEFS "")
+else()
+    # No vendored BLAS, or an ifort configuration: every element type takes
+    # the portable kernel.  Same results, lower throughput — never a build
+    # failure — but ONLY because F2C_NO_BLAS travels with the missing link.
+    # The define is what makes the runtime dispatch to its portable kernel
+    # instead of emitting a `cblas_dgemm` call nothing would resolve; gating
+    # the link without gating the call is precisely the state that produced
+    # 10 CPP_BUILD_FAILs per ifort configuration (call_matmul_para,
+    # gap_matvec, matmul, matmul_real, matmul_complex, array_intrinsics,
+    # gap_matmul_slice_view, gap_matmul_module_array_rhs and the two
+    # gap_row_partial_slice_assign cases).
+    set(F2C_BLAS_LINK "")
+    set(F2C_BLAS_LINK_FLAGS "")
+    set(F2C_BLAS_DEFS "F2C_NO_BLAS")
+    if(NOT EXISTS "${F2C_BLAS_DIR}/libopenblas.so")
+        message(STATUS "deepf2c: no BLAS at ${F2C_BLAS_DIR}; MATMUL uses the portable kernel")
+    else()
+        message(STATUS "deepf2c: ${FC_COMPILER} links no BLAS (it is a gfortran build); MATMUL uses the portable kernel")
+    endif()
+endif()
+
+# ── The define must reach EVERY generated-code TU, not just the targets ─────
+# this file creates.  The e2e_multi tests build their own _cpp targets (they
+# call target_link_libraries themselves, which is why ${F2C_BLAS_LINK_FLAGS}
+# is spelled in 239 places), so a per-target definition here would cover only
+# the tests added through deepf2c_add_single/_generated and silently miss the
+# rest.  That is not hypothetical: it left
+# gap_matmul_module_array_rhs_variant building against CBLAS with no library
+# to resolve it, i.e. exactly the failure this define exists to prevent.
+#
+# Directory scope is inherited by subdirectories added after this macro runs,
+# and every e2e_multi subdirectory is added after it, so one statement covers
+# all of them — including tests that do not exist yet.  Guarded by
+# tests/unit/test_no_reference_binary_links_the_blas.py, which reads the
+# compile lines rather than trusting this comment.
+#
+# CXX-scoped: the portable-kernel dispatch is a property of the C++ runtime,
+# so the macro belongs on the generated C++ only.  An unqualified
+# add_compile_definitions would also spell it on every ifort/gfortran command
+# line, where nothing reads it.  Written as a generator expression rather than
+# target_compile_definitions because the e2e_multi tests create their own
+# targets.
+if(F2C_BLAS_DEFS)
+    add_compile_definitions($<$<COMPILE_LANGUAGE:CXX>:${F2C_BLAS_DEFS}>)
+endif()
 
     # Aggregate targets
     if(NOT TARGET all_fortran)
@@ -334,7 +426,9 @@ function(deepf2c_add_single NAME FORT_SRC)
     endif()
     target_include_directories(f2c_${NAME}_cpp PRIVATE
         "${F2C_PROJ_ROOT}/src")
-    target_link_libraries(f2c_${NAME}_cpp PRIVATE m)
+    target_link_libraries(f2c_${NAME}_cpp PRIVATE m ${F2C_BLAS_LINK_FLAGS})
+    target_compile_definitions(f2c_${NAME}_cpp PRIVATE ${F2C_BLAS_DEFS})
+
     add_dependencies(f2c_${NAME}_cpp f2c_${NAME}_convert)
     add_dependencies(all_cpp f2c_${NAME}_cpp)
 
@@ -584,7 +678,9 @@ function(deepf2c_add_generated NAME GENERATOR CHECKER)
     # via the configure, which is the control that test also pins.
     target_compile_options(f2c_${NAME}_cpp PRIVATE -O0)
     target_include_directories(f2c_${NAME}_cpp PRIVATE "${F2C_PROJ_ROOT}/src")
-    target_link_libraries(f2c_${NAME}_cpp PRIVATE m)
+    target_link_libraries(f2c_${NAME}_cpp PRIVATE m ${F2C_BLAS_LINK_FLAGS})
+    target_compile_definitions(f2c_${NAME}_cpp PRIVATE ${F2C_BLAS_DEFS})
+
     add_dependencies(f2c_${NAME}_cpp f2c_${NAME}_convert)
     add_dependencies(all_cpp f2c_${NAME}_cpp)
 

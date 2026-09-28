@@ -9,7 +9,8 @@
   "runtime_include": "/home/lurker/deepf2c/src",
   "corpus_root": "benchmarks/NASTRAN-95/source",
   "policy_flags": [
-    "-falign-functions=64"
+    "-falign-functions=64",
+    "-DF2C_NO_BLAS"
   ],
   "setup_script": "scripts_v2/util/corpus_setup/setup_nastran95.py",
   "include_dirs": [

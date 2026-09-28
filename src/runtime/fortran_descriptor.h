@@ -1078,7 +1078,7 @@ private:
         // and default-constructs f2c::arr members — the same unallocated
         // state native code produces.  Intrinsic element values are
         // undefined by Fortran, so arithmetic types keep malloc's untouched
-        // bytes — mirroring gfortran and f2c::arr's Eigen resize path,
+        // bytes — mirroring gfortran and f2c::arr's resize path,
         // which do not zero intrinsic arrays either.
         if constexpr (!std::is_arithmetic_v<T>) {
             T* first = static_cast<T*>(mem);
@@ -1198,7 +1198,7 @@ inline R len(const fortran_array<fstring<N>, Rank>&) {
 // temporary's data buffer — matching Fortran's actual-argument-temporary
 // semantics for an array expression (flang: expression bufferized into a
 // temporary before the call).
-template<typename T, int Rank, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
+template<typename T, int Rank, std::enable_if_t<_is_array_elem_v<T>, int> = 0>
 inline arr<T, Rank> operator-(const fortran_array<T, Rank>& a) {
     return -a.to_arr();
 }

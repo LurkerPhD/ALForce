@@ -603,7 +603,7 @@ src/
 │   ├── equiv_hir.py    EQUIVALENCE alias generation
 │   └── entry_hir.py    ENTRY point lowering
 ├── abi/                ABI adaptation (calling conventions, name mangling)
-├── runtime/            Header-only C++ runtime (incl. Eigen3)
+├── runtime/            Header-only C++ runtime (MATMUL has a CBLAS path + a portable kernel)
 └── steps/              S1–S7 pipeline step scripts
 
 scripts_v2/
@@ -632,7 +632,220 @@ tests/                  900+ test cases (.f/.f90 files + multi-file dirs)
 | `common_manager.h` | COMMON block memory |
 | `unit_manager.h` | I/O unit management |
 | `write.h` / `stop.h` / `io.h` | I/O statement implementations |
-| `eigen3/` | Bundled Eigen3 for linear algebra |
+| `array_intrinsics_v2.h` | `MATMUL`/`TRANSPOSE`; MATMUL has two kernels — a portable ikj loop (default) and a CBLAS path (`cblas_s/d/c/zgemm`) that `-DF2C_NO_BLAS` disables |
+
+### MATMUL: why the corpora do NOT link a BLAS
+
+`3rd/openblas/` is vendored and the e2e suite links it, but **the three corpora
+do not** — their configs carry `-DF2C_NO_BLAS` in `policy_flags`, so every
+element type takes the portable kernel. Measured on MYSTRAN (485 cases), same
+tree, only that flag changed:
+
+| MYSTRAN, all-C++ | result | CPU time |
+| --- | --- | --- |
+| OpenBLAS (`libopenblasp`, pthreads) | **FAIL — 23 DIFF** | **358.7s** |
+| portable kernel | **PASS — 485/485** | **52.8s** |
+
+(The 52.8s is before the storage fix described below; the same build measures
+51.1s afterwards. Either way the comparison is the same order — a threaded
+foreign BLAS is 6.8× slower *and* wrong.)
+
+#### The storage change also cost ~5%, and the fix was in the container
+
+Replacing `arr`'s `Eigen::Matrix` storage with `std::vector<T>` left the
+`_data.resize(s)` calls unchanged — but **the two containers do not mean the
+same thing by `resize`**. `Eigen::Matrix::resize` leaves a dynamic matrix's
+coefficients alone; `std::vector::resize` VALUE-initializes them, i.e. memsets.
+So every whole-array operator's temporary got zeroed pointlessly.
+
+Nothing caught it: Fortran does not promise a fresh array is zeroed, and the
+one path that needs zeros (a DATA initializer's unmentioned elements) fills
+them explicitly — so correctness stayed green. It showed up only as
+`__memset_avx512_unaligned_erms` at **2.2% of cycles** in a symbol profile, and
+as 47.9s -> 52.2s on MYSTRAN. `arr` now uses a `_no_init_allocator` whose
+`construct` default-initializes; cycles went 1.0855x -> **1.0519x** and
+instructions 1.0588x -> **1.0361x** against the Eigen baseline (a later
+`__restrict` fix took these to 1.0506x and 1.0323x, and replacing the container
+see the end state table below).
+
+#### Where MYSTRAN's remaining regression actually is, and why closing it cannot reach the line
+
+Fresh symbol-level attribution at the current revision (attributed +3.142e9 vs
+measured +3.109e9 instructions):
+
+| Δ(1e9 instr) | share | symbol |
+| --- | --- | --- |
+| +1.275 | 41% | `std::vector<double, _no_init_allocator<double>>::_M_default_append` |
+| +0.653 | 21% | `elmoff_` |
+| +0.448 | 14% | `operator new(unsigned long)` |
+| +0.409 | 13% | `f2c::operator+<fortran_array<double,2>::slice_view<2>, arrs_section_scalar_op<...>>` |
+| +0.393 | 13% | `mitc4_covariant_strain_direct_interpolation_::{lambda}` |
+| +0.238 | 8% | `mitc_transform_b_` |
+
+`elmoff_`'s generated source is byte-identical between the two builds, so its
++0.653e9 is a SYMPTOM of the runtime change inlining into it, not a separate
+cause — read the table as "the owning path" (the first three rows, ~55%) plus
+"section arithmetic" (the last three).
+
+**Three hypotheses about the owning path were refuted by measurement. Do not
+re-try these; each cost a rebuild to kill.**
+
+1. "Make `construct` truly empty for a trivially default-constructible `T` and
+   the compiler will delete the loop" — FALSE, and now measured on the corpus,
+   not just in a probe: instructions ratio stayed at **1.0330** (identical to
+   the digit) and wall-clock at 50.484s. Disassembling both variants side by
+   side shows no difference either; `double`'s loop is already gone. **The
+   1.275e9 charged to `_M_default_append` is NOT a removable construct loop**,
+   whatever else it is.
+2. "Give `arr`'s copy constructor a memcpy fast path instead of letting
+   `std::vector` copy through the allocator's per-element `construct`" —
+   implemented and KEPT (it is worth ~0.005 on wall-clock, 1.047 -> 1.042) but
+   it did not move instructions at all (1.0322 -> 1.0330, inside noise). The
+   path is real; it is not where the 41% is charged.
+3. **"Most of the delta is `_M_default_append`, so a container change can
+   reclaim it" — also wrong, and this one matters most.** `f2c::array<T,N>` IS
+   `arr<T,N>` (pinned by `static_assert` in `array_dispatch.h`), and the
+   generated code of `elmoff_` uses `f2c::array<f2c_r8,2>` twelve times. Its
+   instructions rose **5x** while its source stayed byte-identical and its
+   symbol grew only 4.5% (0x79cf -> 0x7f46) — so that growth is an inlined
+   owning construction, and the same is true of the section-arithmetic group
+   (`operator+<slice_view,...>` calls `_arr_ew_add`, which constructs an
+   `arr`). **The owning path is therefore spread across most of the table, not
+   55% of it, and the earlier 55/40 split in this document was wrong.**
+
+**The arithmetic is why this stopped.** Zeroing the `_M_default_append` term
+entirely would leave ~**1.025** — still outside the 1.02 line — because the
+section-arithmetic group (~40%) is unaffected by anything done to the
+container. Closing that needs expression templates for the section operators,
+so that `sec * a / b` keeps one fused walk instead of materializing per
+operator; that is a new runtime layer, and it is the only remaining lever.
+#### A raw-buffer storage was implemented, measured, and REJECTED
+
+`arr`'s storage still is `std::vector<T, _no_init_allocator<T>>`. A raw buffer
+(`_buf<T>`, exposing the same subset so no call site changed) was built to
+remove `_M_default_append`'s per-element `construct` loop, which
+libstdc++ keeps only for `std::allocator`. It did what it was for — MYSTRAN's
+instruction ratio went 1.0361 -> 1.0166 — but it is **a net loss across the
+corpora**, so it is not in the tree:
+
+| corpus | archived | with `_buf` | ratio |
+| --- | --- | --- | --- |
+| MYSTRAN | 48.614s | 49.44s | 1.017 |
+| **NASTRAN** | **3.059s** | **4.22-4.30s** | **1.39** |
+
+NASTRAN's loss is not the copy path (adding a `memcpy` fast path for trivially
+copyable `T` did not move it) and its whole 132-case benchmark executes only
+~40e6 instructions, so it is not where a per-element loop could matter. Two
+things about it are worth keeping:
+
+* **`resize` must grow only when the CAPACITY runs out.** A first version
+  reallocated on every size change; that crashed **every one of the 485
+  MYSTRAN cases** with SIGSEGV inside an unrelated `std::string` routine — the
+  heap-corruption signature of a stale pointer written through, because `arr`
+  hands out `_p`/view pointers into this buffer and a shrink moved the storage
+  out from under them. std::vector's shrink keeps the address; so must any
+  replacement.
+* The decision to stop was made on the corpus A/B, not on the instruction
+  count that looked good. Trading 39% of one corpus for 2 points of another is
+  not a fix.
+
+**A NOTE ON THE 39%**: it is NOT explained by `_M_default_append`. A raw buffer
+with the same capacity-tracking semantics isolates that term, and removing it
+still left NASTRAN at 4.29s. It is the same order as the 31.5% layout effect
+documented under "Global 64-byte function alignment" — a different object type
+changes inlining and function placement everywhere. Until someone measures
+which one it is, treat "NASTRAN regressed under `_buf`" as the fact and the
+mechanism as open.
+
+The residue is not layout luck — instructions really rose 3.2%, and a symbol-level
+attribution over a full MYSTRAN deck accounts for the delta almost exactly
+(+3.490e9 attributed vs +3.486e9 measured at the pre-`__restrict` revision):
+
+| Δ(1e9 instr) | symbol |
+| --- | --- |
+| +1.090 | `std::vector<double, _no_init_allocator<double>>::_M_default_append` |
+| +0.657 | `elmoff_` |
+| +0.595 | `f2c::operator+<fortran_array<double,2>::slice_view<2>, arrs_section_scalar_op<...>>` |
+| +0.544 | `mitc_transform_b_` |
+| +0.516 | `mitc4_covariant_strain_direct_interpolation_::{lambda}` |
+| +0.470 | `operator new(unsigned long)` |
+| −0.974 | `dgemv_` |
+
+Neither build shows a matmul kernel above 0.03% — this is not MATMUL.
+
+#### `__restrict` on the element-wise loops is required, and `-fno-strict-aliasing` is why
+
+The whole-array operators were rewritten as plain element loops
+(`rp[i] = ap[i] OP bp[i]`). Under the project's mandatory
+`-fno-strict-aliasing` (the `void*` ABI needs it) the compiler may not assume the
+destination does not alias an operand, so the naive form compiles to **scalar**
+`movsd`/`addsd`. Holding the three pointers in `__restrict` locals restores
+`movupd`/`addpd` — verified by disassembling both forms side by side. The
+promise is true by construction: `r` is an owning array this operator just
+allocated.
+
+That is worth 0.37e9 instructions on MYSTRAN (instructions ratio
+1.0361 -> **1.0323**). There is no `restrict` where the operand IS the
+destination (the accumulators' `to_arr()`), and none should be added.
+
+**The `_M_default_append` term is a defect of `_no_init_allocator` itself**, and it
+is worth knowing before anyone tries to reclaim it: libstdc++ keeps its bulk
+`__uninitialized_default_n` path only for `std::allocator`, so ANY custom
+allocator drives `vector::resize` through a per-element `construct` loop. Ours is
+a no-op per element, but the loop still executes — 1.09e9 instructions of doing
+nothing. `arr(dims)` resizes an empty vector, so every owning construction takes
+the growing path and runs that loop once. The disassembly has no fill
+instructions left, so this is purely the loop's own overhead.
+
+**Do not read that as "replace the container and the regression goes away."**
+Removing the loop entirely would leave ~1.021x instructions, and the cycle ratio
+only ~1.023x — still at the 1.02 line, not under it. The rest is the algebra: the
+`operator+<slice_view, ...>`, `mitc_transform_b_` and `mitc4_covariant_strain...`
+terms are the section-arithmetic hot paths, where the eager element-wise operators
+do not get Eigen's expression fusion (previously Eigen hoisted `capacity()` and
+`.data()` out of the loop and let `mitc4` see the operands). Recovering that means
+expression templates, which is a layer in its own right, not a container swap.
+
+**Measured end state on MYSTRAN** (alternating same-session A/B, non-overlapping);
+NASTRAN and LAPACK are unaffected and sit at 0.993 and 0.998:
+
+| | cycles:u ratio | instructions:u ratio |
+| --- | --- | --- |
+| before the zero-fill fix | 1.0855 | 1.0588 |
+| after the zero-fill fix | 1.0519 | 1.0361 |
+| after `__restrict` (current, = the accepted state) | **1.0506** | **1.0323** |
+
+Wall-clock on the same deck, alternating same-session A/B: 47.85-48.04s
+(Eigen) vs 50.21-50.34s, i.e. **1.047**. `__restrict` is the last change that
+is a strict win on every corpus; everything past it was measured and either
+reverted or not attempted.
+
+Three independent findings, each with its own minimal reproduction:
+
+1. **The matmul code is not wrong.** `cblas_dgemm` agrees with gfortran's
+   `MATMUL` to 1.9e-16 on a reduced case; the portable ikj loop agrees
+   exactly. The old `Eigen` path and both new ones are all acceptable
+   arithmetic.
+2. **It is FMA, not threading.** `OPENBLAS_NUM_THREADS=1/2/4` gives byte-identical
+   output (so "the threaded build is nondeterministic" is FALSE — it was
+   retracted). `OPENBLAS_CORETYPE=PRESCOTT` (SSE2, no FMA) → PASS;
+   `HASWELL` (FMA) → FAIL. The golden comes from gfortran's `MATMUL` running
+   scalar baseline x86-64 arithmetic; a fused multiply-add rounds once where
+   the golden rounds twice, and an ill-conditioned deck amplifies that to ~5%.
+   **A third cause remains**: `NAS S30 3 digit exponent 1` fails under every
+   core type, so FMA does not explain all 23.
+3. **A threaded BLAS is the wrong default here.** MYSTRAN calls BLAS from its
+   own serial loops and ships `SET_BLAS_THREADS(1)` to cap the fan-out — but
+   that routine is a **no-op** unless `MYSTRAN_USE_OPENBLAS` was defined at
+   configure time, and MYSTRAN's own build links Reference-LAPACK. Its source
+   comment states the contract: "the routine is a no-op" for any unrecognised
+   provider, and warns that per-call thread fan-out "actually slows the solver
+   down". Linking a threaded OpenBLAS next to it violates that contract, which
+   is exactly the 6.8× above.
+
+So MATMUL is correct and in-tree; what must not happen is putting a **foreign
+BLAS** on a corpus's link line. The e2e suite's use of the vendored library is
+for speed only and is what the `tests/perf/` ratios are measured against.
 
 ### Test System
 

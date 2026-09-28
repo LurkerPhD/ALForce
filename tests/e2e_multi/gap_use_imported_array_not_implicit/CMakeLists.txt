@@ -12,7 +12,7 @@ set_target_properties(f2c_gap_use_imported_array_not_implicit_cpp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}" LINKER_LANGUAGE Fortran)
 target_include_directories(f2c_gap_use_imported_array_not_implicit_cpp PRIVATE
     "${GEN_DIR}" "${F2C_PROJ_ROOT}/src")
-target_link_libraries(f2c_gap_use_imported_array_not_implicit_cpp PRIVATE m stdc++)
+target_link_libraries(f2c_gap_use_imported_array_not_implicit_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 add_dependencies(all_fortran f2c_gap_use_imported_array_not_implicit_${FC_COMPILER})
 add_dependencies(all_cpp f2c_gap_use_imported_array_not_implicit_cpp)
 add_test(NAME "gap_use_imported_array_not_implicit"

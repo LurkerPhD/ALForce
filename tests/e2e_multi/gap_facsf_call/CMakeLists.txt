@@ -64,7 +64,7 @@ set_target_properties(f2c_gap_facsf_call_cpp PROPERTIES
 target_include_directories(f2c_gap_facsf_call_cpp PRIVATE
     "${GEN_DIR}" "${F2C_PROJ_ROOT}/src"
 )
-target_link_libraries(f2c_gap_facsf_call_cpp PRIVATE m)
+target_link_libraries(f2c_gap_facsf_call_cpp PRIVATE m ${F2C_BLAS_LINK_FLAGS})
 
 # Wire into parent aggregate targets
 add_dependencies(all_fortran  f2c_gap_facsf_call_${FC_COMPILER})

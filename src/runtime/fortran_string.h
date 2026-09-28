@@ -1632,6 +1632,20 @@ inline R index(const fstring_view& s, char c, bool back = false) {
     return 0;
 }
 
+// Overload: a SUBSTRING PROXY as the needle (e.g. INDEX(S, A(i:i)) — the
+// converted per-character loop TO_UPPER generates).  Without it the proxy
+// converts to std::string through its operator, AND the haystack is built as
+// one more std::string — two heap allocations per call, inside a loop that
+// runs once per output character.  Route both sides through the
+// length-delimited const char* overload instead.
+template<typename R = f2c_i4, typename S>
+inline R index(const fstring_view& s, const substr_proxy<S>& sub, bool back = false) {
+    const size_t n = sub.size();
+    if (n == 0) return 1;                                  // empty needle → 1
+    if (n == 1) return index<R>(s, sub.data()[0], back);    // hot case: no alloc
+    return index<R>(s, sub.str().c_str(), back);
+}
+
 // Overload: std::string + fixed string (e.g. a CHARACTER(1) arg).  A bare
 // ``fstring<N>::data()`` is NOT NUL-terminated, so the const char* overload
 // above would strlen() past the buffer and read garbage — INDEX then misses
@@ -1656,6 +1670,18 @@ inline R index(const fstring_view& s, const fstring<N>& sub, bool back = false) 
 template<typename R = f2c_i4>
 inline R index(const fstring_view& s, const std::string& sub, bool back = false) {
     return index(s, sub.c_str(), back);
+}
+
+// Overload: fstring<N> + substring proxy (e.g. INDEX(LOW, IN_TEXT(i:i)) —
+// the converted per-character loop TO_UPPER generates, with a fixed literal
+// as the haystack).  Same reasoning as the fstring_view overload above; this
+// spelling is the one that actually binds for a fixed-length haystack.
+template<typename R = f2c_i4, size_t N, typename S>
+inline R index(const fstring<N>& s, const substr_proxy<S>& sub, bool back = false) {
+    const size_t n = sub.size();
+    if (n == 0) return 1;                                   // empty needle → 1
+    if (n == 1) return index<R>(s, sub.data()[0], back);     // hot case: no alloc
+    return index<R>(s, sub.str().c_str(), back);
 }
 
 // Overload: fstring<N> + std::string (substring result, e.g. s(i:j))

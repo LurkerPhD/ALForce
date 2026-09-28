@@ -15,7 +15,9 @@ per-consumer string re-writing.
 """
 
 from __future__ import annotations
-from typing import Callable, List, Optional, Set, Tuple
+import ast
+import re
+from typing import Any, Callable, List, Optional, Set, Tuple
 
 from src.hir.nodes import HirArrayRef, HirDim, HirExpr, HirLiteral
 from src.symbol_table import ScopedSymbolTable
@@ -326,6 +328,75 @@ def _lit_to_str(expr: HirLiteral) -> Optional[str]:
     return None
 
 
+def fold_const_extent(s: str) -> str:
+    """Fold a constant integer extent expression to its value.
+
+    An upper bound spelled as an expression reaches here as a string —
+    ``B(6,6*8,4)`` renders ``"6 * 8"``, which MYSTRAN's MITC_ADD_TO_B
+    declares verbatim.  That is a compile-time constant precisely when it
+    names nothing, and while it stays a string every consumer is told the
+    shape is a RUNTIME fact: the dummy binds as the runtime-extent
+    ``f2c::arr`` instead of the folding ``farrs_view``, and each element
+    access recomputes the whole index in a per-dimension loop.
+
+    Measured: ``tests/perf/perf_elem_dummy_update.f`` 6.70x, and on the
+    corpus routine itself 83 instructions against gfortran's 22 — gfortran
+    hoists the index and vectorizes, g++ does neither.
+
+    Only ``+ - *`` over integer literals and parentheses is folded.  ``/``
+    and ``**`` are left alone deliberately: Fortran truncates integer
+    division toward zero where Python floors it, and ``**`` can be spelled
+    with the same characters as multiplication — folding either would invent
+    a divergence rather than remove one.
+    """
+    if not isinstance(s, str):
+        return s
+    t = s.strip()
+    if not t or '**' in t or not re.fullmatch(r'[0-9+\-*() ]+', t):
+        return s
+    v = _eval_int_const(t)
+    return str(v) if v is not None else s
+
+
+def _eval_int_const(t: str) -> Optional[int]:
+    """Evaluate ``+ - *`` over integer literals, or None.
+
+    Deliberately not ``eval``/``ast.literal_eval``: the string is already
+    restricted to that character set, and walking the three operators that
+    set allows is both narrower than either and immune to whatever the
+    expression could otherwise mean.  ``ast.literal_eval`` would also reject
+    ``6*8``, which is the case this exists for.
+    """
+    try:
+        node = ast.parse(t, mode='eval').body
+    except SyntaxError:
+        return None
+
+    def ev(n: Any) -> Optional[int]:
+        if isinstance(n, ast.Constant):
+            return n.value if isinstance(n.value, int) \
+                and not isinstance(n.value, bool) else None
+        if isinstance(n, ast.BinOp):
+            a, b = ev(n.left), ev(n.right)
+            if a is None or b is None:
+                return None
+            if isinstance(n.op, ast.Add):
+                return a + b
+            if isinstance(n.op, ast.Sub):
+                return a - b
+            if isinstance(n.op, ast.Mult):
+                return a * b
+            return None
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.UAdd, ast.USub)):
+            v = ev(n.operand)
+            if v is None:
+                return None
+            return v if isinstance(n.op, ast.UAdd) else -v
+        return None
+
+    return ev(node)
+
+
 def array_layout(dimensions: List[HirDim], gs: Optional[ScopedSymbolTable]
                  ) -> Tuple[List[str], List[str], bool, bool]:
     """Compute a CppArrayType layout from a ``HirDim`` list.
@@ -391,4 +462,5 @@ def array_layout(dimensions: List[HirDim], gs: Optional[ScopedSymbolTable]
         else:
             extents.append("0")
         lower_bounds.append(lb_str)
-    return extents, lower_bounds, is_assumed, is_assumed_shape
+    return ([fold_const_extent(e) for e in extents], lower_bounds,
+            is_assumed, is_assumed_shape)

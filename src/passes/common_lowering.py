@@ -20,6 +20,7 @@ from __future__ import annotations
 from typing import Dict, List, Any, Set, Optional
 
 from src.symbol_table import ScopedSymbolTable, HirSymbol
+from src.hir.dim_expr import fold_const_extent
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.nodes import CppCommonBlock, CppCommonMember
 from src.cpp_ir.cpp_types import (
@@ -318,11 +319,11 @@ class CommonLoweringPass(Pass):
                 if isinstance(d[-1], (int, float)):
                     return int(d[-1])
                 if isinstance(d[-1], str):
-                    return d[-1]  # symbolic dim_expr
+                    return fold_const_extent(d[-1])
         if isinstance(d, (int, float)):
             return int(d)
         if isinstance(d, str):
-            return d
+            return fold_const_extent(d)
         return 1
 
     @staticmethod

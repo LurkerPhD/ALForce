@@ -2640,8 +2640,28 @@ class LowerToCppIRPass(Pass):
             child_body.insert(0, CppVarDecl(
                 name=ret_var, type=child_ret, init="{0}"))
 
-        child_params = self._child_lambda_params(child_hu, ctx)
-        # A freshly built context: ``finalize_params`` reads it against the
+        # -fno-automatic gives EVERY local object of a procedure static
+        # storage, and a CONTAINS child is a procedure in its own right —
+        # gfortran places a contained `REAL(8) :: TMP(3)` in .bss, exactly as
+        # it does for a top-level unit's local.  The child lowers to a lambda,
+        # so its declarations are plain function-locals unless marked here,
+        # and each call constructs and destroys them (one heap allocation per
+        # array per call).  Source: MYSTRAN's MITC4_COVARIANT_STRAIN_
+        # DIRECT_INTERPOLATION, whose ADD_TERM_M / ADD_TERM_B declare
+        # DUMDRS(3) / DUMA(3) / DUMB(3).
+        #
+        # The save mark is already set on the child's symbols
+        # (save_param_pass recurses through HirUnit.contains), so this only
+        # applies it.  Both exclusions mirror the top-level rule exactly, and
+        # for the same reasons: an AUTOMATIC array (non-constant extent) is
+        # not SAVE'd by gfortran either, and a deferred-length CHARACTER
+        # object needs the lbound normalisation the static path does not
+        # emit.  Marking those static would deviate from the reference for a
+        # gain gfortran itself does not take.
+        if flags_for_file(ctx, child_hu.file_id or '').fno_automatic:
+            self._mark_child_locals_static(child_hu, child_body, ctx)
+
+        child_params = self._child_lambda_params(child_hu, ctx)        # A freshly built context: ``finalize_params`` reads it against the
         # CHILD unit that is current right now (``_enter_child_context``
         # switched to it above), so a cached context from the host unit must
         # not be served here.
@@ -2663,6 +2683,45 @@ class LowerToCppIRPass(Pass):
             return_type=ret_type if not is_void_cpp_type(ret_type) else None,
         )
         return c_name, lambda_node
+
+    def _mark_child_locals_static(self, child_hu: Any,
+                                  child_body: List[CppStatement],
+                                  ctx: PassContext) -> None:
+        """Give a CONTAINS child's SAVE'd locals static storage.
+
+        The child is emitted as a lambda, so its declarations are in
+        ``child_body``; a name is eligible when the symbol table says the
+        child's own symbol is SAVE (``-fno-automatic`` marks every unit-local
+        SAVE, and save_param_pass recurses into ``HirUnit.contains``) and the
+        array is not automatic — the same two authorities the top-level rule
+        reads (`is_save`, `_extent_is_constant`), so the two paths cannot
+        disagree about which locals a procedure's storage covers.
+        """
+        from src.cpp_ir.cpp_types import CppArrayType as _CAT
+
+        param_names = {p.name.lower() for p in child_hu.params if p.name}
+        unit_key = (child_hu.file_id, child_hu.name.lower())
+        use_imported = set((ctx.module_use_map or {}).get(unit_key, []))
+        use_imported |= set((ctx.external_module_use or {}).get(
+            unit_key, {}).keys())
+        gs = ctx.global_symbols
+        for s in child_body:
+            if not isinstance(s, CppVarDecl) or s.is_static:
+                continue
+            name = s.name.lower()
+            if name in param_names or name in use_imported:
+                continue
+            sym = gs.get(name)
+            if sym is None or not getattr(sym, 'is_save', False):
+                continue
+            if sym.is_common or sym.is_external or sym.is_parameter:
+                continue
+            if _is_deferred_char_object(s.type, sym):
+                continue
+            if isinstance(s.type, _CAT) and s.type.extents \
+                    and not _extent_is_constant(s.type.extents, ctx):
+                continue
+            s.is_static = True
 
     def _enter_child_context(self, child_hu: Any, ctx: PassContext) -> None:
         """Switch the lowering context to a CONTAINS child subprogram."""

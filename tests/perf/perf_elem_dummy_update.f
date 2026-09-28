@@ -50,10 +50,17 @@ C can be reproduced outside the corpus and then attacked.
       END
 
       SUBROUTINE MITC_ADD_TO_B(B, POINT, COL, SCALAR, TENSOR)
-C     Verbatim body shape of MYSTRAN Source/EMG/EMG4/MITC_ADD_TO_B.f90.
+C     Verbatim body AND intent attributes of MYSTRAN
+C     Source/EMG/EMG4/MITC_ADD_TO_B.f90: the three scalars are INTENT(IN)
+C     there, which is what makes binding them by value safe — a callee
+C     cannot write an INTENT(IN) actual (the standard forbids passing one to
+C     a definable dummy), so no write-scan is needed for correctness.
       IMPLICIT NONE
-      INTEGER POINT, COL
-      REAL*8 B(6,6*8,4), TENSOR(3,3), SCALAR
+      INTEGER, INTENT(IN) :: POINT
+      INTEGER, INTENT(IN) :: COL
+      REAL*8, INTENT(IN)  :: SCALAR
+      REAL*8, INTENT(IN)  :: TENSOR(3,3)
+      REAL*8, INTENT(INOUT) :: B(6,6*8,4)
 
       B(1,COL,POINT) = B(1,COL,POINT) + SCALAR * TENSOR(1,1)
       B(2,COL,POINT) = B(2,COL,POINT) + SCALAR * TENSOR(2,2)

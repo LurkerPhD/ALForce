@@ -173,11 +173,33 @@ def _emit_scalar_derefs(void_params: Iterable[CppParam],
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)
         safe_pname = _safe_param_name(p)
-        # INTENT(IN) params get a const-ref alias to enforce read-only contract.
-        _const = "const " if p.is_const else ""
-        deref_lines.append(
-            f"{_const}{cpp_type_name}& {safe_pname} "
-            f"= *static_cast<{cpp_type_name}*>({vname});")
+        # INTENT(IN) params get a const alias to enforce read-only contract.
+        #
+        # BY VALUE, not a reference, and the standard is what makes it safe
+        # rather than any scan of the body: Fortran forbids passing an
+        # INTENT(IN) actual to a definable dummy (F2018 15.5.2.4), so no
+        # callee — not this body, and not anything it forwards to — can write
+        # it.  A copy is therefore indistinguishable from the reference.
+        #
+        # It is a large win, not a micro-optimisation: as a reference into
+        # caller memory that a store through another dummy might alias (the
+        # project builds with -fno-strict-aliasing) the compiler must reload
+        # it at every statement.  Measured on
+        # tests/perf/perf_elem_dummy_update.f, mitc_add_to_b_ is 81
+        # instructions with 7 such reloads as a reference and 43 with 2 by
+        # value: 0.22s -> 0.11s, the 6.70x repro down to 1.10x.
+        #
+        # An earlier attempt gated this on a body scan for writes/address-
+        # takes and broke all 485 MYSTRAN decks; the scan was the wrong
+        # instrument.  INTENT is the declared contract and needs no scan.
+        if p.is_const:
+            deref_lines.append(
+                f"const {cpp_type_name} {safe_pname} "
+                f"= *static_cast<{cpp_type_name}*>({vname});")
+        else:
+            deref_lines.append(
+                f"{cpp_type_name}& {safe_pname} "
+                f"= *static_cast<{cpp_type_name}*>({vname});")
 
 
 def farrs_view_spec(cpp_type: Any) -> Optional[str]:

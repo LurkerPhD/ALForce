@@ -328,7 +328,14 @@ def _cmake_source_fp() -> list:
     exercises, and nothing else in the build graph notices, so the edit has
     to reach the build through this fingerprint (which forces a reconfigure)
     rather than through a file mtime.
+
+    Memoized like ``_runtime_fp``: the result cache asks for this per test
+    per config (thousands of calls), and the answer cannot change within a
+    run.
     """
+    global _CMAKE_SOURCE_FP
+    if _CMAKE_SOURCE_FP is not None:
+        return [_CMAKE_SOURCE_FP]
     import hashlib
     h = hashlib.sha256()
     files = (sorted(TEST_DIR.glob('*.txt'))
@@ -339,7 +346,8 @@ def _cmake_source_fp() -> list:
     for f in files:
         h.update(f.name.encode())
         h.update(f.read_bytes())
-    return [h.hexdigest()]
+    _CMAKE_SOURCE_FP = h.hexdigest()
+    return [_CMAKE_SOURCE_FP]
 
 
 def _resolve_jobs(jobs: int | None = None) -> int:
@@ -1384,6 +1392,7 @@ def _load_cached_unit(name: str) -> RunResult | None:
 
 _COMPILER_ID: str | None = None
 _RUNTIME_FP: str | None = None
+_CMAKE_SOURCE_FP: str | None = None
 
 
 def _md5_text(text: str) -> str:
@@ -1437,8 +1446,21 @@ def _gen_artifacts(build_dir: Path, name: str) -> list[Path]:
 
 def _cpp_set_fingerprint(test: str, fc: str, int8: bool) -> str:
     """Fingerprint for e2e tests: test source content + generated artifact
-    set + runtime headers + compiler.  A missing artifact set (never
-    converted) yields a marker that can never match a saved cache."""
+    set + runtime headers + compiler + build flags.  A missing artifact set
+    (never converted) yields a marker that can never match a saved cache.
+
+    The build flags are in here because they decide the OUTCOME while
+    leaving every other input identical.  Dropping ``-fno-strict-aliasing``
+    from ``tests/CMakeLists.txt`` changes no source and no generated
+    artifact — the .cpp is byte-identical — yet flips a type-punning test
+    from PASS to DIFF (``gap_strict_aliasing_type_pun_through_void_ptr``).
+    Without a flags component the cached PASS survives the edit, the test
+    is never re-run, and the run reports green for a build that was never
+    made.  ``_cmake_source_fp`` is the digest of exactly the files that
+    carry those flags (tests/CMakeLists.txt + tests/cmake/*), so it is the
+    same authority the configure fingerprint uses — one answer, two
+    consumers (AGENTS.md rule 8), not a second list to keep in sync.
+    """
     build_dir = _build_dir(fc, int8)
     srcs = find_sources(test)
     parts = [
@@ -1447,6 +1469,7 @@ def _cpp_set_fingerprint(test: str, fc: str, int8: bool) -> str:
         _md5_files(_gen_artifacts(build_dir, test)),
         _runtime_fp(),
         compiler_id(),
+        _cmake_source_fp()[0],  # the build flags: same inputs, different .o
     ]
     if not _gen_artifacts(build_dir, test):
         return 'MISSING-ARTIFACTS'  # never matches a saved fingerprint

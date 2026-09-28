@@ -164,6 +164,11 @@ class LowerContext:
     # function and collide (audit round 5).
     do_trip_counter: int = 0
 
+    # Local-accumulator temporaries for the element self-accumulation
+    # peephole (stmt_hir._hoist_element_accumulator).  Same pass-level
+    # harvest/seed discipline as do_trip_counter.
+    accumulator_counter: int = 0
+
     # ── SELECT CASE if-chain temporaries ──
     # Snapshot of the pass-level _f2c_sw_val_<n> counter
     # (LowerToCppIRPass._temp_select_counter).  A FIXED name is wrong for the

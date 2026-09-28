@@ -587,6 +587,7 @@ class LowerToCppIRPass(Pass):
         self._temp_do_trip_counter: int = 0
         self._temp_char_ret_counter: int = 0
         self._temp_select_counter: int = 0
+        self._temp_accumulator_counter: int = 0
         # file_id -> the ABI symbols of the procedures that file defines.
         # Built once per run (lazily, on the first file lowered) for the
         # COMMON/procedure name-collision opt-out; see
@@ -618,6 +619,7 @@ class LowerToCppIRPass(Pass):
             self._temp_do_trip_counter = self._lctx_cache.do_trip_counter
             self._temp_char_ret_counter = self._lctx_cache.char_ret_temp_counter
             self._temp_select_counter = self._lctx_cache.select_counter
+            self._temp_accumulator_counter = self._lctx_cache.accumulator_counter
 
     def _invalidate_lctx(self) -> None:
         """Discard the per-unit LowerContext cache.
@@ -785,6 +787,7 @@ class LowerToCppIRPass(Pass):
             do_trip_counter=self._temp_do_trip_counter,
             char_ret_temp_counter=self._temp_char_ret_counter,
             select_counter=self._temp_select_counter,
+            accumulator_counter=self._temp_accumulator_counter,
         )
 
     def _current_unit_equiv_groups(self, ctx_pass: PassContext) -> List[list]:

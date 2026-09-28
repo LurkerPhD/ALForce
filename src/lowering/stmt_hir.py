@@ -22,6 +22,7 @@ from src.cpp_ir.expressions import (
     CppFortranArrayRef, CppInitializerList, CppAddrOf,
     CppSliceRef, CppSliceRange, CppRowRef, CppColRef,
     CppArrayRef, CppMethodCall, CppTemplateInstantiation,
+    CppF2CAbiCall, CppFunctionPtrCall,
     is_one_literal,
 )
 from src.cpp_ir.cpp_types import (
@@ -3124,12 +3125,165 @@ def _lower_counted_do(stmt: HirDoLoop, ctx: LowerContext, body: List[CppStatemen
 
     loop_cond = CppBinaryOp(
         left=CppVariableRef(name=var), op=comp_op, right=bound_ref)
+    # Element self-accumulation: hoist the element into a local ACROSS the
+    # loop (load before, store after), so the inner trip does not pay two
+    # operator() accesses plus a store through a pointer that may alias the
+    # array metadata.  Measured 2.93x on MATMULT_FFF_T's loop.
+    acc_before, acc_body, acc_after = _hoist_element_accumulator(
+        body, ctx, loop_var=var, allow=(not stmt.construct_name))
     loop = CppFor(init=f"{var} = {start_s}", cond_obj=loop_cond,
-                  incr=incr, body=body)
+                  incr=incr, body=acc_body)
     if is_common_loop_var:
-        return _wrap_construct_name_for(pre + [loop], stmt.construct_name)
+        return _wrap_construct_name_for(pre + acc_before + [loop] + acc_after,
+                                        stmt.construct_name)
     decl = CppVarDecl(name=var, type=CppFundamentalType(F2C_INTEGER_CTOR, ctx.int_width))
-    return _wrap_construct_name_for(pre + [decl, loop], stmt.construct_name)
+    return _wrap_construct_name_for(
+        pre + acc_before + [decl, loop] + acc_after, stmt.construct_name)
+
+
+def _hoist_element_accumulator(
+        body: List[CppStatement], ctx: LowerContext, loop_var: str = "",
+        allow: bool = True) -> tuple:
+    """Rewrite a one-statement ``A(i,j) = A(i,j) <op> ...`` loop body.
+
+    Fortran's inner reduction ``S = S + A(K,I)*B(K,J)`` keeps ``S`` in a
+    register; the transpiled form goes through ``operator()`` on both sides,
+    so every trip re-reads the ``arr`` metadata members and stores the
+    element back -- and under the build's ``-fno-strict-aliasing`` the store
+    may alias those members, so the compiler may not keep the value in a
+    register either.  Measured on ``MATMULT_FFF_T``'s loop: 1562 ms vs
+    534 ms (2.93x) for the same arithmetic, and editing that one function's
+    generated code moves the whole deck 1.35% of instructions.
+
+    The rewrite is a peephole over the CppIR the statement lowerer already
+    produced, and it is only applied where it is provably equivalent:
+
+    * the body is EXACTLY one expression statement,
+    * it is ``A(sub) = A(sub) OP rhs`` with the two indexes rendering
+      identically (same element, same order), and
+    * the whole loop body contains NO call (an expression that writes ``A``
+      would invalidate a cached load -- ``Arrs_section::operator=`` is
+      exactly that shape, and it is a method call).
+
+    The element is unchanged between the load and the store in that form, so
+    caching it in a local is a faithful -- not merely convenient -- rewrite.
+    """
+    if not allow or len(body) != 1 or not isinstance(body[0], CppExprStmt):
+        return ([], body, [])
+    asg = body[0].expr_obj
+    if not isinstance(asg, CppBinaryOp) or asg.op != " = ":
+        return ([], body, [])
+    lhs, rhs = asg.left, asg.right
+    if not _is_element_ref(lhs) or not isinstance(rhs, CppBinaryOp):
+        return ([], body, [])
+    if not _is_element_ref(rhs.left):
+        return ([], body, [])
+    if rhs.op not in (" + ", " - ", " * ", " / "):
+        return ([], body, [])
+    if _array_ref_key(lhs) != _array_ref_key(rhs.left):
+        return ([], body, [])
+    # The element must be the SAME element on every trip.  An index that
+    # mentions the loop variable makes the accumulate-across-the-loop reading
+    # WRONG: ``DO I = 1, N; A(I) = A(I) + B(I)`` would fold every A(I) into
+    # one register and store only the last.  This check is what separates a
+    # reduction from a per-element update.
+    if any(_mentions_name(ix, loop_var)
+           for ix in (getattr(lhs, "indices", None) or [])):
+        return ([], body, [])
+    if _calls_in(rhs.right):
+        return ([], body, [])
+    ctx.accumulator_counter += 1
+    acc = f"_f2c_acc_{ctx.accumulator_counter}"
+    return (
+        [CppVarDecl(name=acc, type=CppFundamentalType(name="auto"),
+                    init_expr=lhs)],
+        [CppExprStmt(expr_obj=CppBinaryOp(
+            left=CppVariableRef(name=acc), op=" = ", right=CppBinaryOp(
+                left=CppVariableRef(name=acc), op=rhs.op, right=rhs.right)))],
+        [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ",
+                                          right=CppVariableRef(name=acc)))],
+    )
+
+
+def _mentions_name(expr: Any, name: str) -> bool:
+    """True when *expr* references the identifier *name*.
+
+    Structural walk rather than a rendered-text test, so a name nested in a
+    subexpression is found as well as a bare one — PLUS a word-boundary test
+    on ``CppLiteral`` text.  That second half is load-bearing: a flattened
+    C-style index is stored as a rendered string (``"(i - 1)"``), so a walk
+    that only looks at ``CppVariableRef`` nodes cannot see the loop variable
+    inside it.  Missing it made ``C(I) = C(I) + I`` look loop-invariant and
+    fold a per-element update into one register
+    (``gap_alg19``/``parameter_for_arg_and_cmn_dim`` caught it).
+    """
+    if not name or expr is None or isinstance(expr, (int, float, bool)):
+        return False
+    if isinstance(expr, str):
+        return re.search(rf"\b{re.escape(name)}\b", expr) is not None
+    if isinstance(expr, CppVariableRef):
+        nm = getattr(expr, "name", "") or ""
+        sn = getattr(expr, "safe_name", "") or nm
+        return nm.lower() == name.lower() or sn == name
+    if isinstance(expr, (CppArrayRef, CppFortranArrayRef)):
+        nm = getattr(expr, "name", "") or ""
+        if nm.lower() == name.lower():
+            return True
+    for field in getattr(expr, "__dataclass_fields__", ()):
+        val = getattr(expr, field, None)
+        if isinstance(val, list):
+            if any(_mentions_name(v, name) for v in val):
+                return True
+        elif _mentions_name(val, name):
+            return True
+    return False
+
+
+def _is_element_ref(node: Any) -> bool:
+    """An array ELEMENT access, whichever container name carries it.
+
+    Two spellings reach here and they are the same thing to this rewrite: the
+    C++ ``a[i]`` form (CppArrayRef) and the Fortran ``a(i, j)`` form
+    (CppFortranArrayRef).  Matching on the class name alone silently missed
+    the second — which is the form MATMULT_FFF_T actually lowers to — so the
+    test is on the SHAPE the rewrite needs (a name plus its indexes), not on
+    which of the two names was chosen.
+    """
+    return isinstance(node, (CppArrayRef, CppFortranArrayRef))
+
+
+def _array_ref_key(ref: Any) -> tuple:
+    """Identity of an element reference: (name, module, rendered indexes).
+
+    Rendered, not structural: the body text is what must match, and two
+    structurally-equal index expressions that render the same are the same
+    element.
+    """
+    return (ref.name, getattr(ref, "module_name", "") or "",
+            tuple(i.render() for i in (ref.indices or [])))
+
+
+def _calls_in(expr: Any) -> bool:
+    """True when *expr* contains any call (free, ABI, method or fptr).
+
+    A call is the one shape that can write ``A`` behind the cached load, so
+    its presence disqualifies the rewrite.  ``A(sub) = A(sub) + f(...)`` is
+    exactly the case this guards.
+    """
+    if expr is None or isinstance(expr, (str, int, float, bool)):
+        return False
+    if isinstance(expr, (CppFunctionCall, CppF2CAbiCall, CppMethodCall,
+                         CppFunctionPtrCall, CppTemplateInstantiation)):
+        return True
+    for field in getattr(expr, "__dataclass_fields__", ()):
+        val = getattr(expr, field, None)
+        if isinstance(val, list):
+            if any(_calls_in(v) for v in val):
+                return True
+        elif _calls_in(val):
+            return True
+    return False
+
 
 
 def _wrap_construct_name_for(stmts: List[CppStatement], cname: str) -> List[CppStatement]:

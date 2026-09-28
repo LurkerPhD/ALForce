@@ -50,6 +50,14 @@ open_action.txt
 *.dll
 *.a
 
+# ...except the vendored BLAS, which is a CHECKED-IN DEPENDENCY, not a build
+# artifact.  f2c::matmul calls its CBLAS entry points, and the generated code's
+# numerics are compared against a reference, so the BLAS version is part of the
+# measurement: it must not drift with whatever the machine happens to have
+# installed.  Without this negation the library would be absent from a fresh
+# clone and every built binary would silently fall back to the portable kernel.
+!3rd/openblas/lib/*.so*
+
 # ── Coverage / testing ──
 .coverage
 htmlcov/

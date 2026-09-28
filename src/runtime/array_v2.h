@@ -2146,53 +2146,66 @@ struct arr {
         return _col_section(j, lo, hi, 1);
     }
 
-    // Compound assignment (arithmetic types only)
+    // Compound assignment (arithmetic types only).
+    //
+    // These write THROUGH data() rather than through _data: `_data` is the
+    // owning std::vector and is empty for a non-owning view (where _view_ptr
+    // / _p points into the caller's storage).  Going through _p with
+    // capacity() covers both cases with one loop, and it is the form that
+    // keeps this a zero-temporary in-place walk -- the whole point of the
+    // operator (``A = A + B`` materialises B's result into a fresh arr
+    // before assigning it back; ``A += B`` does not).
+    //
+    // (Before: these called _data += o._data, which does not compile --
+    // std::vector has no operator+= -- so all four were dead code that no
+    // generated TU reached.  Lowering now emits them, which is what makes
+    // them live: see whole_array_self_accumulate_allocates.f.)
     template<typename U = T, std::enable_if_t<_is_array_elem_v<U>, int> = 0>
     arr& operator+=(const arr& o) {
-        if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] += o.data()[i]; }
-        else { _data += o._data; }
+        T* d = _p; const T* s = o.data(); const int n = capacity();
+        for (int i = 0; i < n; ++i) d[i] += s[i];
         return *this;
     }
     template<typename U = T, std::enable_if_t<_is_array_elem_v<U>, int> = 0>
     arr& operator-=(const arr& o) {
-        if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] -= o.data()[i]; }
-        else { _data -= o._data; }
+        T* d = _p; const T* s = o.data(); const int n = capacity();
+        for (int i = 0; i < n; ++i) d[i] -= s[i];
         return *this;
     }
     template<typename U = T, std::enable_if_t<_is_array_elem_v<U>, int> = 0>
     arr& operator*=(const arr& o) {
-        if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] *= o.data()[i]; }
-        else { _data = _data.cwiseProduct(o._data); }
+        T* d = _p; const T* s = o.data(); const int n = capacity();
+        for (int i = 0; i < n; ++i) d[i] *= s[i];
         return *this;
     }
     template<typename U = T, std::enable_if_t<_is_array_elem_v<U>, int> = 0>
     arr& operator/=(const arr& o) {
-        if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] /= o.data()[i]; }
-        else { _data = _data.cwiseQuotient(o._data); }
+        T* d = _p; const T* s = o.data(); const int n = capacity();
+        for (int i = 0; i < n; ++i) d[i] /= s[i];
         return *this;
     }
     template<typename U = T, std::enable_if_t<_is_array_elem_v<U>, int> = 0>
     arr& operator+=(U s) {
-        if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] += s; }
-        else { _data.array() += s; }
+        T* d = _p; const int n = capacity();
+        for (int i = 0; i < n; ++i) d[i] += s;
         return *this;
     }
     template<typename U = T, std::enable_if_t<_is_array_elem_v<U>, int> = 0>
     arr& operator-=(U s) {
-        if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] -= s; }
-        else { _data.array() -= s; }
+        T* d = _p; const int n = capacity();
+        for (int i = 0; i < n; ++i) d[i] -= s;
         return *this;
     }
     template<typename U = T, std::enable_if_t<_is_array_elem_v<U>, int> = 0>
     arr& operator*=(U s) {
-        if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] *= s; }
-        else { _data.array() *= s; }
+        T* d = _p; const int n = capacity();
+        for (int i = 0; i < n; ++i) d[i] *= s;
         return *this;
     }
     template<typename U = T, std::enable_if_t<_is_array_elem_v<U>, int> = 0>
     arr& operator/=(U s) {
-        if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] /= s; }
-        else { _data.array() /= s; }
+        T* d = _p; const int n = capacity();
+        for (int i = 0; i < n; ++i) d[i] /= s;
         return *this;
     }
 };
@@ -2528,6 +2541,20 @@ public:
     template<typename V,
              std::enable_if_t<!std::is_same_v<std::decay_t<V>, farrs_view>, int> = 0>
     farrs_view& operator=(const V& v) { _as_arr() = v; return *this; }
+
+    // Compound assignment forwards to arr, like every other non-element
+    // operation here: arr's loop is the one authority for the walk, so this
+    // type does not carry a second copy of it.  Without these, lowering a
+    // self-accumulate on a static-extent dummy (``A = A + B`` → ``A += B``)
+    // would not compile.
+    template<typename V>
+    farrs_view& operator+=(const V& v) { _as_arr() += v; return *this; }
+    template<typename V>
+    farrs_view& operator-=(const V& v) { _as_arr() -= v; return *this; }
+    template<typename V>
+    farrs_view& operator*=(const V& v) { _as_arr() *= v; return *this; }
+    template<typename V>
+    farrs_view& operator/=(const V& v) { _as_arr() /= v; return *this; }
 
     // ── Section notation, the same spelling as f2c::arr's family ───────
     // The arity must be spelled out because a braced-init-list is not

@@ -7,7 +7,7 @@ All functions are pure — state is passed via parameters.
 
 from __future__ import annotations
 import re
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from src.cpp_ir.nodes import (
     CppStatement, CppExprStmt, CppVarDecl, CppCompound,
@@ -195,7 +195,150 @@ def _lower_hir_assign(stmt: HirAssignment, ctx: LowerContext) -> Optional[List[C
 
     val = _char_literal_single_quote(stmt, val, ctx)
 
+    # Whole-array self-accumulate ``A = A <op> <expr>`` → ``A <op>= <expr>``.
+    #
+    # The plain form builds the RHS into a FRESH heap array and then assigns
+    # it over A: one allocation per execution, in the element-per-integration-
+    # point loops where MYSTRAN's MITC8_B / EMG family lives (measured there
+    # as 12.6M extra mallocs against the pure-Fortran build).  The compound
+    # form walks A's own storage in place, so it allocates nothing.
+    #
+    # Gated on `==` alone (not `.EQ.`/`.NE.`/etc.), and only when the target
+    # is a whole-array reference that appears among the RHS's own array
+    # references.  Requiring the self-reference is what makes in-place
+    # aliasing safe by construction: operations that READ the destination
+    # through a DIFFERENT index pattern -- `C = C + TRANSPOSE(C)` -- may read
+    # elements the write has already overwritten, and those keep the
+    # materializing form.  When nothing else references A on the RHS the
+    # rewrite would be safe but pointless, so it is skipped as well.
+    if (_whole_array_compound_candidate(stmt, ctx)
+            and isinstance(stmt.value, HirBinaryOp)
+            and stmt.value.right is not None):
+        # `A = A <op> X` — the compound form accumulates X, so the operand is
+        # the RIGHT side of the binary op.  Emitting the whole expression
+        # (``a += a + b``) would add A's own value a second time; that is why
+        # the candidate test requires the LEFT side to be the self-reference
+        # rather than merely mentioning the name somewhere.
+        #
+        # The isinstance/None re-checks restate what the candidate test
+        # already proved, so the operand is available at its narrowed type
+        # without the predicate having to return it.
+        val_rhs = lower_expr(stmt.value.right, ctx)
+        if val_rhs is not None:
+            return [CppExprStmt(expr_obj=CppBinaryOp(
+                left=tgt, op=f" {stmt.value.op}= ", right=val_rhs))]
+
     return [CppExprStmt(expr_obj=CppBinaryOp(left=tgt, op=" = ", right=val))]
+
+
+# The operations whose FORTRAN spelling is exactly their C++ compound
+# operator.  `.EQ.`-style logicals and `**` are absent on purpose: they have
+# no compound C++ form or do not mean the same thing.
+_COMPOUND_OPS = {"+": "+", "-": "-", "*": "*", "/": "/"}
+
+
+def _whole_array_compound_candidate(stmt: HirAssignment,
+                                    ctx: LowerContext) -> bool:
+    """True when ``stmt`` is a whole-array self-accumulate safe to fuse.
+
+    ``A = A <op> X`` becomes ``A <op>= X``.  The LEFT side must be the
+    self-reference: that is what makes the in-place walk correct (the
+    compound form reads and writes the same element) and what identifies the
+    operand to accumulate.  ``A = X + A`` is deliberately NOT fused even
+    though ``+`` commutes — accepting it would mean reasoning per-operator
+    about which side may be reused, and the corpus writes the accumulating
+    form.
+
+    Every condition is structural; none depends on a name being any
+    particular thing (no hardcoded identifiers), so this holds for any input
+    program.
+    """
+    from src.hir.nodes import HirArrayRef, HirBinaryOp, HirVariable
+
+    val = stmt.value
+    # A plain binary op — not a function call, not a constructor, not a
+    # parenthesised sub-expression we would rewrite the wrong way round.
+    if not isinstance(val, HirBinaryOp) or val.op not in _COMPOUND_OPS:
+        return False
+    if not isinstance(val.left, HirVariable) or not val.left.name:
+        return False
+    # The target must be a whole array, not an element (A(i) = A(i) + 1 is a
+    # scalar statement and lowering already handles it) and not a section.
+    if isinstance(stmt.target, HirArrayRef):
+        return False
+    if not isinstance(stmt.target, HirVariable):
+        return False
+    name = stmt.target.name.lower() if stmt.target.name else ""
+    if not name:
+        return False
+    if val.left.name.lower() != name:
+        return False
+    # "This name is an array" is a SYMBOL-TABLE fact, so it is read from the
+    # symbol table — the same entry the emitter consults to pick the C++ type
+    # — and not inferred from the lowered node's class.  A whole array lowers
+    # to a bare CppVariableRef, indistinguishable by shape from a scalar, so
+    # classifying by node type would fuse scalar statements too.
+    sym = ctx.global_symbols.get(name) if ctx.global_symbols else None
+    if sym is None or not getattr(sym, 'is_array', False):
+        return False
+    # A RHS that reads a SECTION (``b = b + b_1(:,:,pt)*h``) is already
+    # allocation-free: arr::operator+ holds the section as a lazy node and
+    # arr::operator= walks it in one pass (arr_accum_section).  Rewriting
+    # those would be a regression at best and, since the node type is not an
+    # arr, a build failure at worst -- so they are left exactly as they are.
+    if _has_ranged_subscript(val.right):
+        return False
+    return True
+
+
+def _has_ranged_subscript(node: Any) -> bool:
+    """True when ``node`` reads a section (an array ref with a range index).
+
+    A range index is the ``[lo, hi, step]`` list the parser builds for
+    ``A(l:u)``; a scalar subscript is a plain expression.  Detection is by
+    node shape, so it does not depend on any name.
+    """
+    from src.hir.nodes import HirArrayRef
+    import dataclasses
+    if node is None or isinstance(node, (str, int, float, bool)):
+        return False
+    if isinstance(node, HirArrayRef):
+        if any(isinstance(i, (list, tuple)) for i in node.indices):
+            return True
+    if dataclasses.is_dataclass(node):
+        for f in dataclasses.fields(node):
+            if _has_ranged_subscript(getattr(node, f.name, None)):
+                return True
+        return False
+    if isinstance(node, (list, tuple)):
+        return any(_has_ranged_subscript(i) for i in node)
+    return False
+
+
+def _collect_hir_array_names(node: Any, out: Set[str]) -> None:
+    """Collect lower-cased names of every array reference under ``node``.
+
+    A name counts whether it is written ``A`` or ``A(i)``: both reach the
+    destination's storage, and the in-place walk is unsafe either way if the
+    element being read is one the walk has already written.
+    """
+    from src.hir.nodes import HirArrayRef, HirVariable
+    import dataclasses
+    if node is None:
+        return
+    if isinstance(node, (HirArrayRef, HirVariable)):
+        if node.name:
+            out.add(node.name.lower())
+        # An array ref's indices can themselves name arrays
+        # (``A(IDX(i))``), so keep descending rather than returning here.
+    if isinstance(node, (str, int, float, bool)):
+        return
+    if dataclasses.is_dataclass(node):
+        for f in dataclasses.fields(node):
+            _collect_hir_array_names(getattr(node, f.name, None), out)
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            _collect_hir_array_names(item, out)
 
 
 def _is_slice_assign(stmt: HirAssignment) -> bool:

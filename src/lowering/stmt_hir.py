@@ -437,6 +437,29 @@ def _lower_module_array_whole_assign(
     # above returned, so the resolved type is the flat C-array shape.
     if not isinstance(cpp_type, CppArrayType):
         return None
+    # An explicit-shape module array with compile-time literals is declared
+    # ``f2c::array<..., f2c::ext<...>, f2c::own>`` (``farrs``) — inline
+    # storage that IS the flat column-major data the native Fortran object
+    # defines, but which carries the readable interface (``operator()``,
+    # ``operator=``, ``fill``).  Its whole-array statement therefore stays
+    # ONE statement, exactly as the descriptor branch above does; only a
+    # genuinely bare C array needs the explicit element loop below.  The
+    # declaration's authority decides, so this cannot disagree with the
+    # header about the symbol's type (``type_mapping.module_array_is_farrs``).
+    from src.type_mapping import module_array_is_farrs as _is_farrs_mod
+    if _is_farrs_mod(cpp_type):
+        tgt = CppVariableRef(name=name, module_name=module_name)
+        # A constructor list is a whole-array assignment like any other: the
+        # container takes a brace list directly (``xa = {1, 2, 3}``), so the
+        # one statement the Fortran wrote stays one statement.
+        if isinstance(val, CppInitializerList) and val.elements:
+            return [CppExprStmt(expr_obj=CppBinaryOp(left=tgt, op=" = ",
+                                                     right=val))]
+        if stmt.value is not None and _rhs_is_array_valued(stmt.value, ctx):
+            return [CppExprStmt(expr_obj=CppBinaryOp(left=tgt, op=" = ",
+                                                     right=val))]
+        return [CppExprStmt(expr_obj=CppMethodCall(
+            target=tgt, method="fill", args=[val]))]
     total = _flat_size_expr(cpp_type.extents)
     loop_var = "_f2c_wi"
     elem_target = CppArrayRef(
@@ -974,24 +997,31 @@ def _lower_nonstring_substring_assign(stmt: HirAssignment, tgt: HirSubstringRef,
         and isinstance(sym.cpp_type.element_type, _CppStrType2)
     )
     if is_char_arr:
-        # Character element array (e.g. character*1 x(*)): raw pointer
-        # from void* ABI — no .slice() available. Use element-wise
-        # for-loop with 0-based direct array access.
-        lhs_ref = CppArrayRef(
-            name=sname,
-            indices=[CppLiteral(value=f"({loop_var} - 1)")])
-        char_body: List[CppStatement] = [CppExprStmt(expr_obj=CppBinaryOp(
-            left=lhs_ref,
-            op=" = ",
-            right=val_expr))]
-        return [CppFor(
-            init=f"{default_int_type_name(ctx.int_width)} {loop_var} = {lo_s}",
-            cond_obj=CppBinaryOp(
-                left=CppVariableRef(name=loop_var),
-                op=" <= ",
-                right=CppLiteral(value=hi_s)),
-            incr=f"++{loop_var}",
-            body=char_body)]
+        # CHARACTER element array (``character*1 x(*)``): this was a
+        # character-by-character loop with a 0-based flat ``[]``, one
+        # element at a time.  A section write is not a per-character
+        # operation in Fortran — ``x(1:n) = 'Y'`` assigns the whole scalar
+        # to each ELEMENT — and the declaration carries that interface:
+        # ``f2c::array`` for a compile-time element length, ``f2c::fstrs_view``
+        # for a runtime one.  Both answer ``arr.slices(...)``, so the
+        # statement is ONE section assignment, written the way the Fortran
+        # wrote it.
+        #
+        # The loop it replaces was also the LAST producer of ``[i - 1]`` in
+        # generated code: ``x[(_lv - 1)] = "Y"`` (2 sites in MYSTRAN's
+        # OFP1/OFP2).  The runtime's 1-D ``slice(range)`` honours the
+        # section's bounds and broadcasts a scalar exactly as Fortran does
+        # (verified against gfortran on the same shape).
+        from src.lowering.expr_hir import _own_module_var_ref as _own_ref2
+        _oref = _own_ref2(sname, ctx)
+        _mod2 = _oref.module_name if _oref is not None else ""
+        _sym_elem = getattr(sym, 'cpp_type', None) if sym is not None else None
+        from src.cpp_ir.expressions import CppSliceRange as _CppSliceRange
+        _char_slice = CppSliceRef(
+            name=sname, module_name=_mod2,
+            slices=[_CppSliceRange(lo=lo_s, hi=hi_s)])
+        return [CppExprStmt(expr_obj=CppBinaryOp(
+            left=_char_slice, op=" = ", right=val_expr))]
     # Numeric array slice: resolve step (F3) + open-end upper bound (F4).
     lo_s, hi_s, step_s = _resolve_numeric_slice_bounds(tgt, sym, ctx,
                                                        lo_s, hi_s)
@@ -1009,8 +1039,27 @@ def _lower_nonstring_substring_assign(stmt: HirAssignment, tgt: HirSubstringRef,
     from src.hir.nodes import HirArrayConstructor, HirVariable as _HirVarStrided
     _strided_arr_rhs = (step_s is not None
                         and isinstance(stmt.value, _HirVarStrided))
+    # A SECTION RHS (``A(1:7:2) = A(2:8:2)``) is not a scalar either: the
+    # scalar loop below writes ONE element and would assign the whole
+    # ``slice_proxy`` to it — ``a(_lv_st) = a({2, 8, 2})``, which does not
+    # compile (``cannot convert 'slice_proxy' to 'int'``, pinned by
+    # gap_strided_section_to_section).  A strided section-to-section
+    # assignment already has an exact form one branch down — ``a({lo,hi,step})
+    # = <section>``, the runtime slice_proxy carrying both strides and
+    # pairing element k of one with element k of the other, in the same
+    # column-major positional order Fortran defines.  Excluded here so it
+    # reaches that form.  Only a RANGED reference is excluded: ``A(1:9:2) =
+    # A(5)`` has an element RHS and is a scalar broadcast, which this loop is
+    # for.
+    # ``A(2:8:2)`` reaches here as an ``HirSubstringRef`` whose ``end`` is the
+    # range's upper bound (``_has_ranged_subscript`` only recognizes the
+    # list-index spelling, so it does not answer this one).
+    _strided_sec_rhs = (step_s is not None
+                        and isinstance(stmt.value, HirSubstringRef)
+                        and getattr(stmt.value, 'end', None) is not None)
     if step_s is not None and not isinstance(
-            stmt.value, (HirArrayConstructor, _HirVarStrided)):
+            stmt.value, (HirArrayConstructor, _HirVarStrided)) \
+            and not _strided_sec_rhs:
         _sv = lower_expr(stmt.value, ctx)
         if _sv is None:
             return None
@@ -2228,24 +2277,26 @@ def _lower_array_slice_loops(tgt: HirArrayRef, range_indices: List[Any], stmt: H
                     ie = lower_expr(idx, ctx)
                     full_indices.append(
                         ie if ie is not None else CppLiteral(value="1"))
-        # Local owning f2c::arr const-extent numeric target → flat operator[] LHS.
-        # The fused loop writes one element per iteration (bm(1, _lv0) = ...).
-        # For a const-extent numeric local the 2-D variadic operator()'s
-        # index-computation loop reloads _dims/_lb per access (the a606e679 win
-        # on plain scalar refs) — but this section-write path builds CppFortranArrayRef
-        # directly, bypassing _use_cstyle_subscript, so it stays on operator().
-        # Emit the flat column-major [] deref for the same eligible shape.
-        from src.cpp_ir.cpp_types import CppArrayType as _CAT2
+        # The LHS form is the DECLARED TYPE's answer, through the ONE
+        # authority (``elem_form_of``) — the same function the plain
+        # subscript path asks, so a statement that writes one element and a
+        # statement that writes a section cannot disagree about how that
+        # element is spelled.  This used to re-derive the decision here
+        # (``_arr_extents_constant_nonzero`` + a numeric-element test), and
+        # the copy drifted: it kept the flat column-major ``[]`` on local
+        # arrays whose declarations had moved on, so ``EM2(:,:) = ZERO``
+        # still emitted ``em2[((_lv1-1))*((1)*(6))+((_lv0-1))]`` inside its
+        # loop.  A FLAT answer is only for the containers with no
+        # array-element ``operator()`` (bare C arrays, PARAMETER constants,
+        # the ``fstring_view`` slice ABI) — everything else takes the
+        # readable Fortran subscript, which is what ``full_indices`` is.
+        from src.lowering.expr_hir import elem_form_of as _elem_form, FLAT as _FLAT
         _t_sym = ctx.global_symbols.get(tgt_name)
         _t_cat = getattr(_t_sym, 'cpp_type', None) if _t_sym is not None else None
         _use_flat_lhs = (
             _t_sym is not None
-            and not (_t_sym.is_dummy or _t_sym.is_allocatable
-                     or _t_sym.is_f90_pointer or _t_sym.is_common
-                     or _t_sym.is_equivalence or _t_sym.is_parameter)
-            and isinstance(_t_cat, _CAT2)
-            and _arr_extents_constant_nonzero(_t_cat)
-            and _elem_is_numeric(_t_cat))
+            and isinstance(_t_cat, CppArrayType)
+            and _elem_form(_t_cat) == _FLAT)
         if _use_flat_lhs and isinstance(_t_cat, CppArrayType):
             # Flat column-major index: every dim (ranged → loop var, fixed →
             # its constant) adjusted by lb, then column-major flattened.

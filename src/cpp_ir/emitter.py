@@ -1641,7 +1641,30 @@ def _emit_global_var(gv: CppGlobalVar, lines: List[str]) -> None:
                    else ["1"] * len(gv_type.extents)))
             init_suffix = ""
             if gv.init and gv.init != "{0}":
-                init_suffix = f" = {gv.init}"
+                _iv = gv.init.strip()
+                if _iv.startswith("{"):
+                    init_suffix = f" = {gv.init}"
+                else:
+                    # A SCALAR initializer in a declaration sets EVERY element
+                    # (``INTEGER :: W(0:9) = 0``); the list form is a
+                    # per-element run.  ``farrs`` has inline storage
+                    # (``T _buf[N]{}``) and no scalar constructor, so the two
+                    # cannot be spelled the same way.  Zero is exactly what
+                    # value-initialization already gives, so it needs no
+                    # suffix; any other scalar is repeated over the shape.
+                    # The extents are literal digits here — every producer
+                    # folds a constant expression before the type reaches
+                    # CppIR, and ``module_array_is_farrs`` only takes this
+                    # path when they all fold to a positive integer — so this
+                    # needs no folding of its own (``cpp_ir`` may not import
+                    # ``hir``, where the folding authority lives).
+                    if _iv in ("0", "0.0", "0D0", "0d0", ".FALSE.", "false"):
+                        init_suffix = ""
+                    else:
+                        _n = 1
+                        for _e in gv_type.extents:
+                            _n *= int(str(_e).strip())
+                        init_suffix = " = {" + ", ".join([_iv] * _n) + "}"
             lines.append(
                 f"{prefix}{farrs_type_name(emit_type(gv_type.element_type), _spec_d)} "
                 f"{_global_var_name(gv)}{init_suffix};")

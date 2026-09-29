@@ -422,7 +422,18 @@ class CppF2CAbiCall(CppExpression):
 
 @dataclass
 class CppArrayRef(CppNamedBase):
-    """Array element reference: name[index].
+    """Array element reference — ``name(i, j)`` for an array that HAS
+    ``operator()``, ``name[i]`` for the containers that do not.
+
+    The converted source is the user-facing interface and carries no explicit
+    ``operator[]`` (author's rule, 2026-09-29) — EXCEPT where the container has
+    no array-element ``operator()`` to call.  That exception is not a
+    judgment call made here: it is the declared type's, stated by
+    ``expr_hir.elem_form_of`` (``OP_CALL`` vs ``FLAT``) and carried on
+    ``elem_form``.  The one live case is a CHARACTER array, whose element is
+    an ``fstring_view``: ``operator[]`` yields the element VIEW while
+    ``operator()`` yields a bare ``char&``, so ``()`` is not merely
+    unreadable there, it is a type error (R92 regression line).
 
     ``module_name`` set → the base renders as the Fortran-mangled module
     symbol ``F2C_ABI_MODULE(mod, name)`` (external-module array stored as
@@ -431,12 +442,24 @@ class CppArrayRef(CppNamedBase):
     name: str = ""
     module_name: str = ""                # parent module (non-empty → F2C_ABI_MODULE)
     indices: List[CppExpression] = field(default_factory=list)
+    # "" / OP_CALL → parentheses; FLAT → brackets (see the class docstring).
+    elem_form: str = ""
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
         idx_strs = [i.render(emit_type) for i in self.indices]
-        # Flatten colon indices: [lo, hi] → "lo, hi" for multi-dim
-        # See transformer._transform_array_ref for Fortran→C index logic
         base = self._named_base(self.name)
+        # Brackets are this node's historical and default form: ``CppArrayRef``
+        # is the FLAT subscript (a bare C array, a pointer, or a container with
+        # no array-element ``operator()``).  A site that KNOWS the base carries
+        # ``operator()`` says so by setting ``elem_form`` from the declared
+        # type's answer (``expr_hir.elem_form_of`` -> ``OP_CALL``); only then is
+        # the readable ``a(i, j)`` emitted.  Defaulting the other way turned
+        # every flat site into a call, which is a type error for the one
+        # container where the two forms genuinely differ (an assumed-size
+        # CHARACTER array's ``fstring_view``: ``[i]`` is the element view,
+        # ``operator()(i)`` a bare ``char&``).
+        if self.elem_form == OP_CALL:
+            return f"{base}({', '.join(idx_strs)})"
         return f"{base}[{', '.join(idx_strs)}]"
 
 
@@ -783,7 +806,19 @@ class CppSubstringWrite(CppNamedBase):
         prefix = base
         if self.indices:
             idx_strs = [idx.render(emit_type) for idx in self.indices]
-            if self.fortran_style_indices or len(self.indices) > 1:
+            if self.elem_form == FLAT and not self.flat_0based_indices:
+                # Base has no array-element operator() (an assumed-size
+                # CHARACTER array dummy is an f2c::fstring_view, whose ``[i]``
+                # is the 0-based element access while ``operator()(i)`` is a
+                # 1-based CHARACTER index returning ``char``) — the exact
+                # mirror of CppSubstringRef's branch, because both key on the
+                # same field with the same value.  This is tested FIRST: the
+                # declared type's answer outranks the positional fallbacks
+                # below, which is what keeps a read and a write of one element
+                # on one spelling.
+                _lb = self.raw_array_lb or "1"
+                prefix = f"{base}[({idx_strs[0]}) - {_lb}]"
+            elif self.fortran_style_indices or len(self.indices) > 1:
                 # native-Fortran descriptor (1-based operator()) / multi-dim
                 # character array element: the runtime wrappers only expose
                 # `operator()` here.
@@ -793,13 +828,6 @@ class CppSubstringWrite(CppNamedBase):
                 # flattened the multi-dim indices into one 0-based
                 # column-major subscript — use it as-is.
                 prefix = f"{base}[{idx_strs[0]}]"
-            elif self.elem_form == FLAT:
-                # Base has no operator() (assumed-size dummy / fixed-size
-                # member / external-module explicit-shape storage) — the exact
-                # mirror of CppSubstringRef's branch, because both key on the
-                # same field with the same value.
-                _lb = self.raw_array_lb or "1"
-                prefix = f"{base}[({idx_strs[0]}) - {_lb}]"
             else:
                 # 1D character array element.  The runtime ``arr<T,N>``
                 # carries its lower bound and its operator() subtracts it, so

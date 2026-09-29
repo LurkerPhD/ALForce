@@ -527,6 +527,18 @@ def fstring_view_type_name() -> str:
     return "f2c::fstring_view"
 
 
+def fstrs_view_type_name() -> str:
+    """C++ runtime type name for a CHARACTER array of runtime element length.
+
+    ``CHARACTER(LEN=*) :: JCARD(10)`` and ``CHARACTER(LEN=MWLEN) :: WORDS(N)``
+    are a flat char buffer plus a hidden *element* length; this is the view
+    that turns that pair back into a 1-based ``jcard(i)``.  Distinct from
+    ``fstring_view`` (a single CHARACTER, no element subscript) and from
+    ``farrs_view`` (whose element stride is a compile-time constant).
+    """
+    return "f2c::fstrs_view"
+
+
 def f2c_len_type_name() -> str:
     """C++ runtime type name for a Fortran CHARACTER length slot."""
     return "f2c_i4"  # a CHARACTER length parameter is a small integer

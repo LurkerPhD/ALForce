@@ -1454,11 +1454,12 @@ class LowerToCppIRPass(Pass):
             # ``void*`` address, one copy per file).
             emit_type = ptype
             if isinstance(ptype, CppArrayType) and ptype.extents:
+                from src.type_mapping import _array_shape_is_compile_time as _shape_ct
                 emit_type = CppArrayType(
                     element_type=ptype.element_type,
                     extents=list(ptype.extents),
                     lower_bounds=list(ptype.lower_bounds),
-                    is_c_array=True,
+                    is_c_array=not _shape_ct(ptype),
                     is_assumed_size=ptype.is_assumed_size,
                     is_assumed_shape=ptype.is_assumed_shape,
                     view_base=ptype.view_base)
@@ -1530,11 +1531,12 @@ class LowerToCppIRPass(Pass):
                 # Same raw-C-array form a file-scope PARAMETER array uses, so
                 # ``kp[0]`` in a bound and ``kp`` in an actual argument are
                 # spelled the same wherever the constant is emitted.
+                from src.type_mapping import _array_shape_is_compile_time as _shape_ct2
                 emit_type = CppArrayType(
                     element_type=ptype.element_type,
                     extents=list(ptype.extents),
                     lower_bounds=list(ptype.lower_bounds),
-                    is_c_array=True,
+                    is_c_array=not _shape_ct2(ptype),
                     is_assumed_size=ptype.is_assumed_size,
                     is_assumed_shape=ptype.is_assumed_shape,
                     view_base=ptype.view_base)
@@ -1631,11 +1633,12 @@ class LowerToCppIRPass(Pass):
                 # exists for a PARAMETER.
                 if info.get("is_parameter") and info.get("init_value") is not None:
                     if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
+                        from src.type_mapping import _array_shape_is_compile_time as _shape_ct3
                         local_type = CppArrayType(
                             element_type=cpp_type.element_type,
                             extents=list(cpp_type.extents),
                             lower_bounds=list(cpp_type.lower_bounds),
-                            is_c_array=True,
+                            is_c_array=not _shape_ct3(cpp_type),
                             is_assumed_size=cpp_type.is_assumed_size,
                             is_assumed_shape=cpp_type.is_assumed_shape,
                             view_base=cpp_type.view_base)

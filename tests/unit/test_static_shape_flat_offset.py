@@ -230,15 +230,23 @@ def test_runtime_extent_keeps_operator(tmp_path):
         + "\n".join(folded))
 
 
-def test_constant_extent_numeric_local_keeps_flat_form(tmp_path):
-    """A constant-extent numeric LOCAL must keep the flat ``[]`` form.
+def test_constant_extent_numeric_local_uses_fortran_subscripts(tmp_path):
+    """A constant-extent numeric LOCAL must be written ``da(i, j)``.
 
-    The READABLE-subscript path is for DUMMIES only, because a dummy with a
-    compile-time shape is bound as an inline view.  A local is still an
-    owning ``f2c::arr`` — its extents live in runtime members (along with
-    ``_lb``/``_owns``) and g++ cannot fold those, which is exactly the
-    measured 2.8x on the STATIC local ``f2c::arr<f2c_c16,2> DA`` of
-    tests/perf/perf_gauss2_complex.f (SOL9: 7% -> 16% of the deck).
+    This test used to pin the OPPOSITE — the flat ``da[...]`` form — on the
+    reasoning that a local is an owning ``f2c::arr`` whose extents live in
+    runtime members.  That reasoning no longer holds: ``DeclResolutionPass``
+    now marks a constant-extent local that is never used as a whole array
+    (``src/hir/array_use.py``), the emitter declares it as the inline
+    ``f2c::array<..., f2c::ext<6, 8, 1, 1>, f2c::own>`` (``farrs``) — the
+    measured 2.8x was about ``arr``'s runtime extents, and this type has
+    none — and ``farrs::operator()`` folds the offset to a compile-time
+    constant, so the readable form is also the free one.
+
+    The assertion is not relaxed by the flip: it fails if the flat spelling
+    comes back, which is the direction the contract now forbids (author,
+    2026-09-29: "所有的 cpp 转译代码，不可以有任何显式的 operator[]，底层随便你";
+    "计算扁平下标这事，就不应该在 py 里做，而是在 runtime 底层做").
     """
     src = tmp_path / "local.f90"
     src.write_text("""\
@@ -259,11 +267,22 @@ def test_constant_extent_numeric_local_keeps_flat_form(tmp_path):
               str(src), "-o", str(out)])
     assert r.returncode == 0, r.stderr[-1500:]
     code = "\n".join(p.read_text() for p in out.rglob("*.cpp"))
-    assert [ln for ln in code.splitlines() if re.search(r"\bda\[", ln)], (
-        "a constant-extent numeric local was converted to da(i, j); it is an "
-        "f2c::arr whose extents are runtime members, and the flat form is "
-        "worth 2.7-2.9x there (perf_gauss2_complex):\n"
+    # The declaration must carry the shape as template arguments, or the
+    # readable spelling has nothing to fold and this test would be pinning
+    # a form that is merely prettier.
+    assert any("f2c::ext<6, 8, 1, 1>" in ln for ln in code.splitlines()), (
+        "the constant-extent local was not declared with its shape as "
+        "template arguments:\n"
         + "\n".join(ln for ln in code.splitlines() if "da" in ln.lower()))
+    assert [ln for ln in code.splitlines()
+            if re.search(r"\bda\(\s*i\s*,\s*j\s*\)", ln)], (
+        "a constant-extent numeric local is not subscripted as da(i, j); "
+        "its accesses are:\n"
+        + "\n".join(ln for ln in code.splitlines() if "da" in ln.lower()))
+    assert not [ln for ln in code.splitlines() if re.search(r"\bda\[", ln)], (
+        "a constant-extent numeric local carries the flat [] form, whose "
+        "index arithmetic the runtime is supposed to own:\n"
+        + "\n".join(ln for ln in code.splitlines() if "da[" in ln))
 
 
 def test_double_index_keeps_operator(tmp_path):

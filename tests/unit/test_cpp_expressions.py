@@ -164,6 +164,11 @@ class TestF2CAbiCall:
 # ── Array refs ───────────────────────────────────────────────────
 
 class TestArrayRef:
+    # ``CppArrayRef`` is the FLAT subscript node (a bare C array, a pointer,
+    # or a container with no array-element operator()); a site whose declared
+    # type DOES carry operator() sets ``elem_form`` from ``elem_form_of``
+    # (OP_CALL) and then renders the Fortran form.  Both are pinned here so
+    # the two spellings cannot silently swap.
     def test_single_index(self):
         e = CppArrayRef(name="a", indices=[CppLiteral(value="0")])
         assert e.render() == "a[0]"
@@ -171,6 +176,18 @@ class TestArrayRef:
     def test_multi_index(self):
         e = CppArrayRef(name="a", indices=[CppLiteral(value="i"), CppLiteral(value="j")])
         assert e.render() == "a[i, j]"
+
+    def test_op_call_form_is_fortran_style(self):
+        """The declared type says "operator() exists" → ``a(i, j)``."""
+        from src.cpp_ir.expressions import OP_CALL
+        e = CppArrayRef(name="a", indices=[CppLiteral(value="i"), CppLiteral(value="j")],
+                        elem_form=OP_CALL)
+        assert e.render() == "a(i, j)"
+
+    def test_op_call_single_index(self):
+        from src.cpp_ir.expressions import OP_CALL
+        e = CppArrayRef(name="a", indices=[CppLiteral(value="i")], elem_form=OP_CALL)
+        assert e.render() == "a(i)"
 
 
 class TestFortranArrayRef:

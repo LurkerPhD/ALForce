@@ -955,6 +955,139 @@ private:
     size_t len_;
 };
 
+// ── fstrs_view — a CHARACTER array whose element length is a RUNTIME value ──
+//
+// ``CHARACTER(LEN=*) :: JCARD(10)`` and ``CHARACTER(LEN=MWLEN) :: WORDS(N)``
+// reach the generated C++ as a flat char buffer plus a hidden per-element
+// length.  This is the view bound over that pair: one 1-based
+// ``operator()(i)`` per Fortran element, returning the element as a
+// CHARACTER of its own length, so the generated code spells ``jcard(i)`` —
+// the same subscripts the Fortran source wrote.
+//
+// Why this is not ``fstring_view``.  The old binding exposed the buffer as a
+// bare ``fstring_view`` and reached elements through its **0-based
+// ``operator[]``**, producing ``jcard[(i) - 1]``: the ``- 1`` was index
+// arithmetic the transpiler did in Python, and ``[]`` is not a subscript
+// Fortran ever writes.  An element here is a whole CHARACTER, not a char,
+// so the accessor must return a view — and a view-returning accessor cannot
+// be the single-character ``operator()`` that ``fstring_view`` already has.
+// Hence a distinct type rather than a new overload.
+//
+// Why the element length stays a runtime member.  ``CHARACTER(LEN=MWLEN)``
+// takes its length from a dummy argument and ``CHARACTER*(*)`` from the
+// caller, so the element stride is not known at compile time and cannot be a
+// template parameter — that is exactly what separates this type from
+// ``farrs_view``, whose extents differ but whose element stride is constant
+// and therefore folds.  The two are not interchangeable and are deliberately
+// not merged.
+// Trait: a CHARACTER-typed operand (fstring<N> / fstring_view / a section
+// proxy) — the shapes a whole-element assignment accepts.  Declared here, just
+// above its users, because substr_proxy and fstring<N> are already defined.
+template<typename T> struct is_fstring_like : std::false_type {};
+template<size_t N> struct is_fstring_like<fstring<N>> : std::true_type {};
+template<> struct is_fstring_like<fstring_view> : std::true_type {};
+template<typename S> struct is_fstring_like<substr_proxy<S>> : std::true_type {};
+template<typename T>
+inline constexpr bool is_fstring_like_v = is_fstring_like<T>::value;
+
+class fstrs_view {
+public:
+    fstrs_view() : _p(nullptr), _elem(0) {}
+    fstrs_view(char* p, size_t elem) : _p(p), _elem(elem) {}
+
+    char* data() const { return _p; }
+    // The element length: the value the hidden string-length argument
+    // carries, and what the generated call sites already pass on.
+    size_t size() const { return _elem; }
+    size_t len() const { return _elem; }
+    size_t capacity() const { return _elem; }
+
+    // The Fortran element JCARD(i) — 1-based, mutable, so ``jcard(i) = word``
+    // and ``jcard(i)(1:6)`` both work through the returned view.
+    fstring_view operator()(int i) const {
+        return fstring_view(_p + static_cast<size_t>(i - 1) * _elem, _elem);
+    }
+
+    // A section of elements — the Fortran ``X(1:N) = 'ab'``, which assigns the
+    // whole CHARACTER to each ELEMENT (not one character per element).
+    //
+    // The bounds are the caller's: a dummy of this type carries no array
+    // extent (the hidden ABI length argument is the ELEMENT length), so every
+    // site states the section explicitly — which is exactly what the Fortran
+    // source did.  A negative upper bound therefore has nothing to resolve
+    // against and yields an empty section rather than a guessed walk.
+    struct section {
+        char* _start;
+        size_t _elem;
+        int _count;
+        section(char* start, size_t elem, int count)
+            : _start(start), _elem(elem), _count(count > 0 ? count : 0) {}
+        int size() const { return _count; }
+
+        // Every element gets the same CHARACTER, space-padded to the element
+        // length — Fortran's scalar broadcast over a CHARACTER array.
+        section& operator=(const char* s) {
+            for (int i = 0; i < _count; ++i) {
+                fstring_view(_start + static_cast<size_t>(i) * _elem, _elem) = s;
+            }
+            return *this;
+        }
+        section& operator=(char c) {
+            for (int i = 0; i < _count; ++i) {
+                fstring_view(_start + static_cast<size_t>(i) * _elem, _elem) = c;
+            }
+            return *this;
+        }
+        section& operator=(const std::string& s) {
+            for (int i = 0; i < _count; ++i) {
+                fstring_view(_start + static_cast<size_t>(i) * _elem, _elem) = s;
+            }
+            return *this;
+        }
+        // Assign from a fixed-length CHARACTER (``fstring<N>`` / another
+        // element view) — no implicit conversion to a C string, so the
+        // declared length is what gets copied.
+        template<typename S,
+                 std::enable_if_t<is_fstring_like_v<std::decay_t<S>>, int> = 0>
+        section& operator=(const S& s) {
+            for (int i = 0; i < _count; ++i) {
+                fstring_view(_start + static_cast<size_t>(i) * _elem, _elem) = s;
+            }
+            return *this;
+        }
+    };
+
+    section operator()(std::initializer_list<int> il) const {
+        int lo = 1, hi = 0;
+        auto it = il.begin();
+        if (it != il.end()) lo = *it++;
+        if (it != il.end()) hi = *it;
+        else hi = lo;
+        return section(_p + static_cast<size_t>(lo - 1) * _elem, _elem,
+                       hi - lo + 1);
+    }
+
+    // ── Whole-array surface ──
+    // Forwarded to the fstring_view over the SAME (buffer, element-length)
+    // pair, which is byte-identical to the binding this type replaces: the
+    // generated call sites already treat these dummies as one CHARACTER
+    // ending at the buffer's end (``f2c_arg`` reads ``.data()``; the hidden
+    // length argument is the element length).
+    operator fstring_view() const { return fstring_view(_p, _elem); }
+    template<typename X>
+    fstrs_view& operator=(const X& x) { fstring_view(*this) = x; return *this; }
+    template<typename X>
+    bool operator==(const X& x) const { return fstring_view(*this) == x; }
+    template<typename X>
+    bool operator!=(const X& x) const { return fstring_view(*this) != x; }
+    template<typename X>
+    bool operator<(const X& x) const { return fstring_view(*this) < x; }
+
+private:
+    char* _p;
+    size_t _elem;
+};
+
 // ── Deferred-length (dynamic) Fortran string ──────────────────
 // CHARACTER(LEN=:), ALLOCATABLE — the length type parameter is deferred
 // until the variable is allocated via

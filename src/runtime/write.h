@@ -1612,6 +1612,14 @@ template<> struct is_fstring<fstring_view> : std::true_type {};
 // proxy OBJECT to printf: it reads the proxy's own bytes as a C string and
 // faults.  The proxy is declared in fortran_string.h, above this header.
 template<typename S> struct is_fstring<substr_proxy<S>> : std::true_type {};
+// A CHARACTER array whose element length is a runtime value binds as
+// ``fstrs_view``.  It reaches the I/O paths the same way ``substr_proxy``
+// does — as a composed operand whose TEXT lives behind ``data()`` — and
+// without this it would fall through to the ``%s`` default, which hands the
+// view OBJECT to printf and reads its own bytes as a C string (the same
+// SIGSEGV the proxy entry above records).  ``data()``/``capacity()`` are the
+// surface the is_fstring branch reads, and this type has both.
+template<> struct is_fstring<fstrs_view> : std::true_type {};
 
 // fstring_dyn (deferred-length allocatable CHARACTER) has the same
 // read-only surface (data()/capacity()/len()) as fstring<N>, so it shares

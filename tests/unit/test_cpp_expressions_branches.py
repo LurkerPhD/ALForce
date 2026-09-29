@@ -298,38 +298,43 @@ class TestElemFormIsDerived:
         # the base carries its own bound, so a bare `a(i)` is right.
         assert elem_form_of(None) == OP_CALL
 
-    def test_assumed_char_element_array_is_flat(self):
-        # The fstring_view slice ABI: `[i]` is the 0-based ELEMENT access,
-        # `operator()(i)` a 1-based character index returning `char`.
+    def test_assumed_char_element_array_is_op_call(self):
+        # A CHARACTER array with a runtime element length is declared
+        # `f2c::fstrs_view`, whose `operator()(i)` IS the element access
+        # (1-based, returning the element as a CHARACTER).  It used to be a
+        # bare `fstring_view` reached through a 0-based `operator[]`, which
+        # made this the one FLAT answer that was not C storage.
         cat = CppArrayType(element_type=CppStringType(length=0),
                            extents=["31"], lower_bounds=["1"])
-        assert elem_form_of(cat) == FLAT
+        assert elem_form_of(cat) == OP_CALL
 
-    def test_bare_array_view_is_flat_only_when_the_caller_says_module(self):
+    def test_bare_array_view_is_flat_only_when_the_declaration_says_so(self):
         # ``extern T name[N]`` — no members at all.  The CppArrayType SHAPE
         # alone cannot say this: the same shape also describes a LOCAL
         # f2c::arr, which DOES have operator().  That is exactly why the old
-        # shape-based inference broke 28 cases, and why the module fact is
-        # the caller's to state.
+        # shape-based inference broke 28 cases — and why the answer had to
+        # move to the one side that EMITS the declaration: ``is_c_array``.
         #
         # A LITERAL-extent module array is no longer a bare C array: the
         # emitter declares it ``f2c::farrs`` (inline storage, same bytes), so
-        # it keeps the readable interface and is NOT a bare view
-        # (type_mapping.module_array_is_farrs is the authority).
+        # it keeps the readable interface (type_mapping.module_array_is_farrs
+        # is the authority) and ``is_c_array`` stays False.
         cat = CppArrayType(element_type=CppStringType(length=8),
                            extents=["31"], lower_bounds=["1"])
         assert module_array_is_farrs(cat) is True
         assert is_bare_array_view(cat) is False
+        assert cat.is_c_array is False
         assert elem_form_of(cat) == OP_CALL                    # local f2c::arr
-        assert elem_form_of(cat, module_array=True) == OP_CALL  # f2c::farrs
         # A NON-literal extent has no template argument to hold it, so it
         # stays a raw C array — and THAT is the shape where the bare view
-        # (``extern T n[N]``, no members) still applies.
+        # (``extern T n[N]``, no members) still applies.  The declaration is
+        # what says so, not a flag a caller remembered to pass.
         cat_dyn = CppArrayType(element_type=CppStringType(length=8),
-                               extents=["n"], lower_bounds=["1"])
+                               extents=["n"], lower_bounds=["1"],
+                               is_c_array=True)
         assert module_array_is_farrs(cat_dyn) is False
         assert is_bare_array_view(cat_dyn) is True
-        assert elem_form_of(cat_dyn, module_array=True) == FLAT
+        assert elem_form_of(cat_dyn) == FLAT
 
     def test_assumed_size_is_flat(self):
         assert elem_form_of(None, assumed_size=True) == FLAT

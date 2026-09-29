@@ -15,7 +15,7 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.symbol_table import ScopedSymbolTable
 from src.cpp_ir.cpp_types import (
     is_void_cpp_type,
-    CppFundamentalType, CppArrayType,
+    CppFundamentalType, CppArrayType, CppStringType,
     CppTemplateType, KIND_PTR_ARRAY, KIND_SCALAR_PTR,
 )
 from src.abi.mangle import safe_ident
@@ -433,8 +433,49 @@ class DeclResolutionPass(Pass):
         # the same extents as the symbol table.
         self._sync_module_var_types(gs, ctx)
         self._mark_local_inline_arrays(gs, ctx)
+        self._mark_param_array_globals(gs)
 
         return PassResult.success(input_data)
+
+    def _mark_param_array_globals(self, gs: ScopedSymbolTable) -> None:
+        """Record on the symbol that a PARAMETER array is a bare C array.
+
+        A PARAMETER array constant is emitted as ``static T name[N]`` — the
+        initializer list attaches to that raw form and not to ``f2c::arr`` —
+        both for a file-local PARAMETER and for a module PARAMETER array a
+        USING unit materializes its own copy of.  The emitter states that by
+        building a copy of the type with ``is_c_array=True``; the SYMBOL's
+        type kept saying ``False``, so a body-side reader could not tell such
+        an array from an ``f2c::arr`` and had to re-derive the fact from the
+        symbol flags.  Those re-derivations drift: one agreed with emission
+        about ``[]`` while ``elem_form_of`` — the authority for the subscript
+        FORM — read the type and answered ``operator()``, so ``ID(K)``
+        rendered as ``id(k)`` against ``static f2c_i4 id[4]`` ("'id' cannot be
+        used as a function") and ``SSV(LL)`` as ``ssv(ll)`` against
+        ``static f2c_r8 ssv[5]`` (gap_param_array_subscript,
+        gap_module_param_array_value_ref).
+
+        Recording the declaration on the type it belongs to is the fix, not
+        another predicate: every reader of the type gets one answer.
+        """
+        for _unit, _vname, sym in gs.items_each_scope():
+            if not sym.is_parameter or not sym.is_array:
+                continue
+            ct = sym.cpp_type
+            if isinstance(ct, CppArrayType) and ct.extents:
+                # A PARAMETER array whose SHAPE is a compile-time fact is
+                # declared as the same inline type every other
+                # statically-shaped array gets, so its elements are written
+                # the way Fortran writes them.  The bare C array was a
+                # consequence of the heap-backed ``f2c::arr`` the initializer
+                # list could not attach to; the declaration is now ``farrs``,
+                # whose only member IS the element buffer, so the list
+                # attaches to it exactly the same way.  Only a shape that is
+                # NOT compile-time keeps the raw form (it has no inline
+                # buffer to declare).
+                from src.type_mapping import _array_shape_is_compile_time
+                if not _array_shape_is_compile_time(ct):
+                    ct.is_c_array = True
 
     def _mark_local_inline_arrays(self, gs: ScopedSymbolTable,
                                   ctx: PassContext) -> None:

@@ -403,8 +403,9 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
                               used_void_names: Set[str],
                               deref_lines: List[str]) -> None:
     """Deref assumed-CHARACTER params with a hidden-length fixup."""
+    from src.cpp_ir.cpp_types import CppArrayType
     from src.type_mapping import (
-        fstring_view_type_name, f2c_len_type_name,
+        fstring_view_type_name, fstrs_view_type_name, f2c_len_type_name,
     )
     for p in assumed_char_params:
         vname = param_void_ptr_name(p, used_void_names)
@@ -426,6 +427,21 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
         deref_lines.append(
             f"{f2c_len_type_name()} {hidden_len_safe_name(safe_pname)}"
             f" = {len_var};")
+        # An ARRAY whose elements carry an assumed length is bound as the
+        # element-typed view, NOT as one flat fstring_view.  The hidden
+        # length argument carries the ELEMENT length (verified against
+        # gfortran dump-tree: ``callee(toktyp, errtok, thru, 8, 20, 3)`` for
+        # CHARACTER(8) TOKTYP(3)), which is exactly this view's stride, so
+        # ``JCARD(I)`` is the subscript the Fortran source wrote.  The old
+        # binding reached elements through fstring_view's 0-based
+        # ``operator[]`` and emitted ``jcard[(i) - 1]`` — index arithmetic in
+        # the transpiler and a subscript Fortran never writes.  A scalar
+        # dummy has no element to subscript and keeps the flat view.
+        _elem_type = getattr(p.type, 'element_type', None)
+        if isinstance(p.type, CppArrayType) and _elem_type is not None:
+            _ty = fstrs_view_type_name()
+        else:
+            _ty = fstring_view_type_name()
         deref_lines.append(
-            f"{fstring_view_type_name()} {safe_pname}"
+            f"{_ty} {safe_pname}"
             f"(static_cast<char*>({vname}), {hidden_len_safe_name(safe_pname)});")

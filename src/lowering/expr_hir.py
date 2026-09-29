@@ -30,6 +30,7 @@ from src.cpp_ir.expressions import (
     CppReinterpretCast, CppFortranArrayRef,
     CppCommaExpr, CppLambdaExpr, CppPtrDeref, CppMethodCall,
     CppTemplateInstantiation, is_one_literal,
+    OP_CALL, FLAT,
 )
 from src.cpp_ir.nodes import CppStatement  # type-checking only (annotation)
 from src.cpp_ir.cpp_types import (
@@ -998,10 +999,17 @@ def param_global_is_bare_array(name: str, ctx: LowerContext) -> bool:
     project-wide ``ctx.param_globals`` name set cannot discriminate the two
     (gap_param_global_name_shadow; the same lesson as
     decl_hir._should_skip_implicit_decl / gap_parameter_global_conflict).
-    The type check (a ``CppArrayType`` with non-empty extents) mirrors the
-    emitter's ``is_c_array`` discriminator, so argument classification can
-    never diverge from emission
-    (gap_param_array_data_call: ``idx.data()`` on ``static f2c_i4 idx[4]``).
+
+    The answer IS the emitter's ``is_c_array`` flag — the one fact that says
+    the declaration was written as a bare C array.  It used to be re-derived
+    here as "a ``CppArrayType`` with non-empty extents", which agreed only
+    while every PARAMETER array was a bare C array: a compile-time-shaped
+    PARAMETER array is now declared ``f2c::array`` (the same readable form
+    every other statically-shaped array gets), and the re-derivation kept
+    classifying it as bare — so the call site passed the ARRAY OBJECT where
+    a ``void*`` was expected (BMQMEM: ``cannot convert 'f2c::array<int>' to
+    'void*'``).  Reading the flag keeps classification and emission on one
+    source, which is what the paragraph above always claimed.
     """
     if not name:
         return False
@@ -1010,7 +1018,8 @@ def param_global_is_bare_array(name: str, ctx: LowerContext) -> bool:
     if sym is None or not sym.is_parameter:
         return False
     pt = sym.cpp_type
-    return isinstance(pt, _CppArr) and bool(pt.extents)
+    return (isinstance(pt, _CppArr) and bool(pt.extents)
+            and bool(getattr(pt, 'is_c_array', False)))
 
 
 def external_module_var_is_bare_array(name: str, ctx: LowerContext) -> bool:
@@ -1535,7 +1544,20 @@ def _lower_array_slice(expr: HirArrayRef, sym: Optional[HirSymbol],
 
 
 def _flatten_adj(adj: list, extents: list) -> List[CppExpression]:
-    """Flatten multi-dimensional indices to a single C-style [] index."""
+    """Fold multi-dimensional indices into ONE column-major flat index.
+
+    This is the encoding a FLAT subscript requires: ``T name[]`` storage (a
+    bare module array, an assumed-size dummy, a fixed-size derived-type
+    member) has no ``operator()``, so the element is reached as
+    ``name[(i-lb) + (j-lb)*n]``.  It is NOT how a container with
+    ``operator()`` is addressed — those take one subscript per dimension
+    (``elem_form_of``'s ``OP_CALL``), which the caller passes directly.
+
+    Calling it for an ``OP_CALL`` base is a silent defect, not a style
+    choice: the two indices land in one ``[]`` and C++ reads the COMMA
+    OPERATOR, so ``name[(a), (b)]`` addresses ``name[(b)]`` and computes a
+    wrong element with no diagnostic.
+    """
     if len(adj) <= 1:
         return adj
     flat = adj[0].render()
@@ -1607,33 +1629,62 @@ def _lower_cstyle_ref(name: str, indices: List[CppExpression],
             safe_name, sym, indices, adj_indices, is_assumed_ptr,
             _param_is_arr)
     _ext = getattr(_cpp_t, 'extents', []) if isinstance(_cpp_t, _CAT) else []
-    # A statically-shaped LOCAL keeps the flat form.  Only a DUMMY is bound
-    # as an inline f2c::farrs_view whose template extents fold the offset to
-    # a constant (abi.calling._arr_view_deref); a local is still an f2c::arr
-    # holding its extents in runtime members, and under the build's
-    # -fno-strict-aliasing g++ cannot fold those — the STATIC local
-    # ``f2c::arr<f2c_c16,2> DA`` of tests/perf/perf_gauss2_complex.f is
-    # exactly the measured 2.8x (SOL9: 7% -> 16% of the deck).  Writing
-    # ``DA(i,j)`` here would re-import that.  Locals follow once their
-    # declaration binds an inline farrs the same way dummies do.
-    return CppArrayRef(name=safe_name, indices=_flatten_adj(adj_indices, _ext))
+    # The form is the DECLARED TYPE's answer (``elem_form_of``), with the two
+    # facts only the caller can see passed in: an assumed-size dummy, a
+    # USE-imported module array, and a PARAMETER constant are each spelled
+    # differently from their shape suggests.
+    _form = elem_form_of(_cpp_t, is_assumed_ptr)
+    if _form == FLAT:
+        # A FLAT base has no array-element ``operator()`` — a bare C array /
+        # module ``extern T name[]`` / assumed-size dummy / ``fstring_view``
+        # slice ABI — so its N subscripts go into ONE ``[]`` as a folded
+        # column-major offset.  The character case is handled earlier (the
+        # ``_is_assumed_char_elem_array`` branch above); everything reaching
+        # here that is flat is C storage, and passing the per-dim subscripts
+        # raw would be the comma operator, i.e. a wrong element silently.
+        return CppArrayRef(
+            name=safe_name, indices=_flatten_adj(adj_indices, _ext),
+            elem_form=FLAT)
+    # Every container reaching here HAS an array-element ``operator()``.
+    # The FLAT answers — a raw C array, a bare-C module array, an
+    # assumed-size dummy — all returned above, and ``elem_form_of`` is the
+    # one authority for that question (derived from the DECLARED TYPE, never
+    # chosen at this call site).  So the element is written the way Fortran
+    # writes it: ``a(i, j)``.
+    #
+    # ``indices`` — the RAW Fortran subscripts — is what ``operator()``
+    # takes; the container subtracts its own declared lower bound.  The flat
+    # ``[]`` spelling consumed the lb-shifted ``adj_indices`` instead, and
+    # the two lists are NOT interchangeable: pairing a form with the other's
+    # list silently addresses a different element — that mistake made
+    # ``Y(1:3) = G(2:4)`` read G(1), dropping the section offset
+    # (tests/unit/test_section_rhs_keeps_its_lower_bound.py).
+    #
+    # The per-element cost of the readable form is the runtime's to answer,
+    # not this call site's: a statically-shaped dummy is bound as an inline
+    # ``farrs_view`` whose template extents fold the offset to a constant
+    # (abi.calling._arr_view_deref), and a body-local whose shape is
+    # compile-time takes the inline ``farrs``.  What remains on ``f2c::arr``
+    # is the runtime-extent population, where the extents live in members.
+    # Making those fold is a library-layer job (plan §2 #2), and the
+    # measured cost of NOT doing it here is what it is — a readable element
+    # access is the contract, so the form does not get chosen by that number.
+    return CppFortranArrayRef(name=safe_name, indices=indices)
 
 
 def _is_assumed_char_elem_array(cat: Any) -> bool:
-    """True when *cat*'s elements go through the ``fstring_view`` slice ABI.
+    """True when *cat*'s elements are CHARACTERs of a RUNTIME length.
 
     One spelling for a question two branches must answer identically: the
-    subscript path below (which must pick ``[]``) and the deref block that
-    builds the name (``abi.calling._emit_assumed_char_derefs``, driven by
+    subscript path below, and the deref block that binds the name
+    (``abi.calling._emit_assumed_char_derefs``, driven by
     ``CppParam.is_assumed_char``).  A CHARACTER array whose element length is
     dynamic — ``-1`` from ``CharLenResolutionPass`` (``CHARACTER(LEN=dummy)``)
     or ``0`` from ``type_mapping._map_character_type`` (``CHARACTER*(*)``) —
-    is passed as a flat char buffer plus a per-element hidden length, and
-    deref'd as a single ``fstring_view``, whose **0-based ``operator[]``**
-    yields the i-th element view.  ``operator()`` on it yields a plain
-    ``char&`` instead, so ``strs(i) = "AbCd"`` fails to compile
-    (``const char*`` → ``char&``) and ``getarg(i, buf(i))`` cannot bind an
-    ``fstring<N>&`` — both are real regressions when this shape is missed.
+    reaches the ABI as a flat char buffer plus a per-element hidden length.
+    The deref block binds it as ``f2c::fstrs_view``: an element is a whole
+    CHARACTER of that length, so ``JCARD(I)`` returns the element view —
+    1-based, the subscript the Fortran source wrote.
 
     Deferred-length elements (ALLOCATABLE/POINTER CHARACTER, ``fstring_dyn``)
     are excluded: those arrays are native descriptors addressed via the
@@ -1656,36 +1707,80 @@ def elem_form_of(cpp_type: Any, assumed_size: bool = False,
     that each caller had to remember to set, so a new container silently
     fell through to another container's spelling (28 TEST 1 cases).
 
-    ``FLAT`` when the base has no ``operator()`` at all, so the element is a
-    flat C subscript that subtracts the bound itself:
+    ``FLAT`` only when the base has no array-element ``operator()`` at all,
+    so its N subscripts must fold into ONE ``[]`` that subtracts the bound
+    itself:
 
-      * the ``fstring_view`` slice ABI (``_is_assumed_char_elem_array``) —
-        its ``operator()`` is a 1-based CHARACTER index, not an element;
-      * an assumed-size array;
-      * *module_array* — a USE-imported / own-module explicit-shape array,
-        which is ``extern T name[N]`` flat column-major storage.  This is
-        the caller's to state because the same ``CppArrayType`` shape also
-        describes a LOCAL ``f2c::arr`` (which does have ``operator()``), so
-        the type alone cannot tell them apart.
+      * a BARE C ARRAY (``is_c_array``) — ``static f2c_i4 id[4]``, an
+        ``extern T name[N]`` module array, or a PARAMETER array constant.
+        Nothing about a raw C array can be called, so this is a property of
+        the TYPE alone, not of where the name came from — and ``is_c_array``
+        is set by whoever EMITS the declaration, so the two sides cannot
+        drift.  This is why there is no longer a ``module_array`` argument:
+        a compile-time-shaped module array is declared ``f2c::farrs``
+        (type_mapping.module_array_is_farrs) and is not ``is_c_array``;
+      * an assumed-size array whose declaration is NOT an element view — the
+        last extent is the binder's placeholder ``1``, so nothing can be
+        built from the SHAPE.  A CHARACTER array is the exception and is
+        answered first: it is declared ``fstrs_view`` (whose ``operator()(i)``
+        is the element access) regardless of the placeholder extent.
 
-    ``OP_CALL`` otherwise — ``f2c::arr``, a native-Fortran descriptor, a
-    multi-dim local character array: the base carries its own bound.
+      * *module_array* — a USE-imported / own-module array the emitter
+        declares as flat storage.  This one is the caller's to state: the same
+        ``CppArrayType`` shape also describes a LOCAL ``f2c::arr`` (which does
+        have ``operator()``), so the type alone cannot tell them apart — and
+        the answer must be the DECLARATION predicate the emitter itself uses
+        (``type_mapping.module_array_is_farrs``), not a re-derivation.  A
+        module array with a compile-time shape is declared ``f2c::farrs`` and
+        keeps ``operator()``; one whose extent is a symbolic expression
+        (``IOUNT1``'s ``WRT_BUG(0:MBUG-1)`` → ``extern f2c_i4 ...[ ]``) is
+        flat, and its elements must fold.
+
+    ``OP_CALL`` otherwise — ``f2c::arr``, ``f2c::farrs``/``farrs_view``, a
+    native-Fortran descriptor, ``f2c::fstrs_view``: the base carries its own
+    bound and its own element accessor.
     """
     from src.cpp_ir.expressions import OP_CALL, FLAT
-    if _is_assumed_char_elem_array(cpp_type):
+    # A DESCRIPTOR view (ALLOCATABLE / POINTER / deferred-shape) is the
+    # native-Fortran ``f2c::fortran_array`` mirror, whose element accessor is
+    # the 1-based ``operator()`` — it is named as OP_CALL in the contract
+    # above.  Checked FIRST, and from the TYPE alone, because this is a
+    # property of the descriptor rather than of where the name came from: a
+    # deferred shape is never a compile-time shape, so the later branches
+    # cannot recognize it, and one of them (``assumed_size``) actively
+    # mis-fires on it.  An element substring of such an array used to render
+    # ``arr[i - 1]`` against a type with no ``operator[]``
+    # (gap_char_arr_elem_substr_clear).
+    if is_descriptor_view(cpp_type):
+        return OP_CALL
+    if getattr(cpp_type, 'is_c_array', False):
         return FLAT
+    # Checked BEFORE ``assumed_size``, and that order is load-bearing: an
+    # assumed-SIZE character array is both, and the two answers are not the
+    # same one.  Its last extent is the binder's placeholder, so no view can
+    # be built from the SHAPE — but its declaration is still ``fstrs_view``
+    # (element length ≤ 0 → ``_emit_assumed_char_derefs``), and that type
+    # HAS the element ``operator()``.  Answering FLAT here made the
+    # element-substring renderer emit ``strings[(i) - 1](2)`` against a type
+    # with no ``operator[]``: tests/e2e_single/string_array.f failed to build
+    # in all four configurations.
+    if _is_assumed_char_elem_array(cpp_type):
+        return OP_CALL
     if assumed_size:
         return FLAT
     if module_array:
-        # A module explicit-shape array is FLAT only while it is a bare C
-        # array (``extern T name[N]``).  When its extents are compile-time
-        # literals the emitter declares it ``f2c::farrs`` — inline storage,
-        # byte-identical, but with the readable ``operator()`` every other
-        # array has — so it takes OP_CALL like its local counterpart.  Asking
-        # the same authority the emitter asks is what keeps this answer and
-        # ``is_bare_array_view`` from disagreeing about one declaration.
         from src.type_mapping import module_array_is_farrs as _farrs
         return FLAT if not _farrs(cpp_type) else OP_CALL
+    # Everything else — a module explicit-shape array, a PARAMETER array, a
+    # local — answers from the DECLARATION: ``is_c_array`` means the emitter
+    # wrote a bare C array (``extern T name[N]``), which is the only spelling
+    # with no ``operator()``; any other declaration is a runtime wrapper that
+    # has one.  This used to be two more branches (module / PARAMETER) that
+    # re-derived the same fact from other flags and drifted from the
+    # declaration — a module array emitted as the ``arr`` wrapper was
+    # reported FLAT because its shape was not compile-time, so its elements
+    # kept the folded ``opt_min4t[(2 - 1)]`` against a type that has
+    # ``operator()``.  One fact, one source.
     return OP_CALL
 
 
@@ -1894,33 +1989,29 @@ def _lower_cstyle_param(safe_name: str, sym: Optional[HirSymbol],
         #
         # ``not _is_assumed_char_elem_array`` is load-bearing, not a
         # detail: an assumed-size CHARACTER array is ALSO ``is_assumed_ptr``,
-        # but its name is an ``fstring_view``, and only ``[]`` gives the
-        # element view this branch's ``()`` would take away.  R92 shipped
-        # without that guard and broke both e2e cases below.
+        # but its name is an ``fstrs_view`` bound below, and this branch's
+        # flat forms would take away the element view it returns.
         return CppFortranArrayRef(name=safe_name, indices=indices)
     # Assumed-length CHARACTER array param (``CHARACTER(LEN=MWLEN) ::
     # words(nmax)`` — automatic length from a dummy, or ``CHARACTER(LEN=*) ::
     # carray(nsize)`` — assumed length): the ABI passes a flat char buffer +
-    # per-element hidden length, and the void* deref block exposes it as a
-    # single ``fstring_view`` whose 0-based ``operator[]`` yields the i-th
-    # element view (``words[i-1]``).  Without this the element access
-    # degrades to ``words(i)`` → ``fstring_view::operator()`` (a char&), so
-    # ``words(i) = word`` fails with an ambiguous fstring<1>/char conversion
-    # (MYSTRAN PARSE_CHAR_STRING) and ``carray(i) = cdum`` with an invalid
-    # fstring_dyn → char assignment (MYSTRAN SORT_INT3_CHAR2).
+    # per-element hidden length, and the void* deref block binds the name as
+    # ``f2c::fstrs_view`` — a 1-based ``operator()(i)`` returning the i-th
+    # element as a CHARACTER.  The subscript is therefore the WRITTEN one:
+    # ``words(i)``, exactly as the Fortran source spells it.
+    #
+    # This used to emit ``words[[i - 1]]`` against a flat ``fstring_view``:
+    # the ``- 1`` was index arithmetic performed here in Python and ``[]`` is
+    # not a subscript Fortran writes.  Both are gone with the flat binding.
     #
     # The assumed-length element is signalled by a dynamic length marker on
     # the element type — ``-1`` (CHARACTER(LEN=dummy) degraded by
     # CharLenResolutionPass) or ``0`` (CHARACTER*(*) mapped by
-    # type_mapping._map_character_type) — both render through the
-    # fstring_view ABI, so the subscript must match.  Deferred-length
-    # elements (ALLOCATABLE/POINTER CHARACTER, fstring_dyn) are excluded:
-    # those arrays are native descriptors addressed via 1-based operator().
-    if (isinstance(_cpp_t, _CAT)
-            and isinstance(_cpp_t.element_type, CppStringType)
-            and not _cpp_t.element_type.deferred
-            and _cpp_t.element_type.length <= 0):
-        return CppArrayRef(name=safe_name, indices=adj_indices)
+    # type_mapping._map_character_type).  Deferred-length elements
+    # (ALLOCATABLE/POINTER CHARACTER, fstring_dyn) are excluded: those arrays
+    # are native descriptors addressed via 1-based operator().
+    if _is_assumed_char_elem_array(_cpp_t):
+        return CppFortranArrayRef(name=safe_name, indices=indices)
     # Non-assumed-size array params are wrapped in f2c::arr by the void* deref
     # block → use operator() via CppFortranArrayRef (the unit's own dummy
     # parameter declaration).
@@ -1979,19 +2070,52 @@ def _lower_external_module_array(
             name=ext_info["name"], module_name=module,
             indices=indices)
     # The record's cpp_type is a CppArrayType on every path that reaches here
-    # (ModuleUsePass writes a descriptor or a bare explicit-shape array; the
+    # (ModuleUsePass writes a descriptor or an explicit-shape array; the
     # own-module dicts at _lower_array_ref / _lower_substring_ref copy the
-    # symbol's array type), and the descriptor branch above took the only
-    # other shape.  Read the members through the concrete type rather than
-    # off the CppType base, which does not declare them.
+    # symbol's array type).  Read the members through the concrete type rather
+    # than off the CppType base, which does not declare them.
     assert isinstance(cat, _CAT)
+    # The subscript FORM is the DECLARED TYPE's to state, through the ONE
+    # authority (``elem_form_of``) — never this site's to guess.  This site
+    # used to model two shapes (descriptor → ``()``, everything else → flat C
+    # storage), which was right while an explicit-shape module array was
+    # always a bare ``extern T name[N]``.  It is not any more: when every
+    # extent and lower bound is a compile-time literal the emitter declares
+    # the symbol ``f2c::array<..., f2c::ext<...>, f2c::own>`` (``farrs``) —
+    # inline storage, byte-identical, and carrying ``operator()`` precisely so
+    # the body can write what Fortran writes.  Spelling that one ``[]`` was
+    # the lowering and the header disagreeing about a cross-unit symbol's
+    # type, and it is the same authority ``is_bare_array_view`` asks, so the
+    # three readers cannot drift apart again.
+    # A module PARAMETER ARRAY constant is the exception the shape test
+    # cannot see: the emitter materializes it as a raw C array (the ``{...}``
+    # initializer list attaches only to that form), so it has no
+    # ``operator()`` no matter that its extents are compile-time literals.
+    # ``module_array_is_farrs`` asks only about the SHAPE, so it answers
+    # "farrs" here and the element would render ``ssv(ll - 1)`` against
+    # ``static f2c_r8 ssv[29]`` ("'ssv' cannot be used as a function").
+    # The fact belongs to this site, which holds the record: a PARAMETER is
+    # named as one.
+    # The form is the DECLARED TYPE's answer — the same authority the plain
+    # subscript path asks, with no PARAMETER exemption: a module PARAMETER
+    # array whose shape is a compile-time fact is now declared as the same
+    # inline ``farrs`` any other statically-shaped array gets, so it has
+    # ``operator()`` like the rest and its elements are written the Fortran
+    # way.  The exemption survived the change that made it obsolete, and it
+    # was doing the reader's work in Python: ``(idx - lb)`` folded by
+    # ``_flatten_adj`` is exactly the index arithmetic the runtime owns.
+    if elem_form_of(cat, module_array=True) == OP_CALL:
+        return CppFortranArrayRef(
+            name=ext_info["name"], module_name=module,
+            indices=indices)
     lbs = cat.lower_bounds or (["1"] * len(cat.extents))
     adj: List[CppExpression] = [
         CppLiteral(value=f"({idx.render()} - {lbs[k] if k < len(lbs) else '1'})")
         for k, idx in enumerate(indices)]
     flat = _flatten_adj(adj, cat.extents)
     return CppArrayRef(
-        name=ext_info["name"], module_name=module, indices=flat)
+        name=ext_info["name"], module_name=module, indices=flat,
+        elem_form=FLAT)
 
 
 def _lower_array_ref(expr: HirArrayRef, ctx: LowerContext) -> CppExpression:

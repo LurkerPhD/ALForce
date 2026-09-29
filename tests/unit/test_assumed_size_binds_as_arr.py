@@ -313,15 +313,30 @@ def test_assumed_size_scalar_subscripts_keep_fortran_form(tmp_path):
         + "\n  ".join(ln.strip() for ln in body.splitlines()
                       if "z[" in ln)[:1200])
 
-    # 对照组：常量界数值型局部量必须**仍然**展平（不是顺手一起改掉）。
-    # 主程序发射为 ``void MAIN__()``（不是 ``F2C_ABI_PROC``）。
+    # 常量界数值型局部量：**一律** Fortran 形态。
+    #
+    # 这里原先钉的是「拼写跟随声明」——compile-time 形状的局部量（``farrs``，
+    # 偏移编译期折叠）用 ``()``，runtime-extent 的（``arr``，extent 存活在
+    # ``_dims``/``_lb`` 成员里，强制的 ``-fno-strict-aliasing`` 下每元素重新
+    # 载入）保持扁平，后者实测 ~0.5%（MYSTRAN 485/485，各 3 轮交替：
+    # 扁平 46.968-47.157s vs ``operator()`` 47.274-47.340s）。
+    #
+    # 作者 2026-09-29 的契约取代了这条折中：转译出的业务码**不得出现任何显式
+    # ``operator[]``**，扁平下标的计算只允许在 runtime 里做（「阵列下标必须和
+    # fortran 原代码一样」）。所以现在两个分支都钉 ``()``，断言反而更严——它
+    # 无条件禁止 ``z[``，谁把扁平形态改回来都会红。那 ~0.5% 是明知而付的：
+    # 契约的优先级是 正确性 > 可读性 > 性能，追回它是库层的事（plan §2 #2
+    # 「开销由库层解决，不改接口」），不是靠让业务码退回扁平。
     main_body = _unit_body(text, "MAIN__")
     assert main_body, "MAIN__ 没有出现在生成代码里"
-    assert re.search(r'\bz\[', main_body), (
-        "常量界的数值型局部量被一并去扁平化了 —— 那是 2.7-2.9x 的实测收益"
-        "（perf_gauss2_complex），必须保持展平：\n  "
+    assert re.search(r'\bz\(', main_body), (
+        "局部量没有用 Fortran 形态 z(i, j)：\n  "
         + "\n  ".join(ln.strip() for ln in main_body.splitlines()
                       if re.search(r'\bz[\[(]', ln))[:1200])
+    assert not re.search(r'\bz\[', main_body), (
+        "局部量仍在用扁平 [] 下标——扁平计算属 runtime，业务码不得携带：\n  "
+        + "\n  ".join(ln.strip() for ln in main_body.splitlines()
+                      if "z[" in ln)[:1200])
 
 
 @pytest.mark.skipif(shutil.which("gfortran") is None, reason="needs gfortran")
@@ -418,24 +433,25 @@ CHAR_FIXTURES = (
 
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
 def test_assumed_size_character_array_keeps_element_view_subscripts(tmp_path):
-    """假定大小的 **CHARACTER** 数组必须用 ``[]``，不能跟着数值哑元走 ``()``。
+    """假定大小的 **CHARACTER** 数组必须用 ``()``，且不与数值哑元混为一谈。
 
-    这条是 R92 的回归线。R92 把 ``is_assumed_ptr`` 无条件改成 ``()``，
-    但假定大小的字符数组**也是** ``is_assumed_ptr`` —— 而它的名字是一个
-    ``fstring_view``：``operator[]`` 给的是第 i 个**元素视图**，
-    ``operator()`` 给的是 ``char&``。于是
+    它的名字是一个**元素视图**：一个元素是一整个 CHARACTER（长度运行时才
+    知道），不是 ``fstring_view`` 的单个 ``char``。所以绑定它的类型必须把
+    元素作为取值返回 —— ``f2c::fstrs_view`` —— 而它的下标就是 Fortran 写的
+    那个 ``STRS(I)``。
 
-        strs(i) = "AbCd"     -> error: invalid conversion from
-                                'const char*' to 'char'
-        getarg(i, buf(i))    -> no matching function; mismatched types
-                                'fstring<M>' and 'char'
+    这里曾经钉的是相反的形状：名字绑成裸 ``fstring_view``，元素靠它 **0 基**
+    的 ``operator[]`` 取（``strs[i-1]``）。那个 ``- 1`` 是转译器在 Python 里
+    做的下标算术，``[]`` 也不是任何 Fortran 源会写的东西 —— 两者都随绑定一起
+    删掉了。
 
-    这两条在 e2e 里就是 ``string_sub_array_passing`` 与
-    ``intrinsics_iargc_getarg``（i4/i8 × ifort，共 4 个 CPP_BUILD_FAIL）；
-    本文件把这两个样本内联成最小复现。
+    值断言与编译断言要一起上，因为这两个夹具的形状正是编译错误的历史现场：
 
-    R92 自己的测试**没有**跨到这条路 —— 它只用 ``Z(LDZ,*)`` 数值数组，
-    所以同构样本放过了这个缺陷。这就是为什么要在这里值断言 + 编译断言一起上。
+        strs(i) = "AbCd"     -> 元素视图的赋值（fstring_view ⇐ const char*）
+        getarg(i, buf(i))    -> 元素视图作为 CHARACTER 实参
+
+    绑成裸 ``fstring_view`` 时这两个形状都编不过；绑成单个 ``char&`` 也编不过。
+    只有元素视图类型两个都成立 —— 所以「编译通过」在这里是内容断言，不是形式。
     """
     for name, view, source in CHAR_FIXTURES:
         f = tmp_path / f"{name}.f"
@@ -449,43 +465,49 @@ def test_assumed_size_character_array_keeps_element_view_subscripts(tmp_path):
                      + (r.stdout or "")[-1200:] + (r.stderr or "")[-500:])
         text = "\n".join(c.read_text() for c in cpp)
 
-        # 形态：**声明了元素视图的那个单元内**，该名字的下标必须是
-        # ``name[...]``。范围必须收在这里 —— 同一个文件里 main 的 ``buf``
-        # 是**局部** ``f2c::array<fstring<4>>``，它的 ``operator()`` 返回
-        # ``fstring<4>&``，``buf(i)`` 本来就对（不是本缺陷）。声明行自身也是
-        # ``... fstring_view strs1(static_cast<char*>(...))`` 的形状，同样排除。
-        all_views: set[str] = set()          # 文件里所有被声明的元素视图名
+        # 形态断言收在**声明了元素视图的那个单元内**：同一个文件里 main 的
+        # ``buf`` 是**局部** ``f2c::array<fstring<4>>``，它是另一个类型，
+        # 不在本条的判定面内。声明行自身也含名字，同样排除。
+        all_views: set[str] = set()          # 文件里所有元素视图名
         in_unit: dict[str, str] = {}         # 当前单元里声明过的名字
-        call_form = []
+        bracket_form, call_form = [], []
         for ln in text.splitlines():
-            s = ln.strip()
-            m = re.match(r'[\w:]*fstring_view\s+(\w+)\s*\(', s)
+            t = ln.strip()
+            m = re.match(r'[\w:]*fstrs_view\s+(\w+)\s*\(', t)
             if m:
-                in_unit[m.group(1)] = s
+                in_unit[m.group(1)] = t
                 all_views.add(m.group(1))
                 continue
-            if s == "}":
+            if t == "}":
                 in_unit.clear()
                 continue
             for nm in in_unit:
-                if re.search(rf'\b{nm}\s*\(', s):
-                    call_form.append(s)
+                if re.search(rf'\b{nm}\s*\[', t):
+                    bracket_form.append(t)
                     break
-        # 正向：假定大小的字符哑元确实被绑定成元素视图。缺了它，下面的
-        # "不得出现 ()"会空过（夹具没被真正转译时也一样绿）。
+                if re.search(rf'\b{nm}\s*\(', t):
+                    call_form.append(t)
+                    break
+        # 正向：哑元确实被绑定成元素视图。缺了它，下面的两条都会空过
+        # （夹具没被真正转译时也一样绿）。
         assert view in all_views, (
             f"{name}: 生成代码里没有把假定大小的字符数组哑元 {view} 绑定成"
             "元素视图 —— 夹具没有被真正转译")
-        assert not call_form, (
-            f"{name}: 假定大小的字符数组用了 () 下标（应为 [] —— "
-            "fstring_view::operator() 给的是 char&，不是元素视图）：\n  "
-            + "\n  ".join(call_form))
+        # 反例：不得出现 [] —— Fortran 的下标里没有方括号，而 0 基的
+        # operator[] 正是被删掉的那个下标算术。
+        assert not bracket_form, (
+            f"{name}: 假定大小的字符数组用了 [] 下标（应为 Fortran 的 "
+            "name(i)）：\n  " + "\n  ".join(bracket_form))
+        # 正例：必须出现 Fortran 写的那个 name(i)。
+        assert call_form, (
+            f"{name}: 元素视图 {view} 没有任何 name(i) 形式的元素访问 —— "
+            "夹具没跨到这条路")
 
         rc = _run(["g++", "-std=c++17", "-fsyntax-only", "-I", str(out),
                    "-I", str(ROOT / "src"), str(cpp[0])])
         assert rc.returncode == 0, (
-            f"{name}: 生成的 C++ 未通过编译（() 形态的字符下标正是这个错）：\n"
-            + rc.stderr[:2000])
+            f"{name}: 生成的 C++ 未通过编译（元素视图的赋值 / CHARACTER "
+            "实参正是这条路的判据）：\n" + rc.stderr[:2000])
 
 
 def test_numeric_assumed_size_dummy_still_keeps_fortran_form(tmp_path):

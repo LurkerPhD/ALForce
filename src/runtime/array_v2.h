@@ -12,6 +12,7 @@
 #include <array>
 #include <vector>
 #include <cstring>
+#include <cstdint>
 #include <type_traits>
 #include <cassert>
 
@@ -27,6 +28,19 @@ struct range {
     range(int s, int e) : start(s), end(e), step(1) {} // {s, e} via init-list
     range(int s, int e, int st) : start(s), end(e), step(st) {} // {s, e, st} strided
 };
+
+// The [lo, hi] byte span of a flat run of ``n`` elements at ``p`` with the
+// given element stride.  ``uintptr_t`` rather than pointer ``<`` because two
+// unrelated runs may not be compared relationally.
+template<typename T>
+inline void _run_span(const T* p, int n, int stride,
+                      uintptr_t& lo, uintptr_t& hi) {
+    uintptr_t p0 = reinterpret_cast<uintptr_t>(p);
+    uintptr_t d = (uintptr_t)(stride < 0 ? -stride : stride)
+                  * sizeof(T) * (uintptr_t)(n > 0 ? n - 1 : 0);
+    lo = stride < 0 ? p0 - d : p0;
+    hi = stride < 0 ? p0 : p0 + d;
+}
 
 // ── A section bound the source left OUT ──────────────────────────
 // Fortran 2018 9.5.3.3 makes both bounds of a subscript-triplet optional:
@@ -1577,6 +1591,30 @@ struct arr {
         range_proxy& operator=(const range_proxy& src) {
             if (this == &src) return *this;
             int n = src._count < _count ? src._count : _count;
+            // Fortran evaluates the right-hand side before storing any
+            // element, so an in-place walk is only legal when the two runs
+            // do NOT overlap (see _sec_overlaps).  Both strides 1: each side
+            // is a flat run, so memmove IS the temporary semantics and costs
+            // what a plain copy did whenever they are disjoint.
+            if (_stride == 1 && src._stride == 1) {
+                std::memmove(_start, src._start, sizeof(T) * (size_t)n);
+                return *this;
+            }
+            // Strided: the extents live on the base array, not here, so this
+            // operator cannot tell a disjoint pair from a self-overlap.
+            // Compare the address spans instead (gaps included, i.e.
+            // conservative) and snapshot only when they may share storage.
+            uintptr_t a_lo, a_hi, b_lo, b_hi;
+            _run_span<T>(_start, n, _stride, a_lo, a_hi);
+            _run_span<T>(src._start, n, src._stride, b_lo, b_hi);
+            if (!(a_hi < b_lo || b_hi < a_lo)) {
+                std::vector<T> tmp((size_t)n);
+                for (int i = 0; i < n; i++)
+                    tmp[(size_t)i] = src._start[i * src._stride];
+                for (int i = 0; i < n; i++)
+                    _start[i * _stride] = tmp[(size_t)i];
+                return *this;
+            }
             for (int i = 0; i < n; i++)
                 _start[i * _stride] = src._start[i * src._stride];
             return *this;
@@ -1657,6 +1695,26 @@ struct arr {
         slice_proxy& operator=(const slice_proxy& src) {
             if (this == &src) return *this;
             int n = src._count < _count ? src._count : _count;
+            // Fortran evaluates the right-hand side before storing any
+            // element, so an in-place forward walk is only legal while the
+            // two runs do not overlap (see _sec_overlaps).  Both strides 1
+            // makes each side a flat run: memmove is the temporary semantics
+            // and costs what the plain copy did when they are disjoint.
+            if (_stride == 1 && src._stride == 1) {
+                std::memmove(_start, src._start, sizeof(T) * (size_t)n);
+                return *this;
+            }
+            uintptr_t a_lo, a_hi, b_lo, b_hi;
+            _run_span<T>(_start, n, _stride, a_lo, a_hi);
+            _run_span<T>(src._start, n, src._stride, b_lo, b_hi);
+            if (!(a_hi < b_lo || b_hi < a_lo)) {
+                std::vector<T> tmp((size_t)n);
+                for (int i = 0; i < n; i++)
+                    tmp[(size_t)i] = src._start[i * src._stride];
+                for (int i = 0; i < n; i++)
+                    _start[i * _stride] = tmp[(size_t)i];
+                return *this;
+            }
             for (int i = 0; i < n; i++) _start[i * _stride] = src._start[i * src._stride];
             return *this;
         }
@@ -2359,6 +2417,15 @@ public:
     template<typename V,
              std::enable_if_t<!std::is_same_v<std::decay_t<V>, farrs>, int> = 0>
     farrs& operator=(const V& v) { _as_arr() = v; return *this; }
+    // ``X = (/1, 2, 3/)`` — a constructor list assigned to the WHOLE array.
+    // Non-template on purpose: a braced-init-list does not participate in
+    // template deduction, so the ``const V&`` overload above can never
+    // receive one, and without this the list would fall to the element loop
+    // and be spelled as raw subscripts.
+    farrs& operator=(std::initializer_list<T> il) {
+        _as_arr() = il;
+        return *this;
+    }
     // Copy assignment must write the ELEMENTS (the implicit one would be
     // deleted anyway since the operand is an lvalue array member), so a
     // module array copy in generated code lands in storage, not in a
@@ -3479,6 +3546,41 @@ struct _sec_odo {
     }
 };
 
+// True when two sections of the SAME array may share storage.  Fortran
+// intrinsic assignment behaves as though the right-hand side were fully
+// evaluated before any element of the left-hand side is stored, so an
+// in-place element walk is only legal when the two do NOT overlap:
+// ``A(2:6) = A(1:5)`` (A = 10 20 30 40 50 60 70 80) stored A[1]=A[0], then
+// A[2]=A[1] — the value it had just written — and collapsed the whole
+// destination onto 10.
+//
+// A different base pointer means a different array, so the offsets below —
+// all relative to their own base — would not be comparable and the sections
+// cannot overlap.  Within one array the bases are equal (the section scan
+// leaves the base at the array start and puts the difference in the
+// offsets), so the per-dimension spans are directly comparable.  The span
+// is conservative (a strided section's span includes its gaps): a false
+// "overlaps" costs one temporary, a false "disjoint" is a wrong answer.
+template<typename T, int R>
+inline bool _sec_overlaps(T* ap, const int* aoff, const int* astep,
+                          const int* acnt, const int* aext,
+                          T* bp, const int* boff, const int* bstep,
+                          const int* bcnt, const int* bext) {
+    if (ap != bp) return false;
+    ptrdiff_t a_lo = 0, a_hi = 0, b_lo = 0, b_hi = 0;
+    for (int d = 0; d < R; ++d) {
+        ptrdiff_t as = astep[d] * (ptrdiff_t)aext[d];   // this dim's flat stride
+        ptrdiff_t ae = (acnt[d] > 0) ? as * (acnt[d] - 1) : 0;
+        a_lo += aoff[d] + (ae < 0 ? ae : 0);
+        a_hi += aoff[d] + (ae > 0 ? ae : 0);
+        ptrdiff_t bs = bstep[d] * (ptrdiff_t)bext[d];
+        ptrdiff_t be = (bcnt[d] > 0) ? bs * (bcnt[d] - 1) : 0;
+        b_lo += boff[d] + (be < 0 ? be : 0);
+        b_hi += boff[d] + (be > 0 ? be : 0);
+    }
+    return !(a_hi < b_lo || b_hi < a_lo);
+}
+
 template<typename T, int R>
 class arrs_section {
 public:
@@ -3585,6 +3687,16 @@ public:
     arrs_section& operator=(const arrs_section& s) {
         if (this == &s) return *this;
         int n = _count() < s._count() ? _count() : s._count();
+        // A destination that OVERLAPS its source must not be written in
+        // place (Fortran evaluates the RHS first — see _sec_overlaps).
+        // Only a genuine overlap pays for the temporary.
+        if (_sec_overlaps<T, R>(_p, _off, _step, _cnt, _ext,
+                                s._p, s._off, s._step, s._cnt, s._ext)) {
+            std::vector<T> tmp((size_t)n);
+            for (int i = 0; i < n; ++i) tmp[(size_t)i] = s._p[s._flat(i)];
+            for (int i = 0; i < n; ++i) _p[_flat(i)] = tmp[(size_t)i];
+            return *this;
+        }
         for (int i = 0; i < n; ++i) _p[_flat(i)] = s._p[s._flat(i)];
         return *this;
     }

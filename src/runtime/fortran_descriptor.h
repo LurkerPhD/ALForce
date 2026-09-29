@@ -887,24 +887,6 @@ public:
         return r;
     }
 
-    // ── Lazy accumulator for a slice_view destination ──────────
-    // ``ke(..) = ke(..) + dum2(..) * intfac`` (MITC4, inside the Gauss-point
-    // loop) has a slice_view on the LEFT, so the fused path f2c::arr already
-    // has for this exact statement (arr::operator=(arr_accum_section)) never
-    // applies: slice_view's own operators materialize, and the global eager
-    // operator+ then builds a whole-matrix temporary per Gauss point.  This
-    // node defers the RHS so the destination can absorb it in ONE walk.
-    // ``_read(i)`` is the 0-based column-major delta the destination adds to
-    // its own element i (``Op`` negates it for the ``-`` form) — the same
-    // contract arrs_section_scalar_op already honors.
-    template <typename V, typename N, int Op>
-    struct slice_accum_scalar {
-        V _v;      // the destination view (walked by the fused operator=)
-        N _rhs;    // arrs_section_scalar_op: _read(i) / _count()
-        int _count() const { return _rhs._count(); }
-        T _read(int i) const { return Op == 0 ? _rhs._read(i) : -_rhs._read(i); }
-    };
-
     // ── Array-section (triplet) slices ─────────────────────────
     // A section of a native-Fortran descriptor (``a(i, :)``) lowers to
     // ``.slice({i, i}, {0, 0})`` — the same range syntax as ``f2c::arr``'s
@@ -1083,6 +1065,26 @@ public:
         // views are covered too.  Each range dim traverses its own
         // descriptor dim; the fixed subscripts' contribution rides in
         // ``_base_off``.
+        // This section as a single contiguous column-major run, given as its
+        // element COUNT (0 = not contiguous).  The count is the section's own
+        // ``size()``, which is the one statement of ``_count(k)`` above — not
+        // the source's ``capacity()``: a source with a larger extent must not
+        // make the copy run past the section's own last element.
+        //
+        // The condition is that every dim iterates a whole descriptor
+        // dimension in order at unit stride, so the elements are adjacent.
+        // That is exactly the ``b(1:6,1:6*elgp)`` shape.
+        ptrdiff_t _contiguous_count() const {
+            if (_arr->_elem_span() != (ptrdiff_t)sizeof(T)) return 0;
+            for (int k = 0; k < R; ++k) {
+                if (_dim[k] != k || _step[k] != 1) return 0;
+                ptrdiff_t lb = _arr->_lbound(k);
+                if (_start[k] != lb) return 0;
+                if (_end[k] != lb + _arr->_extent(k) - 1) return 0;
+            }
+            return size();
+        }
+
         template <typename Fn>
         void _each(Fn&& fn) const {
             // A section with a ZERO-EXTENT dimension has no elements: the
@@ -1153,6 +1155,20 @@ public:
         // shaped form).
         template <int R2, std::enable_if_t<R2 == R && (R != 1), int> = 0>
         slice_view& operator=(const arr<T, R2>& src) {
+            // Contiguous fast path: a full-dimension, stride-1 section of a
+            // contiguous descriptor (``b(1:6,1:6*elgp) = local``) is a flat
+            // memcpy.  Without it the element walk dominated the routine --
+            // MITC_TRANSFORM_B ran 1362 instructions against the Fortran
+            // reference's 161, and the copy is 6*ELGP*6 doubles.
+            if (ptrdiff_t n = _contiguous_count(); n > 0) {
+                ptrdiff_t first = _base_off;
+                for (int k = 0; k < R; ++k)
+                    first += (_start[k] - _arr->_lbound(k))
+                           * _arr->_stride_elems(k);
+                std::memcpy(_arr->_elem_ptr(first), src.data(),
+                            sizeof(T) * (size_t)n);
+                return *this;
+            }
             ptrdiff_t n = 1;
             _each([&](T* p) { *p = src(n); ++n; });
             return *this;
@@ -1194,43 +1210,6 @@ public:
             auto av = src.to_arr();
             ptrdiff_t n = 1;
             _each([&](T* p) { *p = av(n); ++n; });
-            return *this;
-        }
-
-        // ── Lazy accumulation (``ke(..) = ke(..) + dum2(..) * intfac``) ──
-        // More specialized than the generic ``operator+(slice_view, A)``
-        // below, so it wins for this RHS without touching any other form.
-        // The destination keeps its own storage: the fused operator= reads
-        // each element and adds the node's delta in place, so no
-        // whole-matrix temporary is built per Gauss point.
-        template <typename E, typename S, int SOp, bool SRev>
-        friend slice_accum_scalar<slice_view,
-                                  arrs_section_scalar_op<T, R, E, S, SOp, SRev>,
-                                  0>
-        operator+(const slice_view& a,
-                  const arrs_section_scalar_op<T, R, E, S, SOp, SRev>& b) {
-            return {a, b};
-        }
-        template <typename E, typename S, int SOp, bool SRev>
-        friend slice_accum_scalar<slice_view,
-                                  arrs_section_scalar_op<T, R, E, S, SOp, SRev>,
-                                  1>
-        operator-(const slice_view& a,
-                  const arrs_section_scalar_op<T, R, E, S, SOp, SRev>& b) {
-            return {a, b};
-        }
-        // The fused write-back: ONE walk of the destination, reading the
-        // RHS delta by 0-based column-major index — the order _each and the
-        // node both use, so the pairing matches the materialized path
-        // element-for-element.
-        template <typename N, int Op>
-        slice_view& operator=(const slice_accum_scalar<slice_view, N, Op>& e) {
-            const int m = e._count();
-            int i = 0;
-            _each([&](T* p) {
-                if (i < m) *p = static_cast<T>(*p + e._read(i));
-                ++i;
-            });
             return *this;
         }
 

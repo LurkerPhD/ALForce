@@ -2379,9 +2379,25 @@ def _lower_substring_ref(expr: HirSubstringRef,
     # same ``is_assumed_shape`` discriminator _lower_external_module_array
     # uses for plain subscripts, so subscript+substring must not diverge into
     # C-style ``[]`` (gap_module_char_substr_index).
+    # A USE-imported module array takes the readable ``name(i)`` subscript
+    # whenever its DECLARATION carries one.  The declaration is the
+    # authority, and it is the same predicate the emitter declares with:
+    #
+    #   * a DESCRIPTOR (``f2c::fortran_array``) has the 1-based operator();
+    #   * an explicit-shape array with a compile-time extent is declared
+    #     ``farrs`` (``type_mapping.module_array_is_farrs``) and has it too;
+    #   * only a genuinely flat declaration — a symbolic extent, emitted as
+    #     ``extern T name[]`` — does not, and keeps the flat subscript.
+    #
+    # Testing only for the descriptor made an ``farrs`` module array such as
+    # MODEL_STUF's ``ELMTYP(23)`` render ``elmtyp[(i) - 1]({1, 5})`` against a
+    # type that HAS operator() — the plain forbidden form, in 8 sites.  The
+    # same omission in the plain-subscript path was already fixed there
+    # (``elem_form_of`` answers OP_CALL for it); this is the substring path.
     fortran_style_indices = (
         ext_info is not None
-        and is_descriptor_view(ext_cpp_type)
+        and (is_descriptor_view(ext_cpp_type)
+             or module_array_is_farrs(ext_cpp_type))
     )
 
     # A USE-imported external-module EXPLICIT-shape array is a bare C array

@@ -374,5 +374,86 @@ def test_no_flat_bracket_emission_in_lowering():
         f"lowering 里 FLAT 形态的构造点从 6 涨到 {n} —— 有新的 [] 发射源")
 
 
+# ═══════════════════════════════════════════════════════════════════
+# 5. 模块数组(跨文件/符号 extent)的元素与元素子串
+# ═══════════════════════════════════════════════════════════════════
+
+# 三个文件,因为这条路的判据就是「USE 导入的模块数组」——
+# 模块和调用方放同一文件时 ``ext_info`` 为 None,根本走不到。
+_MODULE_ARRAY = {
+    "sc.f90": """\
+      MODULE SCONTR
+      INTEGER, PARAMETER :: METYPE = 3
+      END MODULE SCONTR
+""",
+    "ms.f90": """\
+      MODULE MODEL_STUF
+      USE SCONTR, ONLY: METYPE
+      CHARACTER(8) :: ELMTYP(METYPE) = (/'BAR     ','TRIA3   ','HEXA    '/)
+      END MODULE MODEL_STUF
+""",
+    "use.f90": """\
+      SUBROUTINE CHK
+      USE MODEL_STUF, ONLY: ELMTYP
+      INTEGER I, METYPE
+      METYPE = 3
+      DO I = 1, METYPE
+        IF (ELMTYP(I)(1:5) == 'TRIA3') WRITE(*,'(A,I1)') 'T', I
+        IF (ELMTYP(I)(1:4) == 'HEXA') WRITE(*,'(A,I1)') 'H', I
+        IF (ELMTYP(I) == 'BAR     ') WRITE(*,'(A,I1)') 'B', I
+      END DO
+      END
+      PROGRAM UP
+      CALL CHK
+      END
+""",
+}
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
+def test_module_array_element_and_substring(tmp_path):
+    """USE 导入的模块数组:``ELMTYP(I)`` 与 ``ELMTYP(I)(1:5)`` 都不得出现 ``[]``。
+
+    这条覆盖的是最隐蔽的一种:模块数组的 extent 来自**另一个模块的符号**
+    (``CHARACTER(8) :: ELMTYP(METYPE)``,``METYPE`` 由 ``USE SCONTR`` 导入)。
+    声明本身是正确的 ``farrs``(有 ``operator()``),但元素子串那条路只问了
+    ``is_descriptor_view``,对 ``farrs`` 为假,于是掉到 ``[i - lb]`` ——
+    **同一文件里同一个变量被写成两种形态**:
+
+        elmtyp[(i) - 1]({1, 5})     <- 元素子串(坏)
+        elmtyp(i)                   <- 普通元素(好)
+
+    最小复现需要三个文件:模块和调用方同文件时 ``ext_info`` 为 None,
+    走不到这条路。语料实测:MYSTRAN ``OFP3_STRN_NO_PCOMP.cpp`` 8 处。
+    """
+    for name, text in _MODULE_ARRAY.items():
+        (tmp_path / name).write_text(text)
+    out = tmp_path / "o_modarr"
+    r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
+              str(tmp_path / "sc.f90"), str(tmp_path / "ms.f90"),
+              str(tmp_path / "use.f90"), "-o", str(out), "--force"])
+    cpps = sorted(out.rglob("*.cpp"))
+    assert cpps, ("no .cpp emitted:\n"
+                  + (r.stdout or "")[-1500:] + (r.stderr or "")[-800:])
+    text = "\n".join(c.read_text() for c in cpps)
+
+    # 正例:两种形态都写成 Fortran 的原下标。
+    assert re.search(r'\belmtyp\(i\)', text), (
+        "模块数组的普通元素没写成 elmtyp(i):\n  "
+        + "\n  ".join(ln.strip() for ln in text.splitlines()
+                      if "elmtyp" in ln))
+    assert re.search(r'\belmtyp\(i\)\(\{1, 5\}\)', text), (
+        "模块数组的元素子串没写成 elmtyp(i)({{1, 5}}):\n  "
+        + "\n  ".join(ln.strip() for ln in text.splitlines()
+                      if "elmtyp" in ln))
+    # 反例:一个 [] 都不许有。
+    bad = _element_subscripts(text)
+    assert not bad, "转译器生成了 [] 下标:\n  " + "\n  ".join(bad)
+
+    rc = _compile(out, cpps[0] if len(cpps) == 1 else
+                  next(c for c in cpps if "use" in c.name))
+    assert rc.returncode == 0, rc.stderr[:2000]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

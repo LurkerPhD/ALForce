@@ -29,6 +29,7 @@ from src.cpp_ir.expressions import (
     CppSubstringRef, CppSubstringWrite, CppSliceRef,
 )
 from src.abi.names import F2C_INTEGER_CTOR, F2C_INTEGER_NAME, F2C_PTR_INT
+from src.abi.target import DEFAULT_TARGET
 from src.cpp_ir.nodes import (CppStatement, CppVarDecl, CppExprStmt,
                                CppFor, CppWhile, CppIf, CppCompound,
                                CppFunction, CppWriteStmt, CppSwitch,
@@ -73,7 +74,28 @@ def bind_module_aliases(stmts: List[CppStatement],
 
     Pure function: walks the CppIR tree (statements + expressions) via
     dataclass reflection, exactly like ``analysis.collect_cpp_var_names``.
+
+    A module symbol reaches the emitted text by TWO routes, and both are
+    rewritten here because they are the same reference:
+
+    * as a **reference node** carrying ``module_name`` (``CppVariableRef``,
+      ``CppArrayRef``, ...) — the ``_MODULE_NAMED_REFS`` branch; and
+    * as **rendered text inside a string field** — an array extent
+      (``CppArrayType.extents``), a slice bound (``CppSliceRange.lo/hi``),
+      an I/O unit number (``CppWriteStmt.unit``).  Those strings are built by
+      ``AbiTarget.module_symbol`` during type resolution and lowering, long
+      before this pass, and a reference-node walk cannot see them: the
+      reflection recursion stops at a ``str``.  The substitution search text
+      therefore comes from that SAME authority (never a hand-written
+      pattern), so the producer and this rewriter cannot drift apart.
     """
+    def _rebind_text(text: str) -> str:
+        for (module, orig), local in bindings.items():
+            mangled = DEFAULT_TARGET.module_symbol(module, orig)
+            if mangled in text:
+                text = text.replace(mangled, local)
+        return text
+
     def _visit(val: Any) -> None:
         if val is None:
             return
@@ -93,10 +115,21 @@ def bind_module_aliases(stmts: List[CppStatement],
                     setattr(val, 'safe_name', safe_ident(local))
         if is_dataclass(val):
             for f in fields(val):
-                _visit(getattr(val, f.name))
+                child = getattr(val, f.name)
+                if isinstance(child, str):
+                    new = _rebind_text(child)
+                    if new != child:
+                        setattr(val, f.name, new)
+                else:
+                    _visit(child)
         elif isinstance(val, list):
-            for item in val:
-                _visit(item)
+            for i, item in enumerate(val):
+                if isinstance(item, str):
+                    new = _rebind_text(item)
+                    if new != item:
+                        val[i] = new
+                else:
+                    _visit(item)
 
     for s in stmts:
         _visit(s)

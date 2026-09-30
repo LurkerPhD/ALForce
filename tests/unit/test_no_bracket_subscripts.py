@@ -545,10 +545,6 @@ def test_module_array_expression_extent_is_a_compile_time_shape(tmp_path):
     assert rc.returncode == 0, rc.stderr[:2000]
 
 
-# ═══════════════════════════════════════════════════════════════════
-# 7. runtime 的容器类不得提供 operator[]
-# ═══════════════════════════════════════════════════════════════════
-
 def test_runtime_containers_expose_no_subscript_operator():
     """给转译代码用的容器类**不得提供** ``operator[]``。
 
@@ -737,3 +733,126 @@ def test_only_common_storage_is_a_raw_c_array(tmp_path):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 8. USE 导入的变量：别名只绑一次，正文里不得重复 mangled 符号
+# ═══════════════════════════════════════════════════════════════════
+#
+# 定义模块保持原生 Fortran 时，导入的变量只能通过链接符号
+# ``F2C_ABI_MODULE(mod, name)`` 引用。约定是在单元开头**绑一次**别名：
+#
+#     auto &elgp = F2C_ABI_MODULE(model_stuf, elgp);
+#
+# 之后正文一律用 ``elgp``。绑定曾经漏掉两类落点，因为它们**不是引用节点**，
+# 而是**已经渲染好的字符串**，引用节点的反射遍历看不见 ``str``：
+#
+#   * 数组声明的 extent —— ``f2c::array<f2c_r8, 2> bi(6, 6 * F2C_ABI_MODULE(...))``
+#     （MYSTRAN 677 个文件里 14691 处）；
+#   * I/O 的 unit —— ``f2c::write(F2C_ABI_MODULE(iount1, err), ...)``（13160 处）。
+#
+# 判据是**结果判据**：一个单元的函数体里，每个 ``(module, name)`` 的 mangled
+# 拼写最多出现 **一次**，且那一次必须是别名初始化（``auto &x = ...``）。
+# 这同时挡住「没绑定」和「绑定了但正文仍重复渲染」两种死法，且不随实现重构失效。
+
+_USE_ALIAS_MODULE = """\
+      MODULE MODEL_STUF
+      INTEGER :: ELGP
+      INTEGER :: LUNOUT
+      END MODULE MODEL_STUF
+"""
+
+_USE_ALIAS_USER = """\
+      SUBROUTINE BI_BUILD
+      USE MODEL_STUF, ONLY: ELGP, LUNOUT
+      REAL(8) :: BI(6, 6*ELGP)
+      INTEGER I, J
+      DO I = 1, 6
+        DO J = 1, 6*ELGP
+          BI(I, J) = DBLE(I + J)
+        END DO
+      END DO
+      WRITE(LUNOUT,'(F8.1)') BI(1, 1) + BI(6, 6*ELGP)
+      END
+      PROGRAM P
+      CALL BI_BUILD
+      END
+"""
+
+_MANGLED_RE = re.compile(r'F2C_ABI_MODULE\(\s*([A-Za-z_]\w*)\s*,\s*([A-Za-z_]\w*)\s*\)')
+
+
+def _unbound_mangled_refs(text: str) -> list:
+    """函数体里**不是**别名初始化的 ``F2C_ABI_MODULE(...)`` 出现。
+
+    每个 ``(module, name)`` 只允许出现在 ``auto &x = F2C_ABI_MODULE(...)``
+    这一处。模块**定义侧**的全局量（``f2c_i4 F2C_ABI_MODULE(m, x) = {};``）
+    是另一回事：那是定义，不是导入引用，按行首类型排除。
+    """
+    hits = []
+    for ln in text.splitlines():
+        s = ln.strip()
+        if not _MANGLED_RE.search(s):
+            continue
+        if re.match(r'^auto\s*&', s):
+            continue                       # 别名绑定 —— 唯一允许的落点
+        if re.match(r'^(?:extern\s+)?[\w:<>,\s*&]+F2C_ABI_MODULE\(', s):
+            continue                       # 模块定义侧的全局量声明
+        hits.append(s)
+    return hits
+
+
+def test_use_imported_variable_renders_through_its_alias(tmp_path):
+    """导入变量在声明 extent 与 I/O unit 里都必须走别名，不得重复 mangled。
+
+    ``auto &elgp = F2C_ABI_MODULE(model_stuf, elgp);`` 已经在单元开头绑好了，
+    同一单元后面还写 ``6 * F2C_ABI_MODULE(model_stuf, elgp)`` 就是把已经具名的
+    存储再拼一遍链接符号 —— 值没错，但它让生成码读起来不像 Fortran，
+    且让「这个名字在这个单元里叫什么」有两个答案。作者 2026-09-30 的契约是
+    只有一个答案：单元内的别名。
+    """
+    (tmp_path / "ms.f90").write_text(_USE_ALIAS_MODULE)
+    (tmp_path / "u.f90").write_text(_USE_ALIAS_USER)
+    out = tmp_path / "o_use_alias"
+    r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
+              str(tmp_path / "ms.f90"), str(tmp_path / "u.f90"),
+              "-o", str(out), "--force"])
+    cpps = sorted(out.rglob("*.cpp"))
+    assert cpps, ("no .cpp emitted:\n"
+                  + (r.stdout or "")[-1500:] + (r.stderr or "")[-800:])
+    text = "\n".join(f.read_text() for f in sorted(out.rglob("*"))
+                     if f.suffix in (".cpp", ".h"))
+
+    # 正例 1：别名确实绑定了。
+    assert re.search(r'auto &elgp = F2C_ABI_MODULE\(model_stuf, elgp\)', text), (
+        "导入变量没有被绑成局部别名：\n  "
+        + "\n  ".join(ln.strip() for ln in text.splitlines()
+                      if "ELGP" in ln.upper() or "elgp" in ln))
+
+    # 正例 2：声明行的 extent 与 I/O unit 用的都是别名本身。
+    #
+    # 断言必须锚定**声明行**：同一个文件里 ``bi(6, 6 * elgp)`` 这个形状在
+    # WRITE 语句的**元素引用**处也出现（那处本来就正确走别名），拿它当判据
+    # 会在声明行仍是 mangled 时也匹配成功 —— 一条永远绿的假门禁。
+    decl_lines = [ln.strip() for ln in text.splitlines()
+                  if "f2c::array" in ln and "bi(" in ln]
+    assert decl_lines, ("没找到 bi 的数组声明行：\n  "
+                        + "\n  ".join(ln.strip() for ln in text.splitlines()
+                                      if "bi" in ln))
+    assert any("elgp" in ln and "F2C_ABI_MODULE" not in ln
+               for ln in decl_lines), (
+        "数组声明的 extent 没有走别名（仍是 mangled 拼写）：\n  "
+        + "\n  ".join(decl_lines))
+    assert re.search(r'f2c::write\(\s*lunout\s*,', text), (
+        "WRITE 的 unit 没有走别名（仍是 mangled 拼写）：\n  "
+        + "\n  ".join(ln.strip() for ln in text.splitlines()
+                      if "f2c::write(" in ln))
+
+    # 反例：正文里任何一处未绑定的 mangled 引用都是缺陷。
+    bad = _unbound_mangled_refs(text)
+    assert not bad, (
+        "正文里出现了未绑定的 F2C_ABI_MODULE 引用（应只出现于 auto & 别名初始化）：\n  "
+        + "\n  ".join(bad[:12]))
+
+    rc = _compile(out, next(c for c in cpps if "u" in c.name))
+    assert rc.returncode == 0, rc.stderr[:2000]

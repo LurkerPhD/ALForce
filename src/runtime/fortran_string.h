@@ -416,8 +416,8 @@ public:
     operator void*() const { return const_cast<char*>(data_); }
 
     // Bracket subscript (0-based, for generated code compatibility)
-    char& operator[](size_t i) { return data_[i]; }
-    const char& operator[](size_t i) const { return data_[i]; }
+    char& flat_elem(size_t i) { return data_[i]; }
+    const char& flat_elem(size_t i) const { return data_[i]; }
 
     // Assign from different-sized fstring (Fortran semantics: truncate/pad)
     template<size_t M>
@@ -754,12 +754,12 @@ public:
 
     // ── Bracket indexing (0-based, for assumed-size character arrays) ──
     // In CHARACTER*(*) arr(*), each element is len_ chars long.
-    // operator[] returns a mutable view of the i-th element.
-    fstring_view operator[](size_t i) {
+    // flat_elem returns a mutable view of the i-th element.
+    fstring_view flat_elem(size_t i) {
         char* ptr = data_ + i * len_;
         return fstring_view(ptr, len_);
     }
-    fstring_view operator[](size_t i) const {
+    fstring_view flat_elem(size_t i) const {
         const char* ptr = data_ + i * len_;
         return fstring_view(const_cast<char*>(ptr), len_);
     }
@@ -966,7 +966,7 @@ private:
 //
 // Why this is not ``fstring_view``.  The old binding exposed the buffer as a
 // bare ``fstring_view`` and reached elements through its **0-based
-// ``operator[]``**, producing ``jcard[(i) - 1]``: the ``- 1`` was index
+// ``flat_elem``**, producing ``jcard[(i) - 1]``: the ``- 1`` was index
 // arithmetic the transpiler did in Python, and ``[]`` is not a subscript
 // Fortran ever writes.  An element here is a whole CHARACTER, not a char,
 // so the accessor must return a view — and a view-returning accessor cannot
@@ -1139,8 +1139,8 @@ public:
     char operator()(size_t i) const { return data_[i - 1]; }
 
     // 0-based indexing (generated-code compatibility)
-    char& operator[](size_t i) { return data_[i]; }
-    char operator[](size_t i) const { return data_[i]; }
+    char& flat_elem(size_t i) { return data_[i]; }
+    char flat_elem(size_t i) const { return data_[i]; }
 
     // Substring: s(i:j) — 1-based, inclusive
     std::string substr(size_t i, size_t j) const {
@@ -1453,8 +1453,8 @@ public:
     char operator()(size_t i) const { return static_cast<const char*>(data_)[i - 1]; }
 
     // 0-based indexing (generated-code compatibility)
-    char& operator[](size_t i) { return static_cast<char*>(data_)[i]; }
-    char operator[](size_t i) const { return static_cast<const char*>(data_)[i]; }
+    char& flat_elem(size_t i) { return static_cast<char*>(data_)[i]; }
+    char flat_elem(size_t i) const { return static_cast<const char*>(data_)[i]; }
 
     // Substring: s(i:j) — 1-based, inclusive
     std::string substr(size_t i, size_t j) const {

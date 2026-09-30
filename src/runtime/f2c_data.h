@@ -89,8 +89,8 @@ struct data_arr {
     T val[N];
 
     // Array access
-    T& operator[](std::size_t i) { return val[i]; }
-    const T& operator[](std::size_t i) const { return val[i]; }
+    T& flat_elem(std::size_t i) { return val[i]; }
+    const T& flat_elem(std::size_t i) const { return val[i]; }
 
     // Pointer decay (for I/O: sizeof(arr) etc.)
     operator T*() { return val; }

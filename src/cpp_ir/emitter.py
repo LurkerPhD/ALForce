@@ -1249,6 +1249,29 @@ def _emit_header_guard(tu: CppTranslationUnit, lines: List[str]) -> str:
     return guard
 
 
+def _member_shape_is_compile_time(cpp_arr: "CppArrayType") -> bool:
+    """True when a struct member array's shape is a compile-time fact.
+
+    The same question ``type_mapping._array_shape_is_compile_time`` answers,
+    asked here because the emitter must choose the DECLARATION and the
+    authority lives in the type layer.  A member whose shape qualifies is
+    inline storage (``farrs``); one whose extent is unknown (an ALLOCATABLE
+    member's deferred shape, recorded as the ``"0"`` marker) keeps the
+    runtime-extent container.
+    """
+    if getattr(cpp_arr, 'is_assumed_shape', False):
+        return False
+    for e in cpp_arr.extents:
+        t = str(e).strip()
+        if not t.isdigit() or int(t) <= 0:
+            return False
+    for b in (getattr(cpp_arr, 'lower_bounds', []) or []):
+        s = str(b).strip()
+        if not (s.lstrip("-").isdigit() and s.lstrip("-") != ""):
+            return False
+    return True
+
+
 def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
     """Emit struct definitions into the header lines."""
     if not tu.struct_defs:
@@ -1256,6 +1279,31 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
     for sd in tu.struct_defs:
         lines.append(f"struct {sd.name}" + " {")
         for m in sd.members:
+            # A member ARRAY whose shape is a compile-time fact is declared as
+            # the same inline-storage type every other statically-shaped array
+            # gets (``farrs`` — spelled through ``farrs_type_name``, never by
+            # inference here).  ``emit_type`` alone would print the bare
+            # ``f2c::array<T, N>``, i.e. the RUNTIME-extent container, whose
+            # storage is empty until ``resize`` — so ``o%items(1)%value = 1.0``
+            # wrote out of bounds and every read came back wrong (measured:
+            # four e2e cases, all silently 0.0).  A deferred/unknown shape
+            # keeps that runtime form, which is what the ALLOCATABLE branch of
+            # ``derived_type_member_to_cpp_member`` intends.
+            cpp_arr = m.type if isinstance(m.type, CppArrayType) else None
+            if (cpp_arr is not None and cpp_arr.extents
+                    and not m.array_extents
+                    and _member_shape_is_compile_time(cpp_arr)):
+                _lbs = [str(b).strip() for b in (cpp_arr.lower_bounds or [])]
+                _spec = ", ".join(
+                    [str(e).strip() for e in cpp_arr.extents]
+                    + (_lbs if len(_lbs) == len(cpp_arr.extents)
+                       else ["1"] * len(cpp_arr.extents)))
+                from src.abi.names import farrs_type_name
+                init = f" = {m.init}" if m.init else ""
+                lines.append(
+                    f"    {farrs_type_name(emit_type(cpp_arr.element_type), _spec)}"
+                    f" {m.name}{init};")
+                continue
             mtype = emit_type(m.type)
             init = f" = {m.init}" if m.init else ""
             if m.array_extents:

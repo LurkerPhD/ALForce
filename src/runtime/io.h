@@ -1761,7 +1761,7 @@ struct read_builder {
             }
         } else {
             for (size_t _i = 0; _i < n; ++_i) {
-                (*this), arr[_i];
+                (*this), arr.flat_elem(_i);
             }
         }
         return *this;
@@ -2794,7 +2794,7 @@ inline read_builder read(int unit, const f2c::arr<f2c_i4, N>& fmt_arr) {
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        uint64_t val = static_cast<uint64_t>(fmt_arr[ai]);
+        uint64_t val = static_cast<uint64_t>(fmt_arr(ai + 1));
         for (int bi = 0; bi < static_cast<int>(sizeof(f2c_i4)); ++bi) {
             char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
             if (c == '\0') break;
@@ -2829,13 +2829,12 @@ inline read_builder read(int unit, const f2c::arr<E, N>& fmt_arr) {
     // below; a Fortran READ statement's format does not nest.
     static thread_local std::string buf;
     buf.clear();
-    // operator[] is the 0-based flat accessor (operator() is the 1-based
     // Fortran one); the WRITE-side decoder uses it the same way.  Using the
     // 1-based form here skipped the last element and read one past the end.
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
         unsigned char raw[sizeof(E)];
-        E e = fmt_arr[ai];
+        E e = fmt_arr(ai + 1);
         std::memcpy(raw, &e, sizeof(E));
         int nc = 0;
         while (nc < static_cast<int>(sizeof(E)) && raw[nc] != '\0' && raw[nc] != ' ')
@@ -2853,7 +2852,7 @@ inline read_builder read(int unit, const f2c::fixed_arr<f2c_i4, N>& fmt_arr) {
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        uint64_t val = static_cast<uint64_t>(fmt_arr[ai]);
+        uint64_t val = static_cast<uint64_t>(fmt_arr(ai + 1));
         for (int bi = 0; bi < static_cast<int>(sizeof(f2c_i4)); ++bi) {
             char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
             if (c == '\0') break;
@@ -2878,7 +2877,7 @@ inline read_builder read(int unit, const f2c::arr<f2c_r4, N>& fmt_arr) {
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        f2c_r4 fval = fmt_arr[ai];
+        f2c_r4 fval = fmt_arr(ai + 1);
         char bytes[sizeof(f2c_r4)];
         std::memcpy(bytes, &fval, sizeof(f2c_r4));
         for (size_t bi = 0; bi < sizeof(f2c_r4); ++bi) {
@@ -2902,7 +2901,7 @@ inline read_builder read(int unit, const f2c::fixed_arr<f2c_r4, N>& fmt_arr) {
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        f2c_r4 fval = fmt_arr[ai];
+        f2c_r4 fval = fmt_arr(ai + 1);
         char bytes[sizeof(f2c_r4)];
         std::memcpy(bytes, &fval, sizeof(f2c_r4));
         for (size_t bi = 0; bi < sizeof(f2c_r4); ++bi) {
@@ -2931,7 +2930,6 @@ inline read_builder read(int unit, const f2c::fixed_arr<f2c_r4, N>& fmt_arr) {
 // spelled out at the matching WRITE overload (write.h): naming containers
 // makes every new array family silently match nothing.  Whatever array
 // arrives — arr, fixed_arr, farrs, or a farrs_view dummy — its elements are
-// fstring<M> and it answers capacity() + 0-based operator[].
 template<typename FmtArr,
          typename E = std::decay_t<decltype(
              std::declval<const FmtArr&>()[0])>,
@@ -2941,7 +2939,7 @@ inline read_builder read(int unit, const FmtArr& fmt_arr) {
     _fmt_buf.clear();
     int cap = (int)fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        const E& el = fmt_arr[ai];
+        const E& el = fmt_arr(ai + 1);
         // ``el.capacity()`` rather than ``E::capacity()``: the trait also
         // admits proxies whose capacity() is non-static, and an ill-formed
         // call in the BODY is a hard error, not a SFINAE rejection.

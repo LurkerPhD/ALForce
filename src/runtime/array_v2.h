@@ -1005,8 +1005,8 @@ struct arr {
     auto operator()(A... a) const { return this->slice(_as_range(a)...); }
 
     // 0-based flat access (DEPRECATED — use operator() instead)
-    T& operator[](int i) { return _p[i]; }
-    const T& operator[](int i) const { return _p[i]; }
+    T& flat_elem(int i) { return _p[i]; }
+    const T& flat_elem(int i) const { return _p[i]; }
 
     // Cross-type array copy (e.g. arr<long>=arr<int> with element-wise conversion)
     template<typename U, std::enable_if_t<!std::is_same_v<U, T>, int> = 0>
@@ -1448,8 +1448,8 @@ struct arr {
         int capacity() const { return _count; }
         T* data() { return _row_start; }
         const T* data() const { return _row_start; }
-        T& operator[](int i) { return _row_start[i * _stride]; }
-        const T& operator[](int i) const { return _row_start[i * _stride]; }
+        T& flat_elem(int i) { return _row_start[i * _stride]; }
+        const T& flat_elem(int i) const { return _row_start[i * _stride]; }
     };
     struct col_proxy {
         T* _col_start;
@@ -1533,8 +1533,8 @@ struct arr {
         int capacity() const { return _count; }
         T* data() { return _col_start; }
         const T* data() const { return _col_start; }
-        T& operator[](int i) { return _col_start[i]; }
-        const T& operator[](int i) const { return _col_start[i]; }
+        T& flat_elem(int i) { return _col_start[i]; }
+        const T& flat_elem(int i) const { return _col_start[i]; }
     };
 
     // ── Partial row/column range proxy ──
@@ -1649,8 +1649,8 @@ struct arr {
         }
         int size() const { return _count; }
         int capacity() const { return _count; }
-        T& operator[](int i) { return _start[i * _stride]; }
-        const T& operator[](int i) const { return _start[i * _stride]; }
+        T& flat_elem(int i) { return _start[i * _stride]; }
+        const T& flat_elem(int i) const { return _start[i * _stride]; }
     };
 
     // ── Slice proxy for range assignment ──
@@ -1754,8 +1754,8 @@ struct arr {
             for (int i = 0; i < _count; i++) result(i + 1) = _start[i * _stride];
             return result;
         }
-        T& operator[](int i) { return _start[i * _stride]; }
-        const T& operator[](int i) const { return _start[i * _stride]; }
+        T& flat_elem(int i) { return _start[i * _stride]; }
+        const T& flat_elem(int i) const { return _start[i * _stride]; }
     };
 
     // ── slice_proxy arithmetic operators (return arr<T,1>) ──
@@ -2412,8 +2412,8 @@ public:
     template<typename Tag,
              std::enable_if_t<_is_open_tag<std::decay_t<Tag>>::value, int> = 0>
     auto col(int j, Tag t) { return _as_arr().col(j, t); }
-    T& operator[](int i) { return _buf[i]; }
-    const T& operator[](int i) const { return _buf[i]; }
+    T& flat_elem(int i) { return _buf[i]; }
+    const T& flat_elem(int i) const { return _buf[i]; }
     template<typename V,
              std::enable_if_t<!std::is_same_v<std::decay_t<V>, farrs>, int> = 0>
     farrs& operator=(const V& v) { _as_arr() = v; return *this; }
@@ -2603,8 +2603,8 @@ public:
     template<typename Tag,
              std::enable_if_t<_is_open_tag<std::decay_t<Tag>>::value, int> = 0>
     auto col(int j, Tag t) { return _as_arr().col(j, t); }
-    T& operator[](int i) { return _p[i]; }
-    const T& operator[](int i) const { return _p[i]; }
+    T& flat_elem(int i) { return _p[i]; }
+    const T& flat_elem(int i) const { return _p[i]; }
     template<typename V,
              std::enable_if_t<!std::is_same_v<std::decay_t<V>, farrs_view>, int> = 0>
     farrs_view& operator=(const V& v) { _as_arr() = v; return *this; }
@@ -3418,8 +3418,8 @@ struct fixed_arr {
     fixed_arr(std::initializer_list<T> il) { int i = 0; for (auto v : il) if (i < N) _d[i++] = v; }
     T& operator()(int i) { return _d[i - _lb[0]]; }
     const T& operator()(int i) const { return _d[i - _lb[0]]; }
-    T& operator[](int i) { return _d[i]; }
-    const T& operator[](int i) const { return _d[i]; }
+    T& flat_elem(int i) { return _d[i]; }
+    const T& flat_elem(int i) const { return _d[i]; }
     T* data() { return _d.data(); }
     const T* data() const { return _d.data(); }
     size_t size() const { return N; }
@@ -3634,7 +3634,7 @@ public:
         for (int d = 0; d < R; ++d) o += _off[d] + (is[d] - 1) * _step[d];
         return _p[o];
     }
-    T& operator[](int i) const { return _p[_flat(i)]; }
+    T& flat_elem(int i) const { return _p[_flat(i)]; }
 
     // ── Lazy-expression protocol ──────────────────────────────────────
     // What the lazy nodes above call, and what a fused operator= walks.

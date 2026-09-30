@@ -41,14 +41,12 @@ from src.hir.nodes import (
     HirVariable, HirArrayRef, HirSubstringRef, HirBinaryOp,
     HirUnaryOp, HirFunctionCall, HirCallArg, HirImpliedDo, HirLiteral,
 )
-from src.cpp_ir.expressions import FLAT as _FLAT
 from src.lowering.expr_hir import (
     lower_expr, expr_to_str, LowerContext, _safe_array_name,
     external_module_var_info, external_module_var_ref, ExternalModuleVarInfo,
     mangle_external_module_extents, _member_array_info,
-    _member_is_scalar_string, _is_assumed_char_elem_array, elem_form_of,
-    _char_array_is_assumed_size,
-    _flatten_adj, is_descriptor_view, is_bare_array_view,
+    _member_is_scalar_string, _is_assumed_char_elem_array,
+    is_descriptor_view, is_bare_array_view,
     _char_ret_prelude, _wrap_bare_array_view,
     _arr_extents_constant_nonzero, _elem_is_numeric,
 )
@@ -663,7 +661,6 @@ def _lower_hir_stmt_func(stmt: HirAssignment, ctx: LowerContext) -> Optional[Lis
         sym = gs.get(pname)
         if sym and hasattr(sym, 'cpp_type') and sym.cpp_type and not getattr(sym, 'is_array', False):
             param_types[pname] = sym.cpp_type
-        else:
             # Statement-function dummies carry no scoped symbol; consult
             # ImplicitResolverPass's per-unit implicit map instead of
             # re-applying the I-N rule here (typing is an analysis-phase
@@ -1240,7 +1237,6 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
         # arr[i-1] (gap_char_arr_elem_substr_clear / gap_module_char_substr_index).
         mod = ""
         fortran_style = False
-        flat_0based = False
         # Fixed-size derived-type member (``T member[N]``): a raw C array with
         # no operator(), so its element is selected by a flat ``[i - lb]``.
         _member_raw_elem = ""
@@ -1254,32 +1250,13 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
             ctx.parent_unit_name, ctx.global_symbols)
         if ext_info is not None and is_descriptor_view(ext_info.get("cpp_type")):
             mod = ext_info["module"]
-            fortran_style = True
-        elif ext_info is not None and is_bare_array_view(
-                ext_info.get("cpp_type")):
-            # USE-imported external-module EXPLICIT-shape array is flat
-            # column-major C storage (``extern T name[N1 * N2]``, no
-            # ``operator()``): a multi-dim element substring write must
-            # subscript the flat storage with a flattened column-major
-            # index, exactly like the plain-subscript paths
-            # (``_flatten_adj``) — never ``arr(i, j)``, which does not
-            # compile (gap_char2d_substr_assign).  The flattened 0-based
-            # single index is passed through with ``flat_0based`` so
-            # CppSubstringWrite renders ``arr[idx]`` (no extra -1), the
-            # same form as the plain element read below.  1-D elements
-            # stay untouched (single index, no flattening needed).
-            cat = ext_info["cpp_type"]
-            if len(idx_exprs) > 1 and isinstance(cat, CppArrayType):
-                _ext = list(cat.extents or [])
-                _lbs = list(cat.lower_bounds or ["1"] * len(_ext))
-                _adj = []
-                for _k, _ie in enumerate(idx_exprs):
-                    _lb = _lbs[_k] if _k < len(_lbs) else "1"
-                    _adj.append(CppLiteral(
-                        value=f"({_ie.render()} - {_lb})"))
-                idx_exprs = _flatten_adj(_adj, _ext)
-                flat_0based = True
-        # An omitted upper bound (Fortran s(lo:)) runs to the end of the
+        # NOTE: a USE-imported explicit-shape array is no longer flattened
+        # here.  Every module array is declared ``f2c::array`` with a 1-based
+        # ``operator()`` and there is no ``operator[]`` in the runtime, so
+        # the multi-dim element substring writes ``name(i, j)(...)`` — the
+        # form the Fortran source wrote.  The column-major fold this branch
+        # emitted (``name[(i) - 1]``, and it DROPPED the second index) is
+        # gone with the bare C storage it was written for.
         # element — resolve it to the element's declared length, mirroring
         # the plain-string branch in _lower_simple_substring_assign.  Using
         # lo alone would clear only the first character.
@@ -1289,38 +1266,17 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
         # two different elements: gap_module_char_array_arg_use_if emitted
         # ``cc_cmd_describers(i).write_substr(1, cc_cmd_describers[(i) - 1].len(), ...)``.
         _sym = ctx.global_symbols.get(raw_name)
-        # The element form is DERIVED from the declared type by the ONE
-        # authority (``expr_hir.elem_form_of``) — the read path asks the same
-        # function, which is what keeps a read and a write of one element on
-        # one spelling.  ``flat_0based`` means the lowering already flattened
-        # the subscript, so the form no longer applies and the field stays
-        # empty (its own default) rather than being set to a form.
-        flat_elem: str = "" if flat_0based else elem_form_of(
-            _sym.cpp_type if _sym is not None
-            else (ext_info.get("cpp_type") if ext_info else None),
-            assumed_size=(_sym is not None
-                          and _char_array_is_assumed_size(_sym, ctx, raw_name)),
-            module_array=ext_info is not None)
         if tgt.end is None:
             elem: CppExpression
-            if fortran_style or len(idx_exprs) > 1:
-                elem = CppFortranArrayRef(
-                    name=raw_name, module_name=mod, indices=idx_exprs)
-            elif flat_0based or flat_elem == _FLAT:
-                elem = CppArrayRef(
-                    name=raw_name, module_name=mod, indices=idx_exprs)
-            else:
-                # Lower-bound-carrying arr<T,N>: operator() subtracts its own
-                # lbound, so the bare index is correct (mirrors the prefix).
-                elem = CppFortranArrayRef(
-                    name=raw_name, module_name=mod, indices=idx_exprs)
+            # One form for every container: ``operator()``, which subtracts
+            # its own lower bound, so the bare index is correct.
+            elem = CppFortranArrayRef(
+                name=raw_name, module_name=mod, indices=idx_exprs)
             hi = CppMethodCall(target=elem, method="len")
         from src.cpp_ir.expressions import CppSubstringWrite as _CppSubstringWrite
         return [CppExprStmt(expr_obj=_CppSubstringWrite(
             name=raw_name, module_name=mod, lo=lo, hi=hi, value=val,
             indices=idx_exprs, fortran_style_indices=fortran_style,
-            flat_0based_indices=flat_0based,
-            elem_form=flat_elem,
             raw_array_elem=_member_raw_elem, raw_array_lb=raw_lb))]
     return _lower_simple_substring_assign(
         stmt, tgt, ctx, lo, hi, elem_lo_s, elem_hi_s)
@@ -2225,35 +2181,12 @@ def _lower_array_slice_loops(tgt: HirArrayRef, range_indices: List[Any], stmt: H
     # declared as the common expression type up front.
     tgt_ref: CppExpression
     if is_bare:
-        # Bare C array: mangled flat column-major subscript over the raw
-        # storage (1-based loop vars → 0-based flat index), mirroring the
-        # scalar-subscript path _lower_external_module_array.  Mixed-index
-        # sections (``a(i, 1:2)``) fix the scalar dims at their constant
-        # values and loop only the ranged dims — every dim must appear in
-        # the flat index or the write lands in the wrong column.
-        # ``is_bare`` was established with the same predicate, so the CppArrayType
-        # shape holds here.
-        assert isinstance(ext_cat, CppArrayType)
-        lbs = ext_cat.lower_bounds or (["1"] * len(extents))
-        adj_by_dim: List[Optional[CppExpression]] = [None] * len(extents)
-        for (ri, _), lv in zip(range_indices, refs):
-            adj_by_dim[ri] = CppLiteral(
-                value=f"({lv.render()} - {lbs[ri] if ri < len(lbs) else '1'})")
-        for d, idx in enumerate(tgt.indices):
-            if d >= len(adj_by_dim) or adj_by_dim[d] is not None:
-                continue
-            if isinstance(idx, (list, tuple)):
-                continue  # ranged dim — already covered by a loop var
-            ie = lower_expr(idx, ctx)
-            adj_by_dim[d] = CppLiteral(
-                value=f"({ie.render() if ie else '1'} - "
-                      f"{lbs[d] if d < len(lbs) else '1'})")
-        adj = [a for a in adj_by_dim if a is not None]
-        assert ext_info is not None     # the is_bare branch implies a record
-        flat_ext: CppExpression = CppArrayRef(
-            name=ext_info["name"], module_name=ext_info["module"],
-            indices=_flatten_adj(adj, extents))
-        tgt_ref = flat_ext
+        # Unreachable by construction: ``is_bare_array_view`` is
+        # unconditionally False (there is no bare C array storage left
+        # to describe), so the flat column-major fold this branch held
+        # has no subject.  An explicit refusal rather than a silent
+        # fallthrough, so a reader sees WHY the branch is empty.
+        raise AssertionError("is_bare_array_view is always False")
     else:
         # Non-bare (f2c::arr) target: build the full index list — ranged
         # dims use their loop variables, scalar (non-range) dims keep their
@@ -2290,40 +2223,15 @@ def _lower_array_slice_loops(tgt: HirArrayRef, range_indices: List[Any], stmt: H
         # array-element ``operator()`` (bare C arrays, PARAMETER constants,
         # the ``fstring_view`` slice ABI) — everything else takes the
         # readable Fortran subscript, which is what ``full_indices`` is.
-        from src.lowering.expr_hir import elem_form_of as _elem_form, FLAT as _FLAT
-        _t_sym = ctx.global_symbols.get(tgt_name)
-        _t_cat = getattr(_t_sym, 'cpp_type', None) if _t_sym is not None else None
-        _use_flat_lhs = (
-            _t_sym is not None
-            and isinstance(_t_cat, CppArrayType)
-            and _elem_form(_t_cat) == _FLAT)
-        if _use_flat_lhs and isinstance(_t_cat, CppArrayType):
-            # Flat column-major index: every dim (ranged → loop var, fixed →
-            # its constant) adjusted by lb, then column-major flattened.
-            _flat_lbs = _t_cat.lower_bounds or (["1"] * len(_t_cat.extents))
-            _adj_by_dim: List[Optional[CppExpression]] = [None] * len(_t_cat.extents)
-            for (ri, _), lv in zip(range_indices, refs):
-                _adj_by_dim[ri] = CppLiteral(
-                    value=f"({lv.render()} - "
-                          f"{_flat_lbs[ri] if ri < len(_flat_lbs) else '1'})")
-            for d, idx in enumerate(tgt.indices):
-                if d >= len(_adj_by_dim) or _adj_by_dim[d] is not None:
-                    continue
-                if isinstance(idx, (list, tuple)):
-                    continue  # ranged dim — already covered by a loop var
-                ie = lower_expr(idx, ctx)
-                _adj_by_dim[d] = CppLiteral(
-                    value=f"({ie.render() if ie else '1'} - "
-                          f"{_flat_lbs[d] if d < len(_flat_lbs) else '1'})")
-            _adj = [a for a in _adj_by_dim if a is not None]
-            flat_tgt: CppExpression = CppArrayRef(
-                name=tgt_name,
-                indices=_flatten_adj(_adj, _t_cat.extents))
-            tgt_ref = flat_tgt
-        else:
-            ref_tgt: CppExpression = CppFortranArrayRef(
+        # The LHS form is the Fortran spelling, unconditionally: every
+        # declaration is a container with a 1-based ``operator()`` and
+        # the runtime defines no ``operator[]``, so there is no flat
+        # alternative to choose between.  The fold that used to live
+        # here (``em2[((_lv1-1))*6+((_lv0-1))]``) is gone with the
+        # ``is_bare_array_view`` answer it was guarded by.
+        ref_tgt: CppExpression = CppFortranArrayRef(
                 name=tgt_name, indices=full_indices)
-            tgt_ref = ref_tgt
+        tgt_ref = ref_tgt
     inner_body: List[CppStatement] = [CppExprStmt(expr_obj=CppBinaryOp(
         left=tgt_ref, op=" = ", right=inner_val_expr))]
 
@@ -3176,84 +3084,25 @@ def _lower_counted_do(stmt: HirDoLoop, ctx: LowerContext, body: List[CppStatemen
 
     loop_cond = CppBinaryOp(
         left=CppVariableRef(name=var), op=comp_op, right=bound_ref)
-    # Element self-accumulation: hoist the element into a local ACROSS the
-    # loop (load before, store after), so the inner trip does not pay two
-    # operator() accesses plus a store through a pointer that may alias the
-    # array metadata.  Measured 2.93x on MATMULT_FFF_T's loop.
-    acc_before, acc_body, acc_after = _hoist_element_accumulator(
-        body, ctx, loop_var=var, allow=(not stmt.construct_name))
+    # Element self-accumulation is NOT hoisted any more.  The peephole that
+    # did it (``_hoist_element_accumulator``) was written for the FLAT
+    # spelling: ``a[(k-1)] = a[(k-1)] + …`` reaches the element through a
+    # bare C subscript, and caching it in a local avoided two subscript
+    # computations per trip (measured 2.93x).  Generated code now spells the
+    # element ``a(i)`` — the container's own ``operator()`` — and the runtime
+    # provides the fused form (``arr::operator+=`` etc.), so the peephole's
+    # premise is gone.  Keeping it also BROKE the build: the accumulator's
+    # ``auto _f2c_acc_N = a(i);`` is a real initialization, and a ``goto``
+    # that leaves the loop crosses it ("jump to label crosses initialization
+    # of _f2c_acc_1") — a hard error the flat subscript never triggered,
+    # because a bare C subscript is not an initialization.
     loop = CppFor(init=f"{var} = {start_s}", cond_obj=loop_cond,
-                  incr=incr, body=acc_body)
+                  incr=incr, body=body)
     if is_common_loop_var:
-        return _wrap_construct_name_for(pre + acc_before + [loop] + acc_after,
-                                        stmt.construct_name)
+        return _wrap_construct_name_for(pre + [loop], stmt.construct_name)
     decl = CppVarDecl(name=var, type=CppFundamentalType(F2C_INTEGER_CTOR, ctx.int_width))
-    return _wrap_construct_name_for(
-        pre + acc_before + [decl, loop] + acc_after, stmt.construct_name)
+    return _wrap_construct_name_for(pre + [decl, loop], stmt.construct_name)
 
-
-def _hoist_element_accumulator(
-        body: List[CppStatement], ctx: LowerContext, loop_var: str = "",
-        allow: bool = True) -> tuple:
-    """Rewrite a one-statement ``A(i,j) = A(i,j) <op> ...`` loop body.
-
-    Fortran's inner reduction ``S = S + A(K,I)*B(K,J)`` keeps ``S`` in a
-    register; the transpiled form goes through ``operator()`` on both sides,
-    so every trip re-reads the ``arr`` metadata members and stores the
-    element back -- and under the build's ``-fno-strict-aliasing`` the store
-    may alias those members, so the compiler may not keep the value in a
-    register either.  Measured on ``MATMULT_FFF_T``'s loop: 1562 ms vs
-    534 ms (2.93x) for the same arithmetic, and editing that one function's
-    generated code moves the whole deck 1.35% of instructions.
-
-    The rewrite is a peephole over the CppIR the statement lowerer already
-    produced, and it is only applied where it is provably equivalent:
-
-    * the body is EXACTLY one expression statement,
-    * it is ``A(sub) = A(sub) OP rhs`` with the two indexes rendering
-      identically (same element, same order), and
-    * the whole loop body contains NO call (an expression that writes ``A``
-      would invalidate a cached load -- ``Arrs_section::operator=`` is
-      exactly that shape, and it is a method call).
-
-    The element is unchanged between the load and the store in that form, so
-    caching it in a local is a faithful -- not merely convenient -- rewrite.
-    """
-    if not allow or len(body) != 1 or not isinstance(body[0], CppExprStmt):
-        return ([], body, [])
-    asg = body[0].expr_obj
-    if not isinstance(asg, CppBinaryOp) or asg.op != " = ":
-        return ([], body, [])
-    lhs, rhs = asg.left, asg.right
-    if not _is_element_ref(lhs) or not isinstance(rhs, CppBinaryOp):
-        return ([], body, [])
-    if not _is_element_ref(rhs.left):
-        return ([], body, [])
-    if rhs.op not in (" + ", " - ", " * ", " / "):
-        return ([], body, [])
-    if _array_ref_key(lhs) != _array_ref_key(rhs.left):
-        return ([], body, [])
-    # The element must be the SAME element on every trip.  An index that
-    # mentions the loop variable makes the accumulate-across-the-loop reading
-    # WRONG: ``DO I = 1, N; A(I) = A(I) + B(I)`` would fold every A(I) into
-    # one register and store only the last.  This check is what separates a
-    # reduction from a per-element update.
-    if any(_mentions_name(ix, loop_var)
-           for ix in (getattr(lhs, "indices", None) or [])):
-        return ([], body, [])
-    if _calls_in(rhs.right):
-        return ([], body, [])
-    ctx.accumulator_counter += 1
-    acc = f"_f2c_acc_{ctx.accumulator_counter}"
-    return (
-        [CppVarDecl(name=acc, type=CppFundamentalType(name="auto"),
-                    init_expr=lhs)],
-        [CppExprStmt(expr_obj=CppBinaryOp(
-            left=CppVariableRef(name=acc), op=" = ", right=CppBinaryOp(
-                left=CppVariableRef(name=acc), op=rhs.op, right=rhs.right)))],
-        [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ",
-                                          right=CppVariableRef(name=acc)))],
-    )
 
 
 def _mentions_name(expr: Any, name: str) -> bool:

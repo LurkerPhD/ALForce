@@ -308,36 +308,40 @@ class TestElemFormIsDerived:
                            extents=["31"], lower_bounds=["1"])
         assert elem_form_of(cat) == OP_CALL
 
-    def test_bare_array_view_is_flat_only_when_the_declaration_says_so(self):
-        # ``extern T name[N]`` — no members at all.  The CppArrayType SHAPE
-        # alone cannot say this: the same shape also describes a LOCAL
-        # f2c::arr, which DOES have operator().  That is exactly why the old
-        # shape-based inference broke 28 cases — and why the answer had to
-        # move to the one side that EMITS the declaration: ``is_c_array``.
+    def test_bare_array_view_is_never_flat_now(self):
+        # There is no bare C array left for the FLAT answer to describe: the
+        # runtime defines NO ``operator[]`` at all, and every declaration is
+        # a container with a 1-based ``operator()``.  ``is_bare_array_view``
+        # is kept as a named predicate (so its several readers answer in one
+        # place while they are unwound) but it is unconditionally False, and
+        # the element form is OP_CALL for every shape.
         #
-        # A LITERAL-extent module array is no longer a bare C array: the
-        # emitter declares it ``f2c::farrs`` (inline storage, same bytes), so
-        # it keeps the readable interface (type_mapping.module_array_is_farrs
-        # is the authority) and ``is_c_array`` stays False.
+        # This test used to assert the opposite for a NON-literal extent
+        # (``extents=["n"]``, ``is_c_array=True``): that shape was a raw C
+        # array, so subscripting it as a container was a build error.  The
+        # declaration side is what changed — a symbolic extent now reaches
+        # the emitter as a container too (that is the whole point of the
+        # change), so the two sides still agree.
         cat = CppArrayType(element_type=CppStringType(length=8),
                            extents=["31"], lower_bounds=["1"])
         assert module_array_is_farrs(cat) is True
         assert is_bare_array_view(cat) is False
         assert cat.is_c_array is False
-        assert elem_form_of(cat) == OP_CALL                    # local f2c::arr
-        # A NON-literal extent has no template argument to hold it, so it
-        # stays a raw C array — and THAT is the shape where the bare view
-        # (``extern T n[N]``, no members) still applies.  The declaration is
-        # what says so, not a flag a caller remembered to pass.
+        assert elem_form_of(cat) == OP_CALL
         cat_dyn = CppArrayType(element_type=CppStringType(length=8),
-                               extents=["n"], lower_bounds=["1"],
-                               is_c_array=True)
-        assert module_array_is_farrs(cat_dyn) is False
-        assert is_bare_array_view(cat_dyn) is True
-        assert elem_form_of(cat_dyn) == FLAT
+                               extents=["n"], lower_bounds=["1"])
+        assert is_bare_array_view(cat_dyn) is False
+        assert elem_form_of(cat_dyn) == OP_CALL
 
-    def test_assumed_size_is_flat(self):
-        assert elem_form_of(None, assumed_size=True) == FLAT
+    def test_every_shape_is_op_call(self):
+        # The form is no longer DERIVED from the shape at all — that
+        # derivation is what kept disagreeing with the declaration (an
+        # assumed-size dummy declared ``f2c::array`` answered FLAT and
+        # emitted ``y[(1) - 1]``).  Including ``assumed_size``: its last
+        # extent is the binder's placeholder, so nothing can be built from
+        # the SHAPE, but its DECLARATION is still a container.
+        assert elem_form_of(None, assumed_size=True) == OP_CALL
+        assert elem_form_of(None) == OP_CALL
 
     def test_both_containers_cannot_share_one_spelling(self):
         # The two families render DIFFERENTLY from the same index — this is

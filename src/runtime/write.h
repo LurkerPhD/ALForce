@@ -1634,13 +1634,12 @@ template<> struct is_fstring_dyn<fstring_dyn> : std::true_type {};
 // (data()/capacity()/len()) and shares the fstring_dyn output paths.
 template<> struct is_fstring_dyn<fortran_char> : std::true_type {};
 
-// ── Trait: detect types with size() and operator[] ───────────
 template<typename T, typename = void>
 struct has_size_and_bracket : std::false_type {};
 template<typename T>
 struct has_size_and_bracket<T, std::void_t<
     decltype(std::declval<const T&>().size()),
-    decltype(std::declval<const T&>()[0])
+    decltype(std::declval<const T&>().flat_elem(0))
 >> : std::bool_constant<
     !std::is_same_v<std::decay_t<T>, std::string> &&
     !is_fstring<std::decay_t<T>>::value &&
@@ -1683,7 +1682,7 @@ template<typename Container>
 inline std::vector<f2c_l4> logical_vec(const Container& c, int n) {
     std::vector<f2c_l4> r;
     if (n > 0) r.reserve(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i) r.push_back(logical_elem(static_cast<bool>(c[i])));
+    for (int i = 0; i < n; ++i) r.push_back(logical_elem(static_cast<bool>(c.flat_elem(i))));
     return r;
 }
 }  // namespace detail
@@ -1710,7 +1709,6 @@ inline std::enable_if_t<!has_size_and_bracket<T>::value && !std::is_array_v<T>,
 as_logical(const T& v) { return static_cast<bool>(v); }
 
 // Module deferred-shape array (fortran_array view): element access is the
-// descriptor's own 1-based operator() — it has size() but no operator[],
 // so the shape trait cannot classify it.
 template<typename T, int N>
 inline std::vector<f2c_l4> as_logical(const f2c::fortran_array<T, N>& a) {
@@ -1751,7 +1749,6 @@ inline std::vector<f2c_l4> as_logical(const f2c::implied_do_ref<T>& ido) {
 // ── Trait: detect types exposing data() and size() ────────────
 // The fallback output path of write_default_fp.  Distinct from
 // has_size_and_bracket: fstring_dyn / fortran_char reach the fallback
-// through data()/size() without operator[], and must NOT be excluded.
 template<typename T, typename = void>
 struct has_data_and_size : std::false_type {};
 template<typename T>
@@ -3542,11 +3539,11 @@ struct write_builder {
             _unf_append_bytes(arr.data(), sizeof(T) * static_cast<size_t>(arr.capacity()));
         } else if (fmt) {
             for (int _i = 0; _i < arr.capacity(); ++_i) {
-                write_one_fmt(arr[_i]);
+                write_one_fmt(arr.flat_elem(_i));
             }
         } else {
             for (int _i = 0; _i < arr.capacity(); ++_i) {
-                write_one_default(arr[_i]);
+                write_one_default(arr.flat_elem(_i));
             }
             prev_char = is_fstring<T>::value;
         }
@@ -3593,11 +3590,11 @@ struct write_builder {
             _unf_append_bytes(parr.data(), sizeof(T) * parr.size());
         } else if (fmt) {
             for (size_t _i = 0; _i < parr.size(); ++_i) {
-                write_one_fmt(parr[_i]);
+                write_one_fmt(parr.flat_elem(_i));
             }
         } else {
             for (size_t _i = 0; _i < parr.size(); ++_i) {
-                write_one_default(parr[_i]);
+                write_one_default(parr.flat_elem(_i));
             }
         }
         return *this;
@@ -3706,7 +3703,7 @@ struct write_builder {
                 _unf_append_bytes(val.data(), val.capacity());
             } else if constexpr (has_size_and_bracket<T>::value) {
                 for (int _i = 0; _i < static_cast<int>(val.size()); ++_i) {
-                    auto _elem = val[_i];
+                    auto _elem = val.flat_elem(_i);
                     _unf_append_bytes(&_elem, sizeof(_elem));
                 }
             } else if constexpr (is_common_ref<std::decay_t<T>>::value) {
@@ -3728,7 +3725,7 @@ struct write_builder {
                 }
             } else if constexpr (has_size_and_bracket<T>::value) {
                 for (int _i = 0; _i < static_cast<int>(val.size()); ++_i) {
-                    write_one_fmt(val[_i]);
+                    write_one_fmt(val.flat_elem(_i));
                 }
             } else {
                 write_one_fmt(val);
@@ -3736,7 +3733,7 @@ struct write_builder {
         } else {
             if constexpr (has_size_and_bracket<T>::value) {
                 for (int _i = 0; _i < static_cast<int>(val.size()); ++_i) {
-                    write_one_default(val[_i]);
+                    write_one_default(val.flat_elem(_i));
                 }
             } else {
                 write_one_default(val);
@@ -4402,7 +4399,7 @@ inline write_builder write(int unit, const f2c::arr<E, N>& fmt_arr) {
         // element as an integer loses a floating element's characters
         // entirely.  memcpy is the inverse of either packing.
         unsigned char raw[sizeof(E)];
-        E elem = fmt_arr[ai];
+        E elem = fmt_arr(ai + 1);
         std::memcpy(raw, &elem, sizeof(E));
         for (int bi = 0; bi < static_cast<int>(sizeof(E)); ++bi) {
             char c = static_cast<char>(raw[bi]);
@@ -4425,7 +4422,7 @@ inline write_builder write(int unit, const f2c::fixed_arr<f2c_i4, N>& fmt_arr) {
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        uint64_t val = static_cast<uint64_t>(fmt_arr[ai]);
+        uint64_t val = static_cast<uint64_t>(fmt_arr(ai + 1));
         for (int bi = 0; bi < static_cast<int>(sizeof(f2c_i4)); ++bi) {
             char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
             if (c == '\0') break;
@@ -4449,7 +4446,7 @@ inline write_builder write(int unit, const f2c::arr<f2c_r4, N>& fmt_arr) {
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        f2c_r4 fval = fmt_arr[ai];
+        f2c_r4 fval = fmt_arr(ai + 1);
         char bytes[sizeof(f2c_r4)];
         std::memcpy(bytes, &fval, sizeof(f2c_r4));
         for (size_t bi = 0; bi < sizeof(f2c_r4); ++bi) {
@@ -4472,7 +4469,7 @@ inline write_builder write(int unit, const f2c::fixed_arr<f2c_r4, N>& fmt_arr) {
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        f2c_r4 fval = fmt_arr[ai];
+        f2c_r4 fval = fmt_arr(ai + 1);
         char bytes[sizeof(f2c_r4)];
         std::memcpy(bytes, &fval, sizeof(f2c_r4));
         for (size_t bi = 0; bi < sizeof(f2c_r4); ++bi) {
@@ -4502,18 +4499,17 @@ inline write_builder write(int unit, const f2c::fixed_arr<f2c_r4, N>& fmt_arr) {
 // so each new array family silently matched no overload — a CHARACTER dummy
 // declared ``f2c::farrs_view`` made ``WRITE (L,FMT)`` a hard error in 1830-
 // stem NASTRAN (mis/ofppnt.f: ``CHARACTER*1 FMT(1200)``).  Every container
-// answers ``capacity()`` and 0-based ``operator[]``, which is the whole
 // surface the concatenation needs.
 template<typename FmtArr,
          typename E = std::decay_t<decltype(
-             std::declval<const FmtArr&>()[0])>,
+             std::declval<const FmtArr&>().flat_elem(0))>,
          std::enable_if_t<is_fstring<E>::value, int> = 0>
 inline write_builder write(int unit, const FmtArr& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = (int)fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        const E& el = fmt_arr[ai];
+        const E& el = fmt_arr(ai + 1);
         // ``el.capacity()`` rather than ``E::capacity()``: the trait also
         // admits proxies whose capacity() is non-static, and an ill-formed
         // call in the BODY is a hard error, not a SFINAE rejection.
@@ -5133,7 +5129,7 @@ struct sprintf_builder {
     template<typename T, size_t M>
     sprintf_builder& operator,(const T (&arr)[M]) {
         for (size_t _i = 0; _i < M; ++_i) {
-            (*this), arr[_i];
+            (*this), arr.flat_elem(_i);
         }
         return *this;
     }
@@ -5151,7 +5147,7 @@ struct sprintf_builder {
     template<typename T, int D>
     sprintf_builder& operator,(const f2c::arr<T, D>& arr) {
         for (int _i = 0; _i < arr.capacity(); ++_i) {
-            (*this), arr[_i];
+            (*this), arr.flat_elem(_i);
         }
         return *this;
     }
@@ -5160,7 +5156,7 @@ struct sprintf_builder {
     template<typename T, int D>
     sprintf_builder& operator,(const f2c::fixed_arr<T, D>& arr) {
         for (int _i = 0; _i < arr.capacity(); ++_i) {
-            (*this), arr[_i];
+            (*this), arr.flat_elem(_i);
         }
         return *this;
     }
@@ -5169,7 +5165,7 @@ struct sprintf_builder {
     template<typename T>
     sprintf_builder& operator,(const f2c::ptr_array<T>& parr) {
         for (size_t _i = 0; _i < parr.size(); ++_i) {
-            (*this), parr[_i];
+            (*this), parr.flat_elem(_i);
         }
         return *this;
     }

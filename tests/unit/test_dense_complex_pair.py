@@ -60,7 +60,7 @@ _PROG = r"""
 #include <cstdio>
 int main() {
     f2c::arr<f2c_c8> a(4);
-    f2c::read(5), f2c::ido(1, 4, [&](f2c_i4 i) -> decltype(auto){ return a[(i - 1)]; });
+    f2c::read(5), f2c::ido(1, 4, [&](f2c_i4 i) -> decltype(auto){ return a(i); });
     for (int i = 1; i <= 4; ++i)
         std::printf("a%d=%.8g,%.8g\n", i, (double)a(i).r, (double)a(i).i);
     return 0;

@@ -1216,7 +1216,7 @@ template<typename T, size_t N>
 inline fstring<N> transfer(const T& src, const fstring<N>& /*mold*/) {
     fstring<N> result;
     size_t copy_n = sizeof(T) < N ? sizeof(T) : N;
-    std::memcpy(&result[0], &src, copy_n);
+    std::memcpy(result.data(), &src, copy_n);
     return result;
 }
 

@@ -248,7 +248,7 @@ struct namelist_read_builder {
                 // One named element: Fortran index -> storage slot.
                 int slot = subs.idx[0] - value.lbound(0);
                 if (slot >= 0 && slot < value.size())
-                    value[slot] = _unquote(_token(v)).c_str();
+                    value.flat_elem(slot) = _unquote(_token(v)).c_str();
                 continue;               // more subscripted lines may follow
             }
             // Unsubscripted: a run that fills the whole array.
@@ -282,7 +282,7 @@ struct namelist_read_builder {
                     p = end;
                 }
                 for (int r = 0; r < repeat && i < value.size(); ++r, ++i)
-                    value[i] = s.c_str();
+                    value.flat_elem(i) = s.c_str();
             }
             break;                      // a whole-array run is the assignment
         }

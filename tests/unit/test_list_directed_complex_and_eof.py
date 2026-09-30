@@ -112,7 +112,7 @@ int main() {
     // 若写成 `f2c_c8 a[3]` 会走 operator,(T(&)[N])，那是**另一条**重载，
     // 测不到语料实际使用的标量路径（这正是"样本必须穿过代码路径"）。
     f2c::arr<f2c_c8> a(3);
-    f2c::read(5), f2c::ido(1, 3, [&](f2c_i4 i) -> decltype(auto){ return a[(i - 1)]; });
+    f2c::read(5), f2c::ido(1, 3, [&](f2c_i4 i) -> decltype(auto){ return a(i); });
     // 再读一个标记：只有把三条复数记录都消费干净，这里才会拿到第二行标记。
     f2c::fstring<8> tail;
     f2c::read(5), tail;

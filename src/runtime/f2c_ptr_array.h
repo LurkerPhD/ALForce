@@ -37,11 +37,11 @@ struct ptr_array {
     const T* data() const { return data_; }
     std::size_t size() const { return size_; }
 
-    T& operator[](std::size_t i) {
+    T& flat_elem(std::size_t i) {
         assert(data_ != nullptr || size_ == 0);
         return data_[i];
     }
-    const T& operator[](std::size_t i) const {
+    const T& flat_elem(std::size_t i) const {
         assert(data_ != nullptr || size_ == 0);
         return data_[i];
     }
@@ -161,14 +161,14 @@ struct ptr_array {
     }
 
     // Fortran array slice view: p(2:4) → p.slice({2, 4}) returns slice_view.
-    // Compatible with write_builder generic template (has size() and operator[]).
+    // Compatible with write_builder generic template (has size() and flat_elem).
     struct slice_view {
         T* _start;
         int _count;
         slice_view(T* start, int count) : _start(start), _count(count) {}
         int size() const { return _count; }
-        T& operator[](int i) { return _start[i]; }
-        const T& operator[](int i) const { return _start[i]; }
+        T& flat_elem(int i) { return _start[i]; }
+        const T& flat_elem(int i) const { return _start[i]; }
         T* data() { return _start; }
         const T* data() const { return _start; }
         slice_view& operator=(T val) {

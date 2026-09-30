@@ -9,7 +9,7 @@ After this pass, _lower_hir_decl becomes a trivial CppVarDecl emitter.
 """
 
 from __future__ import annotations
-from typing import Any, Iterator, Set, Tuple
+from typing import Any, Iterator, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.symbol_table import ScopedSymbolTable
@@ -52,8 +52,9 @@ class DeclResolutionPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"global_symbols", "type_decls", "implicit_types",
-                          "module_vars"}
-    produces: Set[str] = {"global_symbols", "module_vars"}
+                          "module_vars", "external_module_use"}
+    produces: Set[str] = {"global_symbols", "module_vars",
+                          "external_module_use"}
 
     def _merge_type_decls(self, gs: ScopedSymbolTable, type_decls: dict) -> None:
         """Merge TypeDeclPass outputs into each scope's HirSymbol."""
@@ -407,6 +408,140 @@ class DeclResolutionPass(Pass):
                     entry["cpp_type"] = sym.cpp_type
             gs.set_current_unit(None)
 
+    def _fold_module_array_extents(self, gs: ScopedSymbolTable,
+                                   ctx: PassContext) -> None:
+        """Make a module array's DIMENSION bounds a compile-time shape.
+
+        A module array's bound may name a PARAMETER the module imported
+        (``CHARACTER(8) :: ELMTYP(METYPE)``, ``WRT_BUG(0:MBUG-1)``).  Two
+        things must happen to such a bound, and neither is optional:
+
+        1. **Substitute** the PARAMETER's value (``MBUG`` -> ``10``), so the
+           USING unit computes the extent the DEFINING unit does.
+        2. **Fold** the resulting constant expression (``(10 - 1)-(0)+1`` ->
+           ``10``), so the shape is a VALUE and not merely a constant-
+           expression string.  ``_array_shape_is_compile_time`` -- the single
+           shape fact behind both ``module_array_is_farrs`` and
+           ``local_array_is_farrs`` -- accepts an extent only when it is a
+           plain integer, because that string becomes the ``farrs`` template
+           argument.  Substitution alone leaves ``(10 - 1)-(0)+1``, which the
+           predicate rejects: measured on the corpus, the array stayed a BARE
+           C ARRAY (no ``operator()``) with 149 flat ``wrt_bug[`` accesses.
+
+        There are TWO snapshots of every such declaration and they must agree:
+
+        * ``ctx.module_vars`` -- the module's own, refreshed from the symbol
+          table by ``_sync_module_var_types`` immediately above (which leaves
+          the substituted-but-unfolded ``"(10 - 1)-(0)+1"``);
+        * ``ctx.external_module_use`` -- the SAME declaration, copied by
+          ModuleUsePass at USE-registration time and refreshed by nothing, so
+          it still carries that pass's Phase 1 placeholder ``"(0)-(0)+1"``.
+          Folding only the first fixes the defining header and leaves every
+          using header emitting ``extern f2c_i4 ...[ ]`` for the same symbol
+          (measured) -- the two sides then disagree about one declaration,
+          which is the conflicting-declaration failure this whole lane exists
+          to remove.
+
+        The second snapshot is therefore re-read from the symbol table first
+        (the module that OWNS the name, per ``info["module"]``), then folded
+        exactly like the first.  A name the symbol table does not hold (a
+        native-Fortran module that was never converted) keeps its type
+        untouched.
+
+        A bound that does not resolve is left as it was; both sides then keep
+        the same symbolic string and agree on the flat form.
+        """
+        import re as _re
+        from src.cpp_ir.cpp_types import CppArrayType
+        from src.hir.dim_expr import fold_const_extent as _fold
+
+        def _substitute(text: str, scope: str) -> Tuple[str, bool]:
+            """Replace every PARAMETER of *scope* named in *text* by its value.
+
+            A PARAMETER symbol carries its value as a ``HirLiteral`` in
+            ``init_value`` -- NOT in ``init_value_str``, which is empty for a
+            symbol that arrived through USE (measured: ``ivs=''`` while
+            ``init_value`` held ``HirLiteral(value=10)``).  Reading the string
+            form silently skipped every imported constant.
+
+            Only an INTEGER literal is substituted: a value that is not a
+            plain integer must not be folded into a bound, or the two sides
+            would compute different numbers for one declaration.
+            """
+            from src.hir.nodes import HirLiteral as _HL
+            gs.set_current_unit(scope)
+            out, hit = text, False
+            for name in set(_re.findall(r'[A-Za-z_]\w*', text)):
+                rs = gs.get(name) or gs.get(name.lower())
+                if rs is None or not getattr(rs, 'is_parameter', False):
+                    continue
+                iv = getattr(rs, 'init_value', None)
+                if not isinstance(iv, _HL):
+                    continue
+                val = str(getattr(iv, 'value', '')).strip()
+                if not val.isdigit():
+                    continue
+                out = _re.sub(r'\b' + _re.escape(name) + r'\b', val, out)
+                hit = True
+            return out, hit
+
+        def _folded(ct: Any, scope: str) -> Optional[CppArrayType]:
+            """Substitute + fold *ct*'s extents; None when nothing changed."""
+            if not isinstance(ct, CppArrayType) or not ct.extents:
+                return None
+            changed = False
+            new_ext = []
+            for e in ct.extents:
+                t = str(e).strip()
+                # ``"0"`` is the UNKNOWN-extent marker and ``"(0)-(0)+1"``
+                # its expression form -- NOT sizes.  ``fold_const_extent``
+                # would turn the latter into the literal ``1``, declaring a
+                # 10-element array with a 1-element buffer: a silent overrun.
+                # The marker is preserved verbatim, which also keeps the array
+                # a bare C array on both sides, as it must be.
+                if t in ("0", "(0)-(0)+1"):
+                    new_ext.append(e)
+                    continue
+                out, hit = _substitute(t, scope)
+                # ``fold_const_extent`` leaves anything it cannot prove (a live
+                # symbol, ``/``, ``**``) verbatim, so an unresolved bound is
+                # unchanged -- exactly the case that must stay flat.
+                folded = _fold(out)
+                new_ext.append(folded)
+                changed = changed or hit or folded != t
+            if not changed:
+                return None
+            return CppArrayType(
+                element_type=ct.element_type, extents=new_ext,
+                lower_bounds=list(ct.lower_bounds or []),
+                is_c_array=ct.is_c_array,
+                is_assumed_size=ct.is_assumed_size,
+                is_assumed_shape=ct.is_assumed_shape,
+                view_base=ct.view_base)
+
+        for mname, entries in (ctx.module_vars or {}).items():
+            for entry in entries:
+                new = _folded(entry.get("cpp_type"), mname)
+                if new is not None:
+                    entry["cpp_type"] = new
+        for imports in (ctx.external_module_use or {}).values():
+            for local, info in (imports or {}).items():
+                if not info:
+                    continue
+                owner = info.get("module") or ""
+                orig = info.get("name") or local
+                if owner:
+                    # The declaration the OWNER resolved (symbol table), which
+                    # is the same one ``module_vars`` carries above.
+                    gs.set_current_unit(owner)
+                    sym = gs.get(orig) or gs.get(orig.lower())
+                    if sym is not None and sym.cpp_type is not None:
+                        info["cpp_type"] = sym.cpp_type
+                new = _folded(info.get("cpp_type"), owner)
+                if new is not None:
+                    info["cpp_type"] = new
+        gs.set_current_unit(None)
+
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         gs = ctx.global_symbols
         if not gs:
@@ -432,6 +567,7 @@ class DeclResolutionPass(Pass):
         # lowering (which reads ``module_vars`` to emit module globals) sees
         # the same extents as the symbol table.
         self._sync_module_var_types(gs, ctx)
+        self._fold_module_array_extents(gs, ctx)
         self._mark_local_inline_arrays(gs, ctx)
         self._mark_param_array_globals(gs)
 

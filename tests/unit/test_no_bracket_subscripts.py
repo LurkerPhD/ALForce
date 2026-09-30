@@ -455,5 +455,289 @@ def test_module_array_element_and_substring(tmp_path):
     assert rc.returncode == 0, rc.stderr[:2000]
 
 
+# ═══════════════════════════════════════════════════════════════════
+# 6. 模块数组的 extent 是**常量表达式**（`(hi)-(lo)+1` 里含导入常量）
+# ═══════════════════════════════════════════════════════════════════
+
+_MODULE_ARRAY_EXPR_EXTENT = {
+    "sc.f90": """\
+      MODULE SCONTR
+      INTEGER, PARAMETER :: MBUG = 10
+      END MODULE SCONTR
+""",
+    "io.f90": """\
+      MODULE IOUNT1
+      USE SCONTR, ONLY: MBUG
+      INTEGER :: WRT_BUG(0:MBUG-1)
+      END MODULE IOUNT1
+""",
+    "use.f90": """\
+      SUBROUTINE CHK
+      USE IOUNT1, ONLY: WRT_BUG
+      WRT_BUG(0) = 7
+      WRT_BUG(3) = 9
+      WRITE(*,'(2I3)') WRT_BUG(0), WRT_BUG(3)
+      END
+      PROGRAM UP
+      CALL CHK
+      END
+""",
+}
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
+def test_module_array_expression_extent_is_a_compile_time_shape(tmp_path):
+    """``WRT_BUG(0:MBUG-1)``（``MBUG`` 经 USE 导入）必须落成 ``farrs``。
+
+    这条钉的是**两个缺陷的合成**,也是语料里 ``wrt_bug[`` 149 处的真身:
+
+    1. **替换**:使用侧原本无法解析导入的 ``MBUG``,只有定义侧解析得出,
+       同一符号两侧声明成不同类型 → ``conflicting declaration``。替换后
+       两侧都得到 ``(10 - 1)-(0)+1``。
+    2. **求值**:``(10 - 1)-(0)+1`` 只是常量**表达式**,不是数值。
+       ``type_mapping._array_shape_is_compile_time``（``module_array_is_farrs``
+       与 ``local_array_is_farrs`` 共用的唯一形状判据）只接受纯整数——那个
+       字符串要当 ``farrs`` 的模板实参。于是形状仍被判成「运行时」,数组声明
+       成**裸 C 数组**（没有 ``operator()``）,元素访问被迫写成
+       ``wrt_bug[(k - 0)]``。
+
+    在这里折叠（而不是放宽判据）也让发射出来的模板实参可读:
+    ``farrs<f2c_i4, 10, 0>``,而不是一段没求值的表达式。
+
+    ``(0)-(0)+1`` 是**未知长度**标记,不是尺寸。``fold_const_extent`` 会把它
+    折成字面量 ``1`` —— 那就是「10 个元素的数组声明成 1 个元素的缓冲区」,
+    静默越界。夹具里的 ``(0)-(0)+1`` 因此必须原样保留（见下面第二条断言）。
+    """
+    for name, text in _MODULE_ARRAY_EXPR_EXTENT.items():
+        (tmp_path / name).write_text(text)
+    out = tmp_path / "o_expr_extent"
+    r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
+              str(tmp_path / "sc.f90"), str(tmp_path / "io.f90"),
+              str(tmp_path / "use.f90"), "-o", str(out), "--force"])
+    cpps = sorted(out.rglob("*.cpp"))
+    assert cpps, ("no .cpp emitted:\n"
+                  + (r.stdout or "")[-1500:] + (r.stderr or "")[-800:])
+    # 声明在头文件里（``extern``），定义在 .cpp 里 —— 两侧都要读，
+    # 这条断言问的正是「两侧是否一致」。
+    text = "\n".join(f.read_text() for f in sorted(out.rglob("*"))
+                     if f.suffix in (".cpp", ".h"))
+
+    decls = [ln.strip() for ln in text.splitlines() if "wrt_bug" in ln.lower()]
+    # 正例 1:extent 求值成了 10（下界 0 保留），且**两侧声明一致**。
+    # 两侧不一致正是这条 lane 的原始症状（conflicting declaration）。
+    shaped = re.findall(r'(?:extern\s+)?f2c::array<f2c_i4,\s*1,\s*'
+                        r'f2c::ext<10,\s*0>', text)
+    assert len(shaped) >= 2, (
+        "常量表达式 extent 没有被求值成编译期形状，或两侧声明不一致"
+        "（应有两处 f2c::array<f2c_i4, 1, f2c::ext<10, 0>>）：\n  "
+        + "\n  ".join(decls[:12]))
+    assert "f2c_i4 F2C_ABI_MODULE(iount1, wrt_bug)[]" not in text, (
+        "使用侧仍是裸 C 数组（与定义侧类型不一致）：\n  "
+        + "\n  ".join(decls[:12]))
+    # 正例 2:元素访问是 Fortran 的原下标。
+    assert re.search(r'\bwrt_bug\(0\)', text), (
+        "元素没写成 wrt_bug(0)：\n  " + "\n  ".join(decls[:10]))
+    # 反例 1:不得出现 [] 元素访问。
+    bad = _element_subscripts(text)
+    assert not bad, "转译器生成了 [] 下标：\n  " + "\n  ".join(bad)
+    # 反例 2:未知长度标记不得被求值成 1（静默越界的形态）。
+    assert "(0)-(0)+1" not in text.replace(" ", ""), (
+        "未知长度标记被折成了字面量（会把 10 元素数组声明成 1 元素缓冲区）：\n  "
+        + "\n  ".join(decls[:10]))
+
+    rc = _compile(out, next(c for c in cpps if "use" in c.name))
+    assert rc.returncode == 0, rc.stderr[:2000]
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 7. runtime 的容器类不得提供 operator[]
+# ═══════════════════════════════════════════════════════════════════
+
+def test_runtime_containers_expose_no_subscript_operator():
+    """给转译代码用的容器类**不得提供** ``operator[]``。
+
+    这是作者 2026-09-30 定的契约：``[]`` 是 C 的拼写，Fortran 数组的元素
+    一律是 ``a(i, j)``。只要容器**提供**了这个接口，转译器就总有办法
+    退回扁平下标 —— 本轮之前正是如此（``wrt_bug[(k - 0)]``、
+    ``elmtyp[(i) - 1]``、``jcard[(i) - 1]`` 全是这么来的）。
+
+    判据是**定义**（``operator[]`` 这个函数是否存在），不是用法：
+    运行库内部对裸指针 / ``std::vector`` / ``char`` 缓冲用 ``[]`` 是库的
+    实现细节，不在契约范围内；契约管的是**容器类对外暴露的接口面**。
+
+    容器类原来的 0 基平坦访问器改名 ``flat_elem`` —— 语义不变（仍是
+    「按物理槽位」），但它不再是 ``operator[]``，所以转译代码写不出来。
+    ``write``/``read`` 的内部遍历正需要这个语义：COMMON 数组下界是 0 时，
+    ``arr(_i + 1)`` 会按 lb 偏移，而遍历要的是槽位。
+
+    反例（正例的反面）：一条都不许有。这条与 ``_element_subscripts``
+    互补 —— 那条管**生成码**里不出现 ``[]``，这条管**接口**上不给退路。
+    """
+    runtime = ROOT / "src" / "runtime"
+    hits = []
+    for p in sorted(runtime.glob("*.h")):
+        for i, ln in enumerate(p.read_text(errors="ignore").splitlines(), 1):
+            s = ln.strip()
+            if s.startswith(("//", "*", "/*")):
+                continue
+            if "operator[]" in ln or "operator []" in ln:
+                hits.append(f"{p.name}:{i}  {s}")
+    assert not hits, (
+        "runtime 的容器类又提供了 operator[] —— 转译代码就有退路写扁平下标：\n  "
+        + "\n  ".join(hits))
+
+    # 正例：平坦访问器还在，且是那个具名函数 —— 否则上面那条可以靠"把能力
+    # 删光"通过（库内部遍历会编不过，门禁却绿）。
+    flat = [p.name for p in sorted(runtime.glob("*.h"))
+            if "flat_elem" in p.read_text(errors="ignore")]
+    assert flat, "flat_elem 一个都不在了 —— 库内部的按槽位遍历没有访问器可用"
+
+
+def test_lowering_has_no_flat_fold_left():
+    """``src/`` 里不得再有「折扁平下标」的函数。
+
+    ``_flatten_adj`` 把逐维下标乘加成一串列主序算术、再配一个 ``[]`` ——
+    那是 ``FLAT`` 形态的唯一生产者。它已经随该形态一并删除：现在每个
+    声明都是带 1 基 ``operator()`` 的容器，没有裸存储需要折叠。
+
+    这条与 ``test_lowering_performs_no_subscript_arithmetic`` 的分工：
+    那条是**计数守卫**（``_flatten_adj`` 调用点不许变多），挡的是"新增一条
+    扁平路径"；这条挡的是"**既有**路径又长出折叠"——本轮 ``wrt_bug`` /
+    ``elmtyp`` / ``kp[0]`` 三处都是复用既有路径、计数没变，计数守卫对它们
+    **零信息量**。
+    """
+    src = ROOT / "src"
+    leftovers = []
+    for p in src.rglob("*.py"):
+        t = p.read_text(errors="ignore")
+        for fn in ("_flatten_adj", "_flat_offset", "_offset_expr"):
+            if f"def {fn}(" in t:
+                leftovers.append(f"{p.relative_to(ROOT)}: def {fn}")
+    assert not leftovers, (
+        "src/ 里又出现了折扁平下标的函数：\n  " + "\n  ".join(leftovers))
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 8. 派生类型成员数组的元素也是 Fortran 拼写
+# ═══════════════════════════════════════════════════════════════════
+
+_DERIVED_MEMBER_ARRAY = """\
+      MODULE MTYPES
+      TYPE MTX
+        REAL(4) :: A(2, 3)
+        INTEGER :: FLAGS(3)
+      END TYPE MTX
+      END MODULE MTYPES
+      PROGRAM DT
+      USE MTYPES
+      TYPE(MTX) :: V
+      INTEGER I, J
+      V%FLAGS = (/1, 2, 3/)
+      DO I = 1, 2
+        DO J = 1, 3
+          V%A(I, J) = REAL(I * 10 + J)
+        END DO
+      END DO
+      WRITE(*,'(3I3)') V%FLAGS
+      WRITE(*,'(3F6.1)') V%A(2, 1), V%A(2, 2), V%A(2, 3)
+      END
+"""
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
+def test_derived_type_member_array_has_no_brackets(tmp_path):
+    """派生类型**成员数组**的元素也必须是 ``v.a(i, j)``。
+
+    成员数组的声明曾经是裸 C 存储（``f2c_r4 a[2][3]``），因为
+    ``_derived_member_init_to_str`` 要把默认初值写成 ``= {1, 1, 0}``、
+    且结构体布局要与原生 Fortran 一致。``[]`` 是那个声明的自然结果 ——
+    ``v.a[(i-1)][(j-1)]``。
+
+    这条钉的是结果：**声明换写法则元素拼写跟着换**。改法是让定长成员
+    也走容器（ALLOCATABLE 成员早已如此：``f2c::arr<T,N>`` +
+    ``array_extents=[]``），容器有 1 基 ``operator()``，元素就写对了。
+    """
+    text = _transpile(tmp_path, "dt", _DERIVED_MEMBER_ARRAY)
+
+    # 正例：成员元素是 Fortran 拼写。
+    assert re.search(r'\bv\.a\(\s*i\s*,\s*j\s*\)', text), (
+        "派生类型成员数组的元素没写成 v.a(i, j)：\n  "
+        + "\n  ".join(ln.strip() for ln in text.splitlines()
+                      if re.search(r'\bv\.(a|flags)\b', ln)))
+    # 反例：成员上不得出现 []。
+    bad = [ln.strip() for ln in text.splitlines()
+           if re.search(r'\bv\.(a|flags)\s*\[', ln)]
+    assert not bad, ("派生类型成员数组仍用扁平下标：\n  " + "\n  ".join(bad))
+
+    cpps = sorted((tmp_path / "dt").rglob("*.cpp"))
+    rc = _compile(tmp_path / "dt", cpps[0] if len(cpps) == 1 else
+                  next(c for c in cpps if "dt" in c.name))
+    assert rc.returncode == 0, rc.stderr[:2000]
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 9. 唯一允许裸 C 数组的地方：COMMON 块申请的存储
+# ═══════════════════════════════════════════════════════════════════
+
+_COMMON_BLOCK = """\
+      PROGRAM CB
+      INTEGER A(0:2)
+      REAL(8) B(2, 3)
+      COMMON /BLK/ A, B
+      A(0) = 7
+      B(2, 3) = 1.5D0
+      WRITE(*,'(I3,F6.2)') A(0), B(2, 3)
+      END
+"""
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
+def test_only_common_storage_is_a_raw_c_array(tmp_path):
+    """裸 C 数组**只允许**用于 COMMON 块申请的存储。
+
+    作者 2026-09-30 的裁定:COMMON 块的字节精确镜像
+    (``F2C_ATTR_COMMON char blk_[N]`` / ``alignas(32) char blk_[N]``)是
+    **唯一**的例外 —— 原生 Fortran 对象定义的就是这段裸字节,任何容器包装
+    都会改变符号内容,破坏 AGENTS.md 的「内存布局不变量」。
+
+    这条同时钉两面:
+
+    * **正例**:COMMON 块的存储**必须**是 ``char <name>_[N]`` 形态
+      (缺了它,这句「例外」就无从谈起 —— 一个不出现的例外不是例外);
+    * **反例**:**除它以外**任何 ``type name[N]`` 声明都是契约违反。
+      这一条挡的正是本轮的病根:模块数组、哑元数组、派生类型成员数组
+      都曾以裸 C 数组形态出现,于是元素访问被迫写成 ``name[expr]``。
+
+    判据用**声明行的形状**(类型的核心是 C 基础类型 + 名字 + ``[N]``),
+    不看名字 —— 名字里带 ``_`` 的规则会把 ``_f2c_equiv_*`` 漏掉又误伤别的。
+    """
+    text = _transpile(tmp_path, "cb", _COMMON_BLOCK)
+
+    # 正例：COMMON 的字节镜像在，且是裸 char 数组。
+    common_decls = [ln.strip() for ln in text.splitlines()
+                    if re.search(r'\bF2C_ATTR_COMMON\b|\balignas\(\d+\)\s+char\b', ln)]
+    assert common_decls, "COMMON 块的字节镜像没有出现（夹具没走到这条路）：\n" + text[:1200]
+
+    # 反例：除 COMMON/equivalence 缓冲外的裸 C 数组声明。
+    bad = []
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith(("//", "*", "/*")):
+            continue
+        if "F2C_ATTR_COMMON" in s or re.match(r'^alignas\(\d+\)\s+char\s+\w+_\[', s):
+            continue                       # the one legal case (both spellings)
+        m = re.search(r'\b(f2c_i\d|f2c_r\d|f2c_c\d|f2c_l\d|char|f2c::fstring<\d+>)'
+                      r'\s+([A-Za-z_]\w*)\[([^]]*)\]\s*[;=]', s)
+        if m and not m.group(2).startswith("_f2c_equiv"):
+            bad.append(s)
+    assert not bad, (
+        "出现了 COMMON 以外的裸 C 数组声明（元素访问会被迫写成 name[expr]）：\n  "
+        + "\n  ".join(bad))
+
+    cpps = sorted((tmp_path / "cb").rglob("*.cpp"))
+    rc = _compile(tmp_path / "cb", next(c for c in cpps if "cb" in c.name))
+    assert rc.returncode == 0, rc.stderr[:2000]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

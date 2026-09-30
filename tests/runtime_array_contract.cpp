@@ -50,8 +50,8 @@ int main() {
         CHECK_EQ(v(4), 40, "1D operator()(4)");
 
         // 0-based flat indexing
-        CHECK_EQ(v[0], 10, "1D operator[](0)");
-        CHECK_EQ(v[3], 40, "1D operator[](3)");
+        CHECK_EQ(v(1), 10, "1D operator()(1)");
+        CHECK_EQ(v(4), 40, "1D operator()(4)");
 
         // data() pointer
         CHECK_EQ(v.data()[0], 10, "1D data()[0]");
@@ -181,8 +181,8 @@ int main() {
         CHECK_EQ(a3(1,1,1), 100, "3D (1,1,1)");
         CHECK_EQ(a3(2,3,4), 200, "3D (2,3,4)");
         // Flat access
-        CHECK_EQ(a3[0], 100, "3D [0]");
-        CHECK_EQ(a3[23], 200, "3D [23]");
+        CHECK_EQ(a3(1), 100, "3D (1)");
+        CHECK_EQ(a3(24), 200, "3D (24)");
         CHECK_EQ(f2c::sum(a3), 300, "3D sum");
     }
 

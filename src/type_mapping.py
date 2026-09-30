@@ -693,6 +693,14 @@ def _array_shape_is_compile_time(cpp_type: Any) -> bool:
     plain ``isdigit`` accepts it — the declaration then becomes a
     zero-length inline buffer (observed as ``farrs<f2c_i8, 0, 1>`` with
     every subscript out of range).
+
+    A lower bound may be NEGATIVE — ``INTEGER :: GRID(0:2, -1:3)`` is a
+    compile-time shape like any other, and its ``-1`` becomes a template
+    argument.  Requiring a bare ``isdigit`` rejected it, so the array fell
+    back to bare C storage while the body subscripted it as a container
+    (``grid(1, 1)`` against ``f2c_i4 ...[3 * 5]``): CPP_BUILD_FAIL.  Only
+    the EXTENT keeps the strict positive-integer rule — a lower bound of 0
+    is ordinary Fortran and of -1 is common, and neither is a size.
     """
     from src.cpp_ir.cpp_types import CppArrayType
     if not isinstance(cpp_type, CppArrayType):
@@ -703,7 +711,8 @@ def _array_shape_is_compile_time(cpp_type: Any) -> bool:
                for e in cpp_type.extents):
         return False
     lbs = [str(b).strip() for b in (getattr(cpp_type, 'lower_bounds', []) or [])]
-    return not lbs or all(b.isdigit() for b in lbs)
+    return not lbs or all(
+        b.lstrip("-").isdigit() and b.lstrip("-") != "" for b in lbs)
 
 
 def common_ref_type_name(inner_name: str) -> str:
@@ -1093,6 +1102,29 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
                                array_extents=[], init=None)
 
     init_str = _derived_member_init_to_str(member.initial_value)
+    if extents:
+        # An EXPLICIT-shape member array is a CONTAINER, exactly like the
+        # ALLOCATABLE branch above (which already emits ``f2c::arr`` +
+        # ``array_extents=[]``).  The raw C-array spelling (``f2c_r4 a[2][3]``)
+        # is what forced every element access to the flat ``v.a[(i-1)][(j-1)]``
+        # — the author's contract is that generated code spells an element the
+        # way Fortran did, and no declaration may take that away.
+        #
+        # The struct layout is unchanged: ``farrs``'s ONLY member is the
+        # element buffer (``T _buf[_total]{}``), so the member still occupies
+        # exactly the declared bytes at the same offset — the property the
+        # mixed-build ABI depends on.  It also takes a braced element list
+        # (``= {1, 1, 0}``), which is why ``init_str`` is passed through
+        # rather than dropped; the ALLOCATABLE branch has no initializer and
+        # passes none.
+        from src.abi.types import type_to_string
+        elem_name = type_to_string(cpp_elem)
+        arr_type = CppArrayType(
+            element_type=cpp_elem,
+            extents=list(extents),
+        )
+        return CppStructMember(name=member.name.lower(), type=arr_type,
+                               array_extents=[], init=init_str)
     return CppStructMember(name=member.name.lower(), type=cpp_elem,
                            array_extents=extents, init=init_str)
 

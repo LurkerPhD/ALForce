@@ -243,74 +243,15 @@ def _array_element_to_str(expr: HirArrayRef,
     # The guard above proves every element rendered; narrow it for the type
     # checker (the comprehension cannot carry that proof in its element type).
     parts: List[str] = [s for s in idx_strs if s is not None]
-    if is_raw_array is not None and is_raw_array(name):
-        # Bare C array: no subscript operator, and its Fortran lower bounds
-        # are not carried on the object, so the element is a flat offset —
-        # column-major, against the declaration's own bounds.
-        off = _flat_offset(name, parts, resolve_name)
-        return f"{cpp}[{off}]" if off else None
-    # Runtime array class: 1-based operator(); rank-1 is arr(i), rank>1 is
-    # the variadic arr(i, j, ...).
+    # ALWAYS the Fortran spelling: the element is ``k(i)``, never a flat
+    # ``k[i - lb]``.  There is no bare C array left to subscript — every
+    # array is a container with a 1-based ``operator()`` — so the raw-array
+    # branch that used to compute a column-major flat offset here is gone.
+    # It was also WRONG for a compile-time-shaped PARAMETER array, which is
+    # emitted as ``f2c::array`` (``_build_param_globals``) yet was classified
+    # "bare" by shape, so ``A(KP(1))`` rendered ``a(kp[0])`` inside one
+    # declaration and ``kp(1)`` in the next (dim_bound_array_element.f).
     return f"{cpp}({', '.join(parts)})"
-
-
-def _flat_offset(name: str, idx_strs: List[str],
-                 resolve_name: Callable[[str], Optional[str]]) -> Optional[str]:
-    """Column-major flat offset of an element of a bare C array.
-
-    Rank 1 with the default lower bound is the overwhelmingly common case and
-    needs no symbol-table access: the offset is ``idx - 1``.  A higher rank
-    needs the declared shape, which this module can only obtain through a
-    caller-supplied lookup; without one it returns ``None`` so the caller
-    falls back rather than inventing an index.
-    """
-    if len(idx_strs) == 1:
-        lb = _raw_array_lower_bound(name, resolve_name)
-        return _offset_expr(idx_strs[0], lb)
-    shape = _raw_array_shape(name, resolve_name)
-    if shape is None:
-        return None
-    terms, stride = [], "1"
-    for idx, (lb, ext) in zip(reversed(idx_strs), reversed(shape)):
-        terms.append(f"({idx} - {lb}) * {stride}" if stride != "1"
-                     else f"({idx} - {lb})")
-        stride = ext if stride == "1" else f"{stride} * {ext}"
-    return " + ".join(reversed(terms))
-
-
-def _offset_expr(idx: str, lb: str) -> str:
-    """``idx - lb``, folded to a literal when both are integer literals.
-
-    The subtraction is ALWAYS applied — a bare C array is 0-based while the
-    Fortran bound is not, so the default lower bound of 1 still means
-    ``KP(1)`` is ``kp[0]``.  Folding keeps the common case readable
-    (``kp[0]`` rather than ``kp[1 - 1]``).
-    """
-    try:
-        return str(int(idx) - int(lb))
-    except ValueError:
-        return f"{idx} - {lb}"
-
-
-def _raw_array_shape(name: str,
-                     resolve_name: Callable[[str], Optional[str]]) -> Optional[List]:
-    """Declared ``(lower bound, extent)`` per dimension of a bare C array."""
-    fn = getattr(resolve_name, "shape_of", None)
-    return fn(name) if fn is not None else None
-
-
-def _raw_array_lower_bound(name: str,
-                           resolve_name: Callable[[str], Optional[str]]) -> str:
-    """The declared Fortran lower bound of a raw C array.
-
-    ``resolve_name`` is the only symbol access this module has, so the bound
-    is read through a companion lookup the callers pass in the same closure
-    family; absent one, Fortran's default lower bound of 1 applies — which is
-    also the only case the raw-array form needs to special-case.
-    """
-    fn = getattr(resolve_name, "lower_bound_of", None)
-    lb = fn(name) if fn is not None else None
-    return str(lb) if lb is not None else "1"
 
 
 def _lit_to_str(expr: HirLiteral) -> Optional[str]:

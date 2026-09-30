@@ -327,51 +327,47 @@ def test_parameter_array_actual_argument_builds(tmp_path):
 # ═══════════════════════════════════════════════════════════════════
 
 def test_lowering_performs_no_subscript_arithmetic():
-    """``src/`` 里不得再出现「折扁平」的下标构造。
+    """``src/`` 里不得再有「折扁平」的下标构造。
 
-    ``_flatten_adj`` 把逐维下标乘加成一串算术、再配一个 ``[]``；那正是
-    作者禁止的形态。它保留着**只为**裸 C 存储（``is_c_array``）服务，
-    所以判据是「调用者只剩裸存储那几条」，而不是「函数不存在」。
+    ``_flatten_adj`` 把逐维下标乘加成一串算术、再配一个 ``[]`` —— 那是
+    作者禁止的形态。整条机制已删除（连同 ``_flat_offset`` / ``_offset_expr``
+    / ``elem_form_of``），因为不再有任何裸存储需要折叠：每个声明都是带
+    1 基 ``operator()`` 的容器。
+
+    判据是**函数不存在**，不是计数 —— 计数守卫（``<= 6``）挡不住本轮的
+    病根：``wrt_bug`` / ``elmtyp`` / ``kp[0]`` 三处都是**复用既有路径**、
+    计数没变，而它们照样发 ``[]``。
     """
     src = ROOT / "src"
-    callers = []
+    found = []
     for p in src.rglob("*.py"):
-        for i, ln in enumerate(p.read_text(errors="ignore").splitlines(), 1):
-            if "_flatten_adj(" in ln and "def _flatten_adj" not in ln:
-                callers.append(f"{p.relative_to(ROOT)}:{i}")
-    # 现存的 6 处，每一处都只服务**裸 C 存储**（没有 ``operator()`` 的
-    # 声明），因此那一个 ``[]`` 是唯一可用的形态：
-    #
-    #   expr_hir 1646  _lower_cstyle_ref 的 FLAT 分支（elem_form_of 的答案）
-    #   expr_hir 2091  模块数组，过了 elem_form_of(cat) == OP_CALL 之后
-    #   expr_hir 2409  USE 导入的裸 external-module 数组元素子串
-    #   stmt_hir 1280  同上，写侧
-    #   stmt_hir 2254  区段循环的 ``is_bare`` 分支
-    #   stmt_hir 2320  区段循环的 LHS，过了 elem_form_of 的 FLAT 判据
-    #
-    # 判据是**计数**：既有的 6 处都在 elem_form_of / is_bare_array_view 的
-    # 判据之后，所以多出来的任何一处都意味着一条**新的、未经该判据的**
-    # Python 侧下标算术。数字变了就必须逐条解释，而不是改数字。
-    allowed = 6
-    assert len(callers) <= allowed, (
-        f"_flatten_adj 的调用者从 {allowed} 涨到 {len(callers)} —— "
-        "新出现了一处 Python 侧的下标算术：\n  " + "\n  ".join(callers))
+        text = p.read_text(errors="ignore")
+        for fn in ("_flatten_adj", "_flat_offset", "_offset_expr"):
+            if f"def {fn}(" in text:
+                found.append(f"{p.relative_to(ROOT)}: def {fn}")
+    assert not found, (
+        "src/ 里又出现了折扁平下标的函数：\n  " + "\n  ".join(found))
 
 
-def test_no_flat_bracket_emission_in_lowering():
-    """``[]`` 只能来自裸 C 存储，不能来自「折叠好的下标」。
+def test_no_flat_elem_form_in_lowering():
+    """``lowering`` 里不得构造 ``elem_form=FLAT``。
 
-    ``CppArrayRef`` 渲染成 ``base[idx]``。它的合法来源只有两类：
-    裸 C 数组（``is_c_array``）、以及已经带 ``elem_form=FLAT`` 的
-    裸存储路径。``elem_form=FLAT`` 的构造点数是这个契约的计数。
+    ``CppArrayRef`` 渲染成 ``base[idx]``，而 FLAT 形态就是「折叠好的下标」
+    的载体。唯一合法来源（裸 C 存储）已不存在，所以构造点必须是 0：
+    多出任何一处，转译代码就有退路写 ``[]``。
+
+    ``, ``elem_form=FLAT`` 的**渲染**仍然存在（运行库的切片继承它），
+    这里钉的是 lowering 不得**生产**它。
     """
     src = ROOT / "src" / "lowering"
-    n = 0
+    hits = []
     for p in src.rglob("*.py"):
-        t = p.read_text(errors="ignore")
-        n += len(re.findall(r'elem_form=FLAT|elem_form=_FLAT|== _FLAT', t))
-    assert n <= 6, (
-        f"lowering 里 FLAT 形态的构造点从 6 涨到 {n} —— 有新的 [] 发射源")
+        for i, ln in enumerate(p.read_text(errors="ignore").splitlines(), 1):
+            if re.search(r'elem_form\s*=\s*_?FLAT\b', ln) and not ln.strip().startswith("#"):
+                hits.append(f"{p.name}:{i}  {ln.strip()}")
+    assert not hits, (
+        "lowering 里出现了 FLAT 形态的构造点 —— 有新的 [] 发射源：\n  "
+        + "\n  ".join(hits))
 
 
 # ═══════════════════════════════════════════════════════════════════

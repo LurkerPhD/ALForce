@@ -15,7 +15,6 @@ from src.cpp_ir.expressions import (
     CppF2CCommonBind, CppStringLen, FLAT, OP_CALL,
 )
 from src.cpp_ir.cpp_types import CppArrayType, CppStringType
-from src.lowering.expr_hir import elem_form_of
 from src.lowering.expr_hir import is_bare_array_view
 from src.type_mapping import module_array_is_farrs
 
@@ -286,67 +285,56 @@ class TestPrecedenceBranches:
         assert outer.render() == "x + a * b"
 
 
-# ── The element form is DERIVED, not chosen ──────────────────────
+# ── There is no element FORM any more: one spelling, everywhere ──
 #
-# The defect this pins: three independent booleans, each set by a call site,
-# so a new container silently fell through to another container's spelling
-# and 28 TEST 1 cases broke.  The form must come from the DECLARED TYPE.
+# The defect this replaced: three independent booleans (``is_c_array`` /
+# ``assumed_size`` / a not-yet-``farrs`` module array), each DERIVING the
+# subscript form from the shape, so a container whose declaration had moved
+# on kept another container's spelling -- the assumed-size dummy declared
+# ``f2c::array`` still emitted ``y[(1) - 1]``, and ``elem_form_of`` answered
+# FLAT for a compile-time-shaped PARAMETER array inside ``a(kp[0])``.
+#
+# The form is gone with the mechanisms that produced it: generated code
+# spells every element ``a(i)`` (``operator()``), and a FLAT construction
+# site is now a build error, not a judgment call.  These tests pin the two
+# predicates that remain, and that no producer can re-introduce the form.
 
-class TestElemFormIsDerived:
-    def test_operator_call_is_the_default(self):
-        # f2c::arr / a native descriptor / a multi-dim local char array:
-        # the base carries its own bound, so a bare `a(i)` is right.
-        assert elem_form_of(None) == OP_CALL
-
-    def test_assumed_char_element_array_is_op_call(self):
-        # A CHARACTER array with a runtime element length is declared
-        # `f2c::fstrs_view`, whose `operator()(i)` IS the element access
-        # (1-based, returning the element as a CHARACTER).  It used to be a
-        # bare `fstring_view` reached through a 0-based `operator[]`, which
-        # made this the one FLAT answer that was not C storage.
-        cat = CppArrayType(element_type=CppStringType(length=0),
-                           extents=["31"], lower_bounds=["1"])
-        assert elem_form_of(cat) == OP_CALL
-
+class TestEveryElementIsASubscriptCall:
     def test_bare_array_view_is_never_flat_now(self):
-        # There is no bare C array left for the FLAT answer to describe: the
-        # runtime defines NO ``operator[]`` at all, and every declaration is
-        # a container with a 1-based ``operator()``.  ``is_bare_array_view``
-        # is kept as a named predicate (so its several readers answer in one
-        # place while they are unwound) but it is unconditionally False, and
-        # the element form is OP_CALL for every shape.
-        #
-        # This test used to assert the opposite for a NON-literal extent
-        # (``extents=["n"]``, ``is_c_array=True``): that shape was a raw C
-        # array, so subscripting it as a container was a build error.  The
-        # declaration side is what changed — a symbolic extent now reaches
-        # the emitter as a container too (that is the whole point of the
-        # change), so the two sides still agree.
+        # ``is_bare_array_view`` is kept as a named predicate (its several
+        # readers answer in one place while they are unwound) but it is
+        # unconditionally False: there is no bare C array left to describe.
         cat = CppArrayType(element_type=CppStringType(length=8),
                            extents=["31"], lower_bounds=["1"])
         assert module_array_is_farrs(cat) is True
         assert is_bare_array_view(cat) is False
         assert cat.is_c_array is False
-        assert elem_form_of(cat) == OP_CALL
         cat_dyn = CppArrayType(element_type=CppStringType(length=8),
                                extents=["n"], lower_bounds=["1"])
         assert is_bare_array_view(cat_dyn) is False
-        assert elem_form_of(cat_dyn) == OP_CALL
 
-    def test_every_shape_is_op_call(self):
-        # The form is no longer DERIVED from the shape at all — that
-        # derivation is what kept disagreeing with the declaration (an
-        # assumed-size dummy declared ``f2c::array`` answered FLAT and
-        # emitted ``y[(1) - 1]``).  Including ``assumed_size``: its last
-        # extent is the binder's placeholder, so nothing can be built from
-        # the SHAPE, but its DECLARATION is still a container.
-        assert elem_form_of(None, assumed_size=True) == OP_CALL
-        assert elem_form_of(None) == OP_CALL
+    def test_no_lowering_site_builds_a_flat_elem_form(self):
+        # The positive half of the contract: the readable form is what the
+        # renderer emits when no form is set.  A FLAT construction anywhere
+        # in ``src/lowering`` would give the transpiler a way back to
+        # ``name[expr]`` -- the exact regression this whole change removes.
+        import re as _re
+        from pathlib import Path as _P
+        root = _P(__file__).resolve().parents[2] / "src" / "lowering"
+        hits = []
+        for f in sorted(root.rglob("*.py")):
+            for i, ln in enumerate(f.read_text(errors="ignore").splitlines(), 1):
+                if _re.search(r'elem_form\s*=\s*(_?FLAT)\b', ln):
+                    hits.append(f"{f.name}:{i}  {ln.strip()}")
+        assert not hits, (
+            "lowering 里又出现了 FLAT 形态的构造点 —— 转译代码就有退路写 []：\n  "
+            + "\n  ".join(hits))
 
-    def test_both_containers_cannot_share_one_spelling(self):
-        # The two families render DIFFERENTLY from the same index — this is
-        # why one spelling could not serve both, and why the form must be
-        # carried rather than inferred at each call site.
+    def test_the_flat_renderer_still_exists_and_differs(self):
+        # The RENDERER keeps both spellings (the runtime's slices inherit
+        # it), so a reference built with ``elem_form=""`` must render the
+        # Fortran form.  Pinning the difference keeps the two outputs from
+        # silently collapsing into one.
         op = CppSubstringRef(name="ftn", lo=CppLiteral(value="1"),
                              hi=CppLiteral(value="4"),
                              indices=[CppLiteral(value="15")])
@@ -358,11 +346,3 @@ class TestElemFormIsDerived:
         assert flat.render() == "ftn[(15) - 1]({1, 4})"
         assert op.render() != flat.render()
 
-    def test_read_and_write_agree_on_the_form(self):
-        # One statement must not address two elements: the write prefix and
-        # its own `hi` resolution both key on elem_form.
-        w = CppSubstringWrite(name="s", lo=CppLiteral(value="1"),
-                              hi=CppLiteral(value="2"),
-                              value=CppLiteral(value='"y"'),
-                              indices=[CppLiteral(value="2")], elem_form=FLAT)
-        assert w.render() == 's[(2) - 1]({1, 2}) = "y"'

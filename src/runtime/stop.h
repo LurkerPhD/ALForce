@@ -109,13 +109,17 @@ inline void fortran_pause(int code) {
 // ── Runtime I/O error (not a STOP statement) ────────────────────
 
 // A READ/WRITE that cannot be satisfied and has NO handler terminates the
-// program, exactly as gfortran does for the same shape:
+// program, exactly as the native compiler does for the same shape:
 //
-//   Fortran runtime error: End of file      (exit status 2)
+//   Fortran runtime error: End of file      (gfortran, exit status 2)
+//                                           (ifort,    exit status 24)
 //
 // Distinct from both `f2c::stop` (a STOP statement, exit 0) and
 // `fortran_error_stop` (an ERROR STOP statement, SIGABRT): this is the
-// runtime's own diagnostic, and its exit status is 2 under gfortran.
+// runtime's own diagnostic, and its exit status is the native compiler's.
+// ifort's is 24 (measured: an unterminated list-directed READ against
+// libifcore gives 24, not 2), so the generated program's exit status
+// matches the reference build it is diffed against.
 [[noreturn]] inline void runtime_error(const char* msg) {
 #if defined(F2C_COMPILER_GFORTRAN)
     fprintf(stderr, "\nFortran runtime error: %s\n", msg);
@@ -126,7 +130,7 @@ inline void fortran_pause(int code) {
     fprintf(stderr, "%s\n", msg);
     fflush(stderr);
     fflush(stdout);
-    std::exit(2);
+    std::exit(24);
 #endif
 }
 

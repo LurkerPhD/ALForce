@@ -29,7 +29,6 @@ from src.ast_nodes import (
 from src.parser._expr_mixin import _ExprMixin
 from src.io_specifiers import CHAR_EXPR_IO_SPECS as _CHAR_EXPR_IO_SPECS
 from src.kind_defaults import (
-    KIND_CHARACTER as _KIND_CHARACTER,
     KIND_DEFAULT_INT as _KIND_DEFAULT_INT,
     KIND_SINGLE_REAL as _KIND_SINGLE_REAL,
     KIND_DOUBLE as _KIND_DOUBLE,
@@ -37,6 +36,7 @@ from src.kind_defaults import (
     INT_KIND_8_MAX_RANGE as _INT_KIND_8_MAX_RANGE,
     REAL_KIND_4_MAX_PREC as _REAL_KIND_4_MAX_PREC,
     REAL_KIND_8_MAX_PREC as _REAL_KIND_8_MAX_PREC,
+    kind_of_literal as _kind_of_literal,
 )
 
 
@@ -177,19 +177,22 @@ class FortranParser(_ExprMixin):
         name = expr.name.upper()
         args = expr.args
         if name == "KIND":
-            # kind(1.0) → 4, kind(1.0d0) → 8, kind(1) → 4, kind('a') → 1.
+            # kind(1.0) / kind(1.0d0) / kind(1) / kind('a') -- the literal's
+            # own type decides, through the shared authority (see
+            # src/kind_defaults.kind_of_literal).
+            #
+            # NOT folded to a literal number here: a literal that carries
+            # only the DEFAULT kind must stay "the default", because the
+            # build flags redefine what that is.  gfortran's
+            # -fdefault-real-8 -fdefault-integer-8 makes kind(1.e0) 8 and
+            # kind(1) 8 (measured), so folding them to the standard 4 pinned
+            # ``REAL(WP) :: SAFMIN`` to f2c_r4 in the 8-byte build and the
+            # value underflowed to 0 -- right answer in the 4-byte build by
+            # coincidence, wrong answer in the 8-byte one.
             if args:
                 a0 = args[0]
                 if isinstance(a0, Literal):
-                    lt = a0.lit_type.upper()
-                    if lt == "DOUBLE":
-                        return _KIND_DOUBLE
-                    if lt == "REAL":
-                        return _KIND_SINGLE_REAL
-                    if lt == "INTEGER":
-                        return _KIND_DEFAULT_INT
-                    if lt == "CHARACTER":
-                        return _KIND_CHARACTER
+                    return _kind_of_literal(a0.lit_type, a0.kind or 0)
             return None
         if name == "SELECTED_INT_KIND":
             if args:

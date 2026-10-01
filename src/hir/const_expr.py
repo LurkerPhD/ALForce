@@ -77,15 +77,8 @@ def eval_kind_constant(expr: Optional[HirExpr],
             # The argument list holds HirCallArg wrappers, not bare expressions.
             arg = getattr(expr.args[0], "expr", None)
             if isinstance(arg, HirLiteral):
-                from src.type_mapping import double_precision_size
-                lit = str(arg.lit_type).upper()
-                if lit in ("DOUBLE", "DOUBLE PRECISION"):
-                    return double_precision_size()
-                if lit == "REAL":
-                    size = 8 if (arg.kind == 8) else 4
-                    return size
-                if lit in ("INTEGER", "COMPLEX"):
-                    return int(arg.kind) if arg.kind else 4
+                from src.kind_defaults import kind_of_literal
+                return kind_of_literal(str(arg.lit_type), int(arg.kind or 0))
         return None
     if isinstance(expr, HirVariable):
         name = expr.name.lower()

@@ -35,11 +35,14 @@ CODEGEN_CHECK_DIR = TEST_DIR / 'codegen_check'
 MULTI_DIR = TEST_DIR / 'e2e_multi'
 UNIT_DIR = TEST_DIR / 'unit'
 # The C++ runtime headers' own tests: a probe that includes ``runtime/*.h``,
-# is compiled by g++ and RUN, and asserts on what it printed.  No Fortran
-# fixture and no pipeline is involved, so no e2e kind can hold it (all three
-# are built around a Fortran source) — but it is a pytest-run test with no
-# compiler CONFIGS, exactly like a unit test, so it shares that machinery and
-# is told apart by where it lives.  See also ``pytest_test_dirs``.
+# is compiled by g++ and RUN, and whose EXIT STATUS is the verdict.  It
+# asserts with tests/runtime/check.h and returns rt_check::done().  No
+# Fortran fixture, no pipeline — so no e2e kind can hold it (every one of
+# those is built around a .f source) — but it IS compiled and run, so it is
+# not a pytest test either.  It is a ctest registered from the directory
+# (tests/CMakeLists.txt -> deepf2c_add_runtime), and the runner reaches it
+# through the same ctest pass as everything else, exactly as it reaches a
+# unit test through its own pytest pass.
 RUNTIME_DIR = TEST_DIR / 'runtime'
 # A SKILL's own implementation is tested beside that skill, not under tests/:
 # tests/ is self-contained — it tests the transpiler, and a skill's
@@ -214,9 +217,22 @@ def pytest_test_dirs() -> list[Path]:
     """Every directory a pytest-run test may live in, in resolution order.
 
     These need no compiler config, so they run once each instead of once per
-    (fc, int8) — see ``PYTEST_KINDS``.
+    (fc, int8) — see ``PYTEST_KINDS``.  tests/runtime is deliberately absent:
+    its tests are C++ probes judged by ctest, not pytest tests.
     """
-    return [UNIT_DIR, RUNTIME_DIR, *skill_test_dirs()]
+    return [UNIT_DIR, *skill_test_dirs()]
+
+
+def runtime_test_file(name: str) -> Path | None:
+    """The .cpp holding the runtime test *name*, or None when there is none.
+
+    Single accessor for discovery, classification and the cache fingerprint,
+    the way ``pytest_test_file`` is for unit tests.  The file IS the test —
+    it carries its own assertions (tests/runtime/check.h) and its exit status
+    is the verdict — so a ``.cpp`` here is always a complete test.
+    """
+    p = RUNTIME_DIR / f'{name}.cpp'
+    return p if p.is_file() else None
 
 
 def pytest_test_file(name: str) -> Path | None:
@@ -233,8 +249,8 @@ def pytest_test_file(name: str) -> Path | None:
 
 
 def discover_tests() -> list[str]:
-    """Discover all four test kinds: e2e_single, e2e_multi, codegen_check,
-    unit (pytest test_*.py)."""
+    """Discover all test kinds: e2e_single, e2e_multi, codegen_check,
+    e2e_gen, unit (pytest test_*.py) and runtime (tests/runtime/*.cpp)."""
     tests: set[str] = set()
     for d in (SINGLE_DIR, CODEGEN_CHECK_DIR):
         if not d.is_dir():
@@ -260,6 +276,9 @@ def discover_tests() -> list[str]:
             if entry.suffix == '.py' and entry.name.startswith('test_') \
                     and entry.name != 'conftest.py':
                 tests.add(entry.stem)
+    if RUNTIME_DIR.is_dir():
+        for entry in RUNTIME_DIR.glob('*.cpp'):
+            tests.add(entry.stem)
     return sorted(tests)
 
 
@@ -275,22 +294,18 @@ ALL_KINDS = (KIND_E2E_SINGLE, KIND_E2E_MULTI, KIND_CUSTOM,
              KIND_CODEGEN_CHECK, KIND_UNIT, KIND_RUNTIME, KIND_E2E_GEN)
 # Kinds whose verdict is one pytest run: no compiler config, so they run once
 # rather than once per (fc, int8).  Everything else goes through the CMake
-# backend per config.
-PYTEST_KINDS = (KIND_UNIT, KIND_RUNTIME)
-
-
-def _pytest_kind_of(path: Path) -> str:
-    """unit or runtime, by the directory the pytest test lives in."""
-    return KIND_RUNTIME if path.parent == RUNTIME_DIR else KIND_UNIT
+# backend per config.  (runtime is NOT here: it is compiled and run, so it
+# needs the build backend — see the single ctest pass in run_all.)
+PYTEST_KINDS = (KIND_UNIT,)
 
 
 def classify_test(name: str) -> str:
-    """Classify a test into one of the five kinds.
+    """Classify a test into one of the kinds.
 
-    Order (matching v1 semantics): unit directory → e2e_codegen_check
-    directory → CODEGEN_CHECK content marker (may live in any dir, e.g.
-    multi-file codegen-check tests) → e2e_multi dir (standard vs custom)
-    → e2e_single fallback.
+    Order (matching v1 semantics): unit directory → runtime directory →
+    e2e_codegen_check directory → CODEGEN_CHECK content marker (may live in
+    any dir, e.g. multi-file codegen-check tests) → e2e_multi dir (standard
+    vs custom) → e2e_single fallback.
 
     ``custom``: scenario tests that validate a mechanism under a complex
     scenario with a method provided by the test itself (hand-written
@@ -300,7 +315,9 @@ def classify_test(name: str) -> str:
     """
     _pt = pytest_test_file(name)
     if _pt is not None:
-        return _pytest_kind_of(_pt)
+        return KIND_UNIT
+    if runtime_test_file(name) is not None:
+        return KIND_RUNTIME
     for ext in FORTRAN_EXTS:
         if (CODEGEN_CHECK_DIR / f'{name}{ext}').is_file():
             return KIND_CODEGEN_CHECK
@@ -323,6 +340,19 @@ def is_codegen_check(name: str) -> bool:
     """Codegen-check tests are converted but not run; correctness is checked
     by structural CHECK assertions (f2c_check) via the CMake convert target."""
     return classify_test(name) == KIND_CODEGEN_CHECK
+
+
+def has_fortran_reference(name: str) -> bool:
+    """True when *name* builds a Fortran reference executable.
+
+    That is e2e (a .f source) and NOT the two kinds whose inputs are not
+    Fortran at all: a codegen-check (whose .f only feeds the converter) and
+    a runtime probe (a .cpp).  They gate the Fortran-output cache and the
+    reference build the same way, so they share one predicate rather than
+    each testing the kinds it happens to know about.
+    """
+    kind = classify_test(name)
+    return kind != KIND_CODEGEN_CHECK and kind != KIND_RUNTIME
 
 
 def load_blacklist() -> dict[str, set[str]]:
@@ -581,8 +611,17 @@ def run_config(fc: str, int8: bool, selected: list[str],
     # custom scenario tests (hand-written CMakeLists, own validation
     # method) skip the convert/cache pipeline entirely; standard tests go
     # through the three phases.
+    #
+    # runtime probes skip it for the same reason and by the same mechanism:
+    # they have no Fortran source and no f2c_<t>_convert target, so the
+    # convert phase can never put them in `converted` — and a test that
+    # never reaches phase_c is a test that never gets a result.  They are
+    # built and judged by their own ctest (deepf2c_add_runtime), which is
+    # the only verdict they have.
+    _skips_convert = (KIND_CUSTOM, KIND_RUNTIME)
     custom = [t for t in todo if classify_test(t) == KIND_CUSTOM]
-    std_todo = [t for t in todo if classify_test(t) != KIND_CUSTOM]
+    runtime_todo = [t for t in todo if classify_test(t) == KIND_RUNTIME]
+    std_todo = [t for t in todo if classify_test(t) not in _skips_convert]
 
     # Which ninja targets actually exist?  Hand-written CMakeLists may
     # omit f2c_<t>_convert or define custom targets — requesting a
@@ -685,7 +724,7 @@ def run_config(fc: str, int8: bool, selected: list[str],
     # transpiler chain: a convert-failed test still gets its reference built
     # (and run, caching its output) so the edd error-to-test flow can prove
     # the Fortran itself is valid.  Its C++ build and run/diff stay skipped.
-    fortran_ref = [t for t in convert_failed if not is_codegen_check(t)
+    fortran_ref = [t for t in convert_failed if has_fortran_reference(t)
                    and f'f2c_{t}_{fc_short}' in ninja_targets]
     _drop_module_dirs(build_dir)
 
@@ -708,7 +747,11 @@ def run_config(fc: str, int8: bool, selected: list[str],
                 on_result(r)
         else:
             to_build.append(t)
-    if not to_build and not fortran_ref and not custom:
+    # A runtime probe never appears in `converted` (it has no convert step),
+    # so it is never cache-loaded here — it always needs its ctest phase, and
+    # leaving it out of this guard would return "all 0 tests fresh" with the
+    # probe silently unjudged.
+    if not to_build and not fortran_ref and not custom and not runtime_todo:
         log.action(f"cache: all {len(cached)} tests fresh — reused results/",
                    action=Action.INFO)
         # Cached results were streamed via on_result but must ALSO land in
@@ -727,7 +770,9 @@ def run_config(fc: str, int8: bool, selected: list[str],
     # build + run/diff (chain break); their Fortran reference is still built
     # via fortran_ref (test-quality gate).  Custom tests validate themselves
     # via their own CTest — no compile of converted artifacts needed.
-    phase_c = to_build + custom
+    # Runtime probes likewise compile nothing from a conversion; their
+    # f2c_<t>_cpp target is the probe itself, built and judged by its ctest.
+    phase_c = to_build + custom + runtime_todo
     cached_tests = _fortran_cache(phase_c + fortran_ref, fc_short, int8)
     targets = ([f'f2c_{t}_{fc_short}' for t in phase_c
                 if t not in cached_tests and not is_codegen_check(t)
@@ -845,6 +890,7 @@ def run_config(fc: str, int8: bool, selected: list[str],
     diffed: set[str] = set()
     timed_out: set[str] = set()
     not_run: set[str] = set()
+    failed_other: dict[str, str] = {}   # name -> ctest's own seal text
     ctest_seen: set[str] = set()
     _ctest_done = getattr(getattr(on_result, '__self__', None),
                           'phase_done', None)
@@ -864,7 +910,8 @@ def run_config(fc: str, int8: bool, selected: list[str],
             # unordered).  Forward each completed test to on_result so the
             # progress bar updates in real time; each completed ctest is
             # one diff target on the bar.
-            nonlocal passed, diffed, timed_out, not_run, ctest_seen
+            nonlocal passed, diffed, timed_out, not_run, failed_other, \
+                ctest_seen
             m = re.search(r'Test\s+#\d+:\s+(\S+)', line)
             if not m:
                 return
@@ -878,7 +925,15 @@ def run_config(fc: str, int8: bool, selected: list[str],
                 _prog_op(name, 'diffing')
             if '***Failed' in line:
                 diffed.add(name)
-                r = RunResult(name, fc, int8, DIFF, detail='output diff')
+                # For an e2e test ctest's ***Failed IS the output diff
+                # (f2c_diff.py exits 1 on mismatch).  A runtime probe has no
+                # reference to diff against — its ***Failed is the probe's
+                # own CHECK asserting false, so naming it a diff would send
+                # the reader looking for a reference that does not exist.
+                r = RunResult(name, fc, int8, DIFF,
+                              detail='output diff'
+                              if classify_test(name) != KIND_RUNTIME
+                              else 'runtime probe assertions failed')
             elif '***Timeout' in line:
                 timed_out.add(name)
                 r = RunResult(name, fc, int8, TIMEOUT, detail='ctest timeout')
@@ -896,7 +951,20 @@ def run_config(fc: str, int8: bool, selected: list[str],
                 passed.add(name)
                 r = RunResult(name, fc, int8, PASS)
             else:
-                return
+                # Any OTHER seal ctest can print is a failure — "***Exception:
+                # SegFault" above all, but also "***Failed to build" and
+                # anything a future ctest names.  This branch used to just
+                # `return`, which left the name in ctest_seen and in NO
+                # status set, and the assembly below then reported it PASS.
+                # e2e never exposed that (f2c_diff.py only ever exits 0 or 1,
+                # so ctest only ever prints Passed or ***Failed); a runtime
+                # probe that CRASHES is a real outcome, so the silent pass
+                # became reachable the moment this kind existed.
+                tail = re.sub(r'\s+', ' ',
+                              line.split('...')[-1]).strip(' .')
+                failed_other[name] = tail
+                r = RunResult(name, fc, int8, BUILD_FAIL,
+                              detail=tail or 'ctest reported a failure')
             if on_result:
                 on_result(r)
 
@@ -929,11 +997,22 @@ def run_config(fc: str, int8: bool, selected: list[str],
             if t in timed_out:
                 status, detail = TIMEOUT, 'ctest timeout'
             elif t in diffed:
-                status, detail = DIFF, 'output diff'
+                status, detail = DIFF, (
+                    'output diff' if classify_test(t) != KIND_RUNTIME
+                    else 'runtime probe assertions failed')
             elif t in not_run:
                 status, detail = BUILD_FAIL, 'ctest not run'
-            else:
+            elif t in failed_other:
+                status, detail = BUILD_FAIL, \
+                    failed_other[t] or 'ctest reported a failure'
+            elif t in passed:
                 status, detail = PASS, ''
+            else:
+                # ctest named the test but sealed it with nothing recorded
+                # above.  A verdict this cannot interpret is a FAILURE —
+                # defaulting it to PASS is what let a SEGFAULTing runtime
+                # probe report green.
+                status, detail = BUILD_FAIL, 'ctest reported no verdict'
         elif t in timed_out:
             status, detail = TIMEOUT, 'ctest timeout'
         elif t in diffed:
@@ -948,6 +1027,11 @@ def run_config(fc: str, int8: bool, selected: list[str],
             # failure, not a pass.  Reporting PASS on `is_codegen_check`
             # alone is what hid eight unexecuted CHECK sets.
             status, detail = BUILD_FAIL, 'codegen-check CHECK did not run'
+        elif classify_test(t) == KIND_RUNTIME:
+            # Same reasoning: a runtime probe's verdict IS its ctest (the
+            # probe's exit status).  No verdict means it was not judged,
+            # which is not a pass.
+            status, detail = BUILD_FAIL, 'runtime probe ctest did not run'
         else:
             status, detail = BUILD_FAIL, 'no artifact'
         r = RunResult(t, fc, int8, status,
@@ -1244,7 +1328,7 @@ def _fortran_cache(todo: list[str], fc_short: str, int8: bool) -> set[str]:
     """
     cached: set[str] = set()
     for t in todo:
-        if is_codegen_check(t):
+        if not has_fortran_reference(t):
             continue
         txt = txt_path(t, fc_short, int8)
         srcs = find_sources(t)
@@ -1304,7 +1388,7 @@ def _prune_stale_fortran_cache(built_tests: set[str], todo: list[str],
     Fortran executable instead of comparing against an invalid reference.
     """
     for t in sorted(built_tests & set(todo)):
-        if is_codegen_check(t):
+        if not has_fortran_reference(t):
             continue
         cache_path = txt_path(t, fc_short, int8)
         srcs = find_sources(t)
@@ -1349,9 +1433,10 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
     """Run the requested tests across the requested configs.
 
     ``tests=None`` → all discovered tests. ``fc`` / ``int8`` filter configs
-    (None = all).  Unit tests run once via pytest (kind-dispatched, no
-    compiler configs); everything else runs per config through the CMake
-    backend.  Returns flat per-(test, config) results.
+    (None = all).  Unit tests run once via pytest and runtime tests once via
+    ctest (both kind-dispatched, no compiler configs); everything else runs
+    per config through the CMake backend.  Returns flat per-(test, config)
+    results.
 
     ``jobs=None`` (default) → use all logical cores; an explicit int pins
     the parallelism (user's "force highest core count" default).
@@ -1366,15 +1451,16 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
 
     unit_tests = [t for t in tests if classify_test(t) in PYTEST_KINDS]
     # Unit tests run once via pytest (kind-dispatched, no compiler
-    # configs).  Everything else — e2e single/multi, codegen-check and
-    # custom — goes through ONE run_config pass per (fc, int8).  Keeping a
-    # single pass per config matters: a second run_config for the same
-    # config would re-run cmake configure AND prune the first call's
-    # gen/ artifacts (the second call then re-converts every test).
-    # Codegen-check/custom tests are config-independent, but their result
-    # naturally appears once per config, which the consumers (fingerprint
-    # cache, todo_v2 sync) count identically to the old replicate scheme.
-    build_tests = [t for t in tests if classify_test(t) not in PYTEST_KINDS]
+    # configs).  Everything else — e2e single/multi, codegen-check, runtime
+    # and custom — goes through ONE run_config pass per (fc, int8).  Keeping
+    # a single pass per config matters: a second run_config for the same
+    # config would re-run cmake configure AND prune the first call's gen/
+    # artifacts (the second call then re-converts every test).  All of these
+    # but e2e are config-independent, but their result naturally appears
+    # once per config, which the consumers (fingerprint cache, todo_v2 sync)
+    # count identically to the old replicate scheme.
+    build_tests = [t for t in tests
+                   if classify_test(t) not in PYTEST_KINDS]
 
     results: list[RunResult] = []
     for t in unit_tests:
@@ -1553,14 +1639,23 @@ def _cpp_set_fingerprint(test: str, fc: str, int8: bool) -> str:
     return '|'.join(parts)
 
 
-def _src_dependent_fingerprint(src: Path | None) -> str:
+def _src_dependent_fingerprint(src: Path | list[Path] | None) -> str:
     """Conservative fingerprint for tests without runnable C++ artifacts
-    (unit, codegen_check): the test source content plus the newest src/ mtime
-    (their outcome is decided directly by the transpiler code)."""
-    m = src.stat().st_mtime if src is not None else 0.0
-    m = max(m, newest_mtime(PROJECT_ROOT, 'src/**/*.py'))
+    (unit, codegen_check, runtime): the test source content plus the newest
+    src/ mtime (their outcome is decided directly by the runtime headers or
+    the transpiler code).
+
+    *src* may be several files when more than one decides the verdict — a
+    runtime probe's assertions live in the probe and in check.h, so changing
+    either must miss the cache.  A missing file contributes nothing rather
+    than raising, so a half-present set simply fails to match a saved
+    fingerprint and the test re-runs.
+    """
+    srcs = [src] if isinstance(src, Path) else list(src or [])
+    text = '\0'.join(p.read_text(errors='replace') for p in srcs if p.is_file())
+    m = newest_mtime(PROJECT_ROOT, 'src/**/*.py')
     m = max(m, newest_mtime(PROJECT_ROOT, 'src/runtime/*.h'))
-    return f'{_md5_text(src.read_text(errors="replace")) if src is not None else ""}|{m:.6f}'
+    return f'{_md5_text(text) if srcs else ""}|{m:.6f}'
 
 
 def _unit_fingerprint(name: str) -> str:
@@ -1576,6 +1671,11 @@ def _fingerprint(test: str, fc: str = 'gfortran', int8: bool = False) -> str:
     stay conservatively tied to src/ mtime.
     """
     kind = classify_test(test)
+    if kind == KIND_RUNTIME:
+        # The probe and the shared assertion header together decide the
+        # verdict — a change to either must miss the cache.
+        return _src_dependent_fingerprint(
+            [runtime_test_file(test), RUNTIME_DIR / 'check.h'])
     if kind in (*PYTEST_KINDS, KIND_CODEGEN_CHECK):
         return _src_dependent_fingerprint(find_source(test))
     return _cpp_set_fingerprint(test, fc, int8)

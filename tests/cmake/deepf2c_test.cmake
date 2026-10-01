@@ -705,3 +705,46 @@ function(deepf2c_add_generated NAME GENERATOR CHECKER)
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
     message(STATUS "  + generated e2e: ${NAME}")
 endfunction()
+
+# ═════════════════════════════════════════════════════════════════════════
+#  deepf2c_add_runtime(NAME SRC)
+#
+#  A test of the C++ RUNTIME HEADERS THEMSELVES (src/runtime/*.h).
+#
+#  Why it is its own kind.  The three e2e kinds all start from a .f source:
+#  they convert it, build the generated C++, and diff against a Fortran
+#  reference.  A runtime probe has no Fortran, no conversion and no
+#  reference — it includes a header, exercises it, and asserts.  So it cannot
+#  be an e2e test; but it IS compiled and RUN, so it cannot be a pytest test
+#  either.  Hence: compiled here, judged by ctest, discovered by the file
+#  being in tests/runtime/.
+#
+#  The probe's EXIT STATUS is the verdict — no recorded output and no
+#  comparison step.  It asserts with the macros in tests/runtime/check.h and
+#  returns rt_check::done().  (Not <cassert>: this suite builds with
+#  optimisation on, assert() compiles away under NDEBUG, and a check that
+#  vanishes reports PASS.)
+#
+#  Like e2e_single/e2e_gen, registration is by the file existing: drop a
+#  tests/runtime/<name>.cpp and it becomes a ctest named <name>.  There is no
+#  list to keep in sync (see the call site in tests/CMakeLists.txt).
+# ═════════════════════════════════════════════════════════════════════════
+function(deepf2c_add_runtime NAME SRC)
+    set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/${NAME}")
+
+    add_executable(f2c_${NAME}_cpp "${SRC}")
+    set_target_properties(f2c_${NAME}_cpp PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
+    target_include_directories(f2c_${NAME}_cpp PRIVATE "${F2C_PROJ_ROOT}/src")
+    target_link_libraries(f2c_${NAME}_cpp PRIVATE m ${F2C_BLAS_LINK_FLAGS})
+    target_compile_definitions(f2c_${NAME}_cpp PRIVATE ${F2C_BLAS_DEFS})
+    add_dependencies(all_cpp f2c_${NAME}_cpp)
+
+    # ctest runs the probe and reads its exit status.  Quoted with
+    # "$<TARGET_FILE:...>" rather than a hand-built path so the executable's
+    # name and location stay CMake's business.
+    add_test(NAME "${NAME}" COMMAND "$<TARGET_FILE:f2c_${NAME}_cpp>")
+    set_tests_properties("${NAME}" PROPERTIES
+        TIMEOUT 120
+        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
+endfunction()

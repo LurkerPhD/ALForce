@@ -7,6 +7,10 @@
 #   f2c_<name>_cpp     — C++ executable
 # Diff is done via CTest (cmake --build → ctest).
 #
+# tests/runtime/*.cpp are the exception: the C++ runtime headers' own probes,
+# compiled and run with ctest reading their exit status — no Fortran, no
+# conversion (see deepf2c_add_runtime).
+#
 # Usage:
 #   cmake -S test -B build_test                       # configure
 #   cmake --build build_test --target all_cpp         # build all C++ exes
@@ -93,6 +97,32 @@ foreach(F ${CONV_SRCS})
     endif()
     set(_SEEN_${NAME} TRUE)
     deepf2c_add_single(${NAME} "${F}")
+endforeach()
+
+# ═════════════════════════════════════════════════════════════════════════
+#  Runtime-header tests  (one .cpp probe each)
+#
+#  A probe of src/runtime/*.h — no Fortran fixture, no conversion, no
+#  reference: it includes a header, exercises it, and asserts.  That is why
+#  it is not an e2e test; that it is compiled and RUN is why it is not a
+#  pytest test.  See deepf2c_add_runtime for the assertion contract.
+#
+#  Registered from the directory, exactly like e2e_single and e2e_gen: a
+#  tests/runtime/<name>.cpp becomes a ctest named <name>, so there is no
+#  list here to drift from what is on disk.
+# ═════════════════════════════════════════════════════════════════════════
+
+# CONFIGURE_DEPENDS so ADDING a probe is seen without a manual re-configure
+# (the same reason F2C_RUNTIME_HDRS uses it).
+file(GLOB RUNTIME_PROBES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*.cpp")
+foreach(P ${RUNTIME_PROBES})
+    get_filename_component(NAME "${P}" NAME_WE)
+    if(DEFINED _SEEN_RT_${NAME})
+        continue()
+    endif()
+    set(_SEEN_RT_${NAME} TRUE)
+    deepf2c_add_runtime(${NAME} "${P}")
 endforeach()
 
 # ═════════════════════════════════════════════════════════════════════════

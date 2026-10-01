@@ -1,8 +1,11 @@
 C CODEGEN_CHECK
 C NEEDS_FNO_AUTOMATIC
-C CHECK: HAS f2c_l4& crank2
-C CHECK: HAS f2c_l4& cntrl1
-C CHECK: HAS f2c_l4& cntrl2
+C CHECK[I4]: HAS f2c_l4& crank2
+C CHECK[I8]: HAS f2c_l8& crank2
+C CHECK[I4]: HAS f2c_l4& cntrl1
+C CHECK[I8]: HAS f2c_l8& cntrl1
+C CHECK[I4]: HAS f2c_l4& cntrl2
+C CHECK[I8]: HAS f2c_l8& cntrl2
 C
 C gap_apd3_2 — EQUIVALENCE reference aliases dropped under --fno-automatic
 C Source: benchmarks/NASTRAN-95/source/mis/apd3.f

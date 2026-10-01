@@ -311,7 +311,7 @@ function(deepf2c_add_single NAME FORT_SRC)
     set(FORT_EXE "${GEN_DIR}/f2c_${NAME}_${FC_COMPILER}")
     set(CPP_EXE  "${GEN_DIR}/f2c_${NAME}_cpp")
 
-    # ── Convert-only tests: convert + structural CHECK, no executable ──
+    # ── Codegen-check tests: convert + structural CHECK, no executable ──
     # The test source declares CODEGEN_CHECK (e.g. a BLOCK DATA unit that is
     # not runnable on its own).  Correctness is verified by CHECK: comment
     # assertions via tests/cmake/f2c_check.py instead of a run-and-diff.
@@ -340,11 +340,20 @@ function(deepf2c_add_single NAME FORT_SRC)
             COMMENT "[f2c] ${NAME} (codegen-check)")
         add_custom_target(f2c_${NAME}_convert DEPENDS ${CONVERT_OUTPUTS})
         add_dependencies(all_convert f2c_${NAME}_convert)
+        # Config-qualified assertions (CHECK[I4] / CHECK[I8]) are filtered by
+        # f2c_check.py, so the assertion runs in the build it was written for
+        # and is skipped in the other — a width-specific shape (a 4-byte
+        # f2c_l4 alias, a REAL < DOUBLE PRECISION overlap) has no counterpart
+        # there.
+        set(_chk_int8_flag "")
+        if(INT8)
+            set(_chk_int8_flag "--int8")
+        endif()
         add_test(NAME "${NAME}"
             COMMAND ${Python3_EXECUTABLE}
                 "${F2C_PROJ_ROOT}/scripts_v2/util/f2c_check.py"
                 --name "${NAME}" --src "${FORT_SRC_ABS}"
-                --build-dir "${CMAKE_BINARY_DIR}")
+                --build-dir "${CMAKE_BINARY_DIR}" ${_chk_int8_flag})
         set_tests_properties("${NAME}" PROPERTIES
             TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
         return()

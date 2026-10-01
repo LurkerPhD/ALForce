@@ -1,6 +1,8 @@
 C CODEGEN_CHECK
-C CHECK: NOT arr_view<f2c_r4, 1>(_f2c_equiv_
-C CHECK: HAS reinterpret_cast<f2c_r4*>(reinterpret_cast<char*>(_f2c_equiv_
+C CHECK[I4]: NOT arr_view<f2c_r4, 1>(_f2c_equiv_
+C CHECK[I8]: NOT arr_view<f2c_r8, 1>(_f2c_equiv_
+C CHECK[I4]: HAS reinterpret_cast<f2c_r4*>(reinterpret_cast<char*>(_f2c_equiv_
+C CHECK[I8]: HAS reinterpret_cast<f2c_r8*>(reinterpret_cast<char*>(_f2c_equiv_
 C
 C gap_dtshls_2 — EQUIVALENCE chain mixing REAL and INTEGER arrays of equal
 C element size emits an arr_view alias with an uncast int* pointer

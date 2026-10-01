@@ -23,17 +23,40 @@ def main() -> int:
     p.add_argument("--name", required=True)
     p.add_argument("--src", required=True)
     p.add_argument("--build-dir", required=True)
+    p.add_argument("--int8", action="store_true",
+                   help="the 8-byte-integer build (selects CHECK[I8])")
     args = p.parse_args()
 
+    all_lines: list = []
     checks = []
     for line in Path(args.src).read_text(errors="replace").splitlines():
-        m = re.search(r"CHECK:\s*((?:NOT|HAS)\s+)?(.+)", line)
+        m = re.search(r"CHECK(?:\[(I4|I8)\])?:\s*((?:NOT|HAS)\s+)?(.+)", line)
         if m:
-            prefix = (m.group(1) or "").strip().upper()
-            checks.append((prefix == "NOT", m.group(2).strip()))
-    if not checks:
+            # Config-qualified assertions exist because some shapes are
+            # width-specific: a `f2c_l4&` alias is the emitted form only in a
+            # 4-byte build (8-byte builds widen the default LOGICAL to
+            # f2c_l8), and a REAL-vs-DOUBLE-PRECISION EQUIVALENCE overlap
+            # exists only when REAL is narrower.  Asserting one spelling in
+            # both builds made the check fail in whichever build it was not
+            # written for — for as long as these assertions never ran.
+            only = (m.group(1) or "").upper()
+            prefix = (m.group(2) or "").strip().upper()
+            all_lines.append(True)
+            if only == "I4" and args.int8:
+                continue
+            if only == "I8" and not args.int8:
+                continue
+            checks.append((prefix == "NOT", m.group(3).strip()))
+    if not all_lines:
         print(f"FAIL: no CHECK assertions found in {args.src}")
         return 1
+    if not checks:
+        # Every assertion named the OTHER build's spelling.  There is nothing
+        # this config could fail, so it is a vacuous pass — NOT the "no
+        # assertions found" error, which means the file carries none at all.
+        print(f"CHECK PASS (0 of {len(all_lines)} assertions apply to this "
+              f"config)")
+        return 0
 
     gen = Path(args.build_dir) / "gen" / args.name
     text = ""

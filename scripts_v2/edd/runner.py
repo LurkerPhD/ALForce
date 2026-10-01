@@ -34,6 +34,13 @@ SINGLE_DIR = TEST_DIR / 'e2e_single'
 CONVERT_DIR = TEST_DIR / 'convert_only'
 MULTI_DIR = TEST_DIR / 'e2e_multi'
 UNIT_DIR = TEST_DIR / 'unit'
+# A SKILL's own implementation is tested beside that skill, not under tests/:
+# tests/ is self-contained — it tests the transpiler, and a skill's
+# implementation is not part of that.  Those are still UNIT tests (pytest, no
+# compiler configs), so discovery, classification, the runner and the cache
+# fingerprint treat both locations alike.  Found by globbing, never by naming
+# a skill.
+SKILLS_DIR = PROJECT_ROOT / '.github' / 'skills'
 GEN_DIR_TESTS = TEST_DIR / 'e2e_gen'
 BLACKLIST_PATH = TEST_DIR / 'blacklist.json'
 CACHE_DIR = TEST_DIR / 'cache'
@@ -188,6 +195,32 @@ def find_sources(name: str) -> list[Path]:
     return [src] if src is not None else []
 
 
+def skill_test_dirs() -> list[Path]:
+    """Every ``.github/skills/<skill>/tests/`` directory that exists."""
+    if not SKILLS_DIR.is_dir():
+        return []
+    return sorted(d / 'tests' for d in SKILLS_DIR.iterdir()
+                  if (d / 'tests').is_dir())
+
+
+def unit_test_dirs() -> list[Path]:
+    """Every directory a unit test may live in, in resolution order."""
+    return [UNIT_DIR, *skill_test_dirs()]
+
+
+def unit_test_file(name: str) -> Path | None:
+    """The file holding the unit test *name*, or None when there is none.
+
+    The single accessor for discovery, classification, the runner and the
+    cache fingerprint, so they cannot disagree about where a unit test lives.
+    """
+    for d in unit_test_dirs():
+        p = d / f'{name}.py'
+        if p.is_file():
+            return p
+    return None
+
+
 def discover_tests() -> list[str]:
     """Discover all four test kinds: e2e_single, e2e_multi, convert_only,
     unit (pytest test_*.py)."""
@@ -211,8 +244,8 @@ def discover_tests() -> list[str]:
             if entry.is_dir() and (entry / 'gen.py').is_file() \
                     and (entry / 'check.py').is_file():
                 tests.add(entry.name)
-    if UNIT_DIR.is_dir():
-        for entry in UNIT_DIR.iterdir():
+    for unit_dir in unit_test_dirs():
+        for entry in unit_dir.iterdir():
             if entry.suffix == '.py' and entry.name.startswith('test_') \
                     and entry.name != 'conftest.py':
                 tests.add(entry.stem)
@@ -244,7 +277,7 @@ def classify_test(name: str) -> str:
     They are detected by the absence of the standard deepf2c_add_convert
     call in their CMakeLists.txt — no standard convert/cpp pipeline applies.
     """
-    if (UNIT_DIR / f'{name}.py').is_file():
+    if unit_test_file(name) is not None:
         return KIND_UNIT
     for ext in FORTRAN_EXTS:
         if (CONVERT_DIR / f'{name}{ext}').is_file():
@@ -1249,7 +1282,8 @@ def _prune_stale_fortran_cache(built_tests: set[str], todo: list[str],
 # ── aggregate API (used by test.py CLI, tdd, edd) ──────────────
 def _run_unit_test(name: str, timeout: int = 300) -> RunResult:
     """Run one pytest unit test (no compiler configs — run once)."""
-    test_file = UNIT_DIR / f'{name}.py'
+    test_file = unit_test_file(name)
+    assert test_file is not None, f'no unit test file for {name}'
     t0 = time.monotonic()
     vr = subprocess.run([sys.executable, '-m', 'pytest', str(test_file),
                          '-q', '-p', 'no:cacheprovider', '--no-cov'],
@@ -1487,7 +1521,7 @@ def _src_dependent_fingerprint(src: Path | None) -> str:
 
 
 def _unit_fingerprint(name: str) -> str:
-    return _src_dependent_fingerprint(UNIT_DIR / f'{name}.py')
+    return _src_dependent_fingerprint(unit_test_file(name))
 
 
 def _fingerprint(test: str, fc: str = 'gfortran', int8: bool = False) -> str:

@@ -530,7 +530,11 @@ def test_the_generic_module_names_no_corpus(tmp_path):
     """
     import ast
     from pathlib import Path as _P
-    src = _P(__file__).resolve().parents[2] / 'scripts_v2' / 'onboard' / 'extract.py'
+    import scripts_v2.onboard.extract as _extract
+    # Located through the module, not by counting directory levels: this file
+    # now lives beside the skill it tests, and a parents[N] anchor would have
+    # to change with it.
+    src = _P(_extract.__file__)
     tree = ast.parse(src.read_text())
     # A docstring explaining a past defect may name the corpus it was measured
     # on — that is documentation.  What must not exist is a corpus name in an

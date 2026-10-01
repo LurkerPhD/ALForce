@@ -162,3 +162,45 @@ def test_a_genuine_mismatch_still_fails_with_a_fresh_reference(tmp_path, monkeyp
     with pytest.raises(SystemExit) as e:
         f2c_diff.main()
     assert e.value.code != 0, 'a real difference must still fail'
+
+
+# ── 4. A declared status compares ZERO / NON-ZERO ────────────────────────
+#
+# A RUNTIME ERROR's exit status is the native runtime's property, not the
+# language's.  An unterminated list-directed READ against end-of-file exits 2
+# under gfortran and 24 under ifort (both measured, stable across i4/i8), and
+# the status IS the assertion for that shape: the pre-fix runtime returned
+# iostat = -1 instead of terminating, which made the `cget36`/`cget38` shape
+# loop on exhausted input and write 2.5 GB of XERBLA output.  Pinning one
+# literal would fail the reference build itself under the other compiler, so a
+# declared expectation means "non-zero" rather than "exactly this value".
+
+
+def test_a_declared_nonzero_status_accepts_any_nonzero(tmp_path):
+    """gfortran exits 2 and ifort exits 24 for the same runtime error."""
+    exe = _script(tmp_path, 'exe', 'exit 24')
+    ok, out = f2c_diff.run_exe(exe, expect=2)
+    assert ok, 'a different non-zero status is still the same assertion'
+
+
+def test_a_declared_nonzero_status_rejects_a_clean_exit(tmp_path):
+    """The reverse direction: a clean exit must not satisfy it."""
+    exe = _script(tmp_path, 'exe', 'exit 0')
+    ok, out = f2c_diff.run_exe(exe, expect=2)
+    assert not ok, 'a clean exit must not pass a test that asserts a failure'
+    assert 'expected 2' in out
+
+
+def test_a_declared_zero_status_still_rejects_nonzero(tmp_path):
+    """The default (no marker) keeps its exact meaning: anything non-zero fails."""
+    exe = _script(tmp_path, 'exe', 'exit 3')
+    ok, out = f2c_diff.run_exe(exe, expect=0)
+    assert not ok, 'an undeclared non-zero exit is still a failure'
+
+
+def test_a_crash_is_never_a_pass_whatever_is_declared(tmp_path):
+    """A signal death has no record and must not compare as equal (22613f33)."""
+    exe = _script(tmp_path, 'exe', 'kill -ABRT $$')
+    ok, out = f2c_diff.run_exe(exe, expect=2)
+    assert not ok, 'a crash must never satisfy a declared status'
+    assert 'signal' in out

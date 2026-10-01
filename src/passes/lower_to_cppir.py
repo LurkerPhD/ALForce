@@ -861,20 +861,26 @@ class LowerToCppIRPass(Pass):
 
     def _resolve_save_param_collisions(self, ctx: PassContext,
                                        h_units: list) -> None:
-        """Pre-lowering: give SAVE locals whose cpp_name collides with a
-        same-file file-scope PARAMETER definition a unique cpp_name.
+        """Pre-lowering: give each FILE-SCOPE local storage a unique cpp_name.
 
-        A file-local PARAMETER constant of one unit (hoisted to file scope by
-        ``_build_param_globals``) and a same-named SAVE local of ANOTHER unit
-        in the same file (hoisted by ``_hoist_unit_saves``) are independent
-        Fortran entities — yet both land in the flat file-scope namespace →
-        duplicate ``static`` definition → C++ redefinition
-        (gap_param_save_static_same_file).  The PARAMETER name is the shared
-        per-file constant (per-file dedup in ParamCollectPass), so the
-        colliding SAVE local gets a unique ``cpp_name``.  Every body
-        declaration, body reference and the hoisted file-scope static read
-        ``cpp_name``, so the rename stays consistent end-to-end and the two
-        entities keep their own storage (PARAMETER value vs SAVE state).
+        Several Fortran entities share one flat file-scope C++ namespace: the
+        module PARAMETER definitions (hoisted by ``_build_param_globals``,
+        already deduped per file by ParamCollectPass) and every local whose
+        storage is hoisted out of its function (``_hoist_unit_saves`` for a
+        SAVE local, and an EQUIVALENCE group's DATA-initialised primary,
+        which is the same storage question).  Two of them landing on one name
+        is a C++ redefinition the Fortran source never had -- first seen as
+        a SAVE local colliding with a same-file PARAMETER
+        (gap_param_save_static_same_file), later as two EQUIVALENCE primaries
+        of the same file colliding with each other
+        (equiv_data_local_same_name_two_units, where no PARAMETER is
+        involved at all).
+
+        So the question asked here is the premise itself -- "is this
+        file-scope name already taken?" -- and ``is_save`` is the symbol
+        table's answer to "does this local's storage go to file scope?".
+        Every body declaration, body reference and the hoisted definition
+        read ``cpp_name``, so a rename stays consistent end-to-end.
         """
         # Per-file file-scope PARAMETER definition names — resolved against
         # the DECLARING unit's scope by ParamCollectPass (carried in the
@@ -893,30 +899,30 @@ class LowerToCppIRPass(Pass):
 
         file_units = self._group_units_by_file(h_units)
         for sf, units in file_units.items():
-            param_names = param_def_names.get(os.path.normpath(sf or ""))
-            if not param_names:
-                continue
+            # Names already spoken for at FILE scope in this file: the module
+            # PARAMETER definitions (their own per-file dedup happens in
+            # ParamCollectPass, so these are fixed points).
+            taken = set(param_def_names.get(os.path.normpath(sf or ""), set()))
             _all = []
             for hu in units:
                 _all.append(hu)
                 _all.extend(self._iter_contained_units(hu))
-            # Every cpp_name of this file (plus the PARAMETER definitions)
-            # forms the uniqueness set for the disambiguation suffix.
-            used = {n for n in param_names}
-            for hu in _all:
-                if not hu.name:
-                    continue
-                ctx.global_symbols.set_current_unit(hu.name.lower(),
-                    file_id=hu.file_id or "")
-                try:
-                    for vn in ctx.global_symbols.current_scope_keys():
-                        _s = ctx.global_symbols.lookup_current(vn)
-                        if _s is not None:
-                            used.add((_s.cpp_name or _safe_ident(vn)).lower())
-                finally:
-                    ctx.global_symbols.set_current_unit(None)
-            # Rename only the SAVE locals whose cpp_name collides with a
-            # file-scope PARAMETER definition of this file.
+            # Walk every hoisted-to-file-scope local and give it a name
+            # nothing else at file scope holds.  The set of such locals is
+            # the symbol table's answer -- ``is_save`` -- and NOT a guess
+            # about which construct produced the storage: a SAVE local and an
+            # EQUIVALENCE group's DATA-initialised primary both end up as
+            # file-scope ``static`` definitions, and save_param_pass marks
+            # both (DATA confers SAVE on the group's shared storage).
+            #
+            # Reading only "does it collide with a PARAMETER" was the earlier
+            # form, and it is narrower than the premise it serves: the premise
+            # is that two Fortran entities must not share one file-scope C++
+            # name, and two EQUIVALENCE primaries of the same file collide
+            # with each other while no PARAMETER is involved at all
+            # (tests/e2e_single/equiv_data_local_same_name_two_units.f).
+            # Colliding with a PARAMETER is one instance of the premise, not
+            # the premise.
             for hu in _all:
                 if not hu.name:
                     continue
@@ -927,14 +933,16 @@ class LowerToCppIRPass(Pass):
                         _s = ctx.global_symbols.lookup_current(vn)
                         if _s is None or not _s.is_save:
                             continue
-                        if _s.is_parameter:
-                            continue  # named constant — never SAVE-hoisted
-                        _cur = _s.cpp_name or _safe_ident(vn)
-                        if _cur.lower() not in param_names:
+                        # A named constant has no storage and is never
+                        # hoisted; COMMON/external storage is global by
+                        # another route and keeps its own name.
+                        if _s.is_parameter or _s.is_common or _s.is_external:
                             continue
-                        _cand = _unique_suffix(_cur, used)
-                        _s.cpp_name = _cand
-                        used.add(_cand.lower())
+                        _cur = _s.cpp_name or _safe_ident(vn)
+                        if _cur.lower() in taken:
+                            _cur = _unique_suffix(_cur, taken)
+                            _s.cpp_name = _cur
+                        taken.add(_cur.lower())
                 finally:
                     ctx.global_symbols.set_current_unit(None)
 

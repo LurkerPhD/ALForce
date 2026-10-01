@@ -142,7 +142,17 @@ def run_exe(path: str, timeout: int = 60, expect: int = 0) -> tuple[bool, str]:
             if err:
                 detail += ': ' + err.splitlines()[0][:200]
             return False, detail
-        if p.returncode != expect:
+        # A RUNTIME ERROR's status is the native runtime's property, not the
+        # language's: an unterminated list-directed READ against end-of-file
+        # exits 2 under gfortran and 24 under ifort (both measured, stable
+        # across i4/i8).  Pinning one literal would fail the reference build
+        # itself, and the status IS the assertion for that shape -- the
+        # pre-fix runtime returned iostat = -1 instead of terminating, which
+        # made the cget36/cget38 loop spin and write 2.5 GB.  So a declared
+        # expectation compares ZERO / NON-ZERO: the deliberate `STOP 2345`
+        # cases are unchanged (41 != 0 and it is still not zero), and nothing
+        # that ended cleanly can pass a test that declares a failure status.
+        if (p.returncode != expect if expect == 0 else p.returncode == 0):
             detail = f'exit {p.returncode}, expected {expect}'
             if err:
                 detail += ': ' + err.splitlines()[0][:200]

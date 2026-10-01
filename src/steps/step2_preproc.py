@@ -51,7 +51,6 @@ def _is_cpp_directive(line: str) -> bool:
 def _is_fixed_format(filepath: str) -> bool:
     """Determine if a Fortran file uses fixed format based on extension and content."""
     import os
-    import re
     ext = os.path.splitext(filepath)[1].lower()
     # .f90, .f95, .f03, .f08, .F90 etc are free format by default
     if ext in {'.f90', '.f95', '.f03', '.f08',
@@ -211,7 +210,6 @@ def _is_inside_hollerith(text: str, tail_padding: int = 0) -> bool:
     remaining characters fall in the filler still counts as unterminated.
     Character literals are skipped (mirrors ``_is_inside_string``).
     """
-    import re
     effective_len = len(text) - tail_padding
     i = 0
     in_string = False
@@ -585,164 +583,6 @@ def _resolve_include_line(line: str, source_dir: str, include_dirs: List[str]) -
     return None
 
 
-def _evaluate_cpp_conditionals(text: str) -> str:
-    """Drop the cpp conditional groups whose condition is provably false.
-
-    A ``#`` directive in column 1 is NOT Fortran source: the C preprocessor
-    consumes it before the Fortran compiler applies column rules.  Leaving
-    the directive for the generated C++ to cut (as ``_extract_include_target``
-    documents) works only while the group stays BALANCED — but a USE inside
-    such a group is absorbed into the unit header and its ``#endif`` is not,
-    so the emitted C++ carried a lone ``#if`` that swallowed the whole body
-    (``error: unterminated #if``, ``iparam2stage.F``).
-
-    Evaluating the DECIDABLE conditions here removes the ambiguity: the macro
-    set is EMPTY (the generated C++ is not compiled with the reference
-    build's preprocessing macros), so ``#if defined(_OPENMP)`` is false and
-    its group is dropped WHOLE — exactly what the reference gfortran build
-    does (measured: ``nm -u`` on the reference ``liblapack.a`` shows no omp
-    symbol at all, while the converted library referenced
-    ``omp_get_num_threads_`` and failed to link).
-
-    A condition this evaluator cannot decide is kept VERBATIM together with
-    its body, so the C++ compiler still cuts it.  Guessing there would
-    silently change which statements exist.
-    """
-    lines = text.split("\n")
-    out: List[str] = []
-    # [currently_taking, any_branch_taken], outermost group first.
-    stack: List[List[bool]] = []
-    for line in lines:
-        if not line.startswith("#"):
-            if all(s[0] for s in stack):
-                out.append(line)
-            continue
-        body = line[1:].strip()
-        word = body.split(None, 1)[0].lower() if body.split() else ""
-        if word in ("if", "ifdef", "ifndef"):
-            cond = _cpp_condition_value(body, word)
-            if cond is None:
-                # Undecidable: keep the directive AND its group verbatim.
-                stack.append([True, True])
-                out.append(line)
-                continue
-            stack.append([cond, cond])
-            continue
-        if word == "elif" and stack:
-            top = stack[-1]
-            if top[1]:
-                top[0] = False
-            else:
-                top[0] = bool(_cpp_condition_value(body, "elif"))
-                top[1] = top[1] or top[0]
-            continue
-        if word == "else" and stack:
-            top = stack[-1]
-            top[0] = not top[1]
-            top[1] = True
-            continue
-        if word == "endif" and stack:
-            stack.pop()
-            continue
-        if all(s[0] for s in stack):
-            out.append(line)
-    return "\n".join(out)
-
-
-def _cpp_condition_value(body: str, word: str) -> Optional[bool]:
-    """One conditional directive's value, or None when not decidable.
-
-    Decided from the EMPTY macro set (see the caller), following the C
-    preprocessor's own rules: ``#ifdef X`` -> False, ``#ifndef X`` -> True,
-    ``#if 0``/``#if 1`` -> that literal, ``defined(X)`` -> False, and
-    ``||``/``&&`` with short-circuit over those.  Anything else returns None
-    so the caller keeps it verbatim rather than guessing.
-
-    The ``&&``/``||`` forms are not decoration: LAPACK writes
-    ``#if defined(_OPENMP) && _OPENMP >= 201307``, and with an empty macro
-    set the first operand is false, so ``&&`` short-circuits the whole
-    condition to false without needing to evaluate the comparison — exactly
-    what the C preprocessor does.  Treating it as undecidable instead left
-    the group in the output, where its ``#endif`` (a unit-trailing
-    directive) was dropped and g++ reported ``unterminated #if``.
-    """
-    rest = body[len(word):].strip()
-    if word == "ifdef":
-        return False
-    if word == "ifndef":
-        return True
-    return _cpp_expr_value(rest.strip())
-
-
-def _cpp_expr_value(expr: str) -> Optional[bool]:
-    """Value of a ``#if`` expression over the empty macro set, or None.
-
-    Splits on the lowest-precedence operator first (``||``, then ``&&``), so
-    the empty-macro-set short-circuit rules apply at every level.  Parentheses
-    are unwrapped only when they enclose the WHOLE expression — a partial
-    unwrap would mis-split ``(A) && (B)``.
-    """
-    e = expr.strip()
-    if not e:
-        return None
-    while e.startswith("(") and _matching_paren(e, 0) == len(e) - 1:
-        e = e[1:-1].strip()
-    parts = _split_top(e, "||")
-    if len(parts) > 1:
-        vals = [_cpp_expr_value(p) for p in parts]
-        if any(v is True for v in vals):
-            return True
-        return False if all(v is False for v in vals) else None
-    parts = _split_top(e, "&&")
-    if len(parts) > 1:
-        vals = [_cpp_expr_value(p) for p in parts]
-        if any(v is False for v in vals):
-            return False
-        return True if all(v is True for v in vals) else None
-    if e in ("0", "1"):
-        return e == "1"
-    if _DEFINED_RE.fullmatch(e):
-        return False  # no macro is defined in the generated-code build
-    return None
-
-
-def _matching_paren(s: str, i: int) -> int:
-    """Index of the ``)`` matching the ``(`` at *i*, or -1."""
-    depth = 0
-    for j in range(i, len(s)):
-        if s[j] == "(":
-            depth += 1
-        elif s[j] == ")":
-            depth -= 1
-            if depth == 0:
-                return j
-    return -1
-
-
-def _split_top(s: str, op: str) -> List[str]:
-    """Split *s* on *op* at paren depth 0."""
-    out: List[str] = []
-    depth = 0
-    start = 0
-    i = 0
-    while i < len(s):
-        ch = s[i]
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-        elif depth == 0 and s.startswith(op, i):
-            out.append(s[start:i])
-            i += len(op)
-            start = i
-            continue
-        i += 1
-    out.append(s[start:])
-    return out
-
-
-_DEFINED_RE = re.compile(r"defined\s*\(?\s*[A-Za-z_]\w*\s*\)?")
-
 
 def _inline_includes(text: str, filepath: str,
                      include_dirs: List[str]) -> Tuple[str, List[Dict[str, Any]], List[str]]:
@@ -878,8 +718,23 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
     text, included_files, unresolved_includes = _inline_includes(
         text, filepath, include_dirs)
 
-    # 3b. Evaluate cpp CONDITIONAL directives (see _evaluate_cpp_conditionals).
-    text = _evaluate_cpp_conditionals(text)
+    # 3b. C preprocessor CONDITIONAL directives are carried VERBATIM into
+    # the generated C++ and the C++ compiler performs the branch cut.  That
+    # is the contract: deepf2c does not evaluate the conditions itself.
+    #
+    # There used to be an evaluator here that dropped a group whose
+    # condition was decidable over an EMPTY macro set (``#ifdef X`` ->
+    # false, ``#ifndef X`` -> true, ``defined(X)`` -> false).  It was added
+    # because passing a guard through alone broke ``iparam2stage.F`` — but
+    # the cause was NOT passthrough: dropping the guard's ``#endif`` is
+    # (see the note on the removed evaluator in git history).  Evaluating
+    # conditions also silently deletes the branch, so a caller that defines
+    # the macro gets the other branch's value: for
+    # ``#ifdef F2C_TEST_MACRO / v = 42 / #else / v = 7 / #endif`` with the
+    # macro defined, gfortran prints 42 and the converted code printed 7.
+    # Both defects are gone: the guards are emitted whole, and the lexer no
+    # longer reads a directive's column 6 as a continuation marker
+    # (``_next_is_fixed_continuation``).
 
     # 4. Detect encoding (simplified: assume utf-8 or ascii)
     encoding = "ascii"

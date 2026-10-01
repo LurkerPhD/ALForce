@@ -209,7 +209,17 @@ class FortranLexer:
         scan_idx = idx + 1
         while scan_idx < n:
             scan_line = lines[scan_idx]
-            if scan_line and scan_line[0] in "Cc*!":
+            # A column-1 `#` is a C preprocessor directive, not Fortran
+            # source (the C preprocessor consumes it before the Fortran
+            # column rules apply), so it can never carry a continuation
+            # marker either.  It is skipped like a comment rather than
+            # returned on: the directive line itself is transparent to the
+            # continuation question, and reading column 6 of `#endif` — the
+            # character `f` — as a marker suppressed the EOL of the
+            # statement before it, so the parser's `skip_to_eol()` walked
+            # over the directive and dropped it (`use omp_lib` / `#endif`
+            # / `IMPLICIT NONE`).
+            if scan_line and scan_line[0] in "Cc*!#":
                 scan_idx += 1
                 continue
             # Non-comment line: continuation marker lives in column 6.

@@ -28,31 +28,22 @@
 
 填充值为 1 时 `capacity()` 退化成 ∏(已知维) —— 恰好是**第一个 slab** 的大小，
 而调用方声明 `A(LDA,N)` 时存储 `LDA*N ≥ LDA`，所以即使写了非法源码也不会越界。
-填充值任意时就不是这样了（本文件第二条测试用 ASan 钉住这一点）。
+填充值任意时就不是这样了。
 
 本文件断言两件事：
 1. **表示**：假定大小哑元发射出的视图，末维是**有界**占位，秩等于 Fortran 秩。
 2. **唯一性**：没有任何产出者能命名"没有末维"的 arr（`f2c::arr<T, 0>`）——
    那是唯一能让无界末维溜进生成物的口子，删掉它，"末维有界"就不再有例外路径。
+
+**填充值为什么必须是 1**（而不是"随便一个有界值"）由运行期探针
+`tests/runtime/assumed_size_last_dim_is_bounded.cpp` 断言：它真的跑一次整数组
+赋值并检查后置哨兵。原测试用 `-fsanitize=address` 但**只加 `-c`（只编译不
+运行）**，而 ASan 的越界检测是纯运行时的 —— 那条断言实际只测到"能编译"。
 """
 
 from __future__ import annotations
 
-import shutil
-import subprocess
-import sys
-from pathlib import Path
-
 import pytest
-
-ROOT = Path(__file__).resolve().parents[2]
-
-
-def _run(cmd, **kw):
-    kw.setdefault("capture_output", True)
-    kw.setdefault("text", True)
-    kw.setdefault("timeout", 900)
-    return subprocess.run(cmd, **kw)
 
 
 # ── 1. 表示：末维是有界占位，秩等于 Fortran 秩 ──────────────────────
@@ -87,29 +78,6 @@ def test_assumed_size_view_keeps_rank_and_bounds_the_last_dim():
     assert "{lda, 0}" not in text, (
         "末维填 0 会让 capacity()=0，不是越界但也不再是占位语义；"
         f"占位取 1 才使 capacity() 退化为第一个 slab 的大小：\n{text}")
-
-
-def test_a_bogus_last_extent_overruns_while_the_placeholder_does_not(tmp_path):
-    """机理：填充值 1 → 有界；任意值 → 越界（ASan）。
-
-    这是"忽略末维"之所以需要**有界占位**而不是"随便填"的原因。
-    """
-    if shutil.which("g++") is None:
-        pytest.skip("needs g++")
-    src = tmp_path / "o.cpp"
-    src.write_text(
-        '#include "runtime/common.h"\n'
-        "#include <array>\n"
-        "static f2c_r8 store[64] = {};\n"
-        "void f() {\n"
-        "    f2c::array<f2c_r8, 2> a(store, std::array<int, 2>{5, 1});\n"
-        "    a = 7.0;   // whole-array on a VIEW -> capacity() = 5*1 = 5\n"
-        "}\n")
-    rc = _run(["g++", "-std=c++17", "-O0", "-fsanitize=address", "-I",
-               str(ROOT / "src"), "-c", str(src), "-o", str(tmp_path / "o.o")])
-    assert rc.returncode == 0, (
-        "占位为 1 时 capacity()=5，落在调用方声明的 LDA*N 存储之内，"
-        f"不该越界：\n{rc.stderr[:1500]}")
 
 
 # ── 2. 唯一性：没有产出者能命名"没有末维"的 arr ─────────────────────

@@ -304,7 +304,7 @@ def test_the_reader_agrees_with_the_corpus_OWN_readings():
     import json
     from pathlib import Path
     record = json.loads(
-        (Path(__file__).resolve().parent / 'fixtures'
+        (Path(__file__).resolve().parent
          / 'comparison_recorded.json').read_text())
     theirs = record['corpora']['lapack']
 

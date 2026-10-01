@@ -6,7 +6,8 @@ passes every test the old one passed and quietly stops catching something.
 
 So the old programs' behaviour was RECORDED before they were retired, over
 cases chosen to hit each branch, and this compares the new primitives against
-that record.  The record is data (``fixtures/comparison_recorded.json``), not
+that record.  The record is data (``comparison_recorded.json`` beside this
+file), not
 an import: the programs it came from are gone, and a test that needed them
 would have kept them alive.
 
@@ -36,7 +37,7 @@ from scripts_v2.edd import compare
 
 REPO = Path(__file__).resolve().parents[2]
 _RECORDED = json.loads(
-    (Path(__file__).resolve().parent / 'fixtures'
+    (Path(__file__).resolve().parent
      / 'comparison_recorded.json').read_text())
 
 _BY_NAME = {'nastran95': 'nastran95', 'mystran': 'mystran'}

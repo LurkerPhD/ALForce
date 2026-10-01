@@ -340,11 +340,25 @@ function(deepf2c_add_single NAME FORT_SRC)
             COMMENT "[f2c] ${NAME} (codegen-check)")
         add_custom_target(f2c_${NAME}_convert DEPENDS ${CONVERT_OUTPUTS})
         add_dependencies(all_convert f2c_${NAME}_convert)
-        # Config-qualified assertions (CHECK[I4] / CHECK[I8]) are filtered by
-        # f2c_check.py, so the assertion runs in the build it was written for
-        # and is skipped in the other — a width-specific shape (a 4-byte
-        # f2c_l4 alias, a REAL < DOUBLE PRECISION overlap) has no counterpart
-        # there.
+        # Config-qualified assertions are filtered by f2c_check.py, so each one
+        # runs only in the build it was written for.  Two axes are available:
+        #
+        #   CHECK[I4] / CHECK[I8]        the integer width — a width-specific
+        #                                shape (a 4-byte f2c_l4 alias, a
+        #                                REAL < DOUBLE PRECISION overlap) has
+        #                                no counterpart in the other build.
+        #   CHECK[GFORTRAN] / [IFORT]    the compiler — for the ABI macros the
+        #                                converter bakes in from --fc
+        #                                (F2C_ABI_IFORT / F2C_ABI_GFORTRAN).
+        #                                Without the qualifier those are
+        #                                unsayable, since the grammar has no
+        #                                "or" and either name is necessarily
+        #                                absent in the other compiler's build.
+        #
+        # They are NOT for a shape that differs merely because of a flag:
+        # --finit-local-zero is passed on the gfortran side only (ifort has no
+        # array equivalent), and qualifying the braces it produces by compiler
+        # pins a flag decision to a compiler name.
         set(_chk_int8_flag "")
         if(INT8)
             set(_chk_int8_flag "--int8")
@@ -353,7 +367,8 @@ function(deepf2c_add_single NAME FORT_SRC)
             COMMAND ${Python3_EXECUTABLE}
                 "${F2C_PROJ_ROOT}/scripts_v2/util/f2c_check.py"
                 --name "${NAME}" --src "${FORT_SRC_ABS}"
-                --build-dir "${CMAKE_BINARY_DIR}" ${_chk_int8_flag})
+                --build-dir "${CMAKE_BINARY_DIR}"
+                --fc "${FC_COMPILER}" ${_chk_int8_flag})
         set_tests_properties("${NAME}" PROPERTIES
             TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
         return()

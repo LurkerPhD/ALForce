@@ -1,4 +1,4 @@
-C CONVERT_ONLY
+C CODEGEN_CHECK
 C CHECK: NOT arr_view<f2c_r4, 1>(_f2c_equiv_
 C CHECK: HAS reinterpret_cast<f2c_r4*>(reinterpret_cast<char*>(_f2c_equiv_
 C

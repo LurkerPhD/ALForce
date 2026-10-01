@@ -409,7 +409,7 @@ loop[extract_loop, cond=not_et_done, max_iter=max_verify_retries]:
     et_verify_a       # agent 不得动保护路径(tracked tests/src/NASTRAN/build_nastran)
                       #   违规 → 清理 + RETRY; 顺带撤销 agent 自己的 git 提交
     et_collect_tests  # 只收集未跟踪的 tests/ 新文件, 按格式梯子分类
-                      #   (unit / convert_only / e2e_single / e2e_multi)
+                      #   (unit / codegen_check / e2e_single / e2e_multi)
     et_verify_structure      # e2e_multi 需 CMakeLists/f2c_convert.txt
     et_verify_fortran_safe   # 硬守门: .f 源码不得含 /* (破坏 gfortran -cpp 预处理)
     et_verify_fails   # gap 测试必须在 deepf2c 上 FAIL; Fortran 参考必须能构建运行
@@ -428,7 +428,7 @@ stem_keep_wip        # stem 保持 WIP 供下轮再验证; fix_outcome = done
 
 ```text
 unit         tests/unit/test_gap_<cause>.py     pytest 必须 FAIL
-convert_only tests/e2e_convert_only/<name>.f    test.py FAIL(无 Fortran 可执行)
+codegen_check tests/e2e_codegen_check/<name>.f    test.py FAIL(无 Fortran 可执行)
 e2e_single   tests/e2e_single/<name>.f          test.py FAIL + Fortran 二进制
 e2e_multi    tests/e2e_multi/<name>/…           test.py FAIL + Fortran 二进制
                                                + CMakeLists/f2c_convert.txt

@@ -1,4 +1,4 @@
-C CONVERT_ONLY
+C CODEGEN_CHECK
 C NEEDS_FNO_AUTOMATIC
 C CHECK: NOT static auto igpth = f2c::arr_view<f2c_i4, 1>(reinterpret_cast<f2c_i4*>(reinterpret_cast<char*>(est.data())
 C CHECK: NOT static auto igpdt = f2c::arr_view<f2c_i4, 2>(reinterpret_cast<f2c_i4*>(reinterpret_cast<char*>(est.data())

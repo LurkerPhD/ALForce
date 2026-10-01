@@ -209,7 +209,7 @@ def main() -> int:
                        default='release')
     p_run.add_argument('--kind', choices=list(runner.ALL_KINDS), default=None,
                        help='only run tests of this kind (e2e_single/e2e_multi/'
-                            'convert_only/unit)')
+                            'codegen_check/unit)')
     p_run.add_argument('--cc', default='g++')
     p_run.add_argument('-v', '--verbose', action='store_true',
                        help='one progress line per test, config-tagged')

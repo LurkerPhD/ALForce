@@ -1,6 +1,6 @@
 ---
 name: f2c-error-to-test
-description: 'Given a Fortran .f file that deepf2c fails to convert, isolate the unsupported syntax and produce a minimal test case under tests/ in the cheapest adequate format (unit test, convert_only, or e2e). Use when: deepf2c pipeline errors on a file, g++ rejects generated C++, or C++ output differs from Fortran output. Trigger words: gap, minimal, reduction, failing test, f2c failure.'
+description: 'Given a Fortran .f file that deepf2c fails to convert, isolate the unsupported syntax and produce a minimal test case under tests/ in the cheapest adequate format (unit test, codegen_check, or e2e). Use when: deepf2c pipeline errors on a file, g++ rejects generated C++, or C++ output differs from Fortran output. Trigger words: gap, minimal, reduction, failing test, f2c failure.'
 argument-hint: '<path/to/file.f> [more files...] — Extract minimal failing test cases from NASTRAN (or other) Fortran source files'
 user-invocable: true
 ---
@@ -23,7 +23,7 @@ user-invocable: true
 
 A minimal test case under `tests/` that **demonstrates the failure in the
 cheapest format that can express it**. The extracted case is not always a
-runnable e2e test — a codegen-level symptom is better pinned by a convert_only
+runnable e2e test — a codegen-level symptom is better pinned by a codegen_check
 or unit test (no compiler, no runtime, no diff).
 
 ### Test Format — cheapest adequate first
@@ -31,14 +31,14 @@ or unit test (no compiler, no runtime, no diff).
 | # | Format | Location | Cost | Right when the failure shows up as... |
 |---|--------|----------|------|---------------------------------------|
 | 1 | **unit test** | `tests/unit/test_*.py` (pytest) | Python only, no compiler | A Python-level assertion on pipeline/CppIR/emitter output catches it (e.g. wrong `F2C_COMMON` member order, wrong HIR node, wrong emitted string). |
-| 2 | **convert_only** | `tests/convert_only/<name>.f` with `C CONVERT_ONLY` + `C CHECK: ...` | pipeline + text grep, no g++/run | The wrong behavior is visible in the **generated `.cpp`/`.h` text** (mis-ordered `F2C_COMMON(...)` binding, missing symbol, unexpected emitted pattern). |
+| 2 | **codegen_check** | `tests/codegen_check/<name>.f` with `C CODEGEN_CHECK` + `C CHECK: ...` | pipeline + text grep, no g++/run | The wrong behavior is visible in the **generated `.cpp`/`.h` text** (mis-ordered `F2C_COMMON(...)` binding, missing symbol, unexpected emitted pattern). |
 | 3 | **e2e_single** | `tests/e2e_single/<name>.f` | gfortran + g++ + run + diff | The bug only appears at **build or runtime** (g++ rejects generated code, crash, output diff) and fits in one file. |
 | 4 | **e2e_multi** | `tests/e2e_multi/<name>/` (dir + CMakeLists.txt) | multi-file build + run + diff | The failure needs **cross-file interaction** (shared COMMON across units, cross-file CALL, multi-stem coupling). |
 
 Rules:
 - Start at the top; go down only when a cheaper format cannot express the failure.
 - A runtime DIFF often reduces to a codegen-level symptom: inspect the generated
-  C++ first — if the wrong code is emitted, a convert_only or unit test is
+  C++ first — if the wrong code is emitted, a codegen_check or unit test is
   cheaper and just as decisive.
 - Convert-only tests are single-file (infra limit); cross-file cases still need
   e2e_multi.
@@ -166,11 +166,11 @@ then satisfy that format's criteria.
 | 4 | Standalone | Has `PROGRAM` entry point (or all needed modules in the directory) |
 | 5 | Committed by the script | agent leaves the files **untracked** under `tests/`; `et_commit` stages and commits them (`gap: <feature>`, author `{user}/{agent}`). Agent runs NO git write command — an agent-committed test is invisible to `et_collect_tests` (it only collects untracked files) and the loop retries forever |
 
-**convert_only format** — valid when ALL of:
+**codegen_check format** — valid when ALL of:
 
 | # | Criterion | Check |
 |---|-----------|-------|
-| 1 | Declares `C CONVERT_ONLY` | marker comment in the `.f` header |
+| 1 | Declares `C CODEGEN_CHECK` | marker comment in the `.f` header |
 | 2 | Encodes the EXPECTED behavior | at least one `C CHECK: <pattern>` that the **current** pipeline violates (pattern = what correct output must contain; `f2c_check.py` greps the generated `.cpp`/`.h`) |
 | 3 | deepf2c fails the check now | `python3 scripts_v2/test.py run --filter <name>` shows FAIL (fails now, passes after the fix) |
 | 4 | Provenance + root-cause comment | header traces back to the real source file |

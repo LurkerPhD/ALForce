@@ -1,4 +1,4 @@
-C CONVERT_ONLY
+C CODEGEN_CHECK
 C gap: EQUIVALENCE buffer must span every view bound into it.
 C
 C   INTEGER A(15), B(10), C(10)

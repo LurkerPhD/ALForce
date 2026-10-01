@@ -312,10 +312,10 @@ function(deepf2c_add_single NAME FORT_SRC)
     set(CPP_EXE  "${GEN_DIR}/f2c_${NAME}_cpp")
 
     # ── Convert-only tests: convert + structural CHECK, no executable ──
-    # The test source declares CONVERT_ONLY (e.g. a BLOCK DATA unit that is
+    # The test source declares CODEGEN_CHECK (e.g. a BLOCK DATA unit that is
     # not runnable on its own).  Correctness is verified by CHECK: comment
     # assertions via tests/cmake/f2c_check.py instead of a run-and-diff.
-    file(STRINGS "${FORT_SRC_ABS}" _conv_marker REGEX "CONVERT_ONLY")
+    file(STRINGS "${FORT_SRC_ABS}" _conv_marker REGEX "CODEGEN_CHECK")
     if(_conv_marker)
         # Check for COMMON blocks → common_blocks.cpp is also generated
         deepf2c_has_common(HAS_COMMON "${FORT_SRC_ABS}")
@@ -337,7 +337,7 @@ function(deepf2c_add_single NAME FORT_SRC)
                 "${GEN_DIR}/${FORT_SRC_NAME}"
                 "${GEN_DIR}/f2c_report.json" "${GEN_DIR}/success_manifest.json"
             DEPENDS "${FORT_SRC_ABS}" ${F2C_PIPELINE_DEPS} ${F2C_RUNTIME_HDRS}
-            COMMENT "[f2c] ${NAME} (convert-only)")
+            COMMENT "[f2c] ${NAME} (codegen-check)")
         add_custom_target(f2c_${NAME}_convert DEPENDS ${CONVERT_OUTPUTS})
         add_dependencies(all_convert f2c_${NAME}_convert)
         add_test(NAME "${NAME}"

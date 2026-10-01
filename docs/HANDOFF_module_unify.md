@@ -90,7 +90,7 @@
   `namelist_module_member.f90` `namelist_module_group_use.f90` `namelist_logical.f90`
   `namelist_in_select.f90` `namelist_read_oneline.f90` `format_in_select.f90`
   `generic_call_in_select.f90` `module_data_repeat_count.f90`
-  `module_data_use_import_param.f90` `tests/convert_only/param_constexpr.f90`
+  `module_data_use_import_param.f90` `tests/codegen_check/param_constexpr.f90`
   `tests/e2e_multi/module_kindparam_extent/`（4 文件）
 - **N-8 无测试**：唯一紧凑复现是 Hollerith 赋给 CHARACTER，**ifort 拒绝**（`#6054`），
   Fortran 参考编不过 → 无法做全配置测试。根因（CASE 体遍历）已被

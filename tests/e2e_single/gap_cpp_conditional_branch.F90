@@ -1,4 +1,4 @@
-! CONVERT_ONLY
+! CODEGEN_CHECK
 ! CHECK: HAS #ifdef F2C_TEST_MACRO
 ! CHECK: HAS #else
 ! CHECK: HAS #endif

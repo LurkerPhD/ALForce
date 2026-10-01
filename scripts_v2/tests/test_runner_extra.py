@@ -5,7 +5,7 @@ loading.  The fingerprint semantics:
   (build_dir/gen/<name>/*.cpp|h) + runtime headers + compiler id — an
   src/ change that leaves the .cpp set bit-identical is redundant and the
   cached result stays valid; missing artifacts always miss the cache.
-- unit / convert_only tests: conservative (test source content + src/ mtime).
+- unit / codegen_check tests: conservative (test source content + src/ mtime).
 """
 import json
 import sys
@@ -65,7 +65,7 @@ def _mk_e2e_env(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, 'PROJECT_ROOT', tmp_path)
     monkeypatch.setattr(runner, 'TEST_DIR', tmp_path / 'tests')
     monkeypatch.setattr(runner, 'SINGLE_DIR', runner.TEST_DIR / 'e2e_single')
-    monkeypatch.setattr(runner, 'CONVERT_DIR', runner.TEST_DIR / 'e2e_convert_only')
+    monkeypatch.setattr(runner, 'CODEGEN_CHECK_DIR', runner.TEST_DIR / 'e2e_codegen_check')
     monkeypatch.setattr(runner, 'MULTI_DIR', runner.TEST_DIR / 'e2e_multi')
     monkeypatch.setattr(runner, 'UNIT_DIR', runner.TEST_DIR / 'unit')
     (tmp_path / 'src' / 'runtime').mkdir(parents=True)
@@ -162,7 +162,7 @@ def test_multi_file_artifact_set_any_cpp_changes_fp(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, 'PROJECT_ROOT', tmp_path)
     monkeypatch.setattr(runner, 'TEST_DIR', tmp_path / 'tests')
     monkeypatch.setattr(runner, 'SINGLE_DIR', runner.TEST_DIR / 'e2e_single')
-    monkeypatch.setattr(runner, 'CONVERT_DIR', runner.TEST_DIR / 'e2e_convert_only')
+    monkeypatch.setattr(runner, 'CODEGEN_CHECK_DIR', runner.TEST_DIR / 'e2e_codegen_check')
     monkeypatch.setattr(runner, 'MULTI_DIR', runner.TEST_DIR / 'e2e_multi')
     monkeypatch.setattr(runner, 'UNIT_DIR', runner.TEST_DIR / 'unit')
     (tmp_path / 'src' / 'runtime').mkdir(parents=True)
@@ -191,7 +191,7 @@ def test_multi_file_fp_changes_on_any_source_incl_unconverted(tmp_path, monkeypa
     monkeypatch.setattr(runner, 'PROJECT_ROOT', tmp_path)
     monkeypatch.setattr(runner, 'TEST_DIR', tmp_path / 'tests')
     monkeypatch.setattr(runner, 'SINGLE_DIR', runner.TEST_DIR / 'e2e_single')
-    monkeypatch.setattr(runner, 'CONVERT_DIR', runner.TEST_DIR / 'e2e_convert_only')
+    monkeypatch.setattr(runner, 'CODEGEN_CHECK_DIR', runner.TEST_DIR / 'e2e_codegen_check')
     monkeypatch.setattr(runner, 'MULTI_DIR', runner.TEST_DIR / 'e2e_multi')
     monkeypatch.setattr(runner, 'UNIT_DIR', runner.TEST_DIR / 'unit')
     (tmp_path / 'src' / 'runtime').mkdir(parents=True)
@@ -213,18 +213,18 @@ def test_multi_file_fp_changes_on_any_source_incl_unconverted(tmp_path, monkeypa
     assert fp1 != fp2
 
 
-def test_convert_only_fingerprint_conservative(tmp_path, monkeypatch):
-    """convert_only has no runnable artifacts: src/ mtime changes DO
+def test_codegen_check_fingerprint_conservative(tmp_path, monkeypatch):
+    """codegen_check has no runnable artifacts: src/ mtime changes DO
     invalidate it (outcome decided by the transpiler itself)."""
     monkeypatch.setattr(runner, 'PROJECT_ROOT', tmp_path)
     monkeypatch.setattr(runner, 'TEST_DIR', tmp_path / 'tests')
     monkeypatch.setattr(runner, 'SINGLE_DIR', runner.TEST_DIR / 'e2e_single')
-    monkeypatch.setattr(runner, 'CONVERT_DIR', runner.TEST_DIR / 'e2e_convert_only')
+    monkeypatch.setattr(runner, 'CODEGEN_CHECK_DIR', runner.TEST_DIR / 'e2e_codegen_check')
     monkeypatch.setattr(runner, 'MULTI_DIR', runner.TEST_DIR / 'e2e_multi')
     monkeypatch.setattr(runner, 'UNIT_DIR', runner.TEST_DIR / 'unit')
     (tmp_path / 'src' / 'passes').mkdir(parents=True)
-    runner.CONVERT_DIR.mkdir(parents=True)
-    (runner.CONVERT_DIR / 'gap_x.f').write_text('x')
+    runner.CODEGEN_CHECK_DIR.mkdir(parents=True)
+    (runner.CODEGEN_CHECK_DIR / 'gap_x.f').write_text('x')
     import os
     f = tmp_path / 'src' / 'passes' / 'x.py'
     f.write_text('x')
@@ -342,7 +342,7 @@ def test_run_config_results_include_streamed_tests(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, 'PROJECT_ROOT', tmp_path)
     monkeypatch.setattr(runner, 'TEST_DIR', tmp_path / 'tests')
     monkeypatch.setattr(runner, 'SINGLE_DIR', runner.TEST_DIR / 'e2e_single')
-    monkeypatch.setattr(runner, 'CONVERT_DIR', runner.TEST_DIR / 'e2e_convert_only')
+    monkeypatch.setattr(runner, 'CODEGEN_CHECK_DIR', runner.TEST_DIR / 'e2e_codegen_check')
     monkeypatch.setattr(runner, 'MULTI_DIR', runner.TEST_DIR / 'e2e_multi')
     monkeypatch.setattr(runner, 'UNIT_DIR', runner.TEST_DIR / 'unit')
     (tmp_path / 'src' / 'runtime').mkdir(parents=True)
@@ -385,9 +385,9 @@ def test_run_config_results_include_streamed_tests(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, 'discover_tests', lambda: ['t1', 't2'])
     monkeypatch.setattr(runner, '_load_cached', lambda t, fc, i8: None)
     monkeypatch.setattr(runner, '_prune_stale_fortran_cache', lambda *a, **k: None)
-    # make phase_c require build+ctest, not convert-only/cached
+    # make phase_c require build+ctest, not codegen-check/cached
     monkeypatch.setattr(runner, 'classify_test', lambda t: 'e2e_single')
-    monkeypatch.setattr(runner, 'is_convert_only', lambda t: False)
+    monkeypatch.setattr(runner, 'is_codegen_check', lambda t: False)
 
     def on_result(r):
         streamed.append(r.test)
@@ -409,7 +409,7 @@ def test_run_config_target_progress_spans_all_phases(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, 'PROJECT_ROOT', tmp_path)
     monkeypatch.setattr(runner, 'TEST_DIR', tmp_path / 'tests')
     monkeypatch.setattr(runner, 'SINGLE_DIR', runner.TEST_DIR / 'e2e_single')
-    monkeypatch.setattr(runner, 'CONVERT_DIR', runner.TEST_DIR / 'e2e_convert_only')
+    monkeypatch.setattr(runner, 'CODEGEN_CHECK_DIR', runner.TEST_DIR / 'e2e_codegen_check')
     monkeypatch.setattr(runner, 'MULTI_DIR', runner.TEST_DIR / 'e2e_multi')
     monkeypatch.setattr(runner, 'UNIT_DIR', runner.TEST_DIR / 'unit')
     (tmp_path / 'src' / 'runtime').mkdir(parents=True)
@@ -472,7 +472,7 @@ def test_run_config_target_progress_spans_all_phases(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, '_load_cached', lambda t, fc, i8: None)
     monkeypatch.setattr(runner, '_prune_stale_fortran_cache', lambda *a, **k: None)
     monkeypatch.setattr(runner, 'classify_test', lambda t: 'e2e_single')
-    monkeypatch.setattr(runner, 'is_convert_only', lambda t: False)
+    monkeypatch.setattr(runner, 'is_codegen_check', lambda t: False)
 
     results = runner.run_config('gfortran', False, ['t1', 't2', 't3'],
                                 jobs=1, on_result=fp2.update)
@@ -493,7 +493,7 @@ def test_partial_cache_hit_results_include_cached(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, 'PROJECT_ROOT', tmp_path)
     monkeypatch.setattr(runner, 'TEST_DIR', tmp_path / 'tests')
     monkeypatch.setattr(runner, 'SINGLE_DIR', runner.TEST_DIR / 'e2e_single')
-    monkeypatch.setattr(runner, 'CONVERT_DIR', runner.TEST_DIR / 'e2e_convert_only')
+    monkeypatch.setattr(runner, 'CODEGEN_CHECK_DIR', runner.TEST_DIR / 'e2e_codegen_check')
     monkeypatch.setattr(runner, 'MULTI_DIR', runner.TEST_DIR / 'e2e_multi')
     monkeypatch.setattr(runner, 'UNIT_DIR', runner.TEST_DIR / 'unit')
     (tmp_path / 'src' / 'runtime').mkdir(parents=True)
@@ -529,7 +529,7 @@ def test_partial_cache_hit_results_include_cached(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, 'discover_tests', lambda: ['cached_t', 'fresh_t'])
     monkeypatch.setattr(runner, '_prune_stale_fortran_cache', lambda *a, **k: None)
     monkeypatch.setattr(runner, 'classify_test', lambda t: 'e2e_single')
-    monkeypatch.setattr(runner, 'is_convert_only', lambda t: False)
+    monkeypatch.setattr(runner, 'is_codegen_check', lambda t: False)
     # cached_t hits the results cache; fresh_t does not.
     cached_r = runner.RunResult('cached_t', 'gfortran', False, runner.PASS)
     monkeypatch.setattr(runner, '_load_cached',
@@ -576,7 +576,7 @@ def _mk_run_env(tmp_path, monkeypatch, tests):
     monkeypatch.setattr(runner, 'PROJECT_ROOT', tmp_path)
     monkeypatch.setattr(runner, 'TEST_DIR', tmp_path / 'tests')
     monkeypatch.setattr(runner, 'SINGLE_DIR', runner.TEST_DIR / 'e2e_single')
-    monkeypatch.setattr(runner, 'CONVERT_DIR', runner.TEST_DIR / 'e2e_convert_only')
+    monkeypatch.setattr(runner, 'CODEGEN_CHECK_DIR', runner.TEST_DIR / 'e2e_codegen_check')
     monkeypatch.setattr(runner, 'MULTI_DIR', runner.TEST_DIR / 'e2e_multi')
     monkeypatch.setattr(runner, 'UNIT_DIR', runner.TEST_DIR / 'unit')
     (tmp_path / 'src' / 'runtime').mkdir(parents=True)
@@ -596,7 +596,7 @@ def _mk_run_env(tmp_path, monkeypatch, tests):
     monkeypatch.setattr(runner, '_load_cached', lambda t, fc, i8: None)
     monkeypatch.setattr(runner, '_prune_stale_fortran_cache', lambda *a, **k: None)
     monkeypatch.setattr(runner, 'classify_test', lambda t: 'e2e_single')
-    monkeypatch.setattr(runner, 'is_convert_only', lambda t: False)
+    monkeypatch.setattr(runner, 'is_codegen_check', lambda t: False)
     return bd
 
 

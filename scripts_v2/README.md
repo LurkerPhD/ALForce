@@ -64,7 +64,7 @@ MY_FLOW = ['todo_parse',
    `tdd_log/<id>_report.json`(带时间戳前缀的文件名亦可,脚本按 `_<id>_report.json` 后缀自动匹配最新一份);脚本逐项校验后再回归、再提交。
 3. **test.py v2** — 子命令 CLI / 结构化 results/ JSON(内容指纹缓存)/
    任何失败 → 非 0 退出;五类测试(e2e_single/e2e_multi/custom/
-   convert_only/unit)显式分类,测试方法与验证方法各自分流。
+   codegen_check/unit)显式分类,测试方法与验证方法各自分流。
    - `custom`:测试复杂场景下某机制是否正常的场景测试,案例自带验证
      方法(手写 CMakeLists + 自己的 CTest,如 multi_fallback /
      multi_survey);判据 = 多文件目录 CMakeLists 无 deepf2c_add_convert。

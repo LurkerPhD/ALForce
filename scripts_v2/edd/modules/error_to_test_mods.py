@@ -67,7 +67,7 @@ _FORTRAN_EXTS = ('.f', '.f90')
 def _gap_test_fortran_files(fmt: str, cpath: str) -> list:
     """All .f/.f90 sources of one extracted gap test.
 
-    e2e_multi is a directory (scan recursively); e2e_single / convert_only
+    e2e_multi is a directory (scan recursively); e2e_single / codegen_check
     are single files.  unit tests have no Fortran sources.
     """
     root = PROJECT_ROOT

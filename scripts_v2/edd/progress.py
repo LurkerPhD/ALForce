@@ -261,7 +261,7 @@ def summary_table(results: list) -> None:
 
     def _group(name):
         k = runner.classify_test(name)
-        if k == runner.KIND_CONVERT_ONLY:
+        if k == runner.KIND_CODEGEN_CHECK:
             return 'Convert'
         if k == runner.KIND_UNIT:
             return 'Unit'

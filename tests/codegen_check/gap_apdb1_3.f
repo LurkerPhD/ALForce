@@ -1,4 +1,4 @@
-C CONVERT_ONLY
+C CODEGEN_CHECK
 C NEEDS_FNO_AUTOMATIC
 C CHECK: NOT static auto z = f2c::arr_view<f2c_r4, 1>(reinterpret_cast<f2c_r4*>(reinterpret_cast<char*>(core.data())
 C

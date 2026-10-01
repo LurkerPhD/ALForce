@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Structural checks for convert-only tests.
+"""Structural checks for codegen-check tests.
 
-A convert-only test (source declares ``CONVERT_ONLY``) is converted by the
+A codegen-check test (source declares ``CODEGEN_CHECK``) is converted by the
 pipeline but is NOT runnable on its own (e.g. a BLOCK DATA unit).  Its
 correctness is verified by ``CHECK`` assertions embedded as comments in the
 source:

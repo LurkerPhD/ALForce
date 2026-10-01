@@ -39,7 +39,7 @@ Fortran 中 PARAMETER 是**程序单元作用域**（F2018 19.3.1，无链接符
 
 红测试（已备，暂存 `$CLAUDE_JOB_DIR/tmp/phase2_tests/`）：
 - `param_collide.f90` —— **行为**红测试（stdout diff，直接抓碰撞 bug）
-- `param_constexpr.f90` —— **结构**红测试（`CONVERT_ONLY` + `CHECK: HAS constexpr` / `NOT static`）
+- `param_constexpr.f90` —— **结构**红测试（`CODEGEN_CHECK` + `CHECK: HAS constexpr` / `NOT static`）
 
 ## 2. 目标模型（用户指定）
 

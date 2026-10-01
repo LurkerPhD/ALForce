@@ -775,7 +775,7 @@ A DOUBLE COMPLEX literal in a DATA statement does not emit valid C++:
 init_value_expr (src/cpp_ir/blockdata.py) renders the complex pair as a Python
 repr, producing uncompilable code.  Parser represents DATA complex-literal parts
 as plain strings while assignment complex literals get proper Literal sub-nodes.
-DC BLOCK DATA test is convert-only (structural) because of this.
+DC BLOCK DATA test is codegen-check (structural) because of this.
 
 ---
 
@@ -790,7 +790,7 @@ round-14-flagged DC-literal-in-DATA item, elevated to blocking.
   a BLOCK DATA DATA statement emitted uncompilable C++ (init_value_expr
   rendered the parsed complex-parts list as a Python repr).  Fix: detect the
   two-part COMPLEX/DOUBLE_COMPLEX HirLiteral, emit complex_ctor_name(is_double)
-  (re, im) keyed on the resolved member type.  DC convert-only test upgraded to
+  (re, im) keyed on the resolved member type.  DC codegen-check test upgraded to
   runnable (now validates the 16-byte DC stride at runtime).  gfortran-i4
   1451 PASS/0 FAIL.
 - **F-3** (`6d685457`): stale docstrings — blockdata_gen_pass.py cited a

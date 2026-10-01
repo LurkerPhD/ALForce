@@ -1,4 +1,4 @@
-C CONVERT_ONLY
+C CODEGEN_CHECK
 C CHECK: F2C_COMMON(sys), bov, mach, app
 C
 C gap_adr_common_order — F2C_COMMON binding member order

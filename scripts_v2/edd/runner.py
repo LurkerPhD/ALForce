@@ -31,7 +31,7 @@ from git_utils import newest_mtime
 FORTRAN_EXTS = ('.f', '.f90', '.F', '.F90', '.for', '.f77')
 TEST_DIR = PROJECT_ROOT / 'tests'
 SINGLE_DIR = TEST_DIR / 'e2e_single'
-CONVERT_DIR = TEST_DIR / 'convert_only'
+CODEGEN_CHECK_DIR = TEST_DIR / 'codegen_check'
 MULTI_DIR = TEST_DIR / 'e2e_multi'
 UNIT_DIR = TEST_DIR / 'unit'
 # A SKILL's own implementation is tested beside that skill, not under tests/:
@@ -151,7 +151,7 @@ def compiler_short(fc: str) -> str:
 def find_source(name: str) -> Path | None:
     """Return the Fortran source path for a test across the category dirs."""
     for ext in FORTRAN_EXTS:
-        for d in (SINGLE_DIR, CONVERT_DIR):
+        for d in (SINGLE_DIR, CODEGEN_CHECK_DIR):
             p = d / f'{name}{ext}'
             if p.is_file():
                 return p
@@ -175,7 +175,7 @@ def find_sources(name: str) -> list[Path]:
     source left edits to those files invisible to the cache, producing stale
     PASS hits on changed reference output."""
     for ext in FORTRAN_EXTS:
-        hits = [d for d in (SINGLE_DIR, CONVERT_DIR)
+        hits = [d for d in (SINGLE_DIR, CODEGEN_CHECK_DIR)
                 if (d / f'{name}{ext}').is_file()]
         if hits:
             return [(hits[0] / f'{name}{ext}')]
@@ -222,10 +222,10 @@ def unit_test_file(name: str) -> Path | None:
 
 
 def discover_tests() -> list[str]:
-    """Discover all four test kinds: e2e_single, e2e_multi, convert_only,
+    """Discover all four test kinds: e2e_single, e2e_multi, codegen_check,
     unit (pytest test_*.py)."""
     tests: set[str] = set()
-    for d in (SINGLE_DIR, CONVERT_DIR):
+    for d in (SINGLE_DIR, CODEGEN_CHECK_DIR):
         if not d.is_dir():
             continue
         for entry in d.iterdir():
@@ -256,19 +256,19 @@ def discover_tests() -> list[str]:
 KIND_E2E_SINGLE = 'e2e_single'
 KIND_E2E_MULTI = 'e2e_multi'
 KIND_CUSTOM = 'custom'
-KIND_CONVERT_ONLY = 'convert_only'
+KIND_CODEGEN_CHECK = 'codegen_check'
 KIND_UNIT = 'unit'
 KIND_E2E_GEN = 'e2e_gen'
 ALL_KINDS = (KIND_E2E_SINGLE, KIND_E2E_MULTI, KIND_CUSTOM,
-             KIND_CONVERT_ONLY, KIND_UNIT, KIND_E2E_GEN)
+             KIND_CODEGEN_CHECK, KIND_UNIT, KIND_E2E_GEN)
 
 
 def classify_test(name: str) -> str:
     """Classify a test into one of the five kinds.
 
-    Order (matching v1 semantics): unit directory → e2e_convert_only
-    directory → CONVERT_ONLY content marker (may live in any dir, e.g.
-    multi-file convert-only tests) → e2e_multi dir (standard vs custom)
+    Order (matching v1 semantics): unit directory → e2e_codegen_check
+    directory → CODEGEN_CHECK content marker (may live in any dir, e.g.
+    multi-file codegen-check tests) → e2e_multi dir (standard vs custom)
     → e2e_single fallback.
 
     ``custom``: scenario tests that validate a mechanism under a complex
@@ -280,11 +280,11 @@ def classify_test(name: str) -> str:
     if unit_test_file(name) is not None:
         return KIND_UNIT
     for ext in FORTRAN_EXTS:
-        if (CONVERT_DIR / f'{name}{ext}').is_file():
-            return KIND_CONVERT_ONLY
+        if (CODEGEN_CHECK_DIR / f'{name}{ext}').is_file():
+            return KIND_CODEGEN_CHECK
     src = find_source(name)
-    if src is not None and 'CONVERT_ONLY' in src.read_text(errors='replace'):
-        return KIND_CONVERT_ONLY
+    if src is not None and 'CODEGEN_CHECK' in src.read_text(errors='replace'):
+        return KIND_CODEGEN_CHECK
     gen = GEN_DIR_TESTS / name
     if gen.is_dir() and (gen / 'gen.py').is_file():
         return KIND_E2E_GEN
@@ -297,10 +297,10 @@ def classify_test(name: str) -> str:
     return KIND_E2E_SINGLE
 
 
-def is_convert_only(name: str) -> bool:
+def is_codegen_check(name: str) -> bool:
     """Convert-only tests are converted but not run; correctness is checked
     by structural CHECK assertions (f2c_check) via the CMake convert target."""
-    return classify_test(name) == KIND_CONVERT_ONLY
+    return classify_test(name) == KIND_CODEGEN_CHECK
 
 
 def load_blacklist() -> dict[str, set[str]]:
@@ -663,7 +663,7 @@ def run_config(fc: str, int8: bool, selected: list[str],
     # transpiler chain: a convert-failed test still gets its reference built
     # (and run, caching its output) so the edd error-to-test flow can prove
     # the Fortran itself is valid.  Its C++ build and run/diff stay skipped.
-    fortran_ref = [t for t in convert_failed if not is_convert_only(t)
+    fortran_ref = [t for t in convert_failed if not is_codegen_check(t)
                    and f'f2c_{t}_{fc_short}' in ninja_targets]
     _drop_module_dirs(build_dir)
 
@@ -700,9 +700,9 @@ def run_config(fc: str, int8: bool, selected: list[str],
     phase_c = to_build + custom
     cached_tests = _fortran_cache(phase_c + fortran_ref, fc_short, int8)
     targets = ([f'f2c_{t}_{fc_short}' for t in phase_c
-                if t not in cached_tests and not is_convert_only(t)
+                if t not in cached_tests and not is_codegen_check(t)
                 and f'f2c_{t}_{fc_short}' in ninja_targets] +
-               [f'f2c_{t}_cpp' for t in phase_c if not is_convert_only(t)
+               [f'f2c_{t}_cpp' for t in phase_c if not is_codegen_check(t)
                 and f'f2c_{t}_cpp' in ninja_targets] +
                [f'f2c_{t}_{fc_short}' for t in fortran_ref
                 if t not in cached_tests])
@@ -804,7 +804,7 @@ def run_config(fc: str, int8: bool, selected: list[str],
     # own CTest regardless of the (intentionally sometimes broken)
     # reference-build state.
     broken_build = cpp_failed | fortran_failed
-    runnable = [t for t in phase_c if not is_convert_only(t)
+    runnable = [t for t in phase_c if not is_codegen_check(t)
                 and (t not in to_build or t not in broken_build)]
     passed: set[str] = set()
     diffed: set[str] = set()
@@ -903,7 +903,7 @@ def run_config(fc: str, int8: bool, selected: list[str],
             status, detail = TIMEOUT, 'ctest timeout'
         elif t in diffed:
             status, detail = DIFF, 'output diff'
-        elif t in passed or is_convert_only(t):
+        elif t in passed or is_codegen_check(t):
             status, detail = PASS, ''
         else:
             status, detail = BUILD_FAIL, 'no artifact'
@@ -1201,7 +1201,7 @@ def _fortran_cache(todo: list[str], fc_short: str, int8: bool) -> set[str]:
     """
     cached: set[str] = set()
     for t in todo:
-        if is_convert_only(t):
+        if is_codegen_check(t):
             continue
         txt = txt_path(t, fc_short, int8)
         srcs = find_sources(t)
@@ -1261,7 +1261,7 @@ def _prune_stale_fortran_cache(built_tests: set[str], todo: list[str],
     Fortran executable instead of comparing against an invalid reference.
     """
     for t in sorted(built_tests & set(todo)):
-        if is_convert_only(t):
+        if is_codegen_check(t):
             continue
         cache_path = txt_path(t, fc_short, int8)
         srcs = find_sources(t)
@@ -1323,7 +1323,7 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
 
     unit_tests = [t for t in tests if classify_test(t) == KIND_UNIT]
     # Unit tests run once via pytest (kind-dispatched, no compiler
-    # configs).  Everything else — e2e single/multi, convert-only and
+    # configs).  Everything else — e2e single/multi, codegen-check and
     # custom — goes through ONE run_config pass per (fc, int8).  Keeping a
     # single pass per config matters: a second run_config for the same
     # config would re-run cmake configure AND prune the first call's
@@ -1512,7 +1512,7 @@ def _cpp_set_fingerprint(test: str, fc: str, int8: bool) -> str:
 
 def _src_dependent_fingerprint(src: Path | None) -> str:
     """Conservative fingerprint for tests without runnable C++ artifacts
-    (unit, convert_only): the test source content plus the newest src/ mtime
+    (unit, codegen_check): the test source content plus the newest src/ mtime
     (their outcome is decided directly by the transpiler code)."""
     m = src.stat().st_mtime if src is not None else 0.0
     m = max(m, newest_mtime(PROJECT_ROOT, 'src/**/*.py'))
@@ -1529,11 +1529,11 @@ def _fingerprint(test: str, fc: str = 'gfortran', int8: bool = False) -> str:
 
     e2e tests fingerprint the generated artifact set (content md5) — an
     src/ change that does not alter a test's .cpp set makes re-running that
-    test redundant.  unit/convert_only tests have no runnable artifacts and
+    test redundant.  unit/codegen_check tests have no runnable artifacts and
     stay conservatively tied to src/ mtime.
     """
     kind = classify_test(test)
-    if kind in (KIND_UNIT, KIND_CONVERT_ONLY):
+    if kind in (KIND_UNIT, KIND_CODEGEN_CHECK):
         return _src_dependent_fingerprint(find_source(test))
     return _cpp_set_fingerprint(test, fc, int8)
 

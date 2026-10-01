@@ -13,7 +13,7 @@
 ! The generated struct member type is therefore the only observable — hence
 ! the structural CHECK assertion below.
 !
-! CONVERT_ONLY — verified by CHECK assertions on the generated header:
+! CODEGEN_CHECK — verified by CHECK assertions on the generated header:
 !   C CHECK: HAS f2c_r8 x     # REAL(DOUBLE) member must be 8-byte
 MODULE V_KIND_MOD
   INTEGER, PARAMETER :: DOUBLE = 8

@@ -1,4 +1,4 @@
-C CONVERT_ONLY
+C CODEGEN_CHECK
 C gap_implicit_common_pollution — implicit scalar vs cross-file COMMON member
 C Source: benchmarks/NASTRAN-95/source/mis/ifp.f (COMMON /IFPDTA/ ... I(100) ...)
 C         + mis/adr.f (implicit scalar I used as a DO loop index)

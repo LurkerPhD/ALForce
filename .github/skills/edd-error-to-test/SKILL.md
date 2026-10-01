@@ -437,11 +437,11 @@ python3 scripts_v2/test.py run --filter gap_<原因描述> 2>&1 | grep -E 'FAIL|
 按 [`f2c-error-to-test`](../f2c-error-to-test/SKILL.md) 中的**格式阶梯**从最便宜的格式开始：
 
 1. 能否在 **Python 层**断言？（pipeline/CppIR/emitter 输出检查）→ 单元测试 `tests/unit/test_*.py`
-2. 错误是否在**生成的 C++ 文本**上可见？（如 `F2C_COMMON(...)` 绑定顺序、缺失符号、多余的模式）→ `tests/convert_only/<name>.f` + `C CONVERT_ONLY` + `C CHECK:` 断言（无需 g++/运行，`f2c_check.py` grep 生成文本）
+2. 错误是否在**生成的 C++ 文本**上可见？（如 `F2C_COMMON(...)` 绑定顺序、缺失符号、多余的模式）→ `tests/codegen_check/<name>.f` + `C CODEGEN_CHECK` + `C CHECK:` 断言（无需 g++/运行，`f2c_check.py` grep 生成文本）
 3. 只有构建错误、崩溃或输出 diff 且**无法化简为代码生成层面症状**时，才走 e2e_single / e2e_multi。
 
 运行时 DIFF 往往能化简为代码生成层面症状：先检查生成的 C++——如果发出的代码本身就错，
-convert_only 或单元测试更便宜且同样有决定性。
+codegen_check 或单元测试更便宜且同样有决定性。
 
 遵循与 `f2c-error-to-test` 相同的**有效性标准**（按所选格式，参见[合法测试案例](#什么是合法的最小测试案例)）。
 
@@ -465,7 +465,7 @@ C deepf2c:   失败 (<failure_mode>)
 同一原因已有同名案例时依次递增 `_2`、`_3`。
 
 直接放在 `tests/e2e_single/gap_<原因描述>.f` 中（或按格式阶梯放入
-`tests/unit/test_gap_<原因描述>.py` / `tests/e2e_convert_only/gap_<原因描述>.f` /
+`tests/unit/test_gap_<原因描述>.py` / `tests/e2e_codegen_check/gap_<原因描述>.f` /
 `tests/e2e_multi/gap_<原因描述>/`）。
 
 **对于多文件案例**（跨文件交互、COMMON 块副作用）：
@@ -552,9 +552,9 @@ python3 scripts_v2/test.py run --filter gap_<原因描述> 2>&1 | grep -E 'FAIL|
 ## 什么是合法的最小测试案例
 
 **合法性标准按所选格式而定。** 格式由 `f2c-error-to-test` 的阶梯决定（单元测试 /
-`convert_only` / e2e_single / e2e_multi），各自的完整标准见
+`codegen_check` / e2e_single / e2e_multi），各自的完整标准见
 [`f2c-error-to-test`](../f2c-error-to-test/SKILL.md)。下面第 1–2 条适用于 e2e 格式；
-convert_only 用 `C CONVERT_ONLY` + `C CHECK:` 断言，单元测试用 pytest 断言。
+codegen_check 用 `C CODEGEN_CHECK` + `C CHECK:` 断言，单元测试用 pytest 断言。
 
 | # | 标准 | 检查方法 |
 |---|------|---------|

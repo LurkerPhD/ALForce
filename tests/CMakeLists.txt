@@ -84,8 +84,8 @@ endforeach()
 # ═════════════════════════════════════════════════════════════════════════
 
 file(GLOB CONV_SRCS
-    "${CMAKE_CURRENT_SOURCE_DIR}/convert_only/*.f"
-    "${CMAKE_CURRENT_SOURCE_DIR}/convert_only/*.f90")
+    "${CMAKE_CURRENT_SOURCE_DIR}/codegen_check/*.f"
+    "${CMAKE_CURRENT_SOURCE_DIR}/codegen_check/*.f90")
 foreach(F ${CONV_SRCS})
     get_filename_component(NAME "${F}" NAME_WE)
     if(DEFINED _SEEN_${NAME})

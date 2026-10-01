@@ -1,4 +1,4 @@
-C CONVERT_ONLY
+C CODEGEN_CHECK
 C CHECK: HAS alignas(16) char _f2c_equiv_xmin
 C CHECK: HAS alignas(16) char _f2c_equiv_sdiag
 C CHECK: HAS f2c_r4& xmin = *reinterpret_cast<f2c_r4*>(_f2c_equiv_xmin)

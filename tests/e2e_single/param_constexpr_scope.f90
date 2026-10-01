@@ -8,7 +8,7 @@
 !   - PARAMETER declared in a MODULE      -> file-scope `constexpr`
 !   - never `static` (no mutable storage, no linkage)
 !
-! C CONVERT_ONLY
+! C CODEGEN_CHECK
 ! C CHECK: NOT static f2c_i4 m
 ! C CHECK: NOT static f2c_r8 alpha
 ! C CHECK: NOT static f2c_i4 kp

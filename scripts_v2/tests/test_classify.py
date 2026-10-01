@@ -25,7 +25,7 @@ def test_e2e_single_kind():
 
 
 def test_e2e_multi_kind():
-    # any multi-file test dir with CMakeLists.txt (and no CONVERT_ONLY marker)
+    # any multi-file test dir with CMakeLists.txt (and no CODEGEN_CHECK marker)
     multi = [t for t in runner.discover_tests()
              if runner.classify_test(t) == runner.KIND_E2E_MULTI]
     assert multi, 'no e2e_multi tests discovered'
@@ -33,12 +33,12 @@ def test_e2e_multi_kind():
         assert (runner.MULTI_DIR / t / 'CMakeLists.txt').is_file()
 
 
-def test_convert_only_kind():
-    # gap_a82int is a multi-file test with CONVERT_ONLY markers — must be
-    # classified convert_only (v1 semantics: marker wins over dir).
+def test_codegen_check_kind():
+    # gap_a82int is a multi-file test with CODEGEN_CHECK markers — must be
+    # classified codegen_check (v1 semantics: marker wins over dir).
     conv = [t for t in runner.discover_tests()
-            if runner.classify_test(t) == runner.KIND_CONVERT_ONLY]
-    assert conv, 'no convert_only tests discovered'
+            if runner.classify_test(t) == runner.KIND_CODEGEN_CHECK]
+    assert conv, 'no codegen_check tests discovered'
     assert 'gap_a82int' in conv
 
 

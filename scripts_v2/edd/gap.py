@@ -5,7 +5,7 @@ Four formats, verified/committed separately (same rules as v1):
     format        location                        verification
     -----------   -----------------------------   ----------------
     unit          tests/unit/test_gap_<cause>.py  pytest must FAIL
-    convert_only  tests/e2e_convert_only/<name>.f test.py FAIL (no Fortran exe)
+    codegen_check  tests/e2e_codegen_check/<name>.f test.py FAIL (no Fortran exe)
     e2e_single    tests/e2e_single/<name>.f       test.py FAIL + Fortran binary
     e2e_multi     tests/e2e_multi/<name>/…        test.py FAIL + Fortran binary
                                                   + CMakeLists/f2c_convert.txt
@@ -68,10 +68,10 @@ def classify_gap_test_path(rel: str, gap_prefix: str):
             return ('e2e_multi', parts[2], f"tests/e2e_multi/{parts[2]}/")
         return (None, None, None)
 
-    # single-file .f: convert_only vs e2e_single
+    # single-file .f: codegen_check vs e2e_single
     if p.suffix.lower() in GAP_EXTS and p.stem.startswith(gap_prefix):
-        if len(parts) >= 2 and parts[1] == 'e2e_convert_only':
-            return ('convert_only', p.stem, rel)
+        if len(parts) >= 2 and parts[1] == 'e2e_codegen_check':
+            return ('codegen_check', p.stem, rel)
         if len(parts) >= 2 and parts[1] == 'e2e_single':
             return ('e2e_single', p.stem, rel)
         return ('e2e_single', p.stem, rel)  # legacy single-file anywhere

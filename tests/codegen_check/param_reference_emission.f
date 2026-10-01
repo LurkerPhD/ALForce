@@ -1,4 +1,4 @@
-C CONVERT_ONLY — structural assertions on how a unit-scope PARAMETER that is
+C CODEGEN_CHECK — structural assertions on how a unit-scope PARAMETER that is
 C passed BY REFERENCE is emitted.
 C
 C A PARAMETER has no storage of its own; the only reason storage duration

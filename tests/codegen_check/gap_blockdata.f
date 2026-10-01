@@ -1,4 +1,4 @@
-C CONVERT_ONLY
+C CODEGEN_CHECK
 C CHECK: NOT F2C_ABI_PROC(gap_testbd)
 C CHECK: HAS _f2c_blockdata_init
 C CHECK: HAS gapcm_

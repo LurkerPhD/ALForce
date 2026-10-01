@@ -41,11 +41,11 @@ def test_classify_unit():
                                       'gap_abc')[0] == 'unit'
 
 
-def test_classify_convert_only():
+def test_classify_codegen_check():
     fmt, tname, cpath = gap.classify_gap_test_path(
-        'tests/e2e_convert_only/gap_abc.f', 'gap_abc')
-    assert (fmt, tname) == ('convert_only', 'gap_abc')
-    assert cpath == 'tests/e2e_convert_only/gap_abc.f'
+        'tests/e2e_codegen_check/gap_abc.f', 'gap_abc')
+    assert (fmt, tname) == ('codegen_check', 'gap_abc')
+    assert cpath == 'tests/e2e_codegen_check/gap_abc.f'
 
 
 def test_classify_e2e_single():

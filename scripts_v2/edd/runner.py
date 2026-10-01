@@ -298,7 +298,7 @@ def classify_test(name: str) -> str:
 
 
 def is_codegen_check(name: str) -> bool:
-    """Convert-only tests are converted but not run; correctness is checked
+    """Codegen-check tests are converted but not run; correctness is checked
     by structural CHECK assertions (f2c_check) via the CMake convert target."""
     return classify_test(name) == KIND_CODEGEN_CHECK
 
@@ -671,7 +671,15 @@ def run_config(fc: str, int8: bool, selected: list[str],
     cached: list[RunResult] = []
     to_build: list[str] = []
     for t in converted:
-        r = _load_cached(t, fc, int8)
+        # codegen_check has no runnable artifacts — its verdict IS the
+        # structural CHECK assertions, which its ctest runs via
+        # f2c_check.py against the freshly generated code.  A
+        # fingerprint-cached PASS would short-circuit them: the
+        # src-dependent fingerprint matches whenever src/ has not moved,
+        # and the all-cached early return below skips the ctest phase
+        # outright.  These tests therefore always rebuild their verdict
+        # rather than reusing one.
+        r = None if is_codegen_check(t) else _load_cached(t, fc, int8)
         if r is not None:
             cached.append(r)
             if on_result:
@@ -804,8 +812,13 @@ def run_config(fc: str, int8: bool, selected: list[str],
     # own CTest regardless of the (intentionally sometimes broken)
     # reference-build state.
     broken_build = cpp_failed | fortran_failed
-    runnable = [t for t in phase_c if not is_codegen_check(t)
-                and (t not in to_build or t not in broken_build)]
+    # codegen_check is INCLUDED: its ctest is the f2c_check assertion run,
+    # which is its only verdict — excluding it here is what left those
+    # assertions unexecuted, and the assembly then reported the test PASS
+    # on `is_codegen_check` alone.  It has no C++/Fortran targets, so the
+    # broken-build guard never matches it.
+    runnable = [t for t in phase_c
+                if t not in to_build or t not in broken_build]
     passed: set[str] = set()
     diffed: set[str] = set()
     timed_out: set[str] = set()
@@ -903,8 +916,16 @@ def run_config(fc: str, int8: bool, selected: list[str],
             status, detail = TIMEOUT, 'ctest timeout'
         elif t in diffed:
             status, detail = DIFF, 'output diff'
-        elif t in passed or is_codegen_check(t):
+        elif t in passed:
             status, detail = PASS, ''
+        elif is_codegen_check(t):
+            # Reaching here means no ctest verdict was recorded for a
+            # codegen-check test — its convert target produced no artifacts
+            # to assert against, or the test never reached ctest.  Its
+            # correctness IS those assertions, so an unrun assertion is a
+            # failure, not a pass.  Reporting PASS on `is_codegen_check`
+            # alone is what hid eight unexecuted CHECK sets.
+            status, detail = BUILD_FAIL, 'codegen-check CHECK did not run'
         else:
             status, detail = BUILD_FAIL, 'no artifact'
         r = RunResult(t, fc, int8, status,
@@ -1328,7 +1349,7 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
     # single pass per config matters: a second run_config for the same
     # config would re-run cmake configure AND prune the first call's
     # gen/ artifacts (the second call then re-converts every test).
-    # Convert-only/custom tests are config-independent, but their result
+    # Codegen-check/custom tests are config-independent, but their result
     # naturally appears once per config, which the consumers (fingerprint
     # cache, todo_v2 sync) count identically to the old replicate scheme.
     build_tests = [t for t in tests if classify_test(t) != KIND_UNIT]

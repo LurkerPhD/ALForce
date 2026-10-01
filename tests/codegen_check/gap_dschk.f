@@ -1,6 +1,6 @@
 C CODEGEN_CHECK
-C CHECK: NOT &count
-C CHECK: HAS &count_
+C CHECK: NOT (&count)
+C CHECK: HAS (&count_)
 C
 C gap_dschk — EQUIVALENCE of a COMMON member named COUNT (intrinsic-name
 C collision) emits a reference to an undeclared identifier
@@ -16,8 +16,18 @@ C but lowering/equiv_hir.py builds the EQUIVALENCE primary's address from
 C the raw Fortran name (primary_name / line ~1225), so the alias references
 C '&count', which is never declared anywhere in the generated .cpp.
 C
-C CHECK: NOT &count      — the undeclared raw-name address must not be emitted
-C CHECK: HAS &count_     — the alias must address the renamed COMMON binding
+C The two assertions live at the top of this file; the restatement below is
+C prose, not an assertion — f2c_check matches the WHOLE remainder of an
+C assertion line as the pattern, so a trailing explanation becomes part of
+C the pattern and can never be found.  The pattern also carries its closing
+C parenthesis: `&count` alone is a PREFIX of the `&count_` the second
+C assertion requires, so `NOT &count` beside `HAS &count_` is unsatisfiable
+C and the pair could never both hold.
+C
+C That went unnoticed because these assertions never ran in the gate — the
+C convert-only ctest was excluded from the build batch, so f2c_check.py was
+C never invoked and the test was reported PASS unconditionally.  Enabling
+C them surfaced it.
       PROGRAM GAPDSCHK
       INTEGER COUNT, NI
       COMMON /BLANK/ EPSIO, COUNT, BETA

@@ -32,6 +32,11 @@ FORTRAN_EXTS = ('.f', '.f90', '.F', '.F90', '.for', '.f77')
 TEST_DIR = PROJECT_ROOT / 'tests'
 SINGLE_DIR = TEST_DIR / 'e2e_single'
 CODEGEN_CHECK_DIR = TEST_DIR / 'codegen_check'
+# Multi-file codegen checks: tests/codegen_check_multi/<name>/ with an
+# f2c_check.txt listing its sources.  Separate from CODEGEN_CHECK_DIR because
+# their subject is the interaction BETWEEN sources (two same-named units, a
+# module and its user), which merging into one file would destroy.
+MULTI_CHECK_DIR = TEST_DIR / 'codegen_check_multi'
 MULTI_DIR = TEST_DIR / 'e2e_multi'
 UNIT_DIR = TEST_DIR / 'unit'
 # The C++ runtime headers' own tests: a probe that includes ``runtime/*.h``,
@@ -171,6 +176,11 @@ def find_source(name: str) -> Path | None:
             for f in d.rglob(f'*{ext}'):
                 if f.is_file():
                     return f
+    d = MULTI_CHECK_DIR / name
+    if d.is_dir():
+        all_src = sorted({p for ext in FORTRAN_EXTS for p in d.rglob(f'*{ext}')})
+        if all_src:
+            return all_src[0]
     return None
 
 
@@ -190,6 +200,11 @@ def find_sources(name: str) -> list[Path]:
         if hits:
             return [(hits[0] / f'{name}{ext}')]
     d = MULTI_DIR / name
+    if d.is_dir():
+        all_src = sorted({p for ext in FORTRAN_EXTS for p in d.rglob(f'*{ext}')})
+        if all_src:
+            return all_src
+    d = MULTI_CHECK_DIR / name
     if d.is_dir():
         all_src = sorted({p for ext in FORTRAN_EXTS for p in d.rglob(f'*{ext}')})
         if all_src:
@@ -262,6 +277,14 @@ def discover_tests() -> list[str]:
         for entry in MULTI_DIR.iterdir():
             if entry.is_dir() and (entry / 'CMakeLists.txt').exists():
                 tests.add(entry.name)
+    if MULTI_CHECK_DIR.is_dir():
+        # Multi-file codegen checks: one directory per check holding an
+        # f2c_check.txt.  Registered the same way e2e_multi is — the
+        # directory name IS the test name, and tests/CMakeLists.txt scans
+        # the same directories, so neither side keeps a drifting list.
+        for entry in MULTI_CHECK_DIR.iterdir():
+            if entry.is_dir() and (entry / 'f2c_check.txt').is_file():
+                tests.add(entry.name)
     if GEN_DIR_TESTS.is_dir():
         # One directory per test, its NAME being the test name — the same
         # convention e2e_multi uses, and the same one tests/CMakeLists.txt
@@ -321,6 +344,8 @@ def classify_test(name: str) -> str:
     for ext in FORTRAN_EXTS:
         if (CODEGEN_CHECK_DIR / f'{name}{ext}').is_file():
             return KIND_CODEGEN_CHECK
+    if (MULTI_CHECK_DIR / name / 'f2c_check.txt').is_file():
+        return KIND_CODEGEN_CHECK
     src = find_source(name)
     if src is not None and 'CODEGEN_CHECK' in src.read_text(errors='replace'):
         return KIND_CODEGEN_CHECK

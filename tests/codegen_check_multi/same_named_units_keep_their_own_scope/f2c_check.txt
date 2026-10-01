@@ -1,0 +1,4 @@
+# 两个目录各一个同名 XERBLA, COMMON 块名相同、成员长度不同。
+# 顺序即 pipeline 看到的顺序。
+eig/xerbla.f
+blas/xerbla.f

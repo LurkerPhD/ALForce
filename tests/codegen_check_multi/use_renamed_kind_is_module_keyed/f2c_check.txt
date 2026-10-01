@@ -1,0 +1,6 @@
+# 两个模块各声明同名的 kind 参数 dp, 值不同(8 与 4);
+# 两个使用方分别取 dp 与 sp。顺序即 pipeline 看到的顺序。
+la_constants.f90
+lsq_mystran.f90
+usedouble.f90
+usesingle.f90

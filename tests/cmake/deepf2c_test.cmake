@@ -763,3 +763,77 @@ function(deepf2c_add_runtime NAME SRC)
         TIMEOUT 120
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
 endfunction()
+
+
+# ── Multi-file codegen-check tests ──────────────────────────────────────
+#
+# A codegen check whose subject is the INTERACTION between two or more
+# sources: two same-named units, two same-named COMMON blocks, a module and
+# its user.  Merging them into one file would destroy the subject, so the
+# sources stay apart and the assertions are collected from all of them
+# (f2c_check.py --src takes a list) and matched against every translation
+# unit the conversion produced (--multi).
+#
+# Registered from a directory, the convention e2e_multi uses and the same
+# one scripts_v2/edd/runner.py scans: tests/codegen_check_multi/<name>/ with
+# an f2c_check.txt listing the sources in the order the pipeline should see
+# them.  A directory with no f2c_check.txt carries no assertions and is
+# skipped rather than registered as a vacuous test.
+#
+# The test name is the directory name, not a source file's: there is no
+# single stem to name it after.
+function(deepf2c_add_multifile_check NAME SRC_DIR)
+    set(CHECK_LIST "${SRC_DIR}/f2c_check.txt")
+    if(NOT EXISTS "${CHECK_LIST}")
+        message(STATUS "  [multi-check] ${NAME}: no f2c_check.txt — skipping")
+        return()
+    endif()
+
+    # Only bare path characters are accepted, so a comment line (or any prose)
+    # can never contribute a source.  A looser "^[^#].+" let a '**' inside a
+    # comment through as a path, and ninja then reported a missing dependency.
+    file(STRINGS "${CHECK_LIST}" REL_SRCS REGEX "^[A-Za-z0-9_./-]+$")
+    if(NOT REL_SRCS)
+        message(STATUS "  [multi-check] ${NAME}: f2c_check.txt lists no sources — skipping")
+        return()
+    endif()
+
+    set(SRCS "")
+    foreach(R ${REL_SRCS})
+        string(STRIP "${R}" R)
+        list(APPEND SRCS "${SRC_DIR}/${R}")
+    endforeach()
+
+    set(GEN_DIR  "${CMAKE_BINARY_DIR}/gen/${NAME}")
+    set(WORK_DIR "${CMAKE_BINARY_DIR}/work/${NAME}")
+
+    # One command line runs the pipeline over all sources, preserving the
+    # relative layout (measured: passing a file list produces the same
+    # subdirectory structure as passing the directory).
+    deepf2c_pipeline_cmd(PCMD "${NAME}" "${SRCS}" "${GEN_DIR}" "${WORK_DIR}")
+    add_custom_command(
+        OUTPUT "${GEN_DIR}/.done"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${GEN_DIR}" "${WORK_DIR}"
+        COMMAND ${PCMD}
+        COMMAND ${CMAKE_COMMAND} -E touch "${GEN_DIR}/.done"
+        DEPENDS ${SRCS} ${F2C_PIPELINE_DEPS} ${F2C_RUNTIME_HDRS}
+        COMMENT "[f2c] ${NAME} (multi-file codegen-check)")
+    add_custom_target(f2c_${NAME}_convert DEPENDS "${GEN_DIR}/.done")
+    add_dependencies(all_convert f2c_${NAME}_convert)
+
+    # Build the argument list explicitly: --src repeats once per source, so a
+    # path containing a space cannot be split into two arguments.
+    set(_chk_args "${F2C_PROJ_ROOT}/scripts_v2/util/f2c_check.py"
+                  --name "${NAME}" --multi)
+    foreach(S ${SRCS})
+        list(APPEND _chk_args --src "${S}")
+    endforeach()
+    list(APPEND _chk_args --build-dir "${CMAKE_BINARY_DIR}"
+                         --fc "${FC_COMPILER}")
+    if(INT8)
+        list(APPEND _chk_args --int8)
+    endif()
+    add_test(NAME "${NAME}" COMMAND ${Python3_EXECUTABLE} ${_chk_args})
+    set_tests_properties("${NAME}" PROPERTIES
+        TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
+endfunction()

@@ -99,6 +99,20 @@ foreach(F ${CONV_SRCS})
     deepf2c_add_single(${NAME} "${F}")
 endforeach()
 
+# One directory per multi-file codegen check: tests/codegen_check_multi/<name>/
+# with an f2c_check.txt listing its sources.  Separate from the glob above
+# because a multi-file check has no single stem to be named after, and the
+# sources must stay apart — their interaction is the subject.  GLOB with
+# CONFIGURE_DEPENDS so adding a check needs no manual re-configure.
+file(GLOB MULTI_CHECKS CONFIGURE_DEPENDS
+    LIST_DIRECTORIES true "${CMAKE_CURRENT_SOURCE_DIR}/codegen_check_multi/*")
+foreach(D ${MULTI_CHECKS})
+    if(IS_DIRECTORY "${D}")
+        get_filename_component(DIRNAME "${D}" NAME)
+        deepf2c_add_multifile_check(${DIRNAME} "${D}")
+    endif()
+endforeach()
+
 # ═════════════════════════════════════════════════════════════════════════
 #  Runtime-header tests  (one .cpp probe each)
 #

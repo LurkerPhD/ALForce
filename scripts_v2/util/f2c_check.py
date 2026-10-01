@@ -67,7 +67,18 @@ def _applies(quals: set[str], int8: bool, fc: str) -> bool:
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--name", required=True)
-    p.add_argument("--src", required=True)
+    p.add_argument("--src", required=True, action="extend", nargs="+",
+                   help="source file(s); CHECK lines are collected from all "
+                        "of them.  A repeated --src EXTENDS the list (plain "
+                        "nargs would let the second --src replace the first, "
+                        "silently dropping every source but the last).  A "
+                        "multi-file check keeps its sources apart because the "
+                        "interaction between them is the subject")
+    p.add_argument("--multi", action="store_true",
+                   help="match against EVERY .cpp/.h the conversion produced, "
+                        "at any depth.  A multi-file check cannot name one "
+                        "output: which translation unit a declaration landed "
+                        "in is part of what it asserts.")
     p.add_argument("--build-dir", required=True)
     p.add_argument("--int8", action="store_true",
                    help="the 8-byte-integer build (selects CHECK[I8])")
@@ -82,26 +93,27 @@ def main() -> int:
 
     all_lines: list = []
     checks = []
-    for lineno, line in enumerate(
-            Path(args.src).read_text(errors="replace").splitlines(), 1):
-        m = re.search(r"CHECK(?:\[([A-Za-z0-9_ ]+)\])?:\s*((?:NOT|HAS)\s+)?(.+)",
-                      line)
-        if not m:
-            continue
-        only = (m.group(1) or "").upper().split()
-        prefix = (m.group(2) or "").strip().upper()
-        unknown = [q for q in only if q not in KNOWN_QUALS]
-        if unknown:
-            print(f"FAIL: {args.src}:{lineno}: unknown CHECK qualifier "
-                  f"{' '.join(unknown)} (known: "
-                  f"{' '.join(sorted(KNOWN_QUALS))})")
-            return 1
-        all_lines.append(True)
-        if not _applies(set(only), args.int8, fc):
-            continue
-        checks.append((prefix == "NOT", m.group(3).strip()))
+    for src in args.src:
+        for lineno, line in enumerate(
+                Path(src).read_text(errors="replace").splitlines(), 1):
+            m = re.search(r"CHECK(?:\[([A-Za-z0-9_ ]+)\])?:\s*((?:NOT|HAS)\s+)?(.+)",
+                          line)
+            if not m:
+                continue
+            only = (m.group(1) or "").upper().split()
+            prefix = (m.group(2) or "").strip().upper()
+            unknown = [q for q in only if q not in KNOWN_QUALS]
+            if unknown:
+                print(f"FAIL: {src}:{lineno}: unknown CHECK qualifier "
+                      f"{' '.join(unknown)} (known: "
+                      f"{' '.join(sorted(KNOWN_QUALS))})")
+                return 1
+            all_lines.append(True)
+            if not _applies(set(only), args.int8, fc):
+                continue
+            checks.append((prefix == "NOT", m.group(3).strip()))
     if not all_lines:
-        print(f"FAIL: no CHECK assertions found in {args.src}")
+        print(f"FAIL: no CHECK assertions found in {' '.join(args.src)}")
         return 1
     if not checks:
         # Every assertion named the OTHER build's spelling.  There is nothing
@@ -113,10 +125,18 @@ def main() -> int:
 
     gen = Path(args.build_dir) / "gen" / args.name
     text = ""
-    for fn in (f"{args.name}.cpp", f"{args.name}.h"):
-        f = gen / fn
-        if f.exists():
+    if args.multi:
+        # Every translation unit the conversion produced, at any depth: the
+        # sources were kept apart on purpose, so which file a declaration
+        # landed in (and that it did not land in its sibling) is exactly what
+        # the assertions are about.
+        for f in sorted(gen.rglob("*.cpp")) + sorted(gen.rglob("*.h")):
             text += f.read_text(errors="replace")
+    else:
+        for fn in (f"{args.name}.cpp", f"{args.name}.h"):
+            f = gen / fn
+            if f.exists():
+                text += f.read_text(errors="replace")
 
     failed = False
     for neg, pat in checks:

@@ -1,0 +1,4 @@
+# 两个同名 PROGRAM DUP(触发) + 一个不同名的 PROGRAM OTHER(反向对照)。
+a.f
+b.f
+c.f

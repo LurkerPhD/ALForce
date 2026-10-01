@@ -1,0 +1,4 @@
+# 两个**同名** PROGRAM DMD_TEST, WP 相反(d = real64, s = real32)。
+# 只放两份、且期望宽度相反, 注入才唯一可判(见 dchkdmd.f90)。
+dchkdmd.f90
+schkdmd.f90

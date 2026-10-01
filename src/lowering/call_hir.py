@@ -103,11 +103,36 @@ def _call_arg_declared_type(ea: Optional[HirExpr],
     Only a named variable this unit declares itself can answer late — the
     symbol table would hand back a same-named unit's type from another file,
     which is the type the OTHER unit's declaration was emitted from (R12).
+
+    A COMMON CHARACTER member is the exception, and it is read from the same
+    symbol ``_lower_call_arg_expr`` already reads to decide the COMMON-CHARACTER
+    ``void*`` cast.  It has no ``HirDeclaration`` of its own — the COMMON
+    statement declares it, and ``common_hir`` emits from the symbol — so the
+    symbol IS its declaration authority, and reading it here keeps the type the
+    cast was chosen from and the type the ABI length is computed from the same
+    answer.
+
+    Narrowed to CHARACTER deliberately: the only consumer is the hidden
+    CHARACTER length in ``abi.call_lowering``, and the array branch there
+    states the rule this must not break — a declared ``common_ref`` reaches
+    its storage through ``._ptr``, so handing its type to the numeric
+    ``&name`` decision would take the address of the binder object instead of
+    the value.  Every other COMMON member therefore keeps returning None,
+    exactly as before.
     """
     if not _arg_is_named_var(ea):
         return None
     from src.lowering.expr_hir import _unit_declared_cpp_type
-    return _unit_declared_cpp_type(ea.name.lower(), ctx)
+    _t = _unit_declared_cpp_type(ea.name.lower(), ctx)
+    if _t is not None:
+        return _t
+    _gs = ctx.global_symbols.get(ea.name.lower())
+    if _gs is not None and getattr(_gs, 'is_common', False):
+        from src.cpp_ir.cpp_types import CppStringType as _CppStrT4
+        _ct = getattr(_gs, 'cpp_type', None)
+        if isinstance(_ct, _CppStrT4):
+            return _ct
+    return None
 
 
 def _call_arg_is_descriptor_view(ea: Optional[HirExpr], ctx: LowerContext) -> bool:

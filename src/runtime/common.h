@@ -1292,6 +1292,43 @@ inline auto operator+(const U& a, const common_ref<fstring<N>>& b)
     return a + static_cast<const fstring<N>&>(b);
 }
 
+// ── common_ref forwarding for the remaining CHARACTER intrinsics ──────
+// INDEX, TRIM and `//` have forwarders just above, LEN_TRIM has a generic
+// one in fortran_string.h, and the bit intrinsics have a complete block
+// further down this file.  The REST of the character intrinsics had none,
+// because the shape was discovered one reported corpus failure at a time:
+// LEN was patched three times by adding one more *shape* (the
+// character-array overloads, the default-integer return kind, the farrs
+// spelling) rather than one more *intrinsic*.  A COMMON-block CHARACTER is
+// `common_ref<fstring<N>>`, deduction cannot see through its conversion
+// operator, and so `LEN`, `ICHAR`, `ADJUSTL` and `ADJUSTR` all failed on it
+// with "no matching function".
+//
+// Enumerated as one set — every intrinsic in FORTRAN_INTRINSIC_TO_C whose
+// argument is CHARACTER — so the next one found is a missing entry here,
+// not a fifth patch to LEN.  LNBLNK is the one deliberate omission: ifort
+// rejects it ("This name does not have a type"), so no fixture that must
+// build under both compilers can exercise it, and a forwarder no fixture
+// can reach would be speculative.
+template<typename R = f2c_i4, typename T>
+inline R len(const common_ref<T>& s) {
+    return f2c::len<R>(static_cast<const T&>(s));
+}
+template<typename R = f2c_i4, typename T>
+inline R ichar(const common_ref<T>& s) {
+    return f2c::ichar<R>(static_cast<const T&>(s));
+}
+// Named by the result type rather than by the argument, because the wrapped
+// CHARACTER must come back as the same fstring<N> adjustl/adjstr return.
+template<size_t N>
+inline fstring<N> adjustl(const common_ref<fstring<N>>& s) {
+    return f2c::adjustl(static_cast<const fstring<N>&>(s));
+}
+template<size_t N>
+inline fstring<N> adjstr(const common_ref<fstring<N>>& s) {
+    return f2c::adjstr(static_cast<const fstring<N>&>(s));
+}
+
 } // namespace f2c
 
 // ── Undefine C macros that conflict with common Fortran variable names ──

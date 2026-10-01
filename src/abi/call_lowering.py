@@ -103,7 +103,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                                callee_is_assumed_char, is_const_lvalue,
                                is_bare_c_array, is_raw_ptr,
                                is_descriptor_view, is_substr_lvalue,
-                               int_width, real_width)
+                               int_width, real_width, declared_cpp_type)
     if abi == "char_star_null":
         return _wrap_char_star_null(temp_counter)
     if abi == "omitted":
@@ -258,6 +258,7 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
                     is_descriptor_view: bool = False,
                     is_substr_lvalue: bool = False,
                     int_width: int = 4, real_width: int = 4,
+                    declared_cpp_type: Optional[CppType] = None,
                     ) -> Tuple[CppExpression, List[CppStatement], int,
                                Optional[CppExpression]]:
     """CHARACTER actual argument: pass a data pointer + optional hidden length."""
@@ -265,10 +266,25 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
     tc = temp_counter
     second_arg: Optional[CppExpression] = None
     # COMMON CHARACTER members are already lowered to a void* cast by
-    # call_hir (common_ref has no .data()) — pass through.
+    # call_hir (common_ref has no .data()) — pass through, but the ABI still
+    # owes the hidden length slot.  Fortran passes a string length after
+    # EVERY CHARACTER argument (see needs_hidden_char_len), and the value is
+    # the ACTUAL's element length; returning None here left the slot to the
+    # trailing padding, which fills it with 0, so the callee built a
+    # zero-length view and LEN(A) answered 0 for a CHARACTER*20 (silent wrong
+    # value, not a build failure — no corpus call site passes a COMMON
+    # CHARACTER).  The length is a compile-time constant of the actual's
+    # declared type, which declared_cpp_type carries for this case (call_hir
+    # answers it from the COMMON symbol, the same symbol the void* cast above
+    # was chosen from).
     from src.cpp_ir.expressions import CppReinterpretCast as _CRC
     if isinstance(arg_expr, _CRC) \
             and getattr(arg_expr, 'target_type', '') == 'void*':
+        from src.cpp_ir.cpp_types import CppStringType as _CppStrT
+        if isinstance(declared_cpp_type, _CppStrT) \
+                and declared_cpp_type.length > 0:
+            return arg_expr, extra_stmts, tc, CppLiteral(
+                value=str(declared_cpp_type.length))
         return arg_expr, extra_stmts, tc, None
     if _is_simple_var(ea) or _is_array_elem_var(ea):
         wrapped, second_arg = _wrap_char_star_lvalue(

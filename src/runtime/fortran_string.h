@@ -1613,9 +1613,31 @@ fstring<N> adjstr(const fstring<N>& s) {
     fstring<N> result;
     size_t lt = s.len_trim();
     size_t offset = N - lt;
+    // The leading `offset` positions are PADDING, and Fortran fills padding
+    // with blanks.  They used to be left unwritten here — while this file's
+    // own default constructor deliberately ZERO-fills (`fstring()`), so the
+    // prefix came out as NUL bytes: ADJUSTR('ab') in CHARACTER*10 printed
+    // eight NULs then "ab".  ADJUSTL below already padded; this is its
+    // mirror and was missing the same loop.
+    for (size_t i = 0; i < offset; i++) {
+        result(i + 1) = ' ';
+    }
     for (size_t i = 0; i < lt; i++) {
         result(offset + i + 1) = s.data()[i];
     }
+    return result;
+}
+
+// Overload: std::string (substring result) — the mirror of adjstr below, and
+// the shape ADJUSTL sees whenever its argument is a substring result.
+inline std::string adjustl(const std::string& s) {
+    size_t lt = s.find_first_not_of(' ');
+    if (lt == std::string::npos) {
+        return std::string(s.size(), ' ');
+    }
+    size_t n = s.size() - lt;
+    std::string result(s.size(), ' ');
+    result.replace(0, n, s, lt, n);
     return result;
 }
 
@@ -2130,6 +2152,14 @@ inline R len(const farrs<fstring<N>, Spec...>&) {
 template<typename R = f2c_i4, size_t N, int... Spec>
 inline R len(const farrs_view<fstring<N>, Spec...>&) {
     return static_cast<R>(N);
+}
+// LEN of a std::string — the shape the other intrinsics here already take
+// (LEN_TRIM, ICHAR, ADJSTR all have a std::string overload; LEN did not),
+// and the shape Fortran produces whenever LEN's argument is a substring
+// result, e.g. the generated `f2c::len<f2c_i4>(f2c::trim(ccom))`.
+template<typename R = f2c_i4>
+inline R len(const std::string& s) {
+    return static_cast<R>(s.size());
 }
 template<typename R = f2c_i4>
 inline R len(const char* s) {

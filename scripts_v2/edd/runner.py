@@ -34,6 +34,13 @@ SINGLE_DIR = TEST_DIR / 'e2e_single'
 CODEGEN_CHECK_DIR = TEST_DIR / 'codegen_check'
 MULTI_DIR = TEST_DIR / 'e2e_multi'
 UNIT_DIR = TEST_DIR / 'unit'
+# The C++ runtime headers' own tests: a probe that includes ``runtime/*.h``,
+# is compiled by g++ and RUN, and asserts on what it printed.  No Fortran
+# fixture and no pipeline is involved, so no e2e kind can hold it (all three
+# are built around a Fortran source) — but it is a pytest-run test with no
+# compiler CONFIGS, exactly like a unit test, so it shares that machinery and
+# is told apart by where it lives.  See also ``pytest_test_dirs``.
+RUNTIME_DIR = TEST_DIR / 'runtime'
 # A SKILL's own implementation is tested beside that skill, not under tests/:
 # tests/ is self-contained — it tests the transpiler, and a skill's
 # implementation is not part of that.  Those are still UNIT tests (pytest, no
@@ -203,18 +210,22 @@ def skill_test_dirs() -> list[Path]:
                   if (d / 'tests').is_dir())
 
 
-def unit_test_dirs() -> list[Path]:
-    """Every directory a unit test may live in, in resolution order."""
-    return [UNIT_DIR, *skill_test_dirs()]
+def pytest_test_dirs() -> list[Path]:
+    """Every directory a pytest-run test may live in, in resolution order.
+
+    These need no compiler config, so they run once each instead of once per
+    (fc, int8) — see ``PYTEST_KINDS``.
+    """
+    return [UNIT_DIR, RUNTIME_DIR, *skill_test_dirs()]
 
 
-def unit_test_file(name: str) -> Path | None:
-    """The file holding the unit test *name*, or None when there is none.
+def pytest_test_file(name: str) -> Path | None:
+    """The file holding the pytest-run test *name*, or None when there is none.
 
     The single accessor for discovery, classification, the runner and the
-    cache fingerprint, so they cannot disagree about where a unit test lives.
+    cache fingerprint, so they cannot disagree about where such a test lives.
     """
-    for d in unit_test_dirs():
+    for d in pytest_test_dirs():
         p = d / f'{name}.py'
         if p.is_file():
             return p
@@ -244,7 +255,7 @@ def discover_tests() -> list[str]:
             if entry.is_dir() and (entry / 'gen.py').is_file() \
                     and (entry / 'check.py').is_file():
                 tests.add(entry.name)
-    for unit_dir in unit_test_dirs():
+    for unit_dir in pytest_test_dirs():
         for entry in unit_dir.iterdir():
             if entry.suffix == '.py' and entry.name.startswith('test_') \
                     and entry.name != 'conftest.py':
@@ -258,9 +269,19 @@ KIND_E2E_MULTI = 'e2e_multi'
 KIND_CUSTOM = 'custom'
 KIND_CODEGEN_CHECK = 'codegen_check'
 KIND_UNIT = 'unit'
+KIND_RUNTIME = 'runtime'
 KIND_E2E_GEN = 'e2e_gen'
 ALL_KINDS = (KIND_E2E_SINGLE, KIND_E2E_MULTI, KIND_CUSTOM,
-             KIND_CODEGEN_CHECK, KIND_UNIT, KIND_E2E_GEN)
+             KIND_CODEGEN_CHECK, KIND_UNIT, KIND_RUNTIME, KIND_E2E_GEN)
+# Kinds whose verdict is one pytest run: no compiler config, so they run once
+# rather than once per (fc, int8).  Everything else goes through the CMake
+# backend per config.
+PYTEST_KINDS = (KIND_UNIT, KIND_RUNTIME)
+
+
+def _pytest_kind_of(path: Path) -> str:
+    """unit or runtime, by the directory the pytest test lives in."""
+    return KIND_RUNTIME if path.parent == RUNTIME_DIR else KIND_UNIT
 
 
 def classify_test(name: str) -> str:
@@ -277,8 +298,9 @@ def classify_test(name: str) -> str:
     They are detected by the absence of the standard deepf2c_add_convert
     call in their CMakeLists.txt — no standard convert/cpp pipeline applies.
     """
-    if unit_test_file(name) is not None:
-        return KIND_UNIT
+    _pt = pytest_test_file(name)
+    if _pt is not None:
+        return _pytest_kind_of(_pt)
     for ext in FORTRAN_EXTS:
         if (CODEGEN_CHECK_DIR / f'{name}{ext}').is_file():
             return KIND_CODEGEN_CHECK
@@ -455,12 +477,12 @@ def run_config(fc: str, int8: bool, selected: list[str],
             on_result(r)
     # unit tests never reach the CMake backend (run_all dispatches them to
     # pytest); defend direct run_config calls.
-    for t in [t for t in active if classify_test(t) == KIND_UNIT]:
-        r = RunResult(t, fc, int8, SKIP, detail='unit test (run via pytest)')
+    for t in [t for t in active if classify_test(t) in PYTEST_KINDS]:
+        r = RunResult(t, fc, int8, SKIP, detail='pytest test (run once, not per config)')
         results.append(r)
         if on_result:
             on_result(r)
-    active = [t for t in active if classify_test(t) != KIND_UNIT]
+    active = [t for t in active if classify_test(t) not in PYTEST_KINDS]
 
     if not active:
         return results
@@ -1303,7 +1325,7 @@ def _prune_stale_fortran_cache(built_tests: set[str], todo: list[str],
 # ── aggregate API (used by test.py CLI, tdd, edd) ──────────────
 def _run_unit_test(name: str, timeout: int = 300) -> RunResult:
     """Run one pytest unit test (no compiler configs — run once)."""
-    test_file = unit_test_file(name)
+    test_file = pytest_test_file(name)
     assert test_file is not None, f'no unit test file for {name}'
     t0 = time.monotonic()
     vr = subprocess.run([sys.executable, '-m', 'pytest', str(test_file),
@@ -1342,7 +1364,7 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
     elif isinstance(tests, str):
         tests = [tests]
 
-    unit_tests = [t for t in tests if classify_test(t) == KIND_UNIT]
+    unit_tests = [t for t in tests if classify_test(t) in PYTEST_KINDS]
     # Unit tests run once via pytest (kind-dispatched, no compiler
     # configs).  Everything else — e2e single/multi, codegen-check and
     # custom — goes through ONE run_config pass per (fc, int8).  Keeping a
@@ -1352,7 +1374,7 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
     # Codegen-check/custom tests are config-independent, but their result
     # naturally appears once per config, which the consumers (fingerprint
     # cache, todo_v2 sync) count identically to the old replicate scheme.
-    build_tests = [t for t in tests if classify_test(t) != KIND_UNIT]
+    build_tests = [t for t in tests if classify_test(t) not in PYTEST_KINDS]
 
     results: list[RunResult] = []
     for t in unit_tests:
@@ -1542,7 +1564,7 @@ def _src_dependent_fingerprint(src: Path | None) -> str:
 
 
 def _unit_fingerprint(name: str) -> str:
-    return _src_dependent_fingerprint(unit_test_file(name))
+    return _src_dependent_fingerprint(pytest_test_file(name))
 
 
 def _fingerprint(test: str, fc: str = 'gfortran', int8: bool = False) -> str:
@@ -1554,7 +1576,7 @@ def _fingerprint(test: str, fc: str = 'gfortran', int8: bool = False) -> str:
     stay conservatively tied to src/ mtime.
     """
     kind = classify_test(test)
-    if kind in (KIND_UNIT, KIND_CODEGEN_CHECK):
+    if kind in (*PYTEST_KINDS, KIND_CODEGEN_CHECK):
         return _src_dependent_fingerprint(find_source(test))
     return _cpp_set_fingerprint(test, fc, int8)
 

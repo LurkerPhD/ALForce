@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Convert-only check for gap_implicit_common_pollution.
+"""Codegen-shape check for gap_implicit_common_pollution.
 
-Asserts that victim.cpp declares the implicit scalar I as a scalar
-(f2c_integer i) and NOT as the array I(100) that polluter.f declares in its
-COMMON /PCM/ block (f2c::arr<f2c_integer> i).  Currently deepf2c leaks the
-global COMMON member into the unit-local implicit variable, so this check
-FAILS - it is the TDD target for the scope-resolution fix.
+Asserts that victim.cpp declares the implicit scalar I as a scalar (f2c_i4 i
+/ f2c_i8 i, per the build's integer width) and NOT as the array I(100) that
+polluter.f declares in its COMMON /PCM/ block (f2c::array<f2c_i4> i).  The
+scope-resolution fix is in place — this is its guard.
 """
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -25,11 +25,18 @@ def main() -> int:
         return 1
 
     text = victim.read_text(errors="replace")
-    if "f2c::arr<f2c_integer> i" in text:
+    # Width-agnostic: the generator spells the default integer from the build's
+    # -i<width>, so this is `f2c_i4` in a 4-byte build and `f2c_i8` in an
+    # 8-byte one.  Matching the literal `f2c_integer` (the pre-rename spelling)
+    # meant the check reported "no scalar i declaration found" against a
+    # victim.cpp that declares `f2c_i4 i = {0};` — the fix it exists to guard
+    # was in place and the check said otherwise.  It went unnoticed because
+    # codegen-check tests were excluded from the gate's ctest batch.
+    if re.search(r"f2c::(?:arr|array)<[^>]*>\s*i\b", text):
         print("FAIL: implicit scalar i typed as array (COMMON /PCM/ member leaked)")
-        print("      expected: f2c_integer i = {0};")
+        print("      expected: f2c_i4 i = {0};")
         return 1
-    if "f2c_integer i" not in text:
+    if not re.search(r"f2c_i[48]\s+i\s*=", text):
         print("FAIL: no scalar i declaration found in victim.cpp")
         return 1
     print("CHECK PASS: implicit scalar i stays scalar")

@@ -1,10 +1,10 @@
 C CODEGEN_CHECK
-C CHECK: HAS alignas(16) char _f2c_equiv_xmin
-C CHECK: HAS alignas(16) char _f2c_equiv_sdiag
-C CHECK: HAS f2c_r4& xmin = *reinterpret_cast<f2c_r4*>(_f2c_equiv_xmin)
-C CHECK: HAS f2c_r4& sdiag = *reinterpret_cast<f2c_r4*>(_f2c_equiv_sdiag)
-C CHECK: HAS f2c_r8& dxmin = *reinterpret_cast<f2c_r8*>(&xmin)
-C CHECK: HAS f2c_r8& dsdiag = *reinterpret_cast<f2c_r8*>(&sdiag)
+C CHECK[I4]: HAS alignas(16) char _f2c_equiv_xmin
+C CHECK[I4]: HAS alignas(16) char _f2c_equiv_sdiag
+C CHECK[I4]: HAS f2c_r4& xmin = *reinterpret_cast<f2c_r4*>(_f2c_equiv_xmin)
+C CHECK[I4]: HAS f2c_r4& sdiag = *reinterpret_cast<f2c_r4*>(_f2c_equiv_sdiag)
+C CHECK[I4]: HAS f2c_r8& dxmin = *reinterpret_cast<f2c_r8*>(&xmin)
+C CHECK[I4]: HAS f2c_r8& dsdiag = *reinterpret_cast<f2c_r8*>(&sdiag)
 C gap_equiv_wider_member.f — Source: benchmarks/NASTRAN-95/source/mis/detgbs.f
 C deepf2c:   FAIL (EQUIVALENCE float scalar <-> double scalar emits
 C           f2c_r8& over a f2c_r4 variable, an 8-byte write over a

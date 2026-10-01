@@ -14,7 +14,10 @@
 ! the structural CHECK assertion below.
 !
 ! CODEGEN_CHECK — verified by CHECK assertions on the generated header:
-!   C CHECK: HAS f2c_r8 x     # REAL(DOUBLE) member must be 8-byte
+!   C CHECK: HAS f2c_r8 x
+!     (a REAL(DOUBLE) member must be 8-byte; the explanation is a
+!      separate comment because the assertion pattern is the WHOLE rest of
+!      the line — text appended to it becomes part of the pattern)
 MODULE V_KIND_MOD
   INTEGER, PARAMETER :: DOUBLE = 8
 END MODULE V_KIND_MOD

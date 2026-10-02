@@ -9,12 +9,20 @@ LAPACK 在一个目录里放四个同名程序：`TESTING/EIG/{d,s,c,z}chkdmd.f9
 之后任意一次 `free()` 崩（`dtrevc3_` 里的 `free(): invalid pointer`，即
 `ddmd`/`zdmd` 两个 ctest 用例 ×2 变体失败）。
 
-**这条为什么还留在 tests/unit**：它的判据就是「四个同名单元放在一起时互不
-覆盖」，需要多文件树 —— 而 codegen_check 是按**单文件**注册的（CMake glob
-`codegen_check/*.f`，一个文件一个 test）。合并进一个文件就不是同名单元了，
-判别力消失。同族的前两条（单元本地 PARAMETER 作 kind 选择器、本地遮蔽导入）
-是单文件形态，已迁到 tests/codegen_check/：
-`local_kind_parameter_resolves.f90` 与
+**这条为什么还留在 tests/unit**（2026-10-02 重审，理由已更新）：判据是「**每个
+同名单元各自**取自己的 WP」，而
+
+* 四个单元都叫 `PROGRAM DMD_TEST` ⇒ 四个 CMake target **同名**（CMake target
+  是全局命名空间）⇒ 不能进 e2e_multi；
+* `codegen_check_multi` 的 `--multi` 把 gen/ 下全部 .cpp/.h 拼成一份文本, 而那
+  里**同时**含 `f2c_r8`(d/z) 与 `f2c_r4`(s/c) —— `HAS f2c_r8` 会被 s.c 的兄弟
+  满足、`NOT f2c_r4` 会被它自己满足, **两条断言都空转**;
+* `codegen_check` 单文件模式只看单个 stem 的 .cpp, 够不到"四个一起"这件事。
+
+只有 unit 能「一次转译整棵树 + 逐文件读自己的生成码」。
+
+同族的前两条（单元本地 PARAMETER 作 kind 选择器、本地遮蔽导入）是单文件形态，
+已迁到 tests/codegen_check/：`local_kind_parameter_resolves.f90` 与
 `local_parameter_shadows_an_imported_one.f90`。
 """
 

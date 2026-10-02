@@ -89,42 +89,6 @@ DOUBLE_MAX = """\
       WRITE(*,*) MAX(X, Y)
       END
 """
-
-
-def test_integer_max_does_not_use_the_double_helper(tmp_path):
-    """``MAX`` on INTEGER operands must not become ``f2c::max_double``.
-
-    Red before the fix: the emitted call is ``f2c::max_double(i, j)`` and
-    list-directed output prints ``7.0000000000000000`` where gfortran prints
-    ``7``.
-    """
-    cpp = _run(INTEGER_MAX, tmp_path)
-    assert "max_double" not in cpp, (
-        "an INTEGER MAX was lowered to the double-returning helper, so the "
-        f"result is written in real format:\n{cpp}")
-
-
-def test_double_max_still_uses_the_double_helper(tmp_path):
-    """Control: DOUBLE PRECISION operands keep the double helper.
-
-    ``f2c::max_double`` is correct here — the fix must be type-directed, not
-    a blanket switch to an int helper.
-    """
-    cpp = _run(DOUBLE_MAX, tmp_path)
-    assert "max_double" in cpp, (
-        f"a DOUBLE PRECISION MAX lost its double helper:\n{cpp}")
-
-
-def test_real_max_is_not_narrowed_to_integer(tmp_path):
-    """``REAL`` (r4) operands must not be narrowed to an integer helper."""
-    cpp = _run(REAL_MAX, tmp_path)
-    assert "max_double" not in cpp, (
-        f"a REAL MAX kept the r8 helper — check it did not become an int "
-        f"helper instead:\n{cpp}")
-
-
-# ── the authority itself ─────────────────────────────────────────────────
-
 def test_the_type_directed_table_covers_every_runtime_helper_it_names():
     """Each helper the table names must exist in the runtime.
 
@@ -145,7 +109,11 @@ def test_the_type_directed_table_covers_every_runtime_helper_it_names():
 
 
 def test_explicit_kind_max_variants_are_not_type_directed():
-    """MAX0/MAX1/AMAX0/AMAX1/DMAX1 (and MIN*) fix their result type in
+    """(留在 unit —— 与另一条一样 import `src.intrinsics`, 查的是类型导向表这个
+    Python 权威。前四条按值的判据已迁: tests/e2e_single/{integer,double,real}_max_by_type.f
+    与 integer_max_in_a_dimension_bound.f。)
+
+    MAX0/MAX1/AMAX0/AMAX1/DMAX1 (and MIN*) fix their result type in
     Fortran, so they must stay on the flat table — re-routing them would
     change a correct call.
 
@@ -176,45 +144,3 @@ MAX_IN_DIM = """\
       WRITE(*,*) A(0,1)
       END PROGRAM GAPMAXDIM
 """
-
-
-def test_integer_max_in_a_dimension_bound_compiles_under_i8(tmp_path):
-    """``MAX(int_expr, int_literal)`` must not be AMBIGUOUS under -i8.
-
-    Making MAX type-directed routed ``MAX(2*2+6, 25)`` to ``f2c::max_int``,
-    where the first operand is ``f2c_i8`` (long) and the literal is ``int`` —
-    a pair the two same-width overloads both accept, so the call was
-    ambiguous and the file did not compile:
-
-        error: call of overloaded 'max_int(long int, int)' is ambiguous
-
-    This is a regression my own F2 fix introduced, not a pre-existing defect:
-    ``max_int`` was never emitted before it (0 files across both archived
-    corpora).  The e2e caught it in both i8 configs; this pins it in-process.
-
-    It also pins the array EXTENT, not just the loop bound: the bound is
-    rendered by ``dim_expr.dim_bound_to_str``, a different consumer of the
-    same question, which emitted ``max_double`` for the extent while the loop
-    over the same bound emitted ``max_int``.
-    """
-    import subprocess
-    f = tmp_path / "p.f90"
-    f.write_text(MAX_IN_DIM)
-    out = tmp_path / "out"
-    subprocess.run(
-        [sys.executable, str(Path(__file__).resolve().parents[2] /
-                              "scripts_v2" / "run_pipeline.py"),
-         str(f), "-o", str(out), "--int8", "--real8"],
-        capture_output=True, text=True, timeout=300)
-    cpp = list(out.glob("*.cpp"))
-    assert cpp, "no .cpp emitted under -i8"
-    text = cpp[0].read_text()
-    assert "max_double" not in text, (
-        "the array extent still routes through the double helper while the "
-        f"loop uses the integer one:\n{text[:600]}")
-    r = subprocess.run(
-        ["g++", "-std=c++17", "-O1", "-I", str(out), "-I", str(out / "runtime"),
-         "-fsyntax-only", str(cpp[0])],
-        capture_output=True, text=True, timeout=300)
-    assert r.returncode == 0, (
-        f"generated C++ does not compile under -i8:\n{r.stderr[:1500]}")

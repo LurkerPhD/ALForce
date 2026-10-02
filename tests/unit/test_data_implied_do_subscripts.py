@@ -60,7 +60,18 @@ DATA 初始化与语料 `slaruv.cpp` 的形态一致（512 条 `mm(i, j) = v`，
    落在 `(i, j)` 上，值与语料一致）。
 
 
-**留 unit（2026-10-02 重审）**: 用 SRC 那两条已迁 e2e; 余下几条断的是**具体生成行**(`num(2) = 34` 这类)与 `import src` 的边界折叠单元。
+**留 unit（2026-10-02 重审，逐条实测）**: 4 条都转译并编译运行(`_build_and_run`),
+判据面分两半 ——
+* **计数与落点**(codegen_check 表达不了的那半): 128 行表要求 **512 条** mm 赋值每条
+  都带二维下标, 并落在 **512 个互不重叠**的位置上。codegen_check 的语法只有 HAS/NOT
+  **没有计数**, 且 `--multi` 把所有 .cpp 拼起来匹配 —— 「一个 TU 里恰好 512 条」只有
+  unit 能表达。
+* **运行**(这半 e2e 已有覆盖, 保留成本近零): 2-D 下标表由
+  `tests/e2e_single/data_implied_do_subscripts.f`(逐值对拍 gfortran)与
+  语料 `tests/e2e_multi/gap_arpack_lanczos_mij/lapack/dlaruv.f` 覆盖; 字面量上界
+  的 1-D 由**未 blacklist** 的 `data_32.f`(`(numsi(i),i=1,2)`)与
+  `data_15.f`(`(strings(ix),ix=1,2)`)覆盖; `num(2) = 34` 那条的源
+  (`data_10.f`)只在 **gfortran 组** blacklist, ifort 两配置仍跑它。
 """
 
 from __future__ import annotations
@@ -73,22 +84,6 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-
-SRC = """\
-      PROGRAM T
-      INTEGER            MM( 4, 3 )
-      INTEGER            A( 3 )
-      DATA               ( MM( 1, J ), J = 1, 3 ) / 11, 12, 13 /
-      DATA               ( MM( 2, J ), J = 1, 3 ) / 21, 22, 23 /
-      DATA               ( MM( 3, J ), J = 1, 3 ) / 31, 32, 33 /
-      DATA               A / 7, 8, 9 /
-      WRITE( 6, * )MM( 1, 2 ), MM( 2, 3 ), MM( 3, 1 ), A( 2 )
-      END
-"""
-
-# 参考实现（gfortran）对上面这段的输出：MM(1,2)=12, MM(2,3)=23, MM(3,1)=31, A(2)=8
-EXPECTED = [12, 23, 31, 8]
-
 
 def _transpile(tmp_path: Path, source: str, name: str = "d"):
     src = tmp_path / f"{name}.f"
@@ -123,15 +118,6 @@ def _build_and_run(tmp_path: Path, built, name: str = "d"):
     got = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
     assert got.returncode == 0, got.stderr[:600]
     return [int(x) for x in re.findall(r"-?\d+", got.stdout)]
-    src = """\
-      PROGRAM T
-      INTEGER            A( 3 )
-      DATA               ( A( I ), I = 1, 3 ) / 4, 5, 6 /
-      WRITE( 6, * )A( 1 ), A( 2 ), A( 3 ), A( 1 )
-      END
-"""
-    got = _build_and_run(tmp_path, _transpile(tmp_path, src, name="e"), name="e")
-    assert got == [4, 5, 6, 4], f"一维 DATA 隐含 DO 被改坏了：{got}"
 
 
 # ── slaruv.f 的 128 行乘子表（逐字复刻的内联 fixture） ─────────────────

@@ -187,10 +187,10 @@ def _capture_and_prove_plan(proto, build: Path, root: Path, args) -> int:
     plan_path = root / 'verification_plan.json'
     plan.save(plan_path)
     print(f'wrote {plan_path}')
-    return _run_plan_against_reference(plan_path, build)
+    return _run_plan_against_reference(plan_path)
 
 
-def _run_plan_against_reference(plan_path: Path, build: Path) -> int:
+def _run_plan_against_reference(plan_path: Path) -> int:
     """Run the freshly captured plan on the reference build.
 
     ``bench_cli``'s exit status is the plan's verdict: 0 when the plan's own
@@ -198,12 +198,20 @@ def _run_plan_against_reference(plan_path: Path, build: Path) -> int:
     the corpus it was captured from.  A reference that cannot be run at all
     (not built or not benchmarked) is reported as NOT verified, which is not
     a pass.
+
+    It is pointed at the directory the plan was WRITTEN to, not the raw
+    build tree: ``bench_cli`` loads ``<dir>/verification_plan.json`` and
+    discovers the tree to run under it, so passing the build tree's own
+    subdirectory (CMake's ``build/``) made it look for a plan one level
+    below where onboarding wrote it — the plan was correct and the verdict
+    was ``no verification_plan.json``.
     """
     from scripts_v2.edd import bench_cli
 
-    print(f'self-verifying the plan on the reference ({build}) ...')
+    tree = plan_path.parent
+    print(f'self-verifying the plan on the reference ({tree}) ...')
     try:
-        rc = bench_cli.main([str(build)])
+        rc = bench_cli.main([str(tree)])
     except Exception as exc:  # noqa: BLE001 — report, never crash onboarding
         print(f'  the plan could NOT run on the reference: {exc}',
               file=sys.stderr)

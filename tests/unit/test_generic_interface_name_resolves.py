@@ -157,6 +157,9 @@ def test_a_generic_interface_name_never_reaches_the_emitted_code(tmp_path):
 
 
 def test_the_module_mangled_call_gets_the_module_header(tmp_path):
+    """留在 unit —— 同上: 判据是「**slassq.cpp 这一个 TU** include 了模块头」,
+    而 `--multi` 会把 `la_xisnan.cpp`(自己就 include `la_xisnan.h`)一起拼进来,
+    于是 `any("la_xisnan.h" in ln)` 恒真 —— 空转的门禁比没有更糟。"""
     """调用用模块 mangled 名，就必须 include 那个模块的头。
 
     `SISNAN` 有两个同名定义：`SRC/sisnan.f` 的**顶层**函数，和

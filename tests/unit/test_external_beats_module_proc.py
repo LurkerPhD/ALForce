@@ -113,6 +113,11 @@ def _convert(tmp_path, sources, sub):
 @pytest.mark.skipif(shutil.which("gfortran") is None or shutil.which("g++") is None,
                     reason="gfortran pins the reference and g++ compiles the output")
 def test_an_external_declaration_beats_a_same_named_module_procedure(tmp_path):
+    """留在 unit —— 判据是「**caller 这一个 TU** 里有没有 mangled 名」; 见
+    test_name_may_have_several_definers 里同一条裁定: codegen_check 单文件模式
+    看一眼单个 stem 的 .cpp, multifile 的 `--multi` 把全部拼起来而模块自己的
+    .cpp 本来就含那个串 ⇒ `NOT`/`HAS` 都会空转或误伤。只有 unit 能指定读某个
+    TU。"""
     """The EXTERNAL caller must reference the top-level procedure, not the module."""
     cpp, r = _convert(tmp_path, {"caller.f": EXTERNAL_CALLER,
                                  "laxisnanx.f90": MODULE_SRC,

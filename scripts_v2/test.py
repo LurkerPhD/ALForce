@@ -176,9 +176,24 @@ def cmd_run(args) -> int:
     purge_build_dirs(force=args.purge)
     _mark('purge build dirs')
     prog = _make_progress(tests, args)
+    # Per-KIND timing.  The phase table above says "run tests took N
+    # seconds"; this says which class it went to (unit / e2e_single /
+    # e2e_multi / codegen_check / runtime / custom).  Tests of a kind run
+    # in one parallel pool alongside the others, so the honest wall figure
+    # is the window from that kind's first start to its last finish, and
+    # the sum of per-test elapsed is reported beside it as the work total
+    # (it exceeds the wall exactly by the parallelism).
+    _by_kind: dict[str, list[tuple[float, float]]] = {}
+
+    def _record(r) -> None:
+        kind = runner.classify_test(r.test)
+        end = time.monotonic()
+        _by_kind.setdefault(kind, []).append((end - r.elapsed, end))
+        prog.update(r)
+
     results = runner.run_all(tests, fc=args.fc, int8=args.i,
                              jobs=None, mode=args.mode, cc=args.cc,
-                             on_result=prog.update)
+                             on_result=_record)
     _mark('run tests (build + ctest)')
     runner.save_results(results)
     _mark('save results')
@@ -197,7 +212,35 @@ def cmd_run(args) -> int:
     _mark('snapshot test list')
 
     _print_phase_times(_marks, time.monotonic() - _t0, _t0)
+    _print_kind_times(_by_kind)
     return 1 if _report(results, prog) else 0
+
+
+def _print_kind_times(by_kind: dict) -> None:
+    """Wall clock per test KIND, sorted by it (slowest first).
+
+    The phase table answers "which stage costs what"; this answers the
+    question it cannot — which CLASS the run-time went to.  A kind's window
+    is its first start to its last finish (kinds share the machine, so
+    windows overlap); the ``work`` column is the sum of per-test elapsed
+    times and exceeds the window by exactly the parallelism, which is what
+    makes the two readable together.
+    """
+    if not by_kind:
+        return
+    log.action(f"timing — per test kind ({len(by_kind)} kinds; window is "
+               f"first-start..last-finish, work is the sum of per-test "
+               f"elapsed)", action=Action.INFO)
+    rows = []
+    for kind, spans in by_kind.items():
+        start = min(s for s, _ in spans)
+        end = max(e for _, e in spans)
+        work = sum(e - s for s, e in spans)
+        rows.append((kind, end - start, work, len(spans)))
+    rows.sort(key=lambda r: -r[1])
+    for kind, win, work, n in rows:
+        log.action(f"  kind {kind} — window {win:.1f}s, work {work:.1f}s, "
+                   f"n={n}", action=Action.INFO)
 
 
 def _print_phase_times(marks: list, total: float, t0: float) -> None:

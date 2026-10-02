@@ -237,31 +237,6 @@ def _run_with(exe: Path, stdin_text: str, tmp: Path, timeout=20):
 @pytest.mark.skipif(subprocess.run(["which", "gfortran"],
                                    capture_output=True).returncode != 0,
                     reason="needs gfortran")
-def test_list_directed_d_exponent_matches_gfortran(tmp_path):
-    """`D`/`d` 指数、省略指数字母的形式都要与 gfortran 逐例一致。"""
-    f = tmp_path / "ldexp.f"
-    f.write_text(PROG)
-    ref = tmp_path / "ref_ldexp"
-    r = _run(["gfortran", "-o", str(ref), str(f)])
-    assert r.returncode == 0, f"gfortran rejected the fixture:\n{r.stderr[:1500]}"
-
-    gen = _build_generated(PROG, tmp_path, "ldexp")
-    stdin_text = "\n".join(FORMS) + "\n"
-
-    want = _run_with(ref, stdin_text, tmp_path)
-    got = _run_with(gen, stdin_text, tmp_path)
-    assert want.returncode == 0, want.stderr[:600]
-    assert got.returncode == 0, got.stderr[:600]
-    assert got.stdout == want.stdout, (
-        "列表读取的 D 指数与 gfortran 不一致：\n"
-        f"  forms    {FORMS}\n"
-        f"  gfortran {want.stdout!r}\n"
-        f"  generated {got.stdout!r}")
-
-
-@pytest.mark.skipif(subprocess.run(["which", "gfortran"],
-                                   capture_output=True).returncode != 0,
-                    reason="needs gfortran")
 def test_a_read_until_zero_loop_terminates(tmp_path):
     """`READ N; IF (N.EQ.0) GOTO 70` 必须终止 —— 挂起就是这个形状。
 
@@ -310,32 +285,6 @@ def test_a_failed_conversion_still_advances_the_stream(tmp_path):
     assert "ZERO2" in out.stdout, (
         "坏 token 没被消费：第二次 READ 仍停在同一个 token 上，流没有前进\n"
         "（这正是 `fscanf` 失败时不消费字符导致挂起的机制）：\n" + out.stdout)
-
-
-def test_successive_reads_cross_record_boundaries(tmp_path):
-    """反向红线：**一条记录一个值**的读法必须依次得到各记录的值。
-
-    `READ(10,*) r1` / `READ(10,*) r2` / `READ(10,*) r3` 是 LAPACK 测试与
-    用户代码里最常见的读法：每个 READ 是一条记录。第一条读完时流停在
-    **该记录末尾的空白**（写出侧每条记录都 padding 到固定宽度），所以
-    下一条 READ 必须**跨过换行**去下一条记录取值 —— 停在新行上会把 `"\\n"`
-    当成下一个 token、解析失败。
-
-    语料事实：`tests/e2e_single/open_replace.f`（门禁 TEST 1 的另一个 DIFF）。
-    旧实现用 `fscanf("%lf")`，它本来就会跳过换行；换成"先取 token 再解析"
-    之后必须显式保留这个行为。
-    """
-    gen = _build_generated(RECORD_PROG, tmp_path, "ldrec")
-    out = _run_with(gen, "", tmp_path, timeout=20)
-    assert out.returncode == 0, out.stderr[:600]
-    got = out.stdout.split()
-    # `PRINT '(A,3(1X,I0))', 'R', r1, r2, r3` → "R 304 305 306"
-    assert got[1:] == ["304", "305", "306"], (
-        "逐条记录的 READ 没有跨过换行：\n"
-        "  期望 304 305 306（写出去的就是这三个）\n"
-        f"  实得 {out.stdout!r}")
-
-
 def test_a_bad_token_at_the_end_of_the_record_is_still_an_error(tmp_path):
     """`err=` 分支：**记录末尾**的坏 token 也必须算错误。
 

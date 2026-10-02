@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -44,6 +45,47 @@ if str(REPO) not in sys.path:
 from scripts_v2.onboard.extract import (  # noqa: E402
     ExtractionError, capture_verification, extract_protocol,
 )
+
+
+def _prepare_is_done(op: dict, base: Path) -> bool:
+    """The corpus's own test that *op* has already happened.
+
+    ``check.path`` is relative to *base* (the project's own checkout): a
+    submodule path, a stale file a setup step removes.  ``exists`` defaults
+    to true -- the op is done when the path is there -- and may be false for
+    a check that is satisfied by the path being GONE.
+    """
+    path = (op.get('check') or {}).get('path')
+    if not path:
+        return True
+    target = base / path
+    return target.exists() if op['check'].get('exists', True) else not target.exists()
+
+
+def _run_prepare(proto, base: Path) -> int:
+    """Bring the corpus up to buildable, running each op AT MOST ONCE.
+
+    The check is what makes this safe to call on every onboarding: when the
+    submodule is already there or the patch already landed, the op is
+    skipped, so a repeat pays nothing.  That is the whole point of putting
+    this in the protocol rather than in a setup script -- the infrastructure
+    persists across the repeated builds and runs that follow.
+
+    A failing op is reported and stops the run: a build attempted on a
+    half-prepared tree fails far from here, naming neither the patch nor the
+    file it was meant to fix.
+    """
+    for op in proto.prepare or ():
+        if _prepare_is_done(op, base):
+            print(f'  prepare[{op.get("op")}]: already done, skipping')
+            continue
+        print(f'  prepare[{op.get("op")}]: {op["run"]}')
+        r = subprocess.run(op['run'], shell=True, cwd=str(base))
+        if r.returncode:
+            print(f'  prepare[{op.get("op")}] FAILED (exit {r.returncode})',
+                  file=sys.stderr)
+            return r.returncode
+    return 0
 
 
 def _parse(argv):
@@ -142,6 +184,18 @@ def main(argv=None) -> int:
     out = Path(args.out) if args.out else root / 'protocol_fortran.json'
     proto.save(out)
     print(f'wrote {out}')
+
+    # Idempotent infrastructure, run once and skipped ever after.  It is
+    # placed here, after the protocol, because that is where the full op list
+    # exists (the submodule ops are derived from the project during
+    # extraction) -- and because onboarding runs on an already-built tree the
+    # common outcome is that every check holds and nothing runs.
+    base = (Path(args.project_root).resolve() if args.project_root
+            else (tree.parent if tree.name == 'build' else tree))
+    if proto.prepare:
+        rc = _run_prepare(proto, base)
+        if rc:
+            return rc
 
     if not args.skip_plan:
         rc = _capture_and_prove_plan(proto, tree, root, args)

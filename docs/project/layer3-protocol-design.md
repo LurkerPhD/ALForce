@@ -101,8 +101,13 @@
 只由**新增语料暴露的缺口**触发;每步:改层 3 → 三语料重生成统一协议 + 两自验证过 → 层 2 适配。
 
 1. **统一形状**:抽取器始终产出 §2 全部顶层段(空段显式);补模板一致性测试 + `problems()`。
-2. **`capture` 段**:把"协议捕获树"写进协议,取代 `origin_instance` 的猜测(已实证:外源布局
-   下 `origin_instance` 与 `directory` 不一致 → 落点分歧)。
+2. **`capture` 段**:把"协议捕获树"写进协议。**不变量:`${TREE}` = 构建树**(`infer_tree_root`
+   的规则,含 MYSTRAN「构建树内无自有源则上移」特例)。已实证的两面:
+   - 抽取器**推断是对的**;错在调用方 `--tree-root` 多/少一层(外源构建下 `--tree-root`
+     指向源码 checkout 而非 `build/` → `${TREE}` 错一层 → 3489 个生成源重定根到不存在的位置)。
+   - 因此 `capture.tree` 记录**观察到的**构建树;部署侧 `origin_instance` 必须**等于**它
+     (实测:外源 fresh 协议配 `origin_instance=origin_release/build` 才自洽,配 `origin_release`
+     则 converter 与 builder 各选一个根、落点分歧)。skill **不要覆盖** `--tree-root`。
 3. **`prepare` 段**:把 `patch`(NASTRAN)、`overlay`(MYSTRAN)等**上提为通用步骤**,语料以
    可空声明参数化。
 4. **`build` 段**:`optimize`/`policy_flags`/`module_dirs`/`include_dirs` 收敛进协议。

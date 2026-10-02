@@ -1390,6 +1390,17 @@ def extract_protocol(build_dir: Path | str, *,
     """
     build = Path(build_dir).resolve()
     proto = _read(build, tree_root, comment, project_root)
+    # RECORD where this came from, as observed.  `${TREE}` is the BUILD tree
+    # (see :func:`infer_tree_root`), and whether the build ran IN the source
+    # tree or beside it changes where every generated source lands — so a
+    # consumer must not re-derive it, and a caller must not override it with
+    # a guess (a `--tree-root` one level off silently re-roots thousands of
+    # generated sources).  The skill fills `capture`; the flow reads it.
+    tree = Path(tree_root).resolve() if tree_root else infer_tree_root(build)
+    proto.capture = {
+        'tree': str(tree),
+        'layout': 'in_source' if tree == build else 'out_of_source',
+    }
     if not verify:
         return proto
     _prove(proto, build, tree_root, work_root)

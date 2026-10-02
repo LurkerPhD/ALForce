@@ -74,10 +74,6 @@ def _src(text: str) -> str:
             "  integer  m, n, k, mwrsdd, mlrwrk\n"
             "  " + text + "\n"
             "end subroutine\n")
-
-
-@pytest.mark.parametrize("name,body,want,forbid", SHAPES,
-                         ids=[s[0] for s in SHAPES])
 def test_an_integer_reduction_keeps_the_integer_helper_when_nested(
         tmp_path, name, body, want, forbid):
     """INTEGER 的 MAX/MIN 在**任意嵌套**下都必须是 INTEGER 内建。"""

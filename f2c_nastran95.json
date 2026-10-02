@@ -1,12 +1,12 @@
 {
   "comment": "NASTRAN-95 Fortran-to-C++ project config",
-  "tree_root": "/home/lurker/deepf2c/build_nastran",
+  "tree_root": "build_nastran",
   "protocol": "build_nastran/protocol_fortran.json",
   "binary_name": "nastran",
   "driver_pair": "gfortran->g++",
   "object_rule": "stem",
   "cpp_root": "${TREE}/cpp_candidates",
-  "runtime_include": "/home/lurker/deepf2c/src",
+  "runtime_include": "src",
   "corpus_root": "benchmarks/NASTRAN-95/source",
   "policy_flags": [
     "-falign-functions=64",

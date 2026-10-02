@@ -48,8 +48,19 @@ def layout_from_config(cfg: dict, *, target_dir: Path,
     protocol = cfg['protocol']
     if isinstance(protocol, str):
         protocol = {'fortran': protocol}
-    runtime_include = cfg.get('runtime_include') or str(
-        Path(__file__).resolve().parents[2] / 'src')
+    # `runtime_include` may be declared relative to the config (the repo root)
+    # when this is reached without going through `config.load_config`.  Resolve
+    # it against the config dir so a generated build's `-I` is absolute.
+    _cfg_dir = Path(cfg.get('_config_dir') or cfg.get('_repo_root')
+                    or Path(__file__).resolve().parents[2])
+    _ri = cfg.get('runtime_include') or 'src'
+    if not Path(_ri).is_absolute():
+        _ri = str(_cfg_dir / _ri)
+    runtime_include = _ri
+    # Likewise `tree_root`: `protocol_tree` reads it, and a relative value
+    # would resolve every `${TREE}` against the cwd.
+    if cfg.get('tree_root') and not Path(cfg['tree_root']).is_absolute():
+        cfg = {**cfg, 'tree_root': str(_cfg_dir / cfg['tree_root'])}
 
     # Where the protocol's own `${TREE}` resolves.  Read through the same
     # function the front end uses (`src/build_plan.protocol_tree`), so the

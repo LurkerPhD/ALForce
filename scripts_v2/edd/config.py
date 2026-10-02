@@ -102,6 +102,16 @@ def load_config(config_path: Path, *,
     # latter a bare database the build cannot be produced from.
     if cfg.get('protocol'):
         cfg['protocol'] = resolve(cfg['protocol'])
+    # `tree_root` (the build tree) and `runtime_include` (the repo's src/) are
+    # declared RELATIVE to the config — which lives at the repo root — so the
+    # committed config carries no machine-specific path.  Resolved here, the
+    # one place every other path the corpus declares is resolved, so no reader
+    # downstream sees a relative one.  (`cpp_root` is NOT resolved here: it is
+    # `${TREE}`-anchored, and prefixing it with the config dir would corrupt
+    # the placeholder.)
+    for key in ('tree_root', 'runtime_include'):
+        if cfg.get(key):
+            cfg[key] = resolve(cfg[key])
     # `fc` is deliberately NOT defaulted here.  The front end is the only
     # place the compile database is parsed, and it answers `fc` from the
     # database's own compiler field before falling back to a default — so

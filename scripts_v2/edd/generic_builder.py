@@ -664,15 +664,25 @@ def main(argv: list[str] | None = None) -> int:
         cfg['corpus_root'] = str(args.project_root)
     if args.cpp_candidates is not None:
         cfg['cpp_root'] = str(args.cpp_candidates)
+    # Relative config paths resolve against the config's own dir (the repo
+    # root) — this offline CLI bypasses `config.load_config`, so it resolves
+    # them itself.  `runtime_include` defaults to the repo's src/, `tree_root`
+    # to the build dir; both must be absolute before a build is generated.
+    _cfg_dir = args.config.resolve().parent
+    _ri = cfg.get('runtime_include') or 'src'
+    if not Path(_ri).is_absolute():
+        _ri = str(_cfg_dir / _ri)
+    _tr = cfg.get('tree_root')
+    if _tr and not Path(_tr).is_absolute():
+        cfg['tree_root'] = str(_cfg_dir / _tr)
 
     layout = CorpusLayout(
         target_dir=args.build_dir,
-        config_dir=args.config.resolve().parent,
+        config_dir=_cfg_dir,
         protocol_fortran=cfg.get('protocol', 'protocol_fortran.json'),
         protocol_cpp=None,
         cpp_root=cfg.get('cpp_root', f'{TREE}/cpp_candidates'),
-        runtime_include=cfg.get('runtime_include')
-        or str(Path(__file__).resolve().parents[2]),
+        runtime_include=_ri,
         corpus_root=cfg.get('corpus_root', ''),
         # The tree the PROTOCOL's paths were recorded in — read through the
         # same function the front end uses, so this offline entry point

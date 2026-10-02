@@ -1,11 +1,11 @@
 {
   "comment": "Reference-LAPACK Fortran-to-C++ project config (deepf2c benchmark corpus). The compile database is the authority on members, trees and flags; nothing here restates it.",
-  "tree_root": "/home/lurker/deepf2c/build_lapack",
+  "tree_root": "build_lapack",
   "protocol": "build_lapack/protocol_fortran.json",
   "binary_name": "lapack",
   "driver_pair": "gfortran->g++",
   "cpp_root": "${TREE}/cpp_candidates",
-  "runtime_include": "/home/lurker/deepf2c/src",
+  "runtime_include": "src",
   "corpus_root": "benchmarks/lapack",
   "policy_flags": [
     "-falign-functions=64",

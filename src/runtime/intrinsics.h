@@ -1038,11 +1038,23 @@ inline void random_number(R& r) {
 
 // ETIME — gfortran extension, returns user+system CPU time
 // CALL ETIME(ARRAY, TOTIM) — ARRAY(1) = user, ARRAY(2) = system, TOTIM = total
-inline void etime(f2c_r4* array, f2c_r4* totim) {
+//
+// The width is the ACTUAL's declared kind, so the overload set is a template
+// rather than one pair of functions per kind.  Spelling them out for f2c_r4
+// alone left every other kind uncompilable: the i8 configuration passes
+// --int8 --real8, where a source's default REAL becomes an f2c_r8, and
+// ``T1 = ETIME(TARRAY)`` then emitted ``f2c::etime(double*)`` with no
+// candidate.  No r4-only test could see that (the one e2e case writes
+// ``real(kind=4)``, which stays f2c_r4 under --real8).  A template covers
+// every kind that can be emitted, which is the shape of the requirement.
+template <typename T,
+          typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+inline void etime(T* array, T* totim) {
     struct tms cpu;
     times(&cpu);
-    array[0] = static_cast<f2c_r4>(cpu.tms_utime) / static_cast<f2c_r4>(sysconf(_SC_CLK_TCK));
-    array[1] = static_cast<f2c_r4>(cpu.tms_stime) / static_cast<f2c_r4>(sysconf(_SC_CLK_TCK));
+    const T ticks = static_cast<T>(sysconf(_SC_CLK_TCK));
+    array[0] = static_cast<T>(cpu.tms_utime) / ticks;
+    array[1] = static_cast<T>(cpu.tms_stime) / ticks;
     *totim = array[0] + array[1];
 }
 
@@ -1052,8 +1064,10 @@ inline void etime(f2c_r4* array, f2c_r4* totim) {
 // one (LAPACK INSTALL/dsecnd_INT_ETIME.f, whose ``T1 = ETIME(TARRAY)``
 // previously emitted a call no overload accepted).  Delegating to the
 // subroutine keeps the two answers identical by construction.
-inline f2c_r4 etime(f2c_r4* array) {
-    f2c_r4 total;
+template <typename T,
+          typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+inline T etime(T* array) {
+    T total;
     etime(array, &total);
     return total;
 }

@@ -214,11 +214,15 @@ endif()
         "${F2C_PROJ_ROOT}/src/runtime/*.h")
     set(F2C_RUNTIME_HDRS "${F2C_RUNTIME_HDRS}" CACHE INTERNAL "")
 
-    # Pipeline Python scripts — every src/ .py (any change must re-run the
-    # converter; a partial GLOB here silently masks src/ fixes behind stale
-    # generated artifacts).  CONFIGURE_DEPENDS for the reason above.
+    # Pipeline Python scripts — every src/ .py AND every scripts_v2/ .py (any
+    # change must re-run the converter; a partial GLOB here silently masks a
+    # fix behind stale generated artifacts).  scripts_v2/ is included because
+    # the protocol machinery (build_plan/flat_cmake/private_protocol/...) and
+    # the pipeline entry point live there.  CONFIGURE_DEPENDS for the reason
+    # above.
     file(GLOB_RECURSE F2C_PIPELINE_DEPS CONFIGURE_DEPENDS
         "${F2C_PROJ_ROOT}/scripts_v2/run_pipeline.py"
+        "${F2C_PROJ_ROOT}/scripts_v2/*.py"
         "${F2C_PROJ_ROOT}/src/*.py")
     set(F2C_PIPELINE_DEPS "${F2C_PIPELINE_DEPS}" CACHE INTERNAL "")
 

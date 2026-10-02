@@ -39,7 +39,7 @@ def build_dependency_index(ctx):
     # Read the plan resolved at config load.  No fallback that re-scans: a
     # consumer able to rebuild this from the raw config is one that will
     # eventually disagree with the front end about it.
-    from src.build_plan import from_plan
+    from scripts_v2.build_plan import from_plan
     all_sources, stem_to_subdir = from_plan(ctx.cfg)
 
     cpp_candidates = getattr(ctx, 'cpp_candidates', None)
@@ -89,7 +89,7 @@ def _prune_units_the_corpus_does_not_own(ctx) -> None:
     stopped being the corpus's own.  The table is written back only when it
     changed, so a healthy corpus pays one comparison and no write.
     """
-    from src.build_plan import from_plan
+    from scripts_v2.build_plan import from_plan
     sources, stem_to_subdir = from_plan(ctx.cfg)
     owned = {f'{stem_to_subdir[s]}/{Path(s).name}' for s in sources}
     extra = [k for k in ctx.stem_status if k not in owned]

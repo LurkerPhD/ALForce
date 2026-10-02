@@ -34,7 +34,7 @@ import shlex
 import subprocess
 from pathlib import Path
 
-from src.private_protocol import TREE, CompileEntry, Product, Protocol
+from scripts_v2.private_protocol import TREE, CompileEntry, Product, Protocol
 
 from .extract import ExtractionError, Toolchain
 

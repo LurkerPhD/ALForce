@@ -82,8 +82,8 @@ def run(ctx, reset: bool = False, force: bool = False,
     cpp_candidates = ctx.cpp_candidates
     state_path = ctx.state_path
 
-    # Read the plan resolved at config load (see src.build_plan.resolve).
-    from src.build_plan import from_plan
+    # Read the plan resolved at config load (see scripts_v2.build_plan.resolve).
+    from scripts_v2.build_plan import from_plan
     log.action("Reading the resolved source plan ...", action=Action.INFO)
     all_sources, stem_to_subdir = from_plan(cfg)
     per_dir = {}

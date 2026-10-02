@@ -161,7 +161,7 @@ def generate_dummy_project(
     (cpp_dir / "_pipeline_done").touch()
 
     # The corpus's PRIVATE PROTOCOL: the one description the flow reads
-    # (src.build_plan).  The units to convert and the units the build
+    # (scripts_v2.build_plan).  The units to convert and the units the build
     # compiles come from the same artifact, which is what keeps them from
     # disagreeing.  One tree here, so `${TREE}` is its root.
     protocol = {

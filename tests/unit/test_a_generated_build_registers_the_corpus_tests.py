@@ -23,9 +23,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.flat_cmake import flat_cmake, reconcile_state
-from src.private_protocol import TREE, CompileEntry, Product, Protocol
-from src.protocol_variant import merge_variants
+from scripts_v2.flat_cmake import flat_cmake, reconcile_state
+from scripts_v2.private_protocol import TREE, CompileEntry, Product, Protocol
+from scripts_v2.protocol_variant import merge_variants
 
 
 def _proto(tests: list[dict]) -> Protocol:
@@ -116,7 +116,7 @@ def test_merging_the_two_variants_KEEPS_the_tests(tmp_path):
     behind, so the build registered nothing and the scope was silently the
     whole corpus again, neither failure naming the merge.
     """
-    from src.protocol_variant import to_cpp, Deployment
+    from scripts_v2.protocol_variant import to_cpp, Deployment
     f = _proto(_TESTS)
     dep = Deployment(tree=tmp_path / 't', cpp_root='/cc',
                      runtime_include='/src')

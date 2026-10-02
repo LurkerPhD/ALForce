@@ -21,7 +21,7 @@ import pytest
 
 from scripts_v2.edd import bench_suite
 from scripts_v2.edd.compare import lockstep
-from src.verification_plan import Golden, Run, Target, VerificationPlan
+from scripts_v2.verification_plan import Golden, Run, Target, VerificationPlan
 
 # ── a corpus invented in a tmpdir ─────────────────────────────
 

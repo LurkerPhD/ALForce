@@ -35,7 +35,7 @@ from pathlib import Path
 
 import pytest
 
-from src.private_protocol import TREE, Protocol, check_tree_invariant
+from scripts_v2.private_protocol import TREE, Protocol, check_tree_invariant
 
 pytestmark = pytest.mark.skipif(
     not (shutil.which('cmake') and shutil.which('ninja')),

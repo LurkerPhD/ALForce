@@ -47,7 +47,7 @@ def _find_src_file(cfg: dict, stem: str) -> str:
     """The source file a stem key names, for the error-to-test prompt.
 
     The plan is the answer.  A corpus is described by its private protocol
-    (:func:`src.build_plan.resolve`), and that one description also names the
+    (:func:`scripts_v2.build_plan.resolve`), and that one description also names the
     BUILD tree — so a corpus's generated mirrors are in the plan and were
     never in any directory scan.  Nothing walks a directory list here any
     more: a scan cannot say what the build compiles, and the plan already

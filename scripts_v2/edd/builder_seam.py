@@ -56,7 +56,7 @@ def layout_from_config(cfg: dict, *, target_dir: Path,
     # tree the mapping places a source in is the tree the converter wrote it
     # in — two derivations of this would be two answers, which is exactly
     # the defect this closes.
-    from src.build_plan import protocol_tree
+    from scripts_v2.build_plan import protocol_tree
     capture = protocol_tree(cfg)
 
     mode_flags = dict(DEFAULT_MODE_FLAGS)

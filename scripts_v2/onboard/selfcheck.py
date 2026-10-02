@@ -45,8 +45,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
 
-from src.flat_cmake import flat_cmake
-from src.private_protocol import Protocol, expand_tree
+from scripts_v2.flat_cmake import flat_cmake
+from scripts_v2.private_protocol import Protocol, expand_tree
 
 __all__ = ['CheckReport', 'SelfCheckError', 'self_check']
 

@@ -100,7 +100,7 @@ per-corpus builders it replaced (`build_lapack.py`, `build_mystran.py`,
 **Usage:** `python3 scripts_v2/edd/generic_builder.py [-b DIR] [-j N] [--clean] [--mode debug|release] [--f2c-state PATH]`
 | Key function | What it does |
 |-------------|--------------|
-| `_build_mixed(build_dir, f2c_state, jobs, fflags, cxxflags, clean, incremental, cpp_candidates_dir)` | Builds through `src/flat_cmake.py`: the stems whose state is PASS/WIP compile from their `.cpp` in `cpp_candidates/`, the rest from Fortran; produces the corpus's `binary_name`. |
+| `_build_mixed(build_dir, f2c_state, jobs, fflags, cxxflags, clean, incremental, cpp_candidates_dir)` | Builds through `scripts_v2/flat_cmake.py`: the stems whose state is PASS/WIP compile from their `.cpp` in `cpp_candidates/`, the rest from Fortran; produces the corpus's `binary_name`. |
 | `_build_fort(build_dir, ...)` | Pure Fortran build. |
 **Critical detail:** The build is generated from the protocol, so the set of compiled units is the corpus's declaration, not a directory scan.
 

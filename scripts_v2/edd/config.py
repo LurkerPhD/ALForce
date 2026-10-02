@@ -117,7 +117,7 @@ def load_config(config_path: Path, *,
     # the state keys, the dependency index, the emitter's placement — reads
     # the plan this adds, so nothing after this point parses the config JSON
     # or the compile database again.
-    from src.build_plan import resolve as resolve_plan
+    from scripts_v2.build_plan import resolve as resolve_plan
     return resolve_plan(cfg)
 
 
@@ -131,7 +131,7 @@ def ensure_plan(ctx) -> None:
     """
     if 'sources' in ctx.cfg:
         return
-    from src.build_plan import resolve as resolve_plan
+    from scripts_v2.build_plan import resolve as resolve_plan
     resolve_plan(ctx.cfg)
 
 

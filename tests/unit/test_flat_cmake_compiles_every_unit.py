@@ -28,7 +28,7 @@ from pathlib import Path
 
 import pytest
 
-from src.private_protocol import TREE, CompileEntry, Product, Protocol
+from scripts_v2.private_protocol import TREE, CompileEntry, Product, Protocol
 
 
 def _unit(stem: str, provides=(), uses=(), variant='fortran') -> CompileEntry:
@@ -82,7 +82,7 @@ def protocol():
 
 @pytest.fixture()
 def cmake_text(protocol, tmp_path) -> str:
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     out = flat_cmake(protocol, tree=tmp_path / 't',
                      runtime_include=str(tmp_path))
     return Path(out).read_text()
@@ -115,7 +115,7 @@ def test_it_joins_every_target_that_uses_its_module(cmake_text):
 
 def test_a_module_nothing_uses_is_still_compiled(protocol, tmp_path):
     """No consumer is not the same as no unit."""
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     proto = Protocol(
         compilation=[*protocol.compilation, _unit('lonely', provides=('x',))],
         products=protocol.products)
@@ -134,7 +134,7 @@ def test_an_orphan_is_not_compiled_into_a_target_that_does_not_need_it(
     would be a duplicate when it does have symbols, and it is the corpus's
     build layout being second-guessed when it does not.
     """
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     proto = Protocol(
         compilation=[*protocol.compilation,
                      _unit('other', provides=('other_mod',)),
@@ -153,7 +153,7 @@ def test_an_orphan_is_not_compiled_into_a_target_that_does_not_need_it(
 
 def test_the_source_variable_is_defined_once_per_stem(protocol, tmp_path):
     """Joining several targets must not redeclare the source."""
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     out = flat_cmake(protocol, tree=tmp_path / 't',
                      runtime_include=str(tmp_path))
     text = Path(out).read_text()

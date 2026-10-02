@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
-from src.private_protocol import (CompileEntry, Protocol, ProtocolError,
+from scripts_v2.private_protocol import (CompileEntry, Protocol, ProtocolError,
                                   expand_tree)
 
 #: The states that mean "this unit has been converted".
@@ -213,7 +213,7 @@ def _tail_key(text: str) -> str:
     so the whole path cannot be compared.  The basename is what both are
     guaranteed to share.
     """
-    from src.private_protocol import canonical_stem
+    from scripts_v2.private_protocol import canonical_stem
     return canonical_stem(text).rsplit('/', 1)[-1].lower()
 
 

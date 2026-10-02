@@ -66,7 +66,7 @@ def _target(plan, build_dir: Path, exe: Path | None) -> Path | None:
 
 def _plan_and_env(build_dir: Path, origin: Path | None,
                   exe: Path | None = None):
-    from src.verification_plan import VerificationPlan
+    from scripts_v2.verification_plan import VerificationPlan
     plan = VerificationPlan.load(build_dir / PLAN_NAME)
     cfg = {'target_dir': str(build_dir), 'tree_root': str(build_dir),
            'protocol': str(build_dir / 'protocol_fortran.json'),

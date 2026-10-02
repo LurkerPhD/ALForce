@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence, TypeVar
 
 from src.compile_commands import FileCompileFlags, parse_compile_commands
-from src.private_protocol import PROTOCOL_VERSION
+from scripts_v2.private_protocol import PROTOCOL_VERSION
 
 #: The built-in fallbacks, used when neither the caller nor a database says.
 DEFAULT_COMPILER = 'gfortran'
@@ -474,7 +474,7 @@ def _tree_expand(text: str, tree_root: Optional[Path | str]) -> str:
     for the same reason: a leftover placeholder is resolved as a RELATIVE
     path, so the answer is a plausible path that names nothing.
     """
-    from src.private_protocol import TREE, expand_tree
+    from scripts_v2.private_protocol import TREE, expand_tree
     if TREE not in text:
         return text
     if tree_root is None:

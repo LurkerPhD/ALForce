@@ -18,7 +18,7 @@ deterministically, from the Fortran one.
 
 **Why the mapping is a TABLE.**  A driver's option grammar is fixed and
 documented, so it is enumerable — and enumerable is exactly why it belongs
-in `src/data/driver_map/<from>-<to>.json` rather than in an if-chain.
+in `scripts_v2/data/driver_map/<from>-<to>.json` rather than in an if-chain.
 Several mappings are legitimate at once (`gfortran->g++`,
 `gfortran->clang++`, eventually `ifort->g++`), so the PAIR is the key and a
 second pair is a second FILE.  Hard-coded, one pair would be one compiler's
@@ -51,7 +51,7 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
-from src.private_protocol import (TREE, CompileEntry, Product, Protocol,
+from scripts_v2.private_protocol import (TREE, CompileEntry, Product, Protocol,
                                   ProtocolError, canonical_stem, expand_tree)
 
 __all__ = ['OBJECT_RULES', 'Deployment', 'Mapping', 'available_maps',

@@ -9,7 +9,7 @@ globals and nested closures (``_save`` / ``_fmt_stats``).
 import shutil
 from pathlib import Path
 
-from src.build_plan import instance_tree
+from scripts_v2.build_plan import instance_tree
 from . import builder_seam
 from . import config as cfg_mod
 from . import state as st

@@ -92,7 +92,7 @@ def _remove_stem_objects(build_curr: Path, key: str) -> None:
     swallowed it, so the step silently did nothing.
     """
     from .generic_builder import _stem_object_names
-    from src.private_protocol import canonical_stem
+    from scripts_v2.private_protocol import canonical_stem
     names = set(_stem_object_names(key)) | {f'{canonical_stem(Path(key).name)}.o'}
     for name in names:
         for f in build_curr.rglob(name):

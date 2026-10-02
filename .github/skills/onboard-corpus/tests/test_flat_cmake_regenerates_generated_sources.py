@@ -26,7 +26,7 @@ from pathlib import Path
 import pytest
 
 from scripts_v2.onboard.extract import extract_and_prove
-from src.private_protocol import TREE, expand_tree
+from scripts_v2.private_protocol import TREE, expand_tree
 
 pytestmark = pytest.mark.skipif(
     not (shutil.which('cmake') and shutil.which('ninja')),

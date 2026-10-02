@@ -892,7 +892,7 @@ literal. Do not relax timeouts or accept TIMEOUT/DIFF as "good enough."
 
 **Why the number moved off 129.** The acceptance moved from three per-corpus
 Python scripts to a data-driven plan (`build_<corpus>/verification_plan.json`,
-schema in `src/verification_plan.py`, one mechanism in
+schema in `scripts_v2/verification_plan.py`, one mechanism in
 `scripts_v2/edd/bench_suite.py`). The old scripts counted cases they could
 form a run for; the plan discovers every case the corpus declares
 (`verification/` minus `Archive` = 132) and REFUSES a case it cannot run

@@ -33,7 +33,7 @@ from pathlib import Path
 import pytest
 
 from src.compile_commands import parse_compile_commands
-from src.compile_facts import CompileFacts, build_compile_facts
+from scripts_v2.compile_facts import CompileFacts, build_compile_facts
 
 
 def _corpus(tmp_path: Path, names=('a.f', 'b.f')):
@@ -303,7 +303,7 @@ def test_pipeline_args_are_read_not_ignored(tmp_path):
     `False` for two corpora whose `pipeline_args` plainly say
     `--fno-automatic`.
     """
-    from src.compile_facts import facts_from_pipeline_args
+    from scripts_v2.compile_facts import facts_from_pipeline_args
 
     got = facts_from_pipeline_args(['--fc', 'ifort', '--fno-automatic',
                                     '--int8', '--finit-local-zero'])
@@ -312,7 +312,7 @@ def test_pipeline_args_are_read_not_ignored(tmp_path):
 
 
 def test_pipeline_args_read_as_nothing_when_there_are_none(tmp_path):
-    from src.compile_facts import facts_from_pipeline_args
+    from scripts_v2.compile_facts import facts_from_pipeline_args
     assert facts_from_pipeline_args([]) == {}
 
 
@@ -322,7 +322,7 @@ def test_a_flag_only_in_pipeline_args_reaches_the_facts(tmp_path):
     facts = build_compile_facts(
         sources,
         **{k: v for k, v in
-           __import__('src.compile_facts', fromlist=['x'])
+           __import__('scripts_v2.compile_facts', fromlist=['x'])
            .facts_from_pipeline_args(['--fno-automatic', '--int8']).items()
            if k in ('fno_automatic', 'int_width')})
     assert facts.for_file(src / 'a.f').fno_automatic is True
@@ -338,7 +338,7 @@ def _protocol(tmp_path: Path, src: Path, fc: str):
     plan is derived from a database the test owns — no corpus has to be
     present, and no corpus config is read.
     """
-    from src.private_protocol import TREE
+    from scripts_v2.private_protocol import TREE
     (tmp_path / 'gen').mkdir(parents=True, exist_ok=True)
     (tmp_path / 'gen' / 'made.f').write_text('      subroutine made\n      end\n')
     proto = {
@@ -378,7 +378,7 @@ def test_the_plan_and_the_pipeline_args_describe_one_build(
     config's own ``fc`` when ``pipeline_args`` does not name one, because that
     is the other channel the run reads.
     """
-    from src.build_plan import resolve
+    from scripts_v2.build_plan import resolve
 
     src, _ = _corpus(tmp_path)
     proto = _protocol(tmp_path, src, fc)

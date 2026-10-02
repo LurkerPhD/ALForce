@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from src.private_protocol import TREE, CompileEntry, Product, Protocol
+from scripts_v2.private_protocol import TREE, CompileEntry, Product, Protocol
 
 
 def _unit(stem: str, provides=(), uses=()) -> CompileEntry:
@@ -52,7 +52,7 @@ def _first_target_line(text: str) -> int:
 
 
 def test_the_module_dir_is_set_before_the_first_target(tmp_path):
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     out = flat_cmake(_protocol(), tree=tmp_path / 't',
                      runtime_include=str(tmp_path))
     text = Path(out).read_text()
@@ -63,7 +63,7 @@ def test_the_module_dir_is_set_before_the_first_target(tmp_path):
 
 def test_it_still_points_at_the_generators_own_bin_dir(tmp_path):
     """Early is not enough — it must be the directory this generator chose."""
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     out = flat_cmake(_protocol(), tree=tmp_path / 't',
                      runtime_include=str(tmp_path))
     text = Path(out).read_text()
@@ -75,7 +75,7 @@ def test_it_still_points_at_the_generators_own_bin_dir(tmp_path):
 
 def test_a_cpp_only_build_declares_no_module_directory(tmp_path):
     """No Fortran, no module directory: the `set()` is conditional for a reason."""
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     proto = Protocol(
         compilation=[CompileEntry(
             directory=TREE, command='c++ -c a.cpp', file=f'{TREE}/a.cpp',

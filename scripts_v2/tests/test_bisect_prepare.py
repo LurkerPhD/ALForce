@@ -36,7 +36,7 @@ def _ctx(tmp_path, monkeypatch):
         cpp_candidates = tmp_path / 'cpp_candidates'
         build_curr = tmp_path / 'curr'
         args = Args()
-        # A resolved plan, as the front end produces (src.build_plan): the
+        # A resolved plan, as the front end produces (scripts_v2.build_plan): the
         # downstream reads the plan and never the raw config, so a fixture
         # that hands over only 'source_dirs' is not a config any code past
         # the front end accepts.  This one describes a corpus with no
@@ -53,7 +53,7 @@ def _ctx(tmp_path, monkeypatch):
                     if v in ('PASS', 'WIP')}
 
     # No scan stub: scanning is the front end's job, and the fixture's cfg
-    # carries the plan it produced (see src.build_plan).
+    # carries the plan it produced (see scripts_v2.build_plan).
     cpp = tmp_path / 'cpp_candidates'
     cpp.mkdir(exist_ok=True)
     (cpp / 'placeholder.cpp').write_text('int x;')

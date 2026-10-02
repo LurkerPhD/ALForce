@@ -144,7 +144,7 @@ def load_project_config(config_path: Path) -> tuple[dict, Path]:
     cfg.setdefault('pipeline_args', [])
     # Resolve the corpus once, through the SAME resolver the EDD front end
     # uses — one plan, one answer, and nothing downstream re-derives it.
-    from src.build_plan import resolve as resolve_plan
+    from scripts_v2.build_plan import resolve as resolve_plan
     cfg = resolve_plan(cfg, project_dir)
     # The pipeline's discover step takes per-file flags from
     # `--compile-commands`; the protocol is where they live now.
@@ -162,7 +162,7 @@ def scan_sources(source_dirs: list[str]) -> list[Path]:
     Thin alias for the front-end scan, kept for callers that hold a bare
     ``source_dirs`` list rather than a resolved plan.
     """
-    from src.build_plan import scan_sources as _scan
+    from scripts_v2.build_plan import scan_sources as _scan
     return _scan(source_dirs)
 
 
@@ -171,7 +171,7 @@ def scan_sources_for_config(cfg: dict) -> list[Path]:
     plan = cfg.get('sources')
     if plan is not None:
         return list(plan)
-    from src.build_plan import resolve as resolve_plan
+    from scripts_v2.build_plan import resolve as resolve_plan
     return list(resolve_plan(dict(cfg)).get('sources', []))
 
 
@@ -180,13 +180,14 @@ def build_stem_map(sources: list[Path] | None = None,
     """``{source: output directory}`` — the plan's answer.
 
     Reads ``cfg['source_to_dir']`` when the corpus was resolved by
-    :func:`load_project_config` / :func:`src.build_plan.resolve`; a caller
+    :func:`load_project_config` / :func:`scripts_v2.build_plan.resolve`; a caller
     that only has a file list re-derives through the same rule rather than
     a second implementation of it.
     """
     if cfg is not None and 'source_to_dir' in cfg:
         return dict(cfg['source_to_dir'])
-    from src.output_layout import final_dirs, roots_from_config
+    from src.output_layout import final_dirs
+    from scripts_v2.build_plan import roots_from_config
     srcs = list(sources or [])
     return final_dirs(srcs, roots_from_config(cfg))
 

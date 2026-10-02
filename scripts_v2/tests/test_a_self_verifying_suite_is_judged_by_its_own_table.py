@@ -30,7 +30,7 @@ from pathlib import Path
 import pytest
 
 from scripts_v2.edd import bench_suite
-from src.verification_plan import Golden, Run, Target, VerificationPlan
+from scripts_v2.verification_plan import Golden, Run, Target, VerificationPlan
 
 #: The section-heading pattern, exactly as the corpus's own reader declares
 #: it.  The mechanism is given the PATTERN, never a list of names.

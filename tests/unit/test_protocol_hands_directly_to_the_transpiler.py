@@ -19,8 +19,8 @@ from pathlib import Path
 
 import pytest
 
-from src.compile_facts import CompileFacts, build_compile_facts
-from src.private_protocol import TREE, CompileEntry, Product, Protocol
+from scripts_v2.compile_facts import CompileFacts, build_compile_facts
+from scripts_v2.private_protocol import TREE, CompileEntry, Product, Protocol
 
 
 def _corpus(tmp_path: Path):

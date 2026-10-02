@@ -20,7 +20,7 @@ import gzip
 import json
 from pathlib import Path
 
-from src.private_protocol import Protocol
+from scripts_v2.private_protocol import Protocol
 
 
 def _proto() -> Protocol:
@@ -51,7 +51,7 @@ def test_the_gzipped_form_is_actually_compressed(tmp_path):
 def test_resolve_expands_the_committed_form(tmp_path):
     """The flow finds the tree through the expanded file, so it must appear."""
     import dataclasses
-    from src.build_plan import resolve
+    from scripts_v2.build_plan import resolve
 
     build = tmp_path / 'build_x'
     build.mkdir()
@@ -71,7 +71,7 @@ def test_resolve_expands_the_committed_form(tmp_path):
 def test_absent_protocol_names_BOTH_spellings(tmp_path):
     """A refusal that names only the raw path sends the reader after a file
     the checkout was never going to have."""
-    from src.build_plan import resolve
+    from scripts_v2.build_plan import resolve
     import pytest
 
     cfg = {'tree_root': str(tmp_path / 'nope'),

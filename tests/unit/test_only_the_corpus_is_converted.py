@@ -40,8 +40,8 @@ from pathlib import Path
 
 import pytest
 
-from src.build_plan import own_sources, resolve
-from src.private_protocol import TREE, CompileEntry, Product, Protocol
+from scripts_v2.build_plan import own_sources, resolve
+from scripts_v2.private_protocol import TREE, CompileEntry, Product, Protocol
 
 
 def _tree(tmp_path: Path):

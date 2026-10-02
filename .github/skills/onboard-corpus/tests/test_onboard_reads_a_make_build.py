@@ -37,7 +37,7 @@ from pathlib import Path
 
 import pytest
 
-from src.private_protocol import TREE, check_tree_invariant
+from scripts_v2.private_protocol import TREE, check_tree_invariant
 
 pytestmark = pytest.mark.skipif(not shutil.which('make'),
                                 reason='needs make')
@@ -228,7 +228,7 @@ def test_a_generated_source_travels_with_the_protocol(built):
     belongs to the placeholder; a unit's source outside it does not move and
     stays absolute, because a replay reads the very same file.
     """
-    from src.private_protocol import TREE
+    from scripts_v2.private_protocol import TREE
     proto = _protocol(built)
     for e in proto.compilation:
         inside = e.file.startswith(TREE)
@@ -248,7 +248,7 @@ def test_a_product_is_spelled_under_the_tree(built):
     writes the archive and the executables back into the capture tree.
     Measured on NASTRAN-95: all four products came out absolute.
     """
-    from src.private_protocol import TREE
+    from scripts_v2.private_protocol import TREE
     proto = _protocol(built)
     assert proto.products, 'the fixture links nothing'
     for p in proto.products:

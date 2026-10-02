@@ -44,7 +44,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / '.github' / 'skills' / 'convert' / 'scripts'))
 
-from src.private_protocol import TREE, expand_tree  # noqa: E402
+from scripts_v2.private_protocol import TREE, expand_tree  # noqa: E402
 from src.output_layout import _owning_root, assign_dirs  # noqa: E402
 
 
@@ -91,7 +91,7 @@ def _layered_corpus(tmp_path: Path):
 
 
 def _deployment(tmp_path: Path, cap: Path, protocol: Path):
-    from src.protocol_variant import Deployment
+    from scripts_v2.protocol_variant import Deployment
     return Deployment(
         tree=tmp_path / 'build',
         cpp_root=f'{TREE}/cpp_candidates',
@@ -110,7 +110,7 @@ def test_a_layered_root_survives_into_the_placement(tmp_path):
     tree owns nothing and falls back to the last component (two levels too
     high, ``EMG1/a.cpp``).
     """
-    from src.protocol_variant import converted_source_for
+    from scripts_v2.protocol_variant import converted_source_for
 
     cap, protocol = _layered_corpus(tmp_path)
     dep = _deployment(tmp_path, cap, protocol)
@@ -144,7 +144,7 @@ def test_a_source_and_its_roots_are_measured_in_one_space(tmp_path):
     root — which is SILENT, because ``assign_dirs`` has a documented
     fallback for exactly that case.
     """
-    from src.protocol_variant import _abs_source
+    from scripts_v2.protocol_variant import _abs_source
 
     cap, protocol = _layered_corpus(tmp_path)
     dep = _deployment(tmp_path, cap, protocol)
@@ -213,8 +213,8 @@ def test_the_build_and_the_converter_place_every_unit_the_same_way(path):
     compared per unit and not per basename (LAPACK's ``xerbla_64`` exists in
     twenty products, in different directories).
     """
-    from src.build_plan import protocol_tree, resolve
-    from src.protocol_variant import to_cpp
+    from scripts_v2.build_plan import protocol_tree, resolve
+    from scripts_v2.protocol_variant import to_cpp
 
     cfg = _config(path.name)
     if not _protocol_there(cfg):
@@ -273,7 +273,7 @@ def test_no_unit_of_a_protocol_corpus_falls_back_to_its_last_component(path):
     known root.  That is the right answer only when nothing says where its
     tree begins; for a corpus described by a protocol, something does.
     """
-    from src.protocol_variant import _abs_source
+    from scripts_v2.protocol_variant import _abs_source
 
     cfg = _config(path.name)
     if not _protocol_there(cfg):

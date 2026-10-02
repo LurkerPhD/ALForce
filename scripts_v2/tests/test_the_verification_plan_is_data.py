@@ -29,8 +29,8 @@ from pathlib import Path
 
 import pytest
 
-from src.private_protocol import TREE
-from src.verification_plan import (
+from scripts_v2.private_protocol import TREE
+from scripts_v2.verification_plan import (
     Golden,
     PlanError,
     Run,
@@ -452,7 +452,7 @@ def test_the_template_declares_EVERY_section():
     template.  Every section the mechanism reads must be present.
     """
     import dataclasses
-    from src.verification_plan import VerificationPlan
+    from scripts_v2.verification_plan import VerificationPlan
     tmpl = _template()
     missing = [f.name for f in dataclasses.fields(VerificationPlan)
                if f.name not in tmpl and f.name not in ('provenance', 'comment')]
@@ -511,7 +511,7 @@ def test_a_tree_target_is_found_from_EITHER_root(tmp_path):
     it.  Measured on the gate's LAPACK run.
     """
     from scripts_v2.edd import bench
-    from src.verification_plan import Golden, Run, Target
+    from scripts_v2.verification_plan import Golden, Run, Target
 
     # A corpus whose build system put its registrations under `curr/build`.
     (tmp_path / 'curr' / 'build').mkdir(parents=True)

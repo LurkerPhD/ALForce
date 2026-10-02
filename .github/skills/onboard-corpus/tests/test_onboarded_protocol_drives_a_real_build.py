@@ -36,7 +36,7 @@ import subprocess
 import pytest
 
 from scripts_v2.onboard.extract import extract_and_prove
-from src.private_protocol import TREE
+from scripts_v2.private_protocol import TREE
 from test_onboard_extracts_a_protocol_from_a_build import (_configure,
                                                           _make_corpus)
 

@@ -30,7 +30,7 @@ from pathlib import Path
 
 import pytest
 
-from src.private_protocol import TREE, CompileEntry, Product, Protocol
+from scripts_v2.private_protocol import TREE, CompileEntry, Product, Protocol
 
 
 def _unit(stem: str) -> CompileEntry:
@@ -74,7 +74,7 @@ def _link_lines(text: str) -> dict[str, list[str]]:
 
 
 def _render(checkout: Path, tmp_path: Path) -> str:
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     out = flat_cmake(_protocol(str(checkout / '3rd' / 'openblas' / 'lib'
                                    / 'libopenblas.so')),
                      tree=tmp_path / 't',
@@ -125,7 +125,7 @@ def test_a_checkout_without_the_blas_still_configures(tmp_path):
     """
     root = tmp_path / 'noblas'
     (root / 'src').mkdir(parents=True)
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     out = flat_cmake(_protocol(str(root / '3rd' / 'openblas' / 'lib'
                                    / 'libopenblas.so')),
                      tree=tmp_path / 't2', runtime_include=str(root / 'src'))

@@ -46,7 +46,7 @@ def load_plan(cfg: dict):
     path = plan_path(cfg)
     if not path.is_file() and not Path(str(path) + '.gz').is_file():
         return None
-    from src.verification_plan import VerificationPlan
+    from scripts_v2.verification_plan import VerificationPlan
     return VerificationPlan.load(path)
 
 
@@ -130,7 +130,7 @@ def protocol_tests(cfg: dict) -> list:
         path = Path(cfg.get('_config_dir', PROJECT_ROOT)) / path
     if not path.is_file() and not Path(str(path) + '.gz').is_file():
         return []
-    from src.private_protocol import Protocol
+    from scripts_v2.private_protocol import Protocol
     return list(Protocol.load(path).tests or [])
 
 

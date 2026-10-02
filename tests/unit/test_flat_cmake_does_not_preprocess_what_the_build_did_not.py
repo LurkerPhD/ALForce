@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from src.private_protocol import TREE, CompileEntry, Product, Protocol
+from scripts_v2.private_protocol import TREE, CompileEntry, Product, Protocol
 
 
 def _unit(stem: str, *, preprocess: str = '') -> CompileEntry:
@@ -39,7 +39,7 @@ def _protocol(preprocess: str = '') -> Protocol:
 
 
 def _text(proto: Protocol, tmp_path: Path) -> str:
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     out = flat_cmake(proto, tree=tmp_path / 't',
                      runtime_include=str(tmp_path))
     return Path(out).read_text()
@@ -79,7 +79,7 @@ def test_a_build_that_did_preprocess_keeps_it_on(tmp_path):
 
 def test_a_cpp_only_build_says_nothing_about_fortran_preprocessing(tmp_path):
     """No Fortran, no Fortran variable."""
-    from src.private_protocol import CompileEntry
+    from scripts_v2.private_protocol import CompileEntry
     proto = Protocol(
         compilation=[CompileEntry(
             directory=TREE, command='c++ -c a.cpp', file=f'{TREE}/a.cpp',

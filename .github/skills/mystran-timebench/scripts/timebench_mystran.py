@@ -50,7 +50,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 # 旧写法 import benchmark_mystran 的 read_deck_files/CASES_FILE/DECKS_ROOT ——
 # 那正是让那个脚本无法删除的原因:清单只存在于它的 Python 里。
 from scripts_v2.edd import bench_suite  # noqa: E402
-from src.verification_plan import VerificationPlan  # noqa: E402
+from scripts_v2.verification_plan import VerificationPlan  # noqa: E402
 DEFAULT_BUILD_DIR = PROJECT_ROOT / "build_mystran"
 STATE_FILE = DEFAULT_BUILD_DIR / "f2c_state.json"
 DEFAULT_MIXED = DEFAULT_BUILD_DIR / "curr" / "bin" / "mystran"

@@ -1,6 +1,6 @@
 """The corpus's protocol is the plan's one source, and it is resolved LATE.
 
-A corpus is described by its private protocol (``src.build_plan`` reads that
+A corpus is described by its private protocol (``scripts_v2.build_plan`` reads that
 and nothing else).  The protocol is captured from a reference build, so on a
 tree where it has not been committed it is not there yet — and that must not
 kill the flow at startup, before any step has run:

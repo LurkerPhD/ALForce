@@ -38,13 +38,13 @@ from pathlib import Path
 
 import pytest
 
-from src.private_protocol import TREE, CompileEntry, Product, Protocol
+from scripts_v2.private_protocol import TREE, CompileEntry, Product, Protocol
 
 DRIVERS = ('gfortran', 'g++', 'clang++')
 
 
 def _table_dir() -> Path:
-    return Path(__file__).resolve().parents[2] / 'src' / 'data' / 'driver_map'
+    return Path(__file__).resolve().parents[2] / 'scripts_v2' / 'data' / 'driver_map'
 
 
 @pytest.fixture()
@@ -100,7 +100,7 @@ def fortran_protocol(tmp_path: Path) -> Protocol:
 
 @pytest.fixture()
 def deployment(tmp_path: Path):
-    from src.protocol_variant import Deployment
+    from scripts_v2.protocol_variant import Deployment
     return Deployment(
         tree=tmp_path / 'tree',
         cpp_root=f'{TREE}/cpp',
@@ -111,7 +111,7 @@ def deployment(tmp_path: Path):
 
 @pytest.fixture()
 def mapping(fortran_protocol, deployment):
-    from src.protocol_variant import to_cpp
+    from scripts_v2.protocol_variant import to_cpp
     return to_cpp(fortran_protocol, 'gfortran->g++', deployment)
 
 
@@ -125,7 +125,7 @@ def test_every_driver_pair_is_a_file_not_a_branch():
     general mechanism rather than one compiler's habit wearing a general
     name.
     """
-    from src.protocol_variant import available_maps
+    from scripts_v2.protocol_variant import available_maps
     names = available_maps()
     assert 'gfortran->g++' in names
     assert 'gfortran->clang++' in names
@@ -141,7 +141,7 @@ def test_the_mappings_are_the_cross_product_of_two_driver_sets():
     is the SOURCE's (is the flag the Fortran side's?).  Split, a new driver
     costs one list.
     """
-    from src.protocol_variant import available_maps, driver_family
+    from scripts_v2.protocol_variant import available_maps, driver_family
     names = set(available_maps())
     sources = {'gfortran', 'ifort'}
     targets = {'g++', 'clang++', 'icpc'}
@@ -157,7 +157,7 @@ def test_the_mappings_are_the_cross_product_of_two_driver_sets():
 
 def test_ifort_maps_to_icpc():
     """The pair the three corpora's second compiler needs."""
-    from src.protocol_variant import Deployment, driver_family, to_cpp
+    from scripts_v2.protocol_variant import Deployment, driver_family, to_cpp
     import tempfile
     proto = Protocol(compilation=[CompileEntry(
         directory=TREE,
@@ -203,7 +203,7 @@ def test_each_table_declares_the_pair_it_maps():
 
 
 def _table_names():
-    from src.protocol_variant import available_maps
+    from scripts_v2.protocol_variant import available_maps
     return available_maps()
 
 
@@ -213,7 +213,7 @@ def test_the_table_is_what_decides_the_driver(tmp_path):
     This is the assertion a hard-coded pair cannot satisfy: it is the
     `to` field of the table that reaches the emitted command.
     """
-    from src.protocol_variant import Deployment, to_cpp
+    from scripts_v2.protocol_variant import Deployment, to_cpp
     src = tmp_path / 't' / 'src'
     src.mkdir(parents=True)
     proto = Protocol(compilation=[CompileEntry(
@@ -231,7 +231,7 @@ def test_the_table_is_what_decides_the_driver(tmp_path):
 
 def test_an_unknown_pair_is_refused_by_name(deployment, fortran_protocol):
     """Not a default, not a guess: an unknown pair names what is known."""
-    from src.protocol_variant import to_cpp
+    from scripts_v2.protocol_variant import to_cpp
     with pytest.raises(Exception) as exc:
         to_cpp(fortran_protocol, 'gfortran->msvc', deployment)
     msg = str(exc.value)
@@ -338,7 +338,7 @@ def test_the_mandatory_flags_come_last_so_a_corpus_cannot_override_them(
     A corpus whose policy says `-std=c++11` must not be able to select a
     standard the runtime does not compile under.
     """
-    from src.protocol_variant import Deployment, to_cpp
+    from scripts_v2.protocol_variant import Deployment, to_cpp
     dep = Deployment(tree=tmp_path / 't', cpp_root=f'{TREE}/cpp',
                      runtime_include=str(tmp_path),
                      policy_flags=('-std=c++11',))
@@ -365,7 +365,7 @@ def test_a_definition_from_the_preprocess_edge_reaches_the_cpp_command(
 
 def test_a_macro_the_preprocess_undefines_is_not_merged_back(tmp_path):
     """`-U` cancels `-D`; a merge that ignored that would reverse the decision."""
-    from src.protocol_variant import Deployment, to_cpp
+    from scripts_v2.protocol_variant import Deployment, to_cpp
     proto = Protocol(compilation=[CompileEntry(
         directory=f'{TREE}', command='gfortran -c src/a.f -DNDEBUG -UFOO',
         file=f'{TREE}/src/a.f', output=f'{TREE}/a.o', stem='src/a',
@@ -384,7 +384,7 @@ def test_an_object_is_named_by_the_declared_rule_not_a_convention(tmp_path):
     The two forms of a stem must not collide, or flipping one deletes or
     clobbers the other side's object.
     """
-    from src.protocol_variant import Deployment, to_cpp
+    from scripts_v2.protocol_variant import Deployment, to_cpp
     proto = Protocol(compilation=[CompileEntry(
         directory=f'{TREE}', command='gfortran -c src/a.f',
         file=f'{TREE}/src/a.f', output=f'{TREE}/a.o', stem='src/a',
@@ -398,7 +398,7 @@ def test_an_object_is_named_by_the_declared_rule_not_a_convention(tmp_path):
 
 def test_a_deployment_without_the_deployment_facts_is_refused(tmp_path):
     """The protocol cannot carry these, so a caller must state them."""
-    from src.protocol_variant import Deployment
+    from scripts_v2.protocol_variant import Deployment
     with pytest.raises(Exception):
         Deployment(tree=tmp_path, cpp_root='', runtime_include=str(tmp_path))
     with pytest.raises(Exception):
@@ -410,7 +410,7 @@ def test_a_deployment_without_the_deployment_facts_is_refused(tmp_path):
 
 def test_the_mapping_is_deterministic(fortran_protocol, deployment):
     """Same inputs, same bytes — a flip loop regenerates this constantly."""
-    from src.protocol_variant import to_cpp
+    from scripts_v2.protocol_variant import to_cpp
     a = to_cpp(fortran_protocol, 'gfortran->g++', deployment)
     b = to_cpp(fortran_protocol, 'gfortran->g++', deployment)
     assert a.protocol.to_json() == b.protocol.to_json()
@@ -425,8 +425,8 @@ def test_an_all_pass_state_now_reaches_every_stem(fortran_protocol, mapping):
     Fortran because there was no C++ entry to choose.  That is the failure
     this whole mapping exists to remove, so it is asserted directly.
     """
-    from src.flat_cmake import select
-    from src.protocol_variant import to_cpp
+    from scripts_v2.flat_cmake import select
+    from scripts_v2.protocol_variant import to_cpp
 
     fortran = select(fortran_protocol, {}, default='fortran')
     assert not fortran.missing
@@ -442,8 +442,8 @@ def test_an_all_pass_state_now_reaches_every_stem(fortran_protocol, mapping):
     # pairing it with the derived one instead of reporting every stem.
     state = {f'src/{s}.f': 'PASS'
              for s in ('main', 'alpha', 'beta', 'gamma', 'delta')}
-    from src.flat_cmake import _state_for_stems
-    from src.protocol_variant import merge_variants
+    from scripts_v2.flat_cmake import _state_for_stems
+    from scripts_v2.protocol_variant import merge_variants
     merged = merge_variants(fortran_protocol, mapping.protocol)
     chosen = select(merged, state, default='fortran')
     assert not chosen.missing, chosen.missing
@@ -455,7 +455,7 @@ def test_an_all_pass_state_now_reaches_every_stem(fortran_protocol, mapping):
 def test_merging_two_protocols_is_the_identity_on_either_alone(
         fortran_protocol, mapping):
     """Pairing is how a flip sees both forms; it must not invent entries."""
-    from src.protocol_variant import merge_variants
+    from scripts_v2.protocol_variant import merge_variants
     both = merge_variants(fortran_protocol, mapping.protocol)
     assert len(both.compilation) == (len(fortran_protocol.compilation)
                                      + len(mapping.protocol.compilation))
@@ -476,9 +476,9 @@ def test_a_stem_with_one_form_keeps_it_when_the_state_is_silent(
     243 diagnostics, and a diagnostic that fires on a healthy corpus is one
     nobody will read when it matters.
     """
-    from src.flat_cmake import select
-    from src.private_protocol import CompileEntry
-    from src.protocol_variant import merge_variants
+    from scripts_v2.flat_cmake import select
+    from scripts_v2.private_protocol import CompileEntry
+    from scripts_v2.protocol_variant import merge_variants
 
     native = CompileEntry(
         directory=f'{TREE}', command='cc -c src/native.c -o src/native.o',
@@ -506,7 +506,7 @@ def test_a_state_that_asks_for_a_form_that_does_not_exist_is_still_reported(
     has to stay loud for a stem the state NAMES and that has only the other
     form — which is precisely the shape that made 6794 diagnostics.
     """
-    from src.flat_cmake import select
+    from scripts_v2.flat_cmake import select
     state = {f'src/{s}.f': 'PASS'
              for s in ('main', 'alpha', 'beta', 'gamma', 'delta')}
     sel = select(fortran_protocol, state, default='fortran')
@@ -523,7 +523,7 @@ def test_the_flat_build_refuses_a_state_it_cannot_honour(
     state had been applied. Measured: 6794 diagnostics written and dropped.
     A caller that hands over a state it cannot honour must be told.
     """
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     state = {'src/main.f': 'PASS'}
     with pytest.raises(Exception) as exc:
         flat_cmake(fortran_protocol, state, tree=tmp_path / 't',
@@ -534,8 +534,8 @@ def test_the_flat_build_refuses_a_state_it_cannot_honour(
 def test_the_flat_build_accepts_a_honourable_state(fortran_protocol, mapping,
                                                    tmp_path):
     """The same call succeeds once both forms are supplied."""
-    from src.flat_cmake import flat_cmake
-    from src.protocol_variant import merge_variants
+    from scripts_v2.flat_cmake import flat_cmake
+    from scripts_v2.protocol_variant import merge_variants
     merged = merge_variants(fortran_protocol, mapping.protocol)
     out = flat_cmake(merged, {'src/main.f': 'PASS'}, tree=tmp_path / 't',
                      runtime_include=str(tmp_path))

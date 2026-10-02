@@ -21,7 +21,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from scripts_v2.edd import bench_suite
-from src.verification_plan import VerificationPlan
+from scripts_v2.verification_plan import VerificationPlan
 
 #: The corpus's own plan: where its section pattern and its floors live now.
 _REPO = Path(__file__).resolve().parents[2]

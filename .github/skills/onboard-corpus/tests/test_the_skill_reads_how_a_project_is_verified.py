@@ -30,7 +30,7 @@ from pathlib import Path
 import pytest
 
 from scripts_v2.onboard.extract import capture_verification
-from src.private_protocol import Product, Protocol
+from scripts_v2.private_protocol import Product, Protocol
 
 # ── the three declaration shapes, as fixtures ─────────────────
 
@@ -259,7 +259,7 @@ def test_a_directory_the_rule_cannot_explain_is_not_a_case(tmp_path):
 def test_every_captured_plan_is_EXECUTABLE(tmp_path, shape):
     """A captured plan goes straight to the runner, so it must be complete —
     and `problems()` is what decides that, not a hope."""
-    from src.verification_plan import VerificationPlan
+    from scripts_v2.verification_plan import VerificationPlan
     tree = _tree(tmp_path)
     if shape == 'registered':
         proto, proj = _proto(tests=[{'name': 't', 'command': ['x']}]), None

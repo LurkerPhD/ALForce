@@ -27,9 +27,9 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
 from src.output_layout import (  # noqa: E402
-    assign_dirs, final_dirs, roots_from_compile_commands, roots_from_config,
-    stem_key,
+    assign_dirs, final_dirs, roots_from_compile_commands, stem_key,
 )
+from scripts_v2.build_plan import roots_from_config  # noqa: E402
 
 
 # ── building a tree to assert on ──────────────────────────────────────────
@@ -303,9 +303,9 @@ def test_lapack_scans_every_participating_file(tmp_path):
     captured from.  No scan of the corpus can reach the mirror, so a member
     set that contains it cannot have come from a scan.
     """
-    from src.build_plan import resolve
+    from scripts_v2.build_plan import resolve
     from src.compile_commands import parse_compile_commands
-    from src.private_protocol import TREE
+    from scripts_v2.private_protocol import TREE
 
     tree = tmp_path / 'origin_release'
     corpus = tmp_path / 'benchmarks' / 'lapack'
@@ -439,7 +439,7 @@ def test_nothing_downstream_parses_the_config_or_the_database():
 
     FRONT_END = {
         # resolves the plan (the only place a config becomes data)
-        _P('src/build_plan.py'),
+        _P('scripts_v2/build_plan.py'),
         # the layout rule itself
         _P('src/output_layout.py'),
         # the database parser
@@ -447,7 +447,7 @@ def test_nothing_downstream_parses_the_config_or_the_database():
         # the front-end assembly of the run's compiler facts: it reads the
         # database in order to fold it together with the caller's flags, so
         # it is part of resolving, not a downstream re-derivation of it
-        _P('src/compile_facts.py'),
+        _P('scripts_v2/compile_facts.py'),
         # the CLI's own argument handling (--compile-commands with no paths)
         _P('src/pipeline.py'),
         # the standalone driver's loader

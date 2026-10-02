@@ -29,7 +29,7 @@ from pathlib import Path
 
 import pytest
 
-from src.private_protocol import TREE, CompileEntry, Product, Protocol
+from scripts_v2.private_protocol import TREE, CompileEntry, Product, Protocol
 
 
 def _unit(stem: str, src: Path, command: str, **kw) -> CompileEntry:
@@ -87,7 +87,7 @@ def _write(path: Path, text: str):
 # ── the generated file ────────────────────────────────────────
 
 def test_a_state_produces_one_cmakelists(tmp_path, corpus):
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     src, proto = corpus
     # `beta` USES `m_alpha`, so converting the PROVIDER first is a state
     # the loop cannot reach; converting the CONSUMER is the direction it
@@ -98,7 +98,7 @@ def test_a_state_produces_one_cmakelists(tmp_path, corpus):
 
 
 def test_it_says_it_is_generated_and_must_not_be_committed(tmp_path, corpus):
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     src, proto = corpus
     text = Path(flat_cmake(proto, {}, runtime_include=tmp_path, tree=tmp_path)).read_text()
     low = text.lower()
@@ -107,7 +107,7 @@ def test_it_says_it_is_generated_and_must_not_be_committed(tmp_path, corpus):
 
 def test_the_same_state_gives_the_same_bytes(tmp_path, corpus):
     """Determinism: a regenerated build must not churn for no reason."""
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     src, proto = corpus
     state = {'source/beta': 'PASS'}
     a = Path(flat_cmake(proto, dict(state), runtime_include=tmp_path,
@@ -122,7 +122,7 @@ def test_the_same_state_gives_the_same_bytes(tmp_path, corpus):
 # ── the flip ──────────────────────────────────────────────────
 
 def test_a_converted_unit_is_built_from_its_cpp(tmp_path, corpus):
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     src, proto = corpus
     text = Path(flat_cmake(proto, {'source/beta': 'PASS'}, runtime_include=tmp_path, tree=tmp_path)
                 ).read_text()
@@ -138,7 +138,7 @@ def test_the_link_line_follows_the_flip_without_being_edited(tmp_path, corpus):
     line still asks for it.  Recorded as a stem, the same archive definition
     serves both states.
     """
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     src, proto = corpus
     before = Path(flat_cmake(proto, {}, runtime_include=tmp_path, tree=tmp_path / 'b1')).read_text()
     after = Path(flat_cmake(proto, {'source/beta': 'PASS'},
@@ -162,7 +162,7 @@ def test_the_link_line_follows_the_flip_without_being_edited(tmp_path, corpus):
 
 def test_both_forms_do_not_collide_on_one_object_name(tmp_path, corpus):
     """Consecutive flips must not recompile what did not change."""
-    from src.flat_cmake import object_name_for
+    from scripts_v2.flat_cmake import object_name_for
     assert object_name_for('source/alpha', 'fortran') != \
         object_name_for('source/alpha', 'cpp')
 
@@ -176,7 +176,7 @@ def test_a_fortran_unit_that_uses_a_module_keeps_a_fortran_provider(tmp_path,
     Scheduling a consumer before its producer is the one state that cannot
     build at all — the Fortran unit would `use` a module nothing emits.
     """
-    from src.flat_cmake import closure_violations
+    from scripts_v2.flat_cmake import closure_violations
     src, proto = corpus
     bad = closure_violations(proto, {'source/alpha': 'PASS',
                                      'source/beta': 'TODO'})
@@ -189,13 +189,13 @@ def test_a_fortran_unit_that_uses_a_module_keeps_a_fortran_provider(tmp_path,
 # ── what the state table may say ──────────────────────────────
 
 def test_only_pass_and_wip_mean_converted(tmp_path, corpus):
-    from src.flat_cmake import CONVERTED_STATES
+    from scripts_v2.flat_cmake import CONVERTED_STATES
     assert set(CONVERTED_STATES) == {'PASS', 'WIP'}
 
 
 def test_a_stem_the_state_does_not_mention_keeps_its_fortran_form(tmp_path,
                                                                   corpus):
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     src, proto = corpus
     text = Path(flat_cmake(proto, {}, runtime_include=tmp_path, tree=tmp_path)).read_text()
     assert 'alpha.f' in text and 'alpha.cpp' not in text
@@ -208,7 +208,7 @@ def test_the_tree_placeholder_is_expanded_before_it_reaches_cmake(tmp_path,
     CMake spells its own variables `${...}`, so a leftover placeholder does
     not fail loudly — every path silently loses its root.
     """
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     src, proto = corpus
     text = Path(flat_cmake(proto, {}, runtime_include=tmp_path, tree=tmp_path)).read_text()
     assert TREE not in text
@@ -225,7 +225,7 @@ def test_a_flag_with_no_operand_is_not_thereby_meaningless():
     MYSTRAN: every one of its 3,349 units came back without `-fno-automatic`,
     which decides whether an uninitialised local is static.
     """
-    from src.flat_cmake import flags_from_command
+    from scripts_v2.flat_cmake import flags_from_command
     cmd = ('gfortran -I/tmp/i -Wall -fno-automatic -fno-range-check -O3 '
            '-fallow-argument-mismatch -J/tmp/mod -fpreprocessed -c '
            '/tmp/x/a.f90 -o a.o')
@@ -253,7 +253,7 @@ def test_a_state_that_strands_a_module_is_demoted_with_a_warning(tmp_path):
     that flips units one at a time; the rule belongs where the two inputs
     meet.
     """
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     src = tmp_path / 's'
     src.mkdir()
     for n in ('alpha.f', 'alpha.cpp', 'main.f'):
@@ -292,7 +292,7 @@ def test_the_state_the_loop_can_actually_reach_is_accepted(tmp_path):
     already gone; the state that results is the closed one, and refusing it
     would make the loop unable to proceed at all.
     """
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     src = tmp_path / 's'
     src.mkdir()
     for n in ('alpha.f', 'alpha.cpp', 'main.f', 'main.cpp'):
@@ -325,7 +325,7 @@ def test_a_converted_unit_using_a_module_nothing_provides_is_not_a_violation(
     its provider.  A converted unit that used to `use` something is fine —
     and `to_cpp` clears `uses` for exactly this reason.
     """
-    from src.flat_cmake import flat_cmake
+    from scripts_v2.flat_cmake import flat_cmake
     src = tmp_path / 's'
     src.mkdir()
     for n in ('alpha.f', 'alpha.cpp'):
@@ -354,7 +354,7 @@ def test_reconcile_state_reports_what_it_demoted(tmp_path):
     demotes it again — a warning that fires every cycle is a warning nobody
     reads.
     """
-    from src.flat_cmake import reconcile_state
+    from scripts_v2.flat_cmake import reconcile_state
     src = tmp_path / 's'
     src.mkdir()
     for n in ('alpha.f', 'alpha.cpp', 'main.f'):
@@ -378,7 +378,7 @@ def test_reconcile_state_reports_what_it_demoted(tmp_path):
 
 def test_reconcile_state_leaves_a_reachable_state_alone(tmp_path):
     """No violations, no demotions, no messages — silence means silence."""
-    from src.flat_cmake import reconcile_state
+    from scripts_v2.flat_cmake import reconcile_state
     src = tmp_path / 's'
     src.mkdir()
     for n in ('alpha.f', 'main.f'):
@@ -404,7 +404,7 @@ def test_reconcile_state_reaches_a_fixed_point(tmp_path):
     step later, and the harder one to see because the first pass looked like
     it worked.
     """
-    from src.flat_cmake import reconcile_state
+    from scripts_v2.flat_cmake import reconcile_state
     src = tmp_path / 's'
     src.mkdir()
     for n in ('a.f', 'a.cpp', 'b.f', 'b.cpp', 'c.f'):

@@ -36,7 +36,7 @@ def _mini_protocol(tmp_path: Path) -> tuple[Path, Path]:
     entries are the pair whose resolution the layout rule depends on: one
     spelled with ``${TREE}``, one relative to the entry's own directory.
     """
-    from src.private_protocol import TREE
+    from scripts_v2.private_protocol import TREE
     tree = tmp_path
     (tree / 'gen').mkdir(parents=True, exist_ok=True)
     (tree / 'src').mkdir(exist_ok=True)
@@ -74,8 +74,8 @@ def test_a_relative_tree_root_names_nothing_real(tmp_path):
     resolvable root is refused again at the reader.  Both are asserted from a
     config this test writes, so no corpus has to be present.
     """
-    from src.build_plan import capture_tree
-    from src.output_layout import roots_from_config
+    from scripts_v2.build_plan import capture_tree
+    from scripts_v2.build_plan import roots_from_config
 
     src = tmp_path / 'source'
     src.mkdir()
@@ -132,13 +132,13 @@ def test_the_converter_roots_come_from_the_protocol(tmp_path):
     pp, tree = _mini_protocol(tmp_path)
     cfg = {'protocol': str(pp), 'tree_root': str(tree)}
 
-    from src.output_layout import roots_from_config
+    from scripts_v2.build_plan import roots_from_config
     roots = roots_from_config(cfg) or []
     assert roots, 'the protocol implies no tree root at all'
     # Every root is resolved UNDER the declared tree, not left as the
     # placeholder — a root still spelling `${TREE}` is the silent failure
     # this rule exists to prevent.
-    from src.private_protocol import TREE
+    from scripts_v2.private_protocol import TREE
     for r in roots:
         assert TREE not in str(r), f'root still a placeholder: {r}'
         assert str(r).startswith(str(tree)), (

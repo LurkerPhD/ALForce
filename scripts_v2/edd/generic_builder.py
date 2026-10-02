@@ -9,14 +9,14 @@ include).  Nothing is imported from the corpus's directory.
 That replaces three per-corpus modules that implemented one idea three
 times.  The idea: a state table says which form each unit takes; the two
 protocols say what those forms ARE (the C++ one DERIVED, not read); and the
-pair produces one flat ``CMakeLists.txt`` (:mod:`src.flat_cmake`).  This
+pair produces one flat ``CMakeLists.txt`` (:mod:`scripts_v2.flat_cmake`).  This
 module is the adapter that puts that idea behind the interface the flow
 already calls.
 
 Why the C++ protocol is derived: it is not a fact about the corpus.  It is
 the same build with a different driver, so it is a pure function of the
 Fortran protocol plus the declared driver pair — see
-:mod:`src.protocol_variant`, where the mapping is a table.
+:mod:`scripts_v2.protocol_variant`, where the mapping is a table.
 """
 
 from __future__ import annotations
@@ -29,9 +29,9 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from src.flat_cmake import CONVERTED_STATES, flat_cmake, select
-from src.protocol_variant import merge_variants
-from src.private_protocol import Protocol, ProtocolError, TREE, expand_tree
+from scripts_v2.flat_cmake import CONVERTED_STATES, flat_cmake, select
+from scripts_v2.protocol_variant import merge_variants
+from scripts_v2.private_protocol import Protocol, ProtocolError, TREE, expand_tree
 
 __all__ = ['CorpusLayout', 'GenericBuilder', 'BuildResult',
            'DEFAULT_MODE_FLAGS']
@@ -95,7 +95,7 @@ class CorpusLayout:
     #: (LAPACK's ``_64`` mirrors); each file keeps its path below ITS OWN.
     corpus_root: str = ''
     #: Which driver mapping the flip goes through — a KEY into
-    #: ``src/data/driver_map/pairs/``, so a third compiler is a third table
+    #: ``scripts_v2/data/driver_map/pairs/``, so a third compiler is a third table
     #: rather than a third branch.
     driver_pair: str = 'gfortran->g++'
     #: Declared per-mode ``(fflags, cxxflags)``.  Corpus policy.
@@ -174,7 +174,7 @@ class CorpusLayout:
 
     def deployment(self, tree: Path):
         """The facts the protocol cannot carry, as :class:`Deployment`."""
-        from src.protocol_variant import Deployment
+        from scripts_v2.protocol_variant import Deployment
         return Deployment(
             tree=Path(tree), cpp_root=self.cpp_root,
             runtime_include=self.runtime_include,
@@ -202,7 +202,7 @@ def _tail_key(text: str) -> str:
     producers do not agree on case (a plan yields ``.F90`` where the source
     is ``.f90``).
     """
-    from src.private_protocol import canonical_stem
+    from scripts_v2.private_protocol import canonical_stem
     return canonical_stem(text).rsplit('/', 1)[-1].lower()
 
 
@@ -265,7 +265,7 @@ def _stem_object_names(stem: str) -> tuple[str, ...]:
     on a spelling.  A make build emits ``<stem>.o`` for both variants, so the
     bare name has to be considered.
     """
-    from src.private_protocol import canonical_stem
+    from scripts_v2.private_protocol import canonical_stem
     base = canonical_stem(Path(stem).name)
     return (f'{base}.cpp.o', f'{base}.o')
 
@@ -278,7 +278,7 @@ def _fortran_objects(stem: str) -> tuple[str, ...]:
     strands the Fortran object — which makes the conversions-on-disk check
     answer on a file nothing will rebuild.
     """
-    from src.private_protocol import canonical_stem
+    from scripts_v2.private_protocol import canonical_stem
     base = canonical_stem(Path(stem).name)
     return (f'{base}.f.o', f'{base}.f90.o', f'{base}.F.o', f'{base}.F90.o',
             f'{base}.for.o', f'{base}.f77.o')
@@ -406,7 +406,7 @@ class GenericBuilder:
         No build.  ``_regenerate_makefiles`` and both build paths call this,
         so the selection is expressed in exactly one place.
         """
-        from src.flat_cmake import reconcile_state
+        from scripts_v2.flat_cmake import reconcile_state
 
         build_dir = Path(build_dir).resolve()
         # The WRITER creates its own directory: `_regenerate_makefiles` is
@@ -589,7 +589,7 @@ class GenericBuilder:
 
     def _derive_cpp(self, build_dir: Path, fortran: Protocol) -> Protocol:
         """The C++ protocol of the same build, through the declared pair."""
-        from src.protocol_variant import to_cpp
+        from scripts_v2.protocol_variant import to_cpp
         mapping = to_cpp(fortran, self.layout.driver_pair,
                          self.layout.deployment(build_dir))
         return mapping.protocol
@@ -624,7 +624,7 @@ def _capture_tree(cfg: dict):
     falls back to the single-tree behaviour.
     """
     try:
-        from src.build_plan import protocol_tree
+        from scripts_v2.build_plan import protocol_tree
         return protocol_tree(cfg)
     except Exception:
         return None

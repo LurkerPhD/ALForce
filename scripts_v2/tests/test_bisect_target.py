@@ -32,7 +32,7 @@ def _ctx(tmp_path, monkeypatch, states=None, bfs=False,
         target_dir = tmp_path
         state_path = tmp_path / 'f2c_state.json'
         args = Args()
-        # A resolved plan, as the front end produces (src.build_plan): the
+        # A resolved plan, as the front end produces (scripts_v2.build_plan): the
         # downstream reads the plan and never the raw config, so a fixture
         # that hands over only 'source_dirs' is not a config any code past
         # the front end accepts.  Tests that need sources assign them here.
@@ -315,7 +315,7 @@ def test_prepare_records_line_counts_and_orders_layer(tmp_path, monkeypatch):
         state_path = tmp_path / 'f2c_state.json'
         cpp_candidates = tmp_path / 'cpp_candidates'
         args = Args()
-        # A resolved plan, as the front end produces (src.build_plan): the
+        # A resolved plan, as the front end produces (scripts_v2.build_plan): the
         # downstream reads the plan and never the raw config, so a fixture
         # that hands over only 'source_dirs' is not a config any code past
         # the front end accepts.  Tests that need sources assign them here.

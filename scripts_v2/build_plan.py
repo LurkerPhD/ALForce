@@ -23,7 +23,7 @@ from pathlib import Path
 
 from src.compile_commands import FileCompileFlags, parse_compile_commands
 from src.output_layout import final_dirs, roots_from_compile_commands
-from src.private_protocol import TREE, Protocol
+from scripts_v2.private_protocol import TREE, Protocol
 
 #: The instances the flow keeps under one corpus root.  `origin_<mode>` is
 #: the corpus's own build — the baseline everything is compared against —
@@ -104,6 +104,27 @@ def protocol_tree(cfg: dict) -> Path | None:
     """
     return capture_tree(cfg) or (Path(cfg['tree_root'])
                                  if cfg.get('tree_root') else None)
+
+
+def roots_from_config(cfg: dict | None) -> list[Path] | None:
+    """The tree roots for a corpus config, or ``None``.
+
+    Answered from the corpus's private PROTOCOL alone — it is the authority
+    on which trees exist and where they begin, because it was captured from
+    the build.  A ``source_dirs`` scan cannot see the build tree at all, so
+    it was never a substitute; it used to stand here as a fallback, and the
+    fallback is what let the converter and the builder disagree.
+
+    Lives here (not in ``output_layout``) because it is the protocol that
+    answers it: ``protocol_tree`` is this module's, and a layer-1 module must
+    not reach into layer 2 to borrow it.
+    """
+    if not cfg:
+        return None
+    proto = cfg.get('protocol')
+    if not proto:
+        return None
+    return roots_from_compile_commands(proto, tree_root=protocol_tree(cfg))
 
 
 def own_sources(proto: 'Protocol', sources: list[Any]) -> list[Any]:
@@ -255,7 +276,7 @@ def resolve(cfg: dict, project_dir: Path | None = None) -> dict:
     # reads, assembled once here from the database and the config's own
     # loose flags -- instead of a `{path: flags}` dict built beside it, which
     # is how the plan and the pipeline could describe one source two ways.
-    from src.compile_facts import build_compile_facts, facts_from_pipeline_args
+    from scripts_v2.compile_facts import build_compile_facts, facts_from_pipeline_args
     # The corpus's own two spellings, merged.  `pipeline_args` is a real
     # channel (convert_project appends it to the run_pipeline command), so a
     # fact stated only there must be read from there -- reading a
@@ -310,7 +331,7 @@ def from_plan(cfg: dict) -> tuple[list[Path], dict[Path, str]]:
     if missing:
         raise ValueError(
             f"config was not resolved (missing {', '.join(missing)}); call "
-            f"src.build_plan.resolve(cfg) at load time — code past the "
+            f"scripts_v2.build_plan.resolve(cfg) at load time — code past the "
             f"front end reads the plan, never the raw config")
     return list(cfg['sources']), dict(cfg['source_to_dir'])
 

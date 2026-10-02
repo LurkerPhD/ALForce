@@ -27,7 +27,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from scripts_v2.onboard.extract import gitmodules_paths, own_roots_for
-from src.private_protocol import TREE, CompileEntry, Protocol
+from scripts_v2.private_protocol import TREE, CompileEntry, Protocol
 
 
 def _corpus(tmp_path: Path, vendored: tuple[str, ...]):

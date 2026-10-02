@@ -128,8 +128,10 @@ are now DATA in the corpus's own plan.
 crash.  Callers that branch on the status — `isolate_stem_check.py`,
 `build_nastran_manual.sh` — rely on this.
 
-**The plan it reads** — `build_<corpus>/verification_plan.json` (committed
-gzipped, expanded on load):
+**The plan it reads** — `build_<corpus>/verification_plan.json` (a local
+onboarding artifact, produced by the `onboard-corpus` skill; not committed —
+it embeds the capturing machine's absolute paths and is regenerated per
+machine):
 
 | Field | Meaning |
 |-------|---------|

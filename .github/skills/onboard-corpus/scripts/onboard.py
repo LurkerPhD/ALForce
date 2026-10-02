@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-"""Onboard a Fortran corpus: read a protocol out of its own build.
+"""Onboard a Fortran corpus: read a protocol AND an acceptance plan out of
+its own build, and prove both.
 
 The mechanical half of the `onboard-corpus` skill, and the ONLY place a
 corpus's build system is ever inspected.  It runs once per corpus; after it,
 the flow owns the corpus's build entirely and nothing here is looked at
 again.
+
+It produces two artifacts, each self-verified before it is written:
+
+* the build protocol (``extract_protocol``) -- proven by rebuilding from it;
+* the acceptance plan (``capture_verification``) -- proven by
+  ``problems()`` (refuses a vacuous plan) and by running the plan on the
+  reference build (``bench_cli``).
 
 Two things it refuses to do:
 
@@ -34,7 +42,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from scripts_v2.onboard.extract import (  # noqa: E402
-    ExtractionError, extract_protocol,
+    ExtractionError, capture_verification, extract_protocol,
 )
 
 
@@ -54,6 +62,19 @@ def _parse(argv):
     ap.add_argument('--config', default=None,
                     help='corpus config to MERGE the protocol path into')
     ap.add_argument('--comment', default='')
+    ap.add_argument('--declaration', default=None,
+                    help='the file where the corpus states its comparison '
+                         'rules (volatile lines, numeric slack).  Passed IN '
+                         'rather than searched for: a search that widened '
+                         'until it found something would find a neighbour\'s.')
+    ap.add_argument('--facts', default=None,
+                    help='JSON of facts the corpus declares that its tree '
+                         'does not state machine-readably (restart chains, '
+                         'preparation, artifact suffixes).')
+    ap.add_argument('--skip-plan', action='store_true',
+                    help='capture ONLY the build protocol.  For a corpus that '
+                         'declares no acceptance yet; the flow then has no '
+                         'plan to run it against.')
     ap.add_argument('--project-root', default=None,
                     help="the project's own checkout, when it is not the "
                          "build tree's neighbour.  Read to learn which "
@@ -103,6 +124,11 @@ def main(argv=None) -> int:
     proto.save(out)
     print(f'wrote {out}')
 
+    if not args.skip_plan:
+        rc = _capture_and_prove_plan(proto, tree, root, args)
+        if rc:
+            return rc
+
     if args.config:
         cfg_path = Path(args.config)
         cfg: dict = {}
@@ -118,6 +144,77 @@ def main(argv=None) -> int:
         print(f'merged into {cfg_path}')
 
     return 0
+
+
+def _capture_and_prove_plan(proto, build: Path, root: Path, args) -> int:
+    """Capture the corpus's acceptance plan, and PROVE it is not vacuous.
+
+    The build half is proven by ``extract_protocol`` (it rebuilds from the
+    protocol).  The acceptance half has its own two checks, because a plan can
+    be well formed and still judge nothing:
+
+    * ``VerificationPlan.problems()`` REFUSES a plan that could produce a
+      verdict with nothing behind it — no minimum, a process run that names
+      no input, a golden of ``none`` with no stamp.
+    * the plan is RUN against the reference (``bench_cli``'s exit status is
+      the verdict).  A plan that does not pass on the corpus's own build does
+      not judge the corpus.  When the reference is not runnable the run is
+      reported as NOT DONE, never as passed.
+    """
+    from scripts_v2.verification_plan import VerificationPlan
+
+    try:
+        data = capture_verification(proto, build, root,
+                                    project_root=args.project_root or None,
+                                    declaration=args.declaration,
+                                    facts=args.facts)
+    except (ValueError, ExtractionError) as exc:
+        print(f'REFUSED: no acceptance plan: {exc}', file=sys.stderr)
+        print('A corpus that declares no way to verify a run cannot be driven '
+              'by the flow.  (--skip-plan writes only the build protocol.)',
+              file=sys.stderr)
+        return 1
+
+    plan = VerificationPlan.from_json(data)
+    problems = plan.problems()
+    if problems:
+        print(f'REFUSED: the verification plan has {len(problems)} problem(s):',
+              file=sys.stderr)
+        for w in problems[:20]:
+            print(f'  - {w}', file=sys.stderr)
+        return 1
+
+    plan_path = root / 'verification_plan.json'
+    plan.save(plan_path)
+    print(f'wrote {plan_path}')
+    return _run_plan_against_reference(plan_path, build)
+
+
+def _run_plan_against_reference(plan_path: Path, build: Path) -> int:
+    """Run the freshly captured plan on the reference build.
+
+    ``bench_cli``'s exit status is the plan's verdict: 0 when the plan's own
+    summary is met.  A non-zero verdict REFUSES the plan — it does not judge
+    the corpus it was captured from.  A reference that cannot be run at all
+    (not built or not benchmarked) is reported as NOT verified, which is not
+    a pass.
+    """
+    from scripts_v2.edd import bench_cli
+
+    print(f'self-verifying the plan on the reference ({build}) ...')
+    try:
+        rc = bench_cli.main([str(build)])
+    except Exception as exc:  # noqa: BLE001 — report, never crash onboarding
+        print(f'  the plan could NOT run on the reference: {exc}',
+              file=sys.stderr)
+        print('  NOT self-verified — build and benchmark the corpus, then '
+              're-run onboarding.', file=sys.stderr)
+        return 1
+    if rc == 0:
+        print('  plan verdict on the reference: PASS')
+        return 0
+    print(f'  plan verdict on the reference: FAIL (exit {rc})', file=sys.stderr)
+    return 1
 
 
 if __name__ == '__main__':

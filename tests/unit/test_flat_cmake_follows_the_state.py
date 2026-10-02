@@ -426,3 +426,30 @@ def test_reconcile_state_reaches_a_fixed_point(tmp_path):
     # Both have to come back: converting `b` strands `c`, and once `b` is
     # back, converting `a` strands `b`.
     assert set(r.demoted) == {'source/a', 'source/b'}, r.demoted
+
+
+def test_the_preprocess_intermediate_is_not_kept_as_a_flag():
+    """The compiled PREPROCESS INTERMEDIATE is the unit's source, not a flag.
+
+    CMake compiles a scanned Fortran source in two steps: it preprocesses
+    `la_xisnan.F90` into `la_xisnan-pp.f90` and compiles THAT.  The flags
+    extractor drops the intermediate by comparing it to the unit's own source
+    name — but CMake LOWERCASES the extension, so a `.F90` source's
+    intermediate is `-pp.f90`.  A case-sensitive comparison missed it, the
+    path stayed in the flag list, and it reached the compiler as a
+    COMPILE_OPTION: a second input file.  Measured on a real corpus:
+    `gfortran: fatal error: cannot specify '-o' with '-c' ... with multiple
+    files`, and nothing replayed.
+    """
+    from scripts_v2.flat_cmake import flags_from_command
+
+    cmd = ('/usr/bin/gfortran -cpp -I/tree/src -J/tree/bin/mod -fPIC -O2 '
+           '-DNDEBUG -frecursive '
+           'CMakeFiles/_prod_1.dir/src/la_xisnan-pp.f90 '
+           '-c -o CMakeFiles/_prod_1.dir/src/la_xisnan.o')
+    flags = flags_from_command(cmd, '/src/la_xisnan.F90')
+
+    assert not any('la_xisnan-pp' in f for f in flags), flags
+    # The real flags survive; only the intermediate and the structural parts go.
+    assert '-O2' in flags and '-DNDEBUG' in flags and '-frecursive' in flags
+    assert '-c' not in flags and '-o' not in flags

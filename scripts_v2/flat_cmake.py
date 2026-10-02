@@ -1028,8 +1028,18 @@ def flags_from_command(command: str, source: str) -> list[str]:
         # this build compiled INSTEAD of it.  That third one is the one a
         # string compare against the source cannot catch, and it is a file
         # no other build has.
-        if (tok == src_abs or tok == src_name or src_name in Path(tok).name
-                or Path(tok).name.endswith('-pp' + Path(src_name).suffix)):
+        #
+        # The intermediate's EXTENSION is lowercased (CMake turns
+        # `la_xisnan.F90` into `la_xisnan-pp.f90`), so the match is on the
+        # stem and case-insensitive.  A case-sensitive `-pp.F90` comparison
+        # missed it, the path stayed in the flag list, and it reached the
+        # compiler as a COMPILE_OPTION — a second input file.  Measured:
+        # `gfortran: fatal error: cannot specify '-o' with '-c', '-S' or '-E'
+        # with multiple files`, and the whole corpus failed to replay.
+        pname = Path(tok).name
+        if (tok == src_abs or tok == src_name or src_name in pname
+                or pname.lower().startswith(
+                    Path(src_name).stem.lower() + '-pp')):
             i += 1
             continue
         out.append(tok)

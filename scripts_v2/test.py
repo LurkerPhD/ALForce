@@ -136,6 +136,17 @@ def _report(results: list, prog=None) -> list:
 
 
 def cmd_run(args) -> int:
+    # Wall-clock per phase, printed at the end.  The runner already emits a
+    # timestamped line per event, but nothing aggregates it, so "which phase
+    # costs what" could only be answered by reading the log by hand — and the
+    # unit phase (one pytest pass, not one per config) was not visible at all.
+    import time
+    _t0 = time.monotonic()
+    _marks: list[tuple[str, float]] = []
+
+    def _mark(label: str) -> None:
+        _marks.append((label, time.monotonic()))
+
     # todo_v2.yml is synced after EVERY run (full or partial) — the old
     # `update` subcommand is gone, its behavior is unconditional now.
     # The table is the pure sectioned YAML (no legacy .md migration); a
@@ -147,6 +158,7 @@ def cmd_run(args) -> int:
         log.action(f"existing todo_v2.yml invalid — refusing to overwrite: "
                    f"{e}", action=Action.ERROR)
         return 1
+    _mark('validate todo_v2.yml')
     tests = args.names or None
     if args.filter:
         all_t = runner.discover_tests()
@@ -160,12 +172,16 @@ def cmd_run(args) -> int:
             log.action(f"{C['yellow']}no {args.kind} tests selected"
                        f"{C['reset']}", action=Action.INFO)
             return 0
+    _mark('resolve test set')
     purge_build_dirs(force=args.purge)
+    _mark('purge build dirs')
     prog = _make_progress(tests, args)
     results = runner.run_all(tests, fc=args.fc, int8=args.i,
                              jobs=None, mode=args.mode, cc=args.cc,
                              on_result=prog.update)
+    _mark('run tests (build + ctest)')
     runner.save_results(results)
+    _mark('save results')
     # Every run updates todo_v2.yml, unconditionally (full or partial):
     # incremental status sync for the tests THIS run touched — a PASS
     # removes that config from the entry (empty configs → done), a failure
@@ -174,10 +190,39 @@ def cmd_run(args) -> int:
     # that actually exist (the sync appends from discover_tests()), so
     # stale open entries cannot be generated in the first place.
     verify.sync_todo_v2_incremental(results)
+    _mark('sync todo_v2.yml')
     for bd in PROJECT_ROOT.glob('build_test_v2_*'):
         if bd.is_dir():
             _snapshot_test_list(bd, runner.discover_tests())
+    _mark('snapshot test list')
+
+    _print_phase_times(_marks, time.monotonic() - _t0, _t0)
     return 1 if _report(results, prog) else 0
+
+
+def _print_phase_times(marks: list, total: float, t0: float) -> None:
+    """The wall-clock each phase of ``run`` took, plus the total.
+
+    The runner logs a timestamped line per event but aggregates nothing, so
+    the cost of a phase was only obtainable by diffing log timestamps by
+    hand.  This is the summary the gate is usually asked for ("how long is
+    the unit phase?").  Phases are printed in order with their share, so a
+    phase that dominates is obvious without arithmetic.
+
+    ``t0`` is the run's start: marks hold absolute ``monotonic()`` values,
+    so the first delta must be measured from the start, not from zero.
+    """
+    if not marks:
+        return
+    print()
+    print(f"{'phase':<28} {'wall':>9}  {'share':>6}")
+    prev = t0
+    for label, at in marks:
+        dt = at - prev
+        prev = at
+        share = (dt / total * 100) if total > 0 else 0.0
+        print(f"{label:<28} {dt:>8.1f}s  {share:>5.1f}%")
+    print(f"{'TOTAL':<28} {total:>8.1f}s")
 
 
 def cmd_report(args) -> int:

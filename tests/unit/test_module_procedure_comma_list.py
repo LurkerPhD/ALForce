@@ -22,6 +22,32 @@ name, so the integer call resolved and only the real one broke.
 Zero corpus coverage (neither MYSTRAN nor NASTRAN-95 writes a comma-form
 MODULE PROCEDURE), so the test builds the program and diffs stdout against
 gfortran rather than asserting on the emitted text alone.
+
+## 为什么留在 tests/unit(2026-10-02 迁移审计结论)
+
+它看起来是标准的 e2e 形态, 但**搬进 tests/e2e_single 会必然红**: 本文件自己
+调 gfortran 与 run_pipeline, 因此只覆盖 4 个门禁配置中的**一个**; e2e_single
+则由 CMake 注册进全部四个, 其中 i8 那两个带
+`-fdefault-integer-8 -fdefault-real-8 -fdefault-double-8`。实测(用本文件原始
+未改动的 fixture):
+
+    无 i8 flag                            -> 0 错误
+    -fdefault-integer-8 -fdefault-real-8
+      -fdefault-double-8                  -> 2 错误
+        Error: There is no specific function for the generic 'add'
+
+即**参考编译器**在那些 flag 下拒绝这个夹具(隐式 kind 的 INTEGER/REAL 具体过程
+被默认 kind 提升后与调用点不再匹配), 与被测对象无关。
+
+试过的两条补救都越出了本条的范围, 因而放弃:
+  * 把 kind 写成 `REAL*8`/`INTEGER*4` -> gfortran 两侧都过, 但 deepf2c 把
+    `REAL*8 FUNCTION ADD_R(A,B)` 在 module CONTAINS 里误解析成数组声明
+    `functionadd_r[a * b]`, 生成码编不过(另一个独立缺陷, 已单独报告);
+  * 换成 `DOUBLE PRECISION` + `1.5D0` 调用 -> 两侧都能编, 但**值错**
+    (gfortran 4.0 / deepf2c 0 或 ******), 那是"泛型解析遇到 DOUBLE PRECISION
+    实参"的又一条路径, 同样越界。
+
+所以判据放在这一层: 它需要单配置的 oracle, 而 e2e 类没有配置限定机制。
 """
 
 from __future__ import annotations

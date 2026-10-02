@@ -220,6 +220,35 @@ class Product:
                    flags=tuple(d.get('flags') or ()))
 
 
+#: Every field a `build` section always carries (empty when the corpus
+#: declares none).  The section is a CONTRACT, so its SHAPE is fixed at the
+#: protocol boundary rather than left to whichever producer happened to fill
+#: it: a consumer reads `d['build']['flags']['optimize']` and must not have to
+#: ask whether this corpus spells `flags` or `optimize` at the top.
+BUILD_SECTIONS: tuple[str, ...] = ('flags', 'module_dirs', 'include_dirs')
+
+
+def normalise_build(build: dict | None) -> dict:
+    """The `build` section with its fixed shape, whatever a producer supplied.
+
+    Flattens the two spellings a producer may use for the optimization map --
+    `{'flags': {'optimize': {...}}}` (the template) and a top-level
+    `{'optimize': {...}}` (a config did it that way) -- and fills every field
+    in :data:`BUILD_SECTIONS`, so every protocol's `build` is byte-for-byte
+    the same shape.
+    """
+    b = dict(build or {})
+    flags = dict(b.get('flags') or {})
+    optimize = dict(flags.get('optimize') or b.pop('optimize', None) or {})
+    b.pop('flags', None)
+    return {
+        'flags': {'optimize': {str(k): str(v) for k, v in optimize.items()},
+                  'policy': [str(x) for x in (flags.get('policy') or ())]},
+        'module_dirs': [str(x) for x in (b.get('module_dirs') or ())],
+        'include_dirs': [str(x) for x in (b.get('include_dirs') or ())],
+    }
+
+
 # ── the protocol ──────────────────────────────────────────────
 
 @dataclass
@@ -300,8 +329,10 @@ class Protocol:
     #: Build facts a compile database cannot carry: the optimization level
     #: the CONVERTED code is built at (which may differ from the source's),
     #: the policy flags every unit gets, and the include/module directories
-    #: the build exports.  Empty fields mean the corpus declares none.
-    build: dict = field(default_factory=dict)
+    #: the build exports.  Empty fields mean the corpus declares none.  The
+    #: SHAPE is fixed (:func:`normalise_build`), so a consumer never branches
+    #: on which fields this corpus happened to spell.
+    build: dict = field(default_factory=lambda: normalise_build(None))
     version: int = PROTOCOL_VERSION
     comment: str = ''
 
@@ -354,7 +385,7 @@ class Protocol:
             'compilation': [e.to_json() for e in self.compilation],
             'generated_inputs': [dict(g) for g in self.generated_inputs],
             'products': [p.to_json() for p in self.products],
-            'build': dict(self.build or {}),
+            'build': normalise_build(self.build),
             'prepare': [dict(x) for x in (self.prepare or ())],
             'own_roots': list(self.own_roots or ()),
             'tests': list(self.tests or ()),
@@ -384,7 +415,7 @@ class Protocol:
             tests=list(d.get('tests') or ()),
             support_files=list(d.get('support_files') or ()),
             capture=dict(d.get('capture') or {}),
-            build=dict(d.get('build') or {}),
+            build=normalise_build(d.get('build')),
             prepare=list(d.get('prepare') or ()),
             version=ver,
             comment=d.get('comment') or '',
@@ -455,4 +486,18 @@ class Protocol:
                         f'products[{i}] {p.output} needs {m!r}, which no '
                         f'compile entry defines — from-scratch this is the '
                         f'last and most confusing failure to reach')
+
+        # A prepare op without its CHECK would run its command on every
+        # build, which is the shape this section exists to avoid; one
+        # without a command but with a check is a statement that cannot be
+        # made true.  Both are refused rather than run.
+        for i, op in enumerate(self.prepare):
+            if not op.get('check'):
+                bad.append(
+                    f'prepare[{i}]: a prepare op with no `check` runs on '
+                    f'every build — the check is how it stays idempotent')
+            if not op.get('run'):
+                bad.append(
+                    f'prepare[{i}]: a prepare op with no `run` can never '
+                    f'satisfy its own check')
         return bad

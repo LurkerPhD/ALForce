@@ -71,6 +71,13 @@ def _parse(argv):
                     help='JSON of facts the corpus declares that its tree '
                          'does not state machine-readably (restart chains, '
                          'preparation, artifact suffixes).')
+    ap.add_argument('--prepare', default=None,
+                    help='JSON list of one-time prepare ops the TREE cannot '
+                         'state (a portability patch the corpus needs to build '
+                         'at all).  Each op needs a `check` and a `run`; the '
+                         'submodule ops are derived from the project\'s own '
+                         '.gitmodules and appended, so they are not listed '
+                         'here.')
     ap.add_argument('--skip-plan', action='store_true',
                     help='capture ONLY the build protocol.  For a corpus that '
                          'declares no acceptance yet; the flow then has no '
@@ -95,9 +102,21 @@ def main(argv=None) -> int:
     # build system is added -- while looking authoritative the whole time.
     # The extractor refuses with the gap named, which is the useful answer.
     print(f'extracting a protocol from {tree} ...')
+    declared = None
+    if args.prepare:
+        declared = json.loads(Path(args.prepare).read_text(encoding='utf-8'))
+        if not isinstance(declared, list):
+            raise SystemExit('--prepare must be a JSON LIST of ops')
+    # The DECLARATIONS the `build` section carries and the tree cannot state
+    # -- policy flags, the converted-level map -- are read from the config
+    # when one is given, so they survive the move into the protocol.
+    cfg: dict = {}
+    if args.config and Path(args.config).is_file():
+        cfg = json.loads(Path(args.config).read_text(encoding='utf-8'))
     try:
         proto = extract_protocol(tree, tree_root=root, comment=args.comment,
-                                 project_root=args.project_root)
+                                 project_root=args.project_root,
+                                 prepare=declared, cfg=cfg)
     except ExtractionError as exc:
         print(f'REFUSED: {exc}', file=sys.stderr)
         print('Record the gap and fix the extraction.  Do NOT hand-edit a '
@@ -140,6 +159,17 @@ def main(argv=None) -> int:
                        'do not hand-edit.')
         cfg['protocol'] = str(out.relative_to(REPO)) if out.is_relative_to(
             REPO) else str(out)
+        # The two build facts that are DECLARATIONS, not observations, are
+        # written back so the config a legacy builder still reads cannot
+        # drift from the protocol the flow now reads.  The include/module
+        # directories are NOT copied back: they are observed from the
+        # build's own commands, and a config's hand-kept list of them is
+        # exactly the second, staler statement this section replaces.
+        flags = (proto.build or {}).get('flags') or {}
+        if flags.get('policy'):
+            cfg['policy_flags'] = list(flags['policy'])
+        if flags.get('optimize'):
+            cfg['optimize'] = dict(flags['optimize'])
         cfg_path.write_text(json.dumps(cfg, indent=2) + '\n', encoding='utf-8')
         print(f'merged into {cfg_path}')
 

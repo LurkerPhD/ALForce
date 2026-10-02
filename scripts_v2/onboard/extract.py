@@ -63,7 +63,8 @@ from typing import TYPE_CHECKING
 
 from src.output_layout import _owning_root
 from scripts_v2.private_protocol import (TREE, CompileEntry, Product, Protocol,
-                                  canonical_stem, escape_tree, expand_tree)
+                                  canonical_stem, escape_tree, expand_tree,
+                                  normalise_build)
 
 if TYPE_CHECKING:  # pragma: no cover
     from .selfcheck import CheckReport
@@ -1000,6 +1001,117 @@ def _cmake_cache(build: Path) -> Path | None:
     return None
 
 
+#: Directory-making flags, and which `build` field each operand belongs to.
+_DIR_FLAGS: dict[str, str] = {'-I': 'include_dirs', '-isystem': 'include_dirs',
+                              '-J': 'module_dirs', '-module': 'module_dirs'}
+
+
+def _dir_operands(command: str) -> list[tuple[str, str]]:
+    """Every ``(flag, directory)`` a command carries, in either spelling.
+
+    ``-Jdir`` and ``-J dir`` are one fact told two ways, and a reader that
+    knew only one would miss half the directories on a real corpus.  Only
+    flags this module knows the meaning of are returned.
+    """
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return []
+    out: list[tuple[str, str]] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        hit = None
+        for flag in _DIR_FLAGS:
+            if tok == flag and i + 1 < len(argv):
+                out.append((flag, argv[i + 1]))
+                i += 2
+                hit = flag
+                break
+            if len(tok) > len(flag) and tok.startswith(flag):
+                out.append((flag, tok[len(flag):]))
+                i += 1
+                hit = flag
+                break
+        if hit is None:
+            i += 1
+    return out
+
+
+def capture_build(proto: Protocol, tree_root: Path | str, *,
+                  cfg: dict | None = None) -> dict:
+    """The ``build`` section: observed where it can be, declared where not.
+
+    Two of the three kinds of fact here need no declaration at all, because
+    the build already states them.  The module and include directories are
+    the operands of ``-J``/``-I`` on the recorded commands -- so they are read
+    from *proto* rather than asked of a corpus setup script a second time: a
+    value stated twice drifts, and the drift is silent.  A directory under
+    `${TREE}` travels with the protocol; one outside it is the project's own
+    and stays absolute, like every other such path.
+
+    The third kind cannot be observed, and that is why it is a DECLARATION:
+    ``policy`` flags (``-falign-functions=64``) are applied by the consumer to
+    every unit and appear on no recorded command, so a protocol that fails to
+    carry them builds without them and says nothing.  ``optimize`` is the same
+    shape -- a mapping from the source's optimization token to the one the
+    CONVERTED code must use -- and a corpus that needs none says so with an
+    empty map rather than by omission.
+
+    *cfg* is the corpus config the keys have lived in; they are read from it
+    here so that the section can be filled for a corpus onboarded before the
+    keys moved into the protocol, and left empty for one that declares none.
+    """
+    cfg = cfg or {}
+    tree = Path(tree_root).resolve()
+    mods: list[str] = []
+    incs: list[str] = []
+    for e in proto.compilation:
+        for flag, operand in _dir_operands(e.command or ''):
+            bucket = mods if _DIR_FLAGS[flag] == 'module_dirs' else incs
+            bucket.append(_tree_spelling(Path(operand), tree))
+    flags = cfg.get('flags') if isinstance(cfg.get('flags'), dict) else {}
+    optimize = flags.get('optimize') or cfg.get('optimize') or {}
+    policy = flags.get('policy') or cfg.get('policy_flags') or []
+    return normalise_build({
+        'flags': {'optimize': dict(optimize), 'policy': list(policy)},
+        'module_dirs': sorted(set(mods)),
+        'include_dirs': sorted(set(incs)),
+    })
+
+
+def capture_prepare(project_root: Path | str | None,
+                    *, declared: 'list[dict] | None' = None) -> list[dict]:
+    """The ``prepare`` section: what the corpus needs ONCE, checked each time.
+
+    The project states the biggest part of this itself.  A ``.gitmodules``
+    entry IS the declaration "this directory is a library I vendored", and it
+    comes with the fetch command git maintains for it — so a submodule op is
+    DERIVED from the project rather than listed by hand.  Its ``check`` is the
+    submodule's own path, which is exactly the corpus's way of telling that
+    the fetch already happened, so a second onboarding pays nothing.
+
+    The rest cannot be derived from the tree, because it is not in the tree:
+    a portability patch the corpus needs to run at all is a Delta between the
+    shipped source and a buildable one, and nothing in the shipped source
+    states it.  Those arrive as *declared* ops (the skill fills them), and
+    are carried through with their checks intact rather than re-derived.
+
+    Order is preserved: `declared` first, then the submodules — a patch that
+    has to land before a submodule is fetched keeps its place, and the
+    derived ops only ever append.
+    """
+    ops: list[dict] = [dict(op) for op in (declared or ())]
+    if project_root:
+        for path in gitmodules_paths(project_root):
+            ops.append({
+                'op': 'submodule',
+                'check': {'path': path},
+                'run': f'git submodule update --init {path}',
+            })
+    return ops
+
+
 def gitmodules_paths(project_root: Path | str) -> list[str]:
     """The submodule paths the PROJECT declares, via git's own reader.
 
@@ -1361,7 +1473,9 @@ def extract_protocol(build_dir: Path | str, *,
                      comment: str = '',
                      work_root: Path | str | None = None,
                      verify: bool = True,
-                     project_root: Path | str | None = None) -> Protocol:
+                     project_root: Path | str | None = None,
+                     prepare: 'list[dict] | None' = None,
+                     cfg: dict | None = None) -> Protocol:
     """Read a whole protocol out of *build_dir* and PROVE it, whoever built it.
 
     The proof is not optional and it is not a separate step a caller can
@@ -1387,6 +1501,16 @@ def extract_protocol(build_dir: Path | str, *,
     *tree_root* is what :data:`scripts_v2.private_protocol.TREE` will mean — the
     tree the sources live in, which is what makes the result movable.  It
     defaults to what each backend's own layout implies.
+
+    *prepare* is the corpus's declared one-time infrastructure that the tree
+    cannot state (a portability patch); the submodule ops are derived from
+    *project_root*'s own ``.gitmodules`` and appended.
+
+    *cfg* supplies the two DECLARATIONS the `build` section carries and no
+    recorded command does: the policy flags applied to every unit and the
+    optimization level the converted code is built at.  They are passed in
+    rather than re-derived because they are corpus policy, and a protocol
+    that dropped them would build without them silently.
     """
     build = Path(build_dir).resolve()
     proto = _read(build, tree_root, comment, project_root)
@@ -1401,6 +1525,11 @@ def extract_protocol(build_dir: Path | str, *,
         'tree': str(tree),
         'layout': 'in_source' if tree == build else 'out_of_source',
     }
+    # The two facts a compile database cannot carry, filled HERE rather than
+    # in the ninja reader: both are properties of the protocol, not of the
+    # backend that happened to produce it, so a make tree gets them too.
+    proto.build = capture_build(proto, tree, cfg=cfg)
+    proto.prepare = capture_prepare(project_root, declared=prepare)
     if not verify:
         return proto
     _prove(proto, build, tree_root, work_root)

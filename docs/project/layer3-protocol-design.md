@@ -108,14 +108,20 @@
    - 因此 `capture.tree` 记录**观察到的**构建树;部署侧 `origin_instance` 必须**等于**它
      (实测:外源 fresh 协议配 `origin_instance=origin_release/build` 才自洽,配 `origin_release`
      则 converter 与 builder 各选一个根、落点分歧)。skill **不要覆盖** `--tree-root`。
-3. **`prepare` 段(幂等)**:打补丁、submodule 这类**只做一次**的基础设施**写进协议**,但每个 op
-   带一个 **`check`**(语料自己的「已完成」判据,如某路径已存在)→ 成立则**跳过**,最多执行一次。
-   目的:为后续**反复的构建/验证**提供**持久化基础设施**(原始 checkout → 可构建,只付一次代价)。
-   例:NASTRAN 改源码、MYSTRAN 取 submodule。
-4. **`build` 段**:`optimize`/`policy_flags`/`module_dirs`/`include_dirs` 收敛进协议。
+3. **`prepare` 段(幂等)**:**已落地**。每个 op 带 **`check`**(语料自己的「已完成」判据)→ 成立则
+   **跳过**,最多执行一次(`problems()` 拒绝无 `check`/无 `run` 的 op)。子模块 op **由项目自己的
+   `.gitmodules` 派生**(`capture_prepare`,`git config -f` 读),项目无法自述的(移植补丁)由 skill 经
+   `--prepare` 声明;声明项排在派生项之前,保持"补丁先于取 submodule"的顺序。
+4. **`build` 段**:**已落地**。形状固定在协议边界(`BUILD_SECTIONS`,`normalise_build`):`flags`
+   (`optimize`/`policy`)+`module_dirs`+`include_dirs` 恒在,空即空。`module_dirs`/`include_dirs`
+   由记录命令的 `-J`/`-I`(两种拼写)**观察**得到(不声明,免与构建漂移);`policy`/`optimize` 无法
+   观察,作为**声明**经 `cfg`(或 `--prepare` 之外的 config)传入。含 `${TREE}` 的落点随协议迁移,
+   之外的是项目自有源(绝对)。
 5. **消除 `facts_*`**:每一项改从**项目内**来源抽取(§4);抽不出的按"抽取器缺口"处理,
    而不是回退为声明。目标:仓库里**没有** `facts_<corpus>.json`。
-6. 每步后跑 `onboard` 三语料,断言「统一形状 + 信息完整 + 两自验证 PASS」。
+6. 每步后跑 `onboard` 三语料,断言「统一形状 + 信息完整 + 两自验证 PASS」。**已实测**:三语料
+   各产出 §2 全部 11 段、`build` 键集一致、`problems()` 空;`prepare` 在 MYSTRAN 上派生 5 个
+   submodule op、NASTRAN/LAPACK 为空(其各自声明后即可用)。
 
 ## 6. 验收
 

@@ -1,0 +1,4 @@
+      REAL FUNCTION SFUNCY( X )
+      REAL X
+      SFUNCY = X * 2.0
+      END FUNCTION SFUNCY

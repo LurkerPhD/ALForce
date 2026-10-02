@@ -46,7 +46,15 @@ RUNTIME = REPO / 'src'
 
 def test_a_common_and_a_procedure_of_one_name_compile(tmp_path):
     """Two files: one declares `COMMON /SHARED/`, one defines the procedure
-    `SHARED`.  The file with the procedure must not see the block's storage."""
+    `SHARED`.  The file with the procedure must not see the block's storage.
+
+    留在 unit, 不迁 e2e —— 判据是「生成码**编得过**」, 而 e2e 的链接步在这里
+    本身就是非法 Fortran: COMMON 块名与过程名在链接期共用同一个符号
+    (`shared_`)。实测把两个 TU 链成一个可执行文件后, **gfortran 自己的参考
+    二进制就 SIGSEGV**(`CALL USER` 写 `G(1)=2.0` 写进了函数代码) —— 正如本
+    文件开头所述, gfortran 从不把两者放进一个程序(NASTRAN 里 `nastplot.o`
+    持过程、`plotbd.o` 持存储, 从不一起链接)。所以这里只有 `-fsyntax-only`,
+    而 unit 是唯一能承载这个判据的类。"""
     src = tmp_path / 'src' / 'SRC'
     src.mkdir(parents=True, exist_ok=True)
     (src / 'use_common.f').write_text("""      SUBROUTINE USER

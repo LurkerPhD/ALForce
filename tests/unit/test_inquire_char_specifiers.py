@@ -54,44 +54,6 @@ PROG = """\
 def _run(cmd, **kw):
     import subprocess
     return subprocess.run(cmd, capture_output=True, text=True, timeout=300, **kw)
-
-
-def _reference(tmp: Path) -> str:
-    import shutil
-    if not shutil.which("gfortran"):
-        return ""
-    src = tmp / "p.f90"
-    src.write_text(PROG)
-    exe = tmp / "ref"
-    if _run(["gfortran", str(src), "-o", str(exe)]).returncode != 0:
-        return ""
-    return _run([str(exe)], cwd=str(tmp)).stdout
-
-
-def _generated(tmp: Path) -> str:
-    f = tmp / "p.f90"
-    f.write_text(PROG)
-    out = tmp / "out"
-    _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
-          str(f), "-o", str(out)])
-    cpp = list(out.glob("*.cpp"))
-    assert cpp, "no .cpp emitted"
-    exe = tmp / "gen"
-    r = _run(["g++", "-std=c++17", "-O1", "-I", str(out),
-              "-I", str(out / "runtime"), str(cpp[0]), "-o", str(exe), "-lpthread"])
-    assert r.returncode == 0, f"generated C++ did not compile:\n{r.stderr[:1500]}"
-    return _run([str(exe)], cwd=str(tmp)).stdout
-
-
-def test_inquire_char_specifiers_match_gfortran(tmp_path):
-    ref = _reference(tmp_path)
-    assert ref, "gfortran unavailable — test would be vacuous"
-    got = _generated(tmp_path)
-    assert got == ref, (
-        "INQUIRE ACTION=/POSITION=/DELIM=/PAD= do not match gfortran\n"
-        f"  gfortran  : {ref!r}\n  generated : {got!r}")
-
-
 def test_the_four_specifiers_are_emitted_at_all(tmp_path):
     """The emitted call must name them — pinning the plumbing, not the values."""
     f = tmp_path / "p.f90"

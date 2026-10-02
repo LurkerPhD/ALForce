@@ -110,7 +110,18 @@ def _convert(tmp_path, sources, sub):
 @pytest.mark.skipif(shutil.which("gfortran") is None or shutil.which("g++") is None,
                     reason="gfortran pins the reference and g++ compiles the output")
 def test_external_attribute_beats_a_same_named_module_procedure(tmp_path):
-    """``LOGICAL, EXTERNAL :: X`` must reach the top-level X, not the module's."""
+    """``LOGICAL, EXTERNAL :: X`` must reach the top-level X, not the module's.
+
+    留在 unit, 不迁 codegen_check —— 判据是「**某一个特定 TU** 里这次调用绑给
+    了谁」: 错译时 caller 会调 `F2C_ABI_MODULE(la_xisnany, sisnany)`, 但模块
+    自己那个 .cpp 里**本来就有**这个串, 而 multifile check 的 `--multi` 是把
+    所有 .cpp 拼起来匹配 (单个 .cpp 装不下这个交互), 于是 `NOT` 必然误伤自己;
+    单文件 check 只能给「单个 stem 的那个 .cpp」, 也够不到。只有「指定读某一个
+    TU」才可判 —— 那是 unit 的判据面。
+
+    (并列的 `test_external_attribute_on_a_real_function` 已迁 e2e_multi:
+    顶层函数可链接可运行, 判据是运行结果。)
+    """
     cpp, r = _convert(tmp_path, {"attr.f": ATTR_CALLER,
                                  "laxisnany.f90": MODULE_SRC,
                                  "sisnany.f": TOPLEVEL_LOGICAL}, "attr")
@@ -132,21 +143,6 @@ def test_external_attribute_beats_a_same_named_module_procedure(tmp_path):
                "-I", str(caller.parent / "runtime"), "-fsyntax-only", str(caller)])
     assert rr.returncode == 0, (
         "the generated caller did not compile:\n" + rr.stderr[:2000])
-
-
-@pytest.mark.skipif(shutil.which("gfortran") is None or shutil.which("g++") is None,
-                    reason="gfortran pins the reference and g++ compiles the output")
-def test_external_attribute_on_a_real_function(tmp_path):
-    """The attribute must not cost the name its declared (REAL) return type."""
-    cpp, r = _convert(tmp_path, {"ratt.f": REAL_ATTR_CALLER,
-                                 "sfuncy.f": TOPLEVEL_REAL}, "ratt")
-    assert cpp, ("no .cpp emitted:\n"
-                 + (r.stdout or "")[-1500:] + (r.stderr or "")[-500:])
-    for c in cpp:
-        rr = _run(["g++", "-std=c++17", "-O1", "-I", str(c.parent),
-                   "-I", str(c.parent / "runtime"), "-fsyntax-only", str(c)])
-        assert rr.returncode == 0, (
-            f"the generated {c.name} did not compile:\n" + rr.stderr[:2000])
 
 
 if __name__ == "__main__":

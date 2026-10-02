@@ -193,12 +193,16 @@ def resolve(text: str, env: Env, case: Case | None = None) -> str:
 #: accept.  Measured on LAPACK before it was stripped.
 _CTEST_PREFIX = re.compile(r'^\s*\d+:\s?')
 
-#: The suite's own aggregate row: a precision label, then the check count and
-#: the two error counts, each error followed by its percentage.
+#: The suite's own aggregate row: ANY label, then the check count and the two
+#: error counts, each error followed by its percentage.  The label is matched
+#: GENERICALLY (any words) rather than enumerated: the vocabulary is the
+#: corpus's (LAPACK's is REAL/DOUBLE PRECISION/...), and a code-side list of
+#: it is the same defect as naming a corpus.  Which label is the TOTAL row is
+#: selected by the plan's `total_label`.
 _TABLE_ROW = re.compile(
     r'^\s*(?:-->\s*)?'
-    r'(REAL|DOUBLE PRECISION|COMPLEX16|COMPLEX|ALL PRECISIONS|ALL PRECISION)'
-    r'\s+(\d+)\s+(\d+)\s*\(\s*[\d.]+%\)\s+'
+    r'([A-Za-z][A-Za-z0-9 ._/-]*?)\s+'
+    r'(\d+)\s+(\d+)\s*\(\s*[\d.]+%\)\s+'
     r'(\d+)\s*\(\s*[\d.]+%\)\s*$')
 
 #: A section heading, matched with the CORPUS'S OWN pattern, which the plan
@@ -218,11 +222,10 @@ def _heading_name(line: str, pattern: re.Pattern) -> str | None:
     return got[0] if got else m.group(0)
 
 
-#: Which row within a section carries the section's total.
-_TOTAL_LABEL = 'ALL PRECISION'
-
-
-def read_table(text: str, section_pattern: str) -> dict:
+#: Which row within a section carries the section's total.  Read from the
+#: plan (`total_label`) — it is the corpus's own word.
+def read_table(text: str, section_pattern: str,
+               total_label: str = '') -> dict:
     """The suite's own tally, per section — from the corpus's real output.
 
     Two authorities are read out of one run: this aggregate table, which
@@ -231,10 +234,10 @@ def read_table(text: str, section_pattern: str) -> dict:
     that crashed before printing, and the runner does not inspect the checks a
     completed driver reported.
 
-    Only the ``ALL PRECISIONS`` row is taken per section, which is what the
-    corpus's own reader does and what its captured sample shows: the
-    per-precision rows are the breakdown of that same total, so summing the
-    section and its rows would double it.
+    Only the TOTAL row is taken per section (the plan's `total_label`), which
+    is what the corpus's own reader does: the per-precision rows are the
+    breakdown of that same total, so summing the section and its rows would
+    double it.
     """
     out: dict[str, dict] = {}
     current: str | None = None
@@ -247,7 +250,7 @@ def read_table(text: str, section_pattern: str) -> dict:
             out.setdefault(current, {'run': 0, 'numerr': 0, 'otherr': 0})
             continue
         m = _TABLE_ROW.match(line)
-        if m and current is not None and _TOTAL_LABEL in m.group(1):
+        if m and current is not None and total_label and total_label in m.group(1):
             out[current]['run'] += int(m.group(2))
             out[current]['numerr'] += int(m.group(3))
             out[current]['otherr'] += int(m.group(4))
@@ -284,7 +287,8 @@ def check_self_reports(plan, suite_stdout: str) -> list[str]:
             continue
         reader = a.get('reader') or {}
         if a.get('section_pattern'):
-            got = read_table(suite_stdout, a['section_pattern'])
+            got = read_table(suite_stdout, a['section_pattern'],
+                             a.get('total_label', ''))
             for section, counts in got.items():
                 for key, floor in (a.get('require_min') or {}).items():
                     if counts.get(key, 0) < floor:

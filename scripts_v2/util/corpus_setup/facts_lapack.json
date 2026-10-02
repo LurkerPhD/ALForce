@@ -9,6 +9,7 @@
   },
   "comparison": {
     "_comment": "Which output lines are volatile, and the numeric slack the comparison allows.  Read from the corpus, never invented.",
-    "section_pattern": "^-+\\s*(LAPACK|BLAS)\\b.*$"
+    "section_pattern": "^-+\\s*(LAPACK|BLAS)\\b.*$",
+    "total_label": "ALL PRECISION"
   }
 }

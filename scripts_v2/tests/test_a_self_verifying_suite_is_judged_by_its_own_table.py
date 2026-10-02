@@ -99,7 +99,7 @@ def _plan(**over) -> VerificationPlan:
                       stamp='self_verifying.origin'),
         assertions=(
             {'kind': 'self_report', 'in': 'suite_stdout',
-             'section_pattern': _SECTION_RE,
+             'section_pattern': _SECTION_RE, 'total_label': 'ALL PRECISION',
              'require_min': {'run': 1}, 'require_zero': ['numerr', 'otherr']},
             {'kind': 'self_report', 'in': 'suite_stdout',
              'reader': {'pattern':
@@ -119,7 +119,7 @@ def _plan(**over) -> VerificationPlan:
 # ── the table reader ──────────────────────────────────────────
 
 def test_a_clean_table_is_read_per_section():
-    got = bench_suite.read_table(_TABLE, _SECTION_RE)
+    got = bench_suite.read_table(_TABLE, _SECTION_RE, 'ALL PRECISION')
 
     assert got['LAPACK']['run'] == 5444421
     assert got['BLAS']['run'] == 315872
@@ -131,7 +131,7 @@ def test_the_ctest_VERBOSE_line_prefix_is_stripped():
     Without stripping it "every count reads 0 — a verdict with no checks
     behind it", which is measured, not hypothetical.
     """
-    assert '5444421' in str(bench_suite.read_table(_TABLE, _SECTION_RE))
+    assert '5444421' in str(bench_suite.read_table(_TABLE, _SECTION_RE, 'ALL PRECISION'))
 
 
 # ── each conjunct, separately ─────────────────────────────────
@@ -181,7 +181,7 @@ def test_the_MAGNITUDES_are_floors_not_just_nonzero():
     """
     plan = _plan(assertions=(
         {'kind': 'self_report', 'in': 'suite_stdout',
-         'section_pattern': _SECTION_RE,
+         'section_pattern': _SECTION_RE, 'total_label': 'ALL PRECISION',
          'require_min': {'run': 300000}, 'require_zero': ['numerr', 'otherr']},
     ))
     # Both sections clear their floor at the real magnitudes (LAPACK 5,444,421
@@ -308,7 +308,7 @@ def test_the_reader_agrees_with_the_corpus_OWN_readings():
          / 'comparison_recorded.json').read_text())
     theirs = record['corpora']['lapack']
 
-    mine = bench_suite.read_table(_TABLE, _SECTION_RE)
+    mine = bench_suite.read_table(_TABLE, _SECTION_RE, 'ALL PRECISION')
 
     assert mine['LAPACK'] == {k: v for k, v in theirs['lapack'].items()}
     assert mine['BLAS'] == {k: v for k, v in theirs['blas'].items()}

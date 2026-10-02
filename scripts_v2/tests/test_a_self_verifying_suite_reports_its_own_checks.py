@@ -18,25 +18,46 @@ either failure into a loud one instead of a verdict nobody can contradict.
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from scripts_v2.edd import bench_suite
 from scripts_v2.verification_plan import VerificationPlan
 
-#: The corpus's own plan: where its section pattern and its floors live now.
-_REPO = Path(__file__).resolve().parents[2]
-_PLAN = VerificationPlan.load(_REPO / 'build_lapack' / 'verification_plan.json')
-
-
-def _section_pattern() -> str:
-    for a in _PLAN.assertions:
-        if a.get('section_pattern'):
-            return a['section_pattern']
-    raise AssertionError('the plan declares no section pattern')
+#: A self-verifying suite's plan, built here rather than read off a corpus:
+#: a corpus's protocol/plan are per-machine onboarding artifacts, not
+#: committed inputs, so a test that loaded one would skip on a fresh
+#: checkout.  The SHAPE is the corpus's (a section pattern, the total row's
+#: label, the aggregate-table floor beside the runner-summary floor).
+_PLAN = VerificationPlan.from_json({
+    'plan_version': 1,
+    'target': {'kind': 'tree'},
+    'cases': {'kind': 'build_system_tests', 'tests': 'protocol.tests'},
+    'inputs': {}, 'staging': [],
+    'run': {'kind': 'suite', 'argv': ['ctest', '-V', '--timeout', '60'],
+            'cwd': '{target}', 'exit_accept': [0], 'case_timeout_s': 60,
+            'jobs': 8},
+    'produced': [{'name': 'TESTING/**/*.out', 'as': 'driver_logs'}],
+    'golden': {'source': 'none', 'root': '{origin}', 'path': '',
+               'stamp': 'self_verifying.origin'},
+    'assertions': [
+        {'kind': 'self_report', 'in': 'suite_stdout',
+         'section_pattern': r'^-+\s*(LAPACK|BLAS)\b.*$',
+         'total_label': 'ALL PRECISION',
+         'require_min': {'run': 1}, 'require_zero': ['numerr', 'otherr']},
+        {'kind': 'self_report', 'in': 'suite_stdout',
+         'reader': {'pattern':
+                    r'(?P<pct>[\d.]+)%\s+tests passed,\s+'
+                    r'(?P<failed>\d+)\s+tests failed out of\s+'
+                    r'(?P<total>\d+)'},
+         'require_min': {'total': 1}, 'require_zero': ['failed']},
+    ],
+    'report': {'repeats': 1},
+    'summary': {'require_zero': ['diff', 'crash', 'timeout'],
+                'require_min': {'pass': 1}},
+})
 
 
 def _read(text: str) -> dict:
-    return bench_suite.read_table(text, _section_pattern())
+    return bench_suite.read_table(text, _PLAN.assertions[0]['section_pattern'],
+                                  _PLAN.assertions[0]['total_label'])
 
 
 _TABLE = """\

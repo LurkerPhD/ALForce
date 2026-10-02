@@ -1685,6 +1685,11 @@ def _verification_from_registry(proto: Protocol, build: Path,
             # count it could not see.
             {'kind': 'self_report', 'in': 'suite_stdout',
              'section_pattern': (rules or {}).get('section_pattern', ''),
+             # The row that carries the section's TOTAL — the corpus's own
+             # word ("ALL PRECISIONS" for LAPACK).  Not enumerated in code:
+             # which label is the total, like which sections exist, is the
+             # corpus's to say, so it travels in the plan.
+             'total_label': (rules or {}).get('total_label', ''),
              'require_min': {'run': 1},
              'require_zero': ['numerr', 'otherr']},
             {'kind': 'self_report', 'in': 'suite_stdout',
@@ -1908,6 +1913,8 @@ def _corpus_rules(declaration: Path | str | None) -> dict:
             found[key] = float(spec[key])
     if spec.get('section_pattern'):
         found['section_pattern'] = str(spec['section_pattern'])
+    if spec.get('total_label'):
+        found['total_label'] = str(spec['total_label'])
     return found
 
 

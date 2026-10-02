@@ -29,9 +29,18 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from scripts_v2.flat_cmake import CONVERTED_STATES, flat_cmake, select
-from scripts_v2.protocol_variant import merge_variants
-from scripts_v2.private_protocol import Protocol, ProtocolError, TREE, expand_tree
+# This module is BOTH the flow's builder and a standalone build CLI
+# (`rebuild_from_archive.py` calls it as a subprocess).  Run standalone its
+# ``sys.path[0]`` is ``scripts_v2/edd``, so ``scripts_v2.*`` would not import;
+# the repo root is added here so the CLI works however it is launched, rather
+# than only through the front end.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from scripts_v2.flat_cmake import CONVERTED_STATES, flat_cmake, select  # noqa: E402
+from scripts_v2.protocol_variant import merge_variants  # noqa: E402
+from scripts_v2.private_protocol import Protocol, ProtocolError, TREE, expand_tree  # noqa: E402
 
 __all__ = ['CorpusLayout', 'GenericBuilder', 'BuildResult',
            'DEFAULT_MODE_FLAGS']

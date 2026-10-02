@@ -42,7 +42,6 @@
   "generated_inputs": [ ... ],               // 空 = 不生成
   "products":         [ ... ],               // kind(exe|archive)/members|objects/libs/driver
   "build":            {flags:{optimize,policy}, module_dirs, include_dirs},
-  "prepare":          [ {op:patch|copy|configure, ...} ],  // 空 = 无需准备
   "own_roots":        [],                    // 空 = 全部是语料自己的
   "tests":            [ ... ],               // 空 = 无注册测试
   "support_files":    [ ... ],               // 空 = 无
@@ -52,7 +51,7 @@
 现在正是**用语料反推模板**:上述字段是 `nastran`/`mystran`/`lapack` 三份真实协议的
 **字段并集**(`compilation` 9 键、`products` 6 键、`generated_inputs` 3 键、
 `tests` 4 键、`support_files` 2 键),再补上语料暴露、当前 schema 还没有的机制段
-(`capture`/`prepare`/`build`)。
+(`capture`/`build`)。
 
 **统一性由校验强制**:`problems()` 增补「所有顶层段必须存在(可空)」;新增
 **协议模板一致性测试** `scripts_v2/tests/test_the_protocol_template_is_a_protocol.py`
@@ -108,8 +107,10 @@
    - 因此 `capture.tree` 记录**观察到的**构建树;部署侧 `origin_instance` 必须**等于**它
      (实测:外源 fresh 协议配 `origin_instance=origin_release/build` 才自洽,配 `origin_release`
      则 converter 与 builder 各选一个根、落点分歧)。skill **不要覆盖** `--tree-root`。
-3. **`prepare` 段**:把 `patch`(NASTRAN)、`overlay`(MYSTRAN)等**上提为通用步骤**,语料以
-   可空声明参数化。
+3. **一次性准备不进协议**(作者):打补丁、submodule 这类**只做一次**的事情,**不写进协议**;
+   skill 自己生成补丁/准备脚本并**执行一遍**,协议只描述**准备完成后的**项目
+   (NASTRAN 改源码、MYSTRAN 的 submodule 等)。协议因此更简:它描述的是可重建的构建,
+   不是「如何把原始 checkout 变成可构建」。
 4. **`build` 段**:`optimize`/`policy_flags`/`module_dirs`/`include_dirs` 收敛进协议。
 5. **消除 `facts_*`**:每一项改从**项目内**来源抽取(§4);抽不出的按"抽取器缺口"处理,
    而不是回退为声明。目标:仓库里**没有** `facts_<corpus>.json`。

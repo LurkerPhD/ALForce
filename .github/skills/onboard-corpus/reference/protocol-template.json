@@ -130,21 +130,6 @@
   "own_roots": [],
   "_own_roots": "The directories (tree-relative) that are the corpus's OWN units, when its build pulls in third-party subprojects it should NOT convert. Empty `[]` means every compiled unit is the corpus's own.",
 
-  "prepare": [
-    {
-      "_README": [
-        "What the build needs done BEFORE it can run: patching a source that ships",
-        "broken for this platform, copying an overlay of sources into the build",
-        "tree, running a configure step. A corpus that needs none of it has `[]`,",
-        "but the MECHANISM is always here -- it is how 'this project needs a patch'",
-        "stops being corpus-specific code."
-      ],
-      "op": "patch",
-      "_op": "One of: 'patch' (apply a diff to the tree), 'copy' (overlay sources into the build tree), 'configure' (run the project's own configure step).",
-      "files": ["/abs/linux-portability.patch"],
-      "_files": "For 'patch': the patch files to apply, in order."
-    }
-  ],
 
   "build": {
     "_README": [

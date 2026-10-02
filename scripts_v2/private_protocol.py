@@ -290,13 +290,6 @@ class Protocol:
     #: difference silently changes where every generated source lands);
     #: ``layout`` says whether the build ran in the source tree or beside it.
     capture: dict = field(default_factory=dict)
-    #: What the build needs done BEFORE it can run, as an ordered list of ops
-    #: (``patch`` a source that ships broken for this platform, ``copy`` an
-    #: overlay of sources into the build tree, ``configure``).  A corpus that
-    #: needs none carries an empty list — but the MECHANISM is part of the
-    #: shape, so 'this project needs a patch' is a value in the protocol
-    #: rather than corpus-specific code.
-    prepare: list[dict] = field(default_factory=list)
     #: Build facts a compile database cannot carry: the optimization level
     #: the CONVERTED code is built at (which may differ from the source's),
     #: the policy flags every unit gets, and the include/module directories
@@ -355,7 +348,6 @@ class Protocol:
             'generated_inputs': [dict(g) for g in self.generated_inputs],
             'products': [p.to_json() for p in self.products],
             'build': dict(self.build or {}),
-            'prepare': [dict(x) for x in (self.prepare or ())],
             'own_roots': list(self.own_roots or ()),
             'tests': list(self.tests or ()),
             'support_files': list(self.support_files or ()),
@@ -384,7 +376,6 @@ class Protocol:
             tests=list(d.get('tests') or ()),
             support_files=list(d.get('support_files') or ()),
             capture=dict(d.get('capture') or {}),
-            prepare=list(d.get('prepare') or ()),
             build=dict(d.get('build') or {}),
             version=ver,
             comment=d.get('comment') or '',

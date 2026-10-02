@@ -56,6 +56,7 @@ import re
 import shlex
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -187,22 +188,46 @@ class Toolchain:
         return json.loads(text) if text.strip() else []
 
     def commands_for(self, targets: list[str]) -> list[str]:
-        """The command each target's rule runs, in ONE invocation.
+        """The command that produces each of *targets*, in order.
 
-        Batched deliberately: a corpus this size has thousands of targets,
-        and a fork each turns an instant query into minutes.  The count is
-        checked because a short answer would silently misalign every command
-        after it against the wrong output.
+        ONE ninja invocation per target, run in parallel.  Not a single
+        batched ``-t commands T1 .. Tn``, because that cannot be paired
+        positionally: ninja prints the request's shared transitive closure
+        (every edge the targets touch, dependencies AND dependents, deduped)
+        interleaved with each target's own edge — measured on a real corpus,
+        3489 targets produced 12243 lines with the owned commands scattered
+        through them, so ``len(got) == len(targets)`` never held and nothing
+        about the order was recoverable.
+
+        For a SINGLE target the rule is exact and simple: the closure first,
+        the target's OWN edge LAST.  So each is asked alone and its last line
+        taken.  The fork cost is why it is threaded: ~90ms per process, so a
+        few thousand targets serialize to minutes but parallelize to seconds,
+        and onboarding runs once.
+
+        The last line is also the guard: it must be the command that produces
+        the target it is paired with, or the pairing is wrong and this says
+        so rather than handing back a command for the wrong file.
         """
         if not targets:
             return []
-        got = [c for c in self.run('-t', 'commands', *targets).splitlines()
-               if c.strip()]
-        if len(got) != len(targets):
-            raise ExtractionError(
-                f'asked for {len(targets)} commands and got {len(got)}; the '
-                f'output cannot be matched to the targets positionally')
-        return got
+        out: list[str | None] = [None] * len(targets)
+
+        def _one(item: tuple[int, str]) -> None:
+            i, t = item
+            lines = [c for c in self.run('-t', 'commands', t).splitlines()
+                     if c.strip()]
+            if not lines or Path(t).name not in lines[-1]:
+                raise ExtractionError(
+                    f'ninja did not report a command producing {t}; the last '
+                    f'line of its output does not name it, so the command '
+                    f'cannot be paired with its output')
+            out[i] = lines[-1]
+
+        with ThreadPoolExecutor(max_workers=min(32, (os.cpu_count() or 4))) as ex:
+            # list() forces the map to run and re-raises the first failure.
+            list(ex.map(_one, enumerate(targets)))
+        return [c for c in out if c is not None]
 
     def inputs_many(self, targets: list[str]) -> list[tuple[list, list]]:
         """``(explicit, implicit)`` inputs of each target, in ONE call.

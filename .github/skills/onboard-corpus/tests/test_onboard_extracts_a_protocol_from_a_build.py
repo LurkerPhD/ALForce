@@ -234,3 +234,76 @@ def test_it_survives_a_json_round_trip(built, tmp_path):
     assert {e.stem for e in back.compilation} == \
         {e.stem for e in proto.compilation}
     assert len(back.products) == len(proto.products)
+
+
+# ── a generated source inside a dependency graph ──────────────
+
+def _make_gensrc_corpus(root: Path) -> Path:
+    """A corpus whose generated source is a SOURCE of a target that LINKS a lib.
+
+    That is the shape that makes ``ninja -t commands`` answer more than one
+    line per target.  A generated source compiled straight into an executable
+    that links a library gets an ORDER-ONLY dependency on that library (the
+    library's own generated files must exist first), so the request's closure
+    includes the library's edges and the answer is longer than the target
+    list.  Measured: this shape gives 5 lines for one requested target; a
+    static library built FROM the generated sources gives one line each, which
+    is why a fixture built that way does not exercise the defect.
+    """
+    src = root / 'source'
+    src.mkdir(parents=True)
+    (src / 'main.f90').write_text(
+        '      program main\n'
+        '        call use_a()\n'
+        '        call use_b()\n'
+        '      end program main\n')
+    (src / 'alpha.f90').write_text(
+        '      subroutine al()\n'
+        '        write(*,*) 9\n'
+        '      end subroutine al\n')
+    (root / 'CMakeLists.txt').write_text(
+        'cmake_minimum_required(VERSION 3.16)\n'
+        'project(gen LANGUAGES Fortran)\n'
+        f'add_custom_command(OUTPUT "{src}/gen1.f90"\n'
+        f'  COMMAND cmake -E copy "{src}/tpl1.f90" "{src}/gen1.f90"\n'
+        f'  DEPENDS "{src}/tpl1.f90")\n'
+        f'add_custom_command(OUTPUT "{src}/gen2.f90"\n'
+        f'  COMMAND cmake -E copy "{src}/tpl2.f90" "{src}/gen2.f90"\n'
+        f'  DEPENDS "{src}/tpl2.f90")\n'
+        f'add_library(alpha STATIC "{src}/alpha.f90")\n'
+        f'add_executable(gen "{src}/main.f90" "{src}/gen1.f90" '
+        f'"{src}/gen2.f90")\n'
+        'target_link_libraries(gen PRIVATE alpha)\n')
+    (src / 'tpl1.f90').write_text(
+        '      subroutine use_a()\n        write(*,*) 1\n'
+        '      end subroutine use_a\n')
+    (src / 'tpl2.f90').write_text(
+        '      subroutine use_b()\n        write(*,*) 2\n'
+        '      end subroutine use_b\n')
+    return root
+
+
+def test_a_generated_source_in_a_graph_is_still_captured(tmp_path):
+    """The command captured for a generated source is the one that MAKES it.
+
+    Measured on a real corpus (LAPACK): one generated source's ``-t commands``
+    returns 838 lines, its own edge last, so a count check refuses a tree the
+    extractor could read.  The pairing must be the tail, and each command must
+    name the output it is paired with.
+    """
+    from scripts_v2.onboard.extract import extract_protocol
+
+    root = _make_gensrc_corpus(tmp_path)
+    build = _configure(root)
+
+    proto = extract_protocol(build, tree_root=root)
+
+    gens = {g['output'] for g in proto.generated_inputs}
+    assert any(g.endswith('gen1.f90') for g in gens), sorted(gens)
+    assert any(g.endswith('gen2.f90') for g in gens), sorted(gens)
+    # Each generated source's command must be the one that PRODUCES it.
+    for g in proto.generated_inputs:
+        produced = g['output'].rsplit('/', 1)[-1]
+        assert produced in g['command'], (
+            f"the command for {g['output']} does not name it, so it was "
+            f"paired with another target's edge: {g['command']}")

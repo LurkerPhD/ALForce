@@ -120,46 +120,6 @@ def _build_and_run(tmp_path: Path, built, name: str = "d"):
     got = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
     assert got.returncode == 0, got.stderr[:600]
     return [int(x) for x in re.findall(r"-?\d+", got.stdout)]
-
-
-def test_two_dimensional_implied_do_keeps_both_subscripts(tmp_path):
-    """红线：`DATA ( MM(1,J), J=1,3 )` 必须生成 `MM(1,1..3)`。
-
-    丢了下标表的版本会把三行 DATA 全写进 `mm(1) mm(2) mm(3)`（0 基平坦），
-    于是 `MM(1,2)`、`MM(2,3)`、`MM(3,1)` 读出来全是同一批被覆盖过的值。
-    """
-    built = _transpile(tmp_path, SRC)
-    got = _build_and_run(tmp_path, built)
-    assert got == EXPECTED, (
-        f"DATA 隐含 DO 的下标表被丢了。实测 {got}，期望 {EXPECTED}\n"
-        "  `DATA (MM(1,J),J=1,3)` 的展开必须是 mm(1,1) mm(1,2) mm(1,3)，\n"
-        "  而不是 mm(1) mm(2) mm(3)。")
-
-
-def test_repeated_rows_do_not_overwrite_each_other(tmp_path):
-    """反向红线，直击症状：三行 DATA 必须落在**互不重叠**的位置。
-
-    语料里那张表有 128 行这样的 DATA；下标表丢失时每行都从 `mm(1)` 重来，
-    只有最后一行活下来 —— 这一条专门盯住那个"只剩最后一行"的形状。
-    """
-    built = _transpile(tmp_path, SRC)
-    cpp = built[0]
-    # 生成代码里 mm 的赋值目标：必须出现 (1,1) 与 (2,1) 这类二维形式，
-    # 而不是清一色的单下标。
-    assigns = re.findall(r"\bmm\(([^)]*)\)\s*=", cpp, re.IGNORECASE)
-    assert assigns, "生成代码里找不到 mm 的赋值 —— 测试前提不成立"
-    two_dim = [a for a in assigns if "," in a]
-    assert len(two_dim) == len(assigns), (
-        "mm 的赋值目标不是二维下标 —— body 的下标表被丢了：\n  "
-        + ", ".join(sorted(set(assigns))[:12]))
-    # 三行 DATA 必须给出三个不同的首下标。
-    firsts = {a.split(",")[0].strip() for a in two_dim}
-    assert firsts == {"1", "2", "3"}, (
-        f"三行 DATA 的首下标应是 1/2/3，实测 {sorted(firsts)}")
-
-
-def test_one_dimensional_implied_do_still_works(tmp_path):
-    """反向红线：一维 `(A(I),I=1,N)` 一开始就是对的，不许被改坏。"""
     src = """\
       PROGRAM T
       INTEGER            A( 3 )

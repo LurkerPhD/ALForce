@@ -76,31 +76,11 @@ def _convert(tmp_path: Path):
     assert cpp, ("no .cpp emitted:\n" + (r.stdout or "")[-1200:]
                  + (r.stderr or "")[-400:])
     return out, cpp[0]
-
-
-def test_read_star_uses_the_input_unit(tmp_path):
-    """发射红线：`READ(*,*)` → 5；`WRITE(*,*)` → 6（反向红线）。"""
-    out, cpp = _convert(tmp_path)
-    text = cpp.read_text()
-    reads = [ln.strip() for ln in text.splitlines() if "f2c::read(" in ln]
-    writes = [ln.strip() for ln in text.splitlines() if "f2c::write(" in ln]
-    assert reads, "no f2c::read emitted:\n" + text[:600]
-    assert writes, "no f2c::write emitted:\n" + text[:600]
-
-    # 两条 `READ(*,*)` 必须是单元 5；中间那条 `READ(5,*)` 也应是 5。
-    assert all("f2c::read(5)" in ln for ln in reads), (
-        "`READ(*,*)` 的 `*` 是单元、对 READ 等价于 INPUT_UNIT(5)，"
-        "不是 OUTPUT_UNIT(6) —— 发成 6 就是去读 stdout：\n"
-        + "\n".join(reads))
-    assert all("f2c::write(6)" in ln for ln in writes), (
-        "反向红线：`WRITE(*,*)` 的 `*` 仍是 OUTPUT_UNIT(6)：\n"
-        + "\n".join(writes))
-
-
-@pytest.mark.skipif(subprocess.run(["which", "gfortran"],
-                                   capture_output=True).returncode != 0,
-                    reason="needs gfortran")
 def test_read_star_actually_reads_stdin(tmp_path):
+    """留在 unit, 不迁 e2e —— 它必须**喂管道输入**(stdin 给 `1 2 3`), 而 e2e 的
+    判词脚本用 `stdin=subprocess.DEVNULL` 跑被测程序(f2c_diff.py), 喂不了输入,
+    程序会立刻 EOF。并列的发射形态断言已迁 codegen_check
+    (read_star_is_the_input_unit.f)。"""
     """运行红线：`READ(*,*)` 真的从 stdin 取值，与 gfortran 逐值一致。"""
     f = tmp_path / "s.f"
     f.write_text(PROG)

@@ -89,6 +89,12 @@ def test_external_disnan_gets_the_external_header(tmp_path):
     的是**顶层外部** ``disnan_``。若 include 到了模块的 ``la_xisnan.h``，那个
     TU 里就没有 ``disnan_`` 的声明（这正是语料的 ``'disnan_' was not
     declared in this scope``）。
+
+    留在 unit —— 判据是「**caller.cpp 这一个 TU** include 了哪个头」。
+    codegen_check 的两种模式都给不了: 单文件模式只能看"单个 stem 的那个 .cpp"
+    (这里有三源), multifile 的 `--multi` 把 gen/ 下**全部** .cpp/.h 拼起来,
+    而模块自己的 `la_xisnan.cpp` 本来就 include `la_xisnan.h` —— `NOT` 会命中
+    它自己。**能判"哪个 TU 拿了什么"的类只有 unit。**
     """
     src = tmp_path / "src"
     for rel, text in _FIXTURE.items():

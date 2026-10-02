@@ -457,6 +457,23 @@ function(deepf2c_add_single NAME FORT_SRC)
     add_dependencies(all_cpp f2c_${NAME}_cpp)
 
     # ── 4. CTest (compares Fortran vs C++ output) ──────────────
+    #
+    # Each test runs in its OWN working directory.  These tests use short,
+    # fixed fixture names (gap_tmp.txt, gap_unf.dat, ...) and several pairs
+    # share one; with a shared cwd, two tests running in parallel clobbered
+    # each other's file, which surfaced as a spurious output DIFF (measured:
+    # the READ-1X test read the sibling variant's record).  Isolation makes
+    # a fixture name private to the test that wrote it.
+    set(_run_dir "${CMAKE_BINARY_DIR}/run/${NAME}")
+    file(MAKE_DIRECTORY "${_run_dir}")
+    # Tests that open a pre-staged input (e.g. 'input.txt') read it relative
+    # to cwd, so the samples must be present in every test dir too.  Taken from
+    # the repo (not CMAKE_CURRENT_SOURCE_DIR) so a probe project that includes
+    # this file finds them regardless of where its own source dir is.
+    set(_samples "${F2C_PROJ_ROOT}/tests/input_file_sample")
+    if(EXISTS "${_samples}")
+        file(COPY "${_samples}/" DESTINATION "${_run_dir}")
+    endif()
     set(_int8_flag "")
     if(INT8)
         set(_int8_flag "--int8")
@@ -469,7 +486,7 @@ function(deepf2c_add_single NAME FORT_SRC)
             ${_int8_flag})
     set_tests_properties("${NAME}" PROPERTIES
         TIMEOUT 120
-        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
+        WORKING_DIRECTORY "${_run_dir}")
 endfunction()
 
 function(deepf2c_add_convert NAME)

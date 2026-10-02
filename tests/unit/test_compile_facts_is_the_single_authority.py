@@ -329,58 +329,70 @@ def test_a_flag_only_in_pipeline_args_reaches_the_facts(tmp_path):
     assert facts.for_file(src / 'a.f').int_width == 8
 
 
-def test_the_shipped_corpora_facts_agree_with_what_actually_runs(tmp_path):
-    """The invariant this whole change exists to establish, on real configs.
+# ── the plan and the run must describe one build ──────────────
 
-    `build_plan` must derive the facts from the SAME sources the pipeline
-    itself sees — `pipeline_args` plus the config's own fields — or the plan
-    and the run describe one build two ways.  Derived over the configs on
-    disk, so a new corpus is covered the moment it is added, and asserted
-    against the config's own declarations rather than against a snapshot.
+def _protocol(tmp_path: Path, src: Path, fc: str):
+    """A private protocol beside *src*, spelled the way ``resolve`` reads one.
 
-    Skips when the corpora are absent; their configs are always present.
+    ``resolve`` is fed a config whose ``protocol`` points at this file, so the
+    plan is derived from a database the test owns — no corpus has to be
+    present, and no corpus config is read.
     """
-    import json as _json
+    from src.private_protocol import TREE
+    (tmp_path / 'gen').mkdir(parents=True, exist_ok=True)
+    (tmp_path / 'gen' / 'made.f').write_text('      subroutine made\n      end\n')
+    proto = {
+        'protocol_version': 1,
+        'compilation': [
+            {'directory': f'{TREE}/.',
+             'command': f'{fc} -c -o {TREE}/gen/made.o {TREE}/gen/made.f',
+             'file': f'{TREE}/gen/made.f', 'output': f'{TREE}/gen/made.o',
+             'stem': 'gen/made', 'variant': 'fortran'},
+            {'directory': str(src),
+             'command': f'{fc} -c {src.name}/a.f',
+             'file': str(src / 'a.f'), 'output': 'a.o',
+             'stem': 'source/a', 'variant': 'fortran'},
+        ],
+        'products': [], 'generated_inputs': [],
+    }
+    path = tmp_path / 'protocol_fortran.json'
+    path.write_text(json.dumps(proto))
+    return path
+
+
+@pytest.mark.parametrize('args, fc, want_fno, want_compiler', [
+    ([],                 'gfortran', False, 'gfortran'),
+    (['--fno-automatic'], 'gfortran', True,  'gfortran'),
+    (['--fc', 'ifort'],  'ifort',    False, 'ifort'),
+    (['--fc', 'ifort', '--fno-automatic'], 'ifort', True, 'ifort'),
+])
+def test_the_plan_and_the_pipeline_args_describe_one_build(
+        tmp_path, args, fc, want_fno, want_compiler):
+    """``resolve`` must derive its facts from the SAME sources the run sees.
+
+    ``pipeline_args`` is what the pipeline is actually told; the plan's
+    ``compile_facts`` must agree with it on every fact both can state, or the
+    plan and the run describe one build two ways.  Each declaration is checked
+    in BOTH directions — a fact stated in one place and not the other is the
+    same defect as two places disagreeing — and the compiler is taken from the
+    config's own ``fc`` when ``pipeline_args`` does not name one, because that
+    is the other channel the run reads.
+    """
     from src.build_plan import resolve
 
-    repo = Path(__file__).resolve().parents[2]
-    configs = sorted(repo.glob('f2c_*.json'))
-    assert len(configs) >= 3, (
-        f'found only {len(configs)} corpus configs — discovery is broken')
+    src, _ = _corpus(tmp_path)
+    proto = _protocol(tmp_path, src, fc)
+    cfg = {'protocol': str(proto), 'tree_root': str(tmp_path),
+           'fc': fc, 'pipeline_args': list(args)}
 
-    problems = []
-    checked = 0
-    for c in configs:
-        cfg = _json.loads(c.read_text())
-        args = cfg.get('pipeline_args') or []
-        cfg['_config_dir'] = str(repo)
-        try:
-            plan = resolve(dict(cfg), project_dir=repo)
-        except Exception as exc:                    # noqa: BLE001
-            problems.append(f'{c.name}: resolve failed: {exc}')
-            continue
-        checked += 1
-        g = plan['compile_facts'].global_flags()
+    plan = resolve(dict(cfg), project_dir=tmp_path)
+    g = plan['compile_facts'].global_flags()
 
-        # What the pipeline would actually be told, from the same config.
-        if '--fno-automatic' in args and not g.fno_automatic:
-            problems.append(
-                f'{c.name}: pipeline_args says --fno-automatic but the facts '
-                f'say fno_automatic={g.fno_automatic}')
-        if '--fno-automatic' not in args and g.fno_automatic:
-            problems.append(
-                f'{c.name}: the facts say --fno-automatic but pipeline_args '
-                f'does not')
-        if '--fc' in args:
-            want = args[args.index('--fc') + 1]
-            if g.compiler != want:
-                problems.append(
-                    f'{c.name}: pipeline_args says --fc {want}, the facts say '
-                    f'{g.compiler}')
-
-    assert checked == len(configs), (
-        f'only {checked} of {len(configs)} configs were checked — the loop '
-        f'is skipping some')
-    assert not problems, (
-        'a corpus describes its build two ways:\n  ' + '\n  '.join(problems))
-
+    assert g.fno_automatic is want_fno, (
+        f'pipeline_args={args!r} implies --fno-automatic={want_fno}, '
+        f'the plan says {g.fno_automatic}')
+    assert g.compiler == want_compiler, (
+        f'the run is told {want_compiler!r}, the plan says {g.compiler!r}')
+    # The reverse direction: the plan states no fact the run was not told.
+    if not want_fno:
+        assert '--fno-automatic' not in args

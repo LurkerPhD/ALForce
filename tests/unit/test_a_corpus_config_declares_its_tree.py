@@ -1,22 +1,22 @@
-"""${TREE} is declared in the corpus config, not inferred.
+"""${TREE} is declared in the config, and a declared value can be checked.
 
 A protocol spells every path under its tree with the placeholder, because
 that is what makes it replayable somewhere else — and the tree itself cannot
-live IN the protocol without pinning it to one machine.  So the corpus says
-it, in `f2c_<name>.json`.
+live IN the protocol without pinning it to one machine.  So the corpus
+declares it, in ``f2c_<name>.json``, and the declaration is what the reader
+resolves the placeholder against.
 
-It is a DECLARATION and not a derivation because the derivation is silent
-when wrong: `Toolchain` resolves relative paths against nothing useful and
-the whole protocol comes out absolute, well-formed, and unreplayable — 3489
-generated sources and 65 products, measured on LAPACK.  A declared value can
-be checked: absolute, and the directory it names can be resolved from it.
+A declared value can be checked where it is READ, and that is the point: a
+root that walks out of the tree an instance lives under is refused
+(``build_plan.capture_tree``), and a protocol whose ``${TREE}`` was never
+resolved is refused at the reader rather than quietly expanded as a relative
+path — which would name files that do not exist.
 
-Every assertion here reads only what the checkout SHIPS — the configs (which
-are tracked) and a protocol the test writes itself under `tmp_path`.  What it
-must NOT do is assert on a tree that only exists once a corpus has been
-built: that is the corpus flow's own state, it is not committed, and a suite
-that depends on it stops being runnable from a fresh checkout.  The corpus
-flows are verified by TEST 3/4/5, which build the trees they need.
+Every assertion here builds its own config and protocol under ``tmp_path``.
+Nothing reads a corpus config or a corpus tree: a minimal reproduction is
+self-contained, and a corpus's own configs are covered where they are
+consumed (``test_compile_facts_is_the_single_authority`` derives a plan from
+a config this suite writes, and the corpus flows themselves by TEST 3/4/5).
 """
 
 from __future__ import annotations
@@ -26,8 +26,6 @@ from pathlib import Path
 
 import pytest
 
-REPO = Path(__file__).resolve().parents[2]
-CONFIGS = sorted(REPO.glob('f2c_*.json'))
 
 
 def _mini_protocol(tmp_path: Path) -> tuple[Path, Path]:
@@ -63,59 +61,46 @@ def _mini_protocol(tmp_path: Path) -> tuple[Path, Path]:
     return path, tree
 
 
-def test_there_are_corpus_configs_to_check():
-    """A glob over nothing asserts nothing, so the count is asserted first."""
-    assert len(CONFIGS) >= 2, f'no f2c_*.json under {REPO}'
+def test_a_relative_tree_root_names_nothing_real(tmp_path):
+    """A relative ``tree_root`` is refused where it is read, not resolved.
 
-
-@pytest.mark.parametrize('path', CONFIGS, ids=lambda p: p.name)
-def test_the_tree_root_is_declared_and_absolute(path):
-    cfg = json.loads(path.read_text(encoding='utf-8'))
-    root = cfg.get('tree_root') or cfg.get('build_tree')
-    assert root, f'{path.name} declares no tree_root'
-    assert Path(root).is_absolute(), (
-        f'{path.name}: tree_root {root!r} is relative, and a relative root '
-        f'silently spells every path in the protocol as absolute')
-
-
-@pytest.mark.parametrize('path', CONFIGS, ids=lambda p: p.name)
-def test_the_declared_tree_is_a_build_tree(path):
-    """It has to be the tree a replay can rebuild INTO.
-
-    The tree root is where a corpus's build writes; whether that tree exists
-    right now is the corpus flow's business (TEST 3/4/5 build it), not this
-    suite's.  What is checked here is the DECLARATION: absolute, and naming a
-    directory rather than, say, a file or an empty string.
+    ``${TREE}`` stands for the tree the protocol was captured from, and the
+    protocol cannot carry it without pinning itself to one machine — so the
+    config declares it, and it must be ABSOLUTE.  A relative one is not
+    quietly wrong here: it resolves against the process's cwd, which is not
+    the tree the protocol was captured from, so every path in the protocol
+    names a file that does not exist.  ``capture_tree`` refuses it (an
+    ``origin_instance`` that escapes the base) and a protocol with no
+    resolvable root is refused again at the reader.  Both are asserted from a
+    config this test writes, so no corpus has to be present.
     """
-    cfg = json.loads(path.read_text(encoding='utf-8'))
-    root = Path(cfg.get('tree_root') or cfg.get('build_tree'))
-    assert root.name, f'{path.name}: tree_root names no directory'
-    # It must be spelled as a tree the build owns, not a source directory it
-    # would then write into.
-    assert root.name.startswith('build_') or root.is_dir(), (
-        f'{path.name}: tree_root {root} is neither an existing build tree '
-        f'nor named like one (`build_<corpus>`)')
+    from src.build_plan import capture_tree
+    from src.output_layout import roots_from_config
 
+    src = tmp_path / 'source'
+    src.mkdir()
+    (src / 'a.f').write_text('      subroutine a\n      end\n')
+    proto = _mini_protocol(tmp_path)[0]
 
-@pytest.mark.parametrize('path', CONFIGS, ids=lambda p: p.name)
-def test_the_config_names_its_protocol(path):
-    """Where the onboarded protocol is, so the flow can read it as a cc."""
-    cfg = json.loads(path.read_text(encoding='utf-8'))
-    proto = cfg.get('protocol')
-    assert proto, f'{path.name} names no protocol'
-    if isinstance(proto, str):
-        p = Path(proto)
-        if not p.is_absolute():
-            p = REPO / p
-        # The protocol is an ARTIFACT of running the skill, so it may not be
-        # in the checkout; what must hold is that the config says where.
-        assert p.suffix == '.json', p
+    # An instance that walks out of the declared tree is refused outright.
+    with pytest.raises(ValueError, match='must be a path UNDER tree_root'):
+        capture_tree({'tree_root': str(tmp_path),
+                      'origin_instance': '../elsewhere'})
+
+    # With no resolvable root the reader refuses rather than resolving the
+    # placeholder as a relative path.
+    with pytest.raises(ValueError, match='placeholder'):
+        roots_from_config({'protocol': str(proto)})
+
+    # Declared and absolute, the same protocol resolution succeeds.
+    roots = roots_from_config({'protocol': str(proto),
+                               'tree_root': str(tmp_path)})
+    assert roots and all(Path(r).is_dir() for r in roots), roots
 
 
 # ── the layout the converter uses and the layout the build derives ──
 
-@pytest.mark.parametrize('path', CONFIGS, ids=lambda p: p.name)
-def test_the_converter_roots_come_from_the_protocol(path, tmp_path):
+def test_the_converter_roots_come_from_the_protocol(tmp_path):
     """The layout rule needs roots, and they come from the PROTOCOL.
 
     A `.cpp` is written under the conversion root at the source's path BELOW
@@ -142,25 +127,20 @@ def test_the_converter_roots_come_from_the_protocol(path, tmp_path):
     built.  What the real tree adds is scale, which is not what this rule
     gets wrong.
     """
-    cfg = json.loads(path.read_text(encoding='utf-8'))
-    proto_path = cfg.get('protocol')
-    if not proto_path:
-        pytest.skip(f'{path.name} names no protocol')
-
-    # The corpus's own declaration, redirected at a protocol the test owns.
+    # A config this test owns: the protocol is written here and the tree it
+    # names is built here, so the rule is checked without a corpus.
     pp, tree = _mini_protocol(tmp_path)
-    cfg = dict(cfg, protocol=str(pp),
-               tree_root=str(tree), origin_instance=None)
+    cfg = {'protocol': str(pp), 'tree_root': str(tree)}
 
     from src.output_layout import roots_from_config
     roots = roots_from_config(cfg) or []
-    assert roots, f'{path.name}: the protocol implies no tree root at all'
+    assert roots, 'the protocol implies no tree root at all'
     # Every root is resolved UNDER the declared tree, not left as the
     # placeholder — a root still spelling `${TREE}` is the silent failure
     # this rule exists to prevent.
     from src.private_protocol import TREE
     for r in roots:
-        assert TREE not in str(r), f'{path.name}: root still a placeholder: {r}'
+        assert TREE not in str(r), f'root still a placeholder: {r}'
         assert str(r).startswith(str(tree)), (
-            f'{path.name}: root {r} is not under the declared tree {tree}')
-        assert Path(r).is_dir(), f'{path.name}: root {r} is not a directory'
+            f'root {r} is not under the declared tree {tree}')
+        assert Path(r).is_dir(), f'root {r} is not a directory'

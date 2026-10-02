@@ -54,19 +54,6 @@ PROG = """\
 def _run(cmd, **kw):
     import subprocess
     return subprocess.run(cmd, capture_output=True, text=True, timeout=300, **kw)
-def test_the_four_specifiers_are_emitted_at_all(tmp_path):
-    """The emitted call must name them — pinning the plumbing, not the values."""
-    f = tmp_path / "p.f90"
-    f.write_text(PROG)
-    out = tmp_path / "out2"
-    _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
-          str(f), "-o", str(out)])
-    cpp = list(out.glob("*.cpp"))[0].read_text()
-    for _spec in (".action(", ".position(", ".delim(", ".pad("):
-        assert _spec in cpp, (
-            f"INQUIRE lost {_spec} — the emitted call is {cpp.strip()[-200:]}")
-
-
 # ── F6: the two specifier lists must not drift apart ─────────────────────
 
 # Every INQUIRE specifier that returns a value, with a legal statement using
@@ -102,7 +89,11 @@ _VALUE_SPECS = [
 
 
 def test_every_value_specifier_reaches_hir(tmp_path):
-    """End-to-end over the whole specifier set, one statement per specifier."""
+    """留在 unit —— 它 import `_io_inquire_specs` 直接查**解析器映射与 ast_to_hir
+    字典两份表**是否覆盖同一个集合(纯 Python 内部权威), 四类都给不了。
+
+    (并列的「四个说明符都发射了」那条已删: e2e_single/inquire_char_specifiers.f90
+     打印四个说明符的**值**并与 gfortran 对拍 —— 缺一个值就错, 发射被严格覆盖。)"""
     from src.passes.ast_to_hir import _io_inquire_specs
     import json
 

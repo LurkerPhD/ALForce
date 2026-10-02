@@ -486,14 +486,12 @@ def _resolve_jobs(jobs: int | None = None) -> int:
 def run_config(fc: str, int8: bool, selected: list[str],
                jobs: int | None = None,
                mode: str = 'release', cc: str = 'g++',
-               on_result=None, phase_out=None) -> list[RunResult]:
+               on_result=None) -> list[RunResult]:
     """Run tests for one (fc, int8) configuration. Returns per-test results.
 
-    ``phase_out`` — optional ``Callable[[dict], None]``; called once with
-    this config's per-phase wall times (configure / convert / cache /
-    build+run).  Reports its OWN dict (the caller decides how to fold
-    configs together), and only at a normal return — a configure failure
-    returns early with nothing to report.
+    Per-phase wall times are logged (``timing [<fc> iN] ...``) from this
+    worker process directly, so the four parallel configs each leave their
+    own group in the log.
 
     ``on_result`` — optional ``Callable[[RunResult], None]`` invoked the
     moment each result is known (live progress display).  It must not
@@ -521,6 +519,17 @@ def run_config(fc: str, int8: bool, selected: list[str],
         now = time.monotonic()
         _ph[label] = _ph.get(label, 0.0) + (now - _ph['_last'])
         _ph['_last'] = now
+
+    def _emit_phases() -> None:
+        # Logged from the worker itself: the four configs run in separate
+        # processes and each leaves its own tagged group in the log.  Every
+        # return path must call this — the results cache short-circuits
+        # before the last phase (see the "all N tests fresh" early return),
+        # which is exactly the run where knowing the phases matters.
+        _ph.pop('_last', None)
+        for label, dt in _ph.items():
+            log.action(f"timing [{fc_short} i{'8' if int8 else '4'}] "
+                       f"{label} — {dt:.1f}s", action=Action.INFO)
 
     jobs = _resolve_jobs(jobs)
     fc_short = compiler_short(fc)
@@ -798,6 +807,7 @@ def run_config(fc: str, int8: bool, selected: list[str],
         # Cached results were streamed via on_result but must ALSO land in
         # the returned list (summary table / save_results / todo sync).
         results.extend(cached)
+        _emit_phases()
         return results
 
     # Cache-hit tests (partial case): their PASS results were streamed via
@@ -1085,9 +1095,7 @@ def run_config(fc: str, int8: bool, selected: list[str],
                 for tg in (f'f2c_{t}_cpp', f'f2c_{t}_{fc_short}',
                            f'f2c_{t}_convert')):
             on_result(r)
-    if phase_out is not None:
-        _ph.pop('_last', None)
-        phase_out(dict(_ph))
+    _emit_phases()
     return results
 
 
@@ -1541,51 +1549,45 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
         fc_list = ['ifort', 'gfortran'] if fc is None else [fc]
         configs = [(f, i8) for i8 in int8_modes for f in fc_list]
         _t_cfg = _time.monotonic()
-        per_config: list[dict] = []
         results += _run_configs(configs, build_tests, jobs=jobs,
-                                mode=mode, cc=cc, on_result=on_result,
-                                phase_out=per_config)
+                                mode=mode, cc=cc, on_result=on_result)
         # The configs ran in PARALLEL, so their wall clock is one window;
         # each worker's internal phases are summed across configs, which is
         # the CPU time those phases cost.  Both are reported: the window is
         # what the whole run waited for, the sums are where it went.
         _phase['  configs (4 in parallel, WALL)'] = _time.monotonic() - _t_cfg
-        for d in per_config:
-            for k, v in d.items():
-                _phase[f'    {k}'] = _phase.get(f'    {k}', 0.0) + v
 
     _report_phase_times(_phase, _time.monotonic() - _t_start)
     return results
 
 
-def _report_phase_times(phase: dict[str, float],
-                        total: float) -> None:
-    """Emit the runner's sequential phase breakdown through ``log.action``.
+def _report_phase_times(phase: dict[str, float], total: float) -> None:
+    """Emit the runner's SEQUENTIAL phase breakdown via ``log.action``.
 
     Same interface as every other line, so it lands in the log stream (and
-    the tee'd file) rather than as a bare print.  The phases are
-    sequential, so their sum is *total* — the block the caller's own
-    "run tests" mark measures.
+    the tee'd file).  The phases are sequential, so their sum is *total* —
+    the block the caller's own "run tests" mark measures.  The compiler
+    configs run in PARALLEL inside one of them, so their internal phases
+    are logged by each worker instead: summing them would sum CPU time,
+    which could never add to a wall-clock total.
     """
-    log.action(f"timing — runner phases ({len(phase)}, sequential, sum "
+    log.action(f"timing — runner phases (sequential; sum "
                f"{sum(phase.values()):.1f}s of {total:.1f}s)",
                action=Action.INFO)
     for label, dt in phase.items():
         log.action(f"  {label} — {dt:.1f}s", action=Action.INFO)
 
 
-def _run_config_worker(cfg, tests, jobs_per, mode, cc, phase_out=None
-                       ) -> list[RunResult]:
+def _run_config_worker(cfg, tests, jobs_per, mode, cc) -> list[RunResult]:
     """Module-level worker for :func:`_run_configs` (must be picklable)."""
     f, i8 = cfg
     return run_config(f, i8, tests, jobs=jobs_per, mode=mode, cc=cc,
-                      on_result=None, phase_out=phase_out)
+                      on_result=None)
 
 
 def _run_configs(configs: list[tuple[str, bool]], tests: list[str],
                  jobs: int | None, mode: str, cc: str,
-                 on_result=None, _executor=None,
-                 phase_out: list | None = None) -> list[RunResult]:
+                 on_result=None, _executor=None) -> list[RunResult]:
     """Run *configs* in parallel (one worker process per config).
 
     The 4 configs (ifort/gfortran × i4/i8) are independent: each has its
@@ -1614,41 +1616,18 @@ def _run_configs(configs: list[tuple[str, bool]], tests: list[str],
     n_cores = jobs if jobs is not None else (os.cpu_count() or 1)
     jobs_per = max(1, n_cores // len(configs)) if not single else jobs
 
-    # Each worker fills its OWN dict, so the phases come back as separate
-    # entries rather than racing on one shared mapping -- and they must be
-    # separate: the configs run in parallel, so summing them is summing
-    # CPU time, which is the only per-config number that means anything.
-    local_out: list[dict] = []
     if single:
-        flat = _run_config_worker(
-            configs[0], tests, jobs_per, mode, cc,
-            *((local_out.append,) if phase_out is not None else ()))
+        flat = _run_config_worker(configs[0], tests, jobs_per, mode, cc)
     else:
         executor_factory = _executor or concurrent.futures.ProcessPoolExecutor
         with executor_factory(max_workers=len(configs)) as ex:
-            mgr = None
-            outs = None
-            if phase_out is not None:
-                # A Manager list is picklable and shared, so the worker
-                # processes can append their dicts through it.
-                mgr = __import__('multiprocessing').Manager()
-                outs = mgr.list()
-            # Pass the 6th argument ONLY when phases are being collected:
-            # _run_config_worker's arity is its contract, and the tests
-            # substitute a 5-parameter fake worker for it.
-            future_list = [ex.submit(
-                _run_config_worker, c, tests, jobs_per, mode, cc,
-                *( (outs.append,) if outs is not None else () ))
-                for c in configs]
+            future_list = [ex.submit(_run_config_worker, c, tests, jobs_per,
+                                     mode, cc)
+                           for c in configs]
             # Keep config order stable for consumers (fingerprint cache,
             # todo_v2 sync count per-config identically).
             ordered = [f.result() for f in future_list]
             flat = [r for rs in ordered for r in rs]
-            if outs is not None:
-                local_out = list(outs)
-                mgr.shutdown()
-    if phase_out is not None:
-        phase_out.extend(local_out)
     if on_result is not None:
         for r in flat:
             on_result(r)

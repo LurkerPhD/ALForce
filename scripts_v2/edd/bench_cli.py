@@ -51,8 +51,17 @@ def _target(plan, build_dir: Path, exe: Path | None) -> Path | None:
         # registrations at all and reported the suite clean with zero checks
         # behind it — which is the failure the plan's own floors exist to
         # catch, caught by them.
+        #
+        # `<tree>/build` is the SECOND layout, and a real one: CMake's default
+        # out-of-source build writes its registrations under `build/`, so a
+        # corpus measured in its own single tree (the pure-Fortran reference
+        # onboarding is verified against) keeps them there.  Without it the
+        # search found no registrations and reported TOTAL 0 — a suite that
+        # judged nothing, which is exactly what onboarding refuses.
         for candidate in (build_dir / 'curr' / 'build',
-                          build_dir / 'curr', build_dir):
+                          build_dir / 'curr',
+                          build_dir / 'build',
+                          build_dir):
             if (candidate / 'CTestTestfile.cmake').is_file():
                 return candidate
         return build_dir / 'curr' / 'build'

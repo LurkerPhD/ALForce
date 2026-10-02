@@ -105,7 +105,17 @@ def _run(cmd, **kw):
     shutil.which("gfortran") is None or shutil.which("g++") is None,
     reason="gfortran and g++ are both required to pin the reference side")
 def test_etime_function_form_compiles_and_agrees_with_gfortran(tmp_path):
-    """``T1 = ETIME(TARRAY)`` must compile and return the total."""
+    """``T1 = ETIME(TARRAY)`` must compile and return the total.
+
+    留在 unit, 不迁 e2e —— 判据 `ABS(T1 - TARRAY(1) - TARRAY(2)) < 1e-4`
+    对**计时器分辨率**敏感, 而 e2e 恒用 `-O3 -DNDEBUG` 编参考侧:
+    实测同一份源码 `-O0` 6/6 印 `IS USER PLUS SYSTEM`, `-O3` 6/6 印
+    `DISAGREES`(去掉计算循环后结论不变, 故不是循环被折衷)。裸 `gfortran`
+    (本文件用的)默认 `-O0`, 这正是这条判据成立的前提。
+
+    另: `INTRINSIC ETIME` 语句也必须去掉 —— ETIME 不是标准内建, ifort 直接
+    `error #6407` 拒绝, 带着它连参考侧都编不出来。
+    """
     f = tmp_path / "etime.f"
     f.write_text(PROG)
 

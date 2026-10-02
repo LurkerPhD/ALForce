@@ -21,7 +21,8 @@ from .. import webprogress
 from .. import reconcile
 from .. import state as st
 from ..config import PROJECT_ROOT, run_setup_if_needed
-from ..gitguard import check_critical_clean, git_status_all
+from ..gitguard import (
+    check_critical_clean, corpus_guard_paths, git_status_all)
 from ..log import Action
 from ..log import C
 from ..mod import NEXT, EXIT, ABORT, register
@@ -117,7 +118,10 @@ def edd_git_critical(ctx) -> str:
     without committing work-in-progress first.  It is announced as a
     warning instead, so the state the numbers came from is still visible.
     """
-    critical_dirty = check_critical_clean(PROJECT_ROOT)
+    _cfg = getattr(ctx, 'cfg', None) if ctx is not None else None
+    _csrc, _cbuild = corpus_guard_paths(_cfg, PROJECT_ROOT)
+    critical_dirty = check_critical_clean(PROJECT_ROOT, source_prefix=_csrc,
+                                          build_prefix=_cbuild)
     if critical_dirty:
         will_write = ctx is not None and getattr(ctx, 'fix', False)
         if will_write:
@@ -132,7 +136,8 @@ def edd_git_critical(ctx) -> str:
                    f"({len(critical_dirty)} file(s)) — continuing: this run "
                    f"does not write them (no --fix)", action=Action.WARN)
         return NEXT
-    gs = git_status_all(PROJECT_ROOT)
+    gs = git_status_all(PROJECT_ROOT, source_prefix=_csrc,
+                        build_prefix=_cbuild)
     non_critical = [f for f in gs['all'] if f not in critical_dirty]
     if non_critical:
         log.action(f"Non-critical paths have "

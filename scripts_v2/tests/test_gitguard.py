@@ -13,7 +13,9 @@ def test_categorize_paths_all_buckets():
         'tests/e2e_multi/gap_abc/main.f', 'benchmarks/NASTRAN-95/source/m.f',
         'build_nastran/f2c_state.json', 'scripts/foo.py', 'README.md',
     ]
-    cat = gitguard.categorize_paths(paths)
+    cat = gitguard.categorize_paths(
+        paths, source_prefix='benchmarks/NASTRAN-95/',
+        build_prefix='build_nastran/')
     assert cat['src']['runtime'] == ['src/runtime/common.h']
     assert cat['src']['non_runtime'] == ['src/passes/a.py']
     assert cat['tests']['all'] == ['tests/e2e_single/x.f',
@@ -22,8 +24,10 @@ def test_categorize_paths_all_buckets():
     assert cat['tests']['by_stem']['e2e_single'] == ['tests/e2e_single/x.f']
     assert cat['tests']['by_stem']['e2e_multi'] == \
         ['tests/e2e_multi/gap_abc/main.f']
-    assert cat['nastran'] == ['benchmarks/NASTRAN-95/source/m.f']
-    assert cat['build_nastran'] == ['build_nastran/f2c_state.json']
+    # The corpus's own source and build trees are ONE bucket, keyed by the
+    # prefixes the caller derived from the ACTIVE corpus's config.
+    assert cat['corpus'] == ['benchmarks/NASTRAN-95/source/m.f',
+                             'build_nastran/f2c_state.json']
     assert cat['other'] == ['scripts/foo.py', 'README.md']
 
 

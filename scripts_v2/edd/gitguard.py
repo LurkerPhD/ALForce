@@ -15,22 +15,48 @@ from . import log
 from .log import Action
 
 
-CRITICAL_PATHS = ['src/', 'tests/', 'benchmarks/NASTRAN-95/', 'build_nastran']
+CRITICAL_PATHS = ['src/', 'tests/']
 
-# Rollback roots per protected area (passed to git_checkout).
-ROLLBACK_DIRS = {'tests': 'tests', 'src': 'src',
-                 'nastran': 'benchmarks/NASTRAN-95/source'}
+#: The two roots of the ACTIVE corpus a guard protects, repo-relative, or
+#: ``('', '')`` for a checkout that names none.  Read from the corpus config
+#: rather than hardcoded: which directories are "the corpus's own source" and
+#: "its build tree" is a per-corpus fact (NASTRAN's is not MYSTRAN's), and
+#: hardcoding one corpus left every other corpus's tree unprotected.
+def corpus_guard_paths(cfg: dict | None, repo_root: Path) -> tuple[str, str]:
+    """``(source_prefix, build_prefix)`` for *cfg*, repo-relative.
+
+    *source_prefix* protects the corpus's own source tree (a check-out the
+    agent must never edit); *build_prefix* protects its build tree.  A
+    relative ``target_dir``/``corpus_root`` is taken against the repo root.
+    """
+    if not cfg:
+        return '', ''
+
+    def _rel(value) -> str:
+        if not value:
+            return ''
+        p = Path(value)
+        if p.is_absolute():
+            try:
+                return str(p.relative_to(repo_root)).rstrip('/') + '/'
+            except ValueError:
+                return ''
+        return str(p).rstrip('/') + '/'
+
+    return _rel(cfg.get('corpus_root')), _rel(cfg.get('target_dir'))
 
 
-def categorize_paths(paths: list[str]) -> dict:
+def categorize_paths(paths: list[str], *,
+                     source_prefix: str = '', build_prefix: str = '') -> dict:
     """Split file paths into pre-defined directory categories.
 
     Returns ``src: {runtime, non_runtime, all}``, ``tests: {by_stem, all}``,
-    ``nastran``, ``build_nastran``, ``other``.
+    ``corpus`` (the ACTIVE corpus's own source tree and build tree, per
+    *source_prefix*/*build_prefix*), ``other``.
     """
     src_runtime, src_other = [], []
     tests_by_stem: dict[str, list[str]] = {}
-    tests_all, nastran, build_nastran, other = [], [], [], []
+    tests_all, corpus, other = [], [], []
     for p in paths:
         if p.startswith('src/runtime/'):
             src_runtime.append(p)
@@ -42,23 +68,22 @@ def categorize_paths(paths: list[str]) -> dict:
             stem = rel.split('/')[0]
             stem = stem.rsplit('.', 1)[0] if '.' in stem else stem
             tests_by_stem.setdefault(stem, []).append(p)
-        elif p.startswith('benchmarks/NASTRAN-95/'):
-            nastran.append(p)
-        elif p.startswith('build_nastran'):
-            build_nastran.append(p)
+        elif (source_prefix and p.startswith(source_prefix)) or \
+                (build_prefix and p.startswith(build_prefix)):
+            corpus.append(p)
         else:
             other.append(p)
     return {
         'src': {'runtime': src_runtime, 'non_runtime': src_other,
                 'all': src_runtime + src_other},
         'tests': {'by_stem': tests_by_stem, 'all': tests_all},
-        'nastran': nastran,
-        'build_nastran': build_nastran,
+        'corpus': corpus,
         'other': other,
     }
 
 
-def git_status_all(root: Path) -> dict:
+def git_status_all(root: Path, *, source_prefix: str = '',
+                   build_prefix: str = '') -> dict:
     """Single ``git status --porcelain`` call with categorized views.
 
     Top-level keys: ``modified / untracked / deleted / staged / all``.
@@ -66,20 +91,34 @@ def git_status_all(root: Path) -> dict:
     """
     gs = git_status(root)
     gs['by_type'] = {
-        'modified': categorize_paths(gs['modified']),
-        'untracked': categorize_paths(gs['untracked']),
-        'deleted': categorize_paths(gs['deleted']),
-        'staged': categorize_paths(gs['staged']),
+        'modified': categorize_paths(gs['modified'], source_prefix=source_prefix,
+                                     build_prefix=build_prefix),
+        'untracked': categorize_paths(gs['untracked'], source_prefix=source_prefix,
+                                      build_prefix=build_prefix),
+        'deleted': categorize_paths(gs['deleted'], source_prefix=source_prefix,
+                                    build_prefix=build_prefix),
+        'staged': categorize_paths(gs['staged'], source_prefix=source_prefix,
+                                   build_prefix=build_prefix),
     }
     return gs
 
 
-def check_critical_clean(root: Path) -> list[str]:
-    """Return the dirty critical paths (src/, tests/, NASTRAN, build_nastran).
+def check_critical_clean(root: Path, *,
+                         source_prefix: str = '',
+                         build_prefix: str = '') -> list[str]:
+    """Return the dirty critical paths (src/, tests/, and the corpus's own).
 
-    Non-critical dirt (scripts/, docs/, *.md, *.json) is allowed.
+    Non-critical dirt (scripts/, docs/, *.md, *.json) is allowed.  The
+    corpus's source and build trees are critical only when a caller names
+    them (from the active corpus's config); without them the guard covers
+    the transpiler's own src/ and tests/.
     """
-    return git_dirty(root, CRITICAL_PATHS)
+    critical = list(CRITICAL_PATHS)
+    if source_prefix:
+        critical.append(source_prefix)
+    if build_prefix:
+        critical.append(build_prefix)
+    return git_dirty(root, critical)
 
 
 def verify(condition: bool, fail_msg: str, root: Path,

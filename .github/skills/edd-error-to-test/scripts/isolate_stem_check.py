@@ -183,7 +183,8 @@ def _conversion_set(stem: str, state_path: Path, cpp_candidates: Path,
 
 
 def isolate_build(stem: str, state_path: Path, build_dir: Path,
-                  cpp_candidates: Path, jobs: int) -> Path:
+                  cpp_candidates: Path, jobs: int,
+                  config_path: Path) -> Path:
     """Build a project copy with *stem* (and, if it is a MODULE producer, its
     transitive consumer closure) converted to C++.
 
@@ -217,8 +218,11 @@ def isolate_build(stem: str, state_path: Path, build_dir: Path,
     build_dir.mkdir(parents=True, exist_ok=True)
     tmp_state.write_text(json.dumps(state, indent=2))
 
-    cfg = _json.loads((PROJECT_ROOT / 'f2c_mystran.json').read_text())
-    cfg['_config_dir'] = str(PROJECT_ROOT)
+    # The corpus's OWN config, the one the caller named with --config.  This
+    # used to be hardcoded to f2c_mystran.json, so an isolate check for any
+    # other corpus was built with MYSTRAN's flags and target.
+    cfg = _json.loads(config_path.read_text())
+    cfg['_config_dir'] = str(config_path.resolve().parent)
     builder = builder_for(cfg, target_dir=build_dir.parent)
     fflags, cxxflags = builder._get_flags('release')
     ok, output = builder._build_mixed(
@@ -299,7 +303,7 @@ def main() -> None:
     scope = "single stem" if len(convert) == 1 else \
         f"{len(convert)} stems (producer + consumer closure)"
     exe = isolate_build(args.stem, state_path, build_dir,
-                        cpp_candidates, args.jobs)
+                        cpp_candidates, args.jobs, cfg_path)
     print(f"[isolate] built: {exe}  (converted: {scope}, lead {args.stem})")
 
     # Re-run the plan against the golden baseline.  The corpus's own plan

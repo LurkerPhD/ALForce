@@ -14,7 +14,8 @@ from .. import verify
 from ..config import PROJECT_ROOT
 from ..fix import (et_task_prompt, _find_src_file,
                    _run_tdd)
-from ..gitguard import git_status_all, verify as gverify
+from ..gitguard import (
+    corpus_guard_paths, git_status_all, verify as gverify)
 from .. import log
 from ..log import Action
 
@@ -197,7 +198,13 @@ def et_verify_a(ctx) -> str:
                            f"uncommitting so the gap test stays collectable",
                            action=Action.FAIL)
                 git_reset_mixed(root, ctx.head_before)
-    gs = git_status_all(root)
+    # The ACTIVE corpus's own roots, from its config — a corpus's source tree
+    # and build tree are per-corpus (NASTRAN's is not MYSTRAN's), so the guard
+    # derives them rather than naming one corpus.
+    corpus_src, corpus_build = corpus_guard_paths(
+        getattr(ctx, 'cfg', None), PROJECT_ROOT)
+    gs = git_status_all(root, source_prefix=corpus_src,
+                        build_prefix=corpus_build)
     t = gs['by_type']
     ok = True
     old_test_mods = (t['modified']['tests']['all']
@@ -209,14 +216,11 @@ def et_verify_a(ctx) -> str:
     src_mods = t['modified']['src']['all'] + t['untracked']['src']['all']
     ok &= gverify(not src_mods, f'Agent modified src/: {src_mods}', root, 'src',
                   ok_msg='Agent did not modify src/')
-    nastran_mods = t['modified']['nastran'] + t['untracked']['nastran']
-    ok &= gverify(not nastran_mods,
-                  f'Agent modified NASTRAN source: {nastran_mods}',
-                  root, 'benchmarks/NASTRAN-95/source',
-                  ok_msg='Agent did not modify NASTRAN source')
-    bd_mods = t['modified']['build_nastran'] + t['untracked']['build_nastran']
-    ok &= gverify(not bd_mods, f'Agent modified build_nastran/: {bd_mods}', root,
-                  ok_msg='Agent did not modify build_nastran/')
+    corpus_mods = t['modified']['corpus'] + t['untracked']['corpus']
+    ok &= gverify(not corpus_mods,
+                  f'Agent modified the corpus source/build: {corpus_mods}',
+                  root, corpus_src,
+                  ok_msg='Agent did not modify the corpus source/build')
     src_bad = t['deleted']['src']['all'] + t['staged']['src']['all']
     ok &= gverify(not src_bad,
                   f'Agent changed src/ (deleted/staged): {src_bad}',

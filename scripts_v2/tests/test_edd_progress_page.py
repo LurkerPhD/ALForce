@@ -48,8 +48,8 @@ class _Args:
 @pytest.fixture(autouse=True)
 def _clean_git(monkeypatch):
     """The flow starts with a git critical-path check; keep it off the repo."""
-    monkeypatch.setattr(edd_mods, 'check_critical_clean', lambda paths: True)
-    monkeypatch.setattr(edd_mods, 'git_status_all', lambda: [])
+    monkeypatch.setattr(edd_mods, 'check_critical_clean', lambda *a, **k: True)
+    monkeypatch.setattr(edd_mods, 'git_status_all', lambda *a, **k: [])
 
 
 def _publish_fixture(tmp_path):

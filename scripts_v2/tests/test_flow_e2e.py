@@ -36,10 +36,10 @@ def _clean_git(monkeypatch):
     """bisect_flow now starts with edd_git_critical; the synthetic tests run
     on a tmp_path dummy project and must not be gated by the real repo's
     git status (which may legitimately be dirty during development)."""
-    monkeypatch.setattr(edd_mods, 'check_critical_clean', lambda root: [])
+    monkeypatch.setattr(edd_mods, 'check_critical_clean', lambda *a, **k: [])
     monkeypatch.setattr(edd_mods, 'git_status_all',
-                        lambda root: {'all': [], 'untracked': [],
-                                      'deleted': [], 'staged': []})
+                        lambda *a, **k: {'all': [], 'untracked': [],
+                                         'deleted': [], 'staged': []})
 
 from dummy_project import generate_dummy_project  # noqa: E402
 

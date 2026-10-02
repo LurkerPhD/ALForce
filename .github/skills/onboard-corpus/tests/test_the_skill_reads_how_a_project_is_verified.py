@@ -555,3 +555,44 @@ def test_the_generic_module_names_no_corpus(tmp_path):
            and id(n) not in docs
            and re.search(r'nastran|mystran|lapack', n.value, re.I)]
     assert not bad, f'the extractor names a corpus: {bad}'
+
+
+# ── 3. a declared suite WIDTH must reach the plan ─────────────
+
+def test_a_declared_suite_width_is_bound_into_the_plan(tmp_path):
+    """The width a suite is measured at is a CORPUS declaration, and a width
+    that never reaches the plan is not a width.
+
+    The drivers are CPU-bound and contend, so a baseline recorded at one
+    width and compared against a run at another is a different measurement —
+    which is why the corpus pins it.  The plan must therefore both bind the
+    value and supply it, and the two must agree.
+
+    Measured defect: ``_verification_from_registry`` reads ``suite_jobs``
+    from the rules, but ``_corpus_rules`` never emitted it, so a corpus that
+    declared 8 had it read as 0 and the suite ran at whatever width it chose.
+    The value was declared and nothing read it, which looks identical to not
+    having declared it at all.
+    """
+    tree = _registered_tree(tmp_path)
+    proto = _proto(tests=[{'name': 't', 'command': ['x']}])
+    decl = tmp_path / 'benchmark_facts.json'
+    decl.write_text(json.dumps({'suite_jobs': 8}))
+
+    v = capture_verification(proto, tree, tree, None, declaration=decl)
+
+    assert v['run']['jobs'] == 8
+    assert v['run']['argv'][:3] == ['ctest', '-j', '{jobs}']
+
+
+def test_a_corpus_that_declares_no_width_binds_NO_jobs(tmp_path):
+    """A plan that bound ``{jobs}`` with no value would measure whatever the
+    machine happens to have — ``problems()`` refuses exactly that, so the
+    binding must be absent when the corpus declared no width."""
+    tree = _registered_tree(tmp_path)
+    proto = _proto(tests=[{'name': 't', 'command': ['x']}])
+
+    v = capture_verification(proto, tree, tree, None)
+
+    assert 'jobs' not in v['run']
+    assert '{jobs}' not in v['run']['argv']

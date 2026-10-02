@@ -1915,6 +1915,15 @@ def _corpus_rules(declaration: Path | str | None) -> dict:
         found['section_pattern'] = str(spec['section_pattern'])
     if spec.get('total_label'):
         found['total_label'] = str(spec['total_label'])
+    # The width a suite is measured at, read from the declaration's TOP level
+    # rather than under ``comparison``: it is a measurement parameter, not a
+    # way of comparing two runs.  It must be captured here or the capture's
+    # own reader (`_verification_from_registry`) sees it as 0 — the width was
+    # once declared and silently read as absent, so the suite ran at a width
+    # nobody chose.
+    if isinstance(raw.get('suite_jobs'), int) and not isinstance(
+            raw['suite_jobs'], bool):
+        found['suite_jobs'] = int(raw['suite_jobs'])
     return found
 
 

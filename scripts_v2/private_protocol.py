@@ -290,6 +290,13 @@ class Protocol:
     #: difference silently changes where every generated source lands);
     #: ``layout`` says whether the build ran in the source tree or beside it.
     capture: dict = field(default_factory=dict)
+    #: Infrastructure the corpus needs ONCE for the repeated builds and runs
+    #: that follow -- a `git submodule` fetch, a portability patch, an overlay
+    #: copy.  Each op carries a CHECK (the corpus's own way of telling it is
+    #: already done), so it runs AT MOST ONCE and a repeat is a no-op; the
+    #: build is reproducible from a raw checkout without paying for the setup
+    #: on every build.  Empty when the corpus needs none.
+    prepare: list[dict] = field(default_factory=list)
     #: Build facts a compile database cannot carry: the optimization level
     #: the CONVERTED code is built at (which may differ from the source's),
     #: the policy flags every unit gets, and the include/module directories
@@ -348,6 +355,7 @@ class Protocol:
             'generated_inputs': [dict(g) for g in self.generated_inputs],
             'products': [p.to_json() for p in self.products],
             'build': dict(self.build or {}),
+            'prepare': [dict(x) for x in (self.prepare or ())],
             'own_roots': list(self.own_roots or ()),
             'tests': list(self.tests or ()),
             'support_files': list(self.support_files or ()),
@@ -377,6 +385,7 @@ class Protocol:
             support_files=list(d.get('support_files') or ()),
             capture=dict(d.get('capture') or {}),
             build=dict(d.get('build') or {}),
+            prepare=list(d.get('prepare') or ()),
             version=ver,
             comment=d.get('comment') or '',
         )

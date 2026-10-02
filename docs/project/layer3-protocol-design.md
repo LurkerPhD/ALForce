@@ -42,6 +42,7 @@
   "generated_inputs": [ ... ],               // 空 = 不生成
   "products":         [ ... ],               // kind(exe|archive)/members|objects/libs/driver
   "build":            {flags:{optimize,policy}, module_dirs, include_dirs},
+  "prepare":          [ {op, check, run} ],  // 幂等:check 成立则跳过(空=无需)
   "own_roots":        [],                    // 空 = 全部是语料自己的
   "tests":            [ ... ],               // 空 = 无注册测试
   "support_files":    [ ... ],               // 空 = 无
@@ -107,10 +108,10 @@
    - 因此 `capture.tree` 记录**观察到的**构建树;部署侧 `origin_instance` 必须**等于**它
      (实测:外源 fresh 协议配 `origin_instance=origin_release/build` 才自洽,配 `origin_release`
      则 converter 与 builder 各选一个根、落点分歧)。skill **不要覆盖** `--tree-root`。
-3. **一次性准备不进协议**(作者):打补丁、submodule 这类**只做一次**的事情,**不写进协议**;
-   skill 自己生成补丁/准备脚本并**执行一遍**,协议只描述**准备完成后的**项目
-   (NASTRAN 改源码、MYSTRAN 的 submodule 等)。协议因此更简:它描述的是可重建的构建,
-   不是「如何把原始 checkout 变成可构建」。
+3. **`prepare` 段(幂等)**:打补丁、submodule 这类**只做一次**的基础设施**写进协议**,但每个 op
+   带一个 **`check`**(语料自己的「已完成」判据,如某路径已存在)→ 成立则**跳过**,最多执行一次。
+   目的:为后续**反复的构建/验证**提供**持久化基础设施**(原始 checkout → 可构建,只付一次代价)。
+   例:NASTRAN 改源码、MYSTRAN 取 submodule。
 4. **`build` 段**:`optimize`/`policy_flags`/`module_dirs`/`include_dirs` 收敛进协议。
 5. **消除 `facts_*`**:每一项改从**项目内**来源抽取(§4);抽不出的按"抽取器缺口"处理,
    而不是回退为声明。目标:仓库里**没有** `facts_<corpus>.json`。

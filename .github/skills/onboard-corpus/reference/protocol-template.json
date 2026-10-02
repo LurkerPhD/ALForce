@@ -131,6 +131,26 @@
   "_own_roots": "The directories (tree-relative) that are the corpus's OWN units, when its build pulls in third-party subprojects it should NOT convert. Empty `[]` means every compiled unit is the corpus's own.",
 
 
+  "prepare": [
+    {
+      "_README": [
+        "Infrastructure the corpus needs ONCE, for the repeated builds and runs",
+        "that follow: a `git submodule` fetch, a portability patch, an overlay",
+        "copy, a configure step. Each entry carries a CHECK -- the corpus's own",
+        "way of telling it is already done -- so it runs AT MOST ONCE and a",
+        "repeat is a no-op ('the submodule is already there, do not re-fetch').",
+        "That is what lets a rebuild start from a raw checkout without paying",
+        "for the setup every time. Empty `[]` when the corpus needs none."
+      ],
+      "op": "submodule",
+      "_op": "'submodule' | 'patch' | 'copy' | 'configure'.",
+      "check": {"path": "submodules/vendor-lib"},
+      "_check": "How to know this is ALREADY done, as a predicate over the tree. A `path` that must EXIST (with `exists: true`, the default) or must be ABSENT (`exists: false`, e.g. a marker a patch writes). When it holds, the step is SKIPPED.",
+      "run": "git submodule update --init submodules/vendor-lib",
+      "_run": "The command to run when the check does not hold. A shell line."
+    }
+  ],
+
   "build": {
     "_README": [
       "Build facts a compile database cannot carry: which optimization level the",

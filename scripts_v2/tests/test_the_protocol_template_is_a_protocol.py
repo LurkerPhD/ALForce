@@ -27,7 +27,7 @@ _TEMPLATE = (_REPO / '.github' / 'skills' / 'onboard-corpus' / 'reference'
 #: them, so a corpus is never left guessing whether a section it does not use
 #: should be absent or empty.
 _SECTIONS = ('protocol_version', 'capture', 'compilation', 'generated_inputs',
-             'products', 'build', 'own_roots', 'tests',
+             'products', 'build', 'prepare', 'own_roots', 'tests',
              'support_files', 'comment')
 
 

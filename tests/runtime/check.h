@@ -31,6 +31,15 @@ inline int& failures() {
     return n;
 }
 
+// How many checks RAN (pass or fail).  Kept because "no failures" and "no
+// checks" are indistinguishable from the exit status alone: a probe whose
+// body was emptied reports PASS, which is worse than no probe at all.  The
+// same reasoning as refusing an empty-output diff as equality.
+inline int& checks() {
+    static int n = 0;
+    return n;
+}
+
 // Rendered on failure only.  The overloads cover what a runtime probe
 // actually compares against; anything else falls back to std::to_string,
 // which fails to compile in the one probe that tries to print it — a
@@ -50,6 +59,7 @@ template <typename T>
 inline std::string show(const T& v) { return std::to_string(v); }
 
 inline void report(const char* file, int line, const char* what, bool ok) {
+    ++checks();
     if (ok) return;
     std::fprintf(stderr, "CHECK FAILED %s:%d: %s\n", file, line, what);
     ++failures();
@@ -58,6 +68,7 @@ inline void report(const char* file, int line, const char* what, bool ok) {
 template <typename A, typename B>
 inline void report_eq(const char* file, int line, const char* what,
                       const A& got, const B& want) {
+    ++checks();
     if (got == want) return;
     std::fprintf(stderr, "CHECK FAILED %s:%d: %s\n", file, line, what);
     std::fprintf(stderr, "    got  %s\n", show(got).c_str());
@@ -65,7 +76,12 @@ inline void report_eq(const char* file, int line, const char* what,
     ++failures();
 }
 
-inline int done() { return failures() == 0 ? 0 : 1; }
+inline int done() {
+    std::fprintf(stderr, "[%d checks, %d failures]\n", checks(), failures());
+    // A probe that ran nothing FAILS: its exit status would otherwise be
+    // the same as an all-passing one.
+    return (failures() == 0 && checks() > 0) ? 0 : 1;
+}
 
 }  // namespace rt_check
 

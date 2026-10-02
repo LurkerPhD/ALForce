@@ -1,5 +1,12 @@
 """Per-file -finit-local-zero must reach the generated code.
 
+**为什么整体留 unit(2026-10-02 重审)**: 被测机制是「flag 从**逐文件**的
+`compile_commands.json` 传来」。而 e2e 门禁的参考侧 `FORT_BASE` **本来就带**
+`-finit-local-zero`, 转换侧也带 `--finit-local-zero`(见 ninja 的真实命令行) ——
+于是"故意弄脏栈再读局部量"在 e2e 里**两侧都是 0**, 用例会**假过**, 什么也没证。
+只有 unit 能: 自己造一份不带该 flag 的 cc.json, 让"逐文件"这条路径成为唯一来源。
+
+
 R30.  Judged by printing an un-initialized local after deliberately
 dirtying the stack: a callee writes a large buffer, returns, and the next
 call reads a same-sized local that reuses those stack slots.

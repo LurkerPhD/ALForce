@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-// Unit test: the f2c::arr runtime contract
+// The f2c::arr runtime contract (tests/runtime/ — exit status is the verdict)
 //
 // The only test that exercises the array runtime's C++ surface directly:
 // construction, 1-based operator(), operator[], operator&, sum,
@@ -18,20 +18,19 @@
 // widths are now spelled directly, which is what those macros stood for.
 // ═══════════════════════════════════════════════════════════════
 #include "runtime/common.h"
+#include "check.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
 #include <iostream>
 
-static int tests = 0, passed = 0;
-
-#define CHECK(cond, msg) do { \
-    tests++; \
-    if (!(cond)) { std::cerr << "FAIL: " << msg << std::endl; } \
-    else { passed++; } \
-} while(0)
-
-#define CHECK_EQ(a, b, msg) CHECK((a) == (b), msg)
+// check.h 的 CHECK/CHECK_EQ 不带消息; 本探针 53 处都写了消息(排错时有用),
+// 故在此以其 report/report_eq 为底另定带消息的两版。
+#undef CHECK
+#undef CHECK_EQ
+#define CHECK(cond, msg)      ::rt_check::report(__FILE__, __LINE__, msg, (cond))
+#define CHECK_EQ(got, want, msg) \
+    ::rt_check::report_eq(__FILE__, __LINE__, msg, (got), (want))
 
 using arr1i = f2c::arr<f2c_i8, 1>;
 using arr2i = f2c::arr<f2c_i8, 2>;
@@ -194,6 +193,5 @@ int main() {
     }
 
     // ── Report ────────────────────────────────────────────────
-    std::cout << "\n===== " << passed << "/" << tests << " tests passed =====" << std::endl;
-    return (passed == tests) ? 0 : 1;
+    return rt_check::done();
 }

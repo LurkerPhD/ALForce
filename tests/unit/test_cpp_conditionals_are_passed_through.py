@@ -24,8 +24,16 @@ gfortran 印 42，而生成码永远印 7。
 - 宏必须真的能切分支（编译并运行，与 gfortran 比对）；
 - `USE` 位于条件组内时，组结构不得被吸收成孤儿守卫。
 
-配套的**生成码形态**断言（作者指定用 codegen_check 表达）在
+配套的**生成码形态**断言在
 `tests/e2e_single/gap_cpp_conditional_branch.F90` 的 CHECK 行里。
+
+**为什么主体留 unit（2026-10-02 重审，实测）**：本文件的判据是**计数/配对**
+（`text.count("#if defined(_OPENMP)") == 2`）。codegen_check 的语法**只有
+HAS/NOT，没有计数** —— 实测把第二处守卫的 `#if`/`#endif` 删掉后 `HAS #if
+defined(_OPENMP)` 仍被**第一处**满足，**照样 PASS**。而且 emitter 的 banner
+自带 `#ifndef/#define/#endif`，`HAS #endif` 会被样板满足。e2e 只能抓住"掉了
+`#endif` 导致 `unterminated #if` 编不过"的那一半，抓不住"守卫被搬走"。
+计数这个判据面只有 unit 有。
 """
 
 from __future__ import annotations

@@ -51,6 +51,9 @@ import pytest
 def test_assumed_size_view_keeps_rank_and_bounds_the_last_dim():
     """`A(LDA,*)` 发射成 `arr<T,2>(p, {lda, <有界占位>})`：秩=2，末维有界。
 
+    (留在 unit —— 它直接调 `_emit_array_derefs` 这个 Python 函数, 属 API 级。
+     **运行**那半由 tests/runtime/assumed_size_last_dim_is_bounded.cpp 承担。)
+
     秩不能省 —— 源码写的是 `A(i,j)`，而 `operator()` 要求
     ``sizeof...(I) == N``。末维的值可以有界地任取 —— 因为合法源码读不到它。
     """

@@ -713,7 +713,15 @@ def _lower_simple_substring_assign(stmt: HirAssignment, tgt: HirSubstringRef, ct
     elif ctx.result_name and raw_name == ctx.result_name:
         sname = f"_ret_{ctx.unit_name}_"
     else:
-        sname = raw_name
+        # A regular local: read its resolved cpp_name.  Under the corpus builds
+        # (--fno-automatic) every local goes to file scope, and
+        # `_disambiguate_file_scope_names` renames same-named ones in different
+        # subprograms of a file.  The declaration and every expression reference
+        # read `sym.cpp_name`, so using the raw name here wrote to an
+        # identifier that is not declared (REDUCE_G_NM's TDOF_MSG: the second
+        # subprogram's substring target rendered `tdof_msg` while its
+        # declaration was `tdof_msg_`).
+        sname = sym.cpp_name if (sym and sym.cpp_name) else raw_name
 
     # When sname was remapped to a return variable, determine its type
     # from the function's return type (not in global_symbols).

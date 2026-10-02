@@ -4360,8 +4360,20 @@ def _implied_do_lambda(body_exprs: list, expr: Any,
         tuple_fn = "std::forward_as_tuple" if ctx.is_read_context \
             else "std::make_tuple"
         body_inner = CppLiteral(value=f"{tuple_fn}({args})")
-    var_name = expr.var.lower()
-    var_type = _implied_do_var_type(var_name, ctx)
+    raw_name = expr.var.lower()
+    var_type = _implied_do_var_type(raw_name, ctx)
+    # The lambda param must be spelled EXACTLY as the body references the loop
+    # variable.  The body is lowered through ``lower_expr``, which reads the
+    # symbol's cpp_name; under --fno-automatic ``_disambiguate_file_scope_names``
+    # renames a loop variable that collides with another at file scope, so the
+    # raw name no longer matches.  Measured on GP_FORCE_BALANCE_PROC: the loop
+    # variable `i` was renamed to `i__`, the body rendered `char_pct(i__)`, but
+    # the param stayed `i` -- so the param shadowed nothing and the body read the
+    # enclosing `i__`, printing one value six times.
+    _lsym = ctx.global_symbols.get(raw_name) if ctx.global_symbols else None
+    var_name = (_lsym.cpp_name
+                if _lsym is not None and getattr(_lsym, 'cpp_name', None)
+                else raw_name)
     capture = _implied_do_capture(expr.body, ctx)
     return CppLambdaExpr(
         capture=capture,

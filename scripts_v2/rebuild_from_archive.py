@@ -73,18 +73,55 @@ HISTORY = ROOT / 'benchmarks' / 'history'
 # "build this state of this corpus" and "what corpus is this" — both of which
 # are that description, not code.
 BUILD_DRIVER = ROOT / 'scripts_v2' / 'edd' / 'generic_builder.py'
-#: The config each archived corpus is described by.  Read from here rather
-#: than hardcoded: the driver is generic, so a `--project nastran` that kept
-#: MYSTRAN's config would build NASTRAN from MYSTRAN's protocol — a wrong
+#: The corpora this checkout describes, DISCOVERED from its ``f2c_*.json``
+#: rather than listed: the driver is generic, so a `--project nastran` that
+#: kept MYSTRAN's config would build NASTRAN from MYSTRAN's protocol — a wrong
 #: binary or a confusing failure, in the tool you reach for when something is
-#: already wrong.
-CORPUS_CONFIG = {'mystran': ROOT / 'f2c_mystran.json',
-                 'nastran': ROOT / 'f2c_nastran95.json'}
+#: already wrong.  The key is the corpus's ``binary_name``, the same id the
+#: archive names its artifacts (``<id>_curr`` et al.) by.  A name written here
+#: is a corpus this tool knows and any other does not.
+sys.path.insert(0, str(ROOT / 'scripts_v2'))
+from edd.config import discover_configs  # noqa: E402
+
+
+def _corpora() -> dict:
+    return {c['id']: c for c in discover_configs(ROOT)}
 
 
 def _fail(msg: str) -> None:
     print(f'error: {msg}', file=sys.stderr)
     raise SystemExit(1)
+
+
+def _config_path(proj: str) -> Path:
+    c = _corpora().get(proj)
+    if c is None:
+        _fail(f'unknown corpus {proj!r}; this checkout describes: '
+              f'{", ".join(sorted(_corpora())) or "(none)"}')
+    return c['path']
+
+
+def _corpus_cfg(proj: str) -> dict:
+    try:
+        return json.loads(_config_path(proj).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _binary_name(proj: str) -> str:
+    return _corpus_cfg(proj).get('binary_name') or proj
+
+
+def _pick_proj(available, proj: str | None) -> str:
+    """The corpus to act on: the one asked for, or the only/first present."""
+    av = [p for p in available if p != '_src']
+    if proj is not None:
+        if proj not in av:
+            _fail(f'no {proj!r} in this archive (has: {", ".join(av) or "none"})')
+        return proj
+    if not av:
+        _fail('this archive holds no corpus sources')
+    return av[0]
 
 
 def _sha256_file(path: Path) -> str:
@@ -145,9 +182,10 @@ def _sources(meta: dict, archive_dir: Path) -> dict:
 
 
 # ── 1. inspect ────────────────────────────────────────────────
-def cmd_cat(archive_dir: Path, relpath: str, proj: str = 'mystran') -> int:
+def cmd_cat(archive_dir: Path, relpath: str, proj: str | None = None) -> int:
     """Print one generated file straight out of an archive, no extraction."""
     srcs = _sources(load_meta(archive_dir), archive_dir)
+    proj = _pick_proj(srcs, proj)
     j = srcs.get(proj) or _fail(f'archive holds no {proj} sources')
     tarp = archive_dir / j['cpp_candidates_tar']
     member = f'{j["cpp_candidates_member"]}/{relpath.lstrip("/")}'
@@ -158,8 +196,9 @@ def cmd_cat(archive_dir: Path, relpath: str, proj: str = 'mystran') -> int:
     return 0
 
 
-def _extract_for_diff(archive_dir: Path, proj: str, dest: Path) -> Path:
+def _extract_for_diff(archive_dir: Path, proj: str | None, dest: Path) -> Path:
     srcs = _sources(load_meta(archive_dir), archive_dir)
+    proj = _pick_proj(srcs, proj)
     j = srcs.get(proj) or _fail(f'{archive_dir.name} holds no {proj} sources')
     dest.mkdir(parents=True, exist_ok=True)
     p = _tar(['-xf', str(archive_dir / j['cpp_candidates_tar']), '-C', str(dest)])
@@ -168,7 +207,7 @@ def _extract_for_diff(archive_dir: Path, proj: str, dest: Path) -> Path:
     return dest / j['cpp_candidates_member']
 
 
-def cmd_diff(rev_a: str, rev_b: str, proj: str = 'mystran',
+def cmd_diff(rev_a: str, rev_b: str, proj: str | None = None,
              full: bool = False, out: Path | None = None) -> int:
     """Compare two archives' generated trees file by file.
 
@@ -208,6 +247,9 @@ def cmd_diff(rev_a: str, rev_b: str, proj: str = 'mystran',
 
 
 def cmd_list() -> int:
+    # Summarize by the archive's OWN per-corpus times rather than one baked-in
+    # corpus's: the timings block is keyed ``<id>_curr_s`` for whichever
+    # corpora exist, so the columns are the first corpus the archive names.
     rows = []
     for d in sorted(p for p in HISTORY.glob('*') if p.is_dir()):
         mp = d / 'META'
@@ -215,17 +257,23 @@ def cmd_list() -> int:
             continue
         m = json.loads(mp.read_text())
         t = m.get('timings', {})
+        ids = [k[:-len('_curr_s')] for k in t if k.endswith('_curr_s')]
+        ids.sort()
+        i = ids[0] if ids else None
         has_src = 'yes' if m.get('sources_archived') else '-'
         rows.append((d.name, m.get('revision', '?'), m.get('label', ''),
-                     t.get('mystran_curr_s', '-'), t.get('mystran_ratio', '-'),
+                     i or '-',
+                     t.get(f'{i}_curr_s', '-') if i else '-',
+                     t.get(f'{i}_ratio', '-') if i else '-',
                      t.get('gate', '-'), has_src))
     if not rows:
         print('no archives yet')
         return 0
-    print(f'{"dir":44} {"rev":9} {"label":14} {"my_curr":>8} {"ratio":>6} '
-          f'{"gate":7} srcs')
+    print(f'{"dir":44} {"rev":9} {"label":14} {"corpus":12} {"curr":>8} '
+          f'{"ratio":>6} {"gate":7} srcs')
     for r in rows:
-        print(f'{r[0]:44} {r[1]:9} {r[2]:14} {r[3]:>8} {r[4]:>6} {r[5]:7} {r[6]}')
+        print(f'{r[0]:44} {r[1]:9} {r[2]:14} {r[3]:12} {r[4]:>8} {r[5]:>6} '
+              f'{r[6]:7} {r[7]}')
     return 0
 
 
@@ -255,13 +303,30 @@ def materialize(archive_dir: Path, scratch: Path, force: bool = False) -> dict:
         shutil.rmtree(scratch)
     scratch.mkdir(parents=True)
 
-    # MYSTRAN Fortran sources are NOT part of a deepf2c revision; take them
-    # from this checkout.  They are the same for every archived build.
-    mystran_src = ROOT / 'benchmarks' / 'MYSTRAN'
-    if not mystran_src.exists():
-        _fail(f'MYSTRAN sources not found at {mystran_src}')
-    (scratch / 'benchmarks').mkdir(parents=True, exist_ok=True)
-    (scratch / 'benchmarks' / 'MYSTRAN').symlink_to(mystran_src.resolve())
+    # A corpus's Fortran sources are NOT part of a deepf2c revision; take them
+    # from this checkout.  Every source path the corpus DECLARES — its
+    # ``corpus_root`` and the source side of each ``overlay`` entry, which may
+    # be sibling directories under one parent — is symlinked into the scratch
+    # at the SAME repo-relative path, so the protocol resolves there exactly as
+    # it does in the real tree.  No name and no common prefix is assumed here:
+    # the corpus says where its sources are and the scratch mirrors each one.
+    for proj in (p for p in srcs if p != '_src'):
+        cfg = _corpus_cfg(proj)
+        rel_roots = [cfg.get('corpus_root')]
+        rel_roots += [ov[0] for ov in (cfg.get('overlay') or ()) if ov]
+        rel_roots = [r for r in rel_roots if r]
+        if not rel_roots:
+            _fail(f'{proj}: config declares no corpus_root/overlay to take '
+                  f'sources from')
+        for root_rel in rel_roots:
+            src_path = (ROOT / root_rel).resolve()
+            if not src_path.exists():
+                _fail(f'{proj}: corpus source {root_rel} not found at '
+                      f'{src_path}')
+            link = scratch / root_rel
+            link.parent.mkdir(parents=True, exist_ok=True)
+            if not link.exists():
+                link.symlink_to(src_path)
 
     plan = {'archive': archive_dir.name, 'revision': meta.get('revision'),
             'scratch': str(scratch), 'projects': {}}
@@ -369,7 +434,7 @@ def manual_diff(plan: dict, proj: str) -> Path | None:
     return dest
 
 
-def build(plan: dict, proj: str = 'mystran', jobs: int | None = None,
+def build(plan: dict, proj: str, jobs: int | None = None,
           mode: str = 'release', clean: bool = True,
           extra_cxx_flags: str = '', extra_fflags: str = '') -> Path:
     """Build *proj* from the materialized scratch tree; return the binary."""
@@ -379,10 +444,11 @@ def build(plan: dict, proj: str = 'mystran', jobs: int | None = None,
     p = plan['projects'][proj]
     scratch = Path(plan['scratch'])
     build_dir = scratch / f'build_{proj}'
+    binary = _binary_name(proj)
 
     cmd = [sys.executable, '-u', str(BUILD_DRIVER),
            '-b', str(build_dir),
-           '--config', str(CORPUS_CONFIG.get(proj, CORPUS_CONFIG['mystran'])),
+           '--config', str(_config_path(proj)),
            '--mode', mode or 'release',
            '-j', str(jobs or (os.cpu_count() or 4)),
            '--project-root', plan['scratch'],
@@ -402,13 +468,12 @@ def build(plan: dict, proj: str = 'mystran', jobs: int | None = None,
     if subprocess.run(cmd, cwd=str(ROOT)).returncode != 0:
         _fail('build failed')
 
-    exe = build_dir / 'bin' / proj
+    exe = build_dir / 'bin' / binary
     if not exe.exists():
         _fail(f'build reported success but {exe} is missing')
     return exe
 
-
-def verify(plan: dict, exe: Path, proj: str = 'mystran') -> None:
+def verify(plan: dict, exe: Path, proj: str) -> None:
     """Report the rebuilt binary against the archived one.
 
     Informational, not a pass/fail gate: two builds of identical inputs still
@@ -443,8 +508,10 @@ def main() -> int:
     ap.add_argument('--archive', help='archive directory instead of --rev')
     ap.add_argument('--newest', action='store_true',
                     help='use the newest archive')
-    ap.add_argument('--project', default='mystran',
-                    choices=['mystran', 'nastran'])
+    ap.add_argument('--project', default=None,
+                    help='corpus to act on, by its id (a config\'s '
+                         'binary_name).  Defaults to the only corpus the '
+                         'archive holds.')
     ap.add_argument('--mode', default='release',
                     choices=['release', 'debug', 'relwithdebinfo'])
     ap.add_argument('-j', '--jobs', type=int)
@@ -496,6 +563,10 @@ def main() -> int:
             _fail(f'{args.scratch} is not materialized — run without '
                   f'--build-only first')
         plan = json.loads(plan_path.read_text())
+        proj = args.project or next(
+            (p for p in plan['projects']), None)
+        if proj is None:
+            _fail('the scratch plan holds no corpus')
     else:
         archive_dir = find_archive(args.rev, args.archive, args.newest)
         print(f'archive: {archive_dir.relative_to(ROOT)}')
@@ -510,19 +581,20 @@ def main() -> int:
             print('\nmaterialized — edit the tree above, then re-run with '
                   '--build-only')
             return 0
+        proj = _pick_proj(plan['projects'], args.project)
 
     # Record any manual edits BEFORE building, so a failed build still leaves
     # the attempt recoverable.
-    md = manual_diff(plan, args.project)
+    md = manual_diff(plan, proj)
     if md:
         print(f'note: local edits vs archive recorded in {md}')
 
-    exe = build(plan, args.project, args.jobs, args.mode, clean=True,
+    exe = build(plan, proj, args.jobs, args.mode, clean=True,
                 extra_cxx_flags=args.extra_cxx_flags,
                 extra_fflags=args.extra_fflags)
     print(f'\nbuilt: {exe}')
     if args.verify:
-        verify(plan, exe, args.project)
+        verify(plan, exe, proj)
     return 0
 
 

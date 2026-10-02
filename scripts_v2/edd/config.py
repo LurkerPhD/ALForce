@@ -145,6 +145,50 @@ def ensure_plan(ctx) -> None:
     resolve_plan(ctx.cfg)
 
 
+def discover_configs(root: Path | None = None) -> list[dict]:
+    """Every corpus this checkout describes, one entry per ``f2c_*.json``.
+
+    The set of corpora is discovered, never enumerated: a caller that listed
+    them by name would have to be edited to add a corpus, and layer 2 must not
+    know any corpus by name.  Each entry carries the identity a tool needs
+    without a plan::
+
+        {'path', 'id', 'stem', 'binary_name', 'tree_root', 'protocol'}
+
+    ``id`` is the corpus's ``binary_name`` — the key that names its artifacts
+    (``<id>_curr`` et al.) — and its tree/binary products are what the caller
+    distinguishes a directory-of-tests corpus from a single-binary one by,
+    reading the protocol when it needs to.  ``tree_root`` and ``protocol`` are
+    resolved relative to the config's directory (the repo root), exactly as
+    :func:`load_config` resolves them, so a committed config carries no
+    machine-specific path.  Malformed files sort last and are skipped rather
+    than raising: discovery is a convenience over the filesystem, not a
+    validator.
+    """
+    base = root or PROJECT_ROOT
+    out = []
+    for path in sorted(base.glob('f2c_*.json')):
+        try:
+            cfg = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(cfg, dict) or 'tree_root' not in cfg:
+            continue
+        cdir = path.resolve().parent
+        tree_root = Path(cfg['tree_root'])
+        proto = cfg.get('protocol')
+        out.append({
+            'path': path,
+            'stem': path.stem,
+            'id': cfg.get('binary_name') or path.stem,
+            'binary_name': cfg.get('binary_name', ''),
+            'tree_root': tree_root if tree_root.is_absolute() else cdir / tree_root,
+            'protocol': (Path(proto) if Path(proto).is_absolute() else cdir / proto)
+                        if proto else None,
+        })
+    return out
+
+
 
 def resolve_script(path_str: str, cfg: dict) -> Path:
     """Resolve a script path from config (relative to config dir)."""

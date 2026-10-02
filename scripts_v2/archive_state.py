@@ -13,19 +13,11 @@ So one archive directory captures everything a run consisted of::
     benchmarks/history/<stamp>_<rev>[_label]/
       META                              revision, timings, ratios, gate, flags,
                                         content digests, source inventory
-      nastran_curr, nastran_chkfil, …   the binaries that were measured
-      mystran_curr, mystran_origin
-      lapack_bin.tar.zst                LAPACK is a directory of 62 test
-      lapack_ref_bin.tar.zst            drivers rather than one binary; the
-                                        tar of the runnable files is what CTest
-                                        ran (…_ref_… is the pure-Fortran side).
-                                        The .a files beside them are linked in.
-      mystran_cpp_candidates.tar.zst    generated C++ tree (1964 stems)
-      mystran_f2c_state.json            stem state at that moment
-      nastran_cpp_candidates.tar.zst    (same, for NASTRAN)
-      nastran_f2c_state.json
-      lapack_cpp_candidates.tar.zst     (same, for LAPACK)
-      lapack_f2c_state.json
+      <id>_curr                         the binary that was measured, per
+      <id>_origin                       corpus the checkout describes (the
+                                        pure-Fortran reference beside it)
+      <id>_cpp_candidates.tar.zst       generated C++ tree, per corpus
+      <id>_f2c_state.json               stem state at that moment
       src.tar.zst                       the compiler's src/, including the
                                         runtime/ headers the generated code
                                         includes as "runtime/common.h"
@@ -34,8 +26,15 @@ So one archive directory captures everything a run consisted of::
                                         unrecoverable
       untracked.txt
 
+``<id>`` is a corpus's ``binary_name``.  The corpora are DISCOVERED from the
+checkout's ``f2c_*.json`` (``edd.config.discover_configs``), never listed here,
+so archiving works on a corpus nobody onboarded yet.  A corpus whose product is
+a directory of programs (a test-driver suite) rather than one executable is
+tarred under the same ``<id>_curr`` label; the shape is decided by what the
+build produced, not by the corpus's name.
+
 ``cpp_candidates`` + ``src`` together are *sufficient* for a full-C++ build:
-the build overlay copies ``Source/`` from the MYSTRAN checkout and takes every
+the build overlay copies the corpus's Fortran sources and takes every
 ``.cpp``/``.h`` from ``cpp_candidates``, and the only other thing the generated
 code needs is the runtime headers under ``src/``.  ``rebuild_from_archive.py``
 performs exactly that reconstruction in a scratch directory.
@@ -78,41 +77,85 @@ HISTORY = ROOT / 'benchmarks' / 'history'
 INDEX = HISTORY / 'index.tsv'
 SOURCES_JSON = 'sources.json'
 
-# All times are the load-immune CPU aggregate the gate prints
-# ("Benchmark Total CPU time"), in seconds.  <proj>_origin = pure Fortran
-# reference, <proj>_curr = the C++ build, <proj>_ratio = curr/origin.
-INDEX_HEADER = '\t'.join([
-    'dir', 'rev', 'branch', 'state', 'label',
-    'mystran_sha', 'nastran_sha', 'lapack_sha',
-    'mystran_origin_s', 'mystran_curr_s', 'mystran_ratio',
-    'nastran_origin_s', 'nastran_curr_s', 'nastran_ratio',
-    'lapack_origin_s', 'lapack_curr_s', 'lapack_ratio',
-    'src_sha', 'gate', 'srcs',
-])
+# The corpus vocabulary — discovery plus the two instance names the flow
+# itself mints — comes from the flow, never from a list written here.
+sys.path.insert(0, str(ROOT / 'scripts_v2'))
+from edd.config import discover_configs  # noqa: E402
+from build_plan import CURR_NAME, ORIGIN_PREFIX  # noqa: E402
 
-# (label in the archive, source path).  Missing sources are reported, not
-# fatal: a partial run archives what it has.
-#
-# A path is normally one file, copied in.  It may also be a DIRECTORY of
-# programs, which is tarred — LAPACK has no single binary: CTest runs its 62
-# test drivers, so the directory holding them is the artifact.  The ``.a``
-# files beside them are not executables and are left out; they were linked
-# INTO those drivers.
-ARTIFACTS = [
-    ('nastran_curr',   'build_nastran/curr/bin/nastran'),
-    ('nastran_chkfil', 'build_nastran/curr/bin/chkfil'),
-    ('nastran_nastplot', 'build_nastran/curr/bin/nastplot'),
-    ('nastran_libfcom.so', 'build_nastran/curr/bin/libfcom.so'),
-    ('mystran_curr',   'build_mystran/curr/bin/mystran'),
-    ('mystran_origin', 'build_mystran/origin_release/bin/mystran'),
-    ('lapack_bin.tar.zst',     'build_lapack/curr/bin'),
-    ('lapack_ref_bin.tar.zst', 'build_lapack/origin_release/bin'),
-]
 
-# Project → its build dir.  Drives both the binary paths above and the
-# per-project state (generated tree, stem state, flags) captured below.
-PROJECT_DIRS = {'nastran': 'build_nastran', 'mystran': 'build_mystran',
-                'lapack': 'build_lapack'}
+def _corpora(root: Path | None = None) -> list[dict]:
+    """The corpora this checkout describes, discovered from ``f2c_*.json``.
+
+    A name written into this file is a corpus this tool knows and any other
+    does not; discovery is what makes the archive work on a corpus nobody has
+    onboarded yet.  ``id`` is the corpus's ``binary_name`` — the key naming its
+    artifacts (``<id>_curr`` et al.).
+    """
+    return discover_configs(root or ROOT)
+
+
+def _corpus_instances(src_root: Path) -> list[dict]:
+    """Each corpus with the C++/reference trees it builds, resolved.
+
+    A corpus's two instances are the mixed tree this run produced (``curr``)
+    and the pure-Fortran reference it is compared against.  The reference's
+    name is the config's ``origin_instance`` when declared — the onboard skill
+    captures the protocol from an already-built tree, so that name is the tree
+    its paths point into — and ``origin_<mode>`` otherwise.  Both are the
+    names the flow itself mints (``build_plan.CURR_NAME`` /
+    ``ORIGIN_PREFIX``), so the archive never guesses a layout.
+    """
+    out = []
+    for c in _corpora(src_root):
+        try:
+            cfg = json.loads(Path(c['path']).read_text())
+        except (OSError, ValueError):
+            continue
+        tree = Path(c['tree_root'])
+        declared = cfg.get('origin_instance')
+        out.append({
+            'id': c['id'], 'tree_root': tree, 'binary': c['binary_name'],
+            'config_path': Path(c['path']),
+            'curr_dir': tree / CURR_NAME,
+            'origin_dir': (tree / declared if declared
+                           else tree / f'{ORIGIN_PREFIX}release'),
+            'has_origin_name': bool(declared),
+        })
+    return out
+
+
+def _artifacts(src_root: Path) -> list[tuple[str, Path]]:
+    """(archive label, source path) for every corpus product this run built.
+
+    A corpus's product is one of two shapes and the BUILD decides which: a
+    single executable at ``bin/<binary>``, or a directory of programs under
+    ``bin`` (a test-driver suite).  The probe is on the output, not on a name,
+    so a new corpus of either shape archives without an edit here.  Both
+    shapes get the SAME label (``<id>_curr`` / ``<id>_origin``); a directory
+    is tarred, a file copied, and ``_tar_zst`` refuses an empty directory.
+    Missing products are reported, never fatal — a partial run archives what
+    it has.
+    """
+    arts = []
+    for c in _corpus_instances(src_root):
+        for tag, idir in (('curr', c['curr_dir']), ('origin', c['origin_dir'])):
+            if not idir.is_dir():
+                continue
+            # The origin instance is only meaningful when the config declares
+            # its name (the tree the protocol's paths point into); a bare
+            # ``origin_<mode>`` the flow would have had to build is not
+            # guaranteed present and is skipped when absent.
+            if tag == 'origin' and not c['has_origin_name'] \
+                    and not (idir / 'bin').exists():
+                continue
+            bin_dir = idir / 'bin'
+            exe = bin_dir / c['binary']
+            if exe.exists():
+                arts.append((f"{c['id']}_{tag}", exe))
+            elif bin_dir.is_dir():
+                arts.append((f"{c['id']}_{tag}", bin_dir))
+    return arts
 
 # CMakeCache entries that fix how a build was compiled.  Read from the build
 # itself rather than re-derived from the mode, so a hand-edited or unusual
@@ -236,8 +279,9 @@ def _archive_sources(src_root: Path, dest: Path, meta: dict) -> dict:
     src_dir = src_root / 'src'
     parts = []
 
-    for proj, bdir_name in PROJECT_DIRS.items():
-        bdir = src_root / bdir_name
+    for c in _corpus_instances(src_root):
+        proj = c['id']
+        bdir = Path(c['tree_root'])
         cc = bdir / 'cpp_candidates'
         j = {}
         if cc.exists():
@@ -304,6 +348,24 @@ def _persisted_reference(project_dir: Path) -> float | None:
     return None
 
 
+def _match_log_block(body: str, corpora: list[dict]) -> dict | None:
+    """The corpus a gate-log block belongs to, or None if it names none.
+
+    A gate block for a corpus prints the corpus's config (``Config:
+    f2c_<n>.json``) and its target tree; the config's file name is the
+    corpus's own declaration of which it is, so matching on it needs no
+    TEST→corpus table.  The tree root's name is the fallback for a block that
+    printed the target but not the config.
+    """
+    for c in corpora:
+        cfg_name = Path(c.get('config_path') or '').name
+        if cfg_name and cfg_name in body:
+            return c
+        if Path(c['tree_root']).name in body:
+            return c
+    return None
+
+
 def _gate_timings(root: Path | None = None) -> dict:
     """CPU timings and verdict from that tree's last regression run.
 
@@ -328,32 +390,30 @@ def _gate_timings(root: Path | None = None) -> dict:
     else:
         verdict = 'UNKNOWN'
 
-    # Attribute each time to its TEST *by position in the log*, not by the
-    # order the numbers happen to appear in.  A gate emits four benchmark
-    # lines when both reference builds are measured, but only two when the
-    # origin is already built and just re-verified — reading the numbers
-    # ordinally then shifted MYSTRAN's time into NASTRAN's column.
+    # Attribute each time to its corpus *by the corpus the log block names*,
+    # not by TEST number: a TEST number is whatever the gate script happened
+    # to write, so a list of TEST→corpus would have to move every time the
+    # gate gained or reordered a corpus.  The block names its own config and
+    # target tree (``Config: f2c_<n>.json`` / ``Target: .../build_<n>``), so
+    # the corpus is read from the log, not assumed from its position.
+    corpora = _corpus_instances(base)
     out = {'gate': verdict}
-    blocks = re.split(r'^\s+TEST (\d+) — ', text, flags=re.M)
-    # TEST number → the project whose benchmark it runs.  TEST 5 is LAPACK,
-    # a tree corpus: its product is a set of 62 test drivers rather than one
-    # binary, so the gate measures the registered suite (215 CTest cases).
-    _by_test = {'3': 'nastran', '4': 'mystran', '5': 'lapack'}
-    for i in range(1, len(blocks) - 1, 2):
-        num, body = blocks[i], blocks[i + 1]
-        proj = _by_test.get(num)
-        if proj is None:
+    blocks = re.split(r'^\s+TEST \d+ — .*$', text, flags=re.M)
+    for body in blocks:
+        c = _match_log_block(body, corpora)
+        if c is None:
             continue
+        proj = c['id']
         origin = re.findall(
             r'origin[^\n]*\n(?:[^\n]*\n){0,8}?[^\n]*benchmark OK — ([0-9.]+)s',
             body)
         allt = re.findall(r'benchmark OK — ([0-9.]+)s', body)
-        # Fall back to the reference time this project PERSISTED, used when the
+        # Fall back to the reference time this corpus PERSISTED, used when the
         # run's log carries no reference number of its own (the summary log is
         # overwritten each run, so a run that could not measure the reference
         # would otherwise lose the denominator entirely).
         if not origin:
-            _ref = _persisted_reference(base / PROJECT_DIRS[proj])
+            _ref = _persisted_reference(Path(c['tree_root']))
             if _ref is not None:
                 origin = [f'{_ref:.3f}']
         if origin:
@@ -421,8 +481,7 @@ def archive(label: str = '', root: Path | None = None,
     dest.mkdir(parents=True, exist_ok=True)
 
     copied, missing = [], []
-    for art, rel in ARTIFACTS:
-        src = src_root / rel
+    for art, src in _artifacts(src_root):
         if src.is_dir():
             _tar_zst(src, dest / art, src.name, executables_only=True)
             copied.append(art)
@@ -430,7 +489,7 @@ def archive(label: str = '', root: Path | None = None,
             shutil.copy2(src, dest / art)
             copied.append(art)
         else:
-            missing.append(rel)
+            missing.append(str(src))
 
     meta = {
         'revision': rev,
@@ -449,9 +508,9 @@ def archive(label: str = '', root: Path | None = None,
     # A tarred directory's own sha would be a fact about the tar — its
     # timestamps move on every run.  The drivers' CONTENT digest is the one
     # that answers "was this the same artifact", so it is recorded too.
-    for art, rel in ARTIFACTS:
-        if (src_root / rel).is_dir():
-            meta['sha256'][f'{art}:drivers'] = _dir_digest(src_root / rel)[0]
+    for art, src in _artifacts(src_root):
+        if src.is_dir():
+            meta['sha256'][f'{art}:drivers'] = _dir_digest(src)[0]
     if with_sources:
         _archive_sources(src_root, dest, meta)
 
@@ -468,11 +527,12 @@ def archive(label: str = '', root: Path | None = None,
 
     with INDEX.open('a') as f:
         if f.tell() == 0:
-            f.write(INDEX_HEADER + '\n')
+            f.write(index_header(_corpora(src_root)) + '\n')
         f.write(_index_row(dest.name, rev, branch, dirty, label,
                            meta['sha256'], meta['timings'],
                            meta['source_state']['src_tree_sha256'],
-                           meta.get('sources_archived', '')) + '\n')
+                           meta.get('sources_archived', ''),
+                           corpora=_corpora(src_root)) + '\n')
 
     print(f'archived {len(copied)} binar{"y" if len(copied) == 1 else "ies"} '
           f'-> {dest.relative_to(ROOT)}')
@@ -500,52 +560,62 @@ def _ratio(num, den) -> str:
     return f'{n / d:.3f}' if d else '-'
 
 
+def index_header(corpora: list[dict]) -> str:
+    """The index's TSV header, one block of columns per corpus.
+
+    The corpora are whatever this checkout describes, so the header grows and
+    shrinks with them instead of pinning a fixed set.  Columns are grouped so
+    a corpus's sha, its origin/curr times and their ratio read together across
+    rows; the leading columns (archive dir, revision, gate) are common.
+    """
+    cols = ['dir', 'rev', 'branch', 'state', 'label']
+    for c in corpora:
+        i = c['id']
+        cols += [f'{i}_sha', f'{i}_origin_s', f'{i}_curr_s', f'{i}_ratio']
+    cols += ['src_sha', 'gate', 'srcs']
+    return '\t'.join(cols)
+
+
 def _index_row(name, rev, branch, dirty, label, sha, timings,
-               src_sha: str = '-', sources: str = '-') -> str:
+               src_sha: str = '-', sources: str = '-',
+               corpora: list[dict] | None = None) -> str:
     """One TSV row of the archive index.
 
-    Both sides of every benchmark are recorded — the pure-Fortran ``origin``
-    reference and the ``curr`` C++ build — plus their ratio.  The origin time
-    is not decoration: it drifts with machine load between runs (the SAME
-    reference sources measured 47.504s and 49.503s on consecutive gates), so
-    a ``curr`` number is uninterpretable without the origin measured
-    alongside it.  ``curr/origin`` is the figure to compare across rows.
+    Both sides of every benchmark are recorded for each corpus — the
+    pure-Fortran ``origin`` reference and the ``curr`` C++ build — plus their
+    ratio.  The origin time is not decoration: it drifts with machine load
+    between runs (the SAME reference sources measured 47.504s and 49.503s on
+    consecutive gates), so a ``curr`` number is uninterpretable without the
+    origin measured alongside it.  ``curr/origin`` is the figure to compare
+    across rows.
 
-    LAPACK is carried for its ``curr`` number only: the gate does not build a
-    pure-Fortran reference of it, so its origin and ratio are ``-``.  That is
-    a real absence, not a missing measurement — writing a number there would
-    invent a denominator.  (A reference build of it CAN be made, and was, for
-    the LAPACK perf baseline — see ``docs/reference/lapack-perf-baseline.md``.
-    The gate simply does not, so no gate row has one.)
+    A corpus the gate does not build a reference for carries its ``curr``
+    number only: its origin and ratio are ``-``.  That is a real absence, not
+    a missing measurement — writing a number there would invent a denominator.
     """
-    mo, mc = timings.get('mystran_origin_s', '-'), timings.get('mystran_curr_s', '-')
-    no, nc = timings.get('nastran_origin_s', '-'), timings.get('nastran_curr_s', '-')
-    lo, lc = timings.get('lapack_origin_s', '-'), timings.get('lapack_curr_s', '-')
-    mr = timings.get('mystran_ratio') or _ratio(mc, mo)
-    nr = timings.get('nastran_ratio') or _ratio(nc, no)
-    lr = timings.get('lapack_ratio') or _ratio(lc, lo)
-    return '\t'.join([
-        name, rev, branch, 'dirty' if dirty else 'clean', label,
-        sha.get('mystran_curr', '-')[:12],
-        sha.get('nastran_curr', '-')[:12],
-        # LAPACK has no single binary: its artifact is the set of 62 test
-        # drivers, so the drivers' content digest identifies it (not the tar
-        # sha, which moves with the tar's timestamps).
-        sha.get('lapack_bin.tar.zst:drivers', '-')[:12],
-        mo, mc, mr,
-        no, nc, nr,
-        lo, lc, lr,
-        src_sha[:12] if src_sha else '-',
-        timings.get('gate', '-'),
-        sources or '-',
-    ])
+    corpora = corpora if corpora is not None else _corpora()
+    cells = [name, rev, branch, 'dirty' if dirty else 'clean', label]
+    for c in corpora:
+        i = c['id']
+        # A directory-of-programs corpus has no single binary; its artifact is
+        # the set of drivers, so the drivers' content digest identifies it.
+        # Prefer it over the tar's own sha, which moves with the tar's
+        # timestamps and so cannot answer "was this the same artifact".
+        cells.append((sha.get(f'{i}_curr:drivers')
+                      or sha.get(f'{i}_curr', '-'))[:12])
+        o = timings.get(f'{i}_origin_s', '-')
+        cur = timings.get(f'{i}_curr_s', '-')
+        cells += [o, cur, timings.get(f'{i}_ratio') or _ratio(cur, o)]
+    cells += [src_sha[:12] if src_sha else '-', timings.get('gate', '-'),
+              sources or '-']
+    return '\t'.join(cells)
 
 
 def show_index() -> int:
     if not INDEX.exists():
         print('no archives yet')
         return 0
-    print(INDEX_HEADER)
+    print(index_header(_corpora()))
     for line in INDEX.read_text().splitlines():
         if line.startswith('dir\t'):
             continue  # the file's own header; already printed above
@@ -609,7 +679,7 @@ def rebuild_index() -> int:
             meta.get('sha256', {}), meta.get('timings', {}),
             meta.get('source_state', {}).get('src_tree_sha256', ''),
             meta.get('sources_archived', '')))
-    INDEX.write_text(INDEX_HEADER + '\n' + ''.join(r + '\n' for r in rows))
+    INDEX.write_text(index_header(_corpora()) + '\n' + ''.join(r + '\n' for r in rows))
     print(f'rebuilt {INDEX.relative_to(ROOT)} from {len(rows)} archives')
     return 0
 

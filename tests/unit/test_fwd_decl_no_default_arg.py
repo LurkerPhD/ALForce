@@ -97,6 +97,9 @@ def _run(cmd, **kw):
 
 
 def test_a_self_contained_driver_does_not_include_a_twin_callee(tmp_path):
+    """留在 unit —— 判据是「每个 TU **各自**编得过」, 而链接会因**无关原因**失败
+    (两个真定义), 语料里它们本来就在不同可执行文件里。codegen_check 不编译
+    (convert-only), 表达不了"编得过"。只有 unit 能转译多文件后逐个 fsyntax-only。"""
     """A driver's own callee must not pull in a same-named twin's header."""
     src = tmp_path / "src"
     (src / "BLAS" / "TESTING").mkdir(parents=True)

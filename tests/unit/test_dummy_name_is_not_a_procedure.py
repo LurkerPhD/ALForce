@@ -114,6 +114,13 @@ def _run(cmd, **kw):
 def test_a_dummy_name_is_not_a_cross_file_procedure(tmp_path):
     """``LDE`` 是 caller 自己的 INTEGER 哑元，不得引来同名过程那个头。
 
+    留在 unit —— 判据是「**caller.cpp 这一个 TU** include 了哪些头」。
+    codegen_check 单文件模式只看单个 stem 的 .cpp, multifile 的 `--multi` 把
+    gen/ 下全部 .cpp/.h 拼起来, 而 `lde_def.cpp` 自己就 include `lde_def.h`
+    ⇒ `NOT ... lde_def.h` 会命中它自己。只有 unit 能指定读某个 TU。
+    (另一条 `test_lookup_in_unit_separates_same_named_symbols` 查 Python 符号表,
+     同属 unit。)
+
     red（修前）：include 列表里多出 ``TESTING/lde_def.h``；那个头与
     ``SRC/xerbla.h`` 各带一份默认实参，g++ 直接报
     ``default argument given for parameter 3``。

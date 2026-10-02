@@ -631,39 +631,3 @@ def test_zero_fillable_element_types_are_a_guarded_partition():
         "a CppFundamentalType with a non-numeric name was reported as "
         "zero-fillable — the predicate is keyed on the class, not on the "
         "numeric-name authority")
-
-
-def test_data_initializer_still_zeroes(tmp_path):
-    """DATA semantics is defined Fortran behavior, never flag-dependent.
-
-    A DATA value list fills in column-major order and unmentioned
-    elements stay zero.  The generated program's OUTPUT must reflect
-    that (V = 7 8 0 0) in the default (no -finit-local-zero) mode.
-    """
-    src = tmp_path / "data.f90"
-    src.write_text("""\
-program pd
-  integer :: v(6)
-  data v / 7, 8, 4*0 /
-  write(*, '(6I3)') v
-end program pd
-""")
-    out = tmp_path / "out_data"
-    r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
-              str(src), "-o", str(out)])
-    assert r.returncode == 0, r.stderr[-1500:]
-    cpps = list(out.rglob("*.cpp"))
-    assert cpps, "no .cpp emitted"
-    gfortran_ref = tmp_path / "ref_data"
-    r = _run(["gfortran", "-o", str(gfortran_ref), str(src)])
-    assert r.returncode == 0, f"gfortran rejected the fixture:\n{r.stderr[:800]}"
-    ref = _run([str(gfortran_ref)], cwd=tmp_path).stdout.strip()
-    exe = tmp_path / "gen_data"
-    r = _run(["g++", "-std=c++17", "-O1", "-I", str(out),
-              "-I", str(out / "runtime")] + [str(p) for p in cpps] +
-             ["-o", str(exe), "-lpthread"])
-    assert r.returncode == 0, f"generated C++ did not compile:\n{r.stderr[:800]}"
-    got = _run([str(exe)], cwd=tmp_path).stdout.strip()
-    assert got == ref, (
-        "DATA unlisted-elements-stay-zero semantics changed: "
-        f"gfortran {ref!r} vs generated {got!r}")

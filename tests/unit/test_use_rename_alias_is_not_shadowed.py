@@ -152,6 +152,9 @@ def test_a_renamed_import_resolves_to_the_imported_entity(tmp_path):
 
 
 def test_a_non_renamed_import_still_obeys_the_shadow_rule(tmp_path):
+    """(留在 unit —— 两条都查 u.cpp 这一个 TU 的**生成码文本**。并列的「多别名
+    ONLY 列表整单元编得过」已迁 e2e_multi/use_rename_alias_is_not_shadowed:
+    那里 u.f90 由驱动调用, 泄漏的裸名直接变成构建失败, 比文本断言更强。)"""
     """反向红线：无 rename 的导入仍受遮蔽规则约束（本地同名声明胜出）。"""
     if shutil.which("g++") is None:
         pytest.skip("needs g++")
@@ -170,28 +173,6 @@ def test_a_non_renamed_import_still_obeys_the_shadow_rule(tmp_path):
     text = cpp.read_text()
     assert "9.0" in text, (
         "本地声明的 `zzero` 必须遮蔽同名的 USE 导入：\n" + text[:800])
-
-
-@pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
-def test_a_unit_using_every_rename_alias_compiles(tmp_path):
-    """同一形状的夹具：`zlartg.f90:117` 那份**多别名** ONLY 列表。
-
-    列表里既有 `czero=>zzero` 这种同名异 kind 的别名，也有 `wp=>dp` 这种
-    KIND 别名和 `safmin=>dsafmin` 这种不同名的别名 —— 逐个都要解析到被导入
-    的那个 PARAMETER 并内联。
-    """
-    out, r = _convert(tmp_path, {"mc.f90": _MOD, "u.f90": _ZLARTG_SRC})
-    cpp = list(out.glob("**/u.cpp"))
-    assert cpp, ("no u.cpp emitted:\n"
-                 + (r.stdout or "")[-1200:] + (r.stderr or "")[-400:])
-    text = cpp[0].read_text()
-    assert "zzero" not in text, (
-        "`ZERO`/`CZERO` 都是 PARAMETER（无存储），必须内联；"
-        "裸 `zzero` 既无声明也不可见：\n"
-        + "\n".join(ln for ln in text.splitlines() if "zzero" in ln)[:600])
-    rc = _run(["g++", "-std=c++17", "-fsyntax-only", "-I", str(out),
-               "-I", str(ROOT / "src"), str(cpp[0])])
-    assert rc.returncode == 0, rc.stderr[:2500]
 
 
 if __name__ == "__main__":

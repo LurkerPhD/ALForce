@@ -148,22 +148,12 @@ def _build(tmp: Path, tag: str):
              ["-o", str(exe), "-lpthread"])
     assert r.returncode == 0, f"generated C++ did not compile:\n{r.stderr[:1500]}"
     return ref, exe, out, cpp
-
-
-def test_small_local_arrays_agree_with_gfortran(tmp_path):
-    """Semantics first: every shape must still match gfortran."""
-    ref, exe, _out, _cpp = _build(tmp_path, "locarr")
-    a = _run([str(ref)], cwd=str(tmp_path))
-    b = _run([str(exe)], cwd=str(tmp_path))
-    assert b.returncode == 0, f"generated program failed:\n{b.stderr[:800]}"
-    assert b.stdout == a.stdout, (
-        "small-local-array shapes differ from gfortran\n"
-        f"  gfortran  : {a.stdout!r}\n"
-        f"  generated : {b.stdout!r}")
-
-
 def test_hot_local_array_does_not_allocate_per_iteration(tmp_path):
     """The cost contract: a call must not malloc the local, measured directly.
+
+    留在 unit, 不迁 e2e —— 它用 `--wrap=malloc` 计数分配(程序自身输出不变,
+    计数走 atexit), 标准四类都给不了这个手段。并列的语义断言(逐值对拍)已迁
+    e2e_single/local_array_no_heap.f。
 
     Counted with the allocator's own hooks (`--wrap`) rather than by reading
     the emitted source, so a fix that merely relocates the allocation — a

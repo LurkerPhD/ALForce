@@ -43,6 +43,11 @@ PARAMETER 没有链接符号（Fortran 在每个使用点内联它），所以�
    能编译。
 2. **不许瞎猜**：类型判不出时必须保持"未解析"，不能替它答一个模型 ——
    `DIGITS` 对 REAL 是 24、对 INTEGER 是 31，答错是**静默的错值**。
+
+**迁移(2026-10-02)**: 「含 MODEL 查询的常数在消费侧内联」那一条已迁
+`tests/e2e_multi/module_param_model_inquiry_inlined/`(声明侧+消费侧+驱动, 裸名
+未声明即构建失败)。另两条查 Python 内部(`_run_pipeline_and_report` 的 ctx、模型
+查询的取值函数), 属 unit。
 """
 
 from __future__ import annotations
@@ -160,37 +165,6 @@ def _convert(tmp_path):
     r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
               str(src), "-o", str(out)])
     return out, r
-
-
-@pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
-def test_model_inquiry_parameter_is_inlined_at_the_consumer(tmp_path):
-    """`sbig=>ssbig` 这类含 MODEL 查询的常数必须内联成字面量。
-
-    端到端：转换声明侧 + 消费侧，断言 `slassq.cpp` 编译通过 —— 裸名字
-    `ssbig` 就是编译错误本身。
-    """
-    out, r = _convert(tmp_path)
-    cpp = list(out.glob("**/slassq.cpp"))
-    assert cpp, ("no slassq.cpp emitted:\n"
-                 + (r.stdout or "")[-1500:] + (r.stderr or "")[-500:])
-    text = cpp[0].read_text()
-
-    # 裸标识符形式：`ssbig` 出现在表达式里而不是作为 `constexpr ... ssbig = ...`
-    bare = [ln.strip() for ln in text.splitlines()
-            if re.search(r"(?<![\w.])ssbig(?![\w])", ln)
-            and not ln.lstrip().startswith("constexpr")]
-    assert not bare, (
-        "PARAMETER 没有链接符号，跨文件必须内联成值；生成裸名字 `ssbig` 就是"
-        "`slassq.cpp: 'ssbig' was not declared in this scope`：\n  "
-        + "\n  ".join(bare))
-
-    rc = _run(["g++", "-std=c++17", "-fsyntax-only", "-I", str(out),
-               "-I", str(ROOT / "src"), str(cpp[0])])
-    assert rc.returncode == 0, (
-        "生成的 C++ 未通过编译 —— 这正是 `'ssbig' was not declared`：\n"
-        + rc.stderr[:2500])
-
-
 def test_the_imported_constant_set_keeps_every_constant(tmp_path):
     """机理那条：`external_module_use` 要记下**全部**被导入的常数。
 

@@ -30,6 +30,9 @@ a different runtime call (``f2c::sscanf``) and, on the write side, on a
 Hollerith-taking overload that silently swallows the integer: it compiles and
 reads garbage, so compiling is not evidence there.  External unit has no such
 overload, which is why the corpus fails loudly instead of quietly.
+
+
+**留 unit（2026-10-02 重审）**: fixture 从 unit 5 **读输入**(`READ(NIN,...)`), 而 e2e 的判词用 `stdin=subprocess.DEVNULL` 跑, 喂不了输入。
 """
 
 from __future__ import annotations

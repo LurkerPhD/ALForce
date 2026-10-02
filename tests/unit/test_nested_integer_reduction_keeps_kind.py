@@ -37,6 +37,9 @@ runtime/intrinsic domain (resolved during lowering)」）。而 lowering 的
 所有消费者一起受益 —— 而不是在 lowering 里再补一个类型推断。
 
 本文件断言：**三种嵌套形状**都发射 `max_int`，且生成代码可编译。
+
+
+**留 unit（2026-10-02 重审）**: 三种嵌套那条已迁 codegen_check; 余下两条一条查文本(反向红线), 一条 `import src.intrinsics` 查归约集合与类型导向集合的包含关系。
 """
 
 from __future__ import annotations

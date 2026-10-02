@@ -40,6 +40,9 @@ Pinned here:
   2. default conversion does not zero-fill a local declaration;
   3. --finit-local-zero emits the fill form (declaration = assignment);
   4. DATA semantics survives in both modes.
+
+
+**留 unit（2026-10-02 重审）**: DATA 零填充那条已迁 e2e; 余下九条查**生成码文本或汇编**, 判的是 `--finit-local-zero` 这个 flag 的形态。
 """
 
 from __future__ import annotations

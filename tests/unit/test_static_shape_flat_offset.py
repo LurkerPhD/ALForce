@@ -36,6 +36,9 @@ that is what this file pins:
 The predicate that decides 1 vs 3 is shared with the declaration builder
 (``abi.calling.farrs_view_spec``) rather than re-derived here, because the
 question "which shapes are readable AND free?" has exactly one answer.
+
+
+**留 unit（2026-10-02 重审）**: 1 条跑(两种写法结果必须相同), 3 条查**发射形态**(静态形状哑元用 `b(k,col,point)`、常量界局部量保持扁平)。与「业务码不得有 `[]`」同族, 判据含正反例配对。
 """
 
 from __future__ import annotations

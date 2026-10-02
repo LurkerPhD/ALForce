@@ -23,6 +23,9 @@ The second test is the complementary end-to-end guard: a *crash* introduced by
 an annotation is invisible to the same three gates (mypy accepts a name that
 exists only under ``if TYPE_CHECKING:`` — it evaluates the flag as True), so one
 representative conversion is run for real.
+
+
+**留 unit（2026-10-02 重审）**: 判据是**跨运行逐字节同一性**(同输入、不同 PYTHONHASHSEED 转译, md5 必须相同)。四个类里**没有一个**做跨运行字节比对 —— 4 配置是 4 次独立转译, 但 codegen_check 的比对是**逐配置的文本 pattern 匹配**(`pat in text`), 两个配置因 hash 顺序产出不同字节时**两边都过**。
 """
 
 from __future__ import annotations

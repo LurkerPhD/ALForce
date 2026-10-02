@@ -49,6 +49,9 @@ n = fscanf(fp, "%lf", &val);
 3. `E` 指数与普通小数**不受影响**（反向红线）；
 4. 真实循环形状：`READ N; IF (N.EQ.0) GOTO 70; READ 矩阵; GOTO 10`
    必须**终止**（这正是挂起的形状）。
+
+
+**留 unit（2026-10-02 重审）**: 内部读那条已迁 e2e; 余下三条从 **stdin 读**(`READ(5,*)`), e2e 喂不了输入。
 """
 
 from __future__ import annotations

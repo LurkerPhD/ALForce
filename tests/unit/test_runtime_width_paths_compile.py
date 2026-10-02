@@ -5,6 +5,9 @@ The runtime paths the generator emits at both widths are exercised by
 ANSWERS are checked by ``tests/runtime/model_inquiry_intrinsics.cpp``.  What
 is left here is the Python side: which width the renderer substitutes, and
 that it refuses rather than emitting an unresolved placeholder.
+
+
+**留 unit（2026-10-02 重审）**: 单条, `import src` 查 PARAMETER 渲染器(占位符只解析一次)。运行那半在 tests/runtime/runtime_width_paths_compile.cpp。
 """
 
 from __future__ import annotations

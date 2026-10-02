@@ -30,6 +30,11 @@ dropped positions WITHOUT inventing new ones.
 
 The test drives the real pass rather than hand-built HIR, because the defect
 is the *flow* of a name from collection into typing.
+
+**留在 unit（2026-10-02 重审）**: 一条查 `HirDeclaration` 是否暴露 `length_expr`
+这个 HIR 节点结构, 一条读**管线的诊断列表**(`.f2c_work/generate.json` 的
+`diagnostics`, 断言没有 W001)。codegen_check 只匹配生成码文本, e2e 只看运行输出
+—— 四类里**没有一类**的判据落在"诊断列表"上。
 """
 
 from __future__ import annotations

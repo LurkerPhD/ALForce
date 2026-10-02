@@ -54,6 +54,9 @@ The counts are error lines from one build, not distinct programs: 91
 ``sml``/``big``/``safmin`` references across the corpus are all the SAME
 declaration in ``la_constants.f90``, which is exactly why the shapes — not
 the symbols — are the unit of work.
+
+
+**留 unit（2026-10-02 重审）**: 它是 `xfail(strict=True)` 的**红契约**(记录 LAPACK 未修复的编译形状), 文件自述留在 tests/unit 正因 pre-commit 只跑 `scripts_v2/tests/`, 红测试可带着待修复提交。迁到 TEST1 执行的类会**打破**它。
 """
 
 from __future__ import annotations

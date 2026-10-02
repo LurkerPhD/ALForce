@@ -34,6 +34,9 @@ carries ``is_stmt_func`` (set by StatementFunctionPass for exactly this
 construct), and a name DEFINED as a procedure in this unit is not a variable —
 whatever the name is called.  The unit's own definitions decide, not the
 spelling.
+
+
+**留 unit（2026-10-02 重审）**: 五条全部 `import src`(查 intrinsic 表、符号表里语句函数的记录、隐式变量是否被铸造)。
 """
 
 from __future__ import annotations

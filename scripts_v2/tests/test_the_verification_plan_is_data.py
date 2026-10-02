@@ -189,46 +189,36 @@ def test_the_declared_width_is_what_the_runner_BINDS(tmp_path):
 
     This is the half that actually broke: `env.jobs` came from the build
     policy, so a plan could declare any width and the run would use the core
-    count.  Pinned against the committed plan rather than a fixture, because
-    the fixture is not what the gate runs.
+    count.
 
-    The plan is read from the COMMITTED `.gz`, staged into a tmp dir.  It used
-    to be read from `build_lapack/`, which is a build tree: when one had not
-    been built the test silently skipped — a check that only runs on a machine
-    where someone has built a corpus is not a check.  `plan_path` resolves
-    beside the protocol, so pointing `protocol` at the staged copy is enough.
+    Built here rather than read from a corpus: a corpus's protocol/plan are
+    per-machine onboarding artifacts, not committed inputs, so a check that
+    needs one would skip on a fresh checkout.  `plan_path` resolves the plan
+    beside the protocol, so one tmp tree holds both.
     """
-    import gzip
-    import shutil
-
     from scripts_v2.edd import bench
+    from scripts_v2.private_protocol import Protocol
 
-    src_gz = _REPO / 'build_lapack' / 'verification_plan.json.gz'
-    proto_gz = _REPO / 'build_lapack' / 'protocol_fortran.json.gz'
-    assert src_gz.is_file(), f'the committed plan is missing: {src_gz}'
-    assert proto_gz.is_file(), f'the committed protocol is missing: {proto_gz}'
-    tree = tmp_path / 'build_lapack'
+    tree = tmp_path / 'build_x'
     tree.mkdir()
+    Protocol(compilation=[], products=[], tests=[]).save(
+        tree / 'protocol_fortran.json')
+    # A SUITE run is the shape that carries a measurement width (`run.jobs`),
+    # like LAPACK's ctest: its drivers contend, so the width is part of the
+    # measurement and must survive the round trip and reach the runner.
+    _plan(target=Target(kind='tree'),
+          run=Run(kind='suite', argv=('ctest', '-j', '{jobs}', '-V'),
+                  cwd='{target}', exit_accept=(0,), case_timeout_s=300,
+                  jobs=8)).save(tree / 'verification_plan.json')
 
-    def _unpack(gz: Path, name: str) -> Path:
-        out = tmp_path / name
-        with gzip.open(gz, 'rb') as fi, open(out, 'wb') as fo:
-            shutil.copyfileobj(fi, fo)
-        return out
-
-    # Both from the COMMITTED `.gz`.  `plan_path` resolves beside the protocol,
-    # so they are staged together under the names each is looked up by.
-    proto = _unpack(proto_gz, 'protocol_fortran.json')
-    _unpack(src_gz, 'verification_plan.json')
-
-    cfg = {'protocol': str(proto),
+    cfg = {'protocol': str(tree / 'protocol_fortran.json'),
            'tree_root': str(tree), 'target_dir': str(tree), 'jobs': 1}
     plan = bench.load_plan(cfg)
-    assert plan is not None, 'the committed plan did not load'
+    assert plan is not None, 'the plan did not load'
 
     env = bench.plan_env(plan, tree, cfg)
 
-    assert plan.run.jobs >= 1, 'the committed plan must declare its width'
+    assert plan.run.jobs == 8, 'the plan must declare its width'
     assert env.jobs == plan.run.jobs, (
         f'the plan declares {plan.run.jobs} but the runner would use '
         f'{env.jobs} — the declared width is being discarded')

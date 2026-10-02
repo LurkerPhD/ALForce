@@ -1,23 +1,17 @@
-"""A corpus's protocol is COMMITTED, gzipped, and expanded on first use.
+"""A protocol can ride gzipped and be expanded in place.
 
-It is the input the whole flow is reproducible from, and the raw form is
-megabytes of repeated absolute paths — measured, 10.8 MB, 12.7 MB and 1.0 MB
-compress to 2.5–4% of that.  `Protocol.save` has said "worth committing
-gzipped" since it was written, while the flow read the raw file from a
-`build_*/` directory that `.gitignore` excludes: a fresh checkout had
-neither, and the refusal named a file it was never going to have.
-
-The facts now live in the `.gz` and travel with it.  That is the part that
-matters more than the size: the conversion SCOPE (`own_roots`) and the test
-registrations are decisions made at onboarding time, and a checkout without
-them re-derives nothing — MYSTRAN silently reverts to converting all 3106
-units, which is the defect that made TEST 4 fail in the first place.
+Not a policy that the corpus protocols are committed — they are NOT.  They
+are per-machine artifacts of onboarding (they embed absolute paths of the
+checkout that captured them), so the repo depends on the producer, never on a
+stored copy; a local run keeps them under ``build_<corpus>/`` for the flow to
+read.  What this pins is the MECHANISM those local files use: ``Protocol.save``
+and ``Protocol.load`` accept a ``.gz``, and ``build_plan.resolve`` expands the
+gzipped form in place so every reader's path is unchanged.
 """
 
 from __future__ import annotations
 
 import gzip
-import json
 from pathlib import Path
 
 from scripts_v2.private_protocol import Protocol
@@ -48,7 +42,7 @@ def test_the_gzipped_form_is_actually_compressed(tmp_path):
     assert packed.stat().st_size <= plain.stat().st_size
 
 
-def test_resolve_expands_the_committed_form(tmp_path):
+def test_resolve_expands_the_gzipped_form(tmp_path):
     """The flow finds the tree through the expanded file, so it must appear."""
     import dataclasses
     from scripts_v2.build_plan import resolve
@@ -71,8 +65,8 @@ def test_resolve_expands_the_committed_form(tmp_path):
 def test_absent_protocol_names_BOTH_spellings(tmp_path):
     """A refusal that names only the raw path sends the reader after a file
     the checkout was never going to have."""
-    from scripts_v2.build_plan import resolve
     import pytest
+    from scripts_v2.build_plan import resolve
 
     cfg = {'tree_root': str(tmp_path / 'nope'),
            'protocol': str(tmp_path / 'nope' / 'protocol_fortran.json'),
@@ -80,15 +74,3 @@ def test_absent_protocol_names_BOTH_spellings(tmp_path):
     with pytest.raises(ValueError) as exc:
         resolve(cfg, project_dir=tmp_path)
     assert 'protocol_fortran.json.gz' in str(exc.value)
-
-
-def test_the_committed_protocols_carry_the_scope(tmp_path):
-    """The real corpora, if this checkout has them built."""
-    root = Path(__file__).resolve().parents[2]
-    for name, expect in (('mystran', ('src_overlay/Source',)),
-                         ('lapack', ()),
-                         ('nastran', ())):
-        packed = root / f'build_{name}' / 'protocol_fortran.json.gz'
-        if not packed.is_file():
-            continue
-        assert tuple(Protocol.load(packed).own_roots) == expect

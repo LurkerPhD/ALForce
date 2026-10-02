@@ -1,0 +1,15 @@
+      SUBROUTINE TRYIT2(N, SELECT, M)
+      IMPLICIT NONE
+      INTEGER            N, M
+      LOGICAL            SELECT
+      EXTERNAL           SELECT
+      REAL               WR, WI
+      INTEGER            K
+      M = 0
+      DO 10 K = 1, N
+         WR = REAL( K ) - REAL( N / 2 + 1 )
+         WI = 0.0E0
+         IF( SELECT( WR, WI ) )
+     $      M = M + 1
+   10 CONTINUE
+      END

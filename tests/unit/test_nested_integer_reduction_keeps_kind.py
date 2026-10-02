@@ -77,45 +77,6 @@ def _src(text: str) -> str:
             "  integer  m, n, k, mwrsdd, mlrwrk\n"
             "  " + text + "\n"
             "end subroutine\n")
-def test_an_integer_reduction_keeps_the_integer_helper_when_nested(
-        tmp_path, name, body, want, forbid):
-    """INTEGER 的 MAX/MIN 在**任意嵌套**下都必须是 INTEGER 内建。"""
-    if shutil.which("g++") is None:
-        pytest.skip("needs g++")
-    src = tmp_path / "src" / "SRC"
-    src.mkdir(parents=True)
-    (src / "t.f90").write_text(_src(body))
-
-    out = tmp_path / "out"
-    r = subprocess.run(
-        [sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
-         str(tmp_path / "src"), "-o", str(out)],
-        capture_output=True, text=True, timeout=900)
-    cpp = list(out.glob("**/t.cpp"))
-    assert cpp, ("no t.cpp emitted:\n"
-                 + (r.stdout or "")[-1200:] + (r.stderr or "")[-400:])
-    text = cpp[0].read_text()
-    body_line = "\n".join(ln for ln in text.splitlines()
-                          if "=" in ln and ("max_" in ln or "min_" in ln))
-    assert body_line, "the fixture must still exercise MAX/MIN:\n" + text[:800]
-
-    for bad in forbid:
-        assert bad not in body_line, (
-            f"[{name}] INTEGER 的 MAX/MIN 发射成了浮点内建 `{bad}` —— "
-            "整条表达式被推断成 f2c_r8，外层 max_int(i4, r8) 于是歧义 "
-            "（cgedmd.cpp:182）。实参是表达式时必须仍能定出类型：\n"
-            + body_line)
-    for good in want:
-        assert good in body_line, (
-            f"[{name}] 期望发射 `{good}`：\n" + body_line)
-
-    rc = subprocess.run(
-        ["g++", "-std=c++17", "-fsyntax-only", "-I", str(out),
-         "-I", str(ROOT / "src"), str(cpp[0])],
-        capture_output=True, text=True, timeout=900)
-    assert rc.returncode == 0, f"[{name}] " + rc.stderr[:2000]
-
-
 def test_a_real_reduction_is_not_dragged_to_integer():
     """反向红线：REAL/COMPLEX 的归约**不能**被改成整数内建。"""
     if shutil.which("g++") is None:

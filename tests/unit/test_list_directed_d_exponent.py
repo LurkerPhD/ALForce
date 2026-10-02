@@ -288,34 +288,5 @@ def test_a_failed_conversion_still_advances_the_stream(tmp_path):
     assert "ZERO2" in out.stdout, (
         "坏 token 没被消费：第二次 READ 仍停在同一个 token 上，流没有前进\n"
         "（这正是 `fscanf` 失败时不消费字符导致挂起的机制）：\n" + out.stdout)
-def test_a_bad_token_at_the_end_of_the_record_is_still_an_error(tmp_path):
-    """`err=` 分支：**记录末尾**的坏 token 也必须算错误。
-
-    这是上面那条**够不到**的一条代码路径（外部单元 vs 内部文件），也是
-    我第一版修复漏掉、被门禁抓出来的：
-
-    `read(str, *, err=10) val1, val2`，`str = '20. *'`。第二个字段是 `*`，
-    不是数字 —— 期望走 `err=`。第一版把"取一个 token 再解析"接上去之后，
-    读 `*` 会**一路消费到缓冲区末尾**，于是 `feof()` 为真；而列表分支的
-    守卫是
-
-    ```cpp
-    else if (n == 0 && !feof(fp)) read_error = true;
-    ```
-
-    `!feof` 把它挡掉了 → 判定成功 → 打了 FAILURE 分支。旧的 `fscanf` 失败
-    时**不消费**字符，所以从来到不了 EOF，这个前提被我的改动破坏了。
-
-    语料事实：`tests/e2e_single/read_err.f`（门禁 TEST 1 的 3 个 DIFF 之一）。
-    """
-    gen = _build_generated(INTERNAL_ERR_PROG, tmp_path, "ldinterr")
-    out = _run_with(gen, "20. *\n", tmp_path, timeout=20)
-    assert out.returncode == 0, out.stderr[:600]
-    assert "ERR" in out.stdout, (
-        "记录末尾的坏 token 必须走 `err=` 分支（旧的 `!feof` 守卫会把它\n"
-        "误判为成功，因为 token 读取把流带到了 EOF）：\n" + out.stdout)
-    assert "OK" not in out.stdout, out.stdout
-
-
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

@@ -340,3 +340,30 @@ def test_a_nested_shell_fragment_is_not_treated_as_a_path(tmp_path):
 
     assert f'{build}/cd' not in out, out
     assert f'-DOUTPUT_FILE={TREE}/BLAS/x.f' in out, out
+
+
+def test_an_option_value_is_not_prefixed_as_a_path(tmp_path):
+    """An option is not a path, even when its value contains slashes.
+
+    ``--tdi=CMakeFiles/x.dir/FortranDependInfo.json`` is a flag whose VALUE is
+    a relative path.  The re-rooter's relative-path branch prefixed the WHOLE
+    token with the build directory (``<build>/--tdi=…``), so the flag became a
+    path that does not exist and the command neither ran nor compiled — the
+    replay died on the unit it was for.  Only a produced, ABSOLUTE value may
+    be re-rooted.
+    """
+    from scripts_v2.onboard.extract import Toolchain
+
+    root = (tmp_path / 'tree')
+    build = root / 'build'
+    build.mkdir(parents=True)
+
+    tc = Toolchain(build=build.resolve(), root=root.resolve())
+    cmd = ('cmake -E cmake_ninja_depends '
+           '--tdi=CMakeFiles/x.dir/FortranDependInfo.json --lang=Fortran '
+           '-o CMakeFiles/x.dir/a-pp.f90')
+    out = tc.in_tree_space_cmd(cmd)
+
+    assert '--tdi=CMakeFiles/x.dir/FortranDependInfo.json' in out, out
+    assert f'{build}/--tdi=' not in out, out
+    assert f'{root}/--tdi=' not in out, out

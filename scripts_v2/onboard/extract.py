@@ -364,26 +364,28 @@ class Toolchain:
         for prefix in ('-I', '-isystem', '-J', '-fmoddir', '-module'):
             if tok.startswith(prefix) and len(tok) > len(prefix):
                 return prefix + self._spell_token(tok[len(prefix):], directory)
-        # A `-D`/`-U` OPERAND: its VALUE may be a path this build produces,
-        # and it must then be re-rooted like any other.  MYSTRAN's generators
-        # are driven entirely this way —
+        # AN OPTION IS NOT A PATH, whatever it contains.  `--tdi=CMakeFiles/
+        # x.json` has a slash in its VALUE, and the relative-path branch below
+        # prefixed the WHOLE token with the build directory (`<build>/--tdi=…`),
+        # turning a flag into a path that does not exist — the command then
+        # neither ran nor compiled, and the replay died on the unit it was
+        # for.  A `-D`/`-U` operand is the same case: MYSTRAN's generators are
+        # driven by `-DOUTPUT_FILE=<generated>`, so its VALUE is re-rooted when
+        # it names a produced path.
         #
-        #     cmake -DINPUT_FILE=<src> -DOUTPUT_FILE=<generated> -P <script>
-        #
-        # — so leaving the value alone wrote the generated sources back into
-        # the CAPTURE tree, and the replay compiled files it had not made.
-        #
-        # The value is NOT resolved against the working directory when it is
-        # already absolute, and a bare macro (`-DNDEBUG`) has no `=` at all.
-        if tok.startswith(('-D', '-U')) and '=' in tok:
-            flag, _, value = tok.partition('=')
-            if value.startswith('/'):
-                try:
-                    resolved = Path(value).resolve()
-                except OSError:
-                    return tok
-                if str(resolved) in self.produced:
-                    return f'{flag}={self.in_tree_space(resolved)}'
+        # Only an ABSOLUTE produced value is re-rooted; a relative one stays
+        # relative, because the command runs in the same working directory in
+        # the replay as it did in the capture.
+        if tok.startswith('-'):
+            if '=' in tok:
+                flag, _, value = tok.partition('=')
+                if value.startswith('/'):
+                    try:
+                        resolved = Path(value).resolve()
+                    except OSError:
+                        return tok
+                    if str(resolved) in self.produced:
+                        return f'{flag}={self.in_tree_space(resolved)}'
             return tok
         # A SHELL FRAGMENT — the inner script of a nested `sh -c "..."` — is
         # not a path, so it must never be resolved or prefixed as one.  It is

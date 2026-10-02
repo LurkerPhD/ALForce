@@ -283,6 +283,25 @@ class Protocol:
     #: results and are deliberately absent: writing them would hand the
     #: suite a run it did not perform.
     support_files: list[dict] = field(default_factory=list)
+    #: WHERE the protocol was captured from and what that tree IS.  Facts a
+    #: compile database cannot carry, and which a consumer MUST NOT guess:
+    #: ``tree`` is what ``${TREE}`` denotes (an out-of-source build's tree is
+    #: the build directory, one level below the source checkout, and the
+    #: difference silently changes where every generated source lands);
+    #: ``layout`` says whether the build ran in the source tree or beside it.
+    capture: dict = field(default_factory=dict)
+    #: What the build needs done BEFORE it can run, as an ordered list of ops
+    #: (``patch`` a source that ships broken for this platform, ``copy`` an
+    #: overlay of sources into the build tree, ``configure``).  A corpus that
+    #: needs none carries an empty list — but the MECHANISM is part of the
+    #: shape, so 'this project needs a patch' is a value in the protocol
+    #: rather than corpus-specific code.
+    prepare: list[dict] = field(default_factory=list)
+    #: Build facts a compile database cannot carry: the optimization level
+    #: the CONVERTED code is built at (which may differ from the source's),
+    #: the policy flags every unit gets, and the include/module directories
+    #: the build exports.  Empty fields mean the corpus declares none.
+    build: dict = field(default_factory=dict)
     version: int = PROTOCOL_VERSION
     comment: str = ''
 
@@ -322,21 +341,26 @@ class Protocol:
 
     # ── serde ─────────────────────────────────────────────────
     def to_json(self) -> dict:
-        out: dict = {'protocol_version': self.version,
-                     'compilation': [e.to_json() for e in self.compilation]}
-        if self.products:
-            out['products'] = [p.to_json() for p in self.products]
-        if self.generated_inputs:
-            out['generated_inputs'] = list(self.generated_inputs)
-        if self.own_roots:
-            out['own_roots'] = list(self.own_roots)
-        if self.tests:
-            out['tests'] = list(self.tests)
-        if self.support_files:
-            out['support_files'] = list(self.support_files)
-        if self.comment:
-            out['comment'] = self.comment
-        return out
+        # EVERY top-level section is always written, empty ones as [].  The
+        # protocol's shape is a CONTRACT between the skill and the flow, and a
+        # section that appears only when a corpus happens to use it makes two
+        # corpora produce two different shapes for the same kind of fact —
+        # measured: NASTRAN omitted `generated_inputs`/`own_roots`/`tests`
+        # entirely while LAPACK carried all three, so a consumer could not
+        # tell "this corpus has none" from "this reader did not look".
+        return {
+            'protocol_version': self.version,
+            'capture': dict(self.capture or {}),
+            'compilation': [e.to_json() for e in self.compilation],
+            'generated_inputs': [dict(g) for g in self.generated_inputs],
+            'products': [p.to_json() for p in self.products],
+            'build': dict(self.build or {}),
+            'prepare': [dict(x) for x in (self.prepare or ())],
+            'own_roots': list(self.own_roots or ()),
+            'tests': list(self.tests or ()),
+            'support_files': list(self.support_files or ()),
+            'comment': self.comment or '',
+        }
 
     @classmethod
     def from_json(cls, d: 'dict | list') -> 'Protocol':
@@ -359,6 +383,9 @@ class Protocol:
             own_roots=tuple(d.get('own_roots') or ()),
             tests=list(d.get('tests') or ()),
             support_files=list(d.get('support_files') or ()),
+            capture=dict(d.get('capture') or {}),
+            prepare=list(d.get('prepare') or ()),
+            build=dict(d.get('build') or {}),
             version=ver,
             comment=d.get('comment') or '',
         )

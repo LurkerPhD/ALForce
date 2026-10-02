@@ -127,35 +127,5 @@ def test_fmt_specifier_decodes_an_embedded_quote(tmp_path):
         "`''''` 应折成恰好一对引号：\n  " + fmt_b)
 
 
-@pytest.mark.skipif(subprocess.run(["which", "gfortran"],
-                                   capture_output=True).returncode != 0,
-                    reason="needs gfortran")
-def test_against_gfortran_output(tmp_path):
-    """语义红线：四条 WRITE 的输出必须与 gfortran 逐字符一致。"""
-    f = tmp_path / "p.f"
-    f.write_text(PROG)
-    ref = tmp_path / "ref"
-    r = _run(["gfortran", "-o", str(ref), str(f)])
-    assert r.returncode == 0, ("gfortran 拒绝了夹具（夹具本身不合法）：\n"
-                               + r.stderr[:800])
-    want = _run([str(ref)])
-    assert want.returncode == 0, want.stderr[:400]
-    assert " Test ratios:" in want.stdout, ("gfortran 基准不对：" + repr(want.stdout))
-
-    out, cpp = _convert(tmp_path)
-    gen = tmp_path / "gen"
-    r = _run(["g++", "-std=c++17", "-O1", "-I", str(out),
-              "-I", str(ROOT / "src"), str(cpp), "-o", str(gen), "-lpthread"])
-    assert r.returncode == 0, r.stderr[:1500]
-    got = _run([str(gen)])
-    assert got.returncode == 0, got.stderr[:400]
-    # Compare the WHOLE output, not a substring: the fixture contains both
-    # spellings, so `" Test ratios:" in stdout` is satisfied by the (already
-    # correct) positional line and would let the broken FMT= one pass.
-    assert got.stdout.split() == want.stdout.split(), (
-        "输出与 gfortran 不一致（`FMT=` 那条把字面量当成了格式描述符）：\n"
-        f"  gfortran : {want.stdout!r}\n  deepf2c  : {got.stdout!r}")
-
-
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

@@ -385,6 +385,23 @@ class Toolchain:
                 if str(resolved) in self.produced:
                     return f'{flag}={self.in_tree_space(resolved)}'
             return tok
+        # A SHELL FRAGMENT — the inner script of a nested `sh -c "..."` — is
+        # not a path, so it must never be resolved or prefixed as one.  It is
+        # spelled token by token instead, so the paths INSIDE it are re-rooted
+        # like any other.  Measured on a real corpus: treating the fragment as
+        # a relative path prefixed the whole thing with the build directory
+        # (`<build>/cd <tree>/build && cmake ...`), so `cd` executed a file
+        # that does not exist, the nested generator wrote nothing, and the
+        # replay died on a source nobody had made.
+        if any(c.isspace() for c in tok):
+            try:
+                sub = shlex.split(tok)
+            except ValueError:
+                return tok
+            if len(sub) > 1:
+                return _join_command([self._spell_token(s, directory)
+                                      for s in sub])
+            return tok
         if '/' not in tok:
             return tok
         if not tok.startswith('/') and directory is not None:

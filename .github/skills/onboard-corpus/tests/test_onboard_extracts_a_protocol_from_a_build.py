@@ -307,3 +307,36 @@ def test_a_generated_source_in_a_graph_is_still_captured(tmp_path):
         assert produced in g['command'], (
             f"the command for {g['output']} does not name it, so it was "
             f"paired with another target's edge: {g['command']}")
+
+
+def test_a_nested_shell_fragment_is_not_treated_as_a_path(tmp_path):
+    """A `sh -c "<script>"` fragment is not a path, even when it contains `/`.
+
+    The re-rooter splits a command into tokens and re-roots the ones the build
+    PRODUCES.  A nested shell fragment is one such token and contains slashes,
+    so it was taken for a relative path and prefixed with the build directory:
+    `cd <tree>/build && ...` became `<build>/cd <tree>/build && ...`.  `cd`
+    then executed a file that does not exist, the nested generator wrote
+    nothing, and the replay died on a generated source nobody had made.
+
+    The fragment must be spelled INSIDE, so its produced paths are re-rooted
+    and its `cd`/`&&` are left for the shell.
+    """
+    from scripts_v2.onboard.extract import Toolchain
+
+    root = (tmp_path / 'tree')
+    build = root / 'build'
+    gen = root / 'BLAS' / 'x.f'
+    gen.parent.mkdir(parents=True)
+    gen.write_text('      subroutine x\n      end subroutine x\n')
+    build.mkdir(parents=True)
+
+    tc = Toolchain(build=build.resolve(), root=root.resolve())
+    tc.produced = frozenset({str(gen.resolve())})
+
+    cmd = (f'cd {build} && cmake -E make_directory {gen.parent} && '
+           f'sh -c "cd {build} && cmake -DOUTPUT_FILE={gen} -P gen.cmake"')
+    out = tc.in_tree_space_cmd(cmd)
+
+    assert f'{build}/cd' not in out, out
+    assert f'-DOUTPUT_FILE={TREE}/BLAS/x.f' in out, out

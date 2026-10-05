@@ -13,7 +13,7 @@
 !   SUBROUTINE CALLED WITH ILLEGAL VALUE FOR Y = . MUST BE EITHER Y OR N
 !
 ! Fortran: PASS (prints "PASS: all CHK_FLD values are Y or N", exit 0)
-! deepf2c: FAIL (A(i) != "Y" pointer-compare -> error branch -> STOP 1)
+! alforce: FAIL (A(i) != "Y" pointer-compare -> error branch -> STOP 1)
       PROGRAM GAP_FSTRDYN_LITCMP
       CALL GAP_CHECK ( 'Y', 'N', 'Y', 'N', 'Y', 'N', 'Y', 'N' )
       END PROGRAM GAP_FSTRDYN_LITCMP

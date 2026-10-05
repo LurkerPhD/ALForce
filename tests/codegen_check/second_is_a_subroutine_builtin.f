@@ -1,5 +1,5 @@
 C CODEGEN_CHECK
-C gfortran 的 SECOND 内建是**子程序**形式, deepf2c 必须与之一致。
+C gfortran 的 SECOND 内建是**子程序**形式, alforce 必须与之一致。
 C
 C SECOND 是 gfortran/g77 的 CPU 秒扩展, 而 gfortran **只**接受子程序形式:
 C
@@ -8,7 +8,7 @@ C     S = SECOND()       -> 普通的 EXTERNAL 函数
 C
 C NASTRAN-95 用的是第一种 —— mds/nastran.f90 有 `CALL SECOND (SYSTM(18))` ——
 C 参考构建由编译器内建提供(实测: nm bin/nastran 有 `U _gfortran_second_sub`,
-C 没有 second_)。deepf2c 发出对 `second_` 的调用, 而它没有任何定义, 链接失败:
+C 没有 second_)。alforce 发出对 `second_` 的调用, 而它没有任何定义, 链接失败:
 C
 C     nastran.cpp:(.text+0x4d34): undefined reference to `second_'
 C

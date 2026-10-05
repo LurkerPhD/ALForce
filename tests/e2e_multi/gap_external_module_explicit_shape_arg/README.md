@@ -2,7 +2,7 @@
 
 跨文件测试：被转换的 `USE_STRN.f90` 把 **USE 导入的、来自跨文件外部模块的
 显式形状（explicit-shape，非 ALLOCATABLE）数组** `STRAIN(9)` 作为**整数组
-实际参数**传给显式形状 callee 时，deepf2c 生成的 C++ 编译失败（BUILD_FAIL）。
+实际参数**传给显式形状 callee 时，alforce 生成的 C++ 编译失败（BUILD_FAIL）。
 
 ## 触发机制（根因链）
 
@@ -55,4 +55,4 @@ strain)[9];` → 编译错误。
 ## 验证
 
 - Fortran（gfortran/ifort × i4/i8）：输出 `12.0` + `GAP_SELFCHECK_PASS`，exit 0。
-- deepf2c：`USE_STRN.cpp` 生成 `.data()` 调用 → 混合构建编译失败（BUILD_FAIL）。
+- alforce：`USE_STRN.cpp` 生成 `.data()` 调用 → 混合构建编译失败（BUILD_FAIL）。

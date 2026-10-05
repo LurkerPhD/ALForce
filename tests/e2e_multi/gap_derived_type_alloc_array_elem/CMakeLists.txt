@@ -5,7 +5,7 @@
 # Extracted from benchmarks/MYSTRAN/Source/LK1/L1A-BD/BD_EIGRL.f90 (CRASHED on
 # 103_three_subcases.bdf).
 #
-# Gap: deepf2c maps an ALLOCATABLE component of a derived type to
+# Gap: alforce maps an ALLOCATABLE component of a derived type to
 # f2c::arr<T> (32/40 bytes), but gfortran's allocatable component is a
 # descriptor (64/88 bytes).  The C++ struct (296 bytes for EIG_PARAMS_TYPE)
 # is therefore smaller than the Fortran type (440 bytes).  A converted
@@ -15,9 +15,9 @@
 # caller crashes (free of a garbage pointer).
 #
 # Fortran:   PASS (prints P1_I=0 P2_I=42 P3_I=99, A1..A3=1,2,3)
-# deepf2c:   FAIL (mixed build CRASHES at DEALLOCATE, SIGSEGV in free)
+# alforce:   FAIL (mixed build CRASHES at DEALLOCATE, SIGSEGV in free)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 mod.f90 sub.f90)
 
@@ -31,7 +31,7 @@ set_target_properties(f2c_gap_derived_type_alloc_array_elem_${FC_COMPILER} PROPE
 add_dependencies(all_fortran f2c_gap_derived_type_alloc_array_elem_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — mod.f90 + sub.f90 → C++) ──
-deepf2c_add_convert(gap_derived_type_alloc_array_elem mod.f90 sub.f90)
+alforce_add_convert(gap_derived_type_alloc_array_elem mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 #    mod.f90 is compiled natively in the mixed build (mirroring MODEL_STUF

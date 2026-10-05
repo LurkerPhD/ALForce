@@ -15,9 +15,9 @@
 ! type's members to fstring<1>, so the native writer/reader sees 'LMDY'
 ! instead of 'LANCZOS' — the same layout bug through the other consumer.
 !
-! deepf2c (proxy fix): FAIL (mixed-build DIFF: native reader prints
+! alforce (proxy fix): FAIL (mixed-build DIFF: native reader prints
 !                         'LMDY...' instead of 'LANCZOS')
-! deepf2c (root fix):    PASS (prints LANCZOS)
+! alforce (root fix):    PASS (prints LANCZOS)
 ! Fortran:               PASS (prints LANCZOS)
 module var_scontr_mod
   implicit none

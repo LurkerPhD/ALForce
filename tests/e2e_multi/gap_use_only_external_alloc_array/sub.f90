@@ -1,6 +1,6 @@
 ! gap_use_only_external_alloc_array — USE ... ONLY imports an ALLOCATABLE
 ! array from an external (unconverted) module and reads it through a scalar
-! subscript.  deepf2c emits the subscript as an ABI-mangled function call
+! subscript.  alforce emits the subscript as an ABI-mangled function call
 ! ``F2C_ABI_PROC(edat)(...)`` instead of an array reference, so the generated
 ! C++ fails to compile.
 !

@@ -9,7 +9,7 @@ C   error: jump to label 'label_400' crosses initialization
 C   error: redeclaration of 'std::string _f2c_fmt'
 C
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (C++ build error — crossed init / redeclaration)
+C alforce:   FAIL (C++ build error — crossed init / redeclaration)
       SUBROUTINE MULTIWRT(FORM, DATA, NWDS, LINE)
       CHARACTER*1 FORM(100)
       CHARACTER*132 LINE

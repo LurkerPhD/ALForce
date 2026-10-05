@@ -1,11 +1,11 @@
 # gap_derived_type_alloc_component_layout — derived type whose ALLOCATABLE
 # components shift the trailing STATSUB_REF field's byte offset between
-# gfortran (432) and deepf2c's generated C++ struct (288).
+# gfortran (432) and alforce's generated C++ struct (288).
 #
 # Mirror of MYSTRAN Modules/MODEL_STUF.f03 TYPE EIG_PARAMS_TYPE.  The
 # native Fortran side allocates EIG_PARAMS(:) (UTIL/ALLOCATE_MODEL_STUF
 # stays .f) so elements are gfortran descriptor records (72 bytes per
-# ALLOCATABLE component, sizeof=440, STATSUB_REF at 432).  deepf2c's C++
+# ALLOCATABLE component, sizeof=440, STATSUB_REF at 432).  alforce's C++
 # struct for the same type uses f2c::arr (32/40 bytes per component,
 # sizeof=296, STATSUB_REF at 288).  Element addressing follows the
 # descriptor span (correct), but `eig_params(i).statsub_ref` uses the C++
@@ -19,9 +19,9 @@
 # eigenvalues changed (105_two_statsubs.bdf, 21 diffs).
 #
 # Fortran:   PASS (SID=7, STATSUB_REF=5)
-# deepf2c:   FAIL (SID=7, STATSUB_REF=0 — write lost in descriptor area)
+# alforce:   FAIL (SID=7, STATSUB_REF=0 — write lost in descriptor area)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS gap_dt_layout_mod.f90 gap_dt_layout_setter.f90 gap_dt_layout_main.f90)
 
@@ -35,7 +35,7 @@ set_target_properties(f2c_gap_derived_type_alloc_component_layout_${FC_COMPILER}
 add_dependencies(all_fortran f2c_gap_derived_type_alloc_component_layout_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — all 3 files) ─────────────────
-deepf2c_add_convert(gap_derived_type_alloc_component_layout ${FORT_SRCS})
+alforce_add_convert(gap_derived_type_alloc_component_layout ${FORT_SRCS})
 
 # ── 3) C++ executable (module + main native, setter.cpp C++) ────
 #    Only gap_dt_layout_setter.f90 is linked as C++ — the mixed-build

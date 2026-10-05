@@ -1,23 +1,23 @@
 ---
-name: deepf2c-tdd
-description: 'Inner loop: iterative TDD cycle for deepf2c itself. Picks failing test cases from tests/, invokes agent (profile from config.json["agent"]) to fix src/, runs full regression. Trigger words: deepf2c tdd, inner loop, fix deepf2c, tdd_loop.py, regression test.'
-argument-hint: '[--agent PROFILE] — Iterative TDD repair loop for deepf2c'
+name: alforce-tdd
+description: 'Inner loop: iterative TDD cycle for alforce itself. Picks failing test cases from tests/, invokes agent (profile from config.json["agent"]) to fix src/, runs full regression. Trigger words: alforce tdd, inner loop, fix alforce, tdd_loop.py, regression test.'
+argument-hint: '[--agent PROFILE] — Iterative TDD repair loop for alforce'
 user-invocable: true
 ---
 
-# deepf2c-tdd — Inner Loop: Iterative TDD Repair
+# alforce-tdd — Inner Loop: Iterative TDD Repair
 
 > **🔧 This is the only skill authorized to modify `src/`.** Every change must
 > be driven by a committed failing test case in `tests/`. No speculative fixes,
 > no "while we're here" refactors.
 
-> Improve deepf2c by fixing one failing test case at a time. Each iteration: run
+> Improve alforce by fixing one failing test case at a time. Each iteration: run
 > regression → pick first failure → invoke agent → verify → advance.
 
 ## When to Use
 
-- deepf2c has failing tests in `tests/` (DIFF, BUILD_FAIL, or F2C_FAIL)
-- You need to fix a deepf2c bug identified by a minimal test case
+- alforce has failing tests in `tests/` (DIFF, BUILD_FAIL, or F2C_FAIL)
+- You need to fix a alforce bug identified by a minimal test case
 - After extracting a gap via `f2c-error-to-test`, you need to make it pass
 
 ## Workflow
@@ -54,7 +54,7 @@ Manual inspection may be needed for complex cases.
 | `tdd_loop.py` | Automated TDD loop: run tests, pick failure, call agent, repeat |
 | `agent_runner.py` | Unified interface for profiles defined in `config.json["agent"]` |
 | `run.py` | CMake-based regression: build Fortran, convert, build C++, compare |
-| `run_pipeline.py` | Run deepf2c pipeline stages individually |
+| `run_pipeline.py` | Run alforce pipeline stages individually |
 | [`commit-fix`](../commit-fix/SKILL.md) | Commits a passed fix via the agent (English message, staged paths only) |
 
 ## Prompt Template
@@ -62,7 +62,7 @@ Manual inspection may be needed for complex cases.
 The `prompt.tdd` key in `config.json` encodes the inner loop instructions sent to the
 agent on each iteration. Currently:
 
-1. Fix deepf2c `src/` to make the test PASS
+1. Fix alforce `src/` to make the test PASS
 2. Full regression — `run.py` and `run.py -i8`, 0 FAIL, 0 DIFF
 3. Update `todo.md`
 4. Commit with English message via the [`commit-fix`](../commit-fix/SKILL.md) skill
@@ -70,12 +70,12 @@ agent on each iteration. Currently:
 
 ## Bridge to Outer Loop (Three-Skill Handoff)
 
-**deepf2c-tdd only modifies `src/` and only accepts input from `tests/`.**
+**alforce-tdd only modifies `src/` and only accepts input from `tests/`.**
 
 This skill is the **third** step in a three-skill pipeline:
 
 ```
-edd-loop  →  edd-error-to-test  →  deepf2c-tdd  →  edd-loop (verify)
+edd-loop  →  edd-error-to-test  →  alforce-tdd  →  edd-loop (verify)
 encounters     isolates test      fixes src/       rebuilds + benchmarks
    FAIL          commits it        regresses        promotes on PASS
 ```
@@ -99,7 +99,7 @@ those must be committed separately from the src/ fix.
   `_gfortran_st_inquire` ABI 偏移、unit→fd 顺序分配规律、weak 符号桥模式、
   ifort 平台能力边界）。
 - **写入位置**：`/home/lurker/rag/kb/刀盾/<分类>/` 下新增 `.md`（分类参考
-  `fortran-standard/`、`gfortran-manual/`、`ifort-manual/`、`deepf2c-spec/`）。
+  `fortran-standard/`、`gfortran-manual/`、`ifort-manual/`、`alforce-spec/`）。
   知识库文件系统只读，通过 RAG 服务上传 API 写入：
   ```bash
   curl -s -X POST http://127.0.0.1:8000/api/upload \

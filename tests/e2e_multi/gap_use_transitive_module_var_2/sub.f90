@@ -5,7 +5,7 @@
 !
 ! Sibling test gap_use_transitive_module_var covers the `use a_mod, only: x`
 ! form and is now PASS.  This case uses the bare `use a_mod` form — the
-! no-ONLY USE path — which still fails: deepf2c resolves an imported
+! no-ONLY USE path — which still fails: alforce resolves an imported
 ! variable's type by re-parsing the defining module's OWN declarations only
 ! (ModuleUsePass._collect_external_module_vars -> _scan_module_vars_in_file
 ! collects _ASTDeclaration entries).  a_mod has no `x` declaration — it only

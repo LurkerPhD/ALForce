@@ -3,7 +3,7 @@ C     Test: DO loop variable used after loop ends
 C     Extracted from: benchmarks/NASTRAN-95/source/mis/alg01.f
 C
 C     Fortran: DO loop variable retains its value after the loop.
-C     deepf2c: for (f2c_integer I=1;...) declares I inside the for-
+C     alforce: for (f2c_integer I=1;...) declares I inside the for-
 C              scope, so I is not accessible after the loop ends.
 C
 C     The error 'i' was not declared in this scope (236 occurrences)

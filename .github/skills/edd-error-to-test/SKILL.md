@@ -19,7 +19,7 @@ user-invocable: true
 
 EDD 循环（`scripts_v2/edd_loop.py`）逐个将 Fortran `.f` 文件替换为 C++ `.cpp` 翻译。每个循环：
 
-1. 选择下一个 TODO stem → deepf2c 转换 → 构建 → 基准测试
+1. 选择下一个 TODO stem → alforce 转换 → 构建 → 基准测试
 2. 如果 PASS：提升该 stem，前进到下一个
 3. 如果 FAIL：将该 stem 标记为 BUILD_FAIL / DIFF / TIMEOUT，回退到 `.f`
 
@@ -36,7 +36,7 @@ EDD 循环（`scripts_v2/edd_loop.py`）逐个将 Fortran `.f` 文件替换为 C
 它是流水线中**唯一**由 agent 驱动的步骤——所有后续阶段（验证、git 提交、通过 `tdd_loop.py` 进行 TDD 修复）
 都是脚本化的，不涉及 agent。
 
-该技能的工作是桥接"edd loop FAIL"和"已提交的测试案例"之间的差距，以便 `deepf2c-tdd`
+该技能的工作是桥接"edd loop FAIL"和"已提交的测试案例"之间的差距，以便 `alforce-tdd`
 可以修复转换器。当前的 NASTRAN 二进制文件是跨循环增量构建的——查阅 `<target_dir>/f2c_log/`
 获取完整的构建溯源追踪（基线、每个 stem 的构建日志、警告）。
 
@@ -175,7 +175,7 @@ python3 .github/skills/edd-error-to-test/scripts/isolate_stem_check.py \
 不加则复核完自动清理。脚本在构建/失败时返回非零退出码。
 
 > ⚠️ **MODULE 生产者：脚本会自动带消费者闭包。** 若目标 stem 定义了 MODULE（如
-> `Modules/CONSTANTS_1.f90`），deepf2c 的 `.cpp` **不产生 Fortran `.mod`**，单转它会让所有
+> `Modules/CONSTANTS_1.f90`），alforce 的 `.cpp` **不产生 Fortran `.mod`**，单转它会让所有
 > Fortran 消费者编译失败（`Cannot open module file ... .mod`）。脚本检测到生产者时会自动把
 > **传递闭包消费者**（消费者的消费者，任意层）一起转 cpp，输出里会标注 `converted: N stems
 > (producer + consumer closure)`。注意：深层被广泛依赖的生产者闭包可能很大（如 CONSTANTS_1
@@ -248,7 +248,7 @@ print(json.dumps(fails, indent=2))
 ### 步骤 3a — 构建失败
 
 `.cpp` 翻译编译出错。常见原因：
-- deepf2c 生成了无效的 C++ 语法
+- alforce 生成了无效的 C++ 语法
 - 缺少类型声明或头文件
 - 模板实例化失败
 
@@ -270,13 +270,13 @@ print(json.dumps(fails, indent=2))
      # 编辑 /tmp/debug_cfg.json → 将 "target_dir" 改为 "/tmp/debug_nastran"
  python3 scripts_v2/edd_loop.py resume -c /tmp/debug_cfg.json -a edd 
      ```
-   - 当 edd_loop 为失败的 stem 调用 deepf2c 时，流水线将命中断点
+   - 当 edd_loop 为失败的 stem 调用 alforce 时，流水线将命中断点
    - 使用 `p`（打印）、`u`（上移栈帧）、`l`（列出源代码）来检查代码生成点的变量和 AST 节点
    - 完整的生产流程确保所有流水线阶段在真实项目上下文中运行（includes、COMMON 块、跨文件符号）
 
-   > ⚠️ **找到根本原因后，不要直接修改 `src/`。** 而应反向工作，构建一个可复现问题的**最小测试案例**（转到步骤 4），提交它，然后让 `deepf2c-tdd` 修复 `src/`。
+   > ⚠️ **找到根本原因后，不要直接修改 `src/`。** 而应反向工作，构建一个可复现问题的**最小测试案例**（转到步骤 4），提交它，然后让 `alforce-tdd` 修复 `src/`。
 6. 构建一个仅包含该语法模式的最小 Fortran 程序
-7. 验证：Fortran 编译通过 ✓，deepf2c 生成的 C++ 编译失败 ✗
+7. 验证：Fortran 编译通过 ✓，alforce 生成的 C++ 编译失败 ✗
 
 ### 步骤 3b — CRASHED 诊断（优先于 DIFF 分析）
 
@@ -358,7 +358,7 @@ for line in (result.stdout + result.stderr).split(chr(10)):
    - 主要位移/载荷响应在容差内。
 4. **若确认为不重要数据**：在 benchmark diff 流程中**谨慎排除**——对近零物理量用绝对容差（`max(|base|,|gen|) < 阈值` 时只比较绝对差），对 LC/角度等派生字段不参与物理容差。**必须有第 3 步的证据**，不能凭空放宽容差。
 
-> ⚠️ **反面教材（已实证）**：MYSTRAN `vic/7/S30 mitc4 thermal stress free expansion` 的 9 个 diff，根因是 MITC4 热载 1 ULP 差异被放大——但逐字段分析发现 7/9 行因**载荷工况编号**（LC，整数索引）、部分行因**主应力角度**（atan2 近零放大）FAIL，物理量本体在 5% 内。曾误判为"MITC4 转换缺陷"并做了 `fma_acc` 修复（让 C++ 匹配 gfortran 的 FMA 实现），但这是**追着底层实现跑**——换编译器/优化就失效。正确做法是修 **diff 流程**（排除不重要的派生输出 + 近零物理量用绝对容差），而不是改 deepf2c 去匹配某个编译器的 FMA 细节。
+> ⚠️ **反面教材（已实证）**：MYSTRAN `vic/7/S30 mitc4 thermal stress free expansion` 的 9 个 diff，根因是 MITC4 热载 1 ULP 差异被放大——但逐字段分析发现 7/9 行因**载荷工况编号**（LC，整数索引）、部分行因**主应力角度**（atan2 近零放大）FAIL，物理量本体在 5% 内。曾误判为"MITC4 转换缺陷"并做了 `fma_acc` 修复（让 C++ 匹配 gfortran 的 FMA 实现），但这是**追着底层实现跑**——换编译器/优化就失效。正确做法是修 **diff 流程**（排除不重要的派生输出 + 近零物理量用绝对容差），而不是改 alforce 去匹配某个编译器的 FMA 细节。
 
 **流程：**
 1. 从基准测试日志中确定**哪些基准测试**失败
@@ -401,13 +401,13 @@ for line in (result.stdout + result.stderr).split(chr(10)):
 **第 0 步（必须最先做）：构建参数标记对齐。**
 
 部分 Fortran 构造只在特定编译参数下才会失败/通过。测试套件
-（`tests/cmake/deepf2c_test.cmake`）通过 `.f` 文件头注释声明 **per-test 标记**。
-**必须在提取案例时就决定是否需要标记**——由缺失参数导致的 DIFF 不是 deepf2c 的
+（`tests/cmake/alforce_test.cmake`）通过 `.f` 文件头注释声明 **per-test 标记**。
+**必须在提取案例时就决定是否需要标记**——由缺失参数导致的 DIFF 不是 alforce 的
 缺陷，`src/` 无法在事后修复。
 
 | 标记注释 | 作用 |
 |---------|------|
-| `C NEEDS_FNO_AUTOMATIC` | Fortran 编译加 `-fno-automatic`（gfortran）/ `-save`（ifort）；deepf2c pipeline 加 `--fno-automatic` |
+| `C NEEDS_FNO_AUTOMATIC` | Fortran 编译加 `-fno-automatic`（gfortran）/ `-save`（ifort）；alforce pipeline 加 `--fno-automatic` |
 | `C NEEDS_NO_PREPROCESS` | `Fortran_PREPROCESS OFF`（Hollerith 常量跨续行） |
 | `C NEEDS_FIXED_FORMAT` | `-ffixed-form` / `-fixed`（.f90 使用定长格式特性） |
 | `C NEEDS_NO_IMPLICIT_SAVE` | `-fautomatic` 覆盖（PURE 与 `-fno-automatic` 冲突） |
@@ -423,7 +423,7 @@ for line in (result.stdout + result.stderr).split(chr(10)):
 **判定：** 用带与不带 `-fno-automatic` 分别编译精简后的 Fortran 并运行，
 若输出不同 → 案例依赖该参数 → **必须加 `C NEEDS_FNO_AUTOMATIC`**。
 需要加的情形：读取未初始化局部变量/数组、EQUIVALENCE 组存储未写先读、
-跨调用隐式 SAVE 累积。提交前对照 `tests/cmake/deepf2c_test.cmake` 确认套件实际 flags。
+跨调用隐式 SAVE 累积。提交前对照 `tests/cmake/alforce_test.cmake` 确认套件实际 flags。
 
 **验证必须走测试套件入口，不能用 verify_gap.sh 作最终判定**（flags 与套件不一致）：
 
@@ -452,7 +452,7 @@ C gap_<原因描述>.f — 来源: benchmarks/NASTRAN-95/source/<dir>/<stem>.f
 C <此处按需加构建参数标记，如 NEEDS_FNO_AUTOMATIC — 见步骤 4 第 0 步>
 C 生产周期: <stem>  失败: <BUILD_FAIL|DIFF>
 C Fortran:   通过 (编译并运行)
-C deepf2c:   失败 (<failure_mode>)
+C alforce:   失败 (<failure_mode>)
       PROGRAM GAP_<原因描述>
       <提取的声明和逻辑>
       PRINT *, <结果>
@@ -492,7 +492,7 @@ C deepf2c:   失败 (<failure_mode>)
 
 **多文件 CMakeLists.txt 的关键点：**
 ```cmake
-include(../cmake/deepf2c_test.cmake)
+include(../cmake/alforce_test.cmake)
 # ... 遵循 tests/gap_cross_file_var/ 的精确模式
 ```
 顶层的 `tests/CMakeLists.txt` 已经为所有子目录添加了 `add_subdirectory()`。
@@ -509,7 +509,7 @@ include(../cmake/deepf2c_test.cmake)
 2. **在生产源码里搜兄弟**：对触发失败的 stem 所在家族及关联目录
    （`benchmarks/NASTRAN-95/source/` 同目录、同构造的其他调用点/声明点）grep
    同一模式，列出真实存在的其他实例。
-3. **只提取当前也失败的兄弟**：对每个兄弟运行 deepf2c——
+3. **只提取当前也失败的兄弟**：对每个兄弟运行 alforce——
    - 也失败 → 提取为变体（同一 `e2e_multi/` 目录多文件，或 `_2`/`_3` 递增），
      与主案例一起提交；
    - 已通过 → 不提取（它不是 gap；全量回归已覆盖，且代理修复也未必会让它失败）。
@@ -525,16 +525,16 @@ include(../cmake/deepf2c_test.cmake)
 ```bash
 # 1. Fortran 在全部 4 个套件配置下编译+运行（exit 0、自检 PASS、stderr 为空）
 #    命令模板见 f2c-error-to-test 的 4-Config Fortran Baseline；任一配置失败 → 案例不合法
-# 2. deepf2c 流水线——必须 FAIL（测试套件入口，非 verify_gap.sh）
+# 2. alforce 流水线——必须 FAIL（测试套件入口，非 verify_gap.sh）
 python3 scripts_v2/test.py run --filter gap_<原因描述> 2>&1 | grep -E 'FAIL|DIFF'
 ```
 
-只有步骤 1 的 **4 个配置全部通过** 且步骤 2 的 deepf2c 失败，案例才合法。
+只有步骤 1 的 **4 个配置全部通过** 且步骤 2 的 alforce 失败，案例才合法。
 任一 Fortran 配置编译失败 / 自检 FAIL / stderr 有噪音（如 gfortran
 `IEEE_DENORMAL`）→ 案例不合法，重新设计（用编译器无关的断言表达同一语义，
 绝不以编译器浮点环境差异作为验证手段）。
 
-如果两者都通过（Fortran 通过 ✓，deepf2c 失败 ✗），**立即停止，不要再细化**，
+如果两者都通过（Fortran 通过 ✓，alforce 失败 ✗），**立即停止，不要再细化**，
 把案例文件**保持为未跟踪（untracked）状态**留在 `tests/` 下，交给脚本验证并提交
 （edd --fix 的 `et_collect_tests` 收集 → `et_verify_*` 验证 → `et_commit` 提交 → 注册
 `todo_v2.yml`）。
@@ -545,7 +545,7 @@ python3 scripts_v2/test.py run --filter gap_<原因描述> 2>&1 | grep -E 'FAIL|
 > （表现为 edd 循环反复"第 N 次尝试"）。提交由脚本 `et_commit` 完成，作者会带
 > `/agent` 后缀；agent 提交则作者是裸 `Lurker`，二者可区分。
 
-然后交给 `deepf2c-tdd` 修复 `src/`。
+然后交给 `alforce-tdd` 修复 `src/`。
 
 ---
 
@@ -560,14 +560,14 @@ codegen_check 用 `C CODEGEN_CHECK` + `C CHECK:` 断言，单元测试用 pytest
 |---|------|---------|
 | 1 | Fortran 在 **全部 4 个套件配置**（gfortran/ifort × i4/i8）下编译并运行 | 每个配置编译+运行：exit 0、自检 PASS、**stderr 为空**（命令见 [`f2c-error-to-test` 的 4-Config Fortran Baseline](../f2c-error-to-test/SKILL.md#4-config-fortran-baseline-mandatory-for-e2e)） |
 | 2 | 输出包含自检 | stdout 包含通过/失败指示或参考值 |
-| 3 | deepf2c 在某处失败 | `python3 scripts_v2/test.py run --filter <name>` 显示 FAIL 或 DIFF |
+| 3 | alforce 在某处失败 | `python3 scripts_v2/test.py run --filter <name>` 显示 FAIL 或 DIFF |
 | 4 | 独立或连贯的多文件 | 单个带 `PROGRAM` 的 `.f`，或带 CMakeLists.txt 的目录 |
 | 5 | 溯源注释 | 头部标识原始的 NASTRAN 源文件和失败模式 |
 | 6 | 已提交 | 由脚本提交：agent 保持文件**未跟踪**，`et_commit` 会 `git add` + `git commit`（作者带 `/agent` 后缀）。agent 自己 commit 反而会被 `et_collect_tests` 判定无案例 |
-| 7 | 根本原因注释 | 如果已知根本原因，在 `.f` 测试文件中写为注释，以减少 `deepf2c-tdd` 的工作 |
+| 7 | 根本原因注释 | 如果已知根本原因，在 `.f` 测试文件中写为注释，以减少 `alforce-tdd` 的工作 |
 
 **如果第一次尝试的最小案例满足标准 1–5，立即停止并保持文件未跟踪。**
-不要进一步细化，不要自己 git commit。一个会让 deepf2c 失败的案例本身就具有
+不要进一步细化，不要自己 git commit。一个会让 alforce 失败的案例本身就具有
 独立价值；脚本会完成收集、验证与提交。
 
 ---
@@ -578,13 +578,13 @@ codegen_check 用 `C CODEGEN_CHECK` + `C CHECK:` 断言，单元测试用 pytest
 |------|---------|---------|
 | `BUILD_FAIL` — 缺少符号 | 生成的 C++ 引用了未声明的标识符 | 检查 Fortran 源文件中的隐式类型、跨文件 EXTERNAL |
 | `DIFF` — 输出中多余行 | C++ 写了额外的 `[f2c]` 调试信息或页面布局不同 | 比较原始输出；检查 I/O 格式化差异 |
-| `DIFF` — 行偏移（如 BANDIT） | 由数值敏感性导致的多余/缺失 BANDIT 迭代 | 这是 gfortran 的已知问题，不是 deepf2c 的问题——重新运行基准测试 |
+| `DIFF` — 行偏移（如 BANDIT） | 由数值敏感性导致的多余/缺失 BANDIT 迭代 | 这是 gfortran 的已知问题，不是 alforce 的问题——重新运行基准测试 |
 | `DIFF` — 数值不同 | 类型不匹配（REAL*4 vs REAL*8）、提升或精度 | 检查 `-i8`/`-r8` 标志；比较 Fortran 与 C++ 的类型大小 |
 | `DIFF` — 不调用该 stem 的基准测试 | 副作用：COMMON 布局、`.init_array`、符号介入 | 比较 Fortran `.o` 与 C++ `.o` 的 `nm`；需要多文件测试 |
 | `DIFF` — 仅当 ≥2 个特定 stem 都是 `.cpp` 时才失败 | 跨周期耦合：当前 `.cpp` + 之前 `.cpp` 交互 | 用二分法找到耦合伙伴；用两个 stem 创建多文件测试 |
 | `CRASHED` — 二进制文件在启动或执行早期崩溃 | 不同 `.cpp` 文件之间的 COMMON 块变量类型不匹配：由于 IMPLICIT 规则，同一个 COMMON 变量在不同文件中具有不同类型（例如 `/BLANK/ ZCOM` 在一个文件中是 INTEGER，在另一个文件中是 REAL）。每个 `.cpp` 生成一个弱 `char blockname_[SIZE]`——链接器选择一个缓冲区，但访问大小不同 → 内存损坏。 | 比较共享该 COMMON 块的所有 PASS stem 中的 `COMMON /name/ var1, var2` 声明。检查 IMPLICIT INTEGER 与默认 REAL 类型。在二进制文件上运行 `nm` 以确认是单个弱定义。无法通过单文件/多文件测试单独复现——需要大约 10+ 个 `.cpp` 文件的完整组合，所有这些文件都声明了重叠的 COMMON 块。修复：确保所有文件对同一个 COMMON 变量的类型一致。 |
-| `DIFF` / `BUILD_FAIL` — TDD 修改 deepf2c 后 EDD 的 stem 回归（之前 PASS 变 FAIL） | 最近的 TDD 循环对 `src/` 的修复改变了转换行为，导致该 stem 重新生成的 `.cpp` 行为变化 | **阅读 `tddlog/*` 中对应时间段的日志**，确认是哪次 `src/` 修改引起的（`tdd_*.log` 记录了修复过程与回归结果）；用 `git log` 定位该 fix commit，必要时回滚或缩小范围 |
-| 任何 FAIL（BUILD_FAIL / DIFF / CRASHED / TIMEOUT） | 协议驱动的构建（`builder_seam` → `generic_builder`）与验收机制（`bench_suite.py`）经过大量检验，不大可能出现构建/测试本身的问题 | **不要优先排查构建/测试工具**——问题基本出在 deepf2c 本身（lexer/parser/passes/lowering/runtime）；直接聚焦当前 stem 的 `.f`→`.cpp` 转换与生成的 `.cpp` 行为 |
+| `DIFF` / `BUILD_FAIL` — TDD 修改 alforce 后 EDD 的 stem 回归（之前 PASS 变 FAIL） | 最近的 TDD 循环对 `src/` 的修复改变了转换行为，导致该 stem 重新生成的 `.cpp` 行为变化 | **阅读 `tddlog/*` 中对应时间段的日志**，确认是哪次 `src/` 修改引起的（`tdd_*.log` 记录了修复过程与回归结果）；用 `git log` 定位该 fix commit，必要时回滚或缩小范围 |
+| 任何 FAIL（BUILD_FAIL / DIFF / CRASHED / TIMEOUT） | 协议驱动的构建（`builder_seam` → `generic_builder`）与验收机制（`bench_suite.py`）经过大量检验，不大可能出现构建/测试本身的问题 | **不要优先排查构建/测试工具**——问题基本出在 alforce 本身（lexer/parser/passes/lowering/runtime）；直接聚焦当前 stem 的 `.f`→`.cpp` 转换与生成的 `.cpp` 行为 |
 
 ---
 
@@ -663,7 +663,7 @@ codegen_check 用 `C CODEGEN_CHECK` + `C CHECK:` 断言，单元测试用 pytest
 | 技能 | 用途 |
 |------|------|
 | [`f2c-error-to-test`](../f2c-error-to-test/SKILL.md) | 通用差距提取（不限于 edd loop） |
-| [`deepf2c-tdd`](../deepf2c-tdd/SKILL.md) | 下一步：修复 deepf2c 使此测试通过 |
+| [`alforce-tdd`](../alforce-tdd/SKILL.md) | 下一步：修复 alforce 使此测试通过 |
 | [`edd-loop`](../edd-loop/SKILL.md) | 在 FAIL 时调用此技能的外层循环 |
 | [`onboard-corpus`](../onboard-corpus/SKILL.md) | 语料的验收计划：跑法与判据的唯一描述 |
 | [`onboard-corpus`](../onboard-corpus/SKILL.md) | 语料的私有协议：构建的唯一描述 |

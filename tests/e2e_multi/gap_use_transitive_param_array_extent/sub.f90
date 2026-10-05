@@ -11,18 +11,18 @@
 !   (static f2c::arr<f2c_i4> nelreq(metype); / num_pts(metype))
 !
 ! Root cause: METYPE 是 SCONTR 的 PARAMETER(=23)，经 MODEL_STUF 二级
-! USE ... ONLY 传递。deepf2c 对"直接 USE 的 PARAMETER 作数组界"内联字面量
+! USE ... ONLY 传递。alforce 对"直接 USE 的 PARAMETER 作数组界"内联字面量
 ! （一级路径，见 gap_module_param_array_extent），但对"USE 传递的 PARAMETER"
 ! 在 -fno-automatic 下把局部数组提升为文件级 static 数组，其界引用裸名
 ! metype，而生成的 .cpp 不 include 声明 metype 的模块头（SCONTR.h）、
 ! .h 也不输出 extern 声明 → 'metype' was not declared。
 !
-! C NEEDS_FNO_AUTOMATIC 是复现关键：无该标记时数组留在函数内且 deepf2c
+! C NEEDS_FNO_AUTOMATIC 是复现关键：无该标记时数组留在函数内且 alforce
 ! 会生成函数内 `f2c_integer metype = {0};` 定义（编译可通过）；有该标记时
 ! 数组提升为文件级 static，界上裸名 metype 在文件作用域无声明 → BUILD_FAIL。
 !
 ! Fortran: PASS (prints PASS)
-! deepf2c: FAIL (build: 'metype' was not declared in this scope)
+! alforce: FAIL (build: 'metype' was not declared in this scope)
       SUBROUTINE FILL_ARR
       USE MOD_B, ONLY: METYPE
       IMPLICIT NONE

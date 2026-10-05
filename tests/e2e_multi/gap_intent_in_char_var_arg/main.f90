@@ -4,7 +4,7 @@
 ! driver that calls CALC_ELEM_STRAINS with plain CHARACTER(1) locals).
 !
 ! Fortran:   PASS (calls GAP_CALLER, prints 'GAP ALL OK')
-! deepf2c:   FAIL (C++ build error is in caller.cpp, see caller.f90)
+! alforce:   FAIL (C++ build error is in caller.cpp, see caller.f90)
 program gap_intent_char_main
   implicit none
   integer :: size_allocated, num1, num_femap_rows

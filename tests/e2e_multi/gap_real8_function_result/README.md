@@ -15,7 +15,7 @@ This test mirrors the production layout:
 
 - `gap_real8_func.f` - converted to C++; the FUNCTION result is declared
   `REAL(8)` (MYSTRAN writes `REAL(DOUBLE)` with `DOUBLE=8` from
-  `PENTIUM_II_KIND`). deepf2c emits the result as `f2c_real` (4-byte float).
+  `PENTIUM_II_KIND`). alforce emits the result as `f2c_real` (4-byte float).
 - `gap_driver.f` - stays Fortran (like `MITC8.f90`); reads the function's
   return as an 8-byte double.
 

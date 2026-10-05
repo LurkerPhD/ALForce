@@ -1,7 +1,7 @@
 C gap_wh_kelbow.f — Source: benchmarks/NASTRAN-95/source/mis/kelbow.f
 C Siege cycle: kelbow  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL)
+C alforce:   FAIL (BUILD_FAIL)
 C
 C EQUIVALENCE between 1D COMMON array KE(144) and 2D local array S(12,12):
 C codegen generates auto& s = ke; but s is used with 2-arg access s(i, j)

@@ -9,7 +9,7 @@
 ! -> g++ 报 "'ncol' was not declared in this scope"（BUILD_FAIL）。
 !
 ! Fortran: PASS (prints PASS)
-! deepf2c: 修复前 BUILD_FAIL；修复后 PASS
+! alforce: 修复前 BUILD_FAIL；修复后 PASS
       MODULE MIN_LSQ2
       IMPLICIT NONE
       INTEGER, SAVE :: ncol

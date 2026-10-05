@@ -6,7 +6,7 @@ C       2. Fill IDAT (COMMON array) with Hollerith data
 C       3. Transfer IDAT to DMAP array
 C       4. Match DMAP command against COMND
 C
-C     DeepF2C must: handle IMPLICIT INTEGER, COMMON binding with
+C     ALForce must: handle IMPLICIT INTEGER, COMMON binding with
 C     array DATA init, and correct Hollerith comparison
 
       PROGRAM HOLLERITH_CMD

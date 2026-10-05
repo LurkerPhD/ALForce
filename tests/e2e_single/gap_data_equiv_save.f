@@ -6,7 +6,7 @@ C array:
 C   INTEGER LSUB, LLD
 C   EQUIVALENCE (ISHED(1),LSUB), (ISHED(2),LLD)
 C   DATA LLD, LSUB / -100, -100 /
-C deepf2c emits  static f2c_integer& lsub = -100;  — binding a
+C alforce emits  static f2c_integer& lsub = -100;  — binding a
 C non-const reference to an rvalue → 'cannot bind non-const lvalue
 C reference ... to an rvalue' (sbar2.cpp).
 C

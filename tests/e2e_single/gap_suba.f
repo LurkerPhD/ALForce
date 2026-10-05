@@ -1,7 +1,7 @@
 C gap_wh_suba.f — Source: benchmarks/NASTRAN-95/source/mis/suba.f
 C Prod cycle: suba  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL — common_ref cross-type assignment)
+C alforce:   FAIL (BUILD_FAIL — common_ref cross-type assignment)
 C
 C Root cause: In COMMON /BLK3/, ARG2 is COMPLEX; in COMMON /BLK1/, DEL
 C is REAL. The assignment ARG2 = DEL is valid Fortran (implicit conversion),

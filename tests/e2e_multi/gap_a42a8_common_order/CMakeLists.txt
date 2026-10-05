@@ -11,7 +11,7 @@
 # enter the merged layout before DUMMY — reproducing the NASTRAN
 # ordering where NCPW precedes DUMMY in the merged member list.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.f sysw.f sysr.f)
 
@@ -23,7 +23,7 @@ set_target_properties(f2c_gap_a42a8_common_order_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline — both files, sysw first) ─
-deepf2c_add_convert(gap_a42a8_common_order sysw.f sysr.f)
+alforce_add_convert(gap_a42a8_common_order sysw.f sysr.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

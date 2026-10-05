@@ -8,7 +8,7 @@ C Source: NASTRAN-95 mds/wrtfmt.f (SUBROUTINE WRTFMT(IOUT,NWDS,IFMT);
 C CHARACTER*1 IFMT(*); CALL FORWRT(IFMT,IOUT,NWDS)).
 C
 C Fortran:   PASS (no output)
-C deepf2c:   FAIL (CPP_BUILD_FAIL — 'data' in pointer type)
+C alforce:   FAIL (CPP_BUILD_FAIL — 'data' in pointer type)
       SUBROUTINE WRTFMT ( IOUT, NWDS, IFMT )
       CHARACTER*1  IFMT(*)
       CALL FORWRT ( IFMT, IOUT, NWDS )

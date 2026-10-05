@@ -1,7 +1,7 @@
 C gap_char_star_substr_assign.f - source: benchmarks/MYSTRAN/Source/UTIL/WRITE_INTEGER_VEC.f90
 C Prod cycle: UTIL/WRITE_INTEGER_VEC  Failure: BUILD_FAIL
 C Fortran:   PASS (compiles and runs)
-C deepf2c:   FAIL (generated C++ fails to compile)
+C alforce:   FAIL (generated C++ fails to compile)
 C
 C Root cause: CHARACTER(LEN=*) INTENT(IN) argument ARRAY_DESCR is lowered
 C to f2c::fstring_view, and the substring assignment

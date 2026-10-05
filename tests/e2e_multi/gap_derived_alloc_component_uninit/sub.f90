@@ -17,7 +17,7 @@ SUBROUTINE ALLOC_CHECK(OK)
      OK = .FALSE.
      RETURN
   END IF
-  ! deepf2c's fortran_array resize() (malloc) does NOT zero the element
+  ! alforce's fortran_array resize() (malloc) does NOT zero the element
   ! component descriptors: the dirty bytes from DIRT are read as a non-NULL
   ! data pointer -> ALLOCATED() wrongly reports TRUE (mirrors LINK4
   ! free()-ing the garbage pointer => SIGSEGV on 103_three_subcases).

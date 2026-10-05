@@ -1,12 +1,12 @@
       PROGRAM PARAM_COLLIDE
 !     A PARAMETER is a program-unit-scoped named constant (F2018 19.3.1) with
 !     NO link symbol, so two units may declare the same name with different
-!     values.  deepf2c emitted every PARAMETER as a file-scope mutable static
+!     values.  alforce emitted every PARAMETER as a file-scope mutable static
 !     and deduplicated per FILE, so the second unit's K collapsed into the
 !     first's object — sub_b silently printed 5 instead of 99.
 !
 !     Fortran: PASS (A=  5 / B= 99).
-!     deepf2c (before the fix): A=  5 / B=  5.
+!     alforce (before the fix): A=  5 / B=  5.
       IMPLICIT NONE
       CALL SUB_A()
       CALL SUB_B()

@@ -11,7 +11,7 @@
 # production failure being *ERROR 908: WRONG SYSTEM TIME STAMP in
 # 103_one_subcase.bdf.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f fileopen.f fileclose.f)
 
@@ -23,7 +23,7 @@ set_target_properties(f2c_gap_unf_stime_roundtrip_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert targets (pipeline — fileopen.f, fileclose.f) ─
-deepf2c_add_convert(gap_unf_stime_roundtrip fileopen.f fileclose.f)
+alforce_add_convert(gap_unf_stime_roundtrip fileopen.f fileclose.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

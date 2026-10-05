@@ -12,7 +12,7 @@ user-invocable: true
 
 ## 适用场景
 
-- 想快速知道当前 deepf2c 转译的 NASTRAN-95 全量 .cpp 有哪些编译不过
+- 想快速知道当前 alforce 转译的 NASTRAN-95 全量 .cpp 有哪些编译不过
 - EDD 逐个替换太慢，需要一次性看到所有构建问题
 - 排查"生成代码编译失败"这一类问题（构建问题会定位到文件和行）
 
@@ -66,7 +66,7 @@ python3 scripts_v2/full_cpp_sweep.py --all-pass \
 ## 与其他 skill 的关系
 
 - **generic_builder** — 底层构建（`full_cpp_sweep.py` 复用同一个 builder）
-- **edd-error-to-test / deepf2c-tdd** — 提取测试案例与修复的流程
+- **edd-error-to-test / alforce-tdd** — 提取测试案例与修复的流程
   （`full_cpp_sweep.py` 内部串联）
 - **edd-loop** — 正常逐个替换流程；本方法是其"快速全量预检"变体
 

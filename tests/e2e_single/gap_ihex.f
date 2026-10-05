@@ -5,7 +5,7 @@ C
 C Root cause: EQUIVALENCE (PSGL(1), PARG(1)) where PSGL(96) is
 C REAL*4 and PARG(96) is DOUBLE PRECISION.  Fortran EQUIVALENCE
 C merges storage to the larger type (768 bytes for 96 doubles).
-C deepf2c allocates psgl(96) as REAL*4 (384 bytes), then emits
+C alforce allocates psgl(96) as REAL*4 (384 bytes), then emits
 C parg = reinterpret_cast<f2c_r8*>(psgl.data()).  When
 C parg is accessed at index 48+, it writes past the buffer.
       DOUBLE PRECISION PARG(96)

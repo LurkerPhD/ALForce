@@ -4,7 +4,7 @@ C
 C 根因: input4.f 的 OPEN 语句只有 ERR= 没有 IOSTAT=:
 C         OPEN (UNIT=UNITX,...,STATUS='OLD',FORM=FM,ERR=920,
 C      &        FILE=DSNAMES(UNITX))
-C       deepf2c 的 emitter (src/cpp_ir/emitter.py::_emit_open) 只在
+C       alforce 的 emitter (src/cpp_ir/emitter.py::_emit_open) 只在
 C       err_label 与 iostat_var 同时存在时才生成 ERR 跳转
 C       (if (iostat_var != 0) goto label_...); 只带 ERR= 时跳转被静默
 C       丢弃。同时 runtime open_builder (src/runtime/io.h) 没有
@@ -16,7 +16,7 @@ C       对照: WRITE/READ 的 _emit_write_label_handling 正确处理了
 C       无 IOSTAT 的 ERR= (auto&& var = chain; if (!var.ok()) goto ...)。
 C
 C Fortran:   通过 (编译并运行, OPEN 失败 → 跳转 ERR 标签)
-C deepf2c:   失败 (DIFF, C++ 侧 OPEN 失败被静默忽略, 打印 SUCCEEDED)
+C alforce:   失败 (DIFF, C++ 侧 OPEN 失败被静默忽略, 打印 SUCCEEDED)
       PROGRAM GAP_OPEN_ERR_NO_IOSTAT
 C     STATUS='OLD' 打开不存在的文件 → OPEN 失败 → ERR=100 跳转
       OPEN (UNIT=15, FILE='gap_open_err_no_iostat_missing.dat',

@@ -1,4 +1,4 @@
-# DeepF2C — Syntax Coverage Matrix
+# ALForce — Syntax Coverage Matrix
 
 > Companion to `docs/syntax/` (per-feature detail) and `src/ast_nodes.py`
 > (AST node inventory).  This matrix is the authoritative coverage summary.

@@ -8,7 +8,7 @@ C (fstring_view&, const char*), causing:
 C   error: no matching function for call to 'index(f2c::fstring_view&, std::string)'
 C
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (C++ build error — no matching index() overload)
+C alforce:   FAIL (C++ build error — no matching index() overload)
       SUBROUTINE SPLIT(STR, SUB, N)
       CHARACTER*(*) STR, SUB
       INTEGER N, POS

@@ -12,7 +12,7 @@
 # then WRITEs to the same unit.  driver.f must stay Fortran (entry point),
 # open_file.f90 is the converted unit (f2c_convert.txt).
 #
-# Root cause: deepf2c lowers Fortran OPEN to f2c::open() →
+# Root cause: alforce lowers Fortran OPEN to f2c::open() →
 # UnitManager::open_unit(), which opens the file with its own FILE* and
 # THEN registers a SECOND connection with libgfortran
 # (register_with_fortran_runtime → _gfortran_st_open).  The two runtimes

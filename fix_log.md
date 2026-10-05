@@ -433,7 +433,7 @@ specifier 是 `FMT` 且值是整数字面量时写 `io.fmt_label` 而非 `io.fmt
 
    ```
    gfortran: [N=  42    ]  [   42   43  ]
-   deepf2c:  [N=  42    ]  [   42   43  ]
+   alforce:  [N=  42    ]  [   42   43  ]
    ```
 
    即标签真的解析成了格式串，而不是被解码成别的东西后侥幸编译。
@@ -450,7 +450,7 @@ specifier 是 `FMT` 且值是整数字面量时写 `io.fmt_label` 而非 `io.fmt
 
 探针确实复现了重复，但 **fixture 把 `9984 FORMAT( A10, L2 )` 写在了 `END` 之后**。
 gfortran 同样拒绝该输入（`Error: Two main PROGRAMs at (1) and (2)`）—— 即
-deepf2c 的行为与 gfortran **一致**，不是缺陷。
+alforce 的行为与 gfortran **一致**，不是缺陷。
 
 把 FORMAT 放回 `END` 之前（真实源 `sblat2.f` 的形状：`9984 FORMAT` 在 431 行、
 单元 `END` 在 3448 行）后，read 侧与 write 侧都只产出 1 个 `MAIN__`。
@@ -872,7 +872,7 @@ CALL TESTDSDOT(REAL(DSDOT(N,REAL(SX),INCX,REAL(SY),INCY)),
 
 `DSDOT` 的哑元 `SX`/`SY` 声明为数组，所以 `REAL(SX)` 是 **elemental 内建函数
 施加在整个数组上** —— Fortran 语义是逐元素，结果是与 `SX` 同形状的数组。
-gfortran 接受。deepf2c 把它原样发成 `f2c::real(sx)`（`sx` 是 `f2c::arr`），
+gfortran 接受。alforce 把它原样发成 `f2c::real(sx)`（`sx` 是 `f2c::arr`），
 没有对应重载。
 
 注意同一行里 `REAL(DT7(KN,KI))`、`REAL(SSIZE1(KN))` 是**标量元素**，
@@ -909,7 +909,7 @@ gfortran 接受。deepf2c 把它原样发成 `f2c::real(sx)`（`sx` 是 `f2c::ar
 | | 输出 |
 | --- | --- |
 | gfortran | `10.0000` |
-| deepf2c 生成程序 | **`0.0000`** |
+| alforce 生成程序 | **`0.0000`** |
 
 **机制**（`src/runtime/common.h:945` 起）：`f2c_arg` 有两条路径——
 
@@ -2283,7 +2283,7 @@ in_unit lde: is_external=False, is_dummy=True, cpp_type=f2c_i4  ← 本单元的
 
 ## 末维统一：被忽略的末维只能是有界占位，且不允许命名"无末维"（本批）
 
-**前提（用户给定）**：deepf2c 接收到的 Fortran 源码**不存在不符合合法性的写法**。
+**前提（用户给定）**：alforce 接收到的 Fortran 源码**不存在不符合合法性的写法**。
 
 **实测前提本身**（gfortran -std=f2018，开放式末维 `a(lda,*)`）：
 
@@ -2876,7 +2876,7 @@ nthreads = F2C_ABI_PROC(omp_get_num_threads)();   // 本应整块消失
 ### R46b — `IEEE_SUPPORT_INF/NAN`
 
 经 `USE, INTRINSIC :: IEEE_ARITHMETIC` 引入，gfortran 给**模块 mangled 名**
-（`__ieee_arithmetic_MOD_ieee_support_inf_4`），deepf2c 发射的裸
+（`__ieee_arithmetic_MOD_ieee_support_inf_4`），alforce 发射的裸
 `ieee_support_inf_` **不存在于任何地方**。
 
 它们是 **INQUIRY 过程**：问处理器是否支持该类值，标准允许答案为编译期常量
@@ -2916,7 +2916,7 @@ Test  #104..#215 其余 200+ 个测试                                Passed 0.0
 ```
 
 **决定性对照**：同一份 `dbal.in`，gfortran 参考构建 **0.00 秒**跑完 13 个算例；
-deepf2c 构建烧 95s+ CPU 未完。
+alforce 构建烧 95s+ CPU 未完。
 
 **根因**：`TESTING/EIG/dchkbl.f:104-154` 的驱动循环靠**读到 0** 退出
 
@@ -3118,7 +3118,7 @@ VALUE DIFF: -5.0D-01   fscanf=-5    new=-0.5
 
 ```
 gfortran: R 1 4 7     ← 每条 READ 消费一整条记录
-deepf2c:  R 1 2 3     ← 修复前：只取下一个 token，剩余留在流里
+alforce:  R 1 2 3     ← 修复前：只取下一个 token，剩余留在流里
 ```
 
 **为什么现在才爆**：`sec.in` 的记录形状正是"一条记录里有 3 个数、
@@ -3207,7 +3207,7 @@ eddQ 里 checkpoint 停在 **131**，`ced.out`/`csep.out` 增长到 3.3MB/674KB
 
 ```
 参考:     chseqr info=0  W=(1.56916,1.1486) (3.43084,-3.1486)
-deepf2c:  chseqr info=2  W=(nan,nan) (nan,nan)
+alforce:  chseqr info=2  W=(nan,nan) (nan,nan)
 ```
 
 `info=2` = `clahqr` 迭代次数超限。插桩 `clahqr` 的位移计算，第一次就出现：
@@ -3252,7 +3252,7 @@ std::sqrt( 2,3) = (1.4142136, 1.7320508)  应为 (1.6741492, 0.8959775)
   改回显式 `frozenset({"MAX","MIN"})`，并加断言测试保证两表在公共成员上一致。
 
 **验证**：
-* 受控对照：`sqrt((-1,1))` → deepf2c `0.4550899 1.0986841`，与 gfortran 的
+* 受控对照：`sqrt((-1,1))` → alforce `0.4550899 1.0986841`，与 gfortran 的
   `0.4550898 1.0986842` **同在 float 精度内**（修复前因分量级开方得到
   `(nan, 1.0)`）；`sqrt(4.0)` 仍走 `std::sqrt`（**反向红线**）；
 * 真实语料：`clahqr.cpp:181` 现发射 `f2c::csqrt(...) * f2c::csqrt(...)`
@@ -3262,7 +3262,7 @@ std::sqrt( 2,3) = (1.4142136, 1.7320508)  应为 (1.6741492, 0.8959775)
 > **订正一（精度措辞）**：我先前写"与 gfortran 逐位一致"是**错的**，那是在
 > 6 位打印下比较得出的印象。实测末位差 1 ULP，因为 `f2c::csqrt` 走
 > `std::sqrt(std::complex<float>)`（libstdc++ 内部经 `hypot`/double 再舍回
-> float），gfortran 全程 float。两者都对，且此处 deepf2c 更接近精确值
+> float），gfortran 全程 float。两者都对，且此处 alforce 更接近精确值
 > `0.45508986…`。**逐位相等从来不是目标**，缺陷（NaN / 分量级开方）在容差下
 > 依然会被抓住 —— 分量级开方给出的实部是 `sqrt(2)=1.414`，与 `0.455` 差得远。
 
@@ -3328,7 +3328,7 @@ _NUMERIC_CLASS_RANK = {"int": 1, "real": 2, "complex": 3}
 **实测**（同一程序，stdin 给 `1 2 3`）：
 
 ```
-源                     gfortran                deepf2c
+源                     gfortran                alforce
 READ(*,*) A    →   A=1（读 stdin）      A=0（读了 stdout，什么都没读到）
 READ(5,*) B    →   B=2（读 stdin）      B=2（正确）
 READ(*,*) C    →   C=3（读 stdin）      C=0（同 A）
@@ -3452,7 +3452,7 @@ F2018 R1214 的第二种形式），解析树给出
 **现象**：R52 前半修好了 `SQRT(复数变量)`，但 `ced` 仍 `INFO=2`。生成代码里
 `clahqr.f:414` 的 `Y = S*SQRT((X/S)**2+(U/S)**2)` 依然是 `std::sqrt`。
 
-**最小复现**：`SQRT((X/S)**2 + (U/S)**2)` → deepf2c `(NaN, 0.0)`，
+**最小复现**：`SQRT((X/S)**2 + (U/S)**2)` → alforce `(NaN, 0.0)`，
 gfortran `(0.0, 1.29099452)`。
 
 **根因（不是"嵌套表达式没类型"）**：`_promote` —— "算术组合的类型"的权威 ——
@@ -6928,7 +6928,7 @@ unit/ENTRY/label-copy 边界会重建，per-ctx 计数器会重启并碰撞，�
 ### 教训
 
 1. **"零引用"不等于"没人在用"** —— 同批次的另一个发现：`src/cmake_build.py`
-   与 `src/cmake_sources.py` 确实没有任何 import，但 `deepf2c_test.cmake` 的
+   与 `src/cmake_sources.py` 确实没有任何 import，但 `alforce_test.cmake` 的
    `file(GLOB_RECURSE ... src/*.py)` + `CACHE INTERNAL` 把它们列成了 ninja
    依赖。删掉之后**陈旧缓存**仍指着它们，`ninja` 报
    `missing and no known rule to make it`，1439 个用例 CONVERT_FAIL。清缓存即

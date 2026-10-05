@@ -8,7 +8,7 @@
 !   REAL(DOUBLE) :: DIRECTOR(3,MELGP)      (module variable, explicit shape)
 ! Prod cycle: MITC_INITIALIZE  Failure: BUILD_FAIL
 !
-! deepf2c emits the module array header as a bare C array
+! alforce emits the module array header as a bare C array
 !   extern f2c_r8 F2C_ABI_MODULE(mitc_stuf, director)[3 * 8];
 ! but lowers the column-section assignment `DIRECTOR(:,GP) = ...` to
 !   director.col(gp) = ...

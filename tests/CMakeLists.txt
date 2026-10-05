@@ -1,5 +1,5 @@
 # ═════════════════════════════════════════════════════════════════════════
-# DeepF2C Test Suite — CMake Build
+# ALForce Test Suite — CMake Build
 #
 # Each test produces 3 targets:
 #   f2c_<name>_<FC>    — Fortran reference executable
@@ -9,7 +9,7 @@
 #
 # tests/runtime/*.cpp are the exception: the C++ runtime headers' own probes,
 # compiled and run with ctest reading their exit status — no Fortran, no
-# conversion (see deepf2c_add_runtime).
+# conversion (see alforce_add_runtime).
 #
 # Usage:
 #   cmake -S test -B build_test                       # configure
@@ -24,7 +24,7 @@
 # ═════════════════════════════════════════════════════════════════════════
 
 cmake_minimum_required(VERSION 3.16)
-project(deepf2c_tests LANGUAGES C CXX Fortran)
+project(alforce_tests LANGUAGES C CXX Fortran)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_C_STANDARD 11)
@@ -32,7 +32,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED True)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-# DeepF2C's void* ABI fundamentally relies on type-punning.
+# ALForce's void* ABI fundamentally relies on type-punning.
 # Strict aliasing breaks this pattern - disable it at all optimization levels.
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-strict-aliasing")
 # Fortran INTEGER + - * wrap around (two's-complement); C++ signed overflow is
@@ -51,8 +51,8 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-tree-loop-distribute-patterns")
 # the runtime's int extents, so -Wstringop-overflow / -Wnarrowing are noise.
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-narrowing -Wno-stringop-overflow")
 
-include(cmake/deepf2c_test.cmake)
-deepf2c_setup()
+include(cmake/alforce_test.cmake)
+alforce_setup()
 
 # Copy input file samples to build directory so tests that
 # open 'input.txt' (e.g. f90_open_pad) find them at runtime
@@ -80,7 +80,7 @@ foreach(F ${FORT_SRCS})
         continue()
     endif()
     set(_SEEN_${NAME} TRUE)
-    deepf2c_add_single(${NAME} "${F}")
+    alforce_add_single(${NAME} "${F}")
 endforeach()
 
 # ═════════════════════════════════════════════════════════════════════════
@@ -96,7 +96,7 @@ foreach(F ${CONV_SRCS})
         continue()
     endif()
     set(_SEEN_${NAME} TRUE)
-    deepf2c_add_single(${NAME} "${F}")
+    alforce_add_single(${NAME} "${F}")
 endforeach()
 
 # One directory per multi-file codegen check: tests/codegen_check_multi/<name>/
@@ -109,7 +109,7 @@ file(GLOB MULTI_CHECKS CONFIGURE_DEPENDS
 foreach(D ${MULTI_CHECKS})
     if(IS_DIRECTORY "${D}")
         get_filename_component(DIRNAME "${D}" NAME)
-        deepf2c_add_multifile_check(${DIRNAME} "${D}")
+        alforce_add_multifile_check(${DIRNAME} "${D}")
     endif()
 endforeach()
 
@@ -119,7 +119,7 @@ endforeach()
 #  A probe of src/runtime/*.h — no Fortran fixture, no conversion, no
 #  reference: it includes a header, exercises it, and asserts.  That is why
 #  it is not an e2e test; that it is compiled and RUN is why it is not a
-#  pytest test.  See deepf2c_add_runtime for the assertion contract.
+#  pytest test.  See alforce_add_runtime for the assertion contract.
 #
 #  Registered from the directory, exactly like e2e_single and e2e_gen: a
 #  tests/runtime/<name>.cpp becomes a ctest named <name>, so there is no
@@ -136,7 +136,7 @@ foreach(P ${RUNTIME_PROBES})
         continue()
     endif()
     set(_SEEN_RT_${NAME} TRUE)
-    deepf2c_add_runtime(${NAME} "${P}")
+    alforce_add_runtime(${NAME} "${P}")
 endforeach()
 
 # ═════════════════════════════════════════════════════════════════════════
@@ -147,7 +147,7 @@ endforeach()
 #  Generated e2e tests  (fixture generated from a Python authority)
 #
 #  Each test declares a generator and a checker; see
-#  deepf2c_add_generated for why these are not checked in, and for why a
+#  alforce_add_generated for why these are not checked in, and for why a
 #  generator may emit several programs judged as one test.
 # ═════════════════════════════════════════════════════════════════════════
 
@@ -166,7 +166,7 @@ foreach(D ${GEN_TEST_DIRS})
         continue()
     endif()
     get_filename_component(_name "${D}" NAME)
-    deepf2c_add_generated(${_name} "${D}/gen.py" "${D}/check.py")
+    alforce_add_generated(${_name} "${D}/gen.py" "${D}/check.py")
 endforeach()
 
 # ═════════════════════════════════════════════════════════════════════════

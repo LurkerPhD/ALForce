@@ -4,7 +4,7 @@
 ! `IF (STRE_OPT == 'VONMISES')` pattern in SOLID_STRESS_OUTPUTS.f90.
 !
 ! Fortran:   PASS (STRE_OPT == 'VONMISES' → RES = 'Y')
-! deepf2c:   FAIL (STRE_OPT lowered to f2c::fstring<1> → comparison false → 'N')
+! alforce:   FAIL (STRE_OPT lowered to f2c::fstring<1> → comparison false → 'N')
 subroutine check_opt(res)
   use mod_b, only: stre_opt
   implicit none

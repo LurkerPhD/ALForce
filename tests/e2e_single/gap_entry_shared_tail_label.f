@@ -6,7 +6,7 @@ C   pretab.cpp:1041:14: error: label 'label_1050' used but not defined
 C     (inside void F2C_ABI_PROC(tab1); label_1050 only defined in the
 C      pretab/tab functions)
 C Fortran:   通过 (编译并运行 exit 0, stdout 自检)
-C deepf2c:   失败 (生成的 C++ 编译错误: label used but not defined)
+C alforce:   失败 (生成的 C++ 编译错误: label used but not defined)
 C
 C 根因: src/lowering/entry_hir.py lower_entry() 复制 entry body 通过 goto
 C   引用的 pre-body label 段时, 只扫描 range(0, body_index) 内的 label。

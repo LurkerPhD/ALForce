@@ -2,7 +2,7 @@
 """Custom test: an empty-INTERFACE module still produces a .cpp translation unit.
 
 The Fortran reference compiles and runs both files, proving the empty module
-is legal.  deepf2c converts only ``empty_mod.f90`` and must emit an empty
+is legal.  alforce converts only ``empty_mod.f90`` and must emit an empty
 translation unit instead of marking the file ``HIR lowering produced no
 functions``.
 """
@@ -50,7 +50,7 @@ def convert_module(test_dir: Path, build_dir: Path, proj_root: Path) -> Path:
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if proc.returncode != 0:
         raise RuntimeError(
-            "deepf2c conversion failed:\n"
+            "alforce conversion failed:\n"
             + "\n".join(proc.stdout.splitlines()[-20:]))
     return output
 

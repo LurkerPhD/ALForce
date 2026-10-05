@@ -4,7 +4,7 @@ C Pattern: Fixed-format continuation markers (col 6: '1','2','3','4','5')
 C          are not stripped by preprocessor when joining lines.
 C          Result: orphan digits embedded in EQUIVALENCE/declarations.
 C ifort:     OK
-C deepf2c:   FAIL (parse: Expected DELIMITER at col 183: '2')
+C alforce:   FAIL (parse: Expected DELIMITER at col 183: '2')
       PROGRAM CONT_MARKER_BLEED
       INTEGER A(5,5),B(5,5),C(5,5),D(5,5),E(5,5)
      1,F(5,5),G(5,5),H(5,5),I(5,5),J(5,5)

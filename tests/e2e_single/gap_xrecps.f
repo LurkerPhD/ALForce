@@ -1,7 +1,7 @@
 C gap_wh_xrecps.f — Source: benchmarks/NASTRAN-95/source/mis/xrecps.f
 C Prod cycle: xrecps  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL - "cannot convert const char to f2c_integer*")
+C alforce:   FAIL (BUILD_FAIL - "cannot convert const char to f2c_integer*")
 C
 C Root cause: EQUIVALENCE (EXTAB(1),CON(1)) links two arrays of
 C different sizes.  In ENTRY functions, the codegen emits CON as a

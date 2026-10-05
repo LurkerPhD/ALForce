@@ -2,7 +2,7 @@
 # Sources: benchmarks/NASTRAN-95/source/mds/dummy.f (ENTRY MSGUNI)
 #          benchmarks/NASTRAN-95/source/mis/msgwrt.f (CALL MSGUNI(L))
 #
-# Gap: deepf2c generates dummy.h with void msguni_() (0 params),
+# Gap: alforce generates dummy.h with void msguni_() (0 params),
 # but main.cpp generates msguni_(&l) (1 arg) → BUILD_FAIL.
 #
 # Targets:
@@ -70,8 +70,8 @@ add_dependencies(all_fortran  f2c_gap_msgwrt_${FC_COMPILER})
 add_dependencies(all_cpp      f2c_gap_msgwrt_cpp)
 
 # ── 3) Convert target (pipeline) ──────────────────────────────
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(gap_msgwrt dummy.f main.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(gap_msgwrt dummy.f main.f)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
 set(_int8_flag "")

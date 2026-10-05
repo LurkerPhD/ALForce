@@ -23,7 +23,7 @@ C re-read after double BACKSPACE, then 510 second read of the column
 C data (P41S path), checking NC/JB/JE and the recovered values.
 C
 C Fortran:  OK (compiles and runs; all reads succeed)
-C deepf2c:  FAIL (DIFF — column data re-read after BACKSPACE misparses)
+C alforce:  FAIL (DIFF — column data re-read after BACKSPACE misparses)
       PROGRAM GAP_INPTT5_BACKSPACE
       IMPLICIT INTEGER (A-Z)
       CHARACTER*8 TID1,TID2, MAC1,MAC2, FN1,FN2

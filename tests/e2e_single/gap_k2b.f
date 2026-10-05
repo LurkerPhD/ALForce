@@ -9,7 +9,7 @@ C   error: conflicting declaration 'auto k'
 C   note: previous declaration as 'f2c::fstring<1>* k'
 C
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (C++ build error — name conflict)
+C alforce:   FAIL (C++ build error — name conflict)
       SUBROUTINE CONV(CHARS, WORDS, N)
       CHARACTER*1 CHARS(1)
       INTEGER WORDS(1)

@@ -7,7 +7,7 @@ C takes const char*, causing g++ type error:
 C   error: cannot convert 'f2c::fstring_view' to 'const char*'
 C
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (C++ build error — type mismatch)
+C alforce:   FAIL (C++ build error — type mismatch)
       SUBROUTINE CHECKFILE(FNAME)
       CHARACTER*(*) FNAME
       LOGICAL EXISTS

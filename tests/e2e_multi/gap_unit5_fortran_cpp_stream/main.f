@@ -24,7 +24,7 @@ C
 C Prod cycle: ffhelp   FAIL: DIFF (D01-04-1A, output truncated at 718/1043
 C             lines, "Fortran runtime error: Bad value during integer read")
 C Fortran:  PASS (reads data.txt sequentially via unit 5)
-C deepf2c:  FAIL (C++ READ(5) uses an independent FILE* → Fortran READ(5)
+C alforce:  FAIL (C++ READ(5) uses an independent FILE* → Fortran READ(5)
 C             reads the wrong record)
       PROGRAM GAPU5S
       CHARACTER*80 B1, B2

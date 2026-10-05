@@ -1,5 +1,5 @@
 ! gap_use_only_external_var — USE ... ONLY imports a module variable from an
-! external (unconverted) module; deepf2c emits a bare reference instead of an
+! external (unconverted) module; alforce emits a bare reference instead of an
 ! extern declaration, so the generated C++ fails to compile.
 !
 ! Source: benchmarks/MYSTRAN/Source/ARPACK/ARPACK_INFO_MSG.f90

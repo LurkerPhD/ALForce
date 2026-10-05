@@ -2,14 +2,14 @@
 ! gap_read_lookahead_blank_line — 来源: benchmarks/MYSTRAN/Source/LK1/L1A/LOADB.f90
 ! 生产周期: L1A/LOADB  失败: DIFF (SB-RBE2-02-CBAR-03.DAT: 21 diffs)
 ! Fortran:   通过 (编译并运行, 自检 PASS)
-! deepf2c:   失败 (DIFF: RBE2 第二张卡被吞, 卡片流错位 -> DOF 归属错误)
+! alforce:   失败 (DIFF: RBE2 第二张卡被吞, 卡片流错位 -> DOF 归属错误)
 !
 ! 模拟 LOADB 的 Bulk Data 读卡循环 + NEXTC 续行检查:
 !   主循环读卡 -> 若卡名是 RBE2 则做续行检查: 读下一行, 非续行则
 !   BACKSPACE 回退供主循环重读。正确行为是依次读到:
 !     RBE2(30203), RBE2(30713), (空行被当续行消费), FORCE, EOF
 !
-! 根因: deepf2c 的 read_builder 析构做 look-ahead fgetc: 当"下一记录是
+! 根因: alforce 的 read_builder 析构做 look-ahead fgetc: 当"下一记录是
 !   空行"时, 该 fgetc 把空行的 '\n' 当成当前记录的行尾并消费掉,
 !   ftell 越过记录边界; 后续 BACKSPACE 从错误位置回退 -> RBE2(30713)
 !   被吞, 主循环读到空行 -> TAGS = RBE2, 空, FORC, EOF -> FAIL。

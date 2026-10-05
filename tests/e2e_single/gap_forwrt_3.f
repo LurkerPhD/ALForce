@@ -7,7 +7,7 @@ C   f2c::sprintf_sub(line, icol, last, "TFORM", );
 C   error: expected primary-expression before ')' token
 C
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (C++ build error — trailing comma in empty arg list)
+C alforce:   FAIL (C++ build error — trailing comma in empty arg list)
       PROGRAM MAIN
       CHARACTER*132 LINE
       INTEGER ICOL, LAST

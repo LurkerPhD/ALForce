@@ -5,7 +5,7 @@
 # scope (BUILD_FAIL).  mapfns_lib.f provides the ENTRY implementations so
 # the Fortran side links and runs.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS gap_baseline.f bufchk_lib.f mapfns_lib.f)
 
@@ -17,7 +17,7 @@ set_target_properties(f2c_gap_baseline_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline) ─────────────────────────────
-deepf2c_add_convert(gap_baseline ${FORT_SRCS})
+alforce_add_convert(gap_baseline ${FORT_SRCS})
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

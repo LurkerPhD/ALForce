@@ -13,7 +13,7 @@ C hardcoded family misses: the two 3-D gaps, four 4-D fixed-index shapes
 C and a 5-D mixed section.
 C
 C Fortran:  passes (gfortran/ifort, i4/i8)
-C deepf2c:  C++ build FAIL (missing slice overloads)
+C alforce:  C++ build FAIL (missing slice overloads)
       PROGRAM GAP_SLICE_VARIADIC
       IMPLICIT NONE
       INTEGER B(3,4,5), C(3,4,5,6), A(3,4,5,6,7)

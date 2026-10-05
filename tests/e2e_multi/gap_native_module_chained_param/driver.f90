@@ -1,5 +1,5 @@
 ! gap_native_module_chained_param — native Fortran entry point.  Checks the
-! values the converted unit reports, and (independently of deepf2c) that the
+! values the converted unit reports, and (independently of alforce) that the
 ! two chained constants are DISTINCT — 42 and 21 — so a derivation that
 ! collapsed both to the same default cannot pass by luck.
 program driver

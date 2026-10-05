@@ -20,7 +20,7 @@ C  里 b = .FALSE.,所以 `a .and. b` 产出 0,两个操作数**从来不是同�
 C  的情形。本用例专门补上这一格。
 C
 C  Fortran:    A EQV B = T   (gfortran/ifort 皆然)
-C  deepf2c(修前): A EQV B = F   ← 错
+C  alforce(修前): A EQV B = F   ← 错
       PROGRAM P
       LOGICAL A, B, X, Y
       X = .TRUE.

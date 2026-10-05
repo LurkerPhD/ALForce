@@ -1,13 +1,13 @@
 C gap_wh_dumod5.f — Source: benchmarks/NASTRAN-95/source/mis/dumod5.f
 C Siege cycle: dumod5  Failure: DIFF (T01-23-1A)
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (<BUILD_FAIL|DIFF>)
+C alforce:   FAIL (<BUILD_FAIL|DIFF>)
 C
 C Feature: dumod5 uses multiple COMMON blocks, WRITE(NOUT, fmt) with
 C leading-'0' FORMAT, static arrays initialized via DATA, and
 C OPEN(UNIT,FILE=char_array(subscript)) pattern.
 C The line-shift diff in T01-23-1A output is triggered by the
-C STATIC SAVE array re-initialization — deepf2c emits the DATA
+C STATIC SAVE array re-initialization — alforce emits the DATA
 C assignment WITHOUT a one-time guard, so the save array is
 C re-initialized every call instead of only on first call.
       PROGRAM GAP_WH_DUMOD5

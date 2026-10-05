@@ -9,7 +9,7 @@
 ! where Modules/SCONTR.f03 declares COUNTER_PREFIX and
 ! UTIL/COUNTER_INIT.f90 consumes it via USE.
 !
-! Root cause: deepf2c lowers a module-level CHARACTER(:), ALLOCATABLE to a
+! Root cause: alforce lowers a module-level CHARACTER(:), ALLOCATABLE to a
 ! fixed-length f2c::fstring<1> (the deferred flag is lost on the module
 ! variable path), so the consumer's ALLOCATE(...) lowering
 ! `counter_prefix.resize(f2c::len(prefix))` fails to compile:

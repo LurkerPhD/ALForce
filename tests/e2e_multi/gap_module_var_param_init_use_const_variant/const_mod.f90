@@ -18,7 +18,7 @@
 !   REAL(DOUBLE) :: ART_TRAN_KED = ONEPM6
 !
 ! Fortran: PASS (prints PASS)
-! deepf2c: must print PASS (module variables keep their Fortran defaults)
+! alforce: must print PASS (module variables keep their Fortran defaults)
       MODULE GAPCONSTX
       IMPLICIT NONE
       REAL(8), PARAMETER :: ONEPM6X = 1.0D-06

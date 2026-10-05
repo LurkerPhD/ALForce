@@ -1,4 +1,4 @@
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 set(FORT_SRCS main.F90)
 set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/gap_preproc_include_fortran_inc")
 # Fortran executable — gfortran preprocesses .F90 and expands the #include
@@ -6,7 +6,7 @@ add_executable(f2c_gap_preproc_include_fortran_inc_${FC_COMPILER} ${FORT_SRCS})
 set_target_properties(f2c_gap_preproc_include_fortran_inc_${FC_COMPILER} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
 # Convert target
-deepf2c_add_convert(gap_preproc_include_fortran_inc main.F90)
+alforce_add_convert(gap_preproc_include_fortran_inc main.F90)
 # C++ executable — compile the generated main.cpp.  The source dir is on the
 # include path so g++ really reads main_inc.F90.inc and fails on its Fortran
 # syntax (reproduction of the MYSTRAN BUILD_FAIL).

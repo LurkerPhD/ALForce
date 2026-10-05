@@ -11,7 +11,7 @@ C kp itself only appears in the computed GOTO in the entry's shared body,
 C it gets missed.
 C
 C Fortran:   OK (compile & run)
-C deepf2c:   BUILD_FAIL — 'LOCAL' was not declared in ENTRY BAR function scope
+C alforce:   BUILD_FAIL — 'LOCAL' was not declared in ENTRY BAR function scope
       PROGRAM GAP_WH_PHDMIA_2
       COMMON /CTRL/ VAL
       VAL = 1

@@ -2,7 +2,7 @@ C gap_arr_scalar_ne_any.f
 C Source: MYSTRAN MITC_INITIALIZE (EMG4) incremental conversion
 C 生产周期: ANY(NORMAL /= ZERO) BUILD_FAIL
 C Fortran:   通过 (编译并运行)
-C deepf2c:   失败 (生成的 C++ 编译失败)
+C alforce:   失败 (生成的 C++ 编译失败)
 C
 C 根因: 数组与标量的 /= 比较 ANY(NORMAL /= 0.0) 被生成为
 C       f2c::any(normal != 0.0), 但 runtime array_v2.h 只提供

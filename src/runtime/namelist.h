@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-// deepf2c runtime — NAMELIST helpers
+// alforce runtime — NAMELIST helpers
 //
 // Fortran NAMELIST provides named-group I/O. This header
 // implements write and read builders that match the Fortran

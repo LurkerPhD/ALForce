@@ -1,7 +1,7 @@
 ! gap_char_ret_dyn_len_expr — a CHARACTER-valued EXTERNAL function whose RESULT
 ! length is inherited from an assumed-length dummy (CHARACTER(len=len(IN_TEXT))
 ! :: rslt) called in an expression context (no assignment LHS), e.g.
-! IF (S == TO_UPPER(T)).  deepf2c cannot statically size the hidden result
+! IF (S == TO_UPPER(T)).  alforce cannot statically size the hidden result
 ! buffer, so it falls back to emitting a reference to an undeclared
 ! `_f2c_retbuf_<fn>` temporary -> the generated C++ fails to compile with
 ! "'_f2c_retbuf_...' was not declared in this scope".
@@ -12,7 +12,7 @@
 ! Prod cycle: EC_PARTN  Failure: BUILD_FAIL
 !
 ! Fortran: PASS (prints "PASS: to_upper matches", exit 0)
-! deepf2c: FAIL (BUILD_FAIL: '_f2c_retbuf_...' was not declared in this scope)
+! alforce: FAIL (BUILD_FAIL: '_f2c_retbuf_...' was not declared in this scope)
 program gap_char_ret_dyn_len_expr
   implicit none
   interface

@@ -1,7 +1,7 @@
 C     gap_char_param_global_ref — 来源: benchmarks/MYSTRAN/Source/LK4/EIG_LANCZOS_ARPACK_ADAPTIVE.f90
 C     生产周期: EIG_LANCZOS_ARPACK_ADAPTIVE  失败: BUILD_FAIL
 C
-C     根因: deepf2c 跨文件分析将多个文件中同名的局部常量
+C     根因: alforce 跨文件分析将多个文件中同名的局部常量
 C           CHARACTER, PARAMETER :: CR13 = CHAR(13)
 C     合并为一个全局符号 cr13: 只有字母序靠前的文件生成定义
 C     ("f2c::fstring<1> cr13 = static_cast<char>(13);"),
@@ -12,7 +12,7 @@ C     生产中: bisect 子集不含 GRID_PROC.cpp), 链接报
 C       undefined reference to `cr13'
 C
 C     Fortran:   通过 (编译并运行, 输出 B_OK)
-C     deepf2c:   失败 (BUILD_FAIL — undefined reference to `cr13')
+C     alforce:   失败 (BUILD_FAIL — undefined reference to `cr13')
 C
       SUBROUTINE GAP_CR13_A
       IMPLICIT NONE

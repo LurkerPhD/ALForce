@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-// deepf2c runtime — Unit Manager (file unit registry)
+// alforce runtime — Unit Manager (file unit registry)
 //
 // Fortran uses integer unit numbers (6=stdout, 5=stdin, etc.)
 // to refer to files. This singleton manages the mapping.

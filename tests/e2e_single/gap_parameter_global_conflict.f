@@ -4,7 +4,7 @@ C   benchmarks/NASTRAN-95/source/mis/ateig.f (stem ateig, subdir mis)
 C
 C Production cycle: mis/ateig.f  FAIL: DIFF (D10-02-3A flutter analysis)
 C
-C Root cause: deepf2c emits a PROGRAM PARAMETER constant as a MUTABLE
+C Root cause: alforce emits a PROGRAM PARAMETER constant as a MUTABLE
 C   file-scope global (e.g. "f2c_integer n = 4;" for PARAMETER (N=4)),
 C   and a SUBROUTINE in the same file that has an identically-named
 C   local variable (ATEIG assigns N=M, N=N2, N=N1) does NOT get its own
@@ -15,7 +15,7 @@ C   In Fortran, PARAMETER constants are compile-time and scoped per
 C   program unit, so the two N's never interact.
 C
 C Fortran:   PASS (compiles and runs; eigenvalues 3.618/2.618/1.382/0.382)
-C deepf2c:   FAIL (DIFF - C++ binary prints nothing, exit 0)
+C alforce:   FAIL (DIFF - C++ binary prints nothing, exit 0)
 C
 C Driver: 4x4 upper Hessenberg matrix with known eigenvalues
 C   A = [2 1 0 0; 1 2 1 0; 0 1 2 1; 0 0 1 2]

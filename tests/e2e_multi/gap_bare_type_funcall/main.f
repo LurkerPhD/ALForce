@@ -4,7 +4,7 @@
 
 C     CORWDS-like pattern: explicit INTEGER type declaration
 C     (no DIMENSION, no EXTERNAL) followed by function-call usage.
-C     deepf2c must NOT emit a local variable for XFUNC when it is
+C     alforce must NOT emit a local variable for XFUNC when it is
 C     also used as XFUNC(I,J) — this is a function call in Fortran.
       INTEGER XFUNC
 

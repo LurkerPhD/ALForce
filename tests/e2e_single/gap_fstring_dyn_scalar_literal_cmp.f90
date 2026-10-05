@@ -14,7 +14,7 @@
 !   SUBROUTINE CALLED WITH ILLEGAL VALUE FOR Y = . MUST BE EITHER Y OR N
 !
 ! Fortran: PASS (prints "PASS: S equals Y", exit 0)
-! deepf2c: FAIL (S != "Y" pointer-compare -> error branch -> STOP 1)
+! alforce: FAIL (S != "Y" pointer-compare -> error branch -> STOP 1)
       PROGRAM GAP_FSTRDYN_SCALARCMP
       CALL GAP_CHECK ( 'Y' )
       END PROGRAM GAP_FSTRDYN_SCALARCMP

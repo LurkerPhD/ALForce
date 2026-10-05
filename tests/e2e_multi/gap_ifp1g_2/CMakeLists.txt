@@ -6,7 +6,7 @@
 # 单文件转换 ifp1g.f 不触发 — 必须 case.f + ifp1g.f 一起批量转换,
 # 这正是生产 baseline 重新转换所有 PASS stem 的机制。
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS case.f ifp1g.f main.f)
 
@@ -18,7 +18,7 @@ set_target_properties(f2c_gap_ifp1g_2_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline) ─────────────────────────────
-deepf2c_add_convert(gap_ifp1g_2 ${FORT_SRCS})
+alforce_add_convert(gap_ifp1g_2 ${FORT_SRCS})
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

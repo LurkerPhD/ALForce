@@ -9,7 +9,7 @@
 # Cross-file conversion makes subs.cpp reference the raw C array extern
 # f2c::fstring<1> F2C_ABI_MODULE(gap_mod, comm)[] inside a [=] lambda.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f mod.f90 subs.f90)
 
@@ -48,7 +48,7 @@ set_target_properties(f2c_gap_write_ido_capture_char_array_${FC_COMPILER} PROPER
 
 # ── 2) Convert target (mod.f90 + subs.f90 — both converted so the
 #       cross-file module array reference reproduces) ─────────
-deepf2c_add_convert(gap_write_ido_capture_char_array mod.f90 subs.f90)
+alforce_add_convert(gap_write_ido_capture_char_array mod.f90 subs.f90)
 
 # ── 3) C++ executable: Fortran driver + mod.cpp + subs.cpp.
 #       subs.cpp captures the raw C array comm by value in the

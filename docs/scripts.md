@@ -1,6 +1,6 @@
-# DeepF2C — Script Reference
+# ALForce — Script Reference
 
-> **Audience**: anyone invoking a deepf2c tool. Flag/usage tables for every
+> **Audience**: anyone invoking a alforce tool. Flag/usage tables for every
 > script. The **rules** about using these tools live in
 > `AGENTS.md → 🛠 Script Reference`; this file is the reference detail they link to.
 
@@ -12,7 +12,7 @@
 |-----|---------|---------|
 | `prompt.error_to_test` | `edd_loop.py --fix` (Phase 1) | Agent-only: investigate prod failure, produce minimal test case, commit |
 | `prompt.error_to_test_baseline` | `edd_loop.py --fix` (Phase 1, baseline) | Agent-only: triage mixed-build failure with no attributable stem → locate culprit → produce test case |
-| `prompt.tdd` | `scripts_v2/tdd_loop.py` / `deepf2c-tdd` | Inner loop TDD: run regression, fix src/, commit |
+| `prompt.tdd` | `scripts_v2/tdd_loop.py` / `alforce-tdd` | Inner loop TDD: run regression, fix src/, commit |
 | `agent` | `agent_runner.py` | Agent profile array: `[{"name": "...", "args": [...]}, ...]`. `args` is the full command (first element = executable, `{prompt}` placeholder) |
 
 The `error_to_test` template is used in the first phase of the `--fix` pipeline.
@@ -23,7 +23,7 @@ Agent selection is configured once in `config.json["agent"]` — a list of named
 
 ## `scripts_v2/test.py` — Regression test suite
 
-**Purpose:** Build Fortran + run deepf2c pipeline + build C++ + compare outputs via CTest.  
+**Purpose:** Build Fortran + run alforce pipeline + build C++ + compare outputs via CTest.  
 **Usage:** `python3 scripts_v2/test.py list|run|update|report [options]`
 | Subcommand | Effect |
 |------|--------|
@@ -59,7 +59,7 @@ Agent selection is configured once in `config.json["agent"]` — a list of named
 **Usage (as library):** `from agent_runner import run_agent; run_agent(prompt)` — profile from `config.json`; `run_agent(prompt, agent="opencode2")` selects a profile.
 **Also callable directly:** `python3 scripts_v2/util/agent_runner.py "prompt" [--agent opencode1]`
 
-## `src/pipeline.py` — deepf2c transpiler pipeline
+## `src/pipeline.py` — alforce transpiler pipeline
 
 **Purpose:** Convert Fortran `.f` → C++ `.cpp`/`.h` through 9 pipeline stages.  
 **Usage:** `python3 scripts_v2/run_pipeline.py <paths...> [options]`
@@ -160,7 +160,7 @@ the capture, never searched for, and its `_comment` records where it came from.
 ## `edd_loop.py` — Production-Driven Incremental Replacement Engine
 
 **Path:** `scripts_v2/edd_loop.py`
-**Purpose:** A project-level automation tool driven by **real production codebases** (e.g. NASTRAN-95). Calls deepf2c externally to incrementally replace Fortran sources in a target project with their C++ translations, one file at a time. Each replacement is verified via build + benchmark before advancing. Primary action: `prod` (1-by-1 incremental replacement). The initial bulk `f2c` conversion is handled by the `convert` skill.
+**Purpose:** A project-level automation tool driven by **real production codebases** (e.g. NASTRAN-95). Calls alforce externally to incrementally replace Fortran sources in a target project with their C++ translations, one file at a time. Each replacement is verified via build + benchmark before advancing. Primary action: `prod` (1-by-1 incremental replacement). The initial bulk `f2c` conversion is handled by the `convert` skill.
 **Usage:** `python3 scripts_v2/edd_loop.py resume -c cfg.json [--fix] [flags]`
 | Flag | Effect |
 |------|--------|
@@ -179,7 +179,7 @@ the capture, never searched for, and its `_comment` records where it came from.
 1. Read `f2c_state.json` from target dir
 2. Build baseline (current PASS stems as C++, rest as Fortran) + benchmark
 3. If baseline FAIL → abort
-4. Pick next TODO stem → deepf2c → build → benchmark
+4. Pick next TODO stem → alforce → build → benchmark
 5. If PASS → update state; if FAIL → mark as BUILD_FAIL/DIFF/TIMEOUT etc.
 6. Repeat until all stems processed
 **Critical:** `f2c_state.json` is the SYSTEM STATE — do NOT manually edit. `edd_loop.py` is the only valid updater.

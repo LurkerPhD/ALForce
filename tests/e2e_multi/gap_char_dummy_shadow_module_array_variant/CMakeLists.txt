@@ -9,11 +9,11 @@
 #   - call-path-only fixes: the expression path still mangles the name to
 #     the module descriptor → out = title type mismatch / DIFF.
 #
-# deepf2c:   FAIL under proxy fixes
-# deepf2c:   PASS under the root fix (prints CALLEE: LOCAL TITLE / LOCAL TITLE)
+# alforce:   FAIL under proxy fixes
+# alforce:   PASS under the root fix (prints CALLEE: LOCAL TITLE / LOCAL TITLE)
 # Fortran:   PASS (prints CALLEE: LOCAL TITLE / LOCAL TITLE)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 host.f90 mod.f90)
 
@@ -27,7 +27,7 @@ set_target_properties(f2c_gap_char_dummy_shadow_module_array_variant_${FC_COMPIL
 add_dependencies(all_fortran f2c_gap_char_dummy_shadow_module_array_variant_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only host.f90 → C++) ──────────
-deepf2c_add_convert(gap_char_dummy_shadow_module_array_variant host.f90)
+alforce_add_convert(gap_char_dummy_shadow_module_array_variant host.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, host.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/host.cpp")

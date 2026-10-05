@@ -1,7 +1,7 @@
 ! param_constexpr_scope — the PARAMETER emission contract.
 !
 ! A PARAMETER is a NAMED COMPILE-TIME CONSTANT (F2018 19.3.1), not mutable
-! storage, and its scope is the declaring program unit.  deepf2c used to
+! storage, and its scope is the declaring program unit.  alforce used to
 ! emit every PARAMETER as `static T x = ...;` at FILE scope, which lost the
 ! per-unit scope (two units declaring `K` collapsed into one object).
 !

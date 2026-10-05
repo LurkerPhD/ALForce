@@ -1,7 +1,7 @@
 """Generic MAX/MIN must pick the runtime helper by operand TYPE.
 
 Round-25 audit, finding F2 (🔴).  Fortran's ``MAX``/``MIN`` are generic: the
-result type follows the arguments.  deepf2c routes the name through a flat
+result type follows the arguments.  alforce routes the name through a flat
 ``name -> runtime name`` table::
 
     "MAX": "f2c::max_double",

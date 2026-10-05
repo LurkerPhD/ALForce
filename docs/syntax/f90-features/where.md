@@ -21,4 +21,4 @@ for (int i = 0; i < n; ++i) {
 }
 ```
 
-WHERE is element-wise masked array assignment. DeepF2C generates loop with if-statement.
+WHERE is element-wise masked array assignment. ALForce generates loop with if-statement.

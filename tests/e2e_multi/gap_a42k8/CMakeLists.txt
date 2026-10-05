@@ -2,7 +2,7 @@
 # Sources: benchmarks/NASTRAN-95/source/mis/a42a8.f (ENTRY A42K8)
 #          benchmarks/NASTRAN-95/source/mis/bug.f (CALL A42K8)
 #
-# Gap: deepf2c generates a42a8.h with f2c_integer a42k8_() (function
+# Gap: alforce generates a42a8.h with f2c_integer a42k8_() (function
 # ENTRY return), but bug.cpp emits inline "void a42k8_()" forward
 # decls for CALL A42K8 — conflicting declaration error.
 #
@@ -10,7 +10,7 @@
 #   f2c_gap_a42k8_fortran  — all files as Fortran
 #   f2c_gap_a42k8_cpp      — bug.f + a42a8.f → C++, driver.f stays Fortran
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f bug.f a42a8.f)
 
@@ -47,7 +47,7 @@ set_target_properties(f2c_gap_a42k8_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target ────────────────────────────────────────
-deepf2c_add_convert(gap_a42k8 bug.f a42a8.f)
+alforce_add_convert(gap_a42k8 bug.f a42a8.f)
 
 # ── 3) C++ executable (driver.f is Fortran, bug.cpp+a42a8.cpp are C++) ──
 set(GENERATED_CPP

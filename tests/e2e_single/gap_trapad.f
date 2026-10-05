@@ -2,11 +2,11 @@ C gap_wh_trapad.f — 2D array EQUIVALENCE to larger 1D array causes 2-arg call
 C Source: benchmarks/NASTRAN-95/source/mis/trapad.f
 C Prod cycle: trapad  Failure: BUILD_FAIL
 C Fortran:   OK
-C deepf2c:   FAIL (static_assert: "2-arg call requires 2D array")
+C alforce:   FAIL (static_assert: "2-arg call requires 2D array")
 C
 C Root cause: When a 2D array (e.g. BMASS(12,12)) is EQUIVALENCE'd to 1D
 C arrays where the LARGEST member of the equivalence group has a different
-C size/shape (e.g. BMBSS(144), ACURL(208)), deepf2c codegen flattens the
+C size/shape (e.g. BMBSS(144), ACURL(208)), alforce codegen flattens the
 C array to 1D (f2c::arr<T> bmass(N)) to accommodate the differing sizes,
 C but still emits 2D subscript syntax (bmass(i, j)) which calls
 C operator()(int,int) requiring a 2D array, causing static_assert failure.

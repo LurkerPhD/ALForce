@@ -7,7 +7,7 @@
 #   1. Main program `nastran.f90` (always Fortran) opens unit 5 on the .inp
 #      file through the gfortran runtime: OPEN(UNIT=5, FILE=inpnm, STATUS="OLD")
 #   2. Converted subroutines (semint→nascar→xread→ffread) run READ(5,...).
-#      deepf2c's runtime `UnitManager::init_defaults()` pre-wires unit 5 to
+#      alforce's runtime `UnitManager::init_defaults()` pre-wires unit 5 to
 #      stdin (src/runtime/unit_manager.h) and — unlike unit 6, which has
 #      `_sync_fortran_stdout()` — there is no sync for unit 5, so the C++ side
 #      never sees the gfortran-opened file.

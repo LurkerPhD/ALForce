@@ -5,7 +5,7 @@
 # C++ conversion:   only gap_head_array.f is converted (subroutine HEAD
 #                    remains Fortran to test mixed-call ABI)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS gap_head_array.f gap_head_array_sub.f)
 
@@ -17,7 +17,7 @@ set_target_properties(f2c_gap_head_array_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline) ─────────────────────────────
-deepf2c_add_convert(gap_head_array gap_head_array.f)
+alforce_add_convert(gap_head_array gap_head_array.f)
 
 # ── 3) C++ executable (gap_head_array.f converted, sub stays Fortran) ──
 # Use explicit compile+link steps to avoid ifort's for_main.o conflict

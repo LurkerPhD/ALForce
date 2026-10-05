@@ -9,7 +9,7 @@ C   for (f2c_integer _k = [{'__type__': 'Identifier', ...}], ...)
 C   error: empty character constant
 C
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (C++ build error — invalid dict expression in C++)
+C alforce:   FAIL (C++ build error — invalid dict expression in C++)
       PROGRAM MAIN
       CHARACTER*132 LINE
       INTEGER DATA(4)

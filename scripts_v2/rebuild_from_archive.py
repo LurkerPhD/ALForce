@@ -37,7 +37,7 @@ What an archived build needs, and where each piece comes from::
 
     <scratch>/benchmarks/MYSTRAN/   MYSTRAN Fortran sources (from THIS
                                     checkout — they are not part of a
-                                    deepf2c revision)
+                                    alforce revision)
     <scratch>/src/                  the archive's src.tar.zst — the runtime
                                     headers the generated code includes as
                                     "runtime/common.h", plus the compiler's
@@ -303,7 +303,7 @@ def materialize(archive_dir: Path, scratch: Path, force: bool = False) -> dict:
         shutil.rmtree(scratch)
     scratch.mkdir(parents=True)
 
-    # A corpus's Fortran sources are NOT part of a deepf2c revision; take them
+    # A corpus's Fortran sources are NOT part of a alforce revision; take them
     # from this checkout.  Every source path the corpus DECLARES — its
     # ``corpus_root`` and the source side of each ``overlay`` entry, which may
     # be sibling directories under one parent — is symlinked into the scratch

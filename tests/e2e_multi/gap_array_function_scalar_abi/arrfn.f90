@@ -1,7 +1,7 @@
 ! gap_array_function_scalar_abi — external array-valued function, kept
 ! native Fortran in the mixed build (mirrors MITC4_CARTESIAN_LOCAL_BASIS.f90
 ! whose stem stays .f90 in MYSTRAN).  It is still passed to the pipeline
-! (f2c_convert.txt) so deepf2c sees the definition during conversion,
+! (f2c_convert.txt) so alforce sees the definition during conversion,
 ! exactly like the production batch conversion.
       FUNCTION ARRFN( R, S, T )
       REAL(8) :: ARRFN(3,3)

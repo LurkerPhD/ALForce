@@ -1,7 +1,7 @@
 ! gap_common_var_pollutes_module_array — subroutine that USE-imports the
 ! module array ME and references it through a whole-array assignment and an
 ! array subscript.  Because the COMMON-block INTEGER ME (common.f90) polluted
-! the module ME's type, deepf2c lowers ME as a bare INTEGER scalar:
+! the module ME's type, alforce lowers ME as a bare INTEGER scalar:
 !   * the header declares `extern f2c_integer F2C_ABI_MODULE(gap_pollute_mod, me)`
 !   * the subscript reference `me(i,j)` is emitted with the bare identifier
 !     `me` (no F2C_ABI_MODULE mangling) → BUILD_FAIL.

@@ -8,7 +8,7 @@ C       错误行列。HEXA.f90 的 TGAUSS(1,:) = MATMUL(PSH, GRID_DT_ARRAY)
 C       走此路径, PTE 热载向量错误 -> 温度 subcase 位移/应力全错,
 C       而重力 subcase (只走 2D*2D / 2D*1D matmul) 完全正常。
 C Fortran:   PASS (正确输出 T = 5 0 0 0 0)
-C deepf2c:   FAIL (生成的 f2c::matmul(1D,2D) 输出 1.25 1.25 1.25 0.625 0.625 -> DIFF)
+C alforce:   FAIL (生成的 f2c::matmul(1D,2D) 输出 1.25 1.25 1.25 0.625 0.625 -> DIFF)
       PROGRAM GAP_MATMUL_VEC_MAT_ROW
       IMPLICIT NONE
       INTEGER I, J

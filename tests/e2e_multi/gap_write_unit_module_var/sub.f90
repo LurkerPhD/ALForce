@@ -1,6 +1,6 @@
 ! gap_write_unit_module_var — a WRITE statement whose unit number is a
 ! USE ... ONLY imported module variable from an external (unconverted)
-! module.  deepf2c emits the bare identifier (`err`) as the I/O unit instead
+! module.  alforce emits the bare identifier (`err`) as the I/O unit instead
 ! of an ABI module reference (F2C_ABI_MODULE(...)), so the generated C++
 ! references an undeclared identifier and fails to compile.
 !

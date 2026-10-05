@@ -2,7 +2,7 @@
 # Tests that EXTERNAL INTEGER function result temps use correct type.
 # Only main.f is converted to C++; helper.f stays native Fortran.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.f helper.f)
 
@@ -15,7 +15,7 @@ set_target_properties(f2c_gap_asdmap_impltype_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline) ─────────────────────────────
-deepf2c_add_convert(gap_asdmap_impltype ${FORT_SRCS})
+alforce_add_convert(gap_asdmap_impltype ${FORT_SRCS})
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

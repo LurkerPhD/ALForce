@@ -18,7 +18,7 @@
 !   (Plain E14.6 reads fine — only the S variant is broken.)
 !
 ! Fortran: PASS (IOSTAT=0, X=2.0, GAP_TEST_PASS)
-! deepf2c: FAIL (IOSTAT=5005, X unchanged -> GAP_TEST_FAIL)
+! alforce: FAIL (IOSTAT=5005, X unchanged -> GAP_TEST_FAIL)
       PROGRAM GAP_ES_FORMAT_READ
       IMPLICIT NONE
       INTEGER :: IOS

@@ -1,7 +1,7 @@
 # gap_xcsa_2 — cross-file COMMON /BLANK/ type mismatch
 # Pattern: main.f has IMPLICIT INTEGER (A-Z) so ZCOM becomes f2c_integer.
 # subs.f has no IMPLICIT INTEGER so ZCOM defaults to f2c_real.
-# deepf2c generates different types for the same COMMON variable.
+# alforce generates different types for the same COMMON variable.
 #
 # Targets:
 #   f2c_gap_xcsa_2_fortran  — all .f with gfortran
@@ -80,8 +80,8 @@ add_dependencies(all_fortran  f2c_gap_xcsa_2_${FC_COMPILER})
 add_dependencies(all_cpp      f2c_gap_xcsa_2_cpp)
 
 # ── 3) Convert target (pipeline) ──────────────────────────────
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(gap_xcsa_2 main.f subs.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(gap_xcsa_2 main.f subs.f)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
 set(_int8_flag "")

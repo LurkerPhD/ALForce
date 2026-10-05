@@ -1,6 +1,6 @@
 ! gap_param_global_name_shadow — a PARAMETER array in one program unit
 ! shadows a same-named local array in another unit of the same file.
-! The local array is passed as a call argument; deepf2c classifies it as a
+! The local array is passed as a call argument; alforce classifies it as a
 ! bare C array (because ctx.param_globals holds the other unit's PARAMETER
 ! array of the same name) and emits the f2c::arr object itself instead of
 ! .data(), which cannot convert to the callee's void* ABI parameter

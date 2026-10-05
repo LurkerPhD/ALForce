@@ -40,11 +40,11 @@ gfortran rather than asserting on the emitted text alone.
 被默认 kind 提升后与调用点不再匹配), 与被测对象无关。
 
 试过的两条补救都越出了本条的范围, 因而放弃:
-  * 把 kind 写成 `REAL*8`/`INTEGER*4` -> gfortran 两侧都过, 但 deepf2c 把
+  * 把 kind 写成 `REAL*8`/`INTEGER*4` -> gfortran 两侧都过, 但 alforce 把
     `REAL*8 FUNCTION ADD_R(A,B)` 在 module CONTAINS 里误解析成数组声明
     `functionadd_r[a * b]`, 生成码编不过(另一个独立缺陷, 已单独报告);
   * 换成 `DOUBLE PRECISION` + `1.5D0` 调用 -> 两侧都能编, 但**值错**
-    (gfortran 4.0 / deepf2c 0 或 ******), 那是"泛型解析遇到 DOUBLE PRECISION
+    (gfortran 4.0 / alforce 0 或 ******), 那是"泛型解析遇到 DOUBLE PRECISION
     实参"的又一条路径, 同样越界。
 
 所以判据放在这一层: 它需要单配置的 oracle, 而 e2e 类没有配置限定机制。

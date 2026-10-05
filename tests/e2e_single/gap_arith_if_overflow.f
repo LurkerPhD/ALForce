@@ -14,7 +14,7 @@ C 32-bit signed integer.
 C
 C Fortran computes the subtraction modularly: 2147000000 -
 C (-2147000000) wraps to -967296 (negative), so the IF takes the
-C negative branch.  deepf2c lowers the arithmetic IF to
+C negative branch.  alforce lowers the arithmetic IF to
 C
 C       if (a - b < 0) ... else if (a - b == 0) ... else ...
 C
@@ -27,7 +27,7 @@ C open-core COMMON buffer), so the compiler cannot constant-fold the
 C overflow away.
 C
 C Fortran:   prints  RESULT=          -1   (wrapped difference negative)
-C deepf2c:   DIFF    (prints RESULT=           1 — the UB branch)
+C alforce:   DIFF    (prints RESULT=           1 — the UB branch)
       PROGRAM GAP_ARITH_IF_OVERFLOW
       INTEGER Y(2), R
       Y(1) = 2147000000

@@ -3,7 +3,7 @@ C target, not just the first (audit 10.5-5: _lower_hir_deallocate lowered
 C only stmt.names[0], leaking targets 2..N; ALLOCATE already looped).
 C
 C Fortran:   PASS (A and B both deallocated)
-C deepf2c:   FAIL before fix (B's deallocate call was dropped -> B stays
+C alforce:   FAIL before fix (B's deallocate call was dropped -> B stays
 C            allocated -> prints 'FAIL: still allocated')
       PROGRAM GAP_MULTI_DEALLOCATE
       REAL, ALLOCATABLE :: A(:), B(:)

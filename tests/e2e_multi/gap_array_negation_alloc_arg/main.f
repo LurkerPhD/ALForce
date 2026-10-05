@@ -5,14 +5,14 @@ C Extracted from: benchmarks/MYSTRAN/Source/LK4/EIG_GIV_MGIV.f90
 C Original: CALL DSBGVX_GIV_MGIV ( ..., -BBAND, ... ) where BBAND is
 C REAL(DOUBLE), ALLOCATABLE :: BBAND(:,:) in module LAPACK_DPB_MATRICES.
 C
-C deepf2c bug: in multi-file (project) mode, module-variable arrays are
+C alforce bug: in multi-file (project) mode, module-variable arrays are
 C lowered to f2c::fortran_array<T,N> (gfortran descriptor) for ABI
 C compatibility with remaining Fortran files.  fortran_array has NO
 C unary operator-, so the negated array argument lowers to
 C f2c_arg(-(F2C_ABI_MODULE(...))) -> C++ compile error (BUILD_FAIL).
 C
 C gfortran: OK (compile & run)
-C deepf2c:  FAIL (C++ compile error: no match for 'operator-')
+C alforce:  FAIL (C++ compile error: no match for 'operator-')
 C
       PROGRAM GAP_ARRAY_NEG_ALLOC_ARG
         USE GAP_NEG_ALLOC_MOD

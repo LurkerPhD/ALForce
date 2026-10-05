@@ -1,6 +1,6 @@
 {
   "protocol_version": 1,
-  "comment": "Test protocol: per-file flags, the way a corpus's own build states them. Each source file gets its own command line, and deepf2c must honour the flags that affect its conversion: -fdefault-integer-8/-4, -fdefault-real-8/-4, -fno-automatic, -finit-local-zero, -I <dir> (per-file INCLUDE resolution), -ffixed-form. The protocol IS a compile-database superset, so the Fortran reference is built from this same `compilation` array; there is no second file describing the corpus.",
+  "comment": "Test protocol: per-file flags, the way a corpus's own build states them. Each source file gets its own command line, and alforce must honour the flags that affect its conversion: -fdefault-integer-8/-4, -fdefault-real-8/-4, -fno-automatic, -finit-local-zero, -I <dir> (per-file INCLUDE resolution), -ffixed-form. The protocol IS a compile-database superset, so the Fortran reference is built from this same `compilation` array; there is no second file describing the corpus.",
   "compilation": [
     {
       "directory": ".",

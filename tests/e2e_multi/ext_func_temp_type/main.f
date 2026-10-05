@@ -1,5 +1,5 @@
 C     Test: EXTERNAL INTEGER function result used as argument
-C     DeepF2C should use INTEGER type for temp variable,
+C     ALForce should use INTEGER type for temp variable,
 C     not implicit REAL type (name starts with A-H)
       EXTERNAL CFRUNC
       INTEGER CFRUNC

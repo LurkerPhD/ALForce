@@ -7,7 +7,7 @@
 
 The edd loop iterates through `.cpp` files, replacing one `.f` with `.cpp` at a time,
 building, running benchmarks, and updating `f2c_state.json`. This is a **production-driven**
-development workflow — deepf2c improves by converting a real Fortran project (e.g. NASTRAN-95).
+development workflow — alforce improves by converting a real Fortran project (e.g. NASTRAN-95).
 
 ## State Machine
 

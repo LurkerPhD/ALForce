@@ -1,10 +1,10 @@
 C gap_wh_xfldef.f — Source: benchmarks/NASTRAN-95/source/mis/xfldef.f
 C Prod cycle: xfldef  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL - "expected unqualified-id before '=' token")
+C alforce:   FAIL (BUILD_FAIL - "expected unqualified-id before '=' token")
 C
 C Root cause: statement functions AND(I,J) and OR(I,J) alias the
-C EXTERNAL functions ANDF/ORF. deepf2c generates the statement
+C EXTERNAL functions ANDF/ORF. alforce generates the statement
 C functions as C++ lambdas with names "and" and "or" — both are
 C C++ reserved keywords, causing "expected unqualified-id before
 C '=' token" compilation errors.

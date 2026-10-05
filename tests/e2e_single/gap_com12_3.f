@@ -1,11 +1,11 @@
 C gap_wh_com12_3.f - Source: benchmarks/NASTRAN-95/source/mis/com12.f
 C Prod cycle: com12  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL - confusing DX(J)=DX(L) as stmt func def)
+C alforce:   FAIL (BUILD_FAIL - confusing DX(J)=DX(L) as stmt func def)
 C
 C Pattern: SUBROUTINE COM12 with ENTRY COMFIN sharing trailing body.
 C The trailing body contains DO loops with element swaps on ENTRY
-C array params (DX, X). deepf2c misidentifies DX(J)=DX(L) as a
+C array params (DX, X). alforce misidentifies DX(J)=DX(L) as a
 C statement function definition because _param_dims may not include
 C the ENTRY params when processing the shared body statements.
 C

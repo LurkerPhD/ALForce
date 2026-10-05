@@ -64,7 +64,7 @@ Negative sign counted in width.
 
 ### Integer Overflow
 Fortran integer overflow behavior undefined. C++ signed overflow is UB.
-DeepF2C does not add overflow checks — matches Fortran's typical behavior.
+ALForce does not add overflow checks — matches Fortran's typical behavior.
 
 ### HOLLERITH as Integer
 ```fortran

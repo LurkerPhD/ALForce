@@ -17,7 +17,7 @@ C the screen; the generated C++ writes into the fd-6 scratch file instead
 C and stdout is empty.
 C
 C Fortran:   PASS (compiles and runs; "HELLO" on stdout)
-C deepf2c:   FAIL (DIFF — "HELLO" vanishes from stdout, lands in the
+C alforce:   FAIL (DIFF — "HELLO" vanishes from stdout, lands in the
 C           fd-6 scratch file)
       PROGRAM GAP_UNIT6_FD_COLLISION
       OPEN(UNIT=10, FILE='gap_u6_f10.txt', STATUS='REPLACE')

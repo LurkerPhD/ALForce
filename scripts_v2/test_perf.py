@@ -3,7 +3,7 @@
 
 For each tests/perf/*.f case:
   1. gfortran -O2 compile + run  → fort wall time
-  2. deepf2c convert + g++ -O2 compile + run → cpp wall time
+  2. alforce convert + g++ -O2 compile + run → cpp wall time
   3. report wall ratio (cpp/fort) AND cycle ratio (perf stat cycles:u).
 
 Verdict gate: a single global PASS threshold, ``--max-ratio`` (default
@@ -153,7 +153,7 @@ def one_case(src: pathlib.Path, args) -> dict:
             res.update(verdict='FORT_BUILD_FAIL', limit=limit)
             return res
 
-        # ── deepf2c convert ──
+        # ── alforce convert ──
         out = td / 'out'
         out.mkdir()
         r = subprocess.run(['python3', str(ROOT/'scripts_v2/run_pipeline.py'),

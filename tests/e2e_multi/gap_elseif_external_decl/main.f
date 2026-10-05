@@ -14,7 +14,7 @@ C emitted in the generated .h — g++ rejects the call.  DPBTRF (called in
 C the IF / then_body branch) gets its declaration; DGBTRF does not.
 C
 C Fortran:   PASS (calls the DGBTRF stub, prints GAP OK)
-C deepf2c:   FAIL (main.cpp: 'dgbtrf_' was not declared — C++ build fails)
+C alforce:   FAIL (main.cpp: 'dgbtrf_' was not declared — C++ build fails)
       SUBROUTINE GAP_EIF
       INTEGER NDOFL, IERR, KL, KU, LDRFAC
       REAL*8 RFAC(10)

@@ -1,10 +1,10 @@
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 set(FORT_SRCS main.f90 sub.f90 mod.f90)
 set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/gap_use_imported_array_not_implicit")
 add_executable(f2c_gap_use_imported_array_not_implicit_${FC_COMPILER} ${FORT_SRCS})
 set_target_properties(f2c_gap_use_imported_array_not_implicit_${FC_COMPILER} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
-deepf2c_add_convert(gap_use_imported_array_not_implicit mod.f90 sub.f90)
+alforce_add_convert(gap_use_imported_array_not_implicit mod.f90 sub.f90)
 set(GENERATED_CPP "${GEN_DIR}/mod.cpp" "${GEN_DIR}/sub.cpp")
 set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
 add_executable(f2c_gap_use_imported_array_not_implicit_cpp main.f90 ${GENERATED_CPP})

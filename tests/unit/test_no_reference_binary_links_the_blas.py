@@ -4,7 +4,7 @@
 
 `f2c::matmul` 对 REAL*4/REAL*8/COMPLEX*8/COMPLEX*16 调 CBLAS
 (`cblas_sgemm`/`d`/`c`/`z`),其余元素类型走可移植内核。为此
-`tests/cmake/deepf2c_test.cmake` 把 `3rd/openblas/lib/libopenblas.so`
+`tests/cmake/alforce_test.cmake` 把 `3rd/openblas/lib/libopenblas.so`
 交给**生成码目标**。
 
 ## 为什么参考侧必须干净

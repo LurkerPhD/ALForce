@@ -1,7 +1,7 @@
 C gap_wh_dumod5_tape.f — Source: benchmarks/NASTRAN-95/source/mis/dumod5.f
 C Siege cycle: dumod5  Failure: DIFF (T01-23-1A — binary tape corrupted)
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (DIFF)
+C alforce:   FAIL (DIFF)
 C
 C Feature: WRITE unformatted with COMMON variables — common_ref<T> is
 C a struct containing a pointer (8 bytes), but Fortran writes the

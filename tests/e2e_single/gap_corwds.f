@@ -15,12 +15,12 @@ C Fortran: INC_BY_CALL calls INCR(V) which does V = V + 1 (modifies V).
 C          Fortran passes by reference so N gets updated to 1.
 C          Expected: "1  1"
 C
-C deepf2c: _get_arg_temp_decl creates _f2c_tmp_0 = n and passes
+C alforce: _get_arg_temp_decl creates _f2c_tmp_0 = n and passes
 C          &_f2c_tmp_0. INCR modifies the temp (V), but N stays 0.
 C          Buggy: "1  0"
 C
 C gfortran: OK
-C deepf2c:  FAIL (generated C++ output differs from Fortran)
+C alforce:  FAIL (generated C++ output differs from Fortran)
       SUBROUTINE INCR(X)
       INTEGER X
       X = X + 1

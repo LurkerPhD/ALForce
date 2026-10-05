@@ -13,7 +13,7 @@
 !
 ! Fortran: PASS (prints "PASS: all dyn literal/cross-type comparisons
 !                correct", exit 0) under gfortran and ifort, i4 and i8.
-! deepf2c (this fix): PASS — fstring_dyn gains the full comparison
+! alforce (this fix): PASS — fstring_dyn gains the full comparison
 !                interface (const char*, char, fstring_view, fstring<M>
 !                plus reversed free operators), matching fstring_view.
       PROGRAM GAP_FSTRDYN_LITCMP_VAR

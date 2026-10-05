@@ -24,7 +24,7 @@
 ! `stre_opt == "VONMISES"` is always false → the ELSE branch is taken.
 !
 ! Fortran:   PASS (STRE_OPT == 'VONMISES' is .TRUE. → prints 'Y')
-! deepf2c:   FAIL (DIFF — generated C++ prints 'N')
+! alforce:   FAIL (DIFF — generated C++ prints 'N')
 module mod_a
   implicit none
   character(8) :: cc_cmd(4)

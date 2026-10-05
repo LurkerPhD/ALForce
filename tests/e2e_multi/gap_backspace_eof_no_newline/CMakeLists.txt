@@ -27,7 +27,7 @@
 #         LK1/L1U/NEXTC0.f90 + LK1/L1A/LOADB.f90
 # Prod cycle: FILE_OPEN  Failure: TIMEOUT (rforce_acc_negative.bdf)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f openfile.f nextc0like.f)
 
@@ -39,7 +39,7 @@ set_target_properties(f2c_gap_backspace_eof_no_newline_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert targets (openfile.f, nextc0like.f) ──
-deepf2c_add_convert(gap_backspace_eof_no_newline openfile.f nextc0like.f)
+alforce_add_convert(gap_backspace_eof_no_newline openfile.f nextc0like.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

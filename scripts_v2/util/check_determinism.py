@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-check_determinism.py — Verify deepf2c generates byte-identical output under
+check_determinism.py — Verify alforce generates byte-identical output under
 different PYTHONHASHSEED values (Iron Rule 10).
 
 Python's ``PYTHONHASHSEED`` randomizes iteration order of ``dict`` and ``set``.

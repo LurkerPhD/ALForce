@@ -11,7 +11,7 @@
 !     ...
 !     WRITE(OUNT(2),'(A)') ' DEBUG 175 results from subr SURFACE_FIT'//MESSAGE//':'
 !
-! deepf2c lowers the assumed-length dummy to f2c::fstring_view and emits the
+! alforce lowers the assumed-length dummy to f2c::fstring_view and emits the
 ! concatenation as
 !     std::string(" DEBUG 175 results from subr SURFACE_FIT") + message + std::string(":")
 !
@@ -29,7 +29,7 @@
 ! Each emits the un-compilable fstring_view concat.
 !
 ! Fortran:   PASS (compiles & runs; self-check prints GAP PASS x3)
-! deepf2c:   FAIL (CPP_BUILD_FAIL — fstring_view has no operator+)
+! alforce:   FAIL (CPP_BUILD_FAIL — fstring_view has no operator+)
       PROGRAM GAP_CHAR_VIEW_CONCAT
       CALL SUB1 (1, 'hello')
       CALL SUB2 ('world')

@@ -55,4 +55,4 @@ USE MYMOD, ONLY: X
 
 ### Module Order Dependency
 **Bug**: Modules must be compiled before files that USE them.
-DeepF2C pipeline orders compilation accordingly.
+ALForce pipeline orders compilation accordingly.

@@ -15,7 +15,7 @@
 !   stayed native Fortran, so the converted caller linked against the
 !   gfortran array-function ABI.
 !
-! Root cause: deepf2c lowers an array-valued external function to a scalar
+! Root cause: alforce lowers an array-valued external function to a scalar
 ! ABI.  The caller is emitted as `e = fn(r, s, t)` with fn declared
 ! `f2c_r8 fn(void*, void*, void*)` (3 pointer args, scalar return in xmm0),
 ! but gfortran's array-function ABI is `void fn_(ret_ptr, r, s, t)` — the
@@ -23,7 +23,7 @@
 ! mismatched call writes the 3x3 result over the caller's argument area /
 ! stack → SIGSEGV.
 !
-! deepf2c:   FAIL (C++ exe SIGSEGV, exit 139)
+! alforce:   FAIL (C++ exe SIGSEGV, exit 139)
 ! Fortran:   PASS (prints E11=1 E22=2 E33=3)
       SUBROUTINE CALLER()
       IMPLICIT NONE

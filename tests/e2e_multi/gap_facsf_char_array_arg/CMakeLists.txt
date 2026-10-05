@@ -2,7 +2,7 @@
 # Sources: benchmarks/NASTRAN-95/source/mds/dummy.f (ENTRY FACSF)
 #          benchmarks/NASTRAN-95/source/mis/ffread.f (I = FACSF(UNIVC))
 #
-# Gap: deepf2c inflates facsf_ to (void*, void*) when a CHARACTER array
+# Gap: alforce inflates facsf_ to (void*, void*) when a CHARACTER array
 # actual is passed to the INTEGER dummy I (the array gains a hidden
 # length slot in max_call_arg_counts), so the definition signature does
 # not match the single-argument call site (NASTRAN 17:33 regression).
@@ -72,8 +72,8 @@ add_dependencies(all_fortran  f2c_gap_facsf_char_array_arg_${FC_COMPILER})
 add_dependencies(all_cpp      f2c_gap_facsf_char_array_arg_cpp)
 
 # ── 3) Convert target (pipeline) ──────────────────────────────
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(gap_facsf_char_array_arg dummy.f main.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(gap_facsf_char_array_arg dummy.f main.f)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
 set(_int8_flag "")

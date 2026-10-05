@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Entry point for the deepf2c command-line tool.
+Entry point for the alforce command-line tool.
 
 Sets up PYTHONPATH so that ``src.*`` imports work without per-file
 ``sys.path.insert`` hacks (see architecture audit H-2).

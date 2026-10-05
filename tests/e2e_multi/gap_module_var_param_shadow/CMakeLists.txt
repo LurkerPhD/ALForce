@@ -15,9 +15,9 @@
 # mod-only target (section 3.5).
 #
 # Fortran:   PASS (prints PASS)
-# deepf2c:   FAIL (see section 3.5 comment for the exact failure mode)
+# alforce:   FAIL (see section 3.5 comment for the exact failure mode)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 shadow.f90 mod.f90)
 
@@ -31,7 +31,7 @@ set_target_properties(f2c_gap_module_var_param_shadow_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_gap_module_var_param_shadow_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — mod.f90 + shadow.f90 → C++) ─
-deepf2c_add_convert(gap_module_var_param_shadow mod.f90 shadow.f90)
+alforce_add_convert(gap_module_var_param_shadow mod.f90 shadow.f90)
 
 # ── 3) C++ executable (driver.f90 native, mod.cpp + shadow.cpp C++) ─
 # mod.f90 is NOT compiled natively in this target, so the only

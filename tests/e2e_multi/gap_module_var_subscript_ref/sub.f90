@@ -1,6 +1,6 @@
 ! gap_module_var_subscript_ref — USE ... ONLY imported external-module
 ! variables referenced through array subscripts, whole-array slices, and
-! character substrings.  deepf2c lowers these references with the bare
+! character substrings.  alforce lowers these references with the bare
 ! identifier (sol_name, me) instead of the mangled F2C_ABI_MODULE(...) symbol
 ! that ModuleUsePass declares as extern in the generated .h.  A scalar
 ! reference (via expr_hir._lower_variable) IS mangled to F2C_ABI_MODULE, but

@@ -13,10 +13,10 @@
 #
 # Fortran:   PASS (ALLOCATED() reports FALSE after rank-2 derived-type
 #                  ALLOCATE)
-# deepf2c:   FAIL without the runtime fix (ALLOCATED() reads the garbage
+# alforce:   FAIL without the runtime fix (ALLOCATED() reads the garbage
 #                  descriptor from the reused dirty heap block)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -30,7 +30,7 @@ set_target_properties(f2c_gap_derived_alloc_component_uninit_variant_${FC_COMPIL
 add_dependencies(all_fortran f2c_gap_derived_alloc_component_uninit_variant_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — mod.f90 + sub.f90 → C++) ──
-deepf2c_add_convert(gap_derived_alloc_component_uninit_variant mod.f90 sub.f90)
+alforce_add_convert(gap_derived_alloc_component_uninit_variant mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

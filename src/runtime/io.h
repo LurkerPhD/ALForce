@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-// deepf2c runtime — Unified I/O builder API
+// alforce runtime — Unified I/O builder API
 //
 // Fortran I/O statements are mapped to chainable C++ builders:
 //

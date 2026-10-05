@@ -5,12 +5,12 @@
 !   2. 用数组首元素 IOUNITS(1) 当 unit   → 变体用下标 3(值 403 ≠ 101)
 !   3. 用下标字面量 3 当 unit            → 变体用 IOUNITS(3)=403(≠3)
 !   4. 只修 REWIND 不修 BACKSPACE/ENDFILE→ 变体覆盖全部三种位置语句
-! 修复前 deepf2c 对每个位置语句都丢失数组元素下标(OPEN/CLOSE 甚至把
+! 修复前 alforce 对每个位置语句都丢失数组元素下标(OPEN/CLOSE 甚至把
 ! 下标 1 误当 unit 值),生成的 C++ 编译失败;修复后所有 unit 槽都必须
 ! 是 IOUNITS(3) 的数组元素访问。
 !
 ! Fortran:   通过 (编译并运行,输出 GAP WRITE UNIT ARRAY ELEM 2 VARIANT PASSED)
-! deepf2c:   修复后转换+构建+运行通过
+! alforce:   修复后转换+构建+运行通过
       MODULE GAP_WRITE_UNIT_ARR_ELEM_2_VAR_MOD
       IMPLICIT NONE
       INTEGER :: IOUNITS(5)

@@ -10,7 +10,7 @@ C used_as_variable" skips the declaration, but the reference `case_` is
 C still emitted -> g++: 'case_' was not declared in this scope.
 C
 C Fortran:   OK (compiles + runs, prints NO MATCH / MATCH)
-C deepf2c:   FAIL (C++ build: 'case_' was not declared in this scope)
+C alforce:   FAIL (C++ build: 'case_' was not declared in this scope)
       SUBROUTINE USECASE( NAME )
       INTEGER NAME
       INTEGER CASE / 4HCASE /

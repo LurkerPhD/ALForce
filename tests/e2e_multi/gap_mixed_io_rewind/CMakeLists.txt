@@ -14,9 +14,9 @@
 # is converted to C++ and f2c::read()s unit 8.
 #
 # Fortran:   PASS (prints FIRST LINE = [SOL MODES])
-# deepf2c:   FAIL before fix (FIRST LINE = [ECHO = NONE] — REWIND no-op)
+# alforce:   FAIL before fix (FIRST LINE = [ECHO = NONE] — REWIND no-op)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90)
 
@@ -30,7 +30,7 @@ set_target_properties(f2c_gap_mixed_io_rewind_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_gap_mixed_io_rewind_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub.f90 → C++) ──────────
-deepf2c_add_convert(gap_mixed_io_rewind sub.f90)
+alforce_add_convert(gap_mixed_io_rewind sub.f90)
 
 # ── 3) C++ executable (driver.f90 native, sub.cpp C++) ──────────
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

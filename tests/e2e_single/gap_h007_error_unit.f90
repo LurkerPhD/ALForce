@@ -6,7 +6,7 @@
 ! Source: NASTRAN-95 mds/nastran.f90 (write(error_unit, ...)).
 !
 ! Fortran:   PASS (prints PASS to stderr)
-! deepf2c:   FAIL (H007: unit '...' references variable 'error_unit')
+! alforce:   FAIL (H007: unit '...' references variable 'error_unit')
 program gap_h007_error_unit
   use, intrinsic :: iso_fortran_env, only: error_unit
   write(error_unit, '(a)') 'PASS'

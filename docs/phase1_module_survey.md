@@ -217,7 +217,7 @@ b_mod:                  integer :: x = 7
 
 1. **它是类型别名** → `f(f2c_int)` 与 `f(f2c_i8)` 成为**重定义**；重载集照样翻倍，
    只是把翻倍藏起来（本轮就撞上 `pow(f2c_i8,int)` vs `pow(f2c_i8,f2c_i4)`）。
-2. **ODR**：deepf2c 支持 per-file flags（D6），同一头文件在不同 TU 含义不同 →
+2. **ODR**：alforce 支持 per-file flags（D6），同一头文件在不同 TU 含义不同 →
    ill-formed，链接期未定义行为。
 3. **把生成代码重新绑回配置**——正是本轮拆掉的东西。
 

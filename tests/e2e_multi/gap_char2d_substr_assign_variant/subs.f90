@@ -3,7 +3,7 @@
 !     character array (columns 0 and 2) and element substring READ
 !     (OU4_PART_MAT_NAMES(0,1)(1:2) == 'AB').
 !
-!     deepf2c must render flat column-major subscripts
+!     alforce must render flat column-major subscripts
 !     `ou4_part_mat_names[(col - 0) * 33 + (row - 0)]` on both paths —
 !     never `ou4_part_mat_names(i, j)` (no operator() on a flat extern C
 !     array) and never an assumed 1-based lower bound.

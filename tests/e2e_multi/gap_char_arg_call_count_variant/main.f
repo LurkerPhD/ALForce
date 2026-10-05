@@ -18,7 +18,7 @@ C reads — classifies it char_star, which is what the fixed pass order
 C (ForwardDeclPass AFTER CallABIClassifierPass) delivers.
 C
 C Fortran:   PASS (calls the DSUB stub, prints GAP OK)
-C deepf2c:   FAIL on the proxy fix, PASS on the pass-order fix.
+C alforce:   FAIL on the proxy fix, PASS on the pass-order fix.
       SUBROUTINE GAP_CVAR_VARIANT
       INTEGER N, IERR
       TYPE BOX

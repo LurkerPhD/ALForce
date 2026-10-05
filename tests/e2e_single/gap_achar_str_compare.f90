@@ -7,7 +7,7 @@
 ! (IF (CARD(I:I) == ACHAR(9)) THEN)
 !
 ! Fortran:   PASS (no tab in 'abcde', prints PASS)
-! deepf2c:   FAIL (BUILD_FAIL: no matching function for call to 'as_str_buf(const char&)')
+! alforce:   FAIL (BUILD_FAIL: no matching function for call to 'as_str_buf(const char&)')
 program gap_achar_str_compare
   implicit none
   character(len=10) :: card

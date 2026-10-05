@@ -8,7 +8,7 @@
 # All three files are converted so the mixed-slice expression reproduces
 # (mod.cpp holds the module array storage, driver.cpp the entry point).
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/gap_slice_view_arr_add")
@@ -21,7 +21,7 @@ set_target_properties(f2c_gap_slice_view_arr_add_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_gap_slice_view_arr_add_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — all three files → C++) ────────
-deepf2c_add_convert(gap_slice_view_arr_add mod.f90 sub.f90 driver.f90)
+alforce_add_convert(gap_slice_view_arr_add mod.f90 sub.f90 driver.f90)
 
 # ── 3) C++ executable (all .cpp) — sub.cpp compile FAILS here ──
 set(GENERATED_CPP

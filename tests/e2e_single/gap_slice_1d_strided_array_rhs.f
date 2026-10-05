@@ -9,7 +9,7 @@ C   A shape mismatch (SIZE(B) /= 5) is a COMPILE error in Fortran
 C   ("Different shape for array assignment ... (5 and 4)"), so this case
 C   pins only the conforming shape.
 C
-C deepf2c (before this test): the strided-write guard in
+C alforce (before this test): the strided-write guard in
 C src/lowering/stmt_hir.py (_lower_strided_ctor_write_1d) matched an
 C ARRAY-CONSTRUCTOR rhs only, so a whole-array rhs fell through to the
 C loop path, which cannot shift a section — it emitted

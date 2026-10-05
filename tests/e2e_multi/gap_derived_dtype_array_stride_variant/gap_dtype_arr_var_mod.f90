@@ -13,7 +13,7 @@
 ! CHECK_ARR2 reader reports FAIL.
 !
 ! Fortran:   PASS (SET_ARR2 writes 101..104; CHECK reads them back)
-! deepf2c:   PASS only when the variadic index path is span-correct.
+! alforce:   PASS only when the variadic index path is span-correct.
 
       MODULE GAP_DTYPE_ARR_VAR_MOD
 

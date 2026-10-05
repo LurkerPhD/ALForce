@@ -4,7 +4,7 @@ C Production cycle: EMG4/MITC_CONTRAVARIANT_BASIS   Failure: DIFF
 C   (raasch_hook_k6rot_10.0.bdf: 21 diffs — stiffness matrix singular,
 C    AUTOSPC jumps 12->3994 DOF, SUPERLU factorization error 3944)
 C Fortran:   passes (compiles and runs, exit 0)
-C deepf2c:   fails (generated C++ output is all zeros — slice write lost)
+C alforce:   fails (generated C++ output is all zeros — slice write lost)
 C
 C Root cause: a 2D array column section passed as an INTENT(OUT)/write
 C argument to a CALL is lowered to f2c_arg(arr.slice({r0},{r1})).  The

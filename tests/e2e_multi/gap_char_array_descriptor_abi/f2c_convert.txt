@@ -1,4 +1,4 @@
-# All three files go through deepf2c — mirrors the MYSTRAN pipeline run where
+# All three files go through alforce — mirrors the MYSTRAN pipeline run where
 # MODEL_STUF.f03 (module), SORT_INT3_CHAR2.f90 (callee, PASS) and ELESORT.f90
 # (caller, current stem) are all converted.  The generated DRIVER.h declares
 # the USE-imported module arrays as f2c::fortran_array<f2c::fstring<N>,1>, and

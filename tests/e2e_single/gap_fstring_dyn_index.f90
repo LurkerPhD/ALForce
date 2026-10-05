@@ -1,6 +1,6 @@
 ! gap_fstring_dyn_index — INDEX() on a local CHARACTER variable whose declared
 ! length is inherited from an assumed-length dummy argument
-! (CHARACTER(LEN=LEN(CARD)) :: CARD2).  deepf2c lowers such a variable to
+! (CHARACTER(LEN=LEN(CARD)) :: CARD2).  alforce lowers such a variable to
 ! f2c::fstring_dyn, and the runtime's f2c::index() has NO fstring_dyn overload
 ! (only fstring<N>, fstring_view, std::string) -> the generated C++ fails to
 ! compile with "no matching function for call to 'index(f2c::fstring_dyn&,
@@ -11,7 +11,7 @@
 ! Prod cycle: EC_PARTN  Failure: BUILD_FAIL
 !
 ! Fortran: PASS (prints "PASS: comma cols 2 4", exit 0)
-! deepf2c: FAIL (BUILD_FAIL: no matching f2c::index(fstring_dyn, const char*))
+! alforce: FAIL (BUILD_FAIL: no matching f2c::index(fstring_dyn, const char*))
 program gap_fstring_dyn_index
   implicit none
   call gap_chk('A,B,C')

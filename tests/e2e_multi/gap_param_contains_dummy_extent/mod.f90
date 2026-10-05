@@ -1,5 +1,5 @@
 ! gap_param_contains_dummy_extent — CONTAINS 内部过程的数组假参，其显式形状
-! 界引用 USE ... ONLY 导入的 PARAMETER 常量；deepf2c 在假参 void* 重建路径
+! 界引用 USE ... ONLY 导入的 PARAMETER 常量；alforce 在假参 void* 重建路径
 ! 发出裸名引用（`std::array<int,1>{meldts-1}`），而非内联常量 →
 ! 'meldts' was not declared in this scope。
 !
@@ -21,7 +21,7 @@
 ! shape 重建路径，CONTAINS 内部过程是复现前提。
 !
 ! Fortran:   PASS (prints PASS)
-! deepf2c:   FAIL (build: 'meldts' was not declared in this scope)
+! alforce:   FAIL (build: 'meldts' was not declared in this scope)
 module gap_param_ext_mod
   implicit none
   integer, parameter :: meldts = 16

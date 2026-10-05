@@ -9,10 +9,10 @@
 # Source/Modules/), while sub.cpp references `fatal_err` as a bare identifier
 # with no extern declaration → BUILD_FAIL.
 #
-# deepf2c:   FAIL (build: 'fatal_err' was not declared in this scope)
+# alforce:   FAIL (build: 'fatal_err' was not declared in this scope)
 # Fortran:   PASS (prints 1 then 2)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -27,7 +27,7 @@ add_dependencies(all_fortran f2c_gap_use_only_internal_module_var_${FC_COMPILER}
 
 # ── 2) Convert target (pipeline — mod.f90 AND sub.f90 → C++) ──────────
 #    Both files are passed to the pipeline, so the module is internal.
-deepf2c_add_convert(gap_use_only_internal_module_var mod.f90 sub.f90)
+alforce_add_convert(gap_use_only_internal_module_var mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 #    mod.f90 is compiled natively in the mixed build even though it is in the

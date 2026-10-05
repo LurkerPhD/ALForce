@@ -8,7 +8,7 @@ C   mapfns.cpp:12 (and_), na12if.cpp:23 (i), rand2.cpp:705 (itb1) —
 C   every conflicting-declaration stem has an ENTRY point referencing a
 C   COMMON member whose cpp_name differs from the Fortran name.
 C Fortran: passes (compiles and runs, prints COUNT_AFTER= 7)
-C deepf2c: fails (ENTRY function declares the COMMON member twice:
+C alforce: fails (ENTRY function declares the COMMON member twice:
 C   once via the F2C_COMMON binding, once as a local CppVarDecl)
 C
 C Root cause: the main path (lower_to_cppir.py ~line 1206) removes

@@ -27,7 +27,7 @@
 ! from the unit's own HIR declarations.
 !
 ! Fortran: PASS
-! deepf2c: FAIL before the fix ('n' was not declared in this scope)
+! alforce: FAIL before the fix ('n' was not declared in this scope)
 module gap_unit_param_mod
   implicit none
   type :: box

@@ -196,7 +196,7 @@ COMMON / EQUIVALENCE 的成员顺序、偏移、对齐与列主序数组索引�
 
 ### 🔄 开发流程（LLM 驱动）
 
-- **EDD 三层流水线**（错误驱动开发）：外层 `edd-loop` 在真实项目上逐文件替换并验证 → `f2c-error-to-test` 把失败模式隔离成最小测试用例 → 内层 `deepf2c-tdd` 通过 DeepSeek 驱动的 Agent 修复 `src/` 并跑全量回归。
+- **EDD 三层流水线**（错误驱动开发）：外层 `edd-loop` 在真实项目上逐文件替换并验证 → `f2c-error-to-test` 把失败模式隔离成最小测试用例 → 内层 `alforce-tdd` 通过 DeepSeek 驱动的 Agent 修复 `src/` 并跑全量回归。
 - **多 Agent 分工**：编码 Agent 负责修复，评审 Agent 负责逐条代码审查（硬编码、跨层违例、静默吞异常等），各有专属 Skill 定义其职责边界。
 - **铁律约束**：每个 `src/` 修改必须由已提交的最小失败测试驱动，修复必须落在语义权威层而非代理层，全量回归必须 0 FAIL / 0 DIFF。
 
@@ -241,7 +241,7 @@ Fortran .f → Lex → Parse → AST → [分析 Pass → 降级 Pass → 发射
 1000+ 个最小化测试用例，是转换器语义的"真值锚点"：
 
 - 单文件用例 `tests/e2e_single/`、多文件用例 `tests/e2e_multi/`
-- 每个用例三目标验证：Fortran 编译运行 → deepf2c 转换 → C++ 编译运行 → 输出逐字符 diff
+- 每个用例三目标验证：Fortran 编译运行 → alforce 转换 → C++ 编译运行 → 输出逐字符 diff
 - `gap_*.f` 是曾经令转换器失败的"间隙案例"，修复后永久保留防回归
 - `blacklist.json` 记录已知不支持模式（用户掌控，转换器不得触碰）
 

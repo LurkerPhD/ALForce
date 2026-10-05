@@ -4,7 +4,7 @@ C Pattern: "GO TO (10,20,30), IF" where IF is an integer variable,
 C          not the Fortran IF keyword. Parser sees IF and expects
 C          '(' for IF statement.
 C ifort:     OK
-C deepf2c:   FAIL (parse: Expected ( after IF)
+C alforce:   FAIL (parse: Expected ( after IF)
       PROGRAM IF_AS_VAR
       INTEGER IF
       IF = 1

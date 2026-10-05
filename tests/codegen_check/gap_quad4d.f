@@ -4,7 +4,7 @@ C CHECK: NOT static auto igpth = f2c::arr_view<f2c_i4, 1>(reinterpret_cast<f2c_i
 C CHECK: NOT static auto igpdt = f2c::arr_view<f2c_i4, 2>(reinterpret_cast<f2c_i4*>(reinterpret_cast<char*>(est.data())
 C
 C gap_quad4d — EQUIVALENCE chain to a COMMON member hoisted to file scope
-C              under --fno-automatic (deepf2c must NOT emit file-scope
+C              under --fno-automatic (alforce must NOT emit file-scope
 C              'static auto igpth = ...est.data()...' — 'est' is a COMMON
 C              /EMGEST/ member bound only inside the function via
 C              F2C_COMMON(emgest)).

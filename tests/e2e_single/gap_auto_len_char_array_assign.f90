@@ -9,7 +9,7 @@
 ! (CHARACTER(LEN=MWLEN) :: WORDS(MAX_WORDS); WORDS(NUM_WORDS) = WORD).
 !
 ! Fortran:   PASS (prints AB)
-! deepf2c:   FAIL (C++ build — ambiguous fstring<1>/char)
+! alforce:   FAIL (C++ build — ambiguous fstring<1>/char)
 subroutine collect_words(words, nlen, nmax, n)
   character(len=nlen) :: words(nmax)
   integer :: nlen, nmax, n

@@ -3,7 +3,7 @@ C Prod cycle: baseline  Failure: BUILD_FAIL
 C   create.cpp:108:17: error: expected unqualified-id before 'new'
 C   f2c_integer new = {0};
 C Fortran: passes (compiles and runs)
-C deepf2c: fails (generated C++ emits bare C++ keyword 'new' as identifier)
+C alforce: fails (generated C++ emits bare C++ keyword 'new' as identifier)
 C
 C Root cause: src/lowering/equiv_hir.py emit_equiv_aliases (~line 990)
 C declares an implicitly-typed EQUIVALENCE primary with the RAW lowercased

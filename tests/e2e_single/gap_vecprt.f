@@ -1,7 +1,7 @@
 C gap_wh_vecprt.f — Source: benchmarks/NASTRAN-95/source/mis/vecprt.f
 C Prod cycle: vecprt  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL)
+C alforce:   FAIL (BUILD_FAIL)
 C
 C Root cause: codegen's _emit_subroutine_entry Path B (no-param entry
 C with self-contained body) emits `return _f2c_alt_ret;` at line 7736

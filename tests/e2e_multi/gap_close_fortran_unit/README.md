@@ -13,7 +13,7 @@
 # fails.  driver.f must stay Fortran (entry point), gapclos.f is the
 # converted unit (f2c_convert.txt).
 #
-# Root cause: deepf2c lowers Fortran CLOSE to f2c::close() →
+# Root cause: alforce lowers Fortran CLOSE to f2c::close() →
 # UnitManager::close_unit(), which only knows units the C++ side itself
 # opened.  A unit opened by the Fortran runtime (STATUS='NEW' in
 # DSOCFF) is invisible to the UnitManager, so close is a silent no-op.

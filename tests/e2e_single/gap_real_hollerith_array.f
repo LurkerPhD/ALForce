@@ -8,7 +8,7 @@ C   WRITE (NOUT,240) CORE      where 240 FORMAT (5X,2A4,1P,6E15.6)
 C Prod cycle: eqmckm (mis)  Failure: DIFF (D03-08-1A, SPCFORCE/MPCFORCE/
 C   ---TOTAL labels corrupted to garbage bytes)
 C Fortran: prints APPLIED / SPCFORCE / MPCFORCE / ---TOTAL via 2A4
-C deepf2c: emits hollerith<f2c_integer>("SPCF") assigned into a
+C alforce: emits hollerith<f2c_integer>("SPCF") assigned into a
 C   f2c::arr<f2c_real> element — implicit int->float conversion destroys
 C   the bit pattern, so the A4 output is garbage.
       PROGRAM GAP_REAL_HOLLERITH_ARRAY

@@ -10,7 +10,7 @@ C         WRITE(F06,'(A,A) ') '...', xxx
 C       而 '(A,I8)'、'(/,1X,A,...)' 等均正确。
 C
 C Fortran:   通过 (编译并运行, 输出 prefix: hello / unit = 42)
-C deepf2c:   失败 (BUILD_FAIL, 生成的 C++ 中 (A,A) 为未声明标识符)
+C alforce:   失败 (BUILD_FAIL, 生成的 C++ 中 (A,A) 为未声明标识符)
       PROGRAM GAP_FMT_TRAIL
       CHARACTER*40 S
       S = 'hello'

@@ -15,9 +15,9 @@
 # which stays native in the ARPACK deck.
 #
 # Fortran:   PASS (TOTAL=42 HALF=21)
-# deepf2c:   FAIL (build: '__gap_chain_mod_MOD_total' was not declared)
+# alforce:   FAIL (build: '__gap_chain_mod_MOD_total' was not declared)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -31,7 +31,7 @@ set_target_properties(f2c_gap_native_module_chained_param_${FC_COMPILER} PROPERT
 add_dependencies(all_fortran f2c_gap_native_module_chained_param_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub.f90 → C++) ──────────
-deepf2c_add_convert(gap_native_module_chained_param sub.f90)
+alforce_add_convert(gap_native_module_chained_param sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 # mod.f90 is compiled into both targets → each writes its own .mod, so the

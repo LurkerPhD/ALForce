@@ -4,7 +4,7 @@
 ! CC_OUTPUT_DESCRIBERS.f90 (which is never converted in the MYSTRAN edd loop).
 !
 ! The declared length is 8 (LEN(cc_cmd) where cc_cmd is CHARACTER(8)), but
-! deepf2c's native-module scanner maps it to f2c::fstring<1>.
+! alforce's native-module scanner maps it to f2c::fstring<1>.
 module mod_b
   use mod_a, only: cc_cmd
   implicit none

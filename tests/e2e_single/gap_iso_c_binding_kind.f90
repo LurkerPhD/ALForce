@@ -6,7 +6,7 @@
 ! C_INT; INTEGER(C_INT), VALUE :: N; INT(NTHREADS, C_INT)).
 !
 ! Fortran:   PASS (prints 7)
-! deepf2c:   FAIL (H007/H008 on c_int)
+! alforce:   FAIL (H007/H008 on c_int)
 program gap_iso_c_binding_kind
   use, intrinsic :: iso_c_binding, only: c_int, c_long
   integer(c_int) :: v

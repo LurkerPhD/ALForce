@@ -1,7 +1,7 @@
 ! gap_common_var_pollutes_module_array — a COMMON-block variable named ME,
 ! typed INTEGER, declared in a BLOCK DATA unit.  It shares the name with the
 ! module variable ME declared as REAL(DOUBLE), ALLOCATABLE :: ME(:,:) in
-! gap_pollute_mod.  Both land in deepf2c's cross-unit global symbol table;
+! gap_pollute_mod.  Both land in alforce's cross-unit global symbol table;
 ! the COMMON member's INTEGER type pollutes the module variable, so the module
 ! array is lowered as a bare INTEGER scalar.
 !

@@ -13,7 +13,7 @@
 ! 'Modes % of total mass*:         0.01%'.
 !
 ! Fortran:   PASS (prints literal '%' characters, self-check PASS)
-! deepf2c:   FAIL (generated C++ scrambles '%' as a printf spec / DIFF)
+! alforce:   FAIL (generated C++ scrambles '%' as a printf spec / DIFF)
 program gap_fmt_percent_in_literal
   write(*,9118) '0.01%','0.07%','55.96%','0.00%','0.00%','0.00%'
   write(*,*) 'PASS'

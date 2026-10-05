@@ -5,7 +5,7 @@
 ! compiled from this Fortran source in the mixed build — exactly how
 ! MODEL_STUF.h is generated but MODEL_STUF.f03 is compiled natively.
 !
-! deepf2c cannot resolve the USE-imported length symbol inside the
+! alforce cannot resolve the USE-imported length symbol inside the
 ! derived-type member declaration, so every member degrades from
 ! CHARACTER(LEN=16) to f2c::fstring<1>.  The struct layout shifts (the
 ! whole member sequence collapses) and no longer matches the native

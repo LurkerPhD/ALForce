@@ -2,7 +2,7 @@ C gap_amgt1t_amgt1t.f — Source: benchmarks/NASTRAN-95/source/mis/amgt1t.f
 C NEEDS_FNO_AUTOMATIC — reproduces the production (edd-loop) flag combo:
 C the 3-file interaction only triggers under -fno-automatic.
 C The FAILING unit: declares a LOCAL ARRAY F1(3) via DIMENSION and uses it
-C (F1(I) = S1(I), F1(1) = DATA(1)).  deepf2c drops the generated
+C (F1(I) = S1(I), F1(1) = DATA(1)).  alforce drops the generated
 C `f2c::arr<f2c_real> f1(3)` declaration, so g++ reports BUILD_FAIL:
 C     error: 'f1' was not declared in this scope; did you mean 's1'?
 C

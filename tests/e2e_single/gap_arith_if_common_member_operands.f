@@ -16,7 +16,7 @@ C same statement shape.  RESULT=1 means the positive branch was taken,
 C which is what the Fortran reference prints.
 C
 C Fortran: RESULT=   1
-C deepf2c: BUILD_FAIL (curv2.o) before the common_ref unwrap was added.
+C alforce: BUILD_FAIL (curv2.o) before the common_ref unwrap was added.
       PROGRAM GAP_ARITH_IF_COMMON
       COMMON /BLK/ IA, IB
       IA = 5

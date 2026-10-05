@@ -1,7 +1,7 @@
 C gap_wh_com12_2.f - Source: benchmarks/NASTRAN-95/source/mis/com12.f
 C Prod cycle: com12  Failure: BUILD_FAIL
 C Fortran: OK (compile & run)
-C deepf2c: FAIL (BUILD_FAIL - goto crosses DO loop variable init
+C alforce: FAIL (BUILD_FAIL - goto crosses DO loop variable init
 C          in ENTRY shared trailing body)
 C
 C Pattern: SUBROUTINE with ENTRY. ENTRY body contains unconditional

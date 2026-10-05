@@ -2,13 +2,13 @@
 ! gap_arpack_lanczos_mij — 来源: benchmarks/MYSTRAN/Source/Modules/ARPACK/ARPACK_LANCZOS_EIG.f
 ! 生产周期: ARPACK/ARPACK_LANCZOS_EIG.f   失败: DIFF (103_one_subcase.bdf, 2 diffs)
 ! Fortran:   通过 (编译并运行, exit 0)
-! deepf2c:   失败 (MAXMIJ 位置 / 特征值 ULP 级 DIFF)
+! alforce:   失败 (MAXMIJ 位置 / 特征值 ULP 级 DIFF)
 ! Runs the MYSTRAN modified ARPACK (module ARPACK_LANCZOS_EIG) dsaupd/dseupd
 ! on several deterministic 30x30 symmetric matrices, then reproduces the
 ! off-diagonal generalized-mass MAXMIJ analysis of MYSTRAN subr
 ! CALC_GEN_MASS:  MAXMIJ = max_{i>j} | phi_i^T * phi_j |  (theoretically 0,
 ! numerically ~1e-16).  The eigenvector ULP differences between
-! gfortran-compiled ARPACK and the deepf2c-converted C++ ARPACK change which
+! gfortran-compiled ARPACK and the alforce-converted C++ ARPACK change which
 ! term wins MAXMIJ, so the integer (MIJ_ROW, MIJ_COL) differs — the same
 ! failure shape as production deck 103_one_subcase.bdf (MAXMIJ -5.3E-16 row 3
 ! vs -6.2E-16 row 2).

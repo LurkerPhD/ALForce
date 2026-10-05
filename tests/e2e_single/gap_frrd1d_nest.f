@@ -3,7 +3,7 @@ C ENTRY body with alt-return causes _shared_start retrocession, creating
 C duplicate shared body. Labels 420/421 in nested DoLoop are skipped
 C in second copy due to _used_labels dedup — "goto skips initialization".
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL — goto skips init of loop var)
+C alforce:   FAIL (BUILD_FAIL — goto skips init of loop var)
       PROGRAM GAP_WH_FRRD1D_NEST
       CALL WORK(4)
       END

@@ -4,7 +4,7 @@
 # (e.g. only re-anchoring the C++ buffer the FIRST time it sees a position
 # divergence) would fix the base test but still clobber a SECOND Fortran
 # write section.
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f fileopen.f writerbe3.f writerbar3.f writerbe2.f writerbar2.f fileclose.f)
 
@@ -16,7 +16,7 @@ set_target_properties(f2c_gap_unf_cpp_write_clobbers_fortran_variant_${FC_COMPIL
 
 # ── 2) Convert targets (pipeline — fileopen.f, writerbe2.f,
 #       writerbar2.f, fileclose.f) ──
-deepf2c_add_convert(gap_unf_cpp_write_clobbers_fortran_variant fileopen.f writerbe2.f writerbar2.f fileclose.f)
+alforce_add_convert(gap_unf_cpp_write_clobbers_fortran_variant fileopen.f writerbe2.f writerbar2.f fileclose.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

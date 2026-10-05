@@ -10,7 +10,7 @@
 !       'f2c::index(f2c::fstring<26>&, std::string)'
 !
 ! Fortran:   PASS (编译并运行, 自检输出)
-! deepf2c:   FAIL (BUILD_FAIL)
+! alforce:   FAIL (BUILD_FAIL)
 program gap_index_fstring_substr
   implicit none
   character(len=12) :: word

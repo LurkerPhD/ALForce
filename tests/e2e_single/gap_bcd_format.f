@@ -2,7 +2,7 @@ C     Test: Fortran A (alphabetic) format with REAL values (BCD)
 C     Extracted from: benchmarks/NASTRAN-95/source/mis/a42a8.f
 C
 C     Fortran A format treats REAL*4 bytes as characters.
-C     Bug: deepf2c's sprintf_builder passed float to %s format,
+C     Bug: alforce's sprintf_builder passed float to %s format,
 C     causing snprintf to interpret the float as const char* -> SIGSEGV.
 C
 C     Fixed in src/runtime/write.h: sprintf_builder::operator,<T>

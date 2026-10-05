@@ -8,7 +8,7 @@
 WRITE(UNIT, FMT, IOSTAT=ios, ERR=label, END=label) [iolist]
 ```
 
-DeepF2C converts WRITE to variadic `f2c::write()` calls.
+ALForce converts WRITE to variadic `f2c::write()` calls.
 
 ## 2. Parser
 - `WRITE( ... )` → control list parse: unit, format, options

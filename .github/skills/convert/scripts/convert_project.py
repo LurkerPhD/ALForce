@@ -4,12 +4,12 @@ convert — Generic Fortran→C++ Project Preparation
 ==================================================
 Accepts a JSON config file that describes the project.
 1. Scans source tree → generates f2c_state.json
-2. Runs deepf2c pipeline → .cpp/.h in cpp_candidates/
+2. Runs alforce pipeline → .cpp/.h in cpp_candidates/
 
 Config JSON example (f2c_nastran95.json):
     {
         "protocol": "build_nastran/protocol_fortran.json",
-        "tree_root": "/home/you/deepf2c/build_nastran",
+        "tree_root": "/home/you/alforce/build_nastran",
         "include_dirs": [...],
         "fc": "gfortran",
         "pipeline_args": ["--int8"]
@@ -271,7 +271,7 @@ def run_pipeline(sources: list[Path], output_dir: Path, cfg: dict,
     """Convert ALL source files via run_pipeline.py. Streams output to
     pipeline.log in real time (tee). Returns log path."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    print(f"    {_ts()} Running deepf2c pipeline on {len(sources)} source files ...")
+    print(f"    {_ts()} Running alforce pipeline on {len(sources)} source files ...")
     cmd = [
         sys.executable, str(RUN_PIPELINE),
         '--to-step', 'transpile',
@@ -297,7 +297,7 @@ def run_pipeline(sources: list[Path], output_dir: Path, cfg: dict,
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open('w') as logf:
         logf.write(
-            f"# deepf2c pipeline log\n"
+            f"# alforce pipeline log\n"
             f"# {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
             f"# command: {' '.join(cmd)}\n")
         logf.flush()

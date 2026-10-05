@@ -28,8 +28,8 @@ add_custom_target(f2c_subroutine_interface_has_no_result_type_cpp DEPENDS "${GEN
 add_dependencies(all_fortran f2c_subroutine_interface_has_no_result_type_${FC_COMPILER})
 add_dependencies(all_cpp     f2c_subroutine_interface_has_no_result_type_cpp)
 
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(subroutine_interface_has_no_result_type p.f tryit.f cb.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(subroutine_interface_has_no_result_type p.f tryit.f cb.f)
 
 set(_int8_flag "")
 if(INT8)

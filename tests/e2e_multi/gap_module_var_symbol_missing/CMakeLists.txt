@@ -9,10 +9,10 @@
 # are appended to file_level_static_vars but that list is merged into global_vars
 # only after the `if not extern_blocks and not file_constructors` early return.
 #
-# deepf2c:   FAIL (link: undefined reference to __m2_MOD_slu_info / _slu_factors)
+# alforce:   FAIL (link: undefined reference to __m2_MOD_slu_info / _slu_factors)
 # Fortran:   PASS (prints PASS)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -27,7 +27,7 @@ add_dependencies(all_fortran f2c_gap_module_var_symbol_missing_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — mod.f90 AND sub.f90 → C++) ──────────
 #    Both files are converted; the module is internal to the converted set.
-deepf2c_add_convert(gap_module_var_symbol_missing mod.f90 sub.f90)
+alforce_add_convert(gap_module_var_symbol_missing mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 native, mod.cpp + sub.cpp C++) ─────
 #    mod.f90 is fully replaced by its C++ translation (the current-cycle stem),

@@ -5,9 +5,9 @@ C
 C NASTRAN 场景 (D02-02-1A): POOL/SOF 文件 (unit 90) 由 C++ DSOPFF OPEN
 C (register_with_fortran_runtime), C++ DSWRIT 写入, Fortran DSREAD 读回.
 C 本案例复现其核心链:
-C   - gapopn.f (deepf2c 转换): OPEN 22 DIRECT UNFORMATTED RECL=64
+C   - gapopn.f (alforce 转换): OPEN 22 DIRECT UNFORMATTED RECL=64
 C     (对应 DSOPFF), STATUS='UNKNOWN'
-C   - writ.f  (deepf2c 转换): WRITE(22, REC=1..2) (对应 DSWRIT)
+C   - writ.f  (alforce 转换): WRITE(22, REC=1..2) (对应 DSWRIT)
 C   - rdr.f   (Fortran 编译): INQUIRE SIZE + READ(22, REC=1, IOSTAT=IS)
 C     (对应 DSREAD)
 C

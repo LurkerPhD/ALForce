@@ -14,7 +14,7 @@
 ! branches while every name-keyed / arg-count-keyed proxy fails.
 !
 ! Fortran:   PASS (prints 1)
-! deepf2c:   PASS (after this fix)
+! alforce:   PASS (after this fix)
 program gap_index_fstring_view_char_variant
   implicit none
   character(len=20) :: card

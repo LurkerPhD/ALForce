@@ -5,7 +5,7 @@ C SAVE variable whose name collides with a C library function:
 C   INTEGER TIMES
 C   SAVE TIMES
 C   DATA TIMES / 0 /
-C deepf2c emits  static f2c_integer times = 0;  → collides with the
+C alforce emits  static f2c_integer times = 0;  → collides with the
 C POSIX function 'clock_t times(struct tms*)' → 'times' redeclared as
 C different kind of entity.
 C

@@ -3,7 +3,7 @@
 # 赋值右值出现），复现 OFP3_STRE_NO_PCOMP.f90:
 #   USE MODEL_STUF, ONLY: ... ELMTYP ...
 #   IF (ETYPE(J) == ELMTYP(I)) THEN
-# deepf2c 对「仅在表达式中被读取、从未被赋值」的 module 数组变量发出 bare name
+# alforce 对「仅在表达式中被读取、从未被赋值」的 module 数组变量发出 bare name
 #   elmtyp(i)
 # 而 .h 里的 extern 声明是
 #   extern f2c::fstring<8> F2C_ABI_MODULE(gap_m, elmtyp)[];
@@ -12,10 +12,10 @@
 # mod.f90 stays native Fortran in the mixed build (mirrors MODEL_STUF.f03),
 # while sub.f90 is converted to C++ (mirrors OFP3_STRE_NO_PCOMP.f90).
 #
-# deepf2c:   FAIL (build: 'elmtyp' not declared in this scope)
+# alforce:   FAIL (build: 'elmtyp' not declared in this scope)
 # Fortran:   PASS (prints " MATCH")
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -32,7 +32,7 @@ add_dependencies(all_fortran f2c_gap_module_array_expr_bare_${FC_COMPILER})
 #    Both files are passed to the pipeline so the module symbol table is
 #    populated (mirrors MODEL_STUF.f03 + OFP3_STRE_NO_PCOMP.f90 being converted
 #    together).
-deepf2c_add_convert(gap_module_array_expr_bare mod.f90 sub.f90)
+alforce_add_convert(gap_module_array_expr_bare mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 #    mod.f90 stays native Fortran in the mixed build even though it is in the

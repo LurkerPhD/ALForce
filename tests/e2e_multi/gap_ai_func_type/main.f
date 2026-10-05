@@ -1,12 +1,12 @@
 C gap_ai_func_type — external function implicit type mismatch
 C Source: benchmarks/NASTRAN-95/source/mis/ai.f (function AI)
 C Prod cycle: ai  Failure: BUILD_FAIL
-C Root cause: deepf2c generates f2c_integer forward declarations
+C Root cause: alforce generates f2c_integer forward declarations
 C for external functions regardless of Fortran implicit typing
 C rules (I-N=INTEGER, A-H/O-Z=REAL). When the external function
 C definition returns f2c_real, the caller reads from the wrong
 C register (eax vs xmm0), producing garbage values.
-C Fortran: OK  deepf2c: DIFF (wrong output)
+C Fortran: OK  alforce: DIFF (wrong output)
       SUBROUTINE CALLER
       EXTERNAL FOO, BAR
       DIMENSION RESULT(2)

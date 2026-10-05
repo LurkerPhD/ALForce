@@ -18,10 +18,10 @@ C
 C 本案例用最小模式复现: ECPT(100) 通过组1 锚定 COMMON, 组2
 C (ECPT(71),DP(1)) 溢出声明大小。Fortran 中 ECPT(4) 与 SMALLV(1)
 C (COMMON 成员, 偏移 12) 是同一存储 → 打印 1.0 1.0 2.0;
-C deepf2c 生成的 C++ 中 ecpt 绑定独立缓冲 → smallv(1) 读 COMMON 为 0.
+C alforce 生成的 C++ 中 ecpt 绑定独立缓冲 → smallv(1) 读 COMMON 为 0.
 C
 C Fortran:   通过 (编译并运行, 输出 1.0 1.0 2.0)
-C deepf2c:   失败 (DIFF, C++ 输出 0.0 1.0 2.0)
+C alforce:   失败 (DIFF, C++ 输出 0.0 1.0 2.0)
       PROGRAM GAP_EQUIV_COMMON_ANCHOR_OVERFLOW
       DIMENSION ECPT(100), IECPT(100)
       DOUBLE PRECISION DP(16)

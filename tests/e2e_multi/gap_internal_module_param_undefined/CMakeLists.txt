@@ -11,10 +11,10 @@
 # undefined reference at link time, mirroring EXPAND_MASS_DOFS.cpp referencing
 # ZERO from CONSTANTS_1.
 #
-# deepf2c:   FAIL (build: undefined reference to `zero_')
+# alforce:   FAIL (build: undefined reference to `zero_')
 # Fortran:   PASS (prints PASS then 0.0)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -29,7 +29,7 @@ add_dependencies(all_fortran f2c_gap_internal_module_param_undefined_${FC_COMPIL
 
 # ── 2) Convert target (pipeline — mod.f90 AND sub.f90 → C++) ──────────
 #    Both files are passed to the pipeline, so the module is internal.
-deepf2c_add_convert(gap_internal_module_param_undefined mod.f90 sub.f90)
+alforce_add_convert(gap_internal_module_param_undefined mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 #    mod.f90 is compiled natively in the mixed build even though it is in the

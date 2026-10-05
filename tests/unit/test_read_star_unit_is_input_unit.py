@@ -11,7 +11,7 @@
 这是**真的从 stdin 要输入**的测试驱动（gfortran 下会等你敲 M、N）。
 
 **`*` 在两个位置含义不同**（F2018 12.5.6.2）：单元位置的 `*` 对**输入**语句
-表示 `INPUT_UNIT`，对**输出**语句表示 `OUTPUT_UNIT`。deepf2c 的运行期把这两个
+表示 `INPUT_UNIT`，对**输出**语句表示 `OUTPUT_UNIT`。alforce 的运行期把这两个
 单位命名为 `f2c::input_unit = 5` / `f2c::output_unit = 6`（`io.h:41`），
 `ISO_FORTRAN_ENV` 的 `INPUT_UNIT`/`OUTPUT_UNIT` 也映射到它们
 （`intrinsics.py`）—— 也就是说"权威"早就在，只是单元位置的 `*` 没去问它。
@@ -19,7 +19,7 @@
 实测（同一程序，stdin 给 `1 2 3`，三行对照）：
 
 ```
-源                     gfortran                deepf2c
+源                     gfortran                alforce
 READ(*,*) A    →   A=1（读 stdin）      A=0（读了 stdout，什么都没读到）
 READ *,  B     →   B=2（读 stdin）      B=0（另见：列表也被丢了，R53）
 READ(5,*) C    →   C=3（读 stdin）      C=1（正确）

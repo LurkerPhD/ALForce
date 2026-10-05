@@ -4,7 +4,7 @@ C uses SOLID/PLOAD as local variables, the generator skips their
 C declarations because they appear in _known_subroutines.
 C
 C ifort:     OK (both compiles and runs)
-C deepf2c:   FAIL (variable not declared / GOTO crosses init)
+C alforce:   FAIL (variable not declared / GOTO crosses init)
 
       SUBROUTINE SOLID(A, B, C)
       REAL A, B, C

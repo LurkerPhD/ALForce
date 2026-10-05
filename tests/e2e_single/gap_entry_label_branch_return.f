@@ -15,7 +15,7 @@ C from the main FUNCTION instead of the current ENTRY when the RETURN
 C sits inside a GO TO label branch that follows the ENTRY statement.
 C
 C Fortran:   OK (compile & run exit 0, stdout self-check)
-C deepf2c:   FAIL (BUILD_FAIL)
+C alforce:   FAIL (BUILD_FAIL)
       FUNCTION F1(N)
       INTEGER N, F1, F2
       IF (N .EQ. 1) GO TO 10

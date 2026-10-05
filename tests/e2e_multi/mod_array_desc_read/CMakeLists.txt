@@ -11,7 +11,7 @@
 # C++ executable (module storage defined by the Fortran compiler); sub.f90 is
 # the converted stem.  This is an expected-PASS test (diff = Fortran vs C++).
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -26,7 +26,7 @@ add_dependencies(all_fortran f2c_mod_array_desc_read_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — mod.f90 for type resolution only,
 #        sub.f90 → C++) ───────────────────────────────────────
-deepf2c_add_convert(mod_array_desc_read mod.f90 sub.f90)
+alforce_add_convert(mod_array_desc_read mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

@@ -10,7 +10,7 @@ C
 C     For     A = [10 20 30 40 50 60 70 80]
 C     gives   A = [10 10 20 30 40 50 70 80]
 C
-C     deepf2c lowers this to a plain forward element walk
+C     alforce lowers this to a plain forward element walk
 C     (``range_proxy::operator=(const range_proxy&)``):
 C
 C         int n = min(src._count, _count);
@@ -22,7 +22,7 @@ C     read, so the source is destroyed as it is consumed and the whole
 C     destination collapses to the first element:
 C
 C     Fortran: 10 10 20 30 40 50 70 80
-C     deepf2c: 10 10 10 10 10 10 70 80      (this test FAILs)
+C     alforce: 10 10 10 10 10 10 70 80      (this test FAILs)
 C
 C     The reverse direction (destination behind source) is equally wrong:
 C     correct [20 30 40 50 60 60 70 80], produced [20 30 40 50 60 60 ...]

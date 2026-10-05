@@ -1,6 +1,6 @@
       PROGRAM TEST_FIX
 C
-C     Minimal test for two fixed deepf2c issues:
+C     Minimal test for two fixed alforce issues:
 C
 C     Issue 1 — Computed GOTO targeting DO loop terminal label
 C       Without fix: generator emits 'goto label_N' but only

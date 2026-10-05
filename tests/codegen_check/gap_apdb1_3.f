@@ -3,7 +3,7 @@ C NEEDS_FNO_AUTOMATIC
 C CHECK: NOT static auto z = f2c::arr_view<f2c_r4, 1>(reinterpret_cast<f2c_r4*>(reinterpret_cast<char*>(core.data())
 C
 C gap_apdb1_3 — EQUIVALENCE view wrongly hoisted to file scope under
-C               --fno-automatic (deepf2c must NOT emit file-scope
+C               --fno-automatic (alforce must NOT emit file-scope
 C               'static auto z = ...core.data()...' — 'core' is a COMMON
 C               member bound only inside the function via F2C_COMMON).
 C Source: benchmarks/NASTRAN-95/source/mis/apdb1.f

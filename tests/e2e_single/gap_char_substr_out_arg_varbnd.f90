@@ -25,7 +25,7 @@
 !
 ! Fortran:   PASS (prints a line whose two 14-char fields hold the two
 !                  formatted values, 1.500000E+00 and 3.000000E+00)
-! deepf2c:   DIFF (LINE_BUF fields stay blank — writes lost)
+! alforce:   DIFF (LINE_BUF fields stay blank — writes lost)
 !
       PROGRAM GAP_CHAR_SUBSTR_OUT_ARG_VARBND
       IMPLICIT NONE

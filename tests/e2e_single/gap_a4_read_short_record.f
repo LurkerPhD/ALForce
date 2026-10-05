@@ -6,7 +6,7 @@ C   字段总宽度时，avail<=0 被强制设为 w，导致从 _record_buf 字�
 C   之后越界 memcpy 未初始化内存（栈指针垃圾）。Fortran 语义应为补空格
 C   (PAD='YES' 默认)，CARD 剩余字应为空格而非垃圾。
 C Fortran: 通过 (编译并运行，输出行尾为空格填充)
-C deepf2c: 失败 (DIFF，C++ 输出行尾为越界读出的垃圾字节)
+C alforce: 失败 (DIFF，C++ 输出行尾为越界读出的垃圾字节)
       PROGRAM GAP_A4_READ_SHORT
       INTEGER CARD(20)
       CHARACTER*80 LINE

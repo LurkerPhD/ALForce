@@ -1,11 +1,11 @@
 # gap_call_extra_args_variant — implicit-interface call with TWO surplus
-# actuals (no CHARACTER): deepf2c must pad the callee signature to the
+# actuals (no CHARACTER): alforce must pad the callee signature to the
 # global max ABI slots so the call compiles.
 # Source: benchmarks/MYSTRAN/Source/LK9/L91/WRITE_ELEM_STRAINS.f90
 # (same family as gap_call_extra_args).
 # main.f + callee.f are converted; driver.f stays Fortran.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f main.f callee.f)
 
@@ -17,7 +17,7 @@ set_target_properties(f2c_gap_call_extra_args_variant_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (main.f + callee.f → C++) ─
-deepf2c_add_convert(gap_call_extra_args_variant driver.f main.f callee.f)
+alforce_add_convert(gap_call_extra_args_variant driver.f main.f callee.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

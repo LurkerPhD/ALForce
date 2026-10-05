@@ -300,7 +300,7 @@ def et_verify_fortran_safe(ctx) -> str:
 
 @register
 def et_verify_fails(ctx) -> str:
-    """The gap test must FAIL on deepf2c; its Fortran reference must run."""
+    """The gap test must FAIL on alforce; its Fortran reference must run."""
     ok = True
     for fmt in sorted(ctx.et_tests):
         for tn, cp in sorted(ctx.et_tests[fmt].items()):
@@ -311,7 +311,7 @@ def et_verify_fails(ctx) -> str:
                 fails = verify.verify_test_fails(tn)
             if not gverify(fails, f'{fmt} test {tn} does not FAIL — '
                            f'invalid test case', PROJECT_ROOT,
-                           ok_msg=f'{fmt} test {tn} FAILs on deepf2c '
+                           ok_msg=f'{fmt} test {tn} FAILs on alforce '
                                   f'(expected) — valid gap test'):
                 ok = False
                 break

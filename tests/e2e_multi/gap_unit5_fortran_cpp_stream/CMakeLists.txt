@@ -13,7 +13,7 @@
 #   reader is C++, so a later Fortran READ(5) reads from the file start.
 #   All-Fortran build shares one gfortran stream → sequential offsets.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.f reader.f)
 
@@ -25,7 +25,7 @@ set_target_properties(f2c_gap_unit5_fortran_cpp_stream_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (f2c_convert.txt selects reader.f only) ──
-deepf2c_add_convert(gap_unit5_fortran_cpp_stream main.f reader.f)
+alforce_add_convert(gap_unit5_fortran_cpp_stream main.f reader.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

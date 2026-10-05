@@ -6,11 +6,11 @@
 !   BAR_SHAPE(1)%Col_1(1:8) = 'BAR     ';  BAR_SHAPE(1)%Col_2 = 2
 !   ...
 ! Prod cycle: LK1/L1A-BD/BD_PBARL.f90 (MYSTRAN)  Failure: CPP_BUILD_FAIL
-!   When the stem is forced to C++ (single-stem attribution check), deepf2c
+!   When the stem is forced to C++ (single-stem attribution check), alforce
 !   emits f2c::fstring<8>.slice(f2c::range{1,8}) = '...', but the runtime
 !   fstring has no `slice` member — the C++ fails to compile.
 !   Fortran: 通过 (编译并运行, exit 0, stdout 自检 OK)
-!   deepf2c: 失败 (CPP_BUILD_FAIL — fstring 缺 slice 方法)
+!   alforce: 失败 (CPP_BUILD_FAIL — fstring 缺 slice 方法)
 !
       PROGRAM GAPDERIVEDCHARSUBSTR
       IMPLICIT NONE

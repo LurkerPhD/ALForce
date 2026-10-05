@@ -10,7 +10,7 @@
 ! 根因修复才能通过。
 !
 ! Fortran:   应通过 (编译并运行, 自检 PASS)
-! deepf2c:   修复前编译失败 (初始化赋值在宿主数组声明之前, lambda
+! alforce:   修复前编译失败 (初始化赋值在宿主数组声明之前, lambda
 !            引用未声明变量)
       PROGRAM GAP_CONTAINS_HOST_LOCAL_CHAR_EXPR_INIT
       REAL :: X = 1.0 / 3.0

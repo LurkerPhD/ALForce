@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-// deepf2c runtime — Fortran String Type
+// alforce runtime — Fortran String Type
 //
 // Fortran CHARACTER differs from C strings in fundamental ways:
 //   1. Fixed-length: CHARACTER*10 always occupies 10 bytes
@@ -412,7 +412,7 @@ public:
     // Implicit conversion to const char* (for passing to C functions)
     operator const char*() const { return data_; }
 
-    // Implicit conversion to void* (for deepf2c void* ABI, works for const too)
+    // Implicit conversion to void* (for alforce void* ABI, works for const too)
     operator void*() const { return const_cast<char*>(data_); }
 
     // Bracket subscript (0-based, for generated code compatibility)
@@ -1362,7 +1362,7 @@ inline fstring_view& fstring_view::operator=(const fstring_dyn& rhs) {
 //   gfortran -O1+ : {size_t len; void* data;}  16B — the emitted symbol
 //              pair __m_MOD_p (data) / _F.m_MOD_p (len) carries LEN first
 //              in optimized builds (verified: -O0 puts data first, -O1+
-//              puts len first — deepf2c targets the optimized-build layout,
+//              puts len first — alforce targets the optimized-build layout,
 //              matching production and test builds).  ALLOCATE sets both
 //              fields; DEALLOCATE nulls ``data`` (and, depending on the
 //              gfortran code path, may also clear ``len`` — verified both

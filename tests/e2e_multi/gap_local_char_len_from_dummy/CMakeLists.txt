@@ -120,8 +120,8 @@ add_dependencies(all_fortran  f2c_gap_local_char_len_from_dummy_${FC_COMPILER})
 add_dependencies(all_cpp      f2c_gap_local_char_len_from_dummy_cpp)
 
 # ── 3) Convert target (pipeline) ──────────────────────────────
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(gap_local_char_len_from_dummy ${FORT_SRCS})
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(gap_local_char_len_from_dummy ${FORT_SRCS})
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
 set(_int8_flag "")

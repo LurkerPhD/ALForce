@@ -1,5 +1,5 @@
 {
-  "comment": "Reference-LAPACK Fortran-to-C++ project config (deepf2c benchmark corpus). The compile database is the authority on members, trees and flags; nothing here restates it.",
+  "comment": "Reference-LAPACK Fortran-to-C++ project config (alforce benchmark corpus). The compile database is the authority on members, trees and flags; nothing here restates it.",
   "tree_root": "build_lapack",
   "protocol": "build_lapack/protocol_fortran.json",
   "binary_name": "lapack",

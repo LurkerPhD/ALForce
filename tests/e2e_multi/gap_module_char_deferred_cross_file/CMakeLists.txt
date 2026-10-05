@@ -3,19 +3,19 @@
 # ALLOCATE(CHARACTER(LEN(x)) :: var)'d from another file
 # (COUNTER_INIT_M), mirroring MYSTRAN Modules/SCONTR.f03 + UTIL/COUNTER_INIT.f90.
 #
-# deepf2c lowers the module-level CHARACTER(:), ALLOCATABLE to
+# alforce lowers the module-level CHARACTER(:), ALLOCATABLE to
 # f2c::fstring<1> (deferred flag lost on the module-variable path), so the
 # consumer's ALLOCATE lowering `counter_prefix.resize(f2c::len(prefix))`
 # fails to compile: 'class f2c::fstring<1>' has no member named 'resize'.
 #
 # Fortran:   PASS (prints 5 HELLO)
-# deepf2c:   FAIL (C++ build fails in counter_init_m.cpp)
+# alforce:   FAIL (C++ build fails in counter_init_m.cpp)
 #
 # All three files are converted to C++ (full-project conversion mode), the
 # same as the MYSTRAN edd pipeline converts SCONTR.f03 + COUNTER_INIT.f90
 # together; the cross-file USE path applies.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS scontr_m.f90 counter_init_m.f90 driver_m.f90)
 
@@ -29,7 +29,7 @@ set_target_properties(f2c_gap_module_char_deferred_cross_file_${FC_COMPILER} PRO
 add_dependencies(all_fortran f2c_gap_module_char_deferred_cross_file_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — ALL files → C++) ─────────────
-deepf2c_add_convert(gap_module_char_deferred_cross_file
+alforce_add_convert(gap_module_char_deferred_cross_file
     scontr_m.f90 counter_init_m.f90 driver_m.f90)
 
 # ── 3) C++ executable (all .cpp) ───────────────────────────────

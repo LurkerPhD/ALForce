@@ -1,6 +1,6 @@
 ! sub.f90 — mirrors EIG_LANCZOS_ARPACK.f03's NCV determination loop.
 !
-! Root cause: a bare `use m_iount` (no ONLY list) makes deepf2c's external-
+! Root cause: a bare `use m_iount` (no ONLY list) makes alforce's external-
 ! module resolution import EVERY module member including PRIVATE ones
 ! (src/passes/module_use_pass.py `_use_imports_name` returns True for a bare
 ! USE and `_collect_external_module_vars` never filters PRIVATE visibility).

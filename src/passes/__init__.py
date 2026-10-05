@@ -1,5 +1,5 @@
 """
-DeepF2C compiler passes.
+ALForce compiler passes.
 
 Each pass is a self-contained transformation in the lowering pipeline:
 

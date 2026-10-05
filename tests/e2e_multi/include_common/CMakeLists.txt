@@ -23,8 +23,8 @@ set_target_properties(f2c_include_common_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_include_common_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline) ──────────────────────────────
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(include_common ${FORT_SRCS})
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(include_common ${FORT_SRCS})
 
 # ── 3) C++ executable (converted C++) ─────────────────────────
 set(GENERATED_CPP "")

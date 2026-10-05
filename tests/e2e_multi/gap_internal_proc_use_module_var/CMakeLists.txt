@@ -8,10 +8,10 @@
 # internal subroutine `bar` emits a bare `ndofl = ndofl + 1;`, which g++
 # rejects.
 #
-# deepf2c:   FAIL (build: 'ndofl' was not declared in this scope)
+# alforce:   FAIL (build: 'ndofl' was not declared in this scope)
 # Fortran:   PASS (prints ndofl= 16)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub_foo.f90 mymod.f90)
 
@@ -25,7 +25,7 @@ set_target_properties(f2c_gap_internal_proc_use_module_var_${FC_COMPILER} PROPER
 add_dependencies(all_fortran f2c_gap_internal_proc_use_module_var_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub_foo.f90 → C++) ──────
-deepf2c_add_convert(gap_internal_proc_use_module_var sub_foo.f90)
+alforce_add_convert(gap_internal_proc_use_module_var sub_foo.f90)
 
 # ── 3) C++ executable (driver.f90 + mymod.f90 native, sub_foo.cpp C++) ─
 # mymod.f90 is compiled into both targets → each writes its own .mod, so the

@@ -6,7 +6,7 @@
 !    error on a local f2c::arr lowers to `be1.col(k, f2c::range{1, 0})`
 !    which also fails to compile)
 ! Fortran:   passes (compiles and runs, exit 0, self-check prints OK)
-! deepf2c:   fails (generated C++ does not compile)
+! alforce:   fails (generated C++ does not compile)
 !
 ! Root cause: the assignment-target array subscript parser
 ! (_parse_expression_list) merges a comma-separated scalar+range pair

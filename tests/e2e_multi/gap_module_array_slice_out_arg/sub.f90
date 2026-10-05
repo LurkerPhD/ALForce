@@ -2,7 +2,7 @@
 ! USE-imported external-module explicit-shape array as an INTENT(OUT) argument
 ! (mirrors MITC_INITIALIZE's ``CALL MATMULT_FFF(..., DIRECTOR(:,GP))``).
 !
-! deepf2c lowers DIRECTOR(:,GP) to f2c::raw_array_slice (owning copy) and
+! alforce lowers DIRECTOR(:,GP) to f2c::raw_array_slice (owning copy) and
 ! f2c_arg passes the copy's data() — the callee's writes land in the
 ! temporary and are lost when the expression ends, so the module array is
 ! never updated.

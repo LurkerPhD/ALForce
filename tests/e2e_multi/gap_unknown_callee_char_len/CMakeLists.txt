@@ -14,7 +14,7 @@
 # File B is an empty subroutine that sorts after file A so B's unit becomes
 # the stale _current_unit.  Both files must be converted.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f gap_unknown_callee_char_len_a.f gap_unknown_callee_char_len_b.f)
 
@@ -26,7 +26,7 @@ set_target_properties(f2c_gap_unknown_callee_char_len_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline — both files, A first, B last) ─
-deepf2c_add_convert(gap_unknown_callee_char_len
+alforce_add_convert(gap_unknown_callee_char_len
     gap_unknown_callee_char_len_a.f gap_unknown_callee_char_len_b.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)

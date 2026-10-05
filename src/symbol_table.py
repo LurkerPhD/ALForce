@@ -1,5 +1,5 @@
 """
-Program-unit scoped symbol table for deepf2c.
+Program-unit scoped symbol table for alforce.
 
 Fortran variables are program-unit scoped: a variable declared inside one
 subroutine/function/program is invisible to (and must not affect) another

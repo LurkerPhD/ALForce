@@ -6,12 +6,12 @@
 !
 ! Root cause: an INTEGER kind parameter imported via
 !   "USE <module>, ONLY: <K>" is not resolved inside a "REAL(<K>)"
-!   type declaration.  deepf2c silently downgrades REAL(K) to the
+!   type declaration.  alforce silently downgrades REAL(K) to the
 !   default f2c_real (float, 4 bytes) instead of f2c_r8 (double,
 !   8 bytes), so 8-byte precision is lost and numerical results differ.
 !
 ! Fortran:   PASS (X keeps double precision -> prints PASS)
-! deepf2c:   FAIL (DIFF - X truncated to float -> prints FAIL)
+! alforce:   FAIL (DIFF - X truncated to float -> prints FAIL)
       MODULE GAP_KIND
         IMPLICIT NONE
         INTEGER, PARAMETER :: DOUBLE = 8

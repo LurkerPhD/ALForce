@@ -23,7 +23,7 @@
 #   f2c_gap_read_ahead_backspace_cpp  — nextc_sim.f90 -> C++,
 #        driver.f90 + readline.f90 stay native Fortran
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 readline.f90 nextc_sim.f90)
 
@@ -60,7 +60,7 @@ set_target_properties(f2c_gap_read_ahead_backspace_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target ────────────────────────────────────────
-deepf2c_add_convert(gap_read_ahead_backspace driver.f90 readline.f90 nextc_sim.f90)
+alforce_add_convert(gap_read_ahead_backspace driver.f90 readline.f90 nextc_sim.f90)
 
 # ── 3) C++ executable (driver.f90 + readline.f90 Fortran, nextc_sim.cpp C++) ──
 set(GENERATED_CPP

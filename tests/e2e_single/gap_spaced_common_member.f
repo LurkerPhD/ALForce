@@ -3,7 +3,7 @@ C EDD cycle: drod  failure: BUILD_FAIL (bisect 20260805)
 C
 C Fixed-form Fortran ignores spaces: 'ALPHA S' == 'ALPHAS', 'T SUB 0'
 C == 'TSUB0'.  Two COMMON blocks in one unit declare members with
-C embedded spaces; deepf2c splits them into separate identifiers
+C embedded spaces; alforce splits them into separate identifiers
 C (alpha, s, t, sub0), which collide with the real members ALPHA /
 C T SUB 0 of the other COMMON → redeclaration of 'f2c::common_ref'
 C inside one function (drod.cpp: alpha/t/sub0 declared twice).

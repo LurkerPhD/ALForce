@@ -18,7 +18,7 @@ C _sync_fortran_stdout()), corrupting the STIME header so LINK 5 aborted
 C with ERROR 908 and the whole eigenvalue run stopped.
 C
 C Fortran:   PASS (compiles and runs)
-C deepf2c:   FAIL (DIFF — T69 rendered as literal, no column alignment)
+C alforce:   FAIL (DIFF — T69 rendered as literal, no column alignment)
       PROGRAM GAP_T_EDIT_DESCRIPTOR
       WRITE(*,101) 4, 'WRITE EIGENVALUE DATA FROM PRIOR LINK', 10, 56, 2, 750
   101 FORMAT(1X,I2,'/',A,T69,I2,':',I2,':',I2,'.',I3)

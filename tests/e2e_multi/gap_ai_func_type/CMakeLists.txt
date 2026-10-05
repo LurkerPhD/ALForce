@@ -1,4 +1,4 @@
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f main.f stubs.f)
 
@@ -8,7 +8,7 @@ set_target_properties(f2c_gap_ai_func_type_${FC_COMPILER} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
 )
 
-deepf2c_add_convert(gap_ai_func_type main.f stubs.f)
+alforce_add_convert(gap_ai_func_type main.f stubs.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

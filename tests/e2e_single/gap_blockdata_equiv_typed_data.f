@@ -12,7 +12,7 @@ C       两种位模式 -> 读 /PLTDAT/ 的 plot 模块得到错误值 (plotbd.f
 C       DATA(7,1) 本应为 ~0 次正规浮点, C++ 为 64.0 -> plot 输出 DIFF).
 C
 C Fortran:   通过 (NPENS(1,1)=64, DATA(7,1)=8.9683102E-44)
-C deepf2c:   失败 (C++ 写 64.0f, DATA(7,1)=64.0 -> DIFF)
+C alforce:   失败 (C++ 写 64.0f, DATA(7,1)=64.0 -> DIFF)
       BLOCK DATA BLKD
       INTEGER NPENS(20,2)
       REAL DATA(20,2)

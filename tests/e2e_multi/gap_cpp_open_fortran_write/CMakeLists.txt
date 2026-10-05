@@ -6,7 +6,7 @@
 # not know the unit — the connection is owned by the C++ UnitManager,
 # not the Fortran runtime.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f gapopn.f)
 
@@ -18,7 +18,7 @@ set_target_properties(f2c_gap_cpp_open_fortran_write_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline — gapopn.f) ─
-deepf2c_add_convert(gap_cpp_open_fortran_write gapopn.f)
+alforce_add_convert(gap_cpp_open_fortran_write gapopn.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

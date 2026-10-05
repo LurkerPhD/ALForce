@@ -1,12 +1,12 @@
 C gap_wh_amgb1b.f — Regression test for complex**integer exponentiation:
-C   Fortran uses binary exponentiation for COMPLEX**INTEGER; deepf2c must
+C   Fortran uses binary exponentiation for COMPLEX**INTEGER; alforce must
 C   match this numerically.
 C
 C Extracted from: benchmarks/NASTRAN-95/source/mis/amgb1b.f
 C Original: convergence loops compute CN(L)**JK where JK is INTEGER.
 C
 C ifort:     OK (compile & run)
-C deepf2c:   PASS (after fix — binary exponentiation in pow)
+C alforce:   PASS (after fix — binary exponentiation in pow)
 C
       PROGRAM GAP_WH_AMGB1B
       COMPLEX CN, ST, ST2

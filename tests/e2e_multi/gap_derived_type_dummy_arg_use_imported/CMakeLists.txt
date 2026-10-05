@@ -1,4 +1,4 @@
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 # gap_derived_type_dummy_arg_use_imported — derived-type DUMMY argument whose
 # type is USE-imported from another module.  types.f90 (defines output_targets)
@@ -20,7 +20,7 @@ set_target_properties(f2c_gap_derived_type_dummy_arg_use_imported_${FC_COMPILER}
 add_dependencies(all_fortran f2c_gap_derived_type_dummy_arg_use_imported_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — types.f90 + sub.f90 → C++) ──
-deepf2c_add_convert(gap_derived_type_dummy_arg_use_imported types.f90 sub.f90)
+alforce_add_convert(gap_derived_type_dummy_arg_use_imported types.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 native, sub.cpp C++) ─────────
 #    compute_targets_mod is defined in sub.f90, which is converted to C++ and

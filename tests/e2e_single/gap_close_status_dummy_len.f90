@@ -1,8 +1,8 @@
 ! Pattern: CLOSE(UNIT, STATUS=<CHARACTER(LEN=*) dummy arg>, IOSTAT=...)
 ! - the STATUS specifier is a CHARACTER(LEN=*) assumed-length dummy
-!   argument, which deepf2c maps to f2c::fstring_view.
+!   argument, which alforce maps to f2c::fstring_view.
 ! gfortran:  OK (close_stat='DELETE' deletes the file, prints FILE DELETED)
-! deepf2c:   BUILD_FAIL (emits f2c::close(unit).status(close_stat) but
+! alforce:   BUILD_FAIL (emits f2c::close(unit).status(close_stat) but
 !            f2c::close_builder::status() has no fstring_view overload -
 !            only const char* and fstring<N>)
 SUBROUTINE CLOSE_IT(UNIT, CLOSE_STAT, IOCHK)

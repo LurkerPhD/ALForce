@@ -13,7 +13,7 @@
 
 ## 2. Runtime I/O System
 
-DeepF2C runtime provides:
+ALForce runtime provides:
 - `f2c::fopen()` / `f2c::fclose()` — file management
 - `f2c::write()` / `f2c::read()` — formatted/list-directed I/O
 - `f2c::fwrite()` / `f2c::fread()` — unformatted/binary I/O

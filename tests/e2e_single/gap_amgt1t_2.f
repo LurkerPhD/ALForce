@@ -2,7 +2,7 @@ C gap_amgt1t_2.f -- source: benchmarks/NASTRAN-95/source/mis/amgt1t.f
 C production cycle: amgt1t   failure: BUILD_FAIL
 C NEEDS_FNO_AUTOMATIC
 C
-C Root cause: with -fno-automatic deepf2c hoists every local variable to
+C Root cause: with -fno-automatic alforce hoists every local variable to
 C file scope as `static`.  A Fortran IMPLICIT-INTEGER variable named J1
 C (same pattern as mis/alg04.f, which fails in the same build) becomes
 C   static f2c_integer j1 = {};

@@ -9,7 +9,7 @@ C          Instead, inline extern emitted inside first IF block,
 C          scoped to {} — second IF block can't see it.
 C
 C Correct: emit #include "callee.h" (not inline extern inside braces).
-C ifort: OK / deepf2c: FAIL (foo_entry_ not declared in 2nd IF block)
+C ifort: OK / alforce: FAIL (foo_entry_ not declared in 2nd IF block)
       SUBROUTINE FOO(A, B, C)
       REAL A, B, C
       PRINT *, 'FOO:', A, B, C

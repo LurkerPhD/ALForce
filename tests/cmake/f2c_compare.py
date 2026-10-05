@@ -51,7 +51,7 @@ def compare(fort: str, cpp: str) -> bool:
     return fl == cl
 
 def main():
-    p = argparse.ArgumentParser(description="DeepF2C diff runner")
+    p = argparse.ArgumentParser(description="ALForce diff runner")
     p.add_argument("--fortran", required=True)
     p.add_argument("--cpp", required=True)
     p.add_argument("--name", required=True)

@@ -9,10 +9,10 @@
 # "no match for operator=" — mirroring ELMDAT2.f90 `DT = ZERO` / `PRESS = ZERO`
 # where DT, PRESS come from MODEL_STUF.
 #
-# deepf2c:   FAIL (build: no match for operator= fortran_array<double,2> = double)
+# alforce:   FAIL (build: no match for operator= fortran_array<double,2> = double)
 # Fortran:   PASS (prints PASS)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -26,7 +26,7 @@ set_target_properties(f2c_gap_module_array_scalar_assign_${FC_COMPILER} PROPERTI
 add_dependencies(all_fortran f2c_gap_module_array_scalar_assign_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub.f90 → C++) ──────────
-deepf2c_add_convert(gap_module_array_scalar_assign sub.f90)
+alforce_add_convert(gap_module_array_scalar_assign sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 # mod.f90 is compiled into both targets → each writes its own .mod, so the

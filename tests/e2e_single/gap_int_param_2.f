@@ -1,7 +1,7 @@
 C     Test: subroutine parameter named INT → C++ keyword collision
 C     Extracted from: benchmarks/NASTRAN-95/source/mis/a82int.f
 C
-C     Bug: deepf2c generates `f2c_integer& int = ...` (raw `int`) in
+C     Bug: alforce generates `f2c_integer& int = ...` (raw `int`) in
 C     the parameter declaration, but `int_` (via _safe_ident()) in the
 C     function body.  This causes a compile error because `int` is a
 C     C++ keyword.

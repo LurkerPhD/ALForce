@@ -15,7 +15,7 @@
 ! neither includes that header nor re-emits the struct, so the bare type name is
 ! undeclared → C++ compile error.
 !
-! deepf2c:   FAIL (build: 'output_targets' does not name a type)
+! alforce:   FAIL (build: 'output_targets' does not name a type)
 ! Fortran:   PASS (prints F T)
 module types_mod
   implicit none

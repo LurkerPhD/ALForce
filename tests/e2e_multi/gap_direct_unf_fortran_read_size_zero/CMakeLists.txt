@@ -3,9 +3,9 @@
 #
 # NASTRAN 场景: SOF 文件 (unit 90) 由 C++ DSOPFF 打开, C++ DSWRIT 写入,
 # Fortran DSREAD 读回. 本案例复现其核心链:
-#   - gapopn.f (deepf2c 转换): OPEN unit 22 DIRECT UNFORMATTED RECL=64
+#   - gapopn.f (alforce 转换): OPEN unit 22 DIRECT UNFORMATTED RECL=64
 #     (对应 DSOPFF)
-#   - writ.f  (deepf2c 转换): WRITE(22, REC=1..2) (对应 DSWRIT)
+#   - writ.f  (alforce 转换): WRITE(22, REC=1..2) (对应 DSWRIT)
 #   - rdr.f   (Fortran 编译): INQUIRE SIZE + READ(22, REC=1, IOSTAT=IS)
 #     (对应 DSREAD)
 #
@@ -15,7 +15,7 @@
 #                  Fortran READ 读不到 C++ 写入的记录 → IOSTAT=5002
 #                  (与 NASTRAN 'STATUS= 5002' 逐字一致)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f gapopn.f writ.f rdr.f)
 
@@ -27,7 +27,7 @@ set_target_properties(f2c_gap_direct_unf_fortran_read_size_zero_${FC_COMPILER} P
 )
 
 # ── 2) Convert targets (pipeline — gapopn.f + writ.f) ─
-deepf2c_add_convert(gap_direct_unf_fortran_read_size_zero gapopn.f rdr.f writ.f)
+alforce_add_convert(gap_direct_unf_fortran_read_size_zero gapopn.f rdr.f writ.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

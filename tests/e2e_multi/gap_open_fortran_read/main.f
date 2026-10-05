@@ -1,7 +1,7 @@
 C gap_open_fortran_read.f — Source: benchmarks/NASTRAN-95/source/mds/nasopn.f
 C Prod cycle: mds/nasopn   Failure: DIFF
 C
-C Gap: deepf2c 生成的 C++ 代码用 f2c::open(unit) 打开文件后,
+C Gap: alforce 生成的 C++ 代码用 f2c::open(unit) 打开文件后,
 C     若后续由 Fortran 编译的代码 READ 同一 unit, 会失败。
 C     根因: unit_manager.h 的 register_with_fortran_runtime 传给
 C     _gfortran_st_open 的 flags 使用了错误的 IOPARM 位定义

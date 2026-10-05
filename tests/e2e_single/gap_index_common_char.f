@@ -4,7 +4,7 @@ C
 C INDEX intrinsic on a COMMON-block CHARACTER variable:
 C   COMMON /XX/ MCHNAM(2)     ! CHARACTER*8 stored via COMMON
 C   NCMNAM = INDEX(MCHNAM,' ') - 1
-C deepf2c emits  f2c::index(mchnam, " ")  where mchnam is
+C alforce emits  f2c::index(mchnam, " ")  where mchnam is
 C common_ref<f2c::fstring<11>> → 'no matching function for call to
 C index(f2c::common_ref<f2c::fstring<11> >&, const char [2])'.
 C

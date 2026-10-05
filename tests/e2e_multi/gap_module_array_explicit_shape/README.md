@@ -2,7 +2,7 @@
 
 跨文件测试：转换后的 PROGRAM 把 USE 导入的、来自**跨文件模块**的 ALLOCATABLE
 （deferred-shape）数组作为**整数组实际参数**传给显式形状（explicit-shape）dummy
-时，deepf2c 把实参降低为 `&F2C_ABI_MODULE(mod, arr)`（**descriptor 地址**），
+时，alforce 把实参降低为 `&F2C_ABI_MODULE(mod, arr)`（**descriptor 地址**），
 而 callee 期望的是**裸 data 指针** → callee 把内容写进 descriptor 前 8 字节
 （data 指针 + offset 被两个 int32 覆盖）→ 后续读取数组元素解引用垃圾指针 →
 **SIGSEGV（CRASHED）**。
@@ -51,5 +51,5 @@ descriptor → `__sparse_matrices_MOD_i_kmsm.data` 变成 `0x0000000300000001` �
 ## 验证
 
 - Fortran: `GAP_SELFCHECK_PASS`（exit 0）。
-- deepf2c: 生成 `&F2C_ABI_MODULE(mod_sparse_m, i_a)`（descriptor 地址）→
+- alforce: 生成 `&F2C_ABI_MODULE(mod_sparse_m, i_a)`（descriptor 地址）→
   混合构建运行时 CRASHED（与 EB-GUYAN-03-LANCZOS 同型）。

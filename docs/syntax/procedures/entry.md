@@ -91,5 +91,5 @@ variable must accommodate all types (union or void*).
 Exit from ENTRY body must jump to the function epilogue, not the `return` statement.
 
 ### ENTRY Label Conflicts
-When gfortran and ifort use different naming for entry dispatch labels, deepf2c must
+When gfortran and ifort use different naming for entry dispatch labels, alforce must
 match the target compiler ABI.

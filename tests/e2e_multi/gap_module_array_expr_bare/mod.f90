@@ -20,7 +20,7 @@
 ! NUM_SEi(I)（被赋值）正确、ELMTYP(I)（仅被读取）错误。
 !
 ! Fortran:   PASS（打印 MATCH）
-! deepf2c:   FAIL（build: 'elmtyp' not declared in this scope）
+! alforce:   FAIL（build: 'elmtyp' not declared in this scope）
 MODULE GAP_M
   IMPLICIT NONE
   CHARACTER(LEN=8) :: ELMTYP(3) = (/'BAR     ','BEAM    ','BUSH    '/)

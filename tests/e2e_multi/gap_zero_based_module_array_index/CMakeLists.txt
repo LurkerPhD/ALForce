@@ -10,10 +10,10 @@
 # (1-based folding), reading ibit[5]=32 instead of IBIT(6)=64.
 #   → IAND(64, IBIT(6)) = 0, prints ZERO instead of POSITIVE.
 #
-# deepf2c:   FAIL (DIFF: R=0 / ZERO vs R=64 / POSITIVE)
+# alforce:   FAIL (DIFF: R=0 / ZERO vs R=64 / POSITIVE)
 # Fortran:   PASS (prints R= 64 / POSITIVE)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -28,7 +28,7 @@ add_dependencies(all_fortran f2c_gap_zero_based_module_array_index_${FC_COMPILER
 
 # ── 2) Convert target (pipeline — mod.f90 + sub.f90 → C++) ──
 #    Both files are passed to the pipeline, so the module is internal.
-deepf2c_add_convert(gap_zero_based_module_array_index mod.f90 sub.f90)
+alforce_add_convert(gap_zero_based_module_array_index mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 #    mod.f90 is compiled natively in the mixed build even though it is in

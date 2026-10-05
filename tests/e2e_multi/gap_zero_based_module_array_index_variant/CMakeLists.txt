@@ -11,10 +11,10 @@
 # that handles only the first (0-based) dim, or defaults every dim to 1,
 # reads the wrong element (e.g. grid[5] = GRID(1,-1) = -1) → DIFF.
 #
-# deepf2c:   fixed — R= 101 / POSITIVE (was DIFF under a first-dim-only fix)
+# alforce:   fixed — R= 101 / POSITIVE (was DIFF under a first-dim-only fix)
 # Fortran:   PASS (prints R= 101 / POSITIVE)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -29,7 +29,7 @@ add_dependencies(all_fortran f2c_gap_zero_based_module_array_index_variant_${FC_
 
 # ── 2) Convert target (pipeline — mod.f90 + sub.f90 → C++) ──
 #    Both files are passed to the pipeline, so the module is internal.
-deepf2c_add_convert(gap_zero_based_module_array_index_variant mod.f90 sub.f90)
+alforce_add_convert(gap_zero_based_module_array_index_variant mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 #    mod.f90 is compiled natively in the mixed build even though it is in

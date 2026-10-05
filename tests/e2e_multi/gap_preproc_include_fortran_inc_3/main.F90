@@ -7,7 +7,7 @@
 ! 与 gap_preproc_include_fortran_inc（同目录双引号）和
 ! gap_preproc_include_fortran_inc_2（同目录尖括号，step2_preproc 修复后在
 ! 预处理期解析展开）不同：本案例的 .inc 位于源文件所在目录之外的 INCLUDE
-! 子目录，deepf2c pipeline 的 --include-dir（tests、tests/e2e_single、
+! 子目录，alforce pipeline 的 --include-dir（tests、tests/e2e_single、
 ! tests/include）与源文件目录均不含它，因此 #include 无法在预处理期解析，
 ! 被逐字透传进生成的 C++ 并降级为一个隐式 MAIN__ 单元；g++ 随后把 Fortran
 ! 语法的 .inc 当 C++ 编译，在 WRITE(IUNIT,'(A)') '' 处报

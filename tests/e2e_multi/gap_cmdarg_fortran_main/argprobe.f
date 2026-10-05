@@ -11,7 +11,7 @@ C READ_INPUT_FILE_NAME fell into the interactive filename prompt and
 C hung (benchmark TIMEOUT).
 C
 C Fortran:    PASS (GET_COMMAND_ARGUMENT(0) returns non-empty program name)
-C deepf2c:    FAIL (DIFF: C++ sees an empty command line)
+C alforce:    FAIL (DIFF: C++ sees an empty command line)
       SUBROUTINE ARGPROBE ( FILNAM, NC )
 
       IMPLICIT NONE

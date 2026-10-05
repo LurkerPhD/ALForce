@@ -8,7 +8,7 @@
 ! Fortran semantics: the leading & of the continuation line is a
 ! continuation marker, NOT part of the character literal, so the
 ! header prints '...GENERALIZED' followed by blanks.
-! deepf2c lexer (_tokenize_free_format) uses if/elif: when a line has
+! alforce lexer (_tokenize_free_format) uses if/elif: when a line has
 ! BOTH a leading and a trailing &, the leading & is kept in the
 ! string, so the generated C++ prints '...GENERALIZED&' (DIFF).
       WRITE(*,100)

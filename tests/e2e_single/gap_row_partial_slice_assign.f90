@@ -6,7 +6,7 @@
 !    displacements because the bending B-matrix rotational-DOF columns
 !    are never transformed and the result lands in the wrong columns)
 ! Fortran:   passes (compiles and runs, exit 0, self-check prints OK)
-! deepf2c:   fails (generated C++ writes the matmul result into
+! alforce:   fails (generated C++ writes the matmul result into
 !            columns 1..3 instead of K+4..K+6 -> DIFF)
 !
 ! Root cause: a 2D array partial-row-section write `a(i, lo:hi) = rhs`

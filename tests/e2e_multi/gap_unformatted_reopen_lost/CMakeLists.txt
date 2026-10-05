@@ -17,7 +17,7 @@
 # 纯 Fortran: 两次写入正常 → READ_BACK 读到 999,111 → PASS
 # 混合:       第二次 C++ 写入丢失 → READ_BACK 读 record2 EOF → FAIL → DIFF
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f write_l1m.f file_close.f file_io.f)
 
@@ -29,7 +29,7 @@ set_target_properties(f2c_gap_unformatted_reopen_lost_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert targets (pipeline — write_l1m.f + file_close.f) ─
-deepf2c_add_convert(gap_unformatted_reopen_lost write_l1m.f file_close.f)
+alforce_add_convert(gap_unformatted_reopen_lost write_l1m.f file_close.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

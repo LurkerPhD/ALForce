@@ -5,7 +5,7 @@ C crossing the inline declaration → "goto skips initialization" error.
 C This only happens for has-params ENTRY where backward-GOTO scan
 C retrocedes _shared_start to include the for loop in shared body.
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL — goto skips initialization)
+C alforce:   FAIL (BUILD_FAIL — goto skips initialization)
       PROGRAM GAP_WH_FRRD1D
       CALL WORK(5)
       END

@@ -1,11 +1,11 @@
 # gap_call_extra_args — implicit-interface call with more actuals than
-# formals: deepf2c does not truncate the actual list, so the generated
+# formals: alforce does not truncate the actual list, so the generated
 # caller passes one extra pointer arg vs the callee's declared signature.
 # Source: benchmarks/MYSTRAN/Source/LK9/L91/WRITE_ELEM_STRAINS.f90
 # Prod cycle: WRITE_ELEM_STRAINS  Failure: BUILD_FAIL
 # main.f + callee.f are converted; driver.f stays Fortran.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f main.f callee.f)
 
@@ -17,7 +17,7 @@ set_target_properties(f2c_gap_call_extra_args_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (main.f + callee.f → C++) ─
-deepf2c_add_convert(gap_call_extra_args driver.f main.f callee.f)
+alforce_add_convert(gap_call_extra_args driver.f main.f callee.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

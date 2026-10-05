@@ -4,7 +4,7 @@
 !
 ! 生产周期: BD_MAT8  失败: BUILD_FAIL (baseline)
 ! Fortran (-fno-automatic): 通过, COUNTER 依次为 6, 7, 8 (SAVE 递增)
-! deepf2c: 生成的 C++ 编译错误 'e1'/'e2'/'nu12' was not declared in this
+! alforce: 生成的 C++ 编译错误 'e1'/'e2'/'nu12' was not declared in this
 !          scope —— CONTAINS lambda 被插到了宿主局部声明之前。
 !
 ! 根因链 (两个既有缺陷叠加, 本算例同时覆盖):

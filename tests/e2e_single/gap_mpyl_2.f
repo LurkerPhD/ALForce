@@ -1,7 +1,7 @@
 C gap_wh_mpyl_2.f — Source: benchmarks/NASTRAN-95/source/mis/mpyl.f
 C Prod cycle: mpyl  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL) — lambda generation for array ref in ENTRY shared body
+C alforce:   FAIL (BUILD_FAIL) — lambda generation for array ref in ENTRY shared body
 C
 C Root cause: When an ENTRY function doesn't have an array parameter that
 C exists in the parent subroutine, the codegen creates a dummy static
@@ -16,7 +16,7 @@ C   };
 C which g++ rejects because the return type doesn't match 0.0f (float).
 C All dimension declarations go at the top of the subroutine, shared
 C by all ENTRY points.  ENT0 does NOT have C/N/M/A as parameters, so
-C deepf2c generates dummy static f2c::arr(1,1) for them.  The shared
+C alforce generates dummy static f2c::arr(1,1) for them.  The shared
 C trailing body (ENT1's code) in ENT0 then references C(N,M) where N,M
 C are identifiers — codegen treats this as a statement function and
 C emits an invalid lambda.

@@ -2,7 +2,7 @@
 # Root cause: generator.py line 14443 skips creating a 2D array view for
 # static variables inside functions.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS sub.f main.f)
 
@@ -14,7 +14,7 @@ set_target_properties(f2c_gap_trapad_5_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (both files for cross-file context) ─
-deepf2c_add_convert(gap_trapad_5 sub.f main.f)
+alforce_add_convert(gap_trapad_5 sub.f main.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

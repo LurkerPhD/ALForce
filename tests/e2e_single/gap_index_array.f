@@ -1,6 +1,6 @@
 C gap_index_array.f -- Source: benchmarks/NASTRAN-95/source/mis/alg30.f
 C ifort:       OK (compile & run)
-C deepf2c:     FAIL (build: local array named INDEX conflicts with
+C alforce:     FAIL (build: local array named INDEX conflicts with
 C                intrinsic function INDEX -- generator emits
 C                f2c::index(j) instead of index(j))
       PROGRAM GAP_INDEX_ARRAY

@@ -1,6 +1,6 @@
 ! gap_es_format_nan - WRITE with an ES edit descriptor (1ES15.6) outputs a
 ! NaN value. gfortran prints "NaN" right-justified in the 15-wide field;
-! deepf2c's runtime fortran_e_format() has no NaN handling: log10(NaN) is
+! alforce's runtime fortran_e_format() has no NaN handling: log10(NaN) is
 ! NaN, static_cast<int>(NaN) is UB, and the oversized result falls through
 ! to std::string(width, '*') -> "***************".
 !
@@ -12,7 +12,7 @@
 !   current (C++):      THE DOT PRODUCT ... = *************** CANNOT BE INVERTED.
 !
 ! Fortran: PASS (prints NaN)
-! deepf2c: FAIL (diff: *************** instead of NaN)
+! alforce: FAIL (diff: *************** instead of NaN)
       PROGRAM GAP_ES_FORMAT_NAN
       IMPLICIT NONE
       REAL(8) :: X

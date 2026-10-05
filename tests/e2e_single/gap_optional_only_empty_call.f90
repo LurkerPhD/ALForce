@@ -14,7 +14,7 @@
 !   ...
 !   CALL TOLSET ()
 !
-! deepf2c lowers the empty call via _empty_call_stmt (call_hir.py) to
+! alforce lowers the empty call via _empty_call_stmt (call_hir.py) to
 !     F2C_ABI_MODULE(lsq_mystran, tolset)()
 ! but the callee's ABI signature still declares a slot for the OPTIONAL
 ! argument (it may be nullptr / must be PRESENT-checkable):
@@ -33,7 +33,7 @@
 ! once the first is fixed.
 !
 ! Fortran:   PASS (compiles & runs; self-check prints GAP PASS)
-! deepf2c:   FAIL (CPP_BUILD_FAIL — too few arguments to TOLSET(void*))
+! alforce:   FAIL (CPP_BUILD_FAIL — too few arguments to TOLSET(void*))
       MODULE M_LSQ
       IMPLICIT NONE
       LOGICAL :: SAW_EPS

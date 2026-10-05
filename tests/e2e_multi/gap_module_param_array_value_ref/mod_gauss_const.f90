@@ -1,5 +1,5 @@
 ! gap_module_param_array_value_ref — a USE ... ONLY imported module
-! PARAMETER ARRAY referenced as a value (SSV(LL), HHV(LL)).  deepf2c neither
+! PARAMETER ARRAY referenced as a value (SSV(LL), HHV(LL)).  alforce neither
 ! inlines the constant array nor emits a binding/extern declaration for it —
 ! the generated C++ uses the bare identifier → BUILD_FAIL.
 !
@@ -27,7 +27,7 @@
 ! converted in the MYSTRAN pipeline).
 !
 ! Fortran: PASS (prints SSS/HHH rows; SSS(1)=SSV(3)=0.0, HHH(1)=HHV(3)=0.888888888888889)
-! deepf2c: FAIL (build: 'ssv'/'hhv' was not declared)
+! alforce: FAIL (build: 'ssv'/'hhv' was not declared)
       MODULE GAP_GAUSS_CONST
       IMPLICIT NONE
       SAVE

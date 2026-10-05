@@ -5,7 +5,7 @@ C     array (each element searched).  The runtime had scalar fstring /
 C     fstring_view overloads but no arr<fstring<N>,ND> overload.
 C
 C Fortran:    2 2
-C deepf2c:    BUILD_FAIL (no f2c::index overload for a character array)
+C alforce:    BUILD_FAIL (no f2c::index overload for a character array)
       program p
       character*3 :: c(2)
       integer :: r(2)

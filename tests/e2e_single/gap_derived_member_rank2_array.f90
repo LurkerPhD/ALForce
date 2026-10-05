@@ -21,7 +21,7 @@
 ! Audit round 19 finding 19-4.
 !
 ! Fortran: PASS
-! deepf2c: FAIL before the fix (comma operator; rank-1 sub-array lvalue)
+! alforce: FAIL before the fix (comma operator; rank-1 sub-array lvalue)
 module gap_rank2_member_mod
   implicit none
   type :: mtx

@@ -1,7 +1,7 @@
 C gap_ichar_substring.f — 来源: benchmarks/NASTRAN-95/source/mds/text77.f
 C 生产周期: baseline 混合构建 (text77)  失败: BUILD_FAIL
 C Fortran:   通过 (编译并运行)
-C deepf2c:   失败 (生成 C++ 编译错误:
+C alforce:   失败 (生成 C++ 编译错误:
 C            no matching function for call to 'ichar(std::string)'
 C            f2c::ichar(string.substr(a,a)) 无匹配重载,
 C            因为 ichar 仅接受 fstring<N> 或 char)

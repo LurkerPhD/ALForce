@@ -16,7 +16,7 @@ C   main.cpp  F2C_ABI_PROC(ifun)(f2c_arg(s), f2c_arg(k))  <- 3 slots wanted
 C   g++: error: too many arguments to function 'f2c_int32 ifun_(void*)'
 C
 C Fortran:   PASS (prints the stub's own line and the result)
-C deepf2c:   FAIL (main.cpp does not compile against its own declaration)
+C alforce:   FAIL (main.cpp does not compile against its own declaration)
 C
 C The build failure is the LUCKY outcome.  When the I/O list is also the
 C ONLY site and the character length is the sole surplus slot, the count

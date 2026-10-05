@@ -5,7 +5,7 @@ C table (up to 588 entries x 31 chars) via CHARACTER(J:J) single-char compares.
 C On tiny decks ~1000 alloc/dealloc => ~1000 x O(588 x len) scans.
 C
 C Mechanism: gfortran compiles CHARACTER*1 == CHARACTER*1 to a single byte
-C compare.  The deepf2c conversion emits f2c::str_eq(array_name(j),
+C compare.  The alforce conversion emits f2c::str_eq(array_name(j),
 C table(i)(j)) which routes single chars through as_str_buf +
 C fortran_str_compare (byte-loop with bounds checks) per char compare.
 C PERF_RATIO 1.1

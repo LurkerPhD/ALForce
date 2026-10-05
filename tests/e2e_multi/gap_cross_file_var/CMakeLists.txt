@@ -1,14 +1,14 @@
 # gap_cross_file_var — cross-file variable/function name collision
 # Extracted from benchmarks/NASTRAN-95/source/mis/alg11.f
 #
-# Gap: deepf2c skips declaration of local variables (SOLID, PLOAD)
+# Gap: alforce skips declaration of local variables (SOLID, PLOAD)
 # when their names match subroutines defined in another file,
 # because _known_subroutines contains cross-file function names.
 #
 # Also reproduces GOTO-crosses-initialization when the skipped
 # variable is assigned inline.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f main.f subs.f)
 
@@ -20,7 +20,7 @@ set_target_properties(f2c_gap_cross_file_var_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline — main.f + subs.f for cross-file context) ─
-deepf2c_add_convert(gap_cross_file_var main.f subs.f)
+alforce_add_convert(gap_cross_file_var main.f subs.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

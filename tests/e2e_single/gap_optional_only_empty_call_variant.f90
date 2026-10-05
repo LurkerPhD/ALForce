@@ -11,7 +11,7 @@
 ! signature (callee_signatures) for every callee kind and arity.
 !
 ! Fortran:   PASS (compiles & runs; self-check prints GAP VARIANT PASS)
-! deepf2c:   PASS after the authority fix (both calls pad nullptr slots)
+! alforce:   PASS after the authority fix (both calls pad nullptr slots)
       MODULE M_VAR
       IMPLICIT NONE
       LOGICAL :: SAW_EPS1, SAW_EPS2

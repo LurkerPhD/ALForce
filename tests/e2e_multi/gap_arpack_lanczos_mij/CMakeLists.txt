@@ -1,4 +1,4 @@
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 # i8 configs are not applicable to this test (see README.md): the MYSTRAN
 # ARPACK sources are i4-only.  Under INT8/REAL8 the Fortran reference
@@ -51,7 +51,7 @@ set_target_properties(f2c_gap_arpack_lanczos_mij_${FC_COMPILER} PROPERTIES
     Fortran_MODULE_DIRECTORY "${GEN_DIR}/modules")
 
 # ── 2) Convert (app sources only; f2c_convert.txt controls) ─────
-deepf2c_add_convert(gap_arpack_lanczos_mij ${FORT_SRCS} ${LAPACK_SRCS})
+alforce_add_convert(gap_arpack_lanczos_mij ${FORT_SRCS} ${LAPACK_SRCS})
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

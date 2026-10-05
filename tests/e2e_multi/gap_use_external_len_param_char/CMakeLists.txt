@@ -5,10 +5,10 @@
 # stay native Fortran.  The generated sub.cpp drops the local `subr_name`
 # declaration → BUILD_FAIL, mirroring ELMGM1.cpp.
 #
-# deepf2c:   FAIL (build: 'subr_name' was not declared in this scope)
+# alforce:   FAIL (build: 'subr_name' was not declared in this scope)
 # Fortran:   PASS (prints SUB1 then OTHER)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -22,7 +22,7 @@ set_target_properties(f2c_gap_use_external_len_param_char_${FC_COMPILER} PROPERT
 add_dependencies(all_fortran f2c_gap_use_external_len_param_char_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub.f90 → C++) ──────────
-deepf2c_add_convert(gap_use_external_len_param_char sub.f90)
+alforce_add_convert(gap_use_external_len_param_char sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

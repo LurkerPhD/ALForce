@@ -13,7 +13,7 @@
 !     the column-major stride ((j - lb2) * 33 + (i - lb1)).
 !
 !     Fortran:   PASS (compiles and runs, prints PASS)
-!     deepf2c:   PASS with the authority fix (flat column-major subscripts
+!     alforce:   PASS with the authority fix (flat column-major subscripts
 !                on both read and write).
 !
       MODULE GAP_CHAR2D_VARIANT_MOD

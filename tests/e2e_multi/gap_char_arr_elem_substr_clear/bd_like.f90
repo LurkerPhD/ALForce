@@ -18,7 +18,7 @@
 ! stress strain wedge6.bdf", 21 diffs).
 !
 ! Fortran:  PASS (only element NELE is cleared; ETYPE(1..NELE-1) intact)
-! deepf2c:  FAIL before fix (all elements wiped -> prints 'FAIL: ...')
+! alforce:  FAIL before fix (all elements wiped -> prints 'FAIL: ...')
 subroutine bd_like(nele)
   use gap_char_arr_elem_substr_clear_mod, only: etype
   implicit none

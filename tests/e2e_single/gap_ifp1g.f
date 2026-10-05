@@ -11,7 +11,7 @@ c           用 safe_ident 名查符号表失败, 表 key 是 Fortran 名 "case"
 c           "case_" — 声明 (case_) 与引用 (case_var) 不一致 → 编译失败。
 c
 c     Fortran: 编译运行通过 (gfortran)
-c     deepf2c: C++ 编译失败 (BUILD_FAIL)
+c     alforce: C++ 编译失败 (BUILD_FAIL)
 
       SUBROUTINE CASE
       RETURN

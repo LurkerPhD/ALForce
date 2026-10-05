@@ -1,6 +1,6 @@
 ---
 name: f2c-error-to-test
-description: 'Given a Fortran .f file that deepf2c fails to convert, isolate the unsupported syntax and produce a minimal test case under tests/ in the cheapest adequate format (unit test, codegen_check, or e2e). Use when: deepf2c pipeline errors on a file, g++ rejects generated C++, or C++ output differs from Fortran output. Trigger words: gap, minimal, reduction, failing test, f2c failure.'
+description: 'Given a Fortran .f file that alforce fails to convert, isolate the unsupported syntax and produce a minimal test case under tests/ in the cheapest adequate format (unit test, codegen_check, or e2e). Use when: alforce pipeline errors on a file, g++ rejects generated C++, or C++ output differs from Fortran output. Trigger words: gap, minimal, reduction, failing test, f2c failure.'
 argument-hint: '<path/to/file.f> [more files...] — Extract minimal failing test cases from NASTRAN (or other) Fortran source files'
 user-invocable: true
 ---
@@ -8,16 +8,16 @@ user-invocable: true
 # F2C Error → Test — Minimal Test Case Reducer
 
 > Extract failing Fortran → C++ conversion patterns into standalone minimal test cases,
-> then commit them immediately. Any case deepf2c cannot handle is high priority
+> then commit them immediately. Any case alforce cannot handle is high priority
 > and must be fixed — regardless of whether it fully captures the original problem.
 
 ## When to Use
 
-- deepf2c pipeline **parse fails** on a `.f` file
-- deepf2c pipeline **code generation fails**
+- alforce pipeline **parse fails** on a `.f` file
+- alforce pipeline **code generation fails**
 - g++ **compilation error** on generated `.cpp`
 - **Runtime output differs** between Fortran and C++ executables
-- Need a **reproducible test case** for debugging deepf2c
+- Need a **reproducible test case** for debugging alforce
 
 ## Output
 
@@ -46,16 +46,16 @@ Rules:
 ## Build-Flag Markers — Align the Case With Test-Suite Flags
 
 Some Fortran constructs only fail (or only pass) under specific compiler
-flags. The test suite (`tests/cmake/deepf2c_test.cmake`) applies **per-test
+flags. The test suite (`tests/cmake/alforce_test.cmake`) applies **per-test
 markers** declared as header comments in the `.f` file. **Decide marker needs
-at extraction time** — a DIFF caused by a missing flag is NOT a deepf2c bug
+at extraction time** — a DIFF caused by a missing flag is NOT a alforce bug
 and cannot be fixed in `src/` later.
 
-### Supported markers (deepf2c_test.cmake:144-152, 215-239)
+### Supported markers (alforce_test.cmake:144-152, 215-239)
 
 | Marker comment | Effect |
 |----------------|--------|
-| `C NEEDS_FNO_AUTOMATIC` | Fortran compile adds `-fno-automatic` (gfortran) / `-save` (ifort); deepf2c pipeline adds `--fno-automatic` |
+| `C NEEDS_FNO_AUTOMATIC` | Fortran compile adds `-fno-automatic` (gfortran) / `-save` (ifort); alforce pipeline adds `--fno-automatic` |
 | `C NEEDS_NO_PREPROCESS` | `Fortran_PREPROCESS OFF` (Hollerith constants spanning continuations) |
 | `C NEEDS_FIXED_FORMAT` | `-ffixed-form` / `-fixed` (.f90 files using fixed-format features) |
 | `C NEEDS_NO_IMPLICIT_SAVE` | `-fautomatic` override (PURE + `-fno-automatic` incompatible) |
@@ -83,7 +83,7 @@ storage read before any write, or implicit SAVE accumulation across calls.
 **Detection:** compile the reduced Fortran twice (with and without
 `-fno-automatic`) and run both. If outputs differ → the case depends on the
 flag → add the marker. Verify the suite's actual flags by reading
-`tests/cmake/deepf2c_test.cmake` before finalizing the case.
+`tests/cmake/alforce_test.cmake` before finalizing the case.
 
 ### Verification must use the suite, not verify_gap.sh
 
@@ -108,7 +108,7 @@ harness (`scripts_v2/util/f2c_diff.py`) appends stderr to the reference
 output, so any stderr noise becomes a permanent 1-line DIFF that no `src/`
 fix can remove.
 
-Verify with the suite's exact flags (`tests/cmake/deepf2c_test.cmake`
+Verify with the suite's exact flags (`tests/cmake/alforce_test.cmake`
 `FORT_BASE`, plus marker flags and `-i8`/`-fdefault-integer-8`):
 
 ```bash
@@ -127,7 +127,7 @@ done
 ```
 
 All 4 must pass. If one compiler family fails while the other passes, the
-difference is **compiler float/runtime behavior, not deepf2c** — redesign the
+difference is **compiler float/runtime behavior, not alforce** — redesign the
 case to be compiler-independent (see below), or (only for a **real-source**
 compiler divergence, never a self-inflicted one) record it in
 `tests/blacklist.json`.
@@ -147,9 +147,9 @@ environment quirks:
   (`EQUIVALENCE (I,J)`, write `I`, check `J`) — stable on both compilers,
   both integer widths, no stderr.
 
-The rule: **a legal e2e case must prove the deepf2c bug, not the compiler's
+The rule: **a legal e2e case must prove the alforce bug, not the compiler's
 float environment.** If the case cannot be made compiler-independent, it is
-not a deepf2c gap.
+not a alforce gap.
 
 ## What Is a Legal Minimal Test Case
 
@@ -162,7 +162,7 @@ then satisfy that format's criteria.
 |---|-----------|-------|
 | 1 | Fortran compiles and runs under **all 4 suite configs** | `gfortran`/`ifort` × `i4`/`i8` each compile+run: exit 0, self-check PASS, **empty stderr** (see [4-Config Fortran Baseline](#4-config-fortran-baseline-mandatory-for-e2e)) |
 | 2 | Output visually indicates correctness | stdout includes a self-check: compare computed result against expected value, then print a pass/fail indicator (e.g. `"OK"`/`"FAIL"`) or the actual value alongside the reference. A human reading the output must immediately know whether the feature works. |
-| 3 | deepf2c fails somewhere | `python3 scripts_v2/test.py run --filter <name>` shows FAIL or DIFF |
+| 3 | alforce fails somewhere | `python3 scripts_v2/test.py run --filter <name>` shows FAIL or DIFF |
 | 4 | Standalone | Has `PROGRAM` entry point (or all needed modules in the directory) |
 | 5 | Committed by the script | agent leaves the files **untracked** under `tests/`; `et_commit` stages and commits them (`gap: <feature>`, author `{user}/{agent}`). Agent runs NO git write command — an agent-committed test is invisible to `et_collect_tests` (it only collects untracked files) and the loop retries forever |
 
@@ -172,7 +172,7 @@ then satisfy that format's criteria.
 |---|-----------|-------|
 | 1 | Declares `C CODEGEN_CHECK` | marker comment in the `.f` header |
 | 2 | Encodes the EXPECTED behavior | at least one `C CHECK: <pattern>` that the **current** pipeline violates (pattern = what correct output must contain; `f2c_check.py` greps the generated `.cpp`/`.h`) |
-| 3 | deepf2c fails the check now | `python3 scripts_v2/test.py run --filter <name>` shows FAIL (fails now, passes after the fix) |
+| 3 | alforce fails the check now | `python3 scripts_v2/test.py run --filter <name>` shows FAIL (fails now, passes after the fix) |
 | 4 | Provenance + root-cause comment | header traces back to the real source file |
 | 5 | Committed by the script | agent leaves the file **untracked**; `et_commit` commits it. Agent runs NO git write command |
 
@@ -180,7 +180,7 @@ then satisfy that format's criteria.
 
 | # | Criterion | Check |
 |---|-----------|-------|
-| 1 | Runs deepf2c in-process, or imports the module under test | pytest (see `tests/unit/`) |
+| 1 | Runs alforce in-process, or imports the module under test | pytest (see `tests/unit/`) |
 | 2 | Asserts the expected behavior | e.g. `assert bind.members == ['bov', 'mach', 'app']` |
 | 3 | Fails against current `src/`, passes after the fix | `pytest tests/unit/test_<name>.py` |
 | 4 | Provenance comment | traces back to the real source file |
@@ -190,17 +190,17 @@ If the first attempt meets its format's criteria, **stop immediately and keep
 the files untracked** — the script (`et_collect_tests` → `et_commit`) verifies
 and commits them. Do not try to verify it against the original edd loop failure
 or refine it further, and do NOT run any git write command yourself.
-A deepf2c-failing test case is independently valuable and blocks TDD until fixed.
+A alforce-failing test case is independently valuable and blocks TDD until fixed.
 The edd loop will re-verify against the original problem on its next iteration.
 
 ## Pure-Fortran Baseline
 
 If `./build_nastran_fort/` exists in the project root, it contains a complete
-pure-Fortran build (gfortran only, no deepf2c involvement). Use it as a
+pure-Fortran build (gfortran only, no alforce involvement). Use it as a
 reference baseline when debugging:
 
 - Check the expected behavior and output of the pure-Fortran version
-- Compare against deepf2c-generated C++ to identify discrepancies
+- Compare against alforce-generated C++ to identify discrepancies
 - The source files under `./build_nastran_fort/` are the same origin as the
   current edd loop target — differences help pinpoint conversion issues
 
@@ -238,7 +238,7 @@ Validate: each file must exist, be a `.f` (or `.f90`) Fortran source, preferably
 
 ### Step 2 — Categorize the Failure
 
-For each input file, determine **where** deepf2c fails:
+For each input file, determine **where** alforce fails:
 
 | Failure Mode | Detection | Example |
 |---|---|---|
@@ -263,7 +263,7 @@ Construct a Fortran program that:
 C gap_<feature>_<name>.f — Source: <original_file>
 C <build-flag markers here if needed, e.g. NEEDS_FNO_AUTOMATIC — see Build-Flag Markers section>
 C ifort:     OK (compile & run)
-C deepf2c:   FAIL (<failure_mode>)
+C alforce:   FAIL (<failure_mode>)
       PROGRAM GAP_<NAME>
       <declarations>
       <statement(s) that trigger the gap>
@@ -299,15 +299,15 @@ The only verification needed is the format's criteria above:
 # e2e formats — Fortran compilation & execution
 gfortran tests/<name>.f -o /tmp/t_<name> && /tmp/t_<name>
 
-# any format — deepf2c pipeline must FAIL now (suite entry, not verify_gap.sh)
+# any format — alforce pipeline must FAIL now (suite entry, not verify_gap.sh)
 python3 scripts_v2/test.py run --filter <name> 2>&1 | grep -E 'FAIL|DIFF'
 
 # unit tests
 pytest tests/unit/test_<name>.py -q
 ```
 
-If the format's criteria pass (Fortran OK where required, deepf2c FAIL),
-**commit immediately** and proceed to `deepf2c-tdd`. Do not iterate to make the
+If the format's criteria pass (Fortran OK where required, alforce FAIL),
+**commit immediately** and proceed to `alforce-tdd`. Do not iterate to make the
 test case more precise.
 
 ### Common Gap Patterns (from NASTRAN)
@@ -324,7 +324,7 @@ test case more precise.
 
 | Skill | Purpose |
 |-------|---------|
-| [`deepf2c-tdd`](../deepf2c-tdd/SKILL.md) | Next step: fix deepf2c to make this test case pass |
+| [`alforce-tdd`](../alforce-tdd/SKILL.md) | Next step: fix alforce to make this test case pass |
 | [`edd-loop`](../edd-loop/SKILL.md) | Outer loop: consumes test cases produced here |
 | [`onboard-corpus`](../onboard-corpus/SKILL.md) | The corpus's acceptance plan (how it is run and judged) |
 | [`onboard-corpus`](../onboard-corpus/SKILL.md) | 语料的私有协议 — 构建的唯一描述 |

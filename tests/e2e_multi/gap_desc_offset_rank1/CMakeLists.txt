@@ -1,7 +1,7 @@
 # gap_desc_offset_rank1 — gfortran descriptor offset for rank-1 ALLOCATABLE
 # Source: MYSTRAN LK2/ALLOCATE_L2_GOA_2 (benchmarks/MYSTRAN/Source/LK2/ALLOCATE_L2_GOA_2.f90)
 # Prod cycle: LK2/ALLOCATE_L2_GOA_2  Failure: CRASHED (14 GUYAN/AQ3U2S004 decks)
-# Root cause: deepf2c _resize_impl writes descriptor offset = -(total-1);
+# Root cause: alforce _resize_impl writes descriptor offset = -(total-1);
 # gfortran native ALLOCATE uses offset = -SUM(lbound(k)*stride(k)) (=-1 for
 # a rank-1 array, not -(n-1)).  The mismatch shifts direct descriptor element
 # access by 2 slots: writes through an explicit-shape dummy (data pointer)
@@ -14,7 +14,7 @@
 # dummy (in-bounds); main.f90 reads back via direct descriptor access
 # (shifted by 2) and self-checks.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.f90 mod_alloc_arr.f90 my_alloc.f90 fill_via_shape.f90)
 
@@ -27,7 +27,7 @@ set_target_properties(f2c_gap_desc_offset_rank1_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline — my_alloc.f90 only) ────────
-deepf2c_add_convert(gap_desc_offset_rank1 my_alloc.f90)
+alforce_add_convert(gap_desc_offset_rank1 my_alloc.f90)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

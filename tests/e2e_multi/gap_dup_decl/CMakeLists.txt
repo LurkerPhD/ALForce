@@ -1,11 +1,11 @@
 # gap_dup_decl — COMMON variable duplicated in ENTRY function
 # Extracted from benchmarks/NASTRAN-95/source/mis/basglb.f
 #
-# Gap: deepf2c generates conflicting declarations for variables
+# Gap: alforce generates conflicting declarations for variables
 # that appear both as local INTEGER and COMMON block members,
 # when multiple COMMON blocks and ENTRY points are present.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS gap_dup_decl.f gap_dup_decl_lib.f)
 
@@ -17,7 +17,7 @@ set_target_properties(f2c_gap_dup_decl_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline) ─────────────────────────────
-deepf2c_add_convert(gap_dup_decl gap_dup_decl.f gap_dup_decl_lib.f)
+alforce_add_convert(gap_dup_decl gap_dup_decl.f gap_dup_decl_lib.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

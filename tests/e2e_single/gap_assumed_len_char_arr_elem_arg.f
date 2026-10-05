@@ -1,6 +1,6 @@
 ! gap_assumed_len_char_arr_elem_arg — an element of an assumed-length CHARACTER
 ! dummy array (CHARACTER(LEN=*) :: JCARD(10)) passed as an actual argument to
-! a CHARACTER(LEN=*) dummy is lowered by deepf2c with the hidden length
+! a CHARACTER(LEN=*) dummy is lowered by alforce with the hidden length
 ! argument hardcoded to 0, so the callee sees LEN = 0 (empty string) and any
 ! integer parsing of the field fails.
 !
@@ -14,7 +14,7 @@
 ! (ERROR 1021: ... HAS INTEGER = 0 ...) and the whole deck FAILED.
 !
 ! Fortran:   PASS (callee sees LEN = 16 and parses the field values)
-! deepf2c:   DIFF (callee receives hidden length 0 -> CALLEE LEN= 0,
+! alforce:   DIFF (callee receives hidden length 0 -> CALLEE LEN= 0,
 !                  parse yields -1 instead of the field value)
       PROGRAM GAP_ASSUMED_LEN_CHAR_ARR_ELEM_ARG
       IMPLICIT NONE

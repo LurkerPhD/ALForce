@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-// deepf2c runtime — Intrinsic Function Library
+// alforce runtime — Intrinsic Function Library
 //
 // Fortran intrinsic functions that do NOT map 1:1 to C standard
 // library functions. These wrappers handle type-specific behavior,
@@ -1131,7 +1131,7 @@ inline f2c_l4 ieee_is_nan(T x) {
 // `IEEE_SUPPORT_INF(X)` / `IEEE_SUPPORT_NAN(X)` are INQUIRY procedures of
 // the intrinsic module IEEE_ARITHMETIC: they ask whether the processor
 // supports that class of value, and the standard lets the answer be a
-// constant known at compile time (F2018 16.11.11).  Every target deepf2c
+// constant known at compile time (F2018 16.11.11).  Every target alforce
 // emits for has IEEE infinities and NaNs, so the answer is TRUE — which is
 // also what gfortran itself folds them to (measured at -O0, so not merely
 // an optimisation).

@@ -13,7 +13,7 @@ C   Fortran 语义: EQUIVALENCE 使 I 与 J 共享同一存储, READ 写入 I �
 C   J 必读 123 (整数断言, 无浮点 reinterpret, 无 denormal)。
 C
 C Fortran:   通过 (I=123, J=123 → PASS)
-C deepf2c:   失败 (DIFF: J=0, 打印 FAIL)
+C alforce:   失败 (DIFF: J=0, 打印 FAIL)
 C NEEDS_FNO_AUTOMATIC
       SUBROUTINE GAPDEC2(*,N,B,INT)
       CHARACTER*12 NEXT

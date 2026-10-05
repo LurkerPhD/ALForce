@@ -13,7 +13,7 @@
 # compile fine).  Top-level external calls (ALG2/3/4/5/7 in alg11.f) DO get
 # their headers included — only the call nested in an intrinsic is missed.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f caller.f lib.f)
 
@@ -25,7 +25,7 @@ set_target_properties(f2c_gap_alg11_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline — caller.f + lib.f for cross-file context) ─
-deepf2c_add_convert(gap_alg11 caller.f lib.f)
+alforce_add_convert(gap_alg11 caller.f lib.f)
 
 # ── 3) C++ executable (driver.f is Fortran entry, caller.cpp+lib.cpp are C++) ──
 set(GENERATED_CPP

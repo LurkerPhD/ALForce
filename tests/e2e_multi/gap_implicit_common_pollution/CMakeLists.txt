@@ -11,9 +11,9 @@
 # Convert-only test: run the pipeline on polluter.f + victim.f, then
 # check_implicit_scalar.py asserts victim.cpp declares scalar i.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
-deepf2c_add_convert(gap_implicit_common_pollution polluter.f victim.f)
+alforce_add_convert(gap_implicit_common_pollution polluter.f victim.f)
 
 # ── CTest - verify the implicit scalar stays scalar ──
 add_test(NAME "gap_implicit_common_pollution"

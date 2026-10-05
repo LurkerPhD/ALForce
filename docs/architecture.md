@@ -1,4 +1,4 @@
-# DeepF2C — Architecture
+# ALForce — Architecture
 
 > **Audience**: AI agent that needs to understand or rebuild this transpiler.
 > **Scope**: Pipeline, source tree, AST, test system, conventions.

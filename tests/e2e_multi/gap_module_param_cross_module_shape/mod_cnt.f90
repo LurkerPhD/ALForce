@@ -29,7 +29,7 @@
 ! is converted in the MYSTRAN pipeline).
 !
 ! Fortran: PASS (prints PASS)
-! deepf2c: FAIL (build: 'mefe' was not declared)
+! alforce: FAIL (build: 'mefe' was not declared)
       MODULE GAP_CNT_CONST
       IMPLICIT NONE
       INTEGER, PARAMETER :: MEFE  = 3

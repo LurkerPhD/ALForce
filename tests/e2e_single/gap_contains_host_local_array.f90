@@ -1,7 +1,7 @@
 ! gap_contains_host_local_array.f90 — 来源: benchmarks/MYSTRAN/Source/UTIL/MERGE_MAT_COLS_SSS.f90
 ! 生产周期: MERGE_MAT_COLS_SSS  失败: BUILD_FAIL
 ! Fortran:   通过 (编译并运行, 自检 PASS)
-! deepf2c:   失败 (生成的 C++ 编译错误: 'x' was not declared in this scope)
+! alforce:   失败 (生成的 C++ 编译错误: 'x' was not declared in this scope)
 !
 ! 根因: CONTAINS 内部子程序 (MERGE_MAT_COLS_SSS_DEB) 引用宿主例程的局部数组
 !       (J_C_ROW/C_ROW)。lowering 把内部子程序 lambda 插入在宿主 body 开头

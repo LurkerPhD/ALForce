@@ -1,15 +1,15 @@
 C gap_wh_allmat.f - Minimal test for shared-label DO loops with a label
 C   before the inner DO that shares the same label as the outer DO.
 C   Code after the shared terminal statement must be outside the outer loop,
-C   but deepf2c incorrectly nests it inside, corrupting the loop variable.
+C   but alforce incorrectly nests it inside, corrupting the loop variable.
 C
 C Extracted from: benchmarks/NASTRAN-95/source/mis/allmat.f
 C Original: DO 56 L=1,NCAL ... label_55 DO 56 I=1,N / 56 A(I,L)=VECT(I),
-C   followed by DO 61 J=1,NCAL normalization. deepf2c generates DO 61 inside
+C   followed by DO 61 J=1,NCAL normalization. alforce generates DO 61 inside
 C   DO 56 L, corrupting loop variable L when DO 61 body reassigns L.
 C
 C ifort:     OK (compile and run)
-C deepf2c:   DIFF (nested DO 61 inside DO 56 - output mismatch)
+C alforce:   DIFF (nested DO 61 inside DO 56 - output mismatch)
 C
       PROGRAM GAP_WH_ALLMAT
       COMPLEX A(4,4), VECT(4)
@@ -28,14 +28,14 @@ C     Set up vector values
    20 CONTINUE
 
 C     Shared-label DO loop (label 55 before inner DO 56):
-C     This is the exact pattern from allmat.f that causes deepf2c
+C     This is the exact pattern from allmat.f that causes alforce
 C     to misplace subsequent code inside the outer loop.
       DO 56 L = 1, 4
          GOTO 55
    55    DO 56 I = 1, 4
    56    A(I, L) = VECT(I)
 
-C     This loop must be OUTSIDE the DO 56 loop. If deepf2c nests it
+C     This loop must be OUTSIDE the DO 56 loop. If alforce nests it
 C     inside, then when it reassigns L below, the outer DO 56 L
 C     loop variable gets corrupted, producing wrong iteration count.
       DO 61 J = 1, 4

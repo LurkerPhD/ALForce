@@ -21,10 +21,10 @@
 # the modules stay native Fortran in the C++ executable, mirroring the
 # MYSTRAN mixed build.
 #
-# deepf2c:   FAIL (C++ exe SIGSEGV — descriptor corrupted)
+# alforce:   FAIL (C++ exe SIGSEGV — descriptor corrupted)
 # Fortran:   PASS (prints me(1,1)= 3.0 ke(1,1)= 3.0)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 bandit.f90 model.f90 matget.f90 matput.f90 elmtlb.f90)
 
@@ -41,7 +41,7 @@ add_dependencies(all_fortran f2c_gap_common_member_module_array_abi_${FC_COMPILE
 #    bandit.f90 / model.f90 / matget.f90 / matput.f90 / elmtlb.f90 are all
 #    passed to the pipeline (see f2c_convert.txt), so SymbolCollector sees the
 #    global COMMON member `me` AND the module array `me`.
-deepf2c_add_convert(gap_common_member_module_array_abi
+alforce_add_convert(gap_common_member_module_array_abi
     bandit.f90 model.f90 matget.f90 matput.f90 elmtlb.f90)
 
 # ── 3) C++ executable (driver + modules native, callee/using-unit C++) ──

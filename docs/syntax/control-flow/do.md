@@ -52,7 +52,7 @@ for (f2c_i4 i = 1; i <= n; ++i) {
 
 ### DO Loop Semantics
 Fortran DO always executes at least once (loop body evaluated before end test).
-DeepF2C matches this: `for` loop with `<=` condition.
+ALForce matches this: `for` loop with `<=` condition.
 
 ### CONTINUE as Terminator
 Label on CONTINUE → loop target. Label on any statement → works too.

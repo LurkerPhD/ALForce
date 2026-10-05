@@ -1,6 +1,6 @@
 ! gap_param_contains_dummy_extent — converted unit. 外层 routine 与内部过程
 ! 都 USE PARAMETER meldts；内部过程数组假参 CHK_ELDT_BIT(0:MELDTS-1) 的 shape
-! 在 deepf2c 生成的 C++ 里引用裸名 meldts → BUILD_FAIL。
+! 在 alforce 生成的 C++ 里引用裸名 meldts → BUILD_FAIL。
 !
 ! Source: benchmarks/MYSTRAN/Source/LK1/LINK1/LINK0.f90 (SUBROUTINE LINK0 +
 !         CONTAINS SUBROUTINE ELDT_PROC_FOR_RESTART)

@@ -1,6 +1,6 @@
 C gap_do_var_as_assign.f — Source: benchmarks/NASTRAN-95/source/mis/alg01.f
 C ifort:     OK (compile & run)
-C deepf2c:   FAIL (build: variable used as both DO loop index AND
+C alforce:   FAIL (build: variable used as both DO loop index AND
 C                    regular assignment target is emitted as for-loop
 C                    init, not as a local variable)
 C

@@ -10,7 +10,7 @@
 # lower_bounds [0, 0], extents [33, 5]) and renders flat column-major
 # subscripts `ou4_part_mat_names[(col) * 33 + (row)]` on both paths.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f subs.f90 mod.f90)
 
@@ -24,7 +24,7 @@ set_target_properties(f2c_gap_char2d_substr_assign_variant_${FC_COMPILER} PROPER
 
 # ── 2) Convert target (pipeline — both mod.f90 and subs.f90 so the
 #       cross-file 2-D character array layout reproduces) ──────
-deepf2c_add_convert(gap_char2d_substr_assign_variant mod.f90 subs.f90)
+alforce_add_convert(gap_char2d_substr_assign_variant mod.f90 subs.f90)
 
 # ── 3) C++ executable: Fortran driver + converted mod.cpp + subs.cpp.
 #       subs.cpp must subscript the flat extern C array with flattened

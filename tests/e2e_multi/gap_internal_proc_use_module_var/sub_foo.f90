@@ -4,7 +4,7 @@
 ! host association (loses qualification → BUILD_FAIL).
 !
 ! Fortran:   PASS (host adds 10, internal proc adds 1 → ndofl 5 → 16)
-! deepf2c:   FAIL (build: 'ndofl' was not declared in this scope, inside the
+! alforce:   FAIL (build: 'ndofl' was not declared in this scope, inside the
 !                   lambda lowering internal subroutine bar)
 subroutine foo
   use mymod, only: ndofl

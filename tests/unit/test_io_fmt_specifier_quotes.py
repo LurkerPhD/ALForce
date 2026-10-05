@@ -9,7 +9,7 @@
 WRITE( IOUNIT, FMT = '( '' Matrix types:'' )' )
 ```
 
-本该打印 ` Matrix types:`，deepf2c 却发射
+本该打印 ` Matrix types:`，alforce 却发射
 
 ```cpp
 f2c::write(iounit, "( '' Matrix types:'' )", f2c::literal);

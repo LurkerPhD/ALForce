@@ -1,7 +1,7 @@
 C gap_ais_2.f — Source: benchmarks/NASTRAN-95/source/mis/ais.f (+ dkl.f, triaad.f)
 C Production cycle: mis/ais   Failure: BUILD_FAIL
 C Fortran:   passes (compiles and runs, exit 0)
-C deepf2c:   fails (generated C++ references undeclared 'dkl')
+C alforce:   fails (generated C++ references undeclared 'dkl')
 C
 C =====================================================================
 C GAP
@@ -39,7 +39,7 @@ C drop DKL here (the file's call targets include dkl from CALLDKL) and the
 C test stays red — forcing the correct per-unit fix.
 C
 C gfortran: OK
-C deepf2c:  FAIL (BUILD_FAIL)
+C alforce:  FAIL (BUILD_FAIL)
 C
       REAL FUNCTION AIS (NP,I,L,RR,ZZ)
       DOUBLE PRECISION DKL, GKL, ZERO, R(4)

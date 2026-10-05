@@ -23,7 +23,7 @@
 ! `SLU_FACTORS`) are never emitted.  The generated .cpp/.h are empty; the
 ! Fortran-mangled symbols are neither defined nor declared → link failure.
 !
-! deepf2c:   FAIL (link: undefined reference to __m2_MOD_slu_info / _slu_factors)
+! alforce:   FAIL (link: undefined reference to __m2_MOD_slu_info / _slu_factors)
 ! Fortran:   PASS (prints PASS)
 module m2
   implicit none

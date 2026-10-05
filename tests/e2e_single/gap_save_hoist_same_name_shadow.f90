@@ -1,10 +1,10 @@
 ! NEEDS_FNO_AUTOMATIC
 ! gap_save_hoist_same_name_shadow.f90
 ! Two module procedures declare a local variable with the same name J.
-! Under -fno-automatic every local becomes SAVE-like, so deepf2c hoists
+! Under -fno-automatic every local becomes SAVE-like, so alforce hoists
 ! each unit's locals to file scope as `static`.  When the SECOND
 ! procedure's variable collides with the file-scope static already
-! hoisted for the FIRST procedure, deepf2c redeclares it as a plain
+! hoisted for the FIRST procedure, alforce redeclares it as a plain
 ! NON-static function-local variable (shadowing the file-scope one).
 ! The SAVE semantics of the second procedure are then lost: its counter
 ! J is re-initialized to 0 on every call, so the reverse-communication
@@ -17,7 +17,7 @@
 !
 ! Fortran (-fno-automatic): STEP returns IDO = 1, 1, 99 (converges at
 !   call 3; program prints 3 lines and stops).
-! deepf2c C++: STEP returns IDO = 1, 1, 1, 1, 1 (stuck at step 1; the
+! alforce C++: STEP returns IDO = 1, 1, 1, 1, 1 (stuck at step 1; the
 !   bounded DO loop is what keeps the program from hanging forever).
       MODULE GAP_SAVE_SHADOW_MOD
       CONTAINS

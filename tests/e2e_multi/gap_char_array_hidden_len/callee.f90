@@ -12,10 +12,10 @@
 !
 ! Root cause: the gfortran ABI reserves a hidden CHARACTER length slot for
 !   EVERY CHARACTER dummy in argument-list order — including CHARACTER
-!   arrays.  deepf2c's needs_hidden_char_len() omits the slot for array
+!   arrays.  alforce's needs_hidden_char_len() omits the slot for array
 !   dummies, so the length slots shift: the assumed-length scalar after the
 !   array receives the NEXT scalar's length.  Here TOKTYP(3) is an array
-!   (no hidden len from deepf2c) so ERRTOK receives THRU's length (3)
+!   (no hidden len from alforce) so ERRTOK receives THRU's length (3)
 !   instead of its own 20 -> LEN(ERRTOK)=3, 'HELLO_MSG' truncates to 'HEL'.
 !
 ! MYSTRAN's -fcheck=all turns this into a hard runtime error; without that

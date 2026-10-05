@@ -1,4 +1,4 @@
-# mod.f90 and bd_like.f90 go through deepf2c together — mirrors the MYSTRAN
+# mod.f90 and bd_like.f90 go through alforce together — mirrors the MYSTRAN
 # pipeline run where MODEL_STUF.f03 (module) is already converted before
 # BD_CPENTA.f90 (current stem), so the ETYPE symbol is known to be an array
 # (no statement-function misjudgement).  driver.f90 stays native Fortran.

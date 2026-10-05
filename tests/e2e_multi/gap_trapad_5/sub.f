@@ -2,7 +2,7 @@ C gap_trapad_5/sub.f — SUBROUTINE with static 2D EQUIVALENCE + overlapping gro
 C Source: benchmarks/NASTRAN-95/source/mis/trapad.f
 C Prod cycle: trapad  Failure: BUILD_FAIL
 C Fortran:   OK
-C deepf2c:   FAIL (static_assert: "2-arg call requires 2D array")
+C alforce:   FAIL (static_assert: "2-arg call requires 2D array")
 C
 C Root cause: generator.py line 14443 skips creating a 2D array view for
 C static variables inside functions (is_static && current_function).

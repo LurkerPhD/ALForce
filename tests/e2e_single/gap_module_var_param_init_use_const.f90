@@ -1,6 +1,6 @@
 ! gap_module_var_param_init_use_const — a MODULE whose module-level variable
 ! initializers reference PARAMETER constants imported via `USE` from another
-! module (same file). deepf2c folds the imported constants correctly when
+! module (same file). alforce folds the imported constants correctly when
 ! they appear in a PARAMETER declaration or an array constructor, but for a
 ! module variable initializer it drops the initializer entirely and emits
 ! `= {}` (zero value), so the variable starts at 0.0 instead of its Fortran
@@ -23,7 +23,7 @@
 !   their Fortran defaults, changing stiffness/mass results.
 !
 ! Fortran: PASS (prints PASS)
-! deepf2c: FAIL (generated C++ initializes the module vars to 0.0 and prints
+! alforce: FAIL (generated C++ initializes the module vars to 0.0 and prints
 !          FAIL: 0.0 0.0 0.0 0.0 0.0)
       MODULE GAPCONST
       IMPLICIT NONE

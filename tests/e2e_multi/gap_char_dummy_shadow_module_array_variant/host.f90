@@ -16,8 +16,8 @@
 ! import) passes.
 !
 ! Fortran:   PASS (prints CALLEE: LOCAL TITLE / LOCAL TITLE)
-! deepf2c:   FAIL under proxy fixes (BUILD_FAIL / DIFF)
-! deepf2c:   PASS under the root fix
+! alforce:   FAIL under proxy fixes (BUILD_FAIL / DIFF)
+! alforce:   PASS under the root fix
 subroutine host
   use gap_shadow_mod
   implicit none

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-deepf2c diff — called by CTest to compare Fortran vs C++ executable output.
+alforce diff — called by CTest to compare Fortran vs C++ executable output.
 
 Usage:
   f2c_diff.py --name <test_name> [--fc <fc_short>]
@@ -118,7 +118,7 @@ def run_exe(path: str, timeout: int = 60, expect: int = 0) -> tuple[bool, str]:
     to compare"), kept closed.
 
     stderr is NOT part of the record.  It is an implementation detail of the
-    compiler and runtime that deepf2c does not reproduce: for `STOP 2345`
+    compiler and runtime that alforce does not reproduce: for `STOP 2345`
     gfortran writes "STOP 2345" and ifort writes "2345".  Comparing it would
     demand byte-identical diagnostics, and folding it into the text would let
     two different crashes compare equal whenever their messages resemble each
@@ -264,7 +264,7 @@ def read_expected_exit(name: str) -> int:
     return 0
 
 def main():
-    p = argparse.ArgumentParser(description="DeepF2C diff runner")
+    p = argparse.ArgumentParser(description="ALForce diff runner")
     p.add_argument("--name", required=True, help="Test name")
     p.add_argument("--fc", default="gfortran", help="Fortran compiler short name")
     p.add_argument("--build-dir", default=_DEFAULT_BUILD_DIR,

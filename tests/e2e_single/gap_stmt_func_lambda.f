@@ -1,6 +1,6 @@
 C gap_stmt_func_lambda.f -- Source: benchmarks/NASTRAN-95/source/mis/alg13.f
 C ifort:     OK (compile & run)
-C deepf2c:   FAIL (build: statement-function lambda captures no
+C alforce:   FAIL (build: statement-function lambda captures no
 C                    enclosing-scope variables)
 C
 C Issue: Statement functions referencing subroutine parameters

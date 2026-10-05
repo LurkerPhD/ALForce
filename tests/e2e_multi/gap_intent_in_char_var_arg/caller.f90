@@ -5,7 +5,7 @@
 ! forwards them to a sibling subroutine (ONE_D_STRAIN_OUTPUTS &
 ! friends there, GAP_CALLEE here).
 !
-! deepf2c FAIL: lowering types INTENT(IN) CHARACTER dummies as
+! alforce FAIL: lowering types INTENT(IN) CHARACTER dummies as
 ! `const f2c::fstring<1>&`, and the call site passes write_ogel.data()
 ! / write_femap.data() — const char* — to the callee's generated
 ! `void*` parameter.  g++: 'invalid conversion from const void* to

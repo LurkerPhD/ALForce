@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DeepF2C — Fortran to C++ Transpiler Pipeline Scheduler.
+ALForce — Fortran to C++ Transpiler Pipeline Scheduler.
 
 PYTHONPATH is set by the entry point (``run_pipeline.py``) so that
 ``src.*`` imports resolve without per-file ``sys.path.insert`` hacks.
@@ -228,23 +228,23 @@ def cmd_clean(work_dir: str, quiet: bool = False) -> None:
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
-    """Build the DeepF2C command-line argument parser."""
+    """Build the ALForce command-line argument parser."""
     parser = argparse.ArgumentParser(
-        description="DeepF2C — Fortran to C++ Transpiler",
+        description="ALForce — Fortran to C++ Transpiler",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  deepf2c src/                          # Convert all Fortran files in src/
-  deepf2c src/main.f                    # Convert a single file
-  deepf2c --config project.json         # Use JSON config
-  deepf2c --project /path/to/proj       # Scan project directory
-  deepf2c --project /path --manifest m.json  # With manifest
-  deepf2c --single path/to/a.f          # Single file (directory as project root)
-  deepf2c --to-step parse src/          # Only parse, don't transpile
-  deepf2c --from-step transpile         # Resume from transpilation
-  deepf2c --step parse src/             # Run only the parse step
-  deepf2c --status                      # Show pipeline status
-  deepf2c --clean                       # Clean intermediate files
+  alforce src/                          # Convert all Fortran files in src/
+  alforce src/main.f                    # Convert a single file
+  alforce --config project.json         # Use JSON config
+  alforce --project /path/to/proj       # Scan project directory
+  alforce --project /path --manifest m.json  # With manifest
+  alforce --single path/to/a.f          # Single file (directory as project root)
+  alforce --to-step parse src/          # Only parse, don't transpile
+  alforce --from-step transpile         # Resume from transpilation
+  alforce --step parse src/             # Run only the parse step
+  alforce --status                      # Show pipeline status
+  alforce --clean                       # Clean intermediate files
         """
     )
 
@@ -426,7 +426,7 @@ def main() -> None:
     paths, config = _resolve_input_paths(args)
 
     if not paths and not args.from_step:
-        raise ConfigError("No input paths specified. Usage: deepf2c <paths...>  or  deepf2c --from-step <step>")
+        raise ConfigError("No input paths specified. Usage: alforce <paths...>  or  alforce --from-step <step>")
 
     # Determine step range
     if args.step:
@@ -446,7 +446,7 @@ def main() -> None:
 
     # Show plan
     if not args.quiet:
-        print(f"DeepF2C Pipeline: steps {STEPS[start_idx][0]} \u2192 {STEPS[end_idx][0]}")
+        print(f"ALForce Pipeline: steps {STEPS[start_idx][0]} \u2192 {STEPS[end_idx][0]}")
         print(f"Work dir: {args.work_dir}/")
         print(f"Output dir: {args.output_dir}/")
         if paths:

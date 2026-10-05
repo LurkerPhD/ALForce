@@ -2,7 +2,7 @@
 # Source: benchmarks/NASTRAN-95/source/mis/ais.f (+ dkl.f, triaad.f)
 #
 # Gap: AIS declares DKL as a local DOUBLE PRECISION variable. In the full
-# NASTRAN project, mis/triaad.f calls DKL(...) as a FUNCTION. deepf2c's
+# NASTRAN project, mis/triaad.f calls DKL(...) as a FUNCTION. alforce's
 # _lower_hir_decl guard "if vname in ctx.all_call_targets: continue"
 # (src/lowering/stmt_hir.py:1586) reads ctx.all_call_targets, which is
 # accumulated across ALL units of the whole project, not just the current
@@ -16,9 +16,9 @@
 # called elsewhere keeps its declaration.
 #
 # gfortran: OK (driver.f + gap_ais.f + gap_dkl.f + gap_call.f)
-# deepf2c:  FAIL (BUILD_FAIL — 'dkl' was not declared in this scope)
+# alforce:  FAIL (BUILD_FAIL — 'dkl' was not declared in this scope)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f gap_ais.f gap_dkl.f gap_call.f)
 
@@ -30,7 +30,7 @@ set_target_properties(f2c_gap_ais_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline — all 3 files for cross-file context) ─
-deepf2c_add_convert(gap_ais gap_ais.f gap_dkl.f gap_call.f)
+alforce_add_convert(gap_ais gap_ais.f gap_dkl.f gap_call.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

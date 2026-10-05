@@ -4,7 +4,7 @@
 # re-anchors the C++ buffer a BOUNDED number of times (e.g. only the first
 # divergence, or the first two) would fix the base/2-interleave tests but
 # still clobber the THIRD native-Fortran write section.
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f fileopen.f writerbe3.f writerbar3.f writeqbe3.f writerbe2.f writerbar2.f writeqbe2.f fileclose.f)
 
@@ -16,7 +16,7 @@ set_target_properties(f2c_gap_unf_cpp_write_clobbers_fortran_3interleave_${FC_CO
 
 # ── 2) Convert targets (pipeline — fileopen.f, writerbe2.f,
 #       writerbar2.f, writeqbe2.f, fileclose.f) ──
-deepf2c_add_convert(gap_unf_cpp_write_clobbers_fortran_3interleave fileopen.f writerbe2.f writerbar2.f writeqbe2.f fileclose.f)
+alforce_add_convert(gap_unf_cpp_write_clobbers_fortran_3interleave fileopen.f writerbe2.f writerbar2.f writeqbe2.f fileclose.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

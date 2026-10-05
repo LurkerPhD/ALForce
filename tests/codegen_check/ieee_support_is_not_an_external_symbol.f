@@ -3,7 +3,7 @@ C IEEE_SUPPORT_* 是 IEEE_ARITHMETIC 的模块过程, 不能发射成同名外�
 C
 C 语料事实 (eddM2 baseline 链接失败, 源码 ieeeck.f:80-82): ieeeck.f 经
 C `USE, INTRINSIC :: IEEE_ARITHMETIC` 引入这些查询。gfortran 给模块过程
-C **mangled** 名 (__ieee_arithmetic_MOD_ieee_support_inf_4), 而 deepf2c 发射
+C **mangled** 名 (__ieee_arithmetic_MOD_ieee_support_inf_4), 而 alforce 发射
 C 裸的 ieee_support_inf_ —— 该符号不存在于任何地方。
 C
 C 运行期恒为 .TRUE. 那一半由 tests/runtime/ieee_support_is_true_like_gfortran

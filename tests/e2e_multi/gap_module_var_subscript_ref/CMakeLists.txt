@@ -9,10 +9,10 @@
 # extern under the mangled name → BUILD_FAIL, mirroring EXPAND_MASS_DOFS.cpp
 # referencing SOL_NAME (SCONTR) and ME (MODEL_STUF).
 #
-# deepf2c:   FAIL (build: 'sol_name' / 'me' not declared in this scope)
+# alforce:   FAIL (build: 'sol_name' / 'me' not declared in this scope)
 # Fortran:   PASS (prints PASS, 2.0, 6.0)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -26,7 +26,7 @@ set_target_properties(f2c_gap_module_var_subscript_ref_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_gap_module_var_subscript_ref_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub.f90 → C++) ──────────
-deepf2c_add_convert(gap_module_var_subscript_ref sub.f90)
+alforce_add_convert(gap_module_var_subscript_ref sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 # mod.f90 is compiled into both targets → each writes its own .mod, so the

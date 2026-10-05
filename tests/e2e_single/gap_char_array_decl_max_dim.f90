@@ -1,7 +1,7 @@
 PROGRAM GAP_CHAR_ARRAY_DECL_MAX_DIM
 ! Character array declared with a MAX() intrinsic inside a dimension bound:
 !   CHARACTER(16) :: A(0:MAX(2*2+6,25), 23)
-! deepf2c lowers the shape expression to a bare `max(...)` call (not
+! alforce lowers the shape expression to a bare `max(...)` call (not
 ! f2c::max_double) with unbalanced parentheses and the second MAX arg
 ! misplaced as the second dimension -> C++ build fails.
    IMPLICIT NONE

@@ -1,11 +1,11 @@
-# DeepF2C — Technical Architecture
+# ALForce — Technical Architecture
 
 > Spec companion to `docs/architecture.md`.  Describes the LLVM-style pass
 > pipeline, IR layers, and the single-responsibility pass contract.
 
 ## 1. Pass Architecture
 
-DeepF2C is built as an LLVM-style pass pipeline (`PassPipeline` in
+ALForce is built as an LLVM-style pass pipeline (`PassPipeline` in
 `src/passes/infrastructure.py`).  Every pass:
 
 1. Has a **single responsibility** (declared in `src/passes/pipeline_def.py`)

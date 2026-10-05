@@ -1,12 +1,12 @@
 # gap_module_array_slice_out_arg — USE-imported external-module EXPLICIT-SHAPE
-# array column slice passed as an INTENT(OUT) argument.  deepf2c lowers the
+# array column slice passed as an INTENT(OUT) argument.  alforce lowers the
 # slice to f2c::raw_array_slice (multi-dim overload = owning copy) and passes
 # the copy's data() to the callee via f2c_arg — the callee's writes land in
 # the temporary and are lost, so the module array is never updated (mirrors
 # MITC_INITIALIZE's CALL MATMULT_FFF(..., DIRECTOR(:,GP)) where DIRECTOR comes
 # from native MITC_STUF).  sub.f90 converted; mod.f90 + driver.f90 native.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -20,7 +20,7 @@ set_target_properties(f2c_gap_module_array_slice_out_arg_${FC_COMPILER} PROPERTI
 add_dependencies(all_fortran f2c_gap_module_array_slice_out_arg_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub.f90 → C++) ──────────
-deepf2c_add_convert(gap_module_array_slice_out_arg sub.f90)
+alforce_add_convert(gap_module_array_slice_out_arg sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

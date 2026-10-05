@@ -3,7 +3,7 @@
 #          is CHARACTER*8)
 #          benchmarks/NASTRAN-95/source/mis/bug.f (CALL A42K8)
 #
-# Gap: deepf2c resolves the ENTRY's params (HirEntry.params) to cpp_type
+# Gap: alforce resolves the ENTRY's params (HirEntry.params) to cpp_type
 # None — param_resolution only walks hu.params / hu.contains, never
 # hu.entries.  The generated a42a8.h reserves the hidden CHARACTER length
 # slot (void a42k8_(void*, void*, void*, f2c_len)) but bug.cpp calls with
@@ -13,7 +13,7 @@
 #   f2c_gap_entry_char_dummy_len_fortran  — all files as Fortran
 #   f2c_gap_entry_char_dummy_len_cpp      — bug.f + a42a8.f → C++, driver.f stays Fortran
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f bug.f a42a8.f)
 
@@ -50,7 +50,7 @@ set_target_properties(f2c_gap_entry_char_dummy_len_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target ────────────────────────────────────────
-deepf2c_add_convert(gap_entry_char_dummy_len bug.f a42a8.f)
+alforce_add_convert(gap_entry_char_dummy_len bug.f a42a8.f)
 
 # ── 3) C++ executable (driver.f is Fortran, bug.cpp+a42a8.cpp are C++) ──
 set(GENERATED_CPP

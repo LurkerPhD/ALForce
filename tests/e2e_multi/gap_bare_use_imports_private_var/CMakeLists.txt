@@ -1,5 +1,5 @@
 # gap_bare_use_imports_private_var — a bare `use` of an external (unconverted)
-# module whose PRIVATE member `i` is wrongly imported by deepf2c, shadowing
+# module whose PRIVATE member `i` is wrongly imported by alforce, shadowing
 # the subroutine's own local loop variable `i` (mirrors EIG_LANCZOS_ARPACK:
 # `F2C_ABI_MODULE(iount1, i)` = 0 → ERROR 9777, NCV=0 instead of 28).
 #
@@ -8,10 +8,10 @@
 # `ncv = f2c::imul(F2C_ABI_MODULE(m_iount, i), nev)` — the native module's
 # PRIVATE i is 0 → prints NCV= 0 instead of NCV= 28.
 #
-# deepf2c:   FAIL (DIFF — NCV= 0 vs NCV= 28)
+# alforce:   FAIL (DIFF — NCV= 0 vs NCV= 28)
 # Fortran:   PASS (prints NCV= 28)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -25,7 +25,7 @@ set_target_properties(f2c_gap_bare_use_imports_private_var_${FC_COMPILER} PROPER
 add_dependencies(all_fortran f2c_gap_bare_use_imports_private_var_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub.f90 → C++) ──────────
-deepf2c_add_convert(gap_bare_use_imports_private_var sub.f90)
+alforce_add_convert(gap_bare_use_imports_private_var sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 # mod.f90 is compiled into both targets → each writes its own .mod, so the

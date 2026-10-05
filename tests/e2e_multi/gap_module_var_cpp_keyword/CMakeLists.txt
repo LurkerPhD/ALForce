@@ -8,10 +8,10 @@
 # main.f90 is converted to C++; mod.f90 (defines TEMPLATE/NORMAL) stays
 # native Fortran.
 #
-# deepf2c:   FAIL before fix (CPP_BUILD_FAIL), PASS after
+# alforce:   FAIL before fix (CPP_BUILD_FAIL), PASS after
 # Fortran:   PASS
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.f90 mod.f90)
 
@@ -25,7 +25,7 @@ set_target_properties(f2c_gap_module_var_cpp_keyword_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_gap_module_var_cpp_keyword_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only main.f90 → C++) ──────────
-deepf2c_add_convert(gap_module_var_cpp_keyword main.f90)
+alforce_add_convert(gap_module_var_cpp_keyword main.f90)
 
 # ── 3) C++ executable (mod.f90 native, main.cpp C++) ────────────
 set(GENERATED_CPP "${GEN_DIR}/main.cpp")

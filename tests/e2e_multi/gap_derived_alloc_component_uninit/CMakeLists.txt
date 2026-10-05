@@ -15,7 +15,7 @@
 #
 # sub.f90 converted; mod.f90 + driver.f90 native Fortran.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -32,7 +32,7 @@ add_dependencies(all_fortran f2c_gap_derived_alloc_component_uninit_${FC_COMPILE
 #    mod.f90 is passed so the pipeline can resolve sub.f90's USE statement,
 #    but in the C++ executable below mod.f90 is compiled NATIVELY (mirroring
 #    MODEL_STUF.f03 staying .f90 while ALLOCATE_MODEL_STUF.cpp is C++).
-deepf2c_add_convert(gap_derived_alloc_component_uninit mod.f90 sub.f90)
+alforce_add_convert(gap_derived_alloc_component_uninit mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

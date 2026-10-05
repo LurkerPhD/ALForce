@@ -14,7 +14,7 @@ C          f2c::fstring_view&)'"。
 C       对照: 固定长度 CHARACTER 变量生成 fstring<N>, 有重载可匹配。
 C
 C Fortran:   通过 (编译并运行, 打开文件成功, 输出 iochk= 0)
-C deepf2c:   失败 (CPP_BUILD_FAIL, fstring_view 无匹配重载)
+C alforce:   失败 (CPP_BUILD_FAIL, fstring_view 无匹配重载)
       SUBROUTINE OPEN_IT(UNIT, FNAME, FST)
       INTEGER UNIT, IOCHK
       CHARACTER*(*) FNAME, FST

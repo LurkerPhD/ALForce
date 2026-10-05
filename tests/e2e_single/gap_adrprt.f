@@ -1,7 +1,7 @@
 C gap_adrprt.f - Source: benchmarks/NASTRAN-95/source/mis/adrprt.f
 C Production cycle: mis/adrprt   Failure: BUILD_FAIL (generated C++ does not COMPILE)
 C Fortran:   passes (compiles and runs, exit 0)
-C deepf2c:   fails (generated C++ references undeclared _f2c_assign_iret)
+C alforce:   fails (generated C++ references undeclared _f2c_assign_iret)
 C
 C Root cause: ASSIGN/assigned-GOTO statements nested inside a DO loop are
 C lowered to assignments on the tracking variables _f2c_assign_<var>

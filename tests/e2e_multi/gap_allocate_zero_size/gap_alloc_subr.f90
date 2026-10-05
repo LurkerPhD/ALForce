@@ -4,7 +4,7 @@
 ! NTERMS-sized arrays J_CRS/CRS.  The main program calls this with
 ! NTERMS == 0, exactly like SPARSE_MGG.f90's CALL ALLOCATE_SCR_CRS_MAT
 ! ('CRS1', NDOFG, NTERM_CRS1, ...) when the scratch matrix has no terms.
-! This file is the one deepf2c converts to C++ in the mixed build; the
+! This file is the one alforce converts to C++ in the mixed build; the
 ! module and both callers stay native Fortran.
 
       SUBROUTINE GAP_ALLOC_CRS ( NROWS, NTERMS )

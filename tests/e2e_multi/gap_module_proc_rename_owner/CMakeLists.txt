@@ -23,7 +23,7 @@
 # with no visible declaration types through the implicit I..N rule — a
 # separate, pre-existing behaviour, not this finding.)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 consumer.f90 a_m.f90 b_m.f90)
 
@@ -37,7 +37,7 @@ set_target_properties(f2c_gap_module_proc_rename_owner_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_gap_module_proc_rename_owner_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — consumer.f90 + both modules → C++) ──
-deepf2c_add_convert(gap_module_proc_rename_owner ${FORT_SRCS})
+alforce_add_convert(gap_module_proc_rename_owner ${FORT_SRCS})
 
 # ── 3) C++ executable (driver.f90 native, consumer.cpp + modules C++) ──
 # a_m/b_m are compiled into both targets → each writes its own .mod, so the

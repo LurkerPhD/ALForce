@@ -1,6 +1,6 @@
 ! stubs.f — link-only stubs for MYSTRAN/LAPACK routines referenced by
 ! ARPACK_LANCZOS_EIG but never called by the driver (dsband is not used).
-! Signatures match the call sites inside DSBAND so the deepf2c-generated
+! Signatures match the call sites inside DSBAND so the alforce-generated
 ! call ABI lines up with the stub symbol.
 
       subroutine matmult_sff ( mat_a_name, nrows_a, ncols_a, nterm_a,

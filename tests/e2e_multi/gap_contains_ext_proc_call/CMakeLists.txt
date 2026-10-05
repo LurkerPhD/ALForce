@@ -6,10 +6,10 @@
 # F2C_ABI_PROC(dsbtrd)(...) inside the lambda with no fallback extern
 # declaration in main.h → BUILD_FAIL, mirroring EIG_LANCZOS_ARPACK.cpp:119.
 #
-# deepf2c:   FAIL (build: 'dsbtrd_' was not declared in this scope)
+# alforce:   FAIL (build: 'dsbtrd_' was not declared in this scope)
 # Fortran:   PASS (prints GAP OK)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f main.f stubs.f)
 
@@ -22,7 +22,7 @@ set_target_properties(f2c_gap_contains_ext_proc_call_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_gap_contains_ext_proc_call_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only main.f → C++) ──────────
-deepf2c_add_convert(gap_contains_ext_proc_call main.f)
+alforce_add_convert(gap_contains_ext_proc_call main.f)
 
 # ── 3) C++ executable (driver.f + stubs.f native, main.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/main.cpp")

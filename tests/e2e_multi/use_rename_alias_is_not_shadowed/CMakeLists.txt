@@ -27,8 +27,8 @@ add_custom_target(f2c_use_rename_alias_is_not_shadowed_cpp
 add_dependencies(all_fortran f2c_use_rename_alias_is_not_shadowed_${FC_COMPILER})
 add_dependencies(all_cpp     f2c_use_rename_alias_is_not_shadowed_cpp)
 
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(use_rename_alias_is_not_shadowed p.f90 mc.f90 u.f90)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(use_rename_alias_is_not_shadowed p.f90 mc.f90 u.f90)
 
 set(_int8_flag "")
 if(INT8)

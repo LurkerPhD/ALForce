@@ -2,7 +2,7 @@ C gap_wh_tdate.f — Source: benchmarks/NASTRAN-95/source/mds/tdate.f
 C Prod cycle: tdate  Failure: BUILD_FAIL
 C
 C Root cause: CALL IDATE() is a Fortran intrinsic (gfortran handles
-C it at compile time). deepf2c generates F2C_ABI_PROC(idate)(...)
+C it at compile time). alforce generates F2C_ABI_PROC(idate)(...)
 C which tries to link to idate_() — an external symbol that doesn't
 C exist:
 C   undefined reference to `idate_'
@@ -16,7 +16,7 @@ C   - CALL IDATE via subroutine (date reorder)  (gap_wh_tdate)
 C   - CALL IDATE directly in main               (gap_wh_tdate_2)
 C
 C Fortran:   OK (compile & run — gfortran has IDATE intrinsic)
-C deepf2c:   FAIL (link error — undefined reference to idate_)
+C alforce:   FAIL (link error — undefined reference to idate_)
       SUBROUTINE TDATE(DATE)
       INTEGER DATE(3), DATE1(3)
       CALL IDATE(DATE1)

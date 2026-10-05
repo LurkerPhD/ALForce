@@ -278,7 +278,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "IEEE_VALUE":  "f2c::ieee_value",
     "IEEE_IS_NAN": "f2c::ieee_is_nan",
     # IEEE_SUPPORT_INF/NAN are INQUIRY procedures: they ask whether the
-    # processor supports that class of value.  Every target deepf2c emits
+    # processor supports that class of value.  Every target alforce emits
     # for does, so the runtime answers TRUE — which is also what gfortran
     # folds them to (measured at -O0, so not an optimisation artefact).
     # They arrive via `USE, INTRINSIC :: IEEE_ARITHMETIC`, so a plain
@@ -563,7 +563,7 @@ def dominant_type_key(cpp_types: Any) -> str | None:
             best_rank, best_key = _rank, _key
     return best_key
 
-# ── Complete set of Fortran intrinsic names handled by deepf2c ────
+# ── Complete set of Fortran intrinsic names handled by alforce ────
 # This is the union of:
 #   - FORTRAN_INTRINSIC_TO_C keys (mapped to runtime C++ functions)
 #   - Character intrinsics handled inline by the codegen expression layer
@@ -640,7 +640,7 @@ INTRINSIC_MODULE_CONSTANTS = {
     "ISO_FORTRAN_ENV": {
         # Standard preconnected I/O units (F2018 12.5.1 / 13.8.2):
         # ERROR_UNIT = 0 (stderr), OUTPUT_UNIT = 6, INPUT_UNIT = 5 (the
-        # gfortran/ifort values deepf2c's runtime io.h implements).
+        # gfortran/ifort values alforce's runtime io.h implements).
         "ERROR_UNIT":     "f2c::error_unit",
         "OUTPUT_UNIT":    "f2c::output_unit",
         "INPUT_UNIT":     "f2c::input_unit",

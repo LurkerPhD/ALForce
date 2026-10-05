@@ -5,7 +5,7 @@
 ! module MODEL_STUF owns ``EIG_PARAMS(:)``, a derived type whose components
 ! include ALLOCATABLE arrays (EIGEN_VAL/MODE_NUM/GEN_MASS/EIGEN_VEC).
 ! gfortran sizes each allocatable component descriptor at 72 bytes, but the
-! deepf2c-generated header models it as ``f2c::arr`` (32 bytes), so the
+! alforce-generated header models it as ``f2c::arr`` (32 bytes), so the
 ! C++ struct is 296 bytes while the Fortran element stride is 440 bytes.
 ! ``f2c::fortran_array<T,1>::operator()`` indexes with ``sizeof(T)`` — for a
 ! derived type T whose C++ size differs from the native span, ``ARR(2)`` in
@@ -20,7 +20,7 @@
 ! the clobbered allocatable component).
 !
 ! Fortran:   PASS (SET_ARR writes 101/102; CHECK reads them back)
-! deepf2c:   FAIL (C++ stride 296 vs Fortran 440 clobbers ARR(1)%DATA
+! alforce:   FAIL (C++ stride 296 vs Fortran 440 clobbers ARR(1)%DATA
 !            descriptor → CHECK reports FAIL / aborts)
 
       MODULE GAP_DTYPE_ARR_MOD

@@ -11,7 +11,7 @@ C 决定。原实现按容器名写死了 arr / fixed_arr 两个重载, 故每�
 C 都有构造静默地无重载可用。修法在 write.h: 约束改为元素类型 is_fstring<E>。
 C
 C Fortran:   通过 (输出 "  1  2  3")
-C deepf2c:   失败 (no matching function for call to
+C alforce:   失败 (no matching function for call to
 C            'write(f2c::common_ref<int>&, f2c::farrs_view<f2c::fstring<1>,1200,1>&)')
 C
 C 注意 FMT 必须是**哑元**: 局部的 CHARACTER*1 FMT(1200) 在两种实现下都

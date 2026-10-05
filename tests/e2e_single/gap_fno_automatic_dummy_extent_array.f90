@@ -1,6 +1,6 @@
 ! gap_fno_automatic_dummy_extent_array — a local automatic array whose
 ! explicit-shape extent references a dummy (INTENT(IN)) argument.  Under
-! -fno-automatic deepf2c hoists the local to file-scope static storage, but
+! -fno-automatic alforce hoists the local to file-scope static storage, but
 ! the array's extent still references the dummy-argument name, which only
 ! exists inside the function body -> the file-scope declaration references an
 ! undeclared identifier -> BUILD_FAIL.
@@ -24,7 +24,7 @@
 !
 ! NEEDS_FNO_AUTOMATIC
 ! Fortran: PASS (prints PASS)
-! deepf2c: FAIL (build: 'n' was not declared in this scope)
+! alforce: FAIL (build: 'n' was not declared in this scope)
       SUBROUTINE FILL_ARR(N)
       IMPLICIT NONE
       INTEGER, INTENT(IN) :: N

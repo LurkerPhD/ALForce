@@ -1,5 +1,5 @@
 """
-Unified diagnostic system for deepf2c.
+Unified diagnostic system for alforce.
 
 All pipeline stages (lexer, parser, semantic, transformer, codegen)
 MUST use this module for error/warning reporting.  Never raise

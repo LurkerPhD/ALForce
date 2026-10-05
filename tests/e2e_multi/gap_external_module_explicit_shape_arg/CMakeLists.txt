@@ -13,11 +13,11 @@
 # calling PRINCIPAL_3D(STRAIN, ...) with MODEL_STUF.f03 converted in the same
 # run.
 #
-# deepf2c:   FAIL (build: request for member 'data' in non-class type
+# alforce:   FAIL (build: request for member 'data' in non-class type
 #                   'f2c_r8 [9]')
 # Fortran:   PASS (prints 12.0 + GAP_SELFCHECK_PASS)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS DRIVER.f90 USE_STRN.f90 PRIN_3D.f90 MOD.f90)
 
@@ -35,7 +35,7 @@ add_dependencies(all_fortran f2c_gap_external_module_explicit_shape_arg_${FC_COM
 # STRAIN enters global_symbols as an array — exactly like MODEL_STUF.f03 being
 # converted in the full MYSTRAN pipeline run.  The generated USE_STRN.h then
 # declares the bare C array extern while USE_STRN.cpp calls .data() → BUILD_FAIL.
-deepf2c_add_convert(gap_external_module_explicit_shape_arg MOD.f90 USE_STRN.f90)
+alforce_add_convert(gap_external_module_explicit_shape_arg MOD.f90 USE_STRN.f90)
 
 # ── 3) C++ executable (all Fortran native, USE_STRN.cpp C++) ───
 # MOD.f90 is compiled into both targets → each writes its own .mod, so the

@@ -5,7 +5,7 @@
 # Gap: DSBAND_PREFAC.f does
 #     USE ARPACK_LANCZOS_EIG, ONLY : dsaupd, dseupd, cr13_a
 # where cr13_a is a module PARAMETER (character(1*byte), parameter :: cr13_a
-# = char(13)). deepf2c emits `cr13_a` as a bare identifier in the consumer
+# = char(13)). alforce emits `cr13_a` as a bare identifier in the consumer
 # (no F2C_ABI_MODULE prefix, no declaration), and the module header never
 # exports PARAMETER constants (plain module variables like modnam1/logfil
 # DO get extern declarations). g++ fails with:
@@ -15,7 +15,7 @@
 # CHAR(13); subs.f imports it via USE GAP_MOD, ONLY: CR13. Cross-file
 # conversion makes subs.cpp reference bare `cr13` with no declaration.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f subs.f mod.f)
 
@@ -29,7 +29,7 @@ set_target_properties(f2c_gap_use_module_param_char_${FC_COMPILER} PROPERTIES
 
 # ── 2) Convert target (pipeline — both mod.f and subs.f so the
 #       cross-file module PARAMETER reference reproduces) ──────
-deepf2c_add_convert(gap_use_module_param_char mod.f subs.f)
+alforce_add_convert(gap_use_module_param_char mod.f subs.f)
 
 # ── 3) C++ executable: Fortran driver + converted mod.cpp + subs.cpp.
 #       subs.cpp references bare `cr13` (no declaration anywhere) →

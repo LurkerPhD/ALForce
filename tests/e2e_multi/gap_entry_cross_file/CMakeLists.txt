@@ -1,12 +1,12 @@
 # gap_entry_cross_file — ENTRY point cross-file reference broken
 # Extracted from NASTRAN/mis/amgb1.f + algpr.f (BUG1 in if-debug)
 #
-# Gap: deepf2c does NOT emit #include "callee.h" in caller.h
+# Gap: alforce does NOT emit #include "callee.h" in caller.h
 #      because func_def_file only tracks main subroutine names,
 #      not ENTRY point names.
 #      Inline extern workaround is scoped inside {} → 2nd IF block fails.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f caller.f callee.f)
 
@@ -18,7 +18,7 @@ set_target_properties(f2c_gap_entry_cross_file_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (caller.f + callee.f for cross-file context) ─
-deepf2c_add_convert(gap_entry_cross_file caller.f callee.f)
+alforce_add_convert(gap_entry_cross_file caller.f callee.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

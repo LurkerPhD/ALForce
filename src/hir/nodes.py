@@ -1,5 +1,5 @@
 """
-High-level Intermediate Representation (HIR) for deepf2c.
+High-level Intermediate Representation (HIR) for alforce.
 
 HIR sits between the Fortran AST (parse output) and the CppIR
 (codegen input).  It represents Fortran program units with all

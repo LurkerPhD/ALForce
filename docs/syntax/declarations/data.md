@@ -71,4 +71,4 @@ See [`types/complex.md`](../types/complex.md#parser) for complex negation in DAT
 Value list length must match declared dimensions.
 
 ### DATA and SAVE
-DATA initialization implies SAVE (static storage). DeepF2C emits `static` for initialized locals.
+DATA initialization implies SAVE (static storage). ALForce emits `static` for initialized locals.

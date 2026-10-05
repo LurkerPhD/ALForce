@@ -8,7 +8,7 @@ C The label f2c_continue_S is never emitted, causing g++ error:
 C   error: label 'f2c_continue_S' used but not defined
 C
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (C++ build error — undefined label)
+C alforce:   FAIL (C++ build error — undefined label)
       SUBROUTINE TESTIT
       INTEGER CYCLES
       CYCLES = 10

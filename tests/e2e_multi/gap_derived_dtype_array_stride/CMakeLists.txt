@@ -4,7 +4,7 @@
 # Mirror of MYSTRAN 103_three_subcases.bdf (CRASHED): the native module
 # owns a derived-type array whose element type has ALLOCATABLE components
 # (MODEL_STUF's EIG_PARAMS(:) / EIG_PARAMS_TYPE).  gfortran sizes each
-# allocatable component descriptor at 72 bytes; the deepf2c-generated
+# allocatable component descriptor at 72 bytes; the alforce-generated
 # header models them as f2c::arr (32 bytes), so the C++ struct is 296 bytes
 # while the native element stride is 440.  f2c::fortran_array::operator()
 # indexes with sizeof(T), so converted SET_ARR writing ARR(I_SUB) for
@@ -13,10 +13,10 @@
 # descriptor (LINK4's DEALLOCATE-of-garbage free() SIGSEGV).
 #
 # Fortran:   PASS (prints PASS)
-# deepf2c:   FAIL (C++ clobbers ARR(1)%DATA descriptor → CHECK prints FAIL
+# alforce:   FAIL (C++ clobbers ARR(1)%DATA descriptor → CHECK prints FAIL
 #            or the native reader aborts)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS gap_dtype_arr_mod.f90 gap_dtype_arr_sub.f90 gap_dtype_arr_main.f90)
 
@@ -30,7 +30,7 @@ set_target_properties(f2c_gap_derived_dtype_array_stride_${FC_COMPILER} PROPERTI
 add_dependencies(all_fortran f2c_gap_derived_dtype_array_stride_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — all 3 files) ─────────────────
-deepf2c_add_convert(gap_derived_dtype_array_stride ${FORT_SRCS})
+alforce_add_convert(gap_derived_dtype_array_stride ${FORT_SRCS})
 
 # ── 3) C++ executable (module + main native, SET_ARR converted) ──
 #    Only gap_dtype_arr_sub.f90 is linked as C++ — the mixed-build shape

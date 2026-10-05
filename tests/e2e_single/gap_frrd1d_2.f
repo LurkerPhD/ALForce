@@ -4,7 +4,7 @@ C inner loop variable. The shared body copy lacks labels from the
 C inner loop, so gotos reference labels in the first copy's scope
 C which are after loop variable declarations.
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL — goto skips initialization)
+C alforce:   FAIL (BUILD_FAIL — goto skips initialization)
       PROGRAM GAP_WH_FRRD1D_2
       CALL WORK(3, 2)
       END

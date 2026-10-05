@@ -12,7 +12,7 @@ C   spec_prefixes[0] 的 30 空格前缀被重新输出 → 一行被拆成
 C   32+32+30 三行且每行带 30X 前缀。Fortran 参考输出是单行 94 字符。
 C   (CHARACTER*1 数组 + A1 格式同样触发; 这里是数组元素逐个消费 spec)
 C Fortran: 通过 (编译并运行, 单行 30X + 94 字符)
-C deepf2c: 失败 (DIFF, C++ 拆成 3 行)
+C alforce: 失败 (DIFF, C++ 拆成 3 行)
       PROGRAM GAP_FMT_LONG_A1_ARRAY
       CHARACTER*1 A(94)
       DATA A /94*'X'/

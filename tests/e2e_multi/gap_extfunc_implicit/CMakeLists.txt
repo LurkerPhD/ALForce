@@ -1,14 +1,14 @@
 # gap_extfunc_implicit — EXTERNAL function type inference with IMPLICIT
-# Tests that deepf2c respects IMPLICIT INTEGER (A-Z) when inferring the
+# Tests that alforce respects IMPLICIT INTEGER (A-Z) when inferring the
 # return type of an EXTERNAL function, rather than using default rules.
 #
 # caller.f has IMPLICIT INTEGER (A-Z) + EXTERNAL CFUNC.
 # CFUNC starts with 'C' — default rules say REAL, IMPLICIT says INTEGER.
-# deepf2c must use the IMPLICIT rule for temp variable types.
+# alforce must use the IMPLICIT rule for temp variable types.
 #
 # lib.f stays native Fortran; only caller.f is converted to C++.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f caller.f lib.f)
 
@@ -19,7 +19,7 @@ set_target_properties(f2c_gap_extfunc_implicit_${FC_COMPILER} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
 
 # Convert target (pipeline — process caller.f for C++ generation)
-deepf2c_add_convert(gap_extfunc_implicit caller.f)
+alforce_add_convert(gap_extfunc_implicit caller.f)
 
 # C++ executable: caller.cpp (C++) + driver.f + lib.f (native Fortran)
 set(GENERATED_CPP "${GEN_DIR}/caller.cpp")

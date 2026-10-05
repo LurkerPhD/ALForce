@@ -17,7 +17,7 @@ Two things are pinned here, and both were wrong in opposite directions.
 
 3. stderr IS NOT PART OF THE RECORD.  It is a compiler/runtime implementation
    detail: for `STOP 2345` gfortran writes "STOP 2345" and ifort writes "2345".
-   Comparing it would demand that deepf2c reproduce gfortran's stderr byte for
+   Comparing it would demand that alforce reproduce gfortran's stderr byte for
    byte, and would let two different crashes compare equal when their messages
    resemble each other.  stdout is the record.
 """

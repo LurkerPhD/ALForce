@@ -1,6 +1,6 @@
 ! gap_char_array_len_dummy_substr_write — CHARACTER array local whose element
 ! length is LEN(LEN(*)) of a dummy, with substring writes, is lowered to
-! f2c::fstring<1> by deepf2c (fstring<1> truncates the substring writes to
+! f2c::fstring<1> by alforce (fstring<1> truncates the substring writes to
 ! 1 char), so the assembled card written to the record is corrupted.
 !
 ! Source: benchmarks/MYSTRAN/Source/LK1/L1A-BD/BD_TEMPD.f90
@@ -13,7 +13,7 @@
 ! (JCARD_LEN = 16; CARD arrives with BD_ENTRY_LEN = 256 chars.)
 !
 ! Fortran:   PASS (prints the 3 assembled fields of CARDIJ(1))
-! deepf2c:   DIFF (CARDIJ(1) truncated to 1 char by fstring<1>)
+! alforce:   DIFF (CARDIJ(1) truncated to 1 char by fstring<1>)
       PROGRAM GAP_CHAR_ARR_LEN_DUMMY_SUBSTR_WRITE
       IMPLICIT NONE
       CHARACTER(LEN=256) :: CARD

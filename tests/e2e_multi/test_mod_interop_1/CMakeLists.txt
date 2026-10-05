@@ -66,8 +66,8 @@ add_dependencies(all_fortran  f2c_test_mod_interop_1_${FC_COMPILER})
 add_dependencies(all_cpp      f2c_test_mod_interop_1_cpp)
 
 # ── 3) Convert target (pipeline) ──────────────────────────────
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(test_mod_interop_1 math_mod.f90 main.f90)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(test_mod_interop_1 math_mod.f90 main.f90)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
 set(_int8_flag "")

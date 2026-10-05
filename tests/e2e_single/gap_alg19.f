@@ -3,7 +3,7 @@ C NEEDS_FNO_AUTOMATIC
 C EDD cycle: alg19   failure: DIFF (benchmark T16-01-1A)
 C
 C Root cause: in Fortran the DO-loop variable K is a single variable
-C shared by all loops. deepf2c localizes the loop variable of the
+C shared by all loops. alforce localizes the loop variable of the
 C single-statement DO 220 K=1,5 (nested inside the outer DO 290 loop
 C and calling an external subroutine with constant args) into a
 C block-scoped local `k` whose lifetime extends to the end of the
@@ -35,7 +35,7 @@ C Multi-statement DO loop (DO 140 analog): after it K = NRAD+1 = 2
 C Outer DO 290 analog (J loop)
       DO 290 J = 1,NLINES
 C Single-statement DO loop calling an external sub with constant
-C args: this is what makes deepf2c emit a block-scoped local `k`
+C args: this is what makes alforce emit a block-scoped local `k`
       DO 220 K = 1,5
   220 CALL SUB3 (D(1,K), B(K), 8, 1, 0)
 C Reassign K: expected K = NLE+1 = 3

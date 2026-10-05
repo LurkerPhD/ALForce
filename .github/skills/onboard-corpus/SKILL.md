@@ -343,7 +343,7 @@ plan = VerificationPlan.from_json(capture_verification(
     declaration='<the file that states its comparison rules>'))
 print(plan.problems())          # [] is the only acceptable answer
 plan.save(Path('<build tree>') / 'verification_plan.json')
-"          # run from the deepf2c checkout root
+"          # run from the alforce checkout root
 ```
 
 ## Available tools
@@ -359,7 +359,7 @@ python3 -c "
 from scripts_v2.onboard.extract import extract_protocol
 p = extract_protocol('<build tree>')     # runs the proof, refuses on failure
 p.save('<tree>/protocol_fortran.json')
-"          # run from the deepf2c checkout root
+"          # run from the alforce checkout root
 ```
 
 ## What this skill does not do

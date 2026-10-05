@@ -27,8 +27,8 @@ add_custom_target(f2c_module_param_model_inquiry_inlined_cpp
 add_dependencies(all_fortran f2c_module_param_model_inquiry_inlined_${FC_COMPILER})
 add_dependencies(all_cpp     f2c_module_param_model_inquiry_inlined_cpp)
 
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(module_param_model_inquiry_inlined p.f90 la_constants.f90 slassq.f90)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(module_param_model_inquiry_inlined p.f90 la_constants.f90 slassq.f90)
 
 set(_int8_flag "")
 if(INT8)

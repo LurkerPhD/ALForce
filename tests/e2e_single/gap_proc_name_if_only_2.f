@@ -24,7 +24,7 @@ C subroutine coexist without a name collision, so the fix must make the
 C IF-condition usage count, not rename the variable.
 C
 C Fortran:   OK (compiles + runs, prints NO MATCH / MATCH)
-C deepf2c:   FAIL (C++ build: 'solid' was not declared in this scope)
+C alforce:   FAIL (C++ build: 'solid' was not declared in this scope)
       SUBROUTINE SOLID
       RETURN
       END

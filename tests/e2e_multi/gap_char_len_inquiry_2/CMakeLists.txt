@@ -7,12 +7,12 @@
 # converted and the cross-file USE path applies.
 #
 # Fortran:   PASS (stre_opt == 'VONMISES' → RES='Y')
-# deepf2c:   FAIL (DIFF — generated C++ prints 'N')
+# alforce:   FAIL (DIFF — generated C++ prints 'N')
 #
 # See header comments in mod_a.f90 / mod_b.f90 / sub_check.f90 for the
 # root-cause chain (ModuleUsePass snapshot vs CharLenResolutionPass order).
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub_check.f90 mod_a.f90 mod_b.f90)
 
@@ -26,7 +26,7 @@ set_target_properties(f2c_gap_char_len_inquiry_2_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_gap_char_len_inquiry_2_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — ALL files → C++) ─────────────
-deepf2c_add_convert(gap_char_len_inquiry_2 driver.f90 sub_check.f90 mod_a.f90 mod_b.f90)
+alforce_add_convert(gap_char_len_inquiry_2 driver.f90 sub_check.f90 mod_a.f90 mod_b.f90)
 
 # ── 3) C++ executable (all .cpp) ───────────────────────────────
 set(GENERATED_CPP

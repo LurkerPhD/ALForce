@@ -19,7 +19,7 @@
 # The same-name collision also happens when the PARAMETER and the local
 # variable live in the same file (redefinition instead of extern+static).
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 local_var.f90 param.f90)
 
@@ -32,7 +32,7 @@ set_target_properties(f2c_gap_param_save_static_conflict_${FC_COMPILER} PROPERTI
 
 # ── 2) Convert target (pipeline — both .f90 files so ctx.param_globals
 #       collects NCOLS from param.f90 while local_var.f90 is lowered) ─
-deepf2c_add_convert(gap_param_save_static_conflict ${FORT_SRCS})
+alforce_add_convert(gap_param_save_static_conflict ${FORT_SRCS})
 
 # ── 3) C++ executable (driver.f90 is Fortran entry, both .cpp are C++) ──
 set(GENERATED_CPP

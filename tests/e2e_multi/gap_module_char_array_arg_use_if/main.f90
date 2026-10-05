@@ -26,7 +26,7 @@
 ! variant and passes after the f2c::len(C array) overload was added.)
 !
 ! Fortran:   PASS (prints PASS: HELLO)
-! deepf2c:   FAIL (BUILD_FAIL — .data() on non-class C array)
+! alforce:   FAIL (BUILD_FAIL — .data() on non-class C array)
 PROGRAM MAIN
   USE SCONTR_LIKE
   USE PARSE_STR_IFACE

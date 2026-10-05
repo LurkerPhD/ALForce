@@ -37,10 +37,10 @@ wrong target composition).
    report `tdd_log/<entry_id>_report.json` (the `root_cause` field) and the
    newest `tdd_log/tdd_*_<entry_id>.log` to understand why the fixer hit
    `need_help`.
-2. **Diagnose** — confirm the defect is **test infra**, not a deepf2c
+2. **Diagnose** — confirm the defect is **test infra**, not a alforce
    semantic gap. Compare the test's `CMakeLists.txt` with sibling tests in
    `tests/e2e_multi/` for the standard pattern (module dirs, target
-   composition, include/link lines, `deepf2c_add_convert` wiring).
+   composition, include/link lines, `alforce_add_convert` wiring).
 3. **Repair** — fix only the test-infra file(s), typically
    `tests/**/CMakeLists.txt`. Never weaken the test: do NOT touch
    `add_test` / `set_tests_properties` semantics, sources, `f2c_convert.txt`,

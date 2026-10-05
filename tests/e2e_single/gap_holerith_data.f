@@ -1,7 +1,7 @@
 C gap_holerith_data.f -- source: benchmarks/NASTRAN-95/source/bd/itembd.f
 C EDD cycle: itembd  failure: BUILD_FAIL (bisect 20260805)
 C
-C Block DATA with Hollerith constants (4HXXXX). deepf2c emits the
+C Block DATA with Hollerith constants (4HXXXX). alforce emits the
 C Hollerith literal verbatim:  *(ptr) = 4HEQSS;  which C++ parses as
 C numeric literal 4 + user-defined-literal suffix EQSS →
 C 'unable to find numeric literal operator "operator""HEQSS"'.

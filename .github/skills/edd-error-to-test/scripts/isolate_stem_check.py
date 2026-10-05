@@ -9,7 +9,7 @@ C++ (stem_status = PASS for it, TODO for everything else), run the failing
 deck against the golden baseline, and report whether the failure reproduces.
 
 MODULE producers: a stem that DEFINES a module cannot be converted alone —
-deepf2c's .cpp exports module variables via F2C_ABI_MODULE but produces no
+alforce's .cpp exports module variables via F2C_ABI_MODULE but produces no
 Fortran .mod, so every Fortran consumer of that module fails to compile
 ("Cannot open module file ... .mod").  For such a stem the conversion set is
 the TRANSITIVE consumer closure (consumers, their consumers, ... any depth),
@@ -64,7 +64,7 @@ def _consumer_closure(deps: dependency.ModuleDependencies,
     defines (and consumers-of-consumers, ...).
 
     A MODULE producer converted to C++ stops emitting its Fortran ``.mod``
-    (deepf2c's .cpp exports module variables via F2C_ABI_MODULE but produces
+    (alforce's .cpp exports module variables via F2C_ABI_MODULE but produces
     no .mod), so every Fortran consumer of that module would fail to compile
     ("Cannot open module file ... .mod").  To keep the isolated build green,
     the whole consumer chain must be converted to C++ too — converted
@@ -110,9 +110,9 @@ _MISSING_PATTERNS = (
 
 def _extract_missing_features(output: str, convert: set[str],
                               cpp_candidates: Path) -> dict:
-    """Parse build output for deepf2c missing-feature errors.
+    """Parse build output for alforce missing-feature errors.
 
-    When the isolated build fails because a converted stem uses a deepf2c
+    When the isolated build fails because a converted stem uses a alforce
     feature that the runtime/emitter does not implement (e.g. ``fstring``
     has no member ``slice``), extract the failing stem + the missing C++
     symbol + the Fortran construct so the error-to-test extract skill can
@@ -237,11 +237,11 @@ def isolate_build(stem: str, state_path: Path, build_dir: Path,
         if missing:
             report = build_dir / '_isolate_failure.json'
             report.write_text(json.dumps(missing, indent=2))
-            print(f"\n[isolate] {len(missing['features'])} missing deepf2c "
+            print(f"\n[isolate] {len(missing['features'])} missing alforce "
                   f"feature(s) — report written to {report}", file=sys.stderr)
             print("[isolate] → extract skill: read that report and produce a "
                   "minimal gap test for each missing feature "
-                  "(e.g. gap_<feature>.f), so it FAILs on deepf2c "
+                  "(e.g. gap_<feature>.f), so it FAILs on alforce "
                   "(feature unimplemented) and is a valid TDD case.",
                   file=sys.stderr)
         sys.exit(3)

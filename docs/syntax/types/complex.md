@@ -128,7 +128,7 @@ R = C   ! implicit: takes real part only
 r = c.re;
 ```
 
-**Bug fixed**: Initially deepf2c emitted `r = c` which caused C++ compile error.
+**Bug fixed**: Initially alforce emitted `r = c` which caused C++ compile error.
 Now generates explicit `.re` access for COMPLEX→REAL assignment and COMPLEX→INTEGER.
 
 ## 6. I/O

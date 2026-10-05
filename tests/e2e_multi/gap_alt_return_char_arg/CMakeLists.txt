@@ -17,7 +17,7 @@
 # Targets:
 #   f2c_gap_alt_return_char_arg_fortran — both files as Fortran
 #   f2c_gap_alt_return_char_arg_cpp     — both files as C++ (full conversion)
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.f callee.f)
 
@@ -29,7 +29,7 @@ set_target_properties(f2c_gap_alt_return_char_arg_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline — only files listed in f2c_convert.txt) ─
-deepf2c_add_convert(gap_alt_return_char_arg main.f callee.f)
+alforce_add_convert(gap_alt_return_char_arg main.f callee.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

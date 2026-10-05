@@ -83,8 +83,8 @@ add_dependencies(f2c_multi_nastran_mock_cpp f2c_multi_nastran_mock_convert)
 add_dependencies(all_cpp f2c_multi_nastran_mock_cpp)
 
 # ── 3) Convert target (pipeline) ──────────────────────────────
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(multi_nastran_mock ${FORT_SRCS})
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(multi_nastran_mock ${FORT_SRCS})
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
 set(_int8_flag "")

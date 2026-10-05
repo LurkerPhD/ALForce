@@ -48,7 +48,7 @@ See [`arrays/`](../arrays/) for full array handling.
 
 ### Implicit Typing
 When no type declaration exists, Fortran infers type from first letter (I-N → INTEGER, else REAL).
-DeepF2C replicates this in semantic pass.
+ALForce replicates this in semantic pass.
 
 ### IMPLICIT NONE
 F90 `IMPLICIT NONE` → all variables must be explicitly typed.

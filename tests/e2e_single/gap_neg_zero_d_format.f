@@ -7,14 +7,14 @@ C       - DIVC (label 150):  OUTC(2) = (INC1(2)*INC2(1) - INC1(1)*INC2(2))/DENOM
 C         0*(-x) - (+x)*0 = -0.0 - 0.0 = -0.0
 C       gfortran 在 D 编辑描述符下保留负号, 输出 "-0.00000000D+00"
 C       (golden: "DIVCX = (-0.19230768D-05,-0.00000000D+00)")。
-C       deepf2c runtime 的 fortran_e_format (src/runtime/write.h) 用
+C       alforce runtime 的 fortran_e_format (src/runtime/write.h) 用
 C       `fabs(val) == 0.0` 判定零值, 对 -0.0 也走正零分支, 输出
 C       " 0.00000000D+00" (14 字符 + 前导空格凑足 D15.8 宽度), 丢失负号。
 C       该符号丢失还会改变字段宽度, 使 FORMAT 的 1H, 逗号后多出一个
 C       空格, 与 Fortran 的 ",-0.00000000D+00" 产生可检测的 DIFF。
 C
 C Fortran:   通过 (输出 "-0.00000000D+00")
-C deepf2c:   失败 (DIFF, 输出 " 0.00000000D+00")
+C alforce:   失败 (DIFF, 输出 " 0.00000000D+00")
       PROGRAM GAP_NEG_ZERO_D_FORMAT
       DOUBLE PRECISION DENOM, OUTC1, OUTC2
       DOUBLE PRECISION INC1R, INC1I, INC2R, INC2I

@@ -9,7 +9,7 @@
 # ftruncate leaves a null-byte hole).  The read-back stdout differs
 # between the pure-Fortran and mixed builds.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f open_file.f90)
 
@@ -21,7 +21,7 @@ set_target_properties(f2c_gap_open_fortran_write_overwrite_${FC_COMPILER} PROPER
 )
 
 # ── 2) Convert target (pipeline — open_file.f90) ─
-deepf2c_add_convert(gap_open_fortran_write_overwrite open_file.f90)
+alforce_add_convert(gap_open_fortran_write_overwrite open_file.f90)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

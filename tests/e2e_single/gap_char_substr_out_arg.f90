@@ -13,7 +13,7 @@
 ! never updated (GRID/COORD columns stay blank, values stay all-zero).
 !
 ! Fortran:   PASS (prints the assembled line with GID=12, COORD=0, 6 values)
-! deepf2c:   DIFF (LINE_BUF keeps its original blanks — write lost)
+! alforce:   DIFF (LINE_BUF keeps its original blanks — write lost)
 !
 ! Minimal repro: CHARACTER substring as OUT arg of a call.
       PROGRAM GAP_CHAR_SUBSTR_OUT_ARG

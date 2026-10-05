@@ -2,7 +2,7 @@ C gap_wh_trapad_8.f - Source: benchmarks/NASTRAN-95/source/mis/trapad.f
 C Prod cycle: trapad  Failure: BUILD_FAIL
 C A 2D array in a SUBROUTINE with SAVE, EQUIVALENCEd with larger 1D arrays
 C shared across multiple EQUIVALENCE groups at different offsets.
-C deepf2c skips 2D view creation for static SUBROUTINE-local variables
+C alforce skips 2D view creation for static SUBROUTINE-local variables
 C (generator.py L14443: "not (is_static and self.current_function)"),
 C generating flat 1D array + 2D indexing -> "2-arg call requires 2D array"
       SUBROUTINE TRAPAD_GAP

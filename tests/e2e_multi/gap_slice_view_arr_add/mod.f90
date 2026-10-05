@@ -20,7 +20,7 @@
 ! (CALC_K6ROT.cpp:106, identical error).
 !
 ! Fortran:   PASS (compiles and runs, prints 2.0 2.0 2.0)
-! deepf2c:   FAIL (BUILD_FAIL — sub.cpp compile error, same as CALC_K6ROT.cpp)
+! alforce:   FAIL (BUILD_FAIL — sub.cpp compile error, same as CALC_K6ROT.cpp)
 module gap_slice_mod
   implicit none
   real(8), allocatable :: ke(:,:)

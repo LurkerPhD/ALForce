@@ -2,7 +2,7 @@ C gap_alg1.f -- Source: benchmarks/NASTRAN-95/source/mis/alg1.f
 C Production cycle: alg1   Failure: BUILD_FAIL
 C
 C Fortran:   PASS (compiles + runs, prints 2.0)
-C deepf2c:   FAIL — generated C++ declares the COMMON /GAS/ member as
+C alforce:   FAIL — generated C++ declares the COMMON /GAS/ member as
 C            `gamma` but references it as `gamma_` (GAMMA collides with the
 C            Fortran intrinsic GAMMA, so the symbol's cpp_name is gamma_).
 C            g++: error: 'gamma_' was not declared in this scope

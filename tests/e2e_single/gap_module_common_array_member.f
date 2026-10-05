@@ -10,7 +10,7 @@ C the right byte size), but the member reference is emitted as a scalar
 C local instead of a COMMON binding, so iparam(1) does not compile.
 C
 C Fortran:   PASS (prints  iparam1=          42  iparam2=           7)
-C deepf2c:   FAIL (g++ build error: 'iparam' cannot be used as a function)
+C alforce:   FAIL (g++ build error: 'iparam' cannot be used as a function)
       MODULE GAP_COMMON_ARRAY_MOD
       CONTAINS
       SUBROUTINE FOO

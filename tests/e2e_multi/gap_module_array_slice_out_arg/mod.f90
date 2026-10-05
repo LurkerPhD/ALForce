@@ -8,7 +8,7 @@
 ! "SNORM IS TOO FAR FROM MIDSURFACE NORMAL" in the C++ run, absent in Fortran)
 !
 ! MITC_STUF is a native-Fortran module whose variables are exposed to the
-! converted unit as bare C arrays (extern f2c_r8 director[3*8]).  deepf2c
+! converted unit as bare C arrays (extern f2c_r8 director[3*8]).  alforce
 ! lowers the slice operand DIRECTOR(:,GP) to
 !   f2c::raw_array_slice<f2c_r8>(director, {3,8}, {1,1}, {1,gp}, {3,gp}, {1,1})
 ! whose multi-dim overload ALWAYS returns an owning copy, and f2c_arg then

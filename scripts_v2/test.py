@@ -278,7 +278,7 @@ def cmd_report(args) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description='DeepF2C Test Runner (v2)')
+    ap = argparse.ArgumentParser(description='ALForce Test Runner (v2)')
     sub = ap.add_subparsers(dest='cmd')
 
     p_list = sub.add_parser('list', help='list discovered tests')

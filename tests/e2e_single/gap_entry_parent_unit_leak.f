@@ -4,7 +4,7 @@ C       + benchmarks/NASTRAN-95/source/mis/page2.f (SUBROUTINE PAGE2, 变量 PAG
 C 生产周期: baseline  失败: BUILD_FAIL
 C   page2.cpp:89:5: error: '_ret_page_' was not declared in this scope
 C Fortran:   通过 (编译并运行 exit 0, stdout 自检)
-C deepf2c:   失败 (生成的 C++ 编译错误: '_ret_pagx_' was not declared)
+C alforce:   失败 (生成的 C++ 编译错误: '_ret_pagx_' was not declared)
 C
 C 根因: src/lowering/entry_hir.py lower_entry() 在 ENTRY 拆分期间设置
 C   pass_inst._current_parent_unit_name = <父例程名>, 但恢复上下文时

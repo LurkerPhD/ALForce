@@ -18,7 +18,7 @@
 #   f2c_gap_amgt1t_fortran — all files as Fortran
 #   f2c_gap_amgt1t_cpp     — alg13+amgt1t+apdb2a → C++, main stays Fortran
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS gap_amgt1t_main.f gap_amgt1t_alg13.f gap_amgt1t_amgt1t.f gap_amgt1t_apdb2a.f)
 
@@ -55,7 +55,7 @@ set_target_properties(f2c_gap_amgt1t_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target ────────────────────────────────────────
-deepf2c_add_convert(gap_amgt1t ${CPP_SRCS})
+alforce_add_convert(gap_amgt1t ${CPP_SRCS})
 
 # ── 3) C++ executable (main.f is Fortran, three .cpp are C++) ──
 set(GENERATED_CPP

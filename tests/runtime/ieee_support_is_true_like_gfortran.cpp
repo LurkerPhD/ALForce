@@ -2,7 +2,7 @@
 //
 // 语料事实：`ieeeck.f` 经 `USE, INTRINSIC :: IEEE_ARITHMETIC` 引入这些查询，
 // gfortran 给模块过程 **mangled** 名（`__ieee_arithmetic_MOD_ieee_support_inf_4`），
-// 而 deepf2c 发射裸 `ieee_support_inf_` —— 该符号不存在于任何地方。
+// 而 alforce 发射裸 `ieee_support_inf_` —— 该符号不存在于任何地方。
 // 修法是给运行期实现并登记（发射形态那一半在 tests/codegen_check/）。
 //
 // 断言比对的是运行库的**规范 `.TRUE.` 值**（`F2C_TRUE4`），不是字面量 `-1`：

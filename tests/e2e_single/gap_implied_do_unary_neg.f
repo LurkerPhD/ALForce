@@ -10,7 +10,7 @@ C              f2c::write(6, fmt), -(a(j)), 1, 6;
 C          (emits ONE value with a stale/out-of-range loop variable) instead of:
 C              f2c::write(6, fmt), f2c::ido(1, 6, [=](f2c_i4 j){ return -(a(j)); });
 C gfortran: OK   (6 values printed)
-C deepf2c:  DIFF (only the first value is emitted)
+C alforce:  DIFF (only the first value is emitted)
       PROGRAM GAP_IDO_UNARY_NEG
       REAL A(6)
       DATA A /1.0, 2.0, 3.0, 4.0, 5.0, 6.0/

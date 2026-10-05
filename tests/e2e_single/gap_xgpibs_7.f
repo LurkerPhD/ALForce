@@ -6,7 +6,7 @@ C   IMPLICIT INTEGER (A-Z)
 C   COMMON /SYSTEM/ XSYS(90),LPCH
 C   EXTERNAL LSHIFT,RSHIFT,ANDF,ORF,COMPLF
 C   ISGNON = LSHIFT(1, XSYS(40)-1)
-C deepf2c generates temp for (XSYS(40)-1) as f2c_real (float) instead of
+C alforce generates temp for (XSYS(40)-1) as f2c_real (float) instead of
 C f2c_integer (integer).  With the void* ABI, the float bit pattern of
 C 34.0 (0x42080000) is reinterpreted as integer 1108344832, causing
 C a garbage shift result.  This cascades through all bit-manip ops.
@@ -28,7 +28,7 @@ C amount), the test fails.  The exact expected value depends on whether
 C the LSHIFT implementation does 32-bit or 64-bit shifting.
 C Compare LSHIFT result against ISHFT with the same expression.
 C In Fortran, LSHIFT wraps ISHFT, so both should produce the same result.
-C In C++ (deepf2c), LSHIFT is EXTERNAL (void* ABI) while ISHFT is intrinsic
+C In C++ (alforce), LSHIFT is EXTERNAL (void* ABI) while ISHFT is intrinsic
 C (inline).  The COMMON array element expression (XSYS(40)-1) triggers a
 C temp type mismatch bug in the EXTERNAL codegen path (f2c_real vs
 C f2c_integer), causing LSHIFT to produce a different result than ISHFT.

@@ -2,10 +2,10 @@ C gap_wh_trapad_2.f — SUBROUTINE with SAVE + 2D EQUIVALENCE triggers static_as
 C Source: benchmarks/NASTRAN-95/source/mis/trapad.f
 C Prod cycle: trapad  Failure: BUILD_FAIL
 C Fortran:   OK
-C deepf2c:   FAIL (static_assert: "2-arg call requires 2D array")
+C alforce:   FAIL (static_assert: "2-arg call requires 2D array")
 C
 C Root cause: When a SUBROUTINE has a SAVE'd 2D array (e.g. A(4,4))
-C EQUIVALENCE'd to larger 1D arrays (B(16), C(20)), deepf2c codegen
+C EQUIVALENCE'd to larger 1D arrays (B(16), C(20)), alforce codegen
 C allocates only a flat 1D array (to accommodate the EQUIVALENCE group)
 C but does NOT create a 2D view for the SAVE'd array. The generated C++
 C then emits 2D subscript syntax a(i,j) on a 1D array, causing:

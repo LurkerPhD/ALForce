@@ -90,7 +90,7 @@ def test_a_scalar_local_survives_a_same_named_unit_in_another_file(tmp_path):
 
     留在 unit —— 判据是「**每个** TU 各自编得过」。两个文件都定义 `CHECK1`,
     链接必然符号重复, 所以 e2e(要链接)不成立; 而 codegen_check **根本不编译**
-    (convert-only, 见 tests/cmake/deepf2c_test.cmake 的 deepf2c_add_convert),
+    (convert-only, 见 tests/cmake/alforce_test.cmake 的 alforce_add_convert),
     所以"编得过"这个判据它表达不了。只有 unit 能「转译多文件 + 逐个 fsyntax-only」。
     """
     src = tmp_path / "src"

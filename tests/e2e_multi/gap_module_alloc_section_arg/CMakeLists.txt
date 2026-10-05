@@ -1,5 +1,5 @@
 # gap_module_alloc_section_arg — module 中 ALLOCATABLE 数组的 section 作为实参
-# 传给 explicit-shape 形参时，deepf2c 生成 `f2c_arg(xel.slice(...))`，而
+# 传给 explicit-shape 形参时，alforce 生成 `f2c_arg(xel.slice(...))`，而
 # USE-imported 模块数组是 native-Fortran descriptor（f2c::fortran_array），
 # 其 slice() 返回 slice_view（无 data() 成员），f2c_arg 的 fallback 重载把
 # slice_view 结构体自身地址当作数据指针传给被调子程序，被调子程序把结构体
@@ -21,9 +21,9 @@
 # f2c_arg 正确取数据指针 — 单文件测试无法复现，必须多文件。
 #
 # Fortran:   PASS (prints PASS)
-# deepf2c:   FAIL (DIFF — C(1,1)= 垃圾值，约 5.4e-310)
+# alforce:   FAIL (DIFF — C(1,1)= 垃圾值，约 5.4e-310)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS mod.f90 main.f90)
 
@@ -60,7 +60,7 @@ set_target_properties(f2c_gap_module_alloc_section_arg_${FC_COMPILER} PROPERTIES
 
 # ── 2) Convert target (pipeline — both mod.f90 and main.f90 so the
 #       cross-file module-array reference reproduces) ──────────
-deepf2c_add_convert(gap_module_alloc_section_arg mod.f90 main.f90)
+alforce_add_convert(gap_module_alloc_section_arg mod.f90 main.f90)
 
 # ── 3) C++ executable: native-Fortran mod.f90 + converted main.cpp.
 #       mod.cpp is NOT linked (its strong __gap_slice_mod_MOD_xel

@@ -18,7 +18,7 @@
 ! （遮蔽 extern，无冲突）；有该标记时提升为文件级 static → 冲突。
 !
 ! Fortran:   PASS (prints PASS PASS)
-! deepf2c:   FAIL (build: 'i'/'j' was declared 'extern' and later 'static')
+! alforce:   FAIL (build: 'i'/'j' was declared 'extern' and later 'static')
 module gap_priv_mod
   implicit none
   integer, private :: i = 0

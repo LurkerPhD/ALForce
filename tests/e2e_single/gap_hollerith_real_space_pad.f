@@ -20,12 +20,12 @@ C 根因(已确认): src/runtime/common.h 的 hollerith<T> 有两个特化:
 C   - 整数特化(integral) 用 0x20 空格填充剩余字节(正确, 符合 Fortran 惯例)
 C   - 浮点特化(floating_point) 用 T{0} 零初始化再 memcpy, 剩余字节为 NUL(0x00)
 C   Fortran 的 Hollerith 常量(1H / 1HE / 2HD 等不足 4 字符)赋给 REAL 变量时,
-C   gfortran/ifort 一律用空格填充剩余字节。deepf2c 生成
+C   gfortran/ifort 一律用空格填充剩余字节。alforce 生成
 C   f2c::hollerith<f2c_real>("E") → 字节 "E\0\0\0", 与 Fortran 的 "E   " 不一致,
 C   A4 输出即产生 NUL 字节 → DIFF。
 C
 C Fortran: 通过 (输出 "E   " / "D   ")
-C deepf2c: 失败 (DIFF, 输出 NUL 字节 "E\0\0\0" / "D \0\0")
+C alforce: 失败 (DIFF, 输出 NUL 字节 "E\0\0\0" / "D \0\0")
       PROGRAM GAP_HOLLERITH_REAL_SPACE_PAD
       REAL EBB, D
       DATA EBB / 1HE /, D / 2HD  /

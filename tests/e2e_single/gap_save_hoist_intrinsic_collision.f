@@ -1,6 +1,6 @@
 ! gap_save_hoist_intrinsic_collision.f
 ! Two subroutines each declare a local variable named NINT (=4, implicitly
-! SAVE) that collides with the Fortran intrinsic NINT.  deepf2c mangles such
+! SAVE) that collides with the Fortran intrinsic NINT.  alforce mangles such
 ! names to nint_ (decl_resolution intrinsic-collision suffix), then hoists
 ! the SAVE'd local to file scope per unit.  The cross-unit dedup check in
 ! _hoist_unit_saves compares the raw Fortran name ('nint') against the

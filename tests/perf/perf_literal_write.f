@@ -1,6 +1,6 @@
 C PERF_REPRO: MYSTRAN-style verbose pure-literal formatted WRITE (no data list).
 C Origin: MYSTRAN CORD_PROC/GP_FORCE_BALANCE write many giant literal-only
-C format strings via WRITE(6,'(...)') with NO data values.  deepf2c lowers each
+C format strings via WRITE(6,'(...)') with NO data values.  alforce lowers each
 C to a write_builder whose no-data path (write.h _fmt_no_data) runs a FULL
 C fortran_format_to_printf + a second string-strip pass even when the format is
 C pure literal text.  gfortran compiles the literal to a single stream write.

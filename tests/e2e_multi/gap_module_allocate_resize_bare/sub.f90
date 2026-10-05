@@ -2,7 +2,7 @@
 ! metype / elmtyp / nelgp / etype / type from native modules and ALLOCATEs
 ! module arrays otm_elfe / txt_elfe.  Mirrors ALLOCATE_CB_ELM_OTM.f90.
 !
-! deepf2c's ALLOCATE lowering (stmt_hir._lower_hir_allocate) emits the target
+! alforce's ALLOCATE lowering (stmt_hir._lower_hir_allocate) emits the target
 ! as a bare identifier:
 !   otm_elfe.resize(nrows_mat, nrows_txt);   <- 'otm_elfe' not declared
 !   txt_elfe.resize(nrows_txt);              <- 'txt_elfe' not declared

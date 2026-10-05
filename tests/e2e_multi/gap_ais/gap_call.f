@@ -7,7 +7,7 @@ C (gap_ais.f), the guard in _lower_hir_decl sees "dkl" as a call
 C target and skips the local variable declaration of DKL in AIS.
 C
 C gfortran: OK
-C deepf2c:  OK (this unit converts cleanly)
+C alforce:  OK (this unit converts cleanly)
 C
       SUBROUTINE CALLDKL (RR,ZZ)
       DIMENSION RR(4),ZZ(4)

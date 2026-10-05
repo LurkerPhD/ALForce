@@ -13,10 +13,10 @@
 # where stmt_hir._lower_module_array_whole_assign lowers the whole-array
 # assignment to `.fill(val)`.
 #
-# deepf2c:   PASS (with the _is_arr_operand fill overload)
+# alforce:   PASS (with the _is_arr_operand fill overload)
 # Fortran:   PASS (prints PASS)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.f90 sub.f90 gap_kll_mod.f90)
 
@@ -31,7 +31,7 @@ add_dependencies(all_fortran f2c_gap_module_alloc_array_assign_fill_variant_${FC
 
 # ── 2) Convert target (pipeline — all 3 files, so ModuleUsePass can
 #       resolve the module-array types; only sub.f90 is linked as C++) ──
-deepf2c_add_convert(gap_module_alloc_array_assign_fill_variant ${FORT_SRCS})
+alforce_add_convert(gap_module_alloc_array_assign_fill_variant ${FORT_SRCS})
 
 # ── 3) C++ executable (main.f90 + mod.f90 native, sub.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

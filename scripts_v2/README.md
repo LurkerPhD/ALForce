@@ -67,7 +67,7 @@ MY_FLOW = ['todo_parse',
    codegen_check/unit)显式分类,测试方法与验证方法各自分流。
    - `custom`:测试复杂场景下某机制是否正常的场景测试,案例自带验证
      方法(手写 CMakeLists + 自己的 CTest,如 multi_fallback /
-     multi_survey);判据 = 多文件目录 CMakeLists 无 deepf2c_add_convert。
+     multi_survey);判据 = 多文件目录 CMakeLists 无 alforce_add_convert。
    - 三阶段 run_config:转换(全部)→ 内容指纹判定(重转后 .cpp 集合
      没变的测试跳过构建+运行)→ 构建+运行对比;convert no-op 的测试
      走自己的 CTest。

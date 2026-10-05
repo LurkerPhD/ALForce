@@ -3,7 +3,7 @@ C called from a hot loop — the NASTRAN cdcomp/cloop idiom (complex banded
 C decomposition inner loop, D07-02-2A).
 C
 C Mechanism: gfortran allocates fixed-size locals on the stack (2 doubles =
-C 16 bytes, effectively registers).  The deepf2c conversion emits owning
+C 16 bytes, effectively registers).  The alforce conversion emits owning
 C f2c::arr<double> (heap-backed) which malloc/frees on EVERY call
 C (cloop/cxloop called ~200K times per deck => ~600K malloc/free pairs).
 C In D07-02-2A this is ~11% of all instructions (malloc+free+arr-ctor).

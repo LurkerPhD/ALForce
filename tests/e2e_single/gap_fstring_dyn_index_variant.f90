@@ -18,7 +18,7 @@
 ! compiles and runs.
 !
 ! Fortran:   PASS (prints "PASS: variant 2 1 1 4 2", exit 0)
-! deepf2c:   FAIL without the fstring_dyn index overload family
+! alforce:   FAIL without the fstring_dyn index overload family
 !            (no matching f2c::index(fstring_dyn, char) / std::string /
 !             fstring<1>)
 program gap_fstring_dyn_index_variant

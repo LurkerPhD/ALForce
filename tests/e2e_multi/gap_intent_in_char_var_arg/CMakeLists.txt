@@ -14,12 +14,12 @@
 #
 # Fortran:   PASS (prints 'GAP_CALLEE: Y N 10 5', 'GAP OK: NUM1= 1',
 #                  'GAP ALL OK'; exit 0)
-# deepf2c:   FAIL (caller.cpp does not compile — same const void* error)
+# alforce:   FAIL (caller.cpp does not compile — same const void* error)
 #
 # main.f90 / caller.f90 / callee.f90 are all converted (full-project
 # conversion mode, exactly the MYSTRAN edd pipeline).
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.f90 caller.f90 callee.f90)
 
@@ -33,7 +33,7 @@ set_target_properties(f2c_gap_intent_in_char_var_arg_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_gap_intent_in_char_var_arg_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — ALL files → C++) ─────────────
-deepf2c_add_convert(gap_intent_in_char_var_arg main.f90 caller.f90 callee.f90)
+alforce_add_convert(gap_intent_in_char_var_arg main.f90 caller.f90 callee.f90)
 
 # ── 3) C++ executable (all .cpp) ───────────────────────────────
 set(GENERATED_CPP

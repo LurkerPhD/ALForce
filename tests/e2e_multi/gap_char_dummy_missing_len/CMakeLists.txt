@@ -3,17 +3,17 @@
 # project-internal (conversion batch) but stays native Fortran at runtime.
 #
 # sub.f90 is converted to C++; fmt.f90 (native Fortran, CHARACTER(14) OUT
-# dummy, compiled with -fcheck=bounds) is linked as Fortran.  deepf2c generates
+# dummy, compiled with -fcheck=bounds) is linked as Fortran.  alforce generates
 # sub.cpp's call to FMT_ES14_6 without the hidden length argument because it
 # sees fmt.f90 in the same conversion batch, so gfortran's -fcheck=bounds
 # aborts with "Actual string length is shorter than the declared one".
 #
-# deepf2c:   FAIL (runtime: Fortran error "Actual string length is shorter
+# alforce:   FAIL (runtime: Fortran error "Actual string length is shorter
 #            than the declared one for dummy argument 'out' (N/14)" — the C++
 #            exe aborts before printing anything)
 # Fortran:   PASS (prints three 14-char values + done line)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 fmt.f90 ifs.f90)
 
@@ -34,7 +34,7 @@ set_source_files_properties(sub.f90 PROPERTIES COMPILE_FLAGS "-fno-automatic")
 add_dependencies(all_fortran f2c_gap_char_dummy_missing_len_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — sub.f90 + fmt.f90 + ifs.f90 → C++) ──
-deepf2c_add_convert(gap_char_dummy_missing_len ${FORT_SRCS})
+alforce_add_convert(gap_char_dummy_missing_len ${FORT_SRCS})
 
 # ── 3) C++ executable (fmt.f90 + ifs.f90 native, driver.cpp + sub.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/driver.cpp" "${GEN_DIR}/sub.cpp")

@@ -1,11 +1,11 @@
-# DeepF2C — Project Overview
+# ALForce — Project Overview
 
 > Part of the `docs/spec/` design-spec set.  Recommended reading order:
 > 01-overview → 04-architecture → 05-abi-spec → 08-syntax-matrix → 09-cli-api.
 
-## 1. What DeepF2C Is
+## 1. What ALForce Is
 
-DeepF2C is a transpiler that converts **Fortran 77 / Fortran 90** source code
+ALForce is a transpiler that converts **Fortran 77 / Fortran 90** source code
 (with Cray Pointer extensions) into **C++** source code, while preserving:
 
 - Numerical output equivalence (same stdout when run under the same flags)

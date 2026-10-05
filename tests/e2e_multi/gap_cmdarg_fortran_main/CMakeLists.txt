@@ -13,7 +13,7 @@
 # the converted subroutine ARGPROBE, which reads argv[0]. The driver
 # self-checks: PASS when the command line is visible, FAIL otherwise.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f argprobe.f)
 
@@ -25,7 +25,7 @@ set_target_properties(f2c_gap_cmdarg_fortran_main_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline — only argprobe.f is converted) ─
-deepf2c_add_convert(gap_cmdarg_fortran_main argprobe.f)
+alforce_add_convert(gap_cmdarg_fortran_main argprobe.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

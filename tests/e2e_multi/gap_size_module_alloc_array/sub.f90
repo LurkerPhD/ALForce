@@ -3,7 +3,7 @@
 ! function to it:
 !   IF (SIZE(ARR) < N) THEN ...
 !
-! deepf2c lowers SIZE() to a free-function call
+! alforce lowers SIZE() to a free-function call
 !   f2c::size(arr)
 ! (mirroring READ_L5A_UG_FOR_SUBCASE.f90's `IF (SIZE(UG_COL) < NDOFG)`).  The
 ! using unit's extern declaration for a cross-file ALLOCATABLE

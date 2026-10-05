@@ -14,7 +14,7 @@ C   A80 (w==len) 全量输出，行为正确 —— 与生产观察一致
 C   （BAD DATA 消息的 A80 打印出正确文件名，OPENING 消息的 A44 空白）。
 C   sprintf_builder（内部 WRITE）在同一次 commit 中被同样修改，也有同类问题。
 C Fortran:   通过 (编译并运行, A44 输出最左 44 字符)
-C deepf2c:   失败 (DIFF, A44 输出最右 44 字符)
+C alforce:   失败 (DIFF, A44 输出最右 44 字符)
       PROGRAM GAP_AFORMAT_SHORT_FIELD
       CHARACTER*80 STR
       STR = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'

@@ -1,7 +1,7 @@
 C gap_wh_forfil.f — Source: benchmarks/NASTRAN-95/source/mis/forfil.f
 C Siege cycle: forfil  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL)
+C alforce:   FAIL (BUILD_FAIL)
 C
 C Feature: DO loop variable I is referenced after the loop via a GOTO
 C exit target. When a FUNCTION/SUBROUTINE has a DO loop with a GOTO

@@ -1,5 +1,5 @@
 ! gap_use_only_external_parameter — USE ... ONLY imports a PARAMETER
-! constant from an external (unconverted) module; deepf2c emits an
+! constant from an external (unconverted) module; alforce emits an
 ! `extern f2c_r8 zero_` reference instead of inlining the literal, so the
 ! generated C++ links with an undefined reference.
 !

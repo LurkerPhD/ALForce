@@ -1,7 +1,7 @@
 #!/bin/bash
 # verify_gap.sh <name.f> — 验证一个最小复现案例：
 #   1) gfortran 编译运行（证明 Fortran 侧正确）
-#   2) deepf2c 转换（run_pipeline.py）
+#   2) alforce 转换（run_pipeline.py）
 #   3) g++ 编译生成的 C++（收集错误）
 #   4) 若编译成功则运行并与 gfortran 输出对比
 # 用法: bash scripts_v2/util/verify_gap.sh tests/e2e_single/gap_xxx.f
@@ -20,9 +20,9 @@ fi
 (cd "$WORK" && ./fort_exe $STDIN_REDIR > fort_out.txt 2>&1)
 echo "Fortran 输出:"; cat "$WORK/fort_out.txt" | head -5
 
-echo "═══ [$NAME] deepf2c 转换 ═══"
+echo "═══ [$NAME] alforce 转换 ═══"
 if ! python3 scripts_v2/run_pipeline.py "$SRC" --work-dir "$WORK/work" --output-dir "$WORK/out" --force --fc "$FC" --fno-automatic --finit-local-zero >"$WORK/convert.log" 2>&1; then
-    echo "!! deepf2c 转换失败（PARSE/转换期错误）"; tail -5 "$WORK/convert.log"; exit 3
+    echo "!! alforce 转换失败（PARSE/转换期错误）"; tail -5 "$WORK/convert.log"; exit 3
 fi
 CPP="$WORK/out/$NAME.cpp"
 [ -f "$CPP" ] || { echo "!! 未生成 $NAME.cpp"; ls "$WORK/out"; exit 3; }

@@ -11,7 +11,7 @@
 ! 不被破坏.
 !
 ! Fortran:   通过 (编译并运行, exit 0)
-! deepf2c:   修复后 PASS — 生成 f2c::sign(r, g) 按操作数类型解析到
+! alforce:   修复后 PASS — 生成 f2c::sign(r, g) 按操作数类型解析到
 !            f2c::sign_double, 与 gfortran 逐位一致
 
       program main

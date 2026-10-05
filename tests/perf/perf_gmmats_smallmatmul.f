@@ -1,7 +1,7 @@
 C PERF_REPRO: gmmats-pattern small matmul called in a huge loop.
 C NASTRAN D06 hotspot: CALL GMMATS(TA,3,3,0,Z,3,1,0,C) is invoked
 C tens of thousands of times per deck with tiny (3x3)(3x1) matrices.
-C The deepf2c C++ conversion pays f2c::arr::operator() view/sink
+C The alforce C++ conversion pays f2c::arr::operator() view/sink
 C guards + per-call overhead on every element access, so this
 C micro-pattern should show a large C++/Fortran ratio.
 C PERF_XFAIL   (known-slow: arr view carries a heap member.  Remove

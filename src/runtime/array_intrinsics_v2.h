@@ -1,4 +1,4 @@
-// deepf2c runtime — Array Intrinsic Functions (v2)
+// alforce runtime — Array Intrinsic Functions (v2)
 #pragma once
 #include "array_v2.h"
 #include <cmath>

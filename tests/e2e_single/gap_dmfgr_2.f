@@ -3,7 +3,7 @@ C Prod cycle: baseline  Failure: BUILD_FAIL
 C   dmfgr.cpp:66: error: expression cannot be used as a function
 C     hold = a(jj);
 C Fortran: passes (compiles and runs, prints IRANK= 2)
-C deepf2c: fails (the COMPLETE original subroutine is reproduced verbatim:
+C alforce: fails (the COMPLETE original subroutine is reproduced verbatim:
 C   DIMENSION A(1),IROW(1),ICOL(1) followed by DOUBLE PRECISION
 C   A,PIV,HOLD,SAVE makes the generated C++ declare dummy A as a scalar
 C   reference 'f2c_r8& a = *static_cast<f2c_r8*>(_p_a)' — every

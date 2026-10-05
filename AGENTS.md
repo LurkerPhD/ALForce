@@ -1,10 +1,10 @@
-# AGENTS.md — Behavioral Guidelines + DeepF2C Reference
+# AGENTS.md — Behavioral Guidelines + ALForce Reference
 
 **Tradeoff:** These guidelines bias toward caution over speed. For trivial tasks, use judgment.
 
 ## 0. LLVM Pass Architecture — Design First
 
-DeepF2C follows a **standard LLVM-style Pass pipeline**. All modifications must respect this architecture.
+ALForce follows a **standard LLVM-style Pass pipeline**. All modifications must respect this architecture.
 
 ### Pass Pipeline
 
@@ -182,7 +182,7 @@ For multi-step tasks, state a brief plan:
 
 ## 5. Fix the Root Cause, Not Symptoms
 
-**Never fix generated C++ directly. DeepF2C is the only correct fix point.**
+**Never fix generated C++ directly. ALForce is the only correct fix point.**
 
 - Generated `.cpp` files may be modified **only for quick hypothesis validation** — never as the final solution.
 - The permanent fix **must always** be in `src/` (lexer, parser, passes, lowering, or runtime headers).
@@ -265,7 +265,7 @@ A/B to confirm the fix moves the real number.
 | Is generated code stale?            | `test cpp_candidates/mis/bound.cpp -nt src/passes/pipeline_def.py && echo current \|\| echo stale` |
 | When was cpp_candidates last built? | `ls -lt build_nastran/cpp_candidates/_pipeline_done`                                             |
 
-If `_pipeline_done` exists and is newer than `src/`, the pipeline output is synced. If `edd_loop.py` triggered a rebuild (you'll see "deepf2c .py modified → purging cpp_candidates" in its output), it already handled the update.
+If `_pipeline_done` exists and is newer than `src/`, the pipeline output is synced. If `edd_loop.py` triggered a rebuild (you'll see "alforce .py modified → purging cpp_candidates" in its output), it already handled the update.
 
 **Wrong assumptions waste time.** When investigating a BUILD_FAIL or DIFF, always check timestamps before speculating about version mismatches.
 
@@ -312,7 +312,7 @@ If `f2c_state.json` becomes corrupted, the only valid fix is to delete it and le
 
 ## 10. TDD-Driven: No Change Without a Failing Test Case
 
-**All deepf2c modifications must originate from actual runtime errors encountered in real use. Every fix starts with a minimal, committed test case.**
+**All alforce modifications must originate from actual runtime errors encountered in real use. Every fix starts with a minimal, committed test case.**
 
 Before modifying ANY file under `src/`:
 
@@ -320,14 +320,14 @@ Before modifying ANY file under `src/`:
 2. **Isolate a minimal test case** under `tests/` that meets ALL of:
    - ✅ Fortran version builds and runs correctly with gfortran/ifort, exits without error
    - ✅ Uses stdout/screen output to demonstrate whether the functionality is correct
-   - ✅ Current deepf2c fails on conversion, build, run, or DIFF for this case
+   - ✅ Current alforce fails on conversion, build, run, or DIFF for this case
    - ✅ The test can be a single `.f` file or a multi-file directory, as needed
 3. **Commit the failing test case alone** — `git add tests/<name>.* && git commit -m "gap: <description>"`
 4. **Only then modify `src/`** — changes must be limited to making the newly-added test PASS. Before committing the fix, run the semantic-authority check in §5: the fix must read from the structure that defines the behavior, not a proxy that merely agrees with the test. Never directly modify the external project files (NASTRAN-95, etc.) that triggered the discovery.
 5. **Full regression** — `python3 scripts_v2/test.py run` must show 0 FAIL, 0 new DIFF.
 6. **Commit the fix separately** from the test case.
 
-**deepf2c development and external project engineering are decoupled.** The transpiler improves through isolated, reproducible test cases — not by patching generated code or tweaking external project sources.
+**alforce development and external project engineering are decoupled.** The transpiler improves through isolated, reproducible test cases — not by patching generated code or tweaking external project sources.
 
 **Rationale:** This ensures every fix is general, verifiable, and prevents regressions. Without a committed test, a "fix" is just speculation.
 
@@ -864,14 +864,14 @@ target_dir/
 ├── f2c_state.json      System state — NEVER manually edit (only edd_loop.py writes this)
 ├── curr/               Current mixed build
 ├── latest/             Last known-good (renamed from curr on PASS)
-├── cpp_candidates/     deepf2c-generated .cpp/.h files
+├── cpp_candidates/     alforce-generated .cpp/.h files
 └── f2c_log/            Build logs per stem
 ```
 
 ### 🔁 EDD Three-Layer Pipeline
 
 ```
-Error Production (edd-loop)  →  Gap Extraction (f2c-error-to-test)  →  TDD Fix (deepf2c-tdd)
+Error Production (edd-loop)  →  Gap Extraction (f2c-error-to-test)  →  TDD Fix (alforce-tdd)
 (outer loop: 1-by-1             (bridge: isolate minimal test       (inner loop: fix src/ via TDD,
  replacement on real project,    case, produces tests/gap_*.f)        full regression)
  verified by build+benchmark,
@@ -880,7 +880,7 @@ Error Production (edd-loop)  →  Gap Extraction (f2c-error-to-test)  →  TDD F
 
 1. **`edd-loop` (Error Production)** (`edd_loop.py`) — production-driven incremental replacement; verifies each stem via build + benchmark. Never modifies `src/`.
 2. **`f2c-error-to-test` (Gap Extraction)** — isolates a failing pattern into a minimal `tests/gap_*.f`. Commits the test case. Never modifies `src/`.
-3. **`deepf2c-tdd` (TDD Fix)** (`tdd_loop.py`) — picks the first failing entry from `todo_v2.yml`, fixes `src/`, runs full regression, commits. Only modifies `src/`.
+3. **`alforce-tdd` (TDD Fix)** (`tdd_loop.py`) — picks the first failing entry from `todo_v2.yml`, fixes `src/`, runs full regression, commits. Only modifies `src/`.
 
 Each layer has its own skill definition in `.github/skills/`.
 

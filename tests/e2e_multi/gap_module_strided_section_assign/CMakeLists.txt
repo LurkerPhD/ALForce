@@ -3,7 +3,7 @@
 # write must honour the stride; the unstrided runtime walker would zero the
 # whole array (sub.f90 converted; mod.f90 + driver.f90 stay native Fortran).
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -21,7 +21,7 @@ add_dependencies(all_fortran f2c_gap_module_strided_section_assign_${FC_COMPILER
 # mod.f90 is in the convert list ONLY so the symbol collector sees DIRECTOR's
 # explicit-shape declaration (mirroring MITC_STUF.f90 feeding the collector
 # while staying a native stem in the MYSTRAN mixed build).
-deepf2c_add_convert(gap_module_strided_section_assign mod.f90 sub.f90)
+alforce_add_convert(gap_module_strided_section_assign mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

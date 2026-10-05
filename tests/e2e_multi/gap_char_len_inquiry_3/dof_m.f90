@@ -3,7 +3,7 @@
 ! prints TSET with an A2 FORMAT.
 !
 ! Fortran:   PASS (A2 prints 2-char fields 'SG SB L' then 'PASS')
-! deepf2c:   FAIL (DIFF — TSET is f2c::fstring<1>, so A2 prints 1-char fields
+! alforce:   FAIL (DIFF — TSET is f2c::fstring<1>, so A2 prints 1-char fields
 !             'S S L' and the run output differs from Fortran)
 !
 ! See kind_m.f90 header for the root-cause chain.

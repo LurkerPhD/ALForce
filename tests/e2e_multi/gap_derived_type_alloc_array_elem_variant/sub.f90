@@ -9,14 +9,14 @@
 ! f2c::fortran_array) must pass element writes AND cross-element strides.
 !
 ! Note: the component DEALLOCATE stays in the converted unit (std::free
-! paired with deepf2c's own allocation).  A native ifx DEALLOCATE of a
-! deepf2c-allocated allocatable would need for_alloc_allocatable_handle
+! paired with alforce's own allocation).  A native ifx DEALLOCATE of a
+! alforce-allocated allocatable would need for_alloc_allocatable_handle
 ! (ifx's allocatable allocator registers an internal handle); gfortran's
 ! free accepts the raw pointer directly.  That allocator-level ABI is
 ! independent of this gap's layout root cause.
 !
 ! Fortran:   PASS (P1_I=0 P2_I=42 P3_I=99, A1..A3=1,2,3)
-! deepf2c:   FAIL before fix (descriptor corruption / wrong stride)
+! alforce:   FAIL before fix (descriptor corruption / wrong stride)
       SUBROUTINE SUB_WRITE
       USE M
       IMPLICIT NONE

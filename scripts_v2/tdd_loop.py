@@ -32,7 +32,7 @@ from edd.tdd import commit_entry  # noqa: E402
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description='DeepF2C TDD 修复循环 (v2)')
+    ap = argparse.ArgumentParser(description='ALForce TDD 修复循环 (v2)')
     ap.add_argument('--agent', default=None,
                     help='agent profile 名称(默认: config.json 第一个 profile)')
     ap.add_argument('--max-iterations', type=int, default=100,

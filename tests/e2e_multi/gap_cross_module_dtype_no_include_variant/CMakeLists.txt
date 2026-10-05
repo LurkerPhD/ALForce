@@ -10,9 +10,9 @@
 # ('v_targets' was not declared in this scope).
 #
 # Fortran: PASS (prints PASS)
-# deepf2c: FAIL without the authority fix, PASS with it.
+# alforce: FAIL without the authority fix, PASS with it.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS v_mod.f90 v_sub.f90 v_main.f90)
 
@@ -26,7 +26,7 @@ set_target_properties(f2c_gap_cross_module_dtype_no_include_variant_${FC_COMPILE
 add_dependencies(all_fortran f2c_gap_cross_module_dtype_no_include_variant_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — all 3 files) ─────────────────
-deepf2c_add_convert(gap_cross_module_dtype_no_include_variant ${FORT_SRCS})
+alforce_add_convert(gap_cross_module_dtype_no_include_variant ${FORT_SRCS})
 
 # ── 3) C++ executable (v_mod + v_main native, v_sub converted) ──
 #    Mixed-build shape: the missing V_TYPES_MOD header makes the local

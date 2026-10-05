@@ -1,6 +1,6 @@
 C gap_head_array.f — Source: benchmarks/NASTRAN-95/source/mis/adrprt.f
 C ifort:     OK (compile & run)
-C deepf2c:   FAIL (build: COMMON array HEAD shadowed by subroutine HEAD)
+C alforce:   FAIL (build: COMMON array HEAD shadowed by subroutine HEAD)
 C
 C Issue: NAME(I) is treated as function/subroutine call instead of
 C        array access when NAME is both a COMMON block array AND a

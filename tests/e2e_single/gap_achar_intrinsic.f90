@@ -8,7 +8,7 @@
 ! (ACHAR(ZERO_CHAR + ...)).
 !
 ! Fortran:   PASS (prints a then newline then PASS)
-! deepf2c:   FAIL (H008: untyped HirFunctionCall 'achar')
+! alforce:   FAIL (H008: untyped HirFunctionCall 'achar')
 program gap_achar_intrinsic
   implicit none
   character :: c

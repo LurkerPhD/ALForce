@@ -1,11 +1,11 @@
 # gap_dot_product_module_slice — USE-imported external-module ALLOCATABLE 2D
-# arrays used in DOT_PRODUCT over a row slice.  deepf2c lowers the slice
+# arrays used in DOT_PRODUCT over a row slice.  alforce lowers the slice
 # operands to F2C_ABI_MODULE(...).slice({i,i},{0,0}) (fortran_array
 # slice_view<2>), but f2c::dot_product only accepts const arr<T,N>& → no
 # matching overload → BUILD_FAIL, mirroring LINK0.cpp's compile error
 # (sub.f90 converted; mod.f90 + driver.f90 stay native Fortran).
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -19,7 +19,7 @@ set_target_properties(f2c_gap_dot_product_module_slice_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_gap_dot_product_module_slice_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub.f90 → C++) ──────────
-deepf2c_add_convert(gap_dot_product_module_slice sub.f90)
+alforce_add_convert(gap_dot_product_module_slice sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

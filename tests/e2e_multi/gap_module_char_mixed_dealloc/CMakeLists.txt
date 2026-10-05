@@ -16,9 +16,9 @@
 # a garbage length -> std::length_error -> abort.
 #
 # Fortran:   PASS (prints OK LEN= 5 PREFIX=WORLD, exit 0)
-# deepf2c:   FAIL (mixed C++ exe crashes in counter_init_m.cpp resize)
+# alforce:   FAIL (mixed C++ exe crashes in counter_init_m.cpp resize)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver_m.f90 counter_init_m.f90 dealloc_m.f90 scontr_m.f90)
 
@@ -36,7 +36,7 @@ add_dependencies(all_fortran f2c_gap_module_char_mixed_dealloc_${FC_COMPILER})
 #    COUNTER_PREFIX as fstring_dyn; it stays native Fortran in the mixed
 #    build (see below), mirroring Modules/SCONTR.f03 staying native while
 #    UTIL/COUNTER_INIT.f90 is converted.
-deepf2c_add_convert(gap_module_char_mixed_dealloc scontr_m.f90 counter_init_m.f90)
+alforce_add_convert(gap_module_char_mixed_dealloc scontr_m.f90 counter_init_m.f90)
 
 # ── 3) C++ executable (driver + scontr_m + dealloc_m native, counter_init_m.cpp C++) ─
 # scontr_m.f90 is compiled into both targets -> each writes its own .mod,

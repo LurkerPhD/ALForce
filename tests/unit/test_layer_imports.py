@@ -1,7 +1,7 @@
 """
 Test: Layer separation import guards.
 
-DeepF2C enforces a strict three-layer architecture:
+ALForce enforces a strict three-layer architecture:
   1. passes/   — orchestrates, reads ctx.hir_units, populates ctx.*
   2. lowering/ — translates HIR→CppIR node-by-node
   3. cpp_ir/   — represents C++ semantics, emits to text

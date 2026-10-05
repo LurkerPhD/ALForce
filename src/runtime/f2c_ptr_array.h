@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-// deepf2c runtime — Fortran F90 POINTER array wrapper
+// alforce runtime — Fortran F90 POINTER array wrapper
 //
 // Supports two modes:
 //   1. Owned (via ALLOCATE):  ptr_array owns heap memory

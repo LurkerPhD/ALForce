@@ -11,7 +11,7 @@ C     (both inside void F2C_ABI_PROC(fndsil); labels 10/40 are defined only
 C      inside void F2C_ABI_PROC(fndpnt))
 C
 C Root cause: in fndpnt.f the host body continues past its RETURN (labels
-C 60-120) right up to the ENTRY statement.  deepf2c's ENTRY lowering puts
+C 60-120) right up to the ENTRY statement.  alforce's ENTRY lowering puts
 C that trailing host-body segment at the END of the first ENTRY function,
 C while the labels it branches to (10, 40) stay in the main function —
 C undefined-label compile errors in the ENTRY function.  Same pattern

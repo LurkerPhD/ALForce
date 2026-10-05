@@ -5,9 +5,9 @@ argument-hint: '[文件或glob] — 对照铁律审查代码'
 user-invocable: true
 ---
 
-# code-review — DeepF2C 代码审查规范
+# code-review — ALForce 代码审查规范
 
-> **本文档是 DeepF2C 代码规范的唯一源。** 任何 `src/` 修改必须通过以下铁律检查。
+> **本文档是 ALForce 代码规范的唯一源。** 任何 `src/` 修改必须通过以下铁律检查。
 
 ---
 

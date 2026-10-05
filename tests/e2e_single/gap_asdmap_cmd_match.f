@@ -11,7 +11,7 @@ C     5. CALL ASPRO for variable substitution
 C
 C     The test sets up a simple DMAP template in /ASDBD/ and verifies
 C     that ALL operations work correctly when compiled as both Fortran
-C     and C++ (via DeepF2C).
+C     and C++ (via ALForce).
 
       PROGRAM CMDMATCH
       IMPLICIT INTEGER (A-Z)

@@ -2,7 +2,7 @@ C gap_array_multi_dim_strided_section.f
 C Source: NASTRAN-95 incremental conversion (multi-dim array section with stride)
 C 生产周期: array section subscript list 失败: DIFF
 C Fortran:   通过 (编译并运行)
-C deepf2c:   失败 (C++ 输出与 Fortran 不同 -> DIFF)
+C alforce:   失败 (C++ 输出与 Fortran 不同 -> DIFF)
 C
 C 根因: 解析修复后, arr(1, 2:8:2) 正确生成 arr.slice({1, 1}, {2, 8, 2}),
 C       但 src/runtime/array_v2.h 的多维 slice() 重载循环只按

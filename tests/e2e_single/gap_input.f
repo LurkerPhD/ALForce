@@ -1,7 +1,7 @@
 C gap_wh_input.f — Source: benchmarks/NASTRAN-95/source/mis/input.f
 C Siege cycle: input  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL)
+C alforce:   FAIL (BUILD_FAIL)
 C
 C CHARACTER*8 E1,E2,E3,CHR: the lexer interprets *8E as REAL_LIT '8E'
 C (scientific notation) because there's no space between *8 and E1.

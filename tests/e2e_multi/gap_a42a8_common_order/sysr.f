@@ -15,7 +15,7 @@ C seen, the generated binding becomes F2C_COMMON(sys), ncpw, dummy —
 C binding ncpw at offset 0.  This unit then reads garbage.
 C
 C Fortran:   PASS (prints NCPW= 555)
-C deepf2c:   FAIL (prints NCPW= 0 — wrong offset binding)
+C alforce:   FAIL (prints NCPW= 0 — wrong offset binding)
       SUBROUTINE SYSR
       COMMON /SYS/ DUMMY(40), NCPW
       PRINT *, 'NCPW=', NCPW

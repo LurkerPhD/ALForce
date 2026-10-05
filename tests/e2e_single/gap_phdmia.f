@@ -1,13 +1,13 @@
 C gap_wh_phdmia.f — Source: benchmarks/NASTRAN-95/source/mis/phdmia.f
 C Prod cycle: phdmia  Failure: BUILD_FAIL
-C deepf2c generates switch(label) with case values referencing labels
+C alforce generates switch(label) with case values referencing labels
 C that don't exist in some ENTRY function bodies (assigned GO TO).
 C Fortran:   OK
-C deepf2c:   BUILD_FAIL — label_100/label_300 used but not defined
+C alforce:   BUILD_FAIL — label_100/label_300 used but not defined
 C
 C Root cause: ASSIGN + computed GO TO across ENTRY points.
 C ENTRY FOO uses labels 100 and 300, but ENTRY BAR only uses 500.
-C The shared computed GO TO at 200 references all labels, but deepf2c
+C The shared computed GO TO at 200 references all labels, but alforce
 C generates the switch with all cases even in BAR's body where 100/300
 C don't exist.
       PROGRAM GAP_WH_PHDMIA

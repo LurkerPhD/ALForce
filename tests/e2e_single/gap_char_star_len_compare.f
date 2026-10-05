@@ -1,7 +1,7 @@
 C gap_char_star_len_compare.f - source: benchmarks/MYSTRAN/Source/LK9/L91/WRITE_ELEM_ENGR_FORCE.f90
 C Prod cycle: WRITE_ELEM_ENGR_FORCE  Failure: BUILD_FAIL
 C Fortran:   PASS (compiles and runs)
-C deepf2c:   FAIL (generated C++ fails to compile)
+C alforce:   FAIL (generated C++ fails to compile)
 C
 C Root cause: CHARACTER(LEN=*) INTENT(IN) argument IHDR is lowered to
 C f2c::fstring_view, but `IF (IHDR == 'Y')` is emitted verbatim as

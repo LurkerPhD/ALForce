@@ -11,7 +11,7 @@
 !   ... CALL BCHECK_2D(BM, 'M', ID1, 3, 8, 4, XB, XL, BW)  ! ID(NCOLB) adjustable)
 !
 ! Fortran:   PASS (prints the 4 parameter values)
-! deepf2c:   FAIL (C++ build — .data() on native C array)
+! alforce:   FAIL (C++ build — .data() on native C array)
 program gap_param_array_data_call
   implicit none
   integer, parameter :: idx(4) = (/2, 3, 5, 7/)

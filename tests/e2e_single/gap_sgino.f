@@ -14,7 +14,7 @@ C   - ENDFILE PTAPE              (ENDFILE unit)
 C   - WRITE(PTAPE, '(A)') ...    (WRITE(unit, ...))
 C
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (C++ build error — PTAPE not declared in entry)
+C alforce:   FAIL (C++ build error — PTAPE not declared in entry)
       SUBROUTINE SGINO
       IMPLICIT INTEGER (A-Z)
       print *, 'SGINO begin'

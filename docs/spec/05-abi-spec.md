@@ -1,4 +1,4 @@
-# DeepF2C — ABI Equivalence Specification
+# ALForce — ABI Equivalence Specification
 
 > Spec companion to `docs/compatibility.md`.  States the ABI contract the
 > generated C++ must satisfy to be drop-in compatible with gfortran/ifort

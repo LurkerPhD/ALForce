@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-LAPACK 项目初始化脚本 — deepf2c benchmark corpus
+LAPACK 项目初始化脚本 — alforce benchmark corpus
 =================================================
 Downloads Reference-LAPACK into benchmarks/lapack/ if it is not already there.
 

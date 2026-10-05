@@ -14,7 +14,7 @@
 !   原始 Fortran 名 —— 于是赋值的是一处未声明的标识符。
 !
 ! Fortran (-fno-automatic): 通过, 输出 OUTER abcd / INNER wxyz
-! deepf2c: 生成的 C++ 编译失败 ('msg' was not declared / 'msg_' 未使用)
+! alforce: 生成的 C++ 编译失败 ('msg' was not declared / 'msg_' 未使用)
       PROGRAM GAP_FILE_SCOPE_SUBSTR_RENAME
       CALL OUTER
       END

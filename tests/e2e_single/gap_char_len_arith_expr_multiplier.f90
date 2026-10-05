@@ -13,7 +13,7 @@
 !       字面量 CHARACTER(LEN=160) 生成 fstring<160> 正确，仅算术表达式形式失败。
 !
 ! Fortran:   通过 (编译并运行，自检输出 PASSED)
-! deepf2c:   失败 (生成的 C++ 中 CARD 被降为 fstring<16>，运行输出 FAILED → DIFF)
+! alforce:   失败 (生成的 C++ 中 CARD 被降为 fstring<16>，运行输出 FAILED → DIFF)
       MODULE GAP_CHAR_LEN_MOD
       INTEGER, PARAMETER :: JCARD_LEN = 16
       END MODULE GAP_CHAR_LEN_MOD

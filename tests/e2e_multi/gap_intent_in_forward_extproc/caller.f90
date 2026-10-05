@@ -18,7 +18,7 @@
 ! includes EMG7/SHP2DQ.h for the external SHP2DQ.
 !
 ! Fortran:   PASS (driver prints GAP OK)
-! deepf2c:   BUILD_FAIL (caller.cpp: invalid conversion from 'const void*'
+! alforce:   BUILD_FAIL (caller.cpp: invalid conversion from 'const void*'
 !            to 'void*' on F2C_ABI_PROC(calc)(&n, ...))
       SUBROUTINE CALLER ( N, RES )
       IMPLICIT NONE

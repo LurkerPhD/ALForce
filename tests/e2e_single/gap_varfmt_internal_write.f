@@ -14,7 +14,7 @@ C   (w=12,d=6) instead of the true 12.4; the stray '4' is then
 C   re-parsed as a repeat count and dropped.
 C Prod cycle: forwrt (mds)  Failure: DIFF (D01-01-1A, 21 diffs)
 C Fortran:   PASS
-C deepf2c:   FAIL (DIFF - wrong floating field width/digits)
+C alforce:   FAIL (DIFF - wrong floating field width/digits)
       PROGRAM GAP_VARFMT_INTERNAL
       CHARACTER*40 LINE, TFORM
       CHARACTER*2 PFACT

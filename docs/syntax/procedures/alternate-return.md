@@ -35,5 +35,5 @@ int sub_(f2c_r4* x, void* alt1, void* alt2) {
 ```
 
 **Bug**: `RETURN` with no argument returns 0, but gfortran vs ifort differ in
-how the return value is communicated (register vs stack). DeepF2C must match
+how the return value is communicated (register vs stack). ALForce must match
 target compiler ABI.

@@ -1,6 +1,6 @@
 ! gap_module_param_value_zero_static — module defining the PARAMETER constants
 ! that the converted subroutine imports via USE ... ONLY.  Converted to C++
-! together with sub.f90 (the module must be in the pipeline input for deepf2c
+! together with sub.f90 (the module must be in the pipeline input for alforce
 ! to emit the local zero static — see f2c_convert.txt / README.md).
       MODULE GAP_PS2D_CONST
       IMPLICIT NONE

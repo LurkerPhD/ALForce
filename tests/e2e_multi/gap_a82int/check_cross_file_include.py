@@ -3,7 +3,7 @@
 
 Asserts that the generated caller (main.cpp) includes the callee header
 with the relative subdirectory (#include "deep/na12if.h") rather than the
-bare stem (#include "na12if.h").  Currently deepf2c emits the bare stem,
+bare stem (#include "na12if.h").  Currently alforce emits the bare stem,
 so this check FAILS - it is the TDD target for the include-path fix.
 """
 import argparse

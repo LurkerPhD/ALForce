@@ -4,7 +4,7 @@ C
 C Source pattern: MYSTRAN UTIL/FILE_OPEN.f90 (benchmarks/MYSTRAN/Source/
 C UTIL/FILE_OPEN.f90) — FILE_OPEN takes FILE=, STATUS=, FORM=, ACCESS=,
 C ACTION=, POSITION= specifiers, several as CHARACTER*(*) dummy args.
-C The deepf2c codegen for a CHARACTER*(*) dummy argument named ACCESS
+C The alforce codegen for a CHARACTER*(*) dummy argument named ACCESS
 C mangles the pointer to _p_access_ and then emits the hidden-length
 C variable as `_f2c_len_access_` (with a trailing underscore), but only
 C declares `_f2c_len_access` (no trailing underscore) in the parameter
@@ -14,7 +14,7 @@ C   error: '_f2c_len_access_' was not declared in this scope
 C
 C Prod cycle: FILE_OPEN  Failure: CPP_BUILD_FAIL
 C Fortran:    PASS (opens UNFORMATTED file, writes a record, exit 0)
-C deepf2c:    FAIL (generated C++ does not compile)
+C alforce:    FAIL (generated C++ does not compile)
       PROGRAM GAP_ACCESS
       CALL SUB('SEQUENTIAL')
       PRINT *, 'GAP_ACCESS OK'

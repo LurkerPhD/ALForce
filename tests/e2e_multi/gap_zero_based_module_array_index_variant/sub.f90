@@ -1,5 +1,5 @@
 ! Converted subroutine: reads GRID(1,1) from the zero/negative-based module
-! array.  deepf2c must lower each index with ITS OWN lower bound
+! array.  alforce must lower each index with ITS OWN lower bound
 ! (grid[(1-0)*5 + (1-(-1))] = grid[7] → GRID(1,1)=101).  A fix that applies
 ! only the first dim's bound, or defaults every dim to 1, reads the wrong
 ! element → DIFF.

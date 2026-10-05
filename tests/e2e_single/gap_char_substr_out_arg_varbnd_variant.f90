@@ -18,7 +18,7 @@
 ! reference unconditionally passes both tests.
 !
 ! Fortran:   PASS (two 14-char fields hold 1.500000E+00 / 3.000000E+00)
-! deepf2c:   DIFF before the fix (temporary copy loses INTENT(OUT) write)
+! alforce:   DIFF before the fix (temporary copy loses INTENT(OUT) write)
 !
       PROGRAM GAP_CHAR_SUBSTR_OUT_ARG_VARBND_VARIANT
       IMPLICIT NONE

@@ -17,7 +17,7 @@
 # C++, there is no FILECLOSE between them, and the hole is caused by the
 # C++-to-Fortran position publish / pull round trip on the buffer.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f fileopen.f writeextra.f fileclose.f)
 
@@ -30,7 +30,7 @@ set_target_properties(f2c_gap_unf_stime_cpp_write_hole_${FC_COMPILER} PROPERTIES
 
 # ── 2) Convert targets (pipeline — fileopen.f, writeextra.f,
 #       fileclose.f) ──
-deepf2c_add_convert(gap_unf_stime_cpp_write_hole fileopen.f writeextra.f fileclose.f)
+alforce_add_convert(gap_unf_stime_cpp_write_hole fileopen.f writeextra.f fileclose.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

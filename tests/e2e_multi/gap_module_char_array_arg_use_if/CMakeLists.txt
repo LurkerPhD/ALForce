@@ -82,8 +82,8 @@ add_dependencies(f2c_gap_module_char_array_arg_use_if_cpp f2c_gap_module_char_ar
 add_dependencies(all_cpp f2c_gap_module_char_array_arg_use_if_cpp)
 
 # ── 3) Convert target (pipeline) ──────────────────────────────
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(gap_module_char_array_arg_use_if ${FORT_SRCS})
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(gap_module_char_array_arg_use_if ${FORT_SRCS})
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
 set(_int8_flag "")

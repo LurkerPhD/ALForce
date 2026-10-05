@@ -6,7 +6,7 @@
 !   end interface
 !
 ! Fortran resolves a call through `gen` to the specific `gi` and links it as
-! __gm_MOD_gi (verified against gfortran).  deepf2c emitted the generic name
+! __gm_MOD_gi (verified against gfortran).  alforce emitted the generic name
 ! VERBATIM at the call site, which is not a symbol that exists at all — the
 ! generated C++ did not compile:
 !

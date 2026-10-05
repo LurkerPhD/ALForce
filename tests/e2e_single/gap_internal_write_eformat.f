@@ -5,7 +5,7 @@ C Source: benchmarks/NASTRAN-95/source/mds/forwrt.f
 C   FORWRT interprets a FORMAT character array and builds a dynamic
 C   TFORM string (e.g. "(1PE14.7)"), then does
 C     WRITE( LINE(ICOL:LAST), TFORM ) (DATA(KK),KK=NCNT,NEND)
-C   which deepf2c lowers to f2c::sprintf(line, icol, last, tform).
+C   which alforce lowers to f2c::sprintf(line, icol, last, tform).
 C Prod cycle: forwrt (mds)  Failure: DIFF (D01-01-1A)
 C   DISPLACEMENT VECTOR floating fields print as raw garbage bytes
 C   (21 diffs; C++ .out is 1736 lines vs 795 golden).
@@ -19,7 +19,7 @@ C so specs stays empty and operator,() reads specs[0] out of bounds
 C (undefined behavior) -> the formatted value becomes garbage/empty.
 C
 C Fortran:   PASS (prints " 0.1500E+01 -0.2500E+01  0.3000E+01")
-C deepf2c:   FAIL (prints nothing / garbage) — DIFF
+C alforce:   FAIL (prints nothing / garbage) — DIFF
       PROGRAM GAP_INTERNAL_WRITE_EFORMAT
       CHARACTER*40 LINE
       REAL X(3)

@@ -23,7 +23,7 @@ python3 scripts_v2/util/check_determinism.py --single tests/e2e_single/2int.f
 
 | # | Commit | Theme | What an independent reviewer should scrutinise |
 |---|--------|-------|-----------------------------------------------|
-| 1 | `1e5080a5` | gap: `CHARACTER*(N)` star-length symbol | Test-only; reproduces the §10.1 bug (Fortran prints LEN=5, deepf2c printed 0). |
+| 1 | `1e5080a5` | gap: `CHARACTER*(N)` star-length symbol | Test-only; reproduces the §10.1 bug (Fortran prints LEN=5, alforce printed 0). |
 | 2 | `863b2997` | P1 batch: star-length fix, render-text regex removal, module_use degradation warnings, blockdata sink, dup merges, ALLOCATED/descriptor tests | `_parse_star_length` return type changed from `int` to `(length, length_name, length_inquiry)` — check ALL callers updated. `_parse_var_length`/`_parse_common_var_char_len` set `decl.length_name` on unresolved symbols. `_collect_stmt_var_names` dataclass walk — verify it does not miss nested CppIR nodes. |
 | 3 | `4f1d627b` | docs pass-count 41 | Pure docs. |
 | 4 | `67fc30d1` | `is_descriptor_view`/`is_bare_array_view` predicates | Byte-identical generated code was verified via worktree diff; verify the 8 consumption sites still preserve the assumed-shape-dummy ABI semantics (`unit_hir.py:70` hidden dim params unchanged). |

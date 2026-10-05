@@ -12,7 +12,7 @@
 ! this is the legal shape in which one module-procedure name has two owners
 ! and both are reachable from one call site's unit.
 !
-! deepf2c resolved BOTH calls to a single module — whichever owned the
+! alforce resolved BOTH calls to a single module — whichever owned the
 ! ORIGINAL name — and which one that was depended on PYTHONHASHSEED
 ! (module_proc_map is assembled by iterating a set), so the generated C++ was
 ! both wrong and non-reproducible.

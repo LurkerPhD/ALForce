@@ -19,11 +19,11 @@
 # index is a scalar), so the LHS slices to rank 1 while the RHS member-array
 # slice is emitted as rank 2.
 #
-# deepf2c:   FAIL (BUILD_FAIL — no match for 'operator=' slice_view<1> vs
+# alforce:   FAIL (BUILD_FAIL — no match for 'operator=' slice_view<1> vs
 #            slice_view<2>)
 # Fortran:   PASS (prints PASS)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.f90 sub.f90 gap_ev_mod.f90)
 
@@ -38,7 +38,7 @@ add_dependencies(all_fortran f2c_gap_member_arr_slice_scalar_idx_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — all 3 files, so ModuleUsePass can
 #       resolve the module-array types; only sub.f90 is linked as C++) ──
-deepf2c_add_convert(gap_member_arr_slice_scalar_idx ${FORT_SRCS})
+alforce_add_convert(gap_member_arr_slice_scalar_idx ${FORT_SRCS})
 
 # ── 3) C++ executable (main.f90 + gap_ev_mod.f90 native, sub.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

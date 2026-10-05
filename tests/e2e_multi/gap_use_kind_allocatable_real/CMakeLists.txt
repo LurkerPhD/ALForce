@@ -1,15 +1,15 @@
 # gap_use_kind_allocatable_real — a module ALLOCATABLE deferred-shape
 # REAL(DOUBLE) array (mod.f90) whose DOUBLE kind is USE-imported from
-# kind_mod.f90.  deepf2c re-parses the module source and reads only
+# kind_mod.f90.  alforce re-parses the module source and reads only
 # Declaration.kind (=0) instead of resolving kind_name="DOUBLE", so ME's
 # element type becomes f2c_real (4-byte float) while the native storage is
 # 8-byte REAL*8 → the generated sub.cpp accesses ME with the wrong element
 # size and corrupts it (DIFF).
 #
-# deepf2c:   FAIL (DIFF — C++ corrupts ME, prints FAIL + garbage)
+# alforce:   FAIL (DIFF — C++ corrupts ME, prints FAIL + garbage)
 # Fortran:   PASS (prints PASS, 2.0, 4.0)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90 kind_mod.f90)
 
@@ -25,7 +25,7 @@ add_dependencies(all_fortran f2c_gap_use_kind_allocatable_real_${FC_COMPILER})
 # ── 2) Convert target (pipeline — only sub.f90 → C++) ──────────
 #    kind_mod.f90 and mod.f90 are passed to the pipeline so ModuleUsePass can
 #    re-parse the module source and resolve ME's type (the trigger).
-deepf2c_add_convert(gap_use_kind_allocatable_real kind_mod.f90 mod.f90 sub.f90)
+alforce_add_convert(gap_use_kind_allocatable_real kind_mod.f90 mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver + kind_mod + mod native, sub.cpp C++) ──
 #    kind_mod.f90 and mod.f90 are compiled natively in the mixed build even

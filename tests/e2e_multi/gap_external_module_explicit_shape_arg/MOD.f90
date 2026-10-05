@@ -23,7 +23,7 @@
 ! extern bare-array type meets the .data() call and fails to compile.)
 !
 ! Fortran:   PASS (prints GAP_SELFCHECK_PASS)
-! deepf2c:   FAIL (BUILD_FAIL — .data() on non-class type 'f2c_r8 [9]')
+! alforce:   FAIL (BUILD_FAIL — .data() on non-class type 'f2c_r8 [9]')
       MODULE GAP_EXT_EXPL_MOD
       REAL(8) :: STRAIN(9)
       END MODULE GAP_EXT_EXPL_MOD

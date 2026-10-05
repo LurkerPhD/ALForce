@@ -5,7 +5,7 @@
 ! STATSUB_REQ / RESOLVED_IDX / K inside BLOCK).
 !
 ! Fortran:   PASS (prints 5 then PASS)
-! deepf2c:   FAIL (H007: 'x' resolves to no symbol)
+! alforce:   FAIL (H007: 'x' resolves to no symbol)
 program gap_block_construct_locals
   implicit none
   integer :: i

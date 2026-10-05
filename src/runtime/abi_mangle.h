@@ -41,7 +41,7 @@
 // flip with the optimization level (-O0 vs -O1+; verified against gfortran
 // 13.3), so the C++ descriptor view (f2c::fortran_char) must anchor on the
 // _F. symbol, which is the 16-byte region base in -O1+ builds — the layout
-// deepf2c targets (production and test builds).  F2C_ABI_CHAR_LEN_SYM maps
+// alforce targets (production and test builds).  F2C_ABI_CHAR_LEN_SYM maps
 // the generated identifier to that symbol via an asm label; every body
 // reference to the same identifier then resolves to it as well.  ifort
 // emits a single module symbol, so no asm label is needed there.

@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-// deepf2c runtime — Common definitions
+// alforce runtime — Common definitions
 // Include this header in all generated C++ files.
 // ═══════════════════════════════════════════════════════════════
 #pragma once

@@ -13,7 +13,7 @@
 # 11.  Pure-Fortran build prints READ-OK; the mixed build's Fortran
 # READ hits EOF on the fallback fort.11 and prints READ-FAIL.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.f opener.f reader.f)
 
@@ -25,7 +25,7 @@ set_target_properties(f2c_gap_open_fortran_read_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline — only opener.f to C++) ────
-deepf2c_add_convert(gap_open_fortran_read opener.f)
+alforce_add_convert(gap_open_fortran_read opener.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

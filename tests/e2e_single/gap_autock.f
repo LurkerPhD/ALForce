@@ -1,7 +1,7 @@
 C gap_autock.f — Source: benchmarks/NASTRAN-95/source/mis/autock.f
 C Prod cycle: autock  Failure: CRASHED (D01-01-1A)
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (CRASHED)
+C alforce:   FAIL (CRASHED)
 C
 C Root cause: COMMON /ZZZZZZ/ placeholder + EQUIVALENCE chain causes
 C OSCAR (declared as INTEGER OSCAR(1)) to be emitted as a standalone

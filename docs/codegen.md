@@ -1,4 +1,4 @@
-# DeepF2C — Code Generation Conventions
+# ALForce — Code Generation Conventions
 
 > **Audience**: AI agent implementing the C++ code generator.
 > **Scope**: Every Fortran construct's C++ equivalent, all conventions, all patterns.

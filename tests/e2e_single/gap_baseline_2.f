@@ -2,7 +2,7 @@ C gap_baseline — EQUIVALENCE 局部变量 + ENTRY：ENTRY 函数引用未声�
 C 来源: benchmarks/NASTRAN-95/source/mis/mpyq.f (SUBROUTINE MPYQ + ENTRY MPY1V/MPY2NV/MPY2TV/MPY3T)
 C 生产周期: baseline 混合构建 (stem=mis/mpyq)  失败: BUILD_FAIL
 C Fortran:   通过 (编译并运行, exit 0)
-C deepf2c:   失败 (生成的 ENTRY 函数编译错误)
+C alforce:   失败 (生成的 ENTRY 函数编译错误)
 C
 C 根因: EQUIVALENCE (NZZ,BUF1) 中 NZZ 是纯局部隐式变量(不在 COMMON/参数中)。
 C 主函数(MPYQ)生成了 f2c_integer nzz = {0} 声明 + 别名绑定 buf1 = &nzz;

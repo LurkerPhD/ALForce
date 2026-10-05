@@ -3,7 +3,7 @@
 ! The second COUNTER_INIT crashes in the mixed build.
 !
 ! Fortran:   PASS (prints OK LEN= 5 PREFIX=WORLD, exit 0)
-! deepf2c:   FAIL (mixed C++ exe aborts in counter_init_m.cpp)
+! alforce:   FAIL (mixed C++ exe aborts in counter_init_m.cpp)
 PROGRAM GAP_DRIVER
    USE SCONTR_M, ONLY: COUNTER_PREFIX
    IMPLICIT NONE

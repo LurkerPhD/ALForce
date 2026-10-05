@@ -12,7 +12,7 @@
 # Pure-Fortran run: records land contiguously at offset 0, BACKSPACE
 # repositions, CLOSE lands them, READ_STIME round-trips (GAP PASS).
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f fileopen.f writeextra.f backstep.f fileclose.f)
 
@@ -25,7 +25,7 @@ set_target_properties(f2c_gap_unf_stime_cpp_write_hole_variant_${FC_COMPILER} PR
 
 # ── 2) Convert targets (pipeline — fileopen.f, writeextra.f,
 #       backstep.f, fileclose.f) ──
-deepf2c_add_convert(gap_unf_stime_cpp_write_hole_variant
+alforce_add_convert(gap_unf_stime_cpp_write_hole_variant
     fileopen.f writeextra.f backstep.f fileclose.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)

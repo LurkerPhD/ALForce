@@ -11,7 +11,7 @@
 !   CONTAINS subroutine GET_KE_OFFSET; INTEGER(LONG), PARAMETER :: NROW = 3
 !   CALL MATGET(..., NROW, ...)   -> 'nrow' was not declared in this scope
 !
-! Fortran: PASS.  deepf2c (before the fix): BUILD_FAIL.
+! Fortran: PASS.  alforce (before the fix): BUILD_FAIL.
       PROGRAM PC_CONTAINS
       IMPLICIT NONE
       INTEGER :: R

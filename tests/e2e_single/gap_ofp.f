@@ -5,7 +5,7 @@ C Declaration is in the shared trailing body of an ENTRY function, the
 C label is skipped (Declarations are omitted as "already emitted"),
 C causing goto the label to be undefined.
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (label used but not defined in ENTRY function)
+C alforce:   FAIL (label used but not defined in ENTRY function)
       PROGRAM GAP_WH_OFP
       CALL OFPDMP(0)
       END

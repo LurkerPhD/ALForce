@@ -20,7 +20,7 @@
 !   Col_2 (STFPNT) 与 Col_3 (STF) 丢失 → F06 每行少两列, 21 diffs。
 !
 ! Fortran:   通过 (输出 5 列, exit 0, 自检输出)
-! deepf2c:   FAIL (C++ 只输出 3 列 → stdout DIFF)
+! alforce:   FAIL (C++ 只输出 3 列 → stdout DIFF)
 
       MODULE GAP_FMT_DERIVED_MOD
       IMPLICIT NONE

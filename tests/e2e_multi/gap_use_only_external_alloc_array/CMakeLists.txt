@@ -8,10 +8,10 @@
 # sub.h declares as extern → BUILD_FAIL, mirroring ELMDAT1.cpp referencing
 # EDAT / EPNT / ETYPE / RGRID / BGRID / VVEC / XEB from external MODEL_STUF.
 #
-# deepf2c:   FAIL (build: 'edat_' was not declared in this scope)
+# alforce:   FAIL (build: 'edat_' was not declared in this scope)
 # Fortran:   PASS (prints 20)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -25,7 +25,7 @@ set_target_properties(f2c_gap_use_only_external_alloc_array_${FC_COMPILER} PROPE
 add_dependencies(all_fortran f2c_gap_use_only_external_alloc_array_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub.f90 → C++) ──────────
-deepf2c_add_convert(gap_use_only_external_alloc_array sub.f90)
+alforce_add_convert(gap_use_only_external_alloc_array sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 # mod.f90 is compiled into both targets → each writes its own .mod, so the

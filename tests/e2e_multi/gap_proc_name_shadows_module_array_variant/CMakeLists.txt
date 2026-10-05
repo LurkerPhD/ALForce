@@ -18,11 +18,11 @@
 # the descriptor column-section write through the same .slice() authority
 # as the read path) passes.
 #
-# deepf2c (proxy fix): DIFF — column section dropped
-# deepf2c (root fix):  PASS (prints "3 1 2" / "30 10 20")
+# alforce (proxy fix): DIFF — column section dropped
+# alforce (root fix):  PASS (prints "3 1 2" / "30 10 20")
 # Fortran:              PASS
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.f90 mod.f90 bandit_mod.f90)
 
@@ -35,7 +35,7 @@ set_target_properties(f2c_gap_proc_name_shadows_module_array_variant_${FC_COMPIL
     Fortran_MODULE_DIRECTORY "${GEN_DIR}/mod_ref")
 
 # ── 2) Convert target (pipeline — all files → C++) ──
-deepf2c_add_convert(gap_proc_name_shadows_module_array_variant main.f90 mod.f90 bandit_mod.f90)
+alforce_add_convert(gap_proc_name_shadows_module_array_variant main.f90 mod.f90 bandit_mod.f90)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

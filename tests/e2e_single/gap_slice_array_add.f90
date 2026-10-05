@@ -6,7 +6,7 @@
 !    for operator+ with operand types `f2c::arr<double>::slice_proxy` and
 !    `f2c::arr<double>`.)
 ! Fortran:   passes (compiles and runs, exit 0, self-check prints OK)
-! deepf2c:   fails (generated C++ does not compile)
+! alforce:   fails (generated C++ does not compile)
 !
 ! Root cause: `A(K+1:K+3) = A(K+1:K+3) + NORMAL * SCALAR` lowers to
 ! `a.slice(...) = a.slice(...) + normal * psh * 4.0` — the RHS is an

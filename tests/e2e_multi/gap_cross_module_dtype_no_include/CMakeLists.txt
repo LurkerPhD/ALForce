@@ -6,9 +6,9 @@
 # this scope" — same BUILD_FAIL as MYSTRAN stem COMPUTE_OUTPUT_TARGETS.
 #
 # Fortran:   PASS (prints PASS)
-# deepf2c:   FAIL (BUILD_FAIL — missing DERIVED_DATA_TYPES.h equivalent)
+# alforce:   FAIL (BUILD_FAIL — missing DERIVED_DATA_TYPES.h equivalent)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS gap_ot_mod.f90 gap_ot_cnt_mod.f90 gap_ot_sub.f90 gap_ot_main.f90)
 
@@ -22,7 +22,7 @@ set_target_properties(f2c_gap_cross_module_dtype_no_include_${FC_COMPILER} PROPE
 add_dependencies(all_fortran f2c_gap_cross_module_dtype_no_include_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — all 4 files) ─────────────────
-deepf2c_add_convert(gap_cross_module_dtype_no_include ${FORT_SRCS})
+alforce_add_convert(gap_cross_module_dtype_no_include ${FORT_SRCS})
 
 # ── 3) C++ executable (modules + main native, SET_TARGETS converted) ──
 #    Only gap_ot_sub.f90 is linked as C++ — the mixed-build shape that

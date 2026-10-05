@@ -11,7 +11,7 @@
 # converted-only fix (CharLenResolutionPass handling HirStructureDef) never
 # touches.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90 scontr_mod.f90)
 
@@ -28,7 +28,7 @@ add_dependencies(all_fortran f2c_gap_derived_char_len_use_param_variant_${FC_COM
 #    mod.f90 + scontr_mod.f90 are passed so the pipeline can locate them for
 #    external-module scanning, but only sub.f90 (listed in f2c_convert.txt)
 #    is actually converted, so both modules stay EXTERNAL (native Fortran).
-deepf2c_add_convert(gap_derived_char_len_use_param_variant mod.f90 scontr_mod.f90 sub.f90)
+alforce_add_convert(gap_derived_char_len_use_param_variant mod.f90 scontr_mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 + scontr_mod.f90 native,
 #        sub.cpp C++) ─────────────────────────────────────────────

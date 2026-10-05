@@ -5,7 +5,7 @@
 # semantics (or fails to publish the REWIND) appends the Fortran line
 # after the C++ line → read-back differs from pure Fortran.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f open_file.f90)
 
@@ -17,7 +17,7 @@ set_target_properties(f2c_gap_open_fortran_write_overwrite_variant_${FC_COMPILER
 )
 
 # ── 2) Convert target (pipeline — open_file.f90) ─
-deepf2c_add_convert(gap_open_fortran_write_overwrite_variant open_file.f90)
+alforce_add_convert(gap_open_fortran_write_overwrite_variant open_file.f90)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

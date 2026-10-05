@@ -16,7 +16,7 @@
 !   deallocate() -> free(garbage pointer) -> SIGSEGV.
 !
 ! Fortran:   PASS (ALLOCATED() reports FALSE after derived-type ALLOCATE)
-! deepf2c:   FAIL (ALLOCATED() reports TRUE on the garbage descriptor)
+! alforce:   FAIL (ALLOCATED() reports TRUE on the garbage descriptor)
 !
 ! Only sub.f90 is converted; mod.f90 + driver.f90 stay native Fortran,
 ! mirroring MODEL_STUF.f03 staying native while ALLOCATE_MODEL_STUF is

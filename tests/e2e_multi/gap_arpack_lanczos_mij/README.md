@@ -39,7 +39,7 @@ Fortran:  1 -6.63338662973387727E+01       |  C++:  1 -6.63338662973388171E+01
 ## 配置支持
 
 - **i4 (gfortran/ifort)**:合法案例 — Fortran 编译运行 exit 0,
-  deepf2c 转换后 C++ 输出 DIFF(MAXMIJ 位置整数不同)。
+  alforce 转换后 C++ 输出 DIFF(MAXMIJ 位置整数不同)。
 - **i8**:案例的 Fortran 侧(ARPACK_LANCZOS_EIG.f 原样)在
   `-fdefault-integer-8` 下固有编译失败(MYSTRAN 内嵌 ARPACK 的 INTEGER
   字面量/`INTEGER(LONG)` 混用),MYSTRAN 生产本身仅支持 i4,故该案例

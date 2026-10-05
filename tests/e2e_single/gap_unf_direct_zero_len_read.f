@@ -20,7 +20,7 @@ C ok()=false → 生成的 C++ 跳 ERR= 分支并设正 IOSTAT; 而 gfortran
 C 读 0 个字成功 (IOSTAT=0, NO ERR) → 行为 DIFF。
 C
 C Fortran:   通过 (编译并运行, 零长读 → NO ERR, IOSTAT=0)
-C deepf2c:   失败 (DIFF, C++ 误跳 ERR 分支)
+C alforce:   失败 (DIFF, C++ 误跳 ERR 分支)
       PROGRAM GAP_UNF_DIRECT_ZERO_LEN
       INTEGER A(0), IS
       OPEN (10, FILE='gap_unf_zero.dat', ACCESS='DIRECT',

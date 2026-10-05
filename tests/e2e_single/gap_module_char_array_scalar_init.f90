@@ -17,7 +17,7 @@
 !       (无花括号, 同一编译错误) —— 泛化修复面, 但生产无该类型实例。
 !
 ! Fortran:   通过 (gfortran 编译并运行, exit 0, 输出 PASS)
-! deepf2c:   失败 (生成的 C++ 编译错误: array must be initialized with a
+! alforce:   失败 (生成的 C++ 编译错误: array must be initialized with a
 !            brace-enclosed initializer)
       MODULE GAP_MODULE_CHAR_ARR_SCALAR_INIT
       IMPLICIT NONE

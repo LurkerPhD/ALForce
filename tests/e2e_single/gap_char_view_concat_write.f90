@@ -21,7 +21,7 @@
 ! a fixed-length local.
 !
 ! Fortran:   PASS (compiles & runs under all 4 suite configs; self-check GAP PASS)
-! deepf2c:   FAIL (CPP_BUILD_FAIL — fstring_view has no operator+)
+! alforce:   FAIL (CPP_BUILD_FAIL — fstring_view has no operator+)
       PROGRAM GAP_CHAR_VIEW_CONCAT_WRITE
       CALL SUB1 (6, 'hello')
       END

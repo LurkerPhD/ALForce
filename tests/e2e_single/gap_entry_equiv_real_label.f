@@ -6,7 +6,7 @@ C     ofp.cpp:3047:14: error: label 'label_1830' used but not defined
 C     (ofpdmp 函数体内 goto label_1830 无定义; ofp 主函数内 label_1830 存在,
 C      但附着在 REAL 数组元素赋值上, 该赋值被吞掉)
 C Fortran:   通过 (gfortran 编译运行 exit 0, stdout 自检 PASS)
-C deepf2c:   失败 (生成的 C++ 报 label 'label_1830' used but not defined)
+C alforce:   失败 (生成的 C++ 报 label 'label_1830' used but not defined)
 C
 C 根因 (src/lowering/entry_hir.py 尾部段复制路径):
 C   REAL 数组与内建转换函数 REAL 同名, 数组元素赋值 REAL(K) = IOUT(1)

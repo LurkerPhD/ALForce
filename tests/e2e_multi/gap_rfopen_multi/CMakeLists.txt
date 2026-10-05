@@ -3,7 +3,7 @@
 # Prod cycle: rfopen  Failure: BUILD_FAIL
 #
 # When caller.f (with external ENDPOS) and text77.f (defining
-# INTEGER FUNCTION ENDPOS(STRING)) are in separate files, deepf2c
+# INTEGER FUNCTION ENDPOS(STRING)) are in separate files, alforce
 # generates a forward decl f2c_integer endpos_(void*) for caller.f's
 # call, while text77.f's header has f2c_integer endpos_(void*, f2c_len)
 # with the hidden CHARACTER length parameter.  The mismatch causes
@@ -64,8 +64,8 @@ add_dependencies(all_fortran f2c_gap_rfopen_multi_${FC_COMPILER})
 add_dependencies(all_cpp     f2c_gap_rfopen_multi_cpp)
 
 # ── 3) Convert target (pipeline) ──────────────────────────────
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(gap_rfopen_multi caller.f text77.f driver.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(gap_rfopen_multi caller.f text77.f driver.f)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
 set(_int8_flag "")

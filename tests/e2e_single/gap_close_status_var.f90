@@ -1,7 +1,7 @@
 ! Pattern: CLOSE(UNIT, STATUS=<char_var>, IOSTAT=...) - the STATUS
 ! specifier is a character VARIABLE, not a string literal.
 ! gfortran:  OK (close_stat='DELETE' deletes the file, prints FILE DELETED)
-! deepf2c:   WRONG (emits f2c::close(unit).status("close_stat") - the
+! alforce:   WRONG (emits f2c::close(unit).status("close_stat") - the
 !            variable name becomes a literal; the bogus status is ignored,
 !            the file is NOT deleted, prints FILE STILL EXISTS)
 PROGRAM GAP_CLOSE_STATUS_VAR

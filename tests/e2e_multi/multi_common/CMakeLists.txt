@@ -92,8 +92,8 @@ add_dependencies(all_fortran  f2c_multi_common_${FC_COMPILER})
 add_dependencies(all_cpp      f2c_multi_common_cpp)
 
 # ── 3) Convert target (pipeline) ──────────────────────────────
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(multi_common main.f set.f show.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(multi_common main.f set.f show.f)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
 set(_int8_flag "")

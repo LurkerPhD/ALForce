@@ -1,4 +1,4 @@
-# ALL files are passed to the pipeline conversion batch so that deepf2c
+# ALL files are passed to the pipeline conversion batch so that alforce
 # "sees" FMT_ES14_6.f90 as a project-internal callee and generates sub.cpp's
 # call to it as a C++->C++ call (no hidden string-length argument) — exactly
 # what happened to MYSTRAN's WRT_REAL_TO_CHAR_VAR.cpp.

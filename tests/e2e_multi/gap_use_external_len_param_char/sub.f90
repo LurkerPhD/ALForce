@@ -1,6 +1,6 @@
 ! gap_use_external_len_param_char — a converted subroutine declares a LOCAL
 ! CHARACTER variable whose length is ``LEN=LEN(<module PARAMETER>)`` and
-! initializes it.  deepf2c drops the declaration entirely (no `subr_name`
+! initializes it.  alforce drops the declaration entirely (no `subr_name`
 ! variable is emitted), so the generated C++ references an undeclared
 ! identifier → BUILD_FAIL.
 !
@@ -13,7 +13,7 @@
 !
 ! Root cause: the local CHARACTER declaration's length specifier is
 ! ``LEN(<external-module PARAMETER>)``.  The LEN specifier references a
-! USE-imported PARAMETER (BLNK_SUB_NAM), and deepf2c fails to resolve the
+! USE-imported PARAMETER (BLNK_SUB_NAM), and alforce fails to resolve the
 ! length, dropping the local variable declaration while still emitting the
 ! reference.
 subroutine report(id)

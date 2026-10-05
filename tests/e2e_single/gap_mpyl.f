@@ -1,7 +1,7 @@
 C gap_wh_mpyl.f — Source: benchmarks/NASTRAN-95/source/mis/mpyl.f
 C Siege cycle: mpyl  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL)
+C alforce:   FAIL (BUILD_FAIL)
 C
 C DIMENSION A(N,M) where N/M are parent SUBROUTINE parameters.
 C ENTRY ENT passes through to shared body using A(N,M) but does

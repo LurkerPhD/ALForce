@@ -1,6 +1,6 @@
 ! gap_fno_automatic_module_extent_array — a local automatic array whose
 ! explicit-shape extent references a MODULE variable that is 0 at program
-! start.  Under -fno-automatic deepf2c hoists the local to file-scope
+! start.  Under -fno-automatic alforce hoists the local to file-scope
 ! `static f2c::arr<T> a(extent);` storage.  Because the extent is a module
 ! global, the hoisted declaration compiles fine, but its dynamic
 ! initialization runs in _GLOBAL__sub_I_* BEFORE main(), when the module
@@ -25,7 +25,7 @@
 !
 ! NEEDS_FNO_AUTOMATIC
 ! Fortran: PASS (prints G(1..4) = 2.0..8.0)
-! deepf2c: FAIL (runtime CRASH: psh.data() == nullptr -> segfault)
+! alforce: FAIL (runtime CRASH: psh.data() == nullptr -> segfault)
       MODULE GAP_ELGP_MOD
         INTEGER, PARAMETER :: DOUBLE = 8
         INTEGER :: ELGP = 0

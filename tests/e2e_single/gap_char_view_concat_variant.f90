@@ -21,7 +21,7 @@
 ! runtime (fortran_string.h), not in lowering literal folding.
 !
 ! Fortran:   PASS (compiles & runs under all 4 suite configs)
-! deepf2c:   FAIL without the runtime fstring_view operator+ family
+! alforce:   FAIL without the runtime fstring_view operator+ family
 !            (CPP_BUILD_FAIL — no operator+ for fstring<10>+fstring_view /
 !            fstring_view+fstring<5>).
       PROGRAM GAP_CHAR_VIEW_CONCAT_VARIANT

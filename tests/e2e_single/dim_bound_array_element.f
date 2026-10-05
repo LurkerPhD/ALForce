@@ -1,7 +1,7 @@
       PROGRAM DIM_IDX
 !     Array elements used in an explicit-shape extent (F2018 8.5.8.2
 !     specification expressions) must be evaluated.  Three forms are legal
-!     Fortran and deepf2c produced extent 0 for all of them: the bound
+!     Fortran and alforce produced extent 0 for all of them: the bound
 !     renderer (src/hir/dim_expr.py) had no case for an array-element
 !     reference, returned None, and array_layout's `or "0"` fallback
 !     silently turned that into a zero-length array — every later A(i)
@@ -18,7 +18,7 @@
 !       4. multidimensional element
 !       5. element inside a larger bound expression
 !
-!     Fortran: PASS.  deepf2c (before the fix): all extents 0.
+!     Fortran: PASS.  alforce (before the fix): all extents 0.
       IMPLICIT NONE
       INTEGER, PARAMETER :: NP(3) = (/2, 3, 4/)
       INTEGER :: MD(2, 2)

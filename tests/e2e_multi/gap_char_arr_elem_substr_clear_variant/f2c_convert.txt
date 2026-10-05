@@ -1,4 +1,4 @@
-# mod.f90 and sub.f90 go through deepf2c together — same mixed-build layout
+# mod.f90 and sub.f90 go through alforce together — same mixed-build layout
 # as the original gap_char_arr_elem_substr_clear (the module stays native in
 # the C++ executable, only sub.f90's C++ joins it).  driver.f90 stays native
 # Fortran.

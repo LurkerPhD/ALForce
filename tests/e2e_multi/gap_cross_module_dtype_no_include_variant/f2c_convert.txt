@@ -13,7 +13,7 @@
 # ANY declaration of the derived type in the converted unit.
 #
 # Fortran: PASS (prints PASS)
-# deepf2c: FAIL without the authority fix (compile error: 'v_targets' was
+# alforce: FAIL without the authority fix (compile error: 'v_targets' was
 # not declared), PASS with it.
 v_mod.f90
 v_sub.f90

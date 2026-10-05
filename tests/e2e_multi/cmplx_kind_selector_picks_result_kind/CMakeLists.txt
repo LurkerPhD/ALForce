@@ -30,8 +30,8 @@ add_custom_target(f2c_cmplx_kind_selector_picks_result_kind_cpp
 add_dependencies(all_fortran f2c_cmplx_kind_selector_picks_result_kind_${FC_COMPILER})
 add_dependencies(all_cpp     f2c_cmplx_kind_selector_picks_result_kind_cpp)
 
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(cmplx_kind_selector_picks_result_kind p.f tck.f tcp.f tco.f tcd.f tcn.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(cmplx_kind_selector_picks_result_kind p.f tck.f tcp.f tco.f tcd.f tcn.f)
 
 set(_int8_flag "")
 if(INT8)

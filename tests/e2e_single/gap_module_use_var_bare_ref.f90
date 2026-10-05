@@ -16,7 +16,7 @@
 !   `auto &err = F2C_ABI_MODULE(iount1, err);`, so the bug is specific to
 !   module-scope USE variables used inside CONTAINS procedures.
 !
-! The reference generator (deepf2c) produces for the child subroutine:
+! The reference generator (alforce) produces for the child subroutine:
 !   f2c::write(err), "positive";          <- err undeclared -> BUILD_FAIL
 ! while the C++ runtime header declares the mangled symbol
 !   extern f2c_i4 F2C_ABI_MODULE(iount1, err);

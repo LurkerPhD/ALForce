@@ -412,7 +412,7 @@ loop[extract_loop, cond=not_et_done, max_iter=max_verify_retries]:
                       #   (unit / codegen_check / e2e_single / e2e_multi)
     et_verify_structure      # e2e_multi 需 CMakeLists/f2c_convert.txt
     et_verify_fortran_safe   # 硬守门: .f 源码不得含 /* (破坏 gfortran -cpp 预处理)
-    et_verify_fails   # gap 测试必须在 deepf2c 上 FAIL; Fortran 参考必须能构建运行
+    et_verify_fails   # gap 测试必须在 alforce 上 FAIL; Fortran 参考必须能构建运行
     et_commit         # 脚本侧提交 gap 测试 + 注册 todo_v2.yml 条目(open)
                       #   → et_done = True
 et_check_extracted    # 抽取失败: 清理, stem 保持 WIP, RETRY

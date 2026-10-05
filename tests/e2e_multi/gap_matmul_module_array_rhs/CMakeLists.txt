@@ -8,11 +8,11 @@
 # overload → BUILD_FAIL, mirroring ROT_AXES_MATL_TO_LOC.cpp referencing
 # ALPVEC (from MODEL_STUF) as the MATMUL RHS.
 #
-# deepf2c:   FAIL (build: no matching function for call to
+# alforce:   FAIL (build: no matching function for call to
 #                    'matmul(f2c::arr<double, 2>, double [24])')
 # Fortran:   PASS (prints 2.0 0.0 0.0)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -26,7 +26,7 @@ set_target_properties(f2c_gap_matmul_module_array_rhs_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_gap_matmul_module_array_rhs_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub.f90 → C++) ──────────
-deepf2c_add_convert(gap_matmul_module_array_rhs sub.f90)
+alforce_add_convert(gap_matmul_module_array_rhs sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 # mod.f90 is compiled into both targets → each writes its own .mod, so the

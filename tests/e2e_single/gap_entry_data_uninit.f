@@ -3,7 +3,7 @@ C EDD cycle: q4shps (mis)  failure: DIFF T01-25-1A (CQUAD4 ELEMENT HAS
 C   ILLEGAL GEOMETRY OR CONNECTIONS, SYSTEM FATAL 3037 in EMG)
 C
 C Root cause: q4shps.f declares a DATA-initialized DOUBLE PRECISION
-C   array DLD and exposes it through an ENTRY point Q4SHPD. deepf2c
+C   array DLD and exposes it through an ENTRY point Q4SHPD. alforce
 C   lowers ARRAY DATA inits to function-entry assignments at the top
 C   of the translated MAIN body (q4shps), but the ENTRY Q4SHPD is a
 C   separate generated function that reads DLD without ever executing

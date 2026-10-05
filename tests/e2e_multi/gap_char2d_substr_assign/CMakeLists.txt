@@ -1,7 +1,7 @@
 # gap_char2d_substr_assign — substring assignment to an element of a 2-D
 # CHARACTER array imported from a module. LOADE.f90 does
 #     OU4_PART_MAT_NAMES(I,1)(1:) = ' '
-# deepf2c lowers it to `ou4_part_mat_names(i, 1).write_substr(...)`; the
+# alforce lowers it to `ou4_part_mat_names(i, 1).write_substr(...)`; the
 # module header declares the array as a flat extern C array
 #     extern f2c::fstring<16> F2C_ABI_MODULE(gap_char2d_mod, ou4_part_mat_names)[33 * 5]
 # which has no operator(), so g++ fails with:
@@ -11,7 +11,7 @@
 # (subroutine assigning an element substring). Cross-file conversion makes
 # subs.cpp call `ou4_part_mat_names(i, 1)` on the flat extern array.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f subs.f90 mod.f90)
 
@@ -25,7 +25,7 @@ set_target_properties(f2c_gap_char2d_substr_assign_${FC_COMPILER} PROPERTIES
 
 # ── 2) Convert target (pipeline — both mod.f90 and subs.f90 so the
 #       cross-file 2-D character array layout reproduces) ──────
-deepf2c_add_convert(gap_char2d_substr_assign mod.f90 subs.f90)
+alforce_add_convert(gap_char2d_substr_assign mod.f90 subs.f90)
 
 # ── 3) C++ executable: Fortran driver + converted mod.cpp + subs.cpp.
 #       subs.cpp calls ou4_part_mat_names(i, 1) on a flat extern C

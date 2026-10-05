@@ -6,7 +6,7 @@ Cross-file reproduction of the MITC8-cycle BUILD_FAIL (MITC_INITIALIZE.f90):
 NORMAL = GRID_SNORM(BGRID(GP),:)
 ```
 
-deepf2c lowers this to
+alforce lowers this to
 
 ```cpp
 normal = grid_snorm.slice(bgrid(gp), f2c::range{0, 0});

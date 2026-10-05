@@ -17,7 +17,7 @@
 # opened by the Fortran runtime and a C++ CLOSE was a no-op; here the
 # unit is opened by C++ and the Fortran runtime cannot write to it.
 #
-# Root cause: deepf2c lowers Fortran OPEN to f2c::open() →
+# Root cause: alforce lowers Fortran OPEN to f2c::open() →
 # UnitManager::open_unit(), which registers the unit only in the C++
 # UnitManager.  libgfortran's own unit table never learns about it, so a
 # subsequent Fortran WRITE(8, REC=...) executed by the gfortran runtime

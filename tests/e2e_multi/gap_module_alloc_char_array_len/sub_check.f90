@@ -5,7 +5,7 @@
 ! ALLOCATE_TEMPLATE.f90.
 !
 ! Fortran:   PASS (LEN(CROW) == 1 → driver prints 'LEN_OK')
-! deepf2c:   FAIL (BUILD_FAIL — f2c::len has no overload for
+! alforce:   FAIL (BUILD_FAIL — f2c::len has no overload for
 !           f2c::fortran_array<f2c::fstring<1>, 1>: 'no matching function
 !           for call to len(...)'; see header comments in mod_a.f90)
 subroutine check_len(l)

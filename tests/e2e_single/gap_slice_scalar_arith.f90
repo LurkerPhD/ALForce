@@ -6,7 +6,7 @@
 !    types `f2c::arr<double>::slice_proxy` and `double`.  Same class at
 !    MITC4.cpp:216/416: slice * scalar expression.)
 ! Fortran:   passes (compiles and runs, exit 0, self-check prints OK)
-! deepf2c:   fails (generated C++ does not compile)
+! alforce:   fails (generated C++ does not compile)
 !
 ! Root cause: array-section arithmetic `A(4:6) = A(4:6) / 2.0` lowers to
 ! `a.slice({4,6}) / 2.0`, but `f2c::arr<T>::slice_proxy` defines no

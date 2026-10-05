@@ -16,7 +16,7 @@
 !             2-char fields SG/SB/L)
 !
 ! Fortran:   PASS (A2 format prints 2-char fields 'SG SB L')
-! deepf2c:   FAIL (DIFF — TSET lowered to f2c::fstring<1>, A2 prints 1 char)
+! alforce:   FAIL (DIFF — TSET lowered to f2c::fstring<1>, A2 prints 1 char)
 !
 ! Root cause: SCONTR's CHARACTER(2*BYTE) length is a specification expression
 ! over a USE-imported named constant (BYTE from PENTIUM_II_KIND), so the

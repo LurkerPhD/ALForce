@@ -46,11 +46,11 @@
 ; SAVE / 局部变量（-fno-automatic）      ; PARAMETER
 .local  k.0        |  .local _ZZ4cnt_E1k      gfortran: 取值内联立即数
 .comm   k.0,4,4    |  .comm  _ZZ4cnt_E1k             取址落 .rodata
-movl k.0(%rip),%eax|  movl _ZZ4cnt_E1k(%rip),%eax    deepf2c: static（可变）
+movl k.0(%rip),%eax|  movl _ZZ4cnt_E1k(%rip),%eax    alforce: static（可变）
 ```
 
-- **SAVE：deepf2c 的 `static` 与 Fortran 逐条等价** ✅ → 不动
-- **PARAMETER：deepf2c 是可变 static，gfortran 是只读常量** → 语义有差，需修
+- **SAVE：alforce 的 `static` 与 Fortran 逐条等价** ✅ → 不动
+- **PARAMETER：alforce 是可变 static，gfortran 是只读常量** → 语义有差，需修
 
 ---
 

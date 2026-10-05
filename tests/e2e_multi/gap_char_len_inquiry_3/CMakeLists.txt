@@ -12,12 +12,12 @@
 # must sort before scontr_m.f90 (it does: d < s) for the DIFF to reproduce.
 #
 # Fortran:   PASS (A2 prints 2-char fields 'SG SB L' then 'PASS')
-# deepf2c:   FAIL (DIFF — TSET is f2c::fstring<1>, A2 prints 1-char fields)
+# alforce:   FAIL (DIFF — TSET is f2c::fstring<1>, A2 prints 1-char fields)
 #
 # See header comments in kind_m.f90 / scontr_m.f90 / dof_m.f90 for the
 # root-cause chain.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS kind_m.f90 scontr_m.f90 dof_m.f90)
 
@@ -31,7 +31,7 @@ set_target_properties(f2c_gap_char_len_inquiry_3_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_gap_char_len_inquiry_3_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — ALL files → C++) ─────────────
-deepf2c_add_convert(gap_char_len_inquiry_3 kind_m.f90 scontr_m.f90 dof_m.f90)
+alforce_add_convert(gap_char_len_inquiry_3 kind_m.f90 scontr_m.f90 dof_m.f90)
 
 # ── 3) C++ executable (all .cpp) ───────────────────────────────
 set(GENERATED_CPP

@@ -1,10 +1,10 @@
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 set(FORT_SRCS main.f host1.f host2.f)
 set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/gap_same_name_contains")
 add_executable(f2c_gap_same_name_contains_${FC_COMPILER} ${FORT_SRCS})
 set_target_properties(f2c_gap_same_name_contains_${FC_COMPILER} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
-deepf2c_add_convert(gap_same_name_contains host1.f host2.f)
+alforce_add_convert(gap_same_name_contains host1.f host2.f)
 set(GENERATED_CPP "${GEN_DIR}/host1.cpp" "${GEN_DIR}/host2.cpp")
 set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
 add_executable(f2c_gap_same_name_contains_cpp main.f ${GENERATED_CPP})

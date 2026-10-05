@@ -8,7 +8,7 @@ C excludes COMMON members from global fallback -> the FUNCTION's own result
 C assignment `AI = X` fails H007 name resolution -> convert fails.
 C
 C Fortran:   PASS (prints 3.00000000)
-C deepf2c:   FAIL (H007: unit 'AI' references variable 'ai' -> no .cpp)
+C alforce:   FAIL (H007: unit 'AI' references variable 'ai' -> no .cpp)
       FUNCTION AI (X)
       AI = X
       END

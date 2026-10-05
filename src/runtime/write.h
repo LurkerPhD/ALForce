@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-// deepf2c runtime — Fortran FORMAT → C++ format conversion
+// alforce runtime — Fortran FORMAT → C++ format conversion
 //
 // Converts Fortran format specifiers to C printf/scanf format strings.
 // Handles: I, F, E, D, A, L, X, /, repeat counts, nested groups.

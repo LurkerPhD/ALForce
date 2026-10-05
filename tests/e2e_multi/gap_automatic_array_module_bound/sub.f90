@@ -1,6 +1,6 @@
 ! gap_automatic_array_module_bound — a LOCAL (non-dummy) automatic array whose
 ! explicit-shape extent references a USE ... ONLY imported module variable from
-! an external (unconverted) module.  deepf2c emits the extent as a bare
+! an external (unconverted) module.  alforce emits the extent as a bare
 ! identifier (f2c::arr<f2c_i4> ifail(n)) instead of F2C_ABI_MODULE(...), so the
 ! generated C++ references an undeclared identifier → BUILD_FAIL.
 !

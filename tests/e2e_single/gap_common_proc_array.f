@@ -10,7 +10,7 @@ C registration must not overwrite a procedure symbol's array-ness/type
 C (units declaring the COMMON get the array via their own scope).
 C
 C Fortran:   PASS (prints 3.00000000)
-C deepf2c:   FAIL before fix (vector_subscript of a function), PASS after.
+C alforce:   FAIL before fix (vector_subscript of a function), PASS after.
       FUNCTION AI (X)
       AI = X
       END

@@ -2,9 +2,9 @@ C gap_dollar_continuation.f
 C Pattern: VMS $ terminator handling in fixed-format Fortran.
 C The $ is a VMS statement separator character that our preprocessor
 C must strip. This test has a shorter version without $ for the Fortran
-C reference build, while the deepf2c pipeline processes the $ variant.
+C reference build, while the alforce pipeline processes the $ variant.
 C
-C Note: This test only passes with deepf2c via the pipeline - the $ variant
+C Note: This test only passes with alforce via the pipeline - the $ variant
 C below can't be compiled by ifort which does not recognize $ in fixed-format.
 C For the Fortran reference build we use a $ -free equivalent.
       PROGRAM DOLLAR_CONT

@@ -1,4 +1,4 @@
-#include(../../cmake/deepf2c_test.cmake)
+#include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS callee.f90 caller.f90)
 
@@ -9,8 +9,8 @@ set_target_properties(f2c_gap_char_array_hidden_len_${FC_COMPILER} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
 )
 
-# ── 2) Convert target — only caller.f90 goes through deepf2c ──
-deepf2c_add_convert(gap_char_array_hidden_len callee.f90 caller.f90)
+# ── 2) Convert target — only caller.f90 goes through alforce ──
+alforce_add_convert(gap_char_array_hidden_len callee.f90 caller.f90)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

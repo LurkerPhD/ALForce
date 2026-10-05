@@ -119,7 +119,7 @@ def test_et_verify_fails_retries_on_fortran_build_fail(
 
 
 def test_et_verify_fails_next_on_valid_gap(tmp_path, fake_args, monkeypatch):
-    """A legal gap (deepf2c fails, Fortran builds) passes the node."""
+    """A legal gap (alforce fails, Fortran builds) passes the node."""
     monkeypatch.setattr(et.verify, 'verify_test_fails',
                         lambda *a, **k: True)
     monkeypatch.setattr(et.verify, 'verify_test_passes_fortran',
@@ -131,7 +131,7 @@ def test_et_verify_fails_next_on_valid_gap(tmp_path, fake_args, monkeypatch):
 
 def test_et_verify_fails_rejects_missing_fortran_binary(
         tmp_path, fake_args, monkeypatch):
-    """deepf2c fails but no Fortran baseline ⇒ RETRY (false positive)."""
+    """alforce fails but no Fortran baseline ⇒ RETRY (false positive)."""
     monkeypatch.setattr(et.verify, 'verify_test_fails',
                         lambda *a, **k: True)
     monkeypatch.setattr(et.verify, 'verify_test_passes_fortran',

@@ -24,7 +24,7 @@ C Minimal repro: a string literal containing '$' suppresses the record
 C terminator.  Fortran emits two lines; the C++ emits one spliced line.
 C
 C Fortran:   PASS (compiles and runs; 2 lines of stdout)
-C deepf2c:   FAIL (DIFF — 'BBB' is spliced onto the 'AAA $' line)
+C alforce:   FAIL (DIFF — 'BBB' is spliced onto the 'AAA $' line)
       PROGRAM GAP_FMT_DOLLAR
       WRITE(6,10)
    10 FORMAT ('AAA $')

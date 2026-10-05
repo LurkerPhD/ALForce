@@ -34,7 +34,7 @@ end program
 - gfortran：`A=  5` / `B= 99` ✔
 - R18 C++：`A=  5` / `B=  5` ❌（只发了一个 `static f2c_integer k = 5;`，sub_b 的 K 被丢弃）
 
-Fortran 中 PARAMETER 是**程序单元作用域**（F2018 19.3.1，无链接符号）；deepf2c 折叠为文件级 → 静默取错值。
+Fortran 中 PARAMETER 是**程序单元作用域**（F2018 19.3.1，无链接符号）；alforce 折叠为文件级 → 静默取错值。
 **Phase 2 的单元内 constexpr 模型恰好根治此缺陷**（每个单元内的常量只在其作用域可见，不再碰撞）。
 
 红测试（已备，暂存 `$CLAUDE_JOB_DIR/tmp/phase2_tests/`）：

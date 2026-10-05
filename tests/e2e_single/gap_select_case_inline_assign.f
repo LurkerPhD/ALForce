@@ -11,7 +11,7 @@ C the B strain-displacement matrix - dropped I/J assignments corrupted
 C the MITC4 shell element stiffness matrix).
 C
 C Fortran:   PASS (prints PASS, I/J match ROW)
-C deepf2c:   FAIL (generated C++ switch cases are empty; I/J never
+C alforce:   FAIL (generated C++ switch cases are empty; I/J never
 C            assigned, self-check prints FAIL and stops non-zero)
       PROGRAM GAP_SELECT_CASE_INLINE_ASSIGN
       IMPLICIT NONE

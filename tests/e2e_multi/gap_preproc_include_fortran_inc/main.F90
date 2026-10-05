@@ -4,7 +4,7 @@
 ! #include 展开）。
 !
 ! gfortran 对 .F90（大写扩展名）自动启用 cpp 预处理，展开 #include 后编译
-! 运行正常；deepf2c 转换时把文件级（PROGRAM 之后）的顶层 #include 逐字透传
+! 运行正常；alforce 转换时把文件级（PROGRAM 之后）的顶层 #include 逐字透传
 ! 进生成的 C++，并把它降级为一个隐式 MAIN__ 单元，导致：
 !   1) PROGRAM 的 MAIN__ 与隐式 MAIN__ 重定义；
 !   2) g++ 把 Fortran .inc 当 C++ 编译（subroutine / 引号字符串等语法错误）。

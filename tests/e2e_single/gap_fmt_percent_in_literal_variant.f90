@@ -13,7 +13,7 @@
 ! unrelated to '%' — so the internal-WRITE probe below always carries
 ! one data item.
 ! Fortran:   PASS (self-check prints each expected line)
-! deepf2c:   must PASS after the gap_fmt_percent_in_literal fix.
+! alforce:   must PASS after the gap_fmt_percent_in_literal fix.
 program gap_fmt_percent_in_literal_variant
   character(len=80) :: buf
   ! 1) external WRITE, '%' directly followed by a letter ("%f" would be a

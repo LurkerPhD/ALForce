@@ -8,7 +8,7 @@ C   7-dim element access, 2-D cshift (scalar + array shift),
 C   2-D pack/unpack, 3-D reshape with ORDER.
 C
 C Fortran:  passes (gfortran/ifort, i4/i8)
-C deepf2c:  C++ build FAIL before the runtime generalization.
+C alforce:  C++ build FAIL before the runtime generalization.
       PROGRAM GAP_ARRAY_RANK_GENERIC
       IMPLICIT NONE
       INTEGER I, J, K, L, M, N, O, P, S

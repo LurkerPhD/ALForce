@@ -1,6 +1,6 @@
 # gap_derived_type_alloc_component_layout_variant — nested derived-type
 # member whose struct's ALLOCATABLE component shifts the trailing fields'
-# byte offsets between gfortran (72-byte descriptor) and deepf2c's C++
+# byte offsets between gfortran (72-byte descriptor) and alforce's C++
 # struct (f2c::arr, 32 bytes).
 #
 # Discriminating variant of gap_derived_type_alloc_component_layout: the
@@ -13,9 +13,9 @@
 # inside the outer layout).
 #
 # Fortran:   PASS (NESTED_B=7, OUTER_Q=9)
-# deepf2c:   FAIL without nested propagation (NESTED_B=0, OUTER_Q=0)
+# alforce:   FAIL without nested propagation (NESTED_B=0, OUTER_Q=0)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS gap_dt_layout_variant_mod.f90 gap_dt_layout_variant_setter.f90 gap_dt_layout_variant_main.f90)
 
@@ -29,7 +29,7 @@ set_target_properties(f2c_gap_derived_type_alloc_component_layout_variant_${FC_C
 add_dependencies(all_fortran f2c_gap_derived_type_alloc_component_layout_variant_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — all 3 files) ─────────────────
-deepf2c_add_convert(gap_derived_type_alloc_component_layout_variant ${FORT_SRCS})
+alforce_add_convert(gap_derived_type_alloc_component_layout_variant ${FORT_SRCS})
 
 # ── 3) C++ executable (module + main native, setter.cpp C++) ────
 #    Only gap_dt_layout_variant_setter.f90 is linked as C++ — the

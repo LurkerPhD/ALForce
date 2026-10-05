@@ -38,8 +38,8 @@ add_dependencies(all_fortran f2c_logical_actual_widens_to_f2c_l4_${FC_COMPILER})
 add_dependencies(all_cpp     f2c_logical_actual_widens_to_f2c_l4_cpp)
 
 # ── 3) Convert target (pipeline) ──────────────────────────────
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(logical_actual_widens_to_f2c_l4 p.f tryit.f probe.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(logical_actual_widens_to_f2c_l4 p.f tryit.f probe.f)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
 set(_int8_flag "")

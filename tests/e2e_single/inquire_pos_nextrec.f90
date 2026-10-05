@@ -9,7 +9,7 @@
 ! 必然红。NEXTREC 序列与 STREAM 的 POS/NEXTREC 两边一致, 覆盖面不受影响。
 !
 ! 范围与原文严格一致: 只到 CLOSE 为止。**未**覆盖"已关闭单元上的 INQUIRE":
-! 实测 gfortran 对关闭的 STREAM 单元答 POS=0, 而 deepf2c 答 1 —— 那是一个
+! 实测 gfortran 对关闭的 STREAM 单元答 POS=0, 而 alforce 答 1 —— 那是一个
 ! 独立的差异(可能是缺陷), 不属本迁移的范围, 已单独报告。
 ! 
       PROGRAM GAPO3

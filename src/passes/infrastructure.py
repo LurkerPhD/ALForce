@@ -1,5 +1,5 @@
 """
-Pass infrastructure for deepf2c.
+Pass infrastructure for alforce.
 
 Each pass is a self-contained transformation that consumes a
 specific input representation and produces a specific output.

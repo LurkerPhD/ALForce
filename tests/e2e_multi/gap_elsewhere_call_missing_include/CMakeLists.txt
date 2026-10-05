@@ -15,7 +15,7 @@
 # driver.f90 stays native Fortran and calls the converted caller, so the
 # Fortran reference and the mixed C++ executable produce the same output.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 gap_wf.f90 gap_we.f90)
 
@@ -36,7 +36,7 @@ set_target_properties(f2c_gap_elsewhere_call_missing_include_${FC_COMPILER} PROP
 )
 
 # ── 2) Convert target ────────────────────────────────────────
-deepf2c_add_convert(gap_elsewhere_call_missing_include
+alforce_add_convert(gap_elsewhere_call_missing_include
     driver.f90 gap_wf.f90 gap_we.f90)
 
 # ── 3) C++ executable (driver.f90 Fortran, gap_we.cpp + gap_wf.cpp C++) ──

@@ -185,7 +185,7 @@ C++ 依赖闭包** (`ARPACK_LANCZOS_EIG` + `LINK0_Interface` +
 `SURFACE_FIT_Interface` + 3 个 `EIG_LANCZOS_ARPACK_*_Interface`):
 这些 stem 的 Fortran 源在当前 gfortran 下编不过 (dvout 接口 mismatch /
 ONE 歧义 / USE PASS 模块), 必须 C++, 而其 C++ 转换版有数值缺陷。
-修复属 deepf2c 转换质量问题, 走 TDD (f2c-error-to-test → deepf2c-tdd),
+修复属 alforce 转换质量问题, 走 TDD (f2c-error-to-test → alforce-tdd),
 不要归到性能任务。
 
 ## 与其他 skill 的关系

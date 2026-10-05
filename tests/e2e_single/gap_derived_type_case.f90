@@ -8,7 +8,7 @@
 ! "does not name a type"。Fortran 大小写不敏感，任何含大写字母的 type 名都会触发。
 !
 ! Fortran:  通过 (编译并运行, 自检输出)
-! deepf2c:  FAIL (build: 'MY_TYPE' does not name a type)
+! alforce:  FAIL (build: 'MY_TYPE' does not name a type)
 
 module mod_ty
   implicit none

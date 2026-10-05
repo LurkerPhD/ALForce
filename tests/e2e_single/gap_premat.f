@@ -10,7 +10,7 @@ C before ENTRY (external refs) which only exist in the parent
 C function, not in the duplicated entry function.
 C
 C Fortran:   OK (compiles & runs)
-C deepf2c:   FAIL (generated C++ has cross-function goto errors)
+C alforce:   FAIL (generated C++ has cross-function goto errors)
 C
 C Pattern (from the real premat.f):
 C   SUBROUTINE PREMAT

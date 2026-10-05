@@ -1,6 +1,6 @@
 ---
 name: edd-loop
-description: 'Outer loop: 1-by-1 incremental Fortran→C++ replacement on a real project. Production-driven development — calls deepf2c externally via convert, builds mixed Fortran/C++, runs benchmark, promotes on PASS. Trigger words: edd-loop, edd loop, incremental replacement, outer loop, edd_loop.'
+description: 'Outer loop: 1-by-1 incremental Fortran→C++ replacement on a real project. Production-driven development — calls alforce externally via convert, builds mixed Fortran/C++, runs benchmark, promotes on PASS. Trigger words: edd-loop, edd loop, incremental replacement, outer loop, edd_loop.'
 argument-hint: '--config PATH [--resume] [--fix AGENT] [--incremental] [--keep-going] — EDD loop: 1-by-1 incremental replacement'
 user-invocable: true
 ---
@@ -8,8 +8,8 @@ user-invocable: true
 # edd-loop — Outer Loop: Production-Driven Incremental Replacement
 
 > **🚫 Never modify `src/`.** This skill is only authorized to add test cases
-> (single `.f` files or multi-file directories) under `tests/`. Any deepf2c
-> source fix must be delegated to `deepf2c-tdd` via the bridge below.
+> (single `.f` files or multi-file directories) under `tests/`. Any alforce
+> source fix must be delegated to `alforce-tdd` via the bridge below.
 >
 > Allowed write operations:
 > - `tests/` — adding isolated test cases
@@ -87,7 +87,7 @@ Extensible via `_strategy_next_key()`.
 
 ## Three-Skill Handoff (Prod → Extract → TDD)
 
-When edd loop encounters a stem that deepf2c cannot convert correctly,
+When edd loop encounters a stem that alforce cannot convert correctly,
 **do not touch `src/` under any circumstances.** The fix follows a strict
 three-skill pipeline:
 
@@ -98,7 +98,7 @@ edd-loop                    # encounters FAIL/DIFF
 f2c-error-to-test            # 1. isolate minimal test case under tests/
   │                          # 2. commit it (no src/ changes)
   ▼
-deepf2c-tdd                  # 3. fix src/ driven by the new test case
+alforce-tdd                  # 3. fix src/ driven by the new test case
   │                          # 4. full regression (run.py + run.py -i8)
   ▼
 edd-loop (resume)           # 5. rebuild + benchmark {key}
@@ -111,13 +111,13 @@ active and a stem fails, the agent is prompted to:
 1. Investigate (no `src/` changes)
 2. Call `f2c-error-to-test` to produce a minimal test case
 3. Commit the test case immediately once it passes the legal criteria
-4. Switch context to `deepf2c-tdd` to fix `src/`
+4. Switch context to `alforce-tdd` to fix `src/`
 5. Return to siege verification on the next iteration
 
 **Key rules:**
 - A single `--fix` invocation must never mix test-case creation and `src/`
   modification in the same commit
-- Any legal test case deepf2c fails on is independently valuable — commit it
+- Any legal test case alforce fails on is independently valuable — commit it
   immediately without worrying whether it fully reproduces the original problem
 - The siege loop will re-verify the original stem on the next iteration
 
@@ -127,7 +127,7 @@ active and a stem fails, the agent is prompted to:
 | Skill | Purpose |
 |-------|---------|
 | [`convert`](../convert/SKILL.md) | Initial bulk f2c conversion (prerequisite) |
-| [`deepf2c-tdd`](../deepf2c-tdd/SKILL.md) | Inner loop: fix deepf2c via TDD |
+| [`alforce-tdd`](../alforce-tdd/SKILL.md) | Inner loop: fix alforce via TDD |
 | [`f2c-error-to-test`](../f2c-error-to-test/SKILL.md) | Bridge: reduce failures to minimal test cases |
 | [`onboard-corpus`](../onboard-corpus/SKILL.md) | 语料的私有协议 — 构建的唯一描述 |
 | [`onboard-corpus`](../onboard-corpus/SKILL.md) | Benchmark verification (the corpus's acceptance plan) |

@@ -13,9 +13,9 @@
 # native module object in the link — while making the .mod supply a pure
 # test-infra concern.
 #
-# deepf2c:   FAIL (see section 3.5 comment for the exact failure mode)
+# alforce:   FAIL (see section 3.5 comment for the exact failure mode)
 # Fortran:   PASS (prints F then T)
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90 types.f90)
 
@@ -29,7 +29,7 @@ set_target_properties(f2c_gap_module_use_derived_type_transitive_variant_${FC_CO
 add_dependencies(all_fortran f2c_gap_module_use_derived_type_transitive_variant_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — all three modules → C++) ──
-deepf2c_add_convert(gap_module_use_derived_type_transitive_variant types.f90 mod.f90 sub.f90)
+alforce_add_convert(gap_module_use_derived_type_transitive_variant types.f90 mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 native, types/mod/sub.cpp C++) ─
 # types.f90 and mod.f90 are NOT compiled natively in this target, so the

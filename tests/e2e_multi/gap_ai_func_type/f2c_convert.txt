@@ -1,3 +1,3 @@
 # Only convert main.f — stubs.f stays as Fortran
-# This forces deepf2c to infer external function types implicitly
+# This forces alforce to infer external function types implicitly
 main.f

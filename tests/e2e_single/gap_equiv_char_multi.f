@@ -5,7 +5,7 @@ C EQUIVALENCE of CHARACTER variables of different lengths:
 C   CHARACTER*100 K100, CHARACTER*80 K80, CHARACTER*72 K72,
 C   CHARACTER*8 K8
 C   EQUIVALENCE (K100,K80,K72,K8,B4(1))
-C deepf2c emits a binding for every pair inside the function and the
+C alforce emits a binding for every pair inside the function and the
 C internal storage symbol names disagree
 C (_f2c_equiv_k100_k8 vs _f2c_equiv_k100_k80) → redeclaration of
 C 'f2c::fstring<100>& k100' / '_f2c_equiv_k100_k8' was not declared.

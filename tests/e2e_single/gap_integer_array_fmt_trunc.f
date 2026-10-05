@@ -11,7 +11,7 @@ C   循环条件 pos < 64 把格式串截断到 64 字符。IFRMAT 拼接后格�
 C   字符, 截断后无右括号 → 格式解析错乱 → 输出拆行 / ****** 溢出 /
 C   二进制字节。Fortran 参考输出为单行 10 个 I6 值。
 C Fortran:   通过 (编译并运行, 单行: 1X + 10 个 I6 值)
-C deepf2c:   失败 (DIFF, C++ 截断格式 → 输出错乱)
+C alforce:   失败 (DIFF, C++ 截断格式 → 输出错乱)
       PROGRAM GAP_INTEGER_ARRAY_FMT_TRUNC
       INTEGER FMT(21)
       DATA FMT / 4H(1X,, 4H  I6, 4H,1X,, 4H  I6, 4H,1X,, 4H  I6,

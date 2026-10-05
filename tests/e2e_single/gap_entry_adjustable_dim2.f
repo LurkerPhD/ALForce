@@ -6,7 +6,7 @@ C     Extracted from: benchmarks/NASTRAN-95/source/mis/sorti.f
 C     Original: SUBROUTINE SORTI(...,NWDS,...) with INTEGER L(NWDS,2)
 C               with ENTRY SORTI2
 C     ifort:     OK
-C     deepf2c:   FAIL (generate: invalid literal for int() with base 10: 'NWDS')
+C     alforce:   FAIL (generate: invalid literal for int() with base 10: 'NWDS')
       subroutine sorti(nwds, l)
       integer l(nwds, 2)
       l(1, 1) = 10

@@ -2,7 +2,7 @@ C gap_alg29 — COMMON weak storage accumulates per C++ unit, .bss > 2GB
 C Extracted from: benchmarks/NASTRAN-95/source/mis/alg29.f (stem alg29, BUILD_FAIL)
 C
 C Original trigger: converting mis/alg29.f to C++ was the 36th converted
-C stem.  Every deepf2c-generated .cpp #includes common_blocks.h, which
+C stem.  Every alforce-generated .cpp #includes common_blocks.h, which
 C declares each COMMON block as __attribute__((weak)) char xxx_[N]
 C storage.  GNU ld does NOT merge weak-definition storage: each .o that
 C includes the header contributes its own copy to .bss.  NASTRAN's

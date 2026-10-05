@@ -4,7 +4,7 @@
 # (105_one_statsub.bdf) calls ALLOCATE_SCR_CRS_MAT('CRS1', NDOFG,
 # NTERM_CRS1=0, ...), the Fortran code executes ALLOCATE(J_CRS1(0)) /
 # ALLOCATE(CRS1(0)).  gfortran treats a size-0 ALLOCATE as success and the
-# array as ALLOCATED (STAT=0, ALLOCATED=T, SIZE=0).  deepf2c lowers the
+# array as ALLOCATED (STAT=0, ALLOCATED=T, SIZE=0).  alforce lowers the
 # ALLOCATE on the native-Fortran descriptor to fortran_array::resize(0),
 # whose _resize_impl rejects `total <= 0` (returns 1, descriptor untouched)
 # — so J_CRS/CRS stay NOT allocated and the native consumer aborts with
@@ -12,9 +12,9 @@
 # (the exact CRASHED runtime error of 105_one_statsub.bdf).
 #
 # Fortran:   PASS (I_CRS/J_CRS/CRS all allocated; J_CRS passed size=0)
-# deepf2c:   FAIL (J_CRS/CRS stay unallocated → gfortran runtime error)
+# alforce:   FAIL (J_CRS/CRS stay unallocated → gfortran runtime error)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS gap_alloc_main.f90 gap_alloc_subr.f90 gap_use_subr.f90 gap_alloc_mod.f90)
 
@@ -28,7 +28,7 @@ set_target_properties(f2c_gap_allocate_zero_size_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_gap_allocate_zero_size_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — all 4 files) ─────────────────
-deepf2c_add_convert(gap_allocate_zero_size ${FORT_SRCS})
+alforce_add_convert(gap_allocate_zero_size ${FORT_SRCS})
 
 # ── 3) C++ executable (module + callers native, gap_alloc_subr.cpp C++) ──
 #    Only gap_alloc_subr.f90 is linked as C++ — the mixed-build shape that

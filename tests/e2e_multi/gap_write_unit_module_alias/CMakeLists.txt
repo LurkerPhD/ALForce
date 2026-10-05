@@ -7,10 +7,10 @@
 # (F2C_ABI_MODULE(gap_write_unit_alias_mod, iount_out)) on both the WRITE-unit
 # "text carrier" path and the expression path.
 #
-# deepf2c:   FAIL (build: 'unit_out' was not declared in this scope)
+# alforce:   FAIL (build: 'unit_out' was not declared in this scope)
 # Fortran:   PASS (prints " hello via alias" then " PASS")
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -24,7 +24,7 @@ set_target_properties(f2c_gap_write_unit_module_alias_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_gap_write_unit_module_alias_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub.f90 → C++) ──────────
-deepf2c_add_convert(gap_write_unit_module_alias sub.f90)
+alforce_add_convert(gap_write_unit_module_alias sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 # mod.f90 is compiled into both targets → each writes its own .mod, so the

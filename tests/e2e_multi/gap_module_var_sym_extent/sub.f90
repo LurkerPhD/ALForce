@@ -1,6 +1,6 @@
 ! gap_module_var_sym_extent — USE ... ONLY imports an external-module array
 ! whose explicit-shape extent is a symbol (n) rather than an integer literal.
-! deepf2c emits the extern declaration as
+! alforce emits the extern declaration as
 !   extern f2c::arr<f2c_r8> F2C_ABI_MODULE(gap_sym_extent_mod, arr)(n);
 ! appending the extent list as a constructor/function-parameter suffix, which
 ! C++ parses as a function declaration with an undeclared parameter `n` →

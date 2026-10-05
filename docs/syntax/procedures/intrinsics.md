@@ -4,7 +4,7 @@
 
 ## 1. Overview
 
-Fortran intrinsics are built-in functions. DeepF2C maps them to `f2c::` runtime calls
+Fortran intrinsics are built-in functions. ALForce maps them to `f2c::` runtime calls
 or C++ standard library calls.
 
 ## 2. Intrinsic Map

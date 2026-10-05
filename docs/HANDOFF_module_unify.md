@@ -221,7 +221,7 @@
 ## 10. 如何复现本文档的关键结论
 
 ```bash
-cd /home/lurker/deepf2c
+cd /home/lurker/alforce
 
 # 基线
 git log --oneline -1 all_pass            # 435bec23

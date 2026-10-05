@@ -12,10 +12,10 @@
 # definition lives only in types.h, which sub.h never includes (nor re-emits)
 # → BUILD_FAIL, mirroring CC_STRE.h referencing `output_targets`.
 #
-# deepf2c:   FAIL (build: 'output_targets' does not name a type)
+# alforce:   FAIL (build: 'output_targets' does not name a type)
 # Fortran:   PASS (prints F T T)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90 types.f90)
 
@@ -30,7 +30,7 @@ add_dependencies(all_fortran f2c_gap_module_use_derived_type_transitive_2_${FC_C
 
 # ── 2) Convert target (pipeline — types.f90 + mod.f90 + sub.f90 → C++) ──
 #    All three files are passed to the pipeline, so both modules are internal.
-deepf2c_add_convert(gap_module_use_derived_type_transitive_2 types.f90 mod.f90 sub.f90)
+alforce_add_convert(gap_module_use_derived_type_transitive_2 types.f90 mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 + types.f90 native, sub.cpp C++) ─
 #    types.f90 and mod.f90 are compiled natively in the mixed build even

@@ -7,7 +7,7 @@
 !     ,/)
 ! Fortran semantics: the leading & of the middle line is a continuation
 ! marker, NOT part of the character literal, so 'AB' + '  CD' prints
-! 'AB  CD'.  deepf2c lexer (_tokenize_free_format) uses if/elif -- when a
+! 'AB  CD'.  alforce lexer (_tokenize_free_format) uses if/elif -- when a
 ! line has BOTH ampersands only the trailing one is stripped, so the
 ! leading & lands inside the string and the generated C++ prints
 ! 'AB&  CD' (DIFF).

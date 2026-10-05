@@ -2,7 +2,7 @@
 dispatched.
 
 A gap test whose Fortran reference cannot build is an invalid case — there
-is no baseline to compare against, so "deepf2c fails" is a false positive
+is no baseline to compare against, so "alforce fails" is a false positive
 (edd/verify.py rejects it at extraction since 38c5bad7).  A stale entry
 whose test no longer exists in tests/ is the same class: the suite answers
 NOT_FOUND forever, so no src/ change can ever turn it green.  The TDD loop

@@ -1,6 +1,6 @@
 ! gap_implied_do_int_array_init — INTEGER array initialized with an
 ! implied-DO array constructor ( (/(I, I=1,10)/) ) in a MODULE loses its
-! initializer during conversion: deepf2c emits the array as a plain
+! initializer during conversion: alforce emits the array as a plain
 ! zero-initialized static (f2c_integer jf[10];) instead of {1,2,...,10}.
 ! The CHARACTER equivalent (e.g. IERRFL(10) = (/'N',.../)) IS expanded
 ! correctly, so the bug is specific to INTEGER arrays whose constructor
@@ -14,7 +14,7 @@
 ! 103_one_subcase.bdf in the MYSTRAN benchmark).
 !
 ! Fortran:   PASS (prints 1..10 and 1,2,4,...,32768)
-! deepf2c:   FAIL (arrays are zero-initialized; prints 0s)
+! alforce:   FAIL (arrays are zero-initialized; prints 0s)
 module gap_mod
 integer :: i
 integer :: jf(10) = (/(i, i=1,10)/)

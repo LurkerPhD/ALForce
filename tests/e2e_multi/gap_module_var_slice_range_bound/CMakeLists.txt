@@ -11,10 +11,10 @@
 # mirroring PARAM_CORDS_ACT_CORDS.cpp referencing ELGP (from MODEL_STUF) in
 # its PSH_MAT(:,1) slice passed to SHP2DQ.
 #
-# deepf2c:   FAIL (build: 'elgp' was not declared in this scope)
+# alforce:   FAIL (build: 'elgp' was not declared in this scope)
 # Fortran:   PASS (prints PSH(1..4) = 11.0..41.0 and XEA(1..4) = 11.0..41.0)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 callee.f90 mod.f90)
 
@@ -28,7 +28,7 @@ set_target_properties(f2c_gap_module_var_slice_range_bound_${FC_COMPILER} PROPER
 add_dependencies(all_fortran f2c_gap_module_var_slice_range_bound_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — sub.f90 + callee.f90 → C++) ──
-deepf2c_add_convert(gap_module_var_slice_range_bound sub.f90 callee.f90)
+alforce_add_convert(gap_module_var_slice_range_bound sub.f90 callee.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp/callee.cpp C++) ─
 # mod.f90 is compiled into both targets → each writes its own .mod, so the

@@ -36,8 +36,8 @@ add_dependencies(all_cpp f2c_multi_fallback_subdir_cpp)
 
 # ── 3) Convert target (pipeline runs on ALL 3 files) ─────────
 # All source files including broken.f are processed by the pipeline.
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(multi_fallback_subdir src/main.f lib/calc.f lib/broken.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(multi_fallback_subdir src/main.f lib/calc.f lib/broken.f)
 
 # ── 4) CTest — fallback header validation (standalone Python) ─
 add_test(NAME "multi_fallback_subdir"

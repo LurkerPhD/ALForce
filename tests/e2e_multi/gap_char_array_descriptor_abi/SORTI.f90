@@ -2,7 +2,7 @@
 ! Source: benchmarks/MYSTRAN/Source/UTIL/SORT_INT3_CHAR2.f90 (converted, PASS)
 !
 ! The two CHARACTER ARRAY dummies CARRAY1/CARRAY2 are declared CHARACTER(LEN=*):
-! assumed-length CHARACTER arrays.  deepf2c converts this file too (mirroring
+! assumed-length CHARACTER arrays.  alforce converts this file too (mirroring
 ! SORT_INT3_CHAR2.f90 being PASS in the MYSTRAN edd loop), so its signature —
 ! is_assumed_char params at indices 6 and 7 — is registered in callee_signatures
 ! and drives the caller-side ABI classification of the actual arguments.

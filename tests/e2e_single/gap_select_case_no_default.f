@@ -11,7 +11,7 @@ C chains without DEFAULT in contained subprograms), exposed once the HIR
 C gate no longer blocked the file.
 C
 C Fortran:   PASS (prints PASS)
-C deepf2c:   FAIL (E030: HIR lowering: 'NoneType' object is not iterable)
+C alforce:   FAIL (E030: HIR lowering: 'NoneType' object is not iterable)
       PROGRAM GAP_SELECT_CASE_NO_DEFAULT
       CALL SUB1
       END

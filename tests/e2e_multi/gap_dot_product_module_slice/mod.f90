@@ -7,7 +7,7 @@
 !   USE MODEL_STUF, ONLY : ..., RSNORM, GRID_SNORM
 ! Prod cycle: LINK0  Failure: BUILD_FAIL
 !
-! deepf2c lowers the slice operands to
+! alforce lowers the slice operands to
 !   F2C_ABI_MODULE(model_stuf, rsnorm).slice({i, i}, {0, 0})
 ! whose type is f2c::fortran_array<double,2>::slice_view<2>, but the runtime
 ! f2c::dot_product only has an overload for const arr<T,N>& — no slice_view

@@ -17,11 +17,11 @@
 # also emits the `extern f2c::fortran_array<...>` for the array (external-
 # module view) — the two declarations collide in one TU.
 #
-# deepf2c:   FAIL (build: conflicting declaration 'f2c::fortran_array<int, 2>
+# alforce:   FAIL (build: conflicting declaration 'f2c::fortran_array<int, 2>
 #            __mod_MOD_grid' vs 'f2c::arr<int, 2>')
 # Fortran:   PASS (prints PASS: grid(1,1)= ... ep= 7 8)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -35,7 +35,7 @@ set_target_properties(f2c_gap_module_arr_decl_conflict_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_gap_module_arr_decl_conflict_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — mod.f90 + sub.f90 → C++) ──
-deepf2c_add_convert(gap_module_arr_decl_conflict mod.f90 sub.f90)
+alforce_add_convert(gap_module_arr_decl_conflict mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ──
 #    mod.f90 is compiled natively in the mixed build even though it is in the

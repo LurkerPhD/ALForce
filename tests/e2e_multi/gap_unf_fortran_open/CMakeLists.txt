@@ -20,7 +20,7 @@
 # and reads back to verify content.
 #
 # Fortran: PASS (~2s, verify OK)
-# deepf2c: FAIL (mixed exe TIMEOUT >60s before the fix; buffered after)
+# alforce: FAIL (mixed exe TIMEOUT >60s before the fix; buffered after)
 
 set(FORT_SRCS main.f writer.f)
 
@@ -121,8 +121,8 @@ add_dependencies(all_fortran  f2c_gap_unf_fortran_open_${FC_COMPILER})
 add_dependencies(all_cpp      f2c_gap_unf_fortran_open_cpp)
 
 # ── 3) Convert target (pipeline) ──────────────────────────────
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(gap_unf_fortran_open main.f writer.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(gap_unf_fortran_open main.f writer.f)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
 set(_int8_flag "")

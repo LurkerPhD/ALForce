@@ -1,6 +1,6 @@
 # gap_common_var_pollutes_module_array — a COMMON-block INTEGER variable named
 # ME (common.f90) shares its name with a module array REAL(DOUBLE),
-# ALLOCATABLE :: ME(:,:) (mod.f90).  deepf2c's global symbol table merges the
+# ALLOCATABLE :: ME(:,:) (mod.f90).  alforce's global symbol table merges the
 # two, so the module array is lowered as a bare INTEGER scalar; the generated
 # sub.cpp references `me` with no extern declaration → BUILD_FAIL.
 #
@@ -10,10 +10,10 @@
 # ME) and common.f90 (the BLOCK DATA providing the COMMON storage) stay native
 # Fortran, while sub.cpp is compiled from the converted subroutine.
 #
-# deepf2c:   FAIL (build: 'me' was not declared in this scope)
+# alforce:   FAIL (build: 'me' was not declared in this scope)
 # Fortran:   PASS (prints PASS, 2.0, 4.0)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90 common.f90)
 
@@ -29,7 +29,7 @@ add_dependencies(all_fortran f2c_gap_common_var_pollutes_module_array_${FC_COMPI
 # ── 2) Convert target (pipeline — common/mod/sub → C++) ──────────
 #    All three files are passed to the pipeline so the COMMON ME and the
 #    module ME are merged into one global symbol (the pollution trigger).
-deepf2c_add_convert(gap_common_var_pollutes_module_array common.f90 mod.f90 sub.f90)
+alforce_add_convert(gap_common_var_pollutes_module_array common.f90 mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 + common.f90 native, sub.cpp C++) ─
 #    mod.f90 and common.f90 are compiled natively in the mixed build even

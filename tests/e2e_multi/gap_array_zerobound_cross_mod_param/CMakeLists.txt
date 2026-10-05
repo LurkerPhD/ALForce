@@ -1,16 +1,16 @@
 # gap_array_zerobound_cross_mod_param — module explicit-shape array with a
 # 0 lower bound whose upper bound is a cross-file kind-parameterized
 # PARAMETER (INTEGER(LONG), PARAMETER :: N = 16, LONG from a third module).
-# deepf2c folds the upper bound to 0 and emits a 1-element array:
+# alforce folds the upper bound to 0 and emits a 1-element array:
 #   f2c_i4 F2C_ABI_MODULE(gapdim, cceldt)[(0)-(0)+1];   (should be 16)
 # The main program writes CCELDT(0:15) and then checks GUARD(0:15) (a
 # -1-filled sentinel) is untouched; in C++ the out-of-bounds writes/reads
 # corrupt GUARD → DIFF.
 #
 # Fortran:   PASS (prints PASS)
-# deepf2c:   FAIL (prints FAIL — guard corrupted)
+# alforce:   FAIL (prints FAIL — guard corrupted)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS kind_mod.f90 const_mod.f90 user_mod.f90)
 
@@ -24,7 +24,7 @@ set_target_properties(f2c_gap_array_zerobound_cross_mod_param_${FC_COMPILER} PRO
 add_dependencies(all_fortran f2c_gap_array_zerobound_cross_mod_param_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — all three files → C++) ────────
-deepf2c_add_convert(gap_array_zerobound_cross_mod_param kind_mod.f90 const_mod.f90 user_mod.f90)
+alforce_add_convert(gap_array_zerobound_cross_mod_param kind_mod.f90 const_mod.f90 user_mod.f90)
 
 # ── 3) C++ executable (all three converted) ─────────────────────
 set(GENERATED_CPP

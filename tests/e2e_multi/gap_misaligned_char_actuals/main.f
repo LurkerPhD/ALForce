@@ -8,7 +8,7 @@ C                       TITLEI, STITLEI, LABELI, ...)
 C     The extra FILL(1:16) actual (INTEGER dummy ITABLE's position)
 C     shifts every later actual by one.
 C
-C     deepf2c classifies each actual against the callee's dummy
+C     alforce classifies each actual against the callee's dummy
 C     declaration by position (the callee IS defined in the conversion,
 C     so the implicit-interface fallback is bypassed): the misaligned
 C     CHARACTER actuals X and E lose their hidden length slots.  The

@@ -8,7 +8,7 @@ C inside ARGPROBE sees an empty argument. The self-check prints PASS
 C when argv[0] is visible (Fortran) and FAIL when it is not (C++).
 C
 C Fortran:    PASS
-C deepf2c:    FAIL (DIFF)
+C alforce:    FAIL (DIFF)
       PROGRAM GAP_CMDARG
 
       CHARACTER*256                   :: FILNAM

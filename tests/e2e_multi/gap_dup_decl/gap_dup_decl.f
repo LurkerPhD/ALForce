@@ -2,7 +2,7 @@
 C     Test driver for gap_dup_decl — the real bug is in the
 C     subroutine library (gap_dup_decl_lib.f).
 C
-C     This main program just calls the subroutine; deepf2c
+C     This main program just calls the subroutine; alforce
 C     compilation fails on the library file due to conflicting
 C     declarations of COMMON variables in ENTRY functions.
 C

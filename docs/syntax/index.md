@@ -1,4 +1,4 @@
-# DeepF2C Syntax Reference — Index
+# ALForce Syntax Reference — Index
 
 Comprehensive implementation docs for all Fortran→C++ syntax mappings.
 Each file covers lexer, parser, AST, code generation, I/O handling, intrinsics, and edge cases.

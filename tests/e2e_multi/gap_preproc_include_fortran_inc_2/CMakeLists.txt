@@ -8,7 +8,7 @@
 # Source: benchmarks/MYSTRAN/Source/MAIN/PRINT_BUILD_INFO.F90
 # Prod cycle: MAIN/PRINT_BUILD_INFO  Failure: BUILD_FAIL
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.F90 driver.f90)
 set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/gap_preproc_include_fortran_inc_2")
@@ -26,7 +26,7 @@ target_include_directories(f2c_gap_preproc_include_fortran_inc_2_${FC_COMPILER} 
 add_dependencies(all_fortran f2c_gap_preproc_include_fortran_inc_2_${FC_COMPILER})
 
 # ── 2) Convert target (only main.F90) ──────────────────────────
-deepf2c_add_convert(gap_preproc_include_fortran_inc_2 main.F90)
+alforce_add_convert(gap_preproc_include_fortran_inc_2 main.F90)
 
 # ── 3) C++ executable — the pipeline now expands the angle-bracket
 #         #include <GEN.inc> in the preprocessor stage, so the generated

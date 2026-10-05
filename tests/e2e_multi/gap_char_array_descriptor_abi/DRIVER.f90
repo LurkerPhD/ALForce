@@ -5,13 +5,13 @@
 ! ELESORT calls SORT_INT3_CHAR2(SUBR_NAME, '...', NELE, ESORT1, ESORT2, EPNT,
 ! ETYPE, EOFF): the actuals ETYPE (CHARACTER(8) ALLOCATABLE) and EOFF
 ! (CHARACTER(1) ALLOCATABLE) are whole CHARACTER arrays imported from the
-! MODEL_STUF module.  deepf2c's generated ELESORT.cpp emits
+! MODEL_STUF module.  alforce's generated ELESORT.cpp emits
 !   F2C_ABI_PROC(sort_int3_char2)(subr_name.data(), _f2c_cat_1.data(), &nele,
 !     esort1.base(), esort2.base(), epnt.base(), etype.data(), eoff.data(), ...)
 ! etype/eoff are f2c::fortran_array<f2c::fstring<N>,1> (descriptor view, no
 ! .data() member) -> "expression cannot be used as a function".
 !
-! This PROGRAM reproduces the same call shape; deepf2c converts it to DRIVER.cpp.
+! This PROGRAM reproduces the same call shape; alforce converts it to DRIVER.cpp.
       PROGRAM DRIVER
       USE GAP_CHAR_ARR_MOD
       IMPLICIT NONE

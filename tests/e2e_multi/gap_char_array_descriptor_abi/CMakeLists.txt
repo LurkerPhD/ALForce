@@ -17,10 +17,10 @@
 # `void* data` FIELD) -> "expression cannot be used as a function" BUILD_FAIL,
 # mirroring ELESORT.cpp:52.
 #
-# deepf2c:   FAIL (build: expression cannot be used as a function)
+# alforce:   FAIL (build: expression cannot be used as a function)
 # Fortran:   PASS (sorts ESORT1..EOFF together, prints GAP_SELFCHECK_PASS)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS DRIVER.f90 SORTI.f90 MOD_STUF.f90)
 
@@ -39,7 +39,7 @@ add_dependencies(all_fortran f2c_gap_char_array_descriptor_abi_${FC_COMPILER})
 # being converted in the full MYSTRAN pipeline run.  The generated MOD_STUF.h
 # then declares them extern f2c::fortran_array<f2c::fstring<N>,1> while
 # DRIVER.cpp calls .data() on them → BUILD_FAIL.
-deepf2c_add_convert(gap_char_array_descriptor_abi ${FORT_SRCS})
+alforce_add_convert(gap_char_array_descriptor_abi ${FORT_SRCS})
 
 # ── 3) C++ executable (MOD_STUF.f90 native Fortran, DRIVER.cpp + SORTI.cpp C++) ──
 # MOD_STUF.f90 is compiled into both targets → each writes its own .mod, so the

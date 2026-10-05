@@ -9,10 +9,10 @@
 # f2c::fstring<128> dummy — fstring has no .base() member → BUILD_FAIL,
 # mirroring GP_FORCE_BALANCE_PROC.cpp:304.
 #
-# deepf2c:   FAIL (build: 'class f2c::fstring<128>' has no member named 'base')
+# alforce:   FAIL (build: 'class f2c::fstring<128>' has no member named 'base')
 # Fortran:   PASS (prints CALLEE: HELLO WORLD)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 host.f90 mod.f90)
 
@@ -26,7 +26,7 @@ set_target_properties(f2c_gap_char_dummy_shadow_module_array_${FC_COMPILER} PROP
 add_dependencies(all_fortran f2c_gap_char_dummy_shadow_module_array_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only host.f90 → C++) ──────────
-deepf2c_add_convert(gap_char_dummy_shadow_module_array host.f90)
+alforce_add_convert(gap_char_dummy_shadow_module_array host.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, host.cpp C++) ─
 # mod.f90 is compiled into both targets → each writes its own .mod, so the

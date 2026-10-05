@@ -1,9 +1,9 @@
-# deepf2c — CMake test framework (Ninja-optimized)
+# alforce — CMake test framework (Ninja-optimized)
 #
 # Functions:
-#   deepf2c_setup()          — one-time init
-#   deepf2c_add_single(name source)
-#   deepf2c_add_convert(name src1 src2 ...)
+#   alforce_setup()          — one-time init
+#   alforce_add_single(name source)
+#   alforce_add_convert(name src1 src2 ...)
 #
 # Build targets per test:
 #   f2c_<name>_<FC>    — Fortran reference executable
@@ -19,7 +19,7 @@
 cmake_minimum_required(VERSION 3.16)
 find_package(Python3 REQUIRED)
 
-macro(deepf2c_setup)
+macro(alforce_setup)
     option(INT8   "INTEGER is 8 bytes" OFF)
     option(REAL8  "REAL is 8 bytes"    OFF)
     # gfortran -r8 (-fdefault-real-8) promotes DOUBLE PRECISION to a
@@ -33,10 +33,10 @@ macro(deepf2c_setup)
     find_program(F2C_PYTHON3 pypy3)
     if(F2C_PYTHON3)
         set(F2C_PYTHON_EXECUTABLE "${F2C_PYTHON3}" CACHE INTERNAL "Python for pipeline")
-        message(STATUS "  deepf2c: using pypy3 for pipeline")
+        message(STATUS "  alforce: using pypy3 for pipeline")
     else()
         set(F2C_PYTHON_EXECUTABLE "${Python3_EXECUTABLE}" CACHE INTERNAL "Python for pipeline")
-        message(STATUS "  deepf2c: pypy3 not found, using ${Python3_EXECUTABLE}")
+        message(STATUS "  alforce: pypy3 not found, using ${Python3_EXECUTABLE}")
     endif()
 
     # ── Fortran flags ──────────────────────────────────────────
@@ -46,7 +46,7 @@ macro(deepf2c_setup)
     # static "out of bounds" diagnostic at -O3, only -w does.
     #
     # -finit-local-zero is a code-generation flag: the e2e reference build
-    # passes it, so the conversion must too (deepf2c_pipeline_cmd appends
+    # passes it, so the conversion must too (alforce_pipeline_cmd appends
     # it).  Without that pairing the reference would zero each local array
     # while the generated C++ left it uninitialized, and any test that
     # reads before writing would DIFF.  (ifort's -zero covers scalars
@@ -160,9 +160,9 @@ else()
     set(F2C_BLAS_LINK_FLAGS "")
     set(F2C_BLAS_DEFS "F2C_NO_BLAS")
     if(NOT EXISTS "${F2C_BLAS_DIR}/libopenblas.so")
-        message(STATUS "deepf2c: no BLAS at ${F2C_BLAS_DIR}; MATMUL uses the portable kernel")
+        message(STATUS "alforce: no BLAS at ${F2C_BLAS_DIR}; MATMUL uses the portable kernel")
     else()
-        message(STATUS "deepf2c: ${FC_COMPILER} links no BLAS (it is a gfortran build); MATMUL uses the portable kernel")
+        message(STATUS "alforce: ${FC_COMPILER} links no BLAS (it is a gfortran build); MATMUL uses the portable kernel")
     endif()
 endif()
 
@@ -170,7 +170,7 @@ endif()
 # this file creates.  The e2e_multi tests build their own _cpp targets (they
 # call target_link_libraries themselves, which is why ${F2C_BLAS_LINK_FLAGS}
 # is spelled in 239 places), so a per-target definition here would cover only
-# the tests added through deepf2c_add_single/_generated and silently miss the
+# the tests added through alforce_add_single/_generated and silently miss the
 # rest.  That is not hypothetical: it left
 # gap_matmul_module_array_rhs_variant building against CBLAS with no library
 # to resolve it, i.e. exactly the failure this define exists to prevent.
@@ -226,7 +226,7 @@ endif()
         "${F2C_PROJ_ROOT}/src/*.py")
     set(F2C_PIPELINE_DEPS "${F2C_PIPELINE_DEPS}" CACHE INTERNAL "")
 
-    message(STATUS "  deepf2c setup: root=${F2C_PROJ_ROOT}  fc=${FC_COMPILER}")
+    message(STATUS "  alforce setup: root=${F2C_PROJ_ROOT}  fc=${FC_COMPILER}")
 endmacro()
 
 # ── UTF-8-safe COMMON-block detection ─────────────────────────────
@@ -235,7 +235,7 @@ endmacro()
 # false positive (the fragment becomes a line of its own starting with a
 # space, matching the fixed-form COMMON regex).  file(READ) preserves raw
 # bytes, so read the whole file, split on newlines, and regex each line.
-function(deepf2c_has_common out_var src)
+function(alforce_has_common out_var src)
     set(${out_var} FALSE)
     file(READ "${src}" _content)
     string(REPLACE "\n" ";" _lines "${_content}")
@@ -249,7 +249,7 @@ function(deepf2c_has_common out_var src)
     set(${out_var} ${${out_var}} PARENT_SCOPE)
 endfunction()
 
-function(deepf2c_pipeline_cmd out_var name source_files gen_dir work_dir)
+function(alforce_pipeline_cmd out_var name source_files gen_dir work_dir)
     set(cmd "${F2C_PYTHON_EXECUTABLE}" "${F2C_PROJ_ROOT}/scripts_v2/run_pipeline.py")
     foreach(f ${source_files})
         list(APPEND cmd "${f}")
@@ -290,7 +290,7 @@ function(deepf2c_pipeline_cmd out_var name source_files gen_dir work_dir)
         "--include-dir" "${F2C_PROJ_ROOT}/tests/e2e_single"
         "--include-dir" "${F2C_PROJ_ROOT}/tests/include")
     # Expose the test dir's own include layout to the pipeline, mirroring
-    # the -I paths the Fortran compiler receives (deepf2c_setup adds the
+    # the -I paths the Fortran compiler receives (alforce_setup adds the
     # source dir and its include/ subdir; per-test targets declare extra
     # dirs such as inc/ via target_include_directories).  Without them a
     # #include of a Fortran-syntax .inc would pass through into the
@@ -304,7 +304,7 @@ function(deepf2c_pipeline_cmd out_var name source_files gen_dir work_dir)
     set(${out_var} "${cmd}" PARENT_SCOPE)
 endfunction()
 
-function(deepf2c_add_single NAME FORT_SRC)
+function(alforce_add_single NAME FORT_SRC)
     get_filename_component(FORT_SRC_ABS "${FORT_SRC}" ABSOLUTE)
     get_filename_component(FORT_SRC_NAME "${FORT_SRC}" NAME)
 
@@ -322,12 +322,12 @@ function(deepf2c_add_single NAME FORT_SRC)
     file(STRINGS "${FORT_SRC_ABS}" _conv_marker REGEX "CODEGEN_CHECK")
     if(_conv_marker)
         # Check for COMMON blocks → common_blocks.cpp is also generated
-        deepf2c_has_common(HAS_COMMON "${FORT_SRC_ABS}")
+        alforce_has_common(HAS_COMMON "${FORT_SRC_ABS}")
         set(CONVERT_OUTPUTS "${CPP_OUT}" "${HDR_OUT}")
         if(HAS_COMMON)
             list(APPEND CONVERT_OUTPUTS "${GEN_DIR}/common_blocks.cpp")
         endif()
-        deepf2c_pipeline_cmd(PCMD "${NAME}" "${FORT_SRC_ABS}" "${GEN_DIR}" "${WORK_DIR}")
+        alforce_pipeline_cmd(PCMD "${NAME}" "${FORT_SRC_ABS}" "${GEN_DIR}" "${WORK_DIR}")
         add_custom_command(
             OUTPUT ${CONVERT_OUTPUTS}
             COMMAND ${CMAKE_COMMAND} -E make_directory "${GEN_DIR}" "${WORK_DIR}"
@@ -379,7 +379,7 @@ function(deepf2c_add_single NAME FORT_SRC)
     endif()
 
     # Check for COMMON blocks → common_blocks.cpp
-    deepf2c_has_common(HAS_COMMON "${FORT_SRC_ABS}")
+    alforce_has_common(HAS_COMMON "${FORT_SRC_ABS}")
 
     # ── 1. Fortran executable ──────────────────────────────────
     add_executable(f2c_${NAME}_${FC_COMPILER} "${FORT_SRC_ABS}")
@@ -422,7 +422,7 @@ function(deepf2c_add_single NAME FORT_SRC)
     endif()
 
     # ── 2. Convert: pipeline .f → .cpp + .h ────────────────────
-    deepf2c_pipeline_cmd(PCMD "${NAME}" "${FORT_SRC_ABS}" "${GEN_DIR}" "${WORK_DIR}")
+    alforce_pipeline_cmd(PCMD "${NAME}" "${FORT_SRC_ABS}" "${GEN_DIR}" "${WORK_DIR}")
     add_custom_command(
         OUTPUT ${F2C_CONVERT_OUTPUTS}
         COMMAND ${CMAKE_COMMAND} -E make_directory "${GEN_DIR}" "${WORK_DIR}"
@@ -493,7 +493,7 @@ function(deepf2c_add_single NAME FORT_SRC)
         WORKING_DIRECTORY "${_run_dir}")
 endfunction()
 
-function(deepf2c_add_convert NAME)
+function(alforce_add_convert NAME)
     set(GEN_DIR   "${CMAKE_BINARY_DIR}/gen/${NAME}")
     set(WORK_DIR  "${CMAKE_BINARY_DIR}/work/${NAME}")
 
@@ -534,7 +534,7 @@ function(deepf2c_add_convert NAME)
     # Check for COMMON blocks → common_blocks.cpp
     set(HAS_COMMON FALSE)
     foreach(f ${CONVERT_INPUTS})
-        deepf2c_has_common(_c "${f}")
+        alforce_has_common(_c "${f}")
         if(_c)
             set(HAS_COMMON TRUE)
         endif()
@@ -544,7 +544,7 @@ function(deepf2c_add_convert NAME)
     endif()
 
     # Pipeline command
-    deepf2c_pipeline_cmd(PCMD "${NAME}" "${CONVERT_INPUTS}" "${GEN_DIR}" "${WORK_DIR}")
+    alforce_pipeline_cmd(PCMD "${NAME}" "${CONVERT_INPUTS}" "${GEN_DIR}" "${WORK_DIR}")
 
     # Create symlinks for source files
     set(SYMLINK_COMMANDS "")
@@ -576,7 +576,7 @@ function(deepf2c_add_convert NAME)
 endfunction()
 
 # ── Fallback source linker ──────────────────────────────────
-function(deepf2c_add_fallback NAME)
+function(alforce_add_fallback NAME)
     # Link unconverted Fortran sources into the C++ executable.
     set(GEN_DIR  "${CMAKE_BINARY_DIR}/gen/${NAME}")
     set(WORK_DIR "${CMAKE_BINARY_DIR}/work/${NAME}")
@@ -613,13 +613,13 @@ function(deepf2c_add_fallback NAME)
     endif()
 endfunction()
 # ─────────────────────────────────────────────────────────────────────
-#  deepf2c_add_generated(NAME GENERATOR CHECKER)
+#  alforce_add_generated(NAME GENERATOR CHECKER)
 #
 #  An e2e test whose fixture is GENERATED, not checked in.
 #
-#  deepf2c_add_single takes a source that already exists in the tree.  This
+#  alforce_add_single takes a source that already exists in the tree.  This
 #  one runs a generator during the build to produce the fixture under
-#  gen/<NAME>/, then does the same three things (gfortran reference, deepf2c
+#  gen/<NAME>/, then does the same three things (gfortran reference, alforce
 #  conversion, C++ build) and judges the result with a checker of its own,
 #  because the reference and the candidate are compared by the matrix's rule
 #  rather than by f2c_diff.py's.
@@ -632,7 +632,7 @@ endfunction()
 #  tests/e2e_gen/fmtmatrix/gen.py.
 #
 #  A GENERATED test must also bound its COMPILATION UNIT, and that is the
-#  generator's job, not this function's: deepf2c turns one Fortran PROGRAM
+#  generator's job, not this function's: alforce turns one Fortran PROGRAM
 #  into ONE C++ function, and g++'s per-function work is superlinear in the
 #  statement count, so thousands of cases in one program body become a
 #  multi-gigabyte cc1plus under -O3 — times four configs compiling in
@@ -641,14 +641,14 @@ endfunction()
 #  generated test must do the same, or keep its case count small enough that
 #  one function is safe.  Budget the unit, never the coverage.
 #
-#  Why it is not in tests/unit: the check is an e2e (gfortran + deepf2c + g++
+#  Why it is not in tests/unit: the check is an e2e (gfortran + alforce + g++
 #  over thousands of cells) and cost 160s of a 4:46 unit run.  The suite has
 #  two layers and this belongs to the build layer — the framework decides
 #  which targets are stale (runner._cmake_source_fp fingerprints the cmake
 #  sources and cmake/*.py, which is exactly what a generator edit changes),
 #  and CMake's DEPENDS graph decides what to rebuild.  No third mechanism.
 # ─────────────────────────────────────────────────────────────────────
-function(deepf2c_add_generated NAME GENERATOR CHECKER)
+function(alforce_add_generated NAME GENERATOR CHECKER)
     get_filename_component(GEN_SCRIPT "${GENERATOR}" ABSOLUTE)
     get_filename_component(CHECK_SCRIPT "${CHECKER}" ABSOLUTE)
 
@@ -680,7 +680,7 @@ function(deepf2c_add_generated NAME GENERATOR CHECKER)
     add_dependencies(all_fortran f2c_${NAME}_${FC_COMPILER})
 
     # ── 2. Convert: .f90 -> .cpp + .h ──────────────────────────
-    deepf2c_pipeline_cmd(PCMD "${NAME}" "${FORT_SRC}" "${GEN_DIR}" "${WORK_DIR}")
+    alforce_pipeline_cmd(PCMD "${NAME}" "${FORT_SRC}" "${GEN_DIR}" "${WORK_DIR}")
     add_custom_command(
         OUTPUT "${CPP_OUT}" "${HDR_OUT}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${GEN_DIR}" "${WORK_DIR}"
@@ -715,7 +715,7 @@ function(deepf2c_add_generated NAME GENERATOR CHECKER)
     #     -O2  2.97 GB  381 s
     #     -O3  3.57 GB  254 s
     #
-    # Putting this in `deepf2c_add_single` instead does NOT work: this function
+    # Putting this in `alforce_add_single` instead does NOT work: this function
     # creates its own targets and never calls it, so a guard there is dead code
     # that reads as correct.  (It was, until tests/unit/
     # test_generated_e2e_compiles_unoptimized.py started asking CMake for the
@@ -743,7 +743,7 @@ function(deepf2c_add_generated NAME GENERATOR CHECKER)
 endfunction()
 
 # ═════════════════════════════════════════════════════════════════════════
-#  deepf2c_add_runtime(NAME SRC)
+#  alforce_add_runtime(NAME SRC)
 #
 #  A test of the C++ RUNTIME HEADERS THEMSELVES (src/runtime/*.h).
 #
@@ -765,7 +765,7 @@ endfunction()
 #  tests/runtime/<name>.cpp and it becomes a ctest named <name>.  There is no
 #  list to keep in sync (see the call site in tests/CMakeLists.txt).
 # ═════════════════════════════════════════════════════════════════════════
-function(deepf2c_add_runtime NAME SRC)
+function(alforce_add_runtime NAME SRC)
     set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/${NAME}")
 
     add_executable(f2c_${NAME}_cpp "${SRC}")
@@ -803,7 +803,7 @@ endfunction()
 #
 # The test name is the directory name, not a source file's: there is no
 # single stem to name it after.
-function(deepf2c_add_multifile_check NAME SRC_DIR)
+function(alforce_add_multifile_check NAME SRC_DIR)
     set(CHECK_LIST "${SRC_DIR}/f2c_check.txt")
     if(NOT EXISTS "${CHECK_LIST}")
         message(STATUS "  [multi-check] ${NAME}: no f2c_check.txt — skipping")
@@ -831,7 +831,7 @@ function(deepf2c_add_multifile_check NAME SRC_DIR)
     # One command line runs the pipeline over all sources, preserving the
     # relative layout (measured: passing a file list produces the same
     # subdirectory structure as passing the directory).
-    deepf2c_pipeline_cmd(PCMD "${NAME}" "${SRCS}" "${GEN_DIR}" "${WORK_DIR}")
+    alforce_pipeline_cmd(PCMD "${NAME}" "${SRCS}" "${GEN_DIR}" "${WORK_DIR}")
     add_custom_command(
         OUTPUT "${GEN_DIR}/.done"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${GEN_DIR}" "${WORK_DIR}"

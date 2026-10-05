@@ -8,7 +8,7 @@ C            first assignment. PLOAD collides with SUBROUTINE PLOAD
 C            in subs.f → inline declaration, GOTO crosses init.
 C
 C ifort:     OK
-C deepf2c:   FAIL (build: 'solid' not declared / GOTO crosses init)
+C alforce:   FAIL (build: 'solid' not declared / GOTO crosses init)
       SUBROUTINE TEST_CROSS_VAR
       DIMENSION SOLID(5)
       DO 100 I = 1, 5

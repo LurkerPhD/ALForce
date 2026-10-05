@@ -3,7 +3,7 @@
 ! actual argument to another subroutine:
 !   CALL SUM_ARR(IV, N)
 !
-! deepf2c lowers the whole-array argument to
+! alforce lowers the whole-array argument to
 !   F2C_ABI_MODULE(gap_arr_mod, iv).data()
 ! (a CppDataRef) because the module is in the conversion set and IV is
 ! collected as an is_array global.  But the using unit's extern declaration

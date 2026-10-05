@@ -6,12 +6,12 @@
 # PENTIUM_II_KIND.f90 split in the MYSTRAN mixed build.
 #
 # Fortran:   PASS (A2 prints 2-char fields 'SG SB L' then 'PASS')
-# deepf2c:   FAIL (DIFF — generated C++ prints 1-char fields)
+# alforce:   FAIL (DIFF — generated C++ prints 1-char fields)
 #
 # See header comments in kind_m.f90 / scontr_m.f90 / dof_m.f90 /
 # consumer.f90 for the root-cause chain.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 consumer.f90 kind_m.f90 scontr_m.f90 dof_m.f90)
 
@@ -25,7 +25,7 @@ set_target_properties(f2c_gap_char_len_inquiry_expr_abi_${FC_COMPILER} PROPERTIE
 add_dependencies(all_fortran f2c_gap_char_len_inquiry_expr_abi_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only consumer.f90 → C++) ──────
-deepf2c_add_convert(gap_char_len_inquiry_expr_abi ${FORT_SRCS})
+alforce_add_convert(gap_char_len_inquiry_expr_abi ${FORT_SRCS})
 
 # ── 3) C++ executable (driver.f90 + modules native, consumer.cpp C++) ─
 # kind_m/scontr_m/dof_m are compiled into both targets → each writes its own

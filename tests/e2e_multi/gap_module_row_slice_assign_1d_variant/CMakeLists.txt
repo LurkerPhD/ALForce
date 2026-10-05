@@ -1,7 +1,7 @@
 # gap_module_row_slice_assign_1d_variant — discriminating variant: 2-D
 # deferred-shape module array section assigned to a local 2-D array:
 #   MAT = GRID_SNORM2(1:2, 2:3)
-# deepf2c lowers this to `mat = grid_snorm2.slice({1, 2}, {2, 3})`
+# alforce lowers this to `mat = grid_snorm2.slice({1, 2}, {2, 3})`
 # (fortran_array slice_view<2>), the rank-2 mirror of the main test's
 # rank-1 row slice (slice_view<1>).  A proxy fix that special-cases the
 # 1-D row-slice assignment (slice_view<1>-only operator=, or a
@@ -11,7 +11,7 @@
 # rank) passes both.  sub.f90 converted; mod.f90 + driver.f90 stay native
 # Fortran.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -25,7 +25,7 @@ set_target_properties(f2c_gap_module_row_slice_assign_1d_variant_${FC_COMPILER} 
 add_dependencies(all_fortran f2c_gap_module_row_slice_assign_1d_variant_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub.f90 → C++) ──────────
-deepf2c_add_convert(gap_module_row_slice_assign_1d_variant sub.f90)
+alforce_add_convert(gap_module_row_slice_assign_1d_variant sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

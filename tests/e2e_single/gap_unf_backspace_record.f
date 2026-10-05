@@ -27,7 +27,7 @@ C Variables (not literals) are used on the write side so the record
 C layout matches the compiler's INTEGER width in every -i4/-i8 config.
 C
 C Fortran:  OK (compiles and runs; BACKSPACE returns to record start)
-C deepf2c:  FAIL (DIFF — binary BACKSPACE scans for '\n' and lands at
+C alforce:  FAIL (DIFF — binary BACKSPACE scans for '\n' and lands at
 C            the wrong offset)
       PROGRAM GAP_UNF_BACKSPACE
       IMPLICIT INTEGER (A-Z)

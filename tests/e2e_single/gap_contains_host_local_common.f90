@@ -10,7 +10,7 @@
 ! 根因修复才能通过。
 !
 ! Fortran:   应通过 (编译并运行, 自检 PASS)
-! deepf2c:   修复前编译失败 (COMMON 绑定别名在 lambda 之后才声明)
+! alforce:   修复前编译失败 (COMMON 绑定别名在 lambda 之后才声明)
       PROGRAM GAP_CONTAINS_HOST_LOCAL_COMMON
       COMMON /BLK/ C(2)
       INTEGER X(5)

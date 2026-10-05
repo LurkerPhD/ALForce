@@ -5,7 +5,7 @@ C LSUB x METYPE x NELE x 16 times even on tiny models).
 C
 C Mechanism: gfortran compiles CHARACTER(8) assignment (TYPE = ETYPE(J)) to a
 C single 8-byte move and CHARACTER(8) equality (TYPE == ELMTYP(L)) to an inline
-C 8-byte compare.  The deepf2c conversion turns them into fstring operator=
+C 8-byte compare.  The alforce conversion turns them into fstring operator=
 C (memset + memcpy, 2 libc calls) and operator== (strncmp, 1 libc call) per
 C inner iteration, so the C++ loop pays ~3 libc call sites per iteration where
 C Fortran pays ~2 instructions.

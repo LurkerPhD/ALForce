@@ -2,7 +2,7 @@
 ! by the intrinsic IEEE_VALUE with IEEE_QUIET_NAN, declared via the
 ! IEEE_ARITHMETIC / ISO_FORTRAN_ENV intrinsic modules.
 !
-! deepf2c lowers `NAN = IEEE_VALUE(NAN, IEEE_QUIET_NAN)` to
+! alforce lowers `NAN = IEEE_VALUE(NAN, IEEE_QUIET_NAN)` to
 ! `nan_ = F2C_ABI_PROC(ieee_value)(f2c_arg(nan_), f2c_arg(ieee_quiet_nan));`
 ! but never declares `ieee_quiet_nan` (the intrinsic-module named constant)
 ! nor emits any extern for F2C_ABI_PROC(ieee_value) — under IMPLICIT NONE
@@ -25,7 +25,7 @@
 ! subroutine) the name stays undeclared -> compile error.
 !
 ! Fortran: PASS (prints PASS)
-! deepf2c: FAIL (build: 'ieee_quiet_nan' was not declared in this scope)
+! alforce: FAIL (build: 'ieee_quiet_nan' was not declared in this scope)
       SUBROUTINE SET_NAN(NAN)
       USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: IEEE_Value, IEEE_QUIET_NAN, IEEE_IS_NAN
       USE, INTRINSIC :: ISO_FORTRAN_ENV, ONLY: REAL32

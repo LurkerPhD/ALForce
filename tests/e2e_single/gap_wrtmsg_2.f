@@ -1,7 +1,7 @@
 C gap_wh_wrtmsg_2.f — Source: benchmarks/NASTRAN-95/source/mis/wrtmsg.f
 C Prod cycle: wrtmsg  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL)
+C alforce:   FAIL (BUILD_FAIL)
 C
 C Root cause: EQUIVALENCE between implicitly-typed scalar base (XLST)
 C and explicitly-declared array alias (LST(10)). The codegen emits the

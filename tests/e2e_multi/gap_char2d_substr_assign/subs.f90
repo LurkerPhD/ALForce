@@ -4,7 +4,7 @@
 !       OU4_PART_MAT_NAMES(I,1)(1:) = ' '
 !       OU4_PART_VEC_NAMES(I,1)(1:) = ' '
 !       OU4_PART_VEC_NAMES(I,2)(1:) = ' '
-!     deepf2c emits `ou4_part_mat_names(i, 1).write_substr(...)` against a
+!     alforce emits `ou4_part_mat_names(i, 1).write_substr(...)` against a
 !     flat extern C array -> compile error.
       SUBROUTINE GAP_SUB
       USE GAP_CHAR2D_MOD, ONLY: OU4_PART_MAT_NAMES, OU4_PART_VEC_NAMES

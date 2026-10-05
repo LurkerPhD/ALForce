@@ -11,7 +11,7 @@
 # same PASS as the pure-Fortran reference.
 #
 # Fortran:   PASS (prints PASS)
-# deepf2c:   must print PASS (module variables keep Fortran defaults)
+# alforce:   must print PASS (module variables keep Fortran defaults)
 
 set(FORT_SRCS const_mod.f90 var_mod.f90 main.f90)
 set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/gap_module_var_param_init_use_const_variant")
@@ -38,8 +38,8 @@ add_dependencies(all_fortran  f2c_gap_module_var_param_init_use_const_variant_${
 add_dependencies(all_cpp      f2c_gap_module_var_param_init_use_const_variant_cpp)
 
 # ── 3) Convert target (pipeline) ──────────────────────────────
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(gap_module_var_param_init_use_const_variant const_mod.f90 var_mod.f90 main.f90)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(gap_module_var_param_init_use_const_variant const_mod.f90 var_mod.f90 main.f90)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
 set(_int8_flag "")

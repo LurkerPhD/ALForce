@@ -30,9 +30,9 @@
 # native Fortran.
 #
 # Fortran: PASS (prints PASS)
-# deepf2c: FAIL (build: 'mefe' was not declared)
+# alforce: FAIL (build: 'mefe' was not declared)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod_cnt.f90 mod_arr.f90)
 
@@ -46,7 +46,7 @@ set_target_properties(f2c_gap_module_param_cross_module_shape_${FC_COMPILER} PRO
 add_dependencies(all_fortran f2c_gap_module_param_cross_module_shape_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — all three → C++) ─────────────
-deepf2c_add_convert(gap_module_param_cross_module_shape mod_cnt.f90 mod_arr.f90 sub.f90)
+alforce_add_convert(gap_module_param_cross_module_shape mod_cnt.f90 mod_arr.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 native, mod_cnt.cpp + mod_arr.cpp + sub.cpp C++) ─
 set(GENERATED_CPP

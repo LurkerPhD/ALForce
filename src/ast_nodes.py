@@ -394,7 +394,7 @@ class IfBlock(ASTNode):
 class BlockConstruct(ASTNode):
     """Fortran BLOCK ... END BLOCK construct (F2008 8.1.4).
 
-    Introduces a block-scoped execution section.  DeepF2C has no block
+    Introduces a block-scoped execution section.  ALForce has no block
     scoping, so the inner statements (declarations and executable code)
     are flattened into the enclosing body by the AST→HIR bridge; the node
     exists so BLOCK keeps the ordinary "one statement → one AST node"

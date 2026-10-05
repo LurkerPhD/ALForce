@@ -1,6 +1,6 @@
 C     Test: ENTRY points share local variable storage with parent subroutine
 C
-C     Bug: In deepf2c, each ENTRY point becomes a separate C++ function with
+C     Bug: In alforce, each ENTRY point becomes a separate C++ function with
 C     its own local variables. So state set by the parent subroutine is lost
 C     when an ENTRY point is called later.
 C

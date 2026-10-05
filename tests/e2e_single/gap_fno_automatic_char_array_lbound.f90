@@ -17,7 +17,7 @@
 !
 ! NEEDS_FNO_AUTOMATIC
 ! Fortran: PASS (prints ARR2=/ARR9= for both Y and N calls)
-! deepf2c: FAIL (runtime SIGSEGV — a(9) writes past the 8-element array)
+! alforce: FAIL (runtime SIGSEGV — a(9) writes past the 8-element array)
       PROGRAM GAP_FNO_AUTO_LBOUND
       CHARACTER(LEN=1) :: Y = 'Y'
       CHARACTER(LEN=1) :: N = 'N'

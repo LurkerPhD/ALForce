@@ -16,7 +16,7 @@ C _lower_array_ret_call fall through to the function-scoped temporary
 C buffer instead of handing the caller's own buffer to the native callee.
 C
 C Fortran:   PASS (compiles and runs, prints PASS line)
-C deepf2c:   FAIL (E030 NameError during HIR lowering)
+C alforce:   FAIL (E030 NameError during HIR lowering)
       FUNCTION ARRFN( R )
       REAL(4) :: ARRFN(3)
       REAL(4), INTENT(IN) :: R

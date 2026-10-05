@@ -5,16 +5,16 @@
 # (BUILD_FAIL stem): `CALL MATADD_SSS(..., KLL, ONE, '-sigma*MLL', ...)` where
 # ONE is `USE CONSTANTS_1, ONLY : ONE` — a cross-file module PARAMETER.
 #
-# deepf2c lowers the module constant reference to the literal `1.0E0` but the
+# alforce lowers the module constant reference to the literal `1.0E0` but the
 # scalar-arg ABI wrapper still emits `&1.0E0` (lvalue required as unary '&'),
 # so the generated C++ fails to compile.  The cross-file module import is
 # required to reproduce: single-file PARAMETER constants keep their storage
 # (emitted as `f2c_r8 one = ...`) and do not trigger the bug.
 #
 # Fortran: PASS (prints A= 1.0000000000000000  B= 2.0000000000000000)
-# deepf2c: FAIL (BUILD_FAIL — `lvalue required as unary '&' operand`)
+# alforce: FAIL (BUILD_FAIL — `lvalue required as unary '&' operand`)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS constants.f main.f subs.f)
 
@@ -28,7 +28,7 @@ set_target_properties(f2c_gap_module_const_scalar_arg_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_gap_module_const_scalar_arg_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — all three files → C++) ───────
-deepf2c_add_convert(gap_module_const_scalar_arg constants.f main.f subs.f)
+alforce_add_convert(gap_module_const_scalar_arg constants.f main.f subs.f)
 
 # ── 3) C++ executable (main.cpp provides int main()) ───────────
 set(GENERATED_CPP

@@ -25,7 +25,7 @@ C through hidden_len_safe_name).  Only a single name-derivation authority
 C keyed on the C++-safe dummy name passes both; each proxy fix fails one.
 C
 C Fortran:  PASS (opens the file, writes, exit 0)
-C deepf2c:  must PASS after the root-cause fix
+C alforce:  must PASS after the root-cause fix
       PROGRAM GAP_ACCESS_VARIANT
       CALL SUB('SEQUENTIAL')
       PRINT *, 'GAP_ACCESS_VARIANT OK'

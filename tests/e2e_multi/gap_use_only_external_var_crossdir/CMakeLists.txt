@@ -8,10 +8,10 @@
 # SUPWARN from external modules in Source/Modules/ while the converted unit
 # lives in Source/ARPACK/ (a different directory).
 #
-# deepf2c:   FAIL (build: 'fatal_err' was not declared in this scope)
+# alforce:   FAIL (build: 'fatal_err' was not declared in this scope)
 # Fortran:   PASS (prints 1 then 2)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mods/cross_mod.f90)
 
@@ -25,7 +25,7 @@ set_target_properties(f2c_gap_use_only_external_var_crossdir_${FC_COMPILER} PROP
 add_dependencies(all_fortran f2c_gap_use_only_external_var_crossdir_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub.f90 → C++) ──────────
-deepf2c_add_convert(gap_use_only_external_var_crossdir sub.f90)
+alforce_add_convert(gap_use_only_external_var_crossdir sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mods/cross_mod.f90 native, sub.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

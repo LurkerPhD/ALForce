@@ -1,14 +1,14 @@
 # gap_char_param_global_ref — cross-file local CHARACTER PARAMETER merge
 # Extracted from benchmarks/MYSTRAN/Source/LK4/EIG_LANCZOS_ARPACK_ADAPTIVE.f90
 #
-# Gap: deepf2c merges same-named local constants (CHARACTER, PARAMETER :: CR13)
+# Gap: alforce merges same-named local constants (CHARACTER, PARAMETER :: CR13)
 # declared in multiple files into ONE global symbol. Only the alphabetically
 # first file gets a definition; the others get only an extern reference.
 # When the link set excludes the defining file (here: only bb_uses.cpp is
 # linked; in production: bisect subset without GRID_PROC.cpp), the build fails
 # with "undefined reference to `cr13'".
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f aa_defs.f bb_uses.f)
 
@@ -21,7 +21,7 @@ set_target_properties(f2c_gap_char_param_global_ref_${FC_COMPILER} PROPERTIES
 
 # ── 2) Convert target (pipeline — both files converted so the cross-file
 #       PARAMETER merge triggers: definition lands in aa_defs.cpp) ──
-deepf2c_add_convert(gap_char_param_global_ref aa_defs.f bb_uses.f)
+alforce_add_convert(gap_char_param_global_ref aa_defs.f bb_uses.f)
 
 # ── 3) C++ executable: link ONLY bb_uses.cpp (the referencing file).
 #       aa_defs.cpp (the defining file) is intentionally left out — this

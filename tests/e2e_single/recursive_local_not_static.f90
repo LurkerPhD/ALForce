@@ -7,7 +7,7 @@
 !   gfortran -O0 -fno-automatic -c   -> only the NON-recursive procedure's
 !   local array lands in .bss; the recursive one keeps its stack frame.
 !
-! So a recursive local that deepf2c staticised would be a single shared
+! So a recursive local that alforce staticised would be a single shared
 ! object: the recursive call would clobber the caller's value and the result
 ! would be silently wrong.
 !

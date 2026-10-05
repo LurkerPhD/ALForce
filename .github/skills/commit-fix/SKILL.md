@@ -1,13 +1,13 @@
 ---
 name: commit-fix
-description: 'Commit a deepf2c TDD fix after regression passes. Stages the fix paths and commits with an English `fix: <stem>` message. Trigger words: commit fix, tdd fix commit, commit tdd fix, 提交修复, 提交 fix.'
+description: 'Commit a alforce TDD fix after regression passes. Stages the fix paths and commits with an English `fix: <stem>` message. Trigger words: commit fix, tdd fix commit, commit tdd fix, 提交修复, 提交 fix.'
 argument-hint: 'stem + paths [+ author] — stage and commit the passed TDD fix (English message)'
 user-invocable: true
 ---
 
 # commit-fix — Commit a TDD Fix
 
-> Commits a deepf2c fix that has **already passed regression**. This skill only
+> Commits a alforce fix that has **already passed regression**. This skill only
 > performs git operations — it never modifies source or test files.
 
 ## When to Use

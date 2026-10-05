@@ -17,10 +17,10 @@
 # of offset) are clobbered by the two INTEGER(4) row-pointer values → the next
 # read of I_A(I) dereferences a garbage pointer → SIGSEGV.
 #
-# deepf2c:   FAIL (CRASHED at runtime — descriptor clobbered)
+# alforce:   FAIL (CRASHED at runtime — descriptor clobbered)
 # Fortran:   PASS (prints GAP_SELFCHECK_PASS)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS MOD_SPARSE_M.f90 FILL_MAT.f90 GAP_MODULE_ARRAY_EXP.f90)
 
@@ -37,7 +37,7 @@ add_dependencies(all_fortran f2c_gap_module_array_explicit_shape_${FC_COMPILER})
 # MOD_SPARSE_M is in the convert list ONLY for type resolution (the mixed
 # build compiles it natively, mirroring SPARSE_MATRICES.f90 staying native
 # while EIG_LANCZOS_ARPACK_ADAPTIVE.f90 is converted).
-deepf2c_add_convert(gap_module_array_explicit_shape
+alforce_add_convert(gap_module_array_explicit_shape
     MOD_SPARSE_M.f90 GAP_MODULE_ARRAY_EXP.f90)
 
 # ── 3) C++ executable (MOD_SPARSE_M.f90 + FILL_MAT.f90 native, PROGRAM cpp) ─

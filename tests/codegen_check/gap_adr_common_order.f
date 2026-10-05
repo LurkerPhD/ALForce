@@ -14,7 +14,7 @@ C The runtime binder chains byte offsets sequentially, so APP binds at offset 0
 C and BOV at offset 8 — this unit then reads memory other units (COMMON-order
 C bindings) never wrote.
 C
-C The CHECK asserts the CORRECT binding (bov at offset 0).  Current deepf2c
+C The CHECK asserts the CORRECT binding (bov at offset 0).  Current alforce
 C emits F2C_COMMON(sys), app, mach, bov — the test FAILs now, PASSes after fix.
       SUBROUTINE SYSR
       INTEGER APP

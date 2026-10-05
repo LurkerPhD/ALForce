@@ -7,7 +7,7 @@ C     typical behavior"), so anything the result does not explicitly write
 C     is a NUL byte, and WRITE prints those NULs:
 C
 C         ADJUSTR('ab') in CHARACTER*10   gfortran: [        ab]
-C                                         deepf2c:  [^@^@^@^@^@^@^@^@ab]
+C                                         alforce:  [^@^@^@^@^@^@^@^@ab]
 C
 C     ADJUSTL is its mirror and already emits the padding loop; ADJUSTR
 C     copied only the non-blank part.  The test that would have caught it

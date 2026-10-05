@@ -2,7 +2,7 @@
 # Source: benchmarks/NASTRAN-95/source/mis/outpt4.f + ifp1h.f
 # Prod cycle: outpt4  Failure: BUILD_FAIL
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS test_main.f ifp1h_tiny3.f)
 
@@ -14,7 +14,7 @@ set_target_properties(f2c_gap_outpt4_3_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (both files for cross-file context) ─
-deepf2c_add_convert(gap_outpt4_3 test_main.f ifp1h_tiny3.f)
+alforce_add_convert(gap_outpt4_3 test_main.f ifp1h_tiny3.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

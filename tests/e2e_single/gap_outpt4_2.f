@@ -1,7 +1,7 @@
 C gap_wh_outpt4_2.f — Source: benchmarks/NASTRAN-95/source/mis/outpt4.f
 C Prod cycle: outpt4  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL)
+C alforce:   FAIL (BUILD_FAIL)
 C
 C Extended from existing gap_wh_outpt4.f which doesn't reproduce the bug.
 C Root cause: codegen creates f2c::arr<f2c_integer, 2> tab1(..., {10, 9})

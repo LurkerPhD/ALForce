@@ -5,7 +5,7 @@ C     In Fortran, when a FORMAT starts with 1H1, the '1' is a
 C     carriage control character meaning "new page" (form feed).
 C     The '1' should NOT appear as a visible character in the output.
 C
-C     Bug: deepf2c's fortran_format_to_printf in runtime/write.h
+C     Bug: alforce's fortran_format_to_printf in runtime/write.h
 C     copies the '1' from 1H1 literally into the printf format string,
 C     causing it to be printed as a visible character instead of
 C     being used as form feed carriage control.

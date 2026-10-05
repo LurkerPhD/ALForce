@@ -244,7 +244,7 @@ def write(path: Path, entries: list[Entry]) -> None:
     n_open = sum(len(s.get('open', [])) for s in sections if 'open' in s)
     n_done = sum(len(s.get('done', [])) for s in sections if 'done' in s)
     n_skip = sum(len(s.get('skip', [])) for s in sections if 'skip' in s)
-    header = (f"# DeepF2C 待办列表 (v2) — open: {n_open}  "
+    header = (f"# ALForce 待办列表 (v2) — open: {n_open}  "
               f"done: {n_done}  skip: {n_skip}\n"
               f"# updated: {log.now_str()}\n"
               f"# generator: scripts_v2/test.py run\n")

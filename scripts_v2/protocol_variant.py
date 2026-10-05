@@ -58,7 +58,7 @@ __all__ = ['OBJECT_RULES', 'Deployment', 'Mapping', 'available_maps',
            'to_cpp', 'merge_variants', 'object_path_for', 'converted_source_for']
 
 
-#: The declared object-naming rules.  Not a deepf2c convention: the corpora
+#: The declared object-naming rules.  Not a alforce convention: the corpora
 #: genuinely differ, and this names the shapes actually in use rather than
 #: inventing one.
 OBJECT_RULES = {

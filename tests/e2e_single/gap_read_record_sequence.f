@@ -9,7 +9,7 @@ C   was_eof() 误判整个读取为 EOF。NASTRAN ffread 的 bulk data 读卡
 C   `READ (IN,220,END=190) (CX(J),J=1,L94)` 即 (94A1)，故 D01-00-0A 读卡失败。
 C   (10A8) 仅 10 specs < 32 正常，故 case control 成功。
 C Fortran: 通过 (编译并运行，5 行 A8 后 A1 读第 6 行应为 ENDDATA)
-C deepf2c: 失败 (DIFF，C++ 在 (94A1) 处误判 EOF 输出 EOF-UNEXPECTED)
+C alforce: 失败 (DIFF，C++ 在 (94A1) 处误判 EOF 输出 EOF-UNEXPECTED)
       PROGRAM GAP_READ_RECORD_SEQ
       INTEGER CARD(10)
       CHARACTER*8 C8(10)

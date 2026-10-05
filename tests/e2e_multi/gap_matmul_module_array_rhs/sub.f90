@@ -1,5 +1,5 @@
 ! gap_matmul_module_array_rhs — MATMUL(TRANSPOSE(T1), ALPVEC) whose RHS is a
-! USE-imported module array from an external (unconverted) module.  deepf2c
+! USE-imported module array from an external (unconverted) module.  alforce
 ! emits the RHS as a bare C-array reference (sub.h declares
 ! `extern f2c_r8 F2C_ABI_MODULE(gap_matmul_rhs_mod, alpvec)[]`, a native
 ! array) inside a per-element wrapper loop:

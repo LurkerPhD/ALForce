@@ -3,7 +3,7 @@ C EDD cycle: subpb/t3bgbs/t3bmgd  failure: BUILD_FAIL (bisect 20260805)
 C
 C SAVE variable whose name collides with the libm function dsqrtl:
 C   DSQRTL = SQRT(1.0+DTL**2)    ! implicit DOUBLE PRECISION DSQRTL
-C deepf2c emits  static f2c_real dsqrtl = {};  → collides with
+C alforce emits  static f2c_real dsqrtl = {};  → collides with
 C 'long double dsqrtl(long double)' → 'f2c_real dsqrtl' redeclared as
 C different kind of entity.
 C

@@ -1,7 +1,7 @@
 C main.f — Source: benchmarks/NASTRAN-95/source/mis/dumod5.f (tape-writing pattern)
 C EDD cycle: dumod5  Failure: DIFF (T01-23-1A — binary tape corrupted)
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (DIFF)
+C alforce:   FAIL (DIFF)
 C
 C Root cause: runtime write.h declares `static thread_local int
 C f2c_write_depth` — one copy per translation unit.  write_builder's

@@ -1,7 +1,7 @@
 C Pattern: dotted operator with spaces — Fortran allows spaces inside
 C dotted operators like `. AND .` but the lexer expects `.AND.` without spaces.
 C ifort: OK (prints: I <= 5)
-C deepf2c: FAIL (parse)
+C alforce: FAIL (parse)
       PROGRAM GAP_DOT_OP_SPACE
       INTEGER K, M
       K = 3

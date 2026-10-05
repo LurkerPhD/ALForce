@@ -3,7 +3,7 @@ C Source: benchmarks/NASTRAN-95/source/mis/a82int.f  (CALL NA12IF)
 C Prod cycle: mis/a82int  Failure: BUILD_FAIL
 C CODEGEN_CHECK
 C
-C deepf2c emits "#include \"na12if.h\"" (bare stem) even though na12if.f
+C alforce emits "#include \"na12if.h\"" (bare stem) even though na12if.f
 C lives in the deep/ subdirectory.  In the incremental NASTRAN build only
 C PASS+WIP headers are placed in the build dir, so an unconverted callee's
 C header is reachable only through the -I<cpp_candidates> search path.

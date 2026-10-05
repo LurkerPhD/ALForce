@@ -2,7 +2,7 @@
 # Sources: benchmarks/NASTRAN-95/source/mds/dummy.f (ENTRY FACSF)
 #          benchmarks/NASTRAN-95/source/mis/ffread.f (I = FACSF(UNIVC))
 #
-# Gap: deepf2c generates dummy.h with void facsf_(void*) (subroutine
+# Gap: alforce generates dummy.h with void facsf_(void*) (subroutine
 # ENTRY), but main.cpp generates "i = facsf_(&x)" which expects a
 # return value → "void value not ignored" build error.
 #
@@ -71,8 +71,8 @@ add_dependencies(all_fortran  f2c_gap_facsf_call_${FC_COMPILER})
 add_dependencies(all_cpp      f2c_gap_facsf_call_cpp)
 
 # ── 3) Convert target (pipeline) ──────────────────────────────
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(gap_facsf_call dummy.f main.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(gap_facsf_call dummy.f main.f)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
 set(_int8_flag "")

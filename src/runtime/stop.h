@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-// deepf2c runtime — STOP / PAUSE / ERROR STOP
+// alforce runtime — STOP / PAUSE / ERROR STOP
 //
 // Fortran STOP/PAUSE semantics differ from C exit/abort:
 //   - STOP 'msg' prints the message + exit code to stderr

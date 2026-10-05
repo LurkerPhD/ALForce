@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-// deepf2c runtime — Fortran F90 POINTER scalar wrapper
+// alforce runtime — Fortran F90 POINTER scalar wrapper
 //
 //   Fortran:  real, pointer :: p
 //   p => target       → p points to target's value

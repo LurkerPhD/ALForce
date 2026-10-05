@@ -28,8 +28,8 @@ add_custom_target(f2c_external_style_dummy_still_works_cpp DEPENDS "${GEN_DIR}/f
 add_dependencies(all_fortran f2c_external_style_dummy_still_works_${FC_COMPILER})
 add_dependencies(all_cpp     f2c_external_style_dummy_still_works_cpp)
 
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(external_style_dummy_still_works p.f tryit.f sel.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(external_style_dummy_still_works p.f tryit.f sel.f)
 
 set(_int8_flag "")
 if(INT8)

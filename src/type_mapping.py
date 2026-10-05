@@ -1077,7 +1077,7 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
         elem_name = type_to_string(cpp_elem)
         if flags is not None and flags.mixed_build:
             # Mixed build — the derived type's memory layout is the Fortran
-            # compiler's ABI, not an internal deepf2c choice: a native
+            # compiler's ABI, not an internal alforce choice: a native
             # ALLOCATABLE component is a compiler array descriptor (64B
             # gfortran / 88B ifx rank-1), and converted code addressing an
             # array of this type (module variable, argument) steps elements

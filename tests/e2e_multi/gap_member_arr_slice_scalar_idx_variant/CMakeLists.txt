@@ -9,13 +9,13 @@
 # slice_view<2>）→ g++ BUILD_FAIL。此变体锁定语义：任意维的标量下标都
 # 折叠该维（与 _lower_array_slice 的 kind="index" 一致）。
 #
-# deepf2c:   PASS (fixed — mixed member slice rank-reduces at any dim)
+# alforce:   PASS (fixed — mixed member slice rank-reduces at any dim)
 # Fortran:   PASS (prints PASS)
 #
 # Source: benchmarks/MYSTRAN/Source/LK4/LINK4.f90 变体（EIGEN_VEC 三维化 +
 # 标量移到中间维），判别 gap_member_arr_slice_scalar_idx 的代理修法。
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.f90 sub.f90 gap_ev3_mod.f90)
 
@@ -30,7 +30,7 @@ add_dependencies(all_fortran f2c_gap_member_arr_slice_scalar_idx_variant_${FC_CO
 
 # ── 2) Convert target (pipeline — all 3 files, so ModuleUsePass can
 #       resolve the module-array types; only sub.f90 is linked as C++) ──
-deepf2c_add_convert(gap_member_arr_slice_scalar_idx_variant ${FORT_SRCS})
+alforce_add_convert(gap_member_arr_slice_scalar_idx_variant ${FORT_SRCS})
 
 # ── 3) C++ executable (main.f90 + gap_ev3_mod.f90 native, sub.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

@@ -6,7 +6,7 @@ C specifier (NASTRAN EXIO idiom: Hollerith-packed format characters in
 C integer array FRMT(10), then READ (U,FRMT,ERR=...) BUF and
 C READ (U,FRMT) (BUF(4*I-3),DBUF(2*I),I=1,N)).  Fortran allows an
 C integer array as the format argument of READ.
-C deepf2c lowering emits f2c::read(u, frmt) with frmt of type
+C alforce lowering emits f2c::read(u, frmt) with frmt of type
 C f2c::arr<f2c_integer,N>, but the runtime io.h f2c::read only has the
 C (int, const char*) and (int) overloads -- the integer-array
 C (Hollerith) format overload is missing -> g++ compile failure.
@@ -16,7 +16,7 @@ C and was fixed), the READ side is missing.
 C Reproduces production exfort.cpp:87 / exfort.cpp:106 verbatim.
 C
 C Fortran:   passes (gfortran/ifort, i4/i8: compiles and runs, prints READ-OK)
-C deepf2c:   fails (generated C++ fails to compile: no matching function
+C alforce:   fails (generated C++ fails to compile: no matching function
 C            for call to 'read(f2c_integer&, f2c::arr<int, 1>&)')
       PROGRAM GAP_READ_INT_ARRAY_FORMAT
       INTEGER FRMT(10), BUF(10)

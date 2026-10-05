@@ -15,7 +15,7 @@
 # so the pre-fix subscript lands IN bounds (slot 10 = element 21) and the
 # failure is deterministic rather than an out-of-bounds read.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90)
 
@@ -29,7 +29,7 @@ set_target_properties(f2c_gap_char_array_element_substr_lbound_${FC_COMPILER} PR
 add_dependencies(all_fortran f2c_gap_char_array_element_substr_lbound_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — sub.f90 → C++) ───────────────
-deepf2c_add_convert(gap_char_array_element_substr_lbound ${FORT_SRCS})
+alforce_add_convert(gap_char_array_element_substr_lbound ${FORT_SRCS})
 
 # ── 3) C++ executable (driver.f90 native, sub.cpp converted) ───
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

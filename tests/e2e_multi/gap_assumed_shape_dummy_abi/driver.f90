@@ -5,7 +5,7 @@
 ! SURFACE_FIT (converted to C++) calls the LSQ_MYSTRAN module (still native
 ! Fortran) subroutines INCLUD/REGCF, whose dummies XROW/BETA are
 !   REAL(DOUBLE), DIMENSION(:)      -- assumed-shape arrays.
-! deepf2c's generated SURFACE_FIT.cpp emits
+! alforce's generated SURFACE_FIT.cpp emits
 !   F2C_ABI_MODULE(lsq_mystran, includ)(&wt, xrow.data(), xrow.extent(0), f2c_arg(wi(i)))
 ! i.e. a raw data pointer + extent int.  But gfortran passes an assumed-shape
 ! array to a module procedure as a CFI descriptor, not as a bare pointer:

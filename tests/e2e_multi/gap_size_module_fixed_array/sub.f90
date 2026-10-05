@@ -7,7 +7,7 @@
 !   CALL MATPUT ( DUM11, SIZE(KEO_BUSH, 2), SIZE(KEO_BUSH, 1), ... )
 ! where KEO_BUSH(12,12) comes from MODEL_STUF.
 !
-! deepf2c lowers SIZE() to a free-function call f2c::size(...).  A
+! alforce lowers SIZE() to a free-function call f2c::size(...).  A
 ! cross-file fixed-size module array is declared in the generated header as
 ! a plain C array:
 !   extern f2c_r8 F2C_ABI_MODULE(gap_size_fixed_mod, arr)[12 * 12];

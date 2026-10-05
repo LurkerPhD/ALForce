@@ -1,6 +1,6 @@
 """A generated e2e test's C++ target must compile unoptimized.
 
-`deepf2c_add_generated` exists for tests whose fixture is generated rather than
+`alforce_add_generated` exists for tests whose fixture is generated rather than
 checked in, and those are judged by a checker of their own -- correctness, cell
 by cell, nothing that measures speed.  Their translation unit is the biggest in
 the suite by construction: fmtmatrix multiplies its two authorities into 20120
@@ -15,8 +15,8 @@ So the generated target compiles at -O0.
 
 WHY THIS TEST ASKS CMAKE RATHER THAN READING THE FRAMEWORK.  The first attempt
 at this shipped a `if(TARGET f2c_${NAME}_gen) target_compile_options(... -O0)`
-inside `deepf2c_add_single` -- and had no effect at all, because
-`deepf2c_add_generated` does not call `deepf2c_add_single`: it creates its own
+inside `alforce_add_single` -- and had no effect at all, because
+`alforce_add_generated` does not call `alforce_add_single`: it creates its own
 targets.  The guard tested for a target that is never present in that function,
 so the source read as correct while the flag reached nothing.  A test that
 greps the .cmake file would have passed on that.  This one asks CMake for the
@@ -40,16 +40,16 @@ cmake_minimum_required(VERSION 3.16)
 project(mini_probe LANGUAGES C CXX Fortran)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-include("{repo}/tests/cmake/deepf2c_test.cmake")
-deepf2c_setup()
+include("{repo}/tests/cmake/alforce_test.cmake")
+alforce_setup()
 enable_testing()
-deepf2c_add_single(mini_single "${{CMAKE_CURRENT_SOURCE_DIR}}/src/mini_single.f90")
-deepf2c_add_generated(mini_gen "${{CMAKE_CURRENT_SOURCE_DIR}}/genmini/gen.py"
+alforce_add_single(mini_single "${{CMAKE_CURRENT_SOURCE_DIR}}/src/mini_single.f90")
+alforce_add_generated(mini_gen "${{CMAKE_CURRENT_SOURCE_DIR}}/genmini/gen.py"
                                 "${{CMAKE_CURRENT_SOURCE_DIR}}/genmini/check.py")
 """
 
 # The generator/checker are never run (this test only configures), but both
-# paths must exist for deepf2c_add_generated to accept the test.
+# paths must exist for alforce_add_generated to accept the test.
 GENERATOR = "import sys\nopen(sys.argv[sys.argv.index('-o') + 1], 'w').write('')\n"
 CHECKER = "raise SystemExit(0)\n"
 
@@ -73,7 +73,7 @@ def _opt_flags(build_dir: Path, target: str) -> list[str]:
 def configured():
     """A tiny project using both add paths, configured in Release.
 
-    It lives under the repo root on purpose: ``deepf2c_setup`` derives the
+    It lives under the repo root on purpose: ``alforce_setup`` derives the
     project root from the source dir's parent, so a scratch dir in /tmp would
     point the pipeline at the wrong tree.  The ``build_`` prefix keeps it out
     of git (see .gitignore).

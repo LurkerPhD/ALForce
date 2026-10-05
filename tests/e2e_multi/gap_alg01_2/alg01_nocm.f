@@ -28,7 +28,7 @@ C     bit-identical on every code path).
 C
 C This test pins the deterministic translation defect: a COMMON-free
 C unit converted together with COMMON-bearing units must not include
-C common_blocks.h.  Current deepf2c FAILs the assertion below; a
+C common_blocks.h.  Current alforce FAILs the assertion below; a
 C per-file COMMON include (file's own COMMON blocks, not the global
 C ctx.common_blocks_ir) fixes it.
       SUBROUTINE ALG01_NOCM (XDATA,YDATA,NDATA,XIN,YOUT,SLOPE,NXY,

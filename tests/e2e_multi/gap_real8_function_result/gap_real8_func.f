@@ -3,7 +3,7 @@ C Source: benchmarks/MYSTRAN/Source/EMG/EMG4/MITC_DETJ.f90  (stem: MITC_DETJ)
 C
 C MITC_DETJ declares its result via a body declaration:
 C     REAL(DOUBLE) :: MITC_DETJ          (DOUBLE = 8, from PENTIUM_II_KIND)
-C deepf2c's function-return resolution maps a REAL declaration with an
+C alforce's function-return resolution maps a REAL declaration with an
 C 8-byte kind to CppFundamentalType("f2c_real", 8), so the emitted C++
 C returns f2c_real (4-byte float) instead of an 8-byte real.  The Fortran
 C caller (MITC8.f90 in the MYSTRAN build) reads an 8-byte double from the
@@ -15,7 +15,7 @@ C the production ABI mismatch: gfortran expects a double in XMM0, the C++
 C callee wrote a float.
 C
 C Fortran:  PASS - prints D= 13.248456789123457256 then PASS
-C deepf2c:  FAIL - mixed build (i4) prints D= 13.248453179837124338 then FAIL
+C alforce:  FAIL - mixed build (i4) prints D= 13.248453179837124338 then FAIL
       FUNCTION GAP_REAL8_FUNC ( R, S, T )
       IMPLICIT NONE
       REAL(8)                    :: GAP_REAL8_FUNC

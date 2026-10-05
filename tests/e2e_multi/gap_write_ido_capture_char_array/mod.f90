@@ -32,7 +32,7 @@
 ! f2c::fstring<1>[] extern → BUILD_FAIL with the same g++ error.
 !
 ! Fortran:   PASS (compiles and runs, prints the character sequence + PASS)
-! deepf2c:   FAIL (BUILD_FAIL — capture by copy of incomplete type)
+! alforce:   FAIL (BUILD_FAIL — capture by copy of incomplete type)
       MODULE GAP_MOD
         IMPLICIT NONE
         CHARACTER(1) :: COMM(0:49)

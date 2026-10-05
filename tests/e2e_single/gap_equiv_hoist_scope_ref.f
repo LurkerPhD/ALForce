@@ -2,7 +2,7 @@ C gap_equiv_hoist_scope_ref.f — Source: benchmarks/NASTRAN-95/source/mis/qhbdy
 C NEEDS_FNO_AUTOMATIC
 C Production cycle: qhbdy   Failure: BUILD_FAIL
 C Fortran:   OK (gfortran/ifort compile & run, exit 0, prints 3 9)
-C deepf2c:   FAIL (generated C++ does not compile:
+C alforce:   FAIL (generated C++ does not compile:
 C            'iflag' was not declared in this scope)
 C
 C Root cause: two EQUIVALENCE groups bridge through CARD:

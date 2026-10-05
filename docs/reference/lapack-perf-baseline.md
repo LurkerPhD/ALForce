@@ -52,7 +52,7 @@ LAPACK_MASTER_CXX_B     = 124.95 s   ← origin/master 的 C++ 侧(被取代的�
 `curr/bin/` 下的 62 个静态链接驱动,被测量的时间属于它们;`.a` 已被链进这些驱动,
 不含额外信息,因此归档时排除。
 
-**源码:** `benchmarks/lapack/`(LAPACK 3.x + 自带 BLAS/TESTING),C++ 侧由 deepf2c
+**源码:** `benchmarks/lapack/`(LAPACK 3.x + 自带 BLAS/TESTING),C++ 侧由 alforce
 把 6794 个 Fortran 源转换而来,EDD 全量替换(`mode=allcpp`)。
 **编译:** gfortran / g++ 13.3.0 (Ubuntu 13.3.0-6ubuntu2~24.04.1)。
 **机器:** AMD Ryzen 9 7900X (12C/24T),Linux 7.0.0-31,zsh。
@@ -98,7 +98,7 @@ Fortran 源,`-j 24` 报 `162.62s`、`-j 8` 报 `113.58s`(1.43×)——**换宽�
 **唯一合法命令(指标 A,两侧同款):**
 
 ```bash
-cd /home/lurker/deepf2c
+cd /home/lurker/alforce
 S=$CLAUDE_JOB_DIR/tmp/lapack_base.sh
 bash $S mine_fortran build_lapack/origin_release        5
 bash $S mine_cpp     build_lapack/curr/build            5

@@ -1,14 +1,14 @@
 C gap_ateig_negative_index_read.f — 来源: benchmarks/NASTRAN-95/source/mis/ateig.f
 C 生产周期: mis/ateig  失败: DIFF (D10-02-3A, PK 方法颤振分析)
 C Fortran:   通过 (编译并运行, 输出自检特征值)
-C deepf2c:   失败 (C++ 版 f2c::arr 下界保护使越界读返回 0, 与 Fortran 读
+C alforce:   失败 (C++ 版 f2c::arr 下界保护使越界读返回 0, 与 Fortran 读
 C            相邻 COMMON 内存的语义不等价 → 特征值不同)
 C
 C 根因: ATEIG 的 QR 双迭代在 line 188-191 (DO 660 段) 中
 C       IPI = IPI - IA - 1; IF(DABS(A(IPI))-EPS) ...
 C       IPI 可递减为负, 访问 A(-5) 等负索引 (越界读, UB)。
 C       Fortran 读到相邻 COMMON 内存 (DUMMY 区) 的非零值;
-C       deepf2c 的 f2c::arr 视图对 i<=0 返回 _sink (0)。
+C       alforce 的 f2c::arr 视图对 i<=0 返回 _sink (0)。
 C       两者语义不等价 → QR 迭代收敛到不同特征值。
 C
 C 复现: A 放在 COMMON /Z/ 中, 前方 64 个 DOUBLE 填非零, 使 A(-5..0)

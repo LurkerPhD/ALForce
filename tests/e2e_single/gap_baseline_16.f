@@ -6,7 +6,7 @@ C         mtrxin.cpp:164:96: error: 'buf' was not declared in this scope;
 C           did you mean 'bufr'?
 C           auto bufr = ...(reinterpret_cast<char*>(buf.data()) + 0), ...{13});
 C     Fortran:   通过 (gfortran 编译运行 exit 0, stdout 自检 PASS)
-C     deepf2c:   失败 (生成的 C++ 报 'buf' was not declared,
+C     alforce:   失败 (生成的 C++ 报 'buf' was not declared,
 C                 g++ 列偏移 96 与生产 mtrxin.cpp:164:96 完全一致)
 C
 C 根因 (src/lowering/equiv_hir.py emit_equiv_aliases):

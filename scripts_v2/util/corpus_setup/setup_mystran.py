@@ -72,7 +72,7 @@ def _materialize_generated_headers() -> None:
 
     These are not sources the corpus ships, and they are not build products
     either: they exist only because MYSTRAN's own CMakeLists configures its
-    bundled third-party libraries.  The flat build deepf2c generates does not
+    bundled third-party libraries.  The flat build alforce generates does not
     run those steps -- it compiles the same sources with the same include
     paths -- so the directories it is told to include are never created and
     the build dies on the first #include that needed one.  Measured from a

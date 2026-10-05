@@ -6,7 +6,7 @@ C          _find_keyword_split splits "DO150I" into DO + 150I, then
 C          150I gets classified as INTEGER_LIT with value "150I",
 C          causing int("150I") to raise ValueError.
 C ifort:     OK
-C deepf2c:   FAIL (before fix: ValueError: invalid literal for int() with base 10: '150I')
+C alforce:   FAIL (before fix: ValueError: invalid literal for int() with base 10: '150I')
       PROGRAM DO_LABEL_ATTACHED
       INTEGER X(10)
       I = 1

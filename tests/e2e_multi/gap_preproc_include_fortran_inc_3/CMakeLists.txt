@@ -2,7 +2,7 @@
 # angle-bracket #include points at a Fortran-syntax .F90.inc living in a
 # SEPARATE INCLUDE subdirectory (inc/), not the source file's own directory
 # (MYSTRAN pattern: Source/INCLUDE/*_GENERATED.F90.inc, exposed to the
-# compiler via include_directories(Source/INCLUDE)).  deepf2c_pipeline_cmd
+# compiler via include_directories(Source/INCLUDE)).  alforce_pipeline_cmd
 # exposes the test dir's inc/ subdirectory to the pipeline via --include-dir
 # (mirroring the -I the Fortran compiler receives), so step2_preproc
 # resolves the include at preprocessing time and the generated main.cpp is
@@ -12,7 +12,7 @@
 # Source: benchmarks/MYSTRAN/Source/MAIN/PRINT_BUILD_INFO.F90
 # Prod cycle: MAIN/PRINT_BUILD_INFO  Failure: BUILD_FAIL
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.F90 driver.f90)
 set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/gap_preproc_include_fortran_inc_3")
@@ -30,10 +30,10 @@ target_include_directories(f2c_gap_preproc_include_fortran_inc_3_${FC_COMPILER} 
 add_dependencies(all_fortran f2c_gap_preproc_include_fortran_inc_3_${FC_COMPILER})
 
 # ── 2) Convert target (only main.F90) ──────────────────────────
-deepf2c_add_convert(gap_preproc_include_fortran_inc_3 main.F90)
+alforce_add_convert(gap_preproc_include_fortran_inc_3 main.F90)
 
 # ── 3) C++ executable — the pipeline receives inc/ via --include-dir
-#         (deepf2c_pipeline_cmd exposes the test dir's inc/ subdirectory),
+#         (alforce_pipeline_cmd exposes the test dir's inc/ subdirectory),
 #         so step2_preproc expands #include <GEN.F90.inc> at preprocessing
 #         time and the generated main.cpp is a SUBROUTINE-only unit
 #         (PRINT_BUILD_INFO + inlined PRINT_LICENSE) with no entry point.

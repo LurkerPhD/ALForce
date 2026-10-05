@@ -1,7 +1,7 @@
 C gap_wh_xflord.f — Source: benchmarks/NASTRAN-95/source/mis/xflord.f
 C Prod cycle: xflord  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL)
+C alforce:   FAIL (BUILD_FAIL)
 C
 C Root cause: statement function COMPL(L) = COMPLF(L) where the name
 C "compl" is a C++ keyword (bitwise NOT alternative token). When

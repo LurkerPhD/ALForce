@@ -1,6 +1,6 @@
 ! gap_module_var_slice_range_bound — a colon-range array section whose
 ! implied upper bound is a USE-imported MODULE variable.  When the section
-! is passed as an actual argument, deepf2c lowers `PSH_MAT(:,1)` to
+! is passed as an actual argument, alforce lowers `PSH_MAT(:,1)` to
 ! `psh_mat.slice(f2c::range{1, elgp}, 1)` with the module variable emitted
 ! as a BARE identifier instead of F2C_ABI_MODULE(...), so the generated C++
 ! references an undeclared identifier inside the internal-subroutine lambda
@@ -28,7 +28,7 @@
 ! generate `auto &elgp = F2C_ABI_MODULE(...)` and accidentally hide the bug).
 !
 ! Fortran: PASS (prints PSH(1..4) = 11.0..41.0 and XEA(1..4) = 11.0..41.0)
-! deepf2c: FAIL (BUILD_FAIL: 'elgp' was not declared in this scope)
+! alforce: FAIL (BUILD_FAIL: 'elgp' was not declared in this scope)
 
 module gap_slice_bound_mod
   implicit none

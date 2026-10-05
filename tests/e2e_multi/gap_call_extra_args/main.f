@@ -11,7 +11,7 @@ C   the caller still emits one pointer per actual (4) plus hidden lengths,
 C   one arg more than the declared signature -> g++ error.
 C
 C Fortran:   PASS (surplus actual ignored; prints GAP OK)
-C deepf2c:   FAIL (main.cpp: 'too many arguments to callee_' - C++ build fails)
+C alforce:   FAIL (main.cpp: 'too many arguments to callee_' - C++ build fails)
       SUBROUTINE GAP_MAIN
       IMPLICIT NONE
       INTEGER :: NUM

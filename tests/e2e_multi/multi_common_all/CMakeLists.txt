@@ -50,8 +50,8 @@ set_target_properties(f2c_multi_common_all_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_multi_common_all_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline on ALL 4 files incl broken.f) ─
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(multi_common_all main.f setter.f reader.f broken.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(multi_common_all main.f setter.f reader.f broken.f)
 
 # ── 3) Shared library from common_blocks.cpp ──────────────────
 # Build common_blocks.cpp as a shared library so that the COMMON

@@ -8,7 +8,7 @@
 # Same pattern fails in ~6 units of the PASS set (dsgnwr, dsmsg, dsnmdd,
 # geturn, gnfiat, qopen).
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f subs.f subs2.f)
 
@@ -20,7 +20,7 @@ set_target_properties(f2c_gap_dsmsg_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline — subs.f with INCLUDE 'DSIOF.COM') ─
-deepf2c_add_convert(gap_dsmsg subs.f subs2.f)
+alforce_add_convert(gap_dsmsg subs.f subs2.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

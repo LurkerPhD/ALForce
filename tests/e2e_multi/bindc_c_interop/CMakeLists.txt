@@ -34,8 +34,8 @@ add_custom_target(f2c_bindc_c_interop_cpp
 add_dependencies(all_cpp f2c_bindc_c_interop_cpp)
 
 # ── 3) Convert target (pipeline runs on the .f90) ─────────────
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(bindc_c_interop c_iface.f90)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(bindc_c_interop c_iface.f90)
 
 # ── 4) CTest — scripted validation ────────────────────────────
 add_test(NAME "bindc_c_interop"

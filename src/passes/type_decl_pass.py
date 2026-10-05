@@ -56,7 +56,7 @@ class TypeDeclPass(Pass):
 
         # ── Derived-type layout authority ──────────────────────────────
         # A struct that a module-level variable is typed by (directly or via
-        # a nested derived-type member) is cross-unit shared: deepf2c emits
+        # a nested derived-type member) is cross-unit shared: alforce emits
         # the variable as a ``f2c::fortran_array`` descriptor mirror whose
         # element stride is the NATIVE compiler's span, so the element
         # struct's field offsets must mirror the Fortran ABI regardless of

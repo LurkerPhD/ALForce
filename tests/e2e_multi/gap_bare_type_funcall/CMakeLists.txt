@@ -1,4 +1,4 @@
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 set(FORT_SRCS driver.f main.f lib.f)
 set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/gap_bare_type_funcall")
 # Fortran executable
@@ -6,7 +6,7 @@ add_executable(f2c_gap_bare_type_funcall_${FC_COMPILER} ${FORT_SRCS})
 set_target_properties(f2c_gap_bare_type_funcall_${FC_COMPILER} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
 # Convert target
-deepf2c_add_convert(gap_bare_type_funcall main.f)
+alforce_add_convert(gap_bare_type_funcall main.f)
 # C++ executable: main.cpp (C++) + lib.f (native Fortran)
 set(GENERATED_CPP "${GEN_DIR}/main.cpp")
 set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)

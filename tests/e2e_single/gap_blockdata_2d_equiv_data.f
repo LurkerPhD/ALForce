@@ -10,7 +10,7 @@ C       NITEM, ITEM 数组全零 -> 运行时 SOF ITEM 表为空 (itembd.f 场�
 C       D02-02-1A 的 SUBSTRUCTURE TOC 打印 25 个 NUL 而非 EQSS/BGSS/...).
 C
 C Fortran:   通过 (输出 25 及 ITEM 前两列的非零值)
-C deepf2c:   失败 (生成的 constructor 缺少 ITEM01 的 DATA, ITEM 全零 -> DIFF)
+C alforce:   失败 (生成的 constructor 缺少 ITEM01 的 DATA, ITEM 全零 -> DIFF)
       BLOCK DATA BLKD2D
       INTEGER NITEM, ITEM(7,2)
       INTEGER ITEM01(7,2)

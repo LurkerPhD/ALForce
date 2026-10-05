@@ -1,13 +1,13 @@
 C gap_a42a8_4.f — Source: benchmarks/NASTRAN-95/source/mis/a42a8.f
 C Production cycle: mis/a42a8   Failure: BUILD_FAIL (final bin/nastran link)
 C Fortran:   passes (compiles and runs, exit 0)
-C deepf2c:   fails (generated C++ does not LINK — relocation truncated)
+C alforce:   fails (generated C++ does not LINK — relocation truncated)
 C
 C Root cause: cross-unit COMMON member naming.  The main unit declares
 C /ZZZZZZ/ IZ(100000000); a set of aux units each declare /ZZZZZZ/
 C CORE(1) and EQUIVALENCE (CORE(1),IZ(1)); several worker units use the
 C very same member name CORE inside small blocks /BLK0/../BLK5/.
-C deepf2c's EQUIVALENCE sizing (src/passes/common_lowering.py) computes
+C alforce's EQUIVALENCE sizing (src/passes/common_lowering.py) computes
 C the alias byte extent from the GLOBAL /ZZZZZZ/ IZ symbol dims instead
 C of the local declaration, so every /BLKi/ block is inflated to IZ's
 C size (400MB each).  The total COMMON data then exceeds 2GB and the

@@ -11,7 +11,7 @@
 ! SOL 105 buckling eigenvalues come out wrong (105_two_statsubs.bdf, 21 diffs).
 !
 ! Fortran:   PASS (prints RESULT= 15 — the DO loop inside the BLOCK runs)
-! deepf2c:   FAIL (generates `if (res == 0) { }` — empty IF body, RESULT= 0)
+! alforce:   FAIL (generates `if (res == 0) { }` — empty IF body, RESULT= 0)
 program gap_block_construct_in_if
   implicit none
   integer :: res

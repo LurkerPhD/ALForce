@@ -22,11 +22,11 @@
 !   GUARD(0:N-1)（后者全 -1 作哨兵）。主程序写 CCELDT(0:15)=5 后检查
 !   GUARD(0:15) 仍为 -1。
 !   Fortran:  PASS (CCELDT/GUARD 各 16 元素, 互不干扰)
-!   deepf2c:  FAIL (两数组都被生成 1 元素, CCELDT(1..15) 越界写覆盖
+!   alforce:  FAIL (两数组都被生成 1 元素, CCELDT(1..15) 越界写覆盖
 !             GUARD, 或 GUARD(1..15) 越界读非 -1 值)
 !
 ! Fortran:   通过 (gfortran 编译运行, exit 0, 输出 PASS)
-! deepf2c:   FAIL (DIFF: 输出 FAIL)
+! alforce:   FAIL (DIFF: 输出 FAIL)
       MODULE GAPDIM
       USE GAPKIND, ONLY : LONG
       USE GAPCONST, ONLY : N

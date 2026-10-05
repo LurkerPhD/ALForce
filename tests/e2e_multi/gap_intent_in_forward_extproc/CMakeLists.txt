@@ -11,7 +11,7 @@
 # F2C_ABI_PROC(calc)(&n, ...) inside the lambda with n a `const T&`
 # (host INTENT(IN) dummy) → const void* into void* → BUILD_FAIL.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f caller.f90 callee.f90)
 
@@ -48,7 +48,7 @@ set_target_properties(f2c_gap_intent_in_forward_extproc_${FC_COMPILER} PROPERTIE
 )
 
 # ── 2) Convert target ────────────────────────────────────────
-deepf2c_add_convert(gap_intent_in_forward_extproc caller.f90 callee.f90)
+alforce_add_convert(gap_intent_in_forward_extproc caller.f90 callee.f90)
 
 # ── 3) C++ executable (driver.f native; caller.cpp + callee.cpp C++) ──
 set(GENERATED_CPP

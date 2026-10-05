@@ -685,7 +685,7 @@ class FortranASTToHIRPass(Pass):
             if not isinstance(node, dict):
                 continue
             if node.get("__type__", "") == "BlockConstruct":
-                # BLOCK ... END BLOCK (F2008 8.1.4): DeepF2C has no block
+                # BLOCK ... END BLOCK (F2008 8.1.4): ALForce has no block
                 # scoping, so the block's inner statements (declarations and
                 # executable code) are flattened into the enclosing body.
                 # This is the single expansion point — the parser emits one

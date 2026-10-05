@@ -96,7 +96,7 @@ python3 scripts_v2/test_perf.py [--max-ratio 1.1] [--runs 5] [name_filter]
 ```
 
 - For each `tests/perf/*.f`: gfortran `-O2` (release fflags mirroring the
-  corpus config's release `mode_flags`: `-fno-automatic` + opt-caps) → fort_exe; deepf2c
+  corpus config's release `mode_flags`: `-fno-automatic` + opt-caps) → fort_exe; alforce
   `run_pipeline.py --fno-automatic` → g++ `-O2 -fno-strict-aliasing` → cpp_exe.
 - **ABAB timing** (`run_abab`): alternates fort/cpp `pairs` times to cancel
   system drift; reports min of each. Noise floor measured ~<3.5% (spread 0.03
@@ -125,7 +125,7 @@ takes minutes and mixes many effects. Fix repros to 1.x, then confirm the deck.
 | Skill | Purpose |
 |-------|---------|
 | [`f2c-error-to-test`](../f2c-error-to-test/SKILL.md) | Correctness gap extraction (the model this mirrors) |
-| [`deepf2c-tdd`](../deepf2c-tdd/SKILL.md) | Fix src/ via TDD after a repro is committed |
+| [`alforce-tdd`](../alforce-tdd/SKILL.md) | Fix src/ via TDD after a repro is committed |
 | [`edd-loop`](../edd-loop/SKILL.md) | Outer loop over real projects |
 | [`onboard-corpus`](../onboard-corpus/SKILL.md) | A corpus's acceptance plan (the final gate) |
 

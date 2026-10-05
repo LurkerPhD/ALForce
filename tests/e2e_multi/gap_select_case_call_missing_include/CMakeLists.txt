@@ -25,7 +25,7 @@
 #   f2c_gap_select_case_call_missing_include_cpp  — driver.f90 native
 #        Fortran; gap_call.f90 + gap_outa.f90 -> C++
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 gap_outa_interface.f90 gap_outa.f90 gap_call.f90)
 
@@ -62,7 +62,7 @@ set_target_properties(f2c_gap_select_case_call_missing_include_${FC_COMPILER} PR
 )
 
 # ── 2) Convert target ────────────────────────────────────────
-deepf2c_add_convert(gap_select_case_call_missing_include
+alforce_add_convert(gap_select_case_call_missing_include
     driver.f90 gap_outa_interface.f90 gap_outa.f90 gap_call.f90)
 
 # ── 3) C++ executable (driver.f90 Fortran, gap_call.cpp+gap_outa.cpp C++) ──

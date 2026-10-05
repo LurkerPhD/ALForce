@@ -3,7 +3,7 @@
 ! variable COUNTER_PREFIX; Fortran output: "5 HELLO".
 !
 ! Fortran:   PASS (prints 5 HELLO, exit 0)
-! deepf2c:   FAIL (C++ build fails on counter_init_m.cpp — resize)
+! alforce:   FAIL (C++ build fails on counter_init_m.cpp — resize)
 PROGRAM GAP_MODULE_CHAR_DEFERRED_CROSS_FILE
    USE SCONTR_M, ONLY: COUNTER_PREFIX
    IMPLICIT NONE

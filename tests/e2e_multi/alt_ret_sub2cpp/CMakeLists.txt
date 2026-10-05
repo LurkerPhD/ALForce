@@ -51,7 +51,7 @@ set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
 set(MIXED_WD "${GEN_DIR}/mixed")
 
 # Compile native Fortran files to object files
-# CMAKE_Fortran_FLAGS is set at configure time by deepf2c_setup()
+# CMAKE_Fortran_FLAGS is set at configure time by alforce_setup()
 string(REPLACE " " ";" FORT_FLAGS "${CMAKE_Fortran_FLAGS}")
 set(FORT_OBJS "")
 foreach(S ${NATIVE_SRCS})
@@ -109,8 +109,8 @@ add_dependencies(all_fortran  f2c_alt_ret_sub2cpp_${FC_COMPILER})
 add_dependencies(all_cpp      f2c_alt_ret_sub2cpp_cpp)
 
 # ── 3) Convert target (pipeline) ──────────────────────────────
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(alt_ret_sub2cpp main.f sub.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(alt_ret_sub2cpp main.f sub.f)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
 set(_int8_flag "")

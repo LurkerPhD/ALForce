@@ -110,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--ref-exe', required=True,
                     help='the gfortran reference executable')
     ap.add_argument('--cpp-exe', required=True,
-                    help='the deepf2c-generated executable')
+                    help='the alforce-generated executable')
     ap.add_argument('--fc', default='gfortran',
                     help='the compiler the reference was built with; selects '
                          'which XFAIL column applies (a cell where the two '

@@ -4,7 +4,7 @@ C     Regression gap extracted from MYSTRAN EMG4/MITC4_CARTESIAN_LOCAL_BASIS.f90
 C     (CRASHED in raasch_hook_k6rot_10.0.bdf during G-SET stiffness assembly).
 C
 C     Pattern: a local (owning) array is assigned a 2D-array column section
-C     (Z = G(:,3)), then used in DOT_PRODUCT(Z, Z).  deepf2c lowers the section
+C     (Z = G(:,3)), then used in DOT_PRODUCT(Z, Z).  alforce lowers the section
 C     to a non-owning view (f2c::arr with empty backing storage) and the
 C     owning-array copy assignment copies the view's EMPTY storage instead of
 C     the pointed-to elements, leaving the target's data pointer NULL; the

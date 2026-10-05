@@ -15,7 +15,7 @@
 # arr_m.f90 and consumer.f90 are converted to C++; driver.f90 stays native and
 # passes NROW1=3, so a default-1 lower bound misaddresses every element.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 consumer.f90 arr_m.f90)
 
@@ -29,7 +29,7 @@ set_target_properties(f2c_gap_allocate_nonunity_lbound_descriptor_${FC_COMPILER}
 add_dependencies(all_fortran f2c_gap_allocate_nonunity_lbound_descriptor_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — consumer.f90 + arr_m.f90 → C++) ─
-deepf2c_add_convert(gap_allocate_nonunity_lbound_descriptor ${FORT_SRCS})
+alforce_add_convert(gap_allocate_nonunity_lbound_descriptor ${FORT_SRCS})
 
 # ── 3) C++ executable (driver.f90 native, consumer.cpp + arr_m.cpp C++) ─
 # arr_m is compiled into both targets → each writes its own .mod, so the module

@@ -1,6 +1,6 @@
 ---
 name: convert
-description: 'Generic Fortran→C++ preparation. Accepts a project JSON config, scans sources, generates f2c_state.json, runs deepf2c pipeline. Trigger words: convert fortran, f2c, pipeline, scan.'
+description: 'Generic Fortran→C++ preparation. Accepts a project JSON config, scans sources, generates f2c_state.json, runs alforce pipeline. Trigger words: convert fortran, f2c, pipeline, scan.'
 argument-hint: '--project PATH [--init] [--resume] [--force] [--target STEM]'
 user-invocable: true
 ---

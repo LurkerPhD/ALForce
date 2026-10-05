@@ -22,7 +22,7 @@
 # "FORMATTED" → diff fails.
 #
 # Fortran: PASS (prints FORM=UNFORMATTED)
-# deepf2c: FAIL before the fd-scan form fix (prints FORM=FORMATTED),
+# alforce: FAIL before the fd-scan form fix (prints FORM=FORMATTED),
 #          PASS after
 
 set(FORT_SRCS main.f checker.f)
@@ -124,8 +124,8 @@ add_dependencies(all_fortran  f2c_gap_unf_fortran_open_scratch_variant_${FC_COMP
 add_dependencies(all_cpp      f2c_gap_unf_fortran_open_scratch_variant_cpp)
 
 # ── 3) Convert target (pipeline) ──────────────────────────────
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(gap_unf_fortran_open_scratch_variant main.f checker.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(gap_unf_fortran_open_scratch_variant main.f checker.f)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
 set(_int8_flag "")

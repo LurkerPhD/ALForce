@@ -2,7 +2,7 @@ C gap_amgt2.f -- source: benchmarks/NASTRAN-95/source/mis/alg.f (COMMON /CONTRL/
 C production cycle: amgt2   failure: BUILD_FAIL
 C
 C Root cause: a COMMON block member named LOG2 (a C standard library
-C function name).  deepf2c escapes the COMMON binding declaration
+C function name).  alforce escapes the COMMON binding declaration
 C (log2 -> log2_) via safe_ident, but NOT the use site: WRITE(LOG2,...)
 C becomes f2c::write(log2, ...), which resolves to std::log2 ->
 C "invalid conversion from 'double (*)(double) noexcept' to 'int'".

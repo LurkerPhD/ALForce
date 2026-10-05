@@ -41,7 +41,7 @@ class EmitPass(Pass):
         }
 
         # Whether the conversion session (all units of this pipeline run,
-        # i.e. the whole executable in the deepf2c test/build flow) converted
+        # i.e. the whole executable in the alforce test/build flow) converted
         # a PROGRAM unit.  This drives F2C_MIXED_BUILD per unit: a session
         # with a PROGRAM is a pure-C++ executable (plain C++ link, no Fortran
         # runtime) so no unit may take strong references to Fortran-runtime

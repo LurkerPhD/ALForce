@@ -3,7 +3,7 @@
 ! Source: benchmarks/MYSTRAN/Source/UTIL/COUNTER_INIT.f90 (stem COUNTER_INIT,
 !   cycle failure mode: BUILD_FAIL) — COUNTER_PREFIX is a module variable
 !   CHARACTER(:), ALLOCATABLE declared in Modules/SCONTR.f03.
-! Root cause: deepf2c lowers a module-level CHARACTER(:), ALLOCATABLE to a
+! Root cause: alforce lowers a module-level CHARACTER(:), ALLOCATABLE to a
 !   fixed-length f2c::fstring<1> (unlike a local one, which becomes
 !   fstring_dyn), so the ALLOCATE(...) lowering `var.resize(f2c::len(x))`
 !   fails to compile: 'class f2c::fstring<1>' has no member named 'resize'.

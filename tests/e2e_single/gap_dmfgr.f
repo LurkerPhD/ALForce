@@ -6,7 +6,7 @@ C   every subscripted use of array parameter A is emitted as a
 C   function call, because the generated C++ declares A as a scalar:
 C     f2c_r8& a = *static_cast<f2c_r8*>(_p_a);
 C Fortran: passes (compiles and runs, prints RANK_OK= 1)
-C deepf2c: fails (DIMENSION A(1) followed by DOUBLE PRECISION A
+C alforce: fails (DIMENSION A(1) followed by DOUBLE PRECISION A
 C   drops the array-ness of dummy argument A; the type statement
 C   DOUBLE PRECISION A,PIV,HOLD,SAVE re-declares A as a scalar,
 C   while DIMENSION-only dummies like IROW/ICOL stay arrays)

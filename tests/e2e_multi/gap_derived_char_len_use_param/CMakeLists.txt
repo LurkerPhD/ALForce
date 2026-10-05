@@ -9,13 +9,13 @@
 # sub.f90 (BD_EIGRL.f90 analogue) writes eig_params(1)%method='LANCZOS';
 # driver.f90 (LINK4.f90 analogue) reads it back natively and prints it.
 #
-# deepf2c cannot resolve the USE-imported length symbol inside a derived-
+# alforce cannot resolve the USE-imported length symbol inside a derived-
 # type member, so the generated struct collapses the members to
 # f2c::fstring<1>.  The C++ writer then stores 'L' at offset 0 while the
 # native-Fortran reader expects CHARACTER(LEN=16) at offset 0 and sees
 # 'L' + 'M'(ASS) + 'D'(PB) + 'Y' — the first bytes of the next members.
 #
-# deepf2c:   FAIL (mixed-build DIFF: native reader prints 'LMDY...' instead
+# alforce:   FAIL (mixed-build DIFF: native reader prints 'LMDY...' instead
 #            of 'LANCZOS', matching *ERROR 4005 METHOD IS = LMDY)
 # Fortran:   PASS (prints LANCZOS)
 #
@@ -25,7 +25,7 @@
 # Prod cycle: L1A-BD/BD_EIGRL  Failure: DIFF
 #   103_one_subcase.bdf: 21 diffs, LINK4 *ERROR 4005 METHOD IS = LMDY
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90 scontr_mod.f90)
 
@@ -43,7 +43,7 @@ add_dependencies(all_fortran f2c_gap_derived_char_len_use_param_${FC_COMPILER})
 # fstring<1> members) is what sub.cpp compiles against; the actual module
 # symbol comes from the natively compiled mod.f90 below — the exact
 # MODEL_STUF split in the MYSTRAN mixed build.
-deepf2c_add_convert(gap_derived_char_len_use_param mod.f90 sub.f90)
+alforce_add_convert(gap_derived_char_len_use_param mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 + scontr_mod.f90 native,
 #        sub.cpp C++) ─────────────────────────────────────────────

@@ -1,5 +1,5 @@
 C gap_e_format_scale_carry.f — 1P,E12.5 format with a negative value just below
-C -1.0 (-0.99999988): gfortran rounds to -1.00000E+00, deepf2c's runtime
+C -1.0 (-0.99999988): gfortran rounds to -1.00000E+00, alforce's runtime
 C fortran_e_format() emits -0.00000E-01.
 C Source: benchmarks/NASTRAN-95/source/mis/matgpr.f  (line 340
 C   FORMAT (5X,5(1X,I8,1X,1A2,1X,1P,E12.5))  — prints PHIA matrix entries)
@@ -13,7 +13,7 @@ C   the code then skips the leading "-0." via s.substr(3), but the string is
 C   "-1.000000" so the "1" is lost -> mantissa "-0.00000", exponent -1 ->
 C   "-0.00000E-01".  Fortran E-format carry: 9.9999988 -> 1.00000E+00.
 C Fortran:   PASS (prints -1.00000E+00)
-C deepf2c:   FAIL (prints -0.00000E-01) — DIFF
+C alforce:   FAIL (prints -0.00000E-01) — DIFF
       PROGRAM GAP_EFORMAT_SCALE_CARRY
       REAL X
       X = -0.99999988

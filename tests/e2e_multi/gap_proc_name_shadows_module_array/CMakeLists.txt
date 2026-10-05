@@ -22,11 +22,11 @@
 # with CONTAINS SUBROUTINE GRID (same name) + explicit-shape rank-2 dummy
 # callee mysort + a driver that passes the whole array as an actual.
 #
-# deepf2c:   FAIL (runtime crash — mysort receives &grid, the descriptor
+# alforce:   FAIL (runtime crash — mysort receives &grid, the descriptor
 #            address; Fortran reference prints "grid after call: 999 1 2")
 # Fortran:   PASS
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.f90 mod.f90 bandit_mod.f90 mysort.f90)
 
@@ -39,7 +39,7 @@ set_target_properties(f2c_gap_proc_name_shadows_module_array_${FC_COMPILER} PROP
     Fortran_MODULE_DIRECTORY "${GEN_DIR}/mod_ref")
 
 # ── 2) Convert target (pipeline — all four files → C++) ──
-deepf2c_add_convert(gap_proc_name_shadows_module_array main.f90 mod.f90 bandit_mod.f90 mysort.f90)
+alforce_add_convert(gap_proc_name_shadows_module_array main.f90 mod.f90 bandit_mod.f90 mysort.f90)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

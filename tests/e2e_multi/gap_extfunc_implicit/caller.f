@@ -5,7 +5,7 @@
 
 C     CFUNC starts with 'C'. Under default Fortran rules (I-N → integer,
 C     A-H/O-Z → real) it would be REAL. But IMPLICIT INTEGER (A-Z)
-C     makes ALL letters integer. deepf2c must respect this.
+C     makes ALL letters integer. alforce must respect this.
 C     CFUNC result used as arg to OUTERF triggers temp variable creation
 C     with the wrong type (f2c_real instead of f2c_integer).
 

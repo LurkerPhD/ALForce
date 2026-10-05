@@ -2,7 +2,7 @@
 ! Source: benchmarks/MYSTRAN/Source/LK1/L1U/GET_SETID.f90 (calls STOKEN)
 ! Prod failure: CRASHED — see callee.f90 header for the full analysis.
 !
-! deepf2c converts this file to C++ and emits
+! alforce converts this file to C++ and emits
 !   callee(toktyp.data(), errtok.data(), thru.data(), 20, 3)
 ! (hidden lens only for scalar CHARACTER args, in actual-arg order).
 ! gfortran-compiled callee.f90 expects lens for EVERY CHARACTER dummy in

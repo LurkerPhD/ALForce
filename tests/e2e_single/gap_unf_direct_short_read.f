@@ -14,7 +14,7 @@ C IOSTAT 保持 0 → C++ 打印 NO ERR。而 gfortran 对 unformatted direct
 C 的短记录读取触发 ERR= 分支并设置正 IOSTAT → 行为 DIFF。
 C
 C Fortran:   通过 (编译并运行, 短记录读 → ERR 分支, IOSTAT 非零)
-C deepf2c:   失败 (DIFF, C++ 静默成功打印 NO ERR)
+C alforce:   失败 (DIFF, C++ 静默成功打印 NO ERR)
 C
 C RECL=32 (gfortran 字节单位): -i4 写 4 整数=16 字节 ≤32, 读 BUFF(10)=40
 C 字节 >32 → 短记录读; -i8 写 4 整数=32 字节 =32 恰好, 读 80 字节 >32。

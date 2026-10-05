@@ -10,10 +10,10 @@
 # (source case preserved).  C++ is case-sensitive → 'OUTPUT_TARGETS' does not
 # name a type → BUILD_FAIL.
 #
-# deepf2c:   FAIL (build: 'OUTPUT_TARGETS' does not name a type)
+# alforce:   FAIL (build: 'OUTPUT_TARGETS' does not name a type)
 # Fortran:   PASS (prints F T T)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90 types.f90)
 
@@ -30,7 +30,7 @@ add_dependencies(all_fortran f2c_gap_derived_type_case_mismatch_${FC_COMPILER})
 #    types.f90 + mod.f90 are passed here so the pipeline can locate them for
 #    external-module scanning, but only sub.f90 (listed in f2c_convert.txt)
 #    is actually converted, so both modules stay EXTERNAL (native Fortran).
-deepf2c_add_convert(gap_derived_type_case_mismatch types.f90 mod.f90 sub.f90)
+alforce_add_convert(gap_derived_type_case_mismatch types.f90 mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 + types.f90 native, sub.cpp C++) ─
 #    types.f90 and mod.f90 are compiled natively, mirroring the production

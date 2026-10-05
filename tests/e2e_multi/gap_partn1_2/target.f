@@ -1,7 +1,7 @@
 C gap_partn1_2/target.f — Source: benchmarks/NASTRAN-95/source/mis/partn1.f
 C Prod cycle: partn1  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL — a.data() on scalar f2c_integer)
+C alforce:   FAIL (BUILD_FAIL — a.data() on scalar f2c_integer)
 C Must be converted alongside contam.f to trigger the bug.
       SUBROUTINE TARGET
       INTEGER A

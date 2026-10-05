@@ -10,7 +10,7 @@ C       E 数组保持全零, 运行时元素数据错误 (gptabd.f 中即 /GPTA
 C       全零 -> 触发 ERRTRC 提前终止).
 C
 C Fortran:   通过 (输出 2 11 12 13 14 21 22 23 24)
-C deepf2c:   失败 (生成的 constructor 缺少 E1/E2 的 DATA, E 全零 -> DIFF)
+C alforce:   失败 (生成的 constructor 缺少 E1/E2 的 DATA, E 全零 -> DIFF)
       BLOCK DATA BLKD
       INTEGER NELEM, E(8)
       INTEGER E1(4), E2(4)

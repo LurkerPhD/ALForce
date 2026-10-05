@@ -7,7 +7,7 @@ one translation unit, so it is no problem — measured: `bin/nastplot` links
 only `nastplot.o` and holds `T drwaxs_` (the procedure), while `plotbd.o`
 holds `D drwaxs_` (the common storage).
 
-deepf2c's SHARED header is what breaks it.  `common_blocks.h` declares the
+alforce's SHARED header is what breaks it.  `common_blocks.h` declares the
 storage for every block in the project, and `nastplot.cpp` includes that
 header (it has COMMONs of its own), so one TU held both entities under one
 linker name:

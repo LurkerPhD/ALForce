@@ -16,7 +16,7 @@
 # answers "FORMATTED" and the diff fails.
 #
 # Fortran: PASS (prints FORM=UNFORMATTED)
-# deepf2c: FAIL before the form-query fix (prints FORM=FORMATTED), PASS after
+# alforce: FAIL before the form-query fix (prints FORM=FORMATTED), PASS after
 
 set(FORT_SRCS main.f writer.f checker.f)
 
@@ -117,8 +117,8 @@ add_dependencies(all_fortran  f2c_gap_unf_fortran_open_variant_${FC_COMPILER})
 add_dependencies(all_cpp      f2c_gap_unf_fortran_open_variant_cpp)
 
 # ── 3) Convert target (pipeline) ──────────────────────────────
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(gap_unf_fortran_open_variant main.f writer.f checker.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(gap_unf_fortran_open_variant main.f writer.f checker.f)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
 set(_int8_flag "")

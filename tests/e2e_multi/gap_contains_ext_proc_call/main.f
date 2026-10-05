@@ -18,7 +18,7 @@ C top-level subroutine body (or in an IF/ELSE IF branch, see
 C gap_elseif_external_decl) does get its declaration.
 C
 C Fortran:   PASS (calls the DSBTRD stub, prints GAP OK)
-C deepf2c:   FAIL (main.cpp: 'dsbtrd_' was not declared — C++ build fails)
+C alforce:   FAIL (main.cpp: 'dsbtrd_' was not declared — C++ build fails)
       SUBROUTINE GAP_CONTAINS
       REAL*8 DIAG(5), OFF_DIAG(4), QMAT(1,5), WORK(5), RFAC(6)
       INTEGER INFO

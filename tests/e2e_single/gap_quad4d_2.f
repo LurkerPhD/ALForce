@@ -4,7 +4,7 @@ C   quad4d.cpp:403:18: error: expected unqualified-id before 'int'
 C   f2c_integer& int = *reinterpret_cast<f2c_integer*>(...&est...)
 C   (same error in quad4s.cpp:403 and squd41.cpp:301)
 C Fortran: passes (compiles and runs)
-C deepf2c: fails (EQUIVALENCE bridge alias emitted with the RAW name
+C alforce: fails (EQUIVALENCE bridge alias emitted with the RAW name
 C          'int' instead of safe_ident -> C++ keyword in output)
 C
 C Root cause: src/lowering/equiv_hir.py emit_equiv_aliases post-loop

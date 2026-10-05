@@ -12,7 +12,7 @@
 !      f2c_integer ii;)
 !
 ! Fortran:  PASS (compiles + runs, prints 'PASS')
-! deepf2c:  FAIL (g++ build error: redeclaration of 'f2c_integer jj')
+! alforce:  FAIL (g++ build error: redeclaration of 'f2c_integer jj')
 program gap_internal_do_loop_var_redecl
   implicit none
   call compute_sum()

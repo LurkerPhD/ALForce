@@ -5216,7 +5216,7 @@ class FortranParser(_ExprMixin):
         """Parse a Fortran BLOCK ... END BLOCK construct.
 
         A BLOCK construct introduces a new scoping unit (F2008 8.1.4); its
-        local declarations are block-scoped in Fortran but DeepF2C flattens
+        local declarations are block-scoped in Fortran but ALForce flattens
         them into the enclosing body (the existing COMMON/DO/IF handling has
         no block scoping either).  Return a single ``BlockConstruct`` node so
         ``parse_statement`` keeps its one-statement → one-node contract —

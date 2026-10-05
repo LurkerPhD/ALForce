@@ -26,8 +26,8 @@ add_custom_target(f2c_external_attribute_on_a_real_function_cpp
 add_dependencies(all_fortran f2c_external_attribute_on_a_real_function_${FC_COMPILER})
 add_dependencies(all_cpp     f2c_external_attribute_on_a_real_function_cpp)
 
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(external_attribute_on_a_real_function ratt.f sfuncy.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(external_attribute_on_a_real_function ratt.f sfuncy.f)
 
 set(_int8_flag "")
 if(INT8)

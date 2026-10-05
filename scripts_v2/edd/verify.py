@@ -1,4 +1,4 @@
-"""Verification blocks: a gap test must FAIL on deepf2c and its Fortran
+"""Verification blocks: a gap test must FAIL on alforce and its Fortran
 reference must build/run; full-regression gate after a fix.
 
 All verification goes through the v2 runner (scripts_v2/test.py semantics:
@@ -44,13 +44,13 @@ def _fortran_build_failure_diagnosis() -> None:
 
 def verify_test_fails(test_name: str, fc: str | None = None,
                       int8: int | None = None) -> bool:
-    """True if deepf2c FAILs on *test_name* (the gap test reproduces the bug).
+    """True if alforce FAILs on *test_name* (the gap test reproduces the bug).
 
     A passing test is invalid — the TDD fix must make it green.  A test
     whose FORTRAN reference fails to build is invalid too: the gap must be
     reproducible on a WORKING Fortran baseline (FORTRAN_BUILD_FAIL means
-    the case itself is broken — deepf2c never got a reference to compare
-    against, so "deepf2c failed" would be a false positive).
+    the case itself is broken — alforce never got a reference to compare
+    against, so "alforce failed" would be a false positive).
     """
     log.action(f"run {test_name} ...", action=Action.INFO)
     results = runner.run_all([test_name], fc=fc, int8=int8)
@@ -64,10 +64,10 @@ def verify_test_fails(test_name: str, fc: str | None = None,
            runner.CPP_BUILD_FAIL, runner.DIFF, runner.TIMEOUT}
     failed = any(r.status in bad for r in results)
     if failed:
-        log.action(f"deepf2c FAILs on {test_name} (expected)",
+        log.action(f"alforce FAILs on {test_name} (expected)",
                    action=Action.OK)
     else:
-        log.action(f"deepf2c PASSES on {test_name} — invalid test case",
+        log.action(f"alforce PASSES on {test_name} — invalid test case",
                    action=Action.FAIL)
     return failed
 

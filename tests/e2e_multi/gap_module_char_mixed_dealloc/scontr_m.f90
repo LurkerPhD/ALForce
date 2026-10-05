@@ -18,7 +18,7 @@
 !      -> std::length_error / SIGSEGV -> abort.
 !
 ! Fortran:   PASS (prints OK LEN= 5 PREFIX=WORLD, exit 0)
-! deepf2c:   FAIL (mixed C++ exe crashes in counter_init_m.cpp resize)
+! alforce:   FAIL (mixed C++ exe crashes in counter_init_m.cpp resize)
 MODULE SCONTR_M
    IMPLICIT NONE
    CHARACTER(:), ALLOCATABLE :: COUNTER_PREFIX

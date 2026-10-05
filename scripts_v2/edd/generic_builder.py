@@ -82,7 +82,7 @@ class CorpusLayout:
     protocol_cpp: str | None = None
     #: The conversion output root, ``${TREE}``-anchored or absolute.
     cpp_root: str = f'{TREE}/cpp_candidates'
-    #: The directory CONTAINING ``runtime/`` — the deepf2c source root.
+    #: The directory CONTAINING ``runtime/`` — the alforce source root.
     runtime_include: str = ''
     #: The tree the PROTOCOL's ``${TREE}`` means — the tree its paths were
     #: RECORDED in, which is not the tree a build is made in.  MYSTRAN is

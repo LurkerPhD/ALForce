@@ -4,12 +4,12 @@
 # OUTPUT4_MATRICES.f90 (MYSTRAN BUILD_FAIL).
 #
 # mod_cnt.f90 / mod_stuf.f90 / mod_out4.f90 (the modules) and driver.f90 stay
-# native Fortran; only sub.f90 is converted to C++.  deepf2c fails the C++
+# native Fortran; only sub.f90 is converted to C++.  alforce fails the C++
 # compile:
 #   'otm_elfe' / 'txt_elfe' was not declared in this scope
 # Fortran: PASS (prints NROWS_MAT=3, SELF-CHECK PASS)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod_cnt.f90 mod_stuf.f90 mod_out4.f90)
 
@@ -23,7 +23,7 @@ set_target_properties(f2c_gap_module_allocate_resize_bare_${FC_COMPILER} PROPERT
 add_dependencies(all_fortran f2c_gap_module_allocate_resize_bare_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub.f90 → C++) ──────────
-deepf2c_add_convert(gap_module_allocate_resize_bare sub.f90)
+alforce_add_convert(gap_module_allocate_resize_bare sub.f90)
 
 # ── 3) C++ executable (driver.f90 + modules native, sub.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

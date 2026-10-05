@@ -9,7 +9,7 @@ C   D26.17 读到 0（应 1.0/2.0），后续 6I8 错位（读到的整数是下
 C   2A4 字符为空。Fortran 参考输出每行字段完全正确。
 C   (对照: read_fmt_slash.f 只测整数 I 格式的 '/' 分隔，D26.17 浮点路径未覆盖)
 C Fortran: 通过 (编译并运行，两条记录字段全部正确)
-C deepf2c: 失败 (DIFF，C++ 记录 2 的 D26.17 读到 0.0、整数错位、A4 为空)
+C alforce: 失败 (DIFF，C++ 记录 2 的 D26.17 读到 0.0、整数错位、A4 为空)
       PROGRAM GAP_FMT_SLASH_DOUBLE
       CHARACTER*4 NM1, NM2
       INTEGER NC, JB, JE, C2, C3, C4, C5, C6, C7

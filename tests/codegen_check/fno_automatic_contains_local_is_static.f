@@ -6,7 +6,7 @@ C -fno-automatic 的意思就是过程的每个局部对象都是静态存储 �
 C 全部含义, gfortran 就是这么实现的(实测: 被包含子程序的 REAL(8) :: TMP(3)
 C 落在 .bss, 名字 tmp.3)。内部子程序本身是一个过程, 所以它的局部量也算。
 C
-C deepf2c 在 HIR 层已经建模了这一点(save_param_pass._mark_fno_automatic_save
+C alforce 在 HIR 层已经建模了这一点(save_param_pass._mark_fno_automatic_save
 C 经 _scan_hir 递归进 HirUnit.contains), 但 CONTAINS 子程序发射成 **lambda**,
 C 里面字面量 extent 的数组仍是普通函数局部量 —— 每次 CALL 构造并析构一次,
 C 每次一个堆分配, 而 gfortran 根本不分配。

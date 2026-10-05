@@ -5,7 +5,7 @@ Test: bindc_c_interop — BIND(C) procedures must use the C calling convention.
 Verifies:
 1. A BIND(C) subroutine links to a plain C caller under the name `c_add`
    (no module-name mangling, no trailing underscore).
-2. The deepf2c-generated C++ symbol matches the C caller's expectation.
+2. The alforce-generated C++ symbol matches the C caller's expectation.
 3. Fortran reference and generated-C++ both produce identical output.
 """
 import sys

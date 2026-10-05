@@ -1,7 +1,7 @@
 C gap_wh_xsem00.f — Source: benchmarks/NASTRAN-95/source/mis/xsem00.f
 C Prod cycle: xsem00  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL)
+C alforce:   FAIL (BUILD_FAIL)
 C
 C Root cause: COMMON block array variables declared across multiple
 C continuation lines with mixed line-type indicators (1, F, G, H)

@@ -4,7 +4,7 @@
 ! (e.g. USE OUTPUT4_MATRICES :: ACT_OU4_MYSTRAN_NAMES(I)).
 ! Local array elements (gap_char_ret_dyn_len_expr) and module scalar
 ! CHARACTER variables are fixed, but the module array element's semantic
-! type is not resolved to a static length, so deepf2c falls back to
+! type is not resolved to a static length, so alforce falls back to
 ! emitting a reference to an undeclared `_f2c_retbuf_<fn>` temporary ->
 ! the generated C++ fails to compile with
 ! "'_f2c_retbuf_to_upper' was not declared in this scope".
@@ -15,7 +15,7 @@
 ! Prod cycle: EC_PARTN  Failure: BUILD_FAIL
 !
 ! Fortran: PASS (prints "PASS: match 2", exit 0)
-! deepf2c: FAIL (BUILD_FAIL: '_f2c_retbuf_...' was not declared in this scope)
+! alforce: FAIL (BUILD_FAIL: '_f2c_retbuf_...' was not declared in this scope)
 module names_mod
   implicit none
   character(len=8) :: names(3)

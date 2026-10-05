@@ -7,7 +7,7 @@
 # main.f is converted; stubs.f stays Fortran (provides DSUB_ for the
 # Fortran reference and would-be C++ exe).
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f main.f stubs.f)
 
@@ -19,7 +19,7 @@ set_target_properties(f2c_gap_char_arg_call_count_variant_${FC_COMPILER} PROPERT
 )
 
 # ── 2) Convert target (pipeline — only files listed in f2c_convert.txt) ─
-deepf2c_add_convert(gap_char_arg_call_count_variant driver.f main.f stubs.f)
+alforce_add_convert(gap_char_arg_call_count_variant driver.f main.f stubs.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

@@ -2,7 +2,7 @@
 # When C++ binds I10 at offset 36 but COMMON is only 12 bytes,
 # write aliases /DS1ADP/ Y and FAIL detection triggers.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 set(FORT_SRCS driver.f small.f ds1b.f)
 set(CONVERT_LIST "${CMAKE_CURRENT_SOURCE_DIR}/f2c_convert.txt")
 set(CONVERT_FILES "")
@@ -29,8 +29,8 @@ add_executable(f2c_gap_dshear_${FC_COMPILER} ${FORT_SRCS})
 set_target_properties(f2c_gap_dshear_${FC_COMPILER} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
 # Convert target
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(gap_dshear driver.f small.f ds1b.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(gap_dshear driver.f small.f ds1b.f)
 # C++ executable (mixed)
 set(GENERATED_CPP "")
 foreach(S ${CPP_SRCS})

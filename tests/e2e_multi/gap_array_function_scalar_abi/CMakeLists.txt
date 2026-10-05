@@ -1,14 +1,14 @@
 # gap_array_function_scalar_abi — an array-valued external function is
-# lowered to a scalar ABI by deepf2c.  The converted caller emits
+# lowered to a scalar ABI by alforce.  The converted caller emits
 # `e = fn(r, s, t)` with fn declared `f2c_r8 fn(void*, void*, void*)`, but
 # gfortran's array-function ABI passes the result back through a hidden
 # first argument (`void fn_(ret_ptr, ...)`).  The mismatched call writes the
 # result over the caller's argument area → SIGSEGV in the mixed build.
 #
 # Fortran:   PASS (prints E11=1 E22=2 E33=3)
-# deepf2c:   FAIL (C++ exe crashes with SIGSEGV)
+# alforce:   FAIL (C++ exe crashes with SIGSEGV)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 caller.f90 arrfn.f90)
 
@@ -23,7 +23,7 @@ add_dependencies(all_fortran f2c_gap_array_function_scalar_abi_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — caller.f90 + arrfn.f90 → C++) ──
 #    f2c_convert.txt selects caller.f90 + arrfn.f90; driver.f90 stays native.
-deepf2c_add_convert(gap_array_function_scalar_abi driver.f90 caller.f90 arrfn.f90)
+alforce_add_convert(gap_array_function_scalar_abi driver.f90 caller.f90 arrfn.f90)
 
 # ── 3) C++ executable (driver.f90 + arrfn.f90 native, caller.cpp C++) ─
 #    arrfn.f90 is compiled natively even though it is in the convert list,

@@ -6,10 +6,10 @@
 # 表可见）；mixed build 中 mod.f90 保持 native Fortran（mirrors MODEL_STUF
 # .f03），sub.cpp 用 C++ 编译 → BUILD_FAIL。
 #
-# deepf2c:   FAIL (build: 'i' was declared 'extern' and later 'static')
+# alforce:   FAIL (build: 'i' was declared 'extern' and later 'static')
 # Fortran:   PASS (prints PASS PASS)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -23,7 +23,7 @@ set_target_properties(f2c_gap_module_private_extern_static_${FC_COMPILER} PROPER
 add_dependencies(all_fortran f2c_gap_module_private_extern_static_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — mod.f90 + sub.f90 → C++) ──────
-deepf2c_add_convert(gap_module_private_extern_static mod.f90 sub.f90)
+alforce_add_convert(gap_module_private_extern_static mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 #    mod.f90 stays native Fortran in the mixed build even though it is in the

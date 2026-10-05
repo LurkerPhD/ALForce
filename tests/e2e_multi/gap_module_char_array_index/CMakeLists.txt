@@ -3,7 +3,7 @@
 # sub.f90 USE-imports both and accesses them by subscript, mirroring ELMDAT1.f90:
 #   USE MODEL_STUF, ONLY: ... ELMTYP ... ETYPE ... NUM_SEi ...
 #   TYPE = ETYPE(INT_ELEM_ID)   /   IF (ELMTYP(J) == TYPE)
-# deepf2c emits the INTEGER module array correctly as
+# alforce emits the INTEGER module array correctly as
 #   F2C_ABI_MODULE(gap_m, num_sei)[i-1]
 # but the CHARACTER module array is emitted as a function call
 #   F2C_ABI_PROC(elmtyp)(...)   with `extern f2c::fstring<8> F2C_ABI_MODULE(gap_m, elmtyp)`
@@ -12,10 +12,10 @@
 # mod.f90 stays native Fortran in the mixed build (mirrors MODEL_STUF.f03),
 # while sub.f90 is converted to C++ (mirrors ELMDAT1.f90).
 #
-# deepf2c:   FAIL (build: 'elmtyp_' not declared / undefined)
+# alforce:   FAIL (build: 'elmtyp_' not declared / undefined)
 # Fortran:   PASS (prints "1 BAR     / 2 BEAM    / 3 BUSH    ")
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -31,7 +31,7 @@ add_dependencies(all_fortran f2c_gap_module_char_array_index_${FC_COMPILER})
 # ── 2) Convert target (pipeline — mod.f90 + sub.f90 → C++) ──────
 #    Both files are passed to the pipeline so the module symbol table is
 #    populated (mirrors MODEL_STUF.f03 + ELMDAT1.f90 being converted together).
-deepf2c_add_convert(gap_module_char_array_index mod.f90 sub.f90)
+alforce_add_convert(gap_module_char_array_index mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 #    mod.f90 stays native Fortran in the mixed build even though it is in the

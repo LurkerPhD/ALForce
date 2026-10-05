@@ -3,7 +3,7 @@
 ! MYSTRAN pipeline:
 !   USE PENTIUM_II_KIND, ONLY : DOUBLE
 !   REAL(DOUBLE), ALLOCATABLE :: ME(:,:)
-! DOUBLE is a USE-imported kind parameter, so when deepf2c re-parses this
+! DOUBLE is a USE-imported kind parameter, so when alforce re-parses this
 ! module it records kind=0 / kind_name="DOUBLE" instead of resolving it to 8.
 module gap_model_mod
   use gap_kind_mod, only: double

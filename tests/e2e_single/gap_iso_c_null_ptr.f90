@@ -6,7 +6,7 @@
 ! C_NULL_PTR, C_LONG; T = INT(C_TIME(C_NULL_PTR), LONG)).
 !
 ! Fortran:   PASS (prints PASS; no crash)
-! deepf2c:   FAIL (H007/H008 on c_null_ptr)
+! alforce:   FAIL (H007/H008 on c_null_ptr)
 program gap_iso_c_null_ptr
   use, intrinsic :: iso_c_binding, only: c_null_ptr, c_ptr, c_int
   type(c_ptr) :: p

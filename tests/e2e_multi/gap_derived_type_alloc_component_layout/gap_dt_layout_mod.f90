@@ -9,7 +9,7 @@
 ! (EIGEN_VAL/MODE_NUM/GEN_MASS/EIGEN_VEC) occupy 72 bytes each, and
 ! STATSUB_REF lands at offset 432 in a 440-byte element.
 !
-! deepf2c's generated C++ struct for the same type uses f2c::arr (32/40
+! alforce's generated C++ struct for the same type uses f2c::arr (32/40
 ! bytes per component), so its STATSUB_REF sits at offset 288 in a
 ! 296-byte element.  Element addressing goes through the gfortran
 ! descriptor span (correct), but field offsets come from sizeof(T): every

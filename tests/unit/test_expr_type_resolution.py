@@ -255,7 +255,7 @@ class TestEndToEndFill:
         ``FUNCTION IG() RESULT(RES); RES = 2.5`` — 'i' defaults INTEGER but the
         RESULT name RES is implicitly REAL, and per F2008 12.6.2.2 the function
         type follows the RESULT variable.  gfortran (with the RESULT visible via
-        an explicit interface) calls IG() as REAL and prints 2.5; deepf2c typed
+        an explicit interface) calls IG() as REAL and prints 2.5; alforce typed
         the callee return by the name letter 'i' → f2c_i4, truncating to
         2.0.  Assert the FUNCTION unit's return type resolves to the RESULT
         variable's implicit type.

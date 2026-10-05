@@ -10,7 +10,7 @@ C
 C Root cause: the lexer recognizes a Hollerith constant only when the H
 C immediately follows the digit count (<digits>H<chars>).  gfortran treats
 C blanks as insignificant here, so `4 HRCOV` is the Hollerith constant
-C "RCOV" (same as 4HRCOV).  deepf2c instead tokenizes `4` as an INTEGER
+C "RCOV" (same as 4HRCOV).  alforce instead tokenizes `4` as an INTEGER
 C literal and `HRCOV` as an identifier; the DATA lowering then emits
 C   name(1) = 4;
 C   name(2) = hrcov;

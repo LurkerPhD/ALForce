@@ -3,7 +3,7 @@ C     Extracted from NASTRAN-95 mis/cyct1.f
 C
 C     DATAN is the double-precision arctangent intrinsic in Fortran.
 C     Equivalent to ATAN for double precision arguments.
-C     DeepF2C must map DATAN to std::atan in generated C++ code.
+C     ALForce must map DATAN to std::atan in generated C++ code.
 C
       PROGRAM TEST_DATAN
       DOUBLE PRECISION DFAC, RN, PI

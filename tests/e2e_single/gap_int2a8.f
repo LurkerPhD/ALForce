@@ -1,7 +1,7 @@
 C gap_wh_int2a8.f — Source: benchmarks/NASTRAN-95/source/mis/int2a8.f
 C Siege cycle: int2a8  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL)
+C alforce:   FAIL (BUILD_FAIL)
 C
 C A CHARACTER*8 array parameter (K8(1)) in an ENTRY function is emitted
 C as a scalar f2c::fstring<8>& reference instead of an array.  When the

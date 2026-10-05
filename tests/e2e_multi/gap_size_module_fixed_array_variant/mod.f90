@@ -17,7 +17,7 @@
 ! compile-time constant, F2018 16.9.168) to a literal, so both the size
 ! queries and the flat subscript work unchanged.
 !
-! deepf2c:   PASS (after the SIZE fold fix; prints PASS)
+! alforce:   PASS (after the SIZE fold fix; prints PASS)
 ! Fortran:   PASS (prints PASS)
 module gap_size_variant_mod
   implicit none

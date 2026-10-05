@@ -2,7 +2,7 @@
 ! declared in the used module itself, but is re-exported transitively from a
 ! module that a_mod USEs (`x` is declared in b_mod, re-exported via a_mod).
 !
-! deepf2c resolves an imported variable's type by re-parsing the defining
+! alforce resolves an imported variable's type by re-parsing the defining
 ! module's OWN declarations only (ModuleUsePass._collect_external_module_vars
 ! -> _scan_module_vars_in_file collects _ASTDeclaration entries).  a_mod has no
 ! `x` declaration — it only USEs b_mod — so a_mod's exported-variable set is

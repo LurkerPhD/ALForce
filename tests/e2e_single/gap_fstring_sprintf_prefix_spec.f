@@ -5,7 +5,7 @@ C
 C Root cause: WRITE to a CHARACTER variable with a format whose first
 C data-edit descriptor is preceded by a literal prefix, e.g.
 C   FORMAT('(',A2,I2,A1,I2,'.',I2,')')
-C deepf2c emits f2c::sprintf(tform, "('(',A2,...)"), pfact, ...
+C alforce emits f2c::sprintf(tform, "('(',A2,...)"), pfact, ...
 C where the parsed spec for A2 is "(%2s" (literal '(' glued to the
 C descriptor).  sprintf_builder::operator,() dispatches fstring A
 C format by checking spec.front()=='%'; the '(' prefix defeats that
@@ -21,7 +21,7 @@ C static fstring in the generated C++ (same pattern as forwrt.f), so
 C PFACT.data() is adjacent to non-NUL static bytes in the BSS segment.
 C
 C Fortran:   OK (compile & run, prints formatted TFORM)
-C deepf2c:   FAIL (C++ runtime DIFF — TFORM polluted by adjacent static bytes)
+C alforce:   FAIL (C++ runtime DIFF — TFORM polluted by adjacent static bytes)
       PROGRAM GAP_FSTRING_SPRINTF_PREFIX_SPEC
       CHARACTER*1 H, E, D, X, F, I, G, A, P
       CHARACTER*2 PFACT

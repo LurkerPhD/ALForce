@@ -22,4 +22,4 @@ f2c::fstring_ref sub(c, 2, 5);  // reference to substring
 `A(I)(2:5)` → substring of character array element `A(I)`.
 
 ### Out-of-Bounds Substring
-Fortran semantics: runtime check optional. DeepF2C does not bounds-check by default.
+Fortran semantics: runtime check optional. ALForce does not bounds-check by default.

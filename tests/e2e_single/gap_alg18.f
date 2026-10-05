@@ -4,7 +4,7 @@ C
 C Root cause: fixed-form continuation splits a dummy-argument name
 C across the line break.  In the SUBROUTINE statement the identifier
 C RDIUS is cut as "RDI" at end of line 1 and continued as "US" on
-C line 2.  deepf2c lexes the continuation as separate tokens and emits
+C line 2.  alforce lexes the continuation as separate tokens and emits
 C TWO dummy arguments (RDI, US) instead of one (RDIUS): the generated
 C C++ signature has 16 parameters while callers pass 15.  Every
 C argument after Y2 shifts by one slot — the caller's S (array) lands

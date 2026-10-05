@@ -7,7 +7,7 @@
 ! 字符串字面量, 本测试通过。
 !
 ! Fortran:   通过 (gfortran 编译并运行, exit 0, 输出 PASS)
-! deepf2c:   修复前失败 (implied-DO 字符元素为单引号 multi-char 字面量)
+! alforce:   修复前失败 (implied-DO 字符元素为单引号 multi-char 字面量)
       MODULE GAP_CHAR_ARR_VARIANT
       IMPLICIT NONE
       INTEGER :: I

@@ -7,10 +7,10 @@
 # NELREQ(METYPE)（模拟 OFP3_ELFE_2D.f90）。三个文件都转换为 C++，
 # driver.f90 保持 native。
 #
-# deepf2c:   FAIL (build: 'metype' was not declared in this scope)
+# alforce:   FAIL (build: 'metype' was not declared in this scope)
 # Fortran:   PASS (prints PASS)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod_b.f90 mod_a.f90)
 
@@ -24,7 +24,7 @@ set_target_properties(f2c_gap_use_transitive_param_array_extent_${FC_COMPILER} P
 add_dependencies(all_fortran f2c_gap_use_transitive_param_array_extent_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — mod_a, mod_b, sub → C++) ─────
-deepf2c_add_convert(gap_use_transitive_param_array_extent mod_a.f90 mod_b.f90 sub.f90)
+alforce_add_convert(gap_use_transitive_param_array_extent mod_a.f90 mod_b.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 native, mod_a/mod_b/sub.cpp C++) ─
 # mod_a.f90/mod_b.f90 are also compiled into the Fortran reference target →

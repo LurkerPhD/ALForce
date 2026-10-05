@@ -5,7 +5,7 @@
 !   REAL(DOUBLE) :: XROW(0:MAX_COEFFS-1)
 ! 并把 XROW 传给 LSQ_MYSTRAN 的 INCLUD(形参 assumed-shape XROW(:))。
 !
-! 在 --fno-automatic(隐式 SAVE)下 deepf2c 把编译期大小的局部数组提升为
+! 在 --fno-automatic(隐式 SAVE)下 alforce 把编译期大小的局部数组提升为
 ! 文件作用域 static,而该 static 化路径丢失了对 0 下界数组的
 ! set_lbound(0, 0) 生成(对比:函数局部路径会生成;纯 PARAMETER 名上界如
 ! EIGEN_VAL_APPROX(0:MXITERI) 也会生成)。结果:
@@ -16,11 +16,11 @@
 ! 本测试:SUBROUTINE FIT 里 B(0:MAX_COEFFS-1) 填 B(0)=100、B(1..5)=1..5,
 ! 整体求和后传 SUMB。
 !   Fortran:  SUMB 收到 [100,1,2,3,4,5] → S = 115
-!   deepf2c:  B(0)=100 落入 sink,B(1..5) 落存储[0..4],存储[5] 未写,
+!   alforce:  B(0)=100 落入 sink,B(1..5) 落存储[0..4],存储[5] 未写,
 !             SUMB 收到 [1,2,3,4,5,0] → S = 15   → DIFF (远超 5% rtol)
 !
 ! Fortran: PASS (输出 115)
-! deepf2c: FAIL (DIFF: 输出 15)
+! alforce: FAIL (DIFF: 输出 15)
 ! NEEDS_FNO_AUTOMATIC
       PROGRAM MAIN
       IMPLICIT NONE

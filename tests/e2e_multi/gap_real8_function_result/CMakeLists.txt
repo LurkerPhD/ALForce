@@ -1,7 +1,7 @@
 # gap_real8_function_result - REAL(8) FUNCTION result ABI mismatch
 # Extracted from benchmarks/MYSTRAN/Source/EMG/EMG4/MITC_DETJ.f90
 #
-# Gap: deepf2c emits `f2c_real` (4-byte float) as the return type of a
+# Gap: alforce emits `f2c_real` (4-byte float) as the return type of a
 # FUNCTION whose result is declared `REAL(8)` (MYSTRAN: REAL(DOUBLE), with
 # DOUBLE=8 from PENTIUM_II_KIND).  When the caller stays Fortran (mixed
 # build), the ABI mismatch corrupts the returned double - the production
@@ -10,7 +10,7 @@
 # Only the function is converted; the driver stays Fortran so the C++
 # callee meets a real Fortran caller at the ABI boundary.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS gap_real8_func.f gap_driver.f)
 
@@ -22,7 +22,7 @@ set_target_properties(f2c_gap_real8_function_result_${FC_COMPILER} PROPERTIES
 )
 
 # -- 2) Convert target (only the function is converted to C++) ---------
-deepf2c_add_convert(gap_real8_function_result gap_real8_func.f)
+alforce_add_convert(gap_real8_function_result gap_real8_func.f)
 
 # -- 3) C++ executable (driver.f is Fortran entry, .cpp is C++) --------
 set(GENERATED_CPP

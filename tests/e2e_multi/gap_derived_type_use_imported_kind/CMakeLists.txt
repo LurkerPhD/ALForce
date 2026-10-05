@@ -8,9 +8,9 @@
 # consumer reads the native-filled A(:) with the wrong stride → DIFF.
 #
 # Fortran:   PASS (prints 1 11 1.500 / 2 12 3.000 / 3 13 4.500)
-# deepf2c:   FAIL (DIFF — C++ consumer reads garbage past element 1)
+# alforce:   FAIL (DIFF — C++ consumer reads garbage past element 1)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS gap_consumer.f90 gap_filler.f90 gap_derived_mod.f90 gap_kind_mod.f90)
 
@@ -24,7 +24,7 @@ set_target_properties(f2c_gap_derived_type_use_imported_kind_${FC_COMPILER} PROP
 add_dependencies(all_fortran f2c_gap_derived_type_use_imported_kind_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — all 4 files) ─────────────────
-deepf2c_add_convert(gap_derived_type_use_imported_kind ${FORT_SRCS})
+alforce_add_convert(gap_derived_type_use_imported_kind ${FORT_SRCS})
 
 # ── 3) C++ executable (modules + filler native, consumer.cpp C++) ──
 #    The modules/filler stay native even though they are in the convert list,

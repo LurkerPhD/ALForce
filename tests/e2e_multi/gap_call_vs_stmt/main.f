@@ -1,6 +1,6 @@
 C main.f — EXTERNAL + CALL for all intrinsic-shadowing names,
 C PLUS intrinsic Fortran I/O statements forming a complete cycle.
-C deepf2c must distinguish CALL (user subroutine) from
+C alforce must distinguish CALL (user subroutine) from
 C the corresponding Fortran statement (intrinsic I/O).
       PROGRAM GAP_CALL_VS_STMT
       EXTERNAL WRITE, READ, OPEN, CLOSE

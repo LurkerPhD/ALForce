@@ -12,7 +12,7 @@ C     (INTEGER(LONG), PARAMETER :: ID(12) = (/3,4,5,9,.../)
 C       ... PTE(ID(K),J) = DUM3(K)*DT(5,J)  ...  KE(ID(K),ID(L)) = ...)
 C
 C     Fortran:   PASS (prints the 4 gathered values)
-C     deepf2c:   FAIL (C++ build — id(...) on native C array)
+C     alforce:   FAIL (C++ build — id(...) on native C array)
       PROGRAM GAP_PARAM_ARRAY_SUBSCRIPT
       IMPLICIT NONE
       INTEGER ID(4)

@@ -1,7 +1,7 @@
 """Tests for the error-to-test Fortran-build constraint (edd/verify.py).
 
 A gap test is only legal when its FORTRAN reference builds and runs: if
-the case itself fails to build as Fortran, "deepf2c fails" is a false
+the case itself fails to build as Fortran, "alforce fails" is a false
 positive (there is no reference to compare against), so the extraction
 must reject it.
 """
@@ -70,7 +70,7 @@ def test_verify_fails_accepts_diff(monkeypatch):
 
 
 def test_verify_fails_rejects_all_pass(monkeypatch, capsys):
-    """deepf2c PASSES ⇒ no gap reproduced — invalid."""
+    """alforce PASSES ⇒ no gap reproduced — invalid."""
     monkeypatch.setattr(verify.runner, 'run_all',
                         lambda *a, **k: [_mk(runner.PASS)])
     assert verify.verify_test_fails('t') is False

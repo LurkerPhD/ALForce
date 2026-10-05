@@ -1,10 +1,10 @@
 """Parsing for standard ``compile_commands.json`` files.
 
-The format is intentionally small: deepf2c only consumes the file list,
+The format is intentionally small: alforce only consumes the file list,
 the compiler identity, include paths, integer/real default widths, and the
 SAVE-related flag.  Everything else in a compiler command is ignored so a
 project can keep its normal CMake/Ninja export without duplicating a
-deepf2c-specific manifest.
+alforce-specific manifest.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ FORTRAN_EXTS = {'.f', '.f77', '.for', '.f90', '.f95', '.f03', '.f08',
 
 @dataclass
 class FileCompileFlags:
-    """Compiler flags relevant to deepf2c conversion for one file."""
+    """Compiler flags relevant to alforce conversion for one file."""
     compiler: str = "gfortran"
     int_width: int = 4
     real_width: int = 4

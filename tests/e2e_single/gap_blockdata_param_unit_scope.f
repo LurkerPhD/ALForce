@@ -8,7 +8,7 @@ C Fortran scopes a PARAMETER to its program unit (F2018 19.3.1): the
 C   BLOCK DATA unit's DATA I /K/ folds its own K = 5, while S keeps its
 C   own K = 99.  There is no cross-unit constant.
 C
-C deepf2c (before): the BLOCK DATA fold read the flat per-file PARAMETER
+C alforce (before): the BLOCK DATA fold read the flat per-file PARAMETER
 C   table, which is first-wins over the file's units - so the initializer
 C   took whichever unit happened to be scanned first (S's 99).  Reordering
 C   the program units in the file changed the emitted value.

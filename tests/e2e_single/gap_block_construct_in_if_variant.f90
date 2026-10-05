@@ -9,7 +9,7 @@
 ! would still drop this DO-body BLOCK (empty DO body → RESULT= 0).
 !
 ! Fortran:   PASS (prints RESULT= 3 — k is re-created per DO iteration)
-! deepf2c:   PASS with the root-cause fix (DO body keeps its BLOCK content)
+! alforce:   PASS with the root-cause fix (DO body keeps its BLOCK content)
 program gap_block_construct_in_if_variant
   implicit none
   integer :: res, i

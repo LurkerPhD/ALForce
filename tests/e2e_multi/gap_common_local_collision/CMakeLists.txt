@@ -3,7 +3,7 @@
 # /BLANK/ member must stay local — not be bound into the merged
 # COMMON storage.  main.f converts to C++; helper.f stays native.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.f helper.f)
 
@@ -16,7 +16,7 @@ set_target_properties(f2c_gap_common_local_collision_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline) ─────────────────────────────
-deepf2c_add_convert(gap_common_local_collision ${FORT_SRCS})
+alforce_add_convert(gap_common_local_collision ${FORT_SRCS})
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

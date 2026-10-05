@@ -1066,7 +1066,7 @@ both bounds resolve. The whole end-to-end repro follows.
 $ gfortran -o /tmp/r19/fortA /tmp/r19/p.f90 && /tmp/r19/fortA
    3.00000000               4            # pure Fortran: valid program
 $ python3 scripts_v2/run_pipeline.py --single /tmp/r19/projA/p.f90 -o /tmp/r19/outA -w /tmp/r19/wA --force
-Generated 1 file(s), 0 error(s), 2 output(s)      # deepf2c claims success
+Generated 1 file(s), 0 error(s), 2 output(s)      # alforce claims success
 $ cat /tmp/r19/outA/p.h
 struct t {
     f2c_r4 a[n];                                  # ← n out of scope in the header
@@ -1075,7 +1075,7 @@ $ cat /tmp/r19/outA/p.cpp
     t v;
     static f2c_i4 n = 4;
     v.a[(2 - 1)] = 3.0f;                          # ← use site indexes as an array
-$ g++ -std=c++17 -c -I/tmp/r19/outA -I/home/lurker/deepf2c/src /tmp/r19/outA/p.cpp
+$ g++ -std=c++17 -c -I/tmp/r19/outA -I/home/lurker/alforce/src /tmp/r19/outA/p.cpp
 /tmp/r19/outA/p.h:9:14: error: 'n' was not declared in this scope; did you mean 'yn'?
 /tmp/r19/outA/p.cpp:17:7: error: 'struct t' has no member named 'a'
 /tmp/r19/outA/p.cpp:18:22: error: 'struct t' has no member named 'a'
@@ -1169,7 +1169,7 @@ struct t {
 $ grep -n "v\.a" /tmp/r19/or2/r2.cpp
 15:    v.a[(2 - 1), (3 - 1)] = 1.0f;
 16:    f2c::write(6), v.a[(2 - 1), (3 - 1)];
-$ g++ -std=c++17 -fsyntax-only -I/tmp/r19/or2 -I/home/lurker/deepf2c/src /tmp/r19/or2/r2.cpp
+$ g++ -std=c++17 -fsyntax-only -I/tmp/r19/or2 -I/home/lurker/alforce/src /tmp/r19/or2/r2.cpp
 r2.cpp:15:27: error: incompatible types in assignment of ‘float’ to ‘f2c_r4 [3]’ {aka ‘float [3]’}
 ```
 
@@ -1267,7 +1267,7 @@ inspected and are best-effort parse/fold fallbacks (`(ValueError, TypeError)` ar
 
 ```
 $ python3 -c "import src.type_mapping"
-  File "/home/lurker/deepf2c/src/cpp_ir/expressions.py", line 20, in <module>
+  File "/home/lurker/alforce/src/cpp_ir/expressions.py", line 20, in <module>
     from src.type_mapping import as_logical_fn_name, range_type_name
 ImportError: cannot import name 'as_logical_fn_name' from partially initialized module
 'src.type_mapping' (most likely due to a circular import)
@@ -1952,7 +1952,7 @@ k  = shared_a(x)      ! gfortran: __a_m_MOD_shared
 k2 = shared_b(x)      ! gfortran: __b_m_MOD_shared   (nm -u 实证)
 ```
 
-实测 deepf2c 的输出:
+实测 alforce 的输出:
 
 ```
 k  = F2C_ABI_MODULE(b_m, shared)(f2c_arg(x));
@@ -4149,7 +4149,7 @@ open-time/INQUIRE 一次性路径仍比较字符串（本应如此）。
 ### 起因（用户指令）
 
 > 「直接取消清零完全行吗，fortran 编译器怎么做我们就怎么做。UB 行为不管」
-> 「所以我们的 deepf2c 应该依靠是否有 -finit-local-zero 来判断是否自动 setZero」
+> 「所以我们的 alforce 应该依靠是否有 -finit-local-zero 来判断是否自动 setZero」
 > 「这个 -finit-local-zero 应该是影响代码生成而不是 runtime。有这个参数的局部变量声明即赋值」
 > 「和 -fno-automatic 做一样的流程处理」
 
@@ -4157,7 +4157,7 @@ open-time/INQUIRE 一次性路径仍比较字符串（本应如此）。
 
 gfortran **默认不清零局部变量**；`-finit-local-zero` 是**选择性开启**的代码生成
 开关（Code-Gen Options）：开了才把 INTEGER/REAL/COMPLEX 置零、LOGICAL 置 false、
-CHARACTER 置空字节。deepf2c 此前在**每个** owning `arr` 构造函数里无条件
+CHARACTER 置空字节。alforce 此前在**每个** owning `arr` 构造函数里无条件
 `setZero()`（g++ 降成 `calloc`），代价 **1.23B 指令/deck**，而参考 Fortran 在同为
 3,956,041 次分配下只花 **0.18B**。
 
@@ -4199,7 +4199,7 @@ Fortran 与 C++ 同为 UB —— 485 个 deck 逐字节比对无差异。
 e2e（`tests/cmake`）无需映射：其参考 Fortran **保留** `-finit-local-zero`，
 转换侧同时加 `--finit-local-zero`，保持"参考二进制与它的 C++ 侧构建在同一组 flag 下"。
 顺带修掉一个潜伏陷阱：configure 指纹只覆盖 cmake **argv**，而 Fortran flags 住在
-`tests/cmake/deepf2c_test.cmake` 里，且 `CMAKE_SUPPRESS_REGENERATION=ON` 让 ninja
+`tests/cmake/alforce_test.cmake` 里，且 `CMAKE_SUPPRESS_REGENERATION=ON` 让 ninja
 永远不察觉该文件的编辑 —— 热构建目录会静默沿用旧 flags（正是当初为
 `-fdefault-double-8` 加 argv 指纹要防的那类失败）。指纹现在携带 cmake 源文件内容摘要。
 
@@ -4481,7 +4481,7 @@ gfortran 的两个 flag 是**正交**开关,实测(gfortran 13.3.0):
 即 **`-finit-local-zero` 根本不碰派生类型**,那是 `-finit-derived` 的事。
 探针自带对照:若 `-finit-derived` 也改不动同一份汇编,则断言是空的。
 
-deepf2c 的 `zero_init` 标记此前只看"owning 数组 + 有 extent",于是
+alforce 的 `zero_init` 标记此前只看"owning 数组 + 有 extent",于是
 `type(t) :: arr(3)` 被发射成 `f2c::arr<t> arr({3}, t{})` ——
 C++ 侧读到 0,而参考实现读到栈上的原值。**这是既存缺陷**(存在于 `all_pass`),
 e2e / 门禁 / 树 diff 三道都抓不到:它只在**读未定义局部**时才显形,
@@ -4693,11 +4693,11 @@ BINARY_NAME 兜底(本轮已修)、`gitguard.CRITICAL_PATHS` 的
 >  lapack 作为新语料,地位一样,所有流程、基础设施一视同仁。但
 >  `find_bad_apples.py --all-cpp --mode release -c f2c_lapack.json` 可能还有问题,
 >  这个问题可能是流程上的,不能通过 edd 自己解决。你是监控者,运行它,如果正确
->  工作就不要干扰,如果出问题且不是 deepf2c 的问题而是流程 bug,从最高层修改。」
+>  工作就不要干扰,如果出问题且不是 alforce 的问题而是流程 bug,从最高层修改。」
 > 「compile_commands.json 很重要,正好修复所有暴露的问题」
 
 R32 修完 origin 生成后,`find_bad_apples -c f2c_lapack.json` 仍有问题。本轮
-以"外部监控者"身份跑它,观察到两个**流程层**缺陷(非 deepf2c 转换器问题)。
+以"外部监控者"身份跑它,观察到两个**流程层**缺陷(非 alforce 转换器问题)。
 
 ### 缺陷 A —— step1_discover 每个文件重解析整个 compile_commands.json
 

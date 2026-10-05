@@ -1,11 +1,11 @@
 # gap_mapfns_entry — FUNCTION with ENTRY points (bit operations)
 # Extracted from benchmarks/NASTRAN-95/source/mis/mapfns.f
 #
-# Gap: deepf2c generates the main FUNCTION body but loses all ENTRY
+# Gap: alforce generates the main FUNCTION body but loses all ENTRY
 # implementations — they are not converted to standalone C++ functions,
 # making them unreachable from external callers.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS gap_mapfns_entry.f mapfns_lib.f gp4sp.f)
 
@@ -17,7 +17,7 @@ set_target_properties(f2c_gap_mapfns_entry_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline) ─────────────────────────────
-deepf2c_add_convert(gap_mapfns_entry ${FORT_SRCS})
+alforce_add_convert(gap_mapfns_entry ${FORT_SRCS})
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

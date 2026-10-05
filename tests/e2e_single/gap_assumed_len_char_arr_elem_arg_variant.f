@@ -8,7 +8,7 @@
 ! own runtime length (Fortran LEN(JCARD(J+1))) is correct.
 !
 ! Fortran:   PASS (callee sees LEN = 8 and parses each field)
-! deepf2c:   DIFF without the fix (hidden length 0 -> CALLEE LEN= 0,
+! alforce:   DIFF without the fix (hidden length 0 -> CALLEE LEN= 0,
 !            parse yields -1)
       PROGRAM GAP_ASSUMED_LEN_CHAR_ARR_ELEM_ARG_VARIANT
       IMPLICIT NONE

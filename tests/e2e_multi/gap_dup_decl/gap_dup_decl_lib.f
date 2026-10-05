@@ -14,7 +14,7 @@ C            vs previous 'f2c_integer cstm'
 C     Category: #6 变量/函数名冲突 (~200 occurrences)
 C
 C     ifort/gfortran: OK
-C     deepf2c:        FAIL (conflicting declaration)
+C     alforce:        FAIL (conflicting declaration)
 C
       INTEGER CSTM, DUMMY
       COMMON /A / CSTM

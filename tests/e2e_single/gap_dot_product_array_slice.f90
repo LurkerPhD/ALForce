@@ -2,12 +2,12 @@
       ! Source: benchmarks/MYSTRAN/Source/LK1/LINK1/LINK0.f90 (line 606)
       ! Production cycle: LINK1/LINK0.f90   Failure: BUILD_FAIL
       ! GRID_SNORM(BGRID,:) = RSNORM(I,:) / SQRT(DOT_PRODUCT(RSNORM(I,:), RSNORM(I,:)))
-      ! deepf2c lowers DOT_PRODUCT(RSNORM(I,:), RSNORM(I,:)) to
+      ! alforce lowers DOT_PRODUCT(RSNORM(I,:), RSNORM(I,:)) to
       !   f2c::dot_product(rsnorm.slice({i,i},{0,0}), rsnorm.slice({i,i},{0,0}))
       ! but runtime f2c::dot_product only accepts const arr<T,N>&, not
       ! fortran_array<T,2>::slice_view<2> -> C++ compile error (BUILD_FAIL).
       ! Fortran:  passes (gfortran/ifort, i4/i8)
-      ! deepf2c:  C++ build FAIL
+      ! alforce:  C++ build FAIL
       implicit none
       real(kind=8), allocatable :: rsnorm(:,:), grid_snorm(:,:)
       integer :: i

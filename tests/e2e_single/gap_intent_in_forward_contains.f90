@@ -12,7 +12,7 @@
 ! const-safe f2c_arg adapter; the contains/lambda scope path does not.
 !
 ! Fortran:   PASS (compiles and runs, prints M = 3)
-! deepf2c:   FAIL (generated C++ fails to compile: const void* -> void*)
+! alforce:   FAIL (generated C++ fails to compile: const void* -> void*)
       PROGRAM GAP_INTENT_IN_FWD_CONTAINS
       IMPLICIT NONE
       INTEGER :: N

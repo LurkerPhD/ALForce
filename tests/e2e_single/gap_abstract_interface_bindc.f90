@@ -6,7 +6,7 @@
 ! BIND(C, NAME='time') ... END FUNCTION C_TIME; T = INT(C_TIME(C_NULL_PTR))).
 !
 ! Fortran:   PASS (prints PASS)
-! deepf2c:   FAIL (H008: untyped HirFunctionCall 'c_time')
+! alforce:   FAIL (H008: untyped HirFunctionCall 'c_time')
 program gap_abstract_interface_bindc
   use, intrinsic :: iso_c_binding, only: c_ptr, c_null_ptr, c_int
   implicit none

@@ -14,7 +14,7 @@ C so literals/expressions get CppAddrOf instead of f2c_arg / fstring.
 C The IF-branch twin ('N') is classified correctly.
 C
 C Fortran:  PASS (prints PASS)
-C deepf2c:  BUILD_FAIL (&"U" on the ELSE IF call)
+C alforce:  BUILD_FAIL (&"U" on the ELSE IF call)
       SUBROUTINE SOLVE(TRANS, N, X)
       CHARACTER*1 TRANS
       INTEGER N

@@ -5,7 +5,7 @@ C Pattern: Two separate IF-blocks each call FOO_ENTRY.
 C          Inline extern emitted only in first block, scoped to {}.
 C          Second block cannot see it → compile error.
 C
-C ifort: OK / deepf2c: FAIL (foo_entry_ not declared in 2nd IF block)
+C ifort: OK / alforce: FAIL (foo_entry_ not declared in 2nd IF block)
       SUBROUTINE GAP_ENTRY_CALL(DEBUG)
       LOGICAL DEBUG
       IF (DEBUG) THEN

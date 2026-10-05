@@ -21,7 +21,7 @@
 ! struct-member array to f2c::sum is a separate lowering gap.
 !
 ! Fortran: PASS
-! deepf2c: FAIL before the fix (scalar member; v%a(i) does not compile)
+! alforce: FAIL before the fix (scalar member; v%a(i) does not compile)
 !
 ! F14 in docs/phase1_module_survey.md.
 module gap_sym_bound_mod

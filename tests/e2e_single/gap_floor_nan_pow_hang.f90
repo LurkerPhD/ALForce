@@ -13,7 +13,7 @@ PROGRAM gap_floor_nan_pow_hang
   ! integer kind): under gfortran FLOOR(LOG10(NaN)) converts to the largest
   ! integer (and under ifort to the smallest), and in both compilers
   ! 10.0D0**(-E10) is computed safely so the |E10| >= 100 fallback branch is
-  ! reached and the routine returns.  deepf2c lowers FLOOR to
+  ! reached and the routine returns.  alforce lowers FLOOR to
   ! static_cast<int>(std::floor(x)), which yields the minimum integer for NaN;
   ! -(INT_MIN) overflows back to INT_MIN and the generated binary-
   ! exponentiation loop (while (n) { x=x*x; n >>= 1; }) never terminates ->

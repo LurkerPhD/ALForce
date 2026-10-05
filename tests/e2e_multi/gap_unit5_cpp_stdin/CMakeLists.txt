@@ -8,7 +8,7 @@
 #   main.f     — Fortran PROGRAM, NOT converted (like nastran.f90)
 #   readcard.f — converted to C++ (like semint/nascar/xread/ffread)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.f readcard.f)
 
@@ -20,7 +20,7 @@ set_target_properties(f2c_gap_unit5_cpp_stdin_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (f2c_convert.txt selects readcard.f only) ──
-deepf2c_add_convert(gap_unit5_cpp_stdin main.f readcard.f)
+alforce_add_convert(gap_unit5_cpp_stdin main.f readcard.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

@@ -1,7 +1,7 @@
 C gap_a42a8_3.f — Source: benchmarks/NASTRAN-95/source/mis/a42a8.f
 C Production cycle: mis/a42a8   Failure: BUILD_FAIL (final bin/nastran link)
 C Fortran:   passes (compiles and runs, exit 0)
-C deepf2c:   fails (generated C++ does not LINK — relocation truncated)
+C alforce:   fails (generated C++ does not LINK — relocation truncated)
 C
 C Root cause: cross-unit COMMON member sizing.  A unit declares
 C /ZZZZZZ/ IZ(n) with a huge dimension, so the GLOBAL symbol IZ has

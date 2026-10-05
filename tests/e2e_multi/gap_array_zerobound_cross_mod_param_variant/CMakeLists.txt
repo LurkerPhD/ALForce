@@ -12,9 +12,9 @@
 # missing/zero init).
 #
 # Fortran:   PASS (prints PASS)
-# deepf2c:   PASS after fix (16-element AA/BB with correct values)
+# alforce:   PASS after fix (16-element AA/BB with correct values)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS kind_mod.f90 const_mod.f90 user_mod.f90)
 
@@ -28,7 +28,7 @@ set_target_properties(f2c_gap_array_zerobound_cross_mod_param_variant_${FC_COMPI
 add_dependencies(all_fortran f2c_gap_array_zerobound_cross_mod_param_variant_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — all three files → C++) ────────
-deepf2c_add_convert(gap_array_zerobound_cross_mod_param_variant kind_mod.f90 const_mod.f90 user_mod.f90)
+alforce_add_convert(gap_array_zerobound_cross_mod_param_variant kind_mod.f90 const_mod.f90 user_mod.f90)
 
 # ── 3) C++ executable (all three converted) ─────────────────────
 set(GENERATED_CPP

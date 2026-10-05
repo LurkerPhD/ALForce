@@ -1,7 +1,7 @@
 C gap_wh_com12_5.f — Source: benchmarks/NASTRAN-95/source/mis/com12.f
 C Prod cycle: com12  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   PASS (bug was fixed between prod cycle and this test)
+C alforce:   PASS (bug was fixed between prod cycle and this test)
 C
 C Pattern: SUBROUTINE with DOUBLE PRECISION DX(12), ENTRY sharing
 C trailing body. DO 2300 loop with IF/GOTO to 2095/2061 branches.

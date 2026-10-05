@@ -4,7 +4,7 @@
 ! dummy (NTERMS) — the same shape as MATADD_SSS's J_C(NTERM_C).  With
 ! -fcheck=point (part of MYSTRAN's -fcheck=all), gfortran checks the
 ! actual argument's allocation state at the call site: with the
-! deepf2c-converted GAP_ALLOC_CRS, J_CRS stays unallocated (resize(0) is
+! alforce-converted GAP_ALLOC_CRS, J_CRS stays unallocated (resize(0) is
 ! a no-op failure), so this call aborts with
 !   "Allocatable actual argument 'j_crs' is not allocated"
 ! — the exact runtime error SPARSE_MGG.f90 hits in the MYSTRAN mixed build

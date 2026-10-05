@@ -1,6 +1,6 @@
 ! gap_module_var_param_init_use_const_variant — module variables whose
 ! initializers reference PARAMETER constants imported via USE from another
-! file's module (see const_mod.f90 for the full intent).  deepf2c must fold
+! file's module (see const_mod.f90 for the full intent).  alforce must fold
 ! the imported constants so the variables start at their Fortran initial
 ! values, not zero.
       MODULE GAPVARX

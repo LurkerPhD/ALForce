@@ -16,9 +16,9 @@
 # arr::operator=，不是 JAC3D 的报错 → 单文件测试无法精确复现，必须多文件。
 #
 # Fortran:   PASS (prints PASS)
-# deepf2c:   FAIL (BUILD_FAIL — matmul 无 slice_view 重载)
+# alforce:   FAIL (BUILD_FAIL — matmul 无 slice_view 重载)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS mod.f90 main.f90)
 
@@ -55,7 +55,7 @@ set_target_properties(f2c_gap_matmul_slice_view_${FC_COMPILER} PROPERTIES
 
 # ── 2) Convert target (pipeline — both mod.f90 and main.f90 so the
 #       cross-file module-array reference reproduces) ──────────
-deepf2c_add_convert(gap_matmul_slice_view mod.f90 main.f90)
+alforce_add_convert(gap_matmul_slice_view mod.f90 main.f90)
 
 # ── 3) C++ executable: native-Fortran mod.f90 + converted main.cpp.
 #       mod.cpp is NOT linked (its strong __gap_mm_mod_MOD_xel

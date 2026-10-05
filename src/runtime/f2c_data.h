@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-// deepf2c runtime — DATA statement initialization helper
+// alforce runtime — DATA statement initialization helper
 //
 // Fortran DATA: compile-time initialization, executed once before
 // any executable statements. Variables retain values across calls.

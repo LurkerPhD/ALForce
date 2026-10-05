@@ -10,12 +10,12 @@ C       0x20202020 空格), 导致 mesage_ 中 msg(1, n) 越界写 SIGSEGV.
 C
 C 本案例: BLOCK DATA 含两个 COMMON /BLKA/ (IA,JA) 与 /BLKB/ (KB(100)).
 C   正确行为: IA/JA 初始化进 BLKA, KB 初始化进 BLKB.
-C   当前 deepf2c 行为: 全部 DATA 以 BLKB 为基址写入 — IA 写 blkb_+0,
+C   当前 alforce 行为: 全部 DATA 以 BLKB 为基址写入 — IA 写 blkb_+0,
 C   JA 写 blkb_+4, KB 写 blkb_+8..+404 (越界 4 字节), BLKA 从未被初始化.
 C   → Fortran 输出 "1 2 7 7 7", C++ 输出 "0 0 1 2 7" (DIFF) 且越界写.
 C
 C Fortran:   通过 (编译并运行, 输出 1 2 7 7 7)
-C deepf2c:   失败 (生成的 BLOCK DATA constructor 以错误 COMMON 基址写 DATA)
+C alforce:   失败 (生成的 BLOCK DATA constructor 以错误 COMMON 基址写 DATA)
       BLOCK DATA BLKD
       COMMON /BLKA/ IA, JA
       COMMON /BLKB/ KB(100)

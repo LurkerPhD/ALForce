@@ -1,4 +1,4 @@
-# ROADMAP.md — deepf2c 优化管线开发路线图
+# ROADMAP.md — alforce 优化管线开发路线图
 
 ## 概览
 
@@ -148,7 +148,7 @@ scripts_v2/run_pipeline.py  # +--O1 标志
 ## 决策记录
 
 1. O1 **不构造 CFG** — 所有变换是 AST 级别等价替换
-2. O1 **不修改 deepf2c 核心代码** — S1-S4 和 S6 原文件不动
+2. O1 **不修改 alforce 核心代码** — S1-S4 和 S6 原文件不动
 3. O1c 是 S6 的独立拷贝，避免影响 `-O0` 稳定性
 4. All-or-nothing 升级由 O1a 集中决策
 5. 算术 IF 在 O1 中保留 GOTO，仅改进可读性结构

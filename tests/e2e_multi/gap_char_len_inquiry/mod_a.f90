@@ -8,7 +8,7 @@
 !             21 diffs — STRESS output 8th column is SXYMAX instead of VONMISES)
 !
 ! Fortran:   PASS (STRE_OPT == 'VONMISES' is .TRUE. → prints 'Y')
-! deepf2c:   FAIL (DIFF — generated C++ prints 'N')
+! alforce:   FAIL (DIFF — generated C++ prints 'N')
 !
 ! Root cause: for native (unconverted) modules, ModuleUsePass._scan_module_file
 ! maps the declared type with the parser's raw length (0 for a LEN(sym)

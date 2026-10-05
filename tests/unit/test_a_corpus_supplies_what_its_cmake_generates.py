@@ -10,7 +10,7 @@ sources nor ordinary build products:
   width macros prepended, which ``submodules/metis_patches/CMakeLists.txt``
   writes (2 sources include it).
 
-deepf2c's flat build compiles the same sources with the same include paths
+alforce's flat build compiles the same sources with the same include paths
 but runs NONE of that configuration, so those paths point at directories
 nothing creates.  Measured from a wiped tree: ``fatal error: metis.h``, then
 ``fatal error: superlu_config.h`` once metis.h was placed.

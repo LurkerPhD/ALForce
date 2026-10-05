@@ -1,5 +1,5 @@
 # gap_module_alloc_array_assign_fill — USE 导入的模块 ALLOCATABLE 数组做整数组
-# 赋值（rhs 为数组）时，deepf2c 把 `me = arr` 无条件 lower 成 `me.fill(arr)`；
+# 赋值（rhs 为数组）时，alforce 把 `me = arr` 无条件 lower 成 `me.fill(arr)`；
 # fill() 只接受标量，传入 f2c::arr 无法编译 → g++ BUILD_FAIL。
 #
 # Source: benchmarks/MYSTRAN/Source/LK4/LINK4.f90
@@ -19,10 +19,10 @@
 # where stmt_hir._lower_module_array_whole_assign lowers the whole-array
 # assignment to `.fill(val)` regardless of whether val is a scalar.
 #
-# deepf2c:   FAIL (BUILD_FAIL — cannot convert 'f2c::arr<int, 1>' to 'const int&')
+# alforce:   FAIL (BUILD_FAIL — cannot convert 'f2c::arr<int, 1>' to 'const int&')
 # Fortran:   PASS (prints PASS)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.f90 sub.f90 gap_kll_mod.f90)
 
@@ -37,7 +37,7 @@ add_dependencies(all_fortran f2c_gap_module_alloc_array_assign_fill_${FC_COMPILE
 
 # ── 2) Convert target (pipeline — all 3 files, so ModuleUsePass can
 #       resolve the module-array types; only sub.f90 is linked as C++) ──
-deepf2c_add_convert(gap_module_alloc_array_assign_fill ${FORT_SRCS})
+alforce_add_convert(gap_module_alloc_array_assign_fill ${FORT_SRCS})
 
 # ── 3) C++ executable (main.f90 + mod.f90 native, sub.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

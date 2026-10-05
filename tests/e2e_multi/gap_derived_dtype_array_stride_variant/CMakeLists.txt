@@ -10,9 +10,9 @@
 # uses the descriptor's recorded span (gfortran 440 vs C++ sizeof 296).
 #
 # Fortran:   PASS (prints PASS)
-# deepf2c:   PASS only with the span-correct variadic index path.
+# alforce:   PASS only with the span-correct variadic index path.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS gap_dtype_arr_var_mod.f90 gap_dtype_arr_var_sub.f90 gap_dtype_arr_var_main.f90)
 
@@ -26,7 +26,7 @@ set_target_properties(f2c_gap_derived_dtype_array_stride_variant_${FC_COMPILER} 
 add_dependencies(all_fortran f2c_gap_derived_dtype_array_stride_variant_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — all 3 files) ─────────────────
-deepf2c_add_convert(gap_derived_dtype_array_stride_variant ${FORT_SRCS})
+alforce_add_convert(gap_derived_dtype_array_stride_variant ${FORT_SRCS})
 
 # ── 3) C++ executable (module + main native, SET_ARR2 converted) ──
 set(GENERATED_CPP "${GEN_DIR}/gap_dtype_arr_var_sub.cpp")

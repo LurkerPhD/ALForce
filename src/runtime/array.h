@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-// deepf2c runtime — Array Descriptors (1D, 2D, 3D)
+// alforce runtime — Array Descriptors (1D, 2D, 3D)
 // All operators expanded inline. Auto-generated for correctness.
 // ═══════════════════════════════════════════════════════════════
 #pragma once

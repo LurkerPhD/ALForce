@@ -9,10 +9,10 @@
 # declaration → BUILD_FAIL, mirroring EIG_LANCZOS_ARPACK.cpp referencing NDOFL
 # (from SCONTR) in its OFF_DIAG(NDOFL-1) extent while DIAG(NDOFL) is mangled.
 #
-# deepf2c:   FAIL (build: 'n' was not declared in this scope)
+# alforce:   FAIL (build: 'n' was not declared in this scope)
 # Fortran:   PASS (prints 30 and 200)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -26,7 +26,7 @@ set_target_properties(f2c_gap_automatic_array_module_bound_2_${FC_COMPILER} PROP
 add_dependencies(all_fortran f2c_gap_automatic_array_module_bound_2_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub.f90 → C++) ──────────
-deepf2c_add_convert(gap_automatic_array_module_bound_2 sub.f90)
+alforce_add_convert(gap_automatic_array_module_bound_2 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 # mod.f90 is compiled into both targets → each writes its own .mod, so the

@@ -1,7 +1,7 @@
 C gap_wh_mpy4t.f — Source: benchmarks/NASTRAN-95/source/mis/mpy4t.f
 C Siege cycle: mpy4t  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL)
+C alforce:   FAIL (BUILD_FAIL)
 C
 C DBLE(DZ(K)) where DZ is DOUBLE PRECISION array and K is an index.
 C The argument is an ArrayRef of f2c_r8, not Identifier.

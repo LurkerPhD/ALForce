@@ -8,7 +8,7 @@
 !       SUBROUTINE BD_TEMP ( CARD, ... )     ! CARD is CHARACTER(LEN=*)
 !       ...
 !       WRITE(L1K) CARD
-!   deepf2c lowers the WRITE to
+!   alforce lowers the WRITE to
 !       f2c::write(l1k).unformatted(), card;
 !   where card is a fstring_view (the CHARACTER*(*) dummy).  In
 !   src/runtime/write.h the unformatted operator,(T) path falls into the
@@ -27,7 +27,7 @@
 ! 16-byte fstring_view object, so the read-back mismatches (or errors).
 !
 ! Fortran:  OK (compiles and runs; write/read roundtrip is consistent)
-! deepf2c:  FAIL (DIFF — unformatted write of a CHARACTER*(*) arg
+! alforce:  FAIL (DIFF — unformatted write of a CHARACTER*(*) arg
 !            writes the fstring_view object, not the string content)
 program gap_unf_write_charstar_arg
   implicit none

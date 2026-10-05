@@ -3,7 +3,7 @@
 
 The test project declares an entry JSON (f2c_project.json) whose ``protocol``
 is a compile-database superset.  Each source file gets its own command line in
-the protocol's ``compilation`` array, and deepf2c must honour the flags that
+the protocol's ``compilation`` array, and alforce must honour the flags that
 affect its conversion:
 
   * -fdefault-integer-8 / -fdefault-integer-4
@@ -34,7 +34,7 @@ def parse_commands(test_dir: Path) -> list[dict]:
 
     The protocol is a compile-database SUPERSET, so its ``compilation`` array
     is exactly the standard format — the same file serves both the Fortran
-    reference build below and deepf2c, which is the point of there being one
+    reference build below and alforce, which is the point of there being one
     description of the corpus.
     """
     raw = json.loads(
@@ -141,7 +141,7 @@ def run_exe(exe: Path) -> str:
     return proc.stdout
 
 
-def convert_with_deepf2c(test_dir: Path, build_dir: Path,
+def convert_with_alforce(test_dir: Path, build_dir: Path,
                          proj_root: Path) -> Path:
     """Convert through the checked-in entry JSON."""
     work = build_dir / "gen" / "gap_compile_commands_per_file" / "f2c"
@@ -164,7 +164,7 @@ def convert_with_deepf2c(test_dir: Path, build_dir: Path,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if proc.returncode != 0:
         raise RuntimeError(
-            "deepf2c conversion failed:\n"
+            "alforce conversion failed:\n"
             + "\n".join(proc.stdout.splitlines()[-30:]))
     return project_copy / "cpp_candidates"
 
@@ -199,7 +199,7 @@ def main() -> None:
     try:
         ref = build_reference(test_dir, build_dir, args.fc)
         expected = run_exe(ref)
-        output = convert_with_deepf2c(test_dir, build_dir, proj_root)
+        output = convert_with_alforce(test_dir, build_dir, proj_root)
         cpp = build_cpp(output, build_dir, proj_root)
         actual = run_exe(cpp)
     except Exception as e:

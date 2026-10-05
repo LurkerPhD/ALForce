@@ -1,7 +1,7 @@
 # gap_pexit — cross-file EXTERNAL LINK type conflict (ENTRY pattern)
 # Source: benchmarks/NASTRAN-95/source/mis/pexit.f, benchmarks/NASTRAN-95/source/mds/dummy.f
 #
-# Gap: deepf2c emits "extern void link_(...)" at file scope for EXTERNAL LINK
+# Gap: alforce emits "extern void link_(...)" at file scope for EXTERNAL LINK
 # called as CALL LINK(-1, NOSBE, 1) inside an IF block. But LINK is an ENTRY
 # point in subroutine DUMMY, and gap_func.h declares "f2c_integer link_(...)".
 # The result is a conflicting declaration compile error.
@@ -11,7 +11,7 @@
 # Root cause 2: _func_ret_types doesn't contain ENTRY point return types, so
 #   the Phase 1 EXTERNAL code defaults to "void" instead of "f2c_integer".
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f gap_call.f gap_func.f)
 
@@ -23,7 +23,7 @@ set_target_properties(f2c_gap_pexit_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline — both files for cross-file context) ─
-deepf2c_add_convert(gap_pexit gap_func.f gap_call.f)
+alforce_add_convert(gap_pexit gap_func.f gap_call.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

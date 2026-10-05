@@ -4,7 +4,7 @@
 # (range at index 0), plus a scalar-broadcast re-assertion.  A proxy fix that
 # special-cases "column slice" would fail this variant.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -19,7 +19,7 @@ add_dependencies(all_fortran f2c_gap_module_1d_slice_lhs_col_rhs_variant_${FC_CO
 
 # ── 2) Convert target (pipeline — mod.f90 for type resolution only,
 #        sub.f90 → C++) ───────────────────────────────────────
-deepf2c_add_convert(gap_module_1d_slice_lhs_col_rhs_variant mod.f90 sub.f90)
+alforce_add_convert(gap_module_1d_slice_lhs_col_rhs_variant mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

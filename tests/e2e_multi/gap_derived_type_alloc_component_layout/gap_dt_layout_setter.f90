@@ -11,7 +11,7 @@
 !                   middle of the native MODE_NUM descriptor and the
 !                   native reader still sees the default 0.
 !
-! This file is the one deepf2c converts to C++ in the mixed build; the
+! This file is the one alforce converts to C++ in the mixed build; the
 ! module and the main program stay native Fortran (same split as MYSTRAN:
 ! ALLOCATE_MODEL_STUF.f90 / LINK4.f90 native, LOADC.f03 converted).
 

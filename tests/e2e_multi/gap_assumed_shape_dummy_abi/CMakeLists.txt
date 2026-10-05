@@ -5,7 +5,7 @@
 # stem, CRASHED Benchmark/plate_01.DAT): SURFACE_FIT.cpp (converted) calls the
 # still-native-Fortran LSQ_MYSTRAN module subroutines INCLUD/REGCF, whose
 # dummies XROW/BETA are assumed-shape arrays.  gfortran passes assumed-shape
-# arrays to module procedures by CFI descriptor; deepf2c's generated code
+# arrays to module procedures by CFI descriptor; alforce's generated code
 # passes a raw data pointer + extent int instead -> SIGSEGV inside
 # __lsq_mystran_MOD_includ (verified via gdb on the real plate_01 run).
 #
@@ -20,9 +20,9 @@
 # identical in shape to the real SURFACE_FIT.cpp call.
 #
 # Fortran:   PASS (all 4 configs; prints GAP_SELFCHECK_PASS)
-# deepf2c:   FAIL (C++ runtime error: SIGSEGV in __lsq_min_MOD_includ)
+# alforce:   FAIL (C++ runtime error: SIGSEGV in __lsq_min_MOD_includ)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 fit_data.f90 lsq_mod.f90)
 
@@ -40,7 +40,7 @@ add_dependencies(all_fortran f2c_gap_assumed_shape_dummy_abi_${FC_COMPILER})
 # the pipeline resolves the module procedures (same trick as
 # gap_char_array_descriptor_abi).  lsq_mod.f90 is compiled natively Fortran in
 # the C++ executable below, like LSQ_MYSTRAN in the real mixed build.
-deepf2c_add_convert(gap_assumed_shape_dummy_abi ${FORT_SRCS})
+alforce_add_convert(gap_assumed_shape_dummy_abi ${FORT_SRCS})
 
 # ── 3) C++ executable (driver.f90 + lsq_mod.f90 native Fortran, fit_data.cpp C++) ──
 # lsq_mod.f90 is compiled into both targets → each writes its own .mod, so the

@@ -72,7 +72,7 @@ def _write_gen_snapshot(cpp_candidates: Path) -> None:
 def run(ctx, reset: bool = False, force: bool = False,
         targets: list[str] | None = None,
         timeout: int | None = None, explicit: bool = False) -> None:
-    """Scan sources, generate f2c_state.json, run the deepf2c pipeline.
+    """Scan sources, generate f2c_state.json, run the alforce pipeline.
 
     When *explicit* is True (user passed the f2c action), the pipeline
     always runs, ignoring the ``_pipeline_done`` sentinel.

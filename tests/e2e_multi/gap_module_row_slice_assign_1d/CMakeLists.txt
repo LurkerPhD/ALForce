@@ -1,13 +1,13 @@
 # gap_module_row_slice_assign_1d — USE-imported external-module 2D array row
 # slice assigned to a local 1D array:
 #   NORMAL = GRID_SNORM(BGRID(GP),:)
-# deepf2c lowers this to `normal = grid_snorm.slice(bgrid(gp), range{0,0})`
+# alforce lowers this to `normal = grid_snorm.slice(bgrid(gp), range{0,0})`
 # (fortran_array slice_view<1>), but f2c::arr<double,1>::operator= only
 # accepts scalars/arrays → the slice_view cannot be converted to double in
 # assignment → BUILD_FAIL, mirroring MITC_INITIALIZE.cpp's compile error
 # (sub.f90 converted; mod.f90 + driver.f90 stay native Fortran).
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -21,7 +21,7 @@ set_target_properties(f2c_gap_module_row_slice_assign_1d_${FC_COMPILER} PROPERTI
 add_dependencies(all_fortran f2c_gap_module_row_slice_assign_1d_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub.f90 → C++) ──────────
-deepf2c_add_convert(gap_module_row_slice_assign_1d sub.f90)
+alforce_add_convert(gap_module_row_slice_assign_1d sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

@@ -10,7 +10,7 @@ C     Error: expected primary-expression before 'int'
 C     Category: #3 语法错误（控制流转换）
 C
 C     ifort/gfortran: OK
-C     deepf2c:        FAIL (keyword collision)
+C     alforce:        FAIL (keyword collision)
 C
       INTEGER INT(3), J
       INT(1) = 10

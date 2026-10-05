@@ -9,7 +9,7 @@ C   对应 GP_FORCE_BALANCE_PROC 中 OUTPUT2_WRITE_OGF 调用 WRITE_OGF3
 C   产生的错误: 'write_ogf3_' was not declared in this scope。
 C
 C Fortran:   通过 (编译并运行, 输出 "B CALLED 1" / "B CALLED 2")
-C deepf2c:   失败 (BUILD_FAIL — 生成的 C++ 中内部子程序互调被
+C alforce:   失败 (BUILD_FAIL — 生成的 C++ 中内部子程序互调被
 C             当作外部调用, b_ 未声明)
       SUBROUTINE OUTER
       INTEGER :: N

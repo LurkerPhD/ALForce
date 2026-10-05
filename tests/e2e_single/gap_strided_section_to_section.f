@@ -6,7 +6,7 @@ C
 C         A(1:7:2) = A(2:8:2)
 C
 C     is a well-defined array assignment (three elements each side, same
-C     shape).  deepf2c lowers the strided LEFT-hand side as a destination
+C     shape).  alforce lowers the strided LEFT-hand side as a destination
 C     loop over the section's element positions, but then has to write the
 C     RIGHT-hand side as a single element of that loop — and the RHS is
 C     itself a strided section, so the emitted statement assigns a

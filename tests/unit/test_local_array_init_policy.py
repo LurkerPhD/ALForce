@@ -1,9 +1,9 @@
 """Local-array initialization must follow the reference build's
--finit-local-zero flag, not deepf2c's own policy.
+-finit-local-zero flag, not alforce's own policy.
 
 R28-7.  gfortran does NOT zero local arrays by default: -finit-local-zero
 is an opt-in code-generation flag (gfortran manual, Code-Gen Options), and
-with it off a local array is plain uninitialized memory.  deepf2c instead
+with it off a local array is plain uninitialized memory.  alforce instead
 zero-filled every owning arr constructor (setZero, which g++ lowers to
 calloc), paying 1.23B instructions per deck where the Fortran reference
 pays 0.18B for the identical 3,956,041 allocation calls.
@@ -11,7 +11,7 @@ pays 0.18B for the identical 3,956,041 allocation calls.
 The rule this implements (user directive, 2026-09-14): a flag that changes
 gfortran's code generation (-fno-automatic, -finit-local-zero) must change
 ours the same way — through the same code path, with the declaration
-becoming the assignment.  deepf2c does not defend what the Fortran
+becoming the assignment.  alforce does not defend what the Fortran
 compiler does not defend: reading an undefined local is UB in Fortran too
 (F2018 8.5.16 — a local without an initializer is undefined on entry), and
 the corpus (485 MYSTRAN decks, byte-compared) reads none.
@@ -206,7 +206,7 @@ def test_no_owning_constructor_zeroes_without_a_fill_source():
     assert not offenders, (
         "owning arr constructors zero-fill storage the reference build "
         "leaves uninitialized (gfortran's default; -finit-local-zero is "
-        "opt-in, and deepf2c's --finit-local-zero emits the fill "
+        "opt-in, and alforce's --finit-local-zero emits the fill "
         "constructor on the CONVERSION side instead):\n"
         + "\n".join(offenders))
 
@@ -418,7 +418,7 @@ def test_finit_local_zero_covers_multidim_character(tmp_path):
 #
 # and on a routine whose only local is a numeric array, -finit-local-zero
 # DOES change the assembly.  So the flag's element-type scope is an
-# enumerated set, and a derived type is outside it.  deepf2c's zero_init
+# enumerated set, and a derived type is outside it.  alforce's zero_init
 # mark ignored that distinction and zero-filled derived-type arrays too.
 
 _DERIVED_ONLY = """\

@@ -3,7 +3,7 @@ C
 C     Test Fortran A format for CHARACTER data.
 C     When writing CHARACTER variables with A format (e.g. WRITE(*,'(A4)')),
 C     Fortran uses left-justification and width-based character handling.
-C     The deepf2c runtime must match this behavior.
+C     The alforce runtime must match this behavior.
 C
       CHARACTER*4 KA1, KA2, KA3
       CHARACTER*8 KC1, KC2

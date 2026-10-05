@@ -32,7 +32,7 @@
 ! case's own failure, and it is the first error in CC_OUTPUTS.cpp:55.)
 !
 ! Fortran:   PASS (prints NUM_WORDS, WORD1, LEN_CHECK)
-! deepf2c:   FAIL (BUILD_FAIL — f2c::len + .data() on non-class C array)
+! alforce:   FAIL (BUILD_FAIL — f2c::len + .data() on non-class C array)
       PROGRAM MAIN
         USE SCONTR_LIKE
         IMPLICIT NONE

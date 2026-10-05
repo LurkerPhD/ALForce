@@ -14,7 +14,7 @@
 # present); the mixed build's C++ WRITE(7) is silently dropped → READ hits
 # EOF → prints FAIL.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.f writer.f)
 
@@ -26,7 +26,7 @@ set_target_properties(f2c_gap_fortran_open_cpp_write_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline — only writer.f to C++) ────
-deepf2c_add_convert(gap_fortran_open_cpp_write writer.f)
+alforce_add_convert(gap_fortran_open_cpp_write writer.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

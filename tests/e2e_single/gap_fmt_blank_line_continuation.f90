@@ -1,7 +1,7 @@
       PROGRAM GAP_FMT_BLANK_LINE_CONT
 ! Free-format FORMAT statement whose & continuation is separated from
 ! its continuation line by a BLANK LINE.  gfortran/ifort tolerate the
-! blank line and merge the continuation; deepf2c's free-format lexer
+! blank line and merge the continuation; alforce's free-format lexer
 ! flushes the pending buffer on the blank line, so the FORMAT string
 ! loses its continuation (and closing paren) and the generated C++
 ! fails to compile (character constant too long / 'A' undeclared).

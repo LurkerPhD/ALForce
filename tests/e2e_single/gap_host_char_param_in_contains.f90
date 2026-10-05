@@ -7,7 +7,7 @@
 ! host dummies CHAR_STRING / STRING_LEN).
 !
 ! Fortran:   PASS (prints H E L L O)
-! deepf2c:   FAIL (f2c_real.slice / untyped expression)
+! alforce:   FAIL (f2c_real.slice / untyped expression)
 subroutine host_sub(s, n)
   character(len=*) :: s
   integer :: n

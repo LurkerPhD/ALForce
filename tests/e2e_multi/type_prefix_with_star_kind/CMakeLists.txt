@@ -28,8 +28,8 @@ add_custom_target(f2c_type_prefix_with_star_kind_cpp DEPENDS "${GEN_DIR}/f2c_typ
 add_dependencies(all_fortran f2c_type_prefix_with_star_kind_${FC_COMPILER})
 add_dependencies(all_cpp     f2c_type_prefix_with_star_kind_cpp)
 
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(type_prefix_with_star_kind p.f tryit.f sel.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(type_prefix_with_star_kind p.f tryit.f sel.f)
 
 set(_int8_flag "")
 if(INT8)

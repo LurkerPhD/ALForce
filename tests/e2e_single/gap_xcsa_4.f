@@ -5,7 +5,7 @@ C Root cause: Fortran EQUIVALENCE can extend beyond array bounds.
 C   DIMENSION SOLREC(6), SOLU(12)
 C   EQUIVALENCE (SOLREC(5), SOLU(1))
 C SOLU(12) maps to SOLREC(5..16) — 10 elements past SOLREC(6).
-C In Fortran this works (COMMON/BSS). deepf2c generates a
+C In Fortran this works (COMMON/BSS). alforce generates a
 C fixed-size solrec(6), so SOLU accesses beyond bounds → garbage.
       PROGRAM GAP_XCSA_4
       DIMENSION SOLREC(6), SOLU(12)

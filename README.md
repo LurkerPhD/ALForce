@@ -1,9 +1,9 @@
-# DeepF2C — Fortran to C++ Transpiler
+# ALForce — Fortran to C++ Transpiler
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.8%2B-blue.svg)](https://www.python.org/)
 
-**DeepF2C** is an automated tool that converts Fortran code (F77/F90) into C++ code with **ABI-level binary compatibility** — the generated C++ functions can be called directly by unconverted Fortran callers, and vice versa, at the assembly level without recompilation.
+**ALForce** is an automated tool that converts Fortran code (F77/F90) into C++ code with **ABI-level binary compatibility** — the generated C++ functions can be called directly by unconverted Fortran callers, and vice versa, at the assembly level without recompilation.
 
 ---
 
@@ -26,7 +26,7 @@
 | f2c | Fortran→C | ❌ | ❌ | ❌ |
 | fable | Fortran→C++ | ❌ | ❌ | ❌ |
 | OpenFortranParser | Parse+Analysis | — | Partial | — |
-| **DeepF2C** | Fortran→C++ + ABI Adapt | ✅ | ✅ | ✅ |
+| **ALForce** | Fortran→C++ + ABI Adapt | ✅ | ✅ | ✅ |
 
 ---
 
@@ -155,7 +155,7 @@ Generated C++ code depends on a lightweight set of header-only runtime files:
 The test framework uses a **dual-compilation comparison** strategy to verify ABI compatibility:
 
 1. **Fortran side**: compile the original `.f` file → run → capture stdout
-2. **C++ side**: DeepF2C converts → g++ compiles → run → capture stdout
+2. **C++ side**: ALForce converts → g++ compiles → run → capture stdout
 3. **Comparison**: both outputs must match **character-for-character**
 
 Fortran output is cached under `tests/cache/` (git-managed). The v2 runner

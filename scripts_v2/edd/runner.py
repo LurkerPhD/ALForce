@@ -45,7 +45,7 @@ UNIT_DIR = TEST_DIR / 'unit'
 # Fortran fixture, no pipeline — so no e2e kind can hold it (every one of
 # those is built around a .f source) — but it IS compiled and run, so it is
 # not a pytest test either.  It is a ctest registered from the directory
-# (tests/CMakeLists.txt -> deepf2c_add_runtime), and the runner reaches it
+# (tests/CMakeLists.txt -> alforce_add_runtime), and the runner reaches it
 # through the same ctest pass as everything else, exactly as it reaches a
 # unit test through its own pytest pass.
 RUNTIME_DIR = TEST_DIR / 'runtime'
@@ -74,7 +74,7 @@ RESULTS_ARCHIVE_DIR = CACHE_DIR / 'archive'
 # status values.  Build-stage failures carry a distinct status per stage so
 # the chain can be broken exactly where it fails (convert → C++ build →
 # Fortran build → run/diff):
-#   CONVERT_FAIL      — deepf2c produced no artifacts for the test
+#   CONVERT_FAIL      — alforce produced no artifacts for the test
 #   CPP_BUILD_FAIL    — the C++ executable failed to build
 #   FORTRAN_BUILD_FAIL— the Fortran reference executable failed to build
 #   BUILD_FAIL        — infrastructure-level failure (cmake configure, ...)
@@ -333,7 +333,7 @@ def classify_test(name: str) -> str:
     ``custom``: scenario tests that validate a mechanism under a complex
     scenario with a method provided by the test itself (hand-written
     CMakeLists + own CTest / test_*.py, e.g. e2e_multi/multi_fallback).
-    They are detected by the absence of the standard deepf2c_add_convert
+    They are detected by the absence of the standard alforce_add_convert
     call in their CMakeLists.txt — no standard convert/cpp pipeline applies.
     """
     _pt = pytest_test_file(name)
@@ -354,7 +354,7 @@ def classify_test(name: str) -> str:
         return KIND_E2E_GEN
     d = MULTI_DIR / name
     if d.is_dir() and (d / 'CMakeLists.txt').exists():
-        if 'deepf2c_add_convert' not in (d / 'CMakeLists.txt') \
+        if 'alforce_add_convert' not in (d / 'CMakeLists.txt') \
                 .read_text(errors='replace'):
             return KIND_CUSTOM
         return KIND_E2E_MULTI
@@ -501,7 +501,7 @@ def run_config(fc: str, int8: bool, selected: list[str],
     (compile + run), never the conversion:
 
       A. convert: ninja runs the ``f2c_<t>_convert`` targets; CMake's
-         DEPENDS graph decides whether deepf2c must re-run (any src/ .py,
+         DEPENDS graph decides whether alforce must re-run (any src/ .py,
          runtime .h or test-source change).
       B. results cache: after conversion, tests whose generated artifact
          set is bit-identical to the cached one (content md5) are
@@ -603,7 +603,7 @@ def run_config(fc: str, int8: bool, selected: list[str],
     # DIFFERENT configuration would only occur if purge failed to fire for
     # a moved test set; the fingerprint below catches parameter drift.
     # The fingerprint must cover the cmake SOURCES too, not just the argv:
-    # the Fortran flags live in tests/cmake/deepf2c_test.cmake, so editing
+    # the Fortran flags live in tests/cmake/alforce_test.cmake, so editing
     # them there would otherwise leave a warm build dir silently compiling
     # against the old flags — the exact failure the argv fingerprint was
     # added for (see the -fdefault-double-8 note below).
@@ -665,7 +665,7 @@ def run_config(fc: str, int8: bool, selected: list[str],
     # they have no Fortran source and no f2c_<t>_convert target, so the
     # convert phase can never put them in `converted` — and a test that
     # never reaches phase_c is a test that never gets a result.  They are
-    # built and judged by their own ctest (deepf2c_add_runtime), which is
+    # built and judged by their own ctest (alforce_add_runtime), which is
     # the only verdict they have.
     _skips_convert = (KIND_CUSTOM, KIND_RUNTIME)
     custom = [t for t in todo if classify_test(t) == KIND_CUSTOM]
@@ -698,7 +698,7 @@ def run_config(fc: str, int8: bool, selected: list[str],
                            'set_config', None)
     if _prog_setcfg:
         _prog_setcfg(f'{"i8" if int8 else "i4"}_{fc_short}')
-    # ── Phase A: convert (ninja decides per test whether deepf2c re-runs) ──
+    # ── Phase A: convert (ninja decides per test whether alforce re-runs) ──
     if _prog_phase:
         _prog_phase('convert', len(conv_targets))
     conv_log = build_dir / 'cmake_convert.log'
@@ -1643,8 +1643,8 @@ def _load_cached_unit(name: str) -> RunResult | None:
 
 
 # ── content fingerprints (results cache) ──────────────────────
-# The CMake convert target already re-runs deepf2c whenever any src/ .py,
-# runtime .h or the test source changes (DEPENDS in deepf2c_test.cmake), so
+# The CMake convert target already re-runs alforce whenever any src/ .py,
+# runtime .h or the test source changes (DEPENDS in alforce_test.cmake), so
 # the *results* cache only needs to fingerprint the generated artifacts:
 # an src/ change that leaves a test's .cpp set bit-identical is redundant
 # for that test and the cached result stays valid.  Content md5 (not mtime)
@@ -1783,7 +1783,7 @@ def _load_cached(test: str, fc: str, int8: bool) -> RunResult | None:
 
     A 'MISSING-ARTIFACTS' fingerprint never matches: a failed conversion
     must not be cached, otherwise the cache hit would prevent ninja from
-    ever re-running deepf2c and the failure would be permanent."""
+    ever re-running alforce and the failure would be permanent."""
     cfg = f'{"i8" if int8 else "i4"}_{compiler_short(fc)}'
     fp = _fingerprint(test, fc, int8)
     if fp == 'MISSING-ARTIFACTS' or _load_fingerprint(test, cfg) != fp:

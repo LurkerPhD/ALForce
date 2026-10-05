@@ -13,7 +13,7 @@ C and generates the correct call — this bug is inherently cross-file.
 C Multi-file cases at tests/gap_wh_rfopen/ and tests/gap_wh_rfopen_2/.
 C
 C Fortran:   OK (compile & run)
-C deepf2c:   PASS (single-file — no cross-file header conflict)
+C alforce:   PASS (single-file — no cross-file header conflict)
       INTEGER FUNCTION ENDPOS(STR)
       CHARACTER*(*) STR
       ENDPOS = 1

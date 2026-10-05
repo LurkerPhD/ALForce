@@ -1,6 +1,6 @@
 C gap_equiv_type_punning.f — Source: benchmarks/NASTRAN-95/source/mis/alg02.f
 C ifort:     OK (compile & run)
-C deepf2c:   FAIL (build: EQUIVALENCE between different types generates
+C alforce:   FAIL (build: EQUIVALENCE between different types generates
 C                    invalid pointer cast for 2D arrays)
 C
 C Issue: When a REAL COMMON 2D array (H(21,30)) is EQUIVALENCEd to an

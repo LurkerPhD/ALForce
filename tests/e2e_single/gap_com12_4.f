@@ -1,7 +1,7 @@
 C gap_wh_com12_4.f - Source: benchmarks/NASTRAN-95/source/mis/com12.f
 C Prod cycle: com12  Failure: BUILD_FAIL
 C Fortran: OK (compile & run)
-C deepf2c: FAIL (BUILD_FAIL - DX(J)=DX(L) treated as stmt func def
+C alforce: FAIL (BUILD_FAIL - DX(J)=DX(L) treated as stmt func def
 C          when swap is inside an enclosing DO 2300 loop with
 C          IF/GOTO branches that skip to different swap variants)
 C

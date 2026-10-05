@@ -22,7 +22,7 @@
 !
 ! NEEDS_FNO_AUTOMATIC
 ! Fortran: PASS (prints "EPT" then "GEOM1")
-! deepf2c: FAIL (C++ compile error: redefinition of 'table_name')
+! alforce: FAIL (C++ compile error: redefinition of 'table_name')
       PROGRAM GAP_MAIN
       CALL GAP_SUB1()
       CALL GAP_SUB2()

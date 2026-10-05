@@ -1,7 +1,7 @@
 C gap_a42a8_2.f — Source: benchmarks/NASTRAN-95/source/mis/a42a8.f
 C Production cycle: mis/a42a8   Failure: BUILD_FAIL
 C Fortran:   passes (compiles and runs, exit 0)
-C deepf2c:   fails (generated C++ does not compile)
+C alforce:   fails (generated C++ does not compile)
 C
 C Root cause: the merged cross-unit /SYSTEM/ layout contains a member
 C named D (declared here by HELPER as COMMON /SYSTEM/ D, NOUT).  In the

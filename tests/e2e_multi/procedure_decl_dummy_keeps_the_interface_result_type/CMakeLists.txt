@@ -28,8 +28,8 @@ add_custom_target(f2c_procedure_decl_dummy_keeps_the_interface_result_type_cpp D
 add_dependencies(all_fortran f2c_procedure_decl_dummy_keeps_the_interface_result_type_${FC_COMPILER})
 add_dependencies(all_cpp     f2c_procedure_decl_dummy_keeps_the_interface_result_type_cpp)
 
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(procedure_decl_dummy_keeps_the_interface_result_type p.f tryit.f sel.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(procedure_decl_dummy_keeps_the_interface_result_type p.f tryit.f sel.f)
 
 set(_int8_flag "")
 if(INT8)

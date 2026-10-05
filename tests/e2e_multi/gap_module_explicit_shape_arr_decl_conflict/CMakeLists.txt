@@ -24,11 +24,11 @@
 # (gap_module_arr_decl_conflict covers the ALLOCATABLE / deferred-shape
 # variant: `f2c::arr` vs `f2c::fortran_array` descriptor view.)
 #
-# deepf2c:   FAIL (build: conflicting declaration 'f2c_integer
+# alforce:   FAIL (build: conflicting declaration 'f2c_integer
 #            __mod_MOD_isolid [6]' vs 'f2c::arr<int, 1> __mod_MOD_isolid')
 # Fortran:   PASS (prints PASS: isolid= 42 te= 3.5 ep= 7 8)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -42,7 +42,7 @@ set_target_properties(f2c_gap_module_explicit_shape_arr_decl_conflict_${FC_COMPI
 add_dependencies(all_fortran f2c_gap_module_explicit_shape_arr_decl_conflict_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — mod.f90 + sub.f90 → C++) ──
-deepf2c_add_convert(gap_module_explicit_shape_arr_decl_conflict mod.f90 sub.f90)
+alforce_add_convert(gap_module_explicit_shape_arr_decl_conflict mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ──
 #    mod.f90 is compiled natively in the mixed build even though it is in the

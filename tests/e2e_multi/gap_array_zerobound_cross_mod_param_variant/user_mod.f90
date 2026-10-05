@@ -16,7 +16,7 @@
 !    全零落空时,AA/BB 的哨兵值检测失败。）
 !
 ! Fortran:   通过 (gfortran 编译运行, exit 0, 输出 PASS)
-! deepf2c:   修复后 PASS (AA 16 元素全 7, BB 16 元素全 3)
+! alforce:   修复后 PASS (AA 16 元素全 7, BB 16 元素全 3)
       MODULE GAPVAR
       USE GAPKIND, ONLY : LONG
       USE GAPCONST, ONLY : N

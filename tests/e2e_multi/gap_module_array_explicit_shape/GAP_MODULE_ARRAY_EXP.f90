@@ -3,7 +3,7 @@
 ! 来源: benchmarks/MYSTRAN/Source/LK4/EIG_LANCZOS_ARPACK_ADAPTIVE.f90
 ! 生产周期: EIG_LANCZOS_ARPACK_ADAPTIVE  失败: CRASHED (EB-GUYAN-03-LANCZOS)
 ! Fortran:   通过 (编译并运行)
-! deepf2c:   失败 (CRASHED - descriptor 地址被当作 data 指针传给显式形状 dummy)
+! alforce:   失败 (CRASHED - descriptor 地址被当作 data 指针传给显式形状 dummy)
 !
 ! 根本原因: 主程序 USE module 的 ALLOCATABLE 数组，先在数组元素引用中读取
 ! (I_A(I)) 触发 symbol collector 在 unit scope mint 一个 is_array=False 的局部

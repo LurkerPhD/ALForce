@@ -20,7 +20,7 @@
 !   native:    MAIN allocates ARR(2) and reads both fields back
 !
 ! Fortran:   PASS (NESTED_B=7, OUTER_Q=9)
-! deepf2c:   FAIL without nested propagation (NESTED_B=0, OUTER_Q=0)
+! alforce:   FAIL without nested propagation (NESTED_B=0, OUTER_Q=0)
 
       MODULE GAP_DT_LAYOUT_VARIANT_MOD
 

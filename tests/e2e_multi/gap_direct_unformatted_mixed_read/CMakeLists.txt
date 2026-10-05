@@ -3,15 +3,15 @@
 #
 # NASTRAN 场景: POOL 文件 (unit 22) 由 C++ DSOPFF 打开, Fortran DSWRIT
 # (TODO) 写入, C++ DSREAD 读回. 本案例复现其核心链:
-#   - gapopn.f (deepf2c 转换): OPEN unit 22 DIRECT UNFORMATTED RECL=64
+#   - gapopn.f (alforce 转换): OPEN unit 22 DIRECT UNFORMATTED RECL=64
 #   - writ.f  (Fortran 编译): WRITE(22, REC=1..3), 不 CLOSE
-#   - rdr.f   (deepf2c 转换): READ(22, REC=2, IOSTAT=IST)
+#   - rdr.f   (alforce 转换): READ(22, REC=2, IOSTAT=IST)
 #
 # 纯 Fortran 运行: 读写都走 libgfortran 同一连接 → PASS
 # 混合运行:        gapopn/rdr 走 C++ UnitManager (独立 FILE*/fd),
 #                  writ 走 gfortran runtime → C++ 读不到 Fortran 缓冲数据
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f gapopn.f writ.f rdr.f)
 
@@ -23,7 +23,7 @@ set_target_properties(f2c_gap_direct_unformatted_mixed_read_${FC_COMPILER} PROPE
 )
 
 # ── 2) Convert targets (pipeline — gapopn.f + rdr.f) ─
-deepf2c_add_convert(gap_direct_unformatted_mixed_read gapopn.f rdr.f)
+alforce_add_convert(gap_direct_unformatted_mixed_read gapopn.f rdr.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

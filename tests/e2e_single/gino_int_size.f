@@ -4,7 +4,7 @@
 
 c     Test alt-return CALL with trailing label block.
 c     CALL TEST_SUB with * alt-return — if the parser splits the
-c     label_901 block into an implied_program unit, deepf2c must
+c     label_901 block into an implied_program unit, alforce must
 c     merge it back into main() so the alt-return goto targets
 c     are in the same C++ function scope.
 c

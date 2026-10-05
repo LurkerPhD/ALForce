@@ -10,16 +10,16 @@
 # a_mod does `use b_mod, only: x`, `x` is visible through `use a_mod`.  The
 # Fortran reference prints 7.
 #
-# deepf2c only re-parses a module's OWN declarations to resolve an imported
+# alforce only re-parses a module's OWN declarations to resolve an imported
 # variable's type (ModuleUsePass._collect_external_module_vars ->
 # _scan_module_vars_in_file collects _ASTDeclaration entries).  a_mod declares
 # nothing — it only USEs b_mod — so `x` is unresolvable and sub.cpp references
 # `x` as a bare identifier with no extern declaration → BUILD_FAIL.
 #
-# deepf2c:   FAIL (build: 'x' was not declared in this scope)
+# alforce:   FAIL (build: 'x' was not declared in this scope)
 # Fortran:   PASS (prints 7)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 b_mod.f90 a_mod.f90)
 
@@ -33,7 +33,7 @@ set_target_properties(f2c_gap_use_transitive_module_var_${FC_COMPILER} PROPERTIE
 add_dependencies(all_fortran f2c_gap_use_transitive_module_var_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub.f90 → C++) ──────────
-deepf2c_add_convert(gap_use_transitive_module_var sub.f90)
+alforce_add_convert(gap_use_transitive_module_var sub.f90)
 
 # ── 3) C++ executable (driver + b_mod + a_mod native, sub.cpp C++) ─
 # b_mod.f90/a_mod.f90 are compiled into both targets → each writes its own

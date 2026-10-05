@@ -5,7 +5,7 @@
 # 2-D row/col fix for descriptor LHS would miss it.  sub.f90 converted;
 # mod.f90 + driver.f90 stay native Fortran.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -19,7 +19,7 @@ set_target_properties(f2c_gap_dot_product_module_slice_variant_${FC_COMPILER} PR
 add_dependencies(all_fortran f2c_gap_dot_product_module_slice_variant_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub.f90 → C++) ──────────
-deepf2c_add_convert(gap_dot_product_module_slice_variant sub.f90)
+alforce_add_convert(gap_dot_product_module_slice_variant sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

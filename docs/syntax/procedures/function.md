@@ -39,7 +39,7 @@ f2c_r4 f(f2c_r4* x, f2c_r4* y) {
 ```
 
 ### Argument Passing
-By default, Fortran passes by reference. DeepF2C emits pointer arguments.
+By default, Fortran passes by reference. ALForce emits pointer arguments.
 
 ### Function Result Variable
 The function name `F` is treated as a local variable holding the return value.

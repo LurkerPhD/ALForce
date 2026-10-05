@@ -12,7 +12,7 @@
 ! (CHARACTER(LEN=*), INTENT(INOUT) :: CARRAY1(NSIZE);  CARRAY1(N) = CDUM1)
 !
 ! Fortran:   PASS (swaps first/last row, prints result)
-! deepf2c:   FAIL (C++ build — fstring_dyn → char conversion)
+! alforce:   FAIL (C++ build — fstring_dyn → char conversion)
 program gap_char_star_array_assign
   implicit none
   character(len=6) :: words(3)

@@ -7,7 +7,7 @@
 !
 ! gap_cpp_conditional_branch — Fortran preprocessor conditionals must be
 ! inherited into the generated C++ so the C++ compiler performs the same
-! branch cut.  DeepF2C currently drops the #ifdef/#else/#endif lines during
+! branch cut.  ALForce currently drops the #ifdef/#else/#endif lines during
 ! parsing and converts BOTH branches flat (v = 42; v = 7), so the generated
 ! code has no preprocessor structure — the macro cannot select a branch.
 !

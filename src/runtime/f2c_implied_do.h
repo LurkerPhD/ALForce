@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-// deepf2c runtime — Implied-DO construct
+// alforce runtime — Implied-DO construct
 //
 // Simulates Fortran implied-DO: (expr, var=start, end [, step])
 // Allows generated C++ to mirror Fortran structure:

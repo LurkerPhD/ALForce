@@ -107,8 +107,8 @@ add_dependencies(all_fortran  f2c_alt_ret_main2cpp_${FC_COMPILER})
 add_dependencies(all_cpp      f2c_alt_ret_main2cpp_cpp)
 
 # ── 3) Convert target (pipeline) ──────────────────────────────
-include(../../cmake/deepf2c_test.cmake)
-deepf2c_add_convert(alt_ret_main2cpp main.f sub.f)
+include(../../cmake/alforce_test.cmake)
+alforce_add_convert(alt_ret_main2cpp main.f sub.f)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
 set(_int8_flag "")

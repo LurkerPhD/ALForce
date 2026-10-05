@@ -18,7 +18,7 @@ Why the fixture is generated rather than checked in:
 
 Why it lives outside ``tests/unit``:
 
-  * The check is an e2e: gfortran compiles the fixture, deepf2c converts the
+  * The check is an e2e: gfortran compiles the fixture, alforce converts the
     same source, g++ compiles that, and the two programs' output is compared
     line by line.  It was costing 160s of a 4:46 unit run.  As a generated
     e2e it gets the build system's dependency, cache and fingerprint
@@ -245,7 +245,7 @@ CASES = _build_cases()
 # The matrix is emitted as N Fortran SUBROUTINES under one PROGRAM, not as
 # one long program body.
 #
-# Why: deepf2c turns one Fortran PROGRAM into ONE C++ function, and g++'s
+# Why: alforce turns one Fortran PROGRAM into ONE C++ function, and g++'s
 # per-function work (SSA, alias analysis, exception edges, register
 # allocation) is superlinear in that function's statement count.  At the size
 # this matrix had when the split was made (4952 cases), one program body

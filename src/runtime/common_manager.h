@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-// deepf2c runtime — COMMON Block Manager
+// alforce runtime — COMMON Block Manager
 //
 // COMMON blocks are Fortran's global shared-memory mechanism.
 // Multiple source files declaring the same named COMMON block

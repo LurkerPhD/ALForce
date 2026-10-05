@@ -1,7 +1,7 @@
 C gap_wh_partn1.f — Source: benchmarks/NASTRAN-95/source/mis/partn1.f
 C Prod cycle: partn1  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL)
+C alforce:   FAIL (BUILD_FAIL)
 C Bug: _vector_vars persists across subroutines. CONTAM's large array A
 C adds 'a' to _vector_vars, contaminating program's MYSUB call.
       SUBROUTINE CONTAM

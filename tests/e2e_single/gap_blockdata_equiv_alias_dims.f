@@ -13,7 +13,7 @@ C       -> DMAP 解析 "IMPROPER KEYWORD STATICS FOR APPROACH PARAMETER"
 C       -> ERRTRC/END OF JOB 提前终止.
 C
 C Fortran:   通过 (输出 11 12 13 14 15 16 17 18)
-C deepf2c:   失败 (RFMTS 值按 STA 维度模 2 交替写 STA(1)/STA(2),
+C alforce:   失败 (RFMTS 值按 STA 维度模 2 交替写 STA(1)/STA(2),
 C            REI/DS0/DS1 全零 -> 输出 17 18 0 0 0 0 0 0 -> DIFF)
       BLOCK DATA GAPBD
       IMPLICIT INTEGER (A-Z)

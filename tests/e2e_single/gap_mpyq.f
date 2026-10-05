@@ -1,7 +1,7 @@
 C gap_wh_mpyq.f — Source: benchmarks/NASTRAN-95/source/mis/mpyq.f
 C Siege cycle: mpyq  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL)
+C alforce:   FAIL (BUILD_FAIL)
 C
 C ASSIGN variables set before ENTRY point but used in the entry's
 C shared body (via assigned-GOTO).  The ENTRY function only scans

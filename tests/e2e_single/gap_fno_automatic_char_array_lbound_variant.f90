@@ -11,7 +11,7 @@
 !
 ! Fortran: PASS (ARR2=X then ARR2=Y, both gfortran -fno-automatic and
 !                ifort -save)
-! deepf2c (this fix): PASS — the array stays in the body (non-static path
+! alforce (this fix): PASS — the array stays in the body (non-static path
 !                emits set_lbound + resize_each), one frame per recursion.
 ! NEEDS_FNO_AUTOMATIC
       PROGRAM GAP_FNO_AUTO_LBOUND_VAR

@@ -19,7 +19,7 @@
 # the guard for that half.  Nothing else in the suite covers a module
 # descriptor section with an elided bound.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS md.f90 p.f90)
 
@@ -33,7 +33,7 @@ set_target_properties(f2c_gap_module_descriptor_section_bounds_${FC_COMPILER} PR
 add_dependencies(all_fortran f2c_gap_module_descriptor_section_bounds_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — md.f90 + p.f90 → C++) ────────
-deepf2c_add_convert(gap_module_descriptor_section_bounds ${FORT_SRCS})
+alforce_add_convert(gap_module_descriptor_section_bounds ${FORT_SRCS})
 
 # ── 3) C++ executable (both converted) ────────────────────────
 set(GENERATED_CPP

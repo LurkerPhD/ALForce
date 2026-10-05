@@ -10,12 +10,12 @@
 # the declaration degrades to a scalar of the element type.
 #
 # Fortran:   PASS (size(arr) = 3)
-# deepf2c:   FAIL (declared `extern pt arr;` — a scalar — so the converted
+# alforce:   FAIL (declared `extern pt arr;` — a scalar — so the converted
 #                  unit cannot compile / cannot see the shape)
 #
 # Existing native-ALLOCATABLE coverage uses intrinsic element types only,
 # which is why this was never caught.
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub_check.f90 mod_t.f90 mod_b.f90)
 
@@ -27,7 +27,7 @@ set_target_properties(f2c_gap_native_module_deferred_derived_${FC_COMPILER} PROP
     Fortran_MODULE_DIRECTORY "${GEN_DIR}/mod_ref")
 add_dependencies(all_fortran f2c_gap_native_module_deferred_derived_${FC_COMPILER})
 
-deepf2c_add_convert(gap_native_module_deferred_derived sub_check.f90)
+alforce_add_convert(gap_native_module_deferred_derived sub_check.f90)
 
 set(GENERATED_CPP "${GEN_DIR}/sub_check.cpp")
 set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)

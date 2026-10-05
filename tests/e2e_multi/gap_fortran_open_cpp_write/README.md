@@ -6,7 +6,7 @@
 
 - `main.f`（Fortran 驱动）：`OPEN(UNIT=7, FILE='out.txt', STATUS='REPLACE')`，
   先写一行 `PLACEHOLDER` 哨兵，再调用 `WRITER`，回卷后读回第一行做自检。
-- `writer.f`（被 deepf2c 转换）：`WRITE(7,'(A)') 'HELLO FROM C++'` 写到单元 7。
+- `writer.f`（被 alforce 转换）：`WRITE(7,'(A)') 'HELLO FROM C++'` 写到单元 7。
 - `f2c_convert.txt`：只转换 `writer.f`，`main.f` 保持 Fortran —— 复现 MYSTRAN 的
   混合构建（Fortran main + C++ stem）。
 

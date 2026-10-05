@@ -1,5 +1,5 @@
 C gap_elsewhere_call_abi — Fortran-only stub for IFUN.
-C Outside f2c_convert.txt on purpose: the callee stays undefined so deepf2c
+C Outside f2c_convert.txt on purpose: the callee stays undefined so alforce
 C builds the fallback declaration from its own call-site slot count, which is
 C the value under test.  LEN(S) returns the hidden string length the caller
 C must push, so a missing or wrong length shows up in the printed output.

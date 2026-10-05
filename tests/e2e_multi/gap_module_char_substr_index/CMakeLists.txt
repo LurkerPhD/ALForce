@@ -11,11 +11,11 @@
 # MODEL_STUF (native .f03) and every element-type substring test fails to
 # compile.
 #
-# deepf2c:   FAIL (build: no match for 'operator[]' on
+# alforce:   FAIL (build: no match for 'operator[]' on
 #                    fortran_array<fstring<8>,1>)
 # Fortran:   PASS (prints Y then N)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -29,7 +29,7 @@ set_target_properties(f2c_gap_module_char_substr_index_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_gap_module_char_substr_index_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub.f90 → C++) ──────────
-deepf2c_add_convert(gap_module_char_substr_index sub.f90)
+alforce_add_convert(gap_module_char_substr_index sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 # mod.f90 is compiled into both targets → each writes its own .mod, so the

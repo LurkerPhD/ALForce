@@ -7,7 +7,7 @@ C     (rand2a ENTRY 函数体内 itb1 先被声明为 `auto itb1 = f2c::arr<...>
 C      数组视图, 又被声明为 `f2c_integer& itb1 = *reinterpret_cast<...>(&itb2 + 0)`
 C      标量引用 → 同一函数内同名变量重复声明; 主函数 rand2 无此问题)
 C Fortran:   通过 (gfortran 编译运行 exit 0, stdout 自检 PASS)
-C deepf2c:   失败 (生成的 C++ 报 conflicting declaration 'f2c_integer& itb1')
+C alforce:   失败 (生成的 C++ 报 conflicting declaration 'f2c_integer& itb1')
 C
 C 根因 (src/lowering/entry_hir.py + src/lowering/equiv_hir.py):
 C   生产 rand2.f 有两个 EQUIVALENCE 组共享 bridge 变量 ITB:

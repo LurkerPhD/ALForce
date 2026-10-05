@@ -9,7 +9,7 @@
 # stay native Fortran — exactly the mixed-build layout of the MYSTRAN binary
 # where BD_CPENTA.cpp links against the native MODEL_STUF module array.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 bd_like.f90 mod.f90)
 
@@ -24,12 +24,12 @@ add_dependencies(all_fortran f2c_gap_char_arr_elem_substr_clear_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — mod.f90 + bd_like.f90 → C++,
 #        per f2c_convert.txt; driver.f90 stays native) ──────────
-deepf2c_add_convert(gap_char_arr_elem_substr_clear ${FORT_SRCS})
+alforce_add_convert(gap_char_arr_elem_substr_clear ${FORT_SRCS})
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, bd_like.cpp C++) ─
 # mod.f90 is compiled into both targets → each writes its own .mod, so the
 # module directories MUST differ or ninja reports "multiple rules generate".
-# mod.f90 also goes through deepf2c (so bd_like.cpp sees the ETYPE symbol
+# mod.f90 also goes through alforce (so bd_like.cpp sees the ETYPE symbol
 # definition) but only bd_like.cpp joins this executable; the module symbol
 # is provided by the native-compiled mod.f90, like MODEL_STUF.f03 in MYSTRAN.
 set(GENERATED_CPP "${GEN_DIR}/bd_like.cpp")

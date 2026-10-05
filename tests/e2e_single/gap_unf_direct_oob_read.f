@@ -13,7 +13,7 @@ C 触发 ERR= 分支并设置非零 IOSTAT, 而 C++ 静默成功 (ISTAT 保持 0
 C → 行为 DIFF。
 C
 C Fortran:   通过 (编译并运行, 越界读 → ERR 分支, IOSTAT 非零)
-C deepf2c:   失败 (DIFF, C++ 静默成功打印 NO ERR)
+C alforce:   失败 (DIFF, C++ 静默成功打印 NO ERR)
 C
 C RECL=64: gfortran 的 UNFORMATTED DIRECT RECL 单位是字节
 C (docs/compatibility.md §5), BUFF(8) 在 -i8 下占 64 字节, RECL=32

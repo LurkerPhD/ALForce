@@ -3,7 +3,7 @@
 # Both .f files are converted to C++; the key is that write_ must not
 # conflict with the runtime's f2c::write (IoStatement path).
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS gap_gigtkg.f impl.f)
 
@@ -15,7 +15,7 @@ set_target_properties(f2c_gap_gigtkg_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (all files to C++) ─────────────────────
-deepf2c_add_convert(gap_gigtkg ${FORT_SRCS})
+alforce_add_convert(gap_gigtkg ${FORT_SRCS})
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)
@@ -36,11 +36,11 @@ target_include_directories(f2c_gap_gigtkg_cpp PRIVATE
 target_link_libraries(f2c_gap_gigtkg_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 
 # Wire into parent aggregate targets
-get_property(_TNAME GLOBAL PROPERTY DEEPF2C_TARGET_NAME)
+get_property(_TNAME GLOBAL PROPERTY ALFORCE_TARGET_NAME)
 if(_TNAME)
     add_dependencies(${_TNAME} f2c_gap_gigtkg_cpp)
 endif()
-get_property(_FNAME GLOBAL PROPERTY DEEPF2C_FCHECK_NAME)
+get_property(_FNAME GLOBAL PROPERTY ALFORCE_FCHECK_NAME)
 if(_FNAME)
     add_dependencies(${_FNAME} f2c_gap_gigtkg_${FC_COMPILER})
 endif()

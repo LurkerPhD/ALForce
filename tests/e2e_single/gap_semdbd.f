@@ -1,7 +1,7 @@
 C gap_wh_semdbd.f — Source: benchmarks/NASTRAN-95/source/bd/semdbd.f
 C Prod cycle: semdbd/bd  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (const char* → char assignment in BLOCK DATA CHARACTER init)
+C alforce:   FAIL (const char* → char assignment in BLOCK DATA CHARACTER init)
 C Root cause: BLOCK DATA init generates *reinterpret_cast<char*>(ptr) = string
 C             instead of using f2c::fstring<N> or memcpy for CHARACTER DATA.
       BLOCK DATA INIT_SEMDBD

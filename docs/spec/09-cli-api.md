@@ -1,8 +1,8 @@
-# DeepF2C — CLI / API Reference
+# ALForce — CLI / API Reference
 
 ## 1. Regression Runner: `python3 scripts_v2/test.py`
 
-Builds Fortran reference binaries + runs deepf2c + builds C++ + compares
+Builds Fortran reference binaries + runs alforce + builds C++ + compares
 stdout via CTest.
 
 ```

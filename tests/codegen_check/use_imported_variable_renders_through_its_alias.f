@@ -45,7 +45,7 @@ C
 C     What is deliberately NOT pinned is the declaration's argument list.
 C     It is target-specific, and legitimately so: the gfortran reference
 C     build compiles with ``-finit-local-zero`` (see FORT_BASE in
-C     tests/cmake/deepf2c_test.cmake) while the ifort one does not, so the
+C     tests/cmake/alforce_test.cmake) while the ifort one does not, so the
 C     converter is told the same thing per target and the gfortran side
 C     emits a zero-filling construction (``bi({6, 6 * elgp}, f2c_r8{})``)
 C     where the ifort side emits the plain one (``bi(6, 6 * elgp)``).

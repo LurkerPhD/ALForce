@@ -1,4 +1,4 @@
-! gap_allocatable_type_member — 派生类型含 ALLOCATABLE 数组成员时，deepf2c
+! gap_allocatable_type_member — 派生类型含 ALLOCATABLE 数组成员时，alforce
 ! 把成员数组生成 C 风格的冒号空界 `f2c_r8 eigen_val[:];`（非法 C++），而非
 ! 合适的数组表示 → g++ 编译失败。
 !
@@ -19,7 +19,7 @@
 ! `T member[:];`（f2c::arr 不支持未定界成员），g++ 直接拒绝。
 !
 ! Fortran:   PASS (prints PASS)
-! deepf2c:   FAIL (build: expected primary-expression before ':' token)
+! alforce:   FAIL (build: expected primary-expression before ':' token)
 MODULE GAP_TYPE_ALLOC_MEMBER_MOD
   IMPLICIT NONE
   INTEGER, PARAMETER :: DBL = 8

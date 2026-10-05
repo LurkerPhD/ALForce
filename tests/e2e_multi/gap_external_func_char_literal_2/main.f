@@ -23,7 +23,7 @@ C                       （1 实参）→ include 后编译失败
 C stubs.f 提供 DLAMCH_ 符号供 Fortran 参考与 C++ 可执行文件链接。
 C
 C Fortran:   PASS (输出 GAP OK: X= 2.0E-300)
-C deepf2c:   FAIL (main.cpp: 'too few arguments to dlamch_(void*, void*)' — C++ 构建失败)
+C alforce:   FAIL (main.cpp: 'too few arguments to dlamch_(void*, void*)' — C++ 构建失败)
       SUBROUTINE GAP_CALL_SUB(Y)
       USE GAP_DECL_MOD
       REAL*8 :: Y

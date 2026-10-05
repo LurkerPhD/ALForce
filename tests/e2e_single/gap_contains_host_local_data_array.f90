@@ -9,7 +9,7 @@
 ! 初始化/DATA 赋值)的根因修复才能通过。
 !
 ! Fortran:   应通过 (编译并运行, 自检 PASS)
-! deepf2c:   修复前编译失败 (DATA 赋值在宿主数组声明之前, lambda 引用
+! alforce:   修复前编译失败 (DATA 赋值在宿主数组声明之前, lambda 引用
 !            未声明变量)
       PROGRAM GAP_CONTAINS_HOST_LOCAL_DATA_ARRAY
       CHARACTER*4 A(2)

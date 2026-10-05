@@ -1,7 +1,7 @@
 PROGRAM GAP_CHAR_ARRAY_ELEM_SUBSTR
 ! Substring slice of an element of a 2-D character array:
 !   A(0,J)(1:8)
-! deepf2c lowers the element reference to `a[i][j]` (operator[] on the
+! alforce lowers the element reference to `a[i][j]` (operator[] on the
 ! fstring returns char) and then calls .substr(1,8) on that char -> C++
 ! build fails. Should be a substring of the whole element fstring.
    IMPLICIT NONE

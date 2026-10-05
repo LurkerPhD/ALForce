@@ -3,7 +3,7 @@ C 生产周期: numtyp  失败: DIFF (T01-24-1A, retried 3x)
 C
 C 根因: numtyp.f 用内部 WRITE (WORD,'(Z8)') IVALUE 把整数位模式转成
 C       十六进制字符, 再按 BYTE 内容判断类型 (BYTE(1)='FF' → 整数等)。
-C       deepf2c runtime 的 fortran_marker_to_string (src/runtime/write.h)
+C       alforce runtime 的 fortran_marker_to_string (src/runtime/write.h)
 C       Z 分支对 4 字节整数做 `(unsigned long long)(int64_t)val` 符号扩展:
 C       int32 -1 → 0xFFFFFFFFFFFFFFFF (16 位十六进制), 超过 Z8 宽度 8
 C       → 返回 w 个星号 "********" (Fortran 宽度不足应输出星号, 但 gfortran
@@ -15,7 +15,7 @@ C       (T01-24-1A: ALWAYS/JUMPPLOT/NOGRAV/NOMGG/GRDPNT 等 -1 参数全部
 C       从整数变成 NaN → 14 处 DIFF)
 C
 C Fortran:   通过 (输出 NUMTYP(-1)= 1)
-C deepf2c:   失败 (DIFF, C++ 输出 NUMTYP(-1)= 2)
+C alforce:   失败 (DIFF, C++ 输出 NUMTYP(-1)= 2)
       PROGRAM GAP_Z_FORMAT_NEGATIVE_INT
       CHARACTER*2 BYTE(4)
       CHARACTER*8 WORD

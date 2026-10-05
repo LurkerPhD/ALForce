@@ -4,7 +4,7 @@
 ! an A2 FORMAT exactly like WRITE_TSET's FORMAT 58 = 6(7X,A2).
 !
 ! Fortran:   PASS (A2 prints 2-char fields 'SG SB L')
-! deepf2c:   FAIL (DIFF — see below)
+! alforce:   FAIL (DIFF — see below)
 subroutine consumer
   use dof_m, only: tset
   implicit none

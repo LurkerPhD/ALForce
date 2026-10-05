@@ -1,6 +1,6 @@
 C gap_complex_division.f -- Source: benchmarks/NASTRAN-95/source/mis/allmat.f
 C ifort:       OK (compile & run)
-C deepf2c:     FAIL (build: extracting .r from complex division result
+C alforce:     FAIL (build: extracting .r from complex division result
 C                triggers implicit float conversion, error:
 C                'request for member r in non-class type f2c_r4')
 C

@@ -6,7 +6,7 @@
 # procedures (rshift_, lshift_) defined in another file → 'rshift_' was
 # not declared in this scope (BUILD_FAIL).
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS gap_lshift_rshift.f mapfns_lib.f)
 
@@ -18,7 +18,7 @@ set_target_properties(f2c_gap_lshift_rshift_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline) ─────────────────────────────
-deepf2c_add_convert(gap_lshift_rshift ${FORT_SRCS})
+alforce_add_convert(gap_lshift_rshift ${FORT_SRCS})
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

@@ -13,7 +13,7 @@
 ! implied-DO body by reference (``[=, &rv]``) — passes both.
 !
 ! Fortran:   PASS (compiles and runs, prints the real sequence + PASS)
-! deepf2c:   FAIL without the fix (CPP_BUILD_FAIL — capture by copy of
+! alforce:   FAIL without the fix (CPP_BUILD_FAIL — capture by copy of
 !            incomplete type 'float []'), PASS with it.
       MODULE GAP_VMOD
         IMPLICIT NONE

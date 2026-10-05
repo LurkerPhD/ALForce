@@ -13,7 +13,7 @@
 ## 1. todo_v2.yml 格式规范
 
 ```markdown
-# DeepF2C 待办列表 (v2)
+# ALForce 待办列表 (v2)
 
 > 更新: 2026-08-06 12:00:00
 > 生成: scripts_v2/test.py run
@@ -146,7 +146,7 @@ scripts_v2/test.py report                   # 汇总 tests/cache/results/
   "DIFF 时退出 0 + edd_loop 读 ctest_output.log 补救" hack)。
 - **缓存(三阶段,内容指纹)**:`run_config` 分 A 转换 / B 结果缓存 / C 编译运行。
   - 阶段 A 总是请求 `f2c_<t>_convert` targets —— CMake DEPENDS 图
-    (src/ .py + runtime .h + 测试源)决定 deepf2c 是否重转;结果缓存
+    (src/ .py + runtime .h + 测试源)决定 alforce 是否重转;结果缓存
     **永不跳过转换**(否则 agent 修复后验证会命中旧缓存)。
   - 阶段 B 用 **内容 md5 指纹** 判定冗余:`md5(测试源) ⊕ md5(生成的
     .cpp/.h 集合) ⊕ md5(runtime 全部 .h) ⊕ md5(g++ 版本)`。

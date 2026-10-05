@@ -3,7 +3,7 @@ C MYSTRAN MITC4_B hot statement (per element, per integration point):
 C     BM(1,:) = HALF*(ONE - TWO*a_A + S + 2*a_A*S*S)*BM_A(1,:)
 C             + HALF*(ONE - TWO*a_B - S + 2*a_B*S*S)*BM_B(1,:)
 C             + ... (5 scalar*row-slice terms summed into one output row)
-C gfortran fuses this into a single stack loop (no heap).  deepf2c lowers
+C gfortran fuses this into a single stack loop (no heap).  alforce lowers
 C each .slice + scalar* + + to a heap-allocating runtime operator, so this
 C micro-pattern should show a large C++/Fortran ratio.
 C PERF_XFAIL   (known-slow: array-section expression allocates per-op temp.

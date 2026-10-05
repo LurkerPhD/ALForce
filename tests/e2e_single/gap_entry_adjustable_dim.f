@@ -7,7 +7,7 @@ C     Extracted from: benchmarks/NASTRAN-95/source/mis/sort.f
 C     Original: SUBROUTINE SORT(...) with INTEGER Z(NR,1) and
 C               ENTRY SORTF(...,Z,...) where Z's dim is parameter NR
 C     ifort:     OK
-C     deepf2c:   FAIL (generate: invalid literal for int() with base 10: 'NR')
+C     alforce:   FAIL (generate: invalid literal for int() with base 10: 'NR')
       subroutine sort(nr, z)
       integer z(nr, 1)
       z(1, 1) = 10

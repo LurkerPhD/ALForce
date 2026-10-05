@@ -2,7 +2,7 @@
 error, not a silent drop.
 
 MYSTRAN's ``PRINT_BUILD_INFO.F90`` uses ``#include <*_GENERATED.F90.inc>`` to
-pull in CMake-configure-time-generated Fortran code.  When deepf2c's include
+pull in CMake-configure-time-generated Fortran code.  When alforce's include
 path misses the generated ``.inc`` (the original Fortran build resolves it
 via its ``-I``), the include is unresolvable.  Silently dropping it would
 emit a ``.cpp`` that calls undefined symbols (the ``PRINT_BUILD_INFO``

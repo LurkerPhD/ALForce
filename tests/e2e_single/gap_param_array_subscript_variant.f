@@ -11,7 +11,7 @@ C           table is the sole authority — the call-argument side of this
 C           lesson is gap_param_global_name_shadow).
 C
 C     Fortran:   PASS (POLLUTER prints 1 2 3 4, USER prints 2 3 5 7)
-C     deepf2c:   must PASS after the structural fix
+C     alforce:   must PASS after the structural fix
       PROGRAM MAIN
       IMPLICIT NONE
       CALL POLLUTER()

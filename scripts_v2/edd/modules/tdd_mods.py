@@ -27,7 +27,7 @@ def _dispatchable_open(entries) -> todo_v2.Entry | None:
     reach the agent — dispatching them would retry forever:
 
     - FORTRAN_BUILD_FAIL: the Fortran reference cannot build, so there is
-      no baseline to compare against (the failure lives outside deepf2c).
+      no baseline to compare against (the failure lives outside alforce).
       Extraction rejects them (edd/verify.py::verify_test_fails) and the
       TDD loop skips them the same way.
     - blacklisted tests: the runner SKIPs their configs unconditionally,

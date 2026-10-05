@@ -1,7 +1,7 @@
 # gap_module_param_array_value_ref — USE ... ONLY imported module PARAMETER
 # ARRAY referenced as a value (SSV(LL), HHV(LL)).  With the defining module in
 # the pipeline input (MYSTRAN all-cpp project mode, where CONSTANTS_GAUSS is
-# part of the project scan), deepf2c neither inlines the constant array nor
+# part of the project scan), alforce neither inlines the constant array nor
 # emits a binding/extern declaration for it — the generated C++ uses the bare
 # identifier → BUILD_FAIL.
 #
@@ -15,7 +15,7 @@
 #   ORDER_GAUSS.cpp:52: error: 'ssv' was not declared in this scope; did you mean 'sss'?
 #   ORDER_GAUSS.cpp:53: error: 'hhv' was not declared in this scope; did you mean 'hhh'?
 #
-# When the defining module is NOT in the pipeline input, deepf2c emits a
+# When the defining module is NOT in the pipeline input, alforce emits a
 # mangled F2C_ABI_MODULE(...) extern that links against the Fortran-side
 # read-only PARAMETER storage (gfortran materializes module PARAMETER arrays
 # in .rodata) — that path works.  With the module in the input (as in the
@@ -28,9 +28,9 @@
 # Fortran.
 #
 # Fortran: PASS (prints SSS/HHH rows; SSS(1)=SSV(3)=0.0, HHH(1)=HHV(3)=0.888888888888889)
-# deepf2c: FAIL (build: 'ssv'/'hhv' was not declared)
+# alforce: FAIL (build: 'ssv'/'hhv' was not declared)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod_gauss_const.f90)
 
@@ -44,7 +44,7 @@ set_target_properties(f2c_gap_module_param_array_value_ref_${FC_COMPILER} PROPER
 add_dependencies(all_fortran f2c_gap_module_param_array_value_ref_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — mod_gauss_const.f90 + sub.f90 → C++) ──
-deepf2c_add_convert(gap_module_param_array_value_ref mod_gauss_const.f90 sub.f90)
+alforce_add_convert(gap_module_param_array_value_ref mod_gauss_const.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 native, mod_gauss_const.cpp + sub.cpp C++) ─
 set(GENERATED_CPP

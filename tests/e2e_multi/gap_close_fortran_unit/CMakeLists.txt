@@ -6,7 +6,7 @@
 # the gfortran connection.  f2c::close(8) is a no-op for units opened
 # by the Fortran runtime → the reopen fails with IOSTAT=5002.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f gapclos.f)
 
@@ -18,7 +18,7 @@ set_target_properties(f2c_gap_close_fortran_unit_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline — gapclos.f) ─
-deepf2c_add_convert(gap_close_fortran_unit gapclos.f)
+alforce_add_convert(gap_close_fortran_unit gapclos.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

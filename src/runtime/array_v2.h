@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-// deepf2c runtime — Unified Array Type (owning + view)
+// alforce runtime — Unified Array Type (owning + view)
 //
 // Single type f2c::arr<T, N> with _is_view flag:
 //   _view_ptr==nullptr  — owning (std::vector backend)

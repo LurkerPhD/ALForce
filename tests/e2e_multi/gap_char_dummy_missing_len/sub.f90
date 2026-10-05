@@ -8,7 +8,7 @@
 ! sub.f90 (converted to C++) calls FMT_ES14_6 (kept native Fortran, compiled
 ! with -fcheck=bounds).  FMT_ES14_6's OUT dummy is CHARACTER(14).  gfortran's
 ! calling convention passes a hidden string-length argument after the character
-! pointer; deepf2c omits it because FMT_ES14_6.f90 is part of the same
+! pointer; alforce omits it because FMT_ES14_6.f90 is part of the same
 ! conversion batch (it assumes a C++->C++ call).  The native Fortran callee
 ! then reads a garbage length and dies with:
 !

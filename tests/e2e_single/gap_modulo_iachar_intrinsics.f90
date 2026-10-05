@@ -8,7 +8,7 @@
 ! FMT_I8_RJ.f90 / LOADE.f90 (iachar).
 !
 ! Fortran:   PASS (prints 2 then 97 then PASS)
-! deepf2c:   FAIL (H008: untyped HirFunctionCall 'modulo'/'iachar')
+! alforce:   FAIL (H008: untyped HirFunctionCall 'modulo'/'iachar')
 program gap_modulo_iachar_intrinsics
   implicit none
   integer :: m

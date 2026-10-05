@@ -1,7 +1,7 @@
 ! gap_automatic_array_module_bound_2 — a LOCAL (non-dummy) automatic array
 ! whose explicit-shape extent is an ARITHMETIC EXPRESSION (n-1) over a
 ! USE ... ONLY imported module variable from an external (unconverted)
-! module.  deepf2c emits the pure-symbol extent as F2C_ABI_MODULE(...) but the
+! module.  alforce emits the pure-symbol extent as F2C_ABI_MODULE(...) but the
 ! expression extent as a bare identifier (f2c::arr<f2c_i4> iexpr(n-1)) →
 ! undeclared identifier → BUILD_FAIL.
 !

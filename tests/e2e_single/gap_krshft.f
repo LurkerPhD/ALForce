@@ -1,7 +1,7 @@
 C gap_wh_krshft.f — Source: benchmarks/NASTRAN-95/source/mis/krshft.f
 C Siege cycle: krshft  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL)
+C alforce:   FAIL (BUILD_FAIL)
 C
 C ENTRY KLSHFT has a goto label_20 that is defined in the shared
 C trailing body after the entry.  The ENTRY function skips shared

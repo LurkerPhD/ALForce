@@ -1,7 +1,7 @@
 C gap_wh_mma.f — Source: benchmarks/NASTRAN-95/source/mis/mma.f
 C Siege cycle: mma  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL)
+C alforce:   FAIL (BUILD_FAIL)
 C
 C MODULE is used as a variable name (INTEGER MODULE(3)).
 C The lexer tokenizes MODULE as KEYWORD, causing the parser to

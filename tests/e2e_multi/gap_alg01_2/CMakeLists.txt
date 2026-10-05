@@ -17,11 +17,11 @@
 #
 # This test pins the deterministic translation defect: a COMMON-free
 # unit converted alongside COMMON-bearing units must not include
-# common_blocks.h.  Current deepf2c FAILs the structural assertion
+# common_blocks.h.  Current alforce FAILs the structural assertion
 # (CTest "gap_alg01_2_check"); a per-file COMMON include (the file's own
 # COMMON blocks, not the global ctx.common_blocks_ir) fixes it.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.f alg01_nocm.f common_src.f)
 
@@ -33,7 +33,7 @@ set_target_properties(f2c_gap_alg01_2_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline — alg01_nocm.f + common_src.f) ──
-deepf2c_add_convert(gap_alg01_2 alg01_nocm.f common_src.f)
+alforce_add_convert(gap_alg01_2 alg01_nocm.f common_src.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)
@@ -62,7 +62,7 @@ add_dependencies(all_cpp     f2c_gap_alg01_2_cpp)
 #            (b) run comparison (auxiliary) ──
 # Structural assertion: alg01_nocm.f has no COMMON, so its generated
 # .cpp must not include common_blocks.h (project-wide COMMON storage).
-# Current deepf2c emits the include (LowerToCppIRPass uses the GLOBAL
+# Current alforce emits the include (LowerToCppIRPass uses the GLOBAL
 # ctx.common_blocks_ir instead of this file's COMMON blocks) → FAILs.
 add_test(NAME "gap_alg01_2"
     COMMAND ${Python3_EXECUTABLE} -c

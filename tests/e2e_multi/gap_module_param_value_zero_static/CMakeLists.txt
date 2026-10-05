@@ -4,7 +4,7 @@
 # results (DIFF), mirroring PRINCIPAL_STRAIN_2D (SB-VD0114.DAT).
 #
 # mod.f90 + sub.f90 are converted to C++ together (the module must be in the
-# pipeline input for deepf2c to emit the local zero static — an unconverted
+# pipeline input for alforce to emit the local zero static — an unconverted
 # external module produces F2C_ABI_MODULE(...) references instead).  mod.cpp
 # holds the correct module values (static f2c_r8 half = 0.5;) but sub.cpp
 # declares its OWN `static f2c_r8 half = {};` (zero) and uses that in the
@@ -12,9 +12,9 @@
 # native Fortran, mirroring the MYSTRAN mixed build.
 #
 # Fortran: PASS
-# deepf2c: FAIL (DIFF — MEAN/SMAJOR/SMINOR/ANGLE computed with HALF=0)
+# alforce: FAIL (DIFF — MEAN/SMAJOR/SMINOR/ANGLE computed with HALF=0)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -28,7 +28,7 @@ set_target_properties(f2c_gap_module_param_value_zero_static_${FC_COMPILER} PROP
 add_dependencies(all_fortran f2c_gap_module_param_value_zero_static_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — mod.f90 + sub.f90 → C++) ─────
-deepf2c_add_convert(gap_module_param_value_zero_static mod.f90 sub.f90)
+alforce_add_convert(gap_module_param_value_zero_static mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 native, mod.cpp + sub.cpp C++) ─
 set(GENERATED_CPP

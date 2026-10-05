@@ -1,6 +1,6 @@
 ! gap_module_var_array_extent — a dummy-argument array whose explicit-shape
 ! extents reference a USE ... ONLY imported module variable from an external
-! (unconverted) module.  deepf2c emits the extents as bare identifiers
+! (unconverted) module.  alforce emits the extents as bare identifiers
 ! (std::array<int, 2>{n, n}) instead of F2C_ABI_MODULE(...), so the generated
 ! C++ references an undeclared identifier → BUILD_FAIL.
 !

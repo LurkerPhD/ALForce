@@ -1,7 +1,7 @@
 C gap_wh_matprt.f — Source: benchmarks/NASTRAN-95/source/mis/matprt.f
 C Siege cycle: matprt  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL)
+C alforce:   FAIL (BUILD_FAIL)
 C
 C Two bugs:
 C 1. ENTRY body references label via goto in the shared trailing

@@ -13,9 +13,9 @@
 # check_cross_file_include.py asserts the generated caller include path
 # contains the deep/ directory.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
-deepf2c_add_convert(gap_a82int main.f deep/na12if.f)
+alforce_add_convert(gap_a82int main.f deep/na12if.f)
 
 # ── CTest - verify the cross-file include carries the deep subdir ──
 add_test(NAME "gap_a82int"

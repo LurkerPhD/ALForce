@@ -4,7 +4,7 @@ C 生产周期: piklvl  失败: DIFF (D01-01-1A, BANDWIDTH 16 vs 15, SEQGP 不�
 C
 C 根因:
 C   变量名 END 是 Fortran 保留字。piklvl.f 声明了 INTEGER END 并在
-C   DO 循环体内使用 END=SIZE(I)+J-1 赋值。deepf2c 解析时把这一行
+C   DO 循环体内使用 END=SIZE(I)+J-1 赋值。alforce 解析时把这一行
 C   当作 END 语句(程序/子程序结束边界), 导致 DO 270 循环体在第一条
 C   语句 J=STPT(I) 后即被截断:
 C     for (i = 1; i <= xc; ++i) { j = stpt(i); }   ! 只有这一句在循环内
@@ -13,7 +13,7 @@ C   且循环结束后 i=xc+1, size_(i) 越界读。
 C   对照实验: 把 END 改名为 EE 后 4 配置全部 PASS → 触发点就是 END 变量名。
 C
 C Fortran:   通过 (打印 PASS)
-C deepf2c:   失败 (DIFF: 循环体截断 → 结果错误/越界)
+C alforce:   失败 (DIFF: 循环体截断 → 结果错误/越界)
       SUBROUTINE GAPDO(XC, SIZE, STPT, NHIGH, NLOW, NACUM, IDPTH)
       INTEGER SIZE(1), STPT(1), NHIGH(1), NLOW(1), NACUM(1)
       INTEGER XC, IDPTH, END

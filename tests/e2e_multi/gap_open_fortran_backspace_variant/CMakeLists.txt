@@ -7,7 +7,7 @@
 # converted READ position unpublished) prints LINE1/LINE2/LINE3 —
 # the first Fortran READ re-reads the line the C++ side consumed.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f io_cpp.f90)
 
@@ -19,7 +19,7 @@ set_target_properties(f2c_gap_open_fortran_backspace_variant_${FC_COMPILER} PROP
 )
 
 # ── 2) Convert target (pipeline — io_cpp.f90 to C++) ─────────
-deepf2c_add_convert(gap_open_fortran_backspace_variant io_cpp.f90)
+alforce_add_convert(gap_open_fortran_backspace_variant io_cpp.f90)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

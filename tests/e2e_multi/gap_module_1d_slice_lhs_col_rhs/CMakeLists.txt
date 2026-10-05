@@ -1,6 +1,6 @@
 # gap_module_1d_slice_lhs_col_rhs — USE-imported external-module 1D array as
 # the LHS of a full-slice assignment whose RHS is a 2D local-array column
-# section.  deepf2c lowers STRESS(:) = STRESS_OUT(:,M) to a per-element loop
+# section.  alforce lowers STRESS(:) = STRESS_OUT(:,M) to a per-element loop
 # on the module-array reference whose RHS stays a whole slice view
 # (`stress[_f2c_wi] = stress_out.slice(f2c::range{1, 9}, m)`), and the bare
 # C-array module reference cannot take a whole-array copy → g++ type error
@@ -8,7 +8,7 @@
 # OFP3_ELFE_2D.cpp:209's compile error (sub.f90 converted; mod.f90 +
 # driver.f90 stay native Fortran).
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -26,7 +26,7 @@ add_dependencies(all_fortran f2c_gap_module_1d_slice_lhs_col_rhs_${FC_COMPILER})
 # mod.f90 is in the convert list ONLY so the symbol collector sees STRESS's
 # explicit-shape declaration (mirroring MODEL_STUF.f90 feeding the collector
 # while staying a native stem in the MYSTRAN mixed build).
-deepf2c_add_convert(gap_module_1d_slice_lhs_col_rhs mod.f90 sub.f90)
+alforce_add_convert(gap_module_1d_slice_lhs_col_rhs mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

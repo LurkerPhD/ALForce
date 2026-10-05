@@ -3,7 +3,7 @@
 ! Source: MYSTRAN/Source/EMG/EMG4/MITC_COVARIANT_BASIS.f90
 ! 生产周期: MITC_COVARIANT_BASIS  失败: DIFF (raasch_hook_k6rot_10.0.bdf, 3994 diffs)
 ! Fortran:   通过 (编译并运行)
-! deepf2c:   失败 (C++ 运行输出与 Fortran 不同 -> DIFF)
+! alforce:   失败 (C++ 运行输出与 Fortran 不同 -> DIFF)
 !
 ! 根因: DO 循环内相邻的两条 slice 自累加语句各走一遍 fused scalar loop
 !       lowering（stmt_hir.py 的 loop-invariant scalar hoist，commit c9c3aaae），

@@ -22,7 +22,7 @@
 #   f2c_gap_misaligned_char_actuals_fortran — both files as Fortran
 #   f2c_gap_misaligned_char_actuals_cpp     — both files -> C++
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS main.f callee.f)
 
@@ -59,7 +59,7 @@ set_target_properties(f2c_gap_misaligned_char_actuals_${FC_COMPILER} PROPERTIES
 )
 
 # ---- 2) Convert target ---------------------------------------
-deepf2c_add_convert(gap_misaligned_char_actuals main.f callee.f)
+alforce_add_convert(gap_misaligned_char_actuals main.f callee.f)
 
 # ---- 3) C++ executable (both files -> C++) -------------------
 set(GENERATED_CPP

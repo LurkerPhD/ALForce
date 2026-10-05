@@ -3,13 +3,13 @@ C Source: benchmarks/NASTRAN-95/source/mis/pload3.f
 C   EQUIVALENCE (BGPD(1),IBGPD(1),DSHP(1,1))
 C   BGPD(4) = 4 REALs (16 bytes)
 C   DSHP(3,32) = 96 DOUBLE PRECISIONs (768 bytes)
-C deepf2c: bgpd(96) REALs = 384 bytes, dshp ptr = bgpd.data (same 384 bytes)
+C alforce: bgpd(96) REALs = 384 bytes, dshp ptr = bgpd.data (same 384 bytes)
 C   dshp[95] at offset 760 overflows by 376 bytes → heap corruption
 C Subsequent large heap allocation (like ihex's cn(3,32)=96 doubles)
 C   encounters corrupted heap metadata → malloc(): invalid size
 C
 C Fortran: OK (allocates max of equivalenced arrays = 768 bytes)
-C deepf2c: FAIL (heap corruption → crash on subsequent allocation)
+C alforce: FAIL (heap corruption → crash on subsequent allocation)
       SUBROUTINE EQUIV_OVERFLOW
       REAL BGPD(4)
       DOUBLE PRECISION DSHP(3,32)

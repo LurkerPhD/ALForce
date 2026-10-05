@@ -10,7 +10,7 @@
 #
 # See the header comments in gm_m.f90 / consumer.f90.
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 consumer.f90 gm_m.f90)
 
@@ -24,7 +24,7 @@ set_target_properties(f2c_gap_generic_interface_module_proc_${FC_COMPILER} PROPE
 add_dependencies(all_fortran f2c_gap_generic_interface_module_proc_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — consumer.f90 + gm_m.f90 → C++) ─
-deepf2c_add_convert(gap_generic_interface_module_proc ${FORT_SRCS})
+alforce_add_convert(gap_generic_interface_module_proc ${FORT_SRCS})
 
 # ── 3) C++ executable (driver.f90 native, consumer.cpp + gm_m.cpp C++) ─
 # gm_m is compiled into both targets → each writes its own .mod, so the module

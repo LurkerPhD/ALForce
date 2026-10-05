@@ -1,5 +1,5 @@
 # ═════════════════════════════════════════════════════════════════════════
-# DeepF2C  Target Project CMake Integration Template
+# ALForce  Target Project CMake Integration Template
 #
 # Usage:
 #   1. Run pipeline to generate C++ code into f2c_output/
@@ -32,7 +32,7 @@ endif()
 
 set(CMAKE_Fortran_FLAGS "${F2C_FORT_FLAGS}" CACHE STRING "Fortran flags" FORCE)
 
-# ── DeepF2C paths ────────────────────────────────────────────
+# ── ALForce paths ────────────────────────────────────────────
 set(F2C_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src")
 set(F2C_GEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/f2c_output")
 

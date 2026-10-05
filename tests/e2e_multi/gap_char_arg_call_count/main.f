@@ -13,7 +13,7 @@ C (call_hir only appends it for variable/char_star actuals) — 6 arguments
 C against a 7-void* declaration → g++ error.
 C
 C Fortran:   PASS (calls the DPBTRF stub twice, prints GAP OK)
-C deepf2c:   FAIL (main.cpp: 'too few arguments to dpbtrf_' — C++ build fails)
+C alforce:   FAIL (main.cpp: 'too few arguments to dpbtrf_' — C++ build fails)
       SUBROUTINE GAP_CVAR
       INTEGER NDOFL, KU, IERR
       REAL*8 RFAC(10)

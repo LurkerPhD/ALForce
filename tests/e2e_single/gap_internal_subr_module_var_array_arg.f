@@ -1,6 +1,6 @@
 ! gap_internal_subr_module_var_array_arg — a CONTAINS-internal subroutine
 ! that, via host association, reads a MODULE variable and indexes the host's
-! dummy ARRAY argument. deepf2c lowers the internal subroutine to a lambda,
+! dummy ARRAY argument. alforce lowers the internal subroutine to a lambda,
 ! but inside the lambda it emits the module variable as a BARE name (no
 ! F2C_ABI_MODULE(...) qualifier) and emits the host dummy-array indexing as a
 ! FUNCTION CALL on the raw pointer -> g++ BUILD_FAIL.
@@ -34,7 +34,7 @@
 ! emitted as a function call instead of an element access.
 !
 ! Fortran: PASS (prints A(1..3) = 10..30)
-! deepf2c: FAIL (generated C++ does not compile: 'eig_msglvl' not declared,
+! alforce: FAIL (generated C++ does not compile: 'eig_msglvl' not declared,
 !          'j' not declared, 'a(imid, i)' expression cannot be used as a function)
       MODULE GAP_MSGLVL_MOD
         INTEGER :: EIG_MSGLVL = 0

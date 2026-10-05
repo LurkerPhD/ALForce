@@ -1,5 +1,5 @@
 C gap_io_list_call_hidden_len — Fortran-only stub for IFUN.
-C Kept OUT of f2c_convert.txt so deepf2c sees the call as external and must
+C Kept OUT of f2c_convert.txt so alforce sees the call as external and must
 C build the fallback forward declaration from its own call-site count; the
 C native Fortran object provides the symbol to both executables.
 C

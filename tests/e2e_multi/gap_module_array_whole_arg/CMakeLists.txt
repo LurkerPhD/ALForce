@@ -10,10 +10,10 @@
 # EIG_LANCZOS_ARPACK_ADAPTIVE.f90 `CALL MATADD_SSS_NTERM(... I_KLL, J_KLL,
 # SYM_KLL, ...)` where I_KLL/J_KLL/SYM_KLL come from SPARSE_MATRICES.
 #
-# deepf2c:   FAIL (build: expression cannot be used as a function)
+# alforce:   FAIL (build: expression cannot be used as a function)
 # Fortran:   PASS (prints PASS)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -29,7 +29,7 @@ add_dependencies(all_fortran f2c_gap_module_array_whole_arg_${FC_COMPILER})
 # ── 2) Convert target (pipeline — mod.f90 for type resolution + sub.f90) ──
 #    mod.f90 is in the convert list so ModuleUsePass collects IV as an array
 #    global; it stays native Fortran in the mixed build (see below).
-deepf2c_add_convert(gap_module_array_whole_arg mod.f90 sub.f90)
+alforce_add_convert(gap_module_array_whole_arg mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver + mod native, sub.cpp C++) ─
 # mod.f90 is compiled natively in the mixed build even though it is in the

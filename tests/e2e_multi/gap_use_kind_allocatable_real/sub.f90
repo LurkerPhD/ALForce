@@ -1,6 +1,6 @@
 ! gap_use_kind_allocatable_real — converted subroutine that USE-imports the
 ! module ALLOCATABLE array ME and references it through a whole-array
-! assignment and array subscripts.  deepf2c's ModuleUsePass re-parses the
+! assignment and array subscripts.  alforce's ModuleUsePass re-parses the
 ! external module source and reads only Declaration.kind (=0 for a
 ! USE-imported kind name), ignoring kind_name="DOUBLE", so ME's element type
 ! degrades to bare REAL → f2c_real (4-byte float).  The generated .h declares

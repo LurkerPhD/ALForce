@@ -12,8 +12,8 @@
 # The converted unit then sees the wrong width for it.
 #
 # Fortran:   PASS (kind(x) = 8, storage_size(x) = 64)
-# deepf2c:   FAIL (kind(x) = 4, storage_size(x) = 32) — the default width
-include(../../cmake/deepf2c_test.cmake)
+# alforce:   FAIL (kind(x) = 4, storage_size(x) = 32) — the default width
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub_check.f90 mod_kinds.f90 mod_b.f90)
 
@@ -27,7 +27,7 @@ set_target_properties(f2c_gap_native_module_scope_kind_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_gap_native_module_scope_kind_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — only sub_check.f90 → C++) ──────
-deepf2c_add_convert(gap_native_module_scope_kind sub_check.f90)
+alforce_add_convert(gap_native_module_scope_kind sub_check.f90)
 
 # ── 3) C++ executable (driver + mod_kinds/mod_b native, sub_check.cpp C++) ─
 # mod_kinds.f90 / mod_b.f90 are compiled into both targets → each writes its

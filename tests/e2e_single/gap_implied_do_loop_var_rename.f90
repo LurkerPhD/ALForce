@@ -15,7 +15,7 @@
 !   用了原始名 —— 参数与体不一致。
 !
 ! Fortran (-fno-automatic): 通过, 输出 1 2 3 4 5 6 / 6 5 4 3 2 1
-! deepf2c: 输出重复值 (每一列相同)
+! alforce: 输出重复值 (每一列相同)
       PROGRAM GAP_IMPLIED_DO_LOOP_VAR_RENAME
       CALL OUTER
       CALL OTHER

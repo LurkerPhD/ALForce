@@ -13,7 +13,7 @@
 ! Source: MYSTRAN LK1/L1A/FFIELD.f90
 !
 ! Fortran:   PASS (prints 1 1)
-! deepf2c:   FAIL (BUILD_FAIL: no matching f2c::index(fstring_view, char))
+! alforce:   FAIL (BUILD_FAIL: no matching f2c::index(fstring_view, char))
 program gap_index_fstring_view_char
   implicit none
   character(len=20) :: card

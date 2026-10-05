@@ -720,7 +720,7 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
 
     # 3b. C preprocessor CONDITIONAL directives are carried VERBATIM into
     # the generated C++ and the C++ compiler performs the branch cut.  That
-    # is the contract: deepf2c does not evaluate the conditions itself.
+    # is the contract: alforce does not evaluate the conditions itself.
     #
     # There used to be an evaluator here that dropped a group whose
     # condition was decidable over an EMPTY macro set (``#ifdef X`` ->
@@ -759,7 +759,7 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
         "warnings": [],
         "format": "fixed" if is_fixed else "free",
         # An unresolvable cpp #include is a conversion error: the original
-        # Fortran build's -I resolves it, so deepf2c is missing an include
+        # Fortran build's -I resolves it, so alforce is missing an include
         # dir.  Mark the file so downstream marks it F2C_FAIL instead of
         # silently emitting a .cpp that calls undefined symbols.
         "status": "error" if unresolved_includes else "ok",

@@ -6,7 +6,7 @@
 
 ```
 参考:     info=0  W=(1.56916,1.1486) (3.43084,-3.1486)
-deepf2c:  info=2  W=(nan,nan) (nan,nan)
+alforce:  info=2  W=(nan,nan) (nan,nan)
 ```
 
 `info=2` 是 `clahqr` 迭代次数超限。插桩位移计算，第一次就出现 `u=(-nan,0)`
@@ -40,7 +40,7 @@ std::sqrt(2,3)  = (1.41421, ~0)    应为 (1.674, 0.896)
 > `dominant_type_key` 的两条断言 —— 那才是"排名是类型的事实"这条性质本身。
 
 
-**留 unit（2026-10-02 重审）**: 值那一条是**容差**比较(`f2c::csqrt` 走 std::sqrt(complex), 末位可差 1 ULP; deepf2c 的 0.4550899 反而更接近精确值)。e2e 是**逐字**比较, 容差用例必然 DIFF。另两条查发射的 helper 名与 `import src` 的分派单元。
+**留 unit（2026-10-02 重审）**: 值那一条是**容差**比较(`f2c::csqrt` 走 std::sqrt(complex), 末位可差 1 ULP; alforce 的 0.4550899 反而更接近精确值)。e2e 是**逐字**比较, 容差用例必然 DIFF。另两条查发射的 helper 名与 `import src` 的分派单元。
 """
 
 from __future__ import annotations
@@ -112,7 +112,7 @@ def test_complex_sqrt_value_matches_gfortran(tmp_path):
     比较是**容差**比较，不是逐位比较：`f2c::csqrt` 走
     `std::sqrt(std::complex<float>)`，libstdc++ 内部经 `hypot`/double 计算
     再舍入回 float；gfortran 全程 float。两者都对，末位可差 1 ULP
-    （此处 deepf2c 的 `0.4550899` 反而更接近精确值 `0.45508986...`，
+    （此处 alforce 的 `0.4550899` 反而更接近精确值 `0.45508986...`，
     gfortran 的 `0.4550898` 是 float 算法的舍入）。**逐位相等不是本测试
     的诉求**，缺陷（NaN / 分量级开方）在容差下依然会被抓住 —— 分量级
     开方给出的实部是 `sqrt(2)=1.414`，与 `0.455` 相差甚远。
@@ -148,10 +148,10 @@ def test_complex_sqrt_value_matches_gfortran(tmp_path):
 
     # 正确值约为 (0.455, 1.099)，且应与 gfortran 一致到 float 精度。
     assert g["C"][0] == pytest.approx(w["C"][0], rel=1e-6, abs=1e-7), (
-        f"复数开方实部不对：deepf2c {g['C'][0]} vs gfortran {w['C'][0]}"
+        f"复数开方实部不对：alforce {g['C'][0]} vs gfortran {w['C'][0]}"
         f"（分量级开方会给 {math.sqrt(2.0):.7f}）")
     assert g["C"][1] == pytest.approx(w["C"][1], rel=1e-6, abs=1e-7), (
-        f"复数开方虚部不对：deepf2c {g['C'][1]} vs gfortran {w['C'][1]}"
+        f"复数开方虚部不对：alforce {g['C'][1]} vs gfortran {w['C'][1]}"
         "（分量级开方会给 0）")
 
     # 反向红线：实数开方不受影响。

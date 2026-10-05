@@ -6,7 +6,7 @@ C Root cause: a DATA-initialized INTEGER ARRAY (here MCB, DATA MCB
 C /304,0,0,2,1,0,0/) must keep its SAVE state across calls -- under
 C -fno-automatic (and by default in gfortran) DATA variables are
 C SAVE-like, so a counter element (MCB(2)) accumulates across calls.
-C deepf2c hoists SCALAR DATA inits to file-scope static initializers
+C alforce hoists SCALAR DATA inits to file-scope static initializers
 C (see fix 82349e4f for LOGICAL DONE in eandm.f) but still emits ARRAY
 C DATA inits as function-entry assignments (`mcb(1)=304; mcb(2)=0; ...`
 C at the top of the translated body), which reset the array on EVERY
@@ -19,11 +19,11 @@ C COLUMNS" fatal message, so the benchmark output is truncated (DIFF).
 C
 C Minimal repro: DATA-initialized integer array with a counter element
 C incremented on each call. Fortran (-fno-automatic) prints 1,2,3
-C (accumulated: MCB(2)=0 initially, +1 on each call); deepf2c prints
+C (accumulated: MCB(2)=0 initially, +1 on each call); alforce prints
 C 1,1,1 (reset to 0 at entry, then +1).
 C
 C Fortran:   通过 (编译并运行，输出 1,2,3)
-C deepf2c:   失败 (DIFF: 每次调用重置 MCB(2)，输出 1,1,1)
+C alforce:   失败 (DIFF: 每次调用重置 MCB(2)，输出 1,1,1)
 C NEEDS_FNO_AUTOMATIC
       SUBROUTINE TALLY
       INTEGER MCB(7)

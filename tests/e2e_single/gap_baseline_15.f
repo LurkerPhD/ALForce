@@ -6,7 +6,7 @@ C         mpyl.cpp:65:22: error: 'ncolb' was not declared in this scope
 C         mpyl.cpp:67:26: error: 'nrowa' was not declared in this scope
 C         mpyl.cpp:70:30: error: 'ncola' was not declared in this scope
 C     Fortran:   通过 (gfortran 编译运行 exit 0, stdout 自检 PASS)
-C     deepf2c:   失败 (生成的 gapent_ 函数报 'ncolb' was not declared,
+C     alforce:   失败 (生成的 gapent_ 函数报 'ncolb' was not declared,
 C                 g++ 列偏移 22 与生产 mpyl.cpp:65:22 完全一致)
 C
 C 命名: gap_baseline_15 —— 第 15 次尝试 (前 14 次均被弃用)。

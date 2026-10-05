@@ -3,7 +3,7 @@ C Source: benchmarks/NASTRAN-95/source/mis/xgpibs.f
 C Prod cycle: xgpibs  Failure: CRASHED D01-00-0A (3.5s)
 C Root cause: Two EQUIVALENCE groups chain through a shared variable:
 C   (A(1), OS(1)) and (B(1), OS(2))
-C This means B(1) = A(2).  deepf2c generates B as a full alias of A
+C This means B(1) = A(2).  alforce generates B as a full alias of A
 C (offset 0) instead of offset 1, corrupting all subsequent operations.
       PROGRAM GAP_XGPIBS_3
       DIMENSION A(10), B(10), OS(3)

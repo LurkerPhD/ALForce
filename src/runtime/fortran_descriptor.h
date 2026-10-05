@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-// deepf2c runtime — native-Fortran array descriptor binding
+// alforce runtime — native-Fortran array descriptor binding
 //
 // When a MODULE that DEFINES an ALLOCATABLE (or POINTER) deferred-shape
 // array stays native Fortran in a mixed build, the module's linker symbol
@@ -1224,7 +1224,7 @@ inline arr<T, Rank> abs(const fortran_array<T, Rank>& a) {
 // BT_UNKNOWN=0, BT_INTEGER=1, BT_LOGICAL=2, BT_REAL=3, BT_COMPLEX=4,
 // BT_CHARACTER=6.  Default to BT_REAL: the aliased integer widths
 // (f2c_i4/f2c_i4, f2c_logical_t, ...) share one underlying C++ type per
-// configuration so they cannot all be specialized; a deepf2c-generated
+// configuration so they cannot all be specialized; a alforce-generated
 // callee only addresses the result buffer through data + dim strides and
 // never inspects dtype, and native gfortran callees of the SAME kind
 // (REAL result) read the matching code.  complex structs are still

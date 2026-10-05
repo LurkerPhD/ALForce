@@ -309,7 +309,7 @@ def _is_cpp_side_impl(unit_name: str) -> bool:
     Fortran source as a ``cpp_``-prefixed stub, and that stub must not bind
     BLOCK DATA-initialized COMMON members (the C++ side owns that storage).
 
-    This is the deepf2c incremental-conversion naming convention (see
+    This is the alforce incremental-conversion naming convention (see
     edd_loop / cpp_candidates), not an arbitrary Fortran rule — kept as a
     single named predicate so the convention is documented in one place
     (audit finding 8).  In single-file conversion the prefix is the only
@@ -3438,7 +3438,7 @@ class LowerToCppIRPass(Pass):
             #
             # EXCEPTION — a unit with ENTRY points keeps file-scope hoisting.
             # All entries of one procedure share a single set of locals
-            # (F2018 15.5.2.4) and deepf2c lowers each entry to its own C++
+            # (F2018 15.5.2.4) and alforce lowers each entry to its own C++
             # function, where a function-local static would be per-FUNCTION:
             # gap_implicit_save's INITCOUNT/SHOWCOUNT counter, gap_sgino's
             # PTAPE and gap_entry_data_uninit's DLD all break that way.

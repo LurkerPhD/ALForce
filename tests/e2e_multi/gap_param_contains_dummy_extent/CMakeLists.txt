@@ -1,14 +1,14 @@
 # gap_param_contains_dummy_extent — CONTAINS 内部过程的数组假参 shape 引用
-# USE 导入的 PARAMETER；deepf2c 在假参 void* 重建路径发出裸名 meldts
+# USE 导入的 PARAMETER；alforce 在假参 void* 重建路径发出裸名 meldts
 # （LINK0.cpp ELDT_PROC_FOR_RESTART 场景）。
 #
 # mod.f90 + sub.f90 都传给 pipeline；mixed build 中 mod.f90 保持 native
 # Fortran（mirrors SCONTR.f03），sub.cpp 用 C++ 编译 → BUILD_FAIL。
 #
-# deepf2c:   FAIL (build: 'meldts' was not declared in this scope)
+# alforce:   FAIL (build: 'meldts' was not declared in this scope)
 # Fortran:   PASS (prints PASS)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -22,7 +22,7 @@ set_target_properties(f2c_gap_param_contains_dummy_extent_${FC_COMPILER} PROPERT
 add_dependencies(all_fortran f2c_gap_param_contains_dummy_extent_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — mod.f90 + sub.f90 → C++) ──────
-deepf2c_add_convert(gap_param_contains_dummy_extent mod.f90 sub.f90)
+alforce_add_convert(gap_param_contains_dummy_extent mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver.f90 + mod.f90 native, sub.cpp C++) ─
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")

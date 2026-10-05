@@ -1,13 +1,13 @@
 C gap_wh_inptt2.f — Source: benchmarks/NASTRAN-95/source/mis/inptt2.f
 C Siege cycle: inptt2  Failure: BUILD_FAIL
 C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (BUILD_FAIL — COMMON array EQUIVALENCE'd variable
+C alforce:   FAIL (BUILD_FAIL — COMMON array EQUIVALENCE'd variable
 C            parsed as scalar, expression cannot be used as function)
 C
 C The parser does not handle multi-block COMMON (/BLANK/ /SYSTEM/ /PACKX/
 C /TYPE/ /ZZZZZZ/).  Later block names like SYSTEM/PACKX/TYPE are consumed
 C by inline DATA initializer parsing, and variables (PREC, NWDS, X) are
-C dropped or misassociated.  X ends up without dims, so deepf2c emits it
+C dropped or misassociated.  X ends up without dims, so alforce emits it
 C as a scalar ref, and x((k+base)) in a lambda fails to compile.
       PROGRAM GAP_WH_INPTT2
       IMPLICIT INTEGER (A-Z)

@@ -17,7 +17,7 @@ C       → 本案例: 第二次打开以 APPEND 追加 'second line' 被写成�
 C       读回第一行与 Fortran 不同 → DIFF。
 C
 C Fortran:   通过 (编译并运行, 追加写入, LINE1: first line)
-C deepf2c:   失败 (DIFF, C++ 覆盖写入, LINE1: second line)
+C alforce:   失败 (DIFF, C++ 覆盖写入, LINE1: second line)
       PROGRAM GAP_OPEN_SPEC_VALUE
       IMPLICIT NONE
       INTEGER UNIT, IOCHK

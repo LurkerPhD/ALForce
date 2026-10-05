@@ -1,7 +1,7 @@
 # gap_module_array_whole_arg
 
 跨文件测试：转换后的子程序把 USE 导入的、来自**跨文件模块**的 ALLOCATABLE
-（deferred-shape）数组作为**整数组实际参数**传给另一个子程序时，deepf2c 把实参降低为
+（deferred-shape）数组作为**整数组实际参数**传给另一个子程序时，alforce 把实参降低为
 `.data()`（`CppDataRef`），但使用方单元对该数组的 `extern` 声明是
 `f2c::fortran_array<T,N>`（原生 Fortran 描述符视图，只有 `base()`、没有 `data()`），
 g++ 报 `error: expression cannot be used as a function`。

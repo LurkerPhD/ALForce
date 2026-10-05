@@ -1,7 +1,7 @@
 ! gap_read_ahead_backspace — 来源: benchmarks/MYSTRAN/Source/LK1/L1U/NEXTC0.f90 (stem NEXTC0)
 ! 生产周期: NEXTC0  失败: DIFF (ELEPRO: PROGRAMMING ERROR, TOO MANY ELEMENTS. LIMIT = 3)
 ! Fortran:   通过 (编译并运行, 自检 PASS)
-! deepf2c:   失败 (混合构建中 C++ f2c::backspace 对 gfortran 打开的 unit 回退失效,
+! alforce:   失败 (混合构建中 C++ f2c::backspace 对 gfortran 打开的 unit 回退失效,
 !                     卡片流错位 -> LOADB0 元素计数错误 -> ELEPRO NELE>LELE)
 !
 ! 结构: driver.f90 (native Fortran) 模拟 LOADB0 的 bulk-data 读卡循环:

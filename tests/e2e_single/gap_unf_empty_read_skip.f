@@ -10,7 +10,7 @@ C       DO I = 1, SKIP
 C          READ(L5A,IOSTAT=IOCHK)      ! empty READ — skip one unformatted record
 C       ENDDO
 C   An empty unformatted READ must skip the ENTIRE next record (header
-C   marker + data + trailer marker).  deepf2c emits it as
+C   marker + data + trailer marker).  alforce emits it as
 C       f2c::read(unit).unformatted();
 C   whose read_builder never calls _unformatted_read_marker() (that only
 C   happens from the operator, overloads), so the destructor's
@@ -25,7 +25,7 @@ C records (1.0, 2.0, 3.0), skip record 1 with an empty READ, then read
 C the next record.  Fortran yields 2.0; the generated C++ yields 1.0.
 C
 C Fortran:  OK (compiles and runs; empty READ skips a record)
-C deepf2c:  FAIL (DIFF — empty unformatted READ is a no-op)
+C alforce:  FAIL (DIFF — empty unformatted READ is a no-op)
       PROGRAM GAP_UNF_EMPTY_READ_SKIP
       INTEGER I, SKIP
       DOUBLE PRECISION VAL

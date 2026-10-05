@@ -4,9 +4,9 @@
 # Source: NASTRAN mds/dbmmgr.f + mis/case.f
 #
 # ifort:     OK
-# deepf2c:   FAIL (build: 'case_' was not declared in this scope)
+# alforce:   FAIL (build: 'case_' was not declared in this scope)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f case.f usecase.f)
 
@@ -18,7 +18,7 @@ set_target_properties(f2c_gap_proc_name_if_only_${FC_COMPILER} PROPERTIES
 )
 
 # -- 2) Convert target (pipeline - case.f + usecase.f for cross-file context) --
-deepf2c_add_convert(gap_proc_name_if_only case.f usecase.f)
+alforce_add_convert(gap_proc_name_if_only case.f usecase.f)
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)

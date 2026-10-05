@@ -5,12 +5,12 @@ C   全部 21 diffs 均为 *ERROR 1702: FORMAT ERROR IN FIELD N OF PREVIOUS CARD
 C   (CRDERR 因 IERRFL(IFLD)='Y' 打印)，后续求解输出整体缺失。
 C 根因: NASTRAN 卡片 REAL 字段使用尾随符号指数（如 '2.5+1' = 2.5e1、
 C   '3.0-2' = 3.0e-2、'1.21490661621-4'）。Fortran F 编辑符输入按标准
-C   接受该形式（gfortran IOSTAT=0）；deepf2c 生成的 C++ 在
+C   接受该形式（gfortran IOSTAT=0）；alforce 生成的 C++ 在
 C   src/runtime/io.h read_builder 中用 strtod 解析，strtod 在尾随符号处
 C   停止且其后仍有非空格 → complete=false → read_error → IOSTAT/=0 →
 C   R8FLD 置 IERRFL(IFLD)='Y' → CRDERR 报 1702 格式错误。
 C Fortran: 通过 (全部字段 IOSTAT=0，值正确，输出 PASS)
-C deepf2c: 失败 (DIFF，尾随符号指数字段 IOSTAT/=0)
+C alforce: 失败 (DIFF，尾随符号指数字段 IOSTAT/=0)
       PROGRAM GAP_F16_TRAILING_SIGN_EXP
       IMPLICIT NONE
       INTEGER :: IOCHK, NFAIL

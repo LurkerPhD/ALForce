@@ -1,7 +1,7 @@
 C     gap_use_module_param_char - source: benchmarks/MYSTRAN/Source/LK4/DSBAND_PREFAC.f
 C     production cycle: LK4/DSBAND_PREFAC   failure: BUILD_FAIL
 C
-C     Root cause: deepf2c mishandles USE-imported module PARAMETER
+C     Root cause: alforce mishandles USE-imported module PARAMETER
 C     constants.  DSBAND_PREFAC.f does
 C       USE ARPACK_LANCZOS_EIG, ONLY : dsaupd, dseupd, cr13_a
 C     where cr13_a is a module PARAMETER
@@ -20,7 +20,7 @@ C     After cross-file conversion subs.cpp references bare `cr13` with no
 C     declaration -> compile error.
 C
 C     Fortran:   PASS (compiles and runs, prints PASS)
-C     deepf2c:   FAIL (BUILD_FAIL - 'cr13' was not declared in this scope)
+C     alforce:   FAIL (BUILD_FAIL - 'cr13' was not declared in this scope)
 C
       MODULE GAP_MOD
         IMPLICIT NONE

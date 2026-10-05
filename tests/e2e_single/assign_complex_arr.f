@@ -1,7 +1,7 @@
       PROGRAM TEST_COMPLEX_ASSIGN
 C
 C     Minimal test for complex-to-complex array assignment.
-C     Tests whether deepf2c preserves imaginary parts when assigning
+C     Tests whether alforce preserves imaginary parts when assigning
 C     a complex expression to a complex array element indexed by a
 C     variable (non-constant index).
 C

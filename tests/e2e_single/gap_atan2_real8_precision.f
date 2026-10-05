@@ -11,7 +11,7 @@ C   double-precision PI (3.1415926535897931).  The 8.7e-8 error then
 C   propagates through T66/EM3/KE -> displacements -> SXY sign flip ->
 C   principal stress angle 180-degree flip in the benchmark output.
 C Fortran: passes (prints double-precision PI and OK)
-C deepf2c: fails (prints single-precision PI and FAIL)
+C alforce: fails (prints single-precision PI and FAIL)
 C
       PROGRAM GAPATAN
       IMPLICIT NONE

@@ -6,10 +6,10 @@
 # handles all of them.
 #
 # Fortran:   PASS (all four arrays allocated; J_CRS passed size=0)
-# deepf2c:   FAIL before fix (J_CRS/CRS/CRS2 stay unallocated ->
+# alforce:   FAIL before fix (J_CRS/CRS/CRS2 stay unallocated ->
 #            gfortran runtime error from the native consumer)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS gap_alloc_main.f90 gap_alloc_subr.f90 gap_use_subr.f90 gap_alloc_mod.f90)
 
@@ -23,7 +23,7 @@ set_target_properties(f2c_gap_allocate_zero_size_variant_${FC_COMPILER} PROPERTI
 add_dependencies(all_fortran f2c_gap_allocate_zero_size_variant_${FC_COMPILER})
 
 # ── 2) Convert target (pipeline — all 4 files) ─────────────────
-deepf2c_add_convert(gap_allocate_zero_size_variant ${FORT_SRCS})
+alforce_add_convert(gap_allocate_zero_size_variant ${FORT_SRCS})
 
 # ── 3) C++ executable (module + callers native, gap_alloc_subr.cpp C++) ──
 set(GENERATED_CPP "${GEN_DIR}/gap_alloc_subr.cpp")

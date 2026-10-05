@@ -14,10 +14,10 @@
 # UTIL/READ_L5A_UG_FOR_SUBCASE.f90 `IF (SIZE(UG_COL) < NDOFG)` where UG_COL
 # comes from COL_VECS.
 #
-# deepf2c:   FAIL (build: no matching function for call to 'size(...)')
+# alforce:   FAIL (build: no matching function for call to 'size(...)')
 # Fortran:   PASS (prints PASS)
 
-include(../../cmake/deepf2c_test.cmake)
+include(../../cmake/alforce_test.cmake)
 
 set(FORT_SRCS driver.f90 sub.f90 mod.f90)
 
@@ -33,7 +33,7 @@ add_dependencies(all_fortran f2c_gap_size_module_alloc_array_${FC_COMPILER})
 # ── 2) Convert target (pipeline — mod.f90 for type resolution + sub.f90) ──
 #    mod.f90 is in the convert list so ModuleUsePass collects ARR as an array
 #    global; it stays native Fortran in the mixed build (see below).
-deepf2c_add_convert(gap_size_module_alloc_array mod.f90 sub.f90)
+alforce_add_convert(gap_size_module_alloc_array mod.f90 sub.f90)
 
 # ── 3) C++ executable (driver + mod native, sub.cpp C++) ─
 # mod.f90 is compiled natively in the mixed build even though it is in the

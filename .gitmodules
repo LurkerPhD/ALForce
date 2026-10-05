@@ -1,0 +1,4 @@
+[submodule "ALCorpora"]
+	path = ALCorpora
+	url = https://github.com/LurkerPhD/ALCorpora.git
+	branch = master

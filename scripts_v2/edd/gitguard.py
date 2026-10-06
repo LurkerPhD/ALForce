@@ -11,8 +11,8 @@ from git_utils import (  # noqa: F401  (re-exported for callers)
     git_commit, snapshot_mtimes,
 )
 
-from . import log
-from .log import Action
+from alcorpora.verify import log
+from alcorpora.verify.log import Action
 
 
 CRITICAL_PATHS = ['src/', 'tests/']

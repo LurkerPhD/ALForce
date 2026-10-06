@@ -20,14 +20,14 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from scripts_v2.private_protocol import TREE, CompileEntry, Product, Protocol
+from alcorpora.private_protocol import TREE, CompileEntry, Product, Protocol
 
 
 def _unit(stem: str, *, preprocess: str = '') -> CompileEntry:
     return CompileEntry(
         directory=TREE, command=f'gfortran -c {stem}.f -o {stem}.o',
         file=f'{TREE}/{stem}.f', output=f'{TREE}/{stem}.o',
-        stem=stem, variant='fortran', preprocess=preprocess)
+        stem=stem, language='fortran', preprocess=preprocess)
 
 
 def _protocol(preprocess: str = '') -> Protocol:
@@ -35,13 +35,13 @@ def _protocol(preprocess: str = '') -> Protocol:
         compilation=[_unit('a', preprocess=preprocess),
                      _unit('b', preprocess=preprocess)],
         products=[Product(output=f'{TREE}/bin/app', kind='exe',
-                          driver='gfortran', objects=('a', 'b'))])
+                          driver='gfortran', stems=('a', 'b'))])
 
 
 def _text(proto: Protocol, tmp_path: Path) -> str:
-    from scripts_v2.flat_cmake import flat_cmake
+    from alcorpora.flat_cmake import flat_cmake
     out = flat_cmake(proto, tree=tmp_path / 't',
-                     runtime_include=str(tmp_path))
+                     extra_includes=[str(tmp_path)])
     return Path(out).read_text()
 
 
@@ -58,10 +58,14 @@ def test_the_scan_is_turned_off_before_the_first_target(tmp_path):
     """CMAKE_Fortran_PREPROCESS is read when a target is CREATED.
 
     A `set()` after the targets is dead code that looks like a declaration.
+    The replay creates no CMake targets — each unit is an
+    ``add_custom_command`` — so the first thing that consumes the variable is
+    the first compile command.
     """
     text = _text(_protocol(), tmp_path)
     m = re.search(r'^set\(CMAKE_Fortran_PREPROCESS\s+OFF\)', text, re.M)
-    first = re.search(r'^(add_library|add_executable)\(', text, re.M)
+    first = re.search(r'^(add_library|add_executable|add_custom_command)\(',
+                      text, re.M)
     assert m and first and text[:m.start()].count('\n') < \
         text[:first.start()].count('\n')
 
@@ -79,12 +83,12 @@ def test_a_build_that_did_preprocess_keeps_it_on(tmp_path):
 
 def test_a_cpp_only_build_says_nothing_about_fortran_preprocessing(tmp_path):
     """No Fortran, no Fortran variable."""
-    from scripts_v2.private_protocol import CompileEntry
+    from alcorpora.private_protocol import CompileEntry
     proto = Protocol(
         compilation=[CompileEntry(
             directory=TREE, command='c++ -c a.cpp', file=f'{TREE}/a.cpp',
-            output=f'{TREE}/a.o', stem='a', variant='cpp')],
+            output=f'{TREE}/a.o', stem='a', language='cpp')],
         products=[Product(output=f'{TREE}/lib/libx.a', kind='archive',
-                          members=('a',))])
+                          stems=('a',))])
     text = _text(proto, tmp_path)
     assert 'CMAKE_Fortran_PREPROCESS' not in text

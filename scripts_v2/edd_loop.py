@@ -30,8 +30,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / '
 
 from agent_runner import list_agent_names  # noqa: E402
 
-from edd import config, log, runner  # noqa: E402
-from edd.log import Action  # noqa: E402
+from edd import config, runner  # noqa: E402
+from alcorpora.verify import log  # noqa: E402
+from alcorpora.verify.log import Action  # noqa: E402
 from edd.context import EddContext  # noqa: E402
 from edd.mod import ABORT, run_flow  # noqa: E402
 from edd.modules import edd_mods  # noqa: E402 (registers all modules)

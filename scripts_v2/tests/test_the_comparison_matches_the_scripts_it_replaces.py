@@ -33,7 +33,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts_v2.edd import compare
+from alcorpora.verify import compare
 
 REPO = Path(__file__).resolve().parents[2]
 _RECORDED = json.loads(

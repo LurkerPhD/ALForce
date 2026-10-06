@@ -114,6 +114,7 @@ def _owning_root(source: Path, roots: list[Path]) -> Path | None:
 
 def roots_from_compile_commands(cc_path: Path | str, *,
                                 tree_root: Path | str | None = None,
+                                corpus_root: Path | str | None = None,
                                 ) -> list[Path]:
     """Every tree root a compile database implies — both of them.
 
@@ -130,7 +131,8 @@ def roots_from_compile_commands(cc_path: Path | str, *,
     """
     from src.compile_commands import parse_compile_commands
 
-    cmds = parse_compile_commands(Path(cc_path), tree_root=tree_root)
+    cmds = parse_compile_commands(Path(cc_path), tree_root=tree_root,
+                                  corpus_root=corpus_root)
     if not cmds:
         return []
     build_roots = sorted({str(c.directory) for c in cmds})

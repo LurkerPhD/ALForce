@@ -16,8 +16,8 @@ from . import report as report_mod
 from . import todo_v2
 from .config import PROJECT_ROOT
 from .gitguard import git_status_all
-from . import log
-from .log import Action
+from alcorpora.verify import log
+from alcorpora.verify.log import Action
 
 
 # ── Task book template (fixed; the agent follows it step by step) ──

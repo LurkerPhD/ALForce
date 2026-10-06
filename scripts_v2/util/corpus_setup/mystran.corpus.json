@@ -1,0 +1,5 @@
+{
+  "source": "https://github.com/MystranSolver/MYSTRANSolver.git",
+  "corpus_folder": "benchmark/013-MYSTRAN",
+  "checkout": "MYSTRAN"
+}

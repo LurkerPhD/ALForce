@@ -17,8 +17,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from . import log
-from .log import Action
+from alcorpora.verify import log
+from alcorpora.verify.log import Action
 
 __all__ = ['builder_for', 'declares_protocol', 'layout_from_config']
 
@@ -62,13 +62,25 @@ def layout_from_config(cfg: dict, *, target_dir: Path,
     if cfg.get('tree_root') and not Path(cfg['tree_root']).is_absolute():
         cfg = {**cfg, 'tree_root': str(_cfg_dir / cfg['tree_root'])}
 
-    # Where the protocol's own `${TREE}` resolves.  Read through the same
-    # function the front end uses (`src/build_plan.protocol_tree`), so the
-    # tree the mapping places a source in is the tree the converter wrote it
-    # in — two derivations of this would be two answers, which is exactly
+    # Where the protocol's own `${TREE}` and `${CORPUS}` resolve.  Read
+    # through the same functions the front end uses (`src/build_plan`), so
+    # the tree the mapping places a source in is the tree the converter wrote
+    # it in — two derivations of this would be two answers, which is exactly
     # the defect this closes.
-    from scripts_v2.build_plan import protocol_tree
+    #
+    # `${CORPUS}` is the one that used to be left out: it was passed through
+    # as the config SPELLED it, so a relative value (`benchmark/014-lapack`)
+    # reached `flat_cmake` and was written into the generated build's
+    # dependency paths, where it resolves against the BUILD directory and
+    # names a file that is not there.  Measured on LAPACK: the build asked
+    # for `.../curr/cpp_candidates/benchmark/014-lapack/lapack/TESTING/EIG/
+    # test_wq_rwork.cpp`.  `build_plan.corpus_root` resolves against the
+    # config's own directory, so it has to see the same one this function
+    # does.
+    from scripts_v2.build_plan import protocol_tree, corpus_root as _corpus_root
+    cfg = {**cfg, '_config_dir': str(_cfg_dir)}
     capture = protocol_tree(cfg)
+    corpus = _corpus_root(cfg)
 
     mode_flags = dict(DEFAULT_MODE_FLAGS)
     # A config may declare `(fflags, cxxflags)` per mode; a corpus that
@@ -96,7 +108,7 @@ def layout_from_config(cfg: dict, *, target_dir: Path,
         protocol_cpp=protocol.get('cpp'),
         cpp_root=cfg.get('cpp_root', '${TREE}/cpp_candidates'),
         runtime_include=runtime_include,
-        corpus_root=cfg.get('corpus_root', ''),
+        corpus_root=str(corpus) if corpus else '',
         capture_tree=capture,
         driver_pair=cfg.get('driver_pair', 'gfortran->g++'),
         mode_flags=mode_flags,
@@ -127,8 +139,8 @@ def builder_for(cfg: dict, *, target_dir: Path, args=None):
     """
     if not declares_protocol(cfg):
         log.action("config declares no 'protocol' — every corpus is described "
-                   "by its private protocol now (see "
-                   ".github/skills/onboard-corpus)", action=Action.ERROR)
+                   "by its private protocol now (see the onboard-project "
+                   "skill in ALCorpora, the PDD layer)", action=Action.ERROR)
         raise SystemExit(1)
     from .generic_builder import GenericBuilder
     return GenericBuilder(layout_from_config(cfg, target_dir=target_dir,

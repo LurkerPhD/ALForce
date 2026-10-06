@@ -86,3 +86,60 @@ def test_pending_common_drained_into_own_unit():
     b_commons = [cn for vt, cn in _declarations_of(ast[1]) if vt == "COMMON"]
     assert a_commons == ["y", "w"], f"unit_a COMMON blocks wrong: {a_commons}"
     assert b_commons == [], f"unit_b leaked COMMON blocks: {b_commons}"
+
+
+def test_a_top_level_cpp_directive_does_not_open_an_implied_program():
+    """A cpp directive is not a statement, so it starts no unit.
+
+    LAPACK's 64-bit build prepends ``#include "lapack_64.h"`` to a file whose
+    next line is ``INTEGER FUNCTION ILADIAG(...)``.  Parsed as a statement,
+    the directive opened an implied program and the FUNCTION header became a
+    malformed DECLARATION named ``functionILADIAG`` — so every unit in the
+    file degraded to ``implied_program`` and every declaration was lost
+    (``error[H007]``).  The directive belongs to the unit that follows, and
+    the unit keeps its own name and its header.
+    """
+    src = '#include "lapack_64.h"\n' \
+          "      INTEGER FUNCTION ILADIAG( DIAG )\n" \
+          "      CHARACTER DIAG\n" \
+          "      ILADIAG = 1\n" \
+          "      RETURN\n" \
+          "      END\n"
+    _p, ast = _parse(src)
+    assert len(ast) == 1, f"expected 1 unit, got {len(ast)}"
+    assert ast[0].name == "ILADIAG", (
+        f"the FUNCTION header was lost; unit is {ast[0].name!r}")
+    # The directive is carried, ahead of the body it belongs to.
+    assert [type(s).__name__ for s in ast[0].body[:1]] == ["CppDirective"], (
+        "the leading directive was dropped instead of attached to the unit")
+
+
+def test_a_directive_before_a_type_block_does_not_crash_the_parser():
+    """A top-level derived-type block is the one unit that keeps no ``body``.
+
+    ``_flush_directives`` attaches the buffered directives to the unit that
+    just parsed, assuming it has one.  A ``TYPE :: ... END TYPE`` is a unit
+    whose members live under ``members`` instead, so a file that opens with a
+    directive and whose first unit is a type block raised
+    ``AttributeError: 'TypeDeclaration' object has no attribute 'body'`` — a
+    crash on input the parser otherwise handles, found by ``mypy`` narrowing
+    ``units`` to the node type rather than trusting the annotation.
+
+    The directives must still be carried, not dropped: the ``#define``\\ s a
+    following unit depends on are the reason the buffer exists.
+    """
+    src = '#include "types.h"\n' \
+          "      TYPE :: point\n" \
+          "        INTEGER :: x\n" \
+          "      END TYPE\n" \
+          "      PROGRAM p\n" \
+          "      END\n"
+    _p, ast = _parse(src)
+    assert [type(u).__name__ for u in ast[:2]] == [
+        "TypeDeclaration", "Program"], (
+        f"units were not parsed as declared; got "
+        f"{[type(u).__name__ for u in ast]}")
+    # A type block cannot hold them (its `members` are struct FIELDS), so the
+    # directive stays buffered and reaches the next unit that can.
+    assert [type(s).__name__ for s in ast[1].body[:1]] == ["CppDirective"], (
+        "the leading directive was dropped instead of carried to a unit")

@@ -24,7 +24,7 @@ The fix has two halves and both are tested here:
 
 from __future__ import annotations
 
-from scripts_v2.edd.count import BenchCounts
+from alcorpora.verify.counts import BenchCounts
 
 _LAPACK = 'PASS: 215, FAIL: 0, TOTAL: 215'
 _MYSTRAN = '\033[32mPASS: 485, FAIL: 0, TOTAL: 485\033[0m'

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <ctime>
+#include <limits>
 #include <random>
 #include <algorithm>
 #include <complex>
@@ -149,6 +150,34 @@ inline R exponent(X a) {
 // Generic anint overloads (called by generated code via "f2c::anint")
 inline f2c_r4   anint(f2c_r4 a)         { return anint_real(a); }
 inline f2c_r8 anint(f2c_r8 a)       { return anint_double(a); }
+
+// ── NEAREST(x, s) — the representable number adjacent to x, toward s ──
+//
+// Fortran: NEAREST(X, S) returns the processor-dependent number closest to X
+// in the direction of S (F2018 16.9.101); S must be nonzero.  That is C's
+// nextafter pointed at the infinity OF S'S SIGN — NOT nextafter(x, s), which
+// is wrong whenever s does not already lie beyond x (nextafter(1.0, 1.0)
+// does not move, while NEAREST(1.0, 1.0) steps toward +inf).
+//
+// gfortran INLINES this intrinsic, so a Fortran build carries no `nearest`
+// symbol; this exists because the transpiler emits a CALL to one.  Verified
+// against gfortran for both precisions and both directions, at X positive,
+// zero (which steps to the smallest subnormal, in S's sign) and negative
+// (where "toward +inf" is "toward zero").
+inline f2c_r4 nearest_real(f2c_r4 x, f2c_r4 s) {
+    return std::nextafter(x, s > 0.0f
+                             ? std::numeric_limits<f2c_r4>::infinity()
+                             : -std::numeric_limits<f2c_r4>::infinity());
+}
+inline f2c_r8 nearest_double(f2c_r8 x, f2c_r8 s) {
+    return std::nextafter(x, s > 0.0
+                             ? std::numeric_limits<f2c_r8>::infinity()
+                             : -std::numeric_limits<f2c_r8>::infinity());
+}
+
+// Generic nearest overloads (called by generated code via "f2c::nearest")
+inline f2c_r4 nearest(f2c_r4 x, f2c_r4 s) { return nearest_real(x, s); }
+inline f2c_r8 nearest(f2c_r8 x, f2c_r8 s) { return nearest_double(x, s); }
 
 // ── ABS(x) — absolute value ────────────────────────────────────
 

@@ -23,7 +23,7 @@ from pathlib import Path
 
 from src.compile_commands import FileCompileFlags, parse_compile_commands
 from src.output_layout import final_dirs, roots_from_compile_commands
-from scripts_v2.private_protocol import TREE, Protocol
+from alcorpora.private_protocol import TREE, Protocol
 
 #: The instances the flow keeps under one corpus root.  `origin_<mode>` is
 #: the corpus's own build — the baseline everything is compared against —
@@ -106,6 +106,24 @@ def protocol_tree(cfg: dict) -> Path | None:
                                  if cfg.get('tree_root') else None)
 
 
+def corpus_root(cfg: dict) -> Path | None:
+    """What ``${CORPUS}`` means for the protocol *cfg* names, or ``None``.
+
+    The counterpart of :func:`protocol_tree`, resolved the same way (relative
+    to the config's directory) and answered in the same one place.  It is the
+    corpus checkout the protocol sits beside: the files the build only READS
+    are spelled against it, so the protocol does not pin itself to the
+    machine that captured it.  ``None`` when the corpus does not declare one
+    — a protocol whose read paths are still absolute needs no anchor.
+    """
+    declared = cfg.get('corpus_root')
+    if not declared:
+        return None
+    p = Path(declared)
+    base = cfg.get('_config_dir')
+    return (base / p) if (base and not p.is_absolute()) else p
+
+
 def roots_from_config(cfg: dict | None) -> list[Path] | None:
     """The tree roots for a corpus config, or ``None``.
 
@@ -124,10 +142,13 @@ def roots_from_config(cfg: dict | None) -> list[Path] | None:
     proto = cfg.get('protocol')
     if not proto:
         return None
-    return roots_from_compile_commands(proto, tree_root=protocol_tree(cfg))
+    return roots_from_compile_commands(proto, tree_root=protocol_tree(cfg),
+                                        corpus_root=corpus_root(cfg))
 
 
-def own_sources(proto: 'Protocol', sources: list[Any]) -> list[Any]:
+def own_sources(proto: 'Protocol', sources: list[Any], *,
+                tree_root: Path | str | None = None,
+                corpus: Path | str | None = None) -> list[Any]:
     """*sources* narrowed to the units the PROTOCOL says are the corpus's.
 
     Membership is the protocol's answer, not the consumer's.  WHICH units are
@@ -154,6 +175,12 @@ def own_sources(proto: 'Protocol', sources: list[Any]) -> list[Any]:
     if not roots:
         return sources
 
+    from alcorpora.tree_anchor import expand_tree
+
+    def _expand(text: str) -> str:
+        return expand_tree(text, tree_root, corpus=corpus) if '$' in text \
+            else text
+
     # The unit's IDENTITY is the protocol's ``stem``, so the test is made in
     # that space.  Deriving a stem from ``file`` does not work and fails
     # QUIETLY in the worst direction: ``file`` is ABSOLUTE (the placeholder
@@ -161,11 +188,17 @@ def own_sources(proto: 'Protocol', sources: list[Any]) -> list[Any]:
     # ``${TREE}`` removes nothing, every unit keeps its whole absolute path,
     # and NOTHING matches a root — measured, that refused all 3106 of
     # MYSTRAN's units with "the roots hold none of them".
+    # `e.file` is spelled with a PLACEHOLDER now (`${CORPUS}/...` or
+    # `${TREE}/...`) rather than recorded absolute, so it must be EXPANDED
+    # before it can be matched against the resolved `sources` -- keying on
+    # the raw spelling left every unit unmatched and refused all 3104 of
+    # MYSTRAN's with "the roots hold none of them".
     by_file: dict[str, str] = {}
     for e in proto.compilation:
         if not e.file or not e.stem:
             continue
-        for key in (e.file, str(Path(e.file).resolve())):
+        resolved = _expand(e.file)
+        for key in (e.file, resolved, str(Path(resolved).resolve())):
             by_file.setdefault(key, e.stem)
 
     def _stem(path: Any) -> str:
@@ -226,7 +259,7 @@ def resolve(cfg: dict, project_dir: Path | None = None) -> dict:
     if not proto_path:
         raise ValueError(
             "corpus declares no 'protocol'; every corpus is described by its "
-            "private protocol now (see .github/skills/onboard-corpus)")
+            "private protocol now (see the onboard-project skill in ALCorpora)")
     # ...and neither is a declared protocol that is not there.  The file is an
     # INPUT the onboard skill wrote beside the corpus, so its absence has one
     # cause worth naming — and a bare FileNotFoundError from the reader names
@@ -251,14 +284,18 @@ def resolve(cfg: dict, project_dir: Path | None = None) -> dict:
             raise ValueError(
                 f"the protocol {proto_file} is not there, and neither is its "
                 f"committed form {packed}; it is captured from a reference "
-                f"build by the onboard-corpus skill, so a missing one means "
+                f"build by the onboard-project skill, so a missing one means "
                 f"this corpus has not been onboarded in this checkout")
     # What `${TREE}` means.  The protocol cannot carry it without pinning
     # itself to one machine, so the corpus declares it — and a protocol read
     # WITHOUT it resolves every placeholder as a relative path and names files
-    # that do not exist (measured, LAPACK: 3489 of them).
+    # that do not exist (measured, LAPACK: 3489 of them).  `${CORPUS}` is the
+    # same question for the paths the build only READS, and its value is the
+    # corpus checkout the config declares.
     tree_root = protocol_tree(cfg)
-    cmds = parse_compile_commands(proto_file, tree_root=tree_root)
+    corpus = corpus_root(cfg)
+    cmds = parse_compile_commands(proto_file, tree_root=tree_root,
+                                  corpus_root=corpus)
     sources = sorted({c.file for c in cmds})
     # The corpus's OWN units, not every unit its build compiles.  A corpus is
     # vendored with the third-party libraries it links, and those are built
@@ -268,8 +305,10 @@ def resolve(cfg: dict, project_dir: Path | None = None) -> dict:
     # generated inputs are read from the same file, because a generated unit's
     # ``depends`` is what decides whose code it actually is.
     proto = Protocol.load(proto_file)
-    sources = own_sources(proto, sources)
-    roots = roots_from_compile_commands(proto_path, tree_root=tree_root)
+    sources = own_sources(proto, sources, tree_root=tree_root,
+                          corpus=corpus)
+    roots = roots_from_compile_commands(proto_path, tree_root=tree_root,
+                                        corpus_root=corpus)
     cfg['cc_roots'] = list(roots)
 
     # The per-file facts come from the SAME object every other consumer
@@ -287,6 +326,7 @@ def resolve(cfg: dict, project_dir: Path | None = None) -> dict:
         sources,
         cc_path=proto_path,
         tree_root=tree_root,
+        corpus_root=corpus_root(cfg),
         fc=stated.get('fc') or cfg.get('fc'),
         int_width=stated.get('int_width'),
         real_width=stated.get('real_width'),

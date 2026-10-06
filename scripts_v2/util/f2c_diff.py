@@ -177,12 +177,18 @@ def run_exe(path: str, timeout: int = 60, expect: int = 0) -> tuple[bool, str]:
 #  names are this module's own: `filter_lines` takes LINES here, not text.
 # ═══════════════════════════════════════════════════════════════════
 
-# This file runs as a SCRIPT (CTest invokes it by path), so the package
-# holding the shared primitives is not on sys.path yet.
-sys.path.insert(0, os.path.normpath(
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')))
+# This file runs as a SCRIPT (CTest invokes it by path), so neither the repo
+# root (which holds `scripts_v2`) nor the submodule (which holds `alcorpora`)
+# is on sys.path yet.  Both are needed: the shared primitives live in
+# `alcorpora.verify.compare` inside the ALCorpora submodule — the same place
+# `scripts_v2/__init__.py` points at, but a path-invoked script never imports
+# the package, so it has to point there itself.
+_here = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.normpath(os.path.join(_here, '..')))
+sys.path.insert(0, os.path.join(
+    os.path.normpath(os.path.join(_here, '..', '..')), 'ALCorpora'))
 
-from edd.compare import lockstep, normalize  # noqa: E402
+from alcorpora.verify.compare import lockstep, normalize  # noqa: E402
 
 
 def filter_lines(lines):

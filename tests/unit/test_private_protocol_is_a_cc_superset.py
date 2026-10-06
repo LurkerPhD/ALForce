@@ -30,7 +30,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts_v2.private_protocol import (
+from alcorpora.private_protocol import (
     TREE, CompileEntry, Product, Protocol, ProtocolError, canonical_stem,
     capture_tree, escape_tree, expand_tree,
 )
@@ -41,7 +41,7 @@ def _entry(file: str, stem: str, **kw) -> CompileEntry:
         directory=kw.pop('directory', f'{TREE}'),
         command=kw.pop('command', f'gfortran -c {file} -o {stem}.o'),
         file=file, output=kw.pop('output', f'{TREE}/{stem}.o'),
-        stem=stem, variant=kw.pop('variant', 'fortran'), **kw)
+        stem=stem, language=kw.pop('language', 'fortran'), **kw)
 
 
 # ── the cc half ───────────────────────────────────────────────
@@ -136,9 +136,9 @@ def test_the_protocol_carries_the_link_products(tmp_path):
     p = Protocol(
         compilation=[_entry('/c/a.f', 'a')],
         products=[Product(output=f'{TREE}/lib/libx.a', kind='archive',
-                          members=('a', 'b')),
+                          stems=('a', 'b')),
                   Product(output=f'{TREE}/bin/x', kind='exe',
-                          objects=('main',), libs=(f'{TREE}/lib/libx.a',),
+                          stems=('main',), libs=(f'{TREE}/lib/libx.a',),
                           driver='c++')])
     assert [x.kind for x in p.products] == ['archive', 'exe']
     exe = p.products[1]
@@ -153,8 +153,8 @@ def test_the_products_members_are_stems_so_a_flip_follows(tmp_path):
     form and a converted unit would drop out of the archive.
     """
     prod = Product(output=f'{TREE}/lib/libx.a', kind='archive',
-                   members=('a', 'b'))
-    for m in prod.members:
+                   stems=('a', 'b'))
+    for m in prod.stems:
         assert not m.endswith(('.o', '.f', '.cpp')), (
             f'member {m!r} carries an extension, so it cannot follow a flip')
 
@@ -186,7 +186,7 @@ def test_a_product_consuming_an_uncompiled_stem_is_a_problem(tmp_path):
     """The most confusing failure to hit from scratch, so it is named here."""
     p = Protocol(compilation=[_entry('/c/a.f', 'a')],
                  products=[Product(output=f'{TREE}/bin/x', kind='exe',
-                                   objects=('main', 'a'))])
+                                   stems=('main', 'a'))])
     assert any('main' in x for x in p.problems())
 
 
@@ -195,7 +195,7 @@ def test_a_healthy_protocol_reports_nothing(tmp_path):
         compilation=[_entry('/c/a.f', 'a', provides=('m',)),
                      _entry('/c/b.f', 'b', uses=('m',))],
         products=[Product(output=f'{TREE}/bin/x', kind='exe',
-                          objects=('a', 'b'))])
+                          stems=('a', 'b'))])
     assert p.problems() == []
 
 
@@ -204,7 +204,7 @@ def test_a_healthy_protocol_reports_nothing(tmp_path):
 def test_a_protocol_survives_a_json_round_trip(tmp_path):
     p = Protocol(
         compilation=[_entry('/c/a.f', 'a', provides=('m',), uses=('n',))],
-        products=[Product(output=f'{TREE}/bin/x', kind='exe', objects=('a',))],
+        products=[Product(output=f'{TREE}/bin/x', kind='exe', stems=('a',))],
         comment='a corpus')
     path = tmp_path / 'p.json'
     p.save(path)
@@ -231,7 +231,7 @@ def test_the_placeholder_check_skips_escape_pairs(tmp_path):
     On `a$$b` a pattern matching `$` would examine the SECOND dollar (the
     one followed by `b`) and reject a perfectly legal spelling.
     """
-    from scripts_v2.private_protocol import check_tree_invariant
+    from alcorpora.private_protocol import check_tree_invariant
     assert check_tree_invariant('a$$b') is None
     assert check_tree_invariant(f'{TREE}/x') is None
     assert check_tree_invariant('a$b') is not None
@@ -250,7 +250,7 @@ def test_the_ARGUMENTS_spelling_of_a_command_is_accepted(tmp_path):
     The vector is KEPT as a vector rather than joined on the way in: an
     argument containing a space is one argument here and two after a join.
     """
-    from scripts_v2.private_protocol import CompileEntry
+    from alcorpora.private_protocol import CompileEntry
 
     entry = CompileEntry.from_json({
         'directory': '/tmp', 'file': '/tmp/a.f90', 'output': '/tmp/a.o',
@@ -271,6 +271,6 @@ def test_the_ARGUMENTS_spelling_of_a_command_is_accepted(tmp_path):
 
 
 def test_an_entry_with_neither_command_nor_arguments_is_refused():
-    from scripts_v2.private_protocol import CompileEntry
+    from alcorpora.private_protocol import CompileEntry
     with pytest.raises(ProtocolError):
         CompileEntry.from_json({'directory': '/tmp', 'file': '/tmp/a.f90'})

@@ -28,32 +28,38 @@ from pathlib import Path
 
 import pytest
 
-from scripts_v2.private_protocol import TREE, CompileEntry, Product, Protocol
+from alcorpora.private_protocol import TREE, CompileEntry, Product, Protocol
 
 
-def _unit(stem: str, provides=(), uses=(), variant='fortran') -> CompileEntry:
-    ext = '.f' if variant == 'fortran' else '.cpp'
-    driver = 'gfortran' if variant == 'fortran' else 'c++'
+def _unit(stem: str, provides=(), uses=(), language='fortran') -> CompileEntry:
+    ext = '.f' if language == 'fortran' else '.cpp'
+    driver = 'gfortran' if language == 'fortran' else 'c++'
     return CompileEntry(
         directory=TREE, command=f'{driver} -c {stem}{ext} -o {stem}.o',
         file=f'{TREE}/{stem}{ext}', output=f'{TREE}/{stem}.o',
         stem=stem, provides=tuple(provides), uses=tuple(uses),
-        variant=variant)
+        language=language)
 
 
-def _targets(text: str) -> dict[str, list[str]]:
-    """``{target: [source variable names]}`` from the generated CMake.
+_UNIT_BLOCK = re.compile(
+    r'add_custom_command\(OUTPUT "([^"]+)"(.*?)VERBATIM\)', re.S)
 
-    Read out of the ``target_sources(...)`` lines rather than by searching
-    the whole file for a stem name: a name also appears in its own
-    ``set(_src_<stem> ...)`` line, so a substring search reports the unit as
-    present even when NO target compiles it -- which is exactly the bug.
+
+def _unit_deps(text: str) -> dict[str, set[str]]:
+    """``{object: {paths it DEPENDS on}}`` for every COMPILE command.
+
+    The replay creates no CMake targets: a unit is an ``add_custom_command``
+    whose OUTPUT is its object.  Read the blocks out rather than searching
+    the whole file for a stem name — a name also appears in the product that
+    links it, so a substring search reports a unit as compiled even when no
+    compile command emits its object, which is exactly the bug.
     """
-    out: dict[str, list[str]] = {}
-    for m in re.finditer(r'target_sources\((_prod_\d+)\s+PRIVATE\s+([^)]*)\)',
-                         text):
-        out.setdefault(m.group(1), []).extend(
-            re.findall(r'\$\{(_src_[A-Za-z0-9_]+)\}', m.group(2)))
+    out: dict[str, set[str]] = {}
+    for m in _UNIT_BLOCK.finditer(text):
+        obj, body = m.group(1), m.group(2)
+        if not obj.endswith('.o'):
+            continue
+        out[obj] = set(re.findall(r'DEPENDS "([^"]+)"', body))
     return out
 
 
@@ -73,88 +79,89 @@ def protocol():
         ],
         products=[
             Product(output=f'{TREE}/lib/libcore.a', kind='archive',
-                    members=('work',)),
+                    stems=('work',)),
             Product(output=f'{TREE}/bin/app', kind='exe', driver='gfortran',
-                    objects=('main',), libs=(f'{TREE}/lib/libcore.a',)),
+                    stems=('main',), libs=(f'{TREE}/lib/libcore.a',)),
         ],
     )
 
 
 @pytest.fixture()
 def cmake_text(protocol, tmp_path) -> str:
-    from scripts_v2.flat_cmake import flat_cmake
+    from alcorpora.flat_cmake import flat_cmake
     out = flat_cmake(protocol, tree=tmp_path / 't',
-                     runtime_include=str(tmp_path))
+                     extra_includes=[str(tmp_path)])
     return Path(out).read_text()
 
 
-def test_a_unit_in_no_product_is_compiled_by_some_target(cmake_text):
+def test_a_unit_in_no_product_is_compiled_by_some_target(cmake_text, tmp_path):
     """The regression: `la_constants` vanished and its consumer failed."""
-    targets = _targets(cmake_text)
-    assert targets, 'no target compiled anything at all'
-    everywhere = [s for srcs in targets.values() for s in srcs]
-    assert '_src_constants' in everywhere, (
-        'the module-only unit is in no product and no target compiles it; '
+    compiled = _unit_deps(cmake_text)
+    assert compiled, 'no compile command emitted anything at all'
+    assert f'{tmp_path}/t/constants.o' in compiled, (
+        'the module-only unit is in no product and no command compiles it; '
         'its consumers then fail on a missing .mod')
 
 
-def test_it_joins_every_target_that_uses_its_module(cmake_text):
+def test_it_joins_every_target_that_uses_its_module(cmake_text, tmp_path):
     """Both consumers, or the one left out is unordered against it.
 
-    CMake orders Fortran compiles within a target.  Putting the provider in
-    one target and a consumer in another leaves the `.mod` with no ordering
-    edge to the compile that reads it, which is the same failure by a
-    different route.
+    The provider's object is a DEPENDENCY of every consumer's compile
+    command, so the `.mod` is written before the compile that reads it —
+    which is the ordering a Fortran target would otherwise supply.
     """
-    targets = _targets(cmake_text)
-    for target, srcs in targets.items():
-        if '_src_work' in srcs or '_src_main' in srcs:
-            assert '_src_constants' in srcs, (
-                f'{target} compiles a user of `kinds` but not its provider')
+    compiled = _unit_deps(cmake_text)
+    provider = f'{tmp_path}/t/constants.o'
+    for consumer in ('work', 'main'):
+        obj = f'{tmp_path}/t/{consumer}.o'
+        assert provider in compiled[obj], (
+            f'{obj} compiles a user of `kinds` but does not depend on its '
+            f'provider')
 
 
 def test_a_module_nothing_uses_is_still_compiled(protocol, tmp_path):
     """No consumer is not the same as no unit."""
-    from scripts_v2.flat_cmake import flat_cmake
+    from alcorpora.flat_cmake import flat_cmake
     proto = Protocol(
         compilation=[*protocol.compilation, _unit('lonely', provides=('x',))],
         products=protocol.products)
     out = flat_cmake(proto, tree=tmp_path / 't',
-                     runtime_include=str(tmp_path))
+                     extra_includes=[str(tmp_path)])
     text = Path(out).read_text()
-    srcs = [s for v in _targets(text).values() for s in v]
-    assert '_src_lonely' in srcs, 'a unit nobody links and nobody uses vanished'
+    assert f'{tmp_path}/t/lonely.o' in _unit_deps(text), (
+        'a unit nobody links and nobody uses vanished')
 
 
 def test_an_orphan_is_not_compiled_into_a_target_that_does_not_need_it(
         protocol, tmp_path):
-    """Once per target that needs it -- not once per product.
+    """Once per consumer that needs it -- not once per unrelated unit.
 
-    A module-only unit compiled into a target that uses a DIFFERENT module
-    would be a duplicate when it does have symbols, and it is the corpus's
-    build layout being second-guessed when it does not.
+    A module-only unit made a dependency of a command that uses a DIFFERENT
+    module would be a needless ordering edge, and it is the corpus's build
+    layout being second-guessed.
     """
-    from scripts_v2.flat_cmake import flat_cmake
+    from alcorpora.flat_cmake import flat_cmake
     proto = Protocol(
         compilation=[*protocol.compilation,
                      _unit('other', provides=('other_mod',)),
                      _unit('independent', uses=('other_mod',))],
         products=[*protocol.products,
                   Product(output=f'{TREE}/bin/other', kind='exe',
-                          driver='gfortran', objects=('independent',))])
+                          driver='gfortran', stems=('independent',))])
     out = flat_cmake(proto, tree=tmp_path / 't',
-                     runtime_include=str(tmp_path))
-    targets = _targets(Path(out).read_text())
-    for target, srcs in targets.items():
-        if '_src_constants' in srcs:
-            assert '_src_other' not in srcs, (
-                f'{target} gets both providers, though it uses one module')
+                     extra_includes=[str(tmp_path)])
+    compiled = _unit_deps(Path(out).read_text())
+    other = f'{tmp_path}/t/other.o'
+    assert other in compiled[f'{tmp_path}/t/independent.o']
+    for unrelated in ('constants', 'work', 'main'):
+        assert other not in compiled[f'{tmp_path}/t/{unrelated}.o'], (
+            f'{unrelated} depends on a provider it does not use')
 
 
 def test_the_source_variable_is_defined_once_per_stem(protocol, tmp_path):
-    """Joining several targets must not redeclare the source."""
-    from scripts_v2.flat_cmake import flat_cmake
+    """Joining several consumers must not compile the unit twice."""
+    from alcorpora.flat_cmake import flat_cmake
     out = flat_cmake(protocol, tree=tmp_path / 't',
-                     runtime_include=str(tmp_path))
+                     extra_includes=[str(tmp_path)])
     text = Path(out).read_text()
-    assert text.count('set(_src_constants ') == 1
+    assert text.count(f'OUTPUT "{tmp_path}/t/constants.o"') == 1

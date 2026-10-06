@@ -39,8 +39,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / '
 
 from agent_runner import list_agent_names  # noqa: E402
 
-from edd import bench, config, count, log, reconcile, state as st  # noqa: E402
-from edd.log import Action  # noqa: E402
+import scripts_v2  # noqa: E402,F401  (bootstraps the ALCorpora submodule path)
+from alcorpora.verify import reference as bench, counts as count, log  # noqa: E402
+from edd import config, reconcile, state as st  # noqa: E402
+from alcorpora.verify.log import Action  # noqa: E402
 from edd.context import EddContext  # noqa: E402
 from edd.mod import ABORT, run_flow  # noqa: E402
 from edd.modules import error_to_test_mods  # noqa: E402 (registers fix_flow modules)

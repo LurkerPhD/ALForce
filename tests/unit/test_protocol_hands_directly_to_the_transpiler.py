@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from scripts_v2.compile_facts import CompileFacts, build_compile_facts
-from scripts_v2.private_protocol import TREE, CompileEntry, Product, Protocol
+from alcorpora.private_protocol import TREE, CompileEntry, Product, Protocol
 
 
 def _corpus(tmp_path: Path):
@@ -39,15 +39,15 @@ def _protocol_file(tmp_path: Path, src: Path) -> Path:
                          command=f'gfortran -fdefault-integer-8 -c {src}/a.f'
                                  f' -o a.o',
                          file=str(src / 'a.f'), output=f'{TREE}/a.o',
-                         stem='source/a', variant='fortran',
+                         stem='source/a', language='fortran',
                          provides=('m_a',)),
             CompileEntry(directory=str(src),
                          command=f'gfortran -c {src}/b.f -o b.o',
                          file=str(src / 'b.f'), output=f'{TREE}/b.o',
-                         stem='source/b', variant='fortran', uses=('m_a',)),
+                         stem='source/b', language='fortran', uses=('m_a',)),
         ],
         products=[Product(output=f'{TREE}/bin/x', kind='exe',
-                          objects=('source/a', 'source/b'))],
+                          stems=('source/a', 'source/b'))],
         comment='a corpus',
     )
     path = tmp_path / 'p_fortran.json'

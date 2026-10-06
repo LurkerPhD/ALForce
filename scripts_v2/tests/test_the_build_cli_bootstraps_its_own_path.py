@@ -4,7 +4,7 @@
 standalone build CLI, and ``rebuild_from_archive.py`` (the tool reached for
 when a build is already wrong) invokes it as a subprocess.  Run that way its
 ``sys.path[0]`` is ``scripts_v2/edd``, not the repo root, so
-``from scripts_v2.flat_cmake import ...`` raised ModuleNotFoundError before a
+``from alcorpora.flat_cmake import ...`` raised ModuleNotFoundError before a
 single argument was parsed: the builder could not run outside the front end,
 and the failure named an import rather than the missing path.
 

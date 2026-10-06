@@ -41,7 +41,7 @@ DEFAULT_STATE = PROJECT_ROOT / 'build_nastran' / 'f2c_state.json'
 # Prefer the unified log timing (same clock as the EDD loop / other
 # scripts_v2 scripts); fall back to a local copy for standalone runs.
 def _import_unified(*names):
-    for pkg in ('edd.log', 'scripts_v2.edd.log'):
+    for pkg in ('log', 'alcorpora.verify.log'):
         try:
             mod = __import__(pkg, fromlist=names)
             if all(hasattr(mod, n) for n in names):

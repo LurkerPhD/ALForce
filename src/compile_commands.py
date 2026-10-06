@@ -14,7 +14,7 @@ import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from src.tree_anchor import TREE, expand_tree
+from alcorpora.tree_anchor import CORPUS, TREE, PLACEHOLDERS, expand_tree
 
 FORTRAN_EXTS = {'.f', '.f77', '.for', '.f90', '.f95', '.f03', '.f08',
                 '.F', '.F77', '.FOR', '.F90', '.F95', '.F03', '.F08'}
@@ -72,34 +72,44 @@ def _compiler_from_argv0(argv0: str) -> str:
 
 
 def _tree_expand(text: str, tree_root: Path | str | None,
-                 path: Path) -> str:
-    """``${TREE}`` in *text* replaced by *tree_root*, or refused.
+                 path: Path, corpus_root: Path | str | None = None) -> str:
+    """Every placeholder in *text* replaced by its root, or refused.
 
-    The placeholder is the protocol's, and the value it stands for is the
-    caller's to supply — the protocol cannot say it without pinning itself
-    to one machine.  Refused rather than passed through when nobody says,
-    because a leftover ``${TREE}`` is resolved as a RELATIVE path and
-    produces a path that looks plausible and names nothing.
+    The placeholders are the protocol's, and the values they stand for are the
+    caller's to supply — the protocol cannot say them without pinning itself
+    to one machine.  ``${TREE}`` is what the build PRODUCES (the tree it was
+    captured from); ``${CORPUS}`` is what it only READS (the corpus checkout
+    the protocol sits beside).  Each is refused rather than passed through
+    when nobody says, because a leftover placeholder is resolved as a
+    RELATIVE path and produces a path that looks plausible and names nothing.
     """
-    if TREE not in text:
+    if not any(p in text for p in PLACEHOLDERS):
         return text
-    if tree_root is None:
-        raise ValueError(
-            f'{path.name} spells a path with {TREE}, which is the private '
-            f'protocol\'s placeholder for the tree it was captured from; '
-            f'say which tree that is (tree_root=...) before reading it as a '
-            f'compile database — resolving it as a relative path produces a '
-            f'path that names nothing')
-    return expand_tree(text, tree_root)
+    for placeholder, root, what in ((TREE, tree_root, 'tree_root'),
+                                    (CORPUS, corpus_root, 'corpus_root')):
+        if placeholder in text and root is None:
+            raise ValueError(
+                f'{path.name} spells a path with {placeholder}, which is the '
+                f'private protocol\'s placeholder for '
+                + ('the tree it was captured from' if placeholder == TREE else
+                   'the corpus checkout it sits beside')
+                + f'; say what that is ({what}=...) before reading it as a '
+                f'compile database — resolving it as a relative path produces '
+                f'a path that names nothing')
+    return expand_tree(text, tree_root, corpus=corpus_root)
 
 
 def _entries_of(data: object) -> list:
     """The compile entries, from either shape this reader accepts.
 
     The standard format is a bare array.  The private protocol is an object
-    whose ``compilation`` holds that same array — it is a SUPERSET of this
-    format, so pointing the transpiler at a protocol must work by reading
+    whose ``compile_commands`` holds that same array — it is a SUPERSET of
+    this format, so pointing the transpiler at a protocol must work by reading
     this field and ignoring the rest, with no conversion step in between.
+
+    ``compilation`` is the pre-rename spelling of the same element and is
+    still READ (the protocol loader accepts it too), so a file written before
+    the rename loads without being re-admitted.
 
     Taking both here rather than at each call site is what keeps ONE reader:
     when the front end normalized and this function did not, the discover
@@ -108,18 +118,21 @@ def _entries_of(data: object) -> list:
     if isinstance(data, list):
         return data
     if isinstance(data, dict):
-        comp = data.get('compilation')
+        comp = data.get('compile_commands')
+        if not isinstance(comp, list):
+            comp = data.get('compilation')
         if isinstance(comp, list):
             return comp
         raise ValueError(
-            "a JSON object with no 'compilation' array is neither a compile "
-            "database nor a protocol")
+            "a JSON object with no 'compile_commands' array is neither a "
+            "compile database nor a protocol")
     raise ValueError(f'expected a compile database or a protocol, '
                      f'got {type(data).__name__}')
 
 
 def parse_compile_commands(path: Path, *,
                            tree_root: Path | str | None = None,
+                           corpus_root: Path | str | None = None,
                            ) -> list[CompileCommand]:
     """Parse a compile database OR a protocol; return only Fortran entries.
 
@@ -146,10 +159,10 @@ def parse_compile_commands(path: Path, *,
         if not file_text:
             continue
         directory = Path(_tree_expand(entry.get('directory') or '.',
-                                      tree_root, path))
+                                      tree_root, path, corpus_root))
         if not directory.is_absolute():
             directory = path.resolve().parent / directory
-        file = Path(_tree_expand(file_text, tree_root, path))
+        file = Path(_tree_expand(file_text, tree_root, path, corpus_root))
         if not file.is_absolute():
             file = directory / file
         if file.suffix not in FORTRAN_EXTS:
@@ -191,12 +204,12 @@ def parse_compile_commands(path: Path, *,
             elif arg in ('-ffree-form', '-free'):
                 flags.fixed_format = False
             elif arg.startswith('-I') and len(arg) > 2:
-                inc = Path(_tree_expand(arg[2:], tree_root, path))
+                inc = Path(_tree_expand(arg[2:], tree_root, path, corpus_root))
                 flags.include_dirs.append(
                     str(inc if inc.is_absolute() else directory / inc))
             elif arg == '-I' and i + 1 < len(args):
                 i += 1
-                inc = Path(_tree_expand(args[i], tree_root, path))
+                inc = Path(_tree_expand(args[i], tree_root, path, corpus_root))
                 flags.include_dirs.append(
                     str(inc if inc.is_absolute() else directory / inc))
             i += 1

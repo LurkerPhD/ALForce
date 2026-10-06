@@ -1,0 +1,5 @@
+{
+  "source": "https://github.com/OdonataResearchLLC/NASTRAN-95.git",
+  "corpus_folder": "benchmark/012-NASTRAN-95",
+  "checkout": "NASTRAN-95"
+}

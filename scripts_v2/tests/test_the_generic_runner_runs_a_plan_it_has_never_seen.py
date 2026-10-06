@@ -19,9 +19,9 @@ from pathlib import Path
 
 import pytest
 
-from scripts_v2.edd import bench_suite
-from scripts_v2.edd.compare import lockstep
-from scripts_v2.verification_plan import Golden, Run, Target, VerificationPlan
+from alcorpora.verify import suite as bench_suite
+from alcorpora.verify.compare import lockstep
+from alcorpora.verification_plan import Golden, Run, Target, VerificationPlan
 
 # ── a corpus invented in a tmpdir ─────────────────────────────
 

@@ -338,7 +338,7 @@ def _protocol(tmp_path: Path, src: Path, fc: str):
     plan is derived from a database the test owns — no corpus has to be
     present, and no corpus config is read.
     """
-    from scripts_v2.private_protocol import TREE
+    from alcorpora.private_protocol import TREE
     (tmp_path / 'gen').mkdir(parents=True, exist_ok=True)
     (tmp_path / 'gen' / 'made.f').write_text('      subroutine made\n      end\n')
     proto = {

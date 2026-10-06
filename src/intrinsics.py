@@ -166,6 +166,10 @@ FORTRAN_INTRINSIC_TO_C = {
     "DINT":   "std::trunc",
     "ANINT":  "f2c::anint",
     "DNINT":  "f2c::anint",
+    # NEAREST(X, S) — the representable number adjacent to X, toward S.  A
+    # CALL to a runtime function, unlike gfortran, which INLINES it: the
+    # emitted code needs a definition, and this is it.
+    "NEAREST": "f2c::nearest",
     # NINT returns the DEFAULT integer kind, like FLOOR/CEILING/LEN: the
     # result appears nowhere in the arguments, so the caller names the width.
     "NINT":   "f2c::nint<f2c_i{w}>",

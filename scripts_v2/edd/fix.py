@@ -14,8 +14,8 @@ import threading
 from pathlib import Path
 
 from .config import PROJECT_ROOT
-from . import log
-from .log import C
+from alcorpora.verify import log
+from alcorpora.verify.log import C
 
 
 def _load_prompt(key: str, root: Path) -> list[str]:

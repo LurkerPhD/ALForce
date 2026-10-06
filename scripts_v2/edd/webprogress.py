@@ -32,7 +32,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
 
-from . import log
+from alcorpora.verify import log
 
 # Artifact names.  Deliberately neutral: both flows write the same files into
 # the same target directory, and the page fetches them by these names.

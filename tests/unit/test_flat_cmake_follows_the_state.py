@@ -25,18 +25,38 @@ The other properties that make this usable for a flip loop:
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
 
-from scripts_v2.private_protocol import TREE, CompileEntry, Product, Protocol
+from alcorpora.private_protocol import TREE, CompileEntry, Product, Protocol
 
 
 def _unit(stem: str, src: Path, command: str, **kw) -> CompileEntry:
-    kw.setdefault('variant', 'fortran')
+    kw.setdefault('language', 'fortran')
+    form = 'cpp' if kw['language'] == 'cpp' else 'f'
     return CompileEntry(directory=str(src.parent), command=command,
-                        file=str(src), output=f'{TREE}/{stem}.o',
+                        file=str(src), output=f'{TREE}/{stem}.{form}.o',
                         stem=stem, **kw)
+
+
+def _single(proto: Protocol, state: dict[str, str]):
+    """(protocol, state) -> the single-form protocol ALC's ``flat_cmake`` eats.
+
+    The flip lives in EDD now: ``reconcile_state`` applies the layering (a
+    provider whose Fortran consumers remain goes back to TODO) and ``select``
+    picks each stem's form.  ALC's ``flat_cmake`` takes the result directly.
+    """
+    from scripts_v2.edd.flip import reconcile_state, select
+    rec = reconcile_state(proto, state, default='fortran')
+    return select(proto, rec.state, default='fortran').as_protocol(proto)
+
+
+def _flat(proto: Protocol, state: dict[str, str], tree, *, extra=()):
+    from alcorpora.flat_cmake import flat_cmake
+    return Path(flat_cmake(_single(proto, state), tree=tree,
+                           extra_includes=[str(e) for e in extra]))
 
 
 @pytest.fixture()
@@ -56,23 +76,23 @@ def corpus(tmp_path: Path):
     comp = [
         _unit('source/main', src / 'main.f', 'gfortran -c main.f'),
         _unit('source/main', src / 'main.cpp', 'c++ -c main.cpp',
-              variant='cpp'),
+              language='cpp'),
         _unit('source/alpha', src / 'alpha.f', 'gfortran -c alpha.f',
               provides=('m_alpha',)),
         _unit('source/alpha', src / 'alpha.cpp', 'c++ -c alpha.cpp',
-              variant='cpp'),
+              language='cpp'),
         _unit('source/beta', src / 'beta.f', 'gfortran -c beta.f',
               uses=('m_alpha',)),
         _unit('source/beta', src / 'beta.cpp', 'c++ -c beta.cpp',
-              variant='cpp'),
+              language='cpp'),
     ]
     p = Protocol(
         compilation=comp,
         products=[
             Product(output=f'{TREE}/lib/libx.a', kind='archive',
-                    members=('source/alpha', 'source/beta')),
+                    stems=('source/alpha', 'source/beta')),
             Product(output=f'{TREE}/bin/x', kind='exe',
-                    objects=('source/main',), libs=(f'{TREE}/lib/libx.a',),
+                    stems=('source/main',), libs=(f'{TREE}/lib/libx.a',),
                     driver='c++'),
         ],
         comment='a corpus')
@@ -87,33 +107,28 @@ def _write(path: Path, text: str):
 # ── the generated file ────────────────────────────────────────
 
 def test_a_state_produces_one_cmakelists(tmp_path, corpus):
-    from scripts_v2.flat_cmake import flat_cmake
     src, proto = corpus
     # `beta` USES `m_alpha`, so converting the PROVIDER first is a state
     # the loop cannot reach; converting the CONSUMER is the direction it
     # goes.  Same property under test -- a member building from its `.cpp`.
-    out = flat_cmake(proto, {'source/beta': 'PASS', 'source/alpha': 'TODO',
-                             'source/main': 'TODO'}, runtime_include=tmp_path, tree=tmp_path)
+    out = _flat(proto, {'source/beta': 'PASS', 'source/alpha': 'TODO',
+                        'source/main': 'TODO'}, tmp_path)
     assert 'CMakeLists.txt' in Path(out).name or Path(out).exists()
 
 
 def test_it_says_it_is_generated_and_must_not_be_committed(tmp_path, corpus):
-    from scripts_v2.flat_cmake import flat_cmake
     src, proto = corpus
-    text = Path(flat_cmake(proto, {}, runtime_include=tmp_path, tree=tmp_path)).read_text()
+    text = _flat(proto, {}, tmp_path).read_text()
     low = text.lower()
     assert 'generated' in low and 'do not edit' in low
 
 
 def test_the_same_state_gives_the_same_bytes(tmp_path, corpus):
     """Determinism: a regenerated build must not churn for no reason."""
-    from scripts_v2.flat_cmake import flat_cmake
     src, proto = corpus
     state = {'source/beta': 'PASS'}
-    a = Path(flat_cmake(proto, dict(state), runtime_include=tmp_path,
-                        tree=tmp_path / 'a')).read_text()
-    b = Path(flat_cmake(proto, dict(state), runtime_include=tmp_path,
-                        tree=tmp_path / 'b')).read_text()
+    a = _flat(proto, dict(state), tmp_path / 'a').read_text()
+    b = _flat(proto, dict(state), tmp_path / 'b').read_text()
     a = a.replace(str(tmp_path / 'a'), '<TREE>')
     b = b.replace(str(tmp_path / 'b'), '<TREE>')
     assert a == b
@@ -122,10 +137,8 @@ def test_the_same_state_gives_the_same_bytes(tmp_path, corpus):
 # ── the flip ──────────────────────────────────────────────────
 
 def test_a_converted_unit_is_built_from_its_cpp(tmp_path, corpus):
-    from scripts_v2.flat_cmake import flat_cmake
     src, proto = corpus
-    text = Path(flat_cmake(proto, {'source/beta': 'PASS'}, runtime_include=tmp_path, tree=tmp_path)
-                ).read_text()
+    text = _flat(proto, {'source/beta': 'PASS'}, tmp_path).read_text()
     assert 'beta.cpp' in text, 'a PASS unit was not built from its C++ form'
     assert 'alpha.f' in text, 'a TODO unit was not left in Fortran'
 
@@ -133,36 +146,40 @@ def test_a_converted_unit_is_built_from_its_cpp(tmp_path, corpus):
 def test_the_link_line_follows_the_flip_without_being_edited(tmp_path, corpus):
     """The property that makes a flip possible at all.
 
-    A member spelled with an extension would pin the link line to one form:
-    converting the unit removes that object from the archive while the link
-    line still asks for it.  Recorded as a stem, the same archive definition
-    serves both states.
+    A product names its members as STEMS, so the same product definition
+    serves both states — only which object each member resolves to follows
+    the flip.  A member spelled `beta.f.o` would pin the link line to one
+    form: converting the unit removes that object from the archive while the
+    link line still asks for it.
     """
-    from scripts_v2.flat_cmake import flat_cmake
     src, proto = corpus
-    before = Path(flat_cmake(proto, {}, runtime_include=tmp_path, tree=tmp_path / 'b1')).read_text()
-    after = Path(flat_cmake(proto, {'source/beta': 'PASS'},
-                            runtime_include=tmp_path,
-                            tree=tmp_path / 'b2')).read_text()
-    # the archive target exists in both, and its member list is identical:
-    # that is what "the link line follows the state" means — the definition
-    # does not change, only which object each member resolves to.
-    for text in (before, after):
-        members = [x for x in text.splitlines()
-                   if 'target_sources(_prod_0' in x]
-        assert len(members) == 2, (
-            f'the archive lost a member: {members}')
-    assert ([x for x in before.splitlines() if 'target_sources(_prod_0' in x]
-             == [x for x in after.splitlines()
-                 if 'target_sources(_prod_0' in x])
-    # and which SOURCE each member points at did change
+
+    def _archive_deps(tree, state):
+        text = _flat(proto, state, tree).read_text()
+        block = re.search(r'add_custom_command\(OUTPUT "[^"]*libx\.a"(.*?)'
+                          r'VERBATIM\)', text, re.S).group(1)
+        return {p.replace(str(tree), '<TREE>')
+                for p in re.findall(r'DEPENDS "([^"]+)"', block)}
+
+    before = _flat(proto, {}, tmp_path / 'b1').read_text()
+    after = _flat(proto, {'source/beta': 'PASS'}, tmp_path / 'b2').read_text()
+    # the archive definition is the SAME stems in both states; that is what
+    # "the link line follows the state" means -- the definition does not
+    # change, only which object each member resolves to.
+    b1 = _archive_deps(tmp_path / 'b1', {})
+    b2 = _archive_deps(tmp_path / 'b2', {'source/beta': 'PASS'})
+    assert len(b1) == 2 and len(b2) == 2, (b1, b2)
+    assert b1 - b2 == {'<TREE>/source/beta.f.o'}, (b1, b2)
+    assert b2 - b1 == {'<TREE>/source/beta.cpp.o'}, (b1, b2)
+    assert '<TREE>/source/alpha.f.o' in b1 & b2
+    # and which SOURCE each member compiles did change
     assert 'alpha.f' in before and 'beta.f' in before
     assert 'beta.cpp' in after
 
 
 def test_both_forms_do_not_collide_on_one_object_name(tmp_path, corpus):
     """Consecutive flips must not recompile what did not change."""
-    from scripts_v2.flat_cmake import object_name_for
+    from scripts_v2.edd.flip import object_name_for
     assert object_name_for('source/alpha', 'fortran') != \
         object_name_for('source/alpha', 'cpp')
 
@@ -176,7 +193,7 @@ def test_a_fortran_unit_that_uses_a_module_keeps_a_fortran_provider(tmp_path,
     Scheduling a consumer before its producer is the one state that cannot
     build at all — the Fortran unit would `use` a module nothing emits.
     """
-    from scripts_v2.flat_cmake import closure_violations
+    from scripts_v2.edd.flip import closure_violations
     src, proto = corpus
     bad = closure_violations(proto, {'source/alpha': 'PASS',
                                      'source/beta': 'TODO'})
@@ -189,15 +206,14 @@ def test_a_fortran_unit_that_uses_a_module_keeps_a_fortran_provider(tmp_path,
 # ── what the state table may say ──────────────────────────────
 
 def test_only_pass_and_wip_mean_converted(tmp_path, corpus):
-    from scripts_v2.flat_cmake import CONVERTED_STATES
+    from scripts_v2.edd.flip import CONVERTED_STATES
     assert set(CONVERTED_STATES) == {'PASS', 'WIP'}
 
 
 def test_a_stem_the_state_does_not_mention_keeps_its_fortran_form(tmp_path,
                                                                   corpus):
-    from scripts_v2.flat_cmake import flat_cmake
     src, proto = corpus
-    text = Path(flat_cmake(proto, {}, runtime_include=tmp_path, tree=tmp_path)).read_text()
+    text = _flat(proto, {}, tmp_path).read_text()
     assert 'alpha.f' in text and 'alpha.cpp' not in text
 
 
@@ -208,9 +224,8 @@ def test_the_tree_placeholder_is_expanded_before_it_reaches_cmake(tmp_path,
     CMake spells its own variables `${...}`, so a leftover placeholder does
     not fail loudly — every path silently loses its root.
     """
-    from scripts_v2.flat_cmake import flat_cmake
     src, proto = corpus
-    text = Path(flat_cmake(proto, {}, runtime_include=tmp_path, tree=tmp_path)).read_text()
+    text = _flat(proto, {}, tmp_path).read_text()
     assert TREE not in text
     assert str(tmp_path) in text
 
@@ -225,7 +240,7 @@ def test_a_flag_with_no_operand_is_not_thereby_meaningless():
     MYSTRAN: every one of its 3,349 units came back without `-fno-automatic`,
     which decides whether an uninitialised local is static.
     """
-    from scripts_v2.flat_cmake import flags_from_command
+    from alcorpora.flat_cmake import flags_from_command
     cmd = ('gfortran -I/tmp/i -Wall -fno-automatic -fno-range-check -O3 '
            '-fallow-argument-mismatch -J/tmp/mod -fpreprocessed -c '
            '/tmp/x/a.f90 -o a.o')
@@ -253,7 +268,6 @@ def test_a_state_that_strands_a_module_is_demoted_with_a_warning(tmp_path):
     that flips units one at a time; the rule belongs where the two inputs
     meet.
     """
-    from scripts_v2.flat_cmake import flat_cmake
     src = tmp_path / 's'
     src.mkdir()
     for n in ('alpha.f', 'alpha.cpp', 'main.f'):
@@ -267,20 +281,18 @@ def test_a_state_that_strands_a_module_is_demoted_with_a_warning(tmp_path):
             _unit('source/alpha', src / 'alpha.f', 'gfortran -c alpha.f',
                   provides=('alpha_mod',)),
             _unit('source/alpha', src / 'alpha.cpp', 'c++ -c alpha.cpp',
-                  variant='cpp'),
+                  language='cpp'),
             _unit('source/main', src / 'main.f', 'gfortran -c main.f',
                   uses=('alpha_mod',)),
         ],
         products=[Product(output=f'{TREE}/bin/app', kind='exe',
                           driver='gfortran',
-                          objects=('source/alpha', 'source/main'))])
+                          stems=('source/alpha', 'source/main'))])
     # DEMOTED, not refused: `alpha` goes back to Fortran and the caller is
     # told.  The state table is an input, and an entry the module graph
     # cannot honour is one to bring back to TODO -- refusing would make the
     # loop re-derive a rule this function already knows.
-    out = flat_cmake(proto, {'source/alpha': 'PASS'}, tree=tmp_path / 't',
-                     runtime_include=str(tmp_path))
-    text = Path(out).read_text()
+    text = _flat(proto, {'source/alpha': 'PASS'}, tmp_path / 't').read_text()
     assert 'alpha.f' in text, 'the stranded provider was not put back'
     assert 'alpha.cpp' not in text
 
@@ -292,7 +304,6 @@ def test_the_state_the_loop_can_actually_reach_is_accepted(tmp_path):
     already gone; the state that results is the closed one, and refusing it
     would make the loop unable to proceed at all.
     """
-    from scripts_v2.flat_cmake import flat_cmake
     src = tmp_path / 's'
     src.mkdir()
     for n in ('alpha.f', 'alpha.cpp', 'main.f', 'main.cpp'):
@@ -302,18 +313,17 @@ def test_the_state_the_loop_can_actually_reach_is_accepted(tmp_path):
             _unit('source/alpha', src / 'alpha.f', 'gfortran -c alpha.f',
                   provides=('alpha_mod',)),
             _unit('source/alpha', src / 'alpha.cpp', 'c++ -c alpha.cpp',
-                  variant='cpp'),
+                  language='cpp'),
             _unit('source/main', src / 'main.f', 'gfortran -c main.f',
                   uses=('alpha_mod',)),
             _unit('source/main', src / 'main.cpp', 'c++ -c main.cpp',
-                  variant='cpp'),
+                  language='cpp'),
         ],
         products=[Product(output=f'{TREE}/bin/app', kind='exe',
                           driver='gfortran',
-                          objects=('source/alpha', 'source/main'))])
+                          stems=('source/alpha', 'source/main'))])
     state = {'source/alpha': 'PASS', 'source/main': 'PASS'}
-    out = flat_cmake(proto, state, tree=tmp_path / 't',
-                     runtime_include=str(tmp_path))
+    out = _flat(proto, state, tmp_path / 't')
     assert Path(out).is_file()
 
 
@@ -325,7 +335,6 @@ def test_a_converted_unit_using_a_module_nothing_provides_is_not_a_violation(
     its provider.  A converted unit that used to `use` something is fine —
     and `to_cpp` clears `uses` for exactly this reason.
     """
-    from scripts_v2.flat_cmake import flat_cmake
     src = tmp_path / 's'
     src.mkdir()
     for n in ('alpha.f', 'alpha.cpp'):
@@ -335,12 +344,11 @@ def test_a_converted_unit_using_a_module_nothing_provides_is_not_a_violation(
             _unit('source/alpha', src / 'alpha.f', 'gfortran -c alpha.f',
                   provides=('alpha_mod',), uses=('other_mod',)),
             _unit('source/alpha', src / 'alpha.cpp', 'c++ -c alpha.cpp',
-                  variant='cpp'),
+                  language='cpp'),
         ],
         products=[Product(output=f'{TREE}/bin/app', kind='exe',
-                          driver='gfortran', objects=('source/alpha',))])
-    out = flat_cmake(proto, {'source/alpha': 'PASS'}, tree=tmp_path / 't',
-                     runtime_include=str(tmp_path))
+                          driver='gfortran', stems=('source/alpha',))])
+    out = _flat(proto, {'source/alpha': 'PASS'}, tmp_path / 't')
     assert Path(out).is_file()
 
 
@@ -354,7 +362,7 @@ def test_reconcile_state_reports_what_it_demoted(tmp_path):
     demotes it again — a warning that fires every cycle is a warning nobody
     reads.
     """
-    from scripts_v2.flat_cmake import reconcile_state
+    from scripts_v2.edd.flip import reconcile_state
     src = tmp_path / 's'
     src.mkdir()
     for n in ('alpha.f', 'alpha.cpp', 'main.f'):
@@ -364,12 +372,12 @@ def test_reconcile_state_reports_what_it_demoted(tmp_path):
             _unit('source/alpha', src / 'alpha.f', 'gfortran -c alpha.f',
                   provides=('alpha_mod',)),
             _unit('source/alpha', src / 'alpha.cpp', 'c++ -c alpha.cpp',
-                  variant='cpp'),
+                  language='cpp'),
             _unit('source/main', src / 'main.f', 'gfortran -c main.f',
                   uses=('alpha_mod',)),
         ],
         products=[Product(output=f'{TREE}/bin/app', kind='exe',
-                          driver='gfortran', objects=('source/main',))])
+                          driver='gfortran', stems=('source/main',))])
     r = reconcile_state(proto, {'source/alpha': 'PASS'})
     assert r.demoted == ['source/alpha']
     assert r.state['source/alpha'] not in ('PASS', 'WIP')
@@ -378,7 +386,7 @@ def test_reconcile_state_reports_what_it_demoted(tmp_path):
 
 def test_reconcile_state_leaves_a_reachable_state_alone(tmp_path):
     """No violations, no demotions, no messages — silence means silence."""
-    from scripts_v2.flat_cmake import reconcile_state
+    from scripts_v2.edd.flip import reconcile_state
     src = tmp_path / 's'
     src.mkdir()
     for n in ('alpha.f', 'main.f'):
@@ -391,7 +399,7 @@ def test_reconcile_state_leaves_a_reachable_state_alone(tmp_path):
                   uses=('alpha_mod',)),
         ],
         products=[Product(output=f'{TREE}/bin/app', kind='exe',
-                          driver='gfortran', objects=('source/main',))])
+                          driver='gfortran', stems=('source/main',))])
     r = reconcile_state(proto, {'source/main': 'PASS'})
     assert r.demoted == [] and r.messages == []
     assert r.state == {'source/main': 'PASS'}
@@ -404,7 +412,7 @@ def test_reconcile_state_reaches_a_fixed_point(tmp_path):
     step later, and the harder one to see because the first pass looked like
     it worked.
     """
-    from scripts_v2.flat_cmake import reconcile_state
+    from scripts_v2.edd.flip import reconcile_state
     src = tmp_path / 's'
     src.mkdir()
     for n in ('a.f', 'a.cpp', 'b.f', 'b.cpp', 'c.f'):
@@ -414,14 +422,14 @@ def test_reconcile_state_reaches_a_fixed_point(tmp_path):
         compilation=[
             _unit('source/a', src / 'a.f', 'gfortran -c a.f',
                   provides=('ma',)),
-            _unit('source/a', src / 'a.cpp', 'c++ -c a.cpp', variant='cpp'),
+            _unit('source/a', src / 'a.cpp', 'c++ -c a.cpp', language='cpp'),
             _unit('source/b', src / 'b.f', 'gfortran -c b.f',
                   provides=('mb',), uses=('ma',)),
-            _unit('source/b', src / 'b.cpp', 'c++ -c b.cpp', variant='cpp'),
+            _unit('source/b', src / 'b.cpp', 'c++ -c b.cpp', language='cpp'),
             _unit('source/c', src / 'c.f', 'gfortran -c c.f', uses=('mb',)),
         ],
         products=[Product(output=f'{TREE}/bin/app', kind='exe',
-                          driver='gfortran', objects=('source/c',))])
+                          driver='gfortran', stems=('source/c',))])
     r = reconcile_state(proto, {'source/a': 'PASS', 'source/b': 'PASS'})
     # Both have to come back: converting `b` strands `c`, and once `b` is
     # back, converting `a` strands `b`.
@@ -441,7 +449,7 @@ def test_the_preprocess_intermediate_is_not_kept_as_a_flag():
     `gfortran: fatal error: cannot specify '-o' with '-c' ... with multiple
     files`, and nothing replayed.
     """
-    from scripts_v2.flat_cmake import flags_from_command
+    from alcorpora.flat_cmake import flags_from_command
 
     cmd = ('/usr/bin/gfortran -cpp -I/tree/src -J/tree/bin/mod -fPIC -O2 '
            '-DNDEBUG -frecursive '

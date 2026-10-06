@@ -19,7 +19,7 @@ Flow nodes:
 """
 
 
-from . import log
+from alcorpora.verify import log
 
 
 from dataclasses import dataclass, field

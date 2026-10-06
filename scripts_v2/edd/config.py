@@ -17,9 +17,9 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import log
-from .log import Action
-from .log import C
+from alcorpora.verify import log
+from alcorpora.verify.log import Action
+from alcorpora.verify.log import C
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -102,14 +102,20 @@ def load_config(config_path: Path, *,
     # latter a bare database the build cannot be produced from.
     if cfg.get('protocol'):
         cfg['protocol'] = resolve(cfg['protocol'])
-    # `tree_root` (the build tree) and `runtime_include` (the repo's src/) are
+    # `tree_root` (the build tree), `runtime_include` (the repo's src/) and
+    # `corpus_root` (the corpus checkout the protocol sits beside) are
     # declared RELATIVE to the config — which lives at the repo root — so the
     # committed config carries no machine-specific path.  Resolved here, the
     # one place every other path the corpus declares is resolved, so no reader
     # downstream sees a relative one.  (`cpp_root` is NOT resolved here: it is
     # `${TREE}`-anchored, and prefixing it with the config dir would corrupt
-    # the placeholder.)
-    for key in ('tree_root', 'runtime_include'):
+    # the placeholder.  `corpus_root` is the opposite case — it is what
+    # `${CORPUS}` EXPANDS TO and never carries a placeholder itself, so it
+    # resolves like `tree_root`, and it must: the benchmark side reads it
+    # straight off the cfg (`alcorpora.verify.reference.plan_env`:
+    # `Path(cfg['corpus_root'])`, with no config dir to join), where a
+    # relative value would resolve against whatever cwd the run had.)
+    for key in ('tree_root', 'runtime_include', 'corpus_root'):
         if cfg.get(key):
             cfg[key] = resolve(cfg[key])
     # `fc` is deliberately NOT defaulted here.  The front end is the only
@@ -236,13 +242,19 @@ def run_setup_if_needed(cfg: dict) -> None:
     if not script:
         return
     script_path = resolve_script(script, cfg)
+    # Declared arguments, paths resolved the same way the script's own path
+    # is (relative to the config's directory).  A corpus's setup takes its
+    # per-corpus data by argument rather than by a script of its own, so one
+    # generic script serves every corpus.
+    args = [resolve_script(a, cfg) if a.endswith(('.json', '.sh', '.py'))
+            else a for a in (cfg.get('setup_args') or ())]
     if not script_path.exists():
         log.action(f"{C['yellow']}WARNING:{C['reset']} setup_script not found: "
                    f"{script_path}", action=Action.INFO)
         return
     log.action(f"运行 setup_script: {script_path.name} ...",
                action=Action.INFO)
-    result = subprocess.run([sys.executable, str(script_path)],
+    result = subprocess.run([sys.executable, str(script_path), *args],
                             cwd=PROJECT_ROOT, capture_output=True, text=True)
     if result.stdout:
         for line in result.stdout.splitlines():

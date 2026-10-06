@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 SCRIPTS_V2 = str(Path(__file__).resolve().parents[1])
+REPO_ROOT = str(Path(__file__).resolve().parents[2])
 
 
 def test_install_tee_captures_subprocess_output(tmp_path):
@@ -21,8 +22,9 @@ def test_install_tee_captures_subprocess_output(tmp_path):
     script = (
         "import subprocess, sys\n"
         "from pathlib import Path\n"
-        f"sys.path.insert(0, {SCRIPTS_V2!r})\n"
-        "from edd import log\n"
+        f"sys.path.insert(0, {REPO_ROOT!r})\n"
+        "import scripts_v2  # bootstraps the ALCorpora submodule path\n"
+        "from alcorpora.verify import log\n"
         f"log.install_tee(Path({str(log_path)!r}))\n"
         "subprocess.run([sys.executable, '-c', "
         "'import sys; sys.stdout.write(\"CHILD_MARKER\\\\n\")'], check=True)\n"

@@ -21,8 +21,8 @@ import shutil
 from pathlib import Path
 
 from .config import PROJECT_ROOT
-from . import log
-from .log import Action
+from alcorpora.verify import log
+from alcorpora.verify.log import Action
 
 
 GAP_EXTS = {'.f', '.f90', '.F', '.F90', '.for', '.f77'}

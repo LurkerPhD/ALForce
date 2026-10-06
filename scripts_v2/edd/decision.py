@@ -45,7 +45,7 @@ def select_next_stem(stem_status: dict[str, str], dep_order=None,
 def classify(build_ok: bool, fail_details: str, bc) -> str:
     """Decide the stem status from build/benchmark results.
 
-    *bc* is a :class:`edd.count.BenchCounts` instance.
+    *bc* is a :class:`alcorpora.verify.counts.BenchCounts` instance.
     """
     if not build_ok:
         return st.STATE_BUILD
@@ -92,7 +92,7 @@ def _remove_stem_objects(build_curr: Path, key: str) -> None:
     swallowed it, so the step silently did nothing.
     """
     from .generic_builder import _stem_object_names
-    from scripts_v2.private_protocol import canonical_stem
+    from alcorpora.private_protocol import canonical_stem
     names = set(_stem_object_names(key)) | {f'{canonical_stem(Path(key).name)}.o'}
     for name in names:
         for f in build_curr.rglob(name):

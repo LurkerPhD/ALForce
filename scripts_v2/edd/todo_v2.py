@@ -35,7 +35,7 @@ from pathlib import Path
 
 import yaml
 
-from . import log
+from alcorpora.verify import log
 from . import runner
 
 

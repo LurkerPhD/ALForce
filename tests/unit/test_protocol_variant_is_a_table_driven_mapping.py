@@ -33,12 +33,13 @@ point of the mapping.
 from __future__ import annotations
 
 import json
+import re
 import shlex
 from pathlib import Path
 
 import pytest
 
-from scripts_v2.private_protocol import TREE, CompileEntry, Product, Protocol
+from alcorpora.private_protocol import TREE, CompileEntry, Product, Protocol
 
 DRIVERS = ('gfortran', 'g++', 'clang++')
 
@@ -74,7 +75,7 @@ def fortran_protocol(tmp_path: Path) -> Protocol:
             stem=f'src/{stem}',
             provides=(f'{stem}_mod',),
             uses=(),
-            variant='fortran',
+            language='fortran',
             preprocess=shlex.join(['gfortran', '-E', '-cpp', '-DNDEBUG',
                                    *shlex.split(defines), f'src/{stem}.f']),
         )
@@ -85,10 +86,10 @@ def fortran_protocol(tmp_path: Path) -> Protocol:
         products=[
             Product(output=f'{TREE}/lib/libcore.a', kind='archive',
                     driver='ar',
-                    members=('src/alpha', 'src/beta', 'src/gamma',
-                             'src/delta')),
+                    stems=('src/alpha', 'src/beta', 'src/gamma',
+                           'src/delta')),
             Product(output=f'{TREE}/bin/main', kind='exe', driver='gfortran',
-                    objects=('src/main',),
+                    stems=('src/main',),
                     libs=(f'{TREE}/lib/libcore.a', '-lm')),
         ],
         generated_inputs=[{'output': f'{TREE}/src/delta.f',
@@ -164,7 +165,7 @@ def test_ifort_maps_to_icpc():
         command='ifort -c src/a.f -O2 -assume byterecl -module mod '
                 '-integer-size 64 -real-size 64 -fpp -o a.o',
         file=f'{TREE}/src/a.f', output=f'{TREE}/a.o', stem='src/a',
-        variant='fortran')])
+        language='fortran')])
     with tempfile.TemporaryDirectory() as d:
         dep = Deployment(tree=Path(d), cpp_root=f'{TREE}/cpp',
                          runtime_include=d)
@@ -219,7 +220,7 @@ def test_the_table_is_what_decides_the_driver(tmp_path):
     proto = Protocol(compilation=[CompileEntry(
         directory=f'{TREE}', command='gfortran -c src/a.f -O2',
         file=f'{TREE}/src/a.f', output=f'{TREE}/a.o', stem='src/a',
-        variant='fortran')])
+        language='fortran')])
     dep = Deployment(tree=tmp_path / 't', cpp_root=f'{TREE}/cpp',
                      runtime_include=str(tmp_path))
     gnu = to_cpp(proto, 'gfortran->g++', dep).protocol
@@ -250,7 +251,7 @@ def test_the_result_is_pure_cpp(mapping):
     """
     assert mapping.protocol.compilation, 'derived nothing'
     for e in mapping.protocol.compilation:
-        assert e.variant == 'cpp', f'{e.stem}: variant {e.variant!r}'
+        assert e.language == 'cpp', f'{e.stem}: variant {e.language!r}'
         assert not e.preprocess, ('a converted unit has no Fortran scan; its '
                                   'defines must be spelled into the command')
         assert not e.provides and not e.uses
@@ -259,8 +260,9 @@ def test_the_result_is_pure_cpp(mapping):
 def test_the_forms_share_a_stem_so_a_state_can_switch_between_them(
         fortran_protocol, mapping):
     """The two protocols pair up stem for stem — that is what a flip needs."""
-    assert (set(mapping.protocol.variants())
-            == set(fortran_protocol.variants()))
+    from scripts_v2.edd.flip import variants_of
+    assert (set(variants_of(mapping.protocol))
+            == set(variants_of(fortran_protocol)))
 
 
 def test_products_keep_their_members_as_stems(fortran_protocol, mapping):
@@ -273,8 +275,7 @@ def test_products_keep_their_members_as_stems(fortran_protocol, mapping):
     b = {p.output: p for p in mapping.protocol.products}
     assert set(a) == set(b)
     for out, prod in a.items():
-        assert b[out].members == prod.members
-        assert b[out].objects == prod.objects
+        assert b[out].stems == prod.stems
         assert b[out].kind == prod.kind
     exe = [p for p in mapping.protocol.products if p.kind == 'exe'][0]
     assert exe.driver == 'g++'
@@ -345,7 +346,7 @@ def test_the_mandatory_flags_come_last_so_a_corpus_cannot_override_them(
     proto = Protocol(compilation=[CompileEntry(
         directory=f'{TREE}', command='gfortran -c src/a.f',
         file=f'{TREE}/src/a.f', output=f'{TREE}/a.o', stem='src/a',
-        variant='fortran')])
+        language='fortran')])
     argv = shlex.split(to_cpp(proto, 'gfortran->g++', dep).protocol
                        .compilation[0].command)
     assert argv.index('-std=c++11') < argv.index('-std=c++17')
@@ -369,7 +370,7 @@ def test_a_macro_the_preprocess_undefines_is_not_merged_back(tmp_path):
     proto = Protocol(compilation=[CompileEntry(
         directory=f'{TREE}', command='gfortran -c src/a.f -DNDEBUG -UFOO',
         file=f'{TREE}/src/a.f', output=f'{TREE}/a.o', stem='src/a',
-        variant='fortran',
+        language='fortran',
         preprocess='gfortran -E -DFOO=1 src/a.f')])
     dep = Deployment(tree=tmp_path / 't', cpp_root=f'{TREE}/cpp',
                      runtime_include=str(tmp_path))
@@ -388,7 +389,7 @@ def test_an_object_is_named_by_the_declared_rule_not_a_convention(tmp_path):
     proto = Protocol(compilation=[CompileEntry(
         directory=f'{TREE}', command='gfortran -c src/a.f',
         file=f'{TREE}/src/a.f', output=f'{TREE}/a.o', stem='src/a',
-        variant='fortran')])
+        language='fortran')])
     dep = Deployment(tree=tmp_path / 't', cpp_root=f'{TREE}/cpp',
                      runtime_include=str(tmp_path),
                      object_rule='source_name')
@@ -425,7 +426,7 @@ def test_an_all_pass_state_now_reaches_every_stem(fortran_protocol, mapping):
     Fortran because there was no C++ entry to choose.  That is the failure
     this whole mapping exists to remove, so it is asserted directly.
     """
-    from scripts_v2.flat_cmake import select
+    from scripts_v2.edd.flip import select
     from scripts_v2.protocol_variant import to_cpp
 
     fortran = select(fortran_protocol, {}, default='fortran')
@@ -436,30 +437,31 @@ def test_an_all_pass_state_now_reaches_every_stem(fortran_protocol, mapping):
     # uniformly C++ and silent.
     cpp_selection = select(mapping.protocol, {}, default='cpp')
     assert not cpp_selection.missing, cpp_selection.missing
-    assert {e.variant for e in cpp_selection.entries.values()} == {'cpp'}
+    assert {e.language for e in cpp_selection.entries} == {'cpp'}
 
     # And the FORTRAN protocol, told to convert, can now be satisfied by
     # pairing it with the derived one instead of reporting every stem.
     state = {f'src/{s}.f': 'PASS'
              for s in ('main', 'alpha', 'beta', 'gamma', 'delta')}
-    from scripts_v2.flat_cmake import _state_for_stems
+    from scripts_v2.edd.flip import _state_for_stems, variants_of
     from scripts_v2.protocol_variant import merge_variants
     merged = merge_variants(fortran_protocol, mapping.protocol)
     chosen = select(merged, state, default='fortran')
     assert not chosen.missing, chosen.missing
-    assert {e.variant for e in chosen.entries.values()} == {'cpp'}
+    assert {e.language for e in chosen.entries} == {'cpp'}
     # Sanity: the helper the pairing rests on is not silently empty.
-    assert _state_for_stems(state, merged.variants())
+    assert _state_for_stems(state, variants_of(merged))
 
 
 def test_merging_two_protocols_is_the_identity_on_either_alone(
         fortran_protocol, mapping):
     """Pairing is how a flip sees both forms; it must not invent entries."""
+    from scripts_v2.edd.flip import variants_of
     from scripts_v2.protocol_variant import merge_variants
     both = merge_variants(fortran_protocol, mapping.protocol)
     assert len(both.compilation) == (len(fortran_protocol.compilation)
                                      + len(mapping.protocol.compilation))
-    for stem, forms in both.variants().items():
+    for stem, forms in variants_of(both).items():
         assert set(forms) == {'fortran', 'cpp'}, stem
 
 
@@ -476,14 +478,14 @@ def test_a_stem_with_one_form_keeps_it_when_the_state_is_silent(
     243 diagnostics, and a diagnostic that fires on a healthy corpus is one
     nobody will read when it matters.
     """
-    from scripts_v2.flat_cmake import select
-    from scripts_v2.private_protocol import CompileEntry
+    from scripts_v2.edd.flip import select
+    from alcorpora.private_protocol import CompileEntry
     from scripts_v2.protocol_variant import merge_variants
 
     native = CompileEntry(
         directory=f'{TREE}', command='cc -c src/native.c -o src/native.o',
         file=f'{TREE}/src/native.c', output=f'{TREE}/src/native.o',
-        stem='src/native', variant='cpp')
+        stem='src/native', language='cpp')
     proto = Protocol(compilation=[*fortran_protocol.compilation, native],
                      products=fortran_protocol.products)
     merged = merge_variants(proto, mapping.protocol)
@@ -494,7 +496,8 @@ def test_a_stem_with_one_form_keeps_it_when_the_state_is_silent(
              for s in ('main', 'alpha', 'beta', 'gamma', 'delta')}
     sel = select(merged, state, default='fortran')
     assert not sel.missing, sel.missing
-    assert sel.entries['src/native'].variant == 'cpp'
+    native = [e for e in sel.entries if e.stem == 'src/native']
+    assert len(native) == 1 and native[0].language == 'cpp'
 
 
 def test_a_state_that_asks_for_a_form_that_does_not_exist_is_still_reported(
@@ -506,7 +509,7 @@ def test_a_state_that_asks_for_a_form_that_does_not_exist_is_still_reported(
     has to stay loud for a stem the state NAMES and that has only the other
     form — which is precisely the shape that made 6794 diagnostics.
     """
-    from scripts_v2.flat_cmake import select
+    from scripts_v2.edd.flip import select
     state = {f'src/{s}.f': 'PASS'
              for s in ('main', 'alpha', 'beta', 'gamma', 'delta')}
     sel = select(fortran_protocol, state, default='fortran')
@@ -518,26 +521,37 @@ def test_the_flat_build_refuses_a_state_it_cannot_honour(
         fortran_protocol, tmp_path):
     """A build that silently does not match the state is the worst outcome.
 
-    `select` reports what it could not resolve; nobody read it, so an
-    all-PASS state table produced a pure-Fortran build that LOOKED like the
-    state had been applied. Measured: 6794 diagnostics written and dropped.
-    A caller that hands over a state it cannot honour must be told.
+    The refusal now lives where the two inputs still meet — the EDD flip's
+    ``select`` reports every stem the state names and the protocol cannot
+    honour.  It is the caller's to read; a caller that drops it produces a
+    pure-Fortran build that LOOKS like the state was applied.  Measured: 6794
+    diagnostics written and dropped.
     """
-    from scripts_v2.flat_cmake import flat_cmake
+    from scripts_v2.edd.flip import reconcile_state, select
     state = {'src/main.f': 'PASS'}
-    with pytest.raises(Exception) as exc:
-        flat_cmake(fortran_protocol, state, tree=tmp_path / 't',
-                   runtime_include=str(tmp_path))
-    assert 'main' in str(exc.value)
+    rec = reconcile_state(fortran_protocol, state, default='fortran')
+    sel = select(fortran_protocol, rec.state, default='fortran')
+    assert sel.missing, 'a state the protocol cannot honour was accepted'
+    assert 'main' in ' '.join(sel.missing)
 
 
 def test_the_flat_build_accepts_a_honourable_state(fortran_protocol, mapping,
                                                    tmp_path):
     """The same call succeeds once both forms are supplied."""
-    from scripts_v2.flat_cmake import flat_cmake
+    from alcorpora.flat_cmake import flat_cmake
+    from scripts_v2.edd.flip import reconcile_state, select
     from scripts_v2.protocol_variant import merge_variants
     merged = merge_variants(fortran_protocol, mapping.protocol)
-    out = flat_cmake(merged, {'src/main.f': 'PASS'}, tree=tmp_path / 't',
-                     runtime_include=str(tmp_path))
+    rec = reconcile_state(merged, {'src/main.f': 'PASS'}, default='fortran')
+    single = select(merged, rec.state, default='fortran')
+    assert not single.missing, single.missing
+    out = flat_cmake(single.as_protocol(merged), tree=tmp_path / 't',
+                     extra_includes=[str(tmp_path)])
     text = Path(out).read_text()
-    assert '_src_src_main' in text
+    # the state's choice reached the build: the executable's member is the
+    # C++ form — compiled by the C++ driver, and the object the product
+    # depends on is the `.cpp.o`, not the `.f.o`.
+    exe = re.search(r'add_custom_command\(OUTPUT "[^"]*bin/main"(.*?)'
+                    r'VERBATIM\)', text, re.S).group(1)
+    assert 'main.cpp.o' in exe, exe
+    assert 'main.f.o' not in exe, exe

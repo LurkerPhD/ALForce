@@ -1,49 +1,15 @@
-"""Tests for the unified counting module (edd/count.py)."""
+"""Tests for ALForce's own counting: stem stats and the test-result summary.
+
+The project-level counting — ``BenchCounts`` over a benchmark's PASS/FAIL/TOTAL
+summary — is PDD's and lives in ``alcorpora.verify.counts``; its tests live
+with it, in ALCorpora.
+"""
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from edd import count  # noqa: E402
-
-
-# ── BenchCounts ───────────────────────────────────────────────
-def test_bench_parse_counts(sample_bench_output):
-    c = count.BenchCounts.parse(sample_bench_output)
-    assert c.p == 128          # last PASS: line wins
-    assert c.crash == 1
-    assert c.timeout == 2      # TIMEOUT + SLOW
-    assert c.diff == 1
-
-
-def test_bench_parse_empty():
-    c = count.BenchCounts.parse('')
-    assert (c.p, c.crash, c.timeout, c.diff) == (0, 0, 0, 0)
-
-
-def test_bench_is_clean():
-    assert count.BenchCounts(p=10).is_clean()
-    assert not count.BenchCounts(p=9, diff=1).is_clean()
-    assert not count.BenchCounts(p=9, crash=1).is_clean()
-    assert not count.BenchCounts(p=9, timeout=1).is_clean()
-
-
-def test_bench_tag_count():
-    c = count.BenchCounts(p=5, crash=1, timeout=2, diff=3)
-    assert c.tag_count('PASS') == 5
-    assert c.tag_count('BUILD_FAIL') == 1
-    assert c.tag_count('CRASHED') == 1
-    assert c.tag_count('DIFF') == 3
-    assert c.tag_count('TIMEOUT') == 2
-    assert c.tag_count('SLOW') == 2
-    assert c.tag_count('F2C_FAIL') == 0
-
-
-def test_bench_format_zero():
-    c = count.BenchCounts()
-    out = c.format('PASS')
-    assert '(0)' not in out  # zero count → bare colored status
-    assert 'PASS' in out
 
 
 # ── StemStats ─────────────────────────────────────────────────

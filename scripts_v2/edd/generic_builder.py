@@ -9,7 +9,7 @@ include).  Nothing is imported from the corpus's directory.
 That replaces three per-corpus modules that implemented one idea three
 times.  The idea: a state table says which form each unit takes; the two
 protocols say what those forms ARE (the C++ one DERIVED, not read); and the
-pair produces one flat ``CMakeLists.txt`` (:mod:`scripts_v2.flat_cmake`).  This
+pair produces one flat ``CMakeLists.txt`` (:mod:`alcorpora.flat_cmake`).  This
 module is the adapter that puts that idea behind the interface the flow
 already calls.
 
@@ -31,16 +31,22 @@ from pathlib import Path
 
 # This module is BOTH the flow's builder and a standalone build CLI
 # (`rebuild_from_archive.py` calls it as a subprocess).  Run standalone its
-# ``sys.path[0]`` is ``scripts_v2/edd``, so ``scripts_v2.*`` would not import;
-# the repo root is added here so the CLI works however it is launched, rather
-# than only through the front end.
+# ``sys.path[0]`` is ``scripts_v2/edd``, so neither ``scripts_v2.*`` nor the
+# PDD submodule's ``alcorpora`` would import; the repo root is added here so
+# the CLI works however it is launched, rather than only through the front
+# end.  ``scripts_v2/__init__`` puts the ``ALCorpora`` submodule on the path
+# in turn — importing the package is what performs that bootstrap, so it runs
+# before the ``alcorpora`` import below.
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from scripts_v2.flat_cmake import CONVERTED_STATES, flat_cmake, select  # noqa: E402
+import scripts_v2  # noqa: E402,F401  (bootstraps the ALCorpora submodule path)
+
+from alcorpora.flat_cmake import flat_cmake  # noqa: E402
+from scripts_v2.edd import flip  # noqa: E402
 from scripts_v2.protocol_variant import merge_variants  # noqa: E402
-from scripts_v2.private_protocol import Protocol, ProtocolError, TREE, expand_tree  # noqa: E402
+from alcorpora.private_protocol import Protocol, ProtocolError, TREE, expand_tree  # noqa: E402
 
 __all__ = ['CorpusLayout', 'GenericBuilder', 'BuildResult',
            'DEFAULT_MODE_FLAGS']
@@ -211,36 +217,9 @@ def _tail_key(text: str) -> str:
     producers do not agree on case (a plan yields ``.F90`` where the source
     is ``.f90``).
     """
-    from scripts_v2.private_protocol import canonical_stem
+    from alcorpora.private_protocol import canonical_stem
     return canonical_stem(text).rsplit('/', 1)[-1].lower()
 
-
-def _state_for_stems(state_map: dict, fortran: Protocol) -> dict[str, str]:
-    """*state_map* keyed the way :func:`select` will look it up.
-
-    The state table's keys and the protocol's stems are spelled differently
-    and neither is wrong: the table comes from the plan (a source path
-    relative to the corpus's own root, WITH its extension), the stems from
-    the extractor (no extension, path below whatever root the protocol was
-    captured against).  So a state key is the TAIL of a stem, extension
-    aside — matching by exact string made every lookup miss, which left every
-    stem on the Fortran default and gave the state table NO effect.
-
-    A tail may denote SEVERAL stems (LAPACK's ``xerbla_64`` exists in twenty
-    products), so the index maps a tail to EVERY stem it denotes rather than
-    keeping whichever came last.
-    """
-    if not state_map:
-        return {}
-    by_tail: dict[str, list[str]] = {}
-    for e in fortran.compilation:
-        if (e.variant or 'fortran') == 'fortran':
-            by_tail.setdefault(_tail_key(e.stem), []).append(e.stem)
-    out: dict[str, str] = {}
-    for key, value in state_map.items():
-        for stem in by_tail.get(_tail_key(key), ()):
-            out[stem] = value
-    return out
 
 
 def _warn_on_unmatched_state(state_map: dict, layout: CorpusLayout) -> None:
@@ -256,7 +235,7 @@ def _warn_on_unmatched_state(state_map: dict, layout: CorpusLayout) -> None:
         fortran = layout.load_fortran()
     except ProtocolError:
         return
-    if _state_for_stems(state_map, fortran):
+    if flip._state_for_stems(state_map, flip.variants_of(fortran)):
         return
     stems = sorted(e.stem for e in fortran.compilation)[:2]
     print(f'WARNING: none of the {len(state_map)} state-table keys match any '
@@ -274,7 +253,7 @@ def _stem_object_names(stem: str) -> tuple[str, ...]:
     on a spelling.  A make build emits ``<stem>.o`` for both variants, so the
     bare name has to be considered.
     """
-    from scripts_v2.private_protocol import canonical_stem
+    from alcorpora.private_protocol import canonical_stem
     base = canonical_stem(Path(stem).name)
     return (f'{base}.cpp.o', f'{base}.o')
 
@@ -287,7 +266,7 @@ def _fortran_objects(stem: str) -> tuple[str, ...]:
     strands the Fortran object — which makes the conversions-on-disk check
     answer on a file nothing will rebuild.
     """
-    from scripts_v2.private_protocol import canonical_stem
+    from alcorpora.private_protocol import canonical_stem
     base = canonical_stem(Path(stem).name)
     return (f'{base}.f.o', f'{base}.f90.o', f'{base}.F.o', f'{base}.F90.o',
             f'{base}.for.o', f'{base}.f77.o')
@@ -415,8 +394,6 @@ class GenericBuilder:
         No build.  ``_regenerate_makefiles`` and both build paths call this,
         so the selection is expressed in exactly one place.
         """
-        from scripts_v2.flat_cmake import reconcile_state
-
         build_dir = Path(build_dir).resolve()
         # The WRITER creates its own directory: `_regenerate_makefiles` is
         # called directly (by reconcile) without going through
@@ -433,13 +410,22 @@ class GenericBuilder:
         # The layering is part of the flow's contract with the loop, and the
         # loop is not here to apply it: reconcile the state so a provider
         # whose consumers stay Fortran goes back to TODO, and say which.
-        rec = reconcile_state(merged, _state_for_stems(state_map, fortran),
-                              default=default)
+        rec = flip.reconcile_state(
+            merged, flip._state_for_stems(state_map, flip.variants_of(fortran)),
+            default=default)
         for message in rec.messages:
             print(f'WARNING: {message}', file=sys.stderr)
-        selection = select(merged, rec.state, default=default)
-        flat_cmake(merged, rec.state, tree=build_dir,
-                   runtime_include=self.layout.runtime_include)
+        selection = flip.select(merged, rec.state, default=default)
+        # The C++ driver a converted unit's product must link with.  The
+        # protocol's recorded link lines name the SOURCE driver — correct for a
+        # pure replay, whose members are still Fortran — and a converted
+        # member puts the C++ runtime on the line, which only the target
+        # driver resolves.  Only the pair table knows that name.
+        from scripts_v2.protocol_variant import cpp_driver
+        flat_cmake(selection.as_protocol(merged), tree=build_dir,
+                   corpus=(self.layout.corpus_root or None),
+                   extra_includes=[self.layout.runtime_include],
+                   cxx_driver=cpp_driver(self.layout.driver_pair))
         return build_dir / 'CMakeLists.txt', selection
 
     def _regenerate_makefiles(self, build_dir: Path, converted,
@@ -455,12 +441,25 @@ class GenericBuilder:
         self._generate(build_dir, state)
 
     # ── building ──────────────────────────────────────────────
-    def _cmake_build(self, build_dir: Path, jobs: int,
-                     *, clean: bool) -> BuildResult:
+    def _discard_build_dir(self, build_dir: Path) -> None:
+        """Remove the CMake build directory before re-GENERATING into it.
+
+        Called BEFORE ``_generate``, never inside the build: ``_generate``
+        makes the generated CMakeLists AND the response files flat_cmake
+        writes into ``<tree>/build/CMakeFiles/`` — files the recorded link
+        commands read (``ar qc lib.a @.../lapack.rsp``).  Cleaning the build
+        directory AFTER generating deletes those response files, and the
+        archive then fails with ``ar: @.../lapack.rsp: No such file or
+        directory``.  Measured on Reference-LAPACK, whose ``liblapack.a`` is
+        the one product large enough to archive through a response file.
+        """
+        bdir = Path(build_dir).resolve() / 'build'
+        if bdir.exists():
+            shutil.rmtree(bdir)
+
+    def _cmake_build(self, build_dir: Path, jobs: int) -> BuildResult:
         build_dir = Path(build_dir).resolve()
         bdir = build_dir / 'build'
-        if clean and bdir.exists():
-            shutil.rmtree(bdir)
         argv = ['cmake', '-S', str(build_dir), '-B', str(bdir),
                 '-G', self.layout.cmake_generator]
         cfg = subprocess.run(argv, capture_output=True, text=True,
@@ -481,8 +480,10 @@ class GenericBuilder:
                     clean: bool = False, extra_fflags: str = '') -> tuple:
         """The pure-Fortran state: every stem compiled from its source."""
         self._setup_build_dir(build_dir)
+        if clean:
+            self._discard_build_dir(build_dir)
         self._generate(build_dir, {}, default='fortran')
-        r = self._cmake_build(build_dir, jobs, clean=clean)
+        r = self._cmake_build(build_dir, jobs)
         return r.ok, r.output
 
     def _build_mixed(self, build_dir: Path, f2c_state, jobs: int,
@@ -498,11 +499,12 @@ class GenericBuilder:
         """
         build_dir = Path(build_dir)
         self._setup_build_dir(build_dir, cpp_candidates_dir)
+        if clean and not incremental:
+            self._discard_build_dir(build_dir)
         state_map = self._state_map(f2c_state)
         self._generate(build_dir, state_map)
         _warn_on_unmatched_state(state_map, self.layout)
-        r = self._cmake_build(build_dir, jobs,
-                              clean=clean and not incremental)
+        r = self._cmake_build(build_dir, jobs)
         if r.ok and prev_converted is not None and not clean:
             self._clear_stranded_objects(build_dir, state_map,
                                          prev_converted)
@@ -522,7 +524,7 @@ class GenericBuilder:
                 if isinstance(prev_converted, (set, frozenset))
                 else set(prev_converted or ()))
         now = {s for s, v in (state_map or {}).items()
-               if v in CONVERTED_STATES}
+               if v in flip.CONVERTED_STATES}
         for stem in sorted(prev ^ now):
             stale = (_stem_object_names(stem) if stem in prev
                      else _fortran_objects(stem))
@@ -614,9 +616,9 @@ class GenericBuilder:
             'driver_pair': self.layout.driver_pair,
             'fortran_stems': sum(
                 1 for e in fortran.compilation
-                if (e.variant or 'fortran') == 'fortran'),
+                if (e.language or 'fortran') == 'fortran'),
             'cpp_stems': sum(1 for e in cpp.compilation
-                             if e.variant == 'cpp'),
+                             if e.language == 'cpp'),
             'products': len(fortran.products),
             'object_rule': self.layout.object_rule,
             'protocol_problems': fortran.problems() + cpp.problems(),
@@ -684,6 +686,16 @@ def main(argv: list[str] | None = None) -> int:
     _tr = cfg.get('tree_root')
     if _tr and not Path(_tr).is_absolute():
         cfg['tree_root'] = str(_cfg_dir / _tr)
+    # `corpus_root` resolves the same way and for the same reason: the
+    # generated build writes a `${CORPUS}` path into a dependency, and a
+    # relative spelling there resolves against the BUILD directory, not the
+    # config's — the corpus's own sources would be looked for inside the
+    # tree that only produces them.  Read through the front end's resolver so
+    # there is one answer to what `${CORPUS}` means.
+    from scripts_v2.build_plan import corpus_root as _corpus_root
+    _cr = _corpus_root(cfg)
+    if _cr is not None:
+        cfg['corpus_root'] = str(_cr)
 
     layout = CorpusLayout(
         target_dir=args.build_dir,

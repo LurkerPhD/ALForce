@@ -49,8 +49,8 @@ sys.path.insert(0, str(PROJECT_ROOT))
 # 语料的 deck 清单位于它自己的验收计划里 (verification_plan.json)。
 # 旧写法 import benchmark_mystran 的 read_deck_files/CASES_FILE/DECKS_ROOT ——
 # 那正是让那个脚本无法删除的原因:清单只存在于它的 Python 里。
-from scripts_v2.edd import bench_suite  # noqa: E402
-from scripts_v2.verification_plan import VerificationPlan  # noqa: E402
+from alcorpora.verify import suite as bench_suite  # noqa: E402
+from alcorpora.verification_plan import VerificationPlan  # noqa: E402
 DEFAULT_BUILD_DIR = PROJECT_ROOT / "build_mystran"
 STATE_FILE = DEFAULT_BUILD_DIR / "f2c_state.json"
 DEFAULT_MIXED = DEFAULT_BUILD_DIR / "curr" / "bin" / "mystran"
@@ -112,7 +112,7 @@ def _plan():
 
 def _plan_env(plan):
     """The run-time roots the plan's discovery needs."""
-    from scripts_v2.edd import bench
+    from alcorpora.verify import reference as bench
     build = DEFAULT_BUILD_DIR
     cfg = {'target_dir': str(build), 'tree_root': str(build),
            'protocol': str(build / 'protocol_fortran.json'),

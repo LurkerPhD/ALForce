@@ -51,11 +51,12 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
-from scripts_v2.private_protocol import (TREE, CompileEntry, Product, Protocol,
+from alcorpora.private_protocol import (TREE, CompileEntry, Product, Protocol,
                                   ProtocolError, canonical_stem, expand_tree)
 
 __all__ = ['OBJECT_RULES', 'Deployment', 'Mapping', 'available_maps',
-           'to_cpp', 'merge_variants', 'object_path_for', 'converted_source_for']
+           'to_cpp', 'merge_variants', 'object_path_for', 'converted_source_for',
+           'cpp_driver']
 
 
 #: The declared object-naming rules.  Not a alforce convention: the corpora
@@ -132,6 +133,18 @@ def available_maps() -> list[str]:
         d = json.loads(path.read_text(encoding='utf-8'))
         out.append(f"{d['from']}->{d['to']}")
     return out
+
+
+def cpp_driver(pair: str) -> str:
+    """The TARGET driver's name for *pair* — what a converted unit runs.
+
+    Public because it is the one part of the pair table a CONSUMER outside
+    this module needs by itself: the flat generator links a converted product
+    with the target driver (the recorded link line names the SOURCE one, and
+    the C++ runtime it must resolve against is on the target's line).  Reading
+    it here keeps the pair files the single source of the name.
+    """
+    return _pair(pair)['driver']
 
 
 def _pair(pair: str) -> dict:
@@ -273,7 +286,8 @@ class Deployment:
         """
         if self.protocol_path and self.capture_tree:
             return list(_protocol_roots(self.protocol_path,
-                                        self.capture_tree))
+                                        self.capture_tree,
+                                        self.corpus_root or None))
         roots = [str(self.tree)]
         if self.corpus_root:
             roots.append(expand_tree(self.corpus_root, self.tree)
@@ -340,11 +354,42 @@ def object_path_for(cpp_source: str, cfg: Deployment) -> str:
     convention: the build system owns this namespace, and pretending
     otherwise is how a generator ends up reporting an object that does not
     exist.
+
+    The object MIRRORS the source's path below ``cpp_root``.  Without it the
+    rule keeps only the source's own FILENAME, and two units whose sources
+    share a basename but live in different directories name ONE object —
+    LAPACK ships ``aladhd_64.f`` in ten ``TESTING/LIN/xlintst*_64_sources``
+    trees, so ten custom commands produced ``obj/aladhd_64.cpp.o`` and CMake
+    refused the tree ("attempt to add a custom rule to output ... which
+    already has a custom rule": 96 colliding objects, measured).  The
+    path below ``cpp_root`` is exactly the source's identity — the converter
+    already keys the ``.cpp`` on it — so mirroring it makes the object
+    injective over units, which is what a build system's own naming (CMake
+    names an object after its source's path) gives for free.
     """
     name = PurePosixPath(cpp_source).name
     stem = canonical_stem(name)
     pattern = OBJECT_RULES[cfg.object_rule]
-    return f'{cfg.obj_dir.rstrip("/")}/{pattern.format(source_name=name, stem=stem)}'
+    sub = _below(cpp_source, cfg.cpp_root)
+    rel_name = f'{sub}/{name}' if sub else name
+    rel_stem = f'{sub}/{stem}' if sub else stem
+    return (f'{cfg.obj_dir.rstrip("/")}/'
+            f'{pattern.format(source_name=rel_name, stem=rel_stem)}')
+
+
+def _below(path: str, root: str) -> str:
+    """*path*'s part below *root*, or ``''`` when it is not under it.
+
+    Both are the same spelling (``${TREE}``-space, or both absolute), because
+    the caller maps them in one space; a path that does not sit below the
+    root contributes nothing, so an out-of-tree source keeps the flat name
+    it had before.
+    """
+    p = PurePosixPath(path)
+    r = PurePosixPath(root.rstrip('/'))
+    if p == r or r in p.parents:
+        return str(p.relative_to(r).parent)
+    return ''
 
 
 # ── source placement ──────────────────────────────────────────
@@ -366,17 +411,20 @@ def _abs_source(source: str, directory: str, cfg: Deployment,
     two different trees and nothing owns it.
     """
     t = str(cfg.tree) if tree is None else str(tree)
-    src = expand_tree(source, t) if source.startswith(TREE) else source
+    corpus = cfg.corpus_root or None
+    src = (expand_tree(source, t, corpus=corpus)
+           if ('$' in source) else source)
     if src.startswith('/'):
         return src
-    base = (expand_tree(directory, t) if directory.startswith(TREE)
-            else directory)
+    base = (expand_tree(directory, t, corpus=corpus)
+            if ('$' in directory) else directory)
     return str(PurePosixPath(base) / src)
 
 
 @lru_cache(maxsize=None)
 def _protocol_roots(protocol_path: str,
-                    capture_tree: str) -> tuple[str, ...]:
+                    capture_tree: str,
+                    corpus_root: str | None = None) -> tuple[str, ...]:
     """The trees *protocol_path* implies, in capture space — the converter's.
 
     Derived exactly as the converter derives them (``src/build_plan.py``
@@ -391,7 +439,7 @@ def _protocol_roots(protocol_path: str,
     from src.output_layout import roots_from_compile_commands
 
     return tuple(str(r) for r in roots_from_compile_commands(
-        Path(protocol_path), tree_root=capture_tree))
+        Path(protocol_path), tree_root=capture_tree, corpus_root=corpus_root))
 
 
 def converted_source_for(fortran_source: str, cfg: Deployment,
@@ -653,10 +701,10 @@ def to_cpp(proto: Protocol, pair: str, cfg: Deployment) -> Mapping:
     notes: list[str] = []
 
     for entry in proto.compilation:
-        if entry.variant not in ('', 'fortran'):
+        if entry.language not in ('', 'fortran'):
             # Already the C++ side; carrying it through would make the
             # result not a *pure* variant.
-            notes.append(f'{entry.stem}: variant {entry.variant!r} carried '
+            notes.append(f'{entry.stem}: variant {entry.language!r} carried '
                          f'through unchanged')
             compilation.append(entry)
             continue
@@ -680,7 +728,7 @@ def to_cpp(proto: Protocol, pair: str, cfg: Deployment) -> Mapping:
             # these here cannot hide a violation.
             provides=(),
             uses=(),
-            variant='cpp',
+            language='cpp',
             # A converted unit goes through the C++ compiler with no CMake
             # Fortran scan in front of it, so there is no separate
             # preprocess step to carry defines.  The mapping re-spells them

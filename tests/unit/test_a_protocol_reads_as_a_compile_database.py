@@ -35,7 +35,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts_v2.private_protocol import TREE
+from alcorpora.private_protocol import TREE
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -176,13 +176,12 @@ def test_a_tree_root_produces_no_placeholder_in_any_root(tmp_path):
 #
 # These three used to read `build_lapack/protocol_fortran.json` and resolve
 # its 6794 entries against `build_lapack/_origin_release_tmp`.  That is the
-# corpus flow's own state: neither path is committed (the corpus protocol is
-# a per-machine onboarding artifact, not an input), so the tests silently
-# skipped in a fresh checkout — a suite whose verdict depended on whether
-# someone had built a corpus.  The properties are about
-# `parse_compile_commands`, so they are checked against a protocol this file
-# writes.  Scale was never the discriminator: what the reader gets wrong is
-# the SHAPE of a placeholder-bearing path, and one entry shows that.
+# corpus flow's own state, and a captured CHECKOUT path (neither is a tracked
+# input), so the tests silently skipped in a fresh checkout — a suite whose
+# verdict depended on whether someone had built a corpus.  The properties are
+# about `parse_compile_commands`, so they are checked against a protocol this
+# file writes.  Scale was never the discriminator: what the reader gets wrong
+# is the SHAPE of a placeholder-bearing path, and one entry shows that.
 
 def test_every_generated_protocol_file_resolves_to_a_real_file(tmp_path):
     """The reader must name files that exist, not doubled placeholder paths.

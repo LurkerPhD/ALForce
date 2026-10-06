@@ -1,0 +1,5 @@
+{
+  "source": "https://github.com/Reference-LAPACK/lapack.git",
+  "corpus_folder": "benchmark/014-lapack",
+  "checkout": "lapack"
+}

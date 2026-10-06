@@ -12,9 +12,9 @@ from pathlib import Path
 
 from agent_runner import load_agent_config, run_agent  # noqa: F401
 
-from . import log
+from alcorpora.verify import log
 from .config import PROJECT_ROOT
-from .log import Action
+from alcorpora.verify.log import Action
 
 
 def _agent_timeout_min() -> int:

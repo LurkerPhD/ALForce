@@ -1,41 +1,26 @@
 {
-  "comment": "MYSTRAN Fortran-to-C++ project config",
+  "comment": "MYSTRAN Fortran-to-C++ project config (alforce benchmark corpus). The corpus is FETCHED and its protocol CAPTURED by PDD (ALCorpora) into benchmark/013-MYSTRAN/; this config only says how ALForce consumes it. Nothing here restates the build.",
   "tree_root": "build_mystran",
-  "protocol": "build_mystran/protocol_fortran.json",
+  "protocol": "benchmark/013-MYSTRAN/protocol.json",
+  "corpus_root": "benchmark/013-MYSTRAN",
+  "setup_script": "scripts_v2/util/corpus_setup/ensure_corpus.py",
+  "setup_args": [
+    "--descriptor",
+    "scripts_v2/util/corpus_setup/mystran.corpus.json"
+  ],
   "binary_name": "mystran",
   "driver_pair": "gfortran->g++",
   "cpp_root": "${TREE}/cpp_candidates",
   "runtime_include": "src",
-  "corpus_root": "benchmarks/MYSTRAN/Source",
   "policy_flags": [
     "-falign-functions=64",
     "-DF2C_NO_BLAS"
   ],
-  "overlay": [
-    [
-      "benchmarks/MYSTRAN/Source",
-      "src_overlay/Source"
-    ],
-    [
-      "benchmarks/MYSTRAN/submodules",
-      "src_overlay/submodules"
-    ],
-    [
-      "benchmarks/MYSTRAN/Binaries",
-      "src_overlay/Binaries"
-    ]
-  ],
-  "setup_script": "scripts_v2/util/corpus_setup/setup_mystran.py",
   "include_dirs": [
-    "benchmarks/MYSTRAN/Source/INCLUDE",
-    "benchmarks/MYSTRAN/Source/Modules",
-    "build_mystran/curr/src_overlay/Source/INCLUDE",
-    "build_mystran/_origin_release_tmp/src_overlay/Source/INCLUDE"
+    "benchmark/013-MYSTRAN/MYSTRAN/Source/INCLUDE",
+    "benchmark/013-MYSTRAN/MYSTRAN/Source/Modules"
   ],
   "fc": "gfortran",
-  "module_dirs": [
-    "src_overlay/Binaries/mod"
-  ],
   "target_dir": "build_mystran",
   "pipeline_args": [
     "--fc",

@@ -17,8 +17,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'util'))
 
-from edd import bench, config, log, state as st  # noqa: E402
-from edd.log import Action  # noqa: E402
+import scripts_v2  # noqa: E402,F401  (bootstraps the ALCorpora submodule path)
+from alcorpora.verify import reference as bench, log  # noqa: E402
+from edd import config, state as st  # noqa: E402
+from alcorpora.verify.log import Action  # noqa: E402
 from edd.context import EddContext  # noqa: E402
 from full_cpp_sweep import _build_all_cpp  # noqa: E402
 

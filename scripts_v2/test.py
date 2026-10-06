@@ -28,9 +28,9 @@ from edd import runner, todo_v2  # noqa: E402
 from edd import verify  # noqa: E402
 from edd import progress  # noqa: E402
 from edd.config import PROJECT_ROOT  # noqa: E402
-from edd import log
-from edd.log import Action  # noqa: E402
-from edd.log import C  # noqa: E402
+from alcorpora.verify import log
+from alcorpora.verify.log import Action  # noqa: E402
+from alcorpora.verify.log import C  # noqa: E402
 
 TODO_PATH = PROJECT_ROOT / 'todo_v2.yml'
 

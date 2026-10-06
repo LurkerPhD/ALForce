@@ -119,6 +119,10 @@ class FortranParser(_ExprMixin):
         self._param_values: Dict[str, int] = {}
         # Accumulated NAMELIST group names: group_name.lower() -> bool
         self._namelist_groups: set = set()
+        # Top-level cpp directives met BEFORE a unit, waiting for the unit
+        # that follows (see :meth:`_flush_directives`).  A directive is not a
+        # Fortran statement, so it must not start an implied program.
+        self._pending_directives: list = []
 
     def _eval_param_expr(self, expr: ASTNode) -> Optional[int]:
         """Recursively evaluate a PARAMETER value expression to an integer.
@@ -550,6 +554,37 @@ class FortranParser(_ExprMixin):
                 self.advance()
         return True
 
+    def _flush_directives(self, units: List[ASTNode]) -> None:
+        """Attach buffered top-level directives to the unit that follows.
+
+        A cpp directive is not a Fortran statement, so it says nothing about
+        where a unit begins and must not, on its own, start an implied
+        program.  LAPACK's 64-bit build prepends ``#include "lapack_64.h"``
+        to a file whose next line is ``INTEGER FUNCTION ILADIAG(...)``; read
+        as a statement, the directive opened an implied program and the
+        FUNCTION header became a malformed declaration named ``functionILADIAG``
+        (measured: every declaration in the file lost, ``error[H007]``).
+
+        The unit keeps the directives that PRECEDED it, in order, before its
+        own body, so the generated C++ carries them where the source had
+        them (``#define``s the following code depends on).  Reached after the
+        unit is parsed, the buffered lines go to the first unit that exists.
+
+        A top-level derived-type block is a unit that keeps no ``body`` — its
+        contents are ``members``, which the HIR bridge reads as STRUCT FIELDS,
+        so a directive parked there would become a phantom member.  Such a
+        unit cannot hold them, and they stay buffered for the next unit that
+        can; attaching unconditionally raised ``AttributeError`` instead
+        (``units[-1].body`` on a ``TypeDeclaration``).
+        """
+        if not self._pending_directives:
+            return
+        body = getattr(units[-1], "body", None) if units else None
+        if body is None:
+            return
+        pending, self._pending_directives = self._pending_directives, []
+        body[0:0] = pending
+
     def parse(self) -> List[ASTNode]:
         """Parse the token stream into a list of top-level program units."""
         units: List[ASTNode] = []
@@ -557,6 +592,16 @@ class FortranParser(_ExprMixin):
             self.skip_eol()
             if self.peek().kind == TokenKind.EOF:
                 break
+
+            # A top-level cpp directive is buffered, not parsed as a
+            # statement: it belongs to whatever unit follows (see
+            # `_flush_directives`).  Without this branch it fell into the
+            # non-KEYWORD arm below and opened a spurious implied program.
+            if self.peek().kind == TokenKind.CPP_DIRECTIVE:
+                from src.ast_nodes import CppDirective
+                self._pending_directives.append(
+                    CppDirective(text=self.advance().value))
+                continue
 
             # Per-unit state reset (audit finding 5 — cross-unit pollution)
             self._reset_unit_state()
@@ -571,6 +616,7 @@ class FortranParser(_ExprMixin):
                         stmt.label = stmt_label
                     # Wrap in implied program
                     self._append_implied_program(stmt, units)
+                    self._flush_directives(units)
                 else:
                     self.advance()  # skip
                 continue
@@ -580,14 +626,19 @@ class FortranParser(_ExprMixin):
             # Handle ELEMENTAL/PURE/RECURSIVE prefixes at top level
             if keyword in ("ELEMENTAL", "PURE", "RECURSIVE"):
                 self._parse_prefix_unit(units)
+                self._flush_directives(units)
                 continue
 
             # Type-prefixed FUNCTION header (e.g. CHARACTER*4 FUNCTION)
             if self._parse_typed_function_header(keyword, units):
+                self._flush_directives(units)
                 continue
 
+            before = len(units)
             if not self._parse_dispatch_keyword(keyword, units, stmt_label):
                 break
+            if len(units) > before:
+                self._flush_directives(units)
         return units
 
     def _try_parse_unit(self, parse_method: Callable[[], _T]

@@ -1,12 +1,17 @@
 {
-  "comment": "Reference-LAPACK Fortran-to-C++ project config (alforce benchmark corpus). The compile database is the authority on members, trees and flags; nothing here restates it.",
+  "comment": "Reference-LAPACK Fortran-to-C++ project config (alforce benchmark corpus). The corpus is FETCHED and its protocol CAPTURED by PDD (ALCorpora) into benchmark/014-lapack/; this config only says how ALForce consumes it. Nothing here restates the build.",
   "tree_root": "build_lapack",
-  "protocol": "build_lapack/protocol_fortran.json",
+  "protocol": "benchmark/014-lapack/protocol.json",
+  "corpus_root": "benchmark/014-lapack",
+  "setup_script": "scripts_v2/util/corpus_setup/ensure_corpus.py",
+  "setup_args": [
+    "--descriptor",
+    "scripts_v2/util/corpus_setup/lapack.corpus.json"
+  ],
   "binary_name": "lapack",
   "driver_pair": "gfortran->g++",
   "cpp_root": "${TREE}/cpp_candidates",
   "runtime_include": "src",
-  "corpus_root": "benchmarks/lapack",
   "policy_flags": [
     "-falign-functions=64",
     "-DF2C_NO_BLAS"
@@ -18,7 +23,6 @@
   "comments": {
     "optimize": "The level the CONVERTED C++ is built at, replacing whatever the source command carried.  LAPACK's own CMake lowers its Fortran from -O3 to -O2 (CheckLAPACKCompilerFlags.cmake, Fortran only), so its Fortran command lines say -O2 while the old build compiled the converted C++ at -O3; inheriting the Fortran spelling put every converted unit a level too low (measured 1.21x at equal ctest width).  Declared per corpus, not per driver pair: only the corpus whose converted level is actually wrong should move."
   },
-  "setup_script": "scripts_v2/util/corpus_setup/setup_lapack.py",
   "target_dir": "build_lapack",
   "origin_instance": "origin_release"
 }

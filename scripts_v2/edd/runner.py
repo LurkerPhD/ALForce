@@ -24,8 +24,8 @@ from pathlib import Path
 import yaml
 
 from .config import PROJECT_ROOT
-from . import log
-from .log import Action
+from alcorpora.verify import log
+from alcorpora.verify.log import Action
 from git_utils import newest_mtime
 
 FORTRAN_EXTS = ('.f', '.f90', '.F', '.F90', '.for', '.f77')

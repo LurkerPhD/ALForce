@@ -1,22 +1,32 @@
 {
-  "comment": "NASTRAN-95 Fortran-to-C++ project config",
+  "comment": "NASTRAN-95 Fortran-to-C++ project config (alforce benchmark corpus). The corpus is FETCHED and its protocol CAPTURED by PDD (ALCorpora) into benchmark/012-NASTRAN-95/; this config only says how ALForce consumes it. Nothing here restates the build.",
   "tree_root": "build_nastran",
-  "protocol": "build_nastran/protocol_fortran.json",
+  "protocol": "benchmark/012-NASTRAN-95/protocol.json",
+  "corpus_root": "benchmark/012-NASTRAN-95",
+  "setup_script": "scripts_v2/util/corpus_setup/ensure_corpus.py",
+  "setup_args": [
+    "--descriptor",
+    "scripts_v2/util/corpus_setup/nastran95.corpus.json"
+  ],
   "binary_name": "nastran",
   "driver_pair": "gfortran->g++",
   "object_rule": "stem",
   "cpp_root": "${TREE}/cpp_candidates",
   "runtime_include": "src",
-  "corpus_root": "benchmarks/NASTRAN-95/source",
   "policy_flags": [
     "-falign-functions=64",
     "-DF2C_NO_BLAS"
   ],
-  "setup_script": "scripts_v2/util/corpus_setup/setup_nastran95.py",
   "include_dirs": [
-    "benchmarks/NASTRAN-95/source/mis",
-    "benchmarks/NASTRAN-95/source/mds",
-    "benchmarks/NASTRAN-95/source/bd"
+    "benchmark/012-NASTRAN-95/NASTRAN-95/source/mis",
+    "benchmark/012-NASTRAN-95/NASTRAN-95/source/mds",
+    "benchmark/012-NASTRAN-95/NASTRAN-95/source/bd"
+  ],
+  "overlay": [
+    [
+      "benchmark/012-NASTRAN-95/NASTRAN-95/verification",
+      "verification"
+    ]
   ],
   "fc": "gfortran",
   "target_dir": "build_nastran",

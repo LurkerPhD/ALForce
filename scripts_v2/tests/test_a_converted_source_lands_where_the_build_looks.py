@@ -44,7 +44,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / '.github' / 'skills' / 'convert' / 'scripts'))
 
-from scripts_v2.private_protocol import TREE, expand_tree  # noqa: E402
+from alcorpora.private_protocol import TREE, expand_tree  # noqa: E402
 from src.output_layout import _owning_root, assign_dirs  # noqa: E402
 
 
@@ -233,12 +233,12 @@ def test_the_build_and_the_converter_place_every_unit_the_same_way(path):
     # `cpp` (MYSTRAN's 243 `.c` files) is carried through untouched, keeps
     # its capture-space path, and is not placed by this rule at all.
     converted = {e.stem for e in layout.load_fortran().compilation
-                 if (e.variant or 'fortran') == 'fortran'}
+                 if (e.language or 'fortran') == 'fortran'}
 
     capture = protocol_tree(cfg)
     generator: dict[str, str] = {}
     for e in mapping.protocol.compilation:
-        if e.variant != 'cpp' or e.stem not in converted:
+        if e.language != 'cpp' or e.stem not in converted:
             continue
         placed = expand_tree(e.file, build_curr) if e.file.startswith(TREE) \
             else e.file
@@ -284,7 +284,7 @@ def test_no_unit_of_a_protocol_corpus_falls_back_to_its_last_component(path):
 
     unowned = []
     for e in _layout(cfg).load_fortran().compilation:
-        if (e.variant or 'fortran') != 'fortran':
+        if (e.language or 'fortran') != 'fortran':
             continue
         src = _abs_source(e.file, e.directory, dep, tree=dep.capture_tree)
         if _owning_root(Path(src).resolve(), roots) is None:

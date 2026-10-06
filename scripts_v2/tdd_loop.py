@@ -23,8 +23,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / 'util'))
 
-from edd import log, todo_v2  # noqa: E402
-from edd.log import Action  # noqa: E402
+import scripts_v2  # noqa: E402,F401  (bootstraps the ALCorpora submodule path)
+from alcorpora.verify import log  # noqa: E402
+from alcorpora.verify.log import Action  # noqa: E402
+from edd import todo_v2  # noqa: E402
 from edd.config import PROJECT_ROOT  # noqa: E402
 from edd.mod import FlowCtx, ABORT, run_flow  # noqa: E402
 from edd.modules import tdd_mods  # noqa: E402 (registers modules)

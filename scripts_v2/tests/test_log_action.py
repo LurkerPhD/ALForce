@@ -11,8 +11,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from edd import log  # noqa: E402
-from edd.log import ACTION_COLORS, Action  # noqa: E402
+from alcorpora.verify import log  # noqa: E402
+from alcorpora.verify.log import ACTION_COLORS, Action  # noqa: E402
 
 
 def test_every_action_has_a_color():

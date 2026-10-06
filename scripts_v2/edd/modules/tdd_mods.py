@@ -13,9 +13,9 @@ from .. import todo_v2
 from .. import verify
 
 from ..gitguard import git_status_all
-from .. import log
-from ..log import Action
-from ..log import C, ts
+from alcorpora.verify import log
+from alcorpora.verify.log import Action
+from alcorpora.verify.log import C, ts
 from ..mod import NEXT, RETRY, EXIT, ABORT, register
 from ..tdd import build_task, commit_src as _commit_src, git_guard_check
 

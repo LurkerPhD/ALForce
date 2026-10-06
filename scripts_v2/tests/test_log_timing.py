@@ -10,7 +10,7 @@ clock — it is an independent duration, not an output interval.
 
 import re
 
-from edd import log
+from alcorpora.verify import log
 
 
 def _parse(ts_str: str) -> tuple[float, float]:

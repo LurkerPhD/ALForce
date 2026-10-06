@@ -196,6 +196,15 @@ def generate_dummy_project(
             "objects": [f"Source/{Path(f['source_path']).stem}"
                         for f in files],
             "driver": "gfortran",
+            # The link line is RECORDED, like every other command a protocol
+            # carries: the flat generator replays it verbatim rather than
+            # re-deriving a link line from the driver's option grammar (see
+            # flat_cmake's note).  `@{objects}` stands for the objects of the
+            # units SELECTED for this build — the generator expands it from
+            # the protocol's own `objects`, so a stem the flow flips to C++
+            # contributes its C++ object and the line stays correct.
+            "command": "gfortran @{objects} -o ${TREE}/bin/dummy",
+            "directory": "${TREE}",
         }],
     }
     (root / "protocol.json").write_text(json.dumps(protocol, indent=2))

@@ -32,7 +32,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts_v2.private_protocol import TREE
+from alcorpora.private_protocol import TREE
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -186,7 +186,7 @@ def test_the_wrapped_state_table_is_unwrapped(cfg):
     let a whole-tree all-C++ check build pure Fortran and pass.
     """
     from scripts_v2.edd.builder_seam import builder_for
-    from scripts_v2.edd.generic_builder import _state_for_stems
+    from scripts_v2.edd.flip import _state_for_stems, variants_of
     b = builder_for(cfg, target_dir=Path(cfg['target_dir']))
     fortran = b.layout.load_fortran()
     inner = {'source/user.f90': 'PASS'}
@@ -194,18 +194,45 @@ def test_the_wrapped_state_table_is_unwrapped(cfg):
         got = b._state_map(wrapped) if hasattr(b, '_state_map') else None
         if got is None:
             got = (wrapped or {}).get('stem_status', wrapped or {})
-        assert _state_for_stems(got, fortran), (
+        assert _state_for_stems(got, variants_of(fortran)), (
             f'{wrapped!r} matched no stem, so the state would have no effect')
 
 
 def test_a_state_key_matches_by_tail_not_by_whole_string(cfg):
     """The two spellings come from different roots; the tail is shared."""
     from scripts_v2.edd.builder_seam import builder_for
-    from scripts_v2.edd.generic_builder import _state_for_stems
+    from scripts_v2.edd.flip import _state_for_stems, variants_of
     b = builder_for(cfg, target_dir=Path(cfg['target_dir']))
     fortran = b.layout.load_fortran()
-    got = _state_for_stems({'user.f90': 'PASS'}, fortran)
+    got = _state_for_stems({'user.f90': 'PASS'}, variants_of(fortran))
     assert got == {'source/user': 'PASS'}
+
+
+def test_a_shared_basename_does_not_cross_a_directory():
+    """A vendored library's copy must not take the corpus's own unit's state.
+
+    A corpus vendored with a library it ALSO builds itself has two stems with
+    one basename — its own ``Binaries/lapack/…/idamax`` and the vendored
+    ``submodules/lapack/…/idamax``.  Only the own unit is in the conversion
+    set (``own_roots``), so a basename match would put the vendored stem in
+    the C++ state too and the build would ask for a ``.cpp`` nobody wrote.
+    """
+    from scripts_v2.edd.flip import _state_for_stems, variants_of
+
+    class _E:
+        def __init__(self, stem, language='fortran'):
+            self.stem, self.language = stem, language
+
+    class _P:
+        compilation = [_E('Binaries/lapack/BLAS/SRC/blas_64_obj/idamax'),
+                       _E('submodules/lapack/BLAS/SRC/idamax'),
+                       _E('Source/zzz')]
+
+    got = _state_for_stems(
+        {'Binaries/lapack/BLAS/SRC/blas_64_obj/idamax.f': 'PASS'},
+        variants_of(_P()))
+    assert got == {'Binaries/lapack/BLAS/SRC/blas_64_obj/idamax': 'PASS'}, (
+        'the own unit took its state, and the vendored one did not')
 
 
 # ── the two builds, and the derivation in between ─────────────
@@ -280,5 +307,5 @@ def test_the_cpp_protocol_is_derived_through_a_declared_driver_pair(cfg):
     cpp = b._derive_cpp(Path(cfg['target_dir']), b.layout.load_fortran())
     assert cpp.compilation, 'derived nothing'
     for e in cpp.compilation:
-        assert e.variant == 'cpp'
+        assert e.language == 'cpp'
     assert any('g++' in e.command for e in cpp.compilation)

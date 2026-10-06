@@ -305,7 +305,7 @@ def test_lapack_scans_every_participating_file(tmp_path):
     """
     from scripts_v2.build_plan import resolve
     from src.compile_commands import parse_compile_commands
-    from scripts_v2.private_protocol import TREE
+    from alcorpora.private_protocol import TREE
 
     tree = tmp_path / 'origin_release'
     corpus = tmp_path / 'benchmarks' / 'lapack'

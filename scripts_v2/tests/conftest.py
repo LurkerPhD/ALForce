@@ -61,14 +61,3 @@ def todo_file(tmp_path):
     p = tmp_path / 'todo_v2.md'
     todo_v2.write(p, entries)
     return p
-
-
-@pytest.fixture
-def sample_bench_output():
-    return """PASS: 131
-        CRASHED(exit=-11)   D11-01-1A       0.5s
-        FAIL        D11-01-1B       10 diffs
-        TIMEOUT     T03-13-1A       10.0s
-        SLOW        S01-01-1A       99.9s
-        PASS: 128
-    """

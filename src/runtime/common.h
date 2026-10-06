@@ -1201,6 +1201,18 @@ inline void* f2c_arg(T&& val) {
 
 namespace f2c {
 
+// Out-of-line definition of the assignment fstring declares (see
+// fortran_string.h): a CHARACTER member of a COMMON block — bound as
+// ``common_ref<fstring<M>>`` — assigned into a differently sized CHARACTER
+// target.  Fortran truncates/pads, which is exactly what the different-sized
+// fstring assignment does, so unwrap the COMMON wrapper and delegate.
+// Defined here because common_ref is complete only after fortran_string.h.
+template<size_t N>
+template<size_t M>
+inline fstring<N>& fstring<N>::operator=(const common_ref<fstring<M>>& other) {
+    return *this = static_cast<const fstring<M>&>(other);
+}
+
 // ── Hollerith constant: interpret N bytes as a bit pattern stored in f2c_r4 ──
 inline f2c_r4 hollerith_to_real(const char* bytes, size_t count) {
     f2c_r4 result = f2c_r4{0};

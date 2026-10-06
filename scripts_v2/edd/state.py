@@ -9,7 +9,7 @@ import json
 from enum import Enum
 from pathlib import Path
 
-from . import log
+from alcorpora.verify import log
 
 # ── Canonical state names ─────────────────────────────────────
 class StemState(str, Enum):
@@ -92,7 +92,7 @@ FAIL_TYPES = tuple(s.value for s in _FAIL_STATES)
 
 
 def color_status(s: str) -> str:
-    from .log import color
+    from alcorpora.verify.log import color
     return color(s, _STATUS_COLOR.get(s, ''))
 
 

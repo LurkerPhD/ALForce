@@ -16,8 +16,8 @@ from ..fix import (et_task_prompt, _find_src_file,
                    _run_tdd)
 from ..gitguard import (
     corpus_guard_paths, git_status_all, verify as gverify)
-from .. import log
-from ..log import Action
+from alcorpora.verify import log
+from alcorpora.verify.log import Action
 
 from ..mod import NEXT, RETRY, register
 from .. import state as st

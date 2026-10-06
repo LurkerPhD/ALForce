@@ -24,8 +24,8 @@ from __future__ import annotations
 import sys
 from collections import Counter
 
-from . import log
-from .log import Action
+from alcorpora.verify import log
+from alcorpora.verify.log import Action
 from . import runner
 
 

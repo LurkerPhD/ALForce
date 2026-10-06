@@ -24,17 +24,17 @@ import time
 from pathlib import Path
 
 
-from .. import bench
+from alcorpora.verify import reference as bench
 from .. import build
-from .. import count
+from alcorpora.verify import counts as count
 from .. import decision
 from .. import dependency
 from .. import reconcile
 from .. import state as st
-from .. import log
+from alcorpora.verify import log
 from .. import webprogress
-from ..log import C
-from ..log import Action
+from alcorpora.verify.log import C
+from alcorpora.verify.log import Action
 from ..mod import NEXT, ABORT, register, run_flow
 
 # The web-progress artifacts are shared with edd_loop (see edd/progress.py):

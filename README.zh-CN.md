@@ -18,23 +18,70 @@
 | **② 最小复现案例** | **测试即规格** | 以最小复现案例的形式持久化的开发需求;是 `src/` 的 TDD 开发基础,从真实外部工程的 EDD 流程中沉淀 | `tests/` |
 | **③ Harness工程** | **开发/转换流程** | 开发本转译器所使用的harness工程;<br>同时对用户来说，也是安全增量转换目标 Fortran 项目的可控工具 | `scripts_v2/` |
 
-> 除了早期的架构建设阶段，转译器本体 src/ 的真实开发主要由 **AI + agent 非交互式TDD流程** 和 **Vibe Coding 式的交互式重构**组成;
+> 除了早期的架构建设阶段，转译器本体 src/ 的真实开发主要由 **AI + agent 完全无人职守的非交互式TDD开发流程** 和 **Vibe Coding 式的交互式重构**组成。;
 >
-> 开发基于完全的封闭的TDD流程，该流程和任何真实Fortran项目代码是隔离的，唯一的需求来源是 tests/ 下的最小复现案例，这些案例一方面提供了开发驱动力，另一方面也给后续的迭代、修改、重构设置了行为护栏和质量保证。
+> 转译器的核心开发基于完全的封闭的TDD流程，该流程和任何真实Fortran项目代码是隔离的，唯一的需求来源是 tests/ 下的最小复现案例，这些案例一方面提供了开发驱动力，另一方面也给后续的迭代、修改、重构设置了行为护栏和质量保证。
+>
+> 而这些最小复现案例本身的唯一来源正是外部的真实大型 Fortran 项目，是由外层的PDD/EDD流程提炼而来。在增量转换尝试中把出现的问题由 AI + agent 自动提取成最小复现案例，交给TDD流程。
 > 
-> 而这些最小复现案例本身的唯一来源正是外部的真实大型 Fortran 项目。在增量转换尝试中把出现的问题由 AI + agent 自动提取成最小复现案例，交给TDD流程。
+> 针对具体语法的转译功能开发完全依赖最小复现案例体现出的语法，完全的无人职守，不依赖人工排期，人为参与的交互式的开发只局限在架构搭建和重构、规范制定（正确性规范可自保证，可读性/性能规范需人为限定）和个别疑难问题解决。
 > 
 > 而用户面对目标大型 Fortran 项目的安全增量转换流程，也正是由这套 Harness 工程提供。
 >
 
-**🏆 当前的转译器本体，已在两个真实大型 Fortran 项目上完成 100% 全量转换验证：**
+## 🧱 ALForce 的三层：PDD / EDD / TDD
 
-| 🚀 项目 | Fortran 标准 | 📄 文件数 | 🔢 代码行数(仅 Fortran) | ✅ 转换进度 | 🔗 链接 |
-|:-------|:------------|----------:|----------------------:|:----------:|:-------|
-| **NASTRAN-95** | `Fortran 77` | 1,850 | 284,013 | `100%` | [nasa/NASTRAN-95](https://github.com/nasa/NASTRAN-95) |
-| **MYSTRAN** | `Fortran 90/95` | 1,958 | 148,253 | `100%` | [MYSTRAN/MYSTRAN](https://github.com/MYSTRAN/MYSTRAN) |
+ALForce 不只是一个转译器,而是一条**由真实项目驱动、无需人工排期**的开发流水线,分三层:
 
-> ✅ 两者的 C++ 转换结果均已与原 Fortran 版的输出结果（位移、应力、应变等主要物理量计算结果）浮点对比一致。
+| 层 | 官方叙事 | 在哪 |
+|---|---------|------|
+| **PDD** 项目驱动层 | 不断引入真实、成熟的 Fortran 项目,作为**原始语料与开发需求来源** | **`ALCorpora`**(本仓 submodule) |
+| **EDD** 错误驱动层 | 从 Fortran 项目中识别 f2c 带来的**编译、运行错误**,提取为**最小复现案例** | 本仓 |
+| **TDD** 测试驱动层 | 基于最小复现案例**自主驱动**转译器开发——**不靠人工排期,只对最小复现案例集负责** | 本仓 |
+
+数据流: **真实 Fortran 项目** →(PDD 归一化)**构建协议 + 验证协议** → 交 EDD 在项目上
+驱动转换、识别 f2c 引入的错误 → 提取成**最小复现案例**(`tests/`)→ TDD 用这些案例
+**自主**驱动 `src/` 的开发与全量回归。
+
+> PDD 住在一个独立仓库 `ALCorpora`(可归一化**任意**项目,不限 Fortran),以 submodule
+> 形式吸收进本仓;EDD/TDD 是本仓的流程引擎(`scripts_v2/`)。
+
+---
+
+**🏆 当前的转译器本体，已在四个真实工业级 Fortran 项目上完成 100% 全量转换验证：**
+
+| 🚀 项目 | Fortran 标准 | 📄 文件数 | 🔢 代码行数（仅 Fortran） | ✅ 正确性 | ⚡ 性能（对锚） | 🔗 链接 |
+|:-------|:------------|----------:|------------------------:|:--------:|:-------------:|:-------|
+| **NASTRAN-95** | `Fortran 77` | 1,850 | 284,013 | 132 项 PASS / 0 FAIL | 1.010（3.059s） | [nasa/NASTRAN-95](https://github.com/nasa/NASTRAN-95) |
+| **MYSTRAN** | `Fortran 90/95` | 1,958 | 148,253 | 485 项 PASS / 0 FAIL | 1.007（48.614s） | [MYSTRAN/MYSTRAN](https://github.com/MYSTRAN/MYSTRAN) |
+| **Reference-BLAS** | `Fortran 77` | 169 | 48,000 | 自校验 31.6 万项零误差 | ≈ 1.05 | [Reference-LAPACK/BLAS](https://github.com/Reference-LAPACK/lapack) |
+| **Reference-LAPACK** | `Fortran 90/95` | 2,141 | 910,000 | 计划断言 215 项 PASS / 0 FAIL；自校验 544.4 万项零误差 | 1.009（117.541s） | [Reference-LAPACK](https://github.com/Reference-LAPACK/lapack) |
+
+> ✅ 四项的 C++ 转换结果均已与原 Fortran 版在**同一算例集**上做输出一致性比对（位移、应力、应变等物理量）。
+> ⚡「对锚」= 同机交替跑当前构建与 `all_pass` 锚定二进制（sha 与归档 `META` 核对一致）的三次比值；
+> MYSTRAN 的锚区间与 current 区间不重叠，即真差异约 0.8%，在 1.2 门限之内。方法见 `docs_v2/performance.md`。
+> 规模为库源码行数（含注释空行，不含测试与三方子模块）。
+
+> 📚 四个工程如何被**规范化 → 增量转换 → 验证**的完整闭环见下方「三层」与流程图。
+
+---
+
+## 🔄 三层如何咬合：一张闭环图
+
+ALForce 不是"转译器 + 测试"，而是一条**自驱动的闭环**：真实项目进来，协议与状态表被生成，
+逐文件增量替换、混合构建、对锚验证，失败则提炼成最小复现回灌给转译器，再全量回归。
+
+![ALForce 三层闭环：PDD 建协议 → EDD 混合构建 → TDD 修转译器 → 全回归 → 回到 EDD](assets/corpus-pipeline.svg)
+
+> 上图为 **SVG**（仓库内 `assets/corpus-pipeline.svg`）——**Markdown/GitHub 直接渲染**。
+> 它由 **`assets/drawio_render.py`** 从可编辑源 `assets/corpus-pipeline.drawio` 生成：
+> 用 drawio 自带的 viewer 在无头 Chromium 里渲染成矢量 PDF、再转 SVG（无需 draw.io
+> 桌面版，无需联网）；改图后跑 `./assets/rebuild-diagrams.sh` 重新生成。
+> （draw.io 的 `.drawio` 是 XML，**不能**被 Markdown 渲染；SVG 才能。）
+
+
+> 各层内部的逐行细节见 `docs_v2/kernel/`、`docs_v2/engine/`、`docs_v2/pdd/`；
+> 完整流程图页 `docs_v2/flows.md`；`test.py run` 的双线真值链见 `docs_v2/testing.md`。
 
 ---
 

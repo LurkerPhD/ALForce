@@ -23,8 +23,8 @@ from git_utils import newest_mtime, oldest_mtime
 
 from . import config
 from . import f2c
-from . import log
-from .log import Action
+from alcorpora.verify import log
+from alcorpora.verify.log import Action
 
 
 def ensure_current(ctx, *, reset: bool = False) -> bool:

@@ -2,6 +2,21 @@
 
 **Tradeoff:** These guidelines bias toward caution over speed. For trivial tasks, use judgment.
 
+## The three layers (PDD / EDD / TDD)
+
+ALForce is driven end to end by real projects, with no manual scheduling:
+
+| layer | official narrative | where |
+|---|---|---|
+| **PDD** — project-driven | keep bringing in real, mature Fortran projects as **raw corpora and the source of development demand** | **`ALCorpora`** (submodule, language-agnostic) |
+| **EDD** — error-driven | from a Fortran project, identify the **compile/run errors f2c introduces** and extract them as **minimal reproduction cases** | this repo (`scripts_v2/`) |
+| **TDD** — test-driven | from those cases, **drive the transpiler's own development** — no manual scheduling, answerable only to the case set | this repo (`tests/` → `src/`) |
+
+Flow: a real Fortran project →(PDD normalizes it into a **build protocol + verification
+protocol**) → EDD drives conversion on the project and isolates f2c's errors into **minimal
+reproduction cases** (`tests/`) → TDD develops `src/` from those cases, gated by full
+regression. **PDD lives in the `ALCorpora` submodule**; EDD/TDD are the flow engines here.
+
 ## 0. LLVM Pass Architecture — Design First
 
 ALForce follows a **standard LLVM-style Pass pipeline**. All modifications must respect this architecture.

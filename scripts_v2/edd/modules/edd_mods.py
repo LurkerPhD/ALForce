@@ -10,21 +10,21 @@ from pathlib import Path
 
 import convert_project  # noqa: F401  (sys.path set by edd/__init__)
 
-from .. import bench, count
+from alcorpora.verify import reference as bench, counts as count
 from .. import config
 from .. import dependency
 from .. import build
 from .. import decision
 from .. import f2c as f2c_mod
-from .. import log
+from alcorpora.verify import log
 from .. import webprogress
 from .. import reconcile
 from .. import state as st
 from ..config import PROJECT_ROOT, run_setup_if_needed
 from ..gitguard import (
     check_critical_clean, corpus_guard_paths, git_status_all)
-from ..log import Action
-from ..log import C
+from alcorpora.verify.log import Action
+from alcorpora.verify.log import C
 from ..mod import NEXT, EXIT, ABORT, register
 from ..stem import _copy_curr_to_latest, _print_result  # shared helpers
 

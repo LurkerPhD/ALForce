@@ -55,11 +55,11 @@ _C = {
 
 # Use the unified log timing, matching the module name the current
 # process already uses: inside an EDD process ``scripts_v2`` is on
-# sys.path and the process imports ``edd.log``, so ``from edd.log import``
-# reuses the SAME module instance (same step clock).  ``scripts_v2.edd.log``
+# sys.path and the process imports ``log``, so ``from log import``
+# reuses the SAME module instance (same step clock).  ``alcorpora.verify.log``
 # is only reached for standalone runs; a local copy is the last resort.
 def _import_unified(*names):
-    for pkg in ('edd.log', 'scripts_v2.edd.log'):
+    for pkg in ('log', 'alcorpora.verify.log'):
         try:
             mod = __import__(pkg, fromlist=names)
             if all(hasattr(mod, n) for n in names):

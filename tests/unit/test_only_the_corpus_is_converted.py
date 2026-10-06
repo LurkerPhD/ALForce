@@ -41,7 +41,7 @@ from pathlib import Path
 import pytest
 
 from scripts_v2.build_plan import own_sources, resolve
-from scripts_v2.private_protocol import TREE, CompileEntry, Product, Protocol
+from alcorpora.private_protocol import TREE, CompileEntry, Product, Protocol
 
 
 def _tree(tmp_path: Path):
@@ -91,7 +91,7 @@ def _protocol(path: Path, own, third, gen_own, gen_third) -> Path:
         return CompileEntry(directory=str(f.parent),
                             command=f'gfortran -c {f} -o {f.stem}.o',
                             file=str(f), output=f'{TREE}/{rel}.o',
-                            stem=str(rel), variant='fortran')
+                            stem=str(rel), language='fortran')
 
     generated = []
     for src_dir, out_dir, tag in ((own, gen_own, 'own'),
@@ -115,10 +115,10 @@ def _protocol(path: Path, own, third, gen_own, gen_third) -> Path:
         products=[
             Product(output=f'{TREE}/Binaries/lapack/lib/liblapack.a',
                     kind='archive',
-                    members=('submodules/lapack/SRC/dlartg',
-                             'submodules/lapack/SRC/dlasq')),
+                    stems=('submodules/lapack/SRC/dlartg',
+                           'submodules/lapack/SRC/dlasq')),
             Product(output=f'{TREE}/Binaries/mystran', kind='exe',
-                    objects=('Source/main', 'Source/solver')),
+                    stems=('Source/main', 'Source/solver')),
         ],
         generated_inputs=generated,
         comment='a vendored corpus',
@@ -142,7 +142,7 @@ def _cfg(tmp_path: Path, tree: Path, proto: Path, **over) -> dict:
 def _all_units(proto: Path) -> list[Path]:
     """Every unit the protocol compiles, as absolute file paths."""
     p = json.loads(Path(proto).read_text())
-    return [Path(e['file']) for e in p['compilation']]
+    return [Path(e['file']) for e in p['compile_commands']]
 
 
 def _run(proto: Path) -> set[str]:
@@ -248,5 +248,5 @@ def test_resolve_keeps_the_corpus_and_its_build_keeps_the_libraries(tmp_path):
     # Every unit is still compiled into the build — the narrowing is the
     # CONVERTER's, so the reference build's own description stays whole.
     still_built = json.loads(Path(proto).read_text())
-    assert len(still_built['compilation']) == 8
+    assert len(still_built['compile_commands']) == 8
     assert {p['kind'] for p in still_built['products']} == {'archive', 'exe'}

@@ -15,3 +15,12 @@ for _d in (_ROOT,
            _ROOT / '.github' / 'skills' / 'convert' / 'scripts'):
     if str(_d) not in sys.path:
         sys.path.insert(0, str(_d))
+
+# Importing the parent package runs its one bootstrap, which puts the PDD
+# submodule's ``alcorpora`` package on the path.  Done here so a standalone
+# script that imports ``edd`` as a top-level package (the bisect skills do)
+# gets the same path setup as one that imports ``scripts_v2.edd`` — the
+# bootstrap itself stays defined in exactly one place.
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+import scripts_v2  # noqa: E402,F401

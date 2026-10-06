@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence, TypeVar
 
 from src.compile_commands import FileCompileFlags, parse_compile_commands
-from scripts_v2.private_protocol import PROTOCOL_VERSION
+from alcorpora.private_protocol import PROTOCOL_VERSION
 
 #: The built-in fallbacks, used when neither the caller nor a database says.
 DEFAULT_COMPILER = 'gfortran'
@@ -308,6 +308,7 @@ def build_compile_facts(
     *,
     cc_path: Optional[Path | str] = None,
     tree_root: Optional[Path | str] = None,
+    corpus_root: Optional[Path | str] = None,
     fc: Optional[str] = None,
     int_width: Optional[int] = None,
     real_width: Optional[int] = None,
@@ -336,7 +337,8 @@ def build_compile_facts(
     quietly ignored.
     """
     src_paths: list[Path] = [Path(s) for s in sources]
-    facts = _from_database(cc_path, tree_root) if cc_path else _empty()
+    facts = (_from_database(cc_path, tree_root, corpus_root)
+             if cc_path else _empty())
     cc_default, cc_set = facts.default, facts.default_set
 
     cli = {'compiler': fc, 'int_width': int_width, 'real_width': real_width,
@@ -418,17 +420,20 @@ def _compilation_of(data: object) -> list:
     """The compile entries of *data*, whichever of the two shapes it is.
 
     A plain ``compile_commands.json`` is a bare array; a protocol is an
-    object whose ``compilation`` holds the same array.  One reader for both,
-    so a protocol cannot read differently from its own projection.
+    object whose ``compile_commands`` holds the same array.  One reader for
+    both, so a protocol cannot read differently from its own projection.
     """
     if isinstance(data, list):
         return data
     if isinstance(data, dict):
-        comp = data.get('compilation')
+        comp = data.get('compile_commands')
+        if not isinstance(comp, list):
+            # ``compilation`` is the pre-rename spelling, still READ.
+            comp = data.get('compilation')
         if comp is None:
             raise ValueError(
-                "this is a JSON object but has no 'compilation' array, so it "
-                "is neither a compile_commands.json nor a protocol")
+                "this is a JSON object but has no 'compile_commands' array, "
+                "so it is neither a compile_commands.json nor a protocol")
         # A version this code does not read must be REFUSED, not read as a
         # bare array: a newer protocol may mean something else by a field,
         # and silently taking its compilation half would drop every superset
@@ -439,14 +444,15 @@ def _compilation_of(data: object) -> list:
                 f'protocol_version {ver!r} is not {PROTOCOL_VERSION} — this '
                 f'code cannot read that protocol')
         if not isinstance(comp, list):
-            raise ValueError("'compilation' must be an array")
+            raise ValueError("'compile_commands' must be an array")
         return comp
     raise ValueError(f'expected a compile database or a protocol, '
                      f'got {type(data).__name__}')
 
 
 def _parse_via_format_parser(path: Path, raw: list,
-                             tree_root: Optional[Path | str] = None) -> dict:
+                             tree_root: Optional[Path | str] = None,
+                             corpus_root: Optional[Path | str] = None) -> dict:
     """The flag vocabulary, read through the one format parser.
 
     The entries may have come from a protocol, so the parser is handed the
@@ -462,31 +468,36 @@ def _parse_via_format_parser(path: Path, raw: list,
         tmp = Path(fh.name)
     try:
         return {str(c.file): c.flags
-                for c in parse_compile_commands(tmp, tree_root=tree_root)}
+                for c in parse_compile_commands(tmp, tree_root=tree_root,
+                                                corpus_root=corpus_root)}
     finally:
         tmp.unlink(missing_ok=True)
 
 
-def _tree_expand(text: str, tree_root: Optional[Path | str]) -> str:
-    """``${TREE}`` replaced by *tree_root*, or refused when it is not said.
+def _tree_expand(text: str, tree_root: Optional[Path | str],
+                 corpus_root: Optional[Path | str] = None) -> str:
+    """Every placeholder replaced by its root, or refused when it is not said.
 
     Same rule as :func:`src.compile_commands.parse_compile_commands`'s, and
     for the same reason: a leftover placeholder is resolved as a RELATIVE
     path, so the answer is a plausible path that names nothing.
     """
-    from scripts_v2.private_protocol import TREE, expand_tree
-    if TREE not in text:
+    from alcorpora.private_protocol import CORPUS, TREE, PLACEHOLDERS, expand_tree
+    if not any(p in text for p in PLACEHOLDERS):
         return text
-    if tree_root is None:
-        raise ValueError(
-            f'the compile database spells a path with {TREE}, the private '
-            f'protocol\'s placeholder for the tree it was captured from; '
-            f'say which tree that is (tree_root=...) before reading it')
-    return expand_tree(text, tree_root)
+    for ph, root, what in ((TREE, tree_root, 'tree_root'),
+                           (CORPUS, corpus_root, 'corpus_root')):
+        if ph in text and root is None:
+            raise ValueError(
+                f'the compile database spells a path with {ph}, the private '
+                f'protocol\'s placeholder; say what that is ({what}=...) '
+                f'before reading it')
+    return expand_tree(text, tree_root, corpus=corpus_root)
 
 
 def _from_database(cc_path: Path | str,
-                  tree_root: Optional[Path | str] = None) -> 'CompileFacts':
+                  tree_root: Optional[Path | str] = None,
+                  corpus_root: Optional[Path | str] = None) -> 'CompileFacts':
     """Read a compile database into the neutral shape.
 
     This is the ONE place a database is parsed on the conversion side.  It
@@ -503,16 +514,17 @@ def _from_database(cc_path: Path | str,
     # drift from the first, and the extra fields would then be load-bearing
     # for the transpiler, which is exactly what they must not be.
     raw = _compilation_of(data)
-    parsed = _parse_via_format_parser(path, raw, tree_root)
+    parsed = _parse_via_format_parser(path, raw, tree_root, corpus_root)
     entries: dict[str, CompileFact] = {}
     for d in raw:
         file_text = d.get('file')
         if not file_text:
             continue
-        directory = Path(_tree_expand(d.get('directory') or '.', tree_root))
+        directory = Path(_tree_expand(d.get('directory') or '.', tree_root,
+                                      corpus_root))
         if not directory.is_absolute():
             directory = path.resolve().parent / directory
-        f = Path(_tree_expand(file_text, tree_root))
+        f = Path(_tree_expand(file_text, tree_root, corpus_root))
         if not f.is_absolute():
             f = directory / f
         key = str(f.resolve())

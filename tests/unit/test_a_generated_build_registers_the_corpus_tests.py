@@ -23,8 +23,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from scripts_v2.flat_cmake import flat_cmake, reconcile_state
-from scripts_v2.private_protocol import TREE, CompileEntry, Product, Protocol
+from alcorpora.flat_cmake import flat_cmake
+from alcorpora.private_protocol import TREE, CompileEntry, Product, Protocol
+from scripts_v2.edd.flip import reconcile_state
 from scripts_v2.protocol_variant import merge_variants
 
 
@@ -33,9 +34,9 @@ def _proto(tests: list[dict]) -> Protocol:
         compilation=[
             CompileEntry(directory='/t', command='gfortran -c /t/a.f',
                          file='/t/a.f', output=f'{TREE}/a.o',
-                         stem='a', variant='fortran')],
+                         stem='a', language='fortran')],
         products=[Product(output=f'{TREE}/bin/x', kind='exe',
-                          objects=('a',))],
+                          stems=('a',))],
         tests=tests, comment='t')
 
 
@@ -50,9 +51,11 @@ _TESTS = [
 
 
 def _generate(tmp_path: Path, proto: Protocol) -> str:
+    from scripts_v2.edd.flip import select
     state = reconcile_state(proto, {}, default='fortran').state
-    out = flat_cmake(proto, state, tree=tmp_path / 't',
-                     runtime_include='/src',
+    single = select(proto, state, default='fortran').as_protocol(proto)
+    out = flat_cmake(single, tree=tmp_path / 't',
+                     extra_includes=['/src'],
                      name=str(tmp_path / 'CMakeLists.txt'))
     return Path(out).read_text()
 
@@ -65,23 +68,20 @@ def test_a_protocol_with_tests_registers_them(tmp_path):
 
 
 def test_the_registration_is_respelled_against_THIS_tree(tmp_path):
-    """`${TREE}` means two things to a registration, and they differ.
+    """`${TREE}` in a registration must reach THIS tree, not the capture one.
 
-    A path under `<tree>/bin` names a product THIS generator makes, so it
-    stays where the generator puts it.  Every other path was written relative
-    to the CAPTURE build's BINARY directory — the project spells them with
-    `CMAKE_CURRENT_BINARY_DIR` — which is `<tree>` only when the build is
-    configured in place.  The generated build configures to `<tree>/build`,
-    so spelling the second kind absolutely pointed every working directory
-    one level away from where the results are: measured,
+    The replay is verbatim: every product is written at the SAME
+    `${TREE}`-relative place its recorded command spelled, so expanding the
+    placeholder to the tree under generation is all that is needed.  A
+    registration that kept the capture tree's absolute path would run the
+    suite against results that are not here — measured,
     `Failed to change working directory to <tree>/TESTING`.
     """
     text = _generate(tmp_path, _proto(_TESTS))
     t = tmp_path / 't'
     assert f'-DTEST={t}/bin/xeigtstd' in text          # this build's product
-    assert 'WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/TESTING"' in text
+    assert f'WORKING_DIRECTORY "{t}/TESTING"' in text
     assert TREE not in text, 'the placeholder survived into the build'
-    assert f'WORKING_DIRECTORY "{t}/TESTING"' not in text
 
 
 def test_the_tree_root_itself_rebases(tmp_path):
@@ -92,7 +92,8 @@ def test_the_tree_root_itself_rebases(tmp_path):
     where the results are not.
     """
     text = _generate(tmp_path, _proto(_TESTS))
-    assert 'WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"' in text
+    t = tmp_path / 't'
+    assert f'WORKING_DIRECTORY "{t}"' in text
 
 
 def test_a_dependency_list_is_emitted_as_one(tmp_path):
@@ -152,14 +153,22 @@ def test_the_files_the_tests_read_are_written_out(tmp_path):
     project's own CMakeLists and `lapack_testing.py` is `file(COPY)`d in, so
     neither is a build edge and neither can be recovered from
     `generated_inputs`.
+
+    Where each goes is what the `path` SAYS, which is how the capture stored
+    it (`capture_support_files`):
+      * a path WITH directories is `${TREE}`-relative — `src.relative_to(tree)`
+        — so it is written at that same place in THIS tree (`TESTING/*.in`,
+        `build/BLAS/TESTING/*_64.in`).  A `CMAKE_CURRENT_BINARY_DIR` spelling
+        would put it under `<tree>/build`, one level from where the reading
+        command (`-P ${TREE}/TESTING/runtest.cmake`) looks.
+      * a BARE name (`lapack_testing.py`) is read relative to the command's
+        working directory, which for a suite is the build directory, and the
+        capture stored it from there (`build / value`).
     """
     text = _generate(tmp_path, _proto_with_support())
+    t = tmp_path / 't'
     assert text.count('file(WRITE') == 2
-    # Written where CMake's own `file(COPY)` would have put them: the BINARY
-    # directory.  The registrations reference them by paths spelled
-    # `CMAKE_CURRENT_BINARY_DIR`, so writing them to the source tree puts
-    # them one level away from every reader.
-    assert 'file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/TESTING/dec_64.in"' in text
+    assert f'file(WRITE "{t}/TESTING/dec_64.in"' in text
     assert 'file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/lapack_testing.py"' in text
 
 

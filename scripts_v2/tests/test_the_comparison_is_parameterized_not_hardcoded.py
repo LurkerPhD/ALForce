@@ -18,7 +18,7 @@ wrong in a way nobody notices.
 
 from __future__ import annotations
 
-from scripts_v2.edd.compare import lockstep, normalize, numclose
+from alcorpora.verify.compare import lockstep, normalize, numclose
 
 #: The SHAPE both golden-file corpora ship: platform and timing noise.  These
 #: are regex sources because that is what the corpora declare — NASTRAN's list

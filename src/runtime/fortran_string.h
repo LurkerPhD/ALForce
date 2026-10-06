@@ -72,6 +72,14 @@ class fstring_view;
 // assignment operator taking it (a local automatic-length CHARACTER
 // variable writing into an assumed-length CHARACTER array element).
 class fstring_dyn;
+// The COMMON-block binding wrapper (defined in common.h, which includes this
+// header).  A CHARACTER member of a COMMON block is bound as
+// ``common_ref<fstring<M>>``, and assigning one to a differently-sized
+// fstring — ``save(ii) = spill``, long into short, which Fortran truncates —
+// needs an assignment operator on fstring.  It cannot be DEFINED here
+// (common_ref is completed only after this header), so it is declared here
+// and defined in common.h; a forward declaration is enough to name it.
+template<typename T> struct common_ref;
 
 template<typename S>
 class substr_proxy {
@@ -427,6 +435,14 @@ public:
         std::memcpy(data_, other.data(), copy);
         return *this;
     }
+
+    // Assign from a COMMON-block CHARACTER member (``common_ref<fstring<M>>``).
+    // The overload above does not cover it: deduction cannot see through
+    // common_ref's conversion operator, so ``fstring<4> = common_ref<fstring<8>>``
+    // finds no candidate.  Declared here, defined in common.h where common_ref
+    // is complete (it is only forward-declared at this point).
+    template<size_t M>
+    fstring& operator=(const common_ref<fstring<M>>& other);
 
     // ── Substring assignment: s(lo:hi) = src ──
     // Write at most (hi-lo+1) chars from src into positions lo..hi (1-based).

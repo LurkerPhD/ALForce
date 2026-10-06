@@ -13,8 +13,8 @@ from scripts_v2.build_plan import instance_tree
 from . import builder_seam
 from . import config as cfg_mod
 from . import state as st
-from . import log
-from .log import Action
+from alcorpora.verify import log
+from alcorpora.verify.log import Action
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 

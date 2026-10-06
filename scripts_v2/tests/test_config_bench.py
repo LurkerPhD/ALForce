@@ -6,7 +6,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from edd import bench  # noqa: E402
+from alcorpora.verify import reference as bench  # noqa: E402
 from edd import config as cfg  # noqa: E402
 
 
@@ -240,31 +240,22 @@ def test_ensure_origin_builds_with_every_core(tmp_path):
 def test_benchmark_contract_does_not_know_any_corpus_name():
     """The benchmark contract must not name a corpus.
 
-    The defect this pins: bench.py built one corpus's argv inline and added
-    another corpus's flags by testing the benchmark script's *name*
-    (``if 'nastran95' in str(bscript)``).  That is both a corpus name and a
-    text prefix match in the harness — and it is why a corpus with a
-    different benchmark CLI shape could not be driven at all.  The contract
-    is now DATA the corpus declares (verification_plan.json).
-
-    Scoped to the benchmark contract (bench.py + bench_suite.py): that is
-    where this class of defect lives and where a new instance would appear.
-    Two other edd modules name corpora in code (gitguard's CRITICAL_PATHS,
-    error_to_test_mods' NASTRAN source guards).  Those are the same class in
-    other subsystems and are tracked separately — widening this guard to
-    rglob('*.py') would fail on pre-existing debt unrelated to the benchmark
-    path rather than on a regression here.
+    The mechanism moved to PDD (``alcorpora.verify``), so the guard is
+    repointed there: ``alcorpora/verify`` and ``alcorpora/onboard`` are where
+    this class of defect would reappear now.  (PDD itself is guarded more
+    broadly by its own suite; this keeps ALForce's assertion that the layer it
+    calls into stays generic.)
     """
     import re
     from pathlib import Path as _P
-    edd = _P(__file__).resolve().parents[1] / 'edd'
+    alc = _P(__file__).resolve().parents[2] / 'ALCorpora' / 'alcorpora'
     # Corpus name fragments: the directory/config stem vocabulary.
     bad = re.compile(r'mystran|nastran|lapack', re.IGNORECASE)
     offenders = []
-    for src in [edd / 'bench.py', edd / 'bench_suite.py']:
+    for src in sorted(alc.rglob('*.py')):
         for value, lineno in _code_strings(src):
             if bad.search(value):
-                offenders.append(f'{src.relative_to(edd.parent)}:{lineno}  {value!r}')
+                offenders.append(f'{src.relative_to(alc.parent)}:{lineno}  {value!r}')
     assert not offenders, (
         "the benchmark contract names a corpus in its code — corpus "
         "specifics belong in the corpus's own plan (verification_plan.json), "

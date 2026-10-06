@@ -9,9 +9,9 @@ import hashlib
 import time
 from pathlib import Path
 
-from . import bench
-from . import log
-from .log import Action
+from alcorpora.verify import reference as bench
+from alcorpora.verify import log
+from alcorpora.verify.log import Action
 from . import reconcile
 
 
@@ -117,9 +117,21 @@ def build_and_bench(ctx, clean: bool = False, prev_converted=None,
     # operator which build is in play.
     log.action(f"build hash: {_binary_hash(exe_path)}",
                action=Action.INFO)
+    # ``exe_path`` above is the convention a ONE-PRODUCT corpus follows
+    # (``<tree>/bin/<name>``) and it is used for the build IDENTITY only —
+    # never handed to the plan as the target.  The plan resolves its own
+    # target from what it declares: a ``product`` corpus names the
+    # directories its product may sit in (``<tree>/source/mds``,
+    # ``<tree>/Binaries`` — spellings the ``bin/`` convention does not know),
+    # and a ``tree`` corpus is judged where its registrations live.  Passing
+    # the convention as an override replaced that answer with a guess:
+    # measured on Reference-LAPACK, whose plan says ``target.kind: tree`` and
+    # resolves to ``<tree>/build`` while the harness ran ``ctest`` in
+    # ``<tree>/bin/lapack`` and died on FileNotFoundError.  An explicit
+    # override remains the CLI's ``--exe``; this flow does not have one.
     bench_start = time.monotonic()
     bench_output, bench_ok = bench.run_benchmark_suite(
-        exe_path, cfg=ctx.cfg, origin_dir=ctx.origin_dir,
+        None, cfg=ctx.cfg, origin_dir=ctx.origin_dir,
         keep_going=keep_going, build_dir=ctx.build_curr)
     bench_elapsed = time.monotonic() - bench_start
     build_output += '\n' + bench_output

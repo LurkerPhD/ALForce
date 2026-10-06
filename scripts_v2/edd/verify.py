@@ -12,8 +12,8 @@ from pathlib import Path
 
 from . import count, runner
 from .config import PROJECT_ROOT
-from . import log
-from .log import Action
+from alcorpora.verify import log
+from alcorpora.verify.log import Action
 
 
 def _fortran_build_failure_diagnosis() -> None:

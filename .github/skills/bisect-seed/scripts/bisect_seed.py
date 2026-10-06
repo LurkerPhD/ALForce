@@ -42,7 +42,7 @@ DEFAULT_CKPT = PROJECT_ROOT / 'build_nastran' / 'bisect_ckpt.json'
 # ── Unified data timestamp / log ts ───────────────────────────
 # Same clock as the EDD loop / other scripts_v2 scripts; standalone fallback.
 def _import_unified(*names):
-    for pkg in ('edd.log', 'scripts_v2.edd.log'):
+    for pkg in ('log', 'alcorpora.verify.log'):
         try:
             mod = __import__(pkg, fromlist=names)
             if all(hasattr(mod, n) for n in names):

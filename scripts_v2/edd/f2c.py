@@ -12,8 +12,8 @@ from pathlib import Path
 import convert_project  # from .github/skills/convert/scripts (see context)
 
 from . import state as st
-from . import log
-from .log import Action
+from alcorpora.verify import log
+from alcorpora.verify.log import Action
 from .config import PROJECT_ROOT
 
 RUN_PIPELINE = PROJECT_ROOT / 'scripts_v2' / 'run_pipeline.py'

@@ -17,7 +17,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from edd import bench  # noqa: E402
+from alcorpora.verify import reference as bench  # noqa: E402
 from edd import state as st  # noqa: E402
 from edd.modules import edd_mods  # noqa: E402
 

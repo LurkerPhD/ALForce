@@ -36,7 +36,7 @@ def _mini_protocol(tmp_path: Path) -> tuple[Path, Path]:
     entries are the pair whose resolution the layout rule depends on: one
     spelled with ``${TREE}``, one relative to the entry's own directory.
     """
-    from scripts_v2.private_protocol import TREE
+    from alcorpora.private_protocol import TREE
     tree = tmp_path
     (tree / 'gen').mkdir(parents=True, exist_ok=True)
     (tree / 'src').mkdir(exist_ok=True)
@@ -138,7 +138,7 @@ def test_the_converter_roots_come_from_the_protocol(tmp_path):
     # Every root is resolved UNDER the declared tree, not left as the
     # placeholder — a root still spelling `${TREE}` is the silent failure
     # this rule exists to prevent.
-    from scripts_v2.private_protocol import TREE
+    from alcorpora.private_protocol import TREE
     for r in roots:
         assert TREE not in str(r), f'root still a placeholder: {r}'
         assert str(r).startswith(str(tree)), (

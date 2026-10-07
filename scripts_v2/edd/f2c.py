@@ -69,6 +69,69 @@ def _write_gen_snapshot(cpp_candidates: Path) -> None:
         json.dumps(_hash_cpp_tree(cpp_candidates), indent=0, sort_keys=True))
 
 
+def pipeline_log_path(cpp_candidates: Path) -> Path:
+    """The log ``run_pipeline`` writes for a conversion into *cpp_candidates*.
+
+    It lands beside the output directory (``output_dir.parent``); naming that
+    rule here keeps the consumer that READS the log from disagreeing with the
+    producer that writes it.
+    """
+    return cpp_candidates.parent / 'pipeline.log'
+
+
+def failure_key(key: str) -> str:
+    """The spelling a pipeline marker and the state table agree on.
+
+    ``[FAIL] src/json_kinds.cpp`` names ``src/json_kinds``; a state key is
+    ``src/json_kinds.F90``.  Stripping the suffix is the rule ``run`` already
+    compares with when it marks the state table, so a key looked up here is a
+    key recorded there.
+    """
+    return Path(key).with_suffix('').as_posix()
+
+
+def parse_pipeline_errors(pipeline_log: Path) -> dict[str, str]:
+    """``{failure key: the generator's own error text}`` for one conversion.
+
+    ``convert_project.parse_pipeline_failures`` records WHICH files produced
+    no ``.cpp`` from their ``[FAIL]`` markers; the REASON is printed one line
+    earlier (``[WARN] <source>: <error>``) and was never captured — so a
+    consumer downstream of the conversion knew only the string "F2C_FAIL".
+    The two markers are emitted as an adjacent pair per failed source
+    (``src/steps/step6_transpile._write_fallback_headers``), which is what
+    lets the reason be attached to the key without a second source→key map.
+
+    The pairing is deliberately positional: ``[WARN]`` is printed by other
+    steps too (the preprocessor prints one per unreadable file), and matching
+    on "the last warning seen" would attribute a stray warning to an
+    unrelated failure.  Only a warning IMMEDIATELY above the ``[FAIL]``
+    counts, and a failure without one gets an empty string rather than a
+    borrowed message.
+    """
+    errors: dict[str, str] = {}
+    prev = ''
+    if not pipeline_log.exists():
+        return errors
+    for raw in pipeline_log.read_text(encoding='utf-8',
+                                      errors='replace').splitlines():
+        line = raw.strip()
+        if line.startswith('[FAIL]'):
+            parts = line.split()
+            if len(parts) >= 2:
+                errors[failure_key(parts[1])] = _warn_reason(prev)
+        if line:
+            prev = line
+    return errors
+
+
+def _warn_reason(line: str) -> str:
+    """The message of a ``[WARN] <source>: <message>`` line, or ''."""
+    if not line.startswith('[WARN]'):
+        return ''
+    # Split once: the source path carries no ': ', the message may.
+    return line[len('[WARN]'):].strip().split(': ', 1)[-1]
+
+
 def run(ctx, reset: bool = False, force: bool = False,
         targets: list[str] | None = None,
         timeout: int | None = None, explicit: bool = False) -> None:
@@ -154,18 +217,26 @@ def run(ctx, reset: bool = False, force: bool = False,
         log.action(f"Reading {state_path}", action=Action.INFO)
         state = json.loads(state_path.read_text())
         modified = False
+        n_marked = 0
         # Keyed by the failed file's own directory: a bare-stem match marked
         # whichever same-named file came first and left the rest TODO.
         for key in list(state.get('stem_status', {}).keys()):
-            if Path(key).with_suffix('').as_posix() in pipeline_failed and \
+            if failure_key(key) in pipeline_failed and \
                     state['stem_status'][key] not in (st.STATE_PASS,
                                                       st.STATE_F2C_FAIL):
                 state['stem_status'][key] = st.STATE_F2C_FAIL
                 modified = True
+                n_marked += 1
         if modified:
             state['updated'] = log.now_str()
             state_path.write_text(json.dumps(state, indent=2) + '\n')
-            log.action(f"Marked {len(pipeline_failed)} pipeline-failed files "
+            # The count of stems actually MARKED, not of markers seen:
+            # ``parse_pipeline_failures`` reads two marker families (a
+            # generator ``[FAIL] x.cpp`` that really produced no .cpp, and
+            # step3_parse's ``[FAIL] <source>`` for a file that failed to
+            # parse but was still emitted), so the two numbers differ and
+            # the marker count overstates the state change.
+            log.action(f"Marked {n_marked} pipeline-failed files "
                        f"as F2C_FAIL", action=Action.INFO)
 
     # Summary

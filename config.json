@@ -160,7 +160,8 @@
       "CRASHED",
       "DIFF",
       "SLOW",
-      "TIMEOUT"
+      "TIMEOUT",
+      "F2C_FAIL"
     ],
     "max_fix_attempts": 100,
     "max_verify_retries": 3,

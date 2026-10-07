@@ -201,6 +201,101 @@ def edd_ensure_candidates(ctx) -> str:
     return NEXT
 
 
+def _translated(ctx, key: str) -> bool:
+    """Whether *key* now has a conversion product.
+
+    The state table cannot answer this: ``f2c.run`` sets F2C_FAIL and never
+    clears it, so a stem reconverted successfully after a repair keeps its
+    old status.  The `.cpp` is the evidence the repair actually landed.
+    """
+    sub, name = key.split('/', 1)
+    return (ctx.cpp_candidates / sub / f'{Path(name).stem}.cpp').exists()
+
+
+@register
+def edd_fix_f2c_failures(ctx) -> str:
+    """Cycle the stems the whole-corpus conversion could not translate
+    through the SAME fix sub-process the per-stem path uses.
+
+    ``edd_ensure_candidates`` marks every unit that produced no ``.cpp`` as
+    F2C_FAIL, and nothing downstream consumed that state: the per-stem fix
+    (``stem_apply_fail``) is gated on ``fix_trigger_states``, which did not
+    contain F2C_FAIL, and a ``reset`` run then rewrote the whole table to
+    TODO.  Measured on 016-json-fortran (build_jsonfortran/edd_loop.log):
+    ``Marked 57 pipeline-failed files as F2C_FAIL`` and ``Converted: 4 / 59
+    files have .cpp``, immediately followed by ``mode=reset: all 59 stems →
+    TODO``, with no fix flow ever entered.
+
+    So this runs between the conversion and the state load — the load is what
+    erases the marks in ``reset`` mode.  Each stem goes through
+    ``_run_fix`` → ``fix_flow`` (error-to-test → verify → commit → tdd →
+    ``edd_reconvert``), carrying the pipeline's own error text for that stem
+    so the agent gets a reason rather than the bare word "F2C_FAIL".
+
+    The loop ends when no F2C_FAIL stem is left, when the remaining stems
+    have spent ``max_fix_attempts``, or when a whole round converts nothing
+    (no progress — the guarantee that it cannot spin).  A stem the fix did
+    not convert is put back to F2C_FAIL: the fix sub-process lands its
+    unverified work as WIP, and promoting an unconverted stem to WIP would
+    hand the EDD loop a consumer that will silently fall back to Fortran.
+    """
+    if not ctx.fix:
+        return NEXT
+    if st.STATE_F2C_FAIL not in ctx.tuning.fix_trigger_states:
+        log.action(f"F2C_FAIL not in edd.fix_trigger_states — "
+                   f"{st.color_status(st.STATE_F2C_FAIL)} stems are left "
+                   f"as they are", action=Action.WARN)
+        return NEXT
+    state = st.load_state(ctx.state_path)
+    pending = [k for k, v in state.items() if v == st.STATE_F2C_FAIL]
+    if not pending:
+        return NEXT
+    ctx.stem_status = dict(state)
+    ctx.baseline = False
+    ctx.log_path = f2c_mod.pipeline_log_path(ctx.cpp_candidates)
+    errors = f2c_mod.parse_pipeline_errors(ctx.log_path)
+    max_attempts = ctx.tuning.max_fix_attempts
+    log.action(f"{len(pending)} stem(s) have no .cpp after the conversion — "
+               f"entering the fix sub-process", action=Action.AGENT)
+    failed = set(pending)
+    while True:
+        todo = [k for k in pending
+                if not _translated(ctx, k)
+                and ctx.fix_attempts.get(k, 0) < max_attempts]
+        if not todo:
+            break
+        for key in todo:
+            ctx.key = key
+            ctx.stem = Path(key.split('/', 1)[1]).stem
+            ctx.fail_status = st.STATE_F2C_FAIL
+            ctx.fail_details = errors.get(f2c_mod.failure_key(key), '')
+            _run_fix(ctx)
+        still = [k for k in todo if not _translated(ctx, k)]
+        if len(still) == len(todo):
+            log.action(f"no stem converted in this round — stopping with "
+                       f"{len(still)} still "
+                       f"{st.color_status(st.STATE_F2C_FAIL)}",
+                       action=Action.WARN)
+            break
+        pending = still
+    restored = [k for k in failed if not _translated(ctx, k)]
+    n_fixed = len(failed) - len(restored)
+    if restored:
+        # Apply the restoration to the table as it stands NOW, not to the
+        # snapshot taken before the loop: a fix that modified src/ reconverted
+        # the corpus, and that rewrite may have added stems this snapshot
+        # never saw.  Saving the snapshot would drop them.
+        live = st.load_state(ctx.state_path)
+        for key in restored:
+            live[key] = st.STATE_F2C_FAIL
+        ctx.stem_status = live
+        ctx.save()
+    log.action(f"conversion repair: {n_fixed} of {len(failed)} stem(s) now "
+               f"have a .cpp, {len(restored)} left "
+               f"{st.color_status(st.STATE_F2C_FAIL)}", action=Action.INFO)
+    return NEXT
+
+
 @register
 def edd_load_state(ctx) -> str:
     ctx.stem_status = st.load_state(ctx.state_path)
@@ -657,6 +752,10 @@ def edd_flow(ctx) -> list:
         # produced it, before anything reads it.
         'edd_resolve_plan',
         'edd_ensure_candidates',
+        # The conversion's own failures are repaired HERE, before the state
+        # load: in reset mode that load rewrites every stem to TODO, so a
+        # repair placed after it would never see an F2C_FAIL stem at all.
+        'edd_fix_f2c_failures',
         'edd_load_state',
         {'loop': 'edd_loop',
          'cond': lambda c: True,

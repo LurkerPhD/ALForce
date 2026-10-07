@@ -26,7 +26,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 # ── EDD tuning (root config.json "edd" section) ───────────────
 RETRY_RESET_STATES_DEFAULT = ('WIP', 'BUILD_FAIL', 'CRASHED',
                               'DIFF', 'SLOW', 'TIMEOUT')
-FIX_TRIGGER_STATES_DEFAULT = ('BUILD_FAIL', 'CRASHED', 'DIFF', 'SLOW', 'TIMEOUT')
+# F2C_FAIL is a CONVERSION failure (the unit produced no .cpp), not a build or
+# benchmark one, but it is the same kind of gap and is repaired by the same
+# flow: edd_fix_f2c_failures cycles every F2C_FAIL stem through it after the
+# whole-corpus conversion.  Leaving it out made "the conversion could not
+# translate this unit" a state nobody ever acted on.
+FIX_TRIGGER_STATES_DEFAULT = ('BUILD_FAIL', 'CRASHED', 'DIFF', 'SLOW',
+                              'TIMEOUT', 'F2C_FAIL')
 
 
 @dataclass

@@ -1,0 +1,296 @@
+"""Tests: the whole-corpus conversion's F2C_FAIL stems are cycled through the
+fix sub-process (edd --fix).
+
+``edd_ensure_candidates`` (reconcile.ensure_current → f2c.run) marks every
+unit that produced no ``.cpp`` as F2C_FAIL.  Nothing downstream consumed that
+state: the per-stem fix in ``stem_apply_fail`` is gated on
+``ctx.tuning.fix_trigger_states`` (which did not contain F2C_FAIL), and a
+``reset`` run then rewrote the whole table to TODO — measured on
+016-json-fortran (build_jsonfortran/edd_loop.log): ``Marked 57
+pipeline-failed files as F2C_FAIL`` and ``Converted: 4 / 59 files have
+.cpp`` followed by ``mode=reset: all 59 stems → TODO``, with no fix flow ever
+entered.
+
+``edd_fix_f2c_failures`` closes that gap: after the conversion, each F2C_FAIL
+stem goes through the SAME fix sub-flow the per-stem path uses (``_run_fix`` →
+``fix_flow`` → error-to-test/tdd → ``edd_reconvert``), carrying the pipeline's
+own per-stem error text, looping until no F2C_FAIL stem is left, the attempt
+budget is spent, or a round makes no progress.
+"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from edd import f2c as f2c_mod  # noqa: E402
+from edd import state as st  # noqa: E402
+from edd.config import Tuning  # noqa: E402
+from edd.mod import NEXT  # noqa: E402
+from edd.modules import edd_mods  # noqa: E402
+
+TRIGGER = ('BUILD_FAIL', 'CRASHED', 'DIFF', 'SLOW', 'TIMEOUT', 'F2C_FAIL')
+
+
+class _Args:
+    def __init__(self, fix=True):
+        self.fix = fix
+        self.agent = 'dummy'
+
+
+class _Ctx:
+    """Minimal ctx: the fields the conversion-repair module owns."""
+
+    def __init__(self, tmp_path, states, fix=True, trigger=TRIGGER,
+                 attempts=None):
+        self.state_path = tmp_path / 'f2c_state.json'
+        self.cpp_candidates = tmp_path / 'cpp_candidates'
+        self.args = _Args(fix=fix)
+        self.fix = fix
+        self.tuning = Tuning(fix_trigger_states=tuple(trigger))
+        self.fix_attempts = dict(attempts or {})
+        self.stem_status = {}
+        self.calls = []
+        st.save_state(self.state_path,
+                      {k: st._coerce(v) for k, v in states.items()})
+
+    def save(self):
+        st.save_state(self.state_path, self.stem_status)
+
+
+def _convert(ctx, key):
+    """Produce the conversion product a landed repair would leave behind."""
+    sub, name = key.split('/', 1)
+    cpp = ctx.cpp_candidates / sub / f'{Path(name).stem}.cpp'
+    cpp.parent.mkdir(parents=True, exist_ok=True)
+    cpp.write_text('// repaired\n')
+    return cpp
+
+
+def _stub_fix(ctx, converting=()):
+    """A `_run_fix` stand-in: records the stem, converts the listed ones, and
+    leaves the stem WIP exactly as the real fix flow does — including the
+    state SAVE, which `stem_keep_wip` / `et_check_extracted` both perform."""
+    def run(c):
+        c.calls.append(c.key)
+        if c.key in converting:
+            _convert(c, c.key)
+            c.stem_status[c.key] = st.STATE_WIP
+            c.save()
+    return run
+
+
+def _run(ctx, monkeypatch, converting=()):
+    monkeypatch.setattr(edd_mods, '_run_fix', _stub_fix(ctx, converting))
+    return edd_mods.edd_fix_f2c_failures(ctx)
+
+
+TWO_FAIL = {'Source/A.f90': st.STATE_F2C_FAIL,
+            'Source/B.f90': st.STATE_F2C_FAIL,
+            'Source/C.f90': st.STATE_TODO}
+
+
+# ── the trigger ───────────────────────────────────────────────
+def test_f2c_fail_stems_enter_the_fix_flow(tmp_path, monkeypatch):
+    """Every stem the conversion left without a .cpp is sent to the fix flow
+    — and only those (a TODO stem is not this module's business)."""
+    ctx = _Ctx(tmp_path, TWO_FAIL)
+    assert _run(ctx, monkeypatch, converting=('Source/A.f90',
+                                              'Source/B.f90')) == NEXT
+    assert ctx.calls == ['Source/A.f90', 'Source/B.f90']
+    state = st.load_state(ctx.state_path)
+    # Repaired stems keep the fix flow's own landing (WIP) so the EDD loop
+    # re-verifies them; the untouched stem is untouched.
+    assert state['Source/A.f90'] == st.STATE_WIP
+    assert state['Source/B.f90'] == st.STATE_WIP
+    assert state['Source/C.f90'] == st.STATE_TODO
+
+
+def test_unrepaired_stems_stay_f2c_fail(tmp_path, monkeypatch):
+    """A fix that does not produce a .cpp must not silently promote the stem:
+    it goes back to its terminal F2C_FAIL state."""
+    ctx = _Ctx(tmp_path, TWO_FAIL)
+    assert _run(ctx, monkeypatch) == NEXT
+    state = st.load_state(ctx.state_path)
+    assert state['Source/A.f90'] == st.STATE_F2C_FAIL
+    assert state['Source/B.f90'] == st.STATE_F2C_FAIL
+
+
+def test_without_fix_flag_the_state_is_byte_identical(tmp_path, monkeypatch):
+    """No --fix → the module is a no-op: it does not even read the state
+    table, so a verification run's bytes cannot move."""
+    ctx = _Ctx(tmp_path, TWO_FAIL, fix=False)
+    before = ctx.state_path.read_bytes()
+    assert _run(ctx, monkeypatch) == NEXT
+    assert ctx.calls == []
+    assert ctx.state_path.read_bytes() == before
+
+
+def test_f2c_fail_removed_from_trigger_states_disables_the_loop(
+        tmp_path, monkeypatch):
+    """The gate is config.json's edd.fix_trigger_states, the same list the
+    per-stem fix reads: dropping F2C_FAIL stops the loop."""
+    ctx = _Ctx(tmp_path, TWO_FAIL, trigger=(
+        'BUILD_FAIL', 'CRASHED', 'DIFF', 'SLOW', 'TIMEOUT'))
+    assert _run(ctx, monkeypatch) == NEXT
+    assert ctx.calls == []
+
+
+def test_f2c_fail_is_in_the_default_trigger_states():
+    assert st.STATE_F2C_FAIL in Tuning().fix_trigger_states
+
+
+def test_flow_runs_the_repair_after_the_conversion_before_the_state_load():
+    """The repair sits between the conversion that marks F2C_FAIL and the
+    state load — a `reset` load rewrites the table to TODO, so a loop after
+    it would have nothing left to see."""
+    order = [s for s in edd_mods.edd_flow(None) if isinstance(s, str)]
+    assert order.index('edd_ensure_candidates') < \
+        order.index('edd_fix_f2c_failures')
+    assert order.index('edd_fix_f2c_failures') < \
+        order.index('edd_load_state')
+
+
+# ── the loop ──────────────────────────────────────────────────
+def test_loop_retries_the_stems_a_round_did_not_repair(tmp_path, monkeypatch):
+    """Round 1 repairs A only; B gets a second round — the loop is 'until no
+    F2C_FAIL remains', not 'one pass over the list'."""
+    ctx = _Ctx(tmp_path, TWO_FAIL)
+
+    def run(c):
+        c.calls.append(c.key)
+        # A converts on the first attempt, B only on its second.
+        if c.key == 'Source/A.f90' or c.calls.count('Source/B.f90') >= 2:
+            _convert(c, c.key)
+            c.stem_status[c.key] = st.STATE_WIP
+            c.save()
+    monkeypatch.setattr(edd_mods, '_run_fix', run)
+
+    assert edd_mods.edd_fix_f2c_failures(ctx) == NEXT
+    assert ctx.calls == ['Source/A.f90', 'Source/B.f90', 'Source/B.f90']
+
+
+def test_loop_stops_when_a_round_makes_no_progress(tmp_path, monkeypatch):
+    """A fix that never converts must not burn the budget in a spin: one
+    round with no conversion ends the loop."""
+    ctx = _Ctx(tmp_path, TWO_FAIL)
+    assert _run(ctx, monkeypatch) == NEXT
+    assert ctx.calls == ['Source/A.f90', 'Source/B.f90']
+
+
+def test_exhausted_attempt_budget_is_not_re_tried(tmp_path, monkeypatch):
+    """A stem that already spent max_fix_attempts is left alone (the budget
+    is the same one the per-stem fix counts)."""
+    ctx = _Ctx(tmp_path, TWO_FAIL,
+               attempts={'Source/A.f90': Tuning().max_fix_attempts})
+    assert _run(ctx, monkeypatch, converting=('Source/B.f90',)) == NEXT
+    assert ctx.calls == ['Source/B.f90']
+
+
+def test_nothing_to_do_when_no_stem_failed_conversion(tmp_path, monkeypatch):
+    ctx = _Ctx(tmp_path, {'Source/C.f90': st.STATE_PASS,
+                          'Source/D.f90': st.STATE_TODO})
+    before = ctx.state_path.read_bytes()
+    assert _run(ctx, monkeypatch) == NEXT
+    assert ctx.calls == []
+    assert ctx.state_path.read_bytes() == before
+
+
+# ── the error text the agent needs ────────────────────────────
+_LOG = """# alforce pipeline log
+  [WARN] /p/src/json_kinds.F90: HIR gate: unit 'json_kinds' references variable 'logical_kinds' which resolves to no symbol in the scoped symbol table
+  [FAIL] src/json_kinds.cpp — generator error, no .cpp produced
+  [WARN] /p/src/json_string_utilities.F90: HIR gate: unit 'decode_rfc6901' references variable 'tilde' which resolves to no symbol in the scoped symbol table
+  [FAIL] src/json_string_utilities.cpp — generator error, no .cpp produced
+"""
+
+
+def test_parse_pipeline_errors_pairs_each_failure_with_its_reason(tmp_path):
+    log = tmp_path / 'pipeline.log'
+    log.write_text(_LOG)
+    errors = f2c_mod.parse_pipeline_errors(log)
+    assert errors['src/json_kinds'] == (
+        "HIR gate: unit 'json_kinds' references variable 'logical_kinds' "
+        "which resolves to no symbol in the scoped symbol table")
+    assert errors['src/json_string_utilities'].startswith('HIR gate:')
+    assert len(errors) == 2
+
+
+def test_parse_pipeline_errors_does_not_borrow_a_stray_warning(tmp_path):
+    """A [WARN] that is not the failed file's own reason (the preprocessor
+    prints one per unreadable file) must not be attached to a later [FAIL]
+    from a different source."""
+    log = tmp_path / 'pipeline.log'
+    log.write_text(
+        "[WARN] /p/src/other.F90: could not read for format detection\n"
+        "[WARN] /p/src/broken.F90: the real reason\n"
+        "[FAIL] src/broken.cpp — generator error, no .cpp produced\n")
+    errors = f2c_mod.parse_pipeline_errors(log)
+    assert errors == {'src/broken': 'the real reason'}
+
+
+def test_failed_stem_carries_its_own_error_text_into_the_fix_flow(
+        tmp_path, monkeypatch):
+    ctx = _Ctx(tmp_path, {'src/json_kinds.F90': st.STATE_F2C_FAIL})
+    (tmp_path / 'pipeline.log').write_text(_LOG)
+    seen = {}
+
+    def run(c):
+        seen['fail_details'] = c.fail_details
+        seen['fail_status'] = c.fail_status
+        seen['stem'] = c.stem
+        seen['baseline'] = c.baseline
+    monkeypatch.setattr(edd_mods, '_run_fix', run)
+
+    assert edd_mods.edd_fix_f2c_failures(ctx) == NEXT
+    assert seen['fail_status'] == st.STATE_F2C_FAIL
+    assert seen['fail_details'].startswith('HIR gate:')
+    assert 'logical_kinds' in seen['fail_details']
+    assert seen['stem'] == 'json_kinds'
+    assert seen['baseline'] is False
+
+
+def test_missing_pipeline_log_is_not_fatal(tmp_path, monkeypatch):
+    """No log (a resume run reuses an existing cpp_candidates tree) → the
+    stem still enters the fix flow, just without a reason string."""
+    ctx = _Ctx(tmp_path, {'Source/A.f90': st.STATE_F2C_FAIL})
+    seen = {}
+
+    def run(c):
+        seen['fail_details'] = c.fail_details
+    monkeypatch.setattr(edd_mods, '_run_fix', run)
+    assert edd_mods.edd_fix_f2c_failures(ctx) == NEXT
+    assert seen['fail_details'] == ''
+
+
+def test_a_stem_that_already_has_a_cpp_is_skipped(tmp_path, monkeypatch):
+    """The loop's population is 'no .cpp', not 'the table says F2C_FAIL'.
+
+    ``parse_pipeline_failures`` reads two marker families: a generator
+    ``[FAIL] x.cpp`` (nothing was emitted) and step3_parse's ``[FAIL]
+    <source>`` for a file that failed to PARSE but was still emitted.  Only
+    the first is an entry in the state table — measured on 016-json-fortran,
+    56 markers and 54 F2C_FAIL stems, the difference being two large modules
+    that were flagged while their ``.cpp`` exists.  Also what keeps a
+    ``resume`` run from burning a fix flow on a file that is already
+    converted.
+    """
+    cpp = tmp_path / 'cpp_candidates' / 'src'
+    cpp.mkdir(parents=True)
+    (cpp / 'kept.cpp').write_text('// emitted despite the parse marker\n')
+    ctx = _Ctx(tmp_path, {'src/kept.F90': st.STATE_F2C_FAIL,
+                          'src/broken.F90': st.STATE_F2C_FAIL})
+    converted = []
+
+    def run(c):
+        converted.append(c.key)
+        _convert(c, 'src/broken.F90')
+        c.stem_status[c.key] = st.STATE_WIP
+        c.save()
+    monkeypatch.setattr(edd_mods, '_run_fix', run)
+
+    assert edd_mods.edd_fix_f2c_failures(ctx) == NEXT
+    # The stem with a .cpp is settled already; only the one with none is sent
+    # to the fix flow.  (populating the table is f2c.run's job — this asserts
+    # the loop honours the artifact, which is the part that would otherwise
+    # re-fix a file that is already converted.)
+    assert converted == ['src/broken.F90']

@@ -132,7 +132,7 @@ python3 scripts_v2/edd_loop.py allcpp --mode release -c f2c_<corpus>.json
 `regression_test.sh` 把它们串起来，见 [`edd.md`](edd.md) 与 [`testing.md`](testing.md)。
 
 > **并发禁令**：两个 gate 不能同时跑 —— 它们共享机器，会让时序敏感的基准
-> **伪造出 DIFF**（`run_gate_all.sh:1-4` 明写）。
+> **伪造出 DIFF**。
 
 ---
 

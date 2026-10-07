@@ -139,9 +139,7 @@ python3 scripts_v2/test.py report     # 汇总 tests/cache/results/ 的已存结
 # 单语料(推荐,先跑 LAPACK 这个最快的)
 python3 scripts_v2/edd_loop.py allcpp --mode release -c f2c_lapack.json
 
-# 或全部(顺序,绝不并发)
-./run_gate_all.sh
-# 或
+# 或全部语料(顺序,绝不并发)
 ./regression_test.sh
 ```
 

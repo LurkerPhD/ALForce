@@ -50,8 +50,7 @@
 
 三个高频原因：
 
-1. **两个 gate 并发** → 共享机器，时序敏感基准**伪造 DIFF**
-   （`run_gate_all.sh:1-4`）。**绝不并发。**
+1. **两个 gate 并发** → 共享机器，时序敏感基准**伪造 DIFF**。**绝不并发。**
 2. **`-fno-automatic` 陷阱**：一个需要 `-fno-automatic`
    （或相反）的 gap 测试没打 `C NEEDS_FNO_AUTOMATIC` 标记 → **假 DIFF**
    （`f2c-error-to-test/SKILL.md:46-99`）。这是最常见的假 DIFF 来源。

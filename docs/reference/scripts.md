@@ -115,9 +115,6 @@ TEST 1 = `test.py run`（阻塞）；TEST 2 = `test_perf.py --max-ratio inf`（s
 TEST 3+ = 逐语料 `edd_loop.py allcpp --mode release`（阻塞，**发现式**）；
 末尾 `archive_state.py`。全输出 tee 到 `regression_test.sh.log`。见 [`../edd.md`](../edd.md) §9。
 
-### `run_gate_all.sh`
-**顺序**（绝不并发）跑三语料 `allcpp --mode release`，echo `<corpus>_GATE_EXIT=$?`。
-
 ### `scripts_v2/build_nastran_manual.sh`
 纯 Fortran 构建 NASTRAN-95 的 bash 脚本。flag `-r/--release`、`-c/--clean`、
 `-b/--build-dir DIR`。输出 `<build_dir>/bin/nastran`。

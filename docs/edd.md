@@ -135,7 +135,7 @@ MODULE 生产者只有在**全部**消费者 PASS 后才可选（`decision.uncon
 
 **存在两条**判词路径，**别混**。
 
-### (a) all-C++ 语料 gate —— `regression_test.sh` / `run_gate_all.sh` 调用
+### (a) all-C++ 语料 gate —— `regression_test.sh` 调用
 
 `edd_loop.py` **除非流程返回 `ABORT` 否则 exit 0**（`edd_loop.py:110-114`）。
 `ABORT` 来自：baseline 判词 ≠ PASS（`edd_mods.py:352-355`）；
@@ -248,7 +248,7 @@ edd_reconvert        src/ 变了 → 重跑 f2c 转换全部 PASS+WIM stems
 
 ---
 
-## 9. `regression_test.sh` / `run_gate_all.sh`
+## 9. `regression_test.sh`
 
 `regression_test.sh` 逐步：
 
@@ -262,11 +262,7 @@ edd_reconvert        src/ 变了 → 重跑 f2c 转换全部 PASS+WIM stems
    （可失败而不影响 gate）。
 6. 结束 banner，`exit 0`。
 
-`run_gate_all.sh` 更简单：**顺序**（绝不并发）跑 `for c in lapack nastran95 mystran`，
-每个 `edd_loop.py allcpp --mode release -c "f2c_$c.json"`，`echo "${c}_GATE_EXIT=$?"`。
-
-**并发禁令**：两个 gate 同时跑会**伪造 DIFF**（共享机器 + 时序敏感基准，
-`run_gate_all.sh:1-4`）。
+**并发禁令**：两个 gate 同时跑会**伪造 DIFF**（共享机器 + 时序敏感基准）。
 
 ---
 

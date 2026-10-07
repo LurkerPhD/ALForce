@@ -1610,6 +1610,20 @@ def _lower_cstyle_ref(name: str, indices: List[CppExpression],
             safe_name, sym, indices, adj_indices, is_assumed_ptr,
             _param_is_arr)
     _ext = getattr(_cpp_t, 'extents', []) if isinstance(_cpp_t, _CAT) else []
+    # A BARE C ARRAY (``static T name[N]``) has no subscript operator, so its
+    # element is the C subscript ``name[idx - lb]`` — the ``adj_indices`` the
+    # flat form has always consumed.  The declared type states which arrays
+    # those are: ``is_c_array`` is the flag the emitter builds the
+    # declaration from, and the very fact ``param_global_is_bare_array``
+    # reads to ADMIT this site.  Falling through to ``operator()`` below
+    # contradicted that classification and produced ``chars(code.style)``
+    # against ``static f2c::fstring<1> chars[(9)-(0)+1]`` ("'chars' cannot be
+    # used as a function").  A PARAMETER array whose shape is not a
+    # compile-time fact is the surviving case (``_mark_param_array_globals``
+    # says why); a compile-time-shaped one is an inline ``farrs`` and keeps
+    # the Fortran spelling.
+    if isinstance(_cpp_t, _CAT) and getattr(_cpp_t, 'is_c_array', False):
+        return CppArrayRef(name=safe_name, indices=adj_indices)
     # There is no FLAT spelling left to choose between: every declaration is
     # a container with a 1-based ``operator()`` (the runtime no longer
     # defines an ``operator[]`` at all), so the element is written the way

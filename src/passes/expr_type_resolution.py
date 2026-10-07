@@ -39,14 +39,16 @@ from src.hir.nodes import (
 from src.hir.params import collect_unit_param_decls
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
-    CppNamedType, is_void_cpp_type,
+    CppNamedType, CppTemplateType, is_void_cpp_type,
 )
 from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
                            F2C_DOUBLE_CTOR, F2C_REAL_NAME, F2C_LOGICAL_CTOR,
                            complex_ctor_name, default_real_type_name)
 from src.type_mapping import TypeMappingFlags, double_precision_size, int_type_name
+from src.hir.owning import (descriptor_element_type as _descriptor_element_type,
+                            is_scalar_owning_descriptor)
 from src.cpp_ir.cpp_types import is_integer_cpp_type, is_float_cpp_type, \
-    is_complex_cpp_type
+    is_complex_cpp_type, is_scalar_descriptor_type
 
 
 def _is_numeric_literal(name: str) -> bool:
@@ -247,6 +249,7 @@ class ExprTypeResolutionPass(Pass):
                 node.cpp_type = self._resolve_expr(node)
                 if node.cpp_type is None:
                     self._unresolved += 1
+            self._note_descriptor_reach(node)
             # Nested expression children are walked below regardless.
         for fname in _cached_fields(type(node)):
             val = getattr(node, fname)
@@ -256,6 +259,46 @@ class ExprTypeResolutionPass(Pass):
                         self._walk(v)
             elif _cached_fields(type(val)):
                 self._walk(val)
+
+    def _note_descriptor_reach(self, node: object) -> None:
+        """Record that *node* reaches a member THROUGH a descriptor.
+
+        ``error%stat`` where ``error`` is a scalar ALLOCATABLE/POINTER lowers
+        to ``error->stat``: C++ looks a member up in the object's own type
+        before applying any conversion, so the ``.`` form does not compile
+        against ``f2c::scalar_ptr<error_type>``.  A member SECTION
+        (``e%arr(1:3)``) is lowered by a different function and needs the
+        same fact, so both node classes carry the flag.  The lowering side
+        cannot ask the question itself — it holds only the lowered
+        CppExpression, whose render text it must not judge — so the answer is
+        recorded HERE, where the HIR target and the symbol table are both
+        available, on the HIR node (source round-trip, invariant 7: the flag
+        rides with the node that carries the originating span).
+        """
+        if not isinstance(node, (HirMemberAccess, HirSubstringRef)):
+            return
+        target = node.target
+        if isinstance(target, (HirVariable, HirArrayRef, HirFunctionCall)):
+            t = getattr(self._symbol_for(target), 'cpp_type', None)
+        elif isinstance(target, HirMemberAccess):
+            # A NESTED chain: ``a%b%stat`` where ``a%b`` is itself the
+            # descriptor.  Its type is resolved THROUGH ``_resolve`` rather
+            # than read off the field: the parent is walked before its
+            # children, so the inner node's ``cpp_type`` is not written yet
+            # at this point, and ``_resolve`` is the accessor that fills it
+            # on demand (same answer, order-independent).
+            t = self._resolve(target)
+        else:
+            return
+        if is_scalar_descriptor_type(t):
+            node.via_pointer = True
+
+    def _symbol_for(self, target: HirExpr) -> Optional[HirSymbol]:
+        """Symbol the member-access TARGET names (scope-aware)."""
+        name = getattr(target, 'name', '') or ''
+        if not name:
+            return None
+        return self._symbol(name.lower())
 
     # ── Per-kind semantic resolution ─────────────────────────────
 
@@ -393,6 +436,17 @@ class ExprTypeResolutionPass(Pass):
             return None
         t = getattr(sym, 'cpp_type', None)
         if t is not None:
+            # A scalar descriptor used as an EXPRESSION contributes its
+            # POINTEE's type: Fortran spells ``e`` for the object the
+            # descriptor holds, and the generated C++ relies on the
+            # descriptor's implicit conversion in exactly the same places
+            # (``e = e + 1``, ``WRITE(*,*) e``).  Returning the descriptor
+            # itself left the arithmetic untyped — ``_promote`` has no rule
+            # for ``f2c::scalar_ptr<T>`` — and the H008 gate rejected the
+            # unit.  The DESCRIPTOR type stays on the symbol, which is what
+            # the declaration path and ``_note_descriptor_reach`` read.
+            if is_scalar_owning_descriptor(sym):
+                return _descriptor_element_type(t) or t
             return t
         # A FUNCTION name with no explicit return type (or an ENTRY) carries
         # its return type via the callee signature / the default implicit
@@ -757,37 +811,35 @@ class ExprTypeResolutionPass(Pass):
 
         ``target`` is Optional: ``HirMemberAccess.target`` / ``HirSubstringRef
         .target`` are optional slots, and a missing one yields no struct name.
+
+        Every branch unwraps a descriptor first (``_descriptor_element_type``):
+        the member chain continues inside the object a wrapper holds —
+        ``error%stat`` reaches the pointee of a scalar ALLOCATABLE/POINTER
+        descriptor, ``ep(1)%elem_val`` the element struct of an array member.
+        Without the unwrap the struct name was unanswerable and the whole
+        member reference stayed untyped, which the H008 gate then rejected.
         """
-        if isinstance(target, (HirVariable, HirArrayRef)):
-            t = self._symbol_type(target.name)
+        def _struct_of(t: Optional[CppType]) -> Optional[str]:
+            t = _descriptor_element_type(t)
             if isinstance(t, CppNamedType):
                 return t.name
             if isinstance(t, CppArrayType) and isinstance(t.element_type, CppNamedType):
                 return t.element_type.name
             return None
+
+        if isinstance(target, (HirVariable, HirArrayRef)):
+            return _struct_of(self._symbol_type(target.name))
         if isinstance(target, HirMemberAccess):
-            inner = self._member_type(target)
-            if isinstance(inner, CppNamedType):
-                return inner.name
-            if isinstance(inner, CppArrayType) and isinstance(inner.element_type, CppNamedType):
-                return inner.element_type.name
+            return _struct_of(self._member_type(target))
         if isinstance(target, HirSubstringRef):
             # ``o%items(1:3)%value`` — the slice resolves to a member of the
             # target's struct; the NEXT member's struct is the element type.
-            t = self._member_slice_type(target)
-            if isinstance(t, CppNamedType):
-                return t.name
-            if isinstance(t, CppArrayType) and isinstance(t.element_type, CppNamedType):
-                return t.element_type.name
+            return _struct_of(self._member_slice_type(target))
         if isinstance(target, HirFunctionCall):
             # ``eig_params(1)%crit`` — the array element is modeled as a call
             # (Fortran ``name(expr)`` ambiguity).  Its element type carries
             # the struct name.
-            t = self._symbol_type(target.name)
-            if isinstance(t, CppArrayType) and isinstance(t.element_type, CppNamedType):
-                return t.element_type.name
-            if isinstance(t, CppNamedType):
-                return t.name
+            return _struct_of(self._symbol_type(target.name))
         return None
 
     def _first_element_type(self, exprs: List[Optional[HirExpr]]

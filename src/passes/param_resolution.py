@@ -16,6 +16,7 @@ from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType)
 from src.hir.implicit import default_implicit_cpp_type
+from src.hir.owning import owning_descriptor_type
 from src.hir.nodes import HirDeclaration, HirParam, HirUnit, HirSymbol
 from src.symbol_table import ScopedSymbolTable
 from src.hir.dim_expr import array_layout
@@ -240,10 +241,17 @@ class ParamTypeResolutionPass(Pass):
         dt = declared_types.get(pname)
         if dt is not None:
             hp.cpp_type = dt
-            # F90 POINTER override: use global_symbols cpp_type (DeclResolutionPass
-            # rewrote it to scalar_ptr<T> or ptr_array<T>).
-            if gs_sym and gs_sym.is_f90_pointer and gs_sym.cpp_type is not None:
-                hp.cpp_type = gs_sym.cpp_type
+            # Owning-descriptor override: the symbol table's cpp_type wins
+            # for a scalar POINTER / ALLOCATABLE.  DeclResolutionPass rewrote
+            # it to the type that OWNS the storage (``scalar_ptr<T>`` or the
+            # character descriptor) while the declaration's own type
+            # describes the ELEMENT — preferring the element leaves the dummy
+            # declared as a bare value while the body's ALLOCATE/ALLOCATED/
+            # ``%`` uses describe a descriptor.  Shared authority: the same
+            # predicate the body-declaration path reads (src/hir/owning.py).
+            _owning = owning_descriptor_type(gs_sym)
+            if _owning is not None and not is_void_cpp_type(_owning):
+                hp.cpp_type = _owning
             return
 
         # 2) Check global_symbols for array info (param declared with DIMENSION)

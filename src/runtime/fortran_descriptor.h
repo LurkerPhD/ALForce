@@ -1378,4 +1378,12 @@ inline T* result_data(void* p) {
 #endif
 }
 
+// ``fortran_array`` IS an ABI descriptor: its whole value is the object the
+// native Fortran side defines (common.h's ``is_abi_descriptor`` explains why
+// that must cross the ABI by address rather than by its data field).
+// Specialized here, where the type is complete — common.h declares the
+// primary template before including this header.
+template <typename T, int Rank>
+struct is_abi_descriptor<fortran_array<T, Rank>> : std::true_type {};
+
 } // namespace f2c

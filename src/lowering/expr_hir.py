@@ -52,6 +52,7 @@ from src.abi.names import (int_cast_type_name, real_cast_type_name,
                            default_real_type_name, F2C_REAL_CTOR,
                            F2C_INTEGER_CTOR)
 from src.hir.dim_expr import dim_bound_to_str, cpp_name_of
+from src.hir.owning import descriptor_element_type as _descriptor_element_type
 from src.symbol_table import ScopedSymbolTable
 from src.hir.const_expr import eval_kind_constant
 
@@ -2183,7 +2184,16 @@ def _lower_substring_ref(expr: HirSubstringRef,
     if expr.target is not None and expr.name:
         tgt = lower_expr(expr.target, ctx)
         if tgt is not None:
-            tgt_s = f"{tgt.render()}.{expr.name}"
+            # The BASE is spelled with the same access operator the plain
+            # member access uses.  A component of a scalar POINTER/ALLOCATABLE
+            # is reached THROUGH its descriptor (``e%arr(1:3)`` is
+            # ``e->arr({1, 3})``): ``.`` there is a compile error against
+            # ``f2c::scalar_ptr<T>``, because C++ resolves a member in the
+            # object's own type before any conversion.  Taken from the HIR
+            # flag ExprTypeResolutionPass recorded, so this path cannot
+            # diverge from ``_lower_member_access`` on the same target.
+            _base_op = "->" if expr.via_pointer else "."
+            tgt_s = f"{tgt.render()}{_base_op}{expr.name}"
             # CHARACTER SCALAR member: o%c(1:3) is a Fortran SUBSTRING →
             # o.c.substr(1, 3) (runtime fstring::substr → std::string), the
             # exact mirror of the write path (_lower_substring_assign).
@@ -3605,15 +3615,55 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
                         inner=_pack_descriptor_slice(arg_expr), int_width=ctx.int_width, real_width=ctx.real_width))
             elif a_gs and a_gs.is_assumed_char:
                 args_with_len.append(CppDataRef(inner=arg_expr))
+            elif abi == "descriptor":
+                # Scalar POINTER/ALLOCATABLE actual: the descriptor OBJECT is
+                # the value the callee receives.  ``f2c_arg`` is the correct
+                # spelling here (and is const-safe for a forwarded
+                # INTENT(IN) dummy): the runtime's ``is_abi_descriptor``
+                # trait excludes descriptors from its data()-unwrapping
+                # overload, so it yields the descriptor's own address.
+                args_with_len.append(CppF2CArg(
+                    inner=arg_expr, int_width=ctx.int_width,
+                    real_width=ctx.real_width))
             else:
                 args_with_len.append(CppF2CArg(
                     inner=_pack_descriptor_slice(arg_expr), int_width=ctx.int_width, real_width=ctx.real_width))
         else:
             args_with_len.append(CppF2CArg(inner=arg_expr, int_width=ctx.int_width, real_width=ctx.real_width))
 
-        _collect_hidden_char_len(ea, abi, char_len, is_char_callee,
-                                 callee_info, gs, ctx, hidden_len_args)
+        if abi == "descriptor" and _is_char_descriptor_expr(ea, gs):
+            # A deferred-length CHARACTER ALLOCATABLE actual still owes the
+            # Fortran ABI's hidden length slot, and its length is a RUNTIME
+            # value (the descriptor's LEN(), set by whatever last allocated
+            # it) — there is no compile-time length to pass, which is why the
+            # classifier's ``char_len`` is 0 here and this slot was silently
+            # filled with 0.  A callee that builds its view from it then read
+            # a zero-length string out of correct bytes (measured:
+            # ``LEN= 0 []`` where gfortran reports 6).  The value comes from
+            # the same lowered expression the pointer half passes.
+            hidden_len_args.append(CppMethodCall(
+                target=arg_expr, method="len", args=[]))
+        else:
+            _collect_hidden_char_len(ea, abi, char_len, is_char_callee,
+                                     callee_info, gs, ctx, hidden_len_args)
     return args_with_len, hidden_len_args
+
+
+def _is_char_descriptor_expr(ea: Any, gs: ScopedSymbolTable) -> bool:
+    """True when *ea* has a deferred-length CHARACTER ALLOCATABLE type.
+
+    Read off the expression's RESOLVED type (ExprTypeResolutionPass attached
+    it), which covers a plain variable and a derived-type component alike —
+    a member access has no ``name`` to look up, and resolving it through
+    ``struct_members`` here would duplicate the type authority.  The symbol
+    table is the fallback for an expression the gate left untyped.
+    """
+    t = getattr(ea, 'cpp_type', None)
+    if t is None:
+        name = getattr(ea, 'name', '') or ''
+        sym = gs.get(name.lower()) if name else None
+        t = getattr(sym, 'cpp_type', None) if sym else None
+    return isinstance(t, CppStringType) and t.deferred and t.allocatable
 
 def _collect_assumed_shape_dims(a: Any, i: int,
                                 _get_callee_param: Callable[[int], Optional[Any]],
@@ -4528,6 +4578,7 @@ def _symbol_struct_name(ctx: LowerContext, name: str) -> Optional[str]:
     """Struct name a symbol (possibly an array of the derived type) refers to."""
     sym = ctx.global_symbols.get(name)
     t = getattr(sym, 'cpp_type', None) if sym else None
+    t = _descriptor_element_type(t)
     if isinstance(t, _CAT):
         t = t.element_type
     return t.name if isinstance(t, CppNamedType) else None
@@ -4551,7 +4602,7 @@ def _resolve_struct_name(ctx: LowerContext, expr: Any) -> Optional[str]:
         info = (ctx.struct_members or {}).get(sname, {}).get(expr.member)
         if info is None:
             return None
-        t = info[0]  # member CppType
+        t = _descriptor_element_type(info[0])  # member CppType
         if isinstance(t, _CAT):
             t = t.element_type
         return t.name if isinstance(t, CppNamedType) else None
@@ -4745,8 +4796,17 @@ def _lower_member_access(expr: HirMemberAccess,
                     _s = lower_expr(i, ctx)
                     ss = _s.render() if _s else "1"
                     slices.append(CppSliceRange(kind="index", lo=ss))
+            # The BASE is spelled with the same access operator the plain
+            # member access uses: a section/substring of a component reached
+            # through a scalar descriptor is ``e->arr(...)``, and ``.`` there
+            # is a compile error against ``f2c::scalar_ptr<T>`` (C++ looks
+            # the member up in the object's own type first).  Taking it from
+            # the HIR flag keeps this path from diverging from the
+            # CppMemberAccess returns below, which is how ``e%arr(1:3)`` came
+            # out as ``e.arr({1, 3})`` before.
+            _base_op = "->" if expr.via_pointer else "."
             return CppSliceRef(
-                name=f"{target.render()}.{expr.member}", slices=slices)
+                name=f"{target.render()}{_base_op}{expr.member}", slices=slices)
         # A subscript that lowers to nothing cannot be emitted; the
         # member-access chain then keeps only the subscripts it rendered.
         idxs: List[CppExpression] = [
@@ -4760,8 +4820,10 @@ def _lower_member_access(expr: HirMemberAccess,
             # 0-based ``a[i-1][j-1]`` branch that used to be here described a
             # raw C-array member, which no longer exists.
             return CppMemberAccess(target=target, member=expr.member,
-                                   indices=idxs)
-    return CppMemberAccess(target=target, member=expr.member)
+                                   indices=idxs,
+                                   via_pointer=expr.via_pointer)
+    return CppMemberAccess(target=target, member=expr.member,
+                           via_pointer=expr.via_pointer)
 
 
 # ═══════════════════════════════════════════════════════════════════

@@ -492,17 +492,27 @@ class CppMemberAccess(CppExpression):
     ``indices`` (optional) holds array subscripts applied to the member
     itself: ``obj.member(i, j)`` — the Fortran ``obj%member(i, j)`` form
     (array member of a derived type, e.g. an ALLOCATABLE member array).
+
+    ``via_pointer`` selects ``obj->member`` over ``obj.member``: the target
+    is a scalar POINTER/ALLOCATABLE descriptor, and the member belongs to the
+    object the descriptor HOLDS.  C++ looks a member up in the object's own
+    type before applying any conversion, so ``.`` there is a compile error
+    ("has no member named 'stat'") rather than a conversion that silently
+    reaches the pointee.  The flag is structured — set from the HIR by the
+    lowering, never recovered from rendered text.
     """
     target: Optional[CppExpression] = None
     member: str = ""
     indices: List[CppExpression] = field(default_factory=list)
+    via_pointer: bool = False
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
         t = self.target.render(emit_type) if self.target else "/* ? */"
+        op = "->" if self.via_pointer else "."
         if self.indices:
             idx_strs = [i.render(emit_type) for i in self.indices]
-            return f"{t}.{self.member}({', '.join(idx_strs)})"
-        return f"{t}.{self.member}"
+            return f"{t}{op}{self.member}({', '.join(idx_strs)})"
+        return f"{t}{op}{self.member}"
 
 
 @dataclass

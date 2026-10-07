@@ -247,6 +247,39 @@ class CppStringType(CppType):
     length: int = 1  # CHARACTER length (1 by default)
     deferred: bool = False  # True for CHARACTER(LEN=:) — deferred-length
                             # allocatable/pointer; renders f2c::fstring_dyn
+    allocatable: bool = False  # True for CHARACTER(:), ALLOCATABLE (or
+                               # POINTER) — an OWNING deferred-length object,
+                               # whose C++ form is the ``f2c::fortran_char``
+                               # scalar descriptor (a compiler-layout object
+                               # with ALLOCATED/DEALLOCATE state).  A
+                               # deferred-length object WITHOUT the attribute
+                               # is an automatic-length local: its length is
+                               # a run-time value fixed at procedure entry and
+                               # it owns nothing, so it stays ``fstring_dyn``.
+                               # The distinction is a declared ATTRIBUTE, not
+                               # a shape, which is why it rides on the type.
+
+
+def is_scalar_descriptor_type(t: Optional[CppType]) -> bool:
+    """True when *t* is a SCALAR descriptor whose value IS the ABI object.
+
+    The scalar POINTER/ALLOCATABLE descriptors — ``f2c::scalar_ptr<T>`` and
+    the deferred-length CHARACTER form (``f2c::fortran_char``).  They pass
+    across the ABI by ADDRESS OF THE DESCRIPTOR, never by their ``data()``
+    field, which is why the runtime's ``is_abi_descriptor`` trait exists and
+    why the call-argument classifier has a class for them.
+
+    Distinct from the array containers: ``f2c::ptr_array<T>`` and
+    ``f2c::fortran_array<T, N>`` hold a data pointer and a shape, and Fortran
+    passes the STORAGE (sequence association) — every array path already
+    spells that.
+
+    Stated once here, on the type, because the classifier and the lowering
+    wrappers both need it and may not import each other.
+    """
+    if isinstance(t, CppTemplateType) and t.kind == KIND_SCALAR_PTR:
+        return True
+    return isinstance(t, CppStringType) and t.deferred and t.allocatable
 
 
 def is_fortran_character_cpp_type(t: Optional[CppType]) -> bool:
@@ -312,9 +345,21 @@ class CppTemplateType(CppType):
     ``name`` carries the full rendered template text for emission.
     The two never mix: semantic decisions read ``kind``, emission
     reads ``name``.
+
+    ``element_type`` is the ELEMENT the instantiation wraps, when it wraps
+    one — the ``T`` of ``f2c::common_ref<T>`` / ``ptr_array<T>`` /
+    ``scalar_ptr<T>``, and the element type of ``fortran_array<T, N>``.  It
+    is the STRUCTURED form of what the rendered ``name`` spells out, and it
+    exists because a consumer that needs to follow a member chain
+    (``error%stat`` through a descriptor's pointee, ``ep(1)%elem_val``
+    through an array member) must not recover the element by parsing the
+    rendered text (铁律 6c/6d — no judgment on ``.render()``/``name`` output).
+    ``None`` means the element is not modelled here, and every consumer
+    treats that as "unknown" rather than guessing.
     """
     kind: str = ""
     name: str = ""
+    element_type: Optional[CppType] = None
 
     def __post_init__(self) -> None:
         # A semantic kind without rendered text would silently emit an

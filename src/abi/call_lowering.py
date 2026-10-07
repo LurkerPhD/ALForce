@@ -114,6 +114,28 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         # CHARACTER length, when the dummy reserves one, is filled as 0 by the
         # ordinary trailing-length padding (second_arg None).
         return CppLiteral(value="nullptr"), extra_stmts, tc, None
+    if abi == "descriptor":
+        # A scalar POINTER/ALLOCATABLE actual: the DESCRIPTOR OBJECT is what
+        # the callee's ``void*`` receives, so pass its address — never
+        # ``f2c_arg``, whose data()-unwrapping overload exists for the array
+        # VIEWS and would hand the callee the pointee's address instead.
+        # A const-aliased (INTENT(IN)) descriptor is bound ``const T&`` by
+        # the ABI deref block, so ``&x`` is ``const T*`` and needs the same
+        # cv-stripping adapter a const scalar does.
+        #
+        # A deferred-length CHARACTER descriptor still owes the Fortran ABI's
+        # hidden length slot: the callee's ``*_e`` argument carries LEN().  A
+        # POINTER/other-element descriptor has no CHARACTER dummy shape, so
+        # ``char_len`` is 0 there and nothing is appended.
+        _len: Optional[CppExpression] = None
+        if char_len > 0:
+            _len = CppLiteral(value=str(char_len))
+        elif callee_is_assumed_char:
+            _len = CppMethodCall(target=arg_expr, method="len", args=[])
+        if is_const_lvalue:
+            return (CppF2CArg(inner=arg_expr, int_width=int_width,
+                              real_width=real_width), extra_stmts, tc, _len)
+        return CppAddrOf(inner=arg_expr), extra_stmts, tc, _len
     if abi == "scalar":
         # The Fortran ABI (void*) has no const: INTENT(IN) is a C++ static
         # contract that must be dropped exactly at the ABI boundary when a

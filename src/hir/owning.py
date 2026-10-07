@@ -1,0 +1,80 @@
+"""Owning-descriptor authority for scalar POINTER / ALLOCATABLE names.
+
+A scalar with the POINTER or ALLOCATABLE attribute is not a value: it is a
+DESCRIPTOR that may or may not hold an element, and the Fortran the program
+writes about it (``ALLOCATE``/``DEALLOCATE``/``ALLOCATED``/``NULLIFY``,
+``p => target``, ``e%component``) is the descriptor's own state.  The C++
+representation is therefore selected once, by ``DeclResolutionPass``, and
+recorded on the symbol table; every other layer READS it from there.
+
+Three layers need to ask the same question — "is this name a scalar whose
+storage is owned by a descriptor, so the symbol table's type (not the
+declaration's element type) is the one to use?":
+
+* ``ParamTypeResolutionPass`` types a dummy argument,
+* ``lowering.stmt_hir._decl_resolve_cpp_type`` types a body declaration,
+* ``DeclResolutionPass._wrap_scalar_allocatable_types`` decides what to
+  record in the first place.
+
+They must agree, or a unit declares the bare element and then uses descriptor
+operations on it.  The predicate lives here, in ``src/hir/``, because these
+consumers sit in different layers that may not import each other — the same
+reasoning that put the unit-PARAMETER authority in ``src/hir/params.py``.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Optional
+
+
+def is_scalar_owning_descriptor(sym: Any) -> bool:
+    """True when *sym* is a SCALAR object whose storage a descriptor owns.
+
+    Scalar only.  An ARRAY with either attribute is owned by its array
+    container (``f2c::arr`` / the native-descriptor mirror), which the array
+    path already selects, so answering True here would put an array behind a
+    scalar descriptor.  A Cray pointee is excluded: it aliases storage the
+    program never allocated, and its own fixup pass owns the representation.
+    """
+    if sym is None:
+        return False
+    if getattr(sym, "is_array", False):
+        return False
+    if getattr(sym, "is_cray_pointee", False):
+        return False
+    return bool(getattr(sym, "is_allocatable", False)
+                or getattr(sym, "is_f90_pointer", False))
+
+
+def owning_descriptor_type(sym: Any) -> Optional[Any]:
+    """The descriptor CppType recorded for *sym*, or None when it has none.
+
+    The single reading of ``is_scalar_owning_descriptor`` plus the type — so
+    a consumer cannot test the predicate and then read the wrong field (or
+    forget the type-is-set guard) in a way the other consumers do not.
+    """
+    if not is_scalar_owning_descriptor(sym):
+        return None
+    return getattr(sym, "cpp_type", None)
+
+
+def descriptor_element_type(t: Any) -> Any:
+    """The element a wrapper CppType holds, or *t* itself.
+
+    ``f2c::scalar_ptr<T>``, ``ptr_array<T>`` and ``f2c::fortran_array<T, N>``
+    are containers whose MEMBER CHAIN continues in ``T``: ``error%stat``
+    reaches the pointee's component, ``ep(1)%elem_val`` the element struct of
+    an array member.  Reading it from the type's own structured
+    ``element_type`` slot — never by parsing the rendered template name —
+    is what keeps the pass side and the lowering side from disagreeing about
+    where that chain continues.
+
+    Lives here, with the rest of the descriptor facts, because BOTH
+    ``passes/expr_type_resolution`` and ``lowering/expr_hir`` need it and may
+    not import each other; a copy in each is the drift this module exists to
+    prevent (rule #8: one traversal in ``src/hir/``).
+    """
+    from src.cpp_ir.cpp_types import CppTemplateType
+    if isinstance(t, CppTemplateType) and t.element_type is not None:
+        return t.element_type
+    return t

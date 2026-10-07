@@ -545,6 +545,33 @@ inline bool present_(const void* p) { return p != nullptr; }
 // ── DATA initialization helper ──
 #include "f2c_data.h"
 
+// Trait: the type IS an ABI descriptor — an object whose WHOLE VALUE is what
+// the callee receives, and whose data() is one of its FIELDS.
+//
+// ``f2c::fortran_array`` and ``f2c::fortran_char`` mirror a native Fortran
+// compiler's descriptor byte-for-byte (fortran_descriptor.h,
+// fortran_string.h), because a converted unit and a native one share the
+// symbol; ``f2c::scalar_ptr`` is the scalar POINTER/ALLOCATABLE form of the
+// same idea.  All of them must cross the ABI by ADDRESS, not by their data
+// field: passing the field hands the callee a bare character/element buffer
+// where it expects the descriptor, which is the very object the mixed build
+// exists to agree on.
+//
+// This has to be a named trait rather than a consequence of the data()
+// overload further down, which unwraps ANY type exposing data(): that
+// overload is right for the array VIEWS (f2c::arr, slice_proxy, ptr_array —
+// non-owning views whose value is a window onto storage) and wrong for a
+// descriptor.  Generated code spells the distinction at the call site as
+// ``&v`` versus ``f2c_arg(v)``, and the trait is what makes the second
+// spelling behave like the first instead of silently passing a data field.
+//
+// Declared HERE, ahead of the runtime includes below, because each
+// implementation header specializes it for its own type while the type is
+// complete.
+namespace f2c {
+template<typename T> struct is_abi_descriptor : std::false_type {};
+}   // namespace f2c
+
 // ── Intrinsic function wrappers ──
 #include "f2c_ptr_array.h"
 #include "f2c_scalar_ptr.h"
@@ -1138,16 +1165,34 @@ inline void* f2c_arg(const char (&val)[N]) {
 template<typename T, typename D = std::decay_t<T>,
          std::enable_if_t<!f2c_has_data_ptr<D>::value, int> = 0,
          std::enable_if_t<!std::is_same_v<D, const char*> &&
-                          !std::is_same_v<D, char*>, int> = 0>
+                          !std::is_same_v<D, char*>, int> = 0,
+         std::enable_if_t<!f2c::is_abi_descriptor<D>::value, int> = 0>
 inline void* f2c_arg(T&& val) {
     return const_cast<void*>(static_cast<const volatile void*>(&val));
 }
 
 // Array views/temporaries (arr, slice_proxy, ...) → address of their data().
 template<typename T, typename D = std::decay_t<T>,
-         std::enable_if_t<f2c_has_data_ptr<D>::value, int> = 0>
+         std::enable_if_t<f2c_has_data_ptr<D>::value, int> = 0,
+         std::enable_if_t<!f2c::is_abi_descriptor<D>::value, int> = 0>
 inline void* f2c_arg(T&& val) {
     return const_cast<void*>(static_cast<const volatile void*>(val.data()));
+}
+
+// ABI descriptors (f2c::scalar_ptr, fortran_array, fortran_char) → the
+// ADDRESS OF THE DESCRIPTOR ITSELF.
+//
+// They expose data() like an array view, so without this overload they would
+// match the view case above and cross the ABI as their data FIELD — a bare
+// element/character buffer where the callee expects the descriptor object.
+// That is a wrong-value failure, not a compile error: the callee would read
+// its first field out of the pointee's bytes.  The overload exists rather
+// than relying on the plain-scalar one, which is gated on
+// ``!f2c_has_data_ptr`` and therefore does not apply to them.
+template<typename T, typename D = std::decay_t<T>,
+         std::enable_if_t<f2c::is_abi_descriptor<D>::value, int> = 0>
+inline void* f2c_arg(T&& val) {
+    return const_cast<void*>(static_cast<const volatile void*>(&val));
 }
 
 

@@ -18,7 +18,8 @@ from src.symbol_table import ScopedSymbolTable
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.passes.hir_utils import collect_hir_var_names
 from src.cpp_ir.cpp_types import (CppStringType as _CppStringType, CppArrayType,
-                                  CppPointerType, is_void_cpp_type)
+                                  CppPointerType, is_scalar_descriptor_type,
+                                  is_void_cpp_type)
 from src.hir.entries import entry_names_of
 from src.hir.nodes import (
     HirUnit, HirCall, HirCallArg,
@@ -57,6 +58,20 @@ class CallABIClassifierPass(Pass):
     requires: Set[str] = {"hir_units", "global_symbols", "callee_signatures"}
     produces: Set[str] = {"hir_units"}
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        # Which callee positions declare a deferred-length CHARACTER
+        # ALLOCATABLE dummy, i.e. take the DESCRIPTOR rather than the
+        # characters.  Built by ``run`` from ``ctx.callee_signatures`` and
+        # read at the deepest classification level, so it is per-instance
+        # state rather than a parameter threaded through four signatures
+        # (and through every direct caller of them).  Initialized here, not
+        # only in ``run``, so a derivation entry point called on its own
+        # (``_classify_stmt`` from a unit test) reads an empty index instead
+        # of raising — the same reason ``TypeDeclPass`` builds ``_dc`` at
+        # construction.
+        self._char_desc_index: Dict[str, Set[int]] = {}
+
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         h_units = ctx.hir_units or []
         gs = ctx.global_symbols
@@ -71,6 +86,7 @@ class CallABIClassifierPass(Pass):
         # at the unit's own params — behaviour preserved from the original
         # HIR walk.
         callee_signatures = ctx.callee_signatures or {}
+        self._char_desc_index = {}
         unit_names = {name for name, sig in callee_signatures.items()
                       if not sig.get("is_contained")}
 
@@ -79,11 +95,29 @@ class CallABIClassifierPass(Pass):
         # Also build full character param index (includes fixed-length CHARACTER)
         # char_index[callee_name] = {param_index: declared_char_len}
         char_index: Dict[str, Dict[int, int]] = {}
+        # ABI of a deferred-length CHARACTER actual is fixed by the CALLEE's
+        # dummy form (gfortran: ``character(:), allocatable`` dummy is
+        # ``char** e, size_t* len`` — the DESCRIPTOR; an assumed-length or
+        # fixed dummy is ``char* p, size_t len`` — the CHARACTERS).  Recorded
+        # per callee/position so the classifier can tell the two apart.
         all_params: Dict[str, set] = {}
         for name, sig in callee_signatures.items():
+            params = sig.get("params", [])
+            # Indexed for EVERY signature, contained ones included: this
+            # answers what shape the dummy is, which is a property of the
+            # declaration.  A module's CONTAINS child is called through the
+            # ABI from any other unit (only its own host calls it directly),
+            # so skipping contained signatures here left a deferred-length
+            # CHARACTER dummy unindexed and its actual was passed as the
+            # character buffer where the signature expects the descriptor.
+            desc_set: Set[int] = {
+                i for i, hp in enumerate(params)
+                if isinstance(hp.cpp_type, _CppStringType)
+                and hp.cpp_type.deferred and hp.cpp_type.allocatable}
+            if desc_set:
+                self._char_desc_index[name] = desc_set
             if sig.get("is_contained"):
                 continue
-            params = sig.get("params", [])
             ac_set = {i for i, hp in enumerate(params) if hp.is_assumed_char}
             if ac_set:
                 ac_index[name] = ac_set
@@ -106,8 +140,14 @@ class CallABIClassifierPass(Pass):
             if not sig.get("is_entry"):
                 all_params[name] = {hp.name.lower() for hp in params}
 
+        # Per-instance rather than a parameter: the index is a property of
+        # the whole signature set, read only at the deepest level, and
+        # threading it through four signatures (and every direct caller of
+        # them, including tests) buys nothing.  Same pattern as
+        # ``TypeDeclPass._dc``.
         for hu in h_units:
-            self._classify_unit(hu, gs, unit_names, all_params, ac_index, char_index)
+            self._classify_unit(hu, gs, unit_names, all_params, ac_index,
+                                char_index)
 
         return PassResult.success(input_data)
 
@@ -129,8 +169,8 @@ class CallABIClassifierPass(Pass):
         local_var_refs = collect_hir_var_names(hu.body, include_call_args=False)
         for stmt in hu.body:
             self._classify_stmt(stmt, gs, unit_names, current_params, current_name,
-                                all_params, ac_index, char_index, current_entry_names,
-                                local_var_refs)
+                                all_params, ac_index, char_index,
+                                current_entry_names, local_var_refs)
 
         # Also process contained procedures (module CONTAINS)
         for contained in (hu.contains or []):
@@ -223,6 +263,8 @@ class CallABIClassifierPass(Pass):
         callee_name = node.name.lower()
         callee_char_dict = char_index.get(callee_name, {})
         ac_set = ac_index.get(callee_name, set())
+        callee_desc_set = (self._char_desc_index or {}).get(
+            callee_name, set())
         for i, a in enumerate(node.args):
             if not isinstance(a, HirCallArg):
                 continue
@@ -230,11 +272,14 @@ class CallABIClassifierPass(Pass):
             a.arg_abi = self._classify_arg(
                 a.expr, i, ac_set, gs, unit_names, current_params, all_params,
                 declared_char_len=declared_char_len,
+                callee_dummy_is_char_descriptor=i in callee_desc_set,
                 current_name=current_name,
                 entry_names=entry_names,
                 local_var_refs=local_var_refs)
             if a.arg_abi == "char_star" \
-                    or (a.arg_abi == "array" and self._is_char_array_arg(a.expr, gs)):
+                    or (a.arg_abi == "array" and self._is_char_array_arg(a.expr, gs)) \
+                    or (a.arg_abi == "descriptor"
+                        and self._is_character_expr(a.expr, gs)):
                 # The Fortran ABI passes a hidden length after every
                 # CHARACTER argument — scalars AND whole CHARACTER arrays
                 # (element length).  char_star carries it for scalar /
@@ -267,10 +312,45 @@ class CallABIClassifierPass(Pass):
                        declared_char_len: int = 0,
                        current_name: str = "",
                        entry_names: Optional[Set[str]] = None,
-                       local_var_refs: AbstractSet[str] = frozenset()) -> str:
+                       local_var_refs: AbstractSet[str] = frozenset(),
+                       callee_dummy_is_char_descriptor: bool = False) -> str:
         """Classify a single call argument's ABI."""
         if expr is None:
             return "scalar"
+
+        # A scalar descriptor (POINTER/ALLOCATABLE scalar) is checked BEFORE
+        # the CHARACTER arm: a deferred-length CHARACTER one would otherwise
+        # take ``char_star``, whose wrapper passes the ``data()`` FIELD — for
+        # a descriptor that is the (possibly null) character buffer, not the
+        # object the callee's ``void*`` receives.  (A non-CHARACTER one
+        # reaches the same answer through the general arm below; this
+        # placement is what keeps the two consistent, since the CHARACTER
+        # arm would otherwise claim it first.)
+        #
+        # WHICH of the two objects the callee wants is the CALLEE's declared
+        # dummy form, not the actual's type: gfortran passes
+        # ``character(:), allocatable`` as the descriptor (``char** e,
+        # size_t* len``) but an assumed-length/fixed dummy as the CHARACTERS
+        # (``char* p, size_t len``).  So a deferred-length CHARACTER actual
+        # is ``descriptor`` only when the dummy is one too; against a plain
+        # CHARACTER dummy it stays ``char_star`` and forwards its data
+        # pointer, which is what the declaration on the other side is built
+        # for.  A NON-character descriptor (INTEGER/derived scalar) has no
+        # CHARACTER dummy form at all and is always ``descriptor``.
+        if isinstance(expr, HirVariable):
+            _dsym = gs.get(expr.name.lower())
+            _dt = getattr(_dsym, 'cpp_type', None) if _dsym is not None else None
+        else:
+            # A derived-type COMPONENT (``x%name``) has no name to look up;
+            # its type is the one ExprTypeResolutionPass put on the
+            # expression, which is also the descriptor for a scalar
+            # POINTER/ALLOCATABLE component.
+            _dt = getattr(expr, 'cpp_type', None)
+        if _dt is not None and is_scalar_descriptor_type(_dt):
+            if not (isinstance(_dt, _CppStringType) and _dt.deferred):
+                return "descriptor"
+            if callee_dummy_is_char_descriptor:
+                return "descriptor"
 
         char_abi = self._classify_char_arg(
             expr, idx, ac_set, gs, declared_char_len)
@@ -316,6 +396,22 @@ class CallABIClassifierPass(Pass):
         # misclassify a scalar dummy here.
         if sym and sym.is_array:
             return "array"
+
+        # A scalar whose storage a DESCRIPTOR owns (POINTER/ALLOCATABLE
+        # scalar, ``f2c::scalar_ptr<T>`` / the character descriptor) is
+        # passed by ADDRESS OF THE DESCRIPTOR.  Its ``data()`` is a FIELD of
+        # the object the callee's ``void*`` receives, so wrapping it in
+        # ``f2c_arg`` — whose data()-unwrapping overload exists for the array
+        # VIEWS — would hand the callee the pointee's address instead of the
+        # descriptor's: the callee then reads a struct out of the wrong
+        # object.  This is distinct from the F90 POINTER ARRAY, whose
+        # descriptor ``f2c::ptr_array`` holds only a data pointer and a size,
+        # so unwrapping it to the storage IS what the Fortran
+        # sequence-association ABI passes (see
+        # f2c_ptr_array.h's descriptor_slice binding).
+        if sym is not None and is_scalar_descriptor_type(
+                getattr(sym, 'cpp_type', None)):
+            return "descriptor"
 
         # Default: scalar (pass by pointer)
         return "scalar"

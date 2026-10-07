@@ -1055,6 +1055,13 @@ class HirSubstringRef(HirExpr):
     step: Optional[HirExpr] = None   # stride for array section slices
     indices: List[HirExpr] = field(default_factory=list)  # array indices for arr(i)(start:end)
     target: Optional[HirExpr] = None  # member chain for arr(i)%member(start:end)
+    # True when ``target`` is a scalar POINTER/ALLOCATABLE descriptor, so the
+    # member this section slices is reached THROUGH the descriptor
+    # (``e%arr(1:3)`` → ``e->arr({1, 3})``).  Same flag, same producer and
+    # same reason as ``HirMemberAccess.via_pointer`` — the section path is a
+    # separate lowering function, so it needs the fact stated on its own
+    # node rather than re-derived there.
+    via_pointer: bool = False
 
 
 @dataclass
@@ -1095,6 +1102,13 @@ class HirMemberAccess(HirExpr):
     member: str = ""
     # Same mixed scalar-or-range shape as HirArrayRef.indices (see there).
     indices: List[Any] = field(default_factory=list)
+    # True when ``target`` is a scalar POINTER/ALLOCATABLE descriptor, so the
+    # member is reached THROUGH the descriptor (``error%stat`` → ``error->stat``
+    # against ``f2c::scalar_ptr<error_type>``).  Recorded by
+    # ExprTypeResolutionPass, which is the layer that has the HIR target and
+    # the symbol table together; the lowering side reads the flag instead of
+    # judging the lowered expression's rendered text.
+    via_pointer: bool = False
 
 
 @dataclass

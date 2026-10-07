@@ -1141,7 +1141,8 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
         if extents:
             # Array POINTER component — the runtime owning array pointer.
             ptr_type = CppTemplateType(kind=KIND_PTR_ARRAY,
-                                       name=ptr_array_type_name(elem_name))
+                                       name=ptr_array_type_name(elem_name),
+                                       element_type=cpp_elem)
         else:
             # SCALAR POINTER component (``integer, pointer :: q``) — the same
             # ``f2c::scalar_ptr<T>`` a scalar POINTER *variable* becomes in
@@ -1150,8 +1151,61 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
             # member fell through to its bare element type (``f2c_i4 q``),
             # which is not disassociable and cannot accept a null assignment.
             ptr_type = CppTemplateType(kind=KIND_SCALAR_PTR,
-                                       name=scalar_ptr_type_name(elem_name))
+                                       name=scalar_ptr_type_name(elem_name),
+                                       element_type=cpp_elem)
         return CppStructMember(name=member.name.lower(), type=ptr_type,
+                               array_extents=[], init=None)
+
+    if member.is_allocatable and not extents:
+        # SCALAR ALLOCATABLE component (``integer, allocatable :: idata``,
+        # ``type(error_type), allocatable :: error``).  Same rule as the
+        # variable path in DeclResolutionPass: the component is a descriptor
+        # whose ALLOCATE/DEALLOCATE/ALLOCATED state the body operates on, not
+        # a value, so it takes the owning scalar descriptor.  Left as the bare
+        # element type it had no ``resize``/``deallocate`` and no ``->``, so
+        # ``ALLOCATE(v%m)`` and ``ALLOCATED(v%m)`` did not compile — and,
+        # worse for a mixed build, the member's BYTES were the element's
+        # rather than the descriptor's, so a native Fortran caller stepping
+        # an array of this type wrote over the neighbouring element
+        # (gfortran allocates a whole extra pointer slot per scalar
+        # ALLOCATABLE component: measured 16B for {integer, allocatable :: x;
+        # integer :: y} against the 8B of the fields alone).
+        #
+        # A deferred-length CHARACTER component is the same descriptor in its
+        # character form (``f2c::fortran_char``), which is also the type a
+        # native module defines for the member — one representation for both
+        # sides, exactly as the module-variable path does it.  WHICH
+        # CHARACTER members are deferred is read off the member's own
+        # declaration: a fixed-length one always carries its length
+        # (``character(len=8), allocatable :: x`` → char_len 8), so a length
+        # that is not a positive compile-time literal on an ALLOCATABLE
+        # member can only be the deferred ``LEN=:``.  ``cpp_elem`` cannot
+        # answer this — built from ``from_decl`` without the deferred marker
+        # it is an ``fstring<1>`` for a deferred member, which is why the
+        # component was typed as a one-character string and its assignment
+        # reallocated nothing.
+        #
+        # No ``flags.mixed_build`` gate here, unlike the ALLOCATABLE-ARRAY
+        # branch below — and that is a MEASURED property, not an oversight:
+        # a scalar ALLOCATABLE component is a single pointer in the native
+        # layout, which is exactly what ``f2c::scalar_ptr<T>`` is, and
+        # ``f2c::fortran_char`` is the documented byte-exact mirror of the
+        # compiler's deferred-length CHARACTER.  Verified both ways for
+        # {integer, allocatable :: x; integer :: y} (16B) and
+        # {character(:), allocatable :: c; integer :: y} (24B) — native
+        # gfortran and the generated struct agree.  The ARRAY branch needs
+        # the gate because there the native descriptor (64B gfortran rank-1)
+        # is genuinely LARGER than ``f2c::arr``; the scalar ones are not.
+        from src.abi.types import type_to_string
+        if var_type == "CHARACTER" and (member.char_len or 0) <= 0:
+            alloc_type: CppType = CppStringType(
+                length=0, deferred=True, allocatable=True)
+        else:
+            alloc_type = CppTemplateType(
+                kind=KIND_SCALAR_PTR,
+                name=scalar_ptr_type_name(type_to_string(cpp_elem)),
+                element_type=cpp_elem)
+        return CppStructMember(name=member.name.lower(), type=alloc_type,
                                array_extents=[], init=None)
 
     if member.is_allocatable and extents:
@@ -1181,7 +1235,8 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
             # every existing member operation keeps its generated spelling.
             desc_type = CppTemplateType(
                 kind=KIND_DESC_ARRAY,
-                name=fortran_descriptor_type_name(elem_name, len(extents)))
+                name=fortran_descriptor_type_name(elem_name, len(extents)),
+                element_type=cpp_elem)
             return CppStructMember(name=member.name.lower(), type=desc_type,
                                    array_extents=[], init=None)
         arr_type = CppArrayType(

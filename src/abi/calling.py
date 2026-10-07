@@ -39,7 +39,16 @@ def needs_hidden_char_len(is_assumed_char: bool, cpp_type: Any) -> bool:
         # carries the element length in its fstring<N> element type.
         elem = cpp_type.element_type
         return isinstance(elem, CppStringType) and elem.length > 0
-    return isinstance(cpp_type, CppStringType) and cpp_type.length > 0
+    if isinstance(cpp_type, CppStringType):
+        # Deferred-length ALLOCATABLE/POINTER: the declared length is 0 (it
+        # is set at ALLOCATE time), but the slot is still passed — gfortran
+        # emits ``a4(char** e, size_t* _e)`` for
+        # ``character(:), allocatable :: e`` and the caller fills ``_e``
+        # from LEN().  Reserving it here is what keeps the call site's
+        # appended length aligned with the signature; the callee reads its
+        # LEN() from the descriptor, not from this slot.
+        return cpp_type.length > 0 or cpp_type.allocatable
+    return False
 
 
 def is_hidden_len_param(p: CppParam) -> bool:
@@ -404,6 +413,7 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
                               deref_lines: List[str]) -> None:
     """Deref assumed-CHARACTER params with a hidden-length fixup."""
     from src.cpp_ir.cpp_types import CppArrayType
+    from src.cpp_ir.cpp_types import CppStringType as _CppStrT
     from src.type_mapping import (
         fstring_view_type_name, fstrs_view_type_name, f2c_len_type_name,
     )
@@ -440,8 +450,29 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
         _elem_type = getattr(p.type, 'element_type', None)
         if isinstance(p.type, CppArrayType) and _elem_type is not None:
             _ty = fstrs_view_type_name()
-        else:
-            _ty = fstring_view_type_name()
+            deref_lines.append(
+                f"{_ty} {safe_pname}"
+                f"(static_cast<char*>({vname}), "
+                f"{hidden_len_safe_name(safe_pname)});")
+            continue
+        # A deferred-length ALLOCATABLE/POINTER CHARACTER scalar dummy is the
+        # DESCRIPTOR object itself, not a view over a caller buffer: the
+        # native side's ``a4`` symbol is that descriptor (confirmed against
+        # gfortran's dump — the dummy is declared with the module symbol's
+        # type), which is why the hidden length still travels (``a4_3_``) but
+        # the pointer is the descriptor.  Binding it as an fstring_view over
+        # the first characters instead is how ``LEN(T)``/``T = 'changed'``
+        # inside such a subroutine answered 0 and wrote through a null
+        # buffer.  The same type the CALLER declared it with
+        # (``allocatable``), so declaration and body agree.
+        if isinstance(p.type, _CppStrT) and p.type.deferred \
+                and p.type.allocatable:
+            from src.type_mapping import fortran_char_type_name
+            deref_lines.append(
+                f"{fortran_char_type_name()}& {safe_pname} "
+                f"= *static_cast<{fortran_char_type_name()}*>({vname});")
+            continue
+        _ty = fstring_view_type_name()
         deref_lines.append(
             f"{_ty} {safe_pname}"
             f"(static_cast<char*>({vname}), {hidden_len_safe_name(safe_pname)});")

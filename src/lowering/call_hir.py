@@ -264,7 +264,7 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
         # CHARACTER(1) INTENT(IN) dummy lowers to const fstring<1>&, whose
         # .data() is const char*, also rejected by the callee's void*.
         is_const_lvalue = False
-        if abi in ("scalar", "char_star") and _arg_is_named_var(ea):
+        if abi in ("scalar", "char_star", "descriptor") and _arg_is_named_var(ea):
             _a_sym = ctx.global_symbols.get(ea.name.lower())
             if _a_sym is not None \
                     and str(getattr(_a_sym, 'intent', '')).upper() == "IN":

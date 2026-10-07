@@ -40,6 +40,8 @@ ARG_ABI_CLASSES: FrozenSet[str] = frozenset({
     "array",           # whole array / array element passed as a pointer
     "char_star",       # CHARACTER actual: data pointer + hidden length
     "char_star_null",  # non-CHARACTER actual to a CHARACTER*(*) dummy: null + 0
+    "descriptor",      # scalar POINTER/ALLOCATABLE actual: address of the
+                       # descriptor OBJECT (not its data() field)
     "external_dummy",  # EXTERNAL dummy: pointer to the caller's procedure arg
     "external_func",   # external FUNCTION: reinterpret_cast<void*>(&fn)
     "literal",         # materialised temporary (no addressable storage)
@@ -53,7 +55,7 @@ ARG_ABI_CLASSES: FrozenSet[str] = frozenset({
 #
 # The floor is the count above, written out rather than derived from the set:
 # a truncated set must fail loudly instead of agreeing with itself.
-MIN_ARG_ABI_CLASSES = 8
+MIN_ARG_ABI_CLASSES = 9
 
 
 def is_known_arg_abi(name: str) -> bool:

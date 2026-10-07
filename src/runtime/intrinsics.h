@@ -640,6 +640,17 @@ inline f2c_l4 associated(const f2c::scalar_ptr<T>& p, T& target) {
     return f2c_l4(p.data() == &target ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
+// Allocated for scalar_ptr — the scalar descriptor's ALLOCATED.  The
+// state is the descriptor's own (``allocated(e)`` is TRUE exactly while
+// the descriptor holds storage, whether the attribute that produced it
+// was ALLOCATABLE or POINTER), which is the same test ``associated``
+// makes: both ask whether the pointee exists.  They are two names for
+// one state because the two Fortran intrinsics ask one question.
+template<typename T>
+inline f2c_l4 allocated(const f2c::scalar_ptr<T>& p) {
+    return f2c_l4(p.data() != nullptr ? F2C_LOGICAL_TRUE_4 : 0);
+}
+
 // ── Degree-based trig functions ──────────────────────────────
 // Fortran has ATAND (atan in degrees), COSD (cos in degrees), etc.
 

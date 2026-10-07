@@ -1485,13 +1485,24 @@ public:
         return substr(i, len_);
     }
 
-    // ── Fortran assignment: copy src, pad/truncate to this length ──
+    // ── Fortran assignment: copy src at the source's length ──
 
+    // ALLOCATABLE descriptor semantics (F2018 10.2.1.3): an intrinsic
+    // assignment to an allocatable CHARACTER (re)allocates it TO THE
+    // SOURCE'S LENGTH — unlike a fixed-length CHARACTER, which pads or
+    // truncates to its own declared width.  Measured against gfortran:
+    // ``character(:), allocatable :: s`` assigned 'ab' then 'abcde' reports
+    // LEN 2 then 5; an unallocated one assigned 'x' reports LEN 1 and
+    // ALLOCATED() == .TRUE.  Truncating/padding to the CURRENT length only
+    // would answer 2 for the second assignment, and leave the unallocated
+    // case empty.
+    //
+    // (This type is only ever the deferred-length ALLOCATABLE descriptor —
+    // a POINTER is wrapped by the F90 pointer path — so the reallocation
+    // rule applies unconditionally.)
     void assign(const char* s, size_t n) {
-        size_t copy = n < len_ ? n : len_;
-        if (copy > 0 && data_) std::memcpy(data_, s, copy);
-        if (copy < len_ && data_)
-            std::memset(static_cast<char*>(data_) + copy, ' ', len_ - copy);
+        if (len_ != n || !data_) resize(n);
+        if (n > 0 && data_) std::memcpy(data_, s, n);
     }
 
     template<size_t M>
@@ -1571,6 +1582,92 @@ public:
     bool operator<=(const fortran_char& rhs) const { return !(rhs < *this); }
     bool operator>(const fortran_char& rhs) const { return rhs < *this; }
     bool operator>=(const fortran_char& rhs) const { return !(*this < rhs); }
+
+    // Comparison against a C string / single char / fstring / fstring_view.
+    //
+    // These overloads are NOT sugar: without them ``s == 'hello'`` falls back
+    // to the implicit ``operator const char*()`` and the built-in POINTER
+    // comparison, which compares two addresses and is therefore always false
+    // — a silent wrong branch, not a compile error.  It bites hardest here
+    // because the descriptor's buffer is sized to the DATA (memcpy of exactly
+    // len_ bytes) and is not NUL-terminated, so a byte-wise comparison could
+    // not be correct either.  Same defect class as
+    // gap_fstring_dyn_literal_cmp, which is why ``fstring_dyn`` above carries
+    // the identical family; ``fortran_char`` needs it for the same reason.
+    //
+    // Fortran lexical comparison is space-padded to the longer operand, which
+    // ``fortran_str_compare`` implements.
+    bool operator==(const char* s) const {
+        return fortran_str_compare(data() ? data() : "", len_,
+                                   s ? s : "", s ? std::strlen(s) : 0) == 0;
+    }
+    bool operator!=(const char* s) const { return !(*this == s); }
+    bool operator<(const char* s) const {
+        return fortran_str_compare(data() ? data() : "", len_,
+                                   s ? s : "", s ? std::strlen(s) : 0) < 0;
+    }
+    bool operator<=(const char* s) const {
+        return fortran_str_compare(data() ? data() : "", len_,
+                                   s ? s : "", s ? std::strlen(s) : 0) <= 0;
+    }
+    bool operator>(const char* s) const {
+        return fortran_str_compare(data() ? data() : "", len_,
+                                   s ? s : "", s ? std::strlen(s) : 0) > 0;
+    }
+    bool operator>=(const char* s) const {
+        return fortran_str_compare(data() ? data() : "", len_,
+                                   s ? s : "", s ? std::strlen(s) : 0) >= 0;
+    }
+
+    bool operator==(char c) const {
+        return fortran_str_compare(data() ? data() : "", len_, &c, 1) == 0;
+    }
+    bool operator!=(char c) const { return !(*this == c); }
+    bool operator<(char c) const {
+        return fortran_str_compare(data() ? data() : "", len_, &c, 1) < 0;
+    }
+    bool operator<=(char c) const {
+        return fortran_str_compare(data() ? data() : "", len_, &c, 1) <= 0;
+    }
+    bool operator>(char c) const {
+        return fortran_str_compare(data() ? data() : "", len_, &c, 1) > 0;
+    }
+    bool operator>=(char c) const {
+        return fortran_str_compare(data() ? data() : "", len_, &c, 1) >= 0;
+    }
+
+    // ``const char*`` on the LEFT (``'hello' == s``): the member operators
+    // above only cover the descriptor being the left operand.  Defined as
+    // friends so the derived-to-base ``const char*`` conversion applies to
+    // the LEFT operand at all — a non-member overload would be found only by
+    // ADL, and ``const char*`` has no associated namespace to search.
+    friend bool operator==(const char* s, const fortran_char& c) { return c == s; }
+    friend bool operator!=(const char* s, const fortran_char& c) { return c != s; }
+    friend bool operator<(const char* s, const fortran_char& c) {
+        return fortran_str_compare(s ? s : "", s ? std::strlen(s) : 0,
+                                   c.data() ? c.data() : "", c.len_) < 0;
+    }
+    friend bool operator<=(const char* s, const fortran_char& c) { return !(c < s); }
+    friend bool operator>(const char* s, const fortran_char& c) { return c < s; }
+    friend bool operator>=(const char* s, const fortran_char& c) { return !(c < s); }
+
+    // Compare with a fixed-length or assumed-length CHARACTER, using the
+    // other operand's own length rather than the implicit const char*
+    // conversion (strlen over the descriptor's non-NUL-terminated buffer is
+    // undefined behaviour).
+    template<size_t M>
+    bool operator==(const fstring<M>& rhs) const {
+        return fortran_str_compare(data() ? data() : "", len_,
+                                   rhs.data(), M) == 0;
+    }
+    template<size_t M>
+    bool operator!=(const fstring<M>& rhs) const { return !(*this == rhs); }
+
+    bool operator==(const fstring_view& rhs) const {
+        return fortran_str_compare(data() ? data() : "", len_,
+                                   rhs.data(), rhs.len()) == 0;
+    }
+    bool operator!=(const fstring_view& rhs) const { return !(*this == rhs); }
 
     // Implicit conversion to const char* (for passing to C functions)
     operator const char*() const { return data() ? data() : ""; }
@@ -2705,4 +2802,12 @@ inline std::string merge(const char* tsource, const char* fsource,
                          f2c_l4 mask) {
     return mask ? std::string(tsource) : std::string(fsource);
 }
+
+// ``fortran_char`` IS an ABI descriptor: its whole value is the object the
+// native Fortran side defines for a deferred-length ALLOCATABLE CHARACTER
+// (common.h's ``is_abi_descriptor`` explains why that must cross the ABI by
+// address rather than by its data field).
+template <>
+struct is_abi_descriptor<fortran_char> : std::true_type {};
+
 } // namespace f2c

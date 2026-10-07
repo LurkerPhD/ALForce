@@ -29,12 +29,20 @@ def type_to_string(t: CppType) -> str:
     """
     # Lazy import: abi is imported by cpp_ir.emitter during package init,
     # while type_mapping imports cpp_ir — a module-level import would cycle.
-    from src.type_mapping import fstring_type_name, fstring_dyn_type_name, arr_type_name
+    from src.type_mapping import (
+        fstring_type_name, fstring_dyn_type_name, fortran_char_type_name,
+        arr_type_name,
+    )
     if isinstance(t, CppFundamentalType):
         return t.name
     if isinstance(t, CppStringType):
         if t.deferred:
-            return fstring_dyn_type_name()
+            # An ALLOCATABLE/POINTER deferred-length CHARACTER is the owning
+            # scalar descriptor (the object the native Fortran module defines
+            # for the same declaration, so a mixed build agrees on layout);
+            # an automatic-length local owns nothing and stays fstring_dyn.
+            return fortran_char_type_name() if t.allocatable \
+                else fstring_dyn_type_name()
         return fstring_type_name(t.length)
     if isinstance(t, CppArrayType):
         elem = type_to_string(t.element_type)

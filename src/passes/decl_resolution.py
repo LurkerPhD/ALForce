@@ -16,14 +16,16 @@ from src.symbol_table import ScopedSymbolTable
 from src.cpp_ir.cpp_types import (
     is_void_cpp_type,
     CppFundamentalType, CppArrayType, CppStringType,
-    CppTemplateType, KIND_PTR_ARRAY, KIND_SCALAR_PTR,
+    CppTemplateType, CppNamedType, KIND_PTR_ARRAY, KIND_SCALAR_PTR,
 )
 from src.abi.mangle import safe_ident
 from src.abi.names import F2C_INTEGER_CTOR
 from src.hir.dim_expr import (
     dim_bound_to_str, array_layout, is_param_array,
 )
-from src.type_mapping import ptr_array_type_name, scalar_ptr_type_name
+from src.type_mapping import (
+    ptr_array_type_name, scalar_ptr_type_name, fortran_char_type_name,
+)
 
 def _resolve_dim_expr(dim_expr: str, gs: ScopedSymbolTable) -> str:
     """Resolve a symbolic dimension expression through global_symbols cpp_name.
@@ -365,17 +367,89 @@ class DeclResolutionPass(Pass):
                 if sym.is_array:
                     # Array pointer — use ptr_array<T>
                     # Strip any array wrapper if present (keep element type)
+                    elem = sym.cpp_type
                     if isinstance(sym.cpp_type, CppArrayType):
-                        elem_str = type_to_string(sym.cpp_type.element_type)
+                        elem = sym.cpp_type.element_type
+                        elem_str = type_to_string(elem)
                     sym.cpp_type = CppTemplateType(
-                        kind=KIND_PTR_ARRAY, name=ptr_array_type_name(elem_str))
+                        kind=KIND_PTR_ARRAY, name=ptr_array_type_name(elem_str),
+                        element_type=elem)
                     # ptr_array is self-contained — prevent re-wrapping by lowering
                     sym.is_array = False
                     sym.dimensions = []
                 else:
                     # Scalar pointer — use scalar_ptr<T>
                     sym.cpp_type = CppTemplateType(
-                        kind=KIND_SCALAR_PTR, name=scalar_ptr_type_name(elem_str))
+                        kind=KIND_SCALAR_PTR, name=scalar_ptr_type_name(elem_str),
+                        element_type=sym.cpp_type)
+
+    def _wrap_scalar_allocatable_types(self, gs: ScopedSymbolTable) -> None:
+        """Give a SCALAR ALLOCATABLE its owning descriptor type.
+
+        A scalar ALLOCATABLE (``type(error_type), allocatable :: error``,
+        ``integer, allocatable :: idata``, ``character(:), allocatable ::
+        message``) is not a value: it is a descriptor that may or may not
+        hold an element, and the three operations Fortran performs on it —
+        ``ALLOCATE``/``DEALLOCATE``/``ALLOCATED`` — are the descriptor's own
+        state.  The array case has always had an owning type selected for it
+        (``f2c::arr`` by the array wrap above); the SCALAR case kept the bare
+        value type, so the attribute was dropped at the TYPE layer and every
+        site downstream inherited the loss: the declaration emitted
+        ``error_type error;``, and ``ALLOCATE``/``DEALLOCATE``/``ALLOCATED``
+        emitted ``.resize()``/``.deallocate()``/``f2c::allocated(...)``
+        against a type that has none of them.  Selecting the descriptor HERE,
+        where the declaration's type is decided once for every consumer, is
+        what keeps the declaration and its uses from describing different
+        objects.
+
+        Two owning descriptors, one per family, and the choice is the same
+        one a CHARACTER already makes elsewhere in this pipeline:
+
+        * a deferred-length CHARACTER ALLOCATABLE (``character(:),
+          allocatable``) is the compiler-layout scalar descriptor
+          (``f2c::fortran_char``) — the object a native Fortran module
+          defines for that declaration, which is what makes the mixed
+          build's two sides agree on the symbol's layout;
+        * every other scalar ALLOCATABLE is ``f2c::scalar_ptr<T>`` — the
+          owning descriptor of the element type.
+
+        Scalar only.  An array ALLOCATABLE is already owned by its array
+        wrap (``f2c::arr`` / the descriptor mirror), so wrapping it again
+        would put an array container behind a scalar descriptor.
+        """
+        from src.abi.types import type_to_string
+        # Iterate EVERY scope, not the merged ``gs.items()`` view: a dummy
+        # declared in several units under one name (RAISE / IS_RAISED / CLEAR
+        # all naming their dummy ``error``) collapses to a single symbol in
+        # the merged view, so only one of them was rewritten and the others
+        # kept the bare value type — the declaration and the body then
+        # described different objects in the very units that asked for a
+        # descriptor.  Same per-scope convention as ``_set_cpp_names``.
+        for _unit, vname, sym in gs.items_each_scope():
+            if (not sym.is_allocatable or sym.is_array
+                    or sym.is_cray_pointee or sym.is_f90_pointer):
+                # ``is_f90_pointer`` objects were already wrapped by
+                # ``_wrap_f90_pointer_types`` above — wrapping again here
+                # would nest a descriptor inside a descriptor.
+                continue
+            if sym.cpp_type is None:
+                continue
+            if isinstance(sym.cpp_type, CppStringType):
+                # Deferred-length CHARACTER: the deferred marker IS the
+                # allocatable-ness (CHARACTER(LEN=:) is legal only with
+                # ALLOCATABLE or POINTER), so mark the type rather than
+                # keeping a second list of names here — type_to_string then
+                # renders the descriptor, and CharLenResolutionPass can ask
+                # the type which objects own their storage.
+                if sym.cpp_type.deferred and not sym.cpp_type.allocatable:
+                    sym.cpp_type = CppStringType(
+                        length=sym.cpp_type.length, deferred=True,
+                        allocatable=True)
+                continue
+            sym.cpp_type = CppTemplateType(
+                kind=KIND_SCALAR_PTR,
+                name=scalar_ptr_type_name(type_to_string(sym.cpp_type)),
+                element_type=sym.cpp_type)
 
     def _sync_module_var_types(self, gs: ScopedSymbolTable,
                                ctx: PassContext) -> None:
@@ -562,6 +636,7 @@ class DeclResolutionPass(Pass):
         self._wrap_untyped_arrays(gs, ctx)
         self._wrap_cray_pointee_types(gs, ctx)
         self._wrap_f90_pointer_types(gs)
+        self._wrap_scalar_allocatable_types(gs)
         # ModuleUsePass snapshotted module-variable types before this pass
         # resolved the authoritative array layout — refresh the snapshots so
         # lowering (which reads ``module_vars`` to emit module globals) sees

@@ -31,6 +31,7 @@ from src.cpp_ir.cpp_types import (
     is_zero_fillable_local_element_type,
 )
 from src.type_mapping import ARR_TEMPLATE
+from src.hir.owning import owning_descriptor_type
 from src.hir.nodes import (
     HirExpr, HirAssignment, HirCall, HirIf, HirDoLoop, HirGoto,
     HirReturn, HirStop, HirContinue, HirDeclaration, HirIoStmt,
@@ -1180,7 +1181,13 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
         val = lower_expr(stmt.value, ctx)
         tgt_expr = lower_expr(tgt.target, ctx)
         if val is not None and tgt_expr is not None:
-            base = f"{tgt_expr.render()}.{tgt.name}"
+            # Base spelled with the access operator the target's OWN kind
+            # calls for: a component of a scalar POINTER/ALLOCATABLE is
+            # reached through its descriptor (``e%arr(1:3) = x`` is
+            # ``e->arr({1, 3}) = x``).  ``.`` is a compile error against
+            # ``f2c::scalar_ptr<T>``.  Same HIR flag as the read paths.
+            _base_op = "->" if getattr(tgt, 'via_pointer', False) else "."
+            base = f"{tgt_expr.render()}{_base_op}{tgt.name}"
             member_lo_s = lo.render() if hasattr(lo, 'render') else str(lo)
             member_hi_s = hi.render() if hasattr(hi, 'render') else str(hi)
             # CHARACTER SCALAR member: o%c(lo:hi) = rhs is a Fortran
@@ -4742,6 +4749,18 @@ def _decl_resolve_cpp_type(vname: str, sym: Any, ctx: LowerContext) -> tuple:
                 and not is_void_cpp_type(gs_sym.cpp_type)
                 and isinstance(gs_sym.cpp_type, CppTemplateType)):
             cpp_type = gs_sym.cpp_type
+        # A scalar POINTER or ALLOCATABLE: the symbol table's type is the
+        # DESCRIPTOR that owns the object's storage, while this declaration
+        # carries the ELEMENT type (``type(error_type), allocatable :: err``
+        # describes ``error_type``).  Preferring the element here declared a
+        # bare value and then let the body's ALLOCATE/ALLOCATED/``%`` uses
+        # address a descriptor that was never declared — the predicate is
+        # the shared authority (src/hir/owning.py), so this site cannot
+        # answer it differently from the dummy-argument path.
+        else:
+            _owning = owning_descriptor_type(gs_sym)
+            if _owning is not None and not is_void_cpp_type(_owning):
+                cpp_type = _owning
     if is_void_cpp_type(cpp_type):
         gs_sym = ctx.global_symbols.get(vname)
         if gs_sym and not is_void_cpp_type(gs_sym.cpp_type):

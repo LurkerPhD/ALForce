@@ -1,15 +1,37 @@
 // ═══════════════════════════════════════════════════════════════
-// alforce runtime — Fortran F90 POINTER scalar wrapper
+// alforce runtime — Fortran scalar descriptor (POINTER / ALLOCATABLE)
 //
-//   Fortran:  real, pointer :: p
+//   Fortran:  real, pointer :: p          real, allocatable :: e
 //   p => target       → p points to target's value
 //   write(*,*) p      → prints the value that p points to
 //   nullify(p)        → disassociates p
 //   associated(p)     → checks if p is associated
+//   allocate(e)       → e owns one element          → e.resize()
+//   deallocate(e)     → releases it                 → e.deallocate()
+//   allocated(e)      → checks it                   → allocated(e)
+//   e = value         → assigns the target (allocating it when unallocated)
 //
-// The key design choice: implicit conversion to T& allows
-// transparent use in value contexts (write, assignment RHS),
-// while operator=(T*) handles Fortran pointer assignment.
+// One type serves both attributes because that is what the Fortran they
+// come from has in common: a scalar descriptor holding (at most) one
+// element, which the declaration's attribute decides how you may move.
+// gfortran agrees structurally — both lower to a single pointer in the
+// procedure ABI (``real, pointer :: p`` → ``real*& p``,
+// ``type(t), allocatable :: e`` → ``struct t*& e``; verified with
+// ``gfortran -fdump-tree-original``), so a descriptor passed by address
+// is the object the native side defines.
+//
+// The key design choices:
+//   * implicit conversion to T& keeps value contexts (write, arithmetic,
+//     passing to a non-descriptor dummy) written the way Fortran wrote
+//     them, without the caller naming the pointee;
+//   * ``operator=(T*)`` is Fortran pointer assignment (``p => target``);
+//   * ``operator=(const T&)`` is intrinsic assignment to the target, and
+//     ALLOCATES an unallocated descriptor — F2018 10.2.1.3, the standard
+//     rule that made ``allocated(e)`` true after a bare ``e = 5``;
+//   * ``operator->`` reaches a derived type's component.  It cannot be
+//     left to the implicit conversion: C++ looks a member up in the
+//     object's own type FIRST, so ``e%stat`` spelled ``e.stat`` fails to
+//     compile ("no member named 'stat'") rather than converting.
 // ═══════════════════════════════════════════════════════════════
 #pragma once
 #include <cstddef>
@@ -28,17 +50,86 @@ struct scalar_ptr {
     scalar_ptr& operator=(T* p) { ptr_ = p; return *this; }
     scalar_ptr& operator=(std::nullptr_t) { ptr_ = nullptr; return *this; }
 
+    // Intrinsic assignment to the target: e = value.  An unallocated
+    // descriptor is allocated by the assignment (F2018 10.2.1.3 — the
+    // standard's rule for an allocatable variable, which is why
+    // ``allocated(e)`` is true after a bare assignment).  A disassociated
+    // POINTER assigned this way is illegal Fortran; the allocation is
+    // defined behaviour rather than a null dereference, so the illegal
+    // program fails visibly instead of corrupting memory.
+    scalar_ptr& operator=(const T& v) {
+        if (ptr_) *ptr_ = v; else ptr_ = new T(v);
+        return *this;
+    }
+
+    // Descriptor-to-descriptor assignment: ``b = a`` between two scalar
+    // ALLOCATABLE/POINTER objects copies the POINTEE (Fortran intrinsic
+    // assignment), never the pointer — sharing storage is what ``b => a``
+    // means, and that is a different statement.  This overload must be
+    // declared explicitly: without it ``b = a`` is ambiguous-with-the-wrong-
+    // winner, because the copy-assignment the compiler would generate hides
+    // behind ``operator=(const T&)``, which the implicit ``operator T&()``
+    // makes viable for a ``scalar_ptr`` argument — so ``b`` bound to
+    // ``a``'s POINTEE by reference and the two descriptors tracked one
+    // object (measured: ``b`` changed when ``a`` was reassigned, where
+    // gfortran keeps them independent).  An unallocated destination is
+    // allocated by the copy, exactly as in the value overload above.
+    scalar_ptr& operator=(const scalar_ptr& rhs) {
+        if (this == &rhs) return *this;
+        if (!rhs.ptr_) { delete ptr_; ptr_ = nullptr; return *this; }
+        if (ptr_) *ptr_ = *rhs.ptr_; else ptr_ = new T(*rhs.ptr_);
+        return *this;
+    }
+
     // Auto-dereference in value context: write(*,*) p  →  reads *p
     operator T&() { return *ptr_; }
     operator const T&() const { return *ptr_; }
+
+    // Component access: e%stat → e->stat.  The result is the pointee
+    // itself, so a further ``%``/subscript/assignment on it behaves
+    // exactly as it would on the target.
+    T* operator->() { return ptr_; }
+    const T* operator->() const { return ptr_; }
 
     // Explicit data() for runtime functions that need the raw pointer
     T* data() { return ptr_; }
     const T* data() const { return ptr_; }
 
+    // ALLOCATE(e) — the descriptor owns one element.  Re-allocating an
+    // already-allocated descriptor replaces the storage (Fortran would
+    // raise a runtime error; keeping the descriptor consistent and
+    // leak-free beats aborting a converted program — the same choice
+    // fortran_char::resize documents).
+    //
+    // The new element is built BEFORE the old one is released: for a
+    // derived type whose default constructor can throw, ``delete`` then
+    // ``new`` would leave ``ptr_`` pointing at freed storage, and the next
+    // ``deallocate()`` would free it a second time.
+    void resize() {
+        T* fresh = new T();
+        delete ptr_;
+        ptr_ = fresh;
+    }
+
+    // DEALLOCATE(e) — release the target and return to the unallocated
+    // state, which is what makes ``allocated(e)`` false afterwards.
+    void deallocate() { delete ptr_; ptr_ = nullptr; }
+
+    // NULLIFY(p) — disassociate without releasing anything, so a pointer
+    // that was bound to someone else's storage (``p => t``) never frees
+    // it.
+    void nullify() { ptr_ = nullptr; }
+
     // Comparison with nullptr (for NULLIFY checks)
     bool operator==(std::nullptr_t) const { return ptr_ == nullptr; }
     bool operator!=(std::nullptr_t) const { return ptr_ != nullptr; }
 };
+
+// ``scalar_ptr`` IS an ABI descriptor: its whole value is the object the
+// native Fortran side defines for a scalar POINTER/ALLOCATABLE, so it must
+// cross the ABI by ADDRESS.  ``data()`` is the descriptor's FIELD, which is
+// why ``f2c_arg`` must not unwrap it (common.h's ``is_abi_descriptor``).
+template <typename T>
+struct is_abi_descriptor<scalar_ptr<T>> : std::true_type {};
 
 } // namespace f2c

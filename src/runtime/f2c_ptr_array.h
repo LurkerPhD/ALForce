@@ -26,6 +26,11 @@ template<typename T>
 struct ptr_array {
     T* data_ = nullptr;
     std::size_t size_ = 0;
+    bool owns_ = false;   // true only when ``resize`` allocated the storage.
+                          // ``data_`` may point at someone else's storage
+                          // (``p => t`` / ``p => arr``), and freeing that is
+                          // the very bug the explicit-DEALLOCATE rule
+                          // exists to prevent.
 
     ptr_array() = default;
     ptr_array(T* data, std::size_t sz) : data_(data), size_(sz) {}
@@ -84,9 +89,10 @@ struct ptr_array {
 
     // Fortran array constructor assignment: p = {1.0, 2.0, 3.0}
     ptr_array& operator=(std::initializer_list<T> il) {
-        delete[] data_;
+        if (owns_) delete[] data_;
         size_ = il.size();
         data_ = new (std::nothrow) T[size_]();
+        owns_ = data_ != nullptr;
         if (data_) {
             std::copy(il.begin(), il.end(), data_);
         }
@@ -97,37 +103,48 @@ struct ptr_array {
     void assign(T* first, T* last) {
         data_ = first;
         size_ = last - first;
+        owns_ = false;
     }
 
     // Alias count elements (compatibility with codegen fallback)
     void assign(std::size_t count, const T& val) {
         data_ = nullptr;
         size_ = count;
+        owns_ = false;
     }
 
     // ALLOCATE: allocate heap memory (mimics Fortran ALLOCATE)
     void resize(std::size_t n) {
+        if (owns_) delete[] data_;
         data_ = new (std::nothrow) T[n]();
         size_ = data_ ? n : 0;
+        owns_ = data_ != nullptr;
     }
 
     // Reset to disassociated state (no ownership to release — see deallocate)
     void clear() {
         data_ = nullptr;
         size_ = 0;
+        owns_ = false;
     }
 
-    // Fortran DEALLOCATE
+    // Fortran DEALLOCATE — frees only what ``resize`` allocated.  A pointer
+    // bound to someone else's storage (``p => t``) disassociates without
+    // releasing it: freeing a target the program did not allocate is the
+    // illegal program Fortran's own rule excludes, and doing it here would
+    // corrupt the heap instead of failing visibly.
     void deallocate() {
-        delete[] data_;
+        if (owns_) delete[] data_;
         data_ = nullptr;
         size_ = 0;
+        owns_ = false;
     }
 
     // Fortran F90 pointer assignment: p => target  →  p.bind_to(target)
     void bind_to(T& target) {
         data_ = &target;
         size_ = 1;
+        owns_ = false;
     }
 
     // Fortran array pointer to array: p => arr  →  p.bind_to(arr)
@@ -135,6 +152,7 @@ struct ptr_array {
     void bind_to(arr<T, N>& target) {
         data_ = target.data();
         size_ = static_cast<std::size_t>(target.capacity());
+        owns_ = false;
     }
 
     // Fortran array pointer to slice: p => arr(lo:hi)  →  p.bind_slice(arr, {lo, hi})
@@ -148,6 +166,7 @@ struct ptr_array {
             int hi = *it;
             data_ = arr.data() + (lo - 1);  // Fortran is 1-based
             size_ = static_cast<std::size_t>(hi - lo + 1);
+            owns_ = false;
         }
     }
 
@@ -158,6 +177,7 @@ struct ptr_array {
     void nullify() {
         data_ = nullptr;
         size_ = 0;
+        owns_ = false;
     }
 
     // Fortran array slice view: p(2:4) → p.slice({2, 4}) returns slice_view.

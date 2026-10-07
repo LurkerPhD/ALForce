@@ -1,0 +1,4 @@
+# Both files are converted; the constants of params_mod are used from a
+# different translation unit.
+params_mod.f90
+user.f90

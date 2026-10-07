@@ -55,6 +55,21 @@ inline typename std::decay<A>::type sign(A a, B b) {
     return bv >= 0 ? static_cast<T>(std::abs(av)) : -static_cast<T>(std::abs(av));
 }
 
+// ── MERGE(tsource, fsource, mask) — pick one of two values ────
+//
+// F2018 16.9.113: the result is TSOURCE when MASK is true, FSOURCE
+// otherwise, and its type/kind is that of TSOURCE and FSOURCE (which
+// must agree).  Both source arguments therefore share ONE template
+// parameter, so a call whose two sources disagree fails to deduce
+// rather than silently converting — which is what the standard says.
+// The template covers every element type the transpiler emits,
+// including the string types: MERGE is used on CHARACTER sources as
+// well as numeric ones, and both are plain values here.
+template<typename T>
+inline T merge(const T& tsource, const T& fsource, f2c_l4 mask) {
+    return mask ? tsource : fsource;
+}
+
 // ── DIM(a, b) — positive difference max(a-b, 0) ───────────────
 
 inline f2c_r4    dim_real  (f2c_r4 a, f2c_r4 b)     { return a > b ? a - b : 0.0f; }

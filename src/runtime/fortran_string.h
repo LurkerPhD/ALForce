@@ -2689,4 +2689,20 @@ inline std::string operator+(const A& a, const B& b) {
     std::string lhs = _concat_operand(a);
     return lhs + _concat_operand(b);
 }
+
+// ── MERGE(tsource, fsource, mask) on CHARACTER sources ────────
+//
+// F2018 16.9.113: the result is the chosen source, padded to the common
+// length — and the standard requires both sources to have that same
+// length, so a conforming program needs no padding here.  The numeric
+// template in ``intrinsics.h`` cannot serve: its two parameters share one
+// template argument, and the CHARACTER spellings the lowering emits for
+// the sources differ (`const char*` for a literal, ``fstring<N>`` for a
+// variable), so deduction fails.  This non-template overload is then the
+// only viable candidate and yields the ``std::string`` the surrounding
+// concatenation works in.
+inline std::string merge(const char* tsource, const char* fsource,
+                         f2c_l4 mask) {
+    return mask ? std::string(tsource) : std::string(fsource);
+}
 } // namespace f2c

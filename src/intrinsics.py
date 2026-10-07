@@ -130,6 +130,16 @@ FORTRAN_INTRINSIC_TO_C = {
     "DIM":    "f2c::dim_real",
     "IDIM":   "f2c::dim_int",
     "DDIM":   "f2c::dim_double",
+    # MERGE(tsource, fsource, mask) is elemental and generic over the SOURCE
+    # arguments — its result type is theirs, not a fixed one — so one runtime
+    # template serves every type, CHARACTER included.  Omitting it left MERGE
+    # as an ordinary procedure call: the two CallABIClassifier passes then
+    # synthesised a forward declaration per call shape and the first shape to
+    # be seen won the name — the corpus's `merge("T","F",mask)` declared
+    # `merge_(void*,void*,void*,void*,void*)` (three actuals plus two hidden
+    # CHARACTER lengths), and the integer `merge(a, b, mask)` three lines away
+    # no longer type-checked against it.
+    "MERGE":  "f2c::merge",
     "MAX":    "f2c::max_double",
     "MAX0":   "f2c::max0",
     "MAX1":   "f2c::max1",

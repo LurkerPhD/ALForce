@@ -46,6 +46,7 @@ dressed up as a fact.
 from __future__ import annotations
 
 import json
+import os
 import shlex
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -694,11 +695,38 @@ def to_cpp(proto: Protocol, pair: str, cfg: Deployment) -> Mapping:
     stems are what pair the two protocols up, and that pairing is what makes
     a state table mean anything: `select()` chooses a FORM of a stem, so a
     protocol with one form per stem cannot be switched at all.
+
+    ONE CONVERTED UNIT PER STEM, even when the Fortran side holds several.
+    A build may compile one source more than once — PIC for a shared library
+    and plain for a static one — and those units keep their own objects on
+    the Fortran side; but the C++ side names an object after its SOURCE, so
+    every unit of a stem converts to the same ``.cpp`` and the same object.
+    Emitting one entry per Fortran unit would state two units for one object,
+    which is a build system's duplicate-rule error and a protocol that
+    refuses itself (`Protocol.problems`).
+
+    WHICH build survives is read from the protocol, not guessed: the SHARED
+    products' ``object_ids`` name the unit they link, and only the
+    position-independent build of a source may go into a shared library
+    (linking a plain object into one is ``relocation R_X86_64_PC32 ... can
+    not be used when making a shared object``).  A unit a shared product
+    links is therefore the one kept, and every other build of that stem is
+    reported in ``notes`` — a dropped unit is a fact about the conversion,
+    not something to discover later as a link error.
     """
     table = _pair(pair)
     compilation: list[CompileEntry] = []
     dropped: list[str] = []
     notes: list[str] = []
+    #: The objects this protocol's SHARED products link, as their entries
+    #: spell them.  A stem whose units all convert to one object keeps the
+    #: build one of these names (see the note above).  Normalised, because a
+    #: protocol's spelling of a path and an entry's reach the same file by
+    #: different routes and must compare EQUAL.
+    shared_objects = {os.path.normpath(ident) for p in proto.products
+                      if p.shared for ident in (p.object_ids or ())}
+    #: Converted object identity -> the index in `compilation` holding it.
+    placed: dict[str, int] = {}
 
     for entry in proto.compilation:
         if entry.language not in ('', 'fortran'):
@@ -716,7 +744,7 @@ def to_cpp(proto: Protocol, pair: str, cfg: Deployment) -> Mapping:
             extra_defines=_defines_of(entry.preprocess))
         dropped.extend(dropped_here)
 
-        compilation.append(replace(
+        converted = replace(
             entry,
             directory=in_tree_space(entry.directory, cfg),
             command=in_tree_space(command, cfg),
@@ -734,7 +762,24 @@ def to_cpp(proto: Protocol, pair: str, cfg: Deployment) -> Mapping:
             # preprocess step to carry defines.  The mapping re-spells them
             # into the C++ command's flag set instead.
             preprocess='',
-        ))
+        )
+        key = converted.object_identity()
+        at = placed.get(key) if key else None
+        if at is None:
+            if key:
+                placed[key] = len(compilation)
+            compilation.append(converted)
+            continue
+        if (entry.object_identity() in shared_objects
+                and compilation[at].object_identity() not in shared_objects):
+            compilation[at] = converted
+            notes.append(f'{entry.stem}: the unit a shared product links '
+                         f'replaces the build it was first converted from; '
+                         f'the C++ side has one object per source')
+        else:
+            notes.append(
+                f'{entry.stem}: another build of this source converts to the '
+                f'same object ({cpp_output}) and is dropped')
 
     products = [
         replace(p,
@@ -783,12 +828,20 @@ def merge_variants(fortran: Protocol, cpp: Protocol) -> Protocol:
     taking them from one side keeps this a pairing rather than a merge that
     could invent a third answer.
 
-    EVERY field that carries a fact about the corpus travels through here.
+    Every field that carries a fact about the corpus travels through here.
     A field this drops is not "handled elsewhere" — it is GONE for every
     consumer of the merged protocol, which is the generator.  Measured:
     ``own_roots`` and ``tests`` were both left behind, so the scope was
     silently the whole corpus again and the generated build registered no
     tests, with neither failure naming this function.
+
+    ``build`` is the third instance of the same lesson and was still being
+    dropped: it carries the module and include DIRECTORIES the units'
+    ``-J``/``-I`` flags name, and the generator creates the ones under its
+    own tree because a module directory is where the compiler WRITES and
+    nothing else makes it.  Without it a replayed build dies with
+    ``Cannot open module file '.../x.mod0' for writing`` — a failure naming
+    neither this function nor the flag.
     """
     return Protocol(
         compilation=[*fortran.compilation, *cpp.compilation],
@@ -797,5 +850,6 @@ def merge_variants(fortran: Protocol, cpp: Protocol) -> Protocol:
         own_roots=tuple(fortran.own_roots),
         tests=list(fortran.tests),
         support_files=list(fortran.support_files),
+        build=dict(fortran.build),
         comment=fortran.comment,
     )

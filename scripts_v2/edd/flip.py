@@ -30,11 +30,26 @@ class ClosureWarning(UserWarning):
     """A state entry that the module graph cannot honour was demoted."""
 
 
-def variants_of(protocol: Protocol) -> dict[str, dict[str, CompileEntry]]:
-    """``{stem: {language: entry}}`` — the two forms of a unit, if it has two."""
-    out: dict[str, dict[str, CompileEntry]] = {}
+def variants_of(protocol: Protocol) -> dict[str, dict[str, list[CompileEntry]]]:
+    """``{stem: {language: [entry, ...]}}`` — the forms of a unit.
+
+    A LIST per form, not one entry: a stem may hold SEVERAL units of one
+    language.  A source the build compiles twice with different flags is two
+    translation units with two objects — the build's own first shape of this
+    is PIC for a shared library against the plain build for a static one
+    (measured on a corpus that builds ``lib.a`` and ``lib.so`` from one
+    tree).  Keeping one entry per (stem, language) drops the other, and the
+    build generated from the selection then links an object nothing makes
+    (``ar: .../x.c.o: No such file or directory``).
+
+    The state table still speaks PER STEM, because a conversion decision is
+    about a unit, not about one of its builds: every entry of the chosen
+    language takes the state.
+    """
+    out: dict[str, dict[str, list[CompileEntry]]] = {}
     for e in protocol.compilation:
-        out.setdefault(e.stem, {})[e.language or 'fortran'] = e
+        out.setdefault(e.stem, {}).setdefault(e.language or 'fortran',
+                                              []).append(e)
     return out
 
 
@@ -127,9 +142,10 @@ def reconcile_state(protocol: Protocol, state: dict[str, str],
     by_stem = variants_of(protocol)
     provider: dict[str, str] = {}
     for stem, forms in by_stem.items():
-        for entry in forms.values():
-            for mod in entry.provides:
-                provider.setdefault(mod.lower(), stem)
+        for entries in forms.values():
+            for entry in entries:
+                for mod in entry.provides:
+                    provider.setdefault(mod.lower(), stem)
     for _ in range(len(by_stem) + 1):
         from_state = _state_for_stems(out, by_stem)
         converted = {s for s in by_stem
@@ -138,11 +154,12 @@ def reconcile_state(protocol: Protocol, state: dict[str, str],
         for stem, forms in by_stem.items():
             if stem in converted:
                 continue                       # it stays Fortran; the victim
-            for entry in forms.values():
-                for mod in entry.uses:
-                    owner = provider.get(mod.lower())
-                    if owner is not None and owner in converted:
-                        offenders.append(owner)
+            for entries in forms.values():
+                for entry in entries:
+                    for mod in entry.uses:
+                        owner = provider.get(mod.lower())
+                        if owner is not None and owner in converted:
+                            offenders.append(owner)
         if not offenders:
             break
         for stem in offenders:
@@ -197,10 +214,10 @@ def select(protocol: Protocol, state: dict[str, str],
     for stem, forms in by_stem.items():
         named = stem in from_state
         want = 'cpp' if from_state.get(stem) in CONVERTED_STATES else default
-        entry = forms.get(want)
-        if entry is None:
+        entries = forms.get(want)
+        if entries is None:
             if not named and len(forms) == 1:
-                chosen.append(next(iter(forms.values())))
+                chosen.extend(next(iter(forms.values())))
                 continue
             other = 'fortran' if want == 'cpp' else 'cpp'
             alt = forms.get(other)
@@ -209,9 +226,13 @@ def select(protocol: Protocol, state: dict[str, str],
             missing.append(
                 f'{stem}: the state wants {want} and the protocol has only '
                 f'{other}')
-            chosen.append(alt)
+            chosen.extend(alt)
             continue
-        chosen.append(entry)
+        # EVERY unit of the chosen form, not one: a stem may hold several
+        # (one source built with two flag sets is two units and two objects),
+        # and the build generated from this selection must compile all of
+        # them or a product ends up naming an object nothing makes.
+        chosen.extend(entries)
     return Selection(entries=chosen, missing=missing)
 
 
@@ -234,11 +255,12 @@ def closure_violations(protocol: Protocol, state: dict[str, str]) -> list[str]:
     for stem in by_stem:
         if stem in converted:
             continue
-        for e in by_stem[stem].values():
-            for mod in e.uses:
-                owner = provider.get(mod.lower())
-                if owner is not None and owner in converted:
-                    out.append(
-                        f'{stem} (Fortran) uses module {mod!r}, provided by '
-                        f'{owner}, which is converted in this state')
+        for entries in by_stem[stem].values():
+            for e in entries:
+                for mod in e.uses:
+                    owner = provider.get(mod.lower())
+                    if owner is not None and owner in converted:
+                        out.append(
+                            f'{stem} (Fortran) uses module {mod!r}, provided '
+                            f'by {owner}, which is converted in this state')
     return out

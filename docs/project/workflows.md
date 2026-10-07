@@ -6,8 +6,8 @@
 > **代码**: `scripts_v2/tdd_loop.py`, `scripts_v2/edd_loop.py`,
 > `scripts_v2/find_bad_apples.py`, 以及它们共同依赖的 `scripts_v2/edd/` 包。
 >
-> **总览**: [`../architecture.md`](../architecture.md) · 单条 EDD 概览见
-> [`edd-loop-workflow.md`](edd-loop-workflow.md)（v1 语义, 仅 EDD 一条线）。
+> **总览**: [`../architecture/README.md`](../architecture/README.md) · EDD 状态机与 CLI 见
+> [`../engine/edd-loop.md`](../engine/edd-loop.md)。
 
 ---
 
@@ -279,23 +279,25 @@ commit_gap_variant →  git commit "gap: <entry_id> — discriminating variant"
 ### 3.1 主流程伪代码
 
 ```text
-输入: --config/-c <JSON>  (默认 f2c_nastran95.json)
+输入: start (位置参数, 四选一: resume|reset|retry|allcpp)
+      --config/-c <JSON>  (默认 f2c_nastran95.json)
       --fresh   (wipe 目标目录)
-      --reset   (所有 stem → TODO)
-      --resume  (从保存状态继续)
-      --retry   (非 PASS → TODO 再继续; 隐含 --resume)
+      start=resume  (从保存的 f2c_state.json 继续)
+      start=reset   (所有 stem → TODO, 从头转)
+      start=retry   (非 PASS stem → TODO 再继续)
+      start=allcpp  (假定全 stem 已转, 只做纯 C++ 回归基线)
       -k/--keep-going (失败后继续)
       --fix     (FAIL/DIFF/TIMEOUT 时自动修复单 stem)
       --agent <profile>
       -i/--incremental (保留 .o)
-      -s clean|overwrite|rotate (构建策略, 默认 overwrite)
-      -j N, -m debug|release (默认 debug)
+      -s/--strategy clean|overwrite|rotate (默认 overwrite)
+      -m/--mode debug|release (默认 debug)
       --advance N (处理 N 个 stem; -1=不限)
 
 cfg = load_config(config)
 log.install_tee(target_dir/edd_loop.log)
 if --fresh:  wipe target_dir
-if --retry:  resume = True
+args.resume/reset/retry/all_cpp = (start == ...)   # 位置参数派生布尔
 ctx = EddContext(cfg, args)
 sig = run_flow(ctx, edd_flow(ctx))
 if sig == ABORT: 退出码 1
@@ -306,7 +308,6 @@ if sig == ABORT: 退出码 1
 ```text
 edd_git_critical        # --fix 时关键路径(如 src/)有未提交改动 → ABORT；无 --fix 仅告警
 edd_prepare             # 清空日志目录、清理过期的 build_test_v2 构建目录
-edd_setup_sources       # 源目录缺失时执行配置里的 setup_script
 edd_ensure_candidates   # cpp_candidates 缺失时自动重跑 f2c 转换管线
 edd_load_state          # 读 f2c_state.json; --reset/--retry 在此应用;
                         #   构建 MODULE/USE 依赖索引, 发现新 stem 后重建
@@ -327,7 +328,7 @@ edd_summary             # 汇总 PASS/FAIL 数量
 
 ```text
 ┌───────────────────────────────────────────────────────────────┐
-│  edd_git_critical → edd_prepare → edd_setup_sources            │
+│  edd_git_critical → edd_prepare                                 │
 │  → edd_ensure_candidates → edd_load_state → edd_ensure_origin  │
 └───────────────────────────────┬───────────────────────────────┘
                                 │

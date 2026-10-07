@@ -39,7 +39,7 @@ MYSTRAN_FORT_BASELINE = 41.393 s
 时间不计入,其他进程抢核也不计入,因此对负载免疫。
 
 > **格式未变,所以历史标杆数字仍可比。** 这行由
-> `alcorpora.verify.suite` 的渲染器打印,与它取代的
+> `scripts_v2/edd/bench_suite.py` 的渲染器打印,与它取代的
 > `benchmark_mystran.py` 逐字符同格式 —— 替换的是产生它的程序,不是这行本身。
 
 **唯一合法命令(只跑纯 Fortran 侧 —— 标杆只由它定义):**

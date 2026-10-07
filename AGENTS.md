@@ -388,10 +388,10 @@ If the `kb_rag` MCP service is unavailable (connection failure), you must explic
 
 | Layer             | Doc                                               | Content                                                        |
 | ----------------- | ------------------------------------------------- | -------------------------------------------------------------- |
-| **Top**     | [`docs/architecture.md`](docs/architecture.md)   | Pipeline, source tree, test system                             |
-|                   | [`docs/compatibility.md`](docs/compatibility.md) | ABI, compiler differences, type system                         |
-| **Mid**     | [`docs/codegen.md`](docs/codegen.md)             | Code generation conventions                                    |
-| **Tools**   | [`docs/scripts.md`](docs/scripts.md)             | Script flag/usage reference (test, tdd, edd, build, benchmark) |
+| **Top**     | [`docs/architecture/README.md`](docs/architecture/README.md)   | Pipeline, source tree, test system                             |
+|                   | [`docs/reference/compatibility.md`](docs/reference/compatibility.md) | ABI, compiler differences, type system                         |
+| **Mid**     | [`docs/reference/codegen.md`](docs/reference/codegen.md)             | Code generation conventions                                    |
+| **Tools**   | [`docs/reference/scripts.md`](docs/reference/scripts.md)             | Script flag/usage reference (test, tdd, edd, build, benchmark) |
 | **Bottom**  | [`docs/syntax/`](docs/syntax/)                   | Fortran syntax → C++ mappings (grouped by feature)            |
 | **Project** | [`docs/project/`](docs/project/)                 | NASTRAN-95 build, edd loop workflow                            |
 | **Ref**     | [`docs/reference/`](docs/reference/)             | Quick reference, common pitfalls, **MYSTRAN / LAPACK perf baselines + rules** (`mystran-perf-baseline.md`, `lapack-perf-baseline.md`) |
@@ -472,14 +472,14 @@ Bypassing this sequence produces untested, non-general fixes.
 ### Templates in `config.json`
 
 `config.json` encodes the EDD flow (prompt templates + agent profiles).
-Full key table and `--agent` semantics → [`docs/scripts.md`](docs/scripts.md#configjson-templates).
+Full key table and `--agent` semantics → [`docs/reference/scripts.md`](docs/reference/scripts.md#configjson-templates).
 
 ## 🛠 Script Reference — DO NOT REIMPLEMENT
 
 **Never write ad-hoc build/run scripts.** Use these existing tools; they handle edge cases, flag combinations, and error recovery correctly.
 **Testing rule (hard):** Never write a self-made script to run tests (batch convert/compile/diff loops are forbidden). All test verification — single test or subset — MUST go through `python3 scripts_v2/test.py` (use `--filter` / positional names / `--fc` / `-i` to scope it). Manual compile-and-run of generated code is allowed only as an intermediate diagnostic, never as the regression gate.
 
-Full usage & flags for every script → [`docs/scripts.md`](docs/scripts.md).
+Full usage & flags for every script → [`docs/reference/scripts.md`](docs/reference/scripts.md).
 
 ### Archiving the complete state of a version
 
@@ -1004,13 +1004,13 @@ pass pipeline — never bypass the existing lowering structure. Not yet implemen
 |------|---------|
 | [`README.md`](README.md) | Project overview, quick start, feature summary |
 | [`ROADMAP.md`](ROADMAP.md) | O1 optimization pipeline plan |
-| [`docs/architecture.md`](docs/architecture.md) | Pipeline, source tree, AST node reference, test system |
+| [`docs/architecture/README.md`](docs/architecture/README.md) | Pipeline, source tree, AST node reference, test system |
 | [`docs/project/workflows.md`](docs/project/workflows.md) | TDD / EDD / find_bad_apples 三套流水线的伪代码 + 流程图 |
-| [`docs/codegen.md`](docs/codegen.md) | Code generation conventions |
-| [`docs/compatibility.md`](docs/compatibility.md) | ABI compatibility, compiler differences |
+| [`docs/reference/codegen.md`](docs/reference/codegen.md) | Code generation conventions |
+| [`docs/reference/compatibility.md`](docs/reference/compatibility.md) | ABI compatibility, compiler differences |
 | [`docs/syntax/`](docs/syntax/) | Per-feature Fortran→C++ mapping documentation |
 | [`docs/reference/pitfalls.md`](docs/reference/pitfalls.md) | Common pitfalls |
-| [`docs/scripts.md`](docs/scripts.md) | Full usage & flags for every script |
+| [`docs/reference/scripts.md`](docs/reference/scripts.md) | Full usage & flags for every script |
 | [`.github/skills/`](.github/skills/) | Skill definitions (EDD layers, code-review, convert, onboard-corpus, corpus-setup) |
 
 ---

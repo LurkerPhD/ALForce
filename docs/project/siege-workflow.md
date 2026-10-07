@@ -1,6 +1,6 @@
 # Incremental Conversion (EDD Loop) Workflow
 
-> Parent: [`../architecture.md`](../architecture.md)
+> Parent: [`../architecture.md`](../architecture/README.md)
 > Script: `scripts_v2/edd_loop.py`
 
 ## Overview

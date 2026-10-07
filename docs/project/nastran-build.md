@@ -1,6 +1,6 @@
 # NASTRAN-95 Build
 
-> Parent: [`../architecture.md`](../architecture.md)
+> Parent: [`../architecture.md`](../architecture/README.md)
 
 ## Build Modes
 
@@ -51,8 +51,8 @@ python3 -m scripts_v2.edd.bench_cli build_nastran -x <nastran_binary>
   not a pinned literal.  A case the plan cannot run is REFUSED, not skipped.
 - 19 of the cases are members of restart chains; the plan declares them
 - Compared against the origin, which the reference build produced through the
-  same plan; the volatile lines and the tolerance come from
-  `scripts_v2/util/corpus_setup/facts_nastran95.json`
+  same plan; the volatile lines and the tolerance come from the corpus's
+  declaration in `ALCorpora/benchmark/012-NASTRAN-95/verification_plan.json`
 
 ## Flag Reference
 

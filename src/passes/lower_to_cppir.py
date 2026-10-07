@@ -2825,7 +2825,7 @@ class LowerToCppIRPass(Pass):
                     type=CppFundamentalType(f2c_len_type_name(), 4),
                     is_void_ptr=False, is_assumed_char=False))
         # Fortran ABI: hidden CHARACTER lengths come after ALL visible
-        # arguments (docs/compatibility.md §3; same layout as
+        # arguments (docs/reference/compatibility.md §3; same layout as
         # unit_hir.build_unit_params and the call-site side — call_hir /
         # expr_hir append hidden_args at the end).  Keeping the lengths
         # interleaved after each CHARACTER dummy would misalign every

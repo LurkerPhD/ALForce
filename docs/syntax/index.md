@@ -3,7 +3,7 @@
 Comprehensive implementation docs for all Fortran→C++ syntax mappings.
 Each file covers lexer, parser, AST, code generation, I/O handling, intrinsics, and edge cases.
 
-> Parent docs: [`../architecture.md`](../architecture.md), [`../codegen.md`](../codegen.md), [`../compatibility.md`](../compatibility.md)
+> Parent docs: [`../architecture/README.md`](../architecture/README.md), [`../reference/codegen.md`](../reference/codegen.md), [`../reference/compatibility.md`](../reference/compatibility.md)
 > Pipeline: Lexer → Parser → Semantic Analyzer → Code Generator → Runtime
 > Source: `src/lexer/`, `src/parser/`, `src/semantic/`, `src/codegen/`
 
@@ -17,13 +17,13 @@ Each file covers lexer, parser, AST, code generation, I/O handling, intrinsics, 
 | [`types/double-precision.md`](types/double-precision.md) | 6 specs | DOUBLE PRECISION, REAL*8, D exponent |
 | [`types/derived-types.md`](types/derived-types.md) | 7 specs | STRUCTURE/RECORD, TYPE, nested types |
 | [`types/equivalence.md`](types/equivalence.md) | 1 spec | Type-punning via EQUIVALENCE |
-| [`types/init/`](types/init/) | 14 specs | Variable initialization patterns |
-| [`types/kind/`](types/kind/) | 6 specs | KIND parameter handling |
-| [`types/literals/`](types/literals/) | 13 specs | Hollerith, hex, numeric literal parsing |
-| [`types/transfer/`](types/transfer/) | 5 specs | TRANSFER intrinsic, bitwise copy |
-| [`types/byte/`](types/byte/) | 2 specs | BYTE type processing |
-| [`types/double-complex/`](types/double-complex/) | 2 specs | DOUBLE COMPLEX specifics |
-| [`types/external-type/`](types/external-type/) | 4 specs | External function return type resolution |
+| [`declarations/declaration.md`](declarations/declaration.md) | 14 specs | Variable initialization patterns |
+| [`declarations/declaration.md`](declarations/declaration.md) | 6 specs | KIND parameter handling |
+| [`types/integer.md`](types/integer.md) | 13 specs | Hollerith, hex, numeric literal parsing |
+| [`types/integer.md`](types/integer.md) | 5 specs | TRANSFER intrinsic, bitwise copy |
+| [`types/integer.md`](types/integer.md) | 2 specs | BYTE type processing |
+| [`types/complex.md`](types/complex.md) | 2 specs | DOUBLE COMPLEX specifics |
+| [`procedures/external.md`](procedures/external.md) | 4 specs | External function return type resolution |
 
 ## Declarations (90 specs absorbed)
 
@@ -62,7 +62,7 @@ Each file covers lexer, parser, AST, code generation, I/O handling, intrinsics, 
 | [`procedures/calling.md`](procedures/calling.md) | 6 specs | CALL, argument passing modes, temp lifetimes |
 | [`procedures/alternate-return.md`](procedures/alternate-return.md) | 2 specs | Alternate return (*label), RETURN n |
 | [`procedures/internal.md`](procedures/internal.md) | 6 specs | Internal procedures (CONTAINS) |
-| [`procedures/interface/`](procedures/interface/) | 4 specs | Interface blocks |
+| [`f90-features/interface.md`](f90-features/interface.md) | 4 specs | Interface blocks |
 
 ## Arrays (20 specs absorbed)
 
@@ -113,7 +113,6 @@ Each file covers lexer, parser, AST, code generation, I/O handling, intrinsics, 
 
 **Runtime headers:** `src/runtime/` — `write.h`, `read.h`, `complex.h`, `string.h`, `array.h`, `file.h`
 **Absorbed total:** ~590 of 603 specs → 43 docs in 9 categories (+ remaining raw specs in spec dirs for reference)
-| [`f90-features.md`](f90-features.md) | MODULE, INTERFACE, operator overloading, SELECT CASE, WHERE, ALLOCATABLE |
 
 ## Convention
 

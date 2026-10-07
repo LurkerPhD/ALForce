@@ -82,7 +82,7 @@ LAPACK_MASTER_CXX_B     = 124.95 s   ← origin/master 的 C++ 侧(被取代的�
 | | 指标 A(driver) | 指标 B(suite) |
 |---|---|---|
 | 是什么 | 各驱动**自己打印**的 `Total time used = X seconds`,按 `TESTING/*.out` 求和 | `ctest` 这次调用的 **user+sys**(`RUSAGE_CHILDREN` 差值) |
-| 谁产生 | `lapack_testing.py` 生成的驱动日志 | `alcorpora.verify.suite` 的 `_run_suite` |
+| 谁产生 | `lapack_testing.py` 生成的驱动日志 | `scripts_v2/edd/bench_suite.py` 的 `_run_suite` |
 | 打印在哪 | 不打印,由阅读者求和 | `Benchmark Total CPU time: X.XXXs` |
 | 历史可比性 | **与 master 时代一致**(master 的 `benchmark_lapack.py` 用同一个求和) | 新机制引入 |
 

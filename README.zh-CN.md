@@ -59,7 +59,7 @@ ALForce 不只是一个转译器,而是一条**由真实项目驱动、无需人
 
 > ✅ 四项的 C++ 转换结果均已与原 Fortran 版在**同一算例集**上做输出一致性比对（位移、应力、应变等物理量）。
 > ⚡「对锚」= 同机交替跑当前构建与 `all_pass` 锚定二进制（sha 与归档 `META` 核对一致）的三次比值；
-> MYSTRAN 的锚区间与 current 区间不重叠，即真差异约 0.8%，在 1.2 门限之内。方法见 `docs_v2/performance.md`。
+> MYSTRAN 的锚区间与 current 区间不重叠，即真差异约 0.8%，在 1.2 门限之内。方法见 `docs/performance.md`。
 > 规模为库源码行数（含注释空行，不含测试与三方子模块）。
 
 > 📚 四个工程如何被**规范化 → 增量转换 → 验证**的完整闭环见下方「三层」与流程图。
@@ -80,8 +80,8 @@ ALForce 不是"转译器 + 测试"，而是一条**自驱动的闭环**：真实
 > （draw.io 的 `.drawio` 是 XML，**不能**被 Markdown 渲染；SVG 才能。）
 
 
-> 各层内部的逐行细节见 `docs_v2/kernel/`、`docs_v2/engine/`、`docs_v2/pdd/`；
-> 完整流程图页 `docs_v2/flows.md`；`test.py run` 的双线真值链见 `docs_v2/testing.md`。
+> 各层内部的逐行细节见 `docs/kernel/`、`docs/engine/`、`docs/pdd/`；
+> 完整流程图页 `docs/flows.md`；`test.py run` 的双线真值链见 `docs/testing.md`。
 
 ---
 
@@ -160,14 +160,13 @@ Fortran 是面向科学计算的历史遗留语言，包容了大量在现代语
 - **COMMON / EQUIVALENCE 共享内存**：多个过程通过同一块内存"悄悄"共享全局状态
 - **CHARACTER 隐藏长度参数**：字符串长度随调用约定作为隐藏参数传递
 - **ENTRY 多入口**：一个子程序可以声明多个入口点，调用任意入口都从该处开始执行
-- **交替返回（`RETURN 1`）**：`CALL sub(*10, *20)` 由调用方传入语句标签，被调方通过 `RETURN n` 选择跳转到第 n 个标签
+- **函数名带空格**：固定格式下空格不参与语义，`SUBROUTINE A8 2 INT` 与 `A82INT` 是同一个名字
+- **备用返回（Alternative Return，`RETURN 1`）**：`CALL sub(*10, *20)` 由调用方传入语句标签，被调方通过 `RETURN n` 选择跳转到第 n 个标签
 - **Cray 指针、算术 IF / GOTO 跳转、SAVE 静态变量**……
 
 这些特性违反了现代语言的类型系统与调用约定，但**它们就是原始程序的真实语义**。一个只做语法翻译的转换器，要么拒绝这些写法（覆盖率断崖），要么用"看起来差不多"的方式翻译——结果数值行为与原始程序不一致，产生难以排查的 bug。
 
 ALForce 的双向 ABI 兼容在**二进制层面逐项复刻这些原始意图**：参数怎么传、符号叫什么、内存怎么排，都和 Fortran 编译器一致。转换后的 C++ 与原始 Fortran 行为逐字节一致，正确性由 ABI 设计保证，而不是靠"语义近似"碰运气。
-
-### 🆚 与竞品的区别
 
 ---
 
@@ -230,7 +229,70 @@ auto& y = *reinterpret_cast<f2c_integer*>(_f2c_common_foo_ + 4);
 
 COMMON / EQUIVALENCE 的成员顺序、偏移、对齐与列主序数组索引都按字节级映射到 C++，保证 Fortran 与 C++ 两侧读写的是**同一块内存**——这是增量替换能成立的地基。
 
-### 与竞品的区别
+---
+
+## 📋 快速开始
+
+### 环境要求
+
+- **Python** 3.8+
+- **C++ 编译器**：g++ 8+（用于编译生成的 C++）
+- **Fortran 编译器**：gfortran 或 ifort（用于验证测试）
+- **CMake** 3.14+
+
+### 基本用法
+
+> **Python 解释器**：优先用 `pypy3`（更快）。若没有 `pypy3`，换成 `python3` 或 `python`。
+
+```bash
+# 转换单个 Fortran 文件
+pypy3 scripts_v2/run_pipeline.py path/to/source.f
+
+# 转换整个目录
+pypy3 scripts_v2/run_pipeline.py src/fortran/
+
+# 步骤控制 —— 只解析，不生成
+pypy3 scripts_v2/run_pipeline.py src/ --to-step parse
+
+# 从指定步骤续跑
+pypy3 scripts_v2/run_pipeline.py --from-step analyze
+
+# 指定生成的 C++ 的整数/实数宽度
+pypy3 scripts_v2/run_pipeline.py src/ --int8 --real8
+
+# 查看流水线状态
+python3 scripts_v2/run_pipeline.py --status
+```
+
+### 运行测试
+
+```bash
+# 跑全部测试（默认：gfortran + ifort × i4 + i8）
+python3 scripts_v2/test.py run
+
+# 跑指定测试
+python3 scripts_v2/test.py run add_reals array_ops
+
+# 按名字子串过滤
+python3 scripts_v2/test.py run --filter common
+
+# 并行构建
+python3 scripts_v2/test.py run -j 16
+
+# 指定编译器：
+python3 scripts_v2/test.py run --fc ifort
+python3 scripts_v2/test.py run --fc gfortran
+
+# 指定整数宽度：
+python3 scripts_v2/test.py run -i 8
+
+# 列出测试 / 汇总已保存结果：
+python3 scripts_v2/test.py list
+python3 scripts_v2/test.py report
+
+# 跑全部配置并更新 todo_v2.yml
+python3 scripts_v2/test.py update
+```
 
 ---
 
@@ -306,6 +368,72 @@ Fortran .f → Lex → Parse → AST → [分析 Pass → 降级 Pass → 发射
 | `full_cpp_sweep.py` | **sweep** | 全 C++ 构建排查 |
 
 流程引擎采用"模块表 + 流程 = 模块组合"架构：每个动作/检查是注册的原子模块，流程就是模块的有序组合，新增流程只需增删/重排模块。
+
+---
+
+## 🏗️ 流水线阶段
+
+`discover → survey → preproc → parse → fallback → analyze → transform → generate → package`
+
+transform 阶段运行 `src/passes/pipeline_def.py` 定义的规范 Pass 流水线（`Fortran AST → HIR → CppIR → C++ 文本`）。
+
+---
+
+## 📦 运行时库
+
+生成的 C++ 依赖一组轻量的头文件式运行时：
+
+| 头文件 | 用途 |
+|--------|------|
+| `common.h` | 类型别名（`f2c_integer`、`f2c_real` 等）、平台导出宏 |
+| `fortran_string.h` | 定长 Fortran 字符串 `f2c_string<N>`、空格填充、1 基切片 |
+| `intrinsics.h` | 内建函数封装：SIGN、DIM、MOD、MODULO、NINT、AINT 等 |
+| `array.h` | 多维数组、列主序存储、1 基索引 |
+| `array_intrinsics.h` | 数组内建：SIZE、SHAPE、LBOUND、UBOUND 等 |
+| `common_manager.h` | COMMON 块内存管理 |
+| `unit_manager.h` | I/O 逻辑单元号管理 |
+| `write.h` / `stop.h` | WRITE / STOP 语句实现 |
+
+---
+
+## 🧪 测试策略
+
+测试框架采用**双编译比对**策略验证 ABI 兼容：
+
+1. **Fortran 侧**：编译原始 `.f` → 运行 → 捕获 stdout
+2. **C++ 侧**：ALForce 转换 → g++ 编译 → 运行 → 捕获 stdout
+3. **比对**：两侧输出必须**逐字符**一致
+
+Fortran 侧输出缓存在 `tests/cache/`（由 git 管理）。v2 runner 把结构化结果写入 `tests/cache/results/`，并可用 `python3 scripts_v2/test.py update` 重新生成 `todo_v2.yml`。
+
+### 测试命名
+
+测试是 `tests/e2e_single/` 下的单个 `.f`/`.f90` 文件。多文件测试是带自己的 `CMakeLists.txt` 与 `f2c_convert.txt` 的子目录。每个测试必须产生 stdout 输出（PRINT/WRITE）。
+
+### 黑名单机制
+
+`tests/blacklist.json` 按编译器对已知失败分类：
+
+- `gfortran` / `ifort` — 编译器无法编译该源码
+- `convert` — 流水线转换失败
+- `build` — C++ 编译失败
+- `diff` — 输出不一致
+
+---
+
+## 📖 文档
+
+开发手册在 [`docs/`](docs/README.md)——它是自足的（旧的 `docs/spec/` 那套已并入其中）。建议阅读顺序：
+
+1. [项目总览](docs/00-overview.md)
+2. [上手](docs/01-getting-started.md)
+3. [IR 与符号表 / 类型系统](docs/kernel/symbols-and-types.md)
+4. [技术架构](docs/architecture/README.md)
+5. [ABI 等价](docs/kernel/abi.md)
+6. [语法覆盖索引](docs/syntax/index.md)
+7. [脚本 / CLI 参考](docs/reference/scripts.md)
+
+修复文档按 `NN-<kebab-case-slug>.md` 命名，含以下章节：问题描述（中文）、修复方案、改动文件、测试结果。
 
 ---
 

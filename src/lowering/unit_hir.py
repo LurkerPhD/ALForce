@@ -104,7 +104,7 @@ def build_unit_params(hu: HirUnit, ctx: LowerContext, has_alt_return: bool,
         # unified assumed-shape ABI passes a single descriptor pointer
         # (f2c::fortran_array<T,N>*), whose dim entries carry the shape.
     # Fortran ABI: hidden CHARACTER*(*) lengths come after ALL visible
-    # arguments (docs/compatibility.md §3; verified against gfortran
+    # arguments (docs/reference/compatibility.md §3; verified against gfortran
     # dump-tree ``s_(char*, char*, size_t, size_t)`` and ifort on Linux).
     # The caller side appends the lengths at the end too (call_hir /
     # expr_hir hidden_args), so the two must agree.  ENTRY signatures use

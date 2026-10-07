@@ -133,5 +133,5 @@ package-lock.json
 # Local scratch area for throwaway repro decks (never committed)
 .scratch/
 
-# Developer manual (docs_v2/) — user asked for it NOT to be committed.
-docs_v2/
+# Developer manual lives in docs/ and IS committed (see docs/README.md).
+# The old `docs_v2/` working name is gone — its content became docs/.

@@ -1,6 +1,6 @@
 # MYSTRAN Build
 
-> Parent: [`../architecture.md`](../architecture.md)
+> Parent: [`../architecture.md`](../architecture/README.md)
 
 MYSTRAN is the next benchmark after NASTRAN-95. Its EDD plumbing mirrors
 `nastran-build.md`: one `f2c_mystran.json` at the repo root, with all
@@ -43,7 +43,8 @@ python3 -m scripts_v2.edd.bench_cli build_mystran \
 - 485 cases, discovered from the corpus's own `cases.txt` (with its INCLUDE chain)
 - Origin generated once, by running the reference build through the same plan
 - Per-deck fuzzy `.out` comparison; the volatile lines and the tolerance are
-  declared by the corpus in `scripts_v2/util/corpus_setup/facts_mystran.json`
+  declared by the corpus in
+  `ALCorpora/benchmark/013-MYSTRAN/verification_plan.json`
 
 ## Canonical Layout
 

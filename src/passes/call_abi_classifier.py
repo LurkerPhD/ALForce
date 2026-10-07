@@ -17,17 +17,30 @@ from src.symbol_table import ScopedSymbolTable
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.passes.hir_utils import collect_hir_var_names
-from src.cpp_ir.cpp_types import CppStringType as _CppStringType, CppArrayType
+from src.cpp_ir.cpp_types import (CppStringType as _CppStringType, CppArrayType,
+                                  CppPointerType, is_void_cpp_type)
 from src.hir.entries import entry_names_of
 from src.hir.nodes import (
     HirUnit, HirCall, HirCallArg,
     HirFunctionCall, HirExpr, HirVariable, HirLiteral,
     HirArrayRef, HirStmt, hir_expr_positions,
+    HirMemberAccess,
     # The shared authority for "which attributes hold a statement body" —
     # the expression side now goes through ``hir_expr_positions`` instead of
     # a flat attribute tuple (see ``_classify_stmt``).
     CONSTRUCT_BODY_ATTRS,
 )
+
+
+def _is_code_address(t: Any) -> bool:
+    """Whether *t* is the ABI's opaque code address (``void*``).
+
+    The single producer of such a type is a procedure-pointer COMPONENT
+    (``type_mapping.derived_type_member_to_cpp_member``), so this is the
+    structural test for "the value already is a procedure address".
+    """
+    return (isinstance(t, CppPointerType) and not t.is_function
+            and is_void_cpp_type(t.pointee_type))
 
 
 class CallABIClassifierPass(Pass):
@@ -263,6 +276,16 @@ class CallABIClassifierPass(Pass):
             expr, idx, ac_set, gs, declared_char_len)
         if char_abi is not None:
             return char_abi
+
+        # Procedure-pointer component (``suites(it)%collect``): the struct
+        # member already IS the code address, exactly like a procedure
+        # dummy's ``void*`` slot, so it crosses the boundary the same way
+        # (``external_dummy``).  Left to fall through, it took the
+        # ``literal`` class and was wrapped in ``f2c_arg`` — whose
+        # address-of overload handed the callee a ``void**``, i.e. the
+        # address of the field instead of the entry point.
+        if isinstance(expr, HirMemberAccess) and _is_code_address(expr.cpp_type):
+            return "external_dummy"
 
         # Literal or expression → literal
         if isinstance(expr, HirLiteral) or not isinstance(expr, HirVariable):

@@ -23,6 +23,7 @@ from src.cpp_ir.cpp_types import (
     CppArrayType,
     CppStringType,
     CppNamedType,
+    CppPointerType,
 )
 
 
@@ -487,7 +488,7 @@ def split_literal_kind_suffix(text: str) -> "tuple[str, int]":
     rejects while the pipeline still reports success.
 
     Single authority for the strip — lowering (``expr_hir._lower_literal``)
-    and the PARAMETER renderer (``param_expr.literal_to_cpp``) both call it,
+    and the PARAMETER renderer (``type_mapping.literal_to_cpp``) both call it,
     so the two can never disagree about what a Fortran literal's text is.
 
     ``'1.5'`` → ``('1.5', 0)``; ``'1.5_8'`` → ``('1.5', 8)``;
@@ -511,6 +512,40 @@ def split_literal_kind_suffix(text: str) -> "tuple[str, int]":
 # for why a declaration should not have to name the storage family.
 ARR_TEMPLATE = "f2c::array"
 
+
+
+def literal_to_cpp(lit_type: str, value: Any) -> Optional[str]:
+    """Render one scalar PARAMETER literal ``(value, lit_type)`` to C++ text.
+
+    Shared core for both initializer representations — the re-parsed AST path
+    (ModuleUsePass ``_ast_param_init_to_cpp``) and the typed HIR path
+    (``_resolve_literal``) — so the literal rendering can never diverge
+    between external and converted modules.  Returns ``None`` for a literal
+    kind this core does not render (HOLLERITH / COMPLEX are handled by the
+    HIR walker, which needs the full expression node).
+    """
+    lit_type = (lit_type or "").upper()
+    if lit_type == "INTEGER":
+        return str(value)
+    if lit_type in ("REAL", "DOUBLE"):
+        # KIND suffix stripped by the single authority (named AND digit
+        # forms — ``2.5_8`` must not reach the C++ literal).
+        v = split_literal_kind_suffix(str(value))[0]
+        if "." not in v and "e" not in v.lower():
+            v += ".0"
+        return v
+    if lit_type == "LOGICAL":
+        sv = str(value).upper()
+        return "true" if sv in (".TRUE.", ".T.", "TRUE") else "false"
+    if lit_type == "CHARACTER":
+        s = str(value)
+        if (s.startswith("'") and s.endswith("'")) \
+                or (s.startswith('"') and s.endswith('"')):
+            q = s[0]
+            s = s[1:-1].replace(q * 2, q)
+        s = s.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{s}"'
+    return None
 
 def fstring_type_name(length: int) -> str:
     """C++ runtime type name for a fixed-length Fortran string."""
@@ -986,6 +1021,26 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
 
     var_type = (member.var_type or "").upper()
     cpp_elem: CppType
+    if var_type.startswith("PROCEDURE"):
+        # Procedure-pointer component (F2018 R741/R742): test-drive's
+        # ``procedure(collect_interface), pointer, nopass :: collect =>
+        # null()``.  Its value IS a code address, so the C++ member is the
+        # same opaque ``void*`` the procedure-dummy convention already passes
+        # across the ABI (abi/arg_classes.py ``external_dummy`` /
+        # ``external_func``): a component assigned from, or handed to, a
+        # ``procedure(iface)`` dummy then transfers with no conversion, and
+        # ``null()`` is a null pointer.  Typing it as anything narrower would
+        # invent a signature the interface name alone does not pin down.
+        #
+        # ``=> null()`` is the only initialization modelled; it is the
+        # disassociated state the corpus relies on, and any other
+        # initialization target is a different program.  An un-initialized
+        # component is left to C++'s (and Fortran's) undefined default.
+        init = "nullptr" if _is_null_proc_init(member.initial_value) else None
+        return CppStructMember(
+            name=member.name.lower(),
+            type=CppPointerType(pointee_type=CppFundamentalType("void", 0)),
+            array_extents=[], init=init)
     if var_type.startswith("TYPE(") and var_type.endswith(")"):
         # Nested derived-type member: normalize to the lowercase C++ struct
         # name so it matches the referenced struct definition.
@@ -1129,32 +1184,50 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
                            array_extents=extents, init=init_str)
 
 
+def _is_null_proc_init(minit: Any) -> bool:
+    """Whether a member initializer is the Fortran ``null()`` null-init.
+
+    Read from the member's serialized ``initial_value`` (the AST→HIR bridge
+    hands this mapping the ``__type__``-discriminated dict, not the AST
+    node), so the test is on the *call* to the NULL intrinsic — the only
+    spelling Fortran gives a disassociated pointer.
+    """
+    if not isinstance(minit, dict):
+        return False
+    if minit.get("__type__") != "FunctionCall":
+        return False
+    return (minit.get("name", "") or "").lower() == "null"
+
+
 def _derived_member_init_to_str(minit: Any) -> Optional[str]:
     """Render a derived-type member initializer to a C++ initializer string.
 
-    Shared by ``derived_type_member_to_cpp_member``; the literal rendering is
-    representation-independent once the member's ``initial_value`` is read.
+    Shared by ``derived_type_member_to_cpp_member``; the literal rendering
+    goes through the ONE literal authority (``type_mapping.literal_to_cpp``),
+    never a private copy.  A copy is how ``real(sp) :: time = 0.0_sp``
+    reached a header verbatim — the KIND suffix is Fortran syntax, and g++
+    rejects ``0.0_sp`` (test-drive's ``junit_output``).
     """
     if not minit or not isinstance(minit, dict):
         return None
     tt = minit.get("__type__", "")
     if tt == "Literal":
-        val = minit.get("value")
-        lit_type = minit.get("lit_type", "")
-        if lit_type == "LOGICAL":
-            return str(val).lower()
-        return str(val)
+        return _member_literal_to_cpp(minit)
     if tt == "ArrayConstructor":
         values = minit.get("values", [])
-        parts = []
-        for v in values:
-            if isinstance(v, dict) and v.get("__type__") == "Literal":
-                pv = v.get("value")
-                lt = v.get("lit_type", "")
-                if lt == "LOGICAL":
-                    parts.append(str(pv).lower())
-                else:
-                    parts.append(str(pv))
+        raw = [_member_literal_to_cpp(v) for v in values
+               if isinstance(v, dict) and v.get("__type__") == "Literal"]
+        parts: List[str] = [p for p in raw if p is not None]
         if parts:
             return "{" + ", ".join(parts) + "}"
     return None
+
+
+def _member_literal_to_cpp(lit: dict) -> Optional[str]:
+    """One member-initializer literal, rendered by the shared authority.
+
+    The literal text is the raw SOURCE spelling (``0.0_sp``, ``"abcd"``), so
+    it is handed to ``literal_to_cpp`` unchanged: that function owns
+    stripping the KIND suffix and quoting CHARACTER/LOGICAL text.
+    """
+    return literal_to_cpp(lit.get("lit_type", ""), lit.get("value"))

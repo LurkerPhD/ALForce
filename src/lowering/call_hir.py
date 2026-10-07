@@ -437,6 +437,36 @@ def _pad_call_args(call_args: List[CppExpression], n_present_visible: int,
         call_args = call_args + [_NULLPTR] * n_extra
     return call_args
 
+def _lower_component_call(stmt: HirCall,
+                          ctx: LowerContext) -> Optional[List[CppStatement]]:
+    """CALL through a derived type's procedure-pointer component.
+
+    F2018 R1521 ``procedure-designator -> data-ref % binding-name`` —
+    test-drive's ``CALL test%test(error)``, where ``unittest_type%test`` is
+    the ``void*`` component the type declares.  The value IS a code address,
+    the same opaque ``void*`` a ``procedure(iface)`` dummy carries, so the
+    call is spoken with the SAME expression the dummy path uses
+    (``_build_call_expr``'s function-pointer arm); only where the address is
+    stored differs — a component instead of a ``_p_*`` parameter slot.
+
+    No callee signature exists for a component, so the argument list is
+    built with the ordinary actual-argument ABI wrapping and the signature
+    is the all-``void*`` form, exactly as for a procedure dummy whose
+    interface is not in this unit.
+    """
+    ptr_expr = lower_expr(stmt.called_via, ctx)
+    if ptr_expr is None:
+        return None
+    extra_stmts, call_args, _ = _build_call_args(stmt, ctx, [], 0)
+    call_expr = CppFunctionPtrCall(
+        ptr_expr=ptr_expr, return_type="void",
+        n_args=len(call_args), call_args=call_args)
+    call_stmt = CppExprStmt(expr_obj=call_expr)
+    if extra_stmts:
+        return [CppCompound(stmts=extra_stmts + [call_stmt])]
+    return [call_stmt]
+
+
 def _build_call_expr(name: str, call_args: List[CppExpression],
                      ctx: LowerContext) -> CppExpression:
     """Build the call expression with the correct ABI call wrapper."""
@@ -570,6 +600,9 @@ def _apply_keyword_args(stmt: HirCall, kw_pairs: List[Tuple[str, int]],
 
 def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower a HirCall to CppStatement(s) with typed ABI wrapping."""
+
+    if getattr(stmt, 'called_via', None) is not None:
+        return _lower_component_call(stmt, ctx)
 
     name = resolve_rename(stmt.name.lower(), ctx)
 

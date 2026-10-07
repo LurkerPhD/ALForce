@@ -57,8 +57,11 @@ class TestVoidPtrRef:
 
 class TestPtrDeref:
     def test_deref(self):
+        # Parenthesized by construction: the deref is a postfix TARGET at
+        # every use site (an OPTIONAL dummy's ``x%member``), and ``.`` binds
+        # tighter than ``*`` (gap_optional_derived_member).
         assert CppPtrDeref(ptr_name="_p_y", target_type="f2c_r4").render() == \
-            "*static_cast<f2c_r4*>(_p_y)"
+            "(*static_cast<f2c_r4*>(_p_y))"
 
 
 # ── f2c_arg ABI wrapper ──────────────────────────────────────────

@@ -373,6 +373,13 @@ class Call(ASTNode):
     # the parser has no way to know them (round-25 audit, F5).  Empty for a
     # purely positional call, which is the overwhelmingly common case.
     keyword_args: list = field(default_factory=list)
+    # F2018 R1521 ``procedure-designator -> ... | data-ref % binding-name``:
+    # the CALLed procedure may be a derived type's procedure-pointer
+    # component (``CALL test%test(error)``).  ``called_via`` then holds the
+    # data-ref (an Identifier / ArrayRef / MemberAccess tree) and ``name``
+    # holds the trailing component name; without it the statement parsed as
+    # ``CALL test`` — no arguments at all.
+    called_via: Any = None
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.CALL

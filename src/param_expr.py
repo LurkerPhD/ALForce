@@ -42,7 +42,7 @@ from src.hir.nodes import (
     HirArrayConstructor, HirExpr, HirCallArg,
 )
 from src.intrinsics import FORTRAN_INTRINSIC_TO_C
-from src.type_mapping import split_literal_kind_suffix
+from src.type_mapping import literal_to_cpp, split_literal_kind_suffix
 
 
 # ── The numeric MODEL, as VALUES ──────────────────────────────────
@@ -387,40 +387,6 @@ def _resolve_array_constructor(expr: HirArrayConstructor, param_values: Optional
             return None
         parts.append(s)
     return "{" + ", ".join(parts) + "}"
-
-
-def literal_to_cpp(lit_type: str, value: Any) -> Optional[str]:
-    """Render one scalar PARAMETER literal ``(value, lit_type)`` to C++ text.
-
-    Shared core for both initializer representations — the re-parsed AST path
-    (ModuleUsePass ``_ast_param_init_to_cpp``) and the typed HIR path
-    (``_resolve_literal``) — so the literal rendering can never diverge
-    between external and converted modules.  Returns ``None`` for a literal
-    kind this core does not render (HOLLERITH / COMPLEX are handled by the
-    HIR walker, which needs the full expression node).
-    """
-    lit_type = (lit_type or "").upper()
-    if lit_type == "INTEGER":
-        return str(value)
-    if lit_type in ("REAL", "DOUBLE"):
-        # KIND suffix stripped by the single authority (named AND digit
-        # forms — ``2.5_8`` must not reach the C++ literal).
-        v = split_literal_kind_suffix(str(value))[0]
-        if "." not in v and "e" not in v.lower():
-            v += ".0"
-        return v
-    if lit_type == "LOGICAL":
-        sv = str(value).upper()
-        return "true" if sv in (".TRUE.", ".T.", "TRUE") else "false"
-    if lit_type == "CHARACTER":
-        s = str(value)
-        if (s.startswith("'") and s.endswith("'")) \
-                or (s.startswith('"') and s.endswith('"')):
-            q = s[0]
-            s = s[1:-1].replace(q * 2, q)
-        s = s.replace("\\", "\\\\").replace('"', '\\"')
-        return f'"{s}"'
-    return None
 
 
 def _complex_type_name(target_cpp_type: Optional[Any]) -> Optional[str]:

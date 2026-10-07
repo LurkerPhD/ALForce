@@ -227,6 +227,11 @@ class HirCall(HirStmt):
     # without this ``CALL SHOW(1, C=3, B=2)`` passed 3 to B and 2 to C,
     # silently swapping the values (round-25 audit, F5).
     keyword_args: List[Any] = field(default_factory=list)
+    # F2018 R1521 procedure-designator: when the CALLed procedure is a
+    # derived type's procedure-pointer component, this holds the data-ref
+    # that owns it (``test%test(error)`` → HirVariable('test')); ``name`` is
+    # then the component name.  None for an ordinary named procedure.
+    called_via: Optional[HirExpr] = None
 
 
 @dataclass
@@ -504,6 +509,12 @@ HIR_EXPR_CHILD_ATTRS = (
     # the ones whose absence caused the defect: a call in an I/O statement
     # was counted in one context and not another.
     'fmt_expr', 'rec', 'file_expr',
+    # F2018 R1521 / R1033 data-ref positions: the owner of a called
+    # procedure-pointer component (``CALL test%test(error)``) and the target
+    # of a component pointer assignment (``self%collect => f``).  Both hold
+    # an expression tree, so a call or a name inside them must reach every
+    # walker through the authority like any other child.
+    'called_via', 'pointer_target',
     *HIR_IO_CHAR_EXPR_ATTRS,
 )
 
@@ -944,6 +955,13 @@ class HirPointerAssignment(HirStmt):
     target: Optional[HirExpr] = None
     is_array: bool = False          # True if pointer is an array pointer
     array_bounds: List[Optional[HirExpr]] = field(default_factory=list)  # lo,hi for array sections; None = open end
+    # ``obj%comp => target`` — F2018 R1033 pointer-assignment-stmt's
+    # data-ref form.  ``pointer_name`` (a bare name) cannot spell it, and
+    # leaving it empty made the statement vanish: test-drive's
+    # ``self%collect => collect`` never assigned, so every testsuite's
+    # entry point stayed null.  When set, this IS the assignment's target
+    # and ``pointer_name`` is unused.
+    pointer_target: Optional[HirExpr] = None
 
 
 @dataclass

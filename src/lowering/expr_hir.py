@@ -4148,8 +4148,31 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
     is_stmt_func = _is_stmt_func_call(name, ctx)
     args_with_len, hidden_len_args = _collect_call_arg_exprs(
         name, raw_args, callee_params, is_stmt_func, callee_info, ctx)
-    # Append hidden CHARACTER length args at end (Fortran ABI convention)
+    # The hidden CHARACTER lengths go at the END of the slot list — but that
+    # list is only "visible actuals, then lengths" if the visible part is
+    # full LENGTH.  An OMITTED trailing OPTIONAL dummy leaves it short, and
+    # the length then lands IN that dummy's slot: the callee reads an
+    # integer as its void* (g++ "invalid conversion from 'int' to 'void*'")
+    # or, when the slot happens to be void* too, silently receives the
+    # length as the argument.  test-drive's every
+    # ``new_unittest("tag", test)`` omits the trailing OPTIONAL
+    # ``should_fail`` and passes a CHARACTER, so it hit this on each of its
+    # 100+ registration lines.
+    #
+    # `call_hir.lower_call` — the STATEMENT form of the same call — already
+    # fills the gap through `_pad_call_args`, which pads both parts to the
+    # callee's declared/counted maxima (the trailing-length constants in
+    # `_hidden_len_args` still need that padding: they are emitted per
+    # ACTUAL, while the signature reserves slots per test-drive's own
+    # convention).  Same fact, same function — not a second copy of the
+    # layout.
+    n_visible = len(args_with_len)
     args_with_len.extend(hidden_len_args)
+    if callee_info:
+        from src.lowering.call_hir import _pad_call_args
+        args_with_len = _pad_call_args(
+            args_with_len, n_visible, name, ctx,
+            callee_info.get("params", []))
 
     # ── Statement function call ──
     if is_stmt_func:

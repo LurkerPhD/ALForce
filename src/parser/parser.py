@@ -473,14 +473,39 @@ class FortranParser(_ExprMixin):
             stmt = self.parse_assignment_or_call()
             self._append_implied_program(stmt, units)
 
+    def _at_derived_type_def(self) -> bool:
+        """True when the cursor is at a ``TYPE`` that begins a derived-type
+        definition (F2018 R727 ``TYPE [ , type-attr-spec-list ] :: name``).
+
+        Three spellings reach here and all three are one construct: the bare
+        ``TYPE :: name``, the attribute-list form ``TYPE, PUBLIC :: name``
+        (R728: ABSTRACT | access-spec | BIND(C) | EXTENDS(parent)), and the
+        legacy ``TYPE name``.  Recognizing only the first two let the
+        attribute-list form fall through to ``parse_statement``, which read
+        ``TYPE`` as a *type spec* and the rest as a variable declaration —
+        the whole TYPE..END TYPE block vanished and the module carried a
+        variable whose base type was the literal string ``TYPE``
+        (type_mapping E013; test-drive src/testdrive.F90's
+        ``type, public :: color_output``).
+
+        The token after ``TYPE`` decides it: ``(`` starts the type-declaration
+        statement ``TYPE(name) :: v``, which is the only other statement that
+        begins with this keyword.
+        """
+        if not self.match(TokenKind.KEYWORD, "TYPE"):
+            return False
+        if self.pos + 1 >= len(self.tokens):
+            return False
+        nxt = self.tokens[self.pos + 1]
+        if nxt.kind in (TokenKind.EOF, TokenKind.EOL):
+            return False
+        if nxt.kind == TokenKind.DELIMITER:
+            return nxt.value in (":", ",")
+        return nxt.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+
     def _parse_type_keyword(self, units: List[ASTNode]) -> None:
         """Parse a TYPE keyword: TYPE :: name ... END TYPE vs TYPE(name) :: v."""
-        save = self.pos
-        self.advance()  # skip TYPE
-        has_dcolon = (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":")
-        has_name = self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
-        self.pos = save
-        if has_dcolon or has_name:
+        if self._at_derived_type_def():
             unit = self._try_parse_unit(self.parse_type_block)
             if unit:
                 units.append(unit)
@@ -774,18 +799,9 @@ class FortranParser(_ExprMixin):
 
     def _parse_type_block_if_decl(self, body: List[ASTNode]) -> bool:
         """Parse a ``TYPE :: name ... END TYPE`` block; True when consumed."""
-        if not (self.peek().kind == TokenKind.KEYWORD
-                and self.peek().value.upper() == "TYPE"):
-            return False
-        saved_pos = self.pos
-        self.advance()  # consume TYPE
-        if (self.peek().kind == TokenKind.DELIMITER
-                and self.peek().value == ":") \
-                or self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-            self.pos = saved_pos
+        if self._at_derived_type_def():
             body.append(self.parse_type_block())
             return True
-        self.pos = saved_pos
         return False
 
     def _attach_label_and_name(self, stmt: ASTNode, label: int,
@@ -1410,17 +1426,9 @@ class FortranParser(_ExprMixin):
 
     def _parse_module_type(self, body: List[ASTNode]) -> bool:
         """Parse a ``TYPE :: name ... END TYPE`` block; True when consumed."""
-        if (self.peek().kind == TokenKind.KEYWORD and
-            self.peek().value.upper() == "TYPE"):
-            saved_pos = self.pos
-            self.advance()  # consume TYPE
-            if (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":") \
-                    or self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                self.pos = saved_pos
-                tdecl = self.parse_type_block()
-                body.append(tdecl)
-                return True
-            self.pos = saved_pos
+        if self._at_derived_type_def():
+            body.append(self.parse_type_block())
+            return True
         return False
 
     def _parse_module_visibility(self, mod: Module) -> bool:
@@ -1500,8 +1508,9 @@ class FortranParser(_ExprMixin):
 
 
     def parse_type_block(self) -> ASTNode:
-        """Parse TYPE :: name ... END TYPE block."""
+        """Parse TYPE [, attr-spec-list] :: name ... END TYPE block."""
         self.advance()  # consume TYPE
+        self._skip_type_attr_list()
         self._skip_type_colons()
         name = ""
         if self.peek().kind == TokenKind.IDENTIFIER:
@@ -1518,6 +1527,23 @@ class FortranParser(_ExprMixin):
             if not self._parse_type_block_line(tdecl):
                 break
         return tdecl
+
+    def _skip_type_attr_list(self) -> None:
+        """Skip a derived-type statement's optional ``, type-attr-spec-list``.
+
+        F2018 R728: ``ABSTRACT | access-spec | BIND(C) | EXTENDS(parent)``.
+        The list runs from the comma up to the ``::`` that follows it; a
+        parenthesized spec (``EXTENDS(parent)``) holds no ``:`` of its own,
+        so stopping at the first ``:`` delimiter is exact.
+        """
+        if not (self.peek().kind == TokenKind.DELIMITER
+                and self.peek().value == ","):
+            return
+        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            if self.peek().kind == TokenKind.DELIMITER \
+                    and self.peek().value == ":":
+                break
+            self.advance()
 
     def _skip_type_colons(self) -> None:
         """Skip the ``::`` separator after TYPE."""
@@ -1557,6 +1583,17 @@ class FortranParser(_ExprMixin):
                 self.skip_to_eol()
                 self.skip_eol()
             return False
+        if self.peek().kind == TokenKind.KEYWORD \
+                and self.peek().value.upper() == "PROCEDURE":
+            # proc-component-def-stmt (F2018 R741): the TYPE block's
+            # ``PROCEDURE(iface), POINTER, NOPASS :: c => null()``.  It must
+            # be tested before the plain member branch below, whose keyword
+            # set does not contain PROCEDURE — the line used to fall through
+            # to ``skip_to_eol()``, so the component did not exist at all.
+            _append_type_members(tdecl,
+                                 self.parse_procedure_component_decl(),
+                                 is_pointer=True)
+            return True
         # Parse member declaration (INTEGER, REAL, ...).
         tok = self.peek()
         if tok.kind == TokenKind.KEYWORD and tok.value.upper() in (
@@ -3612,6 +3649,67 @@ class FortranParser(_ExprMixin):
             self.advance()  # skip unexpected tokens
         return decl
 
+    def parse_procedure_component_decl(self) -> Declaration:
+        """Parse a TYPE block's ``PROCEDURE(iface), attrs :: name => init``.
+
+        F2018 R741 ``proc-component-def-stmt``.  A procedure-pointer
+        component — test-drive's ``type(testsuite_type)`` carries
+        ``procedure(collect_interface), pointer, nopass :: collect =>
+        null()`` and dispatches every test suite through it.
+
+        Distinct from ``parse_procedure_decl`` (R1512), which declares local
+        procedure pointers and has no component attribute list: feeding the
+        component form through it registered ``pointer`` / ``nopass`` as
+        variable names.  The interface name is carried in the returned
+        Declaration's ``var_type`` — a ``TypeMember`` has no attribute list
+        to hold it (``_append_type_members`` copies only ``var_type``).
+
+        ``=> null()`` is kept as ``initial_value`` so the member mapping can
+        emit the C++ null pointer; any other initialization target is
+        parsed and carried the same way but is not modelled by the mapping.
+        """
+        self.advance()  # PROCEDURE
+        iface_name = ""
+        if self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(":
+            self.advance()  # (
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                iface_name = self.advance().value
+            while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF) \
+                    and self.peek().value != ")":
+                self.advance()
+            if self.peek().value == ")":
+                self.advance()  # )
+        # proc-component-attr-spec-list (R742: access-spec | NOPASS | PASS |
+        # POINTER) up to the ``::``.
+        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            if self.peek().kind == TokenKind.DELIMITER \
+                    and self.peek().value == ":":
+                break
+            self.advance()
+        self._skip_type_colons()
+
+        decl = Declaration(var_type=f"PROCEDURE({iface_name})")
+        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            tok = self.peek()
+            if tok.kind == TokenKind.DELIMITER and tok.value == ",":
+                self.advance()
+                continue
+            if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                var = VariableInfo(name=self.advance().value.lower())
+                # component-initialization: ``=> null-init`` (``=`` ``>``
+                # are two tokens — the lexer does not fuse ``=>``).
+                if self.match(TokenKind.OPERATOR, "=") \
+                        and self.pos + 1 < len(self.tokens) \
+                        and self.tokens[self.pos + 1].kind == TokenKind.OPERATOR \
+                        and self.tokens[self.pos + 1].value == ">":
+                    self.advance()  # =
+                    self.advance()  # >
+                    var.initial_value = self.parse_expression()
+                decl.variables.append(var)
+                continue
+            self.advance()  # skip unexpected tokens
+        return decl
+
     def parse_external(self) -> ASTNode:
         """Parse EXTERNAL statement.
         Returns a Declaration node with var_type='EXTERNAL' and variables
@@ -4353,6 +4451,32 @@ class FortranParser(_ExprMixin):
         alt_labels: list = []
         keyword_args: list = []
 
+        # F2018 R1521: ``procedure-designator`` may be a data-ref's last
+        # component (``CALL test%test(error)``).  Without this the ``%`` ended
+        # the statement, so the call became ``CALL test`` — the ADDRESS OF
+        # THE STRUCTURE invoked as a function and every actual argument
+        # silently dropped (test-drive's run_unittest does exactly this
+        # through ``unittest_type%test``).
+        called_via = None
+        if self._call_designator_is_component():
+            designator: ASTNode = Identifier(name=name)
+            if self.match(TokenKind.DELIMITER, "("):
+                # Subscripted base (``CALL suites(i)%collect(...)``): the
+                # parentheses are known to be followed by ``%``, so they are
+                # the base's subscript, not the call's argument list.
+                self.advance()  # (
+                idx = self._parse_expression_list()
+                self.expect(TokenKind.DELIMITER, ")")
+                designator = ArrayRef(name=name, indices=idx)
+            while self.match(TokenKind.DELIMITER, "%"):
+                self.advance()  # %
+                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    name = self.advance().value
+                else:
+                    name = ""
+                designator = MemberAccess(target=designator, member=name.lower())
+            called_via = designator
+
         if self.match(TokenKind.DELIMITER, "("):
             self.advance()
             while not self.match(TokenKind.DELIMITER, ")"):
@@ -4402,7 +4526,34 @@ class FortranParser(_ExprMixin):
                 self.advance()
 
         return Call(name=name, args=args, alternate_return_labels=alt_labels,
-                    keyword_args=keyword_args)
+                    keyword_args=keyword_args, called_via=called_via)
+
+    def _call_designator_is_component(self) -> bool:
+        """True when a CALL's designator continues with a ``%`` component.
+
+        Stops at the token after the designator name (or after its
+        parenthesized subscript): ``CALL test%test(error)`` and
+        ``CALL suites(i)%collect(...)`` say yes, ``CALL foo(1)`` says no —
+        the parentheses there are the call's own argument list.
+        """
+        p = self.pos
+        if p < len(self.tokens) and self.tokens[p].kind == TokenKind.DELIMITER \
+                and self.tokens[p].value == "(":
+            depth = 0
+            while p < len(self.tokens):
+                t = self.tokens[p]
+                if t.kind == TokenKind.DELIMITER:
+                    if t.value == "(":
+                        depth += 1
+                    elif t.value == ")":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                p += 1
+            p += 1  # step past the matching ')'
+        return (p < len(self.tokens)
+                and self.tokens[p].kind == TokenKind.DELIMITER
+                and self.tokens[p].value == "%")
 
     # ── ALLOCATE / DEALLOCATE ──────────────────────────────────
 

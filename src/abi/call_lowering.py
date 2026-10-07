@@ -214,8 +214,8 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
     if abi == "external_func":
         return _wrap_external_func(ea), extra_stmts, tc, None
     if abi == "external_dummy":
-        # Dummy function-pointer argument — pass the void* param directly.
-        return _wrap_external_dummy(ea), extra_stmts, tc, None
+        # A procedure-pointer ACTUAL — pass the value, never its address.
+        return _wrap_external_dummy(ea, arg_expr), extra_stmts, tc, None
     if abi == "literal":
         # A non-contiguous section of a native-Fortran descriptor array
         # (USE-imported module ALLOCATABLE/POINTER) must be packed into a
@@ -244,10 +244,49 @@ def _wrap_external_func(ea: object) -> CppExpression:
             name=emit_abi_func_name(ea_name))))
 
 
-def _wrap_external_dummy(ea: object) -> CppExpression:
-    """Wrap an EXTERNAL dummy (function pointer) as the ``void*`` param."""
+def _wrap_external_dummy(ea: object,
+                         arg_expr: Optional[CppExpression]) -> CppExpression:
+    """Wrap a procedure-pointer actual as the ``void*`` its dummy expects.
+
+    The class has two producers.  The caller's own procedure dummy is a
+    bare NAME whose ``_p_*`` parameter slot IS the value.  A
+    procedure-pointer COMPONENT (``suites(it)%collect``) has no such slot:
+    its lowered member expression already holds the code address, so it is
+    passed through — ``f2c_arg(member)`` would take the address of the field
+    and the callee would call the struct.
+    """
     ea_name = ea.name.lower() if hasattr(ea, 'name') else ""
+    if not ea_name:
+        return arg_expr if arg_expr is not None else CppLiteral(value="nullptr")
     return CppVariableRef(name=f"_p_{ea_name}")
+
+
+def wrap_proc_pointer_target(name: str, is_param: bool) -> CppExpression:
+    """C++ value for the right-hand side of a procedure-pointer assignment.
+
+    A procedure pointer's value is a code address, and the whole ABI models
+    one as an opaque ``void*`` (``arg_classes.py`` ``external_dummy`` /
+    ``external_func``).  The two producers differ only in where that address
+    already lives: a dummy parameter's ``_p_*`` slot IS the value, while a
+    named procedure must have its address taken and cast.  Spelling the
+    dummy's slot goes through ``param_void_ptr_name``/``safe_ident`` so a
+    name that collides with a C++ keyword or a libc global gets the same
+    trailing escape the signature builder gave the parameter — building
+    ``_p_{name}`` from the raw Fortran name would name a parameter that does
+    not exist (the same defect ``_lower_func_ptr_call`` documents).
+    """
+    from src.abi.calling import param_void_ptr_name
+    from src.abi.mangle import safe_ident
+    from src.cpp_ir.nodes import CppParam
+    if is_param:
+        return CppVariableRef(name=param_void_ptr_name(CppParam(
+            name=safe_ident(name), type=CppFundamentalType("void", 0),
+            is_void_ptr=True)))
+    from src.cpp_ir.emitter import emit_abi_func_name
+    return CppReinterpretCast(
+        target_type="void*",
+        inner=CppAddrOf(inner=CppVariableRef(
+            name=emit_abi_func_name(name))))
 
 
 def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,

@@ -1296,6 +1296,7 @@ class FortranASTToHIRPass(Pass):
                 args=_hir_args,
                 alt_return_labels=node.get("alternate_return_labels", []),
                 keyword_args=_reorder,
+                called_via=self._convert_expr(node.get("called_via")),
                 label=label,
             )
         return None
@@ -1456,7 +1457,17 @@ class FortranASTToHIRPass(Pass):
             return self._convert_deallocate(node, label)
 
         if tt == "PointerAssignment":
-            pointer_name = node.get("target", {}).get("name", "").lower()
+            raw_target = node.get("target", {})
+            pointer_name = raw_target.get("name", "").lower()
+            # ``obj%comp => ...``: the target is a data-ref, not a bare name,
+            # so the member chain is carried as an expression (a
+            # MemberAccess has no ``name`` and the statement used to be
+            # dropped whole).
+            pointer_target = None
+            if isinstance(raw_target, dict) \
+                    and raw_target.get("__type__") in ("MemberAccess",
+                                                       "MemberArrayRef"):
+                pointer_target = self._convert_expr(raw_target)
             value = node.get("value", {})
             # Detect array section target: p => a(lo:hi)
             if isinstance(value, dict) and value.get("__type__", "") == "ArrayRef":
@@ -1471,12 +1482,14 @@ class FortranASTToHIRPass(Pass):
                         target=HirVariable(name=tgt_name),
                         is_array=True,
                         array_bounds=[lo_expr, hi_expr],
+                        pointer_target=pointer_target,
                         label=label,
                     )
             return HirPointerAssignment(
                 pointer_name=pointer_name,
                 target=self._convert_expr(value),
                 is_array=False,
+                pointer_target=pointer_target,
                 label=label,
             )
 

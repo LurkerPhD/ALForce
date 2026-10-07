@@ -152,16 +152,26 @@ class CppVoidPtrRef(CppExpression):
 
 @dataclass
 class CppPtrDeref(CppExpression):
-    """*static_cast<T*>(ptr) — dereference a typed pointer from void*.
-    
+    """(*static_cast<T*>(ptr)) — dereference a typed pointer from void*.
+
     Used for OPTIONAL parameters: preserves the void* for PRESENT()
     checks while enabling type-safe dereference when the value is needed.
+
+    The parentheses are part of the spelling, not decoration: an OPTIONAL
+    dummy is dereferenced at each USE SITE (the prologue cannot, because the
+    pointer may be null), so this node is routinely the TARGET of a
+    following postfix operator — ``x%member``, ``x(i)``.  ``C++`` binds
+    ``.``/``[]``/``()`` tighter than ``*``, so an unparenthesized
+    ``*static_cast<T*>(_p_x).member`` parses as ``*(cast(...).member)`` and
+    g++ rejects it ("request for member in ... which is of pointer type").
+    A deref whose operand is a cast can never be a primary expression, so
+    the parens are correct by construction for every consumer.
     """
     ptr_name: str = ""       # void* pointer name (e.g. "_p_y")
     target_type: str = ""    # C++ type (e.g. "f2c_real")
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
-        return f"*static_cast<{self.target_type}*>({self.ptr_name})"
+        return f"(*static_cast<{self.target_type}*>({self.ptr_name}))"
 
 
 @dataclass
@@ -1304,12 +1314,21 @@ class CppFunctionPtrCall(CppExpression):
     return_type: str = "void"   # e.g. "f2c_real"
     n_args: int = 1             # number of void* args in the signature
     call_args: List[CppExpression] = field(default_factory=list)
+    # The called address when it is not a bare parameter name: a derived
+    # type's procedure-pointer component (``test%test(error)``).  Preferred
+    # over ``ptr_name`` when set, so the pointer slot keeps its own typed
+    # expression instead of being flattened to text by its producer.
+    ptr_expr: Optional[CppExpression] = None
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
         void_sig = ", ".join(["void*"] * self.n_args) if self.n_args else ""
         rendered = ", ".join(a.render(emit_type) for a in self.call_args)
+        if self.ptr_expr is not None:
+            ptr = self.ptr_expr.render(emit_type)
+        else:
+            ptr = self.ptr_name
         return (f"(*reinterpret_cast<{self.return_type}(*)({void_sig})>"
-                f"({self.ptr_name}))({rendered})")
+                f"({ptr}))({rendered})")
 
 
 @dataclass

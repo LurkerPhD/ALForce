@@ -4243,6 +4243,8 @@ def _lower_hir_pointer_assign(stmt: HirPointerAssignment, ctx: LowerContext) -> 
     Array:  p => target → p.bind_to(target);
     """
     pname = stmt.pointer_name
+    if stmt.pointer_target is not None:
+        return _lower_member_ptr_assign(stmt, ctx)
     if not pname:
         return None
     safe_p = _safe_ident(pname)
@@ -4279,6 +4281,42 @@ def _lower_hir_pointer_assign(stmt: HirPointerAssignment, ctx: LowerContext) -> 
     return [CppExprStmt(expr_obj=CppBinaryOp(
         left=CppVariableRef(name=safe_p), op=" = ",
         right=CppAddrOf(inner=CppVariableRef(name=tname))))]
+
+
+def _lower_member_ptr_assign(stmt: HirPointerAssignment,
+                             ctx: LowerContext) -> Optional[List[CppStatement]]:
+    """``obj%comp => value`` — pointer assignment whose target is a data-ref.
+
+    The component involved is a procedure-pointer component, whose C++
+    representation is the ABI's opaque ``void*`` (type_mapping
+    ``derived_type_member_to_cpp_member``), so the statement is a plain
+    store of a code address.  Which address is the same distinction the
+    argument classifier draws between a dummy that already holds one and a
+    named procedure whose address must be taken — that decision lives in
+    ``abi.call_lowering.wrap_proc_pointer_target``, never here.
+    """
+    lhs = lower_expr(stmt.pointer_target, ctx)
+    if lhs is None:
+        return None
+    rhs = _lower_proc_pointer_value(stmt.target, ctx)
+    if rhs is None:
+        return None
+    return [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
+
+
+def _lower_proc_pointer_value(target: Optional[HirExpr],
+                              ctx: LowerContext) -> Optional[CppExpression]:
+    """The address stored by a procedure-pointer assignment's RHS."""
+    from src.abi.call_lowering import wrap_proc_pointer_target
+    if isinstance(target, HirFunctionCall) and not target.args \
+            and target.name.lower() == "null":
+        return CppLiteral(value="nullptr")
+    if isinstance(target, HirVariable):
+        name = target.name.lower()
+        return wrap_proc_pointer_target(
+            name, is_param=ctx.global_symbols.is_dummy_param(name))
+    # A component or another procedure pointer already holds the address.
+    return lower_expr(target, ctx)
 
 
 def _fallback_ptr_assign(safe_p: str, target_expr: CppExpression) -> List[CppStatement]:

@@ -206,6 +206,13 @@ class LowerContext:
     # CppType — see _lower_member_access / _member_c_array_extents.
     struct_members: Dict[str, Dict[str, tuple]] = field(default_factory=dict)
 
+    # ── Derived type type-bound procedures (from PassContext struct_defs) ──
+    # struct_name → binding_name → CppStructBinding.  A call ``o%name(...)``
+    # is lowered as a call to the BOUND procedure with the object as its
+    # passed-object argument; without this table the name has no member to
+    # resolve to and would lower as a (nonexistent) struct field.
+    struct_bindings: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
     # ── FORMAT labels for current unit (subset from FormatCollectorPass) ──
     format_labels: Dict[int, str] = field(default_factory=dict)  # label → format string
 
@@ -4588,10 +4595,66 @@ def _member_is_scalar_string(ctx: LowerContext, target_expr: Any,
     return isinstance(mtype, CppStringType)
 
 
+def _type_bound_binding(expr: Any, ctx: LowerContext) -> Optional[Any]:
+    """The type-bound procedure a member reference designates, or None.
+
+    ``o%name`` where ``name`` is not a member of the declared type's struct
+    is a reference to that type's bound procedure of that name (F2018 R446).
+    The binding table lives on the struct definition — the same authority
+    ``ctx.struct_members`` is read from — so the name is resolved against the
+    declared type, never against a name-keyed side table.
+    """
+    from src.hir.nodes import HirMemberAccess as _HirMA
+    if not isinstance(expr, _HirMA) or not expr.member:
+        return None
+    sname = _resolve_struct_name(ctx, expr.target)
+    if sname is None:
+        return None
+    return (ctx.struct_bindings or {}).get(sname, {}).get(expr.member.lower())
+
+
+def _bound_call_args(binding: Any, obj: Any, actuals: List[Any],
+                     ctx: LowerContext) -> List[Any]:
+    """Actual arguments of a type-bound call, passed-object inserted.
+
+    The passed-object dummy is the callee's FIRST dummy (F2018 R447: the
+    pass-arg-spec is omitted or names that first dummy in every binding the
+    corpora write).  A binding declared NOPASS injects no object at all.
+    """
+    args = list(actuals)
+    if getattr(binding, 'nopass', False):
+        return args
+    args.insert(0, obj)
+    return args
+
+
+def _bound_call_expr(binding: Any, expr: Any,
+                     ctx: LowerContext) -> Optional[CppExpression]:
+    """Lower ``o%name(a, b)`` of a type-bound procedure to a call of the
+    procedure the binding names, with ``o`` as its passed-object argument.
+
+    The members of ``HirMemberAccess.indices`` are the actual arguments when
+    the member is a binding (the parser records ``o%name(a)`` as a member
+    reference with a subscript list, exactly as it records ``o%arr(i)``);
+    a range pair can never be an actual argument, so it is dropped rather
+    than guessed as one.
+    """
+    from src.hir.nodes import HirExpr as _HirExpr
+    actuals = [i for i in (expr.indices or []) if isinstance(i, _HirExpr)]
+    args = _bound_call_args(binding, expr.target, actuals, ctx)
+    return _lower_user_call(binding.target, args, ctx)
+
 
 def _lower_member_access(expr: HirMemberAccess,
                          ctx: LowerContext) -> Optional[CppExpression]:
     """Convert HirMemberAccess to CppMemberAccess, or None on failure."""
+    # A type-bound procedure reference ``o%name(...)`` is a CALL of the bound
+    # procedure with the object as its passed-object argument — not a member
+    # access at all (the name is not a struct field).  Resolve it against the
+    # declared type's binding table before anything else looks at the member.
+    _bound = _type_bound_binding(expr, ctx)
+    if _bound is not None and _bound.target:
+        return _bound_call_expr(_bound, expr, ctx)
     target = lower_expr(expr.target, ctx)
     if target is None:
         # Failed target lowering: propagate None (callers fall back to a

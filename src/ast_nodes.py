@@ -780,11 +780,37 @@ class TypeMember:
 
 
 @dataclass
+class TypeBoundProcedure:
+    """A TYPE block's ``CONTAINS`` binding — F2018 R446 (type-bound
+    procedure binding) or R450 (generic binding).
+
+    ``name`` is the binding name (how callers write ``obj%name``); ``target``
+    is the procedure it is bound to (``procedure :: name => target``), and
+    defaults to ``name`` when the ``=>`` clause is absent.  ``nopass`` is set
+    for a NOPASS binding (R447 pass-arg-spec): the passed-object dummy is
+    then NOT the target's first dummy, so a call must not inject the object.
+
+    A generic binding (``generic :: name => a, b``) has no single target; it
+    is recorded with an empty ``target`` and its specific binding names in
+    ``generics``, which the resolution layer uses to report rather than
+    guess.
+    """
+    name: str = ""
+    target: str = ""
+    nopass: bool = False
+    generics: list = field(default_factory=list)
+
+
+@dataclass
 class TypeDeclaration(ASTNode):
     """Fortran derived type definition: TYPE :: name ... END TYPE"""
     name: str = ""
     members: list = field(default_factory=list)  # list of TypeMember
     is_sequence: bool = False
+    # Type-bound procedure bindings declared in the type's CONTAINS block
+    # (list of TypeBoundProcedure).  Without them a call ``obj%binding(...)``
+    # has no declaration to resolve against at all.
+    bindings: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.TYPE_DECLARATION

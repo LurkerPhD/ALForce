@@ -1543,12 +1543,25 @@ class FortranParser(_ExprMixin):
 
         tdecl = TypeDeclaration(name=name, source_file=self.source_file)
 
-        # Parse members until END TYPE.
+        # Parse members/bindings until END TYPE.  The type's CONTAINS section
+        # is tracked here rather than inside _parse_type_block_line: it is a
+        # property of where the line sits in the block, and it is what
+        # distinguishes the two meanings of the PROCEDURE keyword — before
+        # CONTAINS it introduces a proc-COMPONENT (R741), inside it a
+        # type-BOUND procedure (R446).
+        in_contains = False
         while self.peek().kind != TokenKind.EOF:
             self.skip_eol()
             if self.peek().kind == TokenKind.EOF:
                 break
-            if not self._parse_type_block_line(tdecl):
+            if (not in_contains
+                    and self.peek().kind == TokenKind.KEYWORD
+                    and self.peek().value.upper() == "CONTAINS"):
+                self.advance()
+                self.skip_to_eol()
+                in_contains = True
+                continue
+            if not self._parse_type_block_line(tdecl, in_contains):
                 break
         return tdecl
 
@@ -1576,8 +1589,14 @@ class FortranParser(_ExprMixin):
             if self.match(TokenKind.DELIMITER, ":"):
                 self.advance()
 
-    def _parse_type_block_line(self, tdecl: TypeDeclaration) -> bool:
-        """Parse one TYPE-block line; False when END TYPE was consumed."""
+    def _parse_type_block_line(self, tdecl: TypeDeclaration,
+                               in_contains: bool = False) -> bool:
+        """Parse one TYPE-block line; False when END TYPE was consumed.
+
+        *in_contains* is True once the block's CONTAINS keyword has been
+        consumed: from there on the PROCEDURE keyword introduces a type-bound
+        procedure binding (R446) rather than a proc-component (R741).
+        """
         if self.match(TokenKind.KEYWORD, "END"):
             self.advance()
             if self.peek().kind == TokenKind.KEYWORD \
@@ -1600,13 +1619,26 @@ class FortranParser(_ExprMixin):
             return True
         if self.peek().kind == TokenKind.KEYWORD \
                 and self.peek().value.upper() == "CONTAINS":
-            # Skip the remaining type body (type-bound procedures).
+            # A second CONTAINS (already in the section): not legal Fortran,
+            # but skipping the rest of the block is the safe reading of a
+            # malformed one.
             while self.peek().kind != TokenKind.EOF:
                 if self.match(TokenKind.KEYWORD, "END"):
                     break
                 self.skip_to_eol()
                 self.skip_eol()
             return False
+        _kw = str(self.peek().value or "").upper() \
+            if self.peek().kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) \
+            else ""
+        if in_contains and _kw in ("PROCEDURE", "GENERIC", "FINAL"):
+            # Matched on the TEXT, not on TokenKind.KEYWORD: GENERIC and FINAL
+            # are not in the lexer's keyword set, so they arrive as
+            # identifiers — a keyword-only test dropped a `generic ::` binding
+            # without a trace.  Inside a type's CONTAINS section these three
+            # words are the binding-statement keywords and nothing else.
+            self._parse_type_bound_procedure(tdecl)
+            return True
         if self.peek().kind == TokenKind.KEYWORD \
                 and self.peek().value.upper() == "PROCEDURE":
             # proc-component-def-stmt (F2018 R741): the TYPE block's
@@ -1622,7 +1654,8 @@ class FortranParser(_ExprMixin):
         tok = self.peek()
         if tok.kind == TokenKind.KEYWORD and tok.value.upper() in (
                 "INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX",
-                "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX", "TYPE"):
+                "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX", "TYPE",
+                "CLASS"):
             mem_decl = self.parse_declaration()
             if mem_decl is not None:
                 is_pointer = "POINTER" in getattr(mem_decl, "attributes", [])
@@ -1630,6 +1663,137 @@ class FortranParser(_ExprMixin):
         else:
             self.skip_to_eol()
         return True
+
+    def _parse_type_bound_procedure(self, tdecl: TypeDeclaration) -> None:
+        """Parse one binding statement of a TYPE block's CONTAINS section.
+
+        F2018 R446 ``procedure [(interface-name)] [, binding-attr-list] ::
+        binding-name [=> procedure-name]`` and R450 ``generic :: generic-name
+        => binding-name-list``.  ``final`` (R454) declares a finalization
+        subroutine, which has no callable binding name; it is consumed and
+        dropped.
+
+        A binding's declaration lives in the type that owns it (that is the
+        Fortran rule: the binding is a component of the derived type), so it
+        is recorded on ``tdecl.bindings`` — the same place the type's members
+        are recorded — rather than in any name-keyed side table.
+        """
+        from src.ast_nodes import TypeBoundProcedure
+        kw = self.peek().value.upper()
+        if kw == "FINAL":
+            self.skip_to_eol()
+            return
+        if kw == "GENERIC":
+            self.advance()
+            self._skip_type_colons_for_bindings()
+            name = ""
+            specifics: list = []
+            while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+                tok = self.peek()
+                if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    text = str(self.advance().value).lower()
+                    if not name:
+                        name = text
+                    else:
+                        specifics.append(text)
+                    continue
+                self.advance()  # '=>' / ',' separators
+            if name:
+                tdecl.bindings.append(TypeBoundProcedure(
+                    name=name.lower(), target="", generics=specifics))
+            return
+        # PROCEDURE [(interface-name)] [, binding-attr-list] :: name [=> target]
+        self.advance()  # PROCEDURE
+        if self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(":
+            depth = 0
+            while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+                t = self.advance()
+                if t.kind == TokenKind.DELIMITER and t.value == "(":
+                    depth += 1
+                elif t.kind == TokenKind.DELIMITER and t.value == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+        nopass = False
+        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            tok = self.peek()
+            if tok.kind == TokenKind.DELIMITER and tok.value == ":":
+                break
+            if str(tok.value).upper() == "NOPASS":
+                nopass = True
+            if str(tok.value).upper() == "PASS":
+                # PASS [(arg-name)]: the passed-object dummy is named.  The
+                # target's first dummy is only the default, so a PASS(arg)
+                # binding whose target does not list arg first is NOT
+                # modelled — record it as nopass-free but keep the name out
+                # (the call lowering needs the target signature to place it).
+                self.advance()
+                if self.peek().kind == TokenKind.DELIMITER \
+                        and self.peek().value == "(":
+                    depth = 0
+                    while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+                        t = self.advance()
+                        if t.kind == TokenKind.DELIMITER and t.value == "(":
+                            depth += 1
+                        elif t.kind == TokenKind.DELIMITER and t.value == ")":
+                            depth -= 1
+                            if depth == 0:
+                                break
+                continue
+            self.advance()
+        self._skip_type_colons_for_bindings()
+        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            tok = self.peek()
+            if tok.kind == TokenKind.DELIMITER and tok.value == ",":
+                self.advance()
+                continue
+            if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                binding_name = str(self.advance().value).lower()
+                target = binding_name
+                if self.peek().kind == TokenKind.DELIMITER \
+                        and self.peek().value == "(":
+                    # ``procedure :: name(arg)`` — a parameterized binding
+                    # (Fortran 2018 R446 does not allow it, but a source-level
+                    # macro that has not been expanded writes this shape).
+                    # Consume the group; it is not a second binding name.
+                    depth = 0
+                    while self.peek().kind not in (TokenKind.EOL,
+                                                   TokenKind.EOF):
+                        t = self.advance()
+                        if t.kind == TokenKind.DELIMITER and t.value == "(":
+                            depth += 1
+                        elif t.kind == TokenKind.DELIMITER and t.value == ")":
+                            depth -= 1
+                            if depth == 0:
+                                break
+                # ``=> procedure-name`` (the lexer emits '=' then '>').
+                if self.match(TokenKind.OPERATOR, "=") \
+                        and self.pos + 1 < len(self.tokens) \
+                        and self.tokens[self.pos + 1].kind == TokenKind.OPERATOR \
+                        and self.tokens[self.pos + 1].value == ">":
+                    self.advance()  # =
+                    self.advance()  # >
+                    if self.peek().kind in (TokenKind.IDENTIFIER,
+                                            TokenKind.KEYWORD):
+                        target = str(self.advance().value).lower()
+                tdecl.bindings.append(TypeBoundProcedure(
+                    name=binding_name, target=target, nopass=nopass))
+                continue
+            self.advance()  # skip unexpected tokens
+
+    def _skip_type_colons_for_bindings(self) -> None:
+        """Skip the ``::`` separator of a CONTAINS binding statement.
+
+        Unlike ``_skip_type_colons`` this also skips the binding attribute
+        list that may precede it (``procedure, public :: name``), since R446
+        puts the attributes before the ``::`` and nothing else after it.
+        """
+        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            if self.peek().kind == TokenKind.DELIMITER \
+                    and self.peek().value == ":":
+                break
+            self.advance()
+        self._skip_type_colons()
 
     def _parse_structure_record_member(self,
                                        sdecl: StructureDeclaration) -> None:
@@ -3083,8 +3247,16 @@ class FortranParser(_ExprMixin):
         # identical.  Canonicalize to the spaced form used downstream.
         var_type = self._normalize_double_type(var_type)
 
-        # Handle TYPE(name) — parse the type name and reset var_type
-        if var_type == "TYPE" and self.match(TokenKind.DELIMITER, "("):
+        # Handle TYPE(name) / CLASS(name) — parse the type name, reset
+        # var_type.  F2018 R702: a CLASS(name) type-spec is the polymorphic
+        # form of the same declared type; alforce has no polymorphic
+        # dispatch, so an entity declared ``class(t)`` is exactly a ``t``
+        # (which is what the standard guarantees for the non-polymorphic
+        # case, and what every ``class(t) :: self`` passed-object dummy in
+        # the corpora is).  Normalizing to TYPE(t) here keeps ONE spelling
+        # for the declared type downstream.
+        if var_type in ("TYPE", "CLASS") \
+                and self.match(TokenKind.DELIMITER, "("):
             self.advance()  # consume (
             type_name = ""
             if self.peek().kind == TokenKind.IDENTIFIER:
@@ -6444,7 +6616,8 @@ def _indices_from_tokens(tokens: List[Token]) -> list:
 
 
 _TYPE_KEYWORDS = ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX",
-                  "LOGICAL", "CHARACTER", "BYTE", "TYPE", "DOUBLECOMPLEX")
+                  "LOGICAL", "CHARACTER", "BYTE", "TYPE", "DOUBLECOMPLEX",
+                  "CLASS")
 
 _IO_KEYWORDS = ("READ", "WRITE", "PRINT", "OPEN", "CLOSE", "REWIND",
                 "BACKSPACE", "ENDFILE", "INQUIRE")
@@ -6495,7 +6668,7 @@ _KEYWORD_DISPATCH = {
 
 _CONTAINS_TYPE_KEYWORDS = ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION",
                            "COMPLEX", "LOGICAL", "CHARACTER", "BYTE",
-                           "DOUBLECOMPLEX")
+                           "DOUBLECOMPLEX", "CLASS")
 
 # Keywords that start a statement (anything else is an assignment).
 _ASSIGNMENT_KEYWORDS = frozenset((
@@ -6508,7 +6681,7 @@ _ASSIGNMENT_KEYWORDS = frozenset((
     "OPEN", "CLOSE", "REWIND", "BACKSPACE", "ENDFILE", "INQUIRE",
     "FORMAT", "WHERE", "FORALL", "SELECT", "ALLOCATE", "DEALLOCATE",
     "NULLIFY", "ASSIGN", "ENTRY", "NAMELIST", "ELSE", "ELSEIF", "ENDIF",
-    "ENDDO", "CASE", "CONTAINS", "USE", "INCLUDE", "TYPE",
+    "ENDDO", "CASE", "CONTAINS", "USE", "INCLUDE", "TYPE", "CLASS",
     "DOUBLECOMPLEX", "STRUCTURE", "RECORD", "BLOCK", "PROCEDURE",
 ))
 

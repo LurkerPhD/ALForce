@@ -388,10 +388,30 @@ class HirStructureMember:
 
 
 @dataclass
+class HirStructureBinding:
+    """A type-bound procedure binding declared in a TYPE's CONTAINS block.
+
+    ``name`` is the binding name (what a caller writes after ``%``) and
+    ``target`` the procedure it is bound to.  It belongs to the structure
+    definition that declares it — the same structure ``members`` belongs to —
+    so a member access resolves through the declared type, never through a
+    name-keyed side table (F2018 R446: the binding is a component of the
+    derived type).
+    """
+    name: str = ""
+    target: str = ""
+    nopass: bool = False
+    generics: List[str] = field(default_factory=list)
+
+
+@dataclass
 class HirStructureDef(HirStmt):
     """A STRUCTURE / TYPE definition (F77 STRUCTURE or F90 TYPE)."""
     name: str = ""
     members: List[HirStructureMember] = field(default_factory=list)
+    # Type-bound procedure bindings (HirStructureBinding), from the type's
+    # CONTAINS block.
+    bindings: List[HirStructureBinding] = field(default_factory=list)
 
 
 @dataclass

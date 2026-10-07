@@ -25,6 +25,25 @@ class CppStructDef:
     name: str = ""
     members: List['CppStructMember'] = field(default_factory=list)
     comment: str = ""
+    # Type-bound procedure bindings of the Fortran derived type, as
+    # ``CppStructBinding`` entries.  They are NOT C++ fields (a binding is a
+    # procedure, not storage), but they belong to the same declaration
+    # authority as ``members``: a call ``obj%name(...)`` resolves ``name``
+    # through the declared type, so the table travels with the struct.
+    bindings: List['CppStructBinding'] = field(default_factory=list)
+
+
+@dataclass
+class CppStructBinding:
+    """A derived type's type-bound procedure binding.
+
+    ``name`` is the binding name written after ``%``; ``target`` the
+    procedure it dispatches to; ``nopass`` True when the binding is declared
+    NOPASS (so no passed-object argument is injected).
+    """
+    name: str = ""
+    target: str = ""
+    nopass: bool = False
 
 
 @dataclass

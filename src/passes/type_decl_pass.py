@@ -13,7 +13,7 @@ from src.cpp_ir.cpp_types import (
     CppType, CppArrayType, CppStringType,
     CppNamedType,
 )
-from src.cpp_ir.nodes import CppStructDef
+from src.cpp_ir.nodes import CppStructDef, CppStructBinding
 from src.type_mapping import (
     fortran_to_cpp_type, TypeMappingFlags, derived_type_member_to_cpp_member,
 )
@@ -356,7 +356,11 @@ class TypeDeclPass(Pass):
                     for m in stmt.members)
                 if cpp_member is not None
             ]
-            result.append(CppStructDef(name=stmt.name, members=members))
+            result.append(CppStructDef(
+                name=stmt.name, members=members,
+                bindings=[CppStructBinding(name=b.name, target=b.target,
+                                           nopass=b.nopass)
+                          for b in getattr(stmt, 'bindings', [])]))
 
         for child in getattr(hu, 'contains', []):
             result.extend(self._collect_hir_structs(child, flags,

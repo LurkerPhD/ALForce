@@ -504,6 +504,22 @@ def _build_struct_members(ctx_pass: PassContext
     return result
 
 
+def _build_struct_bindings(ctx_pass: PassContext) -> Dict[str, Dict[str, Any]]:
+    """Build ``{struct_name: {binding_name: CppStructBinding}}``.
+
+    A derived type's type-bound procedures are declared in the type
+    definition, beside its members and under the same struct name, so they
+    are read from the same authority ``_build_struct_members`` reads.
+    """
+    result: Dict[str, Dict[str, Any]] = {}
+    sd_dict = ctx_pass.struct_defs or {}
+    for file_defs in sd_dict.values():
+        for sd in file_defs:
+            for b in getattr(sd, 'bindings', None) or []:
+                result.setdefault(sd.name, {})[b.name] = b
+    return result
+
+
 def _is_equiv_view_alias(s: Any) -> bool:
     """True for an EQUIVALENCE view alias declaration.
 
@@ -763,6 +779,7 @@ class LowerToCppIRPass(Pass):
             assign_label_codes=assign_label_codes,
             struct_types=_build_struct_type_map(ctx_pass),
             struct_members=_build_struct_members(ctx_pass),
+            struct_bindings=_build_struct_bindings(ctx_pass),
             format_labels=fmt_labels,
             module_proc_map=ctx_pass.module_proc_map or {},
             module_rename_map=ctx_pass.module_rename_map or {},

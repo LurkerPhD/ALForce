@@ -176,6 +176,7 @@ class ExprTypeResolutionPass(Pass):
         self._ctx = ctx
         self._flags = flags
         self._struct_member_types = self._build_struct_member_types(ctx)
+        self._struct_bindings = self._build_struct_bindings(ctx)
         self._unit_params = collect_unit_param_decls(ctx.hir_units)
         self._unresolved = 0
         for hu in ctx.hir_units or []:
@@ -197,6 +198,26 @@ class ExprTypeResolutionPass(Pass):
             for sd in file_defs:
                 result.setdefault(sd.name.lower(), {}) \
                     .update({m.name.lower(): m.type for m in sd.members})
+        return result
+
+    @staticmethod
+    def _build_struct_bindings(ctx: PassContext) -> Dict[str, Dict[str, Any]]:
+        """``{struct_name: {binding_name: CppStructBinding}}``.
+
+        A derived type's type-bound procedures are declared in the same
+        place its members are (the type definition), so they are read from
+        the same authority — ``ctx.struct_defs`` /
+        ``ctx.external_struct_defs`` — and keyed by the same struct name.
+        """
+        result: Dict[str, Dict[str, Any]] = {}
+        for file_defs in (ctx.struct_defs or {}).values():
+            for sd in file_defs:
+                for b in getattr(sd, 'bindings', None) or []:
+                    result.setdefault(sd.name.lower(), {})[b.name.lower()] = b
+        for file_defs in (ctx.external_struct_defs or {}).values():
+            for sd in file_defs:
+                for b in getattr(sd, 'bindings', None) or []:
+                    result.setdefault(sd.name.lower(), {})[b.name.lower()] = b
         return result
 
     # ── Unit / statement walk ────────────────────────────────────
@@ -686,8 +707,41 @@ class ExprTypeResolutionPass(Pass):
         if sname is None:
             return None
         member = (expr.member or "").lower()
-        return (self._struct_member_types.get(sname, {})
-                .get(member))
+        declared = self._struct_member_types.get(sname, {})
+        if member in declared:
+            return declared[member]
+        # The name is not a data member: it may be a TYPE-BOUND PROCEDURE of
+        # the declared type (``o%failed()``), whose declared type is the
+        # bound procedure's result type.  Fortran resolves a member access
+        # against the type's own declaration, so members and bindings are
+        # looked up in the same place — never in a name-keyed side table.
+        binding = self._struct_bindings.get(sname, {}).get(member)
+        if binding is None:
+            return None
+        return self._binding_result_type(binding)
+
+    def _binding_result_type(self, binding: Any) -> Optional[CppType]:
+        """Type of a reference to the type-bound procedure *binding*.
+
+        A binding designates the procedure it is bound to, so the type of a
+        reference to it is that procedure's result type — read from
+        ``callee_signatures``, the same authority ``_call_type`` uses for an
+        ordinary call.  A SUBROUTINE result is void, and reports the void
+        CppType rather than None: the reference IS resolved, and None would
+        tell the H008 gate the opposite.  A binding whose target is not a
+        known procedure (a generic binding, or a target this conversion has
+        no signature for) stays None, so H008 keeps reporting it.
+        """
+        target = (getattr(binding, 'target', '') or '')
+        if not target:
+            return None
+        sig = (self._ctx.callee_signatures or {}).get(target)
+        if sig is None:
+            return None
+        ret = sig.get('return_type')
+        if ret is None or is_void_cpp_type(ret):
+            return CppFundamentalType("void", 0)
+        return ret
 
     def _member_slice_type(self, expr: HirSubstringRef) -> Optional[CppType]:
         """Type of a member-chain slice ``o%items(...)``."""

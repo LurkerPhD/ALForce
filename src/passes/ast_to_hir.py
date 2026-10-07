@@ -1532,7 +1532,8 @@ class FortranASTToHIRPass(Pass):
             return self._convert_declaration(node, label)
 
         if tt in ("TypeDeclaration", "StructureDeclaration"):
-            from src.hir.nodes import HirStructureDef, HirStructureMember
+            from src.hir.nodes import (HirStructureDef, HirStructureMember,
+                                       HirStructureBinding)
             name = node.get("name", "").lower()
             members = []
             for m in node.get("members", []):
@@ -1553,7 +1554,18 @@ class FortranASTToHIRPass(Pass):
                         is_pointer=m.get("is_pointer", False),
                         is_allocatable=m.get("is_allocatable", False),
                     ))
-            return HirStructureDef(name=name, members=members, label=label)
+            bindings = [
+                HirStructureBinding(
+                    name=(b.get("name", "") or "").lower(),
+                    target=(b.get("target", "") or "").lower(),
+                    nopass=bool(b.get("nopass", False)),
+                    generics=[str(g).lower()
+                              for g in (b.get("generics", []) or [])],
+                )
+                for b in node.get("bindings", []) if isinstance(b, dict)
+            ]
+            return HirStructureDef(name=name, members=members,
+                                   bindings=bindings, label=label)
 
         if tt == "InterfaceBlock":
             from src.hir.nodes import HirInterfaceBlock

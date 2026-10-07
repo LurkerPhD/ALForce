@@ -62,6 +62,7 @@ WRAPPER_FIELDS = {
     "args",        # List[HirCallArg]  → covered by HirCallArg.expr checks
     "groups",      # List[List[HirEquivMember]] → equivalence aliasing, no expr
     "members",     # List[HirStructureMember]  → type components, no expr
+    "bindings",    # List[HirStructureBinding] → type-bound procedures, no expr
     "variables",   # List[HirSymbol]          → declarations, walked separately
     "dimensions",  # List[HirDim]             → checked as its own fields
     # Unit-level structure, not statement-level children: a unit's parameter

@@ -7,7 +7,7 @@ ABI argument wrapping is delegated to ``src.abi.call_lowering``
 """
 
 from __future__ import annotations
-from typing import (Dict, List, Optional, Protocol, Tuple, TypeGuard,
+from typing import (Any, Dict, List, Optional, Protocol, Tuple, TypeGuard,
                     Union)
 
 from src.cpp_ir.nodes import (
@@ -27,7 +27,7 @@ from src.hir.nodes import (
     HirVariable, HirVariable as _HirVar,
 )
 from src.lowering.expr_hir import (lower_expr, LowerContext, resolve_rename,
-                                   module_proc_owner)
+                                   module_proc_owner, _type_bound_binding)
 from src.abi.call_lowering import wrap_call_arg
 from src.abi.calling import needs_hidden_char_len, param_void_ptr_name
 from src.abi.names import F2C_INTEGER_CTOR, default_int_type_name
@@ -467,6 +467,30 @@ def _lower_component_call(stmt: HirCall,
     return [call_stmt]
 
 
+def _bound_call_stmt(stmt: HirCall, binding: Any,
+                     ctx: LowerContext) -> HirCall:
+    """Rewrite ``CALL o%name(args)`` as a direct call of the bound procedure.
+
+    The name becomes the bound procedure and the object is inserted as the
+    callee's first dummy — the passed-object argument (F2018 R447); a NOPASS
+    binding injects nothing.  The keyword-argument indices are positions
+    among the ACTUAL arguments, so they shift by the same insertion offset —
+    otherwise a keyword would name the wrong slot once the object is
+    prepended.
+    """
+    import dataclasses
+    obj = getattr(stmt.called_via, 'target', None)
+    args = list(stmt.args)
+    shift = 0
+    if not getattr(binding, 'nopass', False):
+        args.insert(0, HirCallArg(expr=obj))
+        shift = 1
+    kw = [(n, i + shift)
+          for (n, i) in (getattr(stmt, 'keyword_args', None) or [])]
+    return dataclasses.replace(stmt, name=binding.target, args=args,
+                               called_via=None, keyword_args=kw)
+
+
 def _build_call_expr(name: str, call_args: List[CppExpression],
                      ctx: LowerContext) -> CppExpression:
     """Build the call expression with the correct ABI call wrapper."""
@@ -601,8 +625,19 @@ def _apply_keyword_args(stmt: HirCall, kw_pairs: List[Tuple[str, int]],
 def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower a HirCall to CppStatement(s) with typed ABI wrapping."""
 
-    if getattr(stmt, 'called_via', None) is not None:
-        return _lower_component_call(stmt, ctx)
+    via = getattr(stmt, 'called_via', None)
+    if via is not None:
+        # A type-bound procedure call ``CALL o%name(a)`` parses to the same
+        # ``called_via`` shape as a procedure-pointer COMPONENT call (F2018
+        # R1521 ``data-ref % binding-name``), but it is a different thing: the
+        # name is a declared binding of the type, and the call goes to the
+        # procedure it is bound to with ``o`` as the passed-object argument.
+        # Only a name that is NOT a binding is a component.
+        binding = _type_bound_binding(via, ctx)
+        if binding is not None and binding.target:
+            stmt = _bound_call_stmt(stmt, binding, ctx)
+        else:
+            return _lower_component_call(stmt, ctx)
 
     name = resolve_rename(stmt.name.lower(), ctx)
 

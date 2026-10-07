@@ -538,14 +538,37 @@ def literal_to_cpp(lit_type: str, value: Any) -> Optional[str]:
         sv = str(value).upper()
         return "true" if sv in (".TRUE.", ".T.", "TRUE") else "false"
     if lit_type == "CHARACTER":
-        s = str(value)
-        if (s.startswith("'") and s.endswith("'")) \
-                or (s.startswith('"') and s.endswith('"')):
-            q = s[0]
-            s = s[1:-1].replace(q * 2, q)
-        s = s.replace("\\", "\\\\").replace('"', '\\"')
+        payload = character_literal_payload(value)
+        if payload is None:
+            # Not a quoted literal — the value is already the text (a
+            # caller-rendered payload), the historical behavior.
+            payload = str(value)
+        s = payload.replace("\\", "\\\\").replace('"', '\\"')
         return f'"{s}"'
     return None
+
+
+def character_literal_payload(value: Any) -> Optional[str]:
+    """The characters a CHARACTER literal denotes, without its delimiters.
+
+    Single authority for reading a Fortran CHARACTER literal's text: strips
+    the surrounding quotes (either kind) and collapses a doubled quote to the
+    one character it stands for (``'it''s'`` → ``it's``).  A kind prefix
+    (``CK_'x'``) never reaches here — the parser stores the literal without
+    it.  ``None`` when *value* is not a quoted literal.
+
+    Both consumers need the same answer for "what is this literal's text":
+    ``literal_to_cpp`` renders it into a C++ literal, and the length of a
+    ``CHARACTER(LEN=*), PARAMETER`` is that text's length (F2018 7.4.4.2).
+    """
+    if value is None:
+        return None
+    s = str(value)
+    if len(s) < 2 or s[0] != s[-1] or s[0] not in ("'", '"'):
+        return None
+    q = s[0]
+    return s[1:-1].replace(q * 2, q)
+
 
 def fstring_type_name(length: int) -> str:
     """C++ runtime type name for a fixed-length Fortran string."""

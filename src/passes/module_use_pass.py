@@ -301,6 +301,24 @@ class ModuleUsePass(Pass):
                 for sym in stmt.variables:
                     vname = sym.name.lower()
                     if vname:
+                        # The scoped symbol table is the semantic authority for
+                        # a declaration's facts, and it can be AHEAD of the
+                        # declaration node: ``CHARACTER(LEN=*),PARAMETER`` takes
+                        # its length from its own value (F2018 7.4.4.2), which
+                        # only the CHARACTER-length pass resolves — the
+                        # declaration node's symbol is still untyped here while
+                        # the module-scope table symbol is not.  Reading the
+                        # declaration alone dropped such a PARAMETER from the
+                        # module's export set and from the global scope
+                        # altogether, so every using unit resolved it to
+                        # nothing (H007) and, worse, a bare ``USE`` missed it in
+                        # ``module_use_map`` and the implicit resolver minted a
+                        # same-named local that shadowed the constant.
+                        if sym.cpp_type is None:
+                            _tbl = ctx.global_symbols.lookup_in_unit(
+                                mname, vname, hu.file_id or "")
+                            if _tbl is not None and _tbl.cpp_type is not None:
+                                sym = _tbl
                         self._record_module_var(
                             sym, stmt, visibility, info_list, ctx,
                             default_private, explicit_public, explicit_private)
@@ -344,14 +362,20 @@ class ModuleUsePass(Pass):
                            explicit_private: Set[str]) -> None:
         """Record one module variable's visibility/type/param/init."""
         vname = sym.name.lower()
-        # PRIVATE attribute on the declaration (captured onto the symbol by
-        # SymbolCollectorPass, or still in the raw attributes at unit-test
-        # level); a PUBLIC attribute wins over the module default.
+        # PRIVATE/PUBLIC attr-spec on the DECLARATION (F2018 R802) — read from
+        # the raw attributes when the symbol does not carry the flag.  Both
+        # halves are needed: the native-module derivation path never runs
+        # SymbolCollectorPass (which is what stamps ``is_private`` /
+        # ``is_public`` onto a symbol), so a declaration's own attr-spec is the
+        # only authority there.  Honouring PRIVATE but not PUBLIC made every
+        # ``integer,parameter,public`` declaration of a bare-``private`` module
+        # invisible to USE association.
         visibility[vname] = self._var_visibility(
             vname,
             bool(getattr(sym, 'is_private', False))
             or "PRIVATE" in [a.upper() for a in stmt.attributes],
-            bool(getattr(sym, 'is_public', False)),
+            bool(getattr(sym, 'is_public', False))
+            or "PUBLIC" in [a.upper() for a in stmt.attributes],
             default_private, explicit_public, explicit_private)
         gs = ctx.global_symbols
         gs_sym = gs.lookup_global(vname)

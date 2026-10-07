@@ -1790,7 +1790,9 @@ class FortranASTToHIRPass(Pass):
             return None
         if not vt_upper or is_meta:
             return None
-        from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+        from src.type_mapping import (
+            fortran_to_cpp_type, TypeMappingFlags, character_literal_payload,
+        )
         from src.ast_nodes import FortranType
         file_flags = flags_for_file(self._ctx, getattr(self, '_current_file_id', ''))
         flags = TypeMappingFlags(
@@ -1821,6 +1823,29 @@ class FortranASTToHIRPass(Pass):
                     var_type, kind, raw_length, raw_dims, deferred=True)
                 return fortran_to_cpp_type(ft_obj, flags)
             if cl < 0:
+                # CHARACTER(LEN=*): assumed length.  A named constant is not
+                # dynamic — ``character(len=*),parameter :: s = 'abc'`` takes
+                # the length of its value (F2018 7.4.4.2), and that value sits
+                # on this same declaration.  Resolving it HERE, where the
+                # declaration's type is decided once for every consumer (the
+                # pipeline's SymbolCollectorPass copies ``sym.cpp_type`` when
+                # it is set, and the native-module derivation reads the same
+                # field), is what keeps the constant from being typed
+                # ``f2c::fstring<0>`` — which stores and prints nothing
+                # (json_parameters' space/slash/tilde, json_string_utilities'
+                # slash/tilde).
+                # A dummy argument or function result keeps None (and its
+                # -1 marker): its length arrives as the hidden length
+                # parameter.
+                _raw_init = vi.get("initial_value")
+                if isinstance(_raw_init, dict) \
+                        and _raw_init.get("lit_type") == "CHARACTER":
+                    _payload = character_literal_payload(
+                        _raw_init.get("value"))
+                    if _payload:
+                        _ft_obj = FortranType.from_decl(
+                            var_type, kind, len(_payload), raw_dims)
+                        return fortran_to_cpp_type(_ft_obj, flags)
                 return None
             raw_length = cl if cl > 0 else 1  # bare CHARACTER → character*1
         # Array dimensions: use the RESOLVED dims (PARAMETER names inlined,

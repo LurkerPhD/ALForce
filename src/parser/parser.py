@@ -1955,6 +1955,17 @@ class FortranParser(_ExprMixin):
                 self.tokens[self.pos + 1].value.upper() == "PROCEDURE"):
                 self.advance()  # MODULE
                 self.advance()  # PROCEDURE
+                # R1509 makes the `::` separator OPTIONAL.  It is lexed as
+                # two ':' delimiter tokens, and without skipping it the name
+                # list below started on a ':' and collected NOTHING — so every
+                # specific written `module procedure :: name` was dropped from
+                # the interface and the generic reached the emitter as a bare
+                # name (the corpus spelling; the round-26 audit's
+                # `module procedure add_i, add_r` case had no `::`).
+                if self.match(TokenKind.DELIMITER, ":"):
+                    self.advance()
+                    if self.match(TokenKind.DELIMITER, ":"):
+                        self.advance()
                 # F2018 C.10.3: the list is comma-separated and may name any
                 # number of specifics.  Keeping only the first dropped every
                 # later one from the generic-resolution candidate set, so a

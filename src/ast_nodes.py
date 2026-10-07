@@ -625,8 +625,14 @@ class Deallocate(ASTNode):
 
 @dataclass
 class NullifyStmt(ASTNode):
-    """NULLIFY statement (disassociate pointer)."""
-    names: list = field(default_factory=list)
+    """NULLIFY statement (disassociate pointer).
+
+    ``targets`` holds one pointer-object DESIGNATOR per element (F2018
+    R939/R940: ``variable-name | structure-component``), parsed by the
+    ordinary data-ref path — so a component (``h%q``) or a subscripted chain
+    (``x%arr(i)%p``) survives, instead of a bare-name list.
+    """
+    targets: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.NULLIFY

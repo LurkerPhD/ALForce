@@ -4395,34 +4395,68 @@ def _lower_ptr_to_array(safe_p: str, tsafe: str) -> List[CppStatement]:
             name=tsafe, indices=[CppLiteral(value="1")]))))]
 
 
-def _lower_hir_nullify(stmt: HirNullify, ctx: LowerContext) -> Optional[List[CppStatement]]:
-    """Lower HirNullify to clear pointer variable.
+def _nullify_is_array_pointer(target: HirExpr) -> bool:
+    """True when a NULLIFY designator's final pointer is an array pointer.
 
-    For arr<T,N> / ptr_array<T> array pointers: call p.nullify()
-    For scalar_ptr<T> / raw scalar pointers:     p = nullptr;
+    Read from the DESIGNATOR's own resolved type (the HIR expression the type
+    pass typed), so the rule holds whether the pointer-object is a bare
+    variable or a component (``x%arr``).  An array pointer needs its own
+    ``.nullify()``; a scalar pointer (``f2c::scalar_ptr<T>``) is a plain
+    null assignment.
+    """
+    from src.cpp_ir.cpp_types import (
+        CppArrayType as _CArrType, CppTemplateType as _CTplType,
+        KIND_PTR_ARRAY as _KPA)
+    t = getattr(target, "cpp_type", None)
+    if isinstance(t, _CArrType):
+        return True
+    return isinstance(t, _CTplType) and t.kind == _KPA
+
+
+def _lower_hir_nullify(stmt: HirNullify, ctx: LowerContext) -> Optional[List[CppStatement]]:
+    """Lower HirNullify to clear each pointer-object.
+
+    The pointer-object is a DESIGNATOR (F2018 R940), so a bare variable and a
+    structure-component / subscripted data-ref take the SAME path: the
+    designator is lowered through the ordinary expression authority and then
+    disassociated.  Array pointers (``arr<T,N>`` / ``ptr_array<T>``) call
+    ``.nullify()``; scalar pointers assign ``nullptr`` (``f2c::scalar_ptr<T>``
+    provides ``operator=(std::nullptr_t)``).
     """
     stmts: List[CppStatement] = []
     gs = ctx.global_symbols
-    for name in stmt.names:
-        sym = gs.get(name.lower())
-        is_ptr_array = False
-        if sym and sym.cpp_type:
-            from src.cpp_ir.cpp_types import CppArrayType as _CArrType, CppTemplateType as _CTplType, KIND_PTR_ARRAY as _KPA
-            is_ptr_array = isinstance(sym.cpp_type, _CArrType) or (
-                isinstance(sym.cpp_type, _CTplType) and sym.cpp_type.kind == _KPA
-            )
-        if is_ptr_array:
-            # arr<T,N> or ptr_array<T> array pointer → p.nullify()
+    for target in stmt.targets:
+        if isinstance(target, HirVariable):
+            # Bare variable: keep the historical symbol-table spelling.
+            name = target.name
+            sym = gs.get(name.lower())
+            is_ptr_array = False
+            if sym and sym.cpp_type:
+                from src.cpp_ir.cpp_types import CppArrayType as _CArrType, CppTemplateType as _CTplType, KIND_PTR_ARRAY as _KPA
+                is_ptr_array = isinstance(sym.cpp_type, _CArrType) or (
+                    isinstance(sym.cpp_type, _CTplType) and sym.cpp_type.kind == _KPA
+                )
             safe = _safe_ident(name)
-            stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
-                name=f"{safe}.nullify")))
+            if is_ptr_array:
+                stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
+                    name=f"{safe}.nullify")))
+            else:
+                stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
+                    left=CppVariableRef(name=safe),
+                    op=" = ",
+                    right=CppLiteral(value="nullptr"))))
+            continue
+        # Designator (obj%comp, arr(i)%comp, ...): lower the data-ref, then
+        # disassociate it through the same array/scalar split.
+        lhs = lower_expr(target, ctx)
+        if lhs is None:
+            continue
+        if _nullify_is_array_pointer(target):
+            stmts.append(CppExprStmt(expr_obj=CppMethodCall(
+                target=lhs, method="nullify")))
         else:
-            # Raw scalar pointer → p = nullptr;
-            safe = _safe_ident(name)
             stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
-                left=CppVariableRef(name=safe),
-                op=" = ",
-                right=CppLiteral(value="nullptr"))))
+                left=lhs, op=" = ", right=CppLiteral(value="nullptr"))))
     return stmts if stmts else None
 
 

@@ -1494,8 +1494,10 @@ class FortranASTToHIRPass(Pass):
             )
 
         if tt == "NullifyStmt":
-            names = [n.lower() for n in node.get("names", [])]
-            return HirNullify(names=names, label=label)
+            targets = [self._convert_expr(t)
+                       for t in node.get("targets", [])]
+            return HirNullify(targets=[t for t in targets if t is not None],
+                              label=label)
 
         if tt == "PointerStmt":
             return self._convert_pointer_stmt(node, label)

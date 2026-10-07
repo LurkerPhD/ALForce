@@ -986,8 +986,13 @@ class HirPointerAssignment(HirStmt):
 
 @dataclass
 class HirNullify(HirStmt):
-    """NULLIFY statement."""
-    names: List[str] = field(default_factory=list)
+    """NULLIFY statement.
+
+    ``targets`` are the pointer-object DESIGNATORS (HIR expressions), one per
+    element of the statement's list — a bare variable (``p``) or a
+    structure-component / subscripted data-ref (``h%q``, ``x%arr(i)%p``).
+    """
+    targets: List[HirExpr] = field(default_factory=list)
 
 
 # ═══════════════════════════════════════════════════════════════════

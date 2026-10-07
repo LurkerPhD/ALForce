@@ -5032,25 +5032,41 @@ class FortranParser(_ExprMixin):
         return Deallocate(allocations=allocations, stat_var=stat_var)
 
     def parse_nullify(self) -> ASTNode:
-        """Parse NULLIFY statement: NULLIFY(pointer [, pointer ...])"""
+        """Parse NULLIFY statement: NULLIFY(pointer-object [, pointer-object ...])
+
+        F2018 R939/R940: each ``pointer-object`` is a DESIGNATOR
+        (``variable-name | structure-component``), not merely a bare name —
+        so ``nullify(h%q)``, ``nullify(x%arr(i)%p)`` are as valid as
+        ``nullify(p)``.  The designator is parsed by the SAME path every
+        other data-ref statement uses (``parse_assignment_or_call``), so the
+        member chain / subscript forms cannot drift from the rest of the
+        parser.
+        """
         self.advance()  # consume NULLIFY
         # NULLIFY always has a parenthesized list. But handle the case
         # where it might be parsed without parens (just skip to end of statement).
         if self.match(TokenKind.DELIMITER, "("):
             self.advance()
-            names = []
-            # Collect all comma-separated pointer names
-            while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                names.append(self.advance().value)
-                if not self.match(TokenKind.DELIMITER, ","):
+            targets = []
+            # Collect all comma-separated pointer-object designators
+            while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
+                if self.match(TokenKind.DELIMITER, ")"):
                     break
+                obj = self.parse_assignment_or_call()
+                if obj is None:
+                    break
+                targets.append(obj)
+                if self.match(TokenKind.DELIMITER, ","):
+                    self.advance()
+                    continue
+                break
+            if self.match(TokenKind.DELIMITER, ")"):
                 self.advance()
-            self.expect(TokenKind.DELIMITER, ")")
-            return NullifyStmt(names=names)
+            return NullifyStmt(targets=targets)
         else:
             # No parens — just consume remaining tokens until EOL
             self.skip_to_eol()
-            return NullifyStmt(names=[])
+            return NullifyStmt(targets=[])
 
     # ── Control flow ───────────────────────────────────────────
 

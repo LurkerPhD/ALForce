@@ -1039,7 +1039,7 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
     block and a converted ``TYPE`` block emit byte-identical ``struct`` field
     names (Fortran names are case-insensitive).
     """
-    from src.cpp_ir.cpp_types import CppTemplateType, KIND_PTR_ARRAY, KIND_DESC_ARRAY
+    from src.cpp_ir.cpp_types import CppTemplateType, KIND_PTR_ARRAY, KIND_DESC_ARRAY, KIND_SCALAR_PTR
     from src.cpp_ir.nodes import CppStructMember
 
     var_type = (member.var_type or "").upper()
@@ -1135,11 +1135,22 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
         elif isinstance(d, (int, float)):
             extents.append(str(int(d)))
 
-    if member.is_pointer and extents:
+    if member.is_pointer:
         from src.abi.types import type_to_string
         elem_name = type_to_string(cpp_elem)
-        ptr_type = CppTemplateType(kind=KIND_PTR_ARRAY,
-                                   name=ptr_array_type_name(elem_name))
+        if extents:
+            # Array POINTER component — the runtime owning array pointer.
+            ptr_type = CppTemplateType(kind=KIND_PTR_ARRAY,
+                                       name=ptr_array_type_name(elem_name))
+        else:
+            # SCALAR POINTER component (``integer, pointer :: q``) — the same
+            # ``f2c::scalar_ptr<T>`` a scalar POINTER *variable* becomes in
+            # DeclResolutionPass, so ``nullify(x%q)`` / ``x%q => t`` lower to
+            # the identical representation at both sites.  Without this the
+            # member fell through to its bare element type (``f2c_i4 q``),
+            # which is not disassociable and cannot accept a null assignment.
+            ptr_type = CppTemplateType(kind=KIND_SCALAR_PTR,
+                                       name=scalar_ptr_type_name(elem_name))
         return CppStructMember(name=member.name.lower(), type=ptr_type,
                                array_extents=[], init=None)
 

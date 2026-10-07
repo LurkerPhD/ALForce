@@ -1,0 +1,5 @@
+{
+  "source": "https://github.com/opencollab/arpack-ng.git",
+  "corpus_folder": "benchmark/018-arpack-ng",
+  "checkout": "arpack-ng"
+}

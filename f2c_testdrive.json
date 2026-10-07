@@ -1,0 +1,21 @@
+{
+  "comment": "test-drive Fortran-to-C++ project config (alforce benchmark corpus). The corpus is FETCHED and its protocol CAPTURED by PDD (ALCorpora) into benchmark/020-test-drive/; this config only says how ALForce consumes it. Nothing here restates the build.",
+  "tree_root": "build_test_drive",
+  "protocol": "benchmark/020-test-drive/protocol.json",
+  "corpus_root": "benchmark/020-test-drive",
+  "setup_script": "scripts_v2/util/corpus_setup/ensure_corpus.py",
+  "setup_args": [
+    "--descriptor",
+    "scripts_v2/util/corpus_setup/testdrive.corpus.json"
+  ],
+  "binary_name": "test-drive",
+  "driver_pair": "gfortran->g++",
+  "cpp_root": "${TREE}/cpp_candidates",
+  "runtime_include": "src",
+  "policy_flags": [
+    "-falign-functions=64",
+    "-DF2C_NO_BLAS"
+  ],
+  "target_dir": "build_test_drive",
+  "origin_instance": "origin_release"
+}

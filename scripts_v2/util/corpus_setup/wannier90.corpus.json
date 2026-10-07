@@ -1,0 +1,5 @@
+{
+  "source": "https://github.com/wannier-developers/wannier90.git",
+  "corpus_folder": "benchmark/015-wannier90",
+  "checkout": "wannier90"
+}

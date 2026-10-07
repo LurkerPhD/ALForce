@@ -1,0 +1,21 @@
+{
+  "comment": "toml-f Fortran-to-C++ project config (alforce benchmark corpus). The corpus is FETCHED and its protocol CAPTURED by PDD (ALCorpora) into benchmark/017-toml-f/; this config only says how ALForce consumes it. Nothing here restates the build.",
+  "tree_root": "build_tomlf",
+  "protocol": "benchmark/017-toml-f/protocol.json",
+  "corpus_root": "benchmark/017-toml-f",
+  "setup_script": "scripts_v2/util/corpus_setup/ensure_corpus.py",
+  "setup_args": [
+    "--descriptor",
+    "scripts_v2/util/corpus_setup/tomlf.corpus.json"
+  ],
+  "binary_name": "toml-f",
+  "driver_pair": "gfortran->g++",
+  "cpp_root": "${TREE}/cpp_candidates",
+  "runtime_include": "src",
+  "policy_flags": [
+    "-falign-functions=64",
+    "-DF2C_NO_BLAS"
+  ],
+  "target_dir": "build_tomlf",
+  "origin_instance": "origin_release"
+}

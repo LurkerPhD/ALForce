@@ -1,0 +1,21 @@
+{
+  "comment": "wannier90 Fortran-to-C++ project config (alforce benchmark corpus). The corpus is FETCHED and its protocol CAPTURED by PDD (ALCorpora) into benchmark/015-wannier90/; this config only says how ALForce consumes it. Nothing here restates the build.",
+  "tree_root": "build_wannier90",
+  "protocol": "benchmark/015-wannier90/protocol.json",
+  "corpus_root": "benchmark/015-wannier90",
+  "setup_script": "scripts_v2/util/corpus_setup/ensure_corpus.py",
+  "setup_args": [
+    "--descriptor",
+    "scripts_v2/util/corpus_setup/wannier90.corpus.json"
+  ],
+  "binary_name": "wannier90",
+  "driver_pair": "gfortran->g++",
+  "cpp_root": "${TREE}/cpp_candidates",
+  "runtime_include": "src",
+  "policy_flags": [
+    "-falign-functions=64",
+    "-DF2C_NO_BLAS"
+  ],
+  "target_dir": "build_wannier90",
+  "origin_instance": "origin_release"
+}

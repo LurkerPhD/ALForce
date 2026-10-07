@@ -1,0 +1,5 @@
+{
+  "source": "https://github.com/jacobwilliams/json-fortran.git",
+  "corpus_folder": "benchmark/016-json-fortran",
+  "checkout": "json-fortran"
+}

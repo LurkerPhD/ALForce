@@ -1,0 +1,5 @@
+{
+  "source": "https://github.com/fortran-lang/test-drive.git",
+  "corpus_folder": "benchmark/020-test-drive",
+  "checkout": "test-drive"
+}

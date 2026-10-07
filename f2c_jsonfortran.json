@@ -1,0 +1,21 @@
+{
+  "comment": "json-fortran Fortran-to-C++ project config (alforce benchmark corpus). The corpus is FETCHED and its protocol CAPTURED by PDD (ALCorpora) into benchmark/016-json-fortran/; this config only says how ALForce consumes it. Nothing here restates the build.",
+  "tree_root": "build_jsonfortran",
+  "protocol": "benchmark/016-json-fortran/protocol.json",
+  "corpus_root": "benchmark/016-json-fortran",
+  "setup_script": "scripts_v2/util/corpus_setup/ensure_corpus.py",
+  "setup_args": [
+    "--descriptor",
+    "scripts_v2/util/corpus_setup/jsonfortran.corpus.json"
+  ],
+  "binary_name": "json-fortran",
+  "driver_pair": "gfortran->g++",
+  "cpp_root": "${TREE}/cpp_candidates",
+  "runtime_include": "src",
+  "policy_flags": [
+    "-falign-functions=64",
+    "-DF2C_NO_BLAS"
+  ],
+  "target_dir": "build_jsonfortran",
+  "origin_instance": "origin_release"
+}

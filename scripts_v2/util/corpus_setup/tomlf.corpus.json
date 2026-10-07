@@ -1,0 +1,5 @@
+{
+  "source": "https://github.com/toml-f/toml-f.git",
+  "corpus_folder": "benchmark/017-toml-f",
+  "checkout": "toml-f"
+}

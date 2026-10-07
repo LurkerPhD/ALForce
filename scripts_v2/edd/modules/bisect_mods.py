@@ -187,6 +187,34 @@ def bisect_prepare(ctx) -> str:
     # fresh target gets a real index — otherwise every stem lands in one
     # flat layer and consumer-before-producer bisection is lost.
     edd_mods.edd_ensure_candidates(ctx)
+    # The conversion's OWN failures — stems that produced no .cpp — are
+    # repaired HERE, by the same module edd_loop runs at this exact point in
+    # its flow (between ``edd_ensure_candidates`` and the state load), so
+    # find_bad_apples has the EDD loop's F2C_FAIL capability rather than a
+    # second implementation of it.
+    #
+    # Without this the stem is bisected like any other: with no .cpp the
+    # overlay asks CMake for a file that is not there ("Cannot find source
+    # file: <stem>.cpp"), the batch fails at CONFIGURE, the stem walks down
+    # to a single-stem BUILD_FAIL and the fix agent is handed the literal
+    # string "BUILD_FAIL" instead of the generator's own error for that stem.
+    # Under the default ``--target PASS`` it is not even a suspect
+    # (``_normalize_states`` filters by state), so nothing acted on it at
+    # all.
+    #
+    # The trigger is the artifact, not a state word: ``edd_fix_f2c_failures``
+    # selects from the conversion's own record and its loop guard is
+    # ``_translated`` — whether the stem now HAS a ``.cpp``.  It never asks
+    # ``decision.classify``, whose range {BUILD_FAIL, DIFF, TIMEOUT, SLOW,
+    # CRASHED, PASS} cannot contain F2C_FAIL by construction.  It is a no-op
+    # without ``--fix`` and when ``fix_trigger_states`` drops F2C_FAIL, the
+    # same two gates the EDD loop and the per-stem fix honour.
+    # ``--fix`` is read the way every other bisect module reads it
+    # (``getattr(..., 'fix', False)``) so a context that never carries the
+    # flag — the flow's own unit fixtures — is not crashed by the call; the
+    # module keeps the authoritative gate either way.
+    if getattr(ctx, 'fix', False):
+        edd_mods.edd_fix_f2c_failures(ctx)
     ctx.stem_status = st.load_state(ctx.state_path)
     # edd_ensure_candidates guarantees cpp_candidates *presence* AND
     # *freshness* (the single ensure_current choke point); the dependency

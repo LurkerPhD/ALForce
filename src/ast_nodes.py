@@ -68,6 +68,9 @@ class NodeType(Enum):
     INTERFACE = auto()
     USE = auto()
     CPP_DIRECTIVE = auto()  # C preprocessor directive (#ifdef/#else/#endif/...)
+    # Appended AFTER CPP_DIRECTIVE so every pre-existing member keeps the
+    # integer value serialized intermediates already carry.
+    ASSOCIATE_CONSTRUCT = auto()
 
 
 # ── AST Node base ──────────────────────────────────────────────────
@@ -413,6 +416,36 @@ class BlockConstruct(ASTNode):
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.BLOCK_CONSTRUCT
+
+
+@dataclass
+class Association:
+    """One ``name => selector`` binding of an ASSOCIATE construct.
+
+    ``target`` is the selector expression node; the AST→HIR bridge binds
+    ``name`` to it so references to the associate name resolve through it.
+    """
+    name: str = ""
+    target: Any = None
+
+
+@dataclass
+class AssociateConstruct(ASTNode):
+    """Fortran ASSOCIATE ... END ASSOCIATE construct (F2003 8.1.3).
+
+    ``associate (name => selector [, name => selector]...)`` gives each
+    selector a NAME that denotes it inside the block.  Like BLOCK, the
+    construct has no separate scoping in ALForce, so the AST→HIR bridge
+    expands ``body`` into the enclosing body — but first it binds every
+    associate name to its selector, because the name is a symbol whose
+    meaning is the selector, not a fresh variable.
+    """
+    name: str = ""            # optional construct name ([name:] ASSOCIATE)
+    associations: list = field(default_factory=list)  # List[Association]
+    body: list = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.node_type = NodeType.ASSOCIATE_CONSTRUCT
 
 
 @dataclass

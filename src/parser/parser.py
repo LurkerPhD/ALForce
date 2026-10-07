@@ -14,7 +14,7 @@ from src.lexer.lexer import Token, TokenKind, FORTRAN_KEYWORDS
 from src.ast_nodes import (
     Program, Subroutine, Function, BlockData, Module,
     Declaration, VariableInfo, Assignment, PointerAssignment, Call, IfBlock,
-    BlockConstruct, DoLoop, Goto, ComputedGoto, ArithmeticIf, Return,
+    BlockConstruct, AssociateConstruct, Association, DoLoop, Goto, ComputedGoto, ArithmeticIf, Return,
     Stop, IoStatement, Format, DataStmt, SelectCase,
     WhereConstruct, ForallConstruct,
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
@@ -5637,6 +5637,92 @@ class FortranParser(_ExprMixin):
 
         return self._parse_forall_body(indices, mask)
 
+    def parse_associate_construct(self) -> AssociateConstruct:
+        """Parse ``ASSOCIATE (name => selector [, ...]) ... END ASSOCIATE``.
+
+        F2003 8.1.3: each associate name is a symbol that, inside the block,
+        denotes its selector.  ALForce has no block scoping (same as BLOCK),
+        so the node is flattened into the enclosing body by the AST→HIR
+        bridge; the bridge is also what binds each name to its selector, so
+        the name resolves through the alias instead of being an untyped
+        reference (H007/H008).
+
+        Both ``END ASSOCIATE`` and the single-token ``ENDASSOCIATE`` close
+        the construct (gfortran accepts both, verified).  A bare ``END`` is
+        left for the enclosing unit — it is that unit's END, not ours.
+        """
+        self.advance()  # consume ASSOCIATE
+        if not self.match(TokenKind.DELIMITER, "("):
+            raise ParseError("Expected '(' after ASSOCIATE", self.peek())
+        self.advance()  # consume (
+
+        associations: List[Association] = []
+        while True:
+            tok = self.peek()
+            if tok.kind == TokenKind.DELIMITER and tok.value == ")":
+                self.advance()
+                break
+            if tok.kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                raise ParseError("Expected associate name", tok)
+            assoc_name = self.advance().value.lower()
+            # ``=>`` lexes as the two OPERATOR tokens '=' '>'.
+            if not self.match(TokenKind.OPERATOR, "="):
+                raise ParseError(
+                    f"Expected '=>' after associate name '{assoc_name}'",
+                    self.peek())
+            self.advance()
+            if not self.match(TokenKind.OPERATOR, ">"):
+                raise ParseError(
+                    f"Expected '=>' after associate name '{assoc_name}'",
+                    self.peek())
+            self.advance()
+            target = self.parse_expression()
+            associations.append(Association(name=assoc_name, target=target))
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                continue
+            if self.match(TokenKind.DELIMITER, ")"):
+                self.advance()
+                break
+            raise ParseError("Expected ',' or ')' in ASSOCIATE selector list",
+                             self.peek())
+        self.skip_to_eol()
+
+        stmts: List[ASTNode] = []
+        while self.peek().kind != TokenKind.EOF:
+            self.skip_eol()
+            if self.peek().kind == TokenKind.EOF:
+                break
+            tok = self.peek()
+            if tok.kind == TokenKind.KEYWORD:
+                kw = tok.value.upper()
+                if kw == "ENDASSOCIATE":
+                    self.advance()
+                    self.skip_to_eol()
+                    break
+                if kw == "END":
+                    save = self.pos
+                    self.advance()
+                    if self.match(TokenKind.KEYWORD, "ASSOCIATE"):
+                        self.advance()
+                        self.skip_to_eol()
+                        break
+                    # Bare END — the enclosing unit's; leave it unconsumed.
+                    self.pos = save
+                    break
+            stmt = self.parse_statement()
+            if stmt is not None:
+                if isinstance(stmt, (list, tuple)):
+                    stmts.extend(stmt)
+                else:
+                    stmts.append(stmt)
+            else:
+                self.skip_to_eol()
+        node = AssociateConstruct()
+        node.associations = associations
+        node.body = stmts
+        return node
+
     def parse_block_construct(self) -> BlockConstruct:
         """Parse a Fortran BLOCK ... END BLOCK construct.
 
@@ -6649,6 +6735,7 @@ _KEYWORD_DISPATCH = {
     "STRUCTURE": "parse_structure_block",
     "RECORD": "parse_record_declaration",
     "BLOCK": "parse_block_construct",
+    "ASSOCIATE": "parse_associate_construct",
     "DIMENSION": "parse_dimension",
     "COMMON": "parse_common",  # returns list; callers must handle
     "ENTRY": "parse_entry",
@@ -6699,6 +6786,7 @@ _ASSIGNMENT_KEYWORDS = frozenset((
     "NULLIFY", "ASSIGN", "ENTRY", "NAMELIST", "ELSE", "ELSEIF", "ENDIF",
     "ENDDO", "CASE", "CONTAINS", "USE", "INCLUDE", "TYPE", "CLASS",
     "DOUBLECOMPLEX", "STRUCTURE", "RECORD", "BLOCK", "PROCEDURE",
+    "ASSOCIATE",
 ))
 
 # Type keywords usable as array-assignment variable names (TYPE(1) = expr).

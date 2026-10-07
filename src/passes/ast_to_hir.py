@@ -71,6 +71,10 @@ class FortranASTToHIRPass(Pass):
     def __init__(self) -> None:
         self._dc = DiagnosticCollector()
         self._param_values: Dict[str, Any] = {}
+        # Active ASSOCIATE alias scopes, innermost last.  Each entry maps an
+        # associate name (lowercased) to its selector's AST node; references
+        # to the name inside the construct resolve through it (F2003 8.1.3).
+        self._assoc_scopes: List[Dict[str, Any]] = []
 
     @staticmethod
     def _compute_array_size(dims: list) -> Optional[int]:
@@ -265,6 +269,7 @@ class FortranASTToHIRPass(Pass):
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
         self._ctx = ctx
+        self._assoc_scopes = []
         all_units: List[HirUnit] = []
 
         files = input_data.get("files", [])
@@ -694,6 +699,9 @@ class FortranASTToHIRPass(Pass):
                 # appears in.
                 stmts.extend(self._convert_body(node.get("body", [])))
                 continue
+            if node.get("__type__", "") == "AssociateConstruct":
+                stmts.extend(self._convert_associate(node))
+                continue
             s = self._convert_stmt(node)
             if s is not None:
                 # Preserve the source position so diagnostics can render a
@@ -705,6 +713,124 @@ class FortranASTToHIRPass(Pass):
                 )
                 stmts.append(s)
         return stmts
+
+    def _convert_associate(self, node: dict) -> List[HirStmt]:
+        """Expand an ASSOCIATE construct (F2003 8.1.3) into its body.
+
+        Each associate name denotes its selector inside the block; the name
+        is NOT a fresh variable, so the body's references to it must resolve
+        to the selector.  The alias scope is pushed while the body converts
+        (``_convert_expr_inner`` resolves through it), which also gives the
+        right nesting for ASSOCIATE inside ASSOCIATE.
+
+        Only a variable selector — a designator — is an alias.  A selector
+        that is an expression (a function reference, an arithmetic
+        expression, an array section) makes the name a NEW variable whose
+        value is the expression, which needs a type-inferred temporary;
+        lowering such a name as if it were the expression would be silently
+        wrong (e.g. an assignment to the name would target the expression),
+        so it is refused loudly instead.
+        """
+        scope: Dict[str, Any] = {}
+        for assoc in node.get("associations", []):
+            if not isinstance(assoc, dict):
+                continue
+            aname = (assoc.get("name", "") or "").lower()
+            target = assoc.get("target")
+            if not aname or not isinstance(target, dict):
+                continue
+            if not self._is_alias_designator(target):
+                raise PipelineError(
+                    f"ASSOCIATE selector for '{aname}' is not a variable "
+                    f"designator (expression selectors are not supported)")
+            scope[aname] = target
+        self._assoc_scopes.append(scope)
+        try:
+            return self._convert_body(node.get("body", []))
+        finally:
+            self._assoc_scopes.pop()
+
+    def _is_alias_designator(self, node: Any) -> bool:
+        """Whether an ASSOCIATE selector names a variable the name can alias.
+
+        True for a designator: a variable name, a component chain rooted in
+        one, an array ELEMENT (scalar subscripts only), or a character
+        substring.  False for anything else — a function reference, an array
+        section (a range subscript), or an arbitrary expression.
+
+        ``v(2)`` arrives from the expression parser as a ``FunctionCall``
+        (call-vs-array is decided later by ``_known_arrays``), so it counts
+        as an element designator only when its name is a known array.
+        """
+        if not isinstance(node, dict):
+            return False
+        tt = node.get("__type__", "")
+        if tt == "Identifier":
+            return True
+        if tt == "MemberAccess":
+            return self._is_alias_designator(node.get("target"))
+        if tt == "ArrayRef":
+            # An element designator has scalar subscripts; a range (a list
+            # entry) is a section, which is not an aliasable variable.
+            return all(not isinstance(i, list)
+                       for i in node.get("indices", []))
+        if tt == "FunctionCall":
+            args = node.get("args", [])
+            return (node.get("name", "").lower() in self._known_arrays
+                    and all(not isinstance(a, list) for a in args))
+        if tt == "SubstringRef":
+            return self._is_alias_designator(node.get("target"))
+        return False
+
+    def _resolve_assoc_name(self, low: str
+                            ) -> Optional[Tuple[Dict[str, Any], Any]]:
+        """Innermost ASSOCIATE binding for *low*: ``(scope, selector_ast)``.
+
+        Returns None when the name is not an associate name.  The caller
+        removes the binding for the duration of converting the selector, so
+        a self-alias (``associate (lexer => lexer)``) resolves to the OUTER
+        name rather than recursing forever.
+        """
+        for scope in reversed(self._assoc_scopes):
+            if low in scope:
+                return scope, scope[low]
+        return None
+
+    def _subscript_selector(self, selector: Any, indices: list,
+                            node: dict) -> Optional[dict]:
+        """``selector(subscripts)`` as an AST node, or None when the selector
+        cannot be an array base.
+
+        An associate name used as an array base (``ngs(1)`` with
+        ``ngs => wannier_plot%supercell``) is a subscript of the SELECTOR,
+        so the base is replaced by the selector's own base — the variable
+        name, or a MemberArrayRef for a component chain.
+
+        None means the associate name is not being used as an array of its
+        selector (a scalar selector, or one this path cannot express).  The
+        caller then keeps its ordinary behaviour, which reports the
+        unresolvable associate name (H007) instead of silently reading it as
+        a function or array of a variable that does not exist.
+        """
+        if not isinstance(selector, dict):
+            return None
+        base = selector.get("__type__", "")
+        loc = {k: node.get(k) for k in ("line", "col", "source_file", "label")}
+        if base == "Identifier":
+            name = selector.get("name", "")
+            if name.lower() not in self._known_arrays:
+                return None
+            return {"__type__": "ArrayRef", "name": name,
+                    "indices": indices, **loc}
+        if base == "MemberAccess":
+            return {
+                "__type__": "MemberArrayRef",
+                "target": selector.get("target"),
+                "member": selector.get("member", ""),
+                "indices": indices,
+                **loc,
+            }
+        return None
 
     def _convert_io_stmt(self, node: dict, label: int) -> Optional[HirIoStmt]:
         # Detect internal file: unit is a CHARACTER variable
@@ -1952,7 +2078,19 @@ class FortranASTToHIRPass(Pass):
         if tt == "Literal":
             return self._convert_literal_expr(node)
         if tt == "Identifier":
-            return HirVariable(name=node.get("name", "").lower())
+            low = node.get("name", "").lower()
+            # An ASSOCIATE name denotes its selector: resolve the reference
+            # to the selector's AST and convert THAT (see _resolve_assoc_name
+            # for the self-alias guard).
+            found = self._resolve_assoc_name(low)
+            if found is not None:
+                scope, target = found
+                del scope[low]
+                try:
+                    return self._convert_expr(target)
+                finally:
+                    scope[low] = target
+            return HirVariable(name=low)
         if tt == "BinaryOp":
             return HirBinaryOp(
                 op=node.get("op", ""),
@@ -2003,6 +2141,22 @@ class FortranASTToHIRPass(Pass):
 
     def _convert_array_ref_expr(self, node: Dict[str, Any]) -> HirExpr:
         raw_indices = node.get("indices", [])
+        # ``name(subscripts)`` where name is an ASSOCIATE name is a subscript
+        # of the selector, not of a variable called ``name``.
+        found = self._resolve_assoc_name(node.get("name", "").lower())
+        if found is not None:
+            scope, selector = found
+            low = node.get("name", "").lower()
+            del scope[low]
+            try:
+                sub = self._subscript_selector(
+                    selector, node.get("indices", []), node)
+                if sub is not None:
+                    converted = self._convert_expr(sub)
+                    if converted is not None:
+                        return converted
+            finally:
+                scope[low] = selector
         # Detect range/slice: indices[i] is a list → a(1:2) style
         if raw_indices and isinstance(raw_indices[0], list):
             # Single range with 1D array or CHARACTER var → substring/slice
@@ -2070,6 +2224,25 @@ class FortranASTToHIRPass(Pass):
 
     def _convert_call_expr(self, node: Dict[str, Any]) -> HirExpr:
         raw_name = node.get("name", "")
+        # ``name(args)`` where name is an ASSOCIATE name: call-vs-array is
+        # decided by the SELECTOR's symbol, not by one called ``name``, and
+        # neither a scalar selector nor an unknown call may be read as a
+        # function reference.  Resolve it as a subscript of the selector so
+        # a section/element selector lowers correctly; when the selector is
+        # not an array the ordinary path below reports the unresolvable name.
+        found = self._resolve_assoc_name(raw_name.lower())
+        if found is not None:
+            scope, selector = found
+            del scope[raw_name.lower()]
+            try:
+                sub = self._subscript_selector(
+                    selector, node.get("args", []), node)
+                if sub is not None:
+                    converted = self._convert_expr(sub)
+                    if converted is not None:
+                        return converted
+            finally:
+                scope[raw_name.lower()] = selector
         # Check if this is actually an array reference (not a function call)
         if raw_name.lower() in self._known_arrays:
             raw_indices = node.get("args", [])

@@ -99,9 +99,11 @@ def _build_and_maybe_benchmark(ctx, stem_status) -> tuple[bool, str, str]:
         return False, output, st.STATE_BUILD
     if not getattr(ctx.args, 'benchmark', False):
         return True, output, ''
-    exe_path = ctx.build_curr / 'bin' / ctx.builder.BINARY_NAME
+    # The plan resolves its own target (see edd_mods.bl_build_bench); the
+    # `<tree>/bin/<binary_name>` convention is a guess that is wrong for a
+    # library and for a tree corpus.
     bench_output, bench_ok = bench.run_benchmark_suite(
-        exe_path, cfg=ctx.cfg, origin_dir=ctx.origin_dir,
+        None, cfg=ctx.cfg, origin_dir=ctx.origin_dir,
         build_dir=ctx.build_curr)
     output += '\n' + bench_output
     bc = count.BenchCounts.parse(bench_output)

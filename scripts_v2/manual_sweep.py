@@ -62,9 +62,11 @@ def main() -> int:
     if args.build_only:
         return 0
 
-    exe_path = ctx.build_curr / 'bin' / ctx.builder.BINARY_NAME
+    # The plan resolves its own target (see edd_mods.bl_build_bench); the
+    # `<tree>/bin/<binary_name>` convention is a guess that is wrong for a
+    # library and for a tree corpus.
     bench_output, bench_ok = bench.run_benchmark_suite(
-        exe_path, cfg=ctx.cfg, origin_dir=ctx.origin_dir,
+        None, cfg=ctx.cfg, origin_dir=ctx.origin_dir,
         timeout=args.bench_timeout, build_dir=ctx.build_curr)
     sys.stdout.write(bench_output)
     if bench_ok:

@@ -304,9 +304,15 @@ def bl_build_bench(ctx) -> str:
         ctx.bl_ok, fort_out = ctx.builder._build_fort(
             ctx.build_curr, ctx.args.jobs, ctx.fflags, clean=True)
         if ctx.bl_ok:
-            exe = ctx.build_curr / 'bin' / ctx.builder.BINARY_NAME
+            # The plan resolves its OWN target: a product corpus's is the
+            # product (declared in `target.dirs`, not `bin/`), a tree
+            # corpus's is where its registrations live.  The
+            # `<tree>/bin/<binary_name>` convention is a guess that is wrong
+            # for both a library and a tree corpus — passing it as an
+            # override replaced the plan's answer with that guess, and the
+            # suite died on a path that does not exist.
             bench_out, bench_ok = bench.run_benchmark_suite(
-                exe, timeout=1800, cfg=ctx.cfg, origin_dir=ctx.origin_dir,
+                None, timeout=1800, cfg=ctx.cfg, origin_dir=ctx.origin_dir,
                 build_dir=ctx.build_curr)
             ctx.bl_output = fort_out + '\n' + bench_out
             ctx.bl_fail_details = bench.extract_fail_details(bench_out,

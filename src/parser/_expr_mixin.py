@@ -48,6 +48,9 @@ class _ExprHost:
     def match(self, kind: TokenKind, value: Optional[str] = None) -> bool:
         raise NotImplementedError
 
+    def _peek_next_kind(self) -> Optional[TokenKind]:
+        raise NotImplementedError
+
     def _try_parse_implied_do(self) -> Optional[Any]:
         raise NotImplementedError
 
@@ -183,9 +186,53 @@ class _ExprMixin(_ExprHost):
                                                indices)
         return left
 
+    def _try_kind_prefixed_char_literal(self) -> Optional[Literal]:
+        """Recognize ``kind_'...'`` — a CHARACTER literal with a KIND prefix.
+
+        F2018 R724: ``char-literal-constant`` is ``[kind-param _] '...'`` or
+        ``[kind-param _] "..."``, and ``kind-param`` is an integer kind
+        parameter written either as a digit-string or as a name
+        (``integer, parameter :: ck = kind('a')`` ... ``ck_'()'``).
+
+        The lexer necessarily delivers this as TWO tokens: the kind-param plus
+        its trailing ``_`` is scanned as one word (``ck_``, ``1_``) and the
+        quoted run as a separate STRING_LIT.  Nothing else in the grammar
+        places a name ending in ``_`` directly before a string literal, so the
+        token pair identifies the construct on its own — and it must, because
+        a blank between ``ck_`` and the quote is *free-form illegal* (gfortran:
+        ``ck_ 'a'`` → "Unclassifiable statement") while being *fixed-form
+        insignificant* (``ck_ 'a'`` and ``ck_'a'`` are the same program
+        there, and both reach the parser as this same token pair).
+
+        The kind selects the CHARACTER representation; the VALUE is the string
+        itself.  Every character kind the project can represent is the default
+        one (kind 1), which is exactly what the existing emitted
+        ``f2c_string`` is — so this returns the plain CHARACTER literal and
+        introduces no new runtime representation.
+
+        Leaving the pair unrecognized was not merely a wrong value: the
+        expression ended at the kind word, stranding the string literal as the
+        next "statement" inside the enclosing construct body, where
+        ``parse_statement`` refuses it without consuming — see
+        ``_require_progress`` and
+        tests/e2e_single/gap_kind_prefixed_char_literal.f90.
+        """
+        tok = self.peek()
+        if tok.kind not in (TokenKind.IDENTIFIER, TokenKind.INTEGER_LIT):
+            return None
+        if not tok.value.endswith("_"):
+            return None
+        if self._peek_next_kind() is not TokenKind.STRING_LIT:
+            return None
+        self.advance()  # the kind-param and its '_' (e.g. ck_ / 1_)
+        return Literal(value=self.advance().value, lit_type="CHARACTER")
+
     def parse_primary(self) -> Optional[ASTNode]:
         """Parse a primary expression."""
         tok = self.peek()
+        kind_char = self._try_kind_prefixed_char_literal()
+        if kind_char is not None:
+            return kind_char
         if tok.kind == TokenKind.OPERATOR and tok.value.upper() in (".TRUE.", ".FALSE."):
             self.advance()
             return Literal(value=tok.value.upper() == ".TRUE.", lit_type="LOGICAL")

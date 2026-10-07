@@ -302,6 +302,30 @@ class FortranParser(_ExprMixin):
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
             self.advance()
 
+    def _require_progress(self, iter_start: int) -> None:
+        """Fail loudly when a body loop would re-parse the same token forever.
+
+        A construct-body loop's fall-through calls ``parse_statement``, which
+        for a statement it does not recognize returns ``None`` *without
+        consuming a token*.  A loop that merely ignores the ``None`` then
+        re-enters on that same token and spins — 100% CPU, no output, no
+        diagnostic.  That is how tests/e2e_single/
+        gap_kind_prefixed_char_literal.f90 hung: ``v = ck_'()'`` parsed as
+        ``v = ck_`` and stranded the string literal as the next "statement".
+
+        Each loop records ``self.pos`` on entry and calls this before
+        re-entering, so a repeated position — which means the loop cannot
+        terminate, the body being a pure function of that position — is
+        reported at that token instead of burning CPU.  A loop whose body
+        ends in ``skip_to_eol`` needs no call: the token there is never an
+        EOL (the loop-top ``skip_eol`` consumed those), so that call always
+        advances at least one token.
+        """
+        if self.pos == iter_start:
+            raise ParseError(
+                "no progress parsing construct body — unrecognized token",
+                self.peek())
+
     def _try_parse_construct_name(self) -> str:
         """Try to parse a F90 construct name (e.g. 'outer:' in 'outer: do ...').
         Returns the name if found, empty string otherwise. Does not consume
@@ -5279,7 +5303,13 @@ class FortranParser(_ExprMixin):
         current_body: List[ASTNode] = []
         current_selectors = None
         is_default = False
+        # Any iteration that consumes no token would re-parse the same one
+        # forever; the fall-through below can leave the cursor put (see
+        # _require_progress).
+        _iter = -1
         while self.peek().kind != TokenKind.EOF:
+            self._require_progress(_iter)
+            _iter = self.pos
             self.skip_eol()
             if self.peek().kind == TokenKind.EOF:
                 break
@@ -5353,7 +5383,12 @@ class FortranParser(_ExprMixin):
         self.advance()  # consume EOL
         node = WhereConstruct(mask_expr=mask_expr)
         in_elsewhere = False  # True when parsing an ELSEWHERE branch
+        # Same liveness obligation as SELECT: the fall-through below can leave
+        # the cursor put (see _require_progress).
+        _iter = -1
         while self.peek().kind != TokenKind.EOF:
+            self._require_progress(_iter)
+            _iter = self.pos
             self.skip_eol()
             if self.peek().kind == TokenKind.EOF:
                 break
@@ -5503,7 +5538,12 @@ class FortranParser(_ExprMixin):
         self.advance()  # consume EOL
         node = ForallConstruct(indices=indices, mask=mask)
 
+        # Same liveness obligation as SELECT: the fall-through below can leave
+        # the cursor put (see _require_progress).
+        _iter = -1
         while self.peek().kind != TokenKind.EOF:
+            self._require_progress(_iter)
+            _iter = self.pos
             self.skip_eol()
             if self.peek().kind == TokenKind.EOF:
                 break

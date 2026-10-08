@@ -293,3 +293,119 @@ def test_no_unit_of_a_protocol_corpus_falls_back_to_its_last_component(path):
         f'{path.name}: {len(unowned)} unit(s) under no known root, so the '
         f'placement rule fell back to the last directory component; e.g. '
         f'{unowned[:3]}')
+
+
+# ── the two ways a converted file still lands where nobody looks ──────────
+
+def test_the_mover_leaves_a_tree_root_source_where_the_emitter_wrote_it(tmp_path):
+    """The emitter writes FLAT for a source at its tree's root; the mover
+    must therefore be given ``assign_dirs``'s answer for it, not
+    ``final_dirs``'s.
+
+    The two differ ONLY at the root (``''`` vs the root's own NAME), which is
+    why the error is invisible everywhere else: the mover's ``dst`` becomes
+    ``cpp_candidates/<rootname>/u.cpp``, the file EXISTS at ``cpp_candidates/
+    u.cpp``, and the move succeeds -- away from the one place the build looks.
+    Measured on 018-arpack-ng and 015-wannier90, whose root-level sources are
+    exactly this shape.
+    """
+    import convert_project
+
+    tree = tmp_path / 'tree'
+    nested = tree / 'sub'
+    nested.mkdir(parents=True)
+    at_root = tree / 'u.f'                 # at the tree ROOT -> flat ``''``
+    (tree / 'v.f').write_text('      subroutine s\n      end\n')
+    (nested / 'w.f').write_text('      subroutine s\n      end\n')
+    at_root.write_text('      subroutine s\n      end\n')
+
+    out = tmp_path / 'cpp_candidates'
+    out.mkdir()
+    # The flat output a repair path is for: the nested one really is misplaced.
+    for n in ('u.cpp', 'v.cpp', 'w.cpp'):
+        (out / n).write_text('// placeholder\n')
+
+    mover_map = convert_project.placement_dirs([at_root, tree / 'v.f',
+                                                nested / 'w.f'], [tree])
+    assert mover_map[at_root.resolve()] == '', (
+        f'the mover must be given the emitter\'s answer for a root source; '
+        f'got {mover_map[at_root.resolve()]!r}')
+
+    convert_project.organize_pipeline_output(out, mover_map)
+
+    assert (out / 'u.cpp').is_file(), (
+        'a source at the tree root is written flat and must STAY flat -- the '
+        'mover moved it to ' + str(sorted(p.name for p in out.rglob("u.cpp"))))
+    assert (out / 'v.cpp').is_file(), 'v.f is also at the root: it must stay'
+    assert (out / 'sub' / 'w.cpp').is_file(), (
+        'a genuinely misplaced nested file must still be repaired')
+    assert not (out / 'tree').exists(), (
+        'nothing may be moved below a directory named after the root')
+
+
+def test_the_fallback_step_is_told_the_tree_roots(tmp_path):
+    """``transpile`` is spelled its roots; ``fallback`` was not.
+
+    A fallback stub is the output of a source that FAILED, so it is placed by
+    the same rule as a converted one.  Without the roots, ``_rel_output_path``
+    falls back to the flat answer and the stub lands at the output ROOT.
+    """
+    from src.pipeline import _build_step_cmd
+
+    cmd = _build_step_cmd('fallback', 'src/steps/step_fallback.py',
+                          work_dir=str(tmp_path / 'work'),
+                          paths=None, config_path=None,
+                          output_dir=str(tmp_path / 'out'),
+                          include_dirs=None, fc='gfortran',
+                          int8=False, real8=False, fno_automatic=False,
+                          finit_local_zero=False, inplace=False, force=False,
+                          tree_roots=['/tree/root'])
+    assert '--tree-root' in cmd, (
+        f'fallback must be told the tree roots; got {cmd}')
+    assert '/tree/root' in cmd, (
+        f'the root VALUE must reach the step; got {cmd}')
+
+
+def test_a_failed_sources_stub_lands_below_its_own_tree(tmp_path, monkeypatch):
+    """End to end through the step's own entry point.
+
+    Measured on 017-toml-f: the stubs for ``test/unit/build.f`` and
+    ``src/tomlf/ser.f`` were written to ``cpp_candidates/{build,ser}.cpp``
+    while the build names ``cpp_candidates/test/unit/build.cpp`` and
+    ``cpp_candidates/src/tomlf/ser.cpp``.
+    """
+    import sys
+
+    from src.steps import step_fallback
+
+    tree = tmp_path / 'tree'
+    unit = tree / 'test' / 'unit'
+    unit.mkdir(parents=True)
+    src = unit / 'build.f'
+    src.write_text('      subroutine build\n      end\n')
+    at_root = tree / 'top.f'
+    at_root.write_text('      subroutine top\n      end\n')
+
+    work = tmp_path / 'work'
+    work.mkdir()
+    (work / 'parse.json').write_text(json.dumps({'files': [
+        {'id': 'build', 'status': 'error', 'source_path': str(src),
+         'errors': ['synthetic']},
+        {'id': 'top', 'status': 'error', 'source_path': str(at_root),
+         'errors': ['synthetic']},
+    ]}))
+    (work / 'survey.json').write_text(json.dumps({'files': []}))
+
+    out = tmp_path / 'cpp_candidates'
+    monkeypatch.setattr(sys, 'argv', [
+        'step_fallback.py', '--work-dir', str(work),
+        '--output-dir', str(out), '--tree-root', str(tree)])
+    step_fallback.main()
+
+    assert (out / 'test' / 'unit' / 'build.cpp').is_file(), (
+        'the stub keeps the source\'s path below its tree root; found '
+        + str(sorted(str(p.relative_to(out)) for p in out.rglob('build.cpp'))))
+    assert (out / 'top.cpp').is_file(), (
+        'a source at the tree root stays flat')
+    assert not (out / 'build.cpp').exists(), (
+        'the stub must NOT land at the output root')

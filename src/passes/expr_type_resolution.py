@@ -636,7 +636,14 @@ class ExprTypeResolutionPass(Pass):
             _t = self._reduction_intrinsic_type(expr)
             if _t is not None:
                 return _t
-            return None
+            # EXCEPT ALSO the type CONVERSIONS, whose result type the
+            # standard fixes from the call's own KIND selector (INT/REAL/DBLE
+            # — intrinsics.TYPE_CONVERSION_INTRINSICS) and not from the
+            # runtime domain at all.  A GENERIC type-bound reference is
+            # resolved by its ACTUALS' types (select_generic_target), and a
+            # conversion is the only place that type is written for
+            # ``json%update(p, to_unicode(path), real(val,RK), found)``.
+            return self._conversion_intrinsic_type(expr)
         sig = (self._ctx.callee_signatures or {}).get(expr.name.lower())
         if sig is not None:
             ret = sig.get("return_type")
@@ -707,6 +714,64 @@ class ExprTypeResolutionPass(Pass):
         from src.hir.implicit import default_implicit_cpp_type
         return default_implicit_cpp_type(
             expr.name.lower(), self._ctx.int_width, self._ctx.real_width)
+
+    def _conversion_intrinsic_type(self, expr: HirFunctionCall
+                                   ) -> Optional[CppType]:
+        """Result type of a type-CONVERSION intrinsic, or ``None``.
+
+        ``INT(x[,kind])`` is an integer of that kind and ``REAL(x[,kind])`` a
+        real of that kind (F2018 16.9.100 / 16.9.161); ``DBLE`` is REAL with
+        kind 8 (16.9.47).  The family is the intrinsic's identity and the
+        width comes from the KIND selector — positional or the keyword form
+        ``INT(x, KIND=8)`` — defaulting to the file's width for that family
+        when no selector is written.  Those are the only two inputs, which is
+        why the answer is available in the semantic layer even though the
+        rest of an intrinsic's result type is the runtime's business.
+
+        The selector is read with ``eval_kind_constant`` — the shared
+        authority ``KindResolutionPass`` and the intrinsic-kind lowering rule
+        already use — so a named PARAMETER, an intrinsic-module kind
+        (``INT32``), a literal and an arithmetic expression all resolve the
+        same way here as everywhere else.  An unresolvable selector leaves
+        the node untyped (``None``), never a defaulted width.
+        """
+        from src.hir.const_expr import eval_kind_constant
+        from src.hir.nodes import HirBinaryOp, HirVariable
+        from src.intrinsics import TYPE_CONVERSION_INTRINSICS
+        family = TYPE_CONVERSION_INTRINSICS.get((expr.name or "").upper())
+        if family is None:
+            return None
+        positional: List[Any] = []
+        selector: Optional[HirExpr] = None
+        for a in expr.args:
+            e = getattr(a, "expr", None)
+            # ``KIND=8`` parses as the assignment-shaped node the other
+            # keyword-argument readers consume (see the lowering counterpart
+            # ``_intrinsic_kind_arg``).
+            if (isinstance(e, HirBinaryOp) and e.op == "="
+                    and isinstance(e.left, HirVariable)
+                    and str(e.left.name).lower() == "kind"):
+                selector = e.right
+                break
+            positional.append(e)
+        if selector is None and len(positional) > 1:
+            selector = positional[1]
+        width: Optional[int]
+        if (selector is None and (expr.name or "").upper() == "DBLE"):
+            # DBLE takes no KIND: its result kind is fixed by the standard's
+            # double precision (16.9.47), the same width the -r8 pairing
+            # keeps for DOUBLE PRECISION (src/runtime/common.h).
+            from src.type_mapping import double_precision_size
+            width = double_precision_size()
+        elif selector is not None:
+            width = eval_kind_constant(selector, self._ctx.global_symbols)
+            if width is None:
+                return None
+        else:
+            width = (self._ctx.int_width if family == "INTEGER"
+                     else self._ctx.real_width)
+        ctor = (F2C_INTEGER_CTOR if family == "INTEGER" else F2C_REAL_CTOR)
+        return CppFundamentalType(ctor, width)
 
     def _reduction_intrinsic_type(self, expr: HirFunctionCall) -> Optional[CppType]:
         """Result type of a generic REDUCTION intrinsic (MAX/MIN), or None.

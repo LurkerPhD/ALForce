@@ -410,6 +410,27 @@ TYPE_DIRECTED_INTRINSICS = {
 # tests/unit/test_nested_integer_reduction_keeps_kind.py.
 REDUCTION_TYPE_INTRINSICS = frozenset({"MAX", "MIN"})
 
+# Type-CONVERSION intrinsics whose result type is fixed by the call's KIND
+# selector: ``INT(x[,kind])`` is an integer of that kind and ``REAL(x[,kind])``
+# a real of that kind (F2018 16.9.100 / 16.9.161).  Unlike the reductions
+# above, the result does NOT come from the argument — it is the selector's
+# alone (the family is the intrinsic's identity), and without a selector the
+# family's DEFAULT width applies.  The selector may be positional or the
+# keyword form ``INT(x, KIND=8)``.
+#
+# ``ExprTypeResolutionPass`` needs the answer because a GENERIC type-bound
+# reference is resolved by the ACTUALS' types (select_generic_target), and a
+# conversion is the only source of that type for a reference written
+# ``real(val, RK)`` — 016's ``json%update(p, to_unicode(path), real(val,RK),
+# found)``.  The rest of an intrinsic's result type stays in the runtime
+# domain; this table is only for the conversions whose type the standard
+# fixes from a constant selector.
+TYPE_CONVERSION_INTRINSICS = {
+    "INT": "INTEGER",
+    "REAL": "REAL",
+    "DBLE": "REAL",
+}
+
 # The C++ component widths the lowering's conversion cast needs to name.
 # Keyed by the runtime complex type, whose NAME carries the complex size, not
 # the component width (COMPLEX*16 = f2c_c16 = two 8-byte reals) — so the map

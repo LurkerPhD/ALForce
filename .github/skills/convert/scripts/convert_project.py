@@ -266,6 +266,46 @@ def _stream_subprocess(cmd: list[str], logf, timeout: int | None) -> int:
     return proc.returncode
 
 
+def conversion_include_dirs(sources: list[Path], cfg: dict) -> list[str]:
+    """The ``-I`` directories the conversion must be given, in order.
+
+    A corpus's build compiles each source with the include dirs its own
+    compile command carries, and for a corpus whose headers the build
+    GENERATES that list is the only place the directory is written down —
+    the config's ``include_dirs`` key, which the conversion command used to
+    be built from alone, never names it.  Measured on 018-arpack-ng:
+    ``SRC/icb*.F90`` do ``#include "arpackicb.h"``, a header the corpus's
+    build configures into ``${TREE}/build``, so all 8 sources fell back to a
+    stub header instead of a ``.cpp`` — and that stub is what leaves the C
+    tests' ``dnaupd_c`` without a definition to link.
+
+    The list comes from ``cfg['file_flags']`` — the per-file
+    ``FileCompileFlags`` :func:`scripts_v2.build_plan.resolve` assembles from
+    the protocol ONCE (``scripts_v2.compile_facts``), already parsed and
+    already resolved to absolute paths.  Parsing the protocol again here
+    would be a second reader of a fact that already has one.
+
+    The UNION over the sources being converted, not over the whole corpus,
+    and in source order: a target-filtered run must not carry the ``-I``
+    dirs of files it is not converting, and for the single-source case this
+    is exactly that source's own list, in the build's own order.  The
+    config's own ``include_dirs`` are still appended — it is a statement the
+    plan already folds in as its per-file default, so this normally adds
+    nothing and only matters for a caller whose cfg was never resolved.
+    """
+    out: list[str] = []
+    flags_by_source = cfg.get('file_flags') or {}
+    for s in sources:
+        flags = flags_by_source.get(str(Path(s).resolve()))
+        for d in (flags.include_dirs if flags is not None else ()):
+            if d not in out:
+                out.append(d)
+    for d in cfg.get('include_dirs') or []:
+        if d not in out:
+            out.append(d)
+    return out
+
+
 def run_pipeline(sources: list[Path], output_dir: Path, cfg: dict,
                  timeout: int | None = None) -> Path:
     """Convert ALL source files via run_pipeline.py. Streams output to
@@ -279,7 +319,7 @@ def run_pipeline(sources: list[Path], output_dir: Path, cfg: dict,
         '--output-dir', str(output_dir),
         '--force',
     ]
-    for inc in cfg.get('include_dirs', []):
+    for inc in conversion_include_dirs(sources, cfg):
         cmd += ['--include-dir', inc]
     for arg in cfg.get('pipeline_args', []):
         cmd.append(arg)

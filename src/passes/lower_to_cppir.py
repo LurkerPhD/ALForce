@@ -43,6 +43,7 @@ from src.pipeline_utils import try_int as _try_int, PipelineError
 # ── New lowering modules ──
 from src.lowering.expr_hir import lower_expr, LowerContext, expr_to_str
 from src.lowering.stmt_hir import lower_stmt as _lower_stmt
+from src.lowering.stmt_hir import attach_omp_directive, unmapped_omp_directives
 from src.lowering.stmt_hir import _is_deferred_char_object
 from src.lowering.call_hir import lower_call as _lower_call
 from src.lowering.decl_hir import build_implicit_decls as _build_implicit_decls
@@ -4269,11 +4270,15 @@ class LowerToCppIRPass(Pass):
                         ctx: PassContext,
                         declared: Dict[str, CppType]) -> List[CppStatement]:
         """Lower a list of HirStmt to CppStatement list."""
-        from src.hir.nodes import HirDataStmt
+        from src.hir.nodes import HirDataStmt, HirOmpDirective, HirCppDirective
         from src.lowering.expr_hir import _char_ret_prelude
 
         result: List[CppStatement] = []
         data_stmts: List[CppStatement] = []
+        #: Pragmas whose statement has not been lowered yet — see the same
+        #: buffer, and the rule that places them, in `stmt_hir._lower_body`
+        #: and `stmt_hir.attach_omp_directive`.
+        pending_omp: List[CppStatement] = []
 
         for stmt in body_stmts:
             is_data = isinstance(stmt, HirDataStmt)
@@ -4286,10 +4291,34 @@ class LowerToCppIRPass(Pass):
                 lctx.pending_char_ret = []
             if r:
                 items = r if isinstance(r, list) else [r]
+                if isinstance(stmt, HirOmpDirective):
+                    pending_omp.extend(items)
+                    continue
+                if isinstance(stmt, HirCppDirective):
+                    # A cpp directive is a MARKER, not the statement a
+                    # pending OpenMP directive applies to — it passes
+                    # THROUGH the buffer (see the same branch in
+                    # `stmt_hir._lower_body` for the measured case).
+                    result.extend(items)
+                    continue
+                if pending_omp:
+                    items = attach_omp_directive(pending_omp, items)
+                    pending_omp = []
                 if is_data:
                     data_stmts.extend(items)
                 else:
                     result.extend(items)
+
+        result.extend(pending_omp)
+        # A directive whose Fortran name the mapping table does not know is
+        # EMITTED (dropping it would delete a parallelism requirement) and
+        # reported here, because lowering has no diagnostic channel.
+        for payload in unmapped_omp_directives(result):
+            self._dc.warning(
+                'W_OMP_UNMAPPED',
+                f'unrecognised OpenMP directive emitted verbatim as '
+                f'"#pragma omp {payload}"',
+                SourceLocation(file=str(getattr(hu, "source_file", "") or '')))
 
         # Insert DATA initializations after the LAST prologue declaration
         # (before any executable statement).  Only declarations in the

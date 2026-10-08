@@ -319,6 +319,19 @@ class HirCppDirective(HirStmt):
 
 
 @dataclass
+class HirOmpDirective(HirStmt):
+    """An OpenMP sentinelled directive (F2018 6.2), as a statement.
+
+    ``payload`` is the directive text with the sentinel removed and any
+    continuation lines joined (``parallel do reduction(+:acc)``).  Lowering
+    translates it once, into the C pragma's spelling; nothing else in the
+    pipeline is allowed to interpret it, because a directive that is
+    interpreted twice is two answers.
+    """
+    payload: str = ""
+
+
+@dataclass
 class HirDeclaration(HirStmt):
     """Variable / type / COMMON / PARAMETER / IMPLICIT declaration.
 

@@ -31,6 +31,7 @@ class TokenKind(Enum):
     DELIMITER = auto()
     LABEL = auto()
     CPP_DIRECTIVE = auto()  # C preprocessor directive line (#ifdef/#else/#endif/...)
+    OMP_DIRECTIVE = auto()  # OpenMP sentinelled directive (!$omp / c$omp / *$omp)
     EOL = auto()
     EOF = auto()
 
@@ -45,6 +46,66 @@ class Token:
 
     def __repr__(self) -> str:
         return f"Token({self.kind.name}, '{self.value}', line={self.line}, col={self.col})"
+
+
+# ── OpenMP sentinelled directives ──────────────────────────────────
+
+#: The sentinels that turn the rest of the line into a DIRECTIVE (F2018 6.2).
+#: ``!$omp`` is the free-form (and the only F90) spelling; ``c$omp`` and
+#: ``*$omp`` are the fixed-form ones, whose letters sit in columns 1-5 where a
+#: comment would otherwise begin.  The list is a table rather than an if-chain
+#: because the SAME question — "is this line an OpenMP directive, and what is
+#: its payload?" — is asked by both lexer branches, by the fixed-form
+#: preprocessor (which would drop the line as a comment first) and by the
+#: build-side scan that decides whether the corpus needs the OpenMP flags.
+OMP_SENTINELS = ("!$omp", "c$omp", "*$omp")
+
+
+def omp_directive(line: str) -> Optional[Tuple[str, bool]]:
+    """``(payload, continues)`` when *line* is an OpenMP directive, else None.
+
+    ``continues`` is True when the line CARRIES the ``$`` continuation marker
+    (``!$omp$ ...``, or the fixed form's column-6 ``!$OMP$``), i.e. it is a
+    continuation of the directive before it rather than the start of a new
+    one.  The distinction cannot be recovered from the payload alone, and the
+    two forms are both in use.
+
+    Whitespace may precede the sentinel: gfortran and ifort both accept an
+    indented ``!$omp`` in free form, and real corpora write it that way
+    (``test-drive`` indents it inside a subroutine).
+    """
+    s = line.lstrip()
+    lowered = s.lower()
+    for sentinel in OMP_SENTINELS:
+        if not lowered.startswith(sentinel):
+            continue
+        tail = s[len(sentinel):]
+        if not tail:
+            return "", False
+        if tail[0] == "$":
+            return tail[1:].strip(), True
+        if tail[0] in " \t":
+            return tail.strip(), False
+        # ``!$ompif`` is not a directive spelling.
+        return None
+    return None
+
+
+def omp_directive_payload(line: str) -> Optional[str]:
+    """The payload of the OpenMP directive *line*, or ``None``.
+
+    ``None`` means the line is not an OpenMP directive (a plain comment, a
+    ``!$`` conditional-compilation line, a statement).  A returned STRING is
+    the directive's text with the sentinel removed — possibly empty (a
+    sentinel with nothing after it, or a bare ``!$omp$`` continuation).
+    """
+    found = omp_directive(line)
+    return None if found is None else found[0]
+
+
+def is_omp_directive(line: str) -> bool:
+    """Is *line* an OpenMP sentinelled directive?"""
+    return omp_directive(line) is not None
 
 
 # ── Fortran keywords ───────────────────────────────────────────────
@@ -140,6 +201,25 @@ class FortranLexer:
         for idx, raw_line in enumerate(lines):
             self.col = 1
             if not raw_line.strip():
+                self.line += 1
+                continue
+
+            # An OpenMP sentinelled directive is NOT a comment (F2018 6.2),
+            # and the fixed-form spellings put their sentinel (`c$omp`,
+            # `*$omp`) exactly where the comment rule below looks.  It has to
+            # be recognised first, or the directive is thrown away as
+            # commentary and the loop the source asked to be parallel runs
+            # serially with nothing to show for it.  The token's value is the
+            # PAYLOAD (sentinel removed); the preprocessor has already joined
+            # any column-6 continuations onto this line (`!$OMP$ PRIVATE(...)`
+            # continues a `!$OMP` directive).
+            omp_payload = omp_directive_payload(raw_line)
+            if omp_payload is not None:
+                self.tokens.append(Token(
+                    TokenKind.OMP_DIRECTIVE, omp_payload,
+                    self.line, 1, self.source_file))
+                self.tokens.append(Token(
+                    TokenKind.EOL, "\n", self.line, 72, self.source_file))
                 self.line += 1
                 continue
 
@@ -285,6 +365,14 @@ class FortranLexer:
         """Tokenize F90 free-format source."""
         lines = self.source.split("\n")
         buffer = ""
+        #: A sentinelled directive that may still be continued.  Kept apart
+        #: from `buffer` because a directive is not a Fortran statement: it
+        #: never joins a statement's logical line, and a statement never
+        #: joins it.  See `_join_omp_line` for the join rule.
+        omp_buffer = ""
+        #: True when the previous directive line ended in `&` (or carried the
+        #: payloadless `!$omp$` marker), i.e. the next line continues it.
+        omp_continues = False
 
         for raw_line in lines:
             self.col = 1
@@ -299,10 +387,43 @@ class FortranLexer:
                 self.line += 1
                 continue
 
-            # Handle comments
+            # An OpenMP sentinelled directive is a STATEMENT, not a comment
+            # (F2018 6.2) — reading it as one silently deletes a parallelism
+            # requirement the source stated.  Recognised before the comment
+            # branch below, which matched every `!` line.
+            omp_line = omp_directive(raw_line)
+            if omp_line is not None:
+                omp_buffer, omp_continues = self._join_omp_line(
+                    omp_buffer, omp_continues, *omp_line)
+                self.line += 1
+                continue
+
+            # A whole-line comment is skipped WITHOUT touching the pending
+            # continuation buffer.  The two are independent: a comment carries
+            # no tokens, so it neither continues a logical line nor ends one.
+            # Letting it fall through instead is how a legitimate Fortran
+            # statement gets truncated — the line cleans down to the empty
+            # string, the `else` arm below appends that and FLUSHES, and the
+            # statement assembled so far is emitted on its own:
+            #
+            #     IF((A) .OR. (B) .OR.                &
+            #        ! (E) .OR.                       <- legal, and ignored
+            #        (WN)) THEN
+            #
+            # parsed as `IF((A) .OR. (B) .OR.` — "Expected DELIMITER".  The
+            # same shape is live in MYSTRAN (`Source/LK9/LINK9/LINK9.f90`),
+            # so a flush here costs that corpus a translation unit.  (An
+            # `!$omp` line never reaches this branch: the sentinel check
+            # above took it.)
             if stripped.startswith("!"):
                 self.line += 1
                 continue
+
+            # A directive in flight ENDS here: what follows is a statement,
+            # and a statement cannot continue a directive.
+            if omp_buffer:
+                self._flush_omp_directive(omp_buffer)
+                omp_buffer, omp_continues = "", False
 
             # C preprocessor directive (#ifdef/#ifndef/#else/#endif/#define/
             # #include ...) — carry the whole line verbatim so it can be
@@ -343,8 +464,46 @@ class FortranLexer:
                 buffer = ""
             self.line += 1
 
+        if omp_buffer:
+            self._flush_omp_directive(omp_buffer)
         if buffer:
             self._flush_free_line(buffer)
+
+    def _join_omp_line(self, buffer: str, continues: bool, payload: str,
+                       marker: bool) -> Tuple[str, bool]:
+        """Fold one sentinelled directive line into *buffer*.
+
+        A directive spans physical lines the same way a statement does, and
+        BOTH a trailing ``&`` and the ``$`` marker mean "this line continues
+        the one before" — a real corpus uses one form for the first line and
+        the other for the ones after (LAPACK's ``!$OMP ...`` / ``!$OMP$ ...``
+        chains).  A sentinel with a payload that neither continues nor is
+        continued STARTS a new directive; the pending one is emitted first, so
+        `!$omp end task` followed by `!$omp task` stays two directives.
+
+        Returns the new ``(buffer, continues)``.
+        """
+        piece = payload[:-1].rstrip() if payload.endswith("&") else payload
+        #: Does THIS line continue the directive in flight?
+        joining = continues or marker or payload.endswith("&") or payload == ""
+        if buffer and not joining:
+            self._flush_omp_directive(buffer)
+            buffer = ""
+        buffer = f"{buffer} {piece}" if buffer and piece else buffer + piece
+        if not buffer:
+            # A continuation marker with nothing accumulated: there is no
+            # directive to continue, so emit the empty directive rather than
+            # silently swallow the line.
+            self._flush_omp_directive(buffer)
+            return "", False
+        return buffer, payload.endswith("&") or payload == ""
+
+    def _flush_omp_directive(self, payload: str) -> None:
+        """Emit a completed OpenMP directive as its own logical line."""
+        self.tokens.append(Token(
+            TokenKind.OMP_DIRECTIVE, payload, self.line, 1, self.source_file))
+        self.tokens.append(Token(
+            TokenKind.EOL, "\n", self.line, 72, self.source_file))
 
     def _remove_inline_comments(self, line: str) -> str:
         """Remove inline ! comments, being careful of strings."""

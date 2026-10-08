@@ -12,6 +12,7 @@ import argparse
 from typing import Any, Dict, List, Optional, Set, Tuple
 from src.pipeline_utils import read_json, write_json, setup_logging
 from src.compile_commands import FileCompileFlags
+from src.lexer.lexer import is_omp_directive
 
 
 _FIXED_FORM_COL_WIDTH = 72  # F77 fixed-format code field width (columns 1-72)
@@ -356,8 +357,13 @@ def _merge_fixed_continuation(line: str, result: List[str], cont_char: str,
                 fc, fpp, inside_string)
         result[-1] = result[-1] + stmt
     else:
-        # New logical line: strip inline comment to keep code clean
-        line = _strip_inline_comment(line)
+        # New logical line: strip inline comment to keep code clean — EXCEPT
+        # for a sentinelled directive, whose leading `!` IS the sentinel and
+        # not a comment.  `_strip_inline_comment('!$omp parallel')` returns
+        # the empty string, i.e. the whole directive, which is exactly the
+        # silent deletion this path exists to stop.
+        if not is_omp_directive(line):
+            line = _strip_inline_comment(line)
         result.append(line)
         prev_pad = 0  # reset for new logical line
         prev_overflow = 0
@@ -429,13 +435,24 @@ def _analyze_fixed_line(line: str, result: List[str]
     truncated at column 72 and padded with filler to that width (F77).
     """
     is_comment = bool(line) and line[0] in 'Cc*!'
+    # An OpenMP sentinelled directive is NOT a comment (F2018 6.2), and the
+    # fixed-form spellings put their sentinel exactly where this rule looks:
+    # `c$omp` / `C$OMP` in column 1, `*$omp` in column 1, `!$omp` in columns
+    # 1-5.  Dropping it here threw the directive away BEFORE the lexer could
+    # ever see it, and the parallelism the source asked for was simply gone —
+    # no error, no warning, a serial program.  It goes through the normal
+    # column analysis instead, because a directive DOES continue: OpenMP's
+    # fixed form writes the sentinel again on every continuation line and
+    # marks the continuation in column 6 (`!$OMP PARALLEL` / `!$OMP$ PRIVATE`)
+    # — unlike a cpp directive, which the C preprocessor consumes whole.
+    is_omp = is_omp_directive(line)
     if len(line) < 7:
         line = line.ljust(7)
     prev_in_string = _is_inside_string(result[-1]) if result else False
     check_line = line[:_FIXED_FORM_COL_WIDTH] if prev_in_string else line
     if check_line.rstrip(' ') == '':
         return None
-    if is_comment:
+    if is_comment and not is_omp:
         return None
     orig_len = len(line)
     if prev_in_string and len(line) > _FIXED_FORM_COL_WIDTH:

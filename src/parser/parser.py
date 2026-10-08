@@ -637,6 +637,16 @@ class FortranParser(_ExprMixin):
                     CppDirective(text=self.advance().value))
                 continue
 
+            # An OpenMP sentinelled directive is a STATEMENT (F2018 6.2) and
+            # carries no unit-opening power of its own, so it is buffered the
+            # same way — attaching unconditionally would open a spurious
+            # implied program for a file whose first line is a directive.
+            if self.peek().kind == TokenKind.OMP_DIRECTIVE:
+                from src.ast_nodes import OmpDirective
+                self._pending_directives.append(
+                    OmpDirective(payload=self.advance().value))
+                continue
+
             # Per-unit state reset (audit finding 5 — cross-unit pollution)
             self._reset_unit_state()
             stmt_label = self._parse_top_level_label()
@@ -1257,6 +1267,13 @@ class FortranParser(_ExprMixin):
             if self.peek().kind == TokenKind.CPP_DIRECTIVE:
                 from src.ast_nodes import CppDirective as _CppDirective
                 func.body.append(_CppDirective(text=self.peek().value))
+                self.advance()
+                self.skip_to_eol()
+                self.skip_eol()
+                continue
+            if self.peek().kind == TokenKind.OMP_DIRECTIVE:
+                from src.ast_nodes import OmpDirective as _OmpDirective
+                func.body.append(_OmpDirective(payload=self.peek().value))
                 self.advance()
                 self.skip_to_eol()
                 self.skip_eol()
@@ -2580,6 +2597,15 @@ class FortranParser(_ExprMixin):
             from src.ast_nodes import CppDirective
             self.advance()  # consume the directive line
             return CppDirective(text=tok.value)
+
+        # OpenMP sentinelled directive: a statement-level marker exactly like
+        # a cpp directive — it can appear anywhere a statement can, and the
+        # Fortran it applies to (the structured DO for a `parallel do`) is
+        # the statement that follows it.
+        if tok.kind == TokenKind.OMP_DIRECTIVE:
+            from src.ast_nodes import OmpDirective
+            self.advance()  # consume the directive line
+            return OmpDirective(payload=tok.value)
 
         # Handle labeled statements
         label = None

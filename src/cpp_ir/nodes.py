@@ -202,6 +202,26 @@ class CppPreprocDirective(CppStatement):
 
 
 @dataclass
+class CppOmpDirective(CppStatement):
+    """An OpenMP pragma, at its statement position.
+
+    ``payload`` is the C pragma's own text — the Fortran directive already
+    translated by the one place that knows the mapping
+    (``src/lowering/stmt_hir.py::omp_payload_to_c``) — so the emitter only
+    writes ``#pragma omp `` in front of it.  Pending a pragma is a no-op for a
+    compiler without OpenMP, which is what makes the generated code buildable
+    with and without the flag.
+
+    ``mapped`` is False when the Fortran directive's name is not one the
+    mapping table recognises: the pragma is still emitted (dropping it would
+    delete a requirement the source stated), and the PASS that owns
+    diagnostics reports it, because lowering itself has no reporting channel.
+    """
+    payload: str = ""
+    mapped: bool = True
+
+
+@dataclass
 class CppReturn(CppStatement):
     """``return [value_expr];``.
 

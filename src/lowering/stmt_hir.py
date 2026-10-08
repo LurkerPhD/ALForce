@@ -13,7 +13,7 @@ from src.cpp_ir.nodes import (
     CppStatement, CppExprStmt, CppVarDecl, CppCompound,
     CppFor, CppWhile, CppIf, CppGoto, CppContinue, CppBreak, CppReturn, CppLabel,
     CppSwitch, CppCase,
-    CppParam, CppPreprocDirective,
+    CppParam, CppPreprocDirective, CppOmpDirective,
     CppWhereStmt, CppElsewhere, CppForallStmt, CppForallIndex,
 )
 from src.cpp_ir.expressions import (
@@ -38,7 +38,7 @@ from src.hir.nodes import (
     HirArithmeticIf, HirSelectCase, HirDataStmt, HirAllocate,
     HirDeallocate, HirWhere, HirForall,
     HirPointerAssignment, HirNullify, HirCycle, HirExit,
-    HirCppDirective, HirStmt, HirUnit,
+    HirCppDirective, HirOmpDirective, HirStmt, HirUnit,
     HirVariable, HirArrayRef, HirSubstringRef, HirBinaryOp,
     HirUnaryOp, HirFunctionCall, HirCallArg, HirImpliedDo, HirLiteral,
 )
@@ -2917,6 +2917,11 @@ def _lower_body(body_stmts: List[HirStmt], hu: HirUnit, ctx: LowerContext,
                 ) -> List[CppStatement]:
     """Lower a list of HIR body statements to CppStatement list."""
     result: List[CppStatement] = []
+    #: Pragmas whose statement has not been lowered yet.  A sentinelled
+    #: directive applies to the statement that FOLLOWS it, so it is held
+    #: until that statement's own lowering is known — see
+    #: `attach_omp_directive` for where it then lands.
+    pending_omp: List[CppStatement] = []
     # This body's own pending-char-ret scope: nested bodies (IF/DO branches)
     # get their own scope so an expression materialized in a parent statement
     # (e.g. an IF condition) is flushed before that statement, never inside a
@@ -2929,13 +2934,42 @@ def _lower_body(body_stmts: List[HirStmt], hu: HirUnit, ctx: LowerContext,
             if ctx.pending_char_ret:
                 result.extend(_char_ret_prelude(ctx.pending_char_ret))
                 ctx.pending_char_ret = []
-            if r:
-                if isinstance(r, list):
-                    result.extend(r)
-                else:
-                    result.append(r)
+            if not r:
+                continue
+            items = r if isinstance(r, list) else [r]
+            if isinstance(stmt, HirOmpDirective):
+                # A directive that lowers to nothing is the `end` form, which
+                # C spells by the closing brace — nothing to hold.
+                pending_omp.extend(items)
+                continue
+            if isinstance(stmt, HirCppDirective):
+                # A cpp directive is a MARKER, not the statement an OpenMP
+                # directive applies to: it must pass THROUGH the pending
+                # pragmas, not consume them.  Measured on LAPACK's
+                # `dsytrd_sb2st.F`, whose OpenMP region is written
+                #
+                #     #if defined(_OPENMP)
+                #     !$OMP PARALLEL ...
+                #     !$OMP MASTER
+                #     #endif
+                #           DO 120 ...
+                #
+                # so `#endif` sits between the directive and the loop.  A
+                # flush here parked the pragmas before the loop's own hoisted
+                # terminal-bound declaration, and `-fopenmp` then rejected the
+                # pragma: `error: '_do_end_10' was not declared in this
+                # scope` — the pragma had attached to a declaration.
+                result.extend(items)
+                continue
+            if pending_omp:
+                items = attach_omp_directive(pending_omp, items)
+                pending_omp = []
+            result.extend(items)
     finally:
         ctx.pending_char_ret = saved_pending
+    # A directive with no statement after it (the source is malformed) is
+    # still emitted: a dropped requirement is the one outcome not allowed.
+    result.extend(pending_omp)
     return result
 
 
@@ -3565,6 +3599,232 @@ def _lower_hir_stop(stmt: HirStop) -> List[CppStatement]:
             return [CppExprStmt(expr_obj=CppFunctionCall(
                 name=_rn("stop"), args=[CppStringLiteral(value=f'"{msg_escaped}"')]))]
     return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("stop"), args=[]))]
+
+
+#: The OpenMP directive NAMES (introduction + directive-name).  A word here
+#: can be part of the name run at the head of a directive; a word that is not
+#: here is a CLAUSE, which ends the name.  A table rather than an if-chain for
+#: the reason every mapping in this file is one: the vocabulary is fixed and
+#: documented, and enumerating it is what makes a word nobody listed visible
+#: instead of silently treated as a directive name.
+_OMP_DIRECTIVE_NAMES = frozenset((
+    'parallel', 'do', 'sections', 'workshare', 'simd', 'target', 'teams',
+    'distribute', 'taskloop', 'loop', 'masked', 'scope', 'critical',
+    'master', 'barrier', 'atomic', 'task', 'taskyield', 'taskwait',
+    'ordered', 'single', 'flush', 'cancel', 'end',
+))
+
+#: Directive names C spells THE SAME.  A name outside this set is emitted
+#: verbatim and REPORTED (never dropped): an unrecognised directive is one
+#: whose C spelling nobody has checked, and emitting it unchanged makes the
+#: compiler say so instead of the transpiler staying quiet.  ``workshare`` is
+#: deliberately absent — OpenMP C has no equivalent.  ``do`` and ``end`` are
+#: absent because they never reach the check: both are handled above.
+_OMP_SAME_SPELLING = _OMP_DIRECTIVE_NAMES - frozenset((
+    'workshare', 'do', 'end',
+))
+
+#: The OpenMP clause keywords, which are NOT variable names and must be left
+#: exactly as written.  Needed because the identifier mapping below runs over
+#: the clause text, and several of these are also C++ keywords — routing
+#: ``if`` through the mangler would rewrite it to ``if_`` and destroy the
+#: clause.  The list is the standard's clause vocabulary (OpenMP 4.5/5.x),
+#: enumerated rather than guessed for the same reason as every other table
+#: here.
+_OMP_CLAUSE_KEYWORDS = frozenset((
+    'if', 'num_threads', 'default', 'shared', 'private', 'firstprivate',
+    'lastprivate', 'copyin', 'copyprivate', 'linear', 'reduction',
+    'task_reduction', 'in_reduction', 'schedule', 'static', 'dynamic',
+    'guided', 'auto', 'runtime', 'collapse', 'ordered', 'nowait', 'final',
+    'mergeable', 'untied', 'priority', 'taskgroup', 'depend', 'in', 'out',
+    'inout', 'mutexinoutset', 'destroy', 'update', 'read', 'write',
+    'capture', 'compare', 'seq_cst', 'relaxed', 'acquire', 'release',
+    'hint', 'allocate', 'simdlen', 'nontemporal', 'aligned', 'safelen',
+    'last', 'inclusive', 'exclusive', 'present', 'contains', 'device',
+    'threads', 'map', 'to', 'from', 'alloc', 'delete', 'exit',
+    'defaultmap', 'num_tasks', 'grainsize', 'nogroup', 'proc_bind',
+    'master', 'close', 'spread', 'novariants', 'nocontext', 'indirect',
+    'filter', 'use_device_ptr', 'is_device_ptr',
+))
+
+
+def omp_payload_to_c(payload: str) -> Tuple[Optional[str], bool]:
+    """``(c_payload, mapped)`` — the C pragma text for a Fortran directive.
+
+    The translation is MECHANICAL, and it is a mapping rather than a filter:
+    every directive comes out either as the C pragma that means the same, or
+    as ``None`` with a REASON, or verbatim with ``mapped=False``.  Nothing is
+    ever dropped silently, because a silently dropped directive is a program
+    that runs serially while the source said to run in parallel.
+
+    * ``None`` means "there is no pragma to emit".  A Fortran ``end ...``
+      directive is the whole of that class: C's pragma covers one statement,
+      so the region ends at the closing brace and an ``omp end`` pragma would
+      be an unknown pragma at best.
+    * ``do`` becomes ``for``.  Fortran's loop directive is the only one whose
+      NAME differs — ``parallel do`` is C's ``parallel for`` — so the last
+      ``do`` of the leading name run is renamed, which covers the compound
+      names (``target teams distribute parallel do``) as well as the plain
+      ones.
+    * Everything else is emitted unchanged.  ``mapped`` is False when the
+      name is not one this table recognises.
+
+    The result is LOWER-CASED, and that is the name rule rather than
+    cosmetics.  OpenMP C spells its directive names and clause keywords in
+    lower case (``#pragma omp PARALLEL`` is an unknown pragma to GCC, warned
+    about and ignored), and a clause's identifiers are FORTRAN names — which
+    the generated C++ spells in lower case, because Fortran is
+    case-insensitive and the converter canonicalises them.  A fixed-form
+    source writes both in upper case throughout, so the payload has to follow
+    the generated code's spelling or the pragma both misfires and names
+    variables that do not exist.
+
+    Every IDENTIFIER in the clause text is then routed through the ABI's own
+    name mangler, because the pragma names a C++ VARIABLE and the generated
+    declaration may not carry the Fortran spelling: ``reduction(+:stat)``
+    from the test-drive corpus names a variable the generated file declares
+    as ``stat_`` (``stat`` collides with the C library's own ``stat``), and
+    ``#pragma omp ... reduction(+:stat)`` is then a hard error —
+    ``'int stat(const char*, stat*)' is not a variable in clause
+    'reduction'``.  Reading the name rule from one place is what keeps the
+    pragma and the declaration from disagreeing.
+    """
+    text = ' '.join(payload.split()).lower()
+    if text:
+        # The directive NAME is not an identifier; everything after it is
+        # clause text, where the words that are OpenMP's own vocabulary stay
+        # and every other word is a name.
+        name_end = 0
+        for tok in text.split():
+            if tok.split('(', 1)[0] in _OMP_DIRECTIVE_NAMES:
+                name_end += len(tok) + 1
+            else:
+                break
+        head, tail = text[:name_end], text[name_end:]
+
+        def mangle(match: 're.Match') -> str:
+            word = match.group(0)
+            if word in _OMP_CLAUSE_KEYWORDS:
+                return word
+            return _safe_ident(word)
+
+        text = head + re.sub(r'[A-Za-z_]\w*', mangle, tail)
+    if not text:
+        return None, True
+
+    tokens = text.split()
+    #: How many leading tokens are the directive NAME.  `end` is part of the
+    #: name run (and is looked for first), so `end critical(x)` folds here.
+    #: A name may carry its clause's parentheses with no space between them
+    #: (`critical(name)` is the usual spelling), so the comparison reads the
+    #: word before any `(`.
+    name_words: List[str] = []
+    n = 0
+    while n < len(tokens):
+        word = tokens[n].split('(', 1)[0]
+        if word not in _OMP_DIRECTIVE_NAMES:
+            break
+        name_words.append(word)
+        n += 1
+
+    if 'end' in name_words:
+        # C has no `omp end` — the pragma applies to ONE statement and the
+        # region closes with the block.  Emitting it would be a warning in
+        # every build; omitting it is the mapping.
+        return None, True
+
+    if 'do' in name_words:
+        # The LAST `do` in the name run is the loop directive (`parallel do`
+        # -> `parallel for`); the words before it name the enclosing regions.
+        # Only the word is renamed: anything attached to it stays.
+        at = n - 1 - name_words[::-1].index('do')
+        word, sep, rest = tokens[at].partition('(')
+        tokens[at] = 'for' + sep + rest
+        return ' '.join(tokens), True
+
+    return text, all(w in _OMP_SAME_SPELLING for w in name_words) and bool(
+        name_words)
+
+
+def _lower_hir_omp(stmt: HirOmpDirective) -> Optional[List[CppStatement]]:
+    """Lower HirOmpDirective — the ONE Fortran->C translation of a directive.
+
+    A directive that cannot be mapped is EMITTED and flagged, never dropped:
+    ``#pragma omp`` on a compiler without OpenMP is a no-op, so an
+    unrecognised payload is harmless to the build, while a dropped one is a
+    requirement the source stated and the program does not honour.  The flag
+    is reported by the pass (``CppOmpDirective.mapped``), because lowering has
+    no diagnostic channel and must not use one.
+    """
+    payload, mapped = omp_payload_to_c(stmt.payload)
+    if payload is None:
+        return None
+    return [CppOmpDirective(payload=payload, mapped=mapped)]
+
+
+def unmapped_omp_directives(stmts: List[CppStatement]) -> List[str]:
+    """The payloads of every pragma whose Fortran name was not recognised.
+
+    Lowering cannot report (a pass owns diagnostics, and `print` is banned
+    there — `tests/unit/test_arch_guards.py`), so it RECORDS the fact on the
+    node and the pass asks for it here.  The walk descends through EVERY
+    statement-list field of a node — `body`, `then_body`, `else_body`,
+    `stmts` — because a directive may have been attached inside an IF branch
+    or a construct-named DO's wrapper, and a fixed list of attribute names
+    would silently miss whichever container it did not name.
+    """
+    out: List[str] = []
+    for s in stmts:
+        if isinstance(s, CppOmpDirective) and not s.mapped:
+            out.append(s.payload)
+        for field_name in getattr(s, '__dataclass_fields__', ()):
+            value = getattr(s, field_name, None)
+            if isinstance(value, list) and value \
+                    and isinstance(value[0], CppStatement):
+                out.extend(unmapped_omp_directives(value))
+    return out
+
+
+def attach_omp_directive(pragmas: List[CppStatement],
+                         items: List[CppStatement]) -> List[CppStatement]:
+    """Place buffered pragmas immediately before the loop they apply to.
+
+    A directive applies to the STATEMENT that follows it, and lowering that
+    statement may emit prologue statements first — a counted DO hoists its
+    terminal bound into a local and declares its loop variable.  Those
+    statements are part of the LOOP, so the pragma belongs between them and
+    the loop itself: C requires a loop pragma to be followed immediately by
+    the loop, and interposing a declaration is ill-formed (measured:
+    ``error: loop nest expected before 'f2c_i4'``).
+
+    The loop is located STRUCTURALLY (the last loop in the statement's own
+    lowering), never by matching emitted text, and a construct-named DO —
+    whose lowering wraps the loop in a labelled compound — is searched too,
+    because there the pragma still has to sit directly on the ``for``.
+    """
+    if not pragmas:
+        return items
+    placed = _before_loop(pragmas, items)
+    if placed is not None:
+        return placed
+    # No loop in this statement (an assignment, a CALL, an IF): the directive
+    # is a region marker and stands where the source put it.
+    return [*pragmas, *items]
+
+
+def _before_loop(pragmas: List[CppStatement],
+                 items: List[CppStatement]) -> Optional[List[CppStatement]]:
+    """*items* with *pragmas* inserted before its last loop, or ``None``."""
+    for i in range(len(items) - 1, -1, -1):
+        node = items[i]
+        if isinstance(node, (CppFor, CppWhile, CppForallStmt)):
+            return [*items[:i], *pragmas, *items[i:]]
+        if isinstance(node, CppCompound):
+            inner = _before_loop(pragmas, node.stmts)
+            if inner is not None:
+                node.stmts = inner
+                return items
+    return None
 
 
 def _lower_hir_goto(stmt: HirGoto, ctx: LowerContext) -> Optional[List[CppStatement]]:
@@ -5029,6 +5289,7 @@ _LOWER_DISPATCH.update({
     HirContinue: lambda s, hu, ctx, d, cl, fi: None,
     HirCppDirective: lambda s, hu, ctx, d, cl, fi:
         [CppPreprocDirective(text=s.text)],
+    HirOmpDirective: lambda s, hu, ctx, d, cl, fi: _lower_hir_omp(s),
     HirDataStmt: lambda s, hu, ctx, d, cl, fi: _lower_hir_data(s, hu, ctx),
     HirIoStmt: lambda s, hu, ctx, d, cl, fi: _lower_hir_io(s, ctx),
     HirArithmeticIf: lambda s, hu, ctx, d, cl, fi: _lower_hir_arithmetic_if(s, ctx),

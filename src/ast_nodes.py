@@ -71,6 +71,8 @@ class NodeType(Enum):
     # Appended AFTER CPP_DIRECTIVE so every pre-existing member keeps the
     # integer value serialized intermediates already carry.
     ASSOCIATE_CONSTRUCT = auto()
+    # Likewise appended last: an OpenMP sentinelled directive (F2018 6.2).
+    OMP_DIRECTIVE = auto()
 
 
 # ── AST Node base ──────────────────────────────────────────────────
@@ -354,6 +356,23 @@ class CppDirective(ASTNode):
 
 
 @dataclass
+class OmpDirective(ASTNode):
+    """An OpenMP sentinelled directive (F2018 6.2), carried as a statement.
+
+    ``!$omp`` / ``c$omp`` / ``*$omp`` make the rest of the line a DIRECTIVE,
+    not a comment, so reading the line as commentary deletes a parallelism
+    requirement the source stated — silently, because the program still
+    compiles and runs.  ``payload`` is the directive text with the sentinel
+    removed and any continuations joined; lowering translates it to the C
+    pragma's spelling.
+    """
+    payload: str = ""
+
+    def __post_init__(self) -> None:
+        self.node_type = NodeType.OMP_DIRECTIVE
+
+
+@dataclass
 class PointerAssignment(ASTNode):
     """Fortran => pointer assignment."""
     target: Any = None       # pointer variable (Identifier)
@@ -361,8 +380,6 @@ class PointerAssignment(ASTNode):
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.ASSIGNMENT  # reuse ASSIGNMENT type for codegen dispatch
-
-
 @dataclass
 class Call(ASTNode):
     name: str = ""

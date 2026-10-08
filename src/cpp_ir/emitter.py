@@ -22,6 +22,7 @@ from src.cpp_ir.nodes import (
     CppGlobalVar,
     CppStatement, CppCompound, CppVarDecl, CppExprStmt, CppReturn, CppParam,
     CppPreprocDirective,
+    CppOmpDirective,
     CppFor, CppIf, CppWhile, CppGoto, CppContinue, CppBreak, CppLabel, CppSwitch,
     CppLambda,
     CppWriteStmt, CppReadStmt,
@@ -1011,6 +1012,20 @@ def _emit_preproc_directive(stmt: CppPreprocDirective, lines: List[str],
     lines.append(stmt.text)
 
 
+def _emit_omp_directive(stmt: CppOmpDirective, lines: List[str],
+                        indent: int) -> None:
+    """Emit an OpenMP pragma at column 0.
+
+    Column 0 for the same reason a cpp directive is emitted there: the pragma
+    is not part of the C++ statement sequence, and the source spelling is what
+    the compiler is expected to see.  ``payload`` already carries the C
+    spelling (the Fortran->C translation happens once, in lowering), so this
+    adds only the keyword — a second translation here would be a second
+    answer.
+    """
+    lines.append(f"#pragma omp {stmt.payload}")
+
+
 def _emit_return(stmt: CppReturn, lines: List[str], indent: int) -> None:
     if stmt.value_expr is not None:
         lines.append("    " * indent + f"return {stmt.value_expr.render(emit_type)};")
@@ -1065,6 +1080,7 @@ _EMIT_STMT_DISPATCH: Dict[type, Callable[[Any, List[str], int], None]] = {
     CppVarDecl: _emit_var_decl,
     CppExprStmt: _emit_expr_stmt,
     CppPreprocDirective: _emit_preproc_directive,
+    CppOmpDirective: _emit_omp_directive,
     CppReturn: _emit_return,
     CppFor: _emit_for,
     CppWhile: _emit_while,

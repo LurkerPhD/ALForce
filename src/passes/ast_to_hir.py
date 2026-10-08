@@ -1743,6 +1743,9 @@ class FortranASTToHIRPass(Pass):
         if tt == "CppDirective":
             from src.hir.nodes import HirCppDirective
             return HirCppDirective(text=node.get("text", ""))
+        if tt == "OmpDirective":
+            from src.hir.nodes import HirOmpDirective
+            return HirOmpDirective(payload=node.get("payload", ""))
         if tt in ("Declaration", "TypeDeclaration", "StructureDeclaration",
                   "UseStmt", "InterfaceBlock"):
             return self._convert_decl_stmt(node, label)

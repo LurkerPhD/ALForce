@@ -98,6 +98,33 @@ class TestPureChecks:
         unit = HirUnit(kind=HirUnitKind.FUNCTION, name="f", body=body)
         assert validate_hir_units([unit]) == []
 
+    def test_pure_unit_with_an_internal_file_write_passes(self):
+        """F2018 15.7.1 forbids only an EXTERNAL-file-unit (or ``*``) I/O.
+
+        An internal file is the one form the standard leaves allowed in a
+        PURE procedure, and it is how json-fortran's whole
+        integer/real-to-string layer is written
+        (``pure subroutine integer_to_string`` — 016).  ``internal_file``
+        is the HIR's authority for which form a statement is: the parser
+        records the CHARACTER variable there and leaves it None for a unit
+        number and for ``*``.  Measured against the reference compilers:
+        gfortran accepts ``write(s,'(I0)') n`` and rejects ``write(6,*) n``
+        with "IO UNIT ... must be an internal file in a PURE procedure".
+        """
+        body = [HirIoStmt(io_type="WRITE",
+                          internal_file=HirVariable(name="s"))]
+        unit = HirUnit(kind=HirUnitKind.FUNCTION, name="f", is_pure=True,
+                       body=body)
+        assert validate_hir_units([unit]) == []
+
+    def test_pure_unit_with_an_external_file_write_still_fails(self):
+        """The other half of the same rule — the ban must not be relaxed."""
+        body = [HirIoStmt(io_type="WRITE", unit=6)]
+        unit = HirUnit(kind=HirUnitKind.FUNCTION, name="f", is_pure=True,
+                       body=body)
+        diags = validate_hir_units([unit])
+        assert any(d.code == "H006" for d in diags)
+
 
 class TestNoFalsePositivesOnRealCorpus:
     def test_empty_units_pass(self):

@@ -5890,17 +5890,21 @@ class FortranParser(_ExprMixin):
         """Parse DO loop."""
         self.advance()  # DO
 
-        # DO WHILE
-        if self.match(TokenKind.KEYWORD, "WHILE"):
-            return self._parse_do_while()
-
-        # DO label WHILE (condition)
+        # Optional statement label: DO label [loop-control]
         if self.peek().kind == TokenKind.INTEGER_LIT:
             label = int(self.advance().value)
-            if self.match(TokenKind.KEYWORD, "WHILE"):
-                return self._parse_do_while(label)
         else:
             label = 0
+
+        # `loop-control` may start with a comma (F2018 R820: "[,] do-variable
+        # = ..." / "[,] WHILE (...)"), e.g. "DO 5, I = 1, N" and
+        # "DO 5, WHILE (L)".  gfortran's matcher likewise reads the statement
+        # label and then an optional comma before the loop control.
+        if self.match(TokenKind.DELIMITER, ","):
+            self.advance()
+
+        if self.match(TokenKind.KEYWORD, "WHILE"):
+            return self._parse_do_while(label)
 
         # DO label var = start, end [, step]
         # Accept a keyword token as the loop variable when followed by '=',

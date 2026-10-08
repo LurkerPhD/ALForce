@@ -108,6 +108,16 @@ def load_config(config_path: Path, *,
     # latter a bare database the build cannot be produced from.
     if cfg.get('protocol'):
         cfg['protocol'] = resolve(cfg['protocol'])
+        # The protocol IS a compile database, so it is kept under that name as
+        # well: the pipeline's discover step takes its per-file facts from
+        # `--compile-commands`, and `convert_project.run_pipeline` reads them
+        # from there.  Not a second input channel — the same file, projected
+        # back to the role `convert_project.load_project_config` gives it, so
+        # the incremental flow's conversions carry the build's flags too.
+        # (Measured before this: 018-arpack-ng's EDD manifest held 99 files
+        # and not one `flags` entry, so fixed_format/int_width/defines were
+        # silently absent from every incremental conversion.)
+        cfg['compile_commands'] = cfg['protocol']
     # `tree_root` (the build tree), `runtime_include` (the repo's src/) and
     # `corpus_root` (the corpus checkout the protocol sits beside) are
     # declared RELATIVE to the config — which lives at the repo root — so the

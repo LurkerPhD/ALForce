@@ -82,6 +82,8 @@ def run_step(step_name: str, script: str, work_dir: str,
              fc: str = "gfortran", include_dirs: Optional[List[str]] = None,
              compile_commands: Optional[str] = None,
              tree_roots: Optional[List[str]] = None,
+             compile_commands_tree_root: Optional[str] = None,
+             compile_commands_corpus_root: Optional[str] = None,
              quiet: bool = False, inplace: bool = False,
              stop_after: Optional[str] = None,
              pass_filter: Optional[str] = None,
@@ -123,7 +125,9 @@ def run_step(step_name: str, script: str, work_dir: str,
                           output_dir, include_dirs, fc, int8, real8,
                           fno_automatic, finit_local_zero, inplace, force,
                           compile_commands, tree_roots,
-                          source_map)
+                          source_map,
+                          compile_commands_tree_root,
+                          compile_commands_corpus_root)
 
     if not quiet:
         print(f"[RUN ] {step_name} — {os.path.basename(cmd[1])}")
@@ -151,12 +155,19 @@ def _build_step_cmd(step_name: str, script: str, work_dir: str,
                     inplace: bool, force: bool,
                     compile_commands: Optional[str] = None,
                     tree_roots: Optional[List[str]] = None,
-                    source_map: bool = False) -> List[str]:
+                    source_map: bool = False,
+                    compile_commands_tree_root: Optional[str] = None,
+                    compile_commands_corpus_root: Optional[str] = None,
+                    ) -> List[str]:
     """Build the subprocess command for an external pipeline step.
 
     *paths* and *include_dirs* are optional-only in callers that do not need
     them (``--paths`` for discover, ``--include-dir`` for preproc); the body
     treats both as "no flags to add" when they are empty.
+
+    ``compile_commands_tree_root`` / ``..._corpus_root`` are what the file
+    named by ``--compile-commands`` means by ``${TREE}`` / ``${CORPUS}`` —
+    NOT the emitter's ``tree_roots``, which say where a generated file LANDS.
     """
     script_path = _STEP_SCRIPTS.get(step_name, script)
     cmd = [sys.executable, script_path, "--work-dir", work_dir]
@@ -166,6 +177,12 @@ def _build_step_cmd(step_name: str, script: str, work_dir: str,
         cmd.extend(["--config", config_path])
     if step_name == "discover" and compile_commands:
         cmd.extend(["--compile-commands", compile_commands])
+        if compile_commands_tree_root:
+            cmd.extend(["--compile-commands-tree-root",
+                        str(compile_commands_tree_root)])
+        if compile_commands_corpus_root:
+            cmd.extend(["--compile-commands-corpus-root",
+                        str(compile_commands_corpus_root)])
     if step_name == "preproc":
         for d in include_dirs or []:
             cmd.extend(["--include-dir", d])
@@ -284,6 +301,12 @@ Examples:
                         help="Additional directory to search for INCLUDE files (may be repeated)")
     parser.add_argument("--compile-commands", default=None,
                         help="compile_commands.json with per-file compiler flags")
+    parser.add_argument("--compile-commands-tree-root", default=None,
+                        help="What ${TREE} means in --compile-commands (the "
+                             "tree the protocol was captured from)")
+    parser.add_argument("--compile-commands-corpus-root", default=None,
+                        help="What ${CORPUS} means in --compile-commands (the "
+                             "corpus checkout the protocol sits beside)")
     parser.add_argument("--tree-root", action="append", default=[],
                         help="Root of a source tree (repeatable); each file "
                              "keeps its path below the root containing it")
@@ -358,7 +381,9 @@ def _resolve_input_paths(args: argparse.Namespace
     if getattr(args, 'compile_commands', None) and not paths:
         from src.compile_commands import parse_compile_commands
         paths = [str(c.file) for c in parse_compile_commands(
-            Path(args.compile_commands))]
+            Path(args.compile_commands),
+            tree_root=args.compile_commands_tree_root,
+            corpus_root=args.compile_commands_corpus_root)]
 
     # Load config if specified (only if no paths from project/manifest)
     config = {}
@@ -403,6 +428,8 @@ def _run_pipeline_steps(args: argparse.Namespace, paths: List[str],
                 include_dirs=args.include_dir,
                 compile_commands=args.compile_commands,
                 tree_roots=args.tree_root,
+                compile_commands_tree_root=args.compile_commands_tree_root,
+                compile_commands_corpus_root=args.compile_commands_corpus_root,
                 quiet=args.quiet,
                 inplace=args.inplace,
                 stop_after=args.stop_after,

@@ -325,6 +325,18 @@ def run_pipeline(sources: list[Path], output_dir: Path, cfg: dict,
         cmd.append(arg)
     if cfg.get('compile_commands'):
         cmd += ['--compile-commands', cfg['compile_commands']]
+        # ...and what the protocol's two placeholders mean.  It cannot carry
+        # the values without pinning itself to the machine it was captured
+        # on, so the reader gets them from here — the ONE place that answers
+        # them (``build_plan.protocol_tree`` / ``corpus_root``).  Without
+        # this the discover step resolved ``${TREE}`` as a relative path and
+        # refused the file, which killed every corpus.
+        from scripts_v2.build_plan import corpus_root, protocol_tree
+        for flag, value in (
+                ('--compile-commands-tree-root', protocol_tree(cfg)),
+                ('--compile-commands-corpus-root', corpus_root(cfg))):
+            if value is not None:
+                cmd += [flag, str(value)]
     # The tree roots are DATA the downstream steps consume — the emitter
     # places each file below the root that contains it.  Resolving them here,
     # once, keeps the database itself from being threaded through steps that

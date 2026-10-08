@@ -24,6 +24,13 @@ def main() -> None:
     parser.add_argument("--config", default=None, help="JSON config file path")
     parser.add_argument("--compile-commands", default=None,
                         help="compile_commands.json with per-file compiler flags")
+    parser.add_argument("--compile-commands-tree-root", default=None,
+                        help="What ${TREE} means in --compile-commands. The "
+                             "protocol spells captured paths with it and "
+                             "cannot carry its value without pinning itself "
+                             "to one machine, so the caller says it")
+    parser.add_argument("--compile-commands-corpus-root", default=None,
+                        help="What ${CORPUS} means in --compile-commands")
     parser.add_argument("--force", action="store_true", help="Force re-run")
     args = parser.parse_args()
 
@@ -86,8 +93,15 @@ def _build_manifest(paths: list, args: argparse.Namespace,
     # LAPACK's 6980-file tree against its 2.9 MB database that is ~4542 s of
     # discovery, which reads as a hang; corpora that never set
     # ``compile_commands`` never entered the branch and so never showed it.
+    #
+    # The two roots are the caller's answer to "what does the file's
+    # ``${TREE}``/``${CORPUS}`` mean": a protocol keeps them as placeholders
+    # so it stays replayable, and the reader must be told or it refuses
+    # rather than resolving one as a relative path.
     cc_map: Dict[str, FileCompileFlags] = (
-        compile_command_map(Path(args.compile_commands))
+        compile_command_map(Path(args.compile_commands),
+                            tree_root=getattr(args, 'compile_commands_tree_root', None),
+                            corpus_root=getattr(args, 'compile_commands_corpus_root', None))
         if args.compile_commands else {})
     for i, fpath in enumerate(files):
         # The map's values are FileCompileFlags objects, but an entry may be

@@ -270,6 +270,16 @@ def parse_compile_commands(path: Path, *,
     return commands
 
 
-def compile_command_map(path: Path) -> dict[str, FileCompileFlags]:
-    """Return ``{absolute source path: FileCompileFlags}``."""
-    return {str(c.file): c.flags for c in parse_compile_commands(path)}
+def compile_command_map(path: Path, *,
+                        tree_root: Path | str | None = None,
+                        corpus_root: Path | str | None = None,
+                        ) -> dict[str, FileCompileFlags]:
+    """Return ``{absolute source path: FileCompileFlags}``.
+
+    The two roots are the caller's, exactly as they are for
+    :func:`parse_compile_commands`: a protocol spells its paths with the
+    placeholders and nobody but the caller can say what they mean.
+    """
+    return {str(c.file): c.flags
+            for c in parse_compile_commands(path, tree_root=tree_root,
+                                            corpus_root=corpus_root)}

@@ -89,10 +89,13 @@ def test_database_is_parsed_once_for_many_files(tmp_path, monkeypatch):
     parses = 0
     real_parse = cc.parse_compile_commands
 
-    def counting_parse(path):
+    def counting_parse(path, **kwargs):
+        # ``**kwargs`` because the real reader takes the two protocol anchors
+        # as optional keywords; a stub that accepted only the path would
+        # report a TypeError as if it were a double parse.
         nonlocal parses
         parses += 1
-        return real_parse(path)
+        return real_parse(path, **kwargs)
 
     monkeypatch.setattr(cc, "parse_compile_commands", counting_parse)
 

@@ -231,8 +231,11 @@ def _overlay(entry: FileCompileFlags, default: FileCompileFlags) -> FileCompileF
     as alternatives would drop the caller's directories for every file that
     happens to name one of its own.
 
-    ``fixed_format`` is the one tri-state field (``None`` means the pair of
-    modes did not say), so it is filled only when it is ``None``.
+    ``fno_automatic``/``finit_local_zero``/``fixed_format`` are the
+    tri-state fields (``None`` means the command did not say), so each is
+    filled only when it is ``None`` — a plain truthiness test would let an
+    explicit ``-fautomatic`` be overwritten by the corpus-wide
+    ``-fno-automatic``.
     """
     merged = list(entry.include_dirs)
     for d in default.include_dirs:
@@ -242,8 +245,11 @@ def _overlay(entry: FileCompileFlags, default: FileCompileFlags) -> FileCompileF
         compiler=entry.compiler or default.compiler,
         int_width=entry.int_width or default.int_width,
         real_width=entry.real_width or default.real_width,
-        fno_automatic=entry.fno_automatic or default.fno_automatic,
-        finit_local_zero=entry.finit_local_zero or default.finit_local_zero,
+        fno_automatic=(entry.fno_automatic if entry.fno_automatic is not None
+                       else default.fno_automatic),
+        finit_local_zero=(entry.finit_local_zero
+                          if entry.finit_local_zero is not None
+                          else default.finit_local_zero),
         fixed_format=(entry.fixed_format if entry.fixed_format is not None
                       else default.fixed_format),
         include_dirs=merged,
@@ -556,9 +562,11 @@ def _consensus_default(entries: dict) -> tuple:
         vals = []
         for e in entries.values():
             v = getattr(e.flags, name)
-            # The parser can only turn these ON, so its False is "unset",
-            # not a recorded disagreement.
-            if name in ('fno_automatic', 'finit_local_zero') and v is False:
+            # ``None`` is the parser's "the command line did not mention
+            # it" (the booleans are tri-state); that is an absence, not a
+            # recorded disagreement.  An explicit ``-fautomatic`` is a real
+            # ``False`` and does vote.
+            if name in ('fno_automatic', 'finit_local_zero') and v is None:
                 continue
             vals.append(v)
         if not vals:

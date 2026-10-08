@@ -26,8 +26,15 @@ class FileCompileFlags:
     compiler: str = "gfortran"
     int_width: int = 4
     real_width: int = 4
-    fno_automatic: bool = False
-    finit_local_zero: bool = False
+    #: ``None`` when the command line did not mention the flag, exactly as
+    #: ``fixed_format`` below.  The two states are different facts: a
+    #: command that said ``-fautomatic`` turned SAVE off, while one that
+    #: said nothing leaves the corpus-wide declaration in force — and a
+    #: plain ``bool`` makes them the same value, so a silent entry would
+    #: shadow the global (measured, MYSTRAN: ``--fno-automatic`` in its
+    #: config, ``-fno-automatic`` on 0 of its 3347 protocol entries).
+    fno_automatic: bool | None = None
+    finit_local_zero: bool | None = None
     fixed_format: bool | None = None
     include_dirs: list[str] = field(default_factory=list)
     #: The macro operations this unit was compiled with, as written
@@ -59,8 +66,8 @@ class FileCompileFlags:
             compiler=data.get('compiler', 'gfortran'),
             int_width=data.get('int_width', 4),
             real_width=data.get('real_width', 4),
-            fno_automatic=bool(data.get('fno_automatic', False)),
-            finit_local_zero=bool(data.get('finit_local_zero', False)),
+            fno_automatic=data.get('fno_automatic'),
+            finit_local_zero=data.get('finit_local_zero'),
             fixed_format=data.get('fixed_format'),
             include_dirs=list(data.get('include_dirs', [])),
             defines=list(data.get('defines', [])),

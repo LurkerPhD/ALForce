@@ -138,12 +138,16 @@ def test_per_file_flags_still_reach_the_manifest(tmp_path):
 
     assert f0["flags"]["fno_automatic"] is True
     assert f1["flags"]["finit_local_zero"] is True
-    assert f1["flags"]["fno_automatic"] is False
+    # ``None``, not ``False``: these commands mention neither flag, and "the
+    # command did not say" must stay distinguishable from an explicit
+    # ``-fautomatic`` — otherwise ``flags_for_file`` cannot fall back to the
+    # corpus-wide flag without also swallowing a real off.
+    assert f1["flags"]["fno_automatic"] is None
     # The third file's entry carries neither flag.  Its flags dict must be
-    # present but default — a hoist that answered every file from one
+    # present but unstated — a hoist that answered every file from one
     # cached entry would leak f0's or f1's flag in here.
-    assert f2["flags"]["fno_automatic"] is False
-    assert f2["flags"]["finit_local_zero"] is False
+    assert f2["flags"]["fno_automatic"] is None
+    assert f2["flags"]["finit_local_zero"] is None
 
 
 def test_files_absent_from_the_database_still_convert(tmp_path):

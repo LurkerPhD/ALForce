@@ -380,8 +380,10 @@ def flags_for_file(ctx: PassContext, file_id: str) -> FileCompileFlags:
         compiler=f.compiler or ctx.fortran_compiler,
         int_width=f.int_width or ctx.int_width,
         real_width=f.real_width or ctx.real_width,
-        fno_automatic=f.fno_automatic,
-        finit_local_zero=f.finit_local_zero,
+        fno_automatic=(f.fno_automatic if f.fno_automatic is not None
+                       else ctx.fno_automatic),
+        finit_local_zero=(f.finit_local_zero if f.finit_local_zero is not None
+                          else ctx.finit_local_zero),
         fixed_format=f.fixed_format,
         include_dirs=list(f.include_dirs),
     )

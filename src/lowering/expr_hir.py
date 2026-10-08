@@ -124,8 +124,11 @@ class LowerContext:
     int_width: int = 4
     real_width: int = 4
     # gfortran -finit-local-zero (opt-in): locals zero-init at declaration.
-    # Default False = gfortran default = uninitialized locals.
-    finit_local_zero: bool = False
+    # Default False = gfortran default = uninitialized locals.  ``None`` is
+    # the per-file entry's "the command line did not say" — the state
+    # ``flags_for_file`` resolves away against the global before it gets
+    # here, so a value reaching this field is always True or False.
+    finit_local_zero: bool | None = False
     fortran_compiler: str = "gfortran"
 
     # ── Pre-computed analysis data (populated by upstream passes) ──

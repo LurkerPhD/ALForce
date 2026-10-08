@@ -814,6 +814,19 @@ def to_cpp(proto: Protocol, pair: str, cfg: Deployment) -> Mapping:
     )
 
 
+def _unit_identity(entry: CompileEntry) -> tuple[str, str, str, str]:
+    """The identity ``Protocol.problems`` groups units by.
+
+    ``(stem, language, directory, output)`` — the stem and language name the
+    unit, and the directory-relative object says WHICH build of it, so two
+    sources of one stem into one object are one identity and a source
+    compiled twice into two objects are two.  Read off ``problems`` rather
+    than re-derived, so a merge and the validator cannot disagree about what
+    "the same unit" means.
+    """
+    return (entry.stem, entry.language or '', entry.directory, entry.output)
+
+
 def merge_variants(fortran: Protocol, cpp: Protocol) -> Protocol:
     """Both forms of every stem, as ONE protocol a flip can select from.
 
@@ -821,6 +834,23 @@ def merge_variants(fortran: Protocol, cpp: Protocol) -> Protocol:
     two complete descriptions of one build, and a state table chooses a form
     PER STEM — so the selection needs both forms in one place, keyed by
     stem, which is exactly what :meth:`Protocol.variants` expects to find.
+
+    The compilation is a UNION, not a concatenation.  The C++ protocol is
+    DERIVED from the Fortran one, and `to_cpp` carries a unit that is
+    already C++ (a vendored `.c` the build compiles with the C driver)
+    through UNCHANGED — so concatenating states that unit twice.  The result
+    is a protocol that refuses itself (``Protocol.problems``) and a build
+    that cannot exist: two ``add_custom_command(OUTPUT <same object>)``
+    blocks are a duplicate rule, and the archive gets a duplicate member
+    (measured on MYSTRAN: 243 duplicated ``.c.o`` blocks, the
+    ``multiple definition of 'c_fortran_dgssv_'`` link failure).
+
+    The union is keyed by the identity the validator already uses
+    (:func:`_unit_identity`).  An entry both sides spell IDENTICALLY is the
+    same unit and is kept once; two entries sharing that identity but
+    DIFFERING are the genuine "two units, one object" conflict, and both are
+    kept so ``problems`` reports it — a silent drop is the one outcome worse
+    than a duplicate, because nothing downstream could see it.
 
     The products, generated inputs and tests come from *fortran*: they are
     identical in both (members are stems, a generated source is Fortran, a
@@ -843,8 +873,17 @@ def merge_variants(fortran: Protocol, cpp: Protocol) -> Protocol:
     ``Cannot open module file '.../x.mod0' for writing`` — a failure naming
     neither this function nor the flag.
     """
+    compilation: list[CompileEntry] = []
+    seen: dict[tuple[str, str, str, str], CompileEntry] = {}
+    for entry in (*fortran.compilation, *cpp.compilation):
+        prior = seen.get(_unit_identity(entry))
+        if prior is None:
+            seen[_unit_identity(entry)] = entry
+            compilation.append(entry)
+        elif prior != entry:
+            compilation.append(entry)     # a conflict, surfaced not dropped
     return Protocol(
-        compilation=[*fortran.compilation, *cpp.compilation],
+        compilation=compilation,
         products=list(fortran.products),
         generated_inputs=list(fortran.generated_inputs),
         own_roots=tuple(fortran.own_roots),

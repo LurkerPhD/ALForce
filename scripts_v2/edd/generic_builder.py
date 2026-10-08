@@ -621,7 +621,8 @@ class GenericBuilder:
                              if e.language == 'cpp'),
             'products': len(fortran.products),
             'object_rule': self.layout.object_rule,
-            'protocol_problems': fortran.problems() + cpp.problems(),
+            'protocol_problems': (fortran.problems() + cpp.problems()
+                                  + merged.problems()),
         }
 
 

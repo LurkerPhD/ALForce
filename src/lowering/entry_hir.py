@@ -36,7 +36,7 @@ from src.abi.calling import (
     needs_hidden_char_len, is_hidden_len_param, hidden_len_param_name,
 )
 from src.abi.names import F2C_INTEGER_CTOR
-from src.type_mapping import f2c_len_type_name
+from src.type_mapping import f2c_len_type_name, bind_c_interop_element_type
 
 
 def _collect_var_refs(node: Any, out: Set[str]) -> None:
@@ -366,20 +366,25 @@ def _build_entry_params(entry: HirEntry, hu: HirUnit, ctx: PassContext,
         # Fixed-length CHARACTER scalar dummy (CHARACTER(n)) reserves the
         # same hidden string-length slot as CHARACTER*(*) — the Fortran ABI
         # passes a length after every CHARACTER argument (same rule as
-        # unit_hir.build_unit_params).
-        _needs_len = needs_hidden_char_len(is_ac, ptype)
+        # unit_hir.build_unit_params), and a BIND(C) dummy has no such slot
+        # (the boundary is the C declaration) — see
+        # ``type_mapping.bind_c_interop_element_type``.
+        _is_value = bool(hu.is_bind_c) and bool(hp.is_value)
+        _is_byaddr = bool(hu.is_bind_c) and not bool(hp.is_value)
+        _c_abi = (bind_c_interop_element_type(ptype)
+                  if (_is_byaddr and not is_ac) else None)
+        _needs_len = (needs_hidden_char_len(is_ac, ptype)
+                      and _c_abi is None)
         safe_pname = _safe_ident(pname)
         _cpp_name = gs_sym.cpp_name if (gs_sym and gs_sym.cpp_name) else safe_pname
         # INTENT(IN): declare the typed alias const so C++ enforces the
         # Fortran read-only contract (audit finding #7 consumer).
         _is_const = bool(gs_sym) and str(getattr(gs_sym, 'intent', '')).upper() == "IN"
-        # BIND(C) VALUE: passed by value, not via void*.
-        _is_value = bool(hu.is_bind_c) and bool(hp.is_value)
-        _is_byaddr = bool(hu.is_bind_c) and not bool(hp.is_value)
         entry_params.append(CppParam(name=safe_pname, cpp_name=_cpp_name, type=ptype,
                                      is_void_ptr=not _is_value, is_assumed_char=is_ac,
                                      is_const=_is_const, is_value=_is_value,
-                                     is_bind_c_byaddr=_is_byaddr))
+                                     is_bind_c_byaddr=_is_byaddr,
+                                     bind_c_abi_type=_c_abi))
         if _needs_len:
             # The hidden CHARACTER-length slot name derives from the SAME
             # C++-safe dummy identifier as the void*-deref block and the

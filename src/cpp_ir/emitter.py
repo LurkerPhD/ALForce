@@ -1173,6 +1173,19 @@ def _emit_trailing_return(func: CppFunction, lines: List[str],
         lines.append("    " * indent + f"return {func.name};")
 
 
+def _bind_c_boundary_type(p: CppParam) -> CppType:
+    """The type a BIND(C) by-address parameter's ``*`` is appended to.
+
+    ``CppParam.bind_c_abi_type`` is the C type at the boundary (the ABI layer
+    fills it from ``type_mapping.bind_c_interop_element_type``): an array
+    dummy is a pointer to its ELEMENT, never ``f2c::array<T, N>*``, and a
+    ``character(kind=c_char)`` is ``char``.  ``None`` keeps ``p.type`` — the
+    Fortran view type — which is the boundary type for a non-interoperable
+    shape.
+    """
+    return p.bind_c_abi_type if p.bind_c_abi_type is not None else p.type
+
+
 def _emit_function_params(func: CppFunction) -> str:
     """Build the parameter list string for a function definition."""
     if func.is_program:
@@ -1195,7 +1208,7 @@ def _emit_function_params(func: CppFunction) -> str:
                 return f"{emit_type(p.type)} {pname}"
             pname = param_void_ptr_name(p, used)
             used.add(pname)
-            return f"{emit_type(p.type)}* {pname}"
+            return f"{emit_type(_bind_c_boundary_type(p))}* {pname}"
         if p.is_void_ptr:
             pname = param_void_ptr_name(p, used)
             used.add(pname)
@@ -1994,7 +2007,7 @@ def _fmt_fwd_param(p: CppParam, used_names: Set[str],
             return f"{emit_type(p.type)} {pname}"
         pname = param_void_ptr_name(p, used_names)
         used_names.add(pname)
-        return f"{emit_type(p.type)}* {pname}"
+        return f"{emit_type(_bind_c_boundary_type(p))}* {pname}"
     if p.is_void_ptr:
         pname = param_void_ptr_name(p, used_names)
         used_names.add(pname)

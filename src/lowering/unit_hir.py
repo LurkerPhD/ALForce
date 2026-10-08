@@ -23,7 +23,7 @@ from src.abi.calling import (
 )
 from src.lowering.expr_hir import LowerContext, mangle_external_module_extents
 from src.abi.names import F2C_INTEGER_CTOR
-from src.type_mapping import f2c_len_type_name
+from src.type_mapping import f2c_len_type_name, bind_c_interop_element_type
 
 
 def is_assumed_char_return(hu: HirUnit, is_func: bool) -> bool:
@@ -55,6 +55,16 @@ def build_unit_params(hu: HirUnit, ctx: LowerContext, has_alt_return: bool,
             ctx.external_module_use, hu.file_id, hu.name.lower(),
             symbols=ctx.global_symbols, own_module_vars=own_module_vars)
         is_ac = hp.is_assumed_char
+        # BIND(C) VALUE: parameter is passed by value, not via void*.
+        _is_value = bool(hu.is_bind_c) and bool(hp.is_value)
+        _is_byaddr = bool(hu.is_bind_c) and not bool(hp.is_value)
+        # BIND(C) non-VALUE: the boundary is the C declaration, so an array
+        # dummy is a pointer to its ELEMENT and a `character(kind=c_char)` is
+        # `char` — never the Fortran view type the body binds over it.  The
+        # assumed-length CHARACTER shape is excluded (its C form is the
+        # CFI descriptor, which is a separate, unimplemented ABI).
+        _c_abi = (bind_c_interop_element_type(cpp_type)
+                  if (_is_byaddr and not is_ac) else None)
         # Fixed-length CHARACTER scalar dummy (CHARACTER(n)) reserves the
         # same hidden string-length slot as CHARACTER*(*): the Fortran ABI
         # passes a length after every CHARACTER argument, and a callee
@@ -67,7 +77,12 @@ def build_unit_params(hu: HirUnit, ctx: LowerContext, has_alt_return: bool,
         # the element length in its fstring<N> element type, and the
         # hidden length parameter is simply not referenced by the deref
         # block (the ABI slot still must exist for the caller side).
-        _needs_len = needs_hidden_char_len(is_ac, cpp_type)
+        # A BIND(C) dummy has no such slot: the hidden length IS the Fortran
+        # ABI, and the C boundary carries only what the C declaration says
+        # (gfortran: ``void s_c(character(kind=1)[1:1] & restrict a,
+        # integer(kind=4) n)`` for ``character(kind=c_char)`` + VALUE n).
+        _needs_len = (needs_hidden_char_len(is_ac, cpp_type)
+                      and _c_abi is None)
         _pname = safe_ident(hp.name.lower())
         # Symbol table keys are the Fortran names (lowercased), not the
         # safe_ident form.  Look up with the Fortran name so renames
@@ -77,9 +92,6 @@ def build_unit_params(hu: HirUnit, ctx: LowerContext, has_alt_return: bool,
         # INTENT(IN): declare the typed alias const (audit #7 consumer).
         _is_const = bool(_sym) and str(
             getattr(_sym, 'intent', '')).upper() == "IN"
-        # BIND(C) VALUE: parameter is passed by value, not via void*.
-        _is_value = bool(hu.is_bind_c) and bool(hp.is_value)
-        _is_byaddr = bool(hu.is_bind_c) and not bool(hp.is_value)
         params.append(CppParam(name=_pname, cpp_name=_cpp_name,
                                type=cpp_type,
                                is_void_ptr=not _is_value,
@@ -87,7 +99,8 @@ def build_unit_params(hu: HirUnit, ctx: LowerContext, has_alt_return: bool,
                                is_optional=hp.is_optional,
                                is_const=_is_const,
                                is_value=_is_value,
-                               is_bind_c_byaddr=_is_byaddr))
+                               is_bind_c_byaddr=_is_byaddr,
+                               bind_c_abi_type=_c_abi))
         if _needs_len:
             # The hidden CHARACTER-length slot name derives from the SAME
             # C++-safe dummy identifier as the void*-deref block and the

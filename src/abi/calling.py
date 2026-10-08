@@ -118,6 +118,21 @@ def _safe_param_name(p: CppParam) -> str:
     return DEFAULT_TARGET.safe_ident(p.name)
 
 
+def _boundary_cast(p: CppParam, target: str, vname: str) -> str:
+    """Cast a raw parameter to ``target*`` for the deref block.
+
+    ``static_cast`` from the Fortran ``void*`` slot is the ordinary case.  A
+    BIND(C) by-address parameter is NOT ``void*`` — its boundary type is the
+    C declaration's (a pointer to the mapped ELEMENT type, ``char`` for
+    ``character(kind=c_char)``), and the body re-binds the Fortran view over
+    it.  Those two spellings are different types at the same address, which
+    is exactly what ``reinterpret_cast`` states; ``static_cast`` between
+    them does not compile.
+    """
+    op = "reinterpret_cast" if p.is_bind_c_byaddr else "static_cast"
+    return f"{op}<{target}*>({vname})"
+
+
 def expand_void_params(params: Iterable[CppParam]) -> Tuple[List[str], List[str]]:
     """Produce the void* dereference block lines and param declarations.
 
@@ -173,11 +188,15 @@ def _emit_scalar_derefs(void_params: Iterable[CppParam],
         if p.is_optional:
             continue
         if p.is_bind_c_byaddr:
-            # BIND(C) by-address: `T* _p_x` → typed ref under the Fortran name.
+            # BIND(C) by-address: `T* _p_x` → typed ref under the Fortran
+            # name.  The boundary type may spell the same bytes differently
+            # (`char` for `f2c::fstring<1>`), so the cast is a reinterpret.
             vname = param_void_ptr_name(p, used_void_names)
             used_void_names.add(vname)
             safe_pname = _safe_param_name(p)
-            deref_lines.append(f"{cpp_type_name}& {safe_pname} = *{vname};")
+            deref_lines.append(
+                f"{cpp_type_name}& {safe_pname} = "
+                f"*{_boundary_cast(p, cpp_type_name, vname)};")
             continue
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)
@@ -313,16 +332,16 @@ def _arr_view_deref(p: CppParam, safe_pname: str, vname: str,
         # indirect load the compiler cannot prove loop-invariant (measured
         # 0.92 ms vs 0.42 ms for the local form).
         return (f"{farrs_view_type_name(elem_type, spec)} {safe_pname}"
-                f"{{static_cast<{elem_type}*>({vname})}};")
+                f"{{{_boundary_cast(p, elem_type, vname)}}};")
 
     if has_non_std_lb and len(lbs) == n:
         lb_exprs = ", ".join(lbs)
         return (f"{arr_type_name(elem_type, n)} {safe_pname}"
-                f"(static_cast<{elem_type}*>({vname}), "
+                f"({_boundary_cast(p, elem_type, vname)}, "
                 f"std::array<int, {n}>{{{extent_args}}}, "
                 f"std::array<int, {n}>{{{lb_exprs}}});")
     return (f"{arr_type_name(elem_type, n)} {safe_pname}"
-            f"(static_cast<{elem_type}*>({vname}), "
+            f"({_boundary_cast(p, elem_type, vname)}, "
             f"std::array<int, {n}>{{{extent_args}}});")
 
 
@@ -400,7 +419,7 @@ def _emit_array_derefs(void_params: Iterable[CppParam],
             desc_type = fortran_descriptor_type_name(elem_type, n)
             deref_lines.append(
                 f"{desc_type}& {safe_pname} "
-                f"= *static_cast<{desc_type}*>({vname});")
+                f"= *{_boundary_cast(p, desc_type, vname)};")
             continue
 
         dim_exprs = ", ".join(p.type.extents)

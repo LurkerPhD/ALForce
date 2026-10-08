@@ -107,6 +107,13 @@ class CppParam:
     is_const: bool = False               # INTENT(IN): typed alias is `const T&`
     is_value: bool = False               # BIND(C) VALUE: passed by value (not void*)
     is_bind_c_byaddr: bool = False       # BIND(C) non-VALUE: deref uses the raw pointer name
+    # BIND(C) non-VALUE: the C type at the boundary — the POINTEE the emitter
+    # appends `*` to.  Filled by the ABI layer (lowering.unit_hir /
+    # entry_hir) from ``type_mapping.bind_c_interop_element_type``, so an
+    # array dummy is a pointer to its ELEMENT and a `character(kind=c_char)`
+    # is `char`.  ``None`` = the Fortran view type ``type`` is the boundary
+    # type (not a BIND(C) by-address param, or a non-interoperable shape).
+    bind_c_abi_type: Optional[CppType] = None
     default_value: Optional[str] = None  # default value in function signature
 
 

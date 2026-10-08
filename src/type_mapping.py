@@ -822,6 +822,41 @@ def fortran_to_cpp_type(ft: FortranType,
     return _map_type(ft, flags)
 
 
+def bind_c_interop_element_type(t: CppType) -> Optional[CppType]:
+    """The C type of an interoperable ``BIND(C)`` dummy, or ``None``.
+
+    A ``BIND(C)`` procedure's parameter list IS the C declaration's: the
+    standard's interop mapping (F2018 18.3.1) makes an interoperable dummy a
+    plain C object passed by address (or by value with VALUE), and maps
+    ``character(kind=c_char)`` — a scalar, or the ELEMENT of an array — to C
+    ``char``.  The Fortran VIEW type (``f2c::fstring<N>`` / ``f2c::array<T,
+    N>``) is a lowering convenience the generated BODY uses; it must never
+    appear on the C boundary, and the C boundary has no hidden CHARACTER
+    length slot at all.
+
+    ``None`` means the dummy is not the interoperable shape this function
+    answers for, so the caller keeps the Fortran-ABI view unchanged:
+
+    * a character whose element length is not 1 (``character(len=8)``) —
+      gfortran rejects such a dummy in a ``BIND(C)`` procedure outright
+      ("must be of constant length of one or assumed length");
+    * an assumed-shape array — its interoperable C form is the
+      ``CFI_cdesc_t`` descriptor, not a pointer to the element.
+
+    Callers must additionally exclude assumed-LENGTH characters
+    (``character(*)``), whose C form is that same descriptor.
+    """
+    if isinstance(t, CppArrayType):
+        if getattr(t, 'is_assumed_shape', False):
+            return None
+        return bind_c_interop_element_type(t.element_type)
+    if isinstance(t, CppStringType):
+        if t.length != 1:
+            return None
+        return CppFundamentalType("char", 1)
+    return t
+
+
 # ═══════════════════════════════════════════════════════════════════
 # Internal dispatch
 # ═══════════════════════════════════════════════════════════════════

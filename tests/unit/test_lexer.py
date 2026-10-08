@@ -112,6 +112,54 @@ class TestFreeFormat:
         assert "+" in vals
         assert "2" in vals
 
+    def test_comment_line_inside_a_continuation_does_not_break_it(self):
+        """A whole-line comment carries no tokens: it neither continues a
+        logical line nor ends one.
+
+        The `&` before it is still pending and the line after it completes
+        the statement, so the whole thing is ONE logical line.  Letting the
+        comment fall through to the inline-comment stripper cleaned it to the
+        empty string, and the "no trailing &" arm then appended that and
+        FLUSHED — truncating the statement (`Expected DELIMITER`).  MYSTRAN
+        writes this shape in `Source/LK9/LINK9/LINK9.f90`.
+        """
+        src = ("IF((A) .OR. (B) .OR.                &\n"
+               "   ! (E) .OR.\n"
+               "   (WN)) THEN\n")
+        toks = tokenize(src, free_format=True)
+        # ONE logical line: the EOL belongs to the end of the statement.
+        assert token_kinds(toks).count("EOL") == 1
+        vals = [t.value for t in toks]
+        for tok in ("A", "B", "WN", "IF", "THEN"):
+            assert tok in vals, f"{tok} lost from the logical line: {vals}"
+        # The comment's own content is gone, not folded into the statement.
+        assert "E" not in vals
+
+    def test_comment_line_inside_a_continuation_keeps_a_pending_buffer(self):
+        """The same shape with several continuation lines: every fragment
+        survives, in order."""
+        src = ("X = 1 &\n"
+               "  ! a whole-line comment\n"
+               "  + 2 &\n"
+               "  ! another one\n"
+               "  + 3\n")
+        toks = tokenize(src, free_format=True)
+        assert token_kinds(toks).count("EOL") == 1
+        vals = token_values(toks)
+        assert vals.index("1") < vals.index("2") < vals.index("3")
+
+    def test_a_sentinel_line_is_a_directive_not_a_comment(self):
+        """The comment rule must not swallow `!$omp` (F2018 6.2)."""
+        toks = tokenize("!$omp parallel do\nX = 1\n", free_format=True)
+        assert "OMP_DIRECTIVE" in token_kinds(toks)
+        omp = [t for t in toks if t.kind == TokenKind.OMP_DIRECTIVE][0]
+        assert omp.value == "parallel do"
+
+    def test_a_plain_comment_is_still_a_comment(self):
+        toks = tokenize("! nothing\nX = 1\n", free_format=True)
+        assert "OMP_DIRECTIVE" not in token_kinds(toks)
+        assert token_kinds(toks).count("EOL") == 1
+
 
 # ── Numbers ───────────────────────────────────────────────────────
 

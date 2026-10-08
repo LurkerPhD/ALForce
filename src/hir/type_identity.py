@@ -37,7 +37,8 @@ of each re-deriving it.
 from __future__ import annotations
 from typing import Optional
 
-from src.cpp_ir.cpp_types import CppType, CppFundamentalType, CppStringType
+from src.cpp_ir.cpp_types import (CppType, CppArrayType, CppFundamentalType,
+                                  CppStringType)
 from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
                            F2C_DOUBLE_CTOR, F2C_LOGICAL_CTOR,
                            complex_ctor_name)
@@ -160,6 +161,23 @@ def cpp_type_identity(cpp_type: Optional[CppType]) -> Optional[str]:
     """
     if isinstance(cpp_type, CppStringType):
         return _CHARACTER_IDENTITY
+    if isinstance(cpp_type, CppArrayType):
+        # An ARRAY is a different type from its element (F2018 15.5.2.4 p2
+        # excludes only the POINTER/ALLOCATABLE attributes, not the RANK), so
+        # its identity is the element's identity plus the rank.  The ARRAY
+        # has no ``name`` — reading the declared name (the branch below)
+        # answered None for every array, which made an array dummy compare
+        # equal to nothing INCLUDING another array of its own type: two
+        # specifics of one generic that differ by rank (``integer`` vs
+        # ``integer, dimension(:)``) could never be told apart, and the
+        # reference stayed unresolved (gap_array_dummy_generic).  Extents and
+        # lower bounds are NOT part of it: a dummy's shape is rewritten to
+        # the actual's on association, and the LEN-like ambiguity the
+        # standard forbids is exactly about the parameters that survive it.
+        element_ident = cpp_type_identity(cpp_type.element_type)
+        if element_ident is None:
+            return None
+        return f"{element_ident}[{len(cpp_type.extents)}]"
     # The declared name, for every node that carries one.  ``getattr`` rather
     # than a class list: a test fixture's stand-in for a fundamental type
     # carries the same ``name`` field, and this question is about the

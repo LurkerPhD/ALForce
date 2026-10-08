@@ -244,8 +244,12 @@ class _ExprMixin(_ExprHost):
                         TokenKind.HEX_LIT):
             return self.parse_literal()
         elif tok.kind == TokenKind.DELIMITER and tok.value == "[":
+            # ``[ ac-value-list ]`` is one of the two spellings of an array
+            # constructor (F2018 R769), so its value list is the same
+            # production the old ``(/ ... /)`` spelling parses — including
+            # the ``ac-implied-do`` (R771) it must therefore accept too.
             self.advance()
-            values = self._parse_expression_list()
+            values = self._parse_expression_list(implied_do=True)
             if self.match(TokenKind.DELIMITER, "]"):
                 self.advance()
             return ArrayConstructor(values=values)
@@ -537,8 +541,15 @@ class _ExprMixin(_ExprHost):
         else:
             return Literal(value=tok.value, lit_type=lit_type)
 
-    def _parse_expression_list(self) -> list:
-        """Parse a list of expressions separated by commas, stopping at ) or EOL."""
+    def _parse_expression_list(self, implied_do: bool = False) -> list:
+        """Parse a list of expressions separated by commas, stopping at ) or EOL.
+
+        *implied_do* admits an implied-DO element (F2018 R771
+        ``ac-implied-do``).  Only an array constructor's value list does: the
+        same list shape is also used for subscripts and argument lists, where
+        an implied-DO is not part of the grammar, so the capability is opt-in
+        rather than always on.
+        """
         exprs: list = []
         depth = 0
         # True right after a top-level ',' — the next ':' opens a NEW
@@ -605,6 +616,19 @@ class _ExprMixin(_ExprHost):
                 exprs.append([lo, hi])
                 just_comma = False
                 continue
+            # An ac-value may be an implied-DO.  Attempted ONLY where the
+            # caller says the grammar admits one, and only at a '(';
+            # ``_try_parse_implied_do`` rewinds to the '(' when the group is
+            # not one, so every construct this list parsed before — a
+            # parenthesised sub-expression included, e.g. ``[ (a+b)*c ]`` —
+            # still takes the general expression branch below unchanged.
+            if implied_do and tok.kind == TokenKind.DELIMITER \
+                    and tok.value == "(":
+                ido = self._try_parse_implied_do()
+                if ido is not None:
+                    exprs.append(ido)
+                    just_comma = False
+                    continue
             if tok.kind == TokenKind.OPERATOR or tok.kind in _EXPR_START or \
                (tok.kind == TokenKind.DELIMITER and tok.value in ("(/", "[", "(")):
                 expr = self.parse_expression()

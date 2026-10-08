@@ -7,6 +7,7 @@ PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 import sys
 import os
 import re
+import subprocess
 
 import argparse
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -16,6 +17,11 @@ from src.lexer.lexer import is_omp_directive
 
 
 _FIXED_FORM_COL_WIDTH = 72  # F77 fixed-format code field width (columns 1-72)
+
+#: How many macro-expansion passes to run before giving up.  A body that
+#: names another macro needs more than one; a self-referential one never
+#: settles, and this is what stops it (see :func:`_expand_macros`).
+_MACRO_EXPANSION_PASSES = 12
 
 
 def _is_cpp_directive(line: str) -> bool:
@@ -601,6 +607,266 @@ def _resolve_include_line(line: str, source_dir: str, include_dirs: List[str]) -
 
 
 
+def _macro_table_from_source(text: str) -> Set[str]:
+    """The macro NAMES *text* itself declares via ``#define``.
+
+    The expansion is restricted to these, and that restriction is what makes
+    it safe.  The compiler's macro dump (see :func:`_active_macros`) also
+    lists every built-in it defines — ``linux``, ``unix``, ``i386`` — and
+    those are ordinary identifiers in Fortran: expanding them would rewrite a
+    variable named ``linux`` into ``1``.  A name the source declares is one
+    the author asked the preprocessor to substitute.
+    """
+    names: Set[str] = set()
+    for line in text.split("\n"):
+        stripped = line.lstrip()
+        if not stripped.startswith("#"):
+            continue
+        m = re.match(r'#\s*define\s+([A-Za-z_]\w*)', stripped)
+        if m:
+            names.add(m.group(1))
+    return names
+
+
+def _active_macros(filepath: str, fc: str, defines: List[str],
+                   include_dirs: List[str]) -> Dict[str, Tuple[Optional[List[str]], str]]:
+    """The macros this file's OWN build had in force, from the compiler.
+
+    ``-E -dM`` prints the macro table as it stands at the end of the
+    translation unit, which is precisely the question being asked: the
+    compiler has already evaluated the ``#ifdef``s around each ``#define``,
+    so a macro defined inside a branch this build did not take is simply
+    absent, and one defined differently per branch arrives with the branch's
+    own body.
+
+    Reading it from the compiler rather than evaluating the conditions here
+    is what keeps the two from disagreeing: the branch THIS build selected is
+    the branch the preprocessor is asked about, and the answer is the one the
+    build itself used.  (Measured on 016: ``json_macros.inc`` defines
+    ``MAYBEWRAP(PROCEDURE)`` as ``PROCEDURE , wrap_/**/PROCEDURE`` under
+    ``USE_UCS4`` and as plain ``PROCEDURE`` otherwise; with the corpus's own
+    ``-DINT32 -DREAL64`` the dump returns the plain one.)
+
+    Returns ``{name: (params, body)}`` — *params* is ``None`` for an
+    object-like macro and a (possibly empty) list for a function-like one.
+    An empty result means "no table", and the caller then leaves the text
+    alone rather than guessing.
+    """
+    # ``-dM`` is gcc's/gfortran's spelling; another driver's macro dump has
+    # not been measured, so this is asserted rather than assumed.  The driver
+    # NAMED is tried first — for a corpus that is the compiler its build ran,
+    # whose predefines decide the branches.  When that driver is not
+    # installed, the one that IS here is what will preprocess this text, so
+    # it is asked instead; with neither, there is no table and no expansion.
+    import shutil
+    driver = fc if 'gfortran' in os.path.basename(fc).lower() else ''
+    if not driver or not shutil.which(fc):
+        driver = 'gfortran' if shutil.which('gfortran') else ''
+    if not driver:
+        return {}
+    cmd = [driver, '-cpp', '-E', '-dM']
+    cmd += list(defines)
+    cmd += [f'-I{d}' for d in include_dirs]
+    cmd.append(filepath)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"[WARN] {filepath}: macro table unavailable ({e}); "
+              f"directives left as written", file=sys.stderr)
+        return {}
+    if proc.returncode != 0:
+        return {}
+    table: Dict[str, Tuple[Optional[List[str]], str]] = {}
+    for line in proc.stdout.split("\n"):
+        if not line.startswith("#define "):
+            continue
+        m = re.match(r'#define\s+([A-Za-z_]\w*)(\(([^)]*)\))?\s?(.*)$',
+                     line, re.S)
+        if not m:
+            continue
+        name, params, body = m.group(1), m.group(3), m.group(4)
+        if params is None:
+            table[name] = (None, body)
+        else:
+            names = [p.strip() for p in params.split(',') if p.strip()]
+            table[name] = (names, body)
+    return table
+
+
+def _expand_macros_once(text: str,
+                        table: Dict[str, Tuple[Optional[List[str]], str]]
+                        ) -> Tuple[str, bool]:
+    """One expansion pass over *text*; ``(new_text, changed)``.
+
+    Directives, comments and string literals are stepped over rather than
+    rewritten: a ``#define`` line is the macro's own text, and an occurrence
+    inside a literal or a comment is not a use.  That is the whole reason
+    this is a scanner and not ``str.replace`` — ``replace`` would rewrite
+    ``'MAYBEWRAP'`` in a string and the macro's own definition line.
+    """
+    out: List[str] = []
+    changed = False
+    for line in text.split("\n"):
+        if _is_cpp_directive(line.lstrip()):
+            out.append(line)
+            continue
+        rebuilt, hit = _expand_line(line, table)
+        changed = changed or hit
+        out.append(rebuilt)
+    return "\n".join(out), changed
+
+
+def _expand_line(line: str,
+                 table: Dict[str, Tuple[Optional[List[str]], str]]
+                 ) -> Tuple[str, bool]:
+    """Expand macro uses in one non-directive line."""
+    out: List[str] = []
+    i = 0
+    n = len(line)
+    changed = False
+    while i < n:
+        ch = line[i]
+        if ch in "'\"":
+            j = i + 1
+            while j < n:
+                if line[j] == ch:
+                    if j + 1 < n and line[j + 1] == ch:
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(line[i:j])
+            i = j
+            continue
+        if ch == '!':
+            out.append(line[i:])
+            break
+        if ch.isalpha() or ch == '_':
+            j = i
+            while j < n and (line[j].isalnum() or line[j] == '_'):
+                j += 1
+            name = line[i:j]
+            if name not in table:
+                out.append(name)
+                i = j
+                continue
+            params, body = table[name]
+            if params is None:
+                out.append(body)
+                changed = True
+                i = j
+                continue
+            # Function-like: a use is the name followed by ``(``.
+            k = j
+            while k < n and line[k] in ' \t':
+                k += 1
+            if k >= n or line[k] != '(':
+                out.append(name)
+                i = j
+                continue
+            args, end = _read_macro_args(line, k)
+            if args is None:
+                out.append(name)
+                i = j
+                continue
+            out.append(_substitute(params, args, body))
+            changed = True
+            i = end
+            continue
+        out.append(ch)
+        i += 1
+    return ''.join(out), changed
+
+
+def _read_macro_args(line: str, open_at: int) -> Tuple[Optional[List[str]], int]:
+    """The comma-separated arguments of a use starting at ``line[open_at]``.
+
+    Returns ``(args, index_after_close)``, or ``(None, ...)`` when the
+    parentheses do not balance on this line — a use spanning a fixed-form
+    continuation is left alone rather than half-consumed.
+    """
+    depth = 0
+    args: List[str] = []
+    cur: List[str] = []
+    i = open_at
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch in "'\"":
+            q = ch
+            cur.append(ch)
+            i += 1
+            while i < n:
+                cur.append(line[i])
+                if line[i] == q:
+                    if i + 1 < n and line[i + 1] == q:
+                        cur.append(line[i + 1])
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == '(':
+            depth += 1
+            if depth == 1:
+                i += 1
+                continue
+        elif ch == ')':
+            depth -= 1
+            if depth == 0:
+                args.append(''.join(cur))
+                return args, i + 1
+        elif ch == ',' and depth == 1:
+            args.append(''.join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    return None, open_at
+
+
+def _substitute(params: List[str], args: List[str], body: str) -> str:
+    """*body* with each parameter replaced by its argument, token-wise."""
+    if not params:
+        return body
+    mapping = dict(zip(params, args))
+    out: List[str] = []
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch.isalpha() or ch == '_':
+            j = i
+            while j < n and (body[j].isalnum() or body[j] == '_'):
+                j += 1
+            tok = body[i:j]
+            out.append(mapping.get(tok, tok))
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def _expand_macros(text: str, table: Dict[str, Tuple[Optional[List[str]], str]]
+                   ) -> str:
+    """Expand *text* to a fixed point (bounded by :data:`_MACRO_EXPANSION_PASSES`).
+
+    A body may name another macro, and a macro may be defined in terms of
+    itself; the bound is what turns the second case into a stop rather than a
+    hang, and a fixed point is what stops the first one early.
+    """
+    for _ in range(_MACRO_EXPANSION_PASSES):
+        text, changed = _expand_macros_once(text, table)
+        if not changed:
+            break
+    return text
+
+
 def _inline_includes(text: str, filepath: str,
                      include_dirs: List[str]) -> Tuple[str, List[Dict[str, Any]], List[str]]:
     """Resolve and inline INCLUDE directives in preprocessed text.
@@ -694,12 +960,18 @@ def _inline_includes(text: str, filepath: str,
 
 def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
                      fc: str = "gfortran",
-                     fixed_format: Optional[bool] = None) -> dict:
+                     fixed_format: Optional[bool] = None,
+                     defines: Optional[List[str]] = None) -> dict:
     """Preprocess a single Fortran file.
-    
+
     *fc*: Fortran compiler name.  Controls column-72 padding in fixed-format
     string continuation: gfortran preserves trailing spaces (standard F77),
     ifort strips them only when compiled without ``-fpp`` preprocessing.
+
+    *defines*: the macro operations this unit's BUILD used (``-DNAME``,
+    ``-UNAME``), as recorded on the protocol's preprocess edge.  They decide
+    which branch's ``#define`` is in force, so a macro table read without them
+    can return a definition the build never used.
     """
     if include_dirs is None:
         include_dirs = []
@@ -752,6 +1024,32 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
     # Both defects are gone: the guards are emitted whole, and the lexer no
     # longer reads a directive's column 6 as a continuation marker
     # (``_next_is_fixed_continuation``).
+
+    # 3c. FUNCTION-LIKE and OBJECT-LIKE MACROS are expanded to the definition
+    # the BUILD's compiler had in force.  This is Fortran-side semantics that
+    # nothing downstream can repair: ``generic,public :: get =>
+    # MAYBEWRAP(json_file_get_object)`` is not valid Fortran until the macro
+    # is expanded (016), so a parser that receives the name unexpanded loses
+    # the whole generic binding — and the C++ compiler cannot cover for it,
+    # because the text it would have to preprocess is Fortran.
+    #
+    # CONDITIONAL directives (``#if``/``#ifdef``/``#else``/``#endif``) are
+    # NOT evaluated and NOT consumed here: every branch is kept, and the
+    # C++ compiler performs the branch cut on the emitted text — if a branch
+    # is live and a name in it does not exist, that compiler reports it.  The
+    # macro table is read from the compiler (``-E -dM``) rather than by
+    # evaluating conditions here, which is what lets the two coexist: the
+    # table already reflects the branch the build took, while the text keeps
+    # all of them.
+    macro_table: Dict[str, Tuple[Optional[List[str]], str]] = {}
+    if "#define" in text:
+        declared = _macro_table_from_source(text)
+        if declared:
+            active = _active_macros(filepath, fc, list(defines or ()),
+                                    include_dirs)
+            macro_table = {k: v for k, v in active.items() if k in declared}
+    if macro_table:
+        text = _expand_macros(text, macro_table)
 
     # 4. Detect encoding (simplified: assume utf-8 or ascii)
     encoding = "ascii"
@@ -859,7 +1157,8 @@ def main() -> None:
         # global --fc compiler identity applies (mirrors flags_for_file).
         fc = flags.compiler if finfo.get("flags") else args.fc
         result = preprocess_file(filepath, include_dirs=include_dirs,
-                                 fc=fc, fixed_format=flags.fixed_format)
+                                 fc=fc, fixed_format=flags.fixed_format,
+                                 defines=flags.defines)
         result["id"] = finfo["id"]
         result["source_path"] = filepath
         result["flags"] = finfo.get("flags", {})

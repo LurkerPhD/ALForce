@@ -30,6 +30,16 @@ class FileCompileFlags:
     finit_local_zero: bool = False
     fixed_format: bool | None = None
     include_dirs: list[str] = field(default_factory=list)
+    #: The macro operations this unit was compiled with, as written
+    #: (``-DNAME`` / ``-DNAME=value`` / ``-UNAME``), in command-line order.
+    #:
+    #: Read from the entry's PREPROCESS edge when the build has one, because
+    #: that is the step the defines belong to: CMake's scanned Fortran takes
+    #: its ``DEFINES`` on the preprocess edge and only ``FLAGS`` on the
+    #: compile edge, so a reader that scanned ``command`` alone would find
+    #: none.  ``-U`` is kept beside ``-D`` rather than folded into a set
+    #: because order is meaning (``-DX -UX`` is not ``-UX -DX``).
+    defines: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {
@@ -40,6 +50,7 @@ class FileCompileFlags:
             "finit_local_zero": self.finit_local_zero,
             "fixed_format": self.fixed_format,
             "include_dirs": list(self.include_dirs),
+            "defines": list(self.defines),
         }
 
     @classmethod
@@ -52,6 +63,7 @@ class FileCompileFlags:
             finit_local_zero=bool(data.get('finit_local_zero', False)),
             fixed_format=data.get('fixed_format'),
             include_dirs=list(data.get('include_dirs', [])),
+            defines=list(data.get('defines', [])),
         )
 
 
@@ -60,6 +72,32 @@ class CompileCommand:
     file: Path
     directory: Path
     flags: FileCompileFlags
+
+
+def _macro_operations(command: str) -> list[str]:
+    """The ``-D``/``-U`` tokens of *command*, in order, operands attached.
+
+    ``-D NAME`` and ``-DNAME`` both occur in real command lines (the
+    attached form is the common one, the separated form survives from
+    hand-written makefiles), and a scan that understood only the attached
+    form would report that a unit defined nothing.
+    """
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return []
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in ('-D', '-U') and i + 1 < len(argv):
+            out.append(tok + argv[i + 1])
+            i += 2
+            continue
+        if tok.startswith(('-D', '-U')) and len(tok) > 2:
+            out.append(tok)
+        i += 1
+    return out
 
 
 def _compiler_from_argv0(argv0: str) -> str:
@@ -180,6 +218,18 @@ def parse_compile_commands(path: Path, *,
         flags = FileCompileFlags()
         if args:
             flags.compiler = _compiler_from_argv0(str(args[0]))
+        # Macro operations come from the PREPROCESS edge when the build has
+        # one: CMake's scanned Fortran puts the target's ``DEFINES`` on the
+        # preprocess command and leaves them off the compile command, so a
+        # scan of ``command`` alone reports "this unit defined nothing" for a
+        # build that defined plenty.  The compile edge is the fallback, for
+        # the one-step builds that spell their defines there.
+        pre_args = entry.get('preprocess')
+        if pre_args:
+            flags.defines.extend(_macro_operations(str(pre_args)))
+        else:
+            flags.defines.extend(_macro_operations(
+                ' '.join(args)))
         # Compiler flags are scanned in order; later flags win, matching
         # gfortran/ifort command-line semantics for repeated options.
         i = 0

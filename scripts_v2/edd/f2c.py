@@ -264,6 +264,13 @@ def run(ctx, reset: bool = False, force: bool = False,
     log.action(f"Converted: {n_ok} / {len(sources)} files have .cpp",
                action=Action.INFO)
     if pipeline_failed:
-        log.action(f"  (excluded {len(pipeline_failed)} pipeline [FAIL] files)",
-                   action=Action.INFO)
-    log.action("F2C COMPLETE", action=Action.OK)
+        # NOT an OK: the conversion did not finish, and the flow stops on
+        # this before the build (``edd_f2c_failures_are_fatal``).  An OK
+        # here printed a success line two lines above the abort, which is
+        # how a run with 18 unconverted files read as a pass (016-json-
+        # fortran, 2026-10-08: the author read the count from the table on
+        # disk because the run never said it).
+        log.action(f"F2C INCOMPLETE — {len(pipeline_failed)} file(s) produced "
+                   f"no .cpp", action=Action.ERROR)
+    else:
+        log.action("F2C COMPLETE", action=Action.OK)

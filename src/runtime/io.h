@@ -2032,26 +2032,28 @@ struct read_builder {
                             return *this;
                         }
                     }
-                    // Build the w-char field (pad with spaces if record is short)
+                    // Build the w-char field (pad with spaces if record is short).
+                    // w is a RUNTIME value from the format spec (e.g. FORMAT(1024A)
+                    // in arpack-ng's mmio.f), so the field buffer is sized by w —
+                    // a fixed literal would be overrun by any larger width.
                     int copy_len = std::min(w, avail);
-                    char _field[256];
-                    std::memset(_field, ' ', (size_t)w);
-                    std::memcpy(_field, _record_buf + _record_offset, copy_len);
+                    std::string _field((size_t)std::max(w, 1), ' ');
+                    std::memcpy(_field.data(), _record_buf + _record_offset, (size_t)copy_len);
                     // Apply A-format rules
                     std::memset(val.data(), ' ', cap);
                     if (w <= cap) {
-                        std::memcpy(val.data(), _field, w);
+                        std::memcpy(val.data(), _field.data(), (size_t)w);
                     } else {
                         // ifort: always rightmost cap chars.
                         // gfortran: if field was padded (copy_len < w) → leftmost;
                         //           if not padded → rightmost (Fortran standard).
 #if defined(F2C_COMPILER_GFORTRAN) && !defined(F2C_COMPILER_IFORT)
                         if (copy_len < w)
-                            std::memcpy(val.data(), _field, cap);
+                            std::memcpy(val.data(), _field.data(), (size_t)cap);
                         else
-                            std::memcpy(val.data(), _field + (w - cap), cap);
+                            std::memcpy(val.data(), _field.data() + (w - cap), (size_t)cap);
 #else
-                        std::memcpy(val.data(), _field + (w - cap), cap);
+                        std::memcpy(val.data(), _field.data() + (w - cap), (size_t)cap);
 #endif
                     }
                     _record_offset += w;

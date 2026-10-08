@@ -68,11 +68,38 @@ from src.type_mapping import literal_to_cpp, split_literal_kind_suffix
 # same reference end-to-end, so either side drifting from gfortran fails
 # loudly instead of silently mis-scaling a norm.
 #
-# Keyed by the ARGUMENT's resolved C++ type name, and only for the real
-# widths: an INTEGER argument has a different model (``digits`` is 31, not
-# 24), and a type this table does not know — an unresolved type, or r16 —
-# must keep the call rather than answer for the wrong model.
-_MODEL_BY_TYPE = {
+# Keyed by the ARGUMENT's resolved C++ type name.  A type this table does not
+# know — an unresolved type, or r16 — must keep the call rather than answer
+# for the wrong model.
+#
+# INTEGER is in the table because RANGE/DIGITS/RADIX take an INTEGER argument
+# as well (F2018 16.9.166: ``RANGE(INTEGER(k) or REAL(k) or COMPLEX(k))``), and
+# such an initializer is a legal named constant — gfortran accepts
+# ``INTEGER, PARAMETER :: n = RANGE(dummy) + 2`` and answers from the DUMMY's
+# declared kind, literal argument or not (measured, ``-fdefault-integer-8``
+# included: 9 for INTEGER(4), 18 for INTEGER(8)).
+#
+# An integer's model is NOT ``std::numeric_limits`` for RANGE: an integer
+# ``max_exponent10`` is 0, so the runtime's ``max_exponent10 - 1`` answers -1
+# where the model says 9 (see ``model_range`` in runtime/intrinsics.h).  By
+# definition RANGE(X) is the largest r with 10**r representable, i.e. the
+# largest r with ``10**r <= 2**p - 1``; computing it here in exact integer
+# arithmetic keeps every width exact (float ``p * log10(2)`` would sit ~0.04
+# from an integer boundary at p = 63).  MINEXPONENT/MAXEXPONENT are
+# deliberately absent: they have no INTEGER model, and gfortran rejects the
+# call, so the fold must refuse it rather than invent an answer.
+def _integer_model(width: int) -> Dict[str, int]:
+    """The INTEGER model at *width* bytes: RADIX / DIGITS / RANGE (F2018 16.9).
+    """
+    p = 8 * width - 1          # DIGITS(INTEGER(k)) = 8*k - 1 significant bits
+    r = 0
+    while 10 ** (r + 1) <= 2 ** p - 1:
+        r += 1
+    return {"RADIX": 2, "DIGITS": p, "RANGE": r}
+
+
+_MODEL_BY_TYPE: Dict[str, Dict[str, int]] = {
+    **{f"f2c_i{w}": _integer_model(w) for w in (1, 2, 4, 8, 16)},
     "f2c_r4": {"RADIX": 2, "DIGITS": 24, "PRECISION": 6, "RANGE": 37,
                "MINEXPONENT": -125, "MAXEXPONENT": 128},
     "f2c_r8": {"RADIX": 2, "DIGITS": 53, "PRECISION": 15, "RANGE": 307,
@@ -297,10 +324,19 @@ def _call_value(expr: HirFunctionCall,
 
 
 def resolve_hir_param_expr(expr: Optional[HirExpr], param_values: Optional[Dict[str, str]] = None,
-                           target_cpp_type: Optional[Any] = None) -> Optional[str]:
+                           target_cpp_type: Optional[Any] = None,
+                           struct_types: Optional[Dict[str, list]] = None) -> Optional[str]:
     """Resolve a HIR constant expression to a C++ literal string.
 
     Returns ``None`` when *expr* is not a renderable compile-time constant.
+
+    ``struct_types`` is the derived-type component authority
+    (``src/hir/struct_ctor.struct_type_map``: type → component names and their
+    declared defaults).  A structure constructor whose every subexpression is a
+    constant IS a constant expression (F2018 10.1.12), so it is a legal
+    ``PARAMETER`` value (``TYPE(t), PARAMETER :: P = t(a=1)``) and must fold
+    like any other; without the table a constructor call is indistinguishable
+    from an unknown function call and the whole named constant loses its value.
     """
     if expr is None:
         return None
@@ -322,9 +358,9 @@ def resolve_hir_param_expr(expr: Optional[HirExpr], param_values: Optional[Dict[
     if isinstance(expr, HirUnaryOp):
         return _resolve_unary(expr, param_values, target_cpp_type)
     if isinstance(expr, HirFunctionCall):
-        return _resolve_call(expr, param_values, target_cpp_type)
+        return _resolve_call(expr, param_values, target_cpp_type, struct_types)
     if isinstance(expr, HirArrayConstructor):
-        return _resolve_array_constructor(expr, param_values)
+        return _resolve_array_constructor(expr, param_values, struct_types)
     return None
 
 
@@ -368,7 +404,8 @@ def seed_param_values_from_imports(param_values: Dict[str, str],
             param_values.setdefault(orig, rendered)
 
 
-def _resolve_array_constructor(expr: HirArrayConstructor, param_values: Optional[Dict[str, str]]
+def _resolve_array_constructor(expr: HirArrayConstructor, param_values: Optional[Dict[str, str]],
+                               struct_types: Optional[Dict[str, list]] = None
                                ) -> Optional[str]:
     """Resolve a PARAMETER array constructor to a C++ initializer list.
 
@@ -378,11 +415,13 @@ def _resolve_array_constructor(expr: HirArrayConstructor, param_values: Optional
     Every element must itself be a renderable constant — a single
     non-constant element (e.g. an implied-DO or a runtime variable) returns
     ``None`` so the caller keeps its loud fallback instead of emitting a
-    wrong constant.
+    wrong constant.  An element may be a structure constructor
+    (``t(1)``), so *struct_types* is threaded down like everywhere else.
     """
     parts = []
     for elem in expr.elements:
-        s = resolve_hir_param_expr(elem, param_values)
+        s = resolve_hir_param_expr(elem, param_values,
+                                   struct_types=struct_types)
         if s is None:
             return None
         parts.append(s)
@@ -526,23 +565,52 @@ _BITOP_TEMPLATED = {"NOT": "bit_not", "AND": "bit_and", "OR": "bit_or",
 
 
 def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
-                  target_cpp_type: Optional[Any] = None) -> Optional[str]:
+                  target_cpp_type: Optional[Any] = None,
+                  struct_types: Optional[Dict[str, list]] = None
+                  ) -> Optional[str]:
     """Resolve an intrinsic function call in a constant expression."""
     name = (expr.name or "").upper()
+    # A STRUCTURE CONSTRUCTOR is not a call at all — the parser spells
+    # ``t(a=1)`` the same way it spells a function call, and the derived type
+    # is what tells them apart.  Its value is an aggregate initializer, one
+    # element per component in the type's declaration order; the binding rule
+    # is the shared authority (``src/hir/struct_ctor``) the expression
+    # lowering uses, so a constructor folded here and one emitted there order
+    # their components identically.  Any component the fold cannot render
+    # returns None and the caller keeps its loud fallback — never a partial
+    # constant that would silently drop the named constant's value.
+    _members = (struct_types or {}).get((expr.name or "").lower())
+    if _members is not None:
+        from src.hir.struct_ctor import ordered_component_values
+        parts = []
+        for value in ordered_component_values(expr.args, _members):
+            # An element that is already C++ text is the rendered default of a
+            # component no actual initialized; otherwise it is an HIR
+            # expression — possibly another structure constructor, so the
+            # table is threaded down rather than dropped.
+            rendered = value if isinstance(value, str) else \
+                resolve_hir_param_expr(value, param_values,
+                                       struct_types=struct_types)
+            if rendered is None:
+                return None
+            parts.append(rendered)
+        return "{" + ", ".join(parts) + "}"
     # SELECTED_REAL_KIND / SELECTED_INT_KIND: compile-time kind-selection
-    # intrinsics (F2008 13.7.137/13.7.99) — fold to the smallest default
-    # width whose range/precision suffices (mirrors the parser's
-    # _eval_selected_kind).  LSQ_MYSTRAN declares ``dp =
-    # SELECTED_REAL_KIND(12,60)`` → 8.
-    if name == "SELECTED_REAL_KIND":
+    # intrinsics (F2008 13.7.137/13.7.99) — folded by the one rule in
+    # kind_defaults, shared with the parser and the HIR constant evaluator so
+    # the same P yields the same kind everywhere.  LSQ_MYSTRAN declares
+    # ``dp = SELECTED_REAL_KIND(12,60)`` → 8.
+    if name in ("SELECTED_REAL_KIND", "SELECTED_INT_KIND"):
         p = _first_int_arg(expr, param_values)
         if p is not None:
-            return "8" if p > 6 else "4"
-        return None
-    if name == "SELECTED_INT_KIND":
-        p = _first_int_arg(expr, param_values)
-        if p is not None:
-            return "8" if p > 9 else "4"
+            from src.kind_defaults import select_kind_from_precision
+            # The RANGE half of SELECTED_REAL_KIND is significant:
+            # ``SELECTED_REAL_KIND(6, 300)`` is 8, not 4.
+            r = _nth_int_arg(expr, 1, param_values) \
+                if name == "SELECTED_REAL_KIND" else None
+            k = select_kind_from_precision(name, p, r)
+            if k is not None:
+                return str(k)
         return None
     # A MODEL inquiry is a property of its ARGUMENT's type, so in a constant
     # expression it is a literal (see ``_MODEL_BY_TYPE``) — and rendering it
@@ -580,8 +648,10 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
         # An argument may itself be a call to a default-kind helper
         # (``ISHFT(ISHFT(A,1),-1)``), which needs the same declaration type to
         # resolve its own placeholder — so it is threaded down, not dropped.
+        # The derived-type table travels with it for the same reason: a
+        # component's value may itself be a structure constructor.
         inner_str = resolve_hir_param_expr(inner, param_values,
-                                           target_cpp_type)
+                                           target_cpp_type, struct_types)
         if inner_str is None:
             return None
         raw_args.append(inner_str)
@@ -590,11 +660,17 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
 
 def _first_int_arg(expr: HirFunctionCall, param_values: Optional[Dict[str, str]]) -> Optional[int]:
     """Resolve the first integer argument of a kind-selection call."""
-    if not expr.args:
+    return _nth_int_arg(expr, 0, param_values)
+
+
+def _nth_int_arg(expr: HirFunctionCall, i: int,
+                 param_values: Optional[Dict[str, str]]) -> Optional[int]:
+    """Resolve argument *i* of a kind-selection call, when it is an integer."""
+    if len(expr.args) <= i:
         return None
-    first_arg = expr.args[0]
-    first = first_arg.expr if isinstance(first_arg, HirCallArg) else first_arg
-    s = resolve_hir_param_expr(first, param_values)
+    arg = expr.args[i]
+    node = arg.expr if isinstance(arg, HirCallArg) else arg
+    s = resolve_hir_param_expr(node, param_values)
     if s is None:
         return None
     try:

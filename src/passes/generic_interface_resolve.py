@@ -15,9 +15,14 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Set, Union
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+# ``_visible_params`` is CalleeSignaturePass's authority for "which of a
+# callee's declared params occupy call-site argument positions" (an
+# alternate-return specifier does not).  A generic candidate is matched here
+# against the same projection, so the arity compared is the one every
+# call-site consumer indexes by.
+from src.passes.callee_signature_pass import CalleeSignaturePass
 from src.hir.implicit import default_implicit_type_name
-from src.abi.names import (default_int_type_name, default_real_type_name,
-                           default_logical_type_name, complex_ctor_name)
+from src.hir.type_identity import cpp_type_identity, literal_cpp_type
 from src.symbol_table import ScopedSymbolTable
 from src.hir.nodes import (
     HirUnit, HirStmt, HirCall, HirCallArg,
@@ -111,10 +116,17 @@ class GenericInterfaceResolvePass(Pass):
         # generic call was left unresolved — the bare ``la_isnan`` reached the
         # emitter ('la_isnan' was not declared in this scope).
         self._gs = gs
+        # Variable → comparable type identity, through the SAME view the
+        # dummy side is matched through (``cpp_type_identity``): a flat
+        # ``.name`` view dropped every type whose class carries no name, so a
+        # CHARACTER actual was absent here and fell through to the
+        # implicit-typing fallback — which cannot match a ``CHARACTER(LEN=*)``
+        # dummy.
         type_cache: Dict[str, str] = {}
         for name, sym in gs.items():
-            if sym.cpp_type is not None and hasattr(sym.cpp_type, 'name') and sym.cpp_type.name:
-                type_cache[name] = sym.cpp_type.name
+            ident = cpp_type_identity(sym.cpp_type)
+            if ident:
+                type_cache[name] = ident
 
         # ── Process each HirUnit ──
         module_proc_map: Dict[str, str] = ctx.module_proc_map or {}
@@ -311,8 +323,7 @@ class GenericInterfaceResolvePass(Pass):
                 if isinstance(_gs, ScopedSymbolTable) and unit_name:
                     _own = _gs.lookup_in_unit(unit_name, vname)
                     if _own is not None:
-                        _ct = _own.cpp_type
-                        atype = getattr(_ct, 'name', None) or None
+                        atype = cpp_type_identity(_own.cpp_type)
                 if atype is None:
                     atype = type_cache.get(vname)
                 if atype:
@@ -321,20 +332,20 @@ class GenericInterfaceResolvePass(Pass):
                     # Fallback: implicit typing
                     arg_types.append(default_implicit_type_name(vname))
             elif isinstance(expr, HirLiteral):
-                lit_type = expr.lit_type
-                # A literal's type is the file's DEFAULT kind, so the name
-                # must carry THAT width — a hardcoded f2c_i4 fails to match
-                # an f2c_i8 specific procedure under -i8.
-                if lit_type == 'INTEGER':
-                    arg_types.append(default_int_type_name(int_width))
-                elif lit_type == 'REAL':
-                    arg_types.append(default_real_type_name(real_width))
-                elif lit_type == 'COMPLEX':
-                    arg_types.append(complex_ctor_name(True))
-                elif lit_type == 'LOGICAL':
-                    arg_types.append(default_logical_type_name(int_width))
-                else:
-                    arg_types.append(default_int_type_name(int_width))
+                # The literal's emitted type — see
+                # ``hir.type_identity.literal_cpp_type`` (a KIND suffix
+                # overrides the file's default width, so a kind-suffixed
+                # actual must not be matched at the default width).
+                ident = cpp_type_identity(
+                    literal_cpp_type(expr, int_width, real_width))
+                if ident is None:
+                    # A literal whose type this build does not model — the
+                    # authority never guesses — cannot be proven to match any
+                    # dummy, so the argument list is unresolvable, exactly as
+                    # for the untypable complex expression below.  Dropping the
+                    # actual instead would shift every later argument.
+                    return None
+                arg_types.append(ident)
             else:
                 return None  # Complex expression — can't resolve
         return arg_types
@@ -360,20 +371,36 @@ class GenericInterfaceResolvePass(Pass):
         name is then unambiguous and is resolved without a signature.  With two
         or more, guessing would silently bind the wrong procedure, so the call
         is left alone for the verifier to report rather than mis-resolved.
+
+        A candidate whose DECLARED arity exceeds the call's argument count is
+        still applicable when the surplus dummies are OPTIONAL: Fortran
+        associates the actuals with the leading dummies and every dummy left
+        over must be one the call may omit (F2018 15.5.2.4 — an actual cannot
+        skip a dummy that has no default).  Comparing the argument count
+        against the declared arity dropped exactly that candidate, and the
+        generic name then reached the emitter verbatim
+        (``check(error, 0);`` → 'check' was not declared in this scope).
         """
         typable = [sp for sp in specific_procs if sp in contained_index]
         for sp in typable:
             child = contained_index[sp]
-            params = child.params
-            if len(params) != len(arg_types):
+            params = CalleeSignaturePass._visible_params(child.params)
+            n_args = len(arg_types)
+            if n_args > len(params):
+                continue
+            # The dummies past the last actual are the ones positional
+            # association leaves unbound — every one of them must be OPTIONAL.
+            if any(not hp.is_optional for hp in params[n_args:]):
                 continue
             match = True
             for hp, atype in zip(params, arg_types):
-                if hp.cpp_type is None:
-                    match = False
-                    break
-                pname = hp.cpp_type.name if hasattr(hp.cpp_type, 'name') else None
-                if pname != atype:
+                # ``cpp_type_identity`` answers "is this the same Fortran
+                # type as that?" for a dummy as well as an actual.
+                # ``cpp_type.name`` — the flat view this used to read —
+                # answers None for every type whose class carries no name
+                # (a CHARACTER dummy), so such a specific could never be
+                # matched by anything.
+                if atype is None or cpp_type_identity(hp.cpp_type) != atype:
                     match = False
                     break
             if match:

@@ -29,12 +29,18 @@ class ParamCollectPass(Pass):
     description = "Collect PARAMETER constants for file-scope emission"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"hir_units", "global_symbols", "external_module_use"}
+    requires: Set[str] = {"hir_units", "global_symbols", "external_module_use",
+                          "struct_defs"}
     produces: Set[str] = {"param_globals", "param_values_by_unit"}
 
     def __init__(self) -> None:
         self._param_values: Dict[str, str] = {}
         self._dc = DiagnosticCollector()
+        # Derived-type components (struct → [(component, declared_default), ...]),
+        # read from the type-definition authority so a derived-type PARAMETER's
+        # structure-constructor initializer folds to an aggregate in the type's
+        # own declaration order, with its own declared defaults.
+        self._struct_types: Dict[str, list] = {}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
@@ -42,6 +48,8 @@ class ParamCollectPass(Pass):
         flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
                                  compiler=ctx.fortran_compiler)
         self._param_values = {}
+        from src.hir.struct_ctor import struct_type_map
+        self._struct_types = struct_type_map(ctx.struct_defs)
 
         # A PARAMETER is a program-unit-scoped compile-time constant: a
         # same-named PARAMETER in a DIFFERENT file is an independent entity
@@ -283,4 +291,5 @@ class ParamCollectPass(Pass):
             return ""
         return resolve_hir_param_expr(
             expr, param_values=self._param_values,
-            target_cpp_type=target_cpp_type) or ""
+            target_cpp_type=target_cpp_type,
+            struct_types=self._struct_types) or ""

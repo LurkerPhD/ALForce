@@ -79,6 +79,27 @@ def eval_kind_constant(expr: Optional[HirExpr],
             if isinstance(arg, HirLiteral):
                 from src.kind_defaults import kind_of_literal
                 return kind_of_literal(str(arg.lit_type), int(arg.kind or 0))
+        # ``SELECTED_REAL_KIND(P[,R])`` / ``SELECTED_INT_KIND(R)`` — the other
+        # way the standard spells a kind parameter (``sp =
+        # SELECTED_REAL_KIND(6)``).  The selection rule is kind_defaults', next
+        # to the thresholds it reads, so a kind parameter resolves to the same
+        # number here as it does in the parser.  Missing this branch left such
+        # a PARAMETER with NO value: a kind SELECTOR naming it could not be
+        # resolved, so ``CMPLX(x, y, sp)`` kept ``sp`` as a third operand and
+        # was emitted against a two-argument constructor
+        # (gap_cmplx_kind_name).  Every argument is evaluated (not required to
+        # be a literal) so a parameter spelled through another named constant
+        # resolves too — and so does the RANGE half, which is not decoration:
+        # ``SELECTED_REAL_KIND(6, 300)`` is 8, not 4.
+        if (expr.name or "").upper() in ("SELECTED_REAL_KIND",
+                                         "SELECTED_INT_KIND") and expr.args:
+            vals = [eval_kind_constant(getattr(a, "expr", None), gs, seen)
+                    for a in expr.args]
+            if vals and vals[0] is not None:
+                from src.kind_defaults import select_kind_from_precision
+                return select_kind_from_precision(
+                    expr.name or "", vals[0],
+                    vals[1] if len(vals) > 1 else None)
         return None
     if isinstance(expr, HirVariable):
         name = expr.name.lower()

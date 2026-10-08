@@ -453,19 +453,32 @@ class _ExprMixin(_ExprHost):
                 # 4-byte int).
                 int_raw = tok.value
                 kind = 0
+                kind_name = ""
                 if "_" in int_raw:
                     int_raw, _, kind_suffix = int_raw.partition("_")
                     try:
                         kind = int(kind_suffix)
                     except ValueError:
-                        kind = 0
-                return Literal(value=int(int_raw), lit_type=lit_type, kind=kind)
+                        # A NAMED kind suffix (``2_wp``): resolved by value
+                        # when this unit declares the parameter, otherwise
+                        # carried by name for the type-resolution pass — the
+                        # same treatment the REAL/DOUBLE branch below gives
+                        # it, so the literal's width is not silently the
+                        # build default.
+                        kv = self._param_values.get(kind_suffix.lower())
+                        if kv is not None:
+                            kind = kv
+                        else:
+                            kind_name = kind_suffix.lower()
+                return Literal(value=int(int_raw), lit_type=lit_type, kind=kind,
+                               kind_name=kind_name)
             except ValueError:
                 return Literal(value=tok.value, lit_type=lit_type)
         elif lit_type in ("REAL", "DOUBLE"):
             parts = tok.value.split("_", 1)
             clean = parts[0].replace("D", "E").replace("d", "e")
             kind = 0
+            kind_name = ""
             if len(parts) > 1:
                 clean = clean + "_" + parts[1]
                 ks = parts[1].lower()
@@ -500,12 +513,27 @@ class _ExprMixin(_ExprHost):
                     # ``KIND_SINGLE_REAL`` is the default real kind, so the
                     # ``lit_type`` stays REAL for it and only a wider value
                     # promotes — a ``_sp`` literal must remain single.
+                    #
+                    # A parameter this unit does not declare (a USE-imported
+                    # one) is NOT resolvable here — ``_param_values`` is
+                    # unit-scoped — and used to be dropped on the floor,
+                    # leaving the literal at the file's DEFAULT width.  Under
+                    # a build whose default is wider that silently widens a
+                    # single-precision literal: ``3.3_sp`` became a plain
+                    # double under ``-r8``, so the single-precision CMPLX it
+                    # fed was built from a narrowed double
+                    # (gap_cmplx_kind_name, i8-gfortran).  Carry the NAME on
+                    # ``kind_name`` so the type-resolution pass, which has the
+                    # symbol table, can resolve it by value.
                     kv = self._param_values.get(ks)
                     if kv is not None:
                         kind = kv
                         if kv > KIND_SINGLE_REAL:
                             lit_type = "DOUBLE"
-            return Literal(value=clean, lit_type=lit_type, kind=kind)
+                    else:
+                        kind_name = ks
+            return Literal(value=clean, lit_type=lit_type, kind=kind,
+                           kind_name=kind_name)
         else:
             return Literal(value=tok.value, lit_type=lit_type)
 

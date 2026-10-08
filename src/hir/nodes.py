@@ -1023,6 +1023,11 @@ class HirLiteral(HirExpr):
     value: Any = None       # int, float, str, complex tuple
     lit_type: str = ""      # "INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER"
     kind: int = 0           # Fortran KIND type-param suffix (``2_8`` → 8); 0 = default
+    # The kind suffix's NAME when the parsing unit could not resolve it to a
+    # value (a USE-imported PARAMETER).  ``kind`` stays 0 in that case; the
+    # type-resolution pass, which has the symbol table, resolves this and
+    # sets ``cpp_type`` from it.
+    kind_name: str = ""
 
 
 @dataclass

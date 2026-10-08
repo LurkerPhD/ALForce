@@ -455,7 +455,8 @@ def _derived_type_components(expr: HirExpr, ctx: LowerContext
 
     The component layout authority is the lowering context's struct tables
     (built by ``LowerToCppIRPass`` from ``ctx.struct_defs``):
-    ``struct_types`` gives declaration order, ``struct_members`` gives each
+    ``struct_types`` gives declaration order (each entry a
+    ``(component_name, declared_default)`` pair), ``struct_members`` gives each
     member's CppType and C-array extents.  Never re-derive the layout from
     the HIR.
     """
@@ -469,7 +470,7 @@ def _derived_type_components(expr: HirExpr, ctx: LowerContext
     if not order:
         return None
     comps = []
-    for mname in order:
+    for mname, _declared_default in order:
         info = sm.get(mname)
         if info is None:
             continue

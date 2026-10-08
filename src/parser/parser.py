@@ -29,13 +29,6 @@ from src.ast_nodes import (
 from src.parser._expr_mixin import _ExprMixin
 from src.io_specifiers import CHAR_EXPR_IO_SPECS as _CHAR_EXPR_IO_SPECS
 from src.kind_defaults import (
-    KIND_DEFAULT_INT as _KIND_DEFAULT_INT,
-    KIND_SINGLE_REAL as _KIND_SINGLE_REAL,
-    KIND_DOUBLE as _KIND_DOUBLE,
-    INT_KIND_4_MAX_RANGE as _INT_KIND_4_MAX_RANGE,
-    INT_KIND_8_MAX_RANGE as _INT_KIND_8_MAX_RANGE,
-    REAL_KIND_4_MAX_PREC as _REAL_KIND_4_MAX_PREC,
-    REAL_KIND_8_MAX_PREC as _REAL_KIND_8_MAX_PREC,
     kind_of_literal as _kind_of_literal,
 )
 
@@ -198,42 +191,34 @@ class FortranParser(_ExprMixin):
                 if isinstance(a0, Literal):
                     return _kind_of_literal(a0.lit_type, a0.kind or 0)
             return None
-        if name == "SELECTED_INT_KIND":
+        if name in ("SELECTED_INT_KIND", "SELECTED_REAL_KIND"):
             if args:
-                return self._eval_selected_kind(
-                    args[0], kind4=_KIND_DEFAULT_INT, kind8=_KIND_DOUBLE,
-                    range4=_INT_KIND_4_MAX_RANGE,
-                    range8=_INT_KIND_8_MAX_RANGE)
-            return None
-        if name == "SELECTED_REAL_KIND":
-            if args:
-                return self._eval_selected_kind(
-                    args[0], kind4=_KIND_SINGLE_REAL, kind8=_KIND_DOUBLE,
-                    range4=_REAL_KIND_4_MAX_PREC,
-                    range8=_REAL_KIND_8_MAX_PREC)
+                P = self._selected_kind_arg(args[0])
+                if P is not None:
+                    from src.kind_defaults import select_kind_from_precision
+                    R = (self._selected_kind_arg(args[1])
+                         if name == "SELECTED_REAL_KIND" and len(args) > 1
+                         else None)
+                    return select_kind_from_precision(name, P, R)
             return None
         return None
 
-    def _eval_selected_kind(self, a0: ASTNode, kind4: int, kind8: int,
-                            range4: int, range8: int) -> Optional[int]:
-        """Evaluate SELECTED_INT_KIND/SELECTED_REAL_KIND's single range argument.
+    def _selected_kind_arg(self, a0: ASTNode) -> Optional[int]:
+        """Evaluate one argument of SELECTED_INT_KIND/SELECTED_REAL_KIND.
 
-        Returns the Fortran kind for the smallest byte width whose decimal
-        range/precision exceeds P, or None if P is not statically evaluable.
+        Returns the integer value, or None when it is not statically
+        evaluable.  WHICH kind it selects is
+        :func:`src.kind_defaults.select_kind_from_precision`'s rule — the same
+        one the HIR's constant evaluator applies, so a kind parameter folds to
+        one number whichever layer resolves it.
         """
-        P = None
         if isinstance(a0, Literal):
             try:
-                P = int(a0.value)
+                return int(a0.value)
             except (ValueError, TypeError):
-                pass
-        elif isinstance(a0, Identifier):
-            P = self._param_values.get(a0.name.lower())
-        if P is not None:
-            if P <= range4:
-                return kind4
-            elif P <= range8:
-                return kind8
+                return None
+        if isinstance(a0, Identifier):
+            return self._param_values.get(a0.name.lower())
         return None
 
     def peek(self) -> Token:

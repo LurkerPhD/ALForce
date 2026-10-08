@@ -24,13 +24,14 @@ never re-derives symbol information from the HIR.
 """
 
 from __future__ import annotations
-from typing import Dict, Optional, Set
+import dataclasses
+from typing import Callable, Dict, Optional, Set
 
 from src.symbol_table import ScopedSymbolTable
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.hir.nodes import (
-    HirDeclaration, HirSymbol, HirVariable, HirUseStmt,
+    HirDeclaration, HirLiteral, HirSymbol, HirVariable, HirUseStmt,
     HirUnit, HirUnitKind, HirStructureDef,
 )
 from src.hir.const_expr import eval_kind_constant as _eval_kind_constant
@@ -38,6 +39,46 @@ from src.passes.module_type_snapshots import apply_array_shape, \
     sync_module_type_snapshots
 from src.ast_nodes import FortranType
 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+
+
+# Field names per class, for the literal walk below (cached: ``dataclasses.
+# fields`` allocates a fresh tuple per call, and the walk asks it per visited
+# object — the same reason ``expr_type_resolution`` caches it).
+_FIELDS_BY_TYPE: Dict[type, tuple] = {}
+
+
+def _fields(t: type) -> tuple:
+    names = _FIELDS_BY_TYPE.get(t)
+    if names is None:
+        names = _FIELDS_BY_TYPE[t] = (
+            tuple(f.name for f in dataclasses.fields(t))
+            if dataclasses.is_dataclass(t) else ())
+    return names
+
+
+def _resolve_literal_kinds(node: object, resolve: Callable[[str], Optional[int]]) -> None:
+    """Set ``kind`` on every HIR literal in *node* whose suffix names a constant.
+
+    Descends the whole statement tree.  Nested units are skipped — the caller
+    resolves each unit through its own scope, so walking into a child here
+    would resolve it against the parent's imports.
+    """
+    if isinstance(node, HirUnit):
+        return
+    if isinstance(node, HirLiteral):
+        if not node.kind and node.kind_name:
+            kind = resolve(node.kind_name)
+            if kind is not None:
+                node.kind = kind
+        return
+    for fname in _fields(type(node)):
+        val = getattr(node, fname)
+        if isinstance(val, list):
+            for v in val:
+                if _fields(type(v)):
+                    _resolve_literal_kinds(v, resolve)
+        elif _fields(type(val)):
+            _resolve_literal_kinds(val, resolve)
 
 
 class KindResolutionPass(Pass):
@@ -284,6 +325,19 @@ class KindResolutionPass(Pass):
                 continue
             stmt.kind = kind
             self._retype_declaration(stmt, kind, gs, flags, ctx, unit_name, hu)
+
+        # A LITERAL's kind suffix names a constant the same way a declaration's
+        # does, and the parser could fold only the ones its own unit declared:
+        # ``3.3_sp`` with a USE-imported ``sp = SELECTED_REAL_KIND(6)`` carries
+        # the NAME forward.  Resolving it here — through the same
+        # ``_resolve_kind`` the declarations above use — keeps ONE authority
+        # for "what does this kind-selector name denote".  Leaving it at 0
+        # made the literal take the file's DEFAULT width, so under ``-r8`` a
+        # single-precision literal became a double and the single-precision
+        # CMPLX it built was narrowed from that (gap_cmplx_kind_name,
+        # i8-gfortran).
+        for stmt in hu.body:
+            _resolve_literal_kinds(stmt, _resolve_kind)
 
     def _retype_declaration(self, stmt: HirDeclaration, kind: int, gs: ScopedSymbolTable,
                             flags: TypeMappingFlags, ctx: PassContext,

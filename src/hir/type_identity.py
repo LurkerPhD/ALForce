@@ -1,0 +1,168 @@
+"""The Fortran TYPE of an HIR expression, for generic / defined-operator
+resolution — single source of truth.
+
+Resolving a generic interface or a defined operator (``INTERFACE
+OPERATOR(//)``) is a question of TYPE: pick the specific procedure whose
+dummy arguments' types match the actual arguments'.  That question has two
+halves, and both are answered here so no matcher answers them differently:
+
+* **What type does an expression have?**  For a declared name it is the
+  symbol's ``cpp_type``; for a LITERAL it is ``literal_cpp_type`` — the ONE
+  rule for "which C++ type will this literal be emitted as", shared with
+  ``ExprTypeResolutionPass`` (which writes the same answer onto
+  ``HirExpr.cpp_type``).  There used to be two implementations of the rule —
+  this one and ``hir.implicit.literal_type_name``, which the matchers called;
+  the second is deleted with this move precisely because the two had
+  drifted.  A CHARACTER literal came out ``f2c_i4`` there (that function's
+  final fallback, which had no CHARACTER branch at all), so a specific
+  procedure declared ``CHARACTER(LEN=*)`` could never be matched by a
+  character actual.
+
+* **When are two of those types the same type?**  ``cpp_type_identity``.
+  ``CppType`` is a sum of node classes and only some of them carry a
+  ``name``, so the flat ``cpp_type.name`` view that the matchers used
+  answered ``None`` for every CHARACTER — and a dummy answered ``None`` can
+  never match anything (``_match_procedure`` treats a typeless dummy as
+  unmatched).  A generic/defined operator whose specifics differ in
+  CHARACTER vs derived type was therefore left UNRESOLVED, and the
+  erroneous intrinsic path ran instead: ``C // 'abc'`` emitted
+  ``c + std::string("abc")``.
+
+Both helpers are pure functions over an HIR/type node plus the build's flag
+widths; they live in ``src/hir/`` (the ``params.py`` / ``array_use.py``
+precedent) so the passes that ask these questions import one answer instead
+of each re-deriving it.
+"""
+
+from __future__ import annotations
+from typing import Optional
+
+from src.cpp_ir.cpp_types import CppType, CppFundamentalType, CppStringType
+from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
+                           F2C_DOUBLE_CTOR, F2C_LOGICAL_CTOR,
+                           complex_ctor_name)
+from src.type_mapping import int_type_name, double_precision_size
+from src.hir.nodes import HirLiteral
+
+
+def literal_cpp_type(expr: HirLiteral, int_width: int = 4,
+                     real_width: int = 4) -> Optional[CppType]:
+    """The C++ type a Fortran literal constant is emitted as.
+
+    THE rule for a literal's type — ``ExprTypeResolutionPass`` writes exactly
+    this onto ``HirLiteral.cpp_type`` and the generic/defined-operator
+    matchers ask it here, so the type a specific procedure is matched
+    against cannot disagree with the type the literal is emitted as.
+
+    ``expr.kind`` is the byte width a KIND suffix pinned — a digit
+    (``2_8``) or the name of a PARAMETER, resolved by KindResolutionPass,
+    the ONE authority for a kind-selector name (it owns the unit's own and
+    USE-imported parameter tables).  0 means no suffix, so the build's
+    default width applies (``-i4``/``-i8``, ``-r4``/``-r8``).
+
+    A CHARACTER literal answers ``CppStringType`` — its CHARACTER-ness, with
+    the length carried as well.  ``None`` for a literal whose type this
+    function does not model (never a guess).
+    """
+    lt = (getattr(expr, 'lit_type', '') or 'INTEGER').upper()
+    kw = int(getattr(expr, 'kind', 0) or 0)
+    if lt == "INTEGER":
+        # A KIND-suffixed literal (``2_8``) fixes the byte width regardless
+        # of the -i4/-i8 build flag (F2018 7.1.5.1): 2_8 is an INTEGER(8)
+        # constant even under -i4, so 2_8**40 must not overflow a 4-byte int.
+        # gfortran KIND values are byte counts (INTEGER(KIND=8) = 8 bytes),
+        # so the C++ type is ``f2c_i<kind>``.
+        if kw:
+            return CppFundamentalType(int_type_name(kw), kw)
+        return CppFundamentalType(F2C_INTEGER_CTOR, int_width)
+    if lt == "REAL":
+        # A kind wider than single names the DOUBLE type, whose NAME and
+        # SIZE must agree; a single-precision ``_sp`` literal stays
+        # ``f2c_r4`` whatever the build's default real width is.
+        if kw:
+            if kw <= 4:
+                return CppFundamentalType(F2C_REAL_CTOR, kw)
+            return CppFundamentalType(F2C_DOUBLE_CTOR,
+                                      double_precision_size())
+        return CppFundamentalType(F2C_REAL_CTOR, real_width)
+    if lt == "DOUBLE":
+        return CppFundamentalType(F2C_DOUBLE_CTOR, double_precision_size())
+    if lt == "LOGICAL":
+        return CppFundamentalType(F2C_LOGICAL_CTOR, int_width)
+    if lt == "CHARACTER":
+        return CppStringType(length=len(_character_literal_payload(expr)))
+    if lt == "COMPLEX":
+        return CppFundamentalType(complex_ctor_name(False), real_width * 2)
+    if lt == "DOUBLE_COMPLEX":
+        return CppFundamentalType(complex_ctor_name(True), 16)
+    if lt == "HOLLERITH":
+        # Hollerith is a typeless integer constant in Fortran: default
+        # integer kind.  The target type (REAL*8 etc.) is written by
+        # char_to_hollerith / hollerith_resolve_pass AFTER this pass.
+        return CppFundamentalType(F2C_INTEGER_CTOR, int_width)
+    return None
+
+
+def _character_literal_payload(expr: HirLiteral) -> str:
+    """The characters a CHARACTER literal denotes, without its delimiters."""
+    from src.type_mapping import character_literal_payload
+    payload = character_literal_payload(getattr(expr, 'value', None))
+    # Not a quoted literal — the value is already the text (a
+    # caller-rendered payload), the historical behavior.
+    return str(getattr(expr, 'value', '') or '') if payload is None else payload
+
+
+# The identity of every CHARACTER type.  A Fortran CHARACTER dummy accepts a
+# CHARACTER actual of ANY length: an assumed-length dummy takes the actual's
+# length (F2018 15.5.2.4), and an explicit-length one is padded or truncated
+# on association.  The LEN type parameter is therefore not part of the type
+# this comparison is about — which is also why the standard (F2018 15.5.2.4
+# p2) forbids two specifics of one generic from differing merely in an
+# assumed or deferred LEN.  One class, one identity, whatever the length.
+_CHARACTER_IDENTITY = "CHARACTER"
+
+
+def cpp_type_identity(cpp_type: Optional[CppType]) -> Optional[str]:
+    """Comparable identity of a type, for generic / operator specific matching.
+
+    Answers "is this the same Fortran type as that?" — the question
+    ``_match_procedure`` asks of a dummy and an actual.  Two classes of
+    answer, and only two:
+
+    * a **CHARACTER** is identified by its CLASS (``CppStringType``, whatever
+      its length / deferred / allocatable flags).  This is the class whose
+      identity is NOT its name: its C++ form spells the length
+      (``f2c::fstring<8>``), and two CHARACTER types of different length ARE
+      the same type for this question — an assumed-length dummy takes the
+      actual's length (F2018 15.5.2.4 p1), which is also why the standard
+      forbids two specifics of one generic from differing merely in LEN.
+    * every **other** type is identified by its declared name — the
+      ``name`` its node carries (a fundamental kind, a derived type, a
+      runtime template).
+
+    ``None`` for a type that has neither (an array, a pointer, an
+    unmodelled node), which a caller must read as "cannot compare" — never as
+    "matches".
+
+    Reading the name of the classes that have one is what the matchers did
+    directly before; what they could not do that way is the first case, and
+    the cost was total: a ``CHARACTER(LEN=*)`` dummy has NO ``name``, so it
+    compared equal to nothing and any generic/defined operator with such a
+    specific was left unresolved — ``c // 'abc'`` then took the intrinsic
+    character path and emitted ``c + std::string("abc")``.
+
+    The identity is the declared TYPE, not the declaring ATTRIBUTES:
+    ALLOCATABLE / POINTER / INTENT are not modelled here, exactly as they
+    were not before.  That is sound because two specifics of one generic may
+    not be distinguishable by type alone (F2018 15.5.2.4) — a program in
+    which two candidates match is invalid, so the first match is the only
+    match.
+    """
+    if isinstance(cpp_type, CppStringType):
+        return _CHARACTER_IDENTITY
+    # The declared name, for every node that carries one.  ``getattr`` rather
+    # than a class list: a test fixture's stand-in for a fundamental type
+    # carries the same ``name`` field, and this question is about the
+    # declared name, not about which dataclass spelled it.
+    name = getattr(cpp_type, 'name', None)
+    return name or None

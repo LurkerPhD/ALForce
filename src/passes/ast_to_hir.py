@@ -2125,6 +2125,7 @@ class FortranASTToHIRPass(Pass):
         lit_type = node.get("lit_type", "INTEGER")
         value = node.get("value")
         kind = node.get("kind", 0) or 0
+        kind_name = node.get("kind_name", "") or ""
         if lit_type in ("COMPLEX", "DOUBLE_COMPLEX") and isinstance(value, list):
             # The result lands in ``HirLiteral.value`` (declared ``Any``: the
             # complex form is a two-element component list, every other form
@@ -2137,7 +2138,8 @@ class FortranASTToHIRPass(Pass):
                 else:
                     converted.append(self._convert_expr(v))
             value = converted
-        return HirLiteral(value=value, lit_type=lit_type, kind=kind)
+        return HirLiteral(value=value, lit_type=lit_type, kind=kind,
+                          kind_name=kind_name)
 
     def _convert_array_ref_expr(self, node: Dict[str, Any]) -> HirExpr:
         raw_indices = node.get("indices", [])

@@ -732,6 +732,11 @@ class Literal(ASTNode):
     lit_type: str = ""  # INTEGER, REAL, DOUBLE, COMPLEX, LOGICAL, CHARACTER, HOLLERITH, HEX
     raw: str = ""       # Original source form (e.g., "0xFFFF" for BOZ hex literals)
     kind: int = 0       # Fortran KIND type-param suffix (``2_8`` → 8); 0 = default
+    # A kind suffix naming a PARAMETER the parsing unit cannot see yet (a
+    # USE-imported one) — carried so a later pass can resolve it by value.
+    # ``kind`` above is the RESOLVED value; this is set only when it is not
+    # resolvable here.
+    kind_name: str = ""
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.LITERAL

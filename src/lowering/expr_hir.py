@@ -197,7 +197,7 @@ class LowerContext:
         return self.fortran_compiler == "ifort" and self.int_width == 8
 
     # ── Derived type info for struct constructors ──
-    struct_types: Dict[str, List[str]] = field(default_factory=dict)  # struct_name → [member_name, ...]
+    struct_types: Dict[str, list] = field(default_factory=dict)  # struct_name → [(member_name, declared_default), ...]
 
     # ── Derived type member types (from PassContext struct_defs) ──
     # struct_name → member_name → (CppType, C-array extents).  Distinguishes
@@ -469,6 +469,22 @@ def _strip_kind_suffix(v: str) -> str:
     return split_literal_kind_suffix(v)[0]
 
 
+def _is_bare_int_literal(expr: Optional[HirExpr]) -> bool:
+    """True for an INTEGER literal that carries NO kind of its own.
+
+    Such a literal is the one whose width Fortran takes from the IMPLICIT
+    typing of the context it appears in — for an intrinsic argument, the
+    file's default INTEGER.  A kinded literal (``1_8``) fixed its width in
+    the source and must keep it, and ``kind`` is where that fact lives
+    (resolved by the parser or KindResolutionPass, never re-derived from the
+    rendered text).
+    """
+    from src.hir.nodes import HirLiteral
+    return (isinstance(expr, HirLiteral)
+            and (expr.lit_type or "").upper() == "INTEGER"
+            and not expr.kind)
+
+
 def _lower_char_literal(value: Any) -> CppStringLiteral:
     """Lower a CHARACTER literal (strip quotes, unescape)."""
     s = str(value)
@@ -529,7 +545,9 @@ def _lower_literal(expr: HirLiteral,
             # widened C++ value ``f2c_i8(2)`` so the byte width survives
             # -i4 builds (2_8**40 must not overflow a 4-byte int).  The type
             # name comes from expr.cpp_type (ExprTypeResolutionPass, the
-            # semantic authority), never a hand-written string.
+            # semantic authority), never a hand-written string.  A suffix
+            # naming a constant reaches here as a resolved ``kind`` too —
+            # KindResolutionPass sets it (gap_cmplx_kind_name).
             ct = getattr(expr, 'cpp_type', None)
             tname = _emit_type_str(ct) if ct is not None else int_type_name(expr.kind)
             return CppLiteral(value=f"{tname}({str(value)})", lit_type="INTEGER")
@@ -540,10 +558,18 @@ def _lower_literal(expr: HirLiteral,
         # The literal's KIND suffix names its width: a digit suffix
         # (``1.5_4`` / ``1.5E0_8``) is stripped and its byte width selects
         # the C++ literal shape — a single-precision literal must stay a
-        # float literal, a wider one must not be narrowed.  Named suffixes
-        # (``1.5_r8`` / ``1.5D0``) were already folded into ``lit_type`` by
-        # the parser, so they report kind 0 and keep the default-width rule.
-        v, kind = split_literal_kind_suffix(str(value))
+        # float literal, a wider one must not be narrowed.
+        #
+        # The width comes from ``expr.kind`` — the value the parser or
+        # KindResolutionPass resolved the suffix to — with the text suffix as
+        # a fallback.  Reading the TEXT alone dropped every suffix the parser
+        # could not resolve itself: a suffix naming a USE-imported constant
+        # (``3.3_sp``) keeps only its name, so the literal looked like a
+        # default real and — under ``-r8`` — was emitted as a plain double,
+        # from which the single-precision CMPLX was then narrowed
+        # (gap_cmplx_kind_name, i8-gfortran).
+        v, text_kind = split_literal_kind_suffix(str(value))
+        kind = expr.kind or text_kind
         if "." not in v and "e" not in v.lower():
             v += ".0"
         if lit_type == "REAL" and "." in v:
@@ -1182,6 +1208,40 @@ def mangle_external_module_extents(cpp_type: CppType,
         view_base=cpp_type.view_base)
 
 
+def _declared_param_attr(name: str, ctx: LowerContext, attr: str) -> bool:
+    """Whether THIS unit's own declaration of dummy *name* carries *attr*.
+
+    ``HirParam`` — the unit's parameter list — is the authority for a dummy's
+    ABI shape, and it is asked HERE rather than through
+    ``ctx.global_symbols``: the scoped table keys a unit by NAME alone, so a
+    dummy as ordinary as ``message`` shared by several units collapses to one
+    entry and whichever unit was registered last answers (the same
+    scope-pollution vector ``_unit_declared_cpp_type`` documents).  Asked for
+    ``is_assumed_char``, that written-back flag reads back **False** whenever
+    a later plain-CHARACTER dummy of the same name overwrote it, even though
+    this unit's own ``HirParam`` carries it (measured on
+    ``gap_generic_arity_optional``: ``MESSAGE`` is assumed-length in both
+    CHECK_STAT and CHECK_LOGICAL, but the flat table answered for neither).
+
+    ``ctx.current_hu`` is the unit being lowered (a CONTAINS child while its
+    body lowers — ``_lower_contains_lambdas`` switches it).  A name it does
+    not declare — an ENTRY point's own dummy list, which lowering does not
+    track on ``current_hu`` — falls through to the symbol table rather than
+    answering False, so the helper never asserts an attribute for a dummy it
+    cannot see (that read is the one this helper exists to distrust, but it is
+    no worse than the behaviour before it, and answering False would silently
+    reintroduce the wrong binding).
+    """
+    hu = getattr(ctx, 'current_hu', None)
+    if hu is not None:
+        low = name.lower()
+        for hp in getattr(hu, 'params', []) or []:
+            if hp.name.lower() == low:
+                return bool(getattr(hp, attr, False))
+    sym = ctx.global_symbols.get(name)
+    return bool(sym and getattr(sym, attr, False))
+
+
 def _lower_variable(expr: HirVariable, ctx: LowerContext) -> CppExpression:
     """Convert HirVariable to CppVariableRef with name mangling.
 
@@ -1262,7 +1322,23 @@ def _lower_variable(expr: HirVariable, ctx: LowerContext) -> CppExpression:
 
 
 def _lower_optional_param_ref(name: str, ctx: LowerContext) -> CppExpression:
-    """Lower an OPTIONAL param reference as an inline void* deref cast."""
+    """Lower an OPTIONAL param reference as an inline void* deref cast.
+
+    An OPTIONAL CHARACTER dummy is excluded: its prologue binding is an
+    ``f2c::fstring_view`` (the ABI shape ``is_assumed_char`` selects), not a
+    dereferenced ``fstring<N>``.  Rebuilding it here as
+    ``*static_cast<f2c::fstring<N>*>(_p_name)`` read the FULL object at the
+    argument's address, and the ABI passes a string BUFFER there — so the
+    length ``N`` came from the first bytes of the characters themselves
+    (measured: ``MESSAGE = 'boom'`` printed ``message: `` and nothing else,
+    because the object's length field landed on the string's own bytes).
+    The reference must name the binding the prologue declared, exactly as a
+    non-OPTIONAL character dummy's reference already does.
+    """
+    if _declared_param_attr(name, ctx, 'is_assumed_char'):
+        # The prologue's view, named exactly as the prologue names it
+        # (_safe_param_name: the symbol's cpp_name, else the safe identifier).
+        return _cpp_var_ref(name, ctx) or CppVariableRef(name=_safe_ident(name))
     from src.abi.calling import param_void_ptr_name as _pvn
     from src.abi.mangle import safe_ident as _si
     from src.cpp_ir.nodes import CppParam as _CppParam
@@ -3182,6 +3258,12 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     """Lower an intrinsic function call to C++ runtime call."""
     from src.hir.nodes import HirVariable as _HirVar
     args_exprs = []
+    # The HIR node each lowered argument came from, index-aligned with
+    # ``args_exprs``.  Keying a decision on the lowered CppExpression alone
+    # would mean reading its rendered text, which is exactly what must not
+    # happen (a kinded literal renders as ``f2c_i8(1)`` — text indistinguishable
+    # from a genuine call).  The HIR literal carries ``kind`` as a fact.
+    arg_hir: List[Optional[HirExpr]] = []
     # A ``KIND=`` keyword argument is a TYPE SELECTOR, never a value: Fortran
     # fixes the result kind from it (F2018 16.9.x), and the runtime helper's
     # C++ return type already carries that width.  Passing it through as a
@@ -3231,6 +3313,7 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
             if _info is not None and is_bare_array_view(_info.get("cpp_type")):
                 ae = _wrap_bare_array_view(ae, _info)
         args_exprs.append(ae)
+        arg_hir.append(a)
     # A builtin runtime helper's argument ABI is registered once
     # (intrinsics.BUILTIN_ARG_STRATEGY) and applies to BOTH forms of the call.
     # The statement path applies it; without this the expression path passed
@@ -3293,11 +3376,27 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     # value.  A bare C++ integer literal is always int (4 bytes); wrap it in
     # the FILE's default INTEGER so HUGE(0) / KIND(0) / SIZEOF(0) report
     # that kind — 8 bytes under -i8.
-    if expr.name.upper() in ("HUGE", "KIND", "SIZEOF"):
+    #
+    # RADIX / DIGITS / RANGE belong to the same set: each takes an
+    # ``INTEGER(k)`` argument as well as a REAL one (F2018 16.9.163/72/166),
+    # so under -i8 ``RANGE(1)`` — a default-kind integer literal — must ask
+    # the INTEGER(8) model (18), not INT's 9.  Without the wrap the
+    # statement-level call answered the C++ literal's own model while the
+    # PARAMETER fold (src/param_expr) answered the Fortran one, so the two
+    # sides of one file disagreed and the guard ``n == RANGE(1) + 2`` was
+    # false at -i8 (gap_local_param_intrinsic_expr).
+    #
+    # The wrap is for a literal that carries NO kind of its own.  A kinded
+    # literal (``1_8``) already has its width — it lowers to ``f2c_i8(1)`` —
+    # and re-wrapping it would overwrite that width with the file default:
+    # at -i4 ``RANGE(1_8)`` then answered 9 where the source, and gfortran,
+    # say 18.
+    if expr.name.upper() in ("HUGE", "KIND", "SIZEOF",
+                             "RADIX", "DIGITS", "RANGE"):
         args_exprs = [
             CppFunctionCall(name=default_int_type_name(ctx.int_width), args=[a])
-            if isinstance(a, CppLiteral) and a.lit_type == "INTEGER" else a
-            for a in args_exprs
+            if _is_bare_int_literal(arg_hir[_i]) else a
+            for _i, a in enumerate(args_exprs)
         ]
 
     # INT(x, KIND) / FLOAT(x, KIND) / REAL(x, KIND) — the kind selector picks
@@ -4284,46 +4383,24 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
 def _lower_struct_constructor(name: str, raw_args: list, ctx: LowerContext) -> CppExpression:
     """Lower a structure constructor like config(mode=2, ...) to CppInitializerList.
 
-    Keyword args (BinaryOp ``=``) are reordered to match struct member declaration order.
-    Positional args are used as-is in declaration order.
+    The actual-to-component binding (keyword reordering, positional fill, the
+    declared default for an omitted component) is ``src/hir/struct_ctor`` —
+    one authority, shared with the constant-expression fold, so a constructor
+    used as a named constant's value orders and fills its components exactly
+    like one used as an expression.  Component ORDER and each component's
+    declared default come from ``ctx.struct_types``, built from the type
+    definitions (``ctx.struct_defs``).
     """
-    from src.hir.nodes import (HirBinaryOp, HirVariable, HirLiteral,
-                               HirExpr)
+    from src.hir.struct_ctor import ordered_component_values
     member_names = ctx.struct_types.get(name, [])
-    # Build keyword→value map for keyword-style args.  The value is stored
-    # Optional (``a.right`` is Optional on HirBinaryOp) and materialized as
-    # the zero placeholder if it is missing.
-    kw_map: Dict[str, Optional[HirExpr]] = {}
-    positional_values: List[HirExpr] = []
-    for a in raw_args:
-        if isinstance(a, HirBinaryOp) and a.op == "=" and isinstance(a.left, HirVariable):
-            kw_map[a.left.name.lower()] = a.right
-        else:
-            positional_values.append(a)
-
-    # Reorder values to match struct member order.  A keyword argument's
-    # value is optional (``kw_map[a.left.name] = a.right`` may store None),
-    # and a missing value is materialized as the zero placeholder below.
-    ordered: List[Optional[HirExpr]] = []
-    seen_keywords = set()
-    # First use positional args for initial members
-    pos_idx = 0
-    for mn in member_names:
-        if mn in kw_map:
-            # A keyword present with no value (``config(mode=)``) still takes
-            # the member slot; it materializes as the zero placeholder.
-            ordered.append(kw_map[mn])
-            seen_keywords.add(mn)
-        elif pos_idx < len(positional_values):
-            ordered.append(positional_values[pos_idx])
-            pos_idx += 1
-        else:
-            # Member without explicit value — insert zero
-            # C++ brace-init doesn't skip members; use 0 as placeholder
-            ordered.append(HirLiteral(value=0, lit_type="INTEGER"))
-
-    # Lower to CppExpression
-    elements = [(lower_expr(e, ctx) or CppLiteral(value="0")) for e in ordered]
+    # An element that is already C++ text is the rendered default of a
+    # component no actual initialized (the type definition holds it in that
+    # form); everything else is an HIR expression to lower.
+    elements = [
+        CppLiteral(value=e) if isinstance(e, str) else
+        (lower_expr(e, ctx) or CppLiteral(value="0"))
+        for e in ordered_component_values(raw_args, member_names)
+    ]
     return CppInitializerList(elements=elements)
 
 

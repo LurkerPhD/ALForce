@@ -37,14 +37,15 @@ from src.hir.nodes import (
     HirImpliedDo, HirArrayConstructor, HirUnit, HirSymbol,
 )
 from src.hir.params import collect_unit_param_decls
+from src.hir.type_identity import literal_cpp_type
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
     CppNamedType, CppTemplateType, is_void_cpp_type,
 )
 from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
                            F2C_DOUBLE_CTOR, F2C_REAL_NAME, F2C_LOGICAL_CTOR,
-                           complex_ctor_name, default_real_type_name)
-from src.type_mapping import TypeMappingFlags, double_precision_size, int_type_name
+                           default_real_type_name)
+from src.type_mapping import TypeMappingFlags
 from src.hir.owning import (descriptor_element_type as _descriptor_element_type,
                             is_scalar_owning_descriptor)
 from src.cpp_ir.cpp_types import is_integer_cpp_type, is_float_cpp_type, \
@@ -523,40 +524,15 @@ class ExprTypeResolutionPass(Pass):
         return None
 
     def _literal_type(self, expr: HirLiteral) -> Optional[CppType]:
-        lt = (expr.lit_type or "INTEGER").upper()
-        iw, rw = self._ctx.int_width, self._ctx.real_width
-        if lt == "INTEGER":
-            # A KIND-suffixed literal (``2_8``) fixes the byte width
-            # regardless of the -i4/-i8 build flag (F2018 7.1.5.1): 2_8 is
-            # an INTEGER(8) constant even under -i4, so 2_8**40 must not
-            # overflow a 4-byte int.  gfortran KIND values are byte counts
-            # (INTEGER(KIND=8) = 8 bytes), so the C++ type is ``f2c_i<kind>``.
-            # 0 = default kind follows the build.
-            if expr.kind:
-                return CppFundamentalType(int_type_name(expr.kind), expr.kind)
-            return CppFundamentalType(F2C_INTEGER_CTOR, iw)
-        if lt == "REAL":
-            return CppFundamentalType(F2C_REAL_CTOR, rw)
-        if lt == "DOUBLE":
-            return CppFundamentalType(F2C_DOUBLE_CTOR,
-                                      double_precision_size(self._flags))
-        if lt == "LOGICAL":
-            return CppFundamentalType(F2C_LOGICAL_CTOR, iw)
-        if lt == "CHARACTER":
-            s = str(expr.value or "")
-            if len(s) >= 2 and s[0] in "'\"" and s[-1] == s[0]:
-                s = s[1:-1].replace(s[0] * 2, s[0])
-            return CppStringType(length=len(s))
-        if lt == "COMPLEX":
-            return CppFundamentalType(complex_ctor_name(False), rw * 2)
-        if lt == "DOUBLE_COMPLEX":
-            return CppFundamentalType(complex_ctor_name(True), 16)
-        if lt == "HOLLERITH":
-            # Hollerith is a typeless integer constant in Fortran: default
-            # integer kind.  The target type (REAL*8 etc.) is written by
-            # char_to_hollerith / hollerith_resolve_pass AFTER this pass.
-            return CppFundamentalType(F2C_INTEGER_CTOR, iw)
-        return None
+        """The C++ type of a literal — ``src/hir/type_identity`` owns the rule.
+
+        Delegated, not re-implemented: the generic / defined-operator
+        matchers (passes 24 and 26, which run BEFORE this pass) need the same
+        answer to pick a specific procedure, and a second copy of the rule
+        here drifted from theirs — a CHARACTER literal typed ``f2c_i4`` on one
+        side and a string on the other.
+        """
+        return literal_cpp_type(expr, self._ctx.int_width, self._ctx.real_width)
 
     def _string_type(self, name: str) -> Optional[CppType]:
         return self._symbol_type(name)

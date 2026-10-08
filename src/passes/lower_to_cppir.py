@@ -57,6 +57,7 @@ from src.lowering.unit_hir import (
     finalize_params as _finalize_params,
 )
 from src.hir.entries import entry_names_of
+from src.hir.struct_ctor import struct_type_map as _struct_type_map
 from src.abi.names import F2C_INTEGER_CTOR
 from src.param_expr import (
     resolve_hir_param_expr, seed_param_values_from_imports,
@@ -471,16 +472,6 @@ def _broadcast_scalar_array_init(cpp_type: Optional[CppType],
         cpp_type, {pos: scalar_value for pos in range(total)}) or scalar_value
 
 
-def _build_struct_type_map(ctx_pass: PassContext) -> Dict[str, List[str]]:
-    """Build ``{struct_name: [member_name, ...]}`` from ``ctx_pass.struct_defs``."""
-    result: Dict[str, List[str]] = {}
-    sd_dict = ctx_pass.struct_defs or {}
-    for file_defs in sd_dict.values():
-        for sd in file_defs:
-            result[sd.name] = [m.name for m in sd.members]
-    return result
-
-
 def _build_struct_members(ctx_pass: PassContext
                          ) -> Dict[str, Dict[str, Tuple[CppType, List[str]]]]:
     """Build ``{struct_name: {member_name: (CppType, array_extents)}}``.
@@ -777,7 +768,7 @@ class LowerToCppIRPass(Pass):
             param_globals=ctx_pass.param_globals or [],
             assigned_targets=assigned_targets,
             assign_label_codes=assign_label_codes,
-            struct_types=_build_struct_type_map(ctx_pass),
+            struct_types=_struct_type_map(ctx_pass.struct_defs),
             struct_members=_build_struct_members(ctx_pass),
             struct_bindings=_build_struct_bindings(ctx_pass),
             format_labels=fmt_labels,
@@ -1925,6 +1916,11 @@ class LowerToCppIRPass(Pass):
         # declarations receive, so ``REAL(8) :: WTMASS = ONE`` with ONE a
         # USE-imported PARAMETER lowers to ``= 1.0`` instead of ``= {}``.
         module_param_values = self._build_module_init_param_values(hu)
+        # The derived-type components the same fold binds a structure
+        # constructor's actuals against (``TYPE(t) :: V = t(1, 2)`` is a
+        # constant expression like any other).  Resolved once per module
+        # rather than per initializer.
+        module_struct_types = _struct_type_map(ctx.struct_defs)
 
         # A PUBLIC module variable is the module's ABI surface: any unit that
         # USE-associates it — a converted C++ TU (via external_module_use) or
@@ -1973,7 +1969,7 @@ class LowerToCppIRPass(Pass):
                 symbols=ctx.global_symbols)
             init_str = self._module_global_init_str(
                 mv_info.get("init_value"), data_inits, vname, cpp_type,
-                module_param_values)
+                module_param_values, module_struct_types)
             is_private = visibility.get(vname, "public") == "private"
             # PUBLIC → Fortran-mangled symbol; PRIVATE → bare file-scope
             # static identifier (module-internal linkage).
@@ -2131,7 +2127,8 @@ class LowerToCppIRPass(Pass):
     def _module_global_init_str(self, init_val: Any,
                                 data_inits: Dict[str, Any], vname: str,
                                 cpp_type: Optional[CppType] = None,
-                                param_values: Optional[Dict[str, str]] = None
+                                param_values: Optional[Dict[str, str]] = None,
+                                struct_types: Optional[Dict[str, list]] = None
                                 ) -> Optional[str]:
         """Resolve a module global's init string (DATA or declaration value).
 
@@ -2143,7 +2140,9 @@ class LowerToCppIRPass(Pass):
         expression the literal/string/array paths cannot render directly is
         folded through the shared constant-expression authority
         (``resolve_hir_param_expr``) before falling back to the
-        zero-initializer.
+        zero-initializer; *struct_types* is the derived-type component
+        authority that same fold needs for a structure constructor
+        (``TYPE(t) :: V = t(1, 2)``).
         """
         from src.hir.nodes import HirArrayConstructor, HirImpliedDo
         init_str = data_inits.get(vname)
@@ -2210,16 +2209,20 @@ class LowerToCppIRPass(Pass):
                     parts.append(rendered)
             return '{' + ', '.join(parts) + '}'
         # Non-literal constant expression (a named-constant reference or
-        # constant arithmetic on one): fold through the single
-        # constant-expression authority (src/param_expr.py) — the same fold
-        # PARAMETER declarations and array constructors already receive.
-        # A module variable initializer that cannot fold is not a valid
-        # Fortran initialization expression; the zero-initializer fallback
-        # below stays as the historical loud failure.
-        if param_values:
-            folded = resolve_hir_param_expr(init_val, param_values)
-            if folded is not None:
-                return folded
+        # constant arithmetic on one), or a STRUCTURE CONSTRUCTOR
+        # (``TYPE(t) :: V = t(1, 2)``, a constant expression like any other):
+        # fold through the single constant-expression authority
+        # (src/param_expr.py) — the same fold PARAMETER declarations and array
+        # constructors already receive.  The fold answers ``None`` for anything
+        # it cannot render, so no table state gates it: a module whose
+        # initializer is a constructor needs the derived-type table and no
+        # named constants at all.  A module variable initializer that still
+        # cannot fold is not a valid Fortran initialization expression; the
+        # zero-initializer fallback below stays as the historical loud failure.
+        folded = resolve_hir_param_expr(init_val, param_values,
+                                        struct_types=struct_types)
+        if folded is not None:
+            return folded
         return None
 
     def _expand_const_implied_do(self, ido: Any, lctx: LowerContext,

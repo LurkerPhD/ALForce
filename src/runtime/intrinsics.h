@@ -961,9 +961,24 @@ inline R model_precision(T) {
 // where gfortran answers 37).  ``max_exponent10`` is the exponent of the
 // largest power of ten, one more than r, so r = max_exponent10 - 1:
 // 37 for REAL*4, 307 for REAL*8, matching gfortran.
+//
+// RANGE takes an INTEGER argument as well (16.9.166), and an integer has no
+// ``max_exponent10`` — it is 0, so the real derivation answered -1 where the
+// model says 9.  For an integer the largest r with 10**r representable is
+// exactly the count of decimal digits it holds unchanged, which is what
+// ``digits10`` already is: 2/4/9/18/38 at INTEGER(1/2/4/8/16), matching
+// gfortran at every width.
+// ``is_integer`` rather than ``std::is_integral_v``: under ``-std=c++17``
+// strict mode libstdc++ reports ``__int128`` (f2c_i16) as NOT integral, while
+// ``numeric_limits<__int128>`` IS specialised — so the trait would send the
+// widest integer down the real branch and answer -1.
 template<typename R = f2c_i4, typename T>
 inline R model_range(T) {
-    return static_cast<R>(std::numeric_limits<T>::max_exponent10 - 1);
+    if constexpr (std::numeric_limits<T>::is_integer) {
+        return static_cast<R>(std::numeric_limits<T>::digits10);
+    } else {
+        return static_cast<R>(std::numeric_limits<T>::max_exponent10 - 1);
+    }
 }
 
 // MINEXPONENT(x) / MAXEXPONENT(x): the model's exponent limits

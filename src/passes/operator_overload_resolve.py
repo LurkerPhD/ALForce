@@ -10,10 +10,9 @@ from typing import Dict, List, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.implicit import default_implicit_type_name
+from src.hir.type_identity import cpp_type_identity, literal_cpp_type
 from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
-from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR, F2C_LOGICAL_CTOR,
-                           complex_ctor_name, default_int_type_name,
-                           default_real_type_name, default_logical_type_name)
+from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR, F2C_LOGICAL_CTOR)
 from src.hir.nodes import (
     HirUnit, HirCall, HirCallArg,
     HirFunctionCall, HirVariable, HirLiteral,
@@ -67,10 +66,16 @@ class OperatorOverloadResolvePass(Pass):
                 if cname:
                     contained_index[cname] = child
 
+        # Variable → comparable type identity.  The SAME view the dummy side
+        # is matched through (``cpp_type_identity``): a flat ``.name`` view
+        # dropped every type whose class carries no name, so a CHARACTER
+        # actual was absent here and fell through to the implicit-typing
+        # fallback — which cannot match a ``CHARACTER(LEN=*)`` dummy.
         type_cache: Dict[str, str] = {}
         for name, sym in gs.items():
-            if sym.cpp_type is not None and hasattr(sym.cpp_type, 'name') and sym.cpp_type.name:
-                type_cache[name] = sym.cpp_type.name
+            ident = cpp_type_identity(sym.cpp_type)
+            if ident:
+                type_cache[name] = ident
 
         for hu in h_units:
             self._walk_body(hu.body, interface_map, contained_index, type_cache,
@@ -216,20 +221,11 @@ class OperatorOverloadResolvePass(Pass):
                 return atype
             return default_implicit_type_name(vname)
         if isinstance(expr, HirLiteral):
-            lit_type = expr.lit_type
-            # A literal's type is the file's DEFAULT kind — f2c_r8 under -r8,
-            # f2c_i8 under -i8 — so the name must carry THAT width or the
-            # specific procedure never matches and the defined assignment is
-            # silently dropped (operator_overload under -i8).
-            if lit_type == 'INTEGER':
-                return default_int_type_name(int_width)
-            elif lit_type == 'REAL':
-                return default_real_type_name(real_width)
-            elif lit_type == 'COMPLEX':
-                return complex_ctor_name(True)
-            elif lit_type == 'LOGICAL':
-                return default_logical_type_name(int_width)
-            return default_int_type_name(int_width)
+            # The literal's emitted type — ``hir.type_identity`` is the ONE
+            # definition of that rule, shared with ``GenericInterfaceResolve``
+            # and with ``ExprTypeResolutionPass``.
+            ct = literal_cpp_type(expr, int_width, real_width)
+            return cpp_type_identity(ct)
         if isinstance(expr, HirFunctionCall):
             return None
         return None
@@ -251,17 +247,20 @@ class OperatorOverloadResolvePass(Pass):
                 else:
                     arg_types.append(default_implicit_type_name(vname))
             elif isinstance(expr, HirLiteral):
-                lit_type = expr.lit_type
-                if lit_type == 'INTEGER':
-                    arg_types.append(default_int_type_name(int_width))
-                elif lit_type == 'REAL':
-                    arg_types.append(default_real_type_name(real_width))
-                elif lit_type == 'COMPLEX':
-                    arg_types.append(complex_ctor_name(True))
-                elif lit_type == 'LOGICAL':
-                    arg_types.append(default_logical_type_name(int_width))
-                else:
-                    arg_types.append(default_int_type_name(int_width))
+                # Same authority as the expression path above: one rule for
+                # what type a literal is emitted as, so a kind-suffixed actual
+                # cannot bind a different specific here than it is emitted as.
+                ident = cpp_type_identity(
+                    literal_cpp_type(expr, int_width, real_width))
+                if ident is None:
+                    # The literal's type is not modelled — ``literal_cpp_type``
+                    # never guesses — so no specific can be PROVEN to match.
+                    # An actual whose type cannot be named makes the argument
+                    # list unresolvable, exactly as the untypable complex
+                    # expression below does; dropping the actual instead would
+                    # shift every later argument's position.
+                    return None
+                arg_types.append(ident)
             else:
                 return None
         return arg_types
@@ -278,11 +277,13 @@ class OperatorOverloadResolvePass(Pass):
                 continue
             match = True
             for hp, atype in zip(params, arg_types):
-                if hp.cpp_type is None:
-                    match = False
-                    break
-                pname = hp.cpp_type.name if hasattr(hp.cpp_type, 'name') else None
-                if pname != atype:
+                # ``cpp_type_identity`` answers "is this the same Fortran
+                # type as that?" for a dummy as well as an actual.
+                # ``cpp_type.name`` — the flat view this used to read —
+                # answers None for every type whose class carries no name
+                # (a CHARACTER dummy), so such a specific could never be
+                # matched by anything.
+                if atype is None or cpp_type_identity(hp.cpp_type) != atype:
                     match = False
                     break
             if match:

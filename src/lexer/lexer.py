@@ -672,7 +672,18 @@ class FortranLexer:
         """Lex operators (** // == /= <= >=) and (/ /) array-constructor delimiters."""
         c = text[i]
         # Array constructor start: (/
-        if c == "(" and i + 1 < len(text) and text[i + 1] == "/":
+        #
+        # ``(/`` is not a Fortran token (R469 spells the constructor
+        # ``( ac-value-list /)`` — two delimiters), it is a lexer
+        # convenience.  That convenience must never swallow the first ``/``
+        # of a ``//`` concatenation: ``(//)`` is ``(`` ``//`` ``)``, the
+        # spelling of a defined-operator generic spec
+        # (``INTERFACE OPERATOR(//)``, ``PUBLIC :: OPERATOR(//)``) and of a
+        # concatenation parenthesised as ``(//)``.  An array constructor can
+        # never begin with ``/`` — there is no unary divide — so a ``/``
+        # immediately after ``(/`` proves this is not one.
+        if c == "(" and i + 1 < len(text) and text[i + 1] == "/" \
+                and not (i + 2 < len(text) and text[i + 2] == "/"):
             self.tokens.append(Token(TokenKind.DELIMITER, "(/", line, col, self.source_file))
             return i + 2
         # Array constructor end: /)

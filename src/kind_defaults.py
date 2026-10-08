@@ -33,13 +33,61 @@ KIND_DOUBLE = 8           # double precision kind
 # to the one layer that knows the build.
 KIND_DEFAULT = 0
 
-# SELECTED_INT_KIND(P): returns kind such that -10^P < n < 10^P
+# SELECTED_INT_KIND(R): returns kind such that -10^R < n < 10^R
 INT_KIND_4_MAX_RANGE = 9
 INT_KIND_8_MAX_RANGE = 18
 
 # SELECTED_REAL_KIND(P): returns kind with at least P decimal digits of precision
 REAL_KIND_4_MAX_PREC = 6
 REAL_KIND_8_MAX_PREC = 15
+
+# The RANGE half of SELECTED_REAL_KIND (F2018 16.9.161): the decimal exponent
+# range each default width provides.  ``SELECTED_REAL_KIND(6, 300)`` asks for
+# single PRECISION but an 8-byte RANGE, and gfortran answers 8 — the range
+# argument is not decoration.  (SELECTED_INT_KIND has no separate precision:
+# its single argument IS the range, so INT_KIND_*_MAX_RANGE above serves both.)
+REAL_KIND_4_MAX_EXP = 37
+REAL_KIND_8_MAX_EXP = 307
+
+
+def select_kind_from_precision(name: str, p: int,
+                               r: Optional[int] = None) -> Optional[int]:
+    """The kind ``SELECTED_REAL_KIND(P[,R])`` / ``SELECTED_INT_KIND(R)`` selects.
+
+    These two inquiries are how a kind parameter is most often SPELLED
+    (``sp = SELECTED_REAL_KIND(6)``, ``dp = SELECTED_REAL_KIND(15)``), so
+    every layer that folds a kind parameter needs the same answer: the
+    narrowest of the default widths that meets the request.  The rule lives
+    here, beside the thresholds it reads, so it is not re-spelled per
+    consumer.
+
+    *p* is decimal PRECISION and *r* the decimal exponent RANGE; whichever is
+    given must fit.  For ``SELECTED_INT_KIND`` the single argument IS the
+    range, so a caller passes it as *p* and leaves *r* unset — the thresholds
+    are the same numbers.
+
+    Unlike the standard's kind set, this models only the two default widths
+    the pipeline represents (4 and 8 bytes).  A request beyond the wider one
+    saturates there; gfortran would name a larger kind (16 for REAL/INTEGER,
+    or the 80-bit extended kind 10 for a RANGE up to 4931) that f2c has no
+    width for.  Saturating is what the PARAMETER renderer always did, so no
+    input that folded correctly before folds differently now.
+
+    ``None`` only for a name that is neither inquiry.
+    """
+    n = (name or "").upper()
+    if n == "SELECTED_REAL_KIND":
+        tiers = ((REAL_KIND_4_MAX_PREC, REAL_KIND_4_MAX_EXP, KIND_SINGLE_REAL),
+                 (REAL_KIND_8_MAX_PREC, REAL_KIND_8_MAX_EXP, KIND_DOUBLE))
+    elif n == "SELECTED_INT_KIND":
+        tiers = ((INT_KIND_4_MAX_RANGE, INT_KIND_4_MAX_RANGE, KIND_DEFAULT_INT),
+                 (INT_KIND_8_MAX_RANGE, INT_KIND_8_MAX_RANGE, KIND_DOUBLE))
+    else:
+        return None
+    for max_prec, max_range, kind in tiers:
+        if p <= max_prec and (r is None or r <= max_range):
+            return kind
+    return tiers[-1][2]
 
 
 KIND_TO_BYTE_SIZE = {

@@ -215,6 +215,19 @@ def bisect_prepare(ctx) -> str:
     # module keeps the authoritative gate either way.
     if getattr(ctx, 'fix', False):
         edd_mods.edd_fix_f2c_failures(ctx)
+    # Phase ② of the same three-phase division (① F2C_FAIL → ② BUILD_FAIL →
+    # ③ runtime): with the conversion settled, build the WHOLE tree as C++
+    # once and repair its compile errors before any bisecting starts.  It is
+    # the same module edd_loop runs at this point in its flow, and it owns
+    # its own gate (``--fix`` AND BUILD_FAIL in edd.fix_trigger_states), so
+    # it is called unconditionally — a context without the flag is a no-op.
+    #
+    # It temporarily marks every stem PASS (that IS the all-C++ build) and
+    # RESTORES the pre-sweep table before returning.  The ``load_state``
+    # below therefore reads the REAL conversion state: bisect suspects come
+    # from a state comparison, so an all-PASS table left on disk would make
+    # every stem a suspect and the whole bisection meaningless.
+    edd_mods.edd_fix_build_failures(ctx)
     ctx.stem_status = st.load_state(ctx.state_path)
     # edd_ensure_candidates guarantees cpp_candidates *presence* AND
     # *freshness* (the single ensure_current choke point); the dependency

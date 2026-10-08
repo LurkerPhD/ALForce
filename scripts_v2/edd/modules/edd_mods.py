@@ -297,6 +297,86 @@ def edd_fix_f2c_failures(ctx) -> str:
 
 
 @register
+def edd_fix_build_failures(ctx) -> str:
+    """Phase ② of the fix flow: repair the WHOLE TREE built as C++.
+
+    The fix flow is divided into three phases, in this order:
+
+      ① F2C_FAIL  — ``edd_fix_f2c_failures``: stems the conversion could
+                    not translate (no ``.cpp`` produced).
+      ② BUILD_FAIL — this module: the all-stems-C++ build's COMPILE errors.
+      ③ runtime   — the per-stem EDD loop (single-stem flip) or
+                    find_bad_apples' bisect, for DIFF/TIMEOUT/CRASHED and
+                    anything ① and ② left behind.
+
+    Phase ② only makes sense ONCE every stem the conversion could produce
+    has a ``.cpp`` — a missing one is a phase-① problem, and building
+    without it would fail at CMake configure (``Cannot find source file``)
+    rather than in the code under repair.  That is why it sits after
+    ``edd_fix_f2c_failures`` and before the state load / first flip.
+
+    The repair loop is NOT re-implemented here: it is
+    ``full_cpp_sweep.sweep_all_cpp_to_build`` — the very function the
+    standalone ``full_cpp_sweep.py`` CLI is a wrapper over — so the
+    build→error-to-test→tdd→reconvert→rebuild cycle exists once.  This
+    module owns the GATE only: which run may spend an agent (``--fix``)
+    and which failure state triggers one (``BUILD_FAIL`` in
+    ``edd.fix_trigger_states``) — the same two gates
+    ``edd_fix_f2c_failures`` honours, read from the same tuning object.
+
+    Phase ② repairs BUILD FAILURES ONLY.  The sweep's benchmark is opt-in
+    through ``--benchmark``, and neither ``edd_loop`` nor ``find_bad_apples``
+    has that flag (verified: their argparse has no such argument), so
+    ``getattr(ctx.args, 'benchmark', False)`` is False here by construction —
+    a successful compile IS the phase-② exit.  Do not give those entry points
+    a ``--benchmark`` flag: it would silently move DIFF/TIMEOUT/CRASHED
+    repair out of phase ③ (per-stem flip / bisect, which each stem's own
+    evidence) and into this whole-tree phase.
+
+    The sweep temporarily marks every stem PASS (that is what "build the
+    whole tree as C++" means) and RESTORES the pre-sweep table when it
+    ends, whatever the verdict: the state load / suspect selection that
+    follows must see the real conversion state, never the all-PASS
+    working table.
+
+    The sweep runs UNBUDGETED here — until the tree builds — so the only
+    ways out are a green build (SWEEP_PASS), the fix flow aborting
+    (SWEEP_GIVEUP) and a round that changed nothing (SWEEP_NO_PROGRESS).
+    It returns NEXT in every case, including the last two: whatever could
+    not be built is still a BUILD_FAIL the per-stem phase can aim an agent
+    at with that stem's own error text, exactly as phase ① hands the
+    unrepaired F2C_FAIL stems over.  Handing over is the whole point of
+    the phase split — phase ③ may repair what this whole-tree pass could
+    not.
+    """
+    if not getattr(ctx, 'fix', False):
+        return NEXT
+    if st.STATE_BUILD not in ctx.tuning.fix_trigger_states:
+        log.action(f"BUILD_FAIL not in edd.fix_trigger_states — "
+                   f"{st.color_status(st.STATE_BUILD)} build repair skipped",
+                   action=Action.WARN)
+        return NEXT
+    from full_cpp_sweep import SWEEP_PASS, sweep_all_cpp_to_build
+    log.action("phase ② — BUILD_FAIL: building the whole tree as C++ and "
+               "repairing compile errors (full_cpp_sweep)", action=Action.AGENT)
+    outcome = sweep_all_cpp_to_build(ctx, all_pass=True, restore_state=True)
+    # The sweep's fix flow runs with ctx.baseline=True (a virtual baseline
+    # key, no concrete stem).  Clear it before the per-stem phase, which
+    # sets its own baseline flag: a leaked True would send the NEXT stem's
+    # error-to-test through the baseline template (edd_fix_f2c_failures
+    # clears it for the same reason).
+    ctx.baseline = False
+    if outcome == SWEEP_PASS:
+        log.action("phase ② — the whole tree builds (and benchmarks) as C++",
+                   action=Action.OK)
+    else:
+        log.action(f"phase ② — build sweep ended '{outcome}'; the remaining "
+                   f"BUILD_FAIL stems are left to the per-stem phase",
+                   action=Action.WARN)
+    return NEXT
+
+
+@register
 def edd_load_state(ctx) -> str:
     ctx.stem_status = st.load_state(ctx.state_path)
     _prune_units_the_corpus_does_not_own(ctx)
@@ -752,10 +832,17 @@ def edd_flow(ctx) -> list:
         # produced it, before anything reads it.
         'edd_resolve_plan',
         'edd_ensure_candidates',
-        # The conversion's own failures are repaired HERE, before the state
-        # load: in reset mode that load rewrites every stem to TODO, so a
-        # repair placed after it would never see an F2C_FAIL stem at all.
+        # The fix flow's first two phases, in order, BEFORE the state load:
+        # in reset mode that load rewrites every stem to TODO, so a repair
+        # placed after it would never see an F2C_FAIL stem at all.
+        #
+        # ① F2C_FAIL — stems the conversion could not translate (no .cpp).
         'edd_fix_f2c_failures',
+        # ② BUILD_FAIL — the all-stems-C++ build's compile errors, repaired
+        #    with full_cpp_sweep's own build→fix→rebuild loop.  It restores
+        #    the conversion state before returning, so the load below reads
+        #    the real table and not the all-PASS one the sweep needs.
+        'edd_fix_build_failures',
         'edd_load_state',
         {'loop': 'edd_loop',
          'cond': lambda c: True,

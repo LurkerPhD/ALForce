@@ -114,6 +114,11 @@ def _prepare(ctx, monkeypatch, seen, converting=()):
     # is stubbed so the test measures the sweep, not the staleness policy.
     monkeypatch.setattr(reconcile, 'ensure_current', lambda c, **kw: False)
     monkeypatch.setattr(edd_mods, '_run_fix', _seen_run_fix(seen, converting))
+    # Phase ② (the whole-tree BUILD_FAIL sweep that bisect_prepare now runs
+    # between phase ① and the state load) is stubbed: it has its own tests,
+    # and it would otherwise drive a real all-C++ build against this
+    # fixture's bare ctx.  This file measures phase ①.
+    monkeypatch.setattr(edd_mods, 'edd_fix_build_failures', lambda c: NEXT)
     monkeypatch.setattr(bm, '_publish_web', lambda c: None)
     return bm.bisect_prepare(ctx)
 
@@ -241,6 +246,9 @@ def test_the_sweep_is_edd_loops_own_module(tmp_path, monkeypatch):
     monkeypatch.setattr(edd_mods, 'edd_ensure_candidates', spy_convert)
     # The sweep is the REAL module; only its agent sub-flow is stubbed.
     monkeypatch.setattr(edd_mods, '_run_fix', _seen_run_fix([], ()))
+    # Phase ② is not what this test measures (it asserts the phase-①
+    # delegation); it is stubbed so it cannot drive a real build here.
+    monkeypatch.setattr(edd_mods, 'edd_fix_build_failures', lambda c: NEXT)
     monkeypatch.setattr(reconcile, 'ensure_current', lambda c, **kw: False)
     monkeypatch.setattr(bm, '_publish_web', lambda c: None)
     assert real_prepare(ctx) == NEXT

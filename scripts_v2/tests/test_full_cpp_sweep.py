@@ -43,6 +43,29 @@ def test_set_all_pass_without_existing_state(tmp_path):
     assert sweep._set_all_pass(Ctx()) == {}  # nothing to force
 
 
+def test_set_all_pass_keeps_the_original_anchor_across_rounds(tmp_path):
+    """The pre-sweep table is the restore anchor, passed in each round.
+
+    From round 2 on the on-disk table IS the all-PASS working table, so a
+    round that re-read it as the anchor would back up its own lie and make
+    the restore reinstate every-stem-PASS (a caller that continues — the EDD
+    loop's state load, find_bad_apples' suspect selection — would then do
+    nothing at all)."""
+    state_file = tmp_path / 'f2c_state.json'
+    st.save_state(state_file, {'a': 'DIFF', 'b': 'PASS'})
+    pre_sweep = st.load_state(state_file)
+
+    class Ctx:
+        state_path = state_file
+        target_dir = tmp_path
+
+    sweep._set_all_pass(Ctx(), pre_sweep)     # round 1
+    assert st.load_state(state_file) == {'a': 'PASS', 'b': 'PASS'}
+    sweep._set_all_pass(Ctx(), pre_sweep)     # round 2: disk is all-PASS now
+    assert st.load_state(tmp_path / sweep.BACKUP_SUFFIX) == \
+        {'a': 'DIFF', 'b': 'PASS'}, "the anchor must survive round 2"
+
+
 # ── _load_or_init_state ───────────────────────────────────────
 def test_load_or_init_state_missing(tmp_path):
     class Ctx:
@@ -316,9 +339,9 @@ def test_main_success_first_build(tmp_path, monkeypatch):
         return True, 'ok'
 
     monkeypatch.setattr(sweep, '_build_and_maybe_benchmark',
-                        lambda ctx, ss: (calls.__setitem__('build',
-                                                           calls['build'] + 1)
-                                         or (True, 'ok', '')))
+                        lambda ctx, ss, benchmark=None:
+                        (calls.__setitem__('build', calls['build'] + 1)
+                         or (True, 'ok', '')))
     monkeypatch.setattr(sweep, '_run_baseline_fix',
                         lambda ctx, out, fail_status: calls.__setitem__(
                             'fix', calls['fix'] + 1))
@@ -376,10 +399,15 @@ def test_main_fix_loop_until_build_passes(tmp_path, monkeypatch):
 
     build_n = {'n': 0}
 
-    def fake_build_bench(ctx, ss):
+    def fake_build_bench(ctx, ss, benchmark=None):
         build_n['n'] += 1
         if build_n['n'] < 3:
-            return False, 'err', st.STATE_BUILD
+            # A DIFFERENT error each round: the sweep's no-progress guard
+            # ends a round that leaves the build failing with the same
+            # signature, and a fix that repairs a root cause changes what
+            # the compiler reports (the real sweep holds one budget-less
+            # loop and is stopped by progress, not by a round count).
+            return False, f'x{build_n["n"]}.cpp:1: error: boom', st.STATE_BUILD
         return True, 'ok', ''
 
     monkeypatch.setattr(sweep, '_build_and_maybe_benchmark', fake_build_bench)

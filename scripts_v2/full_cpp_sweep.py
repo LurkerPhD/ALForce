@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""scripts_v2/full_cpp_sweep.py — full-C++ build sweep (independent of edd_loop).
+"""scripts_v2/full_cpp_sweep.py — full-C++ build sweep.
 
 Force every stem to C++ (all PASS), build the whole tree, and repair
 compile errors one root cause at a time.  Each build failure is triaged
 by the error-to-test baseline agent (extracts a minimal gap test, commits
 it, then tdd_loop clears todo_v2.yml), after which the sweep rebuilds.
-Loops until the pure-C++ build succeeds or the iteration budget runs out.
+Loops until the pure-C++ build succeeds.  There is NO iteration budget
+unless the caller passes one (the standalone CLI's ``--max-iterations``);
+a round that leaves the build failing with the SAME error signature as the
+previous one made no progress and ends the sweep, which is what keeps an
+unfixable compile error from spinning here forever.
 
 By default only COMPILE failures are fixed.  With ``--benchmark`` the
 sweep also runs the benchmark suite after a successful build; a non-PASS
@@ -13,8 +17,15 @@ benchmark (DIFF/TIMEOUT/CRASHED) is treated like a build failure and
 enters the same fix flow (this is how the old edd baseline auto-fix
 behaved when the mixed build compiled but the numbers drifted).
 
-This flow used to live inside edd_loop's baseline auto-fix; it is now a
-standalone script so the EDD baseline is a pure status confirmation.
+The loop itself is :func:`sweep_all_cpp_to_build`, a plain callable: the
+CLI (``main``) is a thin wrapper over it, and it is also the BUILD_FAIL
+PHASE of the edd/find_bad_apples fix flow (``edd_mods.
+edd_fix_build_failures``), which runs it between the conversion-failure
+phase and the per-stem/runtime phase.  There is exactly one
+implementation of the loop.  The embedded phase passes no budget — it runs
+until the tree builds — so it can never return SWEEP_EXHAUSTED; what ends
+it early is the fix flow aborting (SWEEP_GIVEUP) or a round that changed
+nothing (SWEEP_NO_PROGRESS), and both are handed on to the per-stem phase.
 
 Usage:
   python3 scripts_v2/full_cpp_sweep.py [-c CONFIG] [--all-pass]
@@ -23,11 +34,17 @@ Usage:
 
 --all-pass temporarily sets every stem to PASS in f2c_state.json (the
   original state is backed up to <target>/f2c_state.sweep_backup.json;
-  restore it afterwards or let edd_loop --reset regenerate).
+  restore it afterwards or let edd_loop --reset regenerate).  The CLI
+  leaves the table as it ends; the embedded phase asks for
+  ``restore_state=True`` instead, so the flow that called it gets its own
+  conversion state back rather than the all-PASS table.  Each round first
+  deletes that backup and the round's own baseline.log, so a round never
+  inherits the previous one's residue.
 """
 
 
 import argparse
+import hashlib
 import json
 import shutil
 import sys
@@ -49,6 +66,14 @@ from edd.modules import error_to_test_mods  # noqa: E402 (registers fix_flow mod
 
 BACKUP_SUFFIX = 'f2c_state.sweep_backup.json'
 
+# sweep verdicts returned by :func:`sweep_all_cpp_to_build`.  The CLI maps
+# SWEEP_PASS to exit 0 and every other verdict to exit 1 (unchanged).
+SWEEP_PASS = 'pass'            # the whole tree built (and benchmarked) as C++
+SWEEP_GIVEUP = 'giveup'        # the fix flow aborted
+SWEEP_EXHAUSTED = 'exhausted'  # the caller's iteration budget ran out
+SWEEP_NO_PROGRESS = 'no_progress'  # a round changed nothing (see the guard)
+SWEEP_EMPTY = 'empty'          # f2c_state.json holds no stem
+
 
 def _load_or_init_state(ctx) -> dict[str, str]:
     stem_status = st.load_state(ctx.state_path)
@@ -58,17 +83,110 @@ def _load_or_init_state(ctx) -> dict[str, str]:
     return stem_status
 
 
-def _set_all_pass(ctx) -> dict[str, str]:
-    """Back up the current state and force every stem to PASS."""
-    if ctx.state_path.exists():
-        backup = ctx.target_dir / BACKUP_SUFFIX
-        shutil.copy2(ctx.state_path, backup)
-        log.action(f"backed up state → {backup}", action=Action.INFO)
+def _set_all_pass(ctx, pre_sweep: dict[str, str] | None = None
+                  ) -> dict[str, str]:
+    """Back up the restore anchor and force every stem to PASS.
+
+    *pre_sweep* is WHAT GETS BACKED UP: the caller's conversion table, read
+    once before the sweep's first round.  It is passed explicitly because
+    from round 2 on the on-disk table IS the all-PASS working table this
+    function wrote — backing THAT up would make :func:`_restore_state`
+    reinstate the sweep's own lie (every stem PASS) instead of the caller's
+    real conversion state, and a caller that continues with the all-PASS
+    table (the EDD loop's state load, find_bad_apples' suspect selection)
+    would do nothing.  ``None`` backs up the on-disk table, which is correct
+    for a caller that runs the sweep only once.
+
+    The WORKING table is nevertheless re-read from disk rather than taken
+    from *pre_sweep*: a reconvert inside a round can add stems, and each of
+    them has to build as C++ too.
+    """
     stem_status = st.load_state(ctx.state_path) or {}
+    backup_src = stem_status if pre_sweep is None else pre_sweep
+    if backup_src:
+        backup = ctx.target_dir / BACKUP_SUFFIX
+        st.save_state(backup, backup_src)
+        log.action(f"backed up state → {backup}", action=Action.INFO)
     for k in stem_status:
         stem_status[k] = st.STATE_PASS
     st.save_state(ctx.state_path, stem_status)
     return stem_status
+
+
+def _clean_previous_round(ctx) -> None:
+    """Remove this flow's own per-round residue before the round rewrites it.
+
+    Called at the START of every round, before ``_set_all_pass`` and before
+    the build — never at the round's end.  A round that dies mid-way (an
+    exception, a killed agent) never reaches its end, so end-of-round
+    cleanup would miss exactly the round that needs it; cleaning first is
+    also what makes the ordering correct here, because the backup is one of
+    the files `_set_all_pass` is about to write (cleaning after it would
+    delete the backup this round just wrote).  Same rule as the reconvert
+    choke point: purge BEFORE generating, never after.
+
+    Only files this flow writes and rewrites every round are removed:
+
+      * ``<target>/f2c_state.sweep_backup.json`` — the previous round's
+        backup of the pre-sweep table; ``_set_all_pass`` writes it again.
+      * the sweep's own ``f2c_log/baseline.log`` — the previous round's
+        build output, handed to the fix agent.  It is named here rather than
+        read from ``ctx.log_path`` because at round 1 another stage may
+        still own ``ctx.log_path`` (``edd_fix_f2c_failures`` leaves the
+        pipeline log there), and deleting that would destroy the
+        conversion's own error record.
+
+    Never touched: the corpus sources, ``cpp_candidates/``, ``build_curr/``,
+    ``f2c_state.json`` itself, ``todo_v2.yml`` — those are the chain's own
+    state, not this flow's residue.
+    """
+    backup = ctx.target_dir / BACKUP_SUFFIX
+    if backup.exists():
+        backup.unlink()
+    log_dir = getattr(ctx, 'log_dir', None)
+    round_log = (Path(log_dir) / 'baseline.log') if log_dir else None
+    if round_log is not None and round_log.exists():
+        round_log.unlink()
+
+
+def _failure_signature(output: str, fail_status: str) -> tuple[str, str]:
+    """One round's build failure, fingerprinted by the build's own output.
+
+    The no-progress guard compares this to the previous round's, so "the fix
+    changed nothing" is answered by what the compiler said — not by counting
+    rounds.  The ``: error:`` lines are the fingerprint when there are any
+    (they name file, line and cause); a failure that reports none (a CMake
+    configure error, a link error) falls back to a digest of the whole
+    output, so it still fingerprints by its text instead of comparing equal
+    to every other error-less failure.
+    """
+    lines = frozenset(line.strip() for line in output.splitlines()
+                      if ': error:' in line)
+    if lines:
+        return fail_status, '\n'.join(sorted(lines))
+    return fail_status, hashlib.sha1(output.encode()).hexdigest()
+
+
+def _restore_state(ctx) -> bool:
+    """Put back the table :func:`_set_all_pass` backed up.
+
+    The sweep needs every stem PASS (that IS the all-C++ build), but that
+    table is a lie about the conversion: a caller that continues with its
+    own flow — the EDD loop's state load, find_bad_apples' suspect
+    selection — would see every stem converted and do nothing.  Restoring
+    the pre-sweep table is the only authoritative way back, because it is
+    the table the caller's own conversion wrote; re-deriving it from the
+    artifacts would be a second, disagreeing definition of "converted".
+
+    Returns False when there was no pre-existing state to restore.
+    """
+    backup = ctx.target_dir / BACKUP_SUFFIX
+    if not backup.exists():
+        return False
+    shutil.copy2(backup, ctx.state_path)
+    log.action(f"restored {ctx.state_path.name} from {backup.name} "
+               f"(pre-sweep conversion state)", action=Action.INFO)
+    return True
 
 
 def _build_all_cpp(ctx, stem_status: dict[str, str]) -> tuple[bool, str]:
@@ -85,19 +203,25 @@ def _build_all_cpp(ctx, stem_status: dict[str, str]) -> tuple[bool, str]:
     return ok, output
 
 
-def _build_and_maybe_benchmark(ctx, stem_status) -> tuple[bool, str, str]:
-    """Build all C++; with ``--benchmark`` also run the suite.
+def _build_and_maybe_benchmark(ctx, stem_status,
+                               benchmark: bool | None = None) -> tuple[bool, str, str]:
+    """Build all C++; with benchmarking also run the suite.
 
     Returns ``(ok, output, fail_status)`` — fail_status is the trigger
     status for the fix flow: BUILD_FAIL on a compile error, or the
     benchmark status (DIFF/TIMEOUT/CRASHED) when the build compiled but
-    the numbers drifted.  Without ``--benchmark`` a successful build is
-    the end of the sweep.
+    the numbers drifted.  Without benchmarking a successful build is the
+    end of the sweep.
+
+    *benchmark* is the caller's decision; ``None`` reads the CLI's own
+    ``ctx.args.benchmark`` flag.
     """
+    if benchmark is None:
+        benchmark = getattr(ctx.args, 'benchmark', False)
     ok, output = _build_all_cpp(ctx, stem_status)
     if not ok:
         return False, output, st.STATE_BUILD
-    if not getattr(ctx.args, 'benchmark', False):
+    if not benchmark:
         return True, output, ''
     # The plan resolves its own target (see edd_mods.bl_build_bench); the
     # `<tree>/bin/<binary_name>` convention is a guess that is wrong for a
@@ -162,6 +286,117 @@ def _run_baseline_fix(ctx, build_output: str,
     return ctx.fix_outcome
 
 
+def sweep_all_cpp_to_build(ctx, *, max_iterations: int | None = None,
+                           benchmark: bool | None = None,
+                           all_pass: bool = True,
+                           restore_state: bool = False) -> str:
+    """Build the whole tree as C++ and repair it until it compiles.
+
+    The ONE implementation of the sweep loop: ``main`` (the CLI) and
+    ``edd_mods.edd_fix_build_failures`` (the BUILD_FAIL phase of the
+    edd/find_bad_apples fix flow) both call it.
+
+    *all_pass* forces every stem to PASS first — which is what "build the
+    whole tree as C++" means, and what the BUILD_FAIL phase requires;
+    the CLI's ``--all-pass`` flag is the same switch.  *restore_state*
+    puts the pre-sweep table back when the sweep ends (any verdict), so a
+    caller that continues with its own flow reads its OWN conversion
+    state instead of the all-PASS table.  The CLI leaves it False: its
+    documented contract is that the table is left all-PASS and the caller
+    restores or regenerates it.
+
+    *max_iterations* is a budget, and the default is NO BUDGET (``None``):
+    the sweep runs until the tree builds.  Only the standalone CLI passes
+    one (``--max-iterations``), and only an explicitly-given budget can
+    produce SWEEP_EXHAUSTED.  What ends an unbudgeted sweep is progress:
+
+      * SWEEP_PASS      — the build (and, with *benchmark*, the suite) went
+                          green;
+      * SWEEP_GIVEUP    — the fix flow itself aborted;
+      * SWEEP_NO_PROGRESS — a round left the build failing with the SAME
+                          signature as the previous round, i.e. the fix
+                          moved nothing.  WITHOUT THIS GUARD AN UNFIXABLE
+                          COMPILE ERROR WOULD LOOP HERE FOREVER, because
+                          there is no iteration budget to run out.  It is
+                          the same "a round that converted nothing stops
+                          the loop" guarantee ``edd_fix_f2c_failures``
+                          gives — progress, not a round count.
+
+    *benchmark* (``None`` reads ``ctx.args.benchmark``) selects compile-only
+    vs build+benchmark.  The edd/bisect callers have no ``--benchmark``
+    flag, so ``getattr(ctx.args, 'benchmark', False)`` is False there and
+    phase ② repairs BUILD FAILURES only — the benchmark belongs to phase ③.
+
+    Returns one of SWEEP_PASS / SWEEP_GIVEUP / SWEEP_EXHAUSTED /
+    SWEEP_NO_PROGRESS / SWEEP_EMPTY.
+    """
+    if benchmark is None:
+        benchmark = getattr(ctx.args, 'benchmark', False)
+    try:
+        # The caller's own conversion table, read HERE and only here: the
+        # backup (see _set_all_pass) and the EMPTY check both want it, and
+        # from round 1 on the on-disk table is this sweep's all-PASS working
+        # table, so this is the last moment it can be read.
+        pre_sweep = _load_or_init_state(ctx)
+        if not pre_sweep:
+            log.action("no stems to sweep (empty f2c_state.json)",
+                       action=Action.ERROR)
+            # Leave nothing of this flow behind: a backup stranded by an
+            # earlier, aborted run must not be restored over the caller's
+            # state when the `finally` below runs.
+            _clean_previous_round(ctx)
+            return SWEEP_EMPTY
+        prev_sig = None
+        round_no = 0
+        while True:
+            round_no += 1
+            if max_iterations is not None and round_no > max_iterations:
+                log.action(f"iteration budget ({max_iterations}) exhausted",
+                           action=Action.FAIL)
+                return SWEEP_EXHAUSTED
+            _clean_previous_round(ctx)
+            ctx.stem_status = dict(
+                _set_all_pass(ctx, pre_sweep) if all_pass else pre_sweep)
+            log.raw(f"\n{'=' * 60}")
+            log.raw(f"{log.ts()} sweep round {round_no}"
+                    + (f"/{max_iterations}" if max_iterations is not None
+                       else "")
+                    + f" — building {len(ctx.stem_status)} stems as C++"
+                    + (" + benchmark" if benchmark else ""))
+            ok, output, fail_status = _build_and_maybe_benchmark(
+                ctx, ctx.stem_status, benchmark)
+            if ok:
+                log.action("pure-C++ build"
+                           + (" + benchmark" if benchmark else "")
+                           + f" SUCCEEDED after {round_no} round(s)",
+                           action=Action.OK)
+                return SWEEP_PASS
+            sig = _failure_signature(output, fail_status)
+            if sig == prev_sig:
+                log.action(f"no progress — the build still fails with the "
+                           f"same {fail_status} signature as the previous "
+                           f"round; leaving the remaining BUILD_FAIL stems "
+                           f"to the per-stem phase", action=Action.FAIL)
+                return SWEEP_NO_PROGRESS
+            prev_sig = sig
+            log.action(f"{fail_status} — triaging (round {round_no})",
+                       action=Action.FAIL)
+            outcome = _run_baseline_fix(ctx, output, fail_status)
+            if outcome == 'giveup':
+                log.action("fix flow gave up — aborting sweep",
+                           action=Action.FAIL)
+                return SWEEP_GIVEUP
+            log.action(f"fix outcome {outcome} — rebuilding ...",
+                       action=Action.INFO)
+    finally:
+        # Restore on EVERY exit (pass, giveup, exhausted, no-progress,
+        # empty, and an exception out of the build): the all-PASS table is
+        # this sweep's private working state and must never outlive it for a
+        # caller that continues.
+        if restore_state:
+            _restore_state(ctx)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description='full-cpp sweep v2 — all-stems-C++ build + compile-error repair')
@@ -177,7 +412,9 @@ def main() -> int:
                          'also enters the fix flow (default: compile errors '
                          'only)')
     ap.add_argument('--max-iterations', type=int, default=50,
-                    help='Max build→fix rounds (default 50)')
+                    help='Max build→fix rounds (default 50; CLI only — the '
+                         'embedded BUILD_FAIL phase runs unbudgeted and is '
+                         'ended by progress instead)')
     agent_choices = list_agent_names()
     ap.add_argument('--agent', default=agent_choices[0], choices=agent_choices,
                     help='Agent profile name (default: config.json first profile)')
@@ -201,39 +438,10 @@ def main() -> int:
         ctx.build_curr.mkdir(parents=True, exist_ok=True)
         ctx.use_latest = False
 
-    stem_status = _set_all_pass(ctx) if args.all_pass \
-        else _load_or_init_state(ctx)
-    if not stem_status:
-        log.action("no stems to sweep (empty f2c_state.json)",
-                   action=Action.ERROR)
-        return 1
-    ctx.stem_status = dict(stem_status)
-
-    for i in range(1, args.max_iterations + 1):
-        log.raw(f"\n{'=' * 60}")
-        log.raw(f"{log.ts()} sweep round {i}/{args.max_iterations} — "
-                f"building {len(ctx.stem_status)} stems as C++"
-                + (" + benchmark" if args.benchmark else ""))
-        ok, output, fail_status = _build_and_maybe_benchmark(ctx,
-                                                             ctx.stem_status)
-        if ok:
-            log.action("pure-C++ build"
-                       + (" + benchmark" if args.benchmark else "")
-                       + f" SUCCEEDED after {i} round(s)", action=Action.OK)
-            return 0
-        log.action(f"{fail_status} — triaging (round {i})",
-                   action=Action.FAIL)
-        outcome = _run_baseline_fix(ctx, output, fail_status)
-        if outcome == 'giveup':
-            log.action("fix flow gave up — aborting sweep",
-                       action=Action.FAIL)
-            return 1
-        log.action(f"fix outcome {outcome} — rebuilding ...",
-                   action=Action.INFO)
-
-    log.action(f"iteration budget ({args.max_iterations}) exhausted",
-               action=Action.FAIL)
-    return 1
+    outcome = sweep_all_cpp_to_build(
+        ctx, max_iterations=args.max_iterations, benchmark=args.benchmark,
+        all_pass=args.all_pass, restore_state=False)
+    return 0 if outcome == SWEEP_PASS else 1
 
 
 if __name__ == '__main__':

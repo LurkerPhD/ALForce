@@ -633,11 +633,22 @@ class ExprTypeResolutionPass(Pass):
         return None
 
     def _call_type(self, expr: HirFunctionCall) -> Optional[CppType]:
-        # Intrinsic calls have no callee signature; their result type lives
-        # in the runtime/intrinsic domain (resolved during lowering), so the
-        # semantic field stays None and H008 exempts them.
+        # Intrinsic calls have no callee signature.  Their result type is
+        # fixed by the STANDARD (F2018 16.9) and is therefore a semantic
+        # fact this pass can answer — but only for the families whose answer
+        # depends on the call alone.  It must answer those, because a
+        # reference whose result is DISCARDED is still an ACTUAL argument,
+        # and a GENERIC type-bound reference is resolved by its actuals'
+        # types (select_generic_target, F2018 15.5.2.4): an untyped actual
+        # can never be proven to match a dummy, so no candidate is found and
+        # the whole reference stays untyped -> H008
+        # (gap_intrinsic_char_actual — ``o%emit(trim(buf))`` against
+        # emit_int/emit_text, which are distinguished by exactly that
+        # argument).  Every family is read from its authority in
+        # ``src/intrinsics.py``; what is NOT modelled there stays untyped,
+        # which is what H008's exemption for intrinsic calls is for.
         if expr.is_intrinsic:
-            # EXCEPT the generic REDUCTIONS whose result type is a pure
+            # The generic REDUCTIONS whose result type is a pure
             # function of the arguments' types: MAX/MIN.  Their runtime
             # helper is chosen by the operand type class
             # (intrinsics.TYPE_DIRECTED_INTRINSICS), and lowering reads that
@@ -657,14 +668,20 @@ class ExprTypeResolutionPass(Pass):
             _t = self._reduction_intrinsic_type(expr)
             if _t is not None:
                 return _t
-            # EXCEPT ALSO the type CONVERSIONS, whose result type the
-            # standard fixes from the call's own KIND selector (INT/REAL/DBLE
-            # — intrinsics.TYPE_CONVERSION_INTRINSICS) and not from the
+            # The type CONVERSIONS, whose result type the standard fixes from
+            # the call's own KIND selector (INT/REAL/DBLE —
+            # intrinsics.TYPE_CONVERSION_INTRINSICS) and not from the
             # runtime domain at all.  A GENERIC type-bound reference is
             # resolved by its ACTUALS' types (select_generic_target), and a
             # conversion is the only place that type is written for
             # ``json%update(p, to_unicode(path), real(val,RK), found)``.
-            return self._conversion_intrinsic_type(expr)
+            _t = self._conversion_intrinsic_type(expr)
+            if _t is not None:
+                return _t
+            # The string-valued generics (TRIM/ADJUSTL/ADJUSTR), whose result
+            # the pipeline emits as a string object — the family
+            # ``intrinsics.CHARACTER_RESULT_INTRINSICS`` names.
+            return self._character_intrinsic_type(expr)
         sig = (self._ctx.callee_signatures or {}).get(expr.name.lower())
         if sig is not None:
             ret = sig.get("return_type")
@@ -793,6 +810,36 @@ class ExprTypeResolutionPass(Pass):
                      else self._ctx.real_width)
         ctor = (F2C_INTEGER_CTOR if family == "INTEGER" else F2C_REAL_CTOR)
         return CppFundamentalType(ctor, width)
+
+    def _character_intrinsic_type(self, expr: HirFunctionCall
+                                  ) -> Optional[CppType]:
+        """Result type of a string-valued generic intrinsic, or ``None``.
+
+        Membership in ``intrinsics.CHARACTER_RESULT_INTRINSICS`` is the
+        authority.  The class is the whole answer a matcher needs: a
+        CHARACTER dummy accepts an actual of ANY length (the rule in
+        ``src/hir/type_identity`` — also why the standard forbids two
+        specifics of one generic from differing merely in LEN).  So this
+        returns the class and models no length, exactly as the pass' ``//``
+        result carries length 0.
+
+        The length is deliberately NOT derived from the argument: only the
+        runtime call ``f2c::trim`` etc. knows the trimmed length, and the
+        emitted call fixes its own result type.  ``cpp_type`` answers the
+        semantic TYPE question here (module docstring §3.3/§3.7), and a
+        length this pass cannot know would be the kind of guess the H008 plan
+        exists to forbid.
+
+        Naming no intrinsic here is the point: which names are string-valued
+        for this purpose is a fact about the intrinsic, so it lives in the
+        table (铁律 6c), and a family member whose result the pipeline
+        REPRESENTS otherwise is that table's decision to record — not a
+        branch to add back here.
+        """
+        from src.intrinsics import CHARACTER_RESULT_INTRINSICS
+        if (expr.name or "").upper() in CHARACTER_RESULT_INTRINSICS:
+            return CppStringType(length=0)
+        return None
 
     def _reduction_intrinsic_type(self, expr: HirFunctionCall) -> Optional[CppType]:
         """Result type of a generic REDUCTION intrinsic (MAX/MIN), or None.

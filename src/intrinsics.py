@@ -63,6 +63,65 @@ INTEGER_RETURNING_INTRINSICS = frozenset({
     "BIT_SIZE", "EXPONENT", "SELECTED_INT_KIND", "SELECTED_REAL_KIND",
 })
 
+# ── Intrinsics whose result is a CHARACTER string object ──────────
+# The CHARACTER-valued generics whose result the pipeline emits as a string
+# OBJECT — the fact ``ExprTypeResolutionPass`` needs to type the CALL node.
+# It has to: an intrinsic's result type is a semantic fact, and a call whose
+# result is DISCARDED is still an ACTUAL argument — where a GENERIC
+# type-bound reference is resolved by its actuals' types (F2018 15.5.2.4).
+# An untyped actual can never be proven to match a dummy (``_params_match``
+# reads None as "cannot prove equal"), so the generic found no candidate and
+# the whole reference stayed untyped -> H008
+# (gap_intrinsic_char_actual: ``o%emit(trim(buf))``).
+#
+# Keys are UPPER CASE Fortran names (铁律 6c) — never the resolved C++
+# runtime name.  A SET rather than a name->class map because the class is
+# the only thing the set is about: the answer the consumer needs is
+# ``CppStringType`` (a CHARACTER dummy accepts an actual of ANY length — the
+# rule in ``src/hir/type_identity.py``, which is also why the standard
+# forbids two specifics of one generic from differing merely in LEN), and a
+# map whose values only ever held "CHARACTER" would advertise a class
+# authority nothing reads.
+#
+#   TRIM STRING              (16.9.196) -> CHARACTER(k)
+#   ADJUSTL/ADJUSTR STRING   (16.9.12/16.9.14) -> CHARACTER(k,LEN=n)
+#
+# NOT ``INTEGER_RETURNING_INTRINSICS``, and this is worth recording because
+# the name invites the reuse: that set exists to answer a DIFFERENT question
+# ("does ``x**n`` take an integer exponent?", per its own docstring) and its
+# membership is chosen for that, not for the result's class — it carries
+# AINT/ANINT, which return REAL.  Adopting it as the integer half of this
+# rule would type AINT as an integer at the default width: a wrong answer
+# rather than an absent one.  An INTEGER-valued family needs its own
+# authority (one that owns the KIND selector, since the width is part of the
+# identity the generic matcher compares), which is why this rule starts with
+# the string family the failing case is about.
+#
+# The set is exactly the string-object-returning members of the family:
+# CHAR/ACHAR/REPEAT are CHARACTER-valued per the standard too (16.9.42 /
+# 16.9.8 / 16.9.163) but are NOT listed, because membership here claims the
+# emitted result is a string OBJECT and ``FORTRAN_INTRINSIC_TO_C`` gives
+# CHAR/ACHAR a scalar ``static_cast<char>`` while REPEAT has no mapping at
+# all.  Their standard result type is not in question; the REPRESENTATION
+# the rest of the pipeline gives them is, and an entry here orders that
+# representation.  Overstating it is worse than the H008 that names the gap:
+# the call-argument classifier reads the type
+# (``call_abi_classifier._is_character_expr`` falls back to ``cpp_type``)
+# and wraps the actual as a string, emitting ``static_cast<char>(i).data()``
+# — uncompilable C++.
+#
+# A generic intrinsic whose result kind follows its ARGUMENTS (SQRT, ABS,
+# NINT, ...) is NOT modelled: its answer needs the arguments' kinds — the
+# work ``ExprTypeResolutionPass._reduction_intrinsic_type`` does for MAX/MIN
+# — and a flat entry that merely agreed with today's tests would be a proxy
+# for that rule rather than the rule.  A name absent here leaves the node
+# untyped, which is what H008 exempts an intrinsic call for.
+CHARACTER_RESULT_INTRINSICS = frozenset({
+    "TRIM",     # f2c::trim
+    "ADJUSTL",  # f2c::adjustl
+    "ADJUSTR",  # f2c::adjstr
+})
+
 ELEMENTAL_ARRAY_IMPLIED_DO = frozenset({
     "DABS", "SQRT", "DSQRT",
     "SIN", "DSIN", "COS", "DCOS", "TAN", "DTAN",

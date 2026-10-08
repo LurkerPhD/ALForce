@@ -340,6 +340,32 @@ def check_report_contract(ctx) -> str:
     return NEXT
 
 
+def src_rollback_plan(dirty: list[str],
+                      declared: list[str] | None) -> tuple[list[str], list[str]]:
+    """Which dirty ``src/`` files an abandoned attempt may roll back.
+
+    Returns ``(rollback, foreign)``.  Only a file the attempt DECLARED may be
+    rolled back; anything else is somebody else's uncommitted work and is
+    returned as *foreign* so the caller can refuse rather than discard it.
+
+    No declaration (``None`` or empty) means nothing may be rolled back —
+    the conservative reading, because a file that cannot be attributed to
+    this attempt cannot be shown to be its leftover.
+
+    This exists because the give-up branch used to roll back every dirty file
+    under ``src/``: measured on 016-json-fortran, a verified fix whose commit
+    the layer-architecture hook refused (``commit_src`` only warns and
+    continues) was destroyed twelve minutes later by the next stem's
+    abandoned attempt.  ``git_checkout`` on unattributed files is data loss.
+    """
+    dirty = list(dirty or ())
+    if not declared:
+        return [], dirty
+    declared = set(declared)
+    return ([f for f in dirty if f in declared],
+            [f for f in dirty if f not in declared])
+
+
 @register
 def check_git_guard(ctx) -> str:
     # A need_help path that PRESERVED a verified src/ fix already committed
@@ -396,11 +422,29 @@ def check_git_guard(ctx) -> str:
             dirty = (gs['by_type']['modified']['src']['all']
                      + gs['by_type']['deleted']['src']['all'])
             if dirty:
-                log.action(f"rolling back uncommitted src/ edits from the "
-                           f"abandoned attempt: {dirty[:10]}",
-                           action=Action.WARN)
+                # Only THIS attempt's declared files may be discarded.  A
+                # dirty file the attempt never declared is another stem's
+                # uncommitted fix — measured: discarding those destroyed a
+                # verified 016 fix whose commit the layer hook had refused.
+                declared = (ctx.report or {}).get('files_changed') or []
+                rollback, foreign = src_rollback_plan(dirty, declared)
+                if foreign:
+                    log.action(
+                        f"refusing to roll back {len(foreign)} src/ file(s) "
+                        f"this attempt did not declare — they are another "
+                        f"stem's uncommitted work: {foreign[:10]}",
+                        action=Action.ERROR)
+                    if rollback:
+                        from git_utils import git_checkout
+                        log.action(f"rolling back only this attempt's own "
+                                   f"edits: {rollback[:10]}",
+                                   action=Action.ERROR)
+                        git_checkout(ctx.root, list(rollback))
+                    return ABORT
                 from git_utils import git_checkout
-                git_checkout(ctx.root, list(dirty))
+                log.action(f"rolling back this attempt's uncommitted src/ "
+                           f"edits: {rollback[:10]}", action=Action.ERROR)
+                git_checkout(ctx.root, list(rollback))
             log.action(
                 f"{ctx.entry.id} left open (no src/ change, retrying "
                 f"cannot self-heal) — stopping this run; a future "
@@ -461,7 +505,19 @@ def commit_src(ctx) -> str:
         # 契约 JSON 已消费完毕,用后即删(durable record = 完整输出 log)
         report_mod.remove_report(ctx.root, ctx.entry.id)
     else:
-        log.action("commit skipped/failed — src/ left uncommitted",
+        # Non-fatal BY CONTRACT: the external harness may own the commit, so
+        # a failed or skipped commit must never roll the entry back or stop
+        # the flow (see this function's docstring and
+        # tests/test_tdd_flow.py::test_commit_failure_keeps_done).
+        #
+        # The work is not lost to that: the give-up rollback refuses to
+        # discard a file the current attempt did not declare, so an
+        # uncommitted fix survives until a human (or the harness) commits
+        # it.  That guard, not a fatal commit, is what protects it —
+        # measured: a verified 016 fix whose commit the layer hook refused
+        # used to be destroyed by the next stem's rollback.
+        log.action("commit skipped/failed — src/ left uncommitted (the next "
+                   "attempt's rollback will refuse to discard it)",
                    action=Action.WARN)
     return NEXT
 

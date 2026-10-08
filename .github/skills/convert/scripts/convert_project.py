@@ -310,6 +310,32 @@ def run_pipeline(sources: list[Path], output_dir: Path, cfg: dict,
     return log_path
 
 
+def placement_dirs(sources: list[Path],
+                   roots=None) -> dict[Path, str]:
+    """The map :func:`organize_pipeline_output` must be handed.
+
+    The mover repairs output written FLAT by an older pipeline, and it has to
+    move each file to the directory the EMITTER writes to —
+    ``assign_dirs`` (``src/steps/step6_transpile.py``), which the build's own
+    mapping (``protocol_variant.converted_source_for``) also delegates to.
+
+    Not ``final_dirs``, which differs from ``assign_dirs`` for exactly one
+    shape: a source at the ROOT of its tree, where the emitter writes the bare
+    ``<out>/u.cpp`` while ``final_dirs`` names the root's own directory.  Handed
+    the latter, the mover MOVES such a file into ``<out>/<rootname>/u.cpp`` —
+    away from the one place the build looks.  Measured with the mover's own
+    input changed and nothing else: the files the generated build names but
+    cannot find, that DO exist elsewhere under ``cpp_candidates``, went from 2
+    to 0 on 018-arpack-ng (``dbgini``/``staini``) and from 14 to 0 on
+    015-wannier90.
+
+    ``final_dirs`` is still the right answer for STATE KEYS (``stem_key``);
+    only the mover's input is this rule.
+    """
+    from src.output_layout import assign_dirs
+    return assign_dirs(sources, roots)
+
+
 def organize_pipeline_output(cpp_candidates: Path,
                              src_to_subdir: dict[Path, str]) -> None:
     """Move flat pipeline output into ``cpp_candidates/<dir>/`` folders.
@@ -319,6 +345,10 @@ def organize_pipeline_output(cpp_candidates: Path,
     level and this function moves nothing.  It exists for output written by
     an older pipeline (or by a caller that passed its own ``--output-dir``),
     where everything landed flat.
+
+    Its map comes from :func:`placement_dirs`, so ``dst == src`` for a file
+    the emitter already placed and nothing happens; a file that really is
+    flat where its source is nested is moved.
 
     **Keyed by output name, and only when that name is unique.**  The map is
     ``{source: dir}``, but the files here are named after their *output*
@@ -509,7 +539,10 @@ def main() -> None:
 
     # ── Run pipeline ──
     pipeline_log = run_pipeline(sources, cpp_candidates, cfg, timeout=args.timeout)
-    organize_pipeline_output(cpp_candidates, stem_to_subdir)
+    # The mover's input is the EMITTER's rule, not the state-key rule; see
+    # `placement_dirs` (they differ only for a source at its tree's root).
+    organize_pipeline_output(
+        cpp_candidates, placement_dirs(sources, cfg.get('tree_roots')))
     done_sentinel.touch()
 
     # ── Parse failures ──

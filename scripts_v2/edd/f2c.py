@@ -207,7 +207,13 @@ def run(ctx, reset: bool = False, force: bool = False,
     # Run pipeline
     pipeline_log = convert_project.run_pipeline(sources, cpp_candidates, cfg,
                                                 timeout=timeout)
-    convert_project.organize_pipeline_output(cpp_candidates, stem_to_subdir)
+    # ``placement_dirs`` (assign_dirs), not ``stem_to_subdir`` (final_dirs):
+    # the two differ for a source at its tree's root, where the emitter writes
+    # flat and ``final_dirs`` would name the root's own directory — i.e. the
+    # mover would move a correctly-placed file away from where the build looks.
+    convert_project.organize_pipeline_output(
+        cpp_candidates,
+        convert_project.placement_dirs(sources, cfg.get('tree_roots')))
     _write_gen_snapshot(cpp_candidates)
     done_sentinel.touch()
 

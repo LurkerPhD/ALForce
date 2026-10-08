@@ -191,6 +191,12 @@ def _build_step_cmd(step_name: str, script: str, work_dir: str,
             cmd.append("--source-map")
     if step_name in ("fallback", "package"):
         cmd.extend(["--output-dir", output_dir])
+    if step_name == "fallback":
+        # A fallback stub is the output of a source that FAILED to parse, so
+        # it is placed by the same rule as a converted one.  Only `transpile`
+        # used to be told the roots, so every stub landed at the output ROOT.
+        for root in tree_roots or []:
+            cmd.extend(["--tree-root", str(root)])
     if force:
         cmd.append("--force")
     return cmd

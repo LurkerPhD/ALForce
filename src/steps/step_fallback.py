@@ -142,6 +142,9 @@ def main() -> None:
     parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
     parser.add_argument("--output-dir", default=".f2c_output", help="Output directory")
     parser.add_argument("--force", action="store_true", help="Force re-run")
+    parser.add_argument("--tree-root", action="append", default=[],
+                        help="Root of a source tree (repeatable); a stub keeps "
+                             "its source's path below the root containing it")
     args = parser.parse_args()
 
     setup_logging(args.work_dir, "step_fallback")
@@ -152,7 +155,7 @@ def main() -> None:
     if not survey or not parse_result:
         raise PipelineError("survey.json or parse.json not found", step="fallback")
 
-    failed_files = _collect_failed_files(parse_result)
+    failed_files = _collect_failed_files(parse_result, args.tree_root)
 
     if not failed_files:
         print("\nNo parse failures — no fallback headers needed")
@@ -177,8 +180,13 @@ def main() -> None:
     print(f"Generated {len(outputs)} fallback file(s)")
 
 
-def _collect_failed_files(parse_result: dict) -> list:
-    """Identify files that failed to parse from parse.json."""
+def _collect_failed_files(parse_result: dict,
+                          tree_roots: list[str] | None = None) -> list:
+    """Identify files that failed to parse from parse.json.
+
+    *tree_roots* places each stub by ``_rel_output_path``'s rule; with none the
+    stub falls back to the flat answer and lands at the output root.
+    """
     failed_files = []
     for f_info in parse_result.get("files", []):
         if f_info.get("status") != "error":
@@ -188,7 +196,7 @@ def _collect_failed_files(parse_result: dict) -> list:
             "id": f_info.get("id", ""),
             "source_path": src_path,
             "filename": os.path.basename(src_path),
-            "rel_base": _rel_output_path(src_path),
+            "rel_base": _rel_output_path(src_path, tree_roots),
             "errors": f_info.get("errors", []),
         })
     return failed_files

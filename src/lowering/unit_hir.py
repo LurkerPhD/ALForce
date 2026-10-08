@@ -268,8 +268,11 @@ def unit_signature(hu: HirUnit, ctx: LowerContext, name: str, is_func: bool,
         # literal "main" collided with in IR validation.
         func_name = name
     elif hu.is_bind_c:
-        # BIND(C): bare C symbol — no underscore, no module prefix.
-        func_name = name.lower()
+        # BIND(C): bare C symbol — no underscore, no module prefix.  The
+        # NAME= clause wins when present: it, not the Fortran identifier, IS
+        # the linker symbol the C side declares (BIND(C, NAME="c_add_c") on
+        # subroutine c_add must define c_add_c).
+        func_name = hu.bind_c_name or name.lower()
     else:
         # Store the raw (lowercased) Fortran name; the emitter renders the
         # ABI-mangled symbol via AbiTarget.proc_symbol/module_symbol (the

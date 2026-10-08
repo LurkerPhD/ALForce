@@ -535,6 +535,7 @@ class FortranASTToHIRPass(Pass):
             is_elemental=unit.get("is_elemental", False),
             is_pure=unit.get("is_pure", False),
             is_bind_c=unit.get("is_bind_c", False),
+            bind_c_name=unit.get("bind_c_name", "") or "",
             private_default=unit.get("private_default", False),
             private_names=[n.lower() for n in unit.get("private_names", [])],
             public_names=[n.lower() for n in unit.get("public_names", [])],

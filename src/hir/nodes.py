@@ -53,6 +53,7 @@ class HirUnit:
     is_elemental: bool = False
     is_pure: bool = False
     is_bind_c: bool = False                   # BIND(C): C calling convention
+    bind_c_name: str = ""                     # BIND(C, NAME='x'): C linker symbol
     # ── Module visibility (MODULE units only) ──
     private_default: bool = False              # bare `private` in module
     private_names: List[str] = field(default_factory=list)  # `private :: a, b`

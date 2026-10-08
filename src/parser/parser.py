@@ -945,30 +945,49 @@ class FortranParser(_ExprMixin):
                 self.advance()
         return is_elemental, is_pure
 
-    def _parse_bind_c_suffix(self) -> bool:
-        """Parse a trailing ``BIND(C)`` clause on a procedure definition.
+    def _parse_bind_c_suffix(self) -> tuple:
+        """Parse a trailing ``BIND(C [, NAME=...])`` clause on a definition.
 
         ``bind`` is lexed as an identifier (not a keyword), e.g.
-        ``subroutine c_add(a) bind(C)``.  Returns True when BIND(C) is
-        present, consuming the whole clause.
+        ``subroutine c_add(a) bind(C)``.  Returns ``(is_c, c_name)`` and
+        consumes the whole clause.  *c_name* is the ``NAME=`` string when the
+        clause declares one (the linker symbol), else ``""`` — the emitted
+        definition symbol must be the NAME=, not the Fortran identifier.
         """
         if not (self.peek().kind == TokenKind.IDENTIFIER
                 and self.peek().value.upper() == "BIND"):
-            return False
+            return (False, "")
         self.advance()  # consume 'bind'
         if not self.match(TokenKind.DELIMITER, "("):
-            return False
+            return (False, "")
         self.advance()
-        is_c = False
-        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-            if self.advance().value.upper() == "C":
-                is_c = True
+        if not (self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                and self.peek().value.upper() == "C"):
+            # A non-C language-binding is not C interop: consume the clause
+            # (as before) and report no BIND(C).
+            while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL) \
+                    and not self.match(TokenKind.DELIMITER, ")"):
+                self.advance()
+            if self.match(TokenKind.DELIMITER, ")"):
+                self.advance()
+            return (False, "")
+        self.advance()  # C
+        c_name = ""
+        if self.match(TokenKind.DELIMITER, ","):
+            self.advance()
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) \
+                    and self.peek().value.upper() == "NAME":
+                self.advance()
+                if self.match(TokenKind.OPERATOR, "="):
+                    self.advance()
+                    if self.peek().kind == TokenKind.STRING_LIT:
+                        c_name = self.advance().value.strip("'\"")
         # Consume up to the closing paren / end of line.
         while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL) \
                 and not self.match(TokenKind.DELIMITER, ")"):
             self.advance()
         self.expect(TokenKind.DELIMITER, ")")
-        return is_c
+        return (True, c_name)
 
     def parse_program(self) -> Program:
         """Parse PROGRAM name ... END PROGRAM (with optional CONTAINS)."""
@@ -1009,12 +1028,13 @@ class FortranParser(_ExprMixin):
             raise ParseError("Expected subroutine name", self.peek())
         params, alt_returns = self._parse_subroutine_params()
 
-        is_bind_c = self._parse_bind_c_suffix()
+        is_bind_c, bind_c_name = self._parse_bind_c_suffix()
 
         self.skip_eol()
 
         sub = Subroutine(name=name, params=params, alternate_returns=alt_returns,
-                        source_file=self.source_file, is_bind_c=is_bind_c)
+                        source_file=self.source_file, is_bind_c=is_bind_c,
+                        bind_c_name=bind_c_name)
         self._parse_remaining_into_body(sub.body)
         self._parse_contains_section(sub)
         self._extract_entries(sub)
@@ -1124,13 +1144,13 @@ class FortranParser(_ExprMixin):
 
         name, params, result_name = self._parse_function_name_params()
 
-        is_bind_c = self._parse_bind_c_suffix()
+        is_bind_c, bind_c_name = self._parse_bind_c_suffix()
 
         self.skip_eol()
 
         func = Function(name=name, params=params, return_type=return_type,
                        source_file=self.source_file, result_name=result_name,
-                       is_bind_c=is_bind_c)
+                       is_bind_c=is_bind_c, bind_c_name=bind_c_name)
         self._parse_remaining_into_body(func.body)
         self._extract_entries(func)
         if self._parse_contains_section(func):

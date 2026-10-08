@@ -111,6 +111,7 @@ class Subroutine(ASTNode):
     is_elemental: bool = False
     is_pure: bool = False
     is_bind_c: bool = False           # BIND(C): C calling convention
+    bind_c_name: str = ""             # BIND(C, NAME='x'): the C linker symbol
     body_pos: int = -1  # Index in parent body (for ENTRY points)
 
     def __post_init__(self) -> None:
@@ -129,6 +130,7 @@ class Function(ASTNode):
     is_elemental: bool = False
     is_pure: bool = False
     is_bind_c: bool = False           # BIND(C): C calling convention
+    bind_c_name: str = ""             # BIND(C, NAME='x'): the C linker symbol
     result_name: str = ""  # Name from RESULT(result_name) clause
 
     def __post_init__(self) -> None:

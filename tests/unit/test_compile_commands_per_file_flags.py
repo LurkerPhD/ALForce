@@ -34,7 +34,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from src.compile_commands import parse_compile_commands  # noqa: E402
+from src.compile_commands import FileCompileFlags, parse_compile_commands  # noqa: E402
+from src.passes.infrastructure import PassContext, flags_for_file  # noqa: E402
 
 
 def _run(cmd, **kw):
@@ -178,3 +179,78 @@ def test_parser_sets_the_per_file_flag(tmp_path):
                       "-o", "u.o"],
     }]))
     assert parse_compile_commands(cc)[0].flags.finit_local_zero is True
+
+
+# ── an entry that says nothing must not shadow the corpus-wide flag ──
+#
+# ``flags_for_file`` documents its contract as "filling any unspecified
+# value from the global fallback".  For ``fno_automatic`` the global is a
+# REAL corpus declaration: MYSTRAN's config carries ``--fno-automatic`` in
+# ``pipeline_args``, while its protocol mentions the flag on 0 of its 3347
+# entries — so the per-file entry is the one that says nothing, and reading
+# it verbatim drops the corpus's own declaration and emits stack storage
+# where the accepted tree emits ``static``.  "The command never mentioned
+# the flag" and "the command explicitly turned it off" must therefore be
+# two different values (``fixed_format`` is already ``bool | None``).
+
+
+def _entry(**over) -> FileCompileFlags:
+    """A parsed per-file entry whose command mentioned neither boolean."""
+    base = {'compiler': 'gfortran', 'int_width': 4, 'real_width': 4}
+    base.update(over)
+    return FileCompileFlags.from_dict(base)
+
+
+def test_an_entry_that_says_nothing_falls_back_to_the_global_fno_automatic():
+    """The minimal reproduction: entry silent, global on ⇒ resolved on."""
+    ctx = PassContext.from_config({'saveall': True})
+    ctx.file_flags['f001'] = _entry()
+    got = flags_for_file(ctx, 'f001')
+    assert got.fno_automatic is True, (
+        "an entry whose compile line says nothing about -fno-automatic "
+        "shadowed the corpus-wide --fno-automatic and dropped it — the "
+        f"documented 'fill unspecified from the global fallback' contract "
+        f"was not honoured (ctx says {ctx.fno_automatic}, resolved "
+        f"{got.fno_automatic})")
+
+
+def test_an_entry_that_says_nothing_falls_back_to_the_global_finit_local_zero():
+    """Same contract, same code path, for -finit-local-zero."""
+    ctx = PassContext.from_config({'finit_local_zero': True})
+    ctx.file_flags['f001'] = _entry()
+    got = flags_for_file(ctx, 'f001')
+    assert got.finit_local_zero is True, (
+        "an entry whose compile line says nothing about -finit-local-zero "
+        f"shadowed the corpus-wide setting (ctx says "
+        f"{ctx.finit_local_zero}, resolved {got.finit_local_zero})")
+
+
+def test_an_unmentioned_flag_is_not_recorded_as_an_explicit_off():
+    """``as_dict`` → JSON → ``from_dict`` is the discover→step6 channel, so
+    "unspecified" has to survive it.  If it comes back as ``False`` the
+    merge downstream cannot tell it from a real ``-fautomatic``."""
+    written = json.loads(json.dumps(_entry().as_dict()))
+    back = FileCompileFlags.from_dict(written)
+    assert back.fno_automatic is None, (
+        "the manifest channel turned 'never mentioned' into an explicit "
+        f"off ({back.fno_automatic!r}); the fallback can no longer see it")
+    assert back.finit_local_zero is None
+
+
+def test_an_explicit_off_is_honoured_over_the_global(tmp_path):
+    """``-fautomatic`` means OFF, and must stay off when the corpus-wide
+    declaration is on — the fix must not turn every entry into "unstated"."""
+    (tmp_path / 'u.f90').write_text("      PROGRAM P\n      END\n")
+    cc = tmp_path / 'cc.json'
+    cc.write_text(json.dumps([{
+        "directory": str(tmp_path), "file": "u.f90",
+        "arguments": ["gfortran", "-c", "-fautomatic", "u.f90", "-o", "u.o"],
+    }]))
+    entry = parse_compile_commands(cc)[0].flags
+    assert entry.fno_automatic is False, (
+        "-fautomatic did not record an explicit off; it is indistinguishably "
+        "the same as an entry that never mentioned the pair")
+    ctx = PassContext.from_config({'saveall': True})
+    ctx.file_flags['f001'] = entry
+    assert flags_for_file(ctx, 'f001').fno_automatic is False, (
+        "an explicit -fautomatic was overridden by the global --fno-automatic")

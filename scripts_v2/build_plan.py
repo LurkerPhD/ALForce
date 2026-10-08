@@ -101,9 +101,24 @@ def protocol_tree(cfg: dict) -> Path | None:
 
     The one place a caller asks this, so the answer cannot differ between
     the reader of the protocol and the generator of a build from it.
+
+    Answered ABSOLUTELY — resolved against the config's own directory, the
+    way :func:`corpus_root` already resolves ``${CORPUS}``.  Both values
+    travel together and every committed config spells the two the same way,
+    so a relative one anchors to the config's directory and NOT to whatever
+    cwd the reader happened to have.  ``src/compile_commands.py`` anchors a
+    still-relative expansion to the PROTOCOL's parent, and the protocol sits
+    beside the corpus while the config sits at the repo root — measured, that
+    turned ``build_arpackng/origin_release`` into
+    ``benchmark/018-arpack-ng/build_arpackng/origin_release``: a path that
+    looks plausible and names nothing.
     """
-    return capture_tree(cfg) or (Path(cfg['tree_root'])
-                                 if cfg.get('tree_root') else None)
+    tree = (capture_tree(cfg) or (Path(cfg['tree_root'])
+                                  if cfg.get('tree_root') else None))
+    if tree is None:
+        return None
+    base = cfg.get('_config_dir')
+    return (base / tree) if (base and not tree.is_absolute()) else tree
 
 
 def corpus_root(cfg: dict) -> Path | None:

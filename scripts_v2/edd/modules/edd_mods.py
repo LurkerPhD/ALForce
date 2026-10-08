@@ -297,6 +297,59 @@ def edd_fix_f2c_failures(ctx) -> str:
 
 
 @register
+def edd_f2c_failures_are_fatal(ctx) -> str:
+    """STOP when the conversion could not translate a stem.
+
+    A stem with no ``.cpp`` is not a detail to carry forward — the build
+    names an object the conversion never produced, so every later stage
+    fails on a file that does not exist.  Measured on 016-json-fortran
+    (2026-10-08): the conversion left 18 of 59 files unconverted, the run
+    printed ``F2C COMPLETE`` (OK) and ``mode=allcpp: all 59 stems → PASS``,
+    and the failure surfaced as
+
+        ninja: error: '.../curr/cpp_candidates/src/json_kinds.cpp'
+        missing and no known rule to make it
+
+    — a BUILD_FAIL in a file the conversion never produced.  The author read
+    the F2C_FAIL count from the table on disk; the run never said it.
+
+    This runs AFTER ``edd_fix_f2c_failures`` (so ``--fix`` gets its chance at
+    every stem) and BEFORE ``edd_fix_build_failures`` / ``edd_load_state`` —
+    the load is what rewrites every stem to PASS in ``allcpp`` mode, which is
+    how the failure reached the build at all.  It applies in every mode: a
+    partial tree cannot be the full-C++ baseline either.
+
+    The marks are re-applied to the table before aborting.  ``f2c.run`` skips
+    the marking when the pipeline is already done, and the load would erase
+    them, so without this a rerun could see a clean table and proceed.
+    """
+    state = st.load_state(ctx.state_path)
+    failed = sorted(k for k, v in state.items() if v == st.STATE_F2C_FAIL)
+    if not failed:
+        return NEXT
+    errors = f2c_mod.parse_pipeline_errors(
+        f2c_mod.pipeline_log_path(ctx.cpp_candidates))
+    log.action(f"{len(failed)} stem(s) the conversion could not translate "
+               f"({st.color_status(st.STATE_F2C_FAIL)}) — stopping before the "
+               f"build, which can only fail on a missing translation unit:",
+               action=Action.ERROR)
+    for key in failed[:20]:
+        reason = errors.get(f2c_mod.failure_key(key), '') or '(no reason '
+        log.action(f"  {key}: {reason.strip().splitlines()[0][:160]}",
+                   action=Action.ERROR)
+    if len(failed) > 20:
+        log.action(f"  ... and {len(failed) - 20} more", action=Action.ERROR)
+    # Restore the marks: the load would erase them, and a later run must
+    # still see what this one could not convert.
+    live = st.load_state(ctx.state_path)
+    for key in failed:
+        live[key] = st.STATE_F2C_FAIL
+    ctx.stem_status = live
+    ctx.save()
+    return ABORT
+
+
+@register
 def edd_fix_build_failures(ctx) -> str:
     """Phase ② of the fix flow: repair the WHOLE TREE built as C++.
 
@@ -838,6 +891,12 @@ def edd_flow(ctx) -> list:
         #
         # ① F2C_FAIL — stems the conversion could not translate (no .cpp).
         'edd_fix_f2c_failures',
+            # A stem with no .cpp cannot reach the build: the build names an
+        # object the conversion never produced, so the failure would surface
+        # as a missing-file ninja error and be reported as BUILD_FAIL.  The
+        # gate runs after the fix flow above and before the build sweep and
+        # the state load (which rewrites every stem to PASS in allcpp mode).
+        'edd_f2c_failures_are_fatal',
         # ② BUILD_FAIL — the all-stems-C++ build's compile errors, repaired
         #    with full_cpp_sweep's own build→fix→rebuild loop.  It restores
         #    the conversion state before returning, so the load below reads

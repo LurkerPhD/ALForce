@@ -26,5 +26,7 @@
   "_value_flags": "A separate-element operand. `-I` and `-D` are spelled the same as gfortran's; `-module` takes the module directory, and it is handled as a module_dir below so it is not listed here.",
   "value_flags": ["-I", "-D", "-U", "-include", "-isystem"],
   "module_dir": ["-module", "-module:"],
-  "defines": ["-DF2C_COMPILER_IFORT", "-DF2C_ABI_IFORT"]
+  "defines": ["-DF2C_COMPILER_IFORT", "-DF2C_ABI_IFORT"],
+  "_openmp_flag": "The switch THIS driver spells for OpenMP. NOTE: `-qopenmp` also appears in the `drop` list above, and the two are NOT duplicates. `drop` is the SOURCE-side policy list -- it filters a flag OUT of a command that belongs to another compiler. This key is the flag that ENABLES OpenMP for this driver, and it is the one appended (to both sides, and to a link line) when a compiled source contains an OpenMP sentinel.",
+  "openmp_flag": "-qopenmp"
 }

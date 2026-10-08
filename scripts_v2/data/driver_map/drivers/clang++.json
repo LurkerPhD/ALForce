@@ -11,5 +11,7 @@
     "-fno-math-errno", "-fexceptions", "-fno-exceptions"
   ],
   "cpp_std": "-std=c++17",
-  "runtime_flags": ["-fno-strict-aliasing"]
+  "runtime_flags": ["-fno-strict-aliasing"],
+  "_openmp_flag": "The switch THIS driver spells for OpenMP; see drivers/gfortran.json.",
+  "openmp_flag": "-fopenmp"
 }

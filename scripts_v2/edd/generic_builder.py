@@ -23,11 +23,14 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Optional, Tuple
 
 # This module is BOTH the flow's builder and a standalone build CLI
 # (`rebuild_from_archive.py` calls it as a subprocess).  Run standalone its
@@ -144,6 +147,13 @@ class CorpusLayout:
     #: describing a build system's step rather than the build.
     overlay: tuple[tuple[str, str], ...] = ()
     cmake_generator: str = 'Ninja'
+    #: Does this corpus need OpenMP turned ON?  True when a unit the protocol
+    #: COMPILES contains an OpenMP sentinelled directive (see
+    #: ``builder_seam.openmp_sources``, the one place that answers it).  Both
+    #: sides then carry the flag — the Fortran the reference build compiles
+    #: and the converted C++ — because comparing a parallel build against a
+    #: serial one is not a comparison.
+    openmp: bool = False
 
     #: Where a RELATIVE protocol name resolves from.  The corpus config's own
     #: directory — the same base every other relative path in that file uses
@@ -205,7 +215,8 @@ class CorpusLayout:
             # the bug class this exists to close, and the protocol is the
             # only authority on which trees there are.
             capture_tree=str(self.capture_tree or ''),
-            protocol_path=str(self.protocol_path(self.protocol_fortran)))
+            protocol_path=str(self.protocol_path(self.protocol_fortran)),
+            openmp=bool(self.openmp))
 
 
 def _tail_key(text: str) -> str:
@@ -406,7 +417,25 @@ class GenericBuilder:
         cpp = self.layout.load_cpp()
         if not cpp.compilation:
             cpp = self._derive_cpp(build_dir, fortran)
+        # OpenMP is a fact about the SOURCES, so it is expressed once on each
+        # whole protocol — before they are merged — rather than per language:
+        # a flip's build must carry the flag whichever form a stem is in.
+        fortran = self._with_openmp(fortran)
+        cpp = self._with_openmp(cpp)
         merged = merge_variants(fortran, cpp)
+        # The MERGED protocol is what the flat generator replays, and nothing
+        # upstream validates it: `fortran.problems()` and `cpp.problems()`
+        # are each clean while their union is not, because a unit both sides
+        # spell is fine on each side alone and a duplicate object in the
+        # merge.  That is how 243 duplicated `.c.o` blocks (a unit already
+        # `language 'cpp'` that `to_cpp` carries through) reached the
+        # generated build and failed the LINK with `multiple definition`.
+        # The protocol states the rule; the flow must obey it, so refuse here
+        # rather than generate a build that cannot exist.
+        if merged.problems():
+            raise ProtocolError(
+                'the merged Fortran+C++ protocol is one this build cannot '
+                'replay:\n  ' + '\n  '.join(merged.problems()[:10]))
         # The layering is part of the flow's contract with the loop, and the
         # loop is not here to apply it: reconcile the state so a provider
         # whose consumers stay Fortran goes back to TODO, and say which.
@@ -605,11 +634,173 @@ class GenericBuilder:
                          self.layout.deployment(build_dir))
         return mapping.protocol
 
+    # ── OpenMP: a source fact turns the flag on, on BOTH sides ──
+    def _with_openmp(self, protocol: Protocol) -> Protocol:
+        """*protocol* with the OpenMP switch on every command it runs.
+
+        Applied to a WHOLE protocol — compiles AND link lines, both sides —
+        rather than to the converted commands alone, because the flag is not
+        a property of a language but of the build:
+
+        * a COMPILE command only sees the pragmas if it carries the flag,
+          and a LINK command only resolves them if it does — OpenMP's runtime
+          is ``libgomp``, which the switch is what puts on the link line
+          (``undefined reference to omp_get_thread_num_`` otherwise);
+        * the reference (pure-Fortran) build must carry it too, or the golden
+          is captured from a serial program and every parallel run differs
+          from it by thread scheduling alone.
+
+        Only a command whose driver is a COMPILER or LINKER is touched: an
+        archive line is driven by ``ar``, which has no such option, and the
+        spelling comes from the driver table rather than from a literal here.
+        A flag already present is not added twice — a corpus that carried
+        ``-fopenmp`` itself asked for the same thing once.
+        """
+        if not self.layout.openmp:
+            return protocol
+        from scripts_v2.protocol_variant import (cpp_driver, driver_family,
+                                                 openmp_flags_for)
+        src_flag, tgt_flag = openmp_flags_for(self.layout.driver_pair)
+        #: Which switch a command gets is decided by the driver that runs it:
+        #: the recorded Fortran commands keep the SOURCE compiler's, and the
+        #: derived C++ commands (and every link a converted unit takes part
+        #: in) get the TARGET's.  A pair whose two sides spell it differently
+        #: (``gfortran->icpc``) reaches the right one each.
+        cpp_cmd_driver = cpp_driver(self.layout.driver_pair)
+
+        def family(name: str) -> str:
+            """The driver TABLE a recorded command's token belongs to.
+
+            The recorded spelling is a full path with a target triple
+            (``x86_64-linux-gnu-gfortran-15``), which no table is keyed on.
+            Tried first as written — a versioned or prefixed spelling the
+            table already handles — then as each ``-``-separated component,
+            which is what finds the family inside a triple.  Empty means no
+            table recognises it, and such a token is not a driver.
+            """
+            base = Path(name).name
+            try:
+                return driver_family(base)['name']
+            except ProtocolError:
+                pass
+            for part in base.split('-'):
+                try:
+                    return driver_family(part)['name']
+                except ProtocolError:
+                    continue
+            return ''
+
+        #: The families that take an OpenMP switch.  `ar`, `ranlib`, `cmake`
+        #: and the shell's `:` are deliberately absent: an archive line is
+        #: not compiled, and `-fopenmp` there is an argument it cannot take.
+        _TOOLCHAINS = ('gfortran', 'ifort', 'g++', 'clang++', 'icpc', 'gcc',
+                       'c++')
+
+        def driver_token(command: str) -> Optional[Tuple[int, str]]:
+            """``(index, token)`` of the command's COMPILER/LINKER operand.
+
+            Not argv[0]: a recorded link line is a SHELL line — CMake writes
+            it as ``: && /path/gfortran -Wl,... -o out @objs`` and a make
+            build writes ``cd dir && gfortran ...`` — so the driver sits
+            after the line's own bookkeeping.  The FIRST token belonging to a
+            known toolchain is the one that runs, and the one whose spelling
+            the flag must follow.
+            """
+            try:
+                argv = shlex.split(command)
+            except ValueError:
+                return None
+            for i, tok in enumerate(argv):
+                if family(tok) in _TOOLCHAINS:
+                    return i, tok
+            return None
+
+        def add(command: str, flag: str) -> str:
+            """*command* with *flag* spliced in beside its driver.
+
+            SPLICED TEXTUALLY, never re-joined from the token list: the line
+            may contain shell operators (``&&``, ``;``) and quoted operands,
+            and ``shlex.join`` would re-quote ``&&`` into a literal argument,
+            silently turning a shell line into one that runs nothing.  The
+            insertion point is the driver token's own text, so every other
+            byte of the command survives as recorded.
+            """
+            if not command:
+                return command
+            if re.search(rf'(^|\s){re.escape(flag)}(\s|$)', command):
+                return command          # already asked for; once is enough
+            found = driver_token(command)
+            if found is None:
+                return command
+            _, token = found
+            match = re.search(rf'(?<![\'"]){re.escape(token)}(?![\'"])',
+                              command)
+            if match is None:
+                return command
+            return f'{command[:match.end()]} {flag}{command[match.end():]}'
+
+        def add_to_arguments(args: Tuple[str, ...],
+                             flag: str) -> Tuple[str, ...]:
+            """The same splice for a unit that spells its line as a VECTOR."""
+            if not args or flag in args:
+                return args
+            for i, tok in enumerate(args):
+                if family(tok) in _TOOLCHAINS:
+                    return (*args[:i + 1], flag, *args[i + 1:])
+            return args
+
+        compilation = []
+        for entry in protocol.compilation:
+            found = driver_token(entry.command_line())
+            if found is None:
+                compilation.append(entry)
+                continue
+            flag = (tgt_flag if family(found[1]) == cpp_cmd_driver
+                    else src_flag)
+            if entry.command:
+                compilation.append(replace(entry,
+                                           command=add(entry.command, flag)))
+            else:
+                compilation.append(replace(
+                    entry, arguments=add_to_arguments(entry.arguments, flag)))
+
+        products = []
+        for prod in protocol.products:
+            if driver_token(prod.command) is None:
+                products.append(prod)
+                continue
+            # A converted member means the link needs the C++ driver's
+            # runtime, so that is the switch its line gets; a pure-Fortran
+            # product keeps the source compiler's.
+            uses_cpp = any(self._stem_is_cpp(protocol, m)
+                           for m in (prod.stems or ()))
+            products.append(replace(prod,
+                                    command=add(prod.command,
+                                                tgt_flag if uses_cpp
+                                                else src_flag)))
+
+        return replace(protocol, compilation=compilation, products=products)
+
+    @staticmethod
+    def _stem_is_cpp(protocol: Protocol, stem: str) -> bool:
+        """Does this product's member *stem* build as C++ in this protocol?"""
+        return any(e.stem == stem and (e.language or '') == 'cpp'
+                   for e in protocol.compilation)
+
     # ── diagnostics ───────────────────────────────────────────
     def describe(self) -> dict:
         """What this builder will do, as data — for logs and for guards."""
         fortran = self.layout.load_fortran()
         cpp = self.layout.load_cpp()
+        # The protocol a BUILD is generated from is the MERGE of the two
+        # sides, so its problems are the ones that matter and the ones
+        # neither side reports: a unit both sides spell is clean on each
+        # alone and a duplicate object in the union.  Derived exactly as
+        # `_generate` derives it, so this cannot describe a different
+        # protocol from the one a build would replay.
+        merged = merge_variants(
+            fortran, cpp if cpp.compilation
+            else self._derive_cpp(self.layout.target_dir, fortran))
         return {
             'target_dir': str(self.layout.target_dir),
             'binary_name': self.BINARY_NAME,

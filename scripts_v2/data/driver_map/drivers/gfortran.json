@@ -23,5 +23,7 @@
   "module_dir": ["-J", "-fmoddir"],
   "_defines": "What the generated code requires of the compiler it came FROM. Driven by this side, because that is what the ABI macros describe.",
   "defines": ["-DF2C_COMPILER_GFORTRAN", "-DF2C_ABI_GFORTRAN",
-              "-DF2C_FC_GFORTRAN"]
+              "-DF2C_FC_GFORTRAN"],
+  "_openmp_flag": "The switch THIS driver spells for OpenMP. A SOURCE fact -- an OpenMP sentinelled directive in a unit the build COMPILES -- turns it on for the whole corpus, on BOTH sides, so the Fortran and the converted C++ builds stay like-for-like. It is a property of the driver, which is why it is declared here beside every other flag decision and never appended to a command line as a literal.",
+  "openmp_flag": "-fopenmp"
 }

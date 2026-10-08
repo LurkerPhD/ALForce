@@ -13,5 +13,7 @@
   "_cpp_std": "The runtime uses C++17 inline variables.",
   "cpp_std": "-std=c++17",
   "_runtime_flags": "Mandatory for the generated code: the void* ABI type-puns by design, so strict aliasing must be off.  Note what is deliberately NOT here: -fwrapv.  Fortran INTEGER wraps, and the arithmetic IF's test on a difference (`IF (a - b) n,z,p`) is the one construct where that matters, but it is handled in the emitted code instead (f2c::arith_if_neg/arith_if_zero compute the difference in the unsigned domain) rather than by asking every translation unit to declare signed overflow defined — a translate-wide flag, and one that costs ~21% on a BLAS-heavy deck by blocking the dot-product reduction's vectorization.  Same reasoning in tests/CMakeLists.txt.",
-  "runtime_flags": ["-fno-strict-aliasing"]
+  "runtime_flags": ["-fno-strict-aliasing"],
+  "_openmp_flag": "The switch THIS driver spells for OpenMP; see the same key in drivers/gfortran.json.  It is already in `keep` above, so a corpus that ALREADY carried -fopenmp has it forwarded by the ordinary flag mapping -- this key is what lets a corpus be GIVEN it because a compiled source contains an OpenMP sentinel.",
+  "openmp_flag": "-fopenmp"
 }

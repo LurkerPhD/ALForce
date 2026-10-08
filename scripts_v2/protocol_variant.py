@@ -190,6 +190,12 @@ def _pair(pair: str) -> dict:
         'runtime_flags': list(tgt['runtime_flags']),
         # The TARGET driver's name is what the rewritten command runs.
         'driver': tgt['name'],
+        #: The switch each side spells for OpenMP.  Read from BOTH tables
+        #: because the two drivers may disagree (gfortran/g++ say
+        #: ``-fopenmp``, ifort/icpc say ``-qopenmp``), and a command must
+        #: carry the spelling of the driver that will run it.
+        'openmp_src': src['openmp_flag'],
+        'openmp_tgt': tgt['openmp_flag'],
     }
     # The pair file may override a shared field (a target whose mandatory
     # set differs for one source); it may not invent one.
@@ -249,6 +255,15 @@ class Deployment:
     #: caller did not say, and placement falls back to *tree*/*corpus_root*
     #: — the pre-capture-tree behaviour, for a fixture with one flat root.
     protocol_path: str = ''
+    #: Does this corpus need OpenMP turned ON?
+    #:
+    #: A SOURCE fact, not a preference: it is True exactly when a unit the
+    #: build COMPILES contains an OpenMP sentinelled directive, so the
+    #: directive the source stated is actually in force.  Both sides get the
+    #: flag — the converted C++ AND the Fortran the reference build compiles —
+    #: because enabling it on one side only would compare a parallel build
+    #: against a serial one.
+    openmp: bool = False
 
     def __post_init__(self) -> None:
         if self.object_rule not in OBJECT_RULES:
@@ -313,6 +328,17 @@ class Mapping:
 
 # ── the mandatory flag set ────────────────────────────────────
 
+def openmp_flags_for(pair: str) -> tuple[str, str]:
+    """``(source_side, target_side)`` OpenMP switches for *pair*.
+
+    Both spellings come from the driver tables, so a pair whose two sides
+    disagree (``gfortran->icpc``) gets each side's own spelling rather than
+    one compiler's habit applied to another compiler's command line.
+    """
+    table = _pair(pair)
+    return table['openmp_src'], table['openmp_tgt']
+
+
 def cpp_flags_for(fortran_command: str, cfg: Deployment, table: dict) -> list[str]:
     """The flags EVERY converted translation unit of this corpus needs.
 
@@ -332,6 +358,13 @@ def cpp_flags_for(fortran_command: str, cfg: Deployment, table: dict) -> list[st
               # callee's `<dir>/<stem>.h` resolve against the directories
               # this mapping just named.
               f'-I{cfg.runtime_include}', f'-I{cfg.cpp_root}']
+    if cfg.openmp:
+        # DERIVED, not chosen: a unit the build compiles contains an OpenMP
+        # sentinel, so the directive has to be in force for the converted
+        # code too.  Appended to the mandatory set (and not to policy) for
+        # the same reason `-std=` is: it is what the generated code requires,
+        # which a corpus cannot decline.
+        flags.append(table['openmp_tgt'])
     # The TARGET's optimization level, in place of whatever level the source
     # command carried (see `_split_flags`, which drops the source's).  Looked
     # up from the level the unit ACTUALLY had, so a unit that declared none

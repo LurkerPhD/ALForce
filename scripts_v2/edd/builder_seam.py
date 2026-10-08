@@ -17,10 +17,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from alcorpora.private_protocol import Protocol, expand_tree
+
 from alcorpora.verify import log
 from alcorpora.verify.log import Action
 
-__all__ = ['builder_for', 'declares_protocol', 'layout_from_config']
+__all__ = ['builder_for', 'declares_protocol', 'layout_from_config',
+           'openmp_sources']
 
 
 def declares_protocol(cfg: dict | None) -> bool:
@@ -30,6 +33,67 @@ def declares_protocol(cfg: dict | None) -> bool:
     than at each call site so the answer is one answer.
     """
     return bool((cfg or {}).get('protocol'))
+
+
+def openmp_sources(cfg: dict) -> list[str]:
+    """The COMPILED sources of this corpus that carry an OpenMP sentinel.
+
+    The user's rule is "once an OpenMP statement is recognised in the source
+    code, give the whole corpus the OpenMP flags".  This answers the first
+    half of it, as a fact about the corpus rather than a judgement: a unit is
+    listed iff the build COMPILES it and its text contains a directive
+    introduced by one of the OpenMP sentinels (F2018 6.2).
+
+    **The scope is the compile list, never the corpus tree.**  A corpus
+    ships sources it does not build — MYSTRAN carries
+    ``submodules/superlu/FORTRAN/test_omp.F``, which contains four OpenMP
+    directives and appears in NO compile entry.  A tree-wide search finds it,
+    turns OpenMP on, and the corpus's flags change for a file the build never
+    reads.  Measured on the shipped corpora (hits that ARE compiled):
+    013-MYSTRAN 4, 014-lapack 10, 017-toml-f 1, 020-test-drive 1, and
+    012 / 015 / 016 / 018 none — so a tree-wide scan would silently change
+    at least 013's flags through a file its build never compiles.
+
+    An unreadable or absent source is simply not a hit — a file the build
+    lists but that cannot be read cannot be shown to need the flag, and the
+    protocol resolves its paths against the tree the build reads.
+    """
+    from scripts_v2.build_plan import protocol_tree, corpus_root
+    from src.lexer.lexer import is_omp_directive
+
+    declared = cfg.get('protocol')
+    if not declared:
+        return []
+    if isinstance(declared, str):
+        declared = {'fortran': declared}
+    path = Path(declared.get('fortran') or '')
+    if not path.is_absolute():
+        base = Path(cfg.get('_config_dir') or cfg.get('_repo_root')
+                    or Path(__file__).resolve().parents[2])
+        path = base / path
+    if not path.is_file():
+        return []
+
+    tree = protocol_tree(cfg)
+    corpus = corpus_root(cfg)
+    hits: list[str] = []
+    for entry in Protocol.load(path).compilation:
+        spelled = entry.file
+        if not spelled:
+            continue
+        try:
+            resolved = (expand_tree(spelled, str(tree),
+                                    corpus=str(corpus) if corpus else None)
+                        if '$' in spelled else spelled)
+        except (KeyError, ValueError):
+            continue
+        try:
+            text = Path(resolved).read_text(errors='replace')
+        except OSError:
+            continue
+        if any(is_omp_directive(line) for line in text.splitlines()):
+            hits.append(spelled)
+    return sorted(hits)
 
 
 def layout_from_config(cfg: dict, *, target_dir: Path,
@@ -126,6 +190,10 @@ def layout_from_config(cfg: dict, *, target_dir: Path,
         extra_fflags=cfg.get('extra_fflags', ''),
         cmake_generator=cfg.get('cmake_generator', 'Ninja'),
         overlay=tuple(tuple(x) for x in cfg.get('overlay', ())),
+        # A SOURCE fact decides this, not a config key: there is no
+        # `openmp` to declare, because whether the corpus needs the flags is
+        # answered by what its build compiles (see `openmp_sources`).
+        openmp=bool(openmp_sources(cfg)),
     )
 
 

@@ -32,6 +32,42 @@ def bound_target(binding: Any, node: Any) -> str:
             getattr(node, 'bound_target', '') or '')
 
 
+def register_binding(table: Dict[str, Any], binding: Any) -> None:
+    """Record *binding* in a type's binding table *table* under its name.
+
+    ``table`` is ``{binding_name: CppStructBinding}`` for ONE type.  A type
+    has exactly one binding per name (F2018 R447/C745), but the same name can
+    be declared once per conditional branch, and every branch is kept (a
+    branch's declaration is a complete one for the build that takes it — the
+    same reading ``step2_preproc`` documents for the emitted text).  A
+    repeated name therefore ACCUMULATES its specifics rather than replacing
+    the earlier declaration: that is how both reference compilers read a
+    repeated ``generic :: g => ...`` (measured on gfortran and ifort), and it
+    is the only reading under which each branch declaration is individually
+    correct — see ``gap_duplicate_generic_binding``.
+
+    One traversal for one fact: the type-resolution pass and the lowering both
+    need this table and must not answer it differently (AGENTS §8), so they
+    share this function rather than each folding the bindings their own way.
+    """
+    name = (getattr(binding, 'name', '') or '').lower()
+    prev = table.get(name)
+    if prev is None:
+        table[name] = binding
+        return
+    merged = list(getattr(prev, 'generics', None) or [])
+    for g in (getattr(binding, 'generics', None) or []):
+        if g not in merged:
+            merged.append(g)
+    prev.generics = merged
+    # A ``procedure`` binding of the same name keeps the LAST declaration's
+    # target, which is what the previous last-wins fold produced; only the
+    # generic list is unioned, because a repeated generic declaration is the
+    # only repeated form the branch-kept sources actually produce.
+    if getattr(binding, 'target', ''):
+        prev.target = binding.target
+
+
 def select_generic_target(binding: Any, struct_bindings: Dict[str, Any],
                           actual_types: List[Optional[Any]],
                           callee_signatures: Dict[str, Any]) -> Optional[str]:

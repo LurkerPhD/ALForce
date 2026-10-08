@@ -57,6 +57,7 @@ from src.lowering.unit_hir import (
     unit_trailing_return as _unit_trailing_return,
     finalize_params as _finalize_params,
 )
+from src.hir.bindings import register_binding
 from src.hir.entries import entry_names_of
 from src.hir.struct_ctor import struct_type_map as _struct_type_map
 from src.abi.names import F2C_INTEGER_CTOR
@@ -508,7 +509,7 @@ def _build_struct_bindings(ctx_pass: PassContext) -> Dict[str, Dict[str, Any]]:
     for file_defs in sd_dict.values():
         for sd in file_defs:
             for b in getattr(sd, 'bindings', None) or []:
-                result.setdefault(sd.name, {})[b.name] = b
+                register_binding(result.setdefault(sd.name, {}), b)
     return result
 
 

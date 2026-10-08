@@ -37,7 +37,7 @@ from src.hir.nodes import (
     HirImpliedDo, HirArrayConstructor, HirUnit, HirSymbol, HirCall,
 )
 from src.hir.params import collect_unit_param_decls
-from src.hir.bindings import select_generic_target
+from src.hir.bindings import register_binding, select_generic_target
 from src.hir.type_identity import literal_cpp_type
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
@@ -217,11 +217,11 @@ class ExprTypeResolutionPass(Pass):
         for file_defs in (ctx.struct_defs or {}).values():
             for sd in file_defs:
                 for b in getattr(sd, 'bindings', None) or []:
-                    result.setdefault(sd.name.lower(), {})[b.name.lower()] = b
+                    register_binding(result.setdefault(sd.name.lower(), {}), b)
         for file_defs in (ctx.external_struct_defs or {}).values():
             for sd in file_defs:
                 for b in getattr(sd, 'bindings', None) or []:
-                    result.setdefault(sd.name.lower(), {})[b.name.lower()] = b
+                    register_binding(result.setdefault(sd.name.lower(), {}), b)
         return result
 
     # ── Unit / statement walk ────────────────────────────────────

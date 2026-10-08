@@ -301,10 +301,26 @@ def _validate_unit(hu: HirUnit) -> List[Diagnostic]:
                     diags.append(_diag("H005", "Cray POINTER statement with "
                                               "missing pointee name"))
 
-    # ── PURE procedures must not contain I/O statements (F90 12.6) ──
+    # ── PURE procedures must not contain I/O statements ──
+    #
+    # F2018 15.7.1 forbids, in a PURE procedure, a READ/WRITE whose io-unit is
+    # an external-file-unit or ``*`` — an INTERNAL file is the one form it
+    # leaves allowed.  Both reference compilers read the rule exactly that
+    # way: they accept ``write(s,'(I0)') n`` (CHARACTER ``s``) and reject
+    # ``write(6,*) n`` with "IO UNIT ... must be an internal file in a PURE
+    # procedure" / "A PURE procedure must not contain a read-stmt or
+    # write-stmt whose io-unit is an external-file-unit or *".  016's
+    # json_string_utilities.F90 writes its entire integer/real-to-string
+    # layer that way (``pure subroutine integer_to_string``).
+    #
+    # ``internal_file`` is the authority for which form this is: the parser
+    # records the CHARACTER variable there and leaves it None for a unit
+    # number, ``*``, and PRINT (which is ``WRITE(*,*)`` spelled without a
+    # unit) — so this asks the same question the compilers ask, instead of
+    # treating every I/O statement alike.
     if hu.is_pure:
         for stmt in hu.body:
-            if isinstance(stmt, HirIoStmt):
+            if isinstance(stmt, HirIoStmt) and not stmt.internal_file:
                 diags.append(_diag(
                     "H006", f"PURE procedure '{hu.name}' contains I/O "
                             f"statement ({stmt.io_type})"))

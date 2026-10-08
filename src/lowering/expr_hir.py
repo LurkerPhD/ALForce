@@ -52,6 +52,7 @@ from src.abi.names import (int_cast_type_name, real_cast_type_name,
                            default_real_type_name, F2C_REAL_CTOR,
                            F2C_INTEGER_CTOR)
 from src.hir.dim_expr import dim_bound_to_str, cpp_name_of
+from src.hir.bindings import bound_target
 from src.hir.owning import descriptor_element_type as _descriptor_element_type
 from src.symbol_table import ScopedSymbolTable
 from src.hir.const_expr import eval_kind_constant
@@ -4779,12 +4780,14 @@ def _bound_call_expr(binding: Any, expr: Any,
     the member is a binding (the parser records ``o%name(a)`` as a member
     reference with a subscript list, exactly as it records ``o%arr(i)``);
     a range pair can never be an actual argument, so it is dropped rather
-    than guessed as one.
+    than guessed as one.  The procedure called is the binding's own target,
+    or — for a GENERIC binding — the specific the resolution pass selected
+    from these same actuals and recorded on the node (``bound_target``).
     """
     from src.hir.nodes import HirExpr as _HirExpr
     actuals = [i for i in (expr.indices or []) if isinstance(i, _HirExpr)]
     args = _bound_call_args(binding, expr.target, actuals, ctx)
-    return _lower_user_call(binding.target, args, ctx)
+    return _lower_user_call(bound_target(binding, expr), args, ctx)
 
 
 def _lower_member_access(expr: HirMemberAccess,
@@ -4795,7 +4798,7 @@ def _lower_member_access(expr: HirMemberAccess,
     # access at all (the name is not a struct field).  Resolve it against the
     # declared type's binding table before anything else looks at the member.
     _bound = _type_bound_binding(expr, ctx)
-    if _bound is not None and _bound.target:
+    if _bound is not None and bound_target(_bound, expr):
         return _bound_call_expr(_bound, expr, ctx)
     target = lower_expr(expr.target, ctx)
     if target is None:

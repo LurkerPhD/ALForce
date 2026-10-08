@@ -1128,6 +1128,13 @@ class HirMemberAccess(HirExpr):
     # the symbol table together; the lowering side reads the flag instead of
     # judging the lowered expression's rendered text.
     via_pointer: bool = False
+    # The procedure this reference calls when the member is a GENERIC
+    # type-bound binding (``o%gen(x)`` with ``GENERIC :: gen => s1, s2``):
+    # the specific whose dummies match the ACTUALS, selected once by
+    # ExprTypeResolutionPass (``src/hir/bindings.py``) so the lowering cannot
+    # resolve it to a different one.  Empty for a non-generic binding, whose
+    # own ``target`` already names the procedure.
+    bound_target: str = ""
 
 
 @dataclass

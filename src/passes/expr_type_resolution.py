@@ -34,9 +34,10 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import (
     HirExpr, HirLiteral, HirVariable, HirArrayRef, HirSubstringRef,
     HirBinaryOp, HirUnaryOp, HirFunctionCall, HirMemberAccess,
-    HirImpliedDo, HirArrayConstructor, HirUnit, HirSymbol,
+    HirImpliedDo, HirArrayConstructor, HirUnit, HirSymbol, HirCall,
 )
 from src.hir.params import collect_unit_param_decls
+from src.hir.bindings import select_generic_target
 from src.hir.type_identity import literal_cpp_type
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
@@ -245,6 +246,8 @@ class ExprTypeResolutionPass(Pass):
 
     def _walk(self, node: object) -> None:
         """Recursively resolve every HirExpr in a statement tree."""
+        if isinstance(node, HirCall):
+            self._resolve_designator(node)
         if isinstance(node, HirExpr):
             if node.cpp_type is None:
                 node.cpp_type = self._resolve_expr(node)
@@ -260,6 +263,22 @@ class ExprTypeResolutionPass(Pass):
                         self._walk(v)
             elif _cached_fields(type(val)):
                 self._walk(val)
+
+    def _resolve_designator(self, call: HirCall) -> None:
+        """Type the procedure designator of a type-bound CALL.
+
+        ``CALL o%gen(a)`` parses as a HirCall whose ``called_via`` is the
+        member access ``o%gen`` — the ACTUAL arguments ride on the CALL,
+        while the designator node carries no ``indices`` at all.  A GENERIC
+        binding dispatches on those actuals (F2018 15.5.2.4), so the
+        designator can only be resolved from here, where both are in hand.
+        Resolved before the descent below, so the designator is not left to
+        be resolved a second time without its actuals.
+        """
+        via = getattr(call, 'called_via', None)
+        if isinstance(via, HirMemberAccess) and via.cpp_type is None:
+            via.cpp_type = self._member_type(
+                via, [a.expr for a in (getattr(call, 'args', None) or [])])
 
     def _note_descriptor_reach(self, node: object) -> None:
         """Record that *node* reaches a member THROUGH a descriptor.
@@ -732,7 +751,8 @@ class ExprTypeResolutionPass(Pass):
                     return True
         return False
 
-    def _member_type(self, expr: HirMemberAccess) -> Optional[CppType]:
+    def _member_type(self, expr: HirMemberAccess,
+                     actuals: Optional[List[Any]] = None) -> Optional[CppType]:
         sname = self._resolve_struct_name(expr.target)
         if sname is None:
             return None
@@ -748,21 +768,34 @@ class ExprTypeResolutionPass(Pass):
         binding = self._struct_bindings.get(sname, {}).get(member)
         if binding is None:
             return None
-        return self._binding_result_type(binding)
+        target = (getattr(binding, 'target', '') or '')
+        if not target:
+            # A GENERIC binding names no single procedure: the reference
+            # calls the specific whose dummies have the ACTUALS' types
+            # (F2018 15.5.2.4).  The answer is recorded on the node, because
+            # the lowering emits the call to it and must not re-decide.
+            target = select_generic_target(
+                binding, self._struct_bindings.get(sname, {}),
+                [self._resolve(a) for a in actuals] if actuals is not None
+                else [self._resolve(i) for i in (expr.indices or [])
+                      if isinstance(i, HirExpr)],
+                self._ctx.callee_signatures) or ''
+            expr.bound_target = target
+        return self._binding_result_type(target)
 
-    def _binding_result_type(self, binding: Any) -> Optional[CppType]:
-        """Type of a reference to the type-bound procedure *binding*.
+    def _binding_result_type(self, target: str) -> Optional[CppType]:
+        """Type of a reference to the type-bound procedure named *target*.
 
         A binding designates the procedure it is bound to, so the type of a
         reference to it is that procedure's result type — read from
         ``callee_signatures``, the same authority ``_call_type`` uses for an
         ordinary call.  A SUBROUTINE result is void, and reports the void
         CppType rather than None: the reference IS resolved, and None would
-        tell the H008 gate the opposite.  A binding whose target is not a
-        known procedure (a generic binding, or a target this conversion has
-        no signature for) stays None, so H008 keeps reporting it.
+        tell the H008 gate the opposite.  A reference whose procedure is not
+        known (an unresolvable generic binding — see
+        ``select_generic_target`` — or a target this conversion has no
+        signature for) stays None, so H008 keeps reporting it.
         """
-        target = (getattr(binding, 'target', '') or '')
         if not target:
             return None
         sig = (self._ctx.callee_signatures or {}).get(target)

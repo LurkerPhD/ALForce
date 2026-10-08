@@ -358,9 +358,10 @@ class TypeDeclPass(Pass):
             ]
             result.append(CppStructDef(
                 name=stmt.name, members=members,
-                bindings=[CppStructBinding(name=b.name, target=b.target,
-                                           nopass=b.nopass)
-                          for b in getattr(stmt, 'bindings', [])]))
+                bindings=[CppStructBinding(
+                    name=b.name, target=b.target, nopass=b.nopass,
+                    generics=list(getattr(b, 'generics', []) or []))
+                    for b in getattr(stmt, 'bindings', [])]))
 
         for child in getattr(hu, 'contains', []):
             result.extend(self._collect_hir_structs(child, flags,

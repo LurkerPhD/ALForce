@@ -26,6 +26,7 @@ from src.hir.nodes import (
     HirCall, HirCallArg, HirExpr, HirParam, HirSubstringRef,
     HirVariable, HirVariable as _HirVar,
 )
+from src.hir.bindings import bound_target
 from src.lowering.expr_hir import (lower_expr, LowerContext, resolve_rename,
                                    module_proc_owner, _type_bound_binding)
 from src.abi.call_lowering import wrap_call_arg
@@ -467,27 +468,28 @@ def _lower_component_call(stmt: HirCall,
     return [call_stmt]
 
 
-def _bound_call_stmt(stmt: HirCall, binding: Any,
+def _bound_call_stmt(stmt: HirCall, target: str, nopass: bool,
                      ctx: LowerContext) -> HirCall:
     """Rewrite ``CALL o%name(args)`` as a direct call of the bound procedure.
 
-    The name becomes the bound procedure and the object is inserted as the
-    callee's first dummy — the passed-object argument (F2018 R447); a NOPASS
-    binding injects nothing.  The keyword-argument indices are positions
-    among the ACTUAL arguments, so they shift by the same insertion offset —
-    otherwise a keyword would name the wrong slot once the object is
-    prepended.
+    ``target`` is the bound procedure (for a GENERIC binding, the specific
+    the resolution pass selected from these actuals — it recorded it on the
+    designator) and the object is inserted as the callee's first dummy — the
+    passed-object argument (F2018 R447); a NOPASS binding injects nothing.
+    The keyword-argument indices are positions among the ACTUAL arguments,
+    so they shift by the same insertion offset — otherwise a keyword would
+    name the wrong slot once the object is prepended.
     """
     import dataclasses
     obj = getattr(stmt.called_via, 'target', None)
     args = list(stmt.args)
     shift = 0
-    if not getattr(binding, 'nopass', False):
+    if not nopass:
         args.insert(0, HirCallArg(expr=obj))
         shift = 1
     kw = [(n, i + shift)
           for (n, i) in (getattr(stmt, 'keyword_args', None) or [])]
-    return dataclasses.replace(stmt, name=binding.target, args=args,
+    return dataclasses.replace(stmt, name=target, args=args,
                                called_via=None, keyword_args=kw)
 
 
@@ -634,8 +636,10 @@ def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]
         # procedure it is bound to with ``o`` as the passed-object argument.
         # Only a name that is NOT a binding is a component.
         binding = _type_bound_binding(via, ctx)
-        if binding is not None and binding.target:
-            stmt = _bound_call_stmt(stmt, binding, ctx)
+        target = bound_target(binding, via) if binding is not None else ''
+        if target:
+            stmt = _bound_call_stmt(stmt, target,
+                                    getattr(binding, 'nopass', False), ctx)
         else:
             return _lower_component_call(stmt, ctx)
 

@@ -40,10 +40,17 @@ class CppStructBinding:
     ``name`` is the binding name written after ``%``; ``target`` the
     procedure it dispatches to; ``nopass`` True when the binding is declared
     NOPASS (so no passed-object argument is injected).
+
+    A GENERIC binding (``GENERIC :: name => s1, s2``) names no single
+    procedure, so its ``target`` is empty and ``generics`` holds the specific
+    binding names in declaration order (F2018 R751).  Which of them a
+    reference dispatches to is decided by the actual arguments, in the
+    resolution layer — this node only carries the declaration.
     """
     name: str = ""
     target: str = ""
     nopass: bool = False
+    generics: List[str] = field(default_factory=list)
 
 
 @dataclass

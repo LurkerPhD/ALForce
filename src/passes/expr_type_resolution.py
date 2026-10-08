@@ -435,8 +435,29 @@ class ExprTypeResolutionPass(Pass):
                 return self._param_type(low)
             # USE, INTRINSIC-module named constant (IEEE_QUIET_NAN, ...).
             from src.intrinsics import (
-                intrinsic_module_constant_ref, intrinsic_module_kind,
+                intrinsic_module_constant_ref, intrinsic_module_constant_value,
+                intrinsic_module_kind,
             )
+            _cv = intrinsic_module_constant_value(name)
+            if _cv is not None:
+                # A constant whose VALUE the standard fixes (IOSTAT_END,
+                # C_NULL_CHAR).  Its Fortran type is stated BY the entity
+                # table, beside the value — so this reads the authority
+                # instead of inferring a type from the name.
+                if _cv[0] == "CHARACTER":
+                    return CppStringType(length=1)
+                return CppFundamentalType(F2C_INTEGER_CTOR,
+                                          self._ctx.int_width)
+            from src.intrinsics import intrinsic_module_kind_array
+            _ka = intrinsic_module_kind_array(name)
+            if _ka is not None:
+                # A kind ARRAY is an array of INTEGER kind values (F2018
+                # 16.10.2), so its type is that array — required because the
+                # name is a whole-array REFERENCE (``size(logical_kinds)``).
+                return CppArrayType(
+                    element_type=CppFundamentalType(F2C_INTEGER_CTOR,
+                                                    self._ctx.int_width),
+                    extents=[str(len(_ka))])
             if intrinsic_module_constant_ref(name):
                 return CppFundamentalType(F2C_REAL_CTOR,
                                           self._ctx.real_width)

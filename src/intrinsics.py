@@ -688,6 +688,31 @@ INTRINSIC_MODULE_CONSTANTS = {
     },
 }
 
+# Intrinsic-module named constants whose C++ form is a LITERAL VALUE rather
+# than a runtime reference.  The standard fixes these values, so the literal
+# is the value itself — not a proxy that merely agrees with it:
+#   * IOSTAT_END / IOSTAT_EOR are the I/O status codes the standard requires
+#     the processor to report for end-of-file / end-of-record (F2018
+#     12.11.5), and the runtime's READ assigns exactly -1 / -2 (io.h
+#     ``iostat_ptr.assign(-1)``; the same values gfortran and ifort use).
+#   * C_NULL_CHAR is the C null character (F2018 18.2), i.e. a CHARACTER of
+#     length 1 whose only character has code 0.
+#: Each entry is ``(fortran_type, cpp_literal)`` — the Fortran type the
+#: standard gives the constant, and the C++ expression that IS its value.
+#: Carrying the type beside the value keeps one authority for both: the type
+#: resolution reads the first element, the lowering emits the second, and
+#: neither re-derives the other from the NAME (which would be a second,
+#: drift-prone statement of the same standard rule).
+INTRINSIC_MODULE_CONSTANT_VALUES = {
+    "ISO_FORTRAN_ENV": {
+        "IOSTAT_END": ("INTEGER", "-1"),
+        "IOSTAT_EOR": ("INTEGER", "-2"),
+    },
+    "ISO_C_BINDING": {
+        "C_NULL_CHAR": ("CHARACTER", "'\\0'"),
+    },
+}
+
 INTRINSIC_MODULE_KINDS = {
     "ISO_FORTRAN_ENV": {
         "REAL32": 4, "REAL64": 8, "REAL128": 16,
@@ -705,8 +730,41 @@ INTRINSIC_MODULE_KINDS = {
         "C_BOOL": 1, "C_CHAR": 1,
         "C_FLOAT": 4, "C_DOUBLE": 8,
         "C_FLOAT_COMPLEX": 4, "C_DOUBLE_COMPLEX": 8,
+        # C_LONG_DOUBLE is ``long double``.  Its KIND number is processor
+        # dependent (gfortran reports 10, ifort 16) but both spell the SAME
+        # x86-64 object: an 80-bit extended value held in 16 bytes, which is
+        # what C's ``long double`` is on this target.  16 is therefore the
+        # storage size the C++ side must use, and the one f2c_r16 names —
+        # the same rule the runtime's f2c_r8/f2c_r16 aliases encode.
+        "C_LONG_DOUBLE": 16,
     },
 }
+
+# Intrinsic-module named constants that are ARRAYS of kind values.  The
+# standard defines these as "the kind values of the types the processor
+# supports" (F2018 16.10.2), so their length AND their elements are the same
+# fixed fact — this processor's kind set, which is exactly what
+# src/type_mapping.py already maps (INTEGER 1/2/4/8, REAL 4/8/16,
+# LOGICAL 4, CHARACTER 1).  json-fortran derives its default LOGICAL kind
+# from one of them: ``logical_kinds(min(3, size(logical_kinds)))``.
+INTRINSIC_MODULE_KIND_ARRAYS = {
+    "ISO_FORTRAN_ENV": {
+        "INTEGER_KINDS":   [1, 2, 4, 8],
+        "REAL_KINDS":      [4, 8, 16],
+        "LOGICAL_KINDS":   [1, 2, 4, 8],
+        "CHARACTER_KINDS": [1],
+    },
+}
+
+
+def intrinsic_module_kind_array(fortran_name: str) -> Optional[list]:
+    """The kind values of an ISO_FORTRAN_ENV kind ARRAY, or ``None``."""
+    for arrays in INTRINSIC_MODULE_KIND_ARRAYS.values():
+        vals = arrays.get(fortran_name.upper())
+        if vals is not None:
+            return vals
+    return None
+
 
 INTRINSIC_MODULE_NAMES: frozenset = frozenset().union(
     INTRINSIC_MODULE_CONSTANTS.keys(),
@@ -724,6 +782,24 @@ def intrinsic_module_constant_ref(fortran_name: str) -> Optional[str]:
         ref = entities.get(fortran_name.upper())
         if ref is not None:
             return ref
+    return None
+
+
+def intrinsic_module_constant_value(
+        fortran_name: str) -> Optional[tuple]:
+    """``(fortran_type, cpp_literal)`` for an intrinsic-module constant.
+
+    The counterpart of :func:`intrinsic_module_constant_ref` for the
+    constants whose C++ form is a value rather than a runtime reference
+    (``IOSTAT_END`` / ``C_NULL_CHAR`` — see
+    :data:`INTRINSIC_MODULE_CONSTANT_VALUES`).  The literal is returned as
+    written: it is a complete C++ expression (``-1``, ``'\\0'``), so a
+    caller emits it verbatim and must not run it through a mangler.
+    """
+    for entities in INTRINSIC_MODULE_CONSTANT_VALUES.values():
+        entry = entities.get(fortran_name.upper())
+        if entry is not None:
+            return entry
     return None
 
 
@@ -752,7 +828,9 @@ def intrinsic_module_entity(fortran_name: str) -> bool:
     ``USE ISO_C_BINDING, ONLY: C_INT``).
     """
     return (intrinsic_module_kind(fortran_name) is not None
-            or intrinsic_module_constant_ref(fortran_name) is not None)
+            or intrinsic_module_constant_ref(fortran_name) is not None
+            or intrinsic_module_constant_value(fortran_name) is not None
+            or intrinsic_module_kind_array(fortran_name) is not None)
 
 
 def complex_ctor_for_kind(width: int) -> str:

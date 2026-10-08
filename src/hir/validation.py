@@ -225,14 +225,14 @@ def _lookup_in_hosts(symbols: ScopedSymbolTable, low: str,
 
 
 def _is_intrinsic_module_constant(name: str) -> bool:
-    from src.intrinsics import (
-        intrinsic_module_constant_ref, intrinsic_module_kind,
-    )
-    # Both the named constants (C_NULL_PTR, ERROR_UNIT) and the kind
-    # selectors (C_INT, INT64) are intrinsic-module entities, not variables —
-    # either resolves from the intrinsic tables.
-    return (intrinsic_module_constant_ref(name) is not None
-            or intrinsic_module_kind(name) is not None)
+    from src.intrinsics import intrinsic_module_entity
+    # The named constants (C_NULL_PTR, ERROR_UNIT, IOSTAT_END, C_NULL_CHAR)
+    # and the kind selectors (C_INT, INT64) are intrinsic-module entities,
+    # not variables.  The question "is this name an intrinsic-module entity?"
+    # has ONE answer, and it lives in the intrinsic tables — re-deriving it
+    # here from whichever subsets this gate happens to know would drift from
+    # the lowering the first time a table gained an entry.
+    return intrinsic_module_entity(name)
 
 
 def _iter_var_refs(node: Any) -> Iterator[HirExpr]:

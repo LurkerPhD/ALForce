@@ -1280,6 +1280,13 @@ def _lower_variable(expr: HirVariable, ctx: LowerContext) -> CppExpression:
     # (src/intrinsics.py), never from the symbol table (they are not declared
     # in Fortran source) and never from external-module linkage (no native
     # symbol exists).
+    # ...and the ones whose C++ form is the VALUE itself (IOSTAT_END = -1,
+    # C_NULL_CHAR = '\\0'): emitted as the literal the entity table states,
+    # never through safe_ident — a literal is not an identifier.
+    from src.intrinsics import intrinsic_module_constant_value as _imcv
+    _c_val = _imcv(name)
+    if _c_val is not None:
+        return CppLiteral(value=_c_val[1])
     c_ref = intrinsic_module_constant_ref(name)
     if c_ref is not None:
         # Pure C++ literal values (e.g. ISO_C_BINDING C_NULL_PTR → nullptr)

@@ -61,6 +61,41 @@ def eval_kind_constant(expr: Optional[HirExpr],
             return left // right if right != 0 else None
         return None
     if isinstance(expr, HirFunctionCall):
+        # An ISO_FORTRAN_ENV kind ARRAY (F2018 16.10.2): ``LOGICAL_KINDS(i)``
+        # is its i-th kind value and ``SIZE(LOGICAL_KINDS)`` its length —
+        # both fixed by the processor's kind set, which the intrinsic table
+        # states.  json-fortran derives its default LOGICAL kind this way
+        # (``logical_kinds(min(3,size(logical_kinds)))``); without the fold
+        # the PARAMETER carried no value and every ``logical(LK)`` silently
+        # took the default width.
+        from src.intrinsics import intrinsic_module_kind_array
+        _arr = intrinsic_module_kind_array(expr.name or "")
+        if _arr is not None and expr.args:
+            idx = eval_kind_constant(getattr(expr.args[0], "expr", None),
+                                     gs, seen)
+            if idx is not None and 1 <= idx <= len(_arr):
+                return _arr[idx - 1]
+            return None
+        if (expr.name or "").upper() in ("MIN", "MAX") and expr.args:
+            # MIN/MAX of constant integers are constant expressions
+            # (F2018 16.9.116 / 16.9.119 are allowed in one), and they are
+            # how an index into a kind array is bounded:
+            # ``logical_kinds(min(3, size(logical_kinds)))``.  Without the
+            # fold the index is unknown, so the whole kind expression is —
+            # and the declaration silently kept the default width.
+            _vals = [eval_kind_constant(getattr(a, "expr", None), gs, seen)
+                     for a in expr.args]
+            if any(v is None for v in _vals):
+                return None
+            _ints = [v for v in _vals if v is not None]
+            return (min(_ints) if (expr.name or "").upper() == "MIN"
+                    else max(_ints))
+        if (expr.name or "").lower() == "size" and len(expr.args) == 1:
+            _arg = getattr(expr.args[0], "expr", None)
+            if isinstance(_arg, HirVariable):
+                _a = intrinsic_module_kind_array(_arg.name or "")
+                if _a is not None:
+                    return len(_a)
         # ``KIND(1.d0)`` / ``KIND(1.0)`` — how LAPACK's own la_constants.f90
         # spells its kind parameters (``dp = kind(1.d0)``, ``sp = kind(1.0)``).
         # There was no branch for a call at all, so a kind selector reached

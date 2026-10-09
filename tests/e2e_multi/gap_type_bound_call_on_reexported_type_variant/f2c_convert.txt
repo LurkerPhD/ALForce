@@ -1,0 +1,15 @@
+# gap_type_bound_call_on_reexported_type_variant
+#
+# ONLY the consumer is converted.  Both modules under include/ are on the
+# include path but are NOT conversion inputs — the same mandatory intermediate
+# state of the EDD layering the sibling test documents
+# (scripts_v2/edd/dependency.py::producer_ready).
+#
+# DISCRIMINATING variant: the declaring module also declares a SECOND public
+# type (``other_t``) whose binding is named ``vrt_pad``, the facade re-exports
+# ONLY ``box_t``, and the consumer calls a TOP-LEVEL external ``vrt_pad``.  A
+# proxy fix that propagates the target module's whole procedure set, or the
+# bindings of structs this USE does not import, mangles that call to the
+# module's namesake — which prints a different marker — so the C++ output
+# diverges from Fortran.
+vrt_use.f90

@@ -63,6 +63,19 @@ add_dependencies(all_fortran f2c_gap_unf_cpp_write_clobbers_fortran_${FC_COMPILE
 add_dependencies(all_cpp     f2c_gap_unf_cpp_write_clobbers_fortran_cpp)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
+#
+# Each test runs in its OWN working directory, the same isolation
+# alforce_add_single gives every e2e test.  The driver declares its data
+# file with CHARACTER*32, and the 38/46/50-char names of this test and its
+# two siblings all truncate to the same 32-char name
+# ('gap_unf_cpp_write_clobbers_fortr'); with a shared cwd, two of them
+# running in parallel REPLACE and overwrite each other's record, and the
+# loser reads the sibling's STIME -- a spurious output DIFF identical in
+# text to the semantic gap this test reproduces (measured: 3/300 concurrent
+# runs of the two C++ binaries, and 2/25 parallel ctest rounds).  A private
+# cwd makes the fixture name private to the test that wrote it.
+set(_run_dir "${CMAKE_BINARY_DIR}/run/gap_unf_cpp_write_clobbers_fortran")
+file(MAKE_DIRECTORY "${_run_dir}")
 set(_int8_flag "")
 if(INT8)
     set(_int8_flag "--int8")
@@ -74,4 +87,4 @@ add_test(NAME "gap_unf_cpp_write_clobbers_fortran"
         --build-dir "${CMAKE_BINARY_DIR}"
         ${_int8_flag})
 set_tests_properties("gap_unf_cpp_write_clobbers_fortran" PROPERTIES
-    TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
+    TIMEOUT 120 WORKING_DIRECTORY "${_run_dir}")

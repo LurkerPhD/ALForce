@@ -22,6 +22,7 @@ the same predicate the generic-interface and defined-operator matchers use.
 from __future__ import annotations
 from typing import Any, Callable, Dict, List, Optional
 
+from src.hir.keyword_args import associate_actuals
 from src.hir.owning import descriptor_element_type
 from src.hir.type_identity import cpp_type_identity
 from src.cpp_ir.cpp_types import is_scalar_descriptor_type
@@ -97,7 +98,8 @@ def register_binding(table: Dict[str, Any], binding: Any) -> None:
 
 def select_generic_target(binding: Any, struct_bindings: Dict[str, Any],
                           actual_types: List[Optional[Any]],
-                          callee_signatures: Dict[str, Any]) -> Optional[str]:
+                          callee_signatures: Dict[str, Any],
+                          keyword_pairs: Any = ()) -> Optional[str]:
     """The procedure a GENERIC binding *binding* dispatches to, or ``None``.
 
     ``binding`` is the generic ``CppStructBinding`` (empty ``target``,
@@ -105,8 +107,18 @@ def select_generic_target(binding: Any, struct_bindings: Dict[str, Any],
     own binding table (``{specific_binding_name: CppStructBinding}``) — the
     same authority the generic itself was read from, so a specific is never
     looked up in a name-keyed side table.  ``actual_types`` are the CppTypes
-    of the call's actual arguments; ``callee_signatures`` is the callee
-    authority, keyed by procedure name.
+    of the call's actual arguments, in the order the source WROTE them, and
+    ``keyword_pairs`` the call's ``(dummy_name, actual_index)`` bindings —
+    together the two inputs the standard's association rule consumes
+    (``src/hir/keyword_args.py``): an actual written ``dummy=value`` binds to
+    the dummy it NAMES (F2018 15.5.2.4), so a reference whose keyword order
+    differs from the dummy order must not be compared positionally
+    (``gap_type_bound_generic_keyword_order``: measured on json-fortran's
+    ``call json%deserialize(str=str, p=p)`` against the specific
+    ``json_parse_string(json, p, str)`` — source order matches neither
+    remaining dummy, so no specific was selected and the reference stayed
+    untyped -> H008).  ``callee_signatures`` is the callee authority, keyed by
+    procedure name.
 
     This is the MEMBER-ACCESS form ``o%g(a)``: the object is the access's own
     target and is not written among the actuals, so the passed-object dummy
@@ -115,12 +127,14 @@ def select_generic_target(binding: Any, struct_bindings: Dict[str, Any],
     ``select_type_bound_operator``.
 
     ``None`` whenever the answer is not determined by the arguments — an
-    unknown specific, an unmodelled actual type, or no matching specific.
-    Callers must read ``None`` as "cannot resolve" (never as "the first
-    specific"), so a reference this rule cannot place still reaches the H008
-    gate instead of being bound to a guess.
+    unknown specific, an unmodelled actual type, an association the keywords
+    do not determine, or no matching specific.  Callers must read ``None`` as
+    "cannot resolve" (never as "the first specific"), so a reference this rule
+    cannot place still reaches the H008 gate instead of being bound to a
+    guess.
     """
-    def _accepts(spec_binding: Any, sig: Dict[str, Any]) -> bool:
+    def _accepts(spec_binding: Any, sig: Dict[str, Any],
+                 kw: Any) -> bool:
         params = list(sig.get('params') or [])
         # The passed-object dummy is the callee's FIRST dummy (F2018 R447)
         # and the reference does not write it as an actual, so it is dropped
@@ -129,10 +143,10 @@ def select_generic_target(binding: Any, struct_bindings: Dict[str, Any],
             if not params:
                 return False  # no passed object to strip — not a valid binding
             params = params[1:]
-        return _params_match(params, actual_types)
+        return _params_match(params, actual_types, kw)
 
     return _select_specific(binding, struct_bindings, callee_signatures,
-                            _accepts)
+                            _accepts, keyword_pairs)
 
 
 def select_type_bound_operator(op: str,
@@ -170,7 +184,8 @@ def select_type_bound_operator(op: str,
     if not spelling:
         return None
 
-    def _accepts(_spec_binding: Any, sig: Dict[str, Any]) -> bool:
+    def _accepts(_spec_binding: Any, sig: Dict[str, Any],
+                 _kw: Any) -> bool:
         return _params_match(list(sig.get('params') or []), operand_types)
 
     # The DECLARING type is the type of one of the operands (C456), so a
@@ -197,7 +212,8 @@ def select_type_bound_operator(op: str,
 
 def _select_specific(binding: Any, struct_bindings: Dict[str, Any],
                      callee_signatures: Dict[str, Any],
-                     accepts: Callable[[Any, Dict[str, Any]], bool]
+                     accepts: Callable[[Any, Dict[str, Any], Any], bool],
+                     keyword_pairs: Any = ()
                      ) -> Optional[str]:
     """First specific of GENERIC *binding* that *accepts* (its binding, sig).
 
@@ -205,7 +221,11 @@ def _select_specific(binding: Any, struct_bindings: Dict[str, Any],
     differ in exactly that, and in nothing else: which specifics a generic
     names, which signature each has, and that the FIRST match is the only
     match (F2018 15.5.2.4 — two candidates matching would be an invalid
-    program) are the same questions and are answered here once.
+    program) are the same questions and are answered here once.  It is handed
+    the candidate's signature and the call's keyword bindings, because both
+    reference forms associate each actual with the dummy it is written at or
+    NAMED — the member-access form positionally plus keywords, the
+    defined-operator form by operand position (which is why it ignores them).
     """
     for specific in (getattr(binding, 'generics', None) or []):
         spec_binding = (struct_bindings or {}).get(specific)
@@ -221,30 +241,39 @@ def _select_specific(binding: Any, struct_bindings: Dict[str, Any],
         sig = (callee_signatures or {}).get(target)
         if sig is None:
             continue
-        if accepts(spec_binding, sig):
+        if accepts(spec_binding, sig, keyword_pairs):
             return target
     return None
 
 
 def _params_match(params: List[Any],
-                  actual_types: List[Optional[Any]]) -> bool:
-    """Whether *params* accept *actual_types* positionally.
+                  actual_types: List[Optional[Any]],
+                  keyword_pairs: Any = ()) -> bool:
+    """Whether *params* accept the actuals they are ASSOCIATED with.
 
-    Fortran's association rule (F2018 15.5.2.4): a dummy with no actual must
-    be OPTIONAL, and every associated pair must have the same type.  A
-    ``None`` type identity on either side cannot be proven equal — the
-    identity predicate is the authority and it never guesses.
+    Fortran's association rule (F2018 15.5.2.4): each actual binds to the
+    dummy it is written at, or the one it NAMES when written ``dummy=value``
+    — never to whatever dummy happens to sit at the same position in source
+    order.  ``src/hir/keyword_args.py`` is that rule; this function asks it
+    which actual each dummy receives and then checks the two conditions the
+    standard puts on the association: a dummy with no actual must be
+    OPTIONAL, and every associated pair must have the same type.  A ``None``
+    type identity on either side cannot be proven equal — the identity
+    predicate is the authority and it never guesses.
     """
-    if len(actual_types) > len(params):
+    slots = associate_actuals(len(actual_types), keyword_pairs,
+                              [getattr(p, 'name', '') for p in params])
+    if slots is None:
         return False
-    if any(not getattr(hp, 'is_optional', False)
-           for hp in params[len(actual_types):]):
-        return False
-    for hp, actual in zip(params, actual_types):
+    for hp, slot in zip(params, slots):
+        if slot is None:
+            if not getattr(hp, 'is_optional', False):
+                return False
+            continue
         dummy_ident = _ident(getattr(hp, 'cpp_type', None))
         if dummy_ident is None:
             return False
-        if dummy_ident != _ident(actual):
+        if dummy_ident != _ident(actual_types[slot]):
             return False
     return True
 

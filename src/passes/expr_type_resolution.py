@@ -305,13 +305,17 @@ class ExprTypeResolutionPass(Pass):
         while the designator node carries no ``indices`` at all.  A GENERIC
         binding dispatches on those actuals (F2018 15.5.2.4), so the
         designator can only be resolved from here, where both are in hand.
-        Resolved before the descent below, so the designator is not left to
-        be resolved a second time without its actuals.
+        The actuals' KEYWORD bindings ride on the call too, and are part of
+        that rule — an actual written ``dummy=value`` associates by NAME, not
+        by the position it sits at, so both are handed over.  Resolved before
+        the descent below, so the designator is not left to be resolved a
+        second time without its actuals.
         """
         via = getattr(call, 'called_via', None)
         if isinstance(via, HirMemberAccess) and via.cpp_type is None:
             via.cpp_type = self._member_type(
-                via, [a.expr for a in (getattr(call, 'args', None) or [])])
+                via, [a.expr for a in (getattr(call, 'args', None) or [])],
+                getattr(call, 'keyword_args', None) or [])
 
     def _note_descriptor_reach(self, node: object) -> None:
         """Record that *node* reaches a member THROUGH a descriptor.
@@ -977,7 +981,9 @@ class ExprTypeResolutionPass(Pass):
         return False
 
     def _member_type(self, expr: HirMemberAccess,
-                     actuals: Optional[List[Any]] = None) -> Optional[CppType]:
+                     actuals: Optional[List[Any]] = None,
+                     keyword_pairs: Any = ()
+                     ) -> Optional[CppType]:
         sname = self._resolve_struct_name(expr.target)
         if sname is None:
             return None
@@ -996,15 +1002,18 @@ class ExprTypeResolutionPass(Pass):
         target = (getattr(binding, 'target', '') or '')
         if not target:
             # A GENERIC binding names no single procedure: the reference
-            # calls the specific whose dummies have the ACTUALS' types
-            # (F2018 15.5.2.4).  The answer is recorded on the node, because
-            # the lowering emits the call to it and must not re-decide.
+            # calls the specific whose dummies are ASSOCIATED with the
+            # actuals (F2018 15.5.2.4) — by position for the positional ones
+            # and by NAME for the ones written ``dummy=value``, which is why
+            # the call's keyword bindings are part of the question.  The
+            # answer is recorded on the node, because the lowering emits the
+            # call to it and must not re-decide.
             target = select_generic_target(
                 binding, self._struct_bindings.get(sname, {}),
                 [self._resolve(a) for a in actuals] if actuals is not None
                 else [self._resolve(i) for i in (expr.indices or [])
                       if isinstance(i, HirExpr)],
-                self._ctx.callee_signatures) or ''
+                self._ctx.callee_signatures, keyword_pairs) or ''
             expr.bound_target = target
         return self._binding_result_type(target)
 

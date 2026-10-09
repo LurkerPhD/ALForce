@@ -27,6 +27,7 @@ from src.hir.nodes import (
     HirVariable, HirVariable as _HirVar,
 )
 from src.hir.bindings import bound_target
+from src.hir.keyword_args import associate_actuals
 from src.lowering.expr_hir import (lower_expr, LowerContext, resolve_rename,
                                    module_proc_owner, _type_bound_binding)
 from src.abi.call_lowering import wrap_call_arg
@@ -577,26 +578,12 @@ def _apply_keyword_args(stmt: HirCall, kw_pairs: List[Tuple[str, int]],
     if not dummy_names or not stmt.args:
         return stmt
 
-    # A keyword may not follow a positional argument, so the positional ones
-    # occupy the first N dummy slots.
-    n_pos = len(stmt.args) - len(kw_pairs)
-    if n_pos < 0 or n_pos > len(dummy_names):
+    # Which actual binds each dummy — the association rule itself, shared with
+    # the generic-dispatch matcher so the two cannot disagree on where a
+    # keyword actual lands (``src/hir/keyword_args.py``).
+    slots = associate_actuals(len(stmt.args), kw_pairs, dummy_names)
+    if slots is None:
         return stmt
-    slots: List[Optional[HirCallArg]] = [None] * len(dummy_names)
-    for i in range(n_pos):
-        slots[i] = stmt.args[i]
-
-    seen: set = set()
-    for name, arg_index in kw_pairs:
-        if name in seen or name not in dummy_names:
-            return stmt
-        seen.add(name)
-        di = dummy_names.index(name)
-        if slots[di] is not None:
-            return stmt          # keyword names an already-bound dummy
-        if arg_index >= len(stmt.args):
-            return stmt
-        slots[di] = stmt.args[arg_index]
 
     # Drop only TRAILING unbound dummies.  An unbound dummy in the MIDDLE is
     # legal exactly when it is OPTIONAL — `CALL SHOW(1, 2, D=4)` with SHOW's
@@ -616,11 +603,11 @@ def _apply_keyword_args(stmt: HirCall, kw_pairs: List[Tuple[str, int]],
             # Fortran rejects; leave the call alone rather than invent one.
             return stmt
         ordered: List[HirCallArg] = [
-            s if s is not None
+            stmt.args[s] if s is not None
             else HirCallArg(expr=None, arg_abi=_empty_arg_abi(callee_params[i]))
             for i, s in enumerate(slots[:last + 1])]
         return dataclasses.replace(stmt, args=ordered, keyword_args=[])
-    ordered = [s for s in slots[:last + 1] if s is not None]
+    ordered = [stmt.args[s] for s in slots[:last + 1] if s is not None]
     return dataclasses.replace(stmt, args=ordered, keyword_args=[])
 
 

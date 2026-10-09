@@ -801,7 +801,7 @@ class ExprTypeResolutionPass(Pass):
         """The C++ type of a literal — ``src/hir/type_identity`` owns the rule.
 
         Delegated, not re-implemented: the generic / defined-operator
-        matchers (passes 24 and 26, which run BEFORE this pass) need the same
+        matchers (passes 24 and 25, which run BEFORE this pass) need the same
         answer to pick a specific procedure, and a second copy of the rule
         here drifted from theirs — a CHARACTER literal typed ``f2c_i4`` on one
         side and a string on the other.
@@ -971,11 +971,13 @@ class ExprTypeResolutionPass(Pass):
             # type is unwritten.  A NAMED generic interface (``INTERFACE
             # getval / MODULE PROCEDURE getval_i, getval_r``) instead lists
             # the SPECIFICS it dispatches to, and ``GenericInterfaceResolve``
-            # (pass 26) rewrites the reference to the one the actuals pick —
-            # so a generic name still standing here is one that pass could NOT
-            # place.  Answering INTEGER for it invents a result type the gate
-            # cannot see, and a consumer that acts on it (the operator matcher
-            # picks a specific from its operands' types, F2018 15.5.2.4) then
+            # (pass 24, the pass immediately before the operator matcher that
+            # asks this question) rewrites the reference to the one the
+            # actuals pick — so a generic name still standing here is one that
+            # pass could NOT place.  Answering INTEGER for it invents a result
+            # type the gate cannot see, and a consumer that acts on it (the
+            # operator matcher picks a specific from its operands' types,
+            # F2018 15.5.2.4) then
             # chooses by a type the program does not have — measured: a
             # ``real`` function actual resolved to the INTEGER specific and
             # the emitted call was wrong by 2^31 (probe: ``getval(x) .join.

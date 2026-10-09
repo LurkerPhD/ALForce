@@ -131,9 +131,21 @@ _PHASE2_PASSES = [
 
 # ── Phase 3: Flow & ABI analysis (9 passes) ──
 _PHASE3_PASSES = [
-    OperatorOverloadResolvePass(), # 24 resolve operator/assignment overloads
-    FlowAnalysisPass(),            # 25 DO loop flow analysis
-    GenericInterfaceResolvePass(), # 26 resolve generic interface calls
+    # GenericInterfaceResolvePass must run BEFORE OperatorOverloadResolvePass.
+    # A generic interface NAME has no callee signature of its own, so the type
+    # authority (ExprTypeResolutionPass -> _call_type) deliberately refuses to
+    # answer a type for a reference still spelled as the generic — its answer
+    # is the specific this pass rewrites the reference to.  OperatorOverload
+    # picks the specific of a defined operator from its OPERANDS' types
+    # (F2018 15.5.2.4), asked of that same authority, so a generic-call operand
+    # must already be rewritten: otherwise the operand is untyped, no specific
+    # is selected, and the defined operator stays a HirBinaryOp, which the
+    # H008 gate then rejects (no intrinsic meaning to fall back on).  Measured:
+    # ``conv(3) .myop. 4`` (module-level operator) and
+    # ``to_uni('abc') .hastag. x`` (type-bound).
+    GenericInterfaceResolvePass(), # 24 resolve generic interface calls
+    OperatorOverloadResolvePass(), # 25 resolve operator/assignment overloads
+    FlowAnalysisPass(),            # 26 DO loop flow analysis
     CrossFileIncludePass(),        # 27 cross-file #include directives
     ExprTypeResolutionPass(),      # 28 resolve semantic type of every HIR expr
     # CallABIClassifierPass must run AFTER ExprTypeResolutionPass: the

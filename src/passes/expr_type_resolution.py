@@ -936,7 +936,17 @@ class ExprTypeResolutionPass(Pass):
             # The string-valued generics (TRIM/ADJUSTL/ADJUSTR), whose result
             # the pipeline emits as a string object — the family
             # ``intrinsics.CHARACTER_RESULT_INTRINSICS`` names.
-            return self._character_intrinsic_type(expr)
+            _t = self._character_intrinsic_type(expr)
+            if _t is not None:
+                return _t
+            # The ARRAY families: the inquiries whose result is a default
+            # INTEGER scalar and the transforms whose result is an array of
+            # their SOURCE argument's type.  Same reason once more — 016's
+            # failing reference is ``json%add(meta_array, 'data',
+            # reshape(raw_array, [size(raw_array)]))``, and that third actual
+            # is what tells the array specific from the scalar ones
+            # (gap_intrinsic_array_actual).
+            return self._array_intrinsic_type(expr)
         sig = (self._ctx.callee_signatures or {}).get(expr.name.lower())
         if sig is not None:
             ret = sig.get("return_type")
@@ -1163,6 +1173,134 @@ class ExprTypeResolutionPass(Pass):
             if result is None:
                 return None
         return result
+
+    def _array_intrinsic_type(self, expr: HirFunctionCall) -> Optional[CppType]:
+        """Result type of an ARRAY intrinsic family, or ``None``.
+
+        Two families, both fixed by the standard from the call alone, and both
+        read from their authority in ``src/intrinsics.py``:
+
+        * the array INQUIRIES whose result is a DEFAULT INTEGER scalar
+          (``ARRAY_SCALAR_INQUIRY_INTRINSICS``) — ``SIZE``/``COUNT``;
+        * the array TRANSFORMS whose result is an ARRAY of their FIRST
+          argument's type and type parameters, at the rank the standard fixes
+          per intrinsic (``ARRAY_TRANSFORM_INTRINSICS``) — ``RESHAPE``/
+          ``PACK``/``CSHIFT``/``EOSHIFT``/``UNPACK``/``TRANSPOSE``.
+
+        The pass must answer this for the reason given on ``_call_type``: a
+        reference whose result is DISCARDED is still an ACTUAL, and a GENERIC
+        type-bound reference is resolved by its actuals' types (F2018
+        15.5.2.4), so an untyped array actual left the whole reference
+        untyped -> H008 (gap_intrinsic_array_actual).
+
+        Two things are deliberately NOT answered, because a guess would be
+        worse than the loud H008 the gate reports (the same judgement
+        ``CHARACTER_RESULT_INTRINSICS``' docstring records for an unmodelled
+        name): a KIND selector, whose width is part of the identity the
+        matcher compares and which would need each family's dummy order to
+        read; and a call whose actuals are written by KEYWORD, because the
+        rule below reads the SOURCE POSITIONS (a keyword does not reorder a
+        call, but a transform's SOURCE/SHAPE arguments are identified by the
+        position they are written at, and only the written order says which is
+        which).  ``MATMUL`` and ``SHAPE`` are unmodelled for the reasons on
+        the table.
+        """
+        from src.intrinsics import (ARRAY_SCALAR_INQUIRY_INTRINSICS,
+                                    ARRAY_TRANSFORM_INTRINSICS)
+        name = (expr.name or "").upper()
+        keyword_pairs = getattr(expr, 'keyword_args', None) or ()
+        if name in ARRAY_SCALAR_INQUIRY_INTRINSICS:
+            # ``SIZE(A[,DIM][,KIND])`` / ``COUNT(M[,DIM][,KIND])``: DIM is a
+            # scalar argument that does not change the result type, while a
+            # KIND selector (positional third, or the ``KIND=`` keyword)
+            # fixes a width this rule does not read — such a call stays
+            # untyped rather than defaulting.
+            if len(expr.args) > 2:
+                return None
+            if any(str(n).lower() == "kind" for (n, _i) in keyword_pairs):
+                return None
+            return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+        rule = ARRAY_TRANSFORM_INTRINSICS.get(name)
+        if rule is None or keyword_pairs:
+            return None
+        element = self._array_source_element_type(expr)
+        if element is None:
+            return None
+        rank = self._array_result_rank(expr, rule)
+        if rank is None:
+            return None
+        return CppArrayType(element_type=element, extents=["0"] * rank,
+                            is_assumed_shape=True)
+
+    def _array_source_element_type(self, expr: HirFunctionCall
+                                   ) -> Optional[CppType]:
+        """Element type an array transform takes from its FIRST argument.
+
+        Every modelled transform's result has the type and type parameters of
+        its first argument (SOURCE for RESHAPE, ARRAY for PACK/CSHIFT/EOSHIFT,
+        MATRIX for TRANSPOSE, VECTOR — which the standard constrains to
+        FIELD's type for exactly this reason — for UNPACK), so this unwraps
+        that argument's ARRAY type to its element.  A scalar or unresolvable
+        argument answers ``None``: an array transform whose operand is not an
+        array is a call this rule does not model, not one it should type with
+        a guessed element.
+        """
+        if not expr.args:
+            return None
+        arg = getattr(expr.args[0], 'expr', None)
+        if arg is None:
+            return None
+        t = self._resolve(arg)
+        return t.element_type if isinstance(t, CppArrayType) else None
+
+    def _array_result_rank(self, expr: HirFunctionCall, rule: Any
+                           ) -> Optional[int]:
+        """RANK an array transform's result has, per its table *rule*.
+
+        ``rule`` is the ``ARRAY_TRANSFORM_INTRINSICS`` value: a fixed rank, or
+        ``("arg", i)`` / ``("len", i)`` naming the argument the rank is read
+        from — an argument's own RANK for CSHIFT/EOSHIFT/UNPACK, and the
+        LENGTH of the SHAPE selector for RESHAPE (its result rank is
+        ``SIZE(SHAPE)``, which is why ``reshape(a, [2,3])`` is rank two while
+        its SHAPE argument is rank one).  ``None`` when that argument is not
+        there, or is not a compile-time vector this pass can measure — the
+        result then stays untyped.
+        """
+        if isinstance(rule, int):
+            return rule
+        _kind, index = rule
+        if index >= len(expr.args):
+            return None
+        arg = getattr(expr.args[index], 'expr', None)
+        if arg is None:
+            return None
+        if _kind == "arg":
+            t = self._resolve(arg)
+            return len(t.extents) if isinstance(t, CppArrayType) else None
+        if isinstance(arg, HirArrayConstructor):
+            # The LENGTH of a compile-time SHAPE selector: its AC-VALUE list
+            # of scalar values, one element each, so the count IS the length.
+            # An implied-DO ac-value stands for the SEQUENCE its body
+            # produces, so the length is whatever that loop yields — a
+            # runtime count this rule cannot read, and counting the ac-value
+            # as ONE would answer a rank the program does not have
+            # (measured: ``reshape(raw, [(i, i=1,2)])`` is a rank-TWO result
+            # that gfortran dispatches to the matrix specific, while counting
+            # the implied-DO as one element typed it rank one and dispatched
+            # to the vector one).  Unmeasurable is answered ``None``, never a
+            # wrong rank: a wrong rank is a wrong DISPATCH, which the gate
+            # cannot see, whereas ``None`` is the loud H008.
+            #
+            # A runtime SHAPE (a variable or an expression) is unmeasurable
+            # for the same reason, and stays untyped here even though
+            # LOWERING keeps its historical 2-D runtime overload for it —
+            # that is the emission's choice, not the Fortran type.
+            elements = list(arg.elements or [])
+            if not elements or any(e is None or isinstance(e, HirImpliedDo)
+                                   for e in elements):
+                return None
+            return len(elements)
+        return None
 
     def _is_struct_name(self, name: str) -> bool:
         """Whether *name* is a derived type defined in this conversion."""

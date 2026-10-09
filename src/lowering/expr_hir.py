@@ -3889,16 +3889,91 @@ def _is_char_descriptor_expr(ea: Any, gs: ScopedSymbolTable) -> bool:
 def _is_array_value_expr(ea: Any) -> bool:
     """True when *ea* is an ARRAY-VALUED expression, not an array OBJECT.
 
-    A constructor (``[1,2,3]`` / ``(/ ... /)`` — F2018 R769) and an implied-DO
-    (R771) denote an array VALUE: they own no storage a callee could be handed,
-    which is why Fortran associates such an actual with an array dummy through
-    a TEMPORARY (F2018 15.5.5.2).  Every other array-shaped actual — a name, a
-    section, an expression over arrays — lowers to something with storage of
-    its own and is passed in place.
+    An array VALUE — a constructor (``[1,2,3]`` / ``(/ ... /)``, F2018 R769),
+    an implied-DO (R771), or any expression whose result is an array — has no
+    storage a callee could be handed, which is why Fortran associates such an
+    actual with an array dummy through a TEMPORARY (F2018 15.5.5.2).  A NAME
+    is an array OBJECT: it has storage of its own and is passed in place
+    instead.
+
+    The two families are recognized by different authorities, and each is the
+    one that defines the fact:
+
+    * a CONSTRUCTOR or implied-DO is a value by its SYNTAX alone, whatever
+      its elements turn out to be, so it is recognized by node kind.  That
+      also keeps an EMPTY constructor (``[]``) in the family, whose element
+      type — and so whose ``cpp_type`` — there is nothing to derive;
+    * any OTHER expression is a value when its TYPE says it is an array, and
+      that type is ``HirExpr.cpp_type`` (``ExprTypeResolutionPass``) — the
+      same authority every other consumer reads.  An intrinsic's array result
+      is a semantic fact of the CALL (``intrinsics.ARRAY_TRANSFORM_INTRINSICS``),
+      so ``reshape(a, [6])`` carries its array type here like any other
+      expression.
+
+    Only the node kinds that can BE an array value are asked: a call's
+    result, and the whole-array operators (``a + b`` / ``-a`` over arrays,
+    promoted to an array by ``_binary_type``/``_unary_type``).  A NAME is an
+    array OBJECT with storage of its own and belongs to the named-variable
+    path, so it is deliberately not tested here, even though a section
+    (``a(1:2, 1)``) would be a value if its rank were recorded — see below.
+
+    The TYPE test is what tells an array apart from a SCALAR-returning call:
+    Fortran models ``name(args)`` as a call whether *name* is a function or an
+    array (the ambiguity ``_call_type`` documents), and ``names(i)`` on an
+    array of scalars is a rank-0 value.
+
+    Leaving these out was a real defect rather than a restriction: the
+    descriptor an assumed-shape dummy's ``void*`` slot receives is built by
+    ``_array_value_descriptor``, so an expression actual that failed this test
+    reached the generic ``f2c_arg`` wrap and crossed as its DATA POINTER.  The
+    callee then read a descriptor out of an element buffer — measured as
+    SIGSEGV in ``f2c::sum`` on ``gap_intrinsic_array_actual``
+    (``call h%put(size(raw))`` / ``call h%put(reshape(raw, [6]))``).
+
+    A SECTION actual (``raw(1:2, 1)``) is still NOT covered, and that is a
+    separate defect rather than an omission here: it fails this test because
+    ``_array_element_type`` types an ``HirArrayRef`` as its ELEMENT whatever
+    the subscripts are, so a section's rank — which the subscript RANGES
+    decide, not the name — is nowhere in its ``cpp_type``.  It therefore
+    crosses as a data pointer and SIGSEGVs the same way (reproduced on
+    ``call h%put_array(raw(1:2, 1))``); fixing it is a rank question in that
+    resolver, not a node-kind question in this predicate.
     """
     from src.hir.nodes import (HirArrayConstructor as _HAC,
-                               HirImpliedDo as _HID)
-    return isinstance(ea, (_HAC, _HID))
+                               HirImpliedDo as _HID,
+                               HirFunctionCall as _HFC,
+                               HirBinaryOp as _HBO, HirUnaryOp as _HUO)
+    if isinstance(ea, (_HAC, _HID)):
+        return True
+    if not isinstance(ea, (_HFC, _HBO, _HUO)):
+        return False
+    from src.cpp_ir.cpp_types import CppArrayType as _CArrType
+    return isinstance(getattr(ea, 'cpp_type', None), _CArrType)
+
+
+def _array_value_declared_rank(ea: Any) -> Optional[int]:
+    """The rank an array CONSTRUCTOR's written content has, or ``None``.
+
+    A nested constructor denotes one rank above its ac-values
+    (``hir.type_identity``: ``[[1,2],[3,4]]`` is one array value of rank 1,
+    making the outer constructor rank 2 — C7110), and a flat one is rank 1.
+    ``None`` for a value that is not a constructor, or is a MIXED ac-value
+    list (``[1, (j, j=1,3)]``) whose written shape this rule does not state —
+    a caller reads that as "not stated here", never as rank 1.
+    """
+    from src.hir.nodes import HirArrayConstructor as _HAC
+    if not isinstance(ea, _HAC):
+        return None
+    elements = [e for e in (ea.elements or []) if e is not None]
+    if not elements or len(elements) != len(ea.elements or []):
+        return None
+    nested = [e for e in elements if isinstance(e, _HAC)]
+    if not nested:
+        return 1
+    if len(nested) != len(elements):
+        return None
+    inner = _array_value_declared_rank(elements[0])
+    return None if inner is None else inner + 1
 
 
 def _emit_lowering_decl(name: str, cpp_type: CppType,
@@ -3923,11 +3998,12 @@ def _emit_lowering_decl(name: str, cpp_type: CppType,
     ctx.pending_char_ret.append((name, cpp_type, None, init_expr))
 
 
-def _array_value_materializer(ea: Any, elem_name: str, value_expr: CppExpression,
+def _array_value_materializer(ea: Any, elem_name: str, rank: int,
+                              value_expr: CppExpression,
                               ctx: LowerContext,
                               extra_stmts: Optional[list]
                               ) -> Optional[CppVariableRef]:
-    """Declare the ARRAY a rank-1 array-valued actual is materialized into.
+    """Declare the ARRAY a rank-*rank* array-valued actual is materialized into.
 
     ``f2c::arr`` IS the Fortran temporary such an actual is associated
     through (F2018 15.5.5.2), and each spelling of an array value already has
@@ -3939,23 +4015,35 @@ def _array_value_materializer(ea: Any, elem_name: str, value_expr: CppExpression
     * an IMPLIED-DO (``(/ (i*i, i=1,n) /)``, R771) lowers to the ``f2c::ido``
       generator, which holds no storage — ``f2c::to_array`` walks it into one
       through the same body ``arr::operator=(implied_do)`` uses, so the two
-      spellings share one walk and one container.
+      spellings share one walk and one container;
+    * every OTHER array expression already lowers to an ``arr`` of its own
+      (the whole-array operators build one) or to an ``arr``-shaped view,
+      which ``arr``'s converting constructor adopts.
 
     The container is DECLARED here and returned by reference, so every caller
     reaches it the same way and none has to know which spelling produced it.
 
-    ``None`` when there is no such container: a mixed ac-value-list
-    (``[1, 2, (j, j=1,3)]``) has no ``arr`` initializer-list spelling at all —
-    a generator is not an element, so the brace form does not compile.  The
-    caller keeps its existing treatment; a lowerer must never silently emit an
-    approximation of a value it cannot represent (§6: evidence over
-    plausibility).
+    ``None`` when this is not a spelling the container can be built from at
+    this rank, and the caller keeps its existing treatment — never a silently
+    mis-shaped container (§6: evidence over plausibility):
+
+    * a MIXED ac-value-list (``[1, 2, (j, j=1,3)]``): a generator is not an
+      element, so the brace form does not compile;
+    * a CONSTRUCTOR at a rank above one, or one whose written content
+      disagrees with *rank*: ``arr`` has no NESTED braced-list constructor, so
+      ``arr<T,2> a = {{1,2},{3,4}}`` binds the 1-D one and comes out with
+      extents ``{1,2}`` rather than ``{2,2}`` (measured), which would hand the
+      callee a shape other than the one written.  Reading a nested constructor
+      into an ``arr`` needs a ``fill`` spelling first.
     """
     from src.hir.nodes import (HirArrayConstructor as _HAC,
                                HirImpliedDo as _HID)
     from src.type_mapping import arr_type_name
     _is_ido = isinstance(ea, _HID)
     if isinstance(ea, _HAC):
+        _written = _array_value_declared_rank(ea)
+        if rank > 1 or (_written is not None and _written != rank):
+            return None
         elems = list(ea.elements or [])
         if len(elems) == 1 and isinstance(elems[0], _HID):
             _is_ido = True
@@ -3965,7 +4053,7 @@ def _array_value_materializer(ea: Any, elem_name: str, value_expr: CppExpression
     _name = f"_f2c_arr_{ctx.char_ret_temp_counter}"
     _emit_lowering_decl(
         _name,
-        CppFundamentalType(arr_type_name(elem_name, 1, omit_rank=True), 0),
+        CppFundamentalType(arr_type_name(elem_name, rank), 0),
         CppFunctionCall(name=_rn("to_array"), args=[value_expr])
         if _is_ido else value_expr,
         ctx, extra_stmts)
@@ -3979,29 +4067,32 @@ def _array_value_descriptor(ea: Any, value_expr: CppExpression,
                             ) -> Optional[CppExpression]:
     """``&descriptor`` for an ASSUMED-SHAPE dummy bound to an array VALUE.
 
-    An array-valued actual — a constructor / implied-DO — has no storage of
-    its own, so Fortran associates it with an array dummy through a TEMPORARY
-    (F2018 15.5.5.2).  That temporary is exactly what ``f2c::arr`` already is:
-    the constructor's own element list is its ``initializer_list`` constructor
-    (``_lower_array_constructor``) and ``f2c::to_array`` walks an implied-DO
-    into one, so materializing the value needs no new representation — only
-    the descriptor every other array actual is passed through.  The shape is
-    read off the DUMMY's declared type, the same source the named-variable
-    path reads its ranks and lower bounds from, so the two cannot disagree.
+    An array-valued actual — a constructor / implied-DO / array expression —
+    has no storage of its own, so Fortran associates it with an array dummy
+    through a TEMPORARY (F2018 15.5.5.2).  That temporary is exactly what
+    ``f2c::arr`` already is: the constructor's own element list is its
+    ``initializer_list`` constructor (``_lower_array_constructor``),
+    ``f2c::to_array`` walks an implied-DO into one, and every other array
+    expression already lowers to one — so materializing the value needs no new
+    representation, only the descriptor every other array actual is passed
+    through.  The shape is read off the DUMMY's declared type, the same source
+    the named-variable path reads its ranks and lower bounds from, so the two
+    cannot disagree; each extent is then read back off the temporary itself
+    (``.extent(d)``), so no shape is invented.
 
-    ``None`` unless the dummy's element type and rank are both known, the
-    actual is rank 1 (the shape ``f2c::arr<T>`` materializes — a rank-n
-    constructor is the nested C7110 form, which this conversion does not
-    build), and a temporary can be registered.  ``None`` leaves the caller's
-    existing wrapping in place rather than inventing a layout.
+    ``None`` unless the dummy's element type and rank are both known and the
+    value is a spelling ``_array_value_materializer`` can build (which is
+    where that decision lives, so this function does not answer it twice).
+    ``None`` leaves the caller's existing wrapping in place rather than
+    inventing a layout.
     """
-    from src.type_mapping import arr_type_name, fortran_descriptor_type_name
+    from src.type_mapping import fortran_descriptor_type_name
     from src.abi.types import type_to_string as _tts
     if not (isinstance(dummy_type, _CAT) and dummy_type.is_assumed_shape
             and dummy_type.extents and dummy_type.element_type is not None):
         return None
     rank = len(dummy_type.extents)
-    if rank != 1 or ctx is None:
+    if ctx is None:
         return None
     if isinstance(dummy_type.element_type, CppStringType):
         # A CHARACTER dummy is characterized by an ELEMENT LENGTH the
@@ -4016,13 +4107,17 @@ def _array_value_descriptor(ea: Any, value_expr: CppExpression,
     elem_name = _tts(dummy_type.element_type)
     desc_name = fortran_descriptor_type_name(elem_name, rank)
     # Materialize FIRST: the container's declaration must precede this
-    # statement's.  ``None`` means the value has no rank-1 container spelling
-    # (a mixed ac-value-list) — the caller's existing treatment applies, and
-    # nothing is declared for it here.
-    _val = _array_value_materializer(ea, elem_name, value_expr, ctx,
+    # statement's.  ``None`` means the value has no container spelling of this
+    # rank (a mixed ac-value-list, or a constructor above rank one) — the
+    # caller's existing treatment applies, and nothing is declared for it.
+    _val = _array_value_materializer(ea, elem_name, rank, value_expr, ctx,
                                      extra_stmts)
     if _val is None:
         return None
+    # Each extent is read back off the TEMPORARY (``.extent(d)``), and only
+    # the element count is fixed by this call, so a rank-2 actual reaches a
+    # rank-2 dummy with the temporary's own shape.
+    #
     # The DUMMY's declared lower bounds, exactly as the named-variable paths
     # pass them (``_hp_dims.lower_bounds or ["1"] * _rank``): the callee
     # indexes its dummy as ``data[offset + Σ(idx − lb)·stride]``, so a
@@ -4032,14 +4127,16 @@ def _array_value_descriptor(ea: Any, value_expr: CppExpression,
     _lb_str = ", ".join(f"static_cast<ptrdiff_t>({lb})" for lb in _lbs)
     ctx.char_ret_temp_counter += 1
     _dname = f"_f2c_desc_{ctx.char_ret_temp_counter}"
+    _rendered = _val.render(lambda t: _tts(t))
+    _dims = ", ".join(
+        f"static_cast<ptrdiff_t>({_rendered}.extent({di}))"
+        for di in range(rank))
     _emit_lowering_decl(
         _dname, CppFundamentalType(desc_name, 0),
         CppFunctionCall(
             name=desc_name + "::from_contiguous",
             args=[CppDataRef(inner=_val),
-                  CppLiteral(value="{static_cast<ptrdiff_t>("
-                                   + _val.render(lambda t: _tts(t))
-                                   + ".extent(0))}"),
+                  CppLiteral(value="{" + _dims + "}"),
                   CppLiteral(value="{" + _lb_str + "}")]),
         ctx, extra_stmts)
     return CppAddrOf(inner=CppVariableRef(name=_dname))

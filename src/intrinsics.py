@@ -28,6 +28,65 @@ ARRAY_VALUED_INTRINSICS = frozenset({
     "SHAPE",     # arr<int,1> (rank-1 integer)
 })
 
+# ── Result types of the ARRAY intrinsic families ───────────────────
+# The array families whose result type the standard fixes from the CALL
+# alone — the fact ``ExprTypeResolutionPass`` needs to type the CALL node,
+# for the reason recorded on ``CHARACTER_RESULT_INTRINSICS`` below: an
+# intrinsic's result type is a semantic fact, and a call whose result is
+# DISCARDED is still an ACTUAL argument, where a GENERIC type-bound
+# reference is resolved by its actuals' types (F2018 15.5.2.4).  An untyped
+# actual can never be proven to match a dummy (``_params_match`` reads
+# ``None`` as "cannot prove equal"), so the reference found no candidate and
+# the whole unit stayed untyped -> H008
+# (``gap_intrinsic_array_actual``: ``call json%add(meta_array, 'data',
+# reshape(raw_array, [size(raw_array)]))`` — the third actual is exactly the
+# argument that tells ``json_value_add_array`` from the scalar specifics).
+#
+# Two families, and each is a statement of the standard rather than a list
+# of names that happen to agree with today's tests:
+#
+#   * the array INQUIRIES whose result is a DEFAULT INTEGER SCALAR — the
+#     array inquiries whose result is not itself an array:
+#     ``SIZE(ARRAY[,DIM][,KIND])`` and ``COUNT(MASK[,DIM][,KIND])``.  The
+#     array inquiries that return an ARRAY (SHAPE, MAXLOC, MINLOC, and
+#     LBOUND/UBOUND without DIM) are NOT here — their rank is an array
+#     answer this table does not state.
+#
+#   * the array TRANSFORMS whose result is an ARRAY of their FIRST
+#     argument's type and type parameters — SOURCE for RESHAPE, ARRAY for
+#     PACK/CSHIFT/EOSHIFT, MATRIX for TRANSPOSE, VECTOR (which the standard
+#     constrains to FIELD's type and type parameters) for UNPACK — with the
+#     RANK the standard fixes per intrinsic.  ``MATMUL`` and ``SHAPE`` are
+#     members of ``ARRAY_VALUED_INTRINSICS`` but NOT of this table: MATMUL's
+#     rank is a function of BOTH operands' ranks, and SHAPE's element type is
+#     INTEGER rather than its argument's.  A name absent here stays untyped,
+#     which is what H008's exemption for an intrinsic call is for — never a
+#     guessed rank, whose identity is what a generic matcher compares.
+#
+# Keys are UPPER CASE Fortran names (铁律 6c) — never the resolved C++
+# runtime name.
+ARRAY_SCALAR_INQUIRY_INTRINSICS = frozenset({
+    "SIZE",    # SIZE(ARRAY[,DIM][,KIND])  -> INTEGER scalar (default kind)
+    "COUNT",   # COUNT(MASK[,DIM][,KIND])  -> INTEGER scalar (default kind)
+})
+
+# name -> result RANK rule, for the result of an ARRAY TRANSFORM (the
+# element type is the FIRST argument's, unwrapped).  The rule is one of:
+#   ``int``          the standard fixes the result rank: PACK's result is
+#                    rank one, TRANSPOSE's is rank two
+#   ``("arg", i)``   the result has argument *i*'s rank
+#   ``("len", i)``   the result's rank is the LENGTH of argument *i* —
+#                    RESHAPE, whose rank is SIZE(SHAPE), i.e. the number of
+#                    dimensions the SHAPE selector names
+ARRAY_TRANSFORM_INTRINSICS = {
+    "RESHAPE":   ("len", 1),
+    "PACK":      1,
+    "CSHIFT":    ("arg", 0),
+    "EOSHIFT":   ("arg", 0),
+    "UNPACK":    ("arg", 1),   # the result has the MASK's shape
+    "TRANSPOSE": 2,
+}
+
 # ── Elemental intrinsics: array-argument semantics ───────────────
 # Fortran elemental intrinsics apply element-wise to array arguments.
 # The runtime answers them in one of two ways:

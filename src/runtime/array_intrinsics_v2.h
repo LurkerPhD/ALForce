@@ -698,10 +698,12 @@ inline arr<T, N> pow_int(const arr<T, N>& a, f2c_i4 m) {
 // generic: source flat = Σ coords[k]·stride[k], where stride[k] is the
 // product of the SHAPE dims whose ORDER position precedes k's (verified
 // against gfortran for ORDER=[2,1] and identity).
-template<int R, typename T, typename P>
-inline arr<T, R> _reshape_r(const arr<T, 1>& source,
-                            std::initializer_list<int> shape, P pad,
-                            const int* order) {
+template<int R, typename A, typename P,
+         typename = array_like_rank1<A>>
+inline auto _reshape_r(const A& source,
+                       std::initializer_list<int> shape, P pad,
+                       const int* order) {
+    using T = std::remove_cv_t<std::remove_pointer_t<decltype(source.data())>>;
     arr<T, R> r;
     if ((int)shape.size() != R) return r;
     int dims[R]; long long total = 1; int i = 0;
@@ -710,11 +712,8 @@ inline arr<T, R> _reshape_r(const arr<T, 1>& source,
     for (int k = 0; k < R; ++k) r._dims[k] = dims[k];
     r._lb.fill(1);
     r._data.resize((int)total); r._p = r._data.data();
-    if constexpr (std::is_arithmetic_v<T>)
-        std::fill(r._data.begin(), r._data.end(), static_cast<T>(pad));
-    else
-        std::fill(r._data.begin(), r._data.end(), static_cast<T>(pad));
-    const T* sd = source._is_view() ? source._view_ptr : source._data.data();
+    std::fill(r._data.begin(), r._data.end(), static_cast<T>(pad));
+    const T* sd = source.data();
     long long m = source.capacity();
     if (order) {
         int pos[R + 1] = {0};
@@ -740,16 +739,28 @@ inline arr<T, R> _reshape_r(const arr<T, 1>& source,
     }
     return r;
 }
-template<int R, typename T>
-inline arr<T, R> reshape(const arr<T, 1>& source,
-                         std::initializer_list<int> shape) {
-    return _reshape_r<R>(source, shape, T(0), nullptr);
+// SOURCE may be an array of ANY rank: Fortran's SOURCE is ``any`` rank and
+// the result's elements are taken from it in ARRAY ELEMENT ORDER, which for
+// a column-major container is exactly its flat storage — so the kernel only
+// needs the elements and their count, not the source's shape.  Constraining
+// the parameter on the accessor SHAPE (``array_like_rank1``: data() +
+// capacity()) rather than on ``arr<T, 1>`` also admits the views and
+// sections the other array intrinsics already take (gap_array_rank_generic:
+// ``RESHAPE(B, ...)`` with a rank-2 B failed to compile, "template argument
+// '2' does not match '1'").
+template<int R, typename A, typename = array_like_rank1<A>>
+inline auto reshape(const A& source,
+                    std::initializer_list<int> shape) {
+    return _reshape_r<R>(source, shape,
+                         std::remove_cv_t<std::remove_pointer_t<
+                             decltype(source.data())>>(0), nullptr);
 }
-template<int R, typename T, typename P,
+template<int R, typename A, typename P,
+         typename = array_like_rank1<A>,
          std::enable_if_t<!std::is_same_v<std::decay_t<P>,
                                           std::initializer_list<int>>, int> = 0>
-inline arr<T, R> reshape(const arr<T, 1>& source,
-                         std::initializer_list<int> shape, P pad) {
+inline auto reshape(const A& source,
+                    std::initializer_list<int> shape, P pad) {
     return _reshape_r<R>(source, shape, pad, nullptr);
 }
 // 3-arg overload — same dispatch as the historical 2-D path: with an
@@ -757,10 +768,11 @@ inline arr<T, R> reshape(const arr<T, 1>& source,
 // have the same type, so C++ overload resolution cannot tell them apart.
 // arg3.size() distinguishes them: <= 1 element → PAD (fill after SOURCE is
 // consumed), otherwise ORDER (dimension permutation, size == R).
-template<int R, typename T>
-inline arr<T, R> reshape(const arr<T, 1>& source,
-                         std::initializer_list<int> shape,
-                         std::initializer_list<int> arg3) {
+template<int R, typename A, typename = array_like_rank1<A>>
+inline auto reshape(const A& source,
+                    std::initializer_list<int> shape,
+                    std::initializer_list<int> arg3) {
+    using T = std::remove_cv_t<std::remove_pointer_t<decltype(source.data())>>;
     if (arg3.size() <= 1) {
         T pad_val = arg3.size() > 0 ? static_cast<T>(*arg3.begin()) : T(0);
         return _reshape_r<R>(source, shape, pad_val, nullptr);
@@ -769,12 +781,14 @@ inline arr<T, R> reshape(const arr<T, 1>& source,
     for (auto x : arg3) if (k < R) o[k++] = x;
     return _reshape_r<R>(source, shape, T(0), o);
 }
-template<int R, typename T, typename P,
+template<int R, typename A, typename P,
+         typename = array_like_rank1<A>,
          std::enable_if_t<!std::is_same_v<std::decay_t<P>,
                                           std::initializer_list<int>>, int> = 0>
-inline arr<T, R> reshape(const arr<T, 1>& source,
-                         std::initializer_list<int> shape, P pad,
-                         std::initializer_list<int> order) {
+inline auto reshape(const A& source,
+                    std::initializer_list<int> shape, P pad,
+                    std::initializer_list<int> order) {
+    using T = std::remove_cv_t<std::remove_pointer_t<decltype(source.data())>>;
     int o[R]; int k = 0;
     for (auto x : order) if (k < R) o[k++] = x;
     return _reshape_r<R>(source, shape, pad, o);

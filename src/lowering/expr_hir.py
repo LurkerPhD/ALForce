@@ -2737,8 +2737,14 @@ def _lower_function_call(expr: HirFunctionCall,
     gs = ctx.global_symbols
     sym = gs.get(name)
 
+    # The call's actuals, in DUMMY order when the reference wrote keywords —
+    # done here, before any branch consumes them, so every expression path
+    # (user call, elemental, array/char return, structural) sees the same
+    # association the source wrote.
+    expr_args = _call_keyword_arg_exprs(expr, ctx)
+
     # Unwrap HirCallArg → HirExpr
-    raw_args = _call_args_exprs(expr.args)
+    raw_args = _call_args_exprs(expr_args)
 
     # ── Intrinsic function ──
     if expr.is_intrinsic:
@@ -2780,7 +2786,15 @@ def _lower_function_call(expr: HirFunctionCall,
 
     # ── Derived type constructor (structure constructor) ──
     if name in ctx.struct_types:
-        return _lower_struct_constructor(name, raw_args, ctx)
+        # The ORIGINAL actuals go with the binding: a derived type has no
+        # callee signature, so the dispatcher's reorder is a no-op for it and
+        # ``ordered_component_values`` applies the association itself, ONCE.
+        # (Handing it the already-reordered ``expr_args`` as well would apply
+        # it twice — and for a type whose name is also a procedure here, the
+        # dispatcher's reorder is NOT a no-op, so the two would disagree.)
+        return _lower_struct_constructor(
+            name, _call_args_exprs(expr.args), ctx,
+            list(expr.keyword_args or []))
 
     # ── General user-defined function call ──
     # Pass the HirCallArg list (not the unwrapped expressions) so
@@ -2792,8 +2806,74 @@ def _lower_function_call(expr: HirFunctionCall,
     # ORIGINAL name does not identify a module when two modules export it.
     # The alias does, so the owner lookup must see the spelling the source
     # used (round-20 audit, group C finding 3).
-    return _lower_user_call(name, expr.args, ctx,
+    return _lower_user_call(name, expr_args, ctx,
                             local_name=expr.name.lower())
+
+
+def _reorder_call_args(args: List[Any], keyword_args: Any,
+                       callee_params: Any, ctx: LowerContext,
+                       callee_name: str = "") -> List[Any]:
+    """Actuals of a call, permuted into DUMMY order when written by keyword.
+
+    A reference ``f(dummy=value)`` binds by NAME (F2018 15.5.2.4) while the
+    C++ argument list is positional, so the actuals must be permuted before
+    they are lowered.  The statement form (``call_hir.lower_call``) has always
+    done this; the expression form did not, and the values were emitted in
+    SOURCE order — a silent swap for a reference whose keyword order differs
+    from the dummy order.
+
+    An actual the call OMITS in the middle gets the same placeholder the
+    statement form builds (``call_hir._empty_arg_abi``), so an omitted
+    OPTIONAL dummy keeps a ``nullptr`` in its own slot instead of collapsing
+    the argument list — the same rule, read from the same two authorities
+    (``src/hir/keyword_args.associate_actuals`` for the association and
+    ``call_hir._apply_keyword_args`` for the emission).
+
+    Returns *args* unchanged when there is nothing to reorder: no keywords, no
+    callee signature, an association the rule cannot determine, or a callee
+    whose dummy list cannot be reached.  *callee_name* is the name the
+    signature was looked up under — the caller's own resolution must win, so
+    a USE-renamed reference is permuted against the ORIGINAL procedure's
+    dummies (its own name finds no signature).
+    """
+    from src.hir.nodes import HirCall, HirCallArg
+    from src.lowering.call_hir import _apply_keyword_args, _empty_arg_abi
+    pairs = list(keyword_args or [])
+    params = list(callee_params or [])
+    if not pairs or not params or not args:
+        return list(args)
+    # ``_apply_keyword_args`` needs the placeholder's ABI class, which is a
+    # property of the (POSITIONAL) placeholder HirParam it stands for.
+    ordered = _apply_keyword_args(
+        HirCall(name=callee_name, args=list(args), keyword_args=pairs),
+        pairs, params).args
+    return [HirCallArg(expr=None, arg_abi=_empty_arg_abi(params[i]))
+            if a is None else a
+            for i, a in enumerate(ordered)]
+
+
+def _call_keyword_arg_exprs(expr: HirFunctionCall,
+                            ctx: LowerContext) -> List[Any]:
+    """The actuals of an EXPRESSION-form call, reordered into DUMMY order.
+
+    Reads the reference's recorded association (``HirFunctionCall
+    .keyword_args``) and the callee signature under BOTH the name as written
+    and the USE-rename-resolved one — ``expr.name`` is the local spelling,
+    which identifies no module when the name arrives through a rename alias,
+    so a renamed callee is looked up under the original.
+
+    Every expression path reaches the lowering through this helper (the
+    dispatcher calls it before dispatching), so the elemental, array-return
+    and char-return branches are covered without each remembering to; the
+    statement-RHS path calls it too.
+    """
+    pairs = getattr(expr, 'keyword_args', None) or []
+    if not pairs:
+        return list(expr.args)
+    sigs = ctx.callee_signatures or {}
+    name = resolve_rename(expr.name.lower(), ctx)
+    params = (sigs.get(name) or {}).get("params", [])
+    return _reorder_call_args(expr.args, pairs, params, ctx, name)
 
 
 def _call_args_exprs(args: List[HirCallArg]) -> List[Optional[HirExpr]]:
@@ -3097,8 +3177,14 @@ def _intrinsic_kind_arg(arg: Any, ctx: LowerContext) -> Optional[int]:
     disagree with the type the semantic layer chose for it.  Returns ``None``
     when not statically resolvable (the caller then keeps the historical
     single-argument form).
+
+    The keyword and positional spellings need no separate handling: the
+    parser carries the association by NAME on the call and leaves the
+    selector as a plain operand, so ``KIND=8`` and a positional ``8`` reach
+    here as the same literal — which is what they mean (F2018 16.9.x fixes
+    the result kind from the selector's VALUE, whichever way it is written).
     """
-    from src.hir.nodes import HirLiteral, HirVariable, HirBinaryOp
+    from src.hir.nodes import HirLiteral, HirVariable
     if isinstance(arg, HirLiteral):
         if str(arg.lit_type).upper() == "INTEGER":
             try:
@@ -3106,14 +3192,6 @@ def _intrinsic_kind_arg(arg: Any, ctx: LowerContext) -> Optional[int]:
             except (ValueError, TypeError):
                 return None
         return None
-    if isinstance(arg, HirBinaryOp) and arg.op == "=" \
-            and isinstance(arg.left, HirVariable) \
-            and str(arg.left.name).lower() == "kind":
-        # Keyword selector ``FUNC(x, KIND=8)``: the parser represents the
-        # keyword argument as an assignment-shaped node (``kind = 8``) —
-        # the same shape the type-constructor keyword reordering consumes
-        # (see _reorder_keyword_args).  Recurse on the value side.
-        return _intrinsic_kind_arg(arg.right, ctx)
     if isinstance(arg, HirVariable):
         renames = (ctx.module_rename_map or {}).get(
             (ctx.file_id, ctx.unit_name), {})
@@ -3291,15 +3369,15 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     # unaffected, while every other intrinsic simply stops receiving a
     # non-operand.  A per-intrinsic special case would leave the next such
     # intrinsic broken.
+    #
+    # The parser carries each keyword actual's DUMMY NAME
+    # (``expr.keyword_args``, F2018 R1520) with the value as a plain operand,
+    # so which positions are selectors is read from that channel.
+    _kw_index = {_i: _n for (_n, _i) in
+                 (getattr(expr, 'keyword_args', None) or [])}
     _kind_selector_idx: set = set()
-    from src.hir.nodes import HirBinaryOp as _HirBinOp
     for _i, _a in enumerate(raw_args):
-        # The parser models a keyword argument as an assignment-shaped node
-        # (``kind = <selector>``) — the same shape ``_intrinsic_kind_arg``
-        # consumes.
-        if isinstance(_a, _HirBinOp) and _a.op == "=" \
-                and isinstance(_a.left, _HirVar) \
-                and str(_a.left.name).lower() == "kind":
+        if str(_kw_index.get(_i, '')).lower() == "kind":
             _kind_selector_idx.add(_i)
     for _i, a in enumerate(raw_args):
         if _i in _kind_selector_idx:
@@ -3454,14 +3532,12 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     # tests/unit/test_cmplx_kind_selector_picks_result_kind.py.
     #
     # The selector arrives in two DETECTABLE forms, covering three call
-    # shapes.  A keyword argument is not rewritten to a position for
-    # intrinsics (only derived-type constructors get reordered): it comes as
-    # the assignment-shaped node ``kind = <selector>`` — the very shape
-    # ``_intrinsic_kind_arg`` already consumes for INT/FLOAT/REAL — which is
-    # ``CMPLX(x, KIND=wp)`` when it is the last of two arguments and
-    # ``CMPLX(x, y, KIND=wp)`` when it is the last of three.  The other form
-    # is a plain third operand, ``CMPLX(x, y, wp)``; CMPLX has no other third
-    # operand (F2018 16.9.49), so that position is always the selector.
+    # shapes.  A keyword argument is named on the call
+    # (``expr.keyword_args``), which is ``CMPLX(x, KIND=wp)`` when it sits
+    # last of two arguments and ``CMPLX(x, y, KIND=wp)`` when last of three.
+    # The other form is a plain third operand, ``CMPLX(x, y, wp)``; CMPLX has
+    # no other third operand (F2018 16.9.49), so that position is always the
+    # selector.
     #
     # Neither could be left alone.  The pre-fix generated code shows both
     # failures: the keyword form emitted ``f2c::cmplx_float(rwork[...], zero,
@@ -3474,10 +3550,8 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     if expr.name.upper() == "CMPLX":
         from src.intrinsics import complex_ctor_for_kind
         _kind_pos = None
-        if raw_args and isinstance(raw_args[-1], _HirBinOp) \
-                and raw_args[-1].op == "=" \
-                and isinstance(raw_args[-1].left, _HirVar) \
-                and str(raw_args[-1].left.name).lower() == "kind":
+        if raw_args and str(_kw_index.get(len(raw_args) - 1, '')).lower() \
+                == "kind":
             # ``CMPLX(x, KIND=wp)`` and ``CMPLX(x, y, KIND=wp)``
             _kind_pos = len(raw_args) - 1
         elif len(raw_args) == 3:
@@ -3632,6 +3706,14 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
         ea = a.expr if hasattr(a, 'expr') else a
         abi = getattr(a, 'arg_abi', '') or "scalar"
         char_len = getattr(a, 'char_len', 0) or 0
+        if abi == "omitted" or ea is None:
+            # An OPTIONAL dummy the call omits (the statement form's reorder
+            # left it a placeholder — see ``_reorder_call_args``): its slot
+            # must still be PASSED, as a bare ``nullptr``, exactly where it
+            # belongs.  Falling through would lower a missing expression to an
+            # empty ``f2c_arg()``, which does not compile.
+            args_with_len.append(CppLiteral(value="nullptr"))
+            continue
         arg_expr = lower_expr(ea, ctx)
         if arg_expr is None:
             arg_expr = CppLiteral(value="")
@@ -4491,6 +4573,11 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
                      local_name: str = "") -> CppExpression:
     """Lower a user-defined function/subroutine call with ABI wrapping.
 
+    ``raw_args`` arrive in DUMMY order: the caller resolves the reference's
+    keyword association first (``_call_keyword_arg_exprs``), because the C++
+    argument list is positional.  A caller that reaches here by another route
+    (the assignment-RHS path in ``stmt_hir``) applies the same helper.
+
     Args:
         name: Function name.
         raw_args: List of HIR argument expressions.
@@ -4581,7 +4668,9 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
     return CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name)
 
 
-def _lower_struct_constructor(name: str, raw_args: list, ctx: LowerContext) -> CppExpression:
+def _lower_struct_constructor(name: str, raw_args: list, ctx: LowerContext,
+                              keyword_args: Optional[list] = None
+                              ) -> CppExpression:
     """Lower a structure constructor like config(mode=2, ...) to CppInitializerList.
 
     The actual-to-component binding (keyword reordering, positional fill, the
@@ -4600,7 +4689,8 @@ def _lower_struct_constructor(name: str, raw_args: list, ctx: LowerContext) -> C
     elements = [
         CppLiteral(value=e) if isinstance(e, str) else
         (lower_expr(e, ctx) or CppLiteral(value="0"))
-        for e in ordered_component_values(raw_args, member_names)
+        for e in ordered_component_values(raw_args, member_names,
+                                          keyword_args or [])
     ]
     return CppInitializerList(elements=elements)
 
@@ -4992,8 +5082,25 @@ def _bound_call_expr(binding: Any, expr: Any,
     from these same actuals and recorded on the node (``bound_target``).
     """
     from src.hir.nodes import HirExpr as _HirExpr
-    actuals = [i for i in (expr.indices or []) if isinstance(i, _HirExpr)]
+    # ``Any`` because the list is written by the source as bare expressions
+    # and then, once permuted, holds the ``HirCallArg`` wrappers the reorder
+    # returns — the same mixed shape the call paths accept throughout.
+    actuals: List[Any] = [i for i in (expr.indices or [])
+                          if isinstance(i, _HirExpr)]
     target = bound_target(binding, expr)
+    # Keyword arguments: ``y = o%gen(dummy=value)`` associates by NAME like
+    # any other reference (F2018 R1031/R1033 make the expression and CALL
+    # spellings the same reference).  The dummy list the association reads is
+    # the callee's WITHOUT the passed-object dummy — that one is not written
+    # as an actual, and leaving it in would look like an omitted
+    # (non-OPTIONAL) middle dummy and refuse the reorder.
+    if getattr(expr, 'keyword_args', None):
+        params = ((ctx.callee_signatures or {}).get(target) or {}) \
+            .get("params", [])
+        if params and not getattr(binding, 'nopass', False):
+            params = params[1:]
+        actuals = _reorder_call_args(actuals, expr.keyword_args, params, ctx,
+                                     target)
     args = _bound_call_args(binding, target, expr.target, actuals, ctx)
     return _lower_user_call(target, args, ctx)
 

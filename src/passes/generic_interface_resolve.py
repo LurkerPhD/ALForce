@@ -22,6 +22,7 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 # call-site consumer indexes by.
 from src.passes.callee_signature_pass import CalleeSignaturePass
 from src.hir.implicit import default_implicit_type_name
+from src.hir.keyword_args import associate_actuals
 from src.hir.type_identity import cpp_type_identity, literal_cpp_type
 from src.symbol_table import ScopedSymbolTable
 from src.hir.nodes import (
@@ -286,7 +287,8 @@ class GenericInterfaceResolvePass(Pass):
             return
 
         matched = self._match_procedure(specific_procs, arg_types,
-                                        contained_index, module_proc_map)
+                                        contained_index, module_proc_map,
+                                        getattr(call, 'keyword_args', None) or [])
         if matched:
             call.name = matched
 
@@ -354,6 +356,7 @@ class GenericInterfaceResolvePass(Pass):
     def _match_procedure(specific_procs: List[str], arg_types: List[str],
                          contained_index: Dict[str, HirUnit],
                          module_proc_map: Optional[Dict[str, str]] = None,
+                         keyword_pairs: Any = (),
                          ) -> Optional[str]:
         """Find the first specific procedure whose param types match arg types.
 
@@ -380,27 +383,49 @@ class GenericInterfaceResolvePass(Pass):
         against the declared arity dropped exactly that candidate, and the
         generic name then reached the emitter verbatim
         (``check(error, 0);`` → 'check' was not declared in this scope).
+
+        *keyword_pairs* is the call's ``(dummy_name, actual_index)`` binding,
+        and each candidate is matched through the SAME association rule the
+        lowering uses (``src/hir/keyword_args.py``): an actual written
+        ``dummy=value`` binds to the dummy it NAMES (F2018 15.5.2.4), so
+        comparing the actual list against the dummy list positionally would
+        answer a different question and pick the wrong specific for a
+        reference whose keyword order differs from the dummy order — or, for
+        the corpus shape this exists for, pick none at all and leave the
+        reference untyped -> H008 (``gap_generic_function_keyword_actual``).
+
+        The names are used as written: a keyword actual of a generic
+        reference names the dummy of the SPECIFIC the reference selects
+        (F2018 12.5.2.4 — the interface block declares no dummies of its
+        own), which is exactly the candidate's own dummy list this compares
+        against.  No rewriting is needed here, unlike the type-bound form
+        (``src/hir/bindings.py``), where the binding's spelling may differ
+        from the specific's.
         """
         typable = [sp for sp in specific_procs if sp in contained_index]
         for sp in typable:
             child = contained_index[sp]
             params = CalleeSignaturePass._visible_params(child.params)
-            n_args = len(arg_types)
-            if n_args > len(params):
-                continue
-            # The dummies past the last actual are the ones positional
-            # association leaves unbound — every one of them must be OPTIONAL.
-            if any(not hp.is_optional for hp in params[n_args:]):
+            slots = associate_actuals(len(arg_types), keyword_pairs,
+                                      [getattr(p, 'name', '') for p in params])
+            if slots is None:
                 continue
             match = True
-            for hp, atype in zip(params, arg_types):
+            for hp, slot in zip(params, slots):
+                if slot is None:
+                    # The dummies no actual binds are the ones the call omits
+                    # — every one of them must be OPTIONAL.
+                    if not hp.is_optional:
+                        match = False
+                        break
+                    continue
                 # ``cpp_type_identity`` answers "is this the same Fortran
                 # type as that?" for a dummy as well as an actual.
                 # ``cpp_type.name`` — the flat view this used to read —
                 # answers None for every type whose class carries no name
                 # (a CHARACTER dummy), so such a specific could never be
                 # matched by anything.
-                if atype is None or cpp_type_identity(hp.cpp_type) != atype:
+                if cpp_type_identity(hp.cpp_type) != arg_types[slot]:
                     match = False
                     break
             if match:

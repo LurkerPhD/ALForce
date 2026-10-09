@@ -23,6 +23,7 @@ from src.cpp_ir.cpp_types import (CppStringType as _CppStringType, CppArrayType,
 from src.hir.call_args import (call_actual_dummies, dummy_is_procedure,
                                dummy_uses_class_descriptor)
 from src.hir.bindings import build_struct_bindings
+from src.hir.keyword_args import associate_actuals
 from src.hir.entries import entry_names_of
 from src.hir.nodes import (
     HirUnit, HirCall, HirCallArg,
@@ -286,9 +287,24 @@ class CallABIClassifierPass(Pass):
         callee_sig = self._callee_signatures.get(reached_call_name(node))
         dummies = call_actual_dummies(node, self._callee_signatures,
                                       self._struct_bindings)
+        # Which DUMMY each written actual binds: an actual written
+        # ``dummy=value`` binds to the dummy it NAMES (F2018 15.5.2.4), so the
+        # actual's POSITION is not the dummy's position.  ``char_index`` /
+        # ``_char_desc_index`` are keyed by DUMMY position, so they are asked
+        # about ``di``; ``dummies`` (``call_actual_dummies``) is keyed by
+        # WRITTEN position — it strips the passed-object dummy a type-bound
+        # reference never writes — so it is asked about ``i``.  Positional
+        # calls are unaffected: both projections are the identity there.
+        _slots = associate_actuals(
+            len(node.args), getattr(node, 'keyword_args', None) or [],
+            [getattr(p, 'name', '') for p in (callee_sig or {}).get("params")
+             or []])
+        _slot_of = ({actual: di for di, actual in enumerate(_slots)
+                     if actual is not None} if _slots is not None else {})
         for i, a in enumerate(node.args):
             if not isinstance(a, HirCallArg):
                 continue
+            di = _slot_of.get(i, i)
             # A written actual bound to a POLYMORPHIC (``class(t)``) dummy of
             # a NATIVE module procedure crosses as the compiler's descriptor,
             # not as the object's address (see ``abi/arg_classes.py``
@@ -300,11 +316,11 @@ class CallABIClassifierPass(Pass):
                    for d in (dummies[i] if i < len(dummies) else [])):
                 a.arg_abi = "class_descriptor"
                 continue
-            declared_char_len = callee_char_dict.get(i, 0)
+            declared_char_len = callee_char_dict.get(di, 0)
             a.arg_abi = self._classify_arg(
-                a.expr, i, ac_set, gs, unit_names, current_params, all_params,
+                a.expr, di, ac_set, gs, unit_names, current_params, all_params,
                 declared_char_len=declared_char_len,
-                callee_dummy_is_char_descriptor=i in callee_desc_set,
+                callee_dummy_is_char_descriptor=di in callee_desc_set,
                 current_name=current_name,
                 entry_names=entry_names,
                 local_var_refs=local_var_refs,

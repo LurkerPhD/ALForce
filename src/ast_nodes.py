@@ -810,6 +810,16 @@ class FunctionCall(ASTNode):
     name: str = ""
     args: list = field(default_factory=list)
     is_intrinsic: bool = False
+    # Fortran keyword arguments of an EXPRESSION-form call — a function
+    # reference written ``f(dummy=value)`` (F2018 R1520 ``actual-arg-spec``),
+    # as ``(dummy_name_lower, arg_index)`` pairs indexed into ``args``.  Same
+    # shape and same rule as ``Call.keyword_args`` for the statement form
+    # (F2018 15.5.2.4: an actual written ``dummy=value`` binds to the dummy it
+    # NAMES).  Without it the parser left the association inside a
+    # ``BinaryOp("=")`` — so the actual count was silently halved and a
+    # generic reference the actuals must resolve stayed untyped
+    # (``gap_generic_function_keyword_actual``).
+    keyword_args: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.FUNCTION_CALL

@@ -588,9 +588,12 @@ def _lower_func_ret_call(stmt: HirAssignment, ctx: LowerContext) -> Optional[Lis
     if not isinstance(stmt.target, HirVariable):
         return None
     lhs_name = stmt.target.name.lower()
-    from src.lowering.expr_hir import _call_args_exprs, _lower_user_call, is_retbuf_name
+    from src.lowering.expr_hir import (_call_args_exprs,
+                                       _call_keyword_arg_exprs,
+                                       _lower_user_call, is_retbuf_name)
     call_expr = _lower_user_call(
-        callee, _call_args_exprs(stmt.value.args), ctx,
+        callee, _call_args_exprs(
+            _call_keyword_arg_exprs(stmt.value, ctx)), ctx,
         ret_target_name=lhs_name)
     if isinstance(call_expr, CppVariableRef) \
             and is_retbuf_name(call_expr.name):
@@ -1553,6 +1556,11 @@ def _make_range_replacer(dim_pos: int, lv: str, lhs_lo: Optional[HirExpr] = None
             # CHARACTER actual to the default "scalar" ABI when the callee is
             # external (audit 10.5-6).
             # ``args`` is heterogeneous (HirCallArg wrappers and bare exprs).
+            # ``keyword_args`` rides along for the same reason: the rewrite is
+            # 1:1 in argument order and length, so the recorded
+            # ``(dummy, arg_index)`` binding still addresses the same actuals
+            # — and dropping it would silently restore SOURCE order for a
+            # call that must be emitted in DUMMY order.
             new_args: List[Any] = []
             for a in expr.args:
                 if isinstance(a, HirCallArg):
@@ -1563,7 +1571,9 @@ def _make_range_replacer(dim_pos: int, lv: str, lhs_lo: Optional[HirExpr] = None
                         char_len=a.char_len))
                 else:
                     new_args.append(_replace_ranges(a))
-            return HirFunctionCall(name=expr.name, args=new_args, is_intrinsic=expr.is_intrinsic)
+            return HirFunctionCall(name=expr.name, args=new_args,
+                                   is_intrinsic=expr.is_intrinsic,
+                                   keyword_args=list(expr.keyword_args))
         return expr
     return _replace_ranges
 
@@ -4254,6 +4264,9 @@ def _make_element_wise(expr: Optional[HirExpr], ctx: LowerContext,
             name=expr.name, args=_element_wise_call_args(expr, ctx, index_var),
             is_intrinsic=expr.is_intrinsic,
             cpp_intrinsic_name=expr.cpp_intrinsic_name,
+            # 1:1 in argument order and length, so the recorded keyword
+            # binding still addresses the same actuals (see ``_replace_ranges``).
+            keyword_args=list(expr.keyword_args),
         )
 
     if isinstance(expr, HirArrayRef):

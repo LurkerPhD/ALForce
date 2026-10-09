@@ -4626,19 +4626,27 @@ class FortranParser(_ExprMixin):
         return cur
 
     def _make_member_array_ref(self, target: Any, member: str,
-                               indices: list) -> dict:
+                               indices: list,
+                               keyword_args: Optional[list] = None) -> dict:
         """Build a MemberArrayRef over an existing member-access chain.
 
         The member array subscript ``obj%member(i)`` keeps the FULL target
         expression (e.g. ``arr(i)%member(j)`` → target=``arr(i)``), because
         flattening to a bare ``target_name`` loses the outer subscript.
+
+        ``keyword_args`` carries the association of a member reference written
+        ``o%binding(dummy=value)`` — the expression spelling of a type-bound
+        call (F2018 R1031/R1033).  It is absent for an ordinary subscript.
         """
-        return {
+        node = {
             "__type__": "MemberArrayRef",
             "target": target,
             "member": (member or "").lower(),
             "indices": indices,
         }
+        if keyword_args:
+            node["keyword_args"] = keyword_args
+        return node
 
     def _parse_indexed_target(self, name: str, target: Any) -> Any:
         """Parse ``target(...)`` array/substring access and any ``=`` assignment.

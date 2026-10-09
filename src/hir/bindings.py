@@ -285,6 +285,17 @@ def _params_match(params: List[Any],
     OPTIONAL, and every associated pair must have the same type.  A ``None``
     type identity on either side cannot be proven equal — the identity
     predicate is the authority and it never guesses.
+
+    ``keyword_pairs`` is the call's ``(dummy_name, actual_index)`` binding.
+    The names are used as written, against *this* candidate's dummy list:
+    that is what the association rule reads, and it is the right question
+    because a keyword actual of a reference names the dummy of the SPECIFIC
+    the reference selects (F2018 12.5.2.4 — an interface block declares no
+    dummies of its own).  A name no dummy of this candidate has leaves the
+    association undeterminable, so the candidate is refused rather than
+    guessed at positionally.  One rule, both reference forms: this is the
+    same call ``GenericInterfaceResolvePass`` makes of it for an ordinary
+    (non-type-bound) generic reference.
     """
     slots = associate_actuals(len(actual_types), keyword_pairs,
                               [getattr(p, 'name', '') for p in params])

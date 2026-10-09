@@ -1058,7 +1058,6 @@ class ExprTypeResolutionPass(Pass):
         (``None``), never a defaulted width.
         """
         from src.hir.const_expr import eval_kind_constant
-        from src.hir.nodes import HirBinaryOp, HirVariable
         from src.intrinsics import TYPE_CONVERSION_INTRINSICS
         family = TYPE_CONVERSION_INTRINSICS.get((expr.name or "").upper())
         if family is None:
@@ -1068,15 +1067,16 @@ class ExprTypeResolutionPass(Pass):
              self._current_unit), {})
         positional: List[Any] = []
         selector: Optional[HirExpr] = None
-        for a in expr.args:
+        # ``KIND=`` is carried as the call's keyword binding (the parser
+        # records the dummy NAME on ``HirFunctionCall.keyword_args``), so the
+        # selector is the operand bound to "kind" — never an
+        # assignment-shaped operand.
+        _kw = {str(n).lower(): i
+               for (n, i) in (getattr(expr, 'keyword_args', None) or [])}
+        for _i, a in enumerate(expr.args):
             e = getattr(a, "expr", None)
-            # ``KIND=8`` parses as the assignment-shaped node the other
-            # keyword-argument readers consume (see the lowering counterpart
-            # ``_intrinsic_kind_arg``).
-            if (isinstance(e, HirBinaryOp) and e.op == "="
-                    and isinstance(e.left, HirVariable)
-                    and str(e.left.name).lower() == "kind"):
-                selector = e.right
+            if _kw.get("kind") == _i:
+                selector = e
                 break
             positional.append(e)
         if selector is None and len(positional) > 1:
@@ -1197,9 +1197,14 @@ class ExprTypeResolutionPass(Pass):
             # calls the specific whose dummies are ASSOCIATED with the
             # actuals (F2018 15.5.2.4) — by position for the positional ones
             # and by NAME for the ones written ``dummy=value``, which is why
-            # the call's keyword bindings are part of the question.  The
+            # the reference's keyword bindings are part of the question.  They
+            # ride on the node itself for the expression spelling
+            # (``o%gen(dummy=value)``) and are passed in for the CALL
+            # statement's designator, whose actuals live on the call.  The
             # answer is recorded on the node, because the lowering emits the
             # call to it and must not re-decide.
+            if not keyword_pairs:
+                keyword_pairs = getattr(expr, 'keyword_args', None) or ()
             target = select_generic_target(
                 binding, self._struct_bindings.get(sname, {}),
                 [self._resolve(a) for a in actuals] if actuals is not None

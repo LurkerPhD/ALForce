@@ -30,7 +30,7 @@ module re-deriving them.
 from __future__ import annotations
 from typing import Any, List, Sequence, Tuple, Union
 
-from src.hir.nodes import HirBinaryOp, HirCallArg, HirExpr, HirVariable
+from src.hir.nodes import HirCallArg, HirExpr
 
 # One component of a derived type: its (lower-case) name and its DECLARED
 # default value, already rendered as C++ text — or ``None`` when the component
@@ -67,7 +67,8 @@ DEFAULT_INIT_TEXT = "{}"
 
 
 def ordered_component_values(args: Sequence[Any],
-                             components: Sequence[Component]
+                             components: Sequence[Component],
+                             keyword_pairs: Sequence[Any] = ()
                              ) -> List[Union[HirExpr, str]]:
     """One value per component of *components*, in declaration order.
 
@@ -75,6 +76,11 @@ def ordered_component_values(args: Sequence[Any],
     nodes, or the ``HirCallArg`` wrappers a classified call carries (the
     lowering path unwraps its arguments before calling and the fold does not,
     so both spellings are accepted here rather than at each call site).
+    *keyword_pairs* is the constructor's recorded ``(component_name,
+    actual_index)`` association (``HirFunctionCall.keyword_args``, F2018
+    R1520) — the parser carries it by NAME, and reading it here is what keeps
+    the association out of the operand's SHAPE (a positional actual spelled
+    ``a = b`` used to be indistinguishable from a keyword one).
 
     A component named by a keyword actual takes that actual's value; failing
     that it takes the next positional actual no earlier component consumed
@@ -97,11 +103,18 @@ def ordered_component_values(args: Sequence[Any],
     """
     kw_values: dict = {}
     positional: List[Any] = []
-    for arg in args:
+    # Which actuals are keywords, and which component each one names, is the
+    # call's recorded binding (``src/hir/keyword_args.py`` is the association
+    # RULE; the binding is the parser's answer for one call).  Reading the
+    # binding rather than the operand's SHAPE is what keeps a positional
+    # actual spelled ``a = b`` out of it — the shape test cannot tell the two
+    # apart, and the parser can.
+    by_index = {i: str(n).lower() for (n, i) in (keyword_pairs or [])}
+    for i, arg in enumerate(args):
         arg = arg.expr if isinstance(arg, HirCallArg) else arg
-        if isinstance(arg, HirBinaryOp) and arg.op == "=" \
-                and isinstance(arg.left, HirVariable):
-            kw_values[arg.left.name.lower()] = arg.right
+        kw_name = by_index.get(i)
+        if kw_name is not None:
+            kw_values[kw_name] = arg
         else:
             positional.append(arg)
 

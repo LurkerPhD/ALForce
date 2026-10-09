@@ -583,7 +583,9 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
     if _members is not None:
         from src.hir.struct_ctor import ordered_component_values
         parts = []
-        for value in ordered_component_values(expr.args, _members):
+        for value in ordered_component_values(
+                expr.args, _members,
+                getattr(expr, 'keyword_args', None) or []):
             # An element that is already C++ text is the rendered default of a
             # component no actual initialized; otherwise it is an HIR
             # expression — possibly another structure constructor, so the

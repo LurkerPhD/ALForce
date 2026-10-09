@@ -51,6 +51,12 @@ class _ExprHost:
     def _peek_next_kind(self) -> Optional[TokenKind]:
         raise NotImplementedError
 
+    # The token stream and its cursor.  ``_try_consume_keyword_arg`` below
+    # reads ONE token past the cursor (is the next token a bare ``=``?), which
+    # ``peek()``/``advance()`` cannot express without consuming.
+    tokens: List[Any]
+    pos: int
+
     def _try_parse_implied_do(self) -> Optional[Any]:
         raise NotImplementedError
 
@@ -62,7 +68,8 @@ class _ExprHost:
     _param_values: dict
 
     def _make_member_array_ref(self, target: Any, member: str,
-                               args: Any) -> Any:
+                               args: Any,
+                               keyword_args: Optional[list] = None) -> Any:
         raise NotImplementedError
 
 
@@ -209,12 +216,19 @@ class _ExprMixin(_ExprHost):
         left = MemberAccess(target=left, member=member_name)
         if self.match(TokenKind.DELIMITER, "("):
             self.advance()
-            indices = self._parse_expression_list()
+            # ``o%binding(dummy=value)`` is the member-access spelling of the
+            # SAME reference ``call o%binding(dummy=value)`` writes as a
+            # statement (F2018 R1031/R1033), so the parenthesized list
+            # associates keywords exactly like a call's — see
+            # ``_try_consume_keyword_arg``.  For a genuine array subscript the
+            # association is empty and nothing changes.
+            keyword_args: list = []
+            indices = self._parse_expression_list(keywords=keyword_args)
             self.expect(TokenKind.DELIMITER, ")")
             # Keep the FULL target chain so arr(i)%member(j) does not lose
             # the outer subscript (a bare target_name cannot express it).
             return self._make_member_array_ref(left.target, member_name,
-                                               indices)
+                                               indices, keyword_args)
         return left
 
     def _try_kind_prefixed_char_literal(self) -> Optional[Literal]:
@@ -257,6 +271,42 @@ class _ExprMixin(_ExprHost):
             return None
         self.advance()  # the kind-param and its '_' (e.g. ck_ / 1_)
         return Literal(value=self.advance().value, lit_type="CHARACTER")
+
+    def _try_consume_keyword_arg(self) -> Optional[str]:
+        """Recognize ``NAME = ...`` at an argument-list position.
+
+        F2018 R1520 ``actual-arg-spec`` is either ``actual-arg`` or
+        ``keyword = actual-arg``, and a keyword names the DUMMY the value
+        binds to (F2018 15.5.2.4).  The parser must therefore record the
+        association — the callee is unknown here, so only the NAME can be
+        carried and the caller resolves it against the callee's dummies.
+
+        The test is exactly the one ``parse_call`` applies to a CALL
+        statement's keyword: a NAME immediately followed by a bare ``=``.
+        There is no ambiguity to guard against, because FORTRAN HAS NO ``=``
+        OPERATOR IN AN EXPRESSION — ``==`` / ``/=`` / ``<=`` / ``>=`` / the
+        dotted comparisons are single tokens the lexer produces, and the
+        ``"=": 1`` precedence entry exists only so the pre-existing readers
+        (structure constructors, intrinsic ``KIND=`` selectors) can spell an
+        association as an assignment-shaped node.  So any number of keyword
+        actuals may follow one another (``kv(r = 2.0, i = 7)``) in any order,
+        and there is no "after the first keyword" state to keep.
+
+        Returns the lower-cased name and consumes the name and the ``=`` when
+        it matched, else ``None`` with the cursor untouched.
+        """
+        tok = self.peek()
+        if tok.kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            return None
+        if self.pos + 1 >= len(self.tokens):
+            return None
+        nxt = self.tokens[self.pos + 1]
+        if nxt.kind is not TokenKind.OPERATOR or nxt.value != "=":
+            return None
+        name = str(tok.value).lower()
+        self.advance()  # the name
+        self.advance()  # '='
+        return name
 
     def parse_primary(self) -> Optional[ASTNode]:
         """Parse a primary expression."""
@@ -399,7 +449,8 @@ class _ExprMixin(_ExprHost):
                                    else Literal(value=1, lit_type="INTEGER"))
             self.expect(TokenKind.DELIMITER, ")")
             return ArrayRef(name=name, indices=indices)
-        first = self.parse_expression()
+        keyword_args: list = []
+        first = self._parse_actual_arg(keyword_args)
         if first is None:
             self.expect(TokenKind.DELIMITER, ")")
             return FunctionCall(name=name, args=[])
@@ -407,16 +458,37 @@ class _ExprMixin(_ExprHost):
             return self._parse_multi_dim_range(name, first)
         if self.match(TokenKind.DELIMITER, ","):
             self.advance()
-            rest = self._parse_expression_list()
+            # The leading actual may itself have been a keyword, and the
+            # association is counted among THIS list's actuals — hence the
+            # out-list is threaded through rather than returned.
+            rest = self._parse_expression_list(keywords=keyword_args,
+                                               keyword_offset=1)
             args = [first] + rest
             self.expect(TokenKind.DELIMITER, ")")
             if any(isinstance(a, list) for a in args):
                 return ArrayRef(name=name, indices=args)
             return self._maybe_substring_suffix(
-                FunctionCall(name=name, args=args))
+                FunctionCall(name=name, args=args,
+                             keyword_args=keyword_args))
         self.expect(TokenKind.DELIMITER, ")")
         return self._maybe_substring_suffix(
-            FunctionCall(name=name, args=[first]))
+            FunctionCall(name=name, args=[first],
+                         keyword_args=keyword_args))
+
+    def _parse_actual_arg(self, keywords: List[Any]) -> Optional[ASTNode]:
+        """One actual at the HEAD of an argument list, appending its keyword.
+
+        The head is parsed by ``parse_expression`` directly (it is what tells
+        a call from a range subscript), so the ``NAME = value`` recognition
+        the rest of the list gets from ``_parse_expression_list`` has to be
+        applied here too — otherwise ``kv(r = 2.0, i = 7)`` records a keyword
+        for the second actual only, and the first one is lost as a comparison.
+        """
+        kw_name = self._try_consume_keyword_arg()
+        expr = self.parse_expression()
+        if kw_name is not None and expr is not None:
+            keywords.append((kw_name, 0))   # the head IS actual 0
+        return expr
 
     def _parse_slash_array_constructor(self) -> ArrayConstructor:
         """Parse an old-style ``(/ values /)`` array constructor."""
@@ -572,7 +644,9 @@ class _ExprMixin(_ExprHost):
         else:
             return Literal(value=tok.value, lit_type=lit_type)
 
-    def _parse_expression_list(self, implied_do: bool = False) -> list:
+    def _parse_expression_list(self, implied_do: bool = False,
+                               keywords: Optional[List[Any]] = None,
+                               keyword_offset: int = 0) -> list:
         """Parse a list of expressions separated by commas, stopping at ) or EOL.
 
         *implied_do* admits an implied-DO element (F2018 R771
@@ -580,6 +654,16 @@ class _ExprMixin(_ExprHost):
         same list shape is also used for subscripts and argument lists, where
         an implied-DO is not part of the grammar, so the capability is opt-in
         rather than always on.
+
+        *keywords* opts an ARGUMENT list in to ``NAME = value`` association
+        (F2018 R1520/15.5.2.4): each recognized keyword appends its
+        ``(name_lower, actual_index)`` pair — the same shape ``parse_call``
+        records for a CALL statement — so the caller can carry it on the
+        ``FunctionCall``.  *keyword_offset* is how many actuals of that call
+        precede this list, because the index is counted over the CALL's whole
+        argument list while this function numbers only its own.  A list that
+        passes no *keywords* (a subscript, an array constructor, an I/O list)
+        keeps reading ``=`` as the expression parser does.
         """
         exprs: list = []
         depth = 0
@@ -662,8 +746,14 @@ class _ExprMixin(_ExprHost):
                     continue
             if tok.kind == TokenKind.OPERATOR or tok.kind in _EXPR_START or \
                (tok.kind == TokenKind.DELIMITER and tok.value in ("(/", "[", "(")):
+                kw_name = None
+                if keywords is not None:
+                    kw_name = self._try_consume_keyword_arg()
                 expr = self.parse_expression()
                 if expr is not None:
+                    if kw_name is not None and keywords is not None:
+                        keywords.append((kw_name,
+                                         keyword_offset + len(exprs)))
                     exprs.append(expr)
                     just_comma = False
                 else:

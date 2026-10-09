@@ -2378,10 +2378,20 @@ class FortranASTToHIRPass(Pass):
         is_intrin = node.get("is_intrinsic", False)
         if raw_name.lower() not in self._unit_stmt_funcs:
             is_intrin = is_intrin or raw_name.upper() in INTRINSIC_NAMES
+        # The HIR argument list is built from the dict entries only (a
+        # non-dict entry converts to nothing), so a keyword's AST index is
+        # remapped onto the HIR list — the same reason the CALL statement
+        # branch above carries the binding by NAME (round-25 audit, F5).
+        raw_args = node.get("args", [])
+        hir_args: List[HirCallArg] = [
+            HirCallArg(expr=self._convert_expr(a)) for a in raw_args
+            if isinstance(a, dict)]
         return HirFunctionCall(
             name=raw_name.lower(),
-            args=[HirCallArg(expr=self._convert_expr(a)) for a in node.get("args", [])],
+            args=hir_args,
             is_intrinsic=is_intrin,
+            keyword_args=self._remap_keyword_pairs(
+                node.get("keyword_args"), raw_args),
         )
 
     def _convert_member_array_ref(self, node: Dict[str, Any]) -> HirExpr:
@@ -2424,7 +2434,29 @@ class FortranASTToHIRPass(Pass):
             target=conv_target,
             member=member,
             indices=[self._convert_expr(i) for i in raw_indices],
+            # ``o%binding(dummy=value)`` — the expression spelling of a
+            # type-bound reference — carries the same association a call
+            # does; remapped onto the HIR index list (see
+            # ``_convert_call_expr``), so the recorded index addresses the
+            # actual it was written at.
+            keyword_args=self._remap_keyword_pairs(
+                node.get("keyword_args"), raw_indices),
         )
+
+    @staticmethod
+    def _remap_keyword_pairs(pairs: Any, raw_args: Any) -> List[Any]:
+        """``(name_lower, hir_index)`` from an AST keyword binding, dropping
+        an entry whose index addresses an argument that does not survive
+        conversion (a non-dict element of the AST list)."""
+        out: List[Any] = []
+        for _n, _i in (pairs or []):
+            if not isinstance(_i, int) or not (0 <= _i < len(raw_args)):
+                continue
+            if not isinstance(raw_args[_i], dict):
+                continue
+            out.append((str(_n).lower(),
+                        sum(1 for _a in raw_args[:_i] if isinstance(_a, dict))))
+        return out
 
     def _convert_implied_do_expr(self, node: Dict[str, Any]) -> HirImpliedDo:
         raw_body = node.get("body", [])

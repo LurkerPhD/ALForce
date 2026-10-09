@@ -1120,6 +1120,14 @@ class HirFunctionCall(HirExpr):
     args: List[HirCallArg] = field(default_factory=list)
     is_intrinsic: bool = False
     cpp_intrinsic_name: str = ""  # C++ name if intrinsic
+    # Fortran keyword arguments of an EXPRESSION-form call — a function
+    # reference written ``f(dummy=value)`` (F2018 R1520) — as
+    # ``(dummy_name_lower, arg_index)`` pairs indexed into ``args``.  The
+    # statement form carries the same field on ``HirCall``; both are resolved
+    # against the callee's dummy names by the one association authority
+    # (``src/hir/keyword_args.py``), which is what the generic matcher and the
+    # lowering each consult.
+    keyword_args: List[Any] = field(default_factory=list)
 
 
 @dataclass
@@ -1156,6 +1164,12 @@ class HirMemberAccess(HirExpr):
     # a consumer counting this reference's ABI slots must read it rather than
     # assume one — an unconditional slot miscounts every NOPASS binding.
     bound_nopass: bool = False
+    # Fortran keyword arguments of a TYPE-BOUND reference written in its
+    # expression spelling (``y = o%gen(dummy=value)``, F2018 R1031/R1033 —
+    # the same reference ``call o%gen(dummy=value)`` writes as a statement):
+    # ``(dummy_name_lower, actual_index)`` pairs indexing ``indices``.  Empty
+    # for a data-member subscript, which has no association to carry.
+    keyword_args: List[Any] = field(default_factory=list)
 
 
 @dataclass

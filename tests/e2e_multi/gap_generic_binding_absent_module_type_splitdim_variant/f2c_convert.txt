@@ -1,0 +1,17 @@
+# gap_generic_binding_absent_module_type_splitdim_variant
+#
+# ONLY the consumer is converted.  include/sdm_mod.f90 is on the include path
+# (the helper passes <dir>/include to the pipeline) but is NOT a conversion
+# input — exactly the corpus shape, where a MODULE producer stays unconverted
+# until every one of its consumers has PASSed
+# (scripts_v2/edd/dependency.py::producer_ready).
+#
+# Same gap as gap_generic_binding_absent_module_type, with a DISCRIMINATING
+# binding: the generic names two specifics of equal arity whose element types
+# are identical, differing only in RANK, and the array dummy is written in the
+# F77 SPLIT form (a separate `dimension a(4)` statement).  The array-ness
+# therefore lives on the symbol table, not on the type declaration line, so a
+# fix that resolves the dummies without first populating global_symbols
+# mis-types the array dummy as a scalar, matches the scalar actual to the
+# array specific, and emits a wrong call that still builds.
+sdm_use.f90

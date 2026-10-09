@@ -1,0 +1,15 @@
+# gap_generic_binding_absent_module_type_variant
+#
+# ONLY the consumer is converted.  include/vga_mod.f90 is on the include path
+# (the helper passes <dir>/include to the pipeline) but is NOT a conversion
+# input — exactly the corpus shape, where a MODULE producer stays unconverted
+# until every one of its consumers has PASSed
+# (scripts_v2/edd/dependency.py::producer_ready).
+#
+# Same gap as gap_generic_binding_absent_module_type, with a DISCRIMINATING
+# binding: the generic names three specifics that differ in ARITY and in
+# DUMMY FORM (assumed-shape array + count / one integer / character), so a
+# proxy fix ("pick the first specific", or exempt the untyped member access
+# from the H008 gate) mis-dispatches or fails to build.  Only resolving the
+# native dummies' types selects the right specific for each call.
+vga_use.f90

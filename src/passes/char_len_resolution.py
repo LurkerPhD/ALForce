@@ -74,7 +74,7 @@ class CharLenResolutionPass(Pass):
         # consumer to fstring<1>.  Resolve to a fixed point instead —
         # declarations whose LEN() target is not finalized yet keep their
         # marker and are retried on the next round.
-        units, host_map = self._flatten_units(ctx.hir_units)
+        units = self._flatten_units(ctx.hir_units)
         self._decl_index: Optional[Dict[str, List[HirDeclaration]]] = \
             self._build_decl_index(units)
         try:
@@ -89,9 +89,18 @@ class CharLenResolutionPass(Pass):
                     # ``gs.get`` only sees the global scope and the length-1
                     # placeholder survives on the unit symbol, feeding a
                     # wrong hidden length to call lowering.
-                    gs.set_current_unit(
-                        hu.name.lower(),
-                        host_name=host_map.get(hu.name.lower()))
+                    #
+                    # The host-association parent comes from the symbol table
+                    # itself: SymbolCollectorPass (pass 2) recorded each
+                    # CONTAINS child's host keyed by the child's own
+                    # ``(file_id, unit)`` identity, and ``set_current_unit``
+                    # derives the host from that record.  A locally built
+                    # name-keyed child→host map — what this pass used to pass
+                    # here — collapses same-named children (two files' INNER1)
+                    # onto one entry, the exact proxy the keyed record
+                    # replaced (gap_same_name_contains; AGENTS.md §5/#8).
+                    gs.set_current_unit(hu.name.lower(),
+                                        file_id=hu.file_id or "")
                     p, d = self._resolve_unit(hu, ctx)
                     progress = progress or p
                     deferred = deferred or d
@@ -101,34 +110,30 @@ class CharLenResolutionPass(Pass):
                     # A deferred LEN() target that never finalizes (e.g. a
                     # circular length dependency) — degrade the stragglers so
                     # no marker survives into lowering.
-                    self._finalize_deferred(units, ctx, host_map)
+                    self._finalize_deferred(units, ctx)
                     break
             else:
                 # Round cap reached with a still-open LEN() chain — fall
                 # back to assumed-length for the stragglers.
-                self._finalize_deferred(units, ctx, host_map)
+                self._finalize_deferred(units, ctx)
         finally:
             self._decl_index = None
         gs.set_current_unit(None)
         return PassResult.success(input_data)
 
     @staticmethod
-    def _flatten_units(hir_units: List[HirUnit]) -> Tuple[List[HirUnit], Dict[str, str]]:
+    def _flatten_units(hir_units: List[HirUnit]) -> List[HirUnit]:
         """Flatten top-level units plus their CONTAINS children, in order.
 
-        Returns ``(units, host_map)`` where *host_map* records each child's
-        direct host (lowercased names) so per-unit resolution can pass the
-        host-association parent explicitly (same-named children under
-        different hosts stay distinct).
+        The units carry their own ``file_id``, so each keeps its identity
+        when its scope is entered (``set_current_unit(..., file_id=...)``).
         """
         units = []
-        host_map = {}
         for hu in hir_units:
             units.append(hu)
             for child in getattr(hu, 'contains', []):
                 units.append(child)
-                host_map[child.name.lower()] = hu.name.lower()
-        return units, host_map
+        return units
 
     def _build_decl_index(self, units: List[HirUnit]) -> Dict[str, List[HirDeclaration]]:
         """Index variable name → declaring CHARACTER HirDeclaration.
@@ -164,13 +169,12 @@ class CharLenResolutionPass(Pass):
         return any(d.length_name or d.length_expr is not None
                    for d in decls)
 
-    def _finalize_deferred(self, units: List[HirUnit], ctx: PassContext,
-                           host_map: Optional[Dict[str, str]] = None) -> None:
+    def _finalize_deferred(self, units: List[HirUnit],
+                           ctx: PassContext) -> None:
         """Degrade declarations still carrying an unresolved LEN() marker."""
-        host_map = host_map or {}
         for hu in units:
             ctx.global_symbols.set_current_unit(
-                hu.name.lower(), host_name=host_map.get(hu.name.lower()))
+                hu.name.lower(), file_id=hu.file_id or "")
             self._resolve_unit(hu, ctx, force_degrade=True)
 
     def _resolve_unit(self, hu: HirUnit, ctx: PassContext,

@@ -464,7 +464,8 @@ class SymbolCollectorPass(Pass):
         for child in getattr(hu, 'contains', []):
             _cname = child.name.lower() if child.name else ""
             if uname and _cname:
-                self._symbols.set_host(_cname, uname)
+                self._symbols.set_host(_cname, uname,
+                                       file_id=hu.file_id or "")
             self._collect_from_hir_unit(child, flags)
     def _annotate_unit_usage(self, hu: HirUnit,
                              use_imported: Optional[Set[str]] = None) -> None:

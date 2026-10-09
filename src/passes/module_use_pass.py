@@ -31,6 +31,7 @@ from src.hir.nodes import (
     HirUnitKind, HirDeclaration, HirUseStmt, HirLiteral, HirUnaryOp,
     HirSymbol, HirUnit, HirExpr,
 )
+from src.hir import branch_scope
 from src.ast_nodes import FortranType, NodeType
 from src.intrinsics import INTRINSIC_MODULE_NAMES
 from src.type_mapping import (
@@ -297,6 +298,15 @@ class ModuleUsePass(Pass):
                 n.lower() for n in getattr(hu, 'private_names', [])}
             for stmt in hu.body:
                 if not isinstance(stmt, HirDeclaration):
+                    continue
+                # A declaration in a conditional branch THIS FILE'S BUILD does
+                # not compile is not one of the module's variables: it would
+                # register a symbol for a program that is not being built, and
+                # its ``init_value`` is the branch's, not the build's.
+                # ``json_kinds`` declares ``IK`` in every branch of its chain
+                # and the first (``int8``) used to win over the build's own
+                # (``int32``).  See src/hir/branch_scope.py.
+                if not branch_scope.is_compiled(stmt):
                     continue
                 for sym in stmt.variables:
                     vname = sym.name.lower()

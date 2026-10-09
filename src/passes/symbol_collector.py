@@ -26,6 +26,7 @@ from src.type_mapping import (
 )
 from src.cpp_ir.emitter import emit_abi_func_name
 from src.hir.implicit import default_implicit_rules, collect_implicit_rules
+from src.hir import branch_scope
 
 
 def _cpp_type_name(tp: Optional[CppType]) -> str:
@@ -670,6 +671,17 @@ class SymbolCollectorPass(Pass):
         ``frozenset`` default is safe precisely because nothing mutates it.
         """
         if not isinstance(stmt, HirDeclaration):
+            return
+        # A declaration in a conditional branch THIS FILE'S BUILD does not
+        # compile declares nothing of the program being built, so it must not
+        # enter the symbol table — which is the single authority for "what
+        # does this name denote".  ``json_kinds`` declares ``IK`` in every
+        # branch of its chain: registering the first (``int8``, 1 byte) made
+        # every reader of ``IK`` see 1 byte where the build's own branch
+        # (``#else`` → ``int32``) has 4, and a generic specific's dummy came
+        # out ``f2c_i1`` against a 4-byte actual (H008).  See
+        # src/hir/branch_scope.py.
+        if not branch_scope.is_compiled(stmt):
             return
         var_type = stmt.var_type
 

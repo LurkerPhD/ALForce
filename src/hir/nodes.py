@@ -183,6 +183,16 @@ class HirStmt:
     """Base class for all HIR statements."""
     label: int = 0  # Fortran statement label (0 = none)
     source_loc: Any = None  # SourceLocation for diagnostics
+    # Whether THIS file's build compiles this statement's source line
+    # (``src/hir/branch_scope.py``).  ``True``: outside every conditional
+    # group, or inside the group branch the build takes — the statement is
+    # part of the program being built.  ``False``: inside a branch the build
+    # does NOT compile, so it declares nothing of that program and no
+    # per-name fact may be read from it (F2018 6.3.2 / the C preprocessor's
+    # branch cut).  ``None``: nothing to decide — the file has no conditional
+    # group, or the question could not be answered — which is also the state
+    # of every statement a later pass synthesizes.
+    compiled: Optional[bool] = None
 
 
 @dataclass

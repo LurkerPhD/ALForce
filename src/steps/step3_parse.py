@@ -159,6 +159,14 @@ def _parse_file_worker(finfo: dict) -> dict:
     result["id"] = finfo["id"]
     result["source_path"] = source_path
     result["flags"] = finfo.get("flags", {})
+    # The build's conditional-compilation branch scope, as line numbers of the
+    # text just parsed (``None`` = the file has no conditional group).  Carried
+    # on the FILE, because the question it answers — "does the build compile
+    # this source line?" — is a property of the file, and the units parsed out
+    # of it are the only place a HIR statement is born.  See
+    # ``src/hir/branch_scope.py`` for what consumes it and why the analysis,
+    # and not the emission, has to know.
+    result["compiled_lines"] = finfo.get("compiled_lines")
     return result
 
 

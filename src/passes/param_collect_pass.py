@@ -19,6 +19,7 @@ from src.hir.nodes import (
     HirDeclaration, HirLiteral, HirExpr, HirSymbol, HirStmt, HirUnit,
 )
 from src.hir.implicit import collect_implicit_rules
+from src.hir import branch_scope
 from src.param_expr import resolve_hir_param_expr, seed_param_values_from_imports
 
 
@@ -120,6 +121,13 @@ class ParamCollectPass(Pass):
                 continue
             if stmt.var_type != "PARAMETER" and "PARAMETER" not in [a.upper() for a in stmt.attributes]:
                 continue
+            # A declaration inside a conditional branch THIS FILE'S BUILD does
+            # not compile declares nothing of the program being built, so it
+            # must not enter either table: json_kinds declares ``IK`` in every
+            # branch of its chain and the first (``int8``, 1 byte) used to win
+            # over the build's own (``int32``).  See src/hir/branch_scope.py.
+            if not branch_scope.is_compiled(stmt):
+                continue
 
             for sym in stmt.variables:
                 vname = sym.name.lower()
@@ -142,6 +150,8 @@ class ParamCollectPass(Pass):
             if stmt.var_type != "PARAMETER" \
                     and "PARAMETER" not in [
                         a.upper() for a in stmt.attributes]:
+                continue
+            if not branch_scope.is_compiled(stmt):
                 continue
             for sym in stmt.variables:
                 vname = sym.name.lower()

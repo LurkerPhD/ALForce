@@ -35,6 +35,7 @@ from src.hir.nodes import (
     HirUnit, HirUnitKind, HirStructureDef,
 )
 from src.hir.const_expr import eval_kind_constant as _eval_kind_constant
+from src.hir import branch_scope
 from src.passes.module_type_snapshots import apply_array_shape, \
     sync_module_type_snapshots
 from src.ast_nodes import FortranType
@@ -132,6 +133,13 @@ class KindResolutionPass(Pass):
                 continue
             attrs = {str(a).upper() for a in (stmt.attributes or [])}
             if "PARAMETER" not in attrs:
+                continue
+            # A declaration in a conditional branch the build does not compile
+            # is not this unit's constant: json_kinds declares ``IK`` in every
+            # branch, and reading the first one typed the generic specific's
+            # dummy 1 byte where the build's own branch says 4 (H008).  See
+            # src/hir/branch_scope.py.
+            if not branch_scope.is_compiled(stmt):
                 continue
             for sym in stmt.variables:
                 params.setdefault(sym.name.lower(), sym)

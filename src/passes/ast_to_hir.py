@@ -12,6 +12,7 @@ subsequent passes that consume the typed HIR.
 """
 
 from __future__ import annotations
+import os
 from typing import Dict, List, Set, Any, Optional, Sequence, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
@@ -75,6 +76,9 @@ class FortranASTToHIRPass(Pass):
         # associate name (lowercased) to its selector's AST node; references
         # to the name inside the construct resolve through it (F2003 8.1.3).
         self._assoc_scopes: List[Dict[str, Any]] = []
+        # The current file's compiled-line set (``None`` = no conditional
+        # answer for it); bound per file in ``run``, read by ``_line_compiled``.
+        self._compiled_lines: Optional[frozenset] = None
 
     @staticmethod
     def _compute_array_size(dims: list) -> Optional[int]:
@@ -274,11 +278,35 @@ class FortranASTToHIRPass(Pass):
 
         files = input_data.get("files", [])
         for finfo in files:
+            # Reset BEFORE the skip: the compiled-line set is per file, and a
+            # file skipped for status != 'ok' must not leave the previous
+            # file's set bound for whatever is evaluated next.
+            self._compiled_lines = None
             if finfo.get("status") != "ok":
                 continue
             source_path = finfo.get("source_path", "")
             file_id = finfo.get("id", "")
             units = finfo.get("units", [])
+            # This file's build's conditional-compilation branch scope, in the
+            # line numbers the parsed units were stamped with (see
+            # ``_line_compiled``).  Per FILE, not per unit: it is one answer
+            # about one source text, and every unit parsed out of it shares it.
+            #
+            # The set is normally what ``step2_preproc`` computed, carried here
+            # by ``step3_parse`` — and it is carried even when that answer was
+            # ``None`` ("no conditional group here", or the question could not
+            # be put).  The KEY being absent, on the other hand, means the
+            # caller lowered HIR from its own parse and never asked: the
+            # native-module index does exactly that, and leaving it unasked
+            # made the whole branch scope inert on that path while the
+            # converted path used it — two answers for one source file.  So it
+            # is DERIVED here in that case, from the same authority
+            # (``src/hir/branch_scope.py``) and the same source.
+            if "compiled_lines" in finfo:
+                _cl = finfo["compiled_lines"]
+            else:
+                _cl = self._branch_scope_of(source_path, ctx)
+            self._compiled_lines = None if _cl is None else frozenset(_cl)
             for unit_dict in units:
                 self._current_file_id = file_id
                 try:
@@ -712,8 +740,63 @@ class FortranASTToHIRPass(Pass):
                     line=node.get("line", 0) or 0,
                     col=node.get("col", 0) or 0,
                 )
+                s.compiled = self._line_compiled(node.get("line", 0) or 0)
                 stmts.append(s)
         return stmts
+
+    def _branch_scope_of(self, source_path: str,
+                         ctx: Any) -> Optional[List[int]]:
+        """The build's branch scope for *source_path*, derived from the file.
+
+        The fallback for a caller that lowers HIR without a ``step2_preproc``
+        answer (see ``run``).  Same authority (``src/hir/branch_scope.py``)
+        and same source text as the pipeline path; what this site does not
+        have is the pipeline's include-dir list, so it offers the per-file
+        compile flags' own (``compile_commands.json`` records them per file)
+        — and ``branch_scope.compiled_lines`` always adds the source's own
+        directory, which is where an ``#include "..."`` of a sibling lives.
+        A file whose includes genuinely need another directory, or whose text
+        the preprocessor refuses, gets ``None``: every branch is then
+        analysed, which is the pre-existing behaviour and the only safe
+        answer when the question cannot be put.
+        """
+        from src.hir import branch_scope
+        if not source_path or not os.path.isfile(source_path):
+            return None
+        try:
+            with open(source_path, "r", encoding="utf-8",
+                      errors="replace") as f:
+                text = f.read()
+        except OSError:
+            return None
+        if not branch_scope.has_conditional_directives(text):
+            return None
+        _flags = flags_for_file(ctx, getattr(self, "_current_file_id", ""))
+        lines = branch_scope.compiled_lines(
+            text, source_path, defines=list(_flags.defines or ()),
+            include_dirs=list(_flags.include_dirs or ()))
+        return None if lines is None else sorted(lines)
+
+    def _line_compiled(self, line: int) -> Optional[bool]:
+        """Does this file's build compile source *line*?  See ``HirStmt.compiled``.
+
+        The answer is the one ``step2_preproc`` got from the preprocessor over
+        this file's own macro state (``compiled_lines`` on the parse result).
+        It is a statement-level property, assigned here because this is the
+        only layer that still sees a HIR statement next to its source line —
+        the statement is the unit every later consumer works with, and a
+        per-name fold downstream has no line to ask about.
+
+        ``None`` when the file carries no conditional-compilation answer at
+        all (no group in the file, or it could not be decided), and also for a
+        statement the parser stamped with no line (a derived-type block is
+        one): the statement is then treated as compiled, exactly as it was
+        before this existed.  Only a real line the answer NAMES as uncompiled
+        is ``False``.
+        """
+        if self._compiled_lines is None or line <= 0:
+            return None
+        return line in self._compiled_lines
 
     def _convert_associate(self, node: dict) -> List[HirStmt]:
         """Expand an ASSOCIATE construct (F2003 8.1.3) into its body.

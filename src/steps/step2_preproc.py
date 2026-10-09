@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from src.pipeline_utils import read_json, write_json, setup_logging
 from src.compile_commands import FileCompileFlags
 from src.lexer.lexer import is_omp_directive
+from src.hir import branch_scope
 
 
 _FIXED_FORM_COL_WIDTH = 72  # F77 fixed-format code field width (columns 1-72)
@@ -1061,6 +1062,22 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
     # 5. Record includes (from the final resolved text, after inlining).
     includes = _collect_include_names(text)
 
+    # 5b. Which lines THIS FILE'S BUILD compiles (author's ruling: a
+    # conditional group is a scope — one branch ∪ the text outside it, the
+    # branches never visible to each other).  The emitted C++ keeps every
+    # branch verbatim and the C++ compiler cuts it; the ANALYSIS must be told
+    # the answer, or a per-name fold reads a branch this build does not
+    # compile and answers for a program that is not being built — measured:
+    # ``json_kinds.F90`` declares ``IK`` in every branch, the build's own
+    # branch says ``int32``, and the FIRST branch's ``int8`` (1 byte) won, so
+    # a generic specific's dummy was typed against a mismatch and the unit
+    # produced no .cpp (H008).  ``None`` = cannot answer → every branch is
+    # analysed, exactly as before (see src/hir/branch_scope.py).
+    compiled_lines = branch_scope.compiled_lines(
+        text, filepath, defines=list(defines or ()),
+        include_dirs=include_dirs, is_fixed=is_fixed)
+    compiled = None if compiled_lines is None else sorted(compiled_lines)
+
     # 6. Generate line map (output line → source info).
     line_map = _build_line_map(text, filepath)
 
@@ -1071,6 +1088,9 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
         "encoding": encoding,
         "included_files": included_files,
         "unresolved_includes": unresolved_includes,
+        # The build's own branch scope, as source line numbers of
+        # ``preprocessed_text`` (empty = no conditional compilation).
+        "compiled_lines": compiled,
         "warnings": [],
         "format": "fixed" if is_fixed else "free",
         # An unresolvable cpp #include is a conversion error: the original

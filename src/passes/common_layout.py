@@ -18,6 +18,7 @@ from src.type_mapping import (
 )
 from src.hir.implicit import default_implicit_base
 from src.hir.nodes import HirDeclaration, HirSymbol, HirUnit
+from src.hir import branch_scope
 from src.symbol_table import ScopedSymbolTable
 
 
@@ -60,6 +61,18 @@ class CommonLayoutPass(Pass):
         for stmt in hu.body:
             if not isinstance(stmt, HirDeclaration) \
                     or stmt.var_type != "COMMON":
+                continue
+            # A COMMON statement in a conditional branch this file's build does
+            # not compile does not lay out the block: the block's members and
+            # their byte offsets must come from the declaration the build
+            # compiles, or the generated C++ binds the members at offsets the
+            # native Fortran never uses (measured: ``#ifdef WANT_TWO / common
+            # /blk/ pad, a / #else / common /blk/ a / #endif`` emitted an
+            # 8-byte block with ``a`` at offset 4, while the build has ``a``
+            # at 0 in a 4-byte block).  AGENTS.md's memory-layout invariant
+            # makes this a correctness rule, not a preference.  See
+            # src/hir/branch_scope.py.
+            if not branch_scope.is_compiled(stmt):
                 continue
             common_name = stmt.common_name
             from src.cpp_ir.emitter import emit_abi_func_name

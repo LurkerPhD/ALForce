@@ -102,3 +102,10 @@ tdd 整体跑完后，**按本台账逐条生成红测试**（`gap_*` 复现案�
 - **正面（#8 的正面样板）**：新增 `src/hir/bindings.py::binding_target_names(sdef)` 作为"一个类型的绑定可达哪些过程"的**单一权威**，docstring 明引 AGENTS §8：「any consumer that must know which procedures a type brings with it asks HERE rather than folding `CppStructBinding.target`/`.generics` its own way」。修复本体：派生类型经 USE 关联时**随其绑定的过程一起走**（F2018 12.5.1，绑定是类型自身的访问路径）——facade 只再导出类型名时，类型体走了、callee 签名没走 → `select_generic_target` 无法定位 → H008。
 - **门控严谨**：按"该 USE 是否真的导入这个类型"（`_use_imports_name`）设门，**不是**按目标模块的整个过程集；且每个名字只在目标自身导出集带到的范围内传播——**不过度导入**。无代理形态、无新 sidecar。
 - **与 A1 的关系**：本轮修的是**类型侧**再导出（绑定过程随类型走）；**A1 是变量侧**（跨文件分支漏写 `declared`）。**不同事实，A1 仍在。**
+
+### run#1 · 第7轮（`gap_generic_array_constructor_actual`，14:18 PASS，`63040f9b`）
+
+- **正面（收敛到位，非并行）**：新增 `src/hir/type_identity.py::array_value_cpp_type` 作"数组构造器/隐含 DO 的类型是**数组**（元素类型的数组），而非元素类型"的**单一权威**（F2018 R769/R771），docstring 明写"消费者问一次、别各自重推"。**旧路径被真删除**：`expr_type_resolution._first_element_type`（返回元素类型——历史 bug 本身）已删，两处调用改委托新权威；`type_identity.py:205` 复用之。**未留下第二条路径。**
+- 递归处理 ac-value 的秩（`ac-implied-do` 贡献 rank 0，嵌套构造器贡献 rank 1，C7110）——该细节正确。无代理形态、无新 sidecar。
+- **正面（第6轮 F1 教训已内化）**：测试为多文件 + README + **判别变体**，单一机制。
+- **里程碑**：转换 8→**6** F2C_FAIL（`jf_test_15/17/19` 收账）。

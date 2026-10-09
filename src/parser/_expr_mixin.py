@@ -9,7 +9,7 @@ Mixed into ``FortranParser`` via multiple inheritance.
 """
 
 from typing import TYPE_CHECKING, Any, List, Optional
-from src.lexer.lexer import TokenKind
+from src.lexer.lexer import TokenKind, is_defined_operator
 from src.kind_defaults import KIND_SINGLE_REAL
 from src.ast_nodes import (
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
@@ -98,8 +98,24 @@ class _ExprMixin(_ExprHost):
     _CMP_OPS = {".EQ.", ".NE.", ".LT.", ".LE.", ".GT.", ".GE.",
                 "==", "/=", "<=", ">=", "<", ">"}
 
+    #: Precedence of a DEFINED operator used infix.  F2018 R1022 spells it
+    #: ``expr -> [expr defined-binary-op] level-5-expr``: it sits at the very
+    #: BOTTOM of the expression grammar, looser than every intrinsic operator
+    #: (level-5-expr is the whole ``.EQV./.NEQV.``-and-tighter chain), and it is
+    #: left-recursive, so it associates to the left.  Both facts are visible in
+    #: the source: ``a .JOIN. b + c`` is ``a .JOIN. (b + c)``.
+    _DEFINED_OP_PREC = 1
+
     def _get_prec(self, op: str) -> int:
-        return self._PREC.get(op.upper(), 0)
+        prec = self._PREC.get(op.upper())
+        if prec is not None:
+            return prec
+        # A defined operator is not in the table — its NAME is the program's to
+        # choose — so it is recognized by its shape (``.name.``, not one of the
+        # intrinsic spellings) and takes the precedence the standard gives it.
+        if is_defined_operator(op):
+            return self._DEFINED_OP_PREC
+        return 0
 
     def parse_expression(self, *, stop_at_logical: bool = False,
                          min_prec: int = 0) -> Optional[ASTNode]:
@@ -166,6 +182,21 @@ class _ExprMixin(_ExprHost):
             if operand is None:
                 return None
             return UnaryOp(op=".NOT.", operand=operand)
+        # DEFINED UNARY operator — F2018 R1002 ``level-1-expr ->
+        # [defined-unary-op] primary``.  Its operand is a PRIMARY, not an
+        # expression, so it binds tighter than ``**``: ``.TWICE. a ** 2`` is
+        # ``(.TWICE. a) ** 2`` (unlike unary minus, which is ``-(a**2)``).
+        # The token is one OPERATOR spelled ``.NAME.`` — the lexer hands a
+        # defined name through in that form so this branch can recognize it
+        # the same way a reference to it does, and so a dotted name can never
+        # be read as a structure-component selector here.
+        if tok.kind == TokenKind.OPERATOR and is_defined_operator(tok.value):
+            self.advance()
+            operand = self._parse_expression_primary(stop_at_logical,
+                                                    min_prec)
+            if operand is None:
+                return None
+            return UnaryOp(op=tok.value.upper(), operand=operand)
         return self.parse_primary()
 
     def _parse_member_suffix(self, left: ASTNode) -> ASTNode:

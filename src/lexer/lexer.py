@@ -48,6 +48,96 @@ class Token:
         return f"Token({self.kind.name}, '{self.value}', line={self.line}, col={self.col})"
 
 
+# ── Dotted operator vocabulary ──────────────────────────────────────
+#
+# F2018 R1003/R1023 spell a DEFINED operator ``. letter [letter]... .`` — the
+# same lexical shape as an intrinsic dotted operator (``.EQ.``) and, in DEC
+# code, as a structure-component separator (``pt.x``, ``r.a.b``).  With no
+# types in hand the last two are genuinely ambiguous (gfortran's
+# ``gfc_match_member_sep`` says as much in its own comment and falls back on
+# the symbol table), so the lexer decides by the one lexical fact the source
+# does give:
+#
+#   * an INTRINSIC spelling below is always the operator, glued or not;
+#   * any OTHER ``.name.`` run is a defined operator only when it is
+#     DELIMITED — a blank BESIDE it, on either side (``x .myop. y``,
+#     ``.twice. a``), or the parenthesised operator spec of a declaration —
+#     because a component reference is never written with a blank against
+#     its dot (``pt.x``, ``pts(i).x``, ``r.a.b``) while an operator always
+#     is.  A run glued to its neighbours on BOTH sides stays a component
+#     separator, which is what keeps the DEC STRUCTURE cases
+#     (structure_record.f90, gap_defined_operator_spelling_is_delimited.f90)
+#     reading as member chains.
+#
+# The vocabulary is ONE table: ``_DOTTED_OPERATOR_BY_NAME`` (the space-tolerant
+# spelling ``. AND .`` maps through the same names) is derived from it, and
+# ``is_defined_operator`` below is the only other reader.  It used to be two
+# hand-kept local tables rebuilt on every dot token, which is also why the set
+# could not be consulted from outside the lexer.
+
+INTRINSIC_DOTTED_OPERATORS = frozenset({
+    ".EQ.", ".NE.", ".LT.", ".LE.", ".GT.", ".GE.",
+    ".NOT.", ".AND.", ".OR.", ".EQV.", ".NEQV.",
+    ".TRUE.", ".FALSE.",
+})
+
+#: ``{"EQ": ".EQ.", ...}`` — the name inside the dots, for the spelling the
+#: source may pad (``. AND .`` ≡ ``.AND.``, see ``_lex_dotted_operator``).
+_DOTTED_OPERATOR_BY_NAME = {s[1:-1]: s for s in INTRINSIC_DOTTED_OPERATORS}
+
+
+def is_defined_operator(spelling: str) -> bool:
+    """True when *spelling* names a DEFINED operator, not an intrinsic one.
+
+    Asked by the expression parser, which must give a defined operator the
+    precedence R1022 assigns it (looser than every intrinsic operator) and must
+    not mistake ``.TRUE.``/``.FALSE.`` for one.  The answer is decided by the
+    VOCABULARY alone — never by a list of the defined names, which is open by
+    construction: any program may declare its own.
+    """
+    if len(spelling) < 3 or not spelling.startswith(".") \
+            or not spelling.endswith("."):
+        return False
+    inner = spelling[1:-1]
+    if not inner.isalpha():
+        return False
+    return inner.upper() not in _DOTTED_OPERATOR_BY_NAME
+
+
+def _is_blank(ch: str) -> bool:
+    """True when *ch* is insignificant horizontal whitespace (blank or tab)."""
+    return ch in (" ", "\t")
+
+
+def _is_delimited_operator_name(text: str, i: int, j: int) -> bool:
+    """Whether the dot run ``text[i:j+1]`` is DELIMITED — a defined operator
+    rather than the DEC structure-component separator glued into a designator.
+
+    Two spellings are delimited, and they are the two the module's table
+    describes:
+
+    * a blank beside the run (``x .myop. y``, ``.twice. a``).  Free-form
+      blanks are insignificant, so a defined operator is normally written
+      this way and a component reference never is;
+    * the parenthesised operator SPEC, ``OPERATOR(.myop.)`` /
+      ``ASSIGNMENT(.myop.)`` — here the run is glued to the parens of the
+      spec, which is the only other place a defined-operator name may appear.
+
+    Everything else is the designator glue: ``pt.x``, ``pts(i).x``,
+    ``r.a.b`` — the DEC member chains ``structure_record.f90`` and
+    ``gap_defined_operator_spelling_is_delimited.f90`` pin.  The two readings
+    are genuinely ambiguous in the GLUED spelling alone (gfortran's
+    ``gfc_match_member_sep`` resolves it against the symbol table), which is
+    why that spelling stays a member chain here; a program that wants the
+    operator writes it delimited, exactly as the standard and the corpus do.
+    """
+    pre = text[i - 1] if i else " "
+    post = text[j + 1] if j + 1 < len(text) else " "
+    if _is_blank(pre) or _is_blank(post):
+        return True
+    return pre == "(" and post == ")"
+
+
 # ── OpenMP sentinelled directives ──────────────────────────────────
 
 #: The sentinels that turn the rest of the line into a DIRECTIVE (F2018 6.2).
@@ -778,36 +868,53 @@ class FortranLexer:
         return j + 1
 
     def _lex_dotted_operator(self, text: str, i: int, line: int, col: int) -> Optional[int]:
-        """Lex a dotted operator (.EQ. .AND. .TRUE.); None when not a dot."""
+        """Lex a dotted operator (``.EQ.`` / ``.AND.`` / ``.TRUE.`` / ``.myop.``).
+
+        Returns the new index after the operator, or ``None`` when *text[i]* is
+        not a dot.  A dot that is neither an intrinsic nor a delimited defined
+        operator is emitted as a standalone DELIMITER: the DEC
+        structure-component separator / range separator the source may mean.
+        The vocabulary and the delimiting rule are documented at
+        ``INTRINSIC_DOTTED_OPERATORS``.
+        """
         c = text[i]
         if c != ".":
             return None
-        # Only recognized dotted operator forms are valid Fortran operators.
-        # Also accept forms with optional internal spaces: .AND. ≡ . AND .
-        KNOWN_DOTTED_OPS = {
-            ".EQ.", ".NE.", ".LT.", ".LE.", ".GT.", ".GE.",
-            ".NOT.", ".AND.", ".OR.", ".EQV.", ".NEQV.",
-            ".TRUE.", ".FALSE.",
-        }
-        # Map operator names (without dots) to canonical dotted form
-        _OP_NAME_TO_DOTTED = {
-            "EQ": ".EQ.", "NE": ".NE.", "LT": ".LT.", "LE": ".LE.",
-            "GT": ".GT.", "GE": ".GE.",
-            "NOT": ".NOT.", "AND": ".AND.", "OR": ".OR.",
-            "EQV": ".EQV.", "NEQV": ".NEQV.",
-            "TRUE": ".TRUE.", "FALSE": ".FALSE.",
-        }
-        # Try canonical form first: .WORD. (no spaces)
+        # Canonical form: .WORD. (no blanks inside the name).  The name is
+        # taken whatever it is — an intrinsic one is canonicalized onto its
+        # spelling, and any OTHER name is a DEFINED operator when the run is
+        # delimited.  A defined operator is emitted as ONE OPERATOR token
+        # spelled the way an interface declares it (``OPERATOR(.myop.)``), so
+        # the expression parser sees an operator reference and not the member
+        # chain the dotted name would otherwise spell.
+        #
+        # The name is LETTERS only — F2018 R1023 ``. letter [letter]... .``.
+        # An underscore does not extend it, so ``.my_op.`` is NOT an operator:
+        # the run stops at the ``_``, no closing dot follows, and the dots fall
+        # through to the DELIMITER branch below (the DEC chain, which the
+        # assembly then rejects loudly).  Accepting the underscore here made
+        # the lexer emit an OPERATOR token that ``is_defined_operator`` — the
+        # letters-only predicate the parser asks — refuses to recognize, and
+        # the two authorities disagreeing is how ``r = x .my_op. y`` came out
+        # as a bare ``r = x;`` with the operand silently dropped.
         if i + 1 < len(text) and text[i + 1].isalpha():
             j = i + 1
-            while j < len(text) and (text[j].isalpha() or text[j] == "_"):
+            while j < len(text) and text[j].isalpha():
                 j += 1
             if j < len(text) and text[j] == ".":
-                candidate = text[i:j + 1].upper()
-                if candidate in KNOWN_DOTTED_OPS:
-                    self.tokens.append(Token(TokenKind.OPERATOR, candidate, line, col, self.source_file))
+                word = text[i + 1:j].upper()
+                known = _DOTTED_OPERATOR_BY_NAME.get(word)
+                if known is not None:
+                    self.tokens.append(Token(TokenKind.OPERATOR, known, line, col, self.source_file))
                     return j + 1
-        # Try space-separated form: . WORD . (with internal spaces)
+                if _is_delimited_operator_name(text, i, j):
+                    self.tokens.append(Token(TokenKind.OPERATOR, f".{word}.",
+                                             line, col, self.source_file))
+                    return j + 1
+        # Try space-separated form: . WORD . (with internal spaces).  This is
+        # the intrinsic spelling only — a defined operator is recognized by the
+        # blanks AROUND it (above), so padding its name would add a second rule
+        # for no source that writes one.
         _look = i + 1
         while _look < len(text) and text[_look] in (' ', '\t'):
             _look += 1
@@ -818,8 +925,8 @@ class FortranLexer:
             _word = text[_word_start:_look].upper()
             while _look < len(text) and text[_look] in (' ', '\t'):
                 _look += 1
-            if _look < len(text) and text[_look] == '.' and _word in _OP_NAME_TO_DOTTED:
-                self.tokens.append(Token(TokenKind.OPERATOR, _OP_NAME_TO_DOTTED[_word],
+            if _look < len(text) and text[_look] == '.' and _word in _DOTTED_OPERATOR_BY_NAME:
+                self.tokens.append(Token(TokenKind.OPERATOR, _DOTTED_OPERATOR_BY_NAME[_word],
                                           line, col, self.source_file))
                 return _look + 1
         # Otherwise it might be a dot for DEC STRUCTURE member access (pt.x)

@@ -31,6 +31,7 @@ import dataclasses
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.lexer.lexer import is_defined_operator
 from src.hir.nodes import (
     HirExpr, HirLiteral, HirVariable, HirArrayRef, HirSubstringRef,
     HirBinaryOp, HirUnaryOp, HirFunctionCall, HirMemberAccess,
@@ -621,6 +622,26 @@ class ExprTypeResolutionPass(Pass):
                     view_base=arr_t.view_base,
                 )
             return _promote(lt, rt)
+        # A DEFINED operator (F2018 R1023, ``.myop.``) has no intrinsic
+        # meaning, so this pass cannot type it: its result type is whatever
+        # the specific procedure the program bound to it returns.  That
+        # binding is ``OperatorOverloadResolvePass``'s job, and it rewrites
+        # the node to a call — so a spelling still standing here is one that
+        # pass could not place (no ``INTERFACE OPERATOR(.myop.)`` is visible, or
+        # the operands' types do not pick out a specific).  The right answer is
+        # ``None`` — the H008 gate — never the LOGICAL the comparison/logical
+        # fallthrough below would hand it.
+        #
+        # That fallthrough used to answer LOGICAL for ANY operator it did not
+        # recognize, which made an unresolved defined operator look typed: the
+        # unit passed the gate, and the lowering — whose operator table has no
+        # entry for a defined spelling — silently emitted the expression
+        # WITHOUT the operation (``b = to_u('abc') .hastag. x`` produced a bare
+        # call and an unassigned ``b``; measured on
+        # gap_defined_operator_dotted_type_bound).  A wrong answer the gate
+        # cannot see is worse than a missing one it can.
+        if is_defined_operator(expr.op):
+            return None
         # Comparison (.EQ./.LT./.../==/!=) and logical (.AND./.OR./...) and
         # equivalence operators yield LOGICAL.
         return CppFundamentalType(F2C_LOGICAL_CTOR, self._ctx.int_width)

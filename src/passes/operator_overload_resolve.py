@@ -6,7 +6,8 @@ them to the specific matched procedure based on argument types.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Set
+import dataclasses
+from typing import Any, Dict, List, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.implicit import default_implicit_type_name
@@ -16,22 +17,32 @@ from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR, F2C_LOGICAL_CTOR)
 from src.hir.nodes import (
     HirUnit, HirCall, HirCallArg,
     HirFunctionCall, HirVariable, HirLiteral,
-    HirBinaryOp, HirAssignment, HirExpr, HirStmt,
+    HirBinaryOp, HirUnaryOp, HirAssignment, HirExpr, HirStmt,
+    HIR_EXPR_ATTRS_BY_CLASS,
 )
 
-_OP_TO_INTERFACE = {
-    "+": "operator(+)",
-    "-": "operator(-)",
-    "*": "operator(*)",
-    "/": "operator(/)",
-    ".EQ.": "operator(.EQ.)",
-    ".NE.": "operator(.NE.)",
-    ".LT.": "operator(.LT.)",
-    ".LE.": "operator(.LE.)",
-    ".GT.": "operator(.GT.)",
-    ".GE.": "operator(.GE.)",
-    "//": "operator(//)",
-}
+# The generic-interface name an operator is overloaded under is
+# ``operator(<the operator's own spelling>)`` — that is literally how the
+# declaration writes it (F2018 R609/R1505, ``INTERFACE OPERATOR(.myop.)`` /
+# ``OPERATOR(+)`` / ``OPERATOR(//)``), and the HIR bridge records the interface
+# name lowercased.  So the mapping is a RULE and not a table: a table of
+# operators is a closed set standing in for an open one — it would resolve the
+# spellings whose author listed them and silently drop every other defined
+# operator, and the six dotted intrinsic entries it used to carry
+# (``".EQ." -> "operator(.EQ.)"``) could never match the lowercased name they
+# are looked up under anyway.
+
+
+def operator_name(op: str) -> str:
+    """The generic-interface name operator *op* is overloaded under.
+
+    ``op`` is the HIR operator spelling (``"+"``, ``"//"``, ``".EQ."``,
+    ``".myop."``).  A spelling no ``INTERFACE`` declares simply misses in the
+    interface map, so no filter is needed here.
+    """
+    if not op:
+        return ""
+    return f"operator({op.lower()})"
 
 
 class OperatorOverloadResolvePass(Pass):
@@ -116,22 +127,87 @@ class OperatorOverloadResolvePass(Pass):
                 self._walk_body(children, interface_map, contained_index,
                                 type_cache, int_width, real_width)
 
-        if isinstance(stmt, HirAssignment):
-            if isinstance(stmt.value, HirBinaryOp):
-                resolved = self._resolve_binary_op(stmt.value, interface_map, contained_index, type_cache, int_width, real_width)
-                if resolved is not None:
-                    stmt.value = resolved
+        # EVERY expression position of the statement, through the class-keyed
+        # authority — not only an assignment's right-hand side.  A defined
+        # operator binds looser than every intrinsic one (F2018 R1022), so it
+        # sits at the BOTTOM of whatever expression uses it, but the expression
+        # itself may be anywhere: a call argument, a subscript, a DO bound, an
+        # IF condition.  Resolving only assignment values and I/O items left
+        # the operator unemitted in every other position
+        # (gap_defined_operator_dotted_name_variant).
+        self._resolve_expr_ops(stmt, interface_map, contained_index,
+                               type_cache, int_width, real_width)
 
         if hasattr(stmt, 'io_list'):
-            for i, item in enumerate(stmt.io_list or []):
-                if isinstance(item, HirBinaryOp):
-                    resolved = self._resolve_binary_op(item, interface_map, contained_index, type_cache, int_width, real_width)
-                    if resolved is not None:
-                        stmt.io_list[i] = resolved
-                elif isinstance(item, HirFunctionCall):
+            for item in (stmt.io_list or []):
+                # A generic function call listed directly in the I/O list
+                # keeps the name resolution it had here before; the operator
+                # descent above already covered the same item's expressions.
+                if isinstance(item, HirFunctionCall):
                     self._resolve_func_call(item, interface_map, contained_index, type_cache, int_width, real_width)
 
         return None
+
+    def _resolve_expr_ops(self, expr: Optional[Any],
+                          interface_map: Dict[str, List[str]],
+                          contained_index: Dict[str, HirUnit],
+                          type_cache: Dict[str, str], int_width: int,
+                          real_width: int) -> Optional[Any]:
+        """Rewrite every overloaded operator reachable from *expr*, in place.
+
+        Returns *expr* itself, or the node that REPLACED it when *expr* was
+        itself an overloaded operator — so a caller holding a slot (a list
+        element, a node attribute) can store the replacement.
+
+        The children are rewritten FIRST (bottom-up), so a defined operator
+        nested under an intrinsic one is resolved before its parent — the order
+        the expressions are evaluated in, and the only order in which the
+        parent's operand types are the resolved ones.
+
+        The descent is driven by ``HIR_EXPR_ATTRS_BY_CLASS`` — the same table
+        ``hir.nodes.hir_expr_positions`` is built on, read here by ATTRIBUTE
+        NAME because a rewriter must write the replacement back into the field
+        (that helper hands back values only, which is all a read-only collector
+        needs).  It asks what positions THIS node's class holds, so a call
+        argument (``f(a .join. b)``) or a subscript bound (``arr(i .join. j)``)
+        is reached exactly like a top-level operand; a hand-written list of
+        field names is how this walk stayed at the top level before.
+        """
+        if expr is None or not dataclasses.is_dataclass(expr):
+            return expr
+        for fname in HIR_EXPR_ATTRS_BY_CLASS.get(type(expr), ()):
+            val = getattr(expr, fname, None)
+            if isinstance(val, list):
+                for i, item in enumerate(val):
+                    if isinstance(item, list):
+                        # A range pair ``[[lo, hi]]`` — a plain list, not a
+                        # node; its elements are the expressions.
+                        for k, sub in enumerate(item):
+                            item[k] = self._resolve_expr_ops(
+                                sub, interface_map, contained_index,
+                                type_cache, int_width, real_width)
+                    elif dataclasses.is_dataclass(item):
+                        val[i] = self._resolve_expr_ops(
+                            item, interface_map, contained_index, type_cache,
+                            int_width, real_width)
+            elif dataclasses.is_dataclass(val):
+                setattr(expr, fname, self._resolve_expr_ops(
+                    val, interface_map, contained_index, type_cache,
+                    int_width, real_width))
+
+        if isinstance(expr, HirUnaryOp):
+            resolved = self._resolve_unary_op(expr, interface_map,
+                                              contained_index, type_cache,
+                                              int_width, real_width)
+            if resolved is not None:
+                return resolved
+        if isinstance(expr, HirBinaryOp):
+            resolved = self._resolve_binary_op(expr, interface_map,
+                                              contained_index, type_cache,
+                                              int_width, real_width)
+            if resolved is not None:
+                return resolved
+        return expr
 
     def _resolve_assignment(self, stmt: HirAssignment,
                             interface_map: Dict[str, List[str]],
@@ -166,7 +242,7 @@ class OperatorOverloadResolvePass(Pass):
                            contained_index: Dict[str, HirUnit],
                            type_cache: Dict[str, str], int_width: int,
                            real_width: int) -> Optional[HirFunctionCall]:
-        op_iface = _OP_TO_INTERFACE.get(expr.op)
+        op_iface = operator_name(expr.op)
         if not op_iface:
             return None
 
@@ -190,6 +266,44 @@ class OperatorOverloadResolvePass(Pass):
                 HirCallArg(expr=expr.left),
                 HirCallArg(expr=expr.right),
             ],
+            is_intrinsic=False,
+        )
+
+    def _resolve_unary_op(self, expr: HirUnaryOp,
+                          interface_map: Dict[str, List[str]],
+                          contained_index: Dict[str, HirUnit],
+                          type_cache: Dict[str, str], int_width: int,
+                          real_width: int) -> Optional[HirFunctionCall]:
+        """Rewrite a DEFINED UNARY operator (F2018 R1002) to its specific.
+
+        ``.twice. a`` designates a one-argument procedure, declared
+        ``INTERFACE OPERATOR(.twice.)`` — the same generic mechanism the infix
+        form uses, distinguished by the arity of the specific.  The intrinsic
+        unary operators (``-``, ``+``, ``.NOT.``) are not overloadable this
+        way and their names are not defined-operator spellings, so
+        ``operator_name`` answers empty for them and the node is left alone.
+        """
+        op_iface = operator_name(expr.op)
+        if not op_iface:
+            return None
+
+        specific_procs = interface_map.get(op_iface)
+        if not specific_procs:
+            return None
+
+        operand_type = self._get_expr_type(expr.operand, type_cache,
+                                           int_width, real_width)
+        if not operand_type:
+            return None
+
+        matched = self._match_procedure(specific_procs, [operand_type],
+                                        contained_index)
+        if matched is None:
+            return None
+
+        return HirFunctionCall(
+            name=matched,
+            args=[HirCallArg(expr=expr.operand)],
             is_intrinsic=False,
         )
 
@@ -226,8 +340,17 @@ class OperatorOverloadResolvePass(Pass):
             # and with ``ExprTypeResolutionPass``.
             ct = literal_cpp_type(expr, int_width, real_width)
             return cpp_type_identity(ct)
-        if isinstance(expr, HirFunctionCall):
-            return None
+        # A nested EXPRESSION operand (``a .myop. b + c``, where the operand is
+        # ``b + c``) is not typed here.  Doing it needs the operand's leaves
+        # resolved to ``CppType`` through the symbol table, which this
+        # static-method matcher does not hold; the caller then leaves the
+        # operator unresolved and the H008 gate rejects the unit LOUDLY.  That
+        # is deliberately the failure mode: answering a guessed type here would
+        # pick a specific the argument is not, which is worse than refusing.
+        # ``GenericInterfaceResolvePass`` carries the same limitation and the
+        # same reason.  A function-call operand (``f(x) .myop. y``) is also
+        # untyped here — the callee's result type is the callee authority's
+        # answer, not this pass's.
         return None
 
     @staticmethod

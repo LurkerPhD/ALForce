@@ -12,6 +12,7 @@
       "6. 禁止修改或删除 tests/ 下已有的任何测试案例文件(防弱化),禁止修改 cache txt 文件。但允许【新增】判别变体测试:根因分析时若识别出\"显然的代理修法\",必须新增一个专门让该代理修法失败的变体测试文件(gap_<name>_variant 或同类),它走正常 gap 验证(Fortran 4 配置编译运行、在当前修复上通过),由 commit-gap 单独提交。新增是强化测试,与防弱化意图一致;修改/删除已有测试一律禁止。若发现测试案例自身存在基建缺陷(如 CMakeLists 构建接线导致无法构建、无法验证),禁止直接修改 tests/——这不在 src/ 修复范围内,应在报告中写 conclusion=\"need_help\" 并在 root_cause 说明测试基建缺陷的根因,由外部 skill(repair-test-case)补修案例后重开条目。",
       "7. 尽可能将活交给runtime来封装,生成的代码简洁性、可读性、和原Fortran代码相似度越高越好",
       "8. 完成后调用code_review skill做审计",
+      "8b. 提交前自检静态门(必做):外部脚本的提交走仓库 pre-commit 钩子,测试全绿但静态门不过 = 提交被拒 = 修复丢失(实测:整轮修复因此滞留数小时,一份被回滚销毁后重做)。请在改动上跑并全部修好——ruff check src/、mypy src/、bandit -c pyproject.toml -r src/ -q、lint-imports(工具在 .venv/bin/ 或 PATH;确切命令见 .githooks/pre-commit)。注意 bandit B105 会把含独立词 pass 的变量名(如 pass_dummy,Fortran 的 PASS 虚参)误判为硬编码密码,遇到就改个名字。测试套件不用跑(全量回归由外部做)。",
       "说中文,但提交信息必须全部使用英文,禁止中文。",
       "",
       "## 报告契约",
@@ -169,15 +170,12 @@
   },
   "agent": [
     {
-      "name": "reasonix",
+      "name": "claude",
       "args": [
-        "reasonix",
-        "run",
+        "claude",
+        "-p",
         "{prompt}",
-        "--permission-mode",
-        "auto",
-        "--effort",
-        "max"
+        "--dangerously-skip-permissions"
       ]
     },
     {
@@ -186,8 +184,6 @@
         "opencode",
         "run",
         "{prompt}",
-        "--model",
-        "ccr/CommandCode/deepseek/deepseek-v4-flash",
         "--auto"
       ]
     },
@@ -200,17 +196,6 @@
         "--model",
         "auto",
         "--allow-all-tools"
-      ]
-    },
-    {
-      "name": "claude",
-      "args": [
-        "claude",
-        "-p",
-        "{prompt}",
-        "--model",
-        "CommandCode/GLM-5.3",
-        "--dangerously-skip-permissions"
       ]
     },
     {

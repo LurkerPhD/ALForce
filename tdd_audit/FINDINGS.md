@@ -90,3 +90,9 @@ tdd 整体跑完后，**按本台账逐条生成红测试**（`gap_*` 复现案�
   - **D5 [低]** `hir/call_counts.py:79-90` 成员访问形式只写 totals/visibles、从不写 hiddens（`HirCall` 分支两者都写），角色枚举不对称。
   - **D6 [低｜流程]** `f3601e6e` 一个 `fix:` **捆两个独立机制**（class 描述符 ABI + 原生模块 PARAMETER 的 kind 折叠），message 仅 subject、未提任一机制。
 - **局限（疑点）**：多态哑元的 **rank / ALLOCATABLE 轴未覆盖** —— `dummy_uses_class_descriptor` 只问 `is_polymorphic`，不问成分形状，故 `class(t), dimension(:)` / `class(t), allocatable` 哑元会被套**标量** `class_desc`（错误 ABI 形态）；语料中是否出现未查。描述符布局 `{data,type_info}` 仅由 `f2c_class_desc.h` 注释（反汇编）背书，本轮未复验。
+
+### run#1 · 第5轮（`gap_generic_binding_absent_module_type`，12:46，`41a33902`）
+
+- **正面**：1 文件 43 行，落在**权威**（`module_use_pass` 的回退派生链补全）。原链缺 `SymbolCollectorPass`（→ `global_symbols` 空 → 哑元全跌落 IMPLICIT 首字母定型）与 `ParamTypeResolutionPass`（→ 哑元不进 `callee_signatures`）。修复把链补成**依赖有序的流水线前缀**，且注释写明每环 `produces` 是下一环 `requires`——非任意子集。无代理形态、无新 sidecar。
+- **测试好**：多文件案例 + `README.md` + **两个变体**（`_variant`、`_splitdim_variant`，后者正对"F77 `dimension a(4)` 哑元按首字母误定型"这个代理）。**单一机制、名字对应真因**——正是第4轮 F1 教训的正确形态。
+- **A3 升级（中高→高·已是活的）**：本轮修复的目标路径**就是** A3 指的那个回退派生（`_derive_native_modules` 的 `sub` PassContext）。修复注释还自承"sub-context 没有 ImplicitResolverPass，`implicit_types` 合法为空"。⇒ **该回退路径是活跃使用的、不是死代码**，因此 A3（`ast_to_hir` 回退读未赋值的 `_current_file_id` + `sub.file_flags` 从未填充 → `defines` 恒空 → 取 gfortran 默认宏态而非构建的 `-D`）是**活缺陷**，会在任何"改宏就改分支"的构建上复现。见 A3 行。

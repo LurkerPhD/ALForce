@@ -104,6 +104,30 @@ def is_defined_operator(spelling: str) -> bool:
     return inner.upper() not in _DOTTED_OPERATOR_BY_NAME
 
 
+def operator_name(spelling: str) -> str:
+    """The name an operator is declared UNDER as a generic.
+
+    An operator has no identifier, so the standard declares it by its own
+    spelling: ``INTERFACE OPERATOR(.myop.)`` at module level and ``generic ::
+    operator(.myop.) => s`` in a type's CONTAINS section (F2018 R609/R1505,
+    R450) both name the OPERATOR.  That spelling — lowercased, so every
+    spelling of one operator compares equal — is the generic's name, and it is
+    the same name for both forms: a reference writes the operator, not the
+    specific, and the reference resolves against whichever declaration is in
+    scope.  So the parsers that record a declaration and the layers that
+    resolve a reference share this one rule rather than each re-deriving the
+    spelling.
+
+    ``spelling`` is the token's own text (``".MYOP."``, ``"+"``, ``"//"``).
+    A name no declaration carries simply misses in the table it is looked up
+    in, so nothing is filtered here — and nothing could be: a defined
+    operator's name is the program's to choose.
+    """
+    if not spelling:
+        return ""
+    return f"operator({spelling.lower()})"
+
+
 def _is_blank(ch: str) -> bool:
     """True when *ch* is insignificant horizontal whitespace (blank or tab)."""
     return ch in (" ", "\t")

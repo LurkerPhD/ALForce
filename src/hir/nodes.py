@@ -410,7 +410,9 @@ class HirStructureBinding:
     definition that declares it — the same structure ``members`` belongs to —
     so a member access resolves through the declared type, never through a
     name-keyed side table (F2018 R446: the binding is a component of the
-    derived type).
+    derived type).  A binding declared as an OPERATOR keeps the operator's own
+    spelling as its ``name`` (``generic :: operator(.in.) => s`` records
+    ``"operator(.in.)"``), because that IS the name a reference writes.
     """
     name: str = ""
     target: str = ""

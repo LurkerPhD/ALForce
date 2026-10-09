@@ -852,6 +852,9 @@ class TypeBoundProcedure:
     defaults to ``name`` when the ``=>`` clause is absent.  ``nopass`` is set
     for a NOPASS binding (R447 pass-arg-spec): the passed-object dummy is
     then NOT the target's first dummy, so a call must not inject the object.
+    A binding declared as an OPERATOR keeps the operator's own spelling as its
+    ``name`` (``generic :: operator(.in.) => s`` records ``"operator(.in.)"``),
+    because that IS the name a reference writes.
 
     A generic binding (``generic :: name => a, b``) has no single target; it
     is recorded with an empty ``target`` and its specific binding names in

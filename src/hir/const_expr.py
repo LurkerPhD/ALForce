@@ -135,6 +135,19 @@ def eval_kind_constant(expr: Optional[HirExpr],
                 return select_kind_from_precision(
                     expr.name or "", vals[0],
                     vals[1] if len(vals) > 1 else None)
+        # ``SELECTED_CHAR_KIND('DEFAULT')`` — the character half of the same
+        # family, answered by character-set NAME rather than by precision
+        # (F2018 16.9.163).  Its argument is a CHARACTER literal, not an
+        # integer, so no ``eval_kind_constant`` recursion applies: the rule
+        # in ``kind_defaults`` reads the literal text directly.  Without the
+        # fold the constant kept no value at all, so a declaration whose kind
+        # selector names it (json-fortran's ``character(kind=json_CK)``) was
+        # left untyped and its references resolved nowhere.
+        if (expr.name or "").upper() == "SELECTED_CHAR_KIND" and expr.args:
+            from src.kind_defaults import select_char_kind
+            arg = getattr(expr.args[0], "expr", None)
+            if isinstance(arg, HirLiteral):
+                return select_char_kind(arg.value)
         return None
     if isinstance(expr, HirVariable):
         name = expr.name.lower()

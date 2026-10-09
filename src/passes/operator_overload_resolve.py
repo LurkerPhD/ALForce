@@ -10,6 +10,8 @@ import dataclasses
 from typing import Any, Dict, List, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.lexer.lexer import is_defined_operator, operator_name as operator_interface_name
+from src.hir.bindings import build_struct_bindings, select_type_bound_operator
 from src.hir.type_identity import cpp_type_identity, literal_cpp_type
 from src.passes.expr_type_resolution import ExprTypeResolutionPass
 from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
@@ -23,13 +25,14 @@ from src.hir.nodes import (
 # The generic-interface name an operator is overloaded under is
 # ``operator(<the operator's own spelling>)`` — that is literally how the
 # declaration writes it (F2018 R609/R1505, ``INTERFACE OPERATOR(.myop.)`` /
-# ``OPERATOR(+)`` / ``OPERATOR(//)``), and the HIR bridge records the interface
-# name lowercased.  So the mapping is a RULE and not a table: a table of
-# operators is a closed set standing in for an open one — it would resolve the
+# ``OPERATOR(+)`` / ``OPERATOR(//)``, and R450 for a type's binding).  The
+# rule lives on the lexer, which owns the operator VOCABULARY (``is_defined_
+# operator``, the intrinsic spellings) and is where the parsers that record
+# those declarations already read it from — so this pass, the parser and
+# ``hir.bindings`` all name an operator the same way.  A table of operators
+# here would be a closed set standing in for an open one: it would resolve the
 # spellings whose author listed them and silently drop every other defined
-# operator, and the six dotted intrinsic entries it used to carry
-# (``".EQ." -> "operator(.EQ.)"``) could never match the lowercased name they
-# are looked up under anyway.
+# operator.
 
 
 def operator_name(op: str) -> str:
@@ -39,9 +42,7 @@ def operator_name(op: str) -> str:
     ``".myop."``).  A spelling no ``INTERFACE`` declares simply misses in the
     interface map, so no filter is needed here.
     """
-    if not op:
-        return ""
-    return f"operator({op.lower()})"
+    return operator_interface_name(op)
 
 
 class OperatorOverloadResolvePass(Pass):
@@ -67,12 +68,43 @@ class OperatorOverloadResolvePass(Pass):
     description = "Resolve operator/assignment overloading to specific procedures"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"interface_map", "hir_units", "global_symbols"}
+    requires: Set[str] = {"interface_map", "hir_units", "global_symbols",
+                          "struct_defs", "external_struct_defs",
+                          "callee_signatures"}
     produces: Set[str] = {"hir_units"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         interface_map: Dict[str, List[str]] = ctx.interface_map or {}
-        if not interface_map:
+        # A DEFINED operator may instead be bound by a DERIVED TYPE
+        # (``generic :: operator(.in.) => s``, F2018 R450) — the corpus
+        # spelling of the json-fortran stem, where ``json_file`` declares
+        # ``operator(.in.)`` and ``found = to_unicode(path) .in. me`` is the
+        # reference.  That binding lives on the type, not on a module-level
+        # interface, so it is read from the SAME authority the rest of the
+        # compiler reads a type's bindings from (ctx.struct_defs /
+        # external_struct_defs, via ``build_struct_bindings``).
+        #
+        # The resolution runs HERE, with the module-level one, because a
+        # defined operator is ONE construct with ONE answer — "which specific
+        # does this reference name?" — and this is the pass whose whole job
+        # that is.  It also has to run here rather than in the type pass: the
+        # answer is a NODE REWRITE to a call of the specific, and a call is
+        # what the downstream ABI classification (CallABIClassifierPass),
+        # argument wrapping and hidden-CHARACTER-length slot are all keyed on.
+        # Recording the target for the lowering to act on instead left the
+        # operands classified as a bare binary expression, so a CHARACTER
+        # operand never got its length slot (the JSON-fortran shape the
+        # module-level case already had right).
+        struct_bindings = (build_struct_bindings(ctx)
+                           if (ctx.struct_defs or ctx.external_struct_defs)
+                           else {})
+        # The two authorities the walkers consult are fixed for the whole run,
+        # so they ride on the pass rather than through every walker signature
+        # (the walkers already thread the typer and the KIND widths, which
+        # vary per call).
+        self._ctx = ctx
+        self._struct_bindings = struct_bindings
+        if not interface_map and not struct_bindings:
             return PassResult.success(input_data)
 
         h_units = ctx.hir_units or []
@@ -293,17 +325,47 @@ class OperatorOverloadResolvePass(Pass):
             return None
 
         specific_procs = interface_map.get(op_iface)
-        if not specific_procs:
+        # A defined operator may also be a DERIVED TYPE's binding (R450),
+        # which no module-level interface declares.  An INTRINSIC operator
+        # (``+``, ``//``, ``.EQ.``) is never one — its meaning is the
+        # language's — so only a defined spelling consults the binding table.
+        type_bound = not specific_procs and is_defined_operator(expr.op)
+        if not specific_procs and not type_bound:
             return None
 
-        left_type = self._get_expr_type(expr.left, typer, int_width, real_width)
-        right_type = self._get_expr_type(expr.right, typer,
-                                         int_width, real_width)
-        if not left_type or not right_type:
+        left_type = self._get_expr_cpp_type(expr.left, typer,
+                                            int_width, real_width)
+        right_type = self._get_expr_cpp_type(expr.right, typer,
+                                             int_width, real_width)
+        if left_type is None or right_type is None:
             return None
 
-        arg_types = [left_type, right_type]
-        matched = self._match_procedure(specific_procs, arg_types, contained_index)
+        if specific_procs:
+            # A module-level ``INTERFACE OPERATOR(.myop.)`` in scope.  Its
+            # candidates are compared on type IDENTITY (``_match_procedure``
+            # identifies the dummy itself).
+            left_ident = cpp_type_identity(left_type)
+            right_ident = cpp_type_identity(right_type)
+            if left_ident is None or right_ident is None:
+                # An operand whose identity is unknown cannot select a
+                # specific — the same rule the type-bound path below
+                # documents (find_type_bound_operator: "an operand of
+                # unknown type proves nothing").
+                return None
+            matched = self._match_procedure(
+                specific_procs, [left_ident, right_ident], contained_index)
+        else:
+            # The operator is a DERIVED TYPE's binding (R450).  ``a .in. b``
+            # and ``a%in(b)`` are the same reference to the same binding, so
+            # the operands are the actuals and their TYPES pick the specific
+            # — by the rule for a reference that writes its object as an
+            # operand, which is the one ``select_type_bound_operator``
+            # documents (Fortran places such an object positionally, and
+            # rejects the spellings where it would not).
+            matched = select_type_bound_operator(
+                expr.op, [left_type, right_type],
+                self._struct_bindings,
+                self._ctx.callee_signatures)
         if matched is None:
             return None
 
@@ -372,18 +434,19 @@ class OperatorOverloadResolvePass(Pass):
             call.name = matched
 
     @staticmethod
-    def _get_expr_type(expr: Optional[HirExpr],
-                       typer: ExprTypeResolutionPass,
-                       int_width: int, real_width: int) -> Optional[str]:
-        """Comparable TYPE of an actual argument — asked of the authority.
+    def _get_expr_cpp_type(expr: Optional[HirExpr],
+                           typer: ExprTypeResolutionPass,
+                           int_width: int,
+                           real_width: int) -> Optional[Any]:
+        """The CppType of an actual argument — asked of the authority.
 
         ``ExprTypeResolutionPass.resolve`` is that authority's own rule, so
-        this answer cannot disagree with the type the expression is eventually
-        emitted with: it covers a bare name, an ARITHMETIC expression
-        (``b + c``) and a resolved call alike.  ``None`` — never a guess — for
-        anything it cannot place; that leaves the operator unresolved, which
-        the H008 gate rejects LOUDLY, whereas picking a specific on a guessed
-        type would be worse than refusing.
+        this answer cannot disagree with the type the expression is
+        eventually emitted with: it covers a bare name, an ARITHMETIC
+        expression (``b + c``) and a resolved call alike.  ``None`` — never a
+        guess — for anything it cannot place; that leaves the operator
+        unresolved, which the H008 gate rejects LOUDLY, whereas picking a
+        specific on a guessed type would be worse than refusing.
 
         A LITERAL is answered here, from the shared literal authority
         (``hir.type_identity.literal_cpp_type`` — the very rule
@@ -392,13 +455,27 @@ class OperatorOverloadResolvePass(Pass):
         widths are threaded rather than read off the bound typer, so a call
         site that drops them is a signature error instead of a silent default
         (the defect ``tests/unit/test_no_unbound_width_names.py`` guards).
+
+        This is the RAW type, which is what a matcher comparing dummy types
+        wants (``select_generic_target`` / ``select_type_bound_operator``
+        identify each side themselves).  ``_get_expr_type`` is the identified
+        view for ``_match_procedure``, which compares against an identity it
+        computes from the dummy.
         """
         if expr is None:
             return None
         if isinstance(expr, HirLiteral):
-            return cpp_type_identity(
-                literal_cpp_type(expr, int_width, real_width))
-        return cpp_type_identity(typer.resolve(expr))
+            return literal_cpp_type(expr, int_width, real_width)
+        return typer.resolve(expr)
+
+    @staticmethod
+    def _get_expr_type(expr: Optional[HirExpr],
+                       typer: ExprTypeResolutionPass,
+                       int_width: int, real_width: int) -> Optional[str]:
+        """Comparable TYPE IDENTITY of an actual argument."""
+        return cpp_type_identity(
+            OperatorOverloadResolvePass._get_expr_cpp_type(
+                expr, typer, int_width, real_width))
 
     @staticmethod
     def _get_arg_types(call: HirFunctionCall,

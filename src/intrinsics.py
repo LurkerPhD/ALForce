@@ -61,6 +61,7 @@ INTEGER_RETURNING_INTRINSICS = frozenset({
     "KIND", "SIZE", "COUNT", "LBOUND", "UBOUND", "SHAPE", "STORAGE_SIZE",
     "INT", "NINT", "FLOOR", "CEILING", "AINT", "ANINT",
     "BIT_SIZE", "EXPONENT", "SELECTED_INT_KIND", "SELECTED_REAL_KIND",
+    "SELECTED_CHAR_KIND",
 })
 
 # ── Intrinsics whose result is a CHARACTER string object ──────────
@@ -667,7 +668,7 @@ INTRINSIC_NAMES: frozenset = frozenset().union(
     FORTRAN_INTRINSIC_TO_C.keys(),
     {"TRIM", "LEN_TRIM", "SCAN", "VERIFY", "REPEAT", "IDATE", "ITIME", "ETIME",
      "DATE", "TIME", "CPU_TIME", "GETENV", "KIND", "SELECTED_INT_KIND",
-     "SELECTED_REAL_KIND",
+     "SELECTED_REAL_KIND", "SELECTED_CHAR_KIND",
      "RANDOM_NUMBER", "DATE_AND_TIME", "GETARG", "FLUSH", "FORTRAN_FLUSH"},
 )
 

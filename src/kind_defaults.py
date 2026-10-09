@@ -1,7 +1,8 @@
 """
 Fortran default kind constants — single source of truth (audit 3.9).
 
-The parser folds ``KIND()`` / ``SELECTED_INT_KIND`` / ``SELECTED_REAL_KIND``
+The parser folds ``KIND()`` / ``SELECTED_INT_KIND`` / ``SELECTED_REAL_KIND`` /
+``SELECTED_CHAR_KIND``
 at compile time and therefore needs the Fortran-standard default kind
 numbers (Fortran 2008 Table 7.2).  ``src/type_mapping.py`` resolves the
 flag-dependent C++ widths for the same default kinds.  The two must stay
@@ -88,6 +89,57 @@ def select_kind_from_precision(name: str, p: int,
         if p <= max_prec and (r is None or r <= max_range):
             return kind
     return tiers[-1][2]
+
+
+# ── SELECTED_CHAR_KIND(NAME) ───────────────────────────────────────
+# F2018 16.9.163: the argument is a character SET NAME, so the inquiry is
+# answered by name rather than by precision, and the standard splits the
+# two failure answers:
+#   * a name that is no character set at all  -> the standard's -1
+#   * a character set the processor does not support -> -2
+# Both are negative and therefore unusable as a kind, which is exactly how
+# a kind selector spelled through this call has to behave when it cannot be
+# answered: the declaration keeps no explicit kind instead of taking a wrong
+# width.  The supported subset mirrors the runtime's model — f2c's character
+# type is a byte string, so the default set (an ASCII superset on every
+# target) is kind 1 and the UCS-4 set has no representable kind.
+CHAR_KIND_NO_SUCH_SET = -1
+CHAR_KIND_UNSUPPORTED_SET = -2
+_CHAR_SET_NAMES = {
+    "DEFAULT": KIND_CHARACTER,      # the processor's default character set
+    "ASCII": KIND_CHARACTER,        # == the default set on the targets f2c models
+    "ISO_10646": CHAR_KIND_UNSUPPORTED_SET,   # UCS-4: no byte-string kind
+}
+
+
+def select_char_kind(request: str) -> Optional[int]:
+    """The kind ``SELECTED_CHAR_KIND(NAME)`` selects, or ``None`` if *request*
+    is not a character literal to select from.
+
+    *request* is the inquiry's argument as the calling layer has it — the
+    raw Fortran literal text (``"'DEFAULT'"``, quotes included) or an
+    already-unquoted name.  Normalising here keeps the "how is a character
+    set name spelled" question in one place: the name is blank-padded in
+    Fortran, so surrounding blanks and the literal's quotes are removed
+    before the comparison.
+
+    A negative answer (``CHAR_KIND_NO_SUCH_SET`` / ``CHAR_KIND_UNSUPPORTED_SET``)
+    is the standard's own answer for "no such character set" and "not
+    supported by this processor" respectively, and is returned to the caller
+    as-is: it is a value the program may legitimately compare against, not an
+    error.  ``None`` is reserved for an argument this function cannot read at
+    all (an empty string), which is a question for the caller's evaluator, not
+    for this rule.
+    """
+    if request is None:
+        return None
+    text = str(request).strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        text = text[1:-1]
+    text = text.strip().upper()
+    if not text:
+        return None
+    return _CHAR_SET_NAMES.get(text, CHAR_KIND_NO_SUCH_SET)
 
 
 KIND_TO_BYTE_SIZE = {

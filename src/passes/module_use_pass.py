@@ -495,8 +495,19 @@ class ModuleUsePass(Pass):
                 continue
             mod_vars = module_vars.get(module_name, [])
             visibility = module_visibility.get(module_name, {})
+            # The USED module's ACCESSIBLE names are the authority for what a
+            # USE imports — its own declarations plus everything it re-exports.
+            # An ABSENT or EMPTY export set carries no information (the module
+            # source was not found, or it exports nothing), so it is handed on
+            # as ``None`` and the ONLY-list itself becomes the authority again:
+            # ``USE unknown_mod, ONLY: x`` must still import ``x`` so lowering
+            # emits an extern declaration instead of a bare reference
+            # (test_gap_use_module_var_no_extern).  ``mod_vars`` (own
+            # declarations only) is the last fallback.
+            _mod_exports = ((converted_exports or {}).get(module_name)
+                            or external_module_vars.get(module_name) or None)
             imported, rename_updates = self._use_imported_names(
-                stmt, mod_vars, visibility, rename_owner)
+                stmt, mod_vars, visibility, rename_owner, exports=_mod_exports)
             if rename_updates:
                 if key not in module_rename_map:
                     module_rename_map[key] = {}
@@ -635,6 +646,11 @@ class ModuleUsePass(Pass):
                     ext_var_entries[vname] = {
                         "cpp_type": cpp_type,
                         "owner": info.get("owner", module_name),
+                        # The DECLARING spelling — the entity's storage is
+                        # named by the module that declares it, even when this
+                        # USE reaches it through a renamed re-export
+                        # (``_record_external_module_imports``).
+                        "declared": info.get("declared") or vname,
                     }
                 if ext_var_entries:
                     self._record_external_module_imports(
@@ -693,17 +709,26 @@ class ModuleUsePass(Pass):
                 # module this USE statement names.  ``_collect_external_module_vars``
                 # stamps each resolved external variable with its owner.
                 owner = entry.get("owner", module_name)
+                # ...and by the name that owning module DECLARES it under.
+                # ``orig`` is the export-set key, i.e. the accessible name the
+                # used module makes it available by; when that module itself
+                # reached it through a renamed USE the two differ, and only the
+                # declaring spelling has storage (``F2C_ABI_MODULE(owner, name)``
+                # is emitted from this field — keying it by the accessible name
+                # named a symbol no translation unit defines).
+                name = entry.get("declared") or orig
             else:
                 cpp_type = entry
                 is_param = False
                 init_value = None
                 lit_type = ""
                 owner = module_name
+                name = orig
             if cpp_type is None or is_void_cpp_type(cpp_type):
                 continue
             external_module_use.setdefault(key, {})[local] = {
                 "module": owner,
-                "name": orig,
+                "name": name,
                 "cpp_type": cpp_type,
                 "is_parameter": is_param,
                 "init_value": init_value,
@@ -1714,10 +1739,31 @@ class ModuleUsePass(Pass):
                     t_exports = _resolve(target)
                 else:
                     t_exports = (external_module_vars or {}).get(target, {})
-                for var, info in t_exports.items():
-                    if info is None or not self._use_imports_name(stmt, var):
+                for accessible, info in t_exports.items():
+                    if info is None or not self._use_imports_name(stmt, accessible):
                         continue
-                    reexports.setdefault(var, dict(info))
+                    # Use association is defined over the TARGET's accessible
+                    # names, and it FLATTENS: this module makes the entity
+                    # accessible under the name the target made it accessible
+                    # by — ``use gap_kinds, only: json_ck => ck`` re-exports
+                    # the constant as ``json_ck``, and the name any consumer of
+                    # THIS module must write is ``json_ck``, not ``ck``.
+                    # (F2018 8.4.1.2: every entity accessible in the used
+                    # module is potentially accessible here, under that name.)
+                    # The entity is still DECLARED under ``declared`` — the
+                    # name of the module at the end of the USE chain — which
+                    # is what the symbol table and the inlined literal are
+                    # keyed by.  Both halves travel in the entry because the
+                    # consumers need one or the other:
+                    # ``_use_imported_names`` the accessible name, the
+                    # reference mangling the declared one.
+                    local = self._use_local_name(stmt, accessible)
+                    if local in reexports:
+                        continue
+                    entry = dict(info)
+                    entry["declared"] = (entry.get("declared")
+                                         or entry.get("name") or accessible)
+                    reexports[local] = entry
 
             result: Dict[str, dict] = {}
             # Own declarations → owner is this module itself.  PRIVATE
@@ -1753,6 +1799,11 @@ class ModuleUsePass(Pass):
                     continue
                 info = dict(mv)
                 info["owner"] = mname
+                # This module DECLARES the entity under ``vname``; a consumer
+                # that reaches it through a re-export chain still needs the
+                # declaring spelling for the symbol table / linker symbol
+                # (see the re-export loop above).
+                info["declared"] = vname
                 if info.get("is_parameter"):
                     init_str, lit_type = self._hir_param_init_to_cpp(
                         info.get("init_value"), param_values,
@@ -1780,10 +1831,12 @@ class ModuleUsePass(Pass):
     def _use_imports_name(use: HirUseStmt, var: str) -> bool:
         """True when a USE statement makes ``var`` accessible in the using unit.
 
-        For an ``ONLY:`` list only the listed/renamed original names are
-        imported; without ``ONLY`` every public name is imported.  PRIVATE
-        visibility is resolved upstream, when a module's export set is
-        assembled (``_collect_external_module_vars`` /
+        *var* is the name the USED module makes the entity accessible by — the
+        module's own export-set key, which is how use association names it
+        (F2018 8.4.1.2).  For an ``ONLY:`` list only the listed/renamed
+        original names are imported; without ``ONLY`` every public name is
+        imported.  PRIVATE visibility is resolved upstream, when a module's
+        export set is assembled (``_collect_external_module_vars`` /
         ``_build_converted_module_exports``) — an export set never contains
         a PRIVATE entity, so a bare ``USE`` cannot import one.
         """
@@ -1792,6 +1845,21 @@ class ModuleUsePass(Pass):
         if only_flag:
             return var in {orig.lower() for (_local, orig) in rename_pairs}
         return True
+
+    @staticmethod
+    def _use_local_name(use: HirUseStmt, accessible: str) -> str:
+        """The name *use* imports the module entity *accessible* under.
+
+        A rename pair (``local => use-name``) rebinds it to *local*; without
+        one the accessible name is imported unchanged.  This is the "renaming
+        half" of use association (F2018 11.2.2), kept beside
+        ``_use_imports_name`` (the "is it imported at all" half) so the two
+        questions read the same pair table the same way.
+        """
+        for _local, _orig in (getattr(use, 'rename_pairs', []) or []):
+            if (_orig or "").lower() == accessible:
+                return (_local or accessible).lower()
+        return accessible
 
     def _hir_param_init_to_cpp(self, init_expr: Optional[HirExpr],
                                param_values: Optional[Dict[str, str]] = None,
@@ -1854,7 +1922,8 @@ class ModuleUsePass(Pass):
 
     def _use_imported_names(self, stmt: HirUseStmt, mod_vars: List[Dict],
                             visibility: Dict[str, str],
-                            rename_owner: Optional[Dict[Tuple[str, str], str]] = None
+                            rename_owner: Optional[Dict[Tuple[str, str], str]] = None,
+                            exports: Optional[Dict[str, Dict]] = None
                             ) -> Tuple[List[str], Dict[str, str]]:
         """Compute imported names and rename updates for one USE statement.
 
@@ -1862,6 +1931,17 @@ class ModuleUsePass(Pass):
         recorded against this USE's module, so lowering can tell WHICH module
         an alias denotes — the question ``module_proc_map`` (original name →
         module) cannot answer when two modules export the same original name.
+
+        *exports* is the USED module's accessible-name → entry map (see
+        ``_build_converted_module_exports`` / ``_collect_external_module_vars``),
+        preferred over *mod_vars* whenever it is available.  ``mod_vars``
+        carries only a module's OWN declarations, so a name the module merely
+        re-exports through a USE — which use association makes accessible in
+        it just the same (F2018 8.4.1.2) — is missing from it: ``use
+        gap_facade`` (a re-export-only facade) imported nothing at all, and a
+        reference to the re-exported name then resolved nowhere (H007).  The
+        export set is the authority because it is the only structure that
+        states a module's accessible names rather than its declared ones.
         """
         rename_pairs = stmt.rename_pairs
         if rename_owner is not None and stmt.module_name:
@@ -1882,39 +1962,79 @@ class ModuleUsePass(Pass):
         def _is_public(mv_name: str) -> bool:
             return visibility.get(mv_name, "public") != "private"
 
-        imported = []
-        rename_updates = {}
-        if stmt.only_flag and rename_pairs:
-            local_to_orig = dict(rename_pairs)
-            only_names = set(local_to_orig.values())
-            rename_updates = local_to_orig
-            if not mod_vars:
-                # The defining module is external (not among the converted
-                # HIR units), so its variable list and PRIVATE visibility are
-                # unavailable.  The ONLY-list itself is the authoritative
-                # statement of what this unit imports: record every local name
-                # so lowering can emit an extern declaration instead of a bare
-                # reference.
-                imported = list(local_to_orig.keys())
-            else:
-                for mv in mod_vars:
-                    if not _is_public(mv["name"]):
-                        continue
-                    if mv["name"] in only_names:
-                        imported.append(mv["name"])
-                    for local_n, orig_n in local_to_orig.items():
-                        if orig_n == mv["name"] and local_n not in imported:
-                            imported.append(local_n)
+        def _flatten_alias(acc: str, entry: Optional[Dict]) -> None:
+            """Record the alias an accessible name carries out of the used module.
+
+            A name the used module itself obtained by USE association denotes
+            the entity declared by the module at the END of the chain, and
+            that DECLARING spelling is what the symbol table and every
+            reference key on.  The import is spelled ``acc`` (the accessible
+            name), so the alias ``acc => declared`` has to travel with it —
+            exactly as it does one level down, where ModuleUsePass records the
+            facade's own ``use gap_kinds, only: json_ck => ck``.  Without this
+            the consumer imports the right NAME but resolves it to nothing
+            (H007), which is the whole failure mode: the chain stops being
+            transitive at the second link.
+            """
+            _decl = (entry or {}).get("declared")
+            if _decl and _decl != acc:
+                rename_updates[acc] = _decl
+
+        imported: List[str] = []
+        rename_updates: Dict[str, str] = {}
+        public_accessible = ([n for n in exports if _is_public(n)]
+                             if exports is not None
+                             else [mv["name"] for mv in mod_vars
+                                   if _is_public(mv["name"])])
+
+        if stmt.only_flag:
+            # The ONLY-list is authoritative for WHICH names are imported
+            # (F2018 11.2.2): the use-name is the accessible spelling and the
+            # local-name is what the import binds to here.
+            for local_n, use_n in rename_pairs:
+                local_n = local_n.lower()
+                use_n = use_n.lower()
+                if local_n == use_n:
+                    # Plain ``only:`` entry — imported under its own spelling.
+                    if exports is None:
+                        # An external (unconverted) module's export set is not
+                        # available, so the ONLY-list itself is the authority:
+                        # record every local name so lowering can emit an
+                        # extern declaration instead of a bare reference.
+                        imported.append(local_n)
+                    else:
+                        for acc, entry in exports.items():
+                            if acc == local_n and _is_public(acc):
+                                imported.append(acc)
+                                _flatten_alias(acc, entry)
+                                break
+                else:
+                    # A rename makes the entity accessible here under a name
+                    # of this unit's choosing.  The use-name is the used
+                    # module's ACCESSIBLE spelling, which — when that module
+                    # reached the entity through its own renamed USE — is not
+                    # the spelling the entity is declared under; the alias must
+                    # still bottom out at the DECLARING name, or the reference
+                    # resolves to nothing at the next hop.
+                    _entry = (exports or {}).get(use_n)
+                    rename_updates[local_n] = (_entry or {}).get("declared") or use_n
+                    if local_n not in imported:
+                        imported.append(local_n)
         elif rename_pairs:
-            imported = [mv["name"] for mv in mod_vars
-                        if _is_public(mv["name"])]
+            # A bare USE (no ONLY) imports every public accessible name; the
+            # rename pairs then rebind the ones they name.
+            imported.extend(public_accessible)
+            for acc in public_accessible:
+                _flatten_alias(acc, exports.get(acc) if exports else None)
             for lname, oname in rename_pairs:
                 if lname not in imported:
                     imported.append(lname)
-                rename_updates[lname] = oname
+                _entry = (exports or {}).get(oname.lower())
+                rename_updates[lname] = (_entry or {}).get("declared") or oname
         else:
-            imported = [mv["name"] for mv in mod_vars
-                        if _is_public(mv["name"])]
+            imported = list(public_accessible)
+            for acc in public_accessible:
+                _flatten_alias(acc, exports.get(acc) if exports else None)
         return imported, rename_updates
 
     def _detect_use_cycles(self, h_units: List[HirUnit]) -> List[List[str]]:

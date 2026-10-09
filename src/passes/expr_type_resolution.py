@@ -38,7 +38,7 @@ from src.hir.nodes import (
     HirImpliedDo, HirArrayConstructor, HirUnit, HirSymbol, HirCall,
 )
 from src.hir.params import collect_unit_param_decls
-from src.hir.bindings import register_binding, select_generic_target
+from src.hir.bindings import build_struct_bindings, select_generic_target
 from src.hir.type_identity import literal_cpp_type
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
@@ -255,23 +255,15 @@ class ExprTypeResolutionPass(Pass):
 
     @staticmethod
     def _build_struct_bindings(ctx: PassContext) -> Dict[str, Dict[str, Any]]:
-        """``{struct_name: {binding_name: CppStructBinding}}``.
+        """``{struct_name: {binding_name: binding}}`` — one fold, shared.
 
         A derived type's type-bound procedures are declared in the same
         place its members are (the type definition), so they are read from
-        the same authority — ``ctx.struct_defs`` /
-        ``ctx.external_struct_defs`` — and keyed by the same struct name.
+        the same authority ``_build_struct_member_types`` reads — and folded
+        by ``hir.bindings.build_struct_bindings``, which the lowering calls
+        too: a second fold here would be a second answer waiting to drift.
         """
-        result: Dict[str, Dict[str, Any]] = {}
-        for file_defs in (ctx.struct_defs or {}).values():
-            for sd in file_defs:
-                for b in getattr(sd, 'bindings', None) or []:
-                    register_binding(result.setdefault(sd.name.lower(), {}), b)
-        for file_defs in (ctx.external_struct_defs or {}).values():
-            for sd in file_defs:
-                for b in getattr(sd, 'bindings', None) or []:
-                    register_binding(result.setdefault(sd.name.lower(), {}), b)
-        return result
+        return build_struct_bindings(ctx)
 
     # ── Unit / statement walk ────────────────────────────────────
 
@@ -665,12 +657,13 @@ class ExprTypeResolutionPass(Pass):
         # A DEFINED operator (F2018 R1023, ``.myop.``) has no intrinsic
         # meaning, so this pass cannot type it: its result type is whatever
         # the specific procedure the program bound to it returns.  That
-        # binding is ``OperatorOverloadResolvePass``'s job, and it rewrites
-        # the node to a call — so a spelling still standing here is one that
-        # pass could not place (no ``INTERFACE OPERATOR(.myop.)`` is visible, or
-        # the operands' types do not pick out a specific).  The right answer is
-        # ``None`` — the H008 gate — never the LOGICAL the comparison/logical
-        # fallthrough below would hand it.
+        # binding is ``OperatorOverloadResolvePass``'s job — it rewrites the
+        # node to a call, for a module-level ``INTERFACE OPERATOR(.myop.)``
+        # and for a type's ``generic :: operator(.myop.) => s`` (R450) alike,
+        # so a spelling still standing here is one that pass could not place
+        # (no binding is visible, or the operands do not pick out a specific).
+        # The right answer is ``None`` — the H008 gate — never the LOGICAL the
+        # comparison/logical fallthrough below would hand it.
         #
         # That fallthrough used to answer LOGICAL for ANY operator it did not
         # recognize, which made an unresolved defined operator look typed: the

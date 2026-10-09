@@ -88,19 +88,8 @@ class CalleeSignaturePass(Pass):
                     if hu.kind == HirUnitKind.SUBROUTINE:
                         entry_names.add(ename)
 
-            # Register contained procedures
-            for child in getattr(hu, 'contains', []):
-                if child.name:
-                    callee_signatures[child.name.lower()] = {
-                        "params": self._visible_params(child.params),
-                        "is_entry": False,
-                        "is_contained": True,
-                        "kind": child.kind,
-                        "file_id": hu.file_id,
-                        "return_type": child.return_type,
-                    }
-
-            # Recurse into CONTAINS for ENTRY/contained in modules
+            # Recurse into CONTAINS for ENTRY/contained in modules — the ONE
+            # place a CONTAINS child is registered (see _scan_contains).
             self._scan_contains(hu, callee_signatures, entry_names)
 
             # Audit C1: report call-site arity mismatches against the
@@ -155,8 +144,22 @@ class CalleeSignaturePass(Pass):
 
     def _scan_contains(self, hu: HirUnit, callee_signatures: dict,
                        entry_names: Set[str]) -> None:
-        """Recurse into contained units to register their callables."""
-        from src.hir.nodes import HirUnitKind
+        """Register the callables *hu* CONTAINS, recursively.
+
+        A record carries the SAME fields ``run`` writes for a top-level unit,
+        ``return_type`` included: it is the callee's result type, and the
+        resolution layers read it to TYPE a reference to the callee
+        (``ExprTypeResolutionPass._call_type``, ``_binding_result_type``).  A
+        second, hand-kept record shape here used to overwrite — with a
+        different, narrower record — every CONTAINS child ``run`` had just
+        registered, and it left ``return_type`` out.  The result type of a
+        module procedure was therefore unknown to anything reading this
+        authority, and a reference to one could not be typed: an expression
+        BUILDING on it (``1 + (b .tagged. 5)``) had an untypable operand and
+        the unit failed the H008 gate
+        (gap_defined_operator_dotted_type_bound_variant).  One record shape,
+        one registration site.
+        """
         for child in getattr(hu, 'contains', []):
             if child.name:
                 callee_signatures[child.name.lower()] = {
@@ -165,6 +168,7 @@ class CalleeSignaturePass(Pass):
                     "is_contained": True,
                     "kind": child.kind,
                     "file_id": getattr(hu, 'file_id', ''),
+                    "return_type": child.return_type,
                 }
             for entry in child.entries:
                 if entry.name:
@@ -175,6 +179,7 @@ class CalleeSignaturePass(Pass):
                         "is_contained": False,
                         "kind": HirUnitKind.SUBROUTINE,
                         "file_id": getattr(hu, 'file_id', ''),
+                        "return_type": child.return_type,
                     }
                     entry_names.add(ename)
             self._scan_contains(child, callee_signatures, entry_names)

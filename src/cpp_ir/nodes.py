@@ -39,7 +39,8 @@ class CppStructBinding:
 
     ``name`` is the binding name written after ``%``; ``target`` the
     procedure it dispatches to; ``nopass`` True when the binding is declared
-    NOPASS (so no passed-object argument is injected).
+    NOPASS (so no passed-object argument is injected).  A binding declared as
+    an OPERATOR keeps the operator's own spelling as its ``name``.
 
     A GENERIC binding (``GENERIC :: name => s1, s2``) names no single
     procedure, so its ``target`` is empty and ``generics`` holds the specific

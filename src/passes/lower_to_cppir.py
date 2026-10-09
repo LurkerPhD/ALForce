@@ -57,7 +57,7 @@ from src.lowering.unit_hir import (
     unit_trailing_return as _unit_trailing_return,
     finalize_params as _finalize_params,
 )
-from src.hir.bindings import register_binding
+from src.hir.bindings import build_struct_bindings
 from src.hir.entries import entry_names_of
 from src.hir.struct_ctor import struct_type_map as _struct_type_map
 from src.abi.names import F2C_INTEGER_CTOR
@@ -498,19 +498,15 @@ def _build_struct_members(ctx_pass: PassContext
 
 
 def _build_struct_bindings(ctx_pass: PassContext) -> Dict[str, Dict[str, Any]]:
-    """Build ``{struct_name: {binding_name: CppStructBinding}}``.
+    """``{struct_name: {binding_name: binding}}`` — the shared fold.
 
     A derived type's type-bound procedures are declared in the type
     definition, beside its members and under the same struct name, so they
-    are read from the same authority ``_build_struct_members`` reads.
+    are read from the same authority ``_build_struct_members`` reads — and
+    folded by ``hir.bindings.build_struct_bindings``, the ONE fold the
+    resolution passes read too.
     """
-    result: Dict[str, Dict[str, Any]] = {}
-    sd_dict = ctx_pass.struct_defs or {}
-    for file_defs in sd_dict.values():
-        for sd in file_defs:
-            for b in getattr(sd, 'bindings', None) or []:
-                register_binding(result.setdefault(sd.name, {}), b)
-    return result
+    return build_struct_bindings(ctx_pass)
 
 
 def _is_equiv_view_alias(s: Any) -> bool:

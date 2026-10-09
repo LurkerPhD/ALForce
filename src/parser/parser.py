@@ -201,6 +201,15 @@ class FortranParser(_ExprMixin):
                          else None)
                     return select_kind_from_precision(name, P, R)
             return None
+        if name == "SELECTED_CHAR_KIND":
+            # The argument is a character-set NAME, not an integer, so it is
+            # read from the literal text by the one rule in
+            # ``kind_defaults`` — the same answer the HIR evaluator and the
+            # PARAMETER renderer produce for the same call.
+            if args and isinstance(args[0], Literal):
+                from src.kind_defaults import select_char_kind
+                return select_char_kind(args[0].value)
+            return None
         return None
 
     def _selected_kind_arg(self, a0: ASTNode) -> Optional[int]:
@@ -1719,6 +1728,23 @@ class FortranParser(_ExprMixin):
                     else:
                         specifics.append(text)
                     continue
+                if tok.kind == TokenKind.OPERATOR \
+                        and self._is_operator_spec_spelling(str(tok.value)):
+                    # ``generic :: operator(.in.) => s`` (R450).  The binding
+                    # name is the operator's own spelling inside the parens —
+                    # the same name a module-level ``INTERFACE OPERATOR(.in.)``
+                    # carries — and a reference writes the operator, never the
+                    # specific, so a generic recorded under any OTHER name here
+                    # could never be looked up: the defined operator stayed
+                    # unresolved and the H008 gate rejected the unit
+                    # (gap_defined_operator_dotted_type_bound).  A spelling
+                    # that is not a defined-operator name is left to the
+                    # separator path below, so ``generic :: operator(-) =>``
+                    # still parses as before.
+                    from src.lexer.lexer import operator_name
+                    name = operator_name(str(tok.value))
+                    self.advance()
+                    continue
                 self.advance()  # '=>' / ',' separators
             if name:
                 tdecl.bindings.append(TypeBoundProcedure(
@@ -1802,6 +1828,18 @@ class FortranParser(_ExprMixin):
                     name=binding_name, target=target, nopass=nopass))
                 continue
             self.advance()  # skip unexpected tokens
+
+    @staticmethod
+    def _is_operator_spec_spelling(spelling: str) -> bool:
+        """Whether *spelling* is a DEFINED operator's name — ``.name.``.
+
+        Asked of a binding statement's ``OPERATOR`` spec.  An intrinsic
+        operator is written as a bare symbol (``OPERATOR(+)``,
+        ``OPERATOR(//)``) and keeps its spelling; a letter run between dots is
+        the program's own name and is the binding's name.
+        """
+        from src.lexer.lexer import is_defined_operator
+        return is_defined_operator(spelling)
 
     def _skip_type_colons_for_bindings(self) -> None:
         """Skip the ``::`` separator of a CONTAINS binding statement.

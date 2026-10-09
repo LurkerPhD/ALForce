@@ -8,16 +8,43 @@ which types the reference, and the lowering, which emits the call — and they
 must not answer it differently, so the rule lives here once (the
 ``params.py`` / ``type_identity.py`` precedent).
 
+The same question is asked of a DEFINED OPERATOR declared as a type binding
+(``generic :: operator(.in.) => s``, F2018 R450): ``a .in. b`` and
+``a%in(b)`` are the same reference to the same binding, so its operands are
+its actual arguments and they belong in the callee's dummy positions —
+``select_type_bound_operator`` below answers that, sharing the arity/type
+rule with the member-access form.
+
 The type comparison is ``cpp_type_identity`` (``src/hir/type_identity.py``),
 the same predicate the generic-interface and defined-operator matchers use.
 """
 
 from __future__ import annotations
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from src.hir.owning import descriptor_element_type
 from src.hir.type_identity import cpp_type_identity
 from src.cpp_ir.cpp_types import is_scalar_descriptor_type
+from src.lexer.lexer import operator_name
+
+
+def build_struct_bindings(ctx: Any) -> Dict[str, Dict[str, Any]]:
+    """``{struct_name: {binding_name: binding}}`` for every derived type.
+
+    A type's bindings are declared on the type definition, beside its members
+    and under the same struct name, so both the resolution passes and the
+    lowering read them from the same authority — ``ctx.struct_defs`` (types
+    of converted modules) and ``ctx.external_struct_defs`` (types of native
+    ones).  The table is built here once so no consumer folds the bindings its
+    own way (``register_binding`` documents the fold).
+    """
+    result: Dict[str, Dict[str, Any]] = {}
+    for source in (ctx.struct_defs or {}, ctx.external_struct_defs or {}):
+        for file_defs in source.values():
+            for sd in file_defs:
+                for b in getattr(sd, 'bindings', None) or []:
+                    register_binding(result.setdefault(sd.name.lower(), {}), b)
+    return result
 
 
 def bound_target(binding: Any, node: Any) -> str:
@@ -81,11 +108,104 @@ def select_generic_target(binding: Any, struct_bindings: Dict[str, Any],
     of the call's actual arguments; ``callee_signatures`` is the callee
     authority, keyed by procedure name.
 
+    This is the MEMBER-ACCESS form ``o%g(a)``: the object is the access's own
+    target and is not written among the actuals, so the passed-object dummy
+    is dropped from the comparison.  The defined-operator form writes its
+    object as an operand and belongs in dummy position — see
+    ``select_type_bound_operator``.
+
     ``None`` whenever the answer is not determined by the arguments — an
     unknown specific, an unmodelled actual type, or no matching specific.
     Callers must read ``None`` as "cannot resolve" (never as "the first
     specific"), so a reference this rule cannot place still reaches the H008
     gate instead of being bound to a guess.
+    """
+    def _accepts(spec_binding: Any, sig: Dict[str, Any]) -> bool:
+        params = list(sig.get('params') or [])
+        # The passed-object dummy is the callee's FIRST dummy (F2018 R447)
+        # and the reference does not write it as an actual, so it is dropped
+        # from the comparison; a NOPASS binding injects no object.
+        if not getattr(spec_binding, 'nopass', False):
+            if not params:
+                return False  # no passed object to strip — not a valid binding
+            params = params[1:]
+        return _params_match(params, actual_types)
+
+    return _select_specific(binding, struct_bindings, callee_signatures,
+                            _accepts)
+
+
+def select_type_bound_operator(op: str,
+                               operand_types: List[Optional[Any]],
+                               struct_bindings: Dict[str, Dict[str, Any]],
+                               callee_signatures: Dict[str, Any]
+                               ) -> Optional[str]:
+    """The procedure a DEFINED OPERATOR whose operands have these types calls.
+
+    ``op`` is the HIR operator spelling (``".in."``) and ``operand_types`` the
+    CppTypes of the operands in the order the source writes them (left operand
+    first).  ``struct_bindings`` is ``build_struct_bindings``'s table — every
+    derived type's bindings, which is where a ``generic :: operator(X) => s``
+    binding (F2018 R450) is declared — and ``callee_signatures`` the callee
+    authority.
+
+    ``a .in. b`` and ``a%in(b)`` are the SAME reference to the same binding
+    (F2018 R1031/R1033), so the operands ARE the actual arguments and Fortran's
+    association rule places them POSITIONALLY: the passed object is the
+    operand the source writes in the dummy the binding's pass-arg-spec names
+    (R447 — the callee's first unless ``PASS(arg)`` says otherwise), and the
+    reference is legal only when each operand's type is its dummy's (C456, so
+    a ``PASS(me)`` binding on a SECOND dummy must be written with the object
+    second).  No operand is stripped and none is moved: measured against the
+    reference compiler, ``3 .op. o`` is the only legal spelling of a
+    ``h(a, me)`` binding and ``o .op. 3`` is rejected, so the object's
+    position in the operand list IS its dummy position.
+
+    That makes the check the member-access form's own — the full dummy list
+    against the actuals — and ``None`` when no declared type binds *op*, no
+    specific takes these operands, or an operand's type cannot be named.  A
+    caller must read ``None`` as "cannot resolve", never as "the first one".
+    """
+    spelling = operator_name(op)
+    if not spelling:
+        return None
+
+    def _accepts(_spec_binding: Any, sig: Dict[str, Any]) -> bool:
+        return _params_match(list(sig.get('params') or []), operand_types)
+
+    # The DECLARING type is the type of one of the operands (C456), so a
+    # table an operand's type NAMES is consulted first — the same key
+    # ``_member_type`` resolves ``o%s`` through: a reference resolves against
+    # the type it has, never against a name.  That keeps the scan off an
+    # unrelated type that merely shares a name — ``build_struct_bindings``
+    # folds every type of one name under one key, so a conversion holding two
+    # same-named types (one per file) would otherwise let a specific of the
+    # type this reference does NOT have be picked.  Every remaining table is
+    # still tried, so an object a wrapper hides (a descriptor's pointee,
+    # whose identity is the wrapper's) is not lost.
+    named = {cpp_type_identity(t) for t in operand_types}
+    tables = list((struct_bindings or {}).items())
+    for sname, table in sorted(tables, key=lambda kv: kv[0] not in named):
+        binding = table.get(spelling)
+        if binding is None:
+            continue
+        target = _select_specific(binding, table, callee_signatures, _accepts)
+        if target:
+            return target
+    return None
+
+
+def _select_specific(binding: Any, struct_bindings: Dict[str, Any],
+                     callee_signatures: Dict[str, Any],
+                     accepts: Callable[[Any, Dict[str, Any]], bool]
+                     ) -> Optional[str]:
+    """First specific of GENERIC *binding* that *accepts* (its binding, sig).
+
+    ``accepts`` is the caller's association rule — the two reference forms
+    differ in exactly that, and in nothing else: which specifics a generic
+    names, which signature each has, and that the FIRST match is the only
+    match (F2018 15.5.2.4 — two candidates matching would be an invalid
+    program) are the same questions and are answered here once.
     """
     for specific in (getattr(binding, 'generics', None) or []):
         spec_binding = (struct_bindings or {}).get(specific)
@@ -101,15 +221,7 @@ def select_generic_target(binding: Any, struct_bindings: Dict[str, Any],
         sig = (callee_signatures or {}).get(target)
         if sig is None:
             continue
-        params = list(sig.get('params') or [])
-        # The passed-object dummy is the callee's FIRST dummy (F2018 R447)
-        # and the reference does not write it as an actual, so it is dropped
-        # from the comparison; a NOPASS binding injects no object.
-        if not getattr(spec_binding, 'nopass', False):
-            if not params:
-                continue  # no passed object to strip — not a valid binding
-            params = params[1:]
-        if _params_match(params, actual_types):
+        if accepts(spec_binding, sig):
             return target
     return None
 

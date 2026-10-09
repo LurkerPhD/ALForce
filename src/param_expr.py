@@ -612,6 +612,22 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
             if k is not None:
                 return str(k)
         return None
+    # SELECTED_CHAR_KIND('DEFAULT'): the character half of the same family,
+    # answered by character-set NAME rather than by precision (F2018
+    # 16.9.163) — the argument is a CHARACTER literal, so it is read from the
+    # literal text by the one rule in kind_defaults rather than through the
+    # integer-argument helpers above.  Same reason as its siblings: the
+    # constant must reach the consumer as a rendered value.
+    if name == "SELECTED_CHAR_KIND":
+        if expr.args:
+            arg = expr.args[0]
+            node = arg.expr if isinstance(arg, HirCallArg) else arg
+            if isinstance(node, HirLiteral):
+                from src.kind_defaults import select_char_kind
+                k = select_char_kind(node.value)
+                if k is not None:
+                    return str(k)
+        return None
     # A MODEL inquiry is a property of its ARGUMENT's type, so in a constant
     # expression it is a literal (see ``_MODEL_BY_TYPE``) — and rendering it
     # as the runtime call would ask for whatever width the C++ literal

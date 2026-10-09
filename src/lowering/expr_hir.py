@@ -3088,9 +3088,15 @@ def _intrinsic_kind_arg(arg: Any, ctx: LowerContext) -> Optional[int]:
 
     The selector may be an intrinsic-module kind name (``INT(x, C_INT)`` —
     resolved from the intrinsic tables), an integer literal (``INT(x, 8)``),
-    the keyword form ``INT(x, KIND=8)``, or a named PARAMETER constant.
-    Returns ``None`` when not statically resolvable (the caller then keeps
-    the historical single-argument form).
+    the keyword form ``INT(x, KIND=8)``, or a named constant — including one
+    the unit names through a USE-rename alias (``use m, only: ik => json_ik``
+    then ``INT(x, ik)``; the alias is never a symbol, so the dereference is
+    the shared evaluator's, not this call site's).  A named form is resolved
+    by ``eval_kind_constant`` — the single authority ``KindResolutionPass``
+    and ``ExprTypeResolutionPass`` read — so the *emitted* call cannot
+    disagree with the type the semantic layer chose for it.  Returns ``None``
+    when not statically resolvable (the caller then keeps the historical
+    single-argument form).
     """
     from src.hir.nodes import HirLiteral, HirVariable, HirBinaryOp
     if isinstance(arg, HirLiteral):
@@ -3109,15 +3115,9 @@ def _intrinsic_kind_arg(arg: Any, ctx: LowerContext) -> Optional[int]:
         # (see _reorder_keyword_args).  Recurse on the value side.
         return _intrinsic_kind_arg(arg.right, ctx)
     if isinstance(arg, HirVariable):
-        name = arg.name.lower()
-        from src.intrinsics import intrinsic_module_kind as _imk
-        kind = _imk(name)
-        if kind is not None:
-            return kind
-        sym = ctx.global_symbols.get(name)
-        if sym is not None and getattr(sym, 'is_parameter', False):
-            return eval_kind_constant(getattr(sym, 'init_value', None),
-                                      ctx.global_symbols)
+        renames = (ctx.module_rename_map or {}).get(
+            (ctx.file_id, ctx.unit_name), {})
+        return eval_kind_constant(arg, ctx.global_symbols, renames=renames)
     return None
 
 

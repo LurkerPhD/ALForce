@@ -1048,8 +1048,14 @@ class ExprTypeResolutionPass(Pass):
         authority ``KindResolutionPass`` and the intrinsic-kind lowering rule
         already use — so a named PARAMETER, an intrinsic-module kind
         (``INT32``), a literal and an arithmetic expression all resolve the
-        same way here as everywhere else.  An unresolvable selector leaves
-        the node untyped (``None``), never a defaulted width.
+        same way here as everywhere else.  The unit's USE-rename aliases go
+        with it (``ctx.module_rename_map``, the same map ``_symbol``
+        dereferences): an alias is never a symbol, and json-fortran writes
+        this selector exactly that way (``json_IK => IK`` re-exported, then
+        ``int(output_unit, IK)``), so without the map the selector — and with
+        it the generic type-bound reference the conversion is an actual of —
+        stayed untyped.  An unresolvable selector leaves the node untyped
+        (``None``), never a defaulted width.
         """
         from src.hir.const_expr import eval_kind_constant
         from src.hir.nodes import HirBinaryOp, HirVariable
@@ -1057,6 +1063,9 @@ class ExprTypeResolutionPass(Pass):
         family = TYPE_CONVERSION_INTRINSICS.get((expr.name or "").upper())
         if family is None:
             return None
+        renames = (self._ctx.module_rename_map or {}).get(
+            (getattr(self, '_current_key', ("", ""))[0],
+             self._current_unit), {})
         positional: List[Any] = []
         selector: Optional[HirExpr] = None
         for a in expr.args:
@@ -1080,7 +1089,8 @@ class ExprTypeResolutionPass(Pass):
             from src.type_mapping import double_precision_size
             width = double_precision_size()
         elif selector is not None:
-            width = eval_kind_constant(selector, self._ctx.global_symbols)
+            width = eval_kind_constant(selector, self._ctx.global_symbols,
+                                       renames=renames)
             if width is None:
                 return None
         else:

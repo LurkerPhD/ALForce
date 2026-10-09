@@ -10,7 +10,7 @@ re-implemented per layer (AGENTS Rule #8).
 """
 
 from __future__ import annotations
-from typing import Optional
+from typing import Mapping, Optional
 
 from src.hir.nodes import (
     HirLiteral, HirVariable, HirUnaryOp, HirBinaryOp, HirExpr,
@@ -21,7 +21,9 @@ from src.symbol_table import ScopedSymbolTable
 
 def eval_kind_constant(expr: Optional[HirExpr],
                        gs: ScopedSymbolTable,
-                       seen: Optional[set] = None) -> Optional[int]:
+                       seen: Optional[set] = None,
+                       renames: Optional[Mapping[str, str]] = None
+                       ) -> Optional[int]:
     """Evaluate a constant integer expression to a kind value.
 
     Resolves the named-constant forms a kind type parameter can take: a
@@ -29,6 +31,16 @@ def eval_kind_constant(expr: Optional[HirExpr],
     another named constant.  Returns ``None`` when the expression is not
     statically resolvable to an integer (callers then leave the declaration
     untouched rather than silently picking a wrong kind).
+
+    *renames* is the REFERENCING unit's USE-rename alias map — the per-unit
+    half of ``ctx.module_rename_map`` (``{local: original}``), the same
+    authority ``expr_hir.resolve_rename`` and ``ExprTypeResolutionPass``
+    dereference.  An alias is never a symbol, so a selector spelled with one
+    (``use m, only: ik => json_ik`` then ``INT(x, ik)``) would otherwise be
+    un-resolvable at every depth of the expression; dereferencing here — in
+    the constant evaluator, the one authority every consumer imports — keeps
+    the alias rule in one place instead of per-call-site.  Callers without a
+    unit context omit it, which is exactly the pre-existing behaviour.
     """
     if seen is None:
         seen = set()
@@ -42,13 +54,13 @@ def eval_kind_constant(expr: Optional[HirExpr],
                 return None
         return None
     if isinstance(expr, HirUnaryOp):
-        v = eval_kind_constant(expr.operand, gs, seen)
+        v = eval_kind_constant(expr.operand, gs, seen, renames)
         if v is None:
             return None
         return -v if expr.op == "-" else v
     if isinstance(expr, HirBinaryOp):
-        left = eval_kind_constant(expr.left, gs, seen)
-        right = eval_kind_constant(expr.right, gs, seen)
+        left = eval_kind_constant(expr.left, gs, seen, renames)
+        right = eval_kind_constant(expr.right, gs, seen, renames)
         if left is None or right is None:
             return None
         if expr.op == "+":
@@ -72,7 +84,7 @@ def eval_kind_constant(expr: Optional[HirExpr],
         _arr = intrinsic_module_kind_array(expr.name or "")
         if _arr is not None and expr.args:
             idx = eval_kind_constant(getattr(expr.args[0], "expr", None),
-                                     gs, seen)
+                                     gs, seen, renames)
             if idx is not None and 1 <= idx <= len(_arr):
                 return _arr[idx - 1]
             return None
@@ -83,7 +95,8 @@ def eval_kind_constant(expr: Optional[HirExpr],
             # ``logical_kinds(min(3, size(logical_kinds)))``.  Without the
             # fold the index is unknown, so the whole kind expression is —
             # and the declaration silently kept the default width.
-            _vals = [eval_kind_constant(getattr(a, "expr", None), gs, seen)
+            _vals = [eval_kind_constant(getattr(a, "expr", None), gs, seen,
+                                        renames)
                      for a in expr.args]
             if any(v is None for v in _vals):
                 return None
@@ -128,7 +141,8 @@ def eval_kind_constant(expr: Optional[HirExpr],
         # ``SELECTED_REAL_KIND(6, 300)`` is 8, not 4.
         if (expr.name or "").upper() in ("SELECTED_REAL_KIND",
                                          "SELECTED_INT_KIND") and expr.args:
-            vals = [eval_kind_constant(getattr(a, "expr", None), gs, seen)
+            vals = [eval_kind_constant(getattr(a, "expr", None), gs, seen,
+                                       renames)
                     for a in expr.args]
             if vals and vals[0] is not None:
                 from src.kind_defaults import select_kind_from_precision
@@ -151,28 +165,67 @@ def eval_kind_constant(expr: Optional[HirExpr],
         return None
     if isinstance(expr, HirVariable):
         name = expr.name.lower()
+        # A USE-rename alias is never a symbol (``use m, only: ik =>
+        # json_ik``): Fortran resolves the alias to the name the MODULE
+        # declares, so the dereference happens before the lookup — the same
+        # authority boundary ``ExprTypeResolutionPass._symbol`` draws, read
+        # from the same structure (the per-unit half of
+        # ``ctx.module_rename_map``).  Without it a selector spelled with the
+        # alias resolved nowhere, the enclosing conversion intrinsic stayed
+        # untyped, and the generic type-bound reference it is an actual of
+        # could not select its specific (gap_rename_alias_kind_selector, from
+        # json-fortran's ``json_IK => IK`` re-export).
+        #
+        # It is applied to the expression AS THE REFERRING UNIT WROTE IT, so
+        # the recursion below — which walks a symbol's OWN initializer, i.e.
+        # another unit's source — drops it again.  Carrying the referrer's
+        # map into that initializer would rewrite a name spelled in the
+        # DEFINING unit's scope and could silently pick a different width.
+        aliased = False
+        if renames:
+            _orig = renames.get(name)
+            if _orig:
+                name = _orig.lower()
+                aliased = True
         if name in seen:
             return None  # circular reference
         seen.add(name)
-        # Innermost scope first, exactly as Fortran name resolution works: a
-        # unit's own PARAMETER shadows a USE-imported one of the same name.
-        # Only the global scope used to be consulted, so a kind parameter
-        # declared LOCALLY was invisible --
-        #
-        #     program p
-        #       use iso_fortran_env, only: real64
-        #       integer, parameter :: wp = real64
-        #       real(kind=wp), allocatable :: da(:)
-        #
-        # left ``da`` at the flag default (f2c_r4) instead of f2c_r8.  LAPACK's
-        # dchkdmd/zdchkdmd spell it that way, and ZLATM1 then wrote doubles
-        # through a 4-byte allocation: valgrind reports "Invalid write of size
-        # 8 ... 0 bytes after a block of size 40 alloc'd by
-        # f2c::arr<float,1>::resize", and the damage surfaced later as
-        # `free(): invalid pointer` in DTREVC3 (the ddmd/zdmd ctest failures).
-        sym = gs.lookup_current(name) if hasattr(gs, "lookup_current") else None
-        if sym is None:
+        if aliased:
+            # The alias denotes the entity its DEFINING MODULE declares, and
+            # it exists only in the USE ONLY list: the referring unit's own
+            # scope cannot shadow what was never imported under that
+            # spelling, so a local declaration that reuses the original's
+            # name is a DIFFERENT entity and must not capture the alias
+            # (test_use_rename_alias_is_not_shadowed).  Resolve in the module
+            # scope — the global scope — not through the local one.
             sym = gs.lookup_global(name)
+        else:
+            # Innermost scope first, exactly as Fortran name resolution
+            # works: a unit's own PARAMETER shadows a USE-imported one of the
+            # same name, and a CONTAINS child reaches its host unit's
+            # PARAMETERs by host association.  Only the global scope used to
+            # be consulted, so a kind parameter declared LOCALLY was
+            # invisible --
+            #
+            #     program p
+            #       use iso_fortran_env, only: real64
+            #       integer, parameter :: wp = real64
+            #       real(kind=wp), allocatable :: da(:)
+            #
+            # left ``da`` at the flag default (f2c_r4) instead of f2c_r8.
+            # LAPACK's dchkdmd/zdchkdmd spell it that way, and ZLATM1 then
+            # wrote doubles through a 4-byte allocation: valgrind reports
+            # "Invalid write of size 8 ... 0 bytes after a block of size 40
+            # alloc'd by f2c::arr<float,1>::resize", and the damage surfaced
+            # later as `free(): invalid pointer` in DTREVC3 (the ddmd/zdmd
+            # ctest failures).
+            #
+            # ``ScopedSymbolTable.lookup`` IS that per-unit resolution (unit
+            # scope, host-association chain, global scope) — the same read
+            # every other name resolution in the pipeline goes through, so a
+            # selector cannot bind differently here than anywhere else.
+            sym = (gs.lookup(name) if hasattr(gs, "lookup")
+                   else gs.lookup_global(name))
         if sym is None:
             # ISO_FORTRAN_ENV kind parameters (REAL32, INT64, ...) are
             # intrinsic-module entities, not symbols: their numeric value

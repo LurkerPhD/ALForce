@@ -1,0 +1,14 @@
+# gap_generic_binding_absent_module_type
+#
+# ONLY the consumer is converted.  include/gba_mod.f90 is on the include path
+# (the helper passes <dir>/include to the pipeline) but is NOT a conversion
+# input — exactly the corpus shape, where the whole src/ tree is visible while
+# a MODULE producer stays unconverted until every one of its consumers has
+# PASSed (scripts_v2/edd/dependency.py::producer_ready).
+#
+# The gap: with the declaring module absent from the conversion set, a GENERIC
+# type-bound reference (`call b%put(...)`, as in json-fortran's
+# `json%print(...)`) is left with cpp_type=None and the pre-lowering HIR gate
+# rejects the unit (H008), so no .cpp is produced.  A non-generic binding or a
+# plain component read on the same absent type still converts.
+gba_use.f90

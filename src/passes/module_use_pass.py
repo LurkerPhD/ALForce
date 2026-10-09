@@ -32,6 +32,7 @@ from src.hir.nodes import (
     HirSymbol, HirUnit, HirExpr, HirStructureDef,
 )
 from src.hir import branch_scope
+from src.hir.bindings import binding_target_names
 from src.ast_nodes import FortranType, NodeType
 from src.intrinsics import INTRINSIC_MODULE_NAMES
 from src.type_mapping import (
@@ -917,8 +918,38 @@ class ModuleUsePass(Pass):
                 if not target:
                     continue
                 t_exports, t_structs, t_procs, t_sigs = _resolve(target, stack)
+                # A derived type travels through USE association with the
+                # procedures it BINDS: ``use facade, only: t`` makes ``o%b``
+                # legal even though the procedure ``b`` is never named in any
+                # only-list, because the binding is the type's own access path
+                # (F2018 12.5.1 — the same rule the module-level visibility
+                # filter below honors for the mangling table).  So a struct's
+                # body is propagated unconditionally here, and the procedures
+                # its bindings reach must travel WITH it: a facade that
+                # re-exports only the type name (json-fortran's
+                # ``use json_value_module`` in json_module.F90) otherwise
+                # reaches the type-resolution pass with the body but without
+                # the callee signatures — ``select_generic_target`` cannot
+                # place the reference and ``_binding_result_type`` cannot type
+                # it, leaving ``cpp_type=None`` -> H008.
+                #
+                # The walk is gated on the USE actually importing the TYPE
+                # (``_use_imports_name``), not on the target module's whole
+                # procedure set: the names to travel are the bindings of the
+                # types this USE brings in — ``binding_target_names`` is that
+                # authority — never every procedure of the module the facade
+                # happens to sit over.  Each name is still read only as far as
+                # the target's own export set carries it, so a binding whose
+                # procedure the target did not export is not propagated.
                 for sname, sdef in t_structs.items():
                     structs.setdefault(sname, sdef)
+                    if not self._use_imports_name(use, sname):
+                        continue
+                    for bn in binding_target_names(sdef):
+                        if bn in t_procs:
+                            procs.setdefault(bn, t_procs[bn])
+                        if bn in t_sigs:
+                            proc_sigs.setdefault(bn, t_sigs[bn])
                 for var, info in t_exports.items():
                     if self._use_imports_name(use, var):
                         # ``info`` already carries the owner resolved at the
@@ -1780,10 +1811,7 @@ class ModuleUsePass(Pass):
             _by_name = {pname: c for c in getattr(hu, 'contains', [])
                         for pname in [(getattr(c, 'name', '') or '').lower()]}
             for _sname, _sdef in structs_by_name.items():
-                for _b in (getattr(_sdef, 'bindings', None) or []):
-                    _t = (getattr(_b, 'target', '') or '').lower()
-                    if not _t:
-                        continue
+                for _t in binding_target_names(_sdef):
                     if _t not in procs:
                         procs.append(_t)
                     if _t not in proc_sigs and _t in _by_name:

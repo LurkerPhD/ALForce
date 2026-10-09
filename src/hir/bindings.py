@@ -48,6 +48,31 @@ def build_struct_bindings(ctx: Any) -> Dict[str, Dict[str, Any]]:
     return result
 
 
+def binding_target_names(sdef: Any) -> List[str]:
+    """Lowercased procedure names the bindings of derived type *sdef* reach.
+
+    A derived type is accessible through its bindings as well as through the
+    module that declares it (F2018 12.5.1 — the binding is the type's own
+    access path), so any consumer that must know which procedures a type
+    brings with it asks HERE rather than folding ``CppStructBinding.target`` /
+    ``.generics`` its own way (AGENTS §8: one traversal per fact).  A
+    non-generic binding names its procedure in ``target``; a GENERIC one names
+    its specifics in ``generics``, and a specific is itself a binding of the
+    same type, so both halves belong in the answer.
+
+    Order is declaration order and duplicates are kept out, so a caller may
+    feed the result straight into an ordered table.
+    """
+    names: List[str] = []
+    for b in (getattr(sdef, 'bindings', None) or []):
+        for n in ([getattr(b, 'target', '')]
+                  + list(getattr(b, 'generics', None) or [])):
+            n = (n or '').lower()
+            if n and n not in names:
+                names.append(n)
+    return names
+
+
 def bound_target(binding: Any, node: Any) -> str:
     """The procedure a type-bound reference *node* calls through *binding*.
 

@@ -144,6 +144,9 @@ class HirParam:
     is_assumed_char: bool = False      # CHARACTER*(*)
     is_optional: bool = False           # OPTIONAL attribute
     is_value: bool = False              # VALUE attribute (BIND(C) by-value)
+    is_polymorphic: bool = False        # declared CLASS(t): a native caller
+                                        # passes the {data, type_info}
+                                        # descriptor, not the object address
 
 
 @dataclass
@@ -1147,6 +1150,12 @@ class HirMemberAccess(HirExpr):
     # resolve it to a different one.  Empty for a non-generic binding, whose
     # own ``target`` already names the procedure.
     bound_target: str = ""
+    # The reached binding's NOPASS attribute (F2018 R446/R447), recorded
+    # beside ``bound_target`` by the same pass from the same binding.  It
+    # decides whether the reference emits a passed-object argument at all, so
+    # a consumer counting this reference's ABI slots must read it rather than
+    # assume one — an unconditional slot miscounts every NOPASS binding.
+    bound_nopass: bool = False
 
 
 @dataclass

@@ -223,6 +223,24 @@ def collect_hir_var_names(body: List[HirStmt], include_call_args: bool = True) -
     """
     return _HirVarCollector(include_call_args).collect(body)
 
+def reached_call_name(node: Any) -> str:
+    """The procedure a CALL node reaches, lowercased — ``""`` when none.
+
+    A type-bound call's ``name`` is the BINDING spelling (``o%bump``), which
+    names no procedure in the generated code: the reachable one is the
+    designator's ``bound_target`` (``n_bump``), recorded by
+    ExprTypeResolutionPass and the answer the lowering emits from.  Every
+    consumer that must name the callee — the call-target scan, the
+    passed-object count — asks this rather than reading ``node.name``, so the
+    two cannot disagree and neither declares a symbol (the binding) that no
+    translation unit defines.  An ordinary call answers with its own name.
+    """
+    via = getattr(node, 'called_via', None)
+    if via is not None:
+        return (getattr(via, 'bound_target', '') or '').lower()
+    return (getattr(node, 'name', '') or '').lower()
+
+
 def _record_call_name(node: Any, result: Set[str], include_names: Optional[Set[str]],
                       call_stmt_result: Optional[Set[str]], gs: Optional[ScopedSymbolTable] = None) -> None:
     """Record one call name, subject to intrinsic-name filtering.
@@ -239,10 +257,21 @@ def _record_call_name(node: Any, result: Set[str], include_names: Optional[Set[s
     from src.intrinsics import INTRINSIC_NAMES
 
     if isinstance(node, HirCall):
-        if node.name.upper() not in INTRINSIC_NAMES or (include_names and node.name.lower() in include_names):
-            result.add(node.name.lower())
-        if call_stmt_result is not None:
-            call_stmt_result.add(node.name.lower())
+        # A TYPE-BOUND call's ``name`` is the BINDING spelling (``o%bump``),
+        # which is not a procedure at all — the reachable procedure is
+        # ``reached_call_name``'s answer (the designator's ``bound_target``).
+        # Recording the binding would declare a linker symbol nothing defines.
+        if getattr(node, 'called_via', None) is not None:
+            _bound = reached_call_name(node)
+            if _bound:
+                result.add(_bound)
+                if call_stmt_result is not None:
+                    call_stmt_result.add(_bound)
+        else:
+            if node.name.upper() not in INTRINSIC_NAMES or (include_names and node.name.lower() in include_names):
+                result.add(node.name.lower())
+            if call_stmt_result is not None:
+                call_stmt_result.add(node.name.lower())
     if isinstance(node, HirFunctionCall):
         if gs is not None:
             sym = gs.get(node.name.lower())

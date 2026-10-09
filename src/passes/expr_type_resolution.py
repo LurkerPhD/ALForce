@@ -1205,6 +1205,12 @@ class ExprTypeResolutionPass(Pass):
         # all the node carries otherwise, and for a renamed or NOPASS binding
         # it is not the procedure's name at all.
         expr.bound_target = target
+        # Whether the reference injects a passed-object argument is the same
+        # binding's other half (F2018 R447), and the count of this
+        # reference's ABI slots needs it: the lowering reads ``nopass`` from
+        # the binding, so a consumer that only has the node must be given the
+        # answer rather than assuming the object is always there.
+        expr.bound_nopass = bool(getattr(binding, 'nopass', False))
         return self._binding_result_type(target)
 
     def _binding_result_type(self, target: str) -> Optional[CppType]:

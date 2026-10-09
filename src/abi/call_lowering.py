@@ -52,6 +52,29 @@ def pack_descriptor_slice(arg_expr: CppExpression) -> CppExpression:
     return arg_expr
 
 
+def class_descriptor_arg(arg_expr: CppExpression, int_width: int,
+                         real_width: int) -> CppExpression:
+    """Wrap an actual bound to a POLYMORPHIC (``class(t)``) dummy.
+
+    Every supported compiler passes such a dummy to a NATIVE module procedure
+    as a ``{data, type_info}`` descriptor rather than as the object's address
+    (``abi/arg_classes.py``'s ``class_descriptor``; the layout and the reason
+    for it are in ``runtime/f2c_class_desc.h``).  ``f2c::make_class_desc``
+    builds that descriptor, and the ``is_abi_descriptor`` trait makes
+    ``f2c_arg`` hand over the descriptor's ADDRESS — a temporary whose
+    lifetime is the full call expression, exactly as a native caller's own
+    stack descriptor.
+
+    One function so the two call forms (a CALL statement's wrapper and an
+    expression-form call's) cannot spell the runtime helper differently.
+    """
+    from src.abi.names import class_descriptor_make_fn_name
+    return CppF2CArg(
+        inner=CppFunctionCall(name=class_descriptor_make_fn_name(),
+                              args=[arg_expr]),
+        int_width=int_width, real_width=real_width)
+
+
 def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   ea: object = None,
                   temp_counter: int = 0,
@@ -118,6 +141,11 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         # CHARACTER length, when the dummy reserves one, is filled as 0 by the
         # ordinary trailing-length padding (second_arg None).
         return CppLiteral(value="nullptr"), extra_stmts, tc, None
+    if abi == "class_descriptor":
+        # The actual is bound to a POLYMORPHIC (``class(t)``) dummy of a
+        # NATIVE module procedure — see ``class_descriptor_arg``.
+        return (class_descriptor_arg(arg_expr, int_width, real_width),
+                extra_stmts, tc, None)
     if abi == "descriptor":
         # A scalar POINTER/ALLOCATABLE actual: the DESCRIPTOR OBJECT is what
         # the callee's ``void*`` receives, so pass its address — never

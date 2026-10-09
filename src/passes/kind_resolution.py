@@ -39,6 +39,7 @@ from src.hir import branch_scope
 from src.passes.module_type_snapshots import apply_array_shape, \
     sync_module_type_snapshots
 from src.ast_nodes import FortranType
+from src.pipeline_utils import try_int
 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
 
 
@@ -286,6 +287,28 @@ class KindResolutionPass(Pass):
         # LAPACK DRIVER DSYEV CANNOT CONVERGE" in 540 benchmark cases.
         own_params = self._collect_params(hu)
         imported_params = self._imported_params(hu)
+        # A PARAMETER of a NATIVE (unconverted) module has no HIR declaration
+        # this pass can reach — the module is not in ``hir_units`` — but the
+        # importing record carries its value already rendered, from the same
+        # renderer the module's own consumers fold their constants with
+        # (``module_use_pass._hir_param_init_to_cpp`` → ``src/param_expr``).
+        # ``integer, parameter :: dp = kind(1.0d0)`` is the ordinary way a
+        # kind selector is declared, and without this the selector stayed at
+        # the build's default width (f2c_r4) while the native side the value
+        # is handed to used the declared one — the same mixed-build ABI
+        # disagreement the pass exists to prevent, one module away.
+        ext_params: Dict[str, int] = {}
+        for _local, _rec in ((ctx.external_module_use or {})
+                             .get((hu.file_id, unit_name), {}) or {}).items():
+            if not (_rec or {}).get("is_parameter"):
+                continue
+            _val = try_int((_rec or {}).get("init_value"))
+            if _val is not None:
+                # Keyed by the LOCAL spelling — the name the consuming unit
+                # writes (``use km, only: dbl => dp`` then ``real(dbl)``).
+                # The record's ``name`` field is the DECLARING spelling the
+                # linker symbol uses, which is not what a kind selector says.
+                ext_params[(_local or "").lower()] = _val
 
         def _resolve_kind(kind_name: str) -> Optional[int]:
             """Own PARAMETER, then the USE-imported one, then the flat table.
@@ -304,6 +327,8 @@ class KindResolutionPass(Pass):
                 params = self._module_params.get(mod)
                 if params is not None:
                     return self._eval_param(sym, params, gs)
+            if low in ext_params:
+                return ext_params[low]
             return _eval_kind_constant(
                 HirVariable(name=renames.get(low, kind_name)), gs)
 

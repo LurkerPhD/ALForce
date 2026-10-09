@@ -312,6 +312,12 @@ class Declaration(ASTNode):
     length_deferred: bool = False  # True for CHARACTER(LEN=:) — the length type
                              # parameter is deferred (allocatable/pointer); the
                              # length is set at ALLOCATE(CHARACTER(LEN=expr)).
+    is_polymorphic: bool = False  # Declared CLASS(t) rather than TYPE(t): the
+                             # entity is polymorphic (F2018 R702).  The
+                             # declared type is normalized to TYPE(t), but a
+                             # polymorphic DUMMY crosses the ABI as the
+                             # compiler's {data, type_info} descriptor, so the
+                             # property must survive the normalization.
     variables: list = field(default_factory=list)  # list of VariableInfo
     attributes: list = field(default_factory=list)  # INTENT, OPTIONAL, SAVE, ALLOCATABLE, POINTER, TARGET, etc.
     common_name: str = ""    # if in COMMON block

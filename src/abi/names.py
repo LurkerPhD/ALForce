@@ -211,3 +211,16 @@ def as_logical_fn_name() -> str:
     in this module.
     """
     return "f2c::as_logical"
+
+
+def class_descriptor_make_fn_name() -> str:
+    """C++ runtime helper building a native-Fortran CLASS descriptor.
+
+    An actual bound to a polymorphic (``class(t)``) dummy of a NATIVE module
+    procedure crosses as the compiler's ``{data, type_info}`` descriptor, not
+    as the object's address; ``f2c::make_class_desc`` builds it.  Single
+    authority for the spelling (see ``range_type_name`` for why the runtime
+    name lives in this module).  See ``abi/arg_classes.py``'s
+    ``class_descriptor`` and ``runtime/f2c_class_desc.h``.
+    """
+    return "f2c::make_class_desc"

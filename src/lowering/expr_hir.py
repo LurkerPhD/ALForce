@@ -3654,7 +3654,17 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
                          and isinstance(_cp_char.cpp_type.element_type,
                                         _CppStrT))))
 
-        if is_stmt_func:
+        if abi == "class_descriptor":
+            # A polymorphic (``class(t)``) dummy of a NATIVE module procedure
+            # takes the compiler's descriptor, not the object's address.  The
+            # SHAPE-based ``hasattr(ea, 'name')`` branch below would otherwise
+            # claim the actual (it is a plain named variable) and pass the
+            # data pointer — the same wrapper the statement form uses answers
+            # this, so the two call forms cannot disagree.
+            from src.abi.call_lowering import class_descriptor_arg
+            args_with_len.append(
+                class_descriptor_arg(arg_expr, ctx.int_width, ctx.real_width))
+        elif is_stmt_func:
             args_with_len.append(arg_expr)
         elif hasattr(ea, 'name'):
             a_gs = gs.get(ea.name.lower())
@@ -3856,11 +3866,13 @@ def _collect_hidden_char_len(ea: Any, abi: Any, char_len: int,
     type, not by the callee dummy (gap_misaligned_char_actuals).
     """
     from src.abi.calling import hidden_len_safe_name
-    # Hidden CHARACTER length parameter (collected, appended at end)
-    if not callee_info and abi == "char_star":
-        # Unknown callee: the fallback fwd decl types every slot (including
-        # the hidden CHARACTER length) as void*, so the length must be
-        # void*-cast, matching call_hir's unknown-callee handling.
+    # Hidden CHARACTER length parameter (collected, appended at end).
+    from src.hir.call_args import callee_decl_is_fallback
+    if callee_decl_is_fallback(callee_info) and abi == "char_star":
+        # The callee's declaration is the all-void* fallback (unknown callee,
+        # or a NATIVE module procedure — see callee_decl_is_fallback), so the
+        # length must be void*-cast, matching call_hir's unknown-callee
+        # handling.
         if char_len > 0:
             hidden_len_args.append(CppReinterpretCast(
                 target_type="void*", inner=CppLiteral(value=str(char_len))))
@@ -4766,18 +4778,25 @@ def _type_bound_binding(expr: Any, ctx: LowerContext) -> Optional[Any]:
     return (ctx.struct_bindings or {}).get(sname, {}).get(expr.member.lower())
 
 
-def _bound_call_args(binding: Any, obj: Any, actuals: List[Any],
+def _bound_call_args(binding: Any, target: str, obj: Any, actuals: List[Any],
                      ctx: LowerContext) -> List[Any]:
     """Actual arguments of a type-bound call, passed-object inserted.
 
-    The passed-object dummy is the callee's FIRST dummy (F2018 R447: the
-    pass-arg-spec is omitted or names that first dummy in every binding the
-    corpora write).  A binding declared NOPASS injects no object at all.
+    ``target`` is the bound procedure the call reaches (``bound_target``) —
+    the callee whose FIRST dummy is the passed-object argument (F2018 R447:
+    the pass-arg-spec is omitted or names that first dummy in every binding
+    the corpora write).  A binding declared NOPASS injects no object at all.
     """
     args = list(actuals)
     if getattr(binding, 'nopass', False):
         return args
-    args.insert(0, obj)
+    # The synthesized passed-object slot carries its own ABI class — it has no
+    # written actual for the classifier to see, so the rule is applied where
+    # it is created (shared with the statement form through call_hir).
+    from src.lowering.call_hir import passed_object_arg_abi
+    from src.hir.nodes import HirCallArg as _HirCallArg
+    args.insert(0, _HirCallArg(
+        expr=obj, arg_abi=passed_object_arg_abi(target, ctx)))
     return args
 
 
@@ -4796,8 +4815,9 @@ def _bound_call_expr(binding: Any, expr: Any,
     """
     from src.hir.nodes import HirExpr as _HirExpr
     actuals = [i for i in (expr.indices or []) if isinstance(i, _HirExpr)]
-    args = _bound_call_args(binding, expr.target, actuals, ctx)
-    return _lower_user_call(bound_target(binding, expr), args, ctx)
+    target = bound_target(binding, expr)
+    args = _bound_call_args(binding, target, expr.target, actuals, ctx)
+    return _lower_user_call(target, args, ctx)
 
 
 def _lower_member_access(expr: HirMemberAccess,

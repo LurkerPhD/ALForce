@@ -16,11 +16,12 @@ from typing import AbstractSet, Any, Dict, List, Optional, Set
 from src.symbol_table import ScopedSymbolTable
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.passes.hir_utils import collect_hir_var_names
+from src.passes.hir_utils import collect_hir_var_names, reached_call_name
 from src.cpp_ir.cpp_types import (CppStringType as _CppStringType, CppArrayType,
                                   CppPointerType, is_scalar_descriptor_type,
                                   is_void_cpp_type)
-from src.hir.call_args import call_actual_dummies, dummy_is_procedure
+from src.hir.call_args import (call_actual_dummies, dummy_is_procedure,
+                               dummy_uses_class_descriptor)
 from src.hir.bindings import build_struct_bindings
 from src.hir.entries import entry_names_of
 from src.hir.nodes import (
@@ -275,10 +276,29 @@ class CallABIClassifierPass(Pass):
         ac_set = ac_index.get(callee_name, set())
         callee_desc_set = (self._char_desc_index or {}).get(
             callee_name, set())
+        # The CALLEE the call reaches, which for a type-bound call is not
+        # ``node.name`` (that is the BINDING spelling, ``o%assign``): the
+        # reachable procedure is the designator's ``bound_target``.  The
+        # signature is what says whether that procedure is NATIVE, and hence
+        # whether its polymorphic dummies take the descriptor — reading the
+        # binding spelling here would find no signature and silently classify
+        # every written actual as a plain scalar.
+        callee_sig = self._callee_signatures.get(reached_call_name(node))
         dummies = call_actual_dummies(node, self._callee_signatures,
                                       self._struct_bindings)
         for i, a in enumerate(node.args):
             if not isinstance(a, HirCallArg):
+                continue
+            # A written actual bound to a POLYMORPHIC (``class(t)``) dummy of
+            # a NATIVE module procedure crosses as the compiler's descriptor,
+            # not as the object's address (see ``abi/arg_classes.py``
+            # ``class_descriptor`` and the runtime's ``f2c::class_desc``).
+            # The passed-object argument of a TYPE-BOUND call has no written
+            # actual to mark here — it is synthesized at lowering, which
+            # applies the same rule through the same predicate.
+            if any(dummy_uses_class_descriptor(d, callee_sig)
+                   for d in (dummies[i] if i < len(dummies) else [])):
+                a.arg_abi = "class_descriptor"
                 continue
             declared_char_len = callee_char_dict.get(i, 0)
             a.arg_abi = self._classify_arg(

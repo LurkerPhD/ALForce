@@ -498,7 +498,9 @@ class FortranASTToHIRPass(Pass):
                         self._unit_stmt_funcs.add(name)
 
     def _scan_entry_points(self, body_nodes: List[Any], optional_names: Set[str],
-                           value_names: Set[str]) -> Tuple[List[HirEntry], List[Any]]:
+                           value_names: Set[str],
+                           polymorphic_names: Optional[Set[str]] = None
+                           ) -> Tuple[List[HirEntry], List[Any]]:
         """Split body into statement list and embedded ENTRY points.
 
         Returns ``(entry_list, body_stmts)``: ENTRY Subroutine/Function
@@ -513,7 +515,8 @@ class FortranASTToHIRPass(Pass):
                 # This is an ENTRY point embedded in the function body
                 ename = node.get("name", "").lower()
                 entry_params = self._convert_params(node.get("params", []),
-                                                     optional_names, value_names)
+                                                     optional_names, value_names,
+                                                     polymorphic_names)
                 body_pos = len(body_stmts)  # position in the body where entry starts
                 entry_list.append(HirEntry(name=ename, params=entry_params,
                                           body_index=body_pos))
@@ -553,7 +556,8 @@ class FortranASTToHIRPass(Pass):
 
     def _build_hir_unit(self, unit: Dict[str, Any], kind: HirUnitKind, source_file: str,
                        file_id: str, body_stmts: List[Any], optional_names: Set[str],
-                       value_names: Set[str], entry_list: List[HirEntry]) -> HirUnit:
+                       value_names: Set[str], entry_list: List[HirEntry],
+                       polymorphic_names: Optional[Set[str]] = None) -> HirUnit:
         """Construct the HirUnit and attach ENTRY points, return type, result_name."""
         hir = HirUnit(
             kind=kind,
@@ -568,7 +572,7 @@ class FortranASTToHIRPass(Pass):
             private_names=[n.lower() for n in unit.get("private_names", [])],
             public_names=[n.lower() for n in unit.get("public_names", [])],
             params=self._convert_params(unit.get("params", []), optional_names,
-                                        value_names),
+                                        value_names, polymorphic_names),
             body=self._convert_body(body_stmts),
         )
         hir.entries = entry_list
@@ -643,23 +647,28 @@ class FortranASTToHIRPass(Pass):
         # Scan body for ENTRY points (Subroutine nodes embedded in body)
         optional_names = self._collect_optional_param_names(body_nodes)
         value_names = self._collect_value_param_names(body_nodes)
+        polymorphic_names = self._collect_polymorphic_param_names(body_nodes)
         entry_list, body_stmts = self._scan_entry_points(
-            body_nodes, optional_names, value_names)
+            body_nodes, optional_names, value_names, polymorphic_names)
 
         hir = self._build_hir_unit(
             unit, kind, source_file, file_id, body_stmts,
-            optional_names, value_names, entry_list)
+            optional_names, value_names, entry_list,
+            polymorphic_names=polymorphic_names)
         self._convert_contained_units(unit, source_file, file_id, hir)
         return hir
 
     def _convert_params(self, params: List[Any],
                         optional_names: Optional[Set[str]] = None,
-                        value_names: Optional[Set[str]] = None) -> List[HirParam]:
+                        value_names: Optional[Set[str]] = None,
+                        polymorphic_names: Optional[Set[str]] = None) -> List[HirParam]:
         result = []
         if optional_names is None:
             optional_names = set()
         if value_names is None:
             value_names = set()
+        if polymorphic_names is None:
+            polymorphic_names = set()
         for p in params:
             if isinstance(p, dict):
                 pname = p.get("name", "")
@@ -668,10 +677,34 @@ class FortranASTToHIRPass(Pass):
                     is_alternate_return=(p.get("type") == "alt_return"),
                     is_optional=(pname.lower() in optional_names),
                     is_value=(pname.lower() in value_names),
+                    is_polymorphic=(pname.lower() in polymorphic_names),
                 ))
             elif isinstance(p, str) and p == "*":
                 result.append(HirParam(name="", is_alternate_return=True))
         return result
+
+    def _collect_polymorphic_param_names(self, body: list) -> Set[str]:
+        """Scan declaration statements for a CLASS(t) (polymorphic) type-spec.
+
+        ``is_polymorphic`` is the declaration's own fact (the parser records
+        it before normalizing the type-spec to TYPE(t)); this collects it for
+        the params of the unit that owns the body, exactly as
+        ``_collect_optional_param_names`` collects OPTIONAL.
+        """
+        names: Set[str] = set()
+        for node in body:
+            if not isinstance(node, dict):
+                continue
+            if node.get("__type__") != "Declaration":
+                continue
+            if not node.get("is_polymorphic", False):
+                continue
+            for vi in node.get("variables", []):
+                if isinstance(vi, dict):
+                    vname = vi.get("name", "").lower()
+                    if vname:
+                        names.add(vname)
+        return names
 
     def _collect_optional_param_names(self, body: list) -> Set[str]:
         """Scan declaration statements for OPTIONAL attribute."""

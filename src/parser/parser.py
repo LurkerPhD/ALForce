@@ -3329,12 +3329,12 @@ class FortranParser(_ExprMixin):
 
         # Handle TYPE(name) / CLASS(name) — parse the type name, reset
         # var_type.  F2018 R702: a CLASS(name) type-spec is the polymorphic
-        # form of the same declared type; alforce has no polymorphic
-        # dispatch, so an entity declared ``class(t)`` is exactly a ``t``
-        # (which is what the standard guarantees for the non-polymorphic
-        # case, and what every ``class(t) :: self`` passed-object dummy in
-        # the corpora is).  Normalizing to TYPE(t) here keeps ONE spelling
-        # for the declared type downstream.
+        # form of the same declared type.  The DECLARED type is normalized to
+        # TYPE(t) — the entity's dynamic type is t for every shape alforce
+        # lowers — but the POLYMORPHISM is not dropped: it is a property of
+        # the declaration that decides which ABI the entity's dummy crosses
+        # by (see ``is_polymorphic``), so it is recorded on the declaration.
+        _was_class = var_type == "CLASS"
         if var_type in ("TYPE", "CLASS") \
                 and self.match(TokenKind.DELIMITER, "("):
             self.advance()  # consume (
@@ -3366,7 +3366,8 @@ class FortranParser(_ExprMixin):
                            length=length, length_name=length_name,
                            length_inquiry=length_inquiry,
                            length_expr=length_expr,
-                           length_deferred=length_deferred)
+                           length_deferred=length_deferred,
+                           is_polymorphic=_was_class)
 
         # Handle F90 attributes before ::
         captured_attrs = self._capture_declaration_attributes(decl)

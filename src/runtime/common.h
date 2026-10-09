@@ -575,6 +575,7 @@ template<typename T> struct is_abi_descriptor : std::false_type {};
 // ── Intrinsic function wrappers ──
 #include "f2c_ptr_array.h"
 #include "f2c_scalar_ptr.h"
+#include "f2c_class_desc.h"
 #include "intrinsics.h"
 
 // ── Native-Fortran array descriptor binding (ALLOCATABLE module vars) ──

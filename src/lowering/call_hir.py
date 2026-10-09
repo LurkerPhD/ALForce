@@ -364,10 +364,15 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
         call_args.append(wrapped)
         n_present_visible += 1
         if second is not None:
-            if not callee_params:
-                # Unknown callee: the fallback fwd decl types every slot
-                # (including the hidden CHARACTER length) as void*, so the
-                # length literal must be cast.
+            # The declaration the caller must agree with is the fallback one
+            # whenever this conversion lowers no definition for the callee —
+            # an unknown callee AND a NATIVE module procedure (whose
+            # signature CalleeSignaturePass now carries, but whose
+            # declaration is still the all-void* fallback).  `second` is an
+            # integer length, so it must be void*-cast in both cases.
+            from src.hir.call_args import callee_decl_is_fallback
+            if callee_decl_is_fallback(
+                    ctx.callee_signatures.get(stmt.name.lower())):
                 from src.cpp_ir.expressions import CppReinterpretCast as _CRC
                 second = _CRC(target_type="void*", inner=second)
             hidden_args.append(second)
@@ -488,12 +493,36 @@ def _bound_call_stmt(stmt: HirCall, target: str, nopass: bool,
     args = list(stmt.args)
     shift = 0
     if not nopass:
-        args.insert(0, HirCallArg(expr=obj))
+        args.insert(0, HirCallArg(expr=obj,
+                                  arg_abi=passed_object_arg_abi(target, ctx)))
         shift = 1
     kw = [(n, i + shift)
           for (n, i) in (getattr(stmt, 'keyword_args', None) or [])]
     return dataclasses.replace(stmt, name=target, args=args,
                                called_via=None, keyword_args=kw)
+
+
+def passed_object_arg_abi(target: str, ctx: LowerContext) -> str:
+    """The ABI class of the passed-object argument a type-bound call inserts.
+
+    The argument has no written actual, so no classifier pass ever sees it —
+    it exists only once the call is rewritten, which is exactly why the ABI
+    of a synthesized argument is decided where it is synthesized (the same
+    role ``call_hir._empty_arg_abi`` plays for an omitted OPTIONAL dummy).
+
+    The DECISION is not made here: it is the callee's first dummy's own
+    declaration, read through ``hir.call_args``'s predicate — the same one
+    the classifier applies to a written actual in the direct-call form of
+    the same construct.  Order matters: the passed-object dummy is the
+    callee's FIRST (F2018 R447, the pass-arg-spec names that one in every
+    binding the corpora write).
+    """
+    from src.hir.call_args import dummy_uses_class_descriptor
+    sig = (ctx.callee_signatures or {}).get(target or "")
+    params = (sig or {}).get("params") or []
+    if params and dummy_uses_class_descriptor(params[0], sig):
+        return "class_descriptor"
+    return "scalar"
 
 
 def _build_call_expr(name: str, call_args: List[CppExpression],

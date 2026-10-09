@@ -612,6 +612,41 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
             if k is not None:
                 return str(k)
         return None
+    # KIND(literal) — F2018 16.9.100.  The literal's own type decides, by the
+    # one rule in ``kind_defaults``.  This is the third consumer of that rule
+    # (the parser folds it onto the AST, ``hir.const_expr`` while resolving a
+    # declaration's kind selector) and the one that was missing: a constant
+    # defined by KIND is the ordinary way to declare a kind parameter
+    # (``integer, parameter :: dp = kind(1.0d0)``), and without the fold the
+    # whole reference stayed the runtime call ``f2c::kind(1.0e0)`` — a
+    # non-constant, so ``REAL(dp)`` was left at the build's DEFAULT width
+    # (f2c_r4) while the native side that defines the entity it is passed to
+    # used the declared one.  Measured: a duplicate of the derived value
+    # truncated where the real one did not.
+    #
+    # The value is folded HERE rather than left to the C++ compiler's
+    # ``constexpr f2c::kind(double)`` because a literal carrying only the
+    # DEFAULT kind must follow the build flags (-fdefault-real-8 makes
+    # KIND(1.e0) 8), and ``target_cpp_type`` is the declaration's own storage
+    # type — the authority for this constant's kind.
+    if name == "KIND":
+        if expr.args and target_cpp_type is not None:
+            arg = expr.args[0]
+            node = arg.expr if isinstance(arg, HirCallArg) else arg
+            if isinstance(node, HirLiteral):
+                from src.kind_defaults import kind_of_literal
+                _k = kind_of_literal(str(node.lit_type),
+                                     int(node.kind or 0))
+                if _k is not None:
+                    # A default-kind literal resolves against the DECLARATION:
+                    # its trailing width digit IS that default on this build.
+                    if not _k:
+                        _m = re.search(r'(\d+)$',
+                                       getattr(target_cpp_type, 'name', '') or '')
+                        _k = int(_m.group(1)) if _m else None
+                    if _k:
+                        return str(_k)
+        return None
     # SELECTED_CHAR_KIND('DEFAULT'): the character half of the same family,
     # answered by character-set NAME rather than by precision (F2018
     # 16.9.163) — the argument is a CHARACTER literal, so it is read from the

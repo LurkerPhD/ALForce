@@ -23,7 +23,8 @@ from src.cpp_ir.emitter import emit_abi_fwd_decl
 from src.hir.implicit import default_implicit_type_name
 from src.hir.nodes import HirUnitKind, HirCall, HirVariable, HirUnit, HirStmt
 from src.hir.call_counts import max_call_arg_counts
-from src.passes.hir_utils import collect_func_calls, CONSTRUCT_BODY_ATTRS
+from src.passes.hir_utils import (collect_func_calls, reached_call_name,
+                                  CONSTRUCT_BODY_ATTRS)
 from src.abi.calling import needs_hidden_char_len
 from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
                           F2C_INTEGER_NAME, F2C_REAL_NAME)
@@ -342,8 +343,14 @@ class ForwardDeclPass(Pass):
             for body in ForwardDeclPass._unit_bodies(hu):
                 for s in body:
                     if isinstance(s, HirCall) and hasattr(s, 'name'):
-                        tset.add(s.name.lower())
-                        cst.add(s.name.lower())
+                        # The callee the CALL reaches, not the spelling it is
+                        # written with: a type-bound call's ``name`` is its
+                        # BINDING (``o%bump``), which no translation unit
+                        # defines — the reachable procedure is its
+                        # designator's ``bound_target``.
+                        _cn = reached_call_name(s)
+                        tset.add(_cn)
+                        cst.add(_cn)
                     collect_func_calls(s, tset, include_names=external_lower,
                                        call_stmt_result=cst, gs=gs)
                     ForwardDeclPass._collect_external_arg_targets(s, tset, cst, gs)

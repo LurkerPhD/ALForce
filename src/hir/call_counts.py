@@ -27,8 +27,9 @@ emit ABI args for the host unit's callees and must be counted.
 from __future__ import annotations
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from src.hir.nodes import (HirCall, HirFunctionCall, HirStmt, HirUnit,
-                           hir_expr_positions, CONSTRUCT_BODY_ATTRS)
+from src.hir.nodes import (HirCall, HirFunctionCall, HirMemberAccess, HirStmt,
+                           HirUnit, HirExpr, hir_expr_positions,
+                           CONSTRUCT_BODY_ATTRS)
 from src.symbol_table import ScopedSymbolTable
 
 
@@ -36,12 +37,33 @@ def _scan(n: Any, totals: Dict[str, int], visibles: Dict[str, int],  # Any: HIR 
           hiddens: Dict[str, int],
           gs: Optional[ScopedSymbolTable] = None) -> None:
     if isinstance(n, (HirCall, HirFunctionCall)):
-        nm = n.name.lower()
+        # A TYPE-BOUND call counts the PASSED-OBJECT slot too: the call site
+        # emits it (lowering prepends ``o`` to the callee's dummy list) but it
+        # is written nowhere in the source, so a count taken from ``n.args``
+        # alone is one short.  ``called_via`` is the parser's marker for the
+        # construct, on the same node the lowering rewrites.
+        #
+        # The count is keyed by the procedure actually CALLED, which for a
+        # type-bound call is the designator's ``bound_target`` — the binding's
+        # spelling (``o%bump``) is not a linker symbol, so counting it would
+        # size a declaration for a name nothing defines while leaving the
+        # real callee's own declaration one parameter short ("too many
+        # arguments to function", not a silent wrong value).
+        via = getattr(n, 'called_via', None)
+        bound = (getattr(via, 'bound_target', '') or '') if via is not None \
+            else ''
+        if bound:
+            nm = bound.lower()
+            # NOPASS injects no object (F2018 R447), so only a binding that
+            # takes one adds the slot.
+            v = len(n.args) + (0 if getattr(via, 'bound_nopass', False) else 1)
+        else:
+            nm = n.name.lower()
+            v = len(n.args)
         if isinstance(n, HirFunctionCall) and gs is not None:
             _sym = gs.get(nm)
             if _sym is not None and _sym.is_array:
                 return  # array element disguised as a call
-        v = len(n.args)
         h = sum(
             1 for a in n.args
             if getattr(a, 'arg_abi', '') in ("char_star", "char_star_null")
@@ -54,6 +76,21 @@ def _scan(n: Any, totals: Dict[str, int], visibles: Dict[str, int],  # Any: HIR 
             visibles[nm] = v
         if nm not in hiddens or h > hiddens[nm]:
             hiddens[nm] = h
+    elif (isinstance(n, HirMemberAccess) and n.bound_target
+            and _count_indices(n)):
+        # The EXPRESSION form of a type-bound call — ``x = o%name(a)`` — is a
+        # member access, not a call node: the actuals ride on ``indices`` and
+        # the procedure reached is ``bound_target`` (recorded by
+        # ExprTypeResolutionPass).  Only the form that CARRIES actuals is a
+        # call: a designator with empty ``indices`` is the head of a CALL
+        # statement (counted, with its passed-object slot, by the branch
+        # above) or a bare procedure reference, which calls nothing.
+        nm = n.bound_target.lower()
+        v = _count_indices(n) + (0 if n.bound_nopass else 1)
+        if nm not in totals or v > totals[nm]:
+            totals[nm] = v
+        if nm not in visibles or v > visibles[nm]:
+            visibles[nm] = v
     if hasattr(n, 'args'):
         for a in n.args:
             _scan(a.expr if hasattr(a, 'expr') else a, totals, visibles,
@@ -84,6 +121,18 @@ def _scan(n: Any, totals: Dict[str, int], visibles: Dict[str, int],  # Any: HIR 
     # call in an assignment was counted (round-24 audit).
     for _child in hir_expr_positions(n):
         _scan(_child, totals, visibles, hiddens, gs)
+
+
+def _count_indices(n: Any) -> int:
+    """The number of written actuals a type-bound member reference carries.
+
+    ``o%name(a, b)`` records the actuals in ``indices`` exactly as ``o%arr(i)``
+    records a subscript; a RANGE pair can never be an actual argument (the
+    same filter ``lowering.expr_hir._bound_call_expr`` applies), so only the
+    ``HirExpr`` entries count.
+    """
+    return sum(1 for i in (getattr(n, 'indices', None) or [])
+               if isinstance(i, HirExpr))
 
 
 def _unit_bodies(hu: HirUnit) -> List[List[HirStmt]]:

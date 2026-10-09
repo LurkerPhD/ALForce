@@ -34,6 +34,28 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 
+def callee_decl_is_fallback(callee_sig: Optional[Dict[str, Any]]) -> bool:
+    """Whether this callee's declaration in THIS translation unit is the
+    all-``void*`` fallback.
+
+    ``ForwardDeclPass`` emits a fallback declaration for every callee that has
+    no lowered definition in this conversion, and it types EVERY slot
+    ``void*``.  A call site must therefore cast the slots whose natural C++
+    type is not ``void*`` — the hidden CHARACTER length is an integer — or the
+    declaration and the call disagree and the build fails ("invalid
+    conversion from 'int' to 'void*'").
+
+    Two callee shapes have no local definition, and both answer True: a name
+    with no signature at all (an implicit-interface call), and a procedure of
+    a NATIVE (unconverted) module — ``callee_signatures`` marks the latter
+    ``external_module`` since CalleeSignaturePass began merging native-module
+    signatures into that authority.  Keying only on the missing signature was
+    correct while the native half was absent from the authority; the marker is
+    what it became.
+    """
+    return not callee_sig or bool(callee_sig.get("external_module"))
+
+
 def dummy_at(callee_signatures: Optional[Dict[str, Any]], callee_name: str,
              index: int) -> Optional[Any]:
     """The dummy occupying argument position *index* of *callee_name*.
@@ -68,6 +90,28 @@ def dummy_is_procedure(dummy: Any) -> bool:
     from src.hir.type_identity import _PROCEDURE_IDENTITY, cpp_type_identity
     return cpp_type_identity(getattr(dummy, 'cpp_type', None)) \
         == _PROCEDURE_IDENTITY
+
+
+def dummy_uses_class_descriptor(dummy: Any, callee_sig: Any) -> bool:
+    """Whether an actual bound to *dummy* must cross as a CLASS descriptor.
+
+    A dummy declared ``class(t)`` is POLYMORPHIC (F2018 R702), and a NATIVE
+    (unconverted) module procedure receives such a dummy as the compiler's
+    two-word ``{data, type_info}`` descriptor rather than as the object's
+    address — the rule ``abi/arg_classes.py``'s ``class_descriptor`` names and
+    ``runtime/f2c_class_desc.h`` implements.
+
+    The NATIVE half is what makes this an *ABI* question rather than a
+    language one and it is not an optimisation: a dummy of a unit IN this
+    conversion is lowered to the same flat ``void*`` shape every other dummy
+    is, so both sides of that call agree on the plain data pointer, and
+    passing a descriptor to it would be as wrong as the reverse.  Both halves
+    are read from the declarations — ``is_polymorphic`` from the dummy (the
+    parser records CLASS before normalizing the type-spec), ``external_module``
+    from the callee signature — never inferred from a name or a shape.
+    """
+    return bool(callee_sig and callee_sig.get("external_module")
+                and getattr(dummy, 'is_polymorphic', False))
 
 
 def binding_dummy_lists(via: Any, index: int,

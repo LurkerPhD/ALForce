@@ -1,0 +1,66 @@
+# TDD 修复审计台账
+
+**用途**：每轮 tdd 修复合入后，审计该轮 fix + 其 gap/变体测试，把发现的问题追加到这里。
+tdd 整体跑完后，**按本台账逐条生成红测试**（`gap_*` 复现案例，走正常 gap 验证）。
+
+**审计轴（每条必查，缺一即记为发现）**
+1. **落点是否权威结构** —— 源码语法→lexer/parser；声明/类型语义→HIR；Fortran→CppIR→lowering；C++ 语法→emitter；运行期→runtime 头；名字/类型真源→intrinsics.py/type_mapping.py/符号表。
+2. **根因是否修完整** —— 生产端与消费端是否都改？同一事实有几条派生路径（是否只改了一条）？
+3. **是否引入 sidecar / 平行路线**（AGENTS 规则 #8）—— 重建符号表/HIR 已能回答的事实。
+4. **是否代理形态** —— ① C++ 运行期名当键 ② `.render()` 输出判等 ③ ABI 前缀硬匹配 ④ 裸运行期类型名。另：`#nosec`、按具体变量名/文件名特判（§8）。
+5. **测试是否真能击穿代理修法**（鉴别力）—— 且是否覆盖该缺陷的**真实形态**（单文件测试盖不到跨文件缺陷）。
+
+来源标注：**✓** = 监督者已独立复核；**audit** = 子代理只读审计结论（未复跑）。
+
+---
+
+## run#1 — 016-json-fortran（2026-10-08 17:55 → 进行中）
+
+被审提交：`321efa14` `6e33b717` `45517e39` `bdc6cc11` `dda7323b` `28835f63` `181e2763` `b01f04c3`（8 个 fix）+ 其 gap/变体。
+
+### 正面（也记，作为后续轮次的基线）
+- 8 个 fix 的**落点全部在权威结构**上；`45517e39` **删掉 34 行代理**（自建 `type_cache` name→type sidecar + `default_implicit_type_name` 兜底），`6e33b717` 删掉闭合表 `_OP_TO_INTERFACE`，`181e2763` 删掉一个 child→host 名字映射。✓
+- 无 `#nosec`、无 §8 式按名特判、无四类代理形态。audit
+- 全量回归：6863→6896 PASS，**零 DIFF/FAIL**（未引入回归）。✓
+
+### A. 根因修不完整（生产端/派生路径）
+- **A1 [高]** `src/passes/module_use_pass.py:628,636`（跨文件分支）构造 `ext_var_entries[vname]` 时**漏写 `"declared"`**，而同 TU 分支 `:674-681` 写了；消费端 `_record_external_module_imports:747` 读 `entry.get("declared") or orig` → 回退到**可访问名** → 发 `F2C_ABI_MODULE(owner, <可访问名>)`，一个无人定义的符号。触发形态：`m1: integer v` / `m2: use m1, only: w=>v` / 另一文件 `use m2; w=5`。**三 gap 测试皆单文件，走同 TU 分支，永盖不到。** ✓（读代码核实两分支形状）
+- **A2 [中]** `src/passes/module_use_pass.py:922-927`（native 侧 `_collect_external_module_vars`）插入键用目标**可访问名**却从不调 `_use_local_name`、也无 `declared` → "一个模块的 export set"存在**两份实现**，转换侧已改、native 侧未改，同一源两个答案。audit
+- **A3 [中高]** `src/passes/ast_to_hir.py:306-309` + `:774`：回退路径 `_branch_scope_of` 读 `self._current_file_id`，而该字段 `:311` 才赋值 → 拿到**上一个文件**的 id（首文件为空串）→ `flags_for_file` 取到别文件的 defines/include_dirs。且 `src/passes/module_use_pass.py:1597-1604` 的回退跑在**新建的 `sub` PassContext** 上（`file_flags` 从未填充）→ **`defines` 恒为空**，答案取自 gfortran 默认宏态而非构建的 `-D`；对 016 侥幸同值，对定义 `INT8/REAL32` 的构建会保留**错支**——即本修复在转换路径消灭的那类缺陷在该路径仍在。audit
+- **A4 [低-中]** `src/hir/type_identity.py:196-205` `_PROCEDURE_IDENTITY` 对裸 `void` 的归一建立在一句**与实现不符**的前提上（注释称"类型 pass 对 void 返回 None"，实际 `expr_type_resolution.py:1230` 返回 `CppFundamentalType("void",0)`）→ 任何 void 值表达式都归为 PROCEDURE，过宽。audit
+
+### B. 测试鉴别力失效 / 盖不到
+- **B1 [高]** `tests/e2e_multi/gap_absent_module_derived_type_member/`（base）**过定义**：`dtm_use.f90:27,30,33` 同时踩①缺席模块→H008（自称根因）②`class(cell_t)` 描述符 ABI（alforce 无表示）③缺席模块的 `real(dp)` kind 参数。`tdd_log/..._report.json` `conclusion: not_fixed`，`verification[1]` 自述"本条目自身 4 配置仍 DIFF"。**修好①它仍红** → 违反 AGENTS §10 第 4 条"新增测试必须能被本次修复变 PASS"。唯一可绿口径是其变体。✓（读 report + 源码）另：base `CMakeLists.txt` 缺 `Fortran_MODULE_DIRECTORY` 与 `_cpp → _convert` 依赖（变体有）。
+- **B2 [中]** `tests/e2e_single/gap_defined_operator_dotted_name_variant.f90:15-16,49,68`：`join_i(a,b)=a*100+b` 对第二操作数**线性** → `join_i(a,b)+c ≡ join_i(a,b+c)`。两读法都打印 **105**；注释声称的"105 与 302"在本文件不可复现。**"忽略优先级"的代理修法照样通过** ⇒ `_DEFINED_OP_PREC=1`（R1022 最松绑定）**零测试覆盖**。✓（代数验算 `join(1,2+3)=105=join(1,2)+3`）建议形状：`a + b .join. c`。
+- **B3 [中]** A1 的**真实形态是跨文件**，而 `gap_module_use_rename_*` 三个测试**全是单文件** → 该形态无任何测试。audit
+- **B4 [中]** `src/hir/call_args.py:112-132` `call_actual_dummies` 只做**位置关联**，完全忽略 `call.keyword_args`，也没复用既有权威 `keyword_args.associate_actuals`（该模块 docstring 自述要处理 `dummy=value`）。变体自述"keyword 顺序与 dummy 一致" → 该洞**未被任何测试钉住**。audit
+- **B5 [中]** `src/hir/call_args.py:94` `binding_dummy_lists` 遍历**所有** struct 的 binding 表、丢掉对象自身派生类型（既有权威 `select_generic_target` 文档写明只吃"THAT struct's own binding table"）→ 同名成员出现在两个类型上时,**别的类型**的哑元成证据。变体未覆盖。audit
+
+### C. 架构 / 契约
+- **C1 [中]** pass 顺序违规：`operator_overload_resolve`（`pipeline_def.py:134`，第 24 位）**早于** `GenericInterfaceResolve`(26)/`ExprTypeResolution`(28)，却向类型 pass 索取答案（自建 `ExprTypeResolutionPass()` 提前 `prepare`）。后果：(a) 泛型接口调用作操作数时被类型权威答成 `None` →"定义算子 + 泛型调用操作数"恒 H008；(b) 24 位定下的 `cpp_type` 被 26/28 继承不可修正；(c) `requires` 未声明经另一模块读到的 `struct_defs/callee_signatures/module_rename_map/external_struct_defs` — **依赖契约测试扫不到跨 pass 调用**。audit
+- **C2 [中]** `src/passes/expr_type_resolution.py:780-784`：`any(p.lower() != expr.name.lower() for p in iface)` 用**名字形状**推断"是不是命名泛型"，权威应是接口块**形态**。反例：`interface foo; module procedure foo; end interface`（泛型与唯一具体同名，合法）被误当普通可调用体返回 INTEGER。audit
+- **C3 [中]** `src/passes/expr_type_resolution.py:326-344`：`found`/`declared` 被施加到 `_units_in(hu)` 的**每个后代** → 宿主的一次过程实参调用会撤掉 CONTAINS 子/孙单元里**同名隐式局部**（`bucket` 属于后代、`declared` 却是宿主的）。audit
+
+### D. 潜伏 / 低
+- **D1 [低]** `src/hir/branch_scope.py:131-154`：事实语义是"该行**产出了内容**"而非"构建编译该行"，故**每个 `#if/#elif/#else/#endif` 行都是 `compiled=False`**（实证：json_kinds 94-104 整组不在集合内）。当前无消费者按 `compiled` 剪枝（全 src grep 确认）；将来若有人剪枝，会连指令行一起删（`#if` 失衡、删掉 LAPACK 的 `#if defined(_OPENMP)` 区）。audit
+- **D2 [低]** `branch_scope` 是每文件**第二个**预处理器子进程（`gfortran -E`），与 `_active_macros` 的 `-dM` 并列；驱动**写死 gfortran**（`branch_scope.py:102,118`）而 `_active_macros` 用 flags 里的驱动。一次构建两个模型。audit
+- **D3 [低]** `src/passes/module_use_pass.py:535-536` `... or external_module_vars.get(m) or None`：全私有成员的转换模块 export set 为 `{}` → `or` 继续下滑到 `None` → ONLY 列表重新成权威、导入私有名（旧代码非空 `mod_vars` 过滤不会）。仅非法程序可触发。audit
+- **D4 [低]** `_use_imported_names` only 分支现只要求 `stmt.only_flag`（`module_use_pass.py:2145`），旧要求 `only_flag and rename_pairs`；`only_flag=True` 且 `rename_pairs` 空时导入 0 名。当前不可达（parser 把裸名记成恒等对）。audit
+- **D5 [低]** `src/abi/call_lowering.py:276`（`_wrap_external_func` 直呼 `module_symbol`）vs `:331`（`wrap_proc_pointer_target` 走 `declared_symbol`，含 BIND(C) 优先）：同一决定两个入口，BIND(C) 模块过程两者会分歧。audit
+- **D6 [低]** `src/lexer/lexer.py:112-136` `_is_delimited_operator_name` 的 `pre=="(" and post==")"` 分支：固定格式下空白无义时 `r .a. b`（=`r.a.b`）会被读成算子。需编译器探针。audit
+- **D7 [低]** `src/symbol_table.py:244-245`：查询名就是当前单元时不再回退 host 记录（`or` 语义变了）；`set_host` 用**宿主** file_id 建键（`:223`）而子作用域用**子**的 file_id，两者仅因"同一文件"才相等。audit
+
+### E. 流程
+- **E1 [低]** `bdc6cc11` **混装**两个 stem（`gap_module_use_rename_unresolved` + `gap_defined_operator_dotted_type_bound`）的 src 修复 + 一个变体测试同提交；后者**无以其命名的 fix 提交**。违反 one-commit-one-layer。audit
+- **E2 [低]** `e99b82a1`（gap 提交）夹带 `tests/unit/test_branch_scope.py` + `tests/codegen_check/*.f90`，超出 EDD 规定的 `tests/gap_{stem}*` 范围。audit
+- **E3 [中]｜need_help 的自愈闭环对"过定义案例"无效（B1 的流程面）** —— 10:12 流程**自己**抓到了 B1：修复者报 `need_help` → 流程保住 src/ 修复（`git commit fix: ... FailType.DIFF (6 file)`)→ 派 `repair-test-case`。**但该技能只修测试基建（`CMakeLists.txt` 接线），明文禁止改测试语义/源**，而 B1 是**过定义**（缺席模块 + `class()` 描述符 ABI + 缺席 kind），非接线问题 ⇒ 条目重开后修复者必再撞同一堵墙 = **潜在无限循环**（每轮烧一次 agent 工时）。✓（读 log + skill 定义）**处置方向**：过定义案例应拆分为单一机制的多个 gap，或让 repair-test-case 有"判定过定义并拆分"的出口。
+
+### 未复测的声明（不当作已证）
+- 各 gap/variant 的"4 配置 PASS"：本轮只读，未独立复跑（`tests/cache/*` 有参考输出 ≠ f2c 侧 PASS）。
+- C1/D6/A4 的真实爆炸半径需一次语料级运行界定。
+
+---
+
+## 后续轮次
+
+（每轮 tdd 修复合入后追加：`run#N — <stem> — <日期>`，按上面 A–E 分类。）

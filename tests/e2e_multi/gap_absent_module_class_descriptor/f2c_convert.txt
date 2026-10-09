@@ -1,0 +1,14 @@
+# gap_absent_module_class_descriptor
+#
+# BOTH the consumer and dtm_conv.f90 are converted; dtm_native.f90 is NOT —
+# the declaring module stays Fortran, exactly as the EDD layering requires
+# (scripts_v2/edd/dependency.py::producer_ready keeps a MODULE producer
+# Fortran until every consumer has passed).
+#
+# dtm_conv.f90 is converted so the case carries the DISCRIMINATING axis: a
+# type-bound call whose passed-object dummy is class(t) but whose callee is
+# ALSO generated.  The class-descriptor ABI must key on the callee being
+# NATIVE, not on the dummy being polymorphic — keying on polymorphism alone
+# breaks dtm_conv's call while passing dtm_native's.
+dtm_use.f90
+dtm_conv.f90

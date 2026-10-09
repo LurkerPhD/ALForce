@@ -1,0 +1,8 @@
+# gap_absent_module_derived_type_member_variant
+#
+# ONLY the consumer is converted.  dtm_mod.f90 stays Fortran on purpose: the
+# EDD layering converts a consumer while the module declaring its type is still
+# Fortran (scripts_v2/edd/dependency.py::producer_ready), so the module is not
+# in the conversion set at all and ExprTypeResolutionPass never sees the type
+# declaration.
+dtm_use.f90

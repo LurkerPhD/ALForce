@@ -175,18 +175,66 @@ class ExprTypeResolutionPass(Pass):
     produces: Set[str] = {"hir_units"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        flags = TypeMappingFlags(int_width=ctx.int_width,
-                                 real_width=ctx.real_width,
-                                 compiler=ctx.fortran_compiler)
+        self.prepare(ctx)
+        for hu in ctx.hir_units or []:
+            self._resolve_unit(hu)
+        return PassResult.success(input_data)
+
+    # ── The rule, as an API other passes ask ─────────────────────
+    #
+    # "What is the Fortran semantic type of this HIR expression?" is not only
+    # this pass's private step.  A generic / defined-operator reference names
+    # the specific procedure ITS ACTUALS' TYPES pick out (F2018 15.5.2.4), and
+    # the pass that resolves those references runs BEFORE this one — so it must
+    # be able to ask this question rather than answer it itself.  It answers a
+    # subset of the rules, and the subset is exactly what chooses the specific:
+    # measured, a matcher with its own type view could not type an operand that
+    # is itself an expression (``a .join. b + c``), so the operator stayed
+    # unresolved and the H008 gate rejected the unit
+    # (gap_defined_operator_dotted_name_variant).
+    #
+    # So the three steps ``run`` is made of are named.  ``prepare`` binds the
+    # rule to a context, ``enter_unit``/``leave_unit`` scope it to one unit (a
+    # name's type is its OWN unit's declaration), and ``resolve`` answers for
+    # one expression.  ``run`` is exactly these, in order — so both callers
+    # answer with ONE rule, and no consumer re-derives a second.
+
+    def prepare(self, ctx: PassContext) -> None:
+        """Bind this typer to *ctx*, without walking any unit yet."""
         self._ctx = ctx
-        self._flags = flags
+        self._flags = TypeMappingFlags(int_width=ctx.int_width,
+                                       real_width=ctx.real_width,
+                                       compiler=ctx.fortran_compiler)
         self._struct_member_types = self._build_struct_member_types(ctx)
         self._struct_bindings = self._build_struct_bindings(ctx)
         self._unit_params = collect_unit_param_decls(ctx.hir_units)
         self._unresolved = 0
-        for hu in ctx.hir_units or []:
-            self._resolve_unit(hu)
-        return PassResult.success(input_data)
+
+    def enter_unit(self, hu: HirUnit, host_name: Optional[str] = None) -> None:
+        """Scope this typer to *hu* — a name is resolved in the unit's scope.
+
+        *host_name* is this unit's direct host when it is a CONTAINS child —
+        the same host-association authority ``_symbol`` looks names up
+        through, so a same-named child under a different host resolves
+        exactly (gap_same_name_contains).
+        """
+        self._current_unit = hu.name.lower()
+        self._current_key = (hu.file_id, hu.name.lower())
+        self._ctx.global_symbols.set_current_unit(
+            hu.name.lower(), host_name=host_name, file_id=hu.file_id or "")
+
+    def leave_unit(self) -> None:
+        """Undo ``enter_unit`` — no unit is current again."""
+        self._ctx.global_symbols.set_current_unit(None)
+
+    def resolve(self, expr: Optional[HirExpr]) -> Optional[CppType]:
+        """The semantic type of *expr* — THE rule, memoized on the node.
+
+        A node already asked about is answered from its ``cpp_type``, so a
+        caller may ask about overlapping expressions (an operand, then its
+        parent) without resolving the shared subtree twice.
+        """
+        return self._resolve(expr)
 
     # ── Struct member type index ─────────────────────────────────
 
@@ -228,20 +276,12 @@ class ExprTypeResolutionPass(Pass):
     # ── Unit / statement walk ────────────────────────────────────
 
     def _resolve_unit(self, hu: HirUnit, host_name: Optional[str] = None) -> None:
-        gs = self._ctx.global_symbols
-        self._current_unit = hu.name.lower()
-        self._current_key = (hu.file_id, hu.name.lower())
-        # *host_name* is this unit's direct host when it is a CONTAINS child
-        # — the same host-association authority lookup() uses, so a
-        # same-named child under a different host resolves exactly
-        # (gap_same_name_contains).
-        gs.set_current_unit(hu.name.lower(), host_name=host_name,
-                            file_id=hu.file_id or "")
+        self.enter_unit(hu, host_name=host_name)
         try:
             for stmt in hu.body:
                 self._walk(stmt)
         finally:
-            gs.set_current_unit(None)
+            self.leave_unit()
         for child in getattr(hu, 'contains', []):
             self._resolve_unit(child, host_name=hu.name.lower())
 
@@ -712,12 +752,35 @@ class ExprTypeResolutionPass(Pass):
         # ``INTERFACE FUNCTION C_TIME ... END INTERFACE`` in UNIX_TIME.f03)
         # is a known callable; its semantic return type lives in the
         # interface declaration (BIND(C) resolves to the C symbol).
-        if expr.name.lower() in (self._ctx.interface_map or {}):
+        iface = (self._ctx.interface_map or {}).get(expr.name.lower())
+        if iface is not None:
             # Interface-declared procedure (abstract INTERFACE FUNCTION ...,
             # e.g. C_TIME in UNIX_TIME.f03).  Its semantic return type lives
             # in the interface declaration; default to the file's INTEGER
             # kind so H008 passes — lowering resolves the actual BIND(C)
             # symbol and return ABI from the interface.
+            #
+            # ``ctx.interface_map`` holds TWO kinds of entry, and only one of
+            # them can be answered here.  A procedure of a nameless interface
+            # block IS this name (the block declares ``FUNCTION c_time``), so
+            # the reference is a call to a known callable and only its return
+            # type is unwritten.  A NAMED generic interface (``INTERFACE
+            # getval / MODULE PROCEDURE getval_i, getval_r``) instead lists
+            # the SPECIFICS it dispatches to, and ``GenericInterfaceResolve``
+            # (pass 26) rewrites the reference to the one the actuals pick —
+            # so a generic name still standing here is one that pass could NOT
+            # place.  Answering INTEGER for it invents a result type the gate
+            # cannot see, and a consumer that acts on it (the operator matcher
+            # picks a specific from its operands' types, F2018 15.5.2.4) then
+            # chooses by a type the program does not have — measured: a
+            # ``real`` function actual resolved to the INTEGER specific and
+            # the emitted call was wrong by 2^31 (probe: ``getval(x) .join.
+            # 3.0`` with specifics differing in REAL vs INTEGER).  ``None``
+            # is the honest answer and the H008 gate reports it LOUDLY.
+            declares_other_procedures = any(
+                p.lower() != expr.name.lower() for p in iface)
+            if declares_other_procedures:
+                return None
             return CppFundamentalType(F2C_INTEGER_CTOR,
                                       self._ctx.int_width)
         # A derived-type constructor call (``type(point) :: p = point(1,2)``)

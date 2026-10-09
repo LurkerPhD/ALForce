@@ -60,7 +60,7 @@ module gap_ras_mod
   ! (016: json_kinds' IK is re-exported by json_module as json_IK).
   integer, parameter :: json_ik = int32
 
-  type, public :: core
+  type :: core
      integer :: n = 0
    contains
      procedure :: pr_small

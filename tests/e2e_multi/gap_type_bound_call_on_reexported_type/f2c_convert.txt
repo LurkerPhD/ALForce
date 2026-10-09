@@ -1,0 +1,19 @@
+# gap_type_bound_call_on_reexported_type
+#
+# ONLY the consumer is converted.  Both modules under include/ are on the
+# include path (the helper passes <dir>/include to the pipeline) but are NOT
+# conversion inputs — exactly the corpus shape, where the whole src/ tree is
+# visible while a MODULE producer stays unconverted until every one of its
+# consumers has PASSed (scripts_v2/edd/dependency.py::producer_ready).
+#
+# The gap: the consumer obtains the derived type from a FACADE module that
+# re-exports it (`use trf_decl, only: box_t` + `public :: box_t`) rather than
+# from the module that DECLARES it.  A type-bound call (`call b%put(...)`, as
+# in json-fortran's `json%matrix_info(...)` / `json%deserialize(...)`) is then
+# left with cpp_type=None and the pre-lowering HIR gate rejects the unit
+# (H008), so no .cpp is produced.
+#
+# Committing a converted producer closure is forbidden here (a MODULE may only
+# be converted after all its consumers PASS), so the case stays
+# consumer-only — the state the layering guarantees is real.
+trf_use.f90

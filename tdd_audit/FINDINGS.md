@@ -77,3 +77,16 @@ tdd 整体跑完后，**按本台账逐条生成红测试**（`gap_*` 复现案�
 **本轮新增条目**
 - **F1 [中]｜过定义案例把定位成本转嫁给修复者** —— base 案例名指向"缺席模块"，真因是"多态描述符 ABI"。代价可测：**3 轮 / ~3 小时**。案例应单一机制、名字对应真因。（= B1/E3 的合并结论，写在此处作为本轮唯一教训。）
 - **F2 [待审]** 本轮 fix 有 **19 文件 404 行**（新运行期头 `src/runtime/f2c_class_desc.h`、`src/abi/arg_classes.py`、`src/hir/call_args.py`、`src/hir/call_counts.py`）——**下一个审计周期逐文件审其落点与是否引入平行路线**（尤其 `call_counts.py` 是否为新的 `call_args.py` 平行物）。**未审**。
+
+**第4轮审计结果（子代理只读，`f3601e6e`）**
+- **正面**：权威落点正确 —— CLASS/TYPE 的差别是**源语法事实**（F2018 R702），由 `parser.py:3337,3370` 记在**声明**上（`is_polymorphic`），ABI 判定在 `hir/call_args.py:95-114` 一处，分类器与 lowering 共用同一谓词（非下游补偿）。ABI 接线经 `abi/names.py:216` 的 `class_descriptor_make_fn_name()`，**无硬编码 `f2c::*` 字符串**；类名登记进 `abi/arg_classes.py` 且由 `tests/unit/test_abi_class_authority.py` 双向断言。无 `#nosec`、无 §8 按名特判。
+- **判别变体有效** ✓：`gap_absent_module_class_descriptor/` 同文件内含**被转换**（`dtm_conv.f90`，多态∧已转换 → 必须*不*用描述符）与**未转换**（`dtm_native.f90`，多态∧原生 → 必须用）两半，钉住合取；与 base（原生非多态）合起来把"只键 class(t)"/"只键 external_module"两种代理都堵死。
+- **F2 → 已审，结论：无平行路线**。`call_counts.py`（槽位普查，定 fallback arity）与 `call_args.py`（实参↔哑元关联）**职责不重叠**；`param_expr.py` 与二者无重叠。
+- **新增缺陷**：
+  - **D1 [中｜代理形态②④，已核实 ✓]** `src/param_expr.py:643-646`：默认-kind 字面量时**从 `target_cpp_type.name`（C++ 渲染名）正则刮尾数**当 kind。注释"trailing digit IS that default"是**假前提**（那是*声明*的宽度，非*字面量*的默认）。反例 `integer,parameter::sp=kind(1.0)`（LAPACK 原样写法）：REAL8 开 INT8 关时应 8、此处给 4，经 `kind_resolution.py:300-315` 变原生模块 kind 数 → **ABI 后果**。现有测试看不到（harness 仅在 int8 时附 REAL8，默认宽总同步）。
+  - **D2 [中]** 同一事实"调用打到哪个过程"**三处拼写**：新共享版 `passes/hir_utils.py:226-241 reached_call_name`、`hir/call_counts.py:52-59` 内联同形、既有 `hir/bindings.py:51-60 bound_target`。共享版放在 **passes** 层，hir 层只好私有复制——**权威按层放反了**（应与 bindings 同层供两边 import）。
+  - **D3 [低]** `passes/forward_decls.py:351-353` `tset.add(_cn)` 无空值保护（兄弟处 `hir_utils.py:262-267` 有 `if _bound:`）。
+  - **D4 [低]** `lowering/expr_hir.py:3657-3663` 直呼 `class_descriptor_arg`，**绕开** `wrap_call_arg`/`require_arg_abi` 校验；ABI 类决策谓词 `hir/call_args.py:95-114` 位于 **hir** 层（该层出现 ABI 类名串）。
+  - **D5 [低]** `hir/call_counts.py:79-90` 成员访问形式只写 totals/visibles、从不写 hiddens（`HirCall` 分支两者都写），角色枚举不对称。
+  - **D6 [低｜流程]** `f3601e6e` 一个 `fix:` **捆两个独立机制**（class 描述符 ABI + 原生模块 PARAMETER 的 kind 折叠），message 仅 subject、未提任一机制。
+- **局限（疑点）**：多态哑元的 **rank / ALLOCATABLE 轴未覆盖** —— `dummy_uses_class_descriptor` 只问 `is_polymorphic`，不问成分形状，故 `class(t), dimension(:)` / `class(t), allocatable` 哑元会被套**标量** `class_desc`（错误 ABI 形态）；语料中是否出现未查。描述符布局 `{data,type_info}` 仅由 `f2c_class_desc.h` 注释（反汇编）背书，本轮未复验。

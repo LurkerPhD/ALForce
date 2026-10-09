@@ -252,6 +252,18 @@ def _record_call_name(node: Any, result: Set[str], include_names: Optional[Set[s
                 return
         if (not node.is_intrinsic and node.name.upper() not in INTRINSIC_NAMES) or (include_names and node.name.lower() in include_names):
             result.add(node.name.lower())
+    # A TYPE-BOUND reference ``o%b`` / ``o%b(a)`` calls the procedure the
+    # binding names, which is NOT the member spelling in general (a binding
+    # may be renamed, NOPASS, or generic — the specific the actuals selected).
+    # ``bound_target`` (src/hir/bindings.py) is that answer, recorded on the
+    # designator by ExprTypeResolutionPass — the one authority for it, and the
+    # same one the lowering emits from.  Without it the reference is invisible
+    # to this scan (the member name is not a call target) and a consumer that
+    # declares one per call target emitted nothing for it: an expression-form
+    # call ``x = o%f(a)`` reached the linker undeclared.
+    _bound = getattr(node, 'bound_target', '') or ''
+    if _bound:
+        result.add(_bound.lower())
 
 
 def _collect_func_calls_walk(node: Any, result: Set[str],

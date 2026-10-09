@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, List, Set, Optional, Tuple
 
 from src.symbol_table import ScopedSymbolTable, HirSymbol
 from src.passes.infrastructure import Pass, PassContext, PassResult, DefSite
-from src.cpp_ir.cpp_types import CppType, is_void_cpp_type
+from src.cpp_ir.cpp_types import CppType, is_void_cpp_type, CppStringType
 from src.cpp_ir.emitter import emit_abi_fwd_decl
 from src.hir.implicit import default_implicit_type_name
 from src.hir.nodes import HirUnitKind, HirCall, HirVariable, HirUnit, HirStmt
@@ -75,7 +75,7 @@ class ForwardDeclPass(Pass):
                           "array_result_functions", "bind_c_interface_names",
                           "bind_c_interface_params", "callee_signatures",
                           "entry_names", "module_proc_map",
-                          "module_rename_owner"}
+                          "module_rename_owner", "external_module_proc_sigs"}
     produces: Set[str] = {"_external_fwd_decls"}
 
     def _emit_file_fwd_decls(self, source_path: str, file_id_map: Dict[str, str], file_call_targets: Dict[str, Set[str]],
@@ -84,6 +84,7 @@ class ForwardDeclPass(Pass):
                               struct_names: Set[str], _resolve_ret: Callable[[str, Optional[HirSymbol]], str], call_arg_counts: Dict[str, int],
                               param_count_by_name: Dict[str, int], result: Dict[str, List[Tuple[str, str]]], gs: ScopedSymbolTable, all_units_lower: Set[str],
                               module_proc_map: Dict[str, str],
+                              native_module_sigs: Optional[Dict[str, Any]] = None,
                               bind_c_interface_names: Optional[Dict[str, str]] = None,
                               bind_c_interface_params: Optional[Dict[str, list]] = None,
                               alias_owners: Optional[Dict[str, Set[str]]] = None) -> None:
@@ -271,7 +272,8 @@ class ForwardDeclPass(Pass):
                     cst.add(_an)
 
     @staticmethod
-    def _collect_unit_and_external_names(callee_signatures: Dict[str, Any], gs: ScopedSymbolTable, all_param_names: Set[str]) -> Tuple[Set[str], Set[str], Set[str]]:
+    def _collect_unit_and_external_names(callee_signatures: Dict[str, Any], gs: ScopedSymbolTable, all_param_names: Set[str],
+                                         native_module_sigs: Optional[Dict[str, Any]] = None) -> Tuple[Set[str], Set[str], Set[str]]:
         """Build lowercased unit/contained/ENTRY/EXTERNAL name sets.
 
         ``callee_signatures`` (CalleeSignaturePass) is the single authority for
@@ -279,9 +281,22 @@ class ForwardDeclPass(Pass):
         and CONTAINS subprograms (recursively).  Re-deriving this set from the
         HIR duplicated the authority and missed nested CONTAINS subprograms
         (e.g. MYSTRAN's arp_deb, a contained subroutine two levels deep).
+
+        It now also carries the procedures of NATIVE (unconverted) modules
+        (``ctx.external_module_proc_sigs``), which are callable names but NOT
+        units of this conversion — nothing here lowers them, their symbol
+        lives in the native module's own object.  A name that is BOTH is kept
+        in ``h_unit_names`` (this run does lower a unit by that name) while
+        being excluded from ``all_units_lower`` (a native module exports it
+        too, so a call to it is not necessarily the converted unit's) — the
+        two questions have different answers, and a name-keyed set that
+        subtracted once answered the first wrongly.  The EXTERNAL branch below
+        is unaffected — an EXTERNAL name is a top-level procedure and keeps
+        its bare symbol.
         """
+        native = set(native_module_sigs or ())
         h_unit_names = set(callee_signatures.keys())
-        all_units_lower = set(h_unit_names)
+        all_units_lower = set(callee_signatures.keys()) - native
         # EXTERNAL shadows the intrinsic of the same name: the name is a
         # user procedure (subroutine/function defined outside this unit),
         # not the runtime intrinsic.  Kept so the intrinsic filter below
@@ -453,6 +468,15 @@ class ForwardDeclPass(Pass):
                                      and needs_hidden_char_len(
                                          hp.is_assumed_char, hp.cpp_type))
                         param_count_by_name[n] = len(real_params) + hidden
+        # NOTE: a NATIVE (unconverted) module's procedure deliberately does
+        # NOT contribute to ``param_count_by_name``.  That table answers "how
+        # many ABI slots does THIS conversion's definition of the name carry",
+        # and it is keyed by bare name — a native module may export a ``foo``
+        # that has nothing to do with an unrelated call to ``foo`` in this
+        # file (and the flat module_proc_map already cannot tell them apart).
+        # The slot count a fallback declaration needs is the CALL SITE's,
+        # which is what ``call_arg_counts`` measures; overriding it with
+        # another entity's arity narrowed the declaration and broke the build.
         return (file_id_map, unit_by_name, entry_by_name,
                 impl_type_by_name, param_count_by_name)
 
@@ -514,6 +538,7 @@ class ForwardDeclPass(Pass):
                                  file_callee_types: Dict[str, Dict[str, CppType]], call_arg_counts: Dict[str, int],
                                  param_count_by_name: Dict[str, int], gs: ScopedSymbolTable, all_units_lower: Set[str],
                                  module_proc_map: Dict[str, str],
+                                 native_module_sigs: Optional[Dict[str, Any]] = None,
                                  bind_c_interface_names: Optional[Dict[str, str]] = None,
                                  bind_c_interface_params: Optional[Dict[str, list]] = None,
                                  file_alias_owners: Optional[Dict[str, Dict[str, Set[str]]]] = None) -> Dict[str, List[Tuple[str, str]]]:
@@ -521,6 +546,7 @@ class ForwardDeclPass(Pass):
         # ── Precompute EXTERNAL names (don't rescan all gs per source) ──
         external_names = [name for name, sym in gs.items()
                           if getattr(sym, 'is_external', False)]
+        native_sigs = native_module_sigs or {}
 
         # ── Memoized ret-type resolver ──
         # Keyed by (source_path, name): the caller unit-scope type is a
@@ -535,7 +561,9 @@ class ForwardDeclPass(Pass):
                 ret_memo[_key] = self._resolve_ret_type(
                     name, sym, impl_type_by_name, unit_by_name, entry_by_name,
                     alt_return_targets, array_result_funcs,
-                    caller_cpp_type=caller_cpp)
+                    caller_cpp_type=caller_cpp,
+                    native_return_type=(native_sigs.get(name) or {}
+                                        ).get("return_type"))
             return ret_memo[_key]
 
         result: Dict[str, List[Tuple[str, str]]] = {}
@@ -548,7 +576,7 @@ class ForwardDeclPass(Pass):
                 all_param_names, h_unit_names, sf_names_by_source,
                 struct_names, _resolve_ret, call_arg_counts,
                 param_count_by_name, result, gs, all_units_lower,
-                module_proc_map, bind_c_interface_names,
+                module_proc_map, native_sigs, bind_c_interface_names,
                 bind_c_interface_params,
                 (file_alias_owners or {}).get(source_path, {}))
         return result
@@ -574,13 +602,22 @@ class ForwardDeclPass(Pass):
         # Dummy-parameter names come from callee_signatures (the single
         # authority for every callee's parameter list) — re-scanning HIR
         # params here duplicated it.
+        #
+        # Entries marked ``external_module`` are NATIVE (unconverted) modules'
+        # procedures: their dummies are not dummies of anything in THIS
+        # conversion, and this set means "a local name is a dummy of a unit
+        # here, so a call that shares it is that unit's own function pointer".
+        # Counting them would make an unrelated call target that merely shares
+        # a native procedure's dummy name lose its declaration.
         all_param_names: Set[str] = {
             hp.name.lower()
             for sig in (ctx.callee_signatures or {}).values()
+            if not sig.get("external_module")
             for hp in sig.get("params", []) if hp.name}
         all_units_lower, h_unit_names, external_lower = \
             self._collect_unit_and_external_names(
-                ctx.callee_signatures or {}, gs, all_param_names)
+                ctx.callee_signatures or {}, gs, all_param_names,
+                ctx.external_module_proc_sigs or {})
 
         (file_call_targets, call_stmt_targets,
          file_alias_owners) = self._collect_file_call_targets(
@@ -601,6 +638,7 @@ class ForwardDeclPass(Pass):
             entry_by_name, alt_return_targets, array_result_funcs,
             file_callee_types, call_arg_counts, param_count_by_name,
             gs, all_units_lower, ctx.module_proc_map or {},
+            ctx.external_module_proc_sigs or {},
             ctx.bind_c_interface_names or {},
             ctx.bind_c_interface_params or {},
             file_alias_owners)
@@ -613,13 +651,21 @@ class ForwardDeclPass(Pass):
                           unit_by_name: Dict[str, HirUnit], entry_by_name: Set[str],
                           alt_return_targets: Optional[Set[str]] = None,
                           array_result_funcs: Optional[Set[str]] = None,
-                          caller_cpp_type: Optional[CppType] = None) -> str:
+                          caller_cpp_type: Optional[CppType] = None,
+                          native_return_type: Optional[CppType] = None) -> str:
         """Determine the C++ return type for a function name.
 
         All lookups are O(1) dict/set probes against prebuilt indexes
         (no linear scans).  ``caller_cpp_type`` (the calling unit's own
         declaration of *name*) takes precedence over the global-scope
         symbol: the unit's declaration is authoritative for the call.
+        ``native_return_type`` is the return type declared by a procedure of a
+        NATIVE (unconverted) module (``ctx.external_module_proc_sigs``) — the
+        same authority ``callee_signatures`` carries, read here because the
+        fallback declaration is emitted from this pass; without it a native
+        module FUNCTION was declared with the caller's implicit-typing default
+        (``f2c_real``) and the header's declaration disagreed with the symbol
+        the native object defines.
         """
         # 0) Array-valued function → hidden-parameter ABI → void
         if array_result_funcs and name in array_result_funcs:
@@ -630,6 +676,22 @@ class ForwardDeclPass(Pass):
             ret = ForwardDeclPass._cpp_type_ret_name(caller_cpp_type)
             if ret is not None:
                 return ret
+
+        # 0c) The procedure's own declaration in a native module.  A
+        # CHARACTER result keeps the pre-existing answer: its ABI is the
+        # hidden-buffer convention, and whether the CALL SITE uses that
+        # convention is decided by ``assumed_char_returns`` (CharLenResolution,
+        # converted units only) — declaring ``void`` from a native
+        # declaration here made the declaration and the call site disagree and
+        # the assignment did not compile.  The void/subroutine case is stated
+        # as the void CppType (``_proc_signature``), so a native SUBROUTINE is
+        # no longer silently implicit-typed.
+        if native_return_type is not None \
+                and not isinstance(native_return_type, CppStringType):
+            ret = ForwardDeclPass._cpp_type_ret_name(native_return_type)
+            if ret is not None:
+                return ret
+            return "void"
 
         # 1) From HirSymbol.cpp_type
         if sym and not is_void_cpp_type(sym.cpp_type):

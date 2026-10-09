@@ -1196,7 +1196,15 @@ class ExprTypeResolutionPass(Pass):
                 else [self._resolve(i) for i in (expr.indices or [])
                       if isinstance(i, HirExpr)],
                 self._ctx.callee_signatures, keyword_pairs) or ''
-            expr.bound_target = target
+        # The procedure the reference calls is recorded on the node in BOTH
+        # cases, not only for a generic: ``bound_target`` is the answer to
+        # "which procedure does ``o%b`` reach", and the binding's own target
+        # answers it directly.  A consumer that must know the reference IS a
+        # call and WHICH procedure it calls — the call-target scan that emits
+        # fallback declarations — has no other authority: the member name is
+        # all the node carries otherwise, and for a renamed or NOPASS binding
+        # it is not the procedure's name at all.
+        expr.bound_target = target
         return self._binding_result_type(target)
 
     def _binding_result_type(self, target: str) -> Optional[CppType]:

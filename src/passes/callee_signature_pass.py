@@ -33,7 +33,7 @@ class CalleeSignaturePass(Pass):
     description = "Pre-compute callee parameter types for lowering"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"hir_units"}
+    requires: Set[str] = {"hir_units", "external_module_proc_sigs"}
     produces: Set[str] = {"callee_signatures", "entry_names"}
 
     @staticmethod
@@ -98,9 +98,54 @@ class CalleeSignaturePass(Pass):
             for child in getattr(hu, 'contains', []):
                 self._check_unit_calls(child, callee_signatures, dc)
 
+        self._merge_native_module_sigs(ctx, callee_signatures)
         ctx.callee_signatures = callee_signatures
         ctx.entry_names = entry_names
         return PassResult.success(input_data, diagnostics=dc)
+
+    def _merge_native_module_sigs(self, ctx: PassContext,
+                                  callee_signatures: Dict[str, dict]) -> None:
+        """Add the signatures of NATIVE (unconverted) modules' procedures.
+
+        ``hir_units`` holds only the units this run converts, so a procedure
+        of a module that stays Fortran — the mandatory intermediate state of
+        the EDD layering, where a consumer converts while the module declaring
+        its type does not — had no entry here at all.  Every consumer of this
+        authority then saw an unknown callee: a type-bound reference's result
+        type could not be read (the H008 gate rejected the unit), the ABI
+        classifier could not wrap the actuals, and the forward-declaration
+        pass reserved one slot for the extern.
+
+        ModuleUsePass derived these from the native modules' own sources
+        (nothing else can see them) and left them on the context for THIS
+        pass to merge, so ``callee_signatures`` keeps its single producer.
+
+        A converted procedure of the same name WINS: the conversion set is
+        authoritative wherever it speaks.  ``callee_signatures`` is keyed by
+        bare name, so the two entities cannot both be carried here — this is
+        the same flat-name limitation ``module_proc_map`` already has, and it
+        costs nothing in the case this merge exists for: a type-bound call to
+        a NATIVE binding is only reachable while the declaring module is not
+        in the conversion set, so no converted procedure of that name is
+        present to shadow it.
+        """
+        for pname, sig in (ctx.external_module_proc_sigs or {}).items():
+            if pname in callee_signatures:
+                continue
+            callee_signatures[pname] = {
+                "params": list(sig.get("params") or []),
+                "is_entry": False,
+                "is_contained": False,
+                "kind": None,
+                "file_id": "",
+                "return_type": sig.get("return_type"),
+                # Not a unit of THIS conversion: no lowered definition exists
+                # in this run, so a consumer asking "is this name defined
+                # here" (ForwardDeclPass's fallback-declaration filter) must
+                # answer no and emit the extern declaration instead.  The
+                # module's own object defines the symbol.
+                "external_module": True,
+            }
 
     def _check_unit_calls(self, hu: HirUnit, callee_signatures: dict,
                           dc: DiagnosticCollector) -> None:

@@ -283,6 +283,13 @@ class PassContext:
     # file_id → [CppStructDef] derived-type struct bodies a using unit must
     # re-emit in its own .h because the defining module stays native Fortran.
     external_struct_defs: Dict[str, list] = field(default_factory=dict)
+    # proc_name_lower → {"params": [HirParam], "return_type": CppType} for the
+    # PUBLIC procedures of NATIVE (unconverted) modules.  ModuleUsePass derives
+    # them (the modules are not in ``hir_units``, so nothing else can);
+    # CalleeSignaturePass — the producer of ``callee_signatures`` — merges them
+    # into that authority so a converted caller sees a native module
+    # procedure's signature exactly as it sees a converted one's.
+    external_module_proc_sigs: Dict[str, dict] = field(default_factory=dict)
     callee_signatures: Dict[str, Any] = field(default_factory=dict)  # callee_name_lower → {params, ...}
     entry_names: Set[str] = field(default_factory=set)  # subroutine ENTRY point names
 

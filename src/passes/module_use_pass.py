@@ -29,7 +29,7 @@ from src.cpp_ir.nodes import CppStructDef
 from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import (
     HirUnitKind, HirDeclaration, HirUseStmt, HirLiteral, HirUnaryOp,
-    HirSymbol, HirUnit, HirExpr,
+    HirSymbol, HirUnit, HirExpr, HirStructureDef,
 )
 from src.hir import branch_scope
 from src.ast_nodes import FortranType, NodeType
@@ -76,6 +76,7 @@ class ModuleUsePass(Pass):
                           "module_rename_map", "module_rename_owner",
                           "module_visibility", "global_symbols",
                           "external_module_use", "external_struct_defs",
+                          "external_module_proc_sigs",
                           "mixed_build"}
 
     # The diagnostic collector, created at construction rather than in
@@ -135,7 +136,8 @@ class ModuleUsePass(Pass):
                            if hu.kind == HirUnitKind.MODULE}
         # Variable types of modules that are referenced via USE but NOT
         # converted (they stay native Fortran): read from their own source.
-        external_module_vars, external_structs, external_module_procs = \
+        external_module_vars, external_structs, external_module_procs, \
+            external_module_proc_sigs = \
             self._collect_external_module_vars(ctx, converted_modules)
         # Transitive public-entity set of each CONVERTED module (own
         # declarations + re-exported USE entities, each tagged with its
@@ -160,7 +162,7 @@ class ModuleUsePass(Pass):
         # .h — the defining module stays native Fortran and never emits a
         # header, so the struct body must be re-emitted where it is used.
         ctx.external_struct_defs = self._collect_external_struct_defs(
-            external_module_use, external_structs)
+            external_module_use, external_structs, ctx.global_symbols, h_units)
         # Phase 2 (part 3): install imported module-variable symbols into the
         # using units' scopes.  SymbolCollector._annotate_unit_usage runs
         # BEFORE this pass and mints a type-less placeholder symbol for any
@@ -275,6 +277,22 @@ class ModuleUsePass(Pass):
         module_proc_map = self._build_module_proc_map(h_units)
         module_proc_map.update(external_module_procs or {})
         ctx.module_proc_map = module_proc_map
+
+        # The native-module half of the CALLEE authority, handed to
+        # ``CalleeSignaturePass`` — the pass that OWNS ``callee_signatures``
+        # and runs later in Phase 2 (this pass is Phase 1).  Recorded here
+        # rather than written into ``callee_signatures`` directly: a pass may
+        # not write a field another pass has not produced yet, and duplicating
+        # the "fill the authority" step would be a second producer.  Consumers
+        # need it because ``callee_signatures`` is where every one of them asks
+        # "what does this procedure take and return" — the type-resolution pass
+        # (a type-bound reference's result type), the ABI classifier (how to
+        # wrap the actuals), the forward-declaration pass (how many slots the
+        # extern reserves) — and CalleeSignaturePass fills it from
+        # ``hir_units`` alone, so a procedure of a module that is not in the
+        # conversion set was simply unknown there and every reference to one
+        # stayed untyped (H008).
+        ctx.external_module_proc_sigs = dict(external_module_proc_sigs or {})
 
         return PassResult.success(input_data, diagnostics=self._dc)
 
@@ -747,7 +765,8 @@ class ModuleUsePass(Pass):
 
     def _collect_external_module_vars(
             self, ctx: PassContext, converted_modules: Set[str]
-    ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, CppStructDef], Dict[str, str]]:
+    ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, CppStructDef],
+               Dict[str, str], Dict[str, Dict[str, Any]]]:
         """Resolve variables + derived-type structs for modules referenced via
         USE but not converted.
 
@@ -763,14 +782,17 @@ class ModuleUsePass(Pass):
         parent, different child) is found.  Missing modules degrade to no type
         info (the historical behavior) rather than failing the pass.
 
-        Returns ``(module_vars, structs, module_procs)`` where ``module_vars``
-        maps module → {var → info}, ``structs`` maps lowercase derived-type
-        name → ``CppStructDef`` for every derived type transitively visible
-        from an external module (so a using unit can re-emit the ``struct``
-        body its ``extern`` declaration references), and ``module_procs`` maps
-        each PUBLIC module procedure (own or re-exported) → its owning module,
-        so a converted caller can mangle the call to the native-Fortran
-        ``F2C_ABI_MODULE(owner, proc)`` linker symbol.
+        Returns ``(module_vars, structs, module_procs, proc_sigs)`` where
+        ``module_vars`` maps module → {var → info}, ``structs`` maps lowercase
+        derived-type name → ``CppStructDef`` for every derived type
+        transitively visible from an external module (so a using unit can
+        re-emit the ``struct`` body its ``extern`` declaration references),
+        ``module_procs`` maps each PUBLIC module procedure (own or
+        re-exported) → its owning module (so a converted caller can mangle the
+        call to the native-Fortran ``F2C_ABI_MODULE(owner, proc)`` linker
+        symbol), and ``proc_sigs`` maps the same names → ``{params,
+        return_type}`` — the signature half a converted caller needs from the
+        callee authority for exactly the same reason.
         """
         converted_paths = {hu.source_file for hu in ctx.hir_units if hu.source_file}
         used_modules: Set[str] = set()
@@ -787,7 +809,7 @@ class ModuleUsePass(Pass):
 
         external_names = {m for m in used_modules if m not in converted_modules}
         if not external_names:
-            return {}, {}, {}
+            return {}, {}, {}, {}
 
         unit_dirs = {os.path.dirname(hu.source_file)
                      for hu in ctx.hir_units if hu.source_file}
@@ -845,18 +867,19 @@ class ModuleUsePass(Pass):
         result: Dict[str, Dict[str, Any]] = {}
         all_structs: Dict[str, CppStructDef] = {}
         all_procs: Dict[str, str] = {}
+        all_proc_sigs: Dict[str, Dict[str, Any]] = {}
         memo: Dict[str, tuple] = {}
 
         def _resolve(mname: str, stack: frozenset) -> tuple:
             if mname in memo:
                 return memo[mname]
             if mname in stack:
-                memo[mname] = ({}, {}, {})
-                return ({}, {}, {})
+                memo[mname] = ({}, {}, {}, {})
+                return ({}, {}, {}, {})
             path = module_sources.get(mname)
             if not path:
-                memo[mname] = ({}, {}, {})
-                return ({}, {}, {})
+                memo[mname] = ({}, {}, {}, {})
+                return ({}, {}, {}, {})
             mod_info = _scan_cached(path, ctx, warn=True).get(mname, {})
             # An external module's struct body is only ever used to reference
             # a type the NATIVE Fortran compiler defines, so its layout must
@@ -869,6 +892,7 @@ class ModuleUsePass(Pass):
             exports: Dict[str, Any] = {}
             structs: Dict[str, CppStructDef] = {}
             procs: Dict[str, str] = {}
+            proc_sigs: Dict[str, Dict[str, Any]] = {}
             for sname, sdef in (mod_info.get("structs") or {}).items():
                 structs[sname] = sdef
             # Own declarations first, then re-exports, THEN the PRIVATE
@@ -884,12 +908,15 @@ class ModuleUsePass(Pass):
             # carry their OWNING module, never the intermediate one.
             for pname in mod_info.get("procs") or []:
                 procs.setdefault(pname, mname)
+                _sig = (mod_info.get("proc_sigs") or {}).get(pname)
+                if _sig is not None:
+                    proc_sigs.setdefault(pname, _sig)
             stack = stack | {mname}
             for use in mod_info.get("uses") or []:
                 target = (getattr(use, 'module_name', '') or '').lower()
                 if not target:
                     continue
-                t_exports, t_structs, t_procs = _resolve(target, stack)
+                t_exports, t_structs, t_procs, t_sigs = _resolve(target, stack)
                 for sname, sdef in t_structs.items():
                     structs.setdefault(sname, sdef)
                 for var, info in t_exports.items():
@@ -901,6 +928,9 @@ class ModuleUsePass(Pass):
                 for pname, owner in t_procs.items():
                     if self._use_imports_name(use, pname):
                         procs.setdefault(pname, owner)
+                for pname, _sig in t_sigs.items():
+                    if self._use_imports_name(use, pname):
+                        proc_sigs.setdefault(pname, _sig)
             self._resolve_char_lengths(exports)
             # A MODULE-SCOPE declaration may carry a USE-imported kind
             # selector (REAL(dp)); resolve it against the assembled export
@@ -928,16 +958,17 @@ class ModuleUsePass(Pass):
             visibility = mod_info.get("visibility") or {}
             exports = {var: info for var, info in exports.items()
                        if visibility.get(var, "public") != "private"}
-            memo[mname] = (exports, structs, procs)
-            return (exports, structs, procs)
+            memo[mname] = (exports, structs, procs, proc_sigs)
+            return (exports, structs, procs, proc_sigs)
 
         for mname in external_names:
-            exports, structs, procs = _resolve(mname, frozenset())
+            exports, structs, procs, proc_sigs = _resolve(mname, frozenset())
             result[mname] = exports
             for sname, sdef in structs.items():
                 all_structs.setdefault(sname, sdef)
             all_procs.update(procs)
-        return result, all_structs, all_procs
+            all_proc_sigs.update(proc_sigs)
+        return result, all_structs, all_procs, all_proc_sigs
 
     @staticmethod
     def _resolve_char_lengths(exports: Dict[str, Any]) -> None:
@@ -1206,15 +1237,30 @@ class ModuleUsePass(Pass):
     @staticmethod
     def _collect_external_struct_defs(
             external_module_use: Dict[Tuple[str, str], Dict[str, Dict]],
-            all_structs: Dict[str, CppStructDef]) -> Dict[str, list]:
+            all_structs: Dict[str, CppStructDef],
+            symbols: Optional[Any] = None,
+            h_units: Optional[List[HirUnit]] = None) -> Dict[str, list]:
         """Collect the derived-type struct bodies each using unit must re-emit.
 
-        ``external_module_use`` maps ``(file_id, unit) → {local → info}``; an
-        ``info``'s ``cpp_type`` may be a ``CppNamedType`` naming a derived type
-        whose defining module stays native Fortran.  The using unit's ``.h``
-        declares ``extern <type> F2C_ABI_MODULE(...)``, so it must also carry
-        the ``struct`` body (and, transitively, the bodies of any nested
-        derived-type members) — the native module emits no header to include.
+        A derived type declared by a native (unconverted) module has no header
+        to include, so the body must be re-emitted wherever the type is
+        *declared*.  ``ctx.global_symbols`` is the authority for that: every
+        scope's symbol whose ``cpp_type`` names the type is a declaration, and
+        the scope's file is where the emission belongs.  Two shapes reach it:
+
+        * ``external_module_use`` — a USE-imported module VARIABLE, whose
+          ``.h`` carries ``extern <type> F2C_ABI_MODULE(...)`` and therefore
+          needs the struct body (gap_module_use_derived_type);
+        * a declaration of the type ITSELF in the converted unit — a local
+          ``TYPE(cell_t) :: c``, a dummy argument, a function result.  The
+          declaring module may not be in the conversion set at all (the EDD
+          layering converts a consumer while its module stays Fortran), and
+          nothing about the unit's own source names that module, so the symbol
+          table is the only authority that answers "this unit needs this
+          body" (gap_absent_module_derived_type_member).
+
+        Nested derived-type members are pulled in transitively: C++ requires a
+        member's struct to be complete before the containing struct names it.
         """
         per_file: Dict[str, Dict[str, CppStructDef]] = {}
 
@@ -1253,6 +1299,32 @@ class ModuleUsePass(Pass):
                 # CppNamedType here silently skipped arrays, because the
                 # element type is one level down.
                 _collect_member_structs(info.get("cpp_type"), into, visiting)
+
+        if symbols is not None and all_structs:
+            # A struct name this conversion already OWNS is not the native
+            # module's to re-emit: two modules may each declare a type of the
+            # same name, and the name is all the downstream tables key on
+            # (``_build_struct_member_types`` folds by name, and a header that
+            # re-emits a body beside the converted one is a C++ redefinition).
+            # The converted unit's own declaration is authoritative for the
+            # name in this run, exactly as it was before this scan existed.
+            converted_structs = {
+                (st.name or "").lower()
+                for hu in (h_units or [])
+                for st in getattr(hu, 'body', [])
+                if isinstance(st, HirStructureDef) and st.name}
+            # A scope's file is the file that must carry the body: the type is
+            # declared in it (round 1's per-file keying, unchanged).
+            for key, _name, sym in symbols.items_each_scope_keyed():
+                file_id = key[0]
+                if not file_id:
+                    continue
+                _t = getattr(sym, 'cpp_type', None)
+                if isinstance(_t, CppNamedType) \
+                        and _t.name.lower() in converted_structs:
+                    continue
+                _collect_member_structs(
+                    _t, per_file.setdefault(file_id, {}), set())
 
         return {fid: list(structs.values()) for fid, structs in per_file.items()}
 
@@ -1637,6 +1709,18 @@ class ModuleUsePass(Pass):
             explicit_public = {n.lower() for n in hu.public_names}
             explicit_private = {n.lower() for n in hu.private_names}
             procs = []
+            # Each exported procedure's SIGNATURE (its dummies and result
+            # type), from the same HIR the name list is read from.  A converted
+            # caller needs it exactly as it needs a converted callee's: the
+            # type-resolution pass reads a type-bound reference's result type
+            # through it, the ABI classifier wraps the actuals by it, and the
+            # forward-declaration pass sizes the extern declaration from it.
+            # Without it a native module procedure reached the callee authority
+            # as an unknown name and the reference stayed untyped (H008) —
+            # ``ctx.callee_signatures`` (CalleeSignaturePass) is the ONE
+            # authority for "what does this procedure take and return", and a
+            # native module's procedures are the half it could not see.
+            proc_sigs: Dict[str, Dict[str, Any]] = {}
             for c in getattr(hu, 'contains', []):
                 pname = (getattr(c, 'name', '') or '').lower()
                 if not pname:
@@ -1646,6 +1730,27 @@ class ModuleUsePass(Pass):
                         explicit_public, explicit_private) == "private":
                     continue
                 procs.append(pname)
+                proc_sigs[pname] = self._proc_signature(c)
+            # A type-bound procedure is reachable through its type, not
+            # through the module's name list: ``private`` + ``public ::
+            # cell_t`` leaves ``add_amount`` callable as ``c%add_amount``
+            # (F2018 12.5.1 — the binding is the type's access path), so the
+            # module's own visibility filter must not hide it from the
+            # mangling table.  The binding table on the type definition is the
+            # authority for which procedures a type exposes, and this is the
+            # same declaration the struct body is re-emitted from — adding the
+            # targets here keeps the procedure's owner equal to its type's.
+            _by_name = {pname: c for c in getattr(hu, 'contains', [])
+                        for pname in [(getattr(c, 'name', '') or '').lower()]}
+            for _sname, _sdef in structs_by_name.items():
+                for _b in (getattr(_sdef, 'bindings', None) or []):
+                    _t = (getattr(_b, 'target', '') or '').lower()
+                    if not _t:
+                        continue
+                    if _t not in procs:
+                        procs.append(_t)
+                    if _t not in proc_sigs and _t in _by_name:
+                        proc_sigs[_t] = self._proc_signature(_by_name[_t])
             by_file.setdefault(hu.file_id, []).append({
                 'name': mname,
                 'vars': vars_,
@@ -1654,10 +1759,41 @@ class ModuleUsePass(Pass):
                 'visibility': {k.lower(): v for k, v in
                                (module_visibility.get(mname) or {}).items()},
                 'procs': procs,
+                'proc_sigs': proc_sigs,
             })
         for path, infos in by_file.items():
             by_path[path] = {i['name']: i for i in infos}
         return by_path
+
+    @staticmethod
+    def _proc_signature(child: Any) -> Dict[str, Any]:
+        """One native module procedure's ``{params, return_type}``.
+
+        The params are COPIES of the shared derivation context's ``HirParam``
+        nodes: the copies travel into the session's callee authority, where
+        consumers may record per-call facts on them, and the originals stay the
+        derivation context's own (two contexts must not share mutable nodes).
+        ``is_alternate_return`` placeholders are dropped for the same reason
+        ``CalleeSignaturePass._visible_params`` drops them — they occupy a
+        declaration position but never a call-site slot.
+
+        A SUBROUTINE's result is VOID, and that is stated here rather than left
+        as ``None``: ``None`` is how a consumer spells "the result is not
+        known", and a fallback declaration carrying no result falls back to
+        IMPLICIT TYPING — a native module's ``SUBROUTINE cell_init(...)`` was
+        declared ``f2c_r4`` (the ``c`` implicit rule) against the void symbol
+        the native object defines.  ``is_void_cpp_type`` is the same marker
+        ``CalleeSignaturePass`` reads, so both halves of the authority agree.
+        """
+        import copy
+        from src.cpp_ir.cpp_types import CppFundamentalType as _Fund
+        params = [copy.deepcopy(p) for p in getattr(child, 'params', [])
+                  if not getattr(p, 'is_alternate_return', False)]
+        if getattr(child, 'kind', None) == HirUnitKind.SUBROUTINE:
+            ret: Any = _Fund("void", 0)
+        else:
+            ret = getattr(child, 'return_type', None)
+        return {"params": params, "return_type": ret}
 
     def _scan_module_file(self, path: str, ctx: PassContext,
                           warn: bool = False) -> Dict[str, Dict[str, Any]]:

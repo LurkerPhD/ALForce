@@ -30,7 +30,7 @@ tdd 整体跑完后，**按本台账逐条生成红测试**（`gap_*` 复现案�
 - **A4 [低-中]** `src/hir/type_identity.py:196-205` `_PROCEDURE_IDENTITY` 对裸 `void` 的归一建立在一句**与实现不符**的前提上（注释称"类型 pass 对 void 返回 None"，实际 `expr_type_resolution.py:1230` 返回 `CppFundamentalType("void",0)`）→ 任何 void 值表达式都归为 PROCEDURE，过宽。audit
 
 ### B. 测试鉴别力失效 / 盖不到
-- **B1 [高]** `tests/e2e_multi/gap_absent_module_derived_type_member/`（base）**过定义**：`dtm_use.f90:27,30,33` 同时踩①缺席模块→H008（自称根因）②`class(cell_t)` 描述符 ABI（alforce 无表示）③缺席模块的 `real(dp)` kind 参数。`tdd_log/..._report.json` `conclusion: not_fixed`，`verification[1]` 自述"本条目自身 4 配置仍 DIFF"。**修好①它仍红** → 违反 AGENTS §10 第 4 条"新增测试必须能被本次修复变 PASS"。唯一可绿口径是其变体。✓（读 report + 源码）另：base `CMakeLists.txt` 缺 `Fortran_MODULE_DIRECTORY` 与 `_cpp → _convert` 依赖（变体有）。
+- **B1 [更正：高→中｜案例"名不副实/过定义"，但**可修**]** `tests/e2e_multi/gap_absent_module_derived_type_member/`（base）。**先前判"修不绿、违反 §10 第 4 条"是错的**——11:33 它**已 PASS**（见下方 run#1·第4轮）。真实情况：它确实**过定义**（同时踩 ①缺席模块成员访问 ②`class(t)` 多态描述符 ABI ③缺席 kind），且**其名字命名的根因（缺席模块）不是阻塞它的那个**——实际阻塞的是②（多态描述符 ABI）。代价可测：修复者被名字误导，**3 次 attempt / ~3 小时**（08:49→11:33）才定位到真因。**教训**：gap 案例应**单一机制**，名字须对应真因；否则把定位成本转嫁给修复者。
 - **B2 [中]** `tests/e2e_single/gap_defined_operator_dotted_name_variant.f90:15-16,49,68`：`join_i(a,b)=a*100+b` 对第二操作数**线性** → `join_i(a,b)+c ≡ join_i(a,b+c)`。两读法都打印 **105**；注释声称的"105 与 302"在本文件不可复现。**"忽略优先级"的代理修法照样通过** ⇒ `_DEFINED_OP_PREC=1`（R1022 最松绑定）**零测试覆盖**。✓（代数验算 `join(1,2+3)=105=join(1,2)+3`）建议形状：`a + b .join. c`。
 - **B3 [中]** A1 的**真实形态是跨文件**，而 `gap_module_use_rename_*` 三个测试**全是单文件** → 该形态无任何测试。audit
 - **B4 [中]** `src/hir/call_args.py:112-132` `call_actual_dummies` 只做**位置关联**，完全忽略 `call.keyword_args`，也没复用既有权威 `keyword_args.associate_actuals`（该模块 docstring 自述要处理 `dummy=value`）。变体自述"keyword 顺序与 dummy 一致" → 该洞**未被任何测试钉住**。audit
@@ -53,7 +53,7 @@ tdd 整体跑完后，**按本台账逐条生成红测试**（`gap_*` 复现案�
 ### E. 流程
 - **E1 [低]** `bdc6cc11` **混装**两个 stem（`gap_module_use_rename_unresolved` + `gap_defined_operator_dotted_type_bound`）的 src 修复 + 一个变体测试同提交；后者**无以其命名的 fix 提交**。违反 one-commit-one-layer。audit
 - **E2 [低]** `e99b82a1`（gap 提交）夹带 `tests/unit/test_branch_scope.py` + `tests/codegen_check/*.f90`，超出 EDD 规定的 `tests/gap_{stem}*` 范围。audit
-- **E3 [中]｜need_help 的自愈闭环对"过定义案例"只解一半（B1 的流程面）** —— 10:12 流程**自己**抓到了 B1：修复者报 `need_help` → 流程做了三件对的事：**保住 src/ 修复**（`git commit fix: gap_absent_module_derived_type_member — FailType.DIFF`，`619e187a`，6 文件）、派 `repair-test-case` 补修测试基建、**当轮验证**（`repair-test-case finished — src/ fix preserved, verifying in this round`）。**无限循环未发生** ✓。**但**该技能只修 `CMakeLists.txt` 接线、明文禁止改测试语义/源，而 B1 是**过定义**（缺席模块 + `class()` 描述符 ABI + 缺席 kind）⇒ 接线修不了"三个机制叠一个案例"，**该案例是否真能变绿待观察**。**处置方向**：过定义案例入树前拆成单一机制的多个 gap；或给 `repair-test-case` 一个"判定过定义并拆分"的出口。
+- **E3 [更正：中→已消解·但代价真实]** 先前判"潜在无限循环"。实际：11:33 该条目**第 3 次 attempt PASS**，循环**不是无限**、是**每轮 30–60 分钟的慢循环**（08:49→11:33 共 ~3 小时）。流程行为正确：`need_help` → 保住 src/ 修复（`619e187a`）→ `repair-test-case` 修接线 → 验证仍红（对，gap 就该红）→ 重开 → 第 3 轮修成。**但根因是 B1 的"名不副实"**：案例名指向缺席模块，真因是多态描述符，修复者被误导 3 轮。**处置方向**（同 B1）：单一机制案例 + 名字对应真因；过定义案例入树前拆分。
 
 ### 未复测的声明（不当作已证）
 - 各 gap/variant 的"4 配置 PASS"：本轮只读，未独立复跑（`tests/cache/*` 有参考输出 ≠ f2c 侧 PASS）。
@@ -64,3 +64,16 @@ tdd 整体跑完后，**按本台账逐条生成红测试**（`gap_*` 复现案�
 ## 后续轮次
 
 （每轮 tdd 修复合入后追加：`run#N — <stem> — <日期>`，按上面 A–E 分类。）
+
+### run#1 · 第4轮（`gap_absent_module_derived_type_member`，11:33 PASS，3 次 attempt / ~3h）
+
+**正面（本轮质量高，值得记为后续基线）**
+- **根因落在权威层**：`src/parser/parser.py` 把 `CLASS(name)` 直接归一成 `TYPE(name)`，**丢掉了多态**（而 ABI 需要它）。修复改的是那条归一规则本身。✓（读 report）
+- **识别并主动规避代理修法**：report 自述"只键『哑元是 `class(t)`』是**代理**：对 base 成立、对转换后的同伴失败"。这正是审计轴④要防的形态，修复者自己写明了。✓
+- **用反汇编实证 ABI**：gfortran `-S`（`leaq x; movq rax,(rbp-16)`）与 ifort 均显示**同序两字 `{data, type_info}`**；实测传对象地址 = 错值 SIGSEGV。✓
+- **复查并关闭一个回归**：`619e187a`（10:12 那次保住 src/ 的提交）曾致**4 配置全 CPP_BUILD_FAIL**，本轮修复后 8/8 PASS。✓
+- **把过定义拆成单一机制**：新建 `tests/e2e_multi/gap_absent_module_class_descriptor/`（专测描述符 ABI）+ `tests/e2e_multi/gap_absent_module_derived_type_member_variant/`。**这正是 B1/E3 的处置方向，修复者自己做了。** ✓
+
+**本轮新增条目**
+- **F1 [中]｜过定义案例把定位成本转嫁给修复者** —— base 案例名指向"缺席模块"，真因是"多态描述符 ABI"。代价可测：**3 轮 / ~3 小时**。案例应单一机制、名字对应真因。（= B1/E3 的合并结论，写在此处作为本轮唯一教训。）
+- **F2 [待审]** 本轮 fix 有 **19 文件 404 行**（新运行期头 `src/runtime/f2c_class_desc.h`、`src/abi/arg_classes.py`、`src/hir/call_args.py`、`src/hir/call_counts.py`）——**下一个审计周期逐文件审其落点与是否引入平行路线**（尤其 `call_counts.py` 是否为新的 `call_args.py` 平行物）。**未审**。

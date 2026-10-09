@@ -95,7 +95,20 @@ def commit_src(root: Path, entry: todo_v2.Entry, author: str,
         log.action(f"git commit fix: {msg} "
                    f"({len(src_dirty)} file(s))", action=Action.COMMIT)
         return True
-    log.action(f"git commit src/: {out[-200:]}", action=Action.COMMIT)
+    # Loud on purpose.  A commit here is a real `git commit`, so it runs the
+    # repo's pre-commit gate; the agent that wrote this src/ never saw that
+    # gate (nothing in its task book mentions it), so a rejection is a real
+    # defect it can fix — but only if somebody sees it.  Measured on
+    # 016-json-fortran (2026-10-08): the fix was TRUNCATED to the last 200
+    # characters and printed at COMMIT level, so three verified fixes sat
+    # uncommitted for hours and were eventually destroyed by a later
+    # attempt's rollback; one of them had to be redone from scratch.  The
+    # full output is what names the gate and the offending line.
+    log.action(f"git commit src/ FAILED for {entry.id} "
+               f"({len(src_dirty)} file(s)) — src/ left UNCOMMITTED:",
+               action=Action.ERROR)
+    for line in (out or '').splitlines():
+        log.raw(f"      {line}")
     return False
 
 

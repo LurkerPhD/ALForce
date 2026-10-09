@@ -463,6 +463,46 @@ def test_commit_failure_keeps_done(flow_env, monkeypatch):
     assert entries[0].status == 'done'
 
 
+def test_a_refused_commit_reports_the_whole_reason(flow_env, monkeypatch,
+                                                   capsys):
+    """A rejected commit must name its cause, or nobody can fix it.
+
+    The commit is a real ``git commit``, so it runs the repo's pre-commit
+    gate — and the agent that wrote the src/ never saw that gate (its task
+    book does not mention it).  Measured on 016-json-fortran (2026-10-08):
+    the reason was truncated to the last 200 characters and printed at
+    COMMIT level, so gate rejections read as ordinary noise, three verified
+    fixes sat uncommitted for hours, and one had to be redone from scratch
+    after a later rollback destroyed it.
+
+    The gate's output is long, and the actionable part is EARLY — the
+    offending rule and its location — followed by a metrics dump and the
+    boilerplate override hint.  ``out[-200:]`` therefore keeps only the
+    generic "FAILED" tail and drops the file:line that says what to fix.
+    """
+    ctx, root = flow_env
+    _write_report(root, 'gap_demo')
+    (root / 'src' / 'passes' / 'a.py').write_text('fixed')
+
+    detail = 'src/parser/parser.py:1781: B105 hardcoded_password_string'
+    reason = '\n'.join(
+        ['[pre-commit] ruff: ok', '[pre-commit] vulture: ok',
+         detail, '[pre-commit] FAILED: security lint.']
+        + ['[bandit] scanned 51787 lines of code'] * 12
+        + ['[bandit] Total issues (by severity): Low: 1',
+           '[pre-commit] (override with: git commit --no-verify)'])
+
+    from edd import tdd as tdd_mod
+    monkeypatch.setattr(tdd_mod, 'git_commit',
+                        lambda *a, **k: (1, reason))
+    sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
+    assert sig != ABORT                      # contract: still non-fatal
+    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'done'
+    out = capsys.readouterr().out
+    assert detail in out, out                # what to fix, not just "FAILED"
+    assert 'UNCOMMITTED' in out, out
+
+
 def test_unit_kind_dispatch(flow_env):
     ctx, root = flow_env
     # replace the entry kind with unit

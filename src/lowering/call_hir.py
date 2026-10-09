@@ -29,7 +29,9 @@ from src.hir.nodes import (
 from src.hir.bindings import bound_target
 from src.hir.keyword_args import associate_actuals
 from src.lowering.expr_hir import (lower_expr, LowerContext, resolve_rename,
-                                   module_proc_owner, _type_bound_binding)
+                                   module_proc_owner, _type_bound_binding,
+                                   _is_array_value_expr,
+                                   _array_value_descriptor)
 from src.abi.call_lowering import wrap_call_arg
 from src.abi.calling import needs_hidden_char_len, param_void_ptr_name
 from src.abi.names import F2C_INTEGER_CTOR, default_int_type_name
@@ -293,12 +295,38 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             callee_dummy_assumed_shape = (
                 isinstance(_hp.cpp_type, _CppArrType)
                 and _hp.cpp_type.is_assumed_shape)
+        # An ARRAY-VALUED actual (constructor / implied-DO) is not a NAME, so
+        # the gate above never saw it: it had no storage to forward and fell
+        # through to the array arm's ``f2c_arg``, which handed the callee the
+        # address of the initializer list's own temporary — a value with the
+        # right bytes and no descriptor shape.  The dummy decides the ABI, so
+        # ask it for such an actual too; the temporary is materialized below.
+        _array_value = _is_array_value_expr(ea)
+        if _array_value and callee_params and i < len(callee_params):
+            _hp = callee_params[i]
+            callee_dummy_assumed_shape = (
+                isinstance(_hp.cpp_type, _CppArrType)
+                and _hp.cpp_type.is_assumed_shape)
         # The flags above only mean anything for a dummy whose cpp_type IS
         # an assumed-shape CppArrayType, so state that once for the branch
         # body below (which reads its element type / extents / bounds).
         _hp_dims = (_hp.cpp_type if callee_dummy_assumed_shape
                     and isinstance(_hp.cpp_type, _CppArrType) else None)
-        if callee_dummy_assumed_shape:
+        if callee_dummy_assumed_shape and _array_value:
+            _vdesc = _array_value_descriptor(ea, arg_expr, _hp_dims,
+                                             ctx, extra_stmts)
+            if _vdesc is not None:
+                call_args.append(_vdesc)
+                n_present_visible += 1
+                continue
+            # NOT handled (a rank != 1 dummy, or an element type this build
+            # cannot name) — and it must NOT fall through to the branch below,
+            # which builds the descriptor from ``ea.name``: an array-valued
+            # actual has no name, so its extents would come out as the
+            # nameless ``static_cast<ptrdiff_t>(.extent(0))``.  The generic
+            # array arm wraps it instead, which is the behaviour before the
+            # array-valued case existed at all.
+        elif callee_dummy_assumed_shape:
             from src.type_mapping import fortran_descriptor_type_name
             from src.abi.types import type_to_string as _tts
             assert _hp_dims is not None

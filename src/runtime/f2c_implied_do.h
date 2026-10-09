@@ -176,4 +176,24 @@ inline implied_do_ref<T> ido_ref(int start, int end, T& var) {
 
 template<typename T> inline constexpr bool is_implied_do_v = is_implied_do<T>::value;
 
+// ── An implied-DO as an ARRAY VALUE ───────────────────────────
+//
+// An implied-DO inside an array constructor (``(/ (i*i, i=1,n) /)``, F2018
+// R771) denotes an ARRAY, and an array-valued ACTUAL argument is associated
+// with an array dummy through a temporary (F2018 15.5.5.2).  ``arr`` already
+// IS that temporary — it takes an implied-DO through its own
+// ``operator=(const implied_do<Func>&)`` — but that is an ASSIGNMENT: it needs
+// a destination declared first, which is exactly what a call argument does not
+// have.  ``to_array`` is the expression form of the same materialization; its
+// DEFINITION lives in fortran_descriptor.h, where ``arr`` is complete, and
+// walks the generator through the same ``for_each`` the assignment form uses,
+// so the two agree — in particular on the direction a descending
+// ``I=5,1,-1`` walks.  Declared here because this header owns the implied-DO
+// vocabulary and is visible before ``arr`` exists.
+template<typename T, int N> struct arr;
+
+template<typename Func>
+inline arr<typename implied_do<Func>::value_type, 1>
+to_array(const implied_do<Func>& ido);
+
 } // namespace f2c

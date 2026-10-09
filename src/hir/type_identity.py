@@ -28,14 +28,23 @@ halves, and both are answered here so no matcher answers them differently:
   erroneous intrinsic path ran instead: ``C // 'abc'`` emitted
   ``c + std::string("abc")``.
 
-Both helpers are pure functions over an HIR/type node plus the build's flag
+* **What type does an array CONSTRUCTOR have?**  ``array_value_cpp_type``.
+  ``[1,2,3]`` and ``(/ (i, i=1,3) /)`` are ARRAY expressions (F2018 R769 /
+  R771), so their type is an ARRAY of their elements' type — the one rule
+  ``ExprTypeResolutionPass`` records on the node, shared so a consumer that
+  must ask the same question asks it once.  Answering the ELEMENT type
+  instead (the historical bug) typed a rank-1 actual as a scalar, so a
+  generic binding's rank-distinguished specifics silently stopped matching
+  and the reference stayed untyped -> H008 (``gap_generic_array_constructor_actual``).
+
+These helpers are pure functions over an HIR/type node plus the build's flag
 widths; they live in ``src/hir/`` (the ``params.py`` / ``array_use.py``
 precedent) so the passes that ask these questions import one answer instead
 of each re-deriving it.
 """
 
 from __future__ import annotations
-from typing import Optional
+from typing import Callable, List, Optional, Tuple
 
 from src.cpp_ir.cpp_types import (CppType, CppArrayType, CppFundamentalType,
                                   CppPointerType, CppStringType)
@@ -43,7 +52,9 @@ from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
                            F2C_DOUBLE_CTOR, F2C_LOGICAL_CTOR,
                            complex_ctor_name)
 from src.type_mapping import int_type_name, double_precision_size
-from src.hir.nodes import HirLiteral
+from src.cpp_ir.cpp_types import is_scalar_descriptor_type
+from src.hir.owning import descriptor_element_type
+from src.hir.nodes import HirExpr, HirLiteral, HirArrayConstructor, HirImpliedDo
 
 
 def literal_cpp_type(expr: HirLiteral, int_width: int = 4,
@@ -111,6 +122,104 @@ def _character_literal_payload(expr: HirLiteral) -> str:
     # Not a quoted literal — the value is already the text (a
     # caller-rendered payload), the historical behavior.
     return str(getattr(expr, 'value', '') or '') if payload is None else payload
+
+
+def array_value_cpp_type(expr: HirExpr,
+                         resolve: Callable[..., Optional[CppType]],
+                         ) -> Optional[CppType]:
+    """The C++ type of an ARRAY-VALUED expression: a constructor or implied-DO.
+
+    ``[1,2,3]`` (F2018 R769) and ``(/ (i, i=1,3) /)`` (R771) denote ARRAYS,
+    so their type is an ARRAY whose element type is the type of their
+    ac-values — never the element type itself.  An array and its element are
+    different Fortran types (F2018 15.5.2.4 p2 excludes only the
+    POINTER/ALLOCATABLE attributes, not the RANK), so a rank-1 actual spelled
+    as a constructor must carry the same identity as a rank-1 dummy
+    (``integer, dimension(:)``), or the generic binding whose specifics differ
+    by rank stops matching and the reference stays untyped -> H008
+    (``gap_generic_array_constructor_actual``).
+
+    ``resolve`` answers the type of one ac-value expression — the caller's own
+    expression-type accessor.  An ac-value may itself be an ARRAY-VALUED
+    expression, and then the rank it CONTRIBUTES is its own rank, not one:
+    an ``ac-implied-do`` (R771) is not a value of its own — it stands for the
+    values its body produces, so ``(/ (i*i, i=1,3) /)`` contributes rank 0 and
+    the constructor is rank 1, while a nested ``[[1,2],[3,4]]`` contributes
+    rank 1 and is rank 2 (C7110: every ac-value of a rank-n constructor has
+    rank n-1).  That is what the recursion through this same function
+    measures.
+
+    ``None`` when no ac-value's type can be named — "cannot resolve", which a
+    caller must never read as "matches" (an empty constructor is the H008
+    gate's own documented exemption, not this function's business).
+    """
+    if isinstance(expr, HirArrayConstructor):
+        items: List[Optional[HirExpr]] = list(expr.elements or [])
+    elif isinstance(expr, HirImpliedDo):
+        items = list(expr.body or [])
+    else:
+        return None
+    for item in items:
+        elem, contributed = _ac_value_type_and_rank(item, resolve)
+        if elem is None:
+            continue
+        return CppArrayType(element_type=elem,
+                            extents=["0"] * (contributed + 1),
+                            is_assumed_shape=True)
+    return None
+
+
+def _ac_value_type_and_rank(expr: Optional[HirExpr],
+                            resolve: Callable[..., Optional[CppType]],
+                            ) -> Tuple[Optional[CppType], int]:
+    """``(element type, rank)`` ONE array-constructor ac-value contributes.
+
+    The rank an ac-value contributes is the rank of the values it STANDS FOR,
+    which is what makes the constructor's own rank ``1 + that`` (F2018 R769,
+    C7110):
+
+    * a scalar value contributes rank 0;
+    * a nested CONSTRUCTOR (``[[1,2],[3,4]]``) is ONE array value, so it
+      contributes its own rank (1) and the outer constructor is rank 2;
+    * an ac-IMPLIED-DO (``(/ (i*i, i=1,3) /)``, R771) is not a value at all —
+      it stands for the SEQUENCE its body produces, so the rank it
+      contributes is the rank of ONE body value.  A scalar body contributes
+      0 and the constructor is rank 1; treating the implied-do as an array
+      value of its own would make it 2 and silently mis-dispatch a generic
+      whose specifics differ by rank.
+
+    ``(None, 0)`` for an ac-value whose type this build cannot name — the
+    caller reads that as "this one does not answer", never as rank 0 of an
+    unknown type (the two are told apart by the element being None, which
+    ``cpp_type_identity`` also refuses to compare).
+    """
+    if expr is None:
+        return None, 0
+    if isinstance(expr, HirImpliedDo):
+        for item in expr.body or []:
+            t, r = _ac_value_type_and_rank(item, resolve)
+            if t is not None:
+                return t, r
+        return None, 0
+    if isinstance(expr, HirArrayConstructor):
+        t = array_value_cpp_type(expr, resolve)
+        if isinstance(t, CppArrayType):
+            return t.element_type, len(t.extents)
+        return None, 0
+    t = resolve(expr)
+    if t is None or cpp_type_identity(t) is None:
+        return None, 0
+    if is_scalar_descriptor_type(t):
+        # A POINTER / ALLOCATABLE element is not a different TYPE for this
+        # question (F2018 15.5.2.4) — the same unwrap ``_ident`` applies to
+        # the two sides of the association.
+        t = descriptor_element_type(t)
+    if isinstance(t, CppArrayType):
+        # An ARRAY ac-value (``[a, b]``, or a whole array variable) is one
+        # value of its own rank — unlike an implied-do, which the branch
+        # above already handled by looking THROUGH it to its body.
+        return t.element_type, len(t.extents)
+    return t, 0
 
 
 # The identity of every CHARACTER type.  A Fortran CHARACTER dummy accepts a

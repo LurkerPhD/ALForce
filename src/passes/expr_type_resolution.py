@@ -41,7 +41,7 @@ from src.hir.nodes import (
 from src.hir.params import collect_unit_param_decls
 from src.hir.bindings import build_struct_bindings, select_generic_target
 from src.hir.call_args import call_actual_dummies, dummy_is_procedure
-from src.hir.type_identity import literal_cpp_type
+from src.hir.type_identity import literal_cpp_type, array_value_cpp_type
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
     CppNamedType, CppTemplateType, is_void_cpp_type,
@@ -578,9 +578,9 @@ class ExprTypeResolutionPass(Pass):
         if isinstance(expr, HirMemberAccess):
             return self._member_type(expr)
         if isinstance(expr, HirImpliedDo):
-            return self._first_element_type(expr.body)
+            return array_value_cpp_type(expr, self._resolve)
         if isinstance(expr, HirArrayConstructor):
-            return self._first_element_type(expr.elements)
+            return array_value_cpp_type(expr, self._resolve)
         return None
 
     def _symbol(self, name: str) -> Optional[HirSymbol]:
@@ -1279,14 +1279,6 @@ class ExprTypeResolutionPass(Pass):
             # (Fortran ``name(expr)`` ambiguity).  Its element type carries
             # the struct name.
             return _struct_of(self._symbol_type(target.name))
-        return None
-
-    def _first_element_type(self, exprs: List[Optional[HirExpr]]
-                            ) -> Optional[CppType]:
-        for e in exprs or []:
-            t = self._resolve(e)
-            if t is not None:
-                return t
         return None
 
     def _resolve(self, expr: Optional[HirExpr]) -> Optional[CppType]:

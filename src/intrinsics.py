@@ -397,6 +397,12 @@ FORTRAN_INTRINSIC_TO_C = {
     "VERIFY":      "f2c::verify",
     "IDO":         "f2c::ido",
     "IDO_REF":     "f2c::ido_ref",
+    # An implied-DO used as an array VALUE (an array-valued actual argument,
+    # F2018 15.5.5.2) has to become storage before it can cross the ABI; the
+    # runtime helper that does so is the expression form of
+    # ``arr::operator=(implied_do)``.  Registered here beside the ido
+    # construct it consumes, so lowering never spells a runtime name.
+    "TO_ARRAY":    "f2c::to_array",
     "VECTOR_SUBSCRIPT": "f2c::vector_subscript",
     "RAW_ARRAY_SLICE": "f2c::raw_array_slice",
     "RAW_ARRAY_SLICE_WRITE": "f2c::raw_array_slice_write",

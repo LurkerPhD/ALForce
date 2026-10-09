@@ -3666,6 +3666,25 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
                 class_descriptor_arg(arg_expr, ctx.int_width, ctx.real_width))
         elif is_stmt_func:
             args_with_len.append(arg_expr)
+        elif _is_array_value_expr(ea):
+            # An ARRAY-VALUED actual (constructor / implied-DO): Fortran
+            # associates it with the dummy through a TEMPORARY (F2018
+            # 15.5.5.2), so the temporary is materialized and described to
+            # the callee exactly as a named array is.  This branch must come
+            # before the ``hasattr(ea, 'name')`` one: the constructor node
+            # carries no ``name``, so that branch never saw it and the value
+            # fell through to the ``f2c_arg`` default, which handed the callee
+            # the ADDRESS OF THE INITIALIZER LIST's temporary.
+            _cp = _get_callee_param(i)
+            _vdesc = _array_value_descriptor(
+                ea, arg_expr, _cp.cpp_type if _cp is not None else None,
+                ctx, None)
+            if _vdesc is not None:
+                args_with_len.append(_vdesc)
+            else:
+                args_with_len.append(CppF2CArg(
+                    inner=arg_expr, int_width=ctx.int_width,
+                    real_width=ctx.real_width))
         elif hasattr(ea, 'name'):
             a_gs = gs.get(ea.name.lower())
             # Assumed-shape callee dummy → descriptor pointer (the unified
@@ -3784,6 +3803,165 @@ def _is_char_descriptor_expr(ea: Any, gs: ScopedSymbolTable) -> bool:
         sym = gs.get(name.lower()) if name else None
         t = getattr(sym, 'cpp_type', None) if sym else None
     return isinstance(t, CppStringType) and t.deferred and t.allocatable
+
+def _is_array_value_expr(ea: Any) -> bool:
+    """True when *ea* is an ARRAY-VALUED expression, not an array OBJECT.
+
+    A constructor (``[1,2,3]`` / ``(/ ... /)`` — F2018 R769) and an implied-DO
+    (R771) denote an array VALUE: they own no storage a callee could be handed,
+    which is why Fortran associates such an actual with an array dummy through
+    a TEMPORARY (F2018 15.5.5.2).  Every other array-shaped actual — a name, a
+    section, an expression over arrays — lowers to something with storage of
+    its own and is passed in place.
+    """
+    from src.hir.nodes import (HirArrayConstructor as _HAC,
+                               HirImpliedDo as _HID)
+    return isinstance(ea, (_HAC, _HID))
+
+
+def _emit_lowering_decl(name: str, cpp_type: CppType,
+                        init_expr: Optional[CppExpression],
+                        ctx: Optional[LowerContext],
+                        extra_stmts: Optional[list]) -> None:
+    """Declare one lowering temporary ahead of the statement being lowered.
+
+    The two call forms accumulate preludes differently — the STATEMENT form
+    (``call_hir``) collects them in ``extra_stmts``, emitted just before the
+    call; the EXPRESSION form has no statement of its own and registers them
+    on the body lowerer's pending list (``pending_char_ret``), flushed before
+    the enclosing statement.  Both call forms of the array-valued actual below
+    go through here, so the two cannot declare the same temporary differently.
+    """
+    if extra_stmts is not None:
+        from src.cpp_ir.nodes import CppVarDecl
+        extra_stmts.append(CppVarDecl(name=name, type=cpp_type,
+                                      init_expr=init_expr))
+        return
+    assert ctx is not None
+    ctx.pending_char_ret.append((name, cpp_type, None, init_expr))
+
+
+def _array_value_materializer(ea: Any, elem_name: str, value_expr: CppExpression,
+                              ctx: LowerContext,
+                              extra_stmts: Optional[list]
+                              ) -> Optional[CppVariableRef]:
+    """Declare the ARRAY a rank-1 array-valued actual is materialized into.
+
+    ``f2c::arr`` IS the Fortran temporary such an actual is associated
+    through (F2018 15.5.5.2), and each spelling of an array value already has
+    its exact counterpart on that container:
+
+    * a CONSTRUCTOR (``[1,2,3]`` / ``(/ 1,2,3 /)``) lowers to the element
+      list, which is ``arr``'s own ``initializer_list`` constructor
+      (``_lower_array_constructor``) — the container is built directly;
+    * an IMPLIED-DO (``(/ (i*i, i=1,n) /)``, R771) lowers to the ``f2c::ido``
+      generator, which holds no storage — ``f2c::to_array`` walks it into one
+      through the same body ``arr::operator=(implied_do)`` uses, so the two
+      spellings share one walk and one container.
+
+    The container is DECLARED here and returned by reference, so every caller
+    reaches it the same way and none has to know which spelling produced it.
+
+    ``None`` when there is no such container: a mixed ac-value-list
+    (``[1, 2, (j, j=1,3)]``) has no ``arr`` initializer-list spelling at all —
+    a generator is not an element, so the brace form does not compile.  The
+    caller keeps its existing treatment; a lowerer must never silently emit an
+    approximation of a value it cannot represent (§6: evidence over
+    plausibility).
+    """
+    from src.hir.nodes import (HirArrayConstructor as _HAC,
+                               HirImpliedDo as _HID)
+    from src.type_mapping import arr_type_name
+    _is_ido = isinstance(ea, _HID)
+    if isinstance(ea, _HAC):
+        elems = list(ea.elements or [])
+        if len(elems) == 1 and isinstance(elems[0], _HID):
+            _is_ido = True
+        elif any(isinstance(e, _HID) for e in elems):
+            return None
+    ctx.char_ret_temp_counter += 1
+    _name = f"_f2c_arr_{ctx.char_ret_temp_counter}"
+    _emit_lowering_decl(
+        _name,
+        CppFundamentalType(arr_type_name(elem_name, 1, omit_rank=True), 0),
+        CppFunctionCall(name=_rn("to_array"), args=[value_expr])
+        if _is_ido else value_expr,
+        ctx, extra_stmts)
+    return CppVariableRef(name=_name)
+
+
+def _array_value_descriptor(ea: Any, value_expr: CppExpression,
+                            dummy_type: Optional[CppType],
+                            ctx: Optional[LowerContext],
+                            extra_stmts: Optional[list]
+                            ) -> Optional[CppExpression]:
+    """``&descriptor`` for an ASSUMED-SHAPE dummy bound to an array VALUE.
+
+    An array-valued actual — a constructor / implied-DO — has no storage of
+    its own, so Fortran associates it with an array dummy through a TEMPORARY
+    (F2018 15.5.5.2).  That temporary is exactly what ``f2c::arr`` already is:
+    the constructor's own element list is its ``initializer_list`` constructor
+    (``_lower_array_constructor``) and ``f2c::to_array`` walks an implied-DO
+    into one, so materializing the value needs no new representation — only
+    the descriptor every other array actual is passed through.  The shape is
+    read off the DUMMY's declared type, the same source the named-variable
+    path reads its ranks and lower bounds from, so the two cannot disagree.
+
+    ``None`` unless the dummy's element type and rank are both known, the
+    actual is rank 1 (the shape ``f2c::arr<T>`` materializes — a rank-n
+    constructor is the nested C7110 form, which this conversion does not
+    build), and a temporary can be registered.  ``None`` leaves the caller's
+    existing wrapping in place rather than inventing a layout.
+    """
+    from src.type_mapping import arr_type_name, fortran_descriptor_type_name
+    from src.abi.types import type_to_string as _tts
+    if not (isinstance(dummy_type, _CAT) and dummy_type.is_assumed_shape
+            and dummy_type.extents and dummy_type.element_type is not None):
+        return None
+    rank = len(dummy_type.extents)
+    if rank != 1 or ctx is None:
+        return None
+    if isinstance(dummy_type.element_type, CppStringType):
+        # A CHARACTER dummy is characterized by an ELEMENT LENGTH the
+        # constructor's own literals do not carry as a type — an
+        # assumed-length ``character(len=*) :: v(:)`` records element
+        # ``fstring<0>``, so materializing through the dummy's element type
+        # would build a zero-span container and pass a hidden length of 0
+        # (measured: ``LEN(v(1))`` printed 0 where gfortran prints 3).
+        # Not handled here; the generic array arm wraps the actual instead,
+        # which is the behaviour before this case existed.
+        return None
+    elem_name = _tts(dummy_type.element_type)
+    desc_name = fortran_descriptor_type_name(elem_name, rank)
+    # Materialize FIRST: the container's declaration must precede this
+    # statement's.  ``None`` means the value has no rank-1 container spelling
+    # (a mixed ac-value-list) — the caller's existing treatment applies, and
+    # nothing is declared for it here.
+    _val = _array_value_materializer(ea, elem_name, value_expr, ctx,
+                                     extra_stmts)
+    if _val is None:
+        return None
+    # The DUMMY's declared lower bounds, exactly as the named-variable paths
+    # pass them (``_hp_dims.lower_bounds or ["1"] * _rank``): the callee
+    # indexes its dummy as ``data[offset + Σ(idx − lb)·stride]``, so a
+    # descriptor carrying the TEMPORARY's 1-based bounds would shift every
+    # element of a ``v(0:)`` dummy.
+    _lbs = dummy_type.lower_bounds or ["1"] * rank
+    _lb_str = ", ".join(f"static_cast<ptrdiff_t>({lb})" for lb in _lbs)
+    ctx.char_ret_temp_counter += 1
+    _dname = f"_f2c_desc_{ctx.char_ret_temp_counter}"
+    _emit_lowering_decl(
+        _dname, CppFundamentalType(desc_name, 0),
+        CppFunctionCall(
+            name=desc_name + "::from_contiguous",
+            args=[CppDataRef(inner=_val),
+                  CppLiteral(value="{static_cast<ptrdiff_t>("
+                                   + _val.render(lambda t: _tts(t))
+                                   + ".extent(0))}"),
+                  CppLiteral(value="{" + _lb_str + "}")]),
+        ctx, extra_stmts)
+    return CppAddrOf(inner=CppVariableRef(name=_dname))
+
 
 def _collect_assumed_shape_dims(a: Any, i: int,
                                 _get_callee_param: Callable[[int], Optional[Any]],

@@ -39,13 +39,18 @@
 // the two implementations drift loudly on purpose, never silently.
 // ═══════════════════════════════════════════════════════════════
 #pragma once
+#include <algorithm>
 #include <cstddef>
 #include <cstdlib>
+#include <limits>
 #include <new>
 #include <type_traits>
+#include <vector>
 // slice() returns f2c::arr<T,1> views for arithmetic expressions — the
 // unified array type must be visible before the descriptor header is used.
 #include "array_v2.h"
+
+#include "f2c_implied_do.h"
 
 namespace f2c {
 
@@ -1176,6 +1181,124 @@ template<typename R = f2c_i4, typename T, int Rank>
 inline R size(const fortran_array<T, Rank>& a, int dim = 0) {
     return dim > 0 ? static_cast<R>(a._extent(dim - 1))
                    : static_cast<R>(a.size());
+}
+
+// ── The rank-1 array-KIND intrinsics over a native array descriptor ──
+// Mirrors of the ``array_like_rank1`` family in array_intrinsics_v2.h — SUM /
+// PRODUCT / MAXVAL / MINVAL / MAXLOC / MINLOC / DOT_PRODUCT (audit 3.14/3.14a:
+// mirror every operation on BOTH array types).
+//
+// These are what make such an intrinsic work on an ASSUMED-SHAPE dummy at
+// all.  A ``v(:)`` dummy binds as this descriptor, so
+//
+//     INTEGER, INTENT(IN) :: v(:)
+//     s = SUM(v)
+//
+// emits ``f2c::sum(v)`` — and no overload accepted ``fortran_array``, whose
+// element pointer is ``base()`` (``data()`` cannot be mirrored: the gfortran
+// layout already has a ``data`` FIELD) and whose element count is ``size()``
+// rather than the ``capacity()`` the v2 accept asks for.  The omission was
+// invisible only because every such intrinsic was reached through a NAME the
+// caller declared itself, which is always an ``f2c::arr``; an array-VALUED
+// actual, which Fortran associates with an assumed-shape dummy through a
+// temporary (F2018 15.5.5.2), is the first shape to reach the DESCRIPTOR side.
+//
+// Each body mirrors its v2 counterpart element for element, in the same
+// column-major linear order (so the two cannot disagree on the semantics they
+// share), and reads the element count from ``size()`` exactly as the v2
+// counterparts read ``capacity()``.
+template <typename T, int Rank>
+inline T sum(const fortran_array<T, Rank>& a) {
+    T s = T(0);
+    const T* d = a.base();
+    for (ptrdiff_t i = 0; i < a.size(); ++i) s += d[i];
+    return s;
+}
+
+template <typename T, int Rank>
+inline T product(const fortran_array<T, Rank>& a) {
+    T p = T(1);
+    const T* d = a.base();
+    for (ptrdiff_t i = 0; i < a.size(); ++i) p *= d[i];
+    return p;
+}
+
+template <typename T, int Rank>
+inline T maxval(const fortran_array<T, Rank>& a) {
+    // Empty array: the negative number of largest magnitude, spelled the way
+    // the v2 counterpart spells it (``-numeric_limits<T>::max()``) rather
+    // than ``lowest()`` — the two differ by one for the signed integers, and
+    // two mirrors of one operation must not disagree on the edge case.
+    const T* d = a.base();
+    if (a.size() <= 0) return static_cast<T>(-std::numeric_limits<T>::max());
+    T m = d[0];
+    for (ptrdiff_t i = 1; i < a.size(); ++i) if (d[i] > m) m = d[i];
+    return m;
+}
+
+template <typename T, int Rank>
+inline T minval(const fortran_array<T, Rank>& a) {
+    const T* d = a.base();
+    if (a.size() <= 0) return static_cast<T>(std::numeric_limits<T>::max());
+    T m = d[0];
+    for (ptrdiff_t i = 1; i < a.size(); ++i) if (d[i] < m) m = d[i];
+    return m;
+}
+
+// MAXLOC / MINLOC carry ``dim`` for the same reason their v2 counterparts do:
+// the lowering emits ``MAXLOC(WORK(l:u), 1)`` positionally, so without the
+// parameter the call does not compile.  For a rank-1 array the one dimension
+// IS the one DIM selects, so it is accepted and ignored.
+template <typename R = f2c_i4, typename T, int Rank>
+inline R maxloc(const fortran_array<T, Rank>& a, int dim = 0) {
+    (void)dim;
+    const T* d = a.base();
+    int idx = 0;
+    for (ptrdiff_t i = 1; i < a.size(); ++i) if (d[i] > d[idx]) idx = (int)i;
+    return static_cast<R>(idx + 1);
+}
+
+template <typename R = f2c_i4, typename T, int Rank>
+inline R minloc(const fortran_array<T, Rank>& a, int dim = 0) {
+    (void)dim;
+    const T* d = a.base();
+    int idx = 0;
+    for (ptrdiff_t i = 1; i < a.size(); ++i) if (d[i] < d[idx]) idx = (int)i;
+    return static_cast<R>(idx + 1);
+}
+
+template <typename T, int Rank>
+inline T dot_product(const fortran_array<T, Rank>& a,
+                     const fortran_array<T, Rank>& b) {
+    const T* x = a.base();
+    const T* y = b.base();
+    const ptrdiff_t n = a.size() < b.size() ? a.size() : b.size();
+    T s = T(0);
+    for (ptrdiff_t i = 0; i < n; ++i) s += x[i] * y[i];
+    return s;
+}
+
+// ── An implied-DO as an ARRAY VALUE ─────────────────────────────
+// The counterpart, for the ASSUMED-SHAPE ABI, of ``arr::operator=(implied_do)``
+// in array_v2.h.  ``operator=`` needs a destination whose shape is already
+// known; a call argument has none, and the flattened length of a generator
+// (nested implied-DOs and tuple bodies included) is not known before walking
+// it.  So the walk happens ONCE — through the same ``for_each`` every other
+// consumer uses, so a descending ``I=5,1,-1`` fills in the same order — and
+// the result is handed to ``arr``, the container the constructor spelling of
+// an array value is also materialized into.
+//
+// Walking once is not an optimization: an ac-value may call a function, and a
+// second pass to count would invoke it twice where Fortran invokes it once.
+template <typename Func>
+inline arr<typename implied_do<Func>::value_type, 1>
+to_array(const implied_do<Func>& ido) {
+    using T = typename implied_do<Func>::value_type;
+    std::vector<T> buf;
+    ido.for_each([&](auto&& v) { buf.push_back(static_cast<T>(v)); });
+    arr<T, 1> r(static_cast<int>(buf.size()));
+    std::copy(buf.begin(), buf.end(), r.data());
+    return r;
 }
 
 // ── LEN intrinsic for a native-Fortran CHARACTER array descriptor ──

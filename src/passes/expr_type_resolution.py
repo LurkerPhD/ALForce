@@ -36,9 +36,11 @@ from src.hir.nodes import (
     HirExpr, HirLiteral, HirVariable, HirArrayRef, HirSubstringRef,
     HirBinaryOp, HirUnaryOp, HirFunctionCall, HirMemberAccess,
     HirImpliedDo, HirArrayConstructor, HirUnit, HirSymbol, HirCall,
+    HirStmt, CONSTRUCT_BODY_ATTRS,
 )
 from src.hir.params import collect_unit_param_decls
 from src.hir.bindings import build_struct_bindings, select_generic_target
+from src.hir.call_args import call_actual_dummies, dummy_is_procedure
 from src.hir.type_identity import literal_cpp_type
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
@@ -172,7 +174,14 @@ class ExprTypeResolutionPass(Pass):
                           "struct_defs", "external_module_use",
                           "external_struct_defs", "interface_map",
                           "module_rename_map"}
-    produces: Set[str] = {"hir_units"}
+    # ``implicit_types`` is also WRITTEN: a name this pass proves to be a
+    # procedure designator is retracted from the bucket ImplicitResolverPass
+    # minted it in (in-place mutation IS writing — AGENTS.md pass metadata).
+    produces: Set[str] = {"hir_units", "implicit_types"}
+
+    # The scope key to restore once ``_drop_procedure_actuals`` has visited
+    # other units' scopes.  Set per unit in ``_resolve_unit``.
+    _key_before_drop: Any = None
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self.prepare(ctx)
@@ -270,12 +279,146 @@ class ExprTypeResolutionPass(Pass):
     def _resolve_unit(self, hu: HirUnit, host_name: Optional[str] = None) -> None:
         self.enter_unit(hu, host_name=host_name)
         try:
+            # The retraction visits other units' scopes and restores this
+            # one on the way out, so the walk below still runs inside *hu*.
+            self._key_before_drop = self._ctx.global_symbols.current_unit_key()
+            self._drop_procedure_actuals(hu)
             for stmt in hu.body:
                 self._walk(stmt)
         finally:
             self.leave_unit()
         for child in getattr(hu, 'contains', []):
             self._resolve_unit(child, host_name=hu.name.lower())
+
+    def _drop_procedure_actuals(self, hu: HirUnit) -> None:
+        """Discard implicit locals that are really PROCEDURE designators.
+
+        An actual written as a bare NAME at a dummy declared
+        ``procedure(iface)`` denotes the procedure itself (F2018 15.5.2.4;
+        ``src/hir/call_args.py``), so the name is not a variable of this unit
+        — Fortran requires a unit that wants a variable of that name to
+        declare one, and gfortran rejects the call outright when it does
+        (``Invalid procedure argument``).  ``ImplicitResolverPass`` (pass 6)
+        cannot know this: it runs before the callee signatures exist, so it
+        minted an implicit local for the name, and a unit-local symbol WINS
+        the per-unit lookup — every reader of the reference then saw the
+        local and could no longer recognize a procedure.
+
+        Measured: the module procedure ``my_cb`` forwarded as
+        ``call h%put('abc', my_cb)`` was minted ``f2c_i4``; the generic
+        dispatch this actual discriminates matched no specific and the whole
+        reference stayed untyped -> H008
+        (``gap_generic_dispatch_nonvalue_actual``).
+
+        The implicit-local decision is CORRECTED at both of its products:
+        the unit-scope SYMBOL is retracted (so a reference resolves to the
+        procedure the name actually denotes) and the name is dropped from
+        ``ctx.implicit_types`` (so no consumer declares it as a variable in
+        the generated body).
+
+        Only names ``ImplicitResolverPass`` actually MINTED are touched, and
+        membership of its ``implicit_types`` bucket is exactly that test: a
+        name the unit declares — a ``procedure(iface)`` DUMMY is a declared
+        parameter — was never minted, so it is left alone (retracting it
+        would erase a real declaration and the H007 gate would then report
+        the reference as resolving to nothing).
+        """
+        found = self._procedure_actual_names(hu)
+        declared = self._declared_names(hu)
+        gs = self._ctx.global_symbols
+        for file_id, unit_name in self._units_in(hu):
+            bucket = (self._ctx.implicit_types or {}).get(
+                (file_id, unit_name)) or {}
+            gs.set_current_unit(unit_name, file_id=file_id or "")
+            for vname in found:
+                # ``bucket`` membership is the authority for "the implicit
+                # rule MINTED this one", and ``declared`` for "the unit
+                # declares it after all" — a ``procedure(iface)`` DUMMY is a
+                # declared parameter, and so is an EXTERNAL one the minting
+                # walk's own ``declared`` set misses.  Retracting a real
+                # declaration would leave the reference resolving to nothing
+                # and the H007 gate would report it.
+                if vname in bucket and vname not in declared:
+                    gs.retract_current(vname)
+                    bucket.pop(vname, None)
+        gs.set_current_unit_key(self._key_before_drop)
+
+    @staticmethod
+    def _declared_names(hu: HirUnit) -> Set[str]:
+        """Names *hu* declares itself — its dummies and its EXTERNAL names."""
+        names = {p.name.lower() for p in getattr(hu, 'params', []) or []
+                 if getattr(p, 'name', '')}
+        for stmt in hu.body:
+            if getattr(stmt, 'var_type', '') == "EXTERNAL":
+                for sym in getattr(stmt, 'variables', []) or []:
+                    if getattr(sym, 'name', ''):
+                        names.add(sym.name.lower())
+        return names
+
+    def _procedure_actual_names(self, hu: HirUnit) -> Set[str]:
+        """Bare names *hu* writes where its callee declares a PROCEDURE dummy.
+
+        A name is reported whether or not this unit also uses it elsewhere:
+        the unit declares a variable of the name if it does, so no flag was
+        ever due, and a name only declared for the designator's sake is
+        exactly what the implicit rule should not have typed.
+        """
+        found: Set[str] = set()
+        for call in self._calls_in(hu.body):
+            for a, dummies in zip(
+                    getattr(call, 'args', None) or [],
+                    call_actual_dummies(call, self._ctx.callee_signatures,
+                                        self._struct_bindings)):
+                expr = getattr(a, 'expr', a)
+                name = getattr(expr, 'name', '') or ''
+                if name and any(dummy_is_procedure(d) for d in dummies):
+                    found.add(name.lower())
+        return found
+
+    @staticmethod
+    def _calls_in(body: List[HirStmt]) -> List[Any]:
+        """Every ``HirCall`` / ``HirFunctionCall`` reachable from *body*.
+
+        Walked through the shared ``CONSTRUCT_BODY_ATTRS`` and
+        ``hir_expr_positions`` authorities, so a call nested at any depth (a
+        condition, a CASE selector, an array subscript, an I/O list) is
+        reached — never a hand-spelled attribute list.
+        """
+        from src.hir.nodes import HirCall, HirFunctionCall, hir_expr_positions
+        out: List[Any] = []
+
+        def _walk(node: Any) -> None:
+            if isinstance(node, (HirCall, HirFunctionCall)):
+                out.append(node)
+            if isinstance(node, HirStmt):
+                for _child in hir_expr_positions(node):
+                    _walk(_child)
+                for _attr in CONSTRUCT_BODY_ATTRS:
+                    _block = getattr(node, _attr, None)
+                    if isinstance(_block, list):
+                        for _s in _block:
+                            _walk(_s)
+            elif dataclasses.is_dataclass(node):
+                for _f in dataclasses.fields(node):
+                    _v = getattr(node, _f.name)
+                    if isinstance(_v, list):
+                        for _x in _v:
+                            if dataclasses.is_dataclass(_x):
+                                _walk(_x)
+                    elif dataclasses.is_dataclass(_v):
+                        _walk(_v)
+
+        for _stmt in body:
+            _walk(_stmt)
+        return out
+
+    @staticmethod
+    def _units_in(hu: HirUnit) -> List["tuple[str, str]"]:
+        """``(file_id, unit_name)`` keys of *hu* and its CONTAINS children."""
+        keys = [(hu.file_id or "", (hu.name or "").lower())]
+        for child in getattr(hu, 'contains', []):
+            keys.extend(ExprTypeResolutionPass._units_in(child))
+        return keys
 
     def _walk(self, node: object) -> None:
         """Recursively resolve every HirExpr in a statement tree."""
@@ -310,12 +453,51 @@ class ExprTypeResolutionPass(Pass):
         by the position it sits at, so both are handed over.  Resolved before
         the descent below, so the designator is not left to be resolved a
         second time without its actuals.
+
+        The ACTUALS are marked here too, before the designator asks for their
+        types: an actual written as a bare NAME at a ``procedure(iface)``
+        dummy denotes the PROCEDURE (F2018 15.5.2.4, ``src/hir/call_args.py``),
+        so its type is the designator's code address rather than whatever the
+        name's own rule would give it.
         """
+        args = getattr(call, 'args', None) or []
+        for a, dummies in zip(args, call_actual_dummies(
+                call, self._ctx.callee_signatures, self._struct_bindings)):
+            self._mark_procedure_actual(getattr(a, 'expr', a), dummies)
         via = getattr(call, 'called_via', None)
         if isinstance(via, HirMemberAccess) and via.cpp_type is None:
             via.cpp_type = self._member_type(
-                via, [a.expr for a in (getattr(call, 'args', None) or [])],
+                via, [a.expr for a in args],
                 getattr(call, 'keyword_args', None) or [])
+
+    def _mark_procedure_actual(self, expr: Optional[HirExpr],
+                               dummies: List[Any]) -> None:
+        """Type a bare procedure NAME written at a PROCEDURE dummy.
+
+        An actual's type is the DUMMY's (F2018 15.5.2.4), and for a
+        ``procedure(iface)`` dummy that type is a code address — a designator
+        has no Fortran value type, so this pass's own symbol lookup (which
+        falls back to the implicit rule for a procedure name) cannot describe
+        it.  The reference would otherwise be typed ``f2c_i4``: the generic
+        dispatch it discriminates would match no specific and the whole
+        reference would stay untyped -> H008
+        (``gap_generic_dispatch_nonvalue_actual``).
+
+        Only a bare ``HirVariable`` THIS UNIT DECLARES NO VARIABLE OF is a
+        designator here — a name with its own symbol has that symbol's type
+        (a ``type(c_ptr)`` actual of a generic is a C_PTR, never the
+        procedure another specific of the same generic declares), and a
+        call, an array element or a member access is an expression whose own
+        rule already gives its type.
+        """
+        if not isinstance(expr, HirVariable) or not expr.name:
+            return
+        if self._ctx.global_symbols.lookup_current(expr.name.lower()) is not None:
+            return
+        if not any(dummy_is_procedure(d) for d in dummies):
+            return
+        from src.type_mapping import procedure_designator_cpp_type
+        expr.cpp_type = procedure_designator_cpp_type()
 
     def _note_descriptor_reach(self, node: object) -> None:
         """Record that *node* reaches a member THROUGH a descriptor.

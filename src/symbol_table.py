@@ -378,6 +378,18 @@ class ScopedSymbolTable:
         """Declare *sym* in the global scope (scope 0)."""
         self._scopes[0][name.lower()] = sym
 
+    def retract_current(self, name: str) -> None:
+        """Remove a name from the current unit's scope (a no-op if absent).
+
+        The counterpart of ``declare_current`` for a declaration that later
+        evidence shows was never one — an implicit local minted for a name
+        that turns out to denote a procedure (``ExprTypeResolutionPass``).
+        Only the unit scope is touched: a GLOBAL symbol of the same name is a
+        different entity (the procedure the name resolved to), and removing
+        it would erase that.
+        """
+        self._current_scope().pop(name.lower(), None)
+
     # ── dict protocol (drop-in for the old flat dict) ─────────────
 
     def get(self, name: str, default: Optional[HirSymbol] = None) -> Optional[HirSymbol]:

@@ -4575,13 +4575,15 @@ def _lower_proc_pointer_value(target: Optional[HirExpr],
                               ctx: LowerContext) -> Optional[CppExpression]:
     """The address stored by a procedure-pointer assignment's RHS."""
     from src.abi.call_lowering import wrap_proc_pointer_target
+    from src.lowering.expr_hir import module_proc_owner
     if isinstance(target, HirFunctionCall) and not target.args \
             and target.name.lower() == "null":
         return CppLiteral(value="nullptr")
     if isinstance(target, HirVariable):
         name = target.name.lower()
         return wrap_proc_pointer_target(
-            name, is_param=ctx.global_symbols.is_dummy_param(name))
+            name, is_param=ctx.global_symbols.is_dummy_param(name),
+            mod_name=module_proc_owner(name, ctx))
     # A component or another procedure pointer already holds the address.
     return lower_expr(target, ctx)
 

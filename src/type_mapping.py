@@ -1063,8 +1063,15 @@ def procedure_designator_cpp_type() -> CppPointerType:
     down no signature the ABI uses (a call goes through the callee's own
     lowered declaration, ``call_lowering``), so a narrower C++ type would
     invent a signature — the same reason the component mapping documents.
+
+    ``is_proc_designator`` carries the entity explicitly.  The rendered text
+    is the same ``void*`` the ISO_C_BINDING ``C_PTR`` maps to, and the two
+    are NOT the same type — a ``C_PTR`` actual must not compare equal to a
+    procedure dummy in a generic dispatch — so the identity is stated here
+    rather than inferred from the shape (``hir.type_identity``).
     """
-    return CppPointerType(pointee_type=CppFundamentalType("void", 0))
+    return CppPointerType(pointee_type=CppFundamentalType("void", 0),
+                          is_proc_designator=True)
 
 
 def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFlags] = None,

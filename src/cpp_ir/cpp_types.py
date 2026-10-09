@@ -305,10 +305,18 @@ class CppPointerType(CppType):
 
     For function pointers (``is_function=True``), ``pointee_type``
     is unused and ``signature`` carries the full ``void (*)(void*)`` text.
+
+    ``is_proc_designator`` marks the opaque ``void*`` that stands for a
+    PROCEDURE (``type_mapping.procedure_designator_cpp_type``) — a name whose
+    value is an entry point.  It is a distinct entity from the ISO_C_BINDING
+    ``C_PTR`` that maps to the same rendered text, so the identity is carried
+    as this explicit marker rather than inferred from the shape: a C_PTR
+    actual must not compare equal to a procedure dummy.
     """
     pointee_type: CppType = field(default_factory=CppFundamentalType)
     is_function: bool = False
     signature: str = ""  # full text for function pointers
+    is_proc_designator: bool = False
 
 
 # ── Reference types ─────────────────────────────────────────────────

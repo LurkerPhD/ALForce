@@ -63,6 +63,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   is_const_lvalue: bool = False,
                   is_substr_lvalue: bool = False,
                   declared_cpp_type: Optional[CppType] = None,
+                  proc_mod_name: str = "",
                   int_width: int = 4,
                   real_width: int = 4,
                   ) -> Tuple[CppExpression, List[CppStatement], int, Optional[CppExpression]]:
@@ -91,6 +92,9 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
     with, when it declares it itself; for an array-classified slot it outranks
     the symbol-table answer, because it is the type the accompanying
     declaration was emitted from (see ``expr_hir._unit_declared_cpp_type``).
+    *proc_mod_name* is the module that DEFINES the procedure an
+    ``external_func`` actual names, when it is a module procedure — its
+    address is taken at that module's mangled symbol.
     Returns ``(wrapped_expr, extra_stmts, new_temp_counter, second_arg)``
     where *second_arg* is the char_star length (``CppLiteral`` or
     ``.size()``).
@@ -234,7 +238,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         second_arg = CppLiteral(value=str(char_len)) if char_len > 0 else None
         return wrapped, extra_stmts, tc, second_arg
     if abi == "external_func":
-        return _wrap_external_func(ea), extra_stmts, tc, None
+        return _wrap_external_func(ea, proc_mod_name), extra_stmts, tc, None
     if abi == "external_dummy":
         # A procedure-pointer ACTUAL — pass the value, never its address.
         return _wrap_external_dummy(ea, arg_expr), extra_stmts, tc, None
@@ -256,14 +260,24 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         f"unreachable: {abi!r} is a known class but has no arm")
 
 
-def _wrap_external_func(ea: object) -> CppExpression:
-    """Wrap an EXTERNAL function argument as a ``void*`` function pointer."""
+def _wrap_external_func(ea: object, mod_name: str = "") -> CppExpression:
+    """Wrap a named procedure argument as a ``void*`` function pointer.
+
+    *mod_name* is the module that DEFINES the procedure, when it is a module
+    procedure — the address then exists only at that module's mangled symbol
+    (``AbiTarget.module_symbol``, the spelling the definition and its forward
+    declaration are emitted from).  Empty otherwise, which keeps the bare
+    underscore-mangled name this path has always used for a top-level
+    procedure.
+    """
     ea_name = ea.name.lower() if hasattr(ea, 'name') else ""
+    from src.abi.target import DEFAULT_TARGET
     from src.cpp_ir.emitter import emit_abi_func_name
+    sym = (DEFAULT_TARGET.module_symbol(mod_name, ea_name) if mod_name
+           else emit_abi_func_name(ea_name))
     return CppReinterpretCast(
         target_type="void*",
-        inner=CppAddrOf(inner=CppVariableRef(
-            name=emit_abi_func_name(ea_name))))
+        inner=CppAddrOf(inner=CppVariableRef(name=sym)))
 
 
 def _wrap_external_dummy(ea: object,
@@ -283,7 +297,8 @@ def _wrap_external_dummy(ea: object,
     return CppVariableRef(name=f"_p_{ea_name}")
 
 
-def wrap_proc_pointer_target(name: str, is_param: bool) -> CppExpression:
+def wrap_proc_pointer_target(name: str, is_param: bool,
+                             mod_name: str = "") -> CppExpression:
     """C++ value for the right-hand side of a procedure-pointer assignment.
 
     A procedure pointer's value is a code address, and the whole ABI models
@@ -304,11 +319,16 @@ def wrap_proc_pointer_target(name: str, is_param: bool) -> CppExpression:
         return CppVariableRef(name=param_void_ptr_name(CppParam(
             name=safe_ident(name), type=CppFundamentalType("void", 0),
             is_void_ptr=True)))
-    from src.cpp_ir.emitter import emit_abi_func_name
+    from src.abi.target import DEFAULT_TARGET
+    # ``declared_symbol`` is the authority the DEFINITION and its forward
+    # declaration are emitted from, so a reference to a named procedure can
+    # never disagree with them.  *mod_name* is the module that DEFINES it
+    # (``lowering.expr_hir.module_proc_owner``), needed because a module
+    # procedure's address exists only at its module-mangled symbol.
     return CppReinterpretCast(
         target_type="void*",
         inner=CppAddrOf(inner=CppVariableRef(
-            name=emit_abi_func_name(name))))
+            name=DEFAULT_TARGET.declared_symbol(name, mod_name))))
 
 
 def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,

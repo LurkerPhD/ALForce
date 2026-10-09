@@ -38,7 +38,7 @@ from __future__ import annotations
 from typing import Optional
 
 from src.cpp_ir.cpp_types import (CppType, CppArrayType, CppFundamentalType,
-                                  CppStringType)
+                                  CppPointerType, CppStringType)
 from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
                            F2C_DOUBLE_CTOR, F2C_LOGICAL_CTOR,
                            complex_ctor_name)
@@ -123,12 +123,32 @@ def _character_literal_payload(expr: HirLiteral) -> str:
 _CHARACTER_IDENTITY = "CHARACTER"
 
 
+# The identity of a PROCEDURE.  A procedure is not data: its value is an
+# entry point, so the Fortran type two sides of an association have to agree
+# on is "a procedure" — the same reasoning as the CHARACTER class above, and
+# for the same reason the interface's own name is NOT part of it.  The ABI
+# carries that code address two ways, and both must answer this identity or a
+# procedure could never be compared with itself:
+#
+#   * ``type_mapping.procedure_designator_cpp_type()``'s opaque ``void*`` —
+#     a DESIGNATOR reference (a procedure name used as an actual, a
+#     procedure-pointer component);
+#   * the bare ``void`` placeholder ``ParamTypeResolutionPass`` records for a
+#     procedure DUMMY's parameter (``procedure(iface) :: f``), which means
+#     exactly "no Fortran value type — a code address".
+#
+# Without it both answered ``None``-or-``"void"``, so a generic dispatch whose
+# discriminating actual was a procedure matched no specific and the whole
+# reference stayed untyped (``gap_generic_dispatch_nonvalue_actual``).
+_PROCEDURE_IDENTITY = "PROCEDURE"
+
+
 def cpp_type_identity(cpp_type: Optional[CppType]) -> Optional[str]:
     """Comparable identity of a type, for generic / operator specific matching.
 
     Answers "is this the same Fortran type as that?" — the question
-    ``_match_procedure`` asks of a dummy and an actual.  Two classes of
-    answer, and only two:
+    ``_match_procedure`` asks of a dummy and an actual.  Three classes of
+    answer, and only three:
 
     * a **CHARACTER** is identified by its CLASS (``CppStringType``, whatever
       its length / deferred / allocatable flags).  This is the class whose
@@ -137,13 +157,19 @@ def cpp_type_identity(cpp_type: Optional[CppType]) -> Optional[str]:
       the same type for this question — an assumed-length dummy takes the
       actual's length (F2018 15.5.2.4 p1), which is also why the standard
       forbids two specifics of one generic from differing merely in LEN.
+    * a **PROCEDURE** (``_PROCEDURE_IDENTITY``) is identified as the
+      procedure itself, in either of the ABI's two spellings of a code
+      address (see that constant).  It has no ``name``, so the declared-name
+      branch below answered ``None`` for a designator — a generic dispatch
+      discriminating on a procedure then matched no specific and the whole
+      reference stayed untyped (``gap_generic_dispatch_nonvalue_actual``).
     * every **other** type is identified by its declared name — the
       ``name`` its node carries (a fundamental kind, a derived type, a
       runtime template).
 
-    ``None`` for a type that has neither (an array, a pointer, an
-    unmodelled node), which a caller must read as "cannot compare" — never as
-    "matches".
+    ``None`` for a type that has neither (an array of an unmodelled element,
+    a pointer that is not a code address, an unmodelled node), which a caller
+    must read as "cannot compare" — never as "matches".
 
     Reading the name of the classes that have one is what the matchers did
     directly before; what they could not do that way is the first case, and
@@ -161,6 +187,22 @@ def cpp_type_identity(cpp_type: Optional[CppType]) -> Optional[str]:
     """
     if isinstance(cpp_type, CppStringType):
         return _CHARACTER_IDENTITY
+    if isinstance(cpp_type, CppPointerType) and cpp_type.is_proc_designator:
+        # A procedure designator — the ONE spelling of "this name's value is
+        # an entry point" (``procedure_designator_cpp_type``).  The marker is
+        # read, not the shape: the ISO_C_BINDING ``C_PTR`` renders the same
+        # ``void*`` and is a different type.
+        return _PROCEDURE_IDENTITY
+    if isinstance(cpp_type, CppFundamentalType) and cpp_type.name == "void":
+        # The ABI's other spelling: the placeholder a procedure dummy's
+        # parameter is recorded with.  Sound for THIS function alone — it is
+        # asked only about the type an expression or a dummy has IN AN
+        # ASSOCIATION (every caller is a generic / defined-operator matcher
+        # or ``hir.call_args``), and an EXPRESSION never carries the
+        # placeholder there: ``ExprTypeResolutionPass`` answers ``None`` for
+        # a void result rather than the placeholder, so a bare ``void`` on
+        # either side of a comparison means exactly one thing — a procedure.
+        return _PROCEDURE_IDENTITY
     if isinstance(cpp_type, CppArrayType):
         # An ARRAY is a different type from its element (F2018 15.5.2.4 p2
         # excludes only the POINTER/ALLOCATABLE attributes, not the RANK), so

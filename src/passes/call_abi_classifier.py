@@ -11,7 +11,7 @@ ctx.assumed_char_params, etc.
 
 from __future__ import annotations
 import re
-from typing import AbstractSet, Any, Dict, Optional, Set
+from typing import AbstractSet, Any, Dict, List, Optional, Set
 
 from src.symbol_table import ScopedSymbolTable
 
@@ -20,6 +20,8 @@ from src.passes.hir_utils import collect_hir_var_names
 from src.cpp_ir.cpp_types import (CppStringType as _CppStringType, CppArrayType,
                                   CppPointerType, is_scalar_descriptor_type,
                                   is_void_cpp_type)
+from src.hir.call_args import call_actual_dummies, dummy_is_procedure
+from src.hir.bindings import build_struct_bindings
 from src.hir.entries import entry_names_of
 from src.hir.nodes import (
     HirUnit, HirCall, HirCallArg,
@@ -55,7 +57,8 @@ class CallABIClassifierPass(Pass):
     description = "Classify CALL/function argument ABI (scalar/array/char_star/etc.)"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"hir_units", "global_symbols", "callee_signatures"}
+    requires: Set[str] = {"hir_units", "global_symbols", "callee_signatures",
+                          "struct_defs", "external_struct_defs"}
     produces: Set[str] = {"hir_units"}
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -71,6 +74,11 @@ class CallABIClassifierPass(Pass):
         # of raising — the same reason ``TypeDeclPass`` builds ``_dc`` at
         # construction.
         self._char_desc_index: Dict[str, Set[int]] = {}
+        # The callee-slots authority for "what does this actual's DUMMY
+        # declare?" — the same reason ``_char_desc_index`` is per-instance
+        # state.  Empty off ``run``.
+        self._callee_signatures: Dict[str, Any] = {}
+        self._struct_bindings: Dict[str, Any] = {}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         h_units = ctx.hir_units or []
@@ -86,6 +94,8 @@ class CallABIClassifierPass(Pass):
         # at the unit's own params — behaviour preserved from the original
         # HIR walk.
         callee_signatures = ctx.callee_signatures or {}
+        self._callee_signatures = callee_signatures
+        self._struct_bindings = build_struct_bindings(ctx)
         self._char_desc_index = {}
         unit_names = {name for name, sig in callee_signatures.items()
                       if not sig.get("is_contained")}
@@ -265,6 +275,8 @@ class CallABIClassifierPass(Pass):
         ac_set = ac_index.get(callee_name, set())
         callee_desc_set = (self._char_desc_index or {}).get(
             callee_name, set())
+        dummies = call_actual_dummies(node, self._callee_signatures,
+                                      self._struct_bindings)
         for i, a in enumerate(node.args):
             if not isinstance(a, HirCallArg):
                 continue
@@ -275,7 +287,8 @@ class CallABIClassifierPass(Pass):
                 callee_dummy_is_char_descriptor=i in callee_desc_set,
                 current_name=current_name,
                 entry_names=entry_names,
-                local_var_refs=local_var_refs)
+                local_var_refs=local_var_refs,
+                dummies=dummies[i] if i < len(dummies) else [])
             if a.arg_abi == "char_star" \
                     or (a.arg_abi == "array" and self._is_char_array_arg(a.expr, gs)) \
                     or (a.arg_abi == "descriptor"
@@ -313,7 +326,8 @@ class CallABIClassifierPass(Pass):
                        current_name: str = "",
                        entry_names: Optional[Set[str]] = None,
                        local_var_refs: AbstractSet[str] = frozenset(),
-                       callee_dummy_is_char_descriptor: bool = False) -> str:
+                       callee_dummy_is_char_descriptor: bool = False,
+                       dummies: Optional[List[Any]] = None) -> str:
         """Classify a single call argument's ABI."""
         if expr is None:
             return "scalar"
@@ -396,8 +410,27 @@ class CallABIClassifierPass(Pass):
         # names a project procedure is the DUMMY here (Fortran scoping), and
         # that arm would otherwise call it ``scalar`` on the strength of
         # ``cur_sym is not None``.
-        if gs.is_dummy_procedure_symbol(name):
+        # A ``procedure(iface)`` dummy forwarded as an ACTUAL is the code
+        # address its own ``_p_`` slot already holds, and so is a plain
+        # dummy written where the callee's dummy is a procedure (an
+        # ``EXTERNAL`` dummy of this unit, whose symbol the EXTERNAL arm
+        # above can miss when the unit's own declaration did not mark it).
+        # The DUMMY decides, never the name: the same name is a variable
+        # actual for an INTEGER dummy and a code address for a procedure
+        # one (F2018 15.5.2.4).
+        _code_address_dummy = any(dummy_is_procedure(d)
+                                  for d in (dummies or []))
+        if gs.is_dummy_procedure_symbol(name) \
+                or (name in current_params and _code_address_dummy):
             return "external_dummy"
+        # A NAMED procedure written there has no ``_p_`` slot of its own, so
+        # its value is the ADDRESS OF THE PROCEDURE — ``external_func``,
+        # whose wrapper takes it at the symbol that DEFINES it (the
+        # module-mangled one for a module procedure).  Left to the arms
+        # below it took ``scalar`` and was emitted ``&my_cb_``: a symbol no
+        # module defines (``gap_generic_dispatch_nonvalue_actual``).
+        if _code_address_dummy:
+            return "external_func"
         if name in unit_names:
             if name == current_name or (entry_names and name in entry_names):
                 return "scalar"  # function name in own body → return variable

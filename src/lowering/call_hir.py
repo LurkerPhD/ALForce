@@ -354,6 +354,8 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             is_descriptor_view=is_descriptor_view,
             is_bare_c_array=is_bare_c_array,
             declared_cpp_type=declared_cpp_type,
+            proc_mod_name=(module_proc_owner(ea.name, ctx)
+                           if isinstance(ea, _HirVar) else ""),
             callee_is_assumed_char=callee_is_assumed_char,
             is_const_lvalue=is_const_lvalue,
             is_substr_lvalue=_is_variable_substring(ea, ctx),

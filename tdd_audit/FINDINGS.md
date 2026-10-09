@@ -53,7 +53,7 @@ tdd 整体跑完后，**按本台账逐条生成红测试**（`gap_*` 复现案�
 ### E. 流程
 - **E1 [低]** `bdc6cc11` **混装**两个 stem（`gap_module_use_rename_unresolved` + `gap_defined_operator_dotted_type_bound`）的 src 修复 + 一个变体测试同提交；后者**无以其命名的 fix 提交**。违反 one-commit-one-layer。audit
 - **E2 [低]** `e99b82a1`（gap 提交）夹带 `tests/unit/test_branch_scope.py` + `tests/codegen_check/*.f90`，超出 EDD 规定的 `tests/gap_{stem}*` 范围。audit
-- **E3 [中]｜need_help 的自愈闭环对"过定义案例"无效（B1 的流程面）** —— 10:12 流程**自己**抓到了 B1：修复者报 `need_help` → 流程保住 src/ 修复（`git commit fix: ... FailType.DIFF (6 file)`)→ 派 `repair-test-case`。**但该技能只修测试基建（`CMakeLists.txt` 接线），明文禁止改测试语义/源**，而 B1 是**过定义**（缺席模块 + `class()` 描述符 ABI + 缺席 kind），非接线问题 ⇒ 条目重开后修复者必再撞同一堵墙 = **潜在无限循环**（每轮烧一次 agent 工时）。✓（读 log + skill 定义）**处置方向**：过定义案例应拆分为单一机制的多个 gap，或让 repair-test-case 有"判定过定义并拆分"的出口。
+- **E3 [中]｜need_help 的自愈闭环对"过定义案例"只解一半（B1 的流程面）** —— 10:12 流程**自己**抓到了 B1：修复者报 `need_help` → 流程做了三件对的事：**保住 src/ 修复**（`git commit fix: gap_absent_module_derived_type_member — FailType.DIFF`，`619e187a`，6 文件）、派 `repair-test-case` 补修测试基建、**当轮验证**（`repair-test-case finished — src/ fix preserved, verifying in this round`）。**无限循环未发生** ✓。**但**该技能只修 `CMakeLists.txt` 接线、明文禁止改测试语义/源，而 B1 是**过定义**（缺席模块 + `class()` 描述符 ABI + 缺席 kind）⇒ 接线修不了"三个机制叠一个案例"，**该案例是否真能变绿待观察**。**处置方向**：过定义案例入树前拆成单一机制的多个 gap；或给 `repair-test-case` 一个"判定过定义并拆分"的出口。
 
 ### 未复测的声明（不当作已证）
 - 各 gap/variant 的"4 配置 PASS"：本轮只读，未独立复跑（`tests/cache/*` 有参考输出 ≠ f2c 侧 PASS）。

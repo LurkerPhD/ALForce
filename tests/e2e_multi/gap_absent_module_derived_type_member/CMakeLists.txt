@@ -18,6 +18,7 @@ set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/gap_absent_module_derived_type_member")
 add_executable(f2c_gap_absent_module_derived_type_member_${FC_COMPILER} ${FORT_SRCS})
 set_target_properties(f2c_gap_absent_module_derived_type_member_${FC_COMPILER} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
+    Fortran_MODULE_DIRECTORY "${GEN_DIR}/mod_ref"
 )
 
 # ── 2) Convert target — f2c_convert.txt lists ONLY dtm_use.f90 ──
@@ -29,6 +30,8 @@ get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)
 
 # ── 3) C++ executable: Fortran driver + Fortran module + generated .cpp ──
+# dtm_mod.f90 is compiled into BOTH targets, so each needs its own module
+# directory or ninja reports "multiple rules generate .../dtm_mod.mod".
 set(GENERATED_CPP "${GEN_DIR}/dtm_use.cpp")
 set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
 
@@ -36,6 +39,7 @@ add_executable(f2c_gap_absent_module_derived_type_member_cpp
     dtm_driver.f90 dtm_mod.f90 ${GENERATED_CPP})
 set_target_properties(f2c_gap_absent_module_derived_type_member_cpp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
+    Fortran_MODULE_DIRECTORY "${GEN_DIR}/mod_cpp"
     LINKER_LANGUAGE Fortran
 )
 target_include_directories(f2c_gap_absent_module_derived_type_member_cpp PRIVATE

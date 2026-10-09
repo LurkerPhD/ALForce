@@ -96,3 +96,9 @@ tdd 整体跑完后，**按本台账逐条生成红测试**（`gap_*` 复现案�
 - **正面**：1 文件 43 行，落在**权威**（`module_use_pass` 的回退派生链补全）。原链缺 `SymbolCollectorPass`（→ `global_symbols` 空 → 哑元全跌落 IMPLICIT 首字母定型）与 `ParamTypeResolutionPass`（→ 哑元不进 `callee_signatures`）。修复把链补成**依赖有序的流水线前缀**，且注释写明每环 `produces` 是下一环 `requires`——非任意子集。无代理形态、无新 sidecar。
 - **测试好**：多文件案例 + `README.md` + **两个变体**（`_variant`、`_splitdim_variant`，后者正对"F77 `dimension a(4)` 哑元按首字母误定型"这个代理）。**单一机制、名字对应真因**——正是第4轮 F1 教训的正确形态。
 - **A3 升级（中高→高·已是活的）**：本轮修复的目标路径**就是** A3 指的那个回退派生（`_derive_native_modules` 的 `sub` PassContext）。修复注释还自承"sub-context 没有 ImplicitResolverPass，`implicit_types` 合法为空"。⇒ **该回退路径是活跃使用的、不是死代码**，因此 A3（`ast_to_hir` 回退读未赋值的 `_current_file_id` + `sub.file_flags` 从未填充 → `defines` 恒空 → 取 gfortran 默认宏态而非构建的 `-D`）是**活缺陷**，会在任何"改宏就改分支"的构建上复现。见 A3 行。
+
+### run#1 · 第6轮（`gap_type_bound_call_on_reexported_type`，13:16 PASS，`d8f5d48e`）
+
+- **正面（#8 的正面样板）**：新增 `src/hir/bindings.py::binding_target_names(sdef)` 作为"一个类型的绑定可达哪些过程"的**单一权威**，docstring 明引 AGENTS §8：「any consumer that must know which procedures a type brings with it asks HERE rather than folding `CppStructBinding.target`/`.generics` its own way」。修复本体：派生类型经 USE 关联时**随其绑定的过程一起走**（F2018 12.5.1，绑定是类型自身的访问路径）——facade 只再导出类型名时，类型体走了、callee 签名没走 → `select_generic_target` 无法定位 → H008。
+- **门控严谨**：按"该 USE 是否真的导入这个类型"（`_use_imports_name`）设门，**不是**按目标模块的整个过程集；且每个名字只在目标自身导出集带到的范围内传播——**不过度导入**。无代理形态、无新 sidecar。
+- **与 A1 的关系**：本轮修的是**类型侧**再导出（绑定过程随类型走）；**A1 是变量侧**（跨文件分支漏写 `declared`）。**不同事实，A1 仍在。**

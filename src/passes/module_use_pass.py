@@ -1620,8 +1620,45 @@ class ModuleUsePass(Pass):
         # abandons the whole context, which is the same "degrade to no type
         # info" contract the callers already handle (the module's exports
         # become empty rather than wrong).
-        for _p in (KindResolutionPass(), CharLenResolutionPass(),
-                   TypeDeclPass()):
+        #
+        # The chain is the dependency-ordered PREFIX of the real pipeline that
+        # this derivation needs — not an arbitrary subset — and it is kept in
+        # that order because each member's ``produces`` is the next member's
+        # ``requires``:
+        #
+        #   SymbolCollectorPass -> global_symbols        (scope table)
+        #   KindResolutionPass  -> resolved kinds        (reads global_symbols)
+        #   CharLenResolutionPass -> resolved lengths     (reads global_symbols)
+        #   TypeDeclPass        -> struct_defs / decl types
+        #   ParamTypeResolutionPass -> HirParam.cpp_type
+        #
+        # ParamTypeResolutionPass is what makes a native procedure's DUMMIES
+        # part of what this derivation exports: its ``proc_sigs`` are handed
+        # to the session's callee authority (``external_module_proc_sigs`` ->
+        # ``callee_signatures``), where a type-bound GENERIC binding is
+        # dispatched on them (F2018 15.5.2.4: the specific is the one whose
+        # dummies have the ACTUALS' types) and where the ABI classifier reads
+        # a dummy's CHARACTER length.
+        #
+        # Its ``requires`` are {hir_units, global_symbols, implicit_types}, and
+        # SymbolCollectorPass is what supplies ``global_symbols`` — the table
+        # ``_resolve_one_param`` reads a dummy declaration from.  Without it
+        # every dummy fell through to the last-resort IMPLICIT-typing rule, so
+        # a declared dummy (an array, a derived type, a CHARACTER) was typed
+        # as a scalar of its first letter: no generic specific matched its
+        # actual, the reference stayed untyped and the H008 gate rejected the
+        # unit (gap_generic_binding_absent_module_type) — and where a specific
+        # DID match by coincidence the reference dispatched to the wrong one
+        # (an F77 ``dimension a(4)`` dummy with a separately declared type).
+        # ``implicit_types`` is legitimately empty here: the sub-context has no
+        # ImplicitResolverPass, and an undeclared dummy name follows the same
+        # letter rule either way, so step 6 of the chain is never the
+        # authority for a well-formed module.
+        from src.passes.symbol_collector import SymbolCollectorPass
+        from src.passes.param_resolution import ParamTypeResolutionPass
+        for _p in (SymbolCollectorPass(), KindResolutionPass(),
+                   CharLenResolutionPass(), TypeDeclPass(),
+                   ParamTypeResolutionPass()):
             try:
                 _p.run(sub, {})
             except Exception as _e:
@@ -1802,8 +1839,10 @@ class ModuleUsePass(Pass):
         The single-file entry point, used for a source the two-phase index did
         not reach (it walks the converted units' trees; a module outside them
         is still resolvable when a USE names it).  It is the same derivation as
-        the index — ``lex + parse -> ast_to_hir -> _collect_module_vars +
-        KindResolutionPass + CharLenResolutionPass + TypeDeclPass`` — just over
+        the index — ``lex + parse -> ast_to_hir -> _collect_module_vars`` then
+        the dependency-ordered chain ``SymbolCollectorPass +
+        KindResolutionPass + CharLenResolutionPass + TypeDeclPass +
+        ParamTypeResolutionPass`` (see ``_derive_native_modules``) — just over
         one file, so a file reached this way cannot yield different facts than
         the same file reached through the index.
 

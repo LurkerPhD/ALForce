@@ -220,9 +220,11 @@ class TypeDeclPass(Pass):
                 return CppStringType(length=char_len)
             return CppStringType(length=0)
         if ft.upper().startswith("TYPE(") and ft.upper().endswith(")"):
-            # Derived-type reference: normalize to the lowercase C++ struct
-            # name (matching the HirStructureDef name emitted for the type).
-            return CppNamedType(name=ft[5:-1].strip().lower())
+            # Derived-type reference: the C++ struct name comes from the ABI
+            # authority, matching the HirStructureDef name emitted for the type.
+            from src.abi.mangle import derived_type_name
+            return CppNamedType(name=derived_type_name(
+                ft[5:-1].strip().lower()))
         ft_obj = FortranType.from_decl(ft, kind, length if not cl else -1)
         return fortran_to_cpp_type(ft_obj, flags)
 
@@ -494,6 +496,7 @@ class TypeDeclPass(Pass):
     def _collect_struct_nesting(self, hu: HirUnit,
                                 nested: Dict[str, List[str]]) -> None:
         """Record ``{struct_name: [nested derived-type member names]}`` for a HIR unit."""
+        from src.abi.mangle import derived_type_name
         for stmt in hu.body:
             if not isinstance(stmt, HirStructureDef):
                 continue
@@ -501,7 +504,10 @@ class TypeDeclPass(Pass):
             for m in stmt.members:
                 vt = (m.var_type or "").upper()
                 if vt.startswith("TYPE(") and vt.endswith(")"):
-                    deps.append(vt[5:-1].strip().lower())
+                    # The C++ struct name, through the same ABI authority the
+                    # definition used — a raw lowercase name would miss the
+                    # adjacency for an escaped (libc-tag) type.
+                    deps.append(derived_type_name(vt[5:-1].strip().lower()))
             nested.setdefault(stmt.name.lower(), []).extend(deps)
         for child in getattr(hu, 'contains', []):
             self._collect_struct_nesting(child, nested)

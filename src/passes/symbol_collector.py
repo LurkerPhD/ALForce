@@ -817,7 +817,9 @@ class SymbolCollectorPass(Pass):
         # fallback — which always ends in a concrete CppType.
         cpp_type: Optional[CppType]
         if ft.startswith("TYPE(") and ft.endswith(")"):
-            cpp_type = CppNamedType(name=ft[5:-1].strip().lower())
+            from src.abi.mangle import derived_type_name
+            cpp_type = CppNamedType(name=derived_type_name(
+                ft[5:-1].strip().lower()))
         else:
             cpp_type = sym.cpp_type
             if cpp_type is None and ft:

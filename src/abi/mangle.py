@@ -25,6 +25,19 @@ def safe_ident(name: str) -> str:
     return DEFAULT_TARGET.safe_ident(name)
 
 
+@lru_cache(maxsize=65536)
+def derived_type_name(name: str) -> str:
+    """The C++ identifier a Fortran derived type is emitted under.
+
+    The single entry point for "derived-type name → C++ type name": both the
+    struct definition and every ``TYPE(x)`` reference resolve through it, so a
+    derived type named like a C library struct tag (``file_handle``, ``stat``,
+    ``timeval``) is escaped once, consistently.  See
+    ``AbiTarget.derived_type_name`` for the rule and its measurement.
+    """
+    return DEFAULT_TARGET.derived_type_name(name)
+
+
 def unique_suffix(base: str, used: Set[str]) -> str:
     """Disambiguate *base* against *used* by appending '_' until unique.
 

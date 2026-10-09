@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Dict, List, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, DefSite
+from src.abi.mangle import derived_type_name
 from src.cpp_ir.cpp_types import collect_named_type_names
 from src.hir.nodes import (HirCall, HirFunctionCall, HirStmt,
                             HirAssignment, HirIf, HirDoLoop, HirSelectCase,
@@ -576,5 +577,5 @@ class CrossFileIncludePass(Pass):
         from src.intrinsics import INTRINSIC_NAMES
         if cname_lower.upper() in INTRINSIC_NAMES:
             return
-        if cname_lower in sc.struct_names:
+        if derived_type_name(cname_lower) in sc.struct_names:
             return

@@ -869,8 +869,10 @@ def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
     # TYPE(name) → CppNamedType
     # This is a pure syntactic mapping: the derived-type name is preserved
     # verbatim (case and all).  Case-folding to the lowercase C++ struct name
-    # is a name-resolution concern, performed by the declaration/HIR layers
-    # (ast_to_hir / symbol_collector / type_decl_pass), never here.
+    # — and escaping one that collides with a C library struct tag — is a
+    # name-resolution concern, performed by the declaration/HIR layers
+    # (ast_to_hir / symbol_collector / type_decl_pass via
+    # ``abi.mangle.derived_type_name``), never here.
     if base.startswith("TYPE("):
         m = re.match(r'TYPE\((\w+)\)', ft.base, re.IGNORECASE)
         name = m.group(1) if m else ft.base
@@ -1133,9 +1135,11 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
             type=procedure_designator_cpp_type(),
             array_extents=[], init=init)
     if var_type.startswith("TYPE(") and var_type.endswith(")"):
-        # Nested derived-type member: normalize to the lowercase C++ struct
-        # name so it matches the referenced struct definition.
-        cpp_elem = CppNamedType(name=member.var_type[5:-1].strip().lower())
+        # Nested derived-type member: the element struct name comes from the
+        # ABI authority so it matches the referenced struct definition.
+        from src.abi.mangle import derived_type_name
+        cpp_elem = CppNamedType(
+            name=derived_type_name(member.var_type[5:-1].strip().lower()))
     else:
         ft = FortranType.from_decl(member.var_type, member.kind, member.char_len)
         cpp_elem = fortran_to_cpp_type(ft, flags)

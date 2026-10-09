@@ -2785,7 +2785,11 @@ def _lower_function_call(expr: HirFunctionCall,
                                           local_name=expr.name.lower())
 
     # ── Derived type constructor (structure constructor) ──
-    if name in ctx.struct_types:
+    # ``ctx.struct_types`` is keyed by the C++ struct name, so a source name
+    # resolves to it through the ABI authority — a type named like a C library
+    # tag (``file_handle``) is keyed escaped.
+    from src.abi.mangle import derived_type_name
+    if derived_type_name(name) in ctx.struct_types:
         # The ORIGINAL actuals go with the binding: a derived type has no
         # callee signature, so the dispatcher's reorder is a no-op for it and
         # ``ordered_component_values`` applies the association itself, ONCE.
@@ -4779,7 +4783,8 @@ def _lower_struct_constructor(name: str, raw_args: list, ctx: LowerContext,
     definitions (``ctx.struct_defs``).
     """
     from src.hir.struct_ctor import ordered_component_values
-    member_names = ctx.struct_types.get(name, [])
+    from src.abi.mangle import derived_type_name
+    member_names = ctx.struct_types.get(derived_type_name(name), [])
     # An element that is already C++ text is the rendered default of a
     # component no actual initialized (the type definition holds it in that
     # form); everything else is an HIR expression to lower.

@@ -348,6 +348,48 @@ _CLIB_MISC: FrozenSet[str] = frozenset({
 "timer_getoverrun", "timer_gettime", "timer_settime", "unshare", "uselocale",
 })
 
+# ── C library TAG / TYPEDEF names (the ``struct <name>`` namespace) ─
+# Generated code emits every Fortran derived type as ``struct <name>`` at
+# global scope, and that name is looked up in the C **tag/typedef**
+# namespace, not among the ordinary identifiers above.  Two kinds of C name
+# live there and BOTH reject the definition:
+#
+#   * a struct/union TAG   → ``redefinition of 'struct file_handle'``
+#   * a typedef name       → ``using typedef-name 'size_t' after 'struct'``
+#
+# so a Fortran type called ``file_handle``, ``timeval``, ``size_t`` or
+# ``fd_set`` fails to compile although Fortran reserves none of those names
+# (F2018 6.3.2) — the C++ translation of it does.
+#
+# Verified by the same compile-probe discipline as the function set above:
+# every identifier reachable from the chain the generated code itself pulls
+# in (``runtime/common.h`` → ``runtime/abi_mangle.h`` → the C/POSIX headers)
+# was re-tried as ``struct <id>`` after that include, and this is the set g++
+# rejected.  The typedef half is already the curated ``_CLIB_TYPES`` above
+# (lowercased: Fortran type names are case-folded before the lookup); the
+# literals here are the tags that are not also typedefs, plus the RUNTIME's
+# own struct tags (``f2c_c8``/``f2c_c16``/..., ``iostat_var``), which a
+# derived type would collide with just as surely.
+_CLIB_TAG_NAMES: FrozenSet[str] = frozenset({
+"cookie_close_function_t", "cookie_io_functions_t", "cookie_read_function_t",
+"cookie_seek_function_t", "cookie_write_function_t", "cpu_set_t",
+"drand48_data", "f2c_c16", "f2c_c32", "f2c_c8", "f2c_l4", "f2c_l8",
+"f_owner_ex", "fd_set", "file_handle", "flock", "flock64", "iostat_var",
+"iovec", "itimerspec", "lconv", "long_double_t", "max_align_t", "open_how",
+"pthread_attr_t", "pthread_barrier_t", "pthread_barrierattr_t",
+"pthread_cond_t", "pthread_condattr_t", "pthread_mutex_t",
+"pthread_mutexattr_t", "pthread_rwlock_t", "pthread_rwlockattr_t",
+"random_data", "register_t", "sched_attr", "sched_param", "stat", "stat64",
+"statx", "statx_timestamp", "timespec", "timeval", "timex", "tm", "tms",
+})
+
+#: Everything a generated ``struct <name>`` collides with: the C library's
+#: tags AND its typedefs (``AbiTarget.derived_type_name`` escapes against
+#: this).  ``_CLIB_TYPES`` is mixed-case — it escapes ordinary identifiers —
+#: while a derived type name arrives lowercased, hence the case fold.
+_DERIVED_TYPE_RESERVED: FrozenSet[str] = (
+    _CLIB_TAG_NAMES | frozenset(t.lower() for t in _CLIB_TYPES))
+
 CLIB_GLOBAL_FUNCTION_NAMES: FrozenSet[str] = frozenset(
     _MATH_BASE
     | {n + s for n in _MATH_BASE for s in _MATH_SUFFIXES}
@@ -504,6 +546,36 @@ class AbiTarget:
         if name in self.keywords or name in CLIB_GLOBAL_FUNCTION_NAMES:
             return name + "_"
         return name
+
+    def derived_type_name(self, name: str) -> str:
+        """The C++ identifier a Fortran derived type is emitted under.
+
+        Every derived type becomes ``struct <name>`` at global scope, so the
+        name is resolved in the C **tag/typedef** namespace the generated
+        header shares with the runtime's include chain.  A Fortran type called
+        ``file_handle``, ``timeval`` or ``size_t`` would then meet the C
+        library's own struct TAG or typedef and g++ rejects the definition
+        (``redefinition of 'struct file_handle'`` / ``using typedef-name
+        'size_t' after 'struct'``) — the Fortran name is free, the C++
+        translation of it is not (F2018 6.3.2 does not reserve it).
+
+        This is the ONE place a derived-type name is turned into its C++
+        spelling: the struct definition (``type_decl_pass``) and every
+        ``TYPE(x)`` reference (``symbol_collector`` / ``ast_to_hir`` /
+        ``expr_type_resolution`` / ``type_mapping``) go through it, so a
+        declaration and its uses cannot disagree.  The escape is ``safe_ident``
+        plus the C tag/typedef namespace — same trailing ``_`` convention,
+        one rule.
+
+        Known limit: the escape is not injective across two source names
+        (``file_handle`` and ``file_handle_`` both become ``file_handle_``).
+        Only a namespace could make it so, and that renames every emitted
+        struct; the pair requires a libc-tag name AND its underscore twin in
+        one program, which no measured corpus has.
+        """
+        if name in _DERIVED_TYPE_RESERVED:
+            return name + "_"
+        return self.safe_ident(name)
 
 
 # ── Default target (gfortran on Linux) ────────────────────────────

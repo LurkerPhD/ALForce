@@ -579,7 +579,12 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
     # their components identically.  Any component the fold cannot render
     # returns None and the caller keeps its loud fallback — never a partial
     # constant that would silently drop the named constant's value.
-    _members = (struct_types or {}).get((expr.name or "").lower())
+    # The table is keyed by the C++ struct name (the same name the definition
+    # was registered under), so the lookup goes through the ABI authority too
+    # — a type named like a C library tag (``file_handle``) is keyed escaped.
+    from src.abi.mangle import derived_type_name
+    _members = (struct_types or {}).get(
+        derived_type_name((expr.name or "").lower()))
     if _members is not None:
         from src.hir.struct_ctor import ordered_component_values
         parts = []

@@ -26,6 +26,7 @@ from src.hir.call_counts import max_call_arg_counts
 from src.passes.hir_utils import (collect_func_calls, reached_call_name,
                                   CONSTRUCT_BODY_ATTRS)
 from src.abi.calling import needs_hidden_char_len
+from src.abi.mangle import derived_type_name
 from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
                           F2C_INTEGER_NAME, F2C_REAL_NAME)
 
@@ -219,7 +220,7 @@ class ForwardDeclPass(Pass):
                 continue  # dummy argument (function pointer)
             if cname in sf_names_by_source.get(source_path, set()):
                 continue  # statement function defined in THIS file (lambda)
-            if cname in struct_names:
+            if derived_type_name(cname) in struct_names:
                 continue
             if any(cname in s for s in seen):
                 continue

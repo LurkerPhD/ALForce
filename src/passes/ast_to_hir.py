@@ -377,8 +377,9 @@ class FortranASTToHIRPass(Pass):
                     else (ret_kind if ret_kind > 0 else 1)
             hir.return_type = CppStringType(length=length)
         elif ret_type.startswith("TYPE(") and ret_type.endswith(")"):
+            from src.abi.mangle import derived_type_name
             hir.return_type = CppNamedType(
-                name=ret_type[5:-1].strip().lower())
+                name=derived_type_name(ret_type[5:-1].strip().lower()))
         elif not ret_type:
             # No explicit return type — scan body declarations for a variable
             # matching the function (or RESULT) name.
@@ -420,8 +421,10 @@ class FortranASTToHIRPass(Pass):
                 if vname != func_name and vname != result_name:
                     continue
                 if var_type.startswith("TYPE(") and var_type.endswith(")"):
+                    from src.abi.mangle import derived_type_name
                     return CppNamedType(
-                        name=var_type[5:-1].strip().lower())
+                        name=derived_type_name(
+                            var_type[5:-1].strip().lower()))
                 if var_type == "CHARACTER":
                     char_len = vi.get("char_len", 1)
                     if char_len == -1 or char_len == "*":
@@ -1836,7 +1839,12 @@ class FortranASTToHIRPass(Pass):
         if tt in ("TypeDeclaration", "StructureDeclaration"):
             from src.hir.nodes import (HirStructureDef, HirStructureMember,
                                        HirStructureBinding)
-            name = node.get("name", "").lower()
+            from src.abi.mangle import derived_type_name
+            # The C++ name this type is emitted under, resolved through the
+            # ABI authority so the definition and every TYPE(x) reference
+            # escape identically (a libc struct tag like ``file_handle`` must
+            # not be redefined — see AbiTarget.derived_type_name).
+            name = derived_type_name(node.get("name", "").lower())
             members = []
             for m in node.get("members", []):
                 if isinstance(m, dict):
@@ -2085,9 +2093,9 @@ class FortranASTToHIRPass(Pass):
         """Resolve the CppType for one declared variable."""
         vt_upper = var_type.upper()
         if vt_upper.startswith("TYPE(") and vt_upper.endswith(")"):
-            # Derived-type reference: the C++ struct is emitted with a
-            # lowercase name (see the HirStructureDef conversion below), so
-            # normalize the reference to match — Fortran type names are
+            # Derived-type reference: the C++ struct name comes from the ABI
+            # authority (see the HirStructureDef conversion below), so the
+            # reference matches the definition — Fortran type names are
             # case-insensitive.
             _tname = var_type[5:-1].strip().lower()
             if _tname == "c_ptr":
@@ -2096,7 +2104,8 @@ class FortranASTToHIRPass(Pass):
                 from src.cpp_ir.cpp_types import CppPointerType
                 return CppPointerType(
                     pointee_type=CppFundamentalType("void", 0))
-            return CppNamedType(name=_tname)
+            from src.abi.mangle import derived_type_name
+            return CppNamedType(name=derived_type_name(_tname))
         if vt_upper == "PROCEDURE":
             # ``PROCEDURE(iface) :: name`` — the result type lives in the
             # named abstract interface, which is only reachable once a whole

@@ -1009,7 +1009,8 @@ class ExprTypeResolutionPass(Pass):
                 return t.element_type
             return t
         if self._is_struct_name(expr.name.lower()):
-            return CppNamedType(name=expr.name.lower())
+            from src.abi.mangle import derived_type_name
+            return CppNamedType(name=derived_type_name(expr.name.lower()))
         if t is not None:
             # A SCALAR type the symbol table already gave us (CppFundamentalType,
             # CppStringType, ...) is the answer, exactly like the two branches
@@ -1303,10 +1304,18 @@ class ExprTypeResolutionPass(Pass):
         return None
 
     def _is_struct_name(self, name: str) -> bool:
-        """Whether *name* is a derived type defined in this conversion."""
+        """Whether *name* is a derived type defined in this conversion.
+
+        *name* is the source spelling; the struct was registered under its
+        C++ name (``abi.mangle.derived_type_name``), so the comparison goes
+        through the same authority — a libc-tag-named type is registered
+        escaped and would otherwise be missed.
+        """
+        from src.abi.mangle import derived_type_name
+        cpp_name = derived_type_name(name)
         for file_defs in (self._ctx.struct_defs or {}).values():
             for sd in file_defs:
-                if sd.name == name:
+                if sd.name == cpp_name:
                     return True
         return False
 

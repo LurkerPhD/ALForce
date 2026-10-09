@@ -16,11 +16,12 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from src.diagnostics import Diagnostic, SourceLocation
 from src.symbol_table import ScopedSymbolTable
+from src.hir import branch_scope
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirAssignment, HirArrayRef, HirCrayPointerStmt,
     HirIoStmt, HirVariable, HirSubstringRef, HirMemberAccess,
     HirExpr, HirFunctionCall, HirArrayConstructor, HirBinaryOp, HirUnaryOp,
-    HirImpliedDo,
+    HirImpliedDo, HirStmt,
 )
 
 
@@ -129,10 +130,44 @@ def _is_h008_exempt(node: Any) -> bool:
     return False
 
 
+def _outside_this_build(node: Any) -> bool:
+    """Is *node* a statement this file's build does not compile?
+
+    The authority is ``src/hir/branch_scope.py`` over ``HirStmt.compiled``
+    (stamped once, where the statement still sits next to its source line).
+    ``False`` for everything that is not a statement — expressions carry no
+    branch and are judged by the statement that contains them.
+
+    The HIR keeps every conditional branch (``branch_scope``'s contract: the
+    emitted C++ hands the cut to the C++ compiler), so a dead branch's
+    statements ARE in the body — but they are not code of the program being
+    built, and a name declared only in that branch therefore has no symbol
+    (SymbolCollectorPass declines to register it, for the same reason).  The
+    pre-lowering gate must not then report the branch's own references as
+    unresolved (H007) or its expressions as untyped (H008): that is a fact
+    about a program the build is not building, and it failed the whole unit —
+    hence the whole FILE — for code the reference compiler never compiles
+    (`gap_preproc_inactive_branch_local_var`: a ``type(json_file) :: clone``
+    and a module PARAMETER declared inside ``#ifdef USE_UCS4``, used only
+    inside the same block).  A dead unit is dropped outright
+    (`ast_to_hir._convert_unit`); a dead statement stays, and is skipped by
+    every per-name and per-type question asked here.
+    """
+    return isinstance(node, HirStmt) and not branch_scope.is_compiled(node)
+
+
 def _iter_hir_exprs(node: Any) -> Iterator[HirExpr]:
-    """Yield every HirExpr node (and nested) in *node* (pre-order)."""
+    """Yield every HirExpr node (and nested) in *node* (pre-order).
+
+    A subtree this file's build does not compile is not walked: the HIR keeps
+    every branch (the emitted C++ hands the cut to the C++ compiler), but the
+    checks below ask questions only of the program being built — see
+    :func:`_outside_this_build`.
+    """
     from dataclasses import fields, is_dataclass
 
+    if _outside_this_build(node):
+        return
     if isinstance(node, HirExpr):
         yield node
     if is_dataclass(node):
@@ -236,9 +271,15 @@ def _is_intrinsic_module_constant(name: str) -> bool:
 
 
 def _iter_var_refs(node: Any) -> Iterator[HirExpr]:
-    """Yield variable-reference nodes (and their nested references) in *node*."""
+    """Yield variable-reference nodes (and their nested references) in *node*.
+
+    A subtree this file's build does not compile is not walked — see
+    :func:`_outside_this_build`.
+    """
     from dataclasses import fields, is_dataclass
 
+    if _outside_this_build(node):
+        return
     if isinstance(node, HirBinaryOp) and node.op == "=":
         # ``keyword = value`` (struct constructor / intrinsic keyword) and
         # assignment targets: the left is a name/target, not a variable

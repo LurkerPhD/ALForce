@@ -998,15 +998,31 @@ class FortranParser(_ExprMixin):
         self.expect(TokenKind.DELIMITER, ")")
         return (True, c_name)
 
+    def _unit_line(self) -> int:
+        """The source line of the program-unit header the cursor is on.
+
+        Stamped onto every unit node (`ASTNode.line`) because a unit, like a
+        statement, can sit inside a conditional-compilation branch
+        (``#ifdef X`` … ``CONTAINS`` … ``#endif``).  ``branch_scope`` answers
+        "does this file's build compile this line?" for statements, and the
+        same answer decides whether the unit is part of the program being
+        built at all (`src/passes/ast_to_hir.py`).  Without the line the
+        answer cannot be put for a unit and a dead branch's procedure is
+        converted while its locals are not — H007/H008
+        (`gap_preproc_inactive_branch_procedure`).
+        """
+        return self.peek().line
+
     def parse_program(self) -> Program:
         """Parse PROGRAM name ... END PROGRAM (with optional CONTAINS)."""
+        line = self._unit_line()
         self.advance()  # PROGRAM
         name = ""
         if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             name = self.advance().value
         self.skip_eol()
 
-        prog = Program(name=name, source_file=self.source_file)
+        prog = Program(name=name, source_file=self.source_file, line=line)
         self._parse_remaining_into_body(prog.body)
         self._parse_contains_section(prog)
         return prog
@@ -1031,6 +1047,7 @@ class FortranParser(_ExprMixin):
 
     def parse_subroutine(self) -> Subroutine:
         """Parse SUBROUTINE name(params) ... with CONTAINS subprograms."""
+        line = self._unit_line()
         self.advance()  # SUBROUTINE
         name = self._read_spaced_name()
         if not name:
@@ -1043,7 +1060,7 @@ class FortranParser(_ExprMixin):
 
         sub = Subroutine(name=name, params=params, alternate_returns=alt_returns,
                         source_file=self.source_file, is_bind_c=is_bind_c,
-                        bind_c_name=bind_c_name)
+                        bind_c_name=bind_c_name, line=line)
         self._parse_remaining_into_body(sub.body)
         self._parse_contains_section(sub)
         self._extract_entries(sub)
@@ -1143,6 +1160,7 @@ class FortranParser(_ExprMixin):
 
     def parse_function(self) -> Function:
         """Parse FUNCTION [type-prefix] name(params) [RESULT(name)]."""
+        line = self._unit_line()
         self.advance()  # FUNCTION
 
         # Handle type prefix: INTEGER FUNCTION, REAL FUNCTION, etc.
@@ -1159,7 +1177,7 @@ class FortranParser(_ExprMixin):
 
         func = Function(name=name, params=params, return_type=return_type,
                        source_file=self.source_file, result_name=result_name,
-                       is_bind_c=is_bind_c, bind_c_name=bind_c_name)
+                       is_bind_c=is_bind_c, bind_c_name=bind_c_name, line=line)
         self._parse_remaining_into_body(func.body)
         self._extract_entries(func)
         if self._parse_contains_section(func):
@@ -1168,6 +1186,7 @@ class FortranParser(_ExprMixin):
 
     def _parse_typed_function(self) -> Function:
         """Parse a FUNCTION with a type prefix, e.g., CHARACTER*4 FUNCTION name(args)."""
+        line = self._unit_line()
         # Cursor is at the type keyword (CHARACTER, INTEGER, REAL, etc.)
         return_type = self.advance().value.upper()  # e.g., "CHARACTER"
         return_type = self._normalize_double_type(return_type)
@@ -1176,7 +1195,7 @@ class FortranParser(_ExprMixin):
 
         func = Function(name=name, params=params, return_type=return_type,
                        return_kind=return_kind, source_file=self.source_file,
-                       result_name=result_name)
+                       result_name=result_name, line=line)
         # Store character length if applicable
         if return_length > 0:
             func.return_type = f"CHARACTER*{return_length}"
@@ -1388,12 +1407,13 @@ class FortranParser(_ExprMixin):
         self.skip_eol()
 
     def parse_block_data(self) -> BlockData:
+        line = self._unit_line()
         name = ""
         if self.peek().kind == TokenKind.IDENTIFIER:
             name = self.advance().value
         self.skip_eol()
 
-        bd = BlockData(name=name, source_file=self.source_file)
+        bd = BlockData(name=name, source_file=self.source_file, line=line)
         self._parse_remaining_into_body(bd.body)
         return bd
 
@@ -1522,13 +1542,14 @@ class FortranParser(_ExprMixin):
         return True
 
     def parse_module(self) -> Module:
+        line = self._unit_line()
         self.advance()  # MODULE
         name = ""
         if self.peek().kind == TokenKind.IDENTIFIER:
             name = self.advance().value
         self.skip_eol()
 
-        mod = Module(name=name, source_file=self.source_file)
+        mod = Module(name=name, source_file=self.source_file, line=line)
 
         # Parse module body, handling F90 CONTAINS section manually.
         body = mod.body

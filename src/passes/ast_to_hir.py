@@ -307,17 +307,34 @@ class FortranASTToHIRPass(Pass):
             else:
                 _cl = self._branch_scope_of(source_path, ctx)
             self._compiled_lines = None if _cl is None else frozenset(_cl)
+            # A unit this build does not compile is dropped (`_convert_unit`),
+            # but the cpp directives its body carries are STRUCTURE, not code:
+            # they keep the emitted file's `#ifdef`/`#endif` stream balanced,
+            # and the C++ compiler needs them even though the unit itself is
+            # gone.  They are handed to the next converted unit, exactly as a
+            # buffered top-level directive is handed to the unit that follows
+            # (`Parser._flush_directives`).  Without this the dead unit's
+            # `#ifdef` vanished while the `#endif` flushed into the live unit
+            # stayed, so the emitted `.cpp` had an orphan `#endif` and did not
+            # compile — a shape the dead unit never reached before the gate
+            # existed.
+            pending_directives: List[HirStmt] = []
             for unit_dict in units:
                 self._current_file_id = file_id
                 try:
-                    hir_unit = self._convert_unit(unit_dict, source_path, file_id)
+                    hir_unit = self._convert_unit(unit_dict, source_path, file_id,
+                                                  leading=pending_directives)
                 except PipelineError as e:
                     self._dc.error(
                         "E013",
                         f"{source_path}: {e}")
                     hir_unit = None
-                if hir_unit is not None:
-                    all_units.append(hir_unit)
+                if hir_unit is None:
+                    pending_directives.extend(
+                        self._directives_of(unit_dict.get("body", [])))
+                    continue
+                pending_directives = []
+                all_units.append(hir_unit)
 
         ctx.hir_units = all_units
         self._dc.note("N003", f"Converted {len(all_units)} unit(s) to typed HIR")
@@ -326,6 +343,18 @@ class FortranASTToHIRPass(Pass):
     # ═══════════════════════════════════════════════════════════════
     # Unit conversion
     # ═══════════════════════════════════════════════════════════════
+
+    def _directives_of(self, body: Sequence[Any]) -> List[HirStmt]:
+        """The cpp-directive HIR statements of *body*, in order.
+
+        Used to rescue the directives a dropped unit carried (see ``run``):
+        a directive is structure the emitted file needs whether or not the
+        unit around it is part of the program being built.
+        """
+        from src.hir.nodes import HirCppDirective
+        return [HirCppDirective(text=n.get("text", ""))
+                for n in body
+                if isinstance(n, dict) and n.get("__type__") == "CppDirective"]
 
     def _resolve_function_return_type(self, unit: Dict[str, Any], hir: HirUnit,
                                       kind: HirUnitKind) -> None:
@@ -557,8 +586,15 @@ class FortranASTToHIRPass(Pass):
     def _build_hir_unit(self, unit: Dict[str, Any], kind: HirUnitKind, source_file: str,
                        file_id: str, body_stmts: List[Any], optional_names: Set[str],
                        value_names: Set[str], entry_list: List[HirEntry],
-                       polymorphic_names: Optional[Set[str]] = None) -> HirUnit:
-        """Construct the HirUnit and attach ENTRY points, return type, result_name."""
+                       polymorphic_names: Optional[Set[str]] = None,
+                       leading: Optional[List[HirStmt]] = None) -> HirUnit:
+        """Construct the HirUnit and attach ENTRY points, return type, result_name.
+
+        *leading* is emitted before the unit's own body: it carries the cpp
+        directives a dropped sibling unit left behind (``run``), which must
+        stay in the file's ``#ifdef``/``#endif`` stream.
+        """
+        body = list(leading or []) + self._convert_body(body_stmts)
         hir = HirUnit(
             kind=kind,
             name=unit.get("name", ""),
@@ -573,7 +609,7 @@ class FortranASTToHIRPass(Pass):
             public_names=[n.lower() for n in unit.get("public_names", [])],
             params=self._convert_params(unit.get("params", []), optional_names,
                                         value_names, polymorphic_names),
-            body=self._convert_body(body_stmts),
+            body=body,
         )
         hir.entries = entry_list
         if not entry_list:
@@ -618,10 +654,31 @@ class FortranASTToHIRPass(Pass):
                       inherited_sizes: Optional[Dict[str, int]] = None,
                       inherited_ranks: Optional[Dict[str, int]] = None,
                       inherited_stmt_funcs: Optional[Set[str]] = None,
-                      inherited_params: Optional[Dict[str, Any]] = None) -> Optional[HirUnit]:
+                      inherited_params: Optional[Dict[str, Any]] = None,
+                      leading: Optional[List[HirStmt]] = None) -> Optional[HirUnit]:
         utype = unit.get("__type__", "")
         kind = _UNIT_KIND_MAP.get(utype)
         if kind is None:
+            return None
+
+        # A program unit can itself sit inside a conditional-compilation branch
+        # (`#ifdef X` … `CONTAINS` … `#endif`).  Then the SAME branch scope that
+        # excludes a dead statement (below, the `s.compiled` stamp) excludes
+        # the whole unit: its header line is not one this file's build
+        # compiles, so the unit declares nothing of the program being built.
+        # Converting it anyway is what left a dead branch's procedure with a
+        # converted body but no local declarations — every reference to its
+        # locals then resolved to no symbol (H007) and its expressions typed
+        # `None` (H008), and the HIR gate failed the unit, so the whole FILE
+        # produced no `.cpp` (`gap_preproc_inactive_branch_procedure`).  The
+        # branch cut belongs to the C++ compiler, but only for code that IS
+        # part of the program; a unit the build does not compile has no C++
+        # to keep, exactly as a dead COMMON must not lay out the block
+        # (`common_in_a_dead_branch_does_not_lay_out_the_block`).  `False`
+        # only: a unit with no line (a synthetic implied program) or a file
+        # with no branch answer counts as compiled (`branch_scope.is_compiled`).
+        _uline = unit.get("line", 0) or 0
+        if self._line_compiled(_uline) is False:
             return None
 
         self._param_values.clear()
@@ -654,7 +711,7 @@ class FortranASTToHIRPass(Pass):
         hir = self._build_hir_unit(
             unit, kind, source_file, file_id, body_stmts,
             optional_names, value_names, entry_list,
-            polymorphic_names=polymorphic_names)
+            polymorphic_names=polymorphic_names, leading=leading)
         self._convert_contained_units(unit, source_file, file_id, hir)
         return hir
 

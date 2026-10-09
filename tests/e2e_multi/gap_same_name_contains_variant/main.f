@@ -1,0 +1,4 @@
+      PROGRAM GAP_MAIN
+      CALL HOST1
+      CALL HOST2
+      END

@@ -526,6 +526,38 @@ class ScopedSymbolTable:
         sym = self.lookup_current(name)
         return sym is not None and sym.is_dummy
 
+    def is_dummy_procedure_symbol(self, name: str) -> bool:
+        """Whether *name*, resolved here, is a PROCEDURE dummy.
+
+        A procedure dummy is declared by ``procedure(iface) :: name``
+        (F2018 R1512, ``symbol_collector``'s PROCEDURE branch) and carries no
+        Fortran VALUE type — its declaration is a meta statement.  Its role
+        is what distinguishes it from an EXTERNAL dummy: the owning scope
+        records it with ``is_dummy`` (this name is one of that unit's
+        dummies) and ``used_as_function`` (that unit calls it).
+
+        Resolution is the ordinary per-unit one (``lookup``: the unit's own
+        scope, then the host-association chain, then the global scope), NOT
+        the unit's own scope alone.  A CONTAINS child that forwards its
+        HOST's procedure dummy — legal Fortran host association, and the
+        host's ``_p_<name>`` parameter is in scope inside the child's lambda
+        — denotes the same entity, so it must be answered here too; the
+        narrower lookup left that spelling untyped and the H008 gate then
+        rejected the child unit.  The chain cannot over-reach: a global
+        procedure symbol is never ``is_dummy``, and a child-local dummy
+        shadows the host's.
+
+        Consumers must NOT re-derive this from the HIR or from the
+        declaration SHAPE (``var_type == 'PROCEDURE'``): the declaration is
+        not in scope at the reference site, and a statement-function name or
+        a CONTAINS child is ``used_as_function`` too.  The pair
+        (``is_dummy``, ``used_as_function``) on the RESOLVED symbol is
+        exactly "a declared dummy that its unit uses as a procedure".
+        """
+        sym = self.lookup(name)
+        return (sym is not None and sym.is_dummy
+                and getattr(sym, 'used_as_function', False))
+
     def current_scope_keys(self) -> List[str]:
         """Names declared in the current unit's scope (or global if none)."""
         return list(self._current_scope().keys())

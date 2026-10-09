@@ -1041,6 +1041,32 @@ def _fold_bound(bound: Any, resolve_bound: Optional[Callable[[str], Optional[int
     return value if value is not None else bound
 
 
+def procedure_designator_cpp_type() -> CppPointerType:
+    """The C++ type of a procedure DESIGNATOR (a name whose value is an entry
+    point, not data).
+
+    A procedure designator has no Fortran VALUE type: ``CALL cb(x)`` and
+    ``call consume(cb)`` both name the procedure ``cb`` itself, and a
+    reference to it is a code address.  The type that models one is the
+    opaque ``void*`` of the Fortran ABI's call convention
+    (``abi/arg_classes.py`` ``external_dummy`` / ``external_func``,
+    ``abi/call_lowering.py`` ``_wrap_external_func`` /
+    ``_wrap_external_dummy``).  This is where the SEMANTIC producers that
+    have to name it read it from — ``derived_type_member_to_cpp_member``
+    for a procedure-pointer component, and the semantic-typing pass for a
+    PROCEDURE(iface) dummy forwarded as an actual — so the two cannot spell
+    it differently.  (Other places build the same ``void*`` for their own,
+    unrelated reasons — the ISO_C_BINDING ``C_PTR`` mapping and a
+    CHARACTER temporary's declaration — and are not this entity.)
+
+    Deliberately NOT a function-pointer type: Fortran's interface name pins
+    down no signature the ABI uses (a call goes through the callee's own
+    lowered declaration, ``call_lowering``), so a narrower C++ type would
+    invent a signature — the same reason the component mapping documents.
+    """
+    return CppPointerType(pointee_type=CppFundamentalType("void", 0))
+
+
 def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFlags] = None,
                                       resolve_bound: Optional[Callable[[str], Optional[int]]] = None,
                                       diagnose: Optional[Callable[[str, Any, str], None]] = None) -> Optional[CppStructMember]:
@@ -1097,7 +1123,7 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
         init = "nullptr" if _is_null_proc_init(member.initial_value) else None
         return CppStructMember(
             name=member.name.lower(),
-            type=CppPointerType(pointee_type=CppFundamentalType("void", 0)),
+            type=procedure_designator_cpp_type(),
             array_extents=[], init=init)
     if var_type.startswith("TYPE(") and var_type.endswith(")"):
         # Nested derived-type member: normalize to the lowercase C++ struct

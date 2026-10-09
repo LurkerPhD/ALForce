@@ -359,6 +359,21 @@ class ExprTypeResolutionPass(Pass):
         if isinstance(expr, HirLiteral):
             return self._literal_type(expr)
         if isinstance(expr, HirVariable):
+            # A BARE-NAME reference to one of this unit's procedure dummies
+            # (``procedure(iface) :: cb``) denotes the procedure ITSELF, i.e.
+            # a code address — the shape that reaches this branch as a whole
+            # ACTUAL argument (``call consume(cb)``).  The symbol table's own
+            # predicate answers it; ``_symbol_type`` cannot, because the
+            # declaration is a meta statement carrying no Fortran VALUE type
+            # (the dummy is usually the ONLY declaration of the name, so
+            # there is no implicit rule left either).  Stated HERE rather
+            # than inside ``_symbol_type`` so a CALL of the same name
+            # (``y = f(3)`` — also a HirVariable in the HIR's call model)
+            # never inherits the designator's value: its result type comes
+            # from the interface, which ``_call_type`` resolves.
+            if self._ctx.global_symbols.is_dummy_procedure_symbol(expr.name.lower()):
+                from src.type_mapping import procedure_designator_cpp_type
+                return procedure_designator_cpp_type()
             return self._symbol_type(expr.name)
         if isinstance(expr, HirArrayRef):
             return self._array_element_type(expr.name)

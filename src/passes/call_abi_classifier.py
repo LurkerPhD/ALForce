@@ -381,6 +381,23 @@ class CallABIClassifierPass(Pass):
                 # Dummy argument that is a function pointer — pass void* directly
                 return "external_dummy"
             return "external_func"
+        # A PROCEDURE dummy (``procedure(iface) :: cb``) forwarded as an
+        # ACTUAL argument — ``call consume(cb)``, ``call e%run(cb)`` — is the
+        # code address its ``_p_cb`` parameter slot already holds, exactly
+        # like the EXTERNAL dummy above.  Both roles are answered by ONE
+        # symbol-table predicate (``is_dummy_procedure_symbol``), which is
+        # also what ExprTypeResolutionPass types the designator with, so the
+        # typing and the ABI can never disagree.  Left to the defaults below
+        # the actual took ``scalar`` and was wrapped ``&cb`` — the address of
+        # a variable that is never declared in the generated C++ (the param
+        # is the opaque ``_p_cb`` slot), so the output did not compile.
+        #
+        # Checked BEFORE the ``unit_names`` arm: a dummy whose name also
+        # names a project procedure is the DUMMY here (Fortran scoping), and
+        # that arm would otherwise call it ``scalar`` on the strength of
+        # ``cur_sym is not None``.
+        if gs.is_dummy_procedure_symbol(name):
+            return "external_dummy"
         if name in unit_names:
             if name == current_name or (entry_names and name in entry_names):
                 return "scalar"  # function name in own body → return variable

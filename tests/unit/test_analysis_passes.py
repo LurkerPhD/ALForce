@@ -11,7 +11,7 @@ from src.passes.format_collector import FormatCollectorPass
 from src.passes.cross_file_map import CrossFileMapPass
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirParam, HirCall, HirCallArg, HirFormat,
-    HirVariable, HirLiteral, HirReturn,
+    HirVariable, HirLiteral, HirReturn, HirSymbol, HirDim,
 )
 
 
@@ -75,13 +75,24 @@ class TestCalleeSignatureArityDiagnostic:
 
 
 class TestArrayResultPass:
+    """The symbol table's declared element type is ``HirSymbol``.
+
+    The fixtures declare through ``declare_current``, whose contract is a
+    ``HirSymbol`` — earlier they hand-rolled a duck-typed stand-in carrying
+    only the attributes the pass happened to read at the time, so the pass
+    grew a second reader (the result's declared ``dimensions``, which the
+    caller re-renders its own result temp from) and the stand-in broke on a
+    contract it never modelled.  Declare the real element type instead.
+    """
+
     def test_detects_array_result(self):
         fn = HirUnit(kind=HirUnitKind.FUNCTION, name="arr_fn",
                      result_name="res", file_id="f1")
         ctx = PassContext()
         ctx.hir_units = [fn]
         ctx.global_symbols.enter_scope("arr_fn")
-        sym = type("Sym", (), {"is_array": True, "cpp_type": None})()
+        sym = HirSymbol(name="res", is_array=True,
+                        dimensions=[HirDim(lower=1, upper=10)])
         ctx.global_symbols.declare_current("res", sym)
         ctx.global_symbols.set_current_unit(None)
         ArrayResultPass().run(ctx, {})
@@ -93,7 +104,7 @@ class TestArrayResultPass:
         ctx = PassContext()
         ctx.hir_units = [fn]
         ctx.global_symbols.enter_scope("scalar_fn")
-        sym = type("Sym", (), {"is_array": False, "cpp_type": None})()
+        sym = HirSymbol(name="res", is_array=False)
         ctx.global_symbols.declare_current("res", sym)
         ctx.global_symbols.set_current_unit(None)
         ArrayResultPass().run(ctx, {})

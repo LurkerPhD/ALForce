@@ -90,6 +90,19 @@ def failure_key(key: str) -> str:
     return Path(key).with_suffix('').as_posix()
 
 
+def translated(cpp_candidates: Path, key: str) -> bool:
+    """Whether *key*'s stem has a conversion product.
+
+    The conversion phase keeps no state of its own, so this artifact fact —
+    does ``<cpp_candidates>/<sub>/<stem>.cpp`` exist — is the phase's only
+    judgment: :func:`run` marks the whole corpus from it after the
+    conversion, and the repair loop decides which stems to cycle from the
+    same call.  One implementation, so the two can never disagree.
+    """
+    sub, name = key.split('/', 1)
+    return (cpp_candidates / sub / f'{Path(name).stem}.cpp').exists()
+
+
 def parse_pipeline_errors(pipeline_log: Path) -> dict[str, str]:
     """``{failure key: the generator's own error text}`` for one conversion.
 
@@ -217,33 +230,32 @@ def run(ctx, reset: bool = False, force: bool = False,
     _write_gen_snapshot(cpp_candidates)
     done_sentinel.touch()
 
-    # Parse & mark failures
+    # Parse & judge.  The conversion phase keeps no state while it runs and
+    # makes no incremental mark: after the conversion it judges EVERY stem
+    # from the artifact alone — a stem whose ``.cpp`` exists is TODO
+    # (pending the next stage), one that produced none is F2C_FAIL — and
+    # writes that whole set over whatever was there.  A full overwrite is
+    # what makes a mark unable to go stale: a stem that was PASS and lost
+    # its ``.cpp`` in this conversion is marked like any other, and a stem
+    # that failed for the first time needs no special case.
     pipeline_failed = convert_project.parse_pipeline_failures(pipeline_log)
-    if pipeline_failed and state_path.exists():
-        log.action(f"Reading {state_path}", action=Action.INFO)
+    n_fail = 0
+    if state_path.exists():
         state = json.loads(state_path.read_text())
-        modified = False
-        n_marked = 0
-        # Keyed by the failed file's own directory: a bare-stem match marked
-        # whichever same-named file came first and left the rest TODO.
-        for key in list(state.get('stem_status', {}).keys()):
-            if failure_key(key) in pipeline_failed and \
-                    state['stem_status'][key] not in (st.STATE_PASS,
-                                                      st.STATE_F2C_FAIL):
-                state['stem_status'][key] = st.STATE_F2C_FAIL
-                modified = True
-                n_marked += 1
-        if modified:
-            state['updated'] = log.now_str()
-            state_path.write_text(json.dumps(state, indent=2) + '\n')
-            # The count of stems actually MARKED, not of markers seen:
-            # ``parse_pipeline_failures`` reads two marker families (a
-            # generator ``[FAIL] x.cpp`` that really produced no .cpp, and
-            # step3_parse's ``[FAIL] <source>`` for a file that failed to
-            # parse but was still emitted), so the two numbers differ and
-            # the marker count overstates the state change.
-            log.action(f"Marked {n_marked} pipeline-failed files "
-                       f"as F2C_FAIL", action=Action.INFO)
+        status = state.get('stem_status', {})
+        for src in all_sources:
+            key = f'{stem_to_subdir[src]}/{src.name}'
+            if translated(cpp_candidates, key):
+                status[key] = st.STATE_TODO
+            else:
+                status[key] = st.STATE_F2C_FAIL
+                n_fail += 1
+        state['updated'] = log.now_str()
+        state_path.write_text(json.dumps(state, indent=2) + '\n')
+        log.action(f"Conversion judgment: {len(all_sources) - n_fail} "
+                   f"stem(s) have a .cpp → TODO, {n_fail} produced none → "
+                   f"{st.color_status(st.STATE_F2C_FAIL)}",
+                   action=Action.INFO)
 
     # Summary
     categorize = []
@@ -263,14 +275,18 @@ def run(ctx, reset: bool = False, force: bool = False,
     n_ok = len(sources) - len(categorize)
     log.action(f"Converted: {n_ok} / {len(sources)} files have .cpp",
                action=Action.INFO)
-    if pipeline_failed:
+    # The verdict is the same artifact judgment the table was marked from
+    # (not the marker count, which differs: step3_parse prints one for a
+    # file that failed to parse but was still emitted), so the run's own
+    # line can never contradict the state it just wrote.
+    if n_fail:
         # NOT an OK: the conversion did not finish, and the flow stops on
         # this before the build (``edd_f2c_failures_are_fatal``).  An OK
         # here printed a success line two lines above the abort, which is
         # how a run with 18 unconverted files read as a pass (016-json-
         # fortran, 2026-10-08: the author read the count from the table on
         # disk because the run never said it).
-        log.action(f"F2C INCOMPLETE — {len(pipeline_failed)} file(s) produced "
+        log.action(f"F2C INCOMPLETE — {n_fail} file(s) produced "
                    f"no .cpp", action=Action.ERROR)
     else:
         log.action("F2C COMPLETE", action=Action.OK)

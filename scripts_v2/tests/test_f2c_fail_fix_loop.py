@@ -67,15 +67,14 @@ def _convert(ctx, key):
 
 
 def _stub_fix(ctx, converting=()):
-    """A `_run_fix` stand-in: records the stem, converts the listed ones, and
-    leaves the stem WIP exactly as the real fix flow does — including the
-    state SAVE, which `stem_keep_wip` / `et_check_extracted` both perform."""
+    """A `_run_fix` stand-in: records the stem and lands a `.cpp` for the
+    listed ones.  The F2C phase keeps NO state — the real flow's last step
+    writes nothing here — so the stub writes none either; the marks come
+    from the post-conversion judgment in `f2c.run`, not from this loop."""
     def run(c):
         c.calls.append(c.key)
         if c.key in converting:
             _convert(c, c.key)
-            c.stem_status[c.key] = st.STATE_WIP
-            c.save()
     return run
 
 
@@ -98,10 +97,10 @@ def test_f2c_fail_stems_enter_the_fix_flow(tmp_path, monkeypatch):
                                               'Source/B.f90')) == NEXT
     assert ctx.calls == ['Source/A.f90', 'Source/B.f90']
     state = st.load_state(ctx.state_path)
-    # Repaired stems keep the fix flow's own landing (WIP) so the EDD loop
-    # re-verifies them; the untouched stem is untouched.
-    assert state['Source/A.f90'] == st.STATE_WIP
-    assert state['Source/B.f90'] == st.STATE_WIP
+    # The F2C phase writes NO state: the loop leaves every stem exactly as it
+    # found it (the post-conversion judgment in f2c.run marks the corpus).
+    assert state['Source/A.f90'] == st.STATE_F2C_FAIL
+    assert state['Source/B.f90'] == st.STATE_F2C_FAIL
     assert state['Source/C.f90'] == st.STATE_TODO
 
 
@@ -161,8 +160,8 @@ def test_loop_retries_the_stems_a_round_did_not_repair(tmp_path, monkeypatch):
         # A converts on the first attempt, B only on its second.
         if c.key == 'Source/A.f90' or c.calls.count('Source/B.f90') >= 2:
             _convert(c, c.key)
-            c.stem_status[c.key] = st.STATE_WIP
-            c.save()
+        c.stem_status[c.key] = st.STATE_F2C_FAIL
+        c.save()
     monkeypatch.setattr(edd_mods, '_run_fix', run)
 
     assert edd_mods.edd_fix_f2c_failures(ctx) == NEXT
@@ -284,7 +283,7 @@ def test_a_stem_that_already_has_a_cpp_is_skipped(tmp_path, monkeypatch):
     def run(c):
         converted.append(c.key)
         _convert(c, 'src/broken.F90')
-        c.stem_status[c.key] = st.STATE_WIP
+        c.stem_status[c.key] = st.STATE_F2C_FAIL
         c.save()
     monkeypatch.setattr(edd_mods, '_run_fix', run)
 

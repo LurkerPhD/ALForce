@@ -27,6 +27,24 @@ def not_et_done(ctx) -> bool:
     return not getattr(ctx, 'et_done', False)
 
 
+def _landing_status(ctx) -> str | None:
+    """The state the shared fix flow lands a stem in, by PHASE — or ``None``.
+
+    The flow serves two phases.  The runtime phase lands ``WIP`` ("unverified
+    work — re-verify next cycle"), which is its contract and stays.
+
+    The F2C conversion phase keeps NO state while it runs: F2C_FAIL is not a
+    transition the repair makes but a judgment over the whole corpus made
+    once, after the conversion, from the artifact alone (``f2c.run``), so a
+    landing step here returns ``None`` and writes nothing.  Landing a runtime
+    state instead is what broke the invariant: on 016-json-fortran the repair
+    promoted ``src/json_file_module.F90`` to WIP with no ``.cpp`` on disk, so
+    the table read F2C_FAIL 0 while the build had no translation unit for it.
+    """
+    return (None if ctx.fail_status == st.STATE_F2C_FAIL
+            else st.STATE_WIP)
+
+
 def gap_prefix(ctx) -> str:
     """Prefix for gap tests created by THIS extraction session.
 
@@ -376,8 +394,10 @@ def et_commit(ctx) -> str:
 
 @register
 def et_check_extracted(ctx) -> str:
-    """Extraction failed after all verify retries: cleanup, keep stem WIP,
-    and signal the outer loop to retry the stem (bounded by fix_attempts)."""
+    """Extraction failed after all verify retries: cleanup, land the stem in
+    its phase's own state, and signal the outer loop to retry the stem
+    (bounded by fix_attempts).  In the F2C phase there is no state to land —
+    the flow writes nothing there."""
     if getattr(ctx, 'et_done', False):
         return NEXT
     root = PROJECT_ROOT
@@ -385,10 +405,16 @@ def et_check_extracted(ctx) -> str:
     files = {f for f in gs['by_type']['untracked']['tests']['all']
              if gap_mod.is_gap_test_path(f, gap_prefix(ctx))}
     gap_mod.cleanup_invalid_tests(files)
-    ctx.stem_status[ctx.key] = st.STATE_WIP
-    ctx.save()
-    log.action("error-to-test extraction failed — stem stays WIP",
-               action=Action.FAIL)
+    status = _landing_status(ctx)
+    if status is None:
+        log.action("error-to-test extraction failed — F2C phase keeps no "
+                   "state; the conversion judgment marks the stem",
+                   action=Action.FAIL)
+    else:
+        ctx.stem_status[ctx.key] = status
+        ctx.save()
+        log.action(f"error-to-test extraction failed — stem stays "
+                   f"{st.color_status(status)}", action=Action.FAIL)
     ctx.fix_outcome = 'retry'
     return RETRY
 
@@ -461,14 +487,25 @@ def edd_reconvert(ctx) -> str:
 
 @register
 def stem_keep_wip(ctx) -> str:
-    """Keep the stem as WIP (fixed or retry) for re-verification next cycle."""
-    ctx.stem_status[ctx.key] = st.STATE_WIP
+    """Keep the stem in its phase's own state for the next cycle.
+
+    Runtime phase: ``WIP`` — the fixed stem is unverified work the EDD loop
+    re-verifies.  F2C phase: nothing is written at all; whether the stem
+    converted is decided from its ``.cpp`` by the conversion phase's own
+    judgment after the conversion (see :func:`_landing_status`).
+    """
+    status = _landing_status(ctx)
     stem = Path(ctx.key.split('/', 1)[1]).stem
     (ctx.build_curr / ctx.key.split('/', 1)[0] / f'{stem}.o').unlink(
         missing_ok=True)
-    ctx.save()
-    log.action(f"Stem {ctx.key} kept as WIP for re-verification",
-               action=Action.OK)
+    if status is None:
+        log.action(f"Stem {ctx.key}: F2C phase keeps no state (the "
+                   f"conversion judgment marks it)", action=Action.INFO)
+    else:
+        ctx.stem_status[ctx.key] = status
+        ctx.save()
+        log.action(f"Stem {ctx.key} kept as WIP for re-verification",
+                   action=Action.OK)
     ctx.fix_outcome = 'done'
     return NEXT
 

@@ -99,13 +99,15 @@ def _have_cpp(ctx, key):
 
 def _seen_run_fix(seen, converting):
     """A ``_run_fix`` stand-in recording ``(key, fail_details)`` per stem and
-    landing a .cpp for the listed ones, exactly as the real fix flow does."""
+    landing a .cpp for the listed ones plus the state the real fix flow's own
+    last step writes in this phase (F2C_FAIL); the sweep's tail recomputes the
+    mark from the .cpp."""
     def run(c):
         seen.append((c.key, c.fail_details))
         if c.key in converting:
             _have_cpp(c, c.key)
-            c.stem_status[c.key] = st.STATE_WIP
-            c.save()
+        c.stem_status[c.key] = st.STATE_F2C_FAIL
+        c.save()
     return run
 
 
@@ -150,7 +152,7 @@ def test_sweep_is_reachable_under_the_default_target(tmp_path, monkeypatch):
     assert [k for k, _ in seen] == ['Source/A.F90']
     # ...and the repaired stem is not a --target PASS suspect: the sweep is
     # NOT downstream of the suspect selection, it handed the repaired stem
-    # back as WIP for the later loop to verify.
+    # back as TODO for the later loop to verify.
     assert ctx.suspect == ['Source/B.F90']
 
 

@@ -204,12 +204,11 @@ def edd_ensure_candidates(ctx) -> str:
 def _translated(ctx, key: str) -> bool:
     """Whether *key* now has a conversion product.
 
-    The state table cannot answer this: ``f2c.run`` sets F2C_FAIL and never
-    clears it, so a stem reconverted successfully after a repair keeps its
-    old status.  The `.cpp` is the evidence the repair actually landed.
+    Delegates to the conversion phase's own judgment (``f2c.translated``) so
+    the loop and the post-conversion marking can never disagree about what
+    "converted" means.
     """
-    sub, name = key.split('/', 1)
-    return (ctx.cpp_candidates / sub / f'{Path(name).stem}.cpp').exists()
+    return f2c_mod.translated(ctx.cpp_candidates, key)
 
 
 @register
@@ -234,10 +233,13 @@ def edd_fix_f2c_failures(ctx) -> str:
 
     The loop ends when no F2C_FAIL stem is left, when the remaining stems
     have spent ``max_fix_attempts``, or when a whole round converts nothing
-    (no progress — the guarantee that it cannot spin).  A stem the fix did
-    not convert is put back to F2C_FAIL: the fix sub-process lands its
-    unverified work as WIP, and promoting an unconverted stem to WIP would
-    hand the EDD loop a consumer that will silently fall back to Fortran.
+    (no progress — the guarantee that it cannot spin), and it decides all
+    three from the artifact: a stem has a ``.cpp`` or it does not.  It
+    writes NO state — the conversion phase's one judgment (``f2c.run``'s
+    overwrite, keyed on the same artifact) owns the marks, and it re-runs
+    after every reconversion a src/-changing fix triggers.  So a stem is
+    never promoted out of F2C_FAIL by the repair flow: what the table says
+    is what ``.cpp`` exist.
     """
     if not ctx.fix:
         return NEXT
@@ -278,20 +280,16 @@ def edd_fix_f2c_failures(ctx) -> str:
                        action=Action.WARN)
             break
         pending = still
-    restored = [k for k in failed if not _translated(ctx, k)]
-    n_fixed = len(failed) - len(restored)
-    if restored:
-        # Apply the restoration to the table as it stands NOW, not to the
-        # snapshot taken before the loop: a fix that modified src/ reconverted
-        # the corpus, and that rewrite may have added stems this snapshot
-        # never saw.  Saving the snapshot would drop them.
-        live = st.load_state(ctx.state_path)
-        for key in restored:
-            live[key] = st.STATE_F2C_FAIL
-        ctx.stem_status = live
-        ctx.save()
-    log.action(f"conversion repair: {n_fixed} of {len(failed)} stem(s) now "
-               f"have a .cpp, {len(restored)} left "
+    # The loop writes no state: F2C_FAIL is decided from the artifact alone
+    # by the conversion phase (``f2c.translated``), and ``f2c.run`` overwrites
+    # the whole table from it after every conversion — including the
+    # reconversion a src/-changing fix triggers, which re-judges the stems
+    # this loop just cycled.  So here it only reports what the artifact says;
+    # writing a mark from the loop would be a second, disagreeing authority.
+    left = sum(1 for k in failed
+               if not f2c_mod.translated(ctx.cpp_candidates, k))
+    log.action(f"conversion repair: {len(failed) - left} of {len(failed)} "
+               f"stem(s) now have a .cpp, {left} left "
                f"{st.color_status(st.STATE_F2C_FAIL)}", action=Action.INFO)
     return NEXT
 

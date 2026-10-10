@@ -1411,9 +1411,12 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
 
     results: list[RunResult] = []
     for t in unit_tests:
-        r = _load_cached_unit(t)
-        if r is None:
-            r = _run_unit_test(t)
+        # Unit tests are NEVER cached.  A unit verdict is a statement about
+        # ``src/`` right now; a stored PASS on a pytest file is a held-over
+        # result, not a measurement, and re-running a pytest file is cheap.
+        # So there is no fingerprint for a pytest kind — see _fingerprint and
+        # save_results, which refuse to write one.
+        r = _run_unit_test(t)
         results.append(r)
         if on_result:
             on_result(r)
@@ -1478,14 +1481,6 @@ def _run_configs(configs: list[tuple[str, bool]], tests: list[str],
         for r in flat:
             on_result(r)
     return flat
-
-
-def _load_cached_unit(name: str) -> RunResult | None:
-    """Reuse the cached unit PASS when the unit file/src fingerprints match."""
-    cfg = 'i4_pytest'
-    if _load_fingerprint(name, cfg) != _unit_fingerprint(name):
-        return None
-    return RunResult(name, 'pytest', False, PASS)
 
 
 # ── content fingerprints (results cache) ──────────────────────
@@ -1601,18 +1596,19 @@ def _src_dependent_fingerprint(src: Path | list[Path] | None) -> str:
     return f'{_md5_text(text) if srcs else ""}|{m:.6f}'
 
 
-def _unit_fingerprint(name: str) -> str:
-    return _src_dependent_fingerprint(pytest_test_file(name))
-
-
 def _fingerprint(test: str, fc: str = 'gfortran', int8: bool = False) -> str:
     """Cache fingerprint for *test* under config (fc, int8).
 
     e2e tests fingerprint the generated artifact set (content md5) — an
     src/ change that does not alter a test's .cpp set makes re-running that
-    test redundant.  A pytest unit test fingerprints its .py file, and a
-    codegen_check test its .f source; both also carry the newest src/ mtime,
-    so a transpiler change misses the cache.
+    test redundant.  A codegen_check test fingerprints its .f source plus the
+    newest src/ mtime.
+
+    A pytest-kind test has NO fingerprint: it is never cached (see _run_unit_test
+    and save_results).  A unit verdict is a statement about src/ right now, and
+    holding over a stored PASS on a .py file is a held-over result, not a
+    measurement.  Returning a falsy value here keeps the cache-miss contract
+    for every caller — the pytest branch in run_all does not consult it.
     """
     kind = classify_test(test)
     if kind == KIND_RUNTIME:
@@ -1621,12 +1617,7 @@ def _fingerprint(test: str, fc: str = 'gfortran', int8: bool = False) -> str:
         return _src_dependent_fingerprint(
             [runtime_test_file(test), RUNTIME_DIR / 'check.h'])
     if kind in PYTEST_KINDS:
-        # A pytest test IS its .py file — the SAME resolver the loader
-        # compares against (_load_cached_unit).  Routing it through
-        # find_source() here (the Fortran-source resolver) stored an empty
-        # content hash ('|<mtime>'), which the loader's '<md5>|<mtime>'
-        # never matched: 0/146 unit hits, pytest re-run every invocation.
-        return _unit_fingerprint(test)
+        return ''
     if kind == KIND_CODEGEN_CHECK:
         return _src_dependent_fingerprint(find_source(test))
     return _cpp_set_fingerprint(test, fc, int8)
@@ -1724,6 +1715,14 @@ def save_results(results: list[RunResult], results_dir: Path | None = None) -> N
         cfg = r.config
         if r.status != PASS:
             data.get(r.test, {}).pop(cfg, None)
+            if not data.get(r.test):
+                data.pop(r.test, None)
+            continue
+        if classify_test(r.test) in PYTEST_KINDS:
+            # A pytest test is never cached, so it gets no entry — and any
+            # held-over one (from before this rule) is dropped here, so the
+            # yaml self-heals instead of carrying a dead i4_pytest key.
+            data.get(r.test, {}).pop('i4_pytest', None)
             if not data.get(r.test):
                 data.pop(r.test, None)
             continue

@@ -1,0 +1,10 @@
+# gap_rename_reexport_declared_name
+#
+# All three files are converted.  m2 and main live in their OWN translation
+# units, so m2's `use gap_reexp_m1` takes ModuleUsePass's CROSS-FILE branch
+# — the one that builds ext_var_entries WITHOUT a "declared" key.  That is
+# the branch the existing single-file gap_module_use_rename_* cases never
+# reach (they share one TU and take the same-TU branch, which does write it).
+m1.f90
+m2.f90
+main.f90

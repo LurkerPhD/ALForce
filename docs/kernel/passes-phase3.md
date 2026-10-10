@@ -786,16 +786,16 @@ attributes 含 `PARAMETER` 的声明；递归 `contains`。
 ### 5.3 `_resolve_unit`（`:204-220`）
 
 ```
-gs.set_current_unit(hu.name.lower(), host_name=host_name, file_id=hu.file_id or "")  # :212-213
+gs.set_current_unit(hu.name.lower(), host_key=host_key, file_id=hu.file_id or "")
 try:
     for stmt in hu.body: self._walk(stmt)
 finally:
     gs.set_current_unit(None)
 for child in hu.contains:
-    self._resolve_unit(child, host_name=hu.name.lower())   # :219-220
+    self._resolve_unit(child, host_key=unit_scope_key(hu))
 ```
 
-`host_name` 是「本单元是某 CONTAINS 子程序时其直接宿主」，与符号表的宿主链一致
+`host_key` 是「本单元是某 CONTAINS 子程序时其直接宿主」的**作用域键**，与符号表的宿主链一致
 （`:208-211` 注释；消费见 `_lookup_in_hosts`）。
 
 ### 5.4 `_walk`（`:222-237`）
@@ -848,9 +848,12 @@ for fname in _cached_fields(type(node)):
 3. 缺 → `sym = gs.lookup_global(low)`（COMMON 成员在全局作用域；`:285-289`）。
 4. 缺 → `sym = _lookup_in_hosts(low)`（宿主链；`:290-293`）。
 
-**`_lookup_in_hosts`（`:397-410`）**：遍历 `gs.host_chain_names(self._current_unit)`，
-对每个宿主 `gs.lookup_in_unit(host, low)`，首个命中返回。宿主链是符号表的权威事实
-（由 SymbolCollector 记录），本 pass 读它而不重推（`:398-403` 注释）。
+**`_lookup_in_hosts`**：遍历 `gs.host_chain(self._current_unit)`（**作用域键**链），
+对每个宿主 `gs.lookup_in_key(host_key, low)`，首个命中返回。宿主链是符号表的权威
+事实（由 SymbolCollector 记录），本 pass 读它而不重推。
+
+按**键**而非名字：一个文件里两个宿主各有同名 CONTAINS 子程序时，宿主名会落到
+「第一个注册的同名单元」（`gap_same_named_contains_host_member_type`）。
 
 **`_symbol_type(name)`（`:296-395`）**——把名字解析成 `CppType`，**这是最长的一个**：
 

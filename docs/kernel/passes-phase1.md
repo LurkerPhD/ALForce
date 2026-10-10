@@ -334,10 +334,10 @@ run(ctx, input_data)                              # :101-189
 │
 ├─ Phase 2: for hu in ctx.hir_units: _annotate(hu)   # :178-179
 │     _annotate 内部（:160-178）:
-│        set_current_unit(_scope_name_for(hu), host_name=..., file_id=hu.file_id)
+│        set_current_unit(_scope_name_for(hu), host_key=..., file_id=hu.file_id)
 │        imported = _use_imported_local_names(hu, inherited)   # :130-158
 │        _annotate_unit_usage(hu, imported)                     # :469-527
-│        对 hu.contains 递归，host_name=hu.name
+│        对 hu.contains 递归，host_key=unit_scope_key(hu)
 │
 ├─ self._symbols.set_current_unit(None)           # :184  ← 收尾清 current unit
 ├─ ctx._cray_pointer_map = dict(self._cray_pointer_map)   # :187
@@ -381,7 +381,7 @@ run(ctx, input_data)                              # :101-189
    - `self._cray_pointer_map[(uname, pointee)] = pointer`（`:351-355`）；
    - pointee 名 → `is_array=True, dimensions=hdims`（`:356-369`）。
 
-8. **递归 CONTAINS**：`for child in hu.contains: set_host(child.name, uname); _collect_from_hir_unit(child, flags)`（`:464-468`）。
+8. **递归 CONTAINS**：`set_host(unit_scope_key(child), unit_scope_key(hu))` —— 宿主记录两端都是**作用域键** `(file_id, unit_name)`；同名子程序的键相同而名字不唯一，用名字会把两个宿主混为一谈。
 
 ### 3.5 COMMON 的登记（`:529-640`）
 

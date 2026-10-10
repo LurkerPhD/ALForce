@@ -169,7 +169,7 @@ raise PassDependencyError(...)           # 生产路径：硬失败
 
 | 方法 | 行 | 语义 |
 |---|---|---|
-| `set_current_unit(name, host_name=None, file_id="")` | 127 | 切换当前 unit 作用域；`name` 为 `None` 时清空。`file_id` 用于区分**同名不同文件**的 unit |
+| `set_current_unit(name, host_key=None, file_id="")` | 192 | 切换当前 unit 作用域；`name` 为 `None` 时清空。`file_id` 用于区分**同名不同文件**的 unit |
 | `lookup(name)` | 289 | 当前 unit scope 优先，再 fallback；**会**解析到 unit-local 声明 |
 | `lookup_current(name)` | 337 | 只看当前 unit scope |
 | `lookup_global(name)` | 346 | 只看全局 scope |
@@ -372,7 +372,7 @@ parser 只能折叠**本 unit 局部** PARAMETER，于是把符号名留在
    compiler=ctx.fortran_compiler)`（57-59）——**注意：不带 `mixed_build`**。
 3. `self._module_params = self._build_module_param_table(ctx.hir_units)`（70）。
    这是**本 pass 的实例态**（非 ctx 字段），用于按「定义模块」查 PARAMETER。
-4. `for hu in ctx.hir_units: self._resolve_tree(hu, gs, flags, ctx, host_name=None)`（72-73）。
+4. `for hu in ctx.hir_units: self._resolve_tree(hu, gs, flags, ctx, host_key=None)`（72-73）。
 5. `gs.set_current_unit(None)`（75），返回 `PassResult.success(input_data)`（76）。
 
 #### 2.1.2 `_build_module_param_table` + `_collect_params`（78-109）
@@ -411,12 +411,12 @@ parser 只能折叠**本 unit 局部** PARAMETER，于是把符号名留在
 
 #### 2.1.5 `_resolve_tree`（162-188）——递归
 
-- `gs.set_current_unit(hu.name.lower(), host_name=host_name, file_id=hu.file_id or "")`（183-184）。
+- `gs.set_current_unit(hu.name.lower(), host_key=host_key, file_id=hu.file_id or "")`。
 - `self._resolve_unit(hu, gs, flags, ctx)`（185）。
-- `for child in getattr(hu, 'contains', []): self._resolve_tree(child, ..., host_name=hu.name.lower())`（186-188）。
+- `for child in getattr(hu, 'contains', []): self._resolve_tree(child, ..., host_key=unit_scope_key(hu))`。
   —— **递归是必需的**：代码注释（`src/passes/kind_resolution.py:165-181`）记录
   `LA_XISNAN` 内嵌 `SISNAN`→`SLAISNAN` 两层，只用一层会漏。
-  host_name 显式传参是为了「同名不同 host 的 child 不互相污染」。
+  host_key 显式传参是为了「同名不同 host 的 child 不互相污染」。
 
 #### 2.1.6 `_resolve_unit`（190-286）
 
@@ -496,7 +496,7 @@ parser 只能折叠**本 unit 局部** PARAMETER，于是把符号名留在
 3. `for _round in range(len(units) + 1):`（81）
    - `progress = False`；`deferred = False`（82-83）。
    - `for hu in units:`（84）
-     - `gs.set_current_unit(hu.name.lower(), host_name=host_map.get(hu.name.lower()))`（92-94）
+     - `gs.set_current_unit(hu.name.lower(), file_id=hu.file_id or "")`（宿主由符号表的键记录派生）
        —— **不带 file_id**。
      - `p, d = self._resolve_unit(hu, ctx)`（95）；`progress |= p`；`deferred |= d`（96-97）。
    - `if not deferred: break`（98-99）—— 全部收敛，正常退出。
@@ -1440,9 +1440,9 @@ name=ptr_array_type_name(elem_str))` 并 `is_array=False; dimensions=[]`（370-3
 
 #### 2.9.2 `_resolve_unit_tree`（53-73）——递归
 
-`gs.set_current_unit(hu.name.lower(), host_name=host_name, file_id=hu.file_id or "")`（68-69）；
+`gs.set_current_unit(hu.name.lower(), host_key=host_key, file_id=hu.file_id or "")`；
 `_resolve_unit_params(hu, file_id, gs, impl_types, ctx)`（70）；
-对 `hu.contains` 递归，`host_name=hu.name.lower()`（71-73）。理由（注释 53-67）：
+对 `hu.contains` 递归，`host_key=unit_scope_key(hu)`。理由（注释 53-67）：
 module→subprogram→internal 三层嵌套的最内层 dummy 若漏解，其 lambda 的 void* 解引用块为空。
 
 #### 2.9.3 `_collect_declared_param_types`（105-133）
@@ -1758,7 +1758,7 @@ Dict[Tuple[str, str], Dict[int, str]]
    - `gs.set_current_unit(hu.name.lower(), file_id=hu.file_id or "")`（46-47）。
    - `self._scan(hu, array_results, array_shapes, gs)`（48）。
    - 对每个 `child in hu.contains`（49）：`gs.set_current_unit(child.name.lower(),
-     host_name=hu.name.lower(), file_id=hu.file_id or "")`（50-52）；
+     host_key=unit_scope_key(hu), file_id=hu.file_id or "")`；
      `self._scan(child, ...)`（53）。
 4. `gs.set_current_unit(None)`（54）；写 ctx（56-57）。
 

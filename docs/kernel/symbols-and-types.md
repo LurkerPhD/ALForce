@@ -89,9 +89,9 @@
 | `_unit_name_keys` | `Dict[str, List[Tuple[str,str]]]` | 名 → 注册顺序的键列表（`:52`） |
 | `_current_unit` | `Optional[Tuple[str,str]]` | 当前单元键（`:53`） |
 | `_current_unit_name` | `Optional[str]` | 当前单元小写名（`:54`） |
-| `_current_host` | `Optional[str]` | 当前 CONTAINS 子程序的直接宿主（`:55`） |
-| `_host_unit` | `Dict[str,str]` | CONTAINS 子单元 → 宿主（`:56`） |
-| `_intrinsics` | `Dict[str,HirSymbol]` | 内建名表，**不进入作用域 dict**（`:57`，`:62-74`） |
+| `_current_host_key` | `Optional[Tuple[str,str]]` | 当前 CONTAINS 子程序的直接宿主，**作用域键**（`:89`） |
+| `_host_unit` | `Dict[Tuple[str,str], Tuple[str,str]]` | CONTAINS 子单元键 → 宿主键（`:101`） |
+| `_intrinsics` | `Dict[str,HirSymbol]` | 内建名表，**不进入作用域 dict**（`:102`） |
 
 **作用域编号**：scope 0 = 全局（跨单元实体：子程序/函数/ENTRY 名、COMMON 成员、
 EXTERNAL、内建）；每个程序单元一个独立作用域（`:36`，`:94`）。
@@ -151,13 +151,26 @@ EXTERNAL、内建）；每个程序单元一个独立作用域（`:36`，`:94`�
 
 ### 1.5 宿主关联（CONTAINS）
 
-- `set_host(child, host)`：登记 `child→host`（`:172`）。
-- `host_chain_names(unit)`：从 `_current_host`（权威）或 `_host_unit` 回退，沿链上行，
-  带去环守卫（`:182-204`）。
-- `set_current_unit(unit, host_name, file_id)`：`file_id` 选具体单元；`host_name` 是
-  「当前单元的直接宿主」，**权威高于** `_host_unit` 映射（`:127-170`）。
-- `host_chain_names` 被称为「宿主关联的唯一权威」——注释云云（`:193-196`）；
-  **代码事实**是它返回 `List[str]`，供 `lookup()`（`:325`）与类型解析消费。
+- `unit_scope_key(unit)`：作用域键的**唯一构造点** `(file_id or "", unit_name.lower())`（`:38`）。
+- `set_host(child_key, host_key)`：登记 `child→host`，**两端都是作用域键**
+  `(file_id, unit_name)`。
+- `host_chain(unit)`：从 `_current_host_key`（权威）或 `_host_unit` 回退，沿链上行，
+  带去环守卫；返回**键**的列表。
+- `host_chain_names(unit)`：`host_chain` 的名字投影，只给按名字键控自身表的读者
+  （如 `external_module_use`）。
+- `set_current_unit(unit, host_key, file_id)`：`file_id` 选具体单元；`host_key` 是
+  「当前单元的直接宿主」，**权威高于** `_host_unit` 映射。
+- `current_unit_context()` / `set_current_unit_context()`：保存/恢复**整个**
+  当前单元上下文（单元键 + 宿主键）。只存键不够：同名子程序的键相同，宿主无法
+  从记录反推（`gap_same_named_contains_host_member_type`）。
+- `lookup_in_key(key, name)`：按**身份**查某单元自身作用域（无宿主/全局回退），
+  是宿主链消费者的入口；`lookup_in_unit(name, …)` 保留给按源码名（模块名）查的
+  调用点。
+
+**为什么是键不是名字**：宿主关联是**单元身份**的函数（F2018 19.3）。一个文件里
+两个宿主各有同名 CONTAINS 子程序时，子程序名与宿主名都不足以定位；宿主记录的
+键（子程序的键）对两个同名子程序相同，值若是名字又会落到「第一个注册的同名
+单元」——即另一个文件的宿主。
 
 ### 1.6 语义查询
 
@@ -169,7 +182,7 @@ EXTERNAL、内建）；每个程序单元一个独立作用域（`:36`，`:94`�
 | `is_intrinsic(name)` | `:533` | `_intrinsics` 表（小写查） |
 | `is_save(name)` | `:536` | `lookup()` 后 `is_save` |
 | `current_scope_keys()` | `:529` | 当前（或全局）作用域键列表 |
-| `current_unit_key()` / `set_current_unit_key()` | `:206` / `:215` | 保存/恢复当前单元**键**（名字不足以区分同名单元） |
+| `current_unit_context()` / `set_current_unit_context()` | `:318` / `:336` | 保存/恢复当前单元**上下文**（单元键 + 宿主键；名字与键都不足以唯一确定宿主关联） |
 
 ### 1.7 内建预载
 

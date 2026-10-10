@@ -129,7 +129,7 @@ return PassResult.success(input_data)          # :63  —— 永不返回 failur
 5. `self._mark_fno_automatic_save(hu, ctx)`（`:74`）。
 
 递归 `contains`（`:76-86`）：对每个带 `name` 的子单元先
-`set_current_unit(child.name.lower(), host_name=hu.name.lower(), file_id=...)` 再递归，递归后把
+`set_current_unit(child.name.lower(), host_key=unit_scope_key(hu), file_id=...)` 再递归，递归后把
 当前单元恢复为 `hu.name`（`:78-84`）；**不带 name 的子单元直接递归、不切作用域**（`:85-86`）。
 
 #### 四个标记分支的精确判据
@@ -235,7 +235,7 @@ return PassResult.success(input_data, diagnostics=self._dc)         # :82
 
 `_scan_hir_unit`（`:84-127`）：
 
-1. 重设当前作用域为 `hu`（带 `host_name`，`:96-99`）。
+1. 重设当前作用域为 `hu`（带 `host_key`，`:96-99`）。
 2. `src_file = hu.source_file or "_unknown_"`（`:100`），取本文件 `seen` 集合（`:101-102`）。
 3. `self._collect_simple_int_params(body)`（`:107`）——**第一趟**：把 `HirLiteral` 且
    `lit_type == "INTEGER"` 的简单 PARAMETER 先填进 `self._param_values`（`:129-144`），
@@ -243,7 +243,7 @@ return PassResult.success(input_data, diagnostics=self._dc)         # :82
 4. **第二趟**：遍历 `HirDeclaration`，只要 `var_type == "PARAMETER"` 或属性含 `PARAMETER`
    （`:111-113`），对每个有 `name` 且 `init_value is not None` 的 `sym` 调
    `_collect_param_symbol(...)`（`:116-122`）。
-5. 递归 `contains`，`host_name=hu.name.lower()`（`:124-127`）。
+5. 递归 `contains`，`host_key=unit_scope_key(hu)`。
 
 `_collect_param_symbol`（`:146-204`）逐符号：
 
@@ -409,7 +409,7 @@ for hu in hir_units:                                            # :279
     transformed += self._walk_body(hu.body, gs)                 # :282
     for contained in getattr(hu, 'contains', []):               # :284
         gs.set_current_unit(contained.name.lower(),
-                            host_name=hu.name.lower(), file_id=...) # :285-287
+                            host_key=unit_scope_key(hu), file_id=...)
         transformed += self._walk_body(contained.body, gs)      # :288
 gs.set_current_unit(None)                                       # :289
 if transformed: dc.note("N005", f"Transformed {transformed} ...")  # :291-292
@@ -501,7 +501,7 @@ for hu in hir_units:                                                     # :408
     gs.set_current_unit(hu.name.lower(), file_id=hu.file_id or "")      # :409-410
     total_converted += _walk_body(hu.body, gs)                          # :411
     for contained in getattr(hu, 'contains', []):                       # :413
-        gs.set_current_unit(contained.name.lower(), host_name=hu.name.lower(), file_id=...)  # :414-416
+        gs.set_current_unit(contained.name.lower(), host_key=unit_scope_key(hu), file_id=...)
         total_converted += _walk_body(contained.body, gs)               # :417
 gs.set_current_unit(None)                                                # :418
 # ── 独立第二循环：声明初始化器（不在 _walk_body 路径上）──

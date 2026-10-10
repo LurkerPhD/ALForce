@@ -25,8 +25,9 @@ from src.hir.implicit import default_implicit_type_name
 from src.hir.keyword_args import associate_actuals
 from src.hir.type_identity import cpp_type_identity, literal_cpp_type
 from src.symbol_table import ScopedSymbolTable
+from src.hir import branch_scope
 from src.hir.nodes import (
-    HirUnit, HirStmt, HirCall, HirCallArg,
+    HirUnit, HirUnitKind, HirStmt, HirCall, HirCallArg,
     HirFunctionCall, HirVariable, HirLiteral,
 )
 # The single authority for "which HIR attribute holds a sub-expression".
@@ -132,9 +133,31 @@ class GenericInterfaceResolvePass(Pass):
         # ── Process each HirUnit ──
         module_proc_map: Dict[str, str] = ctx.module_proc_map or {}
 
+        # module name → its HIR unit.  Built ONCE per run: every unit's
+        # interface scope is derived from the module graph, and rebuilding the
+        # index per unit would make the pass quadratic in the number of
+        # modules (NASTRAN/LAPACK convert thousands).  Only MODULE units are
+        # indexed: a USE statement can only name a module, so a same-named
+        # subroutine must not stand in for one.
+        modules_by_name: Dict[str, HirUnit] = {}
+        for mod in h_units:
+            if mod.kind != HirUnitKind.MODULE:
+                continue
+            mname = (getattr(mod, 'name', '') or '').lower()
+            if mname and mname not in modules_by_name:
+                modules_by_name[mname] = mod
+
+        # Per-module interface-export memo.  Run-scoped because the module
+        # graph does not change during the pass: it makes the transitive walk
+        # linear in the graph instead of re-walking each module's closure for
+        # every unit.
+        iface_memo: Dict[str, Dict[str, Set[str]]] = {}
+        closure_memo: Dict[str, Set[str]] = {}
+
         for hu in h_units:
             unit_interface_map, unit_contained = self._interface_scope_for(
-                hu, h_units, interface_map, contained_index)
+                hu, contained_index, modules_by_name,
+                iface_memo, closure_memo)
             self._walk_body(hu.body, unit_interface_map, unit_contained,
                             type_cache, ctx.int_width, ctx.real_width,
                             module_proc_map, (hu.name or "").lower())
@@ -148,26 +171,50 @@ class GenericInterfaceResolvePass(Pass):
         return PassResult.success(input_data)
 
     @staticmethod
-    def _interface_scope_for(hu: HirUnit, h_units: List[HirUnit],
-                             interface_map: Dict[str, List[str]],
+    def _interface_scope_for(hu: HirUnit,
                              contained_index: Dict[str, HirUnit],
+                             modules_by_name: Dict[str, HirUnit],
+                             memo: Dict[str, Dict[str, Set[str]]],
+                             closure_memo: Dict[str, Set[str]],
                              ) -> "tuple[Dict[str, List[str]], Dict[str, HirUnit]]":
-        """The interface map + procedure table *hu* may resolve against.
-
-        ``ctx.interface_map`` merges EVERY unit's INTERFACE blocks into one
-        flat table, and ``h_units`` holds every MODULE in the conversion — so
-        unit A would otherwise resolve a call against unit B's generic
-        interface, and a ``module procedure`` of an unrelated module passed as
-        the same file would supply the signature.
+        """The generic interfaces + procedure table *hu* may resolve against.
 
         A unit sees only:
 
         * interface blocks declared in its OWN tree (itself plus its
           ``contains`` children), and
-        * for a module, the blocks of the modules it transitively USEs —
-          use association makes a generic interface public, so the caller in
-          the repro (a bare subroutine with ``use gm``) legitimately resolves
-          against the interface ``gm`` declares.
+        * the blocks it reaches through USE — use association makes a generic
+          interface public, so the caller in the repro (a bare subroutine with
+          ``use gm``) legitimately resolves against the interface ``gm``
+          declares.
+
+        Both the NAME a unit may resolve and the SPECIFICS that name selects
+        come from the declaring module's own INTERFACE block, carried here by
+        the shared authority (``src.hir.use_visibility.module_visible_generics``)
+        — never from the flat, last-writer-wins ``ctx.interface_map``, which
+        would let a module the unit never USEd decide the answer when two
+        modules declare a generic under the same spelling.  The shared walk
+        applies the ONLY/rename and PRIVATE-visibility rules at every hop,
+        because use association is transitive (F2018 11.2.2 / 19.3.1).  Walking
+        it locally instead got three things wrong, each a distinct failure:
+
+        * one hop only dropped a generic declared in a module reached through
+          an intermediate facade.  Measured (json-fortran, jf_test_34):
+          ``json_core`` is declared in ``json_value_module``, the caller
+          reaches it through the facade ``json_module`` (which only does
+          ``use json_value_module``), the reference stayed spelled as the
+          generic, and the untyped HirFunctionCall tripped the H008 gate.
+        * ignoring ONLY/rename made the chain a claim about *everything* the
+          reached modules declare, so a name the unit never imported could be
+          rewritten to another module's specific — a silent wrong answer
+          (``use facade, only: other`` still imported the facade's
+          re-exported ``gen``).
+        * ignoring the declaring module's visibility leaked a PRIVATE generic.
+
+        The name the shared walk yields is the spelling accessible in the used
+        module; it is then translated through THIS unit's own USE statement
+        (the ``local => declared`` half), so ``use spec, only: mygen => gen``
+        binds ``mygen`` to ``gen``'s specifics.
 
         The procedure table is narrowed the same way: a specific procedure's
         signature is only admissible when it is defined in a unit this one can
@@ -177,40 +224,73 @@ class GenericInterfaceResolvePass(Pass):
         without a signature.
         """
         from src.hir.nodes import HirInterfaceBlock, HirUseStmt
+        from src.hir.use_visibility import (
+            module_use_closure, module_visible_generics,
+            use_imports_name, use_local_name,
+        )
 
         family = [hu] + list(getattr(hu, 'contains', []) or [])
-        visible = list(family)
 
-        # Interface blocks are HIR nodes in the unit's own body; a unit also
-        # sees those of every module it USEs (use association).
-        used: set = set()
+        # A generic is resolved by the SPELLING THE CALL SITE USES, so the
+        # scope map is keyed by that spelling; a USE rename
+        # (``use spec, only: mygen => gen``) binds ``mygen`` while the specific
+        # list belongs to the DECLARED ``gen``.  The specifics come from the
+        # DECLARING module's own INTERFACE block (the shared walk carries
+        # them), never from ``interface_map`` — that map is flat and
+        # last-writer-wins, so reading the list back out of it lets a module
+        # the unit never USEd decide the answer.
+        scoped_ifaces: Dict[str, List[str]] = {}
+
+        # ── (a) Interfaces declared in the family itself (host association) ──
         for u in family:
             for stmt in getattr(u, 'body', []) or []:
-                if isinstance(stmt, HirUseStmt) and stmt.module_name:
-                    used.add(stmt.module_name.lower())
-        for mod in h_units:
-            if (getattr(mod, 'name', '') or '').lower() in used:
-                visible.append(mod)
-
-        declared: set = set()
-        for u in visible:
-            for stmt in getattr(u, 'body', []) or []:
-                if isinstance(stmt, HirInterfaceBlock) and stmt.name \
+                if branch_scope.is_compiled(stmt) \
+                        and isinstance(stmt, HirInterfaceBlock) and stmt.name \
                         and stmt.procedures:
-                    declared.add(stmt.name.lower())
+                    scoped_ifaces[stmt.name.lower()] = list(stmt.procedures)
 
-        # The procedure table is narrowed the same way: a specific procedure's
-        # signature is only admissible when it is defined in a unit this one
-        # can see.  ``contained_index`` (every MODULE of the conversion) is the
-        # authority for "defined in the conversion"; a name outside it may
-        # still be a native module procedure, which ``_match_procedure``
-        # handles without a signature.
-        scoped_procs = {
-            cname: child for cname, child in contained_index.items()
-            if any(child in getattr(u, 'contains', []) for u in visible)
-        }
-        scoped_ifaces = {n: interface_map[n] for n in declared
-                         if n in interface_map}
+        # ── (b) Interfaces reachable through USE, through this unit's own USE ──
+        # ``reached`` is the union of the direct targets' USE closures, so the
+        # graph is summarized once (module_use_closure's memo) and this unit's
+        # cost is O(direct targets), not O(closure).
+        #
+        # The generic names come from the transitive walk, which applies each
+        # hop's visibility and ONLY/rename gate, so a name reached through an
+        # intermediate facade is included exactly as if the chain were direct.
+        reached: Set[str] = set()
+        for u in family:
+            for stmt in getattr(u, 'body', []) or []:
+                if not (isinstance(stmt, HirUseStmt) and stmt.module_name):
+                    continue
+                target = stmt.module_name.lower()
+                exports, _cyclic = module_visible_generics(
+                    target, modules_by_name, memo)
+                for acc, specifics in exports.items():
+                    if use_imports_name(stmt, acc):
+                        # setdefault: the unit's OWN declaration (step a) and
+                        # any earlier USE win, matching the precedence the
+                        # shared walk applies within a module.
+                        scoped_ifaces.setdefault(use_local_name(stmt, acc),
+                                                 sorted(specifics))
+                reached |= module_use_closure(target, modules_by_name,
+                                              closure_memo)
+
+        # ── (c) Narrow the procedure table ──
+        # A contained subprogram is visible here when its host is the unit
+        # itself, its CONTAINS tree, or a module THIS unit reaches through USE
+        # — never a module some OTHER unit used, or a call could resolve
+        # against a procedure the unit cannot see.  Collected by walking the
+        # visible hosts' OWN CONTAINS lists (not by scanning every contained
+        # subprogram against every host), so the cost is the visible subtree,
+        # not |contained_index| x |visible|.
+        visible = family + [modules_by_name[n] for n in reached
+                            if n in modules_by_name]
+        scoped_procs: Dict[str, HirUnit] = {}
+        for u in visible:
+            for child in getattr(u, 'contains', []) or []:
+                cname = (getattr(child, 'name', '') or '').lower()
+                if cname in contained_index:
+                    scoped_procs[cname] = contained_index[cname]
         return scoped_ifaces, scoped_procs
 
     def _walk_body(self, body: List[HirStmt], interface_map: Dict[str, List[str]],

@@ -32,6 +32,9 @@ from src.hir.nodes import (
     HirSymbol, HirUnit, HirExpr, HirStructureDef,
 )
 from src.hir import branch_scope
+from src.hir.use_visibility import (
+    use_imports_name, use_local_name, var_visibility,
+)
 from src.hir.bindings import binding_target_names
 from src.ast_nodes import FortranType, NodeType
 from src.intrinsics import INTRINSIC_MODULE_NAMES
@@ -364,28 +367,6 @@ class ModuleUsePass(Pass):
                         name=mname, cpp_name=mname)
         return module_vars, module_visibility
 
-    @staticmethod
-    def _var_visibility(vname: str, is_private: bool, is_public: bool,
-                        default_private: bool, explicit_public: Set[str],
-                        explicit_private: Set[str]) -> str:
-        """Resolve one module variable's PRIVATE/PUBLIC visibility.
-
-        Single semantic authority for module visibility (shared by the
-        converted-module HIR path and the external-module AST path):
-        a PRIVATE/PUBLIC attribute on the declaration wins, then an explicit
-        ``private ::`` / ``public ::`` name list, then the module default
-        (bare ``private``/``public`` statement).
-        """
-        if is_private:
-            return "private"
-        if is_public:
-            return "public"
-        if vname in explicit_private:
-            return "private"
-        if vname in explicit_public:
-            return "public"
-        return "private" if default_private else "public"
-
     def _record_module_var(self, sym: HirSymbol, stmt: HirDeclaration,
                            visibility: Dict[str, str], info_list: List[Dict],
                            ctx: PassContext, default_private: bool,
@@ -401,7 +382,7 @@ class ModuleUsePass(Pass):
         # only authority there.  Honouring PRIVATE but not PUBLIC made every
         # ``integer,parameter,public`` declaration of a bare-``private`` module
         # invisible to USE association.
-        visibility[vname] = self._var_visibility(
+        visibility[vname] = var_visibility(
             vname,
             bool(getattr(sym, 'is_private', False))
             or "PRIVATE" in [a.upper() for a in stmt.attributes],
@@ -789,7 +770,7 @@ class ModuleUsePass(Pass):
         use sites instead (no link symbol exists).
         """
         # Walk the module's export set through the SAME import predicate the
-        # converted-module path uses (``_use_imports_name``): an ONLY: list
+        # converted-module path uses (``use_visibility.use_imports_name``): an ONLY: list
         # imports the listed/renamed names, while a bare ``USE`` (no ONLY
         # clause) imports EVERY public entity — use association is transitive
         # (F2018 8.4.1.2), so ``rename_pairs`` alone (empty for a bare USE)
@@ -797,7 +778,7 @@ class ModuleUsePass(Pass):
         # rewrites the local spelling where the USE renames; otherwise the
         # local name equals the original name.
         for orig, entry in ext_vars.items():
-            if entry is None or not self._use_imports_name(stmt, orig):
+            if entry is None or not use_imports_name(stmt, orig):
                 continue
             local = orig
             for _local, _orig in stmt.rename_pairs:
@@ -1011,7 +992,7 @@ class ModuleUsePass(Pass):
                 # it, leaving ``cpp_type=None`` -> H008.
                 #
                 # The walk is gated on the USE actually importing the TYPE
-                # (``_use_imports_name``), not on the target module's whole
+                # (``use_visibility.use_imports_name``), not on the target module's whole
                 # procedure set: the names to travel are the bindings of the
                 # types this USE brings in — ``binding_target_names`` is that
                 # authority — never every procedure of the module the facade
@@ -1020,7 +1001,7 @@ class ModuleUsePass(Pass):
                 # procedure the target did not export is not propagated.
                 for sname, sdef in t_structs.items():
                     structs.setdefault(sname, sdef)
-                    if not self._use_imports_name(use, sname):
+                    if not use_imports_name(use, sname):
                         continue
                     for bn in binding_target_names(sdef):
                         if bn in t_procs:
@@ -1028,16 +1009,16 @@ class ModuleUsePass(Pass):
                         if bn in t_sigs:
                             proc_sigs.setdefault(bn, t_sigs[bn])
                 for var, info in t_exports.items():
-                    if self._use_imports_name(use, var):
+                    if use_imports_name(use, var):
                         # ``info`` already carries the owner resolved at the
                         # target — never overwrite it with this intermediate
                         # module's name.
                         exports.setdefault(var, info)
                 for pname, owner in t_procs.items():
-                    if self._use_imports_name(use, pname):
+                    if use_imports_name(use, pname):
                         procs.setdefault(pname, owner)
                 for pname, _sig in t_sigs.items():
-                    if self._use_imports_name(use, pname):
+                    if use_imports_name(use, pname):
                         proc_sigs.setdefault(pname, _sig)
             self._resolve_char_lengths(exports)
             # A MODULE-SCOPE declaration may carry a USE-imported kind
@@ -1870,7 +1851,7 @@ class ModuleUsePass(Pass):
                 pname = (getattr(c, 'name', '') or '').lower()
                 if not pname:
                     continue
-                if self._var_visibility(
+                if var_visibility(
                         pname, False, False, hu.private_default,
                         explicit_public, explicit_private) == "private":
                     continue
@@ -2040,7 +2021,7 @@ class ModuleUsePass(Pass):
                 else:
                     t_exports = (external_module_vars or {}).get(target, {})
                 for accessible, info in t_exports.items():
-                    if info is None or not self._use_imports_name(stmt, accessible):
+                    if info is None or not use_imports_name(stmt, accessible):
                         continue
                     # Use association is defined over the TARGET's accessible
                     # names, and it FLATTENS: this module makes the entity
@@ -2057,7 +2038,7 @@ class ModuleUsePass(Pass):
                     # consumers need one or the other:
                     # ``_use_imported_names`` the accessible name, the
                     # reference mangling the declared one.
-                    local = self._use_local_name(stmt, accessible)
+                    local = use_local_name(stmt, accessible)
                     if local in reexports:
                         continue
                     entry = dict(info)
@@ -2129,40 +2110,6 @@ class ModuleUsePass(Pass):
         for mname in mod_units:
             _resolve(mname)
         return exports
-
-    @staticmethod
-    def _use_imports_name(use: HirUseStmt, var: str) -> bool:
-        """True when a USE statement makes ``var`` accessible in the using unit.
-
-        *var* is the name the USED module makes the entity accessible by — the
-        module's own export-set key, which is how use association names it
-        (F2018 8.4.1.2).  For an ``ONLY:`` list only the listed/renamed
-        original names are imported; without ``ONLY`` every public name is
-        imported.  PRIVATE visibility is resolved upstream, when a module's
-        export set is assembled (``_collect_external_module_vars`` /
-        ``_build_converted_module_exports``) — an export set never contains
-        a PRIVATE entity, so a bare ``USE`` cannot import one.
-        """
-        rename_pairs = getattr(use, 'rename_pairs', []) or []
-        only_flag = getattr(use, 'only_flag', False)
-        if only_flag:
-            return var in {orig.lower() for (_local, orig) in rename_pairs}
-        return True
-
-    @staticmethod
-    def _use_local_name(use: HirUseStmt, accessible: str) -> str:
-        """The name *use* imports the module entity *accessible* under.
-
-        A rename pair (``local => use-name``) rebinds it to *local*; without
-        one the accessible name is imported unchanged.  This is the "renaming
-        half" of use association (F2018 11.2.2), kept beside
-        ``_use_imports_name`` (the "is it imported at all" half) so the two
-        questions read the same pair table the same way.
-        """
-        for _local, _orig in (getattr(use, 'rename_pairs', []) or []):
-            if (_orig or "").lower() == accessible:
-                return (_local or accessible).lower()
-        return accessible
 
     def _hir_param_init_to_cpp(self, init_expr: Optional[HirExpr],
                                param_values: Optional[Dict[str, str]] = None,

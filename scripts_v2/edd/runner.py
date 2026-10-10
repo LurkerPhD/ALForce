@@ -1142,20 +1142,23 @@ def _build_with_victim_requeue(cmd_for, env: dict, log_path: Path, cwd: Path,
     """Run the batch, re-run what it failed ALONE, and return only what still
     fails — the targets that are genuinely broken.
 
-    Under memory pressure a compile is killed and writes nothing, so the
-    artifact check reports CPP_BUILD_FAIL for a stem whose code is fine — 38 of
-    them in one measured run, moving with scheduling and vanishing when the
-    same tests ran alone.  A healthy build pays nothing: the batch goes out
-    whole at the requested parallelism and only its failures are re-run.
+    A target can fail in a shared batch without being broken: a transient
+    condition (contention, a scheduling-dependent interaction, a compile that
+    was killed) leaves the artifact unwritten, so the artifact check reports
+    CPP_BUILD_FAIL for a stem whose code is fine — 38 of them in one measured
+    run, moving with scheduling and vanishing when the same tests ran alone.
+    A healthy build pays nothing: the batch goes out whole at the requested
+    parallelism and only its failures are re-run.
 
-    **Why this needs no OOM detection.**  A pressure kill cannot be told from
-    a real error from outside: a bare rc 137 is any SIGKILL, and every attempt
+    **Why this needs no cause detection.**  Why a target failed in the batch
+    cannot be told from outside: a bare rc 137 is any SIGKILL, the same
+    non-zero exit covers a killed compile and a real error, and every attempt
     to read the reason back has failed — systemd reported ``Result=success``
     for a scope a process had been OOM-killed in, and a cgroup's
     ``memory.events`` is reclaimed when the cgroup exits, taking the evidence
     with it.  The outcome decides instead:
 
-        killed by pressure -> nothing written -> the work is still pending
+        failed in the batch, completes alone -> the failure was transient
                            -> running it alone completes it
         genuine error      -> the compiler wrote ``error:`` -> it fails the
                               same way when it is the only thing running
@@ -1197,10 +1200,10 @@ def _build_with_victim_requeue(cmd_for, env: dict, log_path: Path, cwd: Path,
 
     still: set[str] = set()
     for t in sorted(failed):
-        log.action(
-            f'build target {t} failed in the batch — re-running it alone to '
-            f'tell memory pressure from a real error',
-            action=Action.INFO)
+        # Silent: the requeue is a retry, not an event.  Nothing here can tell
+        # an OOM from a real error (see the docstring), so no message is
+        # invented — a genuine OOM is the kernel's to report, not ours to
+        # guess.  Only a target that fails ALONE comes back, as a real failure.
         rc, _ = _cmake(cmd_for(1, [t]), env, log_path, cwd=cwd,
                        on_line=on_line, append=True)
         if rc != 0 or not _artifact_present(cwd, t, fc_short):

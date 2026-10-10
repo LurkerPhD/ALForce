@@ -36,7 +36,10 @@ class CharLenPass(Pass):
         gs = ctx.global_symbols
 
         for hu in ctx.hir_units:
+            gs.set_current_unit(hu.name.lower() if hu.name else None,
+                                file_id=hu.file_id or "")
             self._scan_units(hu, result, char_returns, gs)
+        gs.set_current_unit(None)
 
         ctx.assumed_char_params = result
         ctx.assumed_char_returns = char_returns
@@ -77,21 +80,49 @@ class CharLenPass(Pass):
                     gs[pname].is_assumed_char = True
 
     def _scan_units(self, hu: HirUnit, result: Dict[str, List[int]],
-                    char_returns: Set[str], gs: ScopedSymbolTable) -> None:
-        """Scan a HirUnit (and its contains) for CHARACTER*(*) params and returns."""
+                    char_returns: Set[str], gs: ScopedSymbolTable,
+                    host: str = "") -> None:
+        """Scan a HirUnit (and its contains) for CHARACTER*(*) params and returns.
+
+        Each unit is scanned in its OWN scope — a CONTAINS child's symbols
+        live under the child, not under the host (mirror of
+        ArrayResultPass's walk), so a name shared with the host resolves to
+        the symbol this unit actually declared.
+        """
+        gs.set_current_unit(hu.name.lower() if hu.name else None,
+                            host_name=host or None, file_id=hu.file_id or "")
         if hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION):
             self._scan_unit(hu, result, gs)
             self._scan_entries(hu, result, gs)
-            self._scan_return(hu, char_returns)
+            self._scan_return(hu, char_returns, gs)
         for child in hu.contains:
-            self._scan_units(child, result, char_returns, gs)
+            self._scan_units(child, result, char_returns, gs,
+                             host=hu.name.lower() if hu.name else "")
 
-    def _scan_return(self, hu: HirUnit, char_returns: Set[str]) -> None:
-        """Detect CHARACTER*(*) function return."""
+    def _scan_return(self, hu: HirUnit, char_returns: Set[str],
+                     gs: ScopedSymbolTable) -> None:
+        """Detect a CHARACTER*(*) SCALAR function return.
+
+        The ``return_type`` is the RESULT's element type, so an ARRAY-valued
+        result carries an assumed-length element here while its ABI is the
+        array result slot, not the hidden string buffer.  Recording it as an
+        assumed-char return added a ``_ret_<name>_`` buffer+length parameter
+        the array ABI does not have (measured: the callee's slot list was
+        shifted by two against a call site that passes the array result), so
+        the ARRAY case is excluded by the fact that decides it — the result
+        SYMBOL's rank, the same authority ArrayResultPass reads.
+        """
         from src.cpp_ir.cpp_types import CppStringType
-        if hu.kind == HirUnitKind.FUNCTION:
-            if isinstance(hu.return_type, CppStringType) and hu.return_type.length == -1:
-                char_returns.add(hu.name.lower())
+        if hu.kind != HirUnitKind.FUNCTION:
+            return
+        if not (isinstance(hu.return_type, CppStringType)
+                and hu.return_type.length == -1):
+            return
+        result_name = (getattr(hu, 'result_name', '') or hu.name or '').lower()
+        result_sym = gs.get(result_name)
+        if result_sym is not None and result_sym.is_array:
+            return
+        char_returns.add(hu.name.lower())
 
     def _scan_unit(self, hu: HirUnit, result: Dict[str, List[int]],
                    gs: ScopedSymbolTable) -> None:

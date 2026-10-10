@@ -11,7 +11,7 @@ Architecture audit N-4: extracted from ``src/lowering/call_hir.py``.
 
 from __future__ import annotations
 from dataclasses import replace
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 from src.abi.arg_classes import require_arg_abi
 from src.abi.calling import char_array_elem_len, char_array_runtime_elem_len
@@ -121,6 +121,35 @@ def char_array_hidden_len(char_len: int, arg_expr: CppExpression,
         return CppLiteral(value=str(exact_len))
     from src.abi.names import char_array_elem_len_fn_name
     return CppFunctionCall(name=char_array_elem_len_fn_name(), args=[arg_expr])
+
+
+def descriptor_char_elem_len(dummy_type: CppType, actual: Any,
+                             val_expr: CppExpression
+                             ) -> Optional[CppExpression]:
+    """The hidden ELEMENT-length value for an ASSUMED-SHAPE CHARACTER dummy
+    bound to a materialized array VALUE, or ``None``.
+
+    The Fortran ABI reserves a hidden string-length slot for an assumed-shape
+    CHARACTER dummy on top of its descriptor (verified against gfortran
+    -fdump-tree-original: ``void f (struct array01_character(kind=1) &
+    restrict s, integer(sizetype) _s)`` for ``character(len=*), dimension(:)``
+    and for a constant ``len=4``).  The descriptor cannot carry it — its
+    element type says only "CHARACTER" — so a caller that builds such a
+    descriptor must pass the slot too, and the value is the ACTUAL's element
+    length, read from the type its own reference resolved to (the same
+    authority Fortran's argument association uses, F2018 15.5.2.4).
+
+    The type-based rule lives in ``char_array_hidden_len`` — one function both
+    call forms use.  What differs per form is the EXPRESSION the runtime reads
+    a non-literal length off, so that is what this passes in.
+    """
+    from src.abi.calling import is_assumed_shape_char_array
+    if not is_assumed_shape_char_array(dummy_type):
+        return None
+    actual_t = getattr(actual, 'cpp_type', None)
+    return char_array_hidden_len(
+        char_array_elem_len(actual_t), val_expr, actual_t,
+        char_array_elem_len(actual_t))
 
 
 def descriptor_arg_parts(dummy_type: CppType, arg_expr: CppExpression

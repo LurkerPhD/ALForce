@@ -330,10 +330,13 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                 f"assumed-shape dummy '{callee_params[i].name}' — this "
                 "lowering builds that descriptor only from a whole array")
         if callee_dummy_assumed_shape and _array_value:
-            _vdesc = _array_value_descriptor(ea, arg_expr, _hp_dims,
-                                             ctx, extra_stmts)
-            if _vdesc is not None:
+            _mat = _array_value_descriptor(ea, arg_expr, _hp_dims,
+                                           ctx, extra_stmts)
+            if _mat is not None:
+                _vdesc, _vlen = _mat
                 call_args.append(_vdesc)
+                if _vlen is not None:
+                    hidden_args.append(_vlen)
                 n_present_visible += 1
                 continue
             # NOT handled (a rank != 1 dummy, or an element type this build

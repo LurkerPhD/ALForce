@@ -1064,6 +1064,16 @@ public:
     size_t len() const { return _elem; }
     size_t capacity() const { return _elem; }
 
+    // Materialize to an owning rank-1 array of dynamic-length strings — the
+    // ONE array-operand materialization hook (``arr::to_arr`` returns itself;
+    // ``fortran_array::to_arr`` / ``slice_view::to_arr`` materialize), so an
+    // operand-element operator (``A == B``) reaches a CHARACTER array by the
+    // same route it reaches a numeric one.  Without it such a comparison had
+    // NO overload at all (measured: ``arr<fstring_dyn,1> == fstrs_view``).
+    // Declared here and defined out of line below, where ``fstring_dyn`` —
+    // the element type — is complete.
+    arr<fstring_dyn, 1> to_arr() const;
+
     // The SHAPE — one extent per dimension, 1-based (``extent(dim)`` is the
     // spelling ``f2c::size`` and ``array_like_rank1`` ask for, zero-based on
     // the dimension).  ``count()`` is Fortran's DIM-less ``SIZE``: the
@@ -1255,6 +1265,17 @@ template <typename T>
 struct has_data_member<T,
                        std::void_t<decltype(std::declval<const T&>().data())>>
     : std::true_type {};
+// A native-Fortran descriptor (``fortran_array``) exposes ``base()`` and
+// deliberately NOT ``data()`` — that absence is what keeps it out of the
+// data()-unwrapping overloads (common.h's is_abi_descriptor).  It is still
+// one of the views an actual's declaration produces, so the element pointer
+// is read from the accessor it does have.
+template <typename T, typename = void>
+struct has_base_member : std::false_type {};
+template <typename T>
+struct has_base_member<T,
+                       std::void_t<decltype(std::declval<const T&>().base())>>
+    : std::true_type {};
 }  // namespace detail
 
 template <typename Src>
@@ -1262,6 +1283,9 @@ inline fstring<0>* char_array_elems(const Src& src) {
     if constexpr (detail::has_data_member<Src>::value) {
         return reinterpret_cast<fstring<0>*>(
             const_cast<void*>(static_cast<const volatile void*>(src.data())));
+    } else if constexpr (detail::has_base_member<Src>::value) {
+        return reinterpret_cast<fstring<0>*>(
+            const_cast<void*>(static_cast<const volatile void*>(src.base())));
     } else {
         return reinterpret_cast<fstring<0>*>(
             const_cast<void*>(static_cast<const volatile void*>(src)));
@@ -1580,6 +1604,52 @@ inline size_t char_array_elem_len(const T& a) {
 inline fstring_view& fstring_view::operator=(const fstring_dyn& rhs) {
     assign(rhs.data(), rhs.len());
     return *this;
+}
+
+// fstrs_view::to_arr() — the CHARACTER array's materialization, the mirror of
+// ``fortran_array::to_arr()`` / ``slice_view::to_arr()``.  Each element copies
+// through ``fstring_dyn``'s own assignment, so space-padding and truncation
+// are the semantics CHARACTER assignment already states — no second
+// implementation of them here.  Define-side length is the element length the
+// view carries (the hidden ABI string-length argument), which is exactly what
+// the declaring side recorded.
+inline arr<fstring_dyn, 1> fstrs_view::to_arr() const {
+    const int n = static_cast<int>(count());
+    arr<fstring_dyn, 1> r(std::array<int, 1>{n});
+    r.resize_each(_elem);
+    fstring_dyn* dst = r.data();
+    for (int i = 0; i < n; ++i)
+        dst[i] = fstring_view(_p + static_cast<size_t>(i) * _elem, _elem);
+    return r;
+}
+
+// ── Flat character buffer of an array of OWNING dynamic strings ──
+// ``char_array_elems`` hands out the flat character storage of an array whose
+// elements are CHARACTER — true whenever an element IS its characters
+// (``fstring<N>``, the bare ``fstring<0>`` marker).  An element that OWNS a
+// dynamic string (``fstring_dyn``) is a ``std::string`` apiece, so the
+// array's bytes are the strings' pointers, not the characters: reinterpreting
+// them as a flat buffer reads heap addresses as text (measured: the emitted
+// characters came out as pointer bytes).
+//
+// Fortran associates such an actual with a CHARACTER-array dummy through a
+// copy-in TEMPORARY (F2018 15.5.5.2), and that temporary is exactly the flat
+// buffer returned here — the caller declares it, it lives for the call, and
+// the descriptor is built over its characters.  The copy goes through
+// ``fstring_dyn``'s own ``data()``/``len()``, so no second statement of a
+// string's bytes is made here.
+template <typename Src,
+          typename Elem = std::decay_t<decltype(
+              std::declval<const Src&>().data()[0])>,
+          std::enable_if_t<std::is_same_v<Elem, fstring_dyn>, int> = 0>
+inline fstring_dyn char_array_flat(const Src& src) {
+    const int n = src.capacity();
+    const size_t elem = char_array_elem_len(src);
+    fstring_dyn buf(static_cast<size_t>(n) * elem);
+    for (int i = 0; i < n; ++i)
+        std::memcpy(buf.data() + static_cast<size_t>(i) * elem,
+                    src.data()[i].data(), elem);
+    return buf;
 }
 
 // ── Native-Fortran deferred-length ALLOCATABLE CHARACTER binding ──

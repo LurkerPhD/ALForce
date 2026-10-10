@@ -103,6 +103,15 @@ class LowerContext:
     # different files share one dict and one declares for the other (R12).
     current_hu: Any = None
     result_name: str = ""                   # RESULT clause variable (empty if none)
+    # The current unit's ARRAY-valued result variable — the body-local
+    # ``f2c::arr`` VIEW the body writes through (``_array_result_view_init``),
+    # named after the RESULT clause or, without one, after the function itself
+    # (Fortran: the function name IS the result variable).  Empty when this
+    # unit's result is not an array.  ``result_name`` cannot carry it: a
+    # scalar ``_ret_<name>_`` slot and an array view are different objects, so
+    # the name maps to two different C++ identifiers and the reference side
+    # must be told which (see ``is_array_result_var``).
+    array_result_var: str = ""
     entry_names: Set[str] = field(default_factory=set)  # ENTRY point names
     optional_params: Set[str] = field(default_factory=set)  # OPTIONAL param names
     unit_param_names: Set[str] = field(default_factory=set)  # current unit's OWN signature params
@@ -139,6 +148,13 @@ class LowerContext:
     assumed_char_returns: Set[str] = field(default_factory=set)
     array_result_functions: Set[str] = field(default_factory=set)
     array_result_shapes: Dict[str, _CAT] = field(default_factory=dict)  # fn → defining-side result CppArrayType
+    # fn → the result's DECLARED HIR dims (ArrayResultPass).  A result extent
+    # written in terms of the callee's own dummies cannot be rendered in the
+    # caller's scope from ``array_result_shapes`` (that rendering names the
+    # dummies); rendering these against the call's own actual bindings is
+    # what lets the CALLER build the hidden result temp — see
+    # ``_array_ret_dims` / ``array_layout(name_resolver=...)``.
+    array_result_dims: Dict[str, list] = field(default_factory=dict)
     param_globals: List[tuple] = field(default_factory=list)  # (name, cpp_type, init_str, source_file, cpp_name)
 
     # ── Assumed-char/array-return call materialization (expression context) ──
@@ -1021,6 +1037,42 @@ def external_module_var_is_descriptor(name: str, ctx: LowerContext) -> bool:
     return is_descriptor_view(info.get("cpp_type"))
 
 
+def abi_descriptor_actual_ref(name: str,
+                              ctx: LowerContext) -> Optional[CppExpression]:
+    """The reference to an actual that IS ALREADY the native-Fortran descriptor
+    object (``f2c::array<T,R,f2c::abi>``), or ``None``.
+
+    Two shapes of actual are bound as that descriptor, and they are one rule:
+
+    * a USE-imported cross-file module deferred-shape array, whose linker
+      symbol is the compiler's descriptor (the C++ name is the mangled
+      module symbol); and
+    * a DUMMY parameter of the current unit declared assumed-shape and
+      non-CHARACTER, which the ABI binds as
+      ``f2c::array<T,R,f2c::abi>& name = *cast(_p_name)``
+      (``calling._emit_scalar_derefs``).
+
+    Both denote the descriptor OBJECT, so an assumed-shape dummy they are
+    passed to takes that object by ADDRESS — zero copy — rather than a
+    descriptor rebuilt from ``.data()``.  A descriptor has a ``data`` FIELD
+    and no ``data()`` method, so the rebuild does not even compile; and the
+    object IS the descriptor the callee wants, so no rebuild is needed.
+
+    A CHARACTER assumed-shape actual is bound as ``fstrs_view`` (the ABI slot
+    carries the element length), NOT the descriptor, so it is excluded: its
+    descriptor must still be built from the view's buffer.
+    """
+    if external_module_var_is_descriptor(name, ctx):
+        return external_module_var_ref(name, ctx)
+    if name in (ctx.unit_param_names or set()):
+        sym = ctx.global_symbols.get(name)
+        cat = getattr(sym, 'cpp_type', None) if sym is not None else None
+        from src.abi.calling import is_assumed_shape_char_array
+        if is_descriptor_view(cat) and not is_assumed_shape_char_array(cat):
+            return CppVariableRef(name=name)
+    return None
+
+
 def param_global_is_bare_array(name: str, ctx: LowerContext) -> bool:
     """True when *name* resolves — in the CURRENT unit — to a PARAMETER
     array constant, which is emitted as a file-scope static bare C array.
@@ -1364,8 +1416,28 @@ def _lower_optional_param_ref(name: str, ctx: LowerContext) -> CppExpression:
     return CppPtrDeref(ptr_name=ptr_name, target_type=target_type)
 
 
+def is_array_result_var(name: str, ctx: LowerContext) -> bool:
+    """True when *name* IS the current unit's ARRAY-valued result variable.
+
+    An array result has no scalar ``_ret_<name>_`` slot: the body writes
+    through a body-local ``f2c::arr`` VIEW of the hidden result buffer, named
+    after the result variable (``_array_result_view_init``).  So the same
+    Fortran name maps to two different C++ identifiers depending on the
+    result's RANK, and every reference-side mapping has to ask which — a
+    scalar rename here names a variable no declaration creates.  One
+    predicate, read by both the reference mappings (``_ret_var_name``,
+    ``_rename_ret_target``, the substring target) and the declaration skip
+    (``_decl_should_skip``), so the sides cannot disagree.
+    """
+    return bool(ctx.array_result_var) and name == ctx.array_result_var
+
+
 def _ret_var_name(name: str, ctx: LowerContext) -> Optional[str]:
     """Map a function/ENTRY/RESULT name to its mangled return variable."""
+    if is_array_result_var(name, ctx):
+        # Array-valued result: the name IS the view declaration's identifier;
+        # there is no ``_ret_`` slot to rename to.
+        return None
     if name == ctx.unit_name or name in ctx.entry_names:
         return f"_ret_{name}_"
     if ctx.parent_unit_name and name == ctx.parent_unit_name:
@@ -2689,7 +2761,42 @@ def _lower_binary_op(expr: HirBinaryOp,
     if cpp_op is None:
         return None
 
+    # An array CONSTRUCTOR written as an operand of a whole-array operator
+    # lowers to its brace list, which is ``arr``'s ``initializer_list``
+    # CONSTRUCTOR — a spelling only an initialization or an assignment
+    # accepts.  As a binary operand it is not an expression at all, so
+    # ``a == [1,2,3]`` emitted ``a == {1,2,3}`` and did not compile.  Fortran
+    # makes the constructor an array VALUE of its own (F2018 7.5.2 R769), and
+    # the container ``_array_value_materializer`` declares IS that value, so
+    # it is materialized here — the same container every other array-valued
+    # operand already goes through, not a second representation.
+    left = _materialize_binary_array_operand(expr.left, left, ctx)
+    right = _materialize_binary_array_operand(expr.right, right, ctx)
+
     return CppBinaryOp(left=left, op=cpp_op, right=right)
+
+
+def _materialize_binary_array_operand(ea: Any, value_expr: CppExpression,
+                                      ctx: LowerContext) -> CppExpression:
+    """Give an array CONSTRUCTOR / IMPLIED-DO operand its ``arr`` container.
+
+    Returns *value_expr* unchanged for anything that already has storage (a
+    name, a call result, any other expression) — those are operands in their
+    own right and copying them would change what the statement does.  The
+    rank and element type come from the node's own resolved type, the same
+    authority every consumer reads.
+    """
+    from src.hir.nodes import HirArrayConstructor as _HAC, HirImpliedDo as _HID
+    if not isinstance(ea, (_HAC, _HID)):
+        return value_expr
+    from src.cpp_ir.cpp_types import CppArrayType as _ArrT
+    from src.abi.types import type_to_string as _tts
+    _at = getattr(ea, 'cpp_type', None)
+    if not isinstance(_at, _ArrT) or _at.element_type is None:
+        return value_expr
+    _m = _array_value_materializer(ea, _tts(_at.element_type),
+                                   len(_at.extents), value_expr, ctx, None)
+    return _m if _m is not None else value_expr
 
 
 def _lower_unary_op(expr: HirUnaryOp,
@@ -2698,6 +2805,13 @@ def _lower_unary_op(expr: HirUnaryOp,
     operand = lower_expr(expr.operand, ctx)
     if operand is None:
         return None
+
+    # An array CONSTRUCTOR operand lowers to its brace list, which is a
+    # spelling only an initialization accepts — ``-[10,20,30]`` is not an
+    # expression.  Same materialization as the binary operands (see
+    # ``_materialize_binary_array_operand``): the container IS the array value
+    # (F2018 7.5.2 R769), so there is one representation for it, not two.
+    operand = _materialize_binary_array_operand(expr.operand, operand, ctx)
 
     op = expr.op
     if op == "-":
@@ -3761,11 +3875,14 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
             # fell through to the ``f2c_arg`` default, which handed the callee
             # the ADDRESS OF THE INITIALIZER LIST's temporary.
             _cp = _get_callee_param(i)
-            _vdesc = _array_value_descriptor(
+            _mat = _array_value_descriptor(
                 ea, arg_expr, _cp.cpp_type if _cp is not None else None,
                 ctx, None)
-            if _vdesc is not None:
+            if _mat is not None:
+                _vdesc, _vlen = _mat
                 args_with_len.append(_vdesc)
+                if _vlen is not None:
+                    hidden_len_args.append(_vlen)
             else:
                 args_with_len.append(CppF2CArg(
                     inner=arg_expr, int_width=ctx.int_width,
@@ -4075,6 +4192,14 @@ def _array_value_materializer(ea: Any, elem_name: str, rank: int,
             _is_ido = True
         elif any(isinstance(e, _HID) for e in elems):
             return None
+    if isinstance(value_expr, CppVariableRef):
+        # The lowered expression ALREADY names a container — an array-valued
+        # call's hidden result temporary is one (``_lower_array_ret_call``
+        # returns the ``arr`` it declared).  Fortran's temporary is then that
+        # object itself, not a second copy of it, so the container is used
+        # where it stands.  Declaring another would copy the whole array on
+        # every call.
+        return value_expr
     ctx.char_ret_temp_counter += 1
     _name = f"_f2c_arr_{ctx.char_ret_temp_counter}"
     _emit_lowering_decl(
@@ -4090,8 +4215,10 @@ def _array_value_descriptor(ea: Any, value_expr: CppExpression,
                             dummy_type: Optional[CppType],
                             ctx: Optional[LowerContext],
                             extra_stmts: Optional[list]
-                            ) -> Optional[CppExpression]:
-    """``&descriptor`` for an ASSUMED-SHAPE dummy bound to an array VALUE.
+                            ) -> Optional[Tuple[CppExpression,
+                                                Optional[CppExpression]]]:
+    """``(&descriptor, hidden_char_len)`` for an ASSUMED-SHAPE dummy bound to
+    an array VALUE, or ``None`` when this build cannot spell it.
 
     An array-valued actual — a constructor / implied-DO / array expression —
     has no storage of its own, so Fortran associates it with an array dummy
@@ -4111,8 +4238,17 @@ def _array_value_descriptor(ea: Any, value_expr: CppExpression,
     where that decision lives, so this function does not answer it twice).
     ``None`` leaves the caller's existing wrapping in place rather than
     inventing a layout.
+
+    The hidden CHARACTER ELEMENT LENGTH is returned beside the descriptor,
+    ``None`` for a non-CHARACTER dummy (whose ABI has no such slot).  It is
+    computed from the MATERIALIZED temporary, never from the actual as
+    written: the temporary's element type is the one this function chose, and
+    the written actual may have no runtime object at all (a constructor's
+    brace list, an array-valued call) for the length to be read off.
     """
     from src.type_mapping import fortran_descriptor_type_name
+    from src.abi.call_lowering import (descriptor_arg_parts,
+                                       descriptor_char_elem_len as _char_elem_len)
     from src.abi.types import type_to_string as _tts
     if not (isinstance(dummy_type, _CAT) and dummy_type.is_assumed_shape
             and dummy_type.extents and dummy_type.element_type is not None):
@@ -4120,18 +4256,22 @@ def _array_value_descriptor(ea: Any, value_expr: CppExpression,
     rank = len(dummy_type.extents)
     if ctx is None:
         return None
-    if isinstance(dummy_type.element_type, CppStringType):
-        # A CHARACTER dummy is characterized by an ELEMENT LENGTH the
-        # constructor's own literals do not carry as a type — an
-        # assumed-length ``character(len=*) :: v(:)`` records element
-        # ``fstring<0>``, so materializing through the dummy's element type
-        # would build a zero-span container and pass a hidden length of 0
-        # (measured: ``LEN(v(1))`` printed 0 where gfortran prints 3).
-        # Not handled here; the generic array arm wraps the actual instead,
-        # which is the behaviour before this case existed.
-        return None
-    elem_name = _tts(dummy_type.element_type)
-    desc_name = fortran_descriptor_type_name(elem_name, rank)
+    # The element type the TEMPORARY is built of.  A CHARACTER dummy is
+    # characterized by an ELEMENT LENGTH the callee's own declaration does not
+    # record — an assumed-length ``character(len=*) :: v(:)`` records the
+    # zero-length marker ``fstring<0>`` — so materializing through the dummy's
+    # element type would build a zero-span container (measured: ``LEN(v(1))``
+    # printed 0 where gfortran prints 3).  The actual's own resolved type is
+    # what says how wide its elements are (the same authority Fortran's
+    # argument association uses, F2018 15.5.2.4), and it is present for every
+    # spelling that reached here — including an array-valued call, whose
+    # reference type is the array result's (expr_type_resolution).
+    _actual_t = getattr(ea, 'cpp_type', None)
+    _elem_type = (getattr(_actual_t, 'element_type', None)
+                  if isinstance(_actual_t, _CAT) else None)
+    if _elem_type is None:
+        _elem_type = dummy_type.element_type
+    elem_name = _tts(_elem_type)
     # Materialize FIRST: the container's declaration must precede this
     # statement's.  ``None`` means the value has no container spelling of this
     # rank (a mixed ac-value-list, or a constructor above rank one) — the
@@ -4140,6 +4280,46 @@ def _array_value_descriptor(ea: Any, value_expr: CppExpression,
                                      extra_stmts)
     if _val is None:
         return None
+    # The descriptor's element type and the buffer it is built over come from
+    # ONE rule (``descriptor_arg_parts``) — the same one the named-variable
+    # paths use: a CHARACTER array's runtime element length lives in the
+    # hidden ABI slot, so its descriptor's element type is the zero-length
+    # marker and its flat buffer is the element array.
+    #
+    # An element that OWNS a dynamic string is the one shape whose array is
+    # not already a flat character buffer: ``fstring_dyn`` is a std::string
+    # apiece, so ``char_array_elems`` would reinterpret pointers as text.  The
+    # ABI wants the copy-in temporary Fortran itself associates such an actual
+    # with (F2018 15.5.5.2), so that temporary is declared here and the
+    # descriptor is built over ITS characters — one element-length-marker
+    # descriptor either way, the difference being only which buffer carries
+    # the characters.
+    from src.cpp_ir.cpp_types import CppStringType as _CStrT
+    _data: CppExpression
+    if (isinstance(_elem_type, _CStrT) and _elem_type.deferred
+            and isinstance(dummy_type, _CAT)
+            and getattr(dummy_type, 'element_type', None) is not None
+            and isinstance(dummy_type.element_type, _CStrT)):
+        from src.type_mapping import fstring_type_name, fstring_dyn_type_name
+        from src.abi.names import char_array_elems_fn_name, \
+            char_array_flat_fn_name
+        ctx.char_ret_temp_counter += 1
+        _flat = f"_f2c_charflat_{ctx.char_ret_temp_counter}"
+        _flat_ref = CppVariableRef(name=_flat)
+        _emit_lowering_decl(
+            _flat, CppFundamentalType(fstring_dyn_type_name(), 0),
+            CppFunctionCall(name=char_array_flat_fn_name(), args=[_val]),
+            ctx, extra_stmts)
+        _desc_elem = fstring_type_name(0)
+        # The flat buffer's characters ARE its element array, the identity
+        # ``char_array_elems`` names — the same helper every CHARACTER array
+        # actual crosses through (an owning dynamic string answers its
+        # ``data()``, which is the buffer).
+        _data = CppFunctionCall(name=char_array_elems_fn_name(),
+                                args=[_flat_ref])
+    else:
+        _desc_elem, _data = descriptor_arg_parts(dummy_type, _val)
+    desc_name = fortran_descriptor_type_name(_desc_elem, rank)
     # Each extent is read back off the TEMPORARY (``.extent(d)``), and only
     # the element count is fixed by this call, so a rank-2 actual reaches a
     # rank-2 dummy with the temporary's own shape.
@@ -4161,11 +4341,18 @@ def _array_value_descriptor(ea: Any, value_expr: CppExpression,
         _dname, CppFundamentalType(desc_name, 0),
         CppFunctionCall(
             name=desc_name + "::from_contiguous",
-            args=[CppDataRef(inner=_val),
+            args=[_data,
                   CppLiteral(value="{" + _dims + "}"),
                   CppLiteral(value="{" + _lb_str + "}")]),
         ctx, extra_stmts)
-    return CppAddrOf(inner=CppVariableRef(name=_dname))
+    # The hidden element length.  Its CLASSIFICATION is read off the actual
+    # (``ea``) — the declared type says whether a length slot exists at all
+    # and whether it is a literal — while the EXPRESSION it evaluates is the
+    # MATERIALIZED temporary (``_val``), never the actual as written: a
+    # constructor's brace list is not an array object a runtime helper could
+    # take.
+    _vlen = _char_elem_len(dummy_type, ea, _val)
+    return CppAddrOf(inner=CppVariableRef(name=_dname)), _vlen
 
 
 def _collect_assumed_shape_dims(a: Any, i: int,
@@ -4190,10 +4377,14 @@ def _collect_assumed_shape_dims(a: Any, i: int,
         from src.abi.call_lowering import descriptor_arg_parts
         _an = a.name.lower()
         _rank = len(_cp_dims.cpp_type.extents)
-        if ctx is not None and external_module_var_is_descriptor(_an, ctx):
-            # Actual is already a native descriptor — forward its address.
-            args_with_len.append(CppAddrOf(
-                inner=external_module_var_ref(_an, ctx)))
+        # An actual that is ALREADY the native descriptor (a module
+        # deferred-shape array, or this unit's own assumed-shape non-CHARACTER
+        # dummy) is forwarded by address — zero copy; see
+        # ``abi_descriptor_actual_ref``.
+        _desc_ref = (abi_descriptor_actual_ref(_an, ctx)
+                     if ctx is not None else None)
+        if _desc_ref is not None:
+            args_with_len.append(CppAddrOf(inner=_desc_ref))
             return
         # Expression context: the descriptor temporary cannot be an inline
         # prvalue (&prvalue is illegal C++), so register a named temporary
@@ -4618,7 +4809,162 @@ def _array_result_static_shape_check(items: list, what: str,
                 f"result descriptor cannot be built")
 
 
-def _lower_array_ret_call(name: str, args_with_len: list,
+def _callee_dummy_binding(callee_params: Any, raw_args: list,
+                          ctx: LowerContext) -> Callable[[str], Optional[str]]:
+    """The caller-scope C++ expression each callee dummy is BOUND to, or None.
+
+    Fortran binds a call's actuals to the callee's dummies positionally
+    (F2018 15.5.2.4), and that binding is what makes a result extent written
+    in terms of a dummy (``dimension(size(v))``, ``dimension(n)``) answerable
+    in the CALLER's scope.  Returned as a resolver for
+    ``array_layout(name_resolver=...)``, which consults it before the scope's
+    own name resolution.
+
+    The resolved expression is the C++ object the callee is bound to — the
+    array object itself, or the scalar identifier.  It is NOT the address the
+    call forwards: this string is spliced into ``f2c::size<...>(...)`` /
+    ``f2c::len<...>(...)``, and those intrinsic overloads take an ARRAY
+    OBJECT (``arr``, the ABI descriptor ``fortran_array``, ``fstrs_view``),
+    never a bare ``T*``.  Emitting ``(&bind)`` supplied a pointer and matched
+    no overload — the same failure in both the caller's and the callee's
+    binding forms.
+
+    Resolution is LAZY and PER NAME: ``array_layout`` asks only about the
+    names its extents mention, so only those actuals are looked at.  Eagerly
+    building the whole map lowered EVERY actual a second time — and an
+    array-valued call among them already ran during argument lowering, so
+    that call was emitted and EXECUTED twice (measured: a non-pure callee's
+    own counter printed 2 where gfortran printed 1).  A name is read from the
+    symbol table and a literal from its own value, so the common bindings are
+    answered without lowering anything at all.
+
+    ``callee_params`` pairs with ``raw_args`` positionally: the call has
+    already been put in DUMMY order by the caller (``_call_keyword_arg_exprs``
+    — see ``_lower_user_call``), which is the same association this reads.
+    """
+    index_of: Dict[str, int] = {}
+    for i, hp in enumerate(callee_params):
+        _hp_name = getattr(hp, 'name', '') or ''
+        if i < len(raw_args) and _hp_name:
+            index_of.setdefault(_hp_name.lower(), i)
+    cache: Dict[str, Optional[str]] = {}
+    declined: Set[str] = set()
+    if not index_of:
+        def _none(_n: str) -> Optional[str]:
+            return None
+        _none.declined = declined  # type: ignore[attr-defined]
+        return _none
+
+    def resolve(n: str) -> Optional[str]:
+        key = n.lower()
+        if key not in cache:
+            cache[key] = None
+            i = index_of.get(key)
+            if i is None:
+                # Not a callee dummy: a specification expression may also name
+                # a PARAMETER or module variable of the CALLEE's own scope, and
+                # only an actual binds such a name to the caller.  Rendering it
+                # from the caller's scope would guess at a binding, so the
+                # name is declined and the caller keeps its E030 refusal —
+                # the same answer the defining-side rendering got before this
+                # path existed.
+                declined.add(key)
+                return cache[key]
+            a = raw_args[i]
+            ea = a.expr if hasattr(a, 'expr') else a
+            if ea is not None:
+                rend = _render_bound_actual(ea, ctx)
+                if rend is not None:
+                    cache[key] = rend
+                else:
+                    # A DUMMY the call binds but this resolver cannot render:
+                    # the extent naming it has no caller-scope answer.
+                    declined.add(key)
+        return cache[key]
+
+    resolve.declined = declined  # type: ignore[attr-defined]
+    return resolve
+
+
+def _render_bound_actual(ea: Any, ctx: LowerContext) -> Optional[str]:
+    """Render the actual bound to a callee dummy as a C++ expression string.
+
+    A NAME is read from the symbol table and a LITERAL from its own value —
+    neither is lowered at all.  Any OTHER form is answered ``None`` rather
+    than lowered: this resolver runs while the call's own arguments are being
+    lowered, so lowering an actual here would emit it a SECOND time — an
+    array-valued call among them would run the callee twice (measured).  A
+    ``None`` makes the shape unrenderable, which leaves the caller's explicit
+    E030 refusal in place (``_array_result_static_shape_check``) instead of a
+    silently duplicated side effect.
+    """
+    from src.hir.nodes import HirVariable as _HirVar, HirLiteral as _HirLit
+    if isinstance(ea, _HirVar):
+        sym = ctx.global_symbols.get(ea.name.lower())
+        return sym.cpp_name if (sym is not None and sym.cpp_name) \
+            else ea.name.lower()
+    if isinstance(ea, _HirLit):
+        return _render_for_lvalue(lower_expr(ea, ctx))
+    return None
+
+
+def _render_for_lvalue(e: Optional[CppExpression]) -> Optional[str]:
+    """Render a lowered expression as a C++ rvalue suitable for ``&``-taking."""
+    if e is None:
+        return None
+    txt = e.render().strip()
+    return txt or None
+
+
+def _array_ret_result_shape(name: str, raw_args: list, ctx: LowerContext
+                            ) -> Tuple[Optional[_CAT], bool]:
+    """The result ARRAY type of an array-valued call, as the CALLER can build it.
+
+    Returns ``(shape, caller_rendered)``.
+
+    An array-valued function's result extent is a specification expression
+    (F2018 7.5.2 / 8.5.8.2) written in the callee's own scope, so it may name
+    the callee's dummy parameters (``dimension(size(v))``).  The hidden result
+    temp lives at the CALL SITE, so the shape has to be rendered in the
+    caller's scope — against the actuals the same call binds to those dummies.
+
+    ``array_result_shapes`` is the DEFINING side's rendering and stays the
+    answer whenever it IS renderable here (a literal extent names nothing);
+    the result's declared HIR dims are the authority that lets it be rendered
+    again for the caller, through the one shared ``HirDim`` → shape mapping
+    (``array_layout``).  ``caller_rendered`` is what tells the caller that
+    the extents are CALLER-scope expressions — a valid thing to emit, unlike
+    the defining side's, which name the callee's dummies and must still be
+    refused when they could not be re-rendered.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType as _ArrT
+    shape = (ctx.array_result_shapes or {}).get(name)
+    dims = (ctx.array_result_dims or {}).get(name)
+    if shape is None and not dims:
+        return None, False
+    _elem = shape.element_type if isinstance(shape, _ArrT) else None
+    if dims and _elem is not None:
+        from src.hir.dim_expr import array_layout as _array_layout
+        _resolver = _callee_dummy_binding(
+            (ctx.callee_signatures.get(name) or {}).get("params", []),
+            raw_args, ctx)
+        _ext, _lbs, _asum, _ashp = _array_layout(
+            dims, ctx.global_symbols, name_resolver=_resolver)
+        # ``declined`` holds only dummies the EXTENT actually asked about (a
+        # name is recorded when ``resolve`` is called with it) and that the
+        # resolver could not render — for those ``array_layout`` fell back to
+        # the scope, which has no such name, leaving the CALLEE's identifier
+        # in the extent.  The shape is then not caller-renderable, so the
+        # caller keeps its E030 refusal rather than emitting it.
+        if (_ext and not _asum and not _ashp
+                and not _resolver.declined  # type: ignore[attr-defined]
+                and all(str(e).strip() for e in _ext)):
+            return _ArrT(element_type=_elem, extents=_ext,
+                         lower_bounds=_lbs), True
+    return (shape if isinstance(shape, _ArrT) else None), False
+
+
+def _lower_array_ret_call(name: str, args_with_len: list, raw_args: list,
                           ret_target_name: Optional[str],
                           ctx: LowerContext) -> Optional[CppExpression]:
     """Prepend the hidden result slot for an array-valued function return.
@@ -4629,11 +4975,15 @@ def _lower_array_ret_call(name: str, args_with_len: list,
     (and returned as the expression value), with the call statement flushed
     by the enclosing body lowerer — mirror of ``_lower_char_ret_call``.
 
+    ``raw_args`` is the call's own actual list, in HIR: an extent naming the
+    callee's dummies is answerable only through it (see
+    ``_array_ret_result_shape``).
+
     Returns an expression value (temporary buffer ref) in the no-target
     case, None otherwise (void call).
     """
     from src.cpp_ir.cpp_types import CppArrayType as _ArrT
-    shape = (ctx.array_result_shapes or {}).get(name)
+    shape, _caller_rendered = _array_ret_result_shape(name, raw_args, ctx)
     if not isinstance(shape, _ArrT):
         # ArrayResultPass populates array_result_functions and
         # array_result_shapes from the SAME scan, so a name in the former
@@ -4656,13 +5006,15 @@ def _lower_array_ret_call(name: str, args_with_len: list,
             # No caller-side array symbol (defensive): the descriptor would
             # fall back to the defining-side extents, which may name the
             # callee's dummies — validate them like the expression path.
-            _array_result_static_shape_check(shape.extents, "extent", name)
+            if not _caller_rendered:
+                _array_result_static_shape_check(shape.extents, "extent", name)
         # Lower bounds always come from the defining side (the native callee
         # addresses its result as ``(i - desc.lbound) * stride``) — they must
         # be compile-time literals in the caller's scope.
-        _array_result_static_shape_check(
-            shape.lower_bounds or ["1"] * len(shape.extents),
-            "lower bound", name)
+        if not _caller_rendered:
+            _array_result_static_shape_check(
+                shape.lower_bounds or ["1"] * len(shape.extents),
+                "lower bound", name)
         from src.abi.types import type_to_string as _emit_type
         if _emit_type(lhs_shape.element_type) == _emit_type(shape.element_type):
             data_expr = CppDataRef(inner=CppVariableRef(name=ret_target_name))
@@ -4678,15 +5030,17 @@ def _lower_array_ret_call(name: str, args_with_len: list,
     # (sized to the result shape) and return its reference as the expression
     # value.  The body lowerer emits the declaration + call immediately
     # before the enclosing statement (pending_char_ret mechanism).
-    # Note: the temporary is sized from the DEFINING-side shape, so its
-    # extents and lower bounds must be compile-time literals in the caller's
-    # scope (a shape naming the callee's dummy parameters, ``REAL :: F(N)``,
-    # is rejected explicitly below rather than rendered as an undeclared
-    # identifier in the generated C++).
-    _array_result_static_shape_check(shape.extents, "extent", name)
-    _array_result_static_shape_check(
-        shape.lower_bounds or ["1"] * len(shape.extents),
-        "lower bound", name)
+    #
+    # A shape that could NOT be re-rendered here is the DEFINING side's, whose
+    # extents may name the callee's dummy parameters (``REAL :: F(N)``) — they
+    # must be compile-time literals in the caller's scope, and a shape that
+    # fails that is rejected explicitly rather than rendered as an undeclared
+    # identifier in the generated C++.
+    if not _caller_rendered:
+        _array_result_static_shape_check(shape.extents, "extent", name)
+        _array_result_static_shape_check(
+            shape.lower_bounds or ["1"] * len(shape.extents),
+            "lower bound", name)
     temp_name = _array_ret_temp_name(name, ctx)
     # ``lower_bounds`` is a list, not Optional: an array type with no
     # explicit lower bounds is 1-based, and CppArrayType stores that as the
@@ -4807,7 +5161,7 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
     # ── Array-valued function return: add hidden result slot (FIRST arg) ──
     if name in ctx.array_result_functions:
         _arr_ref = _lower_array_ret_call(
-            name, args_with_len, ret_target_name, ctx)
+            name, args_with_len, raw_args, ret_target_name, ctx)
         if _arr_ref is not None:
             return _arr_ref
 

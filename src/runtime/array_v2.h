@@ -164,6 +164,26 @@ constexpr bool _is_array_elem_v = std::is_arithmetic_v<T> ||
     std::is_same_v<T, f2c_c8> || std::is_same_v<T, f2c_c16> ||
     std::is_same_v<T, f2c_l4>;
 
+// ── Trait: element types that can be COMPARED for equality ──────────────
+// Fortran defines array equality for any pair of arrays whose elements are
+// comparable (F2018 10.1.5.2.2) — CHARACTER included, which is why
+// ``character(5) :: a(3), b(3)`` may be compared with ``a == b``.  That is a
+// wider set than the arithmetic one above, and keying the equality operators
+// on ``_is_array_elem_v`` left CHARACTER arrays with no ``==`` at all
+// (measured: an array-valued CHARACTER function compared against the
+// assumed-shape dummy it was built from did not compile).  The trait asks
+// the ELEMENT TYPE the question directly — has it an ``operator==`` — so
+// every comparable element type is covered by one rule rather than by a list
+// that has to be extended.
+template<typename T, typename = void>
+struct _is_comparable_elem : std::false_type {};
+template<typename T>
+struct _is_comparable_elem<
+    T, std::void_t<decltype(std::declval<const T&>() == std::declval<const T&>())>>
+    : std::true_type {};
+template<typename T>
+constexpr bool _is_comparable_elem_v = _is_comparable_elem<T>::value;
+
 // ── Multi-dim slice contiguity (column-major) ──
 // A section is a contiguous run of the backing store iff its elements
 // in Fortran (column-major) order occupy a consecutive block: the flat
@@ -2757,6 +2777,60 @@ inline auto operator*(const A& a, const B& b) { return _arr_ew_mul(a.to_arr(), b
 template<typename A, typename B,
          std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value, int> = 0>
 inline auto operator/(const A& a, const B& b) { return _arr_ew_div(a.to_arr(), b.to_arr()); }
+
+// Element-wise COMPARISON over any array operand — the same to_arr() rule.
+//
+// Fortran compares array VALUES of the same shape (F2018 10.1.5.2.2), and
+// the two sides of such a comparison need not be the same C++ type: a
+// converted ``f2c::arr`` and a native-Fortran assumed-shape dummy (bound as
+// the compiler's descriptor, ``f2c::fortran_array``) are both arrays of the
+// same elements, and the language does not distinguish them.  The
+// arr-vs-arr overloads below cannot match that pair, so the comparison was
+// simply unavailable — measured on an array-valued CHARACTER function whose
+// result (a converted temporary) is compared with the assumed-shape dummy it
+// was built from.  The result is the LOGICAL array the arr-vs-arr
+// comparison produces, so one definition covers every pair.
+//
+// ``arr`` vs ``arr`` is EXCLUDED and keeps its own overloads: those operands
+// have to_arr() as well, so without the exclusion this template would be
+// selected for them too and recurse into itself (measured: "use of
+// operator== before deduction of auto").
+template<typename A, typename B,
+         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
+                          && !(_is_arr_type<std::decay_t<A>>::value
+                               && _is_arr_type<std::decay_t<B>>::value),
+                          int> = 0>
+inline auto operator==(const A& a, const B& b) { return a.to_arr() == b.to_arr(); }
+template<typename A, typename B,
+         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
+                          && !(_is_arr_type<std::decay_t<A>>::value
+                               && _is_arr_type<std::decay_t<B>>::value),
+                          int> = 0>
+inline auto operator!=(const A& a, const B& b) { return a.to_arr() != b.to_arr(); }
+template<typename A, typename B,
+         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
+                          && !(_is_arr_type<std::decay_t<A>>::value
+                               && _is_arr_type<std::decay_t<B>>::value),
+                          int> = 0>
+inline auto operator<(const A& a, const B& b) { return a.to_arr() < b.to_arr(); }
+template<typename A, typename B,
+         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
+                          && !(_is_arr_type<std::decay_t<A>>::value
+                               && _is_arr_type<std::decay_t<B>>::value),
+                          int> = 0>
+inline auto operator<=(const A& a, const B& b) { return a.to_arr() <= b.to_arr(); }
+template<typename A, typename B,
+         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
+                          && !(_is_arr_type<std::decay_t<A>>::value
+                               && _is_arr_type<std::decay_t<B>>::value),
+                          int> = 0>
+inline auto operator>(const A& a, const B& b) { return a.to_arr() > b.to_arr(); }
+template<typename A, typename B,
+         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<B>::value
+                          && !(_is_arr_type<std::decay_t<A>>::value
+                               && _is_arr_type<std::decay_t<B>>::value),
+                          int> = 0>
+inline auto operator>=(const A& a, const B& b) { return a.to_arr() >= b.to_arr(); }
 // A section carries its own LAZY scalar operators (see
 // arrs_section_scalar_op): ``sec = sec / 2`` must fuse into one
 // read-modify-write pass rather than materialize the section.  The family
@@ -2902,6 +2976,12 @@ inline arr<T,N> operator*(S s, const arr<T,N>& a) { return a * static_cast<T>(s)
 // is gfortran's false and ifort's true; the reference compiler here is
 // gfortran, whose .TRUE. is 1 (`transfer(.true.,0_4)`).  Same class of defect
 // the f2c_l4 constructors and `associated`/`allocated` below already fixed.
+//
+// The equality pair is keyed on COMPARABILITY rather than on the arithmetic
+// element set: Fortran's array equality covers every element the intrinsic
+// ``==`` is defined for, CHARACTER included, and gating it on arithmetic
+// left ``character(5) :: a(3) == b(3)`` with no overload at all.  The
+// relational four stay arithmetic — an ordering is a numeric property.
 #define F2C_ARR_CMP_OP(OP)                                                    \
     template<typename T, int N, std::enable_if_t<_is_array_elem_v<T>, int> = 0>\
     inline arr<f2c_l4, N> operator OP(const arr<T,N>& a, const arr<T,N>& b) {  \
@@ -2918,9 +2998,24 @@ F2C_ARR_CMP_OP(>)
 F2C_ARR_CMP_OP(<)
 F2C_ARR_CMP_OP(>=)
 F2C_ARR_CMP_OP(<=)
-F2C_ARR_CMP_OP(==)
-F2C_ARR_CMP_OP(!=)
 #undef F2C_ARR_CMP_OP
+
+#define F2C_ARR_EQ_OP(OP)                                                     \
+    template<typename T, int N,                                               \
+             std::enable_if_t<_is_comparable_elem_v<T>, int> = 0>             \
+    inline arr<f2c_l4, N> operator OP(const arr<T,N>& a, const arr<T,N>& b) {  \
+        arr<f2c_l4, N> r(a.dims());                                            \
+        const int n = a.capacity();                                            \
+        const T* __restrict ap = a.data();                                     \
+        const T* __restrict bp = b.data();                                     \
+        f2c_l4* __restrict rp = r.data();                                      \
+        for (int i = 0; i < n; ++i)                                            \
+            rp[i] = f2c_l4((ap[i] OP bp[i]) ? F2C_LOGICAL_TRUE_4 : 0);         \
+        return r;                                                              \
+    }
+F2C_ARR_EQ_OP(==)
+F2C_ARR_EQ_OP(!=)
+#undef F2C_ARR_EQ_OP
 
 // Scalar comparison (arithmetic element types only)
 #define F2C_ARR_CMP_SCALAR_OP(OP)                                             \

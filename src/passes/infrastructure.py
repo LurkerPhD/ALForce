@@ -236,6 +236,7 @@ class PassContext:
     assumed_char_returns: Set[str] = field(default_factory=set)
     array_result_functions: Set[str] = field(default_factory=set)
     array_result_shapes: Dict[str, "CppArrayType"] = field(default_factory=dict)  # fn → defining-side result CppArrayType
+    array_result_dims: Dict[str, list] = field(default_factory=dict)  # fn → HIR dims of the result (re-renderable in another scope)
     call_arg_counts: Dict[str, int] = field(default_factory=dict)
     call_arg_visible_counts: Dict[str, int] = field(default_factory=dict)
     call_arg_hidden_counts: Dict[str, int] = field(default_factory=dict)

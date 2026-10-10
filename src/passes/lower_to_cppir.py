@@ -553,7 +553,8 @@ class LowerToCppIRPass(Pass):
         "call_arg_counts", "call_arg_visible_counts", "call_arg_hidden_counts",
         "blockdata_inits", "blockdata_constructors",
         "callee_signatures", "entry_names",
-        "array_result_functions", "array_result_shapes", "file_id_to_header",
+        "array_result_functions", "array_result_shapes",
+        "array_result_dims", "file_id_to_header",
         "func_def_file",
         "assumed_char_returns", "cray_pointer_names",
         "cray_pointee_names", "cray_ptr_to_pointees",
@@ -652,6 +653,7 @@ class LowerToCppIRPass(Pass):
     _current_entry_names: Set[str]
     _current_contained_names: Set[str]
     _current_result_name: str
+    _current_array_result_var: str
     _current_optional_params: Set[str]
     _current_unit_param_names: Set[str]
 
@@ -746,6 +748,7 @@ class LowerToCppIRPass(Pass):
             current_hu=getattr(self, '_current_hu', None),
             parent_unit_name=getattr(self, '_current_parent_unit_name', ''),
             result_name=cur_result_name,
+            array_result_var=getattr(self, '_current_array_result_var', ''),
             entry_names=getattr(self, '_current_entry_names', set()).copy(),
             optional_params=getattr(self, '_current_optional_params', set()).copy(),
             unit_param_names=getattr(self, '_current_unit_param_names', set()).copy(),
@@ -783,6 +786,7 @@ class LowerToCppIRPass(Pass):
             assumed_char_returns=ctx_pass.assumed_char_returns,
             array_result_functions=ctx_pass.array_result_functions or set(),
             array_result_shapes=ctx_pass.array_result_shapes or {},
+            array_result_dims=ctx_pass.array_result_dims or {},
             # Seed the synthesized-temp counters from the pass authority (see
             # the field comment on _temp_do_trip_counter / _temp_char_ret_counter):
             # every fresh ctx continues the run-wide monotonic sequence, so
@@ -2777,9 +2781,15 @@ class LowerToCppIRPass(Pass):
             # No RESULT clause: the contained function name is the result
             # variable (same authority as ArrayResultPass / _load_unit).
             _c_result_name = c_name
+        # A CONTAINS child can be an array-valued function too, and its result
+        # carries the same rule as a top-level one: the scalar ``_ret_`` slot
+        # does not exist, the body writes through a view named after the
+        # result variable (see ``LowerContext.array_result_var``).
+        self._current_array_result_var = ''
         if _c_result_name:
             _c_rsym = ctx.global_symbols.get(_c_result_name)
             if _c_rsym and _c_rsym.is_array:
+                self._current_array_result_var = _c_result_name
                 _c_result_name = ''
         self._current_result_name = _c_result_name
         # Sibling CONTAINS subprograms see each other via host association, so
@@ -2984,6 +2994,7 @@ class LowerToCppIRPass(Pass):
         # They need their own declaration as local arrays in the function body.
         # Save the original result name for array-result handling later.
         self._array_result_name = ''
+        self._current_array_result_var = ''
         _unit_low = hu.name.lower() if hu.name else ''
         if not raw_result_name and _unit_low in (ctx.array_result_functions or set()):
             # No RESULT clause: the function name itself is the result
@@ -2995,6 +3006,11 @@ class LowerToCppIRPass(Pass):
                 self._array_result_name = raw_result_name
                 raw_result_name = ''
         self._current_result_name = raw_result_name
+        # The array result's C++ identifier is the RESULT variable's own name
+        # (the body-local ``f2c::arr`` view is named after it), so the
+        # reference side maps the name to itself — see
+        # ``LowerContext.array_result_var``.
+        self._current_array_result_var = self._array_result_name
         self._current_hu = hu
         self._invalidate_lctx()
 
@@ -3987,7 +4003,8 @@ class LowerToCppIRPass(Pass):
                 new_body.append(s)
         return new_body
 
-    def _array_result_view_init(self, atype: CppArrayType) -> str:
+    @staticmethod
+    def _array_result_view_init(atype: CppArrayType) -> str:
         """View-init for an array-valued function's result variable.
 
         The result buffer is recovered from the hidden FIRST ABI argument
@@ -4060,7 +4077,18 @@ class LowerToCppIRPass(Pass):
 
         Returns (params, ret_type, func_name, body).
         """
-        is_assumed_char_ret = _is_assumed_char_return(hu, is_func)
+        # An ARRAY-valued result is delivered through the hidden result SLOT
+        # (the array ABI), so its ELEMENT type being an assumed-length
+        # CHARACTER does not add the scalar CHARACTER-return buffer+length
+        # parameters: that pair belongs to the scalar-return ABI only, and
+        # adding it here shifted the whole slot list against a call site that
+        # passes the array result (measured: ``too few arguments to
+        # ..._tagged(void*, f2c_i4, void*, void*, f2c_i4)``).  The fact that
+        # decides it is the result's RANK — the same authority
+        # ``ArrayResultPass`` read to set ``is_array_ret`` — not the
+        # deferred-length element type, which both ABIs share.
+        is_assumed_char_ret = _is_assumed_char_return(hu, is_func) \
+            and not is_array_ret
         # The lowering context carring this unit's lowering state.  The
         # unit_hir signature helpers take it as their ``LowerContext`` (that
         # is what they read: the USE-import table, the symbol table, the call

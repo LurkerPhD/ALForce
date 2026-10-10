@@ -609,9 +609,15 @@ def _lower_func_ret_call(stmt: HirAssignment, ctx: LowerContext) -> Optional[Lis
 def _rename_ret_target(stmt: HirAssignment, tgt: CppExpression, ctx: LowerContext) -> CppExpression:
     """Rename a function-result assignment target to the ``_ret_`` variable."""
     from src.hir.nodes import HirVariable
+    from src.lowering.expr_hir import is_array_result_var
     if not isinstance(stmt.target, HirVariable):
         return tgt
     raw_name = stmt.target.name.lower()
+    if is_array_result_var(raw_name, ctx):
+        # Array-valued result: written through the body-local ``f2c::arr``
+        # view, whose identifier IS the Fortran result name — never the
+        # scalar ``_ret_`` slot (which no declaration creates here).
+        return tgt
     if raw_name == ctx.unit_name:
         return CppVariableRef(name=f"_ret_{ctx.unit_name}_")
     if raw_name in ctx.entry_names:
@@ -708,7 +714,12 @@ def _lower_simple_substring_assign(stmt: HirAssignment, tgt: HirSubstringRef, ct
 
     # Function return value renaming: `fun(1:1) = expr` → `_ret_fun_.substr(1, 1) = expr`
     raw_name = tgt.name.lower()
-    if raw_name == ctx.unit_name:
+    from src.lowering.expr_hir import is_array_result_var
+    if is_array_result_var(raw_name, ctx):
+        # An array-valued result has no scalar ``_ret_`` slot — see
+        # _rename_ret_target; the element target stays the view's own name.
+        sname = raw_name
+    elif raw_name == ctx.unit_name:
         sname = f"_ret_{ctx.unit_name}_"
     elif raw_name in ctx.entry_names:
         sname = f"_ret_{raw_name}_"
@@ -4906,11 +4917,15 @@ def _all_numeric_dims(dimensions: List[Any]) -> bool:
 def _decl_should_skip(vname: str, sym: Any, ctx: LowerContext) -> Optional[str]:
     """Return a skip reason when this symbol must not be lowered as a CppVarDecl."""
     hu_name = ctx.unit_name
-    # Skip function return variable
-    if hu_name and vname == hu_name:
+    from src.lowering.expr_hir import is_array_result_var
+    # Skip function return variable.  An ARRAY-valued result is not a scalar
+    # ``_ret_`` slot: its declaration becomes the body-local ``f2c::arr`` VIEW
+    # of the hidden result buffer (_apply_array_result_view), and the loop
+    # here only sees the declaration the view REPLACES.
+    if hu_name and vname == hu_name and not is_array_result_var(vname, ctx):
         return "function return variable"
     # Skip RESULT variable (maps to function return var)
-    if ctx.result_name and vname == ctx.result_name:
+    if ctx.result_name and vname == ctx.result_name and not is_array_result_var(vname, ctx):
         return "RESULT variable"
     # Skip parameters (declared in function signature)
     # Only the CURRENT unit's own signature params are skipped — ENTRY-only

@@ -947,6 +947,21 @@ class ExprTypeResolutionPass(Pass):
             # is what tells the array specific from the scalar ones
             # (gap_intrinsic_array_actual).
             return self._array_intrinsic_type(expr)
+        # An ARRAY-VALUED user function: its reference denotes an ARRAY, and
+        # that is the whole point of ArrayResultPass recording it.  The
+        # declared ``return_type`` is the result's ELEMENT type (the ABI
+        # returns the result through the hidden slot), so answering it alone
+        # types ``f(v)`` as a scalar — and every consumer of the type then
+        # treats an array value as one element: the argument classifier stops
+        # recognising it as an array VALUE (``_is_array_value_expr``), which
+        # sends an array actual down the scalar wrapping path.  Measured:
+        # ``call emit(tagged(vec))`` with a CHARACTER assumed-shape dummy was
+        # refused as "a CHARACTER section / element" instead of binding
+        # through the array-value descriptor.
+        _arr_shape = (self._ctx.array_result_shapes or {}).get(
+            expr.name.lower())
+        if isinstance(_arr_shape, CppArrayType):
+            return _arr_shape
         sig = (self._ctx.callee_signatures or {}).get(expr.name.lower())
         if sig is not None:
             ret = sig.get("return_type")

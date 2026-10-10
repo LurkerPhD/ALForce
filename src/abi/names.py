@@ -130,6 +130,18 @@ def char_array_elems_fn_name() -> str:
     return "f2c::char_array_elems"
 
 
+def char_array_flat_fn_name() -> str:
+    """C++ name of the helper that flattens an array of OWNING dynamic
+    strings into the contiguous character buffer a CHARACTER-array ABI wants.
+
+    A ``fstring_dyn`` element is a ``std::string`` apiece, so such an array is
+    not a flat buffer the way ``fstring<N>`` elements are; the ABI's copy-in
+    temporary is produced by this helper.  Owned here so lowering never
+    hand-concatenates the runtime helper's name (铁律 2).
+    """
+    return "f2c::char_array_flat"
+
+
 def as_char_array_fn_name() -> str:
     """C++ name of the helper that binds a CHARACTER array's descriptor as
     the element view a derived-shape dummy reads through.

@@ -338,7 +338,8 @@ def _eval_int_const(t: str) -> Optional[int]:
     return ev(node)
 
 
-def array_layout(dimensions: List[HirDim], gs: Optional[ScopedSymbolTable]
+def array_layout(dimensions: List[HirDim], gs: Optional[ScopedSymbolTable],
+                 name_resolver: Optional[Callable[[str], Optional[str]]] = None
                  ) -> Tuple[List[str], List[str], bool, bool]:
     """Compute a CppArrayType layout from a ``HirDim`` list.
 
@@ -353,14 +354,29 @@ def array_layout(dimensions: List[HirDim], gs: Optional[ScopedSymbolTable]
     ``cpp_name_of`` so renamed variables (intrinsic collisions) stay
     consistent between declarations and references.  Parsed expression bounds
     (``upper_expr``/``lower_expr``) render through ``dim_bound_to_str``.
+
+    ``name_resolver`` answers a bound's NAME in place of the scope's
+    ``cpp_name``, and is consulted first: a layout rendered for a scope other
+    than the one the dimension was written in — an array-valued function's
+    result temp, whose extents name the CALLEE's dummy parameters but are
+    built in the CALLER's scope — supplies the C++ expression each dummy is
+    bound to there.  A resolver that returns ``None`` falls back to the scope,
+    so callers with nothing to add pass nothing.
     """
     extents = []
     lower_bounds = []
     is_assumed = False
     is_assumed_shape = False
 
+    def _resolve_name(n: str) -> Optional[str]:
+        if name_resolver is not None:
+            bound_here = name_resolver(n)
+            if bound_here is not None:
+                return bound_here
+        return cpp_name_of(gs, n)
+
     def _bound_to_str(expr: HirExpr) -> str:
-        return dim_bound_to_str(expr, lambda n: cpp_name_of(gs, n),
+        return dim_bound_to_str(expr, _resolve_name,
                                 lambda n: is_param_array(gs, n)) or "0"
 
     for d in dimensions:
@@ -396,10 +412,10 @@ def array_layout(dimensions: List[HirDim], gs: Optional[ScopedSymbolTable]
             elif lb_str != "1":
                 # Symbolic upper bound with non-1 lower bound.
                 # Extent = (upper_expr) - lb + 1
-                dim_name = cpp_name_of(gs, d.dim_expr)
+                dim_name = _resolve_name(d.dim_expr) or d.dim_expr
                 extents.append(f"({dim_name})-({lb_str})+1")
             else:
-                extents.append(cpp_name_of(gs, d.dim_expr))
+                extents.append(_resolve_name(d.dim_expr) or d.dim_expr)
         else:
             extents.append("0")
         lower_bounds.append(lb_str)

@@ -4905,13 +4905,20 @@ class FortranParser(_ExprMixin):
         return Allocate(allocations=allocations, stat_var=stat_var)
 
     def _try_parse_allocate_type_spec(self) -> Optional[Any]:
-        """Parse an ALLOCATE type-spec ``CHARACTER(LEN=expr) ::``.
+        """Parse an ALLOCATE type-spec ``CHARACTER(char-selector) ::``.
 
-        Returns the CHARACTER length expression AST node when the statement
-        uses the ``type-spec :: alloc-list`` form, or None when the current
-        position is not a CHARACTER type-spec (the caller then falls back to
-        the plain allocation-item path).  On success consumes the type-spec
-        and the ``::``; on failure restores the token position.
+        The char-selector is a selector LIST (F2018 R721), not a single
+        specifier: ``(LEN=value)``, ``(value)``, ``(LEN=value, KIND=expr)``,
+        ``(KIND=expr, LEN=value)`` and ``(KIND=expr)`` are all legal — so
+        KIND may lead the list, and either selector may be the only one.
+
+        Returns the CHARACTER length expression AST node of the list — ``1``
+        when the list carries no LEN selector (F2018 7.4.4.2: an unspecified
+        character length is 1, the default a declaration takes too) — or None
+        when the current position is not a CHARACTER type-spec (the caller
+        then falls back to the plain allocation-item path).  On success
+        consumes the type-spec and the ``::``; on failure restores the token
+        position.
         """
         tok = self.peek()
         if tok.kind not in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
@@ -4924,38 +4931,60 @@ class FortranParser(_ExprMixin):
             self.pos = save
             return None
         self.advance()  # (
-        if self.peek().kind in (TokenKind.EOF, TokenKind.EOL):
-            self.pos = save
-            return None
         length_expr = None
-        if self.peek().kind == TokenKind.KEYWORD \
-                and self.peek().value.upper() == "LEN":
-            self.advance()  # LEN
-            if self.match(TokenKind.OPERATOR, "="):
-                self.advance()  # =
-                length_expr = self.parse_expression()
-            elif self.match(TokenKind.DELIMITER, "("):
-                # LEN(sym) — the CHARACTER length of sym.
-                self.advance()  # (
-                sym = ""
-                if self.peek().kind in (TokenKind.IDENTIFIER,
-                                        TokenKind.KEYWORD):
-                    sym = self.advance().value
-                if self.match(TokenKind.DELIMITER, ")"):
-                    self.advance()
-                length_expr = FunctionCall(
-                    name="len", args=[Identifier(name=sym)])
-            else:
+        while not self.match(TokenKind.DELIMITER, ")"):
+            if self.peek().kind in (TokenKind.EOF, TokenKind.EOL):
                 self.pos = save
                 return None
-        else:
-            length_expr = self.parse_expression()
-        if length_expr is None:
-            self.pos = save
-            return None
-        if not self.match(TokenKind.DELIMITER, ")"):
-            self.pos = save
-            return None
+            tok = self.peek()
+            if tok.value.upper() == "KIND":
+                self.advance()  # KIND
+                if not self.match(TokenKind.OPERATOR, "="):
+                    self.pos = save
+                    return None
+                self.advance()  # =
+                # The kind VALUE is not a CHARACTER length — consume it and
+                # leave the length to the LEN selector (this one or a later
+                # one in the list).
+                if self.parse_expression() is None:
+                    self.pos = save
+                    return None
+            elif tok.value.upper() == "LEN":
+                self.advance()  # LEN
+                if self.match(TokenKind.OPERATOR, "="):
+                    self.advance()  # =
+                    length_expr = self.parse_expression()
+                elif self.match(TokenKind.DELIMITER, "("):
+                    # LEN(sym) — the CHARACTER length of sym.
+                    self.advance()  # (
+                    sym = ""
+                    if self.peek().kind in (TokenKind.IDENTIFIER,
+                                            TokenKind.KEYWORD):
+                        sym = self.advance().value
+                    if self.match(TokenKind.DELIMITER, ")"):
+                        self.advance()
+                    length_expr = FunctionCall(
+                        name="len", args=[Identifier(name=sym)])
+                else:
+                    self.pos = save
+                    return None
+                if length_expr is None:
+                    self.pos = save
+                    return None
+            else:
+                # A positional selector — ``CHARACTER(N)``, or the R721 form
+                # ``( len-value , kind-value )``.  Only the FIRST positional
+                # selector is the length; a second one is the kind value
+                # (``allocate(character(10, tfc) :: str)`` sizes the string
+                # 10), so it must not overwrite the length.
+                sel = self.parse_expression()
+                if sel is None:
+                    self.pos = save
+                    return None
+                if length_expr is None:
+                    length_expr = sel
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
         self.advance()  # )
         # ``::`` — two colon delimiters.
         if not (self.match(TokenKind.DELIMITER, ":")
@@ -4966,6 +4995,8 @@ class FortranParser(_ExprMixin):
             return None
         self.advance()
         self.advance()
+        if length_expr is None:
+            length_expr = Literal(value=1, lit_type="INTEGER")
         return length_expr
 
     def _parse_allocate_item(self) -> Optional[tuple]:

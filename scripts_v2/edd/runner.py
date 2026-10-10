@@ -489,10 +489,6 @@ def run_config(fc: str, int8: bool, selected: list[str],
                on_result=None) -> list[RunResult]:
     """Run tests for one (fc, int8) configuration. Returns per-test results.
 
-    Per-phase wall times are logged (``timing [<fc> iN] ...``) from this
-    worker process directly, so the four parallel configs each leave their
-    own group in the log.
-
     ``on_result`` — optional ``Callable[[RunResult], None]`` invoked the
     moment each result is known (live progress display).  It must not
     mutate the results list.
@@ -512,25 +508,6 @@ def run_config(fc: str, int8: bool, selected: list[str],
     This function is the build-system boundary: everything CMake/Ninja/
     CTest specific lives inside it.
     """
-    # Named _ph, not _t: run_config already binds `_t` as a test name.
-    _ph: dict[str, float] = {'_last': time.monotonic()}
-
-    def _lap(label: str) -> None:
-        now = time.monotonic()
-        _ph[label] = _ph.get(label, 0.0) + (now - _ph['_last'])
-        _ph['_last'] = now
-
-    def _emit_phases() -> None:
-        # Logged from the worker itself: the four configs run in separate
-        # processes and each leaves its own tagged group in the log.  Every
-        # return path must call this — the results cache short-circuits
-        # before the last phase (see the "all N tests fresh" early return),
-        # which is exactly the run where knowing the phases matters.
-        _ph.pop('_last', None)
-        for label, dt in _ph.items():
-            log.action(f"timing [{fc_short} i{'8' if int8 else '4'}] "
-                       f"{label} — {dt:.1f}s", action=Action.INFO)
-
     jobs = _resolve_jobs(jobs)
     fc_short = compiler_short(fc)
     build_dir = _build_dir(fc, int8)
@@ -644,7 +621,6 @@ def run_config(fc: str, int8: bool, selected: list[str],
     # single-stem run would otherwise leave hundreds of empty dirs behind.
     # Prune to the current run's tests immediately — gen/ then only ever
     # holds the stems actually built.
-    _lap('configure (cmake)')
     _prune_gen_dirs(build_dir, set(active))
 
     # blacklist: bl already has common merged into gfortran/ifort (see
@@ -777,7 +753,6 @@ def run_config(fc: str, int8: bool, selected: list[str],
                    and f'f2c_{t}_{fc_short}' in ninja_targets]
     _drop_module_dirs(build_dir)
 
-    _lap('convert (ninja f2c targets)')
     # ── Phase B: results cache on the re-converted artifact content ──
     cached: list[RunResult] = []
     to_build: list[str] = []
@@ -807,7 +782,6 @@ def run_config(fc: str, int8: bool, selected: list[str],
         # Cached results were streamed via on_result but must ALSO land in
         # the returned list (summary table / save_results / todo sync).
         results.extend(cached)
-        _emit_phases()
         return results
 
     # Cache-hit tests (partial case): their PASS results were streamed via
@@ -916,7 +890,6 @@ def run_config(fc: str, int8: bool, selected: list[str],
                       if _target_label(t, fc_short)[0] == 'Fortran'}
     built_tests = {_target_label(t, fc_short)[1] for t in ok_targets}
 
-    _lap('build cpp+fortran (ninja)')
     # ── Prune stale/bad Fortran-output caches before diff ──
     # Caching itself happens in f2c_diff.py after a diff PASS; here we only
     # remove entries that would make the diff compare against an outdated or
@@ -1029,7 +1002,6 @@ def run_config(fc: str, int8: bool, selected: list[str],
     if _prog_end:
         _prog_end()
 
-    _lap('ctest (run + diff)')
     # ── Assemble results ──
     # EVERY test in phase_c must land in `results` — run_config's contract
     # is "return the full per-test result list" (consumers: summary table,
@@ -1095,7 +1067,6 @@ def run_config(fc: str, int8: bool, selected: list[str],
                 for tg in (f'f2c_{t}_cpp', f'f2c_{t}_{fc_short}',
                            f'f2c_{t}_convert')):
             on_result(r)
-    _emit_phases()
     return results
 
 
@@ -1503,21 +1474,6 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
     elif isinstance(tests, str):
         tests = [tests]
 
-    # Wall-clock accounting, emitted through the same interface as every
-    # other line.  The phases below are SEQUENTIAL, so their sum is the
-    # runner's total — which is what makes "does this add up to the run
-    # tests phase" answerable.  The four compiler configs run in PARALLEL
-    # inside one of those phases, so their own times overlap and a
-    # per-config column could never sum; instead each worker reports its
-    # internal phases (configure / convert / build / ctest) and this
-    # records the SUM across configs, which is the CPU work done there.
-    import time as _time
-    _t_start = _time.monotonic()
-    _phase: dict[str, float] = {}
-
-    def _spend(label: str, t0: float) -> None:
-        _phase[label] = _phase.get(label, 0.0) + (_time.monotonic() - t0)
-
     unit_tests = [t for t in tests if classify_test(t) in PYTEST_KINDS]
     # Unit tests run once via pytest (kind-dispatched, no compiler
     # configs).  Everything else — e2e single/multi, codegen-check, runtime
@@ -1532,7 +1488,6 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
                    if classify_test(t) not in PYTEST_KINDS]
 
     results: list[RunResult] = []
-    _t_unit = _time.monotonic()
     for t in unit_tests:
         r = _load_cached_unit(t)
         if r is None:
@@ -1540,42 +1495,16 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
         results.append(r)
         if on_result:
             on_result(r)
-    if unit_tests:
-        _spend('  unit (pytest, once)', _t_unit)
 
     if build_tests:
         int8_modes = [False, True] if int8 is None \
             else ([True] if int8 == 8 else [False])
         fc_list = ['ifort', 'gfortran'] if fc is None else [fc]
         configs = [(f, i8) for i8 in int8_modes for f in fc_list]
-        _t_cfg = _time.monotonic()
         results += _run_configs(configs, build_tests, jobs=jobs,
                                 mode=mode, cc=cc, on_result=on_result)
-        # The configs ran in PARALLEL, so their wall clock is one window;
-        # each worker's internal phases are summed across configs, which is
-        # the CPU time those phases cost.  Both are reported: the window is
-        # what the whole run waited for, the sums are where it went.
-        _phase['  configs (4 in parallel, WALL)'] = _time.monotonic() - _t_cfg
 
-    _report_phase_times(_phase, _time.monotonic() - _t_start)
     return results
-
-
-def _report_phase_times(phase: dict[str, float], total: float) -> None:
-    """Emit the runner's SEQUENTIAL phase breakdown via ``log.action``.
-
-    Same interface as every other line, so it lands in the log stream (and
-    the tee'd file).  The phases are sequential, so their sum is *total* —
-    the block the caller's own "run tests" mark measures.  The compiler
-    configs run in PARALLEL inside one of them, so their internal phases
-    are logged by each worker instead: summing them would sum CPU time,
-    which could never add to a wall-clock total.
-    """
-    log.action(f"timing — runner phases (sequential; sum "
-               f"{sum(phase.values()):.1f}s of {total:.1f}s)",
-               action=Action.INFO)
-    for label, dt in phase.items():
-        log.action(f"  {label} — {dt:.1f}s", action=Action.INFO)
 
 
 def _run_config_worker(cfg, tests, jobs_per, mode, cc) -> list[RunResult]:

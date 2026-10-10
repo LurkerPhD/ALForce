@@ -1110,22 +1110,32 @@ _CAN_CGROUP: bool | None = None
 def _mem_budget_bytes(configs: int = 1) -> int:
     """Per-config memory budget derived from the machine, not a constant.
 
-    ``MemAvailable`` is what the kernel believes it can hand out without
-    swapping — the honest measure of "what this machine has free right now",
-    and the same number means the right thing on a 16 GB laptop and on a
-    512 GB server.  Four fifths of it, split across the configs that build in
-    parallel, leaves room for the desktop and for the test framework itself.
+    Measured against ``MemTotal`` — the machine's capacity — NOT
+    ``MemAvailable``.  ``MemAvailable`` is a *transient* sample: it is read
+    once before the build, while the previous stage's memory and the page
+    cache are still held, so it reads far below capacity and the derived
+    wall comes out too tight to hold the build it is guarding.  Measured on
+    016-json-fortran: ``0.8 x MemAvailable / 4`` gave 5.6 GB per config,
+    and ``ninja -j 6`` under it was OOM-killed inside the scope
+    (``Failed with result 'oom-kill'``), aborting the batch at step 512 of
+    4055 and forcing every remaining target to be rebuilt one at a time.
+
+    Four fifths of the machine's capacity, split across the configs that
+    build in parallel, is a per-scope runaway guard that a healthy build
+    does not reach (4 x 0.8 x total stays under physical memory) while still
+    bounding one config that genuinely runs away.  The same formula means the
+    right thing on a 16 GB laptop and on a 512 GB server.
     """
     try:
         for line in Path('/proc/meminfo').read_text().splitlines():
-            if line.startswith('MemAvailable:'):
-                avail = int(line.split()[1]) * 1024
+            if line.startswith('MemTotal:'):
+                total = int(line.split()[1]) * 1024
                 break
         else:
             return _MEM_BUDGET_MAX
     except (OSError, ValueError, IndexError):
         return _MEM_BUDGET_MAX
-    per = int(avail * 0.8) // max(1, configs)
+    per = int(total * 0.8) // max(1, configs)
     return max(_MEM_BUDGET_MIN, min(per, _MEM_BUDGET_MAX))
 
 

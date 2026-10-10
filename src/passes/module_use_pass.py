@@ -615,11 +615,33 @@ class ModuleUsePass(Pass):
                             "init_value": init_str,
                             "lit_type": lit_type,
                             "owner": owner,
+                            # The DECLARING spelling — same contract as the
+                            # non-PARAMETER entry below.
+                            "declared": info.get("declared") or vname,
                         }
                     else:
                         ext_var_entries[vname] = {
                             "cpp_type": cpp_type,
                             "owner": owner,
+                            # The DECLARING spelling: the entity's storage is
+                            # named by the module that DECLARES it, not by the
+                            # module this USE names.  ``vname`` is the export
+                            # set's key, i.e. the name the used module makes it
+                            # accessible by; when an intermediate module
+                            # re-exported it through a renamed USE
+                            # (``m2: use m1, only: w => v``) the two diverge
+                            # and only ``declared`` names the storage
+                            # (``F2C_ABI_MODULE(owner, declared)`` is emitted
+                            # from this field — keying it by the accessible
+                            # name named a symbol no TU defines).  Both fields
+                            # travel in the record because the consumers need
+                            # one or the other: ``_use_imported_names`` the
+                            # accessible name, reference mangling the declared
+                            # one.  ``_build_converted_module_exports`` —
+                            # the transitive-export authority — stamps every
+                            # entry with it, so this branch and the same-TU
+                            # branch below (which always wrote it) agree.
+                            "declared": info.get("declared") or vname,
                         }
                 if ext_var_entries:
                     self._record_external_module_imports(

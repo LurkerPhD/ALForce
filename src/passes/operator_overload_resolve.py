@@ -7,7 +7,7 @@ them to the specific matched procedure based on argument types.
 
 from __future__ import annotations
 import dataclasses
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.lexer.lexer import is_defined_operator, operator_name as operator_interface_name
@@ -15,6 +15,7 @@ from src.hir.bindings import build_struct_bindings, select_type_bound_operator
 from src.hir.type_identity import cpp_type_identity, literal_cpp_type
 from src.passes.expr_type_resolution import ExprTypeResolutionPass
 from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
+from src.symbol_table import unit_scope_key
 from src.hir.nodes import (
     HirUnit, HirCall, HirCallArg,
     HirFunctionCall, HirLiteral, HirBinaryOp, HirUnaryOp, HirAssignment,
@@ -149,14 +150,14 @@ class OperatorOverloadResolvePass(Pass):
                       contained_index: Dict[str, HirUnit],
                       typer: ExprTypeResolutionPass,
                       int_width: int, real_width: int,
-                      host_name: Optional[str] = None) -> None:
+                      host_key: Optional[Tuple[str, str]] = None) -> None:
         """Resolve the operators of *hu* and of its CONTAINS children.
 
         The typer is scoped to each unit in turn, because a name's type is its
         OWN unit's declaration — a dummy as ordinary as ``a`` is declared once
         per subprogram.
         """
-        typer.enter_unit(hu, host_name=host_name)
+        typer.enter_unit(hu, host_key=host_key)
         try:
             self._walk_body(hu.body, interface_map, contained_index, typer,
                             int_width, real_width)
@@ -165,7 +166,7 @@ class OperatorOverloadResolvePass(Pass):
         for child in getattr(hu, 'contains', []):
             self._resolve_unit(child, interface_map, contained_index, typer,
                                int_width, real_width,
-                               host_name=hu.name.lower())
+                               host_key=unit_scope_key(hu))
 
     def _walk_body(self, body: list, interface_map: Dict[str, List[str]],
                    contained_index: Dict[str, HirUnit],

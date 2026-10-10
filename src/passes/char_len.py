@@ -11,10 +11,10 @@ Reads from ``ctx.hir_units`` (typed HIR) — no raw AST dict access.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.symbol_table import ScopedSymbolTable
+from src.symbol_table import ScopedSymbolTable, unit_scope_key
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirDeclaration, HirParam, HirStmt,
 )
@@ -81,7 +81,7 @@ class CharLenPass(Pass):
 
     def _scan_units(self, hu: HirUnit, result: Dict[str, List[int]],
                     char_returns: Set[str], gs: ScopedSymbolTable,
-                    host: str = "") -> None:
+                    host_key: Optional[Tuple[str, str]] = None) -> None:
         """Scan a HirUnit (and its contains) for CHARACTER*(*) params and returns.
 
         Each unit is scanned in its OWN scope — a CONTAINS child's symbols
@@ -90,14 +90,14 @@ class CharLenPass(Pass):
         the symbol this unit actually declared.
         """
         gs.set_current_unit(hu.name.lower() if hu.name else None,
-                            host_name=host or None, file_id=hu.file_id or "")
+                            host_key=host_key, file_id=hu.file_id or "")
         if hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION):
             self._scan_unit(hu, result, gs)
             self._scan_entries(hu, result, gs)
             self._scan_return(hu, char_returns, gs)
         for child in hu.contains:
             self._scan_units(child, result, char_returns, gs,
-                             host=hu.name.lower() if hu.name else "")
+                             host_key=unit_scope_key(hu))
 
     def _scan_return(self, hu: HirUnit, char_returns: Set[str],
                      gs: ScopedSymbolTable) -> None:

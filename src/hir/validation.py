@@ -15,7 +15,7 @@ from __future__ import annotations
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from src.diagnostics import Diagnostic, SourceLocation
-from src.symbol_table import ScopedSymbolTable
+from src.symbol_table import ScopedSymbolTable, unit_scope_key
 from src.hir import branch_scope
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirAssignment, HirArrayRef, HirCrayPointerStmt,
@@ -33,7 +33,8 @@ def validate_hir_units(units: List[HirUnit],
                        unit_params: Optional[Dict[str, Dict[str, Any]]] = None,
                        module_rename_map: Optional[Dict[Tuple[str, str],
                                                           Dict[str, str]]] = None,
-                       hosts: Optional[List[str]] = None) -> List[Diagnostic]:
+                       hosts: Optional[List[Tuple[str, str]]] = None
+                       ) -> List[Diagnostic]:
     """Validate all invariants of a list of HIR units.
 
     Returns a list of :class:`Diagnostic` records.  Empty list means the
@@ -59,6 +60,13 @@ def validate_hir_units(units: List[HirUnit],
     never a symbol; it resolves to the original module name).  This is the
     same authority lowering reads (``expr_hir.resolve_rename``), never a
     re-derived sidecar.
+
+    ``hosts`` is the chain of enclosing units as scope KEYS, appended to by
+    the CONTAINS recursion below.  A key, not a name: ``external_module_use``
+    and the symbol table both key by ``(file_id, unit_name)``, and one file
+    may host two same-named children, so a name cannot say WHICH enclosing
+    unit a reference resolves through
+    (gap_same_named_contains_host_member_type).
     """
     diags: List[Diagnostic] = []
     hosts = list(hosts or [])
@@ -78,7 +86,7 @@ def validate_hir_units(units: List[HirUnit],
                 check_expr_types=check_expr_types,
                 unit_params=unit_params,
                 module_rename_map=module_rename_map,
-                hosts=hosts + [hu.name.lower()]))
+                hosts=hosts + [unit_scope_key(hu)]))
     return diags
 
 
@@ -183,35 +191,45 @@ def _iter_hir_exprs(node: Any) -> Iterator[HirExpr]:
 
 def _validate_names(hu: HirUnit, symbols: ScopedSymbolTable,
                     external_module_use: Dict[Tuple[str, str], Dict[str, Any]],
-                    hosts: List[str],
+                    hosts: List[Tuple[str, str]],
                     unit_params: Dict[str, Dict[str, Any]],
                     module_rename_map: Optional[Dict[Tuple[str, str],
                                                        Dict[str, str]]] = None
                     ) -> List[Diagnostic]:
     """H007: every variable reference in *hu* resolves in the symbol table.
 
-    The scoped symbol table (unit scope first, then global excluding COMMON
-    members) is the semantic authority for "what does this name denote"; a
-    name that resolves nowhere would be silently defaulted during lowering.
-    USE-imported names of native (unconverted) modules live in
-    ``external_module_use`` instead — consult both.
+    The scoped symbol table (unit scope first, then the host chain, then the
+    global scope excluding COMMON members) is the semantic authority for
+    "what does this name denote"; a name that resolves nowhere would be
+    silently defaulted during lowering.  USE-imported names of native
+    (unconverted) modules live in ``external_module_use`` instead —
+    consult both.
+
+    *hosts* are the enclosing units as scope KEYS — the same identity the
+    symbol table and ``external_module_use`` key by — because a name is not
+    an identity: two hosts of one file may each contain a same-named child
+    (gap_same_named_contains_host_member_type).
     """
     diags: List[Diagnostic] = []
-    key = (hu.file_id, hu.name.lower())
-    ext_imports = external_module_use.get(key, {})
-    # A CONTAINS subprogram sees its host's USE imports via host association
-    # — consult the host chain's external-module imports too.
+    key = unit_scope_key(hu)
+    # ``external_module_use`` is keyed by ``(file_id, unit name)``.  A CONTAINS
+    # subprogram sees its host's USE imports via host association, and its OWN
+    # USE-association shadows the host's (F2018 19.3.1) — so merge the hosts
+    # OUTERMOST first and the unit itself LAST, letting each level override
+    # the one that encloses it.
+    ext_imports: Dict[str, Any] = {}
     for host in hosts or []:
-        ext_imports = {**ext_imports,
-                       **external_module_use.get((hu.file_id, host), {})}
+        ext_imports = {**ext_imports, **external_module_use.get(host, {})}
+    ext_imports = {**ext_imports, **external_module_use.get(key, {})}
     unit_params_local = unit_params.get(hu.name.lower(), {})
     # USE-rename aliases live in ctx.module_rename_map (the authority,
     # produced by ModuleUsePass) keyed by (file_id, unit) — the same key
     # lowering reads in expr_hir.resolve_rename.  The alias itself is never
     # a symbol; it resolves to the original module name.
-    rename_local = (module_rename_map or {}).get(
-        (hu.file_id, hu.name.lower()), {})
+    rename_local = (module_rename_map or {}).get(key, {})
+    saved = symbols.current_unit_context()
     symbols.set_current_unit(hu.name.lower(),
+        host_key=hosts[-1] if hosts else None,
         file_id=hu.file_id or "")
     try:
         for stmt in hu.body:
@@ -234,29 +252,30 @@ def _validate_names(hu: HirUnit, symbols: ScopedSymbolTable,
                 if _is_intrinsic_module_constant(n):
                     continue
                 if symbols.lookup(low) is None \
-                        and not _lookup_in_hosts(
-                            symbols, low, hosts, hu.name.lower()):
+                        and not _lookup_in_hosts(symbols, low, hosts):
                     diags.append(_diag(
                         "H007",
                         f"unit '{hu.name}' references variable '{n}' which "
                         f"resolves to no symbol in the scoped symbol table",
                         hu.source_file))
     finally:
-        symbols.set_current_unit(None)
+        symbols.set_current_unit_context(saved)
     return diags
 
 
 def _lookup_in_hosts(symbols: ScopedSymbolTable, low: str,
-                     hosts: List[str], restore_to: str) -> bool:
-    """Whether *low* resolves in any host-association unit scope."""
-    for host in hosts or []:
-        symbols.set_current_unit(host)
-        try:
-            if symbols.lookup_current(low) is not None:
-                return True
-        finally:
-            symbols.set_current_unit(restore_to)
-    return False
+                     hosts: List[Tuple[str, str]]) -> bool:
+    """Whether *low* resolves in any host-association unit scope.
+
+    Each host is probed BY ITS KEY (``lookup_in_key``), which reads a unit's
+    own scope directly and neither needs nor touches the current-unit context
+    — so this leaves the caller's context exactly as it found it.  Going
+    through the NAME instead would resolve to the first unit carrying it,
+    which need not be the one enclosing *hu*
+    (gap_same_named_contains_host_member_type).
+    """
+    return any(symbols.lookup_in_key(host, low) is not None
+               for host in hosts or [])
 
 
 def _is_intrinsic_module_constant(name: str) -> bool:

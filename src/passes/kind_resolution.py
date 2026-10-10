@@ -25,9 +25,9 @@ never re-derives symbol information from the HIR.
 
 from __future__ import annotations
 import dataclasses
-from typing import Callable, Dict, Optional, Set
+from typing import Callable, Dict, Optional, Set, Tuple
 
-from src.symbol_table import ScopedSymbolTable
+from src.symbol_table import ScopedSymbolTable, unit_scope_key
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.hir.nodes import (
@@ -113,7 +113,7 @@ class KindResolutionPass(Pass):
         self._module_params = self._build_module_param_table(ctx.hir_units)
 
         for hu in ctx.hir_units:
-            self._resolve_tree(hu, gs, flags, ctx, host_name=None)
+            self._resolve_tree(hu, gs, flags, ctx, host_key=None)
 
         gs.set_current_unit(None)
         return PassResult.success(input_data)
@@ -211,7 +211,7 @@ class KindResolutionPass(Pass):
 
     def _resolve_tree(self, hu: HirUnit, gs: ScopedSymbolTable,
                       flags: TypeMappingFlags, ctx: PassContext,
-                      host_name: Optional[str]) -> None:
+                      host_key: Optional[Tuple[str, str]]) -> None:
         """Resolve kinds for *hu* and every unit nested under it.
 
         The walk MUST be recursive: F2018 11.1.4 lets a CONTAINS child
@@ -226,16 +226,16 @@ class KindResolutionPass(Pass):
         ``dlange``/``dlanhs``/``dlansf``/``zlanhf`` and ?GGEVX's DIF test
         — always answered ``.FALSE.``.
 
-        *host_name* is the enclosing unit's name, passed explicitly for the
-        same reason ``_enter_child_context`` does: host association must be
-        exact even when two hosts have a same-named child.
+        *host_key* is the enclosing unit's scope key, passed explicitly for
+        the same reason ``enter_unit`` takes it elsewhere: host association
+        must be exact even when two hosts have a same-named child.
         """
-        gs.set_current_unit(hu.name.lower(), host_name=host_name,
+        gs.set_current_unit(hu.name.lower(), host_key=host_key,
                             file_id=hu.file_id or "")
         self._resolve_unit(hu, gs, flags, ctx)
         for child in getattr(hu, 'contains', []):
             self._resolve_tree(child, gs, flags, ctx,
-                               host_name=hu.name.lower())
+                               host_key=unit_scope_key(hu))
 
     def _resolve_unit(self, hu: HirUnit, gs: ScopedSymbolTable, flags: TypeMappingFlags, ctx: PassContext) -> None:
         unit_name = hu.name.lower()

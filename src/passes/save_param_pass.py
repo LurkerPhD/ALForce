@@ -11,6 +11,7 @@ from typing import List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.hir.nodes import HirUnitKind, HirDeclaration, HirDataStmt, HirUnit, HirStmt
+from src.symbol_table import unit_scope_key
 
 
 def _storage_family(name: str, unit_groups: List[list]) -> Set[str]:
@@ -76,7 +77,7 @@ class SaveParamPass(Pass):
         for child in getattr(hu, 'contains', []):
             if getattr(child, 'name', None):
                 ctx.global_symbols.set_current_unit(
-                    child.name.lower(), host_name=hu.name.lower(),
+                    child.name.lower(), host_key=unit_scope_key(hu),
                     file_id=hu.file_id or "")
                 self._scan_hir(child, ctx)
                 ctx.global_symbols.set_current_unit(

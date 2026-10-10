@@ -14,7 +14,7 @@ from src.hir.nodes import (
     HirSymbol, HirDim, HirUseStmt,
     HirUnitKind, HirDeclaration, HirCrayPointerStmt, HirStmt, HirUnit,
 )
-from src.symbol_table import ScopedSymbolTable
+from src.symbol_table import ScopedSymbolTable, unit_scope_key
 from src.ast_nodes import FortranType
 
 from src.cpp_ir.cpp_types import (
@@ -159,7 +159,7 @@ class SymbolCollectorPass(Pass):
             return names
 
         def _annotate(hu: HirUnit, inherited: Optional[Set[str]] = None,
-                      host_name: Optional[str] = None) -> None:
+                      host_key: Optional[Tuple[str, str]] = None) -> None:
             # Pin the FILE as well as the name: the scope key is
             # (file_id, unit name), and without the id a same-named unit
             # resolves to the first one registered.  `_annotate_unit_usage`
@@ -167,15 +167,15 @@ class SymbolCollectorPass(Pass):
             # implicit external call target), so annotating
             # xeigtsts_64_sources/schkee_64.F would otherwise declare into
             # the scope of TESTING/EIG/schkee.F — the defect class R76 fixed
-            # for reads, here on the write side.
+            # for reads, here on the write side.  The host is pinned to the
+            # same identity, for the same reason.
             self._symbols.set_current_unit(
-                self._scope_name_for(hu), host_name=host_name,
+                self._scope_name_for(hu), host_key=host_key,
                 file_id=hu.file_id or "")
             imported = _use_imported_local_names(hu, inherited)
             self._annotate_unit_usage(hu, imported)
             for child in getattr(hu, 'contains', []):
-                _annotate(child, imported,
-                          hu.name.lower() if hu.name else None)
+                _annotate(child, imported, unit_scope_key(hu))
         for hu in ctx.hir_units:
             _annotate(hu)
 
@@ -462,11 +462,16 @@ class SymbolCollectorPass(Pass):
         # follows child → host to resolve the host unit's locals (Fortran
         # host association — e.g. an INTENT(IN) dummy forwarded from the
         # internal subprogram keeps its const-ness, gap_intent_in_forward_contains).
+        # Both ends are recorded as scope KEYS: one file may contain the same
+        # child name under several hosts (json_value_module.F90's five
+        # json_add_*_by_path each contain a ``create``), and a name-keyed
+        # record would give them all one host
+        # (gap_same_named_contains_host_member_type).
         for child in getattr(hu, 'contains', []):
             _cname = child.name.lower() if child.name else ""
             if uname and _cname:
-                self._symbols.set_host(_cname, uname,
-                                       file_id=hu.file_id or "")
+                self._symbols.set_host(unit_scope_key(child),
+                                       unit_scope_key(hu))
             self._collect_from_hir_unit(child, flags)
     def _annotate_unit_usage(self, hu: HirUnit,
                              use_imported: Optional[Set[str]] = None) -> None:

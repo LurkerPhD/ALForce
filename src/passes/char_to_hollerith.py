@@ -23,7 +23,7 @@ must be fully resolved.  Runs before ``LowerToCppIRPass``.
 from __future__ import annotations
 from typing import Any, List, Optional, Set
 
-from src.symbol_table import ScopedSymbolTable
+from src.symbol_table import ScopedSymbolTable, unit_scope_key
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
@@ -283,7 +283,7 @@ class CharToHollerithPass(Pass):
             # Walk contained subprograms
             for contained in getattr(hu, 'contains', []):
                 global_symbols.set_current_unit(
-                    contained.name.lower(), host_name=hu.name.lower(),
+                    contained.name.lower(), host_key=unit_scope_key(hu),
                     file_id=hu.file_id or "")
                 transformed += self._walk_body(contained.body, global_symbols)
         global_symbols.set_current_unit(None)

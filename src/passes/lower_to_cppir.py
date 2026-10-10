@@ -34,7 +34,7 @@ from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
 from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation, CppMethodCall, contains_call, is_zero_init
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident, unique_suffix as _unique_suffix
-from src.symbol_table import ScopedSymbolTable
+from src.symbol_table import ScopedSymbolTable, unit_scope_key
 
 from src.abi.calling import needs_hidden_char_len, hidden_len_param_name
 from src.type_mapping import arr_type_name, ARR_TEMPLATE, f2c_len_type_name
@@ -656,6 +656,12 @@ class LowerToCppIRPass(Pass):
     _current_array_result_var: str
     _current_optional_params: Set[str]
     _current_unit_param_names: Set[str]
+    # The HirUnit currently being lowered — the AUTHORITY for its own scope
+    # key, so a CONTAINS child's host key is built from the unit object
+    # (``unit_scope_key``) instead of from the unit's name, which several
+    # units may share.  ``_enter_unit_context`` sets it; ``_enter_child_context``
+    # reads it as the child's host.
+    _parent_hu: Any = None
 
     # ── LowerContext builder ─────────────────────────────────────────
 
@@ -2776,10 +2782,17 @@ class LowerToCppIRPass(Pass):
         # reads (_unit_declared_cpp_type), and it must follow the child.
         self._current_hu = child_hu
         # The child's direct host is the lowering context's current parent —
-        # passed explicitly so host-association lookup is exact even when a
-        # same-named child exists under another host (gap_same_name_contains).
+        # passed explicitly, and as the host's scope KEY, so host-association
+        # lookup is exact even when one file hosts several same-named children
+        # (json_value_module.F90's five json_add_*_by_path each contain a
+        # ``create``): entering the host by name would resolve to whichever
+        # host registered first, i.e. possibly a sibling's
+        # (gap_same_named_contains_host_member_type).
+        _parent_name = getattr(self, '_current_parent_unit_name', '')
         ctx.global_symbols.set_current_unit(
-            c_name, host_name=self._current_parent_unit_name,
+            c_name,
+            host_key=(unit_scope_key(self._parent_hu)
+                      if _parent_name and self._parent_hu else None),
             file_id=self._current_file_id or "")
         self._current_optional_params = {
             hp.name.lower() for hp in child_hu.params if hp.is_optional}
@@ -2902,7 +2915,9 @@ class LowerToCppIRPass(Pass):
             # Restore parent naming context
             self._current_unit_name = saved_unit_name
             ctx.global_symbols.set_current_unit(
-                saved_unit_name, file_id=self._current_file_id or "")
+                saved_unit_name,
+                host_key=unit_scope_key(self._parent_hu),
+                file_id=self._current_file_id or "")
             self._current_optional_params = saved_optional_params
             self._current_entry_names = saved_entry_names
             self._current_contained_names = saved_contained_names
@@ -2990,6 +3005,7 @@ class LowerToCppIRPass(Pass):
         # StatementFunctionPass; removed, audit round 7 B1.)
 
         self._current_unit_name = hu.name.lower() if hu.name else ""
+        self._parent_hu = hu
         self._current_file_id = file_id
         ctx.global_symbols.set_current_unit(self._current_unit_name,
             file_id=file_id or "")

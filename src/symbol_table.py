@@ -15,9 +15,38 @@ implemented for drop-in compatibility with the previous flat
 """
 
 from __future__ import annotations
+from dataclasses import dataclass
 from typing import Dict, Iterator, ItemsView, KeysView, List, Optional, Set, Tuple, ValuesView
 
 from src.hir.nodes import HirSymbol
+
+
+@dataclass(frozen=True)
+class UnitContext:
+    """A saved current-unit context: the unit's scope key and its host's.
+
+    The host could be derived from the record on restore, EXCEPT for the one
+    case a save/restore exists to protect: two same-named children of one
+    file share a child key, so the record names one host for both and the
+    other child would read a sibling's host locals.  Carrying the host in the
+    context is what makes the restore exact.
+    """
+    unit: Optional[Tuple[str, str]]
+    host: Optional[Tuple[str, str]]
+
+
+def unit_scope_key(unit: object) -> Tuple[str, str]:
+    """The scope key of ``unit`` — ``(file_id or "", unit_name.lower())``.
+
+    THE constructor of the identity that ``_unit_scope``, ``_host_unit``,
+    ``external_module_use`` and every host chain are keyed by.  It exists so
+    that a producer and a consumer cannot disagree about the spelling: a site
+    that hand-built ``(hu.file_id, name)`` (without the ``or ""``) would key
+    ``(None, 'x')`` against a record registered as ``('', 'x')``, and the
+    host association would collapse silently instead of failing loudly.
+    """
+    return ((getattr(unit, 'file_id', '') or ''),
+            (getattr(unit, 'name', '') or '').lower())
 
 
 class ScopedSymbolTable:
@@ -52,16 +81,24 @@ class ScopedSymbolTable:
         self._unit_name_keys: Dict[str, List[Tuple[str, str]]] = {}
         self._current_unit: Optional[Tuple[str, str]] = None
         self._current_unit_name: Optional[str] = None
-        self._current_host: Optional[str] = None  # current unit's direct host
-        # CONTAINS child → host, keyed by the child's SCOPE KEY
-        # ``(file_id, unit_name)`` — the same identity ``_unit_scope`` uses.
-        # A name-keyed map collided for same-named children under different
-        # hosts (two files both containing ``INNER1``): the last registration
-        # won, so the first file's child followed the SECOND file's host and
-        # its host-associated reference stayed untyped -> H008
-        # (gap_same_name_contains).  This is the R76 defect class (see the
-        # ``_unit_scope`` note above) surviving in the host record.
-        self._host_unit: Dict[Tuple[str, str], str] = {}
+        # The current unit's DIRECT host, as the host's own scope KEY — never
+        # a bare name.  Two units may share a name (a CONTAINS child keeps its
+        # file id, so two hosts of one file may each contain a child called
+        # ``inner``), and a name cannot say WHICH of them encloses this one;
+        # the key can, and it is what the traversal handed over at entry.
+        self._current_host_key: Optional[Tuple[str, str]] = None
+        # CONTAINS child → host, BOTH as scope keys ``(file_id, unit_name)``:
+        # the child's key (the same identity ``_unit_scope`` uses) maps to the
+        # host's key, not to the host's name.  A name-keyed map collided for
+        # same-named children under different hosts (two files both containing
+        # ``INNER1``): the last registration won, so the first file's child
+        # followed the SECOND file's host and its host-associated reference
+        # stayed untyped -> H008 (gap_same_name_contains).  This is the R76
+        # defect class (see the ``_unit_scope`` note above) surviving in the
+        # host record — and it survives it a second time in the record's
+        # VALUE, where a host NAME resolves to the first unit registered under
+        # that name, i.e. possibly another file's host.
+        self._host_unit: Dict[Tuple[str, str], Tuple[str, str]] = {}
         self._intrinsics: Dict[str, HirSymbol] = {}
         self._load_intrinsics()
 
@@ -107,32 +144,35 @@ class ScopedSymbolTable:
         return keys[0] if keys else None
 
     def _bind_current_unit(self, key: Optional[Tuple[str, str]],
-                           host_name: Optional[str] = None) -> None:
+                           host_key: Optional[Tuple[str, str]] = None) -> None:
         """Make *key* the current unit — the ONE place the current-unit
         context (``_current_unit`` / ``_current_unit_name`` /
-        ``_current_host``) is written.
+        ``_current_host_key``) is written.
 
-        Three scope setters (``enter_scope``, ``set_current_unit``,
-        ``set_current_unit_key``) used to write those fields themselves, and
-        only the first two wrote the host: ``set_current_unit_key`` restored
-        a saved key but dropped ``_current_host``, so every host-association
-        lookup AFTER a save/restore fell back to the name-keyed host record
-        and read a SIBLING's host (gap_same_name_contains: the child of
-        ``HOST1`` resolved through ``HOST2``).  Binding the whole context in
-        one place is what keeps the three callers from drifting apart.
+        The scope setters (``enter_scope``, ``set_current_unit``,
+        ``set_current_unit_context``) used to write those fields themselves,
+        and none of them consistently wrote the host: a save/restore that
+        kept only the unit key came back with the host dropped, so every
+        host-association lookup AFTER it fell back to the host record and
+        read a SIBLING's host (gap_same_name_contains: the child of ``HOST1``
+        resolved through ``HOST2``).  Binding the whole context in one place
+        is what keeps the callers from drifting apart.
 
-        *host_name* overrides the recorded direct host when the caller knows
+        *host_key* overrides the recorded direct host when the caller knows
         it (a pass entering a CONTAINS child scope); otherwise the host is
-        derived from the keyed host record, which is authoritative.
+        derived from the keyed host record.  Both are scope KEYS, never
+        names: the enclosing unit's identity is which unit encloses this one,
+        and a name may denote several (gap_same_named_contains_host_member_type
+        — two hosts of one file each containing an ``inner``).
         """
         self._current_unit = key
         if key is None:
             self._current_unit_name = None
-            self._current_host = None
+            self._current_host_key = None
             return
         self._current_unit_name = key[1]
-        self._current_host = (host_name.lower() if host_name
-                              else self._host_unit.get(key))
+        self._current_host_key = (host_key if host_key
+                                  else self._host_unit.get(key))
 
     def enter_scope(self, unit_name: str = "",
                     file_id: str = "") -> None:
@@ -166,7 +206,7 @@ class ScopedSymbolTable:
         self._bind_current_unit(key)
 
     def set_current_unit(self, unit_name: Optional[str],
-                         host_name: Optional[str] = None,
+                         host_key: Optional[Tuple[str, str]] = None,
                          file_id: str = "") -> None:
         """Set the current unit (used by per-unit passes / lowering).
 
@@ -174,12 +214,13 @@ class ScopedSymbolTable:
         name; omitted, the first registered under that name is used (the
         pre-R76 behaviour — correct whenever the name is unique).
 
-        *host_name* is the current unit's direct host when it is a CONTAINS
-        child (host association).  When omitted, the host is derived from the
-        keyed host record — so a caller that cannot name the host (or forgot
-        to) still resolves host association correctly.  An explicit value is
-        authoritative over the record (same-named CONTAINS children under
-        different hosts stay distinct).
+        *host_key* is the current unit's direct host when it is a CONTAINS
+        child (host association), given as the host's own scope key.  When
+        omitted, the host is derived from the keyed host record — so a caller
+        that cannot name the host (or forgot to) still resolves host
+        association correctly.  An explicit value is authoritative over the
+        record (same-named CONTAINS children under different hosts stay
+        distinct).
         """
         if unit_name:
             low = unit_name.lower()
@@ -203,85 +244,105 @@ class ScopedSymbolTable:
                 # somewhere to land.
                 self._unit_scope[key] = {}
                 self._unit_name_keys[low] = [key]
-            self._bind_current_unit(key, host_name=host_name)
+            self._bind_current_unit(key, host_key=host_key)
         else:
             self._bind_current_unit(None)
 
-    def set_host(self, child_name: str, host_name: str,
-                 file_id: str = "") -> None:
+    def set_host(self, child_key: Optional[Tuple[str, str]],
+                 host_key: Optional[Tuple[str, str]]) -> None:
         """Record the host-association parent of a CONTAINS child unit.
 
         An internal (CONTAINS) subprogram sees its host unit's locals via
         host association: ``lookup()`` follows the child → host chain when
         the child's own scope does not answer (Fortran host association).
 
-        The record is keyed by the child's ``(file_id, unit_name)`` scope key:
-        a name is not an identity when two files contain a same-named child
-        (see ``_host_unit`` in ``__init__``).
+        Both ends are the units' ``(file_id, unit_name)`` scope KEYS — the
+        same identity ``_unit_scope`` uses.  The child's name is not an
+        identity (two files contain a same-named child), and neither is the
+        host's: one file may host two same-named children, so the child's key
+        resolves to whichever host was registered first under that name
+        (gap_same_named_contains_host_member_type).  ``None`` for either end
+        is ignored — an unnamed unit has no key to record against.
         """
-        if child_name and host_name:
-            self._host_unit[(file_id or "", child_name.lower())] = \
-                host_name.lower()
+        if child_key and host_key:
+            self._host_unit[child_key] = host_key
 
-    def host_chain_names(self, unit_name: str) -> List[str]:
-        """Host-association chain of *unit_name*: the direct host, then that
-        host's host, and so on (innermost host first).
+    def host_chain(self, unit_name: str) -> List[Tuple[str, str]]:
+        """Host-association chain of *unit_name*, as scope KEYS: the direct
+        host, then that host's host, and so on (innermost host first).
 
         Empty for a top-level unit (no CONTAINS ancestor).  The direct host
-        is the explicit ``_current_host`` when *unit_name* IS the current
-        unit — the authoritative record for same-named children under
-        different hosts.  Otherwise the keyed host record is consulted, which
-        answers per unit IDENTITY (two files' same-named children no longer
-        share an entry).
+        is the explicit ``_current_host_key`` when *unit_name* IS the current
+        unit — the one record that can distinguish two same-named children of
+        ONE file (their keys differ, their names do not).  Otherwise the
+        keyed host record is consulted, which answers per unit IDENTITY.
+
+        Keys, not names, for the same reason ``_unit_scope`` is keyed: a name
+        denotes every unit that carries it, so a caller that switched scopes
+        by name would leave the child's identity behind and read a
+        same-named unit's host or locals
+        (gap_same_named_contains_host_member_type — the child ``inner`` of
+        ``run_a`` resolved its host as ``run_b``).
 
         The chain is the single authoritative host-association fact — every
-        consumer (lookup, type resolution, ...) reads it from here instead
-        of re-deriving it from the HIR (single source of truth; AGENTS.md §5).
+        consumer (lookup, type resolution, lowering) reads it from here
+        instead of re-deriving it from the HIR (single source of truth;
+        AGENTS.md §5).
         """
         low = (unit_name or "").lower()
-        result: List[str] = []
-        seen: Set[str] = set()
+        result: List[Tuple[str, str]] = []
+        seen: Set[Tuple[str, str]] = set()
         if self._current_unit is not None and self._current_unit[1] == low:
-            cur = self._current_host
+            cur = self._current_host_key
         else:
             key = self._key_for_name(low)
             cur = self._host_unit.get(key) if key else None
         while cur and cur not in seen:
             seen.add(cur)  # guard against a malformed cyclic host map
             result.append(cur)
-            key = self._key_for_name(cur)
-            cur = self._host_unit.get(key) if key else None
+            cur = self._host_unit.get(cur)
         return result
 
-    def current_unit_key(self) -> Optional[Tuple[str, str]]:
-        """The current unit's scope key, for a caller that saves/restores it.
+    def host_chain_names(self, unit_name: str) -> List[str]:
+        """The host-association chain of *unit_name* as unit NAMES.
 
-        A plain name is not enough: ``set_current_unit(name)`` resolves to the
-        FIRST unit registered under that name, so restoring a name would move
-        a same-named unit's context to a sibling.  Save and restore the key.
+        The caller's convenience form of :meth:`host_chain`: it EXISTS for a
+        reader that keys its own per-unit tables by name (an external map, a
+        display string) and therefore genuinely wants the name.  Use
+        :meth:`host_chain` for anything that switches scope, looks a local up
+        in the host, or otherwise depends on WHICH unit the host is — a name
+        denotes every unit that carries it.
         """
-        return self._current_unit
+        return [key[1] for key in self.host_chain(unit_name)]
 
-    def set_current_unit_key(self,
-                             key: Optional[Tuple[str, str]]) -> None:
-        """Restore a context returned by :meth:`current_unit_key` verbatim.
+    def current_unit_context(self) -> UnitContext:
+        """The ENTIRE current-unit context, for a caller that saves/restores it.
 
-        Restores the WHOLE current-unit context, host included: the key alone
-        is not the context.  A caller that saves the key around a temporary
-        scope switch (``_drop_procedure_actuals``, ``_host_lookup``) used to
-        come back with ``_current_host`` cleared, so every later
-        host-association lookup in its walk followed the name-keyed record
-        and could land on a same-named child of ANOTHER file
-        (gap_same_name_contains).
+        A key is not the context.  ``set_current_unit(name)`` resolves a
+        same-named unit to the FIRST one registered, so restoring by key alone
+        moves a same-named unit's context to a sibling; and the host is not
+        derivable from the key at all — the host record cannot tell two
+        same-named children of ONE file apart, because it is keyed by the
+        child's key, which they share.  A caller that saves only the key
+        around a temporary scope switch therefore comes back with the wrong
+        host and reads a SIBLING's host locals
+        (gap_same_named_contains_host_member_type; the host record also
+        survives a round trip through a NAME, which is the collision
+        gap_same_name_contains fixed).
         """
-        if key is None:
+        return UnitContext(unit=self._current_unit,
+                           host=self._current_host_key)
+
+    def set_current_unit_context(self, saved: UnitContext) -> None:
+        """Restore a context returned by :meth:`current_unit_context`."""
+        if saved.unit is None:
             self._bind_current_unit(None)
             return
-        low = key[1]
-        if key not in self._unit_name_keys.get(low, []):
-            self._unit_scope[key] = {}
-            self._unit_name_keys.setdefault(low, []).append(key)
-        self._bind_current_unit(key)
+        low = saved.unit[1]
+        if saved.unit not in self._unit_name_keys.get(low, []):
+            self._unit_scope[saved.unit] = {}
+            self._unit_name_keys.setdefault(low, []).append(saved.unit)
+        self._bind_current_unit(saved.unit, host_key=saved.host)
 
     def items_each_scope_keyed(
             self) -> Iterator[Tuple[Tuple[str, str], str, HirSymbol]]:
@@ -289,7 +350,7 @@ class ScopedSymbolTable:
 
         The name alone cannot identify a scope (14 SUBROUTINE XERBLA), so a
         caller that re-enters a scope to resolve a symbol against its OWN
-        unit needs the key — ``set_current_unit_key`` takes it.
+        unit needs the key — ``lookup_in_key`` takes it.
         """
         keys = list(self._unit_name_keys.items())
         # _scope_units and _scopes are parallel; walk the keys in the same
@@ -307,20 +368,35 @@ class ScopedSymbolTable:
             for name, sym in sc.items():
                 yield _k, name, sym
 
+    def lookup_in_key(self, key: Tuple[str, str],
+                      name: str) -> Optional[HirSymbol]:
+        """Look *name* up in the OWN scope of the unit whose scope key is
+        *key* (no host/global fallback).
+
+        The exact-identity form of :meth:`lookup_in_unit`: a caller that
+        holds a host chain key — or any other ``(file_id, unit_name)`` key —
+        must not round-trip it through the name, which may denote several
+        units (gap_same_named_contains_host_member_type).
+        """
+        sc = self._unit_scope.get(key)
+        return sc.get(name.lower()) if sc else None
+
     def lookup_in_unit(self, unit_name: str, name: str,
                        file_id: str = "") -> Optional[HirSymbol]:
         """Look *name* up in *unit_name*'s OWN scope only (no host/global
         fallback).
 
-        Host-association consumers read a host's locals through this
-        accessor instead of switching the current unit.  *file_id* selects
-        which unit when several files declare the same name (omitted, the
-        first registered under it).
+        Callers that name a unit the way the SOURCE names it — a module read
+        through ``use m``, where the module name is what the program names —
+        pass the name; *file_id* selects which unit when several files
+        declare the same name (omitted, the first registered under it).  A
+        caller that holds an identity should call :meth:`lookup_in_key`
+        instead: the name-only form answers from whichever same-named unit
+        holds the symbol.
         """
         low_name = name.lower()
         if file_id:
-            sc = self._unit_scope.get((file_id, unit_name.lower()))
-            return sc.get(low_name) if sc else None
+            return self.lookup_in_key((file_id, unit_name.lower()), name)
         for key in self._unit_name_keys.get(unit_name.lower(), []):
             sc = self._unit_scope.get(key)
             if sc and low_name in sc:
@@ -377,9 +453,13 @@ class ScopedSymbolTable:
         if self._current_unit_name:
             # Host association: an internal (CONTAINS) subprogram sees the
             # enclosing host unit's locals.  A child-local declaration
-            # shadows the host's (lookup_current already returned it).
-            for host_name in self.host_chain_names(self._current_unit_name):
-                sym = self.lookup_in_unit(host_name, low)
+            # shadows the host's (lookup_current already returned it).  The
+            # chain is walked by host KEY: switching to a host by name would
+            # resolve the name to the FIRST unit carrying it — possibly
+            # another file's unit, or (within one file) the wrong sibling
+            # (gap_same_named_contains_host_member_type).
+            for host_key in self.host_chain(self._current_unit_name):
+                sym = self.lookup_in_key(host_key, low)
                 if sym is not None and not (sym.is_common
                                             and not sym.is_procedure):
                     return sym

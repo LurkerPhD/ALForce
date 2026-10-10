@@ -21,7 +21,7 @@ from typing import Dict, List, Set
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import HirDim, HirUnit, HirUnitKind
 from src.cpp_ir.cpp_types import CppArrayType
-from src.symbol_table import ScopedSymbolTable
+from src.symbol_table import ScopedSymbolTable, unit_scope_key
 
 
 class ArrayResultPass(Pass):
@@ -50,7 +50,7 @@ class ArrayResultPass(Pass):
             self._scan(hu, array_results, array_shapes, array_dims, gs)
             for child in getattr(hu, 'contains', []):
                 gs.set_current_unit(child.name.lower(),
-                                    host_name=hu.name.lower(),
+                                    host_key=unit_scope_key(hu),
                                     file_id=hu.file_id or "")
                 self._scan(child, array_results, array_shapes, array_dims, gs)
         gs.set_current_unit(None)

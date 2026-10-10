@@ -760,7 +760,7 @@ def _unit_use_search_chain(unit_name: str, parent_unit_name: str,
 
     The chain is: the unit itself, then each enclosing host via the scoped
     symbol table's authoritative host-association record
-    (``host_chain_names`` — F2018 8.4.2 host association applies at EVERY
+    (``host_chain`` — F2018 8.4.2 host association applies at EVERY
     nesting level, so a CONTAINS child sees its host's USE imports and the
     host's own host's imports too; gap_internal_subr_module_var_array_arg:
     the module's USE-imported variable referenced two host levels down).
@@ -768,6 +768,15 @@ def _unit_use_search_chain(unit_name: str, parent_unit_name: str,
     first among the hosts so callers that cannot supply the symbol table
     keep the historical one-level behaviour; the symbol-table chain then
     extends it with the outer hosts.
+
+    The chain carries host NAMES because ``external_module_use`` is keyed by
+    ``(file_id, unit name)`` (``module_use_pass`` writes ``(fid, uname)``),
+    and each consumer here pairs the name with ITS OWN ``file_id`` — a
+    CONTAINS child keeps its host's file, so the pair is the host's identity.
+    Every consumer that resolves a SYMBOL (rather than this map) uses scope
+    KEYS instead (``host_chain`` / ``lookup_in_key``): a name denotes every
+    unit that carries it, and one file may host two same-named children
+    (gap_same_named_contains_host_member_type).
     """
     chain: List[str] = []
     if unit_name:
@@ -2344,13 +2353,13 @@ def _host_associated_symbol(name: str,
     parent = getattr(ctx, 'parent_unit_name', '') or ''
     if not parent:
         return None
-    saved = gs.current_unit_key()
+    saved = gs.current_unit_context()
     try:
         gs.set_current_unit(parent,
                             file_id=getattr(ctx, 'parent_file_id', '') or '')
         return gs.lookup_current(low)
     finally:
-        gs.set_current_unit_key(saved)
+        gs.set_current_unit_context(saved)
 
 
 def _char_array_is_assumed_size(sym: HirSymbol, ctx: LowerContext,

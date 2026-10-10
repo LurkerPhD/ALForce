@@ -9,7 +9,7 @@ Writes hp.cpp_type directly onto each HirParam.
 """
 
 from __future__ import annotations
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import is_void_cpp_type
@@ -18,7 +18,7 @@ from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
 from src.hir.implicit import default_implicit_cpp_type
 from src.hir.owning import owning_descriptor_type
 from src.hir.nodes import HirDeclaration, HirParam, HirUnit, HirSymbol
-from src.symbol_table import ScopedSymbolTable
+from src.symbol_table import ScopedSymbolTable, unit_scope_key
 from src.hir.dim_expr import array_layout
 
 
@@ -54,7 +54,8 @@ class ParamTypeResolutionPass(Pass):
     def _resolve_unit_tree(self, hu: HirUnit, file_id: str,
                            gs: ScopedSymbolTable,
                            impl_types: Dict[tuple, Dict[str, Any]],
-                           ctx: PassContext, host_name: str = "") -> None:
+                           ctx: PassContext,
+                           host_key: Optional[Tuple[str, str]] = None) -> None:
         """Resolve params for *hu* and, recursively, every CONTAINS descendant.
 
         The recursion mirrors SymbolCollector's descent (and Fortran host
@@ -66,12 +67,12 @@ class ParamTypeResolutionPass(Pass):
         (gap_internal_subr_module_var_array_arg: the inner child's INTEGER
         dummy J lowered to nothing → 'j' not declared in this scope).
         """
-        gs.set_current_unit(hu.name.lower(), host_name=host_name,
+        gs.set_current_unit(hu.name.lower(), host_key=host_key,
                             file_id=hu.file_id or "")
         self._resolve_unit_params(hu, file_id, gs, impl_types, ctx)
         for child in getattr(hu, 'contains', []):
             self._resolve_unit_tree(child, file_id, gs, impl_types, ctx,
-                                    host_name=hu.name.lower())
+                                    host_key=unit_scope_key(hu))
 
     def _resolve_fortran_type_decl(self, sym: HirSymbol, stmt: HirDeclaration,
                                    gs: ScopedSymbolTable,

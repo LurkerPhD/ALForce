@@ -23,7 +23,7 @@ import re
 from typing import Any, List, Optional, Set, TypeGuard
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.symbol_table import ScopedSymbolTable
+from src.symbol_table import ScopedSymbolTable, unit_scope_key
 from src.diagnostics import DiagnosticCollector
 from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
 from src.hir.nodes import (
@@ -412,7 +412,7 @@ class HollerithResolvePass(Pass):
             # Walk contained subprograms
             for contained in getattr(hu, 'contains', []):
                 global_symbols.set_current_unit(
-                    contained.name.lower(), host_name=hu.name.lower(),
+                    contained.name.lower(), host_key=unit_scope_key(hu),
                     file_id=hu.file_id or "")
                 total_converted += _walk_body(contained.body, global_symbols)
         global_symbols.set_current_unit(None)

@@ -20,6 +20,7 @@ from src.hir.nodes import (
 )
 from src.hir.implicit import collect_implicit_rules
 from src.hir import branch_scope
+from src.symbol_table import unit_scope_key
 from src.param_expr import resolve_hir_param_expr, seed_param_values_from_imports
 
 
@@ -104,18 +105,18 @@ class ParamCollectPass(Pass):
     def _scan_hir_unit(self, hu: HirUnit, result: list, flags: TypeMappingFlags,
                         ctx: Optional[PassContext] = None,
                         seen_by_file: Optional[dict] = None,
-                        host_name: Optional[str] = None) -> None:
+                        host_key: Optional[Tuple[str, str]] = None) -> None:
         # Resolve PARAMETER definition names in the unit that DECLARES them:
         # run() entered the top-level unit, but the recursion into CONTAINS
         # children must switch to the child's own scope (host association
-        # via *host_name*) — otherwise a child-local PARAMETER whose name
+        # via *host_key*) — otherwise a child-local PARAMETER whose name
         # collides with a global procedure resolves the file-scope emission
         # name against the host module's scope and falls through to the
         # global procedure symbol (gap_param_proc_name_collision: emitted
         # `static f2c_r8 zero_` while the use sites read the local `zero`).
         if ctx is not None:
             ctx.global_symbols.set_current_unit(
-                hu.name.lower() if hu.name else None, host_name=host_name,
+                hu.name.lower() if hu.name else None, host_key=host_key,
                 file_id=hu.file_id or "")
         # The unit whose declarations are being folded: its USE-rename aliases
         # are what its initializers may be spelled with (an alias is never a
@@ -154,9 +155,8 @@ class ParamCollectPass(Pass):
                     sym, stmt, hu, vname, init_expr, flags, ctx, result, seen)
 
         for child in getattr(hu, 'contains', []):
-            self._scan_hir_unit(
-                child, result, flags, ctx, seen_by_file,
-                host_name=hu.name.lower() if hu.name else None)
+            self._scan_hir_unit(child, result, flags, ctx, seen_by_file,
+                                host_key=unit_scope_key(hu))
 
     def _collect_simple_int_params(self, body: List[HirStmt]) -> None:
         """First pass: collect simple integer PARAMETER values."""

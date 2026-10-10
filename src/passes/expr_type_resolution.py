@@ -31,6 +31,7 @@ import dataclasses
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.symbol_table import unit_scope_key
 from src.lexer.lexer import is_defined_operator
 from src.hir.nodes import (
     HirExpr, HirLiteral, HirVariable, HirArrayRef, HirSubstringRef,
@@ -188,9 +189,12 @@ class ExprTypeResolutionPass(Pass):
     # minted it in (in-place mutation IS writing — AGENTS.md pass metadata).
     produces: Set[str] = {"hir_units", "implicit_types"}
 
-    # The scope key to restore once ``_drop_procedure_actuals`` has visited
-    # other units' scopes.  Set per unit in ``_resolve_unit``.
-    _key_before_drop: Any = None
+    # The whole current-unit context (unit key AND host key) to restore once
+    # ``_drop_procedure_actuals`` has visited other units' scopes.  Set per
+    # unit in ``_resolve_unit``.  The context, not just the key: a same-named
+    # child's host is only exact in the context it was entered with
+    # (gap_same_named_contains_host_member_type).
+    _ctx_before_drop: Any = None
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self.prepare(ctx)
@@ -228,18 +232,22 @@ class ExprTypeResolutionPass(Pass):
         self._unit_params = collect_unit_param_decls(ctx.hir_units)
         self._unresolved = 0
 
-    def enter_unit(self, hu: HirUnit, host_name: Optional[str] = None) -> None:
+    def enter_unit(self, hu: HirUnit,
+                   host_key: Optional[Tuple[str, str]] = None) -> None:
         """Scope this typer to *hu* — a name is resolved in the unit's scope.
 
-        *host_name* is this unit's direct host when it is a CONTAINS child —
+        *host_key* is this unit's direct host when it is a CONTAINS child —
         the same host-association authority ``_symbol`` looks names up
         through, so a same-named child under a different host resolves
-        exactly (gap_same_name_contains).
+        exactly (gap_same_name_contains).  It is the host's scope KEY, not
+        its name: two hosts of one file may each contain an ``inner``, and
+        only the key says which one encloses this child
+        (gap_same_named_contains_host_member_type).
         """
         self._current_unit = hu.name.lower()
         self._current_key = (hu.file_id, hu.name.lower())
         self._ctx.global_symbols.set_current_unit(
-            hu.name.lower(), host_name=host_name, file_id=hu.file_id or "")
+            hu.name.lower(), host_key=host_key, file_id=hu.file_id or "")
 
     def leave_unit(self) -> None:
         """Undo ``enter_unit`` — no unit is current again."""
@@ -285,19 +293,21 @@ class ExprTypeResolutionPass(Pass):
 
     # ── Unit / statement walk ────────────────────────────────────
 
-    def _resolve_unit(self, hu: HirUnit, host_name: Optional[str] = None) -> None:
-        self.enter_unit(hu, host_name=host_name)
+    def _resolve_unit(self, hu: HirUnit,
+                      host_key: Optional[Tuple[str, str]] = None) -> None:
+        self.enter_unit(hu, host_key=host_key)
         try:
             # The retraction visits other units' scopes and restores this
             # one on the way out, so the walk below still runs inside *hu*.
-            self._key_before_drop = self._ctx.global_symbols.current_unit_key()
+            self._ctx_before_drop = \
+                self._ctx.global_symbols.current_unit_context()
             self._drop_procedure_actuals(hu)
             for stmt in hu.body:
                 self._walk(stmt)
         finally:
             self.leave_unit()
         for child in getattr(hu, 'contains', []):
-            self._resolve_unit(child, host_name=hu.name.lower())
+            self._resolve_unit(child, host_key=unit_scope_key(hu))
 
     def _drop_procedure_actuals(self, hu: HirUnit) -> None:
         """Discard implicit locals that are really PROCEDURE designators.
@@ -350,7 +360,7 @@ class ExprTypeResolutionPass(Pass):
                 if vname in bucket and vname not in declared:
                     gs.retract_current(vname)
                     bucket.pop(vname, None)
-        gs.set_current_unit_key(self._key_before_drop)
+        gs.set_current_unit_context(self._ctx_before_drop)
 
     @staticmethod
     def _declared_names(hu: HirUnit) -> Set[str]:
@@ -698,10 +708,14 @@ class ExprTypeResolutionPass(Pass):
             # in the host chain (the per-unit maps are merged, so the key is
             # the local spelling, not the unit key).
             ext: Dict[str, Any] = {}
-            for key in ([getattr(self, '_current_key', None)]
-                        + [(getattr(self, '_current_key', ("", ""))[0],
-                            h) for h in gs.host_chain_names(
-                                self._current_unit)]):
+            # The current unit first, then each enclosing host — both as
+            # scope keys, the identity this map and the symbol table are
+            # keyed by (a host NAME may denote several units).
+            probe_keys: List[Tuple[str, str]] = []
+            if self._current_key:
+                probe_keys.append(self._current_key)
+            probe_keys.extend(gs.host_chain(self._current_unit))
+            for key in probe_keys:
                 ext = {**ext, **(self._ctx.external_module_use or {}).get(
                     key, {})}
             info = ext.get((name or "").lower())
@@ -803,11 +817,14 @@ class ExprTypeResolutionPass(Pass):
         The host chain is the symbol table's authoritative fact
         (symbol_collector recorded child → host during collection) — this
         pass reads it, it does not re-derive it from the HIR (single source
-        of truth; AGENTS.md §5).
+        of truth; AGENTS.md §5).  The chain is walked by host KEY and the
+        lookup is keyed by it (``lookup_in_key``), so a child of one host
+        never reads a same-named host's locals
+        (gap_same_named_contains_host_member_type).
         """
         gs = self._ctx.global_symbols
-        for host in gs.host_chain_names(self._current_unit):
-            sym = gs.lookup_in_unit(host, low)
+        for host_key in gs.host_chain(self._current_unit):
+            sym = gs.lookup_in_key(host_key, low)
             if sym is not None:
                 return sym
         return None

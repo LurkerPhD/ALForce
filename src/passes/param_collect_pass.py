@@ -31,7 +31,7 @@ class ParamCollectPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols", "external_module_use",
-                          "struct_defs"}
+                          "struct_defs", "module_rename_map"}
     produces: Set[str] = {"param_globals", "param_values_by_unit"}
 
     def __init__(self) -> None:
@@ -42,6 +42,10 @@ class ParamCollectPass(Pass):
         # structure-constructor initializer folds to an aggregate in the type's
         # own declaration order, with its own declared defaults.
         self._struct_types: Dict[str, list] = {}
+        # USE-rename aliases of the unit whose declarations are being folded
+        # (see ``_scan_hir_unit``); empty until ``run`` reads the authority.
+        self._rename_map: Dict[Tuple[str, str], Dict[str, str]] = {}
+        self._renames: Dict[str, str] = {}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
@@ -71,6 +75,13 @@ class ParamCollectPass(Pass):
         # is published to (ctx.param_values_by_unit), not a unit name alone.
         self._unit_param_values: Dict[Tuple[Optional[str], str],
                                       Dict[str, str]] = {}
+        # USE-rename aliases are dereferenced against the DECLARING unit's own
+        # map (keyed like ``module_rename_map``); ``_scan_hir_unit`` picks the
+        # current unit's half, so a CONTAINS child folds against the scope it
+        # actually sees — the same host-association extension ModuleUsePass
+        # publishes to every consumer.
+        self._rename_map = getattr(ctx, 'module_rename_map', None) or {}
+        self._renames = {}
         for hu in ctx.hir_units:
             ctx.global_symbols.set_current_unit(hu.name.lower(),
                 file_id=hu.file_id or "")
@@ -106,6 +117,11 @@ class ParamCollectPass(Pass):
             ctx.global_symbols.set_current_unit(
                 hu.name.lower() if hu.name else None, host_name=host_name,
                 file_id=hu.file_id or "")
+        # The unit whose declarations are being folded: its USE-rename aliases
+        # are what its initializers may be spelled with (an alias is never a
+        # symbol, so the fold must dereference it before the constant table).
+        self._renames = self._rename_map.get(
+            (hu.file_id, (hu.name or "").lower()), {})
         src_file = getattr(hu, 'source_file', None) or "_unknown_"
         if seen_by_file is not None:
             seen = seen_by_file.setdefault(src_file, set())
@@ -302,4 +318,5 @@ class ParamCollectPass(Pass):
         return resolve_hir_param_expr(
             expr, param_values=self._param_values,
             target_cpp_type=target_cpp_type,
-            struct_types=self._struct_types) or ""
+            struct_types=self._struct_types,
+            renames=self._renames) or ""

@@ -1918,6 +1918,15 @@ class LowerToCppIRPass(Pass):
         # declarations receive, so ``REAL(8) :: WTMASS = ONE`` with ONE a
         # USE-imported PARAMETER lowers to ``= 1.0`` instead of ``= {}``.
         module_param_values = self._build_module_init_param_values(hu)
+        # This module's USE-rename aliases (``local -> declared``): an alias is
+        # never a symbol, so a module-variable initializer spelled with one
+        # (``integer, save :: g = json_ck``) folds to nothing without it.  Same
+        # authority ``ParamCollectPass`` reads for the module's PARAMETER
+        # declarations — the fold is the one constant-expression renderer, so
+        # both consumers must hand it the same alias table
+        # (gap_use_rename_alias_in_contained_subroutine).
+        module_renames = (ctx.module_rename_map or {}).get(
+            (hu.file_id, (hu.name or "").lower()), {})
         # The derived-type components the same fold binds a structure
         # constructor's actuals against (``TYPE(t) :: V = t(1, 2)`` is a
         # constant expression like any other).  Resolved once per module
@@ -1971,7 +1980,7 @@ class LowerToCppIRPass(Pass):
                 symbols=ctx.global_symbols)
             init_str = self._module_global_init_str(
                 mv_info.get("init_value"), data_inits, vname, cpp_type,
-                module_param_values, module_struct_types)
+                module_param_values, module_struct_types, module_renames)
             is_private = visibility.get(vname, "public") == "private"
             # PUBLIC → Fortran-mangled symbol; PRIVATE → bare file-scope
             # static identifier (module-internal linkage).
@@ -2130,7 +2139,8 @@ class LowerToCppIRPass(Pass):
                                 data_inits: Dict[str, Any], vname: str,
                                 cpp_type: Optional[CppType] = None,
                                 param_values: Optional[Dict[str, str]] = None,
-                                struct_types: Optional[Dict[str, list]] = None
+                                struct_types: Optional[Dict[str, list]] = None,
+                                renames: Optional[Dict[str, str]] = None
                                 ) -> Optional[str]:
         """Resolve a module global's init string (DATA or declaration value).
 
@@ -2222,7 +2232,8 @@ class LowerToCppIRPass(Pass):
         # cannot fold is not a valid Fortran initialization expression; the
         # zero-initializer fallback below stays as the historical loud failure.
         folded = resolve_hir_param_expr(init_val, param_values,
-                                        struct_types=struct_types)
+                                        struct_types=struct_types,
+                                        renames=renames)
         if folded is not None:
             return folded
         return None

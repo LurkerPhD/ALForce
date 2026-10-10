@@ -153,6 +153,8 @@ class ModuleUsePass(Pass):
                                external_module_vars, external_module_use,
                                converted_modules, module_file_map,
                                converted_exports, rename_owner)
+        self._propagate_host_renames(h_units, module_rename_map,
+                                     module_use_map, ctx.global_symbols)
 
         ctx.module_vars = module_vars
         ctx.module_use_map = module_use_map
@@ -693,6 +695,81 @@ class ModuleUsePass(Pass):
                                external_module_vars, external_module_use,
                                converted_modules, module_file_map,
                                converted_exports)
+
+    @staticmethod
+    def _propagate_host_renames(h_units: List[HirUnit],
+                                module_rename_map: Dict[Tuple[str, str],
+                                                        Dict[str, str]],
+                                module_use_map: Dict[Tuple[str, str],
+                                                     List[str]],
+                                symbols: Any) -> None:
+        """Extend each unit's USE-rename map to every unit it HOSTS.
+
+        A USE-rename alias binds a name in the scope of the unit whose USE
+        statement spells it, and host association makes that unit's names
+        visible throughout its CONTAINS tree — at every nesting level, not
+        just one down (F2018 11.2.1 binds the name; 19.3.1 / 8.4.2 make it
+        visible to the host's internal subprograms, and an internal
+        subprogram's own children see it the same way).  The map is keyed by
+        the unit that SPELLS the USE, so a contained subprogram's reference to
+        the alias resolved nowhere: json-fortran's ``jf_test_2_mod`` carries
+        ``use json_module, only: json_ck => json_CK`` while ``test_2``, its
+        CONTAINS child, is the unit that references ``json_ck`` — H007 plus
+        H008, no .cpp produced.
+
+        This is the alias half of host association.  The name half is already
+        modelled: an alias is not a symbol (``resolve_rename``,
+        ``ExprTypeResolutionPass._symbol`` and the H007 gate all dereference
+        this map before touching the symbol table), so the alias has to travel
+        the same way a host's declarations do, or the two halves of one scope
+        disagree.
+
+        An inherited alias is visible in a child ONLY for a spelling the child
+        does not bind ITSELF — the same shadow rule host association carries
+        for ordinary names (F2018 19.3.1: an entity in the child's own scope
+        hides a host-associated one of the same name).  "Binds itself" is read
+        from the authorities, never guessed: the child's own USE renames, the
+        child's own USE imports (``module_use_map`` — a plain ``only:`` entry
+        binds the spelling just as a rename does), and the child's own scope in
+        the scoped symbol table (a local declaration).  Without this the
+        extension is a name-resolution PIN rather than a widening: a child's
+        own ``integer :: json_ck`` was rewritten to the host's alias target
+        (a ``constexpr`` — 'assignment of read-only variable', no C++ build),
+        and a child's own plain ``use other, only: json_ck`` silently read the
+        host's constant instead of its own — only the aliased spelling happened
+        to be right, because only then did ``own`` overwrite it.
+
+        Derived, not authoritative: every entry written here was already
+        recorded by the host's own USE statement — it is re-keyed to a scope
+        that legitimately sees it, never invented.  Consumers keep exactly one
+        spelling of the lookup (``ctx.module_rename_map``), so no parallel
+        alias table exists.
+        """
+        def _binds_itself(key: Tuple[str, str], spelling: str) -> bool:
+            if spelling in (module_rename_map.get(key) or {}):
+                return True                     # the child's own USE rename
+            if spelling in (module_use_map.get(key) or ()):
+                return True                     # the child's own USE import
+            # The child's own declaration — the scoped symbol table's per-unit
+            # scope, the same authority every lookup uses.
+            return symbols.lookup_in_unit(key[1], spelling, key[0]) is not None
+
+        def _inherit(hu: HirUnit, inherited: Dict[str, str]) -> None:
+            key = (hu.file_id, (hu.name or "").lower())
+            own = module_rename_map.get(key) or {}
+            visible = {k: v for k, v in inherited.items()
+                       if not _binds_itself(key, k)}
+            if visible:
+                merged = dict(visible)     # host aliases this scope now sees …
+                merged.update(own)         # … the unit's own bindings win
+                module_rename_map[key] = merged
+            else:
+                merged = own               # nothing to add — leave it as is
+            for child in getattr(hu, 'contains', []):
+                _inherit(child, merged)
+
+        for hu in h_units:
+            _inherit(hu, {})
 
     def _record_external_module_imports(self, key: Tuple[str, str],
                                         stmt: HirUseStmt, module_name: str,
@@ -1942,6 +2019,16 @@ class ModuleUsePass(Pass):
             # (use association makes it visible, F2018 8.4.1.2) — the
             # cross-module analogue of the same-module chaining below.
             reexports: Dict[str, dict] = {}
+            # THIS module body's USE-rename aliases (``local -> declared``),
+            # read off the same USE statements / same export sets as the
+            # re-export set above.  The module's own PARAMETER initializers
+            # are folded HERE, and an alias is never a symbol, so without the
+            # dereference a constant spelled with one (json-fortran's
+            # ``json_ck``) folds to nothing and the constant loses its value.
+            # The map is the per-unit half of ``ctx.module_rename_map``,
+            # derived in this loop rather than re-scanned for the reason the
+            # re-export set is: both are facts of the SAME statement.
+            own_renames: Dict[str, str] = {}
             for stmt in hu.body:
                 if not isinstance(stmt, HirUseStmt):
                     continue
@@ -1977,6 +2064,8 @@ class ModuleUsePass(Pass):
                     entry["declared"] = (entry.get("declared")
                                          or entry.get("name") or accessible)
                     reexports[local] = entry
+                    if entry["declared"] != local:
+                        own_renames[local] = entry["declared"]
 
             result: Dict[str, dict] = {}
             # Own declarations → owner is this module itself.  PRIVATE
@@ -2020,7 +2109,8 @@ class ModuleUsePass(Pass):
                 if info.get("is_parameter"):
                     init_str, lit_type = self._hir_param_init_to_cpp(
                         info.get("init_value"), param_values,
-                        target_cpp_type=info.get("cpp_type"))
+                        target_cpp_type=info.get("cpp_type"),
+                        renames=own_renames)
                     if init_str is not None:
                         info["init_value"] = init_str
                         info["lit_type"] = lit_type
@@ -2076,7 +2166,8 @@ class ModuleUsePass(Pass):
 
     def _hir_param_init_to_cpp(self, init_expr: Optional[HirExpr],
                                param_values: Optional[Dict[str, str]] = None,
-                               target_cpp_type: Optional[Any] = None
+                               target_cpp_type: Optional[Any] = None,
+                               renames: Optional[Dict[str, str]] = None
                                ) -> Tuple[Optional[str], str]:
         """Render a PARAMETER initializer (HIR) to ``(C++ literal, lit_type)``.
 
@@ -2092,13 +2183,17 @@ class ModuleUsePass(Pass):
         emitting a wrong constant.  ``param_values`` carries the module's
         already-resolved sibling named constants (name → rendered literal),
         mirroring ParamCollectPass' internal constant table, so a chained
-        definition (``HALF = 1.0D0/TWO``) folds against them.
+        definition (``HALF = 1.0D0/TWO``) folds against them.  *renames* is
+        this module's USE-rename alias map (``{local: declared}``) — an alias
+        is never a symbol, so a constant spelled with one (``integer,
+        parameter :: body_value = json_ck`` where the ``USE`` bound ``json_ck
+        => ck``) folds to nothing without it.
         """
         if init_expr is None:
             return None, ""
         init_str = resolve_hir_param_expr(
             init_expr, param_values=param_values,
-            target_cpp_type=target_cpp_type)
+            target_cpp_type=target_cpp_type, renames=renames)
         if init_str is None:
             return None, ""
         return init_str, self._infer_hir_param_lit_type(init_expr)

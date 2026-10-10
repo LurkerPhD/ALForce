@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 from src.hir.nodes import (
     HirLiteral, HirVariable, HirBinaryOp, HirUnaryOp, HirFunctionCall,
@@ -146,6 +146,50 @@ def _numeral_value(text: Any) -> Optional[Union[int, float]]:
         return None
 
 
+def _param_lookup(param_values: Optional[Dict[str, str]], name: str,
+                  renames: Optional[Mapping[str, str]]) -> Optional[str]:
+    """Look *name* up in a named-constant table, following a USE-rename alias.
+
+    An alias is never a symbol: ``use m, only: json_ck => CK`` binds the local
+    spelling ``json_ck`` to the entity ``m`` declares as ``CK``.  A constant
+    expression may spell either one, and the table it is folded against may be
+    keyed by either:
+
+    * the DECLARED spelling — a constant whose declaring module is converted in
+      the same run lands in the file's constant table under the name that
+      module declared (``ParamCollectPass``, and ``converted_exports`` for a
+      re-export chain), so an initializer spelled with the alias
+      (``integer, parameter :: body_value = json_ck``) misses a table holding
+      only ``CK`` — the base case of
+      gap_use_rename_alias_in_contained_subroutine, where ``body_value``
+      folded to an EMPTY initializer;
+    * the LOCAL spelling — a USE-imported constant is seeded under the name the
+      importing unit wrote (``seed_param_values_from_imports``).
+
+    The lookup therefore tries the LOCAL spelling FIRST and the DECLARED one
+    only as a fallback.  Order matters and is not merely a preference: the
+    declared name belongs to the USEd module's scope, so a different entity of
+    that name in the REFERRING unit (a local ``CK = 9`` beside the import, or a
+    sibling declaration in the same file's table) must not capture the alias —
+    rewriting the alias to its target before the lookup did exactly that, and
+    silently folded the wrong constant.  A caller with no unit context passes
+    ``renames=None``, which is the historical single-spelling lookup.
+
+    *renames* is the REFERRING unit's half of ``ctx.module_rename_map`` — the
+    same authority ``expr_hir.resolve_rename``, ``ExprTypeResolutionPass._symbol``
+    and ``src/hir/const_expr.eval_kind_constant`` dereference.
+    """
+    if not param_values or not name:
+        return None
+    if name in param_values:
+        return param_values[name]
+    if renames:
+        declared = renames.get(name)
+        if declared and declared in param_values:
+            return param_values[declared]
+    return None
+
+
 def _literal_value(expr: HirLiteral) -> Optional[Union[int, float]]:
     """The numeric value of a scalar literal, or None (CHARACTER/COMPLEX).
 
@@ -206,7 +250,8 @@ def _model_inquiry_value(name: str, expr: HirFunctionCall,
 
 def _value_of(expr: Optional[HirExpr],
               param_values: Optional[Dict[str, str]],
-              target_cpp_type: Optional[Any] = None
+              target_cpp_type: Optional[Any] = None,
+              renames: Optional[Mapping[str, str]] = None
               ) -> Optional[Union[int, float]]:
     """The numeric VALUE of a constant expression, or None when unknown.
 
@@ -228,25 +273,26 @@ def _value_of(expr: Optional[HirExpr],
     if isinstance(expr, HirLiteral):
         return _literal_value(expr)
     if isinstance(expr, HirVariable):
-        name = expr.name.lower()
-        if not param_values or name not in param_values:
+        val = _param_lookup(param_values, expr.name.lower(), renames)
+        if val is None:
             return None
-        return _numeral_value(param_values[name])
+        return _numeral_value(val)
     if isinstance(expr, HirUnaryOp):
-        v = _value_of(expr.operand, param_values, target_cpp_type)
+        v = _value_of(expr.operand, param_values, target_cpp_type, renames)
         if v is None:
             return None
         return -v if expr.op.strip() == "-" else v
     if isinstance(expr, HirBinaryOp):
-        return _binary_value(expr, param_values, target_cpp_type)
+        return _binary_value(expr, param_values, target_cpp_type, renames)
     if isinstance(expr, HirFunctionCall):
-        return _call_value(expr, param_values, target_cpp_type)
+        return _call_value(expr, param_values, target_cpp_type, renames)
     return None
 
 
 def _binary_value(expr: HirBinaryOp,
                   param_values: Optional[Dict[str, str]],
-                  target_cpp_type: Optional[Any] = None
+                  target_cpp_type: Optional[Any] = None,
+                  renames: Optional[Mapping[str, str]] = None
                   ) -> Optional[Union[int, float]]:
     """Fold a constant binary operation to its numeric value, or None.
 
@@ -257,8 +303,8 @@ def _binary_value(expr: HirBinaryOp,
     arithmetic whose value this fold does not model at all (it returns None
     rather than a float the source never asked for).
     """
-    lv = _value_of(expr.left, param_values, target_cpp_type)
-    rv = _value_of(expr.right, param_values, target_cpp_type)
+    lv = _value_of(expr.left, param_values, target_cpp_type, renames)
+    rv = _value_of(expr.right, param_values, target_cpp_type, renames)
     if lv is None or rv is None:
         return None
     op = expr.op.strip()
@@ -285,7 +331,8 @@ def _binary_value(expr: HirBinaryOp,
 
 def _call_value(expr: HirFunctionCall,
                 param_values: Optional[Dict[str, str]],
-                target_cpp_type: Optional[Any] = None
+                target_cpp_type: Optional[Any] = None,
+                renames: Optional[Mapping[str, str]] = None
                 ) -> Optional[Union[int, float]]:
     """Fold an intrinsic call to its numeric value, or None.
 
@@ -309,7 +356,7 @@ def _call_value(expr: HirFunctionCall,
     vals: List[Union[int, float]] = []
     for a in wanted:
         inner = a.expr if isinstance(a, HirCallArg) else a
-        v = _value_of(inner, param_values, target_cpp_type)
+        v = _value_of(inner, param_values, target_cpp_type, renames)
         if v is None:
             return None
         vals.append(v)
@@ -325,7 +372,8 @@ def _call_value(expr: HirFunctionCall,
 
 def resolve_hir_param_expr(expr: Optional[HirExpr], param_values: Optional[Dict[str, str]] = None,
                            target_cpp_type: Optional[Any] = None,
-                           struct_types: Optional[Dict[str, list]] = None) -> Optional[str]:
+                           struct_types: Optional[Dict[str, list]] = None,
+                           renames: Optional[Mapping[str, str]] = None) -> Optional[str]:
     """Resolve a HIR constant expression to a C++ literal string.
 
     Returns ``None`` when *expr* is not a renderable compile-time constant.
@@ -337,30 +385,38 @@ def resolve_hir_param_expr(expr: Optional[HirExpr], param_values: Optional[Dict[
     ``PARAMETER`` value (``TYPE(t), PARAMETER :: P = t(a=1)``) and must fold
     like any other; without the table a constructor call is indistinguishable
     from an unknown function call and the whole named constant loses its value.
+
+    ``renames`` is the REFERRING unit's USE-rename alias map
+    (``{local: original}`` — the per-unit half of ``ctx.module_rename_map``),
+    dereferenced before every named-constant lookup exactly as
+    ``src/hir/const_expr.eval_kind_constant`` does for kind selectors.  An
+    alias is never a symbol, so a constant spelled with one has to be
+    rewritten to the name the USEd module declares or it resolves nowhere.
+    Callers without a unit context omit it (pre-existing behaviour).
     """
     if expr is None:
         return None
     if isinstance(expr, HirLiteral):
-        return _resolve_literal(expr, target_cpp_type, param_values)
+        return _resolve_literal(expr, target_cpp_type, param_values, renames)
     if isinstance(expr, HirVariable):
-        name = expr.name.lower()
-        if param_values and name in param_values:
-            val = param_values[name]
+        val = _param_lookup(param_values, expr.name.lower(), renames)
+        if val is not None:
             # A named REAL constant in a COMPLEX PARAMETER's initializer
             # needs the same wrapper a real LITERAL does (``chalf = rhalf``),
             # so this is routed through the one helper rather than answering
             # the scalar directly.
-            return _as_complex(
-                str(val) if val is not None else None, target_cpp_type)
+            return _as_complex(str(val), target_cpp_type)
         return None
     if isinstance(expr, HirBinaryOp):
-        return _resolve_binary(expr, param_values, target_cpp_type)
+        return _resolve_binary(expr, param_values, target_cpp_type, renames)
     if isinstance(expr, HirUnaryOp):
-        return _resolve_unary(expr, param_values, target_cpp_type)
+        return _resolve_unary(expr, param_values, target_cpp_type, renames)
     if isinstance(expr, HirFunctionCall):
-        return _resolve_call(expr, param_values, target_cpp_type, struct_types)
+        return _resolve_call(expr, param_values, target_cpp_type, struct_types,
+                             renames)
     if isinstance(expr, HirArrayConstructor):
-        return _resolve_array_constructor(expr, param_values, struct_types)
+        return _resolve_array_constructor(expr, param_values, struct_types,
+                                          renames)
     return None
 
 
@@ -405,7 +461,8 @@ def seed_param_values_from_imports(param_values: Dict[str, str],
 
 
 def _resolve_array_constructor(expr: HirArrayConstructor, param_values: Optional[Dict[str, str]],
-                               struct_types: Optional[Dict[str, list]] = None
+                               struct_types: Optional[Dict[str, list]] = None,
+                               renames: Optional[Mapping[str, str]] = None
                                ) -> Optional[str]:
     """Resolve a PARAMETER array constructor to a C++ initializer list.
 
@@ -421,7 +478,7 @@ def _resolve_array_constructor(expr: HirArrayConstructor, param_values: Optional
     parts = []
     for elem in expr.elements:
         s = resolve_hir_param_expr(elem, param_values,
-                                   struct_types=struct_types)
+                                   struct_types=struct_types, renames=renames)
         if s is None:
             return None
         parts.append(s)
@@ -467,7 +524,8 @@ def _as_complex(text: Optional[str],
     return f"{cname}{{{text}, 0.0}}"
 
 
-def _resolve_literal(expr: HirLiteral, target_cpp_type: Optional[Any], param_values: Optional[Dict[str, str]]) -> Optional[str]:
+def _resolve_literal(expr: HirLiteral, target_cpp_type: Optional[Any], param_values: Optional[Dict[str, str]],
+                     renames: Optional[Mapping[str, str]] = None) -> Optional[str]:
     """Resolve a HirLiteral to its C++ literal text."""
     lit_type = (expr.lit_type or "").upper()
     value = expr.value
@@ -475,8 +533,10 @@ def _resolve_literal(expr: HirLiteral, target_cpp_type: Optional[Any], param_val
         return _resolve_hollerith(expr, target_cpp_type)
     if lit_type == "COMPLEX":
         if isinstance(value, (list, tuple)) and len(value) >= 2:
-            re_str = resolve_hir_param_expr(value[0], param_values)
-            im_str = resolve_hir_param_expr(value[1], param_values)
+            re_str = resolve_hir_param_expr(value[0], param_values,
+                                            renames=renames)
+            im_str = resolve_hir_param_expr(value[1], param_values,
+                                            renames=renames)
             if re_str is not None and im_str is not None:
                 cname = _complex_type_name(target_cpp_type) or "f2c_c8"
                 return f"{cname}{{{re_str}, {im_str}}}"
@@ -512,32 +572,36 @@ def _resolve_hollerith(expr: HirLiteral, target_cpp_type: Optional[Any]) -> Opti
     return f'{hollerith_type_name(template_type)}("{chars}")'
 
 
-def _has_non_constexpr_dep(expr: Optional[HirExpr], param_values: Optional[Dict[str, str]]) -> bool:
+def _has_non_constexpr_dep(expr: Optional[HirExpr], param_values: Optional[Dict[str, str]],
+                           renames: Optional[Mapping[str, str]] = None) -> bool:
     """True when *expr* references a named constant not yet resolved."""
     if expr is None:
         return False
     if isinstance(expr, HirVariable):
-        name = expr.name.lower()
-        return not param_values or name not in param_values
+        return _param_lookup(param_values, expr.name.lower(), renames) is None
     if isinstance(expr, HirBinaryOp):
-        return (_has_non_constexpr_dep(expr.left, param_values)
-                or _has_non_constexpr_dep(expr.right, param_values))
+        return (_has_non_constexpr_dep(expr.left, param_values, renames)
+                or _has_non_constexpr_dep(expr.right, param_values, renames))
     if isinstance(expr, HirUnaryOp):
-        return _has_non_constexpr_dep(expr.operand, param_values)
+        return _has_non_constexpr_dep(expr.operand, param_values, renames)
     return False
 
 
 def _resolve_binary(expr: HirBinaryOp, param_values: Optional[Dict[str, str]],
-                    target_cpp_type: Optional[Any] = None) -> Optional[str]:
+                    target_cpp_type: Optional[Any] = None,
+                    renames: Optional[Mapping[str, str]] = None
+                    ) -> Optional[str]:
     """Resolve a constant HirBinaryOp to its folded C++ literal."""
-    if _has_non_constexpr_dep(expr, param_values):
+    if _has_non_constexpr_dep(expr, param_values, renames):
         return None
-    v = _binary_value(expr, param_values, target_cpp_type)
+    v = _binary_value(expr, param_values, target_cpp_type, renames)
     return None if v is None else str(v)
 
 
 def _resolve_unary(expr: HirUnaryOp, param_values: Optional[Dict[str, str]],
-                   target_cpp_type: Optional[Any] = None) -> Optional[str]:
+                   target_cpp_type: Optional[Any] = None,
+                   renames: Optional[Mapping[str, str]] = None
+                   ) -> Optional[str]:
     """Resolve a constant HirUnaryOp to its folded C++ literal."""
     op = expr.op.strip()
     # Only the sign operators fold to a NUMBER.  A unary node is also how the
@@ -546,7 +610,7 @@ def _resolve_unary(expr: HirUnaryOp, param_values: Optional[Dict[str, str]],
     # merely unresolved.
     if op not in ("+", "-"):
         return None
-    v = _value_of(expr.operand, param_values, target_cpp_type)
+    v = _value_of(expr.operand, param_values, target_cpp_type, renames)
     if v is None:
         return None
     return str(-v if op == "-" else v)
@@ -566,7 +630,8 @@ _BITOP_TEMPLATED = {"NOT": "bit_not", "AND": "bit_and", "OR": "bit_or",
 
 def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
                   target_cpp_type: Optional[Any] = None,
-                  struct_types: Optional[Dict[str, list]] = None
+                  struct_types: Optional[Dict[str, list]] = None,
+                  renames: Optional[Mapping[str, str]] = None
                   ) -> Optional[str]:
     """Resolve an intrinsic function call in a constant expression."""
     name = (expr.name or "").upper()
@@ -597,7 +662,8 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
             # table is threaded down rather than dropped.
             rendered = value if isinstance(value, str) else \
                 resolve_hir_param_expr(value, param_values,
-                                       struct_types=struct_types)
+                                       struct_types=struct_types,
+                                       renames=renames)
             if rendered is None:
                 return None
             parts.append(rendered)
@@ -608,12 +674,12 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
     # the same P yields the same kind everywhere.  LSQ_MYSTRAN declares
     # ``dp = SELECTED_REAL_KIND(12,60)`` → 8.
     if name in ("SELECTED_REAL_KIND", "SELECTED_INT_KIND"):
-        p = _first_int_arg(expr, param_values)
+        p = _first_int_arg(expr, param_values, renames)
         if p is not None:
             from src.kind_defaults import select_kind_from_precision
             # The RANGE half of SELECTED_REAL_KIND is significant:
             # ``SELECTED_REAL_KIND(6, 300)`` is 8, not 4.
-            r = _nth_int_arg(expr, 1, param_values) \
+            r = _nth_int_arg(expr, 1, param_values, renames) \
                 if name == "SELECTED_REAL_KIND" else None
             k = select_kind_from_precision(name, p, r)
             if k is not None:
@@ -709,26 +775,29 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
         # The derived-type table travels with it for the same reason: a
         # component's value may itself be a structure constructor.
         inner_str = resolve_hir_param_expr(inner, param_values,
-                                           target_cpp_type, struct_types)
+                                           target_cpp_type, struct_types,
+                                           renames)
         if inner_str is None:
             return None
         raw_args.append(inner_str)
     return f"{c_name}({', '.join(raw_args)})"
 
 
-def _first_int_arg(expr: HirFunctionCall, param_values: Optional[Dict[str, str]]) -> Optional[int]:
+def _first_int_arg(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
+                   renames: Optional[Mapping[str, str]] = None) -> Optional[int]:
     """Resolve the first integer argument of a kind-selection call."""
-    return _nth_int_arg(expr, 0, param_values)
+    return _nth_int_arg(expr, 0, param_values, renames)
 
 
 def _nth_int_arg(expr: HirFunctionCall, i: int,
-                 param_values: Optional[Dict[str, str]]) -> Optional[int]:
+                 param_values: Optional[Dict[str, str]],
+                 renames: Optional[Mapping[str, str]] = None) -> Optional[int]:
     """Resolve argument *i* of a kind-selection call, when it is an integer."""
     if len(expr.args) <= i:
         return None
     arg = expr.args[i]
     node = arg.expr if isinstance(arg, HirCallArg) else arg
-    s = resolve_hir_param_expr(node, param_values)
+    s = resolve_hir_param_expr(node, param_values, renames=renames)
     if s is None:
         return None
     try:

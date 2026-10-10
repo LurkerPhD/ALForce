@@ -121,6 +121,15 @@ def test_a_dummy_name_is_not_a_cross_file_procedure(tmp_path):
     (另一条 `test_lookup_in_unit_separates_same_named_symbols` 查 Python 符号表,
      同属 unit。)
 
+    **2026-10-10 重审（实测, 结论未变但理由换了）**: `NOT lde_def.h` 确实会命中
+    它自己, 但 `COUNT 1 lde_def.h` 是**判别性**的（正确树计数 1; caller 被引来后
+    计数 2）—— 判据本身可表达。真正挡住迁移的是**夹具的目录形状**:
+    caller/helper/xerbla 与 lde_def 必须分处 SRC/ 与 TESTING/ 两棵子树, include
+    决策才给出正确结果（实测: 把四个源摊到同一层, caller.cpp 改 include
+    `TESTING/lde_def.h` 且丢掉 xerbla.h —— 因为 `xerbla` 也有两个顶层定义者）。
+    而 codegen_check_multi 承载不了子目录: runner.py 判定「converted」用的是
+    `gen/<test>/*.cpp` 这个**非递归** glob, 子目录里的产物看不见 ⇒ CONVERT_FAIL。
+
     red（修前）：include 列表里多出 ``TESTING/lde_def.h``；那个头与
     ``SRC/xerbla.h`` 各带一份默认实参，g++ 直接报
     ``default argument given for parameter 3``。

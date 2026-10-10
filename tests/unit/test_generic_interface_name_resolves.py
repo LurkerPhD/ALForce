@@ -159,7 +159,17 @@ def test_a_generic_interface_name_never_reaches_the_emitted_code(tmp_path):
 def test_the_module_mangled_call_gets_the_module_header(tmp_path):
     """留在 unit —— 同上: 判据是「**slassq.cpp 这一个 TU** include 了模块头」,
     而 `--multi` 会把 `la_xisnan.cpp`(自己就 include `la_xisnan.h`)一起拼进来,
-    于是 `any("la_xisnan.h" in ln)` 恒真 —— 空转的门禁比没有更糟。"""
+    于是 `any("la_xisnan.h" in ln)` 恒真 —— 空转的门禁比没有更糟。
+
+    **2026-10-10 重审（实测）**: 断言只要**换一个谓词**就不再空转 ——
+    「恰好几个 TU include 了它」是计数: `la_xisnan.h` 在两个 TU 里
+    (定义它的 la_xisnan.cpp + 调用它的 slassq.cpp), 换成模块头就变 1。
+    本文件两条判据已迁
+    `tests/codegen_check_multi/generic_interface_resolves_to_its_specific_proc`
+    （实测: `la_isnan(` 计数 0、调用点 mangled 名计数 1、include 计数 2;
+    换成裸泛型名 + sisnan.h 后三条全红）。
+    留在这里的是 `g++ -fsyntax-only`(codegen_check 不编译)。
+    """
     """调用用模块 mangled 名，就必须 include 那个模块的头。
 
     `SISNAN` 有两个同名定义：`SRC/sisnan.f` 的**顶层**函数，和

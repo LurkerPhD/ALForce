@@ -1,0 +1,6 @@
+C CODEGEN_CHECK
+C 顶层过程, 连接名 sisnanx_ —— EXTERNAL 的那一半。
+      LOGICAL FUNCTION SISNANX( X )
+      REAL X
+      SISNANX = X .NE. X
+      END FUNCTION SISNANX

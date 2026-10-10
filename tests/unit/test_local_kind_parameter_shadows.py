@@ -24,6 +24,16 @@ LAPACK 在一个目录里放四个同名程序：`TESTING/EIG/{d,s,c,z}chkdmd.f9
 同族的前两条（单元本地 PARAMETER 作 kind 选择器、本地遮蔽导入）是单文件形态，
 已迁到 tests/codegen_check/：`local_kind_parameter_resolves.f90` 与
 `local_parameter_shadows_an_imported_one.f90`。
+
+**2026-10-10 重审（实测）**：上面第 2、3 条对**这个夹具**成立，但对**这条性质**
+不成立 —— 断言只要锚在**变量名**上（兄弟各用 `DA_D`/`DA_S`，而不是语料那份
+同名 `DA`），合并文本里 `HAS f2c::array<f2c_r8> da_d(0)` 与
+`NOT f2c::array<f2c_r4> da_d(0)` 就都不空转（实测: 四份都改成 r4 后两条红）。
+所以"够不到"的是**语料那份同名拼写**，不是判据面。
+判据面本身**早已有家**：`tests/codegen_check_multi/same_named_programs_keep_their_own_kind`
+（两份同名单元、宽度相反、HAS 两条），作者在那里写明"混合核对无法表达'这份里
+没有'，判别力由相反宽度保证" —— 一个**刻意**的选择。
+本文件多出来的正是那份**逐文件 NOT**，故留在此处，不重复造第二个同性质的目录。
 """
 
 from __future__ import annotations

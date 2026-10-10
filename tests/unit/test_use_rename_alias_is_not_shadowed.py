@@ -154,7 +154,18 @@ def test_a_renamed_import_resolves_to_the_imported_entity(tmp_path):
 def test_a_non_renamed_import_still_obeys_the_shadow_rule(tmp_path):
     """(留在 unit —— 两条都查 u.cpp 这一个 TU 的**生成码文本**。并列的「多别名
     ONLY 列表整单元编得过」已迁 e2e_multi/use_rename_alias_is_not_shadowed:
-    那里 u.f90 由驱动调用, 泄漏的裸名直接变成构建失败, 比文本断言更强。)"""
+    那里 u.f90 由驱动调用, 泄漏的裸名直接变成构建失败, 比文本断言更强。)
+
+    **2026-10-10 重审（实测）**: 「两条都查 u.cpp 这一个 TU」不需要 unit ——
+    「使用点」本身就是合并文本里唯一的位置: 模块自己的 `mc.cpp` 里有
+    `static f2c_c16 zzero = f2c_c16{0.0, 0.0};`, 所以**裸值**没有判别力, 但
+    `g == f2c_c16{0.0, 0.0}`(带比较前缀)只出现在 u.cpp, 实测计数 1;
+    `g == zzero` 计数 0。两条判据已分别迁
+    `tests/codegen_check_multi/renamed_value_alias_resolves_to_the_imported_entity`
+    与 `.../non_renamed_import_still_obeys_the_shadow_rule`（第二条的 `rc` 本来
+    就未被断言, 是纯文本判据）。留在这里的只有 test 1 结尾的
+    `g++ -fsyntax-only` —— codegen_check 不编译。
+    """
     """反向红线：无 rename 的导入仍受遮蔽规则约束（本地同名声明胜出）。"""
     if shutil.which("g++") is None:
         pytest.skip("needs g++")

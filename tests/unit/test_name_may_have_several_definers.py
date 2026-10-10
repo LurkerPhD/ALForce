@@ -95,6 +95,15 @@ def test_external_disnan_gets_the_external_header(tmp_path):
     (这里有三源), multifile 的 `--multi` 把 gen/ 下**全部** .cpp/.h 拼起来,
     而模块自己的 `la_xisnan.cpp` 本来就 include `la_xisnan.h` —— `NOT` 会命中
     它自己。**能判"哪个 TU 拿了什么"的类只有 unit。**
+
+    **2026-10-10 重审（实测）**: 「include 了哪个头」在合并文本里是**计数**问题,
+    不是 NOT 问题 —— `#include "disnan.h"` 恰好被两个 TU 拿（定义它的 disnan.cpp
+    + 调用它的 caller.cpp）、`#include "la_xisnan.h"` 恰好被一个 TU 拿。COUNT 谓词
+    已在 f2c_check 里, 该判据已迁
+    `tests/codegen_check_multi/external_name_gets_the_external_header`
+    （实测: 2 / 1; 把 caller 的头换成模块头后变 1 / 2, 两条都红）。
+    留在这里的是 caller 每个 TU 的 `g++ -fsyntax-only`, 以及
+    `test_func_def_file_keeps_every_defining_file` 那条表示断言。
     """
     src = tmp_path / "src"
     for rel, text in _FIXTURE.items():

@@ -117,7 +117,17 @@ def test_an_external_declaration_beats_a_same_named_module_procedure(tmp_path):
     test_name_may_have_several_definers 里同一条裁定: codegen_check 单文件模式
     看一眼单个 stem 的 .cpp, multifile 的 `--multi` 把全部拼起来而模块自己的
     .cpp 本来就含那个串 ⇒ `NOT`/`HAS` 都会空转或误伤。只有 unit 能指定读某个
-    TU。"""
+    TU。
+
+    **2026-10-10 重审（实测）**: 上面这条「只有 unit 能指定读某个 TU」不成立 ——
+    把断言**锚在调用点**（`...)(f2c_arg(v))` 只有调用点才有, 模块自己的定义写的是
+    `(void* _p_x)`）就把「这次调用绑给了谁」钉死在同一份合并文本里; 两个 panel 的
+    实参名取不同（V / W），`NOT` 也不会误伤对方。该判据已迁
+    `tests/codegen_check_multi/external_declaration_beats_a_module_procedure`
+    （实测: 三条 pattern 在正确树上分别为 1 / 0 / 1, 把 caller 的调用改成模块
+    mangled 名后两条红）。留在这里的是每个 TU 的 `g++ -fsyntax-only` ——
+    codegen_check 不编译, 那是它表达不了的第二个判据。
+    """
     """The EXTERNAL caller must reference the top-level procedure, not the module."""
     cpp, r = _convert(tmp_path, {"caller.f": EXTERNAL_CALLER,
                                  "laxisnanx.f90": MODULE_SRC,

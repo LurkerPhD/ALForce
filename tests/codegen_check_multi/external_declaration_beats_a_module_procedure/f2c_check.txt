@@ -1,0 +1,6 @@
+# 同名的一个模块过程 + 一个顶层过程, 两个调用方各自要够到不同的那一个。
+# 顺序即 pipeline 看到的顺序。
+caller.f
+laxisnanx.f90
+sisnanx.f
+user.f

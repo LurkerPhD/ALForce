@@ -1,0 +1,6 @@
+# 一个名字两个定义者, 两种符号: 顶层 DISNAN 与模块子程序 DISNAN。
+# dgebal 的位置(caller.f) 只写 EXTERNAL、没有 USE, 所以它调用前者。
+# 顺序即 pipeline 看到的顺序。
+disnan.f
+la_xisnan.F90
+caller.f

@@ -1,0 +1,6 @@
+# 泛型接口名必须解析到具体过程; 三个文件缺一不可 ——
+# 顶层同名 SISNAN 是 include 错头的那一半, keepscale 是泛型匹配失败的触发条件。
+# 顺序即 pipeline 看到的顺序(模块先)。
+la_xisnan.F90
+sisnan.f
+slassq.f90

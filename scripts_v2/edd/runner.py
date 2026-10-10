@@ -1085,101 +1085,30 @@ def _target_label(t: str, fc_short: str) -> tuple[str, str]:
 
 # ── Resource limits ─────────────────────────────────────────────────
 #
-# A build must not be able to take the machine down.  Two things already
-# bound it: parallelism (one worker per config, the cores split between them,
-# so the number of concurrent compile jobs never exceeds the core count) and
-# each job's size (a GENERATED test emits its cases as several SUBROUTINEs so
-# no single C++ function gets big enough for the optimizer to explode on —
-# see tests/e2e_gen/*/gen.py).
+# Parallelism is the bound: one worker per config, the cores split between
+# them, so the number of concurrent compile jobs never exceeds the core
+# count.  Each job's SIZE is bounded at the source instead — a GENERATED
+# test emits its cases as several SUBROUTINEs so no single C++ function gets
+# big enough for the optimizer to explode on (see tests/e2e_gen/*/gen.py).
 #
-# Neither is a WALL, and this machine OOMed four times proving it: a 4952-case
-# matrix became ONE 9915-line C++ function, cc1plus peaked at 13-20 GB on it,
-# and with no cgroup in the way the kernel's global OOM killer roamed the
-# machine and killed unrelated processes.  A test that ignores its unit
-# budget, or a future generator that does, must fail ITSELF — not the desktop.
-#
-# So every external command runs inside a memory cgroup whose budget is
-# derived from what the machine HAS, not from a constant tuned to this box.
-# Exceeding it kills that command (exit 137) and the build reports a failure.
-_MEM_BUDGET: int | None = None      # per-config bytes; None = no wall
-_MEM_BUDGET_MIN = 1 << 30           # a build needs at least this much
-_MEM_BUDGET_MAX = 32 << 30          # ...and never needs more than this
-_CAN_CGROUP: bool | None = None
-
-
-def _mem_budget_bytes(configs: int = 1) -> int:
-    """Per-config memory budget derived from the machine, not a constant.
-
-    Measured against ``MemTotal`` — the machine's capacity — NOT
-    ``MemAvailable``.  ``MemAvailable`` is a *transient* sample: it is read
-    once before the build, while the previous stage's memory and the page
-    cache are still held, so it reads far below capacity and the derived
-    wall comes out too tight to hold the build it is guarding.  Measured on
-    016-json-fortran: ``0.8 x MemAvailable / 4`` gave 5.6 GB per config,
-    and ``ninja -j 6`` under it was OOM-killed inside the scope
-    (``Failed with result 'oom-kill'``), aborting the batch at step 512 of
-    4055 and forcing every remaining target to be rebuilt one at a time.
-
-    Four fifths of the machine's capacity, split across the configs that
-    build in parallel, is a per-scope runaway guard that a healthy build
-    does not reach (4 x 0.8 x total stays under physical memory) while still
-    bounding one config that genuinely runs away.  The same formula means the
-    right thing on a 16 GB laptop and on a 512 GB server.
-    """
-    try:
-        for line in Path('/proc/meminfo').read_text().splitlines():
-            if line.startswith('MemTotal:'):
-                total = int(line.split()[1]) * 1024
-                break
-        else:
-            return _MEM_BUDGET_MAX
-    except (OSError, ValueError, IndexError):
-        return _MEM_BUDGET_MAX
-    per = int(total * 0.8) // max(1, configs)
-    return max(_MEM_BUDGET_MIN, min(per, _MEM_BUDGET_MAX))
-
-
-def _systemd_run_available() -> bool:
-    """Whether a transient user scope can be created (probed once)."""
-    global _CAN_CGROUP
-    if _CAN_CGROUP is None:
-        try:
-            r = subprocess.run(['systemd-run', '--user', '--scope', '-q',
-                                '-p', 'MemoryMax=1G', 'true'],
-                               capture_output=True, timeout=30)
-            _CAN_CGROUP = r.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            _CAN_CGROUP = False
-    return _CAN_CGROUP
-
-
-def _mem_capped(cmd: list[str]) -> list[str]:
-    """*cmd*, wrapped so it and its descendants cannot exceed the budget.
-
-    Verified before relying on it: a scope preserves the environment (so the
-    Intel PATH from :func:`intel_env` survives), the cwd, and the command's
-    exit code.
-
-    A no-op when there is no budget or no cgroup support (a container, a
-    non-systemd host): the wall is best-effort infrastructure, the build is
-    not, and losing the wall must never lose the build.
-    """
-    if not _MEM_BUDGET or not _systemd_run_available():
-        return cmd
-    return ['systemd-run', '--user', '--scope', '-q',
-            '-p', f'MemoryMax={_MEM_BUDGET}', '-p', 'MemorySwapMax=0',
-            *cmd]
+# There is deliberately NO memory cgroup wall.  One was added when a
+# 4952-case matrix became ONE 9915-line function and cc1plus peaked at
+# 13-20 GB; that generator now splits its output, so the threat it guarded is
+# gone.  What the wall left behind was worse than what it prevented: it
+# wrapped the WHOLE batch in one scope, so a single compile crossing the wall
+# killed the entire scope (ninja: `build stopped: interrupted by user`) and
+# every one of the ~1488 remaining targets then had to be rebuilt one at a
+# time — a ~5 minute regression became ~an hour.  Without it the kernel kills
+# at most ONE compiler, `ninja -k 0` carries on with the rest, and
+# `_build_with_victim_requeue` re-runs that one alone to tell a pressure kill
+# from a real error.  That is the machine-independent behaviour: one target
+# lost, recovered incrementally, at full parallelism.
 
 
 def _cmake(cmd: list[str], env: dict, log_path: Path,
            cwd: Path = PROJECT_ROOT,
            on_line=None, append: bool = False) -> tuple[int, list[str]]:
     """Run a subprocess, tee output to *log_path*, return (rc, lines).
-
-    Every external command goes through here, so this is where the memory
-    cgroup is applied (see _MEM_BUDGET).  A command the kernel kills for
-    exceeding it surfaces as rc 137 — see :func:`_cgroup_kill`, which is what
-    a caller should ask; a bare 137 does not by itself say the wall fired.
 
     ``on_line`` — optional ``Callable[[str], None]`` invoked per output
     line as it is produced (live progress parsing, e.g. ctest status).
@@ -1191,7 +1120,7 @@ def _cmake(cmd: list[str], env: dict, log_path: Path,
     """
     lines: list[str] = []
     with log_path.open('a' if append else 'w', encoding='utf-8') as lf:
-        p = subprocess.Popen(_mem_capped(cmd), stdout=subprocess.PIPE,
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True,
                              bufsize=1, env=env, cwd=cwd)
         assert p.stdout is not None
@@ -1204,23 +1133,6 @@ def _cmake(cmd: list[str], env: dict, log_path: Path,
                 on_line(line)
         rc = p.wait()
     return rc, lines
-
-
-def _cgroup_kill(rc: int) -> bool:
-    """Did the memory wall WE set kill this command?
-
-    SIGKILL is 137 (128 + 9), and a bare 137 proves nothing about WHO sent it
-    — any SIGKILL looks identical, including systemd's own scope teardown.  So
-    this is only true when the command ran under a cgroup budget we applied
-    that systemd actually honoured.
-
-    It is NOT the build's failure verdict, and nothing retries on it.  A
-    pressure kill is told apart from a real error by RE-RUNNING the failed
-    target alone and reading the outcome — see
-    :func:`_build_with_victim_requeue` for why that beats any inference from
-    the exit code.
-    """
-    return rc == 137 and bool(_MEM_BUDGET) and _systemd_run_available()
 
 
 def _build_with_victim_requeue(cmd_for, env: dict, log_path: Path, cwd: Path,
@@ -1236,12 +1148,12 @@ def _build_with_victim_requeue(cmd_for, env: dict, log_path: Path, cwd: Path,
     same tests ran alone.  A healthy build pays nothing: the batch goes out
     whole at the requested parallelism and only its failures are re-run.
 
-    **Why this needs no OOM detection.**  Every attempt to identify a pressure
-    kill from outside has failed: systemd reported ``Result=success`` for a
-    scope a process had been OOM-killed in; the scope's cgroup — the only place
-    ``memory.events`` lives — is reclaimed when it exits, and with
-    ``memory.oom.group`` set the reader is killed with the group; a bare rc 137
-    is any SIGKILL.  The outcome decides instead:
+    **Why this needs no OOM detection.**  A pressure kill cannot be told from
+    a real error from outside: a bare rc 137 is any SIGKILL, and every attempt
+    to read the reason back has failed — systemd reported ``Result=success``
+    for a scope a process had been OOM-killed in, and a cgroup's
+    ``memory.events`` is reclaimed when the cgroup exits, taking the evidence
+    with it.  The outcome decides instead:
 
         killed by pressure -> nothing written -> the work is still pending
                            -> running it alone completes it
@@ -1543,11 +1455,6 @@ def _run_configs(configs: list[tuple[str, bool]], tests: list[str],
     the streaming display.
     """
     import concurrent.futures
-
-    # Size the per-config memory wall against the configs that will build
-    # CONCURRENTLY, so the wall covers the whole run and not one worker.
-    global _MEM_BUDGET
-    _MEM_BUDGET = _mem_budget_bytes(len(configs))
 
     single = len(configs) == 1
     # Split total cores across configs so 4 configs don't oversubscribe

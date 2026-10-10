@@ -996,6 +996,25 @@ private:
 // ``farrs_view``, whose extents differ but whose element stride is constant
 // and therefore folds.  The two are not interchangeable and are deliberately
 // not merged.
+//
+// ── Two numbers, and they are not the same one ──
+// An array dummy has an ELEMENT LENGTH and an ELEMENT COUNT, and this type
+// carries both because the Fortran ABI delivers them through different
+// channels:
+//
+//   element LENGTH  the hidden string-length argument after the data
+//                   pointer — ``LEN(s)``, and what every element view is
+//                   built with.  ``len()`` / ``size()`` / ``capacity()``.
+//   element COUNT   the shape, which only an assumed-shape / explicit-shape
+//                   dummy has at all — ``SIZE(s)``.  ``extent()``.
+//
+// The old binding carried only the first, and answered BOTH questions with
+// it: ``SIZE(s)`` read ``capacity()`` — the element length — so a
+// ``CHARACTER(3) :: s(4)`` dummy reported 3 where gfortran reports 4, and
+// there was no ``extent()`` member at all, so the shape-based array
+// intrinsics (``array_like_rank1``) did not even compile.  Both are the same
+// defect: a shape that is a property of the ARRAY, not of one element, was
+// being read off the element.
 // Trait: a CHARACTER-typed operand (fstring<N> / fstring_view / a section
 // proxy) — the shapes a whole-element assignment accepts.  Declared here, just
 // above its users, because substr_proxy and fstring<N> are already defined.
@@ -1008,8 +1027,9 @@ inline constexpr bool is_fstring_like_v = is_fstring_like<T>::value;
 
 class fstrs_view {
 public:
-    fstrs_view() : _p(nullptr), _elem(0) {}
-    fstrs_view(char* p, size_t elem) : _p(p), _elem(elem) {}
+    fstrs_view() : _p(nullptr), _elem(0), _count(0) {}
+    fstrs_view(char* p, size_t elem, size_t count = 1)
+        : _p(p), _elem(elem), _count(count) {}
 
     char* data() const { return _p; }
     // The element length: the value the hidden string-length argument
@@ -1017,6 +1037,15 @@ public:
     size_t size() const { return _elem; }
     size_t len() const { return _elem; }
     size_t capacity() const { return _elem; }
+
+    // The element COUNT — the array's own extent, which the shape-based
+    // array intrinsics ask for (``array_like_rank1`` requires data() +
+    // capacity() + extent()).  ``extent()`` is what ``f2c::size`` reads, so
+    // it must be the COUNT; ``capacity()`` above stays the ELEMENT LENGTH,
+    // because that is what every existing call site means by it (the hidden
+    // ABI length argument — see the class comment).
+    size_t extent(int /*dim*/) const { return _count; }
+    size_t count() const { return _count; }
 
     // The Fortran element JCARD(i) — 1-based, mutable, so ``jcard(i) = word``
     // and ``jcard(i)(1:6)`` both work through the returned view.
@@ -1102,7 +1131,76 @@ public:
 private:
     char* _p;
     size_t _elem;
+    size_t _count;
 };
+
+// ── binding an fstrs_view over a native-Fortran CHARACTER descriptor ──
+//
+// ``character(len=*), dimension(:)`` crosses the ABI as the compiler's array
+// DESCRIPTOR (verified against gfortran's -fdump-tree-original:
+// ``void f (struct array01_character(kind=1) & restrict s, integer(kind=8) _s)``
+// — a descriptor pointer PLUS the hidden element-length argument, for BOTH
+// ``len=*`` and a constant ``len=4``).  That is a different pairing from the
+// FLAT shapes, where the caller hands over the char buffer itself:
+//
+//   len=* :: s(4)      flat buffer + hidden ELEMENT length   (no descriptor)
+//   len=* :: s(:)      descriptor  + hidden ELEMENT length
+//   len=4 :: s(:)      descriptor  + hidden ELEMENT length
+//   len=4 :: s(4)      flat buffer + hidden ELEMENT length
+//
+// (gfortran keeps the hidden length argument in every case, and for the
+// descriptor forms it carries the element length there rather than in a
+// fresh slot — which is why this helper takes it as an argument instead of
+// reading it off the descriptor.)
+//
+// The shape lives in the descriptor's dim extents, so the element COUNT is
+// their product — every dimension, not just the first: a rank-2 dummy's
+// ``SIZE(s)`` is the whole array.  The element LENGTH stays the ABI's.  The
+// count is also recorded INTO the descriptor's element size, because a
+// runtime-length CHARACTER element is exactly what that field means (see
+// ``set_elem_len``); a descriptor left at ``sizeof(fstring<0>)`` would tell a
+// native callee to stride one byte per element.
+template <int Rank>
+inline fstrs_view as_char_array(fortran_array<fstring<0>, Rank>& d,
+                                size_t elem) {
+    size_t n = 1;
+    for (int k = 0; k < Rank; ++k) n *= static_cast<size_t>(d.extent(k));
+    d.set_elem_len(elem);
+    // The buffer is the descriptor's own base pointer — not ``d.base()[0]``,
+    // whose element type carries no width and whose expression is not even
+    // well-formed for a wider element.
+    return fstrs_view(reinterpret_cast<char*>(d.base()), elem, n);
+}
+
+// The element-array pointer of a CHARACTER array's contiguous buffer.
+//
+// The descriptor's ``from_contiguous`` wants a pointer to the first ELEMENT,
+// but the element's CHARACTER length is a runtime value, so the buffer is a
+// flat run of characters and any pointer to its first byte is that element
+// pointer (the descriptor addresses elements by the span it is given).  The
+// generated code holds the buffer in whichever view the actual's declaration
+// produced — ``f2c::arr<fstring<N>>`` and ``f2c::fstrs_view`` both expose
+// ``data()``, a bare C array view decays to its own first element — so the
+// identity is stated once here rather than at each call site.
+namespace detail {
+template <typename T, typename = void>
+struct has_data_member : std::false_type {};
+template <typename T>
+struct has_data_member<T,
+                       std::void_t<decltype(std::declval<const T&>().data())>>
+    : std::true_type {};
+}  // namespace detail
+
+template <typename Src>
+inline fstring<0>* char_array_elems(const Src& src) {
+    if constexpr (detail::has_data_member<Src>::value) {
+        return reinterpret_cast<fstring<0>*>(
+            const_cast<void*>(static_cast<const volatile void*>(src.data())));
+    } else {
+        return reinterpret_cast<fstring<0>*>(
+            const_cast<void*>(static_cast<const volatile void*>(src)));
+    }
+}
 
 // ── Deferred-length (dynamic) Fortran string ──────────────────
 // CHARACTER(LEN=:), ALLOCATABLE — the length type parameter is deferred
@@ -1350,6 +1448,63 @@ public:
 private:
     std::string data_;
 };
+
+// ``char_array_elem_len`` — the ELEMENT length of a CHARACTER array, read
+// from the array itself.  One question, one name, and each shape of CHARACTER
+// array answers it with whatever carries the fact:
+//
+//   f2c::fstrs_view            the hidden ABI length (assumed / dummy length)
+//   f2c::fortran_array<..>     the descriptor's own element size (deferred)
+//   f2c::arr<fstring<N>>       the element's N (fixed length — known at
+//                              compile time, but askable at runtime too)
+//   fstring<N> [M] / farrs     the same, for the inline/bare array views
+//
+// This is what fills the ABI's hidden string-length slot when the length is
+// not a compile-time fact (see ``abi.call_lowering.char_array_hidden_len``).
+inline size_t char_array_elem_len(const fstrs_view& s) { return s.len(); }
+
+template <size_t N>
+inline size_t char_array_elem_len(const fstring<N>&) { return N; }
+
+inline size_t char_array_elem_len(const fstring_dyn& s) { return s.len(); }
+
+// A CHARACTER array whose elements have a DEFERRED length crosses as its own
+// descriptor; the element length is the size the ALLOCATE recorded in it.
+template <size_t N, int Rank>
+inline size_t char_array_elem_len(const fortran_array<fstring<N>, Rank>& d) {
+    return static_cast<size_t>(d.elem_len_bytes());
+}
+
+template <int Rank>
+inline size_t char_array_elem_len(const fortran_array<fstring_dyn, Rank>& d) {
+    return static_cast<size_t>(d.elem_len_bytes());
+}
+
+// The element length of an element TYPE, without an element to read it from
+// — the answer for a ZERO-SIZE array, whose storage has no element 0 to
+// consult.  A fixed-length element states it in its type (``fstring<N>``);
+// a deferred one cannot (its length is a runtime fact the empty array's
+// storage does not carry), and 0 is the honest answer there.
+template <size_t N>
+inline size_t char_array_elem_len_of_type(const fstring<N>*) { return N; }
+inline size_t char_array_elem_len_of_type(const fstring_dyn*) { return 0; }
+
+// A CHARACTER array view of any kind — ``f2c::arr<fstring<N>>`` (owning or
+// non-owning), ``farrs`` inline storage, a slice proxy.  Its element answer
+// comes from element 0's own type, never from ``sizeof``: a CHARACTER
+// element's C++ type is not its declared width.  ``decltype`` on the
+// element access is unevaluated, so the empty case reads no storage.
+template <typename T, typename = decltype(
+    std::declval<const T&>().data(),
+    std::declval<const T&>().extent(0))>
+inline size_t char_array_elem_len(const T& a) {
+    using Elem = std::remove_cv_t<std::remove_reference_t<
+        decltype(std::declval<const T&>().data()[0])>>;
+    if (a.extent(0) <= 0) return char_array_elem_len_of_type(
+        static_cast<const Elem*>(nullptr));
+    return char_array_elem_len(a.data()[0]);
+}
+
 
 // fstring_view::operator=(const fstring_dyn&) — a local automatic-length
 // CHARACTER (``CHARACTER(LEN=LEN(dummy))``, lowered to fstring_dyn) writing
@@ -2218,6 +2373,29 @@ inline f2c_l4 allocated(const fortran_char& s) {
 template<typename R = f2c_i4>
 inline R len(const fstring_view& s) {
     return static_cast<R>(s.capacity());
+}
+// LEN of a CHARACTER array of runtime element length (``fstrs_view``) is the
+// ELEMENT length — the hidden string-length argument it carries, which is
+// what the runtime's ``len`` asks of an ARRAY (``len(const arr<fstring<N>>&)``
+// returns the element's N).  Spelled explicitly because the view's own
+// ``capacity()`` IS that element length: without this overload LEN would
+// still be right by accident, and the intent would be recorded nowhere.
+template<typename R = f2c_i4>
+inline R len(const fstrs_view& s) {
+    return static_cast<R>(s.capacity());
+}
+// SIZE of that same view is the ELEMENT COUNT — the array's extent, which
+// the descriptor it was bound over carries.  It needs its own overload
+// because the shape-based ``size`` in array_intrinsics_v2.h answers DIM-less
+// SIZE from ``capacity()``, which for this type is the element LENGTH: that
+// is right for every container whose capacity IS its element count (arr,
+// farrs_view, ...) and wrong exactly here, where the two are different
+// numbers.  Measured before this overload existed: ``SIZE(s)`` printed 5 for
+// a ``CHARACTER(5) :: v(3)`` dummy where gfortran prints 3.
+template<typename R = f2c_i4>
+inline R size(const fstrs_view& s, int dim = 0) {
+    return dim > 0 ? static_cast<R>(s.extent(dim - 1))
+                   : static_cast<R>(s.count());
 }
 template<typename R = f2c_i4>
 inline R len(const fstring_dyn& s) {

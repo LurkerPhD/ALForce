@@ -168,6 +168,51 @@ struct fortran_array {
             static_cast<char*>(_data_ptr()) + flat_off * _elem_span());
     }
 
+public:
+    // ── Runtime element size ────────────────────────────────────
+    // The recorded element stride, in bytes — the same field the element
+    // addressing above reads.  Public because it is sometimes the only place
+    // a fact lives: a CHARACTER array whose element length is a runtime value
+    // records that length HERE (there is no ``fstring<N>`` N to read it
+    // from), which is exactly what a native gfortran caller writes into
+    // ``span`` for such a dummy.
+    ptrdiff_t elem_len_bytes() const { return _elem_span(); }
+
+    // Record a RUNTIME element size, for the descriptor this unit builds
+    // itself over such an array.  ``from_contiguous`` can only know
+    // ``sizeof(T)``, and for a runtime-length CHARACTER array that is the
+    // size of the zero-length marker (1 byte) rather than the element's real
+    // stride: a native callee addresses elements off this field, so a
+    // descriptor claiming 1-byte elements reads one character per element
+    // where the caller passed many.  Writing both fields the two compilers
+    // read keeps the mirror consistent (gfortran: ``span`` AND
+    // ``dtype.elem_len``; ifx: ``elem_len``).
+    void set_elem_len(size_t n) {
+#ifdef F2C_ABI_IFORT
+        elem_len = n;
+#else
+        dtype.elem_len = n;
+        span = static_cast<ptrdiff_t>(n);
+#endif
+    }
+
+    // Element kind → gfortran dtype.type code.  gfortran writes a type code
+    // into the descriptor's dtype.type slot on ALLOCATE (integer=1, logical=2,
+    // real=3, complex=4, derived=5, character=6 — verified empirically); native
+    // code reads it only for type-sensitive runtime checks.  allocated(),
+    // size(), element access and deallocate all use data/dims instead (verified
+    // with a type=0 descriptor), so an inexact code is benign for those paths.
+    // fstring<N> and derived structs are indistinguishable via traits here, so
+    // class types keep 0.  ifx does NOT use a type slot: _flags is the
+    // allocation marker (0x40000080 unallocated → 0x40000085 allocated,
+    // independent of element type) and _type stays 0 — both verified.
+    static ptrdiff_t _dtype_type_code() {
+        if constexpr (std::is_same<T, bool>::value) return 2;            // logical
+        else if constexpr (std::is_integral<T>::value) return 1;         // integer
+        else if constexpr (std::is_floating_point<T>::value) return 3;   // real
+        else return 0;                                                   // fstring/derived
+    }
+
     ptrdiff_t size() const {
         ptrdiff_t n = 1;
         for (int k = 0; k < Rank; ++k) n *= _extent(k);
@@ -1020,22 +1065,6 @@ struct fortran_array {
     int lbound(int dim) const { return static_cast<int>(_lbound(dim)); }
 
 private:
-    // Element kind → gfortran dtype.type code.  gfortran writes a type code
-    // into the descriptor's dtype.type slot on ALLOCATE (integer=1, logical=2,
-    // real=3, complex=4, derived=5, character=6 — verified empirically); native
-    // code reads it only for type-sensitive runtime checks.  allocated(),
-    // size(), element access and deallocate all use data/dims instead (verified
-    // with a type=0 descriptor), so an inexact code is benign for those paths.
-    // fstring<N> and derived structs are indistinguishable via traits here, so
-    // class types keep 0.  ifx does NOT use a type slot: _flags is the
-    // allocation marker (0x40000080 unallocated → 0x40000085 allocated,
-    // independent of element type) and _type stays 0 — both verified.
-    static ptrdiff_t _dtype_type_code() {
-        if constexpr (std::is_same<T, bool>::value) return 2;            // logical
-        else if constexpr (std::is_integral<T>::value) return 1;         // integer
-        else if constexpr (std::is_floating_point<T>::value) return 3;   // real
-        else return 0;                                                   // fstring/derived
-    }
 
     // Pair of _resize_impl's element construction: destroy every element
     // before the block is freed, releasing component storage (f2c::arr

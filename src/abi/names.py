@@ -116,6 +116,42 @@ def farrs_type_name(elem_name: str, spec: str) -> str:
     return f"f2c::array<{elem_name}, {rank}, f2c::ext<{spec}>, f2c::own>"
 
 
+def char_array_elems_fn_name() -> str:
+    """C++ name of the helper that names a CHARACTER array's flat buffer as
+    its element array.
+
+    A CHARACTER array's elements have a RUNTIME length, so its contiguous
+    storage is a flat character buffer whose element stride is that length —
+    the buffer IS the element array, and this is where that identity is
+    spelled.  Used by the caller building the assumed-shape descriptor for
+    such a dummy (``call_lowering.descriptor_arg_parts``), so the runtime
+    helper's name is owned here rather than hand-concatenated (铁律 2).
+    """
+    return "f2c::char_array_elems"
+
+
+def as_char_array_fn_name() -> str:
+    """C++ name of the helper that binds a CHARACTER array's descriptor as
+    the element view a derived-shape dummy reads through.
+
+    The callee side of the pairing whose caller side is
+    ``char_array_elems_fn_name``: one binds the descriptor from the buffer,
+    the other binds the view from the descriptor.  Owned here so the ABI
+    layer never hand-concatenates the runtime helper's name (铁律 2).
+    """
+    return "f2c::as_char_array"
+
+
+def char_array_elem_len_fn_name() -> str:
+    """C++ name of the helper returning a CHARACTER array's element LENGTH.
+
+    The value its ABI hidden-length slot carries.  Used when the length is
+    not a compile-time fact — a CHARACTER array forwarder, whose own binding
+    carries the length the caller passed (``f2c::fstrs_view``).
+    """
+    return "f2c::char_array_elem_len"
+
+
 def result_slot_name(elem_name: str, rank: int) -> str:
     """C++ name of the hidden result-slot builder for an array-valued function.
 

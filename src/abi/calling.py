@@ -51,6 +51,122 @@ def needs_hidden_char_len(is_assumed_char: bool, cpp_type: Any) -> bool:
     return False
 
 
+def is_runtime_len_char_array(cpp_type: Any) -> bool:
+    """True when *cpp_type* is a CHARACTER array of RUNTIME element length.
+
+    ``CHARACTER*(*) :: JCARD(10)`` and ``CHARACTER(LEN=MWLEN) :: WORDS(N)``
+    take their element length from the caller or from a dummy argument, so it
+    is not a compile-time fact: the declaration records the length marker
+    ``0`` (``CHARACTER*(*)``, ``type_mapping._map_character_type``) or ``-1``
+    (``CHARACTER(LEN=dummy)``, degraded by CharLenResolutionPass).  Such an
+    array crosses the ABI as a flat character buffer plus a hidden ELEMENT
+    length, and the callee binds it as ``f2c::fstrs_view``.
+
+    Deferred-length elements (ALLOCATABLE/POINTER CHARACTER, ``fstring_dyn``)
+    are NOT this shape: those arrays are native descriptors addressed through
+    the 1-based ``operator()``.
+
+    The single authority for the predicate — the callee's binding
+    (``_emit_assumed_char_derefs``), the caller's hidden-length value
+    (``abi.call_lowering``) and the subscript form the body may write
+    (``lowering.expr_hir``) all ask this one question.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType, CppStringType
+    if not isinstance(cpp_type, CppArrayType):
+        return False
+    elem = cpp_type.element_type
+    return (isinstance(elem, CppStringType)
+            and not elem.deferred
+            and elem.length <= 0)
+
+
+def char_array_elem_len(cpp_type: Any) -> int:
+    """The compile-time ELEMENT length of a CHARACTER array, or -1.
+
+    The value the ABI's hidden string-length slot carries for a whole
+    CHARACTER array actual (see ``call_lowering.char_array_hidden_len``).
+    Read off the type's own element, which is where Fortran keeps a
+    literal-length element (``CHARACTER(3) :: a(4)`` → 3) and where a
+    runtime-length one is marked by a non-positive length (``CHARACTER*(*)``
+    and ``CHARACTER(LEN=dummy)`` → -1, "not a compile-time fact").  Anything
+    that is not a CHARACTER array has no such length and answers -1.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType, CppStringType
+    if not isinstance(cpp_type, CppArrayType):
+        return -1
+    elem = cpp_type.element_type
+    if not isinstance(elem, CppStringType):
+        return -1
+    return elem.length if elem.length > 0 else -1
+
+
+def is_deferred_char_array(cpp_type: Any) -> bool:
+    """True when *cpp_type* is a CHARACTER array of DEFERRED element length.
+
+    ``character(len=:), allocatable :: v(:)`` — the element length is set by
+    ALLOCATE and lives in the array's own descriptor (``f2c::fortran_array``
+    over ``fstring_dyn`` elements), not in a type parameter.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType, CppStringType
+    if not isinstance(cpp_type, CppArrayType):
+        return False
+    elem = cpp_type.element_type
+    return isinstance(elem, CppStringType) and bool(elem.deferred)
+
+
+def char_array_runtime_elem_len(cpp_type: Any) -> bool:
+    """True when a CHARACTER array's element LENGTH is a runtime value that
+    only its own binding can report.
+
+    Two shapes answer yes: the character buffer of an assumed-length /
+    dummy-length element (bound as ``f2c::fstrs_view``), and the descriptor
+    of a deferred-length (ALLOCATABLE/POINTER) element (bound as
+    ``f2c::fortran_array`` over ``fstring_dyn``).  Both carry the length at
+    run time, and both expose it to ``f2c::char_array_elem_len`` — which is
+    what lets the ABI's hidden string-length slot be filled for a whole
+    CHARACTER array actual whose length is not a compile-time fact.
+    """
+    return is_runtime_len_char_array(cpp_type) or is_deferred_char_array(cpp_type)
+
+
+def is_char_array_dummy(cpp_type: Any) -> bool:
+    """True when *cpp_type* is an ARRAY whose ELEMENTS are CHARACTERs.
+
+    Every such dummy — flat, assumed-size or assumed-shape, fixed or runtime
+    element length — is bound as ``f2c::fstrs_view``, so the predicate is what
+    says "this dummy goes through the CHARACTER-array route" (the caller's
+    hidden element-length value, the callee's binding, and the rank>1 refusal
+    all ask it).
+    """
+    from src.cpp_ir.cpp_types import CppArrayType, CppStringType
+    return (isinstance(cpp_type, CppArrayType)
+            and isinstance(cpp_type.element_type, CppStringType))
+
+
+def is_assumed_shape_char_array(cpp_type: Any) -> bool:
+    """True when *cpp_type* is an ASSUMED-SHAPE array DUMMY of CHARACTERs.
+
+    ``character(len=*), dimension(:)`` and ``character(len=4), dimension(:)``
+    are the shape that crosses the ABI as the compiler's array DESCRIPTOR
+    while its elements stay CHARACTERs (verified against gfortran
+    -fdump-tree-original: ``void f (struct array01_character(kind=1) &
+    restrict s, integer(kind=8) _s)`` for both).  The scalars in that
+    descriptor are CHARACTERs whose length is a RUNTIME value — the hidden
+    ABI argument — so the descriptor's element type can only say "CHARACTER"
+    (the zero-length marker), never the length.
+
+    Both halves of that pairing are stated once, here, so the caller building
+    the descriptor (``call_lowering.descriptor_arg_parts``), the callee
+    binding it (``_emit_assumed_char_derefs``) and the runtime helper they
+    meet at (``f2c::as_char_array``) cannot drift apart on which shapes take
+    the descriptor route.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType, CppStringType
+    return (isinstance(cpp_type, CppArrayType)
+            and bool(getattr(cpp_type, 'is_assumed_shape', False))
+            and isinstance(cpp_type.element_type, CppStringType))
+
+
 def is_hidden_len_param(p: CppParam) -> bool:
     """True when a param is the hidden CHARACTER length slot.
 
@@ -268,20 +384,16 @@ def farrs_view_spec(cpp_type: Any) -> Optional[str]:
     ``fstring_view::operator()`` yields a bare ``char&``: ``STR(i) = "AbCd"``
     and ``getarg(i, STR(i))`` both fail to compile.
     """
-    from src.cpp_ir.cpp_types import CppArrayType, CppStringType
+    from src.cpp_ir.cpp_types import CppArrayType
     if not isinstance(cpp_type, CppArrayType):
         return None
     if getattr(cpp_type, 'is_assumed_size', False):
         return None
     # The dynamic-CHARACTER-element shape: the same condition
-    # ``expr_hir._is_assumed_char_elem_array`` states (and the same one
-    # ``CppParam.is_assumed_char`` drives the deref block with).  Spelled
-    # here rather than imported because ``expr_hir`` imports this module —
-    # the condition is three fields of CppArrayType, and ``expr_hir``'s
-    # helper remains the named authority for the subscript side.
-    _elem = cpp_type.element_type
-    if (isinstance(_elem, CppStringType) and not _elem.deferred
-            and _elem.length <= 0):
+    # ``expr_hir._is_assumed_char_elem_array`` and
+    # ``CppParam.is_assumed_char`` answer, and ``is_runtime_len_char_array``
+    # states once (this module — the ABI layer that owns the binding).
+    if is_runtime_len_char_array(cpp_type):
         return None
     n = len(cpp_type.extents)
     if n < 1:
@@ -435,6 +547,7 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
     from src.cpp_ir.cpp_types import CppStringType as _CppStrT
     from src.type_mapping import (
         fstring_view_type_name, fstrs_view_type_name, f2c_len_type_name,
+        fortran_descriptor_type_name,
     )
     for p in assumed_char_params:
         vname = param_void_ptr_name(p, used_void_names)
@@ -466,13 +579,54 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
         # ``operator[]`` and emitted ``jcard[(i) - 1]`` — index arithmetic in
         # the transpiler and a subscript Fortran never writes.  A scalar
         # dummy has no element to subscript and keeps the flat view.
+        #
+        # The SHAPE decides how the caller hands the array over, and the two
+        # shapes are NOT the same pairing (verified against gfortran
+        # -fdump-tree-original; see ``f2c::as_char_array``):
+        #
+        #   len=* :: s(4)   flat char buffer + hidden ELEMENT length
+        #   len=* :: s(:)   array DESCRIPTOR  + hidden ELEMENT length
+        #
+        # A DERIVED-shape CHARACTER array crosses as the compiler's
+        # descriptor, exactly like every other derived-shape array — the
+        # scalars stay CHARACTERs, so the descriptor's element type is the
+        # zero-length marker ``f2c::fstring<0>`` while the real element
+        # length travels in the hidden ABI slot.  ``f2c::as_char_array``
+        # rebuilds the (buffer, element-length, ELEMENT COUNT) triple the
+        # view needs, so a descriptor-shaped dummy reads ``s(i)`` for its
+        # element and SIZE(s) for its extent with no special case in the
+        # body.  The flat shapes keep binding the buffer directly.
         _elem_type = getattr(p.type, 'element_type', None)
         if isinstance(p.type, CppArrayType) and _elem_type is not None:
+            if is_assumed_shape_char_array(p.type):
+                from src.type_mapping import fstring_type_name
+                from src.abi.names import as_char_array_fn_name
+                _rank = len(p.type.extents)
+                deref_lines.append(
+                    f"{fstrs_view_type_name()} {safe_pname}"
+                    f" = {as_char_array_fn_name()}("
+                    f"*static_cast<{fortran_descriptor_type_name(fstring_type_name(0), _rank)}*>"
+                    f"({vname}), "
+                    f"static_cast<size_t>({hidden_len_safe_name(safe_pname)}));")
+                continue
             _ty = fstrs_view_type_name()
+            # The ELEMENT COUNT is the dummy's own declared extent.  A flat
+            # CHARACTER array dummy (``CHARACTER(LEN=*) :: S(4)``) is handed
+            # the caller's buffer, so the shape is not in the ABI at all —
+            # it is in the CALLEE's declaration, which is exactly where
+            # ``SIZE(s)`` reads it from.  Omitting it let the view's count
+            # default to 1 while ``SIZE`` fell back to ``capacity()`` (the
+            # element LENGTH), so ``character(len=3) :: v(4)`` reported 3
+            # where gfortran reports 4.  A rank-2+ dummy takes the descriptor
+            # branch above; an assumed-size dummy's placeholder extent (1) is
+            # never read, because ``SIZE`` is illegal on it.
+            _extents = getattr(p.type, 'extents', None) or ["1"]
+            _count = _extents[0] if len(_extents) == 1 else "1"
             deref_lines.append(
                 f"{_ty} {safe_pname}"
                 f"(static_cast<char*>({vname}), "
-                f"{hidden_len_safe_name(safe_pname)});")
+                f"{hidden_len_safe_name(safe_pname)}, "
+                f"static_cast<size_t>({_count}));")
             continue
         # A deferred-length ALLOCATABLE/POINTER CHARACTER scalar dummy is the
         # DESCRIPTOR object itself, not a view over a caller buffer: the

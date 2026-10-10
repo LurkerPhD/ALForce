@@ -4113,8 +4113,28 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         if alloc.char_len is not None:
             len_expr = lower_expr(alloc.char_len, ctx) or CppLiteral(value="0")
             safe_name = alloc.name.lower().replace('%', '.')
-            stmts.append(_resize_stmt(CppFunctionCall(
-                name=f"{safe_name}.resize", args=[len_expr])))
+            # The type-spec says the ELEMENT length; a shape says the ELEMENT
+            # COUNT.  ``allocate(character(len=4) :: v(3))`` states BOTH, and
+            # the two are different resizes on the runtime's array —
+            # ``resize(3)`` sizes the array, ``resize_each(4)`` sets every
+            # ELEMENT's length.  Emitting only the first (this branch used to
+            # ``continue`` here) sized the vector to the ELEMENT length and
+            # left every element zero-length, so a deferred-length CHARACTER
+            # array came out with ``LEN(v) == 0`` and ``SIZE(v)`` equal to what
+            # the length should have been — measured on
+            # ``allocate(character(len=4) :: v(3))``: LEN 0, SIZE 4.
+            if dim_exprs:
+                stmts.append(_resize_stmt(CppMethodCall(
+                    target=CppVariableRef(name=safe_name), method="resize",
+                    args=dim_exprs)))
+                stmts.extend(_bound_stmts(CppVariableRef(name=safe_name),
+                                          bound_sets))
+                stmts.append(_resize_stmt(CppMethodCall(
+                    target=CppVariableRef(name=safe_name),
+                    method="resize_each", args=[len_expr])))
+            else:
+                stmts.append(_resize_stmt(CppFunctionCall(
+                    name=f"{safe_name}.resize", args=[len_expr])))
             continue
         # USE-imported external-module ALLOCATABLE/POINTER (deferred-shape)
         # array: the defining module stays native Fortran, so the ALLOCATE

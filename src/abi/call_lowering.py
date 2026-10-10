@@ -14,6 +14,7 @@ from dataclasses import replace
 from typing import List, Optional, Tuple
 
 from src.abi.arg_classes import require_arg_abi
+from src.abi.calling import char_array_elem_len, char_array_runtime_elem_len
 from src.cpp_ir.expressions import (
     CppExpression, CppDataRef, CppAddrOf, CppF2CArg,
     CppReinterpretCast, CppVariableRef, CppLiteral,
@@ -75,6 +76,93 @@ def class_descriptor_arg(arg_expr: CppExpression, int_width: int,
         int_width=int_width, real_width=real_width)
 
 
+def char_array_hidden_len(char_len: int, arg_expr: CppExpression,
+                          actual: Optional[CppType] = None,
+                          exact_len: int = -1) -> Optional[CppExpression]:
+    """The hidden ELEMENT-length value for a whole CHARACTER array actual, or
+    ``None`` when the actual is not a CHARACTER array at all.
+
+    The Fortran ABI passes a string length after every CHARACTER argument,
+    CHARACTER ARRAYS included, where it carries the ELEMENT length (verified
+    against gfortran's -fdump-tree-original: ``foo(&ifmt, 1)`` for
+    ``CHARACTER*1 IFMT(*)``).  Three sources answer it, in order of how
+    directly each is known:
+
+    1. *char_len* > 0 — the classifier resolved the element length, which it
+       does for a declared literal-length element (``CHARACTER(3) :: a(4)``,
+       and a dummy reached through a CHARACTER ACTUAL rather than through the
+       dummy's own declaration — a FORWARDED whole array is one).
+    2. *exact_len* >= 0 — the same fact read off the ARGUMENT EXPRESSION's
+       resolved ``cpp_type``.  That type is what Fortran's argument
+       association is defined over (F2018 15.5.2.4: the actual's own type and
+       type parameters bind the dummy's), and it is the only source available
+       for a dummy this unit did not declare — whose own declaration in HIR is
+       untyped, because its declaration STATEMENT is what a body scan resolves
+       (``param_resolution._collect_declared_param_types`` skips a declaration
+       with no Fortran type, which is how the ABI-generated
+       ``CHARACTER(LEN=*), DIMENSION(:) :: s`` is spelled).
+    3. otherwise the actual is a CHARACTER array whose element length is a
+       RUNTIME value — assumed-length (bound as ``f2c::fstrs_view``) or
+       DEFERRED-length (bound as ``f2c::fortran_array``) — and its own
+       binding is what knows the length.  Only a shape with no runtime home
+       for it (no source 1 or 2, and not one of those two) falls out as
+       ``None``, and the caller must then diagnose rather than pass a zero:
+       a silently wrong length is worse than a refusal to generate.
+
+    One function so the two call forms (a CALL statement's argument list and
+    an expression-form call's) cannot spell the slot differently.
+    """
+    if char_len <= 0 and exact_len < 0 \
+            and not char_array_runtime_elem_len(actual):
+        return None
+    if char_len > 0:
+        return CppLiteral(value=str(char_len))
+    if exact_len >= 0:
+        return CppLiteral(value=str(exact_len))
+    from src.abi.names import char_array_elem_len_fn_name
+    return CppFunctionCall(name=char_array_elem_len_fn_name(), args=[arg_expr])
+
+
+def descriptor_arg_parts(dummy_type: CppType, arg_expr: CppExpression
+                         ) -> Tuple[str, CppExpression]:
+    """The ``(element type name, data expression)`` of an assumed-shape
+    descriptor argument.
+
+    One function so the two call forms (a CALL statement's argument list and
+    an expression-form call's) cannot spell the descriptor differently.
+
+    A CHARACTER array is the case that needs saying.  Its declared element
+    length is a RUNTIME value carried by the hidden string-length argument —
+    not by the descriptor, whose element type therefore records only that the
+    elements are CHARACTERs (the zero-length marker ``f2c::fstring<0>``).  The
+    array's contiguous storage is a flat character buffer, whose element
+    stride is that runtime length, so the buffer IS the element array: it
+    crosses through ``f2c::char_array_elems`` (which names that identity in
+    one place).  Every other element type's ``.data()`` is already the
+    element pointer the descriptor wants.
+
+    Without this the caller described the elements as the ACTUAL's
+    statically known element type (``fstring<3>`` for ``CHARACTER(3) :: a(4)``
+    into ``character(len=*), dimension(:)``) while the callee declared the
+    zero-length marker — a mismatch that does not compile, and that the flat
+    shapes never hit because they pass the raw buffer instead of a descriptor.
+    """
+    from src.abi.calling import is_assumed_shape_char_array
+    from src.abi.types import type_to_string as _tts
+    if is_assumed_shape_char_array(dummy_type):
+        from src.abi.names import char_array_elems_fn_name
+        return (fstring_type_name(0),
+                CppFunctionCall(name=char_array_elems_fn_name(),
+                                args=[arg_expr]))
+    # Every other element type's ``.data()`` is already the element pointer the
+    # descriptor wants.  The type is an array by construction (the caller
+    # reached here through the assumed-shape CppArrayType), so ``element_type``
+    # is present; ``CppType`` does not declare it, hence the narrowed read.
+    from src.cpp_ir.cpp_types import CppArrayType
+    assert isinstance(dummy_type, CppArrayType)
+    return _tts(dummy_type.element_type), CppDataRef(inner=arg_expr)
+
+
 def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   ea: object = None,
                   temp_counter: int = 0,
@@ -86,6 +174,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   is_const_lvalue: bool = False,
                   is_substr_lvalue: bool = False,
                   declared_cpp_type: Optional[CppType] = None,
+                  actual_cpp_type: Optional[CppType] = None,
                   proc_mod_name: str = "",
                   int_width: int = 4,
                   real_width: int = 4,
@@ -115,6 +204,15 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
     with, when it declares it itself; for an array-classified slot it outranks
     the symbol-table answer, because it is the type the accompanying
     declaration was emitted from (see ``expr_hir._unit_declared_cpp_type``).
+    *actual_cpp_type* is the ARGUMENT EXPRESSION's own resolved type
+    (``HirExpr.cpp_type``).  The two answer different questions and both are
+    needed: the first is what THIS unit's declaration emits, the second is
+    what Fortran's argument association binds the dummy with (F2018
+    15.5.2.4), which is the only source for a dummy this unit did not declare
+    — a whole CHARACTER array actual forwarded from an ABI-generated
+    ``CHARACTER(LEN=*), DIMENSION(:)`` dummy, whose own HIR declaration carries
+    no type at all.  The hidden-string-length rule
+    (``char_array_hidden_len``) reads the second.
     *proc_mod_name* is the module that DEFINES the procedure an
     ``external_func`` actual names, when it is a module procedure — its
     address is taken at that module's mangled symbol.
@@ -263,7 +361,14 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         # from the classifier and appends it, so the call site matches the
         # callee's reserved slot.  Non-CHARACTER array actuals have
         # char_len == 0 and append nothing.
-        second_arg = CppLiteral(value=str(char_len)) if char_len > 0 else None
+        #
+        # A whole CHARACTER array actual carries a hidden ELEMENT length
+        # slot; ``char_array_hidden_len`` owns which source answers it and
+        # returns None for an actual that is not a CHARACTER array at all
+        # (this branch is the array ABI, which every element type shares).
+        second_arg = char_array_hidden_len(
+            char_len, arg_expr, actual_cpp_type,
+            char_array_elem_len(actual_cpp_type))
         return wrapped, extra_stmts, tc, second_arg
     if abi == "external_func":
         return _wrap_external_func(ea, proc_mod_name), extra_stmts, tc, None

@@ -20,6 +20,7 @@ from src.abi.mangle import safe_ident
 from src.hir.nodes import HirUnit
 from src.abi.calling import (
     needs_hidden_char_len, is_hidden_len_param, hidden_len_param_name,
+    is_char_array_dummy,
 )
 from src.lowering.expr_hir import LowerContext, mangle_external_module_extents
 from src.abi.names import F2C_INTEGER_CTOR
@@ -83,6 +84,21 @@ def build_unit_params(hu: HirUnit, ctx: LowerContext, has_alt_return: bool,
         # integer(kind=4) n)`` for ``character(kind=c_char)`` + VALUE n).
         _needs_len = (needs_hidden_char_len(is_ac, cpp_type)
                       and _c_abi is None)
+        # A CHARACTER array dummy is bound as ``f2c::fstrs_view``, which
+        # carries ONE element count — enough for ``SIZE(s)``, not for
+        # ``SIZE(s, dim)``, which would answer the total for every dimension
+        # (measured: ``size(a)`` 6 and ``size(a,2)`` 6 where gfortran gives
+        # 2 and 3).  A rank>1 CHARACTER array dummy is therefore refused here,
+        # at the ONE place a unit's parameter list is built and inside the
+        # per-file lowering error boundary (so the file is reported, not the
+        # pipeline crashed), rather than answered with a wrong number.  Every
+        # such dummy in every corpus and test is rank 1.
+        _extents = getattr(cpp_type, 'extents', None) or []
+        if is_char_array_dummy(cpp_type) and len(_extents) > 1:
+            raise ValueError(
+                f"CHARACTER array dummy '{hp.name}' is rank {len(_extents)}: "
+                "the runtime's CHARACTER-array view carries one element "
+                "count, so SIZE(s, dim) cannot be answered per dimension")
         _pname = safe_ident(hp.name.lower())
         # Symbol table keys are the Fortran names (lowercased), not the
         # safe_ident form.  Look up with the Fortran name so renames

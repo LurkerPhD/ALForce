@@ -312,6 +312,23 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
         # body below (which reads its element type / extents / bounds).
         _hp_dims = (_hp.cpp_type if callee_dummy_assumed_shape
                     and isinstance(_hp.cpp_type, _CppArrType) else None)
+        # A CHARACTER assumed-shape dummy takes a DESCRIPTOR (its callee binds
+        # one — ``abi.calling._emit_assumed_char_derefs``), and this lowering
+        # can build that descriptor only from a whole named array or an
+        # array-valued expression.  Any other spelling — a SECTION, an
+        # element — would reach the callee's slot as something that is not a
+        # descriptor, and ``f2c::as_char_array`` would reinterpret its bytes as
+        # one (measured: `call probe(v(2:4), r)` aborts with a glibc heap
+        # assertion).  Refusing names the shape instead of corrupting the heap.
+        from src.abi.calling import (
+            is_assumed_shape_char_array as _is_as_char_arr)
+        if (callee_params and i < len(callee_params)
+                and _is_as_char_arr(callee_params[i].cpp_type)
+                and not _arg_is_named_var(ea) and not _array_value):
+            raise ValueError(
+                "cannot pass a CHARACTER section / element to the "
+                f"assumed-shape dummy '{callee_params[i].name}' — this "
+                "lowering builds that descriptor only from a whole array")
         if callee_dummy_assumed_shape and _array_value:
             _vdesc = _array_value_descriptor(ea, arg_expr, _hp_dims,
                                              ctx, extra_stmts)
@@ -328,14 +345,39 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             # array-valued case existed at all.
         elif callee_dummy_assumed_shape:
             from src.type_mapping import fortran_descriptor_type_name
-            from src.abi.types import type_to_string as _tts
+            from src.abi.call_lowering import (
+                descriptor_arg_parts, char_array_hidden_len)
+            from src.abi.calling import char_array_elem_len
             assert _hp_dims is not None
-            _elem_name = _tts(_hp_dims.element_type)
             _rank = len(_hp_dims.extents)
+            # A CHARACTER assumed-shape dummy reserves the hidden
+            # ELEMENT-length slot ON TOP of the descriptor — gfortran passes
+            # both (``void f (struct array01_character(kind=1) & restrict s,
+            # integer(kind=8) _s)``), and the descriptor cannot carry it: its
+            # element type says only "CHARACTER".  This branch ``continue``s
+            # past the generic wrapper, so the classifier's hidden argument is
+            # never appended for it; leaving the slot to the pad fills it with
+            # a literal 0, which the callee then reads as the element length
+            # (measured: ``len(a)`` 0 where gfortran gives 6).  Same rule and
+            # same helper as the expression form and the other call shapes.
+            _dummy_is_char = _is_as_char_arr(_hp_dims)
             if _call_arg_is_descriptor_view(ea, ctx):
                 # The actual is already a native descriptor — forward its
                 # address (zero-copy, stride/lbound preserved).
                 call_args.append(CppAddrOf(inner=arg_expr))
+            elif _dummy_is_char and not isinstance(ea, _HirVar):
+                # A CHARACTER assumed-shape dummy's slot IS a descriptor, and
+                # this lowering can build one only from a whole named array
+                # (whose extents it reads off the actual).  Any other spelling
+                # — a section, an expression — has no descriptor here, so the
+                # call site would hand the callee a non-descriptor object and
+                # the callee's ``as_char_array`` would reinterpret its bytes
+                # as one (measured: heap corruption).  Refusing is the honest
+                # outcome; the alternative is code that runs and corrupts.
+                raise ValueError(
+                    "cannot pass a CHARACTER section / expression to the "
+                    f"assumed-shape dummy '{_hp_dims}' — this lowering builds "
+                    "that descriptor only from a whole named array")
             else:
                 # Per-unit unique temp name (shared with the expression
                 # path's char_ret_temp_counter) — a per-call local counter
@@ -344,9 +386,13 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                 ctx.char_ret_temp_counter += 1
                 tc = ctx.char_ret_temp_counter
                 _dname = f"_f2c_desc_{tc}"
-                # The actual's data pointer: arg_expr is the lowered array
-                # expression (f2c::arr etc.); .data() yields the buffer.
-                _data = CppDataRef(inner=arg_expr)
+                # The descriptor's element type and the buffer it is built
+                # over come from ONE rule (descriptor_arg_parts): a CHARACTER
+                # array's runtime element length lives in the hidden ABI slot,
+                # so its descriptor's element type is the zero-length marker
+                # and its flat buffer is the element array.
+                _elem_name, _data = descriptor_arg_parts(
+                    _hp_dims, arg_expr)
                 # ``ea`` is a named variable here (the callee-dummy branch
                 # above is gated on _arg_is_named_var).
                 _an = ea.name.lower() if isinstance(ea, _HirVar) else ""
@@ -373,6 +419,17 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                               CppLiteral(value="{" + _lb_str + "}")])))
                 call_args.append(CppAddrOf(
                     inner=CppVariableRef(name=_dname)))
+            if _dummy_is_char:
+                _actual_t = getattr(ea, 'cpp_type', None)
+                _len_arg = char_array_hidden_len(
+                    chl, arg_expr, _actual_t, char_array_elem_len(_actual_t))
+                if _len_arg is None:
+                    raise ValueError(
+                        "no source knows the CHARACTER element length of "
+                        f"'{getattr(ea, 'name', '?')}' for the assumed-shape "
+                        f"dummy '{_hp_dims}' — its ABI reserves a hidden "
+                        "length slot that must not be filled with a zero")
+                hidden_args.append(_len_arg)
             n_present_visible += 1
             continue
 
@@ -382,6 +439,7 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             is_descriptor_view=is_descriptor_view,
             is_bare_c_array=is_bare_c_array,
             declared_cpp_type=declared_cpp_type,
+            actual_cpp_type=getattr(ea, 'cpp_type', None),
             proc_mod_name=(module_proc_owner(ea.name, ctx)
                            if isinstance(ea, _HirVar) else ""),
             callee_is_assumed_char=callee_is_assumed_char,

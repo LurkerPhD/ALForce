@@ -1745,25 +1745,24 @@ def _lower_cstyle_ref(name: str, indices: List[CppExpression],
 def _is_assumed_char_elem_array(cat: Any) -> bool:
     """True when *cat*'s elements are CHARACTERs of a RUNTIME length.
 
-    One spelling for a question two branches must answer identically: the
-    subscript path below, and the deref block that binds the name
-    (``abi.calling._emit_assumed_char_derefs``, driven by
-    ``CppParam.is_assumed_char``).  A CHARACTER array whose element length is
+    Delegates to the ABI layer's authority (``abi.calling``
+    ``is_runtime_len_char_array``), which states the condition once for the
+    three consumers that must answer it identically: this subscript path,
+    the deref block that binds the name as ``f2c::fstrs_view`` (driven by
+    ``CppParam.is_assumed_char``), and the caller's hidden element-length
+    value (``abi.call_lowering``).  A CHARACTER array whose element length is
     dynamic — ``-1`` from ``CharLenResolutionPass`` (``CHARACTER(LEN=dummy)``)
     or ``0`` from ``type_mapping._map_character_type`` (``CHARACTER*(*)``) —
-    reaches the ABI as a flat char buffer plus a per-element hidden length.
-    The deref block binds it as ``f2c::fstrs_view``: an element is a whole
-    CHARACTER of that length, so ``JCARD(I)`` returns the element view —
-    1-based, the subscript the Fortran source wrote.
+    reaches the ABI as a flat char buffer plus a per-element hidden length,
+    so ``JCARD(I)`` returns the element view: 1-based, the subscript the
+    Fortran source wrote.
 
     Deferred-length elements (ALLOCATABLE/POINTER CHARACTER, ``fstring_dyn``)
     are excluded: those arrays are native descriptors addressed via the
     1-based ``operator()``.
     """
-    return (isinstance(cat, _CAT)
-            and isinstance(cat.element_type, CppStringType)
-            and not cat.element_type.deferred
-            and cat.element_type.length <= 0)
+    from src.abi.calling import is_runtime_len_char_array
+    return is_runtime_len_char_array(cat)
 
 
 
@@ -3787,6 +3786,20 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
             if _is_assumed_shape_dummy:
                 _collect_assumed_shape_dims(ea, i, _get_callee_param,
                                             args_with_len, ctx)
+            elif _callee_wants_char_descriptor(i, _get_callee_param):
+                # Mirror of the statement form's refusal (see ``call_hir``):
+                # a CHARACTER assumed-shape dummy takes a DESCRIPTOR, and this
+                # lowering builds one only from a whole array.  A section or
+                # element reaches here because it is not a named variable, so
+                # the branch above never fired; the callee would then
+                # reinterpret its bytes as a descriptor (measured: glibc heap
+                # assertion).
+                _cp_bad = _get_callee_param(i)
+                raise ValueError(
+                    "cannot pass a CHARACTER section / element to the "
+                    f"assumed-shape dummy '{getattr(_cp_bad, 'name', '?')}' "
+                    "— this lowering builds that descriptor only from a "
+                    "whole array")
             elif a_gs and a_gs.is_array:
                 from src.hir.nodes import HirVariable as _HirVar
                 if isinstance(ea, _HirVar):
@@ -3870,8 +3883,17 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
                 target=arg_expr, method="len", args=[]))
         else:
             _collect_hidden_char_len(ea, abi, char_len, is_char_callee,
-                                     callee_info, gs, ctx, hidden_len_args)
+                                     callee_info, gs, ctx, hidden_len_args,
+                                     arg_expr)
     return args_with_len, hidden_len_args
+
+
+def _callee_wants_char_descriptor(i: int, get_callee_param: Callable[[int], Optional[Any]]) -> bool:
+    """True when the callee's dummy at *i* is an assumed-shape CHARACTER
+    array — the shape whose ABI slot is a compiler DESCRIPTOR."""
+    from src.abi.calling import is_assumed_shape_char_array
+    _cp = get_callee_param(i)
+    return _cp is not None and is_assumed_shape_char_array(_cp.cpp_type)
 
 
 def _is_char_descriptor_expr(ea: Any, gs: ScopedSymbolTable) -> bool:
@@ -4165,10 +4187,9 @@ def _collect_assumed_shape_dims(a: Any, i: int,
             and _cp_dims.cpp_type.is_assumed_shape
             and hasattr(a, 'name')):
         from src.type_mapping import fortran_descriptor_type_name
-        from src.abi.types import type_to_string as _tts
+        from src.abi.call_lowering import descriptor_arg_parts
         _an = a.name.lower()
         _rank = len(_cp_dims.cpp_type.extents)
-        _elem_name = _tts(_cp_dims.cpp_type.element_type)
         if ctx is not None and external_module_var_is_descriptor(_an, ctx):
             # Actual is already a native descriptor — forward its address.
             args_with_len.append(CppAddrOf(
@@ -4188,6 +4209,13 @@ def _collect_assumed_shape_dims(a: Any, i: int,
         _lbs = _cp_dims.cpp_type.lower_bounds or ["1"] * _rank
         _lb_str = ", ".join(
             f"static_cast<ptrdiff_t>({lb})" for lb in _lbs)
+        # The descriptor's element type and the buffer it is built over come
+        # from ONE rule (descriptor_arg_parts) — a CHARACTER array's runtime
+        # element length lives in the hidden ABI slot, so its descriptor's
+        # element type is the zero-length marker and its flat buffer is the
+        # element array.
+        _elem_name, _data = descriptor_arg_parts(
+            _cp_dims.cpp_type, CppVariableRef(name=_an))
         _desc_type = CppFundamentalType(
             fortran_descriptor_type_name(_elem_name, _rank), 0)
         # The descriptor temporary is registered on the lowering context's
@@ -4202,7 +4230,7 @@ def _collect_assumed_shape_dims(a: Any, i: int,
             CppFunctionCall(
                 name=fortran_descriptor_type_name(_elem_name, _rank)
                 + "::from_contiguous",
-                args=[CppDataRef(inner=CppVariableRef(name=_an)),
+                args=[_data,
                       CppLiteral(value="{" + _dims + "}"),
                       CppLiteral(value="{" + _lb_str + "}")])))
         args_with_len.append(CppAddrOf(
@@ -4212,7 +4240,8 @@ def _collect_assumed_shape_dims(a: Any, i: int,
 def _collect_hidden_char_len(ea: Any, abi: Any, char_len: int,
                              is_char_callee: bool, callee_info: Any,
                              gs: ScopedSymbolTable, ctx: LowerContext,
-                             hidden_len_args: list) -> None:
+                             hidden_len_args: list,
+                             arg_expr: Any = None) -> None:
     """Collect hidden CHARACTER length argument for one call arg.
 
     The ABI class comes from ``HirCallArg.arg_abi`` (CallABIClassifierPass
@@ -4262,9 +4291,13 @@ def _collect_hidden_char_len(ea: Any, abi: Any, char_len: int,
             a_sym = gs.get(ea.name.lower())
             _st = getattr(a_sym, 'cpp_type', None) if a_sym else None
             from src.cpp_ir.cpp_types import CppArrayType as _CppArrT4
-            if _st is not None and isinstance(_st, _CppArrT4):
+            _is_char_arr_actual = (
+                _st is not None and isinstance(_st, _CppArrT4)
+                and isinstance(_st.element_type, CppStringType))
+            if _is_char_arr_actual:
                 # Whole CHARACTER array actual (hidden element length):
                 # the element type carries the per-element length.
+                assert isinstance(_st, _CppArrT4)  # narrowed by the predicate
                 _st = _st.element_type
             if a_sym and isinstance(_st, CppStringType):
                 cpp_len = getattr(_st, 'length', 0)
@@ -4284,6 +4317,20 @@ def _collect_hidden_char_len(ea: Any, abi: Any, char_len: int,
                                     else _safe_ident(ea.name.lower()))
                     hidden_len_args.append(CppVariableRef(
                         name=hidden_len_safe_name(_safe_actual)))
+                elif _is_char_arr_actual:
+                    # A WHOLE CHARACTER ARRAY whose element length is not a
+                    # compile-time fact and is not this unit's own dummy: the
+                    # ARRAY itself knows it.  ``char_array_elem_len`` reads it
+                    # off the array's own binding — its descriptor's recorded
+                    # element size for a deferred-length element, its hidden
+                    # ABI length for an assumed-length one — which is where
+                    # the fact lives and why no zero is acceptable here.  A
+                    # zero would be read by the callee as a zero-width
+                    # element: correct bytes, wrong answer, no diagnostic.
+                    from src.abi.names import char_array_elem_len_fn_name
+                    hidden_len_args.append(CppFunctionCall(
+                        name=char_array_elem_len_fn_name(),
+                        args=[arg_expr]))
                 else:
                     hidden_len_args.append(CppLiteral(value="0"))
             else:

@@ -109,3 +109,557 @@ tdd 整体跑完后，**按本台账逐条生成红测试**（`gap_*` 复现案�
 - 递归处理 ac-value 的秩（`ac-implied-do` 贡献 rank 0，嵌套构造器贡献 rank 1，C7110）——该细节正确。无代理形态、无新 sidecar。
 - **正面（第6轮 F1 教训已内化）**：测试为多文件 + README + **判别变体**，单一机制。
 - **里程碑**：转换 8→**6** F2C_FAIL（`jf_test_15/17/19` 收账）。
+
+### run#1 · 第8轮（`gap_rename_alias_kind_selector`，进行中；已 2 次 attempt）
+
+**案例现状（独立复现 ✓）**：base 案例 `tests/e2e_single/gap_rename_alias_kind_selector.F90:57,63`
+同时写 `public :: json_ik, core` 与 `type, public :: core` —— 同一 access-id `core` 被指定两次，
+**违反 F2018 C861**。gfortran `-std=legacy` 与 `-std=f2018 -pedantic-errors` 均 rc=0 收下；
+**真 ifort 2021.4.0 `-std18` 拒绝**：
+```
+gap_rename_alias_kind_selector.F90(63): error #6251: This symbol has multiple PUBLIC
+  statement/attribute declarations which is not allowed.   [CORE]
+```
+⇒ 该案例在 ifort 的 2 个配置上 **FORTRAN_BUILD_FAIL 是测试源自身的缺陷，与 alforce 无关**。
+
+**本轮修复本身是好的（正面）**：`conclusion: fixed`，根因落在权威——KIND 选择子的别名解引用
+接进了 `src/hir/const_expr.py::eval_kind_constant`（kind/len 常量求值的唯一权威）与
+`ctx.module_rename_map`（ModuleUsePass 产出的别名表），且**别名只作用于引用方写下的那个名字**
+（递归进符号自身 init_value 时不传 renames）——这条语义正确，两个判别变体（int64 / scoped）都建齐。
+无代理形态、无 sidecar。
+
+**G1 [高｜流程]｜"src 修对了但案例自身过不了" 被路由成盲重试，无 per-entry 上限**
+- **机制（已核实 ✓）**：`check_report_contract`（`tdd_mods.py:212+`）对 `conclusion == need_help`
+  有一条完整的自动逃生通道——派发 `repair-test-case` skill 去只修测试基建。**但这条通道只认
+  fixer 自报的 conclusion。** 本轮 fixer 正确修了 src/ 且发现了测试基建缺陷，却按"我改了 src/"
+  报了 `fixed`（根因正文里确实写了 C861），于是流程落不到 need_help 分支 → `verify_regression`
+  → ifort 2 配置 FORTRAN_BUILD_FAIL → `_retry_reopen` → RETRY → 重开同一 entry → 再来一轮 agent。
+- **无上限（已核实 ✓）**：`tdd_flow` docstring 自述 "nothing is ever skipped for exhausting
+  attempts"；`tdd_loop.py --max-iterations` 默认 **100**（且 `_run_tdd` 不传该参数，`fix.py:75-78`
+  只传 `--agent`）；`_run_loop` 预算耗尽时**优雅返回 NEXT**（`mod.py:169-176`）而非 ABORT，
+  于是 tdd_loop rc=0 → `et_verify_tdd` 见 entry 未 done → `fix_outcome='retry'` → 外层
+  `fix_flow` 整体重来 → `et_ctx_prepare` 递增 `fix_attempts`，**上限 100**（`config.json`
+  把默认 2 覆盖成 100）。⇒ 两层各 100，且每轮 tdd agent ≈27 分钟（本轮实测 14:50→15:17）。
+- **判据**：合法 gap 案例的全部准入标准里，"Fortran 版本编译运行正确"必须**在全部要求配置上**成立；
+  但准入闸 `verify_test_passes_fortran`（`verify.py:109`）只要求**任一**编译器产出参考二进制，
+  而验收闸 `verify_regression`（`verify.py:~137`）要求**全部非黑名单配置** PASS——**准入判据严格
+  弱于验收判据**，于是"gfortran 过、ifort 不过"的案例必被准入、必过不了验收、必被盲重试。
+  `verify.py:155` 的注释自己就把这个死循环命名为 "the sizeRev death loop"。
+- **处置方向**（待功能窗口，不在本 run 内动手）：① fixer 的报生契约要能表达"src 修对 + 案例基建坏"
+  （现在只有 need_help 一个值承载，但 need_help 的语义被"src 没修"占据，fixer 不敢选）；
+  ② `verify_regression` 把某配置判为 **FORTRAN_BUILD_FAIL**（即参考 Fortran 该配置编译不过）
+  时，应视作**案例缺陷信号**去走 repair-test-case，而不是 `_retry_reopen` 盲重试；
+  ③ 准入闸应与验收闸同口径（全部要求配置）。**① 与 ② 任一即可打破本循环。**
+
+**已知测试基建缺陷（沿用第4轮 F1 教训，同一形态）**：案例名 "rename alias kind selector" 对
+**别名解引用**机制是准的（比 F1 好），但它**额外**带了一个 F2018 C861 违规——单一机制案例
+又在案例内部混入了第二个缺陷。这使一个"src 已修对"的条目在 4 配置验收上永久红。
+
+**G1 结局（15:48 落定，实际行为已核实 ✓）**：循环**自愈**，代价是 1 个浪费的轮次。
+- 第 1 次 attempt（14:50→15:17，27 min）：fixer 报 `fixed`（正确修了 src/，也在根因正文里写了 C861）→
+  `check_report_contract` 不派发 repair → `verify_regression` 2 配置 FORTRAN_BUILD_FAIL → `_retry_reopen` → RETRY。
+- 第 2 次 attempt（15:17→15:48，31 min）：fixer 改报 **`need_help`** → 走 B 路（`tdd_mods.py:246+`）：
+  `need_help but src/ has real edits — committing src/ to preserve the fix` → 提交 `6b94bf5e`
+  （`src/hir/const_expr.py` +105、`src/lowering/expr_hir.py`、`src/passes/expr_type_resolution.py`，含两变体）
+  → 派发 `repair-test-case` 修 base 案例的 C861。
+- **结论校正**：G1 **不是**"烧 100 次"的死循环，而是**"首次 attempt 必浪费一轮"** 的确定性缺陷——
+  逃生通道真实存在且有效，但它**只认 fixer 自报的 conclusion**，而"src 修对了 + 案例基建坏"这个组合
+  在报告契约里没有自己的取值（`need_help` 的语义被"src 没修"占据）。修法不变（见 G1 处置方向 ②：
+  让 `verify_regression` 把 **FORTRAN_BUILD_FAIL** 认作案例缺陷信号），但严重度从"高"降为**中**：
+  成本可测 = 每遇一次这类案例多花一轮（~30 min），不是无限。若某 fixer 始终报 `fixed`，
+  上限 = 熔断（tdd 100 迭代 / edd 100 attempts）。
+
+**G1 闭环确认（15:50，✓ 独立核对）**：repair-test-case 用 **142 秒** 修好基建，提交
+`931187d8 test: gap_rename_alias_kind_selector — test-infra fix`，**只改一行**
+（`type, public :: core` → `type :: core`；`public :: json_ik, core` 已导出该名）。
+提交信息明写 C861 与"复现意图不变（pre-fix src/ 上仍 H008）"——**修基建不弱化案例的正面样板**。
+随后验证 `4 tests: 4 PASS`，`gap_rename_alias_kind_selector PASSES on all relevant configs`。
+**全案代价**：2 次 fixer attempt（27+31 min）+ 1 次 repair（142s）≈ **62 分钟**，
+其中**首次 attempt 的 27 分钟是 G1 缺陷造成的纯浪费**（fixer 报 `fixed` 时流程不派 repair）。
+
+### run#1 · 第9轮（`jf_test_34` → 新 gap `gap_generic_function_keyword_actual`，16:04 提取，修复进行中）
+
+**正面（提取质量高）**：新案例 `tests/e2e_single/gap_generic_function_keyword_actual.f90`（`71d074ee`）
+单一机制、名字对应真因，且**自设判别轴**：两个具体过程的哑元**同名不同型**（`i, r`），
+调用点 `kv(r = 2.0, i = 7)` **逆序**书写——位置比对会选错具体、逆序/排序实参也错。
+正确值 72。
+
+**与台账 B4 的关系（已厘清 ✓）**：两者**不同层、互补**，非重复。
+- 本轮 gap：**函数引用**（表达式级调用）的 keyword 名 **parser 根本没捕获**——
+  `_parse_paren_call_or_ref`（`src/parser/_expr_mixin.py`）建 `FunctionCall(name, args)` 无 keyword 通道，
+  AST 节点（`src/ast_nodes.py:809`）也没这个字段；keyword 名于是被读成 `BinaryOp("=")` 的一部分，
+  只剩一个实参 → `GenericInterfaceResolvePass._get_arg_types` 无法定型 → H008。
+- **B4**：**CALL 语句**的 keyword 已被 parser 记进 `Call.keyword_args`（`parse_call`），
+  但消费端 `src/hir/call_args.py:112-132 call_actual_dummies` 只做位置关联、忽略它。
+**B4 仍在**（未被本轮的 parser 侧修复覆盖）。
+
+**另一条独立实测（本案例注释自述，未复核）**：单具体时 keyword 名不丢但**顺序丢**——
+`r = add(b = 2, a = 1)` 对普通模块函数 `add(a, b)` 生成 `add(2, 1)` = **静默错答**而非门失败。
+语料同形（`json_core` 泛型只含一个具体 `initialize_json_core`）。
+
+### run#1 · 第9轮（`gap_generic_function_keyword_actual`，17:40 PASS；fixer 起 16:04，~96 min；提交待落）
+
+**正面（截至目前质量最高的一轮，记为基线）**
+- **权威落点正确**：关键字关联的权威是**源码语法**（parser）。新增 `_expr_mixin._try_consume_keyword_arg`，
+  与 `parse_call` **同一判据**（NAME 紧跟裸 `=`）；关联以 `(name_lower, actual_index)` 挂在
+  AST `FunctionCall.keyword_args` → HIR `HirFunctionCall.keyword_args`（type-bound 表达式另经
+  `HirMemberAccess.keyword_args`）。**消费端复用既有权威** `src/hir/keyword_args.associate_actuals`
+  （现被 5 处调用：`hir/bindings.py:300`、`lowering/call_hir.py:643`、`passes/call_abi_classifier.py:298`、
+  `passes/generic_interface_resolve.py:409`）——**未新建 sidecar**（AGENTS §8）。
+- **删除平行路径**：diff 里删掉 **6 处** `op=="=" && left is HirVariable` 的**重复形状判据**
+  （此前四处各写一份的关键字推断）。✓
+- **主动拒绝代理 + 自建杀招**（审计轴④⑤的理想形态）：报告明写"把 `BinaryOp("=")` 当关键字并沿用
+  位置匹配器，本算例仍通过（`kv_int_real(7,2.0)=72 == kv_real_int(2.0,7)=72`，**两值对称**）——
+  这正是明显的代理修法"，故新增 `gap_generic_function_keyword_actual_variant.f90`，内含**三条杀招**：
+  ① 逆序非对称 `kv(r=2.0, i=3)`；② 位置+关键字混合 `kv(5, r=1.0)`；③ **type-bound 表达式** `o%add(b=2,a=1)`。✓
+- **回归闭环**：暴露老算例 `gap_local_derived_type_parameter_variant`（DIFF）后，用 git 历史判定
+  "不是新改破坏老行为，而是老算例此前依赖被淘汰的形状推断"，在该算例语义框架内闭环（把关联接入
+  常量折叠路径）。✓
+- **code-review 后补修 5 条**（A–E），均为本次改动引入/平行的**关联丢失路径**，含"重排读未解析
+  `expr.name` 拿错签名→改用 `resolve_rename` 后原名"、"中洞 placeholder 发裸 `nullptr`"、
+  "struct ctor 被应用两次关联"、"call_abi_classifier 按实参位置取声明形参→改按 DUMMY 位置"。
+  每条附最小复现。✓
+
+**新增条目**
+- **D-a [低｜措辞]** 报告称四处形状判据"**全部删除**"，但 `op=="="` 判据在 **3 处存活**
+  （`hir/validation.py:242` 遍历跳过 `=` 左侧；`lowering/expr_hir.py:2591` 取 RHS；
+  `passes/expr_type_resolution.py:813 _binary_type` 给关键字实参定型）。经读码：三者均为**不同用途**，
+  非漏删。但措辞会让后来者以为"关键字形状推断已绝迹"——**不精确**。
+- **D-b [中｜残余平行路径]** 报告自列"**不修**"项②：**内建函数**的关键字实参**仍按源序发出**
+  （`index(substring=..., string=...)`），支撑它的是 `_binary_type` 的 `op=="="` 形状判据。
+  ⇒ 关键字关联存在**第二条路径**（内建用形状、用户过程用 parser 通道），需一张「内建哑元名」权威表
+  才能归一。**与 B4 同族**，尚未修。
+- **D-c [低-中｜未测]** `src/hir/call_args.py::call_actual_dummies`（B4 原址）**未改**，仍按**书写位置**
+  键，且仍在 `passes/expr_type_resolution.py:370,464` 以 `zip(args, ...)` 被消费（`_mark_procedure_actual`
+  / `_collect_call_arg_exprs`）。修复者论证"这是谓词、非重排，故按位置键成立"——论证**可信但未证**：
+  关键字重排后，写在位置 i 的裸名实参对应的**哑元**可能不同，谓词仍可能误答。**建议补一个判别变体**
+  （`call p(handler = my_proc)` 形式）钉住。
+
+**第9轮修复的语料效果（17:45 重扫，✓ 核实）**：提交 `7b20cc91` 落地（13 文件 +423/−77）。
+**但语料 stem `jf_test_34` 仍无 .cpp**，且仍是**同一错误类**：
+```
+[WARN] jf_test_34.F90: HIR gate: unit 'TEST_34' contains an untyped expression
+       (HirFunctionCall): ExprTypeResolutionPass left cpp_type=None
+```
+⇒ **提取出的 gap 通过了，被抽取的那个 stem 却没通过**。这不是流程故障（stem 留 WIP 待下轮重扫，
+多机制 stem 本就如此——见 [[symptom-count-hides-root-cause-count]]），但**值得记录的是假设**：
+- 语料调用点是 `json = json_core(escape_solidus=.true., stop_on_error=.true.)`，
+  而 `initialize_json_core` 的**哑元表本身来自 `#include "json_initialize_dummy_arguments.inc"`**
+  （include 就写在函数形参表内部，多行）；**提取出的 gap 把哑元内联了、无任何 include**。
+- **假设（未证，§6 纪律）**：语料 stem 的残余机制与**哑元表内的 include 展开**有关——
+  预处理发生在**声明内部**这一形态，gap 没有复现。已确认 `--include-dir` 已含 `.inc` 所在目录，
+  故不是"找不到 include 文件"。
+- **验证时机**：EDD 循环回访 `jf_test_34`（现列 WIP）时，其 error-to-test 若提取出**新** gap，
+  即证本假设；若提取出的还是 keyword 类，则假设为假。
+
+**F2C_FAIL 队列现状**：6 个（`src/json_file_module`、`src/json_value_module`、`jf_test_02`、
+`jf_test_11`、`jf_test_12`、`jf_test_34`）。其中 `jf_test_12` 也是 H008 但为 `HirMemberAccess`
+（与 34 的 `HirFunctionCall` 不同类）。run 正处理 `jf_test_39`。
+
+### run#1 · 第10轮（`gap_intrinsic_array_actual`，18:37 PASS，`65039124`）
+
+**正面（至今最干净的权威落点，列为基线）**
+- **权威落点正确且按"族"而非"名"**：`src/intrinsics.py` 新增两张**标准的陈述**（非名字清单）——
+  `ARRAY_SCALAR_INQUIRY_INTRINSICS = {SIZE, COUNT}`（结果 INTEGER 标量族）与
+  `ARRAY_TRANSFORM_INTRINSICS`（名→**结果秩规则**：`int`=标准定秩 / `("arg",i)`=第 i 实参的秩 /
+  `("len",i)`=第 i 实参长度；如 `RESHAPE:("len",1)`）。docstring 明写"族成员是**标准的陈述**，不是
+  碰巧与今天测试相符的名字清单"，且**显式排除** MATMUL（秩是两操作数的函数）与 SHAPE（元素类型是
+  INTEGER 而非实参的）**并给出理由**。
+- **键是 Fortran 大写名（铁律 6c）**：消费端 `expr_type_resolution._array_intrinsic_type` 键在
+  `expr.name.upper()`，从 `src.intrinsics` 读权威族表——**非 C++ 运行期名**。
+- **无任何代理形态** ✓（diff grep `c_name` / `.render()` / `startswith("_f2c` / 硬编码
+  `f2c_integer|f2c_real` / `#nosec` **全空**）。
+- **判别变体钉住族内两支** ✓：`gap_intrinsic_array_actual_variant.f90` 同时压 SIZE（inquiry→标量）
+  与 RESHAPE（transform→数组）——**只写死一支的代理修法在另一支当场死**。
+- **结论干净**：一个未收录内建 ⇒ 无类型 ⇒ 泛型派发拿 `None` 比哑元类型（`_params_match` 视
+  `None` 为"不能证明相等"）⇒ 零候选 ⇒ H008。这是**族表收录缺失**，不是某分支漏赋值。
+
+**本轮解决了 `jf_test_12` 起的 H008-HirMemberAccess 簇**：gap 自述覆盖 `jf_test_12/39/46/53`
+同族形状（`json%add(..., reshape(...))`）。**待下一轮重扫确认这 4 个 stem 是否转出 .cpp**
+（gap 通过 ≠ 语料 stem 通过，见第9轮教训）。
+
+**新增条目**
+- **D-d [低｜提示]** `ARRAY_VALUED_INTRINSICS`（既有）与新增 `ARRAY_TRANSFORM_INTRINSICS` 名字相近、
+  语义不同（前者仅"结果是数组"的集合，后者带秩规则）。将来读者易混。建议 docstring 互指（本轮已写
+  "A name absent here stays untyped"，但两集合关系未一句点破）。
+
+**第10轮语料效果（19:16 重扫，✓ 名单差分核实）**：`F2C INCOMPLETE` **6 → 5**，
+`Converted: 54/59`。**`test/jf_test_12` 从 `pipeline_failed.txt` 中消失**（17:45 名单含 12，
+19:16 不含），即**第10轮的 intrinsics 族表收录真的把 `jf_test_12` 转出了 `.cpp`** ——
+与第9轮的教训相反，这一轮 gap 通过 **且** 语料 stem 通过。
+四个 H008-`HirMemberAccess` 簇成员（12/39/46/53）现均有 `.cpp`。
+**注**：`.cpp` mtime 全为 `19:16:51`（`--force` 全量重写），**不能据此判新旧**——
+判"某 stem 是否本轮新转"必须用 `pipeline_failed.txt` 的**名单差分**。
+**剩余 5 个 F2C_FAIL**：`json_file_module`、`json_value_module`、`jf_test_02`、`jf_test_11`、`jf_test_34`。
+其中 02/11 是"变量解析不到符号"类，34 是 H008-`HirFunctionCall` 类（第9轮 gap 未覆盖的那支）。
+
+### run#1 · 第11轮（`gap_preproc_inactive_branch_procedure`，20:13 PASS；来自 `jf_test_46` 的提取）
+
+**正面（M3 线的权威落点，正解）**
+- **根因**：条件编译的**分支作用域**权威 `src/hir/branch_scope.py` 早已是唯一真源（作者裁决：一个 CPP 条件组=一个作用域），但它给**语句**打了 `HirStmt.compiled`，**没覆盖"程序单元"本身**。落在未激活分支里的过程仍被 `ast_to_hir` 转换，其局部声明被符号表的 branch_scope 守卫挡在表外 ⇒ 过程内每次引用局部名都悬空 ⇒ H007+H008 ⇒ 整文件不产 `.cpp`。
+- **三层各一处的改动，且复用既有权威** ✓：
+  1. `parser.py` 新增 `_unit_line()`，在每个单元头解析点把行号写进 `ASTNode.line`（源码语法层，权威）；
+  2. `ast_to_hir._convert_unit` 用**既有的** `_line_compiled(单元行)` 问**既有的**分支作用域权威，为 False 则不产出该单元（与"死分支 COMMON 不参与布局"同一规则）；
+  3. 回归修补：丢弃单元会连带丢掉它携带的 cpp 指令 ⇒ 后面的 `#endif` 成孤儿（`.cpp` 报 `'#endif' without '#if'`，PRE 可编 POST 不可编）⇒ 把被丢弃单元携带的指令**交给下一个被转换的单元**（与 `Parser._flush_directives` 同一约定），作为 `leading` 前置，**不改 `hir.body`**（避开"多分支构造须走全"的守卫）。
+- **无代理形态** ✓（diff grep 的 `c_name`/`.render()`/前缀/硬编码类型/`#nosec` 匹配全为误报 `bind_c_name=`/`polymorphic_names`）。
+- **鉴别出的代理修法被否** ✓：把死分支过程的局部声明照旧注册（消 H007/H008 症状）或放宽 H008 门——都会保留该死单元的发射，导致 `#ifdef`/`#endif` 失配，或（更直接）死分支过程与活动分支**同名**时发射两个同名函数 ⇒ C++ 重定义。已用 `_variant.F90`（关掉分支作用域即实测两个同名 lambda）钉死。
+- **未改的两处审计疑点（如实披露）**：(a) **语句级**死分支另有独立根因（`HirVariable.cpp_type=None`，由 `symbol_collector._collect_regular_decl` 类型回填缺口导致，非分支作用域问题），不在本条目范围；(b) `_branch_scope_of` 未传 `is_fixed` 是既有契约不一致，实测无影响，按外科手术原则不改。
+- **语料效果（报告自述，待下轮重扫确认）**：016 的 `JSON_FILE_LOAD` 单元（在 `src/json_file_module.F90`，正是 5 个 F2C_FAIL 之一）因本修复不再报 H008。
+
+**第11轮语料效果（20:18 重扫，✓ 单元级核实）**：`F2C INCOMPLETE` 仍 **5**、名单不变
+（`json_file_module`、`json_value_module`、`jf_test_02`、`jf_test_11`、`jf_test_34`）。
+**但报告的单元级声明为真**：`grep -c 'JSON_FILE_LOAD' pipeline.log` = **0** —— 该单元的 H008
+确被本轮修复消除。文件仍失败是因为它**还有别的失败单元**：
+`json_file_module.F90` 现报 `wrap_json_file_valid_path_op`（H008 `HirBinaryOp`）+
+另一类告警（`to_uni_vec` 数组值函数的结果 extent 非编译期常量）；
+`json_value_module.F90` 报 `RESIZE_STACK`（HirBinaryOp）/`CREATE`（HirMemberAccess）。
+
+⇒ **教训：文件级 F2C_FAIL 计数会掩盖单元级进展。** 一个文件含多个失败单元时，修好一个
+不会让计数动——判"某修复对语料是否有效"要看**具体单元的错误是否消失**（`pipeline.log` 的
+单元名），不能只看文件级计数。这与 [[symptom-count-hides-root-cause-count]] 同族。
+（对照：第10轮 intrinsics 修复让 `jf_test_12` **整个文件**转出，故计数 6→5；本轮修好的是
+文件内的**一个单元**，故计数不动。）
+
+### run#1 · 第12轮（`gap_preproc_inactive_branch_local_var`，21:24 PASS；来自 `jf_test_53` 的提取，12 文件）
+
+**正面（两个独立根因，各自落在自己的权威层）**
+- **(1) 语句级死分支（第11轮单元级修复的兄弟）**：pre-lowering gate（`src/hir/validation.py`）走**整个 body**，
+  把未激活分支的引用报成 H007（`clone`/`unicode_file`）、表达式报成 H008 —— 那是"本次不构建的程序"的事实。
+  权威仍是 `branch_scope` 作用在**已盖的 `HirStmt.compiled`** 上；修法 = 在两个 walker
+  （`_iter_var_refs` 供 H007 / `_iter_hir_exprs` 供 H008）**头部加同一谓词** `_outside_this_build`。
+  **拒绝的三个代理** ✓：① "照旧注册死分支声明" —— 会**重现 `json_kinds` IK bug**（首分支 int8 压过构建的 int32），
+  即 branch_scope 存在的理由，且只是删症状；② "放宽 H007/H008" —— 违反本案例自述期望与编译器不变量 8；
+  ③ 只修 gate 报的那几个单元。
+- **(2) 与 libc 的 C tag/typedef 命名空间撞名**（`struct file_handle` 重定义）：
+  `file_handle` 被 `<fcntl.h>`（经 `runtime/common.h → unit_manager.h` 传递引入）声明为 struct TAG，
+  Fortran 不保留该名（F2018 6.3.2），**C++ 译文保留**。修法 = `src/abi/target.py` 新增
+  `AbiTarget.derived_type_name`（`abi.mangle.derived_type_name` 暴露），**一个方法**统一 struct 定义与
+  所有 `TYPE(x)` 引用的 C++ 拼写。**报告用"去掉两条指令后 H007/H008 不变、`redefinition` 仍在"证明
+  缺陷 (2) 独立于 (1)** ✓。
+
+**(2) 的 §8 合规性（重点核验 ✓）**：保留名集 `_CLIB_TAG_NAMES` 是**实测闭包**（生成代码 include 链里
+每个可达标识符重试为 `struct <id>`，g++ 拒绝 143 个），注释明写与既有 `CLIB_GLOBAL_FUNCTION_NAMES`
+**同一探针纪律**；`_DERIVED_TYPE_RESERVED = _CLIB_TAG_NAMES | lowercased(_CLIB_TYPES)`；
+逃逸规则一条（命中→`name+"_"`，否则 `safe_ident`）。**`grep file_handle` 命中的是集合成员与注释，
+不是 `if name == 'file_handle'` 特判** —— 属"固定外部接口表"，与 `intrinsics.py` 族表同类，**合规**。
+**如实披露非单射局限**：`file_handle` 与 `file_handle_` 都成 `file_handle_`，需命名空间才能根治，
+须同一程序内同时出现 libc tag 名与其下划线孪生名；实测语料无此对。
+
+**新增条目**
+- **D-e [低｜提交卫生]** 本轮一个 `fix:` **捆两个独立机制**（语句级分支作用域 + C++ 类型名逃逸），
+  报告自述"TWO independent defects, each a genuine root cause on its own authority layer"。
+  与既有 D6/D-a 同族：one-commit-one-layer 的轻微违反。功能无碍，但使 `git log -S` 溯源变难。
+
+**第12轮语料效果（21:29 重扫，✓ 名单差分核实）**：`F2C INCOMPLETE` **5 → 4**，`Converted: 55/59`。
+**`test/jf_test_53` 从失败名单消失**。剩余 4：`src/json_file_module`、`src/json_value_module`、
+`test/jf_test_02`、`test/jf_test_34`。run 转入 `src/json_file_module`（attempt 2）的提取。
+**注**：第12轮的 C++ 类型名逃逸（`derived_type_name`）不只服务该 gap —— 对 `json_file_module`/
+`json_value_module` 这类含现实类型名的模块同样生效，是通用能力。
+
+### run#1 · 第13轮（`gap_defined_operator_generic_call_operand`，`8ea6e42c`，21:34 提取，修复中）
+
+**⚠️ 重要：这是本台账 **C1** 的语料实证。** C1 记于 run#1 第1轮（`operator_overload_resolve`
+排第 24 位却向类型权威索取答案）——语料从 `src/json_file_module.F90` 独立提取出**同一机制**：
+`found = to_unicode(path) .in. me`（`to_unicode` 是泛型模块级接口，无自身签名）⇒ 操作数此刻仍是泛型名
+⇒ 类型 None ⇒ 定义算子选不出具体 ⇒ H008。gap 自述"**根因是 pass 顺序，不是算子机制**"，并列判别对照
+（直接具体名 `conv_i(3) .myop. 4` / 普通 RHS `r = conv(3)` / 内建算子 `conv(3) + 4` **全 PASS**；
+只有"定义算子 + 泛型调用操作数"失败）。
+
+**⇒ 对红测试生成的直接影响**：C1 正在被本 run 修复。**入树前必须重验"当前 alforce 是否仍失败"**——
+已被 run 修掉的条目不再是红测试（第10轮/第12轮同样如此：它们的 gap 已入树，我的台账条目应改为
+"已由 run 覆盖，不另建"）。**台账条目 → 红测试的映射必须逐条重验，不能照抄。**
+
+**第13轮 attempt 1 = `not_fixed`（22:05，报告诚实，两个独立缺陷）**
+- **(1) pass 顺序 = C1 的根因，已修**：`src/passes/pipeline_def.py` 把 `GenericInterfaceResolvePass`
+  移到 `OperatorOverloadResolvePass` **之前**。**实测插桩证据**：pass 24 在两个文件上打印
+  `left=HirFunctionCall(conv) lt=None` / `left=HirFunctionCall(to_uni) lt=None`。✓ 权威落点正确
+  （改的是**流水线顺序**本身，不是给算子打特判）。
+- **(2) 另一独立缺陷（未修，留条目 open）**：**assumed-shape CHARACTER 数组哑元**的 ABI ——
+  `fstrs_view` 有 `size()/len()/capacity()` 但**无 `extent()`** ⇒ g++ `'const class f2c::fstrs_view'
+  has no member named 'extent'`（`runtime/array_intrinsics_v2.h:143`）；且 CHARACTER 的 ABI 回退会构造
+  **元素类型错误**的描述符（`fstring<0>`）。**最小复现与算子无关**：`subroutine show(s); character(len=*),
+  intent(in) :: s(:); print *, size(s)`。报告指出"同文件非延迟形状实参"反而**正确编译运行**
+  （gfortran dump：直接调用只传 char 缓冲 + 隐藏元素长度），故 CHARACTER 拿不到（1）修好后仍编译失败。
+  这不是 pass 顺序，是**运行期/ABI 层**的独立缺口。
+
+**⇒ 对红测试（任务#107）：C1 的 pass 顺序被本 run 修掉后，"定义算子 + 泛型操作数"不再红；
+但 (2) 那个 CHARACTER ABI 缺口是**新的候选红测试**（`assumed-shape CHARACTER array dummy`），
+本轮 run 尚未修。入树时逐条重验的老规矩照用。**
+
+**第13轮 attempt 2 = `fixed`（22:33，报告纪律满分）**
+- **权威落点正确**：改 **`src/passes/pipeline_def.py` 的 pass 顺序**（`GenericInterfaceResolvePass`
+  移到 `OperatorOverloadResolvePass` 之前）——"pass 间依赖就该写在流水线定义里"，正是权威层。
+  两 pass 接口不变（各 `produces={"hir_units"}`，就地写）。**无 sidecar、无特判分支**。✓
+- **拒绝代理并 A/B 验证** ✓：代理是"从 `ctx.interface_map[name][0]` 取第一个 specific 当泛型类型"
+  —— 对本条目不可见（INTEGER specific 恰列首位），但 `_variant.f90` 把**另一个类型的 specific 列首位**，
+  代理会打印 7 而 Fortran 打印 34（DIFF）。变体在旧序下 H008 红、新序下绿。
+- **作用域划分正确**：`_type_bound` 兄弟 = **独立 todo 条目**（`todo_v2.yml:5`），因
+  **assumed-shape CHARACTER 数组 ABI** 独立缺陷仍 CPP_BUILD_FAIL；报告明写"reorder 既不引起、也修不了它"。
+- **主动防过度声明（RESIDUAL 段，值得记为规范）**：记下一个**无任何已提交测试覆盖**的既有缺口 ——
+  `GenericInterfaceResolvePass` 只在实参是变量/字面量时改写泛型引用，且**零实参泛型**永不改写
+  （`generic_interface_resolve._get_arg_types` 对复杂表达式返回 None；`if not arg_types: return` 把
+  "无法解析"与"空"混为一谈，line 286）。原文："recorded so 'the class is fixed' is not overclaimed"。
+
+**⇒ 红测试映射更新**：C1（pass 顺序）**已被本 run 修掉** → 不作红测试。
+新候选：**(a)** CHARACTER assumed-shape 数组 ABI（现为独立 live 条目，run 会修，不作红测试）；
+**(b)** 上条 RESIDUAL —— **零实参泛型 / 复杂表达式实参的泛型改写缺口**（无测试覆盖，是**真候选红测试**）。
+
+### run#1 · 第14轮（`gap_defined_operator_generic_call_operand_type_bound`，00:22 PASS；**105 分钟，本会话最重**）
+
+**正面（本会话最有价值的一修，记为最高基线）**
+- **权威判据 = 参考编译器自己的 ABI**：用 `gfortran -fdump-tree-original` 读出四种形状的差别
+  （`len=* :: s(4)` 平铺缓冲+隐藏元素长度；`len=* :: s(:)` 数组**描述符**+隐藏长度；`len=4 :: s(:)`
+  同描述符；`len=4 :: s(4)` 平铺），据此判定"延迟形状 CHARACTER 数组哑元绑错了 ABI"。
+- **找到更深根因（并纠一个既有静默错值）**：`fstrs_view` 只带**一个数**（元素长度），却同时喂 `LEN` 和
+  `SIZE`，而 `f2c::size` 泛型读 `capacity()` ⇒ **实测 `CHARACTER(5) :: v(3)` 的 SIZE 报 5（应为 3）**。
+  报告原文："a SHAPE is a property of the array, not of one element" ⇒ 两个数必须先分开。**同时修掉了
+  `character(len=3) :: v(4)` 报 3 这个既有静默错值** —— 这是**超出本条 gap 的真缺陷修复**。
+- **AGENTS #8 正面样板** ✓：ABI 判据收进 `src/abi/calling.py` **一处**（`is_runtime_len_char_array` /
+  `is_deferred_char_array` / `char_array_runtime_elem_len` / `is_assumed_shape_char_array` /
+  `char_array_elem_len`），**取代三份漂移的副本**（报告明引规则 #8），`expr_hir._is_assumed_char_elem_array`
+  与 `farrs_view_spec` 改为**委托**权威。
+- **一处一规则** ✓：调用侧 `abi.call_lowering.descriptor_arg_parts`（描述符元素类型+缓冲的唯一规则）与
+  `char_array_hidden_len`（隐藏长度槽的唯一规则），**两种调用形式共用** ⇒ 不可能各说各话。
+- **落点覆盖四层**：runtime（`fortran_string.h` 拆出 extent/count + `fortran_descriptor.h` 的
+  `set_elem_len`）、abi（`calling`/`call_lowering`/`names`）、lowering（`call_hir`/`expr_hir`/`stmt_hir`/
+  `unit_hir`）—— 正是"ABI 决策属于 abi + runtime 头"该有的形态。
+
+**⇒ 对红测试（任务#107）**：本条**已由 run 修掉**，不作红测试。
+**新候选（真）**：上轮 RESIDUAL 那条 —— **零实参泛型 / 复杂表达式实参的泛型改写缺口**
+（`generic_interface_resolve._get_arg_types` 对复杂表达式返回 None；`if not arg_types: return` 把
+"无法解析"与"空"混为一谈）—— **无任何已提交测试覆盖**，是明确的红测试候选。
+
+**第14轮语料效果（00:31，✓）**：`F2C INCOMPLETE` 仍 **4**、名单不变。该修复解开的是 gap 与部分单元，
+`json_file_module`/`json_value_module` 仍有多单元待解（同第11轮的文件级 vs 单元级关系）。
+run 转入 `string_array_declarations`（既有 todo 条目，非 gap_ 前缀）。
+
+### run#1 · 第15轮（`string_array_declarations`，00:58 PASS，`5e18dede`；**既有测试**，非 gap）
+
+**正面**：这是第14轮那个更深根因的**收敛**。根因 = `f2c::fstrs_view` 用**唯一一个计数**回答所有形状
+问题 —— `extent(dim)` 对**每个维度**都返回总数（第14轮修的是"len vs count 混为一谈"，本轮修的是
+"count vs per-dim shape 混为一谈"）。原文："**形状被建模成视图上的一个派生标量，而不是数组自身的
+逐维形状**"。落点在 `src/runtime/fortran_string.h`（视图权威）+ `src/abi/calling.py::_emit_assumed_char_derefs`
+（唯一 callee 侧生产点）+ 删掉 `unit_hir.py` 的 16 行旧绕法。
+- **拒绝四个代理** ✓：① 保留单计数、只让 `extent(dim)` 返回计数（`SIZE(s)` 对而 `SIZE(s,dim)` 仍错）；
+  ② 只加 `extent()` 不做逐维存储（同一件事）；③ 按名/文件/形状特判 rank 2（§8）；④ rank-2 下标另走
+  `f2c::arr`（平行路线）。
+- **判别变体有效** ✓：`gap_string_array_declarations_variant.f90`（新增，未改任何既有测试）——代理修法打
+  `6 6 6 4` 而 gfortran 是 `6 2 3 4`；该变体在 **HEAD 上根本编不过**（`no match for call to
+  '(f2c::fstrs_view)(int,int)'`）。
+- **意义**：第14+15轮合起来把 CHARACTER 数组的 ABI 形状模型**从"一个标量"扶正为"逐维形状"**，
+  且顺带纠了既有静默错值（`SIZE` 报元素长度）。这两轮是**同一更深根因的两次收敛**，方向一致。
+
+**⇒ 对红测试（任务#107）**：本条**已由 run 修掉**，不作红测试。
+
+### 观测口径更正（2026-10-10 01:08，用户质疑触发）
+
+**问题**：我汇报"`F2C_FAIL` 归零"又同时说"4 个文件未转出"，被问"无 F2C_FAIL 但依然有文件未转出？"
+
+**答案：两本不同的账，`F2C_FAIL` 不是转换进度表。**
+- `pipeline_failed.txt` = **转换器判定**（alforce 本次有无产出 `.cpp`）——**"未转出"的真值**，现 4 个。
+- `f2c_state.json` stem 状态 = **EDD 逐 stem 替换流程的状态机**。`F2C_FAIL` 是**瞬态**：每次重扫
+  `Marked N pipeline-failed files as F2C_FAIL`，紧接着 `--fix` 批处理把每个 stem 拉进修复子流程设为
+  **WIP**（`stem_keep_wip`："kept as WIP for re-verification"）。实测：01:03:47 标 4 个 F2C_FAIL，
+  同一秒 `json_file_module` 已 WIP、`json_value_module` 进 fix；01:08 读表 → **四个全 WIP、F2C_FAIL=0**。
+- ⇒ **快照里的 `F2C_FAIL` 计数只说明"此刻有没有 stem 停在终态"**，与"多少文件没转出"无关。
+
+**纪律**：汇报进度只许用 `Converted: N/M` 与 `pipeline_failed.txt` 的条数。
+**禁止**把 stem 状态机里的 `F2C_FAIL` 当进度指标（我先前把 "F2C_FAIL 0（终态）" 与 "Converted 55/59"
+并列，是会误导的表述，已更正）。同族教训：[[a-state-table-is-an-input-not-a-promise]]、
+[[symptom-count-hides-root-cause-count]]。
+
+### G2 [高｜流程契约违反] 转换阶段把 stem 翻成 `WIP` —— 阶段边界被抹掉
+
+**用户裁定的设计契约（2026-10-10，逐字）**：
+> F2C_FAIL 就不应该有翻成 WIP 的概念。每次都是全量 fortran 转 cpp，失败了就解决问题然后重新全量转。
+
+⇒ 转换阶段 = 全量转 → 失败就修 → **重新全量转**，闭环；`F2C_FAIL` 是其终态。**`WIP` 属于全量转成功
+之后的运行阶段，转换阶段不该产生它。**
+
+**违反点（已核实 ✓）**：`src/../scripts_v2/edd/modules/error_to_test_mods.py::stem_keep_wip` 是
+**共享** `fix_flow` 的最后一步：
+```python
+def stem_keep_wip(ctx):
+    """Keep the stem as WIP (fixed or retry) for re-verification next cycle."""
+    ctx.stem_status[ctx.key] = st.STATE_WIP     # ← 无条件翻 WIP
+```
+`fix_flow` 被**两条路径共用**：① F2C 修复（`edd_fix_f2c_failures` → `_run_fix`）；② 运行期逐 stem
+（`stem_apply_fail`）。WIP 对②是对的，对①是**契约违反**。
+
+**实测后果（01:03:47→01:08，016）**：
+```
+01:03:47  Marked 4 pipeline-failed files as F2C_FAIL          ← 转换阶段标 4 个 F2C_FAIL
+01:03:47  Stem src/json_file_module.F90 kept as WIP ...        ← 同一秒被 fix_flow 翻成 WIP
+01:03:47  Entrying fix sub-process — src/json_value_module ... (StemState.F2C_FAIL)
+01:08    读表: F2C_FAIL = 0, json_file_module/value_module/jf_test_02/34 全是 WIP 且**无 .cpp**
+```
+⇒ **`F2C_FAIL = 0` 在任何中间时刻都可能只是"失败 stem 被翻进了 WIP"**，与"转换完成、所有 .cpp 到位"
+无关。`edd_fix_f2c_failures` 的 docstring 自己写着这条契约：
+> A stem the fix did not convert is **put back to F2C_FAIL** … promoting an unconverted stem to WIP
+> would hand the EDD loop a consumer that will silently fall back to Fortran.
+
+**流程自证的证据**：`conversion repair: N of M stem(s) now have a .cpp, K left F2C_FAIL` 这行——
+该阶段**唯一的收尾日志**——从 17:55:14（首次 `16 stem(s) have no .cpp … entering the fix sub-process`）
+**至今 31 小时一次都没出现** ⇒ `edd_fix_f2c_failures` 的 while 循环**从未退出**，表被 `stem_keep_wip`
+持续污染，`restored = [k for k in failed if not _translated(ctx, k)]`（把未转出的放回 F2C_FAIL 的收尾块）
+**从未执行**。
+
+**修法方向（待功能窗口，不在本 run 内动手）**：让 F2C 路径不再落 `WIP` —— 二选一：
+① `stem_keep_wip` 条件化（`ctx.fail_status == F2C_FAIL` 时保持 `F2C_FAIL`）；
+② F2C 路径不复用共享 `fix_flow` 的收尾，改为"修完→重跑全量转→按 `_translated` 重标"。
+**判据**：转换阶段结束时，表里不应有任何非 `F2C_FAIL`/非终态的失败 stem；`F2C_FAIL=0` 必须蕴含
+`Converted == 总数`。
+
+**G2 更正（用户逐步收窄后，2026-10-10）**：**`F2C_FAIL` 本身是正当状态** —— 它属于**无 `--fix`** 的
+一次性转换：全量转一遍，失败文件记 `F2C_FAIL`（终态），流程停（缺 `.cpp` 后构建必挂）。用户的四句：
+> F2C_FAIL 就不应该有翻成 WIP 的概念…全量转，失败了就解决问题然后重新全量转。
+> F2c 阶段就没有状态表，只有两个状态，失败和 pass。
+> 运行期怎么会有 F2C_FAIL？跑到运行期了说明 f2c 阶段通过了。
+> 哦我明白了，不用 --fix 的情况下是会有 f2c_fail 的。
+
+⇒ **bug 不在 `F2C_FAIL`，在于 `--fix` 的转换修复循环产出了 `WIP`（一个运行期状态）。**
+不变量：`F2C_FAIL = 0` ⟺ `Converted == 总数`（有 `--fix` 时）。
+**未定性（待议，勿当结论）**：`decision.unconvertible_producers` 在运行期写 `F2C_FAIL`
+（"模块生产者等不到消费者、只能留 Fortran"），若"运行期不该有 F2C_FAIL"成立则是一处借用错名。
+
+**G2 定稿规格（用户 2026-10-10 六句收敛，逐字末句）**：
+> f2c 不需要任何状态，--fix 的结果必定是全 pass，无 --fix 的结果一次性给出哪些 stem 是 f2c_fail 即可。
+
+```
+F2C 阶段: 不维护过渡状态(无 WIP/DIFF/BUILD_FAIL/…)。
+  无 --fix : 一次全量转 → 未转出的 stem 全标 F2C_FAIL(一次性结果) → 停。
+  有 --fix : 全量转 → 未转出的抽 gap+TDD 修 → 重新全量转 → 重复到全部转出。
+  不变量  : 阶段结束时 —— 有 .cpp 的 stem 不带 F2C_FAIL;无 .cpp 的 stem 是 F2C_FAIL;
+            绝不出现 WIP(或任何运行期状态)。
+```
+**改点（已核实，均属共享 `fix_flow`，被 F2C 路径与运行期路径共用）**：
+- `error_to_test_mods.py:388` `et_check_extracted` 置 `WIP`
+- `error_to_test_mods.py:465` `stem_keep_wip` 置 `WIP`（无条件）
+- `f2c.py` 从不**清** `F2C_FAIL` ⇒ 转出的 stem 带陈旧 `F2C_FAIL`（`_translated` 的 docstring 自承），
+  须在收尾按 `_translated` 重算：有 .cpp → 清；无 .cpp → `F2C_FAIL`。
+**运行期路径（`fail_status != F2C_FAIL`）行为不变。**
+
+### G2 修复（subagent 实现，监督者独立复核 ✓，未提交）
+
+**改法**（最小，在既有结构上）：
+1. `error_to_test_mods.py` 新增 `_landing_status(ctx)`：`ctx.fail_status == F2C_FAIL` → `F2C_FAIL`，
+   否则 `WIP`。两个写 WIP 的站点（`et_check_extracted:388`、`stem_keep_wip:465`）改用它。
+2. `edd_mods.py::edd_fix_f2c_failures` 收尾：对循环触碰过的每个 stem，按 `_translated`（`.cpp` 存在性）
+   **重算**标记（转出→WIP、未转出→F2C_FAIL），仅在有变化时写表；`restored`/`n_fixed` 由同一 marks 导出。
+**判据落点**：`_landing_status` 键在 `ctx.fail_status`（相判别字段），**非名字/形状代理** ✓；一处集中
+"相 → 落点状态"规则，**无平行路线** ✓；运行期路径（`fail_status != F2C_FAIL`）逻辑不变 ✓。
+
+**独立复核**：
+- 新测试 `scripts_v2/tests/test_f2c_repair_never_leaves_a_runtime_state.py` 我复跑 **4 passed**；
+  flow/f2c/bisect/tdd/sweep 相关 **71 passed**（无回归）。
+- 测试**真鉴别** ✓：`_landing_run` 调**真的** `stem_keep_wip` 并记录它**写出**的状态（非"后续模块纠正后的
+  结果"）；覆盖两个 WIP 站点 + 终态不变量 + 运行期路径。修复前 `stem_keep_wip` 无条件写 WIP ⇒ 必红。
+
+**残留（subagent 自报 + 我确认，未修 —— 属不同群体/不同写入点）**：
+- **R1** `f2c.run` 的标记遍历跳过已 `PASS` 的键（`state not in (PASS, F2C_FAIL)`）⇒ 一个曾 PASS 的 stem
+  在 fix 触发的 reconvert 里 `.cpp` 消失后**永不被重标 F2C_FAIL**。同一不变量的**另一个洞**。
+- **R2** 收尾只重算 `failed`（进入循环时的 F2C_FAIL 快照）；若循环中 reconvert **新增**的 F2C_FAIL stem
+  不在快照里，本轮不被重算（下一轮会捡到）。低。
+
+**待用户拍板（判断点）**：subagent 把**已转出**的 stem 落成 **WIP**（"交回运行期待验"，与既有
+`test_f2c_fail_fix_loop`/`test_bisect_f2c_fail_sweep` 的断言一致）。严格按"f2c 不需要任何状态"可改为
+`TODO`（则须改那两个既有测试的 3 处断言）。**核心 bug（未转出→WIP）已修**；此为细化。
+
+## 暂停/待办（用户 2026-10-10 指示：先处理 run，这些以后再说）
+
+### P1 [待办｜流程通用能力] `.mod` 污染仓库根 —— 守卫对 gitignore 的产物是瞎的
+**真因（已按证据归因，非 tests 造成）**：fix/extraction 的 agent 在**仓库根**直接跑 `gfortran`
+（`scripts_v2/edd/agent.py:48 run_agent(..., cwd=root)`）验证参考程序/编译探针，编译器默认把 `.mod`
+写进进程 CWD=仓库根。证据：`find build_test_v2_* -name '*.mod'` = **0**（cmake 测试系统一个都没落，
+用 `Fortran_MODULE_DIRECTORY`）；20 个根 `.mod` 里 **14 个的 module 仓库里无任何源定义**（临时探针，
+源已删）。现累积 123 个。
+**为什么没人发现**：`scripts_v2/util/check_no_scratch_debris.py` **明确列了 `.mod`**（`BAD_SUFFIXES`）
+要抓，但它**只扫 git 未跟踪清单**，而 `*.mod` 在 `.gitignore:119` 被忽略 ⇒ git 不列 ⇒ **该规则从未生效**。
+**修法**：让守卫对 `BAD_SUFFIXES` **直接扫文件系统**（不只读 git 未跟踪清单）⇒ 被 gitignore 的构建
+残渣也会被抓住。次：`test_perf.py:150` 直调 gfortran 补 `-J`。清理：根目录 123 个 `.mod`（run 停后）。
+
+### P2 [观察｜流程代价] fixer 跑完不写报告 ⇒ 整轮白跑
+016/`gap_array_function_char_result_extent`：agent rc=0（05:16→05:39，**23 分钟**），但
+`[FAIL] report file missing: tdd_log/..._report.json` ⇒ 判失败重开。工作**既不提交也不留存**。
+流程行为正确（重试），代价真实。与 [[a-non-hook-clean-fix-silently-blocks-every-commit]] 同族。
+
+### P2b [缺陷｜重试非幂等] 报告缺失的重试**不清算 src/**，下一轮继承半成品编辑
+接 P2 复查：第 1 次尝试（05:16:20–05:39:20）退出后，它的 `src/` 改动**仍在盘上**。
+实测证据（本 run 第 2 次尝试进行中时采样）：
+- `src/passes/char_len.py` mtime **05:38:47** —— 落在第 1 次尝试窗口内、**早于第 2 次启动的 05:39:21**；
+- 未提交 diff `40 insertions(+), 9 deletions(-)`，内容与第 1 次日志自述的三处编辑逐字对应
+  （`:39/:42 set_current_unit`、`:82 def _scan_units`、`:102 _scan_return`）。
+
+⇒ **第 2 次尝试不是从干净树起步，而是接着前任未验证的编辑干。**
+`focus_loop` 重试路径与 `report.py` 内均无 `git checkout/restore/stash`（grep 零命中）——
+报告缺失只重开条目，不清算工作树。**当前重试语义非幂等。**
+危害：试错叠加（后继者无法区分"我的改动"与"前任残留"），且前任的半成品可能正是第 2 次
+失败/跑偏的诱因。修法方向（未实施，待裁定）：重试入口处对 `src/` 做一次工作树清算（回到
+attempt 起点），使每次尝试严格从同一基点出发。**注意**：这与"提交前失败要回滚 src/"是同一
+不变量的两条路径，需一并核对 EDD 的 clean-transaction 图（§EDD 循环 ⑥）。
+
+### P3 [流程缺陷｜空转] F2C 修复循环:归约对齐的是"症状"不是"成因",语料零推进
+016 allcpp --fix,三个 F2C_FAIL stem 之一 `json_value_module.F90` 的堵点是 **`unit 'CREATE'` 的
+`HirMemberAccess` 未类型化(H008)**。error-to-test 连续抽出三个案例,修复三次、各自 4 配置 PASS +
+全量回归绿 + 均提交:
+| 轮 | gap 案例 | 提交 |
+|---|---|---|
+| 1 | `gap_char_elem_substr_tbg`(json%add type-bound 泛型) | 65d7c4f4 |
+| 2 | `gap_use_rename_alias_in_contained_subroutine`(锚 jf_test_02.F90:165 的 json%add) | 7e70d25e |
+| 3 | `gap_generic_interface_transitive_use`(泛型接口 + 传递性 USE) | fedca89e |
+
+**每次重转后 `json_value_module.F90` 的失败原文逐字不变**(`unit 'CREATE' contains an untyped
+expression (HirMemberAccess)`,09:12 与 12:28 相同),计数**冻结 56/3 约 3h**,`json_value_module`
+已进入 attempt 2。**三个案例都不是 `CREATE` 单元** ⇒ 归约复现的是同一种**症状**(H008 未类型化),
+不是同一个**成因**。修的是症状的另一个实例,语料真堵点原封不动。
+
+代价:每轮 agent 1–1.8h + 回归 ~5min,**~4h 换零语料进展**,且可无限重抽。
+同族:[[symptom-count-hides-root-cause-count]]、[[fixing-the-reported-function-is-not-fixing-the-set-that-meets-the-shape]]。
+
+**修法方向(未实施,待裁定)**:
+- **A**:error-to-test 的成功判据从"同样报 H008"改为"以同一 `unit` 名 + 同一表达式种类 + 同一源码行失败";
+- **B**:F2C 修复循环加"语料层无进展"守卫——某轮无任何 stem 转出即停交人工(现按 attempt 预算继续重抽)。
+
+### P4 [流程缺陷｜性能] runner 自设内存墙尺寸算错 → 每次全量回归都白付一整遍构建
+**现象**:016 全量回归日志里 `build target f2c_<t>_cpp failed in the batch — re-running it alone`
+**单次回归内 4732 次、覆盖 1488/1493 个目标**(几乎每个测试),每个 ~4 次(每配置一次)。
+
+**误判**:初看像"到处 OOM"。**实测不是机器内存不足**(机器 57GB、MemAvailable 27.9GB)。
+
+**真因(journal 铁证)**:
+`systemd[2071]: run-p1440886-….scope: The kernel OOM killer killed some processes in this unit.
+                   …: Failed with result 'oom-kill'.` — 本 run 期间大量出现。
+机制:runner 给**每个配置**套了 `systemd-run --scope -p MemoryMax=…`
+(`runner.py:_mem_capped`),墙值 `_mem_budget_bytes()` = `0.8 × MemAvailable / 配置数`
+≈ 0.8×27.9G/4 = **5.6GB/配置**。构建在该墙内跑 `ninja -k 0 -j 24`(4 配置各 6 并行),
+**并行编译的聚合内存顶破 5.6GB → 内核 OOM killer 在 scope 内开枪 → scope `oom-kill` 失败**
+→ ninja 打印 `build stopped: interrupted by user`(`cmake_build.log:513`,批共 **4055 步**、死在第 **512** 步)
+→ 后面 ~1488 目标无产物 → 全判失败 → **逐个单独重跑**(jobs=1,峰值 ~380MB,轻松过墙)→ 成功。
+
+**证据链**:① `cmake_build.log` 里 **0** 个编译错误、**0** 个 `Killed`/`out of memory` 字样
+(grep 命中的两条 "error" 是 gap 测试名 `gap_h007_error_unit`);② `^FAILED:` 0 行;
+③ 批在第 512/4055 步被信号打断;④ journal 多次 `oom-kill`;⑤ 重跑 scope 峰值仅 ~380MB 且成功。
+
+**结论**:**不是"内存不足",是墙的尺寸与 `-j` 配比错**——`-j` 并行度高于墙允许的量,于是
+**每次全量回归都触发**、批被整段丢弃再逐个重建。后果:每次回归白付一整遍构建,回归从
+"缓存命中的 ~5min"变成 "40min+"。代码注释自称"A healthy build pays nothing … only its
+failures are re-run"——**该前提在 -j 与墙不匹配时不成立**。
+
+**修法方向(未实施,待裁定)**:① 调大墙(不再除以配置数 / 提高比例);② 调低 `-j` 使之装进墙;
+③ 重跑只针对真正失败目标。**待用户定。**
+
+### P5 [红测试产出｜实测校正] 三条草稿只有 2 条合格;B2「定义算子优先级」不是活缺陷
+按台账生成的三条红测试,跑 `test.py run <名>`(i4/gfortran)实测:
+
+| 案例 | Fortran 参考 | alforce | 判定 |
+|---|---|---|---|
+| `gap_rename_reexport_declared_name`(A1) | w=42 / w=7 ✓ | **CPP_BUILD_FAIL** | 合格 → 提交 `47ed6627` |
+| `gap_named_generic_same_as_specific`(C2) | foo(41)=42 ✓ | **CPP_BUILD_FAIL** | 合格 → 提交 `bea1824c` |
+| `gap_defined_operator_precedence`(B2) | A=303 / B=10203 ✓ | **PASS** | **不合格 → 删除** |
+
+**B2 结论**:alforce **已经正确处理**定义算子的优先级(比内建算子更松、左结合)——该案例
+alforce 输出与 Fortran 参考**逐字节相同**(diff PASS),并生成了 `.cpp`。故 B2 那条"当前
+alforce 把 `.join.` 当内建算子解析"的诊断**不是活缺陷**(或已修复,或原分析有误)。此案例
+按判据「alforce 必须失败」**不合法**,已从 `tests/` 移除,不入树。
+
+**Fortran 参考侧三例均本机实测通过**(`gfortran -std=f2018 -pedantic-errors`,2026-10-10)。

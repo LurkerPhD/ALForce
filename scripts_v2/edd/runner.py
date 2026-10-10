@@ -1610,8 +1610,9 @@ def _fingerprint(test: str, fc: str = 'gfortran', int8: bool = False) -> str:
 
     e2e tests fingerprint the generated artifact set (content md5) — an
     src/ change that does not alter a test's .cpp set makes re-running that
-    test redundant.  unit/codegen_check tests have no runnable artifacts and
-    stay conservatively tied to src/ mtime.
+    test redundant.  A pytest unit test fingerprints its .py file, and a
+    codegen_check test its .f source; both also carry the newest src/ mtime,
+    so a transpiler change misses the cache.
     """
     kind = classify_test(test)
     if kind == KIND_RUNTIME:
@@ -1619,7 +1620,14 @@ def _fingerprint(test: str, fc: str = 'gfortran', int8: bool = False) -> str:
         # verdict — a change to either must miss the cache.
         return _src_dependent_fingerprint(
             [runtime_test_file(test), RUNTIME_DIR / 'check.h'])
-    if kind in (*PYTEST_KINDS, KIND_CODEGEN_CHECK):
+    if kind in PYTEST_KINDS:
+        # A pytest test IS its .py file — the SAME resolver the loader
+        # compares against (_load_cached_unit).  Routing it through
+        # find_source() here (the Fortran-source resolver) stored an empty
+        # content hash ('|<mtime>'), which the loader's '<md5>|<mtime>'
+        # never matched: 0/146 unit hits, pytest re-run every invocation.
+        return _unit_fingerprint(test)
+    if kind == KIND_CODEGEN_CHECK:
         return _src_dependent_fingerprint(find_source(test))
     return _cpp_set_fingerprint(test, fc, int8)
 

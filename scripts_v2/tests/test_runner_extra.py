@@ -281,10 +281,9 @@ def test_custom_kind_classification():
     assert runner.classify_test('2int') == runner.KIND_E2E_SINGLE
 
 
-def test_save_results_only_persists_pass(tmp_path):
+def test_save_results_only_persists_pass(tmp_path, monkeypatch):
     """FAIL never produces a fingerprint — the cache holds only the last
     PASS; stale non-PASS entries are removed from the yaml."""
-    monkeypatch = __import__('pytest').MonkeyPatch()
     yp = tmp_path / '0_fingerprints.yaml'
     monkeypatch.setattr(runner, 'RESULTS_YAML', yp)
     monkeypatch.setattr(runner, '_fingerprint',

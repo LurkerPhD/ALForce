@@ -586,7 +586,23 @@ class ExprTypeResolutionPass(Pass):
     def _symbol(self, name: str) -> Optional[HirSymbol]:
         """Resolve *name* to its HirSymbol via the scoped symbol table.
 
-        Per-unit scope, then global scope, then the host-association chain.
+        The probe order is Fortran's own name-resolution order (F2018 19.3):
+        the unit's own scope, then the host-association chain innermost
+        first, then the module/global scope.  Host association OUTRANKS the
+        module scope, so a CONTAINS child's reference to a name its host
+        declares must never be captured by a same-named module-scope
+        entity: ``step``'s ``p`` is its host ``clone_walk``'s INTEGER, not
+        the module's ``type(json_value) :: p`` that a module-level ABSTRACT
+        INTERFACE left in the module scope — probing the module scope first
+        left the expression untyped -> H008
+        (gap_host_scope_shadowed_by_module_scope).
+
+        This is the order the symbol table itself uses
+        (``ScopedSymbolTable.lookup``), which is the authority for name
+        resolution; the one thing this accessor adds is that a COMMON
+        member's STORAGE type is accepted from the global scope, which
+        per-unit lookup excludes by design.
+
         USE-renamed aliases (``use m, only: n => long_name``) are unwrapped
         first — the alias itself is never a symbol.  Returns None for names
         that only exist in non-symbol authorities (external_module_use,
@@ -601,14 +617,16 @@ class ExprTypeResolutionPass(Pass):
             low = alias.lower()
         sym = gs.lookup_current(low)
         if sym is None:
-            # COMMON members live in the global scope (they are excluded from
-            # per-unit lookup by design — H007's scope-pollution guard) but
-            # their STORAGE type is a legitimate expression type.
-            sym = gs.lookup_global(low)
-        if sym is None:
             # Host association: a CONTAINS subprogram sees its host's local
-            # variables through the host's unit scope.
+            # variables through the host's unit scope — and its host's own
+            # host's, innermost host first.
             sym = self._lookup_in_hosts(low)
+        if sym is None:
+            # The module scope.  COMMON members live in the global scope
+            # (they are excluded from per-unit lookup by design — H007's
+            # scope-pollution guard) but their STORAGE type is a legitimate
+            # expression type.
+            sym = gs.lookup_global(low)
         return sym
 
     def _symbol_type(self, name: str) -> Optional[CppType]:

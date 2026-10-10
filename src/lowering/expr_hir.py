@@ -1152,19 +1152,69 @@ def _own_module_var_ref_for(name: str, own_module_vars: Optional[Dict],
     variables through host association; those are DEFINED under the
     Fortran-mangled symbol ``F2C_ABI_MODULE(mod, var)`` (see
     ``LowerToCppIRPass._lower_module_body``), so the reference must render
-    the same symbol.  A child-local declaration of the same name shadows the
-    module variable (``symbols.lookup_current`` resolves it first) and
-    returns None so the caller keeps the bare identifier.
+    the same symbol.  A name that RESOLVES elsewhere — the child's own
+    declaration, or a declaration of one of its host units — shadows the
+    module variable (Fortran name resolution, F2018 19.3: the host
+    association chain is searched before the module scope the name came
+    from) and returns None so the caller keeps the bare identifier.
 
     This is the single own-module authority shared by the expression path
     (``_own_module_var_ref``) and the array-extent path
     (``_mangle_extent_token``), so the two can never diverge on how a
     host-associated module variable is rendered in a dimension expression.
     """
-    own_mod = (own_module_vars or {}).get((name or "").lower())
-    if own_mod and (symbols is None or symbols.lookup_current(name) is None):
-        return CppVariableRef(name=(name or "").lower(), module_name=own_mod)
+    low = (name or "").lower()
+    own_mod = (own_module_vars or {}).get(low)
+    if own_mod and not _own_module_var_is_shadowed(low, own_mod, symbols):
+        return CppVariableRef(name=low, module_name=own_mod)
     return None
+
+
+def _own_module_var_is_shadowed(name: str, module: str,
+                               symbols: Optional[ScopedSymbolTable]) -> bool:
+    """Whether *name* resolves to a declaration other than *module*'s own.
+
+    The question is the symbol table's to answer, and it is asked exactly as
+    Fortran asks it (``ScopedSymbolTable.lookup``: the unit's own scope, then
+    the host-association chain innermost first, then the module/global
+    scope).  The module's OWN declaration of the variable is the fallback,
+    never the first candidate, so both of its registrations — the module's
+    unit scope and the global scope ModuleUsePass installs the same object
+    into — mean "this reference IS the module variable".
+
+    Everything else resolution reaches shadows it, with one exception: a
+    symbol that carries no declaration attribute is not a declaration and
+    cannot shadow (``_is_declared_entity`` — the same discriminator, in the
+    same order, as this file's sibling authority
+    ``_external_module_var_info_shadowed``).  A CONTAINS child's own scope
+    holding only a usage placeholder (``_annotate_unit_usage``'s minted
+    symbol) therefore still resolves to the host module's variable.
+
+    One invariant holds these identity comparisons together with the rest of
+    the file: every symbol here is reached through ``symbols.lookup``, the
+    resolution ``external_module_var_info`` also keys on (its callers
+    establish the symbol table's current unit first).  The scoped accessors
+    (``lookup_in_unit`` / ``lookup_global``) answer name-only questions and
+    are correct only because they are asked the same name ``lookup`` was; a
+    module's own key would be an identity, not this question.
+
+    Probing the child's own scope alone (the previous rule) missed the host
+    hop, so ``step``'s ``p`` — its host ``clone_walk``'s INTEGER — was
+    rendered as the module's ``F2C_ABI_MODULE(gap_shadow_mod, p)``, a
+    ``type(json_value)``, and the generated C++ did not compile
+    (gap_host_scope_shadowed_by_module_scope).  The same defect class as the
+    type-resolution pass's probe order, which is fixed in the same way there.
+    """
+    if symbols is None:
+        return False
+    resolved = symbols.lookup(name)
+    if resolved is None:
+        return False
+    if resolved is symbols.lookup_in_unit(module, name):
+        return False
+    if resolved is symbols.lookup_global(name):
+        return False
+    return _is_declared_entity(resolved)
 
 
 def _mangle_extent_token(token: str, external_module_use: Optional[Dict],

@@ -1128,6 +1128,19 @@ class HirFunctionCall(HirExpr):
     # (``src/hir/keyword_args.py``), which is what the generic matcher and the
     # lowering each consult.
     keyword_args: List[Any] = field(default_factory=list)
+    # Set by GenericInterfaceResolvePass when this reference SPELLS a generic
+    # interface that is visible to its unit, but at least one actual's type
+    # could not be determined — so the pass could neither match a specific nor
+    # prove none is applicable, and abstained.  The verdict rides on the node
+    # because it is that pass's own finding and the only honest record of it:
+    # a later consumer reading the visible-interface map itself would see the
+    # same name still in scope and mistake "abstained" for "never considered".
+    # The type authority (ExprTypeResolutionPass) reads the flag to leave such
+    # a reference untyped, so the H008 gate reports it — if the same name is
+    # ALSO a derived type, typing it as the structure constructor would be a
+    # wrong answer the gate cannot see (the reference denotes the generic,
+    # whose target this build cannot determine).
+    generic_undetermined: bool = False
 
 
 @dataclass

@@ -1071,9 +1071,49 @@ class ExprTypeResolutionPass(Pass):
             declares_other_procedures = any(
                 p.lower() != expr.name.lower() for p in iface)
             if declares_other_procedures:
-                return None
-            return CppFundamentalType(F2C_INTEGER_CTOR,
-                                      self._ctx.int_width)
+                # ... UNLESS the same name is also a DERIVED TYPE.  Fortran
+                # lets a generic interface carry the name of a derived type
+                # (F2018 19.3.4; ``interface t / module procedure make_t``),
+                # and the reference then has TWO readings.  The generic one is
+                # tried FIRST, by the pass that owns it:
+                # GenericInterfaceResolve rewrites the reference to the
+                # specific whenever the actuals select one, so a spelling
+                # still standing here means no specific was applicable — and
+                # for that reference the structure constructor IS the
+                # meaning (F2018 7.5.2: every derived type has a constructor
+                # named after it).  ``t(flag = 7)`` against ``type t; integer
+                # :: flag`` and ``interface t / module procedure make_t(x)``
+                # selects no specific by ``flag``, and gfortran builds the
+                # constructor (measured; the generic-first half is pinned by
+                # gap_derived_type_ctor_vs_generic_interface_variant).
+                #
+                # The derived-type definition is the authority for that
+                # reading — the SAME ``_is_struct_name`` the constructor
+                # branch below asks, and the same ``struct_types`` key the
+                # lowering's own constructor branch reads.  Refusing here
+                # instead left the constructor untyped and the H008 gate
+                # rejected the whole unit
+                # (gap_derived_type_ctor_vs_generic_interface, and 016
+                # json-fortran jf_test_34's ``json = json_core(...)``, where
+                # ``json_core`` is both the type and a generic interface).
+                #
+                # The premise is "the resolver REJECTED the generic reading",
+                # and only the resolver can say that.  Its
+                # ``generic_undetermined`` flag marks the contrary verdict: the
+                # name IS a visible generic, but an actual's type was not
+                # determinable, so the pass could not prove no specific
+                # applies — and for such a reference (``t(a = 1 + 0)``, whose
+                # expression actual gfortran binds to the generic) the
+                # constructor is NOT the meaning.  A flag-less reference in
+                # this branch is the opposite: the generic was never a
+                # candidate (the corpus shape, where it is not visible through
+                # the USE chain though the name-keyed map still lists it).
+                if not (self._is_struct_name(expr.name.lower())
+                        and not expr.generic_undetermined):
+                    return None
+            else:
+                return CppFundamentalType(F2C_INTEGER_CTOR,
+                                          self._ctx.int_width)
         # A derived-type constructor call (``type(point) :: p = point(1,2)``)
         # has no callee signature; struct_defs is the authority.
         t = self._symbol_type(expr.name)

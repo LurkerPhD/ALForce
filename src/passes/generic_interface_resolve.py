@@ -363,6 +363,18 @@ class GenericInterfaceResolvePass(Pass):
 
         arg_types = self._get_arg_types(call, type_cache, int_width, real_width,
                                         unit_name)
+        if arg_types is None:
+            # At least one actual's type is not determinable here, so this
+            # pass can neither match a specific nor prove none is applicable.
+            # Record the abstention on the node (see
+            # ``HirFunctionCall.generic_undetermined``): a reference that is
+            # ALSO a derived type must not be taken for the structure
+            # constructor on the strength of "still spelled as the generic",
+            # because that verdict would be this pass's abstention read as a
+            # rejection.
+            if isinstance(call, HirFunctionCall):
+                call.generic_undetermined = True
+            return
         if not arg_types:
             return
 

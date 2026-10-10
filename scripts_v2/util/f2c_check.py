@@ -8,9 +8,16 @@ source:
 
     C CHECK: NOT F2C_ABI_PROC(gap_testbd)   # pattern must NOT appear
     C CHECK: HAS _f2c_blockdata_init        # pattern must appear
+    C CHECK: COUNT 2 #if defined(_OPENMP)   # pattern must appear exactly twice
 
 Assertions are matched against the generated ``<name>.cpp`` and ``<name>.h``.
 Exit 0 on success, 1 on any failed assertion.
+
+``COUNT n`` states how many times a pattern must appear.  It is the verb for a
+verdict that is a NUMBER, not a presence: a paired ``#if``/``#endif`` (2 each),
+a table written once and not flattened (512 assignments), an escaped quote that
+must occur exactly once.  HAS/NOT cannot express those — ``HAS`` is satisfied by
+any nonzero count, ``NOT`` by zero — so a count-shaped defect would pass both.
 
 An assertion may name the configurations it is written for, in brackets:
 
@@ -96,12 +103,14 @@ def main() -> int:
     for src in args.src:
         for lineno, line in enumerate(
                 Path(src).read_text(errors="replace").splitlines(), 1):
-            m = re.search(r"CHECK(?:\[([A-Za-z0-9_ ]+)\])?:\s*((?:NOT|HAS)\s+)?(.+)",
-                          line)
+            m = re.search(
+                r"CHECK(?:\[([A-Za-z0-9_ ]+)\])?:\s*"
+                r"((?:NOT|HAS)\s+|COUNT\s+(\d+)\s+)?(.+)", line)
             if not m:
                 continue
             only = (m.group(1) or "").upper().split()
-            prefix = (m.group(2) or "").strip().upper()
+            verb = (m.group(2) or "").strip().upper()
+            count = int(m.group(3)) if m.group(3) else None
             unknown = [q for q in only if q not in KNOWN_QUALS]
             if unknown:
                 print(f"FAIL: {src}:{lineno}: unknown CHECK qualifier "
@@ -111,7 +120,11 @@ def main() -> int:
             all_lines.append(True)
             if not _applies(set(only), args.int8, fc):
                 continue
-            checks.append((prefix == "NOT", m.group(3).strip()))
+            # A bare ``CHECK: pat`` means HAS -- it always has, and many
+            # existing sources are written that way.  Dropping it here would
+            # turn a real assertion into a silent no-op.
+            verb = "COUNT" if verb.startswith("COUNT") else (verb or "HAS")
+            checks.append((verb, count, m.group(4).strip()))
     if not all_lines:
         print(f"FAIL: no CHECK assertions found in {' '.join(args.src)}")
         return 1
@@ -139,13 +152,16 @@ def main() -> int:
                 text += f.read_text(errors="replace")
 
     failed = False
-    for neg, pat in checks:
-        found = pat in text
-        if neg and found:
+    for verb, count, pat in checks:
+        n = text.count(pat)
+        if verb == "NOT" and n:
             print(f"FAIL: expected NOT present, but found: {pat}")
             failed = True
-        elif not neg and not found:
+        elif verb == "HAS" and not n:
             print(f"FAIL: expected present, but missing: {pat}")
+            failed = True
+        elif verb == "COUNT" and n != count:
+            print(f"FAIL: expected {count} occurrence(s), found {n}: {pat}")
             failed = True
     if failed:
         return 1

@@ -1,0 +1,5 @@
+# params_mod.f90 (module) and user_sub.f90 (consumer) are both converted so
+# the cross-FILE module PARAMETER reference reproduces: user_sub.cpp emits a
+# bare `nbase` which params_mod.h never exports -> compile error.
+params_mod.f90
+user_sub.f90

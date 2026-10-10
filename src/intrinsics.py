@@ -124,27 +124,55 @@ INTEGER_RETURNING_INTRINSICS = frozenset({
 })
 
 # ── Intrinsics whose result is a CHARACTER string object ──────────
-# The CHARACTER-valued generics whose result the pipeline emits as a string
-# OBJECT — the fact ``ExprTypeResolutionPass`` needs to type the CALL node.
-# It has to: an intrinsic's result type is a semantic fact, and a call whose
-# result is DISCARDED is still an ACTUAL argument — where a GENERIC
-# type-bound reference is resolved by its actuals' types (F2018 15.5.2.4).
-# An untyped actual can never be proven to match a dummy (``_params_match``
-# reads None as "cannot prove equal"), so the generic found no candidate and
-# the whole reference stayed untyped -> H008
-# (gap_intrinsic_char_actual: ``o%emit(trim(buf))``).
+# The CHARACTER-valued generics, mapped to the LEN the standard fixes for
+# their result.  This is the fact ``ExprTypeResolutionPass`` needs to type the
+# CALL node.  It has to: an intrinsic's result type is a semantic fact, and a
+# call whose result is DISCARDED is still an ACTUAL argument — where a GENERIC
+# type-bound reference is resolved by its actuals' types (F2018 15.5.2.4).  An
+# untyped actual can never be proven to match a dummy (``_params_match`` reads
+# None as "cannot prove equal"), so the generic found no candidate and the
+# whole reference stayed untyped -> H008
+# (gap_char_actual_intrinsic: ``call json%add(inp, 'bspace',
+# achar(8,kind=json_CK))``, where the ACHAR actual is what tells
+# ``json_value_add_string`` from ``_add_real``).
 #
 # Keys are UPPER CASE Fortran names (铁律 6c) — never the resolved C++
-# runtime name.  A SET rather than a name->class map because the class is
-# the only thing the set is about: the answer the consumer needs is
-# ``CppStringType`` (a CHARACTER dummy accepts an actual of ANY length — the
-# rule in ``src/hir/type_identity.py``, which is also why the standard
-# forbids two specifics of one generic from differing merely in LEN), and a
-# map whose values only ever held "CHARACTER" would advertise a class
-# authority nothing reads.
+# runtime name, which this table is the authority FOR and which may change.
 #
-#   TRIM STRING              (16.9.196) -> CHARACTER(k)
-#   ADJUSTL/ADJUSTR STRING   (16.9.12/16.9.14) -> CHARACTER(k,LEN=n)
+# The value is the LEN, and the CLASS is the table itself: everything named
+# here is CHARACTER.  That is all a matcher needs — a CHARACTER dummy accepts
+# an actual of ANY length (the rule in ``src/hir/type_identity.py``, which is
+# also why the standard forbids two specifics of one generic from differing
+# merely in LEN) — while the LENGTH is what the call path needs, because the
+# ABI passes it as a hidden slot after every CHARACTER argument:
+# ``call_abi_classifier._get_char_len`` reads this type, and the 0 a
+# length-less type answers is not "unknown" to that reader — 0 is what it
+# hands the callee, which then builds a ZERO-LENGTH view (measured: every
+# ACHAR actual arrived empty, gap_char_actual_intrinsic).
+#
+# ``None`` is a LEN the standard states as an EXPRESSION over the arguments
+# (REPEAT's ``NCOPIES*LEN(STRING)``, TRIM's ``LEN_TRIM(STRING)``): the CLASS
+# is still answered — it is not in question — and the LEN is left to the
+# emitted call, which computes it and, where the width has to be a
+# compile-time constant, to the consumer that reads it from the runtime value
+# (``_wrap_char_star_temp``'s unknown-length branch).  Reading such an entry
+# as 0 would claim a statically known EMPTY result.
+#
+#   TRIM STRING              (16.9.196)          -> CHARACTER(k)
+#   ADJUSTL/ADJUSTR STRING   (16.9.12/16.9.14)   -> CHARACTER(k,LEN=n)
+#   CHAR/ACHAR I             (16.9.42/16.9.8)    -> CHARACTER(k,LEN=1)
+#   REPEAT STRING, NCOPIES   (16.9.163)          -> CHARACTER(k,LEN=n*NCOPIES)
+#
+# CHAR/ACHAR belong here even though ``FORTRAN_INTRINSIC_TO_C`` emits them as
+# a scalar ``static_cast<char>``: LEN=1 is a fact about the VALUE, and the
+# call path needs it for exactly the reason above — the emitted char is a
+# one-character CHARACTER, and the wrapper turns it into the ``fstring<1>``
+# the callee's hidden length then describes (``_wrap_char_star_temp``'s
+# ``char_len > 0`` branch).  Leaving them out is what made the ACHAR actual
+# arrive with length 0.  REPEAT is here for the same reason and one more: it
+# used to be a name in ``INTRINSIC_NAMES`` with NO runtime mapping at all,
+# marked intrinsic to the H008 gate while lowering emitted the bare,
+# non-existent ``repeat(...)`` — it now maps to ``f2c::repeat``.
 #
 # NOT ``INTEGER_RETURNING_INTRINSICS``, and this is worth recording because
 # the name invites the reuse: that set exists to answer a DIFFERENT question
@@ -154,21 +182,7 @@ INTEGER_RETURNING_INTRINSICS = frozenset({
 # rule would type AINT as an integer at the default width: a wrong answer
 # rather than an absent one.  An INTEGER-valued family needs its own
 # authority (one that owns the KIND selector, since the width is part of the
-# identity the generic matcher compares), which is why this rule starts with
-# the string family the failing case is about.
-#
-# The set is exactly the string-object-returning members of the family:
-# CHAR/ACHAR/REPEAT are CHARACTER-valued per the standard too (16.9.42 /
-# 16.9.8 / 16.9.163) but are NOT listed, because membership here claims the
-# emitted result is a string OBJECT and ``FORTRAN_INTRINSIC_TO_C`` gives
-# CHAR/ACHAR a scalar ``static_cast<char>`` while REPEAT has no mapping at
-# all.  Their standard result type is not in question; the REPRESENTATION
-# the rest of the pipeline gives them is, and an entry here orders that
-# representation.  Overstating it is worse than the H008 that names the gap:
-# the call-argument classifier reads the type
-# (``call_abi_classifier._is_character_expr`` falls back to ``cpp_type``)
-# and wraps the actual as a string, emitting ``static_cast<char>(i).data()``
-# — uncompilable C++.
+# identity the generic matcher compares).
 #
 # A generic intrinsic whose result kind follows its ARGUMENTS (SQRT, ABS,
 # NINT, ...) is NOT modelled: its answer needs the arguments' kinds — the
@@ -176,11 +190,14 @@ INTEGER_RETURNING_INTRINSICS = frozenset({
 # — and a flat entry that merely agreed with today's tests would be a proxy
 # for that rule rather than the rule.  A name absent here leaves the node
 # untyped, which is what H008 exempts an intrinsic call for.
-CHARACTER_RESULT_INTRINSICS = frozenset({
-    "TRIM",     # f2c::trim
-    "ADJUSTL",  # f2c::adjustl
-    "ADJUSTR",  # f2c::adjstr
-})
+CHARACTER_RESULT_INTRINSICS: dict = {
+    "TRIM":    None,  # f2c::trim     — LEN_TRIM(STRING)
+    "ADJUSTL": None,  # f2c::adjustl  — LEN(STRING)
+    "ADJUSTR": None,  # f2c::adjstr   — LEN(STRING)
+    "CHAR":    1,     # static_cast<char> — LEN=1
+    "ACHAR":   1,     # static_cast<char> — LEN=1
+    "REPEAT":  None,  # f2c::repeat   — NCOPIES*LEN(STRING)
+}
 
 ELEMENTAL_ARRAY_IMPLIED_DO = frozenset({
     "DABS", "SQRT", "DSQRT",
@@ -320,6 +337,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "IACHAR": "f2c::ichar<f2c_i{w}>",
     "CHAR":   "static_cast<char>",
     "ACHAR":  "static_cast<char>",
+    "REPEAT": "f2c::repeat",
     "LNBLNK": "f2c::lnblnk<f2c_i{w}>",
     "DACOS":  "std::acos",
     "DASIN":  "std::asin",
@@ -729,9 +747,17 @@ def dominant_type_key(cpp_types: Any) -> str | None:
 #   - Character intrinsics handled inline by the codegen expression layer
 #   - Runtime-handled subroutines (IDATE, ITIME)
 # All names in UPPER CASE.
+#
+# A name belongs in the inline list only while the expression layer handles it
+# WITHOUT a runtime mapping.  REPEAT is not one any more: it has a runtime
+# implementation (``f2c::repeat``) and so reaches this set through
+# ``FORTRAN_INTRINSIC_TO_C`` like every other mapped intrinsic.  It used to be
+# listed here with no mapping at all, which is what marked it ``is_intrinsic``
+# to the H008 gate while lowering emitted the bare name ``repeat(...)`` — a
+# call that does not exist.
 INTRINSIC_NAMES: frozenset = frozenset().union(
     FORTRAN_INTRINSIC_TO_C.keys(),
-    {"TRIM", "LEN_TRIM", "SCAN", "VERIFY", "REPEAT", "IDATE", "ITIME", "ETIME",
+    {"TRIM", "LEN_TRIM", "SCAN", "VERIFY", "IDATE", "ITIME", "ETIME",
      "DATE", "TIME", "CPU_TIME", "GETENV", "KIND", "SELECTED_INT_KIND",
      "SELECTED_REAL_KIND", "SELECTED_CHAR_KIND",
      "RANDOM_NUMBER", "DATE_AND_TIME", "GETARG", "FLUSH", "FORTRAN_FLUSH"},

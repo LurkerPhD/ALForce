@@ -3024,6 +3024,44 @@ inline std::string trim(const fstring<N>& s) {
 
 
 
+// ── REPEAT (STRING, NCOPIES) (F2018 16.9.163) ──
+// The result is a CHARACTER whose length is NCOPIES*LEN(STRING) — a
+// runtime length, so the result is the dynamic string.  It was a NAME with
+// no implementation at all (``repeat("ab", 2)`` did not compile), which is
+// how the missing representation showed up; the intrinsic exists for
+// every runtime string type, exactly like ``trim`` above.
+//
+// NCOPIES <= 0 gives a zero-length result, which this returns directly:
+// the loop below would otherwise be correct but build the string one
+// character at a time for nothing.
+inline std::string repeat(const std::string& s, f2c_i4 ncopies) {
+    std::string result;
+    if (ncopies <= 0) return result;
+    result.reserve(s.size() * static_cast<size_t>(ncopies));
+    for (f2c_i4 i = 0; i < ncopies; ++i) result += s;
+    return result;
+}
+
+inline std::string repeat(const fstring_view& s, f2c_i4 ncopies) {
+    return repeat(std::string(s.data(), s.len()), ncopies);
+}
+
+template<size_t N>
+inline std::string repeat(const fstring<N>& s, f2c_i4 ncopies) {
+    return repeat(std::string(s.data(), s.len()), ncopies);
+}
+
+inline std::string repeat(const fstring_dyn& s, f2c_i4 ncopies) {
+    return repeat(std::string(s.data(), s.size()), ncopies);
+}
+
+// Deferred-length CHARACTER ALLOCATABLE (the scalar ABI descriptor — the same
+// receiver ``trim`` above takes).  ``size()`` is the allocated length.
+inline std::string repeat(const fortran_char& s, f2c_i4 ncopies) {
+    return repeat(std::string(s.data(), s.size()), ncopies);
+}
+
+
 // ── substr_proxy: the definitions that need a complete string type ──
 // The proxy is defined before every string class it wraps, so anything that
 // names one of those types in its BODY must be defined here, after them.

@@ -1199,33 +1199,55 @@ class ExprTypeResolutionPass(Pass):
 
     def _character_intrinsic_type(self, expr: HirFunctionCall
                                   ) -> Optional[CppType]:
-        """Result type of a string-valued generic intrinsic, or ``None``.
+        """Result type of a CHARACTER-valued generic intrinsic, or ``None``.
 
-        Membership in ``intrinsics.CHARACTER_RESULT_INTRINSICS`` is the
-        authority.  The class is the whole answer a matcher needs: a
-        CHARACTER dummy accepts an actual of ANY length (the rule in
-        ``src/hir/type_identity`` — also why the standard forbids two
-        specifics of one generic from differing merely in LEN).  So this
-        returns the class and models no length, exactly as the pass' ``//``
-        result carries length 0.
+        ``intrinsics.CHARACTER_RESULT_INTRINSICS`` is the authority:
+        membership answers the CLASS (everything in it is CHARACTER), and the
+        entry's value is the LEN the standard fixes for that member.  The
+        class is what a matcher needs — a CHARACTER dummy accepts an actual of
+        ANY length (the rule in ``src/hir/type_identity``, also why the
+        standard forbids two specifics of one generic from differing merely in
+        LEN) — and the LEN is what the CALL path needs, because the ABI passes
+        a CHARACTER argument's length as a hidden slot the callee builds its
+        view from (``call_abi_classifier._get_char_len`` reads this type): a
+        length of 0 there is what handed every ACHAR actual to its callee
+        empty (gap_char_actual_intrinsic).
 
-        The length is deliberately NOT derived from the argument: only the
-        runtime call ``f2c::trim`` etc. knows the trimmed length, and the
-        emitted call fixes its own result type.  ``cpp_type`` answers the
-        semantic TYPE question here (module docstring §3.3/§3.7), and a
-        length this pass cannot know would be the kind of guess the H008 plan
-        exists to forbid.
+        An entry recorded as ``None`` is a LEN the standard states as an
+        EXPRESSION over the arguments (REPEAT: ``NCOPIES*LEN(STRING)``, TRIM:
+        ``LEN_TRIM(STRING)``).  This pass does not evaluate it — the emitted
+        call computes the length, and the one consumer that needs a
+        compile-time width reads the runtime length instead when the width is
+        0 (``_wrap_char_star_temp``'s unknown-length branch).  Length 0 is
+        that "not statically known" answer, the same one every other
+        non-constant-length CHARACTER expression gets (``//``, a substring, a
+        function result) — and the pass' ``//`` result carries it too.
 
-        Naming no intrinsic here is the point: which names are string-valued
-        for this purpose is a fact about the intrinsic, so it lives in the
-        table (铁律 6c), and a family member whose result the pipeline
-        REPRESENTS otherwise is that table's decision to record — not a
-        branch to add back here.
+        Every entry's result above is a SCALAR, so this declines a call with
+        an ARRAY argument instead of answering it: the elemental members
+        (CHAR/ACHAR, F2018 16.9.8/16.9.42) have an array result there, whose
+        type is the ARRAY family's question (``_array_intrinsic_type``) — a
+        flat scalar LEN would type it as one character, a wrong answer rather
+        than an absent one (measured: the generic dispatcher then picked the
+        scalar specific and emitted ``f2c::fstring<1>(static_cast<char>({65,
+        66}))``).  ``None`` leaves it to the H008 gate, which names the gap.
+
+        Naming no intrinsic here is the point: which names are CHARACTER
+        values, and how long their results are, are facts about the intrinsic,
+        so they live in the table (铁律 6c) — not in a branch here.
         """
         from src.intrinsics import CHARACTER_RESULT_INTRINSICS
-        if (expr.name or "").upper() in CHARACTER_RESULT_INTRINSICS:
-            return CppStringType(length=0)
-        return None
+        name = (expr.name or "").upper()
+        if name not in CHARACTER_RESULT_INTRINSICS:
+            return None
+        for _a in (expr.args or []):
+            _arg = getattr(_a, 'expr', None)
+            if _arg is None:
+                continue
+            if isinstance(self._resolve(_arg), CppArrayType):
+                return None
+        length = CHARACTER_RESULT_INTRINSICS[name]
+        return CppStringType(length=length if length is not None else 0)
 
     def _reduction_intrinsic_type(self, expr: HirFunctionCall) -> Optional[CppType]:
         """Result type of a generic REDUCTION intrinsic (MAX/MIN), or None.

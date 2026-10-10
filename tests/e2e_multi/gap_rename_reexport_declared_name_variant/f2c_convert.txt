@@ -1,0 +1,10 @@
+# gap_rename_reexport_declared_name_variant
+#
+# All four files are converted.  v2, v3 and vmain live in their OWN
+# translation units, so v3's `use gap_reexp_var_m2` (and vmain's
+# `use gap_reexp_var_m3`) take ModuleUsePass's CROSS-FILE branch.  The
+# declaring spelling `v` is two renames away from the reference site's `x`.
+v1.f90
+v2.f90
+v3.f90
+vmain.f90

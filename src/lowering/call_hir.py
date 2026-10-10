@@ -29,7 +29,8 @@ from src.hir.nodes import (
 from src.hir.bindings import bound_target
 from src.hir.keyword_args import associate_actuals
 from src.lowering.expr_hir import (lower_expr, LowerContext, resolve_rename,
-                                   module_proc_owner, _type_bound_binding,
+                                   module_proc_owner, bind_c_symbol,
+                                   _type_bound_binding,
                                    _is_array_value_expr,
                                    _array_value_descriptor)
 from src.abi.call_lowering import wrap_call_arg
@@ -619,14 +620,15 @@ def _build_call_expr(name: str, call_args: List[CppExpression],
     """Build the call expression with the correct ABI call wrapper."""
     gs = ctx.global_symbols
     callee_sym = gs.get(name)
-    # ── INTERFACE-declared procedure (abstract interface, BIND(C)) ──
-    # Declared in this file's INTERFACE block; its linker symbol is the bare
-    # C name (BIND(C, NAME='openblas_set_num_threads') →
-    # openblas_set_num_threads) and its arguments use the C ABI (VALUE by
-    # value, pointers raw) — no Fortran f2c_arg wrapping / F2C_ABI_PROC
-    # mangling (MYSTRAN SET_BLAS_THREADS OPENBLAS_SET_NUM_THREADS_C).
-    if name in (ctx.interface_map or {}):
-        c_name = (ctx.bind_c_interface_names or {}).get(name, name)
+    # ── BIND(C) interface procedure → bare C symbol ──
+    # ``bind_c_symbol`` is the single authority for this ABI decision (see
+    # expr_hir): the INTERFACE block's BIND(C) declaration, never
+    # ``interface_map`` — that map is the generic-name → specifics relation,
+    # and reading it here called a NAMED generic that shares its only
+    # specific's name (``interface foo / module procedure foo``) as a bare C
+    # symbol (MYSTRAN SET_BLAS_THREADS OPENBLAS_SET_NUM_THREADS_C).
+    c_name = bind_c_symbol(name, ctx)
+    if c_name is not None:
         return CppFunctionCall(name=c_name, args=call_args)
     if not gs.is_procedure(name) and (
             gs.is_dummy_param(name)
@@ -752,14 +754,10 @@ def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]
 
     name = resolve_rename(stmt.name.lower(), ctx)
 
-    # ── INTERFACE-declared procedure (abstract interface, BIND(C)) ──
-    # Declared in this file's INTERFACE block; its linker symbol is the bare
-    # C name (BIND(C, NAME='openblas_set_num_threads') →
-    # openblas_set_num_threads) and its arguments use the C ABI (VALUE by
-    # value, pointers raw) — no Fortran f2c_arg wrapping / F2C_ABI_PROC
-    # mangling (MYSTRAN SET_BLAS_THREADS OPENBLAS_SET_NUM_THREADS_C).
-    if name in (ctx.interface_map or {}):
-        c_name = (ctx.bind_c_interface_names or {}).get(name, name)
+    # ── BIND(C) interface procedure → bare C symbol ──
+    # Same authority as the expression path above — ``bind_c_symbol``.
+    c_name = bind_c_symbol(name, ctx)
+    if c_name is not None:
         bare_args = []
         for a in getattr(stmt, 'args', []):
             inner = getattr(a, 'expr', a)

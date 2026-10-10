@@ -267,8 +267,11 @@ class LowerContext:
     external_module_use: Dict[Tuple[str, str], Dict[str, Any]] = \
         field(default_factory=dict)
 
-    # ── INTERFACE-declared procedures (TypeDeclPass output) ──
-    interface_map: Dict[str, Any] = field(default_factory=dict)
+    # ── BIND(C) interface procedures (TypeDeclPass output) ──
+    # The authority for "this reference is a bare C symbol": the INTERFACE
+    # block's BIND(C) declaration.  Deliberately NOT the pass's
+    # ``interface_map`` (generic name → specifics), which answers a different
+    # question and must not stand in for the lowering ABI choice.
     bind_c_interface_names: Dict[str, str] = field(default_factory=dict)
 
     # ── Per-unit implicit typing map (ImplicitResolverPass output) ──
@@ -622,6 +625,29 @@ def _lower_literal(expr: HirLiteral,
     return CppLiteral(value=str(value))
 
 
+
+
+def bind_c_symbol(name: str, ctx: LowerContext) -> Optional[str]:
+    """The bare C symbol a BIND(C) interface procedure is called through.
+
+    A procedure declared in an INTERFACE block with BIND(C) is called with
+    the C ABI: the linker symbol is the C name
+    (``BIND(C, NAME='time')`` → ``time``) and the actuals are passed raw —
+    no Fortran ``f2c_arg`` wrapping and no ``F2C_ABI_PROC`` /
+    ``F2C_ABI_MODULE`` mangling (MYSTRAN UNIX_TIME.f03 C_TIME →
+    ``time(nullptr)``).  Returns ``None`` when *name* is not a BIND(C)
+    interface procedure, i.e. when the ordinary Fortran ABI applies.
+
+    The authority is the block's own BIND(C) declaration
+    (``ctx.bind_c_interface_names``, the field ForwardDeclsPass reads to emit
+    the exact C prototype).  It is deliberately NOT ``ctx.interface_map``:
+    that map answers "which specifics does this generic name dispatch to?",
+    and reading it as an ABI question called every NAMED generic that shares
+    its only specific's name (``interface foo / module procedure foo`` —
+    legal Fortran) as a bare C function, referencing a symbol nothing
+    declares.
+    """
+    return (ctx.bind_c_interface_names or {}).get(name)
 
 
 def module_proc_owner(name: str, ctx: LowerContext) -> str:
@@ -5146,13 +5172,11 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
         ret_target_name: For CHARACTER*(*) return functions, the LHS variable
                          name whose buffer+length are passed as hidden args.
     """
-    # ── INTERFACE-declared procedure (abstract interface, BIND(C)) ──
-    # Declared in this file's INTERFACE block; its linker symbol is the bare
-    # C name (BIND(C, NAME='time') → time) and its arguments use the C ABI
-    # (VALUE by value, pointers raw) — no Fortran f2c_arg wrapping (MYSTRAN
-    # UNIX_TIME.f03 C_TIME).
-    if name in (ctx.interface_map or {}):
-        c_name = (ctx.bind_c_interface_names or {}).get(name, name)
+    # ── BIND(C) interface procedure → bare C symbol ──
+    # ``bind_c_symbol`` is the single authority for this ABI decision (an
+    # interposed INTERFACE-declared procedure, not a generic — see there).
+    c_name = bind_c_symbol(name, ctx)
+    if c_name is not None:
         bare = []
         for a in raw_args:
             inner = getattr(a, 'expr', a)

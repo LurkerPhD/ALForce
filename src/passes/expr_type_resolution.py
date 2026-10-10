@@ -577,6 +577,32 @@ class ExprTypeResolutionPass(Pass):
                 # Member-chain slice ``o%items(1:3)`` — the sliced name is a
                 # member of the target's struct, not a variable.
                 return self._member_slice_type(expr)
+            if expr.indices:
+                # ``v(i)(1:n)`` — the base name carries SUBSCRIPTS, so the
+                # reference selects ONE element and the range is a substring
+                # OF THAT ELEMENT.  Its type is therefore the array's ELEMENT
+                # type — the same "semantically scalar" answer ``a(i)`` gets —
+                # never the whole array's type.  The name's own type is the
+                # ARRAY, and answering with it typed a CHARACTER substring as
+                # an assumed-shape CHARACTER array: the generic dispatch it
+                # discriminates (``select_generic_target``) then matched the
+                # ARRAY specific instead of the SCALAR one gfortran picks
+                # (gap_char_elem_substr_tbg), and the call was refused for a
+                # descriptor this lowering only builds from a whole array.
+                # The lowering reads the same subscripts off the same field
+                # to decide scalar-vs-slice (``_lower_substring_ref``: a
+                # CHARACTER array WITH indices is a scalar ``substr``), so
+                # the dispatch this reference gets and the form it is
+                # lowered to are answered from one fact.
+                #
+                # A reference with NO subscripts keeps the name's own type,
+                # which is what the standard gives it: ``s(1:3)`` on a scalar
+                # CHARACTER is a substring (a scalar), while ``a(lo:hi)`` on
+                # an array is a SECTION — an array, not its element (F2018
+                # 15.5.2.4 p2: rank is part of the type).  Re-typing every
+                # substring reference as the element would answer the section
+                # wrongly.
+                return self._array_element_type(expr.name)
             return self._symbol_type(expr.name)
         if isinstance(expr, HirBinaryOp):
             return self._binary_type(expr)

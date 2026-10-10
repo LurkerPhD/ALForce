@@ -1,0 +1,16 @@
+# A bare EXTERNAL name that collides with a module procedure of the same name.
+#
+# LAPACK ships two sources defining SISNAN -- SRC/sisnan.f (plain external)
+# and SRC/la_xisnan.F90 (module procedure).  A caller with no USE must
+# resolve the CALL and the INCLUDE to the SAME spelling, or it names a
+# symbol no header it includes declares (288 error lines in the all-C++
+# build, the largest single class).  The collision is between two procedure
+# NAMES, not two paths, so the sources are flat; the order below is the
+# order the pipeline sees them.
+#
+# The assertions live in usenan.f (the caller), because that is the unit
+# whose call and include must agree.
+sisnan.f
+la_constants.f90
+la_xisnan.F90
+usenan.f

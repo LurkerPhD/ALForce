@@ -129,20 +129,6 @@ def char_array_runtime_elem_len(cpp_type: Any) -> bool:
     return is_runtime_len_char_array(cpp_type) or is_deferred_char_array(cpp_type)
 
 
-def is_char_array_dummy(cpp_type: Any) -> bool:
-    """True when *cpp_type* is an ARRAY whose ELEMENTS are CHARACTERs.
-
-    Every such dummy — flat, assumed-size or assumed-shape, fixed or runtime
-    element length — is bound as ``f2c::fstrs_view``, so the predicate is what
-    says "this dummy goes through the CHARACTER-array route" (the caller's
-    hidden element-length value, the callee's binding, and the rank>1 refusal
-    all ask it).
-    """
-    from src.cpp_ir.cpp_types import CppArrayType, CppStringType
-    return (isinstance(cpp_type, CppArrayType)
-            and isinstance(cpp_type.element_type, CppStringType))
-
-
 def is_assumed_shape_char_array(cpp_type: Any) -> bool:
     """True when *cpp_type* is an ASSUMED-SHAPE array DUMMY of CHARACTERs.
 
@@ -592,10 +578,11 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
         # scalars stay CHARACTERs, so the descriptor's element type is the
         # zero-length marker ``f2c::fstring<0>`` while the real element
         # length travels in the hidden ABI slot.  ``f2c::as_char_array``
-        # rebuilds the (buffer, element-length, ELEMENT COUNT) triple the
-        # view needs, so a descriptor-shaped dummy reads ``s(i)`` for its
-        # element and SIZE(s) for its extent with no special case in the
-        # body.  The flat shapes keep binding the buffer directly.
+        # rebuilds the (buffer, element-length, SHAPE) triple the view needs,
+        # so a descriptor-shaped dummy reads ``s(i)`` for its element and
+        # ``SIZE(s[, dim])`` off the very dim entries the descriptor carried,
+        # with no special case in the body.  The flat shapes keep binding the
+        # buffer directly, with the shape from the callee's own declaration.
         _elem_type = getattr(p.type, 'element_type', None)
         if isinstance(p.type, CppArrayType) and _elem_type is not None:
             if is_assumed_shape_char_array(p.type):
@@ -610,23 +597,35 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
                     f"static_cast<size_t>({hidden_len_safe_name(safe_pname)}));")
                 continue
             _ty = fstrs_view_type_name()
-            # The ELEMENT COUNT is the dummy's own declared extent.  A flat
-            # CHARACTER array dummy (``CHARACTER(LEN=*) :: S(4)``) is handed
-            # the caller's buffer, so the shape is not in the ABI at all —
-            # it is in the CALLEE's declaration, which is exactly where
-            # ``SIZE(s)`` reads it from.  Omitting it let the view's count
-            # default to 1 while ``SIZE`` fell back to ``capacity()`` (the
-            # element LENGTH), so ``character(len=3) :: v(4)`` reported 3
-            # where gfortran reports 4.  A rank-2+ dummy takes the descriptor
-            # branch above; an assumed-size dummy's placeholder extent (1) is
-            # never read, because ``SIZE`` is illegal on it.
-            _extents = getattr(p.type, 'extents', None) or ["1"]
-            _count = _extents[0] if len(_extents) == 1 else "1"
+            # The SHAPE is the dummy's own declared extents, one per
+            # dimension.  A flat CHARACTER array dummy (``CHARACTER(LEN=*) ::
+            # S(2,4)``) is handed the caller's buffer, so the shape is not in
+            # the ABI at all — it is in the CALLEE's declaration, which is
+            # exactly where ``SIZE`` reads it from.  Omitting it let the view's
+            # count default to 1 while ``SIZE`` fell back to ``capacity()``
+            # (the element LENGTH), so ``character(len=3) :: v(4)`` reported 3
+            # where gfortran reports 4.  Emitting one number for a rank>1
+            # dummy is not enough either: ``SIZE(s)`` is the PRODUCT of the
+            # extents (F2018 16.9.168) while ``SIZE(s, dim)`` is the dim-th
+            # one, so the view is given the extents themselves and derives the
+            # product.  An assumed-size dummy's placeholder extent is never
+            # read: ``SIZE(s)`` is illegal on it (gfortran: "The upper bound in
+            # the last dimension must appear in the reference to the assumed
+            # size array") and ``SIZE(s, dim)`` only ever asks a dimension
+            # that was declared.
+            _extents = [str(e) for e in (getattr(p.type, 'extents', None) or ["1"])]
+            # Each extent is cast at the emission site: the runtime view stores
+            # extents as ``ptrdiff_t`` (the element count must not narrow, and
+            # an extent expression is a Fortran INTEGER of ANY kind), so a
+            # narrow braced-init element would otherwise be a list-
+            # initialization narrowing conversion.
+            _dims = ("{" + ", ".join(
+                f"static_cast<ptrdiff_t>({e})" for e in _extents) + "}")
             deref_lines.append(
                 f"{_ty} {safe_pname}"
                 f"(static_cast<char*>({vname}), "
                 f"{hidden_len_safe_name(safe_pname)}, "
-                f"static_cast<size_t>({_count}));")
+                f"{_dims});")
             continue
         # A deferred-length ALLOCATABLE/POINTER CHARACTER scalar dummy is the
         # DESCRIPTOR object itself, not a view over a caller buffer: the

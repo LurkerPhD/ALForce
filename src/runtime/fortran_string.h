@@ -997,24 +997,32 @@ private:
 // and therefore folds.  The two are not interchangeable and are deliberately
 // not merged.
 //
-// ── Two numbers, and they are not the same one ──
-// An array dummy has an ELEMENT LENGTH and an ELEMENT COUNT, and this type
+// ── The SHAPE is per dimension, and it is not the element length ──
+// A CHARACTER array dummy has an ELEMENT LENGTH and a SHAPE, and this type
 // carries both because the Fortran ABI delivers them through different
 // channels:
 //
 //   element LENGTH  the hidden string-length argument after the data
 //                   pointer — ``LEN(s)``, and what every element view is
 //                   built with.  ``len()`` / ``size()`` / ``capacity()``.
-//   element COUNT   the shape, which only an assumed-shape / explicit-shape
-//                   dummy has at all — ``SIZE(s)``.  ``extent()``.
+//   element SHAPE   one EXTENT PER DIMENSION, as the dummy's own
+//                   declaration wrote it — the array's property, never one
+//                   element's.  ``extent(dim)`` / ``count()``, which is what
+//                   ``SIZE(s)`` and ``SIZE(s, dim)`` ask.
 //
 // The old binding carried only the first, and answered BOTH questions with
 // it: ``SIZE(s)`` read ``capacity()`` — the element length — so a
 // ``CHARACTER(3) :: s(4)`` dummy reported 3 where gfortran reports 4, and
 // there was no ``extent()`` member at all, so the shape-based array
-// intrinsics (``array_like_rank1``) did not even compile.  Both are the same
-// defect: a shape that is a property of the ARRAY, not of one element, was
-// being read off the element.
+// intrinsics (``array_like_rank1``) did not even compile.  A single element
+// COUNT then replaced it, which answers ``SIZE(s)`` but not ``SIZE(s, dim)``:
+// the count is the PRODUCT of the extents (F2018 16.9.168), so asking one
+// dimension would report the total for every dimension — measured 6 and 6
+// where gfortran gives 2 and 3 for a rank-2 dummy, which is why a rank>1
+// dummy was refused outright rather than answered with a wrong number.  The
+// shape therefore lives as one extent per dimension, and ``count()`` DERIVES
+// the total from those extents instead of being a second number kept beside
+// them.
 // Trait: a CHARACTER-typed operand (fstring<N> / fstring_view / a section
 // proxy) — the shapes a whole-element assignment accepts.  Declared here, just
 // above its users, because substr_proxy and fstring<N> are already defined.
@@ -1027,9 +1035,27 @@ inline constexpr bool is_fstring_like_v = is_fstring_like<T>::value;
 
 class fstrs_view {
 public:
-    fstrs_view() : _p(nullptr), _elem(0), _count(0) {}
-    fstrs_view(char* p, size_t elem, size_t count = 1)
-        : _p(p), _elem(elem), _count(count) {}
+    // Fortran's maximum array rank (F2018 5.4.5.2: RANK shall not exceed 15).
+    static constexpr int MAX_RANK = 15;
+
+    fstrs_view() : _p(nullptr), _elem(0), _ndim(0) {}
+    // The rank-1 shape, which is what a flat CHARACTER array dummy's
+    // declaration states and what the call sites already pass on.
+    fstrs_view(char* p, size_t elem, ptrdiff_t count = 1)
+        : _p(p), _elem(elem), _ndim(0) {
+        ptrdiff_t one = count;
+        _set_dims(&one, 1);
+    }
+    // A rank-N shape, spelled the way the Fortran declaration wrote it —
+    // ``f2c::fstrs_view m(buf, len, {2, 4})``.
+    fstrs_view(char* p, size_t elem, std::initializer_list<ptrdiff_t> dims)
+        : fstrs_view(p, elem, dims.begin(), static_cast<int>(dims.size())) {}
+    // The same, for a shape only known at run time — a descriptor's dim
+    // entries (``as_char_array`` below) cannot be spelled as a braced list.
+    fstrs_view(char* p, size_t elem, const ptrdiff_t* dims, int ndim)
+        : _p(p), _elem(elem), _ndim(0) {
+        _set_dims(dims, ndim);
+    }
 
     char* data() const { return _p; }
     // The element length: the value the hidden string-length argument
@@ -1038,19 +1064,40 @@ public:
     size_t len() const { return _elem; }
     size_t capacity() const { return _elem; }
 
-    // The element COUNT — the array's own extent, which the shape-based
-    // array intrinsics ask for (``array_like_rank1`` requires data() +
-    // capacity() + extent()).  ``extent()`` is what ``f2c::size`` reads, so
-    // it must be the COUNT; ``capacity()`` above stays the ELEMENT LENGTH,
+    // The SHAPE — one extent per dimension, 1-based (``extent(dim)`` is the
+    // spelling ``f2c::size`` and ``array_like_rank1`` ask for, zero-based on
+    // the dimension).  ``count()`` is Fortran's DIM-less ``SIZE``: the
+    // PRODUCT of the extents (F2018 16.9.168), derived here so it can never
+    // disagree with them.  ``capacity()`` above stays the ELEMENT LENGTH,
     // because that is what every existing call site means by it (the hidden
     // ABI length argument — see the class comment).
-    size_t extent(int /*dim*/) const { return _count; }
-    size_t count() const { return _count; }
+    size_t extent(int dim) const {
+        return (dim >= 0 && dim < _ndim) ? static_cast<size_t>(_dims[dim]) : 0;
+    }
+    size_t count() const {
+        size_t n = 1;
+        for (int k = 0; k < _ndim; ++k) n *= static_cast<size_t>(_dims[k]);
+        return n;
+    }
 
     // The Fortran element JCARD(i) — 1-based, mutable, so ``jcard(i) = word``
-    // and ``jcard(i)(1:6)`` both work through the returned view.
+    // and ``jcard(i)(1:6)`` both work through the returned view.  The
+    // iteration order is Fortran's: the FIRST subscript varies fastest, so
+    // the element offset is the column-major one the declaring side used.
     fstring_view operator()(int i) const {
         return fstring_view(_p + static_cast<size_t>(i - 1) * _elem, _elem);
+    }
+    template<typename... I,
+             std::enable_if_t<(sizeof...(I) >= 2), int> = 0>
+    fstring_view operator()(I... idx) const {
+        ptrdiff_t is[] = {static_cast<ptrdiff_t>(idx)...};
+        constexpr int n = static_cast<int>(sizeof...(I));
+        size_t off = 0;
+        for (int d = n - 1; d >= 0; --d) {
+            off = off * static_cast<size_t>(_dims[d])
+                + static_cast<size_t>(is[d] - 1);
+        }
+        return fstring_view(_p + off * _elem, _elem);
     }
 
     // A section of elements — the Fortran ``X(1:N) = 'ab'``, which assigns the
@@ -1129,9 +1176,27 @@ public:
     bool operator<(const X& x) const { return fstring_view(*this) < x; }
 
 private:
+    // Record the shape, one extent per dimension.  The extents are the
+    // array's OWN, so a zero extent stays zero — ``SIZE`` of a
+    // ``CHARACTER(3) :: v(0)`` dummy is 0 in Fortran, and every other array
+    // type in the runtime answers ``extent()`` from the dim entry it was
+    // given (``arr``, ``fortran_array``).  A NEGATIVE entry is not a shape
+    // any declaration states, so it is held at 0 rather than allowed to
+    // poison the product; a rank past the standard's limit, or a shape the
+    // caller did not state (``ndim == 0``), leaves the view rank-1 with one
+    // element — never a guessed walk over an unknown shape.
+    void _set_dims(const ptrdiff_t* dims, int ndim) {
+        if (ndim < 1) { _dims[0] = 1; _ndim = 1; return; }
+        if (ndim > MAX_RANK) ndim = MAX_RANK;
+        for (int k = 0; k < ndim; ++k)
+            _dims[k] = dims[k] > 0 ? dims[k] : 0;
+        _ndim = ndim;
+    }
+
     char* _p;
     size_t _elem;
-    size_t _count;
+    int _ndim;
+    ptrdiff_t _dims[MAX_RANK];
 };
 
 // ── binding an fstrs_view over a native-Fortran CHARACTER descriptor ──
@@ -1153,23 +1218,24 @@ private:
 // fresh slot — which is why this helper takes it as an argument instead of
 // reading it off the descriptor.)
 //
-// The shape lives in the descriptor's dim extents, so the element COUNT is
-// their product — every dimension, not just the first: a rank-2 dummy's
-// ``SIZE(s)`` is the whole array.  The element LENGTH stays the ABI's.  The
-// count is also recorded INTO the descriptor's element size, because a
-// runtime-length CHARACTER element is exactly what that field means (see
-// ``set_elem_len``); a descriptor left at ``sizeof(fstring<0>)`` would tell a
-// native callee to stride one byte per element.
+// The SHAPE lives in the descriptor's dim entries, so it is handed on one
+// extent PER DIMENSION — ``SIZE(s)`` is their product and ``SIZE(s, dim)``
+// the dim-th one, both read off the same entry the descriptor declared.  The
+// element LENGTH stays the ABI's.  The length is also recorded INTO the
+// descriptor's element size, because a runtime-length CHARACTER element is
+// exactly what that field means (see ``set_elem_len``); a descriptor left at
+// ``sizeof(fstring<0>)`` would tell a native callee to stride one byte per
+// element.
 template <int Rank>
 inline fstrs_view as_char_array(fortran_array<fstring<0>, Rank>& d,
                                 size_t elem) {
-    size_t n = 1;
-    for (int k = 0; k < Rank; ++k) n *= static_cast<size_t>(d.extent(k));
+    ptrdiff_t extents[Rank > 0 ? Rank : 1];
+    for (int k = 0; k < Rank; ++k) extents[k] = static_cast<ptrdiff_t>(d.extent(k));
     d.set_elem_len(elem);
     // The buffer is the descriptor's own base pointer — not ``d.base()[0]``,
     // whose element type carries no width and whose expression is not even
     // well-formed for a wider element.
-    return fstrs_view(reinterpret_cast<char*>(d.base()), elem, n);
+    return fstrs_view(reinterpret_cast<char*>(d.base()), elem, extents, Rank);
 }
 
 // The element-array pointer of a CHARACTER array's contiguous buffer.
@@ -2384,14 +2450,15 @@ template<typename R = f2c_i4>
 inline R len(const fstrs_view& s) {
     return static_cast<R>(s.capacity());
 }
-// SIZE of that same view is the ELEMENT COUNT — the array's extent, which
-// the descriptor it was bound over carries.  It needs its own overload
-// because the shape-based ``size`` in array_intrinsics_v2.h answers DIM-less
-// SIZE from ``capacity()``, which for this type is the element LENGTH: that
-// is right for every container whose capacity IS its element count (arr,
-// farrs_view, ...) and wrong exactly here, where the two are different
-// numbers.  Measured before this overload existed: ``SIZE(s)`` printed 5 for
-// a ``CHARACTER(5) :: v(3)`` dummy where gfortran prints 3.
+// SIZE of that same view is its SHAPE — one extent per dimension, which the
+// dummy's own declaration (or the descriptor it was bound over) stated.  It
+// needs its own overload because the shape-based ``size`` in
+// array_intrinsics_v2.h answers DIM-less SIZE from ``capacity()``, which for
+// this type is the element LENGTH: that is right for every container whose
+// capacity IS its element count (arr, farrs_view, ...) and wrong exactly
+// here, where the two are different numbers.  Measured before this overload
+// existed: ``SIZE(s)`` printed 5 for a ``CHARACTER(5) :: v(3)`` dummy where
+// gfortran prints 3.
 template<typename R = f2c_i4>
 inline R size(const fstrs_view& s, int dim = 0) {
     return dim > 0 ? static_cast<R>(s.extent(dim - 1))

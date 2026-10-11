@@ -296,6 +296,25 @@ public:
         for (ptrdiff_t i = 0; i < n; ++i) *_elem_ptr(i) = src[i];
     }
 
+    // The same whole-array fill from an operand that is ITSELF a descriptor (a
+    // module ALLOCATABLE array, or a local one — declared as this type): it has
+    // no ``data()``/``capacity()``, so it is materialized through ``to_arr()``
+    // in column-major order, exactly like the ``operator=`` overload below.
+    // ``module_arr = local_arr``, ``module_arr = module_arr2`` and
+    // ``g = h`` between two module arrays are the statements this covers.
+    //
+    // This TAKES THE SOURCE'S SHAPE, as every allocatable intrinsic assignment
+    // does: the previous version wrote ``min(target, source)`` elements and
+    // left the target's shape alone, so an unallocated target (whose ``size()``
+    // is 1 with a null base) wrote through a null pointer — a crash where the
+    // statement used to be a loud build error.
+    template <typename A,
+              typename std::enable_if_t<_has_to_arr<std::decay_t<A>>::value
+                  && !_is_arr_operand<std::decay_t<A>>::value, int> = 0>
+    void fill(const A& v) {
+        _assign_arr(v.to_arr());
+    }
+
     // Whole-array assignment from an ARRAY CONSTRUCTOR: ``bgrid = (/2,3,1/)``
     // lowers to ``bgrid.fill({2, 3, 1})``.  Element-wise in the target's own
     // storage order, the same rule the scalar and array-operand fills above
@@ -343,6 +362,96 @@ public:
         return *this;
     }
 
+    // ── Whole-array assignment, mirroring f2c::arr's operator family ──
+    // A LOCAL ALLOCATABLE/POINTER array is declared as THIS descriptor (see
+    // CppArrayType.owning_descriptor), so the whole-array statements a
+    // program writes on it — ``a = 0`` (broadcast), ``a = (/1,2,3/)``
+    // (constructor), ``a = b`` / ``a = b + c`` (array operand) — land here
+    // and must spell exactly what they spell on the ``f2c::arr`` the same
+    // source produced before.  That is the same requirement the section
+    // overloads above already meet, and the same reason: one Fortran
+    // statement must lower to one C++ statement whichever container the
+    // declaration selected (a body-local ALLOCATABLE versus a module one,
+    // which was always this type).
+    //
+    // Element addressing is the descriptor's own (``_elem_ptr``:
+    // data + flat*span, in column-major flat order), i.e. the order
+    // ``f2c::arr``'s storage-order loops use, so the pairing a whole-array
+    // copy produces is identical.
+
+    // Scalar assignment — broadcast to every element (``a = 0``).  Constrained
+    // away from array-shaped operands, which bind the to_arr() overload below
+    // (the same split f2c::arr makes).
+    template <typename U = T,
+              typename std::enable_if_t<!_has_to_arr<std::decay_t<U>>::value, int> = 0>
+    fortran_array& operator=(const U& val) {
+        ptrdiff_t n = size();
+        for (ptrdiff_t i = 0; i < n; ++i) *_elem_ptr(i) = static_cast<T>(val);
+        return *this;
+    }
+
+    // Whole-array assignment from an ARRAY CONSTRUCTOR — the mirror of
+    // ``fill(std::initializer_list)`` above, for the ``=`` spelling.  A
+    // rank-1 ALLOCATABLE whose shape differs from the constructor's is
+    // REALLOCATED (F2018 10.2.1.3 intrinsic assignment: an allocated
+    // allocatable variable takes the expression's shape), which is what
+    // ``f2c::arr``'s initializer-list assignment does and what a native
+    // compiler does — ``allocate(a(11)); a = (/1,2,3,4,5/); print*, a``
+    // prints FIVE values, not eleven.
+    fortran_array& operator=(std::initializer_list<T> il) {
+        ptrdiff_t isz = static_cast<ptrdiff_t>(il.size());
+        if (Rank == 1 && size() != isz) resize(isz);
+        ptrdiff_t n = size();
+        ptrdiff_t k = 0;
+        for (const T& v : il) {
+            if (k >= n) break;
+            *_elem_ptr(k++) = v;
+        }
+        return *this;
+    }
+
+    // Whole-array assignment from an ARRAY OPERAND (an ``f2c::arr``, a
+    // section, an array-valued intrinsic result, or another descriptor):
+    // materialize the operand in column-major order and take its shape,
+    // exactly as the intrinsic assignment of an allocatable variable does.
+    // ``to_arr()`` is what makes a section view (which has no data())
+    // acceptable here.
+    //
+    // ``fortran_array`` itself is handled by the copy assignment above, which
+    // is more specialized and therefore preferred; this template covers every
+    // OTHER array-shaped operand.
+    template <typename A,
+              typename std::enable_if_t<_has_to_arr<std::decay_t<A>>::value
+                  && !std::is_same_v<std::decay_t<A>, fortran_array>, int> = 0>
+    fortran_array& operator=(const A& other) {
+        _assign_arr(other.to_arr());
+        return *this;
+    }
+
+    // Copy assignment for a DESCRIPTOR source.  The compiler-generated one
+    // would be a memberwise copy of the descriptor FIELDS — i.e. the two
+    // objects would share one buffer, so ``b = a`` then ``a = 0`` would
+    // change ``b`` and a later DEALLOCATE would free the same block twice.
+    // Fortran says otherwise: assignment to an allocatable variable is
+    // INTRINSIC assignment — the target takes the source's shape and its
+    // element VALUES, with independent storage (F2018 10.2.1.3).  So this is
+    // a deep copy, and it reallocates when the shape differs or the target is
+    // unallocated.  (A module ALLOCATABLE array never reached here before:
+    // its ``g = h`` lowered to ``.fill(h)``, which had no descriptor overload
+    // — a build error.  ``fill`` takes the same route now.)
+    fortran_array& operator=(const fortran_array& other) {
+        if (this == &other) return *this;
+        if (!other._data_ptr()) {
+            // An unallocated source leaves the target unallocated.
+            deallocate();
+            return *this;
+        }
+        _realloc_like(other);
+        ptrdiff_t n = size();
+        for (ptrdiff_t i = 0; i < n; ++i) *_elem_ptr(i) = *other._elem_ptr(i);
+        return *this;
+    }
+
     // ── Whole-array materialization into a contiguous f2c::arr ──
     // Bridge from the descriptor mirror into the unified array type for
     // array EXPRESSIONS (e.g. unary ``-a`` → ``-a.to_arr()``, mirror of
@@ -370,7 +479,7 @@ public:
             extents[k] = target.extent(k);
             lbs[k] = 1;
         }
-        *this = from_contiguous(target.data(), extents, lbs);
+        _rebind_from(from_contiguous(target.data(), extents, lbs));
     }
     template <int N>
     void bind_to(T (&target)[N]) {
@@ -378,7 +487,7 @@ public:
                       "flat C array bind_to only defined for rank-1 targets");
         ptrdiff_t extents[Rank] = {N};
         ptrdiff_t lbs[Rank] = {1};
-        *this = from_contiguous(target, extents, lbs);
+        _rebind_from(from_contiguous(target, extents, lbs));
     }
     // Any array-shaped target that carries its own extent (an
     // ``f2c::farrs`` module array — a class, so it neither is an
@@ -396,7 +505,7 @@ public:
             extents[k] = target.extent(k);
             lbs[k] = 1;
         }
-        *this = from_contiguous(target.data(), extents, lbs);
+        _rebind_from(from_contiguous(target.data(), extents, lbs));
     }
 
     arr<T, Rank> to_arr() const {
@@ -484,6 +593,30 @@ public:
             for (int k = 0; k < R; ++k)
                 n *= (_end[k] - _start[k]) / _step[k] + 1;
             return n;
+        }
+
+        // Flat (0-based, column-major) element access — the same member
+        // ``f2c::arr``'s section proxies expose, and for the same reason: the
+        // I/O path classifies an operand as array-shaped by ``size()`` +
+        // ``flat_elem()`` (write.h ``has_size_and_bracket``), so without it a
+        // ``print *, a(i, :)`` on a descriptor section wrote NOTHING where the
+        // ``f2c::arr`` section wrote every element (the same
+        // mirror-the-interface rule the element and section accessors follow).
+        // The flat index decomposes over the section's own extents, dim 0
+        // fastest, exactly the order ``_each`` walks, so the two cannot
+        // disagree about which element index ``i`` names.
+        T& flat_elem(int i) const {
+            ptrdiff_t rem = i;
+            ptrdiff_t off = _base_off;
+            for (int k = 0; k < R; ++k) {
+                int d = _dim[k];
+                ptrdiff_t cnt = (_end[k] - _start[k]) / _step[k] + 1;
+                ptrdiff_t rel = rem % cnt;
+                rem /= cnt;
+                off += (_start[k] + rel * _step[k]
+                        - _arr->_lbound(d)) * _arr->_stride_elems(d);
+            }
+            return *_arr->_elem_ptr(off);
         }
 
         // Column-major element-wise traversal (innermost dim varies fastest),
@@ -612,8 +745,16 @@ public:
                 // derived-type element whose native span differs (e.g. 440
                 // vs 296) must copy, addressed byte-wise by _each below.
                 if (contig && _arr->_elem_span() == (ptrdiff_t)sizeof(T)) {
+                    // 1-based, like the ``_each`` fallback below: ``to_arr()``
+                    // has ONE contract — a 1-based owning arr in column-major
+                    // order — and every consumer reads it that way (the
+                    // slice-to-slice assignment walks ``av(n)`` from 1, the
+                    // arithmetic kernels read ``data()``/``capacity()``).  This
+                    // fast path used to hand back ``lbs = _start``, so the two
+                    // paths DISAGREED on the lower bound of the very same
+                    // value: ``c(2:3) = a(2:3)`` then copied ``a(1:2)``.
                     std::array<int, R> lbs;
-                    for (int k = 0; k < R; ++k) lbs[k] = _start[k];
+                    for (int k = 0; k < R; ++k) lbs[k] = 1;
                     return arr<T, R>(_arr->_elem_ptr(first), dims, lbs);
                 }
             }
@@ -1064,7 +1205,146 @@ public:
     int extent(int dim) const { return static_cast<int>(_extent(dim)); }
     int lbound(int dim) const { return static_cast<int>(_lbound(dim)); }
 
+    // ── Row / column sections, mirroring f2c::arr's spelling ────────
+    // ``a(i, :)`` on a 2-D array lowers to ``a.row(i)`` (and a partial
+    // section to ``a.row(i, tag)``), the same member ``f2c::arr`` provides.
+    // A 2-D ALLOCATABLE local is declared as THIS descriptor now, so the
+    // spelling must exist here too — the same "one Fortran statement, one C++
+    // statement" rule the element accessor and the section accessor already
+    // follow.  The bound resolution is the descriptor's OWN (lbound/extent
+    // per dimension), never ``f2c::arr``'s, so a non-1 lower bound set by
+    // ALLOCATE resolves correctly.
+    //
+    // The returned proxies are ``f2c::arr``'s (``row_proxy``/``col_proxy``
+    // for the whole row/column, ``range_proxy`` for a partial section): they
+    // are views over a contiguous run of elements, which is exactly what a
+    // row or column of a column-major array is, and they keep the readable
+    // and writable interface the statement needs.
+    template<int M = Rank, std::enable_if_t<M == 2, int> = 0>
+    typename arr<T, Rank>::row_proxy row(int i) {
+        return typename arr<T, Rank>::row_proxy(base() + (i - _lbound(0)), (int)_extent(0),
+                         (int)_extent(1));
+    }
+    template<int M = Rank, std::enable_if_t<M == 2, int> = 0>
+    typename arr<T, Rank>::col_proxy col(int j) {
+        return typename arr<T, Rank>::col_proxy(base() + (j - _lbound(1)) * _extent(0),
+                         (int)_extent(0));
+    }
+    // Partial row/column section: ``a(i, lo:hi)`` / ``a(lo:hi, j)``.  Shared
+    // by the range and open-bound-tag entry points so the two cannot disagree
+    // about where the section starts or how many elements it spans.
+    typename arr<T, Rank>::range_proxy _row_section(int i, int lo, int hi, int st) {
+        return typename arr<T, Rank>::range_proxy(base() + (i - _lbound(0))
+                               + (lo - _lbound(1)) * _extent(0),
+                           (int)_extent(0) * st, (hi - lo) / st + 1);
+    }
+    typename arr<T, Rank>::range_proxy _col_section(int j, int lo, int hi, int st) {
+        return typename arr<T, Rank>::range_proxy(base() + (j - _lbound(1)) * _extent(0)
+                               + (lo - _lbound(0)),
+                           st, (hi - lo) / st + 1);
+    }
+    void _bound_of(const range& r, int, int& lo, int& hi) const {
+        lo = r.start; hi = r.end;
+    }
+    void _bound_of(all_bound, int dim, int& lo, int& hi) const {
+        lo = (int)_lbound(dim); hi = (int)(_lbound(dim) + _extent(dim) - 1);
+    }
+    void _bound_of(upto_bound t, int dim, int& lo, int& hi) const {
+        lo = (int)_lbound(dim); hi = t.hi;
+    }
+    void _bound_of(from_bound t, int dim, int& lo, int& hi) const {
+        lo = t.lo; hi = (int)(_lbound(dim) + _extent(dim) - 1);
+    }
+    template<int M = Rank, std::enable_if_t<M == 2, int> = 0>
+    typename arr<T, Rank>::range_proxy row(int i, range r) {
+        int lo, hi; _bound_of(r, 1, lo, hi);
+        return _row_section(i, lo, hi, r.step);
+    }
+    template<int M = Rank, typename Tag,
+             std::enable_if_t<M == 2
+                              && _is_open_tag<std::decay_t<Tag>>::value, int> = 0>
+    typename arr<T, Rank>::range_proxy row(int i, Tag t) {
+        int lo, hi; _bound_of(t, 1, lo, hi);
+        return _row_section(i, lo, hi, 1);
+    }
+    template<int M = Rank, std::enable_if_t<M == 2, int> = 0>
+    typename arr<T, Rank>::range_proxy col(int j, range r) {
+        int lo, hi; _bound_of(r, 0, lo, hi);
+        return _col_section(j, lo, hi, r.step);
+    }
+    template<int M = Rank, typename Tag,
+             std::enable_if_t<M == 2
+                              && _is_open_tag<std::decay_t<Tag>>::value, int> = 0>
+    typename arr<T, Rank>::range_proxy col(int j, Tag t) {
+        int lo, hi; _bound_of(t, 0, lo, hi);
+        return _col_section(j, lo, hi, 1);
+    }
+
 private:
+
+    // REBIND this descriptor to *src*'s storage — the descriptor fields are
+    // copied wholesale, so afterwards the two denote the same buffer.  This is
+    // Fortran POINTER ASSOCIATION (``p => target``), NOT assignment: the
+    // pointer is made to refer to the target, no element is copied, and the
+    // target keeps ownership.  ``bind_to`` is the only user, which is why the
+    // operation has a NAME: a copy-assignment operator spells ``=``, and ``=``
+    // between two descriptors is intrinsic assignment (deep copy, below).
+    // Collapsing the two was a real defect — ``p => t; p(2) = 99`` stopped
+    // reaching ``t``.
+    void _rebind_from(const fortran_array& src) {
+#ifdef F2C_ABI_IFORT
+        base_addr = src.base_addr;
+        elem_len = src.elem_len;
+        _reserved0 = src._reserved0;
+        _flags = src._flags;
+        _rank = src._rank;
+        _type = src._type;
+#else
+        data = src.data;
+        offset = src.offset;
+        dtype = src.dtype;
+        span = src.span;
+#endif
+        for (int k = 0; k < Rank; ++k) dim[k] = src.dim[k];
+    }
+
+    // Deep-copy an operand that was already materialized into a contiguous
+    // 1-based ``arr`` (column-major): take its SHAPE, then its element
+    // values.  Shape-taking is the allocatable intrinsic-assignment rule —
+    // the target takes the expression's shape, reallocating when it differs
+    // (or when the target is unallocated) — and this is the single place
+    // that rule is applied, so the copy-assignment and the operand
+    // assignment cannot drift.
+    void _assign_arr(const arr<T, Rank>& av) {
+        _realloc_like(av);
+        ptrdiff_t n = size();
+        T* dst = base();
+        const T* src = av.data();
+        for (ptrdiff_t i = 0; i < n; ++i) dst[i] = src[i];
+    }
+
+    // Make this descriptor's shape match *other* (same rank, so the extents
+    // and lower bounds map dimension-for-dimension), reusing the storage when
+    // it already has exactly that shape.  Shape compatibility is compared the
+    // way Fortran states it — same extents, same lower bounds — so a
+    // conforming assignment writes in place and only a genuinely different
+    // shape reallocates.
+    template <typename Src>
+    void _realloc_like(const Src& other) {
+        bool same = _data_ptr() != nullptr;
+        for (int k = 0; same && k < Rank; ++k)
+            same = _extent(k) == other.extent(k)
+                && _lbound(k) == other.lbound(k);
+        if (same) return;
+        ptrdiff_t dims[Rank];
+        ptrdiff_t lbs[Rank];
+        for (int k = 0; k < Rank; ++k) {
+            dims[k] = other.extent(k);
+            lbs[k] = other.lbound(k);
+        }
+        _resize_impl(dims, static_cast<int>(Rank));
+        for (int k = 0; k < Rank; ++k) set_lbound(k, static_cast<int>(lbs[k]));
+    }
 
     // Pair of _resize_impl's element construction: destroy every element
     // before the block is freed, releasing component storage (f2c::arr
@@ -1096,6 +1376,15 @@ private:
         // materialize at least one byte.
         size_t bytes = static_cast<size_t>(total) * sizeof(T);
         if (bytes == 0) bytes = sizeof(T);
+        // Release the block this descriptor already owns before replacing it,
+        // exactly as a re-ALLOCATE of an allocated variable does.  Without
+        // this, every resize that CHANGES the size leaked the old block —
+        // reachable from a reallocating intrinsic assignment (``a = b`` with
+        // a different shape) and from ALLOCATE on an already-allocated array.
+        // ``deallocate`` is idempotent (it no-ops on a null data pointer) and
+        // leaves the descriptor unallocated, which the field writes below then
+        // overwrite.
+        deallocate();
         void* mem = std::malloc(bytes);
         if (!mem) return 1;
         // Fortran ALLOCATE of a derived-type/CHARACTER array default-

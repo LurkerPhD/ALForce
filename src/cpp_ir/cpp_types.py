@@ -237,6 +237,18 @@ class CppArrayType(CppType):
     # whether a given declaration may be written that way is
     # ``type_mapping.module_array_is_farrs`` plus this flag.
     local_inline_storage: bool = False
+    # True → this is a LOCAL ALLOCATABLE/POINTER (deferred-shape) array, whose
+    # storage a compiler-layout descriptor owns.  Its C++ declaration is the
+    # native-Fortran descriptor object (``f2c::array<T, N, f2c::abi>``), the
+    # same object a module ALLOCATABLE array's linker symbol is and the same
+    # one an assumed-shape dummy binds to.  That representation is what makes
+    # ALLOCATE/DEALLOCATE from a CALLEE land on the CALLER's object when the
+    # array is passed to an allocatable dummy: a descriptor IS the array's own
+    # state, so there is no copy-in/copy-out to get wrong (and none to get
+    # right — Fortran's descriptor rule has no copy-back).  Set by
+    # DeclResolutionPass; never on a dummy (its ABI slot is already the
+    # descriptor) and never for a SHAPE that has no deferred dimension.
+    owning_descriptor: bool = False
 
 
 # ── String types ────────────────────────────────────────────────────

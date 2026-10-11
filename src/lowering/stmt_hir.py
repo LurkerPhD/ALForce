@@ -5069,8 +5069,20 @@ def _decl_resolve_cpp_type(vname: str, sym: Any, ctx: LowerContext) -> tuple:
         # answer it differently from the dummy-argument path.
         else:
             _owning = owning_descriptor_type(gs_sym)
+            _gs_ct = gs_sym.cpp_type if gs_sym is not None else None
             if _owning is not None and not is_void_cpp_type(_owning):
                 cpp_type = _owning
+            elif (sym.is_array and sym.dimensions
+                  and isinstance(_gs_ct, _CppArrType)
+                  and _gs_ct.owning_descriptor):
+                # A local ALLOCATABLE/POINTER (deferred-shape) ARRAY: the
+                # scoped symbol carries the owning-descriptor type (the array
+                # analogue of the scalar ``owning_descriptor_type`` above, set
+                # by the same DeclResolutionPass).  Read it from THERE: the
+                # HirDeclaration's own symbol can hold a parallel type object
+                # without the flag, so trusting it would declare an ``f2c::arr``
+                # for the very name the call ABI forwards as a descriptor.
+                cpp_type = _gs_ct
     if is_void_cpp_type(cpp_type):
         gs_sym = ctx.global_symbols.get(vname)
         if gs_sym and not is_void_cpp_type(gs_sym.cpp_type):
@@ -5113,7 +5125,8 @@ def _decl_array_type(cpp_type: Any, sym: Any, gs_fallback: Any, ctx: LowerContex
                     extents.append("0")
                     lower_bounds.append("1")
             return _CppArrType(element_type=cpp_type.element_type,
-                               extents=extents, lower_bounds=lower_bounds)
+                               extents=extents, lower_bounds=lower_bounds,
+                               owning_descriptor=cpp_type.owning_descriptor)
         return cpp_type
     extents = []
     for d in sym.dimensions:

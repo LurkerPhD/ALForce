@@ -185,6 +185,19 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
                 init_suffix = f" = {stmt.init}"
             lines.append("    " * indent + f"{prefix}{elem_str} {stmt.name}[{dim_args}]{init_suffix};{comment}")
             return
+        if cpp_type.owning_descriptor:
+            # Local ALLOCATABLE/POINTER array: the declaration IS the native
+            # descriptor object, value-initialized to the UNALLOCATED state
+            # (data pointer null), exactly the object a module-scope one
+            # defines.  No dimension arguments — the shape is runtime state
+            # the ALLOCATE writes — and no ``set_lbound``: an unallocated
+            # descriptor has no bounds to correct, so the lower bounds ride
+            # with the ALLOCATE.  A module ALLOCATABLE array needs no
+            # initializer at all (a static object is zero-initialized); a
+            # BODY-LOCAL one does, or its data pointer is indeterminate.
+            lines.append("    " * indent
+                         + f"{prefix}{cpp_type_str} {stmt.name} = {{}};{comment}")
+            return
         if cpp_type.view_base:
             # Non-owning view over externally-owned storage (COMMON member):
             # `arr<T> name((T*)::base_, {e1, e2})` — the shape is declared but

@@ -2894,6 +2894,35 @@ template<typename A, typename S,
                           && std::is_arithmetic_v<S>, int> = 0>
 inline auto operator+(S s, const A& a) { return a.to_arr() + s; }
 
+// ── Scalar COMPARISON over any array operand ────────────────────────
+// The member the arithmetic family above was missing.  ``a > 0.0`` on a
+// native descriptor — a module or local ALLOCATABLE array, or an
+// assumed-shape dummy — had NO overload: the arr-only scalar comparison
+// below binds only ``arr<T,N>``, and the array-vs-array family needs both
+// operands to be arrays.  Fortran says the same thing about every array of
+// the same elements, so the definition is keyed on the same
+// materialization hook the arithmetic family uses, not on the class.
+// (``arr < scalar`` keeps its own more-specialized overload below and wins
+// partial ordering, exactly as it does for the arithmetic operators.)
+#define F2C_ARR_EW_CMP_SCALAR(OP)                                             \
+    template<typename A, typename S,                                          \
+             std::enable_if_t<_has_to_arr<A>::value                           \
+                              && !_is_arrs_section_v<std::decay_t<A>>         \
+                              && std::is_arithmetic_v<S>, int> = 0>           \
+    inline auto operator OP(const A& a, S s) { return a.to_arr() OP s; }      \
+    template<typename A, typename S,                                          \
+             std::enable_if_t<_has_to_arr<A>::value                           \
+                              && !_is_arrs_section_v<std::decay_t<A>>         \
+                              && std::is_arithmetic_v<S>, int> = 0>           \
+    inline auto operator OP(S s, const A& a) { return s OP a.to_arr(); }
+F2C_ARR_EW_CMP_SCALAR(>)
+F2C_ARR_EW_CMP_SCALAR(<)
+F2C_ARR_EW_CMP_SCALAR(>=)
+F2C_ARR_EW_CMP_SCALAR(<=)
+F2C_ARR_EW_CMP_SCALAR(==)
+F2C_ARR_EW_CMP_SCALAR(!=)
+#undef F2C_ARR_EW_CMP_SCALAR
+
 // ── Binary operators for arr<T,N> (return new owning arr) ────
 // Plain element loops.  An operand may be an owning arr or a view; both expose
 // the same data()/capacity(), so one loop serves both — which is what the

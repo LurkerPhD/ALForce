@@ -139,6 +139,18 @@ class DeclResolutionPass(Pass):
     def _wrap_array_types(self, gs: ScopedSymbolTable,
                           ctx: PassContext) -> None:
         """Wrap is_array+dimensions symbols whose cpp_type is not CppArrayType."""
+        # MODULE-scope variables are already declared as the descriptor when
+        # their defining module emits them (the emitter's ``gv.module_name``
+        # branch), and inside that module every reference reaches them through
+        # the mangled ``F2C_ABI_MODULE(mod, name)`` symbol.  The owning-
+        # descriptor flag below is the BODY-LOCAL rule and must not touch
+        # them: it would put a bare ``name`` reference (correct for a local)
+        # where the mangled symbol belongs.  ``ctx.module_vars`` is the
+        # dedicated structure that answers this, keyed by module name — the
+        # unit key ``items_each_scope`` yields for a module scope.
+        _module_var_names = {
+            _m: {_e.get("name") for _e in _entries}
+            for _m, _entries in (getattr(ctx, 'module_vars', None) or {}).items()}
         # ── Array type wrapping (if is_array + dimensions but cpp_type is not CppArrayType) ──
         # Iterate each scope separately: a name declared as an array in several
         # program units has a distinct HirSymbol per scope, and the merged
@@ -147,6 +159,7 @@ class DeclResolutionPass(Pass):
         # fixed array in another unit would never get wrapped).
         for _unit, vname, sym in gs.items_each_scope():
             gs.set_current_unit(_unit or None)
+            _is_module_var = vname in _module_var_names.get(_unit or "", set())
             if sym.is_array and sym.dimensions and sym.cpp_type is not None:
                 if not isinstance(sym.cpp_type, CppArrayType):
                     extents, lower_bounds, is_assumed, is_assumed_shape_flag = \
@@ -197,6 +210,46 @@ class DeclResolutionPass(Pass):
                         )
                     elif lbs:
                         sym.cpp_type.lower_bounds = lbs
+                # ── Owning-descriptor authority for a LOCAL deferred-shape array ──
+                # An ALLOCATABLE/POINTER array has storage a compiler-layout
+                # descriptor owns: the object the program re-sizes with
+                # ALLOCATE/DEALLOCATE and hands on whole.  Its C++ form is that
+                # descriptor (``f2c::array<T,N,f2c::abi>``) and NOT the owning
+                # ``f2c::arr`` container, for one reason that no lowering can
+                # patch around: an array passed as an ACTUAL to an allocatable
+                # dummy must be the SAME object the callee ALLOCATEs into, and
+                # ``&arr`` is not a Fortran descriptor at all.  A module-scope
+                # deferred-shape array already declares as this descriptor (its
+                # LINKER SYMBOL must be one); a local one declares as an
+                # ``f2c::arr``, so the two representations of one Fortran
+                # concept drifted and the call ABI could not be uniform.
+                #
+                # Set HERE, where the declaration's type is decided once for
+                # every consumer (the module wrap above and the scalar
+                # ALLOCATABLE wrap below are the same pattern), and recorded on
+                # the shared ``CppArrayType`` object in place so the
+                # HirDeclaration's own symbol sees it too.  Never on a DUMMY:
+                # its ABI slot IS the descriptor already.  Never without a
+                # deferred dimension: an ALLOCATABLE/POINTER declared with an
+                # explicit shape is a fixed-size object whose ``f2c::arr`` view
+                # is correct and cheaper.  Never for a non-intrinsic ELEMENT:
+                # a CHARACTER or derived-type ALLOCATABLE array has storage
+                # whose layout belongs to that element's own authority (the
+                # character descriptors and the derived-type struct), and it
+                # never needs the descriptor to carry an ALLOCATE back to its
+                # caller — that whole-array rule is the intrinsic case.
+                # Never on a MODULE-level array: it is already a descriptor
+                # through the module path, and its body reaches it by the
+                # mangled symbol.
+                if (sym.is_array
+                        and (sym.is_allocatable or sym.is_f90_pointer)
+                        and not sym.is_dummy
+                        and not _is_module_var
+                        and isinstance(sym.cpp_type, CppArrayType)
+                        and isinstance(sym.cpp_type.element_type,
+                                       CppFundamentalType)
+                        and any(d.dim_expr == ":" for d in sym.dimensions)):
+                    sym.cpp_type.owning_descriptor = True
 
     def _recompute_expr_extents(self, ctx: PassContext) -> None:
         """Recompute expression-bound array extents on each declaration's OWN symbol.

@@ -1084,17 +1084,22 @@ def abi_descriptor_actual_ref(name: str,
     """The reference to an actual that IS ALREADY the native-Fortran descriptor
     object (``f2c::array<T,R,f2c::abi>``), or ``None``.
 
-    Two shapes of actual are bound as that descriptor, and they are one rule:
+    Three shapes of actual are bound as that descriptor, and they are one rule
+    — "this name's C++ object is the descriptor itself":
 
     * a USE-imported cross-file module deferred-shape array, whose linker
       symbol is the compiler's descriptor (the C++ name is the mangled
-      module symbol); and
+      module symbol);
     * a DUMMY parameter of the current unit declared assumed-shape and
       non-CHARACTER, which the ABI binds as
       ``f2c::array<T,R,f2c::abi>& name = *cast(_p_name)``
-      (``calling._emit_scalar_derefs``).
+      (``calling._emit_scalar_derefs``); and
+    * a LOCAL ALLOCATABLE/POINTER (deferred-shape) array, which
+      ``CppArrayType.owning_descriptor`` declares as that descriptor object so
+      the callee's ALLOCATE lands on the caller's array (the reason the flag
+      exists).
 
-    Both denote the descriptor OBJECT, so an assumed-shape dummy they are
+    All three denote the descriptor OBJECT, so an assumed-shape dummy they are
     passed to takes that object by ADDRESS — zero copy — rather than a
     descriptor rebuilt from ``.data()``.  A descriptor has a ``data`` FIELD
     and no ``data()`` method, so the rebuild does not even compile; and the
@@ -1106,12 +1111,21 @@ def abi_descriptor_actual_ref(name: str,
     """
     if external_module_var_is_descriptor(name, ctx):
         return external_module_var_ref(name, ctx)
-    if name in (ctx.unit_param_names or set()):
-        sym = ctx.global_symbols.get(name)
-        cat = getattr(sym, 'cpp_type', None) if sym is not None else None
-        from src.abi.calling import is_assumed_shape_char_array
-        if is_descriptor_view(cat) and not is_assumed_shape_char_array(cat):
-            return CppVariableRef(name=name)
+    sym = ctx.global_symbols.get(name)
+    cat = getattr(sym, 'cpp_type', None) if sym is not None else None
+    from src.abi.calling import is_assumed_shape_char_array
+    if is_descriptor_view(cat) and not is_assumed_shape_char_array(cat):
+        if getattr(cat, 'owning_descriptor', False):
+            # A local owning descriptor is a plain body-local object: named
+            # exactly as the body declares it.
+            return CppVariableRef(name=cpp_name_of(ctx.global_symbols, name))
+        if name in (ctx.unit_param_names or set()):
+            # Named as the BODY binds it: the prologue's ``cpp_name`` (a
+            # dummy colliding with a C++ keyword or a Fortran intrinsic is
+            # escaped there — ``default`` -> ``default_``, ``size`` ->
+            # ``size_``), so this reference and the ABI deref block cannot
+            # disagree on the identifier.
+            return CppVariableRef(name=cpp_name_of(ctx.global_symbols, name))
     return None
 
 
@@ -1627,13 +1641,26 @@ def _lower_array_slice(expr: HirArrayRef, sym: Optional[HirSymbol],
     ext_cat = ext_info.get("cpp_type") if ext_info is not None else None
     # Both storage families can have deferred bounds, and they spell an ELIDED
     # one differently — the difference is the CONTAINER's, not lowering's:
-    #   * a USE-imported module ALLOCATABLE is ``f2c::fortran_array``, the
-    #     byte-exact native-descriptor mirror, which keeps its established
-    #     ``0`` marker (its slices feed other converted units through the
-    #     native ABI, so that marker is a contract, not a spelling);
-    #   * a local ALLOCATABLE/POINTER is ``f2c::arr``, which resolves an
-    #     open-bound TAG, so its elided bound is left EMPTY.
+    #   * a deferred-shape array whose object IS the native descriptor — a
+    #     USE-imported module ALLOCATABLE, and now a local ALLOCATABLE/POINTER
+    #     too (``CppArrayType.owning_descriptor``) — is
+    #     ``f2c::fortran_array``, the byte-exact native-descriptor mirror,
+    #     which keeps its established ``0`` marker (its slices feed other
+    #     converted units through the native ABI, so that marker is a
+    #     contract, not a spelling);
+    #   * a local array still on ``f2c::arr`` resolves an open-bound TAG, so
+    #     its elided bound is left EMPTY.
     is_descriptor = is_descriptor_view(ext_cat)
+    # A LOCAL owning descriptor (ALLOCATABLE/POINTER array declared as the
+    # native-Fortran descriptor) resolves an elided bound the same way a
+    # module one does: the object IS the descriptor, it has no compile-time
+    # extents, and its ``.slice()`` speaks the ``{0, 0}`` full-range marker
+    # rather than ``f2c::arr``'s open-bound tag.  The two containers spell an
+    # elided bound differently, so the SPELLING follows the container the
+    # declaration selected — the one thing that cannot be guessed here.
+    if sym is not None and getattr(getattr(sym, 'cpp_type', None),
+                                   'owning_descriptor', False):
+        is_descriptor = True
     # An ``external_module_use`` record's cpp_type is a CppArrayType whenever
     # it is set at all (ModuleUsePass writes a descriptor or a bare
     # explicit-shape array), so the local shape check below is the honest
@@ -1801,6 +1828,13 @@ def _lower_array_slice(expr: HirArrayRef, sym: Optional[HirSymbol],
         return CppSliceRef(
             name=ext_info["name"], module_name=ext_info["module"],
             slices=slice_args, descriptor_slice=True)
+    if sym is not None and getattr(getattr(sym, 'cpp_type', None),
+                                   'owning_descriptor', False):
+        # Local owning descriptor: the section is the descriptor's own
+        # ``.slice()`` (a ``slice_view`` with no ``data()``, so passing it as
+        # an actual must pack it — same marker as the module case).
+        return CppSliceRef(name=safe_name, slices=slice_args,
+                           descriptor_slice=True)
     return CppSliceRef(name=safe_name, slices=slice_args)
 
 
@@ -4468,6 +4502,14 @@ def _collect_assumed_shape_dims(a: Any, i: int,
         from src.type_mapping import fortran_descriptor_type_name
         from src.abi.call_lowering import descriptor_arg_parts
         _an = a.name.lower()
+        # The body-side identifier of the actual — the symbol table's
+        # ``cpp_name`` column, which is what the ABI deref block binds it
+        # under.  The Fortran name is not that identifier: a dummy whose name
+        # collides with a C++ keyword (``default`` -> ``default_``) or with a
+        # Fortran intrinsic (``size`` -> ``size_``) is renamed at the ABI
+        # boundary, and the buffer AND the extents below must both spell the
+        # renamed one — one source for the name, so they cannot disagree.
+        _an_ref = cpp_name_of(ctx.global_symbols, _an) if ctx is not None else _an
         _rank = len(_cp_dims.cpp_type.extents)
         # An actual that is ALREADY the native descriptor (a module
         # deferred-shape array, or this unit's own assumed-shape non-CHARACTER
@@ -4484,7 +4526,7 @@ def _collect_assumed_shape_dims(a: Any, i: int,
         # flushes it as a declaration just before the calling statement.
         # The call argument is then &temp.
         _dims = ", ".join(
-            f"static_cast<ptrdiff_t>({_an}.extent({di}))"
+            f"static_cast<ptrdiff_t>({_an_ref}.extent({di}))"
             for di in range(_rank))
         # Dummy's declared lower bounds (arr(0:) → lbound 0): the callee's
         # index math is data[offset + Σ(idx−lb)·stride], so the descriptor
@@ -4498,7 +4540,7 @@ def _collect_assumed_shape_dims(a: Any, i: int,
         # element type is the zero-length marker and its flat buffer is the
         # element array.
         _elem_name, _data = descriptor_arg_parts(
-            _cp_dims.cpp_type, CppVariableRef(name=_an))
+            _cp_dims.cpp_type, CppVariableRef(name=_an_ref))
         _desc_type = CppFundamentalType(
             fortran_descriptor_type_name(_elem_name, _rank), 0)
         # The descriptor temporary is registered on the lowering context's

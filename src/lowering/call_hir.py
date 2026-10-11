@@ -27,12 +27,14 @@ from src.hir.nodes import (
     HirVariable, HirVariable as _HirVar,
 )
 from src.hir.bindings import bound_target
+from src.hir.dim_expr import cpp_name_of
 from src.hir.keyword_args import associate_actuals
 from src.lowering.expr_hir import (lower_expr, LowerContext, resolve_rename,
                                    module_proc_owner, bind_c_symbol,
                                    _type_bound_binding,
                                    _is_array_value_expr,
-                                   _array_value_descriptor)
+                                   _array_value_descriptor,
+                                   abi_descriptor_actual_ref)
 from src.abi.call_lowering import wrap_call_arg
 from src.abi.calling import needs_hidden_char_len, param_void_ptr_name
 from src.abi.names import F2C_INTEGER_CTOR, default_int_type_name
@@ -141,17 +143,19 @@ def _call_arg_declared_type(ea: Optional[HirExpr],
 
 
 def _call_arg_is_descriptor_view(ea: Optional[HirExpr], ctx: LowerContext) -> bool:
-    """True when *ea* is a whole-array reference to a cross-file module
-    ALLOCATABLE/POINTER (deferred-shape) array (``f2c::fortran_array``).
+    """True when *ea* is a whole-array actual whose OBJECT is already the
+    native-Fortran array descriptor (``f2c::fortran_array``).
 
-    Delegates to the shared authority in expr_hir (external_module_use →
-    ``is_assumed_shape``) — the same discriminator stmt_hir uses for
-    ``.fill()`` and _lower_array_ref for ``operator()``.
+    Delegates to the shared authority in expr_hir
+    (``abi_descriptor_actual_ref``), which covers both producers — a
+    USE-imported cross-file deferred-shape module array and this unit's own
+    assumed-shape array dummy — so the statement form and the expression
+    form cannot disagree about which actual is a descriptor.
     """
     if not _arg_is_named_var(ea):
         return False
-    from src.lowering.expr_hir import external_module_var_is_descriptor
-    return external_module_var_is_descriptor(ea.name.lower(), ctx)
+    from src.lowering.expr_hir import abi_descriptor_actual_ref
+    return abi_descriptor_actual_ref(ea.name.lower(), ctx) is not None
 
 def _call_arg_is_bare_c_array(ea: Optional[HirExpr], ctx: LowerContext) -> bool:
     """True when *ea* is a whole-array reference whose C++ view is a bare C
@@ -354,6 +358,10 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             from src.abi.calling import char_array_elem_len
             assert _hp_dims is not None
             _rank = len(_hp_dims.extents)
+            # ``ea`` is a named variable here: this branch is gated on the
+            # callee dummy (and, for an array-valued actual, on
+            # ``_array_value_descriptor`` having declined it above).
+            _an = ea.name.lower() if isinstance(ea, _HirVar) else ""
             # A CHARACTER assumed-shape dummy reserves the hidden
             # ELEMENT-length slot ON TOP of the descriptor — gfortran passes
             # both (``void f (struct array01_character(kind=1) & restrict s,
@@ -365,10 +373,14 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             # (measured: ``len(a)`` 0 where gfortran gives 6).  Same rule and
             # same helper as the expression form and the other call shapes.
             _dummy_is_char = _is_as_char_arr(_hp_dims)
-            if _call_arg_is_descriptor_view(ea, ctx):
-                # The actual is already a native descriptor — forward its
-                # address (zero-copy, stride/lbound preserved).
-                call_args.append(CppAddrOf(inner=arg_expr))
+            _desc_actual = abi_descriptor_actual_ref(_an, ctx)
+            if _desc_actual is not None:
+                # The actual IS already the native descriptor — forward its
+                # address (stride/lbound preserved, ALLOCATE by the callee
+                # lands on the caller's object).  Named as the body knows it
+                # (``abi_descriptor_actual_ref`` reads the symbol's
+                # ``cpp_name``), so an escaped dummy is spelled correctly.
+                call_args.append(CppAddrOf(inner=_desc_actual))
             elif _dummy_is_char and not isinstance(ea, _HirVar):
                 # A CHARACTER assumed-shape dummy's slot IS a descriptor, and
                 # this lowering can build one only from a whole named array
@@ -390,19 +402,29 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                 ctx.char_ret_temp_counter += 1
                 tc = ctx.char_ret_temp_counter
                 _dname = f"_f2c_desc_{tc}"
-                # The descriptor's element type and the buffer it is built
-                # over come from ONE rule (descriptor_arg_parts): a CHARACTER
-                # array's runtime element length lives in the hidden ABI slot,
-                # so its descriptor's element type is the zero-length marker
-                # and its flat buffer is the element array.
-                _elem_name, _data = descriptor_arg_parts(
-                    _hp_dims, arg_expr)
-                # ``ea`` is a named variable here (the callee-dummy branch
-                # above is gated on _arg_is_named_var).
-                _an = ea.name.lower() if isinstance(ea, _HirVar) else ""
+                # The actual's BODY-SIDE view, which is what the descriptor
+                # is built over.  ``arg_expr`` is a generic expression
+                # lowering and is the wrong ANSWER for an assumed-shape
+                # actual in the one case that reaches here — an OPTIONAL
+                # array dummy, which it lowers to an inline
+                # ``(*static_cast<f2c::array<T,R>*>(_p_x))`` (the OWNING view)
+                # while the prologue bound the same dummy as
+                # ``f2c::array<T,R,f2c::abi>&`` (the descriptor mirror,
+                # ``_emit_array_derefs``); reading a descriptor's bytes as an
+                # ``arr`` is a different object.  So the BUFFER keeps
+                # ``arg_expr`` (that deref is the buffer accessor a
+                # non-optional dummy's own reference uses) while the EXTENTS
+                # are read off the body-side identifier the ABI bound.
+                #
+                # That identifier is the symbol table's ``cpp_name`` column
+                # and not the Fortran name: a dummy colliding with a C++
+                # keyword (``default`` -> ``default_``) or a Fortran intrinsic
+                # (``size`` -> ``size_``) is renamed at the ABI boundary.
+                _ext_render = cpp_name_of(ctx.global_symbols, _an)
+                _elem_name, _data = descriptor_arg_parts(_hp_dims, arg_expr)
                 _dims = ", ".join(
                     f"static_cast<ptrdiff_t>("
-                    f"{_an}.extent({di}))"
+                    f"{_ext_render}.extent({di}))"
                     for di in range(_rank))
                 # The dummy's declared lower bounds (arr(0:) → lbound 0) —
                 # the callee's index math is data[offset + Σ(idx−lb)·stride],

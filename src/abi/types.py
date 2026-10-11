@@ -46,6 +46,17 @@ def type_to_string(t: CppType) -> str:
         return fstring_type_name(t.length)
     if isinstance(t, CppArrayType):
         elem = type_to_string(t.element_type)
+        # An OWNING-DESCRIPTOR array (a local ALLOCATABLE/POINTER, and the
+        # module-scope one the emitter's global branches already declare this
+        # way) IS the native-Fortran descriptor object, not the ``f2c::arr``
+        # container.  Naming it from the type is what keeps every reader — the
+        # declaration, the ABI deref that binds an assumed-shape dummy to the
+        # same type, and the call site that forwards it by address — on ONE
+        # spelling; the module-array global branches used to be the only place
+        # that knew, which is exactly how a local one kept the wrong object.
+        if t.owning_descriptor:
+            from src.type_mapping import fortran_descriptor_type_name
+            return fortran_descriptor_type_name(elem, len(t.extents))
         return arr_type_name(elem, len(t.extents),
                              omit_rank=(len(t.extents) == 1))
     if isinstance(t, CppPointerType):

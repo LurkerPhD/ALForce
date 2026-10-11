@@ -28,7 +28,8 @@ from src.hir.nodes import (
     HirIoStmt, HirStmt, HirSubstringRef,
 )
 from src.lowering.expr_hir import lower_expr, LowerContext, external_module_var_ref
-from src.intrinsics import FORTRAN_INTRINSIC_TO_C
+from src.intrinsics import (FORTRAN_INTRINSIC_TO_C, intrinsic_module_constant_ref,
+                           intrinsic_module_constant_value)
 
 
 # ── Fortran format string → C++ string literal conversion ─────────
@@ -195,33 +196,57 @@ def _lower_iostat_spec(value: Any, ctx: LowerContext
     return lower_expr(value, ctx) or ""
 
 
+def _intrinsic_module_constant(name: str) -> Optional[str]:
+    """C++ text for a USE, INTRINSIC-module named constant, else ``None``.
+
+    Either the constant's own VALUE (``ERROR_UNIT`` → ``"0"``) or the C++
+    runtime entity that denotes it (``IEEE_QUIET_NAN`` →
+    ``f2c::ieee_quiet_nan``).  That two-answer split is stated by
+    ``src/intrinsics.py``'s tables — read from there rather than re-derived
+    here, so this site cannot disagree with the expression lowering about
+    what a given entity is.
+    """
+    entry = intrinsic_module_constant_value(name)
+    if entry is not None:
+        return entry[1]
+    return intrinsic_module_constant_ref(name)
+
+
 def _unit_str(unit: Any, ctx: Optional[LowerContext] = None,
               io_type: str = "") -> str:
     """Resolve I/O unit to a C++ string.
 
     *io_type* decides what a ``*`` unit means, and it is NOT the same for both
     directions: in the unit position ``*`` is INPUT_UNIT for an input
-    statement and OUTPUT_UNIT for an output one (F2018 12.5.6.2).  The runtime
-    already names both (``f2c::input_unit`` = 5, ``f2c::output_unit`` = 6) and
-    ``ISO_FORTRAN_ENV``'s INPUT_UNIT/OUTPUT_UNIT already map onto them, so this
-    asks that authority rather than spelling a number.  Emitting 6 for a READ
-    sent it to stdout, where it read nothing: `READ(*,*) M` in the `*dmd`
-    drivers left M at 0 and they stopped with "Bad dimensions" while the
-    reference build ran the whole test (`ddmd.in` supplies M=10, N=5).
+    statement and OUTPUT_UNIT for an output one (F2018 12.5.6.2).  Both are
+    ISO_FORTRAN_ENV named constants, so this asks that authority for the value
+    rather than spelling a number.  Emitting 6 for a READ sent it to stdout,
+    where it read nothing: `READ(*,*) M` in the `*dmd` drivers left M at 0 and
+    they stopped with "Bad dimensions" while the reference build ran the whole
+    test (`ddmd.in` supplies M=10, N=5).
 
     ``ctx`` is Optional in the signature for the unit-literal callers
     (``*`` / numeric unit); every path that reaches ``lower_expr`` or the
     symbol-table lookups requires it and raises ``ValueError`` when it is
     absent — a call site that wants a name resolved must pass the context.
     """
-    if unit is None:
-        # The unit was omitted entirely (`READ fmt, list` / `WRITE fmt, list`).
-        # Same rule as `*`: input for READ, output otherwise.
-        return "5" if io_type.upper() == "READ" else "6"
+    if unit is None or (isinstance(unit, str) and unit == "*"):
+        # The unit was omitted entirely (`READ fmt, list` / `WRITE fmt, list`)
+        # or spelled `*` — the same rule for both (F2018 12.5.6.2): input for
+        # READ, output otherwise.
+        _star = _intrinsic_module_constant(
+            "INPUT_UNIT" if io_type.upper() == "READ" else "OUTPUT_UNIT")
+        if _star is None:
+            # The intrinsic tables define both constants, so a miss means the
+            # authority no longer answers — fail as loudly as the sibling
+            # branches below instead of emitting `None` as a C++ unit.
+            from src.pipeline_utils import PipelineError
+            raise PipelineError(
+                "the ISO_FORTRAN_ENV preconnected unit constants are missing "
+                "from the intrinsic tables — cannot resolve the '*' unit")
+        return _star
     if isinstance(unit, (int, float)):
         return str(int(unit))
-    if isinstance(unit, str) and unit == "*":
-        return "5" if io_type.upper() == "READ" else "6"
     if ctx is None:
         # Only the literal cases above can be resolved without a context.
         raise ValueError(
@@ -244,9 +269,8 @@ def _unit_str(unit: Any, ctx: Optional[LowerContext] = None,
         return expr.render()
     if hasattr(unit, 'name'):
         # USE, INTRINSIC-module constant used as the unit (error_unit,
-        # output_unit, ...): emit its f2c runtime reference.
-        from src.intrinsics import intrinsic_module_constant_ref
-        c_ref = intrinsic_module_constant_ref(unit.name)
+        # output_unit, ...) — its value, per the intrinsic tables.
+        c_ref = _intrinsic_module_constant(unit.name)
         if c_ref is not None:
             return c_ref
         # USE-imported external-module variable: reference its Fortran-mangled
@@ -257,8 +281,7 @@ def _unit_str(unit: Any, ctx: Optional[LowerContext] = None,
         return _cpp_var_name(unit.name, ctx)
     if isinstance(unit, str):
         # Variable name as unit — resolve via symbol table cpp_name
-        from src.intrinsics import intrinsic_module_constant_ref
-        c_ref = intrinsic_module_constant_ref(unit)
+        c_ref = _intrinsic_module_constant(unit)
         if c_ref is not None:
             return c_ref
         ext_ref = external_module_var_ref(unit, ctx)

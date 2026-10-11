@@ -35,8 +35,10 @@ namespace f2c {
 // ISO_FORTRAN_ENV preconnected I/O units (F2018 13.8.2): ERROR_UNIT is the
 // standard error output (unit 0), OUTPUT_UNIT / INPUT_UNIT are the default
 // output / input (6 / 5 — the gfortran/ifort values this runtime implements
-// in the write/read unit dispatch).  Referenced by generated code when a
-// program USEs, INTRINSIC :: ISO_FORTRAN_ENV and writes to error_unit.
+// in the write/read unit dispatch).  The NAMES record that mapping; generated
+// code does not reference them, because a named constant is a VALUE, not an
+// object — the transpiler emits the unit's value at each use site (see
+// src/intrinsics.py INTRINSIC_MODULE_CONSTANT_VALUES).
 constexpr f2c_i4 error_unit  = 0;
 constexpr f2c_i4 output_unit = 6;
 constexpr f2c_i4 input_unit  = 5;

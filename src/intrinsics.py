@@ -811,8 +811,10 @@ BUILTIN_RUNTIME_NAME = {
 # the single authority for what those modules export:
 #   - procedure entities are plain intrinsics: they resolve through
 #     FORTRAN_INTRINSIC_TO_C (registered above) like any other intrinsic;
-#   - named constants lower to their C++ runtime reference (e.g.
-#     ``f2c::ieee_quiet_nan``), emitted as-is for a bare-name reference;
+#   - named constants whose C++ form is a RUNTIME OBJECT lower to that C++
+#     reference (e.g. ``f2c::ieee_quiet_nan``, an enum value), emitted as-is
+#     for a bare-name reference.  A constant whose C++ form IS its value does
+#     not belong here — it goes in INTRINSIC_MODULE_CONSTANT_VALUES below;
 #   - ISO_FORTRAN_ENV numeric kind parameters feed KIND resolution
 #     (``REAL(REAL32)`` → 4-byte real).
 # Module names are UPPER CASE, entity names UPPER CASE.
@@ -822,14 +824,6 @@ INTRINSIC_MODULE_CONSTANTS = {
         "IEEE_SIGNALING_NAN": "f2c::ieee_signaling_nan",
         "IEEE_POSITIVE_INF":  "f2c::ieee_positive_inf",
         "IEEE_NEGATIVE_INF":  "f2c::ieee_negative_inf",
-    },
-    "ISO_FORTRAN_ENV": {
-        # Standard preconnected I/O units (F2018 12.5.1 / 13.8.2):
-        # ERROR_UNIT = 0 (stderr), OUTPUT_UNIT = 6, INPUT_UNIT = 5 (the
-        # gfortran/ifort values alforce's runtime io.h implements).
-        "ERROR_UNIT":     "f2c::error_unit",
-        "OUTPUT_UNIT":    "f2c::output_unit",
-        "INPUT_UNIT":     "f2c::input_unit",
     },
     "ISO_C_BINDING": {
         # C interop constants (F2018 18.2).  C_NULL_PTR is the C null
@@ -846,6 +840,15 @@ INTRINSIC_MODULE_CONSTANTS = {
 #     the processor to report for end-of-file / end-of-record (F2018
 #     12.11.5), and the runtime's READ assigns exactly -1 / -2 (io.h
 #     ``iostat_ptr.assign(-1)``; the same values gfortran and ifort use).
+#   * ERROR_UNIT / OUTPUT_UNIT / INPUT_UNIT are the standard preconnected I/O
+#     units (F2018 12.5.1, 13.8.2), whose values are 0 (stderr) / 6 / 5 — the
+#     gfortran/ifort values alforce's runtime implements.  They are INTEGER
+#     constants, and a Fortran constant HAS NO STORAGE of its own: a reference
+#     reads its value, and passing it as an actual argument makes the
+#     processor associate a copy (F2018 15.5.2.4).  Naming a runtime object
+#     here instead was wrong on both counts — the object's address is what was
+#     passed, and the type layer had to guess a Fortran type for a C++
+#     reference (it guessed REAL, so ``/ 4`` divided in floating point).
 #   * C_NULL_CHAR is the C null character (F2018 18.2), i.e. a CHARACTER of
 #     length 1 whose only character has code 0.
 #: Each entry is ``(fortran_type, cpp_literal)`` — the Fortran type the
@@ -858,6 +861,12 @@ INTRINSIC_MODULE_CONSTANT_VALUES = {
     "ISO_FORTRAN_ENV": {
         "IOSTAT_END": ("INTEGER", "-1"),
         "IOSTAT_EOR": ("INTEGER", "-2"),
+        # Standard preconnected I/O units.  INTEGER, like the status codes
+        # above — and, like them, a value the standard fixes rather than a
+        # named object that could be referenced.
+        "ERROR_UNIT":  ("INTEGER", "0"),
+        "OUTPUT_UNIT": ("INTEGER", "6"),
+        "INPUT_UNIT":  ("INTEGER", "5"),
     },
     "ISO_C_BINDING": {
         "C_NULL_CHAR": ("CHARACTER", "'\\0'"),

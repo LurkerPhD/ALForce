@@ -1,0 +1,5 @@
+# vparams_mod (module) and vsub (its consumer) are converted together so the
+# cross-FILE module PARAMETER reference reproduces: vsub.cpp must INLINE the
+# folded values, since a named constant has no link symbol.
+mod.f90
+sub.f90

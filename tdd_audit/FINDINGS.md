@@ -679,3 +679,47 @@ alforce 把 `.join.` 当内建算子解析"的诊断**不是活缺陷**(或已�
 按用户裁定:**根因一律指转译器内部权威结构上的 bug**;语料症状是否消失与之无关。
 3 个文件转不出来是**一组独立缺陷**共同造成的,每轮只清掉**一个**——这不是"修错",是"修在根因上,但还不是那一个"。
 **遗留的真实观察(非缺陷)**:循环没有"是否在向该语料收敛"的信号——但这属**正常**,不修。
+
+### P6 [已修｜实测] 调用值 CHARACTER 实参的隐藏长度 + CHARACTER KIND 类型参数（016 json-fortran 最大错误类）
+**提交**:`9e5e7aeb`(gap, 判别变体 1 文件) + `e6cc51f5`(fix, 15 文件 479+/95-)。
+**审查方**:主对话（调度者）；**非** agent 自述采信，逐 hunk 复核 + 独立实测。
+
+**需求来源(PDD)**:`benchmark/016-json-fortran` 的 BUILD_FAIL —— `json_value_module.cpp`
+全库最大错误类 `error: '_f2c_retbuf_ucs4_join_default' was not declared in this scope`(355 处)。
+
+**根因(读 hunk，均为转译器内部权威上的 bug，非语料症状)**:
+1. **调用值 CHARACTER 实参的隐藏长度**（`lowering/expr_hir.py`、`passes/call_abi_classifier.py`）
+   —— 被调方返回 `CHARACTER*(*)` 时结果宽度是**运行期事实**，节点 `cpp_type` 上是**被调方声明的元素宽度**
+   （假定长度 ⇒ 1）。旧码据此报长度 1，外层调用遂回退到一条**从未声明**的 `_f2c_retbuf_<名>`。
+   权威 = 被调方的假定长度返回（`ctx.assumed_char_returns`, CharLenPass）；新码取**结果缓冲自身的 `.size()`**，
+   并先经 USE 重命名别名解析到**定义名**（否则查到的是本地拼写）。
+2. **CHARACTER 的 KIND 是独立类型参数**（F2018 7.4.4.2，`kind_defaults.py`/`type_mapping.py`/
+   `cpp_ir/cpp_types.py`/`hir/type_identity.py`/`parser/parser.py` 等）—— `selected_char_kind('ISO_10646')`
+   旧码答 `-2`（不可用），混合种类泛型的两个 specific 遂**不可区分**；新码答 `4`，KIND 随 `char_kind`
+   进 `CppStringType` 与 `cpp_type_identity`，`operator(//)` over `ck`/`cdk` 才能选对 specific。
+   凡为别的原因重建 `CppStringType` 的 pass 一律经**唯一访问器** `char_kind_of()` 携带 kind（§8 单一真源）。
+   **次生坑**（同轮）：`KindResolutionPass` 重建类型时丢 `deferred` 标志 → `CHARACTER(LEN=:),ALLOCATABLE`
+   退化成 `fstring<1>`（实测 `s='ok'` 只印 `o`）；`CharLenPass._conflicting` 记录"已撤回"的冲突键
+   （被删的键与从没见过的键不可区分，故不是可有可无的 sidecar）。
+
+**红测试(§10 四条件，全部实测)**:
+- 参考侧 **4/4 配置 PASS**（gfortran i4/i8 + ifort i4/i8）；变体**不含 KIND** ⇒ **ifort-portable**
+  —— 这正是它与 base 的区别（base 用 `selected_char_kind('ISO_10646')`，ifort 返回 -1 ⇒ 参考本身编不过）。
+- 自检走 stdout（`PASS [xyz] len=3` / `FAIL` + `call exit(1)`，`call exit` 是仓内既有模式）。
+- **HEAD 红（直测）**:`error: '_f2c_retbuf_catjoin' was not declared in this scope`；
+  生成物 `F2C_ABI_MODULE(...catjoin)(_f2c_retbuf_catjoin, 0, _f2c_retbuf_catjoin_0.data(), ...)`。
+- **WIP 绿（门禁判词）**:变体 4/4 配置 PASS；生成物 `_f2c_retbuf_catjoin_1 = retbuf(len(x)+len(y)+len(z))`，长度传 `.size()`。
+
+**判别力**:变体的红宽 ⊂ base 的红宽（base 有转译器红 + 参考红两种，变体只有转译器红）。
+它拒绝按 `//` 算子拼写、按 CHARACTER KIND、按"实参是变量"判别的**代理修**。
+⚠️ **诚实的边界**:上表"代理修 × 变体红"是**读码推断**，未真的实现三种代理修去跑；已实测只有
+"HEAD 红 / 权威修绿"两行。
+
+**回归门（WIP 在树，全量 test.py run）**:Test 1754 / PASS 1722 / **DIFF 0** / FAIL 3 / Skip 29；
+Convert 64/64；Unit 142/142。3 个 FAIL **全部**来自 HEAD 的 `gap:` 提交 `10c1ba50` 里三个无 fix 的红测试
+（`module_type_component_missing_header`、`preproc_trailing_endif_dropped`，以及本 stem 自身的 ifort 参考失败），
+**非 WIP 引入**。即 WIP **零新增失败、零变更 DIFF**，并把 base 从"gfortran 也红"推成"gfortran 绿"。
+
+**钩子**:pre-commit 全过（scratch-debris、ruff、vulture、bandit、import-linter 4 kept、mypy 117 files 无问题、TYPE_CHECKING）。
+**遗留（非本提交缺陷，已记录待裁）**:`check_no_scratch_debris.py` 的后缀表不含 `.i90` —— 根级 cpp 预处理产物
+（`gap_char_nested_concat_result_buffer.i90`）逃过第 0 关。已手工删除；**是否补进后缀表待用户定**。

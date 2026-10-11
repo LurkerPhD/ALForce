@@ -177,6 +177,18 @@ def result_slot_name(elem_name: str, rank: int) -> str:
     return f"f2c::result_slot<{elem_name}, {rank}>"
 
 
+def retbuf_name() -> str:
+    """C++ name of the builder for a CHARACTER function's hidden result buffer.
+
+    The runtime-length analogue of ``result_slot_name``: ``f2c::retbuf(<len>)``
+    is the caller-side buffer a CHARACTER-valued function's hidden FIRST
+    argument points at, when the result length is a run-time value (the result
+    declaration inherits it from an assumed-length dummy — ``CHARACTER(LEN(s))``).
+    Owned here so lowering never hand-concatenates the spelling (铁律 2).
+    """
+    return "f2c::retbuf"
+
+
 def logical_literal_name(int_width: int, value: bool) -> str:
     """Global constant for a bare Fortran ``.TRUE.``/``.FALSE.`` literal.
 

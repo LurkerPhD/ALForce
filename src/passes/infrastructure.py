@@ -234,6 +234,13 @@ class PassContext:
     format_labels: Dict[tuple, Dict[int, str]] = field(default_factory=dict)
     assumed_char_params: Dict[str, list] = field(default_factory=dict)
     assumed_char_returns: Set[str] = field(default_factory=set)
+    # fn → the RESULT declaration's CHARACTER length specifier (an HIR
+    # expression in the DEFINING unit's scope: ``LEN(s)``, an arithmetic tree
+    # over such inquiries, or an integer variable).  The hidden result buffer
+    # of a CHARACTER-valued call lives at the CALL SITE, so the caller must
+    # render this specifier against the actuals the same call binds to the
+    # callee's dummies — the scalar analogue of ``array_result_dims``.
+    char_return_len_specs: Dict[str, Any] = field(default_factory=dict)
     array_result_functions: Set[str] = field(default_factory=set)
     array_result_shapes: Dict[str, "CppArrayType"] = field(default_factory=dict)  # fn → defining-side result CppArrayType
     array_result_dims: Dict[str, list] = field(default_factory=dict)  # fn → HIR dims of the result (re-renderable in another scope)

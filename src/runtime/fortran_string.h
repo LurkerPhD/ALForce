@@ -1596,6 +1596,32 @@ inline size_t char_array_elem_len(const T& a) {
 }
 
 
+// ── The hidden result buffer of a CHARACTER-valued function call ──────
+// A Fortran function returning CHARACTER passes its result through a hidden
+// FIRST argument (``f_(char* retbuf, len_t retlen, ...)``), exactly as an
+// array-valued one passes ``f2c::result_slot`` — and for the same reason the
+// buffer belongs to the CALLER: the callee writes into storage it did not
+// allocate.
+//
+// When the result length is a compile-time fact the buffer is an
+// ``fstring<N>`` at the call site and no helper is needed.  When it is not —
+// the result declaration inherits its length from an assumed-length dummy
+// (``CHARACTER(LEN(s)) result``), so the width is fixed once per CALL by an
+// expression over the caller's own actuals — the buffer has to be told its
+// width at run time.  ``f2c::retbuf`` builds that object: an ``fstring_dyn``
+// resized to the width the caller computed, which is the SAME runtime-length
+// string type the declaration lowerer already gives a
+// ``CHARACTER(LEN=<run-time expr>)`` object.  One runtime-length string type
+// in the tree, and the hidden slot carries the caller's own expression, so
+// the buffer and the length argument cannot disagree.
+//
+// (``fstring_dyn`` is a std::string under resize+reserve semantics, so the
+// callee's space-padding/truncation writes stay inside the buffer.)
+inline fstring_dyn retbuf(size_t len) {
+    return fstring_dyn(len);
+}
+
+
 // fstring_view::operator=(const fstring_dyn&) — a local automatic-length
 // CHARACTER (``CHARACTER(LEN=LEN(dummy))``, lowered to fstring_dyn) writing
 // into an assumed-length CHARACTER array element view.  Same Fortran

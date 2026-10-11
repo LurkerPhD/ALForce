@@ -556,7 +556,7 @@ class LowerToCppIRPass(Pass):
         "array_result_functions", "array_result_shapes",
         "array_result_dims", "file_id_to_header",
         "func_def_file",
-        "assumed_char_returns", "cray_pointer_names",
+        "assumed_char_returns", "char_return_len_specs", "cray_pointer_names",
         "cray_pointee_names", "cray_ptr_to_pointees",
         "bind_c_interface_names",
     }
@@ -789,6 +789,7 @@ class LowerToCppIRPass(Pass):
             callee_signatures=ctx_pass.callee_signatures or {},
             subroutine_entry_names=ctx_pass.entry_names or set(),
             assumed_char_returns=ctx_pass.assumed_char_returns,
+            char_return_len_specs=ctx_pass.char_return_len_specs or {},
             array_result_functions=ctx_pass.array_result_functions or set(),
             array_result_shapes=ctx_pass.array_result_shapes or {},
             array_result_dims=ctx_pass.array_result_dims or {},

@@ -1127,7 +1127,7 @@ class ExprTypeResolutionPass(Pass):
             # ``names(i)`` becomes HirFunctionCall instead of HirArrayRef).
             # The semantic type of an array element is the ELEMENT type —
             # typing it as the whole array would mislead static-length
-            # consumers (e.g. _char_ret_result_len for a CHARACTER*(*)
+            # consumers (e.g. _char_ret_result_len_arg for a CHARACTER*(*)
             # return) into "unknown length".  The symbol table's
             # is_array/is_procedure facts are the authority here, the same
             # ones lowering's _lower_array_as_call branch keys on.

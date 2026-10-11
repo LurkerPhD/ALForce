@@ -50,7 +50,7 @@ from src.type_mapping import (hollerith_type_name, hollerith_chars,
 from src.abi.names import (int_cast_type_name, real_cast_type_name,
                            complex_ctor_name, default_int_type_name,
                            default_real_type_name, F2C_REAL_CTOR,
-                           F2C_INTEGER_CTOR)
+                           F2C_INTEGER_CTOR, retbuf_name as f2c_retbuf_name)
 from src.hir.dim_expr import dim_bound_to_str, cpp_name_of
 from src.hir.bindings import bound_target
 from src.hir.owning import descriptor_element_type as _descriptor_element_type
@@ -146,6 +146,13 @@ class LowerContext:
     call_arg_hidden_counts: Dict[str, int] = field(default_factory=dict)
     equiv_groups: list = field(default_factory=list)  # current unit's EQUIVALENCE groups
     assumed_char_returns: Set[str] = field(default_factory=set)
+    # fn → the RESULT declaration's CHARACTER length specifier, as an HIR
+    # expression in the DEFINING unit's scope (CharLenPass).  The hidden
+    # result buffer of a CHARACTER-valued call lives at the CALL SITE, so
+    # the caller renders this specifier against the actuals the same call
+    # binds to the callee's dummies — the scalar analogue of
+    # ``array_result_dims`` (see ``_char_ret_result_len_arg``).
+    char_return_len_specs: Dict[str, Any] = field(default_factory=dict)
     array_result_functions: Set[str] = field(default_factory=set)
     array_result_shapes: Dict[str, _CAT] = field(default_factory=dict)  # fn → defining-side result CppArrayType
     # fn → the result's DECLARED HIR dims (ArrayResultPass).  A result extent
@@ -4678,30 +4685,205 @@ def _lower_func_ptr_call(name: str, args_with_len: list,
         ptr_name=ptr_name, return_type=ret_type,
         n_args=max(len(args_with_len), 1), call_args=args_with_len)
 
-def _char_ret_result_len(raw_args: list,
-                         ctx: LowerContext) -> Optional[int]:
-    """Statically-known result length for a CHARACTER*(*) return call.
+def _char_ret_result_len_arg(name: str, raw_args: list,
+                             ctx: LowerContext) -> Optional[CppExpression]:
+    """The hidden result LENGTH argument for a CHARACTER*(*) return call.
 
-    The common pattern is ``character(len=len(param)) result`` — the result
-    length equals LEN(actual argument).  The actual argument's **semantic
-    type** (``HirExpr.cpp_type``, filled by ExprTypeResolutionPass and
-    enforced non-None by H008) is the authority: it already resolves array
-    elements, substrings, member slices and call results to their CHARACTER
-    length.  A symbol-table lookup by name is a proxy — it only sees the
-    DECLARED type of the name (e.g. ``CppArrayType`` for ``names``), so
-    ``names(1)`` would be misjudged as length-unknown.  None when the
-    length is not statically known (the caller then keeps the historical
-    fallback rather than guessing a width).
+    The width of a CHARACTER function's hidden result buffer is a
+    specification expression (F2018 7.5.2 / 8.5.8.2) written in the CALLEE's
+    scope — ``CHARACTER(LEN(s))``, ``LEN(a)+LEN(b)``, an INTEGER variable
+    length.  ``CharLenPass`` publishes it as ``char_return_len_specs``, the
+    scalar analogue of ArrayResultPass's ``array_result_dims``, precisely
+    because the buffer lives at the CALL SITE: the specifier's names are the
+    callee's dummies and each one is bound, by positional association
+    (F2018 15.5.2.4), to an ACTUAL of THIS call (``raw_args`` arrives in
+    dummy order — the caller resolved keyword association first).
+
+    Each ``LEN(x)`` leaf therefore answers in the caller's scope, in the
+    order the standard gives:
+
+    * the COMPILE-TIME width of the bound actual when its semantic type
+      (``HirExpr.cpp_type``, ExprTypeResolutionPass) states the operand's OWN
+      length — a literal, a ``CHARACTER(3)`` variable, an array element, a
+      derived-type member, a call result.  Reading the type rather than the
+      symbol table is what answers the element/member cases (the symbol
+      describes the whole array).  A SUBSTRING and an array SECTION are
+      excluded by name: their type describes the parent they select from, so
+      they fall to the runtime branch, which asks the selected object itself
+      (``_type_states_its_own_length``);
+    * otherwise the bound actual's RUNTIME length — the same ``f2c::len``
+      inquiry a body ``LEN(x)`` lowers to.  The width IS well defined at run
+      time even when ``x`` is an assumed-length dummy, which is the whole
+      point: the runtime's ``f2c::len`` overload set is what knows the length
+      of each CHARACTER container; and only a reference-shaped operand is
+      lowered a second time, so no actual is evaluated twice.
+
+    ``None`` when the specifier is absent, or mentions a name this call does
+    not bind (a module PARAMETER of the callee's own scope, an unrenderable
+    expression) — the caller then keeps its historical fallback rather than
+    emitting an undeclared reference.
     """
-    if not raw_args:
+    spec = (ctx.char_return_len_specs or {}).get(name)
+    if spec is None:
         return None
-    first = getattr(raw_args[0], 'expr', raw_args[0])
-    cpp_type = getattr(first, 'cpp_type', None)
-    if isinstance(cpp_type, CppStringType):
-        ln = getattr(cpp_type, 'length', 0)
-        if isinstance(ln, int) and ln > 0:
-            return ln
+
+    callee_params = (ctx.callee_signatures.get(name) or {}).get("params", [])
+
+    def _bound_actual(dummy: str) -> Optional[Any]:
+        """The actual THIS call binds to the callee's dummy *dummy*."""
+        for i, hp in enumerate(callee_params):
+            if (getattr(hp, 'name', '') or '').lower() != dummy:
+                continue
+            if i >= len(raw_args):
+                return None
+            return getattr(raw_args[i], 'expr', raw_args[i])
+        return None
+
+    rewritten = _rewrite_len_spec(spec, _bound_actual)
+    if rewritten is None:
+        return None
+    # Lower the REWRITTEN specifier through the ordinary expression authority,
+    # so the arithmetic keeps every semantic the rest of the tree has — the
+    # ``**`` → ``f2c::pow`` mapping and the unary-operator table included.
+    # Hand-building the C++ arithmetic here would be a second statement of
+    # those rules (AGENTS invariant 1).
+    return lower_expr(rewritten, ctx)
+
+
+def _rewrite_len_spec(expr: Optional[HirExpr],
+                      bound_actual: Callable[[str], Optional[Any]]
+                      ) -> Optional[HirExpr]:
+    """Rewrite a callee-scope length specifier over THIS call's actuals.
+
+    A CHARACTER length specifier (F2018 7.5.2) is an integer expression whose
+    only non-constant leaves are the callee's own dummies — ``LEN(<dummy>)``
+    inquiries, and (for ``CHARACTER(LEN=n)``) a dummy used as the length
+    directly.  The dummies exist only in the callee's scope, so every one is
+    replaced by the ACTUAL this call binds to it (positional association,
+    F2018 15.5.2.4), which the caller does declare.
+
+    The result is an HIR expression in CALLER terms; the caller lowers it with
+    the one expression authority, so the arithmetic (``**``,
+    unary minus, ``MAX``/``MIN``) means here exactly what it means anywhere
+    else.  ``None`` when a leaf has no binding or is not a form that may be
+    evaluated a second time (see ``_hir_is_call_free``).
+    """
+    from src.hir.nodes import (HirFunctionCall as _HFC, HirCallArg as _HCA,
+                               HirVariable as _HV, HirBinaryOp as _HBO,
+                               HirUnaryOp as _HUO, HirLiteral as _HLit)
+
+    if isinstance(expr, _HFC) and (expr.name or "").upper() == "LEN" \
+            and len(expr.args) == 1:
+        _arg0 = expr.args[0]
+        len_operand: Optional[HirExpr] = _arg0.expr if isinstance(_arg0, _HCA) else _arg0
+        if not isinstance(len_operand, _HV):
+            return None  # LEN of a composite expression is outside the subset
+        actual = bound_actual((len_operand.name or "").lower())
+        if actual is None:
+            return None
+        if _type_states_its_own_length(actual):
+            # The actual's semantic type states the operand's OWN width here
+            # (a whole variable, an array element, a member, a literal), so a
+            # literal keeps the call site compact and the buffer a plain
+            # ``fstring<N>``.
+            _t = getattr(actual, 'cpp_type', None)
+            if isinstance(_t, CppStringType):
+                _ln = getattr(_t, 'length', 0)
+                if isinstance(_ln, int) and _ln > 0:
+                    return _HLit(value=_ln, lit_type="INTEGER")
+        if not _hir_is_call_free(actual):
+            # Lowering this actual a second time could run a call the argument
+            # list already ran (and register its temporaries twice).  Same
+            # refusal, same reason, as the array-result extents'
+            # ``_render_bound_actual``.
+            return None
+        # Runtime width: the inquiry over the ACTUAL answers the selected
+        # object's own length, whatever container it is (view, array element,
+        # substring, dyn string) — ``f2c::len``'s overload set knows them all.
+        return _HFC(name="LEN", args=[_HCA(expr=actual)], is_intrinsic=True)
+    if isinstance(expr, _HBO):
+        left = _rewrite_len_spec(expr.left, bound_actual)
+        right = _rewrite_len_spec(expr.right, bound_actual)
+        if left is None or right is None:
+            return None
+        return _HBO(op=expr.op, left=left, right=right)
+    if isinstance(expr, _HUO):
+        operand = _rewrite_len_spec(expr.operand, bound_actual)
+        if operand is None:
+            return None
+        return _HUO(op=expr.op, operand=operand)
+    if isinstance(expr, _HLit):
+        _lt = (expr.lit_type or "").upper()
+        return expr if _lt in ("INTEGER", "REAL", "DOUBLE") else None
+    if isinstance(expr, _HV):
+        # An INTEGER dummy used AS the length (``CHARACTER(LEN=n)``): replace
+        # it with the actual the call binds to it, so the caller's own
+        # expression is what the buffer is sized from.
+        actual = bound_actual((expr.name or "").lower())
+        if actual is None or not _hir_is_call_free(actual):
+            return None
+        return actual
     return None
+
+
+def _hir_is_call_free(expr: Optional[Any]) -> bool:
+    """True when *expr* contains no call, so lowering it twice is harmless.
+
+    A length specifier's leaf is lowered a second time at the call site, after
+    the argument list already lowered it once.  A CALL may be impure and may
+    register temporaries of its own, so it must never be lowered twice — the
+    same refusal ``_render_bound_actual`` states for the array-result extents.
+    Everything built out of names and literals (element subscripts, substring
+    bounds, member chains, integer arithmetic) is pure by construction.
+    """
+    from src.hir.nodes import (HirFunctionCall as _HFC, HirVariable as _HV,
+                               HirLiteral as _HLit, HirArrayRef as _HAR,
+                               HirSubstringRef as _HSR,
+                               HirMemberAccess as _HMA,
+                               HirBinaryOp as _HBO, HirUnaryOp as _HUO)
+    if isinstance(expr, (_HV, _HLit)):
+        return True
+    if isinstance(expr, (_HBO, _HUO)):
+        inner = ((expr.left, expr.right) if isinstance(expr, _HBO)
+                 else (expr.operand,))
+        return all(_hir_is_call_free(x) for x in inner)
+    if isinstance(expr, _HMA):
+        return _hir_is_call_free(expr.target)
+    if isinstance(expr, _HAR):
+        return all(not isinstance(i, list) and _hir_is_call_free(i)
+                   for i in expr.indices)
+    if isinstance(expr, _HSR):
+        bounds = [x for x in (expr.start, expr.end, expr.step) if x is not None]
+        base = expr.target
+        return (all(_hir_is_call_free(x) for x in bounds)
+                and (base is None or _hir_is_call_free(base))
+                and all(not isinstance(i, list) and _hir_is_call_free(i)
+                        for i in expr.indices))
+    return not isinstance(expr, _HFC)
+
+
+def _type_states_its_own_length(actual: Any) -> bool:
+    """True when *actual*'s semantic type states ITS OWN CHARACTER length.
+
+    ``HirExpr.cpp_type`` is the type of the EXPRESSION, so it is the answer
+    for every form whose type IS the operand's: a variable, an array element
+    (typed as the ELEMENT), a derived-type member, a literal, a call result —
+    a USE-imported module array's element reaches HIR as a call, and its type
+    is the element's, so it answers here too.
+
+    Two forms are documented exceptions, and their type describes the PARENT:
+    a substring (``s(1:2)`` on ``CHARACTER(5)`` is typed 5) and an array
+    SECTION (``_array_element_type`` types an ``HirArrayRef`` as its element
+    whatever the subscripts).  Fortran states those lengths separately —
+    ``LEN(s(lo:hi)) = hi - lo + 1`` — so they must take the runtime
+    ``f2c::len`` path, which asks the selected object for its own length.
+    """
+    from src.hir.nodes import HirSubstringRef as _HSR, HirArrayRef as _HAR
+    if isinstance(actual, _HSR):
+        return False
+    if isinstance(actual, _HAR):
+        return not any(isinstance(i, list) for i in actual.indices)
+    return True
 
 
 def _char_ret_temp_name(name: str, ctx: LowerContext) -> str:
@@ -4746,10 +4928,20 @@ def _char_ret_prelude(
     return stmts
 
 
+def _literal_int_value(e: Optional[CppExpression]) -> Optional[int]:
+    """The integer value of a lowered integer literal, else None."""
+    if isinstance(e, CppLiteral) and (e.lit_type or "INTEGER") == "INTEGER":
+        try:
+            return int(e.value)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 def _lower_char_ret_call(name: str, args_with_len: list,
                          ret_target_name: Optional[str],
                          ctx: LowerContext,
-                         result_len: Optional[int] = None
+                         result_len: Optional[CppExpression] = None
                          ) -> Optional[CppExpression]:
     """Prepend the hidden result buffer + length for a CHARACTER*(*) return.
 
@@ -4759,6 +4951,18 @@ def _lower_char_ret_call(name: str, args_with_len: list,
     context a function-scoped temporary buffer is registered (and returned as
     the expression value), with the call statement flushed by the enclosing
     body lowerer.
+
+    ``result_len`` is the buffer's width as a C++ expression the CALLER can
+    emit — a literal when the result length is a compile-time fact, or the
+    bound actual's runtime length when the result declaration inherits it from
+    an assumed-length dummy (``_char_ret_result_len_arg``).  A result length
+    is never ABSENT: ``CharLenResolutionPass`` leaves the declaration
+    assumed-length exactly when its specifier is not a constant, and that
+    specifier is what the caller evaluates.  Only a specifier this call cannot
+    bind (see there) leaves ``result_len`` None, which keeps the historical
+    fallback — and that fallback emits a reference to an undeclared
+    ``_f2c_retbuf_<fn>``, so it stays a build failure rather than a silently
+    wrong width (the char-len invariant).
     """
     from src.cpp_ir.expressions import CppStaticCast as _CppStaticCast
     if ret_target_name:
@@ -4771,21 +4975,34 @@ def _lower_char_ret_call(name: str, args_with_len: list,
         ]
         args_with_len[0:0] = ret_args
         return None
-    if not (result_len and result_len > 0):
-        # Result length is not statically known — keep the historical
-        # fallback (the caller must provide the buffer).  A silently wrong
-        # width-1 type is forbidden by the char-len invariant.
+    if result_len is None:
+        # The result width is not answerable from this call's own actuals —
+        # keep the historical fallback.  A silently wrong width-1 type is
+        # forbidden by the char-len invariant.
         args_with_len[0:0] = [
             CppVariableRef(name=f"_f2c_retbuf_{name}"),
             CppLiteral(value="0"),
         ]
         return None
     # Expression context without LHS: materialize a function-scoped temporary
-    # buffer (sized to the result length) and return its reference as the
-    # expression value.  The body lowerer emits the declaration + call
-    # statement immediately before the enclosing statement.
+    # buffer, sized to the SAME length the hidden slot carries, and return its
+    # reference as the expression value.  The body lowerer emits the
+    # declaration + call statement immediately before the enclosing statement.
+    #
+    # The buffer's TYPE follows the length it must carry: a compile-time
+    # length is the ``fstring<N>`` every other statically-sized CHARACTER
+    # object in the tree uses; a run-time length needs an object that can be
+    # TOLD its width once per call, which is the declaration lowerer's own
+    # runtime-length string (``f2c::retbuf`` → ``fstring_dyn``).
     temp_name = _char_ret_temp_name(name, ctx)
-    temp_type = CppStringType(length=result_len)
+    _const_len = _literal_int_value(result_len)
+    if _const_len is not None and _const_len > 0:
+        temp_type: CppType = CppStringType(length=_const_len)
+        temp_init: Optional[CppExpression] = None
+    else:
+        temp_type = CppStringType(length=0, deferred=True)
+        temp_init = CppFunctionCall(
+            name=f2c_retbuf_name(), args=[result_len])
     ret_args = [
         CppDataRef(inner=CppVariableRef(name=temp_name)),
         _CppStaticCast(
@@ -4797,8 +5014,9 @@ def _lower_char_ret_call(name: str, args_with_len: list,
     ctx.pending_char_ret.append(
         (temp_name, temp_type,
          CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name),
-         None))
+         temp_init))
     return CppVariableRef(name=temp_name)
+
 
 def _array_ret_temp_name(name: str, ctx: LowerContext) -> str:
     """Unique per-unit temporary buffer name for an array-valued return call."""
@@ -5237,7 +5455,8 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
     if name in ctx.assumed_char_returns:
         temp_ref = _lower_char_ret_call(
             name, args_with_len, ret_target_name, ctx,
-            result_len=_char_ret_result_len(raw_args, ctx))
+            result_len=(None if ret_target_name
+                        else _char_ret_result_len_arg(name, raw_args, ctx)))
         if temp_ref is not None:
             return temp_ref
 

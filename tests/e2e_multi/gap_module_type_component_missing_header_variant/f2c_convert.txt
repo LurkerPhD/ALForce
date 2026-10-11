@@ -1,0 +1,16 @@
+# gap_module_type_component_missing_header_variant
+#
+# ALL three sources are converted, exactly like the base test.  The only
+# difference is the SHAPE of the foreign component: the base test uses a
+# scalar (`type(ta) :: inner`); this variant uses an ARRAY
+# (`type(v_ta) :: inner(2)`) and an ALLOCATABLE (`type(v_ta), allocatable ::
+# opted`).
+#
+# A proxy fix that only looks at a bare CppNamedType member passes the base
+# test but leaves v_b_mod.h naming the undeclared `v_ta` here: the array
+# member is a CppArrayType and the allocatable member a CppTemplateType
+# (`f2c::scalar_ptr<v_ta>`), so the named type is one level down in both.
+# v_b_mod.cpp and v_main.cpp then fail to build.
+v_a_mod.f90
+v_b_mod.f90
+v_main.f90

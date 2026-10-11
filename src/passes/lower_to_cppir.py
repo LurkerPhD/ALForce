@@ -1213,7 +1213,8 @@ class LowerToCppIRPass(Pass):
                 local_commons_all, struct_defs)
 
     def _header_struct_includes(self, ctx: PassContext, file_id: str,
-                                global_vars: List[CppGlobalVar]) -> List[str]:
+                                global_vars: List[CppGlobalVar],
+                                file_struct_defs: List[Any]) -> List[str]:
         """Header ``#include`` directives for derived-type structs defined in
         another CONVERTED file.
 
@@ -1227,11 +1228,26 @@ class LowerToCppIRPass(Pass):
         ``external_struct_defs``: same authority (``ctx.struct_defs`` keyed by
         file_id), different emission (include vs re-emit), so the two paths are
         complementary — never both fired for the same struct.
+
+        A struct body that lands in THIS header is a header-scope declaration
+        too, and C++ requires each of its members' types to be COMPLETE where
+        the containing struct is defined — so a member's defining header
+        belongs here exactly as a global variable's does.  The reference set
+        is one thing (types this header must be able to name); where the name
+        is written — an ``extern`` global or a struct member — is not what
+        decides it.  A member whose own type is a derived type is how a
+        USE-imported component reaches the header at all: ``b_mod`` writes
+        ``type(ta) :: inner`` with ``ta`` defined in ``a_mod``, so without
+        this the emitted ``struct tb { ta inner; };`` names an undeclared
+        type (016-json-fortran's ``json_file`` / ``json_core``).
         """
-        struct_defs = ctx.struct_defs or {}
+        # A struct defined in THIS file needs no include for its own name.
+        own_struct_names = {(sd.name or "").lower()
+                            for sd in file_struct_defs}
+        all_struct_defs = ctx.struct_defs or {}
         # struct name → defining file_id (first definition wins).
         defining_file: Dict[str, str] = {}
-        for fid, defs in struct_defs.items():
+        for fid, defs in all_struct_defs.items():
             for sd in defs:
                 name = (sd.name or "").lower()
                 if name and name not in defining_file:
@@ -1242,6 +1258,10 @@ class LowerToCppIRPass(Pass):
         referenced: Set[str] = set()
         for gv in global_vars:
             collect_named_type_names(gv.type, referenced)
+        for sd in file_struct_defs:
+            for member in sd.members:
+                collect_named_type_names(member.type, referenced)
+        referenced.difference_update(own_struct_names)
         includes: List[str] = []
         for name in sorted(referenced):
             def_fid = defining_file.get(name)
@@ -1796,10 +1816,13 @@ class LowerToCppIRPass(Pass):
             ctx, units, source_path, file_level_static_vars,
             local_commons_all, common_refs)
 
-        # Derived-type structs referenced by this file's header-scope globals
-        # but defined in another CONVERTED file: include that file's header so
-        # ``extern output_targets F2C_ABI_MODULE(...)`` can name the type.
-        includes = self._header_struct_includes(ctx, file_id, global_vars)
+        # Derived-type structs referenced by this file's header-scope
+        # declarations — its globals AND the struct bodies this header
+        # defines — but defined in another CONVERTED file: include that
+        # file's header so ``extern output_targets F2C_ABI_MODULE(...)`` and
+        # ``struct tb { ta inner; };`` can both name the type.
+        includes = self._header_struct_includes(ctx, file_id, global_vars,
+                                                struct_defs)
 
         if not extern_blocks and not file_constructors:
             # A legal compilation unit may contain only declarations that

@@ -424,18 +424,24 @@ class CppNamedType(CppType):
 def collect_named_type_names(cpp_type: Optional[CppType], into: Set[str]) -> None:
     """Recursively collect derived-type (``CppNamedType``) names from a C++ type.
 
-    A declaration's type may be a derived type directly (``TYPE(T) :: x``)
-    or an array thereof (``type(t), dimension(:) :: x``), so the array's
-    element type must be descended into.  Mirrors
-    ModuleUsePass._collect_external_struct_defs' member recursion
-    (CppNamedType + CppArrayType only): fundamental, string, pointer and
-    template types carry no derived-type dependency here.
+    A declaration's type may be a derived type directly (``TYPE(T) :: x``),
+    an array thereof (``type(t), dimension(:) :: x``), or a runtime
+    wrapper around one (``type(t), allocatable/pointer`` lowers to
+    ``f2c::scalar_ptr<T>`` / ``f2c::fortran_array<T,N>``).  The C++ type
+    decides the dependency, not the Fortran spelling, so every structured
+    wrapper is descended into — ``type_decls`` (a converted module
+    variable's declared type) and a struct's member types are both fed
+    through here, and either may be wrapped.  The recursion reads each
+    node's STRUCTURED element (``element_type`` / ``pointee_type``), never
+    its rendered ``name``.
     """
     if isinstance(cpp_type, CppNamedType):
         if cpp_type.name:
             into.add(cpp_type.name.lower())
-    elif isinstance(cpp_type, CppArrayType):
+    elif isinstance(cpp_type, (CppArrayType, CppTemplateType)):
         collect_named_type_names(cpp_type.element_type, into)
+    elif isinstance(cpp_type, (CppPointerType, CppReferenceType)):
+        collect_named_type_names(cpp_type.pointee_type, into)
 
 
 # ── Serialization ───────────────────────────────────────────────────

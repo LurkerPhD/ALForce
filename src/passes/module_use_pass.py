@@ -143,19 +143,30 @@ class ModuleUsePass(Pass):
         external_module_vars, external_structs, external_module_procs, \
             external_module_proc_sigs = \
             self._collect_external_module_vars(ctx, converted_modules)
+        # The width set every PARAMETER fold in this pass reads (see
+        # ``_hir_param_init_to_cpp``): a MODEL inquiry whose literal argument
+        # carries no kind of its own takes its model from the build's default
+        # width for the literal's class.  Built once, from the session's own
+        # flags, so the converted and native halves of the export index fold
+        # at the same widths.
+        flags = TypeMappingFlags(int_width=ctx.int_width,
+                                 real_width=ctx.real_width,
+                                 compiler=ctx.fortran_compiler,
+                                 mixed_build=ctx.mixed_build)
         # Transitive public-entity set of each CONVERTED module (own
         # declarations + re-exported USE entities, each tagged with its
         # owning module) — the converted analogue of
         # ``external_module_vars``, resolved the same way.
         converted_exports = self._build_converted_module_exports(
-            h_units, module_vars, external_module_vars, module_visibility)
+            h_units, module_vars, external_module_vars, module_visibility,
+            flags)
 
         for hu in h_units:
             self._scan_hir_use(hu, module_use_map, module_rename_map,
                                module_vars, module_visibility,
                                external_module_vars, external_module_use,
                                converted_modules, module_file_map,
-                               converted_exports, rename_owner)
+                               converted_exports, rename_owner, flags)
         self._propagate_host_renames(h_units, module_rename_map,
                                      module_use_map, ctx.global_symbols)
 
@@ -471,7 +482,8 @@ class ModuleUsePass(Pass):
                        converted_modules: Optional[Set[str]] = None,
                        module_file_map: Optional[Dict[str, str]] = None,
                        converted_exports: Optional[Dict[str, Dict[str, Dict]]] = None,
-                       rename_owner: Optional[Dict[Tuple[str, str], str]] = None) -> None:
+                       rename_owner: Optional[Dict[Tuple[str, str], str]] = None,
+                       flags: Optional[TypeMappingFlags] = None) -> None:
         """Recursively scan a HIR unit (and its CONTAINS) for USE statements.
 
         PRIVATE module variables are never imported (Fortran visibility rules).
@@ -599,7 +611,8 @@ class ModuleUsePass(Pass):
                                 init_value, info.get("lit_type", "")
                         else:
                             init_str, lit_type = self._hir_param_init_to_cpp(
-                                init_value, target_cpp_type=cpp_type)
+                                init_value, target_cpp_type=cpp_type,
+                                flags=flags)
                         if init_str is None:
                             continue  # non-literal initializer: legacy path
                         # The inlined literal's kind is the DECLARATION's
@@ -697,7 +710,7 @@ class ModuleUsePass(Pass):
                                module_vars, module_visibility,
                                external_module_vars, external_module_use,
                                converted_modules, module_file_map,
-                               converted_exports)
+                               converted_exports, flags=flags)
 
     @staticmethod
     def _propagate_host_renames(h_units: List[HirUnit],
@@ -1707,6 +1720,17 @@ class ModuleUsePass(Pass):
         # a module variable is typed by is cross-unit shared, so its field
         # offsets must mirror the Fortran compiler regardless of session mode.
         sub.mixed_build = True
+        # This derivation's width set, threaded to every PARAMETER fold below
+        # (``_hir_param_init_to_cpp``): a MODEL inquiry's literal argument
+        # carries no kind of its own when the parser folded a named suffix
+        # into the default-kind sentinel, and the build's default width for
+        # the literal's class is then the remaining authority.  Built here for
+        # the same reason the context is configured here — a native module's
+        # constants must fold at the widths the native Fortran defines them.
+        flags = TypeMappingFlags(int_width=sub.int_width,
+                                 real_width=sub.real_width,
+                                 compiler=sub.fortran_compiler,
+                                 mixed_build=True)
         files = [{'status': 'ok', 'source_path': path, 'id': path,
                   'units': [_to_dict(u) for u in units]}
                  for path, units in parsed.items()]
@@ -1831,7 +1855,7 @@ class ModuleUsePass(Pass):
                 if is_param:
                     init_str, lit_type = self._hir_param_init_to_cpp(
                         info.get('init_value'), param_values,
-                        target_cpp_type=cpp_type)
+                        target_cpp_type=cpp_type, flags=flags)
                     # A SCALAR constant seeds the folding table for the
                     # module's later constants.  A PARAMETER ARRAY does not:
                     # its ``{...}`` initializer is not a scalar value, and
@@ -1986,7 +2010,8 @@ class ModuleUsePass(Pass):
     def _build_converted_module_exports(self, h_units: List[HirUnit],
                                         module_vars: Dict[str, List[Dict]],
                                         external_module_vars: Dict[str, Dict[str, Any]],
-                                        module_visibility: Dict[str, Dict[str, str]]
+                                        module_visibility: Dict[str, Dict[str, str]],
+                                        flags: Optional[TypeMappingFlags] = None
                                         ) -> Dict[str, Dict[str, dict]]:
         """Transitive public-entity set of each CONVERTED module.
 
@@ -2113,7 +2138,7 @@ class ModuleUsePass(Pass):
                     init_str, lit_type = self._hir_param_init_to_cpp(
                         info.get("init_value"), param_values,
                         target_cpp_type=info.get("cpp_type"),
-                        renames=own_renames)
+                        renames=own_renames, flags=flags)
                     if init_str is not None:
                         info["init_value"] = init_str
                         info["lit_type"] = lit_type
@@ -2136,7 +2161,8 @@ class ModuleUsePass(Pass):
     def _hir_param_init_to_cpp(self, init_expr: Optional[HirExpr],
                                param_values: Optional[Dict[str, str]] = None,
                                target_cpp_type: Optional[Any] = None,
-                               renames: Optional[Dict[str, str]] = None
+                               renames: Optional[Dict[str, str]] = None,
+                               flags: Optional[TypeMappingFlags] = None
                                ) -> Tuple[Optional[str], str]:
         """Render a PARAMETER initializer (HIR) to ``(C++ literal, lit_type)``.
 
@@ -2156,13 +2182,16 @@ class ModuleUsePass(Pass):
         this module's USE-rename alias map (``{local: declared}``) — an alias
         is never a symbol, so a constant spelled with one (``integer,
         parameter :: body_value = json_ck`` where the ``USE`` bound ``json_ck
-        => ck``) folds to nothing without it.
+        => ck``) folds to nothing without it.  *flags* is the build's width
+        set, threaded to the renderer's MODEL-inquiry fold (a literal argument
+        carrying no kind of its own takes its width from the declaration, and
+        failing that from the build).
         """
         if init_expr is None:
             return None, ""
         init_str = resolve_hir_param_expr(
             init_expr, param_values=param_values,
-            target_cpp_type=target_cpp_type, renames=renames)
+            target_cpp_type=target_cpp_type, renames=renames, flags=flags)
         if init_str is None:
             return None, ""
         return init_str, self._infer_hir_param_lit_type(init_expr)

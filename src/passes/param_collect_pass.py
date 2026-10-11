@@ -94,7 +94,7 @@ class ParamCollectPass(Pass):
             # (gap_param_refs_module_param / MYSTRAN EPSCALC).
             seed_param_values_from_imports(
                 self._param_values, ctx.external_module_use,
-                hu.file_id, hu.name.lower())
+                hu.file_id, hu.name.lower(), flags=flags)
             self._scan_hir_unit(hu, result, flags, ctx, seen_by_file)
         ctx.global_symbols.set_current_unit(None)
 
@@ -319,4 +319,4 @@ class ParamCollectPass(Pass):
             expr, param_values=self._param_values,
             target_cpp_type=target_cpp_type,
             struct_types=self._struct_types,
-            renames=self._renames) or ""
+            renames=self._renames, flags=flags) or ""

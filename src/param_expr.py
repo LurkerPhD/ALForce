@@ -42,7 +42,8 @@ from src.hir.nodes import (
     HirArrayConstructor, HirExpr, HirCallArg,
 )
 from src.intrinsics import FORTRAN_INTRINSIC_TO_C
-from src.type_mapping import literal_to_cpp, split_literal_kind_suffix
+from src.type_mapping import (TypeMappingFlags, literal_to_cpp,
+                              split_literal_kind_suffix)
 
 
 # ── The numeric MODEL, as VALUES ──────────────────────────────────
@@ -210,8 +211,68 @@ def _literal_value(expr: HirLiteral) -> Optional[Union[int, float]]:
     return None
 
 
+def _same_type_class(lit: HirLiteral, cpp_type: Optional[Any]) -> bool:
+    """True when *cpp_type* denotes the same Fortran CLASS as *lit*.
+
+    The only question the DECLARATION can answer about a literal ARGUMENT is
+    asked here (``_literal_model_type``), and only when the build's flags are
+    unavailable: a literal of another class was never the declaration's kind,
+    so ``INTEGER, PARAMETER :: n = PRECISION(1.0) + 6`` asks the REAL model
+    for ``1.0`` — answering from the INTEGER declaration gave either no fold
+    at all (PRECISION is not in an integer's model) or a silently wrong one
+    (DIGITS is 24 for REAL and 31 for INTEGER).
+
+    Class, not width: this is the coarse "same kind of thing" test the
+    flagless fallback needs, and it is all it can honestly claim — the width
+    of a default-kind literal is the BUILD's, which is what ``flags`` is for.
+    """
+    if cpp_type is None:
+        return False
+    from src.cpp_ir.cpp_types import is_integer_cpp_type
+    lit_integer = (lit.lit_type or "").upper() in ("INTEGER", "LOGICAL")
+    return is_integer_cpp_type(cpp_type) == lit_integer
+
+
+def _literal_model_type(inner: HirLiteral,
+                        target_cpp_type: Optional[Any],
+                        flags: Optional[TypeMappingFlags]) -> Optional[Any]:
+    """The C++ type naming the MODEL a literal ARGUMENT of a model inquiry has.
+
+    The literal's OWN type is the authority, and ``literal_cpp_type`` is the
+    rule that states it — the same rule ``ExprTypeResolutionPass`` writes onto
+    ``HirLiteral.cpp_type``, so the model a fold answers with cannot disagree
+    with the type the literal is emitted as.  It reads an explicit kind suffix
+    (``1.0_8`` → f2c_r4/f2c_r8 by that width) and otherwise applies the
+    BUILD's default width for the literal's class, which is what makes
+    ``PRECISION(1.0)`` answer 15 (not 6) in a ``-r8`` session and
+    ``DIGITS(1.0d0)`` answer 53 whatever the flags say.
+
+    The DECLARATION is consulted only when no build context was threaded in
+    (``flags is None`` — a unit test, ``cpp_ir``'s block-data DATA path), and
+    then only for a literal of the SAME CLASS with no surviving kind suffix.
+    That is the one case where the declaration is legitimate evidence: the
+    literal's width is unspellable without flags, and the declaration's
+    storage type is what its class's default resolved to in this unit.  It is
+    deliberately NOT a first choice — taking it for a literal that carries a
+    kind of its own folded ``real(4) :: y = digits(1.0d0)`` against the
+    single-precision model (24 where gfortran answers 53).
+
+    ``None`` when neither authority can name the type — the caller keeps the
+    inquiry unfolded rather than answering for the wrong model.
+    """
+    if flags is not None:
+        from src.hir.type_identity import literal_cpp_type
+        built = literal_cpp_type(inner, flags.int_width, flags.real_width)
+        if built is not None:
+            return built
+    if not (inner.kind or 0) and _same_type_class(inner, target_cpp_type):
+        return target_cpp_type
+    return None
+
+
 def _model_inquiry_value(name: str, expr: HirFunctionCall,
-                         target_cpp_type: Optional[Any] = None
+                         target_cpp_type: Optional[Any] = None,
+                         flags: Optional[TypeMappingFlags] = None
                          ) -> Optional[int]:
     """The integer value of a MODEL inquiry call, or None when its model is
     not one this table holds (see ``_MODEL_BY_TYPE``).
@@ -225,23 +286,21 @@ def _model_inquiry_value(name: str, expr: HirFunctionCall,
     stopped folding, which is how a cross-file module PARAMETER silently lost
     both its inlined literal and its declaration.
 
-    ``target_cpp_type`` is the DECLARATION's type, which the caller already
-    holds in both paths.  It is used only when the argument carries no type of
-    its own, and only when the argument is a LITERAL: a bare literal's kind IS
-    the declaration's kind, so the model follows.  An argument the fold has no
-    evidence for keeps returning None — ``DIGITS`` is 24 for REAL and 31 for
-    INTEGER, so answering the wrong model is a silent wrong VALUE, worse than
-    not folding (pinned by
-    ``test_model_inquiry_must_not_guess_when_the_type_is_unknown``).
+    An argument the fold has no evidence for keeps returning None —
+    ``DIGITS`` is 24 for REAL and 31 for INTEGER, so answering the wrong
+    model is a silent wrong VALUE, worse than not folding (pinned by
+    ``test_model_inquiry_must_not_guess_when_the_type_is_unknown``).  The
+    evidence a literal argument carries is read by ``_literal_model_type``
+    (the literal's own type, or the declaration's when it is the same class).
     """
     if not expr.args:
         return None
     first = expr.args[0]
     inner = first.expr if isinstance(first, HirCallArg) else first
     type_name = getattr(getattr(inner, 'cpp_type', None), 'name', '') or ''
-    if not type_name and target_cpp_type is not None \
-            and isinstance(inner, HirLiteral):
-        type_name = getattr(target_cpp_type, 'name', '') or ''
+    if not type_name and isinstance(inner, HirLiteral):
+        type_name = getattr(_literal_model_type(inner, target_cpp_type, flags),
+                            'name', '') or ''
     model = _MODEL_BY_TYPE.get(type_name)
     if model is None:
         return None
@@ -251,7 +310,8 @@ def _model_inquiry_value(name: str, expr: HirFunctionCall,
 def _value_of(expr: Optional[HirExpr],
               param_values: Optional[Dict[str, str]],
               target_cpp_type: Optional[Any] = None,
-              renames: Optional[Mapping[str, str]] = None
+              renames: Optional[Mapping[str, str]] = None,
+              flags: Optional[TypeMappingFlags] = None
               ) -> Optional[Union[int, float]]:
     """The numeric VALUE of a constant expression, or None when unknown.
 
@@ -278,21 +338,24 @@ def _value_of(expr: Optional[HirExpr],
             return None
         return _numeral_value(val)
     if isinstance(expr, HirUnaryOp):
-        v = _value_of(expr.operand, param_values, target_cpp_type, renames)
+        v = _value_of(expr.operand, param_values, target_cpp_type, renames,
+                      flags)
         if v is None:
             return None
         return -v if expr.op.strip() == "-" else v
     if isinstance(expr, HirBinaryOp):
-        return _binary_value(expr, param_values, target_cpp_type, renames)
+        return _binary_value(expr, param_values, target_cpp_type, renames,
+                             flags)
     if isinstance(expr, HirFunctionCall):
-        return _call_value(expr, param_values, target_cpp_type, renames)
+        return _call_value(expr, param_values, target_cpp_type, renames, flags)
     return None
 
 
 def _binary_value(expr: HirBinaryOp,
                   param_values: Optional[Dict[str, str]],
                   target_cpp_type: Optional[Any] = None,
-                  renames: Optional[Mapping[str, str]] = None
+                  renames: Optional[Mapping[str, str]] = None,
+                  flags: Optional[TypeMappingFlags] = None
                   ) -> Optional[Union[int, float]]:
     """Fold a constant binary operation to its numeric value, or None.
 
@@ -303,8 +366,8 @@ def _binary_value(expr: HirBinaryOp,
     arithmetic whose value this fold does not model at all (it returns None
     rather than a float the source never asked for).
     """
-    lv = _value_of(expr.left, param_values, target_cpp_type, renames)
-    rv = _value_of(expr.right, param_values, target_cpp_type, renames)
+    lv = _value_of(expr.left, param_values, target_cpp_type, renames, flags)
+    rv = _value_of(expr.right, param_values, target_cpp_type, renames, flags)
     if lv is None or rv is None:
         return None
     op = expr.op.strip()
@@ -332,7 +395,8 @@ def _binary_value(expr: HirBinaryOp,
 def _call_value(expr: HirFunctionCall,
                 param_values: Optional[Dict[str, str]],
                 target_cpp_type: Optional[Any] = None,
-                renames: Optional[Mapping[str, str]] = None
+                renames: Optional[Mapping[str, str]] = None,
+                flags: Optional[TypeMappingFlags] = None
                 ) -> Optional[Union[int, float]]:
     """Fold an intrinsic call to its numeric value, or None.
 
@@ -344,7 +408,7 @@ def _call_value(expr: HirFunctionCall,
     """
     name = (expr.name or "").upper()
     if name in _MODEL_INQUIRIES:
-        return _model_inquiry_value(name, expr, target_cpp_type)
+        return _model_inquiry_value(name, expr, target_cpp_type, flags)
     if name not in _VALUE_OF_FIRST_ARG and name not in _VALUE_OF_ALL_ARGS:
         return None
     if not expr.args:
@@ -356,7 +420,7 @@ def _call_value(expr: HirFunctionCall,
     vals: List[Union[int, float]] = []
     for a in wanted:
         inner = a.expr if isinstance(a, HirCallArg) else a
-        v = _value_of(inner, param_values, target_cpp_type, renames)
+        v = _value_of(inner, param_values, target_cpp_type, renames, flags)
         if v is None:
             return None
         vals.append(v)
@@ -373,10 +437,21 @@ def _call_value(expr: HirFunctionCall,
 def resolve_hir_param_expr(expr: Optional[HirExpr], param_values: Optional[Dict[str, str]] = None,
                            target_cpp_type: Optional[Any] = None,
                            struct_types: Optional[Dict[str, list]] = None,
-                           renames: Optional[Mapping[str, str]] = None) -> Optional[str]:
+                           renames: Optional[Mapping[str, str]] = None,
+                           flags: Optional[TypeMappingFlags] = None) -> Optional[str]:
     """Resolve a HIR constant expression to a C++ literal string.
 
     Returns ``None`` when *expr* is not a renderable compile-time constant.
+
+    *flags* is the build's flag set (``-i4``/``-i8``, ``-r4``/``-r8``) — the
+    authority for the width of a literal that carries no kind of its own.  A
+    MODEL inquiry (``PRECISION(1.0)``) asks about a TYPE, so folding it needs
+    to know which type its literal argument has; ``_literal_model_type`` asks
+    it from the literal's own kind when one is spelled, and from this build
+    otherwise.  Callers that already hold the flags pass them; a caller
+    without a build context (a unit test, ``cpp_ir``'s block-data DATA path)
+    omits them and the model of an unspelled literal stays unresolved rather
+    than guessed.
 
     ``struct_types`` is the derived-type component authority
     (``src/hir/struct_ctor.struct_type_map``: type → component names and their
@@ -408,22 +483,26 @@ def resolve_hir_param_expr(expr: Optional[HirExpr], param_values: Optional[Dict[
             return _as_complex(str(val), target_cpp_type)
         return None
     if isinstance(expr, HirBinaryOp):
-        return _resolve_binary(expr, param_values, target_cpp_type, renames)
+        return _resolve_binary(expr, param_values, target_cpp_type, renames,
+                               flags)
     if isinstance(expr, HirUnaryOp):
-        return _resolve_unary(expr, param_values, target_cpp_type, renames)
+        return _resolve_unary(expr, param_values, target_cpp_type, renames,
+                              flags)
     if isinstance(expr, HirFunctionCall):
         return _resolve_call(expr, param_values, target_cpp_type, struct_types,
-                             renames)
+                             renames, flags)
     if isinstance(expr, HirArrayConstructor):
         return _resolve_array_constructor(expr, param_values, struct_types,
-                                          renames)
+                                          renames, flags)
     return None
 
 
 def seed_param_values_from_imports(param_values: Dict[str, str],
                                    external_module_use: Optional[Dict[Tuple[str, str], Dict[str, Dict]]],
                                    file_id: str,
-                                   unit_name: str) -> None:
+                                   unit_name: str,
+                                   flags: Optional[TypeMappingFlags] = None
+                                   ) -> None:
     """Fold USE-imported module PARAMETERs into *param_values* (in place).
 
     Reads the ModuleUsePass authority (``external_module_use``, keyed by
@@ -453,7 +532,7 @@ def seed_param_values_from_imports(param_values: Dict[str, str],
         if init is None:
             continue
         rendered: Optional[str] = init if isinstance(init, str) \
-            else resolve_hir_param_expr(init, param_values)
+            else resolve_hir_param_expr(init, param_values, flags=flags)
         if rendered:
             param_values.setdefault(local.lower(), rendered)
             orig = (info.get("name") or local).lower()
@@ -462,7 +541,8 @@ def seed_param_values_from_imports(param_values: Dict[str, str],
 
 def _resolve_array_constructor(expr: HirArrayConstructor, param_values: Optional[Dict[str, str]],
                                struct_types: Optional[Dict[str, list]] = None,
-                               renames: Optional[Mapping[str, str]] = None
+                               renames: Optional[Mapping[str, str]] = None,
+                               flags: Optional[TypeMappingFlags] = None
                                ) -> Optional[str]:
     """Resolve a PARAMETER array constructor to a C++ initializer list.
 
@@ -478,7 +558,8 @@ def _resolve_array_constructor(expr: HirArrayConstructor, param_values: Optional
     parts = []
     for elem in expr.elements:
         s = resolve_hir_param_expr(elem, param_values,
-                                   struct_types=struct_types, renames=renames)
+                                   struct_types=struct_types, renames=renames,
+                                   flags=flags)
         if s is None:
             return None
         parts.append(s)
@@ -589,18 +670,20 @@ def _has_non_constexpr_dep(expr: Optional[HirExpr], param_values: Optional[Dict[
 
 def _resolve_binary(expr: HirBinaryOp, param_values: Optional[Dict[str, str]],
                     target_cpp_type: Optional[Any] = None,
-                    renames: Optional[Mapping[str, str]] = None
+                    renames: Optional[Mapping[str, str]] = None,
+                    flags: Optional[TypeMappingFlags] = None
                     ) -> Optional[str]:
     """Resolve a constant HirBinaryOp to its folded C++ literal."""
     if _has_non_constexpr_dep(expr, param_values, renames):
         return None
-    v = _binary_value(expr, param_values, target_cpp_type, renames)
+    v = _binary_value(expr, param_values, target_cpp_type, renames, flags)
     return None if v is None else str(v)
 
 
 def _resolve_unary(expr: HirUnaryOp, param_values: Optional[Dict[str, str]],
                    target_cpp_type: Optional[Any] = None,
-                   renames: Optional[Mapping[str, str]] = None
+                   renames: Optional[Mapping[str, str]] = None,
+                   flags: Optional[TypeMappingFlags] = None
                    ) -> Optional[str]:
     """Resolve a constant HirUnaryOp to its folded C++ literal."""
     op = expr.op.strip()
@@ -610,7 +693,7 @@ def _resolve_unary(expr: HirUnaryOp, param_values: Optional[Dict[str, str]],
     # merely unresolved.
     if op not in ("+", "-"):
         return None
-    v = _value_of(expr.operand, param_values, target_cpp_type, renames)
+    v = _value_of(expr.operand, param_values, target_cpp_type, renames, flags)
     if v is None:
         return None
     return str(-v if op == "-" else v)
@@ -631,7 +714,8 @@ _BITOP_TEMPLATED = {"NOT": "bit_not", "AND": "bit_and", "OR": "bit_or",
 def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
                   target_cpp_type: Optional[Any] = None,
                   struct_types: Optional[Dict[str, list]] = None,
-                  renames: Optional[Mapping[str, str]] = None
+                  renames: Optional[Mapping[str, str]] = None,
+                  flags: Optional[TypeMappingFlags] = None
                   ) -> Optional[str]:
     """Resolve an intrinsic function call in a constant expression."""
     name = (expr.name or "").upper()
@@ -663,7 +747,7 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
             rendered = value if isinstance(value, str) else \
                 resolve_hir_param_expr(value, param_values,
                                        struct_types=struct_types,
-                                       renames=renames)
+                                       renames=renames, flags=flags)
             if rendered is None:
                 return None
             parts.append(rendered)
@@ -743,7 +827,7 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
     # answered for a double.  An argument whose model this fold does not
     # hold keeps the call, as before.
     if name in _MODEL_INQUIRIES:
-        _mv = _model_inquiry_value(name, expr, target_cpp_type)
+        _mv = _model_inquiry_value(name, expr, target_cpp_type, flags)
         if _mv is not None:
             return str(_mv)
     # A table entry may carry a ``{w}`` placeholder for a helper whose result
@@ -776,7 +860,7 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
         # component's value may itself be a structure constructor.
         inner_str = resolve_hir_param_expr(inner, param_values,
                                            target_cpp_type, struct_types,
-                                           renames)
+                                           renames, flags)
         if inner_str is None:
             return None
         raw_args.append(inner_str)

@@ -628,6 +628,38 @@ class FortranParser(_ExprMixin):
         pending, self._pending_directives = self._pending_directives, []
         body[0:0] = pending
 
+    def _flush_trailing_directives(self, units: List[ASTNode]) -> None:
+        """Attach directives left over at end-of-file to the last unit.
+
+        A directive is attached to the unit that FOLLOWS it
+        (:meth:`_flush_directives`), because that is where the source put it.
+        A directive after the LAST unit has no unit to follow, so the buffer
+        was discarded when ``parse`` returned and the line vanished from the
+        generated C++.
+
+        json-fortran's ``test/jf_test_*.F90`` all end with the ``#endif``
+        pairing their leading ``#ifndef INTEGRATED_TESTS``: the closer was
+        dropped while the opener was emitted, and the resulting ``.cpp`` was
+        ``error: unterminated #ifndef`` (BUILD_FAIL).
+
+        The unit that PRECEDES such a directive is the one it closes, so the
+        lines go to its END -- the mirror image of the leading rule.  Held
+        there, the file's ``#ifdef``/``#endif`` stream stays balanced inside
+        one unit, instead of being split across two units, which is what the
+        drop-a-dead-unit gate turns into an orphan ``#endif``
+        (``FortranASTToHIRPass.run``).  A file with no unit that can hold a
+        body (or no unit at all) still emits nothing: there is nowhere in the
+        C++ for the line to go.
+        """
+        if not self._pending_directives:
+            return
+        for unit in reversed(units):
+            body = getattr(unit, "body", None)
+            if body is not None:
+                body.extend(self._pending_directives)
+                break
+        self._pending_directives = []
+
     def parse(self) -> List[ASTNode]:
         """Parse the token stream into a list of top-level program units."""
         units: List[ASTNode] = []
@@ -692,6 +724,10 @@ class FortranParser(_ExprMixin):
                 break
             if len(units) > before:
                 self._flush_directives(units)
+        # Whatever is still buffered here sits after the LAST unit: there is
+        # no following unit to hand it to, so it belongs to the end of the
+        # last one (see `_flush_trailing_directives`).
+        self._flush_trailing_directives(units)
         return units
 
     def _try_parse_unit(self, parse_method: Callable[[], _T]

@@ -47,7 +47,8 @@ from src.hir.nodes import (
     HirVariable, HirStructureDef, HirUnit, HirExpr, HirStructureMember,
     HirSymbol,
 )
-from src.cpp_ir.cpp_types import CppArrayType, CppStringType, CppType
+from src.cpp_ir.cpp_types import (CppArrayType, CppStringType, CppType,
+                                  char_kind_of)
 
 
 class CharLenResolutionPass(Pass):
@@ -245,7 +246,10 @@ class CharLenResolutionPass(Pass):
                     # Keep the unit return type in sync with the result
                     # declaration: the automatic-length ABI (hidden result
                     # buffer + length) is exactly the assumed-length one.
-                    hu.return_type = CppStringType(length=-1)
+                    # The result's CHARACTER KIND rides along — it is the
+                    # other half of the result's type (F2018 7.4.4.2).
+                    hu.return_type = CppStringType(
+                        length=-1, char_kind=stmt.kind or 0)
                 progress = True
                 continue
             stmt.length = length
@@ -254,7 +258,8 @@ class CharLenResolutionPass(Pass):
             for sym in stmt.variables:
                 self._retype_symbol(sym, length, ctx, hu.name.lower())
             if declares_result:
-                hu.return_type = CppStringType(length=length)
+                hu.return_type = CppStringType(
+                    length=length, char_kind=stmt.kind or 0)
             progress = True
         return progress, deferred
 
@@ -396,6 +401,10 @@ class CharLenResolutionPass(Pass):
         stmt.length = -1
         gs = ctx.global_symbols
         for sym in stmt.variables:
+            # The declared CHARACTER KIND (F2018 7.4.4.2) is not what this
+            # degradation is about, so it travels with each replacement type —
+            # losing it would revert the symbol to the default-kind identity.
+            _kind = char_kind_of(sym.cpp_type)
             if sym.name.lower() in dummy_names:
                 # Assumed-length marker, not None: CharLenPass identifies the
                 # parameter via ``stmt.length == -1`` and lowering emits the
@@ -404,10 +413,10 @@ class CharLenResolutionPass(Pass):
                 # symbol's ``cpp_type`` — a None here would leave each use of
                 # the dummy (e.g. ``WRITE(...,) word``) untyped and fail the
                 # H008 gate.
-                sym.cpp_type = CppStringType(length=-1)
+                sym.cpp_type = CppStringType(length=-1, char_kind=_kind)
                 gsym = gs.get(sym.name.lower())
                 if gsym is not None:
-                    gsym.cpp_type = CppStringType(length=-1)
+                    gsym.cpp_type = CppStringType(length=-1, char_kind=_kind)
                 continue
             # Local automatic-length CHARACTER: replace the placeholder
             # fstring<1> with the runtime-length fstring_dyn.  The length
@@ -425,7 +434,8 @@ class CharLenResolutionPass(Pass):
             new_type: CppType
             if (isinstance(scalar_type, CppStringType)
                     and not scalar_type.deferred):
-                new_scalar = CppStringType(length=0, deferred=True)
+                new_scalar = CppStringType(length=0, deferred=True,
+                                           char_kind=_kind)
                 if isinstance(sym.cpp_type, CppArrayType):
                     arr_type = sym.cpp_type
                     new_type = CppArrayType(
@@ -522,9 +532,15 @@ class CharLenResolutionPass(Pass):
     def _retype_symbol(self, sym: HirSymbol, length: int, ctx: PassContext,
                        module_name: str = "") -> None:
         """Rewrite one declared symbol's cpp_type for the resolved length."""
-        new_scalar = CppStringType(length=length)
-        new_type: CppType
         existing = getattr(sym, 'cpp_type', None)
+        # The CHARACTER KIND type parameter is not this pass's subject, so it
+        # is carried over from the type being replaced — rebuilding without it
+        # would silently revert a non-default kind to the default one, and the
+        # KIND is what tells two specifics of one generic apart.  An array of
+        # CHARACTER carries it on the element type (``char_kind_of``).
+        new_scalar = CppStringType(
+            length=length, char_kind=char_kind_of(existing))
+        new_type: CppType
         if isinstance(existing, CppArrayType):
             new_type = CppArrayType(
                 element_type=new_scalar,

@@ -385,8 +385,17 @@ class KindResolutionPass(Pass):
             ft = sym.fortran_type
             if not ft:
                 continue
+            # ``deferred`` is the DECLARATION's own flag and is not derivable
+            # from (ft, kind, length): a ``CHARACTER(KIND=..., LEN=:),
+            # ALLOCATABLE`` declaration normalizes LEN=: to length 0, which is
+            # indistinguishable from "no length stated".  Rebuilding without
+            # it turned the deferred-length descriptor into a length-1
+            # ``fstring<1>`` (measured: ``s = 'ok'`` printed ``o``, because the
+            # assignment truncated to the wrongly-fixed width).
             new_scalar = fortran_to_cpp_type(
-                FortranType.from_decl(ft, kind, stmt.length), flags)
+                FortranType.from_decl(
+                    ft, kind, stmt.length,
+                    deferred=getattr(stmt, 'length_deferred', False)), flags)
             if new_scalar is None or is_void_cpp_type(new_scalar):
                 continue
             new_type = apply_array_shape(sym.cpp_type, new_scalar)

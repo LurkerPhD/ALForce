@@ -52,6 +52,7 @@ from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
                            F2C_DOUBLE_CTOR, F2C_LOGICAL_CTOR,
                            complex_ctor_name)
 from src.type_mapping import int_type_name, double_precision_size
+from src.kind_defaults import KIND_CHARACTER
 from src.cpp_ir.cpp_types import is_scalar_descriptor_type
 from src.hir.owning import descriptor_element_type
 from src.hir.nodes import HirExpr, HirLiteral, HirArrayConstructor, HirImpliedDo
@@ -222,14 +223,35 @@ def _ac_value_type_and_rank(expr: Optional[HirExpr],
     return t, 0
 
 
-# The identity of every CHARACTER type.  A Fortran CHARACTER dummy accepts a
-# CHARACTER actual of ANY length: an assumed-length dummy takes the actual's
-# length (F2018 15.5.2.4), and an explicit-length one is padded or truncated
-# on association.  The LEN type parameter is therefore not part of the type
-# this comparison is about — which is also why the standard (F2018 15.5.2.4
-# p2) forbids two specifics of one generic from differing merely in an
-# assumed or deferred LEN.  One class, one identity, whatever the length.
+# The identity of every CHARACTER type of the PROCESSOR'S DEFAULT kind.  A
+# Fortran CHARACTER dummy accepts a CHARACTER actual of ANY length: an
+# assumed-length dummy takes the actual's length (F2018 15.5.2.4), and an
+# explicit-length one is padded or truncated on association.  The LEN type
+# parameter is therefore not part of the type this comparison is about —
+# which is also why the standard (F2018 15.5.2.4 p2) forbids two specifics of
+# one generic from differing merely in an assumed or deferred LEN.  One
+# class, one identity, whatever the length.
+#
+# The KIND type parameter is a DIFFERENT matter: it selects the character
+# SET (F2018 7.4.4.2), so ``character(kind=ISO_10646)`` and the default-kind
+# ``character`` are different Fortran types and may be the two specifics of
+# one generic (json-fortran's mixed-kind ``//`` is exactly that).  It is
+# therefore part of the identity — spelled with the kind value so an
+# undeclared (0) kind and a declared one differ.
 _CHARACTER_IDENTITY = "CHARACTER"
+
+
+def _character_identity(char_kind: int) -> str:
+    """The comparable identity of a CHARACTER type of kind *char_kind*.
+
+    Kind 0 is the parser's "no kind stated" sentinel and denotes the DEFAULT
+    kind (``kind_defaults.KIND_CHARACTER``), so the two spellings of the
+    default — ``character`` and ``character(kind=1)`` — are one Fortran type
+    and must compare equal.  Any other kind is its own character set.
+    """
+    if char_kind in (0, KIND_CHARACTER):
+        return _CHARACTER_IDENTITY
+    return f"CHARACTER(KIND={char_kind})"
 
 
 # The identity of a PROCEDURE.  A procedure is not data: its value is an
@@ -259,13 +281,16 @@ def cpp_type_identity(cpp_type: Optional[CppType]) -> Optional[str]:
     ``_match_procedure`` asks of a dummy and an actual.  Three classes of
     answer, and only three:
 
-    * a **CHARACTER** is identified by its CLASS (``CppStringType``, whatever
-      its length / deferred / allocatable flags).  This is the class whose
+    * a **CHARACTER** is identified by its CLASS and its KIND type
+      parameter (``CppStringType``, whatever its length / deferred /
+      allocatable flags, plus ``char_kind``).  This is the class whose
       identity is NOT its name: its C++ form spells the length
       (``f2c::fstring<8>``), and two CHARACTER types of different length ARE
       the same type for this question — an assumed-length dummy takes the
       actual's length (F2018 15.5.2.4 p1), which is also why the standard
-      forbids two specifics of one generic from differing merely in LEN.
+      forbids two specifics of one generic from differing merely in LEN.  The
+      KIND, on the other hand, selects the character SET, so it IS part of
+      the type and is what tells a mixed-kind generic's specifics apart.
     * a **PROCEDURE** (``_PROCEDURE_IDENTITY``) is identified as the
       procedure itself, in either of the ABI's two spellings of a code
       address (see that constant).  It has no ``name``, so the declared-name
@@ -295,7 +320,7 @@ def cpp_type_identity(cpp_type: Optional[CppType]) -> Optional[str]:
     match.
     """
     if isinstance(cpp_type, CppStringType):
-        return _CHARACTER_IDENTITY
+        return _character_identity(getattr(cpp_type, 'char_kind', 0) or 0)
     if isinstance(cpp_type, CppPointerType) and cpp_type.is_proc_designator:
         # A procedure designator — the ONE spelling of "this name's value is
         # an entry point" (``procedure_designator_cpp_type``).  The marker is

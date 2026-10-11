@@ -225,12 +225,16 @@ class FortranType:
         ``None`` — the body reaches the same state for either (``bool(None)``
         and ``bool([])`` both mean "not an array"; ``list(None)`` is never
         reached because the ``else []`` branch supplies the empty list).
+
+        For CHARACTER, ``kind`` is its KIND type parameter — an independent
+        type parameter from the LEN carried in ``length``, and the one that
+        ``KIND_TO_BYTE_SIZE`` keys on.
         """
         upper = var_type.upper()
         is_arr = bool(dimension)
         dims = list(dimension) if dimension else []
         if upper == "CHARACTER":
-            return CharacterType(base="CHARACTER", length=length,
+            return CharacterType(base="CHARACTER", kind=kind, length=length,
                                  deferred=deferred, is_array=is_arr,
                                  dimensions=dims)
         if upper.startswith("TYPE("):

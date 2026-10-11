@@ -17,6 +17,7 @@ from src.cpp_ir.cpp_types import (
     is_void_cpp_type,
     CppFundamentalType, CppArrayType, CppStringType,
     CppTemplateType, CppNamedType, KIND_PTR_ARRAY, KIND_SCALAR_PTR,
+    char_kind_of,
 )
 from src.abi.mangle import safe_ident
 from src.abi.names import F2C_INTEGER_CTOR
@@ -444,7 +445,8 @@ class DeclResolutionPass(Pass):
                 if sym.cpp_type.deferred and not sym.cpp_type.allocatable:
                     sym.cpp_type = CppStringType(
                         length=sym.cpp_type.length, deferred=True,
-                        allocatable=True)
+                        allocatable=True,
+                        char_kind=char_kind_of(sym.cpp_type))
                 continue
             sym.cpp_type = CppTemplateType(
                 kind=KIND_SCALAR_PTR,

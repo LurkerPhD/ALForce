@@ -93,22 +93,27 @@ def select_kind_from_precision(name: str, p: int,
 
 # ── SELECTED_CHAR_KIND(NAME) ───────────────────────────────────────
 # F2018 16.9.163: the argument is a character SET NAME, so the inquiry is
-# answered by name rather than by precision, and the standard splits the
-# two failure answers:
-#   * a name that is no character set at all  -> the standard's -1
-#   * a character set the processor does not support -> -2
-# Both are negative and therefore unusable as a kind, which is exactly how
-# a kind selector spelled through this call has to behave when it cannot be
-# answered: the declaration keeps no explicit kind instead of taking a wrong
-# width.  The supported subset mirrors the runtime's model — f2c's character
-# type is a byte string, so the default set (an ASCII superset on every
-# target) is kind 1 and the UCS-4 set has no representable kind.
+# answered by name rather than by precision.  A name that is no character
+# set at all answers the standard's -1, which is unusable as a kind — so a
+# kind selector spelled through this call keeps no explicit kind instead of
+# taking a wrong width.
+#
+# The names this table knows are the sets this processor provides, with the
+# KIND value gfortran assigns each: DEFAULT / ASCII are the one-byte set
+# (kind 1), and ISO 10646 is the four-byte UCS-4 set (kind 4).  The KIND
+# value matters even though the emitted C++ character representation is a
+# byte string for both: CHARACTER's KIND type parameter selects the
+# character SET, so it is part of the type — the two kinds may be the
+# specifics that a single generic (an ``INTERFACE OPERATOR(//)`` over both)
+# is distinguished by, and a kind selector that folded to "no value" would
+# leave that generic's reference unresolved or resolved to the wrong
+# specific.
 CHAR_KIND_NO_SUCH_SET = -1
-CHAR_KIND_UNSUPPORTED_SET = -2
+CHAR_KIND_UCS4 = 4
 _CHAR_SET_NAMES = {
     "DEFAULT": KIND_CHARACTER,      # the processor's default character set
     "ASCII": KIND_CHARACTER,        # == the default set on the targets f2c models
-    "ISO_10646": CHAR_KIND_UNSUPPORTED_SET,   # UCS-4: no byte-string kind
+    "ISO_10646": CHAR_KIND_UCS4,    # UCS-4: 4-byte characters
 }
 
 
@@ -123,13 +128,12 @@ def select_char_kind(request: str) -> Optional[int]:
     Fortran, so surrounding blanks and the literal's quotes are removed
     before the comparison.
 
-    A negative answer (``CHAR_KIND_NO_SUCH_SET`` / ``CHAR_KIND_UNSUPPORTED_SET``)
-    is the standard's own answer for "no such character set" and "not
-    supported by this processor" respectively, and is returned to the caller
-    as-is: it is a value the program may legitimately compare against, not an
-    error.  ``None`` is reserved for an argument this function cannot read at
-    all (an empty string), which is a question for the caller's evaluator, not
-    for this rule.
+    A negative answer (``CHAR_KIND_NO_SUCH_SET``) is the standard's own answer
+    for "no such character set", returned to the caller as-is: it is a value
+    the program may legitimately compare against, not an error.  ``None`` is
+    reserved for an argument this function cannot read at all (an empty
+    string), which is a question for the caller's evaluator, not for this
+    rule.
     """
     if request is None:
         return None

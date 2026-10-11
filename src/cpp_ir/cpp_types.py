@@ -258,6 +258,34 @@ class CppStringType(CppType):
                                # it owns nothing, so it stays ``fstring_dyn``.
                                # The distinction is a declared ATTRIBUTE, not
                                # a shape, which is why it rides on the type.
+    char_kind: int = 0  # CHARACTER's KIND type parameter (F2018 7.4.4.2),
+                        # independent of the LEN above.  0 = the default kind.
+                        # A NON-default kind (ISO 10646 / UCS-4) selects a
+                        # different character set, which is a different
+                        # Fortran type — the only thing that tells two
+                        # ``character(kind=...)`` type specs apart.
+
+
+def char_kind_of(cpp_type: Optional[CppType]) -> int:
+    """The CHARACTER KIND type parameter a type carries — the ONE accessor.
+
+    Every pass that rebuilds a ``CppStringType`` for a reason unrelated to
+    the KIND (a resolved length, a degraded assumed length, an imported
+    signature) must carry the kind over, or the rebuilt type silently
+    reverts to the default kind and stops matching the generic specific it
+    belongs to.  That rule lives here rather than in each pass, so a future
+    CHARACTER type parameter has one place to teach instead of five.
+
+    A CHARACTER ARRAY carries its type parameters on the ELEMENT type (every
+    element is a ``CppStringType``), so the array shape is looked through.
+    A non-CHARACTER type has no kind and answers the default (0).
+    """
+    t = cpp_type
+    if isinstance(t, CppArrayType):
+        t = t.element_type
+    if isinstance(t, CppStringType):
+        return t.char_kind or 0
+    return 0
 
 
 def is_scalar_descriptor_type(t: Optional[CppType]) -> bool:

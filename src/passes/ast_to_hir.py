@@ -431,7 +431,14 @@ class FortranASTToHIRPass(Pass):
                         char_len = -1
                     elif not char_len or char_len == 0:
                         char_len = 1
-                    return CppStringType(length=char_len)
+                    # CHARACTER's KIND type parameter rides along: it selects
+                    # the character SET, so a function returning an ISO 10646
+                    # (UCS-4) string is a different Fortran type from one
+                    # returning the default-kind string — which is what lets a
+                    # generic interface tell such specifics apart.
+                    return CppStringType(
+                        length=char_len,
+                        char_kind=item.get("kind", 0) or 0)
                 if var_type in ("INTEGER", "REAL", "COMPLEX", "LOGICAL"):
                     vkind = item.get("kind", 0) or vi.get("kind", 0)
                     return self._scalar_cpp_type(var_type, vkind)

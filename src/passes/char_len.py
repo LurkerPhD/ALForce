@@ -37,6 +37,12 @@ class CharLenPass(Pass):
         result: Dict[str, List[int]] = {}
         char_returns: Set[str] = set()
         len_specs: Dict[str, HirExpr] = {}
+        # Names withdrawn from ``len_specs`` because two same-named units
+        # disagree about the result length (see ``_scan_return``).  ``len_specs``
+        # alone cannot express it: a deleted key is indistinguishable from one
+        # never seen, so a later unit specifying either length would re-publish
+        # the very answer that was withdrawn.
+        self._conflicting: Set[str] = set()
         gs = ctx.global_symbols
 
         for hu in ctx.hir_units:
@@ -143,6 +149,11 @@ class CharLenPass(Pass):
         if spec is None:
             return
         key = hu.name.lower()
+        if key in self._conflicting:
+            # Already withdrawn: a THIRD same-named unit specifying the length
+            # of one of the two that disagreed must not re-publish it (the
+            # entry is gone, so the ``prev is None`` branch below would).
+            return
         prev = len_specs.get(key)
         if prev is None:
             len_specs[key] = spec
@@ -154,8 +165,10 @@ class CharLenPass(Pass):
             # publishing either one would size the other's hidden result
             # buffer wrongly — a silent wrong length, which the char-len
             # invariant forbids.  Withdraw the entry so the caller keeps its
-            # loud fallback instead of a plausible-looking wrong width.
+            # loud fallback instead of a plausible-looking wrong width — and
+            # record the withdrawal, so it stays withdrawn.
             del len_specs[key]
+            self._conflicting.add(key)
 
     @staticmethod
     def _result_len_spec(hu: HirUnit, result_name: str,

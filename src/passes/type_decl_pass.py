@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, List, Optional, Set
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.cpp_ir.cpp_types import (
     CppType, CppArrayType, CppStringType,
-    CppNamedType,
+    CppNamedType, char_kind_of,
 )
 from src.cpp_ir.nodes import CppStructDef, CppStructBinding
 from src.type_mapping import (
@@ -216,9 +216,11 @@ class TypeDeclPass(Pass):
         if ft.startswith("CHARACTER"):
             char_len = sym.cpp_type.length \
                 if hasattr(sym.cpp_type, 'length') else (0 if cl else 1)
+            # The CHARACTER KIND type parameter rides along with the length.
+            _ck = char_kind_of(sym.cpp_type)
             if isinstance(char_len, int) and char_len > 0:
-                return CppStringType(length=char_len)
-            return CppStringType(length=0)
+                return CppStringType(length=char_len, char_kind=_ck)
+            return CppStringType(length=0, char_kind=_ck)
         if ft.upper().startswith("TYPE(") and ft.upper().endswith(")"):
             # Derived-type reference: the C++ struct name comes from the ABI
             # authority, matching the HirStructureDef name emitted for the type.

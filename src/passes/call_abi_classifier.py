@@ -60,7 +60,8 @@ class CallABIClassifierPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols", "callee_signatures",
-                          "struct_defs", "external_struct_defs"}
+                          "struct_defs", "external_struct_defs",
+                          "assumed_char_returns", "module_rename_map"}
     produces: Set[str] = {"hir_units"}
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -76,6 +77,18 @@ class CallABIClassifierPass(Pass):
         # of raising — the same reason ``TypeDeclPass`` builds ``_dc`` at
         # construction.
         self._char_desc_index: Dict[str, Set[int]] = {}
+        # Names of procedures whose FUNCTION result is CHARACTER*(*) — the
+        # authority for "this call's result width is a run-time fact" (see
+        # ``_get_char_len``).  Empty off ``run``.
+        self._assumed_char_returns: Set[str] = set()
+        # Per-unit USE-rename aliases — a name's TYPE is a question about the
+        # ENTITY it denotes, and an alias denotes the module's entity.  Held
+        # whole (not per unit) because ``_get_char_len`` answers at the
+        # deepest level, where the enclosing unit is not a parameter; the
+        # current unit's slice is read in ``_classify_unit``.  Empty off
+        # ``run``.
+        self._module_rename_map: Dict[Any, Dict[str, str]] = {}
+        self._unit_renames: Dict[str, str] = {}
         # The callee-slots authority for "what does this actual's DUMMY
         # declare?" — the same reason ``_char_desc_index`` is per-instance
         # state.  Empty off ``run``.
@@ -97,6 +110,8 @@ class CallABIClassifierPass(Pass):
         # HIR walk.
         callee_signatures = ctx.callee_signatures or {}
         self._callee_signatures = callee_signatures
+        self._assumed_char_returns = ctx.assumed_char_returns or set()
+        self._module_rename_map = ctx.module_rename_map or {}
         self._struct_bindings = build_struct_bindings(ctx)
         self._char_desc_index = {}
         unit_names = {name for name, sig in callee_signatures.items()
@@ -171,6 +186,12 @@ class CallABIClassifierPass(Pass):
         # (flat-table pollution, see scope_nested).
         gs.set_current_unit(hu.name.lower(),
             file_id=hu.file_id or "")
+        # The unit's own USE-rename aliases are part of its name resolution
+        # (an alias is never a symbol — ``resolve_rename`` / ``_symbol``), so
+        # every name lookup that answers a question about a callee must
+        # resolve through them or it answers about the local SPELLING.
+        self._unit_renames = self._module_rename_map.get(
+            (hu.file_id or "", hu.name.lower()), {})
         current_params = {hp.name.lower() for hp in hu.params}
         current_name = hu.name.lower()
         current_entry_names = entry_names_of(hu)
@@ -631,8 +652,21 @@ class CallABIClassifierPass(Pass):
             return True
         return False
 
-    @staticmethod
-    def _get_char_len(expr: Any, declared_char_len: int = 0) -> int:
+    def _callee_name(self, expr: HirFunctionCall) -> str:
+        """The DEFINING name of the procedure *expr* invokes.
+
+        An interface is not the spelling: ``use m, only: alias => f`` makes
+        ``alias`` denote ``f``, and the ``assumed_char_returns`` /
+        ``callee_signatures`` keys are the DEFINING names (the same resolver
+        ``resolve_rename``/``_symbol`` apply everywhere else).  Returning an
+        alias would answer "is f's result assumed-length?" about a name no
+        key holds, and the actual would silently take the callee's declared
+        element width (1) where its runtime buffer width was meant.
+        """
+        low = (expr.name or '').lower()
+        return self._unit_renames.get(low, low)
+
+    def _get_char_len(self, expr: Any, declared_char_len: int = 0) -> int:
         """Get CHARACTER length for a HirExpr.
 
         Prefers the callee's declared parameter length; falls back to the
@@ -661,6 +695,21 @@ class CallABIClassifierPass(Pass):
             if m:
                 return int(m.group(1))
             return len(s)
+        if isinstance(expr, HirFunctionCall) \
+                and not getattr(expr, 'is_intrinsic', False) \
+                and self._callee_name(expr) in self._assumed_char_returns:
+            # A call whose callee returns CHARACTER*(*) — the one shape whose
+            # width is a RUN-time fact: the result buffer this call site
+            # materialized is what knows it.  The ``cpp_type`` such a node
+            # carries is the callee's DECLARED element width instead (length 1
+            # for an assumed-length result), so the branch below would report a
+            # length the value does not have — measured: ``take(catjoin(x, y))``
+            # passed 1 and truncated a 4-character result.  The fact that
+            # decides this is the callee's ASSUMED-LENGTH return rather than
+            # the node's shape, which is also why an intrinsic (whose result
+            # type IS its answer) and an ARRAY ELEMENT (which names no
+            # procedure) are both left to the branches that already handle them.
+            return 0
         t = getattr(expr, 'cpp_type', None)
         if isinstance(t, _CppStringType):
             ln = getattr(t, 'length', 0)

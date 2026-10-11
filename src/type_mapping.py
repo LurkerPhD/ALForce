@@ -905,23 +905,31 @@ def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
 
 
 def _map_character_type(ft: FortranType) -> CppStringType:
-    """Map a CHARACTER type to CppStringType (length-aware)."""
+    """Map a CHARACTER type to CppStringType (length-aware).
+
+    ``ft.kind`` is CHARACTER's KIND type parameter — a type parameter of its
+    own, independent of the LEN (F2018 7.4.4.2), which is what tells the
+    ISO 10646 (UCS-4) kind apart from the default byte kind.  It is recorded
+    on the type so a generic interface's specifics can be told apart by it.
+    """
     import re
     base = ft.base.upper()
+    kind = getattr(ft, 'kind', 0) or 0
     m = re.match(r'CHARACTER\*(\d+)', base)
     if m:
-        return CppStringType(length=int(m.group(1)))
+        return CppStringType(length=int(m.group(1)), char_kind=kind)
     # CHARACTER(LEN=:) — deferred length type parameter (allocatable/pointer):
     # the length is set at ALLOCATE time, so no compile-time length exists.
     # Renders f2c::fstring_dyn, whose capacity comes from ALLOCATE.
     if ft.deferred:
-        return CppStringType(length=0, deferred=True)
+        return CppStringType(length=0, deferred=True, char_kind=kind)
     # Bare CHARACTER or CHARACTER*(*) → length from ft or default 1.
     if ft.length < 0:
         # CHARACTER*(*) — assumed-length (dynamic); use length=0 so call_site
         # generates std::string temp + .size() hidden param.
-        return CppStringType(length=0)
-    return CppStringType(length=ft.length if ft.length > 0 else 1)
+        return CppStringType(length=0, char_kind=kind)
+    return CppStringType(length=ft.length if ft.length > 0 else 1,
+                         char_kind=kind)
 
 
 def _map_scalar_type(clean_base: str, ft: FortranType, flags: TypeMappingFlags) -> CppFundamentalType:

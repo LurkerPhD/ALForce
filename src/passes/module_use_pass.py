@@ -23,7 +23,7 @@ from typing import Dict, List, Tuple, Any, Optional, Set, Iterable
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppNamedType, CppStringType,
-    is_void_cpp_type,
+    is_void_cpp_type, char_kind_of,
 )
 from src.cpp_ir.nodes import CppStructDef
 from src.diagnostics import DiagnosticCollector
@@ -1295,7 +1295,10 @@ class ModuleUsePass(Pass):
         ``CharLenResolutionPass._retype_symbol`` so the native-module export
         set and converted declarations lower byte-identically.
         """
-        new_scalar = CppStringType(length=new_len)
+        # The CHARACTER KIND type parameter is not what this rewrite is
+        # about, so it is carried over — see CharLenResolutionPass's mirror.
+        new_scalar = CppStringType(
+            length=new_len, char_kind=char_kind_of(cpp_type))
         if isinstance(cpp_type, CppArrayType):
             return CppArrayType(
                 element_type=new_scalar,

@@ -133,20 +133,20 @@ def _convert(tmp_path: Path):
 
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
 def test_a_generic_interface_name_never_reaches_the_emitted_code(tmp_path):
-    """`LA_ISNAN` 必须解析到具体过程；裸泛型名就是编译错误本身。"""
+    """编译判据：泛型名漏进生成码就是编译错误本身。
+
+    生成文本那一半已迁
+    ``tests/codegen_check_multi/generic_interface_resolves_to_its_specific_proc``
+    （``CHECK: NOT la_isnan(`` 钉裸泛型名不得出现；
+    ``CHECK: HAS F2C_ABI_MODULE(la_xisnan, sisnan)(f2c_arg(scale))`` 钉调用点
+    解析到具体过程；``CHECK: COUNT 2 #include "la_xisnan.h"`` 钉 include 的
+    是两个 TU 之间的模块头）。留在这里的是 codegen_check 表达不了的那一半：
+    ``g++ -fsyntax-only``（codegen_check 只转译、不编译）。
+    """
     out, r = _convert(tmp_path)
     cpp = list(out.glob("**/slassq.cpp"))
     assert cpp, ("no slassq.cpp emitted:\n"
                  + (r.stdout or "")[-1500:] + (r.stderr or "")[-500:])
-    text = cpp[0].read_text()
-
-    import re
-    bare = [ln.strip() for ln in text.splitlines()
-            if re.search(r"(?<![\w.])la_isnan\s*\(", ln)]
-    assert not bare, (
-        "泛型接口名 `LA_ISNAN` 漏进了生成代码。它必须被解析成具体过程"
-        "（`SISNAN`/`DISNAN`），否则 C++ 里根本没有这个名字：\n  "
-        + "\n  ".join(bare))
 
     rc = _run(["g++", "-std=c++17", "-fsyntax-only", "-I", str(out),
                "-I", str(ROOT / "src"), str(cpp[0])])
@@ -154,50 +154,6 @@ def test_a_generic_interface_name_never_reaches_the_emitted_code(tmp_path):
         "生成的 C++ 未通过编译 —— 这正是语料的 `'la_isnan' was not declared` "
         "与 `'__la_xisnan_MOD_sisnan' was not declared`：\n"
         + rc.stderr[:2500])
-
-
-def test_the_module_mangled_call_gets_the_module_header(tmp_path):
-    """留在 unit —— 同上: 判据是「**slassq.cpp 这一个 TU** include 了模块头」,
-    而 `--multi` 会把 `la_xisnan.cpp`(自己就 include `la_xisnan.h`)一起拼进来,
-    于是 `any("la_xisnan.h" in ln)` 恒真 —— 空转的门禁比没有更糟。
-
-    **2026-10-10 重审（实测）**: 断言只要**换一个谓词**就不再空转 ——
-    「恰好几个 TU include 了它」是计数: `la_xisnan.h` 在两个 TU 里
-    (定义它的 la_xisnan.cpp + 调用它的 slassq.cpp), 换成模块头就变 1。
-    本文件两条判据已迁
-    `tests/codegen_check_multi/generic_interface_resolves_to_its_specific_proc`
-    （实测: `la_isnan(` 计数 0、调用点 mangled 名计数 1、include 计数 2;
-    换成裸泛型名 + sisnan.h 后三条全红）。
-    留在这里的是 `g++ -fsyntax-only`(codegen_check 不编译)。
-    """
-    """调用用模块 mangled 名，就必须 include 那个模块的头。
-
-    `SISNAN` 有两个同名定义：`SRC/sisnan.f` 的**顶层**函数，和
-    `LA_XISNAN` 的**模块过程**。它们连接名不同——`sisnan_` vs
-    `__la_xisnan_MOD_sisnan`。`slassq` 通过 `use LA_XISNAN` 拿到的是后者，
-    所以头必须是 `la_xisnan.h`。
-    """
-    out, r = _convert(tmp_path)
-    cpp = list(out.glob("**/slassq.cpp"))
-    assert cpp, ("no slassq.cpp emitted:\n"
-                 + (r.stdout or "")[-1200:] + (r.stderr or "")[-500:])
-    text = cpp[0].read_text()
-    incs = [ln.strip() for ln in text.splitlines() if ln.startswith("#include")]
-    uses_module_symbol = "F2C_ABI_MODULE(la_xisnan, sisnan)" in text \
-        or "F2C_ABI_MODULE(la_xisnan, disnan)" in text
-    # Asserted, not guarded on.  An `if uses_module_symbol:` around the only
-    # assertion makes the whole case a silent no-op the moment the emission
-    # changes shape — the exact failure mode it exists to catch.  Verified
-    # discriminating: at 9b292dbc^ this fires, reporting the module-mangled
-    # name it is meant to reject.
-    assert uses_module_symbol, (
-        "调用没有发射模块 mangled 名 —— `use LA_XISNAN` 拿到的应该是 "
-        "`__la_xisnan_MOD_sisnan`，而不是顶层 `sisnan_`")
-    assert any("la_xisnan.h" in ln for ln in incs), (
-        "调用发射的是模块 mangled 名 `__la_xisnan_MOD_sisnan`，"
-        "声明它的头是 la_xisnan.h；include `sisnan.h` 声明的是**另一个"
-        "符号** `sisnan_`（SRC/sisnan.f 的顶层函数）：\n  "
-        + "\n  ".join(incs))
 
 
 if __name__ == "__main__":

@@ -39,13 +39,18 @@ runtime/intrinsic domain (resolved during lowering)」）。而 lowering 的
 本文件断言：**三种嵌套形状**都发射 `max_int`，且生成代码可编译。
 
 
-**留 unit（2026-10-02 重审）**: 三种嵌套那条已迁 codegen_check; 余下两条一条查文本(反向红线), 一条 `import src.intrinsics` 查归约集合与类型导向集合的包含关系。
+**留 unit（2026-10-02 重审 / 2026-10-11 迁移）**:
+* 三种嵌套形状那条已迁 codegen_check —— `integer_reduction_keeps_the_integer_helper.f90`
+  (`CHECK: HAS f2c::max_int(m, n)` / `NOT max_double`)。
+* 反向红线 (REAL 归约不得被拖成整数) 也已迁 codegen_check ——
+  `real_reduction_keeps_the_float_helper.f90` (`CHECK: HAS max_double` /
+  `NOT max_int`)。
+* 余下一条是 **Python 集合断言**: `import src.intrinsics` 查归约集合与类型导向
+  集合的包含关系 (防漂移), 生成文本表达不了。
 """
 
 from __future__ import annotations
 
-import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -77,33 +82,6 @@ def _src(text: str) -> str:
             "  integer  m, n, k, mwrsdd, mlrwrk\n"
             "  " + text + "\n"
             "end subroutine\n")
-def test_a_real_reduction_is_not_dragged_to_integer():
-    """反向红线：REAL/COMPLEX 的归约**不能**被改成整数内建。"""
-    if shutil.which("g++") is None:
-        pytest.skip("needs g++")
-    import tempfile
-    src = Path(tempfile.mkdtemp()) / "src" / "SRC"
-    src.mkdir(parents=True)
-    (src / "t.f90").write_text(
-        "subroutine t( x, y, r )\n"
-        "  implicit none\n"
-        "  real*8   x, y, r\n"
-        "  r = MAX( x, y )\n"
-        "end subroutine\n")
-    out = Path(tempfile.mkdtemp()) / "out"
-    subprocess.run(
-        [sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
-         str(src.parent), "-o", str(out)],
-        capture_output=True, text=True, timeout=900)
-    cpp = list(out.glob("**/t.cpp"))
-    assert cpp, "no t.cpp emitted"
-    text = cpp[0].read_text()
-    assert "max_double" in text, (
-        "REAL*8 的 MAX 必须仍是 max_double：\n" + text[:800])
-    assert "max_int" not in text, (
-        "REAL*8 的 MAX 被拖成了整数内建：\n" + text[:800])
-
-
 def test_the_reduction_set_is_a_subset_of_the_type_directed_set():
     """`REDUCTION_TYPE_INTRINSICS` ⊆ `TYPE_DIRECTED_INTRINSICS`，防漂移。
 

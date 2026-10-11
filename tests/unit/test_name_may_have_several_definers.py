@@ -28,7 +28,11 @@
 1. **R26 的形状**（同形的最小夹具，原来读的是 git-ignored 的
    ``benchmarks/lapack``）：``EXTERNAL DISNAN`` 的调用方 include 到
    ``disnan.h``（声明 ``F2C_ABI_PROC(disnan)``），而不是 ``la_xisnan.h``。
+   其**文本**判据已迁
+   ``tests/codegen_check_multi/external_name_gets_the_external_header``；
+   留在这里的是 caller 的 ``g++ -fsyntax-only``。
 2. **表示本身**：`func_def_file` 对同名多定义**保留全部**，不是一个。
+   （Python 对象断言，无法用生成文本表达。）
 """
 
 from __future__ import annotations
@@ -83,27 +87,19 @@ def _run(cmd, **kw):
 
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
 def test_external_disnan_gets_the_external_header(tmp_path):
-    """``EXTERNAL DISNAN`` 的调用方必须 include 声明 ``disnan_`` 的头。
+    """编译判据：include 错头在 caller 那个 TU 里就是编译错误本身。
 
     ``caller.f`` 只写 ``EXTERNAL DISNAN``，没有 ``USE LA_XISNAN``，所以它调用
-    的是**顶层外部** ``disnan_``。若 include 到了模块的 ``la_xisnan.h``，那个
-    TU 里就没有 ``disnan_`` 的声明（这正是语料的 ``'disnan_' was not
-    declared in this scope``）。
+    的是**顶层外部** ``disnan_``。include 到模块的 ``la_xisnan.h`` 时，那个
+    TU 里就没有 ``disnan_`` 的声明（正是语料的 ``'disnan_' was not declared
+    in this scope``）。
 
-    留在 unit —— 判据是「**caller.cpp 这一个 TU** include 了哪个头」。
-    codegen_check 的两种模式都给不了: 单文件模式只能看"单个 stem 的那个 .cpp"
-    (这里有三源), multifile 的 `--multi` 把 gen/ 下**全部** .cpp/.h 拼起来,
-    而模块自己的 `la_xisnan.cpp` 本来就 include `la_xisnan.h` —— `NOT` 会命中
-    它自己。**能判"哪个 TU 拿了什么"的类只有 unit。**
-
-    **2026-10-10 重审（实测）**: 「include 了哪个头」在合并文本里是**计数**问题,
-    不是 NOT 问题 —— `#include "disnan.h"` 恰好被两个 TU 拿（定义它的 disnan.cpp
-    + 调用它的 caller.cpp）、`#include "la_xisnan.h"` 恰好被一个 TU 拿。COUNT 谓词
-    已在 f2c_check 里, 该判据已迁
-    `tests/codegen_check_multi/external_name_gets_the_external_header`
-    （实测: 2 / 1; 把 caller 的头换成模块头后变 1 / 2, 两条都红）。
-    留在这里的是 caller 每个 TU 的 `g++ -fsyntax-only`, 以及
-    `test_func_def_file_keeps_every_defining_file` 那条表示断言。
+    「include 了哪个头」的文本判据已迁
+    ``tests/codegen_check_multi/external_name_gets_the_external_header``
+    （``CHECK: COUNT 2 #include "disnan.h"`` / ``CHECK: COUNT 1 #include
+    "la_xisnan.h"`` —— 在合并文本里是**计数**问题, 不是 NOT 问题; 实测 2 / 1,
+    把 caller 的头换成模块头后变 1 / 2, 两条都红）。
+    留在这里的是 codegen_check 表达不了的那一半: caller 的 ``g++ -fsyntax-only``。
     """
     src = tmp_path / "src"
     for rel, text in _FIXTURE.items():
@@ -117,17 +113,6 @@ def test_external_disnan_gets_the_external_header(tmp_path):
     cpp = list(out.glob("**/caller.cpp"))
     assert cpp, ("no caller.cpp emitted:\n"
                  + (r.stdout or "")[-1500:] + (r.stderr or "")[-500:])
-    text = cpp[0].read_text()
-
-    incs = [ln for ln in text.splitlines() if ln.startswith("#include")]
-    assert any("la_xisnan.h" not in ln and "/disnan.h" in ln
-               or ln.strip() == '#include "disnan.h"' for ln in incs), (
-        "调用的符号是顶层外部 `disnan_`，所以要 include 声明它的 disnan.h；"
-        "la_xisnan.h 只声明模块形式 `__la_xisnan_MOD_disnan`，两者是不同符号。"
-        "实际 include:\n  " + "\n  ".join(incs))
-    assert not any("la_xisnan.h" in ln for ln in incs), (
-        "caller 没有 USE LA_XISNAN，include 模块头是张冠李戴：\n  "
-        + "\n  ".join(incs))
 
     rc = _run(["g++", "-std=c++17", "-fsyntax-only", "-I", str(out),
                "-I", str(ROOT / "src"), str(cpp[0])])

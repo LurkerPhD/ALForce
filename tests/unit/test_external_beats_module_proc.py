@@ -29,6 +29,12 @@ made this invisible).  Two panels:
   * the caller says ``EXTERNAL``  → the bare top-level procedure
   * the caller ``USE``s the module → the module procedure, still mangled
     (the fix must not break the ordinary module-procedure call)
+
+Both text verdicts now live in
+``tests/codegen_check_multi/external_declaration_beats_a_module_procedure``
+(the two panels carry different argument names, so each assertion is unique in
+the merged ``--multi`` text); what stays here is the per-translation-unit
+``g++ -fsyntax-only``, which codegen_check cannot express.
 """
 
 from __future__ import annotations
@@ -75,21 +81,6 @@ TOPLEVEL_SRC = """\
       END FUNCTION SISNANX
 """
 
-# The ordinary direction: a caller that USEs the module must still reach the
-# module procedure through the mangled symbol.
-MODULE_USER = """\
-      PROGRAM PUSER
-      USE LA_XISNANX, ONLY: LA_ISNAN
-      REAL V
-      V = 1.0
-      IF ( LA_ISNAN( V ) ) THEN
-         WRITE(*,'(A)') 'T'
-      ELSE
-         WRITE(*,'(A)') 'F'
-      END IF
-      END
-"""
-
 
 def _run(cmd, **kw):
     kw.setdefault("capture_output", True)
@@ -113,22 +104,16 @@ def _convert(tmp_path, sources, sub):
 @pytest.mark.skipif(shutil.which("gfortran") is None or shutil.which("g++") is None,
                     reason="gfortran pins the reference and g++ compiles the output")
 def test_an_external_declaration_beats_a_same_named_module_procedure(tmp_path):
-    """留在 unit —— 判据是「**caller 这一个 TU** 里有没有 mangled 名」; 见
-    test_name_may_have_several_definers 里同一条裁定: codegen_check 单文件模式
-    看一眼单个 stem 的 .cpp, multifile 的 `--multi` 把全部拼起来而模块自己的
-    .cpp 本来就含那个串 ⇒ `NOT`/`HAS` 都会空转或误伤。只有 unit 能指定读某个
-    TU。
+    """编译判据：错绑到模块符号就是编译错误本身。
 
-    **2026-10-10 重审（实测）**: 上面这条「只有 unit 能指定读某个 TU」不成立 ——
-    把断言**锚在调用点**（`...)(f2c_arg(v))` 只有调用点才有, 模块自己的定义写的是
-    `(void* _p_x)`）就把「这次调用绑给了谁」钉死在同一份合并文本里; 两个 panel 的
-    实参名取不同（V / W），`NOT` 也不会误伤对方。该判据已迁
-    `tests/codegen_check_multi/external_declaration_beats_a_module_procedure`
-    （实测: 三条 pattern 在正确树上分别为 1 / 0 / 1, 把 caller 的调用改成模块
-    mangled 名后两条红）。留在这里的是每个 TU 的 `g++ -fsyntax-only` ——
-    codegen_check 不编译, 那是它表达不了的第二个判据。
+    生成文本那一半已迁
+    ``tests/codegen_check_multi/external_declaration_beats_a_module_procedure``
+    （``CHECK: HAS F2C_ABI_PROC(sisnanx)(f2c_arg(v))`` 钉 EXTERNAL 面板够到顶层
+    过程；``CHECK: NOT F2C_ABI_MODULE(la_xisnanx, sisnanx)(f2c_arg(v))`` 钉它**没有**
+    被 mangling 到模块符号；``CHECK: HAS F2C_ABI_MODULE(la_xisnanx, sisnanx)(f2c_arg(w))``
+    钉 USE 面板仍走模块 —— 两个 panel 实参名不同，所以并发在 --multi 合并文本里唯一）。
+    留在这里的是 codegen_check 表达不了的那一半：caller 的 ``g++ -fsyntax-only``。
     """
-    """The EXTERNAL caller must reference the top-level procedure, not the module."""
     cpp, r = _convert(tmp_path, {"caller.f": EXTERNAL_CALLER,
                                  "laxisnanx.f90": MODULE_SRC,
                                  "sisnanx.f": TOPLEVEL_SRC}, "ext")
@@ -136,19 +121,6 @@ def test_an_external_declaration_beats_a_same_named_module_procedure(tmp_path):
                  + (r.stdout or "")[-1500:] + (r.stderr or "")[-500:])
     caller = next((p for p in cpp if "caller" in p.name), None)
     assert caller is not None, [p.name for p in cpp]
-    text = caller.read_text()
-
-    # The caller's call must NOT carry the module mangling: `la_xisnanx` is
-    # the module whose procedure shares the name, and this caller asked for
-    # the TOP-LEVEL one.
-    mangled = [ln for ln in text.splitlines()
-               if "LA_XISNANX" in ln.upper() and "SISNANX" in ln.upper()
-               and "MOD" in ln.upper()]
-    assert not mangled, (
-        "the caller declares SISNANX EXTERNAL, so its call must reach the "
-        "TOP-LEVEL procedure — mangling it to the module symbol references a "
-        "routine this caller never asked for (and, in LAPACK, one the module "
-        "does not export under that name):\n" + "\n".join(mangled))
 
     for c in cpp:
         if "caller" not in c.name:
@@ -157,23 +129,6 @@ def test_an_external_declaration_beats_a_same_named_module_procedure(tmp_path):
                    "-I", str(c.parent / "runtime"), "-fsyntax-only", str(c)])
         assert rr.returncode == 0, (
             "the generated caller did not compile:\n" + rr.stderr[:2000])
-
-
-@pytest.mark.skipif(shutil.which("gfortran") is None or shutil.which("g++") is None,
-                    reason="gfortran pins the reference and g++ compiles the output")
-def test_a_use_imported_module_procedure_is_still_mangled(tmp_path):
-    """The other direction must not regress: USE reaches the module procedure."""
-    cpp, r = _convert(tmp_path, {"user.f": MODULE_USER,
-                                 "laxisnanx.f90": MODULE_SRC}, "use")
-    assert cpp, ("no .cpp emitted:\n"
-                 + (r.stdout or "")[-1500:] + (r.stderr or "")[-500:])
-    user = next((p for p in cpp if "user" in p.name), None)
-    assert user is not None, [p.name for p in cpp]
-    text = user.read_text()
-    assert "F2C_ABI_MODULE(LA_XISNANX" in text.upper(), (
-        "a call to a USE-imported module procedure must keep the mangled "
-        "module symbol — the EXTERNAL rule must not swallow it:\n"
-        + "\n".join(ln for ln in text.splitlines() if "ISNAN" in ln.upper()))
 
 
 if __name__ == "__main__":

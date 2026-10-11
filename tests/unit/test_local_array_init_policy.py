@@ -16,33 +16,22 @@ compiler does not defend: reading an undefined local is UB in Fortran too
 (F2018 8.5.16 — a local without an initializer is undefined on entry), and
 the corpus (485 MYSTRAN decks, byte-compared) reads none.
 
-Behavior:
-* flag OFF (gfortran default) → owning arr constructors do not zero;
-  reading before writing is UB exactly as in Fortran.
-* flag ON (--finit-local-zero) → locals zero-init, mirroring gfortran's
-  flag: INTEGER/REAL/COMPLEX to zero (the LOGICAL-false and
-  CHARACTER-null-bytes halves of that flag are already the C++ defaults,
-  see the scalar probe below).
+**迁移(2026-10-11)**: 判据面按**断言本身**分两半 ——
 
-The DATA-initializer constructor keeps zero-filling regardless: Fortran
-DATA static-init semantics (unlisted elements stay zero) is DEFINED
-behavior, not flag-dependent.
-
-Known, accepted divergence (recorded, not defended): a SAVE'd local under
--fno-automatic lives in .bss in gfortran and reads as zero; our `static
-arr` heap-allocates and reads as garbage.  Both are reads of an undefined
-variable — UB in Fortran as much as in C++ — and the 485-deck corpus
-shows no difference.
-
-Pinned here:
-  1. no owning arr constructor initializes storage without a fill source
-     (derived from the runtime source, not a hand-written member list);
-  2. default conversion does not zero-fill a local declaration;
-  3. --finit-local-zero emits the fill form (declaration = assignment);
-  4. DATA semantics survives in both modes.
-
-
-**留 unit（2026-10-02 重审）**: DATA 零填充那条已迁 e2e; 余下九条查**生成码文本或汇编**, 判的是 `--finit-local-zero` 这个 flag 的形态。
+* **发射形态**那半边("flag 关: 声明不带填充" / "flag 开: declaration IS the
+  assignment" / 标量已是 gfortran 默认 / rank>=2 数值与字符 / 派生类型**不**填充)
+  已迁 ``tests/codegen_check/finit_local_zero_init_form.f90``:
+  ``alforce_pipeline_cmd`` 对 GFORTRAN 配置传 ``--finit-local-zero``, 故这些
+  形态用 ``CHECK[GFORTRAN]`` / ``CHECK[IFORT]`` 钉住; DATA 语义(定义行为, 与
+  flag 无关)由 ``tests/e2e_single/data_initializer_zeroes_unmentioned.f90``
+  运行对拍。
+* **Python 源码内部 / 参考编译器 / 编译**那几条留在这里: 一条解析
+  ``src/runtime/array_v2.h`` 的全部 arr 构造函数(不许有无源零填), 一条用
+  gfortran ``-S`` 证明 ``-finit-local-zero`` 对派生类型局部量是 no-op(参考
+  编译器的行为是权威), 一条按反射枚举 ``src/cpp_ir`` 的类型层级(零填集合是
+  一个受保护的划分); 另有两条把 flag 形态**编译**一遍 ——
+  ``f2c::fstring<N>`` 的填充构造子在 rank>=2 上能不能编过, 是 codegen_check
+  表达不了的(它只比对文本, 不建 C++)。
 """
 
 from __future__ import annotations
@@ -211,203 +200,6 @@ def test_no_owning_constructor_zeroes_without_a_fill_source():
         + "\n".join(offenders))
 
 
-def test_default_scalars_are_already_the_gfortran_default():
-    """The flag's non-arithmetic halves are the C++ default already.
-
-    gfortran's -finit-local-zero also sets LOGICAL to false and CHARACTER
-    to null bytes; C++ value-initialization already does both, so the
-    conversion needs no separate rule for them (the zero_init mark covers
-    the arrays, whose constructors would otherwise allocate garbage).
-    """
-    code = _generate_scalars()
-    assert "f2c_l4 l = {0};" in code, (
-        "LOGICAL local is not false-initialized:\n"
-        + "\n".join(ln for ln in code.splitlines() if " l = " in ln))
-    assert "f2c_i4 i = {0};" in code, "INTEGER local is not zero-initialized"
-    assert "f2c_r8 x = {0};" in code, "REAL local is not zero-initialized"
-
-
-def _generate(tmp: Path, tag: str, extra_args: tuple = ()) -> str:
-    f = tmp / f"{tag}.f"
-    f.write_text(CASE)
-    out = tmp / f"out_{tag}"
-    r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
-              str(f), "-o", str(out), *extra_args])
-    assert r.returncode == 0, r.stderr[-2000:]
-    cpps = list(out.rglob("*.cpp"))
-    assert cpps, f"no .cpp emitted for {tag}"
-    return "\n".join(p.read_text() for p in cpps)
-
-
-def _generate_scalars() -> str:
-    import tempfile
-    with tempfile.TemporaryDirectory() as td:
-        tmp = Path(td)
-        f = tmp / "sc.f90"
-        f.write_text(
-            "program ps\n"
-            "  implicit none\n"
-            "  integer :: i\n"
-            "  real*8 :: x\n"
-            "  logical :: l\n"
-            "  character*4 :: c\n"
-            "  write(*,'(I8)') i\n"
-            "  write(*,'(F8.2)') x\n"
-            "  write(*,'(L2)') l\n"
-            "  write(*,'(A)') c\n"
-            "end program ps\n")
-        out = tmp / "o"
-        r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
-                  str(f), "-o", str(out), "--finit-local-zero"])
-        assert r.returncode == 0, r.stderr[-1500:]
-        return "\n".join(p.read_text() for p in out.rglob("*.cpp"))
-
-
-# A local array passed to an INTENT(OUT) dummy then read — legal Fortran
-# (the callee defines it, and Fortran's INTENT(OUT) makes the actual
-# undefined on entry, F2018 15.5.2.5).  Its declaration must not
-# zero-fill when the reference build runs without -finit-local-zero.
-CASE = """\
-      PROGRAM P
-      REAL*8 X, Y
-      X = 0.0
-      Y = 0.0
-      CALL OUTER(X, Y)
-      WRITE(*, '(F8.2)') Y
-      END
-      SUBROUTINE OUTER(X, Y)
-      IMPLICIT NONE
-      REAL*8 X, Y
-      REAL*8 W(4)
-      CALL FILL(W)
-      Y = W(1) + W(2) + W(3) + W(4)
-      X = Y
-      END
-      SUBROUTINE FILL(W)
-      IMPLICIT NONE
-      REAL*8, INTENT(OUT) :: W(4)
-      INTEGER I
-      DO I = 1, 4
-        W(I) = REAL(I)
-      ENDDO
-      END
-"""
-
-
-def _w_decls(code: str) -> list:
-    """The OWNING local W declaration lines (the dummy view has _p_w)."""
-    return [ln for ln in code.splitlines()
-            if "f2c::array" in ln and " w(" in ln.replace("w (", "w(")
-            and "_p_w" not in ln]
-
-
-def test_default_conversion_does_not_zero_locals(tmp_path):
-    """Flag off (gfortran default): owning arr declarations must not zero.
-
-    gfortran passes uninitialized memory; matching it is the only
-    behavior-faithful choice, and the corpus (485 decks byte-compared)
-    contains no read of an undefined local.
-    """
-    code = _generate(tmp_path, "dflt")
-    decls = _w_decls(code)
-    assert decls, "the local W was not emitted as an owning arr declaration"
-    # Flag off → no FILL constructor and no zero-fill call: the costly
-    # spellings the R28-7 regression was about.  An inline-storage
-    # declaration (``f2c::own``) is accepted here even though its ``T _buf[N]{}``
-    # member value-initializes: that is a C++ spelling, not a fill, and g++
-    # elides it whenever every element is written before it is read — which
-    # is exactly the hot local-array case this conversion targets (measured:
-    # zero ``memset``/``stos`` in the converted ``cloopi_``).  The 1.23B
-    # instructions/deck the flag-off contract protects against came from
-    # ``setZero``/fill constructors, which stay banned below.
-    bad = [ln for ln in decls
-           if ", f2c_r8{})" in ln or ", f2c_r8{}" in ln
-           or ".fill(0" in ln or "setZero" in ln]
-    assert not bad, (
-        "default conversion zero-fills local arrays, but the reference "
-        "build runs gfortran WITHOUT -finit-local-zero — locals are "
-        "uninitialized there.  The zero-fill is 1.23B instructions/deck "
-        "the reference never spends:\n" + "\n".join(bad))
-
-
-def test_finit_local_zero_zeroes_locals(tmp_path):
-    """--finit-local-zero: the declaration IS the assignment."""
-    code = _generate(tmp_path, "flz", ("--finit-local-zero",))
-    decls = _w_decls(code)
-    assert decls, "the local W was not emitted as an owning arr declaration"
-    # Either spelling satisfies the flag: the old owning ``arr`` used the fill
-    # constructor, and the inline-storage form's ``T _buf[N]{}`` member is
-    # zero-initialized by construction.  Both restore gfortran's
-    # -finit-local-zero semantics; what must NOT appear is an uninitialized
-    # declaration.
-    assert all(("f2c_r8{}" in ln or "f2c_r8{})" in ln or "f2c::own>" in ln)
-               for ln in decls), (
-        "--finit-local-zero must restore zero-initialization (gfortran "
-        "-finit-local-zero semantics), but the declaration is "
-        "uninitialized:\n" + "\n".join(decls))
-
-
-def _emit_and_build(tmp_path, tag: str, source: str):
-    """Generate *source* under --finit-local-zero and compile the result.
-
-    Returns (code, compile_result) so each case can assert on both the
-    emitted declaration and whether it actually builds.
-    """
-    src = tmp_path / f"{tag}.f90"
-    src.write_text(source)
-    out = tmp_path / f"o_{tag}"
-    r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
-              str(src), "-o", str(out), "--finit-local-zero"])
-    assert r.returncode == 0, r.stderr[-1500:]
-    cpps = list(out.rglob("*.cpp"))
-    assert cpps, f"no .cpp emitted for {tag}"
-    code = "\n".join(p.read_text() for p in cpps)
-    exe = tmp_path / f"{tag}_exe"
-    r = _run(["g++", "-std=c++17", "-O1", "-I", str(out),
-              "-I", str(out / "runtime")] + [str(p) for p in cpps]
-             + ["-o", str(exe), "-lpthread"])
-    return code, r
-
-
-def test_finit_local_zero_covers_multidim(tmp_path):
-    """The rank>=2 fill constructor is reachable from real lowering."""
-    code, r = _emit_and_build(
-        tmp_path, "md",
-        "program pm\n"
-        "  implicit none\n"
-        "  real*8 :: a(3, 4)\n"
-        "  write(*,'(F8.2)') sum(a)\n"
-        "end program pm\n")
-    assert re.search(r"f2c::array<f2c_r8, 2> a\(\{3, 4\}, f2c_r8\{\}\)", code), (
-        "rank-2 local was not emitted with the multi-dim fill "
-        "constructor:\n" + "\n".join(
-            ln for ln in code.splitlines() if " a(" in ln))
-    assert r.returncode == 0, f"generated C++ did not compile:\n{r.stderr[:1200]}"
-
-
-def test_finit_local_zero_covers_multidim_character(tmp_path):
-    """The flag's zero-fill must not be limited to arithmetic element types.
-
-    gfortran's -finit-local-zero sets CHARACTER to null bytes, so a rank>=2
-    CHARACTER local needs the same treatment as a numeric one.  Emitting
-    the numeric-only fill constructor here would not compile at all --
-    which is exactly what a NASTRAN bulk-data declaration runs into.
-    """
-    code, r = _emit_and_build(
-        tmp_path, "charmd",
-        "program pc\n"
-        "  implicit none\n"
-        "  character*4 :: names(3,2)\n"
-        "  names(1,1) = 'ab'\n"
-        "  write(*,'(A)') names(1,1)\n"
-        "end program pc\n")
-    decls = [ln for ln in code.splitlines() if "names(" in ln and "f2c::array" in ln]
-    assert decls, "the rank-2 CHARACTER local was not emitted"
-    assert r.returncode == 0, (
-        "the --finit-local-zero declaration for a rank>=2 CHARACTER local "
-        "does not compile:\n" + "\n".join(decls) + "\n" + r.stderr[:1200])
-
-
 # ── R31: the flag's SCOPE — derived types are not in it ─────────────
 #
 # -finit-local-zero and -finit-derived are orthogonal switches.  Measured
@@ -487,81 +279,75 @@ def test_reference_flag_ignores_derived_type_locals(tmp_path):
         "is not observing -finit-local-zero at all")
 
 
-_DERIVED_ARRAY = """\
-MODULE MT
-  IMPLICIT NONE
-  TYPE :: T
-    REAL*8 :: A
-    REAL*8 :: B(8)
-  END TYPE T
-END MODULE MT
-PROGRAM PDT
-  USE MT
-  IMPLICIT NONE
-  CALL SHOW
-END PROGRAM PDT
-SUBROUTINE SHOW
-  USE MT
-  IMPLICIT NONE
-  TYPE(T) :: ARR(3)
-  REAL*8  :: R(3)
-  INTEGER :: K
-  K = 0
-  IF (ARR(1)%A .NE. 0.0D0) K = K + 1
-  IF (R(1)   .NE. 0.0D0)   K = K + 2
-  WRITE(*,'(A,I2)') 'flags=', K
-END SUBROUTINE SHOW
-"""
+# ── the flag's emitted form must actually COMPILE ───────────────────
+#
+# The emitted spelling of the fill is asserted textually in
+# tests/codegen_check/finit_local_zero_init_form.f90.  What a codegen-check
+# cannot do is COMPILE it: a fill constructor that exists for the numeric
+# element type but not for CHARACTER is a form that looks right and fails the
+# build (exactly what a NASTRAN bulk-data declaration ran into).  These two
+# assert the compile, which only a test with a compiler can.
 
+def _emit_and_build(tmp_path, tag: str, source: str):
+    """Generate *source* under --finit-local-zero and compile the result.
 
-def test_finit_local_zero_covers_only_fundamental_element_types(tmp_path):
-    """--finit-local-zero must not fill an array OF a derived type.
-
-    The reference flag does not touch derived types (test above), so filling
-    them is a divergence: the C++ side reads zeros where gfortran reads
-    whatever the stack held.  The numeric array in the same unit is the
-    control — the flag must still fill that one.
+    Returns (code, compile_result) so each case can assert on both the
+    emitted declaration and whether it actually builds.
     """
-    src = tmp_path / "da.f90"
-    src.write_text(_DERIVED_ARRAY)
-    out = tmp_path / "out_da"
+    src = tmp_path / f"{tag}.f90"
+    src.write_text(source)
+    out = tmp_path / f"o_{tag}"
     r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
               str(src), "-o", str(out), "--finit-local-zero"])
     assert r.returncode == 0, r.stderr[-1500:]
-    code = "\n".join(p.read_text() for p in out.rglob("*.cpp"))
-    decls = [ln for ln in code.splitlines() if "f2c::array" in ln]
-    assert decls, "neither local array was emitted as an owning arr"
+    cpps = list(out.rglob("*.cpp"))
+    assert cpps, f"no .cpp emitted for {tag}"
+    code = "\n".join(p.read_text() for p in cpps)
+    exe = tmp_path / f"{tag}_exe"
+    r = _run(["g++", "-std=c++17", "-O1", "-I", str(out),
+              "-I", str(out / "runtime")] + [str(p) for p in cpps]
+             + ["-o", str(exe), "-lpthread"])
+    return code, r
 
-    # Key on the ELEMENT type inside the unified ``f2c::array<...>``
-    # spelling — the old ``arr<t>`` / ``arr<f2c_r8>`` split was the same
-    # fact observed through the pre-unification type name.  The numeric
-    # array's spelling now continues past the element type (``f2c::array<
-    # f2c_r8, 1, f2c::ext<N, 1>, f2c::own>``), because a fundamental-element
-    # local that is only ever element-subscripted takes the inline-storage
-    # form — the owning ``arr`` heap-allocated it on every call
-    # (tests/perf/perf_small_local_arr.f).  The derived-type local is
-    # deliberately NOT converted: ``farrs`` value-initializes its storage,
-    # and -finit-derived is a separate switch gfortran does not honour under
-    # -finit-local-zero, so filling it would be the divergence this test
-    # exists to catch.
-    derived = [ln for ln in decls if "f2c::array<t>" in ln]
-    numeric = [ln for ln in decls if "f2c::array<f2c_r8" in ln]
-    assert derived, "the derived-type array local was not emitted as arr<t>"
-    assert numeric, "the numeric array local was not emitted as arr<f2c_r8>"
-    assert all(", t{})" not in ln for ln in derived), (
-        "--finit-local-zero filled an array of DERIVED type.  gfortran's flag "
-        "does not touch derived types (-finit-derived is a separate switch; "
-        "measured: the flag's assembly for a derived-only routine is "
-        "byte-identical to the no-flag one), so the generated code reads "
-        "zeros where the reference reads the stack:\n" + "\n".join(derived))
-    # The NUMERIC local is now the inline-storage form, whose `T _buf[N]{}`
-    # member is already zero.  Under the flag that IS the contract, so the
-    # fill is present — but spelled by the member initializer rather than by
-    # a fill constructor.  What the flag must still guarantee is that the
-    # declaration carries no OTHER initializer, which is what the derived
-    # assertion above pins.
-    assert all("f2c::own>" in ln for ln in numeric), (
-        "the fundamental-element local kept heap storage:\n" + "\n".join(numeric))
+
+def test_finit_local_zero_covers_multidim(tmp_path):
+    """The rank>=2 fill constructor is reachable and compiles."""
+    code, r = _emit_and_build(
+        tmp_path, "md",
+        "program pm\n"
+        "  implicit none\n"
+        "  real*8 :: a(3, 4)\n"
+        "  write(*,'(F8.2)') sum(a)\n"
+        "end program pm\n")
+    assert re.search(r"f2c::array<f2c_r8, 2> a\(\{3, 4\}, f2c_r8\{\}\)", code), (
+        "rank-2 local was not emitted with the multi-dim fill "
+        "constructor:\n" + "\n".join(
+            ln for ln in code.splitlines() if " a(" in ln))
+    assert r.returncode == 0, f"generated C++ did not compile:\n{r.stderr[:1200]}"
+
+
+def test_finit_local_zero_covers_multidim_character(tmp_path):
+    """The flag's zero-fill must not be limited to arithmetic element types.
+
+    gfortran's -finit-local-zero sets CHARACTER to null bytes, so a rank>=2
+    CHARACTER local needs the same treatment as a numeric one.  Emitting
+    the numeric-only fill constructor here would not compile at all --
+    which is exactly what a NASTRAN bulk-data declaration runs into.  The
+    emitted spelling is pinned in the codegen-check; this pins the compile.
+    """
+    code, r = _emit_and_build(
+        tmp_path, "charmd",
+        "program pc\n"
+        "  implicit none\n"
+        "  character*4 :: names(3,2)\n"
+        "  names(1,1) = 'ab'\n"
+        "  write(*,'(A)') names(1,1)\n"
+        "end program pc\n")
+    decls = [ln for ln in code.splitlines() if "names(" in ln and "f2c::array" in ln]
+    assert decls, "the rank-2 CHARACTER local was not emitted"
+    assert r.returncode == 0, (
+        "the --finit-local-zero declaration for a rank>=2 CHARACTER local "
+        "does not compile:\n" + "\n".join(decls) + "\n" + r.stderr[:1200])
 
 
 def test_zero_fillable_element_types_are_a_guarded_partition():

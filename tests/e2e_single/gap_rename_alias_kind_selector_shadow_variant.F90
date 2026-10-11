@@ -9,7 +9,7 @@
 ! 仍然解析到【模块的】ik_orig, 与局部同名物无关 —— 别名只出现在 ONLY 列表里,
 ! 它不是符号, 也不会被本单元任何声明遮蔽。这正是别名与普通 USE 导入的区别:
 ! 普通导入 { 局部同名声明必然胜出 } (F2018 19.3.1), 重命名别名无此规则
-! (同一断言在 lowering 侧: tests/unit/test_use_rename_alias_is_not_shadowed.py)。
+! (同一断言在 lowering 侧的生成码文本: tests/codegen_check_multi/renamed_value_alias_resolves_to_the_imported_entity 与 .../non_renamed_import_still_obeys_the_shadow_rule)。
 !
 ! 为什么需要这个变体: 最常见的代理写法是「把别名解引用成【裸原名】, 再按名字
 !   解析」。解引用后的按名解析对本单元作用域优先, 于是抓到那个同名局部

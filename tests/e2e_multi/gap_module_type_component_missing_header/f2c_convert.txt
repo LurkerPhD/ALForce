@@ -1,0 +1,12 @@
+# gap_module_type_component_missing_header
+#
+# ALL three sources are converted, mirroring the 016-json-fortran corpus where
+# every stem reaches C++ (f2c_state.json: 59 PASS).  a_mod defines `ta`;
+# b_mod declares `tb` with a `type(ta)` component; main touches it.
+#
+# The generated b_mod.h defines `struct tb { ta inner; };` without including
+# a_mod.h, so g++ rejects the bare name `ta` before it ever sees a_mod.h
+# (b_mod.cpp includes b_mod.h first).  Both b_mod.cpp and main.cpp fail.
+a_mod.f90
+b_mod.f90
+main.f90

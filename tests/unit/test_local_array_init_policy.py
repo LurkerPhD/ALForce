@@ -16,23 +16,26 @@ compiler does not defend: reading an undefined local is UB in Fortran too
 (F2018 8.5.16 — a local without an initializer is undefined on entry), and
 the corpus (485 MYSTRAN decks, byte-compared) reads none.
 
-**迁移(2026-10-11)**: 判据面按**断言本身**分两半 ——
+**迁移(2026-10-11)**: 判据面按**断言本身**分三处 ——
 
 * **发射形态**那半边("flag 关: 声明不带填充" / "flag 开: declaration IS the
   assignment" / 标量已是 gfortran 默认 / rank>=2 数值与字符 / 派生类型**不**填充)
-  已迁 ``tests/codegen_check/finit_local_zero_init_form.f90``:
+  在 ``tests/codegen_check/finit_local_zero_init_form.f90``:
   ``alforce_pipeline_cmd`` 对 GFORTRAN 配置传 ``--finit-local-zero``, 故这些
   形态用 ``CHECK[GFORTRAN]`` / ``CHECK[IFORT]`` 钉住; DATA 语义(定义行为, 与
   flag 无关)由 ``tests/e2e_single/data_initializer_zeroes_unmentioned.f90``
   运行对拍。
-* **Python 源码内部 / 参考编译器 / 编译**那几条留在这里: 一条解析
+* **那些形态真的编得过、跑得对**那两条(rank>=2 数值 / rank>=2 CHARACTER 的填充
+  构造函数)已迁 ``tests/e2e_single/finit_local_zero_rank2_locals.f90`` ——
+  "填充构造函数对数值存在、对 CHARACTER 不存在"是构建才暴露的形态,
+  codegen_check 不建 C++。
+* **Python 源码内部 / 参考编译器**那几条留在这里: 一条解析
   ``src/runtime/array_v2.h`` 的全部 arr 构造函数(不许有无源零填), 一条用
   gfortran ``-S`` 证明 ``-finit-local-zero`` 对派生类型局部量是 no-op(参考
   编译器的行为是权威), 一条按反射枚举 ``src/cpp_ir`` 的类型层级(零填集合是
-  一个受保护的划分); 另有两条把 flag 形态**编译**一遍 ——
-  ``f2c::fstring<N>`` 的填充构造子在 rank>=2 上能不能编过, 是 codegen_check
-  表达不了的(它只比对文本, 不建 C++)。
+  一个受保护的划分)。
 """
+
 
 from __future__ import annotations
 
@@ -279,77 +282,7 @@ def test_reference_flag_ignores_derived_type_locals(tmp_path):
         "is not observing -finit-local-zero at all")
 
 
-# ── the flag's emitted form must actually COMPILE ───────────────────
-#
-# The emitted spelling of the fill is asserted textually in
-# tests/codegen_check/finit_local_zero_init_form.f90.  What a codegen-check
-# cannot do is COMPILE it: a fill constructor that exists for the numeric
-# element type but not for CHARACTER is a form that looks right and fails the
-# build (exactly what a NASTRAN bulk-data declaration ran into).  These two
-# assert the compile, which only a test with a compiler can.
-
-def _emit_and_build(tmp_path, tag: str, source: str):
-    """Generate *source* under --finit-local-zero and compile the result.
-
-    Returns (code, compile_result) so each case can assert on both the
-    emitted declaration and whether it actually builds.
-    """
-    src = tmp_path / f"{tag}.f90"
-    src.write_text(source)
-    out = tmp_path / f"o_{tag}"
-    r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
-              str(src), "-o", str(out), "--finit-local-zero"])
-    assert r.returncode == 0, r.stderr[-1500:]
-    cpps = list(out.rglob("*.cpp"))
-    assert cpps, f"no .cpp emitted for {tag}"
-    code = "\n".join(p.read_text() for p in cpps)
-    exe = tmp_path / f"{tag}_exe"
-    r = _run(["g++", "-std=c++17", "-O1", "-I", str(out),
-              "-I", str(out / "runtime")] + [str(p) for p in cpps]
-             + ["-o", str(exe), "-lpthread"])
-    return code, r
-
-
-def test_finit_local_zero_covers_multidim(tmp_path):
-    """The rank>=2 fill constructor is reachable and compiles."""
-    code, r = _emit_and_build(
-        tmp_path, "md",
-        "program pm\n"
-        "  implicit none\n"
-        "  real*8 :: a(3, 4)\n"
-        "  write(*,'(F8.2)') sum(a)\n"
-        "end program pm\n")
-    assert re.search(r"f2c::array<f2c_r8, 2> a\(\{3, 4\}, f2c_r8\{\}\)", code), (
-        "rank-2 local was not emitted with the multi-dim fill "
-        "constructor:\n" + "\n".join(
-            ln for ln in code.splitlines() if " a(" in ln))
-    assert r.returncode == 0, f"generated C++ did not compile:\n{r.stderr[:1200]}"
-
-
-def test_finit_local_zero_covers_multidim_character(tmp_path):
-    """The flag's zero-fill must not be limited to arithmetic element types.
-
-    gfortran's -finit-local-zero sets CHARACTER to null bytes, so a rank>=2
-    CHARACTER local needs the same treatment as a numeric one.  Emitting
-    the numeric-only fill constructor here would not compile at all --
-    which is exactly what a NASTRAN bulk-data declaration runs into.  The
-    emitted spelling is pinned in the codegen-check; this pins the compile.
-    """
-    code, r = _emit_and_build(
-        tmp_path, "charmd",
-        "program pc\n"
-        "  implicit none\n"
-        "  character*4 :: names(3,2)\n"
-        "  names(1,1) = 'ab'\n"
-        "  write(*,'(A)') names(1,1)\n"
-        "end program pc\n")
-    decls = [ln for ln in code.splitlines() if "names(" in ln and "f2c::array" in ln]
-    assert decls, "the rank-2 CHARACTER local was not emitted"
-    assert r.returncode == 0, (
-        "the --finit-local-zero declaration for a rank>=2 CHARACTER local "
-        "does not compile:\n" + "\n".join(decls) + "\n" + r.stderr[:1200])
-
-
+# ── the flag's element-type scope is a guarded partition ─────────────
 def test_zero_fillable_element_types_are_a_guarded_partition():
     """The element-type scope of -finit-local-zero is an enumerated set.
 

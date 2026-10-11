@@ -1,6 +1,6 @@
-"""一个名字可以由多个文件定义，消费方必须各取所需。
+"""`func_def_file` 对同名多定义必须**保留全部**，不能压成一个。
 
-``func_def_file`` 把"这个名字定义在哪些文件"压成**一个**答案
+``func_def_file`` 原先把"这个名字定义在哪些文件"压成**一个**答案
 （``{name: file_id}``，后写覆盖先写）。它自己的注释就写着这一点：
 
     ``func_def_file`` answers "which file defines this name" with ONE file
@@ -24,101 +24,24 @@
 但对 **R28 无效** —— 那里两个候选**都是顶层**，任选一个都是错的。所以表示必须
 能容纳"多个定义"，让消费方按**自己的判据**选。
 
-本文件断言两件不同的事：
-1. **R26 的形状**（同形的最小夹具，原来读的是 git-ignored 的
-   ``benchmarks/lapack``）：``EXTERNAL DISNAN`` 的调用方 include 到
-   ``disnan.h``（声明 ``F2C_ABI_PROC(disnan)``），而不是 ``la_xisnan.h``。
-   其**文本**判据已迁
-   ``tests/codegen_check_multi/external_name_gets_the_external_header``；
-   留在这里的是 caller 的 ``g++ -fsyntax-only``。
-2. **表示本身**：`func_def_file` 对同名多定义**保留全部**，不是一个。
-   （Python 对象断言，无法用生成文本表达。）
+**留 unit（2026-10-11 迁移）**: R26 的形状那条（``EXTERNAL DISNAN`` 的调用方
+include 到 ``disnan.h`` 而非 ``la_xisnan.h``，并且那个 TU 编得过）已迁
+``tests/e2e_multi/external_disnan_reaches_the_top_level_proc`` —— 三个文件
+（顶层 disnan.f + 模块 la_xisnan.F90 + 只写 EXTERNAL 的 caller）+ 一个驱动，
+convert+build+run 与 gfortran 对拍；其文本判据在
+``tests/codegen_check_multi/external_name_gets_the_external_header``。
+
+留在这里的是**表示本身**：``ctx.func_def_file`` 的 Python 对象断言 ——
+"同名多定义保留全部、并且区分谁是模块子程序"是生成文本表达不了的。
 """
 
 from __future__ import annotations
 
-import shutil
-import subprocess
-import sys
 from pathlib import Path
 
-import pytest
+import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-
-# R26 的最小形状：一个名字，两个定义者，两种符号。
-#
-#   SRC/disnan.f       —— 顶层 ``LOGICAL FUNCTION DISNAN``（连接名 ``disnan_``）
-#   SRC/la_xisnan.F90  —— ``MODULE LA_XISNAN`` 的 CONTAINS 子程序（连接名
-#                         ``__la_xisnan_MOD_disnan``）
-#   SRC/caller.f       —— ``dgebal`` 的位置：只写 ``EXTERNAL DISNAN``、**没有**
-#                         ``USE``，所以它调用的是前者。
-_FIXTURE = {
-    "SRC/disnan.f": (
-        "      LOGICAL FUNCTION DISNAN( DIN )\n"
-        "      DOUBLE PRECISION   DIN\n"
-        "      DISNAN = DIN.NE.DIN\n"
-        "      END\n"),
-    "SRC/la_xisnan.F90": (
-        "module LA_XISNAN\n"
-        "contains\n"
-        "   logical function DISNAN( x )\n"
-        "   double precision :: x\n"
-        "   DISNAN = x.ne.x\n"
-        "   end function DISNAN\n"
-        "end module LA_XISNAN\n"),
-    "SRC/caller.f": (
-        "      SUBROUTINE CALLER( N, A )\n"
-        "      INTEGER            N\n"
-        "      DOUBLE PRECISION   A( N )\n"
-        "      LOGICAL            DISNAN, T\n"
-        "      EXTERNAL           DISNAN\n"
-        "      T = DISNAN( A( 1 ) )\n"
-        "      END\n"),
-}
-
-
-def _run(cmd, **kw):
-    kw.setdefault("capture_output", True)
-    kw.setdefault("text", True)
-    kw.setdefault("timeout", 600)
-    return subprocess.run(cmd, **kw)
-
-
-@pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
-def test_external_disnan_gets_the_external_header(tmp_path):
-    """编译判据：include 错头在 caller 那个 TU 里就是编译错误本身。
-
-    ``caller.f`` 只写 ``EXTERNAL DISNAN``，没有 ``USE LA_XISNAN``，所以它调用
-    的是**顶层外部** ``disnan_``。include 到模块的 ``la_xisnan.h`` 时，那个
-    TU 里就没有 ``disnan_`` 的声明（正是语料的 ``'disnan_' was not declared
-    in this scope``）。
-
-    「include 了哪个头」的文本判据已迁
-    ``tests/codegen_check_multi/external_name_gets_the_external_header``
-    （``CHECK: COUNT 2 #include "disnan.h"`` / ``CHECK: COUNT 1 #include
-    "la_xisnan.h"`` —— 在合并文本里是**计数**问题, 不是 NOT 问题; 实测 2 / 1,
-    把 caller 的头换成模块头后变 1 / 2, 两条都红）。
-    留在这里的是 codegen_check 表达不了的那一半: caller 的 ``g++ -fsyntax-only``。
-    """
-    src = tmp_path / "src"
-    for rel, text in _FIXTURE.items():
-        dst = src / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_text(text)
-
-    out = tmp_path / "out"
-    r = _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
-              str(src), "-o", str(out)])
-    cpp = list(out.glob("**/caller.cpp"))
-    assert cpp, ("no caller.cpp emitted:\n"
-                 + (r.stdout or "")[-1500:] + (r.stderr or "")[-500:])
-
-    rc = _run(["g++", "-std=c++17", "-fsyntax-only", "-I", str(out),
-               "-I", str(ROOT / "src"), str(cpp[0])])
-    assert rc.returncode == 0, (
-        "生成的 C++ 未通过编译 —— 这正是语料的 `disnan_ was not declared`：\n"
-        + rc.stderr[:2500])
 
 
 def test_func_def_file_keeps_every_defining_file():
@@ -132,6 +55,7 @@ def test_func_def_file_keeps_every_defining_file():
     `__la_xisnan_MOD_disnan`，与 `EXTERNAL DISNAN` 要的 `disnan_` 是**两个
     符号**，消费方靠这一位把张冠李戴排除掉。
     """
+    sys.path.insert(0, str(ROOT))
     from src.hir.nodes import HirUnit, HirUnitKind
     from src.passes.cross_file_map import CrossFileMapPass
     from src.passes.infrastructure import PassContext
@@ -165,4 +89,5 @@ def test_func_def_file_keeps_every_defining_file():
 
 
 if __name__ == "__main__":
+    import pytest
     raise SystemExit(pytest.main([__file__, "-q"]))

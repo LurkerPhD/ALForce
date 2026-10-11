@@ -44,6 +44,15 @@ BLAS 未定义符号的情况下,`DT_NEEDED` 里仍留着 `libopenblas.so.0`。�
 `gap_matmul_slice_view`、`gap_matmul_module_array_rhs` 及两个
 `gap_row_partial_slice_assign`)。**链接行干净并不能说明调用没了** —— 判据必须
 落在编译行的 `-DF2C_NO_BLAS` 上,否则这个检查对那次失败是盲的。
+
+## 为什么在 `scripts_v2/tests/`
+
+判据来自 `tests/cmake/alforce_test.cmake`(构建基础设施)写进 ninja 的
+链接/编译行, 不是任何生成码文本, 也不是任何程序的运行结果 —— 它审的是
+**build flags / 链接行**, 属 `scripts_v2/` 的基础设施类。判据读
+`ninja -t commands`(`--wrap` 那一半是另一回事, 见
+`tests/e2e_multi/local_array_no_heap_alloc_count/`)。本目录的测试由
+`.githooks/pre-commit` 运行。
 """
 
 from __future__ import annotations

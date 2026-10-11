@@ -751,3 +751,25 @@ Convert 64/64；Unit 142/142。3 个 FAIL **全部**来自 HEAD 的 `gap:` 提�
 (`#include "laxisnanx.h"` 模块头,而调用写作 `F2C_ABI_PROC(sisnanx)(…)` ⇒ `'sisnanx_' was not declared`)。
 最小复现 3 文件(caller `USE LA_XISNANX, ONLY: LA_ISNAN` + `EXTERNAL SISNANX`;模块侧返回 `.TRUE.`;顶层同名返回 `.FALSE.`;
 gfortran 接受并跑出 `EXT=F`)。无 `USE` 时 include 正确。**待下一批 `gap:` 提案例。**
+
+### P8 [gap 提取｜已提交 0c78b9da] USE + EXTERNAL 同名 ⇒ 取错头
+**缺陷(转译器内部权威上的 bug)**:一个单元**同时** `USE` 某模块**且**把同名物声明为 `EXTERNAL` 时,
+`caller.cpp` 取到**模块的头**(`#include "laxisnanx.h"`),而调用发成 `F2C_ABI_PROC(sisnanx)(…)`
+⇒ `'sisnanx_' was not declared in this scope`。无 `USE` 时 include 正确。
+**夹具**:`tests/e2e_multi/use_and_external_reaches_the_external_header/`(caller 带 `USE ... ONLY: LA_ISNAN` + `EXTERNAL SISNANX`,
+模块同名过程返回 `.TRUE.`/mangled,顶层同名返回 `.FALSE.`/`sisnanx_`)。
+**实测**:参考 4/4 配置 PASS(`EXT=F` `MOD=F`,证明绑到顶层);alforce 4/4 配置 **CPP_BUILD_FAIL**;
+**对照**(`external_declaration_reaches_the_top_level_proc`,同形状但**无 `USE`**)**PASS** ⇒ 判别轴 = 那句 `USE`。
+**门禁**:FAIL 3→4(即此新红测试),**0 DIFF**,unit 118/118,convert 74/74。
+
+### P8a [否证｜不可提交] gap_etime 不能作为合法红测试
+**曾被列为候选,实测两条硬阻断:**
+1. **参考在 i8 编不过**:i8 配置**也开 `-fdefault-real-8`**(`runner.py:560` `if int8: -DREAL8=ON`),
+   夹具 `REAL TARRAY(2)` 变 8 字节,而 gfortran `ETIME` 内建**要实参 kind-4** ⇒
+   `Generic function 'etime' is not consistent with a specific intrinsic interface`。(写 `REAL(4)` 可修编译。)
+2. **运行期不变量在 harness 的 `-O3` 下失败**:**不是时钟粒度** —— 汇编实测编译器把**读 `TARRAY` 重排到
+   `call _gfortran_etime` 之前**(`-O0` 相反);`ETIME` 实参无 `INTENT(OUT)`,别名分析看不到它会写实参,
+   `-finit-local-zero` 把那次未初始化读钉成 `0` ⇒ `T1 ≠ TARRAY(1)+TARRAY(2)`。**加 `volatile` 即恢复**。
+   ⇒ 该夹具依赖**实现约定**,`-O3` 下不被尊重 ⇒ 参考**不满足自己的断言** ⇒ §10 不满足。
+**诚实边界**:重排与 volatile 两条为实测;**为何恰是"`-O3`+这组 flag"触发**未追到别名分析层,不宣称已完全解释。
+**结论**:gap_etime 留 unit(裸 `gfortran`,≈`-O0`,不重排),**不提交**。

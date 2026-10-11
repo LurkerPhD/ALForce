@@ -407,18 +407,49 @@ class DeclResolutionPass(Pass):
                     extents.append("0")
                 sym.cpp_type = CppArrayType(element_type=elem, extents=extents)
 
-    def _wrap_f90_pointer_types(self, gs: ScopedSymbolTable) -> None:
+    def _wrap_f90_pointer_types(self, gs: ScopedSymbolTable,
+                                ctx: PassContext) -> None:
         """Rewrite F90 POINTER symbols as scalar_ptr/ptr_array templates."""
         # ── F90 POINTER type wrapping ──
         # Scalar POINTER: real, pointer :: p → f2c::scalar_ptr<f2c_real>
         # Array  POINTER: real, pointer :: p(:) → f2c::ptr_array<f2c_real>
         # Must run AFTER array wrapping above, and must clear is_array/dimensions
         # so that lowering does not re-wrap ptr_array in CppArrayType.
-        for vname, sym in gs.items():
+        #
+        # Iterate EVERY scope, not the merged ``gs.items()`` view: the merged
+        # view keeps only ONE HirSymbol per name (the last scope to declare it),
+        # so when the same name is a POINTER dummy in one unit and a plain
+        # object in another, only one of those scopes' symbols was rewritten —
+        # the pointer one kept its bare value type, and its unit's lowering then
+        # emitted ``T& p = *static_cast<T*>(_p_p);`` against an ABI descriptor.
+        # Same per-scope convention (and same reason) as
+        # ``_wrap_scalar_allocatable_types`` below.  A symbol object reachable
+        # from two scopes is wrapped once — it is one object.
+        #
+        # A MODULE-level ARRAY is the one exception, and for the reason stated
+        # in ``_wrap_array_types`` above: it is already declared as its
+        # descriptor by the module path (``ctx.module_vars`` / the emitter's
+        # ``module_name`` branch), and every consumer reads that snapshot.  A
+        # POINTER array at module scope (``real, pointer :: a(:)`` as a module
+        # variable) is therefore left as the module's own ``f2c::arr`` view —
+        # rewriting it to ``ptr_array`` here would disagree with the type its
+        # declaration and every using unit already carry.  The scalar case has
+        # no such descriptor, so a module SCALAR pointer still needs wrapping
+        # (``integer, pointer :: p`` → ``scalar_ptr``), and does get it.
+        _module_var_names = {
+            _m: {_e.get("name") for _e in _entries}
+            for _m, _entries in (getattr(ctx, 'module_vars', None) or {}).items()}
+        seen: Set[int] = set()
+        for _unit, vname, sym in gs.items_each_scope():
+            if id(sym) in seen:
+                continue
+            seen.add(id(sym))
             if sym.is_f90_pointer and sym.cpp_type is not None and not sym.is_cray_pointee:
                 from src.abi.types import type_to_string
                 elem_str = type_to_string(sym.cpp_type)
                 if sym.is_array:
+                    if vname in _module_var_names.get(_unit or "", set()):
+                        continue
                     # Array pointer — use ptr_array<T>
                     # Strip any array wrapper if present (keep element type)
                     elem = sym.cpp_type
@@ -690,7 +721,7 @@ class DeclResolutionPass(Pass):
         self._recompute_expr_extents(ctx)
         self._wrap_untyped_arrays(gs, ctx)
         self._wrap_cray_pointee_types(gs, ctx)
-        self._wrap_f90_pointer_types(gs)
+        self._wrap_f90_pointer_types(gs, ctx)
         self._wrap_scalar_allocatable_types(gs)
         # ModuleUsePass snapshotted module-variable types before this pass
         # resolved the authoritative array layout — refresh the snapshots so

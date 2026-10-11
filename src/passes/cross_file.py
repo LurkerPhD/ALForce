@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from src.passes.infrastructure import Pass, PassContext, PassResult, DefSite
 from src.abi.mangle import derived_type_name
 from src.cpp_ir.cpp_types import collect_named_type_names
+from src.symbol_table import unit_scope_key
 from src.hir.nodes import (HirCall, HirFunctionCall, HirStmt,
                             HirAssignment, HirIf, HirDoLoop, HirSelectCase,
                             HirWhere, HirForall, HirArithmeticIf,
@@ -80,6 +81,10 @@ class _ScanContext:
     # ``lookup_in_unit`` never falls back to the global scope — it is the
     # authority for "this unit's own declaration".
     unit_name: str = ""
+    # The same unit as a scope KEY ``(file_id, unit_name)``.  A name is not an
+    # identity (14 SUBROUTINE XERBLA), so a question about "the declaration
+    # THIS unit makes" must be asked with the key — ``lookup_in_key``.
+    unit_key: Tuple[str, str] = ("", "")
     # Modules THIS unit USEs (lowercased).  A name may be defined by several
     # files, and when one of them is a MODULE's CONTAINS subprogram, a caller
     # that USEs that module binds to the module-mangled symbol — so the module
@@ -300,6 +305,7 @@ class CrossFileIncludePass(Pass):
         # function pointers, not real external functions.
         sc.unit_param_names = {p.name.lower() for p in hu.params if p.name}
         sc.unit_name = (hu.name or "").lower()
+        sc.unit_key = unit_scope_key(hu)
         # Modules this unit USEs — collected from its OWN body.  A CONTAINS
         # child inherits the host's USE set (use association), and
         # ``_scan_hir_unit`` recurses into children with the same ``sc``, so
@@ -539,20 +545,48 @@ class CrossFileIncludePass(Pass):
             # module-mangled symbol visible, so that is what lowering emits.
             # ``SISNAN`` is the corpus case — ``SRC/sisnan.f`` defines the
             # top-level external (``sisnan_``) and ``LA_XISNAN`` a module
-            # procedure (``__la_xisnan_MOD_sisnan``); ``slassq`` writes
-            # ``use LA_XISNAN``, so the module header is the one it needs.
-            # Preferring the top-level definer unconditionally is R26's fix
-            # (right there, because ``EXTERNAL DISNAN`` means ``disnan_``) but
-            # it is only half the rule: the caller's USE decides.
-            mod_cands = {d.file_id for d in def_sites
-                         if d.module_child and d.owner_module
-                         and d.owner_module in sc.used_modules}
-            if mod_cands:
-                cands = mod_cands
+            # procedure (``__la_xisnan_MOD_sisnan``).  LAPACK writes the two
+            # halves in DIFFERENT units: ``slassq.f90`` USEs the module (no
+            # EXTERNAL) and ``sgebal.f`` declares ``EXTERNAL SISNAN`` (no USE),
+            # so each existing branch below answers one of them.  A single
+            # unit may do BOTH — ``USE LA_XISNANX`` for the module's other
+            # procedure beside ``EXTERNAL SISNANX`` — and that combination is
+            # what ``caller.f`` (tests/e2e_multi/
+            # use_and_external_reaches_the_external_header) pins; it is the
+            # case the corpus does not contain, so the fixture is its whole
+            # reproduction.
+            #
+            # The two halves are the two spellings the call site can emit, and
+            # the pass that emits it reads THIS unit's own declaration of the
+            # name to choose between them (``module_proc_owner``: a declared
+            # EXTERNAL keeps the plain ``F2C_ABI_PROC``, otherwise the USE
+            # decides).  The include must be chosen by that SAME authority, or
+            # the unit above gets the module's header while the call names the
+            # top-level symbol (``'sisnanx_' was not declared in this
+            # scope``).  The declaration is read from the scoped symbol
+            # table, the single source of truth for declarations, with the
+            # unit's scope KEY: a name is not an identity (14 SUBROUTINE
+            # XERBLA), so ``lookup_in_key`` is the form that asks about THIS
+            # unit's own scope.
+            #
+            # ``sc.unit_key[1]`` is tested first so a caller that drives a walk
+            # directly — the traversal-guard unit tests build a ``_ScanContext``
+            # and never call ``run()``, so there is no ``_gs`` — short-circuits
+            # before the table is touched.  An empty unit key means the walk was
+            # not entered through a unit, which is exactly when the question
+            # "what does THIS unit declare?" has no answer.
+            _own = None
+            if sc.unit_key[1] and self._gs is not None:
+                _own = self._gs.lookup_in_key(sc.unit_key, cname_lower)
+            plain_cands = {d.file_id for d in def_sites if not d.module_child}
+            if _own is not None and getattr(_own, 'is_external', False):
+                cands = plain_cands or {d.file_id for d in def_sites}
             else:
-                cands = {d.file_id for d in def_sites if not d.module_child}
-                if not cands:
-                    cands = {d.file_id for d in def_sites}
+                mod_cands = {d.file_id for d in def_sites
+                             if d.module_child and d.owner_module
+                             and d.owner_module in sc.used_modules}
+                cands = mod_cands or plain_cands or {d.file_id
+                                                     for d in def_sites}
             cands.discard(sc.current_fid)
             if not cands:
                 return

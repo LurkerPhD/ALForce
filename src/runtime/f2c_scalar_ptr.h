@@ -50,6 +50,16 @@ struct scalar_ptr {
     scalar_ptr& operator=(T* p) { ptr_ = p; return *this; }
     scalar_ptr& operator=(std::nullptr_t) { ptr_ = nullptr; return *this; }
 
+    // Fortran pointer assignment whose target is ANOTHER descriptor:
+    // ``p => q`` (both scalar POINTERs)  →  p.bind_ptr(q).  This SHARES the
+    // target — the one thing ``p => q`` means (F2018 10.2.2) — and is
+    // therefore a different statement from the intrinsic ``p = q`` below,
+    // which copies the pointee.  Spelling it as a named method rather than
+    // an ``operator=`` overload is deliberate: an overload taking a
+    // ``scalar_ptr`` would be indistinguishable from the copy assignment,
+    // so the two Fortran statements could not both be emitted.
+    void bind_ptr(const scalar_ptr& other) { ptr_ = other.ptr_; }
+
     // Intrinsic assignment to the target: e = value.  An unallocated
     // descriptor is allocated by the assignment (F2018 10.2.1.3 — the
     // standard's rule for an allocatable variable, which is why

@@ -87,9 +87,8 @@ def dummy_is_procedure(dummy: Any) -> bool:
     """
     if dummy is None:
         return False
-    from src.hir.type_identity import _PROCEDURE_IDENTITY, cpp_type_identity
-    return cpp_type_identity(getattr(dummy, 'cpp_type', None)) \
-        == _PROCEDURE_IDENTITY
+    from src.hir.type_identity import is_procedure_cpp_type
+    return is_procedure_cpp_type(getattr(dummy, 'cpp_type', None))
 
 
 def dummy_uses_class_descriptor(dummy: Any, callee_sig: Any) -> bool:

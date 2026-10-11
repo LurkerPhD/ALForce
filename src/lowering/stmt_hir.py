@@ -4549,28 +4549,25 @@ def _lower_hir_forall(stmt: HirForall, hu: HirUnit, ctx: LowerContext, declared:
 def _lower_hir_pointer_assign(stmt: HirPointerAssignment, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirPointerAssignment to CppExprStmt.
 
-    Scalar: p => target → p = &target;  (if target is not an F90 pointer)
-    Pointer: p => q  → p = q;           (if both are F90 pointers — copy scalar_ptr)
-    Array:  p => target → p.bind_to(target);
+    Two shapes, and the shape decides the layer the decision is made in:
+
+    * an ARRAY pointer object needs its container's ``bind_to``/``bind_slice``,
+      so the array branches below own it;
+    * a SCALAR pointer object — a variable or a component — takes the one rule
+      ``_lower_data_ptr_assign`` states (share a target that is itself a
+      pointer, take the address of one that is not), because the Fortran
+      statement ``p => target`` (F2018 10.2.2) does not depend on how ``p``
+      is spelled;
+    * a data-ref target (``obj%comp => value``) is dispatched to
+      ``_lower_member_ptr_assign``, which reads the COMPONENT's kind.
     """
-    pname = stmt.pointer_name
     if stmt.pointer_target is not None:
         return _lower_member_ptr_assign(stmt, ctx)
+    pname = stmt.pointer_name
     if not pname:
         return None
     safe_p = _safe_ident(pname)
-    target_expr = lower_expr(stmt.target, ctx)
-    if target_expr is None:
-        return None
-
-    from src.hir.nodes import HirVariable
-    if not isinstance(stmt.target, HirVariable):
-        return _fallback_ptr_assign(safe_p, target_expr)
-    tname = stmt.target.name.lower()
     gs = ctx.global_symbols
-    tsym = gs.get(tname)
-    # cpp_name from DeclResolutionPass for intrinsic-safe naming.
-    tsafe = tsym.cpp_name if tsym and tsym.cpp_name else _safe_array_name(tname)
     psym = gs.get(pname.lower())
     if _pointer_is_array(psym):
         # LHS pointer and RHS target may both be own-module PUBLIC variables
@@ -4578,41 +4575,172 @@ def _lower_hir_pointer_assign(stmt: HirPointerAssignment, ctx: LowerContext) -> 
         # Fortran-mangled F2C_ABI_MODULE symbol), so build both references
         # through the same own-module authority _lower_variable_ref uses.
         p_ref = _own_module_ref_or_ident(pname, ctx, safe_p)
+        if not isinstance(stmt.target, HirVariable):
+            target_expr = lower_expr(stmt.target, ctx)
+            if target_expr is None:
+                return None
+            return _fallback_ptr_assign(_safe_ident(pname), target_expr)
+        tname = stmt.target.name.lower()
+        tsym = gs.get(tname)
+        # cpp_name from DeclResolutionPass for intrinsic-safe naming.
+        tsafe = tsym.cpp_name if tsym and tsym.cpp_name else _safe_array_name(tname)
         t_ref = _own_module_ref_or_ident(tname, ctx, tsafe)
         return _lower_array_ptr_bind(
             stmt, ctx, p_ref, t_ref, tsym)
-    if tsym and tsym.is_array:
-        return _lower_ptr_to_array(safe_p, tsafe)
-    if tsym and tsym.is_f90_pointer:
-        # Both F90 scalar pointers: p => q → p = q (copy scalar_ptr internals).
-        return [CppExprStmt(expr_obj=CppBinaryOp(
-            left=CppVariableRef(name=safe_p), op=" = ",
-            right=CppVariableRef(name=tsafe)))]
-    # Fallback: use target expression
-    return [CppExprStmt(expr_obj=CppBinaryOp(
-        left=CppVariableRef(name=safe_p), op=" = ",
-        right=CppAddrOf(inner=CppVariableRef(name=tname))))]
+    return _lower_data_ptr_assign(
+        stmt.target, _own_module_ref_or_ident(pname, ctx, safe_p), ctx)
 
 
 def _lower_member_ptr_assign(stmt: HirPointerAssignment,
                              ctx: LowerContext) -> Optional[List[CppStatement]]:
     """``obj%comp => value`` — pointer assignment whose target is a data-ref.
 
-    The component involved is a procedure-pointer component, whose C++
-    representation is the ABI's opaque ``void*`` (type_mapping
-    ``derived_type_member_to_cpp_member``), so the statement is a plain
-    store of a code address.  Which address is the same distinction the
-    argument classifier draws between a dummy that already holds one and a
-    named procedure whose address must be taken — that decision lives in
-    ``abi.call_lowering.wrap_proc_pointer_target``, never here.
+    F2018 R1033's data-ref form covers BOTH kinds of pointer component, and
+    they have different representations, so the statement is lowered by the
+    component's SEMANTIC KIND — read from ``stmt.pointer_target``'s resolved
+    type (``is_procedure_cpp_type``), never from "the target is a data-ref":
+
+    * a **procedure**-pointer component holds a code address, whose C++ form
+      is the ABI's opaque ``void*``.  Which address that is — a dummy's
+      ``_p_*`` slot, or a named procedure's address — is the same
+      distinction the argument classifier draws, so it is asked of
+      ``abi.call_lowering.wrap_proc_pointer_target``, never answered here;
+    * a **data**-pointer component is a ``f2c::scalar_ptr<T>`` descriptor
+      (type_mapping ``derived_type_member_to_cpp_member``), and the
+      assignment is an ordinary pointer assignment — see
+      ``_lower_data_ptr_assign``, which owns that rule for both spellings of
+      the pointer-object.
     """
     lhs = lower_expr(stmt.pointer_target, ctx)
     if lhs is None:
         return None
+    from src.hir.type_identity import is_procedure_cpp_type
+    if is_procedure_cpp_type(getattr(stmt.pointer_target, "cpp_type", None)):
+        rhs = _lower_proc_pointer_value(stmt.target, ctx)
+        if rhs is None:
+            return None
+        return [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
+    if _is_scalar_ptr_object_ref(stmt.target, ctx):
+        return _lower_ptr_object_alias(stmt.target, lhs, ctx)
+    # Neither a procedure-pointer component nor a scalar pointer object read
+    # off a known declaration: an array-pointer component needs its own
+    # container operation (out of this rule's scope), and the procedure-
+    # pointer RHS spelling is the one that already existed.
     rhs = _lower_proc_pointer_value(stmt.target, ctx)
     if rhs is None:
         return None
     return [CppExprStmt(expr_obj=CppBinaryOp(left=lhs, op=" = ", right=rhs))]
+
+
+def _lower_data_ptr_assign(target: Optional[HirExpr], lhs: CppExpression,
+                           ctx: LowerContext) -> Optional[List[CppStatement]]:
+    """``p => target`` where ``p`` is a SCALAR pointer object.
+
+    One rule for both spellings of the pointer-object, because the Fortran
+    statement is one: ``p => q`` SHARES ``q``'s target (F2018 10.2.2), so an
+    RHS that is itself a scalar pointer object yields the alias operation;
+    any other RHS is a target object whose address is taken (``p => x`` →
+    ``p = &x``).
+    """
+    if target is None:
+        return None
+    if _is_null_intrinsic_call(target):
+        # ``null()`` is the only spelling Fortran gives a disassociated
+        # pointer, and it is a target in NEITHER sense below — there is no
+        # address to take and no descriptor to share.
+        return [CppExprStmt(expr_obj=CppBinaryOp(
+            left=lhs, op=" = ", right=CppLiteral(value="nullptr")))]
+    if _is_scalar_ptr_object_ref(target, ctx):
+        return _lower_ptr_object_alias(target, lhs, ctx)
+    if isinstance(target, HirVariable):
+        tname = target.name.lower()
+        tsym = ctx.global_symbols.get(tname)
+        tsafe = tsym.cpp_name if tsym and tsym.cpp_name \
+            else _safe_array_name(tname)
+        if tsym and tsym.is_array:
+            return _lower_ptr_to_array(lhs, tsafe)
+        if tsym and tsym.is_f90_pointer:
+            # A pointer-object shape this rule does not claim (the ARRAY
+            # pointer, whose declaration has no ``scalar_ptr`` kind): keep
+            # the direct assignment the variable path always emitted.
+            return [CppExprStmt(expr_obj=CppBinaryOp(
+                left=lhs, op=" = ", right=CppVariableRef(name=tsafe)))]
+    rhs = lower_expr(target, ctx)
+    if rhs is None:
+        return None
+    return [CppExprStmt(expr_obj=CppBinaryOp(
+        left=lhs, op=" = ", right=CppAddrOf(inner=rhs)))]
+
+
+def _lower_ptr_object_alias(target: Optional[HirExpr], lhs: CppExpression,
+                            ctx: LowerContext) -> Optional[List[CppStatement]]:
+    """``lhs.bind_ptr(<the RHS pointer object>)`` — the ONE alias spelling.
+
+    A ``f2c::scalar_ptr`` cannot share its target through ``operator=``: that
+    operator is Fortran's intrinsic assignment (copy the pointee), which is
+    the OTHER statement.  So pointer assignment gets its own named operation
+    in the runtime, and both pointer-assignment paths emit it here — a
+    pointer variable and a pointer component can never diverge on how the
+    sharing is spelled.
+
+    The RHS is the ordinary expression reference, so an intrinsic-escaped
+    name, an own-module variable and a component chain are each rendered the
+    way every other reference to them is.
+    """
+    arg = lower_expr(target, ctx)
+    if arg is None:
+        return None
+    return [CppExprStmt(expr_obj=CppMethodCall(
+        target=lhs, method="bind_ptr", args=[arg]))]
+
+
+def _is_scalar_ptr_object_ref(target: Optional[HirExpr],
+                              ctx: LowerContext) -> bool:
+    """Whether *target* denotes a SCALAR pointer OBJECT (not its target).
+
+    The one question ``p => target`` has to answer before it can be spelled,
+    and the answer is the ``f2c::scalar_ptr`` KIND of the object the
+    reference denotes — never the expression's shape:
+
+    * a NAME (variable or dummy) is asked of its SYMBOL, whose type
+      DeclResolutionPass records once (``type(node), pointer :: b`` is the
+      only place the kind survives: the expression is typed by its POINTEE,
+      ``node``);
+    * a pointer COMPONENT (``b%next``) has no symbol of its own, so its kind
+      is read from the type the expression pass recorded.
+
+    Only a SCALAR pointer/allocatable descriptor is claimed: the ARRAY
+    pointer (``ptr_array``) shares through its container's ``bind_to``, and
+    the deferred-CHARACTER descriptor is ``fortran_char`` — neither takes
+    this operation.  False for a target object, whose address the assignment
+    takes.
+    """
+    from src.cpp_ir.cpp_types import (
+        CppTemplateType as _CTplType, KIND_SCALAR_PTR as _KSP)
+    tname = getattr(target, "name", "")
+    t = None
+    if tname:
+        t = owning_descriptor_type(ctx.global_symbols.get(tname.lower()))
+    if t is None:
+        t = getattr(target, "cpp_type", None)
+    return isinstance(t, _CTplType) and t.kind == _KSP
+
+
+def _is_null_intrinsic_call(target: Optional[HirExpr]) -> bool:
+    """Whether *target* is the Fortran ``null()`` intrinsic reference.
+
+    F2018 16.9.140: ``NULL([MOLD])``, the only spelling Fortran gives a
+    disassociated pointer.  Both pointer-assignment kinds ask this one
+    predicate, so neither can start accepting a name that merely LOOKS like
+    the intrinsic, and neither can emit a call to a function named ``null``.
+    """
+    if not isinstance(target, HirFunctionCall):
+        return False
+    if (target.name or "").lower() != "null":
+        return False
+    # ``null()`` and its MOLD form ``null(mold)``; a result is disassociated
+    # either way, so the MOLD is not read (its type is already the LHS's).
+    return len(target.args) <= 1
 
 
 def _lower_proc_pointer_value(target: Optional[HirExpr],
@@ -4620,8 +4748,7 @@ def _lower_proc_pointer_value(target: Optional[HirExpr],
     """The address stored by a procedure-pointer assignment's RHS."""
     from src.abi.call_lowering import wrap_proc_pointer_target
     from src.lowering.expr_hir import module_proc_owner
-    if isinstance(target, HirFunctionCall) and not target.args \
-            and target.name.lower() == "null":
+    if _is_null_intrinsic_call(target):
         return CppLiteral(value="nullptr")
     if isinstance(target, HirVariable):
         name = target.name.lower()
@@ -4700,10 +4827,10 @@ def _lower_array_ptr_bind(stmt: HirPointerAssignment, ctx: LowerContext, p_ref: 
         target=p_ref, method="bind_to", args=[t_ref]))]
 
 
-def _lower_ptr_to_array(safe_p: str, tsafe: str) -> List[CppStatement]:
+def _lower_ptr_to_array(p_ref: CppExpression, tsafe: str) -> List[CppStatement]:
     """Scalar/array pointer to an array: ``p => arr`` → ``p = &arr[1]``."""
     return [CppExprStmt(expr_obj=CppBinaryOp(
-        left=CppVariableRef(name=safe_p), op=" = ",
+        left=p_ref, op=" = ",
         right=CppAddrOf(inner=CppFortranArrayRef(
             name=tsafe, indices=[CppLiteral(value="1")]))))]
 

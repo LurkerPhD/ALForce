@@ -360,3 +360,18 @@ def cpp_type_identity(cpp_type: Optional[CppType]) -> Optional[str]:
     # declared name, not about which dataclass spelled it.
     name = getattr(cpp_type, 'name', None)
     return name or None
+
+
+def is_procedure_cpp_type(cpp_type: Optional[CppType]) -> bool:
+    """Whether *cpp_type* is one of the ABI's spellings of a PROCEDURE.
+
+    The code address, not data: a named procedure used as a value, a
+    ``procedure(iface)`` DUMMY, or a procedure-pointer COMPONENT.  A consumer
+    that must tell "this value is an entry point" from "this value is data"
+    — the pointer-assignment lowering does, since the two kinds have
+    different C++ representations — asks this rather than importing
+    ``_PROCEDURE_IDENTITY`` and comparing by hand, so the answer has one
+    spelling.  The identity itself, and why it is not the rendered type, is
+    documented on ``cpp_type_identity`` above.
+    """
+    return cpp_type_identity(cpp_type) == _PROCEDURE_IDENTITY

@@ -39,13 +39,24 @@ set_target_properties(f2c_gap_module_param_intrinsic_value_use_cpp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
     LINKER_LANGUAGE Fortran
 )
+# The native driver `use`s user_mod, which is CONVERTED — and a converted unit
+# emits no Fortran `.mod` (scripts_v2/edd/flip.py).  The module INTERFACE the
+# driver compiles against therefore comes from the reference target, which
+# compiles the same user_sub.f90 / params_mod.f90 as Fortran and writes their
+# `.mod` into mod_ref/.  Reusing that directory is also what keeps this to ONE
+# rule per `.mod`: compiling the pair natively into this target as well would
+# give ninja two rules for the same file.  The emitted C++ defines the same
+# linker symbol the driver resolves (F2C_ABI_MODULE), so the mixed link holds.
 target_include_directories(f2c_gap_module_param_intrinsic_value_use_cpp PRIVATE
-    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src"
+    "${GEN_DIR}" "${GEN_DIR}/mod_ref" "${F2C_PROJ_ROOT}/src"
 )
 target_link_libraries(f2c_gap_module_param_intrinsic_value_use_cpp PRIVATE m stdc++ ${F2C_BLAS_LINK_FLAGS})
 
 add_dependencies(all_fortran f2c_gap_module_param_intrinsic_value_use_${FC_COMPILER})
 add_dependencies(all_cpp     f2c_gap_module_param_intrinsic_value_use_cpp)
+# mod_ref/ must exist before driver.f90 is compiled.
+add_dependencies(f2c_gap_module_param_intrinsic_value_use_cpp
+                 f2c_gap_module_param_intrinsic_value_use_${FC_COMPILER})
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
 set(_int8_flag "")

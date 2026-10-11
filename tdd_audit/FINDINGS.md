@@ -723,3 +723,31 @@ Convert 64/64；Unit 142/142。3 个 FAIL **全部**来自 HEAD 的 `gap:` 提�
 **钩子**:pre-commit 全过（scratch-debris、ruff、vulture、bandit、import-linter 4 kept、mypy 117 files 无问题、TYPE_CHECKING）。
 **遗留（非本提交缺陷，已记录待裁）**:`check_no_scratch_debris.py` 的后缀表不含 `.i90` —— 根级 cpp 预处理产物
 （`gap_char_nested_concat_result_buffer.i90`）逃过第 0 关。已手工删除；**是否补进后缀表待用户定**。
+
+### P7 [审计｜测试迁移] unit 阶段按"断言"重新分类 —— 142→110 文件，108s→30s
+**性质**:测试分类纠正,非 src/ 改动。判据是**最后一条断言在断言什么**,不是机制、不是目录。
+**执行**:3 批(严格按耗时降序),每批独立复核 + 全量门禁。
+
+**结果**:
+- `tests/unit` **142 → 110 文件**;unit 阶段窗口 **≈108.8s → ≈30s**(其中跑转译器的仅 18.6s,其余为纯 py + 每文件进程开销)。
+- 迁移去向:断言生成文本 → `codegen_check(_multi)`;断言运行输出 → `e2e_single/multi`;断言脚手架 → `scripts_v2/tests/`。
+- 删除 5 个已被更强测试完全覆盖的 unit 文件(如 `test_use_rename_alias_is_not_shadowed`,断言已在 ccm×2 + e2e_multi)。
+- 全量门禁 3 次,均 **0 DIFF、零新增失败**。
+
+**两条"计划前提已过期"(读断言纠正,非执行疏漏)**:
+- `test_generic_max_min_by_type`:`35bdc078` 已把判定迁成**值**型 e2e(更强),断言原文里已无生成文本;
+- `test_module_param_model_inquiry_inlined`:`0ccc9bdc` 已迁 `e2e_multi/module_param_model_inquiry_inlined/`,残留是 `ctx` 内部断言。
+⇒ **这两条说明"按机制/按目录"的清单会过期,必须每次重读断言。**
+
+**保留在 unit 的硬阻断(目标类表达不了)**:
+- `test_codegen_determinism`(跨 `PYTHONHASHSEED` 字节比对,四类皆无)、`test_efficiency_guards`(**Python** 性能计数,`tests/perf/` 只收 Fortran 探针)、
+- `test_decl_kind_selector_not_a_variable`(判词在**诊断列表**,生成文本字节不变 ⇒ codegen_check 会变成"不能失败的检查")、
+- `test_dummy_name_is_not_a_procedure`(夹具需**子目录**,runner 判转换成功的 glob 非递归)、`test_local_kind_parameter_shadows`(`--multi` 合并丢失 per-file 边界)、
+- `test_read_star_unit_is_input_unit`(e2e 把 stdin 设 `DEVNULL`)、`test_gap_etime_function_form`(参考在 i8 编不过,gfortran `ETIME` 要 kind-4 vs `-fdefault-real-8`)、
+- `test_same_named_unit_scope` / `test_fwd_decl_no_default_arg`(两个同名**顶层**单元,链接必然 `multiple definition`)、`test_common_block_and_procedure_may_share_a_name`(gfortran 参考链接后**运行 SIGSEGV**,rc=139,无 golden)、`test_list_directed_d_exponent`(gfortran 对坏整数**直接 abort**,无 golden)。
+
+**新发现的潜伏缺陷(未修,`src/` 本轮禁改;列为 `gap:` 候选)**:
+一个单元**同时 `USE` 那个同名模块**且把该名声明为 `EXTERNAL` 时,生成的 `caller.cpp` 取到**错误的头**
+(`#include "laxisnanx.h"` 模块头,而调用写作 `F2C_ABI_PROC(sisnanx)(…)` ⇒ `'sisnanx_' was not declared`)。
+最小复现 3 文件(caller `USE LA_XISNANX, ONLY: LA_ISNAN` + `EXTERNAL SISNANX`;模块侧返回 `.TRUE.`;顶层同名返回 `.FALSE.`;
+gfortran 接受并跑出 `EXT=F`)。无 `USE` 时 include 正确。**待下一批 `gap:` 提案例。**

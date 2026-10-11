@@ -4710,14 +4710,15 @@ def _is_char_call_actual(ea: Any, ctx: LowerContext) -> bool:
 
     The fact that decides it is the callee's ASSUMED-LENGTH return
     (``ctx.assumed_char_returns``, CharLenPass) — the same authority
-    ``call_abi_classifier._get_char_len`` reads for the same question.  Two
+    ``call_abi_classifier._get_char_len`` reads for the same question.  Three
     look-alikes are excluded by it:
 
     * an INTRINSIC call (``TRIM(c)`` and friends) — its lowering produces a
       self-contained runtime expression (an ``std::string`` for ``TRIM``), not
-      a registered result buffer, so the existing paths already answer it and
-      re-emitting the argument to ask for its ``.size()`` would evaluate it
-      twice — the double side effect ``_hir_is_call_free`` refuses;
+      a registered result buffer, so there is no buffer temp to name.  Its
+      width is NOT left unanswered by that: the intrinsic family has its own
+      authority over the same question (``_is_char_intrinsic_value``), and
+      both consumers below ask it;
     * an ARRAY ELEMENT (Fortran ``name(expr)``, modeled as the same call node)
       — it names no procedure at all;
     * a callee whose result length is a CONSTANT, where the semantic type
@@ -4730,16 +4731,66 @@ def _is_char_call_actual(ea: Any, ctx: LowerContext) -> bool:
             in (ctx.assumed_char_returns or set()))
 
 
+def _is_char_intrinsic_value(ea: Any) -> bool:
+    """True when *ea* is a call whose result is a CHARACTER VALUE the runtime
+    computes as a self-contained expression of its arguments.
+
+    ``intrinsics.CHARACTER_RESULT_INTRINSICS`` is the authority, and an
+    entry's VALUE picks the family (its own docstring states the split):
+
+    * an INTEGER entry is a LEN the standard fixes as a COMPILE-TIME constant
+      (``CHAR``/``ACHAR`` → 1).  The call's ``cpp_type`` already states that
+      width, its lowering is a scalar ``static_cast<char>`` with no
+      ``.size()`` to ask — so it is not this family;
+    * a ``None`` entry is a LEN the standard states as an EXPRESSION over the
+      arguments (``TRIM`` → ``LEN_TRIM(STRING)``, ``ADJUSTL``/``ADJUSTR`` →
+      ``LEN(STRING)``, ``REPEAT`` → ``NCOPIES*LEN(STRING)``), so the length
+      exists only in the VALUE the call returns (``f2c::trim`` → a
+      ``std::string``, ``f2c::adjustl`` → an ``fstring<N>``).  Every one of
+      those runtime results answers ``.size()``, which is exactly the
+      inquiry the consumers below make.
+
+    The ``0`` such a call's ``cpp_type`` carries is the "not statically
+    known" answer the table records, and it is why a consumer must ask the
+    VALUE here: reading the type instead hands a callee a zero-width view of
+    correct bytes (measured: a trimmed 5-character actual arrived at length
+    0), and hands the result buffer a width of 0.
+
+    The arguments must themselves be repeatable (``_hir_is_repeatable``).
+    Both consumers read the value AFTER the argument list already evaluated
+    it once, and an intrinsic's purity is a property of the intrinsic alone —
+    re-emitting ``f2c::trim(f(c))`` would run the USER call *f* twice, which
+    is the double side effect the whole refusal exists to prevent.
+    """
+    from src.hir.nodes import HirFunctionCall as _HFC
+    from src.intrinsics import CHARACTER_RESULT_INTRINSICS as _CRI
+    if not (isinstance(ea, _HFC) and getattr(ea, 'is_intrinsic', False)):
+        return False
+    _name = (ea.name or "").upper()
+    if _name not in _CRI or _CRI[_name] is not None:
+        return False
+    return all(_hir_is_repeatable(getattr(a, 'expr', a))
+               for a in (ea.args or []))
+
+
 def _char_call_actual_len(ea: Any, ctx: LowerContext,
                           arg_expr: Any) -> Optional[CppMethodCall]:
     """The hidden-length expression a call-valued CHARACTER actual passes.
 
-    It is the result buffer's own width — ``arg_expr`` IS that buffer (the
-    ``_f2c_retbuf_*`` temp ``_lower_char_ret_call`` materialized for this very
-    actual), and ``.size()`` is what the callee's view is then built from.
-    The single definition of the rule: ``_collect_hidden_char_len``'s every
-    ABI arm needs the same answer for this same actual, and reading it off
-    ``ea.name`` instead would spell the CALLEE (a function) where a variable
+    It is the VALUE's own width, and each of the two authorities that can
+    produce such a value answers it the same way:
+
+    * a USER callee returning CHARACTER*(*) — ``arg_expr`` IS the result
+      buffer (the ``_f2c_retbuf_*`` temp ``_lower_char_ret_call``
+      materialized for this very actual);
+    * a CHARACTER-valued INTRINSIC (``_is_char_intrinsic_value``) —
+      ``arg_expr`` is the self-contained runtime expression (``f2c::trim(c)``
+      → a ``std::string``), whose own ``.size()`` is the length the standard
+      states as an expression over the arguments.
+
+    The single definition of the rule, because ``_collect_hidden_char_len``'s
+    every ABI arm needs the same answer for this same actual, and reading it
+    off ``ea.name`` instead would spell the CALLEE (a function) where a value
     is meant.
 
     ``None`` — leaving the arm's own answer in place — unless *ea* really is
@@ -4747,7 +4798,9 @@ def _char_call_actual_len(ea: Any, ctx: LowerContext,
     a bare literal placeholder, and ``("").size()`` is not valid C++ (the
     historical ``0`` path is correct there).
     """
-    if not _is_char_call_actual(ea, ctx) or isinstance(arg_expr, CppLiteral):
+    if isinstance(arg_expr, CppLiteral):
+        return None
+    if not (_is_char_call_actual(ea, ctx) or _is_char_intrinsic_value(ea)):
         return None
     return CppMethodCall(target=arg_expr, method="size", args=[])
 
@@ -4886,7 +4939,7 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
     the one expression authority, so the arithmetic (``**``,
     unary minus, ``MAX``/``MIN``) means here exactly what it means anywhere
     else.  ``None`` when a leaf has no binding or is not a form that may be
-    evaluated a second time (see ``_hir_is_call_free``).
+    evaluated a second time (see ``_hir_is_repeatable``).
     """
     from src.hir.nodes import (HirFunctionCall as _HFC, HirCallArg as _HCA,
                                HirVariable as _HV, HirBinaryOp as _HBO,
@@ -4911,10 +4964,19 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
             # 1) whenever the result's own specifier is not a constant, so
             # reading it here would fold the inquiry to a literal 1 — a
             # silently wrong buffer, where the historical refusal was at least
-            # loud.  An actual that is some OTHER call (an array-valued one, an
-            # intrinsic) still falls through to the ``_hir_is_call_free``
-            # refusal below.
+            # loud.  An actual that is some OTHER call (an array-valued one)
+            # still falls through to the ``_hir_is_repeatable`` refusal below.
             return _nested_char_result_len(actual, ctx, in_progress)
+        if _is_char_intrinsic_value(actual):
+            # The actual IS a CHARACTER-valued INTRINSIC (``TRIM(c)`` and
+            # friends): its length is the standard's expression over the
+            # arguments, evaluated by that call's own runtime helper.  Asking
+            # the VALUE keeps the call site statically sized — the same
+            # ``f2c::len`` inquiry a body ``LEN(TRIM(c))`` lowers to — instead
+            # of falling through to the ``cpp_type`` shortcut below, whose
+            # length-0 answer (the table's "not statically known") would leave
+            # the buffer at width 0.
+            return _HFC(name="LEN", args=[_HCA(expr=actual)], is_intrinsic=True)
         if _type_states_its_own_length(actual):
             # The actual's semantic type states the operand's OWN width here
             # (a whole variable, an array element, a member, a literal), so a
@@ -4925,7 +4987,7 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
                 _ln = getattr(_t, 'length', 0)
                 if isinstance(_ln, int) and _ln > 0:
                     return _HLit(value=_ln, lit_type="INTEGER")
-        if not _hir_is_call_free(actual):
+        if not _hir_is_repeatable(actual):
             # Lowering this actual a second time could run a call the argument
             # list already ran (and register its temporaries twice).  Same
             # refusal, same reason, as the array-result extents'
@@ -4955,7 +5017,7 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
         # it with the actual the call binds to it, so the caller's own
         # expression is what the buffer is sized from.
         actual = bound_actual((expr.name or "").lower())
-        if actual is None or not _hir_is_call_free(actual):
+        if actual is None or not _hir_is_repeatable(actual):
             return None
         return actual
     return None
@@ -5026,15 +5088,31 @@ def _nested_char_result_len(inner: HirFunctionCall, ctx: LowerContext,
                              in_progress + (id(inner),))
 
 
-def _hir_is_call_free(expr: Optional[Any]) -> bool:
-    """True when *expr* contains no call, so lowering it twice is harmless.
+def _hir_is_repeatable(expr: Optional[Any]) -> bool:
+    """True when *expr* may be lowered a second time without harm.
 
     A length specifier's leaf is lowered a second time at the call site, after
-    the argument list already lowered it once.  A CALL may be impure and may
-    register temporaries of its own, so it must never be lowered twice — the
-    same refusal ``_render_bound_actual`` states for the array-result extents.
-    Everything built out of names and literals (element subscripts, substring
-    bounds, member chains, integer arithmetic) is pure by construction.
+    the argument list already lowered it once.  A USER call may be impure and
+    may register temporaries of its own, so it must never be lowered twice —
+    the same refusal ``_render_bound_actual`` states for the array-result
+    extents.  Everything built out of names and literals (element subscripts,
+    substring bounds, member chains, integer arithmetic) is pure by
+    construction.
+
+    An INTRINSIC call is repeatable only when it belongs to the CHARACTER
+    family whose result width IS a length inquiry over the value it returns —
+    ``intrinsics.CHARACTER_RESULT_INTRINSICS``, the same authority
+    ``_is_char_intrinsic_value`` reads (铁律 6c: keyed on the Fortran name).
+    That family's runtime helpers are pure and cheap (``f2c::trim``/
+    ``f2c::len_trim``), so re-emitting one to ask its width is the stated
+    price.  Every OTHER intrinsic — ``SIZE``/``MAX``/``SUM`` and friends, whose
+    result is a VALUE computed from operands that may themselves be user calls
+    — stays refused, because re-emitting it would re-run those operands
+    (measured: ``strs(size([bump(1), bump(2)]))`` emitted ``bump`` six times,
+    a side effect Fortran evaluates once per call).  A CHARACTER-returning
+    intrinsic whose own argument holds a user call fails the recursion for the
+    same reason, so ``f2c::trim(f(c))`` stays refused while ``f2c::trim(c)``
+    does not.
     """
     from src.hir.nodes import (HirFunctionCall as _HFC, HirVariable as _HV,
                                HirLiteral as _HLit, HirArrayRef as _HAR,
@@ -5046,20 +5124,26 @@ def _hir_is_call_free(expr: Optional[Any]) -> bool:
     if isinstance(expr, (_HBO, _HUO)):
         inner = ((expr.left, expr.right) if isinstance(expr, _HBO)
                  else (expr.operand,))
-        return all(_hir_is_call_free(x) for x in inner)
+        return all(_hir_is_repeatable(x) for x in inner)
     if isinstance(expr, _HMA):
-        return _hir_is_call_free(expr.target)
+        return _hir_is_repeatable(expr.target)
     if isinstance(expr, _HAR):
-        return all(not isinstance(i, list) and _hir_is_call_free(i)
+        return all(not isinstance(i, list) and _hir_is_repeatable(i)
                    for i in expr.indices)
     if isinstance(expr, _HSR):
         bounds = [x for x in (expr.start, expr.end, expr.step) if x is not None]
         base = expr.target
-        return (all(_hir_is_call_free(x) for x in bounds)
-                and (base is None or _hir_is_call_free(base))
-                and all(not isinstance(i, list) and _hir_is_call_free(i)
+        return (all(_hir_is_repeatable(x) for x in bounds)
+                and (base is None or _hir_is_repeatable(base))
+                and all(not isinstance(i, list) and _hir_is_repeatable(i)
                         for i in expr.indices))
-    return not isinstance(expr, _HFC)
+    if isinstance(expr, _HFC):
+        # The one authority for "a CHARACTER-valued intrinsic whose width is
+        # an expression over the call's value": `_is_char_intrinsic_value`
+        # owns the predicate, and this arm delegates to it so the purity
+        # question and the width question can never drift apart.
+        return _is_char_intrinsic_value(expr)
+    return True
 
 
 def _type_states_its_own_length(actual: Any) -> bool:

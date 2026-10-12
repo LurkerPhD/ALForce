@@ -639,6 +639,24 @@ template<typename T>
 inline f2c_l4 associated(const f2c::scalar_ptr<T>& p, T& target) {
     return f2c_l4(p.data() == &target ? F2C_LOGICAL_TRUE_4 : 0);
 }
+// Associated with target comparison for scalar_ptr, where the TARGET is
+// itself a scalar pointer object: ``associated(p, q)`` with both operands
+// POINTER.  F2018 16.9.160 allows it — the TARGET must be "allowable as the
+// data-target ... in a pointer assignment statement", and a pointer object
+// is (10.2.2) — so the intrinsic's second argument ranges over pointers and
+// non-pointers alike, and BOTH need an overload because the two have
+// different C++ representations.  The comparison is on the descriptors'
+// TARGETS, never on their own addresses: a pointer is associated with
+// another's target when both designate the same object.  A disassociated
+// operand is associated with nothing, so ``p`` holding a target is part of
+// the answer rather than a redundant guard — it is what makes
+// ``associated(null_p, null_q)`` FALSE, which is what gfortran reports.
+template<typename T>
+inline f2c_l4 associated(const f2c::scalar_ptr<T>& p,
+                         const f2c::scalar_ptr<T>& target) {
+    return f2c_l4(p.data() != nullptr && p.data() == target.data()
+                      ? F2C_LOGICAL_TRUE_4 : 0);
+}
 
 // Allocated for scalar_ptr — the scalar descriptor's ALLOCATED.  The
 // state is the descriptor's own (``allocated(e)`` is TRUE exactly while

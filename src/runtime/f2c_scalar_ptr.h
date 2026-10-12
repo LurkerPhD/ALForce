@@ -137,8 +137,14 @@ struct scalar_ptr {
 
 // ``scalar_ptr`` IS an ABI descriptor: its whole value is the object the
 // native Fortran side defines for a scalar POINTER/ALLOCATABLE, so it must
-// cross the ABI by ADDRESS.  ``data()`` is the descriptor's FIELD, which is
-// why ``f2c_arg`` must not unwrap it (common.h's ``is_abi_descriptor``).
+// cross the ABI by ADDRESS.  ``data()`` is the descriptor's FIELD, which
+// is why ``f2c_arg`` must not unwrap it (common.h's ``is_abi_descriptor``).
+//
+// Which of the two objects an actual argument hands over is the DUMMY's
+// decision, not the actual's (F2018 15.5.2.4), and the adapters that spell
+// each choice — ``f2c::descriptor_object`` for a descriptor dummy,
+// ``f2c::target_object`` for any other — live in common.h beside
+// ``f2c_arg``, in that module's ``is_abi_descriptor`` overload set.
 template <typename T>
 struct is_abi_descriptor<scalar_ptr<T>> : std::true_type {};
 

@@ -4013,6 +4013,22 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
                 args_with_len.append(CppF2CArg(
                     inner=arg_expr, int_width=ctx.int_width,
                     real_width=ctx.real_width))
+        elif abi == "descriptor":
+            # Scalar POINTER/ALLOCATABLE actual — whether it is a NAMED
+            # variable or a derived-type COMPONENT (``t%ival`` /
+            # ``p->ival``).  WHICH object crosses its ``void*`` slot is the
+            # CALLEE dummy's answer (F2018 15.5.2.4), and
+            # ``descriptor_arg_object`` owns both.  Read off the ABI class,
+            # which the classifier stamps for either node kind: the
+            # name-keyed branch below cannot see a component (a
+            # ``HirMemberAccess`` carries ``member``, not ``name``), so it
+            # used to reach the generic ``f2c_arg`` default and hand the
+            # callee the wrong object.
+            from src.abi.call_lowering import descriptor_arg_object
+            from src.lowering.call_hir import _callee_param_is_descriptor
+            args_with_len.append(descriptor_arg_object(
+                arg_expr,
+                _callee_param_is_descriptor(callee_params, i)))
         elif hasattr(ea, 'name'):
             a_gs = gs.get(ea.name.lower())
             # Assumed-shape callee dummy → descriptor pointer (the unified
@@ -4096,32 +4112,30 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
                         inner=_pack_descriptor_slice(arg_expr), int_width=ctx.int_width, real_width=ctx.real_width))
             elif a_gs and a_gs.is_assumed_char:
                 args_with_len.append(CppDataRef(inner=arg_expr))
-            elif abi == "descriptor":
-                # Scalar POINTER/ALLOCATABLE actual: the descriptor OBJECT is
-                # the value the callee receives.  ``f2c_arg`` is the correct
-                # spelling here (and is const-safe for a forwarded
-                # INTENT(IN) dummy): the runtime's ``is_abi_descriptor``
-                # trait excludes descriptors from its data()-unwrapping
-                # overload, so it yields the descriptor's own address.
-                args_with_len.append(CppF2CArg(
-                    inner=arg_expr, int_width=ctx.int_width,
-                    real_width=ctx.real_width))
             else:
                 args_with_len.append(CppF2CArg(
                     inner=_pack_descriptor_slice(arg_expr), int_width=ctx.int_width, real_width=ctx.real_width))
         else:
             args_with_len.append(CppF2CArg(inner=arg_expr, int_width=ctx.int_width, real_width=ctx.real_width))
 
-        if abi == "descriptor" and _is_char_descriptor_expr(ea, gs):
-            # A deferred-length CHARACTER ALLOCATABLE actual still owes the
-            # Fortran ABI's hidden length slot, and its length is a RUNTIME
-            # value (the descriptor's LEN(), set by whatever last allocated
-            # it) — there is no compile-time length to pass, which is why the
-            # classifier's ``char_len`` is 0 here and this slot was silently
-            # filled with 0.  A callee that builds its view from it then read
-            # a zero-length string out of correct bytes (measured:
-            # ``LEN= 0 []`` where gfortran reports 6).  The value comes from
-            # the same lowered expression the pointer half passes.
+        # The hidden CHARACTER length slot is asked of the SAME authority the
+        # object half above was chosen from: a descriptor actual that
+        # CLASSIFIED as CHARACTER is one the callee's dummy declared as a
+        # deferred-length CHARACTER descriptor (the classifier stamps
+        # ``descriptor`` for a character actual only when the dummy is one
+        # too — call_abi_classifier), so the object crossing is the
+        # descriptor and its LEN() is the value owed.  Reading it off the
+        # ACTUAL's own type instead (``_is_char_descriptor_expr``) answered
+        # the same for the shapes the classifier reaches today but stated a
+        # different rule, so any other producer of ``descriptor`` would have
+        # dropped the slot for a character actual or added a bogus ``len()``
+        # for a numeric one.  The value is a RUNTIME value (the descriptor's
+        # LEN(), set by whatever last allocated it) — there is no
+        # compile-time length, which is why the classifier's ``char_len`` is
+        # 0 here and this slot was silently filled with 0.  A callee that
+        # builds its view from it then read a zero-length string out of
+        # correct bytes (measured: ``LEN= 0 []`` where gfortran reports 6).
+        if abi == "descriptor" and is_char_callee:
             hidden_len_args.append(CppMethodCall(
                 target=arg_expr, method="len", args=[]))
         else:
@@ -4138,22 +4152,6 @@ def _callee_wants_char_descriptor(i: int, get_callee_param: Callable[[int], Opti
     _cp = get_callee_param(i)
     return _cp is not None and is_assumed_shape_char_array(_cp.cpp_type)
 
-
-def _is_char_descriptor_expr(ea: Any, gs: ScopedSymbolTable) -> bool:
-    """True when *ea* has a deferred-length CHARACTER ALLOCATABLE type.
-
-    Read off the expression's RESOLVED type (ExprTypeResolutionPass attached
-    it), which covers a plain variable and a derived-type component alike —
-    a member access has no ``name`` to look up, and resolving it through
-    ``struct_members`` here would duplicate the type authority.  The symbol
-    table is the fallback for an expression the gate left untyped.
-    """
-    t = getattr(ea, 'cpp_type', None)
-    if t is None:
-        name = getattr(ea, 'name', '') or ''
-        sym = gs.get(name.lower()) if name else None
-        t = getattr(sym, 'cpp_type', None) if sym else None
-    return isinstance(t, CppStringType) and t.deferred and t.allocatable
 
 def _is_array_value_expr(ea: Any) -> bool:
     """True when *ea* is an ARRAY-VALUED expression, not an array OBJECT.

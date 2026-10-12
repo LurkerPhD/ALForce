@@ -76,6 +76,49 @@ def class_descriptor_arg(arg_expr: CppExpression, int_width: int,
         int_width=int_width, real_width=real_width)
 
 
+def descriptor_arg_object(arg_expr: CppExpression,
+                          callee_dummy_is_descriptor: bool) -> CppExpression:
+    """The object a scalar POINTER/ALLOCATABLE (or deferred-length CHARACTER)
+    actual hands to the callee's ``void*`` slot.
+
+    A descriptor actual has TWO objects and Fortran's argument association
+    (F2018 15.5.2.4) picks between them by the DUMMY's declared form, never
+    by the actual's:
+
+    * the dummy is itself ALLOCATABLE/POINTER → the DESCRIPTOR OBJECT
+      crosses, spelled ``f2c::descriptor_object``.  The adapter rather than
+      ``&x`` because the ABI deref block binds an INTENT(IN) dummy
+      ``const T&``: ``&x`` is then ``const T*``, which the callee's ``void*``
+      cannot take — the shape a descriptor COMPONENT of an INTENT(IN) dummy
+      reaches (``p->ival`` / ``t.ival``), where no other spelling exists.
+    * ANY other dummy → the TARGET crosses, spelled ``f2c::target_object``.
+      An implicit interface belongs here: its dummy declares no ALLOCATABLE
+      or POINTER attribute, so it is the plain case (gfortran emits
+      ``plainx (x, &r)`` — the target — for ``CALL PLAINX(X, R)`` with
+      ``EXTERNAL PLAINX``).  This is also the arm json-fortran's ``call
+      integer_to_string(p%int_value, ...)`` takes: its callee declares
+      ``integer(kind=IK),intent(in) :: ival``, so the ABI object is the
+      stored integer — the descriptor's ``data()`` field — not the
+      descriptor.
+
+    Both answers are the runtime's (``f2c::target_object`` /
+    ``f2c::descriptor_object``, beside ``f2c_arg`` in common.h), so the
+    call site never hand-spells the unwrap and the two call forms cannot
+    disagree.  ``callee_dummy_is_descriptor`` is the classifier's decision,
+    the same one that produced the ``descriptor`` ABI class.
+
+    gfortran's own lowering states the same split (``-fdump-tree-original``):
+    ``call plain(l)`` on ``integer, allocatable :: l`` emits ``plain (l)``
+    while ``call descd(l)`` on an ALLOCATABLE dummy emits ``descd (&l)``.
+    """
+    from src.abi.names import (target_object_fn_name,
+                               descriptor_object_fn_name)
+    if callee_dummy_is_descriptor:
+        return CppFunctionCall(name=descriptor_object_fn_name(),
+                               args=[arg_expr])
+    return CppFunctionCall(name=target_object_fn_name(), args=[arg_expr])
+
+
 def char_array_hidden_len(char_len: int, arg_expr: CppExpression,
                           actual: Optional[CppType] = None,
                           exact_len: int = -1) -> Optional[CppExpression]:
@@ -202,6 +245,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   callee_is_assumed_char: bool = False,
                   is_const_lvalue: bool = False,
                   is_substr_lvalue: bool = False,
+                  callee_dummy_is_descriptor: bool = False,
                   declared_cpp_type: Optional[CppType] = None,
                   actual_cpp_type: Optional[CppType] = None,
                   proc_mod_name: str = "",
@@ -274,13 +318,14 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         return (class_descriptor_arg(arg_expr, int_width, real_width),
                 extra_stmts, tc, None)
     if abi == "descriptor":
-        # A scalar POINTER/ALLOCATABLE actual: the DESCRIPTOR OBJECT is what
-        # the callee's ``void*`` receives, so pass its address — never
-        # ``f2c_arg``, whose data()-unwrapping overload exists for the array
-        # VIEWS and would hand the callee the pointee's address instead.
-        # A const-aliased (INTENT(IN)) descriptor is bound ``const T&`` by
-        # the ABI deref block, so ``&x`` is ``const T*`` and needs the same
-        # cv-stripping adapter a const scalar does.
+        # A scalar POINTER/ALLOCATABLE actual: which object crosses its
+        # ``void*`` slot is the CALLEE dummy's answer, and
+        # ``descriptor_arg_object`` owns both of them (descriptor dummy →
+        # the descriptor's address; any other dummy → the target).  It spells
+        # the descriptor object through the runtime adapter rather than
+        # ``&x``, which is what makes a descriptor COMPONENT of an INTENT(IN)
+        # dummy (``p->ival``) compilable at all — the ABI deref block binds
+        # that dummy ``const T&``, so ``&x`` is ``const T*``.
         #
         # A deferred-length CHARACTER descriptor still owes the Fortran ABI's
         # hidden length slot: the callee's ``*_e`` argument carries LEN().  A
@@ -291,10 +336,8 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
             _len = CppLiteral(value=str(char_len))
         elif callee_is_assumed_char:
             _len = CppMethodCall(target=arg_expr, method="len", args=[])
-        if is_const_lvalue:
-            return (CppF2CArg(inner=arg_expr, int_width=int_width,
-                              real_width=real_width), extra_stmts, tc, _len)
-        return CppAddrOf(inner=arg_expr), extra_stmts, tc, _len
+        return (descriptor_arg_object(arg_expr, callee_dummy_is_descriptor),
+                extra_stmts, tc, _len)
     if abi == "scalar":
         # The Fortran ABI (void*) has no const: INTENT(IN) is a C++ static
         # contract that must be dropped exactly at the ABI boundary when a

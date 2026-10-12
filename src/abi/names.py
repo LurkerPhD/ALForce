@@ -203,6 +203,32 @@ def resize_like_fn_name() -> str:
     return "f2c::resize_like"
 
 
+def target_object_fn_name() -> str:
+    """C++ name of the runtime adapter that yields a descriptor actual's
+    TARGET (its designated object).
+
+    A POINTER/ALLOCATABLE actual has two objects — the descriptor and what
+    it designates — and which one crosses the ``void*`` ABI is fixed by the
+    CALLEE's dummy (F2018 15.5.2.4): an ALLOCATABLE/POINTER dummy receives
+    the descriptor, EVERY other dummy (an implicit interface included)
+    associates with the target.  This is the second answer;
+    ``descriptor_object_fn_name`` is the first.  Owned here so lowering
+    never hand-concatenates the runtime spelling (铁律 2).
+    """
+    return "f2c::target_object"
+
+
+def descriptor_object_fn_name() -> str:
+    """C++ name of the runtime adapter that yields a descriptor actual's own
+    ADDRESS (the object an ALLOCATABLE/POINTER dummy's ``void*`` receives).
+
+    See ``target_object_fn_name``; this is the descriptor-dummy answer, and
+    it also drops the ``const`` an INTENT(IN) dummy's descriptor carries —
+    the same cv-stripping ``f2c_arg`` performs at the same boundary.
+    """
+    return "f2c::descriptor_object"
+
+
 def logical_literal_name(int_width: int, value: bool) -> str:
     """Global constant for a bare Fortran ``.TRUE.``/``.FALSE.`` literal.
 

@@ -183,6 +183,35 @@ def _call_arg_is_bare_c_array(ea: Optional[HirExpr], ctx: LowerContext) -> bool:
     from src.lowering.expr_hir import external_module_var_is_bare_array
     return external_module_var_is_bare_array(ea.name.lower(), ctx)
 
+
+def _callee_param_is_descriptor(callee_params: List[HirParam], i: int) -> bool:
+    """True when the callee declares argument *i* as a scalar descriptor dummy
+    — a scalar POINTER/ALLOCATABLE or a deferred-length CHARACTER.
+
+    Such a dummy's ``void*`` slot receives the DESCRIPTOR OBJECT, while every
+    other dummy associates with the TARGET the descriptor designates (F2018
+    15.5.2.4) — the same split gfortran emits as ``descd(&l)`` versus
+    ``plain(l)``.  ``abi.call_lowering.descriptor_arg_object`` owns both
+    wrappers; this is the caller-side read of the callee's half of the
+    decision, and it reads the same ``is_scalar_descriptor_type`` predicate
+    the classifier used to produce the ``descriptor`` ABI class, so the class
+    and the wrapper cannot disagree about what a descriptor is.
+
+    An UNKNOWN callee (no signature — an external library routine, or an
+    implicit interface) answers False.  Its dummy carries no ALLOCATABLE or
+    POINTER attribute to read, so the plain association applies and the
+    TARGET is the object it receives; assuming the descriptor instead would
+    hand an EXTERNAL callee its pointer bytes as the value.  Measured, not
+    assumed: gfortran's ``-fdump-tree-original`` emits ``plainx (x, &r)`` —
+    the target — for ``CALL PLAINX(X, R)`` on ``integer, allocatable :: x``
+    declared ``EXTERNAL PLAINX``.
+    """
+    from src.cpp_ir.cpp_types import is_scalar_descriptor_type
+    if callee_params and i < len(callee_params):
+        return is_scalar_descriptor_type(callee_params[i].cpp_type)
+    return False
+
+
 def _callee_param_is_char(callee_params: List[HirParam], i: int,
                           a: object) -> bool:
     """True when the callee declares argument *i* as a CHARACTER dummy.
@@ -266,14 +295,25 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
         is_bare_c_array = _call_arg_is_bare_c_array(ea, ctx)
         declared_cpp_type = _call_arg_declared_type(ea, ctx)
         callee_is_assumed_char = _callee_param_is_char(callee_params, i, a)
+        # Whether the callee's dummy at this position is itself a scalar
+        # POINTER/ALLOCATABLE (or deferred-length CHARACTER) descriptor.  A
+        # descriptor ACTUAL hands over one of two objects and the DUMMY
+        # settles which (F2018 15.5.2.4), so this is read from the same
+        # signature ``abi.call_lowering.descriptor_arg_object`` is told
+        # about.  Only consulted for the ``descriptor`` ABI class.
+        callee_dummy_is_descriptor = _callee_param_is_descriptor(
+            callee_params, i)
         # INTENT(IN) dummies are restored by the ABI deref block as const T&
         # aliases; forwarding one through the void* ABI needs the
         # const-safe f2c_arg adapter (see wrap_call_arg is_const_lvalue).
         # Applies to scalar AND CHARACTER (char_star) actuals — a
         # CHARACTER(1) INTENT(IN) dummy lowers to const fstring<1>&, whose
         # .data() is const char*, also rejected by the callee's void*.
+        # NOT to ``descriptor``: that arm's adapter drops the cv-qualifier
+        # itself (``f2c_descriptor_object``), which is what lets a descriptor
+        # COMPONENT of an INTENT(IN) dummy be passed at all.
         is_const_lvalue = False
-        if abi in ("scalar", "char_star", "descriptor") and _arg_is_named_var(ea):
+        if abi in ("scalar", "char_star") and _arg_is_named_var(ea):
             _a_sym = ctx.global_symbols.get(ea.name.lower())
             if _a_sym is not None \
                     and str(getattr(_a_sym, 'intent', '')).upper() == "IN":
@@ -471,6 +511,7 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             callee_is_assumed_char=callee_is_assumed_char,
             is_const_lvalue=is_const_lvalue,
             is_substr_lvalue=_is_variable_substring(ea, ctx),
+            callee_dummy_is_descriptor=callee_dummy_is_descriptor,
             int_width=ctx.int_width, real_width=ctx.real_width)
         extra_stmts.extend(xtra)
         call_args.append(wrapped)

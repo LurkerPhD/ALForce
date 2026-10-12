@@ -1100,6 +1100,84 @@ struct logical_sink {
 
 } // namespace f2c
 
+namespace f2c {
+// ═══════════════════════════════════════════════════════════════
+//  Which object a descriptor actual hands over — the DUMMY decides
+//
+//  F2018 15.5.2.4: a dummy is associated with its effective argument, and
+//  a POINTER/ALLOCATABLE actual has TWO objects that could be meant — the
+//  descriptor and the target it designates.  Which one crosses the
+//  boundary is a property of the DUMMY the actual binds, never of the
+//  actual's own type:
+//
+//    * a dummy that is itself ALLOCATABLE/POINTER receives the DESCRIPTOR
+//      OBJECT — the callee's declaration decides, so its ``void*`` must be
+//      the descriptor's own address: ``descriptor_object(p)``;
+//    * EVERY other dummy associates with the TARGET, so its ``void*`` must
+//      be the pointee's address: ``target_object(p)``.  That includes an
+//      implicit interface (an EXTERNAL / INTERFACE-less callee), whose
+//      dummy carries no ALLOCATABLE or POINTER attribute at all and is
+//      therefore the plain case — measured, gfortran's ``-fdump-tree-
+//      original`` emits ``plainx (x, &r)`` (the target) for ``CALL
+//      PLAINX(X, R)`` on ``integer, allocatable :: x`` with ``EXTERNAL
+//      PLAINX``, and ``plain (l)`` for a defined plain dummy.  Reading
+//      the descriptor there hands the callee its pointer bytes as the
+//      value — a silent wrong answer, not a compile error.
+//
+//  gfortran's own lowering states both (``-fdump-tree-original``):
+//  ``call plain(l)`` on ``integer, allocatable :: l`` emits ``plain (l)``,
+//  ``call descd(l)`` on an ALLOCATABLE dummy emits ``descd (&l)`` — the
+//  same split, one spelling per answer.
+//
+//  Why functions and not more types: the two answers must be tellable
+//  apart at the CALL SITE by an expression, and the selection is made
+//  where the callee's declaration is known (the ABI layer), not by
+//  overload resolution over the actual alone.  They sit here, beside the
+//  descriptor vocabulary (``is_abi_descriptor``) and ``f2c_arg``, so the
+//  two objects an actual can hand over are read in one place.
+// ═══════════════════════════════════════════════════════════════
+
+// The descriptor's designated object — what every dummy that is not itself
+// a descriptor associates with.
+//
+// Constrained to ``scalar_ptr`` because that is the descriptor shape whose
+// ``data()`` is NOT its ABI object: the pointer-array and native-descriptor
+// containers associate through the data pointer every array path already
+// passes (``f2c_arg``'s view overload), and deleting the pointer leaves
+// nothing of the descriptor to hand over.  The set this produces therefore
+// matches the set the classifier calls ``descriptor``
+// (``cpp_types.is_scalar_descriptor_type``).  A shape outside it fails to
+// COMPILE here rather than silently unwrapping to whatever ``.data()``
+// returns — the net that keeps this arm from being applied to an object the
+// classifier did not mean.
+//
+// Taking ``const scalar_ptr<T>&`` (not a bare ``T&``) is what lets a const
+// descriptor bind it: the ABI deref block restores an INTENT(IN) dummy as
+// ``const T&``, and the association is with the target regardless of the
+// caller-side cv-qualification.
+template<typename T>
+inline void* target_object(const scalar_ptr<T>& p) {
+    return const_cast<void*>(static_cast<const volatile void*>(
+        static_cast<const void*>(p.ptr_)));
+}
+
+// The descriptor OBJECT itself, as the ``void*`` the ABI slot carries.
+//
+// Constrained by the same trait that makes ``f2c_arg`` hand a descriptor
+// over by address, so it accepts EVERY descriptor type (scalar_ptr, the
+// deferred-length character descriptor, the native-Fortran and pointer
+// arrays, the class descriptor) and refuses anything else at compile time.
+// ``std::decay_t`` so a const descriptor — the INTENT(IN) case the whole
+// adapter exists for, where ``&d`` would be ``const T*`` and could not bind
+// the callee's ``void*`` — satisfies it too.
+template<typename T, typename D = std::decay_t<T>,
+         std::enable_if_t<is_abi_descriptor<D>::value, int> = 0>
+inline void* descriptor_object(T& d) {
+    return const_cast<void*>(static_cast<const volatile void*>(
+        static_cast<const void*>(&d)));
+}
+} // namespace f2c
+
 // ═══════════════════════════════════════════════════════════════
 //  f2c_arg — ABI-compatible void* argument helper
 //  Pass scalar literals/expressions directly to void*-based ABI
@@ -1115,6 +1193,12 @@ struct logical_sink {
 //  (f2c::arr, slice_proxy, f2c_ptr_array, ...), the underlying
 //  data buffer is passed instead of the view object's address —
 //  matching Fortran pass-by-reference of the array-section storage.
+//
+//  A descriptor actual has TWO objects (the descriptor and what it
+//  designates) and neither ``&x`` nor this helper alone states which one
+//  the callee receives: that is the DUMMY's answer, spelled at the call
+//  site by ``target_object`` / ``descriptor_object`` — see the block
+//  above.
 // ═══════════════════════════════════════════════════════════════
 
 // Trait: type exposes a pointer-returning data() (array views/temporaries)

@@ -484,22 +484,26 @@ def _proc_scope_decl(hu: Any) -> CppVarDecl:
                       type=CppFundamentalType(proc_scope_type_name(), 0))
 
 
-def _order_contains_by_dependency(
-        contains: List[Any]) -> List[Any]:
-    """Order CONTAINS subprograms so callee lambdas are declared first.
+def _contains_sibling_calls(contains: List[Any]) -> Dict[str, Set[str]]:
+    """Which CONTAINS siblings each child refers to, by lowercased name.
 
-    Sibling internal subprograms see each other via host association and may
-    call one another.  Each is lowered to a C++ lambda, and a lambda body
-    resolves sibling names at its own declaration point — so a callee lambda
-    must be declared before its callers.  Returns the subprograms in
-    topological order (callees first); members of a call cycle keep their
-    source order.
+    ONE traversal of the sibling call graph.  A child's body names a
+    sibling either by CALLING it or by handing out its code address
+    (``procedure(iface)`` actual); both are references the lambda body
+    resolves at its own declaration point, so both are edges here.  The two
+    consumers — the declaration ORDER (``_order_contains_by_dependency``)
+    and the recursion verdict (``_recursive_contains_names``) — read this
+    one map, so they cannot disagree about what calls what.
+
+    A name referenced but not declared among the siblings (an external
+    procedure, an array element that looks like a call) is not an edge.
     """
     from src.passes.hir_utils import collect_func_calls as _collect_calls
-    pending = [c for c in contains if c.name]
-    callees_of: Dict[str, Set[str]] = {c.name.lower(): set() for c in pending}
-    for c in pending:
-        cname = c.name.lower()
+    names = {c.name.lower() for c in contains if c.name}
+    edges: Dict[str, Set[str]] = {}
+    for c in contains:
+        if not c.name:
+            continue
         calls: Set[str] = set()
         for s in c.body:
             _collect_calls(s, calls)
@@ -507,19 +511,86 @@ def _order_contains_by_dependency(
         # like a sibling it calls: the lambda body resolves that name at its
         # own declaration point, so the callee's lambda must come first.
         calls |= _contained_address_refs(c)
-        callees_of[cname] = calls & set(callees_of)
+        edges[c.name.lower()] = calls & names
+    return edges
+
+
+def _recursive_contains_names(edges: Dict[str, Set[str]]) -> Set[str]:
+    """CONTAINS children that reach THEMSELVES through the sibling graph.
+
+    These are the Fortran procedures that may invoke themselves, and they
+    are exactly the ones a C++ ``auto`` lambda cannot express: the
+    self-referential call inside the lambda body needs the type ``auto``
+    would still be deducing from that body, and no reordering of the
+    declarations removes a cycle.
+
+    The CALL GRAPH (``edges``, from ``_contains_sibling_calls``) is the
+    authority, not the source ``RECURSIVE`` prefix.  The prefix is an
+    incomplete witness in both directions: gfortran accepts ``call p; call
+    q`` between two unmarked siblings that call each other (indirect
+    recursion needs no prefix — only a DIRECT self-reference does), so a
+    prefix-driven answer leaves the mutual case broken; and the prefix is
+    also absent on every case the graph does cover.  Reading the graph
+    answers both with one rule.
+
+    A child that names itself only in its OWN body is a one-node cycle and
+    the same walk finds it, so a direct self-call needs no special case.
+    """
+    recursive: Set[str] = set()
+    for start in edges:
+        # Anything reachable from `start` by one or more edges; `start` in
+        # that set means the child (transitively) calls itself — a direct
+        # self-call included, since `start`'s own edge set is walked first.
+        seen: Set[str] = set()
+        frontier = list(edges[start])
+        while frontier:
+            nxt = frontier.pop()
+            if nxt in seen:
+                continue
+            seen.add(nxt)
+            frontier.extend(edges.get(nxt, ()))
+        if start in seen:
+            recursive.add(start)
+    return recursive
+
+
+def _order_contains_by_dependency(
+        contains: List[Any],
+        edges: Dict[str, Set[str]],
+        pre_bound: Set[str]) -> List[Any]:
+    """Order CONTAINS subprograms so callee lambdas are declared first.
+
+    Sibling internal subprograms see each other via host association and may
+    call one another.  Each is lowered to a C++ lambda, and a lambda body
+    resolves sibling names at its own declaration point — so a callee lambda
+    must be declared before its callers.  ``edges`` is the sibling call graph
+    (``_contains_sibling_calls``), the same map the recursion verdict reads.
+
+    ``pre_bound`` names the cycle members (``_recursive_contains_names``):
+    their names are ALREADY BOUND when this order is emitted, by the forward
+    declarations the caller hoists ahead of every body.  Seeding the
+    satisfied set with them is not an optimisation but the correctness
+    condition for everything AROUND the cycle — a caller of a cycle member
+    is blocked by the cycle itself, so leaving those edges in force would
+    stall the topological walk and dump the caller and its own callees into
+    the source-order tail, emitting the caller before the callee it names
+    (measured: host → aaa → bbb → ccc, only ccc recursive, emitted
+    ``auto aaa`` calling ``bbb`` three statements before ``auto bbb``).
+    """
+    pending = [c for c in contains if c.name]
+    callees_of: Dict[str, Set[str]] = {
+        c.name.lower(): set(edges.get(c.name.lower(), ())) for c in pending}
     ordered: List[Any] = []
+    done = {n.lower() for n in pre_bound}
     while pending:
-        ready = [c for c in pending if not callees_of[c.name.lower()]]
+        ready = [c for c in pending if not (callees_of[c.name.lower()] - done)]
         if not ready:
-            break  # remaining nodes form a call cycle
+            break  # unreachable: every cycle member is in pre_bound
         for c in ready:
             ordered.append(c)
             pending.remove(c)
-        done = {c.name.lower() for c in ordered}
-        callees_of = {n: cs - done for n, cs in callees_of.items()
-                      if n not in done}
-    ordered.extend(pending)  # cycle members: keep source order
+        done |= {c.name.lower() for c in ready}
+    ordered.extend(pending)  # unreachable tail: keep source order
     return ordered
 
 
@@ -2914,8 +2985,15 @@ class LowerToCppIRPass(Pass):
         return _new_body
 
     def _lower_one_contained(self, child_hu: Any,
-                             ctx: PassContext) -> Tuple[str, CppLambda]:
-        """Lower a single CONTAINS subprogram into a lambda."""
+                             ctx: PassContext,
+                             recursive: bool = False) -> Tuple[str, CppLambda]:
+        """Lower a single CONTAINS subprogram into a lambda.
+
+        ``recursive`` says the child belongs to a sibling call cycle, so it
+        must be declared as a type-known callable rather than an ``auto``
+        lambda (see ``_recursive_contains_names``); the caller owns that
+        verdict and this method only carries it onto the emitted node.
+        """
         c_name = child_hu.name.lower()
         from src.hir.nodes import HirUnitKind as _HirUnitKind
         is_child_func = child_hu.kind == _HirUnitKind.FUNCTION
@@ -3031,6 +3109,7 @@ class LowerToCppIRPass(Pass):
             # of a capturing closure is the runtime's job
             # (``f2c::proc_address``), never a reason to drop the capture.
             capture="&",
+            is_recursive=recursive,
         )
         return c_name, lambda_node
 
@@ -3199,16 +3278,49 @@ class LowerToCppIRPass(Pass):
             saved_parent_unit_name = getattr(self, '_current_parent_unit_name', '')
             saved_ret_type = ret_type
             # Sibling internal subprograms may call each other (host
-            # association): emit callee lambdas before their callers.
-            ordered_contains = _order_contains_by_dependency(hu.contains)
+            # association): emit callee lambdas before their callers.  A
+            # child the ordering cannot place (it is a member of a call
+            # cycle) is recursive — it reaches itself through its siblings —
+            # and is declared as a type-known callable whose NAME is bound
+            # before any body is read, so the cycle no longer needs an
+            # order.  Binding every cycle member's name up front is what
+            # makes a MUTUAL cycle work: the first member's body names the
+            # second, whose own declaration has not been reached yet, so no
+            # single-pass ordering exists and only a forward declaration
+            # does (see ``_recursive_contains_names``).
+            # ONE traversal of the sibling call graph serves both consumers:
+            # the declaration ORDER and the recursion verdict.  The verdict
+            # comes first because the order needs it — the cycle members it
+            # names are forward-declared ahead of every body, so the order
+            # must treat their names as already bound.
+            sibling_edges = _contains_sibling_calls(hu.contains)
+            recursive_names = _recursive_contains_names(sibling_edges)
+            ordered_contains = _order_contains_by_dependency(
+                hu.contains, sibling_edges, recursive_names)
+            recursive_forward_decls: List[CppStatement] = []
             for child_hu in ordered_contains:
                 # Host association: the child lambda's parent unit is the host
                 # unit, so its LowerContext carries the correct parent_unit_name
                 # (used to resolve USE-imported variables the child sees through
                 # the host's scope).
                 self._current_parent_unit_name = saved_unit_name
-                c_name, lambda_node = self._lower_one_contained(child_hu, ctx)
+                c_name, lambda_node = self._lower_one_contained(
+                    child_hu, ctx,
+                    recursive=child_hu.name.lower() in recursive_names)
+                if lambda_node.is_recursive:
+                    # The forward declaration reuses the lambda's OWN param
+                    # list: ``_child_lambda_params`` advances the hidden-name
+                    # counters, so building the signature twice would hand
+                    # the two spellings of one procedure different names.
+                    recursive_forward_decls.append(CppLambda(
+                        name=lambda_node.name,
+                        params=lambda_node.params,
+                        return_type=lambda_node.return_type,
+                        is_recursive=True,
+                        declare_only=True,
+                    ))
                 contains_lambdas.append(lambda_node)
+            contains_lambdas = recursive_forward_decls + contains_lambdas
             # Restore parent naming context
             self._current_unit_name = saved_unit_name
             ctx.global_symbols.set_current_unit(

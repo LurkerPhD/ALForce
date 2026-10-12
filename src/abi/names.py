@@ -353,3 +353,23 @@ def proc_scope_type_name() -> str:
     instead of spelling the runtime class in generated code.
     """
     return "f2c::proc_scope"
+
+
+def recursive_proc_type_name(ret: str, params: str) -> str:
+    """C++ type of a RECURSIVE internal procedure (a CONTAINS child).
+
+    An internal procedure is emitted as a lambda, but a ``std::function``
+    object is the only C++ representation of one that can name itself: a
+    lambda body referring to its own name needs the type ``auto`` is still
+    deducing, so ``auto f = [&]() { f(); };`` never compiles.  A child that
+    is a member of a call cycle (it reaches itself through its siblings) is
+    therefore DECLARED with this type and ASSIGNED the lambda.  The
+    spelling lives here, next to ``proc_scope_type_name``, so lowering
+    states the intent ("this procedure is recursive") and never spells the
+    standard-library type itself.
+
+    ``ret`` is the rendered return type (``"void"`` for a subroutine) and
+    ``params`` the already-rendered parameter list, both supplied by the
+    emitter — the only layer that owns C++ syntax.
+    """
+    return f"std::function<{ret}({params})>"

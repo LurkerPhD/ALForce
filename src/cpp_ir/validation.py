@@ -30,6 +30,7 @@ def validate_translation_unit(tu: CppTranslationUnit) -> List[Diagnostic]:
     diags.extend(_validate_labels(tu))
     diags.extend(_validate_types(tu))
     diags.extend(_validate_function_names(tu))
+    diags.extend(_validate_recursive_lambda_binding(tu))
     return diags
 
 
@@ -179,4 +180,66 @@ def _validate_function_names(tu: CppTranslationUnit) -> List[Diagnostic]:
                 diags.append(_diag("V005", f"Duplicate function name: {func.name}",
                                    _fallback))
             seen.add(func.name)
+    return diags
+
+
+def _validate_recursive_lambda_binding(tu: CppTranslationUnit
+                                       ) -> List[Diagnostic]:
+    """Check that a recursive procedure's declaration and body are paired.
+
+    A CONTAINS child that reaches itself is emitted in TWO CppIR statements
+    in ONE statement list — a declaration-only ``CppLambda`` that binds the
+    name and its type, then the lambda assigned to it.  ``auto`` could not
+    express it (the self-reference needs the type ``auto`` is deducing), so
+    the type is stated by the declaration and the body inherits it; the
+    assignment therefore has NO type of its own and compiles only when its
+    declaration is in scope ahead of it.  Neither statement is
+    self-describing — the assignment looks like a bare ``name = [&]{...}``
+    — so a dropped or reordered declaration would surface as a C++ error in
+    generated code, far from the defect.  This is where the pairing is
+    checked instead, in the same statement list (scope) the two must share.
+
+    Also flags a declaration whose body never follows: a recursive
+    procedure that is declared and never lowered would call through an
+    empty ``std::function`` — a runtime abort, not a compile error, so
+    nothing else would catch it.
+    """
+    diags: List[Diagnostic] = []
+    fallback = _tu_loc(tu)
+
+    def _check(stmts: List[Any]) -> None:
+        # ``declared`` maps name → the declaring statement, so the "never
+        # assigned" report can point at the statement whose body went
+        # missing instead of at the translation unit.
+        declared: dict = {}
+        assigned: set = set()
+        for s in stmts:
+            if isinstance(s, CppLambda):
+                # ``is_recursive and declare_only`` is the ONE condition the
+                # emitter reads for the declaration form (``_emit_lambda``
+                # branches on ``is_recursive`` first), so this walker keys on
+                # the same pair — a node with the flag set alone is emitted
+                # as an ordinary lambda and must not be counted here.
+                if s.is_recursive and s.declare_only:
+                    declared[s.name] = s
+                elif s.is_recursive:
+                    if s.name not in declared:
+                        diags.append(_diag(
+                            "V006",
+                            f"recursive procedure {s.name} is assigned "
+                            f"without its declaration",
+                            _loc_of(s, fallback)))
+                    assigned.add(s.name)
+            for child in _stmt_child_bodies(s):
+                _check(child)
+        for name, site in sorted(declared.items()):
+            if name not in assigned:
+                diags.append(_diag(
+                    "V006",
+                    f"recursive procedure {name} is declared but never assigned",
+                    _loc_of(site, fallback)))
+
+    for block in tu.extern_c_blocks:
+        for func in block.functions:
+            _check(func.body)
     return diags

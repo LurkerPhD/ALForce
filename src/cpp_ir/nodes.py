@@ -398,6 +398,10 @@ class CppCommonMember:
 class CppLambda(CppStatement):
     """A C++ lambda declaration: auto name = [&](params) -> ret { body };.
 
+    A procedure that reaches itself (``is_recursive``) gets the same body
+    under a type-known declaration instead — ``auto`` cannot be deduced for
+    a lambda that names itself.
+
     ``capture`` is the closure's capture-default.  A CONTAINS (internal)
     subprogram becomes a lambda and sees its host's locals through Fortran
     host association (F2018 19.5.4), so lowering emits it with ``"&"``.
@@ -416,6 +420,35 @@ class CppLambda(CppStatement):
     return_type: Optional[CppType] = None  # None = void
     comment: str = ""
     capture: str = "&"
+    #: Whether this internal procedure belongs to a call CYCLE — it reaches
+    #: itself, directly or through sibling CONTAINS children (the lowering
+    #: derives the answer from the siblings' call graph, so the Fortran
+    #: ``RECURSIVE`` prefix is NOT what decides it: a cycle may be written
+    #: without it).  Such a procedure cannot be an ``auto`` lambda — a
+    #: lambda body naming its own variable requires a type ``auto`` is
+    #: still deducing, which no reordering of the declarations can fix — so
+    #: the emitter declares it as a type-known callable object instead.
+    #: Emissions for non-recursive children are unchanged.
+    is_recursive: bool = False
+    #: Emit ONLY the recursive procedure's declaration (its name and type,
+    #: no body).  Members of one cycle reference each other by name, and no
+    #: ordering binds every name before its first user, so the lowering
+    #: binds all of them first and reads their bodies afterwards; this is
+    #: the "bind the name" half.  Requires ``is_recursive``: a declaration
+    #: with no type to state (the non-recursive ``auto`` form) or with no
+    #: separate body is not a declaration of anything, so the combination is
+    #: rejected here rather than left to two layers to interpret.
+    declare_only: bool = False
+
+    def __post_init__(self) -> None:
+        # One authority for the flag pair: the emitter and the validation
+        # walker both branch on it, so a node that carries only half of it
+        # would mean one thing to each.  A plain ``auto`` lambda declares
+        # and defines in one statement and has no use for the flag.
+        if self.declare_only and not self.is_recursive:
+            raise ValueError(
+                "CppLambda.declare_only requires is_recursive: only a "
+                "recursive procedure has a declaration separate from its body")
 
 
 # ═══════════════════════════════════════════════════════════════════

@@ -1106,16 +1106,60 @@ def _emit_label(stmt: CppLabel, lines: List[str], indent: int) -> None:
         lines.append("    " * (indent - 1) + f"label_{stmt.label}:;")
 
 
+def _lambda_params_text(stmt: CppLambda) -> str:
+    """Render a lambda's parameter list (the ``(a, b)`` of its signature).
+
+    Shared by the lambda form and the recursive form, so the two spellings
+    of one procedure's signature cannot drift.
+    """
+    return ", ".join(
+        f"void* {param_void_ptr_name(p)}" if p.is_void_ptr
+        else f"{emit_type(p.type)} {p.name}"
+        for p in stmt.params)
+
+
+def _recursive_lambda_type(stmt: CppLambda) -> str:
+    """Rendered C++ type of a recursive internal procedure.
+
+    One spelling, read by both emission forms of the same procedure (its
+    forward declaration and its assignment) so the two cannot disagree.
+    """
+    from src.abi.names import recursive_proc_type_name
+    return recursive_proc_type_name(
+        emit_type(stmt.return_type) if stmt.return_type else "void",
+        _lambda_params_text(stmt))
+
+
 def _emit_lambda(stmt: CppLambda, lines: List[str], indent: int) -> None:
     ret = ""
     if stmt.return_type:
         ret = f" -> {emit_type(stmt.return_type)}"
-    params = ", ".join(
-        f"void* {param_void_ptr_name(p)}" if p.is_void_ptr
-        else f"{emit_type(p.type)} {p.name}"
-        for p in stmt.params)
+    params = _lambda_params_text(stmt)
+    # A procedure that reaches itself cannot be an `auto` lambda: the
+    # self-reference inside the body needs the type `auto` would still be
+    # deducing from that very body (g++: "use of 'f' before deduction of
+    # 'auto'").  A named callable object's type is known before its body is
+    # read, so the same body compiles unchanged — only the declaration
+    # changes.  The FORTRAN property that forces this is that the child is a
+    # member of a call cycle; the lowering decides it and this layer spells
+    # it.  ``declare_only`` is the forward declaration: siblings inside one
+    # cycle reference each other by name, and no ordering can put every
+    # name before its user, so the loop-invariant half (the name and its
+    # type) is bound first for all of them and only then is each body read
+    # (see ``_lower_contains_lambdas``).
+    if stmt.is_recursive:
+        ty = _recursive_lambda_type(stmt)
+        if stmt.declare_only:
+            lines.append("    " * indent + f"{ty} {stmt.name};")
+            return
+        # The type was bound by the forward declaration that precedes this
+        # body, so this statement only assigns it (repeating the type would
+        # be a redeclaration).
+        decl = stmt.name
+    else:
+        decl = f"auto {stmt.name}"
     lines.append("    " * indent
-                 + f"auto {stmt.name} = [{stmt.capture}]({params}){ret}" + " {")
+                 + f"{decl} = [{stmt.capture}]({params}){ret}" + " {")
     # Void* dereference block (same as CppFunction)
     deref_lines, _ = expand_void_params(stmt.params)
     if deref_lines:

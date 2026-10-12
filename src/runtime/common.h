@@ -17,6 +17,12 @@
 #include <type_traits>
 #include <vector>
 #include <algorithm>
+// std::function: the C++ representation of a RECURSIVE internal procedure
+// (a CONTAINS child that calls itself, directly or through a sibling).
+// An `auto` lambda cannot name itself — the reference inside its own body
+// would need the type `auto` is deducing — so a recursive child is declared
+// as a std::function object instead (see CppLambda.is_recursive).
+#include <functional>
 
 // ABI constants.  Included here (not only by the generated file, which
 // includes it AFTER this header) because the LOGICAL types below need

@@ -4938,11 +4938,21 @@ struct sprintf_builder {
                 snprintf(part, sizeof(part), "%c", val);
             else
                 snprintf(part, sizeof(part), spec, val);
-        } else if constexpr (is_fstring<std::decay_t<T>>::value) {
+        } else if constexpr (is_fstring<std::decay_t<T>>::value ||
+                             is_fstring_dyn<std::decay_t<T>>::value) {
             // Fortran A format (%Ns) for fstring: right-justified raw byte copy.
             // snprintf %s right-justifies and stops at NUL, which is wrong for
             // Fortran A format (width-based, preserves NUL bytes embedded in the
             // character array).
+            //
+            // ``is_fstring_dyn`` (a runtime-length CHARACTER — the buffer of a
+            // function whose result length is an expression over the caller's
+            // actuals, ``f2c::retbuf``) shares this arm: it exposes the same
+            // read surface (data()/capacity()), and the external-WRITE builder
+            // above already routes both through one branch.  Without it the
+            // type reached the final arm and tripped its static_assert — an
+            // internal WRITE of a runtime-length CHARACTER result was a BUILD
+            // ERROR (``write(s,'(A)') join2(a,b)``).
             size_t slen = std::strlen(spec);
             if (slen >= 2 && spec[0] == '%' && spec[slen - 1] == 's') {
                 int w = 0;

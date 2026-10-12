@@ -412,20 +412,58 @@ def _emit_else_chain(else_body: List, lines: List[str], indent: int) -> None:
         lines.append("    " * indent + "}")
 
 
+def _case_body_declares(body: List[CppStatement]) -> bool:
+    """Does this case body declare a variable at its own top level?
+
+    A C++ *case label* does not introduce a scope, so every label of one
+    ``switch`` shares one block: a declaration emitted under one label is
+    "jumped over" by the implicit fall-through from the label before it and
+    by the dispatch itself — ``error: jump to case label`` / ``note: crosses
+    initialization of 'X'``.  Fortran's CASE construct is *not* a scoping unit
+    either (F2018 11.1.3), so nothing in the source forbids this; the
+    translator has to introduce the brace block on the C++ side.
+
+    Fortran statements whose lowering materializes a temporary (a hidden
+    CHARACTER result buffer, a ``_do_end_<n>`` bound, a ``_f2c_sw_val_<n>``
+    from a nested if-chain SELECT, an array-result or descriptor temp) put
+    that declaration at the top of the statement list that becomes the CASE
+    body, so this is where the error surfaces.  Only the *top level* is
+    inspected: every construct that nests a body (if / for / while / WHERE /
+    FORALL / compound) already emits its own braces, so a declaration inside
+    one is in a scope of its own.
+
+    EVERY declaration counts, not only the ones with an explicit
+    initializer: jumping a non-trivially-destructible/constructible variable
+    is equally ill-formed, and the transpiler cannot know whether a runtime
+    type's default constructor is trivial.
+    """
+    return any(isinstance(s, CppVarDecl) for s in body)
+
+
 def _emit_switch(stmt: CppSwitch, lines: List[str], indent: int) -> None:
-    """Emit a switch statement."""
+    """Emit a switch statement.
+
+    A case body that declares a variable is emitted inside its own brace
+    block — see ``_case_body_declares`` for why.  Bodies without a
+    declaration are emitted bare, so the common ``case 1: ... break;`` keeps
+    the shape it has always had.
+    """
     expr = stmt.expr_obj.render(emit_type) if stmt.expr_obj else ""
     lines.append("    " * indent + f"switch ({expr})" + " {")
     for c in stmt.cases:
-        if c.is_default:
-            lines.append("    " * (indent + 1) + "default:")
-        else:
-            lines.append("    " * (indent + 1) + f"case {c.value}:")
-        if c.body:
+        lines.append("    " * (indent + 1)
+                     + ("default:" if c.is_default else f"case {c.value}:"))
+        if not c.body:
+            lines.append("    " * (indent + 2) + "break;")
+            continue
+        if _case_body_declares(c.body):
+            lines[-1] += " {"
             for s in c.body:
                 _emit_statement(s, lines, indent + 2)
-        else:
-            lines.append("    " * (indent + 2) + "break;")
+            lines.append("    " * (indent + 1) + "}")
+            continue
+        for s in c.body:
+            _emit_statement(s, lines, indent + 2)
     lines.append("    " * indent + "}")
 
 

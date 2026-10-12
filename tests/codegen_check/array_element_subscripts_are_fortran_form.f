@@ -1,7 +1,7 @@
 C CODEGEN_CHECK
 C CHECK: HAS f2c::fstrs_view a(
 C CHECK: HAS a(i)
-C CHECK: HAS strings(i)(2)
+C CHECK: HAS strings(i)({2, 2})
 C CHECK: HAS a({1, n}) = "ab"
 C CHECK: HAS a({1, n}) = "q"
 C CHECK: HAS ix(i)
@@ -65,7 +65,16 @@ C                          ``strings[(i) - 1]({1, 1})``.  That path asked
 C                          only "is this a descriptor view?", so a
 C                          declaration that IS a view fell through to the
 C                          C-array branch, and one name was spelled two
-C                          ways in one file.
+C                          ways in one file.  It has since been routed
+C                          through the one substring-argument authority,
+C                          which hands the region over by reference:
+C                          ``strings(i)({2, 2})``, whose ``.data()`` is the
+C                          substring's first character and whose
+C                          ``.size()`` is the substring's own LEN.  The
+C                          assertion below pins THAT adjacency; the old
+C                          ``&strings(i)(2)`` address form is gone, and
+C                          going back to it is what breaks the open-ended
+C                          ``s(lo:)`` actual (no length -> temporary copy).
 C       CG_FIXED/CG_ASSUMED ``A(1:N) = 'ab'`` lowered as a per-*character*
 C                          loop ``a[(_lv - 1)] = "ab";`` -- wrong as well as
 C                          unreadable: the assignment is per *element*, and

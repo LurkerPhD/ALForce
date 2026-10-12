@@ -37,6 +37,7 @@ from src.cpp_ir.cpp_types import (
     CppStringType, CppFundamentalType, CppType, CppArrayType as _CAT,
     CppTemplateType, CppNamedType, KIND_PTR_ARRAY, is_void_cpp_type,
     is_integer_cpp_type, is_numeric_fundamental_cpp_type,
+    is_scalar_descriptor_type,
 )
 from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.call_lowering import pack_descriptor_slice as _pack_descriptor_slice
@@ -345,6 +346,27 @@ def _is_unit_param(name: str, ctx: LowerContext) -> bool:
     symbol attribute, not a sidecar set).
     """
     return ctx.global_symbols.is_dummy_param(name)
+
+
+def is_deferred_char_return(name: str, ctx: LowerContext) -> bool:
+    """Whether the function *name* returns a deferred-length ALLOCATABLE CHARACTER.
+
+    ``CHARACTER(LEN=:), ALLOCATABLE`` — the result's length is set by the
+    callee's own assignment, so the result object crossing the ABI is the
+    caller's ``f2c::fortran_char`` DESCRIPTOR, not a buffer of a stated
+    width.
+
+    The answer is the callee's RESULT TYPE as the signature authority
+    published it (``ctx.callee_signatures[...]["return_type"]``,
+    CalleeSignaturePass — the very ``HirUnit`` field ``unit_hir`` builds the
+    callee's own signature from), read through the ONE predicate that owns
+    the rule (``type_mapping.is_char_result_descriptor_type``), so the call
+    site and the callee cannot disagree about which object the hidden result
+    slot carries.
+    """
+    from src.type_mapping import is_char_result_descriptor_type
+    _rt = (ctx.callee_signatures.get(name) or {}).get("return_type")
+    return is_char_result_descriptor_type(_rt)
 
 
 def _is_optional_dummy(name: str, ctx: LowerContext) -> bool:
@@ -4318,6 +4340,33 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
                         inner=_pack_descriptor_slice(arg_expr), int_width=ctx.int_width, real_width=ctx.real_width))
             elif a_gs and a_gs.is_assumed_char:
                 args_with_len.append(CppDataRef(inner=arg_expr))
+            elif a_gs and is_scalar_descriptor_type(a_gs.cpp_type):
+                # A deferred-length CHARACTER object (``character(len=:),
+                # allocatable``): the ABI class is ``char_star`` — the callee's
+                # dummy is an ordinary CHARACTER, not itself a descriptor
+                # (that class is ``descriptor``, taken above) — so the object
+                # that crosses is the actual's CHARACTER BUFFER.
+                #
+                # Spelling it ``f2c_arg`` would NOT do: that helper's
+                # descriptor overload exists precisely to hand a descriptor
+                # over BY ADDRESS, so it would pass the ``f2c::fortran_char``
+                # object where the callee binds ``char*`` + a length — the
+                # callee reading the descriptor's own fields as characters
+                # (measured on this very reduction: ``f2c_arg(path)`` yielded
+                # ``pre/\x04\x00\x00\x00`` — the descriptor's length field —
+                # where ``path.data()`` yields ``pre/base``).
+                #
+                # ``f2c_arg(.data())`` is the statement form's answer for the
+                # same actual (``abi.call_lowering._wrap_char_star_lvalue``'s
+                # ``CppDataRef``, whose cv-stripping ``f2c_arg`` wrapper keeps
+                # an INTENT(IN) caller's ``const char*`` bindable to the
+                # callee's ``void*``), and the composition is the same one
+                # ``substring_arg_parts`` states for a substring actual — one
+                # rule, so the two call forms cannot disagree about which
+                # object a CHARACTER actual hands over.
+                args_with_len.append(CppF2CArg(
+                    inner=CppDataRef(inner=arg_expr),
+                    int_width=ctx.int_width, real_width=ctx.real_width))
             else:
                 args_with_len.append(CppF2CArg(
                     inner=_pack_descriptor_slice(arg_expr), int_width=ctx.int_width, real_width=ctx.real_width))
@@ -4872,8 +4921,28 @@ def _collect_hidden_char_len(ea: Any, abi: Any, char_len: int,
                     # _safe_param_name) when the symbol carries no cpp_name.
                     _safe_actual = (a_sym.cpp_name if a_sym.cpp_name
                                     else _safe_ident(ea.name.lower()))
-                    hidden_len_args.append(CppVariableRef(
-                        name=hidden_len_safe_name(_safe_actual)))
+                    if _st.deferred:
+                        # A DEFERRED-length dummy (``character(len=:),
+                        # allocatable``) declares no width, and its own deref
+                        # block binds the object as the ``f2c::fortran_char``
+                        # DESCRIPTOR rather than an ``fstring_view`` — so the
+                        # ``_f2c_len_<name>_safe`` local this branch would
+                        # name is never declared in that block, and the
+                        # expression-form call site referenced a name that
+                        # does not exist (measured on json_value_module's
+                        # ``add_to_path``: '_f2c_len_path_safe' was not
+                        # declared in this scope).  A descriptor carries its
+                        # own LEN(), which IS the resolved length the callee's
+                        # hidden slot expects — the same value the direct
+                        # caller passes (``p.len()``) and the same accessor
+                        # the ``descriptor`` arm above reads.  The local
+                        # exists only where the deref block declares it, i.e.
+                        # for the ASSUMED-length (``fstring_view``) shapes.
+                        hidden_len_args.append(CppMethodCall(
+                            target=arg_expr, method="size", args=[]))
+                    else:
+                        hidden_len_args.append(CppVariableRef(
+                            name=hidden_len_safe_name(_safe_actual)))
                 elif _is_char_arr_actual:
                     # A WHOLE CHARACTER ARRAY whose element length is not a
                     # compile-time fact and is not this unit's own dummy: the
@@ -5494,6 +5563,58 @@ def _lower_char_ret_call(name: str, args_with_len: list,
     wrong width (the char-len invariant).
     """
     from src.cpp_ir.expressions import CppStaticCast as _CppStaticCast
+    if is_deferred_char_return(name, ctx):
+        # A DEFERRED-length result (``character(len=:), allocatable``) is the
+        # caller's own ``f2c::fortran_char`` DESCRIPTOR: the callee's hidden
+        # result slot is bound as that object by address (the same binder an
+        # assumed-length CHARACTER dummy of the same shape goes through — see
+        # ``unit_hir.hidden_ret_params``), and the slot beside it carries the
+        # object's LEN(), which the callee's own hidden result length declares.
+        #
+        # The object handing over the descriptor is the ASSIGNMENT TARGET when
+        # it already IS one — ``ret_target_name`` is the reference authority's
+        # spelling of it (``stmt_hir._lower_func_ret_call``) — and a temporary
+        # otherwise.  Whether the target is a descriptor is the TARGET's own
+        # resolved type (the same authority the call site's object half reads
+        # for an actual): a plain ``CHARACTER(n)`` or assumed-length target is
+        # not one, and passing it to ``descriptor_object`` does not compile.
+        # For such a target the callee writes a temporary and the assignment
+        # copies the VALUE into it, which is what Fortran's intrinsic
+        # assignment says.
+        _tgt_sym = (ctx.global_symbols.get(ret_target_name)
+                    if ret_target_name else None)
+        _target_is_desc = (
+            ret_target_name is not None
+            and is_scalar_descriptor_type(getattr(_tgt_sym, 'cpp_type', None)))
+        from src.abi.names import descriptor_object_fn_name as _dobj
+        if _target_is_desc:
+            assert ret_target_name is not None  # narrowed by the predicate
+            _obj_name = ret_target_name
+        else:
+            _obj_name = _char_ret_temp_name(name, ctx)
+        args_with_len[0:0] = [
+            CppFunctionCall(
+                name=_dobj(), args=[CppVariableRef(name=_obj_name)]),
+            _CppStaticCast(
+                inner=CppFunctionCall(
+                    name=f"{_obj_name}.size", args=[]),
+                target_type=f2c_len_type_name()),
+        ]
+        if _target_is_desc:
+            return None
+        # The call itself is registered with the temporary so the enclosing
+        # body lowerer emits declaration-then-call before the statement this
+        # expression belongs to (``_char_ret_prelude``) — the same handoff
+        # the assumed-length arm below uses, and the reason a descriptor
+        # temporary in a WRITE list or a nested expression is still filled.
+        ctx.pending_char_ret.append((
+            _obj_name,
+            CppStringType(length=0, deferred=True, allocatable=True,
+                          char_kind=char_kind),
+            CppF2CAbiCall(name=name, args=args_with_len,
+                          mod_name=module_proc_owner(name, ctx)),
+            None))
+        return CppVariableRef(name=_obj_name)
     if ret_target_name:
         ret_args = [
             CppDataRef(inner=CppVariableRef(name=ret_target_name)),

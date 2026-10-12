@@ -51,6 +51,7 @@ from src.lowering.common_hir import build_common_bindings as _build_common_bindi
 from src.lowering.common_hir import collect_unit_common_order as _collect_unit_common_order
 from src.lowering.unit_hir import (
     is_assumed_char_return as _is_assumed_char_return,
+    is_deferred_char_return as _is_deferred_char_return,
     build_unit_params as _build_unit_params,
     hidden_ret_params as _hidden_ret_params,
     unit_signature as _unit_signature,
@@ -4428,11 +4429,13 @@ class LowerToCppIRPass(Pass):
         # ``hidden_ret_params`` → ``finalize_params`` mutates the context's
         # params/counter view while this unit is current.
         lctx = self._fresh_lower_ctx()
+        is_deferred_char_ret = _is_deferred_char_return(hu, is_func)
         params = _build_unit_params(
             hu, lctx, has_alt_return,
             own_module_vars=getattr(self, '_own_module_vars', {}) or {})
         params = _hidden_ret_params(
-            lctx, params, name, is_array_ret, is_assumed_char_ret)
+            lctx, params, name, is_array_ret, is_assumed_char_ret,
+            is_deferred_char_ret)
         ret_type, func_name = _unit_signature(
             hu, lctx, name, is_func, is_prog, has_alt_return,
             is_array_ret, is_assumed_char_ret)

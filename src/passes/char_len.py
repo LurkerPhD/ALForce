@@ -135,10 +135,25 @@ class CharLenPass(Pass):
         site can only emit an undeclared ``_f2c_retbuf_<fn>`` reference.
         """
         from src.cpp_ir.cpp_types import CppStringType
+        from src.type_mapping import is_char_result_descriptor_type
         if hu.kind != HirUnitKind.FUNCTION:
             return
+        # Two declarations state the hidden-result-slot ABI, and BOTH must be
+        # published here — this set is what tells the CALL SITE to use that
+        # convention (``lowering.expr_hir._lower_user_call``), and
+        # ``unit_hir.is_assumed_char_return`` answers the same question for
+        # the callee's own signature: ``CHARACTER*(*)`` (assumed length) and
+        # ``CHARACTER(LEN=:), ALLOCATABLE`` (deferred).  A deferred result's
+        # object is the caller's descriptor, and leaving it out of this set
+        # made the call site emit no hidden result arguments at all while the
+        # callee's signature declared them — a mismatch the compiler reported
+        # as a wrong argument count (measured on
+        # gap_char_dummy_len_slot_in_expr_call).  The deferred test is the one
+        # predicate that owns it (``type_mapping.is_char_result_descriptor_type``),
+        # the same one the signature side reads, so the two cannot drift.
         if not (isinstance(hu.return_type, CppStringType)
-                and hu.return_type.length == -1):
+                and (hu.return_type.length == -1
+                     or is_char_result_descriptor_type(hu.return_type))):
             return
         result_name = (getattr(hu, 'result_name', '') or hu.name or '').lower()
         result_sym = gs.get(result_name)

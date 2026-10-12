@@ -589,10 +589,21 @@ def _lower_func_ret_call(stmt: HirAssignment, ctx: LowerContext) -> Optional[Lis
     if callee not in ctx.assumed_char_returns \
             and callee not in ctx.array_result_functions:
         return None
+    if callee in ctx.contained_names:
+        # A CONTAINS child is called as a direct C++ lambda
+        # (``expr_hir._lower_user_call``'s contained arm), so it has NO hidden
+        # result slot to fill — its result is a plain return VALUE.  This
+        # function's whole job is to hand the callee the target as that
+        # hidden buffer, which for a contained callee would both invent
+        # arguments the lambda does not take and drop the value: the emitted
+        # statement was a bare ``child();`` and the assignment never
+        # happened.  Declining lets the caller below lower it as an ordinary
+        # value assignment (``out = child();``), which is what Fortran's
+        # intrinsic assignment says for it.
+        return None
     if not isinstance(stmt.target, HirVariable):
         return None
-    from src.lowering.expr_hir import (_call_args_exprs,
-                                       _call_keyword_arg_exprs,
+    from src.lowering.expr_hir import (_call_keyword_arg_exprs,
                                        _lower_user_call, is_retbuf_name)
     # The buffer handed to the callee as its hidden result IS the assignment
     # target, and the callee writes through it — so the argument must name
@@ -613,9 +624,20 @@ def _lower_func_ret_call(stmt: HirAssignment, ctx: LowerContext) -> Optional[Lis
     tgt = lower_expr(stmt.target, ctx)
     target_name = (tgt.name if isinstance(tgt, CppVariableRef)
                    else stmt.target.name.lower())
+    # The actuals are passed through as the ``HirCallArg`` WRAPPERS, not
+    # unwrapped: ``CallABIClassifierPass`` stamps ``arg_abi`` / ``char_len``
+    # on them (the single ABI authority), and ``_collect_call_arg_exprs``
+    # reads exactly those to decide the CHARACTER ABI class and the hidden
+    # length VALUE.  Unwrapping here — which this path used to do — dropped
+    # both, so every actual of an assignment-RHS call fell back to
+    # ``scalar`` / ``char_len 0``: a CHARACTER literal bound to an
+    # assumed-length or deferred-length dummy arrived as a length-0 view
+    # (measured: ``s = join('abc', ...)`` read back one byte, where
+    # gfortran reports the whole join).  The expression-form path
+    # (``expr_hir._lower_function_call``) already forwards the wrappers for
+    # the same reason.
     call_expr = _lower_user_call(
-        callee, _call_args_exprs(
-            _call_keyword_arg_exprs(stmt.value, ctx)), ctx,
+        callee, _call_keyword_arg_exprs(stmt.value, ctx), ctx,
         ret_target_name=target_name)
     if isinstance(call_expr, CppVariableRef) \
             and is_retbuf_name(call_expr.name):

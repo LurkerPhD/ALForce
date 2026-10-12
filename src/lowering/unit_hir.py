@@ -26,10 +26,45 @@ from src.abi.names import F2C_INTEGER_CTOR
 from src.type_mapping import f2c_len_type_name, bind_c_interop_element_type
 
 
+def is_deferred_char_return(hu: HirUnit, is_func: bool) -> bool:
+    """True when *hu*'s CHARACTER result crosses the ABI as a DESCRIPTOR.
+
+    The signature-side read of ``type_mapping.is_char_result_descriptor_type``
+    — the predicate that owns the rule — so the callee's own signature and
+    the CALL SITE (``lowering.expr_hir``, which has only the ``return_type``
+    CalleeSignaturePass published from this unit) cannot answer it
+    differently.  They had drifted: the call site accepted a deferred-length
+    POINTER result the signature side does not implement.
+    """
+    if not is_func:
+        return False
+    from src.type_mapping import is_char_result_descriptor_type
+    return is_char_result_descriptor_type(hu.return_type)
+
+
 def is_assumed_char_return(hu: HirUnit, is_func: bool) -> bool:
-    """True when the function returns an assumed-length CHARACTER."""
-    return (is_func and isinstance(hu.return_type, CppStringType)
-            and hu.return_type.length == -1)
+    """True when the function returns CHARACTER through a hidden result slot.
+
+    Two declarations state that one ABI, and both are answered here — the
+    declaration is the authority, so a caller cannot be told the wrong
+    convention for the shape it binds:
+
+    * ``CHARACTER*(*)`` / ``CHARACTER(LEN=*)`` — assumed length, which
+      ``CharLenPass`` also records in ``assumed_char_returns`` so the CALL
+      SITE uses the convention;
+    * ``CHARACTER(LEN=:), ALLOCATABLE`` — deferred length, whose result
+      object is the descriptor (see ``is_deferred_char_return``).
+
+    Answering only the first lowered a deferred-length result as if it were a
+    one-character VALUE (``f2c::fstring<1>``), so the callee's
+    ``_ret_<name>_ = <expression>`` truncated to a single byte and a caller
+    read that one byte back (measured on json_string_utilities'
+    ``ucs4_join_default`` and the gap_char_dummy_len_slot_in_expr_call
+    reduction: ``len=1`` where gfortran reports 8).
+    """
+    if not is_func or not isinstance(hu.return_type, CppStringType):
+        return False
+    return hu.return_type.length == -1 or is_deferred_char_return(hu, is_func)
 
 
 def build_unit_params(hu: HirUnit, ctx: LowerContext, has_alt_return: bool,
@@ -219,15 +254,34 @@ def finalize_params(params: List[CppParam], name: str,
 
 def hidden_ret_params(ctx: LowerContext, params: List[CppParam], name: str,
                       is_array_ret: bool,
-                      is_assumed_char_ret: bool) -> List[CppParam]:
+                      is_assumed_char_ret: bool,
+                      is_deferred_char_ret: bool = False) -> List[CppParam]:
     """Append hidden result params, reorder _f2c_len_ to the end, pad."""
     # ── CHARACTER*(*) return: add hidden result buffer + length params ──
     if is_assumed_char_ret:
-        # Assumed-char return buffer param (like a CHARACTER*(*) param):
-        # expand_void_params will create `fstring_view _ret_{name}_(char*, len)`.
+        # The result object's TYPE is what tells the deref block which of the
+        # two CHARACTER result objects the first slot carries — the same
+        # authority ``abi.calling._emit_assumed_char_derefs`` reads for a
+        # deferred-length CHARACTER DUMMY:
+        #
+        # * ASSUMED length (``CHARACTER*(*)``): the caller supplies a
+        #   buffer of a width this call chose, so the slot is bound as an
+        #   ``fstring_view`` over ``(buffer, width)`` — the marker
+        #   ``CppFundamentalType("void")`` + ``is_assumed_char`` sends
+        #   ``expand_void_params`` down that path;
+        # * DEFERRED length (``CHARACTER(LEN=:), ALLOCATABLE``): the caller
+        #   supplies its own DESCRIPTOR (see
+        #   ``is_deferred_char_return``), so the slot is bound as the
+        #   ``f2c::fortran_char`` object by ADDRESS — the result's own
+        #   ``CppStringType`` here is what makes the binder take that branch,
+        #   exactly as it does for the dummy of the same shape.
+        ret_slot_type: CppType = (
+            CppStringType(length=0, deferred=True, allocatable=True)
+            if is_deferred_char_ret
+            else CppFundamentalType("void", 0))
         params.append(CppParam(
             name=f"_ret_{name}_",
-            type=CppFundamentalType("void", 0),
+            type=ret_slot_type,
             is_void_ptr=True, is_assumed_char=True))
         # Hidden length param: expand_void_params expects
         # `_f2c_len__ret_{name}_`.  Derive from the single-authority

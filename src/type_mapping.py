@@ -761,6 +761,36 @@ def fortran_descriptor_type_name(elem_name: str, rank: int) -> str:
     return f"{ARR_TEMPLATE}<{elem_name}, {rank}, f2c::abi>"
 
 
+def is_char_result_descriptor_type(t: Any) -> bool:
+    """True when a CHARACTER function's RESULT type is the descriptor object.
+
+    ``CHARACTER(LEN=:), ALLOCATABLE`` — the result's length is set by the
+    callee's own assignment, so no compile-time width exists and the result
+    cannot be a caller-sized value buffer.  Its native ABI (gfortran
+    ``-fdump-tree-original``) is
+
+        void mk (character(kind=1)[1:..__result] * & __result,
+                 integer(kind=8) * .__result, ...)
+
+    — the ``CHARACTER*(*)`` hidden-result convention with the result object
+    being the caller's ``f2c::fortran_char`` DESCRIPTOR.
+
+    Stated on the TYPE because that is where the question is decidable, so
+    both readers of it — the signature builder, which holds the ``HirUnit``,
+    and the call site, which holds only the ``return_type``
+    CalleeSignaturePass published from that unit — ask one predicate instead
+    of each spelling the condition its own way (they had already drifted:
+    the call site accepted a deferred POINTER result the signature side does
+    not implement).  The ALLOCATABLE attribute is part of the condition, not
+    decoration: it is what makes the object this descriptor, and a
+    deferred-length POINTER result is a ``f2c::scalar_ptr`` instead.
+    """
+    from src.cpp_ir.cpp_types import CppStringType as _StrT
+    return (isinstance(t, _StrT)
+            and bool(getattr(t, 'deferred', False))
+            and bool(getattr(t, 'allocatable', False)))
+
+
 def fortran_char_type_name() -> str:
     """C++ runtime type name for a native-Fortran deferred-length ALLOCATABLE
     CHARACTER descriptor view.

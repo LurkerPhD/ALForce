@@ -20,6 +20,7 @@ from src.passes.hir_utils import collect_hir_var_names, reached_call_name
 from src.cpp_ir.cpp_types import (CppStringType as _CppStringType, CppArrayType,
                                   CppPointerType, is_scalar_descriptor_type,
                                   is_void_cpp_type)
+from src.abi.calling import needs_hidden_char_len
 from src.hir.call_args import (call_actual_dummies, dummy_is_procedure,
                                dummy_uses_class_descriptor)
 from src.hir.bindings import build_struct_bindings
@@ -146,6 +147,30 @@ class CallABIClassifierPass(Pass):
             if sig.get("is_contained"):
                 continue
             ac_set = {i for i, hp in enumerate(params) if hp.is_assumed_char}
+            # A SCALAR CHARACTER dummy owns a hidden string-length slot
+            # whenever ``needs_hidden_char_len`` says so — the SAME predicate
+            # the callee's signature reserves the slot with — and the actual
+            # bound to it must therefore be classified as a CHARACTER rather
+            # than as a plain scalar.
+            #
+            # It is asked here because the slot has to be advertised one way or
+            # the other, and the OTHER carrier (``char_param_dict`` below)
+            # cannot express this shape: it publishes the declared WIDTH, and a
+            # deferred-length dummy (``character(len=:), allocatable``) has a
+            # width of 0 — the value it uses for "not a CHARACTER dummy".  Left
+            # out, the call site classified such an actual ``scalar`` and passed
+            # no hidden length at all while the callee's signature declared one
+            # (measured on json_value_module's ``add_to_path`` and the
+            # gap_char_dummy_len_slot_in_expr_call reduction).
+            #
+            # Scalar only: a CHARACTER ARRAY dummy keeps its morphological
+            # ``array`` ABI (data pointer) and carries its element length
+            # through ``HirCallArg.char_len`` instead, so folding one into this
+            # set would re-route it to the ``char_star`` wrapper.
+            ac_set |= {
+                i for i, hp in enumerate(params)
+                if isinstance(hp.cpp_type, _CppStringType)
+                and needs_hidden_char_len(hp.is_assumed_char, hp.cpp_type)}
             if ac_set:
                 ac_index[name] = ac_set
             char_param_dict: Dict[int, int] = {}

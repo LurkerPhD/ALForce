@@ -431,6 +431,28 @@ class FortranASTToHIRPass(Pass):
                         char_len = -1
                     elif not char_len or char_len == 0:
                         char_len = 1
+                    # The DECLARATION's own deferred marker (``LEN=:``) is not
+                    # derivable from ``char_len``: the parser normalizes the
+                    # deferred type parameter to 0, which is indistinguishable
+                    # from "no length stated", and it is exactly the case that
+                    # falls to the ``char_len == 1`` default below — turning
+                    # ``character(len=:), allocatable :: r`` into a ONE-BYTE
+                    # result.  The result of such a function is the caller's
+                    # ``f2c::fortran_char`` descriptor
+                    # (``unit_hir.is_deferred_char_return``), so a value type
+                    # here silently truncated every assignment the callee made
+                    # to it (measured: len=1 where gfortran reports 8).  Both
+                    # the marker and the ALLOCATABLE attribute are read from
+                    # the declaration — the same places the variable path reads
+                    # them — because the descriptor object this ABI is
+                    # implemented for is the ALLOCATABLE one.
+                    _deferred = bool(item.get("length_deferred")
+                                     or vi.get("char_len") == -2)
+                    _attrs = [str(a).upper()
+                              for a in (item.get("attributes") or [])]
+                    _allocatable = "ALLOCATABLE" in _attrs
+                    if _deferred:
+                        char_len = 0
                     # CHARACTER's KIND type parameter rides along: it selects
                     # the character SET, so a function returning an ISO 10646
                     # (UCS-4) string is a different Fortran type from one
@@ -438,6 +460,8 @@ class FortranASTToHIRPass(Pass):
                     # generic interface tell such specifics apart.
                     return CppStringType(
                         length=char_len,
+                        deferred=_deferred,
+                        allocatable=_allocatable,
                         char_kind=item.get("kind", 0) or 0)
                 if var_type in ("INTEGER", "REAL", "COMPLEX", "LOGICAL"):
                     vkind = item.get("kind", 0) or vi.get("kind", 0)

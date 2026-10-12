@@ -4897,15 +4897,30 @@ def _lower_ptr_to_array(p_ref: CppExpression, tsafe: str) -> List[CppStatement]:
             name=tsafe, indices=[CppLiteral(value="1")]))))]
 
 
-def _nullify_is_array_pointer(target: HirExpr) -> bool:
-    """True when a NULLIFY designator's final pointer is an array pointer.
+def _nullify_target_is_array_pointer(target: HirExpr,
+                                     ctx: LowerContext) -> bool:
+    """True when a NULLIFY pointer-object is bound as an ARRAY pointer.
 
-    Read from the DESIGNATOR's own resolved type (the HIR expression the type
-    pass typed), so the rule holds whether the pointer-object is a bare
-    variable or a component (``x%arr``).  An array pointer needs its own
-    ``.nullify()``; a scalar pointer (``f2c::scalar_ptr<T>``) is a plain
-    null assignment.
+    The C++ form that needs ``.nullify()`` is the array container
+    (``f2c::arr<T,N>`` / ``f2c::ptr_array<T>``); a scalar pointer
+    (``f2c::scalar_ptr<T>``) disassociates by null assignment.  That form is
+    a PROPERTY OF THE STORAGE, so it is read where the storage is declared:
+
+    * a bare variable's storage is declared by the unit, so the scoped symbol
+      table answers (``HirSymbol.cpp_type``, the same authority
+      ``_pointer_is_array`` serves pointer assignment with).  The
+      DESIGNATOR's own ``cpp_type`` must NOT be asked here: for a POINTER it
+      is the TARGET's semantic type, so it answers "scalar" for every pointer
+      (measured: ``ptr_array<f2c_r4>`` in the symbol table, ``f2c_r4`` on the
+      expression for ``real, pointer :: parr(:)``).
+    * a structure component / subscripted data-ref has no symbol entry — the
+      declaring type does, and ``ExprTypeResolutionPass`` fills the
+      designator's ``cpp_type`` from the struct member's declared form, which
+      is the C++ binding itself (measured: ``b%s`` → ``scalar_ptr``,
+      ``b%a`` → ``ptr_array`` for the two components of one derived type).
     """
+    if isinstance(target, HirVariable):
+        return _pointer_is_array(ctx.global_symbols.get(target.name.lower()))
     from src.cpp_ir.cpp_types import (
         CppArrayType as _CArrType, CppTemplateType as _CTplType,
         KIND_PTR_ARRAY as _KPA)
@@ -4920,40 +4935,25 @@ def _lower_hir_nullify(stmt: HirNullify, ctx: LowerContext) -> Optional[List[Cpp
 
     The pointer-object is a DESIGNATOR (F2018 R940), so a bare variable and a
     structure-component / subscripted data-ref take the SAME path: the
-    designator is lowered through the ordinary expression authority and then
-    disassociated.  Array pointers (``arr<T,N>`` / ``ptr_array<T>``) call
-    ``.nullify()``; scalar pointers assign ``nullptr`` (``f2c::scalar_ptr<T>``
-    provides ``operator=(std::nullptr_t)``).
+    designator is lowered through the ordinary expression authority — which
+    is also what makes the RUNTIME FORM of the name its business.  An OPTIONAL
+    dummy has no prologue binding at all (``_emit_scalar_derefs`` leaves it to
+    the inline ``(*static_cast<T*>(_p_x))`` form), so a name spelled from the
+    symbol table instead of from that authority is a name nothing declares
+    (measured: ``nullify(p)`` for ``integer, pointer, optional :: p`` emitted
+    a bare ``p = nullptr;`` — "'p' was not declared in this scope").
+
+    Disassociation then splits on the pointer's own binding: array pointers
+    (``arr<T,N>`` / ``ptr_array<T>``) call ``.nullify()``; scalar pointers
+    assign ``nullptr`` (``f2c::scalar_ptr<T>`` provides
+    ``operator=(std::nullptr_t)``).
     """
     stmts: List[CppStatement] = []
-    gs = ctx.global_symbols
     for target in stmt.targets:
-        if isinstance(target, HirVariable):
-            # Bare variable: keep the historical symbol-table spelling.
-            name = target.name
-            sym = gs.get(name.lower())
-            is_ptr_array = False
-            if sym and sym.cpp_type:
-                from src.cpp_ir.cpp_types import CppArrayType as _CArrType, CppTemplateType as _CTplType, KIND_PTR_ARRAY as _KPA
-                is_ptr_array = isinstance(sym.cpp_type, _CArrType) or (
-                    isinstance(sym.cpp_type, _CTplType) and sym.cpp_type.kind == _KPA
-                )
-            safe = _safe_ident(name)
-            if is_ptr_array:
-                stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
-                    name=f"{safe}.nullify")))
-            else:
-                stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
-                    left=CppVariableRef(name=safe),
-                    op=" = ",
-                    right=CppLiteral(value="nullptr"))))
-            continue
-        # Designator (obj%comp, arr(i)%comp, ...): lower the data-ref, then
-        # disassociate it through the same array/scalar split.
         lhs = lower_expr(target, ctx)
         if lhs is None:
             continue
-        if _nullify_is_array_pointer(target):
+        if _nullify_target_is_array_pointer(target, ctx):
             stmts.append(CppExprStmt(expr_obj=CppMethodCall(
                 target=lhs, method="nullify")))
         else:

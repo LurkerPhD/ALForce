@@ -2309,29 +2309,78 @@ inline R index(const fstring_dyn& s, const std::string& sub, bool back = false) 
 }
 
 // ── SCAN(s, set, back) — find first/last char in set ──
+//
+// SCAN's two operands are INDEPENDENT CHARACTER objects: the string is
+// whatever the source names (an assumed-length dummy, a fixed-length object,
+// a substring, an intrinsic's result) and the SET is whatever CHARACTER
+// expression it names.  The historical single overload was templated on ONE
+// ``N`` for both, so it could only bind a set of the haystack's own width —
+// a converted ``SCAN(dummy, c_punc)`` (a LEN=* dummy and a LEN=5 constant)
+// or ``SCAN(c, 'ab')`` matched no overload and failed to compile.  Each
+// operand is therefore normalized to a (pointer, length) pair by the small
+// adapter below, and the overload set mirrors INDEX's: every operand shape
+// the lowering actually emits (each one measured on a corpus).
+//
+// LENGTH rule, shared by both operands: a CHARACTER object's extent — N for
+// ``fstring<N>``, ``capacity()`` for ``fstring_view`` / ``fstring_dyn`` (a
+// view's extent IS its length; a dyn's is its current size), ``size()`` for a
+// substring or intrinsic result (``std::string``).  A NUL-terminated
+// literal/C string passes its own ``strlen``.
+inline size_t _slen(const char* s) { return s ? std::strlen(s) : 0; }
+inline size_t _slen(const std::string& s) { return s.size(); }
+template<size_t N> inline size_t _slen(const fstring<N>&) { return N; }
+inline size_t _slen(const fstring_view& s) { return s.capacity(); }
+inline size_t _slen(const fstring_dyn& s) { return s.capacity(); }
 
-template<size_t N>
-f2c_i4 scan(const fstring<N>& s, const fstring<N>& set, bool back = false) {
-    const char* src = s.data();
-    const char* set_chars = set.data();
-    size_t set_len = set.len_trim();
+inline const char* _sptr(const std::string& s) { return s.data(); }
+template<size_t N> inline const char* _sptr(const fstring<N>& s) { return s.data(); }
+inline const char* _sptr(const fstring_view& s) { return s.data(); }
+inline const char* _sptr(const fstring_dyn& s) { return s.data(); }
+// A ``const char*`` set already has its own pointer form; nothing to add.
 
-    if (set_len == 0) return 0;
-
+// Fortran SCAN compares the set's WHOLE declared extent: every character of
+// the set — trailing blanks included — is a member (F2018 16.9.168), so
+// ``SCAN('ab cd', ' ')`` answers 3.  This holds only for a set that IS all
+// blanks; a fixed-width constant such as ``c_punc = ' ,;-:'`` declares its
+// own width, and a set whose value is shorter than that object is padded with
+// blanks, which the source did not put there.  The two cannot be told apart
+// from the bytes alone, so the LENGTHS are taken at their word (the C string
+// and single-char overloads state the source's own extent exactly, and the
+// CHARACTER-object overloads state the object's, which is what the Fortran
+// scalar has) and the set is not trimmed.  ``SCAN(s, '')`` is the
+// ``set_len == 0`` case, answered 0 as Fortran requires.
+inline f2c_i4 _scan_n(const char* src, size_t len, const char* set,
+                      size_t set_len, bool back) {
+    if (set_len == 0) return 0;   // Fortran: SCAN(s, '') = 0
     if (back) {
-        for (size_t i = N; i > 0; i--) {
+        for (size_t i = len; i > 0; i--) {
             for (size_t j = 0; j < set_len; j++) {
-                if (src[i-1] == set_chars[j]) return static_cast<f2c_i4>(i);
+                if (src[i-1] == set[j]) return static_cast<f2c_i4>(i);
             }
         }
     } else {
-        for (size_t i = 0; i < N; i++) {
+        for (size_t i = 0; i < len; i++) {
             for (size_t j = 0; j < set_len; j++) {
-                if (src[i] == set_chars[j]) return static_cast<f2c_i4>(i + 1);
+                if (src[i] == set[j]) return static_cast<f2c_i4>(i + 1);
             }
         }
     }
     return 0;
+}
+
+// Two CHARACTER operands.  The set is taken TRIMMED; the string keeps its own
+// extent, so a set is never given the string's length and vice versa.
+template<typename S, typename T>
+f2c_i4 scan(const S& s, const T& set, bool back = false) {
+    return _scan_n(_sptr(s), _slen(s), _sptr(set), _slen(set), back);
+}
+
+// A single char as the set is a length-1 set — the shape ``SCAN(s,
+// ACHAR(9))`` lowers to (ACHAR is a bare ``static_cast<char>``).  More
+// specialized than the two-operand template above, so it wins for a char set.
+template<typename S>
+f2c_i4 scan(const S& s, char c, bool back = false) {
+    return _scan_n(_sptr(s), _slen(s), &c, 1, back);
 }
 
 // ── VERIFY(s, set, back) — find first char NOT in set ──

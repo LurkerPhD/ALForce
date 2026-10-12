@@ -1,4 +1,4 @@
-"""Shared constant-expression evaluator for kind/length type parameters.
+"""Shared constant-expression evaluator for kind/length/character constants.
 
 KIND and CHARACTER-length type parameters (``REAL(DOUBLE)``, ``CHARACTER(N)``)
 can reference named constants, including USE-imported ones.  Evaluating a
@@ -7,20 +7,242 @@ passes (``KindResolutionPass``, ``CharLenResolutionPass``) and lowering
 (``_intrinsic_kind_arg``).  Passes must not be imported by lowering, so the
 evaluator lives here — a single authority, imported by every consumer, never
 re-implemented per layer (AGENTS Rule #8).
+
+A constant expression has TWO scalar domains, and both are answered here:
+
+* ``eval_kind_constant`` — the INTEGER channel (kind selectors, CHARACTER
+  lengths, array bounds): a literal, arithmetic over them, the kind-selection
+  and model-inquiry families, and references to named constants;
+* ``character_constant_value`` — the CHARACTER channel: the characters a
+  constant expression denotes (F2018 10.1.12 constant expression, 7.4.4.2
+  length of a named constant).  This is the answer a ``CHARACTER(LEN=*),
+  PARAMETER`` needs for its LEN *and* the answer its initializer renders from.
+
+Both channels dereference a named-constant reference the same way (the
+``bind_named_constant`` helper below) so a name cannot resolve differently
+between them.
 """
 
 from __future__ import annotations
-from typing import Mapping, Optional
+from typing import Mapping, Optional, Protocol, Tuple
 
 from src.hir.nodes import (
-    HirLiteral, HirVariable, HirUnaryOp, HirBinaryOp, HirExpr,
+    HirLiteral, HirSymbol, HirVariable, HirUnaryOp, HirBinaryOp, HirExpr,
     HirFunctionCall,
 )
-from src.symbol_table import ScopedSymbolTable
+
+
+class ConstantScope(Protocol):
+    """The scope a constant expression resolves names through.
+
+    Structural, because the evaluators below need exactly these two lookups
+    and are asked by callers holding different things: the scoped symbol
+    table the passes read, and — in the constant RENDERER, which is handed a
+    table of already-rendered values rather than a symbol table — a read-only
+    view over that table.  Naming the two methods here is what lets both be
+    passed without either layer having to import the other's type.
+    """
+
+    def lookup(self, name: str) -> Optional[HirSymbol]:
+        ...
+
+    def lookup_global(self, name: str) -> Optional[HirSymbol]:
+        ...
+
+
+def bind_named_constant(expr: HirVariable, gs: ConstantScope,
+                        seen: set,
+                        renames: Optional[Mapping[str, str]] = None
+                        ) -> Tuple[str, Optional[HirSymbol]]:
+    """Resolve a named-constant REFERENCE to ``(resolved name, symbol)``.
+
+    The name resolution half of both constant channels, in one place: a
+    USE-rename alias is dereferenced, the name is recorded in *seen* (the
+    circular-reference guard), and the symbol is looked up through the SCOPED
+    table — innermost scope first, exactly as Fortran name resolution works:
+    a unit's own PARAMETER shadows a USE-imported one of the same name, and a
+    CONTAINS child reaches its host unit's PARAMETERs by host association.
+
+    The resolved name is returned because a caller that finds no symbol may
+    still resolve the name elsewhere (``eval_kind_constant`` consults the
+    intrinsic-module tables for ISO_FORTRAN_ENV kind parameters such as
+    ``REAL64``, which are not symbols at all).  The symbol is returned
+    UNGATED (it may be a non-PARAMETER): each channel decides whether a
+    non-constant entity is an acceptable answer — neither does.
+    """
+    name = expr.name.lower()
+    # A USE-rename alias is never a symbol (``use m, only: ik =>
+    # json_ik``): Fortran resolves the alias to the name the MODULE
+    # declares, so the dereference happens before the lookup — the same
+    # authority boundary ``ExprTypeResolutionPass._symbol`` draws, read
+    # from the same structure (the per-unit half of
+    # ``ctx.module_rename_map``).  Without it a selector spelled with the
+    # alias resolved nowhere, the enclosing conversion intrinsic stayed
+    # untyped, and the generic type-bound reference it is an actual of
+    # could not select its specific (gap_rename_alias_kind_selector, from
+    # json-fortran's ``json_IK => IK`` re-export).
+    #
+    # It is applied to the expression AS THE REFERRING UNIT WROTE IT, so
+    # the recursion in each channel — which walks a symbol's OWN
+    # initializer, i.e. another unit's source — drops it again.  Carrying
+    # the referrer's map into that initializer would rewrite a name spelled
+    # in the DEFINING unit's scope and could silently pick a different
+    # value.
+    aliased = False
+    if renames:
+        _orig = renames.get(name)
+        if _orig:
+            name = _orig.lower()
+            aliased = True
+    if name in seen:
+        return name, None  # circular reference
+    seen.add(name)
+    if aliased:
+        # The alias denotes the entity its DEFINING MODULE declares, and
+        # it exists only in the USE ONLY list: the referring unit's own
+        # scope cannot shadow what was never imported under that
+        # spelling, so a local declaration that reuses the original's
+        # name is a DIFFERENT entity and must not capture the alias
+        # (test_use_rename_alias_is_not_shadowed).  Resolve in the module
+        # scope — the global scope — not through the local one.
+        return name, gs.lookup_global(name)
+    # Innermost scope first, exactly as Fortran name resolution works (see
+    # above).  ``ScopedSymbolTable.lookup`` IS that per-unit resolution (unit
+    # scope, host-association chain, global scope) — the same read every
+    # other name resolution in the pipeline goes through, so a selector
+    # cannot bind differently here than anywhere else.  Only the global
+    # scope used to be consulted, so a kind parameter declared LOCALLY was
+    # invisible (LAPACK's ``integer, parameter :: wp = real64`` left
+    # ``real(kind=wp), allocatable :: da(:)`` at the flag default width).
+    return name, (gs.lookup(name) if hasattr(gs, "lookup")
+                  else gs.lookup_global(name))
+
+
+def character_constant_value(expr: Optional[HirExpr],
+                             gs: Optional[ConstantScope] = None,
+                             seen: Optional[set] = None,
+                             renames: Optional[Mapping[str, str]] = None
+                             ) -> Optional[str]:
+    """The characters a constant CHARACTER expression denotes, or None.
+
+    THE authority for "what is the value of this CHARACTER named constant",
+    asked by both halves of the ``CHARACTER(LEN=*), PARAMETER`` machinery:
+    ``CharLenResolutionPass`` needs the LEN of that value (F2018 7.4.4.2: the
+    length of a named constant whose length is assumed is the length of its
+    value) and the PARAMETER renderers (``src/param_expr``) need the value
+    itself as their C++ literal.  Both therefore agree on the value by
+    construction, which is the point: a wrong length and a right value (or
+    the reverse) is a silently truncated or over-long constant.
+
+    Answered forms (F2018 10.1.12 — the shapes a CHARACTER constant
+    expression actually takes in practice):
+
+    * a CHARACTER literal — ``'ab'`` / ``"ab"`` (either quote kind, doubled
+      quotes collapsed by the one payload authority in ``type_mapping``);
+    * a reference to another named constant, resolved through the scoped
+      symbol table (the same ``bind_named_constant`` the INTEGER channel
+      uses) and followed to that constant's own initializer;
+    * ``//`` concatenation of two such operands;
+    * ``CHAR``/``ACHAR`` — the intrinsic family whose result the standard
+      states as ONE character, identified by the LEN entry
+      ``intrinsics.CHARACTER_RESULT_INTRINSICS`` records for it (keyed on the
+      FORTRAN name, so a change to the runtime spelling cannot silently kill
+      this branch) and whose value is its first argument's integer value —
+      for a code of the DEFAULT character set (see ``_is_default_char_code``;
+      a code outside it has no representation this fold can state).
+
+    Returns None for every other expression — an unknown call, an intrinsic
+    whose length is not a compile-time constant, a non-constant symbol, or a
+    CHARACTER-kind code outside the 0..255 range this fold can state exactly.
+    Callers keep their loud fallback; a guess here would be a silently wrong
+    constant.
+
+    *gs* is the scoped symbol table a named-constant REFERENCE resolves
+    through.  It may be None — the AST→HIR bridge asks this question while
+    building the HIR, before any symbol table exists — and a reference then
+    answers None rather than pretending to resolve: only a self-contained
+    value (a literal, a concatenation of them, ``ACHAR``) has an answer at
+    that point, and a value naming a sibling constant is the later pass's job.
+    """
+    if seen is None:
+        seen = set()
+    if expr is None:
+        return None
+    if isinstance(expr, HirLiteral):
+        if (expr.lit_type or "").upper() != "CHARACTER":
+            return None
+        from src.type_mapping import character_literal_payload
+        text = character_literal_payload(expr.value)
+        # Not a quoted literal — the value is already the text (a
+        # caller-rendered payload), the historical reading of the field.
+        return str(expr.value if expr.value is not None else "") \
+            if text is None else text
+    if isinstance(expr, HirVariable):
+        if gs is None:
+            return None
+        name, sym = bind_named_constant(expr, gs, seen, renames)
+        if sym is None or not sym.is_parameter:
+            # Only a named constant carries a value: an initialized VARIABLE
+            # (``CHARACTER(3) :: c = 'abc'``) is not a constant expression,
+            # and folding it would give a PARAMETER a value its source never
+            # fixed.
+            return None
+        return character_constant_value(sym.init_value, gs, seen)
+    if isinstance(expr, HirBinaryOp):
+        if (expr.op or "").strip() != "//":
+            return None
+        # Each operand gets its OWN copy of the resolution path: the two are
+        # siblings, not a chain, so a constant named by both is two
+        # references, not a cycle (``A//A`` is legal, and sharing the set made
+        # the second visit look circular and lost the whole expression).
+        left = character_constant_value(expr.left, gs, set(seen), renames)
+        if left is None:
+            return None
+        right = character_constant_value(expr.right, gs, set(seen), renames)
+        if right is None:
+            return None
+        return left + right
+    if isinstance(expr, HirFunctionCall):
+        from src.intrinsics import CHARACTER_RESULT_INTRINSICS
+        name = (expr.name or "").upper()
+        # Only the family whose LEN the standard fixes as a COMPILE-TIME
+        # constant (an INTEGER entry: CHAR/ACHAR → 1) is a CHARACTER literal
+        # here.  A ``None`` entry (TRIM/ADJUSTL/REPEAT) states its length as
+        # an expression over its arguments, which this fold does not model;
+        # answering it would need that rule, not a guess.
+        if CHARACTER_RESULT_INTRINSICS.get(name) != 1 or not expr.args:
+            return None
+        # The code is an INTEGER constant expression over the argument, so it
+        # is read through the other channel — which needs the scope a named
+        # operand would resolve through, and answers None when there is none.
+        if gs is None:
+            return None
+        code = eval_kind_constant(getattr(expr.args[0], "expr", None), gs,
+                                  seen, renames)
+        if code is None or not _is_default_char_code(code):
+            return None
+        return chr(code)
+    return None
+
+
+def _is_default_char_code(code: int) -> bool:
+    """True when *code* is a character of the DEFAULT character set this
+    runtime's C++ ``char`` can hold.
+
+    Bounded at 127 — the ASCII repertoire.  A code above it (an EBCDIC-ish or
+    extended-ASCII constant such as ``ACHAR(233)``) has no representation this
+    fold can state: the value here is a Python STRING, and Python strings are
+    text, so a code above 127 would be written out as its multi-byte UTF-8
+    encoding — a two-byte value in a one-character constant, which both
+    mis-sizes the object and corrupts ``ICHAR`` (measured: 195 where gfortran
+    answers 233).  Answering nothing keeps the pre-existing path for such a
+    constant instead of replacing it with a silently wrong one.
+    """
+    return 0 <= code <= 127
 
 
 def eval_kind_constant(expr: Optional[HirExpr],
-                       gs: ScopedSymbolTable,
+                       gs: ConstantScope,
                        seen: Optional[set] = None,
                        renames: Optional[Mapping[str, str]] = None
                        ) -> Optional[int]:
@@ -164,68 +386,7 @@ def eval_kind_constant(expr: Optional[HirExpr],
                 return select_char_kind(arg.value)
         return None
     if isinstance(expr, HirVariable):
-        name = expr.name.lower()
-        # A USE-rename alias is never a symbol (``use m, only: ik =>
-        # json_ik``): Fortran resolves the alias to the name the MODULE
-        # declares, so the dereference happens before the lookup — the same
-        # authority boundary ``ExprTypeResolutionPass._symbol`` draws, read
-        # from the same structure (the per-unit half of
-        # ``ctx.module_rename_map``).  Without it a selector spelled with the
-        # alias resolved nowhere, the enclosing conversion intrinsic stayed
-        # untyped, and the generic type-bound reference it is an actual of
-        # could not select its specific (gap_rename_alias_kind_selector, from
-        # json-fortran's ``json_IK => IK`` re-export).
-        #
-        # It is applied to the expression AS THE REFERRING UNIT WROTE IT, so
-        # the recursion below — which walks a symbol's OWN initializer, i.e.
-        # another unit's source — drops it again.  Carrying the referrer's
-        # map into that initializer would rewrite a name spelled in the
-        # DEFINING unit's scope and could silently pick a different width.
-        aliased = False
-        if renames:
-            _orig = renames.get(name)
-            if _orig:
-                name = _orig.lower()
-                aliased = True
-        if name in seen:
-            return None  # circular reference
-        seen.add(name)
-        if aliased:
-            # The alias denotes the entity its DEFINING MODULE declares, and
-            # it exists only in the USE ONLY list: the referring unit's own
-            # scope cannot shadow what was never imported under that
-            # spelling, so a local declaration that reuses the original's
-            # name is a DIFFERENT entity and must not capture the alias
-            # (test_use_rename_alias_is_not_shadowed).  Resolve in the module
-            # scope — the global scope — not through the local one.
-            sym = gs.lookup_global(name)
-        else:
-            # Innermost scope first, exactly as Fortran name resolution
-            # works: a unit's own PARAMETER shadows a USE-imported one of the
-            # same name, and a CONTAINS child reaches its host unit's
-            # PARAMETERs by host association.  Only the global scope used to
-            # be consulted, so a kind parameter declared LOCALLY was
-            # invisible --
-            #
-            #     program p
-            #       use iso_fortran_env, only: real64
-            #       integer, parameter :: wp = real64
-            #       real(kind=wp), allocatable :: da(:)
-            #
-            # left ``da`` at the flag default (f2c_r4) instead of f2c_r8.
-            # LAPACK's dchkdmd/zdchkdmd spell it that way, and ZLATM1 then
-            # wrote doubles through a 4-byte allocation: valgrind reports
-            # "Invalid write of size 8 ... 0 bytes after a block of size 40
-            # alloc'd by f2c::arr<float,1>::resize", and the damage surfaced
-            # later as `free(): invalid pointer` in DTREVC3 (the ddmd/zdmd
-            # ctest failures).
-            #
-            # ``ScopedSymbolTable.lookup`` IS that per-unit resolution (unit
-            # scope, host-association chain, global scope) — the same read
-            # every other name resolution in the pipeline goes through, so a
-            # selector cannot bind differently here than anywhere else.
-            sym = (gs.lookup(name) if hasattr(gs, "lookup")
-                   else gs.lookup_global(name))
+        name, sym = bind_named_constant(expr, gs, seen, renames)
         if sym is None:
             # ISO_FORTRAN_ENV kind parameters (REAL32, INT64, ...) are
             # intrinsic-module entities, not symbols: their numeric value
@@ -241,5 +402,5 @@ def eval_kind_constant(expr: Optional[HirExpr],
             # and silently pick a wrong width.  Only PARAMETER symbols carry
             # a constant value (SCONTR's LSETLN vs PENTIUM_II_KIND's BYTE).
             return None
-        return eval_kind_constant(sym.init_value if sym else None, gs, seen)
+        return eval_kind_constant(sym.init_value, gs, seen)
     return None

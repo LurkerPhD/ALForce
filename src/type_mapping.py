@@ -514,6 +514,118 @@ ARR_TEMPLATE = "f2c::array"
 
 
 
+def fortran_literal_text(payload: str) -> str:
+    """A FORTRAN character literal spelling the characters *payload*.
+
+    The inverse of ``character_literal_payload``, and a LITERAL in Fortran's
+    sense — no escape sequences at all (``\\`` is an ordinary character in a
+    Fortran literal), so the spelling is chosen by what the payload contains:
+    the quote kind it does not use, with any occurrence of that kind doubled.
+
+    A caller that holds characters (from a value it computed, or decoded from
+    a rendered C++ literal) and needs to present them to a Fortran-literal
+    reader uses this, rather than re-using the C++ text: the two readers
+    unescape different things, and handing one a literal written for the other
+    silently doubles every backslash.
+    """
+    if "'" not in payload:
+        return "'" + payload + "'"
+    if '"' not in payload:
+        return '"' + payload + '"'
+    return "'" + payload.replace("'", "''") + "'"
+
+
+def character_literal_cpp(payload: str) -> str:
+    """The C++ literal text for the characters *payload* (with quotes).
+
+    The one escaper for a Fortran CHARACTER constant's bytes, shared by every
+    producer of such a literal (``literal_to_cpp``, the HOLLERITH wrapper, the
+    constant-expression renderer in ``src/param_expr``) and by the reverse
+    reader (``cpp_literal_payload`` below) — a producer and its reader that
+    disagreed on the escaping would silently corrupt every string that needs
+    one.
+
+    A control byte is written as a three-digit octal escape: C++ guarantees
+    that exactly three octal digits are consumed, so the escape can never
+    absorb the FOLLOWING character (``"\\10" "1"`` would be one character,
+    ``"\\010" "1"`` two), and the text stays printable.  Fortran programs put
+    control characters in constants routinely — json-fortran's ``newline =
+    achar(10)``, toml-f's ``achar(0)`` — and an embedded NUL is otherwise
+    silently read as the end of the literal.
+    """
+    out = []
+    for ch in payload:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif code < 0x20 or code == 0x7F:
+            out.append("\\%03o" % code)
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
+def character_literal_cpp_text(text: str) -> str:
+    """Re-escape an already-rendered C++ character literal.
+
+    For a consumer that holds the literal TEXT a constant rendered to and is
+    about to place it in an object (a ``f2c::fstring<N>`` initializer, a
+    module's global definition) rather than inside another constant
+    expression.  Both need the same literal — with one qualification: the text
+    came from a renderer that only escaped backslashes and quotes, so its
+    control characters are RAW bytes, and an embedded one (``achar(10)`` →
+    ``newline``) is not a valid C++ literal.  Re-escaping here normalizes it,
+    and leaves an already-escaped literal byte-identical.
+
+    The reader/writer pair (``cpp_literal_payload`` / ``character_literal_cpp``)
+    keeps this lossless: what is read back and written again is the same text.
+    """
+    payload = cpp_literal_payload(text)
+    return text if payload is None else character_literal_cpp(payload)
+
+
+def cpp_literal_payload(text: Any) -> Optional[str]:
+    """The characters a rendered C++ character literal denotes, or None.
+
+    The structural reader for a literal PRODUCED by ``character_literal_cpp``
+    (or by an older renderer that only escaped ``\\`` and ``"`` — both are
+    read identically).  ``None`` when *text* is not a quoted literal, so a
+    caller can tell "this is text a renderer produced" from "this is
+    something else entirely".
+    """
+    if not isinstance(text, str) or len(text) < 2 \
+            or text[0] != '"' or text[-1] != '"':
+        return None
+    src = text[1:-1]
+    out = []
+    i = 0
+    while i < len(src):
+        ch = src[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        i += 1
+        if i >= len(src):
+            out.append("\\")
+            break
+        nxt = src[i]
+        if nxt.isdigit() and nxt < "8":
+            digits = ""
+            while i < len(src) and len(digits) < 3 \
+                    and src[i].isdigit() and src[i] < "8":
+                digits += src[i]
+                i += 1
+            out.append(chr(int(digits, 8)))
+            continue
+        out.append({"n": "\n", "t": "\t", "r": "\r", "0": "\0",
+                    "\\": "\\", '"': '"', "'": "'"}.get(nxt, nxt))
+        i += 1
+    return "".join(out)
+
+
 def literal_to_cpp(lit_type: str, value: Any) -> Optional[str]:
     """Render one scalar PARAMETER literal ``(value, lit_type)`` to C++ text.
 
@@ -540,11 +652,12 @@ def literal_to_cpp(lit_type: str, value: Any) -> Optional[str]:
     if lit_type == "CHARACTER":
         payload = character_literal_payload(value)
         if payload is None:
-            # Not a quoted literal — the value is already the text (a
-            # caller-rendered payload), the historical behavior.
-            payload = str(value)
-        s = payload.replace("\\", "\\\\").replace('"', '\\"')
-        return f'"{s}"'
+            # Not a quoted literal — the value is already the TEXT (a
+            # caller-rendered payload), the historical behavior: it is
+            # escaped and quoted so the result is a C++ literal, and the
+            # escaper normalizes any raw control byte it carries.
+            return character_literal_cpp(str(value))
+        return character_literal_cpp(payload)
     return None
 
 

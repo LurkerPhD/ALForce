@@ -1517,9 +1517,26 @@ class LowerToCppIRPass(Pass):
                 # non-constant initializer keeps the object form.
                 is_constexpr_def=_ce,
                 is_static=not _ce,
-                init=pinit,         # definition in this file's .cpp
+                init=self._param_init_text(pinit),  # definition in this .cpp
             ))
         return global_vars
+
+    @staticmethod
+    def _param_init_text(init: str) -> str:
+        """A PARAMETER's rendered initializer, as an OBJECT's initializer.
+
+        The constant-expression renderer produces text a C++ compiler reads as
+        a literal; that text is what a ``static``/``constexpr`` definition
+        needs — with one normalization, for the CHARACTER case: a literal that
+        still carries raw control bytes (an older ``achar(10)`` render is a
+        bare newline inside the quotes) is re-escaped through the
+        type-mapping reader/writer pair, whose output is a valid C++ literal
+        by construction.  Every other initializer (a numeral, a runtime call,
+        a HOLLERITH wrapper) passes through unchanged — they are not quoted
+        character text.
+        """
+        from src.type_mapping import character_literal_cpp_text
+        return character_literal_cpp_text(init)
 
     @staticmethod
     def _param_constexpr_ok(cpp_type: CppType, init_str: str) -> bool:
@@ -1613,7 +1630,7 @@ class LowerToCppIRPass(Pass):
                 name=pcpp_name if pcpp_name else pname,
                 type=emit_type,
                 is_static=True,
-                init=pinit,
+                init=self._param_init_text(pinit),
             ))
         return decls
 
@@ -2015,7 +2032,9 @@ class LowerToCppIRPass(Pass):
             # static identifier (module-internal linkage).
             mangled = "" if is_private else name
             if init_str:
-                cpp_init = _fortran_to_cpp_string(init_str) if isinstance(init_str, str) else init_str
+                cpp_init = self._param_init_text(
+                    _fortran_to_cpp_string(init_str)) \
+                    if isinstance(init_str, str) else init_str
                 file_static_vars.append(CppGlobalVar(
                     name=vname, type=cpp_type, is_static=is_private,
                     module_name=mangled, init=cpp_init))

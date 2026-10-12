@@ -2094,6 +2094,35 @@ class FortranASTToHIRPass(Pass):
                       dim_expr=raw.lower() if raw else "",
                       lower_expr=lo_expr, upper_expr=hi_expr)
 
+    def _const_char_shape(self, raw_init: Any) -> Optional[int]:
+        """The LENGTH a constant CHARACTER initializer fixes, or None.
+
+        F2018 7.4.4.2: a named constant whose length is assumed
+        (``CHARACTER(LEN=*), PARAMETER``) takes the length of its value, and
+        that value is a constant expression — a literal, a concatenation of
+        them, a reference to a sibling constant, or a one-character intrinsic
+        call.  The characters come from ``hir.const_expr``'s CHARACTER
+        channel, the ONE authority that also answers "what is this constant's
+        value" for the PARAMETER renderers, so the length this declaration
+        takes and the value the constant is emitted with cannot disagree.
+
+        This runs at the AST→HIR bridge, where the scoped symbol table is not
+        populated yet, so only a SELF-CONTAINED value resolves here (literal
+        / concatenation / ``ACHAR``); a value that names a sibling constant
+        is the later pass's job (``CharLenResolutionPass``, which reads the
+        same authority against the populated table).
+
+        An EMPTY value answers None: a zero-length constant is the shape the
+        caller's untyped fallback would silently mis-size, and its historical
+        behaviour is to leave the declaration for the later passes.
+        """
+        init = self._convert_expr(raw_init)
+        if init is None:
+            return None
+        from src.hir.const_expr import character_constant_value
+        value = character_constant_value(init)
+        return len(value) if value else None
+
     def _convert_decl_cpp_type(self, var_type: str, is_meta: bool,
                                node: dict, vi: dict,
                                dims: Optional[List[HirDim]] = None) -> Optional[CppType]:
@@ -2124,7 +2153,7 @@ class FortranASTToHIRPass(Pass):
         if not vt_upper or is_meta:
             return None
         from src.type_mapping import (
-            fortran_to_cpp_type, TypeMappingFlags, character_literal_payload,
+            fortran_to_cpp_type, TypeMappingFlags,
         )
         from src.ast_nodes import FortranType
         file_flags = flags_for_file(self._ctx, getattr(self, '_current_file_id', ''))
@@ -2170,15 +2199,16 @@ class FortranASTToHIRPass(Pass):
                 # A dummy argument or function result keeps None (and its
                 # -1 marker): its length arrives as the hidden length
                 # parameter.
-                _raw_init = vi.get("initial_value")
-                if isinstance(_raw_init, dict) \
-                        and _raw_init.get("lit_type") == "CHARACTER":
-                    _payload = character_literal_payload(
-                        _raw_init.get("value"))
-                    if _payload:
-                        _ft_obj = FortranType.from_decl(
-                            var_type, kind, len(_payload), raw_dims)
-                        return fortran_to_cpp_type(_ft_obj, flags)
+                # NOTE: the *value* is read from the CONVERTED initializer
+                # expression, not from the raw AST literal — a constant
+                # initializer is not always a literal (``'ab'//'cd'``,
+                # ``achar(47)``), and the HIR constant evaluator is the one
+                # authority for its characters (``hir.const_expr``).
+                _payload = self._const_char_shape(vi.get("initial_value"))
+                if _payload is not None:
+                    _ft_obj = FortranType.from_decl(
+                        var_type, kind, _payload, raw_dims)
+                    return fortran_to_cpp_type(_ft_obj, flags)
                 return None
             raw_length = cl if cl > 0 else 1  # bare CHARACTER → character*1
         # Array dimensions: use the RESOLVED dims (PARAMETER names inlined,

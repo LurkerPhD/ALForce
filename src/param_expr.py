@@ -29,6 +29,20 @@ fallback, which fails loudly instead of emitting an incorrect value).
 ``param_values`` carries already-resolved named constants (name → rendered
 literal) for ``HirVariable`` folding, mirroring ParamCollectPass' internal
 constant table.
+
+Three handlers below say what a constant expression of the CHARACTER domain
+renders to, and all three ask ``hir.const_expr`` — the HIR's own constant
+authority — rather than deriving it from the rendered text of their operands:
+
+* ``_resolve_binary`` — the ``//`` concatenation operator.  Its operands are
+  evaluated as a CHARACTER constant expression first; the numeric fold is
+  only the other domain's operator set (``//`` is not in it);
+* ``_resolve_call`` — the one-character family (``CHAR``/``ACHAR``), whose
+  LEN ``intrinsics.CHARACTER_RESULT_INTRINSICS`` fixes at compile time.  The
+  call has a single ``static_cast<char>`` lowering for a runtime argument,
+  but as a CONSTANT it has a character's text, which is what a ``//`` needs;
+* ``_literal_to_cpp`` — a CHARACTER literal's C++ text, with the characters
+  read through the one payload authority ``type_mapping`` owns.
 """
 
 from __future__ import annotations
@@ -38,8 +52,8 @@ import re
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 from src.hir.nodes import (
-    HirLiteral, HirVariable, HirBinaryOp, HirUnaryOp, HirFunctionCall,
-    HirArrayConstructor, HirExpr, HirCallArg,
+    HirLiteral, HirSymbol, HirVariable, HirBinaryOp, HirUnaryOp,
+    HirFunctionCall, HirArrayConstructor, HirExpr, HirCallArg,
 )
 from src.intrinsics import FORTRAN_INTRINSIC_TO_C
 from src.type_mapping import (TypeMappingFlags, literal_to_cpp,
@@ -605,6 +619,94 @@ def _as_complex(text: Optional[str],
     return f"{cname}{{{text}, 0.0}}"
 
 
+def _char_literal_to_cpp(text: str) -> str:
+    """One CHARACTER constant's characters as C++ literal text (with quotes).
+
+    The escaper is ``type_mapping.character_literal_cpp`` — the one authority
+    shared with the literal renderer and the reverse reader, so a value
+    produced here and a value read back (or produced from an AST literal)
+    agree on every byte, control characters included.
+    """
+    from src.type_mapping import character_literal_cpp
+    return character_literal_cpp(text)
+
+
+def _dict_scope(param_values: Optional[Dict[str, str]],
+                renames: Optional[Mapping[str, str]]
+                ) -> "_DictScope":
+    return _DictScope(param_values or {}, renames)
+
+
+def _const_char_literal(expr: HirExpr, param_values: Optional[Dict[str, str]],
+                        renames: Optional[Mapping[str, str]]
+                        ) -> Optional[str]:
+    """The C++ literal text of a constant CHARACTER expression, or None.
+
+    The bridge to the HIR's CHARACTER constant authority
+    (``hir.const_expr.character_constant_value``, which resolves literals,
+    ``//`` concatenation, sibling named constants and the one-character
+    intrinsic family).  It carries a SYMBOL TABLE, which this renderer's
+    callers do not hold — ``param_values`` is the only structure they all
+    have, so a minimal read-only directory (``_DictScope``) is presented over
+    it: a reference is answered by looking the name up in the very table the
+    renderer folds ``HirVariable`` against, which keeps the two folds from
+    disagreeing about what a name denotes.
+    """
+    from src.hir.const_expr import character_constant_value
+    value = character_constant_value(expr, _dict_scope(param_values, renames))
+    return None if value is None else _char_literal_to_cpp(value)
+
+
+class _DictScope:
+    """Read-only ``hir.const_expr.ConstantScope`` view over the constant table.
+
+    Answers ``lookup``/``lookup_global`` with the symbol the table holds for a
+    name, so the HIR constant evaluators' name resolution runs unchanged
+    against the renderer's own constant table.  A table entry is the C++ TEXT
+    a constant rendered to (an integer numeral, a real literal, or a quoted
+    CHARACTER literal), so it is read back to the value it denotes before
+    being handed over as a symbol's ``init_value`` — the CHARACTER channel
+    then sees characters where a re-read of the C++ text would double every
+    backslash.
+    """
+
+    def __init__(self, values: Dict[str, str],
+                 renames: Optional[Mapping[str, str]] = None) -> None:
+        self._values = values
+        self._renames = renames or {}
+
+    def _symbol(self, name: str) -> Optional[HirSymbol]:
+        from src.type_mapping import (cpp_literal_payload,
+                                      fortran_literal_text)
+        key = (name or "").lower()
+        text = self._values.get(key)
+        if text is None:
+            declared = self._renames.get(key)
+            if declared:
+                text = self._values.get(declared)
+        if text is None:
+            return None
+        payload = cpp_literal_payload(text)
+        if payload is not None:
+            # Re-spelled as a FORTRAN literal — the reading the constant
+            # evaluator's literal branch performs.  Handing it the C++ text
+            # instead would make it read the escapes as characters and double
+            # every backslash (a table entry is the C++ text a sibling
+            # constant rendered to).
+            init: HirExpr = HirLiteral(value=fortran_literal_text(payload),
+                                       lit_type="CHARACTER")
+        else:
+            init = HirLiteral(value=text, lit_type="INTEGER")
+        return HirSymbol(name=key, cpp_name=key, is_parameter=True,
+                         init_value=init)
+
+    def lookup(self, name: str) -> Optional[HirSymbol]:
+        return self._symbol(name)
+
+    def lookup_global(self, name: str) -> Optional[HirSymbol]:
+        return self._symbol(name)
+
+
 def _resolve_literal(expr: HirLiteral, target_cpp_type: Optional[Any], param_values: Optional[Dict[str, str]],
                      renames: Optional[Mapping[str, str]] = None) -> Optional[str]:
     """Resolve a HirLiteral to its C++ literal text."""
@@ -612,6 +714,10 @@ def _resolve_literal(expr: HirLiteral, target_cpp_type: Optional[Any], param_val
     value = expr.value
     if lit_type == "HOLLERITH":
         return _resolve_hollerith(expr, target_cpp_type)
+    if lit_type == "CHARACTER":
+        # One spelling for the constant text, shared with the ``//`` /
+        # ``CHAR``-family folds below (see ``_char_literal_to_cpp``).
+        return _const_char_literal(expr, param_values, renames)
     if lit_type == "COMPLEX":
         if isinstance(value, (list, tuple)) and len(value) >= 2:
             re_str = resolve_hir_param_expr(value[0], param_values,
@@ -674,6 +780,16 @@ def _resolve_binary(expr: HirBinaryOp, param_values: Optional[Dict[str, str]],
                     flags: Optional[TypeMappingFlags] = None
                     ) -> Optional[str]:
     """Resolve a constant HirBinaryOp to its folded C++ literal."""
+    if (expr.op or "").strip() == "//":
+        # CHARACTER concatenation is the OTHER domain of a constant binary
+        # expression, and the numeric fold below cannot answer it (``//`` is
+        # not in the integer operator set, so this used to fall through to a
+        # None initializer and the whole named constant lost its declaration).
+        # Both operands are evaluated as constant CHARACTER expressions by the
+        # HIR authority — the same one every other constant domain goes
+        # through, so ``'a'//achar(47)`` folds without a text round-trip
+        # through either operand's rendering.
+        return _const_char_literal(expr, param_values, renames)
     if _has_non_constexpr_dep(expr, param_values, renames):
         return None
     v = _binary_value(expr, param_values, target_cpp_type, renames, flags)
@@ -830,6 +946,25 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
         _mv = _model_inquiry_value(name, expr, target_cpp_type, flags)
         if _mv is not None:
             return str(_mv)
+    # The one-character family (CHAR / ACHAR) is the single intrinsic whose
+    # result is a CHARACTER constant this renderer can state.  Its LEN is the
+    # table entry ``intrinsics.CHARACTER_RESULT_INTRINSICS`` fixes at compile
+    # time (an INTEGER entry, keyed on the FORTRAN name), and as a CONSTANT it
+    # has a character's TEXT — the shape a ``//`` operand needs and the shape
+    # this renderer's C++ literal is.  Without this branch the table below
+    # rendered it as the runtime ``static_cast<char>(...)`` call, which is
+    # right for a statement and wrong for a constant: ``'a'//achar(47)``
+    # then had a non-constant operand and the whole named constant folded to
+    # nothing (the caller kept its loud fallback).
+    #
+    # A character this fold cannot state — a code outside the default
+    # character set — FALLS THROUGH to the table's runtime rendering rather
+    # than answering nothing, so such a call keeps the treatment it had.
+    from src.intrinsics import CHARACTER_RESULT_INTRINSICS as _CRI
+    if _CRI.get(name) == 1:
+        folded = _const_char_literal(expr, param_values, renames)
+        if folded is not None:
+            return folded
     # A table entry may carry a ``{w}`` placeholder for a helper whose result
     # or operand kind is the file's DEFAULT kind (the bit family, LEN, NINT,
     # FLOOR, ...).  In a PARAMETER the width is the DECLARATION's, so it is

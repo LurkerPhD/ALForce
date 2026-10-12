@@ -41,6 +41,7 @@ from typing import (AbstractSet, Any, Dict, List, Mapping, Optional, Set,
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.const_expr import eval_kind_constant as _eval_kind_constant
+from src.hir.params import is_parameter_decl
 from src.passes.module_type_snapshots import sync_module_type_snapshots
 from src.hir.nodes import (
     HirDeclaration, HirUnitKind, HirLiteral, HirUnaryOp, HirBinaryOp,
@@ -59,7 +60,7 @@ class CharLenResolutionPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols", "module_vars",
-                          "external_module_use"}
+                          "external_module_use", "module_rename_map"}
     produces: Set[str] = {"hir_units", "global_symbols", "module_vars",
                           "external_module_use"}
 
@@ -216,11 +217,34 @@ class CharLenResolutionPass(Pass):
                 continue
             if not isinstance(stmt, HirDeclaration):
                 continue
+            # A parses-as-assumed length has THREE sources, and the order is
+            # the standard's: only if neither an expression nor a symbol
+            # resolves is the statement's own KIND the fallback.
             if stmt.length_expr is not None:
                 length = self._resolve_expr_length(stmt.length_expr, key, ctx)
             elif stmt.length_name:
                 length = self._resolve_length(
                     stmt.length_name, stmt.length_inquiry, key, ctx)
+            elif is_parameter_decl(stmt) and (stmt.length or 0) < 0:
+                # ``CHARACTER(LEN=*), PARAMETER``: the length is the value's
+                # (F2018 7.4.4.2), and that value may be a constant expression
+                # the AST→HIR bridge could not see whole — it runs before any
+                # symbol table exists, so a value naming a SIBLING constant
+                # arrived unresolved (``p = 'ab'//q`` folded only to a
+                # zero-length placeholder, and the constant then declared a
+                # width-0 object that stores nothing).  Resolving here reads
+                # the SAME value authority the PARAMETER renderers use,
+                # against the populated table, so the length and the value
+                # cannot disagree.
+                #
+                # Per VARIABLE, not per declaration: one declaration may
+                # declare several named constants, and each takes ITS OWN
+                # value's length (``a = 'x', b = 'yyyy'`` is 1 and 4 —
+                # F2018 7.4.4.2 answers per entity).  A declaration-level
+                # length would re-type every sibling to the first one's.
+                if self._resolve_param_value_lengths(stmt, key, ctx):
+                    progress = True
+                continue
             else:
                 continue
             declares_result = any(
@@ -301,6 +325,47 @@ class CharLenResolutionPass(Pass):
         member.length_name = ""  # resolved — clear the marker
         member.length_expr = None  # resolved — clear the marker
         return True, False
+
+    def _resolve_param_value_lengths(self, stmt: HirDeclaration,
+                                     key: Tuple[str, str],
+                                     ctx: PassContext) -> bool:
+        """Give each named constant in *stmt* its own value's LEN.
+
+        F2018 7.4.4.2 answers per named constant, so a declaration declaring
+        several (``character(len=*), parameter :: a = 'x', b = 'yyyy'``) has
+        one length per variable — each is re-typed from ITS OWN value.  True
+        when at least one was resolved.
+
+        The characters come from ``hir.const_expr``'s CHARACTER channel — the
+        same authority the PARAMETER renderers read — so this pass cannot
+        answer a length that disagrees with the value emitted.  The declaring
+        unit's USE-rename aliases and native-module imports are folded in
+        through the same bridge the LEN() inquiry path uses, so a value
+        spelled with an alias resolves exactly as it does there.
+        """
+        from src.hir.const_expr import character_constant_value
+        ext_imports = (ctx.external_module_use or {}).get(key, {})
+        renames = self._renames_for(key, ctx)
+        resolved = False
+        for sym in stmt.variables:
+            value = character_constant_value(
+                self._substitute_external_names(sym.init_value, ext_imports),
+                ctx.global_symbols, renames=renames)
+            if not value:
+                continue
+            self._retype_symbol(sym, len(value), ctx)
+            resolved = True
+        return resolved
+
+    def _renames_for(self, key: Tuple[str, str],
+                     ctx: PassContext) -> Optional[Mapping[str, str]]:
+        """This unit's USE-rename alias map (``{local: declared}``) or None.
+
+        ``ctx.module_rename_map`` is the authority (keyed like the symbol
+        scopes, and declared in this pass's ``requires``); a caller without an
+        entry folds with the historical single-spelling lookup.
+        """
+        return (ctx.module_rename_map or {}).get(key)
 
     def _resolve_expr_length(self, expr: HirExpr, key: Tuple[str, str],
                              ctx: PassContext) -> Optional[int]:

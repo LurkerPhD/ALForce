@@ -587,14 +587,32 @@ def _lower_func_ret_call(stmt: HirAssignment, ctx: LowerContext) -> Optional[Lis
         return None
     if not isinstance(stmt.target, HirVariable):
         return None
-    lhs_name = stmt.target.name.lower()
     from src.lowering.expr_hir import (_call_args_exprs,
                                        _call_keyword_arg_exprs,
                                        _lower_user_call, is_retbuf_name)
+    # The buffer handed to the callee as its hidden result IS the assignment
+    # target, and the callee writes through it — so the argument must name
+    # the very object the TARGET designates in this unit.  That name is the
+    # reference authority's answer (``lower_expr`` → ``_lower_variable``), not
+    # the Fortran spelling: a scalar result is the prologue's ``_ret_<unit>_``
+    # view (no declaration creates the result name —
+    # gap_char_func_result_name_in_body), and an ordinary name carries its
+    # declared ``cpp_name`` (``loc`` → ``loc_`` —
+    # gap_char_func_result_name_in_body_variant).  Synthesizing the identifier
+    # from the HIR name gave the reference path and the write path two
+    # different spellings of one object.
+    #
+    # A designator that does not lower to a plain name (an OPTIONAL dummy's
+    # inline deref) cannot be passed as a buffer by EITHER spelling: it keeps
+    # the historical one, so its own — separate, pre-existing — diagnostic is
+    # unchanged rather than silently replaced by a compile-clean copy.
+    tgt = lower_expr(stmt.target, ctx)
+    target_name = (tgt.name if isinstance(tgt, CppVariableRef)
+                   else stmt.target.name.lower())
     call_expr = _lower_user_call(
         callee, _call_args_exprs(
             _call_keyword_arg_exprs(stmt.value, ctx)), ctx,
-        ret_target_name=lhs_name)
+        ret_target_name=target_name)
     if isinstance(call_expr, CppVariableRef) \
             and is_retbuf_name(call_expr.name):
         # Array-valued function whose element type does not match the LHS:
@@ -602,7 +620,7 @@ def _lower_func_ret_call(stmt: HirAssignment, ctx: LowerContext) -> Optional[Lis
         # declaration + call before this statement); copy it into the LHS
         # with Fortran's whole-array value-conversion semantics.
         return [CppExprStmt(expr_obj=CppBinaryOp(
-            left=CppVariableRef(name=lhs_name), op=" = ", right=call_expr))]
+            left=CppVariableRef(name=target_name), op=" = ", right=call_expr))]
     return [CppExprStmt(expr_obj=call_expr)]
 
 

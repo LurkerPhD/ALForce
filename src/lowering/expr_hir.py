@@ -4671,9 +4671,19 @@ def _collect_hidden_char_len(ea: Any, abi: Any, char_len: int,
                         name=char_array_elem_len_fn_name(),
                         args=[arg_expr]))
                 else:
-                    hidden_len_args.append(CppLiteral(value="0"))
-            else:
-                hidden_len_args.append(CppLiteral(value="0"))
+                    # A CHARACTER actual whose width is a RUNTIME fact and
+                    # whose object is not this unit's dummy (an assumed-length
+                    # result variable's view, a local ``fstring_dyn``, ...):
+                    # the object itself knows its length, and the callee binds
+                    # its assumed-length dummy from this slot — a literal 0
+                    # made it a zero-width string out of correct bytes
+                    # (measured: the function's own result read back as empty).
+                    # ``.size()`` is the answer the STATEMENT form of the same
+                    # call already passes for the same actual
+                    # (``abi/call_lowering._wrap_char_star``), so the two call
+                    # forms cannot disagree on the slot's value.
+                    hidden_len_args.append(CppMethodCall(
+                        target=arg_expr, method="size", args=[]))
         else:
             hidden_len_args.append(CppLiteral(value="0"))
     elif not callee_info and abi == "char_star":

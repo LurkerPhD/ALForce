@@ -184,6 +184,52 @@ struct _is_comparable_elem<
 template<typename T>
 constexpr bool _is_comparable_elem_v = _is_comparable_elem<T>::value;
 
+// ── Trait: a SCALAR an array of T may be compared against ───────────────
+// The CHARACTER twin of the trait above, and the reason it has to exist: a
+// Fortran comparison is between VALUES, and the two sides need not have the
+// same C++ type — ``str(i:i) == valid_chars`` compares one CHARACTER (a
+// substring) with an array of CHARACTER(1) elements.  The scalar side is not
+// arithmetic and is not ``T`` itself, so every arithmetic-gated scalar
+// overload refused it and the expression had no candidate at all.
+//
+// The question asked is the same one asked of two elements — is ``==``
+// well-formed for this pair — so there is one rule for array-vs-array and
+// array-vs-scalar rather than a list of scalar types to extend.
+template<typename S, typename T, typename = void>
+struct _is_comparable_scalar : std::false_type {};
+template<typename S, typename T>
+struct _is_comparable_scalar<S, T, std::void_t<decltype(
+    std::declval<const T&>() == std::declval<const S&>())>>
+    : std::true_type {};
+template<typename S, typename T>
+constexpr bool _is_comparable_scalar_v = _is_comparable_scalar<S, T>::value;
+
+// The materialized element type of an array OPERAND — ``arr<T,N>``'s own
+// ``T``, or the value_type of whatever ``to_arr()`` hands back for a view or
+// a native descriptor.  Asking a scalar question about an array operand means
+// asking it about this type, and going through ``to_arr()`` is the one
+// materialization hook the comparison operators themselves use.
+template<typename A>
+using _to_arr_elem_t = typename std::decay_t<
+    decltype(std::declval<A>().to_arr())>::value_type;
+
+// ── The rule, in one place: may this SCALAR compare against that element ──
+// Fortran compares VALUES, so an operand pair is legal whenever the relation
+// is defined for it — arithmetic scalars by construction, and any other
+// scalar for which ``==`` is well-formed against the element (CHARACTER:
+// a substring, an ``fstring``, an element read out of another array).
+// An ARRAY operand is excluded because it has its own overload family, so
+// exactly one candidate remains per expression; that exclusion is
+// load-bearing, not defensive — without it ``arr == fstrs_view`` is
+// AMBIGUOUS between the two families (measured on
+// gap_array_function_char_result_extent).
+//
+// Every scalar-comparison overload below reads this ONE predicate, so the
+// element set compared cannot depend on which family's macro was expanded.
+template<typename S, typename T>
+constexpr bool _cmp_scalar_ok_v = std::is_arithmetic_v<S> ||
+    (!_has_to_arr<std::decay_t<S>>::value && _is_comparable_scalar_v<S, T>);
+
 // ── Multi-dim slice contiguity (column-major) ──
 // A section is a contiguous run of the backing store iff its elements
 // in Fortran (column-major) order occupy a consecutive block: the flat
@@ -2923,6 +2969,35 @@ F2C_ARR_EW_CMP_SCALAR(==)
 F2C_ARR_EW_CMP_SCALAR(!=)
 #undef F2C_ARR_EW_CMP_SCALAR
 
+// Scalar EQUALITY over any array operand, for comparable — not merely
+// arithmetic — scalars.  The same widening the arr-only family further down
+// needs, applied at the family that covers every other array operand: a
+// native assumed-shape dummy (``f2c::fortran_array``) of CHARACTER(1)
+// compared with one CHARACTER — ``any(c == v)`` on a ``character(len=1) ::
+// v(:)`` dummy — had no candidate for the same reason, and the two families
+// must agree on the element set they compare or the SHAPE of the operand
+// would decide whether the expression is legal.
+//
+// The gate is ``_cmp_scalar_ok_v`` — the one rule, applied to the
+// MATERIALIZED element type — and ``arr<T,N> OP s`` then resolves to the
+// arr-only overload below, which reads the same predicate.
+#define F2C_ARR_EW_EQ_CMP_SCALAR(OP)                                          \
+    template<typename A, typename S,                                          \
+             std::enable_if_t<_has_to_arr<A>::value                           \
+                              && !_is_arrs_section_v<std::decay_t<A>>         \
+                              && _cmp_scalar_ok_v<S, _to_arr_elem_t<A>>,      \
+                              int> = 0>                                       \
+    inline auto operator OP(const A& a, S s) { return a.to_arr() OP s; }      \
+    template<typename A, typename S,                                          \
+             std::enable_if_t<_has_to_arr<A>::value                           \
+                              && !_is_arrs_section_v<std::decay_t<A>>         \
+                              && _cmp_scalar_ok_v<S, _to_arr_elem_t<A>>,      \
+                              int> = 0>                                       \
+    inline auto operator OP(S s, const A& a) { return s OP a.to_arr(); }
+F2C_ARR_EW_EQ_CMP_SCALAR(==)
+F2C_ARR_EW_EQ_CMP_SCALAR(!=)
+#undef F2C_ARR_EW_EQ_CMP_SCALAR
+
 // ── Binary operators for arr<T,N> (return new owning arr) ────
 // Plain element loops.  An operand may be an owning arr or a view; both expose
 // the same data()/capacity(), so one loop serves both — which is what the
@@ -3068,6 +3143,49 @@ F2C_ARR_CMP_SCALAR_OP(<=)
 F2C_ARR_CMP_SCALAR_OP(==)
 F2C_ARR_CMP_SCALAR_OP(!=)
 #undef F2C_ARR_CMP_SCALAR_OP
+
+// Scalar EQUALITY for comparable — not merely arithmetic — elements.
+//
+// The block above is gated on ``std::is_arithmetic_v<S>``, which is right for
+// the RELATIONAL four (an ordering is a numeric property) and wrong for the
+// equality pair: Fortran defines ``==``/``!=`` for any pair of comparable
+// values (F2018 10.1.5.2.2), CHARACTER included, and the array-vs-array
+// equality above already says so through ``_is_comparable_elem_v``.  The
+// scalar side was left behind on the arithmetic gate, so an array of
+// CHARACTER(1) compared with one CHARACTER — ``str(i:i) == valid_chars``,
+// whose left operand is a substring and whose right is the array — had no
+// candidate at all.
+//
+// The gate is ``_cmp_scalar_ok_v`` — the ONE rule, shared with the
+// to_arr() family above — restricted to its non-arithmetic half, because an
+// arithmetic scalar keeps the block above (which converts through
+// ``static_cast<T>`` and so also serves COMPLEX elements a bare comparison
+// would not).  One candidate remains per expression; the element is
+// compared against the scalar as it stands, the same way two elements
+// compare against each other (there is no conversion to ``T``, and none is
+// needed).
+#define F2C_ARR_EQ_CMP_SCALAR_OP(OP)                                          \
+    template<typename T, int N, typename S,                                   \
+             std::enable_if_t<_cmp_scalar_ok_v<S, T>                          \
+                              && !std::is_arithmetic_v<S>, int> = 0>          \
+    inline arr<f2c_l4, N> operator OP(const arr<T,N>& a, S s) {               \
+        arr<f2c_l4, N> r(a.dims());                                           \
+        const int n = a.capacity();                                           \
+        const T* __restrict ap = a.data();                                    \
+        f2c_l4* __restrict rp = r.data();                                     \
+        for (int i = 0; i < n; ++i)                                           \
+            rp[i] = f2c_l4((ap[i] OP s) ? F2C_LOGICAL_TRUE_4 : 0);            \
+        return r;                                                             \
+    }                                                                         \
+    template<typename T, int N, typename S,                                   \
+             std::enable_if_t<_cmp_scalar_ok_v<S, T>                          \
+                              && !std::is_arithmetic_v<S>, int> = 0>          \
+    inline arr<f2c_l4, N> operator OP(S s, const arr<T,N>& a) {               \
+        return a OP s;                                                        \
+    }
+F2C_ARR_EQ_CMP_SCALAR_OP(==)
+F2C_ARR_EQ_CMP_SCALAR_OP(!=)
+#undef F2C_ARR_EQ_CMP_SCALAR_OP
 
 // Scalar on the left is the same comparison with the operands swapped, which
 // is why `s > a` is `a < s`: swapping the operands swaps the relation.

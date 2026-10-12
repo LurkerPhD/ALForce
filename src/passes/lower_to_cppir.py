@@ -2304,6 +2304,14 @@ class LowerToCppIRPass(Pass):
         a compile-time static list and the caller falls back to the
         existing no-static-init path.
 
+        The iteration (which values the DO walks, step sign included) is the
+        shared rule in ``src/param_expr.implied_do_values`` — the same one the
+        PARAMETER-array fold asks — so the two constant consumers cannot
+        disagree about what an implied-DO denotes.  Only the ELEMENT TEXT is
+        rendered here, and through the lowering authority (``expr_to_str``),
+        because a module-global init value is a C++ expression while a
+        PARAMETER initializer is not.
+
         The start/end/step may themselves be constant expressions over
         named constants (``(/0, I=0, N-1)/)`` with N a USE-imported module
         PARAMETER): they fold through the shared constant-expression
@@ -2325,38 +2333,13 @@ class LowerToCppIRPass(Pass):
         (gap_implied_do_int_array_init).
         """
         from src.hir.nodes import HirLiteral
-        from src.param_expr import resolve_hir_param_expr
+        from src.param_expr import implied_do_values
 
-        def _const_int(expr: Any) -> Optional[int]:
-            v = getattr(expr, 'value', None)
-            if isinstance(v, int):
-                return v
-            rendered = resolve_hir_param_expr(expr, param_values)
-            if rendered is None:
-                return None
-            try:
-                return int(str(rendered))
-            except (TypeError, ValueError):
-                return None
-
-        start = _const_int(ido.start)
-        end = _const_int(ido.end)
-        if start is None or end is None:
-            return None
-        # The guarded read goes through a local so ``step`` itself is a plain
-        # ``int`` (assigned only constant values): ``_const_int`` returns None
-        # for a non-constant step, which is the same bail-out as a
-        # non-constant start/end above.
-        step = 1
-        if ido.step is not None:
-            _step = _const_int(ido.step)
-            if _step is None:
-                return None
-            step = _step
-        if step == 0:
+        _values = implied_do_values(ido, param_values)
+        if _values is None:
             return None
         out = []
-        for _i in range(start, end + (1 if step > 0 else -1), step):
+        for _i in _values:
             for b in ido.body:
                 if isinstance(b, HirLiteral):
                     rendered = expr_to_str(b, lctx)

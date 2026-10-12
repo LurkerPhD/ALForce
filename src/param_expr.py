@@ -53,7 +53,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 from src.hir.nodes import (
     HirLiteral, HirSymbol, HirVariable, HirBinaryOp, HirUnaryOp,
-    HirFunctionCall, HirArrayConstructor, HirExpr, HirCallArg,
+    HirFunctionCall, HirArrayConstructor, HirImpliedDo, HirExpr, HirCallArg,
 )
 from src.intrinsics import FORTRAN_INTRINSIC_TO_C
 from src.type_mapping import (TypeMappingFlags, literal_to_cpp,
@@ -562,15 +562,23 @@ def _resolve_array_constructor(expr: HirArrayConstructor, param_values: Optional
 
     A PARAMETER array is a compile-time named constant with no link-time
     symbol; it materializes as a file-scope constant array whose initializer
-    renders as ``{e1, e2, ...}`` (one element per constructor element).
-    Every element must itself be a renderable constant — a single
-    non-constant element (e.g. an implied-DO or a runtime variable) returns
-    ``None`` so the caller keeps its loud fallback instead of emitting a
-    wrong constant.  An element may be a structure constructor
-    (``t(1)``), so *struct_types* is threaded down like everywhere else.
+    renders as ``{e1, e2, ...}`` (one element per constructor value).
+    Every value must itself be a renderable constant — a single non-constant
+    value returns ``None`` so the caller keeps its loud fallback instead of
+    emitting a wrong constant.  A value may be a structure constructor
+    (``t(1)``), so *struct_types* is threaded down like everywhere else, and
+    it may be an ac-implied-do (``(achar(i), i=48,57)``, F2018 R772), which
+    denotes the SEQUENCE of values its body produces rather than one value.
     """
-    parts = []
+    parts: List[str] = []
     for elem in expr.elements:
+        if isinstance(elem, HirImpliedDo):
+            sub = _implied_do_elements(elem, param_values,
+                                       struct_types, renames, flags)
+            if sub is None:
+                return None
+            parts.extend(sub)
+            continue
         s = resolve_hir_param_expr(elem, param_values,
                                    struct_types=struct_types, renames=renames,
                                    flags=flags)
@@ -578,6 +586,126 @@ def _resolve_array_constructor(expr: HirArrayConstructor, param_values: Optional
             return None
         parts.append(s)
     return "{" + ", ".join(parts) + "}"
+
+
+def implied_do_values(node: HirImpliedDo,
+                      param_values: Optional[Dict[str, str]],
+                      renames: Optional[Mapping[str, str]] = None,
+                      flags: Optional[TypeMappingFlags] = None
+                      ) -> Optional[List[int]]:
+    """The successive do-variable values of an ac-implied-do, or ``None``.
+
+    THE authority for "which values does this implied-DO iterate", shared by
+    every consumer that has to produce compile-time values from the construct
+    — the PARAMETER-array fold in this module and the module-global
+    initializer fold in ``passes/lower_to_cppir`` (which renders its own
+    element text but must iterate the same values, or the same constructor
+    would hold different values depending only on what it initializes).
+
+    The rule is the standard's own DO iteration (F2018 11.1.7.4.1): the
+    values ``v = m1, m1 + m2, ...`` while ``v`` has not passed ``m3`` IN THE
+    STRIDE'S DIRECTION.  That is why a descending ``(i, i=3,1,-1)`` yields
+    three values and not the zero a Python ``range(start, end + 1, step)``
+    would give; ``src/runtime/f2c_implied_do.h::for_each`` (the generated
+    code's own generator) walks exactly the same condition at run time.
+
+    ``None`` — never a truncated list — for a non-integer bound, a zero
+    stride, or a missing do-variable: the construct is not a compile-time
+    quantity then, and every caller keeps its loud fallback rather than
+    emitting a short or partly-folded value list.
+    """
+    if not node.var:
+        return None
+    start = _int_constant(node.start, param_values, renames, flags)
+    end = _int_constant(node.end, param_values, renames, flags)
+    # An omitted stride is 1 (F2018 R819: ``[step = ]`` optional).
+    step = 1 if node.step is None else \
+        _int_constant(node.step, param_values, renames, flags)
+    if start is None or end is None or step is None or step == 0:
+        return None
+    out: List[int] = []
+    v = start
+    while (v <= end) if step > 0 else (v >= end):
+        out.append(v)
+        v += step
+    return out
+
+
+def _implied_do_elements(node: HirImpliedDo,
+                         param_values: Optional[Dict[str, str]],
+                         struct_types: Optional[Dict[str, list]] = None,
+                         renames: Optional[Mapping[str, str]] = None,
+                         flags: Optional[TypeMappingFlags] = None
+                         ) -> Optional[List[str]]:
+    """The rendered values an ac-implied-do denotes, or ``None``.
+
+    An ac-implied-do is a GENERATOR, not a value: ``(achar(i), i=48,57)``
+    denotes the ten characters its body produces, and a constructor's element
+    count is the SUM over its values (F2018 7.8: an array constructor's
+    elements are the values, each ac-implied-do contributing the values of
+    its body for each iteration of its DO).  This is the constant-expression
+    half of that rule — the same expansion ``src/lowering/expr_hir`` emits as
+    a runtime ``f2c::ido`` for a statement context, except that a named
+    constant must carry a VALUE, so the values are produced here and rendered
+    as the initializer's element list.  WHICH values the DO iterates is not
+    decided here: ``implied_do_values`` owns that rule.
+
+    The do-variable is bound in a COPY of the constant table for the duration
+    of the construct (F2018 19.4(6): its scope is the construct).  Two
+    consequences are load-bearing and are what the discriminating variant
+    asserts: sibling values of one constructor may reuse the name with
+    different ranges, and the unit's own variable of that name — the fold's
+    table is shared with the whole unit's constant fold — is left untouched
+    (the copy is never written back).
+
+    Returns ``None`` for anything the fold cannot state exactly: an
+    iteration ``implied_do_values`` refuses, a body value that is not itself
+    a constant, or an unrenderable nested construct.  The caller then keeps
+    its loud fallback rather than emitting a short or partly-folded constant.
+    """
+    values = implied_do_values(node, param_values, renames, flags)
+    if values is None:
+        return None
+    out: List[str] = []
+    for v in values:
+        # The construct's own binding, layered over the unit's table so a
+        # bound or a body value may name an enclosing construct's variable
+        # (a nested implied-do) as well as any named constant.
+        inner: Dict[str, str] = dict(param_values or {})
+        inner[node.var] = str(v)
+        for item in node.body:
+            if item is None:
+                return None
+            if isinstance(item, HirImpliedDo):
+                sub = _implied_do_elements(item, inner, struct_types, renames,
+                                           flags)
+                if sub is None:
+                    return None
+                out.extend(sub)
+                continue
+            s = resolve_hir_param_expr(item, inner,
+                                       struct_types=struct_types,
+                                       renames=renames, flags=flags)
+            if s is None:
+                return None
+            out.append(s)
+    return out
+
+
+def _int_constant(expr: Optional[HirExpr],
+                  param_values: Optional[Dict[str, str]],
+                  renames: Optional[Mapping[str, str]] = None,
+                  flags: Optional[TypeMappingFlags] = None
+                  ) -> Optional[int]:
+    """The INTEGER value of a constant expression, or ``None``.
+
+    A DO bound is a scalar-INTEGER constant expression (F2018 R819), so a
+    value that is not an integer — a REAL bound, or one this fold cannot
+    state — answers ``None`` and the caller refuses the whole constant rather
+    than truncating a bound the source never asked to truncate.
+    """
+    v = _value_of(expr, param_values, None, renames, flags)
+    return v if isinstance(v, int) else None
 
 
 def _complex_type_name(target_cpp_type: Optional[Any]) -> Optional[str]:

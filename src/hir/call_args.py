@@ -123,24 +123,69 @@ def binding_dummy_lists(via: Any, index: int,
     own target (``called_via``), so the written actuals line up with the
     dummies AFTER the passed-object one (F2018 R447 — the callee's first
     dummy unless ``NOPASS`` says otherwise).  A GENERIC binding names several
-    specifics and which one runs is decided by the arguments; at THIS
-    question — is the actual a procedure — every candidate declaring a
-    procedure dummy there is evidence that it is, and two of them cannot
-    disagree: specifics of one generic may not be distinguishable by their
-    actuals (F2018 15.5.2.4), so at most one can ever be the right one.  The
-    real dispatch still happens in the matcher.
+    specifics and which one runs is decided by the arguments (F2018 15.5.2.4);
+    until that dispatch has happened this returns one entry per specific, and
+    the actuals' TYPES are then what decides — the matcher's question.
+
+    Once the reference IS dispatched, however, exactly one specific runs and
+    the association question must be asked of THAT procedure's dummies alone.
+    ``via.bound_target`` (``hir.bindings``) is that answer — the one
+    ExprTypeResolutionPass records on the designator (``_resolve_designator``)
+    and the one the lowering emits from — so a reference that has one
+    contributes a SINGLE candidate list.  Evidence from the siblings would be
+    wrong evidence: a specific's ``procedure(iface)`` dummy at this position
+    says nothing about an actual that binds to another specific's INTEGER
+    dummy, and reading the merged list as "the dummies of this call" made every
+    ordinary scalar actual of such a call look like a code address
+    (``gap_generic_sibling_proc_dummy_scalar_actual``).
+
+    ``bound_target`` is recorded while the designator is resolved, which is
+    after the unit's PRE-typing consumers have run — the retraction of implicit
+    locals (``ExprTypeResolutionPass._drop_procedure_actuals``) happens on the
+    whole unit first, so it still sees the undecided candidate set here.  That
+    is the honest state of the question at that point, not a claim that the
+    dispatch is known everywhere.
+
+    ``member`` names a binding of the object's OWN type, so only the binding
+    that name resolves to contributes its dummies — a same-named binding of an
+    unrelated type must not adopt a procedure name this reference's dispatch
+    produced, and the ``reachable`` list below is what says so.
+
+    Two specifics of one generic are distinguishable by their actuals — that
+    is what makes a generic a generic — so "two of them cannot disagree" is
+    false in exactly the case that matters: one declaring a procedure dummy
+    where another declares a value dummy.  The list is a candidate SET only
+    while the dispatch is still open.
     """
     member = (getattr(via, 'member', '') or '').lower()
     if not member:
         return []
+    dispatched = (getattr(via, 'bound_target', '') or '').lower()
     dummies: List[Optional[Any]] = []
     for _sname, table in (struct_bindings or {}).items():
         binding = table.get(member)
         if binding is None:
             continue
-        targets = ([binding.target] if getattr(binding, 'target', '')
-                   else list(getattr(binding, 'generics', None) or []))
-        for name in targets:
+        # The procedures this binding reaches, in PROCEDURE spelling: a
+        # generic lists its specifics by BINDING name (F2018 R751, they differ
+        # whenever the binding is renamed with ``=>``), and the procedure is
+        # the one each specific binding is bound to — which is the key
+        # ``callee_signatures`` is held under.
+        if getattr(binding, 'target', ''):
+            reachable = [binding.target]
+        else:
+            reachable = [getattr(table.get(g), 'target', '') or ''
+                         for g in (getattr(binding, 'generics', None) or [])]
+        reachable = [n for n in reachable if n]
+        if dispatched:
+            # The dispatched procedure must be one THIS binding reaches — the
+            # member name alone does not identify the type, and a same-named
+            # binding of an unrelated type must not adopt this reference's
+            # target.
+            if dispatched not in [n.lower() for n in reachable]:
+                continue
+            reachable = [dispatched]
+        for name in reachable:
             sig = (callee_signatures or {}).get(name)
             if not sig:
                 continue

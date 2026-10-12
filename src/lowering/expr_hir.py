@@ -120,7 +120,6 @@ class LowerContext:
     # must be told which (see ``is_array_result_var``).
     array_result_var: str = ""
     entry_names: Set[str] = field(default_factory=set)  # ENTRY point names
-    optional_params: Set[str] = field(default_factory=set)  # OPTIONAL param names
     unit_param_names: Set[str] = field(default_factory=set)  # current unit's OWN signature params
 
     # ── Global knowledge ──
@@ -346,6 +345,59 @@ def _is_unit_param(name: str, ctx: LowerContext) -> bool:
     symbol attribute, not a sidecar set).
     """
     return ctx.global_symbols.is_dummy_param(name)
+
+
+def _is_optional_dummy(name: str, ctx: LowerContext) -> bool:
+    """Whether *name* denotes an OPTIONAL dummy (F2018 8.5.18) resolved HERE.
+
+    Ask the two authorities that actually hold the answer, in order:
+
+    1. **This unit's own signature** — ``ctx.current_hu``'s ``HirParam`` list
+       (its own dummies and its ENTRY points' dummies).  This is the same
+       authority the ABI signature is built from (``unit_hir``), so the
+       prologue's decision to SKIP the dereference of an OPTIONAL dummy and
+       the body's decision to inline it can never disagree.  It has to be
+       asked HERE rather than through the scoped table's own-scope lookup:
+       the table keys a unit by NAME, so two same-named CONTAINS children of
+       one file share one scope dict (``enter_scope``), and a child that does
+       NOT declare the name reads its same-named sibling's declaration — the
+       ``_declared_param_attr`` / ``_unit_declared_cpp_type`` limitation,
+       measured here as ``work(y)`` under one host and ``work()`` with a
+       LOCAL ``y`` under another: answering from the shared scope emitted
+       ``(*static_cast<f2c_i4*>(_p_y))`` inside the child that has no
+       ``_p_y`` at all.
+
+    2. **Host association** (F2018 19.5.4), walked BY HOST KEY
+       (``host_chain`` + ``lookup_in_key``) — the identity-keyed lookups, so
+       each host's OWN scope answers and a sibling's merged-in declaration
+       cannot.  This is the case the fix exists for: an internal subprogram
+       naming its host's OPTIONAL dummy denotes the host's dummy, which is
+       the one shape with NO named object in the host body (every use of it
+       is inlined as ``present_(_p_x)`` / ``*static_cast<T*>(_p_x)``), so the
+       child's bare reference named nothing at all
+       ('max_str_len' was not declared in this scope; did you mean
+       '_p_max_str_len'? — 35 errors, json_value_module.F90;
+       gap_optional_host_dummy_in_contains).
+
+       The first host that declares the name decides (an inner declaration
+       shadows an outer one); an OPTIONAL dummy is only ever declared in a
+       unit's own scope, so the global scope is never consulted.
+    """
+    hu = ctx.current_hu
+    if hu is not None:
+        low = name.lower()
+        own = list(getattr(hu, 'params', []) or [])
+        own += [p for e in (getattr(hu, 'entries', []) or [])
+                for p in (getattr(e, 'params', []) or [])]
+        for hp in own:
+            if (hp.name or "").lower() == low:
+                return bool(hp.is_optional)
+    gs = ctx.global_symbols
+    for host_key in gs.host_chain(ctx.unit_name):
+        sym = gs.lookup_in_key(host_key, name)
+        if sym is not None:
+            return bool(sym.is_dummy and sym.is_optional)
+    return False
 
 
 # The kind-less conversions whose runtime overload is NOT enough on its own —
@@ -1513,8 +1565,10 @@ def _lower_variable(expr: HirVariable, ctx: LowerContext) -> CppExpression:
 
     # OPTIONAL param reference: emit inline dereference from void* pointer.
     # These params were NOT dereferenced in the function prologue (to avoid
-    # crashing on nullptr), so we generate the cast at each use site.
-    if name in ctx.optional_params:
+    # crashing on nullptr), so we generate the cast at each use site.  The
+    # predicate is the scoped symbol table's, so a CONTAINS child that names
+    # its HOST's OPTIONAL dummy takes the same path (host association).
+    if _is_optional_dummy(name, ctx):
         return _lower_optional_param_ref(name, ctx)
 
     # Map function name to mangled return variable
@@ -3931,7 +3985,7 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
             # ``raw_args`` holds unwrapped expressions (see _call_args_exprs);
             # a missing one has no name to test for PRESENT.
             a_name = a.name.lower() if isinstance(a, _HirVar) else None
-            if a_name and a_name in ctx.optional_params:
+            if a_name and _is_optional_dummy(a_name, ctx):
                 # Use void* pointer name (_p_<name>) directly
                 from src.abi.calling import param_void_ptr_name as _pvn
                 from src.abi.mangle import safe_ident as _si

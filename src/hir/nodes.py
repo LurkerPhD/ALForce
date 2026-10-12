@@ -118,6 +118,17 @@ class HirSymbol:
     dimensions: List[HirDim] = field(default_factory=list)
     # ── Role ──
     is_dummy: bool = False               # dummy parameter of a program unit
+    # OPTIONAL dummy (F2018 8.5.18): the actual argument may be omitted, so
+    # the ABI slot may be nullptr.  Recorded as a SYMBOL attribute beside
+    # ``is_dummy`` — and not reconstructed from a unit's ``HirParam`` list by
+    # each reader — because the question is asked about a name RESOLVED by
+    # host association: an internal (CONTAINS) subprogram that names its
+    # HOST's OPTIONAL dummy denotes the host's dummy (F2018 19.5.4), whose
+    # ``_p_<name>`` ABI slot is the only thing the child's reference can be
+    # lowered to.  Host lookup is BY SCOPE KEY (``host_chain`` /
+    # ``lookup_in_key``), never by name: two same-named children of one file
+    # would otherwise read whichever of them accumulated the name first.
+    is_optional: bool = False            # OPTIONAL attribute on a dummy
     # ── Usage in the owning unit's scope ──
     # How this name is used inside its own program unit.  The unit's scope is
     # the semantic authority for "is this name a variable or a procedure":

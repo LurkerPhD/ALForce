@@ -191,6 +191,38 @@ class SymbolCollectorPass(Pass):
 
     # ── HIR-based unit collection ───────────────────────────
 
+    def _register_dummy(self, name: str, is_optional: bool) -> None:
+        """Register a unit's dummy in the current unit's scope.
+
+        The dummy's role (``is_dummy``) and its OPTIONAL attribute
+        (F2018 8.5.18) both come from the unit's own ``HirParam`` — the same
+        authority the ABI signature is built from (``unit_hir``), so the
+        signature's choice to skip the prologue dereference of an OPTIONAL
+        dummy and the body's choice to inline that dereference at each use
+        can never disagree about which dummies they are.
+
+        Recording OPTIONAL here, as a symbol attribute, is what makes it
+        answerable for a name resolved by host association: an internal
+        (CONTAINS) subprogram that names its host's OPTIONAL dummy denotes
+        the host's dummy (F2018 19.5.4), and the host's ``_p_<name>`` slot is
+        what the child's reference must be lowered to
+        (``lowering.expr_hir._is_optional_dummy``, which reads the host's own
+        scope by KEY — ``host_chain`` / ``lookup_in_key``).
+        gap_optional_host_dummy_in_contains: such a dummy has NO named object
+        in the host body — every use of it is inlined as
+        ``present_(_p_<name>)`` / ``*static_cast<T*>(_p_<name>)`` — so the
+        child's bare reference named nothing at all.
+
+        An existing symbol is left alone, exactly as before: two units of one
+        file that carry the same name share one scope (``enter_scope``), and
+        a later unit's declarations must not replace the earlier unit's
+        symbol.
+        """
+        if self._symbols.lookup_current(name) is None:
+            self._symbols.declare_current(name, HirSymbol(
+                name=name, cpp_name=name, is_dummy=True,
+                is_optional=is_optional))
+
     def _register_subroutine_symbols(self, hu: HirUnit, uname: str) -> None:
         """Register a SUBROUTINE unit name, its dummies and ENTRY points."""
         _glob = self._symbols.lookup_global(uname)
@@ -216,19 +248,14 @@ class SymbolCollectorPass(Pass):
                 _glob.is_elemental = True
         for p in hu.params:
             if p.name and not p.is_alternate_return:
-                plow = p.name.lower()
-                if self._symbols.lookup_current(plow) is None:
-                    self._symbols.declare_current(plow, HirSymbol(name=plow, cpp_name=plow, is_dummy=True))
+                self._register_dummy(p.name.lower(), bool(p.is_optional))
         for entry in hu.entries:
             ename = entry.name.lower()
             if ename:
                 self._symbols.declare_global(ename, HirSymbol(name=ename, cpp_name=emit_abi_func_name(ename), is_procedure=True))
             for ep in entry.params:
                 if ep.name and not ep.is_alternate_return:
-                    eplow = ep.name.lower()
-                    if self._symbols.lookup_current(eplow) is None:
-                        self._symbols.declare_current(
-                            eplow, HirSymbol(name=eplow, cpp_name=eplow, is_dummy=True))
+                    self._register_dummy(ep.name.lower(), bool(ep.is_optional))
 
     def _register_function_symbols(self, hu: HirUnit, uname: str) -> None:
         """Register a FUNCTION unit name, its dummies and ENTRY points."""
@@ -255,9 +282,7 @@ class SymbolCollectorPass(Pass):
                 _glob.is_elemental = True
         for p in hu.params:
             if p.name and not p.is_alternate_return:
-                plow = p.name.lower()
-                if self._symbols.lookup_current(plow) is None:
-                    self._symbols.declare_current(plow, HirSymbol(name=plow, cpp_name=plow, is_dummy=True))
+                self._register_dummy(p.name.lower(), bool(p.is_optional))
         for entry in hu.entries:
             ename = entry.name.lower()
             if ename and self._symbols.lookup_global(ename) is None:
@@ -269,10 +294,7 @@ class SymbolCollectorPass(Pass):
                 ))
             for ep in entry.params:
                 if ep.name and not ep.is_alternate_return:
-                    eplow = ep.name.lower()
-                    if self._symbols.lookup_current(eplow) is None:
-                        self._symbols.declare_current(
-                            eplow, HirSymbol(name=eplow, cpp_name=eplow, is_dummy=True))
+                    self._register_dummy(ep.name.lower(), bool(ep.is_optional))
 
     def _register_unit_symbols(self, hu: HirUnit, uname: str) -> None:
         """Register the unit name, dummy params and ENTRY points as symbols."""

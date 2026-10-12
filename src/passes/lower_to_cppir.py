@@ -131,6 +131,28 @@ def _param_values_for_unit(ctx: PassContext, hu: Any,
     return dict((ctx.param_values_by_unit or {}).get((fid, unit_low), {}) or {})
 
 
+def _param_values_in_scope(ctx: PassContext, unit_low: str, file_id: str,
+                           symbols: Any) -> Dict[str, str]:
+    """``_param_values_for_unit``, extended over HOST ASSOCIATION.
+
+    A CONTAINS child sees every named constant its host declares — and its
+    host's host, up to the module — so the constant table a unit's body folds
+    against is the chain, not its own bucket alone.  The chain comes from the
+    symbol table (``host_chain``, the single authority for host-association
+    identity), never from a walk of the HIR's ``contains`` lists (AGENTS.md
+    rule #8): that walk cannot tell two same-named hosts apart.
+
+    Resolution is INNERMOST FIRST, so a child's own declaration of a name
+    hides the host's, exactly as the symbol table resolves the name itself.
+    """
+    by_unit = getattr(ctx, 'param_values_by_unit', None) or {}
+    out: Dict[str, str] = {}
+    for key in [(file_id, unit_low)] + list(symbols.host_chain(unit_low)):
+        for k, v in (by_unit.get(key) or {}).items():
+            out.setdefault(k, v)
+    return out
+
+
 def _all_param_values(ctx: PassContext) -> Dict[str, str]:
     """Every PARAMETER name → value known to this conversion.
 
@@ -857,6 +879,8 @@ class LowerToCppIRPass(Pass):
             has_alt_return=getattr(self, '_current_has_alt_return', False),
             equiv_groups=self._current_unit_equiv_groups(ctx_pass),
             param_globals=ctx_pass.param_globals or [],
+            param_values=_param_values_in_scope(ctx_pass, cur_unit, cur_file_id,
+                                                self._global_symbols),
             assigned_targets=assigned_targets,
             assign_label_codes=assign_label_codes,
             struct_types=_struct_type_map(ctx_pass.struct_defs),

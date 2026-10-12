@@ -163,6 +163,17 @@ class LowerContext:
     # ``_array_ret_dims` / ``array_layout(name_resolver=...)``.
     array_result_dims: Dict[str, list] = field(default_factory=dict)
     param_globals: List[tuple] = field(default_factory=list)  # (name, cpp_type, init_str, source_file, cpp_name)
+    # The CURRENT unit's own PARAMETER name → rendered C++ constant, i.e. the
+    # program-unit-scope companion of ``param_globals``
+    # (``ctx.param_values_by_unit`` sliced for this unit, host scope included
+    # the way ``global_symbols`` resolves).  A named constant is a compile-time
+    # VALUE (F2018 19.3.1), so a consumer that must produce a constant
+    # expression — a C++ ``case`` label, whose bounds Fortran also requires to
+    # be constant expressions (11.1.3) — folds the name to its value through
+    # ``resolve_hir_param_expr`` instead of emitting a reference to the
+    # mutable ``static`` the constant is declared as (see
+    # ``_build_unit_param_decls``).  Empty when the unit declares none.
+    param_values: Dict[str, str] = field(default_factory=dict)
 
     # ── Assumed-char/array-return call materialization (expression context) ──
     # Per-body list of (temp_name, temp_type, call_expr[, init_expr])

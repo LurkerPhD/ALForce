@@ -30,7 +30,7 @@ from src.cpp_ir.cpp_types import (
     KIND_PTR_ARRAY, KIND_SCALAR_PTR, is_char_cpp_type,
     is_zero_fillable_local_element_type,
 )
-from src.type_mapping import ARR_TEMPLATE
+from src.type_mapping import ARR_TEMPLATE, TypeMappingFlags
 from src.hir.owning import owning_descriptor_type
 from src.hir.nodes import (
     HirExpr, HirAssignment, HirCall, HirIf, HirDoLoop, HirGoto,
@@ -56,6 +56,7 @@ from src.hir.dim_expr import dim_bound_to_str, cpp_name_of
 from src.intrinsics import runtime_name as _rn, ARRAY_VALUED_INTRINSICS
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.analysis import body_has_goto_to
+from src.param_expr import resolve_hir_param_expr
 from src.pipeline_utils import PipelineError, try_int as _try_int
 from src.abi.names import (
     default_int_type_name, F2C_INTEGER_CTOR, resize_like_fn_name,
@@ -3445,6 +3446,46 @@ def _has_open_range_selector(stmt: HirSelectCase) -> bool:
     return False
 
 
+def _case_label_text(expr: Optional[HirExpr], ctx: LowerContext) -> Optional[str]:
+    """The C++ text of one ``case`` label bound.
+
+    A case-value is a compile-time CONSTANT on both sides: Fortran requires a
+    constant expression (F2018 11.1.3), and so does the C++ label it lowers to
+    (``case N:``).  A bound that NAMES a named constant therefore renders as
+    the constant's VALUE, not as a reference to its declaration — a
+    program-unit PARAMETER is declared as a mutable ``static`` (see
+    ``_build_unit_param_decls``: a value read folds to an immediate either
+    way, so the object exists only to keep ``&param`` a ``void*``), and a
+    mutable static is not a constant expression.  Folding the reference is
+    exactly what the reference compiler does with it: gfortran places a named
+    constant's value at its use site and emits no object at all.
+
+    A literal keeps the rendering it has always had (``2.0f`` stays a float
+    literal rather than becoming the folded integer); everything else is
+    folded through the shared constant-expression authority
+    (``resolve_hir_param_expr`` over ``ctx.param_values``, with THIS build's
+    widths — the same flags the constant's own declaration folded under, so
+    the label and the declaration cannot disagree on a MODEL inquiry).  A
+    bound that renders to a CALL is emitted as before — the reference to a
+    mutable static a fold could not state is the shape reported, not a new
+    failure this function introduces.  Open-range bounds (``None``) never
+    reach here; the caller routes those SELECTs to the if-chain.
+    """
+    if expr is None:
+        return None
+    if isinstance(expr, HirLiteral):
+        return expr_to_str(expr, ctx)
+    flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
+                             compiler=ctx.fortran_compiler)
+    folded = resolve_hir_param_expr(
+        expr, ctx.param_values or None, flags=flags,
+        renames=(ctx.module_rename_map or {}).get(
+            (ctx.file_id, ctx.unit_name)) or None)
+    if folded is not None and "(" not in folded:
+        return folded
+    return expr_to_str(expr, ctx)
+
+
 def _build_selector_condition(expr_ref: CppExpression, selectors: list,
                               ctx: LowerContext) -> Optional[CppExpression]:
     """Build a boolean CppExpression matching a case's selectors against expr_ref.
@@ -3569,9 +3610,9 @@ def _lower_hir_select_case(stmt: HirSelectCase, hu: HirUnit, ctx: LowerContext, 
             if sel.is_default:
                 cpp_cases.append(CppCase(value="", body=list(body_stmts), is_default=True))
             elif sel.low is not None:
-                val = expr_to_str(sel.low, ctx)
+                val = _case_label_text(sel.low, ctx)
                 if sel.high is not None:
-                    hi = expr_to_str(sel.high, ctx)
+                    hi = _case_label_text(sel.high, ctx)
                     if hi != val:
                         val = f"{val} ... {hi}"
                 cpp_cases.append(CppCase(value=val or "?", body=list(body_stmts)))

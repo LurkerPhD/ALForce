@@ -1114,7 +1114,8 @@ def _emit_lambda(stmt: CppLambda, lines: List[str], indent: int) -> None:
         f"void* {param_void_ptr_name(p)}" if p.is_void_ptr
         else f"{emit_type(p.type)} {p.name}"
         for p in stmt.params)
-    lines.append("    " * indent + f"auto {stmt.name} = [&]({params}){ret}" + " {")
+    lines.append("    " * indent
+                 + f"auto {stmt.name} = [{stmt.capture}]({params}){ret}" + " {")
     # Void* dereference block (same as CppFunction)
     deref_lines, _ = expand_void_params(stmt.params)
     if deref_lines:

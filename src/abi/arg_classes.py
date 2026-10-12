@@ -43,6 +43,10 @@ ARG_ABI_CLASSES: FrozenSet[str] = frozenset({
     "class_descriptor",  # actual bound to a POLYMORPHIC (``class(t)``) dummy:
                        # address of a {data, type_info} descriptor, not of the
                        # object (mixed build: a native compiler's class dummy)
+    "contained_proc",  # actual bound to a procedure dummy that names a
+                       # CONTAINS (internal) procedure: the closure's code
+                       # address, which a closure with no capture-default
+                       # already publishes
     "descriptor",      # scalar POINTER/ALLOCATABLE actual: address of the
                        # descriptor OBJECT (not its data() field)
     "external_dummy",  # EXTERNAL dummy: pointer to the caller's procedure arg
@@ -58,7 +62,7 @@ ARG_ABI_CLASSES: FrozenSet[str] = frozenset({
 #
 # The floor is the count above, written out rather than derived from the set:
 # a truncated set must fail loudly instead of agreeing with itself.
-MIN_ARG_ABI_CLASSES = 10
+MIN_ARG_ABI_CLASSES = 11
 
 
 def is_known_arg_abi(name: str) -> bool:

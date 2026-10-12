@@ -16,9 +16,9 @@ implemented for drop-in compatibility with the previous flat
 
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import Dict, Iterator, ItemsView, KeysView, List, Optional, Set, Tuple, ValuesView
+from typing import Any, Dict, Iterator, ItemsView, KeysView, List, Optional, Set, Tuple, ValuesView
 
-from src.hir.nodes import HirSymbol
+from src.hir.nodes import HirSymbol, HirUnitKind
 
 
 @dataclass(frozen=True)
@@ -99,6 +99,10 @@ class ScopedSymbolTable:
         # VALUE, where a host NAME resolves to the first unit registered under
         # that name, i.e. possibly another file's host.
         self._host_unit: Dict[Tuple[str, str], Tuple[str, str]] = {}
+        # Whether the recorded host of a CONTAINS child is a MODULE — which
+        # decides whether that child is a module procedure (linker symbol) or
+        # an internal procedure (closure).  Written only by ``set_host``.
+        self._host_unit_is_module: Dict[Tuple[str, str], bool] = {}
         self._intrinsics: Dict[str, HirSymbol] = {}
         self._load_intrinsics()
 
@@ -249,7 +253,8 @@ class ScopedSymbolTable:
             self._bind_current_unit(None)
 
     def set_host(self, child_key: Optional[Tuple[str, str]],
-                 host_key: Optional[Tuple[str, str]]) -> None:
+                 host_key: Optional[Tuple[str, str]],
+                 host_kind: Any = None) -> None:
         """Record the host-association parent of a CONTAINS child unit.
 
         An internal (CONTAINS) subprogram sees its host unit's locals via
@@ -263,9 +268,19 @@ class ScopedSymbolTable:
         resolves to whichever host was registered first under that name
         (gap_same_named_contains_host_member_type).  ``None`` for either end
         is ignored — an unnamed unit has no key to record against.
+
+        *host_kind* is the host's ``HirUnitKind``, recorded because it decides
+        which of two Fortran procedures a CONTAINS child IS: a MODULE's child
+        is a MODULE PROCEDURE with a linker symbol of its own, every other
+        host's child is an INTERNAL procedure, which exists only inside its
+        host and is therefore lowered to a closure
+        (``is_internal_procedure``).  Passing it here, at the one site that
+        already knows both ends, is what lets that predicate read a fact
+        instead of re-deriving it from the HIR.
         """
         if child_key and host_key:
             self._host_unit[child_key] = host_key
+            self._host_unit_is_module[child_key] = host_kind is HirUnitKind.MODULE
 
     def host_chain(self, unit_name: str) -> List[Tuple[str, str]]:
         """Host-association chain of *unit_name*, as scope KEYS: the direct
@@ -664,14 +679,64 @@ class ScopedSymbolTable:
         """All registered procedure names (program units + ENTRY points)."""
         return {n for n, s in self._scopes[0].items() if s.is_procedure}
 
+    def is_internal_procedure(self, name: str) -> bool:
+        """Whether *name* denotes an INTERNAL (CONTAINS) procedure.
+
+        A Fortran CONTAINS child is one of two different things, and which
+        one is decided by its HOST (F2018 19.5.4 vs 11.2.2): a MODULE's child
+        is a MODULE PROCEDURE — a program unit with a linker symbol of its
+        own (``__mod_MOD_name``) — while every other host's child is an
+        INTERNAL procedure, whose name exists only within its host and which
+        this transpiler lowers to a C++ closure.  A consumer that treats an
+        internal procedure as a linker symbol (taking ``&name_``) names a
+        symbol nothing defines; one that treats a module procedure as a
+        closure misses the address the module actually exports.
+
+        The answer is a recorded fact, not a re-derivation: ``set_host``
+        stores the host's kind at the one site that knows both ends, and this
+        reads it.  A consumer must not walk the HIR's ``contains`` lists
+        looking for the name (AGENTS.md rule #8) — that walk cannot tell the
+        two cases apart, which is exactly the defect it would reproduce.
+
+        Resolution is by scope key (``_key_for_name``): a name that names no
+        unit answers ``False``, and with several same-named units the FIRST
+        registered answers — the flat-name limitation ``_key_for_name`` and
+        ``callee_signatures`` already carry.
+        """
+        key = self._key_for_name(name)
+        if key is None:
+            return False
+        return key in self._host_unit and not self._host_unit_is_module.get(
+            key, False)
+
     def is_dummy_param(self, name: str) -> bool:
-        """Whether *name* is a dummy parameter of the current unit's scope.
+        """Whether *name*, resolved here, is a dummy parameter.
 
         Parameter role is a symbol attribute (``is_dummy``) recorded during
-        collection — the current unit's scope holds its parameters directly,
+        collection — the scope that holds the parameters holds them directly,
         so no sidecar parameter-name set is needed.
+
+        Resolution is the ordinary per-unit one (``lookup``: the unit's own
+        scope, then the host-association chain, then the global scope), NOT
+        the unit's own scope alone.  A CONTAINS child that references a name
+        its HOST declares a dummy denotes the host's dummy (F2018 19.5.4 host
+        association), and the host's ``_p_<name>`` parameter slot is in scope
+        inside the child's lambda — asking ``lookup_current`` answered "not a
+        parameter here", which sent every consumer of this predicate down its
+        non-parameter path.  Measured on a host ``procedure(iface)`` dummy
+        referenced from a contained subprogram: the CALL formed a procedure
+        name out of the slot name and referenced the ABI symbol ``<name>_``,
+        which no module defines, while the parameter's own spelling
+        (``_p_<name>``) is what exists
+        (gap_contained_proc_dummy_forwarded_unresolved).
+
+        The chain cannot over-reach: a child-local declaration shadows the
+        host's (``lookup_current`` already returned it), a global procedure is
+        never ``is_dummy``, and a unit that is NOT a CONTAINS child has an
+        empty chain — so this stays the unit's own scope for every other
+        caller.
         """
-        sym = self.lookup_current(name)
+        sym = self.lookup(name)
         return sym is not None and sym.is_dummy
 
     def is_data_entity(self, name: str) -> bool:

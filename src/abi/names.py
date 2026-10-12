@@ -284,3 +284,18 @@ def class_descriptor_make_fn_name() -> str:
     ``class_descriptor`` and ``runtime/f2c_class_desc.h``.
     """
     return "f2c::make_class_desc"
+
+
+def proc_address_fn_name() -> str:
+    """C++ runtime helper turning a C++ callable into the ABI's code address.
+
+    A CONTAINS (internal) procedure is lowered to a C++ lambda, and the
+    Fortran ABI hands a procedure to a ``procedure(iface)`` dummy as an
+    opaque code address (``void*``).  A lambda with no capture-default
+    already publishes that address; ``f2c::proc_address`` is where the
+    conversion is spelled, so lowering emits a call rather than C++ syntax.
+    Single authority for the spelling (see ``range_type_name`` for why the
+    runtime name lives in this module).  See ``abi/arg_classes.py``'s
+    ``contained_proc`` and ``runtime/abi_mangle.h``.
+    """
+    return "f2c::proc_address"

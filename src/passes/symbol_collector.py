@@ -471,7 +471,7 @@ class SymbolCollectorPass(Pass):
             _cname = child.name.lower() if child.name else ""
             if uname and _cname:
                 self._symbols.set_host(unit_scope_key(child),
-                                       unit_scope_key(hu))
+                                       unit_scope_key(hu), host_kind=hu.kind)
             self._collect_from_hir_unit(child, flags)
     def _annotate_unit_usage(self, hu: HirUnit,
                              use_imported: Optional[Set[str]] = None) -> None:

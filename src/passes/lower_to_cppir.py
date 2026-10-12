@@ -381,6 +381,51 @@ def _collect_stmt_var_names(stmts: List[Any]) -> Set[str]:
     return names
 
 
+def _contained_address_refs(node: Any) -> Set[str]:
+    """Every CONTAINS procedure NAME *node* hands out as a code address.
+
+    A ``procedure(iface)`` dummy is handed a code address (F2018 15.5.2.4),
+    which ``CallABIClassifierPass`` stamps on the argument as
+    ``HirCallArg.arg_abi == "contained_proc"``.  The stamp is READ here — it
+    is the classifier's own answer, computed from the same call association
+    authority (``hir.call_args``) the lowering wraps arguments with, and it
+    stays correct for an argument of a nested call because the walk below is
+    the generic dataclass descent (AGENTS rule #8: one traversal, one
+    answer).
+
+    The two consumers are the ones that must agree with that stamp: which
+    child lambdas get an empty capture-default (``_lower_contains_lambdas``,
+    filtered to the host's own children) and which child depends on another
+    (``_order_contains_by_dependency`` — a name handed out is RESOLVED at the
+    reference point, so the callee's lambda must be declared first, exactly
+    as a called one must).
+    """
+    from dataclasses import fields, is_dataclass
+    from src.hir.nodes import HirCallArg
+
+    found: Set[str] = set()
+
+    def _visit(item: Any) -> None:
+        if isinstance(item, HirCallArg) \
+                and getattr(item, 'arg_abi', '') == "contained_proc":
+            expr = getattr(item, 'expr', None)
+            name = (getattr(expr, 'name', '') or '').lower()
+            if name:
+                found.add(name)
+        if not is_dataclass(item):
+            return
+        for f in fields(item):
+            val = getattr(item, f.name)
+            if isinstance(val, list):
+                for sub in val:
+                    _visit(sub)
+            elif is_dataclass(val):
+                _visit(val)
+
+    _visit(node)
+    return found
+
+
 def _order_contains_by_dependency(
         contains: List[Any]) -> List[Any]:
     """Order CONTAINS subprograms so callee lambdas are declared first.
@@ -400,6 +445,10 @@ def _order_contains_by_dependency(
         calls: Set[str] = set()
         for s in c.body:
             _collect_calls(s, calls)
+        # A sibling whose NAME this child hands out is a dependency exactly
+        # like a sibling it calls: the lambda body resolves that name at its
+        # own declaration point, so the callee's lambda must come first.
+        calls |= _contained_address_refs(c)
         callees_of[cname] = calls & set(callees_of)
     ordered: List[Any] = []
     while pending:
@@ -662,6 +711,13 @@ class LowerToCppIRPass(Pass):
     # units may share.  ``_enter_unit_context`` sets it; ``_enter_child_context``
     # reads it as the child's host.
     _parent_hu: Any = None
+
+    # The unit currently being lowered's CONTAINS children whose ADDRESS
+    # crosses the ABI as a code address (read off the classifier's
+    # ``arg_abi``, see ``_collect_contained_address_names``).  Those lambdas
+    # are emitted with an EMPTY capture-default; every other child keeps
+    # ``[&]``.  Empty for a unit with no such child, which is the common case.
+    _contained_address_names: Set[str] = set()
 
     # ── LowerContext builder ─────────────────────────────────────────
 
@@ -2756,6 +2812,11 @@ class LowerToCppIRPass(Pass):
             params=child_params,
             body=child_body,
             return_type=ret_type if not is_void_cpp_type(ret_type) else None,
+            # Empty capture-default when this child's ADDRESS is handed to a
+            # procedure dummy (see ``_lower_contains_lambdas``): a capturing
+            # closure has no function-pointer conversion, and the ABI carries
+            # a procedure as an opaque code address.
+            capture="" if c_name in self._contained_address_names else "&",
         )
         return c_name, lambda_node
 
@@ -2910,6 +2971,29 @@ class LowerToCppIRPass(Pass):
         child_params.extend(hidden_len_params)
         return child_params
 
+    def _collect_contained_address_names(self, hu: Any) -> Set[str]:
+        """The unit's CONTAINS children whose ADDRESS crosses the ABI.
+
+        A closure publishes the code address a ``procedure(iface)`` dummy
+        takes only when it captures nothing, so these children's lambdas must
+        be emitted with an empty capture-default.  Which names those are is
+        ``_contained_address_refs``'s answer (the classifier's own
+        ``arg_abi`` stamps), filtered to this host's children.
+
+        The walk descends the WHOLE unit — its body and every CONTAINS body
+        beneath it — because the host owns the lambdas of ALL its children,
+        so a child handed out from inside a SIBLING's body is still this
+        host's declaration to emit (``subroutine mid; call consume(pass_cb)``
+        with both ``mid`` and ``pass_cb`` children of one host).  The name is
+        matched against the host's own children, so a deeper child's own
+        names never leak in.
+        """
+        own = {c.name.lower() for c in (getattr(hu, 'contains', None) or [])
+               if getattr(c, 'name', '')}
+        if not own:
+            return set()
+        return _contained_address_refs(hu) & own
+
     def _lower_contains_lambdas(self, hu: Any, ctx: PassContext,
                                 body: List[CppStatement],
                                 ret_type: CppType
@@ -2925,7 +3009,17 @@ class LowerToCppIRPass(Pass):
             saved_result_name = self._current_result_name
             saved_unit_param_names = self._current_unit_param_names
             saved_parent_unit_name = getattr(self, '_current_parent_unit_name', '')
+            saved_contained_address_names = self._contained_address_names
             saved_ret_type = ret_type
+            # Which of THIS host's internal procedures are handed out as code
+            # addresses.  The answer is read from the ABI classifier's own
+            # verdicts (``HirCallArg.arg_abi == "contained_proc"``) over the
+            # same HIR the lowering consumes — one traversal, no re-derivation
+            # (AGENTS rule #8), and no way for the capture-default and the
+            # emitted address to disagree about which closures cross the ABI.
+            # See ``_collect_contained_address_names``.
+            self._contained_address_names = self._collect_contained_address_names(
+                hu)
             # Sibling internal subprograms may call each other (host
             # association): emit callee lambdas before their callers.
             ordered_contains = _order_contains_by_dependency(hu.contains)
@@ -2949,6 +3043,7 @@ class LowerToCppIRPass(Pass):
             self._current_result_name = saved_result_name
             self._current_unit_param_names = saved_unit_param_names
             self._current_parent_unit_name = saved_parent_unit_name
+            self._contained_address_names = saved_contained_address_names
             self._invalidate_lctx()  # context restored to parent
             ret_type = saved_ret_type
             # Insert lambda declarations after all variable declarations,

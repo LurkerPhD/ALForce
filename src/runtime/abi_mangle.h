@@ -82,3 +82,30 @@
   #define F2C_LOGICAL_TRUE_8  (1LL)
 #endif
 
+// ── Code address of a procedure the ABI carries as an opaque void* ──
+// Fortran hands a procedure to a `procedure(iface)` dummy as a code
+// address, which the ABI models as `void*` (see `src/abi/arg_classes.py`,
+// classes `external_func` / `external_dummy` / `contained_proc`).  A
+// CONTAINS (internal) procedure is lowered to a C++ lambda rather than to a
+// linker symbol, so the value that crosses is the closure OBJECT's own
+// address: a lambda with no capture-default publishes it through the
+// function-pointer conversion performed here.  The conversion is spelled
+// once, in the runtime, so no lowering site decides C++ syntax.
+//
+// A closure that captures has no such conversion (measured against g++ for
+// both an empty and a non-empty capture list), which matches the Fortran
+// rule: with a static chain required, the ABI has nowhere to carry it.
+//
+// The whole header is deliberately guard-free — every other definition in it
+// is a macro, which re-defining is harmless — so this one non-macro
+// definition carries its own guard rather than changing the header's
+// inclusion semantics for all the macro users.
+#ifndef F2C_PROC_ADDRESS_DEFINED
+#define F2C_PROC_ADDRESS_DEFINED
+namespace f2c {
+template<typename F>
+inline void* proc_address(F fn) {
+    return reinterpret_cast<void*>(+fn);
+}
+}   // namespace f2c
+#endif

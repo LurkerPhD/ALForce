@@ -477,8 +477,30 @@ class CallABIClassifierPass(Pass):
         # one (F2018 15.5.2.4).
         _code_address_dummy = any(dummy_is_procedure(d)
                                   for d in (dummies or []))
-        if gs.is_dummy_procedure_symbol(name) \
-                or (name in current_params and _code_address_dummy):
+        if gs.is_dummy_procedure_symbol(name):
+            return "external_dummy"
+        # A CONTAINS (internal) procedure named where the callee's dummy is a
+        # PROCEDURE is a code address whose VALUE lives in the closure, not
+        # in a parameter slot and not in a linker symbol.  The caller's own
+        # ``_p_`` slot belongs to the CALLER (this unit's own dummy, the arm
+        # below), and an internal procedure has no symbol of its own: it is
+        # lowered to a C++ lambda, so taking ``&name_`` reaches a linker
+        # symbol no scope and no module defines (``'count_cb_' was not
+        # declared in this scope``).  Its address is the closure object's
+        # own — ``f2c::proc_address`` — which exists only because the lambda
+        # captures nothing, so its capture-default must be dropped where the
+        # name is handed out.
+        #
+        # ``is_internal_procedure`` is what separates the two things a
+        # CONTAINS child can be: a module procedure IS a linker symbol (the
+        # module-mangled one) and keeps the ``external_func`` address below,
+        # which is how ``call do_trav(7, named_cb)`` inside a module already
+        # worked.  Reading the child's presence instead of its host's kind
+        # classified those as closures too, and the emitted ``proc_address``
+        # then named a lambda that does not exist.
+        if _code_address_dummy and gs.is_internal_procedure(name):
+            return "contained_proc"
+        if name in current_params and _code_address_dummy:
             return "external_dummy"
         # A NAMED procedure written there has no ``_p_`` slot of its own, so
         # its value is the ADDRESS OF THE PROCEDURE — ``external_func``,

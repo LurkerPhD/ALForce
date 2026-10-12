@@ -401,6 +401,10 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         return wrapped, extra_stmts, tc, second_arg
     if abi == "external_func":
         return _wrap_external_func(ea, proc_mod_name), extra_stmts, tc, None
+    if abi == "contained_proc":
+        # An INTERNAL procedure actual: the closure object's address, which
+        # has no linker symbol (see ``_wrap_contained_proc``).
+        return _wrap_contained_proc(ea), extra_stmts, tc, None
     if abi == "external_dummy":
         # A procedure-pointer ACTUAL — pass the value, never its address.
         return _wrap_external_dummy(ea, arg_expr), extra_stmts, tc, None
@@ -440,6 +444,27 @@ def _wrap_external_func(ea: object, mod_name: str = "") -> CppExpression:
     return CppReinterpretCast(
         target_type="void*",
         inner=CppAddrOf(inner=CppVariableRef(name=sym)))
+
+
+def _wrap_contained_proc(ea: object) -> CppExpression:
+    """Wrap an internal (CONTAINS) procedure actual as a code address.
+
+    An internal procedure is lowered to a C++ lambda, not to a linker
+    symbol: its value is the closure OBJECT's own address, so it goes
+    through the runtime's ``f2c::proc_address`` rather than through
+    ``_wrap_external_func``'s ``&<mangled name>`` (a symbol nothing
+    defines).  The spelling of the helper lives in ``abi/names``; the
+    expression is a plain call so no C++ syntax is decided here.
+
+    The name is spelled exactly as the lambda is DECLARED
+    (``lowering.call_hir`` / ``_lower_one_contained``: the lowercased child
+    name, escaped nowhere), so the reference and the declaration cannot
+    diverge.
+    """
+    ea_name = ea.name.lower() if hasattr(ea, 'name') else ""
+    from src.abi.names import proc_address_fn_name
+    return CppFunctionCall(name=proc_address_fn_name(),
+                           args=[CppVariableRef(name=ea_name)])
 
 
 def _wrap_external_dummy(ea: object,

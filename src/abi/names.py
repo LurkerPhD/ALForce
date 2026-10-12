@@ -189,6 +189,20 @@ def retbuf_name() -> str:
     return "f2c::retbuf"
 
 
+def resize_like_fn_name() -> str:
+    """C++ name of the runtime helper that sizes an ALLOCATE object from an
+    operand.
+
+    ``ALLOCATE(a, SOURCE=b)`` / ``MOLD=b`` gives ``a`` the shape of ``b``
+    (F2018 9.7.1.2); that shape is the operand's run-time extent list, which
+    has no expression lowering could spell, so the resize goes through the
+    runtime — ``f2c::resize_like``, the ALLOCATE-side counterpart of the
+    whole-array assignment.  Owned here so lowering never hand-concatenates
+    the runtime function's name (铁律 2).
+    """
+    return "f2c::resize_like"
+
+
 def logical_literal_name(int_width: int, value: bool) -> str:
     """Global constant for a bare Fortran ``.TRUE.``/``.FALSE.`` literal.
 

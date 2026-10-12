@@ -57,7 +57,9 @@ from src.intrinsics import runtime_name as _rn, ARRAY_VALUED_INTRINSICS
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.analysis import body_has_goto_to
 from src.pipeline_utils import PipelineError, try_int as _try_int
-from src.abi.names import default_int_type_name, F2C_INTEGER_CTOR
+from src.abi.names import (
+    default_int_type_name, F2C_INTEGER_CTOR, resize_like_fn_name,
+)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -4126,7 +4128,8 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         alloc-opt's extent list, else a zero-argument resize."""
         if own_bounds or not opt_is_shaped_array or opt_cpp is None:
             return CppMethodCall(target=target, method="resize", args=own_bounds)
-        return CppFunctionCall(name="f2c::resize_like", args=[target, opt_cpp])
+        return CppFunctionCall(
+            name=resize_like_fn_name(), args=[target, opt_cpp])
 
     for alloc in stmt.allocations:
         # An allocation shape is a subscript-triplet list: each dimension is

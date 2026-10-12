@@ -1498,9 +1498,13 @@ class LowerToCppIRPass(Pass):
         moves the normpath out of the loop; it cannot change which entries a
         consumer sees.
 
-        Entries without an initializer are dropped: a PARAMETER with no init
-        value is never emitted by either consumer, and dropping it here is the
-        same test they each applied first.
+        EVERY entry is indexed, including one whose initializer the constant
+        fold could not state (``_e[2] == ""``).  Which of those has a
+        definition is a per-consumer question — a file-scope definition needs
+        a foldable value, while a unit's own declaration can render the
+        initializer expression itself — so the index must not answer it by
+        omission.  Consumers that require a value test for one (they all did
+        before this index existed, since the entry list is what they read).
         """
         entries = getattr(ctx, 'param_globals', None) or []
         key = id(entries)
@@ -1508,7 +1512,7 @@ class LowerToCppIRPass(Pass):
             return self._param_index
         index: Dict[str, list] = {}
         for _e in entries:
-            if len(_e) < 5 or not _e[2]:
+            if len(_e) < 5:
                 continue
             index.setdefault(os.path.normpath(_e[3] or ""), []).append(_e)
         self._param_index = index
@@ -1557,6 +1561,11 @@ class LowerToCppIRPass(Pass):
         src_norm = os.path.normpath(source_path)
         for _entry in self._params_by_file(ctx).get(src_norm, ()):
             pname, ptype, pinit, _psrc, pcpp_name = _entry[:5]
+            if not pinit:
+                # A file-scope definition IS its value: an entry the constant
+                # fold could not state (see ``_build_unit_param_decls`` for the
+                # one that can still be declared) has nothing to define here.
+                continue
             _unit_low, is_module = (_entry[5], _entry[6]) \
                 if len(_entry) > 6 else ("", True)
             # A program-unit PARAMETER is scoped to that unit (F2018 19.3.1)
@@ -1652,6 +1661,10 @@ class LowerToCppIRPass(Pass):
         Module constants are emitted at file scope instead (``_build_param_globals``);
         BLOCK DATA has no body to hold them, so it keeps the file-scope form
         as the visible fallback.
+
+        An entry whose initializer the constant fold could not state is still
+        declared here — see ``_unit_param_init_expr`` for why this consumer,
+        and not the file-scope one, is the one that can.
         """
         from src.hir.nodes import HirUnitKind
         if getattr(hu, 'kind', None) in (HirUnitKind.MODULE,
@@ -1659,6 +1672,13 @@ class LowerToCppIRPass(Pass):
             return []
         src_norm = os.path.normpath(getattr(hu, 'source_file', '') or "")
         unit_low = (hu.name or "").lower()
+        # This unit's PARAMETER declarations, by name — the shared authority
+        # (``src/hir/params``) the pre-lowering gate also reads, so the
+        # "which HIR declaration produced this entry" lookup below cannot
+        # drift from the predicate that decided it was a PARAMETER.  Read once
+        # per unit, not per entry.
+        from src.hir.params import collect_unit_param_decls
+        unit_param_decls = collect_unit_param_decls([hu]).get(unit_low, {})
         decls: List[CppVarDecl] = []
         for _entry in self._params_by_file(ctx).get(src_norm, ()):
             pname, ptype, pinit, psrc, pcpp_name = _entry[:5]
@@ -1710,13 +1730,88 @@ class LowerToCppIRPass(Pass):
             # An ARRAY PARAMETER keeps its object form (elements are addressed
             # through the container), so it is emitted `static` without a
             # constexpr spelling.
+            init_expr = self._unit_param_init_expr(
+                unit_param_decls.get(pname), pinit, ctx)
+            if pinit:
+                init = self._param_init_text(pinit)
+            elif init_expr is not None:
+                init = None       # the expression IS the initializer
+            else:
+                # Neither the constant fold nor the unit's own declaration can
+                # state this initializer, so there is nothing honest to emit: a
+                # declaration without one would silently give the constant the
+                # storage's zero value.  Keep the loud failure (the body's
+                # references then name no declaration) instead of inventing a
+                # value.
+                continue
             decls.append(CppVarDecl(
                 name=pcpp_name if pcpp_name else pname,
                 type=emit_type,
                 is_static=True,
-                init=self._param_init_text(pinit),
+                init=init,
+                init_expr=init_expr,
             ))
         return decls
+
+    def _unit_param_init_expr(self, decl: Any, init_str: str,
+                              ctx: PassContext) -> Optional[Any]:
+        """The C++ initializer of a unit-scoped PARAMETER the fold could not state.
+
+        *decl* is the ``HirDeclaration`` that declares the PARAMETER (the
+        shared authority's answer, ``src/hir/params.collect_unit_param_decls``);
+        ``None`` when this unit's own HIR has no such declaration.
+
+        ``None`` when the constant fold already stated the initializer
+        (``init_str`` — the literal the caller emits verbatim) or when no
+        usable expression can be produced — see below.
+
+        A PARAMETER is a compile-time constant, so the fold is asked FIRST and
+        its answer is what a foldable initializer keeps.  The declaration is
+        the fallback for the one shape the fold must refuse for a SCALAR: an
+        expression whose operands are runtime calls (``f2c::epsilon(1.0e0)``).
+        A scalar declaration is an initialized OBJECT in C++, not a value, so
+        it accepts such an expression — and this is the only consumer that can
+        emit it, because the two unit-body declaration paths deliberately skip
+        PARAMETERs on the premise that this builder declares them
+        (``_decl_should_skip``: "PARAMETER global"; ``build_implicit_decls``:
+        ``_should_skip_implicit_decl``).
+
+        An ARRAY PARAMETER is NOT given this fallback: its declaration is a
+        container whose C++ initializer must be an element list, so a scalar
+        expression is the wrong shape for it (and the fold, which does render
+        array constructors, is the only authority that can produce the list).
+        Such an entry keeps the previous behaviour — no declaration, and the
+        body's references fail loudly.
+
+        Two authorities decide that an expression may be read here at all:
+
+        * ``branch_scope.is_compiled`` — a declaration inside a conditional
+          branch this build does not compile declares nothing of the program
+          being built, so its initializer must not be read (json-fortran keeps
+          ``#ifdef`` chains around PARAMETER declarations).  Every other
+          PARAMETER reader applies the same test;
+        * the statement-lowering authority (``lower_expr``) renders the
+          expression, so a runtime name comes from
+          ``intrinsics.FORTRAN_INTRINSIC_TO_C`` and an operand literal from the
+          literal rule — the same spelling every other initializer in the unit
+          gets, never a name spelled by hand here.
+        """
+        if init_str or decl is None:
+            return None
+        from src.hir import branch_scope
+        if not branch_scope.is_compiled(decl):
+            return None
+        from src.lowering.expr_hir import lower_expr
+        from src.cpp_ir.cpp_types import CppArrayType as _CppArr
+        for sym in decl.variables:
+            if not sym.name or sym.init_value is None:
+                continue
+            if sym.is_array and sym.dimensions:
+                return None      # an array PARAMETER needs a list, not a value
+            if isinstance(sym.cpp_type, _CppArr):
+                return None
+            return lower_expr(sym.init_value, self._build_lower_ctx())
+        return None
 
     def _build_external_module_var_globals(self, ctx: PassContext,
                                            units: List[Any],
@@ -2017,8 +2112,12 @@ class LowerToCppIRPass(Pass):
             for _e in self._params_by_file(ctx).get(
                 os.path.normpath(hu.source_file or ""), ())
             # Only a MODULE constant is emitted at file scope, so only those
-            # can shadow a same-named module variable.
-            if (len(_e) < 7 or _e[6])
+            # can shadow a same-named module variable — and only one that
+            # ``_build_param_globals`` actually DEFINES: an entry the constant
+            # fold could not state (no value) gets no definition, so it
+            # shadows nothing and suppressing the module variable would leave
+            # neither of them declared.
+            if _e[2] and (len(_e) < 7 or _e[6])
         }
         # Per-name PRIVATE/PUBLIC visibility — the single semantic authority
         # (ModuleUsePass) also used to filter USE imports.  A PRIVATE module

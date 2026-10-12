@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import math
 import re
+from fractions import Fraction
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 from src.hir.nodes import (
@@ -83,6 +84,14 @@ from src.type_mapping import (TypeMappingFlags, literal_to_cpp,
 # same reference end-to-end, so either side drifting from gfortran fails
 # loudly instead of silently mis-scaling a norm.
 #
+# A REAL entry also carries EPSILON/TINY/HUGE — the model's own values, in the
+# same three lines of <limits> the runtime helpers wrap.  They belong HERE
+# with the properties because the two are the same fact asked two ways, and
+# because the VALUE channel is what an arithmetic operator needs: this fold
+# answers what an expression EQUALS, and a call that stays a call equals
+# nothing, which is how the whole named constant came to render empty and be
+# dropped (see ``_value_of``).
+#
 # Keyed by the ARGUMENT's resolved C++ type name.  A type this table does not
 # know — an unresolved type, or r16 — must keep the call rather than answer
 # for the wrong model.
@@ -103,7 +112,7 @@ from src.type_mapping import (TypeMappingFlags, literal_to_cpp,
 # from an integer boundary at p = 63).  MINEXPONENT/MAXEXPONENT are
 # deliberately absent: they have no INTEGER model, and gfortran rejects the
 # call, so the fold must refuse it rather than invent an answer.
-def _integer_model(width: int) -> Dict[str, int]:
+def _integer_model(width: int) -> Dict[str, Union[int, float]]:
     """The INTEGER model at *width* bytes: RADIX / DIGITS / RANGE (F2018 16.9).
     """
     p = 8 * width - 1          # DIGITS(INTEGER(k)) = 8*k - 1 significant bits
@@ -113,15 +122,59 @@ def _integer_model(width: int) -> Dict[str, int]:
     return {"RADIX": 2, "DIGITS": p, "RANGE": r}
 
 
-_MODEL_BY_TYPE: Dict[str, Dict[str, int]] = {
+def _real_model(digits: int, precision: int, range_: int,
+                minexponent: int, maxexponent: int
+                ) -> Dict[str, Union[int, float]]:
+    """The REAL model at a width: the inquiries, and the values they imply.
+
+    RADIX/DIGITS/PRECISION/RANGE/MINEXPONENT/MAXEXPONENT are the model's
+    PROPERTIES; EPSILON/TINY/HUGE are the same model read as VALUES (F2018
+    16.9.83/16.9.198/16.9.93), which is why they are derived here rather than
+    listed — ``std::numeric_limits<T>::epsilon()`` is ``b**(1-p)``, ``tiny()``
+    is ``b**(emin-1)`` and ``huge()`` is ``(1 - b**(-p)) * b**emax``, the same
+    three expressions the runtime's ``f2c::epsilon``/``tiny``/``huge``
+    evaluate.  Deriving them keeps one statement of the model instead of a
+    second list that can drift from it.
+
+    The values are computed in EXACT rational arithmetic and only then rounded
+    once to the nearest double, so the result is the correctly-rounded value
+    the C++ type would hold (``Fraction`` keeps ``b**maxexponent`` — an
+    integer far beyond ``2**1024`` — exact until the single final division).
+    """
+    eps = Fraction(1, 2 ** (digits - 1))                    # b = RADIX = 2
+    tiny = Fraction(1, 2 ** (1 - minexponent))
+    # HUGE is (1 - b**-p) * b**emax, with the b**-p term — NOT the epsilon
+    # above, which is b**(1-p), one bit larger.  Using epsilon here answers one
+    # ulp low (2**53-2 where the model's largest value is 2**53-1 at emax).
+    huge = (1 - Fraction(1, 2 ** digits)) * (2 ** maxexponent)
+    return {"RADIX": 2, "DIGITS": digits, "PRECISION": precision,
+            "RANGE": range_, "MINEXPONENT": minexponent,
+            "MAXEXPONENT": maxexponent,
+            "EPSILON": float(eps), "TINY": float(tiny), "HUGE": float(huge)}
+
+
+_MODEL_BY_TYPE: Dict[str, Dict[str, Union[int, float]]] = {
     **{f"f2c_i{w}": _integer_model(w) for w in (1, 2, 4, 8, 16)},
-    "f2c_r4": {"RADIX": 2, "DIGITS": 24, "PRECISION": 6, "RANGE": 37,
-               "MINEXPONENT": -125, "MAXEXPONENT": 128},
-    "f2c_r8": {"RADIX": 2, "DIGITS": 53, "PRECISION": 15, "RANGE": 307,
-               "MINEXPONENT": -1021, "MAXEXPONENT": 1024},
+    "f2c_r4": _real_model(digits=24, precision=6, range_=37,
+                          minexponent=-125, maxexponent=128),
+    "f2c_r8": _real_model(digits=53, precision=15, range_=307,
+                          minexponent=-1021, maxexponent=1024),
 }
+# Every inquiry the table answers.  The REAL-valued members (EPSILON / TINY /
+# HUGE) are the SAME model read as a value rather than as a property, which is
+# why they live in this one table: `f2c::epsilon(T)` in the runtime is
+# ``std::numeric_limits<T>::epsilon()``, and the table above is that same
+# `numeric_limits` read at the two widths.  Answering them HERE — for the
+# ARGUMENT's type, through ``_literal_model_type`` — is what keeps a constant
+# `100*epsilon(1.0d0)` from being (a) unrenderable, because a call is not a
+# numeral an operator can consume, and (b) resolved by C++ overload
+# resolution, which asks for the type the rendered C++ literal happens to have
+# rather than the type the source meant: a single-precision ``epsilon(1.0)``
+# renders ``1.0`` (a C++ double) and answered 2.22e-16 where the source means
+# 1.19e-7.
 _MODEL_INQUIRIES = frozenset(
-    {"RADIX", "DIGITS", "PRECISION", "RANGE", "MINEXPONENT", "MAXEXPONENT"})
+    {"RADIX", "DIGITS", "PRECISION", "RANGE", "MINEXPONENT", "MAXEXPONENT",
+     "EPSILON", "TINY", "HUGE"})
 
 # Intrinsics whose RESULT VALUE is a function of their argument's VALUE, so
 # a constant expression can be folded through them.  Only the FIRST
@@ -287,8 +340,8 @@ def _literal_model_type(inner: HirLiteral,
 def _model_inquiry_value(name: str, expr: HirFunctionCall,
                          target_cpp_type: Optional[Any] = None,
                          flags: Optional[TypeMappingFlags] = None
-                         ) -> Optional[int]:
-    """The integer value of a MODEL inquiry call, or None when its model is
+                         ) -> Optional[Union[int, float]]:
+    """The value of a MODEL inquiry call, or None when its model is
     not one this table holds (see ``_MODEL_BY_TYPE``).
 
     The model is the ARGUMENT's type (``RADIX(0._sp)`` is the single-precision
@@ -306,6 +359,11 @@ def _model_inquiry_value(name: str, expr: HirFunctionCall,
     ``test_model_inquiry_must_not_guess_when_the_type_is_unknown``).  The
     evidence a literal argument carries is read by ``_literal_model_type``
     (the literal's own type, or the declaration's when it is the same class).
+
+    An INTEGER argument's model holds only RADIX/DIGITS/RANGE (see
+    ``_integer_model``): EPSILON/TINY/HUGE are defined for REAL and COMPLEX
+    arguments only (F2018 16.9.83/198/93), so asking one of an integer
+    answers ``None`` rather than inventing a value.
     """
     if not expr.args:
         return None
@@ -415,10 +473,11 @@ def _call_value(expr: HirFunctionCall,
     """Fold an intrinsic call to its numeric value, or None.
 
     Only the intrinsics whose value is fully determined by their arguments'
-    VALUES are folded (``_MODEL_BY_TYPE``, ``_VALUE_OF_FIRST_ARG``,
-    ``_VALUE_OF_ALL_ARGS``); everything else — including ``HUGE``/``TINY``/
-    ``EPSILON``, whose result type is the DECLARATION's rather than an
-    argument's — keeps its existing rendered form.
+    VALUES are folded: the MODEL inquiries (``_MODEL_BY_TYPE`` — including
+    EPSILON/TINY/HUGE, whose result type is the ARGUMENT's, not the
+    declaration's), ``_VALUE_OF_FIRST_ARG`` and ``_VALUE_OF_ALL_ARGS``.  Every
+    other call — including the square root and the trigonometric family, whose
+    correctly-rounded value C++ computes — keeps its existing rendered form.
     """
     name = (expr.name or "").upper()
     if name in _MODEL_INQUIRIES:

@@ -60,34 +60,83 @@ _IDENT = re.compile(r"^[A-Za-z_]\w*$")
 
 
 def names_used_whole(hir_units: List[HirUnit],
-                     rank_of: Callable[[str, str], int]) -> Dict[str, Set[str]]:
+                     rank_of: Callable[[List[str], str], int]
+                     ) -> Dict[str, Set[str]]:
     """``{unit_name_lower: {name_lower}}`` for names used as whole arrays.
 
-    ``rank_of(unit_name_lower, name_lower)`` returns the Fortran rank of a
-    name in a unit (0 for a scalar or an unknown name) — the walk needs it
-    to tell a rank-matching element subscript from a flat one, and only the
-    symbol table knows it.
+    ``rank_of(scope_chain, name_lower)`` returns the Fortran rank of a name
+    **resolved through** *scope_chain* — a list of lowercase unit names,
+    innermost first — and 0 for a scalar or an undeclared name.  The walk
+    needs it to tell a rank-matching element subscript from a flat one, and
+    only the symbol table knows it.  A chain rather than a single unit
+    because Fortran resolves a name innermost-first through the host chain,
+    so a host's rank is the answer only when no inner scope declares the
+    name.
 
-    A name lands in the set when ANY reference to it in that unit is not a
-    scalar element subscript.  Units are keyed by lowercase name and the
-    sets are UNIONED across same-named units, so a name that is used
-    element-wise in one unit and wholesale in another is reported as
-    whole-array used — the conservative direction, since a wrong "not used
-    whole" converts a declaration that then fails to compile.
+    A name lands in a unit's set when a reference to it **within that unit's
+    scope** is not a scalar element subscript.  "That unit's scope" is not
+    the same thing as "that unit's body": a CONTAINS child shares its hosts'
+    locals by host association, so a reference inside a child is a reference
+    to the child's AND to every enclosing unit's declarations.  The walk
+    therefore descends the whole CONTAINS subtree and carries the enclosing
+    chain with it, attributing each reference to every scope it resolves
+    through (``gap_whole_array_use_in_internal_proc``: the array is declared
+    in a module procedure and used whole one CONTAINS level below the
+    declaring procedure — two below the file's top-level unit — and a walk
+    that visited only ``[hu] + hu.contains`` saw at most the depth-1 child,
+    so it never reached the use, marked the array "never used whole", and
+    declared it ``farrs``, which the whole-array intrinsic overloads
+    reject).
+
+    Units are keyed by lowercase name and the sets are UNIONED across
+    same-named units, so a name that is used element-wise in one unit and
+    wholesale in another is reported as whole-array used — the conservative
+    direction, since a wrong "not used whole" converts a declaration that
+    then fails to compile.
     """
     out: Dict[str, Set[str]] = {}
     for hu in hir_units or []:
-        for unit in [hu] + list(getattr(hu, "contains", None) or []):
-            ulow = unit.name.lower()
-            bucket = out.setdefault(ulow, set())
-            for stmt in (getattr(unit, "body", None) or []):
-                _walk(stmt, bucket, set(), ulow, rank_of)
+        _collect_unit(hu, [], out, rank_of)
     return out
 
 
-def _walk(obj: Any, out: Set[str], seen: Set[int], ulow: str,
-          rank_of: Callable[[str, str], int]) -> None:
-    """Record every non-element reference to a name in ``obj`` into ``out``."""
+def _collect_unit(unit: HirUnit, ancestors: List[str], out: Dict[str, Set[str]],
+                  rank_of: Callable[[List[str], str], int]) -> None:
+    """Record the whole-array references of *unit* and its CONTAINS subtree.
+
+    *ancestors* is the enclosing chain, innermost first, as lowercase unit
+    names — what a reference in *unit* is attributed to and resolved
+    through.  Descending into every child (not just the first level) is the
+    fix's other half: a use two CONTAINS levels down is still a use of the
+    declaring scope's local.
+    """
+    chain = [unit.name.lower()] + list(ancestors)
+    for stmt in (getattr(unit, "body", None) or []):
+        _walk(stmt, out, set(), chain, rank_of)
+    for child in getattr(unit, "contains", None) or []:
+        _collect_unit(child, chain, out, rank_of)
+
+
+def _mark(out: Dict[str, Set[str]], chain: List[str], name: str) -> None:
+    """Attribute a whole-array reference to every scope it resolves through.
+
+    Over-attributing is the conservative direction: it can only keep an
+    array on ``arr`` when ``farrs`` would have served (a missed
+    optimization), never convert one that a whole-array use would reject.
+    """
+    for scope in chain:
+        out.setdefault(scope, set()).add(name)
+
+
+def _walk(obj: Any, out: Dict[str, Set[str]], seen: Set[int], chain: List[str],
+          rank_of: Callable[[List[str], str], int]) -> None:
+    """Record every non-element reference to a name in ``obj`` into ``out``.
+
+    ``chain`` is the enclosing scope chain (innermost first) every reference
+    found here resolves through; ``rank_of`` resolves a name the same way,
+    so a rank-matching subscript is judged against the declaration the
+    reference actually sees.
+    """
     if obj is None or isinstance(obj, (str, bytes, int, float, bool, complex)):
         return
     if isinstance(obj, HirIoStmt):
@@ -100,14 +149,14 @@ def _walk(obj: Any, out: Set[str], seen: Set[int], ulow: str,
         # is a build failure (gap_integer_array_fmt_trunc,
         # gap_read_int_array_format).
         if _IDENT.match(str(getattr(obj, "fmt", "") or "")):
-            out.add(str(obj.fmt).lower())
+            _mark(out, chain, str(obj.fmt).lower())
         # ``io_list`` / ``internal_file`` are ordinary fields and are reached
         # by the generic walk below.
     if isinstance(obj, HirVariable):
         # A bare name: whole-array copy, intrinsic/operator operand, an I/O
         # list item, an actual argument.  All of them are uses a `farrs`
         # cannot serve, so the name is ineligible.
-        out.add(obj.name.lower())
+        _mark(out, chain, obj.name.lower())
         return
     if isinstance(obj, HirDataPair):
         # DATA initializes STORAGE, not an element: the lowering emits the
@@ -117,8 +166,8 @@ def _walk(obj: Any, out: Set[str], seen: Set[int], ulow: str,
         # generic walk below cannot see it as a reference
         # (gap_real_hollerith_array).
         target = str(getattr(obj, "target", "") or "")
-        if _IDENT.match(target) and rank_of(ulow, target.lower()) > 0:
-            out.add(target.lower())
+        if _IDENT.match(target) and rank_of(chain, target.lower()) > 0:
+            _mark(out, chain, target.lower())
     if isinstance(obj, HirSubstringRef):
         # A 1-D array SECTION (``B(:)``, ``B(:3)``, ``B(3:)``) lowers to this
         # node, not to HirArrayRef — the parser emits ``[[lo, hi]]`` for the
@@ -135,12 +184,12 @@ def _walk(obj: Any, out: Set[str], seen: Set[int], ulow: str,
         # converted set, since ``names(1)(1:2)`` reaches here too — the
         # conservative direction.
         name = str(getattr(obj, "name", "") or "").lower()
-        if _IDENT.match(name) and rank_of(ulow, name) > 0:
-            out.add(name)
+        if _IDENT.match(name) and rank_of(chain, name) > 0:
+            _mark(out, chain, name)
     if isinstance(obj, HirArrayRef):
         indices = list(obj.indices or [])
         name = obj.name.lower()
-        arity_ok = len(indices) == rank_of(ulow, name)
+        arity_ok = len(indices) == rank_of(chain, name)
         # A range subscript (``a(1:3)``) is a section.
         is_section = any(isinstance(i, (list, tuple)) for i in indices)
         # A VECTOR subscript (``a(idx)``, ``idx`` itself an array) selects by
@@ -148,24 +197,25 @@ def _walk(obj: Any, out: Set[str], seen: Set[int], ulow: str,
         # ``f2c::vector_subscript``, another arr-only overload
         # (array_slice).  It has the right arity, so only the index's own
         # array-ness distinguishes it.
-        is_vector = any(isinstance(i, HirVariable) and rank_of(ulow, i.name.lower()) > 0
+        is_vector = any(isinstance(i, HirVariable)
+                        and rank_of(chain, i.name.lower()) > 0
                         for i in indices)
         if not indices or is_section or is_vector or not arity_ok:
-            out.add(name)
+            _mark(out, chain, name)
         for i in indices:
-            _walk(i, out, seen, ulow, rank_of)
+            _walk(i, out, seen, chain, rank_of)
         return
     if isinstance(obj, (list, tuple)):
         for item in obj:
-            _walk(item, out, seen, ulow, rank_of)
+            _walk(item, out, seen, chain, rank_of)
         return
     if isinstance(obj, dict):
         for item in obj.values():
-            _walk(item, out, seen, ulow, rank_of)
+            _walk(item, out, seen, chain, rank_of)
         return
     if id(obj) in seen:
         return
     seen.add(id(obj))
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         for f in dataclasses.fields(obj):
-            _walk(getattr(obj, f.name, None), out, seen, ulow, rank_of)
+            _walk(getattr(obj, f.name, None), out, seen, chain, rank_of)

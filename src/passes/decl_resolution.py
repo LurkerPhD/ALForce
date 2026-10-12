@@ -796,14 +796,27 @@ class DeclResolutionPass(Pass):
 
         # The walk needs each name's rank to tell a rank-matching element
         # subscript from a flat one, so publish the ranks it asks for.  Keyed
-        # by (unit, name) — a name alone cannot identify a scope.
+        # by (unit, name) — a name alone cannot identify a scope.  Every
+        # declared name is published (a scalar as rank 0): a scope that
+        # declares a SCALAR of the name is what a reference there resolves
+        # to, and it must answer before any outer array of the same name.
         rank_map = {}
         for unit, _vname, sym in gs.items_each_scope():
-            if sym.is_array and sym.dimensions:
-                rank_map[((unit or "").lower(), sym.name.lower())] = len(sym.dimensions)
+            rank = len(sym.dimensions) if (sym.is_array and sym.dimensions) else 0
+            rank_map[((unit or "").lower(), sym.name.lower())] = rank
 
-        def _rank_of(ulow: str, name_lower: str) -> int:
-            return rank_map.get((ulow, name_lower), 0)
+        def _rank_of(chain: list[str], name_lower: str) -> int:
+            # Innermost-first through the reference's scope chain, exactly as
+            # Fortran resolves the name: the first scope that DECLARES it
+            # answers, even when the answer is a scalar (which shields an
+            # outer array of the same name).  The walk hands us the chain
+            # because a reference inside a CONTAINS child resolves through
+            # its hosts (``src/hir/array_use.py``).
+            for scope in chain:
+                key = (scope, name_lower)
+                if key in rank_map:
+                    return rank_map[key]
+            return 0
 
         whole = names_used_whole(getattr(ctx, 'hir_units', None) or [], _rank_of)
         if not whole:

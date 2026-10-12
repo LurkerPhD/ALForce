@@ -835,3 +835,35 @@ gfortran 接受并跑出 `EXT=F`)。无 `USE` 时 include 正确。**待下一�
 
 **⇒ 对红测试(任务#107)**:L1 最明确(同根因第二发射点,可提 `gap:`);L2/L3 宜先写**钉死不可达/完备性**的
 断言(非新缺陷);L5 需先实测可达性。**本批 10 条 fix 本身已由 run 修掉,不作红测试。**
+
+### P10 [审计｜只读] `37a2e781` gap_char_func_result_name_in_body —— ROOT-CAUSE ×2
+
+**范围**:`37a2e781`(fix,2 文件)+ `0b601773`(其判别变体)。**方式**:监督者读全 diff + `tdd_log`
+根因段,并独立复核其中心论点(下表 `✓`)。**未复跑测试**(与 P9 同纪律)。
+
+**判词:ROOT-CAUSE(两半各自成立)** —— 与 P9 同形:把调用点"自行拼名"改成读**引用侧权威**。
+- **半①`src/lowering/stmt_hir.py`**:结果缓冲区实参由 HIR 裸名 `stmt.target.name.lower()`(发 `res.data()`,
+  而函数头声明 `_ret_quad_`)改为 `lower_expr(stmt.target)` 的答案 —— HIR 名→C++ 标识符的**唯一权威**
+  是引用侧 `_lower_variable`(经 `_ret_var_name` 覆盖 RESULT/函数名/ENTRY,经符号表 `cpp_name` 覆盖普通变量)。
+  同一语义两处拼法,只有引用侧是权威;调用点重抄一份映射即平行路线。`isinstance(tgt, CppVariableRef)`
+  是**结构化**判据,非名字特判。✓
+- **半②`src/lowering/expr_hir.py`**:运行期长度的 CHARACTER 实参(非本单元哑元,如假定长度结果视图)的
+  隐藏长度槽由字面量 `0` 改为 `.size()`。**独立复核**:语句形式 `abi/call_lowering._wrap_char_star_lvalue`
+  对同类实参确实发 `.size()`(数组元素走 `CppMethodCall(method="size")`,简单量走 `"<safe>.size"`)——
+  两种调用形式的答案由此对齐(此前 `0` 使被调方按零宽绑定)。✓
+- **红旗**:**none**。无 `==` 名特判、无 `.render()` 判等、无 ABI 前缀匹配、无裸运行期类型名、无新 sidecar。
+- **变体**:`gap_char_func_result_name_in_body_variant.f90`(去掉 `result(res)` 子句⇒结果名==函数名,
+  `ctx.result_name` 为空 ⇒ "只判 `lhs_name == result_name`" 的代理恒不命中;`pair = join2(pair,'')`
+  使结果名**又是写目标又是读实参** ⇒ 单条规则修不了两侧)。✓
+
+**遗留/待跟进**:
+- **R1 [低｜两处构造同一答案]** 语句形式简单量分支发 `CppFunctionCall(name="<safe>.size")`,表达式形式
+  新分支发 `CppMethodCall(method="size")` —— 文本同一,节点构造两种;因分处 abi 与 lowering 两模块,
+  不可共享 helper,属可接受。读者勿以为二者是同一条路。
+- **R2 [低｜范围外保留]** `stmt_hir` 的 `else` 分支对**非** `CppVariableRef` 目标(OPTIONAL 数组哑元的
+  `CppPtrDeref`)保持历史拼写 —— 日志实测:`lower_expr` 取 `None` 会把原本**大声失败**(`result_slot`
+  无匹配重载)变成**静默 SIGSEGV**,故保留。OPTIONAL 场景超出本条,未处理,属诚实留边界。
+- **R3 [低｜形式对称]** `.size()` 分支现在覆盖该类**全部**运行期长度非哑元实参;已由 base(嵌套调用)+
+  variant(结果名轴)两轴覆盖,无第三轴变体。
+
+**⇒ 对红测试(任务#107)**:本条**已由 run 修掉,不作红测试**。

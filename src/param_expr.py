@@ -246,15 +246,29 @@ def _param_lookup(param_values: Optional[Dict[str, str]], name: str,
     *renames* is the REFERRING unit's half of ``ctx.module_rename_map`` — the
     same authority ``expr_hir.resolve_rename``, ``ExprTypeResolutionPass._symbol``
     and ``src/hir/const_expr.eval_kind_constant`` dereference.
+
+    A name neither spelling answers may still be a constant: an
+    intrinsic-module KIND parameter (``ISO_FORTRAN_ENV`` ``INT64``, ...) is an
+    INTEGER named constant whose value is the processor's kind number (F2018
+    16.10.2), and it is declared in no Fortran source — so no constant table
+    and no symbol table holds it.  It is read from
+    ``intrinsic_module_kind_value``, the one place those numbers are put in
+    value form (the reference lowering reads the same helper), so a name
+    cannot fold to one value in an initializer and lower to another in an
+    expression.
     """
-    if not param_values or not name:
-        return None
-    if name in param_values:
-        return param_values[name]
-    if renames:
-        declared = renames.get(name)
-        if declared and declared in param_values:
-            return param_values[declared]
+    if name:
+        if param_values:
+            if name in param_values:
+                return param_values[name]
+            if renames:
+                declared = renames.get(name)
+                if declared and declared in param_values:
+                    return param_values[declared]
+        from src.intrinsics import intrinsic_module_kind_value
+        kind = intrinsic_module_kind_value(name)
+        if kind is not None:
+            return kind[1]
     return None
 
 

@@ -900,6 +900,18 @@ INTRINSIC_MODULE_KINDS = {
     },
 }
 
+# The kind parameters above serve two questions, and for one entity the two
+# answers differ.  As a KIND SELECTOR (``real(c_long_double)``) the table's
+# value is the storage the C++ side must use — 16 bytes, which is what
+# ``f2c_r16`` names.  As a named INTEGER constant READ AS A VALUE
+# (``k = c_long_double``, F2018 16.10.2) the answer is the processor's KIND
+# number, and there the two reference compilers disagree (gfortran 10, ifort
+# 16) — so a static table cannot state it, and for gfortran the storage width
+# would be silently wrong.  The value channel therefore answers only the
+# entries where the two questions coincide (every other entity here); the
+# divergent one keeps the loud failure it had rather than a wrong number.
+INTRINSIC_MODULE_KIND_WIDTH_ONLY = frozenset({"C_LONG_DOUBLE"})
+
 # Intrinsic-module named constants that are ARRAYS of kind values.  The
 # standard defines these as "the kind values of the types the processor
 # supports" (F2018 16.10.2), so their length AND their elements are the same
@@ -974,6 +986,35 @@ def intrinsic_module_kind(fortran_name: str) -> Optional[int]:
         val = kinds.get(fortran_name.upper())
         if val is not None:
             return val
+    return None
+
+
+def intrinsic_module_kind_value(fortran_name: str) -> Optional[tuple]:
+    """``(fortran_type, cpp_literal)`` for an intrinsic-module KIND parameter.
+
+    A kind parameter IS a named INTEGER constant whose value is the
+    processor's kind number (F2018 16.10.2), so a reference to one reads a
+    value exactly like ``IOSTAT_END`` does — and it is answered in the same
+    ``(type, literal)`` shape, from the same kind table the selector side
+    reads, so a selector cannot mean one thing in a declaration and another
+    in an expression.
+
+    ``None`` for the entities whose KIND NUMBER is not the storage width the
+    table states (``INTRINSIC_MODULE_KIND_WIDTH_ONLY``): a static table
+    cannot state a processor-dependent number, and the caller's loud
+    fallback is better than a silently wrong one.
+
+    Without this the value channel had no answer at all for these entities —
+    they are declared in no Fortran source — so a PARAMETER defined by one
+    was emitted as ``static f2c_i4 ik = int64;``, an identifier nothing
+    introduces, and the reference in an ordinary expression compiled to
+    whatever unrelated object happened to share the spelling.
+    """
+    if fortran_name and fortran_name.upper() in INTRINSIC_MODULE_KIND_WIDTH_ONLY:
+        return None
+    kind = intrinsic_module_kind(fortran_name)
+    if kind is not None:
+        return ("INTEGER", str(kind))
     return None
 
 

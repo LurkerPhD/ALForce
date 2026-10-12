@@ -1441,18 +1441,37 @@ def _lower_variable(expr: HirVariable, ctx: LowerContext) -> CppExpression:
     # ...and the ones whose C++ form is the VALUE itself (IOSTAT_END = -1,
     # C_NULL_CHAR = '\\0'): emitted as the literal the entity table states,
     # never through safe_ident — a literal is not an identifier.
-    from src.intrinsics import intrinsic_module_constant_value as _imcv
-    _c_val = _imcv(name)
-    if _c_val is not None:
-        return CppLiteral(value=_c_val[1])
-    c_ref = intrinsic_module_constant_ref(name)
-    if c_ref is not None:
-        # Pure C++ literal values (e.g. ISO_C_BINDING C_NULL_PTR → nullptr)
-        # must not go through safe_ident — a keyword would be escaped to a
-        # different identifier.
-        if c_ref == "nullptr":
-            return CppLiteral(value="nullptr")
-        return CppVariableRef(name=c_ref)
+    #
+    # The KIND parameters of those modules (ISO_FORTRAN_ENV INT64, ...) are
+    # the same shape again, with their value taken from the kind table — the
+    # one authority the parser's bridge, ``eval_kind_constant`` and
+    # ``ExprTypeResolutionPass`` read for those numbers (F2018 16.10.2).
+    #
+    # All of this is asked only when the name denotes NO declared entity in
+    # this scope.  An intrinsic-module entity is never declared in Fortran
+    # source, so its name is free to be declared by the program: a
+    # unit-local ``integer :: c_int`` is a different entity that wins, the
+    # same way the unit's own declarations win every other resolution in
+    # this function.  Answering the identifier from the table regardless
+    # emitted the kind NUMBER in its place (``c_int = 5`` came out as
+    # ``4 = 5``).
+    if ctx.global_symbols.get(name) is None:
+        from src.intrinsics import (intrinsic_module_constant_value as _imcv,
+                                    intrinsic_module_kind_value as _imkv)
+        _c_val = _imcv(name)
+        if _c_val is not None:
+            return CppLiteral(value=_c_val[1])
+        c_ref = intrinsic_module_constant_ref(name)
+        if c_ref is not None:
+            # Pure C++ literal values (e.g. ISO_C_BINDING C_NULL_PTR →
+            # nullptr) must not go through safe_ident — a keyword would be
+            # escaped to a different identifier.
+            if c_ref == "nullptr":
+                return CppLiteral(value="nullptr")
+            return CppVariableRef(name=c_ref)
+        _k_val = _imkv(name)
+        if _k_val is not None:
+            return CppLiteral(value=_k_val[1])
 
     # A CONTAINS child of the defining module references its own PUBLIC module
     # variables through host association; those are DEFINED under the

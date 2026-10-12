@@ -867,3 +867,51 @@ gfortran 接受并跑出 `EXT=F`)。无 `USE` 时 include 正确。**待下一�
   variant(结果名轴)两轴覆盖,无第三轴变体。
 
 **⇒ 对红测试(任务#107)**:本条**已由 run 修掉,不作红测试**。
+
+### P11 [审计｜只读] `f11edcc1` gap_local_char_param_concat_undeclared —— ROOT-CAUSE(8 文件全域)
+
+**范围**:`f11edcc1`(fix,8 文件/687 插入)+ `e34542c9`(判别变体)。**方式**:只读子代理读全 diff + `tdd_log` 根因段
++ 上下游权威代码;监督者独立复核**可廉价核实**的关键事实(下表 `✓`)。**未复跑测试**(与 P9/P10 同纪律)。
+
+**判词:ROOT-CAUSE** —— 根因是**权威缺域**,不是判据偏移:CHARACTER 常量表达式是合法 Fortran 常量
+(F2018 10.1.12),而常量权威 `hir/const_expr.py` 只实现 INTEGER 域、渲染权威 `param_expr.py` 覆盖
+INTEGER/REAL/LOGICAL/COMPLEX/HOLLERITH —— **合法输入无规则可答**,`//` 落到整数算子集外返 None ⇒
+折叠失败 ⇒ PARAMETER 不物化 ⇒ 使用点悬空。修的是"缺的那条规则"。
+
+**落点(全部在定义该行为的结构上)**:
+- `hir/const_expr.py`(HIR 常量权威):新增 CHARACTER 域 `character_constant_value`;抽出**唯一**名字解析
+  `bind_named_constant` 两域共用(同一 rename 解引用 / 同一环检测 / 同一 innermost-first);`CHAR·ACHAR`
+  键在 **Fortran 内建名**(`CHARACTER_RESULT_INTRINSICS.get(name.upper())`)—— 避开铁律①(不键在 C++ 运行期名)✓。
+- `param_expr.py`(渲染权威):`//`/CHAR/ACHAR/字面量三处**委托** `hir.const_expr`,无第二份折叠;`_DictScope`
+  是既有 `param_values` 的只读视图(非新 sidecar)。
+- `type_mapping.py`(字面量拼写权威):一份转义器 + 逆读器,生产方与逆读器同规则;控制字节走三位八进制。
+- `runtime/fortran_string.h`(SCAN 语义定义处):同宽单模板重载(N 绑两操作数)改 (ptr,len) 归一化 ——
+  与紧邻 INDEX 既有做法一致。
+- `hir/params.py` 抽 `is_parameter_decl`;`passes/{ast_to_hir,char_len_resolution,lower_to_cppir}.py` 消费同一权威。
+- `ConstantScope` Protocol **未削弱** pass 门禁(门禁扫 `ctx.X`;Protocol 只放宽 mypy 形参类型);新读的
+  `module_rename_map` 已进 `requires`,键 `(file_id, unit)` 与生产键逐位一致 ✓。
+
+**红旗**:**none**(四项代理形态逐条核对为空;无新 ctx 字段/sidecar)。
+
+**遗留/待跟进(已复核者标 ✓)**:
+- **S1 [中｜越界语义顺带改 + 无测试 + 注释自相矛盾 + 兄弟不一致]** SCAN 的 set 语义由 `len_trim()` 改为
+  **完整声明长度**(`_slen(fstring<N>)=N` ✓),据 F2018 16.9.168 这是**对的**(基线使 `SCAN('ab cd',' ')` 错答 0);
+  但 (a) 本 gap 与变体的 set 均无尾空白 ⇒ **不被任何测试覆盖**;(b) 同一 hunk 新增模板注释称"set is taken
+  TRIMMED"与 `_scan_n` 注释自相矛盾;(c) **兄弟内建 `verify`(2389 行)仍 `set.len_trim()`** ✓ ——
+  SCAN 与 VERIFY 从此对"set 是否去尾空白"**不一致**。建议:修矛盾注释;VERIFY 同族缺陷另立条目。
+- **S2 [中｜文本中介伪造符号,设计最脆环]** `_DictScope._symbol` 把 `param_values` 里的**渲染后 C++ 文本**经
+  `cpp_literal_payload` 读回再 `fortran_literal_text` 重拼成 Fortran 字面量交回求值器;读写对无损(故结论正确),
+  但任何一位转义器改动都会同时影响它。
+- **S3 [中｜静默错宽类未关闭]** 折叠失败仍静默:声明落 `f2c::fstring<0>`(存不住/印不出)而非报错。作者已披露
+  `character(len=*), parameter :: c = achar(233)` 修复前后**都**产 `fstring<0>`(`_is_default_char_code` 上界挡在
+  通道外);同处 doc(2186-2198)自称正是它阻止 `fstring<0>`,与该残留**直接冲突**。
+- **S4 [低｜环引用与未命中被合并]** `bind_named_constant` 用 `return name, None` 同时表示两者;一个名为
+  `int64/real64` 的**局部** PARAMETER 若被环引用,现在会解析成 ISO_FORTRAN_ENV kind 值而非 None(极窄行为变化)。
+- **S5 [低｜消费者侧调用而非唯一生产方]** `_param_init_text` 规则在 type_mapping(对),却在 lowering 三处逐点调;
+  理由之一是既有 `lower_to_cppir._fortran_to_cpp_string`(419 行,局部转义器**不**转义控制字节 = raw 字节真源)未被收编。
+- **S6 [低｜文档/常量小疵]** `const_expr.py:156` 写"0..255"而 `:232/:241` 写"127" ✓(同文件两处 docstring 互相打脸);
+  `is_parameter_decl` 仅 2 处采用,`param_collect/save_param/module_use/kind_resolution/symbol_collector/ast_to_hir`
+  仍各自拼写该判据(部分统一)。
+
+**⇒ 对红测试(任务#107)**:S1 最明确 —— SCAN 的 set-不修剪语义**改了却无测试**,且兄弟 `verify` 不一致,
+可提一个 `gap:`(VERIFY 家族)钉住"set 含尾空白时 VERIFY 也应视其为成员"。**本条 fix 已由 run 修掉,不作红测试。**

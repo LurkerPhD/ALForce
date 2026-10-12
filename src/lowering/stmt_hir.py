@@ -41,6 +41,7 @@ from src.hir.nodes import (
     HirCppDirective, HirOmpDirective, HirStmt, HirUnit,
     HirVariable, HirArrayRef, HirSubstringRef, HirBinaryOp,
     HirUnaryOp, HirFunctionCall, HirCallArg, HirImpliedDo, HirLiteral,
+    HirArrayConstructor,
 )
 from src.lowering.expr_hir import (
     lower_expr, expr_to_str, LowerContext, _safe_array_name,
@@ -4093,6 +4094,40 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
                 args=[CppLiteral(value=str(dim)), lo])))
         return out
 
+    # ── R928 SOURCE= / MOLD= (the alloc-opt-list) ──────────────────────
+    # Which structure fixes the allocation object's shape, in F2018 9.7.1.2's
+    # own order: the object's allocate-shape-spec-list if it has one, and
+    # otherwise the source-expr.  The option's shape is the operand's extent
+    # list, a run-time property with no expression to name, so that resize goes
+    # through the runtime (``f2c::resize_like``).
+    #
+    # Only an operand that IS a shaped array can supply a shape: a SCALAR does
+    # not (``allocate(d(l:h), source=.false.)`` is legal and takes its shape
+    # from the bounds — verified against gfortran 13), and neither does an array
+    # constructor (``[(i,i=1,n)]``), which is a value sequence rather than a
+    # shaped array.  ``_rhs_is_array_valued`` is the existing authority for the
+    # first half; the constructor kinds are the operand set the runtime's sizing
+    # path does not accept (``resize_like``'s ``_has_to_arr`` boundary).
+    #
+    # SOURCE= then also supplies the values; MOLD= stops at the shape and type
+    # parameters.
+    opt_expr = stmt.source if stmt.source is not None else stmt.mold
+    opt_cpp = lower_expr(opt_expr, ctx) if opt_expr is not None else None
+    opt_is_shaped_array = (
+        opt_expr is not None and opt_cpp is not None
+        and _rhs_is_array_valued(opt_expr, ctx)
+        and not isinstance(opt_expr, (HirImpliedDo, HirArrayConstructor)))
+    source_copy = stmt.source is not None and opt_cpp is not None
+
+    def _shape_resize(target: CppExpression,
+                      own_bounds: List[CppExpression]) -> CppExpression:
+        """The ALLOCATE's resize: the object's own allocate-shape-spec-list
+        when it has one (F2018 9.7.1.2 gives it precedence), else the
+        alloc-opt's extent list, else a zero-argument resize."""
+        if own_bounds or not opt_is_shaped_array or opt_cpp is None:
+            return CppMethodCall(target=target, method="resize", args=own_bounds)
+        return CppFunctionCall(name="f2c::resize_like", args=[target, opt_cpp])
+
     for alloc in stmt.allocations:
         # An allocation shape is a subscript-triplet list: each dimension is
         # either a bare extent expression (ALLOCATE(z(n)) → n elements) or a
@@ -4132,8 +4167,10 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         if alloc.target is not None:
             tgt = lower_expr(alloc.target, ctx)
             if tgt is not None:
-                stmts.append(_resize_stmt(CppMethodCall(
-                    target=tgt, method="resize", args=dim_exprs)))
+                stmts.append(_resize_stmt(_shape_resize(tgt, dim_exprs)))
+                if source_copy:
+                    stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
+                        left=tgt, op=" = ", right=opt_cpp)))
                 stmts.extend(_bound_stmts(tgt, bound_sets))
                 continue
         # ALLOCATE(CHARACTER(LEN=expr) :: var) — type-spec allocation of a
@@ -4173,8 +4210,10 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         # — a bare identifier would be undeclared in the generated TU.
         ext_ref = external_module_var_ref(alloc.name.lower(), ctx)
         if ext_ref is not None and not isinstance(ext_ref, CppLiteral):
-            stmts.append(_resize_stmt(CppMethodCall(
-                target=ext_ref, method="resize", args=dim_exprs)))
+            stmts.append(_resize_stmt(_shape_resize(ext_ref, dim_exprs)))
+            if source_copy:
+                stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
+                    left=ext_ref, op=" = ", right=opt_cpp)))
             stmts.extend(_bound_stmts(ext_ref, bound_sets))
             continue
         # Replace Fortran % with C++ . for struct member access
@@ -4186,8 +4225,10 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         # definition symbol — a bare identifier would be undeclared in the TU
         # (gap_module_save_init_and_alloc).
         tgt_ref = _own_module_ref_or_ident(alloc.name.lower(), ctx, safe_name)
-        stmts.append(_resize_stmt(CppMethodCall(
-            target=tgt_ref, method="resize", args=dim_exprs)))
+        stmts.append(_resize_stmt(_shape_resize(tgt_ref, dim_exprs)))
+        if source_copy:
+            stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
+                left=tgt_ref, op=" = ", right=opt_cpp)))
         stmts.extend(_bound_stmts(tgt_ref, bound_sets))
     return stmts if stmts else None
 

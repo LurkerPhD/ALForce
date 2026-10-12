@@ -1499,8 +1499,18 @@ class FortranASTToHIRPass(Pass):
                 char_len=self._convert_expr(a.get("char_len"))
                 if a.get("char_len") else None,
             ))
-        return HirAllocate(allocations=allocs,
-                           stat_var=node.get("stat_var", ""), label=label)
+        return HirAllocate(
+            allocations=allocs,
+            stat_var=node.get("stat_var", ""),
+            # R928 SOURCE=/MOLD=: statement-level like stat_var (the
+            # alloc-opt-list is a sibling of the allocation list).  Each is an
+            # expression, so it goes through the ordinary expression converter
+            # — that is what puts its names in front of every HIR walker.
+            source=self._convert_expr(node.get("source"))
+            if node.get("source") else None,
+            mold=self._convert_expr(node.get("mold"))
+            if node.get("mold") else None,
+            label=label)
 
     def _convert_deallocate(self, node: dict, label: int) -> HirDeallocate:
         names, targets = [], []

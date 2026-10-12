@@ -553,6 +553,10 @@ HIR_EXPR_CHILD_ATTRS = (
     'lower_expr', 'upper_expr', 'target_substr_lo', 'target_substr_hi',
     'condition', 'while_condition', 'computed_expr',     # construct heads
     'expression', 'mask', 'length_expr', 'char_len', 'init_value',
+    # ALLOCATE's R928 alloc-opt expressions.  They live on the STATEMENT, like
+    # ``stat_var`` — the alloc-opt-list is a sibling of the allocation list —
+    # so a walker that descends only through ``allocations`` never sees them.
+    'source', 'mold',
     # I/O: the format expression, the record number and the internal-file
     # expression — plus the F2018 R1209 character-expr specifiers.  These are
     # the ones whose absence caused the defect: a call in an I/O statement
@@ -916,9 +920,19 @@ class HirEquivStmt(HirStmt):
 
 @dataclass
 class HirAllocate(HirStmt):
-    """ALLOCATE statement."""
+    """ALLOCATE statement.
+
+    ``source`` / ``mold`` carry the R928 alloc-opts of the same name; like
+    ``stat_var`` they are statement-level, because the alloc-opt-list is a
+    sibling of the allocation list (F2018 R927).  ``source`` supplies the
+    allocation object's shape and its initial VALUES; ``mold`` supplies the
+    shape (and type parameters) only.  Either way the shape is what the option
+    contributes, so the two are the same statement with and without the copy.
+    """
     allocations: List[HirAllocation] = field(default_factory=list)
     stat_var: str = ""
+    source: Optional[HirExpr] = None
+    mold: Optional[HirExpr] = None
 
 
 @dataclass

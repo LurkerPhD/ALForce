@@ -561,9 +561,25 @@ class ImplicitResolverPass(Pass):
                     ImplicitResolverPass._record_loc(first_locs, name, stmt)
         elif isinstance(stmt, HirAllocate):
             for alloc in stmt.allocations:
-                if alloc.name:
+                # The allocation OBJECT as a NAME — for the case the HIR
+                # carries no structured target (a bare ``ALLOCATE(x)``, whose
+                # only trace is ``name``).  A member chain (``ALLOCATE(v%data)``)
+                # HAS a target, and its base variable is reached by the
+                # ``hir_expr_positions`` sweep below; ``alloc.name`` is then the
+                # FLAT ``base%member`` path (parser ``_flatten_alloc_name``),
+                # which is not an identifier at all.  Minting a symbol for it
+                # declared ``f2c_r4 to%dbl_value = {0};`` — a declaration whose
+                # name cannot be written in C++.
+                if alloc.name and alloc.target is None:
                     result.add(alloc.name.lower())
                     ImplicitResolverPass._record_loc(first_locs, alloc.name, stmt)
+            # R928 SOURCE=/MOLD= operands.  They are statement-level (the
+            # alloc-opt-list is a sibling of the allocation list), so the
+            # ``hir_expr_positions`` sweep below does not reach them — a name
+            # spelled only inside one would get no implicit type.
+            for _opt in (stmt.source, stmt.mold):
+                ImplicitResolverPass._collect_from_expr(
+                    _opt, result, func_names, first_locs, stmt)
         elif isinstance(stmt, HirPointerAssignment):
             if stmt.pointer_name:
                 result.add(stmt.pointer_name.lower())

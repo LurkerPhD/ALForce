@@ -4935,26 +4935,84 @@ class FortranParser(_ExprMixin):
 
     # ── ALLOCATE / DEALLOCATE ──────────────────────────────────
 
+    #: F2018 R928 ``alloc-opt`` keywords.  The alloc-opt-list is a SIBLING of
+    #: the allocation-list (R927), so one of these names opening an option is
+    #: never an allocation OBJECT — reading it as one emitted the keyword as a
+    #: variable (``f2c_r4 source = {0}; source.resize();``).
+    _ALLOC_OPT_KEYWORDS = ("STAT", "SOURCE", "MOLD", "ERRMSG")
+
+    def _try_parse_allocate_opt(self) -> Optional[tuple]:
+        """Parse one ALLOCATE ``alloc-opt`` (R928), or return None.
+
+        The production is answered by its STRUCTURE — one of
+        ``_ALLOC_OPT_KEYWORDS`` followed by ``=`` — not by the keyword text
+        alone.  An allocation object may legitimately be called ``source`` or
+        ``stat`` (Fortran reserves none of these names), and it is followed by
+        ``(``/``%``/``,``/``)`` instead, so the two lists cannot be confused:
+        ``ALLOCATE(source(3))`` is one allocation, ``ALLOCATE(a, source=b)`` is
+        an option.
+
+        Returns ``(keyword, value)``; ``STAT`` keeps its historical bare-name
+        string (its lowering resolves the name through ``cpp_name``), while the
+        ``source-expr`` options return the parsed expression node.  On success
+        the keyword and ``=`` are consumed; on failure the position is
+        untouched.
+        """
+        tok = self.peek()
+        if tok.kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            return None
+        keyword = tok.value.upper()
+        if keyword not in self._ALLOC_OPT_KEYWORDS:
+            return None
+        nxt = self.tokens[self.pos + 1] if self.pos + 1 < len(self.tokens) else None
+        if nxt is None or nxt.kind != TokenKind.OPERATOR or nxt.value != "=":
+            return None
+        self.advance()  # the keyword
+        self.advance()  # =
+        if keyword == "STAT":
+            return keyword, str(self.advance().value)
+        return keyword, self.parse_expression()
+
     def parse_allocate(self) -> Allocate:
         """Parse ALLOCATE statement: ALLOCATE(var(sizes), ... [, STAT=status])
 
         Also handles the type-spec form ``ALLOCATE(CHARACTER(LEN=expr) ::
         var, ...)`` where the CHARACTER length applies to every allocation
         target in the list.
+
+        The trailing ``alloc-opt-list`` (R928: ``STAT=`` / ``SOURCE=`` /
+        ``MOLD=`` / ``ERRMSG=``) is a SIBLING of the allocation list, so it is
+        recognized with the allocation list still open: an option is never a
+        second allocation target.  Reading ``source=from%dbl_value`` as one
+        emitted the keyword itself as a variable and dropped the expression
+        behind it (``f2c_r4 source = {0}; source.resize();``).
         """
         self.advance()  # consume ALLOCATE
         self.expect(TokenKind.DELIMITER, "(")
         allocations = []
         stat_var = ""
+        source = None
+        mold = None
         char_len = None
         while not self.match(TokenKind.DELIMITER, ")"):
-            # Check for STAT=
-            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and \
-               self.peek().value.upper() == "STAT":
-                self.advance()  # STAT
-                self.expect(TokenKind.OPERATOR, "=")
-                stat_var = str(self.advance().value)
-                break
+            # R928 alloc-opt.  Answered before the allocation item, because
+            # the two productions start with the same kind of token.
+            opt = self._try_parse_allocate_opt()
+            if opt is not None:
+                keyword, value = opt
+                if keyword == "STAT":
+                    stat_var = value
+                elif keyword == "SOURCE":
+                    source = value
+                elif keyword == "MOLD":
+                    mold = value
+                # ERRMSG is recognized so it can never be mistaken for an
+                # allocation object; it carries a message the program could
+                # only read after a failed allocation, and this runtime's
+                # resize() reports a status without a message.
+                if self.match(TokenKind.DELIMITER, ","):
+                    self.advance()
+                continue
             # ``CHARACTER(LEN=expr) ::`` type-spec: one per ALLOCATE, before
             # the allocation list; its length applies to every target.
             if char_len is None:
@@ -4974,7 +5032,8 @@ class FortranParser(_ExprMixin):
                 self.advance()
         if self.match(TokenKind.DELIMITER, ")"):
             self.advance()
-        return Allocate(allocations=allocations, stat_var=stat_var)
+        return Allocate(allocations=allocations, stat_var=stat_var,
+                        source=source, mold=mold)
 
     def _try_parse_allocate_type_spec(self) -> Optional[Any]:
         """Parse an ALLOCATE type-spec ``CHARACTER(char-selector) ::``.

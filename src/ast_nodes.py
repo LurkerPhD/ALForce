@@ -663,9 +663,19 @@ class ForallConstruct(ASTNode):
 
 @dataclass
 class Allocate(ASTNode):
-    """ALLOCATE statement."""
+    """ALLOCATE statement (F2018 R927).
+
+    ``allocations`` holds the allocation-list; ``stat_var``/``source``/``mold``
+    hold the R928 ``alloc-opt-list``, which is a SIBLING of that list — they
+    are statement-level for the same reason ``stat_var`` always was.
+    ``source`` is the ``SOURCE=`` expression (the allocation object's shape AND
+    its initial values); ``mold`` is the ``MOLD=`` expression (shape and type
+    parameters only — no values are copied).
+    """
     allocations: list = field(default_factory=list)  # list of {"name": var_name, "shape": [exprs]}
     stat_var: str = ""  # STAT= variable name
+    source: Any = None  # SOURCE= expression (R928), or None
+    mold: Any = None    # MOLD= expression (R928), or None
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.ALLOCATE

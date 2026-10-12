@@ -1092,6 +1092,23 @@ public:
         return _resize_impl(dims, static_cast<int>(sizeof...(D)));
     }
 
+    // ALLOCATE me(.., SOURCE=x / MOLD=x): size this descriptor to *a*'s
+    // extents.  The member ``f2c::resize_like`` forwards to, declared here
+    // because it is the type's own sizing operation; the operand set is any
+    // array-shaped type (``f2c::arr``, a section view, a native descriptor),
+    // i.e. exactly the ``_has_to_arr`` set the whole-array assignment accepts.
+    //
+    // The extents come from the operand's MATERIALIZATION — the one hook that
+    // set shares — for the same reason ``f2c::arr::resize_like`` does.
+    template<typename A,
+             typename std::enable_if_t<_has_to_arr<std::decay_t<A>>::value, int> = 0>
+    int resize_like(const A& a) {
+        arr<T, Rank> av = a.to_arr();
+        ptrdiff_t dims[Rank];
+        for (int k = 0; k < Rank; ++k) dims[k] = av.dims()[k];
+        return _resize_impl(dims, Rank);
+    }
+
     // ── ALLOCATE(v(lo:hi)) — set one dimension's lower bound ────────
     // ``resize`` sizes the storage and leaves every lower bound at 1;
     // generated code lowers an explicit non-unity bound to

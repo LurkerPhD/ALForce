@@ -1400,6 +1400,27 @@ struct arr {
         } catch (...) { return 1; }
     }
 
+    // ALLOCATE(..., SOURCE=x / MOLD=x) on an operand: size this array to *a*'s
+    // extents.  The member the free ``f2c::resize_like`` forwards to; see there
+    // for why the operand's extents, and not an expression, are the argument.
+    //
+    // The extents are read from the operand's MATERIALIZATION, which is the one
+    // hook every array-shaped operand already provides — asking each type for
+    // its own ``dims()`` would instead leave every section (``arr::slice_proxy``,
+    // ``fortran_array::slice_view``) without one, and a section IS a legal
+    // SOURCE= operand (``allocate(h%data, source=b(2:n))``).
+    //
+    // The list is unpacked into the ONE ``resize`` above: that one is variadic
+    // (``resize(d0, ..., dn-1)``) and its rank check is a ``static_assert``, so
+    // an ``std::array`` argument would not deduce — the dimensions have to be
+    // spelled out one by one.
+    template<typename A,
+             typename std::enable_if_t<_has_to_arr<std::decay_t<A>>::value, int> = 0>
+    int resize_like(const A& a) {
+        const std::array<int, N> d = a.to_arr().dims();
+        return _resize_dims(d, std::make_index_sequence<N>{});
+    }
+
     // Dimension queries
     // Shape adapter for the shared section scan (see arrs_section).
     struct _shape_a {
@@ -2331,6 +2352,15 @@ struct arr {
         T* d = _p; const int n = capacity();
         for (int i = 0; i < n; ++i) d[i] /= s;
         return *this;
+    }
+
+private:
+    // Spread an extent list into the variadic ``resize`` above.  A private
+    // detail of ``resize_like`` — the rank is a template parameter here, so
+    // the argument count is always exactly N.
+    template<size_t... Is>
+    int _resize_dims(const std::array<int, N>& d, std::index_sequence<Is...>) {
+        return resize(d[Is]...);
     }
 };
 
@@ -4350,5 +4380,27 @@ inline void _sec_scan(const Shape& shape, int* off, int* step, int* cnt,
     cnt[d] = (hi - lo) / st + 1;
     _sec_scan<R>(shape, off, step, cnt, ext, an...);
 }
+
+// ── ALLOCATE(..., SOURCE=expr / MOLD=expr): the operand's SHAPE ────────
+// F2018 9.7.1.2 gives the allocation object the shape of the source-expr, so
+// an alloc-opt with an array-valued operand must size the object to that
+// operand's extents.  Those extents are a run-time property of the operand,
+// not an expression: an assumed-shape dummy (``subroutine s(b); real :: b(:)``)
+// has extents only its descriptor knows, and even an explicit-shape name would
+// have to be spelled out one dimension at a time.
+//
+// ``resize_like`` is that operation — the ALLOCATE-side counterpart of the
+// whole-array assignment.  It is also the DIMENSIONS and never the element
+// count: a rank-N operand must size the object to N dimensions, where a rank-1
+// ``resize(total)`` would leave ``_dims`` one-dimensional and corrupt every
+// later subscript.
+//
+// One free function over two member implementations, each beside the type it
+// sizes (``arr`` here, ``fortran_array`` in fortran_descriptor.h).  There is
+// deliberately NO fallback overload: a destination that cannot be sized from
+// an extent list must fail to compile rather than silently allocate something
+// of the wrong shape.
+template<typename D, typename A>
+inline int resize_like(D& dst, const A& a) { return dst.resize_like(a); }
 
 } // namespace f2c

@@ -158,6 +158,13 @@ class _HirVarCollector:
             for _al in getattr(stmt, 'allocations', []) or []:
                 for _sh in getattr(_al, 'shape', []) or []:
                     self._visit_expr(_sh)
+            # R928 SOURCE=/MOLD= are statement-level, so the ``allocations``
+            # loop above never reaches them; a name used ONLY there still needs
+            # its declaration kept (``allocate(a, source=b)`` with ``b`` also
+            # spelled as a procedure elsewhere emitted ``f2c::resize_like(a, b)``
+            # against no declaration at all).
+            self._visit_expr(getattr(stmt, 'source', None))
+            self._visit_expr(getattr(stmt, 'mold', None))
 
     def _visit_expr(self, expr: Any) -> None:
         """Recursively collect variable names from an HIR expression."""

@@ -502,16 +502,24 @@ class ExprTypeResolutionPass(Pass):
         reference would stay untyped -> H008
         (``gap_generic_dispatch_nonvalue_actual``).
 
-        Only a bare ``HirVariable`` THIS UNIT DECLARES NO VARIABLE OF is a
-        designator here — a name with its own symbol has that symbol's type
-        (a ``type(c_ptr)`` actual of a generic is a C_PTR, never the
-        procedure another specific of the same generic declares), and a
-        call, an array element or a member access is an expression whose own
-        rule already gives its type.
+        Only a bare ``HirVariable`` that denotes NO data entity is a
+        designator here — a name that resolves to a variable has that
+        variable's type (a ``type(c_ptr)`` actual of a generic is a C_PTR,
+        never the procedure another specific of the same generic declares),
+        and a call, an array element or a member access is an expression
+        whose own rule already gives its type.  The question is asked of the
+        symbol table's per-unit resolution (``is_data_entity``: the unit's
+        own scope, then the host-association chain, then the global scope),
+        NOT of the unit's own scope alone: a CONTAINS child whose host
+        declares the name denotes the HOST's entity and its value, so asking
+        ``lookup_current`` called that host INTEGER a code address and the
+        emitted call handed its address to a ``void*`` slot
+        (gap_contained_ancestor_var_actual_unwrapped: ``call g%get(eee)``
+        inside a contained ``go`` emitted ``&eee_``, which no scope declares).
         """
         if not isinstance(expr, HirVariable) or not expr.name:
             return
-        if self._ctx.global_symbols.lookup_current(expr.name.lower()) is not None:
+        if self._ctx.global_symbols.is_data_entity(expr.name.lower()):
             return
         if not any(dummy_is_procedure(d) for d in dummies):
             return

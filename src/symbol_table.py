@@ -674,6 +674,42 @@ class ScopedSymbolTable:
         sym = self.lookup_current(name)
         return sym is not None and sym.is_dummy
 
+    def is_data_entity(self, name: str) -> bool:
+        """Whether *name*, resolved here, denotes a DATA entity.
+
+        A name denotes either an entity (a variable, an array, a named
+        constant — whose VALUE the referencing unit uses) or a procedure
+        (whose value is the entry point, not data).  WHICH of the two is what
+        a consumer must know before it can treat a reference as a value, and
+        the only place that answers it is the symbol the name RESOLVES to
+        (AGENTS §8: name → attribute is the table's question).
+
+        Resolution is the ordinary per-unit one (``lookup``: the unit's own
+        scope, then the host-association chain, then the global scope), NOT
+        the unit's own scope alone.  A CONTAINS child that references a name
+        its HOST declares denotes the host's entity (F2018 19.5.4 host
+        association) — asking ``lookup_current`` reads that reference as "no
+        entity here", i.e. as a procedure, which is what handed a host
+        INTEGER's address to a ``procedure(iface)`` slot
+        (gap_contained_ancestor_var_actual_unwrapped).
+
+        The procedure roles the table records are three attributes on a
+        symbol — a program unit / ENTRY (``is_procedure``), an EXTERNAL
+        (``is_external``), a statement function (``is_stmt_func``) — plus the
+        procedure DUMMY, whose role is the (``is_dummy``,
+        ``used_as_function``) pair (``is_dummy_procedure_symbol``).  A name
+        with NO symbol is not a data entity either: an undeclared name
+        written at a ``procedure(iface)`` dummy denotes the procedure itself
+        (F2018 15.5.2.4), and a consumer that reads this as "not data" keeps
+        the code-address meaning it had.
+        """
+        sym = self.lookup(name)
+        if sym is None:
+            return False
+        if sym.is_procedure or sym.is_external or sym.is_stmt_func:
+            return False
+        return not (sym.is_dummy and getattr(sym, 'used_as_function', False))
+
     def is_dummy_procedure_symbol(self, name: str) -> bool:
         """Whether *name*, resolved here, is a PROCEDURE dummy.
 

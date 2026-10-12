@@ -291,11 +291,25 @@ def proc_address_fn_name() -> str:
 
     A CONTAINS (internal) procedure is lowered to a C++ lambda, and the
     Fortran ABI hands a procedure to a ``procedure(iface)`` dummy as an
-    opaque code address (``void*``).  A lambda with no capture-default
-    already publishes that address; ``f2c::proc_address`` is where the
-    conversion is spelled, so lowering emits a call rather than C++ syntax.
-    Single authority for the spelling (see ``range_type_name`` for why the
-    runtime name lives in this module).  See ``abi/arg_classes.py``'s
-    ``contained_proc`` and ``runtime/abi_mangle.h``.
+    opaque code address (``void*``).  The closure captures its host's locals
+    (host association, F2018 19.5.4), so its own address cannot carry the
+    binding; ``f2c::proc_address`` is where the bound address is produced, so
+    lowering emits a call rather than C++ syntax.  Single authority for the
+    spelling (see ``range_type_name`` for why the runtime name lives in this
+    module).  See ``abi/arg_classes.py``'s ``contained_proc`` and
+    ``runtime/abi_mangle.h``.
     """
     return "f2c::proc_address"
+
+
+def proc_scope_type_name() -> str:
+    """C++ runtime type of a host activation's handed-out-procedure scope.
+
+    The counterpart of ``proc_address_fn_name``: an internal procedure's
+    bound address is valid only while its host activation is live, so a
+    procedure that hands one out declares ``f2c::proc_scope`` at its entry
+    and the runtime releases the activation's bindings at exit
+    (``runtime/abi_mangle.h``).  Lowering asks for the type name here
+    instead of spelling the runtime class in generated code.
+    """
+    return "f2c::proc_scope"

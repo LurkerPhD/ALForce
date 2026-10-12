@@ -393,12 +393,12 @@ def _contained_address_refs(node: Any) -> Set[str]:
     the generic dataclass descent (AGENTS rule #8: one traversal, one
     answer).
 
-    The two consumers are the ones that must agree with that stamp: which
-    child lambdas get an empty capture-default (``_lower_contains_lambdas``,
-    filtered to the host's own children) and which child depends on another
-    (``_order_contains_by_dependency`` — a name handed out is RESOLVED at the
-    reference point, so the callee's lambda must be declared first, exactly
-    as a called one must).
+    The consumer is ``_order_contains_by_dependency``: a name handed out is
+    RESOLVED at the reference point, so the callee's lambda must be declared
+    first, exactly as a called one must.  (The capture-default is no longer a
+    consumer — a handed-out child keeps ``[&]`` like every other child, since
+    the ABI address of a capturing closure is the runtime's business; see
+    ``runtime/abi_mangle.h``.)
     """
     from dataclasses import fields, is_dataclass
     from src.hir.nodes import HirCallArg
@@ -424,6 +424,41 @@ def _contained_address_refs(node: Any) -> Set[str]:
 
     _visit(node)
     return found
+
+
+def _hands_out_contained_address(hu: Any) -> bool:
+    """Whether this unit hands out an internal procedure's code address.
+
+    Such a unit declares the runtime's ``f2c::proc_scope`` at its entry, so
+    the bindings its activation claims are released when it returns — the
+    address of an internal procedure is valid only while its host instance
+    is active (F2018 NOTE 12.18), and the next activation of the same host
+    must reuse the same bound address.
+
+    The unit's OWN body answers this, because a child's address can only be
+    handed out from code inside the unit that declares it — the host owns the
+    lambdas of its children, so a child handed out from a SIBLING's body
+    (``call consume(pass_cb)`` with both children of one host) is still this
+    host's activation.  The answer is ``_contained_address_refs``'s over the
+    whole unit: the same ``arg_abi`` stamp, the same walk, so this predicate
+    and the dependency ordering can never disagree about which names cross
+    the ABI.
+    """
+    return bool(_contained_address_refs(hu))
+
+
+def _proc_scope_decl(hu: Any) -> CppVarDecl:
+    """The activation scope declaration for a unit handing out an address.
+
+    The name is derived from the unit's own name (lowercased, like every
+    other C++ identifier here) so two units in one file — or a unit and its
+    CONTAINS child — never collide; the runtime type comes from ``abi/names``
+    like every other runtime spelling.
+    """
+    from src.abi.names import proc_scope_type_name
+    name = f"_f2c_proc_scope_{hu.name.lower() if hu.name else 'main'}"
+    return CppVarDecl(name=name,
+                      type=CppFundamentalType(proc_scope_type_name(), 0))
 
 
 def _order_contains_by_dependency(
@@ -711,13 +746,6 @@ class LowerToCppIRPass(Pass):
     # units may share.  ``_enter_unit_context`` sets it; ``_enter_child_context``
     # reads it as the child's host.
     _parent_hu: Any = None
-
-    # The unit currently being lowered's CONTAINS children whose ADDRESS
-    # crosses the ABI as a code address (read off the classifier's
-    # ``arg_abi``, see ``_collect_contained_address_names``).  Those lambdas
-    # are emitted with an EMPTY capture-default; every other child keeps
-    # ``[&]``.  Empty for a unit with no such child, which is the common case.
-    _contained_address_names: Set[str] = set()
 
     # ── LowerContext builder ─────────────────────────────────────────
 
@@ -2812,11 +2840,16 @@ class LowerToCppIRPass(Pass):
             params=child_params,
             body=child_body,
             return_type=ret_type if not is_void_cpp_type(ret_type) else None,
-            # Empty capture-default when this child's ADDRESS is handed to a
-            # procedure dummy (see ``_lower_contains_lambdas``): a capturing
-            # closure has no function-pointer conversion, and the ABI carries
-            # a procedure as an opaque code address.
-            capture="" if c_name in self._contained_address_names else "&",
+            # Capture by reference, always: an internal procedure sees its
+            # host's locals through host association (F2018 19.5.4), whether
+            # it is CALLED from the host or has its code address handed to a
+            # ``procedure(iface)`` dummy.  The two cases differ in what
+            # crosses the ABI, not in what the body may reference, so there
+            # is nothing here to decide — a closure that captures nothing
+            # captures nothing with ``[&]`` either.  Publishing the address
+            # of a capturing closure is the runtime's job
+            # (``f2c::proc_address``), never a reason to drop the capture.
+            capture="&",
         )
         return c_name, lambda_node
 
@@ -2971,29 +3004,6 @@ class LowerToCppIRPass(Pass):
         child_params.extend(hidden_len_params)
         return child_params
 
-    def _collect_contained_address_names(self, hu: Any) -> Set[str]:
-        """The unit's CONTAINS children whose ADDRESS crosses the ABI.
-
-        A closure publishes the code address a ``procedure(iface)`` dummy
-        takes only when it captures nothing, so these children's lambdas must
-        be emitted with an empty capture-default.  Which names those are is
-        ``_contained_address_refs``'s answer (the classifier's own
-        ``arg_abi`` stamps), filtered to this host's children.
-
-        The walk descends the WHOLE unit — its body and every CONTAINS body
-        beneath it — because the host owns the lambdas of ALL its children,
-        so a child handed out from inside a SIBLING's body is still this
-        host's declaration to emit (``subroutine mid; call consume(pass_cb)``
-        with both ``mid`` and ``pass_cb`` children of one host).  The name is
-        matched against the host's own children, so a deeper child's own
-        names never leak in.
-        """
-        own = {c.name.lower() for c in (getattr(hu, 'contains', None) or [])
-               if getattr(c, 'name', '')}
-        if not own:
-            return set()
-        return _contained_address_refs(hu) & own
-
     def _lower_contains_lambdas(self, hu: Any, ctx: PassContext,
                                 body: List[CppStatement],
                                 ret_type: CppType
@@ -3009,17 +3019,7 @@ class LowerToCppIRPass(Pass):
             saved_result_name = self._current_result_name
             saved_unit_param_names = self._current_unit_param_names
             saved_parent_unit_name = getattr(self, '_current_parent_unit_name', '')
-            saved_contained_address_names = self._contained_address_names
             saved_ret_type = ret_type
-            # Which of THIS host's internal procedures are handed out as code
-            # addresses.  The answer is read from the ABI classifier's own
-            # verdicts (``HirCallArg.arg_abi == "contained_proc"``) over the
-            # same HIR the lowering consumes — one traversal, no re-derivation
-            # (AGENTS rule #8), and no way for the capture-default and the
-            # emitted address to disagree about which closures cross the ABI.
-            # See ``_collect_contained_address_names``.
-            self._contained_address_names = self._collect_contained_address_names(
-                hu)
             # Sibling internal subprograms may call each other (host
             # association): emit callee lambdas before their callers.
             ordered_contains = _order_contains_by_dependency(hu.contains)
@@ -3043,7 +3043,6 @@ class LowerToCppIRPass(Pass):
             self._current_result_name = saved_result_name
             self._current_unit_param_names = saved_unit_param_names
             self._current_parent_unit_name = saved_parent_unit_name
-            self._contained_address_names = saved_contained_address_names
             self._invalidate_lctx()  # context restored to parent
             ret_type = saved_ret_type
             # Insert lambda declarations after all variable declarations,
@@ -3099,6 +3098,17 @@ class LowerToCppIRPass(Pass):
                         # point later, which is safe.
                         continue  # declaration initializer / prologue assign
                 break
+            # A unit that hands out an internal procedure's address declares
+            # the activation's binding scope here, ahead of the lambdas whose
+            # addresses it will hand out: the scope is released when the unit
+            # returns, and the next activation of the same unit reuses the
+            # same bound addresses (see ``_hands_out_contained_address`` and
+            # ``runtime/abi_mangle.h``).  It is a declaration, so the prologue
+            # scan above must not have moved past it — placing it with the
+            # lambdas keeps it inside the function and before any executable
+            # statement.
+            if _hands_out_contained_address(hu):
+                contains_lambdas.insert(0, _proc_scope_decl(hu))
             body = body[:insert_pos] + contains_lambdas + body[insert_pos:]
 
         return body, ret_type

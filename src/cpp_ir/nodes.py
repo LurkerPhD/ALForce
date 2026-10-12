@@ -398,13 +398,17 @@ class CppCommonMember:
 class CppLambda(CppStatement):
     """A C++ lambda declaration: auto name = [&](params) -> ret { body };.
 
-    ``capture`` is the closure's capture-default.  It is ``"&"`` for a lambda
-    that is only CALLED (a CONTAINS subprogram invoked from its host or a
-    sibling, which sees the host's locals by Fortran host association), and
-    empty for one whose address is handed to the ABI as a code address: the
-    function-pointer conversion the ABI needs is defined only for a closure
-    that captures nothing, so such a lambda's body must reference no local
-    (``abi/arg_classes.py`` ``contained_proc``).
+    ``capture`` is the closure's capture-default.  A CONTAINS (internal)
+    subprogram becomes a lambda and sees its host's locals through Fortran
+    host association (F2018 19.5.4), so lowering emits it with ``"&"``.
+    ``""`` is the no-capture form, and is NOT a legitimate way to make a
+    closure's address hand-out-able: a closure that captures nothing is
+    convertible to a function pointer, but a body that references a host
+    local then does not compile, and dropping the capture to obtain the
+    conversion trades one Fortran property for another.  Publishing the
+    address of a CAPTURING closure is the runtime's job
+    (``f2c::proc_address``, ``runtime/abi_mangle.h``); callers whose closure
+    is handed out leave ``capture`` at ``"&"`` too.
     """
     name: str = ""
     params: List[CppParam] = field(default_factory=list)

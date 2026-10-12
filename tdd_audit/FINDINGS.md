@@ -773,3 +773,65 @@ gfortran 接受并跑出 `EXT=F`)。无 `USE` 时 include 正确。**待下一�
    ⇒ 该夹具依赖**实现约定**,`-O3` 下不被尊重 ⇒ 参考**不满足自己的断言** ⇒ §10 不满足。
 **诚实边界**:重排与 volatile 两条为实测;**为何恰是"`-O3`+这组 flag"触发**未追到别名分析层,不宣称已完全解释。
 **结论**:gap_etime 留 unit(裸 `gfortran`,≈`-O0`,不重排),**不提交**。
+
+### P9 [审计｜只读] 本轮 --fix 的 10 个 fix 提交根因审计 —— 10/10 权威,无一代理
+
+**范围**:`e8dd7f51..HEAD` 的 10 个 `fix:` 提交(本轮 `--fix` 连续产出)。
+**方式**:3 个只读子代理各读 `git show <sha>` 全 diff + 对应 `tdd_log` 根因段 + 周边权威/消费端代码;
+监督者对**可廉价复核的事实**做了独立复核(下表 `✓`)。**未复跑任何测试**(子代理被禁;与并发门禁纪律一致)。
+
+**总判词:10 条落点全部在语义权威,无一是代理/症状修复。** 无 `if name == "..."`、无 `.render()` 判等/包含、
+无 ABI 名前缀匹配、无裸运行期类型名、无新建 sidecar 重建符号表已知事实(#8)。每条都配了入库的
+`*_variant` 判别测试(否证该案例"最显然的代理修法")。
+
+| sha | 案例 | 权威判定 | 依据(权威结构) | 复核 |
+|---|---|---|---|---|
+| `ffd44c54` | gap_keyword_dummy_name_unescaped_in_extent | ROOT-CAUSE ×2 | ①拼写=符号表 `cpp_name`;②数组表示=`owning_descriptor` 落在 `_wrap_array_types`(声明层) | audit |
+| `6c461741` | gap_module_type_component_missing_header | ROOT-CAUSE | `collect_named_type_names` 补 `CppTemplateType/Pointer/Reference` 的结构化字段;include 规则补结构体成员 | ✓半 |
+| `bc394121` | gap_preproc_trailing_endif_dropped | ROOT-CAUSE | parser 顶层指令"附着于后继单元"规则缺**尾端点**,补 `_flush_trailing_directives` | audit |
+| `9ec6dd84` | use_and_external_reaches_the_external_header | ROOT-CAUSE | include 改读**与发射点同一权威**:符号表 `is_external`(键控 `lookup_in_key`) | audit |
+| `2597087c` | gap_pointer_dummy_merged_scope_shadow | ROOT-CAUSE | `_wrap_f90_pointer_types` 由 `gs.items()`(合并视图)改 `items_each_scope()`(逐单元) | audit |
+| `e6d4b5c3` | gap_char_result_buffer_undeclared | ROOT-CAUSE | 读**既有** `CHARACTER_RESULT_INTRINSICS` 权威;`_hir_is_call_free`→`_hir_is_repeatable` 改名彻底 | ✓ |
+| `372ed64b` | gap_intrinsic_module_constant_arg_by_ref | ROOT-CAUSE | 三个单元常量**移入既有** `INTRINSIC_MODULE_CONSTANT_VALUES`;删 io_hir 硬编码 `"5"/"6"` | ✓半 |
+| `dce1b007` | gap_component_pointer_target_raw | ROOT-CAUSE | 形状谓词→语义谓词:读派生类型**成员声明表** `cpp_type` + 符号表(经 `KIND_SCALAR_PTR`);runtime 分 `=>`/`=` | audit |
+| `529b675b` | gap_pointer_component_assign | ROOT-CAUSE | 补标准允许的指针-指针对重载进**定义 `associated` 含义的重载集** | ✓半 |
+| `4b71abad` | gap_select_case_temp_crosses_label | ROOT-CAUSE ×2 | C++ 花括号规则在 emitter(**唯一** `case N:` 输出点 `emitter.py:455` ✓);write.h 消费**既有** trait 集 | ✓ |
+
+**监督者独立复核通过的事实**(与子代理结论一致):`_hir_is_call_free` 全 `src/` 零命中(改名彻底);
+`decl_resolution.py` 多处已用 `items_each_scope`(改动与既有约定同向);`emitter.py:455` 是唯一 `case` 发射点;
+`write.h:1630-1635` `is_fstring_dyn` 对 `fstring_dyn` **与** `fortran_char` 皆真(故 C 的"注释低估覆盖"成立);
+`module_use_pass.py:1394 _collect_member_structs` 确实仍只下钻 `CppNamedType+CppArrayType`(A 的平行落点成立);
+`cross_file.py:288` 确实消费被加宽的 `collect_named_type_names`(且该文件不在 `6c461741` 的改动内);
+`io.h:42-44` 的 `error_unit/output_unit/input_unit` 现在**只剩注释提及**(B 的孤儿成立)。
+
+#### 遗留/待跟进(子代理提出,按是否可作红测试候选排序)
+
+- **L1 [中｜平行落点未同步]** `src/passes/module_use_pass.py:1394 _collect_member_structs` 是
+  `collect_named_type_names` 的**私有镜像**,仍只认 `CppNamedType+CppArrayType` ⇒ native(未转换)侧
+  "缺席模块派生类型成员" 的同一缺陷仍在(`6c461741` 只修了转换侧)。**同根因第二发射点** ⇒ 建议补判别变体
+  (native 模块 struct 含 `allocatable type(ta) :: x` 成员)。✓已复核镜像确实更窄。
+- **L2 [中｜同语句第二拼写]** `dce1b007` 保留了 `_lower_data_ptr_assign` 里 `tsym.is_f90_pointer: p = q` 分支;
+  注释称它是"本规则不认领的形状",但若将来有标量形状落到此,会复活修复前 `p = q`(拷贝)语义 —— 同一条
+  Fortran 语句的**第二条拼写**。建议钉死不可达(断言)或并入 `bind_ptr`。
+- **L3 [中｜判据完整性无强制]** `4b71abad` 的 `_case_body_declares` 只看 CASE 体**顶层**语句,完备性依赖
+  一条**无机制强制**的不变量("会嵌套 body 的语句都自带花括号");`_emit_where_chain`(`emitter.py:988`)
+  疑似有一条**不加花括号**的 else 路径 ⇒ 将来新增不带括号的嵌套语句时判据会**静默失效**。(该 else 路径
+  未逐行复核,列为待验。)
+- **L4 [中｜消费者会踩]** `HirExpr.cpp_type`(`src/hir/nodes.py:1035` 文档称"Fortran 语义类型,不编码
+  emission-form")与成员访问实际记录的 **C++ 表示类型**(`scalar_ptr<...>`/procedure designator)**不一致**;
+  `dce1b007` 读的是实际持有答案的字段,但下一个消费者会按文档误判。
+- **L5 [中｜未覆盖的对称性洞]** `e6d4b5c3` 的 `_is_char_intrinsic_value` **不排除数组实参**,而其兄弟读者
+  `expr_type_resolution._character_intrinsic_type` 特意拒绝数组实参(避免秩-1 结果按单字符定宽)。可达性未验。
+- **L6 [低｜本改动孤儿]** `372ed64b` 后 `src/runtime/io.h:42-44` 三个 `constexpr` 已无引用者(✓已复核);
+  按 §3"清理自己造成的孤儿"应移除,或明确其唯一去向。
+- **L7 [低｜重复推导]** "module 变量→名字集"(`_module_var_names`)在 `decl_resolution.py` 出现两份;
+  "value 先 ref 后"的两段式在 `io_hir`(新)与 `expr_hir:1444`(旧)各一份;均属同一推导两处复制,可提 helper。
+- **L8 [低｜注释与代码不符]** `cross_file.py:309-312` 注释称 `sc.used_modules` "累积宿主模块",代码
+  却**按单元重赋值**;`write.h` 新注释把 `is_fstring_dyn` 只描述成 `retbuf`(实际含 `fortran_char`);
+  `529b675b` 的 fixture 头注释仍声称覆盖两个缺陷(其一半已由 `dce1b007` 修)。
+- **L9 [范围诚实｜提示读者]** `ffd44c54` 标题像"名字转义"(DIFF),实含**表示统一 + runtime 接口**;
+  `owning_descriptor` 仅对**内建元素类型**生效(CHARACTER/派生类型局部可分配仍 `f2c::arr`)——是"部分规则"。
+  `372ed64b` 只修了内建模块常量的一半,`IEEE_QUIET_NAN` 等同族仍是运行时对象(另一更大根因,未在条目内)。
+
+**⇒ 对红测试(任务#107)**:L1 最明确(同根因第二发射点,可提 `gap:`);L2/L3 宜先写**钉死不可达/完备性**的
+断言(非新缺陷);L5 需先实测可达性。**本批 10 条 fix 本身已由 run 修掉,不作红测试。**

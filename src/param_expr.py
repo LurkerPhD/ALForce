@@ -214,6 +214,76 @@ def _numeral_value(text: Any) -> Optional[Union[int, float]]:
         return None
 
 
+def inline_named_constants(expr: Optional[HirExpr],
+                           decls: Mapping[str, HirExpr],
+                           seen: Optional[set] = None) -> Optional[HirExpr]:
+    """*expr* with every named-constant reference replaced by its own initializer.
+
+    A named constant's VALUE is its declaration (F2018 19.3.1), and that value
+    is stated in the DEFINING scope: ``nlen = nprec + ndigits + 6`` means the
+    ``nprec``/``ndigits`` that module declares, whatever the referring unit
+    happens to bind to those spellings.  A consumer that inlines the constant
+    therefore cannot ship the expression as written — it would re-resolve those
+    names in ITS OWN scope, and a local declaration (or a USE-ONLY list that
+    imports nothing but the outer name) silently picks a different value or
+    none at all.
+
+    This is the resolution half of that rule: the expression is returned with
+    every constant reference replaced by that constant's own initializer,
+    recursively, until only literals, intrinsics and operators remain — a
+    NAME-FREE expression, which the consumer can lower in any scope and get
+    the defining module's value.
+
+    *decls* maps ``name_lower`` → that scope's constant initializer (the
+    DEFINING scope's declarations, private ones included: they are operands of
+    an exported constant, not exports themselves).  Returns ``None`` —
+    refusing the whole constant — when a reference is not a constant of that
+    scope (its value cannot be stated without resolving a foreign name) or
+    when the references form a cycle.
+    """
+    if expr is None:
+        return None
+    _seen = set() if seen is None else seen
+    if isinstance(expr, HirVariable):
+        name = expr.name.lower()
+        if name in _seen:
+            return None                      # circular reference
+        inner = decls.get(name)
+        if inner is None:
+            return None                      # not a constant of that scope
+        return inline_named_constants(inner, decls, _seen | {name})
+    if isinstance(expr, HirBinaryOp):
+        left = inline_named_constants(expr.left, decls, _seen)
+        right = inline_named_constants(expr.right, decls, _seen)
+        if left is None or right is None:
+            return None
+        from dataclasses import replace
+        return replace(expr, left=left, right=right)
+    if isinstance(expr, HirUnaryOp):
+        operand = inline_named_constants(expr.operand, decls, _seen)
+        if operand is None:
+            return None
+        from dataclasses import replace
+        return replace(expr, operand=operand)
+    if isinstance(expr, HirFunctionCall):
+        from dataclasses import replace
+        from src.hir.nodes import HirCallArg
+        # ``args`` carries whichever shape the parser produced: ``HirCallArg``
+        # wrappers on the ABI-annotated paths, bare expressions on the others
+        # (the same tolerance every other argument reader here has — see
+        # ``_nth_int_arg``), so the list is typed as the union it really is.
+        args: List[Any] = []
+        for a in expr.args:
+            inner = inline_named_constants(
+                a.expr if isinstance(a, HirCallArg) else a, decls, _seen)
+            if inner is None:
+                return None
+            args.append(replace(a, expr=inner)
+                        if isinstance(a, HirCallArg) else inner)
+        return replace(expr, args=args)
+    return expr
+
+
 def _param_lookup(param_values: Optional[Dict[str, str]], name: str,
                   renames: Optional[Mapping[str, str]]) -> Optional[str]:
     """Look *name* up in a named-constant table, following a USE-rename alias.

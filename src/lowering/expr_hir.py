@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import (TYPE_CHECKING, Callable, Dict, List, Optional, Any, Set,
-                    Tuple, TypeGuard, TypedDict)
+                    Tuple, TypeGuard, TypedDict, Union)
 import re
 
 if TYPE_CHECKING:
@@ -83,7 +83,14 @@ class ExternalModuleVarInfo(TypedDict, total=False):
     name: str          # the variable's ORIGINAL (unrenamed) module-local name
     cpp_type: CppType  # declared shape: bare C array / descriptor / scalar
     is_parameter: bool
-    init_value: Optional[str]
+    # A USE-imported named constant reaches a use site in one of two shapes —
+    # as a rendered C++ literal (the constant fold stated its value) or as the
+    # name-free HIR EXPRESSION that states it (the fold could not, its residual
+    # being a runtime call).  Both are read through this one field by the two
+    # halves of the same decision (``_external_module_param_literal`` /
+    # ``external_module_param_init_expr``); the union is what makes the two
+    # shapes distinguishable to the type checker and not only at runtime.
+    init_value: Optional[Union[str, HirExpr]]
     lit_type: str
 
 
@@ -920,13 +927,56 @@ def _external_module_param_literal(
     Returns the inlined C++ literal string, or ``None`` for a plain variable
     (which must reference the mangled ``F2C_ABI_MODULE`` linker symbol instead)
     or a PARAMETER array (local const-array reference).
+
+    A constant whose value the fold could not state carries its initializer as
+    an HIR EXPRESSION instead of a rendered literal; that is not a literal, so
+    this helper answers ``None`` for it too and
+    ``external_module_param_init_expr`` (the expression half of the same
+    decision) answers the reference.
     """
-    if info is None or not info.get("is_parameter") \
-            or info.get("init_value") is None:
+    if info is None or not info.get("is_parameter"):
         return None
     if isinstance(info.get("cpp_type"), _CAT):
         return None
-    return info["init_value"]
+    init = info.get("init_value")
+    if not isinstance(init, str) or not init:
+        return None
+    return init
+
+
+def external_module_param_init_expr(
+        info: Optional[ExternalModuleVarInfo]) -> Optional[HirExpr]:
+    """The HIR initializer of a USE-imported PARAMETER the fold could not state.
+
+    ``ModuleUsePass`` records a USE-imported named constant in one field,
+    ``init_value``, whose TWO shapes are the two ways a constant can reach a
+    use site: a rendered C++ literal (the fold stated its value —
+    ``_external_module_param_literal``), or the constant's own initializer
+    when the fold could not (its residual is a runtime call, e.g.
+    ``floor(1.0 + log10(real(...)))``).  Fortran inlines a named constant at
+    every use site either way — a named constant has no link symbol — so the
+    second shape is inlined as the EXPRESSION, which this helper hands back
+    for the reference to lower.
+
+    The expression arrives NAME-FREE: the producer resolved its
+    named-constant operands to those constants' own initializers
+    (``param_expr.inline_named_constants``), because a constant's value is
+    stated in its DEFINING scope.  Lowering it therefore yields the defining
+    module's value in any consumer — a consumer-local declaration of the same
+    spelling cannot capture an operand, and a ``USE ... ONLY`` that imports
+    nothing but the outer name still states a complete value.
+
+    Returns ``None`` for a rendered literal, a PARAMETER ARRAY (which
+    materializes as a local array instead — ``_build_external_module_var_globals``)
+    and every non-PARAMETER entity.
+    """
+    from src.hir.nodes import HirExpr as _HirExpr  # runtime isinstance
+    if info is None or not info.get("is_parameter"):
+        return None
+    if isinstance(info.get("cpp_type"), _CAT):
+        return None
+    init = info.get("init_value")
+    return init if isinstance(init, _HirExpr) else None
 
 
 def external_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppExpression]:
@@ -940,16 +990,18 @@ def external_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppExpress
     mangled linker symbol ``F2C_ABI_MODULE(mod, name)`` (via ``CppVariableRef``
     with ``module_name`` set) instead of a bare identifier.
 
-    Returns a ``CppVariableRef`` carrying the mangled symbol, a ``CppLiteral``
-    when *name* is a USE-imported PARAMETER constant (inlined — Fortran emits
-    no link symbol for named constants), or ``None`` when *name* is not a
-    USE-imported external-module variable in the current unit.
+    Returns a ``CppVariableRef`` carrying the mangled symbol, the inlined
+    value of a USE-imported PARAMETER constant (a ``CppLiteral`` when the fold
+    stated it, the lowered initializer EXPRESSION when it did not — Fortran
+    emits no link symbol for named constants, so the constant's value is what
+    the reference means), or ``None`` when *name* is not a USE-imported
+    external-module variable in the current unit.
 
     The return annotation is the ``CppExpression`` base, not ``CppVariableRef``:
-    the PARAMETER branch returns a ``CppLiteral`` (the two branches below), and
-    every consumer holds the result in a ``CppExpression`` slot (``_lower_variable``
-    returns it directly, ``_lower_array_ref`` passes it to ``CppAddrOf``).  The
-    narrower annotation was the error, not the literal.
+    the PARAMETER branches return a literal or an arbitrary lowered expression,
+    and every consumer holds the result in a ``CppExpression`` slot
+    (``_lower_variable`` returns it directly, ``_lower_array_ref`` passes it to
+    ``CppAddrOf``).  The narrower annotation was the error, not the literal.
     """
     if ctx is None:
         return None
@@ -962,6 +1014,17 @@ def external_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppExpress
     lit = _external_module_param_literal(info)
     if lit is not None:
         return CppLiteral(value=lit, lit_type=info.get("lit_type", ""))
+    # ...and one whose value the fold could not state inlines as its
+    # INITIALIZER EXPRESSION, lowered here in the consuming unit's context
+    # (the same unit whose USE imports the constants the expression's operands
+    # name).  A named constant has no link symbol, so this is the reference
+    # compiler's behaviour: the constant's value is materialized at the use
+    # site (gap_module_param_unfoldable_initializer).
+    init_expr = external_module_param_init_expr(info)
+    if init_expr is not None:
+        lowered = lower_expr(init_expr, ctx)
+        if lowered is not None:
+            return lowered
     # A converted-module PARAMETER ARRAY carries its rendered initializer and
     # materializes as a LOCAL const array in this file
     # (``_build_external_module_var_globals``) — the whole-array reference is
@@ -1287,7 +1350,8 @@ def _own_module_var_is_shadowed(name: str, module: str,
 def _mangle_extent_token(token: str, external_module_use: Optional[Dict],
                          file_id: str, unit_name: str, parent_unit_name: str,
                          symbols: Optional[ScopedSymbolTable] = None,
-                         own_module_vars: Optional[Dict] = None) -> str:
+                         own_module_vars: Optional[Dict] = None,
+                         lower_ctx: Optional[LowerContext] = None) -> str:
     """Render one identifier token inside an extent expression.
 
     Returns the Fortran-mangled ``F2C_ABI_MODULE(mod, name)`` reference for a
@@ -1314,6 +1378,18 @@ def _mangle_extent_token(token: str, external_module_use: Optional[Dict],
         lit = _external_module_param_literal(info)
         if lit is not None:
             return lit
+        # A constant the fold could not state inlines as its (name-free)
+        # initializer EXPRESSION, exactly as the expression path does
+        # (``external_module_var_ref``) — a named constant's value IS its
+        # reference, in a dimension expression as much as in an operand.  The
+        # mangled symbol would be a name no translation unit defines (the
+        # constant's own definition is internal-linkage), so the extent could
+        # not compile (gap_module_param_unfoldable_initializer / array-bound).
+        init_expr = external_module_param_init_expr(info)
+        if init_expr is not None and lower_ctx is not None:
+            lowered = lower_expr(init_expr, lower_ctx)
+            if lowered is not None:
+                return lowered.render()
         return CppVariableRef(
             name=info["name"], module_name=info["module"]).render()
     own_ref = _own_module_var_ref_for(token, own_module_vars, symbols)
@@ -1327,7 +1403,8 @@ def mangle_external_module_extents(cpp_type: CppType,
                                    file_id: str, unit_name: str,
                                    parent_unit_name: str = "",
                                    symbols: Optional[ScopedSymbolTable] = None,
-                                   own_module_vars: Optional[Dict] = None
+                                   own_module_vars: Optional[Dict] = None,
+                                   lower_ctx: Optional[LowerContext] = None
                                    ) -> CppType:
     """Rewrite CppArrayType extents referencing USE-imported external-module vars.
 
@@ -1349,6 +1426,14 @@ def mangle_external_module_extents(cpp_type: CppType,
     map the expression path reads through ``_own_module_var_ref``) extends the
     same single authority to a CONTAINS child's host-associated module
     variables used in a dimension expression.
+
+    ``lower_ctx`` (optional) is the calling unit's lowering context, used for
+    the one import that has no linker symbol to reference: a CONSTANT whose
+    value the fold could not state, which inlines as its (already name-free)
+    initializer expression — the same inlining the expression path performs
+    (``external_module_var_ref``), because a named constant's value is what
+    its reference means.  Callers with a context pass it; those without keep
+    the mangled-symbol fallback rather than inventing a scope.
     """
     if not isinstance(cpp_type, _CAT) or not cpp_type.extents:
         return cpp_type
@@ -1365,7 +1450,7 @@ def mangle_external_module_extents(cpp_type: CppType,
         new_e = _IDENT_RE.sub(
             lambda m: _mangle_extent_token(
                 m.group(0), external_module_use, file_id, unit_name,
-                parent_unit_name, symbols, own_module_vars),
+                parent_unit_name, symbols, own_module_vars, lower_ctx),
             e)
         if new_e != e:
             changed = True

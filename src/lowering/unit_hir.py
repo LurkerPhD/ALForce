@@ -53,7 +53,8 @@ def build_unit_params(hu: HirUnit, ctx: LowerContext, has_alt_return: bool,
         cpp_type = mangle_external_module_extents(
             hp.cpp_type or CppFundamentalType("void", 0),
             ctx.external_module_use, hu.file_id, hu.name.lower(),
-            symbols=ctx.global_symbols, own_module_vars=own_module_vars)
+            symbols=ctx.global_symbols, own_module_vars=own_module_vars,
+            lower_ctx=ctx)
         is_ac = hp.is_assumed_char
         # BIND(C) VALUE: parameter is passed by value, not via void*.
         _is_value = bool(hu.is_bind_c) and bool(hp.is_value)

@@ -41,7 +41,7 @@ from src.intrinsics import INTRINSIC_MODULE_NAMES
 from src.type_mapping import (
     fortran_to_cpp_type, TypeMappingFlags, derived_type_member_to_cpp_member,
 )
-from src.param_expr import resolve_hir_param_expr
+from src.param_expr import resolve_hir_param_expr, inline_named_constants
 from src.pipeline_utils import is_fortran_file, is_free_format
 
 # ── Native-module index bounds ──────────────────────────────────────
@@ -614,7 +614,28 @@ class ModuleUsePass(Pass):
                                 init_value, target_cpp_type=cpp_type,
                                 flags=flags)
                         if init_str is None:
-                            continue  # non-literal initializer: legacy path
+                            # The constant fold could not state this record's
+                            # value.  The export set already replaced the
+                            # initializer with the NAME-FREE expression that
+                            # states it (``_build_converted_module_exports`` →
+                            # ``inline_named_constants``), so the consumer can
+                            # inline that expression in its own scope and get
+                            # the DEFINING module's value.  Dropping the record
+                            # leaves the consumer's reference a bare undeclared
+                            # identifier (gap_module_param_unfoldable_initializer).
+                            if isinstance(cpp_type, CppArrayType):
+                                continue  # a value LIST is the array path's
+                            if not isinstance(init_value, HirExpr):
+                                continue  # no expression to inline
+                            ext_var_entries[vname] = {
+                                "cpp_type": cpp_type,
+                                "is_parameter": True,
+                                "init_value": init_value,
+                                "lit_type": "",
+                                "owner": owner,
+                                "declared": info.get("declared") or vname,
+                            }
+                            continue
                         # The inlined literal's kind is the DECLARATION's
                         # storage type (``cpp_type``), not the initializer
                         # literal's own kind.  The declaration is the semantic
@@ -2043,6 +2064,19 @@ class ModuleUsePass(Pass):
                 return {}  # unknown / USE cycle → degrade to no exports
             visiting.add(mname)
 
+            # The declaring module's OWN named constants, by name → its
+            # initializer HIR — the table an un-foldable constant's operands
+            # are resolved against (``inline_named_constants``).  The
+            # constants that make up another constant's value are the
+            # DECLARING scope's, PRIVATE ones included: they are operands of an
+            # exported constant, not exports themselves, so the visibility
+            # filter that guards the export set below must not apply here.
+            param_decls: Dict[str, Any] = {
+                (info.get('name') or ''): info.get('init_value')
+                for info in module_vars.get(mname, [])
+                if info.get('is_parameter') and info.get('init_value') is not None
+            }
+
             # Entities re-exported via USE → keep the owner resolved
             # upstream (never overwrite it with this intermediate module).
             # Collected BEFORE the own-declaration pass so a module's own
@@ -2142,7 +2176,33 @@ class ModuleUsePass(Pass):
                         info.get("init_value"), param_values,
                         target_cpp_type=info.get("cpp_type"),
                         renames=own_renames, flags=flags)
-                    if init_str is not None:
+                    if init_str is None:
+                        # The fold could not state this constant's VALUE: its
+                        # initializer survives as a constant EXPRESSION whose
+                        # residual is a runtime call
+                        # (``floor(1.0 + log10(real(...)))``).  Fortran still
+                        # inlines the constant at every use site, so the record
+                        # carries that expression — with its named-constant
+                        # OPERANDS replaced by their own initializers
+                        # (``inline_named_constants``), because a constant's
+                        # value is stated in the DECLARING scope: shipping the
+                        # names would re-resolve them in the consumer's (a
+                        # local declaration, or a USE-ONLY list importing
+                        # nothing but the outer name, then silently picks
+                        # another value or none).  Dropping the record instead
+                        # leaves the consumer's reference a bare undeclared
+                        # identifier (gap_module_param_unfoldable_initializer).
+                        #
+                        # ``init_value`` is therefore ``str`` (a folded
+                        # literal) or ``HirExpr`` (the name-free expression the
+                        # consumer lowers itself); both shapes are read through
+                        # that one field, exactly as the folded path reads it.
+                        if not isinstance(info.get("cpp_type"), CppArrayType):
+                            inlined = inline_named_constants(
+                                info.get("init_value"), param_decls)
+                            if inlined is not None:
+                                info["init_value"] = inlined
+                    else:
                         info["init_value"] = init_str
                         info["lit_type"] = lit_type
                         # Scalar constants seed the folding table; a PARAMETER

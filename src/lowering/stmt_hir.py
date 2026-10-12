@@ -5489,7 +5489,8 @@ def _decl_emit_var(vname: str, sym: Any, cpp_type: Any, safe_name: str, gs_fallb
         arr_type = _decl_array_type(cpp_type, sym, gs_fallback, ctx)
         arr_type = mangle_external_module_extents(
             arr_type, ctx.external_module_use, ctx.file_id, ctx.unit_name,
-            ctx.parent_unit_name, ctx.global_symbols, ctx.own_module_vars)
+            ctx.parent_unit_name, ctx.global_symbols, ctx.own_module_vars,
+            lower_ctx=ctx)
         init_str = expr_to_str(sym.init_value, ctx) if sym.init_value else None
         # --finit-local-zero: declaration = assignment (zero fill), mirroring
         # gfortran's opt-in flag.  Default (flag off): the owning constructors

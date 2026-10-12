@@ -1687,8 +1687,8 @@ class LowerToCppIRPass(Pass):
         as the visible fallback.
 
         An entry whose initializer the constant fold could not state is still
-        declared here — see ``_unit_param_init_expr`` for why this consumer,
-        and not the file-scope one, is the one that can.
+        declared here — see ``_param_init_expr_from_decl`` for why this
+        consumer, and not the file-scope one, is the one that can.
         """
         from src.hir.nodes import HirUnitKind
         if getattr(hu, 'kind', None) in (HirUnitKind.MODULE,
@@ -1754,7 +1754,7 @@ class LowerToCppIRPass(Pass):
             # An ARRAY PARAMETER keeps its object form (elements are addressed
             # through the container), so it is emitted `static` without a
             # constexpr spelling.
-            init_expr = self._unit_param_init_expr(
+            init_expr = self._param_init_expr_from_decl(
                 unit_param_decls.get(pname), pinit, ctx)
             if pinit:
                 init = self._param_init_text(pinit)
@@ -1777,13 +1777,20 @@ class LowerToCppIRPass(Pass):
             ))
         return decls
 
-    def _unit_param_init_expr(self, decl: Any, init_str: str,
-                              ctx: PassContext) -> Optional[Any]:
-        """The C++ initializer of a unit-scoped PARAMETER the fold could not state.
+    def _param_init_expr_from_decl(self, decl: Any, init_str: str,
+                                   ctx: PassContext) -> Optional[Any]:
+        """The C++ initializer of a PARAMETER the constant fold could not state.
+
+        THE rule for both PARAMETER scopes: a program-unit constant
+        (``_build_unit_param_decls``, whose declaration map is keyed per unit)
+        and a MODULE constant (``_lower_module_body``, keyed per module) take
+        their initializer from their own HIR declaration here — a named
+        constant's declaration IS its value (F2018 19.3.1), so the two scopes
+        cannot disagree about how such a constant is stated.
 
         *decl* is the ``HirDeclaration`` that declares the PARAMETER (the
         shared authority's answer, ``src/hir/params.collect_unit_param_decls``);
-        ``None`` when this unit's own HIR has no such declaration.
+        ``None`` when the declaring scope's HIR has no such declaration.
 
         ``None`` when the constant fold already stated the initializer
         (``init_str`` — the literal the caller emits verbatim) or when no
@@ -1836,6 +1843,28 @@ class LowerToCppIRPass(Pass):
                 return None
             return lower_expr(sym.init_value, self._build_lower_ctx())
         return None
+
+    def _module_param_init_text(self, param_decls: Dict[str, Any], vname: str,
+                                ctx: PassContext) -> Optional[str]:
+        """The TEXT initializer of a MODULE constant the fold could not state.
+
+        The module-scope entry point to the shared rule
+        (:meth:`_param_init_expr_from_decl`, which the unit-scope declaration
+        path uses too): *param_decls* is this module's own PARAMETER
+        declarations (``src/hir/params.collect_unit_param_decls``) and the
+        initializer is the declaration's own constant expression.  Returning
+        TEXT rather than the expression node is the caller's shape — a module
+        constant is a ``CppGlobalVar``, whose ``init`` is raw text (unlike a
+        ``CppVarDecl``, whose ``init_expr`` is the typed node).
+
+        A named constant is the one entity whose defining-scope expression IS
+        its consumer's inlining, so the historical empty ``{}`` (a silently
+        wrong 0) makes the module's own definition disagree with every
+        USE-imported reference to it, which inlines the expression.
+        """
+        expr = self._param_init_expr_from_decl(
+            param_decls.get(vname), "", ctx)
+        return None if expr is None else expr.render()
 
     def _build_external_module_var_globals(self, ctx: PassContext,
                                            units: List[Any],
@@ -2165,6 +2194,14 @@ class LowerToCppIRPass(Pass):
         self._current_parent_unit_name = ''
 
         data_inits = self._collect_module_data_inits(hu, mv_list)
+        # This module's own PARAMETER declarations, by name — the shared HIR
+        # authority (``src/hir/params``) the pre-lowering gate and the
+        # unit-scope declaration path read too, so "which declaration produced
+        # this module constant" is one traversal everywhere.  Read once per
+        # module, not per constant; a module constant the constant fold cannot
+        # state takes its initializer from here (``_module_param_init_text``).
+        from src.hir.params import collect_unit_param_decls
+        module_param_decls = collect_unit_param_decls([hu]).get(name, {})
         # Named constants visible to this module's variable initializers
         # (file-scope PARAMETERs of this file + USE-imported module
         # PARAMETERs) — feeds the same constant-expression fold PARAMETER
@@ -2230,7 +2267,8 @@ class LowerToCppIRPass(Pass):
             # MODEL_STUF.cceldt uses SCONTR's meldts=16).
             cpp_type = _mangle_external_module_extents(
                 cpp_type, ctx.external_module_use, hu.file_id, name,
-                symbols=ctx.global_symbols)
+                symbols=ctx.global_symbols,
+                lower_ctx=self._build_lower_ctx())
             init_str = self._module_global_init_str(
                 mv_info.get("init_value"), data_inits, vname, cpp_type,
                 module_param_values, module_struct_types, module_renames)
@@ -2246,9 +2284,30 @@ class LowerToCppIRPass(Pass):
                     name=vname, type=cpp_type, is_static=is_private,
                     module_name=mangled, init=cpp_init))
             else:
-                file_static_vars.append(CppGlobalVar(
-                    name=vname, type=cpp_type, is_static=is_private,
-                    module_name=mangled, init="{0}"))
+                # The constant fold could not state this initializer.  A module
+                # PARAMETER is still the module's named constant, and its
+                # DECLARATION is its value (F2018 19.3.1), so it is emitted as
+                # an initialized OBJECT carrying the declaration's own constant
+                # expression — the same form the unit-scope declaration path
+                # gives such a constant (``_param_init_expr_from_decl``; the one
+                # "the fold could not state it, so lower the expression"
+                # authority, so the two scopes cannot disagree).  A named
+                # constant has no link symbol and is not part of the module's
+                # ABI surface, so it keeps internal linkage; the ``{0}``
+                # fallback would be a silently WRONG value (0) — and would
+                # contradict the value every USE-imported reference inlines
+                # (gap_module_param_unfoldable_initializer).
+                _ptext = self._module_param_init_text(
+                    module_param_decls, vname, ctx) \
+                    if mv_info.get("is_parameter") else None
+                if _ptext is not None:
+                    file_static_vars.append(CppGlobalVar(
+                        name=vname, type=cpp_type, is_static=True,
+                        module_name="", init=_ptext))
+                else:
+                    file_static_vars.append(CppGlobalVar(
+                        name=vname, type=cpp_type, is_static=is_private,
+                        module_name=mangled, init="{0}"))
             declared[vname] = cpp_type
 
         # CONTAINS children see the module's own variables through host

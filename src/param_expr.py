@@ -463,6 +463,46 @@ def _model_inquiry_value(name: str, expr: HirFunctionCall,
     return model.get(name)
 
 
+def _kind_array_inquiry_value(name: str, expr: HirFunctionCall,
+                              param_values: Optional[Dict[str, str]],
+                              renames: Optional[Mapping[str, str]] = None
+                              ) -> Optional[int]:
+    """The VALUE of an ISO_FORTRAN_ENV kind-ARRAY reference, or None.
+
+    The two shapes a constant expression states this fact in are the ELEMENT
+    (``LOGICAL_KINDS(i)``) and the LENGTH (``SIZE(LOGICAL_KINDS)``) — the two
+    halves of F2018 16.10.2 — together with the ``MIN``/``MAX`` an index is
+    bounded by (json-fortran's ``logical_kinds(min(3, size(logical_kinds)))``).
+
+    *name* is the FORTRAN name UPPER-CASED, and it selects this question only
+    for the family whose value the intrinsic table fixes: a call nothing
+    names a kind ARRAY, and ``SIZE``, are answered here; every other call
+    answers ``None``.
+
+    The value RULE is not restated here — it is ``hir.const_expr``'s
+    (``eval_kind_constant``), the authority the kind-SELECTOR channel already
+    folds these forms through, so the same reference cannot yield one kind as
+    a selector and another as a value.  It is handed a scope over this
+    renderer's own constant table (``_dict_scope``), which is what an index
+    naming a named constant resolves through, and the alias map, so a
+    USE-renamed spelling folds too.  A form the authority refuses (an index
+    it cannot state, one past the array) answers ``None``: the caller keeps
+    its loud fallback rather than an element the source never named.
+
+    Asked by BOTH channels of this fold — the VALUE channel (``_call_value``,
+    so an enclosing operator can fold through it) and the RENDER channel
+    (``_resolve_call``, where the call is the whole initializer) — exactly as
+    ``_model_inquiry_value`` is asked by both.  A value that reached only one
+    channel would render as a call to a name no translation unit defines.
+    """
+    from src.intrinsics import intrinsic_module_kind_array
+    if name != "SIZE" and intrinsic_module_kind_array(expr.name or "") is None:
+        return None
+    from src.hir.const_expr import eval_kind_constant
+    return eval_kind_constant(expr, _dict_scope(param_values, renames),
+                              renames=renames)
+
+
 def _value_of(expr: Optional[HirExpr],
               param_values: Optional[Dict[str, str]],
               target_cpp_type: Optional[Any] = None,
@@ -566,6 +606,12 @@ def _call_value(expr: HirFunctionCall,
     name = (expr.name or "").upper()
     if name in _MODEL_INQUIRIES:
         return _model_inquiry_value(name, expr, target_cpp_type, flags)
+    # An ISO_FORTRAN_ENV kind ARRAY's element / length — a VALUE like any
+    # other, so an operator above it (``min(3, size(logical_kinds))`` is
+    # exactly that) can fold through it.
+    _ka = _kind_array_inquiry_value(name, expr, param_values, renames)
+    if _ka is not None:
+        return _ka
     if name not in _VALUE_OF_FIRST_ARG and name not in _VALUE_OF_ALL_ARGS:
         return None
     if not expr.args:
@@ -908,12 +954,12 @@ def _dict_scope(param_values: Optional[Dict[str, str]],
     return _DictScope(param_values or {}, renames)
 
 
-def _const_char_literal(expr: HirExpr, param_values: Optional[Dict[str, str]],
-                        renames: Optional[Mapping[str, str]]
-                        ) -> Optional[str]:
-    """The C++ literal text of a constant CHARACTER expression, or None.
+def _const_char_value(expr: HirExpr, param_values: Optional[Dict[str, str]],
+                      renames: Optional[Mapping[str, str]]
+                      ) -> Optional[str]:
+    """The CHARACTERS a constant CHARACTER expression denotes, or None.
 
-    The bridge to the HIR's CHARACTER constant authority
+    The CHARACTER channel of the HIR constant authority
     (``hir.const_expr.character_constant_value``, which resolves literals,
     ``//`` concatenation, sibling named constants and the one-character
     intrinsic family).  It carries a SYMBOL TABLE, which this renderer's
@@ -922,9 +968,26 @@ def _const_char_literal(expr: HirExpr, param_values: Optional[Dict[str, str]],
     it: a reference is answered by looking the name up in the very table the
     renderer folds ``HirVariable`` against, which keeps the two folds from
     disagreeing about what a name denotes.
+
+    Separate from ``_const_char_literal`` because two questions are asked of
+    the same channel: what C++ literal the value renders to, and what the
+    value SAYS.  A caller that needs the text — ``SELECTED_CHAR_KIND``'s
+    argument is a character-set NAME, which the rule in ``kind_defaults``
+    reads as text — must not be handed the quoted C++ spelling.
     """
     from src.hir.const_expr import character_constant_value
-    value = character_constant_value(expr, _dict_scope(param_values, renames))
+    return character_constant_value(expr, _dict_scope(param_values, renames))
+
+
+def _const_char_literal(expr: HirExpr, param_values: Optional[Dict[str, str]],
+                        renames: Optional[Mapping[str, str]]
+                        ) -> Optional[str]:
+    """The C++ literal text of a constant CHARACTER expression, or None.
+
+    ``_const_char_value`` rendered through the one escaper
+    (``type_mapping.character_literal_cpp``, via ``_char_literal_to_cpp``).
+    """
+    value = _const_char_value(expr, param_values, renames)
     return None if value is None else _char_literal_to_cpp(value)
 
 
@@ -1197,16 +1260,38 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
     # literal text by the one rule in kind_defaults rather than through the
     # integer-argument helpers above.  Same reason as its siblings: the
     # constant must reach the consumer as a rendered value.
+    #
+    # A constant expression may spell that character-set name through a named
+    # constant as well as as a literal — json-fortran writes
+    # ``character(len=*), parameter :: kind_name = 'DEFAULT'`` then
+    # ``integer, parameter :: CK = selected_char_kind(kind_name)`` — so the
+    # argument is read through the HIR's CHARACTER constant channel when it is
+    # not a literal.  A literal-only branch left the whole constant unfolded,
+    # and a module constant's unfolded fallback emits the call itself, whose
+    # name has no C++ symbol (the intrinsic table maps no such runtime
+    # function): the generated TU did not compile.
     if name == "SELECTED_CHAR_KIND":
         if expr.args:
             arg = expr.args[0]
             node = arg.expr if isinstance(arg, HirCallArg) else arg
-            if isinstance(node, HirLiteral):
+            request = None if node is None else (
+                node.value if isinstance(node, HirLiteral)
+                else _const_char_value(node, param_values, renames))
+            if request is not None:
                 from src.kind_defaults import select_char_kind
-                k = select_char_kind(node.value)
+                k = select_char_kind(request)
                 if k is not None:
                     return str(k)
         return None
+    # An ISO_FORTRAN_ENV kind ARRAY's element / length — ``LOGICAL_KINDS(3)``,
+    # ``SIZE(LOGICAL_KINDS)`` (F2018 16.10.2).  The table entry IS the
+    # processor's kind set, so this is a standard fixed value, not an
+    # inference — and it is placed BEFORE the runtime table below, which
+    # would otherwise render such a reference as a call to a name no
+    # translation unit defines.
+    _ka = _kind_array_inquiry_value(name, expr, param_values, renames)
+    if _ka is not None:
+        return str(_ka)
     # A MODEL inquiry is a property of its ARGUMENT's type, so in a constant
     # expression it is a literal (see ``_MODEL_BY_TYPE``) — and rendering it
     # as the runtime call would ask for whatever width the C++ literal

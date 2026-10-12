@@ -10,7 +10,6 @@ Architecture audit N-4: extracted from ``src/lowering/call_hir.py``.
 """
 
 from __future__ import annotations
-from dataclasses import replace
 from typing import Any, List, Optional, Tuple
 
 from src.abi.arg_classes import require_arg_abi
@@ -19,7 +18,7 @@ from src.cpp_ir.expressions import (
     CppExpression, CppDataRef, CppAddrOf, CppF2CArg,
     CppReinterpretCast, CppVariableRef, CppLiteral,
     CppFunctionCall, CppMethodCall, CppStringLiteral,
-    CppSliceRef, CppSubstringRef, CppBinaryOp,
+    CppSliceRef, CppSubstringRef,
 )
 from src.cpp_ir.nodes import CppStatement, CppVarDecl
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppPointerType, CppType,
@@ -605,12 +604,15 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
         return wrapped, extra_stmts, tc, second_arg
     if is_substr_lvalue and not is_const_lvalue:
         # Addressable variable substring actual (s(lo:hi) / arr(i)(lo:hi)):
-        # pass the address of its first character so the callee writes
-        # directly into the parent's storage (Fortran passes variable
-        # substrings by reference; a temporary copy would lose
-        # INTENT(OUT) writes).  A const actual (INTENT(IN) variable) keeps
-        # the temporary-copy path above — its callee is read-only.
-        substr_result = _wrap_char_star_substr(arg_expr)
+        # the callee binds a region of the PARENT's storage, so a write lands
+        # there (Fortran passes variable substrings by reference; a temporary
+        # copy would lose INTENT(OUT)/INOUT writes) — ``substring_arg_parts``
+        # owns both halves, from the runtime section the node already
+        # renders.  ``is_const_lvalue`` is derived from a NAMED variable
+        # (call_hir), so it is never set for a substring node and this guard
+        # is structural; a const PARENT still goes by reference, which is the
+        # case that helper's cv-stripping exists for.
+        substr_result = substring_arg_parts(arg_expr, int_width, real_width)
         if substr_result is not None:
             wrapped, second_arg = substr_result
             return wrapped, extra_stmts, tc, second_arg
@@ -693,72 +695,59 @@ def _wrap_char_star_lvalue(arg_expr: CppExpression, ea: object,
     return wrapped, second_arg
 
 
-def _wrap_char_star_substr(arg_expr: CppExpression,
-                           ) -> Optional[Tuple[CppExpression, CppExpression]]:
-    """Wrap an addressable CHARACTER substring actual (s(lo:hi) /
-    arr(i)(lo:hi)) by reference: pass the address of its first character
-    (``&s(lo)``), so the callee writes directly into the parent's storage.
+def substring_arg_parts(arg_expr: CppExpression, int_width: int = 4,
+                        real_width: int = 4,
+                        ) -> Optional[Tuple[CppExpression, CppExpression]]:
+    """The two ABI halves of an addressable CHARACTER substring actual
+    (``s(lo:hi)`` / ``arr(i)(lo:hi)``).
 
-    A variable substring is a contiguous region of its parent's storage
-    and a definable actual argument — gfortran/ifort pass its address, and
-    the callee's ``fstring<N>&`` deref (plain ``char data_[N]`` layout)
-    aliases exactly that region.  A temporary copy would destroy
-    INTENT(OUT) writes when the temporary goes out of scope.
+    THE rule for what a substring actual hands a ``void*`` slot, shared by
+    BOTH call forms (``wrap_call_arg``'s char_star arm and
+    ``lowering.expr_hir._collect_call_arg_exprs``'s char_star arm) so the two
+    cannot state the answer twice.
 
-    The hidden length slot carries the substring's OWN length,
-    ``LEN(s(lo:hi)) = hi-lo+1`` — not the dummy's declared length — for
-    BOTH fixed-length (CHARACTER(n)) and assumed-length (CHARACTER*(*))
-    dummies: verified against gfortran's -fdump-tree-original, which
-    passes ``&buf`` plus the actual's length for a fixed-length dummy
-    (``fill (&buf, 5)`` for BUF(1:5) into CHARACTER(14); variable bounds
-    lower to ``&line_buf[lo], MAX_EXPR<(hi-lo)+1, 0>``).  No compile-time
-    bound folding is required — the compilers do not distinguish constant
-    from variable bounds, nor matching from mismatched lengths (there is
-    no copy-in/copy-out on either compiler for an addressable substring
-    actual).  The bounds are constant-folded only to keep the emitted
-    length literal compact; runtime bounds emit ``hi-lo+1`` directly.
+    A substring is a contiguous region of its parent's storage and a
+    definable actual argument — gfortran/ifort pass its address, and the
+    callee's ``fstring<N>&`` deref (plain ``char data_[N]`` layout) aliases
+    exactly that region.  A temporary copy would destroy INTENT(OUT)/INOUT
+    writes when the temporary goes out of scope.
 
-    Returns ``(wrapped, second_arg)``, or None when the substring cannot
-    be passed by reference (array slice / unknown end bound ``s(lo:)`` —
-    the caller keeps the temporary-copy path).
+    BOTH halves come from the runtime SECTION the lowering already renders
+    for this node — ``s({lo, hi})``, a ``substr_proxy`` — because that proxy
+    is what DEFINES a substring's two facts:
+
+    * ``.data()`` is the first CHARACTER of the region (the parent's storage
+      plus the lower bound), for every bound form: constant, variable and
+      the open ``s(lo:)`` whose ``-1`` marker ``substr_bounds`` resolves
+      against the parent's own length;
+    * ``.size()`` is ``LEN(s(lo:hi))`` — the SUBSTRING's length, never the
+      parent's, and again for every bound form.
+
+    It is handed over through ``f2c_arg`` because a ``substr_proxy``'s
+    ``data()`` is ``const char*`` (the section may belong to a read-only
+    object).  ``f2c_arg`` is this codebase's cv-stripping boundary for
+    exactly that shape — "A CHARACTER dummy is restored as fstring<N>&, so
+    the callee reads those bytes as character storage" (common.h) — and the
+    association is with the PARENT's storage either way, which is what makes
+    the callee's write land in the parent.
+
+    Returns ``(wrapped, second_arg)``, or None when the node is not a
+    character substring's section value (a CHARACTER array SECTION, or a
+    node the comparison lowering rewrote to a bare char access) — the caller
+    keeps its own path for those.
     """
-    if not isinstance(arg_expr, CppSubstringRef) or arg_expr.is_char_array:
-        # Not a character substring (character-array slice) — no single
-        # storage region to alias.
+    if not isinstance(arg_expr, CppSubstringRef):
         return None
-    if arg_expr.hi is None:
-        # s(lo:) — end bound unknown; the substring length is
-        # LEN(s)-lo+1, which the lowered ref does not carry.  Keep the
-        # temp path.
+    if arg_expr.is_char_array or arg_expr.address_mode or arg_expr.single_char:
+        # Not the section VALUE of a character substring: a CHARACTER array
+        # section has no single storage region to alias, and the other two
+        # render something that is not a ``substr_proxy`` (``&s(lo)`` /
+        # ``s(lo)``, the comparison lowering's char access).
         return None
-    lo = arg_expr.lo if arg_expr.lo is not None else CppLiteral(value="1")
-    lo_i = _const_int(arg_expr.lo)
-    hi_i = _const_int(arg_expr.hi)
-    second_arg: CppExpression
-    if lo_i is not None and hi_i is not None:
-        # Constant bounds: emit the length as a literal (hi-lo+1).  For a
-        # length-matching actual this equals the dummy's declared length;
-        # for a mismatched one it is still the actual's length, matching
-        # the compilers (gfortran: `fill (&buf, 5)` for BUF(1:5) into a
-        # CHARACTER(14) dummy).
-        second_arg = CppLiteral(value=str(hi_i - lo_i + 1))
-    else:
-        # Variable bounds: the length is a runtime value, LEN(s(lo:hi)).
-        second_arg = CppBinaryOp(
-            left=CppBinaryOp(left=arg_expr.hi, op=" - ", right=lo),
-            op=" + ", right=CppLiteral(value="1"))
-    wrapped = replace(arg_expr, address_mode=True)
+    wrapped = CppF2CArg(inner=CppDataRef(inner=arg_expr), int_width=int_width,
+                        real_width=real_width)
+    second_arg = CppMethodCall(target=arg_expr, method="size", args=[])
     return wrapped, second_arg
-
-
-def _const_int(expr: Optional[CppExpression]) -> Optional[int]:
-    """The int value of a CppLiteral integer expression, else None."""
-    if isinstance(expr, CppLiteral):
-        try:
-            return int(expr.value)
-        except (TypeError, ValueError):
-            return None
-    return None
 
 
 def _wrap_char_star_temp(arg_expr: CppExpression, temp_counter: int,

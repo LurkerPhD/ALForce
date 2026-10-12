@@ -3946,6 +3946,11 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
         return None
 
     for i, a in enumerate(raw_args):
+        # Set when the actual is a substring whose hidden length this
+        # iteration already appended from the substring's OWN bounds — the
+        # generic collector below must then not append a second one, and the
+        # node carries no ``name`` for it to read anyway.
+        _substring_len_added = False
         ea = a.expr if hasattr(a, 'expr') else a
         abi = getattr(a, 'arg_abi', '') or "scalar"
         char_len = getattr(a, 'char_len', 0) or 0
@@ -4029,6 +4034,38 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
             args_with_len.append(descriptor_arg_object(
                 arg_expr,
                 _callee_param_is_descriptor(callee_params, i)))
+        elif abi == "char_star" and _is_variable_substring_actual(ea, ctx):
+            # A CHARACTER substring actual (``path(i:i)``).  A substring is a
+            # contiguous region of its PARENT's storage and a definable actual
+            # argument, so the callee must bind the PARENT — the one rule for
+            # both halves (the data pointer and the hidden length) is
+            # ``substring_arg_parts``, taken from the runtime section this node
+            # already renders, and the statement form reaches the same helper
+            # from its char_star arm (``call_hir._build_call_args``).  The
+            # generic ``f2c_arg`` default below handed the callee the section
+            # VALUE on a path that is taken only when the name does not resolve
+            # to an assumed-length dummy, and the hidden-length slot was read
+            # off a node that carries no usable ``name`` — the parent's
+            # declared width, or a zero.
+            from src.abi.call_lowering import substring_arg_parts
+            _sub = substring_arg_parts(arg_expr, ctx.int_width, ctx.real_width)
+            if _sub is not None:
+                _sub_wrapped, _sub_len = _sub
+                # The slot's C++ type is the callee's, unless the declaration
+                # here is the all-``void*`` fallback — which can take neither
+                # answer.  Same rule, same predicate, as the statement form's
+                # handling of the length it receives from this same helper.
+                from src.hir.call_args import callee_decl_is_fallback
+                if callee_decl_is_fallback(callee_info):
+                    _sub_len = CppReinterpretCast(
+                        target_type="void*", inner=_sub_len)
+                args_with_len.append(_sub_wrapped)
+                hidden_len_args.append(_sub_len)
+                _substring_len_added = True
+            else:
+                args_with_len.append(CppF2CArg(
+                    inner=arg_expr, int_width=ctx.int_width,
+                    real_width=ctx.real_width))
         elif hasattr(ea, 'name'):
             a_gs = gs.get(ea.name.lower())
             # Assumed-shape callee dummy → descriptor pointer (the unified
@@ -4138,11 +4175,25 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
         if abi == "descriptor" and is_char_callee:
             hidden_len_args.append(CppMethodCall(
                 target=arg_expr, method="len", args=[]))
-        else:
+        elif not _substring_len_added:
             _collect_hidden_char_len(ea, abi, char_len, is_char_callee,
                                      callee_info, gs, ctx, hidden_len_args,
                                      arg_expr)
     return args_with_len, hidden_len_args
+
+
+def _is_variable_substring_actual(ea: Any, ctx: LowerContext) -> bool:
+    """True when *ea* is an addressable variable substring actual.
+
+    The expression form's read of the same question the statement form asks
+    (``call_hir._is_variable_substring``) — ONE predicate, so a substring
+    actual cannot be spelled one way by ``CALL`` and another by a function
+    call.  The import is function-local because ``call_hir`` imports this
+    module at module scope (it owns the predicate, and the dependency runs
+    that way); it is asked here only for a CHARACTER callee dummy.
+    """
+    from src.lowering.call_hir import _is_variable_substring
+    return _is_variable_substring(ea, ctx)
 
 
 def _callee_wants_char_descriptor(i: int, get_callee_param: Callable[[int], Optional[Any]]) -> bool:

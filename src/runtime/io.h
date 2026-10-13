@@ -2981,6 +2981,19 @@ inline read_builder sscanf(const fstring_view& buf, const char* fmt = nullptr) {
     return r;
 }
 
+// Read from internal file - assumed-length CHARACTER format (FORMAT operand).
+// The mirror of the ``sscanf(buf, const char*)`` overload above, and of the
+// internal-WRITE ``sprintf`` view overload in write.h: ``FMT=`` may be a
+// ``CHARACTER(LEN=*),INTENT(IN)`` dummy, which binds as ``f2c::fstring_view``
+// — a representation with no NUL at its declared length and no implicit
+// conversion to ``const char*``, so the ``const char*`` overload cannot serve
+// it and the statement fails to compile (016-json-fortran).  The view's
+// declared length bounds the format text, exactly as the buffer's own length
+// bounds the record on the line above.
+inline read_builder sscanf(const fstring_view& buf, const fstring_view& fmt) {
+    return read_builder(buf.data(), buf.len(), fmt.data());
+}
+
 // Read from internal file - std::string overload (for substrings)
 inline read_builder sscanf(const std::string& buf, const char* fmt = nullptr) {
     if (fmt) {

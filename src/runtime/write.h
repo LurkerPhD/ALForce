@@ -5235,12 +5235,41 @@ inline sprintf_builder<Target> sprintf(Target& target, const char* fmt) {
     return sprintf_builder<Target>(target, fmt);
 }
 
+// ── An assumed-length CHARACTER format operand ──
+// Fortran:  CHARACTER(LEN=*),INTENT(IN) :: fmt ;  WRITE (str, fmt) val
+// Such a dummy binds as ``f2c::fstring_view``, and the view is the one
+// CHARACTER representation the ``const char*`` overloads cannot serve: it is
+// a non-owning window with NO NUL after its declared length, and it does not
+// convert implicitly (``fstring<N>`` / ``fstring_dyn`` / ``fortran_char`` all
+// do; the view must not, or every comparison and concatenation routed through
+// a pointer would silently truncate).  So the call is a hard error rather than
+// a mis-compile — overload resolution never invents an argument conversion —
+// and the whole statement goes with it (016-json-fortran
+// ``json_string_utilities.F90``: ``write(str,fmt=int_fmt,iostat=istat) ival``).
+//
+// Fortran takes the operand's VALUE: the dummy's declared length IS the
+// format text (trailing blanks included — the format processor ignores them),
+// so the character range is the view's, never a NUL check on the same buffer.
+template<typename Target>
+inline sprintf_builder<Target> sprintf(Target& target, const fstring_view& fmt) {
+    return sprintf_builder<Target>(target, fmt.data());
+}
+
 // Substring range sprintf: f2c::sprintf(buf, lo, hi, "(i3)"), val;
 // Overwrites only target[lo..hi] (1-based, inclusive), preserving
 // characters outside the range.
 template<typename Target>
 inline sprintf_builder<Target> sprintf(Target& target, size_t lo, size_t hi, const char* fmt) {
     return sprintf_builder<Target>(target, lo, hi, fmt);
+}
+
+// The range form of the same operand (WRITE (str(lo:hi), fmt) val): the range
+// bounds the TARGET, the view bounds the format — the two lengths of one
+// statement, neither standing in for the other.
+template<typename Target>
+inline sprintf_builder<Target> sprintf(Target& target, size_t lo, size_t hi,
+                                       const fstring_view& fmt) {
+    return sprintf_builder<Target>(target, lo, hi, fmt.data());
 }
 
 // ── List-directed sprintf (no format string) ──

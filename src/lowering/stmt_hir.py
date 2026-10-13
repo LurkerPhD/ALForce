@@ -28,7 +28,7 @@ from src.cpp_ir.expressions import (
 from src.cpp_ir.cpp_types import (
     CppFundamentalType, CppArrayType, CppTemplateType, CppNamedType, CppType,
     KIND_PTR_ARRAY, KIND_SCALAR_PTR, is_char_cpp_type,
-    is_zero_fillable_local_element_type,
+    is_zero_fillable_local_element_type, is_fortran_character_cpp_type,
 )
 from src.type_mapping import ARR_TEMPLATE, TypeMappingFlags
 from src.hir.owning import owning_descriptor_type
@@ -3439,16 +3439,38 @@ def _selects_on_character(stmt: HirSelectCase) -> bool:
 
     C++ `switch` requires an integral controlling expression, and Fortran's
     `SELECT CASE` accepts a CHARACTER one — NASTRAN-95 parses its command line
-    with `select case (trim(theArg))`.  The case values record their own type,
-    which is what this reads: it is a fact about the SELECT, not a guess from
-    the expression, whose type is not always resolved at this point.
+    with `select case (trim(theArg))`.  The AUTHORITY is the SELECT's
+    controlling expression: the C++ compiler rejects `switch` on THAT
+    expression's type, and Fortran derives every case value's type from it
+    (gfortran: ``c->ts = select_type_stack->selector->ts``; a case value of any
+    other type is rejected outright), so the case values can only corroborate.
+
+    Both are read through the expression's resolved semantic type
+    (``HirExpr.cpp_type``, filled by ``ExprTypeResolutionPass`` before
+    lowering) — NOT the raw literal tag ``lit_type``, which only ``HirLiteral``
+    carries.  A case value is a constant EXPRESSION (F2018 11.1.3), so the
+    plain CHARACTER select and one whose values are *named constants*
+    (``case (backslash)``) must be decided by ONE rule: a ``lit_type`` check
+    decided only the literal form and sent the rest to ``CppSwitch``
+    (`switch quantity not an integer`), and a case-value-only check missed a
+    SELECT whose only branch is ``case default``.
+
+    The case values are still consulted afterwards, as a corroborating read
+    rather than a second opinion: Fortran derives each case value's type from
+    the selector, so on valid code the two cannot disagree (gfortran rejects a
+    case value of any other type).  Keeping that read makes this predicate's
+    coverage a superset of the literal-only check it replaces — a literal case
+    value is still recognized even where the controlling expression itself is
+    left untyped (the H008 exemption for intrinsic calls).
     """
+    if is_fortran_character_cpp_type(getattr(stmt.expression, 'cpp_type', None)):
+        return True
     for case in stmt.cases:
         for sel in case.selectors:
             if sel.is_default:
                 continue
             for bound in (sel.low, sel.high):
-                if getattr(bound, 'lit_type', None) == 'CHARACTER':
+                if is_fortran_character_cpp_type(getattr(bound, 'cpp_type', None)):
                     return True
     return False
 

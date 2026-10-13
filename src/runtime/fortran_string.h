@@ -101,7 +101,21 @@ public:
     // by ``inquire``/``len_trim``).
 
     // The window as a string (reads a value, allocates nothing for <=15 chars).
-    std::string str() const { return std::string(data(), size()); }
+    //
+    // The ``data()`` guard is the one the sibling overloads in this header
+    // already carry: a DEALLOCATEd ALLOCATABLE keeps its old ``len_`` while
+    // ``data()`` goes null, so the window still reports its Fortran width
+    // while having no storage behind it.  ``std::string(nullptr, n)`` is a
+    // length_error, so materializing such a window — here, or through the
+    // concatenation/index paths that share this function — aborted the
+    // program instead of yielding the empty value a zero-length window means.
+    // (Referencing an unallocated ALLOCATABLE is not conforming Fortran, but
+    // the rest of this file answers empty for that state, and a hard abort is
+    // never the better answer.)
+    std::string str() const {
+        const char* p = data();
+        return p ? std::string(p, size()) : std::string();
+    }
     operator std::string() const { return str(); }
 
     // ── Assignment (the Fortran substring write) ──
@@ -3137,6 +3151,27 @@ inline void itime(T* arr) {
 }
 
 // ── TRIM() — free function for Fortran TRIM intrinsic ──
+// The overload set IS the authority for which CHARACTER representations
+// TRIM accepts, and it must enumerate every one the pipeline produces as a
+// TRIM argument.  It did not: ADJUSTL/ADJUSTR, REPEAT, concatenation and
+// every intrinsic whose result LEN is an expression over its arguments
+// return ``std::string``, and a section (``str(1:3)``) is a
+// ``substr_proxy<S>`` — so the first TRIM of either failed to compile
+// ("no matching function for call to 'trim(std::string)'"), taking the
+// whole statement with it.  Both are served by ONE overload, exactly as
+// ADJUSTL/ADJUSTR above are: a proxy hands its value over through its own
+// ``operator std::string`` (``str()`` — the window, never the owner's
+// trailing bytes), so an argument-shaped overload set stays one route per
+// representation instead of a second spelling per intrinsic.  The trimmed
+// length is read from ``len_trim`` — the same authority the ``fstring``
+// overloads read through their ``len_trim()`` member.
+inline std::string trim(const std::string& s) {
+    return s.substr(0, len_trim<size_t>(s));
+}
+// The fixed-length CHARACTER buffer: its own ``len_trim()``, no copy of the
+// rule.  (fstring<N> has no ``operator std::string`` that could reach the
+// overload above — it converts through ``operator const char*`` and would
+// ``strlen`` past the non-NUL-terminated storage.)
 inline fstring_view trim(const fstring_view& s) {
     return s.trim();
 }

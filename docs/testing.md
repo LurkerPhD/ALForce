@@ -26,7 +26,7 @@ CMake 与 `runner.py` 各自从磁盘 glob 发现（无手工清单，两侧不�
 | `tests/e2e_gen/` | 生成式端到端用例 | 子目录需同时有 `gen.py` + `check.py` | 1 个（`fmtmatrix/`） |
 | `tests/unit/` | pytest 单元测试 | `test_*.py` | 140 个（其中 `test_gap_*` 12 个） |
 | `tests/perf/` | 性能最小复现 | `perf_*.f` | 18 个 `.f` + `repro_code_alignment/` |
-| `tests/cache/` | Fortran 参考输出 + fingerprints | `<name>_<fc>_i{4,8}.txt`、`0_fingerprints.yaml` | 6113 文件（6112 `.txt` + 1 `.yaml`） |
+| `tests/cache/` | Fortran 参考输出（`0_fingerprints.yaml` 是旧 runner 的指纹表，flow 不再读写） | `<name>_<fc>_i{4,8}.txt` | 6112 `.txt` + 旧 `0_fingerprints.yaml` |
 
 配套：
 
@@ -264,7 +264,7 @@ gfortran `-r8` 会把 DOUBLE PRECISION 提升成 16 字节 binary128（C++ 无�
 
 `tests/cache/` 被 `.gitignore:78` 忽略，且 `git ls-files tests/cache` 返回 0 ——
 **它是生成的运行期 scratch，不是提交产物**。
-`0_fingerprints.yaml` 同目录，见 §9.4。
+`0_fingerprints.yaml` 同目录，是**旧 runner** 留下的指纹表；flow 不再产出或读取它（见 §7）。
 
 ---
 
@@ -276,24 +276,63 @@ gfortran `-r8` 会把 DOUBLE PRECISION 提升成 16 字节 binary128（C++ 无�
 
 ![测试真值链：test.py run 的 C++ 线 / Fortran 线双线判定](../assets/test-verification.svg)
 
-**读法**：一次 `test.py run` 分**两条平行线**——C++ 线（左）与 Fortran 线（右），
-都从 `CMake 确定 Targets` 起；C++ 线多一步 `指纹比对`（命中则直接 PASS，跳过构建）；
-两线各产出运行结果后 `对比`：一致 → `PASS`，不一致 → `DIFF`；构建/运行/转译失败各有独立终态。
+**同一张图的 ASCII 结构**（便于 grep / 逐格对照；节点名与 drawio 一致）：
 
+```
+test.py run → CMake确定Targets
+   ├─ C++ 线 ────────────────────────────────────────────────────────
+   │   cmake缓存 ─命中──▶ cpp版代码            (跳过 f2c)
+   │   cmake缓存 ─未命中─▶ f2c ─成功─▶ cpp版代码
+   │                        └─失败─▶ F2C_FAIL
+   │   cpp版代码 ─▶ 指纹比对
+   │         ├─命中─▶ 与上次成功指纹一致 ⇒ 直接 PASS      ← 短路掉 构建/运行/对比
+   │         └─未命中─▶ 构建cpp程序 ─成功─▶ cpp版bin ─运行─▶ cpp版运行结果
+   │                        └─失败─▶ CPP_FAIL          └─运行失败─▶ CPP_FAIL
+   ├─ Fortran 线 ────────────────────────────────────────────────────
+   │   cmake缓存 ─命中──▶ fortran版运行结果          (跳过 构建+运行)
+   │   cmake缓存 ─未命中─▶ 构建fortran程序 ─成功─▶ fortran版bin ─运行─▶ fortran版运行结果
+   │                        └─失败─▶ FORTRAN_FAIL        └─运行失败─▶ FORTRAN_FAIL
+   │                                (最小案例非法,不入库)
+   └─ 对比 ◀─ cpp版运行结果 + fortran版运行结果
+         ├─match──▶ 与fortran版一致 ⇒ PASS ─▶ 指纹比对(update)
+         └─mismatch─▶ DIFF
+```
+
+**两条线现在同属一个依赖图**（旧版是两套过时机制，见下方“替代”说明）：
+
+| 线 | 上游过时判定 | 判定者 |
+| --- | --- | --- |
+| **整条链** | 每个节点的 mtime + 生成它的命令行 | **CMake/Ninja 自身**——一个图 |
+| **内容感知的写盘** | `convert.py` 只在字节不同才落盘 | 保住 `.cpp` 的 mtime ⇒ 下游被剪枝 |
+
+旧版 C++ 线在 `cpp版代码` 之后另有一套**指纹比对**（`tests/cache/0_fingerprints.yaml`），
+因为转换命令带 `--force` 会无条件重写 `.cpp`，Ninja 只认 mtime 于是必重建下游。
+现在这一步的职责**下移到了写盘处**：`scripts_v2/flow/convert.py` 先跑转译器到 scratch，
+再 `read_bytes()` 比对，**字节相同就不写**——`gen/<t>/<t>.cpp` 的 mtime 因此保持不变，
+Ninja 自然剪掉编译与对比。于是不再需要指纹表：**内容感知的写盘让 mtime 重新成为内容的代理**。
+
+README 视图中的“指纹比对”节点在实现里对应 `convert.py` 的 **逐字节比对后再落盘**
+（`read_bytes() != f.read_bytes()` 才 `copy2`）；
+`cmake缓存`/`CMake确定Targets` 两个节点合并成了**一张图**（`scripts_v2/flow/CMakeLists.txt`）。
 
 **关键读法**：
 
-1. **指纹在前**：C++ 线先 `指纹比对`（`tests/cache/0_fingerprints.yaml`）——
-   命中"上一次成功"就直接 PASS，**不构建**；这是增量回归的核心。
-2. **Fortran 线是 golden**：`fortran 版运行结果` 是参照；`对比` 是逐字符/容差比较
-   （`scripts_v2/util/f2c_diff.py`）。
-3. **四种独立失败**：`F2C_FAIL`（转译失败）、`CPP_FAIL`（C++ 构建/运行失败）、
-   `DIFF`（输出不一致）、`FORTRAN_FAIL`（**最小案例自身非法，不入库**）——
-   最后这条是 EDD 提炼案例时的准入闸门。
-4. **PASS 回写指纹**：`和 fortran 版输出一致, PASS` → `指纹比对`，供下次增量命中。
+1. **verdict 是构建产物**：每个测试的结果落在 `gen/<t>/verdict.txt`，由构建过程本身写出
+   （e2e 走 `verify.py` 的 diff，check/probe/unit 走 `make_verdict.py`）。重跑时 Ninja 直接跳过，
+   driver 只读文件——**没有任何东西被重新判定**。这是"重复触发不重跑"的根据。
+2. **Fortran 线是 golden**：`gen/<t>/ref.txt` 由参考可执行产出；`对比` 是权威比较
+   （`f2c_diff.py` / `alcorpora.verify.compare`）。
+3. **各阶段独立终态**：driver 从 Ninja 的 `FAILED:` 行把失败归到
+   `CONVERT_FAIL` / `CPP_BUILD_FAIL` / `FORTRAN_BUILD_FAIL`，其余非 PASS 归 `DIFF`。
+4. **内容决定身份**：一个测试是否需要重做，取决于它的输入（Fortran 源、`src/`、runtime 头）
+   是否变化——由 Ninja 的图回答，不由一张结果表回答。
 
-> **与代码的对应**：`test.py run` 的调度与配置见 §10；指纹/缓存语义见 §6；
-> `FORTRAN_FAIL 不入库` 这条准入闸门与 [`tdd.md`](tdd.md) 的 gap 准入一致。
+> **与代码的对应**：driver 见 `scripts_v2/flow/run.py`（`runner.run_all`
+> 按 kind 分派：unit 走进程内 pytest、其余交给本流程；`test.py` 无感替换）；图见
+> `scripts_v2/flow/CMakeLists.txt`；全部决策（配置/转换/引用构建/判定产物/
+> 逐目录扫描）在 `scripts_v2/flow/flow_cmake.cmake`，它同时被 flow 顶层和
+> `tests/cmake/alforce_test.cmake`（e2e_multi 目录与独立工程所 include）包含，
+> 于是流程与独立工程共用同一份实现。
 
 ---
 
@@ -400,7 +439,7 @@ Fortran/C++ 可执行缺失或运行期错也 `exit(1)`（`:306`、`:313-319`、
 | `--kind KIND` | 只跑某 kind（`e2e_single/e2e_multi/custom/codegen_check/unit/runtime/e2e_gen`，取自 `runner.ALL_KINDS`）；空选择直接返回 0（`:168-174`） | `None` |
 | `--fc FC` | Fortran 编译器 | `None`=两个 |
 | `-i {4,8}` | 整数宽度（连带 REAL8/DP8，见 §5） | `None`=两个 |
-| `--purge` | 无条件清 `build_test_v2_*` | 关（见 §9.3） |
+| `--purge` | 清空 `build_test_v2_*`（**原子**：先改名再删，见 §10.3） | 关 |
 | `--mode/-m {debug,release,d,r}` | 构建类型 | `release` |
 | `--cc CC` | C++ 编译器 | `g++` |
 | `-v/--verbose` | 每测试一行进度（含配置标签） | 关 |
@@ -412,21 +451,27 @@ Fortran/C++ 可执行缺失或运行期错也 `exit(1)`（`:306`、`:313-319`、
 
 ### 10.3 `run` 的执行顺序（`test.py:138-216`）
 
-1. **校验 `todo_v2.yml`**：解析失败即 `ERROR` 并 **返回 1，拒绝覆盖**（`:155-161`）——
+0. **取构建锁**（`edd/lock.py`）：`flock(LOCK_EX|LOCK_NB)` 在 `PROJECT_ROOT/.test_build.lock`。
+   另一个 `test.py run` 或 edd/tdd 门禁在跑 → **当场拒绝（exit 1，打印持锁者 pid）**，不排队。
+   **非阻塞 + 内核随进程释放** ⇒ 不会死锁，也没有陈旧锁（见 §10.6）。
+1. **校验 `todo_v2.yml`**：解析失败即 `ERROR` 并 **返回 1，拒绝覆盖**——
    损坏的表绝不能被空表重建（会丢人类维护的条目）。
-2. **解析测试集**（names / `--filter` / `--kind`）（`:162-174`）。
-3. **`purge_build_dirs(force=args.purge)`**（`:176`）：**条件** purge——
-   仅当**测试集变了**（`_test_list_changed()` 比对写进每个 build dir 的
-   `.test_list.snapshot`，`test.py:45-60`）才删；`--purge` 强制全删。
-   warm build dir 因此存活，单测运行近乎免费（注释 `test.py:64-80` 记载 configure
-   ~25s × 4 配置 ≈ 100s 曾占单测运行的 ~97%）。
-4. `runner.run_all(tests, fc, int8, jobs=None, mode, cc, on_result=_record)`（`:194-196`）。
-5. `runner.save_results(results)`（`:198`）。
-6. `verify.sync_todo_v2_incremental(results)`（`:207`）——**每次 run 都增量同步状态表**：
-   某配置 PASS 从 entry 的 `configs` 移除，清空即转 `done`；未触及的条目不动（`verify.py:222-245`）。
-7. 把当前测试集写回各 build dir 的 snapshot（`:209-212`）。
-8. 打印**阶段计时**（`:214`）与**按 kind 计时**（`:215`）。
-9. 任一 `BAD_STATUSES` → 返回 1（`:216`）。
+2. **解析测试集**（names / `--filter` / `--kind`）。
+3. **`purge_build_dirs(force=args.purge)`**：**只在 `--purge` 时**删。
+   删除是**原子**的——先 `os.rename` 成 `build_test_v2_*.purging-<pid>`，再删该改名树；
+   rename 是单系统调用，规范名要么完整、要么消失，绝不留半截目录。改名残留**每次 run 开头**扫掉。
+   > **历史**：这里曾有一层**条件** purge（测试集变了就删，靠每个 build dir 的
+   > `.test_list.snapshot` 判定）。已**删除**：测试集变化现在由 flow 的 configure
+   > 指纹（覆盖测试集 + 全部 cmake 源）自行触发重配，第二套更粗的过时规则只会多一种错法
+   > ——它会**四个配置一起删**，且非原子时留下半截目录（`.test_list.snapshot` 仍在 ⇒
+   > 下一轮认为"没变" ⇒ 永不重建，实测把一个配置的 ~1700 个测试判成假 BUILD_FAIL）。
+4. `runner.run_all(tests, fc, int8, jobs=None, mode, cc, on_result=_record)`——
+   唯一入口；unit 走进程内 pytest，其余交给 `flow`（见 §7）。
+5. `runner.save_results(results)`。
+6. `verify.sync_todo_v2_incremental(results)`——**每次 run 都增量同步状态表**：
+   某配置 PASS 从 entry 的 `configs` 移除，清空即转 `done`；未触及的条目不动。
+7. 打印**阶段计时**与**按 kind 计时**。
+8. 任一 `BAD_STATUSES` → 返回 1。
 
 `BAD_STATUSES = {BUILD_FAIL, CONVERT_FAIL, CPP_BUILD_FAIL, FORTRAN_BUILD_FAIL, DIFF, TIMEOUT, NOT_FOUND}`（`test.py:37-39`）——
 任一即 exit 1，**绝不静默成功**。
@@ -444,9 +489,31 @@ Fortran/C++ 可执行缺失或运行期错也 `exit(1)`（`:306`、`:313-319`、
 计数只在最终汇总表（`summary_table`，`:253-302`，行分 Test/Convert/Unit，
 `Total` 按**stem 折叠**取最坏状态）。
 
+### 10.6 单写者锁（`scripts_v2/edd/lock.py`）
+
+`test.py run` 与 edd/tdd 门禁（`verify._run_all`）**同时只允许一个**。它们共写三样东西：
+`build_test_v2_*`（purge 会删、构建会写）、`tests/cache/0_fingerprints.yaml`、`todo_v2.yml`
+（都在 run 末重写）。两个写者并发会同时坏掉这三样——实测把 `build_test_v2_i4_ifort`
+删成半截（无 build.ninja）→ 那个配置 ~1700 个测试被误判 BUILD_FAIL。
+
+实现：`flock(LOCK_EX | LOCK_NB)` 锁 `PROJECT_ROOT/.test_build.lock`。**为什么不会死锁**：
+
+- **非阻塞**：拿不到就**当场拒绝**（打印持锁者 pid + 起始时间），从不排队等待——
+  没有"无限等一把锁"，就没有死锁；
+- **内核随进程释放**：flock 绑在打开的文件描述上，进程正常退出 / SIGTERM / **SIGKILL** /
+  重启都会释放，**因此不存在陈旧锁**，也不需要 PID 存活探测（PID 文件方案恰在此处出错或竞态）。
+- 锁**文件**可能残留，那是 0 字节记账、不参与判定，无害。
+
+同进程内**可重入**（第二次 `acquire` 是 no-op），所以外层入口与内层调用都能取。
+
 ---
 
 ## 11. runner 内部流程（`scripts_v2/edd/runner.py`）
+
+> **⚠️ 11.4 / 11.5 描述的是旧构建路径，已不在 `run_all` 的调用链上。** 现在
+> `runner.run_all` 按 kind 分派：unit 由 `_run_unit_test` 进程内跑 pytest，其余
+> 交 `flow.run.run_all`（见 §7）。`_run_configs` / `_fingerprint` / 结果缓存
+> 仍留在文件里并被 `scripts_v2/tests/` 的单元测试覆盖，但 `run_all` 不再调用它们。
 
 ### 11.1 状态常量
 
@@ -692,7 +759,7 @@ python3 scripts_v2/test.py run --fc gfortran
 python3 scripts_v2/test.py run add_reals
 python3 scripts_v2/test.py run --filter common
 python3 scripts_v2/test.py run --kind unit
-# 强制全清重建（否则只在测试集变化时清）
+# 强制全清重建（否则复用 warm build dir）
 python3 scripts_v2/test.py run --purge
 # 列出 / 汇总
 python3 scripts_v2/test.py list

@@ -16,6 +16,34 @@ from alcorpora.verify import log
 from alcorpora.verify.log import Action
 
 
+def _run_all(*args, **kwargs):
+    """The regression gate's test run — the SAME entry `test.py run` uses.
+
+    ``runner.run_all`` dispatches the two kinds itself: a unit test is run by
+    pytest in-process (never cached), and everything else goes to the
+    CMake-native flow (scripts_v2/flow).  Routing through the runner — not
+    calling flow directly — is what keeps this gate honest: the tests that
+    exercise it patch ``runner.run_all`` to inject results, so a direct call
+    would make those patches inert and silently run a real build instead.
+
+    Held under the same build lock as the CLI: an edd/tdd gate builds the same
+    ``build_test_v2_*`` tree, so it must not run while another writer does.
+    Re-entrant (lock.acquire is a no-op when this process already holds it), so
+    a gate that somehow nests inside another holder is fine; a different
+    process is refused, loudly.
+    """
+    from . import lock
+    try:
+        lock.acquire()
+    except lock.Busy as e:
+        log.action(str(e), action=Action.ERROR)
+        raise
+    try:
+        return runner.run_all(*args, **kwargs)
+    finally:
+        lock.release()
+
+
 def _fortran_build_failure_diagnosis() -> None:
     """Print the compiler error from the active build logs so the extractor
     sees WHY the Fortran reference cannot build (e.g. a ``/*`` in a
@@ -53,7 +81,7 @@ def verify_test_fails(test_name: str, fc: str | None = None,
     against, so "alforce failed" would be a false positive).
     """
     log.action(f"run {test_name} ...", action=Action.INFO)
-    results = runner.run_all([test_name], fc=fc, int8=int8)
+    results = _run_all([test_name], fc=fc, int8=int8)
     if any(getattr(r, 'status', '') == runner.FORTRAN_BUILD_FAIL
            for r in results):
         log.action(f"{test_name} FORTRAN build failed — invalid test case",
@@ -151,7 +179,7 @@ def verify_regression(entry, jobs: int | None = None) -> bool:
     """
     test = entry.test or entry.id
     log.action(f"run {test} (all 4 configs) ...", action=Action.INFO)
-    results = runner.run_all([test], jobs=jobs)
+    results = _run_all([test], jobs=jobs)
     # Configs whose compiler's blacklist group lists this test are SKIPped
     # by the runner and carry no signal — exclude them from the verdict.
     # load_blacklist already merges common into both compiler groups.
@@ -182,7 +210,7 @@ def run_full_regression(jobs: int | None = None, todo_path: Path | None = None) 
     open and is picked up again on the next loop.
     """
     log.action("full suite (all tests × 4 configs) ...", action=Action.INFO)
-    results = runner.run_all(None, jobs=jobs)
+    results = _run_all(None, jobs=jobs)
     runner.save_results(results)
     sync_todo_v2_from_results(results, todo_path=todo_path)
     log.raw(f"    {count.test_summary(results)}")

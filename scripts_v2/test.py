@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / '
 
 from edd import runner, todo_v2  # noqa: E402
 from edd import verify  # noqa: E402
+from edd import lock  # noqa: E402
 from edd import progress  # noqa: E402
 from edd.config import PROJECT_ROOT  # noqa: E402
 from alcorpora.verify import log
@@ -39,63 +40,57 @@ BAD_STATUSES = {runner.BUILD_FAIL, runner.CONVERT_FAIL,
                 runner.DIFF, runner.TIMEOUT, runner.NOT_FOUND}
 
 
-_TEST_LIST_SNAPSHOT = '.test_list.snapshot'  # build-dir-local test-set fingerprint
+_PURGE_TAG = '.purging'   # a build dir renamed out of the way, awaiting delete
 
 
-def _test_list_changed(bd: Path, tests: list[str]) -> bool:
-    """True if the discovered test set differs from what built *bd*.
-
-    A new/removed test changes the CMake GLOB inputs; without a
-    CONFIGURE_DEPENDS glob the build dir must be regenerated.  The set is
-    snapshotted into the build dir after each run so only genuine test-set
-    changes force a purge.
-    """
-    snap = bd / _TEST_LIST_SNAPSHOT
-    if not snap.exists():
-        return True  # first run into this dir — nothing built yet
-    try:
-        prev = set(snap.read_text(encoding='utf-8').splitlines())
-    except OSError:
-        return True
-    return prev != set(tests)
+_PURGE_TAG = '.purging'   # a build dir renamed out of the way, awaiting delete
 
 
 def purge_build_dirs(force: bool = False) -> None:
-    """Remove stale build_test_v2_* dirs before a run.
+    """Remove the build_test_v2_* dirs — only when ``--purge`` (force) is asked.
 
-    Purge is CONDITIONAL on the test set changing (new/removed tests
-    invalidate the CMake GLOB → must reconfigure from scratch); *force*
-    (``--purge``) removes everything for a deterministic-from-scratch run.
-    A warm build dir survives, so ``runner.run_config``'s configure-skip
-    (keyed by the cmake-args fingerprint) makes single-test runs
-    near-free after the first — the agent's ~40 test.py calls per loop
-    iteration only pay configure once.  Measured: configure ~25 s × 4
-    configs ≈ 100 s was ~97% of a single-test run's wall time.
+    There is no longer a CONDITIONAL purge.  It existed to force a reconfigure
+    when the test set changed (new/removed tests invalidate the CMake GLOB),
+    but the reconfigure is now decided from the whole input set — the
+    fingerprint in ``flow.run_config`` covers the test set and every CMake
+    source, and a reused dir is re-checked against its own registration — so a
+    test-set change regenerates the build dir by itself, without being asked.
+    Keeping a second, coarser staleness rule here would only be another way to
+    be wrong: it deleted ALL FOUR configs (not just the one that changed) and,
+    on a race, left a half-deleted dir behind.
 
-    The stale-artifact guarantee that motivated the historical
-    unconditional purge (false BUILD_FAIL from a failed conversion's
-    leftover .cpp) is now enforced at the precise site: ``run_config``
-    deletes the failing test's ``gen/<test>`` on CONVERT_FAIL, without
-    nuking the other ~900 tests' build cache.
+    The removal is ``os.rename`` FIRST, then ``rmtree`` of the renamed tree.  A
+    rename is one syscall, so the canonical name is either fully present or
+    fully gone the instant it returns — a concurrent reader never sees a
+    partially deleted tree.  That is the failure this fixes: an rmtree racing a
+    writer failed with "Directory not empty" and left a half-deleted
+    ``build_test_v2_i4_ifort`` (no build.ninja, no CMakeCache) that the next run
+    then trusted, turning ~1700 tests into false BUILD_FAILs.  A crash or a
+    writer holding files can now only leave ``build_test_v2_*.purging-<pid>``,
+    which is inert and swept on the next run.
     """
+    import os
     import shutil
-    tests = runner.discover_tests()
+
+    # Leftovers from a purge that did not finish deleting.  They are not build
+    # dirs, so they are removed on EVERY run rather than left to accumulate.
+    for stale in sorted(PROJECT_ROOT.glob(f'build_test_v2_*{_PURGE_TAG}-*')):
+        shutil.rmtree(stale, ignore_errors=True)
+
+    if not force:
+        return
     for bd in sorted(PROJECT_ROOT.glob('build_test_v2_*')):
-        if not bd.is_dir():
+        # A renamed leftover is not a build dir to remove.
+        if not bd.is_dir() or _PURGE_TAG in bd.name:
             continue
-        if not force and not _test_list_changed(bd, tests):
+        tmp = bd.with_name(f'{bd.name}{_PURGE_TAG}-{os.getpid()}')
+        try:
+            os.rename(bd, tmp)
+        except OSError:
             continue
-        shutil.rmtree(bd)
+        # Best-effort: if this does not finish, the sweep above catches it.
+        shutil.rmtree(tmp, ignore_errors=True)
         log.action(f"{bd.name}", action=Action.PURGE)
-
-
-def _snapshot_test_list(bd: Path, tests: list[str]) -> None:
-    """Record the test set that built *bd* (see _test_list_changed)."""
-    try:
-        (bd / _TEST_LIST_SNAPSHOT).write_text(
-            '\n'.join(sorted(tests)) + '\n', encoding='utf-8')
-    except OSError:
-        pass  # non-fatal; next run treats a missing snapshot as stale
 
 
 def _kind_of(name: str) -> str:
@@ -136,6 +131,23 @@ def _report(results: list, prog=None) -> list:
 
 
 def cmd_run(args) -> int:
+    # One writer over the shared build tree.  A second `test.py run` (or an
+    # edd/tdd gate) that started while this one is live would purge a tree this
+    # run is building — measured to leave a half-deleted build dir and turn
+    # ~1700 tests into false BUILD_FAILs.  Refuse rather than race; see
+    # edd/lock.py for why this cannot deadlock.
+    try:
+        lock.acquire()
+    except lock.Busy as e:
+        log.action(str(e), action=Action.ERROR)
+        return 1
+    try:
+        return _cmd_run_locked(args)
+    finally:
+        lock.release()
+
+
+def _cmd_run_locked(args) -> int:
     # Wall-clock per phase, printed at the end.  The runner already emits a
     # timestamped line per event, but nothing aggregates it, so "which phase
     # costs what" could only be answered by reading the log by hand — and the
@@ -206,10 +218,6 @@ def cmd_run(args) -> int:
     # stale open entries cannot be generated in the first place.
     verify.sync_todo_v2_incremental(results)
     _mark('sync todo_v2.yml')
-    for bd in PROJECT_ROOT.glob('build_test_v2_*'):
-        if bd.is_dir():
-            _snapshot_test_list(bd, runner.discover_tests())
-    _mark('snapshot test list')
 
     _print_phase_times(_marks, time.monotonic() - _t0, _t0)
     _print_kind_times(_by_kind)
@@ -291,8 +299,8 @@ def main() -> int:
     p_run.add_argument('-i', type=int, choices=[4, 8], default=None,
                        help='integer size (default: both)')
     p_run.add_argument('--purge', action='store_true',
-                       help='full clean-build purge (default: only when the '
-                            'test set changed)')
+                       help='remove the build dirs first (a from-scratch run); '
+                            'without it a warm dir is reused')
     p_run.add_argument('--mode', '-m', choices=['debug', 'release', 'd', 'r'],
                        default='release')
     p_run.add_argument('--kind', choices=list(runner.ALL_KINDS), default=None,

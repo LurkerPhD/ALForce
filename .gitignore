@@ -135,3 +135,17 @@ package-lock.json
 
 # Developer manual lives in docs/ and IS committed (see docs/README.md).
 # The old `docs_v2/` working name is gone — its content became docs/.
+
+# ── Audit ledger: transient, never committed ──
+# The per-round tdd/edd audit (tdd_audit/FINDINGS.md) is a working note for the
+# supervisor, not a project artifact.  It is written live and read locally;
+# committing it at all is pointless, and committing it DURING an active edd run
+# moves HEAD, which trips the authorship-blind git guard
+# (scripts_v2/edd/tdd.py:53) and can roll back an already-verified fix.
+tdd_audit/
+
+# ── Test build lock: runtime bookkeeping, never committed ──
+# scripts_v2/edd/lock.py flocks this file so only one writer touches the shared
+# build tree at a time.  It is 0 bytes of state (the flock IS the lock; the file
+# only carries a diagnostic pid) and lives at the repo root.
+.test_build.lock

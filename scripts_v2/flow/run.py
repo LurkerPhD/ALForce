@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""flow driver — a CMake-native test flow with the ORIGINAL's I/O surface.
+
+The dependency/staleness engine is CMake+Ninja (see CMakeLists.txt); this
+driver only reproduces what the original runner shows and writes:
+
+  * the per-config run (4 configs: ifort/gfortran x i4/i8),
+  * the status classification (PASS / DIFF / F2C_FAIL / CPP_FAIL / FORTRAN_FAIL),
+  * the screen summary  — count.test_summary (shared with the original),
+  * the todo_v2.yml read/write — verify.sync_todo_v2_from_results (shared).
+
+Nothing here computes staleness: that is entirely Ninja's job.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCRIPTS = HERE.parent
+PROJ = SCRIPTS.parent
+sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(PROJ / 'ALCorpora'))
+
+from edd import runner, count, verify                     # noqa: E402
+from alcorpora.verify import log                          # noqa: E402
+from alcorpora.verify.log import Action                   # noqa: E402
+
+_kind = runner.classify_test
+
+
+def build_dir(fc: str, int8: bool) -> Path:
+    # The SAME directory the original flow used.  The replacement must be
+    # invisible: everything a run produces — the reference executables and
+    # their .mod files, the input samples, the generated C++ — stays inside
+    # build_test_v2_<i4|i8>_<fc>, exactly where it has always been.
+    return PROJ / f'build_test_v2_{"i8" if int8 else "i4"}_{fc}'
+
+
+def _run(cmd: list[str], env=None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, env=env)
+
+
+def _label(fc: str, int8: bool) -> str:
+    """The configuration as one token, for the start/end log lines."""
+    return f"{fc} i{'8' if int8 else '4'}"
+
+
+def _cmake_fingerprint(cfg_args: list[str]) -> str:
+    """Everything that decides what this build dir's build.ninja SHOULD hold.
+
+    Skipping the reconfigure means NOTHING else will regenerate it —
+    CMAKE_SUPPRESS_REGENERATION keeps Ninja from re-running cmake itself, so
+    this hash owns the whole decision.  Owning it means covering every input,
+    or a change slips through silently (a filtered run's stale ``ONLY``
+    surviving into a full run is exactly that failure, one axis of it):
+
+      * the -D axis (compiler, width, and the ONLY/SKIP sets);
+      * every CMake source below tests/ and the flow — a CMakeLists edit
+        changes what is registered;
+      * the test set — a new/removed ``.f`` changes the GLOB.
+
+    A missed input is not a slow run, it is a wrong one (tests reported green
+    without being built), so the set is deliberately the whole input set.
+    """
+    parts = ['\n'.join(cfg_args)]
+    files = []
+    for base in (PROJ / 'tests', HERE):
+        files += list(base.rglob('CMakeLists.txt'))
+        files += list(base.rglob('*.cmake'))
+    for f in sorted(set(files)):
+        try:
+            st = f.stat()
+            parts.append(f'{f}:{st.st_mtime_ns}:{st.st_size}')
+        except OSError:
+            pass
+    parts.append('tests:' + ','.join(sorted(runner.discover_tests())))
+    return hashlib.sha1('\n'.join(parts).encode()).hexdigest()
+
+
+def _registered(bd: Path) -> list[str]:
+    """The tests CMake registered, read back from ctest (no second list)."""
+    out = _run(['ctest', '--test-dir', str(bd), '-N']).stdout
+    return re.findall(r'Test\s+#\d+:\s+(\S+)', out)
+
+
+def _failed_stages(ninja_out: str, tests: list[str], fc: str) -> dict[str, str]:
+    """Map a test to the stage whose target failed, from Ninja's FAILED lines.
+
+    Ninja prints one FAILED line per failed edge followed by the command; the
+    edge's OUTPUT is the first whitespace-separated token on that line.  Match
+    it exactly — a substring test on ``gen/<t>/<t>.cpp`` would also fire on the
+    generated code's own compile edge (``.../gen/<t>/<t>.cpp.o``), reporting a
+    C++ build failure as a conversion failure.
+    """
+    fail: dict[str, str] = {}
+    for m in re.finditer(r'^FAILED: (.*)$', ninja_out, re.M):
+        out = m.group(1).strip().split()[0] if m.group(1).strip() else ''
+        for t in tests:
+            if out in (f'gen/{t}/{t}.cpp', f'gen/{t}/{t}.h',
+                       f'gen/{t}/common_blocks.cpp', f'gen/{t}/common_blocks.h'):
+                fail.setdefault(t, runner.CONVERT_FAIL)
+            # Both spellings: flow_add_e2e names the target <t>_cpp, but an
+            # e2e_multi directory builds its own and calls it f2c_<t>_cpp.
+            elif out in (f'gen/{t}/{t}_cpp', f'gen/{t}/f2c_{t}_cpp') \
+                    or out.startswith(f'CMakeFiles/{t}_cpp.dir/') \
+                    or out.startswith(f'CMakeFiles/f2c_{t}_cpp.dir/'):
+                fail.setdefault(t, runner.CPP_BUILD_FAIL)
+            elif out in (f'gen/{t}/{t}_ref', f'gen/{t}/f2c_{t}_{fc}') \
+                    or out.startswith(f'CMakeFiles/{t}_ref.dir/') \
+                    or out.startswith(f'CMakeFiles/f2c_{t}_{fc}.dir/'):
+                fail.setdefault(t, runner.FORTRAN_BUILD_FAIL)
+    return fail
+
+
+
+def _verdicts(bd: Path, tests: list[str]) -> dict[str, str]:
+    """Read each test's verdict artifact — the SINGLE status source.
+
+    Every kind's outcome is written to ``gen/<t>/verdict.txt`` by the build
+    itself (verify.py for an e2e diff, make_verdict.py for a check or a probe),
+    so the driver reads what the build concluded and never re-judges a test
+    whose inputs did not change.  There is no ctest pass to classify: ctest
+    only re-asserts the verdicts, and the original's ``-R`` pattern over the
+    whole set overflows the regex engine.
+    """
+    out: dict[str, str] = {}
+    for t in tests:
+        v = bd / 'gen' / t / 'verdict.txt'
+        if v.exists():
+            out[t] = v.read_text().strip()
+    return out
+
+
+def _ctest_names(bd: Path, names: list[str], env=None) -> dict[str, str]:
+    """ctest's verdict for tests that produced no verdict artifact.
+
+    Most tests write their verdict during the build, so nothing re-judges them.
+    A few cannot: a self-contained e2e_multi directory that builds its own
+    targets without the compat file, or a bespoke check whose command is its
+    own script.  For exactly those, ctest IS the judge — the same way it judged
+    them in the original.
+
+    Names are handed over in bounded REGEX chunks.  One pattern for the whole
+    set overflows the regex engine's expression size (the original's 1601-name
+    pattern was 39 KB and made ctest run zero tests), so the set is split.
+    """
+    status: dict[str, str] = {}
+    names = sorted(names)
+    for i in range(0, len(names), 100):
+        pat = '|'.join(f'^{re.escape(n)}$' for n in names[i:i + 100])
+        out = _run(['ctest', '--test-dir', str(bd), '-R', pat,
+                    '--output-on-failure'], env=env)
+        for line in out.stdout.splitlines():
+            m = re.match(r'\s*\d+/\d+\s+Test\s+#\d+:\s+(\S+)', line)
+            if not m or m.group(1) not in names:
+                continue
+            # Seal on the whole line: ctest pads short names with dots but
+            # prints the longest with only the literal separator, so a pattern
+            # that consumes the whitespace before the status would misread it.
+            if ' Passed ' in line:
+                status[m.group(1)] = runner.PASS
+            elif '***Timeout' in line:
+                status[m.group(1)] = runner.TIMEOUT
+            elif '***Not Run' in line or '***Failed to build' in line:
+                status[m.group(1)] = runner.BUILD_FAIL
+            else:
+                status[m.group(1)] = runner.DIFF
+    return status
+
+
+def _blacklist() -> dict:
+    import json
+    p = PROJ / 'tests' / 'blacklist.json'
+    return json.loads(p.read_text()) if p.exists() else {}
+
+
+def run_config(fc: str, int8: bool, selected: list[str] | None,
+               on_result=None, cc: str = 'g++') -> list[runner.RunResult]:
+    # Every configuration brackets its work with a start and an end line, so a
+    # long 4-config run reports WHICH config is in flight and how each ended.
+    # These go through the unified logger, so the screen and the tee'd log both
+    # carry them — and its own timestamp/elapsed is the timing.
+    label = _label(fc, int8)
+    log.action(f"[config] {label} — start", action=Action.INFO)
+    bd = build_dir(fc, int8)
+    bd.mkdir(parents=True, exist_ok=True)
+    bl = _blacklist()
+    skip = sorted(set(bl.get(fc, [])) | set(bl.get('common', [])))
+    # An 8-byte configuration promotes REAL as well as INTEGER — the original
+    # runner turned REAL8 and GFORTRAN_DP8 on for every i8 run, so REAL(DOUBLE)
+    # stays 8 bytes under gfortran's -fdefault-real-8.  Without it the
+    # conversion types REAL as f2c_r4 and the DATA-initialised EQUIVALENCE
+    # overlaps come out 0-filled (gap_equiv_data_cross_type DIFFs on i8 only).
+    int_args = ['-DREAL8=ON', '-DGFORTRAN_DP8=ON'] if int8 else []
+    only = sorted(selected) if selected is not None else None
+    # ALWAYS spell EVERY -D axis, including the empty ones.  A cached CMake
+    # value is NOT cleared by omitting its -D, so a build dir that was last
+    # configured for a filtered run (`-DONLY=2int`) would keep ONLY=2int under a
+    # full run that simply omitted the flag — registering one test and calling
+    # it a pass.  Spelling it empty (`-DONLY=`) is what clears it, and it also
+    # makes cfg_args a complete description of the cache (so a matching
+    # fingerprint really does mean the build dir is already what we want).
+    only_arg = [f'-DONLY={",".join(only or [])}']
+    # The compiler NAMES come from the config; their PATHS come from the
+    # environment.  An ifort configuration needs Intel oneAPI sourced (that is
+    # what puts `ifort` on PATH and gives it its runtime), and CMake must be
+    # told which compilers to use or it picks the system default and the
+    # "ifort" config silently builds gfortran.
+    env = runner.intel_env()
+    # The fingerprint covers the WHOLE input set (see _cmake_fingerprint): the
+    # -D axis, every CMake source, and the test set.  It has to, because
+    # skipping the reconfigure means nothing else will regenerate build.ninja.
+    cfg_args = [f'-DFC_COMPILER={fc}',
+                f'-DCMAKE_Fortran_COMPILER={fc}',
+                f'-DCMAKE_CXX_COMPILER={cc}',
+                f'-DINT8={"ON" if int8 else "OFF"}',
+                *only_arg, *int_args, f'-DSKIP={",".join(skip)}',
+                # ON: Ninja must NOT re-run cmake itself.  At its default it
+                # fires a SECOND configure at the start of every build
+                # (measured: the ifort config went 53s -> 102s).
+                '-DCMAKE_SUPPRESS_REGENERATION=ON']
+    args_fp = _cmake_fingerprint(cfg_args)
+    fp_file = bd / '.cmake_args.fp'
+    reg_file = bd / '.cmake_registered.txt'
+    tests = _registered(bd)
+    # Reuse needs TWO agreements, not one.  The fingerprint says the INPUTS are
+    # unchanged; the saved registration says the OUTCOME still matches them.
+    # A build dir whose registration drifted is rebuilt, so a reused dir can
+    # never test fewer tests than it then reports PASS for — which is exactly
+    # the false green (1/1 PASS for a config that should run 1832) that a
+    # fingerprint alone let through once.  Reading the registration is cheap
+    # (`ctest -N`), so this check is paid on every run, not only on suspicion.
+    warm = (bd / 'build.ninja').exists() and fp_file.exists() \
+        and fp_file.read_text().strip() == args_fp \
+        and reg_file.exists() \
+        and sorted(reg_file.read_text().splitlines()) == sorted(tests)
+    log.action(f"[config] {label} — "
+               f"{'reuse build dir' if warm else 'configure'}", action=Action.INFO)
+    if not warm:
+        cfg = _run(['cmake', '-GNinja', '-S', str(HERE), '-B', str(bd),
+                    *cfg_args], env=env)
+        if cfg.returncode != 0:
+            log.action(f"cmake configure failed ({label})", action=Action.FAIL)
+            log.action(f"[config] {label} — end (configure failed)",
+                       action=Action.FAIL)
+            return []
+        fp_file.write_text(args_fp)
+        tests = _registered(bd)
+        reg_file.write_text('\n'.join(tests))
+    if selected:
+        tests = [t for t in tests if t in set(selected)]
+    # Build EVERYTHING (verdicts are build artifacts) and keep going past
+    # failures so one broken test does not hide the rest.
+    nj = _run(['ninja', '-C', str(bd), '-k', '0'], env=env)
+    failed = _failed_stages(nj.stdout + nj.stderr, tests, fc)
+    verdicts = _verdicts(bd, tests)
+    residue = [t for t in tests if t not in failed and t not in verdicts]
+    ctest_st = _ctest_names(bd, residue, env=env)
+
+    results: list[runner.RunResult] = []
+    for t in tests:
+        if t in failed:
+            st = failed[t]
+            detail = {runner.CONVERT_FAIL: 'convert failed',
+                      runner.CPP_BUILD_FAIL: 'c++ build failed',
+                      runner.FORTRAN_BUILD_FAIL: 'fortran build failed'}[st]
+        elif t in verdicts:
+            v = verdicts[t]
+            if v == 'PASS':
+                st, detail = runner.PASS, ''
+            elif v == 'TIMEOUT':
+                st, detail = runner.TIMEOUT, 'timed out'
+            elif v == 'DIFF':
+                st, detail = runner.DIFF, 'output diff'
+            else:
+                # A check or probe whose assertion failed.  An e2e FAIL cannot
+                # reach here — its verdict is PASS/DIFF only.
+                st = runner.DIFF
+                detail = ('runtime probe assertions failed'
+                          if _kind(t) == 'runtime' else 'structural check failed')
+        elif t in ctest_st:
+            st = ctest_st[t]
+            if st == runner.DIFF:
+                detail = ('runtime probe assertions failed'
+                          if _kind(t) == 'runtime' else 'output diff')
+            else:
+                detail = ''
+        else:
+            # Registered and built, but neither the build nor ctest spoke.
+            st, detail = runner.BUILD_FAIL, 'no verdict'
+        results.append(runner.RunResult(t, fc, int8, st, detail=detail))
+    if on_result:
+        for r in results:
+            on_result(r)
+    n_pass = sum(1 for r in results if r.status == runner.PASS)
+    log.action(f"[config] {label} — end ({n_pass}/{len(results)} PASS)",
+               action=Action.INFO)
+    return results
+
+
+def run_all(tests: list[str] | None = None, fc: str | None = None,
+            int8: int | None = None, jobs: int | None = None,
+            mode: str = 'release', cc: str = 'g++',
+            on_result=None) -> list[runner.RunResult]:
+    """Drive the CMake-native flow for the BUILD tests, per (fc, int8).
+
+    Unit tests are NOT here: ``edd.runner.run_all`` judges them by running
+    pytest in-process (never as a build target), so this flow only ever sees
+    a build test.  Same signature and result type as ``edd.runner.run_all``,
+    which is the one entry every consumer calls.
+    """
+    want_all = tests is None
+    if tests is None:
+        tests = runner.discover_tests()
+    elif isinstance(tests, str):
+        tests = [tests]
+
+    build_tests = [t for t in tests if runner.classify_test(t) != 'unit']
+    int8_modes = [False, True] if int8 is None else ([True] if int8 == 8 else [False])
+    fc_list = ['ifort', 'gfortran'] if fc is None else [fc]
+    # Only a PARTIAL selection needs the ONLY list: when everything is wanted
+    # the globs already register everything, and an ONLY list of 2000 names
+    # would only add a giant command line.
+    partial = None if want_all else build_tests
+
+    results: list[runner.RunResult] = []
+    for i8 in int8_modes:
+        for f in fc_list:
+            res = run_config(f, i8, partial, cc=cc)
+            for r in res:
+                if on_result:
+                    on_result(r)
+            results += res
+    return results
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog='flow')
+    ap.add_argument('tests', nargs='*')
+    ap.add_argument('--fc')
+    ap.add_argument('-i', '--int8', type=int, choices=[4, 8])
+    args = ap.parse_args()
+
+    # Delegates to run_all — the same entry test.py drives — so the standalone
+    # CLI cannot drift from the real flow.
+    log.action(f"flow — {'all configs' if not args.fc else args.fc}"
+               f"{'' if args.int8 is None else f' i{args.int8}'}", action=Action.INFO)
+    results = run_all(args.tests or None, fc=args.fc, int8=args.int8)
+    print(count.test_summary(results))
+    verify.sync_todo_v2_from_results(results)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

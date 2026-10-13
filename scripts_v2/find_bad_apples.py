@@ -66,9 +66,7 @@ def main() -> None:
     # caller can quietly pin this to 1 (which `cfg['jobs'] or 1` did for
     # every config shipping a null "jobs" — the normal spelling — and made
     # the LAPACK origin build run one f951 at a time on a 24-core box).
-    # The multi-config split in runner._run_configs still divides the cores
-    # among its workers; that is resource allocation, not a parallelism
-    # setting.
+    # Parallelism across tests is the flow's build (ninja -j), not a knob.
     args.jobs = runner._resolve_jobs(None)
     log.install_tee(Path(cfg['target_dir']) / 'find_bad_apples.log')
     log.reset_ts()

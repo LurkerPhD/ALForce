@@ -52,6 +52,12 @@
 
 ## 1. `scripts_v2/test.py` — 测试运行器 CLI
 
+> **⚠️ 调度内核已换。** CLI、子命令、屏幕输出、`todo_v2.yml` 读写不变；`run` 仍经
+> `edd.runner.run_all`（唯一入口，edd/tdd 门禁与测试的 monkeypatch 都挂在它上面），
+> 由它按 kind 分派：**unit 走进程内 pytest**（永不被缓存），其余构建型测试交给
+> `flow.run.run_all`（同签名、同 `RunResult` 类型），过时判定整体交给 CMake/Ninja。
+> 见 `docs/testing.md §7` 与 `scripts_v2/flow/README.md`。
+
 ### 1.1 入口与子命令
 
 `main()`（`scripts_v2/test.py:280-324`）用 `argparse` 建子命令 `list` / `run` / `report`
@@ -73,7 +79,7 @@
 | `--filter` | str | `''` | 子串过滤（大小写不敏感）：`[t for t in all_t if args.filter.lower() in t.lower()]`（`:163-165`）；若同时给了 `names`，再取交集（`:166-167`） |
 | `--fc` | str | `None` | 传给 `runner.run_all(fc=...)`；`None` = 两个编译器（`:290`、`:194`） |
 | `-i` | `{4,8}` | `None` | 整数宽度；`None` = 两种（`:291-292`） |
-| `--purge` | store_true | `False` | 强制清空全部 `build_test_v2_*`（`:293-295`、`:176`） |
+| `--purge` | store_true | `False` | 清空全部 `build_test_v2_*`（**原子**：先改名再删，见 §1.4a） |
 | `--mode`/`-m` | `{debug,release,d,r}` | `release` | 构建类型（`:296-297`） |
 | `--kind` | `runner.ALL_KINDS` 之一 | `None` | 只跑该 kind（`:298-300`）；若选空集则打印黄字并 `return 0`（`:171-174`） |
 | `--cc` | str | `g++` | C++ 编译器（`:301`） |
@@ -86,19 +92,23 @@
 **读**：`tests/` 目录树（经 `runner.discover_tests()`）、`todo_v2.yml`
 （`TODO_PATH = PROJECT_ROOT / 'todo_v2.yml'`，`:35`）、`tests/blacklist.json`（runner 内）、
 `tests/cache/0_fingerprints.yaml`（runner 内）。
-**写**：`tests/cache/0_fingerprints.yaml`（`runner.save_results`，`scripts_v2/test.py:198`）、
-`todo_v2.yml`（`:207` 增量同步）、每个 `build_test_v2_*` 下的 `.test_list.snapshot`
-（`:42`、`:92-98`、`:209-211`）。
+**写**：`tests/cache/0_fingerprints.yaml`（`runner.save_results`）、
+`todo_v2.yml`（增量同步）、以及 `--purge` 时对 `build_test_v2_*` 的删除
+（**原子**：先改名成 `.purging-<pid>` 再删，见 §1.4a）。
 
 ### 1.4 核心算法要点
 
-**(a) 构建目录的条件清理**（`purge_build_dirs`，`:63-89`）。
-遍历 `PROJECT_ROOT.glob('build_test_v2_*')`（`:83`）；对每个目录，`force=False` 且
-`_test_list_changed(bd, tests)` 为假时跳过（`:86-87`），否则 `shutil.rmtree`（`:88`）。
-`_test_list_changed`（`:45-60`）读该目录下 `.test_list.snapshot`；快照不存在或读取失败 →
-返回 `True`（`:54-59`）；否则比较集合是否等于当前 `discover_tests()`（`:57-60`）。
-docstring（`:64-80`）给出理由：CMake GLOB 输入变了必须重新 configure，而温构建目录可让
-单测试运行近乎免费。
+**(a) 单写者锁 + 构建目录的原子清理。**
+每次 `run` 先取构建锁（`edd/lock.py`：`flock(LOCK_EX|LOCK_NB)`
+锁 `PROJECT_ROOT/.test_build.lock`）——另一个 `test.py run` 或 edd/tdd 门禁在跑就
+**当场拒绝**（exit 1），不排队；非阻塞 + 内核随进程释放 ⇒ 不会死锁、无陈旧锁。
+`purge_build_dirs(force=args.purge)` **只在 `--purge` 时**删：先 `os.rename` 成
+`build_test_v2_*.purging-<pid>`，再删该改名树（rename 是单系统调用，规范名要么完整、要么
+消失，绝不留半截目录）；残留改名目录每次 run 开头扫掉。
+> **历史**：曾有一层**条件** purge（测试集变了才删，读每个 build dir 的
+> `.test_list.snapshot`）。已删除——测试集变化现在由 flow 的 configure 指纹自行触发重配，
+> 第二套更粗的规则只会**四个配置一起删**且非原子（半截目录 → 下一轮误判"没变" → 永不重建）。
+
 
 **(b) todo 校验先于覆盖**：`cmd_run` 开头 `todo_v2.parse(TODO_PATH)`，格式错则打印并
 `return 1`，绝不覆盖（`:155-160`）。
@@ -122,6 +132,17 @@ kind 统计「首启到末完成窗口」与「逐测试 elapsed 之和（work�
 ---
 
 ## 2. 测试运行内核 `edd/runner.py`（test.py 的实际实现）
+
+> **⚠️ 本节描述的是旧实现（2026-10 前）。** `test.py run` 的构建路径现在由
+> `scripts_v2/flow/`（CMake-native，见其 `README.md` 与 `docs/testing.md §7`）驱动：
+> 指纹表、结果缓存、`-R` 运行集正则、CMake configure 指纹这一整套过时机制已被
+> **一张 CMake 依赖图 + `verdict.txt` 构建产物**取代。`runner.py` 仍然存在，并且仍是
+> 唯一入口 `run_all` 的家——但它只负责**按 kind 分派**：unit 由 `_run_unit_test`
+> 在进程内跑 pytest（永不被构建图剪成旧判定），构建型测试转交 `flow`；它自己
+> 保留的发现/分类/黑名单（`discover_tests` / `classify_test` / `load_blacklist` /
+> `intel_env`）与结果落盘（`save_results`）仍被复用，旧的 `_run_configs` /
+> `_fingerprint` 构建路径已不再被 `run_all` 调用。本节保留，是为了解释 flow
+> 取代了「什么」以及「为什么」。
 
 > 本节不属于题目“必读源码”，但 `test.py` 的全部语义都落在这里，且题目的「重点深挖」条目
 > （测试发现、4 配置、缓存、DIFF 判定）都在此文件，故必须覆盖。

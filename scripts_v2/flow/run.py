@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -39,6 +41,26 @@ def build_dir(fc: str, int8: bool) -> Path:
     # their .mod files, the input samples, the generated C++ — stays inside
     # build_test_v2_<i4|i8>_<fc>, exactly where it has always been.
     return PROJ / f'build_test_v2_{"i8" if int8 else "i4"}_{fc}'
+
+
+def _foreign_source(bd: Path) -> str | None:
+    """The source dir a build dir was configured from, IF it is not HERE.
+
+    CMake writes ``CMAKE_HOME_DIRECTORY`` into CMakeCache.txt and refuses to
+    reuse a cache generated from a different source dir.  A source-directory
+    rename (flow_v2 -> flow) therefore makes every existing build dir
+    unconfigurable, and reconfiguring in place cannot fix it — the dir must be
+    rebuilt from scratch.  Returns the stale path so the caller can log what it
+    moved from, or ``None`` when the dir is fresh or already ours.
+    """
+    cache = bd / 'CMakeCache.txt'
+    if not cache.exists():
+        return None
+    for ln in cache.read_text(errors='replace').splitlines():
+        if ln.startswith('CMAKE_HOME_DIRECTORY:INTERNAL='):
+            src = ln.split('=', 1)[1]
+            return src if src != str(HERE) else None
+    return None
 
 
 def _run(cmd: list[str], env=None) -> subprocess.CompletedProcess:
@@ -239,6 +261,28 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
         and fp_file.read_text().strip() == args_fp \
         and reg_file.exists() \
         and sorted(reg_file.read_text().splitlines()) == sorted(tests)
+    # A build dir is only reusable if it was configured from THIS source dir.
+    # CMake bakes the source path into the cache and REFUSES to configure a
+    # cache generated from a different one ("source ... does not match the
+    # source ... used to generate cache"), so a directory rename (flow_v2 ->
+    # flow) leaves every existing build dir unconfigurable — reconfiguring in
+    # place cannot repair it, only a fresh dir can.  The fingerprint above
+    # cannot catch this on its own: the source path changing is what makes the
+    # cached build dir invalid, and the fix is to WIPE it, not to reconfigure.
+    moved = _foreign_source(bd)
+    if moved is not None:
+        log.action(f"[config] {label} — source dir moved ({moved} -> {HERE}); "
+                   f"rebuilding the build dir", action=Action.INFO)
+        # Rename aside, then delete: a crash mid-delete can only leave
+        # `*.stale-<pid>`, never a half-deleted build dir.
+        stale = bd.with_name(f'{bd.name}.stale-{os.getpid()}')
+        try:
+            os.rename(bd, stale)
+            shutil.rmtree(stale, ignore_errors=True)
+        except OSError:
+            shutil.rmtree(bd, ignore_errors=True)
+        bd.mkdir(parents=True, exist_ok=True)
+        warm = False
     log.action(f"[config] {label} — "
                f"{'reuse build dir' if warm else 'configure'}", action=Action.INFO)
     if not warm:
@@ -319,6 +363,11 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
         tests = runner.discover_tests()
     elif isinstance(tests, str):
         tests = [tests]
+
+    # Sweep build dirs left renamed-aside by a rebuild that crashed mid-delete
+    # (`.stale-<pid>`).  They are not build dirs, so they must not accumulate.
+    for stale in sorted(PROJ.glob('build_test_v2_*.stale-*')):
+        shutil.rmtree(stale, ignore_errors=True)
 
     build_tests = [t for t in tests if runner.classify_test(t) != 'unit']
     int8_modes = [False, True] if int8 is None else ([True] if int8 == 8 else [False])

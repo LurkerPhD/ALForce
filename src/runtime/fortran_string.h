@@ -2071,6 +2071,47 @@ inline std::string adjustl(const std::string& s) {
     return result;
 }
 
+// ── ADJUSTL / ADJUSTR — the remaining CHARACTER receivers ──
+// The three definitions above cover the OWNING fixed-length receiver
+// (fstring<N>) and the std::string one the substring proxy hands over.
+// The other runtime CHARACTER representations had none, so the same
+// Fortran statement failed for each of them:
+//
+//     character(len=*),intent(inout) :: s   ;  s = adjustl(s)  -> fstring_view
+//     character(len=:),allocatable   :: s   ;  s = adjustl(s)  -> fortran_char
+//     character(len=n)               :: s   ;  s = adjustl(s)  -> fstring_dyn
+//
+// with "no matching function for call to 'adjustl(...)'".  TRIM (line 3086)
+// and REPEAT (line 3112) already enumerate the whole set of runtime string
+// types; ADJUSTL/ADJUSTR enumerated only the owning one, and that — not
+// "ADJUSTL is unsupported" — is the defect.  A fixed-length local is the
+// control that compiles either way.
+//
+// The result is std::string, exactly as REPEAT returns and as the
+// std::string overload above does: left-justifying WRITES the trailing
+// blanks, so unlike TRIM it cannot be a window into the receiver's buffer,
+// and a dynamic-length CHARACTER is therefore the honest representation.
+// Each overload takes the receiver's full declared length (ADJUSTL keeps
+// LEN) and delegates to the std::string implementation, so the padding
+// semantics exist in one body.
+//
+// ``data()`` is null for an unallocated receiver — a DEALLOCATEd
+// ``fortran_char`` keeps its old ``len_`` (see the class note above), and
+// generated code hands that same shape to a ``character(len=*)`` dummy as
+// ``fstring_view(s.data(), s.len())``.  ``std::string(nullptr, n)`` is a
+// length_error/read past the source, so the null case is an empty result
+// (LEN() of an unallocated allocatable is 0) instead of a read of ``len``
+// bytes through a null pointer.
+inline std::string adjustl(const fstring_view& s) {
+    return s.data() ? adjustl(std::string(s.data(), s.len())) : std::string();
+}
+inline std::string adjustl(const fstring_dyn& s) {
+    return adjustl(std::string(s.data(), s.size()));
+}
+inline std::string adjustl(const fortran_char& s) {
+    return s.data() ? adjustl(std::string(s.data(), s.size())) : std::string();
+}
+
 // Overload: std::string (substring result)
 inline std::string adjstr(const std::string& s) {
     size_t lt = s.find_last_not_of(' ');
@@ -2082,6 +2123,19 @@ inline std::string adjstr(const std::string& s) {
     std::string result(s.size(), ' ');
     result.replace(offset, lt, s, 0, lt);
     return result;
+}
+
+// ADJUSTR — the same three receivers as adjustl above, with the same
+// unallocated-receiver guard; the std::string body is shared, so the
+// space-padding rule lives in one place.
+inline std::string adjstr(const fstring_view& s) {
+    return s.data() ? adjstr(std::string(s.data(), s.len())) : std::string();
+}
+inline std::string adjstr(const fstring_dyn& s) {
+    return adjstr(std::string(s.data(), s.size()));
+}
+inline std::string adjstr(const fortran_char& s) {
+    return s.data() ? adjstr(std::string(s.data(), s.size())) : std::string();
 }
 
 // ── INDEX(s, substring, back) — find substring position ──

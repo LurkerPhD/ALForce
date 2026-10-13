@@ -5083,9 +5083,12 @@ def _is_char_intrinsic_value(ea: Any) -> bool:
       arguments (``TRIM`` → ``LEN_TRIM(STRING)``, ``ADJUSTL``/``ADJUSTR`` →
       ``LEN(STRING)``, ``REPEAT`` → ``NCOPIES*LEN(STRING)``), so the length
       exists only in the VALUE the call returns (``f2c::trim`` → a
-      ``std::string``, ``f2c::adjustl`` → an ``fstring<N>``).  Every one of
-      those runtime results answers ``.size()``, which is exactly the
-      inquiry the consumers below make.
+      ``std::string``; ``f2c::adjustl``/``f2c::adjstr`` → ``fstring<N>`` for
+      the owning fixed-length receiver the runtime was first written for, and
+      a ``std::string`` for its ``fstring_view``/``fstring_dyn``/
+      ``fortran_char`` overloads, which preserve the receiver's LEN and so
+      cannot return a window).  Every one of those runtime results answers
+      ``.size()``, which is exactly the inquiry the consumers below make.
 
     The ``0`` such a call's ``cpp_type`` carries is the "not statically
     known" answer the table records, and it is why a consumer must ask the

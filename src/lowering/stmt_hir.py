@@ -4244,7 +4244,12 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         # resize argument, exactly as the array shape is for arrays.
         if alloc.char_len is not None:
             len_expr = lower_expr(alloc.char_len, ctx) or CppLiteral(value="0")
-            safe_name = alloc.name.lower().replace('%', '.')
+            # The target keeps its DECLARATION's spelling, through the same
+            # authority the array path below uses (_alloc_target_ref): a
+            # deferred-length CHARACTER named DIGITS is declared `digits_`,
+            # so the resize must not be re-derived from the raw Fortran
+            # spelling (gap_allocate_type_spec_raw_name).
+            tgt_ref = _alloc_target_ref(alloc.name, ctx)
             # The type-spec says the ELEMENT length; a shape says the ELEMENT
             # COUNT.  ``allocate(character(len=4) :: v(3))`` states BOTH, and
             # the two are different resizes on the runtime's array —
@@ -4257,16 +4262,13 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
             # ``allocate(character(len=4) :: v(3))``: LEN 0, SIZE 4.
             if dim_exprs:
                 stmts.append(_resize_stmt(CppMethodCall(
-                    target=CppVariableRef(name=safe_name), method="resize",
-                    args=dim_exprs)))
-                stmts.extend(_bound_stmts(CppVariableRef(name=safe_name),
-                                          bound_sets))
+                    target=tgt_ref, method="resize", args=dim_exprs)))
+                stmts.extend(_bound_stmts(tgt_ref, bound_sets))
                 stmts.append(_resize_stmt(CppMethodCall(
-                    target=CppVariableRef(name=safe_name),
-                    method="resize_each", args=[len_expr])))
+                    target=tgt_ref, method="resize_each", args=[len_expr])))
             else:
-                stmts.append(_resize_stmt(CppFunctionCall(
-                    name=f"{safe_name}.resize", args=[len_expr])))
+                stmts.append(_resize_stmt(CppMethodCall(
+                    target=tgt_ref, method="resize", args=[len_expr])))
             continue
         # USE-imported external-module ALLOCATABLE/POINTER (deferred-shape)
         # array: the defining module stays native Fortran, so the ALLOCATE
@@ -4282,15 +4284,12 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
                     left=ext_ref, op=" = ", right=opt_cpp)))
             stmts.extend(_bound_stmts(ext_ref, bound_sets))
             continue
-        # Replace Fortran % with C++ . for struct member access
-        safe_name = alloc.name.lower().replace('%', '.')
-        # Own-module ALLOCATABLE/POINTER (host association from a CONTAINS
-        # child): mangle through the same authority as every other
-        # own-module reference (_own_module_ref_or_ident → _own_module_var_ref),
-        # so the ALLOCATE target can never diverge from the module-global
-        # definition symbol — a bare identifier would be undeclared in the TU
-        # (gap_module_save_init_and_alloc).
-        tgt_ref = _own_module_ref_or_ident(alloc.name.lower(), ctx, safe_name)
+        # The target keeps its DECLARATION's spelling, through the same
+        # authority as the CHARACTER type-spec path above: a name escaped for
+        # the C++ side (an intrinsic collision, a C-library name) must not be
+        # re-derived from the raw Fortran spelling
+        # (gap_allocate_type_spec_raw_name).
+        tgt_ref = _alloc_target_ref(alloc.name, ctx)
         stmts.append(_resize_stmt(_shape_resize(tgt_ref, dim_exprs)))
         if source_copy:
             stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
@@ -4364,17 +4363,11 @@ def _lower_hir_deallocate(stmt: HirDeallocate, ctx: LowerContext) -> Optional[Li
         if ext_ref is not None and not isinstance(ext_ref, CppLiteral):
             _emit(ext_ref)
             continue
-        # Replace Fortran % with C++ . for struct member access;
-        # use .deallocate() to properly free memory (ptr_array::deallocate).
-        # Own-module ALLOCATABLE/POINTER (host association from a CONTAINS
-        # child): mangle through the same authority as every other
-        # own-module reference (_own_module_ref_or_ident → _own_module_var_ref),
-        # so the DEALLOCATE target can never diverge from the module-global
-        # definition symbol — a bare identifier would be undeclared in the TU
-        # (gap_module_save_init_and_alloc).
-        safe_name = name.lower().replace('%', '.')
-        tgt_ref = _own_module_ref_or_ident(name.lower(), ctx, safe_name)
-        _emit(tgt_ref)
+        # The target keeps its DECLARATION's spelling — the same authority
+        # ALLOCATE reads (_alloc_target_ref), so a deallocation can never
+        # release an identifier the allocation did not create
+        # (gap_allocate_type_spec_raw_name).
+        _emit(_alloc_target_ref(name, ctx))
     return stmts if stmts else None
 
 
@@ -4907,6 +4900,39 @@ def _own_module_ref_or_ident(name: str, ctx: LowerContext,
     if ref is not None:
         return ref
     return CppVariableRef(name=fallback)
+
+
+def _alloc_target_ref(name: str, ctx: LowerContext) -> CppExpression:
+    """The C++ reference for a bare ALLOCATE/DEALLOCATE target *name*.
+
+    An allocation statement must name the very object its DECLARATION
+    created, so the target goes through the ONE reference authority every
+    other designator use (assignment target, read, I/O operand) already goes
+    through: ``lower_expr`` on a ``HirVariable`` — i.e.
+    ``expr_hir._lower_variable``.  That single traversal answers all of the
+    unit's naming rules in their Fortran order — result-variable renaming,
+    the USE-imported external module symbol, host association (own-module
+    mangling), a shadowing child-local declaration, and the symbol table's
+    ``cpp_name`` with its escape for intrinsic collisions (``DIGITS`` →
+    ``digits_``) and C-library names (``TIME`` → ``time_``).
+
+    Rebuilding the identifier from the raw Fortran spelling instead — which
+    the type-spec branch and both DEALLOCATE sites did — left the statement
+    pointing at an identifier no declaration introduces whenever any of
+    those rules fired, while a name needing no rename (``MYBUF`` → ``mybuf``)
+    compiled by luck.  The discriminator is ``cpp_name != name.lower()``, not
+    which escape rule fired (gap_allocate_type_spec_raw_name).
+
+    A designator that is not a single identifier keeps the historical flat
+    spelling (Fortran ``%`` rendered as C++ ``.``): the member-chain forms
+    are lowered by the ``alloc.target`` / ``dealloc.target`` expression path
+    above, so this is only their residual fallback, and an OPTIONAL dummy's
+    inline dereference is not a name either.
+    """
+    ref = lower_expr(HirVariable(name=name), ctx)
+    if isinstance(ref, CppVariableRef) and ref.name.isidentifier():
+        return ref
+    return CppVariableRef(name=name.lower().replace('%', '.'))
 
 
 def _pointer_is_array(psym: Any) -> bool:

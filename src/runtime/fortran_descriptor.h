@@ -362,6 +362,56 @@ public:
         return *this;
     }
 
+    // Whole-array assignment from an ELEMENTAL EXPANSION — ``a = REAL(b)`` /
+    // ``a = SQRT(ABS(b))``.  An elemental intrinsic applied to array operands
+    // lowers to the ``f2c::ido`` generator (the runtime has scalar overloads
+    // only, and elemental semantics are the authority — see
+    // ``lowering/expr_hir._lower_intrinsic_elemental_call``).  ``f2c::arr``
+    // accepts that generator through its own ``operator=(const implied_do<Func>&)``
+    // (array_v2.h); this is the descriptor's counterpart, and without it a
+    // deferred-shape LOCAL array — declared as THIS type — had no whole-array
+    // route for the statement and fell through to the scalar broadcast below,
+    // which static_casts the whole generator to a single element
+    // (gap_whole_array_conversion_assign / _variant).
+    //
+    // The SHAPE rule is the intrinsic-assignment one, not the ``implied_do_ref``
+    // fill's above: that one is only ever written onto an already-sized target
+    // (``a = (/(i, i=1,9)/)`` after its ALLOCATE), while this one is the RHS of
+    // ``a = <array expression>``, where an allocatable target takes the
+    // expression's shape (F2018 10.2.1.3) — ``DST = REAL(SRC,8)`` onto an
+    // unallocated ``DST`` must allocate it.  ``to_array`` is the existing
+    // single-walk materializer for a generator (an ac-value may call a
+    // function, so a second pass to count would invoke it twice where Fortran
+    // invokes it once) and ``_realloc_like`` is the single place the shape rule
+    // is applied, so neither is re-derived here.
+    //
+    // A generator is a flat sequence whose length the lowering takes from the
+    // FIRST array operand's first dimension (``expr_hir._elemental_loop_size_expr``),
+    // which denotes the operand only at rank one.  A higher rank therefore
+    // stays a loud compile error rather than a silently short fill: the shape
+    // an elemental expansion denotes is the operand's shape, so making it
+    // correct at rank > 1 means fixing that loop size, not guessing here.  A
+    // compile error is the better failure — the silent alternative is what the
+    // ``implied_do::data()`` note in f2c_implied_do.h records as unacceptable.
+    template<typename Func>
+    void fill(const implied_do<Func>& ido) {
+        static_assert(Rank == 1,
+                      "whole-array assignment from an elemental expansion "
+                      "(a = REAL(b) / a = SQRT(b)) is defined at rank 1 only");
+        arr<typename implied_do<Func>::value_type, 1> val = to_array(ido);
+        const ptrdiff_t n = static_cast<ptrdiff_t>(val.capacity());
+        _realloc_like(val);
+        const ptrdiff_t m = size() < n ? size() : n;
+        for (ptrdiff_t k = 0; k < m; ++k)
+            *_elem_ptr(k) = static_cast<T>(val.data()[k]);
+    }
+
+    template<typename Func>
+    fortran_array& operator=(const implied_do<Func>& ido) {
+        fill(ido);
+        return *this;
+    }
+
     // ── Whole-array assignment, mirroring f2c::arr's operator family ──
     // A LOCAL ALLOCATABLE/POINTER array is declared as THIS descriptor (see
     // CppArrayType.owning_descriptor), so the whole-array statements a

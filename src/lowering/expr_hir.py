@@ -1540,6 +1540,28 @@ def mangle_external_module_extents(cpp_type: CppType,
         view_base=cpp_type.view_base)
 
 
+def _current_param(name: str, ctx: LowerContext) -> Any:
+    """THIS unit's ``HirParam`` for dummy *name*, or None.
+
+    ``HirParam`` is the authority for a dummy's ABI shape, and it is asked
+    HERE rather than through ``ctx.global_symbols``: the scoped table keys a
+    unit by NAME alone, so a dummy as ordinary as ``message`` shared by
+    several units collapses to one entry and whichever unit was registered
+    last answers (the same scope-pollution vector
+    ``_declared_param_attr`` documents).  ``ctx.current_hu`` is the unit being
+    lowered (a CONTAINS child while its body lowers —
+    ``_lower_contains_lambdas`` switches it).
+    """
+    hu = getattr(ctx, 'current_hu', None)
+    if hu is None:
+        return None
+    low = name.lower()
+    for hp in getattr(hu, 'params', []) or []:
+        if (hp.name or "").lower() == low:
+            return hp
+    return None
+
+
 def _declared_param_attr(name: str, ctx: LowerContext, attr: str) -> bool:
     """Whether THIS unit's own declaration of dummy *name* carries *attr*.
 
@@ -1564,12 +1586,9 @@ def _declared_param_attr(name: str, ctx: LowerContext, attr: str) -> bool:
     no worse than the behaviour before it, and answering False would silently
     reintroduce the wrong binding).
     """
-    hu = getattr(ctx, 'current_hu', None)
-    if hu is not None:
-        low = name.lower()
-        for hp in getattr(hu, 'params', []) or []:
-            if hp.name.lower() == low:
-                return bool(getattr(hp, attr, False))
+    hp = _current_param(name, ctx)
+    if hp is not None:
+        return bool(getattr(hp, attr, False))
     sym = ctx.global_symbols.get(name)
     return bool(sym and getattr(sym, attr, False))
 
@@ -1694,10 +1713,31 @@ def _lower_optional_param_ref(name: str, ctx: LowerContext) -> CppExpression:
     because the object's length field landed on the string's own bytes).
     The reference must name the binding the prologue declared, exactly as a
     non-OPTIONAL character dummy's reference already does.
+
+    An ARRAY dummy is excluded for the same reason and by the same rule: the
+    prologue binds it to whatever object the unified ABI passes BY ADDRESS
+    (``abi.calling`` — an assumed-shape dummy to its ``fortran_array``
+    DESCRIPTOR, every other shape to a non-owning ``f2c::arr`` VIEW), while
+    the scalar deref below dereferences a ``CppArrayType`` into the ``f2c::arr``
+    OBJECT the caller's elements begin with.  Those two readings happen to
+    share ``operator()``, so the body LOOKED right — but they carry different
+    metadata (the descriptor's is in the argument, the view's would be the
+    caller's element bytes), and anything that reads the SHAPE through the
+    wrong one is wrong: the elemental expansion's loop bound
+    ``f2c::size((*static_cast<f2c::array<T>*>(_p_src)))`` answered 1 for a
+    3-element actual (gap_whole_array_conversion_assign_variant).
     """
     if _declared_param_attr(name, ctx, 'is_assumed_char'):
         # The prologue's view, named exactly as the prologue names it
         # (_safe_param_name: the symbol's cpp_name, else the safe identifier).
+        return _cpp_var_ref(name, ctx) or CppVariableRef(name=_safe_ident(name))
+    hp = _current_param(name, ctx)
+    if hp is not None and isinstance(getattr(hp, 'cpp_type', None), _CAT):
+        # The ABI authority, as ``_declared_param_attr`` asks it: the unit's
+        # own ``HirParam`` is what the prologue's deref block was built from
+        # (``unit_hir``), so this answer cannot disagree with the binding the
+        # reference names.  The symbol table is NOT asked — it keys a unit by
+        # NAME, so a similarly named dummy elsewhere answers for this one.
         return _cpp_var_ref(name, ctx) or CppVariableRef(name=_safe_ident(name))
     from src.abi.calling import param_void_ptr_name as _pvn
     from src.abi.mangle import safe_ident as _si

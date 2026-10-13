@@ -3628,16 +3628,43 @@ def _lower_hir_select_case(stmt: HirSelectCase, hu: HirUnit, ctx: LowerContext, 
     for case in stmt.cases:
         body_stmts = _lower_body(case.body, hu, ctx, declared, call_lowerer, flow_info)
         body_stmts.append(CppBreak())
+        # A Fortran CASE selects on a SET of values and is ONE branch of the
+        # construct, so its body is lowered exactly once and reaches C++ as a
+        # single body carrying one label per selector value.  Building a
+        # separate CppCase per selector instead would hand several branches
+        # the SAME statement objects (``body=list(body_stmts)`` copies the
+        # list, not the tree): the Fortran construct has one body per branch,
+        # and a CppIR rewrite that edits a body in place — ``dedup_cpp_var_decls``
+        # recording the declarations of a body in ``seen`` — would then edit
+        # the others through it, so the whole set of sharing branches loses
+        # the temporaries the body materialized (a hidden CHARACTER result
+        # buffer, a ``_do_end_<n>`` loop bound).
+        labels: List[str] = []
         for sel in case.selectors:
-            if sel.is_default:
-                cpp_cases.append(CppCase(value="", body=list(body_stmts), is_default=True))
-            elif sel.low is not None:
-                val = _case_label_text(sel.low, ctx)
-                if sel.high is not None:
-                    hi = _case_label_text(sel.high, ctx)
-                    if hi != val:
-                        val = f"{val} ... {hi}"
-                cpp_cases.append(CppCase(value=val or "?", body=list(body_stmts)))
+            # Every selector here is a closed range (open ranges route the
+            # whole SELECT to the if-chain), so ``low`` is present.  A bound
+            # that cannot be rendered as a C++ constant label is a defect in
+            # this lowering, not something to emit around: a dropped label
+            # makes the branch unreachable and a narrowed range silently
+            # changes which selector values are matched — both compile.  Fail
+            # loudly, like the computed-GOTO path does for an unlowerable
+            # selector.
+            v = _case_label_text(sel.low, ctx)
+            if v is None:
+                raise PipelineError(
+                    f"SELECT CASE in {ctx.unit_name}: cannot lower the case "
+                    f"bound {sel.low!r} to a C++ constant label")
+            if sel.high is not None:
+                hi = _case_label_text(sel.high, ctx)
+                if hi is None:
+                    raise PipelineError(
+                        f"SELECT CASE in {ctx.unit_name}: cannot lower the case "
+                        f"bound {sel.high!r} to a C++ constant label")
+                if hi != v:
+                    v = f"{v} ... {hi}"
+            labels.append(v)
+        cpp_cases.append(CppCase(value=labels[0], body=body_stmts,
+                                 extra_labels=labels[1:]))
 
     if stmt.default_body:
         def_stmts = _lower_body(stmt.default_body, hu, ctx, declared, call_lowerer, flow_info)

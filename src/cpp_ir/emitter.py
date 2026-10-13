@@ -443,6 +443,10 @@ def _case_body_declares(body: List[CppStatement]) -> bool:
 def _emit_switch(stmt: CppSwitch, lines: List[str], indent: int) -> None:
     """Emit a switch statement.
 
+    A branch may carry several labels that share one body (a Fortran
+    ``CASE (1, 2)``), emitted as consecutive ``case`` labels ahead of the
+    body — see ``CppCase.extra_labels``.
+
     A case body that declares a variable is emitted inside its own brace
     block — see ``_case_body_declares`` for why.  Bodies without a
     declaration are emitted bare, so the common ``case 1: ... break;`` keeps
@@ -451,8 +455,12 @@ def _emit_switch(stmt: CppSwitch, lines: List[str], indent: int) -> None:
     expr = stmt.expr_obj.render(emit_type) if stmt.expr_obj else ""
     lines.append("    " * indent + f"switch ({expr})" + " {")
     for c in stmt.cases:
-        lines.append("    " * (indent + 1)
-                     + ("default:" if c.is_default else f"case {c.value}:"))
+        if c.is_default:
+            lines.append("    " * (indent + 1) + "default:")
+        else:
+            lines.append("    " * (indent + 1) + f"case {c.value}:")
+            for label in c.extra_labels:
+                lines.append("    " * (indent + 1) + f"case {label}:")
         if not c.body:
             lines.append("    " * (indent + 2) + "break;")
             continue

@@ -329,10 +329,21 @@ class CppSwitch(CppStatement):
 
 @dataclass
 class CppCase:
-    """A single ``case N:`` within a switch."""
-    value: str = ""                      # case value expression
+    """The labels and the body of one ``switch`` branch.
+
+    ``value`` is the branch's first C++ case label (empty for ``default``);
+    ``extra_labels`` holds any further labels that share the same body.  C++
+    has no comma-separated label, and a Fortran ``CASE (1, 2)`` is ONE branch
+    with a set of selector values, so it reaches C++ as consecutive labels on
+    a single body (``case 1: case 2:``).  That body is a list owned by this
+    node alone — it must never be shared with another ``CppCase`` (each
+    branch owns its statements; sharing aliases them and a tree rewrite such
+    as ``dedup_cpp_var_decls`` then edits one branch through the other).
+    """
+    value: str = ""                      # first case label ("" for default)
     body: List[CppStatement] = field(default_factory=list)
     is_default: bool = False
+    extra_labels: List[str] = field(default_factory=list)
 
 
 # ═══════════════════════════════════════════════════════════════════

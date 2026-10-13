@@ -35,8 +35,16 @@
 // ═══════════════════════════════════════════════════════════════
 #pragma once
 #include <cstddef>
+#include <type_traits>
 
 namespace f2c {
+
+// Recognises a scalar POINTER/ALLOCATABLE by SHAPE, so the logical-operator
+// overloads below can take a descriptor operand EXACTLY (no conversion) and
+// therefore outrank the built-in ``&&``/``||`` — see that block.
+template<typename T> struct scalar_ptr;
+template<typename T> struct is_scalar_ptr : std::false_type {};
+template<typename T> struct is_scalar_ptr<scalar_ptr<T>> : std::true_type {};
 
 template<typename T>
 struct scalar_ptr {
@@ -95,6 +103,18 @@ struct scalar_ptr {
     operator T&() { return *ptr_; }
     operator const T&() const { return *ptr_; }
 
+    // Bool context: ``if (p)`` on a LOGICAL descriptor reads the POINTEE's
+    // truth, the same way the two conversions above read it everywhere else.
+    // It cannot be reached through them: when the pointee is itself a logical
+    // wrapper (f2c_l4 / f2c_l8), getting from ``T&`` to ``bool`` would be a
+    // SECOND user-defined conversion, which C++ forbids — so the descriptor
+    // has to state the conversion (``common_ref`` in common.h and
+    // ``data_var`` in f2c_data.h state the same one, for the same reason).
+    // EXPLICIT, so it is found only by a contextual conversion to ``bool``
+    // (if/while/! and the operators below) and never becomes a candidate in
+    // ordinary implicit overload resolution.
+    explicit operator bool() const { return static_cast<bool>(*ptr_); }
+
     // Component access: e%stat → e->stat.  The result is the pointee
     // itself, so a further ``%``/subscript/assignment on it behaves
     // exactly as it would on the target.
@@ -134,6 +154,74 @@ struct scalar_ptr {
     bool operator==(std::nullptr_t) const { return ptr_ == nullptr; }
     bool operator!=(std::nullptr_t) const { return ptr_ != nullptr; }
 };
+
+// ── Logical operators with a descriptor operand ────────────────
+//
+// ``p .AND. q`` / ``p .OR. q`` where either operand is a scalar
+// POINTER/ALLOCATABLE.  They exist to keep such expressions unambiguous once
+// ``operator bool`` (above) makes the BUILT-IN ``&&``/``||`` viable beside the
+// logical type's own operators: C++ prefers neither, so an expression that
+// compiled before the conversion stops compiling.
+//
+// The descriptor is recognised by SHAPE (``is_scalar_ptr``) and taken EXACTLY,
+// by ``const scalar_ptr<T>&`` — no conversion.  That is what makes these win
+// the resolution: the built-in needs a user conversion on that operand and
+// these do not, so it is never the better candidate.  Being shape-keyed, not
+// kind-keyed, is also why they cover a LOGICAL of ANY width and a descriptor
+// whose element type cannot be told apart from an integer (``logical(1)`` and
+// ``integer(1)`` are both ``scalar_ptr<int8_t>``) — a kind gate could not see
+// those at all.
+//
+// The other operand is left open (any type) and the two truth values are
+// combined directly, ``static_cast<bool>`` per operand, rather than by
+// consulting the pointees' own operators: a second overload set inside the
+// body would re-open the very ambiguity this resolves (a bare ``f2c_l4`` and a
+// ``common_ref`` of the other width rank equally there).  The operand reaches
+// ``bool`` by its own conversion — a logical, a raw ``bool``, or a wrapper
+// (``common_ref``/``data_var``) that declares ``operator bool``.
+//
+// The result is ``bool``: a LOGICAL's kind only decides the width of the value
+// stored, and every consumer here — a condition, an assignment to LOGICAL, a
+// further ``.AND.`` — takes ``bool`` and re-canonicalizes it.
+template<typename T, typename U,
+         std::enable_if_t<!is_scalar_ptr<std::decay_t<U>>::value
+                          && std::is_constructible_v<bool, const std::decay_t<U>&>,
+                          int> = 0>
+inline bool operator&&(const scalar_ptr<T>& a, const U& b) {
+    return static_cast<bool>(a) && static_cast<bool>(b);
+}
+template<typename T, typename U,
+         std::enable_if_t<!is_scalar_ptr<std::decay_t<U>>::value
+                          && std::is_constructible_v<bool, const std::decay_t<U>&>,
+                          int> = 0>
+inline bool operator||(const scalar_ptr<T>& a, const U& b) {
+    return static_cast<bool>(a) || static_cast<bool>(b);
+}
+template<typename T, typename U,
+         std::enable_if_t<!is_scalar_ptr<std::decay_t<U>>::value
+                          && std::is_constructible_v<bool, const std::decay_t<U>&>,
+                          int> = 0>
+inline bool operator&&(const U& a, const scalar_ptr<T>& b) {
+    return static_cast<bool>(a) && static_cast<bool>(b);
+}
+template<typename T, typename U,
+         std::enable_if_t<!is_scalar_ptr<std::decay_t<U>>::value
+                          && std::is_constructible_v<bool, const std::decay_t<U>&>,
+                          int> = 0>
+inline bool operator||(const U& a, const scalar_ptr<T>& b) {
+    return static_cast<bool>(a) || static_cast<bool>(b);
+}
+
+// Two descriptors — the pair the "other operand is a descriptor" exclusion
+// above hands over, any element types (kind-mixed included).
+template<typename T, typename U>
+inline bool operator&&(const scalar_ptr<T>& a, const scalar_ptr<U>& b) {
+    return static_cast<bool>(a) && static_cast<bool>(b);
+}
+template<typename T, typename U>
+inline bool operator||(const scalar_ptr<T>& a, const scalar_ptr<U>& b) {
+    return static_cast<bool>(a) || static_cast<bool>(b);
+}
 
 // ``scalar_ptr`` IS an ABI descriptor: its whole value is the object the
 // native Fortran side defines for a scalar POINTER/ALLOCATABLE, so it must

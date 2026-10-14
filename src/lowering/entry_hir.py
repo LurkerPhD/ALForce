@@ -378,8 +378,14 @@ def _build_entry_params(entry: HirEntry, hu: HirUnit, ctx: PassContext,
         safe_pname = _safe_ident(pname)
         _cpp_name = gs_sym.cpp_name if (gs_sym and gs_sym.cpp_name) else safe_pname
         # INTENT(IN): declare the typed alias const so C++ enforces the
-        # Fortran read-only contract (audit finding #7 consumer).
-        _is_const = bool(gs_sym) and str(getattr(gs_sym, 'intent', '')).upper() == "IN"
+        # Fortran read-only contract (audit finding #7 consumer) — EXCEPT for
+        # a POINTER dummy, whose INTENT(IN) freezes the ASSOCIATION, not the
+        # target (F2018 8.5.10); a const descriptor alias would freeze the
+        # target too via ``scalar_ptr::operator->() const``.  Same rule and
+        # same authority as ``unit_hir.build_unit_params``.
+        _is_const = (bool(gs_sym)
+                     and str(getattr(gs_sym, 'intent', '')).upper() == "IN"
+                     and not getattr(gs_sym, 'is_f90_pointer', False))
         entry_params.append(CppParam(name=safe_pname, cpp_name=_cpp_name, type=ptype,
                                      is_void_ptr=not _is_value, is_assumed_char=is_ac,
                                      is_const=_is_const, is_value=_is_value,

@@ -125,9 +125,20 @@ def build_unit_params(hu: HirUnit, ctx: LowerContext, has_alt_return: bool,
         # (e.g. shadowed-variable "case" → "case_var") are honored.
         _sym = ctx.global_symbols.get(hp.name.lower())
         _cpp_name = _sym.cpp_name if (_sym and _sym.cpp_name) else _pname
-        # INTENT(IN): declare the typed alias const (audit #7 consumer).
-        _is_const = bool(_sym) and str(
-            getattr(_sym, 'intent', '')).upper() == "IN"
+        # INTENT(IN): declare the typed alias const so C++ enforces the
+        # Fortran read-only contract (audit #7 consumer) — EXCEPT for a
+        # POINTER dummy, whose INTENT(IN) freezes the ASSOCIATION, not the
+        # target (F2018 8.5.10: a pointer dummy with INTENT(IN) shall not
+        # have its association changed, but the target may be defined).
+        # ``p%name = ...`` through such a dummy is legal (016-json-fortran
+        # json_value_rename), yet a const descriptor alias freezes the target
+        # too, because ``scalar_ptr::operator->() const`` returns ``const T*``.
+        # The runtime type cannot tell POINTER from ALLOCATABLE (both are
+        # ``scalar_ptr<T>``, whose target CONST-ness differs), so the
+        # distinguishing attribute is read here, in the declaration layer.
+        _is_const = (bool(_sym)
+                     and str(getattr(_sym, 'intent', '')).upper() == "IN"
+                     and not getattr(_sym, 'is_f90_pointer', False))
         params.append(CppParam(name=_pname, cpp_name=_cpp_name,
                                type=cpp_type,
                                is_void_ptr=not _is_value,

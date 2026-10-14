@@ -5187,6 +5187,22 @@ def _is_char_intrinsic_value(ea: Any) -> bool:
                for a in (ea.args or []))
 
 
+def _is_char_concat_actual(ea: Any) -> bool:
+    """True when *ea* is a CHARACTER concatenation (Fortran ``//``).
+
+    A concatenation's length is the SUM of its operands' lengths (F2018
+    7.4.4.2), so it is a RUNTIME fact whenever either operand is — yet the
+    semantic type the classifier reads (``expr_type_resolution``: a ``//``
+    yields ``CppStringType(length=0)``, deferred) states no width, and an
+    actual that is neither a call nor a named object then fell through to a
+    literal ``0`` in every hidden-length arm.  The lowered concat expression
+    is a string object that knows its own length, which is the same answer
+    the arms read off any other runtime-length actual.
+    """
+    from src.hir.nodes import HirBinaryOp as _HBO
+    return isinstance(ea, _HBO) and ea.op == "//"
+
+
 def _char_call_actual_len(ea: Any, ctx: LowerContext,
                           arg_expr: Any) -> Optional[CppMethodCall]:
     """The hidden-length expression a call-valued CHARACTER actual passes.
@@ -5214,6 +5230,11 @@ def _char_call_actual_len(ea: Any, ctx: LowerContext,
     """
     if isinstance(arg_expr, CppLiteral):
         return None
+    if _is_char_concat_actual(ea):
+        # Parenthesized: the concat lowers to `A + B`, and `.` binds tighter
+        # than `+`, so `A + B.size()` would size the RIGHT OPERAND only.
+        return CppMethodCall(target=CppParenExpr(inner=arg_expr),
+                             method="size", args=[])
     if not (_is_char_call_actual(ea, ctx) or _is_char_intrinsic_value(ea)):
         return None
     return CppMethodCall(target=arg_expr, method="size", args=[])

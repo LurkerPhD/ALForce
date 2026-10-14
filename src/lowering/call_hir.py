@@ -273,9 +273,17 @@ def _is_variable_substring(ea: Optional[HirExpr], ctx: LowerContext) -> bool:
 
 
 def _build_call_args(stmt: HirCall, ctx: LowerContext,
-                     callee_params: List[HirParam], temp_counter: int
+                     callee_params: List[HirParam], temp_counter: int,
+                     void_ptr_signature: bool = False
                      ) -> Tuple[List[CppStatement], List[CppExpression], int]:
-    """Build wrapped ABI argument lists (visible + hidden) for a HirCall."""
+    """Build wrapped ABI argument lists (visible + hidden) for a HirCall.
+
+    ``void_ptr_signature`` marks a callee invoked through a function pointer,
+    whose signature is spelled inline as all-``void*`` (``CppFunctionPtrCall``)
+    regardless of whether this unit also knows the procedure's own signature.
+    Every slot therefore must be ``void*``, hidden CHARACTER lengths included —
+    unlike a direct call, where the length follows the callee's declaration.
+    """
     extra_stmts: List[CppStatement] = []
     call_args: List[CppExpression] = []
     hidden_args: List[CppExpression] = []
@@ -522,9 +530,12 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             # an unknown callee AND a NATIVE module procedure (whose
             # signature CalleeSignaturePass now carries, but whose
             # declaration is still the all-void* fallback).  `second` is an
-            # integer length, so it must be void*-cast in both cases.
+            # integer length, so it must be void*-cast in both cases.  A
+            # function-pointer call spells its own all-void* signature, so
+            # the length is void*-cast there too, whatever this unit knows
+            # about the named procedure.
             from src.hir.call_args import callee_decl_is_fallback
-            if callee_decl_is_fallback(
+            if void_ptr_signature or callee_decl_is_fallback(
                     ctx.callee_signatures.get(stmt.name.lower())):
                 from src.cpp_ir.expressions import CppReinterpretCast as _CRC
                 second = _CRC(target_type="void*", inner=second)
@@ -619,7 +630,8 @@ def _lower_component_call(stmt: HirCall,
     ptr_expr = lower_expr(stmt.called_via, ctx)
     if ptr_expr is None:
         return None
-    extra_stmts, call_args, _ = _build_call_args(stmt, ctx, [], 0)
+    extra_stmts, call_args, _ = _build_call_args(stmt, ctx, [], 0,
+                                                 void_ptr_signature=True)
     call_expr = CppFunctionPtrCall(
         ptr_expr=ptr_expr, return_type="void",
         n_args=len(call_args), call_args=call_args)

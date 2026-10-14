@@ -3009,20 +3009,41 @@ F2C_ARR_EW_CMP_SCALAR(!=)
 // would decide whether the expression is legal.
 //
 // The gate is ``_cmp_scalar_ok_v`` — the one rule, applied to the
-// MATERIALIZED element type — and ``arr<T,N> OP s`` then resolves to the
-// arr-only overload below, which reads the same predicate.
+// MATERIALIZED element type — RESTRICTED TO ITS NON-ARITHMETIC HALF, and
+// ``arr<T,N> OP s`` then resolves to the arr-only overload below, which
+// reads the same predicate.
+//
+// That restriction is what makes this family DISJOINT from the arithmetic
+// one above, and it is not optional: ``_cmp_scalar_ok_v<S, T>`` is
+// ``is_arithmetic_v<S> || (comparable, non-array)``, so an arithmetic S
+// satisfies BOTH families' guards.  Both then define the SAME parameter list
+// ``(const A&, S)`` with the same return type and neither is more
+// specialized, so the expression is AMBIGUOUS for exactly the operands on
+// which both agree.  It does not show for a plain ``arr<T,N>`` because the
+// more-specialized arr-only overload wins partial ordering; it shows the
+// moment the operand is a native descriptor that the arr-only overload
+// cannot deduce T,N from (016-json-fortran jf_test_46:
+// ``any(ilen /= 1_IK)`` on an allocatable integer array,
+// ``fortran_array<int,1>`` vs int — 8 sites, BUILD_FAIL).
+//
+// The arr-only equality family below already splits on exactly this line
+// (``&& !std::is_arithmetic_v<S>``), for the same reason and with the same
+// complement: an arithmetic scalar keeps the arithmetic block, which also
+// converts through ``static_cast<T>``.  The two levels must split
+// identically, or the SHAPE of the operand decides whether the expression is
+// legal.
 #define F2C_ARR_EW_EQ_CMP_SCALAR(OP)                                          \
     template<typename A, typename S,                                          \
              std::enable_if_t<_has_to_arr<A>::value                           \
                               && !_is_arrs_section_v<std::decay_t<A>>         \
-                              && _cmp_scalar_ok_v<S, _to_arr_elem_t<A>>,      \
-                              int> = 0>                                       \
+                              && _cmp_scalar_ok_v<S, _to_arr_elem_t<A>>       \
+                              && !std::is_arithmetic_v<S>, int> = 0>          \
     inline auto operator OP(const A& a, S s) { return a.to_arr() OP s; }      \
     template<typename A, typename S,                                          \
              std::enable_if_t<_has_to_arr<A>::value                           \
                               && !_is_arrs_section_v<std::decay_t<A>>         \
-                              && _cmp_scalar_ok_v<S, _to_arr_elem_t<A>>,      \
-                              int> = 0>                                       \
+                              && _cmp_scalar_ok_v<S, _to_arr_elem_t<A>>       \
+                              && !std::is_arithmetic_v<S>, int> = 0>          \
     inline auto operator OP(S s, const A& a) { return s OP a.to_arr(); }
 F2C_ARR_EW_EQ_CMP_SCALAR(==)
 F2C_ARR_EW_EQ_CMP_SCALAR(!=)

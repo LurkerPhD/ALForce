@@ -3151,6 +3151,41 @@ F2C_ARR_EQ_OP(==)
 F2C_ARR_EQ_OP(!=)
 #undef F2C_ARR_EQ_OP
 
+// ── Cross-element-type array equality ───────────────────────────────────
+// Fortran compares two CHARACTER arrays of DIFFERENT declared element
+// lengths (``character(len=:) :: a(:)`` against ``character(len=1) :: b``)
+// element by element, and the two elements need not share a C++ type.  The
+// same-T overload above cannot serve that, so this one accepts a different
+// U, constrained on the two element types being comparable to EACH OTHER
+// (``fstring_dyn == fstring<1>`` is one comparison, not a conversion).
+template<typename T, typename U, typename = void>
+struct _is_cross_comparable : std::false_type {};
+template<typename T, typename U>
+struct _is_cross_comparable<
+    T, U, std::void_t<decltype(std::declval<const T&>()
+                               == std::declval<const U&>())>>
+    : std::true_type {};
+template<typename T, typename U>
+constexpr bool _is_cross_comparable_v = _is_cross_comparable<T, U>::value;
+
+#define F2C_ARR_EQ_OP2(OP)                                                    \
+    template<typename T, typename U, int N,                                   \
+             std::enable_if_t<!std::is_same_v<T, U>                           \
+                              && _is_cross_comparable_v<T, U>, int> = 0>      \
+    inline arr<f2c_l4, N> operator OP(const arr<T, N>& a, const arr<U, N>& b) {\
+        arr<f2c_l4, N> r(a.dims());                                           \
+        const int n = a.capacity();                                           \
+        const T* __restrict ap = a.data();                                    \
+        const U* __restrict bp = b.data();                                    \
+        f2c_l4* __restrict rp = r.data();                                     \
+        for (int i = 0; i < n; ++i)                                           \
+            rp[i] = f2c_l4((ap[i] OP bp[i]) ? F2C_LOGICAL_TRUE_4 : 0);        \
+        return r;                                                            \
+    }
+F2C_ARR_EQ_OP2(==)
+F2C_ARR_EQ_OP2(!=)
+#undef F2C_ARR_EQ_OP2
+
 // Scalar comparison (arithmetic element types only)
 #define F2C_ARR_CMP_SCALAR_OP(OP)                                             \
     template<typename T, int N, typename S,                                   \

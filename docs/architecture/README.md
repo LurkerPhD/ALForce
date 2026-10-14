@@ -13,6 +13,7 @@
 | [`pipeline.md`](pipeline.md) | 6 个 Phase、42 个 pass、它们各自的唯一职责 |
 | [`ir-layers.md`](ir-layers.md) | 三层 IR（dict AST / HIR / CppIR）的职责边界与**禁止事项** |
 | [`pass-context.md`](pass-context.md) | `PassContext` 契约、`requires`/`produces`、依赖门与 AST purge |
+| [`walkthrough.md`](walkthrough.md) | **一个真实案例走完整条链**：`victim.f` 的 文本→tokens→AST→HIR→ctx→CppIR→C++，每步标出来源 pass |
 | [`invariants.md`](invariants.md) | 8 条编译器不变量，以及每条由什么**强制**（不是靠约定） |
 
 ### 逐行参考章 — [`../kernel/`](../kernel/)

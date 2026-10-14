@@ -133,6 +133,7 @@ Fortran 项目做增量转译。手动建好构建协议与验证协议（只需
 | 我要做的事                  | 读                                                                                                                                                                                                             |
 | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 加一个 pass / 改 lowering   | [`architecture/pipeline.md`](architecture/pipeline.md)、[`contributing.md`](contributing.md)、[`kernel/pass-infrastructure.md`](kernel/pass-infrastructure.md)、[`kernel/lowering.md`](kernel/lowering.md) |
+| 看一个源文件怎么一步步变成 C++ | [`architecture/walkthrough.md`](architecture/walkthrough.md)（真实案例，逐站地面真值 + 来源 pass）                                                                                                        |
 | 搞清楚某层的确切代码事实    | [`kernel/`](kernel/README.md) 对应章（lexer/parser/hir/…）                                                                                                                                                   |
 | 搞清楚哪一层该放什么代码    | [`architecture/ir-layers.md`](architecture/ir-layers.md)                                                                                                                                                      |
 | 让 pass 读 ctx 不报依赖错   | [`architecture/pass-context.md`](architecture/pass-context.md)                                                                                                                                                |
@@ -159,6 +160,7 @@ Fortran 项目做增量转译。手动建好构建协议与验证协议（只需
 | [`architecture/pipeline.md`](architecture/pipeline.md)         | 6 Phase / 42 pass 的完整管线                                                                                                  |
 | [`architecture/ir-layers.md`](architecture/ir-layers.md)       | dict AST / HIR / CppIR 三层职责与禁止事项                                                                                     |
 | [`architecture/pass-context.md`](architecture/pass-context.md) | `PassContext` 契约、`requires`/`produces`、依赖门                                                                       |
+| [`architecture/walkthrough.md`](architecture/walkthrough.md)   | **完整实例**：`victim.f` 文本→tokens→AST→HIR→ctx→CppIR→C++，逐站标出来源 pass                                          |
 | [`architecture/invariants.md`](architecture/invariants.md)     | 8 条编译器不变量与它们的强制手段                                                                                              |
 | [`protocol.md`](protocol.md)                                   | PDD 层：构建协议 / 验证协议 /`${TREE}` / `@{objects}`                                                                     |
 | [`edd.md`](edd.md)                                             | EDD 层：flip、状态表、allcpp 基线、gate 判据                                                                                  |

@@ -736,7 +736,8 @@ class LowerToCppIRPass(Pass):
         "func_def_file",
         "assumed_char_returns", "char_return_len_specs", "cray_pointer_names",
         "cray_pointee_names", "cray_ptr_to_pointees",
-        "bind_c_interface_names",
+        "bind_c_interface_names", "bind_c_interface_params", "bind_c_results",
+        "module_proc_members",
     }
     produces: Set[str] = {"_cpp_units", "_shared_headers", "_lower_errors", "_common_data_init", "_local_data_inits", "_array_data_inits", "_equiv_data_inits", "external_module_use"}
 

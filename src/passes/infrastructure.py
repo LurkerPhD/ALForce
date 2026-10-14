@@ -222,6 +222,7 @@ class PassContext:
     interface_map: Dict[str, Any] = field(default_factory=dict)
     bind_c_interface_names: Dict[str, str] = field(default_factory=dict)  # proc → C symbol
     bind_c_interface_params: Dict[str, list] = field(default_factory=dict)  # proc → [(param, cpp_type_str, is_value)]
+    bind_c_results: Dict[str, str] = field(default_factory=dict)  # proc → C++ result type (f2c_r8 …)
     entry_info: Dict[tuple, list] = field(default_factory=dict)
     # (file_id, unit_name) → {label: format string}.  The key is the unit
     # ITSELF, not its name: two files routinely define a same-named unit

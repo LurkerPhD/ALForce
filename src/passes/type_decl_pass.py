@@ -36,7 +36,8 @@ class TypeDeclPass(Pass):
     output_type = dict
     requires: Set[str] = {"hir_units", "mixed_build", "module_vars"}
     produces: Set[str] = {"type_decls", "struct_defs", "interface_map",
-                          "bind_c_interface_names", "bind_c_interface_params"}
+                          "bind_c_interface_names", "bind_c_interface_params",
+                          "bind_c_results"}
 
     # The diagnostic collector, created at construction rather than only in
     # ``run`` so a derivation entry point called on its own reports the same
@@ -53,6 +54,7 @@ class TypeDeclPass(Pass):
         interface_map: Dict[str, List[str]] = {}
         bind_c_names: Dict[str, str] = {}
         bind_c_params: Dict[str, list] = {}
+        bind_c_results: Dict[str, str] = {}
 
         # ── Derived-type layout authority ──────────────────────────────
         # A struct that a module-level variable is typed by (directly or via
@@ -98,13 +100,14 @@ class TypeDeclPass(Pass):
 
             # Collect INTERFACE blocks
             self._collect_hir_interfaces(hu, interface_map, bind_c_names,
-                                         bind_c_params)
+                                         bind_c_params, bind_c_results)
 
         ctx.type_decls = type_decls
         ctx.struct_defs = all_struct_defs
         ctx.interface_map = interface_map
         ctx.bind_c_interface_names = bind_c_names
         ctx.bind_c_interface_params = bind_c_params
+        ctx.bind_c_results = bind_c_results
         return PassResult.success(input_data, diagnostics=self._dc)
 
     def _scan_hir_unit_decls(self, hu: HirUnit,
@@ -532,7 +535,8 @@ class TypeDeclPass(Pass):
     def _collect_hir_interfaces(self, hu: HirUnit,
                                 result: Dict[str, List[str]],
                                 bind_c_names: Dict[str, str],
-                                bind_c_params: Dict[str, list]) -> None:
+                                bind_c_params: Dict[str, list],
+                                bind_c_results: Dict[str, str]) -> None:
         """Scan a HIR unit for InterfaceBlock statements."""
         for stmt in hu.body:
             if not isinstance(stmt, HirInterfaceBlock):
@@ -541,6 +545,8 @@ class TypeDeclPass(Pass):
                 bind_c_names[proc] = cname
             for proc, params in (stmt.bind_c_params or {}).items():
                 bind_c_params[proc] = params
+            for proc, rtype in (stmt.bind_c_result or {}).items():
+                bind_c_results[proc] = rtype
             if stmt.name and stmt.procedures:
                 result[stmt.name] = stmt.procedures
             elif stmt.procedures:
@@ -559,4 +565,4 @@ class TypeDeclPass(Pass):
                         result.setdefault(p, []).append(p)
         for child in getattr(hu, 'contains', []):
             self._collect_hir_interfaces(child, result, bind_c_names,
-                                         bind_c_params)
+                                         bind_c_params, bind_c_results)

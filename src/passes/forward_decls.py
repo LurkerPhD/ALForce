@@ -75,7 +75,7 @@ class ForwardDeclPass(Pass):
                           "interface_map", "struct_defs",
                           "module_rename_map", "func_def_file",
                           "array_result_functions", "bind_c_interface_names",
-                          "bind_c_interface_params", "callee_signatures",
+                          "bind_c_interface_params", "bind_c_results", "callee_signatures",
                           "entry_names", "module_proc_map",
                           "module_rename_owner", "external_module_proc_sigs"}
     produces: Set[str] = {"_external_fwd_decls"}
@@ -89,6 +89,7 @@ class ForwardDeclPass(Pass):
                               native_module_sigs: Optional[Dict[str, Any]] = None,
                               bind_c_interface_names: Optional[Dict[str, str]] = None,
                               bind_c_interface_params: Optional[Dict[str, list]] = None,
+                              bind_c_results: Optional[Dict[str, str]] = None,
                               alias_owners: Optional[Dict[str, Set[str]]] = None) -> None:
         """Emit fallback forward declarations for one source file.
 
@@ -113,7 +114,8 @@ class ForwardDeclPass(Pass):
             sf_names_by_source, source_path, struct_names, seen, _resolve_ret,
             param_count_by_name, call_arg_counts, gs, module_proc_map,
             bind_c_interface_names or {},
-            bind_c_interface_params or {}))
+            bind_c_interface_params or {},
+            bind_c_results or {}))
         decls.extend(self._alias_target_fwd_decls(
             alias_owners or {}, gs, _resolve_ret, param_count_by_name,
             call_arg_counts, seen))
@@ -206,7 +208,8 @@ class ForwardDeclPass(Pass):
                                seen: Set[str], _resolve_ret: Callable[[str, Optional[HirSymbol]], str], param_count_by_name: Dict[str, int],
                                call_arg_counts: Dict[str, int], gs: ScopedSymbolTable, module_proc_map: Dict[str, str],
                                bind_c_interface_names: Optional[Dict[str, str]] = None,
-                               bind_c_interface_params: Optional[Dict[str, list]] = None) -> List[Tuple[str, str]]:
+                               bind_c_interface_params: Optional[Dict[str, list]] = None,
+                               bind_c_results: Optional[Dict[str, str]] = None) -> List[Tuple[str, str]]:
         """Fallback decls for call targets undefined anywhere in the conversion."""
         # Each entry is (rendered signature, declared Fortran name) — the
         # caller consumes both halves (_merge_external_fwd_decls).
@@ -240,7 +243,8 @@ class ForwardDeclPass(Pass):
                     # system declaration (e.g. C time(3) from <ctime>).
                     continue
                 arg_tys = [p[1] for p in params]
-                sig = f"void {bind_c_names[cname]}({', '.join(arg_tys)});"
+                ret_ty = (bind_c_results or {}).get(cname) or "void"
+                sig = f"{ret_ty} {bind_c_names[cname]}({', '.join(arg_tys)});"
             else:
                 ret = _resolve_ret(cname, gs.get(cname))
                 n_args = param_count_by_name.get(
@@ -549,6 +553,7 @@ class ForwardDeclPass(Pass):
                                  native_module_sigs: Optional[Dict[str, Any]] = None,
                                  bind_c_interface_names: Optional[Dict[str, str]] = None,
                                  bind_c_interface_params: Optional[Dict[str, list]] = None,
+                                 bind_c_results: Optional[Dict[str, str]] = None,
                                  file_alias_owners: Optional[Dict[str, Dict[str, Set[str]]]] = None) -> Dict[str, List[Tuple[str, str]]]:
         """Emit per-source forward declarations with memoized return types."""
         # ── Precompute EXTERNAL names (don't rescan all gs per source) ──
@@ -585,7 +590,7 @@ class ForwardDeclPass(Pass):
                 struct_names, _resolve_ret, call_arg_counts,
                 param_count_by_name, result, gs, all_units_lower,
                 module_proc_map, native_sigs, bind_c_interface_names,
-                bind_c_interface_params,
+                bind_c_interface_params, bind_c_results,
                 (file_alias_owners or {}).get(source_path, {}))
         return result
 
@@ -649,6 +654,7 @@ class ForwardDeclPass(Pass):
             ctx.external_module_proc_sigs or {},
             ctx.bind_c_interface_names or {},
             ctx.bind_c_interface_params or {},
+            ctx.bind_c_results or {},
             file_alias_owners)
 
         ctx._external_fwd_decls = result

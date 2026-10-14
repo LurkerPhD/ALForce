@@ -2118,7 +2118,13 @@ class FortranParser(_ExprMixin):
                     continue
                 if ret_type is not None:
                     iface.proc_return_types[proc_name.lower()] = ret_type
-                self._skip_to_interface_proc_end(iface, proc_name)
+                # The RESULT variable's NAME (``RESULT(d)`` or the function's
+                # own name) — captured at the head by
+                # ``_parse_interface_bind_c_name`` — identifies which body
+                # declaration is the result rather than an argument.
+                self._skip_to_interface_proc_end(
+                    iface, proc_name,
+                    self._iface_result or proc_name.lower())
             else:
                 self.skip_to_eol()
         return iface
@@ -2150,7 +2156,10 @@ class FortranParser(_ExprMixin):
         proc_name = self.advance().value
         iface.procedures.append(proc_name)
         # BIND(C, NAME='sym') — the C linker symbol (UNIX_TIME.f03
-        # declares ``FUNCTION C_TIME(TLOC) BIND(C, NAME='time')``).
+        # declares ``FUNCTION C_TIME(TLOC) BIND(C, NAME='time')``).  A
+        # ``RESULT(name)`` between the parameter list and BIND(C) is captured
+        # here too (``self._iface_result``).
+        self._iface_result = ""
         bind_name = self._parse_interface_bind_c_name()
         if bind_name:
             iface.bind_c_names[proc_name.lower()] = bind_name
@@ -2216,6 +2225,24 @@ class FortranParser(_ExprMixin):
                         and self.peek().value == ")":
                     depth -= 1
                 self.advance()
+        # ``RESULT(name)`` may sit between the parameter list and BIND(C) —
+        # ``FUNCTION strtod(s,e) RESULT(d) BIND(C, NAME="strtod")``.  Skip it
+        # (recording the name on the caller's iface via ``self._iface_result``)
+        # so BIND is still seen; without this the whole head opaquely failed
+        # and the type fell to implicit.  RESULT is lexed as a KEYWORD (it is
+        # in the reserved list), so both token kinds are accepted.
+        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) \
+                and self.peek().value.upper() == "RESULT":
+            self.advance()
+            if self.match(TokenKind.DELIMITER, "("):
+                self.advance()
+                if self.peek().kind == TokenKind.IDENTIFIER:
+                    self._iface_result = self.peek().value.lower()
+                while self.peek().kind != TokenKind.EOF \
+                        and not self.match(TokenKind.DELIMITER, ")"):
+                    self.advance()
+                if self.match(TokenKind.DELIMITER, ")"):
+                    self.advance()
         if not self.match(TokenKind.IDENTIFIER, "BIND") \
                 and not (self.peek().kind == TokenKind.IDENTIFIER
                          and self.peek().value.upper() == "BIND"):
@@ -2246,7 +2273,8 @@ class FortranParser(_ExprMixin):
         return name
 
     def _skip_to_interface_proc_end(self, iface: InterfaceBlock,
-                                    proc_name: str) -> None:
+                                    proc_name: str,
+                                    result_name: str = "") -> None:
         """Skip an abstract interface procedure body up to ``END FUNCTION`` /
         ``END SUBROUTINE`` (the enclosing INTERFACE loop handles END
         INTERFACE itself), collecting BIND(C) parameter declarations.
@@ -2256,6 +2284,10 @@ class FortranParser(_ExprMixin):
         parameters are declared in the body as e.g. ``INTEGER(C_INT), VALUE
         :: N`` — parse those lines and record ``(name, cpp_type_str,
         is_value)`` on ``iface.bind_c_params[proc_name]``.
+
+        *result_name* is the FUNCTION's result variable (``RESULT(d)`` or the
+        function's own name): its body declaration is the RESULT's type, not a
+        parameter, and is recorded on ``iface.bind_c_result``.
         """
         bind_c_proc = proc_name.lower() in (iface.bind_c_names or {})
         params = iface.bind_c_params.setdefault(proc_name.lower(), [])
@@ -2272,9 +2304,15 @@ class FortranParser(_ExprMixin):
                 self.skip_to_eol()
                 return
             if bind_c_proc:
-                param = self._parse_interface_bind_c_decl(proc_name)
-                if param is not None:
-                    params.append(param)
+                decl = self._parse_interface_bind_c_decl()
+                if decl is not None:
+                    dname, dcpp, dvalue = decl
+                    if result_name and dname == result_name:
+                        # The FUNCTION's result variable — its declared type is
+                        # the procedure's return type, not an argument's.
+                        iface.bind_c_result[proc_name.lower()] = dcpp
+                    else:
+                        params.append((dname, dcpp, dvalue))
                     continue
             # Recover USE statements inside the interface procedure body:
             # they are the file's real module dependencies (MYSTRAN
@@ -2290,15 +2328,14 @@ class FortranParser(_ExprMixin):
                 continue
             self.skip_to_eol()
 
-    def _parse_interface_bind_c_decl(self, proc_name: str = ""
-                                     ) -> Optional[Tuple[str, str, bool]]:
-        """Parse one BIND(C) interface parameter declaration line.
+    def _parse_interface_bind_c_decl(self) -> Optional[Tuple[str, str, bool]]:
+        """Parse one BIND(C) interface body declaration line.
 
         Matches ``TYPE(KIND), [attrs,] VALUE :: name`` (e.g. ``INTEGER(C_INT),
         VALUE :: N``).  Returns ``(name, cpp_type_str, is_value)`` or ``None``
-        when the line is not such a declaration.  The FUNCTION result variable
-        (``integer(c_int) :: c_time`` — name equals the procedure) is not a
-        parameter and is skipped.
+        when the line is not such a declaration.  Whether the declared name is
+        an argument or the FUNCTION's RESULT is decided by the caller, which
+        holds the result name (``_skip_to_interface_proc_end``).
         """
         toks = []
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
@@ -2356,9 +2393,6 @@ class FortranParser(_ExprMixin):
                 break
             i += 1
         if not varname:
-            return None
-        if proc_name and varname.lower() == proc_name.lower():
-            # FUNCTION result variable — not a parameter.
             return None
         # C++ type name (BIND(C) C-interop byte widths)
         if base == "INTEGER":

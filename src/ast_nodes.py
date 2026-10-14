@@ -936,6 +936,10 @@ class InterfaceBlock(ASTNode):
     # is absent here.
     proc_return_types: dict = field(default_factory=dict)
     bind_c_params: dict = field(default_factory=dict)  # proc_name → [(param, cpp_type_str, is_value)]
+    # proc_name → the C++ type its RESULT crosses as (``f2c_r8`` for a
+    # ``real(c_double)`` result).  The result declaration lives in the
+    # interface body, so this is where the true return type is captured.
+    bind_c_result: dict = field(default_factory=dict)
     # USE statements recovered from abstract-interface procedure bodies.
     # MYSTRAN *_Interface.f90 files put every real dependency here (inside
     # ``INTERFACE SUBROUTINE ... USE ... END SUBROUTINE``); those USEs must

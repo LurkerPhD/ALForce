@@ -1930,9 +1930,13 @@ class FortranASTToHIRPass(Pass):
             proc_ret = {
                 k.lower(): v
                 for k, v in (node.get("proc_return_types", {}) or {}).items()}
+            bind_c_result = {
+                k.lower(): v
+                for k, v in (node.get("bind_c_result", {}) or {}).items()}
             return HirInterfaceBlock(name=name, procedures=procs,
                                      bind_c_names=bind_c,
                                      bind_c_params=bind_c_params,
+                                     bind_c_result=bind_c_result,
                                      proc_return_types=proc_ret, label=label)
         return None
 

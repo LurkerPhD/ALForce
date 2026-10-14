@@ -461,6 +461,10 @@ class HirInterfaceBlock(HirStmt):
     procedures: List[str] = field(default_factory=list)  # specific procedure names
     bind_c_names: Dict[str, str] = field(default_factory=dict)  # proc → C symbol
     bind_c_params: Dict[str, list] = field(default_factory=dict)  # proc → [(param, cpp_type_str, is_value)]
+    # proc → the C++ type its result crosses as (``f2c_r8`` for a
+    # ``real(c_double)`` result).  The result declaration is in the interface
+    # body, so the true return type is captured here.
+    bind_c_result: Dict[str, str] = field(default_factory=dict)
     # proc → Fortran result type of a TYPE-PREFIXED interface function
     # (``LOGICAL FUNCTION SELECT_PROC_TYPE(...)`` → "LOGICAL").  A
     # ``PROCEDURE(SELECT_PROC_TYPE) :: SELECT`` declaration resolves its

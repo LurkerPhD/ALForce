@@ -5081,29 +5081,6 @@ def _collect_hidden_char_len(ea: Any, abi: Any, char_len: int,
                         target=arg_expr, method="size", args=[]))
         else:
             hidden_len_args.append(CppLiteral(value="0"))
-    elif not callee_info and abi == "char_star":
-        # Unknown callee: the fallback fwd decl types every slot (including
-        # the hidden CHARACTER length) as void*, so the length must be
-        # void*-cast, matching call_hir's unknown-callee handling.
-        if char_len > 0:
-            hidden_len_args.append(CppReinterpretCast(
-                target_type="void*", inner=CppLiteral(value=str(char_len))))
-        elif call_actual_len is not None:
-            hidden_len_args.append(CppReinterpretCast(
-                target_type="void*", inner=call_actual_len))
-        elif hasattr(ea, 'name'):
-            a_sym = gs.get(ea.name.lower())
-            if a_sym and isinstance(a_sym.cpp_type, CppStringType):
-                hidden_len_args.append(CppReinterpretCast(
-                    target_type="void*",
-                    inner=CppFunctionCall(
-                        name=f"{ea.name.lower()}.size", args=[])))
-            else:
-                hidden_len_args.append(CppReinterpretCast(
-                    target_type="void*", inner=CppLiteral(value="0")))
-        else:
-            hidden_len_args.append(CppReinterpretCast(
-                target_type="void*", inner=CppLiteral(value="0")))
 
 
 def _is_char_call_actual(ea: Any, ctx: LowerContext) -> bool:

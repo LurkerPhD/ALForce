@@ -1964,16 +1964,23 @@ def _lower_array_slice(expr: HirArrayRef, sym: Optional[HirSymbol],
     #   * a local array still on ``f2c::arr`` resolves an open-bound TAG, so
     #     its elided bound is left EMPTY.
     is_descriptor = is_descriptor_view(ext_cat)
-    # A LOCAL owning descriptor (ALLOCATABLE/POINTER array declared as the
-    # native-Fortran descriptor) resolves an elided bound the same way a
-    # module one does: the object IS the descriptor, it has no compile-time
-    # extents, and its ``.slice()`` speaks the ``{0, 0}`` full-range marker
-    # rather than ``f2c::arr``'s open-bound tag.  The two containers spell an
-    # elided bound differently, so the SPELLING follows the container the
-    # declaration selected — the one thing that cannot be guessed here.
-    if sym is not None and getattr(getattr(sym, 'cpp_type', None),
-                                   'owning_descriptor', False):
-        is_descriptor = True
+    # The SAME container decision read off the per-unit SYMBOL, which is what a
+    # local name has (``ext_cat`` is None for anything not USE-imported).  A
+    # symbol whose type is the native descriptor — an ASSUMED-SHAPE dummy
+    # (``val(:,:)``, whose shape is runtime-only, so its type carries
+    # ``is_assumed_shape`` — the very flag ``is_descriptor_view`` tests) or an
+    # ALLOCATABLE/POINTER local (``owning_descriptor``) — must be treated as a
+    # descriptor here: its section both SPELLS its elided bound the descriptor
+    # way and must be PACKED (``.to_arr()``) when passed, because a descriptor
+    # section is a ``slice_view`` with no ``data()``.  Without this an
+    # assumed-shape dummy's section rendered ``f2c::sec::all`` (which
+    # ``f2c::arr`` accepts and ``f2c::fortran_array`` does not) and was not
+    # packed (measured: gap_assumed_shape_2d_section_actual).
+    if sym is not None:
+        _sym_cat = getattr(sym, 'cpp_type', None)
+        if getattr(_sym_cat, 'owning_descriptor', False) \
+                or is_descriptor_view(_sym_cat):
+            is_descriptor = True
     # An ``external_module_use`` record's cpp_type is a CppArrayType whenever
     # it is set at all (ModuleUsePass writes a descriptor or a bare
     # explicit-shape array), so the local shape check below is the honest
@@ -2141,11 +2148,12 @@ def _lower_array_slice(expr: HirArrayRef, sym: Optional[HirSymbol],
         return CppSliceRef(
             name=ext_info["name"], module_name=ext_info["module"],
             slices=slice_args, descriptor_slice=True)
-    if sym is not None and getattr(getattr(sym, 'cpp_type', None),
-                                   'owning_descriptor', False):
-        # Local owning descriptor: the section is the descriptor's own
-        # ``.slice()`` (a ``slice_view`` with no ``data()``, so passing it as
-        # an actual must pack it — same marker as the module case).
+    if is_descriptor:
+        # A native-descriptor section — a module array's (handled above for the
+        # mangled base) OR the per-unit name's: an ALLOCATABLE/POINTER local or
+        # an ASSUMED-SHAPE dummy.  It is the descriptor's own ``.slice()`` (a
+        # ``slice_view`` with no ``data()``), so passing it as an actual must
+        # pack it — the same marker as the module case.
         return CppSliceRef(name=safe_name, slices=slice_args,
                            descriptor_slice=True)
     return CppSliceRef(name=safe_name, slices=slice_args)

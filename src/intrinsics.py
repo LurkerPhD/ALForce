@@ -394,6 +394,23 @@ FORTRAN_INTRINSIC_TO_C = {
     "TAND":        "f2c::tand",
     "ASSOCIATED":  "f2c::associated",
     "ALLOCATED":   "f2c::allocated",
+    # ── ISO_C_BINDING C-pointer procedures (USE, INTRINSIC :: ISO_C_BINDING) ──
+    # C_LOC/C_ASSOCIATED are PROCEDURE entities of an INTRINSIC module, so a
+    # unit that USEs them has no definition in the conversion set and no
+    # signature anywhere in Fortran source.  Left unmapped they fell through
+    # to the "no visible definition" fallback, which synthesised an extern
+    # declaration from the NAME's implicit type — C_LOC/C_ASSOCIATED start
+    # with `c`, so both were declared ``f2c_r4`` with the call site's arity:
+    # ``start = c_loc(cstr)`` did not compile (`cannot convert 'f2c_r4' to
+    # 'void*'`) and the one-argument ``c_associated(endptr)`` hit
+    # "too few arguments" (gap_c_binding_proc_implicit_type).  Registering
+    # them here is what makes the call an INTRINSIC one, so it lowers to
+    # this runtime call instead of to a synthesised ABI-wrapped extern.  The
+    # procedures live beside ``f2c_arg`` (src/runtime/common.h) because the
+    # question they answer — which object the value DESIGNATES — is a C++
+    # object-model question.
+    "C_LOC":        "f2c::c_loc",
+    "C_ASSOCIATED": "f2c::c_associated<f2c_l{w}>",
     "LOC":         "f2c::loc",
     "MALLOC":      "f2c::malloc",
     "FREE":        "f2c::free",
@@ -827,8 +844,10 @@ INTRINSIC_MODULE_CONSTANTS = {
     },
     "ISO_C_BINDING": {
         # C interop constants (F2018 18.2).  C_NULL_PTR is the C null
-        # pointer — C++ nullptr; C_FUNLOC/C_LOC are lowered structurally
-        # (address-of), C_SIZEOF via the argument type.
+        # pointer — C++ nullptr.  The module's PROCEDURE entities are not
+        # constants: C_LOC/C_ASSOCIATED are registered in
+        # ``FORTRAN_INTRINSIC_TO_C`` above, and C_FUNLOC/C_SIZEOF are not
+        # handled anywhere yet.
         "C_NULL_PTR":     "nullptr",
     },
 }
@@ -1062,8 +1081,13 @@ def runtime_name(fortran_name: str, int_width: int = 4,
     name = FORTRAN_INTRINSIC_TO_C.get(fortran_name.upper(), fortran_name)
     if "{w}" not in name:
         return name
-    # A conversion intrinsic's target type is the DEFAULT kind, so it follows
-    # the flag that sets that kind — resolved here rather than left to a
-    # build-time macro the runtime would have to consult.
-    width = int_width if "f2c_i" in name else real_width
+    # Every ``{w}`` in the table sits inside one of three DESIGNATORS —
+    # ``f2c_i{w}`` (default INTEGER), ``f2c_r{w}`` (default REAL) and
+    # ``f2c_l{w}`` (default LOGICAL).  Only the REAL one follows real_width;
+    # the LOGICAL width IS the default INTEGER width the LOGICAL declaration
+    # is mapped with (``abi.names.default_logical_type_name`` /
+    # ``type_mapping``'s LOGICAL entry).  The test is on the exact designator,
+    # never a bare ``f2c_r`` substring — a runtime name that merely contains
+    # those letters (``f2c::raw_trace<f2c_i{w}>``) states an INTEGER width.
+    width = real_width if "f2c_r{w}" in name else int_width
     return name.replace("{w}", str(width))

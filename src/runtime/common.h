@@ -1214,6 +1214,20 @@ template<typename T>
 struct f2c_has_data_ptr<T, std::void_t<decltype(std::declval<T&>().data())>>
     : std::is_pointer<decltype(std::declval<T&>().data())> {};
 
+// Trait: type exposes a pointer-returning base() — the gfortran-layout array
+// DESCRIPTOR (``fortran_array`` / ``f2c::array<T,N,f2c::abi>``) and its
+// views.  It is the SECOND spelling of "this object's element storage":
+// ``fortran_array`` deliberately does NOT mirror ``data()`` because the
+// native layout already has a ``data`` FIELD (see fortran_descriptor.h),
+// so a shape rule that only knows ``data()`` reads zero of its element
+// storage.  Kept a distinct trait rather than folded into the one above
+// because the two accessors need different call spellings.
+template<typename T, typename = void>
+struct f2c_has_base_ptr : std::false_type {};
+template<typename T>
+struct f2c_has_base_ptr<T, std::void_t<decltype(std::declval<T&>().base())>>
+    : std::is_pointer<decltype(std::declval<T&>().base())> {};
+
 // A C string (CHARACTER literal, or a `const char*` from a lowered
 // CHARACTER expression) → the address of its CHARACTERS.
 //
@@ -1286,6 +1300,102 @@ inline void* f2c_arg(T&& val) {
     return const_cast<void*>(static_cast<const volatile void*>(&val));
 }
 
+
+// ═══════════════════════════════════════════════════════════════
+//  ISO_C_BINDING C-pointer procedures — C_LOC / C_ASSOCIATED
+//
+//  The standard's C interoperability procedures (F2018 18.2.3) are
+//  PROCEDURE entities of the intrinsic module ISO_C_BINDING, so a
+//  converted unit reaches them through `USE, INTRINSIC ::` and never
+//  through a definition it could lower against.  Their C++ form is here,
+//  beside `f2c_arg`/`is_abi_descriptor`, because the question they answer
+//  — which object the value DESIGNATES — is a C++ object-model question
+//  the generated code cannot state itself.
+//
+//  ``type(c_ptr)`` is ``void*`` (type_mapping's C_PTR map), so both take
+//  and return the raw C pointer the C callee sees.
+// ═══════════════════════════════════════════════════════════════
+
+namespace f2c {
+
+// C_LOC(x) — the C address of X (F2018 18.2.3.8).
+//
+// The result is the address of the OBJECT X designates, which is not the
+// same question as "which void* does this actual cross the ABI with"
+// (``f2c_arg``): an owning container's address is the storage it holds,
+// and a POINTER's is its target.  Three cases, in the order below:
+//
+//   1. a raw pointer — the pointer's own VALUE.  A Fortran POINTER/array
+//      dummy whose C++ form is a raw pointer designates the pointee, not
+//      the pointer variable, exactly as ``f2c::loc`` documents for the
+//      Cray LOC intrinsic.
+//   2. a type exposing its element storage as ``data()`` (the owning
+//      f2c::arr / fortran_char / scalar_ptr family) or as ``base()`` (the
+//      gfortran-layout array DESCRIPTOR, ``fortran_array``) — that storage.
+//      This is what makes ``C_LOC`` of an allocatable CHARACTER the
+//      character DATA (measured: gfortran's ``c_loc(s)`` and ``c_loc(s(1:1))``
+//      compare associated) and ``C_LOC`` of an ARRAY the first element.
+//   3. anything else — the object's own address.
+//
+// Case 1 is gated on ``is_pointer`` rather than left to overload
+// resolution: the generic overloads decay an array argument to a pointer,
+// so a T* parameter and a T&& parameter would both be viable for the same
+// argument and the choice would rest on partial ordering.  Cases 2a/2b/3
+// are disjoint on the traits, so exactly one is viable for any argument.
+template<typename T>
+inline void* c_loc(T* p) {
+    return const_cast<void*>(static_cast<const volatile void*>(
+        static_cast<const void*>(p)));
+}
+template<typename T, typename D = std::decay_t<T>,
+         std::enable_if_t<f2c_has_data_ptr<D>::value, int> = 0>
+inline void* c_loc(T&& val) {
+    return const_cast<void*>(static_cast<const volatile void*>(val.data()));
+}
+template<typename T, typename D = std::decay_t<T>,
+         std::enable_if_t<!f2c_has_data_ptr<D>::value
+                          && f2c_has_base_ptr<D>::value
+                          && !std::is_pointer_v<D>, int> = 0>
+inline void* c_loc(T&& val) {
+    return const_cast<void*>(static_cast<const volatile void*>(val.base()));
+}
+template<typename T, typename D = std::decay_t<T>,
+         std::enable_if_t<!f2c_has_data_ptr<D>::value
+                          && !f2c_has_base_ptr<D>::value
+                          && !std::is_pointer_v<D>, int> = 0>
+inline void* c_loc(T&& val) {
+    return const_cast<void*>(static_cast<const volatile void*>(&val));
+}
+
+// C_ASSOCIATED(c[, t]) — association status of a C pointer (F2018 18.2.3.3).
+//
+// ``const void*`` overloads, deliberately NOT more overloads on
+// ``f2c::associated``: that set types its Fortran-pointer answer off the
+// ARGUMENT's shape (``associated(T* ptr, T& target)`` compares a pointer
+// with the ADDRESS OF ITS TARGET), and a pair of ``C_PTR`` values would
+// bind that template.  The C question — "is this the same address" — is
+// not the Fortran one, so it gets its own name rather than a silently
+// different answer from a shared one.
+//
+// The result is the file's default LOGICAL, so the width arrives as the
+// template argument the mapping table spells (``f2c::c_associated
+// <f2c_l{w}>`` — the same idiom SIZE/COUNT/MAXLOC use for their default
+// INTEGER result).  Its overload of the constructor stores the canonical
+// .TRUE. pattern for that width.
+template<typename R = f2c_l4>
+inline R c_associated(const void* c) {
+    return R(c != nullptr);
+}
+template<typename R = f2c_l4>
+inline R c_associated(const void* c, const void* t) {
+    // A NULL C_PTR is associated with nothing — not even another NULL
+    // (measured with gfortran: ``c_associated(c_null_ptr, c_null_ptr)`` is
+    // FALSE), so the first operand's non-nullness is part of the answer
+    // rather than redundant with the comparison.
+    return R(c != nullptr && c == t);
+}
+
+} // namespace f2c
 
 
 // ── Convenience macro for binding COMMON block variables ─────

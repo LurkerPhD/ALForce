@@ -1047,16 +1047,64 @@ template<typename S> struct is_fstring_like<substr_proxy<S>> : std::true_type {}
 template<typename T>
 inline constexpr bool is_fstring_like_v = is_fstring_like<T>::value;
 
+// ── fstrs_view's OWNING face — the operations on the caller's array ──
+//
+// An ALLOCATABLE assumed-length CHARACTER array dummy is BOTH things at once,
+// and it has to be, because that is what the Fortran declaration says:
+//
+//   character(len=*), dimension(:), allocatable, intent(out) :: v
+//
+//   * its elements' length is a RUNTIME value (``len=*`` — the length of the
+//     actual argument), which is what the view above models; and
+//   * it is an ALLOCATABLE object, so ``ALLOCATE``/``DEALLOCATE``/
+//     ``ALLOCATED`` inside the callee are operations on the array itself
+//     (F2018 9.7.1.2 / 9.7.2: the actual argument shall be allocatable, and
+//     the callee's allocation is the CALLER's object — no copy-back).
+//
+// The ABI slot for such a dummy is the caller's native array DESCRIPTOR
+// (verified against gfortran -fdump-tree-original for the declaration above:
+// ``void f (struct array01_character(kind=1) & restrict v, size_t _v)`` — a
+// descriptor pointer plus the hidden ELEMENT length), so the view is bound
+// over that descriptor and keeps a type-erased hand on it here.  Type-erased
+// because the callee cannot name the descriptor's element type: it is the
+// zero-length CHARACTER marker (``f2c::fstring<0>``), whose whole meaning is
+// "a CHARACTER of a runtime length" (see ``as_char_array``), and the actual's
+// own descriptor may be typed with any ``fstring<N>`` — the two are the same
+// bytes (a native descriptor records the element size in its own span field,
+// not in the element type).
+//
+// This is why ``fstrs_view`` — not a second type — has to carry a mutating
+// face: no other runtime type can be "runtime-length characters" AND "an
+// allocatable array object" at the same time (``fstring_dyn`` elements would
+// change the element layout and lose the fixed length).  The table below is
+// the ONLY thing that differs between the two views; a view with no owner
+// (every non-ALLOCATABLE binding — the read-only case abi.calling emits)
+// behaves exactly as before: its mutating members do nothing, and its
+// read/write face adds one null test, which is all the accessors below read
+// this table for.
+struct fstrs_owner_ops {
+    char*  (*data)(void* d);                                // descriptor's base
+    size_t (*elem)(void* d);                                // element length
+    size_t (*extent)(void* d, int dim);                     // one dimension
+    size_t (*count)(void* d);                               // all of them
+    // ALLOCATE with the element size stated (the descriptor's element type
+    // carries no width — see ``fortran_array::resize_with_elem``).
+    int    (*resize)(void* d, const ptrdiff_t* dims, int rank, size_t elem);
+    void   (*dealloc)(void* d);
+    bool   (*allocated)(const void* d);
+    void   (*set_lbound)(void* d, int dim, int val);
+};
+
 class fstrs_view {
 public:
     // Fortran's maximum array rank (F2018 5.4.5.2: RANK shall not exceed 15).
     static constexpr int MAX_RANK = 15;
 
-    fstrs_view() : _p(nullptr), _elem(0), _ndim(0) {}
+    fstrs_view() : _p(nullptr), _elem(0), _ndim(0), _desc(nullptr), _ops(nullptr) {}
     // The rank-1 shape, which is what a flat CHARACTER array dummy's
     // declaration states and what the call sites already pass on.
     fstrs_view(char* p, size_t elem, ptrdiff_t count = 1)
-        : _p(p), _elem(elem), _ndim(0) {
+        : _p(p), _elem(elem), _ndim(0), _desc(nullptr), _ops(nullptr) {
         ptrdiff_t one = count;
         _set_dims(&one, 1);
     }
@@ -1067,16 +1115,27 @@ public:
     // The same, for a shape only known at run time — a descriptor's dim
     // entries (``as_char_array`` below) cannot be spelled as a braced list.
     fstrs_view(char* p, size_t elem, const ptrdiff_t* dims, int ndim)
-        : _p(p), _elem(elem), _ndim(0) {
+        : _p(p), _elem(elem), _ndim(0), _desc(nullptr), _ops(nullptr) {
         _set_dims(dims, ndim);
     }
 
-    char* data() const { return _p; }
+    // ── The read/write face ──
+    // Every accessor reads LIVE state when this view OWNS a descriptor: the
+    // descriptor IS the array's state, and another frame holding a view over
+    // the same array — a callee the dummy was forwarded to — may have
+    // REALLOCATED it (ALLOCATE in the callee is the caller's array being
+    // allocated, F2018 15.5.2.4).  A cached buffer/shape here would then be a
+    // freed pointer: measured, a forwarding frame's ``SIZE`` read the stale
+    // zero shape and its element read followed a null ``data``.  A view with
+    // no owner returns the pair it was constructed with, so the read-only
+    // case is unchanged (and the null test folds away where the construction
+    // is visible — see ``fstrs_owner_ops``).
+    char* data() const { return _ops ? _ops->data(_desc) : _p; }
     // The element length: the value the hidden string-length argument
     // carries, and what the generated call sites already pass on.
-    size_t size() const { return _elem; }
-    size_t len() const { return _elem; }
-    size_t capacity() const { return _elem; }
+    size_t size() const { return _ops ? _ops->elem(_desc) : _elem; }
+    size_t len() const { return size(); }
+    size_t capacity() const { return size(); }
 
     // Materialize to an owning rank-1 array of dynamic-length strings — the
     // ONE array-operand materialization hook (``arr::to_arr`` returns itself;
@@ -1096,9 +1155,11 @@ public:
     // because that is what every existing call site means by it (the hidden
     // ABI length argument — see the class comment).
     size_t extent(int dim) const {
+        if (_ops) return _ops->extent(_desc, dim);
         return (dim >= 0 && dim < _ndim) ? static_cast<size_t>(_dims[dim]) : 0;
     }
     size_t count() const {
+        if (_ops) return _ops->count(_desc);
         size_t n = 1;
         for (int k = 0; k < _ndim; ++k) n *= static_cast<size_t>(_dims[k]);
         return n;
@@ -1109,7 +1170,8 @@ public:
     // iteration order is Fortran's: the FIRST subscript varies fastest, so
     // the element offset is the column-major one the declaring side used.
     fstring_view operator()(int i) const {
-        return fstring_view(_p + static_cast<size_t>(i - 1) * _elem, _elem);
+        return fstring_view(data() + static_cast<size_t>(i - 1) * size(),
+                            size());
     }
     template<typename... I,
              std::enable_if_t<(sizeof...(I) >= 2), int> = 0>
@@ -1118,10 +1180,9 @@ public:
         constexpr int n = static_cast<int>(sizeof...(I));
         size_t off = 0;
         for (int d = n - 1; d >= 0; --d) {
-            off = off * static_cast<size_t>(_dims[d])
-                + static_cast<size_t>(is[d] - 1);
+            off = off * extent(d) + static_cast<size_t>(is[d] - 1);
         }
-        return fstring_view(_p + off * _elem, _elem);
+        return fstring_view(data() + off * size(), size());
     }
 
     // A section of elements — the Fortran ``X(1:N) = 'ab'``, which assigns the
@@ -1179,7 +1240,7 @@ public:
         if (it != il.end()) lo = *it++;
         if (it != il.end()) hi = *it;
         else hi = lo;
-        return section(_p + static_cast<size_t>(lo - 1) * _elem, _elem,
+        return section(data() + static_cast<size_t>(lo - 1) * size(), size(),
                        hi - lo + 1);
     }
 
@@ -1189,7 +1250,7 @@ public:
     // generated call sites already treat these dummies as one CHARACTER
     // ending at the buffer's end (``f2c_arg`` reads ``.data()``; the hidden
     // length argument is the element length).
-    operator fstring_view() const { return fstring_view(_p, _elem); }
+    operator fstring_view() const { return fstring_view(data(), size()); }
     template<typename X>
     fstrs_view& operator=(const X& x) { fstring_view(*this) = x; return *this; }
     template<typename X>
@@ -1198,6 +1259,61 @@ public:
     bool operator!=(const X& x) const { return fstring_view(*this) != x; }
     template<typename X>
     bool operator<(const X& x) const { return fstring_view(*this) < x; }
+
+    // ── The owning face (ALLOCATABLE array dummy only) ──
+    // Bound by ``as_alloc_char_array`` below; a view bound by
+    // ``as_char_array`` (every non-ALLOCATABLE dummy) has no owner and
+    // answers exactly as it did before.
+
+    // Attach the caller's descriptor this view was built over.  ``ops`` is
+    // the per-rank operation table instantiated for the descriptor's own
+    // type (see ``fstrs_owner_ops_v``), so the view can ALLOCATE through a
+    // descriptor whose element type it cannot name.
+    void own(void* desc, const fstrs_owner_ops* ops) {
+        _desc = desc;
+        _ops = ops;
+    }
+
+    // Fortran ALLOCATE of the dummy: the storage and the shape belong to the
+    // CALLER's descriptor, so the resize goes through it.  Nothing here has
+    // to be re-synchronized afterwards — the accessors above read the
+    // descriptor.  The element size handed over is the one the binding
+    // recorded (``fstrs_view::_elem``): a ``len=*`` dummy's element length is
+    // fixed by the actual argument and no ALLOCATE of its own can change it,
+    // unlike a deferred-length (``len=:``) array, whose length comes from the
+    // allocate's own type-spec (``resize_each``).
+    template<typename... D,
+             std::enable_if_t<(sizeof...(D) >= 1)
+                 && (sizeof...(D) <= static_cast<size_t>(MAX_RANK)), int> = 0>
+    void resize(D... ds) {
+        if (!_ops) return;
+        ptrdiff_t dims[sizeof...(D)] = {static_cast<ptrdiff_t>(ds)...};
+        _ops->resize(_desc, dims, static_cast<int>(sizeof...(D)), _elem);
+    }
+
+    // ALLOCATE with explicit lower bounds (``ALLOCATE(v(lo:hi))``): only the
+    // bound moves.
+    void set_lbound(int dim, int val) {
+        if (_ops) _ops->set_lbound(_desc, dim, val);
+    }
+
+    // Fortran DEALLOCATE of the dummy: release the caller's array.  The
+    // descriptor's own deallocate is idempotent, so the paired
+    // ``IF (ALLOCATED(v)) DEALLOCATE(v)`` idiom is safe.
+    void deallocate() {
+        if (_ops) _ops->dealloc(_desc);
+    }
+
+    // Fortran ALLOCATED of the dummy — the descriptor's own state.
+    bool is_allocated() const {
+        return _ops ? _ops->allocated(_desc) : (_p != nullptr);
+    }
+
+    // The descriptor this view OWNS, or null for a view over storage it does
+    // not own.  Public because a caller passing such a dummy on to another
+    // assumed-shape dummy must forward the descriptor (its address IS the ABI
+    // slot) — see ``char_array_desc``.
+    void* abi_desc() const { return _desc; }
 
 private:
     // Record the shape, one extent per dimension.  The extents are the
@@ -1221,6 +1337,10 @@ private:
     size_t _elem;
     int _ndim;
     ptrdiff_t _dims[MAX_RANK];
+    // The owning face: the caller's descriptor and its operation table, or
+    // null/null for a view over storage this object does not own.
+    void* _desc;
+    const fstrs_owner_ops* _ops;
 };
 
 // ── binding an fstrs_view over a native-Fortran CHARACTER descriptor ──
@@ -1261,6 +1381,82 @@ inline fstrs_view as_char_array(fortran_array<fstring<0>, Rank>& d,
     // well-formed for a wider element.
     return fstrs_view(reinterpret_cast<char*>(d.base()), elem, extents, Rank);
 }
+
+// The per-rank operation table ``fstrs_view``'s owning face needs, built over
+// the descriptor type the ALLOCATABLE dummy's ABI slot carries
+// (``f2c::array<f2c::fstring<0>, Rank, f2c::abi>``).  One instantiation per
+// rank, statically shared, so the view stores one pointer to it rather than
+// the operations themselves.
+template <int Rank>
+inline const fstrs_owner_ops fstrs_owner_ops_v = {
+    [](void* d) -> char* {
+        return reinterpret_cast<char*>(
+            static_cast<fortran_array<fstring<0>, Rank>*>(d)->base());
+    },
+    [](void* d) -> size_t {
+        return static_cast<size_t>(
+            static_cast<fortran_array<fstring<0>, Rank>*>(d)->elem_len_bytes());
+    },
+    [](void* d, int dim) -> size_t {
+        if (dim < 0 || dim >= Rank) return 0;
+        auto* a = static_cast<fortran_array<fstring<0>, Rank>*>(d);
+        int e = a->extent(dim);
+        return e > 0 ? static_cast<size_t>(e) : 0;
+    },
+    [](void* d) -> size_t {
+        auto* a = static_cast<fortran_array<fstring<0>, Rank>*>(d);
+        ptrdiff_t n = a->size();
+        return n > 0 ? static_cast<size_t>(n) : 0;
+    },
+    [](void* d, const ptrdiff_t* dims, int rank, size_t elem) -> int {
+        return static_cast<fortran_array<fstring<0>, Rank>*>(d)
+            ->resize_with_elem(dims, rank, elem);
+    },
+    [](void* d) {
+        static_cast<fortran_array<fstring<0>, Rank>*>(d)->deallocate();
+    },
+    [](const void* d) -> bool {
+        return allocated(*static_cast<const fortran_array<fstring<0>, Rank>*>(d))
+            ? true : false;
+    },
+    [](void* d, int dim, int val) {
+        static_cast<fortran_array<fstring<0>, Rank>*>(d)->set_lbound(dim, val);
+    },
+};
+
+// ── binding an fstrs_view that OWNS the descriptor it is built over ──
+//
+// The ALLOCATABLE case of ``as_char_array``: same object, plus the mutating
+// face (ALLOCATE / DEALLOCATE / ALLOCATED are legal on it by declaration), so
+// the view keeps the descriptor — see ``fstrs_owner_ops`` for why that face
+// cannot live in a separate type.  The descriptor's element length is recorded
+// by ``as_char_array`` (``set_elem_len``), before the view can be resized, so
+// the ALLOCATE that the callee performs sizes its block off the lengths the
+// caller's array really has.
+template <int Rank>
+inline fstrs_view as_alloc_char_array(fortran_array<fstring<0>, Rank>& d,
+                                      size_t elem) {
+    fstrs_view v = as_char_array(d, elem);
+    v.own(&d, &fstrs_owner_ops_v<Rank>);
+    return v;
+}
+
+// ── ALLOCATED intrinsic for the owning view ──
+// The question is the descriptor's own ALLOCATED state (the state native
+// ALLOCATE/DEALLOCATE write), never the view's cached buffer, which a
+// DEALLOCATE has just cleared.
+inline f2c_l4 allocated(const fstrs_view& v) {
+    return f2c_l4(v.is_allocated() ? F2C_LOGICAL_TRUE_4 : 0);
+}
+
+// The array DESCRIPTOR an owning view is bound over, as the pointer an
+// assumed-shape dummy's ABI slot takes.  One transfer owner so the caller of
+// a forwarded ALLOCATABLE CHARACTER array dummy does not rebuild a descriptor
+// from the buffer (that temporary is what the callee would then ALLOCATE, so
+// the caller's array never saw the result — and the temporary's DEALLOCATE
+// would free the caller's storage).  Null for a view with no owner, which is
+// exactly the read-only case where rebuilding is the correct behaviour.
+inline void* char_array_desc(const fstrs_view& v) { return v.abi_desc(); }
 
 // The element-array pointer of a CHARACTER array's contiguous buffer.
 //
@@ -1655,11 +1851,13 @@ inline fstring_view& fstring_view::operator=(const fstring_dyn& rhs) {
 // the declaring side recorded.
 inline arr<fstring_dyn, 1> fstrs_view::to_arr() const {
     const int n = static_cast<int>(count());
+    const size_t elem = size();
+    char* p = data();
     arr<fstring_dyn, 1> r(std::array<int, 1>{n});
-    r.resize_each(_elem);
+    r.resize_each(elem);
     fstring_dyn* dst = r.data();
     for (int i = 0; i < n; ++i)
-        dst[i] = fstring_view(_p + static_cast<size_t>(i) * _elem, _elem);
+        dst[i] = fstring_view(p + static_cast<size_t>(i) * elem, elem);
     return r;
 }
 

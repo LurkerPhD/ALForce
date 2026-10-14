@@ -2999,6 +2999,10 @@ def _lower_body(body_stmts: List[HirStmt], hu: HirUnit, ctx: LowerContext,
             if ctx.pending_char_ret:
                 result.extend(_char_ret_prelude(ctx.pending_char_ret))
                 ctx.pending_char_ret = []
+                # The materialized-character temps are emitted here, so the
+                # node → buffer map that points at them ends with them (same
+                # scope: see LowerContext.char_ret_call_memo).
+                ctx.char_ret_call_memo.clear()
             if not r:
                 continue
             items = r if isinstance(r, list) else [r]

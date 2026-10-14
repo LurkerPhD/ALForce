@@ -1142,6 +1142,17 @@ public:
         return _resize_impl(dims, static_cast<int>(sizeof...(D)));
     }
 
+    // ALLOCATE with the element size stated by the caller — the shape comes
+    // as a rank-erased list (the ALLOCATABLE assumed-length CHARACTER array
+    // dummy's own rank is a template parameter, but its binder holds the
+    // descriptor through ``fstrs_view``'s type-erased owning face, where the
+    // rank is a run-time number).  See ``_resize_impl(dims, rank, esz)`` for
+    // why the element size is not always ``sizeof(T)``.
+    int resize_with_elem(const ptrdiff_t* dims, int rank, size_t esz) {
+        if (rank < 1 || rank > Rank) return 1;
+        return _resize_impl(dims, rank, esz);
+    }
+
     // ALLOCATE me(.., SOURCE=x / MOLD=x): size this descriptor to *a*'s
     // extents.  The member ``f2c::resize_like`` forwards to, declared here
     // because it is the type's own sizing operation; the operand set is any
@@ -1447,6 +1458,25 @@ private:
     // native compiler's ALLOCATE would.  Returns 0 on success, 1 on failure
     // (the ``STAT=`` slot of ALLOCATE).
     int _resize_impl(const ptrdiff_t* dims, int rank) {
+        return _resize_impl(dims, rank, static_cast<size_t>(sizeof(T)));
+    }
+
+    // The same ALLOCATE with the ELEMENT SIZE stated by the caller.
+    //
+    // ``sizeof(T)`` is the element size for every ordinary element type, but
+    // the CHARACTER marker ``T = fstring<0>`` is the one type whose C++
+    // footprint is NOT its element size: its whole meaning is "a CHARACTER
+    // whose length is a run-time value", and that length lives in the
+    // descriptor's own ``elem_len``/``span`` field (``set_elem_len`` —
+    // written by the ABI binding of an assumed-length CHARACTER array dummy,
+    // ``as_char_array``).  Sizing the block by ``sizeof(fstring<0>)`` (one
+    // byte) would under-allocate every element past the first, so an ALLOCATE
+    // through such a descriptor passes the recorded element size in.
+    //
+    // Only the owning face of ``fstrs_view`` (fortran_string.h) calls this;
+    // every other ALLOCATE goes through the one-argument form above and is
+    // byte-identical to what it was.
+    int _resize_impl(const ptrdiff_t* dims, int rank, size_t esz) {
         ptrdiff_t total = 1;
         for (int k = 0; k < rank; ++k) total *= dims[k];
         if (total < 0) return 1;
@@ -1456,8 +1486,8 @@ private:
         // a(0) — verified against gfortran 13).  malloc(0) may return null,
         // which native ALLOCATED() would read as "not allocated", so always
         // materialize at least one byte.
-        size_t bytes = static_cast<size_t>(total) * sizeof(T);
-        if (bytes == 0) bytes = sizeof(T);
+        size_t bytes = static_cast<size_t>(total) * esz;
+        if (bytes == 0) bytes = esz ? esz : sizeof(T);
         // Release the block this descriptor already owns before replacing it,
         // exactly as a re-ALLOCATE of an allocated variable does.  Without
         // this, every resize that CHANGES the size leaked the old block —
@@ -1486,13 +1516,15 @@ private:
         // bytes — mirroring gfortran and f2c::arr's resize path,
         // which do not zero intrinsic arrays either.
         if constexpr (!std::is_arithmetic_v<T>) {
-            T* first = static_cast<T*>(mem);
-            for (ptrdiff_t i = 0; i < total; ++i)
-                ::new (static_cast<void*>(first + i)) T();
+            if (esz == sizeof(T)) {
+                T* first = static_cast<T*>(mem);
+                for (ptrdiff_t i = 0; i < total; ++i)
+                    ::new (static_cast<void*>(first + i)) T();
+            }
         }
 #ifdef F2C_ABI_IFORT
         base_addr = mem;
-        elem_len = sizeof(T);
+        elem_len = esz;
         _reserved0 = 0;
         _flags = 0x40000085;              // allocated marker (type-independent)
         _rank = rank;
@@ -1501,17 +1533,17 @@ private:
             dim[k].extent = (k < rank) ? dims[k] : 0;
             ptrdiff_t stride_elems = 1;
             for (int j = 0; j < k; ++j) stride_elems *= dims[j];
-            dim[k].stride_bytes = stride_elems * static_cast<ptrdiff_t>(sizeof(T));
+            dim[k].stride_bytes = stride_elems * static_cast<ptrdiff_t>(esz);
             dim[k].lower_bound = 1;
         }
 #else
         data = mem;
-        dtype.elem_len = sizeof(T);
+        dtype.elem_len = esz;
         dtype.version = 0;
         dtype.rank = static_cast<signed char>(rank);
         dtype.type = static_cast<signed char>(_dtype_type_code());
         dtype.attribute = 0;
-        span = static_cast<ptrdiff_t>(sizeof(T));
+        span = static_cast<ptrdiff_t>(esz);
         // gfortran convention: data points at the first element and the
         // descriptor offset is the negative of SUM(lbound(k)*stride(k)) over
         // the allocated dimensions — native gfortran addresses element

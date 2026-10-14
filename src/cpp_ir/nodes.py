@@ -113,6 +113,13 @@ class CppParam:
     is_assumed_char: bool = False        # character*(*): needs hidden length + fstring_view
     is_optional: bool = False            # OPTIONAL attribute (may be nullptr)
     is_const: bool = False               # INTENT(IN): typed alias is `const T&`
+    # ALLOCATABLE attribute on this dummy.  A declared ATTRIBUTE, not a shape,
+    # like the two above — and it is what tells the ABI binder that the dummy
+    # is a MUTABLE object of the caller (ALLOCATE / DEALLOCATE / ALLOCATED are
+    # legal on it), so its slot must be bound as the caller's own array rather
+    # than a read-only view.  The single reader is
+    # ``abi.calling._emit_assumed_char_derefs``.
+    is_allocatable: bool = False
     is_value: bool = False               # BIND(C) VALUE: passed by value (not void*)
     is_bind_c_byaddr: bool = False       # BIND(C) non-VALUE: deref uses the raw pointer name
     # BIND(C) non-VALUE: the C type at the boundary — the POINTEE the emitter

@@ -147,6 +147,7 @@ def build_unit_params(hu: HirUnit, ctx: LowerContext, has_alt_return: bool,
                                is_const=_is_const,
                                is_value=_is_value,
                                is_bind_c_byaddr=_is_byaddr,
+                               is_allocatable=bool(getattr(_sym, 'is_allocatable', False)),
                                bind_c_abi_type=_c_abi))
         if _needs_len:
             # The hidden CHARACTER-length slot name derives from the SAME

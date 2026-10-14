@@ -197,6 +197,16 @@ class LowerContext:
                                  Optional[CppExpression]]] = field(default_factory=list)
     char_ret_temp_counter: int = 0  # snapshot of the pass-level counter (see
                                     # LowerToCppIRPass._temp_char_ret_counter)
+    # HIR call NODE identity → the result-buffer temporary THIS statement
+    # already materialized for it (``_lower_char_ret_call``, expression
+    # context).  A CHARACTER*(*) call's value is a buffer the CALL SITE owns,
+    # and Fortran evaluates that call ONCE — so a statement that must name the
+    # value twice (the argument list and the callee's result-length specifier
+    # both read it) reuses the one buffer instead of materializing a second.
+    # Keyed by ``id()`` of the HirFunctionCall node: two occurrences of the
+    # same call in the source are two calls, one node is one.  Scoped to the
+    # statement — cleared wherever its prelude is flushed.
+    char_ret_call_memo: Dict[int, str] = field(default_factory=dict)
 
     # ── Counted-DO trip-count temporaries ──
     # Snapshot of the pass-level _do_step_/_do_trip_/_do_it_<n> counter
@@ -1282,7 +1292,13 @@ def abi_descriptor_actual_ref(name: str,
 
     A CHARACTER assumed-shape actual is bound as ``fstrs_view`` (the ABI slot
     carries the element length), NOT the descriptor, so it is excluded: its
-    descriptor must still be built from the view's buffer.
+    descriptor must still be built from the view's buffer.  The one exception
+    is an ALLOCATABLE one, whose view OWNS the caller's descriptor (see
+    ``abi.calling._emit_assumed_char_derefs``): that name's C++ object can
+    hand the descriptor back, and the returned expression is the descriptor
+    object itself, so the caller forwards the CALLER's array — a rebuilt
+    descriptor would be a temporary, and the callee's ALLOCATE would land on
+    the temporary instead (measured: ``n=0`` where gfortran gives 3).
     """
     if external_module_var_is_descriptor(name, ctx):
         return external_module_var_ref(name, ctx)
@@ -1299,8 +1315,31 @@ def abi_descriptor_actual_ref(name: str,
             # (an element type with a run-time length updates in place), so it
             # is passed by address exactly like the numeric case.
             return CppVariableRef(name=cpp_name_of(ctx.global_symbols, name))
-        if not is_assumed_shape_char_array(cat) \
-                and name in (ctx.unit_param_names or set()):
+        if is_assumed_shape_char_array(cat):
+            if (getattr(sym, 'is_allocatable', False)
+                    and name in (ctx.unit_param_names or set())):
+                # An ALLOCATABLE assumed-length CHARACTER array dummy owns the
+                # descriptor its ``fstrs_view`` binding is built over, so the
+                # descriptor is reached through the view — the expression is
+                # the object the caller's ``&`` (call_hir) turns into the ABI
+                # slot.  The ALLOCATABLE attribute is read from the symbol
+                # table, which is where the declaration records it (the same
+                # fact ``abi.calling`` reads off the CppParam).
+                from src.cpp_ir.expressions import CppDeref as _CD, \
+                    CppStaticCast as _CSC
+                from src.abi.names import char_array_desc_fn_name
+                from src.type_mapping import (
+                    fstring_type_name, fortran_descriptor_type_name)
+                _rank = len(cat.extents)
+                return _CD(inner=_CSC(
+                    target_type=fortran_descriptor_type_name(
+                        fstring_type_name(0), _rank) + "*",
+                    inner=CppFunctionCall(
+                        name=char_array_desc_fn_name(),
+                        args=[CppVariableRef(
+                            name=cpp_name_of(ctx.global_symbols, name))])))
+            return None
+        if name in (ctx.unit_param_names or set()):
             # Named as the BODY binds it: the prologue's ``cpp_name`` (a
             # dummy colliding with a C++ keyword or a Fortran intrinsic is
             # escaped there — ``default`` -> ``default_``, ``size`` ->
@@ -3413,7 +3452,7 @@ def _lower_function_call(expr: HirFunctionCall,
     # The alias does, so the owner lookup must see the spelling the source
     # used (round-20 audit, group C finding 3).
     return _lower_user_call(name, expr_args, ctx,
-                            local_name=expr.name.lower())
+                            local_name=expr.name.lower(), node=expr)
 
 
 def _reorder_call_args(args: List[Any], keyword_args: Any,
@@ -5177,7 +5216,8 @@ def _is_char_call_actual(ea: Any, ctx: LowerContext) -> bool:
             in (ctx.assumed_char_returns or set()))
 
 
-def _is_char_intrinsic_value(ea: Any) -> bool:
+def _is_char_intrinsic_value(ea: Any,
+                             ctx: Optional["LowerContext"] = None) -> bool:
     """True when *ea* is a call whose result is a CHARACTER VALUE the runtime
     computes as a self-contained expression of its arguments.
 
@@ -5209,7 +5249,10 @@ def _is_char_intrinsic_value(ea: Any) -> bool:
     Both consumers read the value AFTER the argument list already evaluated
     it once, and an intrinsic's purity is a property of the intrinsic alone —
     re-emitting ``f2c::trim(f(c))`` would run the USER call *f* twice, which
-    is the double side effect the whole refusal exists to prevent.
+    is the double side effect the whole refusal exists to prevent.  ``ctx``
+    carries the one thing that makes a USER call repeatable after all (see
+    ``_hir_is_repeatable``); without it only the intrinsic/name/literal forms
+    qualify.
     """
     from src.hir.nodes import HirFunctionCall as _HFC
     from src.intrinsics import CHARACTER_RESULT_INTRINSICS as _CRI
@@ -5218,7 +5261,7 @@ def _is_char_intrinsic_value(ea: Any) -> bool:
     _name = (ea.name or "").upper()
     if _name not in _CRI or _CRI[_name] is not None:
         return False
-    return all(_hir_is_repeatable(getattr(a, 'expr', a))
+    return all(_hir_is_repeatable(getattr(a, 'expr', a), ctx)
                for a in (ea.args or []))
 
 
@@ -5270,7 +5313,8 @@ def _char_call_actual_len(ea: Any, ctx: LowerContext,
         # than `+`, so `A + B.size()` would size the RIGHT OPERAND only.
         return CppMethodCall(target=CppParenExpr(inner=arg_expr),
                              method="size", args=[])
-    if not (_is_char_call_actual(ea, ctx) or _is_char_intrinsic_value(ea)):
+    if not (_is_char_call_actual(ea, ctx)
+            or _is_char_intrinsic_value(ea, ctx)):
         return None
     return CppMethodCall(target=arg_expr, method="size", args=[])
 
@@ -5436,8 +5480,20 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
             # silently wrong buffer, where the historical refusal was at least
             # loud.  An actual that is some OTHER call (an array-valued one)
             # still falls through to the ``_hir_is_repeatable`` refusal below.
-            return _nested_char_result_len(actual, ctx, in_progress)
-        if _is_char_intrinsic_value(actual):
+            nested = _nested_char_result_len(actual, ctx, in_progress)
+            if nested is not None:
+                return nested
+            # No specifier to expand: a DEFERRED result (``character(len=:),
+            # allocatable``) states its width nowhere but in the VALUE, and a
+            # specifier whose leaves this call cannot render says nothing
+            # either.  ``LEN(dummy)`` is the length of the ACTUAL's value in
+            # both cases, and the call site materializes exactly that value —
+            # so the ordinary runtime inquiry over the actual is the answer.
+            # The call is lowered once and memoized (``char_ret_call_memo``),
+            # so this repeats no evaluation.  Declining here left the outer
+            # call with the undeclared bare ``_f2c_retbuf_<fn>``.
+            return _HFC(name="LEN", args=[_HCA(expr=actual)], is_intrinsic=True)
+        if _is_char_intrinsic_value(actual, ctx):
             # The actual IS a CHARACTER-valued INTRINSIC (``TRIM(c)`` and
             # friends): its length is the standard's expression over the
             # arguments, evaluated by that call's own runtime helper.  Asking
@@ -5457,7 +5513,7 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
                 _ln = getattr(_t, 'length', 0)
                 if isinstance(_ln, int) and _ln > 0:
                     return _HLit(value=_ln, lit_type="INTEGER")
-        if not _hir_is_repeatable(actual):
+        if not _hir_is_repeatable(actual, ctx):
             # Lowering this actual a second time could run a call the argument
             # list already ran (and register its temporaries twice).  Same
             # refusal, same reason, as the array-result extents'
@@ -5487,7 +5543,7 @@ def _rewrite_len_spec(expr: Optional[HirExpr],
         # it with the actual the call binds to it, so the caller's own
         # expression is what the buffer is sized from.
         actual = bound_actual((expr.name or "").lower())
-        if actual is None or not _hir_is_repeatable(actual):
+        if actual is None or not _hir_is_repeatable(actual, ctx):
             return None
         return actual
     return None
@@ -5558,16 +5614,22 @@ def _nested_char_result_len(inner: HirFunctionCall, ctx: LowerContext,
                              in_progress + (id(inner),))
 
 
-def _hir_is_repeatable(expr: Optional[Any]) -> bool:
+def _hir_is_repeatable(expr: Optional[Any],
+                       ctx: Optional["LowerContext"] = None) -> bool:
     """True when *expr* may be lowered a second time without harm.
 
     A length specifier's leaf is lowered a second time at the call site, after
-    the argument list already lowered it once.  A USER call may be impure and
-    may register temporaries of its own, so it must never be lowered twice —
-    the same refusal ``_render_bound_actual`` states for the array-result
-    extents.  Everything built out of names and literals (element subscripts,
-    substring bounds, member chains, integer arithmetic) is pure by
-    construction.
+    the argument list already lowered it once.  A USER call is lowered twice
+    only when the second lowering emits NOTHING — which is exactly what a
+    CHARACTER*(*) result does: its value is a result buffer the call site
+    materializes once per call NODE (``LowerContext.char_ret_call_memo``, the
+    authority), so re-lowering that node names the same buffer instead of
+    running the callee again (see ``_lower_user_call``).  Every OTHER user
+    call may be impure and may register temporaries of its own, so it must
+    never be lowered twice — the same refusal ``_render_bound_actual`` states
+    for the array-result extents.  Everything built out of names and literals
+    (element subscripts, substring bounds, member chains, integer arithmetic)
+    is pure by construction.
 
     An INTRINSIC call is repeatable only when it belongs to the CHARACTER
     family whose result width IS a length inquiry over the value it returns —
@@ -5579,10 +5641,12 @@ def _hir_is_repeatable(expr: Optional[Any]) -> bool:
     result is a VALUE computed from operands that may themselves be user calls
     — stays refused, because re-emitting it would re-run those operands
     (measured: ``strs(size([bump(1), bump(2)]))`` emitted ``bump`` six times,
-    a side effect Fortran evaluates once per call).  A CHARACTER-returning
-    intrinsic whose own argument holds a user call fails the recursion for the
-    same reason, so ``f2c::trim(f(c))`` stays refused while ``f2c::trim(c)``
-    does not.
+    a side effect Fortran evaluates once per call).
+
+    A CHARACTER-returning intrinsic whose own argument holds a user call is
+    NOT refused: the argument is repeatable exactly when its own lowering is
+    (``f2c::trim(f(c))`` with *f* returning CHARACTER*(*) is answered, since
+    ``f``'s value is materialized once; with any other ``f`` it is not).
     """
     from src.hir.nodes import (HirFunctionCall as _HFC, HirVariable as _HV,
                                HirLiteral as _HLit, HirArrayRef as _HAR,
@@ -5594,25 +5658,33 @@ def _hir_is_repeatable(expr: Optional[Any]) -> bool:
     if isinstance(expr, (_HBO, _HUO)):
         inner = ((expr.left, expr.right) if isinstance(expr, _HBO)
                  else (expr.operand,))
-        return all(_hir_is_repeatable(x) for x in inner)
+        return all(_hir_is_repeatable(x, ctx) for x in inner)
     if isinstance(expr, _HMA):
-        return _hir_is_repeatable(expr.target)
+        return _hir_is_repeatable(expr.target, ctx)
     if isinstance(expr, _HAR):
-        return all(not isinstance(i, list) and _hir_is_repeatable(i)
+        return all(not isinstance(i, list) and _hir_is_repeatable(i, ctx)
                    for i in expr.indices)
     if isinstance(expr, _HSR):
         bounds = [x for x in (expr.start, expr.end, expr.step) if x is not None]
         base = expr.target
-        return (all(_hir_is_repeatable(x) for x in bounds)
-                and (base is None or _hir_is_repeatable(base))
-                and all(not isinstance(i, list) and _hir_is_repeatable(i)
+        return (all(_hir_is_repeatable(x, ctx) for x in bounds)
+                and (base is None or _hir_is_repeatable(base, ctx))
+                and all(not isinstance(i, list) and _hir_is_repeatable(i, ctx)
                         for i in expr.indices))
     if isinstance(expr, _HFC):
         # The one authority for "a CHARACTER-valued intrinsic whose width is
         # an expression over the call's value": `_is_char_intrinsic_value`
         # owns the predicate, and this arm delegates to it so the purity
         # question and the width question can never drift apart.
-        return _is_char_intrinsic_value(expr)
+        if _is_char_intrinsic_value(expr, ctx):
+            return True
+        # A CHARACTER*(*) USER call: the fact that decides it is the same one
+        # ``_is_char_call_actual`` reads (the callee's assumed-length return,
+        # CharLenPass), and it is what makes re-lowering the node emit
+        # nothing — the result buffer is memoized per node by the call site.
+        return (ctx is not None
+                and resolve_rename((expr.name or "").lower(), ctx)
+                in (ctx.assumed_char_returns or set()))
     return True
 
 
@@ -6258,7 +6330,8 @@ def _lower_bind_c_call(c_name: str, name: str, raw_args: list,
 
 def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
                      ret_target_name: Optional[str] = None,
-                     local_name: str = "") -> CppExpression:
+                     local_name: str = "",
+                     node: Optional[Any] = None) -> CppExpression:
     """Lower a user-defined function/subroutine call with ABI wrapping.
 
     ``raw_args`` arrive in DUMMY order: the caller resolves the reference's
@@ -6272,6 +6345,13 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
         ctx: Lowering context.
         ret_target_name: For CHARACTER*(*) return functions, the LHS variable
                          name whose buffer+length are passed as hidden args.
+        node: The ``HirFunctionCall`` this reference lowers, when the caller
+              has it.  It is the identity a CHARACTER*(*) result buffer is
+              memoized under (``ctx.char_ret_call_memo``): the callee's result
+              length specifier may name the value this very call produces
+              (``len(ucs4_str)+len(def_str)`` over actuals that are calls), and
+              Fortran evaluates one call once — so the second reference must
+              find the buffer the first one materialized, not a second copy.
     """
     # ── BIND(C) interface procedure → bare C symbol ──
     # ``bind_c_symbol`` is the single authority for this ABI decision (an
@@ -6331,12 +6411,24 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
 
     # ── CHARACTER*(*) return: add hidden result buffer + length ──
     if name in ctx.assumed_char_returns:
+        if node is not None and ret_target_name is None:
+            memo = ctx.char_ret_call_memo.get(id(node))
+            if memo is not None:
+                # This statement already materialized this very call node.
+                # Fortran evaluates the reference once, and the callee's
+                # result-length specifier may ask for the value a second time
+                # (see ``_char_ret_result_len_arg``) — the one buffer serves
+                # both, and re-lowering here would run the callee again.
+                return CppVariableRef(name=memo)
         temp_ref = _lower_char_ret_call(
             name, args_with_len, ret_target_name, ctx,
             char_kind=_char_return_kind(ctx, name),
             result_len=(None if ret_target_name
                         else _char_ret_result_len_arg(name, raw_args, ctx)))
         if temp_ref is not None:
+            if node is not None and ret_target_name is None \
+                    and isinstance(temp_ref, CppVariableRef):
+                ctx.char_ret_call_memo[id(node)] = temp_ref.name
             return temp_ref
 
     # ── Array-valued function return: add hidden result slot (FIRST arg) ──
@@ -6786,7 +6878,7 @@ def _bound_call_expr(binding: Any, expr: Any,
         actuals = _reorder_call_args(actuals, expr.keyword_args, params, ctx,
                                      target)
     args = _bound_call_args(binding, target, expr.target, actuals, ctx)
-    return _lower_user_call(target, args, ctx)
+    return _lower_user_call(target, args, ctx, node=expr)
 
 
 def _lower_member_access(expr: HirMemberAccess,

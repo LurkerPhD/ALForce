@@ -4764,6 +4764,10 @@ class LowerToCppIRPass(Pass):
             if lctx.pending_char_ret:
                 result.extend(_char_ret_prelude(lctx.pending_char_ret))
                 lctx.pending_char_ret = []
+                # The materialized-character temps are emitted here, so the
+                # node → buffer map that points at them ends with them (same
+                # scope: see LowerContext.char_ret_call_memo).
+                lctx.char_ret_call_memo.clear()
             if r:
                 items = r if isinstance(r, list) else [r]
                 if isinstance(stmt, HirOmpDirective):

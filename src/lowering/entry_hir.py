@@ -390,6 +390,7 @@ def _build_entry_params(entry: HirEntry, hu: HirUnit, ctx: PassContext,
                                      is_void_ptr=not _is_value, is_assumed_char=is_ac,
                                      is_const=_is_const, is_value=_is_value,
                                      is_bind_c_byaddr=_is_byaddr,
+                                     is_allocatable=bool(getattr(gs_sym, 'is_allocatable', False)),
                                      bind_c_abi_type=_c_abi))
         if _needs_len:
             # The hidden CHARACTER-length slot name derives from the SAME

@@ -428,6 +428,10 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                 # lands on the caller's object).  Named as the body knows it
                 # (``abi_descriptor_actual_ref`` reads the symbol's
                 # ``cpp_name``), so an escaped dummy is spelled correctly.
+                # The hidden ELEMENT-length slot a CHARACTER dummy reserves on
+                # top of the descriptor is the classifier's (it is appended
+                # for this shape just below the loop); an ALLOCATABLE one is
+                # the only CHARACTER actual that reaches here.
                 call_args.append(CppAddrOf(inner=_desc_actual))
             elif _dummy_is_char and not isinstance(ea, _HirVar):
                 # A CHARACTER assumed-shape dummy's slot IS a descriptor, and

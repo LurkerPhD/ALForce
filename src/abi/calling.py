@@ -594,11 +594,24 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
         if isinstance(p.type, CppArrayType) and _elem_type is not None:
             if is_assumed_shape_char_array(p.type):
                 from src.type_mapping import fstring_type_name
-                from src.abi.names import as_char_array_fn_name
+                from src.abi.names import (as_char_array_fn_name,
+                                           as_alloc_char_array_fn_name)
                 _rank = len(p.type.extents)
+                # ALLOCATABLE: the dummy is a MUTABLE object of the CALLER —
+                # F2018 15.5.2.4 makes the actual argument allocatable, and
+                # the callee's ALLOCATE/DEALLOCATE/ALLOCATED act on that
+                # actual (there is no copy-back).  The slot IS the caller's
+                # array descriptor, so the view bound over it must keep the
+                # descriptor and carry the mutating face; without it the
+                # callee's ``v.resize(n)`` / ``v.deallocate()`` /
+                # ``ALLOCATED(v)`` have no member to reach (016-json-fortran
+                # json_get_string_vec: 'class f2c::fstrs_view' has no member
+                # named 'resize').  Read-only dummies keep the plain view.
+                _binder = (as_alloc_char_array_fn_name() if p.is_allocatable
+                           else as_char_array_fn_name())
                 deref_lines.append(
                     f"{fstrs_view_type_name()} {safe_pname}"
-                    f" = {as_char_array_fn_name()}("
+                    f" = {_binder}("
                     f"*static_cast<{fortran_descriptor_type_name(fstring_type_name(0), _rank)}*>"
                     f"({vname}), "
                     f"static_cast<size_t>({hidden_len_safe_name(safe_pname)}));")

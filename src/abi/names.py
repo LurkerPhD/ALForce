@@ -154,6 +154,37 @@ def as_char_array_fn_name() -> str:
     return "f2c::as_char_array"
 
 
+def as_alloc_char_array_fn_name() -> str:
+    """C++ name of the helper that binds a CHARACTER array's descriptor as
+    the element view a derived-shape dummy reads through, for a dummy that
+    also OWNS the array.
+
+    ``as_char_array_fn_name`` for a non-ALLOCATABLE dummy, whose ABI slot is
+    read-only as far as the callee is concerned; this one additionally keeps
+    the descriptor, because the ALLOCATABLE attribute makes ALLOCATE /
+    DEALLOCATE / ALLOCATED legal on that dummy and they must land on the
+    CALLER's array (see ``fstrs_owner_ops``).  Owned here so the ABI layer
+    never hand-concatenates the runtime helper's name (铁律 2).
+    """
+    return "f2c::as_alloc_char_array"
+
+
+def char_array_desc_fn_name() -> str:
+    """C++ name of the helper returning the descriptor an OWNING CHARACTER
+    array view is bound over.
+
+    A ``len=*`` ALLOCATABLE CHARACTER array dummy is bound as
+    ``f2c::fstrs_view`` (the runtime-length element view) which KEEPS the
+    caller's descriptor — so when such a dummy is itself passed on to
+    another assumed-shape dummy, the caller forwards that descriptor instead
+    of rebuilding one from the buffer (a rebuilt one would be a temporary,
+    and the callee's ALLOCATE would land on the temporary rather than on the
+    array).  Owned here so lowering never hand-concatenates the runtime
+    helper's name (铁律 2).
+    """
+    return "f2c::char_array_desc"
+
+
 def char_array_elem_len_fn_name() -> str:
     """C++ name of the helper returning a CHARACTER array's element LENGTH.
 

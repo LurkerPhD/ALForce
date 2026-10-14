@@ -2000,6 +2000,24 @@ public:
     }
     bool operator!=(const fstring_view& rhs) const { return !(*this == rhs); }
 
+    // ── Concatenation: s1 // s2 ──
+    // The std::string operands need explicit overloads.  <string>'s own
+    // operator+(const char*, const std::string&) is a TEMPLATE, and template
+    // argument deduction does not apply a user-defined conversion, so the
+    // implicit const char* below never makes it a candidate and
+    // ``fortran_char + std::string`` has no match (measured:
+    // gap_char_retbuf_concat_call_argument).  Mirrors fstring's set.
+    friend std::string operator+(const fortran_char& a, const std::string& b) {
+        std::string result(a.data() ? a.data() : "", a.size());
+        result += b;
+        return result;
+    }
+    friend std::string operator+(const std::string& a, const fortran_char& b) {
+        std::string result(a);
+        result.append(b.data() ? b.data() : "", b.size());
+        return result;
+    }
+
     // Implicit conversion to const char* (for passing to C functions)
     operator const char*() const { return data() ? data() : ""; }
 };

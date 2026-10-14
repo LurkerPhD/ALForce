@@ -118,24 +118,31 @@ def _failed_stages(ninja_out: str, tests: list[str], fc: str) -> dict[str, str]:
     it exactly — a substring test on ``gen/<t>/<t>.cpp`` would also fire on the
     generated code's own compile edge (``.../gen/<t>/<t>.cpp.o``), reporting a
     C++ build failure as a conversion failure.
+
+    Ninja ≥1.13 prefixes the exit code, ``FAILED: [code=1] <outputs>``; taking
+    ``split()[0]`` blindly then yields ``[code=1]`` and NOTHING matches — every
+    build failure is left unattributed, and a stale ``verdict.txt`` from an
+    earlier PASS masks it (the whole point of the verdict-as-build-artifact
+    design is that a failed build cannot be a PASS).  Strip that prefix first.
     """
     fail: dict[str, str] = {}
     for m in re.finditer(r'^FAILED: (.*)$', ninja_out, re.M):
-        out = m.group(1).strip().split()[0] if m.group(1).strip() else ''
-        for t in tests:
-            if out in (f'gen/{t}/{t}.cpp', f'gen/{t}/{t}.h',
-                       f'gen/{t}/common_blocks.cpp', f'gen/{t}/common_blocks.h'):
-                fail.setdefault(t, runner.CONVERT_FAIL)
-            # Both spellings: flow_add_e2e names the target <t>_cpp, but an
-            # e2e_multi directory builds its own and calls it f2c_<t>_cpp.
-            elif out in (f'gen/{t}/{t}_cpp', f'gen/{t}/f2c_{t}_cpp') \
-                    or out.startswith(f'CMakeFiles/{t}_cpp.dir/') \
-                    or out.startswith(f'CMakeFiles/f2c_{t}_cpp.dir/'):
-                fail.setdefault(t, runner.CPP_BUILD_FAIL)
-            elif out in (f'gen/{t}/{t}_ref', f'gen/{t}/f2c_{t}_{fc}') \
-                    or out.startswith(f'CMakeFiles/{t}_ref.dir/') \
-                    or out.startswith(f'CMakeFiles/f2c_{t}_{fc}.dir/'):
-                fail.setdefault(t, runner.FORTRAN_BUILD_FAIL)
+        rest = re.sub(r'^\[code=\d+\]\s*', '', m.group(1).strip())
+        for out in rest.split():
+            for t in tests:
+                if out in (f'gen/{t}/{t}.cpp', f'gen/{t}/{t}.h',
+                           f'gen/{t}/common_blocks.cpp', f'gen/{t}/common_blocks.h'):
+                    fail.setdefault(t, runner.CONVERT_FAIL)
+                # Both spellings: flow_add_e2e names the target <t>_cpp, but an
+                # e2e_multi directory builds its own and calls it f2c_<t>_cpp.
+                elif out in (f'gen/{t}/{t}_cpp', f'gen/{t}/f2c_{t}_cpp') \
+                        or out.startswith(f'CMakeFiles/{t}_cpp.dir/') \
+                        or out.startswith(f'CMakeFiles/f2c_{t}_cpp.dir/'):
+                    fail.setdefault(t, runner.CPP_BUILD_FAIL)
+                elif out in (f'gen/{t}/{t}_ref', f'gen/{t}/f2c_{t}_{fc}') \
+                        or out.startswith(f'CMakeFiles/{t}_ref.dir/') \
+                        or out.startswith(f'CMakeFiles/f2c_{t}_{fc}.dir/'):
+                    fail.setdefault(t, runner.FORTRAN_BUILD_FAIL)
     return fail
 
 

@@ -1159,6 +1159,21 @@ public:
         return _resize_impl(dims, Rank);
     }
 
+    // ── ALLOCATE(CHARACTER(LEN=<n>) :: A(m)) — set every element's length ──
+    // A deferred-length CHARACTER array is allocated with an element length
+    // (``allocate(character(len=3) :: vec(2))``); the generated code lowers
+    // that to ``vec.resize(2); vec.resize_each(3);``.  ``resize`` sizes the
+    // storage, ``resize_each`` applies the run-time length to each element
+    // (the element type provides ``resize(n)``, e.g. ``f2c::fstring_dyn``).
+    // Mirrors ``arr<T,N>::resize_each`` for the ABI descriptor form, whose
+    // element storage is the descriptor's own (``base()``) and whose element
+    // count is ``size()``.  The template body is instantiated only where
+    // called, so arithmetic element types are unaffected.
+    void resize_each(size_t n) {
+        T* p = base();
+        for (ptrdiff_t i = 0, c = size(); i < c; ++i) p[i].resize(n);
+    }
+
     // ── ALLOCATE(v(lo:hi)) — set one dimension's lower bound ────────
     // ``resize`` sizes the storage and leaves every lower bound at 1;
     // generated code lowers an explicit non-unity bound to

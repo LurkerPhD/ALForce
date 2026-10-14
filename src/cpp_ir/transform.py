@@ -135,6 +135,42 @@ def bind_module_aliases(stmts: List[CppStatement],
         _visit(s)
     return stmts
 
+def as_string_literal(expr: CppExpression) -> Optional[CppStringLiteral]:
+    """*expr* viewed as a C++ string literal, or ``None`` when it is not one.
+
+    This IR spells a C++ string literal two ways, and the folder has to know
+    both — its whole job is to keep invalid ``const char* + const char*`` out
+    of the generated C++, which it can only do for literals it recognises:
+
+    * ``CppStringLiteral`` — what a CHARACTER literal lowered from Fortran
+      source becomes (``_lower_char_literal``);
+    * a generic ``CppLiteral`` whose value is the quoted literal text, which
+      is how an inlined USE-imported CHARACTER PARAMETER arrives
+      (``external_module_var_ref`` hands over the constant renderer's text).
+      ``CppLiteral`` is documented as "A literal value (number, string,
+      etc.)", so a quoted value IS its string case.
+
+    The second spelling carries no type tag that can be trusted for this
+    question: ``lit_type`` labels the INITIALIZER, so it is empty on a
+    constant whose value was folded from a constant expression
+    (``character(len=*), parameter :: pair = 'a'//'b'``).  The rendering is
+    what decides — a double-quoted C++ literal is a string literal whatever
+    produced it.  A single-quoted value is a C++ character constant (a
+    different type), and is not one.
+
+    The returned node is the same literal in the canonical spelling; it is a
+    view, so callers that need the original node must keep their own
+    reference.
+    """
+    if isinstance(expr, CppStringLiteral):
+        return expr
+    if (isinstance(expr, CppLiteral)
+            and len(expr.value) >= 2
+            and expr.value.startswith('"') and expr.value.endswith('"')):
+        return CppStringLiteral(value=expr.value)
+    return None
+
+
 def constant_fold_string_concat(
     left: CppExpression, right: CppExpression, op: str
 ) -> Optional[CppExpression]:
@@ -145,7 +181,11 @@ def constant_fold_string_concat(
 
     When folding is not possible (not both literals), wraps string
     literals in ``std::string(...)`` so mixed-type concatenation
-    (e.g. ``const char* + fstring<N>``) resolves via overloads.
+    (e.g. ``const char* + fstring<N>``) resolves via overloads.  "Is this
+    operand a string literal?" is answered by ``as_string_literal``, the one
+    place that knows both node spellings — a literal that this folder does
+    not recognise is emitted as a bare operand, and two of those side by side
+    do not compile.
 
     Returns ``None`` if the operation is not string concatenation,
     allowing the caller to fall through to normal binary op lowering.  The
@@ -156,20 +196,23 @@ def constant_fold_string_concat(
     if op != "//":
         return None
 
-    if isinstance(left, CppStringLiteral) and isinstance(right, CppStringLiteral):
+    l_lit = as_string_literal(left)
+    r_lit = as_string_literal(right)
+
+    if l_lit is not None and r_lit is not None:
         # The operands' text is already C-escaped; take each interior with the
         # delimiter-positional accessor, so an escaped quote at the end of
         # either operand survives (`strip('"')` would eat it and the closing
         # delimiter with it).
-        l_val = left.interior()
-        r_val = right.interior()
+        l_val = l_lit.interior()
+        r_val = r_lit.interior()
         return CppStringLiteral(value=f'"{l_val}{r_val}"')
 
     wrapped_left: CppExpression = left
     wrapped_right: CppExpression = right
-    if isinstance(left, CppStringLiteral):
+    if l_lit is not None:
         wrapped_left = CppFunctionCall(name="std::string", args=[left])
-    if isinstance(right, CppStringLiteral):
+    if r_lit is not None:
         wrapped_right = CppFunctionCall(name="std::string", args=[right])
 
     if wrapped_left is not left or wrapped_right is not right:

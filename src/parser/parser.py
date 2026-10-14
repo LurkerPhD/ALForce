@@ -6612,6 +6612,14 @@ class FortranParser(_ExprMixin):
         elif isinstance(expr, FunctionCall):
             return {"__type__": "FunctionCall", "name": expr.name,
                     "args": [self._io_expr_to_dict(a) if isinstance(a, (Identifier, ArrayRef, Literal, BinaryOp, UnaryOp, FunctionCall)) else a for a in expr.args]}
+        elif isinstance(expr, MemberAccess):
+            # A derived-type component designator (``x%filesize``) used as an
+            # I/O specifier value.  Kept as a member-access node so lowering
+            # emits ``x.filesize`` — dropping to the bare target name silently
+            # asks the wrong object (round: SIZE=x%filesize emitted size(x)).
+            return {"__type__": "MemberAccess",
+                    "target": self._io_expr_to_dict(expr.target),
+                    "member": expr.member}
         return str(expr)
 
     def _parse_io_specifier_value(self, io: IoStatement, spec: str) -> None:
@@ -6728,12 +6736,14 @@ class FortranParser(_ExprMixin):
             saved_pos = self.pos
             name_token = self.advance()
             val = name_token.value.lower()
-            # Check if identifier is followed by '(' → array subscript or
-            # function call.  Parse as a full expression to preserve the
-            # subscript (mirrors _parse_io_specifier_value):
-            # INQUIRE(FILE=FILNAM(I), ...) must keep (I), not fall back to
-            # the bare array name.
-            if self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(":
+            # Check if identifier is followed by '(' (array subscript / call)
+            # or '%' (derived-type component): parse as a full expression to
+            # keep the designator.  INQUIRE(FILE=FILNAM(I), ...) must keep
+            # (I), and INQUIRE(SIZE=x%filesize, ...) must keep %filesize —
+            # falling back to the bare name drops either one.
+            _nxt = self.peek()
+            if (_nxt.kind == TokenKind.DELIMITER
+                    and _nxt.value in ("(", "%")):
                 self.pos = saved_pos
                 expr = self.parse_expression()
                 val = self._io_expr_to_dict(expr)

@@ -1093,7 +1093,11 @@ class FortranASTToHIRPass(Pass):
         raw_iostat_var = node.get("iostat_var", "")
         iostat_var = self._convert_expr(raw_iostat_var) \
             if isinstance(raw_iostat_var, dict) else raw_iostat_var
-        return HirIoStmt(
+        # INQUIRE value specifiers are assigned after construction (not
+        # splatted, so the kwargs stay type-checkable): an expression-dict
+        # value becomes HIR so lowering renders the full designator
+        # (``x%filesize``); a bare name stays a string.
+        stmt = HirIoStmt(
             io_type=node.get("io_type", ""),
             unit=raw_unit,
             fmt=str(node.get("fmt", "")),
@@ -1123,7 +1127,6 @@ class FortranASTToHIRPass(Pass):
             blank=blank,
             blank_expr=blank_expr,
             pos=node.get("pos"),
-            **_io_inquire_specs(node),
             err_label=node.get("err_label", 0),
             end_label=node.get("end_label", 0),
             iostat_var=iostat_var,
@@ -1133,6 +1136,11 @@ class FortranASTToHIRPass(Pass):
             namelist_vars=node.get("namelist_vars", []) or [],
             label=label,
         )
+        for _k, _v in _io_inquire_specs(node).items():
+            if isinstance(_v, dict):
+                _v = self._convert_expr(_v)
+            setattr(stmt, _k, _v)
+        return stmt
 
     def _resolve_io_internal_file(self, node: Dict[str, Any], raw_unit: Any,
                                   internal_file: Any) -> Optional[HirExpr]:
@@ -2644,7 +2652,13 @@ class FortranASTToHIRPass(Pass):
 
 
 def _io_inquire_specs(node: dict) -> dict:
-    """Extract INQUIRE specifier variable names from an I/O node."""
+    """Extract INQUIRE specifier values from an I/O node.
+
+    A value the parser kept as an expression DICT (an array element, a
+    function call, or a derived-type component designator like
+    ``x%filesize``) is left as a dict here; the statement builder converts it
+    to HIR (it has the pass's ``_convert_expr``).  A bare name stays a string.
+    """
     return {
         "exist_var": node.get("exist_var"),
         "opened_var": node.get("opened_var"),

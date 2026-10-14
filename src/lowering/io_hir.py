@@ -983,14 +983,23 @@ def _lower_inquire(stmt: HirIoStmt, unit: str,
                    ctx: LowerContext) -> List[CppStatement]:
     """Lower INQUIRE to CppInquireStmt with all specifiers."""
     def _var_name(val: Any) -> str:
-        """Extract a variable name from a dict or HirExpr."""
+        """Render an INQUIRE value specifier to its C++ text.
+
+        A HIR expression (array element, function call, or a derived-type
+        component designator ``x%filesize``) is lowered with ``lower_expr`` so
+        the full designator survives; a bare name is mapped through the symbol
+        table's ``cpp_name``.  Reading only ``.name`` (the old behaviour)
+        silently dropped the subscript / component and asked the WRONG object.
+        """
         if val is None:
             return ""
+        if not isinstance(val, (dict, str)):
+            # HirExpr (HirVariable / HirMemberAccess / HirArrayRef / ...).
+            e = lower_expr(val, ctx)
+            return e.render() if e is not None else ""
         if isinstance(val, dict):
             return _cpp_var_name(val.get("name", ""), ctx)
-        if hasattr(val, 'name'):
-            return _cpp_var_name(val.name, ctx)
-        return str(val)
+        return _cpp_var_name(val, ctx)
 
     file_expr = None
     file_raw = getattr(stmt, 'file', '') or ''

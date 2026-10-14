@@ -1,0 +1,7 @@
+# mod.f90 must be in the pipeline input: the inlining of a USE-imported
+# CHARACTER PARAMETER only happens for a constant whose declaring module is
+# converted in the same run (an unconverted module would be referenced
+# through its F2C_ABI_MODULE linker symbol instead).  sub.f90 is the consumer
+# whose `//` reaches g++ as `const char [2] + const char [2]`.
+mod.f90
+sub.f90

@@ -11,7 +11,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.lexer.lexer import is_defined_operator, operator_name as operator_interface_name
-from src.hir.bindings import build_struct_bindings, select_type_bound_operator
+from src.hir.bindings import (build_struct_bindings, select_type_bound_generic,
+                              select_type_bound_operator)
 from src.hir.type_identity import cpp_type_identity, literal_cpp_type
 from src.passes.expr_type_resolution import ExprTypeResolutionPass
 from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
@@ -44,6 +45,15 @@ def operator_name(op: str) -> str:
     interface map, so no filter is needed here.
     """
     return operator_interface_name(op)
+
+
+# The generic-spec a DEFINED ASSIGNMENT is declared under (F2018 R453,
+# ``ASSIGNMENT ( = )``, lowercased).  One spelling serves every producer and
+# every reader: ``INTERFACE ASSIGNMENT(=)`` records it (the module-level
+# table's key), a type's ``generic :: assignment(=) => s`` binding carries it
+# (R450 — the parser builds both names from the same spec), and this pass
+# looks each table up by it.
+ASSIGNMENT_GENERIC = "assignment(=)"
 
 
 class OperatorOverloadResolvePass(Pass):
@@ -105,6 +115,14 @@ class OperatorOverloadResolvePass(Pass):
         # vary per call).
         self._ctx = ctx
         self._struct_bindings = struct_bindings
+        # Whether ANY converted type binds the assignment generic (R450).
+        # The type-bound lookup walks every type's binding table, and a plain
+        # assignment is the commonest statement in a corpus, so the answer is
+        # taken ONCE from the same authority the lookup reads
+        # (``build_struct_bindings`` over ctx.struct_defs) — never a second
+        # type view, just its result for one question.
+        self._assignment_bound = any(
+            ASSIGNMENT_GENERIC in table for table in struct_bindings.values())
         if not interface_map and not struct_bindings:
             return PassResult.success(input_data)
 
@@ -290,20 +308,71 @@ class OperatorOverloadResolvePass(Pass):
                             typer: ExprTypeResolutionPass,
                             int_width: int, real_width: int
                             ) -> Optional[HirCall]:
-        key = "assignment(=)"
+        """Rewrite a DEFINED ASSIGNMENT to a call of its specific.
+
+        A defined assignment is declared under the generic-spec
+        ``assignment(=)`` (F2018 R453) and, exactly like a defined operator,
+        by EITHER of two producers: a module-level ``INTERFACE ASSIGNMENT(=)``
+        (``ctx.interface_map``) or a DERIVED TYPE's binding (``generic ::
+        assignment(=) => s``, R450 — the corpus spelling of the json-fortran
+        stem, where ``json_file`` binds it and ``str = f3`` is the reference).
+        The two are ONE construct with ONE answer — "which specific does this
+        reference name?" — so both are consulted HERE, the mirror image of
+        what ``_resolve_binary_op`` already does for a defined operator.
+
+        The operands ARE the actual arguments in both forms: ``str = f3``
+        writes the two objects the specific's dummies receive, in dummy
+        position, so the specific is picked by the operands' TYPES
+        (``select_type_bound_generic`` / ``_match_procedure``).  Both
+        producers are tried, module-level first, because ONE program may hold
+        both (a converted corpus holds a module-level ``assignment(=)`` for
+        one type and a type-bound one for another) and the reference is
+        resolved by whichever names a specific its operands match.  Without
+        the type-bound arm the assignment stayed a raw ``str = f3`` in the
+        C++ — which does not compile, because a Fortran CHARACTER has no
+        assignment from a derived type.
+        """
+        key = ASSIGNMENT_GENERIC
         specific_procs = interface_map.get(key)
-        if not specific_procs:
+        if not specific_procs and not self._assignment_bound:
+            # Neither producer declares it: an intrinsic assignment, and
+            # there is no generic for it to be one of.  The flag is the same
+            # authority (``ctx.struct_defs`` via ``build_struct_bindings``)
+            # read once per run, because a plain assignment is the commonest
+            # statement there is and the type-bound lookup walks every type.
             return None
 
-        tgt_type = self._get_expr_type(stmt.target, typer,
-                                       int_width, real_width)
-        val_type = self._get_expr_type(stmt.value, typer,
-                                       int_width, real_width)
-        if not tgt_type or not val_type:
-            return None
+        tgt_cpp = self._get_expr_cpp_type(stmt.target, typer,
+                                          int_width, real_width)
+        val_cpp = self._get_expr_cpp_type(stmt.value, typer,
+                                          int_width, real_width)
 
-        arg_types = [tgt_type, val_type]
-        matched = self._match_procedure(specific_procs, arg_types, contained_index)
+        matched = None
+        if specific_procs:
+            # A module-level ``INTERFACE ASSIGNMENT(=)`` in scope.  Its
+            # candidates are compared on type IDENTITY (``_match_procedure``
+            # identifies the dummy itself).
+            tgt_type = cpp_type_identity(tgt_cpp)
+            val_type = cpp_type_identity(val_cpp)
+            if tgt_type and val_type:
+                # An operand whose identity is unknown cannot select a
+                # specific — the same rule the type-bound path below
+                # documents — but it does not stop the OTHER producer from
+                # naming one.
+                matched = self._match_procedure(specific_procs,
+                                                [tgt_type, val_type],
+                                                contained_index)
+        if matched is None and self._assignment_bound:
+            # The assignment is a DERIVED TYPE's binding (R450).  ``str = f3``
+            # writes both objects the specific's dummies receive, so the
+            # operands are the actuals and their TYPES pick the specific —
+            # by the rule for a reference that writes its object as an
+            # operand, which is ``select_type_bound_generic``'s.
+            matched = select_type_bound_generic(
+                key, [tgt_cpp, val_cpp],
+                self._struct_bindings,
+                self._ctx.callee_signatures)
+
         if matched is None:
             return None
 

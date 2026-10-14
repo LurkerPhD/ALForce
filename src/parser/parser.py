@@ -1778,6 +1778,35 @@ class FortranParser(_ExprMixin):
             specifics: list = []
             while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
                 tok = self.peek()
+                # A generic-spec written with a PARENTHESISED operator —
+                # ``generic :: assignment(=) => s`` / ``operator(+) => s``
+                # (F2018 R450/R453).  The binding's NAME is the spec, not the
+                # keyword that opens it, and it is the SAME name the
+                # module-level declaration records (``INTERFACE ASSIGNMENT(=)``
+                # → ``_parse_interface_header``) and the layer that resolves a
+                # reference looks up — a reference writes ``str = f``, and the
+                # name ``assignment(=)`` is what that resolves under.  Recording
+                # only the keyword left the type-bound generic unresolvable
+                # (the assignment stayed a raw ``str = f``).
+                nxt = self.tokens[self.pos + 1] \
+                    if self.pos + 1 < len(self.tokens) else None
+                if (tok.kind == TokenKind.KEYWORD
+                        and str(tok.value).upper() in ("OPERATOR", "ASSIGNMENT")
+                        and nxt is not None
+                        and nxt.kind == TokenKind.DELIMITER
+                        and nxt.value == "("):
+                    kind = str(self.advance().value).upper()  # OPERATOR/ASSIGNMENT
+                    self.advance()                            # '('
+                    spec = str(self.advance().value)          # '+', '=', '.in.'
+                    self.match(TokenKind.DELIMITER, ")")
+                    if kind == "ASSIGNMENT":
+                        name = f"assignment({spec.lower()})"
+                    elif self._is_operator_spec_spelling(spec):
+                        from src.lexer.lexer import operator_name
+                        name = operator_name(spec)
+                    else:
+                        name = f"operator({spec.lower()})"
+                    continue
                 if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                     text = str(self.advance().value).lower()
                     if not name:

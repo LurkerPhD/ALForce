@@ -188,6 +188,13 @@ def select_type_bound_operator(op: str,
     binding (F2018 R450) is declared — and ``callee_signatures`` the callee
     authority.
 
+    The generic's name is the operator's own spelling
+    (``src.lexer.lexer.operator_name``) and the rest of the rule — which
+    operand positions are the actuals, and how a specific is picked — is
+    :func:`select_type_bound_generic`'s, shared with the other generic
+    bindings (a defined assignment is the same mechanism under the spec
+    ``assignment(=)``).
+
     ``a .in. b`` and ``a%in(b)`` are the SAME reference to the same binding
     (F2018 R1031/R1033), so the operands ARE the actual arguments and Fortran's
     association rule places them POSITIONALLY: the passed object is the
@@ -208,6 +215,41 @@ def select_type_bound_operator(op: str,
     spelling = operator_name(op)
     if not spelling:
         return None
+    return select_type_bound_generic(spelling, operand_types, struct_bindings,
+                                     callee_signatures)
+
+
+def select_type_bound_generic(generic_name: str,
+                              operand_types: List[Optional[Any]],
+                              struct_bindings: Dict[str, Dict[str, Any]],
+                              callee_signatures: Dict[str, Any]
+                              ) -> Optional[str]:
+    """The procedure a type-bound generic *generic_name* calls for these operands.
+
+    ``generic_name`` is the binding's own name — the generic-spec the source
+    declares it under (``"subtract"`` for ``generic :: subtract => s``,
+    ``"operator(.in.)"`` for a defined operator, ``"assignment(=)"`` for a
+    defined assignment).  ``operand_types`` are the CppTypes of the operands
+    in source order, ``struct_bindings`` is ``build_struct_bindings``'s table
+    and ``callee_signatures`` the callee authority.
+
+    ASSOCIATION: the operands are the reference's actual arguments across ALL
+    the parenthesised-operator / assignment forms (F2018 R1031 ``a .op. b``,
+    R1032 ``a = b``, R450's ``generic :: assignment(=) => s``), so every dummy
+    is matched against its operand POSITIONALLY and nothing is stripped —
+    ``PASS(me)`` names which dummy holds the passed object, and the reference
+    is legal only when that operand's type is the object's (C456).  That is
+    the rule :func:`select_generic_target` documents for the member-access
+    form ``o%g(a)`` differing in exactly one thing: there the object is the
+    access's own target and is not written among the actuals, so its dummy is
+    dropped from the comparison (the member form drops it, this one does not).
+
+    ``None`` when no declared type binds *generic_name*, no specific takes
+    these operands, or an operand's type cannot be named.  A caller must read
+    ``None`` as "cannot resolve", never as "the first one".
+    """
+    if not generic_name:
+        return None
 
     def _accepts(_spec_binding: Any, sig: Dict[str, Any],
                  _kw: Any) -> bool:
@@ -226,7 +268,7 @@ def select_type_bound_operator(op: str,
     named = {cpp_type_identity(t) for t in operand_types}
     tables = list((struct_bindings or {}).items())
     for sname, table in sorted(tables, key=lambda kv: kv[0] not in named):
-        binding = table.get(spelling)
+        binding = table.get(generic_name)
         if binding is None:
             continue
         target = _select_specific(binding, table, callee_signatures, _accepts)

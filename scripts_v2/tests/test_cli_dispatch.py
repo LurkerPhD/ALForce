@@ -16,8 +16,7 @@ spec.loader.exec_module(v2test)
 # Parallelism is deliberately NOT a flag: the runner always uses every
 # logical core, so there is no `jobs` attribute to assert on.
 _RUN_DEFAULTS = dict(names=[], filter='', kind=None, fc=None, i=None,
-                     mode='release', cc='g++', verbose=False,
-                     purge=False)
+                     mode='release', cc='g++', verbose=False)
 
 
 def _install_fakes(monkeypatch):

@@ -7,12 +7,20 @@ lowering can do simple dict lookups.
 
 Populates::
     ctx.callee_signatures  — {name_lower: {"params": [...], "is_entry": bool,
-                               "is_contained": bool, "kind": HirUnitKind}}
+                               "is_contained": bool, "kind": HirUnitKind,
+                               "result_name": str}}
     ctx.entry_names         — Set[str] of all ENTRY point names (subroutines)
+
+``result_name`` is the unit's RESULT-clause name (lowercased), empty when it
+has none.  A consumer that must name the unit's result variable — the
+lowering's ``_ret_`` mapping does, for a result reached through host
+association — cannot recover it from the KEY, because the key is the
+procedure's name: ``function f(x) result(res)`` is registered under ``f``
+while the result variable is ``res``.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Set
+from typing import Any, Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
@@ -54,6 +62,36 @@ class CalleeSignaturePass(Pass):
         """
         return [hp for hp in params if not hp.is_alternate_return]
 
+    @classmethod
+    def _sig_record(cls, params: list, return_type: Any,
+                    result_name: str = "", file_id: str = "",
+                    kind: Any = None, is_entry: bool = False,
+                    is_contained: bool = False,
+                    external_module: bool = False) -> dict:
+        """The ONE shape of a ``callee_signatures`` record.
+
+        Every field a consumer reads is named here, so a new one cannot be
+        added at one registration site and forgotten at another — a failure
+        mode this file has already been fixed for once (a hand-kept record
+        shape in ``_scan_contains`` overwrote the records ``run`` had just
+        registered, dropping ``return_type``).  ``result_name`` is the
+        RESULT-clause name, which is NOT recoverable from the key: the key is
+        the procedure's name (``function f(x) result(res)`` registers under
+        ``f``), and the lowering's ``_ret_`` mapping needs the result's own
+        name to resolve a unit's result variable reached through host
+        association.
+        """
+        return {
+            "params": cls._visible_params(params),
+            "is_entry": is_entry,
+            "is_contained": is_contained,
+            "kind": kind,
+            "file_id": file_id,
+            "return_type": return_type,
+            "result_name": (result_name or "").lower(),
+            "external_module": external_module,
+        }
+
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         callee_signatures: Dict[str, dict] = {}
         entry_names: Set[str] = set()
@@ -62,29 +100,27 @@ class CalleeSignaturePass(Pass):
         for hu in ctx.hir_units:
             # Register the unit itself as a callable
             if hu.name:
-                callee_signatures[hu.name.lower()] = {
-                    "params": self._visible_params(hu.params),
-                    "is_entry": False,
-                    "is_contained": False,
-                    "kind": hu.kind,
-                    "file_id": hu.file_id,
-                    "return_type": hu.return_type,
-                }
+                callee_signatures[hu.name.lower()] = self._sig_record(
+                    hu.params, hu.return_type,
+                    result_name=getattr(hu, 'result_name', ''),
+                    file_id=hu.file_id, kind=hu.kind)
 
             # Register ENTRY points
             for entry in hu.entries:
                 if entry.name:
                     ename = entry.name.lower()
-                    callee_signatures[ename] = {
-                        "params": self._visible_params(entry.params),
-                        "is_entry": True,
-                        "is_contained": False,
-                        "kind": HirUnitKind.SUBROUTINE
+                    # An ENTRY shares the parent unit's result variable, so
+                    # the record carries the PARENT's return_type and
+                    # RESULT-clause name — the entry's own name is not the
+                    # result variable's name.
+                    callee_signatures[ename] = self._sig_record(
+                        entry.params, hu.return_type,
+                        result_name=getattr(hu, 'result_name', ''),
+                        file_id=hu.file_id,
+                        kind=HirUnitKind.SUBROUTINE
                         if hu.kind == HirUnitKind.SUBROUTINE
                         else HirUnitKind.FUNCTION,
-                        "file_id": hu.file_id,
-                        "return_type": hu.return_type,
-                    }
+                        is_entry=True)
                     if hu.kind == HirUnitKind.SUBROUTINE:
                         entry_names.add(ename)
 
@@ -132,20 +168,18 @@ class CalleeSignaturePass(Pass):
         for pname, sig in (ctx.external_module_proc_sigs or {}).items():
             if pname in callee_signatures:
                 continue
-            callee_signatures[pname] = {
-                "params": list(sig.get("params") or []),
-                "is_entry": False,
-                "is_contained": False,
-                "kind": None,
-                "file_id": "",
-                "return_type": sig.get("return_type"),
-                # Not a unit of THIS conversion: no lowered definition exists
-                # in this run, so a consumer asking "is this name defined
-                # here" (ForwardDeclPass's fallback-declaration filter) must
-                # answer no and emit the extern declaration instead.  The
-                # module's own object defines the symbol.
-                "external_module": True,
-            }
+            # Not a unit of THIS conversion: no lowered definition exists in
+            # this run, so a consumer asking "is this name defined here"
+            # (ForwardDeclPass's fallback-declaration filter) must answer no
+            # and emit the extern declaration instead.  The module's own
+            # object defines the symbol.  The native module's own source did
+            # not publish a RESULT-clause name, so that field stays empty —
+            # no result variable of an unconverted unit can be reached by
+            # host association from a unit being lowered here.
+            callee_signatures[pname] = self._sig_record(
+                params=list(sig.get("params") or []),
+                return_type=sig.get("return_type"),
+                external_module=True)
 
     def _check_unit_calls(self, hu: HirUnit, callee_signatures: dict,
                           dc: DiagnosticCollector) -> None:
@@ -207,24 +241,18 @@ class CalleeSignaturePass(Pass):
         """
         for child in getattr(hu, 'contains', []):
             if child.name:
-                callee_signatures[child.name.lower()] = {
-                    "params": self._visible_params(child.params),
-                    "is_entry": False,
-                    "is_contained": True,
-                    "kind": child.kind,
-                    "file_id": getattr(hu, 'file_id', ''),
-                    "return_type": child.return_type,
-                }
+                callee_signatures[child.name.lower()] = self._sig_record(
+                    child.params, child.return_type,
+                    result_name=getattr(child, 'result_name', ''),
+                    file_id=getattr(hu, 'file_id', ''), kind=child.kind,
+                    is_contained=True)
             for entry in child.entries:
                 if entry.name:
                     ename = entry.name.lower()
-                    callee_signatures[ename] = {
-                        "params": self._visible_params(entry.params),
-                        "is_entry": True,
-                        "is_contained": False,
-                        "kind": HirUnitKind.SUBROUTINE,
-                        "file_id": getattr(hu, 'file_id', ''),
-                        "return_type": child.return_type,
-                    }
+                    callee_signatures[ename] = self._sig_record(
+                        entry.params, child.return_type,
+                        result_name=getattr(child, 'result_name', ''),
+                        file_id=getattr(hu, 'file_id', ''),
+                        kind=HirUnitKind.SUBROUTINE, is_entry=True)
                     entry_names.add(ename)
             self._scan_contains(child, callee_signatures, entry_names)

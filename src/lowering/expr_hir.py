@@ -1769,39 +1769,6 @@ def is_array_result_var(name: str, ctx: LowerContext) -> bool:
     return bool(ctx.array_result_var) and name == ctx.array_result_var
 
 
-def _parent_unit_is_function(ctx: LowerContext) -> bool:
-    """True when the current unit's PARENT unit is a FUNCTION.
-
-    ``parent_unit_name`` names the enclosing unit in two unrelated lowering
-    situations, and only one of them gave that name a result variable:
-
-      * an ENTRY body, whose parent is the enclosing FUNCTION / SUBROUTINE
-        (``entry_hir._lower_entry_body``), and
-      * a CONTAINS child, whose parent is its host unit
-        (``lower_to_cppir._lower_contains_lambdas``).
-
-    ``_ret_<parent>_`` exists only when the parent is a FUNCTION —
-    ``entry_hir._entry_implicit_locals`` declares it under exactly that
-    condition (``is_func`` = ``hu.kind == HirUnitKind.FUNCTION``), and a
-    host function's own ``_ret_<host>_`` is the variable a CONTAINS child
-    captures.  A MODULE / PROGRAM / SUBROUTINE parent has none, so the
-    parent clause must not claim its name: a module's dummy may legally
-    carry the module's own name (``subroutine g(reg_mod, out)`` inside
-    ``module reg_mod``), and renaming that dummy to ``_ret_reg_mod_`` emits
-    an identifier no declaration creates.
-
-    The verdict is read from ``callee_signatures`` — the ONE place a unit's
-    ``kind`` and ``return_type`` are registered for every consumer — so this
-    predicate and the ENTRY declaration site cannot disagree.  (That map is
-    keyed by bare name, so two units of one name in different files could
-    answer for each other; that is no worse than the unguarded clause this
-    replaces, which claimed every name equal to the parent's.)
-    """
-    from src.hir.nodes import HirUnitKind
-    info = ctx.callee_signatures.get(ctx.parent_unit_name)
-    return info is not None and info.get("kind") is HirUnitKind.FUNCTION
-
-
 def _is_host_associated(name: str, ctx: LowerContext) -> bool:
     """True when *name* is reached by HOST ASSOCIATION, not declared here.
 
@@ -1819,8 +1786,65 @@ def _is_host_associated(name: str, ctx: LowerContext) -> bool:
     return ctx.global_symbols.lookup_current(name) is None
 
 
+def _host_result_var_name(name: str, ctx: LowerContext) -> Optional[str]:
+    """The host unit's result variable, mapped to the identifier the HOST
+    emitted for it, or None when *name* is not it.
+
+    A CONTAINS child is lowered as a C++ lambda ``[&]``, and a lambda captures
+    what the ENCLOSING scope has — so a reference to the host's result
+    variable must carry the SAME identifier the host's own body used.  That
+    identifier is not the Fortran name: a scalar result is the prologue's
+    ``_ret_<unit>_`` slot, and an ARRAY result is the body-local view named
+    after the result variable (``_apply_array_result_view``).  Two result
+    SHAPES, two C++ names — and this clause used to know only the first, so a
+    reference to an array-valued host result kept the Fortran name and named
+    a declaration no scope creates
+    (gap_contains_host_array_result_var).
+
+    The verdict reads the host's record in ``callee_signatures`` — the ONE
+    place a unit's ``kind``, ``return_type`` and RESULT-clause name are
+    registered for every consumer.  The host's key there is its NAME (the map
+    is name-keyed), which is exactly what ``parent_unit_name`` carries; the
+    result variable's own name is then read from the record rather than
+    assumed, because ``function f(x) result(res)`` registers under ``f``.
+    """
+    if not ctx.parent_unit_name:
+        return None
+    info = ctx.callee_signatures.get(ctx.parent_unit_name)
+    if info is None:
+        return None
+    from src.hir.nodes import HirUnitKind
+    if info.get("kind") is not HirUnitKind.FUNCTION:
+        # An ENTRY or a MODULE / PROGRAM / SUBROUTINE host has no ``_ret_``
+        # slot to capture.  A name equal to such a host's own name is a
+        # legitimate declaration (a module's dummy may carry the module's
+        # name — ``subroutine g(reg_mod, out)`` inside ``module reg_mod``)
+        # and must not be renamed to an identifier no declaration creates.
+        return None
+    # Without a RESULT clause the function's own name IS the result variable
+    # (F2018 15.6.2.4); with one, only the RESULT name denotes it.  Either
+    # way the comparison is against the HOST's names, which is what makes a
+    # child's own same-named dummy a shadow rather than a capture.
+    host_result = info.get("result_name") or ctx.parent_unit_name
+    if name != host_result or not _is_host_associated(name, ctx):
+        return None
+    # Scalar result: the host's ``_ret_<unit>_`` slot.  Array result: the
+    # host's body-local view, whose identifier is the result variable's own
+    # name — and a name that is not declared in the child's scope IS that
+    # view, captured by ``[&]``.
+    if ctx.parent_unit_name in (ctx.array_result_functions or set()):
+        return name
+    return f"_ret_{ctx.parent_unit_name}_"
+
+
 def _ret_var_name(name: str, ctx: LowerContext) -> Optional[str]:
-    """Map a function/ENTRY/RESULT name to its mangled return variable."""
+    """Map a function/ENTRY/RESULT name to its mangled return variable.
+
+    Covers three situations, in order: the CURRENT unit's own result (the
+    unit's name, an ENTRY's name, or its RESULT clause), the HOST's result
+    reached by host association (``_host_result_var_name``), and nothing
+    else.
+    """
     if is_array_result_var(name, ctx):
         # Array-valued result: the name IS the view declaration's identifier;
         # there is no ``_ret_`` slot to rename to.
@@ -1828,10 +1852,9 @@ def _ret_var_name(name: str, ctx: LowerContext) -> Optional[str]:
 
     if name == ctx.unit_name or name in ctx.entry_names:
         return f"_ret_{name}_"
-    if ctx.parent_unit_name and name == ctx.parent_unit_name \
-            and _parent_unit_is_function(ctx) \
-            and _is_host_associated(name, ctx):
-        return f"_ret_{name}_"
+    host_ret = _host_result_var_name(name, ctx)
+    if host_ret is not None:
+        return host_ret
     if ctx.result_name and name == ctx.result_name:
         return f"_ret_{ctx.unit_name}_"
     return None

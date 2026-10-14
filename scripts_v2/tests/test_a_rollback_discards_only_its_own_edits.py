@@ -66,3 +66,47 @@ def test_clean_tree_is_a_no_op():
 def test_a_declaration_naming_nothing_dirty_is_not_a_rollback():
     rollback, foreign = src_rollback_plan(['src/b.py'], ['src/a.py'])
     assert rollback == [] and foreign == ['src/b.py']
+
+
+def _mk_repo(tmp_path):
+    """A one-commit repo with ``src/a.py`` tracked."""
+    import subprocess
+    repo = tmp_path / 'r'
+    (repo / 'src').mkdir(parents=True)
+    (repo / 'src' / 'a.py').write_text('orig\n')
+
+    def run(*a):
+        subprocess.run(['git', *a], cwd=repo, check=True,
+                       capture_output=True)
+    run('init', '-q')
+    run('config', 'user.email', 't@t')
+    run('config', 'user.name', 't')
+    run('add', '-A')
+    run('commit', '-qm', 'init')
+    return repo
+
+
+def test_rollback_clears_a_STAGED_change_too(tmp_path):
+    """A rollback must clear the INDEX, not only the working tree.
+
+    The error-to-test guard rolls back when it sees ``staged['src']`` dirty.
+    Plain ``git checkout -- <paths>`` restores the working tree but leaves the
+    index as it was, so a staged src/ change survives the rollback, the guard
+    sees it again next round, and the loop spins until max_iter (measured
+    2026-10-14).  ``git checkout HEAD -- <paths>`` restores both.
+    """
+    from util.git_utils import git_checkout, git_status
+    repo = _mk_repo(tmp_path)
+    (repo / 'src' / 'a.py').write_text('staged\n')
+    _git(repo, 'add', 'src/a.py')
+    (repo / 'src' / 'a.py').write_text('worktree\n')   # MM: staged + worktree
+
+    git_checkout(repo, ['src/'])
+
+    assert git_status(repo)['all'] == []
+    assert (repo / 'src' / 'a.py').read_text() == 'orig\n'
+
+
+def _git(repo, *a):
+    import subprocess
+    subprocess.run(['git', *a], cwd=repo, check=True, capture_output=True)

@@ -122,8 +122,19 @@ def git_diff_names(cwd: Path | str, paths: list[str] | None = None,
 # ── Reset / restore ──────────────────────────────────────────
 
 def git_checkout(cwd: Path | str, paths: list[str]) -> None:
-    """Discard tracked-file changes under *paths* (``git checkout -- ...``)."""
-    git(cwd, 'checkout', '--', *paths)
+    """Discard ALL changes to *paths* — worktree AND index.
+
+    ``git checkout HEAD -- <paths>`` restores both the index and the working
+    tree to HEAD.  Plain ``git checkout -- <paths>`` restores only the working
+    tree, so a change that was already STAGED survives it — which is what made
+    the error-to-test guard loop forever: a previous tdd ``commit_src`` that
+    failed (blocked by a static pre-commit gate, and ``commit_src`` only warns)
+    left its ``src/`` edits staged; the guard saw ``staged['src']`` dirty,
+    rolled back with ``git checkout -- src/``, the staged entries remained, and
+    the next attempt hit the identical verdict until ``max_iter`` was spent
+    (016-json-fortran, 2026-10-14).  A rollback must clear what it reports.
+    """
+    git(cwd, 'checkout', 'HEAD', '--', *paths)
 
 
 def git_reset_soft(cwd: Path | str, rev: str) -> None:

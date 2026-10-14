@@ -537,9 +537,31 @@ class TypeDeclPass(Pass):
                                 bind_c_names: Dict[str, str],
                                 bind_c_params: Dict[str, list],
                                 bind_c_results: Dict[str, str]) -> None:
-        """Scan a HIR unit for InterfaceBlock statements."""
+        """Scan a HIR unit for InterfaceBlock statements.
+
+        A block whose source line this file's build does not compile declares
+        nothing of the program being built: it is inside a conditional
+        ``#ifdef`` branch the build's own macro state excludes, so its
+        specifics are not in scope and its generic name is not the language's.
+        Registering it anyway is what made the analysis resolve a name the
+        build never had — ``json_string_utilities.F90``'s ``interface
+        operator(//)`` sits under ``#ifdef USE_UCS4`` while 016's build carries
+        only ``-DINT32 -DREAL64``, and the leaked binding turned every
+        same-kind ``//`` in the module into a call of the specific
+        ``ucs4_join_default``, i.e. a call of itself (unbounded recursion at
+        run time).  The rule is the one the other per-name readers already
+        apply (``module_use_pass``, ``symbol_collector``, ``kind_resolution``,
+        ``generic_interface_resolve`` and this pass's own variable path): ask
+        ``branch_scope.is_compiled`` before reading a declaration.  The
+        emitted C++ still keeps every branch verbatim — the branch cut there
+        belongs to the C++ compiler; only the ANALYSIS is told which one this
+        build compiles.
+        """
+        from src.hir import branch_scope
         for stmt in hu.body:
             if not isinstance(stmt, HirInterfaceBlock):
+                continue
+            if not branch_scope.is_compiled(stmt):
                 continue
             for proc, cname in (stmt.bind_c_names or {}).items():
                 bind_c_names[proc] = cname

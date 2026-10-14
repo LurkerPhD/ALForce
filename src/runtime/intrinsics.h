@@ -1214,6 +1214,15 @@ inline f2c_l4 ieee_is_nan(T x) {
     return f2c_l4(std::isnan(x) ? F2C_LOGICAL_TRUE_4 : 0);
 }
 
+// IEEE_IS_FINITE(X) — F2018 16.11.8: true iff X is finite, i.e. neither
+// infinite nor NaN.  Deliberately the same shape as IEEE_IS_NAN directly
+// above (a template over the argument's type, DEFAULT LOGICAL result), since
+// the standard gives the two the same signature and the same module.
+template<typename T>
+inline f2c_l4 ieee_is_finite(T x) {
+    return f2c_l4(std::isfinite(x) ? F2C_LOGICAL_TRUE_4 : 0);
+}
+
 // ── IEEE_SUPPORT_* — does the processor support the feature ───
 //
 // `IEEE_SUPPORT_INF(X)` / `IEEE_SUPPORT_NAN(X)` are INQUIRY procedures of

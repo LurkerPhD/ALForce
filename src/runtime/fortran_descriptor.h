@@ -1941,4 +1941,78 @@ inline T* result_data(void* p) {
 template <typename T, int Rank>
 struct is_abi_descriptor<fortran_array<T, Rank>> : std::true_type {};
 
+// ── MOVE_ALLOC(FROM, TO) — F2018 16.9.137 ─────────────────────────
+// An intrinsic SUBROUTINE that transfers FROM's allocation to TO.  The
+// standard's three observable effects are exactly the three statements
+// below:
+//
+//   1. TO is deallocated first if it is allocated, then takes FROM's value
+//      and its allocation (bounds and type parameters preserved) — which is
+//      what intrinsic assignment to an ALLOCATABLE does (F2018 10.2.1.3:
+//      an allocated target's storage is replaced, an unallocated one's is
+//      created).  Delegating to ``operator=`` rather than re-implementing
+//      the transfer keeps the one authority for allocatable assignment,
+//      and it is what lets a single helper serve every allocatable this
+//      runtime models — an ABI ``fortran_array``, a ``fortran_char``, a
+//      ``f2c_ptr_array``, a ``scalar_ptr``.
+//   2. FROM becomes unallocated (``deallocate`` on each of those types).
+//   3. MOVE_ALLOC(FROM, TO) with FROM unallocated leaves FROM unallocated
+//      and deallocates TO.  That case needs the explicit branch: the
+//      assignment would not distinguish "empty" from "zero-length", and a
+//      zero-length CHARACTER descriptor reports ALLOCATED() true.
+//
+// The arguments are the objects themselves (by reference), not their
+// storage: the two templates are deduced against different types on
+// purpose — a LOCAL allocatable of a derived-type element is an owning
+// ``arr`` while an ALLOCATABLE dummy is an ABI ``fortran_array``, and
+// MOVE_ALLOC transfers between them.
+//
+// Both ``allocated`` and the assignment operators are dependent, so this
+// definition needs neither type complete: they are resolved by ADL at the
+// point of instantiation, in the generated translation unit, where
+// fortran_string.h (``fortran_char``) has already been included.
+template<typename F, typename T>
+inline void move_alloc(F& from, T& to) {
+    if (!allocated(from)) {
+        to.deallocate();
+        return;
+    }
+    to = from;
+    from.deallocate();
+}
+
+// MOVE_ALLOC into an owning ``f2c::arr`` — the ONE target whose assignment
+// above does not transfer the bounds.
+//
+// ``arr``'s array-OPERAND assignment is deliberately IN-PLACE (min-capacity):
+// it is also the fixed-shape whole-array assignment (``a(1:3) = b``), where
+// keeping the target's own shape is the whole point.  MOVE_ALLOC is the
+// opposite statement — TO must take FROM's allocation AND its bounds
+// (F2018 16.9.137) — so delegating to that overload kept the target's old
+// extent (measured: ``size(loc)`` printed 0 where gfortran prints 4, then a
+// double free, for ``CALL MOVE_ALLOC(dummy_descriptor, local_owning_array)``).
+//
+// Assigning through the source's own array VIEW reaches ``arr``'s
+// shape-taking assignment instead: ``arr::operator=(const arr&)`` copies the
+// extents and lower bounds with the elements, and it is selected because
+// ``to_arr()`` yields exactly the ``arr<T, N>`` type.  For a source that is
+// itself an ``arr`` this is the identity (``arr::to_arr()`` returns itself),
+// so no copy is added on that path; a descriptor source is materialized once,
+// which is what the descriptor's own ``to_arr()`` is for.
+//
+// The overload is more specialized than the generic one above and is chosen
+// for an ``arr`` target by partial ordering.  A ``fortran_array`` target is a
+// different class template (array_dispatch maps the ``abi`` spec to it), so
+// it keeps the generic transfer — which is correct there, since a descriptor
+// reallocates to the source's shape in ``_realloc_like``.
+template<typename F, typename T, int N>
+inline void move_alloc(F& from, arr<T, N>& to) {
+    if (!allocated(from)) {
+        to.deallocate();
+        return;
+    }
+    to = from.to_arr();
+    from.deallocate();
+}
+
 } // namespace f2c

@@ -43,6 +43,33 @@ constexpr f2c_i4 error_unit  = 0;
 constexpr f2c_i4 output_unit = 6;
 constexpr f2c_i4 input_unit  = 5;
 
+// ISO_FORTRAN_ENV IOSTAT codes (F2018 12.11.5): the values a processor
+// reports for end-of-file / end-of-record.  Same authority statement as the
+// units above — the transpiler emits the VALUE at the use site (src/
+// intrinsics.py INTRINSIC_MODULE_CONSTANT_VALUES), and this is the single
+// producer-side spelling of it.  The READ paths below assign ``iostat_end``
+// rather than a bare ``-1``, and IS_IOSTAT_END / IS_IOSTAT_EOR compare
+// against these same names, so a program's ``ios == iostat_end`` and
+// ``is_iostat_end(ios)`` cannot drift apart.
+constexpr f2c_i4 iostat_end = -1;
+constexpr f2c_i4 iostat_eor = -2;
+
+// IS_IOSTAT_END(I) / IS_IOSTAT_EOR(I) — F2018 16.9.98/99: true iff the
+// argument IS the processor's end-of-file / end-of-record IOSTAT value.
+// Both take INTEGER of any kind and return a DEFAULT LOGICAL, so they are
+// templates like the IEEE predicates in intrinsics.h.  They live here rather
+// than in intrinsics.h because the IOSTAT values they answer about are
+// produced here — the two must be read together.
+template<typename T>
+inline f2c_l4 is_iostat_end(T i) {
+    return f2c_l4(i == static_cast<T>(iostat_end) ? F2C_LOGICAL_TRUE_4 : 0);
+}
+
+template<typename T>
+inline f2c_l4 is_iostat_eor(T i) {
+    return f2c_l4(i == static_cast<T>(iostat_eor) ? F2C_LOGICAL_TRUE_4 : 0);
+}
+
 // Forward declarations needed by this header
 template<typename Func> struct implied_do;
 
@@ -1580,7 +1607,7 @@ struct read_builder {
             _record_len = (int)_got;
             if (_got == 0) {
                 end_of_file = feof(fp) != 0;
-                if (end_of_file) iostat_ptr.assign(-1);
+                if (end_of_file) iostat_ptr.assign(iostat_end);
                 else {
                     read_error = true;
                     iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
@@ -1592,14 +1619,14 @@ struct read_builder {
             _record_len = _read_sequential_record();
             if (_record_len == 0 && end_of_file) {
                 end_of_file = true;
-                iostat_ptr.assign(-1);
+                iostat_ptr.assign(iostat_end);
                 return false;
             }
         } else {
             _record_len = _read_sequential_record();
             if (_record_len == 0 && (feof(fp) || end_of_file)) {
                 end_of_file = true;
-                iostat_ptr.assign(-1);
+                iostat_ptr.assign(iostat_end);
                 return false;
             }
             if (ferror(fp)) {
@@ -1935,7 +1962,7 @@ struct read_builder {
                     if (_got == 0) {
                         end_of_file = feof(fp) != 0;
                         if (end_of_file) {
-                            iostat_ptr.assign(-1);
+                            iostat_ptr.assign(iostat_end);
                         } else {
                             read_error = true;
                         }
@@ -1947,7 +1974,7 @@ struct read_builder {
                     if (_record_len == 0 && end_of_file) {
                         // EOF: set end_of_file for was_eof() check
                         end_of_file = true;
-                        iostat_ptr.assign(-1);
+                        iostat_ptr.assign(iostat_end);
                         return *this;
                     }
                 } else {
@@ -1955,7 +1982,7 @@ struct read_builder {
                     if (_record_len == 0 && (feof(fp) || end_of_file)) {
                         // EOF or error: set end_of_file for was_eof() check
                         end_of_file = true;
-                        iostat_ptr.assign(-1);
+                        iostat_ptr.assign(iostat_end);
                         return *this;
                     }
                     if (ferror(fp)) {
@@ -2458,7 +2485,7 @@ struct read_builder {
             else if (n == 0 && !got_token) {
                 if (feof(fp)) {
                     end_of_file = true;
-                    iostat_ptr.assign(-1);
+                    iostat_ptr.assign(iostat_end);
                 } else if (ferror(fp)) {
                     read_error = true;
                     iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
@@ -2498,9 +2525,9 @@ struct read_builder {
                 // requested past the buffer end.
 #if defined(F2C_COMPILER_GFORTRAN)
                 if (!read_error) iostat_ptr.assign(0);
-                else iostat_ptr.assign(-1);
+                else iostat_ptr.assign(iostat_end);
 #else
-                iostat_ptr.assign(-1);
+                iostat_ptr.assign(iostat_end);
 #endif
             } else {
                 iostat_ptr.assign(0);
@@ -2672,7 +2699,7 @@ struct read_builder {
                     iostat_ptr.assign(0);
                 } else
 #endif
-                iostat_ptr.assign(-1);
+                iostat_ptr.assign(iostat_end);
                 // No handler at all — no END=, no ERR=, no IOSTAT= — means
                 // Fortran's own behaviour applies: a READ that runs out of
                 // input TERMINATES the program.  gfortran prints

@@ -450,6 +450,29 @@ FORTRAN_INTRINSIC_TO_C = {
     # ── IEEE_ARITHMETIC intrinsic-module procedures (USE, INTRINSIC :: ...) ──
     "IEEE_VALUE":  "f2c::ieee_value",
     "IEEE_IS_NAN": "f2c::ieee_is_nan",
+    # IEEE_IS_FINITE(X) — F2018 16.11.8: true iff X is finite.  The exact
+    # counterpart of IEEE_IS_NAN above (same module, same result type), and
+    # missing from this table for the same reason it was: without an entry the
+    # call fell through to the external-procedure path and emitted
+    # `ieee_is_finite_`, a symbol that exists nowhere — visible IN THE SAME
+    # SOURCE LINE as `ieee_is_nan`, which lowered correctly
+    # (016-json-fortran SRC/json_string_utilities.cpp).
+    "IEEE_IS_FINITE": "f2c::ieee_is_finite",
+    # ISO_FORTRAN_ENV I/O-status inquiries (F2018 16.9.98/99): true iff the
+    # argument IS the processor's end-of-file / end-of-record IOSTAT value.
+    # The two values are ISO_FORTRAN_ENV's IOSTAT_END / IOSTAT_EOR, whose
+    # single source on the C++ side is the runtime (io.h).
+    "IS_IOSTAT_END": "f2c::is_iostat_end",
+    "IS_IOSTAT_EOR": "f2c::is_iostat_eor",
+    # MOVE_ALLOC(FROM, TO) — F2018 16.9.137, the intrinsic SUBROUTINE that
+    # transfers FROM's allocation (and its bounds/type) to TO, deallocating
+    # TO first if it is allocated and leaving FROM unallocated.  A subroutine
+    # arrives through CALL, so the statement side routes it through
+    # BUILTIN_ARG_STRATEGY below ("passthrough" hands the runtime the two
+    # allocatable OBJECTS by reference).  Without the entry the call took the
+    # generic external path, which passed storage instead of the objects and
+    # emitted `move_alloc_`, a symbol that exists nowhere.
+    "MOVE_ALLOC": "f2c::move_alloc",
     # IEEE_SUPPORT_INF/NAN are INQUIRY procedures: they ask whether the
     # processor supports that class of value.  Every target alforce emits
     # for does, so the runtime answers TRUE — which is also what gfortran
@@ -809,6 +832,13 @@ BUILTIN_ARG_STRATEGY = {
     "second":         "passthrough",
     "getarg":         "passthrough",
     "get_command_argument": "passthrough",
+    # MOVE_ALLOC(FROM, TO): the runtime helper takes the two ALLOCATABLE
+    # objects themselves, by reference — it has to reassign TO and leave FROM
+    # unallocated.  Every other strategy here (deref_array's ``.base()``,
+    # deref_string's ``(data, len)`` pair) passes STORAGE, which is what the
+    # generic external-call path did to MOVE_ALLOC and why the emitted
+    # ``move_alloc_`` call could not even have the right shape.
+    "move_alloc":     "passthrough",
 }
 
 #: C++ names for the SUBROUTINE-form builtins whose Fortran name is not an

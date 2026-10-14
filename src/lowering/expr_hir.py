@@ -27,7 +27,7 @@ from src.cpp_ir.expressions import (
     CppF2CAbiCall, CppArrayRef, CppStringLiteral,
     CppMemberAccess, CppSubstringRef, CppSliceRef, CppSliceRange,
     CppInitializerList, CppParenExpr, CppDataRef, CppAddrOf, CppDeref, CppPtrAdd,
-    CppReinterpretCast, CppFortranArrayRef,
+    CppReinterpretCast, CppFortranArrayRef, CppFunctionPtrCall,
     CppCommaExpr, CppLambdaExpr, CppPtrDeref, CppMethodCall,
     CppTemplateInstantiation, is_one_literal,
     OP_CALL, FLAT,
@@ -303,6 +303,12 @@ class LowerContext:
     # ``interface_map`` (generic name → specifics), which answers a different
     # question and must not stand in for the lowering ABI choice.
     bind_c_interface_names: Dict[str, str] = field(default_factory=dict)
+    # proc_name → [(param, c_value_type, is_value)]: the BIND(C) interface's
+    # parameter declarations.  A non-VALUE dummy crosses the C boundary by
+    # ADDRESS, so the call site needs is_value per actual; the c_value_type
+    # ("char", "void*", "f2c_i4") is the VALUE type the '*' is added to.
+    bind_c_interface_params: Dict[str, Any] = field(default_factory=dict)
+    bind_c_interface_results: Dict[str, str] = field(default_factory=dict)
 
     # ── Per-unit implicit typing map (ImplicitResolverPass output) ──
     implicit_types: Dict[Tuple[str, str], Dict[str, Any]] = field(default_factory=dict)
@@ -6192,6 +6198,64 @@ def _lower_array_ret_call(name: str, args_with_len: list, raw_args: list,
          temp_init))
     return CppVariableRef(name=temp_name)
 
+def _lower_bind_c_call(c_name: str, name: str, raw_args: list,
+                       ctx: LowerContext) -> CppExpression:
+    """Lower a call to a BIND(C) interface procedure.
+
+    The C parameter types come from the interface's own declarations
+    (``bind_c_interface_params``).  For each actual:
+
+    * the C type is the declared type, with a trailing '*' for a non-VALUE
+      dummy (which crosses the C boundary by ADDRESS, F2018 18.3.1) — so a
+      ``type(c_ptr), intent(inout)`` actual is ``&endptr`` (``void**``);
+    * the value is adapted: a value already of the C type passes through (a
+      CHARACTER value's implicit conversion gives ``const char*``), and a
+      non-VALUE scalar takes its address, except a descriptor-like actual
+      (``fortran_char``) whose ``.data()`` IS the pointer the C parameter
+      wants.
+
+    The call is spelled ``(*reinterpret_cast<ret(*)(argtys)>(c_name))(...)``:
+    the cast lets the derived type differ in a way C accepts but C++ does not
+    (``void**`` vs the library's ``char**``) without redeclaring the C symbol
+    (which the system header already declared).
+    """
+    params = (ctx.bind_c_interface_params or {}).get(name, [])
+    ret_ty = (ctx.bind_c_interface_results or {}).get(name) or "void"
+    call_args: List[CppExpression] = []
+    arg_types: List[str] = []
+    for idx, a in enumerate(raw_args):
+        inner = getattr(a, 'expr', a)
+        e = lower_expr(inner, ctx)
+        if e is None:
+            e = CppLiteral(value="0")
+        p = params[idx] if idx < len(params) else None
+        c_val_type = p[1] if p else "void*"
+        is_value = bool(p[2]) if p else False
+        if is_value:
+            arg_types.append(c_val_type)
+            call_args.append(e)
+            continue
+        arg_types.append(f"{c_val_type}*")
+        # Non-VALUE: the C parameter is a POINTER to the declared type.  A
+        # CHARACTER descriptor (fortran_char) is itself a buffer wrapper whose
+        # .data() is the `char*` the parameter wants; everything else is the
+        # object's own address.
+        _val_cat = getattr(inner, 'cpp_type', None)
+        _is_char_desc = (isinstance(_val_cat, CppStringType)
+                         and getattr(_val_cat, 'deferred', False))
+        if _is_char_desc:
+            call_args.append(CppDataRef(inner=e))
+        else:
+            # The C parameter is a pointer to the declared type: a type(c_ptr)
+            # parameter is void** — the ADDRESS of the pointer object, not the
+            # pointer value — and every other non-VALUE dummy takes its
+            # object's own address.
+            call_args.append(CppAddrOf(inner=e))
+    return CppFunctionPtrCall(
+        ptr_name=c_name, return_type=ret_ty,
+        n_args=len(call_args), call_args=call_args, arg_types=arg_types)
+
+
 def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
                      ret_target_name: Optional[str] = None,
                      local_name: str = "") -> CppExpression:
@@ -6214,12 +6278,7 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
     # interposed INTERFACE-declared procedure, not a generic — see there).
     c_name = bind_c_symbol(name, ctx)
     if c_name is not None:
-        bare = []
-        for a in raw_args:
-            inner = getattr(a, 'expr', a)
-            e = lower_expr(inner, ctx)
-            bare.append(e if e is not None else CppLiteral(value="0"))
-        return CppFunctionCall(name=c_name, args=bare)
+        return _lower_bind_c_call(c_name, name, raw_args, ctx)
 
     # Look up callee signature from pre-computed data (CalleeSignaturePass)
     callee_info = ctx.callee_signatures.get(name, {})

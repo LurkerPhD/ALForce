@@ -834,13 +834,9 @@ def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]
     # Same authority as the expression path above — ``bind_c_symbol``.
     c_name = bind_c_symbol(name, ctx)
     if c_name is not None:
-        bare_args = []
-        for a in getattr(stmt, 'args', []):
-            inner = getattr(a, 'expr', a)
-            e = lower_expr(inner, ctx)
-            bare_args.append(e if e is not None else CppLiteral(value="0"))
-        return [CppExprStmt(expr_obj=CppFunctionCall(
-            name=c_name, args=bare_args))]
+        from src.lowering.expr_hir import _lower_bind_c_call
+        return [CppExprStmt(expr_obj=_lower_bind_c_call(
+            c_name, name, getattr(stmt, 'args', []), ctx))]
 
     # ── Special runtime functions ──
     builtin = _lower_builtin_runtime(name, stmt, ctx)

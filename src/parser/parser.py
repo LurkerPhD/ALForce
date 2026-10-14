@@ -2346,19 +2346,30 @@ class FortranParser(_ExprMixin):
         first = toks[0]
         if first.kind != TokenKind.KEYWORD \
                 or first.value.upper() not in (
-                    "INTEGER", "REAL", "CHARACTER", "LOGICAL"):
+                    "INTEGER", "REAL", "CHARACTER", "LOGICAL", "TYPE"):
             return None
         base = first.value.upper()
         i = 1
         kind_val = None
-        # KIND selector: (C_INT) / (4) / *8
+        sel_name = ""   # the identifier inside the parens: a KIND or a TYPE name
+        # KIND selector: (C_INT) / (4) / *8; or a TYPE selector: type(c_ptr)
         if i < len(toks) and toks[i].kind == TokenKind.DELIMITER \
                 and toks[i].value == "(":
             j = i + 1
             if j < len(toks) and toks[j].kind in (
                     TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                sel_name = toks[j].value.lower()
+                # ``KIND=<value>``: the kind's NAME is not ``kind`` but what
+                # follows the '=' (``character(kind=c_char)``).  A bare
+                # ``(c_int)`` / ``type(c_ptr)`` states the name directly.
+                if sel_name == "kind" and j + 2 < len(toks) \
+                        and toks[j + 1].kind == TokenKind.OPERATOR \
+                        and toks[j + 1].value == "=" \
+                        and toks[j + 2].kind in (
+                            TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    sel_name = toks[j + 2].value.lower()
                 from src.intrinsics import intrinsic_module_kind
-                kind_val = intrinsic_module_kind(toks[j].value)
+                kind_val = intrinsic_module_kind(sel_name)
             elif j < len(toks) and toks[j].kind == TokenKind.INTEGER_LIT:
                 try:
                     kind_val = int(toks[j].value)
@@ -2376,12 +2387,20 @@ class FortranParser(_ExprMixin):
                 i += 1
         # attributes between type and '::'
         is_value = False
+        is_const = False
         varname = ""
         while i < len(toks):
             t = toks[i]
             if t.kind == TokenKind.IDENTIFIER \
                     and t.value.upper() == "VALUE":
                 is_value = True
+            elif t.value.upper() == "IN" and not is_const \
+                    and t.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                # ``INTENT(IN)`` abbreviates to ATTR ``IN`` → ``const`` at the
+                # C boundary, so the emitted prototype matches the C
+                # declaration (``strtod(const char*, char**)``) rather than
+                # conflicting with it.
+                is_const = True
             elif t.kind == TokenKind.DELIMITER and t.value == ":" \
                     and i + 1 < len(toks) \
                     and toks[i + 1].kind == TokenKind.DELIMITER \
@@ -2394,15 +2413,38 @@ class FortranParser(_ExprMixin):
             i += 1
         if not varname:
             return None
-        # C++ type name (BIND(C) C-interop byte widths)
-        if base == "INTEGER":
+        # C type of the parameter at the C boundary.  The BIND(C) interface IS
+        # the C declaration (F2018 18.3.1), so every interoperable dummy maps
+        # to a C type here — the parameter type is a POINTER to it (non-VALUE
+        # crosses by address), which is why array-shaped and scalar forms agree.
+        if base == "TYPE":
+            # type(c_ptr) -> void* (an opaque pointer; the C form IS the
+            # pointer, so the parameter type is void* itself).
+            if sel_name == "c_ptr":
+                cpp = "void*"
+            else:
+                return None
+        elif base == "INTEGER":
             cpp = f"f2c_i{kind_val if kind_val else 4}"
         elif base == "REAL":
             cpp = f"f2c_r{kind_val if kind_val else 4}"
         elif base == "LOGICAL":
             cpp = f"f2c_i{kind_val if kind_val else 4}"
-        else:  # CHARACTER — not yet supported for BIND(C) decls
+        elif base == "CHARACTER":
+            # character(kind=c_char) -> C char (an array dummy is a pointer to
+            # its ELEMENT).  This is the VALUE type; the caller adds the '*' a
+            # non-VALUE dummy crosses by.
+            if sel_name in ("c_char", "char"):
+                cpp = "char"
+            else:
+                return None
+        else:
             return None
+        # INTENT(IN) → ``const`` at the C boundary (the pointee is read-only),
+        # so a `character(kind=c_char), intent(in)` emits `const char` — which
+        # is what makes the derived prototype match the C declaration.
+        if is_const and base != "TYPE":
+            cpp = f"const {cpp}"
         return (varname.lower(), cpp, is_value)
 
     def _parse_interface_header(self) -> str:

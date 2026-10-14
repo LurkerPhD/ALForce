@@ -1329,9 +1329,17 @@ class CppFunctionPtrCall(CppExpression):
     # over ``ptr_name`` when set, so the pointer slot keeps its own typed
     # expression instead of being flattened to text by its producer.
     ptr_expr: Optional[CppExpression] = None
+    # Explicit parameter TYPES for the cast signature.  When set, they replace
+    # the all-``void*`` spelling: a BIND(C) call casts the C symbol to the
+    # interface's own signature (``const char*, void**`` for strtod), which is
+    # a real C prototype, not the Fortran void*-ABI form.
+    arg_types: Optional[List[str]] = None
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
-        void_sig = ", ".join(["void*"] * self.n_args) if self.n_args else ""
+        if self.arg_types is not None:
+            void_sig = ", ".join(self.arg_types)
+        else:
+            void_sig = ", ".join(["void*"] * self.n_args) if self.n_args else ""
         rendered = ", ".join(a.render(emit_type) for a in self.call_args)
         if self.ptr_expr is not None:
             ptr = self.ptr_expr.render(emit_type)

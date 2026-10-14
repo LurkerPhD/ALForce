@@ -963,6 +963,8 @@ class LowerToCppIRPass(Pass):
             module_rename_owner=ctx_pass.module_rename_owner or {},
             external_module_use=ctx_pass.external_module_use or {},
             bind_c_interface_names=ctx_pass.bind_c_interface_names or {},
+            bind_c_interface_params=ctx_pass.bind_c_interface_params or {},
+            bind_c_interface_results=ctx_pass.bind_c_results or {},
             own_module_vars=getattr(self, '_own_module_vars', {}) or {},
             implicit_types=ctx_pass.implicit_types or {},
             callee_signatures=ctx_pass.callee_signatures or {},

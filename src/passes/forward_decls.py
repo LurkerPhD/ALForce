@@ -242,8 +242,26 @@ class ForwardDeclPass(Pass):
                     # signature — the call resolves through an external /
                     # system declaration (e.g. C time(3) from <ctime>).
                     continue
-                arg_tys = [p[1] for p in params]
+                # A non-VALUE interoperable dummy crosses the C boundary BY
+                # ADDRESS (F2018 18.3.1), so its C parameter type is a pointer
+                # to the declared type: `integer(c_int) :: n` → `f2c_i4* n`,
+                # `type(c_ptr) :: e` → `void** e`.  A VALUE dummy is the type
+                # itself.  This is the same rule gfortran applies (verified:
+                # `strtod(c_str, &endptr)` for a non-VALUE type(c_ptr)).
+                arg_tys = [p[1] if p[2] else f"{p[1]}*" for p in params]
                 ret_ty = (bind_c_results or {}).get(cname) or "void"
+                # A C-library symbol is declared by the system headers the
+                # runtime includes (<cstdlib>, <string.h>, ...).  Emitting our
+                # own prototype would CONFLICT with that declaration — the
+                # derived type spells an opaque `type(c_ptr)` as `void*`, which
+                # differs from the library's own (`char**` for strtod's
+                # endptr), and a C function cannot be redeclared with a
+                # different signature.  The call site casts the symbol to the
+                # interface's type instead.  The name authority is the curated
+                # C-library list, not a guess.
+                from src.abi.target import CLIB_GLOBAL_FUNCTION_NAMES as _CLIB
+                if bind_c_names[cname] in _CLIB:
+                    continue
                 sig = f"{ret_ty} {bind_c_names[cname]}({', '.join(arg_tys)});"
             else:
                 ret = _resolve_ret(cname, gs.get(cname))

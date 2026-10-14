@@ -196,6 +196,7 @@ CHARACTER_RESULT_INTRINSICS: dict = {
     "ADJUSTR": None,  # f2c::adjstr   — LEN(STRING)
     "CHAR":    1,     # static_cast<char> — LEN=1
     "ACHAR":   1,     # static_cast<char> — LEN=1
+    "NEW_LINE": 1,    # f2c::new_line — LEN=1
     "REPEAT":  None,  # f2c::repeat   — NCOPIES*LEN(STRING)
 }
 
@@ -337,6 +338,10 @@ FORTRAN_INTRINSIC_TO_C = {
     "IACHAR": "f2c::ichar<f2c_i{w}>",
     "CHAR":   "static_cast<char>",
     "ACHAR":  "static_cast<char>",
+    # NEW_LINE(C) — F2018 16.9.142: the record-ending character for the
+    # argument's kind.  Its result is a one-character CHARACTER, so it is also
+    # in ``CHARACTER_RESULT_INTRINSICS`` (LEN=1).
+    "NEW_LINE": "f2c::new_line",
     "REPEAT": "f2c::repeat",
     "LNBLNK": "f2c::lnblnk<f2c_i{w}>",
     "DACOS":  "std::acos",

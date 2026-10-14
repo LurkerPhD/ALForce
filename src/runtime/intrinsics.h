@@ -1240,4 +1240,15 @@ inline f2c_l4 ieee_support_nan(const f2c_r8&)  { return F2C_TRUE4; }
 inline f2c_l4 ieee_support_nan(const f2c_c8&)  { return F2C_TRUE4; }
 inline f2c_l4 ieee_support_nan(const f2c_c16&) { return F2C_TRUE4; }
 
+// NEW_LINE(C) — F2018 16.9.142: the character that ends output records for
+// characters of the argument's kind.  On every platform this transpiler
+// targets (Linux/macOS/Windows console) that is ASCII LF, and gfortran emits
+// '\n' for it (verified: `gfortran -fdump-tree-original` renders
+// `new_line('a')` as the constant 10).  The argument is a length-1 CHARACTER
+// of any kind, which the call site lowers to whatever string form its source
+// used (a `const char*` literal, an `fstring<1>`, ...), so it is taken
+// generically and ignored — the result is the same for every kind here.
+template<typename T>
+inline char new_line(const T&) { return '\n'; }
+
 } // namespace f2c

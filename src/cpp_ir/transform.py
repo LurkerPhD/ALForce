@@ -157,8 +157,12 @@ def constant_fold_string_concat(
         return None
 
     if isinstance(left, CppStringLiteral) and isinstance(right, CppStringLiteral):
-        l_val = left.value.strip('"')
-        r_val = right.value.strip('"')
+        # The operands' text is already C-escaped; take each interior with the
+        # delimiter-positional accessor, so an escaped quote at the end of
+        # either operand survives (`strip('"')` would eat it and the closing
+        # delimiter with it).
+        l_val = left.interior()
+        r_val = right.interior()
         return CppStringLiteral(value=f'"{l_val}{r_val}"')
 
     wrapped_left: CppExpression = left

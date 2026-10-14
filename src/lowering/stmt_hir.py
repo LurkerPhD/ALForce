@@ -685,9 +685,18 @@ def _char_literal_single_quote(stmt: HirAssignment, val: CppExpression, ctx: Low
     sym = ctx.global_symbols.get(raw_name)
     if sym and is_char_cpp_type(sym.cpp_type):
         if isinstance(val, CppStringLiteral):
-            raw = val.value.strip('"')
-            if len(raw) == 1:
-                return CppLiteral(value=f"'{raw}'", lit_type="CHAR")
+            # The interior is taken POSITIONALLY (``interior()``) — a
+            # ``strip('"')`` would eat an escaped quote and the closing
+            # delimiter with it.  It arrives C-escaped, so a single CHARACTER
+            # is one character (possibly an escape sequence) of the interior,
+            # and the C++ character constant needs the apostrophe escaped.
+            interior = val.interior()
+            if len(interior) == 1:
+                if interior == "'":
+                    interior = "\\'"
+            elif interior not in ("\\\"", "\\\\"):
+                return val
+            return CppLiteral(value=f"'{interior}'", lit_type="CHAR")
     return val
 
 

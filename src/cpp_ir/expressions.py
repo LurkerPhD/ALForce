@@ -481,6 +481,21 @@ class CppStringLiteral(CppExpression):
     """A C++ string literal with quoted value."""
     value: str = ""
 
+    def interior(self) -> str:
+        """The literal's content: ``value`` without its surrounding quotes.
+
+        The delimiters are removed POSITIONALLY — exactly one leading and one
+        trailing ``"`` — never with ``str.strip('"')``.  ``value`` is already
+        C-escaped, so a literal whose content ends with an escaped quote
+        (``"...\\""``) would have that escaped quote eaten by a character-class
+        strip, losing the real closing delimiter and leaving a "stray '\\'"
+        unterminated literal.
+        """
+        v = self.value
+        if len(v) >= 2 and v.startswith('"') and v.endswith('"'):
+            return v[1:-1]
+        return v
+
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
         return self.value
 

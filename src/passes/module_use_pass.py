@@ -77,6 +77,7 @@ class ModuleUsePass(Pass):
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols"}
     produces: Set[str] = {"module_vars", "module_use_map", "module_proc_map",
+                          "module_proc_members",
                           "module_rename_map", "module_rename_owner",
                           "module_visibility", "global_symbols",
                           "external_module_use", "external_struct_defs",
@@ -294,6 +295,14 @@ class ModuleUsePass(Pass):
         module_proc_map = self._build_module_proc_map(h_units)
         module_proc_map.update(external_module_procs or {})
         ctx.module_proc_map = module_proc_map
+        # The same facts in a SEPARATE, non-flattening shape: module → its own
+        # procedure names.  ``module_proc_map`` above keys on the bare name, so
+        # it holds exactly ONE owner per name and a caller inside the OTHER
+        # module of a same-named pair must not read it.  The companion map is
+        # what lets ``module_proc_owner`` ask the calling unit's OWN module
+        # whether it declares the name — the fact the flat map cannot represent
+        # (016-json-fortran jf_test_44/45 callback).
+        ctx.module_proc_members = self._build_module_proc_members(h_units)
 
         # The native-module half of the CALLEE authority, handed to
         # ``CalleeSignaturePass`` — the pass that OWNS ``callee_signatures``
@@ -471,6 +480,24 @@ class ModuleUsePass(Pass):
                 if child.name:
                     module_proc_map[child.name.lower()] = mname
         return module_proc_map
+
+    @staticmethod
+    def _build_module_proc_members(h_units: List[HirUnit]) -> Dict[str, Set[str]]:
+        """Build module → set of its CONTAINS procedure names.
+
+        The non-flattening companion of ``_build_module_proc_map``: two modules
+        may each declare a procedure of the same name, and the flat map keeps
+        only one of them.  This keeps both, so a caller can be answered about
+        its OWN module.
+        """
+        members: Dict[str, Set[str]] = {}
+        for hu in h_units:
+            if hu.kind != HirUnitKind.MODULE:
+                continue
+            names = {child.name.lower() for child in hu.contains if child.name}
+            if names:
+                members[hu.name.lower()] = names
+        return members
 
     def _scan_hir_use(self, hu: HirUnit,
                        module_use_map: Dict[Tuple[str, str], List[str]],

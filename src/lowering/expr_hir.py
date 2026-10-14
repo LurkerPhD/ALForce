@@ -264,6 +264,11 @@ class LowerContext:
 
     # ── Module procedure mapping ──
     module_proc_map: Dict[str, str] = field(default_factory=dict)  # proc_name → module_name
+    # module_name → set of its own procedure names.  The non-flattening
+    # companion ``module_proc_map`` needs: it holds ONE owner per bare name, so
+    # a caller inside the OTHER module of a same-named pair must be answered
+    # from its own module's membership instead.
+    module_proc_members: Dict[str, Any] = field(default_factory=dict)
     # (local_alias, original_name) → the module the alias was imported from.
     # ``module_proc_map`` keys on the ORIGINAL name, which two modules may both
     # export; an alias identifies one of them exactly.  See
@@ -790,6 +795,22 @@ def module_proc_owner(name: str, ctx: LowerContext) -> str:
         owner = ctx.module_rename_owner.get((name, orig))
         if owner:
             return owner
+    # 2a. The name is a procedure of the CALLING unit's OWN module.  The flat
+    # ``module_proc_map`` below holds ONE owner per bare name, so when two
+    # modules each declare a procedure of the same name it answers with
+    # whichever was built last — and a call written inside the other module
+    # (a CONTAINS procedure naming its own module's sibling, or such a
+    # procedure passed as an actual) then referenced the wrong module's
+    # symbol.  016-json-fortran's jf_test_44/45 each pass their own
+    # ``callback`` to ``json_get_array``; one module's symbol was used for
+    # both.  The per-module membership is the authority the flat map cannot
+    # represent.  ``parent_unit_name`` is the containing module for a CONTAINS
+    # procedure (the unit whose body is being lowered).
+    _own_mod = (ctx.parent_unit_name or ctx.unit_name or "").lower()
+    if _own_mod:
+        _members = ctx.module_proc_members.get(_own_mod)
+        if _members and name.lower() in _members:
+            return _own_mod
     return ctx.module_proc_map.get(resolve_rename(name, ctx), "")
 
 

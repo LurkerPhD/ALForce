@@ -958,6 +958,7 @@ class LowerToCppIRPass(Pass):
             struct_bindings=_build_struct_bindings(ctx_pass),
             format_labels=fmt_labels,
             module_proc_map=ctx_pass.module_proc_map or {},
+            module_proc_members=ctx_pass.module_proc_members or {},
             module_rename_map=ctx_pass.module_rename_map or {},
             module_rename_owner=ctx_pass.module_rename_owner or {},
             external_module_use=ctx_pass.external_module_use or {},

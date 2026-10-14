@@ -280,6 +280,11 @@ class PassContext:
     # Annotating the real shape lets ``.get((fid, unit), [])`` type-check.
     module_use_map: Dict[Tuple[str, str], List[str]] = field(default_factory=dict)
     module_proc_map: Dict[str, str] = field(default_factory=dict)  # proc_name_lower → module_name_lower
+    # module_name_lower → the set of its own CONTAINS procedure names.  The
+    # non-flattening companion of ``module_proc_map`` (which keeps one owner
+    # per bare name): lets a caller be told whether its OWN module declares a
+    # name two modules both export.
+    module_proc_members: Dict[str, Set[str]] = field(default_factory=dict)
     module_rename_map: Dict[Tuple[str, str], Dict[str, str]] = field(default_factory=dict)  # (file_id, unit) → {local: original}
     # (local_alias, original_name) → the module the alias was imported from.
     # ``module_proc_map`` keys on the ORIGINAL name, which two modules may both

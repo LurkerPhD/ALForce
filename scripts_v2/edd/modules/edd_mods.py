@@ -149,7 +149,6 @@ def edd_git_critical(ctx) -> str:
 @register
 def edd_prepare(ctx) -> str:
     ctx.clean_log_dir()
-    ctx.purge_build_test_dirs()
     return NEXT
 
 

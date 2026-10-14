@@ -439,7 +439,6 @@ Fortran/C++ 可执行缺失或运行期错也 `exit(1)`（`:306`、`:313-319`、
 | `--kind KIND` | 只跑某 kind（`e2e_single/e2e_multi/custom/codegen_check/unit/runtime/e2e_gen`，取自 `runner.ALL_KINDS`）；空选择直接返回 0（`:168-174`） | `None` |
 | `--fc FC` | Fortran 编译器 | `None`=两个 |
 | `-i {4,8}` | 整数宽度（连带 REAL8/DP8，见 §5） | `None`=两个 |
-| `--purge` | 清空 `build_test_v2_*`（**原子**：先改名再删，见 §10.3） | 关 |
 | `--mode/-m {debug,release,d,r}` | 构建类型 | `release` |
 | `--cc CC` | C++ 编译器 | `g++` |
 | `-v/--verbose` | 每测试一行进度（含配置标签） | 关 |
@@ -457,13 +456,14 @@ Fortran/C++ 可执行缺失或运行期错也 `exit(1)`（`:306`、`:313-319`、
 1. **校验 `todo_v2.yml`**：解析失败即 `ERROR` 并 **返回 1，拒绝覆盖**——
    损坏的表绝不能被空表重建（会丢人类维护的条目）。
 2. **解析测试集**（names / `--filter` / `--kind`）。
-3. **`purge_build_dirs(force=args.purge)`**：**只在 `--purge` 时**删。
-   删除是**原子**的——先 `os.rename` 成 `build_test_v2_*.purging-<pid>`，再删该改名树；
-   rename 是单系统调用，规范名要么完整、要么消失，绝不留半截目录。改名残留**每次 run 开头**扫掉。
-   > **历史**：这里曾有一层**条件** purge（测试集变了就删，靠每个 build dir 的
-   > `.test_list.snapshot` 判定）。已**删除**：测试集变化现在由 flow 的 configure
-   > 指纹（覆盖测试集 + 全部 cmake 源）自行触发重配，第二套更粗的过时规则只会多一种错法
-   > ——它会**四个配置一起删**，且非原子时留下半截目录（`.test_list.snapshot` 仍在 ⇒
+3. **（无 purge）** —— `test.py run` **从不**删除 `build_test_v2_*`。删除构建目录的历史
+   层（条件 purge、`--purge` 原子删除）已**全部移除**：测试集变化由 flow 的 configure
+   指纹（覆盖测试集 + 全部 cmake 源）自行触发重配，src/ 或 runtime 头改动由 CMake/Ninja
+   的依赖图精确判定哪些 `.o`/`.cpp` 需要重编——**重编完全由 cmake 依赖控制**。
+   > **历史**：这里曾有 (a) 一层**条件** purge（测试集变了就删，靠每个 build dir 的
+   > `.test_list.snapshot` 判定），已删；(b) 一个 `--purge` 手动全清（原子改名再删），
+   > 因为**没有任何场景使用**（无调用者，edd/tdd/pdd 都不传）也已移除。
+   > 两者都会**四个配置一起删**，且非原子时留下半截目录（`.test_list.snapshot` 仍在 ⇒
    > 下一轮认为"没变" ⇒ 永不重建，实测把一个配置的 ~1700 个测试判成假 BUILD_FAIL）。
 4. `runner.run_all(tests, fc, int8, jobs=None, mode, cc, on_result=_record)`——
    唯一入口；unit 走进程内 pytest，其余交给 `flow`（见 §7）。
@@ -759,8 +759,6 @@ python3 scripts_v2/test.py run --fc gfortran
 python3 scripts_v2/test.py run add_reals
 python3 scripts_v2/test.py run --filter common
 python3 scripts_v2/test.py run --kind unit
-# 强制全清重建（否则复用 warm build dir）
-python3 scripts_v2/test.py run --purge
 # 列出 / 汇总
 python3 scripts_v2/test.py list
 python3 scripts_v2/test.py report

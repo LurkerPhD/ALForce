@@ -79,7 +79,6 @@
 | `--filter` | str | `''` | 子串过滤（大小写不敏感）：`[t for t in all_t if args.filter.lower() in t.lower()]`（`:163-165`）；若同时给了 `names`，再取交集（`:166-167`） |
 | `--fc` | str | `None` | 传给 `runner.run_all(fc=...)`；`None` = 两个编译器（`:290`、`:194`） |
 | `-i` | `{4,8}` | `None` | 整数宽度；`None` = 两种（`:291-292`） |
-| `--purge` | store_true | `False` | 清空全部 `build_test_v2_*`（**原子**：先改名再删，见 §1.4a） |
 | `--mode`/`-m` | `{debug,release,d,r}` | `release` | 构建类型（`:296-297`） |
 | `--kind` | `runner.ALL_KINDS` 之一 | `None` | 只跑该 kind（`:298-300`）；若选空集则打印黄字并 `return 0`（`:171-174`） |
 | `--cc` | str | `g++` | C++ 编译器（`:301`） |
@@ -93,21 +92,19 @@
 （`TODO_PATH = PROJECT_ROOT / 'todo_v2.yml'`，`:35`）、`tests/blacklist.json`（runner 内）、
 `tests/cache/0_fingerprints.yaml`（runner 内）。
 **写**：`tests/cache/0_fingerprints.yaml`（`runner.save_results`）、
-`todo_v2.yml`（增量同步）、以及 `--purge` 时对 `build_test_v2_*` 的删除
-（**原子**：先改名成 `.purging-<pid>` 再删，见 §1.4a）。
+`todo_v2.yml`（增量同步）。（**不删任何构建目录**——见 §1.4a。）
 
 ### 1.4 核心算法要点
 
-**(a) 单写者锁 + 构建目录的原子清理。**
+**(a) 单写者锁；构建目录的重建完全由 CMake/Ninja 的依赖图决定。**
 每次 `run` 先取构建锁（`edd/lock.py`：`flock(LOCK_EX|LOCK_NB)`
 锁 `PROJECT_ROOT/.test_build.lock`）——另一个 `test.py run` 或 edd/tdd 门禁在跑就
 **当场拒绝**（exit 1），不排队；非阻塞 + 内核随进程释放 ⇒ 不会死锁、无陈旧锁。
-`purge_build_dirs(force=args.purge)` **只在 `--purge` 时**删：先 `os.rename` 成
-`build_test_v2_*.purging-<pid>`，再删该改名树（rename 是单系统调用，规范名要么完整、要么
-消失，绝不留半截目录）；残留改名目录每次 run 开头扫掉。
-> **历史**：曾有一层**条件** purge（测试集变了才删，读每个 build dir 的
-> `.test_list.snapshot`）。已删除——测试集变化现在由 flow 的 configure 指纹自行触发重配，
-> 第二套更粗的规则只会**四个配置一起删**且非原子（半截目录 → 下一轮误判"没变" → 永不重建）。
+`test.py run` **从不删除** `build_test_v2_*`：src/ 或 runtime 头改动由图的依赖关系
+精确判定哪些 `.o`/`.cpp` 重编，测试集变化由 flow 的 configure 指纹自行触发重配。
+> **历史**：曾有两层删除，均已移除——(a) **条件** purge（测试集变了才删，读每个 build dir 的
+> `.test_list.snapshot`）；(b) `--purge` 手动全清（原子改名再删，无任何调用者）。
+> 两者都**四个配置一起删**且非原子（半截目录 → 下一轮误判"没变" → 永不重建）。
 
 
 **(b) todo 校验先于覆盖**：`cmd_run` 开头 `todo_v2.parse(TODO_PATH)`，格式错则打印并

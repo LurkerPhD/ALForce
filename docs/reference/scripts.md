@@ -24,7 +24,7 @@
 ### `scripts_v2/test.py`
 子命令 `list` / `run` / `report`。**没有 `update`**（`run` 默认就同步 `todo_v2.yml`）。
 `run` flag：`names…` / `--filter` / `--fc` / `-i {4,8}` / `--kind` / `--mode` /
-`--cc` / `--purge` / `-v`。详见 [`../testing.md`](../testing.md) §2。
+`--cc` / `-v`。详见 [`../testing.md`](../testing.md) §2。
 
 ### `scripts_v2/test_perf.py`
 对每个 `tests/perf/*.f` 测 Fortran 与 C++ 的**墙钟比 + cycle 比**。

@@ -16,8 +16,6 @@ from . import state as st
 from alcorpora.verify import log
 from alcorpora.verify.log import Action
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-
 
 class EddContext:
     """One EDD run: paths, config, stem status, counters, helpers."""
@@ -99,65 +97,7 @@ class EddContext:
         return {s for s, v in self.stem_status.items()
                 if v in (st.STATE_PASS, st.STATE_WIP)}
 
-    def purge_build_test_dirs(self) -> None:
-        """Conditionally remove stale build_test_v2_* dirs.
-
-        Original policy purged every build_test dir on every EDD start to
-        keep gap verification free of cross-config leftovers.  That
-        concern is now handled at the precise site (verify.py consults
-        only active v2 build dirs; test.py/runner purge conditionally on
-        a test-set change).  We only purge a v2 dir when it is STALE —
-        older than the newest src/ or runtime header change — so a fresh
-        build dir survives for ninja/CMake incremental reuse.  Never
-        touches v1 ``build_test_*`` dirs (runner.py:252).
-        """
-        newest_src = _newest_src_mtime()
-        for bd in PROJECT_ROOT.glob('build_test_v2_*'):
-            if not bd.is_dir():
-                continue
-            if newest_src is not None and _dir_mtime(bd) > newest_src:
-                continue  # build dir is fresh — keep it for incremental reuse
-            shutil.rmtree(bd)
-            log.action(f"Purged {bd.name}", action=Action.PURGE)
-
     def clean_log_dir(self) -> None:
         if self.log_dir.exists():
             shutil.rmtree(self.log_dir)
             log.action(f"Cleaned {self.log_dir}", action=Action.PURGE)
-
-
-def _newest_src_mtime() -> float | None:
-    """mtime of the newest file under src/ (compiler + runtime headers).
-
-    Used to decide whether a build_test dir is stale: anything older than
-    the newest src/ change may hold a conversion produced by outdated
-    code and is a purge candidate.  Returns None when src/ is absent.
-    """
-    src = PROJECT_ROOT / 'src'
-    if not src.is_dir():
-        return None
-    newest = 0.0
-    for p in src.rglob('*'):
-        if p.is_file():
-            try:
-                newest = max(newest, p.stat().st_mtime)
-            except OSError:
-                pass
-    return newest or None
-
-
-def _dir_mtime(path: Path) -> float:
-    """Newest child-file mtime under *path* — the real signal of when the
-    build products were last generated (builds write child files, not the
-    dir entry itself)."""
-    newest = 0.0
-    try:
-        for p in path.rglob('*'):
-            if p.is_file():
-                try:
-                    newest = max(newest, p.stat().st_mtime)
-                except OSError:
-                    pass
-    except OSError:
-        return 0.0
-    return newest or 0.0

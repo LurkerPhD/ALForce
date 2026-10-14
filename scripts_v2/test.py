@@ -40,59 +40,6 @@ BAD_STATUSES = {runner.BUILD_FAIL, runner.CONVERT_FAIL,
                 runner.DIFF, runner.TIMEOUT, runner.NOT_FOUND}
 
 
-_PURGE_TAG = '.purging'   # a build dir renamed out of the way, awaiting delete
-
-
-_PURGE_TAG = '.purging'   # a build dir renamed out of the way, awaiting delete
-
-
-def purge_build_dirs(force: bool = False) -> None:
-    """Remove the build_test_v2_* dirs — only when ``--purge`` (force) is asked.
-
-    There is no longer a CONDITIONAL purge.  It existed to force a reconfigure
-    when the test set changed (new/removed tests invalidate the CMake GLOB),
-    but the reconfigure is now decided from the whole input set — the
-    fingerprint in ``flow.run_config`` covers the test set and every CMake
-    source, and a reused dir is re-checked against its own registration — so a
-    test-set change regenerates the build dir by itself, without being asked.
-    Keeping a second, coarser staleness rule here would only be another way to
-    be wrong: it deleted ALL FOUR configs (not just the one that changed) and,
-    on a race, left a half-deleted dir behind.
-
-    The removal is ``os.rename`` FIRST, then ``rmtree`` of the renamed tree.  A
-    rename is one syscall, so the canonical name is either fully present or
-    fully gone the instant it returns — a concurrent reader never sees a
-    partially deleted tree.  That is the failure this fixes: an rmtree racing a
-    writer failed with "Directory not empty" and left a half-deleted
-    ``build_test_v2_i4_ifort`` (no build.ninja, no CMakeCache) that the next run
-    then trusted, turning ~1700 tests into false BUILD_FAILs.  A crash or a
-    writer holding files can now only leave ``build_test_v2_*.purging-<pid>``,
-    which is inert and swept on the next run.
-    """
-    import os
-    import shutil
-
-    # Leftovers from a purge that did not finish deleting.  They are not build
-    # dirs, so they are removed on EVERY run rather than left to accumulate.
-    for stale in sorted(PROJECT_ROOT.glob(f'build_test_v2_*{_PURGE_TAG}-*')):
-        shutil.rmtree(stale, ignore_errors=True)
-
-    if not force:
-        return
-    for bd in sorted(PROJECT_ROOT.glob('build_test_v2_*')):
-        # A renamed leftover is not a build dir to remove.
-        if not bd.is_dir() or _PURGE_TAG in bd.name:
-            continue
-        tmp = bd.with_name(f'{bd.name}{_PURGE_TAG}-{os.getpid()}')
-        try:
-            os.rename(bd, tmp)
-        except OSError:
-            continue
-        # Best-effort: if this does not finish, the sweep above catches it.
-        shutil.rmtree(tmp, ignore_errors=True)
-        log.action(f"{bd.name}", action=Action.PURGE)
-
-
 def _kind_of(name: str) -> str:
     return runner.classify_test(name)
 
@@ -132,8 +79,8 @@ def _report(results: list, prog=None) -> list:
 
 def cmd_run(args) -> int:
     # One writer over the shared build tree.  A second `test.py run` (or an
-    # edd/tdd gate) that started while this one is live would purge a tree this
-    # run is building — measured to leave a half-deleted build dir and turn
+    # edd/tdd gate) that started while this one is live would rebuild a tree
+    # this run is building — measured to leave a half-built build dir and turn
     # ~1700 tests into false BUILD_FAILs.  Refuse rather than race; see
     # edd/lock.py for why this cannot deadlock.
     try:
@@ -185,8 +132,6 @@ def _cmd_run_locked(args) -> int:
                        f"{C['reset']}", action=Action.INFO)
             return 0
     _mark('resolve test set')
-    purge_build_dirs(force=args.purge)
-    _mark('purge build dirs')
     prog = _make_progress(tests, args)
     # Per-KIND timing.  The phase table above says "run tests took N
     # seconds"; this says which class it went to (unit / e2e_single /
@@ -298,9 +243,6 @@ def main() -> int:
     p_run.add_argument('--fc', default=None, help='fortran compiler (default: both)')
     p_run.add_argument('-i', type=int, choices=[4, 8], default=None,
                        help='integer size (default: both)')
-    p_run.add_argument('--purge', action='store_true',
-                       help='remove the build dirs first (a from-scratch run); '
-                            'without it a warm dir is reused')
     p_run.add_argument('--mode', '-m', choices=['debug', 'release', 'd', 'r'],
                        default='release')
     p_run.add_argument('--kind', choices=list(runner.ALL_KINDS), default=None,
@@ -328,7 +270,6 @@ def main() -> int:
         args.mode = 'release'
         args.cc = 'g++'
         args.verbose = False
-        args.purge = False
     return args.func(args)
 
 

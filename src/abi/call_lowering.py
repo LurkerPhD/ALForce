@@ -468,17 +468,23 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         f"unreachable: {abi!r} is a known class but has no arm")
 
 
-def _wrap_external_func(ea: object, mod_name: str = "") -> CppExpression:
-    """Wrap a named procedure argument as a ``void*`` function pointer.
+def named_procedure_address(name: str, mod_name: str = "") -> CppExpression:
+    """The ``void*`` code address of the procedure *name*.
+
+    The ONE spelling of "the address of a named procedure" for every
+    producer: the procedure-pointer ACTUAL ``_wrap_external_func`` wraps,
+    and a derived type's procedure-pointer component whose DEFAULT
+    INITIALIZER names a procedure (``procedure(iface), pointer :: p => proc``
+    — ``type_mapping.derived_type_member_to_cpp_member``).  Both must reach
+    the same symbol, so both build the expression here.
 
     *mod_name* is the module that DEFINES the procedure, when it is a module
     procedure — the address then exists only at that module's mangled symbol
     (``AbiTarget.module_symbol``, the spelling the definition and its forward
     declaration are emitted from).  Empty otherwise, which keeps the bare
-    underscore-mangled name this path has always used for a top-level
-    procedure.
+    underscore-mangled name for a top-level procedure.
     """
-    ea_name = ea.name.lower() if hasattr(ea, 'name') else ""
+    ea_name = (name or "").lower()
     from src.abi.target import DEFAULT_TARGET
     from src.cpp_ir.emitter import emit_abi_func_name
     sym = (DEFAULT_TARGET.module_symbol(mod_name, ea_name) if mod_name
@@ -486,6 +492,15 @@ def _wrap_external_func(ea: object, mod_name: str = "") -> CppExpression:
     return CppReinterpretCast(
         target_type="void*",
         inner=CppAddrOf(inner=CppVariableRef(name=sym)))
+
+
+def _wrap_external_func(ea: object, mod_name: str = "") -> CppExpression:
+    """Wrap a named procedure argument as a ``void*`` function pointer.
+
+    See ``named_procedure_address`` — this is that spelling applied to the
+    argument's own name.
+    """
+    return named_procedure_address(getattr(ea, 'name', '') or "", mod_name)
 
 
 def _wrap_contained_proc(ea: object) -> CppExpression:
@@ -552,7 +567,7 @@ def wrap_proc_pointer_target(name: str, is_param: bool,
     # ``declared_symbol`` is the authority the DEFINITION and its forward
     # declaration are emitted from, so a reference to a named procedure can
     # never disagree with them.  *mod_name* is the module that DEFINES it
-    # (``lowering.expr_hir.module_proc_owner``), needed because a module
+    # (``hir.proc_owner.module_proc_owner``), needed because a module
     # procedure's address exists only at its module-mangled symbol.
     return CppReinterpretCast(
         target_type="void*",

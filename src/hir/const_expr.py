@@ -256,7 +256,7 @@ def eval_kind_constant(expr: Optional[HirExpr],
 
     *renames* is the REFERENCING unit's USE-rename alias map — the per-unit
     half of ``ctx.module_rename_map`` (``{local: original}``), the same
-    authority ``expr_hir.resolve_rename`` and ``ExprTypeResolutionPass``
+    authority ``hir.proc_owner.resolve_rename`` and ``ExprTypeResolutionPass``
     dereference.  An alias is never a symbol, so a selector spelled with one
     (``use m, only: ik => json_ik`` then ``INT(x, ik)``) would otherwise be
     un-resolvable at every depth of the expression; dereferencing here — in

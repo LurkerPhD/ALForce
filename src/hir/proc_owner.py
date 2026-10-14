@@ -1,0 +1,103 @@
+"""Which module a procedure NAME belongs to — the one owner lookup.
+
+A call (or a procedure designator) written ``name`` reaches the code address
+at ONE symbol, and which symbol that is depends on the module the procedure
+lives in: a module-contained procedure is reached at its module-mangled
+symbol (``F2C_ABI_MODULE(mod, name)``), a top-level external at the bare
+``F2C_ABI_PROC(name)``.  ``module_proc_owner`` answers that question.
+
+It lives in ``src/hir/`` because its consumers sit in different layers that
+may not import each other: ``src/lowering/`` (every call, procedure actual,
+and procedure-pointer component's default initializer) and
+``src/passes/type_decl_pass.py`` (which maps a derived type's components and
+must spell the same address).  Re-deriving the answer in a pass — or in a
+second helper — is how the two would drift; the same reasoning that put the
+unit-PARAMETER authority in ``src/hir/params.py`` and the scalar
+owning-descriptor predicate in ``src/hir/owning.py``.
+
+``ctx`` is duck-typed on the fields the lookup reads (``global_symbols``,
+``module_rename_owner``, ``module_rename_map``, ``module_proc_members``,
+``module_proc_map``, ``file_id``, ``unit_name``, ``parent_unit_name``):
+``lowering.expr_hir.LowerContext`` satisfies it, and so does a view built
+from a pass context (``TypeDeclPass._proc_init_resolver``).
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+
+def module_proc_owner(name: str, ctx: Any) -> str:
+    """The module whose mangled symbol a call to *name* must reach.
+
+    ``name`` is the LOCAL spelling as it appears in the source.  Its owning
+    module is:
+
+    1. the module the name was IMPORTED FROM, when ``name`` is a USE-rename
+       alias.  This is the only answer that is correct when two modules export
+       the same original name: ``module_proc_map`` keys on the ORIGINAL name
+       and holds just one of them, so a caller doing
+       ``use a_m, only: shared_a => shared`` / ``use b_m, only: shared_b =>
+       shared`` would otherwise have both calls mangled with whichever module
+       won — and which one won varied with PYTHONHASHSEED (round-20 audit,
+       group C finding 3);
+    2. otherwise, ``module_proc_map``'s owner for the name, i.e. the previous
+       behaviour for every call that does not go through an alias.
+
+    Returns "" when the name is not a module procedure (a top-level external
+    procedure keeps the bare F2C_ABI_PROC spelling).
+    """
+    if not name:
+        return ""
+    # An explicit EXTERNAL declaration in the CALLING unit outranks the map.
+    # ``module_proc_map`` is keyed by procedure name alone, so it is global:
+    # a module procedure claims its name everywhere, and a caller that
+    # declares the same name EXTERNAL means the TOP-LEVEL procedure.  LAPACK
+    # has both — ``sisnan`` is a public module procedure of ``la_xisnan``
+    # (SRC/la_xisnan.F90) AND a standalone ``SRC/sisnan.f`` — and sgebal.f
+    # says ``EXTERNAL SISNAN``, so mangling it to ``__la_xisnan_MOD_sisnan``
+    # referenced a symbol that module never defines
+    # (``'__la_xisnan_MOD_sisnan' was not declared in this scope``).
+    # The dependency direction is not derivable from the callee, so the
+    # caller's own declaration is the authority (same shape as the R12 fix).
+    _caller = ctx.global_symbols.lookup_current(name.lower())
+    if _caller is not None and getattr(_caller, 'is_external', False):
+        return ""
+    if ctx.module_rename_owner:
+        orig = resolve_rename(name, ctx)
+        owner = ctx.module_rename_owner.get((name, orig))
+        if owner:
+            return owner
+    # 2a. The name is a procedure of the CALLING unit's OWN module.  The flat
+    # ``module_proc_map`` below holds ONE owner per bare name, so when two
+    # modules each declare a procedure of the same name it answers with
+    # whichever was built last — and a call written inside the other module
+    # (a CONTAINS procedure naming its own module's sibling, or such a
+    # procedure passed as an actual) then referenced the wrong module's
+    # symbol.  016-json-fortran's jf_test_44/45 each pass their own
+    # ``callback`` to ``json_get_array``; one module's symbol was used for
+    # both.  The per-module membership is the authority the flat map cannot
+    # represent.  ``parent_unit_name`` is the containing module for a CONTAINS
+    # procedure (the unit whose body is being lowered).
+    _own_mod = (ctx.parent_unit_name or ctx.unit_name or "").lower()
+    if _own_mod:
+        _members = ctx.module_proc_members.get(_own_mod)
+        if _members and name.lower() in _members:
+            return _own_mod
+    return ctx.module_proc_map.get(resolve_rename(name, ctx), "")
+
+
+def resolve_rename(name: str, ctx: Any) -> str:
+    """Resolve a USE-rename alias to its original module name.
+
+    When a program does ``use mod, only: new => old``, the local name
+    ``new`` is an alias for ``old``.  This function looks up ``name``
+    in the current unit's rename map and returns the original name
+    if found, or the original ``name`` unchanged.
+    """
+    if name and ctx.module_rename_map:
+        rkey = (ctx.file_id, ctx.unit_name)
+        unit_renames = ctx.module_rename_map.get(rkey, {})
+        if name in unit_renames:
+            return unit_renames[name]
+    return name

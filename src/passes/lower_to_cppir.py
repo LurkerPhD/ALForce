@@ -1454,6 +1454,70 @@ class LowerToCppIRPass(Pass):
                 inc = f'"{hdr}"'
                 if inc not in includes:
                     includes.append(inc)
+        # ── Procedure symbols a struct member's DEFAULT INITIALIZER names ──
+        # Same rule, same authority: the header must be able to NAME every
+        # symbol its struct definitions spell.  A procedure-pointer
+        # component's default initializer is a code address
+        # (``void* p = reinterpret_cast<void*>(&F2C_ABI_MODULE(mod, proc))``)
+        # and is part of the struct definition, so a CONVERTED procedure from
+        # another module must be declared before it — which means including
+        # that module's header, exactly as a foreign struct's type is.  A
+        # procedure of THIS file needs no include: its ABI declaration is in
+        # this header's own forward-declaration block, which the emitter
+        # writes before the struct definitions.
+        proc_includes = self._proc_init_header_includes(
+            ctx, file_id, file_struct_defs, file_id_to_header)
+        for inc in proc_includes:
+            if inc not in includes:
+                includes.append(inc)
+        return includes
+
+    @staticmethod
+    def _proc_init_header_includes(ctx: PassContext, file_id: str,
+                                   file_struct_defs: List[Any],
+                                   file_id_to_header: Dict[str, str]
+                                   ) -> List[str]:
+        """Headers a struct member's default procedure-pointer needs.
+
+        The member carries ``(owning module, procedure name)`` — recorded
+        where the address was spelled, so this does not re-derive the owner.
+        The defining FILE is the ABI-owning module's declaration of that name
+        (``ctx.func_def_file``, whose DefSite also names the module a caller
+        must USE — the discriminator when two modules export the same name);
+        its header is the file include.  Emitting a reference to a symbol
+        nothing declared is a compile error, so a name with no resolvable
+        converted definer simply gets no include, exactly as
+        ``_header_struct_includes`` treats an unknown struct.
+        """
+        wanted: Dict[str, str] = {}
+        for sd in file_struct_defs:
+            for member in sd.members:
+                proc_init = getattr(member, 'proc_init', None)
+                if not proc_init:
+                    continue
+                module, proc = proc_init
+                key = proc
+                if key not in wanted:
+                    wanted[key] = module
+        if not wanted:
+            return []
+        func_def_file = ctx.func_def_file or {}
+        includes: List[str] = []
+        for proc, module in sorted(wanted.items()):
+            sites = func_def_file.get(proc) or ()
+            for site in sites:
+                if getattr(site, 'file_id', '') in ("", file_id):
+                    continue
+                owner = getattr(site, 'owner_module', '') or ""
+                if module and owner and owner.lower() != module.lower():
+                    continue
+                hdr = file_id_to_header.get(site.file_id)
+                if not hdr:
+                    continue
+                inc = f'"{hdr}"'
+                if inc not in includes:
+                    includes.append(inc)
+                break
         return includes
 
     def _lower_file_unit(self, ctx: PassContext, hu: Any, file_id: str,

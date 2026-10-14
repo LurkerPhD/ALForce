@@ -61,6 +61,21 @@ class CppStructMember:
     type: CppType = field(default_factory=lambda: CppFundamentalType(F2C_INTEGER_CTOR, 4))
     array_extents: List[str] = field(default_factory=list)  # e.g. ["3"] or ["2", "3"]
     init: Optional[str] = None
+    # Default initializer whose SPELLING the C++ emitter owns, as a typed
+    # node — the procedure designator a procedure-pointer component defaults
+    # to (``reinterpret_cast<void*>(&F2C_ABI_MODULE(mod, proc))``).
+    # Same split as ``CppVarDecl.init`` / ``CppVarDecl.init_expr``: ``init``
+    # holds a pre-rendered string (literals), ``init_expr`` a node the
+    # emitter renders.  At most one of the two is set.
+    init_expr: Optional['CppExpression'] = None
+    # (owning module, Fortran procedure name) of a procedure-pointer
+    # component's default initializer (``procedure(iface), pointer :: p =>
+    # proc``).  Metadata for the header-include resolver
+    # (``lower_to_cppir._proc_init_header_includes``): a header whose struct
+    # such an initializer must be able to NAME that procedure's ABI symbol,
+    # which for a procedure of another converted module means including that
+    # module's header.  Not part of the rendering (``init_expr`` is that).
+    proc_init: Optional[Tuple[str, str]] = None
 
 
 @dataclass

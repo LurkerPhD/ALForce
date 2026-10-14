@@ -314,7 +314,7 @@ def _param_lookup(param_values: Optional[Dict[str, str]], name: str,
     ``renames=None``, which is the historical single-spelling lookup.
 
     *renames* is the REFERRING unit's half of ``ctx.module_rename_map`` — the
-    same authority ``expr_hir.resolve_rename``, ``ExprTypeResolutionPass._symbol``
+    same authority ``hir.proc_owner.resolve_rename``, ``ExprTypeResolutionPass._symbol``
     and ``src/hir/const_expr.eval_kind_constant`` dereference.
 
     A name neither spelling answers may still be a constant: an

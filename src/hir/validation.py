@@ -58,7 +58,7 @@ def validate_hir_units(units: List[HirUnit],
     {(file_id, unit_name_lower): {local_name: original_name}}) lets H007
     accept USE-rename aliases (``use m, only: n => long_name`` — the alias is
     never a symbol; it resolves to the original module name).  This is the
-    same authority lowering reads (``expr_hir.resolve_rename``), never a
+    same authority lowering reads (``hir.proc_owner.resolve_rename``), never a
     re-derived sidecar.
 
     ``hosts`` is the chain of enclosing units as scope KEYS, appended to by
@@ -224,7 +224,7 @@ def _validate_names(hu: HirUnit, symbols: ScopedSymbolTable,
     unit_params_local = unit_params.get(hu.name.lower(), {})
     # USE-rename aliases live in ctx.module_rename_map (the authority,
     # produced by ModuleUsePass) keyed by (file_id, unit) — the same key
-    # lowering reads in expr_hir.resolve_rename.  The alias itself is never
+    # lowering reads in hir.proc_owner.resolve_rename.  The alias itself is never
     # a symbol; it resolves to the original module name.
     rename_local = (module_rename_map or {}).get(key, {})
     saved = symbols.current_unit_context()

@@ -34,7 +34,10 @@ class TypeDeclPass(Pass):
     description = "Collect explicit type declarations per unit"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"hir_units", "mixed_build", "module_vars"}
+    requires: Set[str] = {"hir_units", "mixed_build", "module_vars",
+                          "global_symbols", "module_proc_map",
+                          "module_proc_members", "module_rename_map",
+                          "module_rename_owner"}
     produces: Set[str] = {"type_decls", "struct_defs", "interface_map",
                           "bind_c_interface_names", "bind_c_interface_params",
                           "bind_c_results"}
@@ -327,6 +330,7 @@ class TypeDeclPass(Pass):
             # unit's own PARAMETER declarations, which are not in the symbol
             # table at this pass (see _bound_resolver).
             resolve_bound = self._bound_resolver(ctx, hu)
+            resolve_proc_init = self._proc_init_resolver(ctx, hu)
 
             def _diagnose(mname: str, bound: Any, detail: Any,
                           _s: Any = stmt, _hu: Any = hu) -> None:
@@ -359,7 +363,8 @@ class TypeDeclPass(Pass):
                 cpp_member
                 for cpp_member in (
                     derived_type_member_to_cpp_member(
-                        m, sflags, resolve_bound, diagnose=_diagnose)
+                        m, sflags, resolve_bound, diagnose=_diagnose,
+                        resolve_proc_init=resolve_proc_init)
                     for m in stmt.members)
                 if cpp_member is not None
             ]
@@ -447,6 +452,58 @@ class TypeDeclPass(Pass):
                     return TypeDeclPass._fold_int(
                         getattr(dsym, 'init_value', None), gs)
             return None
+
+        return resolve
+
+    @staticmethod
+    def _proc_init_resolver(ctx: Optional[PassContext],
+                            hu: Optional[HirUnit] = None
+                            ) -> Optional[Callable[[str], Optional[str]]]:
+        """The module owning the procedure a component's default names.
+
+        ``procedure(iface), pointer :: p => proc`` — the component defaults to
+        ``proc`` in every object the type creates.  The C++ member is a
+        ``void*`` code address (``procedure_designator_cpp_type``), so its
+        default initializer must be that address, spelled at the symbol the
+        CALL to ``proc`` would reach.  That question is
+        ``hir.proc_owner.module_proc_owner``'s, and it reads the unit the type
+        is declared in (``unit_name``) plus the module-use maps — so the ONE
+        owner lookup every call site uses is consulted, rather than a second
+        rule being invented here.  A name this unit's module does not define
+        (a USE-imported procedure, e.g. json-fortran's ``string_to_real`` from
+        ``json_string_utilities``) resolves through the flat
+        ``module_proc_map``, exactly as a call to it would.
+
+        Returns the owning module, ``""`` for a top-level procedure, or
+        ``None`` when there is nothing to resolve — so the member keeps no
+        initializer rather than one naming an arbitrary symbol.
+        """
+        if ctx is None or hu is None:
+            return None
+        from types import SimpleNamespace
+        from src.hir.proc_owner import module_proc_owner
+        # The view of the lowering context ``module_proc_owner`` reads: the
+        # type's own unit supplies the unit identity (a MODULE, so its own
+        # CONTAINS procedures resolve to it — branch 2a of that helper), and
+        # the module-use maps come from the pass context.  A
+        # ``SimpleNamespace`` because the fields are exactly these, and a
+        # lowered unit's context carries dozens of unrelated ones.
+        owner_ctx = SimpleNamespace(
+            global_symbols=ctx.global_symbols,
+            module_proc_map=ctx.module_proc_map or {},
+            module_proc_members=ctx.module_proc_members or {},
+            module_rename_map=ctx.module_rename_map or {},
+            module_rename_owner=ctx.module_rename_owner or {},
+            file_id=hu.file_id,
+            unit_name=(hu.name or "").lower(),
+            parent_unit_name="",
+        )
+
+        def resolve(name: str) -> Optional[str]:
+            proc = str(name).strip().lower()
+            if not proc:
+                return None
+            return module_proc_owner(proc, owner_ctx)
 
         return resolve
 

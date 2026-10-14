@@ -1346,7 +1346,21 @@ def emit_header(tu: CppTranslationUnit) -> str:
     """Emit the ``.h`` file."""
     lines: List[str] = []
     guard = _emit_header_guard(tu, lines)
-    _emit_struct_defs(tu, lines)
+    # Struct forward declarations first: the extern "C" block below NAMES
+    # derived-type structs (a function returning ``json_core``), and C++ lets
+    # a declaration use an incomplete return type — so the names must be
+    # visible before it, while the complete definitions come after.
+    #
+    # That order is what lets a struct member's DEFAULT INITIALIZER name a
+    # procedure (``void* p = reinterpret_cast<void*>(&F2C_ABI_MODULE(..))``):
+    # the initializer is part of the struct definition, so the procedure must
+    # be declared before it — a name declared later in the file is not
+    # visible there.  Emitting the definitions after the declarations is
+    # therefore required, not cosmetic.
+    if tu.forward_decls and tu.struct_defs:
+        for sd in tu.struct_defs:
+            lines.append(f"struct {sd.name};")
+        lines.append("")
     # Forward declarations (wrapped in extern "C" for ABI linkage)
     if tu.forward_decls:
         lines.append('extern "C" {')
@@ -1355,6 +1369,7 @@ def emit_header(tu: CppTranslationUnit) -> str:
             lines.append(f"    {fds}")
         lines.append("} // extern \"C\"")
         lines.append("")
+    _emit_struct_defs(tu, lines)
     # Global vars (in header, as extern)
     _emit_header_global_vars(tu, lines)
     lines.append(f"#endif // {guard}")
@@ -1405,6 +1420,24 @@ def _member_shape_is_compile_time(cpp_arr: "CppArrayType") -> bool:
     return True
 
 
+def _member_init_text(m: Any, emit_type: Any) -> str:
+    """The ``= <init>`` suffix of one struct member, or ``""``.
+
+    A member's default initializer arrives in one of two forms (the same
+    split ``CppVarDecl`` uses): a pre-rendered string (a literal — ``= 2``,
+    ``= true``) or a typed expression whose spelling the emitter owns.  The
+    expression form is what a procedure-pointer component's default needs —
+    the code address of the procedure it names, spelled by the ABI symbol
+    authority (``reinterpret_cast<void*>(&F2C_ABI_MODULE(mod, proc))``) —
+    and it is the reason this is not just ``m.init``.
+    """
+    if m.init_expr is not None:
+        return f" = {m.init_expr.render(emit_type)}"
+    if m.init:
+        return f" = {m.init}"
+    return ""
+
+
 def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
     """Emit struct definitions into the header lines."""
     if not tu.struct_defs:
@@ -1432,13 +1465,13 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
                     + (_lbs if len(_lbs) == len(cpp_arr.extents)
                        else ["1"] * len(cpp_arr.extents)))
                 from src.abi.names import farrs_type_name
-                init = f" = {m.init}" if m.init else ""
+                init = _member_init_text(m, emit_type)
                 lines.append(
                     f"    {farrs_type_name(emit_type(cpp_arr.element_type), _spec)}"
                     f" {m.name}{init};")
                 continue
             mtype = emit_type(m.type)
-            init = f" = {m.init}" if m.init else ""
+            init = _member_init_text(m, emit_type)
             if m.array_extents:
                 lines.append(
                     f"    {mtype} {m.name}[{']['.join(m.array_extents)}]{init};")

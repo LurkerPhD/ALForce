@@ -1229,7 +1229,8 @@ def procedure_designator_cpp_type() -> CppPointerType:
 
 def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFlags] = None,
                                       resolve_bound: Optional[Callable[[str], Optional[int]]] = None,
-                                      diagnose: Optional[Callable[[str, Any, str], None]] = None) -> Optional[CppStructMember]:
+                                      diagnose: Optional[Callable[[str, Any, str], None]] = None,
+                                      resolve_proc_init: Optional[Callable[[str], Optional[str]]] = None) -> Optional[CppStructMember]:
     """Map one derived-type member to a ``CppStructMember``.
 
     ``member`` exposes the fields shared by ``TypeMember`` (AST, from the
@@ -1256,6 +1257,15 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
     reach a diagnostic channel pass ``diagnose``, and callers that cannot
     import this module still get the report through the fallback below.
 
+    ``resolve_proc_init(name)`` answers which MODULE owns the procedure a
+    procedure-pointer component's default initializer names
+    (``procedure(iface), pointer :: p => proc``); the owning module is not
+    decidable from the member alone (the target may be USE-imported), so this
+    function asks a caller that has a symbol table — exactly the shape of
+    ``resolve_bound``.  The address itself is then spelled by the ABI symbol
+    authority (``named_procedure_address``).  ``None`` (no resolver) leaves
+    the member with no initializer, as before.
+
     The member name is lower-cased on output so a native-Fortran ``TYPE``
     block and a converted ``TYPE`` block emit byte-identical ``struct`` field
     names (Fortran names are case-insensitive).
@@ -1276,15 +1286,46 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
         # ``null()`` is a null pointer.  Typing it as anything narrower would
         # invent a signature the interface name alone does not pin down.
         #
-        # ``=> null()`` is the only initialization modelled; it is the
-        # disassociated state the corpus relies on, and any other
-        # initialization target is a different program.  An un-initialized
-        # component is left to C++'s (and Fortran's) undefined default.
-        init = "nullptr" if _is_null_proc_init(member.initial_value) else None
+        # The component's DEFAULT must survive object creation, not just
+        # ``null()``:
+        #
+        #   procedure(iface), pointer :: p => proc
+        #
+        # makes ``p`` hold ``proc``'s code address in every object of the type
+        # that was not otherwise initialized (F2018 7.5.4.4 / 8.5.16), and a
+        # callee may rely on it — 016-json-fortran's ``json_initialize``
+        # assigns ``parse_value`` only inside ``if (present(parser_mode))``,
+        # so ``json_parse_file`` (which passes no parser_mode) reaches the
+        # declared default.  Emitting only ``nullptr``/nothing left the member
+        # a null ``void*`` and every such call jumped through address 0
+        # (measured: 55/56 cases SIGSEGV).
+        #
+        # The two spellings are the two initializer SHAPES Fortran allows a
+        # procedure-pointer component: the ``NULL()`` intrinsic (a null
+        # pointer) and a procedure NAME (its code address).  For the name,
+        # ``resolve_proc_init`` answers which MODULE owns it — the member
+        # alone cannot (the target may be USE-imported) — and the address is
+        # then spelled by the ABI symbol authority, the same one a call
+        # through the component reaches.
+        proc_init = None
+        init = None
+        init_expr = None
+        if _is_null_proc_init(member.initial_value):
+            init = "nullptr"
+        else:
+            proc_name = _proc_init_target_name(member.initial_value)
+            proc_mod = (resolve_proc_init(proc_name)
+                        if proc_name and resolve_proc_init is not None
+                        else None)
+            if proc_mod is not None:
+                from src.abi.call_lowering import named_procedure_address
+                init_expr = named_procedure_address(proc_name, proc_mod)
+                proc_init = (proc_mod, proc_name)
         return CppStructMember(
             name=member.name.lower(),
             type=procedure_designator_cpp_type(),
-            array_extents=[], init=init)
+            array_extents=[], init=init, init_expr=init_expr,
+            proc_init=proc_init)
     if var_type.startswith("TYPE(") and var_type.endswith(")"):
         # Nested derived-type member: the element struct name comes from the
         # ABI authority so it matches the referenced struct definition.
@@ -1509,6 +1550,25 @@ def _is_null_proc_init(minit: Any) -> bool:
     if minit.get("__type__") != "FunctionCall":
         return False
     return (minit.get("name", "") or "").lower() == "null"
+
+
+def _proc_init_target_name(minit: Any) -> str:
+    """The procedure a proc-pointer component's default initializer names.
+
+    Read from the member's serialized ``initial_value`` — the AST→HIR bridge
+    hands this mapping the ``__type__``-discriminated dict — so the test is
+    on the bare NAME spelling (``=> proc``), which is the only other
+    initialization a procedure-pointer component has besides ``NULL()``
+    (F2018 R742 ``proc-component-init``: a ``null-init`` or a
+    ``procedure-name``).  Anything else (an unresolved or malformed
+    initializer) yields ``""`` — never a guess, so the member keeps no
+    initializer rather than one naming something arbitrary.
+    """
+    if not isinstance(minit, dict):
+        return ""
+    if minit.get("__type__") != "Identifier":
+        return ""
+    return (minit.get("name", "") or "").lower()
 
 
 def _derived_member_init_to_str(minit: Any) -> Optional[str]:

@@ -651,9 +651,17 @@ def _lower_func_ret_call(stmt: HirAssignment, ctx: LowerContext) -> Optional[Lis
 
 
 def _rename_ret_target(stmt: HirAssignment, tgt: CppExpression, ctx: LowerContext) -> CppExpression:
-    """Rename a function-result assignment target to the ``_ret_`` variable."""
+    """Rename a function-result assignment target to the ``_ret_`` variable.
+
+    The name→``_ret_`` mapping is ``expr_hir._ret_var_name`` — the ONE
+    authority the reference side reads too (``_lower_variable``'s whole- and
+    section-READ paths).  Spelling the rule out again here let the two sides
+    disagree: this copy lacked the mapping's array-result and parent-is-a-
+    function cases, so a module-named dummy's substring WRITE rendered
+    ``_ret_<module>_`` (undeclared) while its READ rendered the dummy.
+    """
     from src.hir.nodes import HirVariable
-    from src.lowering.expr_hir import is_array_result_var
+    from src.lowering.expr_hir import is_array_result_var, _ret_var_name
     if not isinstance(stmt.target, HirVariable):
         return tgt
     raw_name = stmt.target.name.lower()
@@ -662,14 +670,9 @@ def _rename_ret_target(stmt: HirAssignment, tgt: CppExpression, ctx: LowerContex
         # view, whose identifier IS the Fortran result name — never the
         # scalar ``_ret_`` slot (which no declaration creates here).
         return tgt
-    if raw_name == ctx.unit_name:
-        return CppVariableRef(name=f"_ret_{ctx.unit_name}_")
-    if raw_name in ctx.entry_names:
-        return CppVariableRef(name=f"_ret_{raw_name}_")
-    if ctx.parent_unit_name and raw_name == ctx.parent_unit_name:
-        return CppVariableRef(name=f"_ret_{raw_name}_")
-    if ctx.result_name and raw_name == ctx.result_name:
-        return CppVariableRef(name=f"_ret_{ctx.unit_name}_")
+    ret = _ret_var_name(raw_name, ctx)
+    if ret is not None:
+        return CppVariableRef(name=ret)
     return tgt
 
 
@@ -758,29 +761,26 @@ def _lower_simple_substring_assign(stmt: HirAssignment, tgt: HirSubstringRef, ct
 
     # Function return value renaming: `fun(1:1) = expr` → `_ret_fun_.substr(1, 1) = expr`
     raw_name = tgt.name.lower()
-    from src.lowering.expr_hir import is_array_result_var
+    from src.lowering.expr_hir import is_array_result_var, _ret_var_name
     if is_array_result_var(raw_name, ctx):
         # An array-valued result has no scalar ``_ret_`` slot — see
         # _rename_ret_target; the element target stays the view's own name.
         sname = raw_name
-    elif raw_name == ctx.unit_name:
-        sname = f"_ret_{ctx.unit_name}_"
-    elif raw_name in ctx.entry_names:
-        sname = f"_ret_{raw_name}_"
-    elif ctx.parent_unit_name and raw_name == ctx.parent_unit_name:
-        sname = f"_ret_{raw_name}_"
-    elif ctx.result_name and raw_name == ctx.result_name:
-        sname = f"_ret_{ctx.unit_name}_"
     else:
-        # A regular local: read its resolved cpp_name.  Under the corpus builds
-        # (--fno-automatic) every local goes to file scope, and
-        # `_disambiguate_file_scope_names` renames same-named ones in different
-        # subprograms of a file.  The declaration and every expression reference
-        # read `sym.cpp_name`, so using the raw name here wrote to an
-        # identifier that is not declared (REDUCE_G_NM's TDOF_MSG: the second
-        # subprogram's substring target rendered `tdof_msg` while its
-        # declaration was `tdof_msg_`).
-        sname = sym.cpp_name if (sym and sym.cpp_name) else raw_name
+        # The name→``_ret_`` mapping, consumed from its ONE authority
+        # (``expr_hir._ret_var_name``) instead of respelled here — see
+        # _rename_ret_target.  ``None`` means the name is not a result
+        # variable, i.e. a regular local.
+        sname = _ret_var_name(raw_name, ctx) or (
+            # A regular local: read its resolved cpp_name.  Under the corpus
+            # builds (--fno-automatic) every local goes to file scope, and
+            # `_disambiguate_file_scope_names` renames same-named ones in
+            # different subprograms of a file.  The declaration and every
+            # expression reference read `sym.cpp_name`, so using the raw name
+            # here wrote to an identifier that is not declared (REDUCE_G_NM's
+            # TDOF_MSG: the second subprogram's substring target rendered
+            # `tdof_msg` while its declaration was `tdof_msg_`).
+            sym.cpp_name if (sym and sym.cpp_name) else raw_name)
 
     # When sname was remapped to a return variable, determine its type
     # from the function's return type (not in global_symbols).

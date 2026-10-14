@@ -1769,15 +1769,68 @@ def is_array_result_var(name: str, ctx: LowerContext) -> bool:
     return bool(ctx.array_result_var) and name == ctx.array_result_var
 
 
+def _parent_unit_is_function(ctx: LowerContext) -> bool:
+    """True when the current unit's PARENT unit is a FUNCTION.
+
+    ``parent_unit_name`` names the enclosing unit in two unrelated lowering
+    situations, and only one of them gave that name a result variable:
+
+      * an ENTRY body, whose parent is the enclosing FUNCTION / SUBROUTINE
+        (``entry_hir._lower_entry_body``), and
+      * a CONTAINS child, whose parent is its host unit
+        (``lower_to_cppir._lower_contains_lambdas``).
+
+    ``_ret_<parent>_`` exists only when the parent is a FUNCTION —
+    ``entry_hir._entry_implicit_locals`` declares it under exactly that
+    condition (``is_func`` = ``hu.kind == HirUnitKind.FUNCTION``), and a
+    host function's own ``_ret_<host>_`` is the variable a CONTAINS child
+    captures.  A MODULE / PROGRAM / SUBROUTINE parent has none, so the
+    parent clause must not claim its name: a module's dummy may legally
+    carry the module's own name (``subroutine g(reg_mod, out)`` inside
+    ``module reg_mod``), and renaming that dummy to ``_ret_reg_mod_`` emits
+    an identifier no declaration creates.
+
+    The verdict is read from ``callee_signatures`` — the ONE place a unit's
+    ``kind`` and ``return_type`` are registered for every consumer — so this
+    predicate and the ENTRY declaration site cannot disagree.  (That map is
+    keyed by bare name, so two units of one name in different files could
+    answer for each other; that is no worse than the unguarded clause this
+    replaces, which claimed every name equal to the parent's.)
+    """
+    from src.hir.nodes import HirUnitKind
+    info = ctx.callee_signatures.get(ctx.parent_unit_name)
+    return info is not None and info.get("kind") is HirUnitKind.FUNCTION
+
+
+def _is_host_associated(name: str, ctx: LowerContext) -> bool:
+    """True when *name* is reached by HOST ASSOCIATION, not declared here.
+
+    The result-variable clauses name an entity of an ENCLOSING unit, so a
+    CONTAINS child that declares its own dummy or local with the same name
+    shadows it — Fortran gives the inner declaration precedence, and its
+    reference must keep that declaration's spelling.  ``lookup_current``
+    answers exactly one question from the scoped symbol table's single
+    authority: is this name declared in the CURRENT unit's own scope?  A HIT
+    means the child's declaration wins (measured: ``function f`` CONTAINS
+    ``subroutine inner(f, out)`` reading ``f(1:2)`` — the child's dummy,
+    which is NOT ``_ret_f_``); None means the name is reached only through
+    the host chain, which is the case the clause exists for.
+    """
+    return ctx.global_symbols.lookup_current(name) is None
+
+
 def _ret_var_name(name: str, ctx: LowerContext) -> Optional[str]:
     """Map a function/ENTRY/RESULT name to its mangled return variable."""
     if is_array_result_var(name, ctx):
         # Array-valued result: the name IS the view declaration's identifier;
         # there is no ``_ret_`` slot to rename to.
         return None
+
     if name == ctx.unit_name or name in ctx.entry_names:
         return f"_ret_{name}_"
-    if ctx.parent_unit_name and name == ctx.parent_unit_name:
+    if ctx.parent_unit_name and name == ctx.parent_unit_name \
+            and _parent_unit_is_function(ctx) \
+            and _is_host_associated(name, ctx):
         return f"_ret_{name}_"
     if ctx.result_name and name == ctx.result_name:
         return f"_ret_{ctx.unit_name}_"
@@ -2835,11 +2888,26 @@ def _lower_substring_ref(expr: HirSubstringRef,
     # A USE-imported external-module EXPLICIT-shape (bare C array) multi-dim
     # Use cpp_name from DeclResolutionPass if available; external-module vars
     # keep their defining-module name + mangling via module_name.
+    #
+    # A LOCAL name answers the RESULT-variable question first, then falls
+    # back to the symbol table's ``cpp_name`` — the same order
+    # ``_lower_variable`` asks (``_ret_var_name`` before ``_cpp_var_ref``).
+    # Asking ``cpp_name`` alone spelled a CHARACTER result variable's section
+    # READ as the Fortran name (``s_lower({i, i})``, which nothing in the
+    # emitted scope is called), while the same variable's section WRITE
+    # (stmt_hir's ``_lower_substring_assign``), its whole-variable READ
+    # (``_lower_variable``) and the prologue's own ``_ret_<name>_ = <result>``
+    # all name the ``_ret_`` parameter.  The mapping answers None for an
+    # ARRAY-valued result (``is_array_result_var`` — that one is written
+    # through a body-local view of the hidden buffer, named after the result
+    # variable), so the symbol table stays its authority there.
     if ext_info is not None:
         sname = ext_info["name"]
         module_name = ext_info["module"]
     else:
-        sname = sym.cpp_name if sym and sym.cpp_name else _safe_array_name(name)
+        sname = (_ret_var_name(name, ctx)
+                 or (sym.cpp_name if sym and sym.cpp_name
+                     else _safe_array_name(name)))
         module_name = ""
 
     if is_char or (is_char_arr and indices):

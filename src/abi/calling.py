@@ -146,11 +146,18 @@ def is_assumed_shape_char_array(cpp_type: Any) -> bool:
     binding it (``_emit_assumed_char_derefs``) and the runtime helper they
     meet at (``f2c::as_char_array``) cannot drift apart on which shapes take
     the descriptor route.
+
+    A DEFERRED-length element (``character(len=:), allocatable :: s(:)``,
+    element type ``fstring_dyn``) is NOT this shape: its element length lives
+    IN the descriptor (the elements update in place), so it crosses as the
+    descriptor OBJECT alone — no hidden length argument — exactly like a
+    numeric allocatable array.
     """
     from src.cpp_ir.cpp_types import CppArrayType, CppStringType
     return (isinstance(cpp_type, CppArrayType)
             and bool(getattr(cpp_type, 'is_assumed_shape', False))
-            and isinstance(cpp_type.element_type, CppStringType))
+            and isinstance(cpp_type.element_type, CppStringType)
+            and not getattr(cpp_type.element_type, 'deferred', False))
 
 
 def is_hidden_len_param(p: CppParam) -> bool:

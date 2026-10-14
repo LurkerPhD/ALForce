@@ -246,8 +246,11 @@ class DeclResolutionPass(Pass):
                         and not sym.is_dummy
                         and not _is_module_var
                         and isinstance(sym.cpp_type, CppArrayType)
-                        and isinstance(sym.cpp_type.element_type,
+                        and (isinstance(sym.cpp_type.element_type,
                                        CppFundamentalType)
+                             or (isinstance(sym.cpp_type.element_type,
+                                            CppStringType)
+                                 and sym.cpp_type.element_type.deferred))
                         and any(d.dim_expr == ":" for d in sym.dimensions)):
                     sym.cpp_type.owning_descriptor = True
 

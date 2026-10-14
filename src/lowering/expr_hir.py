@@ -1262,12 +1262,18 @@ def abi_descriptor_actual_ref(name: str,
     sym = ctx.global_symbols.get(name)
     cat = getattr(sym, 'cpp_type', None) if sym is not None else None
     from src.abi.calling import is_assumed_shape_char_array
-    if is_descriptor_view(cat) and not is_assumed_shape_char_array(cat):
+    if is_descriptor_view(cat):
         if getattr(cat, 'owning_descriptor', False):
             # A local owning descriptor is a plain body-local object: named
-            # exactly as the body declares it.
+            # exactly as the body declares it.  Checked BEFORE the CHARACTER
+            # exclusion below: that exclusion is about a CHARACTER assumed-shape
+            # DUMMY (which the ABI binds as ``fstrs_view``, not the descriptor),
+            # but a local ALLOCATABLE CHARACTER array IS the descriptor object
+            # (an element type with a run-time length updates in place), so it
+            # is passed by address exactly like the numeric case.
             return CppVariableRef(name=cpp_name_of(ctx.global_symbols, name))
-        if name in (ctx.unit_param_names or set()):
+        if not is_assumed_shape_char_array(cat) \
+                and name in (ctx.unit_param_names or set()):
             # Named as the BODY binds it: the prologue's ``cpp_name`` (a
             # dummy colliding with a C++ keyword or a Fortran intrinsic is
             # escaped there — ``default`` -> ``default_``, ``size`` ->

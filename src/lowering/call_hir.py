@@ -730,12 +730,13 @@ def _build_alt_return_stmts(call_expr: CppExpression, alt_returns: List[int],
     return [CppCompound(stmts=result)] if len(result) > 1 else result
 
 
-def _empty_arg_abi(param: HirParam) -> str:
+def _empty_arg_abi() -> str:
     """The ABI class of an omitted (OPTIONAL) dummy's placeholder slot.
 
     ``omitted`` emits a bare ``nullptr`` for the visible slot and no hidden
     length — the callee's hidden CHARACTER length, when the dummy reserves
-    one, is supplied as 0 by the ordinary trailing-length padding.
+    one, is supplied as 0 by the ordinary trailing-length padding.  The slot
+    is ``nullptr`` for EVERY omitted dummy, so no per-dummy input is needed.
     """
     return "omitted"
 
@@ -789,7 +790,7 @@ def _apply_keyword_args(stmt: HirCall, kw_pairs: List[Tuple[str, int]],
             return stmt
         ordered: List[HirCallArg] = [
             stmt.args[s] if s is not None
-            else HirCallArg(expr=None, arg_abi=_empty_arg_abi(callee_params[i]))
+            else HirCallArg(expr=None, arg_abi=_empty_arg_abi())
             for i, s in enumerate(slots[:last + 1])]
         return dataclasses.replace(stmt, args=ordered, keyword_args=[])
     ordered = [stmt.args[s] for s in slots[:last + 1] if s is not None]

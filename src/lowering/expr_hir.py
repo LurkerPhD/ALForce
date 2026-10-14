@@ -3407,14 +3407,14 @@ def _reorder_call_args(args: List[Any], keyword_args: Any,
     params = list(callee_params or [])
     if not pairs or not params or not args:
         return list(args)
-    # ``_apply_keyword_args`` needs the placeholder's ABI class, which is a
-    # property of the (POSITIONAL) placeholder HirParam it stands for.
+    # ``_apply_keyword_args`` leaves a ``None`` placeholder for an omitted
+    # OPTIONAL dummy; each becomes an ``omitted`` slot (``_empty_arg_abi``).
     ordered = _apply_keyword_args(
         HirCall(name=callee_name, args=list(args), keyword_args=pairs),
         pairs, params).args
-    return [HirCallArg(expr=None, arg_abi=_empty_arg_abi(params[i]))
+    return [HirCallArg(expr=None, arg_abi=_empty_arg_abi())
             if a is None else a
-            for i, a in enumerate(ordered)]
+            for a in ordered]
 
 
 def _call_keyword_arg_exprs(expr: HirFunctionCall,

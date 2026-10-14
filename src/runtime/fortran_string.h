@@ -2399,11 +2399,21 @@ inline size_t _slen(const std::string& s) { return s.size(); }
 template<size_t N> inline size_t _slen(const fstring<N>&) { return N; }
 inline size_t _slen(const fstring_view& s) { return s.capacity(); }
 inline size_t _slen(const fstring_dyn& s) { return s.capacity(); }
+// ``fortran_char`` — the deferred-length ALLOCATABLE descriptor's scalar
+// form, the one CHARACTER shape the enumeration above did not name.  Teaching
+// it to this pair is what the whole intrinsic family reads (``scan`` already
+// does; ``index``'s fallback below does too), so a deferred-length receiver
+// works for every intrinsic at once instead of one more overload per call.
+inline size_t _slen(const fortran_char& s) { return s.capacity(); }
 
 inline const char* _sptr(const std::string& s) { return s.data(); }
 template<size_t N> inline const char* _sptr(const fstring<N>& s) { return s.data(); }
 inline const char* _sptr(const fstring_view& s) { return s.data(); }
 inline const char* _sptr(const fstring_dyn& s) { return s.data(); }
+// ``data()``, not the class's ``operator const char*``: the raw pointer is the
+// one that goes null when the variable is deallocated, which is the state the
+// empty-value rule above answers.
+inline const char* _sptr(const fortran_char& s) { return s.data(); }
 // A ``const char*`` set already has its own pointer form; nothing to add.
 
 // Fortran SCAN compares the set's WHOLE declared extent: every character of
@@ -2449,6 +2459,66 @@ f2c_i4 scan(const S& s, const T& set, bool back = false) {
 template<typename S>
 f2c_i4 scan(const S& s, char c, bool back = false) {
     return _scan_n(_sptr(s), _slen(s), &c, 1, back);
+}
+
+// ── INDEX(s, sub, back) — the operand-shape fallback ─────────────
+//
+// INDEX is a SUBSTRING search (F2018 16.9.118), not a character-set scan:
+// every character of the needle must match in sequence.  The overload set
+// above names one entry per spelling the lowering emits (literal / char /
+// fstring<N> / fstring_view / fstring_dyn / std::string); a shape it does not
+// name had NO entry at all — the deferred-length receiver (``fortran_char``)
+// reported by the corpus, and likewise ``INDEX(view, view)``.  This fallback
+// is written in terms of the ``_sptr`` / ``_slen`` pair, so it accepts
+// exactly the operand shapes this header defines as CHARACTER: a shape is
+// taught to the whole family by teaching it that pair (see ``scan``), never
+// by adding one more overload per intrinsic.
+//
+// It is LESS specialized than every named overload above, so a spelling with
+// its own entry still gets it.  ``substr_proxy`` is EXCLUDED on purpose: a
+// section already binds the named ``index(..., const substr_proxy<S>&)``
+// overloads (which materialize a ``std::string`` first), and letting this
+// fallback take a proxy reads the section's OWNER through a view whose
+// lifetime is the full expression — a stack-use-after-scope, measured to
+// answer 0 at -O2 where the named overload answers the position.
+template<typename S, typename T>
+f2c_i4 _index_n(const S& s, const T& sub, bool back, int) {
+    const char* n = _sptr(sub);
+    const size_t nlen = n ? _slen(sub) : 0;
+    if (nlen == 0) return 1;                      // INDEX(s, '') = 1
+    const char* h = _sptr(s);
+    const size_t hlen = h ? _slen(s) : 0;
+    if (nlen > hlen) return 0;
+    if (back) {
+        for (size_t i = hlen - nlen + 1; i-- > 0; ) {
+            if (std::memcmp(h + i, n, nlen) == 0) return static_cast<f2c_i4>(i + 1);
+        }
+    } else {
+        for (size_t i = 0; i + nlen <= hlen; ++i) {
+            if (std::memcmp(h + i, n, nlen) == 0) return static_cast<f2c_i4>(i + 1);
+        }
+    }
+    return 0;
+}
+
+// The generic INDEX binds only when BOTH operands are CHARACTER AND neither is
+// a section (a section keeps its named overloads, above).
+template<typename X> struct _is_index_proxy : std::false_type {};
+template<typename S> struct _is_index_proxy<substr_proxy<S>> : std::true_type {};
+
+template<typename X, typename = void> struct _is_index_operand : std::false_type {};
+template<typename X>
+struct _is_index_operand<X, std::void_t<
+        decltype(_slen(std::declval<const std::decay_t<X>&>())),
+        decltype(_sptr(std::declval<const std::decay_t<X>&>()))>>
+    : std::integral_constant<bool, !_is_index_proxy<std::decay_t<X>>::value> {};
+template<typename X>
+inline constexpr bool _is_index_operand_v = _is_index_operand<X>::value;
+
+template<typename R = f2c_i4, typename S, typename T,
+         std::enable_if_t<_is_index_operand_v<S> && _is_index_operand_v<T>, int> = 0>
+inline R index(const S& s, const T& sub, bool back = false) {
+    return static_cast<R>(_index_n(s, sub, back, 0));
 }
 
 // ── VERIFY(s, set, back) — find first char NOT in set ──

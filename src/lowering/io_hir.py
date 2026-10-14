@@ -179,6 +179,35 @@ def _cpp_var_name(name: str, ctx: Optional[LowerContext]) -> str:
     return name.lower()
 
 
+def _render_io_input_ref(raw: Any, ctx: LowerContext) -> str:
+    """Render a scalar-int-expr I/O INPUT specifier (POS=/REC=) to C++ text.
+
+    Shapes that reach here: an empty marker (``None`` / ``""``), an INTEGER
+    literal (``int``, or a ``HirLiteral`` carrying ``value``), a bare variable
+    name (``str``, mapped through the symbol table), or a full HIR expression —
+    an array element or a derived-type component designator ``r%ipos``.
+    Reading only ``.value`` / ``str(...)`` (the old behaviour) flattened the
+    designator to its base name, so ``read(pos=r%ipos)`` emitted ``pos(r)`` and
+    the component name fell into the neighbouring slot.
+    """
+    if raw is None or raw == "":
+        return ""
+    if isinstance(raw, bool):
+        return str(int(raw))
+    if isinstance(raw, (int, float)):
+        return str(int(raw))
+    if isinstance(raw, str):
+        return _cpp_var_name(raw, ctx)
+    if hasattr(raw, 'value'):
+        val = getattr(raw, 'value')
+        if isinstance(val, bool):
+            return str(int(val))
+        if isinstance(val, (int, float)):
+            return str(int(val))
+    e = lower_expr(raw, ctx)
+    return e.render() if e is not None else ""
+
+
 def _lower_iostat_spec(value: Any, ctx: LowerContext
                        ) -> Union[str, CppExpression]:
     """Lower an IOSTAT specifier to a C++ variable name or expression.
@@ -684,15 +713,7 @@ def _extract_io_specifiers(stmt: HirIoStmt, ctx: LowerContext
                            ) -> Tuple[str, Union[str, CppExpression], int, int, str]:
     """Extract REC/IOSTAT/ERR/END/ADVANCE specifier values from the I/O statement."""
     # ── Extract specifier values ──
-    rec_raw = stmt.rec
-    rec_str = ""
-    if rec_raw is not None:
-        if hasattr(rec_raw, 'value'):
-            rec_str = str(rec_raw.value)
-        elif isinstance(rec_raw, (int, float)):
-            rec_str = str(int(rec_raw))
-        else:
-            rec_str = str(rec_raw)
+    rec_str = _render_io_input_ref(stmt.rec, ctx)
 
     iostat_var = _lower_iostat_spec(stmt.iostat_var or "", ctx)
     err_label = stmt.err_label or 0
@@ -879,13 +900,7 @@ def _lower_read(stmt: HirIoStmt, ctx: LowerContext,
     no_format = not (getattr(stmt, 'fmt', '') or '') and not stmt.fmt_label
     unformatted = no_format
 
-    pos_raw = getattr(stmt, 'pos', None)
-    pos_str = ""
-    if pos_raw is not None:
-        if hasattr(pos_raw, 'value'):
-            pos_str = str(pos_raw.value)
-        else:
-            pos_str = str(pos_raw)
+    pos_str = _render_io_input_ref(getattr(stmt, 'pos', None), ctx)
 
     return [CppReadStmt(
         unit=unit,

@@ -6733,9 +6733,16 @@ class FortranParser(_ExprMixin):
             saved_pos = self.pos
             name_token = self.advance()
             val = name_token.value.lower()
-            # Check if identifier is followed by '(' → array subscript or function call.
-            # If so, parse as a full expression to preserve the subscript.
-            if self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(":
+            # Check if identifier is followed by '(' (array subscript /
+            # function call) or '%' (derived-type component): parse as a full
+            # expression to preserve the designator.  A specifier value is an
+            # expression (F2018 R1209 scalar-int-expr / scalar-default-char-expr),
+            # so ``POS=r%ipos`` is ONE designator — taking only the leading name
+            # dropped ``%ipos``, which then landed in the next positional slot
+            # (``read(u, ipos).pos(r)``, 'ipos' undeclared).  The INQUIRE path
+            # (_parse_inquire_spec_value) already keeps both.
+            if self.peek().kind == TokenKind.DELIMITER \
+                    and self.peek().value in ("(", "%"):
                 self.pos = saved_pos
                 expr = self.parse_expression()
                 val = self._io_expr_to_dict(expr)

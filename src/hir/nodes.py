@@ -811,7 +811,10 @@ class HirIoStmt(HirStmt):
     fmt_label: int = 0                   # FORMAT label reference
     fmt_expr: Optional[HirExpr] = None   # FunctionCall as format (e.g. dynfmt(i))
     rec: Any = None                      # direct-access record number
-    pos: Optional[int] = None            # stream position (POS=; None = not specified)
+    # POS= is a scalar-int-expr (F2018 R1209): a literal (int), a bare variable
+    # name (str), or a full expression — array element / component ``r%ipos``
+    # (HirExpr).  One field, three shapes (same contract as ``rec``/``iostat_var``).
+    pos: Any = None                      # stream position (POS=; None = not specified)
     io_list: List[Optional[HirExpr]] = field(default_factory=list)
     internal_file: Any = None            # CHARACTER variable for internal I/O
     # ── OPEN/CLOSE specifiers ──

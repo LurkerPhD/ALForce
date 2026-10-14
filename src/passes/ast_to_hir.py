@@ -1079,6 +1079,21 @@ class FortranASTToHIRPass(Pass):
             expr = self._convert_expr(raw) if isinstance(raw, dict) else None
             return ("" if expr is not None else raw), expr
 
+        def _as_input_ref(key: str) -> Any:
+            """Convert a scalar-int-expr INPUT specifier (POS=/REC=).
+
+            An expression-dict value (array element ``rec(i)`` or derived-type
+            component ``r%ipos``) becomes typed HIR so lowering renders the
+            full designator; a bare integer/name stays as-is.  This is the same
+            one-field-two-shapes contract ``iostat_var`` already uses.
+            """
+            raw = node.get(key)
+            if isinstance(raw, dict):
+                converted = self._convert_expr(raw)
+                if converted is not None:
+                    return converted
+            return raw
+
         status, status_expr = _split_char_spec("status")
         access, access_expr = _split_char_spec("access")
         form, form_expr = _split_char_spec("form")
@@ -1103,7 +1118,7 @@ class FortranASTToHIRPass(Pass):
             fmt=str(node.get("fmt", "")),
             fmt_label=node.get("fmt_label", 0),
             fmt_expr=fmt_expr,
-            rec=node.get("rec"),
+            rec=_as_input_ref("rec"),
             internal_file=internal_file,
             io_list=[self._convert_expr(i) for i in io_list_raw
                      if isinstance(i, dict)],
@@ -1126,7 +1141,7 @@ class FortranASTToHIRPass(Pass):
             pad_expr=pad_expr,
             blank=blank,
             blank_expr=blank_expr,
-            pos=node.get("pos"),
+            pos=_as_input_ref("pos"),
             err_label=node.get("err_label", 0),
             end_label=node.get("end_label", 0),
             iostat_var=iostat_var,

@@ -3227,6 +3227,58 @@ inline std::string operator+(const fstring<N>& fs, const fstring_view& v) {
     return result;
 }
 
+// fstring_view // fstring_dyn and fstring_dyn // fstring_view — an
+// assumed-length CHARACTER*(*) dummy concatenated with a DEFERRED-length
+// CHARACTER value (a runtime-length function result, which the lowering
+// materializes as ``f2c::retbuf`` -> ``fstring_dyn``; e.g. the 016-json-fortran
+// ``ucs4_str//to_unicode(def_str)`` pair).  Same std::string result and
+// declared-length semantics as the view operators above — reachable only as
+// free functions because neither class can name the other in a member
+// signature (fstring_view is defined before fstring_dyn).  Each operand
+// contributes its own LEN; never a strlen through operator const char*().
+inline std::string operator+(const fstring_view& v, const fstring_dyn& d) {
+    std::string result(v.data(), v.len());
+    result.append(d.data(), d.len());
+    return result;
+}
+
+inline std::string operator+(const fstring_dyn& d, const fstring_view& v) {
+    std::string result(d.data(), d.len());
+    result.append(v.data(), v.len());
+    return result;
+}
+
+// Same pair for the OTHER deferred-length spelling: ``fortran_char`` is the
+// ABI descriptor a deferred-length CHARACTER crosses an interface by (the
+// local/owning sibling of ``fstring_dyn``), so the identical Fortran
+// concatenation — an assumed-length CHARACTER*(*) dummy with a deferred-length
+// CHARACTER — emits ``fortran_char`` on one side depending on where the value
+// lives.  Without these the corpus's ``tmp = tmp + s2`` (016-json-fortran
+// replace_string) has no viable operator+.  The descriptor buffer is sized to
+// the DATA and is not NUL-terminated, so the length is taken from ``size()``,
+// never from the implicit operator const char*().
+inline std::string operator+(const fortran_char& a, const fstring_view& v) {
+    std::string result(a.data() ? a.data() : "", a.size());
+    result.append(v.data(), v.len());
+    return result;
+}
+
+inline std::string operator+(const fstring_view& v, const fortran_char& a) {
+    std::string result(v.data(), v.len());
+    result.append(a.data() ? a.data() : "", a.size());
+    return result;
+}
+
+// Two deferred-length CHARACTER operands: ``tmp = tmp//str`` where both are
+// ``character(kind=CK,len=:), allocatable`` (016-json-fortran replace_string
+// accumulates into a descriptor from a descriptor).  Neither is a view, so no
+// member overload and no proxy either.
+inline std::string operator+(const fortran_char& a, const fortran_char& b) {
+    std::string result(a.data() ? a.data() : "", a.size());
+    result.append(b.data() ? b.data() : "", b.size());
+    return result;
+}
+
 // ── Free comparison operators: const char* <cmp> fstring<N> ─────
 template<size_t N>
 inline bool operator==(const char* s, const fstring<N>& fs) { return fs == s; }

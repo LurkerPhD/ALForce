@@ -1,0 +1,66 @@
+landed_file	source_dg_file	cluster	outcome	reason
+tests/codegen_check/gap_dg_default_initialization_6.f90	default_initialization_6.f90	array-constructor-or-operator	CPP_BUILD_FAIL	array constructor / whole-array operator: expected unqualified-id before ‘.’ token
+tests/e2e_single/gap_dg_eoshift.f90	eoshift.f90	array-constructor-or-operator	CPP_BUILD_FAIL	array constructor / whole-array operator: no matching function for call to ‘eoshift(<brace-enclosed initializer list>, int)’
+tests/e2e_single/gap_dg_index_3.f90	index_3.f90	array-constructor-or-operator	CPP_BUILD_FAIL	g++ compile rc=1 (/home/lurker/.cache/dg_triage/full/e2e/work/index_3.f90.r0/conv/index_3.cpp:21:27: error: no matching function for call to ‘index<)
+tests/e2e_single/gap_dg_boz_dble.f90	boz_dble.f90	behaviour-diff	DIFF	exit 1 vs reference 0
+tests/e2e_single/gap_dg_initialization_11.f90	initialization_11.f90	behaviour-diff	DIFF	exit 1 vs reference 0 (and stdout differs)
+tests/e2e_single/gap_dg_pr85521_1.f90	pr85521_1.f90	behaviour-diff	DIFF	stdout differs (1 lines)
+tests/e2e_single/gap_dg_pr85521_2.f90	pr85521_2.f90	behaviour-diff	DIFF	stdout differs (1 lines)
+tests/e2e_single/gap_dg_internal_readwrite_1.f90	internal_readwrite_1.f90	char-literal-emission	CPP_BUILD_FAIL	a character literal is emitted malformed: empty character constant
+tests/e2e_single/gap_dg_read_3.f90	read_3.f90	char-literal-emission	CPP_BUILD_FAIL	a character literal is emitted malformed: empty character constant
+tests/e2e_single/gap_dg_namelist_53.f90	namelist_53.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: conversion from ‘f2c::fstring<30>’ to ‘int’ is ambiguous
+tests/e2e_single/gap_dg_pointer_init_12.f90	pointer_init_12.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no match for ‘operator=’ (operand types are ‘f2c::scalar_ptr<f2c::fstring_dyn>’ and ‘f2c::fstri
+tests/e2e_single/gap_dg_pr77942.f90	pr77942.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: conversion from ‘const char [2]’ to non-scalar type ‘f2c::array<f2c::fstring<1> >’ {aka ‘f2c::a
+tests/codegen_check/gap_dg_string_4.f90	string_4.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no match for call to ‘(test3_()::<lambda(f2c::fstring<2>)>) (const char [3], void*)’
+tests/e2e_single/gap_dg_c_ptr_tests_16.f90	c_ptr_tests_16.f90	convert-failed-other	CONVERT_FAIL	run_pipeline rc=1, 0 .cpp emitted
+tests/e2e_single/gap_dg_implicit_12.f90	implicit_12.f90	convert-failed-other	CONVERT_FAIL	run_pipeline rc=1, 0 .cpp emitted
+tests/e2e_single/gap_dg_char_decl_2.f90	char_decl_2.f90	cpp-compile-other	CPP_BUILD_FAIL	invalid conversion from ‘const char*’ to ‘size_t’ {aka ‘long unsigned int’} [-fpermissive]
+tests/codegen_check/gap_dg_common_21.f90	common_21.f90	cpp-compile-other	CPP_BUILD_FAIL	‘f2c_i4 jj_()’ redeclared as different kind of entity
+tests/codegen_check/gap_dg_interface_54.f90	interface_54.f90	cpp-compile-other	CPP_BUILD_FAIL	could not convert ‘cslect_()’ from ‘void’ to ‘bool’
+tests/e2e_single/gap_dg_simplify_modulo.f90	simplify_modulo.f90	cpp-compile-other	CPP_BUILD_FAIL	call of overloaded ‘modulo_int(float, float)’ is ambiguous
+tests/e2e_single/gap_dg_pr61775.f90	pr61775.f90	crash	CRASH	killed by signal 11
+tests/e2e_single/gap_dg_pr85520.f90	pr85520.f90	crash	CRASH	killed by signal 6: terminate called after throwing an instance of 'std::length_error'
+tests/e2e_single/gap_dg_enum_1.f90	enum_1.f90	duplicate-emission	CPP_BUILD_FAIL	a unit is emitted more than once: redefinition of ‘void MAIN__()’
+tests/e2e_single/gap_dg_function_charlen_2.f90	function_charlen_2.f90	duplicate-emission	CPP_BUILD_FAIL	a unit is emitted more than once: redefinition of ‘void MAIN__()’
+tests/e2e_single/gap_dg_ishft_2.f90	ishft_2.f90	intrinsic-as-external	CPP_BUILD_FAIL	a builtin is used as a procedure name that is undeclared or has the wrong arity: too few arguments to function ‘f2c_i4 ishftc_(void*, void*, void*)’
+tests/e2e_single/gap_dg_maskl_1.f90	maskl_1.f90	intrinsic-as-external	LINK_FAIL	an intrinsic/whole-array builtin is emitted as a call to an external procedure: maskl_
+tests/e2e_single/gap_dg_maskr_1.f90	maskr_1.f90	intrinsic-as-external	LINK_FAIL	an intrinsic/whole-array builtin is emitted as a call to an external procedure: maskr_
+tests/e2e_single/gap_dg_rrspacing_1.f90	rrspacing_1.f90	intrinsic-as-external	LINK_FAIL	an intrinsic/whole-array builtin is emitted as a call to an external procedure: rrspacing_
+tests/e2e_single/gap_dg_namelist_31.f90	namelist_31.f90	io-namelist-runtime	CPP_BUILD_FAIL	the namelist I/O builder's API does not match the emitted call: no matching function for call to ‘f2c::namelist_write_builder::add(const char [2], f2c::array<fl
+tests/e2e_single/gap_dg_pr18392.f90	pr18392.f90	io-namelist-runtime	CPP_BUILD_FAIL	the namelist I/O builder's API does not match the emitted call: no matching function for call to ‘f2c::namelist_read_builder::add(const char [2], foo&)’
+tests/e2e_single/gap_dg_minmaxloc_6.f90	minmaxloc_6.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘maxloc<f2c_i4>(f2c::array<float>&, int, f2c::arr<f2c_l4, 1>)’
+tests/e2e_single/gap_dg_pr81849.f90	pr81849.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘any(bool)’
+tests/e2e_single/gap_dg_shape_3.f90	shape_3.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘shape(f2c_i4&)’
+tests/codegen_check/gap_dg_end_associate_label_1.f90	end_associate_label_1.f90	lowering-failed	CONVERT_FAIL	HIR lowering failed (E030)
+tests/e2e_single/gap_dg_goto_4.f90	goto_4.f90	lowering-failed	CONVERT_FAIL	HIR lowering failed (E030)
+tests/e2e_single/gap_dg_pr98408.f90	pr98408.f90	lowering-failed	CONVERT_FAIL	HIR lowering failed (E030)
+tests/codegen_check/gap_dg_pr100949.f90	pr100949.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘z’ was not declared in this scope
+tests/codegen_check/gap_dg_pr67496.f90	pr67496.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘a’ was not declared in this scope
+tests/e2e_single/gap_dg_pr69514_1.f90	pr69514_1.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘x’ was not declared in this scope
+tests/e2e_single/gap_dg_transpose_5.f90	transpose_5.f90	name-declaration-mismatch	CPP_BUILD_FAIL	g++ compile rc=1 (/home/lurker/.cache/dg_triage/full2/e2e/work/transpose_5.f90.r0/conv/transpose_5.cpp:20:22: error: expected ‘]’ before ‘,’ token)
+tests/e2e_single/gap_dg_and_or_xor.f90	and_or_xor.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)
+tests/codegen_check/gap_dg_initialization_26.f90	initialization_26.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)
+tests/codegen_check/gap_dg_proc_ptr_comp_38.f90	proc_ptr_comp_38.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)
+tests/codegen_check/gap_dg_used_types_21.f90	used_types_21.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)
+tests/e2e_single/gap_dg_cshift_nan_1.f90	cshift_nan_1.f90	pipeline-crash	CONVERT_FAIL	the pipeline itself aborted
+tests/e2e_single/gap_dg_is_contiguous_1.f90	is_contiguous_1.f90	pipeline-crash	CONVERT_FAIL	the pipeline itself aborted
+tests/e2e_single/gap_dg_implied_do_1.f90	implied_do_1.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: ‘const struct f2c::implied_do_ref<int>’ has no member named ‘data’
+tests/codegen_check/gap_dg_optional_mask.f90	optional_mask.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: ‘const struct f2c::fortran_array<float, 1>’ has no member named ‘capacity’
+tests/codegen_check/gap_dg_simplify_cshift_3.f90	simplify_cshift_3.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: no match for call to ‘(f2c::ptr_array<float>) (<brace-enclosed initializer list>, <brace-enclosed initializer list>, f2
+tests/e2e_single/gap_dg_PR100094.f90	PR100094.f90	procedure-as-actual-abi	CPP_BUILD_FAIL	a procedure passed as an actual argument, or a void/valued-return mismatch: return-statement with a value, in function returning ‘void’ [-fpermissive]
+tests/e2e_single/gap_dg_select_type_43.f90	select_type_43.f90	procedure-as-actual-abi	CPP_BUILD_FAIL	a procedure passed as an actual argument, or a void/valued-return mismatch: return-statement with a value, in function returning ‘void’ [-fpermissive]
+tests/e2e_single/gap_dg_forall_6.f90	forall_6.f90	runtime-header-defect	CPP_BUILD_FAIL	the C++ runtime's own header does not compile for this type: use of deleted function ‘void std::vector<bool, _Alloc>::data() [with _Alloc = f2c::_no_init_alloca
+tests/e2e_single/gap_dg_pr47757-1.f90	pr47757-1.f90	runtime-header-defect	CPP_BUILD_FAIL	the C++ runtime's own header does not compile for this type: use of deleted function ‘void std::vector<bool, _Alloc>::data() [with _Alloc = f2c::_no_init_alloca
+tests/e2e_single/gap_dg_c_sizeof_6.f90	c_sizeof_6.f90	same-file-unit-not-emitted	LINK_FAIL	g++ link rc=1 (undefined: c_sizeof_)
+tests/e2e_single/gap_dg_null_4.f90	null_4.f90	same-file-unit-not-emitted	LINK_FAIL	g++ link rc=1 (undefined: null_)
+tests/e2e_single/gap_dg_do_concurrent_basic.f90	do_concurrent_basic.f90	timeout	TIMEOUT	TIMEOUT
+tests/e2e_single/gap_dg_do_concurrent_shared.f90	do_concurrent_shared.f90	timeout	TIMEOUT	TIMEOUT
+tests/codegen_check/gap_dg_array_constructor_35.f90	array_constructor_35.f90	unresolved-name-H007	CONVERT_FAIL	a name resolves to no symbol in the scoped table (H007)
+tests/e2e_single/gap_dg_pr59910.f90	pr59910.f90	unresolved-name-H007	CONVERT_FAIL	a name resolves to no symbol in the scoped table (H007)
+tests/codegen_check/gap_dg_transfer_resolve_4.f90	transfer_resolve_4.f90	unresolved-name-H007	CONVERT_FAIL	a name resolves to no symbol in the scoped table (H007)
+tests/e2e_single/gap_dg_associate_75.f90	associate_75.f90	unsupported-type-kind	CONVERT_FAIL	type_mapping refuses a kind it cannot map (E013)
+tests/e2e_single/gap_dg_unlimited_polymorphic_18.f90	unlimited_polymorphic_18.f90	unsupported-type-kind	CONVERT_FAIL	type_mapping refuses a kind it cannot map (E013)
+tests/codegen_check/gap_dg_func_result_5.f90	func_result_5.f90	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)
+tests/e2e_single/gap_dg_pr91553.f90	pr91553.f90	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)
+tests/e2e_single/gap_dg_pr93600_2.f90	pr93600_2.f90	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)
+tests/e2e_single/gap_dg_transfer_simplify_11.f90	transfer_simplify_11.f90	untyped-expression-H008	CONVERT_FAIL	run_pipeline rc=0, 0 .cpp emitted

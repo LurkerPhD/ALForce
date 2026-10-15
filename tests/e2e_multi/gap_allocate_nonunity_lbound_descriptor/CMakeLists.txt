@@ -13,7 +13,9 @@
 #   ALLOCATE(LOGICAL_VEC(NROW1:NROW2),STAT=IERR)  (and REAL_VEC)
 #
 # arr_m.f90 and consumer.f90 are converted to C++; driver.f90 stays native and
-# passes NROW1=3, so a default-1 lower bound misaddresses every element.
+# calls consume with NROW1=3 (above the default 1) and NROW1=0 (below it), so
+# both a default-1 lower bound misaddresses every element and a lower bound
+# moved without the upper one mis-sizes SIZE().
 
 include(../../cmake/alforce_test.cmake)
 

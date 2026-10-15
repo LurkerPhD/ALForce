@@ -318,7 +318,19 @@ class CallABIClassifierPass(Pass):
                             entry_names: Optional[Set[str]],
                             local_var_refs: AbstractSet[str]) -> None:
         """Classify one call's argument ABIs (CALL and function calls)."""
-        callee_name = node.name.lower()
+        # The per-position indexes below (``char_index`` / ``ac_index`` /
+        # ``_char_desc_index``) are keyed by the PROCEDURE reached, which for a
+        # type-bound reference is NOT ``node.name``: that is the BINDING
+        # spelling (``o%get_path``, ``o%alias``), and for a GENERIC or renamed
+        # binding it is not the procedure's name at all.  A lookup under the
+        # binding spelling finds no entry, so every deferred-length CHARACTER
+        # actual of such a call was classified against an EMPTY index and
+        # crossed as data+len where the callee's declaration says descriptor
+        # (measured on json-fortran's ``json%get_path(p, path, found)``, whose
+        # binding is ``get_path`` and whose procedure is ``json_get_path``).
+        # ``reached_call_name`` is the same authority the signature lookup
+        # below already uses, so the two can no longer disagree.
+        callee_name = reached_call_name(node) or (node.name or '').lower()
         callee_char_dict = char_index.get(callee_name, {})
         ac_set = ac_index.get(callee_name, set())
         callee_desc_set = (self._char_desc_index or {}).get(
@@ -330,9 +342,33 @@ class CallABIClassifierPass(Pass):
         # whether its polymorphic dummies take the descriptor — reading the
         # binding spelling here would find no signature and silently classify
         # every written actual as a plain scalar.
-        callee_sig = self._callee_signatures.get(reached_call_name(node))
+        callee_sig = self._callee_signatures.get(callee_name)
         dummies = call_actual_dummies(node, self._callee_signatures,
                                       self._struct_bindings)
+        # A type-bound reference with a PASS binding NEVER WRITES the
+        # passed-object dummy, and the callee declares it as its first dummy
+        # (F2018 R447/R742) — which is why ``binding_dummy_lists`` strips it
+        # from the per-actual dummy lists, and why the lowering prepends it
+        # (``call_hir._bound_call_stmt``).  The association is therefore asked
+        # of the dummy list AS THE CALL WRITES IT, and its answer — an index
+        # into THAT list (positional or by NAME, F2018 15.5.2.4) — shifted by
+        # the passed-object count to name the position the callee's
+        # DECLARATION holds there, which is the key space the per-position
+        # indexes live in.  Unshifted, every actual of a PASS reference was
+        # classified against its PREDECESSOR's dummy: json-fortran's
+        # ``json%get_current_line_from_file_stream(iunit, line)`` (``line``
+        # written at 1, declared at 2) passed the deferred-length CHARACTER as
+        # data+len, and the callee read a descriptor struct out of the
+        # character buffer — the SIGSEGV the whole 016 corpus died of.
+        # Whether the object is there at all is the reached BINDING's other
+        # half, recorded on the designator by ExprTypeResolutionPass (the
+        # authority ``call_counts`` sizes the ABI slots from).
+        _via = getattr(node, 'called_via', None)
+        _params = [getattr(p, 'name', '')
+                   for p in (callee_sig or {}).get("params") or []]
+        _passed_object = 1 if (_via is not None and _params
+                               and not getattr(_via, 'bound_nopass', False)
+                               ) else 0
         # Which DUMMY each written actual binds: an actual written
         # ``dummy=value`` binds to the dummy it NAMES (F2018 15.5.2.4), so the
         # actual's POSITION is not the dummy's position.  ``char_index`` /
@@ -343,14 +379,13 @@ class CallABIClassifierPass(Pass):
         # calls are unaffected: both projections are the identity there.
         _slots = associate_actuals(
             len(node.args), getattr(node, 'keyword_args', None) or [],
-            [getattr(p, 'name', '') for p in (callee_sig or {}).get("params")
-             or []])
+            _params[_passed_object:])
         _slot_of = ({actual: di for di, actual in enumerate(_slots)
                      if actual is not None} if _slots is not None else {})
         for i, a in enumerate(node.args):
             if not isinstance(a, HirCallArg):
                 continue
-            di = _slot_of.get(i, i)
+            di = _slot_of.get(i, i) + _passed_object
             # A written actual bound to a POLYMORPHIC (``class(t)``) dummy of
             # a NATIVE module procedure crosses as the compiler's descriptor,
             # not as the object's address (see ``abi/arg_classes.py``

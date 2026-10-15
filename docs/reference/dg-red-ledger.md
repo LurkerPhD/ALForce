@@ -214,7 +214,81 @@ Mechanical constraints applied while picking:
 
 | path | content |
 |---|---|
-| `tests/e2e_single/gap_dg_*` | 50 e2e representatives |
-| `tests/codegen_check/gap_dg_*` | 15 convert-only representatives |
-| `docs/reference/dg-red-landed.tsv` | one row per landed file: `landed_file / source_dg_file / cluster / outcome / reason` |
+| `tests/e2e_single/gap_dg_*` | 66 e2e representatives (the first batch's landed set) |
+| `tests_mine/e2e_single/gap_dg_*` | the 1310 remaining landable `e2e` cases, run only through `test.py run --dir` |
+| `tests_mine_codegen_noland/` | the 420 `convert_only` cases — NOT landed, see §9 |
+| `docs/reference/dg-red-landed.tsv` | one row per red case: `landed_file / source_dg_file / cluster / outcome / reason / status` |
 | `/home/lurker/.cache/dg_triage/report_final/keep_red/` | the full 2371 red sources (not in the repository) |
+
+## 8. The full landing (batch 3)
+
+Sections 3 and 4 describe the first batch's choice: 65 representatives, one per
+cluster. The whole landable remainder has since been prepared too, because a red
+cluster's membership is the verification set only while the cluster is open —
+with the cases in the tree, a fix's blast radius is measured by the harness
+rather than by a hand-read of `keep_red/`.
+
+**The remainder lives in `tests_mine/`, not `tests/`, and is run with
+`python3 scripts_v2/test.py run --dir tests_mine`.** The reason is the acceptance
+contract: the repository's suite is all-green, and 1310 red cases inside it would
+break exactly that. A `--dir` root is outside the default CMake glob (which is
+`${TESTS}/e2e_single/*.f`, with `${TESTS}` defaulting to `<repo>/tests`), so the
+default gate is untouched while the mine's cases are judged by the SAME harness —
+same verdict edges, same reference build, same diff. The tree is a parameter, not
+a second engine.
+
+The routing is by the mine's `category` column, and nothing else:
+
+| category | destination | kind |
+|---|---|---|
+| `e2e` | `tests_mine/e2e_single/` | reference exe + convert + cpp exe + stdout diff |
+| `convert_only` | `tests_mine_codegen_noland/` | **not landable as-is — §9** |
+
+The original file name is kept, prefixed `gap_dg_` (the mine's registry keys
+some cases on the name). The `dg-*` directives ride along inside the appended
+original bytes; the header block above them is this repository's provenance
+comment. Every landed file's tail is byte-identical to its `keep_red/` source.
+
+Excluded, with the reason recorded in the `status` column of
+`dg-red-landed.tsv` — never silently dropped:
+
+| status | n | why |
+|---|---|---|
+| `landed` | 1796 | — the ledger's own count; 66 are in `tests/`, 1310 in `tests_mine/e2e_single/`, and 420 are the `convert_only` cases that §9 shows cannot be landed as-is |
+| `excluded-refbuild:<configs>` | 288 | the case's OWN source does not compile under one or more of the harness's four configs, so its reference edge fails there and the stem reports `FORTRAN_BUILD_FAIL` whatever alforce does (section 5's rule, applied to the whole set) |
+| `excluded-extension` | 267 | `.f03` (230) / `.f08` (37) in a destination whose CMake glob carries `.f` / `.f90` (codegen_check) or `.f` / `.f90` / `.F` / `.F90` (e2e_single); re-spelling the file is not an option, because the name is what the mine's registry keys on |
+| `excluded-env:<name>` | 17 | reaches into the environment or the clock (`date_and_time`, `cpu_time`, `random_seed`, `mvbits`, `execute_command_line`): not a determinism-stable gap |
+| `excluded-companion` | 4 | `dg-additional-sources` / `dg-aux-*`: needs a second file, so neither single-file kind can carry it |
+
+The `status` column is the one addition to the TSV: the five original columns
+are unchanged, and every row that predates this landing keeps its text exactly.
+Screened and screened-out alike get a row, so `grep -c 'excluded-'` is the
+honest count of what was not landed.
+
+## 9. Why the `convert_only` cases are not landed
+
+The `codegen_check` kind judges by **`CHECK:` assertions in the source**
+(`f2c_check.py`), not by a build or a run. The mine's `convert_only` cases come
+from gfortran.dg, whose tests carry `dg-*` directives and no `CHECK:` lines —
+verified: **0 of the 420** contain one, against 3 of the 15 first-batch
+representatives (which a later commit, `9734e9cb`, gave assertions by hand).
+
+`f2c_check.py` answers a source with no assertion at all with
+`FAIL: no CHECK assertions found` and exit 1. So every one of the 420 would be
+red for a reason that has nothing to do with its mined failure: fixing the bug a
+case was mined for would not turn it green, and the verdict would say nothing
+about alforce. Landing them would put 420 permanently-red fixtures in the tree
+and add no signal.
+
+They are kept, unlanded, in `tests_mine_codegen_noland/`, and their ledger rows
+still read `landed`. Landing them needs one of:
+
+* an assertion per case — 420 of them, each of which must express "this
+  construct converts" or "it does not" in a way `f2c_check.py` can evaluate; or
+* a kind that judges a convert-only case by its conversion outcome rather than
+  by assertions in the source, which is a harness change, not a landing change.
+
+This is the same shape as the first batch's 15 representatives, which are
+`convert_only` cases that were made expressible by hand. It is a property of the
+destination, not of this landing; the landing is only what made its scale
+visible.

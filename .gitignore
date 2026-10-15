@@ -149,3 +149,6 @@ tdd_audit/
 # build tree at a time.  It is 0 bytes of state (the flock IS the lock; the file
 # only carries a diagnostic pid) and lives at the repo root.
 .test_build.lock
+
+# The mine's convert_only cases: not landable (see docs/reference/dg-red-ledger.md §9)
+/tests_mine_codegen_noland/

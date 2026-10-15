@@ -292,3 +292,45 @@ This is the same shape as the first batch's 15 representatives, which are
 `convert_only` cases that were made expressible by hand. It is a property of the
 destination, not of this landing; the landing is only what made its scale
 visible.
+
+## 10. The 13 cases whose reference never got its own `dg-options`
+
+A test in the mine declares the flags it needs (`{ dg-options "-finit-integer=1
+..." }`), and the reference build must use them.  This harness compiles every
+reference with ONE fixed flag set (`-std=legacy -fcray-pointer
+-fallow-argument-mismatch -fallow-invalid-boz -fdec -finit-character=32
+-finit-local-zero -O3`, read from `build.ninja`); a test's own options are not
+applied.  So for 13 cases the reference runs under the DEFAULT semantics, exits
+non-zero, and `verify.py` — which requires the C++ side to exit 0 — records DIFF.
+
+The C++ is faithful: measured, `ref_rc == cpp_rc != 0` for all 13, with both
+stdouts empty.
+
+| stem | `{ dg-options }` | ref rc | cpp rc |
+|---|---|---|---|
+| init_flag_2 | `-finit-integer=1 -finit-logical=true -finit-real=zero` | 5 | 5 |
+| init_flag_3 | `-finit-integer=-1 -finit-logical=false …` | 1 | 1 |
+| init_flag_4 | `-finit-real=inf` | 1 | 1 |
+| init_flag_5 | `-finit-real=-inf` | 1 | 1 |
+| init_flag_6 | `-finit-character=32` | 1 | 1 |
+| init_flag_7 | `-finit-integer=101` | 2 | 2 |
+| init_flag_10 | `-finit-real=NAN` | 2 | 2 |
+| pr71523_2 | `-finit-integer=12345 -fautomatic -fmax-stack-var-size=8` | 1 | 1 |
+| backslash_2 | `-fbackslash` | 1 | 1 |
+| cr_lf | `-fbackslash` | 1 | 1 |
+| list_read_11 | `-fbackslash` | 2 | 2 |
+| fmt_error_9 | (none matched; `-std=gnu` per the triage) | 1 | 1 |
+| pr17706 | `-fno-sign-zero` | 1 | 1 |
+
+**Why they are not "fixed" in `src/`.** The reachable change would be to make
+the transpiler honour `-finit-integer` and friends at runtime.  That would make
+the C++ DISAGREE with the reference while flipping the verdict to PASS — a false
+green, and one that would enter the `all_pass` rolling baseline.  The C++ is
+already right; what is missing is the harness applying the test's declared
+options to BOTH sides.
+
+They are kept in `tests_mine_dgopt/` (gitignored) and marked
+`excluded-dg-options:reference-lacks-it`.  Closing them is a harness capability
+(apply `{ dg-options }` to the reference build, or compare the two exit codes),
+not a transpiler change — and applying arbitrary flags to the reference has a
+blast radius over the WHOLE suite, so it is not a change to make silently.

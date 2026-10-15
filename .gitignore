@@ -153,3 +153,5 @@ tdd_audit/
 # The mine's convert_only cases: not landable (see docs/reference/dg-red-ledger.md §9)
 /tests_mine_codegen_noland/
 /tests_mine_green/
+/tests_mine_dgopt/
+/tests_mine_refbuild/

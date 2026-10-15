@@ -401,7 +401,7 @@ tests_mine/e2e_single/gap_dg_auto_char_pointer_array_result_1.f90	auto_char_poin
 tests_mine_codegen_noland/gap_dg_auto_dealloc_1.f90	auto_dealloc_1.f90	cpp-compile-other	CPP_BUILD_FAIL	request for member ‘resize’ in ‘t0’, which is of non-class type ‘f2c_r4’ {aka ‘float’}	landed
 tests_mine/e2e_single/gap_dg_auto_pointer_array_result_1.f90	auto_pointer_array_result_1.f90	unresolved-name-H007	CONVERT_FAIL	a name resolves to no symbol in the scoped table (H007)	landed
 tests_mine/e2e_single/gap_dg_automatic_default_init_1.f90	automatic_default_init_1.f90	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)	landed
-tests_mine/e2e_single/gap_dg_backslash_2.f90	backslash_2.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
+tests_mine_dgopt/gap_dg_backslash_2.f90	backslash_2.f90	behaviour-diff	DIFF	exit 1 vs reference 0	excluded-dg-options:reference-lacks-it
 tests_mine/e2e_single/gap_dg_backspace_11.f90	backspace_11.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
 tests_mine/e2e_single/gap_dg_backspace_5.f	backspace_5.f	behaviour-diff	DIFF	exit 2 vs reference 0	landed
 tests_mine/e2e_single/gap_dg_bessel_1.f90	bessel_1.f90	intrinsic-as-external	LINK_FAIL	an intrinsic/whole-array builtin is emitted as a call to an external procedure: bessel_j0_	landed
@@ -666,7 +666,7 @@ tests_mine_codegen_noland/gap_dg_continuation_9.f90	continuation_9.f90	parse-rej
 -	convert_2.f90	behaviour-diff	DIFF	exit 1 vs reference 0	excluded-refbuild:ifort-i4+ifort-i8
 tests_mine/e2e_single/gap_dg_convert_implied_open.f90	convert_implied_open.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
 -	count_init_expr.f03	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘odd’ was not declared in this scope	excluded-extension
-tests_mine/e2e_single/gap_dg_cr_lf.f90	cr_lf.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
+tests_mine_dgopt/gap_dg_cr_lf.f90	cr_lf.f90	behaviour-diff	DIFF	exit 1 vs reference 0	excluded-dg-options:reference-lacks-it
 tests_mine/e2e_single/gap_dg_cray_pointers_10.f90	cray_pointers_10.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
 tests_mine_codegen_noland/gap_dg_cray_pointers_11.f90	cray_pointers_11.f90	cpp-compile-other	CPP_BUILD_FAIL	request for member ‘i’ in ‘(t1*)x_ptr’, which is of pointer type ‘t1*’ (maybe you meant to use ‘->’ ?)	landed
 tests_mine/e2e_single/gap_dg_cray_pointers_13.f90	cray_pointers_13.f90	behaviour-diff	DIFF	exit 3 vs reference 0 (and stdout differs)	landed
@@ -991,7 +991,7 @@ tests_mine/e2e_single/gap_dg_findloc_6.f90	findloc_6.f90	intrinsic-as-external	C
 tests_mine/e2e_single/gap_dg_findloc_9.f90	findloc_9.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘a’ was not declared in this scope	landed
 tests_mine/e2e_single/gap_dg_fmt_colon.f90	fmt_colon.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
 tests_mine/e2e_single/gap_dg_fmt_e.f90	fmt_e.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
-tests_mine/e2e_single/gap_dg_fmt_error_9.f	fmt_error_9.f	behaviour-diff	DIFF	exit 1 vs reference 0	landed
+tests_mine_dgopt/gap_dg_fmt_error_9.f	fmt_error_9.f	behaviour-diff	DIFF	exit 1 vs reference 0	excluded-dg-options:reference-lacks-it
 tests_mine/e2e_single/gap_dg_fmt_exhaust.f90	fmt_exhaust.f90	crash	CRASH	killed by signal 11	landed
 tests_mine/e2e_single/gap_dg_fmt_f0_1.f90	fmt_f0_1.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
 tests_mine/e2e_single/gap_dg_fmt_f_an_p.f	fmt_f_an_p.f	behaviour-diff	DIFF	exit 1 vs reference 0	landed
@@ -1103,19 +1103,19 @@ tests_mine_codegen_noland/gap_dg_include_7.f90	include_7.f90	parse-rejected-fall
 tests_mine/e2e_single/gap_dg_index.f90	index.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘index<f2c_i4>(f2c::implied_do<MAIN__()::<lambda(int)>::<lambda(f2c_i4)> >, const char [4], f2c	landed
 tests_mine/e2e_single/gap_dg_index_5.f90	index_5.f90	cpp-compile-other	CPP_BUILD_FAIL	no matching function for call to ‘index<f2c_i4>(const char [6], const char [3], f2c_l4&, int)’	landed
 tests_mine/e2e_single/gap_dg_index_6.f90	index_6.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘i2’ was not declared in this scope; did you mean ‘i’?	landed
-tests_mine/e2e_single/gap_dg_init_flag_10.f90	init_flag_10.f90	behaviour-diff	DIFF	exit 2 vs reference 0	landed
+tests_mine_dgopt/gap_dg_init_flag_10.f90	init_flag_10.f90	behaviour-diff	DIFF	exit 2 vs reference 0	excluded-dg-options:reference-lacks-it
 tests_mine_codegen_noland/gap_dg_init_flag_13.f90	init_flag_13.f90	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)	landed
 tests_mine_codegen_noland/gap_dg_init_flag_14.f90	init_flag_14.f90	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)	landed
 -	init_flag_15.f03	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: ‘struct point2i’ has no member named ‘resize’	excluded-extension
 -	init_flag_16.f03	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: ‘struct t’ has no member named ‘my_c_ptr’	excluded-extension
 tests_mine/e2e_single/gap_dg_init_flag_17.f90	init_flag_17.f90	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)	landed
 tests_mine/e2e_single/gap_dg_init_flag_18.f90	init_flag_18.f90	behaviour-diff	DIFF	stdout differs (1 lines)	green-by-batch-2
-tests_mine/e2e_single/gap_dg_init_flag_2.f90	init_flag_2.f90	behaviour-diff	DIFF	exit 5 vs reference 0	landed
-tests_mine/e2e_single/gap_dg_init_flag_3.f90	init_flag_3.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
-tests_mine/e2e_single/gap_dg_init_flag_4.f90	init_flag_4.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
-tests_mine/e2e_single/gap_dg_init_flag_5.f90	init_flag_5.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
-tests_mine/e2e_single/gap_dg_init_flag_6.f90	init_flag_6.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
-tests_mine/e2e_single/gap_dg_init_flag_7.f90	init_flag_7.f90	behaviour-diff	DIFF	exit 2 vs reference 0	landed
+tests_mine_dgopt/gap_dg_init_flag_2.f90	init_flag_2.f90	behaviour-diff	DIFF	exit 5 vs reference 0	excluded-dg-options:reference-lacks-it
+tests_mine_dgopt/gap_dg_init_flag_3.f90	init_flag_3.f90	behaviour-diff	DIFF	exit 1 vs reference 0	excluded-dg-options:reference-lacks-it
+tests_mine_dgopt/gap_dg_init_flag_4.f90	init_flag_4.f90	behaviour-diff	DIFF	exit 1 vs reference 0	excluded-dg-options:reference-lacks-it
+tests_mine_dgopt/gap_dg_init_flag_5.f90	init_flag_5.f90	behaviour-diff	DIFF	exit 1 vs reference 0	excluded-dg-options:reference-lacks-it
+tests_mine_dgopt/gap_dg_init_flag_6.f90	init_flag_6.f90	behaviour-diff	DIFF	exit 1 vs reference 0	excluded-dg-options:reference-lacks-it
+tests_mine_dgopt/gap_dg_init_flag_7.f90	init_flag_7.f90	behaviour-diff	DIFF	exit 2 vs reference 0	excluded-dg-options:reference-lacks-it
 tests_mine/e2e_single/gap_dg_init_flag_9.f90	init_flag_9.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no match for ‘operator!=’ (operand types are ‘f2c::fstring_dyn’ and ‘std::string’ {aka ‘std::__	landed
 tests_mine/e2e_single/gap_dg_initialization_19.f90	initialization_19.f90	behaviour-diff	DIFF	exit 1 vs reference 0 (and stdout differs)	landed
 tests_mine/e2e_single/gap_dg_initialization_2.f90	initialization_2.f90	cpp-compile-other	CPP_BUILD_FAIL	conversion from ‘arr<[...],2>’ to non-scalar type ‘arr<[...],3>’ requested	landed
@@ -1243,7 +1243,7 @@ tests_mine/e2e_single/gap_dg_leadz_trailz_1.f90	leadz_trailz_1.f90	intrinsic-as-
 tests_mine/e2e_single/gap_dg_len_trim.f90	len_trim.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: conversion from ‘const char [3]’ to non-scalar type ‘f2c::array<f2c::fstring<3> >’ {aka ‘f2c::a	landed
 -	line_length_1.f	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	excluded-refbuild:gfortran-i4+gfortran-i8+ifort-i4+ifort-i8
 tests_mine/e2e_single/gap_dg_list_read_10.f90	list_read_10.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
-tests_mine/e2e_single/gap_dg_list_read_11.f90	list_read_11.f90	behaviour-diff	DIFF	exit 2 vs reference 0	landed
+tests_mine_dgopt/gap_dg_list_read_11.f90	list_read_11.f90	behaviour-diff	DIFF	exit 2 vs reference 0	excluded-dg-options:reference-lacks-it
 tests_mine/e2e_single/gap_dg_list_read_14.f90	list_read_14.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
 tests_mine/e2e_single/gap_dg_list_read_3.f90	list_read_3.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
 tests_mine/e2e_single/gap_dg_list_read_4.f90	list_read_4.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
@@ -1630,7 +1630,7 @@ tests_mine/e2e_single/gap_dg_pr17285.f90	pr17285.f90	io-namelist-runtime	CPP_BUI
 tests_mine/e2e_single/gap_dg_pr17286.f90	pr17286.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
 tests_mine/e2e_single/gap_dg_pr17612.f90	pr17612.f90	lowering-failed	CONVERT_FAIL	HIR lowering failed (E030)	landed
 tests_mine/e2e_single/gap_dg_pr17615.f90	pr17615.f90	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)	landed
-tests_mine/e2e_single/gap_dg_pr17706.f90	pr17706.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
+tests_mine_dgopt/gap_dg_pr17706.f90	pr17706.f90	behaviour-diff	DIFF	exit 1 vs reference 0	excluded-dg-options:reference-lacks-it
 tests_mine/e2e_single/gap_dg_pr18025.f90	pr18025.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
 tests_mine/e2e_single/gap_dg_pr18122.f90	pr18122.f90	io-namelist-runtime	CPP_BUILD_FAIL	the namelist I/O builder's API does not match the emitted call: no matching function for call to ‘f2c::namelist_read_builder::add(const char [3], f2c::array<dou	landed
 tests_mine/e2e_single/gap_dg_pr19216.f	pr19216.f	behaviour-diff	DIFF	exit 1 vs reference 0	landed
@@ -1722,7 +1722,7 @@ tests_mine/e2e_single/gap_dg_pr70931.f90	pr70931.f90	untyped-expression-H008	CON
 -	pr71047.f08	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)	excluded-extension
 tests_mine/e2e_single/gap_dg_pr71085.f90	pr71085.f90	behaviour-diff	DIFF	stdout differs (1 lines)	landed
 tests_mine_codegen_noland/gap_dg_pr71230-1.f90	pr71230-1.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: no match for call to ‘(f2c::ptr_array<f2c_c16>) (f2c::all_bound&)’	landed
-tests_mine/e2e_single/gap_dg_pr71523_2.f90	pr71523_2.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
+tests_mine_dgopt/gap_dg_pr71523_2.f90	pr71523_2.f90	behaviour-diff	DIFF	exit 1 vs reference 0	excluded-dg-options:reference-lacks-it
 tests_mine_codegen_noland/gap_dg_pr71642.f90	pr71642.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘kjump’ was not declared in this scope	landed
 -	pr71935.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: conversion from ‘const char [2]’ to non-scalar type ‘f2c::array<f2c::fstring<1> >’ {aka ‘f2c::a	excluded-refbuild:ifort-i4+ifort-i8
 tests_mine/e2e_single/gap_dg_pr77260_1.f90	pr77260_1.f90	intrinsic-as-external	CPP_BUILD_FAIL	a builtin is used as a procedure name that is undeclared or has the wrong arity: ‘f2_’ was not declared in this scope; did you mean ‘f2c’?	landed

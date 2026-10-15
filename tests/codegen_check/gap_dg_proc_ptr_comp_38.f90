@@ -14,6 +14,12 @@
 !
 ! Was before ICEing due to a double free
 !
+! The file has no program-stmt (optional per R1401) and no program unit: the
+! type block is the whole content, so it must become the implied main
+! program's specification part rather than lowering to nothing.
+! CHECK: struct t {
+! CHECK: void* f1;
+
       type t
        procedure(real), pointer, nopass  :: f1, f2
       end type

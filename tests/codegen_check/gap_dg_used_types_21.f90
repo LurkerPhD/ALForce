@@ -9,6 +9,13 @@
 ! { dg-do compile }
 ! Check that pointer components are allowed to empty types.
 
+! The file declares no program unit: R1401 makes the main program's
+! program-stmt optional, so the file-scope type blocks ARE its specification
+! part.  The assertions pin the emitted structs, which is what a file that
+! used to lower to nothing (E040, fallback stub) cannot produce at all.
+! CHECK: struct empty_t {
+! CHECK: f2c::scalar_ptr<empty_t> ptr;
+
 TYPE :: empty_t
 END TYPE empty_t
 

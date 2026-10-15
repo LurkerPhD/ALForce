@@ -72,6 +72,31 @@ class _ExprHost:
                                keyword_args: Optional[list] = None) -> Any:
         raise NotImplementedError
 
+    # The parser's own type-spec readers (R702/R703/R704).  An array
+    # constructor's optional ``type-spec ::`` is read at an EXPRESSION
+    # position, but it is a specification, so its kind and CHARACTER-length
+    # parts must come from the same readers a declaration uses rather than a
+    # second copy of the rules (see ``_parse_type_spec_tokens``).  Declared
+    # here on the same contract-by-type basis as the methods above.
+    source_file: str
+
+    def _parse_type_kind(self, var_type: str) -> Any:
+        raise NotImplementedError
+
+    def _parse_character_length(self, var_type: str) -> Any:
+        raise NotImplementedError
+
+
+# F2018 R702 ``intrinsic-type-spec`` bases.  A ``type-spec`` whose first token
+# is NOT one of these names a DERIVED type (see
+# ``_ExprMixin._parse_type_spec_tokens``), so this set is what tells the two
+# arms of R702 apart — it is the intrinsic half of the rule, not a filter.
+_INTRINSIC_TYPE_SPEC_BASES = frozenset({
+    "INTEGER", "REAL", "DOUBLE PRECISION", "DOUBLE COMPLEX",
+    "DOUBLEPRECISION", "DOUBLECOMPLEX", "COMPLEX", "LOGICAL", "CHARACTER",
+    "BYTE",
+})
+
 
 class _ExprMixin(_ExprHost):
     """Expression parsing mixin — Pratt precedence climbing.
@@ -314,9 +339,10 @@ class _ExprMixin(_ExprHost):
         kind_char = self._try_kind_prefixed_char_literal()
         if kind_char is not None:
             return kind_char
-        if tok.kind == TokenKind.OPERATOR and tok.value.upper() in (".TRUE.", ".FALSE."):
+        if tok.kind == TokenKind.OPERATOR \
+                and tok.value.upper().startswith((".TRUE.", ".FALSE.")):
             self.advance()
-            return Literal(value=tok.value.upper() == ".TRUE.", lit_type="LOGICAL")
+            return self._logical_literal(tok.value)
         if tok.kind == TokenKind.HOLLERITH:
             self.advance()
             return Literal(value=tok.value, lit_type="HOLLERITH")
@@ -330,10 +356,11 @@ class _ExprMixin(_ExprHost):
             # production the old ``(/ ... /)`` spelling parses — including
             # the ``ac-implied-do`` (R771) it must therefore accept too.
             self.advance()
+            type_spec = self._try_array_constructor_type_spec()
             values = self._parse_expression_list(implied_do=True)
             if self.match(TokenKind.DELIMITER, "]"):
                 self.advance()
-            return ArrayConstructor(values=values)
+            return ArrayConstructor(values=values, type_spec=type_spec)
         elif tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             name = self._parse_primary_name()
             if self.match(TokenKind.DELIMITER, "("):
@@ -522,6 +549,33 @@ class _ExprMixin(_ExprHost):
             self.advance()
         return ArrayConstructor(values=values)
 
+    def _logical_literal(self, spelling: str) -> Literal:
+        """Build the Literal for a ``.TRUE.`` / ``.FALSE.`` token.
+
+        R1022 spells ``logical-literal-constant`` as ``.TRUE. [ _ kind-param ]``,
+        so a kind suffix is part of the literal and the token carries it
+        (``.TRUE._1``).  It is split off and resolved exactly as
+        ``parse_literal`` splits it off a numeric literal — same suffix, same
+        ``kind`` / ``kind_name`` treatment — so a LOGICAL literal is never
+        silently widened to the build default, and a NAMED kind resolves the
+        same way for both literal classes.
+        """
+        text = spelling.upper()
+        kind = 0
+        kind_name = ""
+        if "_" in text:
+            text, _, kind_suffix = text.partition("_")
+            try:
+                kind = int(kind_suffix)
+            except ValueError:
+                kv = self._param_values.get(kind_suffix.lower())
+                if kv is not None:
+                    kind = kv
+                else:
+                    kind_name = kind_suffix.lower()
+        return Literal(value=text == ".TRUE.", lit_type="LOGICAL",
+                       kind=kind, kind_name=kind_name)
+
     def parse_literal(self) -> Literal:
         """Parse a literal value."""
         tok = self.advance()
@@ -643,6 +697,124 @@ class _ExprMixin(_ExprHost):
                            kind_name=kind_name)
         else:
             return Literal(value=tok.value, lit_type=lit_type)
+
+    def _try_array_constructor_type_spec(self) -> Optional[ASTNode]:
+        """Optional ``type-spec ::`` at the head of an ``ac-spec`` (F2018 R770).
+
+        ``[real :: (3.0+4.0)]`` states the ELEMENT type the values are
+        converted to.  A ``::`` at the constructor's own paren/bracket depth,
+        before any ``]`` or ``,``, is unambiguous evidence of this form —
+        Fortran has no other meaning for ``::`` inside an expression — so the
+        scan settles whether the form is present and the type-spec is then
+        read by the R702 rule alone, never by ``parse_declaration``: that
+        would consume the value list as a variable list and would report
+        spurious parse errors while doing it.
+        """
+        end = self._array_constructor_type_spec_end()
+        if end is None:
+            return None
+        return self._parse_type_spec_tokens(end)
+
+    def _array_constructor_type_spec_end(self) -> Optional[int]:
+        """Index of the ``::`` closing an ``ac-spec``'s type-spec, or None."""
+        depth = 0
+        i = self.pos
+        while i < len(self.tokens):
+            t = self.tokens[i]
+            if t.kind in (TokenKind.EOF, TokenKind.EOL):
+                return None
+            if t.kind != TokenKind.DELIMITER:
+                i += 1
+                continue
+            if t.value in ("(", "["):
+                depth += 1
+            elif t.value in (")", "]"):
+                if depth == 0:
+                    return None
+                depth -= 1
+            elif depth == 0:
+                if t.value != ":":
+                    return None
+                nxt = self.tokens[i + 1] if i + 1 < len(self.tokens) else None
+                if nxt is not None and nxt.kind == TokenKind.DELIMITER \
+                        and nxt.value == ":":
+                    return i
+                return None
+            i += 1
+        return None
+
+    def _parse_type_spec_tokens(self, end: int) -> ASTNode:
+        """Read the ``[self.pos, end)`` tokens as an F2018 R702 type-spec.
+
+        The kind and CHARACTER-length parts are read by the SAME parsers a
+        declaration uses (``_parse_type_kind`` / ``_parse_character_length``):
+        they read forward from the cursor and touch nothing else, so
+        positioning the cursor just past the base keyword and then jumping to
+        the ``::`` reuses one implementation of R703/R704 rather than adding a
+        second (AGENTS Rule #8).  Nothing here rewinds ``self.tokens`` or
+        reports diagnostics, so a rejected candidate cannot leave a trace.
+        """
+        from src.ast_nodes import Declaration
+        start = self.pos
+        base = str(self.tokens[start].value).upper()
+        after = start + 1
+        if base == "DOUBLE" and after < end \
+                and str(self.tokens[after].value).upper() in ("PRECISION",
+                                                              "COMPLEX"):
+            base = f"DOUBLE {str(self.tokens[after].value).upper()}"
+            after += 1
+        if base not in _INTRINSIC_TYPE_SPEC_BASES:
+            # Not a type keyword: the base NAMES A DERIVED TYPE.  R702 spells
+            # that ``TYPE(name)``, but gfortran also accepts the bare name
+            # (``[dt :: t0]``, gfortran.dg/zero_sized_14.f90) and the bare
+            # name is what a NAME at this position can only mean — the whole
+            # preceding scan is what established that a type-spec is here.
+            # Normalized to the ``TYPE(name)`` spelling so a derived-type
+            # type-spec is one shape wherever the resolver meets it.
+            name = base
+            i = after
+            if i < end and self.tokens[i].kind == TokenKind.DELIMITER \
+                    and self.tokens[i].value == "(":
+                # ``dt(k)`` — a parameterized derived type.  The FIRST
+                # identifier is the type name; the rest is its type-param
+                # spec, which this position does not carry.
+                i += 1
+                if i < end and self.tokens[i].kind in (TokenKind.IDENTIFIER,
+                                                       TokenKind.KEYWORD):
+                    name = str(self.tokens[i].value).upper()
+            self.pos = end + 2  # past the '::'
+            return Declaration(var_type=f"TYPE({name.lower()})",
+                               source_file=self.source_file)
+        if base in ("TYPE", "CLASS"):
+            name = ""
+            i = after
+            if i < end and self.tokens[i].kind == TokenKind.DELIMITER \
+                    and self.tokens[i].value == "(":
+                i += 1
+                if i < end and self.tokens[i].kind in (TokenKind.IDENTIFIER,
+                                                       TokenKind.KEYWORD):
+                    name = str(self.tokens[i].value)
+            self.pos = end + 2  # past the '::'
+            return Declaration(var_type=f"TYPE({name.lower()})",
+                               source_file=self.source_file)
+
+        self.pos = after
+        if base == "CHARACTER":
+            (length, length_name, length_inquiry,
+             length_expr, kind, kind_name) = \
+                self._parse_character_length("CHARACTER")
+            decl = Declaration(var_type="CHARACTER", length=length,
+                               length_name=length_name,
+                               length_inquiry=length_inquiry,
+                               length_expr=length_expr, kind=kind,
+                               kind_name=kind_name,
+                               source_file=self.source_file)
+        else:
+            kind, kind_name = self._parse_type_kind(base)
+            decl = Declaration(var_type=base, kind=kind, kind_name=kind_name,
+                               source_file=self.source_file)
+        self.pos = end + 2  # past the '::'
+        return decl
 
     def _parse_expression_list(self, implied_do: bool = False,
                                keywords: Optional[List[Any]] = None,

@@ -37,7 +37,7 @@ from src.cpp_ir.cpp_types import (
     CppStringType, CppFundamentalType, CppType, CppArrayType as _CAT,
     CppTemplateType, CppNamedType, KIND_PTR_ARRAY, is_void_cpp_type,
     is_integer_cpp_type, is_numeric_fundamental_cpp_type,
-    is_scalar_descriptor_type,
+    is_scalar_descriptor_type, is_complex_cpp_type, is_float_cpp_type,
 )
 from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.call_lowering import pack_descriptor_slice as _pack_descriptor_slice
@@ -4096,8 +4096,20 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     # and re-wrapping it would overwrite that width with the file default:
     # at -i4 ``RANGE(1_8)`` then answered 9 where the source, and gfortran,
     # say 18.
+    #
+    # ISHFTC / MASKL / MASKR are the same question asked about a VALUE rather
+    # than a model: their result kind is the value operand's own kind (F2018
+    # 16.9.94/126/127), and their runtime helper deduces that kind from the
+    # emitted operand — so a bare literal operand is the one shape where the
+    # deduction has nothing to read.  Measured at -i8: ``ISHFTC(1, 31)``
+    # produced -2147483648 (a 32-bit rotate) where gfortran, whose default
+    # kind is INTEGER(8), gives 2147483648, and ``MASKL(13)`` produced
+    # -524288 where the INTEGER(8) answer is -2251799813685248.  Same cause,
+    # same wrap, same reason as the six above — the literal's TYPE is part of
+    # what the call asks.
     if expr.name.upper() in ("HUGE", "KIND", "SIZEOF",
-                             "RADIX", "DIGITS", "RANGE"):
+                             "RADIX", "DIGITS", "RANGE",
+                             "ISHFTC", "MASKL", "MASKR"):
         args_exprs = [
             CppFunctionCall(name=default_int_type_name(ctx.int_width), args=[a])
             if _is_bare_int_literal(arg_hir[_i]) else a
@@ -6898,9 +6910,58 @@ def _bound_call_expr(binding: Any, expr: Any,
     return _lower_user_call(target, args, ctx, node=expr)
 
 
+def _type_param_inquiry_literal(expr: HirMemberAccess
+                                ) -> Optional[CppExpression]:
+    """``x%kind`` / ``x%len`` on an INTRINSIC x, as its integer constant.
+
+    F2018 7.5.2.2: for an intrinsic-type object the type parameter inquiries
+    ARE the KIND and LEN inquiries, so the value is fixed by the object's
+    declared type at translation time — the emitted C++ is the number, never
+    a member access (an intrinsic object has no members to reach).  The
+    TYPE is what decides (``ExprTypeResolutionPass._type_param_inquiry``
+    reads the same two facts), so this only reads the answer back off the
+    resolved expression and renders it: a member access that is NOT one of
+    these two inquiries on an intrinsic object still lowers as a member.
+
+    ``None`` for anything that is not such an inquiry, so the caller falls
+    through to the ordinary member-access path.
+    """
+    if expr.cpp_type is None:
+        return None
+    member = (expr.member or "").lower()
+    if member not in ("kind", "len"):
+        return None
+    target_type = getattr(expr.target, 'cpp_type', None)
+    if target_type is None:
+        return None
+    from src.hir.owning import descriptor_element_type
+    elem = descriptor_element_type(target_type) or target_type
+    while isinstance(elem, _CAT) and elem.element_type is not None:
+        elem = elem.element_type
+    if member == "len":
+        if isinstance(elem, CppStringType) and not elem.deferred:
+            return CppLiteral(value=str(elem.length))
+        return None
+    if isinstance(elem, CppStringType):
+        return CppLiteral(value=str(elem.char_kind or 1))
+    if is_complex_cpp_type(elem):
+        from src.intrinsics import _COMPLEX_COMPONENT_WIDTH
+        width = _COMPLEX_COMPONENT_WIDTH.get(getattr(elem, 'name', ''))
+        if width is None:
+            return None
+        return CppLiteral(value=str(width))
+    if is_integer_cpp_type(elem) or is_float_cpp_type(elem):
+        size = getattr(elem, 'size', 0)
+        return CppLiteral(value=str(size)) if size else None
+    return None
+
+
 def _lower_member_access(expr: HirMemberAccess,
                          ctx: LowerContext) -> Optional[CppExpression]:
     """Convert HirMemberAccess to CppMemberAccess, or None on failure."""
+    _inquiry = _type_param_inquiry_literal(expr)
+    if _inquiry is not None:
+        return _inquiry
     # A type-bound procedure reference ``o%name(...)`` is a CALL of the bound
     # procedure with the object as its passed-object argument — not a member
     # access at all (the name is not a struct field).  Resolve it against the

@@ -459,9 +459,24 @@ class FortranParser(_ExprMixin):
         Scans ahead for the FUNCTION keyword; when found, parses the typed
         function and returns True.  Otherwise restores the position and
         returns False so the caller falls through to statement dispatch.
+
+        ``TYPE`` / ``CLASS`` join the whitelist only for the DERIVED-TYPE
+        type-spec spelling ``TYPE(name)`` / ``CLASS(name)``, told apart from
+        the two other top-level uses of the keyword by the ``(`` that must
+        follow it (``TYPE :: t`` and the legacy ``TYPE t`` are derived-type
+        DEFINITIONS, and ``TYPE(name) :: x`` is a declaration — none of them
+        has FUNCTION on the line, so the scan rejects all three on its own).
+        Without this the header of ``type(t) function f() result(res)`` was
+        read as a DECLARATION of the type, and the whole file — every unit in
+        it — collapsed into one implied program whose ``res%i`` then resolved
+        against a REAL ``res`` the implicit rule invented for the mangled
+        declaration (H008; gfortran.dg/func_result_5.f90).
         """
         if keyword not in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION",
-                           "COMPLEX", "LOGICAL", "CHARACTER", "BYTE"):
+                           "COMPLEX", "LOGICAL", "CHARACTER", "BYTE",
+                           "TYPE", "CLASS"):
+            return False
+        if keyword in ("TYPE", "CLASS") and not self._spec_has_paren():
             return False
         # Look ahead: scan forward to find FUNCTION keyword, skipping
         # type suffix like *N, *(N), *(*), (LEN=N), etc.
@@ -482,6 +497,13 @@ class FortranParser(_ExprMixin):
             return True
         self.pos = save_pos  # restore, not a function; fall through
         return False
+
+    def _spec_has_paren(self) -> bool:
+        """True when the token after the KEYWORD at the cursor is a ``(``."""
+        if self.pos + 1 >= len(self.tokens):
+            return False
+        nxt = self.tokens[self.pos + 1]
+        return nxt.kind == TokenKind.DELIMITER and nxt.value == "("
 
     def _parse_simple_unit_keyword(self, keyword: str,
                                    units: List[ASTNode]) -> None:
@@ -755,9 +777,42 @@ class FortranParser(_ExprMixin):
                 self._flush_directives(units)
         # Whatever is still buffered here sits after the LAST unit: there is
         # no following unit to hand it to, so it belongs to the end of the
-        # last one (see `_flush_trailing_directives`).
+        # last one (see `_flush_trailing_directives`).  The adopted main
+        # program (below) comes first, so a file-scope type block's directive
+        # has the unit it needs.
+        units = self._adopt_file_scope_type_blocks(units)
         self._flush_trailing_directives(units)
         return units
+
+    def _adopt_file_scope_type_blocks(self, units: List[ASTNode]) -> List[ASTNode]:
+        """Give a file that declares no program unit the main program it implies.
+
+        R1401 spells the main program ``[program-stmt] specification-part
+        [execution-part] [internal-subprogram-part] end-program-stmt`` — the
+        ``program-stmt`` is OPTIONAL, so a file whose whole content is
+        ``TYPE :: t / END TYPE t / END`` is a main program whose specification
+        part holds that definition, exactly as ``INTEGER :: n / n = 1 / END``
+        already is (``_append_implied_program`` synthesizes that one).  A
+        derived-type block is a specification construct, not a program unit,
+        so a file consisting only of such blocks declared nothing at all and
+        the HIR bridge — whose unit-kind map has no entry for a
+        ``TypeDeclaration`` — dropped every unit, leaving the file with no HIR
+        and ``error[E040]: No HIR units available`` plus a fallback stub
+        (49 of the gcc-15 gap cases are this shape).
+
+        Only a file with NO program unit of its own is rewritten: one that
+        declares a PROGRAM / MODULE / SUBROUTINE / FUNCTION / BLOCK DATA keeps
+        the units it declared, so a file-scope type block beside them stays
+        the separate node it was parsed as and no established shape moves.
+        """
+        if any(type(u).__name__ in ("Program", "Module", "Subroutine", "Function",
+                                    "BlockData") for u in units):
+            return units
+        if not units:
+            return units
+        prog = Program(name="implied_program", source_file=self.source_file)
+        prog.body.extend(units)
+        return [prog]
 
     def _try_parse_unit(self, parse_method: Callable[[], _T]
                         ) -> Optional[_T]:
@@ -1255,7 +1310,26 @@ class FortranParser(_ExprMixin):
         # Cursor is at the type keyword (CHARACTER, INTEGER, REAL, etc.)
         return_type = self.advance().value.upper()  # e.g., "CHARACTER"
         return_type = self._normalize_double_type(return_type)
-        return_kind, return_length = self._parse_return_type_suffix(return_type)
+        if return_type in ("TYPE", "CLASS") and self.match(
+                TokenKind.DELIMITER, "("):
+            # Derived-type result: ``type(t) function f()`` / ``class(t) ...``.
+            # Normalized to the ``TYPE(name)`` spelling a declaration of the
+            # same result carries (see ``parse_declaration``) — the NAMED type
+            # is what the result's components resolve against, and it is
+            # reached through the same authority either way.  The type-spec
+            # has no ``*kind`` / ``*len`` suffix form, so the suffix parse is
+            # skipped rather than allowed to read ``(t)`` as a kind selector.
+            self.advance()  # '('
+            type_name = ""
+            if self.peek().kind == TokenKind.IDENTIFIER:
+                type_name = self.advance().value
+            if self.match(TokenKind.DELIMITER, ")"):
+                self.advance()
+            return_type = f"TYPE({type_name})"
+            return_kind, return_length = 0, 0
+        else:
+            return_kind, return_length = self._parse_return_type_suffix(
+                return_type)
         name, params, result_name = self._parse_function_header()
 
         func = Function(name=name, params=params, return_type=return_type,
@@ -3514,6 +3588,9 @@ class FortranParser(_ExprMixin):
         unit's local PARAMETER table when known; otherwise the symbol name is
         returned in ``kind_name`` so a later semantic pass can resolve it
         (e.g. a USE-imported named constant) instead of silently dropping it.
+        A named symbol followed by ``(`` is a CALL-shaped constant expression
+        (``KIND(1.D0)``), folded through the same authority a PARAMETER value
+        is (see ``_eval_param_call``).
 
         KIND selector symbols are frequently lexed as KEYWORD (``DOUBLE``,
         ``LONG``, ``SHORT``, ``BYTE`` are Fortran type keywords), so both
@@ -3523,9 +3600,46 @@ class FortranParser(_ExprMixin):
             return int(self.advance().value), ""
         if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             ident = self.advance().value
+            if self.match(TokenKind.DELIMITER, "("):
+                # ``REAL(KIND(1.D0))`` / ``REAL(KIND=KIND(1.D0))``: the
+                # selector is the KIND INQUIRY applied to an expression, not
+                # a named kind parameter.  F2018 R704 makes the selector a
+                # constant expression, and ``scalar-int-constant-expr``
+                # admits any constant inquiry — so this is the same
+                # expression ``_eval_param_expr`` already folds for a
+                # PARAMETER, and it is routed through it rather than folded
+                # a second time here.
+                return self._fold_kind_inquiry(ident)
             if ident.lower() in self._param_values:
                 return self._param_values[ident.lower()], ""
             return 0, ident
+        return 0, ""
+
+    def _fold_kind_inquiry(self, name: str) -> tuple:
+        """Fold ``NAME(args)`` at a kind-selector position via the PARAMETER
+        evaluator; the cursor is at the ``(``.
+
+        The parenthesized group is consumed either way, so the declaration's
+        own closing ``)`` is never mistaken for the group's — reading
+        ``REAL(KIND(1.D0))`` as stopping at the inner ``)`` left one
+        unbalanced ``)`` on the line, and every declaration spelled that way
+        lost its whole variable/member list (the cursor resumed at a stray
+        ``)``, so the name list parsed empty).
+        """
+        self.advance()  # '('
+        args: List[Any] = []
+        if not self.match(TokenKind.DELIMITER, ")"):
+            args.append(self.parse_expression())
+        while not self.match(TokenKind.DELIMITER, ")"):
+            if self.peek().kind in (TokenKind.EOF, TokenKind.EOL):
+                break
+            self.advance()
+        if self.match(TokenKind.DELIMITER, ")"):
+            self.advance()
+        value = self._eval_param_call(
+            FunctionCall(name=name, args=[a for a in args if a is not None]))
+        if value is not None:
+            return value, ""
         return 0, ""
 
     def _parse_type_kind(self, var_type: str) -> Tuple[int, str]:
@@ -3547,7 +3661,14 @@ class FortranParser(_ExprMixin):
                 self.advance()  # KIND
                 if self.match(TokenKind.OPERATOR, "="):
                     self.advance()  # =
-                kind, kind_name = self._parse_kind_selector()
+                    kind, kind_name = self._parse_kind_selector()
+                elif self.match(TokenKind.DELIMITER, "("):
+                    # The selector IS the KIND inquiry applied to an
+                    # expression (``REAL(KIND(1.D0))``) — the ``KIND`` just
+                    # consumed names the inquiry, not the ``KIND=`` keyword.
+                    kind, kind_name = self._fold_kind_inquiry("KIND")
+                else:
+                    kind, kind_name = self._parse_kind_selector()
             else:
                 # Positional kind-selector: type(expr) == type(kind=expr).
                 kind, kind_name = self._parse_kind_selector()
@@ -4830,10 +4951,11 @@ class FortranParser(_ExprMixin):
                 elif self.match(TokenKind.OPERATOR, "-"):
                     self._parse_negated_data_value(ds, repeat_count, repeat_count_param)
                 elif (self.peek().kind == TokenKind.OPERATOR
-                      and self.peek().value.upper() in (".TRUE.", ".FALSE.", ".T.", ".F.")):
+                      and self.peek().value.upper().startswith(
+                          (".TRUE.", ".FALSE.", ".T.", ".F."))):
                     # Logical constant in DATA statement: .true. / .false.
                     tok = self.advance()
-                    val = 1 if tok.value.upper() in (".TRUE.", ".T.") else 0
+                    val = 1 if tok.value.upper().startswith((".TRUE.", ".T.")) else 0
                     self._append_data_value(ds, Literal(value=val, lit_type="LOGICAL"),
                                             repeat_count, repeat_count_param)
                 elif self.match(TokenKind.DELIMITER, "("):
@@ -7259,16 +7381,30 @@ class FortranParser(_ExprMixin):
                 return None
 
     def _parse_implied_do_body_item(self, saved_pos: int) -> Optional[Any]:
-        """Parse one implied-DO body item; None restores and aborts."""
+        """Parse one implied-DO body item; None restores and aborts.
+
+        R770 makes an ``ac-value`` either an ``expr`` or a nested
+        ``ac-implied-do``; the nested form is tried first at a ``(`` (a group
+        there may be either), and everything else is an expression — so the
+        ARRAY CONSTRUCTOR spellings ``[`` and ``(/`` start a body item just
+        as a name or a literal does.  Leaving them out made
+        ``[( [(i*j,i=1,j)], j=1,2)]`` — an implied-do whose body is itself an
+        array constructor, a shape initialization_26 uses — unparseable: the
+        body item failed, the whole ``(...)`` was retried as a parenthesised
+        expression, and the control list's comma was then read as a stray
+        argument (``Expected ')', got ','``).
+        """
         if self.match(TokenKind.DELIMITER, "("):
             inner = self._try_parse_implied_do()
             if inner is not None:
                 return inner
             self.pos = saved_pos  # not implied-DO, restore
             return None
-        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD,
-                                TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                                TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT):
+        tok = self.peek()
+        if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD,
+                        TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                        TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT) \
+                or (tok.kind == TokenKind.DELIMITER and tok.value in ("[", "(/")):
             return self.parse_expression()
         if self.match(TokenKind.OPERATOR, "-"):
             minus_pos = self.pos  # position of '-'

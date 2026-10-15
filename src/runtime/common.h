@@ -963,6 +963,111 @@ constexpr typename std::common_type<T, S>::type ishft(T i, S shift) {
     return ishft<R>(static_cast<R>(i), static_cast<R>(shift));
 }
 
+// Fortran ISHFTC(i, shift [, size]): circular shift of the rightmost `size`
+// bits of i, leaving every bit above them untouched (F2018 16.9.94).  SIZE
+// defaults to BIT_SIZE(i) and a shift is taken modulo SIZE, so ISHFTC(3, 2, 3)
+// is 5, ISHFTC(259, 2, 3) is 261 and ISHFTC(1_4, 31) is -HUGE(1_4).
+//
+// The result kind is I's kind — NOT the file's default INTEGER — which is why
+// this overload set is deduced from the VALUE operand and carries no explicit
+// width.  The mapped sibling ISHFT above spells ``f2c::ishft<f2c_i{w}>`` and
+// that spelling would be wrong here: under -i8 it widens an explicitly kinded
+// ``ISHFTC(1_4, 31)`` to 8 bytes and answers 2**31 where the source, and
+// gfortran, say -2**31 (gap_dg_ishft_2).  I's own kind is the authority for
+// the result kind, so I is what the deduction keys on.
+template<typename T,
+         typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
+constexpr T ishftc(T i, T shift, T size) {
+    using UT = typename std::make_unsigned<T>::type;
+    constexpr int bits = static_cast<int>(sizeof(T) * 8);
+    const int n = static_cast<int>(size);
+    if (n <= 0) return 0;
+    const UT u = static_cast<UT>(i);
+    const UT field = n >= bits ? static_cast<UT>(~UT(0))
+                               : static_cast<UT>(~UT(0) >> (bits - n));
+    long long s = static_cast<long long>(shift) % n;
+    if (s < 0) s += n;
+    const UT low = static_cast<UT>(u & field);
+    const UT rot = s == 0 ? low
+        : static_cast<UT>(static_cast<UT>((low << s) | (low >> (n - s))) & field);
+    return static_cast<T>(static_cast<UT>(u & static_cast<UT>(~field)) | rot);
+}
+
+// SIZE omitted: the whole value is the field.
+template<typename T,
+         typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
+constexpr T ishftc(T i, T shift) {
+    return ishftc<T>(i, shift, static_cast<T>(sizeof(T) * 8));
+}
+
+// The shift count and SIZE are plain integer literals in the common case
+// (``ISHFTC(i, 2)``), which cannot deduce against the value's kind — the same
+// deduction gap `ishft(T, S)` above was added for.  Unlike ISHFT's, the result
+// must stay I's type while the counts are narrowed to it, so these share the
+// single `T` of the three-argument form rather than taking common_type.
+template<typename T, typename S,
+         typename std::enable_if<std::is_integral<T>::value &&
+                                 std::is_integral<S>::value &&
+                                 !std::is_same<T, S>::value, int>::type = 0>
+constexpr T ishftc(T i, S shift) {
+    return ishftc<T>(i, static_cast<T>(shift), static_cast<T>(sizeof(T) * 8));
+}
+template<typename T, typename S, typename U,
+         typename std::enable_if<std::is_integral<T>::value &&
+                                 std::is_integral<S>::value &&
+                                 std::is_integral<U>::value &&
+                                 (!std::is_same<S, T>::value ||
+                                  !std::is_same<U, T>::value), int>::type = 0>
+constexpr T ishftc(T i, S shift, U size) {
+    return ishftc<T>(i, static_cast<T>(shift), static_cast<T>(size));
+}
+
+// Fortran MASKL(I [, KIND]) / MASKR(I [, KIND]): an INTEGER(KIND) whose
+// leftmost (MASKL) / rightmost (MASKR) I bits are 1 and every other bit is 0
+// (F2018 16.9.126 / 16.9.127).  I must lie in [0, BIT_SIZE(I)]; the two ends
+// agree with gfortran (MASKL(0) is 0, MASKL(13) is -524288 = 0xFFF80000 and
+// MASKL(32) is -1 for a 4-byte I; MASKR(13) is 8191).
+//
+// The result kind follows I's kind, like ISHFTC — and a KIND selector, which
+// reaches here only in its positional spelling (``MASKL(i, 4)``; the keyword
+// form is a type selector the lowering drops), is accepted and ignored.  That
+// is the same choice ``f2c::nint(x, KIND)`` already makes in intrinsics.h: the
+// runtime integer type carries the width the generator's type layer chose.
+// The integral constraint is not decoration: it keeps the ARRAY overloads
+// (array_intrinsics_v2.h) the unique match when I is an ``arr`` — without it
+// ``maskl(arr, 4)`` is viable here too, with T deduced as the container, and
+// the two templates would be ambiguous.
+template<typename T,
+         typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
+constexpr T maskl(T i) {
+    using UT = typename std::make_unsigned<T>::type;
+    constexpr int bits = static_cast<int>(sizeof(T) * 8);
+    const long long n = static_cast<long long>(i);
+    if (n <= 0) return 0;
+    if (n >= bits) return static_cast<T>(~UT(0));
+    return static_cast<T>(static_cast<UT>(
+        static_cast<UT>(~UT(0)) << (bits - static_cast<int>(n))));
+}
+template<typename T,
+         typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
+constexpr T maskr(T i) {
+    using UT = typename std::make_unsigned<T>::type;
+    constexpr int bits = static_cast<int>(sizeof(T) * 8);
+    const long long n = static_cast<long long>(i);
+    if (n <= 0) return 0;
+    if (n >= bits) return static_cast<T>(~UT(0));
+    return static_cast<T>(static_cast<UT>(
+        static_cast<UT>(~UT(0)) >> (bits - static_cast<int>(n))));
+}
+template<typename T, typename S,
+         typename std::enable_if<std::is_integral<T>::value &&
+                                 std::is_integral<S>::value, int>::type = 0>
+constexpr T maskl(T i, S) { return f2c::maskl(i); }
+template<typename T, typename S,
+         typename std::enable_if<std::is_integral<T>::value &&
+                                 std::is_integral<S>::value, int>::type = 0>
+constexpr T maskr(T i, S) { return f2c::maskr(i); }
+
 // Mixed INTEGER widths: an 8-byte value with a 4-byte count (or the reverse)
 // — the two are distinct types now, so the same deduction gap applies.
 template<typename T, typename S,

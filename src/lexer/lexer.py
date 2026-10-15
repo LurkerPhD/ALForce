@@ -936,8 +936,26 @@ class FortranLexer:
                 word = text[i + 1:j].upper()
                 known = _DOTTED_OPERATOR_BY_NAME.get(word)
                 if known is not None:
-                    self.tokens.append(Token(TokenKind.OPERATOR, known, line, col, self.source_file))
-                    return j + 1
+                    # ``.TRUE.``/``.FALSE.`` are LITERALS, not operators, and
+                    # R1022 makes the ``_ kind-param`` suffix part of the
+                    # literal (``logical-literal-constant is .TRUE. [ _ kind-
+                    # param ]``).  Stopping at the closing dot left the
+                    # suffix behind as a stray IDENTIFIER, so ``and(.TRUE._1,
+                    # ...)`` was rejected with "Expected DELIMITER, got
+                    # IDENTIFIER '_1'".  The suffix is consumed the same way a
+                    # numeric literal's is, and for the same reason: the
+                    # token's spelling is the one authority the parser reads
+                    # the kind from.
+                    end = j + 1
+                    spelling = known
+                    if known in (".TRUE.", ".FALSE."):
+                        end = self._lex_number_kind(text, i, end)
+                        # Canonical literal + the source's own suffix, so the
+                        # no-suffix spelling stays exactly what it was.
+                        spelling = known + text[j + 1:end]
+                    self.tokens.append(Token(TokenKind.OPERATOR,
+                                             spelling, line, col, self.source_file))
+                    return end
                 if _is_delimited_operator_name(text, i, j):
                     self.tokens.append(Token(TokenKind.OPERATOR, f".{word}.",
                                              line, col, self.source_file))
@@ -1184,14 +1202,26 @@ class FortranLexer:
         return i, end_pos, has_d, has_exp
 
     def _lex_number_kind(self, text: str, i: int, end_pos: int) -> int:
-        """Consume a ``_kind`` suffix; returns the new end_pos."""
+        """Consume a ``_kind`` suffix; returns the new end_pos.
+
+        R1024 makes ``kind-param`` a digit-string OR a ``scalar-int-constant-
+        name``, and a name's letters, digits and underscores are all part of
+        it — ``0.0_c_double`` (iso_c_binding) and ``1.0_r8_`` (a user's own
+        ``r8_``) are one literal each.  Stopping the run at the first ``_``
+        split them after the first segment, and the parser then met the rest
+        as a stray IDENTIFIER (``Expected DELIMITER, got IDENTIFIER
+        '_double'``), rejecting a whole file of valid code
+        (c_kind_tests_3 / transfer_simplify_3).  The run therefore continues
+        over ``_`` once it has a first character to attach it to, and the
+        suffix is consumed by the SAME identifier rule a name is.
+        """
         kind_pos = end_pos
         while kind_pos < len(text) and text[kind_pos] in ' \t':
             kind_pos += 1
         if kind_pos >= len(text) or text[kind_pos] != "_":
             return end_pos
         j = kind_pos + 1
-        while j < len(text) and (text[j].isdigit() or text[j].isalpha()):
+        while j < len(text) and (text[j].isalnum() or text[j] == "_"):
             j += 1
         return j
 

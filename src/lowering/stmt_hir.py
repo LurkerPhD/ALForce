@@ -2319,8 +2319,22 @@ def _lower_array_slice_loops(tgt: HirArrayRef, range_indices: List[Any], stmt: H
         # alternative to choose between.  The fold that used to live
         # here (``em2[((_lv1-1))*6+((_lv0-1))]``) is gone with the
         # ``is_bare_array_view`` answer it was guarded by.
+        #
+        # Own-module PUBLIC array written by its own module's CONTAINS child:
+        # its storage is DEFINED under the Fortran-mangled symbol
+        # (``LowerToCppIRPass._lower_module_body``), so the element subscript
+        # must render that symbol like every other own-module reference
+        # (``_own_module_var_ref`` — the scalar / plain-subscript /
+        # row-col-section paths all read it).  Without it the section loop
+        # emitted ``a(_lv0, 3, 1)`` against a declaration named
+        # ``F2C_ABI_MODULE(m, a)`` — CPP_BUILD_FAIL.
+        from src.lowering.expr_hir import _own_module_var_ref
+        _own_ref = _own_module_var_ref(tgt_name, ctx)
         ref_tgt: CppExpression = CppFortranArrayRef(
-                name=tgt_name, indices=full_indices)
+                name=tgt_name,
+                module_name=(_own_ref.module_name if _own_ref is not None
+                             else ""),
+                indices=full_indices)
         tgt_ref = ref_tgt
     inner_body: List[CppStatement] = [CppExprStmt(expr_obj=CppBinaryOp(
         left=tgt_ref, op=" = ", right=inner_val_expr))]
@@ -2728,6 +2742,19 @@ def _lower_row_col_slice(tgt: HirArrayRef, tgt_name: str, range_indices: List[An
         # sections can never diverge.
         assert ext_info is not None     # is_descriptor_view(ext_cat) implies it
         return _lower_descriptor_array_slice_assign(tgt, stmt, ctx, ext_info)
+    # Own-module PUBLIC array written by its own module's CONTAINS child: the
+    # storage is DEFINED under the Fortran-mangled symbol (see
+    # ``LowerToCppIRPass._lower_module_body``), so the ``.row()``/``.col()``
+    # proxy below must render that same symbol.  ``_own_module_var_ref`` is
+    # the single own-module authority the scalar / subscript / 1-D-section /
+    # pointer-assignment / extent paths already read; the row/col proxy is
+    # the one reference class that used to take the bare Fortran name instead,
+    # so ``a(1:2, j)`` emitted ``a.col(j)`` against a declaration named
+    # ``F2C_ABI_MODULE(m, a)``.  Resolved once here and handed to every proxy
+    # this function builds, so all four sites cannot disagree.
+    from src.lowering.expr_hir import _own_module_var_ref
+    _own_ref = _own_module_var_ref(tgt_name, ctx)
+    target_module = _own_ref.module_name if _own_ref is not None else ""
     ri = range_indices[0][0]
     # Self-accumulate slice chain whose RHS is NOT the direct ``a(:,j) = a(:,j)
     # ± X`` form (that is handled by the compound-assign below) but a deeper
@@ -2805,9 +2832,11 @@ def _lower_row_col_slice(tgt: HirArrayRef, tgt_name: str, range_indices: List[An
         if scalar_expr is not None and rhs is not None:
             sliced: Union[CppRowRef, CppColRef]
             if ri == 0:
-                sliced = CppColRef(name=tgt_name, col_index=scalar_expr)
+                sliced = CppColRef(name=tgt_name, module_name=target_module,
+                                   col_index=scalar_expr)
             else:
-                sliced = CppRowRef(name=tgt_name, row_index=scalar_expr)
+                sliced = CppRowRef(name=tgt_name, module_name=target_module,
+                                   row_index=scalar_expr)
             sliced.slice_range = _lower_partial_slice_range(
                 range_indices[0][1], ctx)
             return [CppExprStmt(expr_obj=CppBinaryOp(
@@ -2820,7 +2849,8 @@ def _lower_row_col_slice(tgt: HirArrayRef, tgt_name: str, range_indices: List[An
         scalar_expr = lower_expr(tgt.indices[0], ctx)
         if scalar_expr is not None:
             row_slice: Union[CppRowRef, CppColRef] = CppRowRef(
-                name=tgt_name, row_index=scalar_expr)
+                name=tgt_name, module_name=target_module,
+                row_index=scalar_expr)
             row_slice.slice_range = _lower_partial_slice_range(
                 range_indices[0][1], ctx)
             return [CppExprStmt(expr_obj=CppBinaryOp(
@@ -2831,7 +2861,8 @@ def _lower_row_col_slice(tgt: HirArrayRef, tgt_name: str, range_indices: List[An
         scalar_expr = lower_expr(tgt.indices[1], ctx)
         if scalar_expr is not None:
             col_slice: Union[CppRowRef, CppColRef] = CppColRef(
-                name=tgt_name, col_index=scalar_expr)
+                name=tgt_name, module_name=target_module,
+                col_index=scalar_expr)
             col_slice.slice_range = _lower_partial_slice_range(
                 range_indices[0][1], ctx)
             return [CppExprStmt(expr_obj=CppBinaryOp(

@@ -17,6 +17,35 @@ inline arr<T, N> abs(const arr<T, N>& a) {
     return r;
 }
 
+// ── MASKL / MASKR ────────────────────────────────────────────────
+// Both are ELEMENTAL (F2018 16.9.126/16.9.127), so an array argument gives an
+// array of the per-element masks — the DIRECT group's rule, the one ABS above
+// states: the array form lives in the runtime, so no lowering expansion is
+// involved and the result is an ``arr`` that every whole-array operator
+// accepts.  The IMPLIED_DO group cannot serve here: its expansion yields a
+// generator (``f2c::ido``), which has no operators, so the arithmetic these
+// masks appear in — ``z = maskl(y, 4) + 1`` (gap_dg_maskl_1) — does not
+// compile.  A KIND selector is accepted and ignored, exactly as the scalar
+// overload in common.h does.
+template<typename T, int N>
+inline arr<T, N> maskl(const arr<T, N>& a) {
+    arr<T, N> r; int n = a.capacity();
+    r._data.resize(n); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
+    for (int i = 0; i < n; i++) r._data[i] = maskl(a.data()[i]);
+    return r;
+}
+template<typename T, int N>
+inline arr<T, N> maskr(const arr<T, N>& a) {
+    arr<T, N> r; int n = a.capacity();
+    r._data.resize(n); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
+    for (int i = 0; i < n; i++) r._data[i] = maskr(a.data()[i]);
+    return r;
+}
+template<typename T, int N, typename S>
+inline arr<T, N> maskl(const arr<T, N>& a, S) { return f2c::maskl(a); }
+template<typename T, int N, typename S>
+inline arr<T, N> maskr(const arr<T, N>& a, S) { return f2c::maskr(a); }
+
 // ── CONJG (and DCONJG) ───────────────────────────────────────────
 // The complex conjugate is ELEMENTAL (F2018 13.8.3), so `CONJG(a)` on an
 // array is an array of the element-wise conjugates — LAPACK's

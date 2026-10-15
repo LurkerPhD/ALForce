@@ -1257,6 +1257,11 @@ class HirImpliedDo(HirExpr):
 class HirArrayConstructor(HirExpr):
     """Array constructor: (/ val1, val2, ... /) or [val1, val2, ...]."""
     elements: List[Optional[HirExpr]] = field(default_factory=list)
+    # F2018 R770 ``[type-spec ::] ac-value-list``: the stated ELEMENT type,
+    # already mapped to CppType by the same type-mapping authority every
+    # declaration uses.  None when the constructor states no type-spec, in
+    # which case the element type is the values' own (F2018 7.4.4.2).
+    type_spec: Optional[Any] = None
 
 
 # Built at the END of the module, after every node class exists: the

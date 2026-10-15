@@ -106,6 +106,15 @@ ELEMENTAL_ARRAY_DIRECT = frozenset({
     "IABS",  # f2c::abs
     "CABS",  # f2c::abs
     "CDABS", # f2c::abs
+    # MASKL/MASKR are elemental (F2018 16.9.126/16.9.127) and their array form
+    # lives in the runtime like ABS's, so an array argument keeps the direct
+    # array call and yields an ``arr`` the whole-array operators accept.  They
+    # cannot take the IMPLIED_DO route: that expansion yields a generator, and
+    # the mask is used in arithmetic — ``z = maskl(y, kind=4) + 1``
+    # (gap_dg_maskl_1 / gap_dg_maskr_1) — which a generator has no operators
+    # for.
+    "MASKL", # f2c::maskl
+    "MASKR", # f2c::maskr
 })
 
 # Inquiry intrinsics whose result is a DEFAULT INTEGER.  Fortran decides
@@ -215,6 +224,15 @@ ELEMENTAL_ARRAY_IMPLIED_DO = frozenset({
     # lowering supplies that width explicitly (conversion_cast_width below);
     # DBLE/SNGL need no such help, their result kind is fixed.
     "REAL", "DBLE", "SNGL",
+    # The bit/real elemental intrinsics whose runtime helper takes SCALARS only
+    # (common.h / intrinsics.h), so an ARRAY argument applies the scalar
+    # overload per element through f2c::ido.  Both are elemental per the
+    # standard, which is what ELEMENTAL_ARRAY_IMPLIED_DO states here.  The
+    # result is a GENERATOR, so this group serves a standalone array value
+    # (``z = sqrt(a)``, ``call s(sqrt(a))``) and not an operand of a larger
+    # array expression — a name whose result must take part in one belongs in
+    # ELEMENTAL_ARRAY_DIRECT instead (cf. MASKL/MASKR there).
+    "ISHFTC", "RRSPACING",
 })
 
 # Union of both groups: the element-wise scalarization recursion inside the
@@ -371,6 +389,27 @@ FORTRAN_INTRINSIC_TO_C = {
     # ISHFT(1, 31) shifted a 32-bit SIGNED value to -2147483648 where Fortran
     # gives 2147483648 (gap_xgpibs_2).  The caller names the width.
     "ISHFT":       "f2c::ishft<f2c_i{w}>",
+    # ISHFTC(I, SHIFT [, SIZE]) engages the SAME kind rule as ISHFT — result
+    # kind is I's — but the `{w}` spelling above is wrong for it: `{w}` is the
+    # FILE's default integer width, and an explicitly kinded I would be
+    # widened to it.  ``ISHFTC(1_4, 31)`` under -i8 becomes a 64-bit rotate and
+    # answers 2**31 where the source — and gfortran — say -2**31
+    # (gap_dg_ishft_2, whose comparison against ``-HUGE(1_4)`` then STOPs).
+    # Emitted bare, the runtime overload set deduces the result kind from the
+    # value operand, which is the authority for it.
+    "ISHFTC":      "f2c::ishftc",
+    # MASKL(I [, KIND]) / MASKR(I [, KIND]) — the leftmost / rightmost I bits
+    # of an INTEGER(KIND) result set to one (F2018 16.9.126/16.9.127).  Bare
+    # for the same reason as ISHFTC: the result kind follows I's kind, and the
+    # runtime resolves the width from the operand.  Absent from this table the
+    # call took the external path and emitted `maskl_`, a symbol nothing
+    # defines (gap_dg_maskl_1 / gap_dg_maskr_1).
+    "MASKL":       "f2c::maskl",
+    "MASKR":       "f2c::maskr",
+    # RRSPACING(X) — the reciprocal of the relative spacing, an exact power-of-
+    # two rescaling of X (see the runtime body).  The result kind is the
+    # argument's, so the runtime overloads on the two real widths.
+    "RRSPACING":   "f2c::rrspacing",
     "SUM":         "f2c::sum",
     "PRODUCT":     "f2c::product",
     "MAXVAL":      "f2c::maxval",

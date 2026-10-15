@@ -304,6 +304,27 @@ class SymbolCollectorPass(Pass):
             for ep in entry.params:
                 if ep.name and not ep.is_alternate_return:
                     self._register_dummy(ep.name.lower(), bool(ep.is_optional))
+        # The RESULT variable is the function's result entity — a name of
+        # THIS unit, declared with the function's own result type (F2018
+        # 15.6.2.4: with a RESULT clause the function name is NOT the result
+        # variable and is not accessible in the body; the RESULT name is what
+        # denotes the result).  It belongs in the symbol table for exactly the
+        # reason the function NAME does one branch up — that name is the
+        # result variable of a function WITHOUT a RESULT clause — and it must
+        # carry ``cpp_type`` for the same reason: without it the name counts
+        # as undeclared, so the implicit rule mints a f2c_r8 for it and a
+        # component reference ``res%i`` then resolves against REAL (H008;
+        # gfortran.dg/func_result_5.f90).  Only a DERIVED-TYPE result has
+        # components, and such a result is always explicitly typed, so
+        # ``hu.return_type`` is the answer whenever this is reached.
+        if hu.result_name and hu.return_type is not None:
+            rname = hu.result_name.lower()
+            if self._symbols.lookup_current(rname) is None:
+                self._symbols.declare_current(rname, HirSymbol(
+                    name=rname, cpp_name=rname,
+                    fortran_type=ret_type_name,
+                    cpp_type=hu.return_type,
+                ))
 
     def _register_unit_symbols(self, hu: HirUnit, uname: str) -> None:
         """Register the unit name, dummy params and ENTRY points as symbols."""

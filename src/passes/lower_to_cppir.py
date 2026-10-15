@@ -1811,6 +1811,36 @@ class LowerToCppIRPass(Pass):
         return global_vars
 
     @staticmethod
+    def _param_array_init_text(init: str, array_type: CppArrayType) -> str:
+        """The C++ initializer of an ARRAY PARAMETER, as an element LIST.
+
+        A container's initializer is a brace-enclosed element list, so a
+        SCALAR text — what the constant fold states for an array spelled with
+        a scalar initializer (``integer, parameter :: b(2) = 0``, F2018
+        C.10.1 scalar expansion) — is not one.  Emitted as-is it produced
+        ``static f2c::array<f2c_i4> b = 0;`` ("conversion from 'int' to
+        non-scalar type"), and for a zero-extent array with the raw C-array
+        spelling, ``static f2c_i4 a[0] = 0;`` ("array must be initialized
+        with a brace-enclosed initializer").
+
+        The scalar is repeated once per element, which is what the expansion
+        means; an extent that does not fold to an integer is left EXACTLY as
+        it was rather than guessed at, so this cannot silently reduce a
+        broadcast to a zero-fill (Compiler Invariant 8).
+        """
+        if init.lstrip().startswith("{"):
+            return init
+        if len(array_type.extents) != 1:
+            return init
+        try:
+            n = int(array_type.extents[0].strip())
+        except (TypeError, ValueError):
+            return init
+        if n < 0:
+            return init
+        return "{" + ", ".join([init] * n) + "}"
+
+    @staticmethod
     def _param_init_text(init: str) -> str:
         """A PARAMETER's rendered initializer, as an OBJECT's initializer.
 
@@ -1930,6 +1960,8 @@ class LowerToCppIRPass(Pass):
                 unit_param_decls.get(pname), pinit, ctx)
             if pinit:
                 init = self._param_init_text(pinit)
+                if isinstance(emit_type, CppArrayType):
+                    init = self._param_array_init_text(init, emit_type)
             elif init_expr is not None:
                 init = None       # the expression IS the initializer
             else:

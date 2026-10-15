@@ -714,6 +714,10 @@ class NullifyStmt(ASTNode):
 class ArrayConstructor(ASTNode):
     """Array constructor: (/1, 2, 3, 4, 5/)."""
     values: list = field(default_factory=list)
+    # F2018 R770 ``[type-spec ::] ac-value-list``: the type-spec states the
+    # element type the values are converted to, so it — not the values — is
+    # what names the constructor's element type when it is present.
+    type_spec: Optional[ASTNode] = None
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.LITERAL  # treat as literal expression

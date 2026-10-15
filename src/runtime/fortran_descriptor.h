@@ -82,6 +82,9 @@ template <size_t N> class fstring;
 // includes fortran_descriptor.h before array_intrinsics.h, and generated
 // code includes common.h).
 template <typename T, int N> arr<T, N> abs(const arr<T, N>&);
+// Same forward, for the MASKL/MASKR mirrors below (identical reason).
+template <typename T, int N> arr<T, N> maskl(const arr<T, N>&);
+template <typename T, int N> arr<T, N> maskr(const arr<T, N>&);
 
 template <typename T, int Rank>
 struct fortran_array {
@@ -1816,6 +1819,30 @@ inline arr<T, Rank> operator-(const fortran_array<T, Rank>& a) {
 template<typename T, int Rank>
 inline arr<T, Rank> abs(const fortran_array<T, Rank>& a) {
     return f2c::abs(a.to_arr());
+}
+
+// ── MASKL / MASKR over a native-Fortran array descriptor ──
+// The mirror of the arr overloads above (audit 3.14/3.14a: mirror every
+// operation on BOTH array types), for the same reason as ABS: a module
+// ALLOCATABLE/POINTER array is a descriptor, not an f2c::arr, so the arr
+// overload does not match and the descriptors' own elements must be masked
+// through ``to_arr()``.  A KIND selector is accepted and ignored, as in both
+// other spellings.
+template<typename T, int Rank>
+inline arr<T, Rank> maskl(const fortran_array<T, Rank>& a) {
+    return f2c::maskl(a.to_arr());
+}
+template<typename T, int Rank>
+inline arr<T, Rank> maskr(const fortran_array<T, Rank>& a) {
+    return f2c::maskr(a.to_arr());
+}
+template<typename T, int Rank, typename S>
+inline arr<T, Rank> maskl(const fortran_array<T, Rank>& a, S) {
+    return f2c::maskl(a.to_arr());
+}
+template<typename T, int Rank, typename S>
+inline arr<T, Rank> maskr(const fortran_array<T, Rank>& a, S) {
+    return f2c::maskr(a.to_arr());
 }
 
 // gfortran BT_* (basic type) codes from libgfortran's gfortran.h:

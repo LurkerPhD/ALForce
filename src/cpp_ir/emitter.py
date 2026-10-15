@@ -177,13 +177,24 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
             # Raw C array syntax: `T name[N]` (byte buffers).  The alignas
             # prefix (if any) sits before the type.  An init (e.g. "{}" for
             # zero-filled byte storage) is appended as ` = {init}`.
+            #
+            # The raw-C form carries no shape: Fortran storage is FLAT and
+            # column-major, so the declared size is the PRODUCT of the
+            # extents — the same ``" * ".join`` the file-scope raw-C-array
+            # path writes (``_emit_global_var``).  Joining the extents for
+            # C++'s own multi-dim declarator would be wrong twice over: that
+            # declarator means ROW-major, and ``T name[0, 0]`` is a comma
+            # expression the compiler rejects outright ("expected ']' before
+            # ',' token" — a rank-2 PARAMETER array with a zero extent, e.g.
+            # gfortran.dg/transpose_5.f90).  One rule, both scopes.
             elem_str = emit_type(cpp_type.element_type)
+            size_expr = " * ".join(cpp_type.extents)
             init_suffix = ""
             if stmt.init_expr is not None:
                 init_suffix = f" = {stmt.init_expr.render(emit_type)}"
             elif stmt.init is not None:
                 init_suffix = f" = {stmt.init}"
-            lines.append("    " * indent + f"{prefix}{elem_str} {stmt.name}[{dim_args}]{init_suffix};{comment}")
+            lines.append("    " * indent + f"{prefix}{elem_str} {stmt.name}[{size_expr}]{init_suffix};{comment}")
             return
         if cpp_type.owning_descriptor:
             # Local ALLOCATABLE/POINTER array: the declaration IS the native

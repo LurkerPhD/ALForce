@@ -1019,7 +1019,7 @@ class CppSliceRef(CppNamedBase):
 
 
 @dataclass
-class CppRowRef(CppExpression):
+class CppRowRef(CppNamedBase):
     """2D array row access: name.row(i).
 
     Writable row proxy — Fortran ``arr(i, :)`` maps to ``arr.row(i)``.
@@ -1027,9 +1027,19 @@ class CppRowRef(CppExpression):
     ``slice_range`` set → a partial-row section write ``arr(i, lo:hi)``
     renders ``arr.row(i, f2c::range{lo, hi[, step]})`` (runtime
     ``range_proxy`` keeps the bounds).
+
+    ``module_name`` is what makes the proxy agree with the declaration: a
+    row of an own-module PUBLIC array is DEFINED under the mangled symbol
+    (``F2C_ABI_MODULE(mod, var)``), so the base must render through
+    ``_named_base`` exactly as every other named reference does.  This node
+    and ``CppColRef`` were the only identifier-rendering references deriving
+    from bare ``CppExpression``, which is why a module array written as
+    ``a(1:2, j)`` emitted ``a.col(j)`` against a declaration named
+    ``__m_MOD_a`` — CPP_BUILD_FAIL.
     """
     name: str = ""
     safe_name: str = ""                  # precomputed in __post_init__
+    module_name: str = ""                # parent module (non-empty → F2C_ABI_MODULE)
     row_index: Optional[CppExpression] = None
     slice_range: Optional[CppSliceRange] = None
 
@@ -1039,6 +1049,7 @@ class CppRowRef(CppExpression):
             self.safe_name = safe_ident(self.name)
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
+        base = self._named_base(self.safe_name)
         idx = self.row_index.render(emit_type) if self.row_index else "1"
         if self.slice_range is not None:
             # An EMPTY bound is ELIDED: the runtime resolves it against THIS
@@ -1047,16 +1058,16 @@ class CppRowRef(CppExpression):
             # spelling — a stride cannot ride an open-form tag.
             r = self.slice_range
             if r.step is not None:
-                return (f"{self.safe_name}.row({idx}, "
+                return (f"{base}.row({idx}, "
                         f"{range_type_name()}"
                         f"{{{r.lo or 1}, {r.hi or 1}, {r.step}}})")
-            return (f"{self.safe_name}.row({idx}, "
+            return (f"{base}.row({idx}, "
                     f"{open_section_arg(r.lo or None, r.hi or None)})")
-        return f"{self.safe_name}.row({idx})"
+        return f"{base}.row({idx})"
 
 
 @dataclass
-class CppColRef(CppExpression):
+class CppColRef(CppNamedBase):
     """2D array column access: name.col(j).
 
     Writable column proxy — Fortran ``arr(:, j)`` maps to ``arr.col(j)``.
@@ -1064,9 +1075,13 @@ class CppColRef(CppExpression):
     ``slice_range`` set → a partial-column section write ``arr(lo:hi, j)``
     renders ``arr.col(j, f2c::range{lo, hi[, step]})`` (runtime
     ``range_proxy`` keeps the bounds).
+
+    ``module_name`` — see ``CppRowRef``: the proxy must render the module's
+    mangled symbol, not the bare Fortran name.
     """
     name: str = ""
     safe_name: str = ""                  # precomputed in __post_init__
+    module_name: str = ""                # parent module (non-empty → F2C_ABI_MODULE)
     col_index: Optional[CppExpression] = None
     slice_range: Optional[CppSliceRange] = None
 
@@ -1076,6 +1091,7 @@ class CppColRef(CppExpression):
             self.safe_name = safe_ident(self.name)
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
+        base = self._named_base(self.safe_name)
         idx = self.col_index.render(emit_type) if self.col_index else "1"
         if self.slice_range is not None:
             # An EMPTY bound is ELIDED: the runtime resolves it against THIS
@@ -1084,12 +1100,12 @@ class CppColRef(CppExpression):
             # spelling — a stride cannot ride an open-form tag.
             r = self.slice_range
             if r.step is not None:
-                return (f"{self.safe_name}.col({idx}, "
+                return (f"{base}.col({idx}, "
                         f"{range_type_name()}"
                         f"{{{r.lo or 1}, {r.hi or 1}, {r.step}}})")
-            return (f"{self.safe_name}.col({idx}, "
+            return (f"{base}.col({idx}, "
                     f"{open_section_arg(r.lo or None, r.hi or None)})")
-        return f"{self.safe_name}.col({idx})"
+        return f"{base}.col({idx})"
 
 
 @dataclass

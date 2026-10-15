@@ -276,8 +276,14 @@ function(flow_add_e2e NAME FORT_SRCS CPP_SRCS)
         if(_ck)
             flow_convert(${NAME} CONVERT_OUT "${s}")
             # The structural assertion is the verdict, and it is recorded as a
-            # build artifact like every other kind's — so an unchanged source
-            # is never re-asserted and the driver has one uniform source.
+            # build artifact like every other kind's.  But the assertion LIVES
+            # IN THE SOURCE: f2c_check.py reads the ``CHECK:`` lines out of
+            # ``${s}``.  So the source is a dependency of the verdict, not just
+            # the generated output — editing an assertion alone re-runs it.
+            # (Depending on the output alone silently kept the old verdict: an
+            # unchanged source re-converts to identical bytes, so the convert
+            # edge never touches its ``.done`` stamp and ninja prunes the
+            # verdict.  Measured: source 12:01:23, .done 11:43:34.)
             add_custom_command(
                 OUTPUT ${G}/verdict.txt
                 COMMAND ${Python3_EXECUTABLE} ${HELPERS}/make_verdict.py
@@ -286,7 +292,7 @@ function(flow_add_e2e NAME FORT_SRCS CPP_SRCS)
                         --name "${NAME}" --src "${s}"
                         --build-dir "${CMAKE_BINARY_DIR}" --fc "${FC_SHORT}"
                         ${INT8_ARGS}
-                DEPENDS ${CONVERT_OUT} COMMENT "[check] ${NAME}")
+                DEPENDS ${CONVERT_OUT} "${s}" COMMENT "[check] ${NAME}")
             add_custom_target(f2c_${NAME}_verdict ALL DEPENDS ${G}/verdict.txt)
             add_test(NAME "${NAME}"
                      COMMAND ${Python3_EXECUTABLE} ${HELPERS}/assert_verdict.py
@@ -394,7 +400,7 @@ function(flow_add_codegen_check NAME SRC)
                 --name "${NAME}" --src "${SRC}"
                 --build-dir "${CMAKE_BINARY_DIR}" --fc "${FC_SHORT}"
                 ${INT8_ARGS}
-        DEPENDS ${CONVERT_OUT} COMMENT "[check] ${NAME}")
+        DEPENDS ${CONVERT_OUT} "${SRC}" COMMENT "[check] ${NAME}")
     add_custom_target(f2c_${NAME}_verdict ALL DEPENDS ${G}/verdict.txt)
     add_test(NAME "${NAME}"
              COMMAND ${Python3_EXECUTABLE} ${HELPERS}/assert_verdict.py

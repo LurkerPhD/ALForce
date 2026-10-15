@@ -1476,13 +1476,60 @@ class ExprTypeResolutionPass(Pass):
                     return True
         return False
 
+    def _type_param_inquiry(self, expr: HirMemberAccess) -> Optional[CppType]:
+        """Type of an INTRINSIC object's ``%KIND`` / ``%LEN`` inquiry.
+
+        F2018 7.5.2.2: for an intrinsic-type object the two type parameter
+        inquiries are the KIND and LEN inquiries of the object's own type, so
+        the answer is an INTEGER of the unit's default integer kind — a
+        constant, not a run-time computation (F2018 7.5.2.2 note: a
+        type-param-inquiry is a constant expression when its part-ref is).
+        An ARRAY object answers for its ELEMENT (``a%kind`` on ``integer :: a(0)``
+        is the integer kind, not the array's), which is the one rank question
+        the array unwrap below settles.
+
+        ``%KIND`` on CHARACTER is the character kind and ``%LEN`` its length;
+        ``%LEN`` on a non-CHARACTER is not an inquiry at all, so it stays
+        unresolved — the gate must keep reporting it rather than answer with a
+        default (Compiler Invariant 8).
+        """
+        member = (expr.member or "").lower()
+        if member not in ("kind", "len"):
+            return None
+        t = self._resolve(expr.target)
+        if t is None:
+            return None
+        elem = _descriptor_element_type(t) or t
+        while isinstance(elem, CppArrayType) and elem.element_type is not None:
+            elem = elem.element_type
+        if isinstance(elem, CppStringType):
+            if member == "len" and elem.deferred:
+                return None
+            return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+        if member != "kind":
+            return None
+        if is_complex_cpp_type(elem):
+            return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+        if is_integer_cpp_type(elem) or is_float_cpp_type(elem):
+            return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+        return None
+
     def _member_type(self, expr: HirMemberAccess,
                      actuals: Optional[List[Any]] = None,
                      keyword_pairs: Any = ()
                      ) -> Optional[CppType]:
         sname = self._resolve_struct_name(expr.target)
         if sname is None:
-            return None
+            # Not a derived-type object: ``%KIND`` / ``%LEN`` on an
+            # INTRINSIC-type object are the two type-parameter inquiries
+            # (F2018 7.5.2.2, added in F2008), whose value is the ordinary
+            # KIND/LEN inquiry — computed here rather than left to a
+            # name-keyed special case, because the inquiry is decided by the
+            # TARGET's type, which is exactly what the derived-type path
+            # above could not answer.  A derived type reaches the struct
+            # branch instead (and a component literally named ``kind`` wins
+            # there), so an intrinsic inquiry can never shadow a component.
+            return self._type_param_inquiry(expr)
         member = (expr.member or "").lower()
         declared = self._struct_member_types.get(sname, {})
         if member in declared:

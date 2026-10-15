@@ -197,6 +197,30 @@ inline f2c_r8 nearest_double(f2c_r8 x, f2c_r8 s) {
 inline f2c_r4 nearest(f2c_r4 x, f2c_r4 s) { return nearest_real(x, s); }
 inline f2c_r8 nearest(f2c_r8 x, f2c_r8 s) { return nearest_double(x, s); }
 
+// ── RRSPACING(x) — the reciprocal of the relative spacing ──────
+//
+// Fortran: RRSPACING(X) is
+// |X * RADIX(X)**(DIGITS(X) - EXPONENT(X))| (F2018 16.9.168), i.e.
+// |X| * 2**(digits - e) where e is EXPONENT(X) — the ``frexp`` exponent, the
+// one f2c::exponent above already reads.  The scaling by a power of two is a
+// single exponent-field adjustment, so the result is exact.
+//
+// Verified against gfortran for both precisions and for X negative, zero,
+// normal and subnormal: RRSPACING(-3.0) = 12582912 = 3 * 2**22 (digits 24,
+// e 2), RRSPACING(0.0) = 0, RRSPACING(1.0) = 2**23, RRSPACING(-3.0d0) =
+// 3 * 2**51.  The result kind is the ARGUMENT's, so the overload set is a
+// pair on the two real widths rather than a template the caller templates.
+inline f2c_r4 rrspacing(f2c_r4 x) {
+    int e = 0;
+    std::frexp(x, &e);
+    return std::ldexp(std::fabs(x), std::numeric_limits<f2c_r4>::digits - e);
+}
+inline f2c_r8 rrspacing(f2c_r8 x) {
+    int e = 0;
+    std::frexp(x, &e);
+    return std::ldexp(std::fabs(x), std::numeric_limits<f2c_r8>::digits - e);
+}
+
 // ── ABS(x) — absolute value ────────────────────────────────────
 
 inline f2c_r4    abs_real   (f2c_r4 a)    { return std::fabs(a); }

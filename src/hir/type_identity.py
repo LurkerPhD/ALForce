@@ -160,6 +160,15 @@ def array_value_cpp_type(expr: HirExpr,
         items = list(expr.body or [])
     else:
         return None
+    # A stated ``type-spec`` (F2018 R770) names the ELEMENT type the values
+    # are converted to, and it outranks them: ``[real :: (3.0+4.0)]`` is a
+    # REAL array whatever the values' own types are.  It is also the ONLY
+    # element type an EMPTY constructor can have — which is why it is read
+    # before the values are, not as a fallback after them.
+    stated = getattr(expr, 'type_spec', None)
+    if isinstance(expr, HirArrayConstructor) and stated is not None:
+        return CppArrayType(element_type=stated, extents=["0"],
+                            is_assumed_shape=True)
     for item in items:
         elem, contributed = _ac_value_type_and_rank(item, resolve)
         if elem is None:

@@ -385,7 +385,8 @@ class FortranASTToHIRPass(Pass):
             # matching the function (or RESULT) name.
             hir.return_type = self._return_type_from_body_decl(unit)
 
-    def _scalar_cpp_type(self, var_type: str, kind: int) -> CppType:
+    def _scalar_cpp_type(self, var_type: str, kind: int,
+                         length: int = 0) -> CppType:
         """Map a scalar Fortran declaration to CppType via the type-mapping
         authority (src/type_mapping.py).
 
@@ -405,7 +406,7 @@ class FortranASTToHIRPass(Pass):
             compiler=file_flags.compiler,
         )
         return fortran_to_cpp_type(
-            FortranType.from_decl(var_type, kind, 0), flags)
+            FortranType.from_decl(var_type, kind, length), flags)
 
     def _return_type_from_body_decl(self, unit: Dict[str, Any]) -> Optional[CppType]:
         """Resolve a FUNCTION return type from its body declarations."""
@@ -2647,8 +2648,26 @@ class FortranASTToHIRPass(Pass):
         )
 
     def _convert_array_constructor(self, node: Dict[str, Any]) -> HirArrayConstructor:
+        raw_spec = node.get("type_spec")
+        type_spec: Optional[CppType] = None
+        if isinstance(raw_spec, dict):
+            # F2018 R770: the stated element type.  Mapped by the SAME
+            # authority every declaration uses (``_scalar_cpp_type``, which
+            # routes through src/type_mapping.py), never hand-built — the
+            # element type has to agree with what a variable of that
+            # declaration is emitted as.
+            ft = str(raw_spec.get("var_type", "") or "")
+            if ft.upper().startswith("TYPE(") and ft.upper().endswith(")"):
+                from src.abi.mangle import derived_type_name
+                type_spec = CppNamedType(name=derived_type_name(
+                    ft[5:-1].strip().lower()))
+            elif ft:
+                type_spec = self._scalar_cpp_type(
+                    ft, raw_spec.get("kind", 0) or 0,
+                    raw_spec.get("length", 0) or 0)
         return HirArrayConstructor(
             elements=[self._convert_expr(e) for e in node.get("values", [])],
+            type_spec=type_spec,
         )
 
     def _convert_substring_ref_expr(self, node: Dict[str, Any]) -> HirSubstringRef:

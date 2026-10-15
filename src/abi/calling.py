@@ -281,7 +281,7 @@ def _emit_scalar_derefs(void_params: Iterable[CppParam],
                         deref_lines: List[str]) -> None:
     """Phase 1: scalar derefs first (other params may depend on them)."""
     from src.cpp_ir.cpp_types import (
-        CppArrayType, is_void_cpp_type,
+        CppArrayType, is_scalar_descriptor_type, is_void_cpp_type,
     )
     from src.abi.types import type_to_string as _emit_type_str
     for p in void_params:
@@ -294,7 +294,30 @@ def _emit_scalar_derefs(void_params: Iterable[CppParam],
         cpp_type_name = _emit_type_str(p.type)
         # Skip unconditional deref for OPTIONAL scalar params — they may be
         # nullptr.  The deref happens inline where needed.
-        if p.is_optional:
+        #
+        # EXCEPT a SCALAR DESCRIPTOR dummy — ``f2c::scalar_ptr<T>`` for a
+        # POINTER/ALLOCATABLE object, ``f2c::fortran_char`` for a
+        # deferred-length CHARACTER one, i.e. exactly what
+        # ``is_scalar_descriptor_type`` answers.  "The deref happens inline"
+        # is a claim about a VALUE read; a descriptor's value IS the ABI
+        # object, so the body names the OBJECT and the inline form is not the
+        # only spelling of it.  The descriptor's own operations are lowered
+        # against the prologue's binding and cannot be rewritten to the
+        # inline deref: the pointer assignment and the ALLOCATE/DEALLOCATE
+        # targets spell the bare identifier on purpose
+        # (``stmt_hir._own_module_ref_or_ident``,
+        # ``stmt_hir._alloc_target_ref``).  Skipping the binding therefore
+        # left the identifier undeclared — measured on all four shapes
+        # (016-json-fortran json_value_module.F90 json_create_by_path:
+        # ``p.bind_ptr(tmp)``; and, in the same family,
+        # ``d.resize()`` / ``d.deallocate()`` for an optional ALLOCATABLE,
+        # ``e = &str`` for an optional deferred-length CHARACTER POINTER).
+        #
+        # Binding it is not a dereference OF THE DUMMY: it names the caller's
+        # descriptor, and every use stays guarded by ``present_(_p_x)`` —
+        # the same unconditional binding the OPTIONAL ARRAY and CHARACTER
+        # branches below already emit for a descriptor-shaped dummy.
+        if p.is_optional and not is_scalar_descriptor_type(p.type):
             continue
         if p.is_bind_c_byaddr:
             # BIND(C) by-address: `T* _p_x` → typed ref under the Fortran
@@ -329,13 +352,27 @@ def _emit_scalar_derefs(void_params: Iterable[CppParam],
         # An earlier attempt gated this on a body scan for writes/address-
         # takes and broke all 485 MYSTRAN decks; the scan was the wrong
         # instrument.  INTENT is the declared contract and needs no scan.
-        if p.is_const:
+        #
+        # A SCALAR DESCRIPTOR is the exception, and it stays a REFERENCE
+        # (``const`` when INTENT(IN) says so): the copy above is justified by
+        # "the callee cannot write the pointee", which says nothing about
+        # what the OBJECT is.  A descriptor's value IS the ABI object, so a
+        # copy is a different object — and materializing it is a real READ of
+        # the caller's memory, which the slot of an absent OPTIONAL argument
+        # (nullptr) does not have.  Measured: the by-value copy SEGV'd the
+        # prologue of gap_generic_arity_optional_variant's absent arm, where
+        # the reference binding (no load) had always been safe.  One
+        # predicate — ``is_scalar_descriptor_type`` — decides both this and
+        # the OPTIONAL skip above, so the two cannot disagree about which
+        # dummies are descriptors.
+        if p.is_const and not is_scalar_descriptor_type(p.type):
             deref_lines.append(
                 f"const {cpp_type_name} {safe_pname} "
                 f"= *static_cast<{cpp_type_name}*>({vname});")
         else:
+            const_q = "const " if p.is_const else ""
             deref_lines.append(
-                f"{cpp_type_name}& {safe_pname} "
+                f"{const_q}{cpp_type_name}& {safe_pname} "
                 f"= *static_cast<{cpp_type_name}*>({vname});")
 
 

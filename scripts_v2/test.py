@@ -5,6 +5,7 @@ Subcommands:
   list                      list discovered tests
   run [tests...]            run tests (default: all) and save fingerprints
       --filter STR  --fc FC  -i 4|8  -j N  --mode debug|release  --cc CC
+      --dir DIR     run an ALTERNATIVE test tree instead of <repo>/tests
   report                    summarize saved fingerprints
 
 Every run syncs todo_v2.yml (the old `update` subcommand is gone — its
@@ -53,7 +54,33 @@ def _make_progress(tests, args) -> 'progress.TestProgress':
     return progress.TestProgress(verbose=args.verbose)
 
 
+def _apply_test_dir(args) -> int:
+    """Point the run at ``--dir``'s test tree, when one was given.
+
+    Every reader — discovery, classification, the cache fingerprint, the
+    configure driver — reads the tree out of ``edd.runner``'s module globals,
+    so moving it is ONE call, made before anything is discovered.  A missing
+    tree is refused rather than run: an empty discovery would report "0 tests"
+    and exit 0, which is the one outcome a harness must never produce for a
+    mistyped path.
+    """
+    root = getattr(args, 'dir', None)
+    if not root:
+        runner.set_test_dir(None)
+        return 0
+    p = Path(root).expanduser().resolve()
+    if not p.is_dir():
+        log.action(f"--dir {root} is not a directory (resolved: {p})",
+                   action=Action.ERROR)
+        return 1
+    runner.set_test_dir(p)
+    log.action(f"[dir] test tree — {runner.TEST_DIR}", action=Action.INFO)
+    return 0
+
+
 def cmd_list(args) -> int:
+    if _apply_test_dir(args):
+        return 1
     for t in runner.discover_tests():
         kind = _kind_of(t)
         tag = f" [{kind}]"
@@ -106,6 +133,14 @@ def _cmd_run_locked(args) -> int:
     def _mark(label: str) -> None:
         _marks.append((label, time.monotonic()))
 
+    # The test tree, before ANY discovery: everything below — the test set
+    # resolution, the kind dispatch, the build dirs — reads it from the
+    # module, so a rebind later in the run would leave this run describing
+    # one tree and building another.
+    if _apply_test_dir(args):
+        return 1
+    _mark('resolve test tree')
+
     # todo_v2.yml is synced after EVERY run (full or partial) — the old
     # `update` subcommand is gone, its behavior is unconditional now.
     # The table is the pure sectioned YAML (no legacy .md migration); a
@@ -152,17 +187,29 @@ def _cmd_run_locked(args) -> int:
                              jobs=None, mode=args.mode, cc=args.cc,
                              on_result=_record)
     _mark('run tests (build + ctest)')
-    runner.save_results(results)
-    _mark('save results')
-    # Every run updates todo_v2.yml, unconditionally (full or partial):
-    # incremental status sync for the tests THIS run touched — a PASS
-    # removes that config from the entry (empty configs → done), a failure
-    # records the config; tests new to the suite are appended.  No
-    # post-run cleanup exists: entries are only ever created for tests
-    # that actually exist (the sync appends from discover_tests()), so
-    # stale open entries cannot be generated in the first place.
-    verify.sync_todo_v2_incremental(results)
-    _mark('sync todo_v2.yml')
+    # The results cache and todo_v2.yml describe THIS repository's suite: the
+    # cache is keyed by test name, and the table is the human-managed work
+    # queue the EDD loop reads.  A run over another tree (``--dir``) knows
+    # nothing about either, so it writes neither — otherwise a fixture's test
+    # names land in todo_v2.yml as entries for tests this repository does not
+    # have.  A run without ``--dir`` is unaffected: the condition is true
+    # whenever the tree is the default one, spelled out or not.
+    if runner.TEST_DIR == runner.DEFAULT_TEST_DIR:
+        runner.save_results(results)
+        _mark('save results')
+        # Every run updates todo_v2.yml, unconditionally (full or partial):
+        # incremental status sync for the tests THIS run touched — a PASS
+        # removes that config from the entry (empty configs → done), a failure
+        # records the config; tests new to the suite are appended.  No
+        # post-run cleanup exists: entries are only ever created for tests
+        # that actually exist (the sync appends from discover_tests()), so
+        # stale open entries cannot be generated in the first place.
+        verify.sync_todo_v2_incremental(results)
+        _mark('sync todo_v2.yml')
+    else:
+        log.action(f"[dir] {runner.TEST_DIR} is not this repository's test "
+                   f"tree — leaving its results cache and todo_v2.yml alone",
+                   action=Action.INFO)
 
     _print_phase_times(_marks, time.monotonic() - _t0, _t0)
     _print_kind_times(_by_kind)
@@ -235,10 +282,19 @@ def main() -> int:
     sub = ap.add_subparsers(dest='cmd')
 
     p_list = sub.add_parser('list', help='list discovered tests')
+    p_list.add_argument('--dir', default=None,
+                        help='test tree to discover from (default: <repo>/tests)')
     p_list.set_defaults(func=cmd_list)
 
     p_run = sub.add_parser('run', help='run tests and save fingerprints')
     p_run.add_argument('names', nargs='*')
+    p_run.add_argument('--dir', default=None,
+                       help='test tree to run instead of <repo>/tests: every '
+                            'kind is discovered under this root, with the '
+                            'same layout (e2e_single/, e2e_multi/, '
+                            'codegen_check/, codegen_check_multi/, unit/, '
+                            'runtime/, e2e_gen/).  Each root gets its own '
+                            'build dir')
     p_run.add_argument('--filter', default='', help='filter by name substring')
     p_run.add_argument('--fc', default=None, help='fortran compiler (default: both)')
     p_run.add_argument('-i', type=int, choices=[4, 8], default=None,
@@ -265,6 +321,7 @@ def main() -> int:
         args.names = []
         args.filter = ''
         args.kind = None
+        args.dir = None
         args.fc = None
         args.i = None
         args.mode = 'release'

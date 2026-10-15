@@ -35,12 +35,21 @@ from alcorpora.verify.log import Action                   # noqa: E402
 _kind = runner.classify_test
 
 
-def build_dir(fc: str, int8: bool) -> Path:
+def build_dir(fc: str, int8: bool, tests_root: Path | None = None) -> Path:
     # The SAME directory the original flow used.  The replacement must be
     # invisible: everything a run produces — the reference executables and
     # their .mod files, the input samples, the generated C++ — stays inside
     # build_test_v2_<i4|i8>_<fc>, exactly where it has always been.
-    return PROJ / f'build_test_v2_{"i8" if int8 else "i4"}_{fc}'
+    #
+    # The naming rule (including the suffix a NON-default test tree gets, so
+    # two roots cannot share one build dir) lives in ``runner._build_dir``:
+    # the cache fingerprint reads the same dir to find a test's generated
+    # artifacts, so a second spelling of the name here would let the two
+    # disagree about which tree a build dir belongs to.  The root is resolved
+    # here because the suffix IS a digest of that path: two spellings of one
+    # tree must not name two build dirs.
+    root = Path(tests_root).resolve() if tests_root else None
+    return runner._build_dir(fc, int8, root)
 
 
 def _foreign_source(bd: Path) -> str | None:
@@ -72,7 +81,7 @@ def _label(fc: str, int8: bool) -> str:
     return f"{fc} i{'8' if int8 else '4'}"
 
 
-def _cmake_fingerprint(cfg_args: list[str]) -> str:
+def _cmake_fingerprint(cfg_args: list[str], tests_root: Path) -> str:
     """Everything that decides what this build dir's build.ninja SHOULD hold.
 
     Skipping the reconfigure means NOTHING else will regenerate it —
@@ -81,17 +90,22 @@ def _cmake_fingerprint(cfg_args: list[str]) -> str:
     or a change slips through silently (a filtered run's stale ``ONLY``
     surviving into a full run is exactly that failure, one axis of it):
 
-      * the -D axis (compiler, width, and the ONLY/SKIP sets);
-      * every CMake source below tests/ and the flow — a CMakeLists edit
-        changes what is registered;
+      * the -D axis (compiler, width, the ONLY/SKIP sets, and the test ROOT);
+      * the root itself, by path — so a configure for one test tree can never
+        be reused for another (its ``-DTESTS_ROOT`` sits in cfg_args too, but
+        the CACHE is the tree's own CMake sources, so an edit to the tree the
+        run walks must invalidate the configure even when none of its CMake
+        files changed);
+      * every CMake source below the test tree and the flow — a CMakeLists
+        edit changes what is registered;
       * the test set — a new/removed ``.f`` changes the GLOB.
 
     A missed input is not a slow run, it is a wrong one (tests reported green
     without being built), so the set is deliberately the whole input set.
     """
-    parts = ['\n'.join(cfg_args)]
+    parts = ['\n'.join(cfg_args), f'root:{tests_root}']
     files = []
-    for base in (PROJ / 'tests', HERE):
+    for base in (tests_root, HERE):
         files += list(base.rglob('CMakeLists.txt'))
         files += list(base.rglob('*.cmake'))
     for f in sorted(set(files)):
@@ -204,19 +218,28 @@ def _ctest_names(bd: Path, names: list[str], env=None) -> dict[str, str]:
 
 def _blacklist() -> dict:
     import json
-    p = PROJ / 'tests' / 'blacklist.json'
+    # ``runner.BLACKLIST_PATH``, not a second spelling of ``<repo>/tests/
+    # blacklist.json``: the blacklist is the REPOSITORY's policy and does not
+    # follow ``--dir`` (see runner.set_test_dir), so the path has one owner.
+    p = runner.BLACKLIST_PATH
     return json.loads(p.read_text()) if p.exists() else {}
 
 
 def run_config(fc: str, int8: bool, selected: list[str] | None,
-               on_result=None, cc: str = 'g++') -> list[runner.RunResult]:
+               on_result=None, cc: str = 'g++',
+               tests_root: Path | None = None) -> list[runner.RunResult]:
     # Every configuration brackets its work with a start and an end line, so a
     # long 4-config run reports WHICH config is in flight and how each ended.
     # These go through the unified logger, so the screen and the tee'd log both
     # carry them — and its own timestamp/elapsed is the timing.
     label = _label(fc, int8)
     log.action(f"[config] {label} — start", action=Action.INFO)
-    bd = build_dir(fc, int8)
+    # The test TREE this config builds, resolved once: discovery already ran
+    # against it (set_test_dir), and every path below — the build dir, the -D
+    # that tells CMake where to glob, the configure fingerprint, the
+    # registration read back from ctest — has to be the same tree.
+    root = Path(tests_root).resolve() if tests_root else runner.TEST_DIR
+    bd = build_dir(fc, int8, root)
     bd.mkdir(parents=True, exist_ok=True)
     bl = _blacklist()
     skip = sorted(set(bl.get(fc, [])) | set(bl.get('common', [])))
@@ -249,11 +272,17 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
                 f'-DCMAKE_CXX_COMPILER={cc}',
                 f'-DINT8={"ON" if int8 else "OFF"}',
                 *only_arg, *int_args, f'-DSKIP={",".join(skip)}',
+                # The test tree CMake globs its kinds from.  Spelled like every
+                # other axis, and for the same reason: this driver OWNS the
+                # configure (see CMAKE_SUPPRESS_REGENERATION below), so a build
+                # dir whose cache still holds another tree's TESTS_ROOT would
+                # register that tree's tests — and be reported as this run's.
+                f'-DTESTS_ROOT={root}',
                 # ON: Ninja must NOT re-run cmake itself.  At its default it
                 # fires a SECOND configure at the start of every build
                 # (measured: the ifort config went 53s -> 102s).
                 '-DCMAKE_SUPPRESS_REGENERATION=ON']
-    args_fp = _cmake_fingerprint(cfg_args)
+    args_fp = _cmake_fingerprint(cfg_args, root)
     fp_file = bd / '.cmake_args.fp'
     reg_file = bd / '.cmake_registered.txt'
     tests = _registered(bd)
@@ -357,19 +386,25 @@ def run_config(fc: str, int8: bool, selected: list[str] | None,
 def run_all(tests: list[str] | None = None, fc: str | None = None,
             int8: int | None = None, jobs: int | None = None,
             mode: str = 'release', cc: str = 'g++',
-            on_result=None) -> list[runner.RunResult]:
+            on_result=None,
+            tests_root: Path | None = None) -> list[runner.RunResult]:
     """Drive the CMake-native flow for the BUILD tests, per (fc, int8).
 
     Unit tests are NOT here: ``edd.runner.run_all`` judges them by running
     pytest in-process (never as a build target), so this flow only ever sees
     a build test.  Same signature and result type as ``edd.runner.run_all``,
     which is the one entry every consumer calls.
+
+    ``tests_root`` — the tree to build, defaulting to the process's test tree
+    (what ``runner.set_test_dir`` set, i.e. ``<repo>/tests`` for every run
+    that does not pass ``test.py run --dir``).
     """
     want_all = tests is None
     if tests is None:
         tests = runner.discover_tests()
     elif isinstance(tests, str):
         tests = [tests]
+    root = Path(tests_root).resolve() if tests_root else runner.TEST_DIR
 
     # Sweep build dirs left renamed-aside by a rebuild that crashed mid-delete
     # (`.stale-<pid>`).  They are not build dirs, so they must not accumulate.
@@ -387,7 +422,7 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
     results: list[runner.RunResult] = []
     for i8 in int8_modes:
         for f in fc_list:
-            res = run_config(f, i8, partial, cc=cc)
+            res = run_config(f, i8, partial, cc=cc, tests_root=root)
             for r in res:
                 if on_result:
                     on_result(r)

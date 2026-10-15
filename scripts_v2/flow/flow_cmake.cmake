@@ -54,7 +54,14 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-narrowing -Wno-stringop-overflow")
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
 get_filename_component(PROJ ${CMAKE_CURRENT_LIST_DIR}/../.. ABSOLUTE)
-set(TESTS   ${PROJ}/tests)
+# The test tree every kind is globbed from.  Defaults to the repository's own
+# tests/, and the driver overrides it with -DTESTS_ROOT=<abs path> for
+# ``test.py run --dir`` — spelled on EVERY configure, like every other axis,
+# because a cached CMake value is not cleared by omitting its -D.  It stays a
+# cache variable so a top-level project (an e2e_multi dir including this file
+# through tests/cmake/alforce_test.cmake) can also set it before including.
+set(TESTS_ROOT "${PROJ}/tests" CACHE PATH "root of the test tree to build")
+set(TESTS   ${TESTS_ROOT})
 set(HELPERS ${CMAKE_CURRENT_LIST_DIR})
 set(PIPELINE ${PROJ}/scripts_v2/run_pipeline.py)
 set(F2C_DIFF ${PROJ}/scripts_v2/util/f2c_diff.py)
@@ -64,7 +71,11 @@ file(MAKE_DIRECTORY ${GEN} ${WORK})
 
 # A few tests read a sample input file by bare name; the original copied the
 # samples into the build directory so the process finds them at its CWD.
-file(COPY "${TESTS}/input_file_sample/" DESTINATION "${CMAKE_BINARY_DIR}")
+# Guarded: file(COPY) on a missing source is a hard configure error, and an
+# alternative test tree (--dir) need not carry this convenience directory.
+if(IS_DIRECTORY "${TESTS}/input_file_sample")
+    file(COPY "${TESTS}/input_file_sample/" DESTINATION "${CMAKE_BINARY_DIR}")
+endif()
 
 # Configuration axes, set from the driver (mirrors the 4 configs).
 set(FC_COMPILER "gfortran" CACHE STRING "Fortran compiler short name")

@@ -25,7 +25,12 @@ from .config import PROJECT_ROOT
 from git_utils import newest_mtime
 
 FORTRAN_EXTS = ('.f', '.f90', '.F', '.F90', '.for', '.f77')
-TEST_DIR = PROJECT_ROOT / 'tests'
+# The tree a run WALKS and the tree it walks BY DEFAULT are two different
+# things, so the default gets a name of its own: ``_build_dir`` and
+# ``set_test_dir`` both have to ask "is this the default tree?" without
+# re-spelling ``<repo>/tests`` in a second place.
+DEFAULT_TEST_DIR = PROJECT_ROOT / 'tests'
+TEST_DIR = DEFAULT_TEST_DIR
 SINGLE_DIR = TEST_DIR / 'e2e_single'
 CODEGEN_CHECK_DIR = TEST_DIR / 'codegen_check'
 # Multi-file codegen checks: tests/codegen_check_multi/<name>/ with an
@@ -53,8 +58,13 @@ RUNTIME_DIR = TEST_DIR / 'runtime'
 # a skill.
 SKILLS_DIR = PROJECT_ROOT / '.github' / 'skills'
 GEN_DIR_TESTS = TEST_DIR / 'e2e_gen'
-BLACKLIST_PATH = TEST_DIR / 'blacklist.json'
-CACHE_DIR = TEST_DIR / 'cache'
+# The blacklist and the run caches belong to the REPOSITORY, not to the tree a
+# run happens to walk, so they hang off DEFAULT_TEST_DIR and do NOT follow
+# ``test.py run --dir``.  The blacklist is policy its owner maintains (and not
+# a test kind — see blacklist.json's "do not modify"); a cache dir is a place
+# to WRITE, and a tree handed to --dir may be read-only or a shared copy.
+BLACKLIST_PATH = DEFAULT_TEST_DIR / 'blacklist.json'
+CACHE_DIR = DEFAULT_TEST_DIR / 'cache'
 # Results cache lives with the Fortran output cache under
 # tests/cache/ (both are gitignored run caches).
 RESULTS_DIR = CACHE_DIR / 'results'
@@ -66,6 +76,53 @@ RESULTS_DIR = CACHE_DIR / 'results'
 # fingerprints file is easy to spot/use.
 RESULTS_YAML = CACHE_DIR / '0_fingerprints.yaml'
 RESULTS_ARCHIVE_DIR = CACHE_DIR / 'archive'
+
+
+def set_test_dir(root: 'Path | str | None' = None) -> Path:
+    """Point the module — and so the run — at *root* as the test tree.
+
+    ``test.py run --dir <path>`` calls this, which is what makes the WHOLE
+    harness walk an alternative root instead of ``<repo>/tests``.  Every
+    reader below is a module global read at CALL time — ``discover_tests``,
+    ``find_source``/``find_sources``, ``classify_test``, ``pytest_test_file``,
+    ``runtime_test_file``, ``_cmake_source_fp`` — so rebinding them here is
+    enough for all of them, and there is no second layout to keep in sync.
+
+    ORDERING: the rebind must happen BEFORE anything is discovered for the
+    run.  A discovery that ran first describes the old tree, and nothing
+    downstream re-checks it.
+
+    ``None`` restores the default tree, which is what a caller that moved the
+    root (a test, a second run in one process) must do to leave the process
+    as it found it.
+    """
+    global TEST_DIR, SINGLE_DIR, CODEGEN_CHECK_DIR, MULTI_CHECK_DIR, \
+        MULTI_DIR, UNIT_DIR, RUNTIME_DIR, GEN_DIR_TESTS, _CMAKE_SOURCE_FP
+    if root is None:
+        TEST_DIR = DEFAULT_TEST_DIR
+    else:
+        # RESOLVED, not merely made absolute.  This path is later spelled
+        # into the build-dir name and handed to CMake as -DTESTS_ROOT, so two
+        # spellings of one tree (a relative path, a `..`, a symlink) must not
+        # read as two trees — the second one would get its own build dir and
+        # rebuild everything.  A spelled-out default path IS the default tree.
+        resolved = Path(root).resolve()
+        TEST_DIR = (DEFAULT_TEST_DIR if resolved == DEFAULT_TEST_DIR.resolve()
+                    else resolved)
+    SINGLE_DIR = TEST_DIR / 'e2e_single'
+    CODEGEN_CHECK_DIR = TEST_DIR / 'codegen_check'
+    MULTI_CHECK_DIR = TEST_DIR / 'codegen_check_multi'
+    MULTI_DIR = TEST_DIR / 'e2e_multi'
+    UNIT_DIR = TEST_DIR / 'unit'
+    RUNTIME_DIR = TEST_DIR / 'runtime'
+    GEN_DIR_TESTS = TEST_DIR / 'e2e_gen'
+    # The digest of the tree's own CMake sources is memoized for the process
+    # (the result cache asks for it once per test per config).  It is keyed by
+    # nothing, so it has to be dropped here or it keeps answering for the tree
+    # this call just replaced.
+    _CMAKE_SOURCE_FP = None
+    return TEST_DIR
+
 
 # status values.  Build-stage failures carry a distinct status per stage so
 # the chain can be broken exactly where it fails (convert → C++ build →
@@ -291,6 +348,11 @@ def discover_tests() -> list[str]:
                     and (entry / 'check.py').is_file():
                 tests.add(entry.name)
     for unit_dir in pytest_test_dirs():
+        # Guarded like every other kind: a tree need not carry all of them
+        # (``--dir`` may point at a tree holding only the kind being worked
+        # on), and an unguarded iterdir is a traceback, not an empty kind.
+        if not unit_dir.is_dir():
+            continue
         for entry in unit_dir.iterdir():
             if entry.suffix == '.py' and entry.name.startswith('test_') \
                     and entry.name != 'conftest.py':
@@ -399,9 +461,29 @@ def intel_env() -> dict:
 
 
 # ── backend (CMake/Ninja/CTest) — the only place build details live ──
-def _build_dir(fc: str, int8: bool) -> Path:
+def _root_suffix(test_dir: Path) -> str:
+    """The build-dir suffix that keeps two test TREES' builds apart.
+
+    The default tree gets none, so its build dir keeps the name it has always
+    had (``build_test_v2_<i4|i8>_<fc>``) and nothing about a default run
+    changes.  Any other tree gets a digest of its RESOLVED path — stable
+    across invocations, and distinct for two trees, so a ``--dir`` run can
+    neither reuse the default run's build dir (and silently test the wrong
+    tree's sources) nor collide with another root's.
+    """
+    if test_dir == DEFAULT_TEST_DIR:
+        return ''
+    return '_' + hashlib.sha1(str(test_dir).encode()).hexdigest()[:8]
+
+
+def _build_dir(fc: str, int8: bool, test_dir: Path | None = None) -> Path:
     # v2 prefix so v1's build_test_* dirs are never touched.
-    return PROJECT_ROOT / f'build_test_v2_{"i8" if int8 else "i4"}_{compiler_short(fc)}'
+    # ``test_dir`` defaults to the process's test tree (what set_test_dir
+    # set), and the FLOW passes its own root explicitly — the two must agree,
+    # which is why the naming lives here rather than in a copy per caller.
+    short = compiler_short(fc)
+    return PROJECT_ROOT / (f'build_test_v2_{"i8" if int8 else "i4"}_{short}'
+                           f'{_root_suffix(test_dir or TEST_DIR)}')
 
 
 def _cmake_source_fp() -> list:

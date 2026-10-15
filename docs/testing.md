@@ -321,7 +321,10 @@ README 视图中的“指纹比对”节点在实现里对应 `convert.py` 的 *
    （e2e 走 `verify.py` 的 diff，check/probe/unit 走 `make_verdict.py`）。重跑时 Ninja 直接跳过，
    driver 只读文件——**没有任何东西被重新判定**。这是"重复触发不重跑"的根据。
 2. **Fortran 线是 golden**：`gen/<t>/ref.txt` 由参考可执行产出；`对比` 是权威比较
-   （`f2c_diff.py` / `alcorpora.verify.compare`）。
+   （`f2c_diff.py` / `alcorpora.verify.compare`）。参考**有界**运行（同 C++ 线 60s），
+   结果记在 `gen/<t>/ref_status.txt`：参考自己超时就**不写 ref.txt**（空/截断的 golden 会让
+   所有 C++ 对比失真），该测试判 `TIMEOUT`——否则参考挂着会把 golden 这条**构建期**命令
+   永久卡住（ctest 的 `TIMEOUT` 到不了构建期命令）。
 3. **各阶段独立终态**：driver 从 Ninja 的 `FAILED:` 行把失败归到
    `CONVERT_FAIL` / `CPP_BUILD_FAIL` / `FORTRAN_BUILD_FAIL`，其余非 PASS 归 `DIFF`。
 4. **内容决定身份**：一个测试是否需要重做，取决于它的输入（Fortran 源、`src/`、runtime 头）

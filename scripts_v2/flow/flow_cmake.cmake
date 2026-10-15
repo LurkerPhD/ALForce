@@ -351,10 +351,18 @@ function(flow_add_e2e NAME FORT_SRCS CPP_SRCS)
         Fortran_MODULE_DIRECTORY ${G}/modules)
     # Golden output = run the reference.  Depends ONLY on the reference, so a
     # transpiler edit never dirties this edge (the truncation).
+    # The run is BOUNDED, and its outcome is recorded beside the golden: a
+    # reference that hangs would otherwise block this edge forever, and no
+    # ctest TIMEOUT reaches a build-time command.  `ref_status.txt` is what
+    # carries that outcome to the verdict, which reads it before the golden.
+    # A timed-out reference writes no capture, so this edge stays dirty and
+    # re-runs (its 60s bound again) on every build until the reference is
+    # fixed: visible and bounded, where the wedge was neither.
     add_custom_command(
-        OUTPUT  ${G}/ref.txt
+        OUTPUT  ${G}/ref.txt ${G}/ref_status.txt
         COMMAND ${Python3_EXECUTABLE} ${HELPERS}/emit_out.py
                 $<TARGET_FILE:f2c_${NAME}_${FC_COMPILER}> ${G}/ref.txt
+                ${G}/ref_status.txt
         DEPENDS f2c_${NAME}_${FC_COMPILER} COMMENT "[ref] ${NAME}")
     # Convert the sources listed for conversion.
     flow_convert(${NAME} CONVERT_OUT "${CPP_SRCS}")
@@ -390,7 +398,9 @@ function(flow_add_e2e NAME FORT_SRCS CPP_SRCS)
         OUTPUT  ${G}/verdict.txt
         COMMAND ${Python3_EXECUTABLE} ${HELPERS}/verify.py
                 "${NAME}" $<TARGET_FILE:f2c_${NAME}_cpp> ${G}/ref.txt ${G}/verdict.txt
-        DEPENDS f2c_${NAME}_cpp ${G}/ref.txt COMMENT "[diff] ${NAME}")
+                ${G}/ref_status.txt
+        DEPENDS f2c_${NAME}_cpp ${G}/ref.txt ${G}/ref_status.txt
+        COMMENT "[diff] ${NAME}")
     add_custom_target(f2c_${NAME}_verdict ALL DEPENDS ${G}/verdict.txt)
     add_test(NAME "${NAME}"
              COMMAND ${Python3_EXECUTABLE} ${HELPERS}/assert_verdict.py

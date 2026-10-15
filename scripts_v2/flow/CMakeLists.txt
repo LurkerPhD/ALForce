@@ -85,7 +85,15 @@ foreach(d ${MULTI_CHECKS})
                 --name "${n}" --multi ${_cargs}
                 --build-dir "${CMAKE_BINARY_DIR}" --fc "${FC_SHORT}"
                 ${INT8_ARGS}
-        DEPENDS ${CONVERT_OUT} COMMENT "[check] ${n}")
+        # Same reason as the single-file check (flow_cmake.cmake): the
+        # ``CHECK:`` lines f2c_check.py evaluates live in the SOURCES, so an
+        # edit to an assertion alone must re-run the verdict.  Depending on
+        # the converted output by itself silently kept the old verdict — an
+        # unchanged source re-converts to identical bytes, so the convert
+        # edge never touches its ``.done`` stamp.  Measured: verdict 14:57
+        # still FAIL while the generated slassq.cpp already carried the
+        # asserted spelling, and deleting the verdict made it PASS.
+        DEPENDS ${CONVERT_OUT} ${_srcs} COMMENT "[check] ${n}")
     add_custom_target(f2c_${n}_verdict ALL DEPENDS ${G}/verdict.txt)
     add_test(NAME "${n}"
              COMMAND ${Python3_EXECUTABLE} ${HELPERS}/assert_verdict.py

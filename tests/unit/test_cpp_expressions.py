@@ -213,16 +213,19 @@ class TestSubstringRef:
 
     def test_open_end(self):
         e = CppSubstringRef(name="s", lo=CppLiteral(value="2"))
-        assert e.render() == "s({2, -1})"
+        assert e.render() == "s({2, static_cast<int>(s.len())})"
 
     def test_open_start(self):
         e = CppSubstringRef(name="s", hi=CppLiteral(value="3"))
         assert e.render() == "s({1, 3})"
 
-    def test_open_start_uses_substr_from(self):
-        # lo present → substr_from even for a "single char" access
+    def test_open_start_uses_owner_len(self):
+        # lo present, hi elided → the owner's own len() resolves the bound.
+        # It is NOT the old ``-1`` marker: that marker was indistinguishable
+        # from a bound that IS -1, so ``c(:-1)`` (a zero-length substring)
+        # read back as the whole string.
         e = CppSubstringRef(name="s", lo=CppLiteral(value="1"))
-        assert e.render() == "s({1, -1})"
+        assert e.render() == "s({1, static_cast<int>(s.len())})"
 
     def test_char_array_slice(self):
         e = CppSubstringRef(name="arr", lo=CppLiteral(value="1"), hi=CppLiteral(value="2"),

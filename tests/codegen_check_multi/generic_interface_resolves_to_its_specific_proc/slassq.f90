@@ -17,12 +17,15 @@
 !   1. 裸泛型名 la_isnan( 一个都不许有 (它就是语料的编译错误本身);
 !   2. 调用点是**模块 mangled 名 + 本单元的实际实参** —— 裸的
 !      F2C_ABI_MODULE(la_xisnan, sisnan) 会被 la_xisnan.cpp 的定义与
-!      la_xisnan.h 的声明满足, 合并核对时是空转的;
+!      la_xisnan.h 的声明满足, 合并核对时是空转的。哑元的 C++ 拼写带尾
+!      下划线, 不是本用例的性质: 一切与内建同名的变量都由 decl_resolution
+!      统一加 `_`(SCALE 是 F2018 内建), 与 `sum`/`index` 之类的哑元同理 ——
+!      所以断言钉的是**这个实参**, 不是它的拼写来源;
 !   3. 这个调用名必须由**它 include 的头**声明: la_xisnan.h 恰好被两个 TU
 !      include (定义它的 la_xisnan.cpp + 调用它的 slassq.cpp)。若 include
 !      决策选了同名的顶层 sisnan.h (sisnan_ 是**另一个符号**), 计数变 1。
 ! CHECK: NOT la_isnan(
-! CHECK: HAS F2C_ABI_MODULE(la_xisnan, sisnan)(f2c_arg(scale))
+! CHECK: HAS F2C_ABI_MODULE(la_xisnan, sisnan)(f2c_arg(scale_))
 ! CHECK: COUNT 2 #include "la_xisnan.h"
 subroutine slassq( n, x, incx, scale, sumsq )
    use LA_XISNAN, only: LA_ISNAN

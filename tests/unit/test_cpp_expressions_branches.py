@@ -84,9 +84,10 @@ class TestBinaryOpEdges:
 
 class TestSubstringEdges:
     def test_no_bounds_defaults_to_substr_from(self):
-        # no lo, no hi → defaults through the lo branch (substr_from(1))
+        # no lo, no hi → defaults through the lo branch (1), and the elided
+        # upper bound resolves to the owner's own len()
         e = CppSubstringRef(name="s", lo=None, hi=None)
-        assert e.render() == "s({1, -1})"
+        assert e.render() == "s({1, static_cast<int>(s.len())})"
 
     def test_open_start_only_hi(self):
         # hi present, lo absent
@@ -218,7 +219,7 @@ class TestSafeNameShortCircuit:
 
     def test_substring_ref_explicit_safe_name(self):
         e = CppSubstringRef(name="s", safe_name="s_x", lo=CppLiteral(value="1"))
-        assert e.render() == "s_x({1, -1})"
+        assert e.render() == "s_x({1, static_cast<int>(s_x.len())})"
 
     def test_substring_write_explicit_safe_name(self):
         e = CppSubstringWrite(name="s", safe_name="s_x",

@@ -3227,6 +3227,38 @@ inline std::string operator+(const fstring<N>& fs, const fstring_view& v) {
     return result;
 }
 
+// fstring<N> // fortran_char and fortran_char // fstring<N> — a fixed-length
+// CHARACTER*n concatenated with the deferred-length CHARACTER ALLOCATABLE
+// ABI descriptor (the 016-json-fortran ``s = s_indent//true_str``, where
+// ``s_indent`` is ``character(kind=CK,len=:),allocatable`` and ``true_str``
+// a ``character(len=*),parameter``).
+//
+// Without these the pair has NO exact match, and fstring<N>'s own
+// ``const char*`` friends win by binding ``fortran_char`` through its
+// implicit ``operator const char*()``: their body is ``std::string(a)``,
+// i.e. a strlen over the descriptor's buffer, which is sized to the DATA and
+// is NOT NUL-terminated.  The operand's declared LEN is then replaced by
+// whatever bytes follow it in memory — an empty (LEN 0) operand contributed
+// four garbage bytes and jf_test_26 printed
+// ``  "inputs.l": <4 bytes>true,`` instead of ``  "inputs.l": true,``.
+//
+// The declared LEN is the authority here as everywhere else in this file:
+// each operand contributes its own LEN, never a strlen through
+// operator const char*().
+template<size_t N>
+inline std::string operator+(const fstring<N>& fs, const fortran_char& a) {
+    std::string result(fs.data(), N);
+    result.append(a.data() ? a.data() : "", a.size());
+    return result;
+}
+
+template<size_t N>
+inline std::string operator+(const fortran_char& a, const fstring<N>& fs) {
+    std::string result(a.data() ? a.data() : "", a.size());
+    result.append(fs.data(), N);
+    return result;
+}
+
 // fstring_view // fstring_dyn and fstring_dyn // fstring_view — an
 // assumed-length CHARACTER*(*) dummy concatenated with a DEFERRED-length
 // CHARACTER value (a runtime-length function result, which the lowering

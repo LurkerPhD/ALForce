@@ -1,0 +1,19 @@
+! ------------------------------------------------------------------------
+! Source: gcc-15 gfortran.dg / associate_17.f90
+! Red: CONVERT_FAIL -- cluster parse-rejected-fallback
+! Root cause (triage): the parser rejects the source and a fallback stub
+! is emitted (E040: no HIR units)
+! ------------------------------------------------------------------------
+
+! { dg-do run }
+! Test the fix for PR61406
+! Contributed by Adam Hirst  <adam@aphirst.karoo.co.uk>
+program test
+  implicit none
+  real :: theta = 1.0
+
+  associate (n => [cos(theta), sin(theta)])
+    if (abs (norm2(n) - 1.0) .gt. 1.0e-4) STOP 1
+  end associate
+
+end program test

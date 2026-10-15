@@ -1,0 +1,20 @@
+! ------------------------------------------------------------------------
+! Source: gcc-15 gfortran.dg / dependency_50.f90
+! Red: CPP_BUILD_FAIL -- cluster char-string-runtime
+! Root cause (triage): the C++ character runtime's API does not match the
+! emitted call: no match for ‘operator=’ (operand types are
+! ‘f2c::array<f2c::fstring_dyn, 1, f2c::abi>’ {aka ‘f
+! ------------------------------------------------------------------------
+
+! { dg-do  run }
+! PR 83224 - dependency mishandling with an array constructor
+! Original test case by Urban Jost
+program dusty_corner
+  implicit none
+  character(len=:),allocatable :: words(:)
+
+  words=[character(len=3) :: 'one', 'two']
+  words=[character(len=5) :: words, 'three']
+  if (any(words /= [ "one  ", "two  ", "three"])) STOP 1
+
+end program dusty_corner

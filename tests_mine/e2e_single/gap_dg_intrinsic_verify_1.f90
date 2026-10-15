@@ -1,0 +1,20 @@
+! ------------------------------------------------------------------------
+! Source: gcc-15 gfortran.dg / intrinsic_verify_1.f90
+! Red: CPP_BUILD_FAIL -- cluster char-string-runtime
+! Root cause (triage): the C++ character runtime's API does not match the
+! emitted call: no matching function for call to ‘verify(f2c::fstring<1>&,
+! const char [2])’
+! ------------------------------------------------------------------------
+
+! { dg-do run }
+! Test the verify intrinsic.  We were ignoring the last character.
+program prog
+  character(len=1) :: c1
+  character(len=4) :: c4
+  c1 = "E"
+  if (verify(c1, "1") .ne. 1) STOP 1
+  c4 = "ABBA"
+  if (verify(c4, "A") .ne. 2) STOP 2
+  if (verify(c4, "A", back = .true.) .ne. 3) STOP 3
+  if (verify(c4, "AB") .ne. 0) STOP 4
+end program

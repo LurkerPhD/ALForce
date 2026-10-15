@@ -1,0 +1,44 @@
+! ------------------------------------------------------------------------
+! Source: gcc-15 gfortran.dg / bounds_check_9.f90
+! Red: CPP_BUILD_FAIL -- cluster intrinsic-as-external
+! Root cause (triage): a builtin is used as a procedure name that is
+! undeclared or has the wrong arity: too few arguments to function ‘void
+! __sub_mod_MOD_set_optional(void*, void*, vo
+! ------------------------------------------------------------------------
+
+! { dg-do run }
+! { dg-options "-fbounds-check" }
+! PR fortran/31119
+!
+module sub_mod
+contains
+elemental subroutine set_optional(i,idef,iopt)
+  integer, intent(out) :: i
+  integer, intent(in) :: idef
+  integer, intent(in), optional :: iopt
+  if (present(iopt)) then
+    i = iopt
+  else
+    i = idef
+  end if
+  end subroutine set_optional
+
+  subroutine sub(ivec)
+    integer, intent(in), optional :: ivec(:)
+    integer :: ivec_(2)
+    call set_optional(ivec_,(/1,2/))
+    if (any (ivec_ /= (/1, 2/))) STOP 1
+    call set_optional(ivec_,(/1,2/),ivec)
+    if (present (ivec)) then
+      if (any (ivec_ /= ivec)) STOP 2
+    else
+      if (any (ivec_ /= (/1, 2/))) STOP 3
+    end if
+  end subroutine sub
+end module sub_mod
+
+program main
+  use sub_mod, only: sub
+  call sub()
+  call sub((/4,5/))
+end program main

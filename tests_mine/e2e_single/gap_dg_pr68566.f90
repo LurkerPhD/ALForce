@@ -1,0 +1,21 @@
+! ------------------------------------------------------------------------
+! Source: gcc-15 gfortran.dg / pr68566.f90
+! Red: CPP_BUILD_FAIL -- cluster kind-or-array-scalar-mapping
+! Root cause (triage): kind / array-vs-scalar mapping: no matching
+! function for call to ‘reshape<2>(<brace-enclosed initializer list>,
+! <brace-enclosed initializer list>, <brace-enclos
+! ------------------------------------------------------------------------
+
+! { dg-do run }
+program p
+   character(len=20) s1, s2
+   integer, allocatable :: n(:)
+   n = [2,1]
+   s1 = '1 5 2 6 3 0 4 0'
+   write(s2,'(8(I0,1x))') reshape ([1,2,3,4,5,6], [2,4], [0,0], [2,1])
+   if (trim(s1) /= trim(s2)) STOP 1
+   write(s2,'(8(I0,1x))') reshape ([1,2,3,4,5,6], [2,4], [0,0], n)
+   if (trim(s1) /= trim(s2)) STOP 2
+   write(s2,'(8(I0,1x))') reshape ([1,2,3,4,5,6], [2,4], [0,0], [n])
+   if (trim(s1) /= trim(s2)) STOP 3
+end

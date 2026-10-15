@@ -675,6 +675,37 @@ def _build_struct_members(ctx_pass: PassContext
     return result
 
 
+def _build_struct_proc_components(ctx_pass: PassContext
+                                  ) -> Dict[str, Dict[str, tuple]]:
+    """``{struct_name: {member_name: (nopass, init_target)}}``.
+
+    Only the PROCEDURE-POINTER components of each derived type.  A call
+    through one of them is an indirect call of a code address the OBJECT
+    holds, so the lowering cannot treat it as a type-bound call (that would
+    call the declared default instead of the address the object actually
+    carries).  What it still must know is the component's own DECLARATION,
+    read from the member: whether the call injects the passed-object
+    argument — the component's NOPASS spec (F2018 R742) — which procedure
+    the declaration names, whose first dummy settles the object's ABI class
+    exactly as it does for a type-bound call
+    (``call_hir.passed_object_arg_abi``), and the interface the component is
+    declared with, whose dummies settle each actual's ABI object the same way
+    a procedure dummy's interface does.  All of it comes from
+    ``ctx.struct_defs`` — the same authority ``_build_struct_members`` reads.
+    """
+    result: Dict[str, Dict[str, tuple]] = {}
+    for file_defs in (ctx_pass.struct_defs or {}).values():
+        for sd in file_defs:
+            for m in sd.members:
+                if not getattr(m, 'is_proc_component', False):
+                    continue
+                init_target = (m.proc_init[1] if m.proc_init else '')
+                result.setdefault(sd.name, {})[m.name] = (
+                    bool(getattr(m, 'nopass', False)), init_target,
+                    getattr(m, 'proc_iface', ''))
+    return result
+
+
 def _build_struct_bindings(ctx_pass: PassContext) -> Dict[str, Dict[str, Any]]:
     """``{struct_name: {binding_name: binding}}`` — the shared fold.
 
@@ -958,6 +989,7 @@ class LowerToCppIRPass(Pass):
             struct_types=_struct_type_map(ctx_pass.struct_defs),
             struct_members=_build_struct_members(ctx_pass),
             struct_bindings=_build_struct_bindings(ctx_pass),
+            struct_proc_components=_build_struct_proc_components(ctx_pass),
             format_labels=fmt_labels,
             module_proc_map=ctx_pass.module_proc_map or {},
             module_proc_members=ctx_pass.module_proc_members or {},

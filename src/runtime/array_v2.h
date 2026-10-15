@@ -29,6 +29,71 @@ struct range {
     range(int s, int e, int st) : start(s), end(e), step(st) {} // {s, e, st} strided
 };
 
+// ── ALLOCATE's STAT=, and the already-allocated error condition ──────────
+// F2018 7.5.6.3 (16.9.29): executing an ALLOCATE for an object that is
+// ALREADY ALLOCATED is an ERROR CONDITION.  With ``STAT=`` present the stat
+// variable is assigned a POSITIVE value and NOTHING ELSE CHANGES — the
+// object keeps its shape, its lower bounds and its elements.  Without
+// ``STAT=`` the program is in error (both reference compilers terminate:
+// gfortran prints "Attempting to allocate already allocated variable",
+// ifx exits 151).
+//
+// Two facts have to meet, and they live in different layers.  The object's
+// ALLOCATED STATE is the container's own (a descriptor's data pointer, an
+// owning ``arr``'s storage), so the allocation entry points — ``arr::resize``
+// and ``fortran_array``'s resize family — are the only places that can see
+// it.  Whether the statement that reached them carries ``STAT=`` is a
+// property of the ALLOCATE STATEMENT, whose authority is the HIR the lowering
+// reads.  The lowering therefore STATES it, once per allocation call, at the
+// ALLOCATE site (``f2c::alloc_stat_scope``), and the entry point reads it
+// while that call runs.
+//
+// ``alloc_stat_has_stat`` false means "no reporter" — either no STAT=, or no
+// ALLOCATE statement at all (an intrinsic assignment, a runtime temporary) —
+// and under it the entry points keep their historical meaning, a plain
+// (re)size.  That is deliberate: only the STAT= form has an error channel to
+// report through, and a no-STAT re-ALLOCATE is an error either way, so the
+// permissive half stays for the callers of ``resize`` that are not ALLOCATE.
+//
+// The flag is thread-local and the guard SAVES/RESTORES, so an ALLOCATE
+// reached from inside another ALLOCATE's shape expression (a function call
+// in the bounds) cannot clobber the outer statement's answer.
+//
+// The status VALUE is the reference compiler's, never an invented constant —
+// the same per-ABI split io.h uses for its own status codes (gfortran's
+// OPEN/NEW is 17 and OLD 2 where ifx's are 10 and 29).  Measured for this
+// condition: gfortran 13 → 5014, ifx 2021 → 151.  A program that PRINTS the
+// value therefore diverges between the two references by design, exactly as
+// it does under the references themselves; a program that tests the SIGN —
+// the standard's only requirement, and what the gap test asserts — matches
+// both.
+#if defined(F2C_ABI_IFORT)
+inline constexpr int alloc_stat_already_allocated = 151;
+#else
+inline constexpr int alloc_stat_already_allocated = 5014;
+#endif
+
+inline thread_local bool alloc_stat_has_stat = false;
+
+// RAII: "the allocation call now running belongs to a statement with STAT=
+// (or does not)".  The lowering states it once per allocation call, as a
+// temporary inside a comma expression — ``(f2c::alloc_stat_scope(true),
+// x.resize(n))`` — so the span is the full expression that IS that call, and
+// the guard is restored (not just cleared) on the way out, so nesting is
+// answered by the innermost statement.
+class alloc_stat_scope {
+public:
+    explicit alloc_stat_scope(bool present) : _saved(alloc_stat_has_stat) {
+        alloc_stat_has_stat = present;
+    }
+    ~alloc_stat_scope() { alloc_stat_has_stat = _saved; }
+    alloc_stat_scope(const alloc_stat_scope&) = delete;
+    alloc_stat_scope& operator=(const alloc_stat_scope&) = delete;
+
+private:
+    bool _saved;
+};
+
 // The [lo, hi] byte span of a flat run of ``n`` elements at ``p`` with the
 // given element stride.  ``uintptr_t`` rather than pointer ``<`` because two
 // unrelated runs may not be compared relationally.
@@ -536,6 +601,16 @@ struct arr {
 
     // ── Ownership query ──
     bool _is_view() const { return _view_ptr != nullptr; }
+
+    // Is this object ALLOCATED (the state ALLOCATE's already-allocated error
+    // condition is about)?  An owning ``arr`` holds storage exactly when its
+    // backing vector has CAPACITY — the same test ``allocated(arr)`` below
+    // makes, and the one that keeps a zero-length ALLOCATE (legal Fortran,
+    // and the case gap_allocate_zero_size_variant covers) succeed on a
+    // freshly declared variable.  A view is allocated while it is associated.
+    bool _is_allocated() const {
+        return _is_view() ? _view_ptr != nullptr : _data.capacity() > 0;
+    }
 
     // Bulk element copy.  For a trivially copyable T this is memcpy, which
     // is what the storage's own copy would NOT give us through a custom
@@ -1334,8 +1409,16 @@ struct arr {
     }
 
     // ── Resize (owning only) ──
+    // The ONE allocation entry point for this container, so the ALLOCATE
+    // already-allocated error condition is decided here and nowhere else (see
+    // ``alloc_stat_scope`` above): under a STAT= statement an already-
+    // allocated object is left EXACTLY as it was — no release, no re-shape —
+    // and the stat variable takes the positive status the reference compiler
+    // reports.
     int resize(int n) {
         if (_is_view()) return 1;
+        if (alloc_stat_has_stat && _is_allocated())
+            return alloc_stat_already_allocated;
         try { _data.resize(n); _dims[0] = n; _p = _data.data(); return 0; }
         catch (...) { return 1; }
     }
@@ -1389,6 +1472,8 @@ struct arr {
         static_assert(sizeof...(Dims) + 1 == N,
                       "resize arg count must equal array rank");
         if (_is_view()) return 1;
+        if (alloc_stat_has_stat && _is_allocated())
+            return alloc_stat_already_allocated;
         try {
             int dims[] = {first, static_cast<int>(rest)...};
             int s = 1;

@@ -372,6 +372,7 @@ class TypeDeclPass(Pass):
                 name=stmt.name, members=members,
                 bindings=[CppStructBinding(
                     name=b.name, target=b.target, nopass=b.nopass,
+                    pass_arg=getattr(b, 'pass_arg', ''),
                     generics=list(getattr(b, 'generics', []) or []))
                     for b in getattr(stmt, 'bindings', [])]))
 

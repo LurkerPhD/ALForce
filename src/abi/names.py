@@ -234,6 +234,23 @@ def resize_like_fn_name() -> str:
     return "f2c::resize_like"
 
 
+def alloc_stat_scope_fn_name() -> str:
+    """C++ name of the runtime guard that states an ALLOCATE statement's
+    ``STAT=`` to the allocation entry points.
+
+    ``ALLOCATE`` of an object that is already allocated is an error condition
+    (F2018 7.5.6.3) that only the CONTAINER's own allocated state can detect
+    — ``arr::resize`` / ``fortran_array::_resize_impl`` — while whether the
+    statement CAN be told is a property of the ALLOCATE statement, whose
+    authority is the HIR the lowering reads.  The lowering therefore states
+    it once per allocation call, as the temporary ``(f2c::alloc_stat_scope(
+    true), <resize>)``, and the entry point reads it while that call runs
+    (runtime/array_v2.h).  Owned here so lowering never spells the runtime
+    name by hand (铁律 2).
+    """
+    return "f2c::alloc_stat_scope"
+
+
 def target_object_fn_name() -> str:
     """C++ name of the runtime adapter that yields a descriptor actual's
     TARGET (its designated object).

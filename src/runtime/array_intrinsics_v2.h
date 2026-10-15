@@ -368,6 +368,79 @@ inline auto transpose(const A& a)
     return f2c::transpose(a.to_arr());
 }
 
+// ── SPREAD ──────────────────────────────────────────────────────
+// SPREAD(SOURCE, DIM, NCOPIES) — F2018 16.9.180: the result is SOURCE with
+// one new dimension of extent NCOPIES inserted at position DIM, and every
+// element of SOURCE is repeated NCOPIES times along that dimension.  DIM is
+// 1-based over the RESULT's rank (1 .. RANK(SOURCE)+1), and the result's
+// element type and kind are SOURCE's.
+//
+// Generic over the source's rank, like cshift/eoshift above: the walk
+// decodes the RESULT's column-major linear index, drops the inserted
+// coordinate, and reads the source at the remainder.  No per-rank overloads,
+// so every rank the standard allows is covered by one rule.
+template<typename T, int N, typename D, typename C,
+         typename std::enable_if<std::is_integral<D>::value &&
+                                 std::is_integral<C>::value, int>::type = 0>
+inline arr<T, N + 1> spread(const arr<T, N>& source, D dim, C ncopies) {
+    arr<T, N + 1> r;
+    const int n = static_cast<int>(ncopies);
+    // A result dimension is zero ⇒ the result has no elements, and the walk
+    // below must not run (its decode divides by the extents).
+    if (n <= 0) return r;
+    const int d = static_cast<int>(dim) - 1;
+    if (d < 0 || d > N) return r;
+    std::array<int, N + 1> rdims{};
+    for (int k = 0; k < d; ++k) rdims[k] = source._dims[k];
+    rdims[d] = n;
+    for (int k = d; k < N; ++k) rdims[k + 1] = source._dims[k];
+    long long total = 1;
+    for (int k = 0; k <= N; ++k) total *= rdims[k];
+    r._dims = rdims;
+    r._lb.fill(1);
+    r._data.resize((std::size_t)total);
+    r._p = r._data.data();
+    if (total == 0) return r;
+    long long sstr[N];
+    sstr[0] = 1;
+    for (int k = 1; k < N; ++k) sstr[k] = sstr[k - 1] * source._dims[k - 1];
+    const T* src = source.data();
+    T* __restrict rp = r._data.data();
+    for (long long lin = 0; lin < total; ++lin) {
+        long long rem = lin, off = 0;
+        for (int k = 0; k <= N; ++k) {
+            const int coord = static_cast<int>(rem % rdims[k]);
+            rem /= rdims[k];
+            if (k < d) off += (long long)coord * sstr[k];
+            else if (k > d) off += (long long)coord * sstr[k - 1];
+        }
+        rp[lin] = src[off];
+    }
+    return r;
+}
+
+// A SCALAR source: RANK(SOURCE) is zero, so DIM can only be 1 and the result
+// is a vector of NCOPIES copies of the value.  Constrained to the element
+// types an arr may hold, so the array overload above stays the only
+// candidate for an array argument (and an argument that is neither — a
+// section view, say — fails loudly rather than being read as a scalar).
+template<typename T, typename D, typename C,
+         typename std::enable_if<_is_array_elem_v<T> &&
+                                 std::is_integral<D>::value &&
+                                 std::is_integral<C>::value, int>::type = 0>
+inline arr<T, 1> spread(const T& source, D dim, C ncopies) {
+    (void)dim;  // RANK(SOURCE) == 0 ⇒ the standard fixes DIM to 1
+    const int n = static_cast<int>(ncopies);
+    arr<T, 1> r;
+    if (n <= 0) return r;
+    r._dims[0] = n;
+    r._lb.fill(1);
+    r._data.resize((std::size_t)n);
+    r._p = r._data.data();
+    for (int i = 0; i < n; ++i) r._data.data()[i] = source;
+    return r;
+}
+
 // ── ANY / ALL / COUNT ───────────────────────────────────────────
 template<int N> inline bool any(const arr<f2c_l4, N>& a) {
     for (int i = 0; i < a.capacity(); i++) if (a.data()[i]) return true; return false;

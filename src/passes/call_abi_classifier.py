@@ -21,8 +21,10 @@ from src.cpp_ir.cpp_types import (CppStringType as _CppStringType, CppArrayType,
                                   CppPointerType, is_scalar_descriptor_type,
                                   is_void_cpp_type)
 from src.abi.calling import needs_hidden_char_len
-from src.hir.call_args import (call_actual_dummies, dummy_is_procedure,
-                               dummy_uses_class_descriptor)
+from src.hir.call_args import (bound_expr_actuals, call_actual_dummies,
+                               dummy_is_procedure,
+                               dummy_uses_class_descriptor,
+                               passed_object_index, without_passed_object)
 from src.hir.bindings import build_struct_bindings
 from src.hir.keyword_args import associate_actuals
 from src.hir.entries import entry_names_of
@@ -255,6 +257,26 @@ class CallABIClassifierPass(Pass):
                 self._classify_call_args(node, gs, unit_names, current_params,
                                          current_name, all_params, ac_index,
                                          char_index, entry_names, local_var_refs)
+        elif bound_expr_actuals(node):
+            # The EXPRESSION form of a type-bound call — ``x = o%name(a)`` —
+            # is a HirMemberAccess, not a call node: the actuals ride on
+            # ``indices`` and the procedure reached is ``bound_target``.  Its
+            # written actuals are as much a call's actuals as a CALL
+            # statement's are (F2018 R1031/R1033 make the two spellings the
+            # same reference), so they take the same classification — without
+            # this branch the expression form carries NO ABI class at all, and
+            # the lowering's shape-keyed fallback decides instead of the
+            # callee.  Measured on json-fortran's
+            # ``if (json%name_equal(child,name))`` (json_value_module.F90:5845):
+            # ``child`` (``type(json_value), pointer``) was emitted
+            # ``f2c_arg(child.data())`` — the address of the temporary holding
+            # the POINTER — where ``name_equal``'s ``p`` is a plain
+            # ``type(json_value), intent(in)`` dummy and must receive the
+            # TARGET; the callee copied 104 bytes of the caller's stack and
+            # reported every child "not found" (jf_test_01, jf_test_20).
+            self._classify_call_args(node, gs, unit_names, current_params,
+                                     current_name, all_params, ac_index,
+                                     char_index, entry_names, local_var_refs)
 
         # Recurse into children (including ELSE IF chains: each HirElseIf
         # carries its own `body`, so descending into `else_if_blocks` reaches
@@ -317,7 +339,25 @@ class CallABIClassifierPass(Pass):
                             char_index: Dict[str, Dict[int, int]],
                             entry_names: Optional[Set[str]],
                             local_var_refs: AbstractSet[str]) -> None:
-        """Classify one call's argument ABIs (CALL and function calls)."""
+        """Classify one call's argument ABIs (CALL, function, and the
+        expression form of a type-bound call)."""
+        # The two SPELLINGS of a reference differ in exactly three places —
+        # where the actuals live, which node is the DESIGNATOR, and hence the
+        # name the call reaches — and ``hir.call_args.bound_expr_actuals`` is
+        # where that is asked.  A call node carries its actuals on ``args``
+        # and its designator on ``called_via``; the expression form
+        # (``x = o%name(a)``) is a member access whose actuals ride on
+        # ``indices`` and which IS the designator.  Everything below is one
+        # rule for both.
+        _expr_written = bound_expr_actuals(node)
+        if _expr_written is not None:
+            _written_args: List[Any] = _expr_written
+            _via = node
+            callee_name = (getattr(node, 'bound_target', '') or '').lower()
+        else:
+            _written_args = list(getattr(node, 'args', None) or [])
+            _via = getattr(node, 'called_via', None)
+            callee_name = reached_call_name(node) or (node.name or '').lower()
         # The per-position indexes below (``char_index`` / ``ac_index`` /
         # ``_char_desc_index``) are keyed by the PROCEDURE reached, which for a
         # type-bound reference is NOT ``node.name``: that is the BINDING
@@ -330,7 +370,6 @@ class CallABIClassifierPass(Pass):
         # binding is ``get_path`` and whose procedure is ``json_get_path``).
         # ``reached_call_name`` is the same authority the signature lookup
         # below already uses, so the two can no longer disagree.
-        callee_name = reached_call_name(node) or (node.name or '').lower()
         callee_char_dict = char_index.get(callee_name, {})
         ac_set = ac_index.get(callee_name, set())
         callee_desc_set = (self._char_desc_index or {}).get(
@@ -346,46 +385,52 @@ class CallABIClassifierPass(Pass):
         dummies = call_actual_dummies(node, self._callee_signatures,
                                       self._struct_bindings)
         # A type-bound reference with a PASS binding NEVER WRITES the
-        # passed-object dummy, and the callee declares it as its first dummy
-        # (F2018 R447/R742) — which is why ``binding_dummy_lists`` strips it
-        # from the per-actual dummy lists, and why the lowering prepends it
-        # (``call_hir._bound_call_stmt``).  The association is therefore asked
-        # of the dummy list AS THE CALL WRITES IT, and its answer — an index
-        # into THAT list (positional or by NAME, F2018 15.5.2.4) — shifted by
-        # the passed-object count to name the position the callee's
-        # DECLARATION holds there, which is the key space the per-position
-        # indexes live in.  Unshifted, every actual of a PASS reference was
-        # classified against its PREDECESSOR's dummy: json-fortran's
+        # passed-object dummy, and WHICH dummy that is comes from the binding
+        # declaration (``PASS(arg-name)``, F2018 R447) — not always its first
+        # (``hir.call_args.passed_object_dummy``).  The association is
+        # therefore asked of the dummy list AS THE CALL WRITES IT — the
+        # declared list with ONLY THAT position removed — and its answer, an
+        # index into THAT list (positional or by NAME, F2018 15.5.2.4), is
+        # mapped back to the position the callee's DECLARATION holds there,
+        # which is the key space the per-position indexes live in.  Assuming
+        # the object is the FIRST dummy shifted every actual of a
+        # ``PASS(arg)`` binding against its PREDECESSOR's dummy: json-fortran's
         # ``json%get_current_line_from_file_stream(iunit, line)`` (``line``
         # written at 1, declared at 2) passed the deferred-length CHARACTER as
         # data+len, and the callee read a descriptor struct out of the
-        # character buffer — the SIGSEGV the whole 016 corpus died of.
-        # Whether the object is there at all is the reached BINDING's other
-        # half, recorded on the designator by ExprTypeResolutionPass (the
-        # authority ``call_counts`` sizes the ABI slots from).
-        _via = getattr(node, 'called_via', None)
+        # character buffer — the SIGSEGV the whole 016 corpus died of.  The
+        # position is the same authority ``call_counts`` sizes the ABI slots
+        # from and the lowering inserts the object at.
         _params = [getattr(p, 'name', '')
                    for p in (callee_sig or {}).get("params") or []]
-        _passed_object = 1 if (_via is not None and _params
-                               and not getattr(_via, 'bound_nopass', False)
-                               ) else 0
+        _k = passed_object_index(_via, self._callee_signatures,
+                                 self._struct_bindings, callee_name)
         # Which DUMMY each written actual binds: an actual written
         # ``dummy=value`` binds to the dummy it NAMES (F2018 15.5.2.4), so the
         # actual's POSITION is not the dummy's position.  ``char_index`` /
         # ``_char_desc_index`` are keyed by DUMMY position, so they are asked
         # about ``di``; ``dummies`` (``call_actual_dummies``) is keyed by
-        # WRITTEN position — it strips the passed-object dummy a type-bound
+        # WRITTEN position — it drops the passed-object dummy a type-bound
         # reference never writes — so it is asked about ``i``.  Positional
         # calls are unaffected: both projections are the identity there.
         _slots = associate_actuals(
-            len(node.args), getattr(node, 'keyword_args', None) or [],
-            _params[_passed_object:])
+            len(_written_args), getattr(node, 'keyword_args', None) or [],
+            without_passed_object(_params, _k))
         _slot_of = ({actual: di for di, actual in enumerate(_slots)
                      if actual is not None} if _slots is not None else {})
-        for i, a in enumerate(node.args):
-            if not isinstance(a, HirCallArg):
-                continue
-            di = _slot_of.get(i, i) + _passed_object
+        for i, a in enumerate(_written_args):
+            # The class is written onto the node the LOWERING will read it
+            # from: a ``HirCallArg`` slot for a call node, and the actual's own
+            # expression node for the expression form, whose ``indices`` hold
+            # the expressions themselves — there is no wrapper to stamp there,
+            # and every consumer reads the pair duck-typed
+            # (``getattr(a, 'arg_abi', '')`` / ``'char_len'``).
+            ea = a.expr if isinstance(a, HirCallArg) else a
+            # Position among the dummies the reference WRITES -> position in
+            # the callee's declared list: everything at or after the
+            # passed-object slot is one to the right of it.
+            _written = _slot_of.get(i, i)
+            di = _written if (_k is None or _written < _k) else _written + 1
             # A written actual bound to a POLYMORPHIC (``class(t)``) dummy of
             # a NATIVE module procedure crosses as the compiler's descriptor,
             # not as the object's address (see ``abi/arg_classes.py``
@@ -399,7 +444,7 @@ class CallABIClassifierPass(Pass):
                 continue
             declared_char_len = callee_char_dict.get(di, 0)
             a.arg_abi = self._classify_arg(
-                a.expr, di, ac_set, gs, unit_names, current_params, all_params,
+                ea, di, ac_set, gs, unit_names, current_params, all_params,
                 declared_char_len=declared_char_len,
                 callee_dummy_is_char_descriptor=di in callee_desc_set,
                 current_name=current_name,
@@ -407,9 +452,9 @@ class CallABIClassifierPass(Pass):
                 local_var_refs=local_var_refs,
                 dummies=dummies[i] if i < len(dummies) else [])
             if a.arg_abi == "char_star" \
-                    or (a.arg_abi == "array" and self._is_char_array_arg(a.expr, gs)) \
+                    or (a.arg_abi == "array" and self._is_char_array_arg(ea, gs)) \
                     or (a.arg_abi == "descriptor"
-                        and self._is_character_expr(a.expr, gs)):
+                        and self._is_character_expr(ea, gs)):
                 # The Fortran ABI passes a hidden length after every
                 # CHARACTER argument — scalars AND whole CHARACTER arrays
                 # (element length).  char_star carries it for scalar /
@@ -434,7 +479,7 @@ class CallABIClassifierPass(Pass):
                 # declared length is used as the VALUE when the dummy is
                 # CHARACTER (declared_char_len > 0), the actual's own
                 # semantic length otherwise.
-                a.char_len = self._get_char_len(a.expr, declared_char_len)
+                a.char_len = self._get_char_len(ea, declared_char_len)
 
     def _classify_arg(self, expr: Any, idx: int, ac_set: Set[int],
                        gs: ScopedSymbolTable, unit_names: Set[str],

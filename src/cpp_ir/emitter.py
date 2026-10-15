@@ -546,9 +546,71 @@ def _render_write_item(item: CppExpression, emit_type: Callable[[CppType], str],
     return item.render(emit_type)
 
 
+def _bind_format_expr(fmt_expr: Optional[CppExpression], fmt: str,
+                      var: str = "_f2c_fmt") -> Tuple[List[str], str]:
+    """Bind an EXPRESSION FMT= operand to a name; return ``(decl_lines, operand)``.
+
+    F2018 R1211/R1209 makes the format a ``default-char-expr``, so it is not
+    always a literal or a bare name.  The C++ operand then comes from the
+    expression lowering and is the expression's OWN type — a concatenation
+    (``'(I'//trim(digits)//')'``) comes out as ``std::string``, an
+    assumed-length dummy as ``fstring_view``, a fixed-length variable as
+    ``fstring<N>`` — while the runtime takes the format as ``const char*``.
+    Neither ``std::string`` nor ``fstring_view`` converts to that, which is why
+    the concatenated form had NO viable overload at all while the literal and
+    the bare name both resolved: the whole statement was missing from the
+    output (016-json-fortran's ``string_to_integer`` read its value into
+    nothing).
+
+    The declarations therefore materialize the CHARACTER *value* as a NUL-
+    terminated ``std::string`` built from the operand's own ``data()``/``size()``
+    — the declared length is the authority (Fortran CHARACTER is space-padded
+    and NOT NUL-terminated, so ``std::string(x)`` on such a buffer would scan
+    past it: the reason ``f2c::_concat_operand`` and ``_has_data_and_size``
+    exist).  The expression is bound to a reference FIRST so it is evaluated
+    once (writing it into both ``data()`` and ``size()`` would evaluate it
+    twice, and a call operand may not be repeatable), and a named local in a
+    block is what bounds the copy's lifetime.
+
+    One form serves every internal-I/O consumer: ``f2c::sprintf`` takes a
+    ``const char*`` format, and so does ``f2c::sscanf`` — whose
+    ``fstring_view``-format overload requires an ``fstring_view`` BUFFER, so a
+    view operand would not resolve for the ``fstring<N>`` internal file at all.
+
+    ``decl_lines`` is empty when the operand is not an expression (literal
+    text / bare name / ``*``): those already have a runtime-accepted type and
+    are passed through unchanged.
+    """
+    if fmt_expr is None or not fmt:
+        return [], fmt
+    return ([f"const auto& {var} = {fmt};",
+             f"const std::string {var}_s({var}.data(), {var}.size());"],
+            f"{var}_s.c_str()")
+
+
+def _emit_io_body(body: List[str], decl_lines: List[str], ind: str,
+                  lines: List[str], block: bool = False) -> None:
+    """Append a statement body at *ind*; wrap it in a block when needed.
+
+    The block is what bounds the lifetime of the format copy the declarations
+    introduce (see :func:`_bind_format_expr`) and of the builder a label
+    branch holds (see :func:`_emit_internal_write`): without it two such
+    statements in one scope would declare the same name, and the builder must
+    outlive the statement whose condition the branch reads.
+    """
+    if not decl_lines and not block:
+        lines.extend(ind + b for b in body)
+        return
+    lines.append(ind + "{")
+    lines.extend(ind + "    " + d for d in decl_lines)
+    lines.extend(ind + "    " + b for b in body)
+    lines.append(ind + "}")
+
+
 def _emit_internal_write(stmt: CppWriteStmt, fmt: str, lines: List[str],
                          ind: str) -> None:
     """Emit an internal-file WRITE via ``f2c::sprintf`` (substring-aware)."""
+    decl, fmt = _bind_format_expr(stmt.fmt_expr, fmt)
     if stmt.internal_file_lo is not None and stmt.internal_file_hi is not None:
         lo_str = str(stmt.internal_file_lo) \
             if isinstance(stmt.internal_file_lo, int) \
@@ -565,12 +627,40 @@ def _emit_internal_write(stmt: CppWriteStmt, fmt: str, lines: List[str],
             chain = f"{_RN('_SPRINTF')}({stmt.internal_file})"
         else:
             chain = f"{_RN('_SPRINTF')}({stmt.internal_file}, {fmt})"
+    # IOSTAT= is an io-control-spec of the WRITE statement (F2018 R1213), so
+    # the variable must be bound on this chain exactly as it is on the
+    # internal READ's (F2018 12.11.4: the statement defines it -- 0, or the
+    # code of the error condition it met).  The builder assigns it in its
+    # destructor, i.e. after the items below have been streamed.
+    if stmt.iostat_var:
+        chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
     item_renders = [item.render(emit_type)
                     for item in stmt.items if item is not None]
-    if item_renders:
-        lines.append(ind + f"{chain}, {', '.join(item_renders)};")
-    else:
-        lines.append(ind + f"{chain};")
+    if stmt.err_label:
+        # ERR= (F2018 R1213) names the label the statement transfers control to
+        # when it meets an ERROR CONDITION (F2018 12.11.5).  What counts as one
+        # is the statement's own business, so the branch reads a flag the
+        # builder assigns — bound on the chain and reported in its destructor
+        # exactly as IOSTAT= is, which is also when the one condition the item
+        # stream cannot see (a record that did not fit) is known.  The flag is
+        # the generated statement's own local, so it cannot outlive it, and no
+        # branch is keyed on the IOSTAT= code: the two reference processors
+        # file the same internal-WRITE conditions differently (gfortran: the
+        # record overflow is end-of-record with ios = -2 and does NOT transfer
+        # control; ifort: it is an error, ios = 66, and DOES — both measured
+        # on `write(s,'(I10)',iostat=ios,err=100) 12345` with s of length 3),
+        # and the runtime reports each one as its reference does.
+        var = "_f2c_ec"
+        chain += f".err_condition({var})"
+        body = [f"bool {var} = false;"]
+        body.append(f"{chain}, {', '.join(item_renders)};" if item_renders
+                    else f"{chain};")
+        body.append(f"if ({var}) goto label_{stmt.err_label};")
+        _emit_io_body(body, decl, ind, lines, block=True)
+        return
+    body = [f"{chain}, {', '.join(item_renders)};"] if item_renders \
+        else [f"{chain};"]
+    _emit_io_body(body, decl, ind, lines)
 
 
 def _is_literal_direct_write(stmt: CppWriteStmt) -> bool:
@@ -676,6 +766,15 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int) -> None:
 
     # ── Internal READ ──
     if stmt.internal_file:
+        # F2018 R1211/R1209: FMT= is a default-char-expr, so when it is one
+        # the operand is the RENDERED EXPRESSION, never stmt.fmt (which holds
+        # only literal text or a plain name).  Only the internal form carries
+        # one here: an expression operand for the external
+        # ``f2c::read(unit, fmt)`` would need the same treatment on a path
+        # whose format parameter the runtime declares ``const char*`` only —
+        # a separate change, not this one.
+        if stmt.fmt_expr is not None:
+            fmt = stmt.fmt_expr.render(emit_type)
         _emit_internal_read(stmt, fmt, lines, ind)
         return
 
@@ -703,6 +802,7 @@ def _emit_internal_read(stmt: CppReadStmt, fmt: str, lines: List[str],
     is then visibly malformed rather than silently reading a different file.
     """
     src = stmt.internal_file or ""
+    decl, fmt = _bind_format_expr(stmt.fmt_expr, fmt)
     if not fmt or fmt == "*":
         chain = _RN("_SSCANF") + "(" + src + ")"
     else:
@@ -712,9 +812,14 @@ def _emit_internal_read(stmt: CppReadStmt, fmt: str, lines: List[str],
     item_renders = [item.render(emit_type)
                     for item in stmt.items if item is not None]
     if stmt.err_label or stmt.end_label:
-        # Block scope so multiple internal READs can coexist.
+        # Block scope so multiple internal READs can coexist.  The block is
+        # mandatory here (unlike the plain form below, whose single statement
+        # needs no scope): two such READs in one scope would both declare
+        # ``_f2c_rd``, and a label the branches jump to must not be crossed by
+        # an initialization.
         var = "_f2c_rd"
         lines.append(ind + "{")
+        lines.extend(ind + "    " + d for d in decl)
         lines.append(ind + f"    auto {var} = {chain};")
         if item_renders:
             lines.append(ind + f"    {var}, {', '.join(item_renders)};")
@@ -725,10 +830,10 @@ def _emit_internal_read(stmt: CppReadStmt, fmt: str, lines: List[str],
             lines.append(
                 ind + f"    if (!{var}.ok()) goto label_{stmt.err_label};")
         lines.append(ind + "}")
-    elif item_renders:
-        lines.append(ind + f"{chain}, {', '.join(item_renders)};")
     else:
-        lines.append(ind + f"{chain};")
+        body = [f"{chain}, {', '.join(item_renders)};"] if item_renders \
+            else [f"{chain};"]
+        _emit_io_body(body, decl, ind, lines)
 
 
 def _read_chain_str(stmt: CppReadStmt, unit: str, fmt: str) -> str:

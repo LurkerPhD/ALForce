@@ -21,6 +21,7 @@
 // the destructor executes the actual I/O operation.
 // ═══════════════════════════════════════════════════════════════
 #pragma once
+#include "write.h"         // ISO_FORTRAN_ENV IOSTAT codes (iostat_end/e_or)
 #include "unit_manager.h"
 #include "stop.h"          // f2c::stop — an unhandled EOF terminates (see ~read_builder)
 #include <cstring>
@@ -43,16 +44,9 @@ constexpr f2c_i4 error_unit  = 0;
 constexpr f2c_i4 output_unit = 6;
 constexpr f2c_i4 input_unit  = 5;
 
-// ISO_FORTRAN_ENV IOSTAT codes (F2018 12.11.5): the values a processor
-// reports for end-of-file / end-of-record.  Same authority statement as the
-// units above — the transpiler emits the VALUE at the use site (src/
-// intrinsics.py INTRINSIC_MODULE_CONSTANT_VALUES), and this is the single
-// producer-side spelling of it.  The READ paths below assign ``iostat_end``
-// rather than a bare ``-1``, and IS_IOSTAT_END / IS_IOSTAT_EOR compare
-// against these same names, so a program's ``ios == iostat_end`` and
-// ``is_iostat_end(ios)`` cannot drift apart.
-constexpr f2c_i4 iostat_end = -1;
-constexpr f2c_i4 iostat_eor = -2;
+// ISO_FORTRAN_ENV IOSTAT codes (IOSTAT_END / IOSTAT_EOR) are declared in
+// write.h: both I/O sides produce them (the READ paths here, the
+// internal-WRITE record-overflow path there), and this header includes it.
 
 // IS_IOSTAT_END(I) / IS_IOSTAT_EOR(I) — F2018 16.9.98/99: true iff the
 // argument IS the processor's end-of-file / end-of-record IOSTAT value.

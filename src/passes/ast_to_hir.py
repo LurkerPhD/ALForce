@@ -1927,12 +1927,14 @@ class FortranASTToHIRPass(Pass):
                         initial_value=m.get("initial_value"),
                         is_pointer=m.get("is_pointer", False),
                         is_allocatable=m.get("is_allocatable", False),
+                        nopass=bool(m.get("nopass", False)),
                     ))
             bindings = [
                 HirStructureBinding(
                     name=(b.get("name", "") or "").lower(),
                     target=(b.get("target", "") or "").lower(),
                     nopass=bool(b.get("nopass", False)),
+                    pass_arg=(b.get("pass_arg", "") or "").lower(),
                     generics=[str(g).lower()
                               for g in (b.get("generics", []) or [])],
                 )

@@ -25,6 +25,7 @@ ARRAY_VALUED_INTRINSICS = frozenset({
     "EOSHIFT",   # arr<T,N>
     "PACK",      # arr<T,1>
     "UNPACK",    # arr<T,N>
+    "SPREAD",    # arr<T,N+1>
     "SHAPE",     # arr<int,1> (rank-1 integer)
 })
 
@@ -389,6 +390,21 @@ FORTRAN_INTRINSIC_TO_C = {
     "PACK":        "f2c::pack",
     "UNPACK":      "f2c::unpack",
     "RESHAPE":     "f2c::reshape",
+    # SPREAD(SOURCE, DIM, NCOPIES) — F2018 16.9.180: an array-valued
+    # transform whose result is SOURCE with a dimension of extent NCOPIES
+    # inserted at position DIM (also registered in ARRAY_VALUED_INTRINSICS,
+    # so a whole-array assignment into it is not lowered element-wise).
+    # Absent from this table the call took the external path and emitted
+    # `spread_`, a symbol nothing defines (015-wannier90
+    # src/postw90/get_oper.F90: `spread(spread(phase2,1,num_wann),1,num_wann)`
+    # in a whole-rank-4 expression).
+    #
+    # NOT in ARRAY_TRANSFORM_INTRINSICS: its result rank is RANK(SOURCE)+1,
+    # which none of that table's rule kinds states, and inventing a rule that
+    # agreed with today's tests is the proxy its own docstring warns about.
+    # An unmodelled transform's result stays untyped, which H008 exempts an
+    # intrinsic call for — the same choice MATMUL and SHAPE already carry.
+    "SPREAD":      "f2c::spread",
     "ADJUSTL":     "f2c::adjustl",
     "ADJUSTR":     "f2c::adjstr",
     "ATAN":        "std::atan",
@@ -485,6 +501,43 @@ FORTRAN_INTRINSIC_TO_C = {
     "IEEE_SUPPORT_NAN": "f2c::ieee_support_nan",
     "SYSTEM":  "f2c::system",
     "IARGC": "f2c::iargc<f2c_i{w}>",
+    # COMMAND_ARGUMENT_COUNT() — F2018 16.9.50: the number of command-line
+    # arguments, excluding the program name.  The standard spelling of the
+    # IARGC extension directly above, with the same result rule (a DEFAULT
+    # INTEGER, hence the ``{w}`` placeholder) and the same answer, so the
+    # runtime entry delegates to iargc.  Absent from this table the call fell
+    # through to the external-procedure path and emitted
+    # ``F2C_ABI_PROC(command_argument_count)()`` — a symbol nothing defines
+    # (015-wannier90 src/{io,w90chk2chk,w90spn2spn}.F90).
+    "COMMAND_ARGUMENT_COUNT": "f2c::command_argument_count<f2c_i{w}>",
+    # MVBITS(FROM, FROMPOS, LEN, TO, TOPOS) — F2018 16.9.140, an ELEMENTAL
+    # intrinsic SUBROUTINE: the LEN-bit field of FROM starting at FROMPOS
+    # replaces the same-width field of TO starting at TOPOS, leaving TO's
+    # other bits alone.  It arrives through CALL, so the statement side routes
+    # it through BUILTIN_ARG_STRATEGY below.  Without the entry the call took
+    # the external path and emitted `mvbits_`, a symbol that exists nowhere
+    # (012-NASTRAN-95 source/mis/ifp1.f: `IF (BIT64) CALL MVBITS (BLANK,0,32,
+    # IWORD,0)`).
+    "MVBITS": "f2c::mvbits",
+    # SYSTEM_CLOCK([COUNT, COUNT_RATE, COUNT_MAX]) — F2018 16.9.189, an
+    # intrinsic SUBROUTINE with three OPTIONAL, INTENT(OUT) INTEGER arguments.
+    # It arrives through CALL, so the statement side routes it through
+    # BUILTIN_ARG_STRATEGY below (INTENT(OUT) scalars go by ADDRESS, exactly
+    # as itime/idate's INTENT(OUT) array does).  Without the entry the call
+    # took the external path and emitted `system_clock_`, a symbol that exists
+    # nowhere (015-wannier90 src/io.F90: `call system_clock(c0, rate)`).
+    "SYSTEM_CLOCK": "f2c::system_clock",
+    # RANDOM_SEED([SIZE, PUT, GET]) — F2018 16.9.158, an intrinsic SUBROUTINE
+    # whose three arguments are OPTIONAL and mutually exclusive.  Registered
+    # for the form the corpora call, ``CALL RANDOM_SEED()`` (015-wannier90
+    # src/{readwrite,wannierise}.F90), which without this entry took the
+    # external path and emitted `random_seed_`, a symbol that exists nowhere.
+    # The SIZE/PUT/GET forms stay UNIMPLEMENTED on purpose — see the runtime
+    # entry for the measured reason (the keyword->position binding is not
+    # visible to the one-strategy-per-name hook, so PUT and GET reach the
+    # runtime as the same call and any positional overload would answer one of
+    # them wrongly).  They fail loudly instead: no overload accepts them.
+    "RANDOM_SEED": "f2c::random_seed",
     "RAND":    "f2c::rand",
     "RAN":     "f2c::rand",
     "KIND":    "f2c::kind",
@@ -839,6 +892,27 @@ BUILTIN_ARG_STRATEGY = {
     # generic external-call path did to MOVE_ALLOC and why the emitted
     # ``move_alloc_`` call could not even have the right shape.
     "move_alloc":     "passthrough",
+    # MVBITS(FROM, FROMPOS, LEN, TO, TOPOS): only TO is INTENT(INOUT); FROM
+    # and the three positions are INTENT(IN) and are read as VALUES, so the
+    # runtime signature is `(F, P, L, T&, TP)` and every argument passes as
+    # written.  A pointer strategy would take `&` of a literal position
+    # (`CALL MVBITS (BLANK,0,32,IWORD,0)` — three literal arguments), which is
+    # not an lvalue.  The corpus passes scalars.
+    "mvbits":         "passthrough",
+    # SYSTEM_CLOCK(COUNT, COUNT_RATE, COUNT_MAX): all three are INTENT(OUT)
+    # INTEGER scalars, so the runtime takes them by ADDRESS and each optional
+    # argument it was not given stays nullptr — the same reason ITIME/IDATE
+    # take their INTENT(OUT) array by address.  An omitted argument is what
+    # makes the runtime parameters defaulted rather than required.
+    "system_clock":   "addr_for_scalar",
+    # RANDOM_SEED(): the argument-less form carries no argument to wrap, and
+    # the SIZE/PUT/GET forms are not served by this strategy either — a
+    # positional `addr_for_scalar` binding would accept an integer ARRAY as
+    # the SIZE scalar (both are `f2c_i4*`), which is the silent
+    # wrong-answer shape the runtime entry refuses.  Kept on the
+    # "passthrough" strategy that passes each argument as written, so an
+    # unimplemented form cannot accidentally find a candidate.
+    "random_seed":    "passthrough",
 }
 
 #: C++ names for the SUBROUTINE-form builtins whose Fortran name is not an

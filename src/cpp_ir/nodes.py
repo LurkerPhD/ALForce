@@ -42,15 +42,24 @@ class CppStructBinding:
     NOPASS (so no passed-object argument is injected).  A binding declared as
     an OPERATOR keeps the operator's own spelling as its ``name``.
 
+    ``pass_arg`` is the ``PASS(arg-name)`` spec's dummy name (F2018 R447):
+    WHICH dummy of the target is the passed object, empty when the spec was
+    omitted — the target's FIRST dummy is then the default.  It is the single
+    authority for that position (``hir.call_args.passed_object_dummy``), read
+    by every layer that drops, offsets or inserts the passed-object slot.
+
     A GENERIC binding (``GENERIC :: name => s1, s2``) names no single
     procedure, so its ``target`` is empty and ``generics`` holds the specific
     binding names in declaration order (F2018 R751).  Which of them a
     reference dispatches to is decided by the actual arguments, in the
-    resolution layer — this node only carries the declaration.
+    resolution layer — this node only carries the declaration.  A generic
+    carries no pass-arg-spec of its own (F2018 R450): each specific binding
+    carries its own.
     """
     name: str = ""
     target: str = ""
     nopass: bool = False
+    pass_arg: str = ""
     generics: List[str] = field(default_factory=list)
 
 
@@ -76,6 +85,21 @@ class CppStructMember:
     # which for a procedure of another converted module means including that
     # module's header.  Not part of the rendering (``init_expr`` is that).
     proc_init: Optional[Tuple[str, str]] = None
+    # True for a procedure-POINTER component (F2018 R741) — the ``void*``
+    # member whose value is a code address.  False for every ordinary data
+    # member, including the plain ``void*`` a Cray pointer or ``TYPE(c_ptr)``
+    # produces: only a proc-component's value can be CALLED, and a call
+    # through it injects the object unless the declaration says NOPASS.
+    is_proc_component: bool = False
+    # The component's own ``NOPASS`` spec (F2018 R742).  Absent it, the
+    # interface's first dummy is the passed-object dummy, so a call through
+    # the component passes the object as its first actual argument.
+    nopass: bool = False
+    # The interface the component is declared with (``PROCEDURE(iface)``).
+    # The component's declaration IS a callee declaration: a call through the
+    # component reads each dummy's attributes — descriptor vs target, and
+    # whether a hidden CHARACTER length follows — from this interface.
+    proc_iface: str = ""
 
 
 @dataclass
@@ -536,6 +560,7 @@ class CppReadStmt(CppStatement):
     Fields:
         unit: I/O unit number.
         fmt: Format specifier or "*" for list-directed.
+        fmt_expr: The FMT= operand as an EXPRESSION, when it is one.
         items: Expressions to read into.
         iostat_var: Optional IOSTAT variable name.
         err_label: Optional ERR label.
@@ -546,9 +571,17 @@ class CppReadStmt(CppStatement):
         nml_group: NAMELIST group name.
         namelist_vars: Variable names for NAMELIST input.
         unformatted: True for unformatted I/O.
+
+    ``fmt_expr`` mirrors ``CppWriteStmt.fmt_expr``.  F2018 R1211/R1209 makes
+    the FMT= operand a ``default-char-expr``, so it is not always a literal or
+    a bare name: ``read(str,'(I'//trim(digits)//')',iostat=ierr) ival`` has a
+    concatenation there.  When it is an expression the C++ operand comes from
+    the expression lowering (a concatenation yields ``std::string``), never
+    from ``fmt`` — which holds only the literal text or the plain name.
     """
     unit: str = ""
     fmt: str = "*"
+    fmt_expr: Optional['CppExpression'] = None
     items: List['CppExpression'] = field(default_factory=list)
     # The file's INTEGER/REAL widths.  An unformatted WRITE widens a bare C++
     # integer literal to the Fortran default INTEGER type, whose name is now

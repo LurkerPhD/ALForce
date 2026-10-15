@@ -131,14 +131,29 @@ struct scalar_ptr {
     // leak-free beats aborting a converted program — the same choice
     // fortran_char::resize documents).
     //
+    // Returns the Fortran allocation STATUS — the ALLOCATE statement's STAT
+    // variable receives this entry point's return value (see ``arr::resize``);
+    // a void entry point does not compile once the statement assigns it.  The
+    // status is the allocation's own outcome.
+    //
+    // The already-allocated ERROR CONDITION (F2018 7.5.6.3) is deliberately
+    // NOT decided here: ``scalar_ptr<T>`` is the scalar descriptor of BOTH an
+    // ALLOCATABLE and a POINTER (type_mapping), and only the ALLOCATABLE one
+    // makes a re-ALLOCATE an error — measured: gfortran 13 / ifx 2021 report
+    // STAT = 5014 / 151 for the allocatable form and 0 for the pointer form of
+    // the same program, and this container cannot tell them apart.  Deciding
+    // it needs the ALLOCATE statement to state WHICH one it is allocating; the
+    // historical replace-in-place behaviour therefore stands.
+    //
     // The new element is built BEFORE the old one is released: for a
     // derived type whose default constructor can throw, ``delete`` then
     // ``new`` would leave ``ptr_`` pointing at freed storage, and the next
     // ``deallocate()`` would free it a second time.
-    void resize() {
+    int resize() {
         T* fresh = new T();
         delete ptr_;
         ptr_ = fresh;
+        return 0;
     }
 
     // DEALLOCATE(e) — release the target and return to the unallocated

@@ -1206,6 +1206,14 @@ public:
         // separate offset field to keep in step.
         dim[dim_idx].lower_bound = val;
 #else
+        // ``_extent`` IS ``ubound - lbound + 1``, and the extent is what
+        // ALLOCATE fixed — so the upper bound has to move by the same delta
+        // as the lower one.  Moving ``lbound`` alone changes the extent by
+        // the size of the shift: ``ALLOCATE(x(0:9))`` (resize(10) leaves
+        // lbound/ubound at 1/10, then set_lbound(0, 0)) would report
+        // SIZE(x) == 11 over a 10-element block and the whole-array
+        // assignment would write element 11 off the end.
+        dim[dim_idx].ubound += val - dim[dim_idx].lbound;
         offset += (dim[dim_idx].lbound - val) * dim[dim_idx].stride;
         dim[dim_idx].lbound = val;
 #endif
@@ -1297,6 +1305,25 @@ public:
     // element pointer.
     int extent(int dim) const { return static_cast<int>(_extent(dim)); }
     int lbound(int dim) const { return static_cast<int>(_lbound(dim)); }
+
+    // Flat (0-based, column-major) element access — the runtime's ONE spelling
+    // for an ARRAY-SHAPED OPERAND's elements, ``size()`` + ``flat_elem(i)``.
+    // It is what write.h's has_size_and_bracket classifies an operand by, what
+    // ``f2c::arr`` and this header's own slice_view expose, and therefore the
+    // member an intrinsic that walks a whole array reads.  Without it a caller
+    // that recognizes array shapes by that contract cannot see this container
+    // at all, and a descriptor-bound actual (an ALLOCATABLE local, an
+    // assumed-shape dummy, an ALLOCATABLE module array) falls through to the
+    // SCALAR path and fails to build.
+    //
+    // ``data()`` cannot mirror this: the gfortran layout already has a ``data``
+    // FIELD, and a bare ``T*`` would be wrong anyway — the descriptor addresses
+    // elements through its recorded span (never sizeof(T)), which is the very
+    // fact it exists to carry.  Element i therefore goes through ``_elem_ptr``,
+    // the SAME flat walk ``fill`` uses, so this accessor and the whole-array
+    // assignment cannot disagree about which element index i names.
+    T& flat_elem(int i) { return *_elem_ptr(i); }
+    const T& flat_elem(int i) const { return *_elem_ptr(i); }
 
     // ── Row / column sections, mirroring f2c::arr's spelling ────────
     // ``a(i, :)`` on a 2-D array lowers to ``a.row(i)`` (and a partial
@@ -1477,6 +1504,20 @@ private:
     // every other ALLOCATE goes through the one-argument form above and is
     // byte-identical to what it was.
     int _resize_impl(const ptrdiff_t* dims, int rank, size_t esz) {
+        // ALLOCATE of an object that is ALREADY ALLOCATED is an error
+        // condition (F2018 7.5.6.3): under a STAT= statement it is REPORTED
+        // and NOTHING ELSE CHANGES — the descriptor keeps its data pointer,
+        // its bounds and its elements, so the variable the caller holds is
+        // left exactly as it was.  This is one of the entry points behind
+        // ``resize``/``resize_like``/``resize_with_elem``, so the rule is
+        // decided once for the descriptor form; ``arr::resize`` is the
+        // equivalent single point for the container form.  The allocated test
+        // is the descriptor's own (``data`` for gfortran, ``base_addr`` for
+        // ifx) — the same one ``allocated(fortran_array)`` below makes.  See
+        // ``alloc_stat_scope`` (array_v2.h) for how the ALLOCATE statement's
+        // STAT= reaches here.
+        if (alloc_stat_has_stat && _data_ptr() != nullptr)
+            return alloc_stat_already_allocated;
         ptrdiff_t total = 1;
         for (int k = 0; k < rank; ++k) total *= dims[k];
         if (total < 0) return 1;
@@ -1492,10 +1533,12 @@ private:
         // exactly as a re-ALLOCATE of an allocated variable does.  Without
         // this, every resize that CHANGES the size leaked the old block —
         // reachable from a reallocating intrinsic assignment (``a = b`` with
-        // a different shape) and from ALLOCATE on an already-allocated array.
-        // ``deallocate`` is idempotent (it no-ops on a null data pointer) and
-        // leaves the descriptor unallocated, which the field writes below then
-        // overwrite.
+        // a different shape).  An ALLOCATE on an already-allocated array never
+        // gets here: with STAT= the error condition above returns first, and
+        // without STAT= the re-ALLOCATE is an error the standard does not
+        // define.  ``deallocate`` is idempotent (it no-ops on a null data
+        // pointer) and leaves the descriptor unallocated, which the field
+        // writes below then overwrite.
         deallocate();
         void* mem = std::malloc(bytes);
         if (!mem) return 1;

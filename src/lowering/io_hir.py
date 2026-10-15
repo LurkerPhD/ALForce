@@ -330,16 +330,26 @@ def _resolve_fmt(fmt: str, fmt_label: int,
             return convert_hollerith_format(resolved)
     raw = fmt or "*"
     if raw and raw != "*":
-        # Strip outer Fortran-style single quotes before Hollerith conversion,
+        # Strip the literal's outer delimiter pair before Hollerith conversion,
         # so convert_hollerith_format always operates on a clean format spec.
         # Inline format strings like '(1hb)' come from the parser WITH their
         # outer quotes; we strip them here and let fortran_fmt_to_cpp
         # re-add the C++ string delimiters.
+        #
+        # ONE rule for both quote characters, because the rule is about the
+        # literal's OWN delimiter (F2018 7.4.4/R724): the interior with each
+        # DOUBLED DELIMITER replaced by one delimiter character.  Only that
+        # character doubles into an escape -- the other quote character's
+        # doubling is part of the format's VALUE and stays, to be folded by
+        # whoever scans a quoted literal inside the format text (the runtime
+        # FORMAT parser does).  So `"(""A"")"` is the value `("A")`, while
+        # `'("A""B")'` is the value `("A""B")`: folding the `"` pair of the
+        # latter would rewrite the embedded literal as `"A"B"` and lose it.
         clean = raw
-        if clean.startswith("'") and clean.endswith("'"):
-            clean = clean[1:-1].replace("''", "'")
-        elif clean.startswith('"') and clean.endswith('"'):
-            clean = clean[1:-1]
+        for delim in ("'", '"'):
+            if clean.startswith(delim) and clean.endswith(delim):
+                clean = clean[1:-1].replace(delim * 2, delim)
+                break
         return convert_hollerith_format(clean)
     return raw
 
@@ -742,7 +752,8 @@ def _dispatch_io_statement(io_type: str, stmt: HirIoStmt, ctx: LowerContext,
     elif io_type == "READ":
         return _lower_read(stmt, ctx, unit, fmt, item_exprs,
                           iostat_var, err_label, end_label,
-                          rec_str, internal_file_str)
+                          rec_str, internal_file_str,
+                          fmt_expr=fmt_expr)
     elif io_type == "OPEN":
         return _lower_open(stmt, unit, ctx)
     elif io_type == "CLOSE":
@@ -889,7 +900,8 @@ def _lower_read(stmt: HirIoStmt, ctx: LowerContext,
                 item_exprs: List[CppExpression],
                 iostat_var: Union[str, CppExpression], err_label: int,
                 end_label: int, rec_str: str,
-                internal_file_str: str) -> List[CppStatement]:
+                internal_file_str: str,
+                fmt_expr: Optional[CppExpression] = None) -> List[CppStatement]:
     """Lower READ to CppReadStmt."""
     # Detect NAMELIST
     nml_group = getattr(stmt, 'nml_group', '') or ''
@@ -905,6 +917,11 @@ def _lower_read(stmt: HirIoStmt, ctx: LowerContext,
     return [CppReadStmt(
         unit=unit,
         fmt=fmt,
+        # F2018 R1211/R1209: FMT= is a default-char-expr, so the operand may
+        # be an expression (``'(I'//trim(digits)//')'``) whose C++ type the
+        # expression lowering decides — ``fmt`` carries only the literal text
+        # or the plain name.  Mirrors the WRITE path.
+        fmt_expr=fmt_expr,
         items=item_exprs,
         iostat_var=iostat_var if iostat_var else None,
         err_label=err_label if err_label else None,

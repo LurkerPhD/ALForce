@@ -1325,7 +1325,11 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
             name=member.name.lower(),
             type=procedure_designator_cpp_type(),
             array_extents=[], init=init, init_expr=init_expr,
-            proc_init=proc_init)
+            proc_init=proc_init,
+            is_proc_component=True,
+            nopass=bool(getattr(member, 'nopass', False)),
+            proc_iface=var_type[len("PROCEDURE("):-1].strip().lower()
+                       if var_type.endswith(")") else "")
     if var_type.startswith("TYPE(") and var_type.endswith(")"):
         # Nested derived-type member: the element struct name comes from the
         # ABI authority so it matches the referenced struct definition.
@@ -1497,17 +1501,61 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
             # ALLOCATABLE arrays already use) and exposes the same
             # operator()/resize/deallocate/slice API the lowering emits, so
             # every existing member operation keeps its generated spelling.
+            # ``init="{}"`` is the other half of that declaration: a
+            # descriptor's fields ARE the object's allocation state, and an
+            # ALLOCATABLE component of an object that has not been allocated
+            # is UNALLOCATED (F2018 7.4.4.1).  ``fortran_array`` has no
+            # user-written default constructor, so without it a body-local of
+            # this type starts with an indeterminate data pointer and its
+            # first ``resize``/``resize_like`` frees that garbage
+            # (``_resize_impl`` → ``deallocate()`` → ``std::free(data)``).
+            # The NOT-mixed branch below states the same rule for the same
+            # reason; the two branches differ only in which descriptor type
+            # the native side's layout forces.
             desc_type = CppTemplateType(
                 kind=KIND_DESC_ARRAY,
                 name=fortran_descriptor_type_name(elem_name, len(extents)),
                 element_type=cpp_elem)
             return CppStructMember(name=member.name.lower(), type=desc_type,
-                                   array_extents=[], init=None)
+                                   array_extents=[], init="{}")
+        # NOT-mixed build: the member is the SAME owning descriptor
+        # (``owning_descriptor`` → ``f2c::array<T, N, f2c::abi>``), for the
+        # reason the mixed-build branch above states plus one of its own: the
+        # member's C++ object IS what a caller hands over when the component
+        # is an ACTUAL.  F2018 15.5.2.4 makes an ALLOCATABLE dummy the actual
+        # itself, so ``call shove(a%c)`` must forward ``a.c``'s own
+        # descriptor.  Declared as the ``f2c::arr`` container the object is
+        # not a descriptor at all, so ``f2c_arg(a.c)`` could only cross the
+        # ABI as its element buffer while the callee's ALLOCATE/DEALLOCATE
+        # acted on a foreign block (measured: ``sysmalloc`` assertion, exit
+        # 134, with the caller's component keeping its stale size).  The
+        # descriptor is what ``f2c_arg``'s ``is_abi_descriptor`` overload
+        # forwards by ADDRESS, so the call site needs no rule of its own.
+        # A local ALLOCATABLE array already declares this way
+        # (``DeclResolutionPass`` sets the same flag on it); this is the
+        # component's declaration, and it must not drift from it.
+        #
+        # ``init="{}"`` is that same declaration's OTHER half, and it is not
+        # optional: the descriptor's fields are the object's allocation
+        # state, and an ALLOCATABLE component of an object that has not been
+        # allocated is UNALLOCATED (F2018 7.4.4.1).  ``fortran_array`` has no
+        # user-written default constructor, so ``holder_t h;`` would leave
+        # ``h%c``'s data pointer INDETERMINATE — and the first
+        # ``f2c::resize_like`` on it frees that garbage
+        # (``_resize_impl`` → ``deallocate()`` → ``std::free(data)``:
+        # measured ``free(): invalid pointer``, exit 134, on
+        # ``gap_allocate_source_specifier_unparsed_variant``).  The emitter
+        # emits exactly this initializer for the local ALLOCATABLE array
+        # whose declaration it owns (``owning_descriptor`` →
+        # ``... = {};``), so the two spellings of one Fortran concept start
+        # in one state.  It value-initializes (zeroes) the POD descriptor,
+        # which is the unallocated state; nothing else is affected.
         arr_type = CppArrayType(
             element_type=cpp_elem,
-            extents=["0"] * len(extents))
+            extents=["0"] * len(extents),
+            owning_descriptor=True)
         return CppStructMember(name=member.name.lower(), type=arr_type,
-                               array_extents=[], init=None)
+                               array_extents=[], init="{}")
 
     init_str = _derived_member_init_to_str(member.initial_value)
     if extents:

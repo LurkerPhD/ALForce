@@ -432,6 +432,10 @@ class HirStructureMember:
     initial_value: Any = None
     is_pointer: bool = False
     is_allocatable: bool = False
+    # Procedure-pointer component (F2018 R741) declared NOPASS.  Only
+    # meaningful when *var_type* is ``PROCEDURE(iface)`` — see
+    # ``ast_nodes.TypeMember.nopass``.
+    nopass: bool = False
 
 
 @dataclass
@@ -443,13 +447,17 @@ class HirStructureBinding:
     definition that declares it — the same structure ``members`` belongs to —
     so a member access resolves through the declared type, never through a
     name-keyed side table (F2018 R446: the binding is a component of the
-    derived type).  A binding declared as an OPERATOR keeps the operator's own
-    spelling as its ``name`` (``generic :: operator(.in.) => s`` records
-    ``"operator(.in.)"``), because that IS the name a reference writes.
+    derived type).  ``pass_arg`` is the ``PASS(arg-name)`` spec's dummy name
+    (F2018 R447): WHICH dummy of the target is the passed object, empty when
+    the spec was omitted (the target's first dummy).  A binding declared as an
+    OPERATOR keeps the operator's own spelling as its ``name``
+    (``generic :: operator(.in.) => s`` records ``"operator(.in.)"``), because
+    that IS the name a reference writes.
     """
     name: str = ""
     target: str = ""
     nopass: bool = False
+    pass_arg: str = ""
     generics: List[str] = field(default_factory=list)
 
 

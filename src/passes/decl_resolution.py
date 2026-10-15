@@ -232,25 +232,42 @@ class DeclResolutionPass(Pass):
                 # its ABI slot IS the descriptor already.  Never without a
                 # deferred dimension: an ALLOCATABLE/POINTER declared with an
                 # explicit shape is a fixed-size object whose ``f2c::arr`` view
-                # is correct and cheaper.  Never for a non-intrinsic ELEMENT:
-                # a CHARACTER or derived-type ALLOCATABLE array has storage
-                # whose layout belongs to that element's own authority (the
-                # character descriptors and the derived-type struct), and it
-                # never needs the descriptor to carry an ALLOCATE back to its
-                # caller — that whole-array rule is the intrinsic case.
-                # Never on a MODULE-level array: it is already a descriptor
-                # through the module path, and its body reaches it by the
-                # mangled symbol.
+                # is correct and cheaper.  Never on a MODULE-level array: it is
+                # already a descriptor through the module path, and its body
+                # reaches it by the mangled symbol.
+                #
+                # The ELEMENT type is NOT a discriminator.  An ALLOCATABLE
+                # array of a DERIVED type needs the same descriptor as an
+                # intrinsic one: F2018 15.5.2.4 makes the dummy the ACTUAL
+                # whatever the element is, so the callee's ALLOCATE /
+                # DEALLOCATE / MOVE_ALLOC must land on the caller's array.
+                # Excluding it emitted the local as the ``f2c::arr`` container,
+                # which is not a descriptor at all, so the call site could only
+                # rebuild a THROWAWAY one over the buffer
+                # (``fortran_array<T,N>::from_contiguous``) — the callee's
+                # DEALLOCATE then released the CALLER's storage while its
+                # ALLOCATE went to the temporary (caller kept its old size and
+                # its old elements), and destroying the temporary double-freed
+                # the caller's block.  Measured:
+                # ``gap_alloc_derived_elem_dummy_actual``.  The derived-type
+                # struct IS the element's Fortran layout — that is what the
+                # derived-type ABI is — so this descriptor is as faithful for it
+                # as for a fundamental element.
+                #
+                # A CHARACTER element keeps its own array authority (the
+                # ``fstring`` element types and the descriptor's runtime element
+                # length), so it stays with the representation that authority
+                # selects — EXCEPT the deferred-length one, whose element marker
+                # ``fstring<0>`` is by construction the runtime-length element
+                # the descriptor carries.
                 if (sym.is_array
                         and (sym.is_allocatable or sym.is_f90_pointer)
                         and not sym.is_dummy
                         and not _is_module_var
                         and isinstance(sym.cpp_type, CppArrayType)
-                        and (isinstance(sym.cpp_type.element_type,
-                                       CppFundamentalType)
-                             or (isinstance(sym.cpp_type.element_type,
+                        and (not isinstance(sym.cpp_type.element_type,
                                             CppStringType)
-                                 and sym.cpp_type.element_type.deferred))
+                             or sym.cpp_type.element_type.deferred)
                         and any(d.dim_expr == ":" for d in sym.dimensions)):
                     sym.cpp_type.owning_descriptor = True
 

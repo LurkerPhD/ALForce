@@ -83,6 +83,35 @@ def star_suffix_kind(var_type: str, size: int) -> int:
     return size
 
 
+def char_token_value(token_text: str) -> str:
+    """The VALUE of a raw character-literal source token.
+
+    F2018 7.4.4 (R724): ``char-literal-constant`` is ``[kind-param _] '...'``
+    or ``[kind-param _] "..."``.  The literal is therefore delimited by ONE
+    quote character — whose interior is the value — and a DOUBLED delimiter
+    inside that interior stands for one delimiter character, so ``'don''t'``
+    is ``don't`` and ``'"'`` is the one-character string ``"``.  The rule is
+    "remove exactly the two delimiters, then fold each doubled delimiter into
+    one".
+
+    ``str.strip("'\\"")`` is never that rule: it removes every leading and
+    trailing quote CHARACTER, whatever their kind, so it eats a quote that is
+    part of the value (``'"'`` → ``''``) and leaves a doubled delimiter
+    unfolded (``'don''t'`` → ``don''t``).
+
+    Needed because the lexer hands the parser the token's SOURCE TEXT with its
+    delimiters and doubling intact (``src/lexer/lexer.py``:
+    ``str_val = text[i:j + 1]``), so a site that turns such a token into a
+    VALUE — rather than passing the raw text on to a consumer that decodes it,
+    as FMT/FILE do in lowering — must apply this rule.
+    """
+    s = str(token_text)
+    if len(s) >= 2 and s[0] in "'\"" and s[-1] == s[0]:
+        quote = s[0]
+        return s[1:-1].replace(quote * 2, quote)
+    return s
+
+
 class ParseError(Exception):
     def __init__(self, msg: str, token: Optional[Token] = None) -> None:
         if token:
@@ -1849,6 +1878,15 @@ class FortranParser(_ExprMixin):
                     if depth == 0:
                         break
         nopass = False
+        # ``PASS [(arg-name)]`` (R447 pass-arg-spec): the name is the DUMMY of
+        # the target that receives the passed object.  It is the binding
+        # declaration's own answer to "which dummy is the passed object" —
+        # the omitted spec means the target's FIRST dummy, and it is NOT
+        # always the first — so it is recorded and travels with the binding
+        # (``TypeBoundProcedure.pass_arg``).  Every layer that drops, offsets
+        # or inserts that slot reads it (``hir.call_args``), which is why
+        # discarding it here shifted every actual of such a reference by one.
+        pass_arg = ""
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
             tok = self.peek()
             if tok.kind == TokenKind.DELIMITER and tok.value == ":":
@@ -1856,16 +1894,19 @@ class FortranParser(_ExprMixin):
             if str(tok.value).upper() == "NOPASS":
                 nopass = True
             if str(tok.value).upper() == "PASS":
-                # PASS [(arg-name)]: the passed-object dummy is named.  The
-                # target's first dummy is only the default, so a PASS(arg)
-                # binding whose target does not list arg first is NOT
-                # modelled — record it as nopass-free but keep the name out
-                # (the call lowering needs the target signature to place it).
                 self.advance()
                 if self.peek().kind == TokenKind.DELIMITER \
                         and self.peek().value == "(":
-                    depth = 0
-                    while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+                    self.advance()  # '('
+                    if self.peek().kind in (TokenKind.IDENTIFIER,
+                                            TokenKind.KEYWORD):
+                        pass_arg = str(self.advance().value).lower()
+                    # Consume the rest of the spec up to and including its
+                    # closing ')' — a parameterized spec may nest parens, so
+                    # the depth is counted from the one already consumed.
+                    depth = 1
+                    while self.peek().kind not in (TokenKind.EOL,
+                                                   TokenKind.EOF):
                         t = self.advance()
                         if t.kind == TokenKind.DELIMITER and t.value == "(":
                             depth += 1
@@ -1911,7 +1952,8 @@ class FortranParser(_ExprMixin):
                                             TokenKind.KEYWORD):
                         target = str(self.advance().value).lower()
                 tdecl.bindings.append(TypeBoundProcedure(
-                    name=binding_name, target=target, nopass=nopass))
+                    name=binding_name, target=target, nopass=nopass,
+                    pass_arg=pass_arg))
                 continue
             self.advance()  # skip unexpected tokens
 
@@ -4316,15 +4358,31 @@ class FortranParser(_ExprMixin):
             if self.peek().value == ")":
                 self.advance()  # )
         # proc-component-attr-spec-list (R742: access-spec | NOPASS | PASS |
-        # POINTER) up to the ``::``.
+        # POINTER) up to the ``::``.  NOPASS is the one spec that changes what
+        # a CALL through the component MEANS: without it the interface's first
+        # dummy is the passed-object dummy (F2018 R741 + 7.5.1.1), so the
+        # object is passed as the call's first actual argument.  Dropping the
+        # spec made every component call pass only its written actuals, so the
+        # object went missing and every argument shifted one slot left
+        # (016-json-fortran: ``call json%parse_value(unit=..., str=...,
+        # value=p)`` reached ``parse_value_recursive`` with ``&iunit`` where
+        # its ``class(json_core)`` dummy belonged).  The spec is recorded in
+        # the Declaration's attribute list, the shape ``_append_type_members``
+        # already reads ALLOCATABLE from.
+        nopass = False
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
             if self.peek().kind == TokenKind.DELIMITER \
                     and self.peek().value == ":":
                 break
+            _attr = str(self.peek().value or "").upper()
+            if _attr == "NOPASS":
+                nopass = True
             self.advance()
         self._skip_type_colons()
 
         decl = Declaration(var_type=f"PROCEDURE({iface_name})")
+        if nopass:
+            decl.attributes.append("NOPASS")
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
             tok = self.peek()
             if tok.kind == TokenKind.DELIMITER and tok.value == ",":
@@ -6530,11 +6588,18 @@ class FortranParser(_ExprMixin):
         return Return(alternate_index=alt, alternate_var=alt_var)
 
     def parse_stop(self) -> Stop:
-        """Parse STOP statement."""
+        """Parse STOP statement.
+
+        The stop-code (F2018 R1162) is a scalar-default-char-expr or a
+        scalar-int-expr.  A character literal's stop-code is its VALUE —
+        ``stop '"'`` carries the one-character message ``"`` and
+        ``stop 'don''t'`` carries ``don't`` (see :func:`char_token_value`) —
+        so the token is converted by that rule, never by ``strip``.
+        """
         self.advance()
         msg = ""
         if self.peek().kind == TokenKind.STRING_LIT:
-            msg = self.advance().value.strip("'\"")
+            msg = char_token_value(self.advance().value)
         elif self.peek().kind == TokenKind.INTEGER_LIT:
             msg = self.advance().value
         return Stop(message=msg)
@@ -6707,6 +6772,56 @@ class FortranParser(_ExprMixin):
             self.advance()  # skip ,
         return internal_file
 
+    def _io_format_expr_continues(self) -> bool:
+        """True when the FMT= operand at the cursor continues as an EXPRESSION.
+
+        F2018 R1211 makes the format operand a ``default-char-expr`` (R1209),
+        not one token: ``read(str,'(I'//trim(digits)//')',iostat=ierr) ival``
+        builds the format by concatenation.  Only the two continuations that
+        can follow a format operand are tested — ``//`` (the expression goes
+        on) and ``(`` (a CHAR function call such as ``fmt(n)``) — so a
+        specifier keyword, a comma or the closing ``)`` answers False and the
+        single-token path below stays in charge.
+
+        ``fmt(`` is unambiguous here: a bare array element as a format is
+        still a scalar-default-char-expr, and parsing it as an expression is
+        exactly what it needs (the same reason INQUIRE's specifier values
+        already do this).
+        """
+        if self.pos + 1 >= len(self.tokens):
+            return False
+        nxt = self.tokens[self.pos + 1]
+        if nxt.kind == TokenKind.OPERATOR:
+            return nxt.value == "//"
+        return nxt.kind == TokenKind.DELIMITER and nxt.value == "("
+
+    def _set_format_operand(self, io: IoStatement) -> None:
+        """Consume ONE format operand, whole.
+
+        A literal or a bare name is stored as it always was; a real
+        expression is parsed to its end and recorded in ``io.fmt_expr``,
+        mirroring ``_parse_print_stmt``.  Consuming only the first token
+        instead left the rest of the expression to be read as FURTHER
+        SPECIFIERS, and the ``while not match(DELIMITER, ")")`` /
+        ``expect(")")`` that bounds this loop stopped at the ``)`` INSIDE the
+        expression — so the specifier list ended there and the text after it,
+        including ``iostat=`` and the whole input item list, was never parsed
+        (016-json-fortran ``json_string_utilities.F90``: ``read(str,
+        '(I'//trim(digits)//')',iostat=ierr) ival`` emitted
+        ``f2c::sscanf(str, digits_)`` — the format degraded to a bare name and
+        ``ival``/``ierr`` were never written).
+
+        ``io.fmt`` records "*" for an expression operand: the statement is
+        still formatted, but its format is not literal text, and ``fmt`` is
+        the field that carries literal text or a plain name
+        (``io_hir._resolve_io_fmt`` reads it that way).
+        """
+        if self._io_format_expr_continues():
+            io.fmt_expr = self._io_expr_to_dict(self.parse_expression())
+            io.fmt = "*"
+            return
+        io.fmt = self.advance().value
+
     def _parse_read_write_specifiers(self, io: IoStatement,
                                      internal_file: Optional[ASTNode]) -> None:
         """Parse the parenthesized specifier list of a READ/WRITE into ``io``."""
@@ -6724,20 +6839,26 @@ class FortranParser(_ExprMixin):
                 else:
                     io.fmt_label = value
             elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                saved_pos = self.pos
                 ident_value = self.advance().value
                 spec = ident_value.upper()
                 if self.match(TokenKind.OPERATOR, "="):
                     self.advance()
                     self._parse_io_specifier_value(io, spec)
                 elif internal_file is not None:
-                    io.fmt = ident_value  # second bare identifier = format variable
+                    # Second bare identifier = the format operand.
+                    self.pos = saved_pos
+                    self._set_format_operand(io)
                 elif ident_value.lower() in self._namelist_groups:
                     # F77-style namelist group: write(unit, groupname)
                     io.nml_group = ident_value
                 else:
-                    io.fmt = ident_value  # positional format variable
+                    # Positional format variable — but a bare name may be only
+                    # the FIRST token of a char-expr format.
+                    self.pos = saved_pos
+                    self._set_format_operand(io)
             elif self.peek().kind == TokenKind.STRING_LIT:
-                io.fmt = self.advance().value
+                self._set_format_operand(io)
             elif self.match(TokenKind.DELIMITER, ","):
                 self.advance()
             else:
@@ -7365,6 +7486,7 @@ def _append_type_members(tdecl: Union[TypeDeclaration, StructureDeclaration],
     used for both — hence the union.
     """
     is_allocatable = "ALLOCATABLE" in getattr(mem_decl, "attributes", [])
+    nopass = "NOPASS" in getattr(mem_decl, "attributes", [])
     for vi in getattr(mem_decl, "variables", []):
         tdecl.members.append(TypeMember(
             name=vi.name,
@@ -7386,4 +7508,5 @@ def _append_type_members(tdecl: Union[TypeDeclaration, StructureDeclaration],
             initial_value=vi.initial_value,
             is_pointer=is_pointer,
             is_allocatable=is_allocatable,
+            nopass=nopass,
         ))

@@ -23,6 +23,7 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, List, Optional
 
 from src.hir.keyword_args import associate_actuals
+from src.hir.call_args import passed_object_dummy, without_passed_object
 from src.hir.owning import descriptor_element_type
 from src.hir.type_identity import cpp_type_identity
 from src.cpp_ir.cpp_types import is_scalar_descriptor_type
@@ -161,13 +162,18 @@ def select_generic_target(binding: Any, struct_bindings: Dict[str, Any],
     def _accepts(spec_binding: Any, sig: Dict[str, Any],
                  kw: Any) -> bool:
         params = list(sig.get('params') or [])
-        # The passed-object dummy is the callee's FIRST dummy (F2018 R447)
+        # The passed-object dummy is the one the binding's own pass-arg-spec
+        # NAMES (F2018 R447 — the callee's first when the spec is omitted),
         # and the reference does not write it as an actual, so it is dropped
-        # from the comparison; a NOPASS binding injects no object.
-        if not getattr(spec_binding, 'nopass', False):
-            if not params:
-                return False  # no passed object to strip — not a valid binding
-            params = params[1:]
+        # from the comparison; a NOPASS binding injects no object at all.
+        # ``hir.call_args.passed_object_dummy`` is that authority — assuming
+        # the first dummy made every ``PASS(arg)`` binding compare its actuals
+        # against their PREDECESSOR's dummies and so select the wrong
+        # specific (or none).
+        pos = passed_object_dummy(spec_binding, params)
+        if pos is None and not getattr(spec_binding, 'nopass', False):
+            return False  # no passed object to strip — not a valid binding
+        params = without_passed_object(params, pos)
         return _params_match(params, actual_types, kw)
 
     return _select_specific(binding, struct_bindings, callee_signatures,

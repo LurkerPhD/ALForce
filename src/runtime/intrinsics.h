@@ -11,10 +11,13 @@
 #include <cmath>
 #include <cstdlib>
 #include <ctime>
+#include <chrono>
 #include <limits>
 #include <random>
 #include <algorithm>
 #include <complex>
+#include <type_traits>
+#include <utility>
 #include <sys/times.h>
 #include <unistd.h>
 
@@ -1074,6 +1077,16 @@ inline R iargc() {
     return static_cast<R>(_f2c_argc > 0 ? _f2c_argc - 1 : 0);
 }
 
+// COMMAND_ARGUMENT_COUNT() — F2018 16.9.50.  The standard intrinsic whose
+// answer is exactly IARGC's (the widely supported extension that predates
+// it): the number of command-line arguments, excluding the program name.
+// Delegating keeps the two spellings from ever disagreeing about the staged
+// argv — one computation, two names.
+template<typename R = f2c_i4>
+inline R command_argument_count() {
+    return iargc<R>();
+}
+
 // CPU_TIME — returns CPU time in seconds (Fortran 95 intrinsic subroutine).
 // The standard does not fix the KIND of the argument, so accept any real type.
 template <typename T>
@@ -1108,20 +1121,158 @@ inline void time(char* t, std::size_t len) {
 }
 
 // RANDOM_NUMBER — Fortran 95 intrinsic, returns uniform random in [0, 1)
+//
+// The generator IS the processor's random-number state, so it belongs to the
+// generator and not to either intrinsic that touches it: RANDOM_NUMBER draws
+// from it and RANDOM_SEED below resets it (F2018 16.9.158 defines RANDOM_SEED
+// as acting on exactly the sequence RANDOM_NUMBER produces).  One object per
+// thread, held behind an accessor so both entry points name the SAME one —
+// each holding a private static would be two processors' worth of state.
+inline std::mt19937_64& _rng_state() {
+    static thread_local std::mt19937_64 gen{std::random_device{}()};
+    return gen;
+}
+
+// ── Is this an ARRAY harvest? ───────────────────────────────────
+//
+// RANDOM_NUMBER's HARVEST is either a REAL scalar or a REAL array (F2018
+// 16.9.157), and the two cases need different bodies, so each gets its own
+// overload.  The array overloads spell their parameter ``X&``/``X&&``, so
+// without a constraint on either, ``call random_number(a)`` with an array ``a``
+// matches both and partial ordering cannot break the tie — hence the scalar
+// overload below excludes arrays and this test is what excludes scalars.
+// Disjoint by construction, so no call is ambiguous.
+//
+// The test is the runtime's ONE spelling for "an array-shaped operand":
+// ``size()`` (element count) + ``flat_elem(i)`` (0-based, column-major element
+// access) — the same pair write.h's has_size_and_bracket classifies an operand
+// by, and the one ``f2c::arr``, ``farrs``/``farrs_view``, ``ptr_array``, the
+// section views and the descriptor mirror all answer.  It is deliberately NOT
+// ``data()``+``capacity()``: that pair is missing from exactly the two shapes
+// this must reach — the native-Fortran DESCRIPTOR (``fortran_array``, which has
+// a ``data`` FIELD and no ``data()`` member, and whose elements are addressed
+// through its recorded span) and the descriptor's OWN section view — and it
+// says nothing about element ORDER, while ``flat_elem`` is the accessor every
+// view defines in column-major order.  ``size()`` alone would be too weak, and
+// ``flat_elem``'s return type is what spells the element type the
+// floating-point constraint below is applied to.
+//
+// It has to be spelled here rather than reused from write.h or
+// fortran_descriptor.h: both are included AFTER this header, and ``arr`` itself
+// is not even declared yet, so the signature is written on a dependent type.
+//
+// RANK- AND KIND-NEUTRAL by construction: every container answers it for any
+// rank (a rank-2 array exposes the same two members), so ONE overload serves
+// every rank and every storage the headers support.
+//
+// The element type must be FLOATING POINT, because that is the standard's own
+// constraint on HARVEST and it is what keeps a container-shaped NON-array out:
+// ``fstring``/``substr_proxy`` answer size()+flat_elem too, and a trait keyed
+// on the shape alone would bind them to the array overload and write chars into
+// the string's buffer.
+template<typename A, typename = void>
+struct _array_elem_type {
+    using type = void;   // not an array container: no element type
+};
+
+template<typename A>
+struct _array_elem_type<A, std::void_t<decltype(std::declval<A&>().size()),
+                                       decltype(std::declval<A&>().flat_elem(0))>> {
+    using type = std::remove_cv_t<std::remove_reference_t<
+        decltype(std::declval<A&>().flat_elem(0))>>;
+};
+
+template<typename A>
+struct _is_array_harvest
+    : std::is_floating_point<typename _array_elem_type<A>::type> {};
+
 inline void random_number(f2c_r4& r) {
-    static thread_local std::mt19937_64 _rng_64{std::random_device{}()};
     static thread_local std::uniform_real_distribution<f2c_r4> _dist{0.0, 1.0};
-    r = _dist(_rng_64);
+    r = _dist(_rng_state());
 }
 
 // RANDOM_NUMBER into any real kind: the argument is the file's default REAL,
-// 8 bytes under -r8, which the f2c_r4 form cannot bind.
+// 8 bytes under -r8, which the f2c_r4 form cannot bind.  Arrays are excluded —
+// they have their own overload below, and without the exclusion the two are
+// ambiguous — but that is the ONLY thing this condition adds: every non-array
+// real kind the emitter can produce still binds here.
 template<typename R,
-         typename std::enable_if<!std::is_same<R, f2c_r4>::value, int>::type = 0>
+         typename std::enable_if<!std::is_same<R, f2c_r4>::value &&
+                                 !_is_array_harvest<R>::value, int>::type = 0>
 inline void random_number(R& r) {
     f2c_r4 t;
     random_number(t);
     r = static_cast<R>(t);
+}
+
+// RANDOM_NUMBER into an ARRAY harvest (F2018 16.9.157): ONE draw per ELEMENT of
+// HARVEST, in array element order.  The walk is the container's OWN
+// ``flat_elem(i)`` over ``size()`` elements, and ``flat_elem`` is defined by
+// every array shape in this runtime as the 0-based COLUMN-MAJOR element — so
+// this walk IS "array element order" for every rank without the intrinsic
+// knowing anything about the storage, and without assuming the elements are a
+// contiguous run (a stepped or strided section view's elements are not).
+//
+// The draw itself is DELEGATED to the scalar overload for the element type, so
+// the per-kind behaviour (the f2c_r4 form and the template that covers every
+// other real kind) lives in exactly one place and this overload stays both rank-
+// and kind-neutral.  That delegation is also why it must be declared after the
+// two scalar overloads.
+//
+// Before this overload existed, an array bound the scalar body above, which
+// does ``r = static_cast<R>(t)`` — ONE scalar draw, spread over the array: a
+// rank-1 ``arr<T,1>`` silently came out all zeros after
+// ``real :: x(3); call random_number(x)``, and a rank-2 one did not even
+// compile.
+template<typename A,
+         typename std::enable_if<_is_array_harvest<A>::value, int>::type = 0>
+inline void random_number(A& a) {
+    const int n = static_cast<int>(a.size());
+    for (int i = 0; i < n; ++i) random_number(a.flat_elem(i));
+}
+
+// RANDOM_NUMBER into an array SECTION: ``call random_number(a(2:5))`` lowers to
+// the section accessor's return value, which is a non-owning VIEW and an
+// RVALUE — a temporary.  An ``X&`` parameter cannot bind a temporary, so the
+// overload above is not a candidate for it and the call does not build at all.
+//
+// This overload is that missing candidate, and it is DELIBERATELY the mirror of
+// the one above rather than a second mechanism: the forwarded object still
+// answers the same size()+flat_elem contract (every section view does — the
+// section is a window onto the parent's storage, so writing an element through
+// the view writes the parent's element), so it simply delegates to the lvalue
+// overload and the whole array ORDER question stays answered in one place.
+// The guard must be an lvalue-reference test, not another shape test: for an
+// lvalue argument an ``A&&`` parameter deduces ``A`` to ``X&``, and switching
+// this overload off there is exactly what keeps the two from being ambiguous.
+template<typename A,
+         typename std::enable_if<_is_array_harvest<A>::value &&
+                                 !std::is_lvalue_reference<A>::value, int>::type = 0>
+inline void random_number(A&& a) {
+    random_number(a);   // ``a`` names the temporary: binds the A& overload
+}
+
+// RANDOM_SEED([SIZE, PUT, GET]) — F2018 16.9.158, an intrinsic SUBROUTINE
+// whose three arguments are OPTIONAL, mutually exclusive and at most one per
+// call.  This entry point implements the form ``CALL RANDOM_SEED()``: the
+// standard defines it as returning the processor's random state to its
+// default, i.e. to a processor-dependent (unreproducible) seed, which is
+// exactly what re-seeding from the entropy source does here.  It resets the
+// state RANDOM_NUMBER draws from, so the two share one processor state.
+//
+// SIZE/PUT/GET are deliberately NOT overloaded, and this is a measured
+// limitation rather than an omission.  They are told apart by POSITION
+// (SIZE, PUT, GET) while the program names at most one of them by KEYWORD,
+// and the lowering hook that routes an intrinsic subroutine's arguments is
+// one strategy per NAME — it never sees the keyword.  Measured: converting
+// ``call random_seed(get=s)`` and ``call random_seed(put=s)`` emits two
+// byte-identical statements, both the single argument `s.base()`, so a
+// positional overload would bind BOTH to the same parameter and silently
+// write the seed where the program asked to read it.  Declaring no such
+// overload makes those forms fail loudly (no viable candidate) instead of
+// answering wrongly; the corpus calls only ``call random_seed()``.
+inline void random_seed() {
+    _rng_state().seed(std::random_device{}());
 }
 
 // ETIME — gfortran extension, returns user+system CPU time
@@ -1159,6 +1310,71 @@ inline T etime(T* array) {
     etime(array, &total);
     return total;
 }
+
+// MVBITS(FROM, FROMPOS, LEN, TO, TOPOS) — F2018 16.9.140, an ELEMENTAL
+// intrinsic SUBROUTINE.  FROM, FROMPOS, LEN and TOPOS are INTENT(IN) and TO
+// is INTENT(INOUT): the LEN-bit field of FROM starting at FROMPOS replaces
+// the same-width field of TO starting at TOPOS, and the bits of TO outside
+// that field are unchanged.  Bit 0 is an integer's least significant bit,
+// and the standard requires FROMPOS+LEN <= BIT_SIZE(FROM) and
+// TOPOS+LEN <= BIT_SIZE(TO).
+//
+// Every FROMPOS/LEN/TOPOS carries its OWN kind (the standard's interface
+// spells them k2/k3/k4) while FROM and TO share one (k1), so each is its own
+// template parameter and the copy runs through the operand's UNSIGNED
+// counterpart: a signed right shift would sign-extend FROM's field, and
+// shifting a set bit up into the sign position of a signed integer is
+// undefined.
+template <typename F, typename P, typename L, typename T, typename TP>
+inline void mvbits(F from, P frompos, L len, T& to, TP topos) {
+    using UF = typename std::make_unsigned<F>::type;
+    using UT = typename std::make_unsigned<T>::type;
+    const UF uf = static_cast<UF>(from);
+    UT ut = static_cast<UT>(to);
+    const int fp = static_cast<int>(frompos);
+    const int tp = static_cast<int>(topos);
+    const int n = static_cast<int>(len);
+    for (int i = 0; i < n; ++i) {
+        const int sh = tp + i;
+        const UT bit = static_cast<UT>((uf >> static_cast<unsigned>(fp + i)) & UF(1));
+        ut = static_cast<UT>((ut & ~(UT(1) << sh)) | (bit << sh));
+    }
+    to = static_cast<T>(ut);
+}
+
+// SYSTEM_CLOCK([COUNT, COUNT_RATE, COUNT_MAX]) — F2018 16.9.189, an intrinsic
+// SUBROUTINE.  All three arguments are OPTIONAL and INTENT(OUT): COUNT is the
+// value of the processor clock, COUNT_RATE the number of clock counts per
+// second, and COUNT_MAX the largest value COUNT takes before it wraps.
+//
+// The clock is the STEADY clock at millisecond resolution.  The standard
+// requires COUNT to advance as time passes and to wrap at COUNT_MAX, which
+// only a monotonic source guarantees — a wall clock can step backwards, and
+// then COUNT would decrease.  gfortran likewise answers COUNT_RATE = 1000.
+// COUNT_MAX is COUNT's own type maximum: the standard requires the two to
+// have the same kind (it is that kind which selects the rate), so they share
+// a template parameter like FROMPOS/LEN/TOPOS do not.
+template <typename C, typename R = C, typename M = C>
+inline void system_clock(C* count = nullptr, R* rate = nullptr,
+                         M* max = nullptr) {
+    if (count != nullptr) {
+        using UC = typename std::make_unsigned<C>::type;
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        // The wrapping cast goes through C's UNSIGNED counterpart: the
+        // standard states COUNT wraps to zero at COUNT_MAX, while a plain
+        // narrowing cast is implementation-defined.
+        *count = static_cast<C>(static_cast<UC>(static_cast<f2c_i8>(ms)));
+    }
+    if (rate != nullptr) *rate = static_cast<R>(1000);
+    if (max != nullptr) *max = static_cast<M>(std::numeric_limits<C>::max());
+}
+
+// CALL SYSTEM_CLOCK() with every argument absent assigns nothing — there is
+// no object to write, so the call is already complete.  The template above
+// cannot be called this way (no argument deduces C), and all three arguments
+// are optional in the standard.
+inline void system_clock() {}
 
 // RAND — Sun/HP Fortran extension, returns uniform random in [0, 1)
 // Takes an integer seed argument; returns REAL.

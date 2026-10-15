@@ -870,6 +870,12 @@ class TypeMember:
     initial_value: Any = None
     is_pointer: bool = False
     is_allocatable: bool = False
+    # Procedure-pointer component (F2018 R741) declared NOPASS.  Only
+    # meaningful when *var_type* is ``PROCEDURE(iface)``: absent the spec, the
+    # interface's FIRST dummy is the passed-object dummy (F2018 7.5.1.1), so a
+    # call through the component passes the object as its first actual
+    # argument.  NOPASS says it does not.
+    nopass: bool = False
 
 
 @dataclass
@@ -882,6 +888,11 @@ class TypeBoundProcedure:
     defaults to ``name`` when the ``=>`` clause is absent.  ``nopass`` is set
     for a NOPASS binding (R447 pass-arg-spec): the passed-object dummy is
     then NOT the target's first dummy, so a call must not inject the object.
+    ``pass_arg`` is the ``PASS(arg-name)`` spec's own name: the dummy of the
+    target that IS the passed object, wherever it sits (F2018 R447).  Empty
+    means the spec was omitted — the target's FIRST dummy is the default —
+    and it is the one authority every layer that strips, offsets or inserts
+    that slot reads (``hir.call_args.passed_object_dummy``).
     A binding declared as an OPERATOR keeps the operator's own spelling as its
     ``name`` (``generic :: operator(.in.) => s`` records ``"operator(.in.)"``),
     because that IS the name a reference writes.
@@ -889,11 +900,13 @@ class TypeBoundProcedure:
     A generic binding (``generic :: name => a, b``) has no single target; it
     is recorded with an empty ``target`` and its specific binding names in
     ``generics``, which the resolution layer uses to report rather than
-    guess.
+    guess.  A GENERIC carries no pass-arg-spec of its own (F2018 R450): the
+    spec belongs to each specific binding.
     """
     name: str = ""
     target: str = ""
     nopass: bool = False
+    pass_arg: str = ""
     generics: list = field(default_factory=list)
 
 

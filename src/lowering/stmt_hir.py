@@ -60,6 +60,7 @@ from src.param_expr import resolve_hir_param_expr
 from src.pipeline_utils import PipelineError, try_int as _try_int
 from src.abi.names import (
     default_int_type_name, F2C_INTEGER_CTOR, resize_like_fn_name,
+    alloc_stat_scope_fn_name,
 )
 
 
@@ -679,6 +680,7 @@ def _rename_ret_target(stmt: HirAssignment, tgt: CppExpression, ctx: LowerContex
 def _char_literal_single_quote(stmt: HirAssignment, val: CppExpression, ctx: LowerContext) -> CppExpression:
     """char ← single-char string literal: emit ``'c'`` instead of ``\"c\"``."""
     from src.hir.nodes import HirVariable
+    from src.lowering.expr_hir import _char_constant_body
     if not isinstance(stmt.target, HirVariable):
         return val
     raw_name = stmt.target.name.lower()
@@ -687,16 +689,15 @@ def _char_literal_single_quote(stmt: HirAssignment, val: CppExpression, ctx: Low
         if isinstance(val, CppStringLiteral):
             # The interior is taken POSITIONALLY (``interior()``) — a
             # ``strip('"')`` would eat an escaped quote and the closing
-            # delimiter with it.  It arrives C-escaped, so a single CHARACTER
-            # is one character (possibly an escape sequence) of the interior,
-            # and the C++ character constant needs the apostrophe escaped.
-            interior = val.interior()
-            if len(interior) == 1:
-                if interior == "'":
-                    interior = "\\'"
-            elif interior not in ("\\\"", "\\\\"):
-                return val
-            return CppLiteral(value=f"'{interior}'", lit_type="CHAR")
+            # delimiter with it — and its character-constant spelling comes
+            # from ``_char_constant_body``, the ONE escaping rule this and the
+            # comparison path (``expr_hir._as_char_lit``) both read.  A single
+            # CHARACTER whose value is an apostrophe must be emitted as
+            # ``'\\''``; a bare ``'`` between two apostrophes is the empty
+            # constant ``''``.
+            body = _char_constant_body(val.interior())
+            if body is not None:
+                return CppLiteral(value=f"'{body}'", lit_type="CHAR")
     return val
 
 
@@ -4180,6 +4181,11 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
     STAT holds the error): every resize after the first is guarded by
     ``if (ierr == 0)`` so a failure both stops further allocation and keeps
     STAT nonzero.
+
+    The statement also states its OWN ``STAT=`` presence for the runtime
+    (``f2c::alloc_stat_scope``, runtime/array_v2.h): ALLOCATE of an object that
+    is already allocated is an error condition, and only a statement with STAT=
+    has a channel to report it through — see ``_stat_scoped`` below.
     """
     from src.lowering.io_hir import _cpp_var_name
 
@@ -4188,12 +4194,43 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         if stmt.stat_var else None
     stat_assigned = False
 
+    def _stat_scoped(expr: CppExpression) -> CppExpression:
+        """``(f2c::alloc_stat_scope(true), <resize>)`` — state the statement's
+        ``STAT=`` to the allocation entry point for exactly the call it
+        applies to.
+
+        F2018 7.5.6.3: ALLOCATE of an object that is ALREADY ALLOCATED is an
+        error condition; with ``STAT=`` the stat variable takes a POSITIVE
+        value and the object is left exactly as it was.  Whether the object IS
+        allocated is the runtime's to know (it is the container's own state),
+        but whether the statement can be TOLD about the error is a property of
+        the statement — the lowering's to state, and it is stated here.
+
+        The guard is a temporary constructed in the comma expression: its
+        lifetime ends at the end of the FULL EXPRESSION (this allocation
+        call), which is the span the answer is about.  It reads and restores
+        the flag rather than merely clearing it, so an ALLOCATE with STAT=
+        reached from inside another one's shape expression answers for itself.
+
+        Only the ``STAT=`` form is wrapped: a statement with no stat variable
+        has no channel to report through, so its call keeps the shape it
+        always had — and, for the same reason, a no-STAT ALLOCATE nested
+        inside a STAT= statement's shape expression is the one shape that
+        inherits the outer answer (see ``f2c::alloc_stat_scope``,
+        runtime/array_v2.h).
+        """
+        return CppBinaryOp(
+            left=CppFunctionCall(
+                name=alloc_stat_scope_fn_name(),
+                args=[CppLiteral(value="true")]),
+            op=", ", right=expr)
+
     def _resize_stmt(expr: CppExpression) -> CppStatement:
         nonlocal stat_assigned
         if stat_ref is None:
             return CppExprStmt(expr_obj=expr)
         assign = CppExprStmt(expr_obj=CppBinaryOp(
-            left=stat_ref, op=" = ", right=expr))
+            left=stat_ref, op=" = ", right=_stat_scoped(expr)))
         if not stat_assigned:
             stat_assigned = True
             return assign
@@ -4201,6 +4238,54 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
             cond_obj=CppBinaryOp(
                 left=stat_ref, op=" == ", right=CppLiteral(value="0")),
             then_body=[assign])
+
+    def _resize_void_stmt(expr: CppExpression) -> CppStatement:
+        """The statement's resize through an entry point that returns NOTHING.
+
+        The allocation entry points come in two runtime shapes and the
+        statement owes each of them the shape it has: ``resize`` /
+        ``resize_like`` return the Fortran status (``_resize_stmt`` above),
+        while ``resize_each`` — which applies the type-spec's ELEMENT length —
+        returns ``void``.  There is no value to assign the stat variable, and
+        spelling it as ``ierr = (guard, v.resize_each(n))`` is a ``void``
+        comma expression assigned to an int, which does not compile.
+
+        The status this entry point cannot state is not owed by it: the
+        already-allocated error condition (F2018 7.5.6.3) is the CONTAINER's
+        own state, and the STATUS-VALUED entry point of the same statement is
+        what consults it and returns the answer.  What the void entry point
+        owes is not running when that answer was a failure — it would rewrite
+        the element length of an object the statement did not allocate — which
+        is the same ``if (ierr == 0)`` guard every other follow-on statement
+        of the ALLOCATE gets (``_guarded``).
+
+        This is a property of the runtime entry point, not of the Fortran
+        type: whichever ALLOCATE shape reaches a void entry point states no
+        status for it, and no branch on CHARACTER (or any other element type)
+        appears here.
+        """
+        assert stat_assigned, (
+            "a void allocation entry point states no status, so the "
+            "statement's status-valued resize must have run first")
+        return _guarded(CppExprStmt(expr_obj=expr))
+
+    def _guarded(stmt: CppStatement) -> CppStatement:
+        """Run *stmt* only when the ALLOCATE has succeeded.
+
+        A FAILED allocation (F2018 7.5.6.3) leaves the object as it was —
+        unallocated, or, for the already-allocated error condition, exactly as
+        the earlier ALLOCATE left it.  So the statements that follow a resize
+        must not run either: the SOURCE= copy would write into an object the
+        statement did not allocate, and ``set_lbound`` would move a live
+        descriptor's bound.  ``_resize_stmt`` applies the same rule to every
+        target after the first; this is it for the statements in between.
+        """
+        if stat_ref is None:
+            return stmt
+        return CppIf(
+            cond_obj=CppBinaryOp(
+                left=stat_ref, op=" == ", right=CppLiteral(value="0")),
+            then_body=[stmt])
 
     def _bound_stmts(target: CppExpression,
                      bounds: List[Tuple[int, CppExpression]]
@@ -4297,9 +4382,9 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
             if tgt is not None:
                 stmts.append(_resize_stmt(_shape_resize(tgt, dim_exprs)))
                 if source_copy:
-                    stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
-                        left=tgt, op=" = ", right=opt_cpp)))
-                stmts.extend(_bound_stmts(tgt, bound_sets))
+                    stmts.append(_guarded(CppExprStmt(expr_obj=CppBinaryOp(
+                        left=tgt, op=" = ", right=opt_cpp))))
+                stmts.extend(_guarded(s) for s in _bound_stmts(tgt, bound_sets))
                 continue
         # ALLOCATE(CHARACTER(LEN=expr) :: var) — type-spec allocation of a
         # deferred-length allocatable string: the type-spec length is the
@@ -4325,8 +4410,9 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
             if dim_exprs:
                 stmts.append(_resize_stmt(CppMethodCall(
                     target=tgt_ref, method="resize", args=dim_exprs)))
-                stmts.extend(_bound_stmts(tgt_ref, bound_sets))
-                stmts.append(_resize_stmt(CppMethodCall(
+                stmts.extend(_guarded(s)
+                             for s in _bound_stmts(tgt_ref, bound_sets))
+                stmts.append(_resize_void_stmt(CppMethodCall(
                     target=tgt_ref, method="resize_each", args=[len_expr])))
             else:
                 stmts.append(_resize_stmt(CppMethodCall(
@@ -4342,9 +4428,9 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         if ext_ref is not None and not isinstance(ext_ref, CppLiteral):
             stmts.append(_resize_stmt(_shape_resize(ext_ref, dim_exprs)))
             if source_copy:
-                stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
-                    left=ext_ref, op=" = ", right=opt_cpp)))
-            stmts.extend(_bound_stmts(ext_ref, bound_sets))
+                stmts.append(_guarded(CppExprStmt(expr_obj=CppBinaryOp(
+                    left=ext_ref, op=" = ", right=opt_cpp))))
+            stmts.extend(_guarded(s) for s in _bound_stmts(ext_ref, bound_sets))
             continue
         # The target keeps its DECLARATION's spelling, through the same
         # authority as the CHARACTER type-spec path above: a name escaped for
@@ -4354,9 +4440,9 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         tgt_ref = _alloc_target_ref(alloc.name, ctx)
         stmts.append(_resize_stmt(_shape_resize(tgt_ref, dim_exprs)))
         if source_copy:
-            stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
-                left=tgt_ref, op=" = ", right=opt_cpp)))
-        stmts.extend(_bound_stmts(tgt_ref, bound_sets))
+            stmts.append(_guarded(CppExprStmt(expr_obj=CppBinaryOp(
+                left=tgt_ref, op=" = ", right=opt_cpp))))
+        stmts.extend(_guarded(s) for s in _bound_stmts(tgt_ref, bound_sets))
     return stmts if stmts else None
 
 

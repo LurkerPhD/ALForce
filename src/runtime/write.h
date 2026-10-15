@@ -35,6 +35,84 @@ constexpr int F2C_SIGD_R4 = 7;
 constexpr int F2C_SIGD_R8 = 15;
 #endif
 
+// ── ISO_FORTRAN_ENV IOSTAT codes (F2018 12.11.5) ───────────────
+// The values a processor reports for end-of-file / end-of-record.  The
+// transpiler emits the VALUE at the use site (src/intrinsics.py
+// INTRINSIC_MODULE_CONSTANT_VALUES); this is the single producer-side
+// spelling of it, so a program's ``ios == iostat_end`` and
+// ``is_iostat_end(ios)`` cannot drift apart.
+//
+// They live in this header rather than in io.h because BOTH I/O sides
+// produce them: the READ paths (io.h) assign ``iostat_end`` rather than a
+// bare ``-1``, and the internal-WRITE record-overflow path below assigns
+// ``iostat_eor`` rather than a bare ``-2``.  common.h includes write.h
+// BEFORE io.h, so a name declared in io.h would not be visible here; io.h
+// includes this header instead.
+constexpr f2c_i4 iostat_end = -1;
+constexpr f2c_i4 iostat_eor = -2;
+
+// Define the IOSTAT= variable of an INTERNAL WRITE (F2018 12.11.4: the
+// statement assigns it — 0 when no error condition occurred).
+//
+// An internal file's record is the CHARACTER variable itself (or the
+// substring range), and it cannot grow, so a formatted output LONGER than
+// the record is an error condition (F2018 12.6.2.2) and the excess is
+// discarded. Both internal-WRITE builders report it through here.
+//
+// The CODE for that condition is processor-defined, and the two processors
+// DISAGREE (both measured on this project's own test harness, i.e. the
+// reference build of tests/e2e_single/gap_internal_write_iostat.f90):
+//
+//   write(s,'(I10)',iostat=ios) 12345   ! s len 3
+//   write(s,*,iostat=ios) 12345         ! s len 3
+//     gfortran 15.2:   ios = -2  (measured; its end-of-record code, i.e.
+//                                 the same value this header names
+//                                 iostat_eor)
+//     ifort    2021.4: ios = 66  (measured; ifort's own code for this
+//                                 condition — it has no ISO_FORTRAN_ENV
+//                                 name, so it is spelled as the literal,
+//                                 like the read-only-unit codes below)
+//
+// So this is a compiler-conditional assignment, like the other
+// processor-defined IOSTAT codes in this file (read-only unit: 5007 vs 47).
+//
+// Returns TRUE when the formatted record did not fit the internal file's
+// record — the condition whose code it reports (and, under ifort, the
+// condition ERR= catches; see internal_overflow_is_error below).
+inline bool internal_write_iostat(iostat_var& v, size_t extent, size_t limit) {
+    if (extent <= limit) {
+        if (v.is_bound()) v.assign(0);
+        return false;
+    }
+#ifdef F2C_COMPILER_IFORT
+    if (v.is_bound()) v.assign(66);
+#else
+    if (v.is_bound()) v.assign(iostat_eor);
+#endif
+    return true;
+}
+
+// Does the reference processor report the internal record overflow as an
+// ERROR CONDITION — the class an ERR= specifier transfers control for
+// (F2018 12.11.5) — or as an END-OF-RECORD condition?
+//
+// The two processors DISAGREE, both measured on this project's own test
+// harness (the harness flags, gfortran 15.2 and ifort 2021.4):
+//
+//   write(s,'(I10)',iostat=ios,err=100) 12345   ! s of length 3
+//     ifort 2021.4:  control transfers to 100, ios = 66
+//     gfortran 15.2: no transfer, ios = -2 (its end-of-record code)
+//
+// This is the classification half of the same divergence the code above
+// spells for IOSTAT=: the statement meets ONE condition and the two
+// references file it differently, so a statement with ERR= must branch on
+// the reference's own answer.
+#ifdef F2C_COMPILER_IFORT
+constexpr bool internal_overflow_is_error = true;
+#else
+constexpr bool internal_overflow_is_error = false;
+#endif
+
 // ── Nested I/O depth counter ──
 // Fortran (ifort) suppresses I/O from functions called within I/O
 // statements. This counter tracks write nesting depth; nested writes
@@ -4611,6 +4689,63 @@ inline std::string _fmt_numeric_field(const char* spec, bool is_int,
     return std::string(w, '*');
 }
 
+// Does the edit descriptor a data item is being formatted under apply to a
+// value of THAT item's type?
+//
+// F2018 12.6.2.3 makes an edit descriptor TYPE-SPECIFIC: an integer edit
+// descriptor (Iw/Bw/Ow/Zw — all lowered to a printf integer conversion)
+// applies to an INTEGER data item, and a real one (Fw.d/Ew.d/Gw.d — lowered
+// to a printf floating conversion) to a REAL item.  A data item of an
+// incompatible type is an ERROR CONDITION of the I/O statement (12.11.5),
+// which is what its ERR= specifier transfers control for — and for a
+// CHARACTER item under a numeric conversion it is also the one thing the
+// printf conversion below cannot survive: `snprintf(part, sizeof part,
+// "%3d", "abc")` formats a POINTER.
+//
+// ONLY that one shape is reported, because it is the shape BOTH reference
+// processors file as an error condition — measured on the harness flags:
+//
+//   write(s,'(I3)',err=100) 'abc'
+//     gfortran 15.2: control transfers to 100, IOSTAT 5006
+//     ifort    2021.4: control transfers to 100, IOSTAT 61
+//
+// The numeric mismatches are NOT: gfortran calls `write(s,'(I3)',err=100)
+// 1.5d0` (and an INTEGER under Fw.d) an error too -- 5006, transfer -- but
+// ifort reports NO condition at all for the same statements (0, and it
+// FORMATS them: a REAL under Iw becomes "***", an INTEGER under Fw.d
+// becomes "0.000").  A branch keyed on the gfortran answer would fire where
+// the ifort reference does not, so a numeric item keeps its existing
+// treatment; this predicate answers false for every one of them.
+//
+// A numeric item under Aw is not a mismatch either: this runtime formats its
+// raw bytes as characters, and both processors write it with no condition
+// (`write(s,'(A3)',err=100) 5` -- measured, gfortran and ifort, no transfer).
+template<typename T>
+inline bool _sprintf_spec_mismatch(const char* spec) {
+    using V = std::decay_t<T>;
+    // The CHARACTER item types: those with a string arm, or the const char*
+    // / char* the final arm accepts (a CHARACTER literal, or a lowered
+    // CHARACTER dummy).  Everything else — numbers, LOGICALs (whose Lw arm
+    // or the builder's own static_assert decides) — is out of scope here.
+    if constexpr (std::is_same_v<V, char> || std::is_same_v<V, const char*> ||
+                  std::is_same_v<V, char*> || is_fstring<V>::value ||
+                  is_fstring_dyn<V>::value || std::is_same_v<V, std::string>) {
+        const size_t n = std::strlen(spec);
+        // A printf conversion is what this can be about; the custom Fortran
+        // E/D/G/Z markers (\x01...) and the T/TL/TR markers carry none.
+        if (n < 2 || spec[0] != '%') return false;
+        const char conv = spec[n - 1];
+        // The numeric conversions, i.e. exactly those the integer and real
+        // edit descriptors are lowered to.  `%s` (A) and `%c` (L) are not
+        // among them.
+        return conv == 'd' || conv == 'i' || conv == 'u' || conv == 'o' ||
+               conv == 'x' || conv == 'X' || conv == 'f' || conv == 'F' ||
+               conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G';
+    } else {
+        return false;
+    }
+}
+
 template<typename Target>
 struct sprintf_builder {
     Target& target;
@@ -4641,6 +4776,26 @@ struct sprintf_builder {
         return _cached_fmt ? _cached_fmt->spec_prefixes : spec_prefixes;
     }
     std::string trailing;
+    // IOSTAT= target of the internal WRITE that built this record, when the
+    // statement carried one — see internal_write_iostat for when and with
+    // what it is assigned.
+    iostat_var iostat_ptr;
+    template<typename T>
+    sprintf_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    // Did this statement meet an ERROR CONDITION (F2018 12.11.5)?
+    //
+    // Set by `operator,` when a data item's type does not match its edit
+    // descriptor (_sprintf_spec_mismatch), and by the destructor when the
+    // formatted record did not fit AND this processor files that overflow as
+    // an error (internal_overflow_is_error).  It is what the statement's ERR=
+    // specifier transfers control for.
+    bool err_met = false;
+    // The ERR= branch's flag.  Bound by the generated statement and assigned
+    // in the destructor exactly as IOSTAT= is — so the branch reads a flag
+    // for the condition the destructor is the first to know (the overflow) as
+    // well as for the one the item stream reports.
+    bool* err_flag = nullptr;
+    sprintf_builder& err_condition(bool& flag) { err_flag = &flag; return *this; }
     // Position edit descriptors (Tn/TLn/TRn): pending target column
     // (0-based, -1 = none), resolved lazily before the next emitted char.
     int _tab_col = -1;
@@ -4795,6 +4950,11 @@ struct sprintf_builder {
     template<typename T>
     sprintf_builder& operator,(const T& val) {
         if (!fmt) return *this;
+        // The statement terminated at the item that met the ERROR CONDITION
+        // (F2018 12.11.5: control is transferred, so nothing after it — not
+        // the remaining items, nor the trailing literal of the destructor —
+        // is formatted).
+        if (err_met) return *this;
         parse_format();
         // No data-edit descriptors (e.g. format "(1X)"): Fortran ignores
         // surplus I/O list items — consume and drop the value instead of
@@ -4821,6 +4981,17 @@ struct sprintf_builder {
             _emit_sf_text(_pref_sf[used_idx].c_str());
         }
         _sf_resolve_tab();   // a Tn in the prefix positions THIS value
+        // An edit descriptor applies to an item of ITS type only (F2018
+        // 12.6.2.3), and an item of the wrong type is an ERROR CONDITION of
+        // the statement (12.11.5) — the condition its ERR= binds.  Record it
+        // and drop the item rather than let the printf conversion below read
+        // a value the item never held.  The literal prefix emitted above
+        // stays in the record, as it does in gfortran: `write(s,'("ab",I3)',
+        // err=n) 1.5d0` leaves "ab" in it.
+        if (_sprintf_spec_mismatch<T>(spec)) {
+            err_met = true;
+            return *this;
+        }
         // Custom Fortran E/D/G/Z marker spec: "\x01<type><w>.<d>[,<scale>]".
         // Dispatch the marker to the shared formatter (same semantics as the
         // external-WRITE path).  The marker is the whole spec — any literal
@@ -5209,24 +5380,52 @@ struct sprintf_builder {
 
     // ── Destructor: emit trailing literal, copy to target ──
     ~sprintf_builder() {
+        // A format with NO data-edit descriptor at all — `write(s,'("ab")')`,
+        // whose entire text is literal — still produces that text as the
+        // record, even when the statement has no output item (F2018 12.11:
+        // the internal file's record IS the formatted output).  So the format
+        // must be parsed here: parse_format() is otherwise reached only from
+        // `operator,` (i.e. only when there IS an item), and `trailing` —
+        // which holds the WHOLE text in that case — stayed empty, leaving the
+        // record blank.
+        if (fmt) parse_format();
         // Trailing literal after the last data-edit descriptor (e.g. ")" in
         // ('A',I4,')') is emitted once at record end.  It must not be glued
         // to the last spec (that would break the spec dispatch), so it is
-        // appended here after all values have been formatted.
-        if (!trailing.empty()) {
+        // appended here after all values have been formatted.  A statement
+        // that met an ERROR CONDITION (see err_met) terminated before this
+        // point, so its trailing text is not emitted either.
+        if (!err_met && !trailing.empty()) {
             _emit_sf_text(trailing.c_str());
         }
+        // Extent of the formatted record: after a backward Tn/TLn overwrite
+        // _pos may sit inside the buffer while _max_pos holds the true end.
+        const size_t extent = _pos > _max_pos ? _pos : _max_pos;
+        bool overflow = false;
         if (is_range) {
-            // Substring mode: only overwrite target[_range_lo.._range_hi]
-            size_t copy = _pos > _max_pos ? _pos : _max_pos;
-            target.write_substr(_range_lo, _range_hi, _buf, copy);
+            // Substring mode: only overwrite target[_range_lo.._range_hi].
+            // The RECORD is that range, clamped into the target exactly as
+            // write_substr clamps it below.
+            size_t rlo = _range_lo < 1 ? 1 : _range_lo;
+            size_t rhi = _range_hi > target.capacity() ? target.capacity()
+                                                       : _range_hi;
+            overflow = internal_write_iostat(iostat_ptr, extent,
+                                             rhi >= rlo ? rhi - rlo + 1 : 0);
+            target.write_substr(_range_lo, _range_hi, _buf, extent);
         } else {
             // Whole-variable mode: space-pad then copy formatted content
+            overflow = internal_write_iostat(iostat_ptr, extent, target.capacity());
             std::memset(target.data(), ' ', target.capacity());
-            size_t copy = _pos > _max_pos ? _pos : _max_pos;
+            size_t copy = extent;
             if (copy > target.capacity()) copy = target.capacity();
             std::memcpy(target.data(), _buf, copy);
         }
+        // A record that did not fit is an END-OF-RECORD condition, which ERR=
+        // does not catch — except where this processor files it as an error
+        // instead (see internal_overflow_is_error), in which case the ERR=
+        // branch must fire for it.
+        if (overflow && internal_overflow_is_error) err_met = true;
+        if (err_flag) *err_flag = err_met;
     }
 };
 
@@ -5281,8 +5480,21 @@ struct sprintf_list_builder {
     Target& target;
     char _buf[512];
     size_t _pos;
+    // IOSTAT= target of the internal WRITE, when the statement carried one.
+    iostat_var iostat_ptr;
+    // The statement's ERR= branch flag, bound and assigned exactly as the
+    // formatted builder's is (see sprintf_builder::err_condition): a
+    // list-directed field that does not fit the record is the same condition
+    // internal_write_iostat reports, with the same per-processor answer to
+    // whether it is an error (internal_overflow_is_error).
+    bool* err_flag = nullptr;
 
     sprintf_list_builder(Target& t) : target(t), _pos(0) { _buf[0] = '\0'; }
+
+    template<typename T>
+    sprintf_list_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+
+    sprintf_list_builder& err_condition(bool& flag) { err_flag = &flag; return *this; }
 
     sprintf_list_builder(const sprintf_list_builder&) = delete;
     sprintf_list_builder& operator=(const sprintf_list_builder&) = delete;
@@ -5358,6 +5570,17 @@ struct sprintf_list_builder {
     }
 
     ~sprintf_list_builder() {
+        // The record is the whole CHARACTER variable, and a list-directed
+        // field that does not fit it is reported exactly like a formatted
+        // overflow (see internal_write_iostat: the processors' codes differ
+        // — gfortran -2, ifort 66 — and are measured for both statement
+        // shapes).
+        const bool overflow =
+            internal_write_iostat(iostat_ptr, std::strlen(_buf), target.capacity());
+        // The ERR= branch reads the flag this statement bound, for the
+        // condition the processors file as an error (see
+        // internal_overflow_is_error — gfortran does not, ifort does).
+        if (err_flag) *err_flag = overflow && internal_overflow_is_error;
         target = _buf;
     }
 

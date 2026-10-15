@@ -1941,15 +1941,37 @@ public:
     // ALLOCATE(CHARACTER(LEN=n) :: var) — set the declared length.  Content
     // is undefined after ALLOCATE; space-fill so LEN_TRIM()/TRIM() behave
     // like an empty string (Fortran's space-padding convention), matching
-    // fstring_dyn::resize.  Re-allocating an already-allocated variable
-    // replaces the storage in place (Fortran would raise a runtime error;
-    // keeping the descriptor consistent beats aborting the mixed build).
-    void resize(size_t n) {
+    // fstring_dyn::resize.
+    //
+    // Returns the Fortran allocation STATUS, like every other entry point an
+    // ALLOCATE statement reaches (``arr::resize``, ``fortran_array::resize``):
+    // the statement assigns this return value to its STAT variable, so a void
+    // entry point does not compile there — ``ios = (guard, s.resize(4))``
+    // would be a void comma expression assigned to an int.
+    //
+    // ``fortran_char`` is the ALLOCATABLE form: a deferred-length CHARACTER
+    // POINTER is ``f2c::scalar_ptr<f2c::fstring_dyn>`` (type_mapping), so
+    // every ALLOCATE that reaches this entry point allocates an ALLOCATABLE
+    // and the already-allocated ERROR CONDITION below (F2018 7.5.6.3)
+    // applies: under STAT= the variable's own state decides it, the stat
+    // variable takes the reference compiler's POSITIVE value and NOTHING
+    // ELSE CHANGES — the declared length and the content stay exactly as the
+    // earlier ALLOCATE left them (measured: gfortran 13 → 5014, ifx 2021 →
+    // 151, content unchanged).  Without STAT= the historical permissive
+    // re-allocation stands, exactly as ``arr::resize`` keeps it: a no-STAT
+    // re-ALLOCATE is an error condition either way, and keeping the
+    // descriptor consistent beats aborting a converted program.  See
+    // ``alloc_stat_scope`` (array_v2.h) for how the statement's STAT=
+    // reaches here.
+    int resize(size_t n) {
+        if (alloc_stat_has_stat && data_ != nullptr)
+            return alloc_stat_already_allocated;
         void* mem = std::realloc(data_, n == 0 ? 1 : n);
-        if (n > 0 && !mem) return;   // OOM: keep previous state (no throw)
+        if (n > 0 && !mem) return 1;   // OOM: keep previous state (no throw)
         data_ = mem;
         len_ = n;
         if (data_) std::memset(data_, ' ', n);
+        return 0;
     }
 
     // DEALLOCATE var — release storage and reset to the unallocated state.

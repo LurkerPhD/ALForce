@@ -275,6 +275,15 @@ class LowerContext:
     # resolve to and would lower as a (nonexistent) struct field.
     struct_bindings: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
+    # ── Procedure-pointer components (from PassContext struct_defs) ──
+    # struct_name → member_name → (nopass, declared-init procedure name).
+    # A call ``o%p(...)`` through such a component is NOT a type-bound call
+    # (there is no binding: the value is a code address chosen at run time),
+    # so it stays an indirect call — but unless the component is declared
+    # NOPASS the object is still passed as the call's first actual argument
+    # (F2018 7.5.1.1), which is what this table exists to answer.
+    struct_proc_components: Dict[str, Dict[str, tuple]] = field(default_factory=dict)
+
     # ── FORMAT labels for current unit (subset from FormatCollectorPass) ──
     format_labels: Dict[int, str] = field(default_factory=dict)  # label → format string
 
@@ -3104,6 +3113,28 @@ _SUBSTR_COMPARE_RUNTIME = {
 }
 
 
+def _char_constant_body(interior: str) -> Optional[str]:
+    """Body of a C++ CHARACTER constant for a one-character Fortran value.
+
+    *interior* is that value's spelling inside a C++ string literal, i.e.
+    already C-escaped by ``_lower_char_literal`` (``\\`` → ``\\\\``, ``"`` →
+    ``\\"``).  A one-character Fortran value is therefore one character here,
+    or one of those two escape sequences.  A C++ character constant needs the
+    APOSTROPHE escaped as well — bracketing a bare ``'`` with two apostrophes
+    spells the empty constant ``''``, which g++ rejects ("empty character
+    constant").  Returns None when the value is not a single character.
+
+    This is the ONE escaping rule for that spelling: the assignment path
+    (``stmt_hir._char_literal_single_quote``) reads it too, so the two can no
+    longer drift apart.
+    """
+    if interior == "'":
+        return "\\'"
+    if len(interior) == 1 or interior in ('\\"', "\\\\"):
+        return interior
+    return None
+
+
 def _lower_binary_op(expr: HirBinaryOp,
                      ctx: LowerContext) -> Optional[CppExpression]:
     """Convert HirBinaryOp to CppBinaryOp or CppFunctionCall (for **)."""
@@ -3175,15 +3206,19 @@ def _lower_binary_op(expr: HirBinaryOp,
             Fortran ``s(J:J)``), so the literal has to be a ``char`` too —
             ``s(1) == "G"`` compares a char against a ``const char*`` and does
             not compile.  Returns None when ce is not a 1-char literal.
+
+            The interior is taken positionally (``interior()``) and its C++
+            character-constant spelling comes from ``_char_constant_body`` —
+            the same rule the assignment path applies, so a literal whose
+            value is an apostrophe renders as ``'\\''`` rather than the
+            invalid empty constant ``''``.
             """
             if not isinstance(ce, CppStringLiteral):
                 return None
-            v = ce.value
-            if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
-                inner = v[1:-1]
-                if len(inner) == 1 and inner not in ('\\', '"'):
-                    return CppLiteral(value=f"'{inner}'", lit_type="CHARACTER")
-            return None
+            body = _char_constant_body(ce.interior())
+            if body is None:
+                return None
+            return CppLiteral(value=f"'{body}'", lit_type="CHARACTER")
         lsc = _sc(left)
         rsc = _sc(right)
         # A 1-char substring still lowers to the character access s(J) (no
@@ -4518,7 +4553,23 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
                 args_with_len.append(CppF2CArg(
                     inner=_pack_descriptor_slice(arg_expr), int_width=ctx.int_width, real_width=ctx.real_width))
         else:
-            args_with_len.append(CppF2CArg(inner=arg_expr, int_width=ctx.int_width, real_width=ctx.real_width))
+            # No symbol names this actual — a DATA-REF component such as
+            # ``h%name`` (json-fortran's ``p%name``).  A DEFERRED-length
+            # CHARACTER one is the same descriptor object the symbol arm
+            # above handles, and owes the same object: its BUFFER, not the
+            # ``f2c::fortran_char`` object.  ``f2c_arg`` cannot be asked for
+            # it — that helper's descriptor overload hands a descriptor over
+            # BY ADDRESS precisely so a descriptor DUMMY receives it, so a
+            # bare ``f2c_arg(h.name)`` gave the callee the descriptor's own
+            # fields as characters (the same hazard the symbol arm documents).
+            if is_scalar_descriptor_type(getattr(ea, 'cpp_type', None)):
+                args_with_len.append(CppF2CArg(
+                    inner=CppDataRef(inner=arg_expr),
+                    int_width=ctx.int_width, real_width=ctx.real_width))
+            else:
+                args_with_len.append(CppF2CArg(
+                    inner=arg_expr, int_width=ctx.int_width,
+                    real_width=ctx.real_width))
 
         # The hidden CHARACTER length slot is asked of the SAME authority the
         # object half above was chosen from: a descriptor actual that
@@ -5118,6 +5169,23 @@ def _collect_hidden_char_len(ea: Any, abi: Any, char_len: int,
                     # forms cannot disagree on the slot's value.
                     hidden_len_args.append(CppMethodCall(
                         target=arg_expr, method="size", args=[]))
+        elif isinstance(arg_expr, (CppVariableRef, CppMemberAccess)):
+            # A DATA-REF CHARACTER actual — a derived-type component
+            # (``h%name``, json-fortran's ``p%name``) — has no symbol to ask
+            # either: the node carries ``target``/``member``, not ``name``,
+            # so every branch above that reads a symbol is skipped and the
+            # slot fell through to the literal 0 below.  The OBJECT knows its
+            # own length, exactly as in the arm above, and it is the same
+            # answer the STATEMENT form of the same call already passes for
+            # the same actual (``abi/call_lowering._wrap_char_star`` — which
+            # copies the component into a temporary first and passes its
+            # ``.size()``): ``p.name`` and ``name`` being the same one
+            # character made ``name_strings_equal`` compare a 1-character
+            # view against a 0-character one and answer FALSE, so
+            # ``json_get_child_by_name`` reported every child "was not found"
+            # (measured: jf_test_20's ``json%get(p,'x',element)``).
+            hidden_len_args.append(CppMethodCall(
+                target=arg_expr, method="size", args=[]))
         else:
             hidden_len_args.append(CppLiteral(value="0"))
 
@@ -6762,20 +6830,28 @@ def _bound_call_args(binding: Any, target: str, obj: Any, actuals: List[Any],
                      ctx: LowerContext) -> List[Any]:
     """Actual arguments of a type-bound call, passed-object inserted.
 
-    ``target`` is the bound procedure the call reaches (``bound_target``) —
-    the callee whose FIRST dummy is the passed-object argument (F2018 R447:
-    the pass-arg-spec is omitted or names that first dummy in every binding
-    the corpora write).  A binding declared NOPASS injects no object at all.
+    ``target`` is the bound procedure the call reaches (``bound_target``) and
+    the object goes into the dummy the binding's ``PASS(arg-name)`` spec NAMES
+    (F2018 R447) — the target's first when the spec is omitted, and no slot at
+    all when the binding is NOPASS.  ``hir.call_args.passed_object_dummy`` is
+    that authority, the same one the CALL-statement form and the ABI
+    classifier read; prepending the object was right only for the omitted
+    spec, and for ``PASS(obj_last)`` it put the object in the first written
+    actual's dummy and shifted every other actual one slot left.
     """
+    from src.hir.call_args import passed_object_dummy
     args = list(actuals)
-    if getattr(binding, 'nopass', False):
+    params = list(((ctx.callee_signatures or {}).get(target) or {})
+                  .get("params") or [])
+    pos = passed_object_dummy(binding, params)
+    if pos is None:
         return args
     # The synthesized passed-object slot carries its own ABI class — it has no
     # written actual for the classifier to see, so the rule is applied where
     # it is created (shared with the statement form through call_hir).
     from src.lowering.call_hir import passed_object_arg_abi
     from src.hir.nodes import HirCallArg as _HirCallArg
-    args.insert(0, _HirCallArg(
+    args.insert(min(pos, len(args)), _HirCallArg(
         expr=obj, arg_abi=passed_object_arg_abi(target, ctx)))
     return args
 
@@ -6805,12 +6881,17 @@ def _bound_call_expr(binding: Any, expr: Any,
     # spellings the same reference).  The dummy list the association reads is
     # the callee's WITHOUT the passed-object dummy — that one is not written
     # as an actual, and leaving it in would look like an omitted
-    # (non-OPTIONAL) middle dummy and refuse the reorder.
+    # (non-OPTIONAL) middle dummy and refuse the reorder.  Which dummy that is
+    # comes from the binding's own ``PASS(arg-name)`` spec
+    # (``hir.call_args``), never from "it is the first one".
     if getattr(expr, 'keyword_args', None):
+        from src.hir.call_args import (passed_object_dummy,
+                                       without_passed_object)
         params = ((ctx.callee_signatures or {}).get(target) or {}) \
             .get("params", [])
-        if params and not getattr(binding, 'nopass', False):
-            params = params[1:]
+        if params:
+            params = without_passed_object(
+                params, passed_object_dummy(binding, params))
         actuals = _reorder_call_args(actuals, expr.keyword_args, params, ctx,
                                      target)
     args = _bound_call_args(binding, target, expr.target, actuals, ctx)

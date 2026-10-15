@@ -113,12 +113,23 @@ struct ptr_array {
         owns_ = false;
     }
 
-    // ALLOCATE: allocate heap memory (mimics Fortran ALLOCATE)
-    void resize(std::size_t n) {
+    // ALLOCATE: allocate heap memory (mimics Fortran ALLOCATE).  Returns the
+    // Fortran allocation STATUS — the value the ALLOCATE statement's STAT
+    // variable receives (see ``arr::resize``); a void entry point does not
+    // compile once the statement assigns it.
+    //
+    // NO already-allocated error condition here, unlike ``arr::resize``: this
+    // container IS the F90 POINTER form, and ALLOCATE of an object that is
+    // already ASSOCIATED is not an error condition (F2018 7.5.6.3 — measured:
+    // gfortran 13 and ifx 2021 both report STAT = 0 for the second ALLOCATE of
+    // a pointer, where the same program's ALLOCATABLE reports a positive
+    // value).  The old storage is released and replaced, as before.
+    int resize(std::size_t n) {
         if (owns_) delete[] data_;
         data_ = new (std::nothrow) T[n]();
         size_ = data_ ? n : 0;
         owns_ = data_ != nullptr;
+        return owns_ ? 0 : 1;
     }
 
     // Reset to disassociated state (no ownership to release — see deallocate)

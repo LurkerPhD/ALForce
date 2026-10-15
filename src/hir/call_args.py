@@ -31,7 +31,7 @@ predicate the matcher compares types with.
 """
 
 from __future__ import annotations
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 def callee_decl_is_fallback(callee_sig: Optional[Dict[str, Any]]) -> bool:
@@ -113,6 +113,125 @@ def dummy_uses_class_descriptor(dummy: Any, callee_sig: Any) -> bool:
                 and getattr(dummy, 'is_polymorphic', False))
 
 
+def passed_object_dummy(binding: Any,
+                        params: Sequence[Any]) -> Optional[int]:
+    """WHICH dummy of *params* the passed object binds to — the one authority.
+
+    F2018 R447 gives each TYPE-BOUND binding its own ``pass-arg-spec``:
+    ``procedure, pass(obj_last) :: b => p`` names the dummy of *p* that the
+    passed object is associated with, and the omitted spec (a bare ``PASS``,
+    or none at all) means the FIRST one.  ``NOPASS`` means the reference
+    injects no object at all.  This is a property of the BINDING DECLARATION —
+    not of the call, not of the name — so it is read once, here, and every
+    consumer of "where does the object go" reads it from here:
+
+    * ``binding_dummy_lists`` — which dummies the written actuals bind to;
+    * ``passed_object_index`` — the same answer for a caller that holds the
+      designator rather than the binding (``CallABIClassifierPass`` and the
+      object-inserting lowering);
+    * ``call_hir._bound_call_stmt`` / ``expr_hir._bound_call_args`` — the slot
+      the synthesized object argument is INSERTED AT.
+
+    Injecting at slot 0 regardless (the old convention) is wrong for every
+    ``PASS`` that does not name the first dummy: the object lands in a
+    written actual's dummy, that actual lands in another's, and the whole
+    list is shifted.  It is not merely an ordering defect — the object's slot
+    is the only one with no written actual, so the offset also decides which
+    dummy the ABI classifier reads each actual's class from.
+
+    ``params`` is the reached procedure's declared dummy list (the callee
+    authority).  ``None`` means "no object is injected" — NOPASS, or a callee
+    this conversion has no declaration for.  A ``pass-arg-spec`` naming a
+    dummy *params* does not declare is not a position this rule can answer,
+    and falls back to the default (position 0) rather than to no object: the
+    binding declares one, and dropping it would shift every actual.
+    """
+    if binding is None or getattr(binding, 'nopass', False) or not params:
+        return None
+    named = (getattr(binding, 'pass_arg', '') or '').lower()
+    if not named:
+        return 0
+    for i, p in enumerate(params):
+        if (getattr(p, 'name', '') or '').lower() == named:
+            return i
+    return 0
+
+
+def without_passed_object(params: Sequence[Any],
+                          index: Optional[int]) -> List[Any]:
+    """*params* as the reference WRITES it: the passed-object dummy removed.
+
+    A type-bound reference never writes the passed-object dummy, so the
+    written actuals associate with the REMAINING dummies in order (F2018
+    15.5.2.4).  Removing position *index* — not simply the head — is what
+    makes the association right for a ``PASS`` naming any other dummy.
+    """
+    items = list(params)
+    if index is None or not (0 <= index < len(items)):
+        return items
+    return items[:index] + items[index + 1:]
+
+
+def bound_binding_pairs(via: Any, struct_bindings: Dict[str, Any]
+                        ) -> List[Tuple[Any, str]]:
+    """``(binding, procedure)`` for every binding a type-bound designator names.
+
+    One entry per (specific) binding, in the PROCEDURE spelling used by
+    ``callee_signatures``.  A GENERIC binding names no single procedure
+    (F2018 R751 lists SPECIFIC BINDING names), so each specific contributes
+    its own binding — the one that carries ITS ``pass-arg-spec`` — paired
+    with the procedure that binding is bound to.  ``via.bound_target``, once
+    the dispatch has happened, narrows the list to the one that runs; the
+    member name alone does not identify the type, and it never identifies the
+    procedure.
+    """
+    member = (getattr(via, 'member', '') or '').lower()
+    if not member:
+        return []
+    dispatched = (getattr(via, 'bound_target', '') or '').lower()
+    pairs: List[Tuple[Any, str]] = []
+    for _sname, table in (struct_bindings or {}).items():
+        binding = table.get(member)
+        if binding is None:
+            continue
+        if getattr(binding, 'target', ''):
+            candidates = [(binding, binding.target)]
+        else:
+            candidates = [(table.get(g), getattr(table.get(g), 'target', ''))
+                          for g in (getattr(binding, 'generics', None) or [])
+                          if table.get(g) is not None]
+        for spec, name in candidates:
+            if not name:
+                continue
+            if dispatched and name.lower() != dispatched:
+                continue
+            pairs.append((spec, name))
+    return pairs
+
+
+def passed_object_index(via: Any,
+                        callee_signatures: Optional[Dict[str, Any]],
+                        struct_bindings: Dict[str, Any],
+                        reached: str) -> Optional[int]:
+    """The passed-object slot the procedure *reached* declares, or ``None``.
+
+    The designator form of :func:`passed_object_dummy`, for a consumer that
+    holds the reference rather than the binding: it resolves the binding(s)
+    ``via`` names (``bound_binding_pairs``), keeps the one whose procedure is
+    *reached*, and asks the callee authority for that procedure's dummy list.
+    ``None`` is "no object is injected" — a NOPASS binding, a name that is not
+    a binding of any declared type, or a callee with no declaration here.
+    """
+    lowered = (reached or '').lower()
+    for binding, name in bound_binding_pairs(via, struct_bindings):
+        if name.lower() != lowered:
+            continue
+        sig = (callee_signatures or {}).get(name)
+        return passed_object_dummy(
+            binding, list((sig or {}).get("params") or []))
+    return None
+
+
 def binding_dummy_lists(via: Any, index: int,
                         callee_signatures: Dict[str, Any],
                         struct_bindings: Dict[str, Any]
@@ -121,11 +240,12 @@ def binding_dummy_lists(via: Any, index: int,
 
     ``call o%g(a)`` records ``g`` on the call and the object as the access's
     own target (``called_via``), so the written actuals line up with the
-    dummies AFTER the passed-object one (F2018 R447 — the callee's first
-    dummy unless ``NOPASS`` says otherwise).  A GENERIC binding names several
-    specifics and which one runs is decided by the arguments (F2018 15.5.2.4);
-    until that dispatch has happened this returns one entry per specific, and
-    the actuals' TYPES are then what decides — the matcher's question.
+    dummies AFTER the passed-object one (F2018 R447 — ``PASS(arg-name)``
+    names which dummy that is, the omitted spec means the first, and NOPASS
+    means there is none).  A GENERIC binding names several specifics and which
+    one runs is decided by the arguments (F2018 15.5.2.4); until that dispatch
+    has happened this returns one entry per specific, and the actuals' TYPES
+    are then what decides — the matcher's question.
 
     Once the reference IS dispatched, however, exactly one specific runs and
     the association question must be asked of THAT procedure's dummies alone.
@@ -149,7 +269,7 @@ def binding_dummy_lists(via: Any, index: int,
     ``member`` names a binding of the object's OWN type, so only the binding
     that name resolves to contributes its dummies — a same-named binding of an
     unrelated type must not adopt a procedure name this reference's dispatch
-    produced, and the ``reachable`` list below is what says so.
+    produced, and the ``bound_binding_pairs`` scan below is what says so.
 
     Two specifics of one generic are distinguishable by their actuals — that
     is what makes a generic a generic — so "two of them cannot disagree" is
@@ -157,44 +277,49 @@ def binding_dummy_lists(via: Any, index: int,
     where another declares a value dummy.  The list is a candidate SET only
     while the dispatch is still open.
     """
-    member = (getattr(via, 'member', '') or '').lower()
-    if not member:
-        return []
-    dispatched = (getattr(via, 'bound_target', '') or '').lower()
     dummies: List[Optional[Any]] = []
-    for _sname, table in (struct_bindings or {}).items():
-        binding = table.get(member)
-        if binding is None:
+    for binding, name in bound_binding_pairs(via, struct_bindings):
+        sig = (callee_signatures or {}).get(name)
+        if not sig:
             continue
-        # The procedures this binding reaches, in PROCEDURE spelling: a
-        # generic lists its specifics by BINDING name (F2018 R751, they differ
-        # whenever the binding is renamed with ``=>``), and the procedure is
-        # the one each specific binding is bound to — which is the key
-        # ``callee_signatures`` is held under.
-        if getattr(binding, 'target', ''):
-            reachable = [binding.target]
-        else:
-            reachable = [getattr(table.get(g), 'target', '') or ''
-                         for g in (getattr(binding, 'generics', None) or [])]
-        reachable = [n for n in reachable if n]
-        if dispatched:
-            # The dispatched procedure must be one THIS binding reaches — the
-            # member name alone does not identify the type, and a same-named
-            # binding of an unrelated type must not adopt this reference's
-            # target.
-            if dispatched not in [n.lower() for n in reachable]:
-                continue
-            reachable = [dispatched]
-        for name in reachable:
-            sig = (callee_signatures or {}).get(name)
-            if not sig:
-                continue
-            params = list(sig.get("params") or [])
-            if not getattr(binding, 'nopass', False) and params:
-                params = params[1:]  # the passed-object dummy is not written
-            if 0 <= index < len(params):
-                dummies.append(params[index])
+        params = list(sig.get("params") or [])
+        written = without_passed_object(
+            params, passed_object_dummy(binding, params))
+        if 0 <= index < len(written):
+            dummies.append(written[index])
     return dummies
+
+
+def bound_expr_actuals(reference: Any) -> Optional[List[Any]]:
+    """The written actuals of the EXPRESSION form of a type-bound call, or None.
+
+    ``x = o%name(a, b)`` is NOT a call node: the parser records it as a member
+    access that carries the actuals in ``indices`` — exactly as ``o%arr(i)``
+    carries subscripts — and ``ExprTypeResolutionPass`` records the procedure
+    reached on ``bound_target``.  So the two spellings of one reference differ
+    in WHERE the actuals live (``args`` on a call node, ``indices`` here) and
+    in which node is the DESIGNATOR (``called_via``, or the member access
+    itself); everything else about the reference — the callee, the
+    passed-object dummy, the association — is one rule, and this is where a
+    consumer asks which spelling it holds.
+
+    ``None`` means "not this form": a call node (its actuals are ``args``), or
+    a member reference that is no call at all.  A designator with EMPTY
+    ``indices`` is the head of a CALL statement's designator (that statement's
+    call node carries it) or a bare procedure reference, which calls nothing —
+    hence ``[]`` is not a call either, and callers test the list's truth.
+
+    A RANGE pair (``o%arr(i:j)``) can never be an actual argument, so it is
+    dropped — the same filter the lowering (``expr_hir._bound_call_expr``) and
+    the slot count (``hir.call_counts._count_indices``) apply.
+    """
+    if getattr(reference, 'args', None) is not None:
+        return None                      # a call node — actuals ride on `args`
+    if not (getattr(reference, 'bound_target', '') or ''):
+        return None                      # not a type-bound reference
+    from src.hir.nodes import HirExpr
+    return [i for i in (getattr(reference, 'indices', None) or [])
+            if isinstance(i, HirExpr)]
 
 
 def call_actual_dummies(call: Any, callee_signatures: Optional[Dict[str, Any]],
@@ -207,7 +332,20 @@ def call_actual_dummies(call: Any, callee_signatures: Optional[Dict[str, Any]],
     ordinary call, one per specific for a type-bound generic).  Empty when
     the callee is unknown — an implicit-interface call has no dummies to
     consult, so its actuals keep whatever meaning the name has.
+
+    The expression form of a type-bound reference reaches its dummies through
+    the SAME rule as a call node: it is the designator itself (its
+    ``bound_target`` names the procedure, its binding carries the
+    ``pass-arg-spec``), so ``binding_dummy_lists`` is asked of *call* — see
+    ``bound_expr_actuals``.  Without this the expression form answered "no
+    dummies" for every actual (a member access has no ``args``), which is how
+    a :class:`descriptor` actual crossed as a plain scalar there.
     """
+    written = bound_expr_actuals(call)
+    if written is not None:
+        return [binding_dummy_lists(call, i, callee_signatures or {},
+                                    struct_bindings or {})
+                for i in range(len(written))]
     callee = (getattr(call, 'name', '') or '').lower()
     via = getattr(call, 'called_via', None)
     out: List[List[Optional[Any]]] = []

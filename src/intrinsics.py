@@ -482,6 +482,82 @@ FORTRAN_INTRINSIC_TO_C = {
     "ERFC":        "std::erfc",
     "GAMMA":       "std::tgamma",
     "LGAMMA":      "std::lgamma",
+    "LOG_GAMMA":   "std::lgamma",
+    # The F77 vendor spellings of the same two functions, which gfortran
+    # accepts (GAMMA/ALGAMA beside DGAMMA/DLGAMA — the D-prefixed names are
+    # the DOUBLE PRECISION forms, the same type-specific pair DABS/ABS and
+    # DSQRT/SQRT already are).  ``INTRINSIC :: gamma, lgamma, log_gamma`` in
+    # gamma_1.f90 names them explicitly, so a program that also calls the
+    # vendor spelling linked against ``dgamma_``/``algama_``/``dlgama_``.
+    "DGAMMA":      "std::tgamma",
+    "ALGAMA":      "std::lgamma",
+    "DLGAMA":      "std::lgamma",
+    # ── The remaining F2008/F2018 numeric and bit intrinsics ───────────
+    #
+    # A name absent from this table is an unknown EXTERNAL procedure to the
+    # call classifier: it synthesises a forward declaration per call shape
+    # and emits ``F2C_ABI_PROC(name)(...)``, so the program LINKS against a
+    # symbol nothing defines (``hypot_``, ``erfc_scaled_``, ``fraction_``,
+    # ``set_exponent_``, ``norm2_``, ``bge_``), or fails to COMPILE where
+    # the synthesised arity disagrees with the call (``iall_(void*,void*,
+    # void*)`` for the one-argument form).  Which names are intrinsics and
+    # what they map to is this table's question alone (AGENTS.md rule #2),
+    # so the fix belongs here plus a runtime body where C++ has no ready
+    # helper.
+    #
+    # Result kind.  HYPOT/ACOSH/ASINH/ATANH/LOG_GAMMA/ERFC_SCALED/SCALE/
+    # FRACTION/SET_EXPONENT are the "result type and kind are those of the
+    # value operand" family (F2018 16.9), and SHIFTL/SHIFTR take I's kind —
+    # so the runtime overloads deduce the width from the VALUE OPERAND and
+    # the entry carries no ``{w}`` (the same reasoning ISHFTC/MASKL/
+    # RRSPACING above record: ``{w}`` is the FILE's default width and would
+    # wrongly widen an explicitly kinded operand).  BIT_SIZE/LEADZ/TRAILZ/
+    # POPCNT are the other half: their result is the DEFAULT integer kind,
+    # which appears nowhere in the argument, so the caller names the width
+    # via ``{w}`` exactly as NINT/LEN/EXPONENT do.
+    "HYPOT":       "std::hypot",
+    "ACOSH":       "std::acosh",
+    "ASINH":       "std::asinh",
+    "ATANH":       "std::atanh",
+    # ERFC_SCALED(X) = EXP(X*X)*ERFC(X) (F2018 16.9.74).  C++ has no
+    # ready-made helper, so the runtime owns it (intrinsics.h).
+    "ERFC_SCALED": "f2c::erfc_scaled",
+    # SCALE(X, I) = X * RADIX(X)**I; FRACTION(X) is the mantissa f of
+    # X = f * 2**e with 0.5 <= |f| < 1; SET_EXPONENT(X, I) is that mantissa
+    # re-scaled to exponent I.  All three are exactly the std::frexp/
+    # ldexp/scalbn operations, wrapped so the result keeps X's kind.
+    "SCALE":        "f2c::scale",
+    "FRACTION":     "f2c::fraction",
+    "SET_EXPONENT": "f2c::set_exponent",
+    "BIT_SIZE":     "f2c::bit_size<f2c_i{w}>",
+    "LEADZ":        "f2c::leadz<f2c_i{w}>",
+    "TRAILZ":       "f2c::trailz<f2c_i{w}>",
+    "POPCNT":       "f2c::popcnt<f2c_i{w}>",
+    # SHIFTL/SHIFTR shift I by a COUNT of any integer kind and answer I's
+    # kind, so — like ISHFTC above — the runtime keys the deduction on the
+    # value operand rather than on the file's width.
+    "SHIFTL":       "f2c::shiftl",
+    "SHIFTR":       "f2c::shiftr",
+    # BGE/BGT/BLE/BLT are the comparisons of I and J as BIT SEQUENCES
+    # (F2018 16.9.29-32) — i.e. an unsigned comparison of the same width,
+    # NOT a signed one, which is what a signal-processing corpus's
+    # ``BGE(HUGE(1_1), 128_1)`` distinguishes.
+    "BGE":          "f2c::bge",
+    "BGT":          "f2c::bgt",
+    "BLE":          "f2c::ble",
+    "BLT":          "f2c::blt",
+    # NORM2/IALL/IANY/IPARITY are ARRAY REDUCTIONS, not elementals, so
+    # neither element-wise route can serve them: ELEMENTAL_ARRAY_DIRECT and
+    # ELEMENTAL_ARRAY_IMPLIED_DO both answer ELEMENT BY ELEMENT, and a
+    # generator where the standard requires a FOLD is a wrong answer rather
+    # than an absent one.  SUM/PRODUCT/MAXVAL/VAL are the precedent here —
+    # one runtime call whose body owns the reduction, with an optional DIM
+    # reaching it positionally (the emitted ``f2c::sum(a, 1)``) — so these
+    # follow it, and the runtime supplies the rank each form needs.
+    "NORM2":        "f2c::norm2",
+    "IALL":         "f2c::iall",
+    "IANY":         "f2c::iany",
+    "IPARITY":      "f2c::iparity",
     "LGE":    "f2c::lge",
     "LGT":    "f2c::lgt",
     "LLE":    "f2c::lle",
@@ -617,6 +693,13 @@ FORTRAN_INTRINSIC_TO_C = {
     # ``arr::operator=(implied_do)``.  Registered here beside the ido
     # construct it consumes, so lowering never spells a runtime name.
     "TO_ARRAY":    "f2c::to_array",
+    # A whole-array PART REFERENCE (``a%c`` where ``a`` is an array of
+    # derived type, F2018 9.7.2) denotes an ARRAY of the component; the
+    # runtime helper that view is built with.  Registered here beside the
+    # ido construct for the same reason: lowering never spells a runtime
+    # name (see part_ref.h for the two halves of the Fortran meaning it
+    # carries — a value on the right, a section of the base on the left).
+    "PART_REF":    "f2c::part_ref",
     "VECTOR_SUBSCRIPT": "f2c::vector_subscript",
     "RAW_ARRAY_SLICE": "f2c::raw_array_slice",
     "RAW_ARRAY_SLICE_WRITE": "f2c::raw_array_slice_write",
@@ -670,6 +753,27 @@ TYPE_DIRECTED_INTRINSICS = {
              "f2c_r16": "std::sqrt",
              "f2c_c8": "f2c::csqrt", "f2c_c16": "f2c::csqrt",
              "f2c_c32": "f2c::csqrt"},
+    # The inverse (hyperbolic) trigonometrics are generic in the same way as
+    # SQRT, for the same reason and with the same trap: ``f2c_c8`` is
+    # ``struct { f2c_r4 r, i; }`` and carries an implicit conversion to
+    # ``f2c_r4`` (common.h ``operator f2c_r4()``), so a flat entry reaching
+    # ``std::asin``/``std::acosh`` on a COMPLEX argument does not fail to
+    # compile — it silently answers the REAL-part result through that
+    # conversion.  ``asin((1,2))`` must be ``(0.427079,1.119770)`` and the
+    # flat spelling gives ``asin(1) = 1.570796``.  A real operand has no key
+    # here and keeps the flat ``std::`` entry, which is correct for it.
+    "ASIN":  {"f2c_c8": "f2c::casin", "f2c_c16": "f2c::casin",
+              "f2c_c32": "f2c::casin"},
+    "ACOS":  {"f2c_c8": "f2c::cacos", "f2c_c16": "f2c::cacos",
+              "f2c_c32": "f2c::cacos"},
+    "ATAN":  {"f2c_c8": "f2c::catan", "f2c_c16": "f2c::catan",
+              "f2c_c32": "f2c::catan"},
+    "ASINH": {"f2c_c8": "f2c::casinh", "f2c_c16": "f2c::casinh",
+              "f2c_c32": "f2c::casinh"},
+    "ACOSH": {"f2c_c8": "f2c::cacosh", "f2c_c16": "f2c::cacosh",
+              "f2c_c32": "f2c::cacosh"},
+    "ATANH": {"f2c_c8": "f2c::catanh", "f2c_c16": "f2c::catanh",
+              "f2c_c32": "f2c::catanh"},
 }
 
 # The subset above whose result type is a pure function of its ARGUMENTS'

@@ -1068,6 +1068,128 @@ template<typename T, typename S,
                                  std::is_integral<S>::value, int>::type = 0>
 constexpr T maskr(T i, S) { return f2c::maskr(i); }
 
+// ── BIT_SIZE / LEADZ / TRAILZ / POPCNT — integer bit inquiries ──
+//
+// All four answer the DEFAULT integer kind (F2018 16.9.34/16.9.117/
+// 16.9.192/16.9.158), which appears nowhere in the argument, so the CALLER
+// names that width — ``f2c::leadz<f2c_i4>(i)`` — exactly as NINT/LEN/
+// EXPONENT do; the entries in intrinsics.py carry the ``{w}`` spelling.
+// The BIT WIDTH each one counts over is the ARGUMENT's, read from its own
+// type, so no width is written down here.  Measured against gfortran:
+// LEADZ(64_1)=1, LEADZ(64)=25, LEADZ(64_8)=57, TRAILZ(-108_1)=2,
+// TRAILZ(0)=BIT_SIZE, BIT_SIZE(1_1)=8, BIT_SIZE(1_8)=64, POPCNT(255)=8.
+//
+// Counting goes through the UNSIGNED type of the same width, which is what
+// makes LEADZ(-1)=TRAILZ(-1)=0 (the sign bit is set) instead of reading the
+// sign or going through a signed shift.
+template<typename R, typename T>
+inline R bit_size(T) { return static_cast<R>(sizeof(T) * 8); }
+
+template<typename R, typename T>
+inline R leadz(T x) {
+    using U = typename std::make_unsigned<T>::type;
+    constexpr int n = static_cast<int>(sizeof(T) * 8);
+    const U u = static_cast<U>(x);
+    int c = 0;
+    for (int k = n - 1; k >= 0; --k) { if ((u >> k) & U(1)) break; ++c; }
+    return static_cast<R>(c);
+}
+
+template<typename R, typename T>
+inline R trailz(T x) {
+    using U = typename std::make_unsigned<T>::type;
+    constexpr int n = static_cast<int>(sizeof(T) * 8);
+    const U u = static_cast<U>(x);
+    int c = 0;
+    for (int k = 0; k < n; ++k) { if ((u >> k) & U(1)) break; ++c; }
+    return static_cast<R>(c);
+}
+
+template<typename R, typename T>
+inline R popcnt(T x) {
+    using U = typename std::make_unsigned<T>::type;
+    constexpr int n = static_cast<int>(sizeof(T) * 8);
+    const U u = static_cast<U>(x);
+    int c = 0;
+    for (int k = 0; k < n; ++k) if ((u >> k) & U(1)) ++c;
+    return static_cast<R>(c);
+}
+
+// ── SHIFTL / SHIFTR — shift I by a COUNT of any integer kind ────
+//
+// Both keep I's kind (F2018 16.9.179/16.9.181), so — like ISHFTC above —
+// the deduction keys on the VALUE operand and the count is narrowed into
+// that width, NOT taken as common_type: SHIFTL(1_1, 3) is 8_1, an 8-bit
+// result.  Measured against gfortran: SHIFTL(1_8,3)=8, SHIFTL(1_1,3)=8,
+// SHIFTR(-8_8,1)=9223372036854775804, SHIFTR(-8_1,1)=124.
+//
+// The last two are load-bearing: SHIFTR is a LOGICAL right shift despite
+// the name — ZEROS are shifted in, not copies of the sign bit — so it is
+// the UNSIGNED shift of the same width, and spelling it ``i >> s`` on a
+// signed T answers -4 where gfortran answers 124 for the 1-byte case.
+template<typename T, typename S,
+         typename std::enable_if<std::is_integral<T>::value &&
+                                 std::is_integral<S>::value, int>::type = 0>
+constexpr T shiftl(T i, S count) {
+    using U = typename std::make_unsigned<T>::type;
+    constexpr int n = static_cast<int>(sizeof(T) * 8);
+    const long long s = static_cast<long long>(count);
+    if (s <= 0) return static_cast<T>(static_cast<U>(i));
+    if (s >= n) return 0;
+    return static_cast<T>(
+        static_cast<U>(static_cast<U>(i) << static_cast<int>(s)));
+}
+template<typename T, typename S,
+         typename std::enable_if<std::is_integral<T>::value &&
+                                 std::is_integral<S>::value, int>::type = 0>
+constexpr T shiftr(T i, S count) {
+    using U = typename std::make_unsigned<T>::type;
+    constexpr int n = static_cast<int>(sizeof(T) * 8);
+    const long long s = static_cast<long long>(count);
+    if (s <= 0) return static_cast<T>(static_cast<U>(i));
+    if (s >= n) return 0;
+    return static_cast<T>(
+        static_cast<U>(static_cast<U>(i) >> static_cast<int>(s)));
+}
+
+// ── BGE / BGT / BLE / BLT — bit-sequence comparisons ────────────
+//
+// F2018 16.9.29-32: I and J are compared as SEQUENCES OF BITS, i.e. as
+// UNSIGNED values of the width they are already declared with.  Measured
+// against gfortran: BGE(HUGE(1_1), 128_1) is FALSE (127 < 128, though the
+// second operand's bit pattern 0x80 has SIGNED value -128) and
+// BLT(-1_1, 0_1) is FALSE (0xFF > 0x00).  A signed comparison is the exact
+// opposite answer in both cases.  The result is the default LOGICAL, which
+// is the ``bool`` the LGE/LLE family already answers with.
+template<typename U, typename X>
+constexpr U as_unsigned(X x) {
+    return static_cast<U>(static_cast<typename std::make_unsigned<X>::type>(x));
+}
+template<typename A, typename B>
+constexpr bool bge(A a, B b) {
+    using U = typename std::common_type<typename std::make_unsigned<A>::type,
+                                        typename std::make_unsigned<B>::type>::type;
+    return as_unsigned<U>(a) >= as_unsigned<U>(b);
+}
+template<typename A, typename B>
+constexpr bool bgt(A a, B b) {
+    using U = typename std::common_type<typename std::make_unsigned<A>::type,
+                                        typename std::make_unsigned<B>::type>::type;
+    return as_unsigned<U>(a) > as_unsigned<U>(b);
+}
+template<typename A, typename B>
+constexpr bool ble(A a, B b) {
+    using U = typename std::common_type<typename std::make_unsigned<A>::type,
+                                        typename std::make_unsigned<B>::type>::type;
+    return as_unsigned<U>(a) <= as_unsigned<U>(b);
+}
+template<typename A, typename B>
+constexpr bool blt(A a, B b) {
+    using U = typename std::common_type<typename std::make_unsigned<A>::type,
+                                        typename std::make_unsigned<B>::type>::type;
+    return as_unsigned<U>(a) < as_unsigned<U>(b);
+}
+
 // Mixed INTEGER widths: an 8-byte value with a 4-byte count (or the reverse)
 // — the two are distinct types now, so the same deduction gap applies.
 template<typename T, typename S,
@@ -1542,6 +1664,10 @@ inline R c_associated(const void* c, const void* t) {
 // dispatch needs arr / farrs / farrs_view / fortran_array in scope.
 #include "array_dispatch.h"
 #include "array_intrinsics.h"
+// After array_dispatch.h, which makes arr / farrs / fortran_array and the
+// to_arr() trait (``_has_to_arr``) visible: the whole-array part reference
+// view is written against both.
+#include "part_ref.h"
 #include "unit_manager.h"
 #include "fortran_string.h"   // before write.h: write_list needs fstring<N>
 #include "write.h"

@@ -21,6 +21,13 @@
 
 namespace f2c {
 
+// ── The array container, named only ────────────────────────────
+// ``implied_do::to_arr()`` and ``to_array`` below both RETURN an
+// ``arr<value_type, 1>``; the full definition lives in array_v2.h and is
+// reached through fortran_descriptor.h.  Declared here so this header can
+// name the type without depending on the container's own header.
+template<typename T, int N> struct arr;
+
 // ── Trait to detect implied_do (must be before implied_do) ────
 
 template<typename T> struct is_implied_do : std::false_type {};
@@ -93,6 +100,45 @@ struct implied_do {
         }
         return _buf.data();
     }
+
+    // ── Element COUNT of the same materialization ─────────────────
+    //
+    // The rest of the runtime keys its rank-1 array intrinsics on ONE shape
+    // — ``data()`` + ``capacity()`` (``array_like_rank1`` in
+    // array_intrinsics_v2.h) — because an implied-DO in an array
+    // constructor IS an array value (F2018 R769/R771): ``SUM([(i, i=1,n)])``
+    // and ``SUM(a)`` are the same reduction over the same elements.  The
+    // generator had ``data()`` but not ``capacity()``, so every such
+    // reduction failed to compile:
+    //
+    //   error: no matching function for call to 'sum(f2c::implied_do<...>)'
+    //   note: 'const f2c::implied_do<...>' has no member named 'capacity'
+    //
+    // Same SFINAE gate as ``data()``: a NESTED expansion's leaves are the
+    // inner generator's values, so its buffer would have one entry per outer
+    // iteration — the wrong shape, and the count would be that of the wrong
+    // array.  Asking for the count materializes, exactly as ``data()`` does,
+    // because the count is not known before the walk.
+    template<typename V = value_type,
+             std::enable_if_t<!is_implied_do<std::decay_t<V>>::value, int> = 0>
+    int capacity() const {
+        data();
+        return static_cast<int>(_buf.size());
+    }
+
+    // ── The materialized ARRAY value ──────────────────────────────
+    //
+    // ``to_arr()`` is the runtime's single array-operand hook (``_has_to_arr``
+    // in array_v2.h): every ``operator=``, comparison and element-wise
+    // operator that accepts "an array" spells its operand that way.  An
+    // implied-DO inside an array constructor is exactly such an operand —
+    // ``test(1:6-i) = (/(j, j=i,5)/)`` assigns a generator to a section —
+    // so the generator must expose the hook or the assignment has no
+    // overload to bind.  Defined out of line below, once ``arr`` and
+    // ``to_array`` are complete.
+    template<typename V = value_type,
+             std::enable_if_t<!is_implied_do<std::decay_t<V>>::value, int> = 0>
+    arr<value_type, 1> to_arr() const;
 
 private:
     mutable std::vector<value_type> _buf;
@@ -190,10 +236,21 @@ template<typename T> inline constexpr bool is_implied_do_v = is_implied_do<T>::v
 // so the two agree — in particular on the direction a descending
 // ``I=5,1,-1`` walks.  Declared here because this header owns the implied-DO
 // vocabulary and is visible before ``arr`` exists.
-template<typename T, int N> struct arr;
-
 template<typename Func>
 inline arr<typename implied_do<Func>::value_type, 1>
 to_array(const implied_do<Func>& ido);
+
+// The member form of the same materialization, so a generator satisfies the
+// ``_has_to_arr`` array-operand hook every runtime assignment/comparison is
+// written against.  Out of line because ``arr`` is incomplete in the class
+// body; the body only needs the DECLARATION above, and is instantiated on
+// first use, by which time fortran_descriptor.h has defined ``to_array``.
+template<typename Func>
+template<typename V, std::enable_if_t<!is_implied_do<std::decay_t<V>>::value,
+                                      int>>
+arr<typename implied_do<Func>::value_type, 1>
+implied_do<Func>::to_arr() const {
+    return f2c::to_array(*this);
+}
 
 } // namespace f2c

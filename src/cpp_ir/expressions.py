@@ -772,12 +772,33 @@ class CppSubstringRef(CppNamedBase):
         # A substring is a SECTION, written the way Fortran writes it:
         # ``s(1:3)`` → ``s({1, 3})``.  The runtime's substr_proxy is both
         # readable and writable, so the read and write paths of an assignment
-        # spell the same thing.  An open upper bound (``s(3:)``) is the
-        # runtime's ``-1`` marker, the same convention as a full array dim.
+        # spell the same thing.
+        #
+        # An ELIDED upper bound (``s(3:)``) is NOT a value: it is the owner's
+        # own last character, and only the owner knows where that is
+        # (compile-time ``N`` for fstring<N>, a runtime value for
+        # fstring_view / fstring_dyn / fortran_char).  Resolve it through the
+        # owner's ``len()`` — the same authority, and the same spelling, the
+        # substring WRITE path already uses (``_lower_simple_substring_assign``
+        # and ``_lower_substring_assign``'s element branch both answer
+        # ``.len()`` for an elided upper bound).
+        #
+        # The bound pair cannot carry an in-band marker for "elided": every
+        # int IS a legal upper bound, so the runtime's old ``-1`` marker was
+        # indistinguishable from a bound that is -1.  ``c(:-1)`` — a
+        # zero-length substring — rendered ``c({1, -1})`` and the runtime
+        # returned the WHOLE string, and ``s(0:-1) = 'foo'`` wrote the whole
+        # string instead of nothing (gfortran.dg pr85521_1 / pr85521_2 /
+        # substr_3.f, all four alforce configs).
         if lo_s and hi_s:
             return f"{prefix}({{{lo_s}, {hi_s}}})"
         if lo_s:
-            return f"{prefix}({{{lo_s}, -1}})"
+            # ``static_cast<int>`` because the braces carry ints: len() is a
+            # size_t, and a size_t → int narrowing inside a braced-init-list
+            # is ill-formed, not merely lossy (the ABI's string lengths are
+            # int-sized by construction — the same quantity the write path
+            # passes as a bound).
+            return f"{prefix}({{{lo_s}, static_cast<int>({prefix}.len())}})"
         if hi_s:
             return f"{prefix}({{1, {hi_s}}})"
         # Single character access

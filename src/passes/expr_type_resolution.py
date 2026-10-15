@@ -449,6 +449,7 @@ class ExprTypeResolutionPass(Pass):
                 if node.cpp_type is None:
                     self._unresolved += 1
             self._note_descriptor_reach(node)
+            self._note_part_ref_of_array(node)
             # Nested expression children are walked below regardless.
         for fname in _cached_fields(type(node)):
             val = getattr(node, fname)
@@ -565,6 +566,61 @@ class ExprTypeResolutionPass(Pass):
         if not name:
             return None
         return self._symbol(name.lower())
+
+    def _note_part_ref_of_array(self, node: object) -> None:
+        """Record that *node* is a WHOLE-ARRAY part reference.
+
+        ``a%c`` where ``a`` is ``type(t), dimension(2)``: the base object is
+        an ARRAY and the component is scalar, so F2018 9.7.2 makes the
+        reference an ARRAY — of the component type, with the base's rank and
+        shape — and NOT a member of the container.  The lowering needs that
+        answer: emitting ``a.c`` is a member lookup on ``f2c::arr<t, 1>``,
+        which has no such member.
+
+        Asked of the TARGET's resolved type (``CppArrayType`` — the same
+        shape ``_map_array_type`` produces and ``_resolve_struct_name``
+        already unwraps to reach the element struct), and of the struct's own
+        declaration for the member (``_struct_member_types``, built from
+        ``ctx.struct_defs``): both are the semantic authorities for this
+        question, so no separate name-keyed test is introduced.  A subscripted
+        reference (``a%c(i)``) is NOT one — the subscript selects an element
+        first, and ``a(i)%c`` is an ordinary member access.
+
+        The flag rides on the node beside ``via_pointer`` (invariant 7: source
+        round-trip — the flag travels with the span that produced it), so a
+        consumer reading only the HIR has the answer without re-deriving it.
+        """
+        if not isinstance(node, HirMemberAccess):
+            return
+        if node.indices or node.via_pointer:
+            return                     # element selection, or through a descriptor
+        target = node.target
+        if not isinstance(target, (HirVariable, HirMemberAccess)):
+            return
+        # The base must denote the whole ARRAY.  A target carrying its own
+        # subscripts denotes an ELEMENT (``o.items(1)``), and while its
+        # member type still reads as the array, ``o.items(1)%value`` is an
+        # ordinary member access on one element — treating it as a part
+        # reference wrapped a scalar in a view that expects an array base
+        # (measured: ``part_ref(o.items(1), ...)`` on an ``inner&``, which
+        # broke a previously-green derived-type test).
+        if isinstance(target, HirMemberAccess) and target.indices:
+            return
+        struct_name = self._resolve_struct_name(target)
+        if struct_name is None:
+            return
+        t = (self._symbol_type(target.name) if isinstance(target, HirVariable)
+             else self._member_type(target))
+        t = _descriptor_element_type(t)
+        if not isinstance(t, CppArrayType) or t.is_c_array:
+            return
+        # The member must BE a component of the element type.  A type-bound
+        # procedure name is not one (it is a CALL, lowered elsewhere), and a
+        # container API name is not one either — neither is a part reference.
+        member = (node.member or "").lower()
+        if member not in self._struct_member_types.get(struct_name, {}):
+            return
+        node.part_ref_of_array = True
 
     # ── Per-kind semantic resolution ─────────────────────────────
 

@@ -481,6 +481,16 @@ def _lower_io_items(io_type: str, io_items: List[Optional[HirExpr]],
     # ── Build item expressions ──
     # READ context: implied-DO lambdas must capture by reference so that
     # values are read INTO the original array elements.
+    #
+    # I/O-LIST context: an implied-DO whose item is the bare loop variable
+    # (``(i, i=1,n)``) shares that variable with the enclosing scope here —
+    # both reference compilers leave it at the terminating value after the
+    # statement (measured: ``i = 10; write(*,*) (i, i=1,3)`` leaves i == 4,
+    # ifort 2021.4 and gfortran agree).  Outside an I/O list the counter is
+    # local to the construct instead (the same two compilers leave i == 10
+    # for every array-constructor spelling of the same implied-DO), which is
+    # what the flag tells ``expr_hir._lower_implied_do``.
+    ctx.in_io_list = True
     if io_type == "READ":
         ctx.is_read_context = True
     item_exprs = []
@@ -495,6 +505,7 @@ def _lower_io_items(io_type: str, io_items: List[Optional[HirExpr]],
                 item_exprs.append(e)
     if io_type == "READ":
         ctx.is_read_context = False
+    ctx.in_io_list = False
     return item_exprs
 
 
@@ -680,7 +691,7 @@ def _resolve_internal_file(stmt: HirIoStmt, ctx: LowerContext
     non-CHARACTER expression — the parser records any leading parenthesized
     expression in ``internal_file`` while ``stmt.unit`` carries only the bare
     array name (``WRITE(OUNT(I),900)`` → unit ``"OUNT"``).  The unit is a
-    file-unit-number, a scalar-int-expr (F2018 R1209): array element
+    file-unit-number, a scalar-int-expr (F2018 R1201/R1202): array element
     (HirArrayRef), module-array element disguised as a call (HirFunctionCall
     — the parser cannot see cross-unit module symbols), a plain integer
     variable, or any other expression.  It is empty for true CHARACTER
@@ -688,6 +699,22 @@ def _resolve_internal_file(stmt: HirIoStmt, ctx: LowerContext
     """
     # ── Internal file detection ──
     internal_file = stmt.internal_file
+    if internal_file is None and isinstance(stmt.unit, str) and stmt.unit \
+            and stmt.io_type.upper() in ("READ", "WRITE"):
+        # F2018 R1201/R1202/R1203: the io-unit of a READ/WRITE is an INTERNAL
+        # FILE exactly when it is a character variable (R1203), and the two
+        # spellings
+        # ``WRITE(u,fmt)`` and ``WRITE(UNIT=u,FMT=fmt)`` are the same
+        # statement.  The parser fills the ``internal_file`` slot with the
+        # unit EXPRESSION only for the positional spelling (a leading
+        # parenthesized expression); a bare ``UNIT=`` name arrives here as a
+        # plain string in ``stmt.unit``, whatever its type.  Whether the unit
+        # is an internal file is a TYPE question, and the symbol table is its
+        # authority — the same query the two branches below already make, so
+        # this reclassifies nothing that is not a character variable: an
+        # integer unit falls through to the external-file path unchanged.
+        if _char_kind_of(stmt.unit, ctx):
+            internal_file = stmt.unit
     internal_file_str = ""
     internal_file_lo = None
     internal_file_hi = None

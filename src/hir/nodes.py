@@ -1222,6 +1222,14 @@ class HirMemberAccess(HirExpr):
     # the symbol table together; the lowering side reads the flag instead of
     # judging the lowered expression's rendered text.
     via_pointer: bool = False
+    # True when ``target`` is an ARRAY of derived type and ``member`` is a
+    # scalar component, so the reference is a whole-array PART REFERENCE
+    # (F2018 9.7.2): ``a%c`` of ``type(t), dimension(2) :: a`` denotes the
+    # ARRAY [a(1)%c, a(2)%c], not a member of the container.  Recorded by
+    # ExprTypeResolutionPass beside ``via_pointer`` and for the same reason
+    # (invariant 7: the flag rides with the node that carries the span), so
+    # the lowering reads one answer instead of re-deriving the shape.
+    part_ref_of_array: bool = False
     # The procedure this reference calls when the member is a GENERIC
     # type-bound binding (``o%gen(x)`` with ``GENERIC :: gen => s1, s2``):
     # the specific whose dummies match the ACTUALS, selected once by

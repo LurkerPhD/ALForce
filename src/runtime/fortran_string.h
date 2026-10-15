@@ -35,19 +35,26 @@ inline int fortran_str_compare(const char* a, size_t alen,
     return 0;
 }
 
-// Convert the emitted brace notation to 1-based (lo, hi).  {lo, hi} where
-// hi == -1 means "to the end" — the emitter's spelling for an open upper
-// bound (``s(3:)`` → ``s({3, -1})``).  Shared by every string class's
-// ``operator()``, which exists once per class only because a braced-init-list
-// is not deduced (the same reason arr writes out one overload per arity).
+// Convert the emitted brace notation to 1-based (lo, hi).  EVERY value in
+// the braces is a REAL bound, including a negative one.  An ELIDED upper
+// bound is not a value and must never be spelled as one: no int is outside
+// the set of legal bounds, so no in-band marker is safe.  The emitter
+// resolves ``s(3:)`` to the owner's own ``len()`` instead (see
+// CppSubstringRef.render), and a bound below 1 therefore means exactly what
+// Fortran says — the substring is the empty one (``hi < lo``).  The old
+// ``-1 == to the end`` convention made ``c(:-1)``, a zero-length substring,
+// read as the whole string.  Shared by every string class's ``operator()``,
+// which exists once per class only because a braced-init-list is not
+// deduced (the same reason arr writes out one overload per arity).
 inline void substr_bounds(std::initializer_list<int> il, size_t cap,
                           size_t& lo, size_t& hi) {
     auto it = il.begin();
     if (il.size() == 0) { lo = 1; hi = 0; return; }          // s() → empty
     lo = (size_t)(it[0] < 1 ? 1 : it[0]);
     int h = (il.size() >= 2) ? it[1] : it[0];
-    if (h < 0) { hi = cap; }                                  // -1 → to the end
-    else { hi = (size_t)h; }   // 0 is a REAL bound: s(1:0) is empty, not one char
+    // 0 and any negative value are REAL bounds: s(1:0) and s(1:-1) are
+    // empty, not "to the end" — the cap clamp below must not revive them.
+    hi = (h < 0) ? 0 : (size_t)h;
     if (hi > cap) hi = cap;
     if (hi < lo) hi = lo - 1;                                 // empty
 }

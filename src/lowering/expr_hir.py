@@ -346,6 +346,11 @@ class LowerContext:
 
     # ── I/O context: True when lowering items within a READ statement ──
     is_read_context: bool = False
+    # ── I/O-list context: True when lowering a READ/WRITE item list ──
+    # The implied-DO counter is shared with the enclosing scope only here
+    # (``ido_ref``); everywhere else it is local to the construct.  See
+    # ``_lower_implied_do`` and ``_lower_io_items``.
+    in_io_list: bool = False
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -6520,16 +6525,18 @@ def _lower_implied_do(expr: HirImpliedDo,
 
         f2c::ido(start, end, [&](int i){ return body_expr; })
         f2c::ido(start, end, step, [&](int i){ return body_expr; })
-        f2c::ido_ref(start, end, var)            — bare variable, WRITE
-        f2c::ido_ref(start, end, step, var)      — bare variable, WRITE
+        f2c::ido_ref(start, end, var)            — bare variable, I/O list
+        f2c::ido_ref(start, end, step, var)      — bare variable, I/O list
 
     The runtime helpers (``f2c_implied_do.h``) wrap a callable or variable
     reference with ``for_each()``, which integrates with the ``f2c::write()``
     chain to stream values one by one.
 
-    Bare-variable implied-DO like ``(i, i=2,3)`` uses ``ido_ref`` so that
-    the outer loop variable is updated after the implied-DO, matching Fortran
-    semantics where the loop variable retains its last value (end + step).
+    Bare-variable implied-DO like ``(i, i=2,3)`` uses ``ido_ref`` in an I/O
+    LIST, where both reference compilers leave the counter at its terminating
+    value.  Outside an I/O list — an array constructor, where the implied-DO
+    denotes an array value — the counter is local to the construct and the
+    lambda form is used instead, which shadows it with its own parameter.
     """
     body_exprs = [lower_expr(e, ctx) for e in expr.body]
     is_bare_var = _is_implied_do_bare_var(body_exprs, expr)
@@ -6541,8 +6548,16 @@ def _lower_implied_do(expr: HirImpliedDo,
     if not (start and end and body_exprs):
         return CppLiteral(value="0")
 
-    # Bare variable + WRITE/PRINT → use ido_ref which updates outer variable
-    if is_bare_var and not ctx.is_read_context:
+    # Bare variable in an I/O list → ``ido_ref`` shares the outer variable,
+    # which is what both reference compilers do there.  Anywhere else the
+    # counter is local to the construct, so the lambda form is used: its
+    # parameter carries the variable's own name and therefore shadows it, and
+    # the body reads the parameter.  Measured on the same statement written
+    # both ways (ifort 2021.4 and gfortran agree on all four):
+    #
+    #   i = 10; n = 5; n = SUM((/(i,i=1,n)/))   →  n = 15, i = 10
+    #   i = 10; write(*,*) (i, i=1,3)           →  i = 4
+    if is_bare_var and ctx.in_io_list:
         return _lower_implied_do_ref(expr, start, end, step)
 
     lam = _implied_do_lambda(body_exprs, expr, ctx)
@@ -6976,6 +6991,50 @@ def _lower_member_access(expr: HirMemberAccess,
         # identifier (audit finding 10).  The return annotation is Optional
         # for exactly this path — the failure signal is part of the contract.
         return None
+    # ── Whole-array PART REFERENCE: ``a%c`` of an array of derived type ──
+    # F2018 9.7.2: when the base object of a part reference is an ARRAY and
+    # the component is scalar, the reference denotes an ARRAY of the
+    # component type, with the base's rank and shape — a walk over the
+    # base's elements, not a member of the container.  Emitting ``a.c`` asks
+    # C++ for a member of ``f2c::arr<t, 1>``, which has none:
+    #
+    #   error: 'f2c::array<my_type>' {aka 'struct f2c::arr<my_type, 1>'}
+    #          has no member named 'c'
+    #
+    # ExprTypeResolutionPass records the answer (``part_ref_of_array``) from
+    # the target's type and the element struct's own declaration, so this
+    # side reads one flag instead of re-deriving the shape — and the emitted
+    # view is spelled from type_mapping's runtime-name table, like every
+    # other runtime call.  The accessor is a lambda, so the derived type is
+    # never named in C++ either.
+    if getattr(expr, 'part_ref_of_array', False):
+        return CppFunctionCall(
+            name=_rn("PART_REF"),
+            args=[
+                target,
+                CppLambdaExpr(
+                    capture="&",
+                    params=["auto& _e"],
+                    body=CppMemberAccess(
+                        target=CppLiteral(value="_e"), member=expr.member),
+                    # ``auto&``, NOT ``decltype(auto)``: for an
+                    # UNPARENTHESIZED member access ``decltype`` yields the
+                    # member's DECLARED type (C++ [dcl.type.decltype]/4), so
+                    # a ``decltype(auto)`` lambda returns the component by
+                    # VALUE and the reference's left-hand side would be a
+                    # prvalue ("lvalue required as left operand of
+                    # assignment").  The returned reference IS the point of
+                    # the view: this half of the part reference is a section
+                    # of the base object, so the accessor must name the
+                    # element itself.
+                    return_type="auto&",
+                ),
+            ],
+            # A runtime construct, like f2c::ido: post-lowering passes must
+            # not hoist it into a temp whose declaration could be crossed by
+            # a preceding GOTO.
+            is_intrinsic=True,
+        )
     # Member access on array slice: o%items(1:3)%value
     # Emit f2c::ido() to iterate the slice and project the member
     if isinstance(target, CppSubstringRef) and target.is_char_array:

@@ -172,6 +172,232 @@ inline R size(const A& a, int dim = 0) {
     return dim > 0 ? (R)a.extent(dim - 1) : (R)a.capacity();
 }
 
+// ── NORM2 / IALL / IANY / IPARITY — the ARRAY REDUCTIONS ─────────
+//
+// These four FOLD ARRAY — minus the elements MASK rejects — into ONE value
+// (F2018 16.9.87 / 16.9.90 / 16.9.116 / 16.9.136).  With DIM absent (or on a
+// rank-1 array with DIM present) the result is a scalar of the ARRAY's
+// element type; reducing dimension `dim` of a rank-N array gives rank N-1.
+//
+// They are REDUCTIONS, not elementals, and that is why neither elemental
+// route can serve them: ELEMENTAL_ARRAY_DIRECT and ELEMENTAL_ARRAY_IMPLIED_DO
+// each answer ELEMENT BY ELEMENT, so routing these through either would be a
+// WRONG ANSWER rather than an absent one — a generator where the standard
+// requires a fold.  SUM/PRODUCT/MAXVAL are the precedent followed here: one
+// runtime call per form, the body owning the reduction, with DIM arriving
+// positionally as the int the lowering emits (``f2c::sum(a, 1)``).
+//
+// The argument order these overloads serve is the STANDARD's: IALL(ARRAY[,
+// DIM][, MASK]) (F2018 16.9.116), so a second argument of LOGICAL kind can
+// only be the MASK — DIM is INTEGER — and the masked forms are separate
+// overloads rather than a flag.
+//
+// NOT served: a keyword call whose WRITTEN order differs from that positional
+// order.  The lowering emits arguments in the order the source wrote them
+// (measured: ``iall(dim=1, mask=[.true.,.true.], array=[35,-74])`` becomes
+// ``f2c::iall(1, {true,true}, {35,-74})``).  That is a question about the
+// call's arguments — the authority is the intrinsic's positional order, not
+// the caller's spelling — so it is not answered by adding a reversed
+// overload here, which would be a proxy for the reordering rather than the
+// reordering.
+
+// The fold and its IDENTITY, both stated on the UNSIGNED type of the
+// element's width, because bit operations are what the standard names.  It is
+// also what makes IALL's identity ``-1`` (all bits set) instead of a signed
+// special case: IALL over an array whose MASK is everywhere false — or over a
+// zero-length array — is -1, while IANY and IPARITY are 0 (measured via
+// gfortran on iall_masked.f90, whose first two checks are exactly that).
+enum class bit_fold { all, any, parity };
+
+template<bit_fold F, typename T>
+inline T bit_fold_ident() {
+    using U = typename std::make_unsigned<T>::type;
+    return static_cast<T>(F == bit_fold::all ? static_cast<U>(~U(0))
+                                             : static_cast<U>(0));
+}
+
+template<bit_fold F, typename T>
+inline T bit_fold_apply(T acc, T v) {
+    using U = typename std::make_unsigned<T>::type;
+    const U x = static_cast<U>(acc);
+    const U y = static_cast<U>(v);
+    return static_cast<T>(F == bit_fold::all ? static_cast<U>(x & y)
+                        : F == bit_fold::any ? static_cast<U>(x | y)
+                                             : static_cast<U>(x ^ y));
+}
+
+// Every element, in array-element order (the whole-array form of any rank).
+template<bit_fold F, typename A, typename = array_like_rank1<A>>
+inline auto bit_fold_all(const A& a) {
+    using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
+    T acc = bit_fold_ident<F, T>();
+    auto* d = a.data();
+    const int n = static_cast<int>(a.capacity());
+    for (int i = 0; i < n; ++i) acc = bit_fold_apply<F>(acc, d[i]);
+    return acc;
+}
+
+// Every MASK-selected element.  MASK must be conformable with ARRAY (F2018
+// 16.9.116) — same rank and shape — so the two share one element order and
+// the mask needs no index of its own.
+template<bit_fold F, typename A, typename Am,
+         typename = array_like_rank1<A>, typename = array_like_rank1<Am>>
+inline auto bit_fold_masked(const A& a, const Am& mask) {
+    using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
+    T acc = bit_fold_ident<F, T>();
+    auto* d = a.data();
+    const int n = static_cast<int>(a.capacity());
+    for (int i = 0; i < n; ++i) if (mask.data()[i]) acc = bit_fold_apply<F>(acc, d[i]);
+    return acc;
+}
+
+// DIM on a RANK-1 array: the standard makes the result a SCALAR (16.9.116's
+// "if DIM is present and ARRAY has rank one, the result is scalar"), which is
+// why this is not the rank-N walk below.
+template<bit_fold F, typename T>
+inline T bit_fold_dim1(const arr<T, 1>& a, int) {
+    return bit_fold_all<F>(a);
+}
+template<bit_fold F, typename T, typename M>
+inline T bit_fold_dim1(const arr<T, 1>& a, int, const arr<M, 1>& mask) {
+    return bit_fold_masked<F>(a, mask);
+}
+
+// DIM on a rank-N array (N >= 2): fold along dimension `dim`, the result
+// carrying ARRAY's shape with that dimension removed.  Storage is
+// column-major with stride[d] the product of the extents below d — the same
+// flat index ``arr::operator()`` computes — so the walk is a plain odometer
+// over the RESULT's indices with the reduced dimension enumerated inside.
+//
+// The mask reaches the walk as a SELECTOR over the flat source index rather
+// than as an optional pointer.  A nullable ``const arr<M,N>*`` checked with
+// ``mask == nullptr || (*mask).data()[p]`` is NOT equivalent: dereferencing a
+// null pointer is undefined even in a guarded branch, so the compiler is
+// entitled to conclude the pointer is never null, fold the test away and
+// evaluate the dereference unconditionally — which is exactly what g++ did
+// (measured: the unmasked form SIGSEGV'd inside ``arr<f2c_l4,2>::data`` with
+// this=0x0).  Two callers that never form a null mask cannot be read that way.
+template<bit_fold F, typename T, int N, typename Sel>
+inline arr<T, N - 1> bit_fold_dim_walk(const arr<T, N>& a, int dim, Sel selected) {
+    std::array<int, N - 1> rdims{};
+    int k = 0;
+    for (int d = 0; d < N; ++d) if (d != dim - 1) rdims[k++] = a.dims()[d];
+    arr<T, N - 1> r(rdims);
+    int stride[N];
+    { int s = 1; for (int d = 0; d < N; ++d) { stride[d] = s; s *= a.dims()[d]; } }
+    const int span = a.dims()[dim - 1];
+    const int step = stride[dim - 1];
+    std::array<int, N - 1> ridx{};
+    const int rn = static_cast<int>(r.capacity());
+    for (int q = 0; q < rn; ++q) {
+        int base = 0, kk = 0;
+        for (int d = 0; d < N; ++d) {
+            if (d == dim - 1) continue;
+            base += ridx[kk++] * stride[d];
+        }
+        T acc = bit_fold_ident<F, T>();
+        for (int j = 0; j < span; ++j) {
+            const int p = base + j * step;
+            if (selected(p)) acc = bit_fold_apply<F>(acc, a.data()[p]);
+        }
+        r.data()[q] = acc;
+        for (int d = 0; d < N - 1; ++d) { if (++ridx[d] < rdims[d]) break; ridx[d] = 0; }
+    }
+    return r;
+}
+
+template<bit_fold F, typename T, int N>
+inline arr<T, N - 1> bit_fold_dimN(const arr<T, N>& a, int dim) {
+    return bit_fold_dim_walk<F>(a, dim, [](int) { return true; });
+}
+
+template<bit_fold F, typename T, int N, typename M>
+inline arr<T, N - 1> bit_fold_dimN(const arr<T, N>& a, int dim,
+                                   const arr<M, N>& mask) {
+    const M* const md = mask.data();
+    return bit_fold_dim_walk<F>(a, dim,
+                                [md](int p) { return static_cast<bool>(md[p]); });
+}
+
+// The three public names, five forms each.  IALL/IANY/IPARITY differ only in
+// the fold, so every form delegates to the one implementation above.
+#define F2C_BIT_REDUCTION(NAME, FOLD)                                         \
+    template<typename A, typename = array_like_rank1<A>>                      \
+    inline auto NAME(const A& a) { return bit_fold_all<FOLD>(a); }            \
+    template<typename A, typename Am,                                         \
+             typename = array_like_rank1<A>, typename = array_like_rank1<Am>> \
+    inline auto NAME(const A& a, const Am& mask)                              \
+        { return bit_fold_masked<FOLD>(a, mask); }                            \
+    template<typename T>                                                      \
+    inline T NAME(const arr<T, 1>& a, int dim)                                \
+        { return bit_fold_dim1<FOLD>(a, dim); }                               \
+    template<typename T, typename M>                                          \
+    inline T NAME(const arr<T, 1>& a, int dim, const arr<M, 1>& mask)         \
+        { return bit_fold_dim1<FOLD>(a, dim, mask); }                         \
+    template<typename T, int N,                                               \
+             typename std::enable_if<(N >= 2), int>::type = 0>                \
+    inline arr<T, N - 1> NAME(const arr<T, N>& a, int dim)                    \
+        { return bit_fold_dimN<FOLD>(a, dim); }                               \
+    template<typename T, int N, typename M,                                   \
+             typename std::enable_if<(N >= 2), int>::type = 0>                \
+    inline arr<T, N - 1> NAME(const arr<T, N>& a, int dim, const arr<M, N>& m)\
+        { return bit_fold_dimN<FOLD>(a, dim, m); }
+
+F2C_BIT_REDUCTION(iall,    bit_fold::all)
+F2C_BIT_REDUCTION(iany,    bit_fold::any)
+F2C_BIT_REDUCTION(iparity, bit_fold::parity)
+#undef F2C_BIT_REDUCTION
+
+// The ARRAY CONSTRUCTOR form.  ``[35, -74]`` is a rank-1 array VALUE in
+// Fortran (F2018 7.8), and the lowering passes it through as the braced list
+// it is, so ``IALL([35,-74])`` reaches the runtime as ``f2c::iall({35,-74})``
+// — which no template above can deduce an argument from.  RESHAPE's
+// initializer_list overloads are the precedent: materialise the 1-D array the
+// constructor denotes, then take the ordinary path.
+#define F2C_BIT_REDUCTION_LIST(NAME, FOLD)                                    \
+    template<typename T>                                                      \
+    inline T NAME(std::initializer_list<T> a)                                 \
+        { arr<T, 1> v(a); return bit_fold_all<FOLD>(v); }                     \
+    template<typename T>                                                      \
+    inline T NAME(std::initializer_list<T> a, int dim)                        \
+        { arr<T, 1> v(a); return bit_fold_dim1<FOLD>(v, dim); }
+
+F2C_BIT_REDUCTION_LIST(iall,    bit_fold::all)
+F2C_BIT_REDUCTION_LIST(iany,    bit_fold::any)
+F2C_BIT_REDUCTION_LIST(iparity, bit_fold::parity)
+#undef F2C_BIT_REDUCTION_LIST
+
+// ── NORM2(ARRAY) — Euclidean norm of an array ───────────────────
+// F2018 16.9.136: SQRT(SUM(ARRAY**2)), but "computed without unnecessary
+// overflow or underflow" — a naive sum of squares overflows to INF for an
+// array whose entries are merely large, so the scale factor below is the
+// standard's requirement and not an optimisation.  The accumulation stays at
+// the ARRAY's element type: gfortran answers 3.1622776985168457E+00 for ten
+// 1.0 real(4) values and 3.1622776601683795E+00 for real(8), so the two
+// widths really are different computations and one shared double body would
+// print the wrong answer for the narrow one.
+template<typename A, typename = array_like_rank1<A>>
+inline auto norm2(const A& a) {
+    using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
+    auto* d = a.data();
+    const int n = static_cast<int>(a.capacity());
+    T scale = T(0);
+    for (int i = 0; i < n; ++i) { const T v = std::abs(d[i]); if (v > scale) scale = v; }
+    if (scale == T(0)) return T(0);
+    T s = T(0);
+    for (int i = 0; i < n; ++i) { const T q = d[i] / scale; s += q * q; }
+    return static_cast<T>(scale * std::sqrt(s));
+}
+
+// NORM2's ARRAY CONSTRUCTOR form, for the same reason as the three above:
+// ``NORM2([1.0, 2.0, 3.0])`` reaches the runtime as ``f2c::norm2({1.0f,
+// 2.0f, 3.0f})``.
+template<typename T>
+inline T norm2(std::initializer_list<T> a) {
+    arr<T, 1> v(a);
+    return norm2(v);
+}
+
 // ── DOT_PRODUCT ─────────────────────────────────────────────────
 template<typename A, typename B, typename = array_like_rank1<A>,
          typename = array_like_rank1<B>>

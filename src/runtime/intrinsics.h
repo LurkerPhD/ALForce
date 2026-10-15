@@ -221,6 +221,59 @@ inline f2c_r8 rrspacing(f2c_r8 x) {
     return std::ldexp(std::fabs(x), std::numeric_limits<f2c_r8>::digits - e);
 }
 
+// ── ERFC_SCALED / SCALE / FRACTION / SET_EXPONENT ──────────────
+//
+// The remaining "result type and kind are the value operand's" real
+// intrinsics (F2018 16.9).  Each is a thin wrapper over the C standard
+// library operation that IS the Fortran definition, overloaded on the two
+// real widths — the same shape as RRSPACING above, and for the same reason:
+// the result kind is X's, so no ``{w}`` may appear in the table entry.
+//
+// ERFC_SCALED(X) = EXP(X*X)*ERFC(X) (16.9.74).  C has no helper for it, and
+// the product must be evaluated at X's OWN width: gfortran answers
+// 2.6650938E-01 for real(4) 1.9 and 2.6650937366167265E-01 for real(8), so
+// the two widths are genuinely different computations and one shared double
+// body would be a wrong answer for the narrow one.
+//
+// SCALE(X, I) = X*RADIX(X)**I (16.9.172) is std::scalbn exactly: RADIX is 2,
+// and scalbn's power-of-two scaling is exact, with the same behaviour at
+// the exponent-field ends (measured: SCALE(0.5, 1) = 1.0, and
+// SCALE(FRACTION(a), EXPONENT(a)) == a for every non-zero a).
+//
+// FRACTION(X) is the f of X = f*2**e with 0.5 <= |f| < 1 (16.9.79), which is
+// std::frexp's return value — INCLUDING its sign, which is why
+// FRACTION(-2.0) = -0.5 and FRACTION(-0.0) = -0.0 (so
+// SIGN(1.0, FRACTION(-0.0)) is -1, a gfortran-measured case a magnitude-only
+// implementation fails).
+//
+// SET_EXPONENT(X, I) = X*RADIX(X)**(I-EXPONENT(X)) (16.9.176) is that same
+// mantissa re-scaled to exponent I: ldexp(frexp(X), I) (measured:
+// SET_EXPONENT(0.1875, 2) = 3.0, EXPONENT(0.1875) = -2).
+inline f2c_r4 erfc_scaled(f2c_r4 x) {
+    return static_cast<f2c_r4>(std::exp(x * x) * std::erfc(x));
+}
+inline f2c_r8 erfc_scaled(f2c_r8 x) {
+    return std::exp(x * x) * std::erfc(x);
+}
+inline f2c_r4 fraction(f2c_r4 x) {
+    int e = 0;
+    return std::frexp(x, &e);
+}
+inline f2c_r8 fraction(f2c_r8 x) {
+    int e = 0;
+    return std::frexp(x, &e);
+}
+template<typename X, typename I>
+inline X scale(X x, I i) {
+    return std::scalbn(x, static_cast<int>(i));
+}
+template<typename X, typename I>
+inline X set_exponent(X x, I i) {
+    int e = 0;
+    const X f = std::frexp(x, &e);
+    return std::ldexp(f, static_cast<int>(i));
+}
+
 // ── ABS(x) — absolute value ────────────────────────────────────
 
 inline f2c_r4    abs_real   (f2c_r4 a)    { return std::fabs(a); }
@@ -629,6 +682,80 @@ inline f2c_c8 csqrt(f2c_c8 z) {
 inline f2c_c16 csqrt(f2c_c16 z) {
     std::complex<f2c_r8> cz(z.r, z.i);
     auto r = std::sqrt(cz);
+    return {r.real(), r.imag()};
+}
+
+// ── Complex inverse (hyperbolic) trigonometrics ────────────────
+//
+// ASIN/ACOS/ATAN/ASINH/ACOSH/ATANH are generic over their argument, so a
+// COMPLEX argument takes the complex branch of the standard's definition.
+// These wrap std::complex exactly as ccos/cexp/csqrt above do, and the
+// type-directed table routes a complex operand here.
+//
+// They are not decoration: ``f2c_c8`` is ``struct { f2c_r4 r, i; }`` and
+// converts IMPLICITLY to ``f2c_r4`` (common.h ``operator f2c_r4()``), so the
+// flat ``std::asin``/``std::acosh`` entry on a complex argument does NOT
+// fail to compile — it silently answers the REAL-part result through that
+// conversion.  ASIN((1,2)) is (0.427079,1.119770); the flat spelling gives
+// ASIN(1) = 1.570796.
+inline f2c_c8 casin(const f2c_c8& z) {
+    std::complex<f2c_r4> cz(z.r, z.i);
+    auto r = std::asin(cz);
+    return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
+}
+inline f2c_c16 casin(const f2c_c16& z) {
+    std::complex<f2c_r8> cz(z.r, z.i);
+    auto r = std::asin(cz);
+    return {r.real(), r.imag()};
+}
+inline f2c_c8 cacos(const f2c_c8& z) {
+    std::complex<f2c_r4> cz(z.r, z.i);
+    auto r = std::acos(cz);
+    return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
+}
+inline f2c_c16 cacos(const f2c_c16& z) {
+    std::complex<f2c_r8> cz(z.r, z.i);
+    auto r = std::acos(cz);
+    return {r.real(), r.imag()};
+}
+inline f2c_c8 catan(const f2c_c8& z) {
+    std::complex<f2c_r4> cz(z.r, z.i);
+    auto r = std::atan(cz);
+    return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
+}
+inline f2c_c16 catan(const f2c_c16& z) {
+    std::complex<f2c_r8> cz(z.r, z.i);
+    auto r = std::atan(cz);
+    return {r.real(), r.imag()};
+}
+inline f2c_c8 casinh(const f2c_c8& z) {
+    std::complex<f2c_r4> cz(z.r, z.i);
+    auto r = std::asinh(cz);
+    return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
+}
+inline f2c_c16 casinh(const f2c_c16& z) {
+    std::complex<f2c_r8> cz(z.r, z.i);
+    auto r = std::asinh(cz);
+    return {r.real(), r.imag()};
+}
+inline f2c_c8 cacosh(const f2c_c8& z) {
+    std::complex<f2c_r4> cz(z.r, z.i);
+    auto r = std::acosh(cz);
+    return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
+}
+inline f2c_c16 cacosh(const f2c_c16& z) {
+    std::complex<f2c_r8> cz(z.r, z.i);
+    auto r = std::acosh(cz);
+    return {r.real(), r.imag()};
+}
+inline f2c_c8 catanh(const f2c_c8& z) {
+    std::complex<f2c_r4> cz(z.r, z.i);
+    auto r = std::atanh(cz);
+    return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
+}
+inline f2c_c16 catanh(const f2c_c16& z) {
+    std::complex<f2c_r8> cz(z.r, z.i);
+    auto r = std::atanh(cz);
     return {r.real(), r.imag()};
 }
 

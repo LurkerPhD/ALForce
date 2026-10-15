@@ -1956,11 +1956,20 @@ class FortranASTToHIRPass(Pass):
             bind_c_result = {
                 k.lower(): v
                 for k, v in (node.get("bind_c_result", {}) or {}).items()}
+            # The interface procedure's dummy list, in dummy-argument order:
+            # each entry is ``[name, [attrs...]]`` (the AST serializes the
+            # parser's tuples as lists), kept as ``(name, tuple(attrs))``.
+            proc_params = {
+                k.lower(): [(str(e[0]).lower(), tuple(str(a).upper()
+                                                      for a in (e[1] or ())))
+                            for e in (v or [])]
+                for k, v in (node.get("proc_params", {}) or {}).items()}
             return HirInterfaceBlock(name=name, procedures=procs,
                                      bind_c_names=bind_c,
                                      bind_c_params=bind_c_params,
                                      bind_c_result=bind_c_result,
-                                     proc_return_types=proc_ret, label=label)
+                                     proc_return_types=proc_ret,
+                                     proc_params=proc_params, label=label)
         return None
 
     def _convert_stmt(self, node: dict) -> Optional[HirStmt]:

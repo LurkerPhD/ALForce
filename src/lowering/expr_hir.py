@@ -294,6 +294,12 @@ class LowerContext:
     # ── Pre-computed callee metadata (from CalleeSignaturePass) ──
     callee_signatures: Dict[str, Any] = field(default_factory=dict)
     subroutine_entry_names: Set[str] = field(default_factory=set)
+    # interface procedure name → [is_descriptor] per dummy, in dummy-argument
+    # order (SymbolCollectorPass, ``hir.iface_dummies``).  Read for a call
+    # whose callee is a ``PROCEDURE(iface) :: name`` dummy: the interface's
+    # dummy declarations are then the callee's, and the descriptor decision
+    # is theirs.
+    iface_descriptor_dummies: Dict[str, list] = field(default_factory=dict)
 
     # ── Module rename map (USE rename: local → original) ──
     file_id: str = ""  # current unit's file_id for rename map lookup
@@ -4365,7 +4371,7 @@ def _collect_call_arg_exprs(name: str, raw_args: list,
             from src.lowering.call_hir import _callee_param_is_descriptor
             args_with_len.append(descriptor_arg_object(
                 arg_expr,
-                _callee_param_is_descriptor(callee_params, i)))
+                _callee_param_is_descriptor(callee_params, i, ctx, name)))
         elif abi == "char_star" and _is_variable_substring_actual(ea, ctx):
             # A CHARACTER substring actual (``path(i:i)``).  A substring is a
             # contiguous region of its PARENT's storage and a definable actual

@@ -275,6 +275,13 @@ SOFT_KEYWORDS = {
     "REC", "FILE", "STATUS", "ACCESS", "FORM", "RECL", "BLANK",
     "POSITION", "ACTION", "DELIM", "PAD", "ADVANCE", "NML",
     "CASE",
+    # ABSTRACT prefixes a KEYWORD (``ABSTRACT INTERFACE``, R1506).  Without
+    # it here the stepwise soft-keyword merge swallowed the following
+    # keyword and the statement lexed as ONE identifier
+    # (``abstractinterface``), so the block was never recognized and its
+    # dummy declarations fell into the enclosing scope (see the parser's
+    # ABSTRACT INTERFACE arm).
+    "ABSTRACT",
 }
 
 

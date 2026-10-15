@@ -83,7 +83,8 @@ class SymbolCollectorPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"hir_units"}
-    produces: Set[str] = {"global_symbols", "_cray_pointer_map"}
+    produces: Set[str] = {"global_symbols", "_cray_pointer_map",
+                          "iface_descriptor_dummies"}
 
     def __init__(self) -> None:
         # The table every helper below reads.  Declared, not initialised: it
@@ -186,6 +187,14 @@ class SymbolCollectorPass(Pass):
 
         # Write back to context
         ctx._cray_pointer_map = dict(self._cray_pointer_map)
+        # The interface procedures' DUMMY declarations (position order), the
+        # callee-side half of a ``PROCEDURE(iface) :: name`` call's argument
+        # association.  Collected here, beside the symbols those dummies are
+        # declared with — the traversal itself lives in ``hir.iface_dummies``
+        # so every consumer reads one walk (AGENTS.md §8).
+        from src.hir.iface_dummies import interface_descriptor_dummies
+        ctx.iface_descriptor_dummies = interface_descriptor_dummies(
+            ctx.hir_units)
 
         return PassResult.success(input_data, diagnostics=self._dc)
 
@@ -732,11 +741,28 @@ class SymbolCollectorPass(Pass):
             # dummy an implicit-REAL type off the letter of its name
             # (``select`` → S → REAL), which is the very bug that made a
             # LOGICAL result be read out of XMM0 (sgees.f:412).
+            #
+            # The interface NAME is recorded, though: it is the declared fact
+            # that keys the interface's dummy declarations, and a call
+            # THROUGH this dummy reads what its dummies declare from them
+            # (``hir.iface_dummies``).  Stated once here, in the declaration's
+            # own attribute list.
+            iface_name = ""
+            for attr in (stmt.attributes or []):
+                _a = str(attr).strip()
+                if _a.upper().startswith("PROCEDURE(") and _a.endswith(")"):
+                    iface_name = _a[len("PROCEDURE("):-1].strip().lower()
+                    break
             for sym in stmt.variables:
                 vname = sym.name.lower()
                 if vname:
-                    self._add_or_update_symbol(vname, is_dummy=vname in dummy_names,
-                                               used_as_function=True)
+                    self._add_or_update_symbol(
+                        vname, is_dummy=vname in dummy_names,
+                        used_as_function=True)
+                    if iface_name:
+                        _sym = self._symbols.get(vname)
+                        if _sym is not None:
+                            _sym.proc_interface = iface_name
             return
 
         if var_type == "SAVE":

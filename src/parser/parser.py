@@ -2184,6 +2184,13 @@ class FortranParser(_ExprMixin):
             return None, None
         proc_name = self.advance().value
         iface.procedures.append(proc_name)
+        # The DUMMY-ARGUMENT list, in the order the head writes it — the
+        # position order every later reader indexes by.  Recorded here (not
+        # by the body scan, which sees the declarations in written order and
+        # may omit or reorder them) so ``proc_params`` keeps the interface's
+        # own dummy order.
+        iface.proc_params[proc_name.lower()] = [
+            (n, ()) for n in self._parse_interface_dummy_names()]
         # BIND(C, NAME='sym') — the C linker symbol (UNIX_TIME.f03
         # declares ``FUNCTION C_TIME(TLOC) BIND(C, NAME='time')``).  A
         # ``RESULT(name)`` between the parameter list and BIND(C) is captured
@@ -2355,7 +2362,146 @@ class FortranParser(_ExprMixin):
                 if use is not None and use.module_name:
                     iface.uses.add(use.module_name.lower())
                 continue
+            # A dummy's own declaration in an interface body (F2018 15.4.3)
+            # is the procedure's statement of that dummy's attributes —
+            # ``type(json_value),pointer,intent(in) :: p``.  Recorded against
+            # the head's dummy order (see ``proc_params``); a declaration
+            # naming anything else (a local, or the FUNCTION's result) only
+            # matches no head name and is ignored.
+            dummy_decl = self._parse_interface_dummy_decl()
+            if dummy_decl is not None:
+                self._record_interface_dummy_attrs(
+                    iface, proc_name, dummy_decl[0], dummy_decl[1])
+                continue
             self.skip_to_eol()
+
+    def _parse_interface_dummy_names(self) -> List[str]:
+        """Consume an interface procedure head's ``(a, b, ...)`` dummy list.
+
+        The head's parenthesized list IS the dummy-argument list, in
+        position order (F2018 R1521), and that order is what a call site
+        indexes by — so it is captured here rather than recovered from the
+        body declarations, whose order and completeness the standard does not
+        fix.  Consumes exactly the one parenthesized group; returns the
+        lowercased names (``[]`` when the head has no list).
+        """
+        if not self.match(TokenKind.DELIMITER, "("):
+            return []
+        self.advance()  # (
+        names: List[str] = []
+        depth = 1
+        while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
+            tok = self.peek()
+            if tok.kind == TokenKind.DELIMITER and tok.value == "(":
+                depth += 1
+            elif tok.kind == TokenKind.DELIMITER and tok.value == ")":
+                depth -= 1
+                if depth == 0:
+                    self.advance()  # )
+                    break
+            elif depth == 1 and tok.kind in (TokenKind.IDENTIFIER,
+                                            TokenKind.KEYWORD):
+                # A dummy name, e.g. ``p`` or a KEYWORD-lexed name such as
+                # ``data``; a bare ``*`` (alternate-return) is a DELIMITER
+                # and contributes no name.
+                names.append(tok.value.lower())
+            self.advance()
+        return names
+
+    def _parse_interface_dummy_decl(self
+                                    ) -> Optional[Tuple[List[str], List[str]]]:
+        """Parse one interface body declaration line's names and attributes.
+
+        Matches ``[type-spec] [, attr]... :: name[, name]...`` — the form an
+        interface body declares its dummies in.  Returns
+        ``(lowercased names, uppercased attribute words)`` or ``None`` when
+        the line is not a type declaration (``IMPLICIT NONE``, ``USE``, a
+        comment line, ...).  Type-spec selectors (``(KIND)``, ``*N``) and
+        attribute arguments (``INTENT(IN)``) are consumed but not reported:
+        only the attribute WORDS are, since a dummy's ABI object is decided
+        by what the dummy declares about itself (POINTER / ALLOCATABLE).
+
+        Consumes the whole line (like ``_parse_interface_bind_c_decl``), so
+        the caller's own ``skip_to_eol`` is a no-op after a match.
+        """
+        toks: List[Any] = []
+        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            toks.append(self.peek())
+            self.advance()
+        if not toks:
+            return None
+        first = toks[0]
+        if first.kind != TokenKind.KEYWORD \
+                or first.value.upper() not in _TYPE_KEYWORDS:
+            return None
+        i = 1
+        # type-spec selector: (KIND) / (LEN=*) ...  or *N
+        if i < len(toks) and toks[i].kind == TokenKind.DELIMITER \
+                and toks[i].value == "(":
+            depth = 0
+            while i < len(toks):
+                if toks[i].kind == TokenKind.DELIMITER and toks[i].value == "(":
+                    depth += 1
+                elif toks[i].kind == TokenKind.DELIMITER and toks[i].value == ")":
+                    depth -= 1
+                    if depth == 0:
+                        i += 1
+                        break
+                i += 1
+        elif i < len(toks) and toks[i].value == "*":
+            i += 1
+            if i < len(toks) and toks[i].kind == TokenKind.INTEGER_LIT:
+                i += 1
+        attrs: List[str] = []
+        while i < len(toks):
+            t = toks[i]
+            if t.kind == TokenKind.DELIMITER and t.value == ":" \
+                    and i + 1 < len(toks) \
+                    and toks[i + 1].kind == TokenKind.DELIMITER \
+                    and toks[i + 1].value == ":":
+                i += 2
+                break
+            if t.kind == TokenKind.DELIMITER and t.value == "(":
+                # An attribute's own argument list — INTENT(IN), DIMENSION(3).
+                depth = 0
+                while i < len(toks):
+                    if toks[i].kind == TokenKind.DELIMITER \
+                            and toks[i].value == "(":
+                        depth += 1
+                    elif toks[i].kind == TokenKind.DELIMITER \
+                            and toks[i].value == ")":
+                        depth -= 1
+                        if depth == 0:
+                            i += 1
+                            break
+                    i += 1
+                continue
+            if t.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                attrs.append(t.value.upper())
+            i += 1
+        names = [t.value.lower() for t in toks[i:]
+                 if t.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)]
+        if not names:
+            return None
+        return names, attrs
+
+    @staticmethod
+    def _record_interface_dummy_attrs(iface: "InterfaceBlock", proc_name: str,
+                                      names: List[str],
+                                      attrs: List[str]) -> None:
+        """Merge a body declaration's attributes onto the head's dummy list.
+
+        Only names the head already declared as dummies are updated, so the
+        FUNCTION's result variable and any body-local declaration leave
+        ``proc_params`` untouched; the head's order is preserved.
+        """
+        entry = (iface.proc_params or {}).get(proc_name.lower())
+        if entry is None:
+            return
+        for idx, (dname, dattrs) in enumerate(entry):
+            if dname in names:
+                entry[idx] = (dname, tuple(dict.fromkeys(
+                    list(dattrs) + list(attrs))))
 
     def _parse_interface_bind_c_decl(self) -> Optional[Tuple[str, str, bool]]:
         """Parse one BIND(C) interface body declaration line.
@@ -2838,6 +2984,21 @@ class FortranParser(_ExprMixin):
             return None
 
         value = tok.value.upper() if tok.kind == TokenKind.KEYWORD else ""
+
+        # ``ABSTRACT INTERFACE`` (F2018 R1506): the ABSTRACT prefix does not
+        # change what the block IS, so it is consumed and the same
+        # ``parse_interface`` parses the body.  Unrecognised, the line was
+        # taken for an identifier statement and the interface procedure's
+        # dummy DECLARATIONS were parsed into the enclosing unit's own scope
+        # — the interface's dummy attributes were lost, which is exactly what
+        # an ABI decision keyed on the callee's declaration needs
+        # (``PROCEDURE(iface) :: f`` calls: see the parser's proc_params).
+        if tok.kind == TokenKind.IDENTIFIER and tok.value.upper() == "ABSTRACT" \
+                and self.pos + 1 < len(self.tokens) \
+                and self.tokens[self.pos + 1].kind == TokenKind.KEYWORD \
+                and self.tokens[self.pos + 1].value.upper() == "INTERFACE":
+            self.advance()  # ABSTRACT
+            return self.parse_interface()
 
         # Assignments: handle both IDENTIFIER and KEYWORD-as-identifier (e.g., FMT, UNIT, STAT)
         if tok.kind == TokenKind.IDENTIFIER:

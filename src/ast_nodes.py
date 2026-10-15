@@ -947,6 +947,16 @@ class InterfaceBlock(ASTNode):
     # (BANDIT_MODULE / LINK0_Interface build-break) and the conversion keeps
     # the module's variables visible.
     uses: set = field(default_factory=set)  # set of lowercase module names
+    # proc_name → the interface procedure's DUMMY declarations, in the
+    # dummy-argument ORDER the head writes them: a list of
+    # ``(dummy_name_lower, attributes)`` with *attributes* the declared
+    # attribute words (``("POINTER", "INTENT")``).  An interface body is a
+    # procedure's DECLARATION (F2018 15.4.3), so this is where its dummies'
+    # attributes are written down — the only statement of them when the
+    # procedure is reached through a ``PROCEDURE(iface) :: name`` dummy,
+    # which is why an ABI decision keyed on the callee's own declaration
+    # reads it (``hir.iface_dummies``).
+    proc_params: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.INTERFACE

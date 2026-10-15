@@ -184,7 +184,9 @@ def _call_arg_is_bare_c_array(ea: Optional[HirExpr], ctx: LowerContext) -> bool:
     return external_module_var_is_bare_array(ea.name.lower(), ctx)
 
 
-def _callee_param_is_descriptor(callee_params: List[HirParam], i: int) -> bool:
+def _callee_param_is_descriptor(callee_params: List[HirParam], i: int,
+                                ctx: Optional[Any] = None,
+                                callee_name: str = "") -> bool:
     """True when the callee declares argument *i* as a scalar descriptor dummy
     — a scalar POINTER/ALLOCATABLE or a deferred-length CHARACTER.
 
@@ -197,19 +199,56 @@ def _callee_param_is_descriptor(callee_params: List[HirParam], i: int) -> bool:
     the classifier used to produce the ``descriptor`` ABI class, so the class
     and the wrapper cannot disagree about what a descriptor is.
 
-    An UNKNOWN callee (no signature — an external library routine, or an
-    implicit interface) answers False.  Its dummy carries no ALLOCATABLE or
-    POINTER attribute to read, so the plain association applies and the
-    TARGET is the object it receives; assuming the descriptor instead would
-    hand an EXTERNAL callee its pointer bytes as the value.  Measured, not
-    assumed: gfortran's ``-fdump-tree-original`` emits ``plainx (x, &r)`` —
-    the target — for ``CALL PLAINX(X, R)`` on ``integer, allocatable :: x``
-    declared ``EXTERNAL PLAINX``.
+    A callee that is itself a PROCEDURE dummy (``PROCEDURE(iface) :: name``
+    written at the call) has no ``callee_signatures`` entry of its own — its
+    name is unit-local and no unit defines it — so its list is empty here.
+    The dummies that call associates with are then the INTERFACE's, whose
+    declaration is the interface body (F2018 15.4.3), and the interface's
+    dummy attributes are read from ``iface_descriptor_dummies``, keyed by the
+    interface name the dummy's own declaration carries (``sym.proc_interface``
+    — the HIR attribute ``PROCEDURE(iface)``).  Without this the callee's
+    declaration was unreadable, the answer fell to "not a descriptor", and the
+    callee — which binds its own pointer dummy as a descriptor — read the
+    pointee as a struct (json-fortran's ``json_traverse`` callback hop).
+
+    An UNKNOWN callee (no signature AND no procedure-dummy declaration — an
+    external library routine, or an implicit interface) answers False.  Its
+    dummy carries no ALLOCATABLE or POINTER attribute to read, so the plain
+    association applies and the TARGET is the object it receives; assuming
+    the descriptor instead would hand an EXTERNAL callee its pointer bytes as
+    the value.  Measured, not assumed: gfortran's ``-fdump-tree-original``
+    emits ``plainx (x, &r)`` — the target — for ``CALL PLAINX(X, R)`` on
+    ``integer, allocatable :: x`` declared ``EXTERNAL PLAINX``.
     """
     from src.cpp_ir.cpp_types import is_scalar_descriptor_type
     if callee_params and i < len(callee_params):
         return is_scalar_descriptor_type(callee_params[i].cpp_type)
+    if ctx is not None and callee_name:
+        flags = _proc_dummy_interface_descriptors(callee_name, ctx)
+        if flags is not None and i < len(flags):
+            return flags[i]
     return False
+
+
+def _proc_dummy_interface_descriptors(callee_name: str,
+                                      ctx: LowerContext) -> Optional[List[bool]]:
+    """The descriptor flags of a PROCEDURE dummy callee's interface, or None.
+
+    ``None`` means the callee is not a procedure dummy of a unit whose
+    interface this conversion recorded — the caller then falls back to
+    "unknown callee".  The interface NAME comes from the dummy's own
+    declaration (``HirSymbol.proc_interface``, recorded by SymbolCollectorPass
+    from the ``PROCEDURE(iface)`` attribute), so this is the same name → fact
+    resolution every other consumer uses, never a re-scan of the HIR.
+    """
+    gs = getattr(ctx, 'global_symbols', None)
+    if gs is None:
+        return None
+    sym = gs.lookup(callee_name)
+    iface = getattr(sym, 'proc_interface', '') if sym is not None else ''
+    if not iface:
+        return None
+    return (getattr(ctx, 'iface_descriptor_dummies', None) or {}).get(iface)
 
 
 def _callee_param_is_char(callee_params: List[HirParam], i: int,
@@ -310,7 +349,7 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
         # signature ``abi.call_lowering.descriptor_arg_object`` is told
         # about.  Only consulted for the ``descriptor`` ABI class.
         callee_dummy_is_descriptor = _callee_param_is_descriptor(
-            callee_params, i)
+            callee_params, i, ctx, stmt.name.lower())
         # INTENT(IN) dummies are restored by the ABI deref block as const T&
         # aliases; forwarding one through the void* ABI needs the
         # const-safe f2c_arg adapter (see wrap_call_arg is_const_lvalue).

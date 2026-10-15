@@ -139,6 +139,15 @@ class HirSymbol:
     # ── Statement function ──
     is_stmt_func: bool = False           # F(X) = ... statement function
     stmt_func_params: List[str] = field(default_factory=list)  # dummy arg names
+    # ── Procedure dummy ──
+    # The interface a ``PROCEDURE(iface) :: name`` dummy is declared with
+    # (F2018 R1512), lowercased; empty for every other symbol.  The dummy's
+    # own declaration states it, and it is the KEY to that interface's dummy
+    # declarations, which is where a call THROUGH this dummy reads what its
+    # dummies declare (``hir.iface_dummies``).  Recorded on the symbol rather
+    # than re-scanned from HIR at the call site: name → attribute is the
+    # symbol table's question (AGENTS.md §8).
+    proc_interface: str = ""
     # ── Elemental ──
     is_elemental: bool = False           # ELEMENTAL function
     # ── Initial value ──
@@ -471,6 +480,15 @@ class HirInterfaceBlock(HirStmt):
     # dummy's result type through this — the prefix is the only place it is
     # written down.
     proc_return_types: Dict[str, str] = field(default_factory=dict)
+    # proc → the interface procedure's DUMMY declarations in dummy-argument
+    # order: ``[(dummy_name_lower, (attr, ...)), ...]`` with *attr* the
+    # attribute words the body declared (``("POINTER", "INTENT")``).  An
+    # interface body IS the procedure's declaration (F2018 15.4.3), so this
+    # is the only statement of its dummies' attributes when the procedure is
+    # reached through a ``PROCEDURE(iface) :: name`` dummy — the fact an ABI
+    # decision keyed on the callee's declaration reads
+    # (``hir.iface_dummies``).
+    proc_params: Dict[str, list] = field(default_factory=dict)
 
 
 @dataclass

@@ -306,6 +306,12 @@ class PassContext:
     external_module_proc_sigs: Dict[str, dict] = field(default_factory=dict)
     callee_signatures: Dict[str, Any] = field(default_factory=dict)  # callee_name_lower → {params, ...}
     entry_names: Set[str] = field(default_factory=set)  # subroutine ENTRY point names
+    # interface procedure name → [is_descriptor] per dummy, in dummy-argument
+    # order.  An interface body IS the declared procedure (F2018 15.4.3), so
+    # this is where the dummies of a ``PROCEDURE(iface) :: name`` callee are
+    # declared; a call through that dummy reads the descriptor decision from
+    # here (``hir.iface_dummies`` owns the walk and the predicate).
+    iface_descriptor_dummies: Dict[str, list] = field(default_factory=dict)
 
     # ── Derived analysis results (pre-computed by passes) ──
     cray_pointer_names: Set[str] = field(default_factory=set)  # pointee-carrying pointer var names

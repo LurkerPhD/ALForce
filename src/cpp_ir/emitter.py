@@ -18,6 +18,8 @@ from src.cpp_ir.cpp_types import (
 from src.intrinsics import runtime_name as _RN
 from src.cpp_ir.nodes import (
     CppTranslationUnit,
+    CppStructDef,
+    CppStructMember,
     CppFunction,
     CppGlobalVar,
     CppStatement, CppCompound, CppVarDecl, CppExprStmt, CppReturn, CppParam,
@@ -1554,10 +1556,113 @@ def _member_init_text(m: Any, emit_type: Any) -> str:
     return ""
 
 
+def _owning_value_type(t: CppArrayType) -> CppType:
+    """The C++ type a component's VALUE has, when it differs from ``t``.
+
+    Same element and rank, without the native-ABI marker that made the member
+    a descriptor.  Built as a node, not by editing rendered text.
+    """
+    return CppArrayType(element_type=t.element_type, extents=list(t.extents))
+
+
+def _structure_ctor_members(sd: CppStructDef,
+                            ) -> Optional[List[Tuple[CppStructMember, CppType]]]:
+    """(member, defaulted-parameter type) pairs for a struct's constructor.
+
+    ``None`` when this struct must stay an AGGREGATE — i.e. whenever a braced
+    list of its components already initializes it, which is the case unless a
+    member cannot be initialized from its component's VALUE.
+
+    A Fortran structure constructor (``a((/1,2,3,4/))``) is emitted as a
+    braced list of its component values (``x(1) = {{1,2,3,4}}``), and in a
+    conversion context a braced list initializes the target's members — no
+    other spelling exists: ``S{...}`` and ``S({...})`` are the same
+    initialization, and a parenthesized one is C++20, not C++17.  One member
+    kind cannot be initialized at all: an ALLOCATABLE array component's C++
+    member is the native-Fortran DESCRIPTOR mirror (``owning_descriptor`` →
+    ``f2c::array<T,N,f2c::abi>``).  A descriptor IS the array's allocation
+    state, a POD whose first field is the data pointer, and it takes a VALUE
+    only through its ``operator=`` overloads — never through a constructor.
+    So ``{1,2,3,4}`` was read as descriptor FIELD values ("invalid conversion
+    from 'int' to 'void*'") and, with no constructor to fall back on, the
+    struct-level list was rejected outright.
+
+    A user-declared constructor is what makes a conversion context work, and
+    its parameter is the component's VALUE type — the OWNING container for a
+    descriptor member (``f2c::array<T>``), the declared type for every other.
+    The owning form is the right default, not the descriptor's: a component
+    value that is an array CONSTRUCTOR or a whole-array expression
+    (``a((/1,2,3,4/))``) is that container.  A component value that IS an
+    ALLOCATABLE array (``t(ia)``) is a descriptor instead — and it needs no
+    declaration of its own: the parameter is a template argument, so that
+    value deduces its OWN type and the component's assignment takes it.
+    Declaring a second overload for it would cost a non-aggregate struct where
+    none is needed (``gap_dg_alloc_comp_constructor_7``: the type's only
+    assignment uses a keyword actual, leaving the list at ``{1}``).
+
+    Emitted only where a member needs it: a user-declared constructor makes a
+    class a NON-aggregate (C++17 [dcl.init.aggr]/1), so declaring one on the
+    structs whose all-scalar components already brace-initialize would take
+    away the initialization they are built with today.  A member that is a
+    STRUCT which has itself become non-aggregate costs nothing either way —
+    the enclosing type is no longer an aggregate in that case regardless.
+
+    ``None`` too when any member is a raw C array (``array_extents``): such a
+    member cannot be a parameter (it decays to a pointer) and cannot be
+    assigned to, so there is no constructor to write — the struct keeps
+    today's spelling.
+    """
+    if not sd.members:
+        return None
+    params: List[Tuple[CppStructMember, CppType]] = []
+    descriptor_member = False
+    for m in sd.members:
+        if m.array_extents:
+            return None
+        t = m.type
+        if isinstance(t, CppArrayType) and t.owning_descriptor:
+            descriptor_member = True
+            params.append((m, _owning_value_type(t)))
+        else:
+            params.append((m, t))
+    return params if descriptor_member else None
+
+
+def _structure_ctor_needs(sd: CppStructDef) -> bool:
+    """Whether a struct needs a structure constructor at all."""
+    return _structure_ctor_members(sd) is not None
+
+
+# The tag a constructor's UNSUPPLIED parameters default to, so the body can
+# tell "this component was omitted from the braced list" from "this component
+# was given an empty value".  The distinction is semantic in Fortran: an
+# ALLOCATABLE component the constructor omitted is UNALLOCATED, while one given
+# an empty value is allocated with size 0 — so assigning an empty value to an
+# omitted component would turn ``allocated(c)`` from .FALSE. into .TRUE.
+# (measured: ``type(A) :: Me = A(X=1)`` — gfortran.dg/alloc_comp_constructor_7 —
+# started reporting ``Me%z`` allocated).  The name is spelled once, in the
+# generated header, behind a guard: several generated headers can meet in one
+# translation unit, and a repeated identical class definition would otherwise
+# be a redefinition.
+_OMITTED_TAG = "_f2c_struct_ctor_omitted_t"
+_OMITTED_GUARD = "F2C_STRUCT_CTOR_OMITTED_T"
+
+
+def _emit_omitted_tag(lines: List[str]) -> None:
+    """Declare the omitted-parameter tag, once per header."""
+    lines.append(f"#ifndef {_OMITTED_GUARD}")
+    lines.append(f"#define {_OMITTED_GUARD}")
+    lines.append(f"struct {_OMITTED_TAG} {{}};")
+    lines.append("#endif")
+    lines.append("")
+
+
 def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
     """Emit struct definitions into the header lines."""
     if not tu.struct_defs:
         return
+    if any(_structure_ctor_needs(sd) for sd in tu.struct_defs):
+        _emit_omitted_tag(lines)
     for sd in tu.struct_defs:
         lines.append(f"struct {sd.name}" + " {")
         for m in sd.members:
@@ -1608,8 +1713,82 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
                     f"    {mtype} {mname}[{']['.join(m.array_extents)}]{init};")
             else:
                 lines.append(f"    {mtype} {mname}{init};")
+        _emit_structure_ctor(sd, lines)
         lines.append("};")
         lines.append("")
+
+
+def _emit_structure_ctor(sd: CppStructDef, lines: List[str]) -> None:
+    """Emit the struct's structure-constructor, when it needs one.
+
+    See ``_structure_ctor_members`` for why one is needed and which members
+    decide it.
+
+    TWO properties of the emitted constructor are not cosmetic; both were
+    measured against the real generated headers, and the third follows from
+    the descriptors' API:
+
+    * It is a TEMPLATE with a defaulted parameter per member.  A template
+      constructor is never a copy constructor (C++17 [class.copy.ctor]/2), so
+      a copy stays a copy.  More importantly, a braced-init-list argument is a
+      NON-DEDUCED context: ``{expr}`` deduces (either array spelling, so the
+      component's own assignment picks the right one) while ``{0}`` does NOT
+      deduce and the constructor is simply not a candidate — which is what a
+      list that cannot be a component value must do.  Admitting it would turn
+      a compile error into a silent scatter-assignment into a descriptor.
+    * Every parameter's default is the OMITTED TAG, and the body ASSIGNS only
+      the components whose parameter is not that tag.  A braced list may stop
+      EARLY by design — ``struct_ctor.ordered_component_values`` stops the
+      trailing run so those components keep the values they declare — and the
+      difference between "omitted" and "given an empty value" is semantic for
+      an ALLOCATABLE component: omitted means UNALLOCATED (F2018 7.4.4.1),
+      while an empty value would mean allocated with size 0.  Giving the
+      parameter the member's own default text instead gets the compile right
+      and the state wrong (measured: ``type(A) :: Me = A(X=1)`` started
+      reporting ``Me%z`` allocated).  A character-coded sentinel cannot stand
+      in for the tag: it would collide with a real component value.
+    * The body INSTALLS each component, rather than a member-initializer list.
+      A member-initializer list CONSTRUCTS, and the descriptor mirror has no
+      constructor from a value — ``operator=`` is its only path in, and it is
+      also exactly the intrinsic assignment F2018 10.2.1.3 gives a structure
+      constructor's component.  The in-class initializers have already run by
+      then; for a descriptor that is a zeroing (``= {}``, the unallocated
+      state), so the assignment that follows frees nothing and allocates what
+      the value holds.
+
+    The parameters carry a ``_f2c_v`` prefix: they are in the member scope, so
+    a parameter named like its own component would shadow it.
+    """
+    params = _structure_ctor_members(sd)
+    if params is None:
+        return
+    # Declared alongside the template: a user-declared constructor suppresses
+    # the implicit default one, and the struct is default-constructed in as
+    # many places as it is constructed from a list.  It does not compete with
+    # the template for ``T v = {}`` — a braced-init-list argument is a
+    # non-deduced context, so the template is not a candidate there and the
+    # default constructor is chosen even though the template's parameters all
+    # have defaults.
+    lines.append(f"    {sd.name}() = default;")
+    lines.append("    template <"
+                 + ", ".join(f"typename _T{i} = {_OMITTED_TAG}"
+                             for i in range(len(params)))
+                 + ">")
+    lines.append(f"    {sd.name}("
+                 + ", ".join(f"_T{i} _f2c_v{i} = {{}}"
+                             for i in range(len(params)))
+                 + ") {")
+    for i, (m, _) in enumerate(params):
+        # Assign ONLY a component the braced list actually supplied: an
+        # omitted one is not "empty", it is not-to-be-touched — the
+        # in-class initializer already gave it whatever the type declares, and
+        # for an ALLOCATABLE component that is the UNALLOCATED state
+        # (F2018 7.4.4.1).  See ``_OMITTED_TAG``.
+        lines.append(f"        if constexpr (!std::is_same_v<_T{i}, "
+                     + _OMITTED_TAG + ">) {")
+        lines.append(f"            {safe_ident(m.name)} = _f2c_v{i};")
+        lines.append("        }")
+    lines.append("    }")
 
 
 def _global_var_name(gv: CppGlobalVar) -> str:

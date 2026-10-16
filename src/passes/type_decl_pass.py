@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, List, Optional, Set
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.cpp_ir.cpp_types import (
     CppType, CppArrayType, CppStringType,
-    CppNamedType, char_kind_of,
+    CppNamedType, char_kind_of, collect_named_type_names,
 )
 from src.cpp_ir.nodes import CppStructDef, CppStructBinding
 from src.type_mapping import (
@@ -119,7 +119,13 @@ class TypeDeclPass(Pass):
                                          bind_c_params, bind_c_results)
 
         ctx.type_decls = type_decls
-        ctx.struct_defs = all_struct_defs
+        # Published already resolved: the scan above appends every unit's
+        # definitions in scope order (which is what a member's default
+        # initializer folds against), and the emitted struct name — the
+        # identity every reader and every ``TYPE(x)`` reference uses — may
+        # only be defined once, so the collision is settled here rather than
+        # left for each reader (see ``_resolve_struct_name_collisions``).
+        ctx.struct_defs = self._resolve_struct_name_collisions(all_struct_defs)
         ctx.interface_map = interface_map
         ctx.bind_c_interface_names = bind_c_names
         ctx.bind_c_interface_params = bind_c_params
@@ -482,6 +488,90 @@ class TypeDeclPass(Pass):
             result.extend(self._collect_hir_structs(child, flags,
                                                     abi_struct_names, ctx, into))
         return result
+
+    @staticmethod
+    def _one_def_per_name(defs: List[CppStructDef]) -> List[CppStructDef]:
+        """The definitions this file's struct names denote, in a writable order.
+
+        Only called for a file that DEFINES a name more than once — a
+        derived type's scope is its scoping unit (F2018 19.1), so one file may
+        contribute several distinct types spelled alike: a local ``TYPE(ci)``
+        in each of four subroutines (``gap_dg_class_48``), an outer type
+        re-declared inside a CONTAINS child (``gap_dg_alloc_comp_assign_4``),
+        or a SEQUENCE type two units both declare (``gap_dg_import``).  C++
+        has no such scope — the file's structs are emitted at global scope
+        into one header — so the name is one entity there and the second
+        definition of it does not compile (``redefinition of 'struct t'``).
+
+        Two things are decided, and only the first is a choice:
+
+        * WHICH definition the name denotes.  The name is the identity the
+          whole program already uses — every consumer of this table folds it
+          by name (``lower_to_cppir._build_struct_members``,
+          ``_build_struct_proc_components``, ``hir.bindings``,
+          ``struct_ctor.struct_type_map``), and so does every ``TYPE(x)``
+          reference.  Those folds each keep the LAST definition the scan saw,
+          so keeping the same one here is what makes the emitted body and
+          every reference to that name one type.  Any other pick leaves the
+          header emitting one type while the declarations mean another.
+        * The ORDER they are written in.  A struct body names its members'
+          types, so a definition must FOLLOW the definitions it names — the
+          order the pass already produces for a file without collisions,
+          because Fortran requires a type to be declared before it is used in
+          its scoping unit.  A collision breaks that: ``gap_dg_finalize_44``
+          declares ``foo`` in three modules and ``bar1``/``bar2``/``bar3``
+          between them, each holding ``type(foo) :: b(2)`` by value, so a
+          surviving ``foo`` left where its LAST declaration was written lands
+          after them and the body is no longer a complete type where it is
+          used.  The order is therefore computed as a dependency order over
+          the survivors, depth-first from their first declarations, which for
+          a file with no collision is exactly the source order.
+        """
+        last_def: Dict[str, CppStructDef] = {}
+        for sd in defs:
+            last_def[sd.name] = sd
+        ordered: List[CppStructDef] = []
+        placed: Set[str] = set()
+
+        def _place(sd: CppStructDef, stack: Set[str]) -> None:
+            if sd.name in placed or sd.name in stack:
+                return
+            stack.add(sd.name)
+            named: Set[str] = set()
+            for member in sd.members:
+                collect_named_type_names(member.type, named)
+            for dep in sorted(named):
+                inner = last_def.get(dep)
+                if inner is not None:
+                    _place(inner, stack)
+            stack.discard(sd.name)
+            placed.add(sd.name)
+            ordered.append(sd)
+
+        for sd in last_def.values():
+            _place(sd, set())
+        return ordered
+
+    @staticmethod
+    def _resolve_struct_name_collisions(
+            struct_defs: Dict[str, List[CppStructDef]]
+            ) -> Dict[str, List[CppStructDef]]:
+        """One definition per emitted struct name, per file.
+
+        A file that defines a name once is passed through UNTOUCHED, so a
+        program whose units do not reuse a derived-type name cannot be
+        affected by this at all; the collision (see ``_one_def_per_name``) is
+        settled here, once, rather than left for each reader to settle its own
+        way.
+        """
+        resolved: Dict[str, List[CppStructDef]] = {}
+        for file_id, defs in struct_defs.items():
+            names = {sd.name for sd in defs}
+            if len(names) == len(defs):
+                resolved[file_id] = defs
+                continue
+            resolved[file_id] = TypeDeclPass._one_def_per_name(defs)
+        return resolved
 
     @staticmethod
     def _in_scope_named_constants(ctx: Optional[PassContext],

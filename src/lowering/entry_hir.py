@@ -116,9 +116,15 @@ def _collect_io_string_refs(node: Any, out: Set[str]) -> None:
             _name = str(v).split("(")[0].strip()
             if _name:
                 out.add(_name.lower())
-    for vn in (getattr(node, "namelist_vars", None) or []):
-        if vn:
-            out.add(str(vn).lower())
+    # NAMELIST group members: each is ``(designator, value)``.  The
+    # DESIGNATOR is the name the group's data lines use ('a%a'), not a C++
+    # identifier — only the value expression references variables, and it
+    # reaches here as one, so it is collected like any other expression
+    # rather than by name (an expression the dataclass walk cannot see
+    # through a tuple).
+    for _nm in (getattr(node, "namelist_items", None) or []):
+        if isinstance(_nm, tuple) and len(_nm) == 2:
+            _collect_var_refs(_nm[1], out)
 
 
 def _hir_scan_goto_targets(hir_stmts: List[Any], targets: Set[int],

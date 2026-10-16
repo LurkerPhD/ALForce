@@ -590,6 +590,63 @@ def _expand_derived_type_item(item: HirExpr, ctx: LowerContext,
     return expanded
 
 
+def _namelist_designator(item: HirExpr) -> str:
+    """The designator a NAMELIST group's data lines use for *item*.
+
+    A group member is named by its own designator, and a derived-type
+    member by its parent's designator followed by the component name — the
+    deck writes ``A%A`` for component ``a`` of group member ``a`` (F2018
+    12.6.4.8, "Derived-type input/output"), and gfortran's own output
+    spells it the same way.  This is the name the runtime's builder is
+    KEYED BY (``add(name, value)``), so it must be the Fortran designator —
+    never the C++ spelling, which is what the value expression carries.
+    """
+    if isinstance(item, HirMemberAccess):
+        # Every construction site sets ``target`` (ast_to_hir builds it from a
+        # parses designator); the field is Optional only because the dataclass
+        # defaults it.  Asserting rather than defaulting is invariant 8: an
+        # unresolved member access must fail loudly, never lower to a name-less
+        # designator that the runtime would silently key on "".
+        assert item.target is not None, "a member access without a target"
+        return _namelist_designator(item.target) + "%" + item.member
+    return getattr(item, 'name', '') or ''
+
+
+def _lower_namelist_items(names: List[str], ctx: LowerContext
+                          ) -> List[Tuple[str, CppExpression]]:
+    """Lower a NAMELIST group's member list to ``(designator, value)`` pairs.
+
+    A group's members are transferred component by component exactly like
+    every other I/O list item (``_expand_derived_type_item``), because a
+    derived-type member contributes its COMPONENTS to the group, not the
+    whole object: gfortran's group for ``namelist /nl/ a`` with
+    ``type(foo) :: a`` is named ``a%a``/``a%b``, and the only way a
+    component can be reached is its own expression.  Emitting the whole
+    object instead is what produced ``add("a", a)`` — a call the runtime's
+    scalar builders cannot resolve for a ``struct``.
+
+    Each member's type comes from the symbol table, the authority every
+    other name reference resolves through (rule #8), so the expansion needs
+    no separate walk here: ``_derived_type_components`` reads the same
+    struct tables.
+
+    ``names`` is the group's member list as ``NamelistResolvePass`` recorded
+    it (Fortran names, in declaration order).
+    """
+    out: List[Tuple[str, CppExpression]] = []
+    for name in names:
+        if not name:
+            continue
+        ref = HirVariable(name=name)
+        sym = ctx.global_symbols.get(name.lower()) if ctx.global_symbols else None
+        ref.cpp_type = getattr(sym, 'cpp_type', None)
+        for sub in _expand_derived_type_item(ref, ctx, True):
+            expr = lower_expr(sub, ctx)
+            if expr is not None:
+                out.append((_namelist_designator(sub), expr))
+    return out
+
+
 def _resolve_internal_substring_bounds(internal_file: HirExpr,
                                        ctx: LowerContext
                                        ) -> Tuple[Optional[CppExpression], Optional[CppExpression], bool]:
@@ -885,7 +942,8 @@ def _lower_write(stmt: HirIoStmt, ctx: LowerContext,
 
     # Detect NAMELIST
     nml_group = getattr(stmt, 'nml_group', '') or ''
-    namelist_vars = getattr(stmt, 'namelist_vars', []) or []
+    namelist_items = _lower_namelist_items(
+        getattr(stmt, 'namelist_vars', []) or [], ctx)
 
     # Detect unformatted: a WRITE with NO format specifier writes
     # unformatted records.  The resolved `fmt` collapses both "no format"
@@ -911,7 +969,7 @@ def _lower_write(stmt: HirIoStmt, ctx: LowerContext,
         internal_file_lo=internal_file_lo,
         internal_file_hi=internal_file_hi,
         nml_group=nml_group,
-        namelist_vars=namelist_vars,
+        namelist_items=namelist_items,
         unformatted=unformatted,
         int_width=ctx.int_width,
         real_width=ctx.real_width,
@@ -932,7 +990,8 @@ def _lower_read(stmt: HirIoStmt, ctx: LowerContext,
     """Lower READ to CppReadStmt."""
     # Detect NAMELIST
     nml_group = getattr(stmt, 'nml_group', '') or ''
-    namelist_vars = getattr(stmt, 'namelist_vars', []) or []
+    namelist_items = _lower_namelist_items(
+        getattr(stmt, 'namelist_vars', []) or [], ctx)
 
     # Detect unformatted: same rule as WRITE — a READ with no format
     # specifier reads unformatted records (raw stmt.fmt "" vs "*").
@@ -957,7 +1016,7 @@ def _lower_read(stmt: HirIoStmt, ctx: LowerContext,
         pos=pos_str if pos_str else None,
         internal_file=internal_file_str if internal_file_str else None,
         nml_group=nml_group,
-        namelist_vars=namelist_vars,
+        namelist_items=namelist_items,
         unformatted=unformatted,
         int_width=ctx.int_width,
         real_width=ctx.real_width,

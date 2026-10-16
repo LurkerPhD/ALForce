@@ -500,8 +500,8 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int) -> None:
     # ── NAMELIST write ──
     if stmt.nml_group:
         nml_parts = [f'{_RN('_WRITE_NAMELIST')}({unit}, "{stmt.nml_group}")']
-        for vn in stmt.namelist_vars:
-            nml_parts.append(f'.add("{vn}", {vn})')
+        for vn, vexpr in stmt.namelist_items:
+            nml_parts.append(f'.add("{vn}", {vexpr.render(emit_type)})')
         lines.append(ind + "".join(nml_parts) + ";")
         return
 
@@ -694,7 +694,7 @@ def _is_literal_direct_write(stmt: CppWriteStmt) -> bool:
         return False
     if stmt.rec or stmt.internal_file:
         return False
-    if stmt.nml_group or stmt.namelist_vars:
+    if stmt.nml_group or stmt.namelist_items:
         return False
     if stmt.advance and stmt.advance.upper() == "NO":
         return False
@@ -768,8 +768,8 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int) -> None:
     # ── NAMELIST read ──
     if stmt.nml_group:
         nml_parts = [f'{_RN('_READ_NAMELIST')}({unit}, "{stmt.nml_group}")']
-        for vn in stmt.namelist_vars:
-            nml_parts.append(f'.add("{vn}", {vn})')
+        for vn, vexpr in stmt.namelist_items:
+            nml_parts.append(f'.add("{vn}", {vexpr.render(emit_type)})')
         if stmt.iostat_var:
             nml_parts.append(f".iostat({_render_iostat_arg(stmt.iostat_var)})")
         lines.append(ind + "".join(nml_parts) + ";")

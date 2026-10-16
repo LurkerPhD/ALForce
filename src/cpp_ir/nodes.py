@@ -526,7 +526,10 @@ class CppWriteStmt(CppStatement):
         rec: Direct-access record number (REC=).
         internal_file: CHARACTER variable for internal WRITE.
         nml_group: NAMELIST group name.
-        namelist_vars: Variable names for NAMELIST output.
+        namelist_items: ``(name, value)`` per NAMELIST group member, where
+            ``name`` is the DESIGNATOR the group's data lines use (``a``, and
+            ``a%b`` for a component of a derived-type member — F2018
+            12.6.4.8) and ``value`` is the lowered expression it names.
         unformatted: True for unformatted I/O.
         end_label: Optional END label (rare for WRITE, included for symmetry).
     """
@@ -549,7 +552,7 @@ class CppWriteStmt(CppStatement):
     internal_file_lo: Union[int, 'CppExpression', None] = None  # substring range start (1-based)
     internal_file_hi: Union[int, 'CppExpression', None] = None  # substring range end (1-based, inclusive)
     nml_group: str = ""
-    namelist_vars: List[str] = field(default_factory=list)
+    namelist_items: List[Tuple[str, 'CppExpression']] = field(default_factory=list)
     unformatted: bool = False
 
 
@@ -569,7 +572,9 @@ class CppReadStmt(CppStatement):
         pos: Stream position (POS=, stream I/O).
         internal_file: CHARACTER variable for internal READ.
         nml_group: NAMELIST group name.
-        namelist_vars: Variable names for NAMELIST input.
+        namelist_items: ``(name, value)`` per NAMELIST group member — see
+            ``CppWriteStmt.namelist_items``; the value is the object the read
+            assigns into.
         unformatted: True for unformatted I/O.
 
     ``fmt_expr`` mirrors ``CppWriteStmt.fmt_expr``.  F2018 R1211/R1209 makes
@@ -596,7 +601,7 @@ class CppReadStmt(CppStatement):
     pos: Optional[str] = None
     internal_file: Optional[str] = None
     nml_group: str = ""
-    namelist_vars: List[str] = field(default_factory=list)
+    namelist_items: List[Tuple[str, 'CppExpression']] = field(default_factory=list)
     unformatted: bool = False
 
 

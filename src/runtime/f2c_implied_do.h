@@ -240,6 +240,27 @@ template<typename Func>
 inline arr<typename implied_do<Func>::value_type, 1>
 to_array(const implied_do<Func>& ido);
 
+// ── An ac-value-LIST as an ARRAY VALUE ────────────────────────
+//
+// F2018 R769/R770: an array constructor's ac-value-list is a list of SCALAR
+// values and ac-implied-dos, and the array it denotes is those pieces
+// CONCATENATED in the order written — ``[3.0, (f(k), k=1,m), 17.0]`` is a
+// rank-1 array of ``m + 2`` elements.  A generator is therefore not an
+// element of the container and cannot be an entry in a braced list, so the
+// list is WALKED instead: ``visit_implied_value`` above is the runtime's one
+// authority for "a scalar or an implied-DO, nested included" (the helper the
+// I/O list already uses), and it visits exactly the pieces a constructor
+// writes.  Declared here for the same reason ``to_array(implied_do)`` is —
+// ``arr`` is still incomplete in this header; the body lives in
+// fortran_descriptor.h, where ``arr`` is complete.
+//
+// The element type is a TEMPLATE ARGUMENT rather than deduced: a list of
+// generators has no scalar piece to deduce it from.  That is also why this is
+// not an overload of ``to_array``: an explicit ``<T>`` there would bind
+// ``to_array``'s own FIRST template parameter (the generator's callable).
+template <typename T, typename... Pieces>
+inline arr<T, 1> ac_values(const std::tuple<Pieces...>& pieces);
+
 // The member form of the same materialization, so a generator satisfies the
 // ``_has_to_arr`` array-operand hook every runtime assignment/comparison is
 // written against.  Out of line because ``arr`` is incomplete in the class

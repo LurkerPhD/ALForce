@@ -794,6 +794,12 @@ FORTRAN_INTRINSIC_TO_C = {
     # ``arr::operator=(implied_do)``.  Registered here beside the ido
     # construct it consumes, so lowering never spells a runtime name.
     "TO_ARRAY":    "f2c::to_array",
+    # An ac-value-LIST (F2018 R770) as an array value: the same
+    # materialization as TO_ARRAY above, for a list that contains an
+    # ac-implied-do and therefore has no common element type for a braced
+    # list.  Registered beside the two entries above for the same reason —
+    # lowering never spells a runtime name.
+    "AC_VALUES":   "f2c::ac_values",
     # A whole-array PART REFERENCE (``a%c`` where ``a`` is an array of
     # derived type, F2018 9.7.2) denotes an ARRAY of the component; the
     # runtime helper that view is built with.  Registered here beside the
@@ -1164,6 +1170,32 @@ BUILTIN_ARG_STRATEGY = {
     # hand C_F_POINTER the data rather than the descriptor it must reassign.
     # CPTR and SHAPE are INTENT(IN) and are read as written.
     "c_f_pointer":    "passthrough",
+}
+
+# ── Intrinsics whose C++ runtime parameter is an ``std::initializer_list`` ──
+# A Fortran array constructor (``[2, 3]``, F2018 R769) is lowered to the
+# braced list it syntactically is, and a braced-init-list is not a C++
+# expression: it is legal only where the surrounding C++ construct supplies
+# the target type.  For a CALL argument that type is the PARAMETER's, so an
+# argument position the runtime declares as ``std::initializer_list<int>`` —
+# always a SHAPE / control list, never an array VALUE — must keep the brace
+# list: naming the container instead (``f2c::array<f2c_i4, 1>({2, 3})``)
+# names a type no overload takes, and the call stops resolving.
+#
+# Positions are 0-based over the intrinsic's ACTUAL argument list.  The table
+# lives here, beside ``BUILTIN_ARG_STRATEGY`` (the same kind of per-intrinsic
+# argument-ABI fact, registered in the intrinsic-name authority and read by
+# lowering), so the runtime's parameter shapes are declared once and not
+# guessed at each call site.
+INTRINSIC_INIT_LIST_ARGS = {
+    # C_F_POINTER(CPTR, FPTR [, SHAPE]) — ``common.h`` declares SHAPE as
+    # ``std::initializer_list<int>`` (the dimensional extents to associate).
+    "C_F_POINTER": frozenset({2}),
+    # RESHAPE(SOURCE, SHAPE [, PAD [, ORDER]]) — SHAPE/PAD/ORDER are the
+    # ``std::initializer_list<int>`` control lists (``array_intrinsics_v2.h``).
+    # SOURCE is position 0 and is an array VALUE: it materialises like any
+    # other constructor, and RESHAPE's own ``const A&`` overload takes it.
+    "RESHAPE": frozenset({1, 2, 3}),
 }
 
 #: C++ names for the SUBROUTINE-form builtins whose Fortran name is not an

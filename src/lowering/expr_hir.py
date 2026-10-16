@@ -351,6 +351,19 @@ class LowerContext:
     # (``ido_ref``); everywhere else it is local to the construct.  See
     # ``_lower_implied_do`` and ``_lower_io_items``.
     in_io_list: bool = False
+    # ── INITIALIZER context: True when the C++ construct being produced
+    # supplies the target type itself, so a braced-init-list is legal here ──
+    # An array constructor lowers to the container its ac-value-list denotes
+    # (``_lower_array_constructor``), because a braced-init-list is not a C++
+    # expression and cannot stand where a VALUE is required.  But ``{1, 2, 3}``
+    # IS the right spelling where the C++ context names the type: the
+    # initializer of a declaration (``f2c::array<f2c_i4, 1> x = {1, 2, 3};``)
+    # and an argument to a parameter the runtime declares as
+    # ``std::initializer_list`` (a shape/control list — see
+    # ``intrinsics.INTRINSIC_INIT_LIST_ARGS``).  Those two call sites set this
+    # flag around the expression they render; every other context is a value
+    # context.  See ``expr_to_init_str``.
+    in_initializer: bool = False
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -2649,8 +2662,18 @@ def _lower_array_ref(expr: HirArrayRef, ctx: LowerContext) -> CppExpression:
         return _lower_array_slice(expr, sym, ctx, safe_name)
 
     # Scalar indices
+    from src.hir.nodes import (HirArrayConstructor as _HAC,
+                               HirVariable as _HirVar)
     for i in expr.indices:
-        s = lower_expr(i, ctx)
+        # An INDEX written as an array constructor is a LIST of subscripts
+        # (Fortran's vector subscript spelled with a constructor —
+        # ``y([2,3,1])``), and the runtime's subscript overload takes that
+        # list as its ``std::initializer_list<int>`` parameter, so it is
+        # initialized by the surrounding construct rather than being a value:
+        # it keeps the brace list (see ``_lower_array_constructor``).  A
+        # scalar index is unaffected either way.
+        s = (lower_as_initializer(i, ctx)
+             if isinstance(i, _HAC) else lower_expr(i, ctx))
         if s is None:
             indices.append(CppLiteral(value="0", lit_type="INTEGER"))
         else:
@@ -2691,7 +2714,6 @@ def _lower_array_ref(expr: HirArrayRef, ctx: LowerContext) -> CppExpression:
 
     # ── Vector subscript ──
     # a(idx) where idx is itself an array variable → f2c::vector_subscript(a, idx)
-    from src.hir.nodes import HirVariable as _HirVar
     for idx in expr.indices:
         if isinstance(idx, _HirVar):
             idx_name = idx.name.lower()
@@ -4034,7 +4056,18 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     for _i, a in enumerate(raw_args):
         if _i in _kind_selector_idx:
             continue
-        ae = lower_expr(a, ctx) or CppLiteral(value="0")
+        # A constructor in an argument position the RUNTIME declares as
+        # ``std::initializer_list`` (a shape/control list) is initialized BY
+        # that parameter, so it keeps the brace list it is; every other
+        # position is an ordinary value and the constructor materialises into
+        # its container (``_lower_array_constructor``).  Which positions those
+        # are is a fact about the runtime's own signatures, declared once in
+        # ``intrinsics.INTRINSIC_INIT_LIST_ARGS`` — never inferred here.
+        from src.intrinsics import INTRINSIC_INIT_LIST_ARGS as _ILA
+        if _i in _ILA.get(expr.name.upper(), ()):
+            ae = lower_as_initializer(a, ctx) or CppLiteral(value="0")
+        else:
+            ae = lower_expr(a, ctx) or CppLiteral(value="0")
         # A USE-imported external-module EXPLICIT-shape array operand is a
         # bare C array (``extern T F2C_ABI_MODULE(mod, name)[]``, no
         # ``.to_arr()``), so no runtime array-intrinsic overload accepts it
@@ -6534,18 +6567,85 @@ def _is_subroutine_entry(name: str, ctx: LowerContext) -> bool:
 
 def _lower_array_constructor(expr: HirArrayConstructor,
                              ctx: LowerContext) -> CppExpression:
-    """Convert HirArrayConstructor to CppInitializerList.
+    """Convert HirArrayConstructor to a VALUE of the container it denotes.
 
-    When all elements are scalar expressions, wraps in a CppInitializerList
-    (e.g. {1, 2, 3}). When the sole element is an implied-DO, returns the
-    f2c::ido() call directly (no braces) so that the runtime operator=
-    accepting implied_do can handle it.
+    ``[1, 2, 3]`` (F2018 R769) denotes an ARRAY — the same object
+    ``f2c::arr`` is — so the constructor lowers to that container.  A
+    braced-init-list is NOT a C++ expression (it may appear only where the
+    surrounding construct supplies the type), and emitting one where a value
+    is required produces C++ that cannot compile::
+
+        x(1) = {{1, 2, 3, 4}};                    // operator= has no list form
+        res = f2c::sum({3.0f, 17.f});             // no deduction from {...}
+
+    The one spelling that stays a brace list is the one an initializer
+    context asks for (``ctx.in_initializer``): there the container's own type
+    is written out in the emitted C++ (``f2c::array<f2c_i4, 1> x = {1,2,3};``)
+    and the list is exactly what that declaration initializes from.  Which is
+    also why this is not a cosmetic choice — the same function serves both,
+    and only the CALLER knows which one it is producing.
+
+    A sole implied-DO keeps its existing treatment for the same reason it
+    always had one: the generator IS a value (``f2c::ido``), and materialising
+    it needs the container's element type, which the generator does not carry.
     """
     from src.hir.nodes import HirImpliedDo
     if len(expr.elements) == 1 and isinstance(expr.elements[0], HirImpliedDo):
         return lower_expr(expr.elements[0], ctx) or CppLiteral(value="0")
     elements = [lower_expr(v, ctx) or CppLiteral(value="0") for v in expr.elements]
-    return CppInitializerList(elements=elements)
+    init = CppInitializerList(elements=elements)
+    if ctx.in_initializer:
+        return init
+    return _constructor_container(expr, init, elements) or init
+
+
+def _constructor_container(expr: HirArrayConstructor,
+                           init: CppInitializerList,
+                           elements: List[CppExpression],
+                           ) -> Optional[CppExpression]:
+    """``f2c::array<T, 1>({...})`` — the container an array constructor denotes.
+
+    A functional cast is a real expression (a prvalue), so the result stands
+    wherever a value is required — an assignment right-hand side, a call
+    argument, a comparison or arithmetic operand — which the element list
+    alone cannot.  Rank 1 only: ``f2c::arr`` has no nested braced-list
+    constructor, so a rank-2 ac-value-list would bind the 1-D one and come out
+    with the OUTER count as its extent — a silently mis-shaped array, which is
+    worse than the compile error it would hide.  A constructor whose element
+    type the typed-HIR gate could not name likewise keeps the element list
+    (today's treatment) rather than inventing a type.
+
+    The element type and rank are read from ``expr.cpp_type`` — the type
+    ``ExprTypeResolutionPass`` resolved for this very node — so the container
+    named here is the one the constructor's own values have.
+
+    An ac-value that is an ac-IMPLIED-DO (R771) is a GENERATOR, not an
+    element, so the list cannot initialize the container — ``{3.0,
+    f2c::ido(...), 17.0}`` has no common element type to deduce.  Such a list
+    is walked instead by ``f2c::ac_values``, which reads the same pieces
+    through the runtime's one scalar-or-generator visitor; the container, its
+    element type and the resulting value are identical either way.
+    """
+    from src.hir.nodes import HirImpliedDo
+    from src.cpp_ir.cpp_types import CppArrayType as _CAT
+    from src.abi.types import type_to_string as _tts
+    ct = expr.cpp_type
+    if not isinstance(ct, _CAT) or ct.element_type is None:
+        return None
+    if len(ct.extents or []) != 1:
+        return None
+    elem_name = _tts(ct.element_type)
+    if any(isinstance(e, HirImpliedDo) for e in (expr.elements or [])):
+        return CppTemplateInstantiation(
+            template_name=_rn("ac_values"),
+            template_args=[elem_name],
+            ctor_args=[CppFunctionCall(name="std::make_tuple",
+                                       args=elements)])
+    from src.type_mapping import ARR_TEMPLATE
+    return CppTemplateInstantiation(
+        template_name=ARR_TEMPLATE,
+        template_args=[elem_name, "1"],
+        ctor_args=[init])
 
 
 def _lower_implied_do(expr: HirImpliedDo,
@@ -7194,4 +7294,30 @@ def expr_to_str(expr: Optional[HirExpr],
     at the point of emission.
     """
     e = lower_expr(expr, ctx)
+    return e.render() if e is not None else None
+
+
+def lower_as_initializer(expr: Optional[HirExpr],
+                         ctx: LowerContext) -> Optional[CppExpression]:
+    """Lower *expr* as an INITIALIZER — the C++ construct that consumes it
+    writes the target type out itself, so a braced-init-list is the correct
+    spelling and no container has to be materialised.
+
+    ``ctx.in_initializer`` is set for the duration of the lowering so the
+    decision is taken at the site that KNOWS whether the C++ context supplies
+    the type — the only place it is knowable — rather than guessed inside the
+    constructor's own lowering (``_lower_array_constructor``).
+    """
+    saved = ctx.in_initializer
+    ctx.in_initializer = True
+    try:
+        return lower_expr(expr, ctx)
+    finally:
+        ctx.in_initializer = saved
+
+
+def expr_to_init_str(expr: Optional[HirExpr],
+                     ctx: LowerContext) -> Optional[str]:
+    """``expr_to_str`` for an expression rendered into ``T name = <here>;``."""
+    e = lower_as_initializer(expr, ctx)
     return e.render() if e is not None else None

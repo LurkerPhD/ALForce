@@ -295,7 +295,13 @@ public:
               typename std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
     void fill(const A& v) {
         ptrdiff_t n = size();
-        const T* src = v.data();
+        // The operand's OWN element type, not the target's: a whole-array
+        // assignment CONVERTS element by element (Fortran intrinsic
+        // assignment, F2018 10.2.1.3 — ``real :: x(3); x = [1,2,3]`` takes
+        // an INTEGER constructor), so the source type is the operand's and
+        // the conversion happens in the store below.  Naming ``const T*``
+        // here instead refuses every operand whose element type differs.
+        const auto* src = v.data();
         for (ptrdiff_t i = 0; i < n; ++i) *_elem_ptr(i) = src[i];
     }
 
@@ -757,7 +763,13 @@ public:
                       && !std::is_same_v<std::decay_t<SliceLike>,
                                          std::initializer_list<T>>, int> = 0>
         slice_view& operator=(const SliceLike& src) {
-            arr<T, R> av = src.to_arr();
+            // The source's OWN element type (``auto``), not ``arr<T, R>``:
+            // the store below converts per element, which is what a
+            // whole-array assignment of a different element type means (see
+            // the same rule in ``fortran_array::fill``).  Naming ``arr<T,R>``
+            // here made an INTEGER constructor section-assigned to a REAL
+            // array — legal Fortran, converting — a build error.
+            auto av = src.to_arr();
             ptrdiff_t n = 1;
             _each([&](T* p) { *p = av(n); ++n; });
             return *this;
@@ -1438,11 +1450,20 @@ private:
     // (or when the target is unallocated) — and this is the single place
     // that rule is applied, so the copy-assignment and the operand
     // assignment cannot drift.
-    void _assign_arr(const arr<T, Rank>& av) {
+    // Element-wise in the TARGET's element type (see the ``fill`` above for
+    // why the source's type is the operand's and where the conversion
+    // happens): a whole-array assignment of an array value whose element type
+    // differs is a per-element CONVERSION, which is exactly what Fortran's
+    // intrinsic assignment states.  Fixing this parameter at ``arr<T, Rank>``
+    // refuses such an operand outright — which is the shape a materialized
+    // array constructor has when the constructor's own type is not the
+    // assignment's (F2018 7.4.4.2 gives ``[1,2,3]`` the ac-values' type).
+    template <typename U>
+    void _assign_arr(const arr<U, Rank>& av) {
         _realloc_like(av);
         ptrdiff_t n = size();
         T* dst = base();
-        const T* src = av.data();
+        const U* src = av.data();
         for (ptrdiff_t i = 0; i < n; ++i) dst[i] = src[i];
     }
 

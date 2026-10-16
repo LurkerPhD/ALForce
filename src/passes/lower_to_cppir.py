@@ -2036,7 +2036,7 @@ class LowerToCppIRPass(Pass):
         from src.hir import branch_scope
         if not branch_scope.is_compiled(decl):
             return None
-        from src.lowering.expr_hir import lower_expr
+        from src.lowering.expr_hir import lower_as_initializer
         from src.cpp_ir.cpp_types import CppArrayType as _CppArr
         for sym in decl.variables:
             if not sym.name or sym.init_value is None:
@@ -2045,7 +2045,10 @@ class LowerToCppIRPass(Pass):
                 return None      # an array PARAMETER needs a list, not a value
             if isinstance(sym.cpp_type, _CppArr):
                 return None
-            return lower_expr(sym.init_value, self._build_lower_ctx())
+            # The result is a ``CppVarDecl``'s initializer, so the declaration
+            # supplies the target type: lowered as one (see
+            # ``lower_as_initializer``).
+            return lower_as_initializer(sym.init_value, self._build_lower_ctx())
         return None
 
     def _module_param_init_text(self, param_decls: Dict[str, Any], vname: str,

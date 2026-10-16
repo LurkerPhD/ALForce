@@ -1167,8 +1167,23 @@ def _lower_builtin_runtime(name: str, stmt: HirCall,
         return [CppExprStmt(expr_obj=CppFunctionCall(name=cpp_name, args=args))]
 
     # General: wrap each arg, collect into flat arg list
+    #
+    # An argument position the RUNTIME declares as ``std::initializer_list``
+    # (a SHAPE / control list — ``intrinsics.INTRINSIC_INIT_LIST_ARGS``) is
+    # initialized BY that parameter, so an array constructor there keeps the
+    # brace list it is; every other position is an ordinary value and the
+    # constructor materialises into its container
+    # (``expr_hir._lower_array_constructor``).  The expression path applies
+    # the same rule from the same table, so the two forms of a call cannot
+    # disagree.
+    from src.intrinsics import INTRINSIC_INIT_LIST_ARGS as _ILA
+    from src.lowering.expr_hir import lower_as_initializer as _as_init
+    _init_pos = _ILA.get(name.upper(), ())
     args = []
-    for a in stmt.args:
+    for _ai, a in enumerate(stmt.args):
+        if _ai in _init_pos:
+            args.append(_as_init(a.expr, ctx) or _NULLPTR)
+            continue
         # ``_WRAPPERS`` maps to two call shapes: the strategies that return a
         # single expression and ``deref_string`` (handled above) that returns
         # a (data, length) pair.  Reached here, the value is the single form.

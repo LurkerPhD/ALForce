@@ -44,7 +44,7 @@ from src.hir.nodes import (
     HirArrayConstructor,
 )
 from src.lowering.expr_hir import (
-    lower_expr, expr_to_str, LowerContext, _safe_array_name,
+    lower_expr, expr_to_str, expr_to_init_str, LowerContext, _safe_array_name,
     external_module_var_info, external_module_var_ref, ExternalModuleVarInfo,
     mangle_external_module_extents, _member_array_info,
     _member_is_scalar_string, _is_assumed_char_elem_array,
@@ -5746,7 +5746,7 @@ def _decl_emit_var(vname: str, sym: Any, cpp_type: Any, safe_name: str, gs_fallb
             arr_type, ctx.external_module_use, ctx.file_id, ctx.unit_name,
             ctx.parent_unit_name, ctx.global_symbols, ctx.own_module_vars,
             lower_ctx=ctx)
-        init_str = expr_to_str(sym.init_value, ctx) if sym.init_value else None
+        init_str = expr_to_init_str(sym.init_value, ctx) if sym.init_value else None
         # --finit-local-zero: declaration = assignment (zero fill), mirroring
         # gfortran's opt-in flag.  Default (flag off): the owning constructors
         # leave the array uninitialized, exactly gfortran's default.  Only an
@@ -5779,7 +5779,7 @@ def _decl_emit_var(vname: str, sym: Any, cpp_type: Any, safe_name: str, gs_fallb
     elif sym.is_parameter:
         stmts.append(CppVarDecl(
             name=safe_name, type=cpp_type, is_constexpr=True,
-            init=expr_to_str(sym.init_value, ctx)
+            init=expr_to_init_str(sym.init_value, ctx)
             if sym.init_value else None))
         declared[vname] = cpp_type
     elif sym.init_value_str:
@@ -5808,7 +5808,7 @@ def _decl_emit_var(vname: str, sym: Any, cpp_type: Any, safe_name: str, gs_fallb
             cpp_type.kind == KIND_PTR_ARRAY
             or cpp_type.kind == KIND_SCALAR_PTR)
         if sym.init_value:
-            init_val = expr_to_str(sym.init_value, ctx)
+            init_val = expr_to_init_str(sym.init_value, ctx)
         elif is_struct_type or _is_ptr_type:
             init_val = None
         else:

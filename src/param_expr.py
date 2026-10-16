@@ -54,7 +54,8 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 from src.hir.nodes import (
     HirLiteral, HirSymbol, HirVariable, HirBinaryOp, HirUnaryOp,
-    HirFunctionCall, HirArrayConstructor, HirImpliedDo, HirExpr, HirCallArg,
+    HirFunctionCall, HirArrayConstructor, HirImpliedDo, HirMemberAccess,
+    HirExpr, HirCallArg,
 )
 from src.intrinsics import FORTRAN_INTRINSIC_TO_C
 from src.type_mapping import (TypeMappingFlags, literal_to_cpp,
@@ -281,6 +282,20 @@ def inline_named_constants(expr: Optional[HirExpr],
             args.append(replace(a, expr=inner)
                         if isinstance(a, HirCallArg) else inner)
         return replace(expr, args=args)
+    if isinstance(expr, HirMemberAccess):
+        from dataclasses import replace
+        # ``X%c`` is a reference to X as much as ``X`` alone is, so its
+        # PART-REF is reduced the same way — ``p%c`` with ``p`` a named
+        # constant becomes ``T(...)%c``, which is the shape the fold can
+        # bind a component's value from (``_resolve_member_access``).
+        # Returning the node untouched (the fall-through below) handed back
+        # an expression that still NAMES a constant while claiming to be
+        # name-free, so the caller's fold saw a bare name it could not
+        # resolve and reported a legal constant as unfoldable.
+        target = inline_named_constants(expr.target, decls, _seen)
+        if target is None:
+            return None
+        return replace(expr, target=target)
     return expr
 
 
@@ -686,17 +701,34 @@ def resolve_hir_param_expr(expr: Optional[HirExpr], param_values: Optional[Dict[
             return _as_complex(str(val), target_cpp_type)
         return None
     if isinstance(expr, HirBinaryOp):
-        return _resolve_binary(expr, param_values, target_cpp_type, renames,
-                               flags)
+        # The SCALAR fold first: it is the overwhelmingly common shape and it
+        # is also the discriminator.  An array-valued operand reaches
+        # ``_binary_value`` as``_value_of`` → None (an HirArrayConstructor
+        # has no numeric value), so a successful scalar fold PROVES the
+        # expression is scalar, and only its failure leaves the
+        # array-expression reading to be tried.
+        rendered = _resolve_binary(expr, param_values, target_cpp_type, renames,
+                                   flags)
+        if rendered is not None:
+            return rendered
+        return _resolve_array_expr(expr, param_values, struct_types, renames,
+                                   flags)
     if isinstance(expr, HirUnaryOp):
-        return _resolve_unary(expr, param_values, target_cpp_type, renames,
-                              flags)
+        rendered = _resolve_unary(expr, param_values, target_cpp_type, renames,
+                                  flags)
+        if rendered is not None:
+            return rendered
+        return _resolve_array_expr(expr, param_values, struct_types, renames,
+                                   flags)
     if isinstance(expr, HirFunctionCall):
         return _resolve_call(expr, param_values, target_cpp_type, struct_types,
                              renames, flags)
     if isinstance(expr, HirArrayConstructor):
         return _resolve_array_constructor(expr, param_values, struct_types,
                                           renames, flags)
+    if isinstance(expr, HirMemberAccess):
+        return _resolve_member_access(expr, param_values, target_cpp_type,
+                                      struct_types, renames, flags)
     return None
 
 
@@ -742,6 +774,120 @@ def seed_param_values_from_imports(param_values: Dict[str, str],
             param_values.setdefault(orig, rendered)
 
 
+def _array_element_exprs(expr: Optional[HirExpr]) -> Optional[List[HirExpr]]:
+    """The constant ELEMENT expressions an ARRAY-valued expression denotes.
+
+    A PARAMETER array's declaration IS its value (F2018 19.3.1), and that
+    value may be written as an array EXPRESSION, not only as a bare
+    constructor: ``real, parameter :: x(3) = 2.0 * [real :: 1, 2, 3]``
+    (gfortran PR69514).  C++ has no elementwise operator to give a static
+    initializer, so the declaration's initializer has to be the element LIST
+    — which means asking this one question ("which element expressions does
+    this expression denote?") and pushing the operator onto each element,
+    with the scalar broadcast of F2018 10.1.4 for a scalar operand.
+
+    The expression is asked for its elements only AFTER the scalar fold has
+    refused it (``_resolve_array_expr``): the walk below visits the whole
+    operand tree, so doing it first would tax every scalar constant
+    expression in the project.
+
+    The answer is HIR EXPRESSIONS, not rendered text, so each element is then
+    folded and rendered by exactly the channel a scalar constant uses.  A
+    text-level join cannot do this job: ``2 ** 3`` has no C++ operator, and
+    ``/`` between INTEGERs must stay integer division — both are the VALUE
+    channel's rules, and applying them per element is what keeps an array
+    constant's elements identical to the same expression written scalar.
+    Rendering per element (rather than here) also keeps ``target_cpp_type``
+    and the renames/struct tables flowing the way every other element does.
+
+    ``None`` — never a guess — for anything whose element count or element
+    values this fold cannot state:
+
+    * an ac-implied-do, whose VALUES come from a per-iteration binding of its
+      do-variable that an element EXPRESSION cannot carry
+      (``_implied_do_elements`` is the one authority that expands one);
+    * ``//``, whose operands are CHARACTER sequences
+      (``_const_char_literal`` owns that domain);
+    * two array operands of different shape (not conformable, so not a
+      constant this fold may state).
+    """
+    if isinstance(expr, HirArrayConstructor):
+        elements: List[HirExpr] = []
+        for e in expr.elements:
+            if e is None or isinstance(e, HirImpliedDo):
+                return None
+            elements.append(e)
+        return elements
+    if isinstance(expr, HirBinaryOp):
+        op = (expr.op or "").strip()
+        if op == "//":
+            return None
+        left = _array_element_exprs(expr.left)
+        right = _array_element_exprs(expr.right)
+        if left is not None and right is not None:
+            if len(left) != len(right):
+                return None
+            return [HirBinaryOp(op=op, left=a, right=b)
+                    for a, b in zip(left, right)]
+        if left is not None:
+            return [HirBinaryOp(op=op, left=a, right=expr.right) for a in left]
+        if right is not None:
+            return [HirBinaryOp(op=op, left=expr.left, right=b) for b in right]
+        return None
+    if isinstance(expr, HirUnaryOp):
+        inner = _array_element_exprs(expr.operand)
+        if inner is None:
+            return None
+        return [HirUnaryOp(op=expr.op, operand=a) for a in inner]
+    return None
+
+
+def _resolve_array_expr(expr: HirExpr,
+                        param_values: Optional[Dict[str, str]],
+                        struct_types: Optional[Dict[str, list]] = None,
+                        renames: Optional[Mapping[str, str]] = None,
+                        flags: Optional[TypeMappingFlags] = None
+                        ) -> Optional[str]:
+    """The element list of an ARRAY-valued binary/unary expression, or None.
+
+    ``None`` when the expression is not array-valued, which is the caller's
+    signal that its operand really has no constant value to state.  This is
+    the reading ``resolve_hir_param_expr`` falls back to after the scalar fold
+    has refused; it is not tried first because the tree walk it needs is paid
+    on every scalar expression too (measured: 26% of a 31-node fold).
+    """
+    elements = _array_element_exprs(expr)
+    if elements is None:
+        return None
+    return _resolve_element_list(elements, param_values, struct_types, renames,
+                                 flags)
+
+
+def _resolve_element_list(elements: List[HirExpr],
+                          param_values: Optional[Dict[str, str]],
+                          struct_types: Optional[Dict[str, list]] = None,
+                          renames: Optional[Mapping[str, str]] = None,
+                          flags: Optional[TypeMappingFlags] = None
+                          ) -> Optional[str]:
+    """Render one element per expression, as a C++ initializer list.
+
+    THE renderer of an array-valued constant's element list — both spellings
+    of such a constant go through it: a bare constructor (whose elements are
+    its ``elements``) and an array EXPRESSION (whose elements
+    ``_array_element_exprs`` derived), so the two cannot disagree about what
+    an element renders to.
+    """
+    parts: List[str] = []
+    for elem in elements:
+        s = resolve_hir_param_expr(elem, param_values,
+                                   struct_types=struct_types, renames=renames,
+                                   flags=flags)
+        if s is None:
+            return None
+        parts.append(s)
+    return "{" + ", ".join(parts) + "}"
+
+
 def _resolve_array_constructor(expr: HirArrayConstructor, param_values: Optional[Dict[str, str]],
                                struct_types: Optional[Dict[str, list]] = None,
                                renames: Optional[Mapping[str, str]] = None,
@@ -759,6 +905,10 @@ def _resolve_array_constructor(expr: HirArrayConstructor, param_values: Optional
     it may be an ac-implied-do (``(achar(i), i=48,57)``, F2018 R772), which
     denotes the SEQUENCE of values its body produces rather than one value.
     """
+    elements = _array_element_exprs(expr)
+    if elements is not None:
+        return _resolve_element_list(elements, param_values, struct_types,
+                                     renames, flags)
     parts: List[str] = []
     for elem in expr.elements:
         if isinstance(elem, HirImpliedDo):
@@ -1356,6 +1506,72 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
             return None
         raw_args.append(inner_str)
     return f"{c_name}({', '.join(raw_args)})"
+
+
+def _resolve_member_access(expr: HirMemberAccess,
+                           param_values: Optional[Dict[str, str]],
+                           target_cpp_type: Optional[Any] = None,
+                           struct_types: Optional[Dict[str, list]] = None,
+                           renames: Optional[Mapping[str, str]] = None,
+                           flags: Optional[TypeMappingFlags] = None
+                           ) -> Optional[str]:
+    """Resolve ``X%c`` in a constant expression to the component's value.
+
+    A component reference is a constant expression exactly when its PART-REF
+    is, and the value it denotes is decided by two rules the standard states:
+
+    * F2018 7.5.10.2 — ``T(...)%c`` is the value the CONSTRUCTOR gives
+      component *c*: the actual that initializes it, or ``c``'s own declared
+      default (R742 ``component-init``) when the constructor does not mention
+      it.  ``src/hir/struct_ctor.component_value`` is that binding rule, the
+      authority derived types are already bound by, so a component selected
+      here and one a constructor emits cannot disagree;
+    * F2018 19.3.1 — a named constant's VALUE is its declaration, which is
+      why ``X`` naming a PARAMETER is the initializer its declaration states.
+      That reduction is ``inline_named_constants``'s (the fold's own rule for
+      it), applied by the caller that owns the declaring scope: the
+      ``param_values`` table this fold is handed holds each constant's
+      RENDERED SCALAR text, and a structure's components are not recoverable
+      from it.  So a target that is still a NAME answers ``None`` — the
+      caller keeps its loud fallback — rather than a guess parsed out of the
+      aggregate's text.
+
+    Every other target shape answers ``None``: an array/pointer part-ref, a
+    substring, or any expression whose value is not a constructor this fold
+    can bind.
+    """
+    # ``X%c(i)`` is a reference to an ELEMENT of the component; this fold
+    # states one scalar value, not an element list, so it refuses.
+    if expr.indices:
+        return None
+    target = expr.target
+    if not isinstance(target, HirFunctionCall):
+        return None
+    # The table is keyed by the C++ struct name — the same name the definition
+    # was registered under — so the lookup goes through the ABI authority, as
+    # the structure-constructor branch of ``_resolve_call`` does.
+    from src.abi.mangle import derived_type_name
+    members = (struct_types or {}).get(
+        derived_type_name((target.name or "").lower()))
+    if members is None:
+        return None
+    from src.hir.struct_ctor import component_value
+    value = component_value(expr.member, target.args, members,
+                            getattr(target, 'keyword_args', None) or [])
+    if value is None:
+        return None
+    # A component that no actual initialized answers its DECLARED default,
+    # already rendered as C++ text by the type definition; an initialized one
+    # is an HIR expression, folded here like any other constant operand (it
+    # may be a nested constructor, so the derived-type table travels with it).
+    rendered = value if isinstance(value, str) else resolve_hir_param_expr(
+        value, param_values, target_cpp_type, struct_types, renames, flags)
+    if rendered is None:
+        return None
+    # The declaration's storage type is the authority for this constant's
+    # form, exactly as for a named REAL constant in a COMPLEX one (the
+    # ``HirVariable`` branch above routes through the same helper).
+    return _as_complex(rendered, target_cpp_type)
 
 
 def _first_int_arg(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],

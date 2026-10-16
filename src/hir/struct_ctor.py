@@ -28,7 +28,7 @@ module re-deriving them.
 """
 
 from __future__ import annotations
-from typing import Any, List, Sequence, Tuple, Union
+from typing import Any, List, Optional, Sequence, Tuple, Union
 
 from src.hir.nodes import HirCallArg, HirExpr
 
@@ -101,34 +101,7 @@ def ordered_component_values(args: Sequence[Any],
       the wrong slot — so it carries its own declared default, or the empty
       braced list when it declares none.
     """
-    kw_values: dict = {}
-    positional: List[Any] = []
-    # Which actuals are keywords, and which component each one names, is the
-    # call's recorded binding (``src/hir/keyword_args.py`` is the association
-    # RULE; the binding is the parser's answer for one call).  Reading the
-    # binding rather than the operand's SHAPE is what keeps a positional
-    # actual spelled ``a = b`` out of it — the shape test cannot tell the two
-    # apart, and the parser can.
-    by_index = {i: str(n).lower() for (n, i) in (keyword_pairs or [])}
-    for i, arg in enumerate(args):
-        arg = arg.expr if isinstance(arg, HirCallArg) else arg
-        kw_name = by_index.get(i)
-        if kw_name is not None:
-            kw_values[kw_name] = arg
-        else:
-            positional.append(arg)
-
-    assigned: List[Any] = []
-    pos_idx = 0
-    for name, _default in components:
-        if name in kw_values:
-            assigned.append(kw_values[name])
-        elif pos_idx < len(positional):
-            assigned.append(positional[pos_idx])
-            pos_idx += 1
-        else:
-            assigned.append(None)
-
+    assigned = _bind_actuals(args, components, keyword_pairs)
     # Dropping the trailing unassigned run is what lets a component's declared
     # default apply: a C++ braced list that stops early leaves the remaining
     # members to their default member initializers, while an element written
@@ -145,3 +118,77 @@ def ordered_component_values(args: Sequence[Any],
         else:
             ordered.append(components[i][1] or DEFAULT_INIT_TEXT)
     return ordered
+
+
+def component_value(member: str, args: Sequence[Any],
+                    components: Sequence[Component],
+                    keyword_pairs: Sequence[Any] = ()
+                    ) -> Optional[Union[HirExpr, str]]:
+    """The value component *member* has in the constructor ``T(...)``, or None.
+
+    The same binding as :func:`ordered_component_values`, read as a VALUE
+    query instead of as an aggregate initializer — the answer a constant
+    expression ``T(...)%member`` needs (F2018 7.5.10.2):
+
+    * a component an actual initialized takes that actual's value;
+    * a component no actual initialized takes its own declared default
+      (R742 ``component-init``), which the type definition already carries as
+      rendered C++ text — reported as that text, since a default IS a
+      constant and needs no folding;
+    * a component with NEITHER has an UNDEFINED value in the constructor's
+      result, which is not a constant, so nothing is answered for it and the
+      caller keeps its loud fallback rather than inventing a zero.
+
+    ``None`` for a name that is not a component of the type: the constructor
+    bindings are the only thing this module knows about a type, and a
+    reference to something that is not among them cannot be answered here.
+    """
+    idx = next((i for i, (name, _d) in enumerate(components)
+                if name == (member or "").lower()), None)
+    if idx is None:
+        return None
+    bound = _bind_actuals(args, components, keyword_pairs)
+    if bound[idx] is not None:
+        return bound[idx]
+    return components[idx][1] or None
+
+
+def _bind_actuals(args: Sequence[Any], components: Sequence[Component],
+                  keyword_pairs: Sequence[Any] = ()
+                  ) -> List[Optional[HirExpr]]:
+    """One entry per COMPONENT, in declaration order: the actual that
+    initializes it, or ``None`` when no actual did.
+
+    The association rule, stated once (F2018 7.5.10.2/7.5.10.3): a KEYWORD
+    actual (``component = expr``) initializes the component it names wherever
+    it sits, and each POSITIONAL actual initializes the next component no
+    earlier actual consumed.  Which actuals are keywords, and which component
+    each one names, is the call's recorded binding
+    (``HirFunctionCall.keyword_args``; ``src/hir/keyword_args.py`` is the
+    association RULE and the parser states the binding for one call).  Reading
+    the binding rather than the operand's SHAPE is what keeps a positional
+    actual spelled ``a = b`` out of it — the shape test cannot tell the two
+    apart, and the parser can.
+    """
+    kw_values: dict = {}
+    positional: List[Any] = []
+    by_index = {i: str(n).lower() for (n, i) in (keyword_pairs or [])}
+    for i, arg in enumerate(args or []):
+        arg = arg.expr if isinstance(arg, HirCallArg) else arg
+        kw_name = by_index.get(i)
+        if kw_name is not None:
+            kw_values[kw_name] = arg
+        else:
+            positional.append(arg)
+
+    bound: List[Optional[HirExpr]] = []
+    pos_idx = 0
+    for name, _default in components:
+        if name in kw_values:
+            bound.append(kw_values[name])
+        elif pos_idx < len(positional):
+            bound.append(positional[pos_idx])
+            pos_idx += 1
+        else:
+            bound.append(None)
+    return bound

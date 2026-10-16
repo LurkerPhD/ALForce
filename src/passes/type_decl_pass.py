@@ -342,6 +342,10 @@ class TypeDeclPass(Pass):
         # built from the in-scope named constants ``_bound_resolver`` reads,
         # once per unit (it depends on the unit's scope, not on a type).
         param_values = self._member_init_param_values(ctx, hu, flags)
+        # The SAME scope in expression form: a constant's value is its
+        # declaration, and the rendered table above cannot state a COMPONENT
+        # of a constant whose value is an aggregate (see ``_render_init``).
+        const_inits = self._member_init_constant_inits(ctx, hu)
         for stmt in hu.body:
             if not isinstance(stmt, HirStructureDef):
                 continue
@@ -404,6 +408,7 @@ class TypeDeclPass(Pass):
 
             def _render_init(minit: Any, cpp_elem: Any,
                              _pv: Dict[str, str] = param_values,
+                             _inits: Dict[str, Any] = const_inits,
                              _st: Any = visible_structs,
                              _fl: TypeMappingFlags = sflags
                              ) -> Optional[str]:
@@ -416,8 +421,29 @@ class TypeDeclPass(Pass):
                 # component's own type, which the fold needs for the
                 # declaration-relative questions (KIND, a MODEL inquiry on a
                 # default-kind literal).
-                from src.param_expr import resolve_hir_param_expr
-                return resolve_hir_param_expr(minit, _pv,
+                from src.param_expr import (inline_named_constants,
+                                            resolve_hir_param_expr)
+                rendered = resolve_hir_param_expr(minit, _pv,
+                                                  target_cpp_type=cpp_elem,
+                                                  struct_types=_st, flags=_fl)
+                if rendered is not None:
+                    return rendered
+                # The table above holds each constant's RENDERED SCALAR text,
+                # which cannot answer a COMPONENT of a constant whose value is
+                # an aggregate: ``integer :: stat = toml_stat%fatal`` with
+                # ``type(enum_stat), parameter :: toml_stat = enum_stat()``.
+                # The value of that designator is ``enum_stat()``'s ``fatal``
+                # component (F2018 19.3.1 makes the constant's value its
+                # declaration, 7.5.10.2 makes the component's value the
+                # constructor's), so the named constants in THIS unit's scope
+                # are substituted first and the same fold is asked again — the
+                # fold's own reduction rule (``inline_named_constants``), not a
+                # second folder.  Only reached where the fold reported nothing,
+                # so no initializer that renders today can change.
+                reduced = inline_named_constants(minit, _inits)
+                if reduced is None or reduced == minit:
+                    return None
+                return resolve_hir_param_expr(reduced, _pv,
                                               target_cpp_type=cpp_elem,
                                               struct_types=_st, flags=_fl)
 
@@ -552,6 +578,27 @@ class TypeDeclPass(Pass):
                 if rendered:
                     table[name] = rendered
         return table
+
+    def _member_init_constant_inits(self, ctx: Optional[PassContext],
+                                    hu: Optional[HirUnit] = None
+                                    ) -> Dict[str, Any]:
+        """``{name_lower: initializer HIR}`` for *hu*'s scope.
+
+        The SAME enumeration as ``_member_init_param_values`` — one
+        ``_in_scope_named_constants`` traversal, read as the constants'
+        DECLARATIONS rather than as their rendered scalar text.  A named
+        constant's value is its declaration (F2018 19.3.1), and the rendered
+        table cannot express a value that is an aggregate, so an initializer
+        that selects a COMPONENT of one (``integer :: m = p%c``) is reduced
+        through these declarations by ``param_expr.inline_named_constants``.
+
+        ARRAY constants are excluded for the same reason the rendered table
+        excludes them: a whole-array value is not a scalar, and a member
+        selection on one is not the construct this map answers.
+        """
+        return {name: sym.init_value
+                for name, sym in self._in_scope_named_constants(ctx, hu)
+                if not _is_array_symbol(sym)}
 
     @staticmethod
     def _fold_int(value: Any, gs: Any = None) -> Optional[int]:

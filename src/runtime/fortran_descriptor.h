@@ -1725,11 +1725,16 @@ inline T minval(const fortran_array<T, Rank>& a) {
 
 // MAXLOC / MINLOC carry ``dim`` for the same reason their v2 counterparts do:
 // the lowering emits ``MAXLOC(WORK(l:u), 1)`` positionally, so without the
-// parameter the call does not compile.  For a rank-1 array the one dimension
-// IS the one DIM selects, so it is accepted and ignored.
+// parameter the call does not compile.  The DIM forms themselves are declared
+// in array_intrinsics_v2.h beside the rest of the standard's argument list
+// (ARRAY[, DIM][, MASK]); what stays here is the whole-array form, which has
+// no DIM to name.  Keeping a defaulted ``dim`` here as well would give
+// ``MAXLOC(A, 1)`` two equally good candidates with identical parameter lists
+// — an ambiguity rather than a preference — so the parameter is gone, and the
+// DIM form now returns ARRAY's shape with that dimension removed instead of
+// silently ignoring DIM the way a rank-1-only body must.
 template <typename R = f2c_i4, typename T, int Rank>
-inline R maxloc(const fortran_array<T, Rank>& a, int dim = 0) {
-    (void)dim;
+inline R maxloc(const fortran_array<T, Rank>& a) {
     const T* d = a.base();
     int idx = 0;
     for (ptrdiff_t i = 1; i < a.size(); ++i) if (d[i] > d[idx]) idx = (int)i;
@@ -1737,8 +1742,7 @@ inline R maxloc(const fortran_array<T, Rank>& a, int dim = 0) {
 }
 
 template <typename R = f2c_i4, typename T, int Rank>
-inline R minloc(const fortran_array<T, Rank>& a, int dim = 0) {
-    (void)dim;
+inline R minloc(const fortran_array<T, Rank>& a) {
     const T* d = a.base();
     int idx = 0;
     for (ptrdiff_t i = 1; i < a.size(); ++i) if (d[i] < d[idx]) idx = (int)i;
@@ -1774,6 +1778,35 @@ to_array(const implied_do<Func>& ido) {
     using T = typename implied_do<Func>::value_type;
     std::vector<T> buf;
     ido.for_each([&](auto&& v) { buf.push_back(static_cast<T>(v)); });
+    arr<T, 1> r(static_cast<int>(buf.size()));
+    std::copy(buf.begin(), buf.end(), r.data());
+    return r;
+}
+
+// ── An ac-value-LIST as an ARRAY VALUE ──────────────────────────
+// The list form of the same materialization (see the declaration in
+// f2c_implied_do.h): every piece is a scalar value or an implied-DO, and the
+// container holds them concatenated in the order written.  The pieces are
+// visited through ``visit_implied_value``, so a generator contributes the
+// values its body produces — nested implied-DOs included — and the walk is
+// the same one an I/O list makes.
+//
+// The element is filled by ASSIGNMENT rather than construction: Fortran
+// converts each ac-value to the constructor's element type, and for a
+// CHARACTER element type that conversion exists only as assignment
+// (``fstring_dyn`` has ``operator=(const char*)`` and no converting
+// constructor), so constructing from the piece would refuse a list the
+// standard allows.
+template <typename T, typename... Pieces>
+inline arr<T, 1> ac_values(const std::tuple<Pieces...>& pieces) {
+    std::vector<T> buf;
+    std::apply([&](const Pieces&... p) {
+        (visit_implied_value(p, [&](auto&& v) {
+            T elem{};
+            elem = v;
+            buf.push_back(elem);
+        }), ...);
+    }, pieces);
     arr<T, 1> r(static_cast<int>(buf.size()));
     std::copy(buf.begin(), buf.end(), r.data());
     return r;

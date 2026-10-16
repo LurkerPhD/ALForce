@@ -99,6 +99,453 @@ inline auto dconjg(const A& a) -> decltype(f2c::dconjg(a.to_arr())) {
 // complement, and a rule stated twice in two headers overlaps instead of
 // partitioning (see the note on f2c::is_array_like there).
 
+// ═══ The optional DIM and MASK arguments of the reductions ═══════
+//
+// Every reduction is spelled NAME(ARRAY [, DIM] [, MASK]) in the standard
+// (F2018 16.9.121 SUM, 16.9.123 MAXLOC, 16.9.133 PRODUCT, ...), and the
+// lowering emits those arguments POSITIONALLY, in the order the source wrote
+// them — the standard's own order.  So `SUM(A, 1, M)` reaches the runtime as
+// ``f2c::sum(a, 1, m)`` and one overload per written form is the whole of the
+// answer.  Two facts shape the set below:
+//
+//   * DIM is INTEGER and MASK is LOGICAL, so the two optional arguments are
+//     told apart by TYPE and never by a flag: `sum(a, 1)` cannot be the masked
+//     form and `sum(a, .true.)` cannot be the DIM form.  IALL's five forms
+//     already rest on the same fact; these are that precedent applied to the
+//     reductions that return a VALUE.
+//
+//   * DIM changes the RESULT's shape.  Absent, a reduction gives a scalar of
+//     ARRAY's element type; present, it gives ARRAY's shape with that
+//     dimension removed — which for a rank-1 ARRAY is STILL the scalar
+//     (16.9.121: "if DIM is present and ARRAY has rank one, the result is
+//     scalar").  RANK is what decides that, so `reduce_shape` states the rule
+//     once and every DIM form reads its result type from it.  Rank is also
+//     the one thing the ``array_like_rank1`` shape cannot hand back, which is
+//     why the DIM forms below are written per rank while the whole-array and
+//     MASK forms stay open over the array-like shape.
+//
+// A MASK is conformable with ARRAY (same shape), so the two share one element
+// order and the selector is a FLAT INDEX — exactly as bit_fold_masked takes
+// it, and for the reason bit_fold_dim_walk records: a nullable mask pointer
+// tested with ``p == nullptr || p[i]`` is undefined even when guarded, because
+// the compiler may fold the guard away and evaluate the dereference anyway
+// (measured: the unmasked form SIGSEGV'd with this = 0x0).
+
+// The identity of each VALUE fold, on the array's own element type.  Explicit
+// rather than default-constructed because the standard fixes these RESULTS:
+// SUM over nothing is 0, PRODUCT is 1, MAXVAL is -HUGE and MINVAL is +HUGE
+// (16.9.121 / 16.9.133 / 16.9.122 / 16.9.124).
+template<typename T> inline T reduce_ident_sum()     { return T(0); }
+template<typename T> inline T reduce_ident_product() { return T(1); }
+template<typename T> inline T reduce_ident_maxval()  { return static_cast<T>(-std::numeric_limits<T>::max()); }
+template<typename T> inline T reduce_ident_minval()  { return static_cast<T>(std::numeric_limits<T>::max()); }
+
+// The folds, named once each so that one reduction's whole-array, DIM and MASK
+// forms cannot disagree about what it does.
+template<typename T> inline T reduce_fold_sum(T x, T y)     { return x + y; }
+template<typename T> inline T reduce_fold_product(T x, T y) { return x * y; }
+template<typename T> inline T reduce_fold_maxval(T x, T y)  { return x > y ? x : y; }
+template<typename T> inline T reduce_fold_minval(T x, T y)  { return x < y ? x : y; }
+
+// A SCALAR MASK arrives at BOTH spellings the lowering produces: the C++ bool
+// a `.true.`/`.false.` literal becomes, and the f2c_l4/f2c_l8 a LOGICAL has
+// when it crossed the ABI (`sum(input, mask)` with ``logical :: mask`` —
+// gap_dg_optional_absent_4).  The second is a class with an EXPLICIT
+// operator bool, so it can never reach a ``bool`` parameter on its own;
+// admitting both here explicitly is what keeps this overload disjoint from the
+// ARRAY-MASK one beside it.  is_f2c_logical is the runtime's one statement of
+// what a LOGICAL is — reused, not restated.
+template<typename M> struct is_scalar_mask
+    : std::integral_constant<bool, std::is_same<M, bool>::value ||
+                                   is_f2c_logical<M>::value> {};
+
+// LOGICAL has four widths, and ANY/ALL/COUNT accept an array of any of them:
+// f2c_l4 and f2c_l8 are the classes, f2c_l1/f2c_l2 the int8_t/int16_t the 1-
+// and 2-byte widths alias (``logical*1`` is emitted as ``signed char``).
+// Constraining on the ELEMENT type is what lets the whole-array form be
+// declared over the array-like shape instead of for one container: a POINTER
+// array and a section view carry a LOGICAL too.
+template<typename T> struct is_logical_elem
+    : std::integral_constant<bool, is_f2c_logical<T>::value ||
+                                   std::is_same<T, f2c_l1>::value ||
+                                   std::is_same<T, f2c_l2>::value> {};
+
+// The shape DIM produces: ARRAY's own with that dimension removed, and the
+// SCALAR for a rank-1 ARRAY (16.9.121's explicit case).  Written over the
+// RESULT element type R, which differs from the array's for the INDEX
+// reductions (MAXLOC gives an integer, ANY gives a LOGICAL).
+template<typename R, int N> struct reduce_shape { using type = arr<R, N - 1>; };
+template<typename R>         struct reduce_shape<R, 1> { using type = R; };
+
+// The INDEX reductions' accumulator: the best value seen so far and its
+// 1-based position, position 0 meaning "nothing selected yet".  The position
+// is what makes an all-false MASK answer 0 without needing an ordering
+// IDENTITY for the element type — which a CHARACTER array has not got
+// (MAXLOC over a character array is what gap_dg_pr97272 exercises).
+template<typename T> struct reduce_best { T value; int pos; };
+
+// Reduce ARRAY along ``dim``, admitting only the elements ``selected``
+// accepts.  T is the array's element type and R the RESULT's — they differ for
+// the index and logical reductions — so both are named at the call.
+//
+// Storage is column-major with stride[d] the product of the extents below d,
+// the same flat index ``arr::operator()`` computes, so the rank-N walk is a
+// plain odometer over the RESULT's indices with the reduced dimension
+// enumerated inside it; bit_fold_dim_walk is the same walk.  A rank-1 ARRAY
+// has no such walk: the reduced dimension IS the whole array, so that arm
+// collapses to one pass and the standard's scalar result falls out of
+// reduce_shape rather than being written twice.
+template<typename R, typename T, int N, typename Acc, typename Step,
+         typename Finish, typename Sel>
+inline typename reduce_shape<R, N>::type
+reduce_dim(const arr<T, N>& a, int dim, Acc init, Step step, Finish finish,
+           Sel selected) {
+    if constexpr (N == 1) {
+        (void)dim;   // the only dimension IS the one DIM selects
+        Acc acc = init;
+        const int n = a.dims()[0];
+        for (int i = 0; i < n; ++i)
+            if (selected(i)) acc = step(acc, a.data()[i], i);
+        return finish(acc);
+    } else {
+        std::array<int, N - 1> rdims{};
+        int k = 0;
+        for (int d = 0; d < N; ++d) if (d != dim - 1) rdims[k++] = a.dims()[d];
+        arr<R, N - 1> r(rdims);
+        int stride[N];
+        { int s = 1; for (int d = 0; d < N; ++d) { stride[d] = s; s *= a.dims()[d]; } }
+        const int span = a.dims()[dim - 1];
+        const int stepx = stride[dim - 1];
+        std::array<int, N - 1> ridx{};
+        const int rn = static_cast<int>(r.capacity());
+        for (int q = 0; q < rn; ++q) {
+            int base = 0, kk = 0;
+            for (int d = 0; d < N; ++d) {
+                if (d == dim - 1) continue;
+                base += ridx[kk++] * stride[d];
+            }
+            Acc acc = init;
+            for (int j = 0; j < span; ++j) {
+                const int p = base + j * stepx;
+                if (selected(p)) acc = step(acc, a.data()[p], j);
+            }
+            r.data()[q] = finish(acc);
+            for (int d = 0; d < N - 1; ++d) { if (++ridx[d] < rdims[d]) break; ridx[d] = 0; }
+        }
+        return r;
+    }
+}
+
+// The five argument forms a VALUE reduction carries on top of its whole-array
+// form.  One macro because SUM, PRODUCT, MAXVAL and MINVAL differ only in
+// their identity and their fold, and a second spelling of the same five forms
+// is exactly how one of them drifts.
+#define F2C_VALUE_REDUCTION(NAME, IDENT, FOLD)                                 \
+    /* MASK alone, as an ARRAY conformable with ARRAY */                       \
+    template<typename A, typename Am, typename = array_like_rank1<A>,          \
+             typename = array_like_rank1<Am>>                                  \
+    inline auto NAME(const A& a, const Am& m) {                                \
+        using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>; \
+        T acc = IDENT<T>();                                                    \
+        auto* d = a.data(); auto* p = m.data();                                \
+        for (int i = 0; i < (int)a.capacity(); i++)                            \
+            if (static_cast<bool>(p[i])) acc = FOLD(acc, d[i]);                \
+        return acc;                                                            \
+    }                                                                          \
+    /* MASK alone, as a SCALAR */                                              \
+    template<typename A, typename M, typename = array_like_rank1<A>,           \
+             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>     \
+    inline auto NAME(const A& a, M m) {                                        \
+        using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>; \
+        T acc = IDENT<T>();                                                    \
+        if (!static_cast<bool>(m)) return acc;                                 \
+        auto* d = a.data();                                                    \
+        for (int i = 0; i < (int)a.capacity(); i++) acc = FOLD(acc, d[i]);     \
+        return acc;                                                            \
+    }                                                                          \
+    /* DIM */                                                                  \
+    template<typename T, int N>                                                \
+    inline typename reduce_shape<T, N>::type NAME(const arr<T, N>& a, int dim) \
+        { return reduce_dim<T>(a, dim, IDENT<T>(),                             \
+                               [](T x, T v, int) { return FOLD(x, v); },       \
+                               [](T x) { return x; },                          \
+                               [](int) { return true; }); }                    \
+    /* DIM + MASK as an ARRAY */                                               \
+    template<typename T, int N, typename M, typename = array_like_rank1<M>>    \
+    inline typename reduce_shape<T, N>::type NAME(const arr<T, N>& a, int dim, \
+                                                  const M& m) {                \
+        const auto* p = m.data();                                              \
+        return reduce_dim<T>(a, dim, IDENT<T>(),                               \
+                             [](T x, T v, int) { return FOLD(x, v); },         \
+                             [](T x) { return x; },                            \
+                             [p](int i) { return static_cast<bool>(p[i]); });  \
+    }                                                                          \
+    /* DIM + MASK as a SCALAR */                                               \
+    template<typename T, int N, typename M,                                    \
+             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>     \
+    inline typename reduce_shape<T, N>::type NAME(const arr<T, N>& a, int dim, \
+                                                  M m) {                       \
+        const bool s = static_cast<bool>(m);                                   \
+        return reduce_dim<T>(a, dim, IDENT<T>(),                               \
+                             [](T x, T v, int) { return FOLD(x, v); },         \
+                             [](T x) { return x; }, [s](int) { return s; });   \
+    }
+
+F2C_VALUE_REDUCTION(sum,     reduce_ident_sum,     reduce_fold_sum)
+F2C_VALUE_REDUCTION(product, reduce_ident_product, reduce_fold_product)
+F2C_VALUE_REDUCTION(maxval,  reduce_ident_maxval,  reduce_fold_maxval)
+F2C_VALUE_REDUCTION(minval,  reduce_ident_minval,  reduce_fold_minval)
+#undef F2C_VALUE_REDUCTION
+
+// ═══ The same forms over the DESCRIPTOR representation ══════════
+//
+// ``f2c::array<T,N,f2c::abi>`` IS ``f2c::fortran_array<T,N>``
+// (array_dispatch.h), the byte-exact mirror of a native Fortran descriptor,
+// and it is a DIFFERENT CLASS from ``arr<T,N>``.  Nothing above reaches it:
+// the concept-based forms ask for data()+capacity() and it has base()+size(),
+// and the DIM forms are written for the concrete ``arr<T,N>``.  So an
+// ALLOCATABLE local — which the generator emits as this descriptor, correctly
+// — could not be passed to SUM/MAXVAL/SHAPE at all.
+//
+// fortran_descriptor.h already states the rule these follow — "mirror every
+// operation on BOTH array types (audit 3.14/3.14a)" — and already carries the
+// whole-array mirrors for SIZE / SUM / PRODUCT / MAXVAL / MINVAL / MAXLOC /
+// MINLOC.  What was missing is the standard's OPTIONAL arguments and the
+// inquiry functions, so ``SUM(A, 1, M)`` and ``SHAPE(A)`` on a descriptor had
+// no overload.  They are declared HERE rather than beside those mirrors
+// because the walk, the result shapes and the folds they are written in terms
+// of all live in this file, and a second spelling of the same five forms is
+// exactly how one of them drifts.  This header is included after
+// fortran_descriptor.h (see common.h), so the descriptor type is complete by
+// the time these are declared.
+
+// The walk, mirrored.  Element access goes through ``flat_elem`` — the
+// descriptor's OWN spelling for a flat column-major element, the same walk
+// ``fill`` uses — so this and the whole-array mirrors cannot disagree about
+// which index names which element.  The extents are the descriptor's own, so
+// a non-1 lower bound set by ALLOCATE is irrelevant to the walk (it changes
+// no element's POSITION) and correct in the bounds intrinsics below.
+template<typename R, typename T, int Rank, typename Acc, typename Step,
+         typename Finish, typename Sel>
+inline typename reduce_shape<R, Rank>::type
+reduce_dim(const fortran_array<T, Rank>& a, int dim, Acc init, Step step,
+           Finish finish, Sel selected) {
+    if constexpr (Rank == 1) {
+        (void)dim;   // the only dimension IS the one DIM selects
+        Acc acc = init;
+        const ptrdiff_t n = a.extent(0);
+        for (ptrdiff_t i = 0; i < n; ++i)
+            if (selected(static_cast<int>(i)))
+                acc = step(acc, a.flat_elem(static_cast<int>(i)),
+                           static_cast<int>(i));
+        return finish(acc);
+    } else {
+        std::array<int, Rank - 1> rdims{};
+        int k = 0;
+        for (int d = 0; d < Rank; ++d)
+            if (d != dim - 1) rdims[k++] = a.extent(d);
+        arr<R, Rank - 1> r(rdims);
+        int stride[Rank];
+        { int s = 1; for (int d = 0; d < Rank; ++d) { stride[d] = s; s *= a.extent(d); } }
+        const int span = a.extent(dim - 1);
+        const int stepx = stride[dim - 1];
+        std::array<int, Rank - 1> ridx{};
+        const int rn = static_cast<int>(r.capacity());
+        for (int q = 0; q < rn; ++q) {
+            int base = 0, kk = 0;
+            for (int d = 0; d < Rank; ++d) {
+                if (d == dim - 1) continue;
+                base += ridx[kk++] * stride[d];
+            }
+            Acc acc = init;
+            for (int j = 0; j < span; ++j) {
+                const int p = base + j * stepx;
+                if (selected(p)) acc = step(acc, a.flat_elem(p), j);
+            }
+            r.data()[q] = finish(acc);
+            for (int d = 0; d < Rank - 1; ++d) { if (++ridx[d] < rdims[d]) break; ridx[d] = 0; }
+        }
+        return r;
+    }
+}
+
+// The five argument forms, per descriptor.  Same shapes as the macro above and
+// for the same reasons; only the container and its accessors differ.
+#define F2C_VALUE_REDUCTION_DESC(NAME, IDENT, FOLD)                             \
+    template<typename T, int Rank, typename M, typename = array_like_rank1<M>>  \
+    inline T NAME(const fortran_array<T, Rank>& a, const M& m) {                \
+        auto* p = m.data(); T acc = IDENT<T>();                                 \
+        for (ptrdiff_t i = 0; i < a.size(); ++i)                                \
+            if (static_cast<bool>(p[i]))                                        \
+                acc = FOLD(acc, a.flat_elem(static_cast<int>(i)));              \
+        return acc;                                                             \
+    }                                                                           \
+    template<typename T, int Rank, typename M,                                  \
+             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>      \
+    inline T NAME(const fortran_array<T, Rank>& a, M m) {                       \
+        T acc = IDENT<T>();                                                     \
+        if (!static_cast<bool>(m)) return acc;                                  \
+        for (ptrdiff_t i = 0; i < a.size(); ++i)                                \
+            acc = FOLD(acc, a.flat_elem(static_cast<int>(i)));                  \
+        return acc;                                                             \
+    }                                                                           \
+    template<typename T, int Rank>                                              \
+    inline typename reduce_shape<T, Rank>::type NAME(                           \
+        const fortran_array<T, Rank>& a, int dim) {                             \
+        return reduce_dim<T>(a, dim, IDENT<T>(),                                \
+                             [](T x, T v, int) { return FOLD(x, v); },          \
+                             [](T x) { return x; }, [](int) { return true; });  \
+    }                                                                           \
+    template<typename T, int Rank, typename M, typename = array_like_rank1<M>>  \
+    inline typename reduce_shape<T, Rank>::type NAME(                           \
+        const fortran_array<T, Rank>& a, int dim, const M& m) {                 \
+        const auto* p = m.data();                                               \
+        return reduce_dim<T>(a, dim, IDENT<T>(),                                \
+                             [](T x, T v, int) { return FOLD(x, v); },          \
+                             [](T x) { return x; },                             \
+                             [p](int i) { return static_cast<bool>(p[i]); });   \
+    }                                                                           \
+    template<typename T, int Rank, typename M,                                  \
+             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>      \
+    inline typename reduce_shape<T, Rank>::type NAME(                           \
+        const fortran_array<T, Rank>& a, int dim, M m) {                        \
+        const bool s = static_cast<bool>(m);                                    \
+        return reduce_dim<T>(a, dim, IDENT<T>(),                                \
+                             [](T x, T v, int) { return FOLD(x, v); },          \
+                             [](T x) { return x; }, [s](int) { return s; });    \
+    }
+
+F2C_VALUE_REDUCTION_DESC(sum,     reduce_ident_sum,     reduce_fold_sum)
+F2C_VALUE_REDUCTION_DESC(product, reduce_ident_product, reduce_fold_product)
+F2C_VALUE_REDUCTION_DESC(maxval,  reduce_ident_maxval,  reduce_fold_maxval)
+F2C_VALUE_REDUCTION_DESC(minval,  reduce_ident_minval,  reduce_fold_minval)
+#undef F2C_VALUE_REDUCTION_DESC
+
+// MAXLOC / MINLOC over a descriptor: the same index fold, with
+// reduce_best carrying the position so an all-false MASK answers 0 and a tie
+// keeps the first occurrence (16.9.123).
+#define F2C_INDEX_REDUCTION_DESC(NAME, FOLD)                                    \
+    template<typename R = f2c_i4, typename T, int Rank, typename M,             \
+             typename = array_like_rank1<M>>                                    \
+    inline R NAME(const fortran_array<T, Rank>& a, const M& m) {                \
+        auto* p = m.data();                                                     \
+        int idx = 0;                                                            \
+        for (ptrdiff_t i = 0; i < a.size(); ++i) {                              \
+            const T v = a.flat_elem(static_cast<int>(i));                       \
+            if (static_cast<bool>(p[i]) &&                                      \
+                (idx == 0 || FOLD(v, a.flat_elem(idx - 1))))                    \
+                idx = static_cast<int>(i) + 1;                                   \
+        }                                                                       \
+        return static_cast<R>(idx);                                             \
+    }                                                                           \
+    template<typename R = f2c_i4, typename T, int Rank, typename M,             \
+             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>      \
+    inline R NAME(const fortran_array<T, Rank>& a, M m) {                       \
+        if (!static_cast<bool>(m)) return R(0);                                 \
+        int idx = 0;                                                            \
+        for (ptrdiff_t i = 1; i < a.size(); ++i)                                \
+            if (FOLD(a.flat_elem(static_cast<int>(i)), a.flat_elem(idx)))        \
+                idx = static_cast<int>(i);                                      \
+        return static_cast<R>(idx + 1);                                         \
+    }                                                                           \
+    template<typename R = f2c_i4, typename T, int Rank>                         \
+    inline typename reduce_shape<R, Rank>::type NAME(                           \
+        const fortran_array<T, Rank>& a, int dim) {                             \
+        return reduce_dim<R>(                                                   \
+            a, dim, reduce_best<T>{T(), 0},                                     \
+            [](reduce_best<T> b, T v, int j) {                                  \
+                if (b.pos == 0 || FOLD(v, b.value)) { b.value = v; b.pos = j + 1; } \
+                return b; },                                                    \
+            [](reduce_best<T> b) { return static_cast<R>(b.pos); },             \
+            [](int) { return true; });                                          \
+    }                                                                           \
+    template<typename R = f2c_i4, typename T, int Rank, typename M,             \
+             typename = array_like_rank1<M>>                                    \
+    inline typename reduce_shape<R, Rank>::type NAME(                           \
+        const fortran_array<T, Rank>& a, int dim, const M& m) {                 \
+        const auto* p = m.data();                                               \
+        return reduce_dim<R>(                                                   \
+            a, dim, reduce_best<T>{T(), 0},                                     \
+            [](reduce_best<T> b, T v, int j) {                                  \
+                if (b.pos == 0 || FOLD(v, b.value)) { b.value = v; b.pos = j + 1; } \
+                return b; },                                                    \
+            [](reduce_best<T> b) { return static_cast<R>(b.pos); },             \
+            [p](int i) { return static_cast<bool>(p[i]); });                    \
+    }                                                                           \
+    template<typename R = f2c_i4, typename T, int Rank, typename M,             \
+             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>      \
+    inline typename reduce_shape<R, Rank>::type NAME(                           \
+        const fortran_array<T, Rank>& a, int dim, M m) {                        \
+        const bool s = static_cast<bool>(m);                                    \
+        return reduce_dim<R>(                                                   \
+            a, dim, reduce_best<T>{T(), 0},                                     \
+            [](reduce_best<T> b, T v, int j) {                                  \
+                if (b.pos == 0 || FOLD(v, b.value)) { b.value = v; b.pos = j + 1; } \
+                return b; },                                                    \
+            [](reduce_best<T> b) { return static_cast<R>(b.pos); },             \
+            [s](int) { return s; });                                            \
+    }
+
+F2C_INDEX_REDUCTION_DESC(maxloc, reduce_fold_maxval)
+F2C_INDEX_REDUCTION_DESC(minloc, reduce_fold_minval)
+#undef F2C_INDEX_REDUCTION_DESC
+
+// ── The inquiry functions over a descriptor ─────────────────────
+// SHAPE / LBOUND / UBOUND without DIM, the three the lowering emits for an
+// ALLOCATABLE or assumed-shape array (`SHAPE(b)`, gap_dg_bounds_check_20).
+// The single-argument DIM forms of LBOUND/UBOUND already reach a descriptor
+// through ``array_like_bounds`` (it has extent()+lbound(), which is that
+// concept's whole content); only the WHOLE-ARRAY form needs a rank to size
+// its result, and rank is the descriptor's own template parameter.
+template<typename T, int Rank>
+inline arr<int, 1> shape(const fortran_array<T, Rank>& a) {
+    arr<int, 1> r(std::array<int, 1>{Rank});
+    for (int d = 0; d < Rank; ++d) r.data()[d] = a.extent(d);
+    return r;
+}
+
+template<typename R = f2c_i4, typename T, int Rank>
+inline arr<R, 1> lbound(const fortran_array<T, Rank>& a) {
+    arr<R, 1> r(std::array<int, 1>{Rank});
+    for (int d = 0; d < Rank; ++d) r.data()[d] = static_cast<R>(a.lbound(d));
+    return r;
+}
+
+template<typename R = f2c_i4, typename T, int Rank>
+inline arr<R, 1> ubound(const fortran_array<T, Rank>& a) {
+    arr<R, 1> r(std::array<int, 1>{Rank});
+    for (int d = 0; d < Rank; ++d)
+        r.data()[d] = static_cast<R>(a.lbound(d) + a.extent(d) - 1);
+    return r;
+}
+
+// COUNT over a descriptor — the one logical reduction the corpus reached in
+// this shape (`count(a)` on an ALLOCATABLE LOGICAL array).  ANY/ALL are given
+// their scalar form here too so the family is complete rather than
+// surprising by omission.
+template<typename T, int Rank,
+         typename std::enable_if_t<is_logical_elem<T>::value, int> = 0>
+inline bool any(const fortran_array<T, Rank>& a) {
+    for (ptrdiff_t i = 0; i < a.size(); ++i)
+        if (static_cast<bool>(a.flat_elem(static_cast<int>(i)))) return true;
+    return false;
+}
+template<typename T, int Rank,
+         typename std::enable_if_t<is_logical_elem<T>::value, int> = 0>
+inline bool all(const fortran_array<T, Rank>& a) {
+    for (ptrdiff_t i = 0; i < a.size(); ++i)
+        if (!static_cast<bool>(a.flat_elem(static_cast<int>(i)))) return false;
+    return true;
+}
+template<typename R = f2c_i4, typename T, int Rank,
+         typename std::enable_if_t<is_logical_elem<T>::value, int> = 0>
+inline R count(const fortran_array<T, Rank>& a) {
+    R c = 0;
+    for (ptrdiff_t i = 0; i < a.size(); ++i)
+        if (static_cast<bool>(a.flat_elem(static_cast<int>(i)))) c++;
+    return c;
+}
+
 // ── SUM ─────────────────────────────────────────────────────────
 template<typename A, typename = array_like_rank1<A>>
 inline auto sum(const A& a) {
@@ -167,6 +614,78 @@ inline R minloc(const A& a, int dim = 0) {
     int idx = 0; for (int i = 1; i < (int)a.capacity(); i++) if (a.data()[i] < a.data()[idx]) idx = i;
     return static_cast<R>(idx + 1);
 }
+
+// The MASK and DIM forms of the two, the same five shapes the value
+// reductions carry (see the note on DIM/MASK above).  The difference is the
+// accumulator: the result is an INDEX, so what is folded is reduce_best —
+// value plus the position it was first seen at.  Two consequences the tests
+// pin down: an all-false MASK answers 0 (position 0 is "nothing selected";
+// gfortran agrees — scalar_mask_1's STOP 8), and a TIE keeps the FIRST
+// occurrence, which the fold's strict comparison gives for free (16.9.123).
+#define F2C_INDEX_REDUCTION(NAME, FOLD)                                        \
+    /* MASK alone, as an ARRAY conformable with ARRAY */                       \
+    template<typename R = f2c_i4, typename A, typename Am,                     \
+             typename = array_like_rank1<A>, typename = array_like_rank1<Am>> \
+    inline R NAME(const A& a, const Am& m) {                                   \
+        using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>; \
+        auto* d = a.data(); auto* p = m.data(); int idx = 0;                   \
+        for (int i = 0; i < (int)a.capacity(); i++)                            \
+            if (static_cast<bool>(p[i]) && (idx == 0 || FOLD(d[i], d[idx - 1])))\
+                idx = i + 1;                                                   \
+        return static_cast<R>(idx);                                            \
+    }                                                                          \
+    /* MASK alone, as a SCALAR */                                              \
+    template<typename R = f2c_i4, typename A, typename M,                      \
+             typename = array_like_rank1<A>,                                   \
+             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>     \
+    inline R NAME(const A& a, M m) {                                           \
+        using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;\
+        if (!static_cast<bool>(m)) return R(0);   /* nothing selected */       \
+        auto* d = a.data(); int idx = 0;                                       \
+        for (int i = 1; i < (int)a.capacity(); i++)                            \
+            if (FOLD(d[i], d[idx])) idx = i;                                   \
+        return static_cast<R>(idx + 1);                                        \
+    }                                                                          \
+    /* DIM */                                                                  \
+    template<typename R = f2c_i4, typename T, int N>                           \
+    inline typename reduce_shape<R, N>::type NAME(const arr<T, N>& a, int dim) \
+        { return reduce_dim<R>(                                                 \
+              a, dim, reduce_best<T>{T(), 0},                                  \
+              [](reduce_best<T> b, T v, int j) {                               \
+                  if (b.pos == 0 || FOLD(v, b.value)) { b.value = v; b.pos = j + 1; } \
+                  return b; },                                                 \
+              [](reduce_best<T> b) { return static_cast<R>(b.pos); },          \
+              [](int) { return true; }); }                                     \
+    /* DIM + MASK as an ARRAY */                                               \
+    template<typename R = f2c_i4, typename T, int N, typename M,               \
+             typename = array_like_rank1<M>>                                   \
+    inline typename reduce_shape<R, N>::type NAME(const arr<T, N>& a, int dim, \
+                                                  const M& m) {                \
+        const auto* p = m.data();                                              \
+        return reduce_dim<R>(                                                  \
+              a, dim, reduce_best<T>{T(), 0},                                  \
+              [](reduce_best<T> b, T v, int j) {                               \
+                  if (b.pos == 0 || FOLD(v, b.value)) { b.value = v; b.pos = j + 1; } \
+                  return b; },                                                 \
+              [](reduce_best<T> b) { return static_cast<R>(b.pos); },          \
+              [p](int i) { return static_cast<bool>(p[i]); }); }               \
+    /* DIM + MASK as a SCALAR */                                               \
+    template<typename R = f2c_i4, typename T, int N, typename M,               \
+             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>     \
+    inline typename reduce_shape<R, N>::type NAME(const arr<T, N>& a, int dim, \
+                                                  M m) {                       \
+        const bool s = static_cast<bool>(m);                                   \
+        return reduce_dim<R>(                                                  \
+              a, dim, reduce_best<T>{T(), 0},                                  \
+              [](reduce_best<T> b, T v, int j) {                               \
+                  if (b.pos == 0 || FOLD(v, b.value)) { b.value = v; b.pos = j + 1; } \
+                  return b; },                                                 \
+              [](reduce_best<T> b) { return static_cast<R>(b.pos); },          \
+              [s](int) { return s; }); }
+
+F2C_INDEX_REDUCTION(maxloc, reduce_fold_maxval)
+F2C_INDEX_REDUCTION(minloc, reduce_fold_minval)
+#undef F2C_INDEX_REDUCTION
 
 // ── SIZE ────────────────────────────────────────────────────────
 template<typename R = f2c_i4, typename A, typename = array_like_rank1<A>>
@@ -698,28 +1217,192 @@ inline arr<T, 1> spread(const T& source, D dim, C ncopies) {
     return r;
 }
 
+// ── The ELEMENT type of an array-like value ──────────────────────
+// What the two LOGICAL-only reductions below have to constrain on.  Stated
+// once, over the accessor the array-like shape is defined by, so a container
+// that carries a LOGICAL through any spelling (``arr``, ``farrs_view``, the
+// POINTER-array shim, a section view) is covered by the same clause.
+template<typename A>
+using array_elem_t = std::remove_cv_t<std::remove_pointer_t<
+    decltype(std::declval<const A&>().data())>>;
+
 // ── ANY / ALL / COUNT ───────────────────────────────────────────
-template<int N> inline bool any(const arr<f2c_l4, N>& a) {
-    for (int i = 0; i < a.capacity(); i++) if (a.data()[i]) return true; return false;
+// The whole-array forms are declared over the array-like SHAPE and constrained
+// on the ELEMENT being a LOGICAL, rather than for one container type.  The two
+// concrete ``arr<f2c_l4, N>``/``arr<f2c_l8, N>`` overloads these replace
+// covered two of LOGICAL's four widths and exactly one storage kind, so a
+// LOGICAL*1 array (``signed char``) and a POINTER array of any width all fell
+// through to "no matching function" — the same gap the element-wise accept
+// above records for the arithmetic intrinsics.
+template<typename A, typename = array_like_rank1<A>,
+         typename = std::enable_if_t<is_logical_elem<array_elem_t<A>>::value, int>>
+inline bool any(const A& a) {
+    for (int i = 0; i < (int)a.capacity(); i++)
+        if (static_cast<bool>(a.data()[i])) return true;
+    return false;
 }
-template<int N> inline bool all(const arr<f2c_l4, N>& a) {
-    for (int i = 0; i < a.capacity(); i++) if (!a.data()[i]) return false; return true;
+template<typename A, typename = array_like_rank1<A>,
+         typename = std::enable_if_t<is_logical_elem<array_elem_t<A>>::value, int>>
+inline bool all(const A& a) {
+    for (int i = 0; i < (int)a.capacity(); i++)
+        if (!static_cast<bool>(a.data()[i])) return false;
+    return true;
 }
-template<typename R = f2c_i4, int N> inline R count(const arr<f2c_l4, N>& a) {
-    f2c_i4 c = 0; for (int i = 0; i < a.capacity(); i++) if (a.data()[i]) c++; return c;
+template<typename R = f2c_i4, typename A, typename = array_like_rank1<A>,
+         typename = std::enable_if_t<is_logical_elem<array_elem_t<A>>::value, int>>
+inline R count(const A& a) {
+    R c = 0;
+    for (int i = 0; i < (int)a.capacity(); i++)
+        if (static_cast<bool>(a.data()[i])) c++;
+    return c;
 }
-// 8-byte LOGICAL: the file's default LOGICAL under -i8, or an explicit
-// LOGICAL*8.  A separate overload because f2c_l8 is a distinct type from
-// f2c_l4 (and from f2c_l1/f2c_l2, which alias the integers).
-template<int N> inline bool any(const arr<f2c_l8, N>& a) {
-    for (int i = 0; i < a.capacity(); i++) if (a.data()[i]) return true; return false;
+
+// ANY/ALL/COUNT also carry DIM and MASK (16.9.35 / 16.9.13 / 16.9.53), in the
+// same five shapes the value reductions have.  They differ from those in what
+// the fold PRODUCES: ANY and ALL give a LOGICAL — f2c_l4, the width the
+// lowering assigns their result to (``b = f2c::any(a > 0.5f, 1)`` with
+// ``b :: logical(kind=4)``, gap_dg_any_all_1) — and COUNT an integer of the
+// caller's R.  The array's own element width does not decide that, so the
+// accumulator's type is stated separately from the array's in each form.
+//
+// ANY and ALL fold a LOGICAL into a LOGICAL: the identity is .FALSE. / .TRUE.
+// and the step is the truth-valued OR / AND.  Both are written through
+// f2c_l4's own operators so the canonical .TRUE. pattern of the target
+// compiler is what lands in the result array, not a C++ 1.
+template<typename A, typename Am, typename = array_like_rank1<A>,
+         typename = array_like_rank1<Am>>
+inline bool any(const A& a, const Am& m) {
+    auto* d = a.data(); auto* p = m.data();
+    for (int i = 0; i < (int)a.capacity(); i++)
+        if (static_cast<bool>(p[i]) && static_cast<bool>(d[i])) return true;
+    return false;
 }
-template<int N> inline bool all(const arr<f2c_l8, N>& a) {
-    for (int i = 0; i < a.capacity(); i++) if (!a.data()[i]) return false; return true;
+template<typename A, typename M, typename = array_like_rank1<A>,
+         typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>
+inline bool any(const A& a, M m) {
+    return static_cast<bool>(m) ? any(a) : false;
 }
-template<typename R = f2c_i4, int N> inline R count(const arr<f2c_l8, N>& a) {
-    f2c_i8 c = 0; for (int i = 0; i < a.capacity(); i++) if (a.data()[i]) c++; return c;
+template<typename A, typename Am, typename = array_like_rank1<A>,
+         typename = array_like_rank1<Am>>
+inline bool all(const A& a, const Am& m) {
+    auto* d = a.data(); auto* p = m.data();
+    for (int i = 0; i < (int)a.capacity(); i++)
+        if (static_cast<bool>(p[i]) && !static_cast<bool>(d[i])) return false;
+    return true;
 }
+template<typename A, typename M, typename = array_like_rank1<A>,
+         typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>
+inline bool all(const A& a, M m) {
+    return static_cast<bool>(m) ? all(a) : true;
+}
+template<typename R = f2c_i4, typename A, typename Am,
+         typename = array_like_rank1<A>, typename = array_like_rank1<Am>>
+inline R count(const A& a, const Am& m) {
+    auto* d = a.data(); auto* p = m.data(); R c = 0;
+    for (int i = 0; i < (int)a.capacity(); i++)
+        if (static_cast<bool>(p[i]) && static_cast<bool>(d[i])) c++;
+    return c;
+}
+template<typename R = f2c_i4, typename A, typename M,
+         typename = array_like_rank1<A>,
+         typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>
+inline R count(const A& a, M m) {
+    return static_cast<bool>(m) ? count<R>(a) : R(0);
+}
+
+// The DIM forms.  Each is written once per reduction rather than through a
+// macro because the accumulator and the result element type differ per name
+// (ANY: f2c_l4 either side; COUNT: R either side) and a shared body would have
+// to be parameterised on both, which is more machinery than three bodies.
+template<typename R = f2c_i4, typename T, int N,
+         typename std::enable_if_t<is_logical_elem<T>::value, int> = 0>
+inline typename reduce_shape<f2c_l4, N>::type any(const arr<T, N>& a, int dim) {
+    return reduce_dim<f2c_l4>(
+        a, dim, f2c_l4(0),
+        [](f2c_l4 c, T v, int) { return c || f2c_l4(static_cast<bool>(v)); },
+        [](f2c_l4 c) { return c; }, [](int) { return true; });
+}
+template<typename R = f2c_i4, typename T, int N,
+         typename std::enable_if_t<is_logical_elem<T>::value, int> = 0>
+inline typename reduce_shape<f2c_l4, N>::type all(const arr<T, N>& a, int dim) {
+    return reduce_dim<f2c_l4>(
+        a, dim, f2c_l4(F2C_LOGICAL_TRUE_4),
+        [](f2c_l4 c, T v, int) { return c && f2c_l4(static_cast<bool>(v)); },
+        [](f2c_l4 c) { return c; }, [](int) { return true; });
+}
+template<typename R = f2c_i4, typename T, int N,
+         typename std::enable_if_t<is_logical_elem<T>::value, int> = 0>
+inline typename reduce_shape<R, N>::type count(const arr<T, N>& a, int dim) {
+    return reduce_dim<R>(
+        a, dim, R(0),
+        [](R c, T v, int) { return c + R(static_cast<bool>(v) ? 1 : 0); },
+        [](R c) { return c; }, [](int) { return true; });
+}
+
+// The DIM + MASK forms, array mask and scalar mask.  These are the shapes the
+// masking tests are written at — `SUM(A, 1, M)` (16.9.121's full argument
+// list) and `MAXLOC(A, 1, .FALSE.)` (gap_dg_scalar_mask_1) — and the mask is
+// the SELECTOR the shared walk already takes, so the body is the same walk
+// with a different admission test and no second index.
+template<typename R = f2c_i4, typename T, int N, typename M,
+         typename = array_like_rank1<M>,
+         typename std::enable_if_t<is_logical_elem<T>::value, int> = 0>
+inline typename reduce_shape<f2c_l4, N>::type any(const arr<T, N>& a, int dim,
+                                                  const M& m) {
+    const auto* p = m.data();
+    return reduce_dim<f2c_l4>(
+        a, dim, f2c_l4(0),
+        [](f2c_l4 c, T v, int) { return c || f2c_l4(static_cast<bool>(v)); },
+        [](f2c_l4 c) { return c; },
+        [p](int i) { return static_cast<bool>(p[i]); });
+}
+template<typename R = f2c_i4, typename T, int N, typename M,
+         typename = array_like_rank1<M>,
+         typename std::enable_if_t<is_logical_elem<T>::value, int> = 0>
+inline typename reduce_shape<f2c_l4, N>::type all(const arr<T, N>& a, int dim,
+                                                  const M& m) {
+    const auto* p = m.data();
+    return reduce_dim<f2c_l4>(
+        a, dim, f2c_l4(F2C_LOGICAL_TRUE_4),
+        [](f2c_l4 c, T v, int) { return c && f2c_l4(static_cast<bool>(v)); },
+        [](f2c_l4 c) { return c; },
+        [p](int i) { return static_cast<bool>(p[i]); });
+}
+template<typename R = f2c_i4, typename T, int N, typename M,
+         typename = array_like_rank1<M>,
+         typename std::enable_if_t<is_logical_elem<T>::value, int> = 0>
+inline typename reduce_shape<R, N>::type count(const arr<T, N>& a, int dim,
+                                               const M& m) {
+    const auto* p = m.data();
+    return reduce_dim<R>(
+        a, dim, R(0),
+        [](R c, T v, int) { return c + R(static_cast<bool>(v) ? 1 : 0); },
+        [](R c) { return c; },
+        [p](int i) { return static_cast<bool>(p[i]); });
+}
+
+#define F2C_LOGICAL_DIM_SCALAR(NAME, RESULT, IDENT, STEP)                      \
+    template<typename R = f2c_i4, typename T, int N, typename M,               \
+             typename std::enable_if_t<is_logical_elem<T>::value, int> = 0,    \
+             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>     \
+    inline typename reduce_shape<RESULT, N>::type NAME(const arr<T, N>& a,     \
+                                                       int dim, M m) {         \
+        const bool s = static_cast<bool>(m);                                   \
+        return reduce_dim<RESULT>(a, dim, IDENT, STEP,                         \
+                                  [](RESULT c) { return c; },                  \
+                                  [s](int) { return s; });                     \
+    }
+
+F2C_LOGICAL_DIM_SCALAR(any, f2c_l4, f2c_l4(0),
+                       [](f2c_l4 c, T v, int) {
+                           return c || f2c_l4(static_cast<bool>(v)); })
+F2C_LOGICAL_DIM_SCALAR(all, f2c_l4, f2c_l4(F2C_LOGICAL_TRUE_4),
+                       [](f2c_l4 c, T v, int) {
+                           return c && f2c_l4(static_cast<bool>(v)); })
+F2C_LOGICAL_DIM_SCALAR(count, R, R(0),
+                       [](R c, T v, int) {
+                           return c + R(static_cast<bool>(v) ? 1 : 0); })
+#undef F2C_LOGICAL_DIM_SCALAR
 
 // ── CSHIFT (circular shift) ─────────────────────────────────────
 // No-DIM form (Fortran default DIM=1): legal for any rank.

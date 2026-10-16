@@ -65,7 +65,22 @@ class CppStructBinding:
 
 @dataclass
 class CppStructMember:
-    """A single field in a C++ struct."""
+    """A single field in a C++ struct.
+
+    ``name`` is the lower-case **Fortran** component name — the key every
+    derived-type metadata table is built and queried with
+    (``ctx.struct_members`` / ``ctx.struct_proc_components`` /
+    ``struct_ctor``'s component binding, all read with the name a source
+    reference carries).  The C++ FIELD spelling is produced where the C++
+    text is produced, by the ONE name mangler (``abi.safe_ident``): the
+    definition in ``emitter._emit_struct_defs`` and every use in
+    ``lowering.expr_hir``/``lowering.stmt_hir`` escape through it, so a
+    Fortran component named ``int`` declares and references the same field
+    (``int_``) instead of emitting a struct that does not compile
+    (compiler invariant 4).  Keeping the Fortran name here is what stops the
+    two spellings from drifting apart in the tables that answer "which
+    component does this ``%name`` mean".
+    """
     name: str = ""
     type: CppType = field(default_factory=lambda: CppFundamentalType(F2C_INTEGER_CTOR, 4))
     array_extents: List[str] = field(default_factory=list)  # e.g. ["3"] or ["2", "3"]

@@ -2814,7 +2814,14 @@ def _lower_substring_ref(expr: HirSubstringRef,
             # flag ExprTypeResolutionPass recorded, so this path cannot
             # diverge from ``_lower_member_access`` on the same target.
             _base_op = "->" if expr.via_pointer else "."
-            tgt_s = f"{tgt.render()}{_base_op}{expr.name}"
+            # The component's C++ FIELD spelling, from the same ONE mangler
+            # the struct definition and ``_lower_member_access`` use (see
+            # there): ``expr.name`` stays the Fortran component name — it is
+            # what ``_member_is_scalar_string`` looks up beside this — and
+            # only the emitted identifier is escaped.  Leaving it raw here
+            # while the struct escapes its field would break the build on the
+            # other side instead of fixing it.
+            tgt_s = f"{tgt.render()}{_base_op}{_safe_ident(expr.name)}"
             # CHARACTER SCALAR member: o%c(1:3) is a Fortran SUBSTRING →
             # o.c.substr(1, 3) (runtime fstring::substr → std::string), the
             # exact mirror of the write path (_lower_substring_assign).
@@ -7008,6 +7015,22 @@ def _lower_member_access(expr: HirMemberAccess,
     _bound = _type_bound_binding(expr, ctx)
     if _bound is not None and bound_target(_bound, expr):
         return _bound_call_expr(_bound, expr, ctx)
+    # The component's C++ FIELD spelling.  A derived type's component is a
+    # struct field, and a Fortran component name is not a C++ identifier
+    # (F2018 6.3.2 reserves nothing): ``integer :: int`` — 017-toml-f's
+    # ``enum_token``, with ``float``/``int``/``bool`` — emitted ``x.int``,
+    # which no compiler accepts.  The escape is the SAME ONE mangler that
+    # spells every other Fortran name in generated C++ (compiler invariant 4:
+    # ``AbiTarget.safe_ident``, reached here as ``_safe_ident``), and the
+    # struct DEFINITION escapes its field through the same call
+    # (``cpp_ir.emitter._emit_struct_defs``), so the declaration and every use
+    # below cannot disagree.  ``expr.member`` itself stays the Fortran name:
+    # the type-bound / component-metadata lookups above and beside this
+    # function are keyed by it (``ctx.struct_members``,
+    # ``ctx.struct_proc_components``, ``HirMemberAccess.member`` is also the
+    # NAMELIST designator the runtime is keyed by), so only the emitted
+    # identifier is spelled here.
+    _cpp_member = _safe_ident(expr.member)
     target = lower_expr(expr.target, ctx)
     if target is None:
         # Failed target lowering: propagate None (callers fall back to a
@@ -7040,7 +7063,7 @@ def _lower_member_access(expr: HirMemberAccess,
                     capture="&",
                     params=["auto& _e"],
                     body=CppMemberAccess(
-                        target=CppLiteral(value="_e"), member=expr.member),
+                        target=CppLiteral(value="_e"), member=_cpp_member),
                     # ``auto&``, NOT ``decltype(auto)``: for an
                     # UNPARENTHESIZED member access ``decltype`` yields the
                     # member's DECLARED type (C++ [dcl.type.decltype]/4), so
@@ -7079,7 +7102,7 @@ def _lower_member_access(expr: HirMemberAccess,
                     name=slice_base,
                     indices=[CppLiteral(value="_i", lit_type="INTEGER")],
                 ),
-                member=expr.member,
+                member=_cpp_member,
             )
             lam = CppLambdaExpr(
                 capture="&",
@@ -7138,7 +7161,7 @@ def _lower_member_access(expr: HirMemberAccess,
             # out as ``e.arr({1, 3})`` before.
             _base_op = "->" if expr.via_pointer else "."
             return CppSliceRef(
-                name=f"{target.render()}{_base_op}{expr.member}", slices=slices)
+                name=f"{target.render()}{_base_op}{_cpp_member}", slices=slices)
         # A subscript that lowers to nothing cannot be emitted; the
         # member-access chain then keeps only the subscripts it rendered.
         idxs: List[CppExpression] = [
@@ -7151,10 +7174,10 @@ def _lower_member_access(expr: HirMemberAccess,
             # member access takes the Fortran subscripts directly.  The
             # 0-based ``a[i-1][j-1]`` branch that used to be here described a
             # raw C-array member, which no longer exists.
-            return CppMemberAccess(target=target, member=expr.member,
+            return CppMemberAccess(target=target, member=_cpp_member,
                                    indices=idxs,
                                    via_pointer=expr.via_pointer)
-    return CppMemberAccess(target=target, member=expr.member,
+    return CppMemberAccess(target=target, member=_cpp_member,
                            via_pointer=expr.via_pointer)
 
 

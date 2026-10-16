@@ -1255,7 +1255,14 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
             # ``e->arr({1, 3}) = x``).  ``.`` is a compile error against
             # ``f2c::scalar_ptr<T>``.  Same HIR flag as the read paths.
             _base_op = "->" if getattr(tgt, 'via_pointer', False) else "."
-            base = f"{tgt_expr.render()}{_base_op}{tgt.name}"
+            # The component's C++ FIELD spelling, escaped by the same ONE
+            # mangler the struct definition and the read paths use (see
+            # expr_hir._lower_member_access).  ``tgt.name`` stays the Fortran
+            # component name for the metadata lookups below; only the emitted
+            # identifier is escaped — a write to ``x%int(1:2)`` must name the
+            # field the struct actually declares.
+            base = (f"{tgt_expr.render()}{_base_op}"
+                    f"{_safe_ident(tgt.name)}")
             member_lo_s = lo.render() if hasattr(lo, 'render') else str(lo)
             member_hi_s = hi.render() if hasattr(hi, 'render') else str(hi)
             # CHARACTER SCALAR member: o%c(lo:hi) = rhs is a Fortran

@@ -32,7 +32,7 @@ from src.cpp_ir.nodes import (
 )
 from src.cpp_ir.expressions import CppLiteral, CppVariableRef, CppExpression
 from src.abi.names import default_int_type_name
-from src.abi.mangle import compiler_header_macros
+from src.abi.mangle import compiler_header_macros, safe_ident
 from src.abi.target import DEFAULT_TARGET
 from src.abi.calling import param_void_ptr_name, expand_void_params
 from src.pipeline_utils import PipelineError
@@ -1561,6 +1561,21 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
     for sd in tu.struct_defs:
         lines.append(f"struct {sd.name}" + " {")
         for m in sd.members:
+            # The FIELD name is a C++ identifier, and a Fortran component name
+            # is not (F2018 6.3.2 reserves nothing): ``integer :: int`` is
+            # legal Fortran and an unparsable field.  The escape is the ONE
+            # mangler that spells every other Fortran name in generated C++
+            # (compiler invariant 4) — ``AbiTarget.safe_ident`` via
+            # ``abi.mangle``, the same call that spells a local, a module
+            # variable, a COMMON member and a dummy.  The member ACCESS path
+            # (``lowering.expr_hir._lower_member_access``) escapes through the
+            # same function, so a declaration and its uses cannot disagree.
+            # ``CppStructMember.name`` itself stays the lower-case Fortran
+            # component name because that IS the key the derived-type
+            # metadata tables use (``ctx.struct_members``,
+            # ``ctx.struct_proc_components``, ``struct_ctor``'s component
+            # binding) — this is the C++-spelling boundary, not a rename.
+            mname = safe_ident(m.name)
             # A member ARRAY whose shape is a compile-time fact is declared as
             # the same inline-storage type every other statically-shaped array
             # gets (``farrs`` — spelled through ``farrs_type_name``, never by
@@ -1584,15 +1599,15 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
                 init = _member_init_text(m, emit_type)
                 lines.append(
                     f"    {farrs_type_name(emit_type(cpp_arr.element_type), _spec)}"
-                    f" {m.name}{init};")
+                    f" {mname}{init};")
                 continue
             mtype = emit_type(m.type)
             init = _member_init_text(m, emit_type)
             if m.array_extents:
                 lines.append(
-                    f"    {mtype} {m.name}[{']['.join(m.array_extents)}]{init};")
+                    f"    {mtype} {mname}[{']['.join(m.array_extents)}]{init};")
             else:
-                lines.append(f"    {mtype} {m.name}{init};")
+                lines.append(f"    {mtype} {mname}{init};")
         lines.append("};")
         lines.append("")
 

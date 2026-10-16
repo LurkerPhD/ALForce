@@ -155,3 +155,5 @@ tdd_audit/
 /tests_mine_green/
 /tests_mine_dgopt/
 /tests_mine_refbuild/
+/tests_mine_illegal/
+/tests_mine_codegen_noassert/

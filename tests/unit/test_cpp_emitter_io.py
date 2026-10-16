@@ -131,7 +131,8 @@ class TestWriteVariants:
 
     def test_write_namelist(self):
         w = CppWriteStmt(unit="6", fmt="*", nml_group="grp",
-                         namelist_vars=["a", "b"])
+                         namelist_items=[("a", CppVariableRef(name="a")),
+                                         ("b", CppVariableRef(name="b"))])
         cpp = _emit_func(_func(body=[w]))
         assert '"grp"' in cpp
         assert '.add("a", a)' in cpp
@@ -226,7 +227,8 @@ class TestReadVariants:
 
     def test_read_namelist(self):
         r = CppReadStmt(unit="5", fmt="*", nml_group="grp",
-                        namelist_vars=["a"], iostat_var="ios")
+                        namelist_items=[("a", CppVariableRef(name="a"))],
+                        iostat_var="ios")
         cpp = _emit_func(_func(body=[r]))
         assert "f2c::read_namelist" in cpp
         assert ".iostat(ios)" in cpp

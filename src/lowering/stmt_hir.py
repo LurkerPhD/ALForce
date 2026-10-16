@@ -4294,10 +4294,31 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         type: whichever ALLOCATE shape reaches a void entry point states no
         status for it, and no branch on CHARACTER (or any other element type)
         appears here.
+
+        What the guard above must not be built on is ``stat_assigned`` alone.
+        That flag answers "the status-valued entry point of this statement has
+        run", but ``_resize_stmt`` leaves it false for a SECOND reason as well:
+        a statement with NO ``STAT=`` has nothing to assign, so it returns the
+        bare call and never sets the flag.  For that shape the guard is
+        VACUOUS rather than owed — there is no variable to consult, no error
+        condition the statement can report (a failed no-STAT allocation is an
+        error termination), and ``_guarded`` already emits the statement as-is,
+        which is the shape this branch's ``_bound_stmts``/SOURCE= lines take
+        too.  Reading ``stat_assigned`` as if it meant only the first fact made
+        ``allocate(character(len=n) :: v(m))`` — the type-spec ARRAY, the one
+        shape that reaches ``resize_each`` — an E030 for every statement
+        without ``STAT=``.
+
+        So the precondition is stated on the fact it actually needs: a
+        statement that HAS a status variable must have stated it before the
+        void entry point consults the guard.  The assertion stays, now keyed on
+        ``stat_ref`` — the shape that genuinely cannot state a status — instead
+        of on a flag that is legitimately false for it.
         """
-        assert stat_assigned, (
-            "a void allocation entry point states no status, so the "
-            "statement's status-valued resize must have run first")
+        assert stat_ref is None or stat_assigned, (
+            "an ALLOCATE with a STAT= variable must state its status before "
+            "the void allocation entry point runs, so the guard has an "
+            "answer to read")
         return _guarded(CppExprStmt(expr_obj=expr))
 
     def _guarded(stmt: CppStatement) -> CppStatement:

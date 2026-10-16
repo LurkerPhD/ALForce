@@ -242,11 +242,11 @@ tests_mine/e2e_single/gap_dg_array_constructor_33.f90	array_constructor_33.f90	p
 tests_mine/e2e_single/gap_dg_array_constructor_34.f90	array_constructor_34.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘sum(f2c::implied_do<MAIN__()::<lambda(f2c_i4)>::<lambda(f2c_i4)> >)’	landed
 tests_mine/e2e_single/gap_dg_array_constructor_36.f90	array_constructor_36.f90	array-constructor-or-operator	CPP_BUILD_FAIL	array constructor / whole-array operator: no match for ‘operator+’ (operand type is ‘std::string’ {aka ‘std::__cxx11::basic_string<char>’})	landed
 tests_mine/e2e_single/gap_dg_array_constructor_37.f90	array_constructor_37.f90	array-constructor-or-operator	CPP_BUILD_FAIL	array constructor / whole-array operator: no matching function for call to ‘size<f2c_i4>(<brace-enclosed initializer list>)’	landed
-tests_mine/e2e_single/gap_dg_array_constructor_39.f90	array_constructor_39.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘to_array(f2c::implied_do_ref<int>)’	green-by-batch-2
+tests_mine/e2e_single/gap_dg_array_constructor_39.f90	array_constructor_39.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘to_array(f2c::implied_do_ref<int>)’	green-fixed
 tests_mine/e2e_single/gap_dg_array_constructor_4.f90	array_constructor_4.f90	behaviour-diff	DIFF	exit 2 vs reference 0	landed
 -	array_constructor_41.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘mtrace’ was not declared in this scope	excluded-refbuild:gfortran-i8+ifort-i8
 tests_mine/e2e_single/gap_dg_array_constructor_42.f90	array_constructor_42.f90	cpp-compile-other	CPP_BUILD_FAIL	expected primary-expression before ‘{’ token	landed
-tests_mine/e2e_single/gap_dg_array_constructor_44.f90	array_constructor_44.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: ‘const struct f2c::implied_do<MAIN__()::<lambda(f2c_i4)> >’ has no member named ‘capacity’	green-by-batch-2
+tests_mine/e2e_single/gap_dg_array_constructor_44.f90	array_constructor_44.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: ‘const struct f2c::implied_do<MAIN__()::<lambda(f2c_i4)> >’ has no member named ‘capacity’	green-fixed
 tests_mine/e2e_single/gap_dg_array_constructor_45.f90	array_constructor_45.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘sum(<brace-enclosed initializer list>)’	landed
 tests_mine/e2e_single/gap_dg_array_constructor_50.f90	array_constructor_50.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘any(f2c::implied_do<MAIN__()::<lambda(f2c_i4)> >)’	landed
 tests_mine_codegen_noland/gap_dg_array_constructor_51.f90	array_constructor_51.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘to_array(f2c::implied_do_ref<int>)’	landed
@@ -445,7 +445,7 @@ tests_mine/e2e_single/gap_dg_bound_simplification_3.f90	bound_simplification_3.f
 tests_mine_codegen_noland/gap_dg_bound_simplification_6.f90	bound_simplification_6.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘any(bool)’	landed
 tests_mine_codegen_noland/gap_dg_bounds_check_13.f	bounds_check_13.f	cpp-compile-other	CPP_BUILD_FAIL	no matching function for call to ‘kind(f2c::array<f2c_c16, 1, f2c::ext<2, 1> >&)’	landed
 tests_mine/e2e_single/gap_dg_bounds_check_14.f90	bounds_check_14.f90	intrinsic-as-external	CPP_BUILD_FAIL	a builtin is used as a procedure name that is undeclared or has the wrong arity: too few arguments to function ‘f2c_r4 ubound_(void*, void*)’	landed
-tests_mine/e2e_single/gap_dg_bounds_check_15.f90	bounds_check_15.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: conversion from ‘const char [2]’ to non-scalar type ‘f2c::array<f2c::fstring<8> >’ {aka ‘f2c::a	green-by-batch-2
+tests_mine/e2e_single/gap_dg_bounds_check_15.f90	bounds_check_15.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: conversion from ‘const char [2]’ to non-scalar type ‘f2c::array<f2c::fstring<8> >’ {aka ‘f2c::a	green-fixed
 tests_mine/e2e_single/gap_dg_bounds_check_19.f90	bounds_check_19.f90	cpp-compile-other	CPP_BUILD_FAIL	no matching function for call to ‘real(f2c::arr<long int, 1>)’	landed
 tests_mine/e2e_single/gap_dg_bounds_check_20.f90	bounds_check_20.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘shape(f2c::array<float, 2, f2c::abi>&)’	landed
 tests_mine_codegen_noland/gap_dg_bounds_check_22.f90	bounds_check_22.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no match for ‘operator+’ (operand types are ‘std::string’ {aka ‘std::__cxx11::basic_string<char	landed
@@ -461,7 +461,7 @@ tests_mine/e2e_single/gap_dg_boz_14.f90	boz_14.f90	parse-rejected-fallback	CONVE
 tests_mine/e2e_single/gap_dg_boz_3.f90	boz_3.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘b1’ was not declared in this scope; did you mean ‘z1’?	landed
 tests_mine/e2e_single/gap_dg_boz_6.f90	boz_6.f90	array-constructor-or-operator	CPP_BUILD_FAIL	array constructor / whole-array operator: cannot convert ‘<brace-enclosed initializer list>’ to ‘f2c_i4’ {aka ‘int’} in assignment	landed
 tests_mine/e2e_single/gap_dg_boz_9.f90	boz_9.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	landed
-tests_mine/e2e_single/gap_dg_boz_bge.f90	boz_bge.f90	intrinsic-as-external	LINK_FAIL	an intrinsic/whole-array builtin is emitted as a call to an external procedure: bge_	green-by-batch-2
+tests_mine/e2e_single/gap_dg_boz_bge.f90	boz_bge.f90	intrinsic-as-external	LINK_FAIL	an intrinsic/whole-array builtin is emitted as a call to an external procedure: bge_	green-fixed
 -	boz_complex_2.f90	same-file-unit-not-emitted	LINK_FAIL	a procedure defined in the same file is not emitted: complex_	excluded-refbuild:ifort-i4+ifort-i8
 -	boz_dshift_2.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	excluded-refbuild:ifort-i4+ifort-i8
 tests_mine_codegen_noland/gap_dg_c_assoc_5.f90	c_assoc_5.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘__test_mod_MOD_test_context’ was not declared in this scope; did you mean ‘__test_mod_MOD_initftest’?	landed
@@ -498,7 +498,7 @@ tests_mine/e2e_single/gap_dg_char_eoshift_2.f90	char_eoshift_2.f90	char-string-r
 tests_mine/e2e_single/gap_dg_char_eoshift_3.f90	char_eoshift_3.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘eoshift(f2c::array<f2c::fstring<3>, 3>&, f2c_i1&, f2c::array<	landed
 tests_mine/e2e_single/gap_dg_char_eoshift_4.f90	char_eoshift_4.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘eoshift(f2c::array<f2c::fstring<3>, 3>&, f2c::array<signed ch	landed
 tests_mine/e2e_single/gap_dg_char_expr_3.f90	char_expr_3.f90	behaviour-diff	DIFF	exit 2 vs reference 0	landed
-tests_mine/e2e_single/gap_dg_char_length_10.f90	char_length_10.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: conversion from ‘const char [2]’ to non-scalar type ‘f2c::array<f2c::fstring<1> >’ {aka ‘f2c::a	green-by-batch-2
+tests_mine/e2e_single/gap_dg_char_length_10.f90	char_length_10.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: conversion from ‘const char [2]’ to non-scalar type ‘f2c::array<f2c::fstring<1> >’ {aka ‘f2c::a	green-fixed
 tests_mine/e2e_single/gap_dg_char_length_12.f90	char_length_12.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: conversion from ‘arr<const char*,[...]>’ to non-scalar type ‘arr<f2c::fstring<3>,[...]>’ reques	landed
 tests_mine/e2e_single/gap_dg_char_length_13.f90	char_length_13.f90	lowering-failed	CONVERT_FAIL	HIR lowering failed (E030)	landed
 tests_mine/e2e_single/gap_dg_char_length_14.f90	char_length_14.f90	cpp-compile-other	CPP_BUILD_FAIL	size ‘18446744073709551615’ of array exceeds maximum object size ‘9223372036854775807’	landed
@@ -539,7 +539,7 @@ tests_mine_codegen_noland/gap_dg_character_assign_1.f90	character_assign_1.f90	u
 -	character_workout_1.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	excluded-refbuild:ifort-i4+ifort-i8
 -	character_workout_4.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	excluded-refbuild:ifort-i4+ifort-i8
 -	charlen_15.f90	behaviour-diff	DIFF	exit 1 vs reference 0	excluded-refbuild:gfortran-i4+gfortran-i8
-tests_mine/e2e_single/gap_dg_charlen_16.f90	charlen_16.f90	behaviour-diff	DIFF	exit 1 vs reference 0	green-by-batch-2
+tests_mine/e2e_single/gap_dg_charlen_16.f90	charlen_16.f90	behaviour-diff	DIFF	exit 1 vs reference 0	green-fixed
 tests_mine/e2e_single/gap_dg_chkbits.f90	chkbits.f90	intrinsic-as-external	LINK_FAIL	an intrinsic/whole-array builtin is emitted as a call to an external procedure: bit_size_	landed
 -	class_1.f03	behaviour-diff	DIFF	stdout differs (2 lines)	excluded-extension
 -	class_10.f03	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘inner_product’ was not declared in this scope; did you mean ‘std::inner_product’?	excluded-extension
@@ -587,7 +587,7 @@ tests_mine/e2e_single/gap_dg_class_allocate_22.f90	class_allocate_22.f90	parse-r
 -	class_array_12.f03	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	excluded-extension
 tests_mine/e2e_single/gap_dg_class_array_14.f90	class_array_14.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: request for member ‘resize’ in ‘mytype2’, which is of non-class type ‘f2c_i4’ {aka ‘int’}	landed
 -	class_array_17.f90	intrinsic-as-external	LINK_FAIL	g++ link rc=1 (undefined: main)	excluded-refbuild:gfortran-i4+gfortran-i8
-tests_mine/e2e_single/gap_dg_class_array_18.f90	class_array_18.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: ‘f2c::array<t, 1, f2c::abi>’ {aka ‘struct f2c::fortran_array<t, 1>’} has no member named ‘ii’	green-by-batch-2
+tests_mine/e2e_single/gap_dg_class_array_18.f90	class_array_18.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: ‘f2c::array<t, 1, f2c::abi>’ {aka ‘struct f2c::fortran_array<t, 1>’} has no member named ‘ii’	green-fixed
 -	class_array_2.f03	lowering-failed	CONVERT_FAIL	HIR lowering failed (E030)	excluded-extension
 -	class_array_20.f03	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	excluded-extension
 -	class_array_21.f03	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)	excluded-extension
@@ -608,7 +608,7 @@ tests_mine/e2e_single/gap_dg_class_dummy_7.f90	class_dummy_7.f90	cpp-compile-oth
 -	class_result_1.f03	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: ‘struct point2d’ has no member named ‘resize’	excluded-extension
 -	class_result_10.f90	lowering-failed	CONVERT_FAIL	HIR lowering failed (E030)	excluded-refbuild:gfortran-i4+gfortran-i8
 tests_mine_codegen_noland/gap_dg_class_result_2.f90	class_result_2.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: no match for ‘operator=’ (operand types are ‘f2c::ptr_array<tobjectlist>’ and ‘tobjectlist*’)	landed
-tests_mine/e2e_single/gap_dg_class_result_5.f90	class_result_5.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	green-by-batch-2
+tests_mine/e2e_single/gap_dg_class_result_5.f90	class_result_5.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	green-fixed
 tests_mine/e2e_single/gap_dg_class_result_6.f90	class_result_6.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	landed
 tests_mine/e2e_single/gap_dg_class_result_7.f90	class_result_7.f90	cpp-compile-other	CPP_BUILD_FAIL	field ‘lhs’ has incomplete type ‘a_type_t’	landed
 tests_mine/e2e_single/gap_dg_class_result_8.f90	class_result_8.f90	cpp-compile-other	CPP_BUILD_FAIL	field ‘lhs’ has incomplete type ‘a_type_t’	landed
@@ -781,7 +781,7 @@ tests_mine/e2e_single/gap_dg_dependency_55.f90	dependency_55.f90	untyped-express
 tests_mine/e2e_single/gap_dg_dependency_56.f90	dependency_56.f90	intrinsic-as-external	CPP_BUILD_FAIL	a builtin is used as a procedure name that is undeclared or has the wrong arity: ‘_ret_f_’ was not declared in this scope	landed
 tests_mine/e2e_single/gap_dg_dependency_58.f90	dependency_58.f90	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)	landed
 tests_mine_codegen_noland/gap_dg_dependency_6.f90	dependency_6.f90	cpp-compile-other	CPP_BUILD_FAIL	invalid ‘static_cast’ from type ‘f2c::upto_bound’ to type ‘int’	landed
-tests_mine/e2e_single/gap_dg_dependency_60.f90	dependency_60.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	green-by-batch-2
+tests_mine/e2e_single/gap_dg_dependency_60.f90	dependency_60.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	green-fixed
 tests_mine_codegen_noland/gap_dg_dependency_7.f90	dependency_7.f90	array-constructor-or-operator	CPP_BUILD_FAIL	array constructor / whole-array operator: could not convert ‘f2c::operator!=<arr<int, 1>::slice_proxy, int>(a.f2c::farrs_view<int, 4, 1>::operator()<>(std::init	landed
 tests_mine_codegen_noland/gap_dg_dependency_8.f90	dependency_8.f90	cpp-compile-other	CPP_BUILD_FAIL	no type named ‘type’ in ‘struct std::enable_if<false, int>’	landed
 tests_mine_codegen_noland/gap_dg_dependency_9.f90	dependency_9.f90	cpp-compile-other	CPP_BUILD_FAIL	no type named ‘type’ in ‘struct std::enable_if<false, int>’	landed
@@ -933,7 +933,7 @@ tests_mine/e2e_single/gap_dg_error_recovery_5.f90	error_recovery_5.f90	behaviour
 -	execute_command_line_2.f90	intrinsic-as-external	LINK_FAIL	an intrinsic/whole-array builtin is emitted as a call to an external procedure: execute_command_line_	excluded-env:execute_command_line
 -	execute_command_line_3.f90	intrinsic-as-external	LINK_FAIL	an intrinsic/whole-array builtin is emitted as a call to an external procedure: execute_command_line_	excluded-env:execute_command_line
 -	exit_3.f08	lowering-failed	CONVERT_FAIL	HIR lowering failed (E030)	excluded-extension
-tests_mine/e2e_single/gap_dg_exponent_1.f90	exponent_1.f90	intrinsic-as-external	LINK_FAIL	an intrinsic/whole-array builtin is emitted as a call to an external procedure: fraction_	green-by-batch-2
+tests_mine/e2e_single/gap_dg_exponent_1.f90	exponent_1.f90	intrinsic-as-external	LINK_FAIL	an intrinsic/whole-array builtin is emitted as a call to an external procedure: fraction_	green-fixed
 -	extends_1.f03	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)	excluded-extension
 -	extends_11.f03	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)	excluded-extension
 -	extends_13.f03	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)	excluded-extension
@@ -998,7 +998,7 @@ tests_mine/e2e_single/gap_dg_fmt_f_an_p.f	fmt_f_an_p.f	behaviour-diff	DIFF	exit 
 tests_mine/e2e_single/gap_dg_fmt_fw_d.f90	fmt_fw_d.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘fmt_w_d’ was not declared in this scope; did you mean ‘fmt_w_d_’?	landed
 tests_mine/e2e_single/gap_dg_fmt_g.f	fmt_g.f	behaviour-diff	DIFF	exit 1 vs reference 0	landed
 -	fmt_g0_1.f08	behaviour-diff	DIFF	exit 1 vs reference 0	excluded-extension
-tests_mine/e2e_single/gap_dg_fmt_int_sign.f90	fmt_int_sign.f90	behaviour-diff	DIFF	exit 1 vs reference 0	green-by-batch-2
+tests_mine/e2e_single/gap_dg_fmt_int_sign.f90	fmt_int_sign.f90	behaviour-diff	DIFF	exit 1 vs reference 0	green-fixed
 tests_mine/e2e_single/gap_dg_fmt_t_1.f90	fmt_t_1.f90	behaviour-diff	DIFF	exit 2 vs reference 0	landed
 tests_mine/e2e_single/gap_dg_fmt_t_2.f90	fmt_t_2.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
 tests_mine/e2e_single/gap_dg_fmt_t_4.f90	fmt_t_4.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
@@ -1084,7 +1084,7 @@ tests_mine_codegen_noland/gap_dg_implicit_derived_type_1.f90	implicit_derived_ty
 -	implied_do_3.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘tmp’ was not declared in this scope; did you mean ‘tms’?	excluded-refbuild:ifort-i4+ifort-i8
 tests_mine/e2e_single/gap_dg_implied_do_io_2.f90	implied_do_io_2.f90	lowering-failed	CONVERT_FAIL	HIR lowering failed (E030)	landed
 tests_mine/e2e_single/gap_dg_implied_do_io_3.f90	implied_do_io_3.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘b’ was not declared in this scope	landed
-tests_mine/e2e_single/gap_dg_implied_do_io_5.f90	implied_do_io_5.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘write(f2c::fstring<80>&, const char [9])’	green-by-batch-2
+tests_mine/e2e_single/gap_dg_implied_do_io_5.f90	implied_do_io_5.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘write(f2c::fstring<80>&, const char [9])’	green-fixed
 tests_mine/e2e_single/gap_dg_implied_do_io_6.f90	implied_do_io_6.f90	intrinsic-as-external	LINK_FAIL	an intrinsic/whole-array builtin is emitted as a call to an external procedure: abort_	landed
 tests_mine/e2e_single/gap_dg_implied_do_io_7.f90	implied_do_io_7.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘write(f2c::fstring<80>&, const char [10])’	landed
 tests_mine/e2e_single/gap_dg_implied_do_io_9.f90	implied_do_io_9.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: ‘f2c::array<t_geographical_coordinates>’ {aka ‘struct f2c::arr<t_geographical_coordinates, 1>’} has no member named ‘lo	landed
@@ -1109,7 +1109,7 @@ tests_mine_codegen_noland/gap_dg_init_flag_14.f90	init_flag_14.f90	untyped-expre
 -	init_flag_15.f03	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: ‘struct point2i’ has no member named ‘resize’	excluded-extension
 -	init_flag_16.f03	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: ‘struct t’ has no member named ‘my_c_ptr’	excluded-extension
 tests_mine/e2e_single/gap_dg_init_flag_17.f90	init_flag_17.f90	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)	landed
-tests_mine/e2e_single/gap_dg_init_flag_18.f90	init_flag_18.f90	behaviour-diff	DIFF	stdout differs (1 lines)	green-by-batch-2
+tests_mine/e2e_single/gap_dg_init_flag_18.f90	init_flag_18.f90	behaviour-diff	DIFF	stdout differs (1 lines)	green-fixed
 tests_mine_dgopt/gap_dg_init_flag_2.f90	init_flag_2.f90	behaviour-diff	DIFF	exit 5 vs reference 0	excluded-dg-options:reference-lacks-it
 tests_mine_dgopt/gap_dg_init_flag_3.f90	init_flag_3.f90	behaviour-diff	DIFF	exit 1 vs reference 0	excluded-dg-options:reference-lacks-it
 tests_mine_dgopt/gap_dg_init_flag_4.f90	init_flag_4.f90	behaviour-diff	DIFF	exit 1 vs reference 0	excluded-dg-options:reference-lacks-it
@@ -1239,7 +1239,7 @@ tests_mine/e2e_single/gap_dg_iso_c_binding_rename_3.f90	iso_c_binding_rename_3.f
 tests_mine_codegen_noland/gap_dg_iso_fortran_env_5.f90	iso_fortran_env_5.f90	unresolved-name-H007	CONVERT_FAIL	a name resolves to no symbol in the scoped table (H007)	landed
 tests_mine/e2e_single/gap_dg_large_recl.f90	large_recl.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
 -	large_unit_2.f90	behaviour-diff	DIFF	exit 1 vs reference 0	excluded-refbuild:gfortran-i8
-tests_mine/e2e_single/gap_dg_leadz_trailz_1.f90	leadz_trailz_1.f90	intrinsic-as-external	LINK_FAIL	an intrinsic/whole-array builtin is emitted as a call to an external procedure: bit_size_	green-by-batch-2
+tests_mine/e2e_single/gap_dg_leadz_trailz_1.f90	leadz_trailz_1.f90	intrinsic-as-external	LINK_FAIL	an intrinsic/whole-array builtin is emitted as a call to an external procedure: bit_size_	green-fixed
 tests_mine/e2e_single/gap_dg_len_trim.f90	len_trim.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: conversion from ‘const char [3]’ to non-scalar type ‘f2c::array<f2c::fstring<3> >’ {aka ‘f2c::a	landed
 -	line_length_1.f	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	excluded-refbuild:gfortran-i4+gfortran-i8+ifort-i4+ifort-i8
 tests_mine/e2e_single/gap_dg_list_read_10.f90	list_read_10.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
@@ -1264,7 +1264,7 @@ tests_mine/e2e_single/gap_dg_matmul_11.f90	matmul_11.f90	cpp-compile-other	CPP_B
 tests_mine/e2e_single/gap_dg_matmul_12.f90	matmul_12.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘reshape<2>(f2c::implied_do_ref<int>, <brace-enclosed initializer list>)’	landed
 tests_mine/e2e_single/gap_dg_matmul_17.f90	matmul_17.f90	cpp-compile-other	CPP_BUILD_FAIL	conversion from ‘int’ to non-scalar type ‘f2c::array<int, 2>’ {aka ‘f2c::arr<int, 2>’} requested	landed
 tests_mine/e2e_single/gap_dg_matmul_18.f90	matmul_18.f90	cpp-compile-other	CPP_BUILD_FAIL	conversion from ‘int’ to non-scalar type ‘f2c::array<int, 2>’ {aka ‘f2c::arr<int, 2>’} requested	landed
-tests_mine/e2e_single/gap_dg_matmul_19.f90	matmul_19.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘write(f2c::fstring<10>&)’	green-by-batch-2
+tests_mine/e2e_single/gap_dg_matmul_19.f90	matmul_19.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘write(f2c::fstring<10>&)’	green-fixed
 tests_mine/e2e_single/gap_dg_matmul_2.f90	matmul_2.f90	cpp-compile-other	CPP_BUILD_FAIL	no matching function for call to ‘matmul(f2c::array<int, 2>&, int&)’	landed
 tests_mine/e2e_single/gap_dg_matmul_20.f90	matmul_20.f90	cpp-compile-other	CPP_BUILD_FAIL	‘ai’ cannot be used as a function	landed
 tests_mine/e2e_single/gap_dg_matmul_21.f90	matmul_21.f90	cpp-compile-other	CPP_BUILD_FAIL	no matching function for call to ‘f2c::arr<float, 2>::arr(int, int, f2c_r4&)’	landed
@@ -1301,7 +1301,7 @@ tests_mine_codegen_noland/gap_dg_merge_init_expr_2.f90	merge_init_expr_2.f90	low
 tests_mine/e2e_single/gap_dg_min_max_optional_1.f90	min_max_optional_1.f90	crash	CRASH	killed by signal 11	landed
 tests_mine/e2e_single/gap_dg_min_max_optional_5.f90	min_max_optional_5.f90	crash	CRASH	killed by signal 11	landed
 tests_mine/e2e_single/gap_dg_min_max_type.f90	min_max_type.f90	cpp-compile-other	CPP_BUILD_FAIL	no matching function for call to ‘max_double(const char [2], const char [2])’	landed
-tests_mine/e2e_single/gap_dg_min_max_type_2.f90	min_max_type_2.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘write(f2c::fstring<12>&, const char [8])’	green-by-batch-2
+tests_mine/e2e_single/gap_dg_min_max_type_2.f90	min_max_type_2.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘write(f2c::fstring<12>&, const char [8])’	green-fixed
 tests_mine/e2e_single/gap_dg_minloc_1.f90	minloc_1.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘minloc<f2c_i4>(f2c::array<float>&, f2c::array<f2c_l4>&)’	landed
 tests_mine/e2e_single/gap_dg_minloc_2.f90	minloc_2.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘minloc<f2c_i4>(f2c::array<int>&, f2c::array<f2c_l4>&)’	landed
 tests_mine/e2e_single/gap_dg_minloc_3.f90	minloc_3.f90	pipeline-crash	CONVERT_FAIL	the pipeline itself aborted	landed
@@ -1333,7 +1333,7 @@ tests_mine_codegen_noland/gap_dg_minmaxloc_21.f90	minmaxloc_21.f90	parse-rejecte
 tests_mine/e2e_single/gap_dg_minmaxloc_4.f90	minmaxloc_4.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘sum(f2c::arr<float, 1>, int)’	landed
 tests_mine/e2e_single/gap_dg_minmaxloc_5.f90	minmaxloc_5.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘maxloc<f2c_i4>(f2c::array<float>&, int, f2c::arr<f2c_l4, 1>)’	landed
 tests_mine/e2e_single/gap_dg_minmaxloc_7.f90	minmaxloc_7.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: ‘const struct f2c::fortran_array<float, 1>’ has no member named ‘capacity’	landed
-tests_mine/e2e_single/gap_dg_minmaxloc_8.f90	minmaxloc_8.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘write(f2c::fstring<30>&)’	green-by-batch-2
+tests_mine/e2e_single/gap_dg_minmaxloc_8.f90	minmaxloc_8.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘write(f2c::fstring<30>&)’	green-fixed
 tests_mine/e2e_single/gap_dg_minval_char_1.f90	minval_char_1.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘write(f2c::array<f2c::fstring<5> >&, const char [7])’	landed
 -	minval_char_2.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘write(f2c::array<f2c::fstring<5> >&, const char [7])’	excluded-refbuild:ifort-i4+ifort-i8
 tests_mine/e2e_single/gap_dg_minval_char_3.f90	minval_char_3.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘write(f2c::array<f2c::fstring<6>, 2>&, const char [7])’	landed
@@ -1446,13 +1446,13 @@ tests_mine_codegen_noland/gap_dg_nested_forall_1.f	nested_forall_1.f	intrinsic-a
 tests_mine/e2e_single/gap_dg_nested_modules_1.f90	nested_modules_1.f90	behaviour-diff	DIFF	exit 4 vs reference 0	landed
 tests_mine/e2e_single/gap_dg_nested_modules_3.f90	nested_modules_3.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
 tests_mine_codegen_noland/gap_dg_nested_modules_6.f90	nested_modules_6.f90	cpp-compile-other	CPP_BUILD_FAIL	no matching function for call to ‘f2c::arr<float, 2>::arr(int, int, f2c::arr<float, 2>)’	landed
-tests_mine/e2e_single/gap_dg_new_line.f90	new_line.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: conversion from ‘const char [11]’ to non-scalar type ‘f2c::array<f2c::fstring<10> >’ {aka ‘f2c:	green-by-batch-2
+tests_mine/e2e_single/gap_dg_new_line.f90	new_line.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: conversion from ‘const char [11]’ to non-scalar type ‘f2c::array<f2c::fstring<10> >’ {aka ‘f2c:	green-fixed
 tests_mine/e2e_single/gap_dg_newunit_3.f90	newunit_3.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
 tests_mine/e2e_single/gap_dg_newunit_5.f90	newunit_5.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘sscanf(f2c::fortran_char&)’	landed
 tests_mine/e2e_single/gap_dg_no_range_check_3.f90	no_range_check_3.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
 tests_mine/e2e_single/gap_dg_noadv_size.f90	noadv_size.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
 tests_mine/e2e_single/gap_dg_norm2_1.f90	norm2_1.f90	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)	landed
-tests_mine/e2e_single/gap_dg_norm2_5.f90	norm2_5.f90	intrinsic-as-external	LINK_FAIL	an intrinsic/whole-array builtin is emitted as a call to an external procedure: norm2_	green-by-batch-2
+tests_mine/e2e_single/gap_dg_norm2_5.f90	norm2_5.f90	intrinsic-as-external	LINK_FAIL	an intrinsic/whole-array builtin is emitted as a call to an external procedure: norm2_	green-fixed
 tests_mine/e2e_single/gap_dg_nosigned_zero_1.f90	nosigned_zero_1.f90	behaviour-diff	DIFF	exit 2 vs reference 0	landed
 tests_mine/e2e_single/gap_dg_null_10.f90	null_10.f90	cpp-compile-other	CPP_BUILD_FAIL	cannot convert ‘std::nullptr_t’ to ‘f2c_r4’ {aka ‘float’} in assignment	landed
 tests_mine_codegen_noland/gap_dg_null_11.f90	null_11.f90	intrinsic-as-external	CPP_BUILD_FAIL	a builtin is used as a procedure name that is undeclared or has the wrong arity: ‘null_’ was not declared in this scope	landed
@@ -1462,7 +1462,7 @@ tests_mine/e2e_single/gap_dg_null_actual_2.f90	null_actual_2.f90	intrinsic-as-ex
 -	null_actual_6.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘associated(f2c::fstring_view&)’	excluded-refbuild:ifort-i4+ifort-i8
 tests_mine/e2e_single/gap_dg_oldstyle_1.f90	oldstyle_1.f90	behaviour-diff	DIFF	exit 3 vs reference 0	landed
 tests_mine/e2e_single/gap_dg_open_negative_unit_1.f90	open_negative_unit_1.f90	behaviour-diff	DIFF	exit 4 vs reference 0	landed
-tests_mine/e2e_single/gap_dg_open_new.f90	open_new.f90	same-file-unit-not-emitted	LINK_FAIL	a procedure defined in the same file is not emitted: unlink_	green-by-batch-2
+tests_mine/e2e_single/gap_dg_open_new.f90	open_new.f90	same-file-unit-not-emitted	LINK_FAIL	a procedure defined in the same file is not emitted: unlink_	green-fixed
 tests_mine_codegen_noland/gap_dg_operator_7.f90	operator_7.f90	array-constructor-or-operator	CPP_BUILD_FAIL	array constructor / whole-array operator: no match for ‘operator==’ (operand types are ‘foo’ and ‘foo’)	landed
 tests_mine/e2e_single/gap_dg_optional_absent_1.f90	optional_absent_1.f90	unresolved-name-H007	CONVERT_FAIL	a name resolves to no symbol in the scoped table (H007)	landed
 tests_mine/e2e_single/gap_dg_optional_absent_10.f90	optional_absent_10.f90	lowering-failed	CONVERT_FAIL	HIR lowering failed (E030)	landed
@@ -1697,7 +1697,7 @@ tests_mine_codegen_noland/gap_dg_pr61960.f90	pr61960.f90	polymorphism-and-pointe
 tests_mine_codegen_noland/gap_dg_pr63331.f90	pr63331.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘t’ was not declared in this scope; did you mean ‘tm’?	landed
 -	pr63797.f90	cpp-compile-other	CPP_BUILD_FAIL	variable or field ‘_ret_myroot_’ declared void	excluded-refbuild:ifort-i4+ifort-i8
 tests_mine_codegen_noland/gap_dg_pr63821.f90	pr63821.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘i_all’ was not declared in this scope	landed
-tests_mine/e2e_single/gap_dg_pr64589.f90	pr64589.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	green-by-batch-2
+tests_mine/e2e_single/gap_dg_pr64589.f90	pr64589.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	green-fixed
 tests_mine/e2e_single/gap_dg_pr65429.f90	pr65429.f90	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)	landed
 tests_mine/e2e_single/gap_dg_pr65450.f90	pr65450.f90	crash	CRASH	killed by signal 6: terminate called after throwing an instance of 'std::length_error'	landed
 tests_mine/e2e_single/gap_dg_pr65504.f90	pr65504.f90	array-constructor-or-operator	CPP_BUILD_FAIL	array constructor / whole-array operator: no match for ‘operator=’ (operand types are ‘t’ and ‘f2c_r4’ {aka ‘float’})	landed
@@ -1708,7 +1708,7 @@ tests_mine/e2e_single/gap_dg_pr67616.f90	pr67616.f90	cpp-compile-other	CPP_BUILD
 tests_mine/e2e_single/gap_dg_pr67740.f90	pr67740.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘f2c::ptr_array<f2c::fstring_dyn>::bind_to(f2c::array<f2c::fst	landed
 -	pr67939.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘x’ was not declared in this scope; did you mean ‘x_’?	excluded-refbuild:ifort-i4+ifort-i8
 tests_mine/e2e_single/gap_dg_pr68053.f90	pr68053.f90	array-constructor-or-operator	CPP_BUILD_FAIL	array constructor / whole-array operator: array must be initialized with a brace-enclosed initializer	landed
-tests_mine/e2e_single/gap_dg_pr68154.f90	pr68154.f90	array-constructor-or-operator	CPP_BUILD_FAIL	array constructor / whole-array operator: array must be initialized with a brace-enclosed initializer	green-by-batch-2
+tests_mine/e2e_single/gap_dg_pr68154.f90	pr68154.f90	array-constructor-or-operator	CPP_BUILD_FAIL	array constructor / whole-array operator: array must be initialized with a brace-enclosed initializer	green-fixed
 tests_mine/e2e_single/gap_dg_pr68155.f90	pr68155.f90	behaviour-diff	DIFF	exit 2 vs reference 0	landed
 tests_mine_codegen_noland/gap_dg_pr68379-1.f90	pr68379-1.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘aimag(f2c::implied_do<__qs_efield_berry_MOD_qs_efield_mo_derivatives()::<lambda(int)> >)’	landed
 tests_mine/e2e_single/gap_dg_pr68566.f90	pr68566.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘reshape<2>(<brace-enclosed initializer list>, <brace-enclosed initializer list>, <brace-enclos	landed
@@ -1718,7 +1718,7 @@ tests_mine/e2e_single/gap_dg_pr69514_2.f90	pr69514_2.f90	name-declaration-mismat
 tests_mine/e2e_single/gap_dg_pr69739.f90	pr69739.f90	cpp-compile-other	CPP_BUILD_FAIL	no matching function for call to ‘product(f2c_r4)’	landed
 -	pr70409.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: conversion from ‘const char [4]’ to non-scalar type ‘f2c::fstring_dyn’ requested	excluded-refbuild:ifort-i4+ifort-i8
 tests_mine_codegen_noland/gap_dg_pr70754.f90	pr70754.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘xyz’ was not declared in this scope	landed
-tests_mine/e2e_single/gap_dg_pr70931.f90	pr70931.f90	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)	green-by-batch-2
+tests_mine/e2e_single/gap_dg_pr70931.f90	pr70931.f90	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)	green-fixed
 -	pr71047.f08	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)	excluded-extension
 tests_mine/e2e_single/gap_dg_pr71085.f90	pr71085.f90	behaviour-diff	DIFF	stdout differs (1 lines)	landed
 tests_mine_codegen_noland/gap_dg_pr71230-1.f90	pr71230-1.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: no match for call to ‘(f2c::ptr_array<f2c_c16>) (f2c::all_bound&)’	landed
@@ -1744,14 +1744,14 @@ tests_mine_codegen_noland/gap_dg_pr84117.f90	pr84117.f90	polymorphism-and-pointe
 tests_mine/e2e_single/gap_dg_pr84155.f90	pr84155.f90	procedure-as-actual-abi	CPP_BUILD_FAIL	a procedure passed as an actual argument, or a void/valued-return mismatch: invalid cast from type ‘f2c::array<array_t, 1, f2c::abi>’ {aka ‘f2c::fortran_array<a	landed
 tests_mine_codegen_noland/gap_dg_pr84784.f90	pr84784.f90	lowering-failed	CONVERT_FAIL	HIR lowering failed (E030)	landed
 -	pr84868.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: conversion from ‘arr<const char*,[...]>’ to non-scalar type ‘arr<f2c::fstring<2>,[...]>’ reques	excluded-refbuild:gfortran-i4+gfortran-i8+ifort-i4+ifort-i8
-tests_mine/e2e_single/gap_dg_pr84869.f90	pr84869.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	green-by-batch-2
+tests_mine/e2e_single/gap_dg_pr84869.f90	pr84869.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	green-fixed
 tests_mine_codegen_noland/gap_dg_pr84957.f90	pr84957.f90	cpp-compile-other	CPP_BUILD_FAIL	size ‘18446744073709551615’ of array exceeds maximum object size ‘9223372036854775807’	landed
 tests_mine_codegen_noland/gap_dg_pr85138_1.f90	pr85138_1.f90	cpp-compile-other	CPP_BUILD_FAIL	variable or field ‘_ret_str_real_sp_fmt_len_’ declared void	landed
 tests_mine_codegen_noland/gap_dg_pr85138_2.f90	pr85138_2.f90	intrinsic-as-external	CPP_BUILD_FAIL	a builtin is used as a procedure name that is undeclared or has the wrong arity: ‘_ret_str_real_dp_fmt_len_’ was not declared in this scope	landed
 tests_mine/e2e_single/gap_dg_pr85786.f90	pr85786.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: no matching function for call to ‘associated(f2c::ptr_array<float>&, f2c::array<float, 2, f2c::abi>&)’	landed
 tests_mine/e2e_single/gap_dg_pr85816.f90	pr85816.f90	cpp-compile-other	CPP_BUILD_FAIL	no matching function for call to ‘f2c::arr<double, 2>::arr(int, int, int)’	landed
 tests_mine/e2e_single/gap_dg_pr86322_3.f90	pr86322_3.f90	crash	CRASH	killed by signal 11	landed
-tests_mine/e2e_single/gap_dg_pr86328.f90	pr86328.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	green-by-batch-2
+tests_mine/e2e_single/gap_dg_pr86328.f90	pr86328.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	green-fixed
 tests_mine_codegen_noland/gap_dg_pr86587.f90	pr86587.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: redefinition of ‘struct mytype’	landed
 tests_mine/e2e_single/gap_dg_pr86760.f90	pr86760.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: invalid cast from type ‘f2c::ptr_array<obj_ptr>’ to type ‘void (*)(void*)’	landed
 tests_mine/e2e_single/gap_dg_pr87045.f90	pr87045.f90	lowering-failed	CONVERT_FAIL	HIR lowering failed (E030)	landed
@@ -1762,7 +1762,7 @@ tests_mine/e2e_single/gap_dg_pr87045.f90	pr87045.f90	lowering-failed	CONVERT_FAI
 tests_mine/e2e_single/gap_dg_pr88116_2.f90	pr88116_2.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	landed
 tests_mine_codegen_noland/gap_dg_pr88148.f90	pr88148.f90	cpp-compile-other	CPP_BUILD_FAIL	no type named ‘type’ in ‘struct std::enable_if<false, int>’	landed
 tests_mine/e2e_single/gap_dg_pr88206.f90	pr88206.f90	cpp-compile-other	CPP_BUILD_FAIL	expected primary-expression before ‘{’ token	landed
-tests_mine/e2e_single/gap_dg_pr88688.f90	pr88688.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	green-by-batch-2
+tests_mine/e2e_single/gap_dg_pr88688.f90	pr88688.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	green-fixed
 tests_mine_codegen_noland/gap_dg_pr88932.f90	pr88932.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: no matching function for call to ‘size<f2c_i4>(f2c::scalar_ptr<int>&)’	landed
 tests_mine/e2e_single/gap_dg_pr89077.f90	pr89077.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: conversion from ‘fstring<6>’ to non-scalar type ‘fstring<0>’ requested	landed
 tests_mine/e2e_single/gap_dg_pr89266.f90	pr89266.f90	cpp-compile-other	CPP_BUILD_FAIL	no matching function for call to ‘transfer(const char [1], const char [1])’	landed
@@ -1947,7 +1947,7 @@ tests_mine/e2e_single/gap_dg_realloc_on_assign_28.f90	realloc_on_assign_28.f90	u
 -	realloc_on_assign_31.f90	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)	excluded-refbuild:ifort-i4+ifort-i8
 tests_mine/e2e_single/gap_dg_realloc_on_assign_32.f90	realloc_on_assign_32.f90	crash	CRASH	killed by signal 11	landed
 -	realloc_on_assign_7.f03	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘reshape<2>(f2c::implied_do<MAIN__()::<lambda()>::<lambda(f2c_i4)> >, <brace-enclosed initializ	excluded-extension
-tests_mine/e2e_single/gap_dg_realloc_on_assign_8.f90	realloc_on_assign_8.f90	cpp-compile-other	CPP_BUILD_FAIL	cannot convert ‘f2c::arr<float, 1>’ to ‘const f2c::arr<double, 1>&’	green-by-batch-2
+tests_mine/e2e_single/gap_dg_realloc_on_assign_8.f90	realloc_on_assign_8.f90	cpp-compile-other	CPP_BUILD_FAIL	cannot convert ‘f2c::arr<float, 1>’ to ‘const f2c::arr<double, 1>&’	green-fixed
 -	record_marker_3.f90	behaviour-diff	DIFF	exit 1 vs reference 0	excluded-refbuild:ifort-i4+ifort-i8
 -	recursive_alloc_comp_1.f08	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)	excluded-extension
 -	recursive_alloc_comp_2.f08	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘res’ was not declared in this scope	excluded-extension
@@ -1971,7 +1971,7 @@ tests_mine/e2e_single/gap_dg_reshape-complex.f90	reshape-complex.f90	kind-or-arr
 tests_mine/e2e_single/gap_dg_reshape.f90	reshape.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: ‘f2c::array<foo>’ {aka ‘struct f2c::arr<foo, 1>’} has no member named ‘r’	landed
 -	reshape_10.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	excluded-refbuild:ifort-i4+ifort-i8
 tests_mine/e2e_single/gap_dg_reshape_2.f90	reshape_2.f90	unresolved-name-H007	CONVERT_FAIL	a name resolves to no symbol in the scoped table (H007)	landed
-tests_mine/e2e_single/gap_dg_reshape_3.f90	reshape_3.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘write(f2c::fstring<100>&, const char [6])’	green-by-batch-2
+tests_mine/e2e_single/gap_dg_reshape_3.f90	reshape_3.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘write(f2c::fstring<100>&, const char [6])’	green-fixed
 tests_mine/e2e_single/gap_dg_reshape_6.f90	reshape_6.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘reshape<2>(f2c::array<double, 2>&, <brace-enclosed initializer list>)’	landed
 tests_mine/e2e_single/gap_dg_reshape_pad_1.f90	reshape_pad_1.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: invalid ‘static_cast’ from type ‘f2c::arr<signed char, 1>’ to type ‘T’ {aka ‘signed char’}	landed
 tests_mine/e2e_single/gap_dg_reshape_rank7.f90	reshape_rank7.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘reshape(f2c::arr<int, 1>::slice_proxy, f2c::arr<int, 1>)’	landed
@@ -2023,7 +2023,7 @@ tests_mine/e2e_single/gap_dg_select_type_42.f90	select_type_42.f90	parse-rejecte
 tests_mine/e2e_single/gap_dg_select_type_44.f90	select_type_44.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	landed
 tests_mine_codegen_noland/gap_dg_select_type_45.f90	select_type_45.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘bar’ was not declared in this scope	landed
 tests_mine_codegen_noland/gap_dg_select_type_46.f90	select_type_46.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	landed
-tests_mine/e2e_single/gap_dg_select_type_48.f90	select_type_48.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	green-by-batch-2
+tests_mine/e2e_single/gap_dg_select_type_48.f90	select_type_48.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	green-fixed
 -	select_type_5.f03	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	excluded-extension
 -	select_type_50.f90	behaviour-diff	DIFF	stdout differs (1 lines)	excluded-refbuild:ifort-i4+ifort-i8
 -	select_type_6.f03	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	excluded-extension
@@ -2034,7 +2034,7 @@ tests_mine/e2e_single/gap_dg_selected_char_kind_4.f90	selected_char_kind_4.f90	n
 -	selected_logical_kind_1.f90	intrinsic-as-external	LINK_FAIL	an intrinsic/whole-array builtin is emitted as a call to an external procedure: storage_size_	excluded-refbuild:ifort-i4+ifort-i8
 tests_mine/e2e_single/gap_dg_selected_real_kind_2.f90	selected_real_kind_2.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘selected_real_kind’ was not declared in this scope	landed
 tests_mine_codegen_noland/gap_dg_sequence_types_1.f90	sequence_types_1.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘prescribedmotiondata’ was not declared in this scope	landed
-tests_mine/e2e_single/gap_dg_set_exponent_1.f90	set_exponent_1.f90	intrinsic-as-external	LINK_FAIL	an intrinsic/whole-array builtin is emitted as a call to an external procedure: set_exponent_	green-by-batch-2
+tests_mine/e2e_single/gap_dg_set_exponent_1.f90	set_exponent_1.f90	intrinsic-as-external	LINK_FAIL	an intrinsic/whole-array builtin is emitted as a call to an external procedure: set_exponent_	green-fixed
 tests_mine/e2e_single/gap_dg_shape_11.f90	shape_11.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘b’ was not declared in this scope	landed
 tests_mine/e2e_single/gap_dg_shape_12.f90	shape_12.f90	cpp-compile-other	CPP_BUILD_FAIL	no matching function for call to ‘size<f2c_i4>(f2c_i4&)’	landed
 tests_mine/e2e_single/gap_dg_shape_2.f90	shape_2.f90	cpp-compile-other	CPP_BUILD_FAIL	no matching function for call to ‘f2c::arr<int, 2>::arr(int, int, int)’	landed
@@ -2095,7 +2095,7 @@ tests_mine/e2e_single/gap_dg_string_compare_2.f90	string_compare_2.f90	parse-rej
 tests_mine/e2e_single/gap_dg_string_compare_3.f90	string_compare_3.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	landed
 -	string_compare_4.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘read(f2c::fstring<30>&, const char [4])’	excluded-refbuild:ifort-i4+ifort-i8
 tests_mine/e2e_single/gap_dg_string_length_4.f90	string_length_4.f90	cpp-compile-other	CPP_BUILD_FAIL	size ‘18446744073709551615’ of array exceeds maximum object size ‘9223372036854775807’	landed
-tests_mine/e2e_single/gap_dg_string_pad_trunc.f90	string_pad_trunc.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: conversion from ‘const char [6]’ to non-scalar type ‘f2c::array<f2c::fstring<6> >’ {aka ‘f2c::a	green-by-batch-2
+tests_mine/e2e_single/gap_dg_string_pad_trunc.f90	string_pad_trunc.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: conversion from ‘const char [6]’ to non-scalar type ‘f2c::array<f2c::fstring<6> >’ {aka ‘f2c::a	green-fixed
 -	structure_constructor_1.f03	array-constructor-or-operator	CPP_BUILD_FAIL	array constructor / whole-array operator: no match for ‘operator=’ (operand types are ‘strings_t’ and ‘<brace-enclosed initializer list>’)	excluded-extension
 -	structure_constructor_13.f03	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	excluded-extension
 tests_mine/e2e_single/gap_dg_structure_constructor_14.f90	structure_constructor_14.f90	cpp-compile-other	CPP_BUILD_FAIL	too many initializers for ‘t_obstyp [0]’	landed
@@ -2107,7 +2107,7 @@ tests_mine/e2e_single/gap_dg_subref_array_pointer_1.f90	subref_array_pointer_1.f
 tests_mine/e2e_single/gap_dg_subref_array_pointer_2.f90	subref_array_pointer_2.f90	untyped-expression-H008	CONVERT_FAIL	an expression reaches the gate untyped (H008)	landed
 tests_mine_codegen_noland/gap_dg_subref_array_pointer_3.f90	subref_array_pointer_3.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: no match for ‘operator=’ (operand types are ‘f2c::ptr_array<float>’ and ‘f2c::ptr_array<float>*’)	landed
 tests_mine/e2e_single/gap_dg_subref_array_pointer_4.f90	subref_array_pointer_4.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: ‘f2c::array<t>’ {aka ‘struct f2c::arr<t, 1>’} has no member named ‘i’	landed
-tests_mine/e2e_single/gap_dg_substr_3.f	substr_3.f	behaviour-diff	DIFF	exit 1 vs reference 0	green-by-batch-2
+tests_mine/e2e_single/gap_dg_substr_3.f	substr_3.f	behaviour-diff	DIFF	exit 1 vs reference 0	green-fixed
 tests_mine/e2e_single/gap_dg_substr_4.f	substr_4.f	behaviour-diff	DIFF	exit 1 vs reference 0	landed
 tests_mine/e2e_single/gap_dg_substr_5.f90	substr_5.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘index<f2c_i4>(f2c::substr_proxy<f2c::fstring<17> >, f2c::fstr	landed
 tests_mine/e2e_single/gap_dg_substr_7.f90	substr_7.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: conversion from ‘const char [2]’ to non-scalar type ‘f2c::array<f2c::fstring<99> >’ {aka ‘f2c::	landed
@@ -2151,10 +2151,10 @@ tests_mine/e2e_single/gap_dg_transfer_simplify_8.f90	transfer_simplify_8.f90	cha
 tests_mine/e2e_single/gap_dg_transfer_simplify_9.f90	transfer_simplify_9.f90	array-constructor-or-operator	CPP_BUILD_FAIL	array constructor / whole-array operator: no matching function for call to ‘transfer(int, <brace-enclosed initializer list>)’	landed
 tests_mine_codegen_noland/gap_dg_transpose_1.f90	transpose_1.f90	cpp-compile-other	CPP_BUILD_FAIL	no matching function for call to ‘transpose(f2c_r4&)’	landed
 -	transpose_3.f03	unresolved-name-H007	CONVERT_FAIL	a name resolves to no symbol in the scoped table (H007)	excluded-extension
-tests_mine/e2e_single/gap_dg_transpose_conjg_1.f90	transpose_conjg_1.f90	cpp-compile-other	CPP_BUILD_FAIL	cannot bind non-const lvalue reference of type ‘f2c_c16&’ to an rvalue of type ‘f2c_c16’	green-by-batch-2
+tests_mine/e2e_single/gap_dg_transpose_conjg_1.f90	transpose_conjg_1.f90	cpp-compile-other	CPP_BUILD_FAIL	cannot bind non-const lvalue reference of type ‘f2c_c16&’ to an rvalue of type ‘f2c_c16’	green-fixed
 tests_mine/e2e_single/gap_dg_transpose_intrinsic_func_call_1.f90	transpose_intrinsic_func_call_1.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘reshape<2>(f2c::array<float, 1, f2c::abi>&, <brace-enclosed initializer list>)’	landed
 tests_mine_codegen_noland/gap_dg_transpose_optimization_1.f90	transpose_optimization_1.f90	cpp-compile-other	CPP_BUILD_FAIL	no matching function for call to ‘transpose(f2c::arr<float, 1>)’	landed
-tests_mine/e2e_single/gap_dg_trim_optimize_6.f90	trim_optimize_6.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘write(f2c::fstring<10>&, const char [6])’	green-by-batch-2
+tests_mine/e2e_single/gap_dg_trim_optimize_6.f90	trim_optimize_6.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘write(f2c::fstring<10>&, const char [6])’	green-fixed
 tests_mine/e2e_single/gap_dg_trim_optimize_8.f90	trim_optimize_8.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
 -	type_to_class_1.f03	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no matching function for call to ‘to_array(const f2c::implied_do<MAIN__()::<lambda(f2c_i4)> >&)’	excluded-extension
 -	type_to_class_2.f03	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	excluded-extension
@@ -2311,7 +2311,7 @@ tests_mine/e2e_single/gap_dg_vector_subscript_8.f90	vector_subscript_8.f90	kind-
 tests_mine/e2e_single/gap_dg_vector_subscript_9.f90	vector_subscript_9.f90	kind-or-array-scalar-mapping	CPP_BUILD_FAIL	kind / array-vs-scalar mapping: no match for call to ‘(f2c::array<int> {aka f2c::arr<int, 1>}) (f2c::arr<int, 1>::slice_proxy)’	landed
 tests_mine/e2e_single/gap_dg_verify_2.f90	verify_2.f90	cpp-compile-other	CPP_BUILD_FAIL	no matching function for call to ‘verify(const char [3], const char [1])’	landed
 tests_mine/e2e_single/gap_dg_verify_3.f90	verify_3.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘verify(f2c::array<f2c::fstring<10> >&, const char [2])’	landed
-tests_mine/e2e_single/gap_dg_warn_conversion_11.f90	warn_conversion_11.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	green-by-batch-2
+tests_mine/e2e_single/gap_dg_warn_conversion_11.f90	warn_conversion_11.f90	parse-rejected-fallback	CONVERT_FAIL	the parser rejects the source and a fallback stub is emitted (E040: no HIR units)	green-fixed
 tests_mine_codegen_noland/gap_dg_warn_function_without_result_2.f90	warn_function_without_result_2.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘k’ was not declared in this scope	landed
 tests_mine_codegen_noland/gap_dg_warn_target_lifetime_1.f90	warn_target_lifetime_1.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘ptr’ was not declared in this scope	landed
 tests_mine_codegen_noland/gap_dg_warn_target_lifetime_2.f90	warn_target_lifetime_2.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘f’ was not declared in this scope	landed
@@ -2358,7 +2358,7 @@ tests_mine/e2e_single/gap_dg_write_check3.f90	write_check3.f90	behaviour-diff	DI
 tests_mine/e2e_single/gap_dg_write_direct_eor.f90	write_direct_eor.f90	behaviour-diff	DIFF	exit 1 vs reference 0	landed
 tests_mine/e2e_single/gap_dg_write_recursive.f90	write_recursive.f90	name-declaration-mismatch	CPP_BUILD_FAIL	a name's declaration and its use disagree after mangling: ‘s’ was not declared in this scope	landed
 tests_mine/e2e_single/gap_dg_write_zero_array.f90	write_zero_array.f90	cpp-compile-other	CPP_BUILD_FAIL	cast from ‘const char*’ to ‘int’ loses precision [-fpermissive]	landed
-tests_mine/e2e_single/gap_dg_zero_array_components_1.f90	zero_array_components_1.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: ‘f2c::array<my_type>’ {aka ‘struct f2c::arr<my_type, 1>’} has no member named ‘b’	green-by-batch-2
+tests_mine/e2e_single/gap_dg_zero_array_components_1.f90	zero_array_components_1.f90	polymorphism-and-pointers	CPP_BUILD_FAIL	CLASS(*)/derived-type/pointer semantics: ‘f2c::array<my_type>’ {aka ‘struct f2c::arr<my_type, 1>’} has no member named ‘b’	green-fixed
 tests_mine/e2e_single/gap_dg_zero_length_1.f90	zero_length_1.f90	cpp-compile-other	CPP_BUILD_FAIL	size ‘18446744073709551615’ of array exceeds maximum object size ‘9223372036854775807’	landed
 tests_mine/e2e_single/gap_dg_zero_length_2.f90	zero_length_2.f90	char-string-runtime	CPP_BUILD_FAIL	the C++ character runtime's API does not match the emitted call: no matching function for call to ‘min_double(f2c::fstring<1>&, f2c::fstring<1>&)’	landed
 tests_mine/e2e_single/gap_dg_zero_sized_1.f90	zero_sized_1.f90	array-constructor-or-operator	CPP_BUILD_FAIL	array constructor / whole-array operator: no matching function for call to ‘cshift(f2c::array<float, 2, f2c::abi>&, <brace-enclosed initializer list>, int)’	landed

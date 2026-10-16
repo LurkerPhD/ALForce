@@ -257,6 +257,15 @@ class CppExprStmt(CppStatement):
     ``expr_obj`` is a typed ``CppExpression`` node rendered to C++ text.
     """
     expr_obj: 'CppExpression' = None  # type: ignore[assignment]
+    # PROVENANCE, not shape: this statement was emitted from the same
+    # declaration that already carries the value it assigns (see
+    # ``_decl_append_init``), so it re-applies the declared initial value by
+    # construction.  It is dead the moment the declaration survives with that
+    # initializer — a fact no rendering of the two can establish, because the
+    # declaration's initializer is rendered in an INITIALIZER context and the
+    # statement's right-hand side in a VALUE context (an array constructor is
+    # ``{1, 2, 3}`` in one and ``f2c::array<T, 1>({1, 2, 3})`` in the other).
+    is_decl_init: bool = False
 
     def __post_init__(self) -> None:
         from src.cpp_ir.expressions import CppLiteral

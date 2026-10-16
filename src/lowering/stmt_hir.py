@@ -5874,13 +5874,27 @@ def _decl_array_type(cpp_type: Any, sym: Any, gs_fallback: Any, ctx: LowerContex
 
 
 def _decl_append_init(safe_name: str, sym: Any, ctx: LowerContext, stmts: List[CppStatement]) -> None:
-    """Append a scalar init assignment for a declared variable."""
+    """Append the declared initial value as an assignment on the object.
+
+    ``sym.init_value`` is the SAME HIR expression the declaration's own
+    initializer is rendered from (``expr_to_init_str``), wherever the
+    declaration carries one.  This statement restates that value in the body,
+    so it is redundant as soon as the declaration keeps that initializer — the
+    SAVE hoist moves the value into the file-scope static or the body-local
+    ``static`` declaration and must then drop this statement, or the object is
+    re-seeded on every call and its SAVE state is lost.  ``is_decl_init``
+    records that provenance: the consumer cannot recover it, because the two
+    are lowerings of the one expression in different C++ contexts (an array
+    constructor is a brace list in an initializer and a materialised
+    ``f2c::array<T, 1>({...})`` here).
+    """
     if not sym.init_value:
         return
     val_expr = lower_expr(sym.init_value, ctx)
     if val_expr:
         stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
-            left=CppVariableRef(name=safe_name), op=" = ", right=val_expr)))
+            left=CppVariableRef(name=safe_name), op=" = ", right=val_expr),
+            is_decl_init=True))
 
 
 def _is_deferred_char_object(cpp_type: Any, sym: Any) -> bool:

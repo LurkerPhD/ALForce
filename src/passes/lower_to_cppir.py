@@ -4214,22 +4214,40 @@ class LowerToCppIRPass(Pass):
                     and _left.name.lower() in save_vars_with_init):
                 vn = _left.name.lower()
                 rhs = getattr(eo, 'right', None)
-                # Match on the RENDERED text, not on a node-type whitelist.
-                # A Fortran declaration initializer is a constant expression,
-                # but it is not always a bare literal: `REAL :: X = 1.0/3.0`
-                # lowers to a binary op, and a whitelist silently keeps the
-                # re-seed for every such shape — resetting a SAVE'd object on
-                # every call (gap_contains_host_local_char_expr_init).  Text
-                # equality is the right test: both sides are lowerings of the
-                # same source expression.  A CALL on the right stays put —
-                # dropping it would drop its side effects, the same
-                # conservative stance the array-DATA path takes.
+                # Two independent proofs that this assignment only restates
+                # the value the declaration already carries:
+                #
+                #   * PROVENANCE (``is_decl_init``) — the statement was emitted
+                #     by the declaration's own lowering from the very HIR
+                #     expression the declaration's initializer was rendered
+                #     from, so "same value" is a fact of construction.  This is
+                #     the authority, and it is the only test that can hold for
+                #     every shape: the two are one expression lowered into two
+                #     C++ CONTEXTS, so their renderings legitimately differ — an
+                #     array constructor is `{1, 2, 3}` as a declaration
+                #     initializer and `f2c::array<T, 1>({1, 2, 3})` as a value.
+                #     A text comparison silently stopped matching when the
+                #     value-context spelling changed, which re-seeded a SAVE'd
+                #     array on every call (f90_initialized_data_objects).
+                #   * the RENDERED-text match, which is what a DATA statement's
+                #     own entry-time assignment is recognised by (it is not a
+                #     re-application of a declaration initializer, so it
+                #     carries no provenance).  A Fortran declaration initializer
+                #     is a constant expression but not always a bare literal:
+                #     `REAL :: X = 1.0/3.0` lowers to a binary op, and a
+                #     node-type whitelist would silently keep the re-seed for
+                #     every such shape (gap_contains_host_local_char_expr_init).
+                #     A CALL on the right stays put here — for a statement
+                #     without provenance, dropping it could drop side effects,
+                #     the same conservative stance the array-DATA path takes.
                 _decl_init = save_var_init_vals.get(vn)
-                if (_decl_init is not None
+                if (vn not in written
                         and rhs is not None
-                        and not contains_call(rhs)
-                        and rhs.render().strip() == _decl_init.strip()
-                        and vn not in written):
+                        and (s.is_decl_init
+                             or (_decl_init is not None
+                                 and not contains_call(rhs)
+                                 and rhs.render().strip()
+                                 == _decl_init.strip()))):
                     continue  # redundant — init already sets this value
                 written.add(vn)
                 new_body.append(s)

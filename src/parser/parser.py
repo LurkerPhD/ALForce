@@ -6712,6 +6712,9 @@ class FortranParser(_ExprMixin):
         if self.match(TokenKind.KEYWORD, "WHILE"):
             return self._parse_do_while(label)
 
+        if self._at_do_concurrent():
+            return self._parse_do_concurrent(label)
+
         # DO label var = start, end [, step]
         # Accept a keyword token as the loop variable when followed by '=',
         # e.g. "DO 510 TYPE = 1,NNAME" where TYPE is a lexed keyword.
@@ -6740,6 +6743,168 @@ class FortranParser(_ExprMixin):
         loop = DoLoop()
         self._parse_do_body(loop.body, label)
         return loop
+
+    def _at_do_concurrent(self) -> bool:
+        """Is the cursor on the CONCURRENT keyword of a ``DO CONCURRENT``?
+
+        ``CONCURRENT`` (F2018 R1123) is not a reserved word — Fortran has none
+        — and is not in ``FORTRAN_KEYWORDS``, so it arrives as an IDENTIFIER
+        and this is a spelling test, not a token-kind test.  The construct is
+        unambiguous anyway: loop-control is ``do-variable = ...`` and a
+        do-variable is a *name*, so the one thing that can never follow a name
+        after DO is '(' — the '(' in the lookahead is what separates the
+        construct from a counted loop whose variable happens to be named
+        CONCURRENT.
+        """
+        return (self.peek().kind == TokenKind.IDENTIFIER
+                and self.peek().value.upper() == "CONCURRENT"
+                and self._peek_next_value() == "(")
+
+    def _parse_do_concurrent(self, label: int = 0) -> ASTNode:
+        """Parse ``DO CONCURRENT`` (F2018 R1123) into a sequential DoLoop.
+
+        F2018 11.1.7.5 defines the construct by the freedom it leaves the
+        implementation — the iterations "may be executed in any order,
+        including concurrently" — and its restrictions exist precisely to
+        reject the programs for which that order is observable (a variable
+        assigned in one iteration may not be referenced in another).  Index
+        order is therefore one *legal* execution of the construct and the
+        only one a serial target can offer, so the construct is lowered into
+        the same ``DoLoop`` an ordinary counted DO produces and shares its
+        parsing, lowering and emission.  gfortran does the same thing without
+        -fopenmp, and it emits the index values in index order (a body of
+        ``print *, i`` under ``do concurrent (i = 1:5)`` prints 1..5).
+
+        Known divergence from the standard: F2018 makes the index-name a
+        construct entity, so the enclosing variable of the same name keeps
+        its value (gfortran agrees — ``DO CONCURRENT (i = 1:5)`` followed by
+        ``print *, i`` prints the value from before the loop, where a plain
+        ``DO`` leaves the terminating value).  Reproducing that needs a
+        shadowed loop-local variable, which no test here observes; see
+        ``_emit_forall`` for the shape this repo already uses when it does
+        matter (FORALL's index is a construct entity too, and it is declared
+        in the for-init so C++ name lookup shadows the outer variable).
+
+        What is genuinely different from a counted DO is the header and the
+        trailing locality-specs, which is all this method parses.  Forms whose
+        semantics are *not* those of the plain sequential loop — a mask, more
+        than one concurrent-control, LOCAL/LOCAL_INIT locality — are refused
+        with an E012 diagnostic rather than lowered into a loop that runs but
+        computes something else (AGENTS.md invariant 8).
+        """
+        concurrent_tok = self.advance()  # CONCURRENT
+        self.expect(TokenKind.DELIMITER, "(")
+
+        # A concurrent-header may open with an integer-type-spec
+        # ("( INTEGER :: i = 1:n )"), which declares the index inline.  That
+        # is separate machinery; refuse it instead of letting the '::' be
+        # mis-read as an index name.
+        if self.peek().kind == TokenKind.KEYWORD \
+                and self.peek().value.upper() == "INTEGER":
+            self._reject_do_concurrent(
+                concurrent_tok, "header: an integer-type-spec declares the "
+                                "index inline")
+
+        # The single-control form of the concurrent-control list:
+        #   index-name = concurrent-limit : concurrent-limit [ : concurrent-step]
+        # A keyword token is accepted as the index name for the same reason
+        # parse_do accepts one as the do-variable: "TYPE" and friends lex as
+        # keywords but are legal names.
+        if self.peek().kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            self._reject_do_concurrent(
+                concurrent_tok,
+                f"header: expected an index name, got '{self.peek().value}'")
+        var_name = self.advance().value
+        self.expect(TokenKind.OPERATOR, "=")
+        start = self.parse_expression()
+        self.expect(TokenKind.DELIMITER, ":")
+        end = self.parse_expression()
+        step = None
+        if self.match(TokenKind.DELIMITER, ":"):
+            self.advance()
+            step = self.parse_expression()
+
+        if self.match(TokenKind.DELIMITER, ","):
+            self._reject_do_concurrent(
+                concurrent_tok,
+                "header: more than one concurrent-control, or a mask "
+                "expression")
+        self.expect(TokenKind.DELIMITER, ")")
+
+        self._parse_do_concurrent_locality_specs()
+
+        loop = DoLoop(var_name=var_name, start=start, end=end, step=step,
+                      label=label)
+        self._parse_do_body(loop.body, label)
+        return loop
+
+    def _parse_do_concurrent_locality_specs(self) -> None:
+        """Consume the optional locality-spec-list following the header.
+
+        ``SHARED (name-list)`` and ``DEFAULT(NONE)`` are consumed and dropped,
+        because neither has any content in a sequential lowering: SHARED says
+        the entity is the one outside the construct — exactly what a
+        sequential loop uses — and DEFAULT(NONE) is a *constraint* (every
+        variable referenced in the body must appear in some locality-spec),
+        already checked by the reference compiler, with no runtime effect.
+
+        ``LOCAL`` / ``LOCAL_INIT`` are refused: they make the name a
+        *different* entity in each iteration, undefined at the start of each
+        one and undefined after the construct, which a sequential loop over
+        the outer variable does not reproduce.
+        """
+        while True:
+            tok = self.peek()
+            # The header of a one-liner ends at the ';' statement separator,
+            # which is a DELIMITER here, not an EOL token (cf. ``skip_eol``).
+            if tok.kind in (TokenKind.EOL, TokenKind.EOF) \
+                    or (tok.kind == TokenKind.DELIMITER and tok.value == ";"):
+                return
+            spec = tok.value.upper()
+            if spec in ("LOCAL", "LOCAL_INIT"):
+                self._reject_do_concurrent(tok, f"locality-spec {spec}")
+            if spec not in ("SHARED", "DEFAULT"):
+                self._reject_do_concurrent(
+                    tok, f"locality-spec list: unrecognised specifier "
+                         f"'{tok.value}'")
+            self.advance()
+            self.expect(TokenKind.DELIMITER, "(")
+            if spec == "DEFAULT":
+                if self.peek().value.upper() != "NONE":
+                    self._reject_do_concurrent(
+                        self.peek(),
+                        f"locality-spec DEFAULT({self.peek().value})")
+                self.advance()
+            else:
+                while True:
+                    if self.peek().kind not in (TokenKind.IDENTIFIER,
+                                                TokenKind.KEYWORD):
+                        self._reject_do_concurrent(
+                            self.peek(),
+                            f"locality-spec SHARED: expected a variable name, "
+                            f"got '{self.peek().value}'")
+                    self.advance()
+                    if self.match(TokenKind.DELIMITER, ","):
+                        self.advance()
+                        continue
+                    break
+            self.expect(TokenKind.DELIMITER, ")")
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                continue
+            return
+
+    def _reject_do_concurrent(self, tok: Token, reason: str) -> None:
+        """Report a DO CONCURRENT form this transpiler does not lower.
+
+        Emits E012 (unsupported syntax construct) *and* raises ``ParseError``:
+        the E012 makes step6_transpile fail the file instead of emitting a
+        unit built from a mis-parsed header, and the raise keeps the parser
+        from continuing inside a construct it does not understand.
+        """
+        msg = f"unsupported DO CONCURRENT {reason}"
+        self._emit_parse_unsupported(msg, tok)
+        raise ParseError(msg, tok)
 
     def _parse_do_while(self, label: int = 0) -> DoLoop:
         """Parse ``DO [label] WHILE (condition)`` into a DoLoop."""

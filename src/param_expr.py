@@ -703,7 +703,7 @@ def resolve_hir_param_expr(expr: Optional[HirExpr], param_values: Optional[Dict[
     if isinstance(expr, HirBinaryOp):
         # The SCALAR fold first: it is the overwhelmingly common shape and it
         # is also the discriminator.  An array-valued operand reaches
-        # ``_binary_value`` as``_value_of`` → None (an HirArrayConstructor
+        # ``_binary_value`` as ``_value_of`` → None (an HirArrayConstructor
         # has no numeric value), so a successful scalar fold PROVES the
         # expression is scalar, and only its failure leaves the
         # array-expression reading to be tried.

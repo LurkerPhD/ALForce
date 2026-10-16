@@ -562,7 +562,7 @@ def _build_entry_locals(b: _EntryBuild) -> None:
     b.skip_names = _entry_skip_names(
         _entry_common_member_names(b.hu), b.entry_param_names, b.static_names)
     b.inherited_decls, b.inherited_declared = _entry_inherited_decls(
-        b.pass_inst, b.hu, b.ctx, b.body_index, b.existing_var_names,
+        b.pass_inst, b.hu, b.ctx, b.existing_var_names,
         b.entry_param_names, b.static_names, b.skip_names)
     # _build_entry_signature ran first and always resolves a concrete type
     # (_entry_return_type never returns None), so the None branch is
@@ -1049,21 +1049,43 @@ def _lower_entry_body(pass_inst: Any, hu: HirUnit, ctx: PassContext,
 
 
 def _entry_inherited_decls(pass_inst: Any, hu: HirUnit, ctx: PassContext,
-                           body_index: int, existing_var_names: Set[str],
+                           existing_var_names: Set[str],
                            entry_param_names: Set[str], static_names: Set[str],
                            skip_names: Set[str]
                            ) -> Tuple[List[CppStatement], Dict[str, CppType]]:
-    """Lower pre-ENTRY HirDeclarations into inherited local declarations.
+    """Lower the unit's SPECIFICATION PART into inherited local declarations.
 
-    Declarations before the entry point are shared with the parent function.
+    The specification part of a subprogram is common to all of its entry
+    points: an ENTRY divides the EXECUTABLE part (F2018 12.5.2.4 — invoking
+    the subprogram by name begins at the first executable statement, invoking
+    an entry point begins at the statement after that ENTRY, and the two then
+    share every specification statement).  So every declaration of the unit
+    belongs to every entry function, whichever side of the ENTRY it is
+    written on, and ``hu.body`` — the unit's own statement list — is the
+    authority for which those are.
+
+    Reading the PREFIX ``range(0, body_index)`` instead was a proxy for that
+    authority, and equals it only while the ENTRY is written after the
+    declarations.  An ENTRY that PRECEDES them (gfortran PR100949: ``entry
+    f`` is the first statement, so ``body_index`` is 0) inherited nothing,
+    and the entry function then referenced ``z`` while only the parent
+    function declared it — ``'z' was not declared in this scope``.  The two
+    entries of that subprogram are the same executable part, so they must
+    also share the same declarations.
+
+    ``b.body_index`` — where the ENTRY divides the executable part — is what
+    the entry's own statement range starts at (``_build_entry_body``), and is
+    deliberately not read here: the two are different questions.  The change
+    is a NO-OP on every unit whose declarations all precede its ENTRY: of the
+    91 ENTRY-carrying units in ``tests/``, measured, 0 has a declarative
+    statement at or after an ENTRY, so the two walks are the same walk there.
     Returns (inherited_decls, inherited_declared) — the latter seeds the
     symbol map used while lowering the entry body.  ``existing_var_names`` is
     updated in place so later declaration phases don't re-declare names.
     """
     inherited_decls: List[CppStatement] = []
     inherited_declared: Dict[str, CppType] = {}
-    for i in range(0, body_index):
-        stmt = hu.body[i]
+    for stmt in hu.body:
         if isinstance(stmt, HirDeclaration):
             pass_inst._invalidate_lctx()
             r = _lower_hir_decl(stmt, pass_inst._build_lower_ctx(),

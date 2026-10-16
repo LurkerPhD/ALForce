@@ -382,9 +382,46 @@ class FortranParser(_ExprMixin):
         if stmt is None:
             return
         prog = Program(name="implied_program", source_file=self.source_file)
+        prog.body.extend(self._take_file_scope_type_blocks(units))
         prog.body.append(stmt)
         self._parse_remaining_into_body(prog.body)
         units.append(prog)
+
+    @staticmethod
+    def _take_file_scope_type_blocks(units: List[ASTNode]) -> List[ASTNode]:
+        """Remove (and return) the file-scope type blocks *units* ends with.
+
+        A derived-type / DEC STRUCTURE definition is a SPECIFICATION construct
+        (F2018 R501/R1401), not a program unit, so at file scope it belongs to
+        the main program's specification part — the same program unit the
+        top-level declarations and executable statements belong to through
+        host association.  While no program unit is open the top-level loop
+        has nowhere to put a block but ``units``, so it parses one as a
+        sibling node (``_parse_type_keyword``); the implied program that the
+        following statement opens is where it actually belongs, and only the
+        node-kind test here can say so — after the statements begin, a block
+        goes straight into their body (``_parse_type_block_if_decl``).
+
+        Leaving it a sibling is what dropped it: the HIR bridge's unit-kind
+        map has no entry for a ``TypeDeclaration`` (only PROGRAM / SUBROUTINE
+        / FUNCTION / BLOCK DATA / MODULE are program units), so the block and
+        every ``TYPE(t)`` reference to it vanished, and the generated C++ then
+        named a type nothing declared — ``'a' was not declared in this scope``
+        (gfortran PR67496: ``type :: a / end type / type(a) :: x / …``).
+
+        Only the run of blocks immediately preceding the statement is taken:
+        anything else between them and the statement means this is some other
+        shape, which stays exactly as parsed.  Measured breadth over
+        ``tests/``: 4 files open with a type block, and the 2 that go on to
+        execute a statement (PR67496, array_constructor_35) are the ones whose
+        program now holds their definitions; the other 2 are type-only files
+        and keep the block as the unit.
+        """
+        blocks: List[ASTNode] = []
+        while units and isinstance(units[-1], (TypeDeclaration,
+                                               StructureDeclaration)):
+            blocks.insert(0, units.pop())
+        return blocks
 
     def _reset_unit_state(self) -> None:
         """Reset per-unit PARAMETER/NAMELIST/pending-decl state.

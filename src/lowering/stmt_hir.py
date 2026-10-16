@@ -41,7 +41,7 @@ from src.hir.nodes import (
     HirCppDirective, HirOmpDirective, HirStmt, HirUnit,
     HirVariable, HirArrayRef, HirSubstringRef, HirBinaryOp,
     HirUnaryOp, HirFunctionCall, HirCallArg, HirImpliedDo, HirLiteral,
-    HirArrayConstructor,
+    HirArrayConstructor, HirUnitKind,
 )
 from src.lowering.expr_hir import (
     lower_expr, expr_to_str, expr_to_init_str, LowerContext, _safe_array_name,
@@ -4328,6 +4328,16 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
             "answer to read")
         return _guarded(CppExprStmt(expr_obj=expr))
 
+    def _shape_stmt(expr: Optional[CppExpression]) -> None:
+        """Emit the statement's resize — unless the object owes none.
+
+        ``_shape_resize`` answers ``None`` for an object whose declaration
+        fixed all of its characteristics: there is no shape for the statement
+        to set, so the CALL is what is absent, not the statement.
+        """
+        if expr is not None:
+            stmts.append(_resize_stmt(expr))
+
     def _guarded(stmt: CppStatement) -> CppStatement:
         """Run *stmt* only when the ALLOCATE has succeeded.
 
@@ -4391,14 +4401,89 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
     source_copy = stmt.source is not None and opt_cpp is not None
 
     def _shape_resize(target: CppExpression,
-                      own_bounds: List[CppExpression]) -> CppExpression:
-        """The ALLOCATE's resize: the object's own allocate-shape-spec-list
-        when it has one (F2018 9.7.1.2 gives it precedence), else the
-        alloc-opt's extent list, else a zero-argument resize."""
-        if own_bounds or not opt_is_shaped_array or opt_cpp is None:
+                      own_bounds: List[CppExpression],
+                      obj_type: Optional[Any],
+                      operand: Optional[CppExpression]
+                      ) -> Optional[CppExpression]:
+        """The ALLOCATE's resize — chosen from the object's OWN representation.
+
+        The statement sizes the object its DECLARATION created, so which entry
+        point (if any) is owed is a property of that declaration's type, not of
+        the statement's shape alone:
+
+        * a SHAPE the statement states — its own allocate-shape-spec-list
+          (F2018 9.7.1.2 gives it precedence) : ``resize(dims)``;
+        * a CHARACTER object, whose shape IS its LENGTH: the length comes from
+          the type-spec (handled by its own branch) or from SOURCE=/MOLD=,
+          and the entry point that carries an operand's size is
+          ``f2c::resize_like`` — the ALLOCATE-side name every array container
+          already exposes, and the only name the statement can use for a
+          length it can only read off the operand;
+        * an array object sized by an array-valued alloc-opt: ``resize_like``;
+        * a scalar owning descriptor with no shape stated: ``resize()``, the
+          ``f2c::scalar_ptr<T>`` allocation;
+        * a value-represented object (a plain derived type, a fixed-length
+          ``fstring<N>``, an assumed-length ``fstring_view``): NOTHING.  The
+          declaration fixed every one of its characteristics, so the ALLOCATE
+          has no shape to set — the SOURCE= copy beside this call is what
+          carries the value — and emitting the scalar descriptor's entry point
+          asked for a member the object does not have.
+
+        *operand* is the alloc-opt operand as the STATEMENT will read it —
+        the caller's reference when one read is enough, or a materialized
+        temporary when the statement has to read the operand twice (see
+        ``_source_operand``).
+        """
+        if obj_type is not None and not _alloc_object_owns_shape(obj_type):
+            return None
+        if own_bounds:
+            return CppMethodCall(target=target, method="resize",
+                                 args=own_bounds)
+        if operand is not None and _alloc_object_shape_is_length(obj_type):
+            return CppFunctionCall(
+                name=resize_like_fn_name(), args=[target, operand])
+        if not opt_is_shaped_array or operand is None:
             return CppMethodCall(target=target, method="resize", args=own_bounds)
         return CppFunctionCall(
-            name=resize_like_fn_name(), args=[target, opt_cpp])
+            name=resize_like_fn_name(), args=[target, operand])
+
+    def _source_operand(obj_type: Optional[Any],
+                        own_bounds: List[CppExpression],
+                        has_type_spec: bool
+                        ) -> Tuple[List[CppStatement], Optional[CppExpression]]:
+        """The alloc-opt operand as the statement will read it, plus whatever
+        declaration that reading needs.
+
+        F2018 9.7.1.2 makes the alloc-opt supply the object's SHAPE, and a
+        CHARACTER descriptor's shape IS its length — so for that one object the
+        operand is read by TWO statements: the sizing call and the SOURCE=
+        copy.  Reading a Fortran expression twice is not free of meaning: an
+        operand may contain a function reference (``allocate(name,
+        source=repeat('x',bar()))``), and Fortran evaluates it once per
+        statement.  Emitting the operand twice ran ``bar`` twice — measured
+        against gfortran, whose test for exactly this (allocate_with_source_1)
+        reads its result back and prints a different value.
+
+        So the operand is materialized ONCE into a temporary and both
+        statements read the temporary.  The copy is a CHARACTER object's, which
+        is one buffer — not the O(n) array copy a materialization would cost on
+        the array path, where the operand is an array NAME in the ordinary case
+        and this statement's second reading of it changes nothing.
+
+        The name comes from the pass's per-unit temporary counter — the same
+        authority ``_char_ret_temp_name`` and ``_array_ret_temp_name`` take
+        names from, so a name can never repeat within one generated function.
+        """
+        if opt_cpp is None or not source_copy:
+            return [], opt_cpp
+        if (has_type_spec or own_bounds
+                or not _alloc_object_shape_is_length(obj_type)):
+            return [], opt_cpp
+        ctx.char_ret_temp_counter += 1
+        name = f"_f2c_src_{ctx.char_ret_temp_counter}"
+        return ([CppVarDecl(name=name, type=CppFundamentalType("auto", 0),
+                            init_expr=opt_cpp)],
+                CppVariableRef(name=name))
 
     for alloc in stmt.allocations:
         # An allocation shape is a subscript-triplet list: each dimension is
@@ -4439,8 +4524,45 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         if alloc.target is not None:
             tgt = lower_expr(alloc.target, ctx)
             if tgt is not None:
-                stmts.append(_resize_stmt(_shape_resize(tgt, dim_exprs)))
-                if source_copy:
+                _obj_type = _alloc_object_decl_type(alloc.target, alloc.name,
+                                                    ctx)
+                if alloc.char_len is not None:
+                    # ALLOCATE(CHARACTER(LEN=expr) :: obj%name) — the type-spec
+                    # length of a deferred-length CHARACTER MEMBER.  A member
+                    # chain reaches THIS branch first, so the type-spec used to
+                    # be dropped here and the statement emitted a bare
+                    # ``resize()``, which the descriptor has no overload for
+                    # (measured: ``allocate(character(len=0) ::
+                    # my_string_type%name)``).  Same authority and same
+                    # emission as the bare-name branch below, on the resolved
+                    # member expression instead of the name reference.
+                    _len_expr = lower_expr(alloc.char_len, ctx) \
+                        or CppLiteral(value="0")
+                    if dim_exprs:
+                        stmts.append(_resize_stmt(CppMethodCall(
+                            target=tgt, method="resize", args=dim_exprs)))
+                        stmts.extend(_guarded(s)
+                                     for s in _bound_stmts(tgt, bound_sets))
+                        stmts.append(_resize_void_stmt(CppMethodCall(
+                            target=tgt, method="resize_each",
+                            args=[_len_expr])))
+                    else:
+                        stmts.append(_resize_stmt(CppMethodCall(
+                            target=tgt, method="resize", args=[_len_expr])))
+                else:
+                    _pre, _operand = _source_operand(_obj_type, dim_exprs,
+                                                     False)
+                    stmts.extend(_pre)
+                    _shape_stmt(_shape_resize(tgt, dim_exprs, _obj_type,
+                                              _operand))
+                    if source_copy:
+                        stmts.append(_guarded(CppExprStmt(expr_obj=CppBinaryOp(
+                            left=tgt, op=" = ",
+                            right=_operand if _operand is not None
+                            else opt_cpp))))
+                if alloc.char_len is not None and source_copy:
+                    # The type-spec branch above states the length; the copy
+                    # reads the operand once, so no materialization is owed.
                     stmts.append(_guarded(CppExprStmt(expr_obj=CppBinaryOp(
                         left=tgt, op=" = ", right=opt_cpp))))
                 stmts.extend(_guarded(s) for s in _bound_stmts(tgt, bound_sets))
@@ -4485,7 +4607,10 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         # — a bare identifier would be undeclared in the generated TU.
         ext_ref = external_module_var_ref(alloc.name.lower(), ctx)
         if ext_ref is not None and not isinstance(ext_ref, CppLiteral):
-            stmts.append(_resize_stmt(_shape_resize(ext_ref, dim_exprs)))
+            # The defining module is native Fortran, so the object is the
+            # compiler's own array descriptor — a container, whose resize is
+            # not in question.  No declaration type is asked for here.
+            _shape_stmt(_shape_resize(ext_ref, dim_exprs, None, opt_cpp))
             if source_copy:
                 stmts.append(_guarded(CppExprStmt(expr_obj=CppBinaryOp(
                     left=ext_ref, op=" = ", right=opt_cpp))))
@@ -4497,10 +4622,15 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         # re-derived from the raw Fortran spelling
         # (gap_allocate_type_spec_raw_name).
         tgt_ref = _alloc_target_ref(alloc.name, ctx)
-        stmts.append(_resize_stmt(_shape_resize(tgt_ref, dim_exprs)))
+        _obj_type = _alloc_object_decl_type(None, alloc.name, ctx)
+        _pre, _operand = _source_operand(_obj_type, dim_exprs,
+                                         alloc.char_len is not None)
+        stmts.extend(_pre)
+        _shape_stmt(_shape_resize(tgt_ref, dim_exprs, _obj_type, _operand))
         if source_copy:
             stmts.append(_guarded(CppExprStmt(expr_obj=CppBinaryOp(
-                left=tgt_ref, op=" = ", right=opt_cpp))))
+                left=tgt_ref, op=" = ",
+                right=_operand if _operand is not None else opt_cpp))))
         stmts.extend(_guarded(s) for s in _bound_stmts(tgt_ref, bound_sets))
     return stmts if stmts else None
 
@@ -4530,25 +4660,40 @@ def _lower_hir_deallocate(stmt: HirDeallocate, ctx: LowerContext) -> Optional[Li
         if stmt.stat_var else None
     stat_assigned = False
 
-    def _emit(expr: CppExpression) -> None:
-        """Append the deallocate for *expr*, plus the STAT write when asked."""
+    def _emit(expr: CppExpression, obj_type: Optional[Any] = None) -> None:
+        """Append the deallocate for *expr*, plus the STAT write when asked.
+
+        The release is owed only by an object that OWNS storage — the same
+        question, asked of the same declaration, that ``_shape_resize`` asks
+        of an ALLOCATE.  A value-represented scalar ALLOCATABLE (a plain
+        derived-type value, a fixed-length ``fstring<N>``, an assumed-length
+        ``fstring_view``) holds no storage of its own: the declaration fixed
+        every characteristic, so there is nothing to release and the type has
+        no ``deallocate()`` to call.  The STAT write is not the statement's
+        release — it is the answer it reports — and the success path that can
+        reach here IS zero, so it is emitted either way.
+        """
         nonlocal stat_assigned
-        call = CppExprStmt(expr_obj=CppMethodCall(
-            target=expr, method="deallocate", args=[]))
+        release = (_alloc_object_owns_shape(obj_type)
+                   if obj_type is not None else True)
+        call: Optional[CppStatement] = None if not release else CppExprStmt(
+            expr_obj=CppMethodCall(target=expr, method="deallocate", args=[]))
         if stat_ref is None:
-            stmts.append(call)
+            if call is not None:
+                stmts.append(call)
             return
         assign = CppExprStmt(expr_obj=CppBinaryOp(
             left=stat_ref, op=" = ", right=CppLiteral(value="0")))
         if not stat_assigned:
             stat_assigned = True
-            stmts.append(call)
+            if call is not None:
+                stmts.append(call)
             stmts.append(assign)
             return
         stmts.append(CppIf(
             cond_obj=CppBinaryOp(
                 left=stat_ref, op=" == ", right=CppLiteral(value="0")),
-            then_body=[call, assign]))
+            then_body=([call] if call is not None else []) + [assign]))
 
     for i, name in enumerate(stmt.names):
         # Member-chain target with an outer subscript (``P(1)%A``): release
@@ -4561,7 +4706,7 @@ def _lower_hir_deallocate(stmt: HirDeallocate, ctx: LowerContext) -> Optional[Li
         if tgt is not None:
             te = lower_expr(tgt, ctx)
             if te is not None:
-                _emit(te)
+                _emit(te, _alloc_object_decl_type(tgt, name, ctx))
                 continue
         # USE-imported external-module ALLOCATABLE/POINTER (deferred-shape)
         # array: DEALLOCATE targets its Fortran array descriptor — mangle the
@@ -4574,7 +4719,8 @@ def _lower_hir_deallocate(stmt: HirDeallocate, ctx: LowerContext) -> Optional[Li
         # ALLOCATE reads (_alloc_target_ref), so a deallocation can never
         # release an identifier the allocation did not create
         # (gap_allocate_type_spec_raw_name).
-        _emit(_alloc_target_ref(name, ctx))
+        _emit(_alloc_target_ref(name, ctx),
+              _alloc_object_decl_type(None, name, ctx))
     return stmts if stmts else None
 
 
@@ -5107,6 +5253,105 @@ def _own_module_ref_or_ident(name: str, ctx: LowerContext,
     if ref is not None:
         return ref
     return CppVariableRef(name=fallback)
+
+
+def _alloc_object_decl_type(target: Optional[HirExpr], name: str,
+                            ctx: LowerContext) -> Optional[Any]:
+    """The C++ type the DECLARATION gave the object an ALLOCATE/DEALLOCATE
+    names — i.e. the object the statement acts on, as declared.
+
+    An allocation statement acts on the object its DECLARATION created, so the
+    operations it may emit are the ones that declaration's type provides.  The
+    C++ representation is chosen ONCE and there are exactly two places it is
+    stated, so both are read here and neither is re-derived:
+
+    * a designator that the expression pass typed carries it on the node
+      (``e%comp``, ``p(1)%a`` — ``ExprTypeResolutionPass`` records
+      ``cpp_type`` on every HirExpr, invariant 7);
+    * a bare NAME is asked of its symbol, whose ``cpp_type``
+      ``DeclResolutionPass`` records once for every consumer.  The ONE
+      exception is the unit's own RESULT variable: its slot is declared by the
+      unit prologue from the unit's return type (``unit_hir.unit_signature`` /
+      ``_add_unit_return_var``), NOT from the symbol table entry — a
+      ``class(foo), allocatable`` result is the plain ``foo`` there while the
+      symbol says ``f2c::scalar_ptr<foo>``.  The prologue is the declaration,
+      so its type is the answer; which of the unit's names denotes its result
+      is read from the unit context's own fields, not re-derived.
+
+    ``None`` means "not answerable" — the caller must then keep the emission
+    it has always made rather than acting on a guess.
+    """
+    t = getattr(target, 'cpp_type', None) if target is not None else None
+    if t is not None:
+        return t
+    lowered = (name or '').lower()
+    if not lowered:
+        return None
+    hu = ctx.current_hu
+    # The unit's own result variable: under whichever of its three names the
+    # unit gave it (the unit's own name without a RESULT clause, an ENTRY's
+    # name, or the RESULT clause's name — F2018 15.6.2.4).  A FUNCTION only:
+    # a PROGRAM or SUBROUTINE of the same name has no result slot, and for it
+    # the symbol table is the declaration.
+    if (hu is not None and getattr(hu, 'kind', None) is HirUnitKind.FUNCTION
+            and (lowered == ctx.unit_name or lowered in ctx.entry_names
+                 or (ctx.result_name and lowered == ctx.result_name))):
+        return getattr(hu, 'return_type', None)
+    sym = ctx.global_symbols.get(lowered) \
+        if ctx.global_symbols is not None else None
+    return getattr(sym, 'cpp_type', None) if sym is not None else None
+
+
+def _alloc_object_owns_shape(t: Optional[Any]) -> bool:
+    """Whether a C++ object of type *t* holds a SHAPE an ALLOCATE can set and
+    a DEALLOCATE can release.
+
+    Two families own one, and they are the two the type layer selects for an
+    ALLOCATABLE/POINTER object: an array container (``f2c::arr``/``farrs``,
+    ``f2c::ptr_array``, the native-descriptor mirror
+    ``f2c::fortran_array``) and a scalar owning descriptor
+    (``f2c::scalar_ptr<T>``, and the deferred-length CHARACTER descriptor,
+    whose shape IS its length).  Everything else a scalar ALLOCATABLE can be
+    declared as — a plain derived-type VALUE, a fixed-length ``fstring<N>``,
+    an assumed-length ``fstring_view`` — has no shape to set and no storage to
+    release: the declaration fixed all of its characteristics, so ALLOCATE
+    and DEALLOCATE have nothing to do and owe it no call at all.
+
+    ``is_scalar_descriptor_type`` and the container KINDS are the type layer's
+    own answer to "is this an owning object"; asking them here keeps the
+    statement and the declaration from describing different objects.
+    """
+    from src.cpp_ir.cpp_types import (
+        CppArrayType as _CAT, CppTemplateType as _CT,
+        KIND_PTR_ARRAY as _KPA, KIND_DESC_ARRAY as _KDA,
+        is_scalar_descriptor_type as _is_descriptor)
+    if isinstance(t, _CAT):
+        return True
+    if isinstance(t, _CT) and t.kind in (_KPA, _KDA):
+        return True
+    return bool(_is_descriptor(t))
+
+
+def _alloc_object_shape_is_length(t: Optional[Any]) -> bool:
+    """Whether *t* is a CHARACTER descriptor whose SHAPE IS ITS LENGTH.
+
+    ``character(:), allocatable`` is the deferred-length ALLOCATABLE, and the
+    one length it can be given is a statement's to state: a type-spec
+    (``ALLOCATE(CHARACTER(LEN=n) :: s)``) or an alloc-opt (SOURCE=/MOLD=) —
+    F2018 C945 makes one of the two mandatory.  The array shape-spec path does
+    not apply to it, which is why the statement must ask this before choosing
+    an entry point, and the entry point that carries an operand's size is the
+    descriptor's ``resize_like``.
+
+    The ``allocatable`` half is not decoration: it is the same pair
+    ``is_scalar_descriptor_type`` reads, and it is what makes the rendered
+    type the compiler-layout descriptor (``f2c::fortran_char``) rather than
+    the automatic-length local this class also spells (``f2c::fstring_dyn``).
+    An object the statement cannot reach is not asked about.
+    """
+    from src.cpp_ir.cpp_types import CppStringType as _CST
+    return (isinstance(t, _CST) and bool(getattr(t, 'deferred', False))
+            and bool(getattr(t, 'allocatable', False)))
 
 
 def _alloc_target_ref(name: str, ctx: LowerContext) -> CppExpression:

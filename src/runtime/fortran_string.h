@@ -1981,6 +1981,12 @@ public:
         return 0;
     }
 
+    // ALLOCATE(s, SOURCE=/MOLD=): size to the operand's LENGTH — the shape of
+    // a CHARACTER object.  The member ``f2c::resize_like`` forwards to; see
+    // its definition below for why the descriptor owes this entry point and
+    // what answers the length.
+    template<typename A> int resize_like(const A& a);
+
     // DEALLOCATE var — release storage and reset to the unallocated state.
     // Mirrors native gfortran's module-variable DEALLOCATE in the part
     // that is observable to correct programs: ``data_`` is nulled (so
@@ -2660,6 +2666,37 @@ inline const char* _sptr(const fstring_dyn& s) { return s.data(); }
 // empty-value rule above answers.
 inline const char* _sptr(const fortran_char& s) { return s.data(); }
 // A ``const char*`` set already has its own pointer form; nothing to add.
+// A SUBSTRING is a CHARACTER object of its own width — the proxy iterates the
+// owner's storage, but the extent it denotes is its own, so a length read
+// through this pair answers the window and not the owner.
+template<typename S> inline size_t _slen(const substr_proxy<S>& s) {
+    return s.size();
+}
+
+// ── ALLOCATE(s, SOURCE=/MOLD=) on a CHARACTER descriptor ──────────────
+// The member the free ``f2c::resize_like`` forwards to (array_v2.h), for the
+// one allocate-object whose SHAPE IS ITS LENGTH.  A deferred-length CHARACTER
+// is sized by a statement that states a length — a type-spec, or SOURCE=/MOLD=
+// (F2018 C945 makes one of the two mandatory) — and for the alloc-opt form the
+// only thing the statement has in hand is the OPERAND, never its length as an
+// expression.  ``resize_like`` is exactly that conversion, under the name the
+// array containers already answer it to, so an ALLOCATE has ONE spelling for
+// "size the object like this operand" whatever the object turns out to be.
+//
+// The length comes from ``_slen`` — the length adapter the intrinsic family
+// below already reads — so a literal, a C string, a ``std::string`` (what
+// REPEAT returns), a substring, and a CHARACTER object all answer with their
+// own Fortran LEN, and an operand no adapter knows fails to compile rather
+// than sizing the object to a guess.
+//
+// DEFINED OUT OF LINE, here: ``_slen``'s overload set is declared above this
+// point but below the class, and a dependent call in a class-body member would
+// otherwise reach it only through argument-dependent lookup — which a
+// ``const char*`` operand has none of.
+template<typename A>
+inline int fortran_char::resize_like(const A& a) {
+    return resize(_slen(a));
+}
 
 // Fortran SCAN compares the set's WHOLE declared extent: every character of
 // the set — trailing blanks included — is a member (F2018 16.9.168), so

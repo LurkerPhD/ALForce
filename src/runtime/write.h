@@ -2105,23 +2105,56 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
     }
 }
 
-// ── List-directed character output with Fortran column wrapping ──
-// The target compiler (ifort) wraps list-directed records at line_width
-// columns (80) and splits character values mid-string onto continuation
-// records; each continuation record begins with a single separator space.
-// col_pos (in/out) tracks the current column, including separators and
-// wrapping.  leading_space emits the item separator (or the carriage-control
-// space for the first item) before the value.
+// ── List-directed character output ──
+// ifort wraps list-directed records at line_width columns (80) and splits
+// character values mid-string onto continuation records; each continuation
+// record begins with a single separator space.  gfortran wraps nothing (see
+// write_builder::list_directed_wraps), so for it the value leaves as one write
+// and the record ends where the statement does.  leading_space emits the item
+// separator (or the carriage-control space for the first item) before the
+// value.
+//
+// col_pos (in/out) tracks the current column, including separators.  The
+// callers ask it only "is this the first column of the record?" (col_pos == 0),
+// but on the wrapping path the exact column decides where a split falls.  It is
+// 64-bit because an unwrapped record has no bound at all — one list item may be
+// gigabytes (gap_dg_repeat_7 writes 2^31-1 characters as a single item).
+inline void write_list_chars_bytes(FILE* fp, const char* data, size_t n,
+                                   long long& col_pos) {
+    // Embedded newlines (ACHAR(10)/Hollerith) reset the column, matching
+    // the legacy const char* accounting (column = chars after last '\n').
+    size_t written = 0;
+    while (written < n) {
+        const char* nl = static_cast<const char*>(
+            memchr(data + written, '\n', n - written));
+        if (!nl) break;
+        size_t seg = static_cast<size_t>(nl - (data + written)) + 1;
+        fwrite(data + written, 1, seg, fp);
+        col_pos = 0;
+        written += seg;
+    }
+    fwrite(data + written, 1, n - written, fp);
+    col_pos += static_cast<long long>(n - written);
+}
+
+// Wraps == false: the target compiler does not wrap list-directed output, so
+// the whole value is ONE record whatever its length — no chunking and no
+// continuation space.
+template <bool Wraps>
 inline void write_list_chars_wrapped(FILE* fp, const char* data, size_t total,
-                                     int& col_pos, int line_width,
+                                     long long& col_pos, int line_width,
                                      bool leading_space) {
     if (leading_space) {
         fputc(' ', fp);
         col_pos += 1;
     }
+    if constexpr (!Wraps) {
+        write_list_chars_bytes(fp, data, total, col_pos);
+        return;
+    }
     size_t off = 0;
     while (off < total) {
-        int remain = line_width - col_pos;
+        long long remain = static_cast<long long>(line_width) - col_pos;
         if (remain <= 0) {
             fputc('\n', fp);
             fputc(' ', fp);          // continuation-record separator
@@ -2130,20 +2163,7 @@ inline void write_list_chars_wrapped(FILE* fp, const char* data, size_t total,
         }
         size_t chunk = static_cast<size_t>(remain);
         if (chunk > total - off) chunk = total - off;
-        // Embedded newlines (ACHAR(10)/Hollerith) reset the column, matching
-        // the legacy const char* accounting (column = chars after last '\n').
-        size_t written = 0;
-        while (written < chunk) {
-            const char* nl = static_cast<const char*>(
-                memchr(data + off + written, '\n', chunk - written));
-            if (!nl) break;
-            size_t seg = static_cast<size_t>(nl - (data + off + written)) + 1;
-            fwrite(data + off + written, 1, seg, fp);
-            col_pos = 0;
-            written += seg;
-        }
-        fwrite(data + off + written, 1, chunk - written, fp);
-        col_pos += static_cast<int>(chunk - written);
+        write_list_chars_bytes(fp, data + off, chunk, col_pos);
         off += chunk;
     }
 }
@@ -2360,13 +2380,31 @@ struct write_builder {
     bool first = true;
     bool prev_char = false;
     int item_index = 0;                 // for consuming format specifiers in order
-    int col_pos = 0;                    // current column position (list-directed wrapping)
+    // Current column of the list-directed record.  64-bit: a record the target
+    // compiler does not wrap is unbounded (a single list item may be
+    // gigabytes), and a 32-bit counter would overflow on exactly the case the
+    // no-wrap rule has to serve.
+    long long col_pos = 0;              // current column position
 #ifdef F2C_COMPILER_IFORT
+    // ifort wraps list-directed records at a fixed 80 columns — a behaviour
+    // fact of the target compiler, not a tunable.
     static constexpr int line_width = 80;  // ifort default: 80 cols
+    static constexpr bool list_directed_wraps = true;
 #else
-    // gfortran: 4096 matches gfortran's default maximum record length for
-    // list-directed output on sequential files / piped stdout.
-    static constexpr int line_width = 4096;
+    // gfortran does NOT wrap external list-directed output.  A record is
+    // exactly as long as the WRITE statement's output list makes it: measured
+    // on the reference compiler, a 3000-element REAL array is ONE
+    // 51000-character record and a 20000-element array one of 340000.  A
+    // RECL= on a formatted sequential connection is not a wrap width either —
+    // exceeding it raises "End of record", it does not continue the record.
+    // So no width exists for a column to be compared against, and every wrap
+    // site is compiled out (list_directed_wraps == false): a record ends only
+    // where the statement does.  line_width is accordingly UNREAD on this
+    // branch; 0 is deliberately the loud sentinel — an unguarded wrap
+    // comparison against 0 fires at every column instead of silently accepting
+    // a wrong width.
+    static constexpr int line_width = 0;
+    static constexpr bool list_directed_wraps = false;
 #endif
 
     // ── Parsed format state ──
@@ -3316,8 +3354,10 @@ struct write_builder {
             while (!is.empty() && is.back() == ' ') is.pop_back();
             int actual_width = 2 + static_cast<int>(rs.size()) + 1 +
                                static_cast<int>(is.size()) + 1;  // " (rs,is)"
-            // Wrapping check using actual width
-            if (!first) {
+            // Wrapping check using actual width.  The whole block is dead for
+            // a target compiler that does not wrap (see list_directed_wraps) —
+            // there is no width to check a column against.
+            if (list_directed_wraps && !first) {
                 if (col_pos + actual_width > line_width) {
                     fputc('\n', fp);
                     col_pos = 0;
@@ -3331,8 +3371,11 @@ struct write_builder {
         }
 
         // Line wrapping for Fortran-compatible list-directed output.
-        // Estimate field width and wrap at line_width to match Fortran behavior.
-        if (!first) {
+        // Estimate field width and wrap at line_width to match Fortran
+        // behavior.  Dead for a target compiler that does not wrap (see
+        // list_directed_wraps): it has no width, so neither the estimate nor
+        // the comparison against one exists for it.
+        if (list_directed_wraps && !first) {
             // Unwrap wrapper types (common_ref, data_var) for est calculation.
             // Use partial specialization via a helper to avoid instantiation
             // errors on non-class types.
@@ -3408,17 +3451,18 @@ struct write_builder {
                     write_default_fp(fp, val);
                 prev_char = true;
             } else {
-                // const char* / char* / std::string: wrap at line_width like
-                // the target compiler (ifort splits long character values
-                // across records at 80 columns).
+                // const char* / char* / std::string: hand to the list-directed
+                // character writer, which wraps only where the target compiler
+                // wraps (ifort splits long character values across records at
+                // 80 columns; gfortran emits them as one record).
                 bool _leading = !first ? (col_pos == 0 || !prev_char) : true;
                 if constexpr (std::is_same_v<std::decay_t<decltype(val)>, std::string>) {
-                    write_list_chars_wrapped(fp, val.data(), val.size(),
-                                             col_pos, line_width, _leading);
+                    write_list_chars_wrapped<list_directed_wraps>(
+                        fp, val.data(), val.size(), col_pos, line_width, _leading);
                 } else {
-                    write_list_chars_wrapped(fp, val ? val : "",
-                                             val ? std::strlen(val) : 0,
-                                             col_pos, line_width, _leading);
+                    write_list_chars_wrapped<list_directed_wraps>(
+                        fp, val ? val : "", val ? std::strlen(val) : 0,
+                        col_pos, line_width, _leading);
                 }
                 prev_char = true;
             }
@@ -3452,11 +3496,12 @@ struct write_builder {
                 col_pos += static_cast<int>(val.capacity());
             } else {
                 // Fortran list-directed: output full width including trailing
-                // spaces, wrapping at line_width columns like the target
-                // compiler (ifort splits long character values mid-record).
+                // spaces.  The character writer wraps only where the target
+                // compiler wraps (ifort splits long character values
+                // mid-record; gfortran emits them as one record).
                 bool _leading = !first ? (col_pos == 0 || !prev_char) : true;
-                write_list_chars_wrapped(fp, val.data(), val.capacity(),
-                                         col_pos, line_width, _leading);
+                write_list_chars_wrapped<list_directed_wraps>(
+                    fp, val.data(), val.capacity(), col_pos, line_width, _leading);
             }
             prev_char = true;
         } else if constexpr (is_common_arr<std::decay_t<T>>::value) {

@@ -348,7 +348,8 @@ class _ExprMixin(_ExprHost):
             return Literal(value=tok.value, lit_type="HOLLERITH")
         if tok.kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                         TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT,
-                        TokenKind.HEX_LIT):
+                        TokenKind.HEX_LIT, TokenKind.OCTAL_LIT,
+                        TokenKind.BINARY_LIT):
             return self.parse_literal()
         elif tok.kind == TokenKind.DELIMITER and tok.value == "[":
             # ``[ ac-value-list ]`` is one of the two spellings of an array
@@ -848,7 +849,8 @@ class _ExprMixin(_ExprHost):
         _EXPR_START = (TokenKind.IDENTIFIER, TokenKind.KEYWORD,
                        TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                        TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT,
-                       TokenKind.HEX_LIT)
+                       TokenKind.HEX_LIT, TokenKind.OCTAL_LIT,
+                       TokenKind.BINARY_LIT)
         while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
             tok = self.peek()
             if tok.kind == TokenKind.DELIMITER and tok.value in (")", "]") and depth == 0:

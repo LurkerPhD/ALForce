@@ -6,12 +6,63 @@ Ninja's COMMENT "[f2c] <name>", matching the original flow).  Files whose
 bytes are unchanged are NOT copied -> their mtime is preserved -> CMake/Ninja
 prunes the compile and diff downstream.
 
+A conversion that produced no C++ for a source the pipeline accepted must FAIL
+this edge.  step6_transpile writes a fallback header and exits 0 for a file it
+could not lower (that fallback contract is what the corpus build relies on),
+so this process saw returncode 0 and used to copy whatever .h was produced and
+exit 0 as well: Ninja printed no FAILED line for that test, and the verdict.txt
+of an earlier era — from when the .cpp did exist — still read PASS, so the gate
+reported a green test whose conversion produces no C++ at all.
+
 usage: convert.py <pipeline> <src>... -- <work> <out> <gen> <fc> [int8args...]
 """
 import sys
 import subprocess
 import pathlib
+import json
 import shutil
+
+
+def _missing_conversion(work_p):
+    """Why the conversion produced no C++ for an accepted source, or None.
+
+    Both halves are the pipeline's OWN structured reports, and both are
+    written at the end of the run just made, so neither can be stale: a
+    non-zero pipeline exit was handled by the caller before this is called.
+
+      * ``parse.json``    — ``files[].status == 'ok'``: the sources the
+        pipeline took up.
+      * ``generate.json`` — ``files[]``: the sources it emitted a .cpp/.h pair
+        for.  step6_transpile builds that list in lockstep with the files
+        (``_write_output_files`` walks ``ctx._emitted``, a dict keyed by
+        source path), so exactly one entry means one written .cpp.
+
+    "Accepted but not emitted" is the pipeline's own definition of a failed
+    conversion — the same predicate makes step6 record "no output from
+    pipeline" and write a fallback header INSTEAD of the .cpp.  Reading it
+    from these two reports keeps this off stdout-message parsing; the
+    ``[FAIL] <name>.cpp — generator error, no .cpp produced`` line is only
+    the human-readable echo of the same fact.
+
+    Entries carry basenames, not paths, so the COUNT is what decides (a
+    multi-file check may convert two sources of one basename, so the list is
+    NOT folded into a set — both of its entries are real .cpp files); the
+    names are reported for the reader only.
+    """
+    parse = json.loads((work_p / 'parse.json').read_text())
+    gen = json.loads((work_p / 'generate.json').read_text())
+    accepted = [pathlib.Path(f['source_path']).stem
+                for f in parse.get('files', [])
+                if f.get('status') == 'ok' and f.get('source_path')]
+    converted = [pathlib.Path(f['file']).stem for f in gen.get('files', [])]
+    if len(converted) >= len(accepted):
+        return None
+    missing = sorted(set(accepted) - set(converted))
+    names = f" ({', '.join(missing)})" if missing else ""
+    return (f"{len(accepted) - len(converted)} of {len(accepted)} source(s) "
+            f"produced no .cpp{names}")
+
+
 sep = sys.argv.index('--')
 pipeline = sys.argv[1]
 srcs = sys.argv[2:sep]
@@ -24,6 +75,14 @@ with (work_p / 'pipeline.log').open('w') as lf:
     r = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT)
 if r.returncode != 0:
     sys.exit(r.returncode)
+# Fail the edge BEFORE copying anything: a conversion that produced no C++ has
+# no output to sync, and the files already in gen/ are exactly the stale ones
+# this check exists to stop a verdict from being read against.
+missing = _missing_conversion(work_p)
+if missing:
+    print(f"[f2c] {pathlib.Path(srcs[0]).stem}: {missing} — conversion failed",
+          file=sys.stderr)
+    sys.exit(1)
 n = 0
 # Recursive, preserving the relative layout: a multi-file check converts
 # sources that share a basename in different subdirectories (eig/xerbla.f and

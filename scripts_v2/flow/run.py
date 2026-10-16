@@ -129,9 +129,23 @@ def _failed_stages(ninja_out: str, tests: list[str], fc: str) -> dict[str, str]:
 
     Ninja prints one FAILED line per failed edge followed by the command; the
     edge's OUTPUT is the first whitespace-separated token on that line.  Match
-    it exactly — a substring test on ``gen/<t>/<t>.cpp`` would also fire on the
-    generated code's own compile edge (``.../gen/<t>/<t>.cpp.o``), reporting a
-    C++ build failure as a conversion failure.
+    the SHAPE, not a substring — a substring test on ``gen/<t>/<t>.cpp`` would
+    also fire on the generated code's own compile edge
+    (``.../gen/<t>/<t>.cpp.o``), reporting a C++ build failure as a conversion
+    failure.
+
+    A conversion output is ``gen/<t>/<anything>.cpp|.h``, and the basename is
+    NOT required to equal the test name: an e2e_multi directory is named after
+    the CHECK, not after its sources (``alt_ret_allcpp`` converts main.f and
+    sub.f, so its edge's outputs are ``gen/alt_ret_allcpp/main.cpp`` …).  An
+    exact-name test therefore misses its conversion failure, the test falls
+    through to a stale ``verdict.txt`` and the gate reports the PASS of an era
+    when the .cpp still existed — the very mask this matching exists to
+    prevent.  Measured: 299 of 306 e2e_multi directories have no source named
+    after their directory.  Nothing else under ``gen/<t>/`` has that shape —
+    the executables end in ``_cpp``/``_<fc>``, the object files are spelled
+    ``CMakeFiles/...dir/...``, and the remaining artifacts are ``.txt`` — so
+    the shape is exactly the conversion edge.
 
     Ninja ≥1.13 prefixes the exit code, ``FAILED: [code=1] <outputs>``; taking
     ``split()[0]`` blindly then yields ``[code=1]`` and NOTHING matches — every
@@ -144,8 +158,7 @@ def _failed_stages(ninja_out: str, tests: list[str], fc: str) -> dict[str, str]:
         rest = re.sub(r'^\[code=\d+\]\s*', '', m.group(1).strip())
         for out in rest.split():
             for t in tests:
-                if out in (f'gen/{t}/{t}.cpp', f'gen/{t}/{t}.h',
-                           f'gen/{t}/common_blocks.cpp', f'gen/{t}/common_blocks.h'):
+                if out.startswith(f'gen/{t}/') and out.endswith(('.cpp', '.h')):
                     fail.setdefault(t, runner.CONVERT_FAIL)
                 # Both spellings: flow_add_e2e names the target <t>_cpp, but an
                 # e2e_multi directory builds its own and calls it f2c_<t>_cpp.

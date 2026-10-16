@@ -399,7 +399,16 @@ function(flow_add_e2e NAME FORT_SRCS CPP_SRCS)
         COMMAND ${Python3_EXECUTABLE} ${HELPERS}/verify.py
                 "${NAME}" $<TARGET_FILE:f2c_${NAME}_cpp> ${G}/ref.txt ${G}/verdict.txt
                 ${G}/ref_status.txt
+        # The generated .cpp and the sources it is compared against are
+        # dependencies of the VERDICT too, exactly as on the codegen_check
+        # edge above — a verdict that does not name the file its conversion
+        # was supposed to write can be served by a stale one.  This is the
+        # BELT, not the fix: a MISSING dependency contributes mtime 0 and
+        # cannot fail an edge, so listing it here cannot turn "the conversion
+        # produced no .cpp" into a FAILED.  That is convert.py's job, which
+        # exits non-zero when a source the pipeline accepted produced no C++.
         DEPENDS f2c_${NAME}_cpp ${G}/ref.txt ${G}/ref_status.txt
+                ${CONVERT_OUT} ${CPP_SRCS}
         COMMENT "[diff] ${NAME}")
     add_custom_target(f2c_${NAME}_verdict ALL DEPENDS ${G}/verdict.txt)
     add_test(NAME "${NAME}"

@@ -179,6 +179,45 @@ def _cpp_var_name(name: str, ctx: Optional[LowerContext]) -> str:
     return name.lower()
 
 
+def _io_object_name(name: str, ctx: Optional[LowerContext]) -> str:
+    """The C++ spelling of an I/O OBJECT designator's base name.
+
+    The internal file of a READ/WRITE (F2018 12.6.2 / R1203) is an OBJECT, so
+    the statement must name the very object its DECLARATION created — exactly
+    as an assignment target or an I/O output-list item does.  That answer
+    belongs to the one reference authority, ``lower_expr`` on a
+    ``HirVariable`` (``expr_hir._lower_variable``), which applies the unit's
+    naming rules in Fortran's resolution order: the result-variable mapping
+    (``_ret_<unit>_``), own-module mangling (``F2C_ABI_MODULE``), the
+    USE-imported external-module symbol, host association, and the symbol
+    table's ``cpp_name`` escapes (``safe_ident`` keyword / C-library names).
+
+    Asking the symbol table's ``cpp_name`` column INSTEAD — which
+    ``_cpp_var_name`` does, and which is what this path used — is a proxy for
+    that answer: it agrees on an ordinary local and differs on every name one
+    of the rules above renames.  Measured on the generated code of two stems:
+
+    * ``WRITE (s, '(a)')`` inside FUNCTION FOO whose result variable is ``s``
+      emitted ``f2c::sprintf(s, "(a)")`` while the body declares only
+      ``_ret_foo_`` (gap_dg_write_recursive; same for a RESULT clause —
+      gap_dg_fmt_fw_d, gap_dg_pr61335).
+    * a module procedure writing its own module's CHARACTER array emitted
+      ``f2c::sprintf(buffer, ...)`` for an object the same body spells
+      ``F2C_ABI_MODULE(y, buffer)`` (gap_dg_finalize_48, gap_dg_dtio_19).
+
+    Both times the statement named an identifier no declaration introduces,
+    while every other reference to the same object in the same body named the
+    declared one.  A designator that is not a single identifier (an OPTIONAL
+    dummy's inline deref, a substring/array form) keeps the historical
+    spelling from ``_cpp_var_name``.
+    """
+    if ctx is not None and name:
+        ref = lower_expr(HirVariable(name=name), ctx)
+        if isinstance(ref, CppVariableRef) and ref.name.isidentifier():
+            return ref.render()
+    return _cpp_var_name(name, ctx)
+
+
 def _render_io_input_ref(raw: Any, ctx: LowerContext) -> str:
     """Render a scalar-int-expr I/O INPUT specifier (POS=/REC=) to C++ text.
 
@@ -700,16 +739,16 @@ def _resolve_internal_file_indexed(iname: str, internal_file: HirExpr,
         if hasattr(lo_hir, 'value') and hasattr(hi_hir, 'value'):
             internal_file_lo = int(lo_hir.value)
             internal_file_hi = int(hi_hir.value)
-            internal_file_str = _cpp_var_name(iname, ctx)
+            internal_file_str = _io_object_name(iname, ctx)
         else:
             lo_name = lo_hir.get('name', '') if isinstance(lo_hir, dict) else getattr(lo_hir, 'name', '')
             hi_name = hi_hir.get('name', '') if isinstance(hi_hir, dict) else getattr(hi_hir, 'name', '')
             if lo_name and hi_name:
                 internal_file_lo = CppVariableRef(name=_cpp_var_name(lo_name, ctx))
                 internal_file_hi = CppVariableRef(name=_cpp_var_name(hi_name, ctx))
-                internal_file_str = _cpp_var_name(iname, ctx)
+                internal_file_str = _io_object_name(iname, ctx)
             else:
-                internal_file_str = _cpp_var_name(iname, ctx)
+                internal_file_str = _io_object_name(iname, ctx)
     elif indices and len(indices) > 0:
         # Array element access: build expression with indices.  Each index
         # is lowered through ``lower_expr`` — the same expression authority
@@ -723,19 +762,19 @@ def _resolve_internal_file_indexed(iname: str, internal_file: HirExpr,
                 raise PipelineError(
                     f"cannot lower internal-file array index: {idx!r}")
             idx_strs.append(idx_expr.render())
-        internal_file_str = f"{_cpp_var_name(iname, ctx)}({', '.join(idx_strs)})"
+        internal_file_str = f"{_io_object_name(iname, ctx)}({', '.join(idx_strs)})"
         if substring_lo is not None:
             internal_file_lo = substring_lo
             internal_file_hi = substring_hi
     elif substring_lo is not None:
         # Simple variable with substring range
-        internal_file_str = _cpp_var_name(iname, ctx)
+        internal_file_str = _io_object_name(iname, ctx)
         internal_file_lo = substring_lo
         internal_file_hi = substring_hi
     elif _char_kind_of(iname, ctx) == "array":
-        internal_file_str = f"{_cpp_var_name(iname, ctx)}(1)"
+        internal_file_str = f"{_io_object_name(iname, ctx)}(1)"
     else:
-        internal_file_str = _cpp_var_name(iname, ctx)
+        internal_file_str = _io_object_name(iname, ctx)
     return internal_file_str, internal_file_lo, internal_file_hi
 
 def _resolve_internal_file(stmt: HirIoStmt, ctx: LowerContext
@@ -798,9 +837,9 @@ def _resolve_internal_file(stmt: HirIoStmt, ctx: LowerContext
         elif isinstance(internal_file, str):
             kind = _char_kind_of(internal_file, ctx)
             if kind == "array":
-                internal_file_str = f"{_cpp_var_name(internal_file, ctx)}(1)"
+                internal_file_str = f"{_io_object_name(internal_file, ctx)}(1)"
             elif kind == "scalar":
-                internal_file_str = _cpp_var_name(internal_file, ctx)
+                internal_file_str = _io_object_name(internal_file, ctx)
     return internal_file_str, internal_file_lo, internal_file_hi, unit_override
 
 def _extract_io_specifiers(stmt: HirIoStmt, ctx: LowerContext

@@ -3081,6 +3081,30 @@ def _lower_substring_ref(expr: HirSubstringRef,
                 # section (4 elements, not 11).
                 if getattr(d0, 'lower', None) is not None:
                     lo = CppLiteral(value=str(d0.lower))
+    # Mirror of the renderer's refusal (CppSubstringRef.render, numeric_slice):
+    # a STRIDED section cannot ride an open-form bound tag (slice_stride takes
+    # a concrete f2c::range), so both bounds must be values by the time the
+    # node is built.  A deferred-shape base reaches here with nothing to
+    # resolve — ``INTEGER, POINTER :: a(:)`` knows its extent only at run
+    # time, and for a POINTER the symbol's dims were moved into the
+    # ``ptr_array`` type wrapper, so even the resolution block above is
+    # skipped and BOTH bounds come out None.  The renderer's refusal is a
+    # ValueError raised during EMISSION, which is outside both the per-unit
+    # lowering guard and EmitPass's per-file loop: it aborted the whole batch
+    # and surfaced as "Pipeline crashed" instead of a conversion error
+    # (gap_dg_is_contiguous_1: ``is_contiguous(a(::s))``).  None is not a
+    # value a bound can be fabricated from — 0 is a legal subscript whenever
+    # lbound <= 0 — so this is an unsupported construct, diagnosed HERE where
+    # the construct is known: the unit fails conversion with a message that
+    # names it, instead of the emitter aborting the run.
+    if numeric_slice and not whole_array and step is not None \
+            and not is_one_literal(step) and (lo is None or hi is None):
+        from src.pipeline_utils import PipelineError
+        raise PipelineError(
+            f"cannot lower the strided section of {sname!r}: a strided "
+            f"section needs concrete bounds, and this base's bounds are not "
+            f"known at compile time (its dimension is deferred, so the "
+            f"extent is a run-time value)")
     # Array slice (no indices for slices)
     return CppSubstringRef(name=sname, module_name=module_name, lo=lo,
                            hi=hi, step=step, is_char_array=True,

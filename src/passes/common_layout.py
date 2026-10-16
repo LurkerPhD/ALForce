@@ -12,7 +12,8 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Tuple, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.diagnostics import DiagnosticCollector
+from src.diagnostics import DiagnosticCollector, SourceLocation, E_CODEGEN_TYPE
+from src.pipeline_utils import PipelineError
 from src.type_mapping import (
     TypeMappingFlags, fortran_scalar_size, cpp_name_to_fortran_base,
 )
@@ -81,13 +82,42 @@ class CommonLayoutPass(Pass):
 
             members = []
             offset = 0
+            unresolvable = None
             for sym in stmt.variables:
                 vname = sym.name.lower()
                 if not vname:
                     continue
                 gs_sym = symbols.get(vname) if symbols else None
-                vtype, mdims, _, total_size = self._common_member_entry(
-                    sym, gs_sym, flags)
+                try:
+                    vtype, mdims, _, total_size = self._common_member_entry(
+                        sym, gs_sym, flags)
+                except PipelineError as e:
+                    # The member's byte size is not derivable: the Fortran
+                    # type-string→size authority has no entry for it (a
+                    # DERIVED-TYPE member — ``type t; sequence; integer :: a,b;
+                    # end type`` in COMMON is the measured case).  The size IS
+                    # decided somewhere — the C++ struct's layout, padding and
+                    # alignment included — but that authority arrives five
+                    # passes LATER (TypeDeclPass → ctx.struct_defs), and this
+                    # analysis runs before it, so there is nothing here to read
+                    # it from (``CppNamedType.size`` is 0 by design: a named
+                    # type's size is the C++ compiler's answer).  Summing the
+                    # members' sizes instead would be a PROXY for sizeof — it
+                    # disagrees for any mixed-alignment struct, and a wrong
+                    # COMMON size is a memory-layout bug (AGENTS.md invariant
+                    # 3), not a diagnostic.  So: report it and publish NO
+                    # layout for this block, so no consumer can bind members at
+                    # offsets this analysis could not establish.  This used to
+                    # escape as an exception out of the pass and out of the
+                    # pipeline, so the file reported "Pipeline crashed" rather
+                    # than a conversion error (gap_dg_cshift_nan_1).
+                    unresolvable = (
+                        f"cannot lay out COMMON /{common_name}/: no byte size "
+                        f"for member '{vname}' of Fortran type "
+                        f"'{sym.fortran_type or (gs_sym.fortran_type if gs_sym else '')}' "
+                        f"(a derived type's size is its C++ struct layout, "
+                        f"which this analysis cannot see) — {e}")
+                    break
                 members.append({
                     "name": vname,
                     "fortran_type": vtype,
@@ -96,6 +126,17 @@ class CommonLayoutPass(Pass):
                     "dimensions": mdims,
                 })
                 offset += total_size
+
+            if unresolvable is not None:
+                if dc is not None:
+                    # E040 → step6_transpile fails THIS file's conversion
+                    # (a codegen-level type failure means its .cpp cannot be
+                    # valid), while other files in the batch keep their own
+                    # independence.
+                    dc.error(E_CODEGEN_TYPE, unresolvable,
+                             SourceLocation(file=getattr(hu, 'source_file', '')
+                                            or ''))
+                continue
 
             self._merge_common_layout(
                 layouts, key, cpp_name, offset, members, hu, dc)

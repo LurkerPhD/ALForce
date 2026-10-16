@@ -4328,6 +4328,15 @@ class FortranParser(_ExprMixin):
                     kind = int(self.advance().value)
                     if var_type == "COMPLEX":
                         kind = kind // 2
+            elif self._implicit_type_spec_selector_ahead():
+                # A declaration-type-spec may carry a PARENTHESIZED selector
+                # (``CHARACTER(LEN=*,KIND=KIND('A'))``, ``REAL(KIND=8)``) and
+                # the letter ranges follow it.  Without this the selector's
+                # own '(' was taken for the letter-range group, so its first
+                # token was read as a letter — ``ord('LEN')`` blew up with a
+                # TypeError out of the parser (gap_dg_implicit_12).
+                kind = self._parse_implicit_type_spec_selector(var_type,
+                                                               self.peek())
 
             self._parse_implicit_letter_ranges(rules, var_type, kind)
 
@@ -4338,6 +4347,117 @@ class FortranParser(_ExprMixin):
 
         return Declaration(var_type="IMPLICIT", implicit_rules=rules)
 
+    def _implicit_type_spec_selector_ahead(self) -> bool:
+        """Is the ``(`` group at the cursor a type-spec SELECTOR, not letters?
+
+        ``IMPLICIT <declaration-type-spec> (letter-spec-list)`` has two
+        parenthesized groups for a CHARACTER spec: ``CHARACTER(LEN=8) (Q)``.
+        The grammar of the first group is a kind/char selector; the second is
+        letters and ``-``.  The two are told apart by the selector's own
+        tokens — an ``=`` (``LEN=``/``KIND=``), an integer literal
+        (``REAL(8)``), or a nested ``(`` (``KIND(KIND('A'))``): a letter
+        range cannot contain any of the three.  Reading them by shape rather
+        than by the type keyword keeps ``IMPLICIT INTEGER (I-N)`` (which has
+        no selector grammar at all) on the letter path.
+
+        Scans to the matching ``)`` without moving the cursor; an unbalanced
+        group is NOT a selector (the letter-range path reports it).
+        """
+        if not self.match(TokenKind.DELIMITER, "("):
+            return False
+        depth = 0
+        i = self.pos
+        while i < len(self.tokens):
+            tok = self.tokens[i]
+            if tok.kind in (TokenKind.EOL, TokenKind.EOF):
+                return False
+            if tok.kind == TokenKind.DELIMITER and tok.value == "(":
+                depth += 1
+                if depth > 1:
+                    return True
+            elif tok.kind == TokenKind.DELIMITER and tok.value == ")":
+                depth -= 1
+                if depth == 0:
+                    return False
+            elif tok.kind == TokenKind.OPERATOR and tok.value == "=":
+                return True
+            elif tok.kind == TokenKind.INTEGER_LIT:
+                return True
+            i += 1
+        return False
+
+    def _parse_implicit_type_spec_selector(self, var_type: str,
+                                           sel_tok: Optional[Token]) -> int:
+        """Consume an IMPLICIT type-spec selector, returning the rule's kind.
+
+        The rule VALUE is a ``(type, kind)`` tuple, so only a selector that
+        folds to one integer survives it: for CHARACTER that integer is the
+        LENGTH (``CHARACTER(LEN=8)`` ≡ ``CHARACTER*8``), for every other type
+        the KIND (``REAL(KIND=8)`` ≡ ``REAL*8``).  The syntax is read by the
+        declaration path's own helpers (``_parse_paren_length`` /
+        ``_parse_type_kind``) — one grammar, not a second one here.
+
+        A selector the tuple cannot carry is reported as E012 (unsupported
+        syntax construct) and raises ``ParseError``: an ASSUMED character
+        length (``LEN=*``) takes its length from each entity's own
+        declaration, which no single rule value can state, and a length that
+        is still a symbol or a specification expression at parse time has no
+        resolver on the rule path (CharLenResolutionPass resolves
+        declaration lengths, not rule widths).  Recording the default width
+        instead would silently type the letters as length-1 CHARACTER — a
+        wrong length that reaches codegen — so the statement is refused
+        instead.  ``E012`` is what fails this file's conversion downstream
+        (step6_transpile), which is why the refusal is not silent: the unit
+        the parser drops (ordinary ParseError recovery) can never be emitted.
+        """
+        if var_type == "CHARACTER":
+            char_len, length_name, _inquiry, length_expr, char_kind, \
+                char_kind_name = self._parse_paren_length() or (0, "", False,
+                                                                None, 0, "")
+            if char_len < 0:
+                self._reject_implicit_selector(
+                    "an ASSUMED character length (LEN=*) takes its length "
+                    "from each entity's own declaration, which an IMPLICIT "
+                    "rule cannot state", sel_tok)
+            if length_name or length_expr is not None:
+                self._reject_implicit_selector(
+                    "a character length that is not a constant at parse time "
+                    f"({'LEN=' + length_name if length_name else 'a length '
+                       'specification expression'})", sel_tok)
+            if char_kind or char_kind_name:
+                self._reject_implicit_selector(
+                    "a non-default CHARACTER kind selector", sel_tok)
+            return char_len
+        # Non-character type: ``(KIND=N)`` / ``(N)`` — the same suffix
+        # ``_parse_type_kind`` reads on a declaration.
+        kind, kind_name = self._parse_type_kind(var_type)
+        if kind_name:
+            self._reject_implicit_selector(
+                f"a kind selector that is not a constant at parse time "
+                f"(KIND={kind_name})", sel_tok)
+        return kind
+
+    def _reject_implicit_selector(self, reason: str,
+                                  tok: Optional[Token]) -> None:
+        """Report an unsupported IMPLICIT type-spec selector and stop.
+
+        Raises ``ParseError`` so the ordinary unit-level recovery applies, and
+        emits E012 first so the diagnostic survives that recovery and fails
+        the file's conversion (step6_transpile) instead of leaving a
+        silently-dropped unit behind.
+        """
+        msg = f"unsupported IMPLICIT type-spec selector: {reason}"
+        if tok is not None:
+            self._emit_parse_unsupported(msg, tok)
+        raise ParseError(msg, tok)
+
+    def _emit_parse_unsupported(self, message: str, token: Token) -> None:
+        """Emit an E012 (unsupported syntax construct) diagnostic."""
+        from src.diagnostics import Diagnostic, E_PARSE_UNSUPPORTED
+        loc = self._token_location(token)
+        self.diagnostics.emit(
+            Diagnostic.error(E_PARSE_UNSUPPORTED, message, loc))
+
     def _parse_implicit_letter_ranges(self, rules: dict, var_type: str,
                                       kind: int = 0) -> None:
         """Parse ``(A-Z)`` / ``(A-H, O-Z)`` letter ranges into *rules*.
@@ -4347,6 +4467,11 @@ class FortranParser(_ExprMixin):
         silently demoting to the default width (audit round 9 F2).  A kind of
         0 (the default) keeps the historical bare-type consumers working via a
         single helper (see collect_implicit_rules).
+
+        Every token in the group must be a single LETTER: a rule key is a
+        letter, and ``ord()``/``chr()`` on anything else either raised
+        (``ord('LEN')`` → TypeError) or minted a nonsense key (``chr(50)`` →
+        ``'2'``).  A non-letter is a diagnosed ``ParseError``.
         """
         if not self.match(TokenKind.DELIMITER, "("):
             return
@@ -4357,11 +4482,16 @@ class FortranParser(_ExprMixin):
                 continue
             tok = self.advance()
             letter1 = tok.value.lower()
+            letter2 = letter1
             if self.match(TokenKind.OPERATOR, "-"):
                 self.advance()
                 letter2 = self.advance().value.lower()
-            else:
-                letter2 = letter1
+            if len(letter1) != 1 or not letter1.isalpha() \
+                    or len(letter2) != 1 or not letter2.isalpha():
+                msg = (f"IMPLICIT: expected a letter or letter range in the "
+                       f"letter-spec list, got '{tok.value}'")
+                self._emit_parse_error(msg, tok)
+                raise ParseError(msg, tok)
             for c in range(ord(letter1), ord(letter2) + 1):
                 rules[chr(c)] = (var_type, kind)
         if self.match(TokenKind.DELIMITER, ")"):

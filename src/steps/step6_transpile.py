@@ -13,7 +13,8 @@ from pathlib import Path
 from collections.abc import Iterable
 from typing import Dict, List, Optional, Set, Tuple
 from src.pipeline_utils import read_json, write_json, setup_logging, StepError
-from src.diagnostics import DiagnosticCollector, E_CODEGEN_TYPE
+from src.diagnostics import (DiagnosticCollector, E_CODEGEN_TYPE,
+                             E_PARSE_UNSUPPORTED)
 from src.passes.infrastructure import PassContext
 
 
@@ -330,6 +331,32 @@ def run_transpile(work_dir: str, output_dir: str,
         for sp, msgs in gate_by_file.items():
             if sp and sp in file_parse_ok:
                 errors.append((sp, gate_prefix[sp] + "; ".join(msgs[:2])))
+
+    # A parse-stage E012 ("unsupported syntax construct") fails THAT file's
+    # conversion for the same reason: the parser refused a construct it could
+    # not translate, and the ordinary ParseError recovery DROPS the unit it
+    # sat in — so the .cpp that would come out of this file is missing a
+    # whole unit (measured on gap_dg_implicit_12: the module was dropped and
+    # its implicitly-typed names were emitted as bare ``f2c_r4``).  A missing
+    # unit is a silent fallback, so the file must not be emitted.  This is
+    # the only reader of parse.json's per-file diagnostics — the parser's own
+    # channel, which the pipeline's DiagnosticCollector never sees — and it
+    # gates on E012 ALONE: E010/E011 are ordinary syntax errors, and
+    # tests/e2e_multi's deliberately-broken fixtures (broken.f / bad.f) rely
+    # on the fallback path that keeps those files out of the build.
+    parse_unsupported: Dict[str, List[str]] = {}
+    for fi in parse_result.get("files", []):
+        sp = fi.get("source_path", "")
+        if not sp:
+            continue
+        for d in fi.get("diagnostics") or []:
+            if d.get("code") != E_PARSE_UNSUPPORTED \
+                    or d.get("severity") != "error":
+                continue
+            parse_unsupported.setdefault(sp, []).append(d.get("message", ""))
+    for sp, msgs in parse_unsupported.items():
+        if sp in file_parse_ok:
+            errors.append((sp, "; ".join(m for m in msgs[:2] if m)))
 
     # ── Write output files ──
     failed_sources = {sp for sp, _ in errors}

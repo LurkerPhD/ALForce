@@ -1164,13 +1164,89 @@ inline R model_maxexponent(T) {
     return static_cast<R>(std::numeric_limits<T>::max_exponent);
 }
 
+// ── BESSEL_J0/J1/JN/Y0/Y1/YN — F2008 16.9.24-16.9.29 ─────────────
+//
+// The Bessel functions of the first (J) and second (Y) kind, in Fortran's
+// argument order (BESSEL_JN(N, X) leads with the INTEGER order).
+//
+// The bodies call the C library functions (::j0/::jn/::y0/::yn and their f
+// variants) rather than C++17's std::cyl_bessel_j / std::cyl_neumann,
+// because <cmath>'s specification REQUIRES a DOMAIN ERROR for
+// cyl_neumann(x) with x < 0 and libstdc++ reports it by throwing
+// std::domain_error — while a Fortran intrinsic never throws.  Measured on
+// gap_dg_besxy, whose BESY0/Y1/YN evaluations wander onto a negative
+// argument: the std:: spelling aborted with "Bad argument in
+// __cyl_neumann_n" where the reference exited 0, and ::y0 returns NaN
+// there, which is what the reference produces.
+//
+// The two overloads per function exist for ELEMENT PRECISION: REAL(4) calls
+// the `f` variant rather than widening to double and narrowing back, which is
+// what the reference does.  Note the values are NOT bit-identical to
+// gfortran's — measured, 1-2 ulp apart on j0/jn/yn of 1.9, because gfortran
+// carries its own implementations in libgfortran.  Both are within the
+// accuracy the intrinsic promises; the difference is recorded here so a
+// future full-precision-output DIFF is not mistaken for a new defect.
+//
+// A width with no overload here fails to compile rather than silently
+// narrowing.
+inline f2c_r4 bessel_j0(f2c_r4 x) { return ::j0f(x); }
+inline f2c_r8 bessel_j0(f2c_r8 x) { return ::j0(x); }
+inline f2c_r4 bessel_j1(f2c_r4 x) { return ::j1f(x); }
+inline f2c_r8 bessel_j1(f2c_r8 x) { return ::j1(x); }
+inline f2c_r4 bessel_y0(f2c_r4 x) { return ::y0f(x); }
+inline f2c_r8 bessel_y0(f2c_r8 x) { return ::y0(x); }
+inline f2c_r4 bessel_y1(f2c_r4 x) { return ::y1f(x); }
+inline f2c_r8 bessel_y1(f2c_r8 x) { return ::y1(x); }
+inline f2c_r4 bessel_jn(int n, f2c_r4 x) { return ::jnf(n, x); }
+inline f2c_r8 bessel_jn(int n, f2c_r8 x) { return ::jn(n, x); }
+inline f2c_r4 bessel_yn(int n, f2c_r4 x) { return ::ynf(n, x); }
+inline f2c_r8 bessel_yn(int n, f2c_r8 x) { return ::yn(n, x); }
+
+// ── IBITS(I, POS, LEN) — F2018 16.9.90 ───────────────────────────
+//
+// The sequence of LEN bits of I beginning at position POS, as a value of
+// I's own type and kind.  The standard defines it over the BIT SEQUENCE,
+// so the extraction is done on the UNSIGNED form of I (a signed shift
+// would sign-extend and the mask would then be read from the wrong bits),
+// and the result is converted back to I's type — which is what makes
+// ``k = ibits(j, 0, 32)`` compare equal to ``iand(j, z'00000000FFFFFFFF')``
+// for a negative j (gap_dg_ibits).
+//
+// Positions outside the value are defined to give zero (the field is
+// entirely outside I), and LEN = 0 gives zero.  The LEN == width case must
+// not shift by the full width (undefined behaviour), hence the explicit
+// all-ones mask.
+template<typename T>
+inline T ibits(T i, int pos, int len) {
+    static_assert(std::is_integral_v<T>, "IBITS is defined for INTEGER arguments");
+    using U = std::make_unsigned_t<T>;
+    const int w = static_cast<int>(sizeof(T) * 8);
+    if (len <= 0 || pos < 0 || pos + len > w) return T(0);
+    const U mask = (len == w) ? ~U(0) : static_cast<U>((U(1) << len) - 1);
+    return static_cast<T>((static_cast<U>(i) >> pos) & mask);
+}
+
 // ── SIZEOF(x) — storage size of a value ──────────────────────────
 // Returns the Fortran SIZEOF semantics: total byte storage of the
-// argument.  Generic overload handles scalars via sizeof(T); the
-// array overload in array_intrinsics_v2.h handles f2c::arr<T,N>
-// by multiplying element count by element size.
-template<typename T>
+// argument.  The two overloads are the two halves of ONE partition, taken
+// on f2c::is_array_like (common.h): an array-like value's bytes are its
+// element count times the element STORED size — the overload beside
+// ``size_of`` in array_intrinsics_v2.h, which is also what serves the
+// array SECTION (arr<T,N>::slice_proxy) and f2c::fstring<N> — while
+// everything else is a single object of its own type.
+template<typename T, typename std::enable_if_t<!f2c::is_array_like<T>::value, int> = 0>
 inline size_t size_of(const T&) {
+    return sizeof(T);
+}
+
+// C_SIZEOF(X) — F2018 16.9.49, the standard's own spelling of the same
+// byte count (it is a PROCEDURE entity of ISO_C_BINDING rather than a
+// language builtin).  The answer is identical and comes from the same
+// pair of overloads; the separate entry records the separate RESULT KIND
+// the standard gives it (C_SIZE_T, i.e. what C's sizeof yields, which is
+// size_t).
+template<typename T, typename std::enable_if_t<!f2c::is_array_like<T>::value, int> = 0>
+inline size_t c_sizeof(const T&) {
     return sizeof(T);
 }
 

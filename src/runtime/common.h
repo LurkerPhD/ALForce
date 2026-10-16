@@ -578,6 +578,37 @@ namespace f2c {
 template<typename T> struct is_abi_descriptor : std::false_type {};
 }   // namespace f2c
 
+// ── Shape trait: array-like (a sequence of elements) vs a single value ──
+//
+// The accept every whole-array intrinsic is written against: the value
+// exposes its element storage as a pointer-returning data() and its element
+// count as capacity().  Declared HERE, ahead of the runtime includes,
+// because it is the ONE partition between the two halves of a rule that
+// lives in two headers — the scalar/whole-object overloads in intrinsics.h
+// and the array overloads in array_intrinsics_v2.h must be exactly
+// complementary.  Spelled independently they overlap, and a call whose
+// argument satisfies both is AMBIGUOUS rather than preferentially resolved
+// (the two candidate templates take the same parameter list, `const X&`, so
+// partial ordering cannot separate them — measured: `c_sizeof` of an array
+// SECTION was ambiguous until this trait was shared).
+//
+// Note this is a genuinely larger set than "the containers": f2c::fstring<N>
+// exposes both members and IS array-like here, which is the right answer for
+// a size-in-bytes rule (a character of length N occupies N bytes).
+namespace f2c {
+template<typename A, typename = void> struct is_array_like : std::false_type {};
+template<typename A>
+struct is_array_like<A, std::void_t<decltype(std::declval<const A&>().data(),
+                                            std::declval<const A&>().capacity())>>
+    : std::true_type {};
+
+// The SFINAE-accept form of the same predicate, for the array overloads'
+// defaulted template parameter.  Its uses were written against this name
+// before the trait moved here, and it remains the ONE statement of the shape.
+template<typename A, typename = std::enable_if_t<is_array_like<A>::value>>
+using array_like_rank1 = void;
+}   // namespace f2c
+
 // ── Intrinsic function wrappers ──
 #include "f2c_ptr_array.h"
 #include "f2c_scalar_ptr.h"
@@ -1411,6 +1442,15 @@ inline void* descriptor_object(T& d) {
 }
 } // namespace f2c
 
+// NULL() — F2018 16.9.141.  Declared here (ahead of f2c_arg below) because
+// the sentinel's ONLY observable behaviour is the ABI pointer it crosses an
+// argument list as; the overload that states it lives beside the other
+// f2c_arg overloads for that reason.  See that overload's note.
+namespace f2c {
+struct null_ptr_t {};
+inline null_ptr_t null_ptr() { return {}; }
+} // namespace f2c
+
 // ═══════════════════════════════════════════════════════════════
 //  f2c_arg — ABI-compatible void* argument helper
 //  Pass scalar literals/expressions directly to void*-based ABI
@@ -1526,6 +1566,72 @@ template<typename T, typename D = std::decay_t<T>,
 inline void* f2c_arg(T&& val) {
     return const_cast<void*>(static_cast<const volatile void*>(&val));
 }
+
+
+// C_F_POINTER(CPTR, FPTR [, SHAPE]) — F2018 16.9.46, the inverse of C_LOC:
+// associate the Fortran POINTER FPTR with the C address CPTR.
+//
+// FPTR is a POINTER OBJECT, so this is one of the few runtime entries that
+// takes its argument by reference and MUTATES it — which is why the table
+// routes the call through the "passthrough" argument strategy rather than
+// handing over storage (see BUILTIN_ARG_STRATEGY in src/intrinsics.py).
+//
+// The association is deliberately NON-OWNING (``ptr_array::assign``): the
+// storage belongs to the C side, so nothing here may free it — the same
+// rule ``bind_to`` states for a Fortran pointer that designates a target it
+// did not allocate.
+//
+// With SHAPE present the shape is the pointer array's extents, and the
+// total element count is their product (the array is exactly SHAPE's
+// elements laid out contiguously, which is what an object described by a C
+// PTR to a block of storage is).  Without SHAPE the pointer is a scalar, so
+// the association is one element.
+namespace f2c {
+template<typename T>
+inline void c_f_pointer(void* cptr, ptr_array<T>& fptr, std::initializer_list<int> shape) {
+    std::size_t n = 1;
+    for (int d : shape) n *= static_cast<std::size_t>(d < 0 ? 0 : d);
+    T* first = static_cast<T*>(cptr);
+    fptr.assign(first, first + n);
+}
+
+template<typename T>
+inline void c_f_pointer(void* cptr, ptr_array<T>& fptr) {
+    T* first = static_cast<T*>(cptr);
+    fptr.assign(first, first + 1);
+}
+} // namespace f2c
+
+
+// ═══════════════════════════════════════════════════════════════
+//  NULL() — the disassociated pointer (F2018 16.9.141)
+//
+//  The standard gives NULL()'s result no type of its own: it is a
+//  disassociated pointer whose type and type parameters are supplied by
+//  the context it appears in ("the pointer it is assigned to").  A
+//  call site in generated code has no such context — the value is an
+//  ACTUAL argument — so the runtime carries a TYPELESS sentinel and the
+//  one place where NULL()'s meaning becomes observable is the ABI: as an
+//  actual argument it IS the null pointer.
+//
+//  That single fact serves both shapes the corpus writes:
+//
+//    * an actual for an OPTIONAL dummy denotes an ABSENT argument, and
+//      the runtime's own present_ is exactly `p != nullptr` — so the
+//      absence is *defined* by this crossing, not merely observed here;
+//    * an actual for a POINTER dummy denotes a disassociated pointer,
+//      which the unified ABI spells the same way (the null descriptor
+//      address — cf. the ``one(nullptr)`` an omitted OPTIONAL emits).
+//
+//  Without the overload below the generic f2c_arg would take the ADDRESS
+//  of the temporary sentinel — a live, non-null pointer — which is the
+//  one answer that is wrong for both shapes.
+// ═══════════════════════════════════════════════════════════════
+
+// The sentinel itself has no observable state, so it needs no members:
+// every use of NULL() in generated code either crosses an argument list
+// (the overload below) or is discarded.
+inline void* f2c_arg(f2c::null_ptr_t) { return nullptr; }
 
 
 // ═══════════════════════════════════════════════════════════════

@@ -233,6 +233,16 @@ ELEMENTAL_ARRAY_IMPLIED_DO = frozenset({
     # array expression — a name whose result must take part in one belongs in
     # ELEMENTAL_ARRAY_DIRECT instead (cf. MASKL/MASKR there).
     "ISHFTC", "RRSPACING",
+    # The Bessel functions are ELEMENTAL per the standard (F2008 16.9.24),
+    # and their runtime helpers take scalars only, so an ARRAY argument
+    # elementizes through the generator — the same shape ISHFTC/RRSPACING
+    # above carry.  ``ra = BESSEL_J0(ra)`` is the call that needs it
+    # (gap_dg_besxy).  BESSEL_JN/YN take the ORDER first and the value
+    # second, which is the arrangement ISHFTC already demonstrates.
+    "BESSEL_J0", "BESSEL_J1", "BESSEL_JN",
+    "BESSEL_Y0", "BESSEL_Y1", "BESSEL_YN",
+    # Their F77 vendor spellings (see the table entry) are the same elementals.
+    "BESJ0", "BESJ1", "BESJN", "BESY0", "BESY1", "BESYN",
 })
 
 # Union of both groups: the element-wise scalarization recursion inside the
@@ -323,6 +333,14 @@ FORTRAN_INTRINSIC_TO_C = {
     "DFLOAT": "static_cast<double>",
     "CMPLX":  "f2c::cmplx_float",
     "DCMPLX": "f2c::cmplx_double",
+    # COMPLEX(X [, Y]) — F2018 16.9.52, the SAME intrinsic as CMPLX above
+    # under the name F2008 gave it (CMPLX is the F77 spelling; the two are
+    # one generic in the standard's own index).  One mapping therefore serves
+    # both, and it is written once, here.  Absent from this table the call
+    # was classified as an unknown EXTERNAL procedure and emitted
+    # ``F2C_ABI_PROC(complex)(...)`` → ``complex_``, a symbol nothing defines
+    # (gap_dg_complex_intrinsic_1).
+    "COMPLEX": "f2c::cmplx_float",
     "CONJG":  "f2c::conjg",
     "DCONJG": "f2c::dconjg",
     "AIMAG":  "f2c::aimag",
@@ -418,6 +436,30 @@ FORTRAN_INTRINSIC_TO_C = {
     "MINLOC": "f2c::minloc<f2c_i{w}>",
     "EXIT":        "std::exit",
     "SIZE": "f2c::size<f2c_i{w}>",
+    # LBOUND / UBOUND (F2018 16.9.109 / 16.9.196): the lower / upper bound of
+    # the ARRAY in dimension DIM.  Result is a DEFAULT INTEGER scalar in the
+    # DIM form mapped here; like SIZE beside them the width is named by the
+    # caller via ``{w}``.  The NO-DIM form is the same runtime name with an
+    # arity the runtime's overloads key on — its result is an ARRAY of every
+    # dimension's bound, and only the runtime knows the rank (see the
+    # LBOUND/UBOUND block in src/runtime/array_intrinsics_v2.h).
+    #
+    # Both names were missing, so ``integer :: b(-10:10)`` with
+    # ``ubound(b(:n))`` emitted ``ubound_``/``lbound_`` — a symbol nothing
+    # defines (gap_dg_PR90350, gap_dg_bound_1, gap_dg_intrinsic_size_3,
+    # gap_dg_ipa-sra-1).  Note the answer is the array's OWN bound, not `1`:
+    # the runtime entries read the object's own bound metadata, which is
+    # exactly what a non-1 lower bound (``arr(-10:10)``) makes observable.
+    "LBOUND": "f2c::lbound<f2c_i{w}>",
+    "UBOUND": "f2c::ubound<f2c_i{w}>",
+    # IBITS(I, POS, LEN) — F2018 16.9.90: the sequence of LEN bits of I
+    # starting at position POS.  Result kind is I's (the standard's own
+    # rule for a bit intrinsic), so — like ISHFTC/SHIFTL above — the runtime
+    # deduces the width from the value operand and the entry carries no
+    # ``{w}``.  Unmapped it emitted ``ibits_`` (gap_dg_ibits, gap_dg_ibits_2,
+    # whose check ``k == iand(j, n)`` is the standard's definition of the
+    # bit-field extract).
+    "IBITS": "f2c::ibits",
     "DOT_PRODUCT": "f2c::dot_product",
     "MATMUL":      "f2c::matmul",
     "TRANSPOSE":   "f2c::transpose",
@@ -471,6 +513,31 @@ FORTRAN_INTRINSIC_TO_C = {
     # object-model question.
     "C_LOC":        "f2c::c_loc",
     "C_ASSOCIATED": "f2c::c_associated<f2c_l{w}>",
+    # C_SIZEOF(X) — F2018 16.9.49: the number of BYTES of storage the
+    # argument occupies (the standard's own C_SIZE_T kind, i.e. what C's
+    # `sizeof` yields, which is what the runtime entry returns).  Another
+    # ISO_C_BINDING PROCEDURE entity, so the same reasoning as C_LOC above
+    # applies — and without the entry the name fell through to the
+    # external-procedure path and emitted ``c_sizeof_``, a symbol nothing
+    # defines (tests/e2e_single/gap_dg_c_sizeof_6.f90).
+    "C_SIZEOF":     "f2c::c_sizeof",
+    # NULL() — F2018 16.9.141: a DISASSOCIATED POINTER.  The standard gives
+    # the result no type of its own (its type is the pointer it is used
+    # with), and the transpiler has no such context at the call site, so the
+    # runtime entry is a TYPELESS sentinel whose single observable effect is
+    # the pointer it crosses an argument list as — the null pointer.  That
+    # is the whole of NULL()'s meaning as an actual argument, and it serves
+    # both shapes the corpus writes it in: an OPTIONAL dummy reads it as
+    # "argument absent" (f2c::present_ is `p != nullptr`) and a POINTER dummy
+    # as "disassociated".  Absent from this table the call emitted ``null_``,
+    # a symbol nothing defines (gap_dg_null_4, gap_dg_optional_absent_2/12).
+    "NULL":         "f2c::null_ptr",
+    # C_F_POINTER(CPTR, FPTR [, SHAPE]) — F2018 16.9.46: the inverse of
+    # C_LOC, associating the Fortran POINTER FPTR with the C address CPTR.
+    # It is an intrinsic SUBROUTINE (it arrives through CALL, so the
+    # statement side routes it through BUILTIN_ARG_STRATEGY below with
+    # FPTR by reference — the runtime has to associate the pointer OBJECT).
+    "C_F_POINTER":  "f2c::c_f_pointer",
     "LOC":         "f2c::loc",
     "MALLOC":      "f2c::malloc",
     "FREE":        "f2c::free",
@@ -516,6 +583,40 @@ FORTRAN_INTRINSIC_TO_C = {
     # which appears nowhere in the argument, so the caller names the width
     # via ``{w}`` exactly as NINT/LEN/EXPONENT do.
     "HYPOT":       "std::hypot",
+    # ── BESSEL_J0/J1/JN/Y0/Y1/YN (F2008 16.9.24-16.9.29) ─────────────
+    #
+    # The Bessel functions of the first (J) and second (Y) kind of order 0,
+    # 1, N.  They are ELEMENTAL (so an array argument elementizes through
+    # the ELEMENTAL_ARRAY_IMPLIED_DO group registered above) and their result
+    # type and kind are the value operand's — hence no ``{w}``, exactly as
+    # HYPOT above.
+    #
+    # The ORDER argument arrives positionally in front of the value the way
+    # the standard writes it (BESSEL_JN(N, X)), and C++ spells the same pair
+    # as `std::cyl_bessel_j(n, x)` — so the wrappers in intrinsics.h exist
+    # only to put Fortran's argument order on the C++ one.  Unmapped, the
+    # call was classified as an unknown EXTERNAL procedure and emitted
+    # ``bessel_j0_``/``bessel_yn_`` — symbols nothing defines
+    # (gap_dg_bessel_1, gap_dg_besxy).
+    "BESSEL_J0":   "f2c::bessel_j0",
+    "BESSEL_J1":   "f2c::bessel_j1",
+    "BESSEL_JN":   "f2c::bessel_jn",
+    "BESSEL_Y0":   "f2c::bessel_y0",
+    "BESSEL_Y1":   "f2c::bessel_y1",
+    "BESSEL_YN":   "f2c::bessel_yn",
+    # The F77 vendor spellings of the same six, which gfortran accepts as
+    # intrinsics — the same thing DGAMMA/ALGAMA/DLGAMA above are for GAMMA.
+    # Measured: a program using BESJ0/BESY0/BESJN/BESYN without defining
+    # them links with NO `besj0_`-style undefined symbol, and prints the same
+    # values as BESSEL_J0/... to every digit.  gap_dg_besxy writes BOTH
+    # spellings in the same file, so leaving these out would keep that case
+    # red on a name that is the same function under its legacy spelling.
+    "BESJ0":       "f2c::bessel_j0",
+    "BESJ1":       "f2c::bessel_j1",
+    "BESJN":       "f2c::bessel_jn",
+    "BESY0":       "f2c::bessel_y0",
+    "BESY1":       "f2c::bessel_y1",
+    "BESYN":       "f2c::bessel_yn",
     "ACOSH":       "std::acosh",
     "ASINH":       "std::asinh",
     "ATANH":       "std::atanh",
@@ -1056,6 +1157,13 @@ BUILTIN_ARG_STRATEGY = {
     # "passthrough" strategy that passes each argument as written, so an
     # unimplemented form cannot accidentally find a candidate.
     "random_seed":    "passthrough",
+    # C_F_POINTER(CPTR, FPTR [, SHAPE]): FPTR is the POINTER object being
+    # associated, so the runtime must receive the OBJECT, not a buffer of
+    # storage — the same reason MOVE_ALLOC above is "passthrough".  Every
+    # other strategy passes storage (deref_array's ``.base()``), which would
+    # hand C_F_POINTER the data rather than the descriptor it must reassign.
+    # CPTR and SHAPE are INTENT(IN) and are read as written.
+    "c_f_pointer":    "passthrough",
 }
 
 #: C++ names for the SUBROUTINE-form builtins whose Fortran name is not an

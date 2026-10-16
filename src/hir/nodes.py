@@ -1272,6 +1272,46 @@ class HirArrayConstructor(HirExpr):
     type_spec: Optional[Any] = None
 
 
+# ── The two ``proc-component-init`` forms (F2018 R742) ──────────────
+#
+# A procedure-pointer component's default initializer is written ``=> X``,
+# where X is either the ``null()`` intrinsic (a null-init) or a bare
+# procedure-name.  Classifying which of the two a declaration spells is a
+# question about FORTRAN semantics answered from HIR node shapes, so it is
+# asked and answered HERE, in the layer that owns those shapes, and the
+# answer travels onward as plain data (a bool and a str).
+#
+# It is not a question ``src/cpp_ir`` may ask: its emitter and type mapper
+# must contain no Fortran knowledge and must not reference HIR nodes
+# (AGENTS.md §0, the IR layer-separation table).  Naming these shapes as the
+# C++ side's business is how a dependency on ``src.hir`` crept into
+# ``type_mapping`` in the first place.
+#
+# One pair of readers, never a second: the declaration's shape is decided
+# once, by the producer that holds the HIR member, and consumed as data.
+def is_null_init(expr: Optional[HirExpr]) -> bool:
+    """Whether *expr* is the ``null()`` null-init of a component default.
+
+    Read from the *call* to the NULL intrinsic — the only spelling Fortran
+    gives a disassociated pointer.
+    """
+    return isinstance(expr, HirFunctionCall) and \
+        (expr.name or "").lower() == "null"
+
+
+def proc_init_name(expr: Optional[HirExpr]) -> str:
+    """The (lower-case) procedure a component default initializer NAMES.
+
+    The bare ``procedure-name`` spelling (``=> proc``).  Anything else — an
+    unresolved or malformed initializer — yields ``""`` rather than a guess,
+    so the caller leaves the component with no initializer instead of one
+    naming something arbitrary.
+    """
+    if not isinstance(expr, HirVariable):
+        return ""
+    return (expr.name or "").lower()
+
+
 # Built at the END of the module, after every node class exists: the
 # annotations are strings under ``from __future__ import annotations``, so
 # resolving them is only possible once the module body has finished.  An

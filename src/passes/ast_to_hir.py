@@ -1925,7 +1925,20 @@ class FortranASTToHIRPass(Pass):
                         length_expr=self._convert_expr(raw_len_expr)
                         if raw_len_expr else None,
                         dimension=m.get("dimension", []),
-                        initial_value=m.get("initial_value"),
+                        # The component's default initializer (F2018 R742
+                        # ``component-init``) is an EXPRESSION, so it is
+                        # converted like every other expression position —
+                        # exactly as ``length_expr`` two lines above is.
+                        # Carrying the raw parse dict here left the HIR
+                        # holding a serialized AST fragment, so the one
+                        # constant-expression authority (``src/param_expr``,
+                        # which reads HIR nodes) could not be asked about it
+                        # and the member mapping had to re-derive a
+                        # literal-only rule of its own — which silently
+                        # dropped every initializer that was not a bare
+                        # literal (``integer :: f = -1``, ``= 2*3``, ``= n``).
+                        initial_value=self._convert_expr(
+                            m.get("initial_value")),
                         is_pointer=m.get("is_pointer", False),
                         is_allocatable=m.get("is_allocatable", False),
                         nopass=bool(m.get("nopass", False)),

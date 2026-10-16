@@ -27,6 +27,21 @@ from src.diagnostics import (
 )
 
 
+def _is_array_symbol(sym: Any) -> bool:
+    """Whether a named constant is an ARRAY rather than a scalar.
+
+    The two spellings a declaration can carry: the HIR's ``is_array`` flag and
+    a resolved ``CppArrayType``.  Both are asked because the flag is set by the
+    declaration scan while the type is set by the resolution pass, and a
+    constant's value table must skip an array whichever one has run —
+    ``param_expr.seed_param_values_from_imports`` applies the same test to the
+    same question for the USE-imported half.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType
+    return bool(getattr(sym, 'is_array', False)) or isinstance(
+        getattr(sym, 'cpp_type', None), CppArrayType)
+
+
 class TypeDeclPass(Pass):
     """Collect explicit type declarations from all units."""
 
@@ -92,14 +107,12 @@ class TypeDeclPass(Pass):
             if declared:
                 type_decls[key] = declared
 
-            # Collect STRUCTURE/TYPE definitions per file
-            file_structs = self._collect_hir_structs(hu, flags,
-                                                     abi_struct_names, ctx)
-            if file_structs:
-                fid = hu.file_id
-                if fid not in all_struct_defs:
-                    all_struct_defs[fid] = []
-                all_struct_defs[fid].extend(file_structs)
+            # Collect STRUCTURE/TYPE definitions per file.  The collector
+            # registers each struct in ``all_struct_defs`` as it builds it
+            # (see its docstring) — the same table this pass publishes as
+            # ``ctx.struct_defs`` — so there is no second accumulation here.
+            self._collect_hir_structs(hu, flags, abi_struct_names, ctx,
+                                      all_struct_defs)
 
             # Collect INTERFACE blocks
             self._collect_hir_interfaces(hu, interface_map, bind_c_names,
@@ -303,7 +316,8 @@ class TypeDeclPass(Pass):
 
     def _collect_hir_structs(self, hu: HirUnit, flags: TypeMappingFlags,
                              abi_struct_names: Set[str],
-                             ctx: Optional[PassContext] = None
+                             ctx: Optional[PassContext] = None,
+                             into: Optional[Dict[str, List[CppStructDef]]] = None
                              ) -> List[CppStructDef]:
         """Scan a HIR unit for Structure/Type definitions and produce CppStructDef nodes.
 
@@ -312,8 +326,22 @@ class TypeDeclPass(Pass):
         ABI even when the session converted a PROGRAM, so they are mapped
         with ``mixed_build=True``.  All other structs keep the session
         layout (``flags.mixed_build``).
+
+        ``into`` is the accumulated ``{file_id: [CppStructDef, ...]}``
+        authority this pass publishes as ``ctx.struct_defs``.  Each struct is
+        registered there AS IT IS BUILT, because a member's default
+        initializer may BE a structure constructor of an earlier type
+        (``type(a) :: acomp = a(5)``, F2018 7.5.4.2) and the fold needs that
+        type's components.  Fortran already requires a type to be defined
+        before it is referenced in the same scoping unit, so build order is
+        exactly the visibility order — the same table therefore answers
+        "which structs are visible here?" without a second index.
         """
         result = []
+        # The constant table a member's default initializer folds against —
+        # built from the in-scope named constants ``_bound_resolver`` reads,
+        # once per unit (it depends on the unit's scope, not on a type).
+        param_values = self._member_init_param_values(ctx, hu, flags)
         for stmt in hu.body:
             if not isinstance(stmt, HirStructureDef):
                 continue
@@ -332,54 +360,198 @@ class TypeDeclPass(Pass):
             resolve_bound = self._bound_resolver(ctx, hu)
             resolve_proc_init = self._proc_init_resolver(ctx, hu)
 
-            def _diagnose(mname: str, bound: Any, detail: Any,
+            def _diagnose(mname: str, detail: Any,
+                          loc: Any = None,
                           _s: Any = stmt, _hu: Any = hu) -> None:
-                # A bound that neither folded nor resolved means the member's
-                # extent is not known at translation time.  The struct is
-                # emitted into a header, so the symbolic form would reference
-                # a name that is not in scope there.  This is an ERROR, not a
-                # warning (Compiler Invariant 8 — never add a silent default
-                # for an unresolved reference): a warning would let the
-                # pipeline report "0 error(s)" for a translation that cannot
-                # compile, and omitting the member leaves the use site
-                # indexing a field that no longer exists.
+                # Something in the member's shape is not known at translation
+                # time: either a dimension bound that did not fold, or a
+                # default initializer that is not a constant expression this
+                # layer can render.  The struct is emitted into a header, so
+                # the symbolic form would reference a name that is not in
+                # scope there, and an absent initializer would leave the
+                # component holding a different value than the source
+                # declares.  Both are ERRORS, not warnings (Compiler
+                # Invariant 8 — never add a silent default for an unresolved
+                # reference): a warning would let the pipeline report
+                # "0 error(s)" for a translation that cannot compile or that
+                # silently computes something else.
                 #
                 # The location is what makes it actionable: the emit step
                 # fails the AFFECTED source file when a diagnostic carries
-                # one, instead of writing a .cpp that cannot build.
+                # one, instead of writing a .cpp that cannot build — or, for
+                # a dropped initializer, one that computes the wrong thing.
+                # A member's own declaration is the nearest truthful location
+                # when the shape itself did not carry one (the HIR keeps a
+                # source position only where the parser stamped one).
+                if loc is None or not getattr(loc, 'file', ''):
+                    loc = SourceLocation(
+                        file=getattr(_hu, 'source_file', '') or '')
                 self._dc.error(
                     E_CODEGEN_TYPE,
-                    f"cannot resolve the dimension bound of member "
-                    f"'{mname}' in derived type '{_s.name}' ({detail}); the "
-                    f"struct is emitted into a header where that name is not "
-                    f"in scope",
-                    SourceLocation(file=getattr(_hu, 'source_file', '') or ''))
+                    f"cannot resolve member '{mname}' of derived type "
+                    f"'{_s.name}': {detail}; the struct is emitted into a "
+                    f"header where a name it depends on is not in scope",
+                    loc)
 
             # ``derived_type_member_to_cpp_member`` returns None for a
             # member it reported and deliberately DROPPED (an extent bound
             # that cannot be folded in a header scope) — a non-member must
             # never reach CppStructDef.members.
+            from src.hir.struct_ctor import struct_type_map
+            # The structs visible to THIS type's members: the shared
+            # authority over the table this pass is building (see ``into``).
+            visible_structs = struct_type_map(into)
+
+            def _render_init(minit: Any, cpp_elem: Any,
+                             _pv: Dict[str, str] = param_values,
+                             _st: Any = visible_structs,
+                             _fl: TypeMappingFlags = sflags
+                             ) -> Optional[str]:
+                # The member's default initializer, rendered by the ONE
+                # constant-expression authority — the same call a PARAMETER
+                # declaration's value goes through, so ``integer :: m = n``
+                # and ``integer, parameter :: p = n`` cannot fold
+                # differently.  The scope is this unit's constant table plus
+                # the structs defined before this type; ``cpp_elem`` is the
+                # component's own type, which the fold needs for the
+                # declaration-relative questions (KIND, a MODEL inquiry on a
+                # default-kind literal).
+                from src.param_expr import resolve_hir_param_expr
+                return resolve_hir_param_expr(minit, _pv,
+                                              target_cpp_type=cpp_elem,
+                                              struct_types=_st, flags=_fl)
+
+            from src.hir.nodes import is_null_init, proc_init_name
             members = [
                 cpp_member
                 for cpp_member in (
                     derived_type_member_to_cpp_member(
                         m, sflags, resolve_bound, diagnose=_diagnose,
-                        resolve_proc_init=resolve_proc_init)
+                        resolve_proc_init=resolve_proc_init,
+                        render_init=_render_init,
+                        # The two ``proc-component-init`` forms (F2018 R742),
+                        # CLASSIFIED here — the layer holding the HIR node —
+                        # and handed over as plain data, so the C++ side needs
+                        # no Fortran knowledge to build the member.
+                        proc_null_init=is_null_init(m.initial_value),
+                        proc_default_name=proc_init_name(m.initial_value))
                     for m in stmt.members)
                 if cpp_member is not None
             ]
-            result.append(CppStructDef(
+            cpp_struct = CppStructDef(
                 name=stmt.name, members=members,
                 bindings=[CppStructBinding(
                     name=b.name, target=b.target, nopass=b.nopass,
                     pass_arg=getattr(b, 'pass_arg', ''),
                     generics=list(getattr(b, 'generics', []) or []))
-                    for b in getattr(stmt, 'bindings', [])]))
+                    for b in getattr(stmt, 'bindings', [])])
+            result.append(cpp_struct)
+            if into is not None:
+                # Registered before the NEXT struct's members are mapped, so
+                # a later type in this unit can fold its own constructor
+                # default (see the docstring).
+                into.setdefault(hu.file_id, []).append(cpp_struct)
 
         for child in getattr(hu, 'contains', []):
             result.extend(self._collect_hir_structs(child, flags,
-                                                    abi_struct_names, ctx))
+                                                    abi_struct_names, ctx, into))
         return result
+
+    @staticmethod
+    def _in_scope_named_constants(ctx: Optional[PassContext],
+                                  hu: Optional[HirUnit] = None
+                                  ) -> List[Any]:
+        """Every named constant in scope for *hu*, most-specific last.
+
+        Two authorities, in the order a reference resolves through them:
+
+        1. ``ctx.global_symbols`` — a module-scope PARAMETER is registered
+           there, and the lookup works with no current unit set;
+        2. the unit's OWN ``PARAMETER`` declarations, read from HIR.  A
+           program-unit-local PARAMETER is NOT in the symbol table yet when
+           this pass runs (TypeDeclPass is pass 14; ``param-collect`` is pass
+           33), so ``real :: a(1:n)`` with a local ``n`` would otherwise keep
+           its symbolic form — and a struct is emitted into a HEADER, where
+           that name is not in scope, so the header cannot compile.  The
+           traversal is ``src/hir/params.collect_unit_param_decls``, the same
+           authority ``ExprTypeResolutionPass`` uses for unit PARAMETERs.
+
+        The result is ``[(name_lower, HirSymbol), ...]`` and it is the ONE
+        enumeration: the bound fold and the member-initializer fold both
+        start here, so the two cannot disagree about which names the header's
+        reader may assume.  Each is a list because two entries of one name can
+        exist (a global and a unit-local) and the first match must win.
+        """
+        if ctx is None:
+            return []
+        pairs: List[Any] = []
+        gs = getattr(ctx, 'global_symbols', None)
+        if gs is not None:
+            for key, sym in gs.items_global():
+                if getattr(sym, 'is_parameter', False):
+                    pairs.append((key, sym))
+        if hu is not None:
+            from src.hir.params import collect_unit_param_decls
+            for _uname, bucket in collect_unit_param_decls([hu]).items():
+                for name, decl in bucket.items():
+                    for dsym in decl.variables:
+                        if dsym.name.lower() == name:
+                            pairs.append((name, dsym))
+                            break
+        return [(n, s) for (n, s) in pairs
+                if getattr(s, 'init_value', None) is not None]
+
+    def _member_init_param_values(self, ctx: Optional[PassContext],
+                                  hu: Optional[HirUnit] = None,
+                                  flags: Optional[TypeMappingFlags] = None
+                                  ) -> Dict[str, str]:
+        """``{name_lower: rendered C++ constant}`` for *hu*'s scope.
+
+        The table a member's default initializer folds a named-constant
+        reference through (``integer :: m = n``).  How a named constant
+        RENDERS is not decided here — every entry is produced by the one
+        authority ``src/param_expr.resolve_hir_param_expr``, exactly as
+        ``ParamCollectPass`` renders the same declarations.  Only the SCOPE
+        (which names are visible) comes from this pass, through
+        ``_in_scope_named_constants``.
+
+        Two iterations, because a constant's initializer may name another
+        constant declared after it; an entry that still does not render after
+        both is left out of the table, so a reference to it keeps the fold's
+        loud "not a constant" answer instead of a guessed value.
+
+        A PARAMETER ARRAY is skipped, exactly as
+        ``param_expr.seed_param_values_from_imports`` skips one: this is a
+        table of SCALAR constants, and recording an array constant under its
+        bare name would answer every element or whole-array reference with
+        the initializer of its FIRST element — a silently wrong value rather
+        than an unresolved one.
+        """
+        pairs = [(n, s) for (n, s) in self._in_scope_named_constants(ctx, hu)
+                 if not _is_array_symbol(s)]
+        from src.param_expr import (resolve_hir_param_expr,
+                                    seed_param_values_from_imports)
+        table: Dict[str, str] = {}
+        if hu is not None:
+            # USE-imported module PARAMETERs first — the same seeding every
+            # other constant consumer performs, so an initializer naming one
+            # (``integer :: var_type = json_unknown``, where ``json_unknown``
+            # is declared by a module this file does not convert) folds
+            # exactly as it would in a PARAMETER declaration.
+            seed_param_values_from_imports(
+                table, getattr(ctx, 'external_module_use', None),
+                hu.file_id, (hu.name or "").lower(), flags=flags)
+        if not pairs:
+            return table
+        for _ in range(2):
+            for name, sym in pairs:
+                if name in table:
+                    continue
+                rendered = resolve_hir_param_expr(sym.init_value, table,
+                                                  flags=flags)
+                if rendered:
+                    table[name] = rendered
+        return table
 
     @staticmethod
     def _fold_int(value: Any, gs: Any = None) -> Optional[int]:
@@ -404,20 +576,10 @@ class TypeDeclPass(Pass):
                         ) -> Optional[Callable[[str], Optional[int]]]:
         """Fold a symbolic dimension bound to its integer value.
 
-        Two authorities, tried in order:
-
-        1. ``ctx.global_symbols`` — a module-scope PARAMETER is registered
-           there, and the lookup works with no current unit set (``lookup()``
-           falls through to the raw global scope).
-        2. The unit's OWN ``PARAMETER`` declarations, read from HIR.  A
-           program-unit-local PARAMETER is NOT in the symbol table yet when
-           this pass runs (TypeDeclPass is pass 14; ``param-collect`` is pass
-           33), so ``real :: a(1:n)`` with a local ``n`` would otherwise keep
-           its symbolic form — and a struct is emitted into a HEADER, where
-           that name is not in scope, so the header cannot compile.  This is
-           the same authority ``ExprTypeResolutionPass`` uses for unit
-           PARAMETERs (``collect_unit_param_decls``); reusing it keeps one
-           rule for typed expressions and for member shapes.
+        Reads the named constants in scope for *hu* from the ONE enumeration
+        (``_in_scope_named_constants`` — ``ctx.global_symbols`` first, then
+        the unit's own HIR PARAMETER declarations), so a header's bound and a
+        header's member default resolve the same name through the same scope.
 
         Only an INTEGER PARAMETER with a known numeric value folds — the
         restriction the rest of the pipeline applies to specification
@@ -426,32 +588,21 @@ class TypeDeclPass(Pass):
         """
         if ctx is None:
             return None
-        gs = getattr(ctx, 'global_symbols', None)
-        unit_params = {}
-        if hu is not None:
-            from src.hir.params import collect_unit_param_decls
-            unit_params = collect_unit_param_decls([hu])
-        if gs is None and not unit_params:
+        pairs = TypeDeclPass._in_scope_named_constants(ctx, hu)
+        if not pairs:
             return None
+        gs = getattr(ctx, 'global_symbols', None)
+        # First match wins: an entry that does not fold as an integer must not
+        # stop a later one of the same name from being tried.
+        by_name: Dict[str, List[Any]] = {}
+        for name, sym in pairs:
+            by_name.setdefault(name, []).append(getattr(sym, 'init_value', None))
 
         def resolve(name: str) -> Optional[int]:
-            key = str(name).strip().lower()
-            if gs is not None:
-                sym = gs.get(key)
-                if sym is not None and getattr(sym, 'is_parameter', False):
-                    got = TypeDeclPass._fold_int(
-                        getattr(sym, 'init_value', None), gs)
-                    if got is not None:
-                        return got
-            for _uname, bucket in unit_params.items():
-                decl = bucket.get(key)
-                if decl is None:
-                    continue
-                for dsym in decl.variables:
-                    if dsym.name.lower() != key:
-                        continue
-                    return TypeDeclPass._fold_int(
-                        getattr(dsym, 'init_value', None), gs)
+            for init in by_name.get(str(name).strip().lower(), ()):
+                got = TypeDeclPass._fold_int(init, gs)
+                if got is not None:
+                    return got
             return None
 
         return resolve

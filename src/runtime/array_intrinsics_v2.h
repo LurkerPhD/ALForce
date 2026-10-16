@@ -93,9 +93,11 @@ inline auto dconjg(const A& a) -> decltype(f2c::dconjg(a.to_arr())) {
 // `sum(p)` failed to compile even though the converter emitted it
 // correctly.  `array_v2` classes (arr<T,N>, fixed_arr) have capacity();
 // the ptr_array shim reports its single dimension through it too.
-template<typename A>
-using array_like_rank1 = decltype(std::declval<const A&>().data(),
-                                  std::declval<const A&>().capacity(), void());
+//
+// The trait itself is declared in common.h, ahead of the runtime includes:
+// the SCALAR/whole-object overloads in intrinsics.h must be its exact
+// complement, and a rule stated twice in two headers overlaps instead of
+// partitioning (see the note on f2c::is_array_like there).
 
 // ── SUM ─────────────────────────────────────────────────────────
 template<typename A, typename = array_like_rank1<A>>
@@ -1251,10 +1253,100 @@ inline arr<T, 2> reshape(std::initializer_list<T> source, std::initializer_list<
     return reshape(static_cast<const arr<T, 1>&>(src), shape, pad);
 }
 
-// ── SIZEOF — storage size of an array ───────────────────────────
-template<typename T, int N>
-inline size_t size_of(const arr<T, N>& a) {
-    return static_cast<size_t>(a.size()) * sizeof(T);
+// ── SIZEOF / C_SIZEOF — storage size of an array ────────────────
+//
+// Both intrinsics answer "how many BYTES of storage does this occupy":
+// SIZEOF is the GNU extension whose result is a default INTEGER,
+// C_SIZEOF the F2018 16.9.49 procedure whose result is C_SIZE_T (which
+// the standard requires to be `sizeof`'s type).  One rule serves both —
+// the element COUNT times the ELEMENT size — and it is written once on
+// the array-like shape (data() + capacity()) rather than per container,
+// for the same reason the reductions above are: an array SECTION reaches
+// here as ``arr<T,N>::slice_proxy``, whose count is its own (measured:
+// gfortran answers C_SIZEOF(str2(1:3)) with 3 for a 4-element
+// ``character(len=1)`` PARAMETER, i.e. the SECTION's byte count, not the
+// whole array's).
+//
+// The element size is ``sizeof(T)`` of the STORED type, which is what
+// makes the character case come out right: C_SIZEOF's argument must be an
+// interoperable entity (F2018 16.9.49), so a character argument has
+// length 1 and ``sizeof(f2c::fstring<1>)`` is its one byte.
+template<typename A, typename = array_like_rank1<A>>
+inline size_t size_of(const A& a) {
+    using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
+    return static_cast<size_t>(a.capacity()) * sizeof(T);
+}
+// C_SIZEOF(X) — F2018 16.9.49.  Same byte count as SIZEOF above; the
+// separate entry records the separate RESULT KIND the standard gives it
+// (C_SIZE_T, i.e. size_t), and the count rule stays stated once.
+template<typename A, typename = array_like_rank1<A>>
+inline size_t c_sizeof(const A& a) {
+    return size_of(a);
+}
+
+// ── LBOUND / UBOUND — F2018 16.9.109 / 16.9.196 ─────────────────
+//
+// The lower / upper bound of ARRAY in dimension DIM.  Both answers come
+// from the object's OWN bound metadata — never from an assumption of 1 —
+// because the standard lets a declaration set the lower bound
+// (``INTEGER :: b(-10:10)``), and the whole point of the intrinsic is to
+// report it.  UBOUND is the lower bound plus the extent minus one; that
+// identity is the standard's, not a convenience (F2018 16.9.196: the
+// upper bound is LBOUND + EXTENT − 1 for any dimension).
+//
+// TWO result shapes, and the standard keys them on whether DIM is present:
+//
+//   * DIM present (F2018 16.9.196 first form) — a SCALAR of ARRAY's kind.
+//     Served by the overloads below, which require the dimension.  DIM is
+//     required rather than defaulted precisely because the two forms
+//     answer different SHAPES: with a default, a no-DIM call would resolve
+//     here and receive dimension 1's bound — a scalar where Fortran
+//     promises an array, i.e. a wrong answer that also compiles.
+//   * DIM absent — a rank-one ARRAY holding the bound of EVERY dimension
+//     (Fortran's result rank is 1 and its size is RANK(ARRAY)).  Served by
+//     the arr overloads, which can state the size because the rank is a
+//     template parameter.  Nothing else can: the runtime has no other way
+//     to learn how many bounds to answer, and a scalar answer is not this
+//     shape.
+//
+// A type with bounds but no known rank therefore fails to COMPILE in the
+// no-DIM form instead of answering a shape it cannot satisfy — the same
+// choice RANDOM_SEED records in src/intrinsics.py.
+//
+// The caller names the result WIDTH through the template parameter
+// (``f2c::ubound<f2c_i4>(...)``), exactly as SIZE/MAXLOC already do.
+//
+// The scalar accept is the bound-bearing shape (extent + lbound), which is
+// narrower than ``array_like_rank1``: a rank-1 view that knows only its
+// element count — the element-wise expression temporaries — has no bounds
+// to report, and answering 1 for it would be a guess rather than the
+// object's own answer.
+template<typename A>
+using array_like_bounds = decltype(std::declval<const A&>().extent(0),
+                                   std::declval<const A&>().lbound(0), void());
+
+template<typename R = f2c_i4, typename A, typename = array_like_bounds<A>>
+inline R lbound(const A& a, int dim) {
+    return static_cast<R>(a.lbound(dim - 1));
+}
+
+template<typename R = f2c_i4, typename A, typename = array_like_bounds<A>>
+inline R ubound(const A& a, int dim) {
+    return static_cast<R>(a.lbound(dim - 1) + a.extent(dim - 1) - 1);
+}
+
+template<typename R = f2c_i4, typename T, int N>
+inline arr<R, 1> lbound(const arr<T, N>& a) {
+    arr<R, 1> r(N);
+    for (int d = 0; d < N; ++d) r(d + 1) = static_cast<R>(a.lbound(d));
+    return r;
+}
+
+template<typename R = f2c_i4, typename T, int N>
+inline arr<R, 1> ubound(const arr<T, N>& a) {
+    arr<R, 1> r(N);
+    for (int d = 0; d < N; ++d) r(d + 1) = static_cast<R>(a.lbound(d) + a.extent(d) - 1);
+    return r;
 }
 
 } // namespace f2c

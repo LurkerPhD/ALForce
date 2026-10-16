@@ -1229,8 +1229,11 @@ def procedure_designator_cpp_type() -> CppPointerType:
 
 def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFlags] = None,
                                       resolve_bound: Optional[Callable[[str], Optional[int]]] = None,
-                                      diagnose: Optional[Callable[[str, Any, str], None]] = None,
-                                      resolve_proc_init: Optional[Callable[[str], Optional[str]]] = None) -> Optional[CppStructMember]:
+                                      diagnose: Optional[Callable[[str, Any, Any], None]] = None,
+                                      resolve_proc_init: Optional[Callable[[str], Optional[str]]] = None,
+                                      render_init: Optional[Callable[[Any, Any], Optional[str]]] = None,
+                                      proc_null_init: bool = False,
+                                      proc_default_name: str = "") -> Optional[CppStructMember]:
     """Map one derived-type member to a ``CppStructMember``.
 
     ``member`` exposes the fields shared by ``TypeMember`` (AST, from the
@@ -1265,6 +1268,25 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
     ``resolve_bound``.  The address itself is then spelled by the ABI symbol
     authority (``named_procedure_address``).  ``None`` (no resolver) leaves
     the member with no initializer, as before.
+
+    ``proc_null_init`` / ``proc_default_name`` are the two ``proc-component-init``
+    FORMS (F2018 R742) of this component's declared default — ``=> null()``
+    and ``=> proc`` — already CLASSIFIED by the caller, because classifying
+    which one a declaration spells is a question about Fortran node shapes
+    and this module holds no Fortran knowledge (the IR layer-separation
+    table, AGENTS.md §0).  They arrive as plain data (``src/hir/nodes`` owns
+    the readers: ``is_null_init`` / ``proc_init_name``); a caller that
+    supplies neither leaves a procedure-pointer component with no
+    initializer.
+
+    ``render_init(minit, cpp_elem)`` renders the member's default
+    initializer — a constant expression (F2018 R742 ``component-init`` /
+    7.5.4.2), whose ONE renderer is ``src/param_expr.resolve_hir_param_expr``.
+    It is the caller's, for the same reason ``resolve_bound`` is: this
+    function has no constant table and no scope to fold one in.  A caller
+    that supplies none leaves every declared default unrendered, which the
+    diagnostic below reports rather than passing off as a default-constructed
+    component.
 
     The member name is lower-cased on output so a native-Fortran ``TYPE``
     block and a converted ``TYPE`` block emit byte-identical ``struct`` field
@@ -1310,17 +1332,16 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
         proc_init = None
         init = None
         init_expr = None
-        if _is_null_proc_init(member.initial_value):
+        if proc_null_init:
             init = "nullptr"
-        else:
-            proc_name = _proc_init_target_name(member.initial_value)
-            proc_mod = (resolve_proc_init(proc_name)
-                        if proc_name and resolve_proc_init is not None
-                        else None)
+        elif proc_default_name:
+            proc_mod = (resolve_proc_init(proc_default_name)
+                        if resolve_proc_init is not None else None)
             if proc_mod is not None:
                 from src.abi.call_lowering import named_procedure_address
-                init_expr = named_procedure_address(proc_name, proc_mod)
-                proc_init = (proc_mod, proc_name)
+                init_expr = named_procedure_address(proc_default_name,
+                                                    proc_mod)
+                proc_init = (proc_mod, proc_default_name)
         return CppStructMember(
             name=member.name.lower(),
             type=procedure_designator_cpp_type(),
@@ -1381,8 +1402,8 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
                     # than emit a member whose declaration is unusable.
                     if diagnose is not None:
                         diagnose(member.name,
-                                 hi_sym if not isinstance(hi_sym, int) else lo_sym,
-                                 f"member dimension [{lo_sym!r}:{hi_sym!r}]")
+                                 f"dimension bound [{lo_sym!r}:{hi_sym!r}]",
+                                 getattr(member, 'source_loc', None))
                     continue
         elif isinstance(d, list) and len(d) == 1:
             if str(d[0]).strip() in (":", "*"):
@@ -1396,8 +1417,8 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
                 # below must not be entered by accident — it would silently
                 # turn an unresolved bound into an unknown-extent member.
                 if diagnose is not None:
-                    diagnose(member.name, folded,
-                             f"member dimension [{folded!r}]")
+                    diagnose(member.name, f"dimension bound [{folded!r}]",
+                             getattr(member, 'source_loc', None))
                 continue
             extents.append(str(folded))
         elif isinstance(d, (int, float)):
@@ -1557,7 +1578,25 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
         return CppStructMember(name=member.name.lower(), type=arr_type,
                                array_extents=[], init="{}")
 
-    init_str = _derived_member_init_to_str(member.initial_value)
+    init_str = (render_init(member.initial_value, cpp_elem)
+                if render_init is not None and member.initial_value is not None
+                else None)
+    if (init_str is None and member.initial_value is not None
+            and not member.is_pointer and not member.is_allocatable
+            and diagnose is not None):
+        # A non-pointer component's declared default IS a constant expression
+        # (F2018 7.5.4.2), so an initializer this layer cannot fold is a
+        # LIMITATION, not a legal "leave it default-constructed".  Emitting
+        # the member without it would silently hold a different value than the
+        # source declares — the silent default Compiler Invariant 8 forbids.
+        # (POINTER/ALLOCATABLE components are excluded: their ``= NULL()`` /
+        # deallocated state is the descriptor's own default, handled by the
+        # branches above.)  Reported rather than guessed, with the
+        # initializer's own source location when the HIR carries one.
+        diagnose(member.name,
+                 "default initializer (it is not a constant expression this "
+                 "layer can fold)",
+                 getattr(member.initial_value, 'source_loc', None))
     if extents:
         # An EXPLICIT-shape member array is a CONTAINER, exactly like the
         # ALLOCATABLE branch above (which already emits ``f2c::arr`` +
@@ -1583,71 +1622,3 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
                                array_extents=[], init=init_str)
     return CppStructMember(name=member.name.lower(), type=cpp_elem,
                            array_extents=extents, init=init_str)
-
-
-def _is_null_proc_init(minit: Any) -> bool:
-    """Whether a member initializer is the Fortran ``null()`` null-init.
-
-    Read from the member's serialized ``initial_value`` (the AST→HIR bridge
-    hands this mapping the ``__type__``-discriminated dict, not the AST
-    node), so the test is on the *call* to the NULL intrinsic — the only
-    spelling Fortran gives a disassociated pointer.
-    """
-    if not isinstance(minit, dict):
-        return False
-    if minit.get("__type__") != "FunctionCall":
-        return False
-    return (minit.get("name", "") or "").lower() == "null"
-
-
-def _proc_init_target_name(minit: Any) -> str:
-    """The procedure a proc-pointer component's default initializer names.
-
-    Read from the member's serialized ``initial_value`` — the AST→HIR bridge
-    hands this mapping the ``__type__``-discriminated dict — so the test is
-    on the bare NAME spelling (``=> proc``), which is the only other
-    initialization a procedure-pointer component has besides ``NULL()``
-    (F2018 R742 ``proc-component-init``: a ``null-init`` or a
-    ``procedure-name``).  Anything else (an unresolved or malformed
-    initializer) yields ``""`` — never a guess, so the member keeps no
-    initializer rather than one naming something arbitrary.
-    """
-    if not isinstance(minit, dict):
-        return ""
-    if minit.get("__type__") != "Identifier":
-        return ""
-    return (minit.get("name", "") or "").lower()
-
-
-def _derived_member_init_to_str(minit: Any) -> Optional[str]:
-    """Render a derived-type member initializer to a C++ initializer string.
-
-    Shared by ``derived_type_member_to_cpp_member``; the literal rendering
-    goes through the ONE literal authority (``type_mapping.literal_to_cpp``),
-    never a private copy.  A copy is how ``real(sp) :: time = 0.0_sp``
-    reached a header verbatim — the KIND suffix is Fortran syntax, and g++
-    rejects ``0.0_sp`` (test-drive's ``junit_output``).
-    """
-    if not minit or not isinstance(minit, dict):
-        return None
-    tt = minit.get("__type__", "")
-    if tt == "Literal":
-        return _member_literal_to_cpp(minit)
-    if tt == "ArrayConstructor":
-        values = minit.get("values", [])
-        raw = [_member_literal_to_cpp(v) for v in values
-               if isinstance(v, dict) and v.get("__type__") == "Literal"]
-        parts: List[str] = [p for p in raw if p is not None]
-        if parts:
-            return "{" + ", ".join(parts) + "}"
-    return None
-
-
-def _member_literal_to_cpp(lit: dict) -> Optional[str]:
-    """One member-initializer literal, rendered by the shared authority.
-
-    The literal text is the raw SOURCE spelling (``0.0_sp``, ``"abcd"``), so
-    it is handed to ``literal_to_cpp`` unchanged: that function owns
-    stripping the KIND suffix and quoting CHARACTER/LOGICAL text.
-    """
-    return literal_to_cpp(lit.get("lit_type", ""), lit.get("value"))

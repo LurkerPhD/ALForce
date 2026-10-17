@@ -180,6 +180,21 @@ template<typename T, int N = 1> struct arr;
 // machinery below; named here because arr's fused assignment needs it).
 template<int R> struct _sec_odo;
 
+// How many elements a section subscript denotes: the ONE rule for every
+// section spelling in this header (`_sec_scan`, `_row_section`,
+// `_col_section`, `raw_array_slice` all read it).  A subscript is EMPTY when
+// the bounds run against the stride — `a(1:0)` (ascending, lo > hi) and
+// `a(1:9:-2)` (descending, lo < hi) are both legal Fortran denoting ZERO
+// elements — and the count is never negative: a negative extent reached
+// `arr`'s constructor as `vector::resize((size_t)-8)` and aborted with
+// `std::length_error` (gap_dg_shape_4, `SHAPE(a(1:1,10:1:1))` must be (1,0)).
+// step == 0 is illegal Fortran but must not divide by zero.
+inline int section_count(int lo, int hi, int st) {
+    if (st == 0) return 0;
+    if (st > 0) return lo > hi ? 0 : (hi - lo) / st + 1;
+    return lo < hi ? 0 : (lo - hi) / (-st) + 1;
+}
+
 // ``arr OP (section OPscalar k)`` — the whole array on the left, a lazy
 // section expression on the right.  Held so ONE assignment walks the
 // destination once, applying the operation in place; the alternative is
@@ -2090,7 +2105,7 @@ struct arr {
     // disagree about where the section starts or how long it is.
     slice_proxy _slice_proxy_of(int s, int e, int st = 1) {
         int idx = s - _lb[0];
-        int cnt = (e - s) / st + 1;
+        int cnt = section_count(s, e, st);
         if (_is_view()) return {_view_ptr + idx, cnt, st};
         return {_data.data() + idx, cnt, st};
     }
@@ -2170,7 +2185,7 @@ struct arr {
         for (int d = 0; d < D; ++d) {
             _bound_of(rarr[d], d, starts[d], ends[d]);
             steps[d] = rarr[d].step;
-            cnts[d] = (ends[d] - starts[d]) / steps[d] + 1;
+            cnts[d] = section_count(starts[d], ends[d], steps[d]);
             total *= cnts[d];
         }
         if (_slice_contiguous(D, starts, ends, steps, _dims, _lb)) {
@@ -2336,13 +2351,13 @@ struct arr {
         T* base = _is_view() ? _view_ptr : _data.data();
         return range_proxy(
             base + (i - _lb[0]) + (lo - _lb[1]) * _dims[0],
-            _dims[0] * st, (hi - lo) / st + 1);
+            _dims[0] * st, section_count(lo, hi, st));
     }
     range_proxy _col_section(int j, int lo, int hi, int st) {
         T* base = _is_view() ? _view_ptr : _data.data();
         return range_proxy(
             base + (j - _lb[1]) * _dims[0] + (lo - _lb[0]),
-            st, (hi - lo) / st + 1);
+            st, section_count(lo, hi, st));
     }
     template<int M = N, std::enable_if_t<M == 2, int> = 0>
     range_proxy row(int i, range r) {
@@ -3459,14 +3474,8 @@ inline arr<T, 1> raw_array_slice(T* base, int lo, int hi, int step = 1,
     // caller's storage).  ``step`` is a runtime int, so the walk bound is a
     // per-iteration ternary — the compiler hoists the loop-invariant sign.
     if (step == 0) return arr<T, 1>(0);    // degenerate stride — no elements
-    int cnt;
-    if (step > 0) {
-        if (lo > hi) return arr<T, 1>(0);  // ascending, empty — legal Fortran
-        cnt = (hi - lo) / step + 1;
-    } else {
-        if (lo < hi) return arr<T, 1>(0);  // descending, empty — legal Fortran
-        cnt = (lo - hi) / (-step) + 1;
-    }
+    const int cnt = section_count(lo, hi, step);
+    if (cnt == 0) return arr<T, 1>(0);     // wrong-direction section — empty
     if (step == 1) {
         return arr<T, 1>(base + (lo - lb), std::array<int, 1>{cnt});
     }
@@ -4049,6 +4058,36 @@ public:
     }
     T& flat_elem(int i) const { return _p[_flat(i)]; }
 
+    // ── The SECTION's own rank and extents ────────────────────────────
+    // A section is itself an array (F2018 9.5.3.2), and its rank is the
+    // number of SUBSCRIPTED dimensions: a scalar subscript drops its
+    // dimension, a triplet or vector subscript keeps it.  ``R`` above is the
+    // PARENT's rank and is not the answer — ``a(3, 1:5)`` is rank one.
+    //
+    // The distinction is already recorded by the scan that built this object:
+    // a scalar subscript is stored with step 0 and count 1 (``_sec_scan``),
+    // while a kept dimension has the stride of the parent's storage.  That is
+    // what makes the stride, not the count, the thing to ask.
+    //
+    // SHAPE / LBOUND / UBOUND report these two facts about a section, which
+    // is why they are stated here rather than re-derived by each caller: a
+    // caller holding only ``extent(d)`` would have to guess which of the
+    // parent's dimensions the section kept.
+    int section_rank() const {
+        int n = 0;
+        for (int d = 0; d < R; ++d) if (_step[d] != 0) ++n;
+        return n;
+    }
+    // The k-th (1-based) KEPT dimension's extent — the section's own SHAPE
+    // element.  Out of range answers 0, which is also what a kept dimension
+    // whose range is empty answers (the standard's zero extent, not a
+    // negative one).
+    int section_extent(int k) const {
+        for (int d = 0; d < R; ++d)
+            if (_step[d] != 0 && --k == 0) return _cnt[d];
+        return 0;
+    }
+
     // ── Lazy-expression protocol ──────────────────────────────────────
     // What the lazy nodes above call, and what a fused operator= walks.
     // ``_read(o)`` takes a FLAT storage offset — the thing an odometer
@@ -4518,7 +4557,7 @@ inline void _sec_scan(const Shape& shape, int* off, int* step, int* cnt,
     }
     off[d] = (lo - lb) * fs;
     step[d] = st * fs;
-    cnt[d] = (hi - lo) / st + 1;
+    cnt[d] = section_count(lo, hi, st);
     _sec_scan<R>(shape, off, step, cnt, ext, an...);
 }
 

@@ -205,10 +205,33 @@ def character_constant_value(expr: Optional[HirExpr],
     if isinstance(expr, HirFunctionCall):
         from src.intrinsics import CHARACTER_RESULT_INTRINSICS
         name = (expr.name or "").upper()
+        # ``REPEAT(string, ncopies)`` (F2018 16.9.163) is the one member of
+        # this family whose result states BOTH its characters and their count
+        # as constants over its arguments: the value is ``ncopies`` copies of
+        # ``string``.  It is what the LEN of a ``CHARACTER(LEN=*), PARAMETER``
+        # most often is in practice (``character(len=*), parameter :: q =
+        # repeat('a', n*n)``), and answering it here is what keeps the LEN and
+        # the value on ONE authority: the length of such a constant is its
+        # value's length (F2018 7.4.4.2), so a length this fold cannot state
+        # silently declares a zero-length constant (measured: ``fstring<0> q =
+        # f2c::repeat("a", 9)``, whose assignment truncates to nothing).
+        # Both halves are the sub-folds the rest of this function already
+        # uses — the string through this CHARACTER channel, the count through
+        # the INTEGER one — so a named constant in either position resolves.
+        if name == "REPEAT":
+            if gs is None or len(expr.args) != 2:
+                return None
+            text = character_constant_value(
+                getattr(expr.args[0], "expr", None), gs, set(seen), renames)
+            count = eval_kind_constant(
+                getattr(expr.args[1], "expr", None), gs, set(seen), renames)
+            if text is None or count is None or count < 0:
+                return None
+            return text * count
         # Only the family whose LEN the standard fixes as a COMPILE-TIME
         # constant (an INTEGER entry: CHAR/ACHAR → 1) is a CHARACTER literal
-        # here.  A ``None`` entry (TRIM/ADJUSTL/REPEAT) states its length as
-        # an expression over its arguments, which this fold does not model;
+        # here.  A ``None`` entry (TRIM/ADJUSTL) states its length as an
+        # expression over its arguments, which this fold does not model;
         # answering it would need that rule, not a guess.
         if CHARACTER_RESULT_INTRINSICS.get(name) != 1 or not expr.args:
             return None
@@ -281,8 +304,18 @@ def eval_kind_constant(expr: Optional[HirExpr],
             return None
         return -v if expr.op == "-" else v
     if isinstance(expr, HirBinaryOp):
-        left = eval_kind_constant(expr.left, gs, seen, renames)
-        right = eval_kind_constant(expr.right, gs, seen, renames)
+        # Each operand gets its OWN copy of the resolution path: the two are
+        # SIBLINGS, not a chain, so a constant named by both is two
+        # references, not a cycle.  This is the same rule the CHARACTER
+        # channel's ``//`` branch states below, and it is what makes the
+        # ordinary specification expression ``X*X`` fold (``character(len=*),
+        # parameter :: q = repeat('a', n*n)``).  Shared, the ``seen`` guard
+        # added by the left operand made the right one look circular and the
+        # whole expression unstateable.  A genuine cycle is still caught:
+        # ``a = a*1`` records ``a`` in the set its own initializer's operands
+        # inherit, so the nested reference answers None as before.
+        left = eval_kind_constant(expr.left, gs, set(seen), renames)
+        right = eval_kind_constant(expr.right, gs, set(seen), renames)
         if left is None or right is None:
             return None
         if expr.op == "+":

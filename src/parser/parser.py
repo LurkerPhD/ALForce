@@ -796,8 +796,8 @@ class FortranParser(_ExprMixin):
 
             keyword = tok.value.upper()
 
-            # Handle ELEMENTAL/PURE/RECURSIVE prefixes at top level
-            if keyword in ("ELEMENTAL", "PURE", "RECURSIVE"):
+            # Handle ELEMENTAL/PURE/RECURSIVE/IMPURE prefixes at top level
+            if keyword in ("ELEMENTAL", "PURE", "RECURSIVE", "IMPURE"):
                 self._parse_prefix_unit(units)
                 self._flush_directives(units)
                 continue
@@ -1093,18 +1093,25 @@ class FortranParser(_ExprMixin):
     # ── Program units ──────────────────────────────────────────
 
     def _skip_func_prefixes(self) -> Tuple[bool, bool]:
-        """Consume ELEMENTAL, PURE, RECURSIVE prefixes before FUNCTION/SUBROUTINE.
-        Returns (is_elemental, is_pure).  RECURSIVE is consumed (the keyword
-        must be skipped) but its flag is inert — it drives no codegen.
+        """Consume ELEMENTAL, PURE, RECURSIVE, IMPURE prefixes before
+        FUNCTION/SUBROUTINE.
+        Returns (is_elemental, is_pure).  RECURSIVE and IMPURE are consumed
+        (the keyword must be skipped) but their flags are inert — neither
+        drives codegen.  IMPURE is only ever a prefix (F2018 R1527: ``prefix
+        [prefix]`` with IMPURE mutually exclusive with PURE), so it is
+        consumed and dropped; leaving it unconsumed made a CONTAINS child's
+        whole header line be skipped, and its body became a second implied
+        program (V005 duplicate ``implied_program``,
+        gfortran.dg/finalize_55.f90's ``impure elemental function elem``).
         """
         is_elemental = False
         is_pure = False
-        while self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() in ("ELEMENTAL", "PURE", "RECURSIVE"):
+        while self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() in ("ELEMENTAL", "PURE", "RECURSIVE", "IMPURE"):
             kw = self.peek().value.upper()
             if kw == "ELEMENTAL":
                 is_elemental = True
                 self.advance()
-            elif kw == "RECURSIVE":
+            elif kw in ("RECURSIVE", "IMPURE"):
                 self.advance()
             else:  # PURE
                 is_pure = True
@@ -1321,9 +1328,19 @@ class FortranParser(_ExprMixin):
         self.advance()  # FUNCTION
 
         # Handle type prefix: INTEGER FUNCTION, REAL FUNCTION, etc.
+        #
+        # A token spelled like a type keyword is the RETURN TYPE only when a
+        # function NAME follows it.  ``FUNCTION INTEGER F(x)`` is typed;
+        # ``FUNCTION DOUBLE (x)`` names the function ``double`` — the token
+        # IS the identifier, spelled the same way.  Deciding by the spelling
+        # alone ate the name and the unit was emitted nameless, which the HIR
+        # bridge refuses (H001) — gfortran.dg/char_result_3.f90's
+        # ``pure elemental function double (x)``, and the same shape in
+        # char_result_1/2/4.
         return_type = ""
         if self.peek().value.upper() in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION",
-                                          "COMPLEX", "LOGICAL", "CHARACTER", "BYTE"):
+                                          "COMPLEX", "LOGICAL", "CHARACTER", "BYTE") \
+                and self._type_keyword_is_prefix():
             return_type = self._normalize_double_type(self.advance().value.upper())
 
         name, params, result_name = self._parse_function_name_params()
@@ -1410,6 +1427,44 @@ class FortranParser(_ExprMixin):
             if self.match(TokenKind.DELIMITER, ")"):
                 self.advance()
         return return_kind, return_length
+
+    def _type_keyword_is_prefix(self) -> bool:
+        """Is the type keyword at the cursor a return TYPE, not the NAME?
+
+        The cursor is on the keyword.  Its optional type-spec suffix
+        (``*n`` for INTEGER*4, or a parenthesized ``(kind=N)`` / ``(N)``) is
+        skipped, and the token after it decides: an identifier or keyword is
+        the function NAME, so the leading keyword was the return type; a
+        ``(`` is the dummy list of a function NAMED after the type keyword
+        (``FUNCTION DOUBLE (x)``), so it was not.
+
+        The cursor is left where it was: the caller consumes the keyword
+        itself.  This is the same question ``_at_derived_type_def`` asks of
+        the token after ``TYPE``, and the same one
+        ``_parse_typed_function_header`` answers by finding a later FUNCTION
+        on the line.
+        """
+        save = self.pos
+        self.advance()  # the type keyword
+        if self.match(TokenKind.OPERATOR, "*"):
+            self.advance()
+            if self.peek().kind == TokenKind.INTEGER_LIT:
+                self.advance()
+        elif self.match(TokenKind.DELIMITER, "("):
+            depth = 0
+            while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
+                if self.match(TokenKind.DELIMITER, "("):
+                    depth += 1
+                elif self.match(TokenKind.DELIMITER, ")"):
+                    depth -= 1
+                    self.advance()
+                    if depth <= 0:
+                        break
+                    continue
+                self.advance()
+        nxt = self.peek()
+        self.pos = save
+        return nxt.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
 
     def _parse_function_header(self) -> tuple:
         """Parse ``FUNCTION name(params) [RESULT(name)]`` after a type prefix."""
@@ -2247,12 +2302,31 @@ class FortranParser(_ExprMixin):
                     self.advance()
                 self.skip_to_eol()
                 continue
-            # MODULE PROCEDURE name[, name]...
-            if (self.match(TokenKind.KEYWORD, "MODULE") and
-                self.pos + 1 < len(self.tokens) and
-                self.tokens[self.pos + 1].kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and
-                self.tokens[self.pos + 1].value.upper() == "PROCEDURE"):
-                self.advance()  # MODULE
+            # [MODULE] PROCEDURE [::] name[, name]...
+            #
+            # F2018 R1511 spells the procedure-stmt of an interface block with
+            # MODULE OPTIONAL: ``PROCEDURE check_r4`` is the same statement as
+            # ``MODULE PROCEDURE check_r4``.  Only the MODULE spelling was
+            # recognized, so a generic block written without it collected NO
+            # specifics — the block parsed as an InterfaceBlock with an empty
+            # ``procedures`` list, ``interface_map`` therefore never learned
+            # the generic ('type_decl_pass' registers a name only when it has
+            # specifics), and the call site kept the generic's own name and
+            # emitted `check_`, a symbol nothing defines (gcc-15 gfortran.dg /
+            # bessel_1.f90, erfc_scaled_1.f90, hypot_1.f90,
+            # complex_intrinsic_5.f90).
+            _bare_proc = (self.peek().kind == TokenKind.KEYWORD
+                          and self.peek().value.upper() == "PROCEDURE"
+                          and self.pos + 1 < len(self.tokens)
+                          and (self.tokens[self.pos + 1].kind == TokenKind.IDENTIFIER
+                               or self.tokens[self.pos + 1].value == ":"))
+            if ((self.match(TokenKind.KEYWORD, "MODULE") and
+                 self.pos + 1 < len(self.tokens) and
+                 self.tokens[self.pos + 1].kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and
+                 self.tokens[self.pos + 1].value.upper() == "PROCEDURE")
+                    or _bare_proc):
+                if not _bare_proc:
+                    self.advance()  # MODULE
                 self.advance()  # PROCEDURE
                 # R1509 makes the `::` separator OPTIONAL.  It is lexed as
                 # two ':' delimiter tokens, and without skipping it the name
@@ -6823,11 +6897,15 @@ class FortranParser(_ExprMixin):
         in the for-init so C++ name lookup shadows the outer variable).
 
         What is genuinely different from a counted DO is the header and the
-        trailing locality-specs, which is all this method parses.  Forms whose
-        semantics are *not* those of the plain sequential loop — a mask, more
-        than one concurrent-control, LOCAL/LOCAL_INIT locality — are refused
-        with an E012 diagnostic rather than lowered into a loop that runs but
-        computes something else (AGENTS.md invariant 8).
+        trailing locality-specs, which is all this method parses.  A header
+        with several concurrent-controls becomes a NEST of ``DoLoop``s in the
+        order written and a mask-expr becomes a guard on the innermost body
+        (see the comment on the control list below); both describe the same
+        iteration space the counted nest does.  Forms whose semantics are
+        *not* those of that nest — an inline integer-type-spec, LOCAL/
+        LOCAL_INIT locality — are still refused with an E012 diagnostic
+        rather than lowered into a loop that runs but computes something
+        else (AGENTS.md invariant 8).
         """
         concurrent_tok = self.advance()  # CONCURRENT
         self.expect(TokenKind.DELIMITER, "(")
@@ -6842,38 +6920,85 @@ class FortranParser(_ExprMixin):
                 concurrent_tok, "header: an integer-type-spec declares the "
                                 "index inline")
 
-        # The single-control form of the concurrent-control list:
+        # The concurrent-control-list: one or more
         #   index-name = concurrent-limit : concurrent-limit [ : concurrent-step]
         # A keyword token is accepted as the index name for the same reason
         # parse_do accepts one as the do-variable: "TYPE" and friends lex as
         # keywords but are legal names.
-        if self.peek().kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-            self._reject_do_concurrent(
-                concurrent_tok,
-                f"header: expected an index name, got '{self.peek().value}'")
-        var_name = self.advance().value
-        self.expect(TokenKind.OPERATOR, "=")
-        start = self.parse_expression()
-        self.expect(TokenKind.DELIMITER, ":")
-        end = self.parse_expression()
-        step = None
-        if self.match(TokenKind.DELIMITER, ":"):
+        #
+        # F2018 R1125 lets the list hold several controls, and R1124 lets a
+        # scalar-logical mask-expr follow the list.  Both describe the SAME
+        # iteration space as the nest of counted loops they spell out — the
+        # controls are the do-variables of that nest, in the order written
+        # (R1125's "concurrent-control ... concurrent-control" reads left to
+        # right as outer to inner, which is what gfortran's own serial
+        # lowering produces), and the mask selects which iterations of that
+        # space execute.  Iteration order is unobservable by construction
+        # (11.1.7.5), index order is one legal order, so the nest is the
+        # lowering; the mask becomes a guard on the innermost body.
+        controls: list = []
+        mask = None
+        while True:
+            if self._concurrent_control_ahead():
+                var_name = self.advance().value
+                self.expect(TokenKind.OPERATOR, "=")
+                start = self.parse_expression()
+                self.expect(TokenKind.DELIMITER, ":")
+                end = self.parse_expression()
+                step = None
+                if self.match(TokenKind.DELIMITER, ":"):
+                    self.advance()
+                    step = self.parse_expression()
+                controls.append((var_name, start, end, step))
+            elif controls:
+                # R1124: the mask-expr is the last item and only ever
+                # follows a control, so reaching it here means the header
+                # was well-formed up to now.
+                mask = self.parse_expression()
+            else:
+                self._reject_do_concurrent(
+                    concurrent_tok,
+                    f"header: expected an index name, got "
+                    f"'{self.peek().value}'")
+            if not self.match(TokenKind.DELIMITER, ","):
+                break
             self.advance()
-            step = self.parse_expression()
-
-        if self.match(TokenKind.DELIMITER, ","):
-            self._reject_do_concurrent(
-                concurrent_tok,
-                "header: more than one concurrent-control, or a mask "
-                "expression")
         self.expect(TokenKind.DELIMITER, ")")
 
         self._parse_do_concurrent_locality_specs()
 
-        loop = DoLoop(var_name=var_name, start=start, end=end, step=step,
-                      label=label)
-        self._parse_do_body(loop.body, label)
-        return loop
+        body: list = []
+        self._parse_do_body(body, label)
+        # The mask is a predicate on the whole iteration: an iteration whose
+        # mask is false does not execute the body, and in the nest that means
+        # the innermost loop skips it.  Guarding the innermost body with the
+        # mask itself (rather than negating it into a `cycle`) keeps CYCLE
+        # inside the body pointing at the loop the source's own `end do`
+        # closes.
+        if mask is not None:
+            body = [IfBlock(condition=mask, then_body=body)]
+        # Innermost first, then wrap outward: the label of a labeled DO
+        # terminates the loop the source's END DO belongs to, which is the
+        # innermost one.
+        for idx in range(len(controls) - 1, -1, -1):
+            var_name, start, end, step = controls[idx]
+            body = [DoLoop(var_name=var_name, start=start, end=end, step=step,
+                           label=label if idx == len(controls) - 1 else 0,
+                           body=body)]
+        return body[0]
+
+    def _concurrent_control_ahead(self) -> bool:
+        """Is the cursor on ``index-name =`` (a concurrent-control)?
+
+        A concurrent-control begins with a name and an ``=``; the mask-expr
+        that may follow can also begin with a name (``do concurrent (i=1:n,
+        flag)``) but never with ``name =`` — ``=`` is assignment, which is
+        not an expression.  So the two are separated by the lookahead alone.
+        """
+        if self.peek().kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            return False
+        return (self._peek_next_kind() == TokenKind.OPERATOR
+                and self._peek_next_value() == "=")
 
     def _parse_do_concurrent_locality_specs(self) -> None:
         """Consume the optional locality-spec-list following the header.
@@ -7727,17 +7852,33 @@ class FortranParser(_ExprMixin):
         argument (``Expected ')', got ','``).
         """
         if self.match(TokenKind.DELIMITER, "("):
+            inner_pos = self.pos  # position of this item's own '('
             inner = self._try_parse_implied_do()
             if inner is not None:
                 return inner
-            self.pos = saved_pos  # not implied-DO, restore
+            # Not a nested implied-DO, so the group is an ordinary
+            # parenthesized ac-value: a complex literal ``(re, im)``, or a
+            # group the surrounding expression continues, e.g. ``(a+b)*c``.
+            # Returning None here aborted the WHOLE implied-do attempt, so
+            # ``[((i+1)*2, i=1,3)]`` was then retried as a parenthesised
+            # expression and the control comma was read as a stray argument
+            # ("Expected ')'") — dropping the unit.  Fall back to the general
+            # expression, exactly as ``_parse_expression_list`` does for a
+            # '(' -led element at its own level.
+            self.pos = inner_pos
+            expr = self.parse_expression()
+            if expr is not None:
+                return expr
+            self.pos = saved_pos
             return None
         tok = self.peek()
-        if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD,
-                        TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                        TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT) \
-                or (tok.kind == TokenKind.DELIMITER and tok.value in ("[", "(/")):
-            return self.parse_expression()
+        # An ac-value is an ``expr``, so a body item starts wherever an
+        # EXPRESSION can start — not at an enumerated list of token kinds.
+        # ``.TRUE.``/``.FALSE.`` lex as OPERATOR tokens, so enumerating the
+        # kinds made ``(/ (.TRUE., i=1, n) /)`` (mapping_1) an unparseable body
+        # item: the implied-do attempt aborted, the list was re-read as
+        # parenthesized expressions and the control comma raised "Expected
+        # ')'", dropping the enclosing unit.
         if self.match(TokenKind.OPERATOR, "-"):
             minus_pos = self.pos  # position of '-'
             self.advance()
@@ -7753,6 +7894,18 @@ class FortranParser(_ExprMixin):
             # -(A(J)+1)): rewind to '-' and parse the full prefix-unary
             # expression, which the expression parser handles natively.
             self.pos = minus_pos
+            expr = self.parse_expression()
+            if expr is not None:
+                return expr
+            self.pos = saved_pos
+            return None
+        if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD,
+                        TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                        TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT,
+                        TokenKind.HOLLERITH, TokenKind.HEX_LIT,
+                        TokenKind.OCTAL_LIT, TokenKind.BINARY_LIT) \
+                or tok.kind == TokenKind.OPERATOR \
+                or (tok.kind == TokenKind.DELIMITER and tok.value in ("[", "(/")):
             expr = self.parse_expression()
             if expr is not None:
                 return expr

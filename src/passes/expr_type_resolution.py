@@ -595,22 +595,33 @@ class ExprTypeResolutionPass(Pass):
         if node.indices or node.via_pointer:
             return                     # element selection, or through a descriptor
         target = node.target
-        if not isinstance(target, (HirVariable, HirMemberAccess)):
-            return
-        # The base must denote the whole ARRAY.  A target carrying its own
-        # subscripts denotes an ELEMENT (``o.items(1)``), and while its
-        # member type still reads as the array, ``o.items(1)%value`` is an
-        # ordinary member access on one element — treating it as a part
-        # reference wrapped a scalar in a view that expects an array base
-        # (measured: ``part_ref(o.items(1), ...)`` on an ``inner&``, which
-        # broke a previously-green derived-type test).
-        if isinstance(target, HirMemberAccess) and target.indices:
+        if isinstance(target, HirSubstringRef):
+            # ``a(:)%c`` — a whole-array SECTION denotes the array itself
+            # (F2018 9.7.2 applies to the base object, whatever its spelling),
+            # so the member of its element is a whole-array part reference
+            # exactly like ``a%c``.  A section off a member chain
+            # (``o%items(1:3)%c``) or a base carrying subscripts selects
+            # elements first and is not one.
+            if target.target is not None or target.indices:
+                return
+        elif isinstance(target, (HirVariable, HirMemberAccess)):
+            # The base must denote the whole ARRAY.  A target carrying its own
+            # subscripts denotes an ELEMENT (``o.items(1)``), and while its
+            # member type still reads as the array, ``o.items(1)%value`` is an
+            # ordinary member access on one element — treating it as a part
+            # reference wrapped a scalar in a view that expects an array base
+            # (measured: ``part_ref(o.items(1), ...)`` on an ``inner&``, which
+            # broke a previously-green derived-type test).
+            if isinstance(target, HirMemberAccess) and target.indices:
+                return
+        else:
             return
         struct_name = self._resolve_struct_name(target)
         if struct_name is None:
             return
-        t = (self._symbol_type(target.name) if isinstance(target, HirVariable)
-             else self._member_type(target))
+        t = (self._member_type(target)
+             if isinstance(target, HirMemberAccess)
+             else self._symbol_type(target.name))
         t = _descriptor_element_type(t)
         if not isinstance(t, CppArrayType) or t.is_c_array:
             return
@@ -1695,6 +1706,18 @@ class ExprTypeResolutionPass(Pass):
         if isinstance(target, HirSubstringRef):
             # ``o%items(1:3)%value`` — the slice resolves to a member of the
             # target's struct; the NEXT member's struct is the element type.
+            #
+            # A slice with NO member target is not a member chain at all: it
+            # is the array SECTION ``a(lo:hi)`` of a plain variable (ast_to_hir
+            # gives a 1-D slice one HirSubstringRef shape whether the base is a
+            # CHARACTER or an array), and its elements belong to that
+            # variable's own type.  Reading it as a member slice asked the
+            # struct table for a member NAMED after the variable and found
+            # nothing, so ``a(:)%c`` — a whole-section part reference — left
+            # the member untyped and the H008 gate rejected the unit
+            # (gap_dg_internal_pack_14's ``OutPart(1,:)%ID``).
+            if target.target is None and not target.indices:
+                return _struct_of(self._symbol_type(target.name))
             return _struct_of(self._member_slice_type(target))
         if isinstance(target, HirFunctionCall):
             # ``eig_params(1)%crit`` — the array element is modeled as a call

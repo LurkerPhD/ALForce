@@ -178,10 +178,35 @@ class _ExprMixin(_ExprHost):
                     break
                 continue
 
-            if not (self.match(TokenKind.DELIMITER, "%")
-                    or self.match(TokenKind.DELIMITER, ".")):
+            if self.match(TokenKind.DELIMITER, "%") \
+                    or self.match(TokenKind.DELIMITER, "."):
+                left = self._parse_member_suffix(left)
+                continue
+
+            # A ``(lo:hi)`` suffix makes a completed primary a SUBSTRING
+            # reference: F2018 R908/R909 make the parent-string a
+            # scalar-variable-name, an array-element, a
+            # scalar-structure-component (a ``%`` chain), an array section or a
+            # scalar-character-LITERAL-constant.  The suffix is therefore a
+            # postfix of ANY primary, and this loop is the one point every
+            # primary reaches.  ``_parse_paren_call_or_ref`` already applies it
+            # to its own call / ``A(:)`` / single-subscript exits, so
+            # re-applying it there is a no-op; the exits missing it (a literal,
+            # a ``%`` member chain, and the section forms whose lower bound is
+            # an EXPRESSION, e.g. ``a(1:2)(2:4)``) used to return the bare
+            # primary and leave ``(lo:hi)`` to the enclosing parser.  That
+            # raised "Expected ')'" and the ENCLOSING UNIT was dropped whole —
+            # every name in it then fell back to IMPLICIT typing (measured on
+            # gfortran.dg's actual_array_substr_1 / actual_array_subref /
+            # string_array_constructor_4, where a ``character(len=…) :: a(4)``
+            # arrived as scalar REAL and the downstream error named an innocent
+            # construct).  The attach must stay INSIDE this loop: a substring is
+            # itself an operand, so ``e(1:1)(1:1) == x`` still owes the ``==``
+            # to the operator loop above.
+            sub = self._maybe_substring_suffix(left)
+            if sub is left:
                 break
-            left = self._parse_member_suffix(left)
+            left = sub
 
         return left
 
@@ -476,7 +501,17 @@ class _ExprMixin(_ExprHost):
                     indices.append(dim_lo if dim_lo is not None
                                    else Literal(value=1, lit_type="INTEGER"))
             self.expect(TokenKind.DELIMITER, ")")
-            return ArrayRef(name=name, indices=indices)
+            # A section reference is a string-valued PARENT like any other, so
+            # a following ``(lo:hi)`` is its SUBSTRING suffix — the same rule
+            # the two exits below apply (``a(1)(2:3)``, ``f(x)(1:2)``).  This
+            # exit used to return the bare ArrayRef, so ``a(:)(m:m+5)`` left
+            # the ``(m:m+5)`` to the enclosing expression parser, which failed
+            # with "Expected ')'": the whole unit was then dropped and every
+            # name in it fell back to IMPLICIT typing — measured on
+            # gfortran.dg's actual_array_substr_2, whose
+            # ``character(len=12) :: a(2)`` arrived as a scalar REAL.
+            return self._maybe_substring_suffix(
+                ArrayRef(name=name, indices=indices))
         keyword_args: list = []
         first = self._parse_actual_arg(keyword_args)
         if first is None:
@@ -521,34 +556,27 @@ class _ExprMixin(_ExprHost):
     def _parse_slash_array_constructor(self) -> ArrayConstructor:
         """Parse an old-style ``(/ values /)`` array constructor."""
         self.advance()  # consume (/
-        values = []
-        while not (self.peek().kind == TokenKind.DELIMITER
-                   and self.peek().value == "/)"):
-            if self.match(TokenKind.DELIMITER, ","):
-                self.advance()
-                continue
-            if self.peek().kind == TokenKind.DELIMITER \
-                    and self.peek().value == "(":
-                ido = self._try_parse_implied_do()
-                if ido is not None:
-                    values.append(ido)
-                else:
-                    self.advance()
-                    expr = self.parse_expression()
-                    self.expect(TokenKind.DELIMITER, ")")
-                    if expr is not None:
-                        values.append(expr)
-            else:
-                expr = self.parse_expression()
-                if expr is not None:
-                    values.append(expr)
-                else:
-                    break
-            if self.match(TokenKind.DELIMITER, ","):
-                self.advance()
+        # ``(/ ... /)`` and ``[ ... ]`` are the two spellings of ONE
+        # production (F2018 R769), so both open with the same optional
+        # ``type-spec ::`` of R770 — ``(/ real :: data60 /)`` is exactly as
+        # legal as ``[real :: data60]``, and this spelling is what the
+        # gfortran.dg MAXLOC/MINLOC-with-DIM fixtures use.  Sharing the
+        # scanner keeps the two spellings parsing one ac-spec, not two.
+        type_spec = self._try_array_constructor_type_spec()
+        # The value list is built by the SAME routine the ``[ ... ]`` spelling
+        # uses.  Both spellings are one production (F2018 R769), and
+        # ``_parse_expression_list(implied_do=True)`` is the only one that
+        # knows an ac-value is ``expr`` OR ``ac-implied-do``.  The hand-rolled
+        # loop that used to sit here consumed the '(' of a parenthesized
+        # ac-value itself and then parsed a SINGLE expression, so the two
+        # shapes that group spans more than one token both died with
+        # "Expected ')'" on the group's own comma — a complex literal
+        # ``(/ (1.0,2.0) /)`` and a group the expression continues,
+        # ``(/ (a+b)*c /)``.  Each of those dropped the ENCLOSING UNIT.
+        values = self._parse_expression_list(implied_do=True)
         if self.match(TokenKind.DELIMITER, "/)"):
             self.advance()
-        return ArrayConstructor(values=values)
+        return ArrayConstructor(values=values, type_spec=type_spec)
 
     def _logical_literal(self, spelling: str) -> Literal:
         """Build the Literal for a ``.TRUE.`` / ``.FALSE.`` token.

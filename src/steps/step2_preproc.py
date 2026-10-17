@@ -70,8 +70,15 @@ def _is_fixed_format(filepath: str) -> bool:
         # positives.  Extract the leading alphabetic stem from the
         # first token so that e.g. ``complex(kind=8),`` is recognised
         # as the keyword COMPLEX rather than as a comment marker.
+        #
+        # CLASS is the tenth such keyword: a free-format ``.f90`` may open a
+        # statement with it in column 1 (``class(t), allocatable :: a``),
+        # and reading that line as a fixed-format comment truncated the file
+        # at the construct — the module before it was re-lexed as an implied
+        # program's declarations and the conversion died on a variable of
+        # base ``TYPE`` (gfortran.dg/class_35.f90).
         _FORT_C_KEYWORDS = {'CONTAINS', 'CALL', 'COMMON', 'COMPLEX', 'CHARACTER',
-                            'CYCLE', 'CLOSE', 'CONTINUE', 'CASE'}
+                            'CLASS', 'CYCLE', 'CLOSE', 'CONTINUE', 'CASE'}
         _FORT_C_CONSTRUCTS = {'DO', 'IF', 'SELECT', 'WHERE', 'FORALL',
                               'INTERFACE', 'BLOCK', 'ASSOCIATE', 'TYPE'}
         try:

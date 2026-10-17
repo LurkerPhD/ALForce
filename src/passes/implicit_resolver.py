@@ -522,12 +522,27 @@ class ImplicitResolverPass(Pass):
         ``length_expr``/``kind_name`` are therefore deliberately NOT walked;
         ``length_inquiry`` (``LEN(X)``) keeps its own arm because ``X`` IS a
         variable reference.
+
+        A declared entity's INITIALIZER is likewise a reference position —
+        it is not part of the type-spec — and is walked for the same reason
+        ``HirAssignment.value`` is: ``REAL :: A(2) = (/ (i, i = 1, 2) /)``
+        spells ``i`` nowhere else, and an implied-DO control variable is a
+        variable of the scoping unit (F2018 7.4.4.1.6), implicitly typed
+        when not declared.  Leaving it unwalked made the name resolve to no
+        symbol at all (H007) and the whole unit produced no .cpp
+        (gfortran.dg/array_constructor_16.f90:
+        ``INTEGER, PARAMETER :: jmin(1:10) = (/ (i, i = 1, 10) /)``).
         """
         for _attr in ('length_inquiry',):
             _e = getattr(stmt, _attr, None)
             if _e is not None:
                 ImplicitResolverPass._collect_from_expr(
                     _e, result, func_names, first_locs, stmt)
+        for _sym in (getattr(stmt, 'variables', None) or []):
+            _init = getattr(_sym, 'init_value', None)
+            if _init is not None:
+                ImplicitResolverPass._collect_from_expr(
+                    _init, result, func_names, first_locs, stmt)
 
     @staticmethod
     def _collect_stmt_leaf_refs(stmt: HirStmt, result: Set[str],

@@ -30,8 +30,8 @@ from src.cpp_ir.nodes import (CppTranslationUnit, CppExternBlock,
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType, CppReferenceType, CppStringType,
     CppTemplateType, KIND_COMMON_REF, is_auto_cpp_type, is_void_cpp_type,
-    collect_named_type_names)
-from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation, CppMethodCall, contains_call, is_zero_init
+    collect_named_type_names, char_kind_of)
+from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation, CppMethodCall, contains_call, is_zero_init, CppExpression
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident, unique_suffix as _unique_suffix
 from src.symbol_table import ScopedSymbolTable, unit_scope_key
@@ -3131,7 +3131,17 @@ class LowerToCppIRPass(Pass):
         lambda (see ``_recursive_contains_names``); the caller owns that
         verdict and this method only carries it onto the emitted node.
         """
+        # The child's FORTRAN name (scope keys, result variable, the sibling
+        # call graph) and the C++ IDENTIFIER its lambda is declared under.
+        # Nothing is reserved in Fortran outside a type-spec (F2018 6.3.2),
+        # so ``function double(x)`` is legal and ``auto double = [&]...`` is
+        # not C++ — the identifier goes through the one escape authority
+        # (``AbiTarget.safe_ident``, AGENTS.md invariant 4).  The two are kept
+        # apart deliberately: every scope lookup must still use the Fortran
+        # name, and the call sites read the identifier from the ONE function
+        # that owns both halves (``expr_hir.contained_ident``).
         c_name = child_hu.name.lower()
+        c_ident = _safe_ident(c_name)
         from src.hir.nodes import HirUnitKind as _HirUnitKind
         is_child_func = child_hu.kind == _HirUnitKind.FUNCTION
         child_ret = child_hu.return_type if is_child_func else None
@@ -3189,11 +3199,70 @@ class LowerToCppIRPass(Pass):
         if _child_params_decl:
             child_body = list(_child_params_decl) + child_body
 
+        # ── The child's AUTOMATIC-length CHARACTER result ──
+        # ``CharLenResolutionPass`` marks a result whose length specifier is
+        # not a compile-time constant with the assumed-length marker (-1) on
+        # ``hu.return_type``, while it types the result SYMBOL as the
+        # runtime-length object (``f2c::fstring_dyn``).  For a TOP-LEVEL unit
+        # that marker selects the caller-buffer ABI
+        # (``unit_hir.is_assumed_char_return``) — gfortran's convention, kept.
+        # A CONTAINS child is a lambda called only from this translation unit,
+        # and an internal function result cannot be assumed-length at all
+        # (F2018 C418: ``*`` is allowed for dummies, named constants and
+        # EXTERNAL function results, while "internal function results and
+        # results of module procedures are not on this list, ergo, not
+        # permitted" — gfortran resolve.cc).  The marker here can therefore
+        # only mean "automatic length": a run-time value fixed once, at
+        # procedure entry.  That object already has a form in this compiler —
+        # the declaration lowerer's automatic-length local,
+        # ``f2c::fstring_dyn v; v.resize(<len-expr>);`` — so the result takes
+        # it, instead of rendering the marker itself (``f2c::fstring<-1>``,
+        # which is not an instantiable type).
+        child_auto_len: Optional[CppExpression] = None
+        if (is_child_func and not self._current_array_result_var
+                and isinstance(child_ret, CppStringType)
+                and not child_ret.deferred and child_ret.length <= 0):
+            # A function with no RESULT clause names its result after itself
+            # (F2018 15.6.2.2) — the same rule ArrayResultPass and
+            # ``_enter_child_context`` read to find the result symbol.
+            _result_name = self._current_result_name or c_name
+            _result_sym = ctx.global_symbols.get(_result_name)
+            _auto_type = CppStringType(length=0, deferred=True,
+                                       char_kind=char_kind_of(child_ret))
+            # The gate is the declaration lowerer's own predicate for an
+            # automatic-length local, so the two paths cannot disagree about
+            # which objects have a run-time length.  It excludes a dummy, an
+            # ALLOCATABLE and an F90 POINTER: a POINTER result is a different
+            # object (the association, not a value, is what returns), and
+            # typing it as an owning runtime-length string would answer
+            # wrongly instead of failing to build.
+            if _is_deferred_char_object(_auto_type, _result_sym):
+                from src.passes.char_len import CharLenPass as _CharLenPass
+                _spec = _CharLenPass._result_len_spec(
+                    child_hu, _result_name, ctx.global_symbols)
+                _len_expr = (lower_expr(_spec, self._build_lower_ctx())
+                             if _spec is not None else None)
+                # Degenerate fallback (the marker is set but no usable
+                # specifier was retained): a zero length keeps the object
+                # valid; it cannot be a silently wrong nonzero constant.
+                child_auto_len = (_len_expr if _len_expr is not None
+                                  else CppLiteral(value="0"))
+                child_ret = _auto_type
+
         # Add return variable declaration for functions
         if is_child_func and child_ret and not is_void_cpp_type(child_ret):
             ret_var = f"_ret_{c_name}_"
             child_body.insert(0, CppVarDecl(
                 name=ret_var, type=child_ret, init="{0}"))
+            if child_auto_len is not None:
+                # The runtime-length result's width is fixed ONCE, at entry —
+                # the same ``resize(<len-expr>)`` companion the declaration
+                # lowerer emits for an automatic-length local, and it must
+                # precede every use (a substr write pads/truncates to the
+                # current length, so the length has to be set first).
+                child_body.insert(1, CppExprStmt(expr_obj=CppMethodCall(
+                    target=CppVariableRef(name=ret_var), method="resize",
+                    args=[child_auto_len])))
 
         # -fno-automatic gives EVERY local object of a procedure static
         # storage, and a CONTAINS child is a procedure in its own right —
@@ -3206,15 +3275,23 @@ class LowerToCppIRPass(Pass):
         # DUMDRS(3) / DUMA(3) / DUMB(3).
         #
         # The save mark is already set on the child's symbols
-        # (save_param_pass recurses through HirUnit.contains), so this only
+        # (save_param_pass recurses through HirUnit.contains, and folds
+        # -fno-automatic into the same attribute there), so this only
         # applies it.  Both exclusions mirror the top-level rule exactly, and
         # for the same reasons: an AUTOMATIC array (non-constant extent) is
         # not SAVE'd by gfortran either, and a deferred-length CHARACTER
         # object needs the lbound normalisation the static path does not
         # emit.  Marking those static would deviate from the reference for a
         # gain gfortran itself does not take.
-        if flags_for_file(ctx, child_hu.file_id or '').fno_automatic:
-            self._mark_child_locals_static(child_hu, child_body, ctx)
+        #
+        # NOT gated on -fno-automatic: `is_save` is the authority, and it is
+        # already true for a child local the source SAVEd (`INTEGER, SAVE ::
+        # i = 0`, or an initializer, which implies SAVE) as well as for every
+        # local under -fno-automatic.  Reading the flag here re-decided what
+        # the symbol table already answers, and a SAVEd child local stayed an
+        # ordinary lambda local — reset on every call, where gfortran keeps
+        # the value (gap_dg_intrinsic_sign_2: `sign(bar(), -1)` must see 2).
+        self._mark_child_locals_static(child_hu, child_body, ctx)
 
         child_params = self._child_lambda_params(child_hu, ctx)        # A freshly built context: ``finalize_params`` reads it against the
         # CHILD unit that is current right now (``_enter_child_context``
@@ -3232,7 +3309,7 @@ class LowerToCppIRPass(Pass):
             child_body.append(CppReturn(value=""))
 
         lambda_node = CppLambda(
-            name=c_name,
+            name=c_ident,
             params=child_params,
             body=child_body,
             return_type=ret_type if not is_void_cpp_type(ret_type) else None,
@@ -3271,14 +3348,30 @@ class LowerToCppIRPass(Pass):
         use_imported |= set((ctx.external_module_use or {}).get(
             unit_key, {}).keys())
         gs = ctx.global_symbols
+        marked: Set[str] = set()
         for s in child_body:
             if not isinstance(s, CppVarDecl) or s.is_static:
                 continue
+            # The declaration carries the symbol's C++ name, which the
+            # symbol table may have escaped away from the Fortran name (a
+            # child local that collides with its host's is renamed, `i` →
+            # `i_`).  Look the symbol up on ITS authority — the cpp_name it
+            # already owns — not on the decl's spelling mapped back to a
+            # Fortran name it is no longer equal to.
             name = s.name.lower()
-            if name in param_names or name in use_imported:
-                continue
             sym = gs.get(name)
+            fname = name
+            if sym is None or (getattr(sym, 'cpp_name', '') or '').lower() != name:
+                for cand in gs.current_scope_keys():
+                    csym = gs.lookup_current(cand)
+                    if csym is not None and (getattr(csym, 'cpp_name', '')
+                                             or '').lower() == name:
+                        sym = csym
+                        fname = cand
+                        break
             if sym is None or not getattr(sym, 'is_save', False):
+                continue
+            if fname in param_names or fname in use_imported:
                 continue
             if sym.is_common or sym.is_external or sym.is_parameter:
                 continue
@@ -3288,6 +3381,27 @@ class LowerToCppIRPass(Pass):
                     and not _extent_is_constant(s.type.extents, ctx):
                 continue
             s.is_static = True
+            marked.add(name)
+        if not marked:
+            return
+        # The declaration now carries the value for the whole program, so the
+        # companion statement that restates it is a re-seed on EVERY call and
+        # would erase the SAVE the mark just established.  The rule is the
+        # top-level one (`_strip_save_assignments`, which is applied to a
+        # unit's own body only, never to a child's lambda body): the statement
+        # PROVES itself redundant by carrying ``is_decl_init`` — provenance
+        # recorded where the companion was emitted from the same declaration
+        # initializer, not a text comparison between two renderings.
+        pruned: List[CppStatement] = []
+        for s in child_body:
+            eo = getattr(s, 'expr_obj', None)
+            _lhs = getattr(eo, 'left', None)
+            if (getattr(s, 'is_decl_init', False)
+                    and isinstance(_lhs, CppVariableRef)
+                    and _lhs.name.lower() in marked):
+                continue
+            pruned.append(s)
+        child_body[:] = pruned
 
     def _enter_child_context(self, child_hu: Any, ctx: PassContext) -> None:
         """Switch the lowering context to a CONTAINS child subprogram."""

@@ -33,7 +33,8 @@ class ParamCollectPass(Pass):
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols", "external_module_use",
                           "struct_defs", "module_rename_map"}
-    produces: Set[str] = {"param_globals", "param_values_by_unit"}
+    produces: Set[str] = {"param_globals", "param_values_by_unit",
+                          "global_symbols"}
 
     def __init__(self) -> None:
         self._param_values: Dict[str, str] = {}
@@ -200,6 +201,7 @@ class ParamCollectPass(Pass):
         """
         from src.hir.nodes import HirUnitKind
         cpp_type = self._param_target_type(sym, stmt, vname, ctx, flags, hu)
+        cpp_type = self._implied_shape_type(cpp_type, sym, flags, ctx)
         init_str = self._resolve_hir_expr(init_expr, flags, cpp_type)
         unit_low = (hu.name or "").lower()
         is_module = getattr(hu, 'kind', None) == HirUnitKind.MODULE
@@ -300,6 +302,71 @@ class ParamCollectPass(Pass):
         from src.ast_nodes import FortranType
         ft_obj = FortranType.from_decl(ft, kind, 0)
         return fortran_to_cpp_type(ft_obj, flags)
+
+    def _implied_shape_type(self, cpp_type: CppType, sym: HirSymbol,
+                            flags: TypeMappingFlags,
+                            ctx: Optional[PassContext]) -> CppType:
+        """State the shape of an IMPLIED-SHAPE named constant.
+
+        ``INTEGER, PARAMETER :: p(*) = [7, 11]`` declares an implied-shape
+        array (F2018 5.4.7 / R510): the declaration's ``*`` says the shape
+        comes from the VALUE, so the extent is the element count the
+        initializer denotes — not the ``0`` placeholder the dimension walk
+        (``src/hir/dim_expr``, where ``*`` means a dummy's ASSUMED size)
+        produces for a dimension it cannot express.  Left as ``0``, the
+        definition is emitted as a zero-element array carrying a non-empty
+        initializer, which cannot compile ("too many initializers for
+        'f2c_i4 [0]'").
+
+        The count authority is ``param_expr.implied_shape_extent``, the same
+        fold that renders the initializer's element list, so the declared
+        length and the emitted values cannot disagree.  The corrected type is
+        written back to the SYMBOL as well: the definition and every access
+        site must read one shape, or the object is declared with one length
+        and subscripted against another.
+
+        A POINTER result is not this shape, and neither is a dummy's
+        assumed-size ``*``: both are excluded by the gate — an implied shape
+        has exactly ONE dimension, spelled ``*``, on a symbol that has an
+        array-valued initializer to take the shape from.
+        """
+        from src.cpp_ir.cpp_types import CppArrayType
+        from src.param_expr import implied_shape_extent
+        if not isinstance(cpp_type, CppArrayType) or not cpp_type.extents:
+            return cpp_type
+        dims = getattr(sym, 'dimensions', None) or []
+        if len(dims) != 1 or getattr(dims[0], 'dim_expr', None) != '*':
+            return cpp_type
+        if sym.init_value is None:
+            return cpp_type
+        count = implied_shape_extent(sym.init_value, self._param_values,
+                                     self._renames, flags)
+        if count is None or count < 1:
+            return cpp_type
+        # The count IS a compile-time fact, so the raw-C-array flag must be
+        # restated with it: ``decl_resolution._mark_param_array_globals``
+        # records ``is_c_array`` only for a PARAMETER array whose shape is
+        # NOT compile-time, and it ran while this declaration's shape was
+        # still the ``*`` placeholder — leaving the flag set on a symbol that
+        # now has a constant extent makes the definition (which reads the
+        # shape) and the subscript form (which reads the flag) disagree:
+        # ``p(3)`` would be written ``p[(3 - 1)]`` against an ``f2c::array``.
+        # The predicate is that authority's own.
+        fixed = CppArrayType(
+            element_type=cpp_type.element_type,
+            extents=[str(count)],
+            lower_bounds=["1"],
+            is_c_array=False,
+            is_assumed_size=False,
+            is_assumed_shape=False,
+            view_base=cpp_type.view_base,
+            owning_descriptor=cpp_type.owning_descriptor)
+        sym.cpp_type = fixed
+        if ctx is not None:
+            gs_sym = ctx.global_symbols.get(sym.name.lower())
+            if gs_sym is not None:
+                gs_sym.cpp_type = fixed
+        return fixed
 
     def _resolve_hir_expr(self, expr: Optional[HirExpr],
                           flags: TypeMappingFlags,

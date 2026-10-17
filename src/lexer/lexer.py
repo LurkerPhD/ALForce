@@ -253,7 +253,7 @@ FORTRAN_KEYWORDS = {
     "BACKSPACE", "ENDFILE", "INQUIRE", "FORMAT",
     # Attributes / specifiers
     "IN", "OUT", "INOUT", "ONLY", "OPERATOR", "ASSIGNMENT",
-    "RESULT", "PURE", "ELEMENTAL", "STAT", "ALLOCATE", "DEALLOCATE",
+    "RESULT", "PURE", "ELEMENTAL", "IMPURE", "STAT", "ALLOCATE", "DEALLOCATE",
     "NULLIFY", "ASSOCIATED", "PRESENT",
     # I/O specifiers
     "UNIT", "FMT", "REC", "END", "ERR", "IOSTAT", "FILE",
@@ -562,8 +562,15 @@ class FortranLexer:
                 self.line += 1
                 continue
 
-            # Remove inline comments (but not inside strings)
-            cleaned = self._remove_inline_comments(stripped)
+            # Remove inline comments (but not inside strings).  A character
+            # literal may begin on an EARLIER physical line — the pending
+            # logical line is that state, so the `!` on this line must be
+            # tested against the literal the buffer already opened, not
+            # against a detection that starts fresh here (gap_dg_Wall:
+            # `"Hello, &` / `world!"` lost the closing quote, and the
+            # literal's value became `"Hello, world`).
+            cleaned = self._remove_inline_comments(
+                stripped, *self._string_state_at_end(buffer))
 
             # A trailing '&' continues the statement onto the next
             # physical line; a leading '&' resumes the previous line
@@ -626,11 +633,38 @@ class FortranLexer:
         self.tokens.append(Token(
             TokenKind.EOL, "\n", self.line, 72, self.source_file))
 
-    def _remove_inline_comments(self, line: str) -> str:
-        """Remove inline ! comments, being careful of strings."""
+    @staticmethod
+    def _string_state_at_end(text: str) -> Tuple[bool, str]:
+        """Return ``(in_string, quote)`` after scanning *text*.
+
+        A free-form character literal may span physical lines, so whether a
+        `!` opens a comment on a continuation line depends on a quote the
+        pending logical line already opened.  That pending line is the state:
+        scanning it answers the question without a side table.
+        """
+        quote = ""
+        i = 0
+        while i < len(text):
+            c = text[i]
+            if quote:
+                if c == quote:
+                    if i + 1 < len(text) and text[i + 1] == quote:
+                        i += 2
+                        continue
+                    quote = ""
+            elif c in "'\"":
+                quote = c
+            i += 1
+        return bool(quote), quote
+
+    def _remove_inline_comments(self, line: str, in_string: bool = False,
+                                string_char: str = "") -> str:
+        """Remove inline ! comments, being careful of strings.
+
+        *in_string* / *string_char* carry the state of a character literal
+        opened on an earlier physical line (see `_string_state_at_end`).
+        """
         result = []
-        in_string = False
-        string_char = ""
         i = 0
         while i < len(line):
             c = line[i]

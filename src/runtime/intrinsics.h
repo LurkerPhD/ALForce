@@ -1333,6 +1333,20 @@ inline void second(T& t) {
     t = static_cast<T>(std::clock()) / CLOCKS_PER_SEC;
 }
 
+// MCLOCK / MCLOCK8 — gfortran/g77 extension FUNCTIONS: the number of clock
+// ticks elapsed since the process started, at CLOCKS_PER_SEC ticks per
+// second, in INTEGER(4) / INTEGER(8).  Both read the same source as
+// CPU_TIME/SECOND directly above, because that is what the gfortran builtins
+// return (`_gfortran_mclock` / `_gfortran_mclock8` both call `clock()`), and
+// it is what makes the one property a caller can rely on hold — the returns
+// are non-decreasing, which is all mclock.f90 asserts.
+//
+// The two are ordinary intrinsic FUNCTIONS, so the expression table is where
+// they are registered; without an entry the calls fell through to the
+// external path and emitted `mclock_` / `mclock8_`, symbols defined nowhere.
+inline f2c_i4 mclock()  { return static_cast<f2c_i4>(std::clock()); }
+inline f2c_i8 mclock8() { return static_cast<f2c_i8>(std::clock()); }
+
 // DATE — gfortran/ifort extension, returns date string (CCYYMMDD or YYMMDD)
 inline void date(char* d, std::size_t len) {
     std::time_t now = std::time(nullptr);

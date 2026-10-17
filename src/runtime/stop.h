@@ -70,6 +70,22 @@ namespace f2c {
     std::abort();
 }
 
+// ── ABORT ───────────────────────────────────────────────────────
+
+// ABORT — the gfortran/g77 extension intrinsic SUBROUTINE: terminates the
+// program abnormally.  gfortran serves it from `_gfortran_abort`, which
+// raises SIGABRT after the runtime prints its own backtrace; the backtrace
+// is a diagnostic of that runtime, not part of the contract, so this entry
+// reproduces the observable behaviour (abnormal termination, shell exit
+// status 134) with std::abort().
+//
+// A CALL to a name this table does not carry falls through to the
+// external-procedure path, which emitted `abort_` — a symbol defined
+// nowhere (gcc-15 gfortran.dg / pr81509_1.f90, dollar_edit_descriptor_4.f90).
+[[noreturn]] inline void abort() {
+    std::abort();
+}
+
 // ── PAUSE ───────────────────────────────────────────────────────
 
 // PAUSE is interactive: prints message, waits for user to press Enter.

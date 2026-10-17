@@ -43,7 +43,8 @@ from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.call_lowering import pack_descriptor_slice as _pack_descriptor_slice
 from src.intrinsics import runtime_name as _rn, \
     intrinsic_module_constant_ref, ELEMENTAL_ARRAY_IMPLIED_DO, \
-    ELEMENTAL_INTRINSICS, FORTRAN_INTRINSIC_TO_C
+    ELEMENTAL_INTRINSICS, FORTRAN_INTRINSIC_TO_C, \
+    SHAPE_INQUIRY_INTRINSICS
 from src.type_mapping import (hollerith_type_name, hollerith_chars,
                               f2c_len_type_name, int_type_name,
                               split_literal_kind_suffix,
@@ -1786,6 +1787,32 @@ def _lower_optional_param_ref(name: str, ctx: LowerContext) -> CppExpression:
     ptr_name = _pvn(_CppParam(name=_si(name), type=_CFT("void", 0),
                               is_void_ptr=True))
     return CppPtrDeref(ptr_name=ptr_name, target_type=target_type)
+
+
+def contained_ident(name: str, ctx: LowerContext) -> Optional[str]:
+    """The C++ identifier a CONTAINS child is emitted and called under.
+
+    ``ctx.contained_names`` holds the child's FORTRAN name — the semantic
+    authority for "this name is an internal procedure".  The child lowers to
+    a C++ LAMBDA, and a lambda's name is a C++ identifier, which a Fortran
+    identifier need not be: nothing is reserved outside a type-spec (F2018
+    6.3.2), so ``function double(x)`` is legal Fortran and
+    ``auto double = [&]...`` is not C++.  The child's name therefore takes
+    the same escape every other emitted identifier takes
+    (``AbiTarget.safe_ident`` — AGENTS.md invariant 4), not a second rule.
+
+    ONE function answers both halves — "is this name an internal procedure"
+    and "what identifier does it carry" — because the declaration site
+    (``lower_to_cppir._lower_one_contained``) and every call site
+    (``call_hir``, this module's ``_lower_user_call``) must agree: a call
+    that escaped the name while the declaration did not is the same defect
+    with the sign flipped.  ``None`` when *name* is not a CONTAINS child, so
+    each site's membership test IS the lookup.
+    """
+    n = (name or "").lower()
+    if n not in ctx.contained_names:
+        return None
+    return _safe_ident(n)
 
 
 def is_array_result_var(name: str, ctx: LowerContext) -> bool:
@@ -3814,8 +3841,20 @@ def _lower_elemental_expr_call(name: str, raw_args: List[Optional[HirExpr]],
 
     call_args = _elemental_call_args(raw_args, ctx, loop_var)
 
-    mod_name = module_proc_owner(local_name or name, ctx)
-    call_expr = CppF2CAbiCall(name=name, args=call_args, mod_name=mod_name)
+    # A CONTAINS (internal) procedure is lowered to a C++ LAMBDA, so the
+    # element-wise reference must name the lambda — exactly as the scalar
+    # call does (``_lower_user_call``'s contained arm).  The ABI spelling
+    # below reaches a linker symbol no scope defines ('ltoi_' was not
+    # declared in this scope).  ``contained_ident`` is the ONE authority for
+    # both halves of the question, so this site cannot diverge from the
+    # declaration site or from the scalar call site.
+    _child_ident = contained_ident(name, ctx)
+    if _child_ident is not None:
+        call_expr: CppExpression = CppFunctionCall(name=_child_ident,
+                                                   args=call_args)
+    else:
+        mod_name = module_proc_owner(local_name or name, ctx)
+        call_expr = CppF2CAbiCall(name=name, args=call_args, mod_name=mod_name)
 
     lambda_body = CppLambdaExpr(
         capture="&",
@@ -4321,7 +4360,17 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
         # materialized).  to_arr() is the existing materialization hook, and
         # it returns an owning 1-based arr in column-major order — exactly
         # what these intrinsics read.
-        elif isinstance(_ae, CppSliceRef) and not _ae.raw_array:
+        # The ONE exception is the inquiries whose result IS the operand's
+        # own SHAPE (``intrinsics.SHAPE_INQUIRY_INTRINSICS``): they ask the
+        # section what its rank and extents are, and this materialization is
+        # exactly what throws both away — it is a flat rank-1 temporary.
+        # Measured: ``SHAPE(a(1:1, i:j:1))`` answered ``(0)`` where gfortran
+        # answers ``(1, 0)``.  The section states both facts itself
+        # (``arrs_section::section_rank/section_extent``), so it is passed on
+        # as written and the runtime's section overloads of SHAPE/LBOUND/
+        # UBOUND read them.
+        elif isinstance(_ae, CppSliceRef) and not _ae.raw_array \
+                and expr.name.upper() not in SHAPE_INQUIRY_INTRINSICS:
             args_exprs[_i] = CppMethodCall(target=_ae, method="to_arr", args=[])
 
     if c_name:
@@ -4816,7 +4865,8 @@ def _emit_lowering_decl(name: str, cpp_type: CppType,
 def _array_value_materializer(ea: Any, elem_name: str, rank: int,
                               value_expr: CppExpression,
                               ctx: LowerContext,
-                              extra_stmts: Optional[list]
+                              extra_stmts: Optional[list],
+                              elem_type: Optional[Any] = None,
                               ) -> Optional[CppVariableRef]:
     """Declare the ARRAY a rank-*rank* array-valued actual is materialized into.
 
@@ -4874,6 +4924,43 @@ def _array_value_materializer(ea: Any, elem_name: str, rank: int,
         return value_expr
     ctx.char_ret_temp_counter += 1
     _name = f"_f2c_arr_{ctx.char_ret_temp_counter}"
+    # ── A CHARACTER element whose width is a RUN-TIME value ──
+    # The element type is ``f2c::fstring_dyn`` (``_value_element_type``,
+    # type_identity.py: the constructor's length is its first ac-value's, and
+    # an assumed-length ac-value's length is a run-time value).  Its C++
+    # constructor takes no ``const char*``, so a braced list cannot build the
+    # container at all — the elements must be ASSIGNED one by one into an
+    # already-shaped container.  ``resize_each`` sets the one width every
+    # element of a Fortran CHARACTER array shares (the same call the
+    # ALLOCATE path emits for ``CHARACTER(LEN=expr) :: v(:)``), and the width
+    # expression is the FIRST ac-value's own length — read from the value
+    # rather than re-derived, so no ac-value's type has to be re-resolved
+    # here.
+    _list = _value_element_list(value_expr)
+    if _runtime_width_char(elem_type) and _list is not None:
+        from src.cpp_ir.nodes import CppExprStmt as _CppExprStmt
+        _elems = _list
+        _ref = CppVariableRef(name=_name)
+        _emit_lowering_decl(
+            _name, CppFundamentalType(arr_type_name(elem_name, rank), 0),
+            CppFunctionCall(name=arr_type_name(elem_name, rank),
+                            args=[CppLiteral(value=str(len(_elems)))]),
+            ctx, extra_stmts)
+        # This path emits a SEQUENCE of statements, so it needs somewhere to
+        # put them.  The expression form has no statement of its own and hands
+        # ``None`` here; the caller that leaves it unset cannot use the
+        # element-by-element build, so fall through to the single-declaration
+        # form below rather than dropping the statements on the floor.
+        if extra_stmts is not None:
+            extra_stmts.append(_CppExprStmt(expr_obj=CppMethodCall(
+                target=_ref, method="resize_each",
+                args=[_char_width_expr(_elems[0], ctx.int_width)])))
+            for _i, _e in enumerate(_elems):
+                extra_stmts.append(_CppExprStmt(expr_obj=CppBinaryOp(
+                    left=CppFortranArrayRef(name=_name,
+                                            indices=[CppLiteral(value=str(_i + 1))]),
+                    op=" = ", right=_e)))
+            return _ref
     _emit_lowering_decl(
         _name,
         CppFundamentalType(arr_type_name(elem_name, rank), 0),
@@ -4881,6 +4968,54 @@ def _array_value_materializer(ea: Any, elem_name: str, rank: int,
         if _is_ido else value_expr,
         ctx, extra_stmts)
     return CppVariableRef(name=_name)
+
+
+def _value_element_list(value_expr: CppExpression) -> Optional[list]:
+    """The element expressions of an array-value CONSTRUCTOR, or ``None``.
+
+    The lowering spells a constructor as the container it constructs
+    (``f2c::array<T,1>({...})`` — a ``CppTemplateInstantiation``), and the
+    braced ac-value list is that node's single constructor argument.  A
+    container built from anything else (a name, a call's result temporary) is
+    not this shape and is left to its own path.
+    """
+    _node: Optional[CppExpression] = value_expr
+    if isinstance(_node, CppTemplateInstantiation):
+        _args = list(_node.ctor_args or [])
+        # A constructor carries exactly one argument — the braced ac-value
+        # list.  Any other arity is not this shape.
+        _node = _args[0] if len(_args) == 1 else None
+    if isinstance(_node, CppInitializerList):
+        return list(_node.elements or [])
+    return None
+
+
+def _runtime_width_char(elem_type: Optional[Any]) -> bool:
+    """Whether *elem_type* is a CHARACTER whose width is a run-time value.
+
+    The owning dynamic-width string (``fstring_dyn``) — not the ALLOCATABLE
+    descriptor spelling of it, which is a scalar ABI object and never an
+    element (``abi.types.type_to_string``).
+    """
+    from src.cpp_ir.cpp_types import CppStringType as _CS
+    return (isinstance(elem_type, _CS) and elem_type.deferred
+            and not elem_type.allocatable)
+
+
+def _char_width_expr(elem: CppExpression, int_width: int) -> CppExpression:
+    """The LEN of one CHARACTER value, as a C++ expression.
+
+    A literal states its own length; anything else reads it from the value
+    through the LEN intrinsic's runtime entry (``intrinsics.runtime_name`` —
+    the one authority for that mapping), which is the accessor every
+    CHARACTER representation in the runtime answers: a view's hidden ABI
+    length, an owning string's ``size()``.
+    """
+    if isinstance(elem, CppLiteral) and isinstance(elem.value, str) \
+            and (elem.lit_type or "").upper() in ("CHARACTER", "STRING"):
+        return CppLiteral(value=str(len(elem.value)))
+    return CppFunctionCall(name=_rn("LEN", int_width=int_width),
+                           args=[elem], is_intrinsic=True)
 
 
 def _array_value_descriptor(ea: Any, value_expr: CppExpression,
@@ -4949,7 +5084,7 @@ def _array_value_descriptor(ea: Any, value_expr: CppExpression,
     # rank (a mixed ac-value-list, or a constructor above rank one) — the
     # caller's existing treatment applies, and nothing is declared for it.
     _val = _array_value_materializer(ea, elem_name, rank, value_expr, ctx,
-                                     extra_stmts)
+                                     extra_stmts, elem_type=_elem_type)
     if _val is None:
         return None
     # The descriptor's element type and the buffer it is built over come from
@@ -5009,14 +5144,6 @@ def _array_value_descriptor(ea: Any, value_expr: CppExpression,
     _dims = ", ".join(
         f"static_cast<ptrdiff_t>({_rendered}.extent({di}))"
         for di in range(rank))
-    _emit_lowering_decl(
-        _dname, CppFundamentalType(desc_name, 0),
-        CppFunctionCall(
-            name=desc_name + "::from_contiguous",
-            args=[_data,
-                  CppLiteral(value="{" + _dims + "}"),
-                  CppLiteral(value="{" + _lb_str + "}")]),
-        ctx, extra_stmts)
     # The hidden element length.  Its CLASSIFICATION is read off the actual
     # (``ea``) — the declared type says whether a length slot exists at all
     # and whether it is a literal — while the EXPRESSION it evaluates is the
@@ -5024,6 +5151,25 @@ def _array_value_descriptor(ea: Any, value_expr: CppExpression,
     # constructor's brace list is not an array object a runtime helper could
     # take.
     _vlen = _char_elem_len(dummy_type, ea, _val)
+    # A CHARACTER element's stride is that same length, and the descriptor
+    # must carry it: the element-type marker says only "CHARACTER", so the
+    # three-argument factory records ``sizeof(fstring<0>)`` — one byte —
+    # while the callee addresses every element through the descriptor's
+    # recorded span.  gfortran's own caller does the same thing
+    # (-fdump-tree-original: ``parm.7.span = 7; show (&parm.7, &n, 7)``), and
+    # the ONE value both the span and the hidden ABI slot want is the length
+    # computed just above, so there is no second reading of it here.
+    _desc_args = [_data,
+                  CppLiteral(value="{" + _dims + "}"),
+                  CppLiteral(value="{" + _lb_str + "}")]
+    if _vlen is not None:
+        _desc_args.append(_vlen)
+    _emit_lowering_decl(
+        _dname, CppFundamentalType(desc_name, 0),
+        CppFunctionCall(
+            name=desc_name + "::from_contiguous",
+            args=_desc_args),
+        ctx, extra_stmts)
     return CppAddrOf(inner=CppVariableRef(name=_dname)), _vlen
 
 
@@ -6491,8 +6637,9 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
         return _lower_func_ptr_call(name, args_with_len, ctx)
 
     # ── Contained function → direct lambda call (no ABI mangling) ──
-    if name in ctx.contained_names:
-        return CppFunctionCall(name=name, args=args_with_len)
+    _child_ident = contained_ident(name, ctx)
+    if _child_ident is not None:
+        return CppFunctionCall(name=_child_ident, args=args_with_len)
 
     # ── CHARACTER*(*) return: add hidden result buffer + length ──
     if name in ctx.assumed_char_returns:

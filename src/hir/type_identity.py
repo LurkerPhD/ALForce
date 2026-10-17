@@ -173,10 +173,40 @@ def array_value_cpp_type(expr: HirExpr,
         elem, contributed = _ac_value_type_and_rank(item, resolve)
         if elem is None:
             continue
-        return CppArrayType(element_type=elem,
+        return CppArrayType(element_type=_value_element_type(elem),
                             extents=["0"] * (contributed + 1),
                             is_assumed_shape=True)
     return None
+
+
+def _value_element_type(t: CppType) -> CppType:
+    """The type an array VALUE's ELEMENT has, given an ac-value's declared type.
+
+    Identical to *t* except for the one CHARACTER spelling that is a
+    STATEMENT ABOUT the length rather than a length: the ASSUMED-LENGTH
+    marker (``CppStringType(length=0)``, the type of a ``character(len=*)``
+    dummy, and what ``type_mapping`` maps a bare ``CHARACTER*(*)`` to).
+
+    A constructor's type parameters ARE its first ac-value's (F2018 7.4.4.2:
+    "the declared type and type parameters of the array constructor are those
+    of the ac-value expressions" — which is also what decides, for an
+    assumed-length ac-value, that the length is the ACTUAL's, a run-time
+    value).  So the elements of that array are CHARACTERs whose length is a
+    run-time value fixed at procedure entry, and the runtime's representation
+    of exactly that is the owning dynamic-width string — the same type
+    ``char_len_resolution`` gives a ``CHARACTER(LEN=expr)`` local for the
+    same reason.  The marker's ``fstring<0>`` spelling is a ZERO-WIDTH
+    element: it cannot hold a value at all (measured:
+    ``f2c::array<f2c::fstring<0>, 1>({a, b, "goddag"})`` has no candidate,
+    gfortran.dg's actual_array_constructor_1).
+
+    A ``character(len=0)`` is NOT this case: ``type_mapping`` normalizes a
+    genuine zero length to 1, so a zero length here is only ever the marker.
+    """
+    if isinstance(t, CppStringType) and not t.deferred and t.length <= 0:
+        return CppStringType(length=0, deferred=True,
+                             allocatable=False, char_kind=t.char_kind)
+    return t
 
 
 def _ac_value_type_and_rank(expr: Optional[HirExpr],

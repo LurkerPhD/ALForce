@@ -927,7 +927,14 @@ inline double target_zero_sign(double val) {
 }
 
 // ── Fortran G format: Gw.d → F(w-4).(d-1) + 4 trailing spaces, or Ew.d ──
-inline std::string fortran_g_format(double val, int width, int decimals) {
+// `exp_width` is the Ee of the fixed-width G w . d E e form (0 when the
+// format gave none); the field is then right-justified in w - (e+2) and
+// trailed by e+2 blanks, and the E arm writes exactly e exponent digits.
+// `exp_digits` is the exponent digit count the unlimited form uses — the
+// count the KIND's exponent range needs, which is what there is to fall back
+// on when the format supplies no width at all.
+inline std::string fortran_g_format(double val, int width, int decimals,
+                                    int exp_width = 0, int exp_digits = 2) {
     // F2018 13.10.5.  Write |val| rounded to d significant digits as
     // 0.d1d2... x 10^e (so e = floor(log10|v|) + 1).  If 0 <= e <= d the
     // value is edited with F and d - e fraction digits; otherwise with E and
@@ -944,8 +951,13 @@ inline std::string fortran_g_format(double val, int width, int decimals) {
     // snprintf prints libc's "-nan".  gfortran edits it with E, which is the
     // same right-justified character string G shows for a finite value that
     // cannot be F-edited (round-26 follow-up, R26-10).
-    if (std::isnan(val) || std::isinf(val))
+    if (std::isnan(val) || std::isinf(val)) {
+        // The unlimited field is the text's own width, so the 3/4-character
+        // spelling is returned unpadded (measured: G0 on NaN -> "NaN", on
+        // -inf -> "-Inf"); a fixed width right-justifies it in w.
+        if (width == 0) return fortran_nonfinite_text(val, val < 0 ? 4 : 3);
         return fortran_e_format(val, width, decimals, 'E');
+    }
 
     double absv = std::fabs(val);
     // Zero has no exponent of its own; gfortran prints it with d-1 fraction
@@ -974,14 +986,24 @@ inline std::string fortran_g_format(double val, int width, int decimals) {
             snprintf(num, sizeof(num), "%.*f", fd, target_zero_sign(val));
         }
         std::string s(num);
+        // G0.d — the UNLIMITED form.  w == 0 means the processor selects the
+        // field width, so the field is exactly the value's own text: no
+        // padding, no trailing blanks, no asterisk fill, and no compact form
+        // (there is no width to overflow).  Measured on gfortran 15.2:
+        // G0.2 on 0.3 -> "0.30", on 12.36 -> "12.", G0.5 on -10000. ->
+        // "-10000.".
+        if (width == 0) return s;
         // F(w-4) is the field the digits must fit; the last 4 columns are
-        // always blanks.  gfortran's overflow rule (13.10.5.2 with the
+        // always blanks.  The Ee form reserves e+2 columns for an exponent
+        // of e digits plus its letter and sign instead of the usual 4.
+        // gfortran's overflow rule (13.10.5.2 with the
         // numeric-editing overflow rule): the compact form drops the '0'
         // before the decimal point if that makes it fit (G8.4 on 0.0 ->
         // ".000"), and a value that still does not fit asterisk-fills the
         // WHOLE w columns.  Truncating instead silently dropped digits
         // (G8.4 on 0.0 printed "0.00" where gfortran prints ".000").
-        const int fw = width - 4;
+        const int tail = (exp_width > 0) ? exp_width + 2 : 4;
+        const int fw = width - tail;
         if ((int)s.size() > fw) {
             const size_t dot = s.find('.');
             if (dot != std::string::npos && _leading_zero_droppable(s, dot)) {
@@ -995,6 +1017,59 @@ inline std::string fortran_g_format(double val, int width, int decimals) {
         if ((int)s.size() < fw) s.insert(0, fw - (int)s.size(), ' ');
         s.append(width - (int)s.size(), ' ');
         return s;
+    }
+    // E arm.  The significand is "0." followed by exactly `decimals` digits
+    // (what the F arm's d significant digits mean in exponent form), so it
+    // is read off libc's %.*e — which rounds in decimal exponent space, with
+    // no pow() to overflow at the ends of the range.
+    char ebuf[1024];
+    std::snprintf(ebuf, sizeof(ebuf), "%.*e", decimals > 0 ? decimals - 1 : 0, val);
+    std::string es(ebuf);
+    size_t epos = es.find('e');
+    if (epos == std::string::npos) return std::string(width ? width : 1, '*');
+    int e10 = std::atoi(es.c_str() + epos + 1);
+    std::string digits = es.substr(0, epos);
+    std::string sign;
+    if (!digits.empty() && (digits[0] == '-' || digits[0] == '+')) {
+        if (digits[0] == '-') sign = "-";
+        digits.erase(0, 1);
+    }
+    size_t dpos = digits.find('.');
+    if (dpos != std::string::npos) digits.erase(dpos, 1);
+    const int e_val = e10 + 1;
+    const int mag = e_val < 0 ? -e_val : e_val;
+    // The exponent part spells its sign, its digits, and then pads the digit
+    // run to the field's exponent width with leading zeros.
+    auto exp_part = [&](int ewidth) {
+        std::string md = std::to_string(mag);
+        if (static_cast<int>(md.size()) < ewidth)
+            md.insert(0, ewidth - md.size(), '0');
+        return std::string(e_val < 0 ? "E-" : "E+") + md;
+    };
+    if (width == 0) {
+        // G0.d — no width to overflow, so no asterisk arm: the exponent is
+        // always spellable because it is the kind's own digit count.
+        return sign + "0." + digits + exp_part(exp_digits);
+    }
+    if (exp_width > 0) {
+        // G w . d E e — the exponent carries exactly e digits (always with
+        // its letter).  An exponent that does not fit in e digits makes the
+        // WHOLE field asterisks; the compact form is not tried, because the
+        // overflow is in the exponent, not in the significand (measured:
+        // Gw.4E2 on 1.0d100 -> all '*' at every w, Gw.4E3 -> "0.1000E+101").
+        int need = 1;
+        for (int m = mag; m >= 10; m /= 10) need++;
+        if (need > exp_width) return std::string(width, '*');
+        const std::string xb = exp_part(exp_width);
+        std::string mant = sign + "0." + digits;
+        std::string s = mant + xb;
+        if ((int)s.size() <= width) return std::string(width - s.size(), ' ') + s;
+        const size_t dot = mant.find('.');
+        if (dot != std::string::npos && _leading_zero_droppable(mant, dot)) {
+            std::string c = mant.substr(0, dot - 1) + mant.substr(dot) + xb;
+            if ((int)c.size() <= width) return std::string(width - c.size(), ' ') + c;
+        }
+        return std::string(width, '*');
     }
     return fortran_e_format(val, width, decimals, 'E');
 }
@@ -1039,17 +1114,64 @@ inline void _decode_marker_wd_scale(const char* p, int& w, int& d, int& scale) {
 // and the internal-WRITE path (sprintf_builder::operator,) dispatch here.
 // Non-numeric values written with a numeric format produce a blank field
 // of width w (Fortran: writing a non-numeric to a numeric format).
+// Defined near the other F-field helpers, below; the \x01F marker reuses it.
+inline std::string _fmt_numeric_field(const char* spec, bool is_int,
+                                      long long ival, double dval);
+// The field a G edit descriptor produces for a NON-REAL item.  A G descriptor
+// is not real-only (F2018 13.10.5.3 edits a character item as A, an integer
+// as I and a logical as L), and the arm below owns those cases — but it is
+// instantiated for types from a later section of this header (the CHARACTER
+// family and its traits), so the definition lives below the traits.
+template<typename T>
+inline std::string fortran_g_marker_field(int w, const T& val);
+
 template<typename T>
 inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T& val) {
-    // Custom Fortran G format marker: \x01G<w>.<d>
+    // Custom Fortran G format marker: \x01G<w>.<d>[,<e>]
+    //   w == 0        the UNLIMITED forms G0 and G0.d
+    //   d == 0        d omitted (only the unlimited form may omit it): the
+    //                 processor picks the kind's round-trip digit count
+    //   <e>           the exponent width of the fixed-width Gw.dEe form
     if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && fmt_spec[1] == 'G') {
-        int w = 0, d = 0;
+        int w = 0, d = 0, ew = 0;
         _decode_marker_wd(fmt_spec.c_str() + 2, w, d);
-        if (w == 0) w = 12; if (d == 0) d = 6;
+        const size_t comma = fmt_spec.find(',', 2);
+        if (comma != std::string::npos) ew = std::atoi(fmt_spec.c_str() + comma + 1);
+        if constexpr (std::is_floating_point_v<std::decay_t<T>>) {
+            // The processor's defaults are the KIND's: the decimal digit
+            // count that round-trips the value (9 / 17 / 36 for 4-, 8- and
+            // 16-byte reals) and the digit count its exponent range needs
+            // (2 / 3 / 4).  Measured on gfortran 15.2: G0 on 1234.5 real(4)
+            // -> "1234.50000", on 0.3d0 real(8) -> "0.29999999999999999",
+            // on 1.0/3.0 real(16) -> "0.3333...317"; G0 on 1.0e20 real(4)
+            // -> "0.100000002E+21" against real(8) "0.1000000...E+021".
+            const int kind_size = (int)sizeof(std::decay_t<T>);
+            const int digits = (kind_size >= 16) ? 36 : (kind_size >= 8) ? 17 : 9;
+            const int edigits = (ew > 0) ? ew
+                              : (kind_size >= 16) ? 4 : (kind_size >= 8) ? 3 : 2;
+            int dd = (d == 0) ? digits : d;
+            return fortran_g_format((double)val, w, dd, ew, edigits);
+        } else {
+            return fortran_g_marker_field(w, val);
+        }
+    }
+    // Custom Fortran F format marker: \x01F<w>.<d>,<scale>
+    // Only a kP-scaled F field needs it (see fortran_format_to_printf); the
+    // kP scale factor multiplies the value by 10^k before the field rules
+    // (width, asterisk fill, F0.d unlimited width) apply, and those rules are
+    // _fmt_numeric_field's, so the scaled value is fed straight back into it
+    // as an ordinary '%<w>.<d>f' spec.
+    if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && fmt_spec[1] == 'F') {
+        int w = 0, d = 0, scale = 0;
+        _decode_marker_wd_scale(fmt_spec.c_str() + 2, w, d, scale);
         if constexpr (std::is_floating_point_v<std::decay_t<T>> ||
                       std::is_same_v<std::decay_t<T>, f2c_r4> ||
                       std::is_same_v<std::decay_t<T>, f2c_r8>) {
-            return fortran_g_format((double)val, w, d);
+            double scaled = (double)val;
+            for (int i = 0; i < (scale < 0 ? -scale : scale); i++)
+                scaled *= (scale < 0 ? 0.1 : 10.0);
+            std::string fspec = "%" + std::to_string(w) + "." + std::to_string(d) + "f";
+            return _fmt_numeric_field(fspec.c_str(), false, 0, scaled);
         } else {
             return std::string(w, ' ');
         }
@@ -1293,10 +1415,16 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         continue; // re-start the while loop to parse the next spec
                     }
                     // else fall through to switch(default) which outputs the sign as literal
-                } else if (*p && strchr("IFAGXZifagxzL", *p)) {
-                    // Non-E/D output format letter: reset scale factor
-                    current_scale = 0;
                 }
+                // NOTE: no descriptor resets current_scale.  The kP scale
+                // factor is part of the FORMAT state — F2018 13.8.2.6 gives
+                // it to F, E, D and G and the standard keeps it "in effect
+                // until the next P edit descriptor", so an I, A, X, Z or L
+                // between them does not clear it.  Measured on gfortran 15.2:
+                //   write(s,'(4p,i5,f10.0)') 3, 0.3742   → "    3     3742."
+                //   write(s,'(2p,f8.2,3x,f8.2)') 1.5,1.5  → "  150.00     150.00"
+                // Resetting here made every F field after such a descriptor
+                // unscaled (PR38285: `(f14.0, 4pf14.0)` printed 0.3742).
                 // E/D format preserves the scale (it was set by the previous nP)
                 // If digits were followed by non-format char, backtrack
                 if (p > num_start && *p && !strchr("IFEEDALGXZifedalgxzHh(", *p)) {
@@ -1394,11 +1522,31 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                     }
                     case 'F': case 'f': {
                         int w = 0, d = 0;
+                        bool w_given = false, d_given = false;
                         p++; p = skip_blanks(p);
-                        while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); w_given = true; p++; }
                         p = skip_blanks(p);
-                        if (*p == '.') { p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
-                        if (w == 0) w = 12; if (d == 0) d = 6;
+                        if (*p == '.') { d_given = true; p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                        // An EXPLICIT `.0` is not an omitted d: Fw.0 is legal
+                        // (gfortran requires the period) and prints the
+                        // rounded integer with a trailing point — `3742.`,
+                        // not `3742.000000`.  Reading "d == 0" as "d not
+                        // given" turned every Fw.0 field into Fw.6.  For the
+                        // same reason an explicit width of 0 is the F0.d
+                        // UNLIMITED field, not an omitted width.
+                        if (!w_given) w = 12; if (!d_given) d = 6;
+                        // A kP scale factor multiplies the value by 10^k
+                        // under F as well as under E/D, so the field needs
+                        // the k alongside w.d — which the printf conversion
+                        // has no room for.  k == 0 (the common case) keeps
+                        // the plain printf conversion; a scaled field takes
+                        // the same \x01 marker route as E/D and is finished
+                        // by _fmt_numeric_field, so the width/overflow rules
+                        // are shared rather than duplicated.
+                        if (current_scale != 0) {
+                            for (int r = 0; r < repeat; r++) result += "\x01" "F" + std::to_string(w) + "." + std::to_string(d) + "," + std::to_string(current_scale);
+                            break;
+                        }
                         // DC turns this into the comma-separated form: the
                         // 'c' conversion is _fmt_numeric_field's marker for
                         // "build it with '.' and swap the separator"
@@ -1544,16 +1692,37 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         break;
                     }
                     case 'G': case 'g': {
-                        int w = 0, d = 0;
+                        // G w . d [ E e ]  and the UNLIMITED forms G0 and G0.d.
+                        //   w == 0  the processor selects the field width
+                        //           (G0 / G0.d); nothing is padded and nothing
+                        //           is asterisk-filled.
+                        //   d == 0  "d omitted" — F2018 makes G0.0 illegal, so
+                        //           a zero d can only mean the format did not
+                        //           give one; the marker keeps the 0 and the
+                        //           consumer supplies the processor default.
+                        //   E e     the exponent width of Gw.dEe.  Only the
+                        //           fixed-width form has one (gfortran: "E
+                        //           specifier not allowed with g0 descriptor").
+                        int w = 0, d = 0, ew = 0;
                         p++; p = skip_blanks(p);
                         while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                         p = skip_blanks(p);
                         if (*p == '.') { p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
-                        if (w == 0) w = 12; if (d == 0) d = 6;
-                        for (int r = 0; r < repeat; r++) {
-                            // Use custom \x01G marker for Fortran G format
-                            result += "\x01" "G" + std::to_string(w) + "." + std::to_string(d);
+                        const char* after_d = p;
+                        p = skip_blanks(p);
+                        if (w != 0 && toupper((unsigned char)*p) == 'E') {
+                            const char* q = skip_blanks(p + 1);
+                            while (*q >= '0' && *q <= '9') { ew = ew * 10 + (*q - '0'); q++; }
+                            if (ew > 0) p = q;
                         }
+                        if (ew == 0) p = after_d;
+                        // Gw.0 is not a legal descriptor either; a malformed
+                        // format keeps the historical default instead of
+                        // silently changing some other record's layout.
+                        if (w != 0 && d == 0) d = 6;
+                        std::string gmark = "\x01" "G" + std::to_string(w) + "." + std::to_string(d);
+                        if (ew > 0) gmark += "," + std::to_string(ew);
+                        for (int r = 0; r < repeat; r++) result += gmark;
                         break;
                     }
                     case '(': {
@@ -1723,6 +1892,45 @@ struct has_size_and_bracket<T, std::void_t<
     !is_fstring<std::decay_t<T>>::value &&
     !is_fstring_dyn<std::decay_t<T>>::value
   > {};
+
+// ── The G descriptor's field for a NON-REAL item ────────────────
+// A G edit descriptor is not real-only: F2018 13.10.5.3 edits a CHARACTER
+// item as an A field, an INTEGER item as an I field and a LOGICAL item as an
+// L field.  w == 0 is the unlimited form G0 — the field is the value's own
+// text — while a fixed Gw.d right-justifies it in w and takes the leftmost w
+// characters when the value is longer (13.10.5.2 + Aw).  Measured on
+// gfortran 15.2: G0 on 'RADIX' -> "RADIX", on 42 -> "42", on .false. ->
+// "F"; G12.6 on 'ab' -> "          ab", on 42 -> "          42".
+//
+// Defined here rather than beside its caller because the CHARACTER family it
+// dispatches over is declared just above (the trait forward declaration is
+// up with the caller).
+template<typename T>
+inline std::string fortran_g_marker_field(int w, const T& val) {
+    std::string s;
+    if constexpr (std::is_same_v<std::decay_t<T>, char>) {
+        s.assign(1, val);
+    } else if constexpr (std::is_same_v<std::decay_t<T>, const char*> ||
+                         std::is_same_v<std::decay_t<T>, char*>) {
+        if (val) s = val;
+    } else if constexpr (std::is_same_v<std::decay_t<T>, std::string>) {
+        s = val;
+    } else if constexpr (is_fstring<std::decay_t<T>>::value ||
+                         is_fstring_dyn<std::decay_t<T>>::value) {
+        // The CHARACTER family: the declared length is the field, exactly as
+        // the A-format arms treat it (trailing blanks included).
+        s.assign(val.data(), val.capacity());
+    } else if constexpr (std::is_same_v<std::decay_t<T>, bool> ||
+                         std::is_same_v<std::decay_t<T>, f2c_l4> ||
+                         std::is_same_v<std::decay_t<T>, f2c_l8>) {
+        s.assign(1, static_cast<bool>(val) ? 'T' : 'F');
+    } else if constexpr (std::is_integral_v<std::decay_t<T>>) {
+        s = std::to_string(static_cast<long long>(val));
+    }
+    if (w == 0) return s;
+    if ((int)s.size() < w) return std::string(w - s.size(), ' ') + s;
+    return s.substr(0, static_cast<size_t>(w));
+}
 
 // ═══════════════════════════════════════════════════════════════
 // List-directed logical item tagging — f2c::as_logical
@@ -2217,6 +2425,13 @@ struct ParsedFmt {
     int colon_spec = -1;
     int data_spec_start = 0;
     bool has_repeat_group = false;
+    // How much of `trailing` was accumulated BEFORE the colon.  The colon
+    // stops format control when no item reaches it, and what that suppresses
+    // is only the text from the colon onwards — the part already collected
+    // ahead of it belongs to the format before the colon and is still
+    // emitted (measured: a repeated group's per-iteration literal sits in
+    // `trailing` ahead of the colon, and dropping the whole run lost it).
+    int colon_trailing_len = 0;
 };
 
 namespace detail {
@@ -2442,6 +2657,8 @@ struct write_builder {
     // colon_satisfied = true if items arrived and consumed that spec.
     int colon_spec = -1;
     bool colon_satisfied = false;
+    // How much of `trailing` precedes the colon (see ParsedFmt).
+    int colon_trailing_len = 0;
 
     // ── Position edit descriptors (Tn/TLn/TRn) ──
     // T/TL/TR are encoded by fortran_format_to_printf as control markers
@@ -2952,6 +3169,7 @@ struct write_builder {
                 group_size = _cached_fmt->group_size;
                 group_start_spec = _cached_fmt->group_start_spec;
                 colon_spec = _cached_fmt->colon_spec;
+                colon_trailing_len = _cached_fmt->colon_trailing_len;
                 data_spec_start = _cached_fmt->data_spec_start;
                 has_repeat_group = _cached_fmt->has_repeat_group;
             } else {
@@ -3045,9 +3263,13 @@ struct write_builder {
                     while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x05' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
                 } else if (*s == '\x05') {
                     // Colon marker: record the spec index where colon appears
-                    // (the colon is just before spec `nspec`).
+                    // (the colon is just before spec `nspec`) and how much of
+                    // the trailing run precedes it.
                     s++;
-                    if (colon_spec < 0) colon_spec = nspec;
+                    if (colon_spec < 0) {
+                        colon_spec = nspec;
+                        colon_trailing_len = (int)current_prefix.size();
+                    }
                     while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x05' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
                 } else {
                     current_prefix += *s;
@@ -3066,7 +3288,8 @@ struct write_builder {
             fmt_parse_cache_store(0, fmt, ParsedFmt{
                 pf_full, specs, spec_prefixes, trailing, _outer_prefix,
                 iter_trailing, nspec, group_break_spec, group_size,
-                group_start_spec, colon_spec, data_spec_start, has_repeat_group});
+                group_start_spec, colon_spec, data_spec_start, has_repeat_group,
+                colon_trailing_len});
             }
         }
 
@@ -3099,12 +3322,13 @@ struct write_builder {
             _fmt_resolve_tab(fp);   // a Tn in the prefix positions THIS value
             const auto& fmt_spec = _spc[item_index];
 
-            // Custom Fortran G / Z / E / D / ES / EN format markers:
-            // dispatch to the shared marker formatter (single source of
-            // truth shared with the internal-WRITE sprintf_builder path).
+            // Custom Fortran G / Z / E / D / ES / EN / kP-scaled F format
+            // markers: dispatch to the shared marker formatter (single source
+            // of truth shared with the internal-WRITE sprintf_builder path).
             if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 &&
                 (fmt_spec[1] == 'G' || fmt_spec[1] == 'Z' || fmt_spec[1] == 'E' ||
-                 fmt_spec[1] == 'D' || fmt_spec[1] == 'S' || fmt_spec[1] == 'N')) {
+                 fmt_spec[1] == 'D' || fmt_spec[1] == 'S' || fmt_spec[1] == 'N' ||
+                 fmt_spec[1] == 'F')) {
                 std::string s = fortran_marker_to_string(fmt_spec, val);
                 fprintf(fp, "%s", s.c_str());
                 item_index++;
@@ -4233,10 +4457,25 @@ struct write_builder {
                         _emit_fmt_text(fp, trailing.c_str());
                 }
             } else if (fmt_parsed && !trailing.empty() && item_index >= nspec) {
-                _emit_fmt_text(fp, trailing.c_str());
+                // The colon (F2018 13.8.1.4): the I/O list ended before any
+                // item reached it, so only the part of the trailing run that
+                // precedes the colon belongs to the record.  The "fewer items
+                // than specifiers" branch below carries the same test; with a
+                // repeated group the item count can reach nspec without ever
+                // consuming the spec after the colon — measured,
+                // `write(*,'("A",2(I0,","),:,"B")') 7, 8` printed a trailing
+                // "B" where gfortran stops at the colon (and the group's own
+                // literal, which precedes it, must survive).
+                if (colon_spec >= 0 && !colon_satisfied)
+                    _emit_fmt_text(fp, trailing.substr(0, (size_t)colon_trailing_len).c_str());
+                else
+                    _emit_fmt_text(fp, trailing.c_str());
             } else if (ever_wrapped && group_size > 0 && !iter_trailing.empty()) {
                 int consumed = item_index - data_spec_start;
                 if (consumed > 0 && consumed % group_size == 0) {
+                    // iter_trailing is the group's own between-iteration
+                    // literal; it lies BEFORE the colon whenever the colon
+                    // follows the group, in which case it is still emitted.
                     _emit_fmt_text(fp, iter_trailing.c_str());
                 }
             }
@@ -4694,7 +4933,10 @@ inline std::string _fmt_numeric_field(const char* spec, bool is_int,
     // overflow rule see the same character count either way (',' and '.' are
     // both one byte).
     bool comma = (conv == 'c');
-    if (w <= 0) return std::string();          // no field: nothing to overflow
+    // w == 0 is a REAL width for the F0.d unlimited field, so it must reach
+    // the branch below; for every other conversion it still means "no field".
+    if (w < 0 || (w == 0 && (is_int || (conv != 'f' && conv != 'c'))))
+        return std::string();
     if (is_int ? (conv != 'd' && conv != 'i')
                : (conv != 'f' && conv != 'c'))
         return std::string();
@@ -4707,6 +4949,10 @@ inline std::string _fmt_numeric_field(const char* spec, bool is_int,
                       d < 0 ? 6 : d, target_zero_sign(dval));
     }
     std::string s(buf);
+    // Fw.0 keeps the decimal point: printf's %.0f drops it, gfortran prints
+    // `3742.`.  Appended here so the width arithmetic and the overflow rule
+    // below measure the field the record will actually hold.
+    if (!is_int && d == 0) s += '.';
     // DC: swap the separator on the finished digits.  Done here, on the
     // assembled field, rather than by teaching printf a ',': the width
     // arithmetic and the overflow rule below must measure the same string
@@ -4719,10 +4965,22 @@ inline std::string _fmt_numeric_field(const char* spec, bool is_int,
         }
         return t;
     };
+    // F0.d — the unlimited field: the value's own width, never padded and
+    // never asterisk-filled.  gfortran drops a leading zero in front of the
+    // point when there is a fraction to carry ("0.0" -> ".0", "0." stays
+    // "0." because d == 0 leaves nothing after the point), which is the same
+    // compact spelling the overflow rule below uses.
+    if (w == 0) {
+        const size_t dot0 = s.find('.');
+        if (dot0 != std::string::npos && _leading_zero_droppable(s, dot0))
+            return sep(s.substr(0, dot0 - 1) + s.substr(dot0));
+        return sep(s);
+    }
     if ((int)s.size() <= w) {
         // Fits: right-justify.  The caller appends the field verbatim.
         return std::string(w - s.size(), ' ') + sep(s);
     }
+
     // Overflow.  The compact form drops the '0' immediately before the
     // decimal point — only for the "0.xxx"/"-0.xxx" shapes, where that zero
     // carries no information (F7.6 on 0.0 -> ".000000").
@@ -4803,6 +5061,17 @@ struct sprintf_builder {
     size_t _range_hi;                 // substring end (1-based, inclusive)
     int nspec = 0;
     int spec_idx = 0;
+    // Colon tracking, the same two facts the external builder keeps
+    // (write_builder::colon_spec/colon_satisfied): colon_spec is the index of
+    // the first spec at or after a ':' and colon_satisfied says an item was
+    // actually consumed there.  F2018 13.8.1.4: the colon terminates format
+    // control when no further items remain, so the text that follows it is
+    // emitted only when an item reaches past it — and the marker itself is
+    // never output (it used to be, as a raw 0x05 byte, because this parser
+    // treats the group markers as literal text and had no colon case at all).
+    int colon_spec = -1;
+    bool colon_satisfied = false;
+    int colon_trailing_len = 0;
     std::vector<std::string> specs;
     // Literal text before each specifier, and after the last one.  Kept
     // separate from the spec itself (mirroring write_builder::write_one_fmt)
@@ -4846,6 +5115,17 @@ struct sprintf_builder {
     int _tab_col = -1;
     size_t _max_pos = 0;   // highest _pos reached (overwrite may retreat _pos)
 
+    // Terminate the record, and take the opportunity to record the extent.
+    // The NUL belongs at the FAR end of what has been written, never at _pos:
+    // a backward Tn/TLn retreats _pos into the middle of the record, so a NUL
+    // there clobbers a character already written (`write(l,'(1X,A,T1,A)')
+    // 'A','B'` lost the 'A' and produced "B\0").  This is the same rule
+    // _emit_sf_text follows; the value arms must follow it too.
+    void _term() {
+        if (_pos > _max_pos) _max_pos = _pos;
+        _buf[_max_pos] = '\0';
+    }
+
     // Resolve a pending Tn/TLn/TRn positioning against the current _pos.
     // Internal WRITE builds into the _buf array, so overwrite = rewind _pos
     // and let the next memcpy overwrite the old bytes.
@@ -4868,6 +5148,14 @@ struct sprintf_builder {
     void _emit_sf_text(const char* text) {
         if (!text) return;
         for (const char* s = text; *s; ) {
+            // Group / reversion / colon markers (\x02..\x07) are STRUCTURAL:
+            // they tell the external-WRITE path where a format group restarts
+            // on a wrapped record and produce no characters of their own
+            // (no_data_literal_bytes strips the same set).  This path has no
+            // format reversion, so emitting them as text put raw control
+            // bytes in the record — measured, `write(o,'(19("."),t1)')` gave
+            // "\x02.\x04.\x04..." instead of nineteen dots.
+            if (*s >= '\x02' && *s <= '\x07') { s++; continue; }
             if (static_cast<unsigned char>(*s) == 0x08) {
                 s++;
                 char op = *s++;
@@ -4912,6 +5200,8 @@ struct sprintf_builder {
             // destructor emits / may normalize).
             nspec = _cached_fmt->nspec;
             trailing = _cached_fmt->trailing;
+            colon_spec = _cached_fmt->colon_spec;
+            colon_trailing_len = _cached_fmt->colon_trailing_len;
             return;
         }
         ParsedFmt _pf;
@@ -4920,6 +5210,8 @@ struct sprintf_builder {
             spec_prefixes = std::move(_pf.spec_prefixes);
             nspec = _pf.nspec;
             trailing = std::move(_pf.trailing);
+            colon_spec = _pf.colon_spec;
+            colon_trailing_len = _pf.colon_trailing_len;
             return;
         }
         std::string pf = fortran_format_to_printf(fmt);
@@ -4931,16 +5223,28 @@ struct sprintf_builder {
         const char* s = pf.c_str();
         // First, collect any literal prefix before the first specifier
         std::string prefix;
-        while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01) { prefix += *s; s++; }
+        while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && static_cast<unsigned char>(*s) != 0x05) { prefix += *s; s++; }
         while (*s) {
-            if (*s == '%') {
+            if (static_cast<unsigned char>(*s) == 0x05) {
+                // Colon: no output of its own.  It marks the position at
+                // which format control terminates when the I/O list has no
+                // more items (see the member docs), so the spec index that
+                // follows it is recorded and the byte is dropped from the
+                // literal run it would otherwise join.
+                s++;
+                if (colon_spec < 0) {
+                    colon_spec = nspec;
+                    colon_trailing_len = (int)prefix.size();
+                }
+                while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && static_cast<unsigned char>(*s) != 0x05) { prefix += *s; s++; }
+            } else if (*s == '%') {
                 if (*(s + 1) == '%') {
                     // Escaped literal '%' (printf %%): text, not a spec.
                     // Decode to one literal '%' in the prefix.
                     prefix += '%';
                     s += 2;
                     // Collect any literal text after the escaped '%'
-                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01) { prefix += *s; s++; }
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && static_cast<unsigned char>(*s) != 0x05) { prefix += *s; s++; }
                 } else {
                     const char* start = s;
                     s++;
@@ -4953,7 +5257,7 @@ struct sprintf_builder {
                     nspec++;
                     prefix.clear();
                     // Collect any literal text after this spec
-                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01) { prefix += *s; s++; }
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && static_cast<unsigned char>(*s) != 0x05) { prefix += *s; s++; }
                 }
             } else if (static_cast<unsigned char>(*s) == 0x01) {
                 // Custom Fortran E/D/G/Z marker: \x01<type><w>.<d>[,<scale>]
@@ -4975,7 +5279,7 @@ struct sprintf_builder {
                 nspec++;
                 prefix.clear();
                 // Collect any literal text after this spec
-                while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01) { prefix += *s; s++; }
+                while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && static_cast<unsigned char>(*s) != 0x05) { prefix += *s; s++; }
             } else {
                 prefix += *s;
                 s++;
@@ -4988,7 +5292,7 @@ struct sprintf_builder {
         trailing = prefix;
         fmt_parse_cache_store(1, fmt, ParsedFmt{
             pf, specs, spec_prefixes, trailing, "", "", nspec,
-            -1, 0, -1, -1, 0, false});
+            -1, 0, -1, colon_spec, 0, false, colon_trailing_len});
     }
 
     // ── Format a single value (consumes one specifier) ──
@@ -5025,6 +5329,10 @@ struct sprintf_builder {
         if (used_idx < (int)_pref_sf.size() && !_pref_sf[used_idx].empty()) {
             _emit_sf_text(_pref_sf[used_idx].c_str());
         }
+        // This item is editing at or after the colon, so the text that follows
+        // the colon is part of the record (see the member docs).  The flag is
+        // what the destructor consults before emitting the trailing run.
+        if (colon_spec >= 0 && used_idx >= colon_spec) colon_satisfied = true;
         _sf_resolve_tab();   // a Tn in the prefix positions THIS value
         // An edit descriptor applies to an item of ITS type only (F2018
         // 12.6.2.3), and an item of the wrong type is an ERROR CONDITION of
@@ -5048,7 +5356,7 @@ struct sprintf_builder {
             if (clen > sizeof(_buf) - _pos - 1) clen = sizeof(_buf) - _pos - 1;
             std::memcpy(_buf + _pos, s.c_str(), clen);
             _pos += clen;
-            _buf[_pos] = '\0';
+            _term();
             return *this;
         }
         // A non-finite real in a numeric edit descriptor is a right-justified
@@ -5077,7 +5385,7 @@ struct sprintf_builder {
                 size_t _nfclen = std::min(_nf.size(), sizeof(_buf) - _pos - 1);
                 std::memcpy(_buf + _pos, _nf.data(), _nfclen);
                 _pos += _nfclen;
-                _buf[_pos] = '\0';
+                _term();
                 return *this;
             }
         }
@@ -5108,7 +5416,7 @@ struct sprintf_builder {
                     if (_pos < sizeof(_buf) - 1) _buf[_pos++] = ' ';
                 }
                 if (_pos < sizeof(_buf) - 1) _buf[_pos++] = letter;
-                _buf[_pos] = '\0';
+                _term();
                 return *this;
             }
         }
@@ -5142,7 +5450,7 @@ struct sprintf_builder {
                         std::memcpy(_buf + _pos, cs, take);
                         _pos += take;
                     }
-                    _buf[_pos] = '\0';
+                    _term();
                     return *this;
                 }
             }
@@ -5192,7 +5500,7 @@ struct sprintf_builder {
                     std::memcpy(_buf + _pos, val.data(), cpy);
                     _pos += (int)cpy;
                 }
-                _buf[_pos] = '\0';
+                _term();
                 return *this;
             }
             // Non-A format for fstring: fall through to snprintf
@@ -5233,7 +5541,7 @@ struct sprintf_builder {
                     std::memcpy(_buf + _pos, val.data(), cpy);
                     _pos += (int)cpy;
                 }
-                _buf[_pos] = '\0';
+                _term();
                 return *this;
             }
             // Non-A format for std::string: %s wants a C string
@@ -5252,7 +5560,7 @@ struct sprintf_builder {
                     size_t cpy = std::min(_fld.size(), sizeof(_buf) - _pos - 1);
                     std::memcpy(_buf + _pos, _fld.data(), cpy);
                     _pos += cpy;
-                    _buf[_pos] = '\0';
+                    _term();
                     return *this;
                 }
             }
@@ -5285,7 +5593,7 @@ struct sprintf_builder {
                         std::memset(_buf + _pos, ' ', pad);
                         _pos += pad;
                     }
-                    _buf[_pos] = '\0';
+                    _term();
                     return *this;
                 }
             } else {
@@ -5338,7 +5646,7 @@ struct sprintf_builder {
             clen = sizeof(_buf) - _pos - 1;
         memcpy(_buf + _pos, part, clen);
         _pos += clen;
-        _buf[_pos] = '\0';
+        _term();
         return *this;
     }
 
@@ -5440,8 +5748,22 @@ struct sprintf_builder {
         // appended here after all values have been formatted.  A statement
         // that met an ERROR CONDITION (see err_met) terminated before this
         // point, so its trailing text is not emitted either.
+        // The colon (F2018 13.8.1.4): when the I/O list ends at or before the
+        // colon, format control terminates there, so the literal run that
+        // follows it is not part of the record.  Text between the colon and
+        // the next spec is that spec's prefix and is therefore already absent
+        // whenever the spec was never reached; what this has to suppress is
+        // the after-the-last-spec run, which is exactly `trailing`.
         if (!err_met && !trailing.empty()) {
-            _emit_sf_text(trailing.c_str());
+            // The colon (F2018 13.8.1.4): when the I/O list ends at or before
+            // the colon, format control terminates there, so only the part of
+            // the trailing run that precedes it belongs to the record.  Text
+            // between the colon and the next spec is that spec's prefix and is
+            // already absent whenever the spec was never reached.
+            if (colon_spec >= 0 && !colon_satisfied)
+                _emit_sf_text(trailing.substr(0, (size_t)colon_trailing_len).c_str());
+            else
+                _emit_sf_text(trailing.c_str());
         }
         // Extent of the formatted record: after a backward Tn/TLn overwrite
         // _pos may sit inside the buffer while _max_pos holds the true end.

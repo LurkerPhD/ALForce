@@ -1260,10 +1260,27 @@ public:
     operator fstring_view() const { return fstring_view(data(), size()); }
     template<typename X>
     fstrs_view& operator=(const X& x) { fstring_view(*this) = x; return *this; }
-    template<typename X>
-    bool operator==(const X& x) const { return fstring_view(*this) == x; }
-    template<typename X>
-    bool operator!=(const X& x) const { return fstring_view(*this) != x; }
+    // The RELATIONAL members are the SCALAR half of the one comparison rule
+    // (``_cmp_scalar_ok_v``, array_v2.h): forwarding to ``fstring_view``
+    // compares this view as ONE CHARACTER, which is what that half means.
+    //
+    // ``==``/``!=`` are NOT defined here, because for them the other half
+    // exists: a CHARACTER array has its own equality (``arr<T,N> == arr<U,N>``
+    // over every comparable element type, and the ``to_arr()`` family over any
+    // other array type), and that half produces the LOGICAL ARRAY Fortran's
+    // array comparison is (F2018 10.1.5.2.2).  As a MEMBER TEMPLATE these two
+    // were the more specialized candidate and won partial ordering against
+    // that family, so ``a /= b`` on two CHARACTER arrays answered a BOOL —
+    // the view's first element compared as one CHARACTER — and ``ANY(a /= b)``
+    // had no candidate at all (measured: `no matching function for call to
+    // 'any(bool)'`, 13 stems; `any(x /= 'abc')` on an array view failed the
+    // same way).  Which comparison an expression gets must not depend on which
+    // side's class declares an operator.
+    //
+    // ``<`` keeps its member: the ARRAY relational family is gated on
+    // arithmetic elements (an ordering between two CHARACTER arrays has no
+    // runtime overload), so this is the only candidate for it and it is not
+    // competing with an array answer.
     template<typename X>
     bool operator<(const X& x) const { return fstring_view(*this) < x; }
 
@@ -2804,33 +2821,81 @@ inline R index(const S& s, const T& sub, bool back = false) {
 }
 
 // ── VERIFY(s, set, back) — find first char NOT in set ──
-
-template<size_t N>
-f2c_i4 verify(const fstring<N>& s, const fstring<N>& set, bool back = false) {
-    const char* src = s.data();
-    const char* set_chars = set.data();
-    size_t set_len = set.len_trim();
-
-    if (set_len == 0) return 1;  // Fortran: VERIFY(s, '') = 1
+//
+// VERIFY is a CHARACTER intrinsic exactly as SCAN is: both operands are
+// CHARACTER(*), and one call site may spell either of them as a literal, a
+// CHARACTER object, a substring or an intrinsic result.  The operand shape is
+// therefore stated the SAME way the rest of this family states it — the
+// (``_sptr``, ``_slen``) pair above — instead of the single
+// ``fstring<N>``/``fstring<N>`` form, which demanded that BOTH operands be
+// objects of the SAME width and so matched none of the spellings the lowering
+// emits: ``verify('ab', '')`` (literal vs literal), ``verify(c1, "1")`` with
+// LEN(STRING) != LEN(SET), a substring receiver
+// (gfortran.dg/verify_2.f90, intrinsic_verify_1.f90, fmt_fw_d.f90).
+//
+// Two rules come for free once the pair states the operands, and both were
+// measured against gfortran 15 under this harness's flags:
+//
+//  * SET is compared at ITS OWN extent, never trimmed.  The old body's
+//    ``len_trim()`` dropped a blank the source declares, so
+//    ``verify('a b', 'ab ')`` (set written with a trailing blank, which IS a
+//    member) answered 2 where gfortran answers 0, and ``verify('x y', s2)``
+//    with ``character(3) :: s2 = 'ab '`` answered 0 where gfortran answers 1.
+//    ``_slen`` states exactly that extent for every shape — N for
+//    ``fstring<N>``, so an OBJECT's trailing blanks count; ``strlen`` for a
+//    literal, so its own written width counts.
+//
+//  * An EMPTY set is not one answer for both directions.  With no member
+//    character the forward scan stops at the FIRST position (1 whenever
+//    LEN(STRING) > 0, 0 when STRING is empty) while the backward scan stops
+//    at the LAST (LEN(STRING)).  The old body returned 1 for both, so
+//    gfortran.dg/verify_2.f90's ``verify('abc', '', .true.) /= 3`` would have
+//    failed had it ever compiled.
+//
+// The walk is the ``_verify_n`` helper's, and ``verify`` is a ONE-STATEMENT
+// forward to it — the same arrangement ``scan``/``_scan_n`` already uses, and
+// it is load-bearing rather than stylistic: ``_sptr`` of an operand that has
+// no pointer of its own (a literal, a substring, an intrinsic result) answers
+// from a temporary that lives until the end of the full-expression CONTAINING
+// its call.  Split over four declarations, each pair would be its own
+// full-expression and the pointer would dangle before the loop reads it —
+// measured as ``verify(c4, "A")`` answering 1 for ``c4 = 'ABBA'`` once another
+// call had reused that stack slot, while the identical call in isolation
+// answered 2.
+inline f2c_i4 _verify_n(const char* src, size_t slen,
+                        const char* set, size_t set_len, bool back) {
+    if (set_len == 0) {
+        // No character is a member: forward reports position 1 (absent for an
+        // empty STRING, which has no position 1), backward LEN(STRING).
+        if (back) return static_cast<f2c_i4>(slen);
+        return slen > 0 ? static_cast<f2c_i4>(1) : static_cast<f2c_i4>(0);
+    }
+    if (slen == 0) return 0;
 
     if (back) {
-        for (size_t i = N; i > 0; i--) {
+        for (size_t i = slen; i > 0; i--) {
             bool found = false;
             for (size_t j = 0; j < set_len; j++) {
-                if (src[i-1] == set_chars[j]) { found = true; break; }
+                if (src[i-1] == set[j]) { found = true; break; }
             }
             if (!found) return static_cast<f2c_i4>(i);
         }
     } else {
-        for (size_t i = 0; i < N; i++) {
+        for (size_t i = 0; i < slen; i++) {
             bool found = false;
             for (size_t j = 0; j < set_len; j++) {
-                if (src[i] == set_chars[j]) { found = true; break; }
+                if (src[i] == set[j]) { found = true; break; }
             }
             if (!found) return static_cast<f2c_i4>(i + 1);
         }
     }
     return 0;
+}
+
+template<typename R = f2c_i4, typename S, typename T>
+inline R verify(const S& s, const T& set, bool back = false) {
+    return static_cast<R>(_verify_n(_sptr(s), _slen(s),
+                                    _sptr(set), _slen(set), back));
 }
 
 // ── ICHAR / CHAR ──

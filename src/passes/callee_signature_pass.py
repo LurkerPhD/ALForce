@@ -249,10 +249,24 @@ class CalleeSignaturePass(Pass):
             for entry in child.entries:
                 if entry.name:
                     ename = entry.name.lower()
+                    # The ENTRY's return kind is its HOST child's (an ENTRY
+                    # shares the host's result variable and, when the host is
+                    # a FUNCTION, its value) — the same rule ``run`` applies
+                    # one level up.  Recording every entry here as a
+                    # SUBROUTINE put a FUNCTION entry's name into
+                    # ``entry_names``, the "returns void" set the expression
+                    # path reads (``_is_subroutine_entry``), so a reference to
+                    # it was lowered as a void call wrapped in a comma
+                    # expression and the value was silently replaced by 0
+                    # (``n2(3)`` → ``(n2_(3), 0)``).
+                    _entry_kind = (HirUnitKind.SUBROUTINE
+                                   if child.kind == HirUnitKind.SUBROUTINE
+                                   else HirUnitKind.FUNCTION)
                     callee_signatures[ename] = self._sig_record(
                         entry.params, child.return_type,
                         result_name=getattr(child, 'result_name', ''),
                         file_id=getattr(hu, 'file_id', ''),
-                        kind=HirUnitKind.SUBROUTINE, is_entry=True)
-                    entry_names.add(ename)
+                        kind=_entry_kind, is_entry=True)
+                    if _entry_kind == HirUnitKind.SUBROUTINE:
+                        entry_names.add(ename)
             self._scan_contains(child, callee_signatures, entry_names)

@@ -71,6 +71,32 @@ ARRAY_SCALAR_INQUIRY_INTRINSICS = frozenset({
     "COUNT",   # COUNT(MASK[,DIM][,KIND])  -> INTEGER scalar (default kind)
 })
 
+# ── Inquiries whose result IS the operand's own SHAPE ──────────────
+# SHAPE(ARRAY) is ARRAY's extents and LBOUND/UBOUND(ARRAY[,DIM]) are its
+# bounds — the operand's RANK and EXTENTS are the answer (F2018 16.9.109 /
+# 16.9.168 / 16.9.196), not a reduction of its values.  The distinction is
+# what makes the ARRAY SECTION form answer differently from every other
+# intrinsic: the lowering materializes an array expression operand through
+# its own ``to_arr()`` hook (a flat rank-1 temporary) because a value-reading
+# intrinsic wants the elements, and that materialization is exactly what
+# DESTROYS the two facts these three report.  Measured:
+# ``SHAPE(a(1:1, i:j:1))`` emitted ``f2c::shape(<section>.to_arr())`` and
+# answered ``(0)`` where gfortran answers ``(1, 0)``.
+#
+# So these are the names whose operand must be handed over AS WRITTEN.  The
+# set states the rule; it is not a list of cases that happened to agree with
+# today's tests (MAXLOC/MINLOC are absent on purpose: their result is the
+# POSITIONS of the operand's values, so they read the elements and keep the
+# materialization).
+#
+# Keys are UPPER CASE Fortran names (铁律 6c) — never the resolved C++
+# runtime name.
+SHAPE_INQUIRY_INTRINSICS = frozenset({
+    "SHAPE",   # SHAPE(ARRAY[,KIND])            -> ARRAY's extents
+    "LBOUND",  # LBOUND(ARRAY[,DIM][,KIND])     -> ARRAY's lower bounds
+    "UBOUND",  # UBOUND(ARRAY[,DIM][,KIND])     -> ARRAY's upper bounds
+})
+
 # name -> result RANK rule, for the result of an ARRAY TRANSFORM (the
 # element type is the FIRST argument's, unwrapped).  The rule is one of:
 #   ``int``          the standard fixes the result rank: PACK's result is
@@ -690,6 +716,16 @@ FORTRAN_INTRINSIC_TO_C = {
     # SOURCE LINE as `ieee_is_nan`, which lowered correctly
     # (016-json-fortran SRC/json_string_utilities.cpp).
     "IEEE_IS_FINITE": "f2c::ieee_is_finite",
+    # ISNAN(X) — the processor's own "X is not a number" inquiry, the same
+    # test IEEE_IS_NAN above performs (same argument class, same default
+    # LOGICAL result), so it names the same runtime entry rather than a
+    # second implementation of one predicate.  gfortran recognizes it and
+    # expands it inline (a probe object references no symbol at all for it,
+    # unlike an external procedure), so it belongs to this table and not to
+    # the external-call path — which is where a missing entry sent it, and
+    # why the emitted `isnan_` had no definition anywhere
+    # (gcc-15 gfortran.dg / isnan_1.f90, nan_3.f90, nearest_3.f90).
+    "ISNAN": "f2c::ieee_is_nan",
     # ISO_FORTRAN_ENV I/O-status inquiries (F2018 16.9.98/99): true iff the
     # argument IS the processor's end-of-file / end-of-record IOSTAT value.
     # The two values are ISO_FORTRAN_ENV's IOSTAT_END / IOSTAT_EOR, whose
@@ -780,6 +816,30 @@ FORTRAN_INTRINSIC_TO_C = {
     "ITIME":       "f2c::itime",
     "IDATE":       "f2c::idate",
     "GETARG":      "f2c::getarg",
+    # ── gfortran streaming-I/O / process extensions ──
+    # These are gfortran builtins, not external procedures: a probe object
+    # references `_gfortran_fgetc_i4_sub` / `_gfortran_fputc_i4_sub` /
+    # `_gfortran_ftell_i8_sub` / `_gfortran_unlink_i4_sub` / `_gfortran_abort`
+    # / `_gfortran_mclock` for them, so the compiler knows and serves each
+    # one.  Without a table entry a CALL took the external-procedure path and
+    # emitted `fgetc_` / `fputc_` / `ftell_` / `unlink_` / `abort_` /
+    # `mclock_` — symbols no library defines (gcc-15 gfortran.dg /
+    # fgetc_1.f90, fgetc_2.f90, ftell_1.f90, ftell_2.f90, list_read_9.f90,
+    # open_new.f90, pr81509_1.f90, dollar_edit_descriptor_4.f90, mclock.f90).
+    #
+    # The three that also name a stdio function get the `fortran_` prefix:
+    # this runtime CALLS the stdio `fgetc`/`fputc`/`ftell` unqualified
+    # (unit_manager.h, write.h), and an unqualified call from inside
+    # ``namespace f2c`` would find the new member first.  The prefix
+    # disambiguates, exactly as ``f2c::fortran_pause`` does against the C
+    # ``pause``; it is not the redundant kind rule 7 forbids.
+    "FGETC":       "f2c::fortran_fgetc",
+    "FPUTC":       "f2c::fortran_fputc",
+    "FTELL":       "f2c::fortran_ftell",
+    "UNLINK":      "f2c::unlink",
+    "ABORT":       "f2c::abort",
+    "MCLOCK":      "f2c::mclock",
+    "MCLOCK8":     "f2c::mclock8",
     "POW":         "f2c::pow",
     "STOP":        "f2c::stop",
     "FLUSH":       "f2c::flush",
@@ -1142,6 +1202,20 @@ BUILTIN_ARG_STRATEGY = {
     # generic external-call path did to MOVE_ALLOC and why the emitted
     # ``move_alloc_`` call could not even have the right shape.
     "move_alloc":     "passthrough",
+    # ABORT / FGETC / FPUTC / FTELL / UNLINK — the gfortran streaming-I/O and
+    # process extensions.  Each argument is read or written AS WRITTEN: the
+    # UNIT is an expression the fixture passes as a literal (`fgetc(10,s,st)`),
+    # so any `&`-taking strategy would take the address of a literal; the
+    # STATUS/offset argument is an INTENT(OUT) variable the runtime binds by
+    # non-const reference; and the CHARACTER argument is the fstring OBJECT,
+    # because the runtime has to see its declared length to blank-pad it the
+    # way the gfortran helper does (`cf_strcpy`).  The runtime signatures are
+    # written to match that shape.
+    "abort":          "passthrough",
+    "fgetc":          "passthrough",
+    "fputc":          "passthrough",
+    "ftell":          "passthrough",
+    "unlink":         "passthrough",
     # MVBITS(FROM, FROMPOS, LEN, TO, TOPOS): only TO is INTENT(INOUT); FROM
     # and the three positions are INTENT(IN) and are read as VALUES, so the
     # runtime signature is `(F, P, L, T&, TP)` and every argument passes as

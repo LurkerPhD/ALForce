@@ -563,6 +563,159 @@ inline void flush(int unit) {
     if (fp) fflush(fp);
 }
 
+// ═══════════════════════════════════════════════════════════════
+// FGETC / FPUTC / FTELL / UNLINK — gfortran's streaming extensions
+// ═══════════════════════════════════════════════════════════════
+//
+// Single-character streaming I/O on a Fortran unit, plus its byte offset and
+// the file-removal call.  gfortran serves these from `_gfortran_fgetc_i4_sub`
+// / `_gfortran_fputc_i4_sub` / `_gfortran_ftell_i8_sub` /
+// `_gfortran_unlink_i4_sub`; the `fortran_` prefix on the first three is a
+// collision guard, because this runtime calls the stdio functions of those
+// names unqualified (see intrinsics.FORTRAN_INTRINSIC_TO_C).
+//
+// The observable contract is gfortran's, and every part of it is asserted by
+// the fixtures:
+//
+//   * a unit that is not connected is a RESULT, never a crash — FGETC/FPUTC
+//     report status -1, FTELL reports -1 (`call fgetc(12,s,st)` on unit 12,
+//     which was never opened);
+//   * FGETC assigns the ONE character it read to the whole CHARACTER
+//     argument, blank-padded to the argument's declared length (`s` becomes
+//     "a    "); at end-of-file it assigns the EMPTY string, i.e. blanks the
+//     argument, while a unit that is not connected leaves it alone;
+//     (measured against gfortran, both cases);
+//   * FPUTC writes only the FIRST character of its CHARACTER argument, so the
+//     trailing blanks of ``"3 "`` do not reach the file;
+//   * STATUS is optional, and 0 means success.
+//
+// The bytes go through the same FILE* the WRITE/READ builders use, so a
+// REWIND before a FGETC lands on the first byte the last WRITE produced.
+
+// FGETC(UNIT, C [, STATUS]) — read one character.  gfortran also accepts the
+// deprecated FUNCTION form in a legacy-source dialect (`st = fgetc(10,s)`),
+// so the two-argument form RETURNS the status and a caller that wants the
+// STATUS out-parameter uses the three-argument overload.
+// STATUS is the caller's own INTEGER, addressed through a template rather than
+// forced to one width: under ``-fdefault-integer-8`` a default INTEGER is
+// ``f2c_i8``, so a fixed ``f2c_i4&`` could not bind the variable the fixture
+// passes (gap_dg_fgetc_1 does not compile in the 8-byte configuration
+// otherwise).  The value written is -1 or 0, which is the same in both.
+template <size_t N, typename T>
+inline f2c_i4 fortran_fgetc(f2c_i4 unit, f2c::fstring<N>& c, T& status) {
+    FILE* fp = units().get_fp(unit);
+    if (fp == nullptr) {
+        status = -1;
+        return status;
+    }
+    const int ch = fgetc(fp);
+    if (ch == EOF) {
+        // End-of-file BLANKS the argument; a unit that is not connected (the
+        // branch above) leaves it as it was.  Both are measured, and they
+        // differ: gfortran assigns the empty string here, blank-padded to the
+        // declared length, and returns early without touching C when no unit
+        // is found.
+        c = "";
+        status = -1;
+        return status;
+    }
+    // ``fstring::operator=(char)`` blanks the whole object and puts the
+    // character in position 1 — the cf_strcpy the gfortran helper performs.
+    c = static_cast<char>(ch);
+    status = 0;
+    return status;
+}
+
+template <size_t N>
+inline f2c_i4 fortran_fgetc(f2c_i4 unit, f2c::fstring<N>& c) {
+    f2c_i4 status = 0;
+    return fortran_fgetc(unit, c, status);
+}
+
+// FPUTC(UNIT, C [, STATUS]) — write the first character of C.  A CHARACTER
+// literal may arrive as a plain C string (``call fputc(10,"2",st)``), so the
+// pointer form is an overload rather than a conversion.
+template <size_t N, typename T>
+inline f2c_i4 fortran_fputc(f2c_i4 unit, const f2c::fstring<N>& c, T& status) {
+    FILE* fp = units().get_fp(unit);
+    if (fp == nullptr) {
+        status = -1;
+        return status;
+    }
+    status = (fputc(c.data()[0], fp) == EOF) ? -1 : 0;
+    return status;
+}
+
+template <typename T>
+inline f2c_i4 fortran_fputc(f2c_i4 unit, const char* c, T& status) {
+    FILE* fp = units().get_fp(unit);
+    if (fp == nullptr) {
+        status = -1;
+        return status;
+    }
+    status = (fputc(c[0], fp) == EOF) ? -1 : 0;
+    return status;
+}
+
+template <size_t N>
+inline f2c_i4 fortran_fputc(f2c_i4 unit, const f2c::fstring<N>& c) {
+    f2c_i4 status = 0;
+    return fortran_fputc(unit, c, status);
+}
+
+inline f2c_i4 fortran_fputc(f2c_i4 unit, const char* c) {
+    f2c_i4 status = 0;
+    return fortran_fputc(unit, c, status);
+}
+
+// FTELL(UNIT, OFFSET) — the unit's current byte offset, -1 when the unit is
+// not connected.  OFFSET is INTEGER(8) in every gfortran fixture; the kind
+// the caller declares is the kind the ABI slot has, so the entry takes the
+// TEMPLATE and writes through it rather than forcing one width.  gfortran
+// also accepts the deprecated zero-argument-extra function form
+// (``if (ftell(10) /= 0)``), which is the one-argument overload.
+template <typename T>
+inline void fortran_ftell(f2c_i4 unit, T& offset) {
+    FILE* fp = units().get_fp(unit);
+    offset = (fp == nullptr) ? static_cast<T>(-1)
+                             : static_cast<T>(std::ftell(fp));
+}
+
+inline f2c_i8 fortran_ftell(f2c_i4 unit) {
+    f2c_i8 offset = 0;
+    fortran_ftell(unit, offset);
+    return offset;
+}
+
+// UNLINK(FILE [, STATUS]) — remove FILE.  STATUS is 0 on success and the
+// nonzero errno the removal failed with otherwise, which is what gfortran's
+// `_gfortran_unlink_i4_sub` reports.  It is templated for the same reason
+// FGETC's is: a default INTEGER is 8 bytes under -fdefault-integer-8.
+template <typename T>
+inline void unlink(const char* file, T& status) {
+    std::string name(file);
+    trim_filename(name);
+    status = (std::remove(name.c_str()) == 0) ? 0 : errno;
+}
+
+inline void unlink(const char* file) {
+    f2c_i4 status = 0;
+    unlink(file, status);
+}
+
+template <size_t N, typename T>
+inline void unlink(const f2c::fstring<N>& file, T& status) {
+    std::string name(file.data(), file.size());
+    trim_filename(name);  // a character variable is blank-padded, not NUL-ended
+    status = (std::remove(name.c_str()) == 0) ? 0 : errno;
+}
+
+template <size_t N>
+inline void unlink(const f2c::fstring<N>& file) {
+    f2c_i4 status = 0;
+    unlink(file, status);
+}
+
 // ── Parsed-read-format cache ──
 // READ statements with the same literal format repeat constantly (e.g.
 // fornum_ parsing "12" one digit at a time with "(I1)", or a bulk-data
@@ -694,10 +847,69 @@ inline void read_fmt_cache_store(const char* fmt, ParsedReadFmt&& in) {
 // forever — the observed eddN hang: `dgebal_` called 141,495 times with
 // N stuck at 5 while the pure-Fortran build finished in 0.00s.
 //
+// The processor's own NaN / Infinity spellings.
+//
+// A REAL input value may be written in the processor's own form (F2018
+// 13.10.3.2 for list-directed input), and both reference processors' form is
+// C's: `NAN`, `NAN(<n-char-sequence>)`, `INF`, `INFINITY`, case-insensitive,
+// with an optional leading sign.  These are the exact spellings `strtod`
+// itself accepts, so recognising them here is a matter of passing the token
+// THROUGH this normalizer rather than converting it — the digit scan below
+// finds no digit in `nan` and returns nullptr, and the value then read as
+// 0.0 (gap_dg_nan_3 / gap_dg_nan_6).
+//
+// Measured on gfortran 15.2, `read(str,*) r`:
+//
+//   ACCEPTED (iostat 0): nan NAN -nan +nan inf INF infinity inFiniTY -inf
+//                        +inf nan(abc) NAN(123) NAN()
+//   REJECTED (iostat /= 0, value untouched): infin nanx infx nan( infinityy
+//
+// — i.e. exactly strtod's grammar: the optional parenthesised sequence must
+// be CLOSED, and nothing may follow the matched word.  The trailing-junk
+// check in `parse_fortran_number` is what enforces the second half, so this
+// helper only has to return the end of the spelling it recognised.
+//
+// Returns the end of the spelling, or nullptr when *tok* does not begin one.
+inline const char* _nan_or_inf_end(const char* tok) {
+    auto ci = [](char c, char w) {
+        return std::toupper(static_cast<unsigned char>(c)) == w;
+    };
+    const char* p = tok;
+    if (*p == '+' || *p == '-') ++p;
+    const char* q = nullptr;
+    if (ci(p[0], 'N') && ci(p[1], 'A') && ci(p[2], 'N')) {
+        q = p + 3;
+        if (*q == '(') {
+            const char* close = q + 1;
+            while (*close && *close != ')') ++close;
+            if (*close != ')') return nullptr;   // unclosed — not this spelling
+            q = close + 1;
+        }
+    } else if (ci(p[0], 'I') && ci(p[1], 'N') && ci(p[2], 'F')) {
+        q = p + 3;
+        if (ci(q[0], 'I') && ci(q[1], 'N') && ci(q[2], 'I')
+                && ci(q[3], 'T') && ci(q[4], 'Y')) {
+            q += 5;
+        }
+    } else {
+        return nullptr;
+    }
+    return q;
+}
+
 // Returns the end of the numeric text, or nullptr when *tok* does not
 // start a number.
 inline const char* fortran_number_to_c(const char* tok, char* out,
                                        size_t cap) {
+    // A NaN/Infinity spelling is already C syntax, so it passes through
+    // verbatim (see _nan_or_inf_end).
+    if (const char* ni = _nan_or_inf_end(tok)) {
+        const size_t len = static_cast<size_t>(ni - tok);
+        if (len + 1 > cap) return nullptr;
+        std::memcpy(out, tok, len);
+        out[len] = '\0';
+        return ni;
+    }
     size_t o = 0;
     const char* p = tok;
     if ((*p == '+' || *p == '-') && o + 1 < cap) out[o++] = *p++;
@@ -864,7 +1076,17 @@ inline bool _cx_take(FILE* fp, _cx_tok& t) {
     // Split at the first ',' — before it is the real part, after it (if
     // anything) is the imaginary part, both inside this one token.
     char* after_comma = nullptr;
-    for (char* q = p; *q; ++q) {
+    for (char* q = p; *q; ) {
+        // A NaN/Infinity spelling carries its OWN parentheses — `NAN(0x111)`
+        // — and those are part of the NUMBER, not delimiters of the complex
+        // value.  Skipping the matched spelling whole is what keeps
+        // `(NAN(0x111),0.0)` one value whose real part is a NaN; reading the
+        // payload's ')' as the complex value's own terminator truncated the
+        // real part to `NAN(0x111` and failed the read (gap_dg_nan_6).
+        if (const char* ni = _nan_or_inf_end(q)) {
+            q = const_cast<char*>(ni);
+            continue;
+        }
         if (*q == ')' ) { t.closed = true; *q = '\0'; break; }
         if (*q == ',') {
             t.comma = true;
@@ -881,10 +1103,20 @@ inline bool _cx_take(FILE* fp, _cx_tok& t) {
             after_comma = q + 1;
             break;
         }
+        ++q;
     }
     if (after_comma != nullptr) {
-        for (char* q = after_comma; *q; ++q)
+        // Same NaN/Infinity skip as above: `(0.0,-NaN(123))` puts a ')' in
+        // the IMAGINARY part's spelling, and reading it as the complex
+        // value's terminator truncated that part to `-NaN(123`.
+        for (char* q = after_comma; *q; ) {
+            if (const char* ni = _nan_or_inf_end(q)) {
+                q = const_cast<char*>(ni);
+                continue;
+            }
             if (*q == ')') { t.closed = true; *q = '\0'; break; }
+            ++q;
+        }
         char* s = after_comma;
         while (*s == ' ' || *s == '\t') ++s;
         if (*s != '\0' && parse_fortran_number(s, t.second_value))

@@ -970,6 +970,86 @@ def implied_do_values(node: HirImpliedDo,
     return out
 
 
+def implied_shape_extent(expr: Optional[HirExpr],
+                         param_values: Optional[Dict[str, str]] = None,
+                         renames: Optional[Mapping[str, str]] = None,
+                         flags: Optional[TypeMappingFlags] = None
+                         ) -> Optional[int]:
+    """The ELEMENT COUNT an implied-shape array declaration takes from *expr*.
+
+    ``INTEGER, PARAMETER :: p(*) = [7, 11]`` is an IMPLIED-SHAPE array
+    (F2018 5.4.7 / R510): the ``*`` is not an assumed size, it is the
+    declaration saying "the shape is the value's".  The count is therefore
+    the number of elements the value denotes, which is the same quantity the
+    element-list renderer walks — one element per ordinary value, plus the
+    values each ac-implied-do contributes (F2018 7.8: "an array constructor's
+    elements are the values", each ac-implied-do contributing its body's
+    values once per iteration).
+
+    ``implied_do_values`` owns WHICH values a DO iterates, so this counts
+    through it rather than re-deriving the trip count.  A nested implied-do
+    whose bounds name the ENCLOSING do-variable is refused (``None``), not
+    multiplied: its per-iteration count is not a constant of the outer
+    construct's parameters.
+
+    ``None`` — never a guess — for anything whose count this fold cannot
+    state; the caller then keeps whatever it had rather than declaring a
+    wrong shape.  A non-constructor array EXPRESSION (``[real :: ([1])] **
+    2.0``) is covered by ``_array_element_exprs``, which renders exactly the
+    elements such an expression denotes.
+    """
+    if isinstance(expr, HirArrayConstructor):
+        elements = _array_element_exprs(expr)
+        if elements is not None:
+            return len(elements)
+        total = 0
+        for e in expr.elements:
+            if e is None:
+                return None
+            if isinstance(e, HirImpliedDo):
+                n = _implied_do_element_count(e, param_values, renames, flags)
+                if n is None:
+                    return None
+                total += n
+            else:
+                total += 1
+        return total
+    elements = _array_element_exprs(expr)
+    if elements is not None:
+        return len(elements)
+    return None
+
+
+def _implied_do_element_count(node: HirImpliedDo,
+                              param_values: Optional[Dict[str, str]],
+                              renames: Optional[Mapping[str, str]] = None,
+                              flags: Optional[TypeMappingFlags] = None
+                              ) -> Optional[int]:
+    """How many values one ac-implied-do contributes, or ``None``.
+
+    ``len(implied_do_values(...)) * <values per iteration>`` — the body may
+    itself hold a nested implied-do, and a nested do is resolved against the
+    table WITHOUT the enclosing construct's do-variable, exactly as
+    ``_implied_do_elements`` does not yet have it bound at this point.  A
+    bound that needs it therefore answers ``None`` and the caller refuses.
+    """
+    vals = implied_do_values(node, param_values, renames, flags)
+    if vals is None:
+        return None
+    per_iteration = 0
+    for item in node.body:
+        if item is None:
+            return None
+        if isinstance(item, HirImpliedDo):
+            n = _implied_do_element_count(item, param_values, renames, flags)
+            if n is None:
+                return None
+            per_iteration += n
+        else:
+            per_iteration += 1
+    return len(vals) * per_iteration
+
+
 def _implied_do_elements(node: HirImpliedDo,
                          param_values: Optional[Dict[str, str]],
                          struct_types: Optional[Dict[str, list]] = None,

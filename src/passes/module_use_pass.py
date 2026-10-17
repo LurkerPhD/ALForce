@@ -477,9 +477,30 @@ class ModuleUsePass(Pass):
                 continue
             mname = hu.name.lower()
             for child in hu.contains:
-                if child.name:
-                    module_proc_map[child.name.lower()] = mname
+                for name in ModuleUsePass._module_symbol_names(child):
+                    module_proc_map[name] = mname
         return module_proc_map
+
+    @staticmethod
+    def _module_symbol_names(child: HirUnit) -> Set[str]:
+        """Every name a module's CONTAINS child publishes at a module symbol.
+
+        A procedure of a module is reached at ``F2C_ABI_MODULE(mod, name)``,
+        and so is each of its ENTRY points: the definition side emits an ENTRY
+        as a function of the SAME module (``entry_hir``), so a reference to
+        the entry name must be mangled with that module — otherwise it is
+        emitted as the bare ``F2C_ABI_PROC(name)``, a symbol nothing defines
+        ('n2' was not declared in this scope).  Both maps below are built from
+        this one traversal, so a name cannot be a module member in one and
+        missing from the other; ``entry_names_of`` is the shared ENTRY
+        authority (AGENTS.md rule 8).
+        """
+        from src.hir.entries import entry_names_of
+        names: Set[str] = set()
+        if child.name:
+            names.add(child.name.lower())
+        names.update(entry_names_of(child))
+        return names
 
     @staticmethod
     def _build_module_proc_members(h_units: List[HirUnit]) -> Dict[str, Set[str]]:
@@ -488,13 +509,16 @@ class ModuleUsePass(Pass):
         The non-flattening companion of ``_build_module_proc_map``: two modules
         may each declare a procedure of the same name, and the flat map keeps
         only one of them.  This keeps both, so a caller can be answered about
-        its OWN module.
+        its OWN module.  ENTRY points are included for the same reason they
+        are in the flat map (``_module_symbol_names``).
         """
         members: Dict[str, Set[str]] = {}
         for hu in h_units:
             if hu.kind != HirUnitKind.MODULE:
                 continue
-            names = {child.name.lower() for child in hu.contains if child.name}
+            names: Set[str] = set()
+            for child in hu.contains:
+                names |= ModuleUsePass._module_symbol_names(child)
             if names:
                 members[hu.name.lower()] = names
         return members

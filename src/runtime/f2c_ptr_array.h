@@ -87,6 +87,32 @@ struct ptr_array {
     const T* begin() const { return data_; }
     const T* end() const { return data_ + size_; }
 
+    // Fortran SCALAR assignment: p = 0.0  →  broadcast over the elements.
+    //
+    // Intrinsic assignment (F2018 10.2.1.3) writes the VALUE into the
+    // existing object; for a POINTER it never re-associates the pointer, so
+    // this fills the elements the pointer ALREADY HAS and allocates nothing.
+    // A scalar is conformable with any shape, so it reaches every element —
+    // the whole array, not just the first.
+    //
+    // The elements are the ones the pointer currently holds.  A
+    // DISASSOCIATED (or zero-length) pointer has none to write, and
+    // referencing one is not conforming Fortran — gfortran itself faults on
+    // it.  Guarding on ``size_`` rather than dereferencing ``data_`` keeps
+    // the write a no-op there, the same safe sink ``operator()`` and
+    // ``flat_elem`` document for the accesses Fortran leaves undefined; it
+    // is deliberately NOT asserted by a test, since the reference program
+    // cannot state that case either.
+    //
+    // The constraint admits only the ELEMENT type (and what converts to it,
+    // via the implicit conversion of ``v``): a scalar of an incompatible type
+    // resolves elsewhere and is a loud build failure, not a silent
+    // reinterpretation.
+    ptr_array& operator=(const T& v) {
+        for (std::size_t i = 0; i < size_; ++i) data_[i] = v;
+        return *this;
+    }
+
     // Fortran array constructor assignment: p = {1.0, 2.0, 3.0}
     ptr_array& operator=(std::initializer_list<T> il) {
         if (owns_) delete[] data_;

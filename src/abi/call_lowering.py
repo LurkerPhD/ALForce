@@ -503,25 +503,43 @@ def _wrap_external_func(ea: object, mod_name: str = "") -> CppExpression:
     return named_procedure_address(getattr(ea, 'name', '') or "", mod_name)
 
 
+def contained_proc_address(name: str) -> CppExpression:
+    """The code address of a CONTAINS (internal) procedure, by its name.
+
+    An internal procedure is lowered to a C++ lambda, not to a linker
+    symbol, so its address is the closure object's own; the runtime's
+    ``f2c::proc_address`` produces the value the ABI's opaque ``void*``
+    carries.  ONE producer for every site that hands one out — a
+    ``procedure(iface)`` actual (``_wrap_contained_proc``) and the
+    right-hand side of a procedure-pointer assignment
+    (``wrap_proc_pointer_target``) — so the two can never spell the same
+    address differently.  The spelling of the helper lives in
+    ``abi/names``; the expression is a plain call so no C++ syntax is
+    decided here.
+
+    The name must be spelled exactly as the lambda is DECLARED
+    (``lower_to_cppir._lower_one_contained``), and the declaration takes the
+    C++-identifier escape (``AbiTarget.safe_ident``): nothing is reserved in
+    Fortran outside a type-spec (F2018 6.3.2), so an internal procedure may
+    be called ``double`` or ``div`` while ``auto double = [&]...`` is not
+    C++.  Same one escape authority as every other emitted identifier
+    (AGENTS.md invariant 4) — an address taken with the raw name against an
+    escaped declaration is a ``'double_' was not declared`` build failure.
+    """
+    from src.abi.mangle import safe_ident
+    from src.abi.names import proc_address_fn_name
+    return CppFunctionCall(name=proc_address_fn_name(),
+                           args=[CppVariableRef(name=safe_ident(name))])
+
+
 def _wrap_contained_proc(ea: object) -> CppExpression:
     """Wrap an internal (CONTAINS) procedure actual as a code address.
 
-    An internal procedure is lowered to a C++ lambda, not to a linker
-    symbol: its value is the closure OBJECT's own address, so it goes
-    through the runtime's ``f2c::proc_address`` rather than through
-    ``_wrap_external_func``'s ``&<mangled name>`` (a symbol nothing
-    defines).  The spelling of the helper lives in ``abi/names``; the
-    expression is a plain call so no C++ syntax is decided here.
-
-    The name is spelled exactly as the lambda is DECLARED
-    (``lowering.call_hir`` / ``_lower_one_contained``: the lowercased child
-    name, escaped nowhere), so the reference and the declaration cannot
-    diverge.
+    The spelling is ``contained_proc_address``'s — the same one a
+    procedure-pointer assignment asks for — so an actual and an assignment
+    of one internal procedure cannot disagree.
     """
-    ea_name = ea.name.lower() if hasattr(ea, 'name') else ""
-    from src.abi.names import proc_address_fn_name
-    return CppFunctionCall(name=proc_address_fn_name(),
-                           args=[CppVariableRef(name=ea_name)])
+    return contained_proc_address(ea.name.lower() if hasattr(ea, 'name') else "")
 
 
 def _wrap_external_dummy(ea: object,
@@ -542,23 +560,34 @@ def _wrap_external_dummy(ea: object,
 
 
 def wrap_proc_pointer_target(name: str, is_param: bool,
-                             mod_name: str = "") -> CppExpression:
+                             mod_name: str = "",
+                             is_internal: bool = False) -> CppExpression:
     """C++ value for the right-hand side of a procedure-pointer assignment.
 
     A procedure pointer's value is a code address, and the whole ABI models
     one as an opaque ``void*`` (``arg_classes.py`` ``external_dummy`` /
-    ``external_func``).  The two producers differ only in where that address
-    already lives: a dummy parameter's ``_p_*`` slot IS the value, while a
-    named procedure must have its address taken and cast.  Spelling the
-    dummy's slot goes through ``param_void_ptr_name``/``safe_ident`` so a
+    ``external_func``).  The producers differ only in where that address
+    already lives: a dummy parameter's ``_p_*`` slot IS the value, a
+    CONTAINS (internal) procedure's lives in its closure object, and any
+    other named procedure must have its address taken and cast.  Spelling
+    the dummy's slot goes through ``param_void_ptr_name``/``safe_ident`` so a
     name that collides with a C++ keyword or a libc global gets the same
     trailing escape the signature builder gave the parameter — building
     ``_p_{name}`` from the raw Fortran name would name a parameter that does
     not exist (the same defect ``_lower_func_ptr_call`` documents).
+
+    *is_internal* is the caller's answer to ``is_internal_procedure`` — the
+    symbol table's own statement that the name is a CONTAINS child lowered
+    to a lambda, which has no linker symbol for ``declared_symbol`` to spell.
+    It is the SAME predicate the argument classifier asks before stamping
+    ``contained_proc``, so an internal procedure handed over as an actual and
+    one assigned to a procedure pointer are answered by one rule.
     """
     from src.abi.calling import param_void_ptr_name
     from src.abi.mangle import safe_ident
     from src.cpp_ir.nodes import CppParam
+    if is_internal:
+        return contained_proc_address(name)
     if is_param:
         return CppVariableRef(name=param_void_ptr_name(CppParam(
             name=safe_ident(name), type=CppFundamentalType("void", 0),

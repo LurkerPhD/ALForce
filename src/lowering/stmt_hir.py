@@ -5223,9 +5223,11 @@ def _lower_proc_pointer_value(target: Optional[HirExpr],
         return CppLiteral(value="nullptr")
     if isinstance(target, HirVariable):
         name = target.name.lower()
+        gs = ctx.global_symbols
         return wrap_proc_pointer_target(
-            name, is_param=ctx.global_symbols.is_dummy_param(name),
-            mod_name=module_proc_owner(name, ctx))
+            name, is_param=gs.is_dummy_param(name),
+            mod_name=module_proc_owner(name, ctx),
+            is_internal=gs.is_internal_procedure(name))
     # A component or another procedure pointer already holds the address.
     return lower_expr(target, ctx)
 

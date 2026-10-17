@@ -31,6 +31,7 @@ from src.hir.dim_expr import cpp_name_of
 from src.hir.keyword_args import associate_actuals
 from src.lowering.expr_hir import (lower_expr, LowerContext, resolve_rename,
                                    module_proc_owner, bind_c_symbol,
+                                   contained_ident,
                                    _type_bound_binding,
                                    _resolve_struct_name,
                                    _is_array_value_expr,
@@ -542,15 +543,32 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                 _lbs = _hp_dims.lower_bounds or ["1"] * _rank
                 _lb_str = ", ".join(
                     f"static_cast<ptrdiff_t>({lb})" for lb in _lbs)
+                _desc_args = [_data,
+                              CppLiteral(value="{" + _dims + "}"),
+                              CppLiteral(value="{" + _lb_str + "}")]
+                # A CHARACTER element's stride is a RUNTIME value, and the
+                # descriptor is what carries it: its element type is the
+                # zero-length marker, so the three-argument factory records one
+                # byte per element while the callee addresses every element
+                # through the recorded span.  Fortran's own caller writes it
+                # (-fdump-tree-original: ``parm.7.span = 7; show (&parm.7, &n,
+                # 7)``).  The value is the same hidden element length the block
+                # below passes in the ABI slot — one helper, so the span and
+                # the slot cannot disagree; when it is None that block raises
+                # rather than let a guessed stride through.
+                if _dummy_is_char:
+                    _desc_len = char_array_hidden_len(
+                        chl, arg_expr, getattr(ea, 'cpp_type', None),
+                        char_array_elem_len(getattr(ea, 'cpp_type', None)))
+                    if _desc_len is not None:
+                        _desc_args.append(_desc_len)
                 extra_stmts.append(CppVarDecl(
                     name=_dname,
                     type=CppFundamentalType("auto", 0),
                     init_expr=CppFunctionCall(
                         name=fortran_descriptor_type_name(
                             _elem_name, _rank) + "::from_contiguous",
-                        args=[_data,
-                              CppLiteral(value="{" + _dims + "}"),
-                              CppLiteral(value="{" + _lb_str + "}")])))
+                        args=_desc_args)))
                 call_args.append(CppAddrOf(
                     inner=CppVariableRef(name=_dname)))
             if _dummy_is_char:
@@ -607,8 +625,9 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
 
 def _empty_call_stmt(name: str, ctx: LowerContext) -> List[CppStatement]:
     """Build the statement for a zero-argument call."""
-    if name in ctx.contained_names:
-        return [CppExprStmt(expr_obj=CppFunctionCall(name=name, args=[]))]
+    _child_ident = contained_ident(name, ctx)
+    if _child_ident is not None:
+        return [CppExprStmt(expr_obj=CppFunctionCall(name=_child_ident, args=[]))]
     if not ctx.global_symbols.is_procedure(name) and ctx.global_symbols.is_dummy_param(name):
         # Function pointer parameter with zero args → call through _p_<name>
         ptr_name = param_void_ptr_name(CppParam(
@@ -860,9 +879,10 @@ def _build_call_expr(name: str, call_args: List[CppExpression],
         return CppFunctionPtrCall(
             ptr_name=ptr_name, return_type="void",
             n_args=len(call_args), call_args=call_args)
-    elif name in ctx.contained_names:
+    _child_ident = contained_ident(name, ctx)
+    if _child_ident is not None:
         # Contained function → direct lambda call (no ABI mangling)
-        return CppFunctionCall(name=name, args=call_args)
+        return CppFunctionCall(name=_child_ident, args=call_args)
     mod_name = module_proc_owner(name, ctx)
     return CppF2CAbiCall(name=name, args=call_args, mod_name=mod_name)
 
@@ -1212,6 +1232,21 @@ def _lower_elemental_call(name: str, stmt: HirCall,
     raw_args = [a.expr if isinstance(a, HirCallArg) else a for a in stmt.args]
     gs = ctx.global_symbols
 
+    # A CONTAINS (internal) procedure is lowered to a C++ LAMBDA, so an
+    # element-wise reference must name the lambda — exactly as the scalar
+    # CALL does (``contained_ident``'s arm in ``_lower_call_stmt``).
+    # ``contained_ident`` is the ONE authority for both halves of the
+    # question, so the expression form (``expr_hir``), this statement form
+    # and the declaration site cannot disagree.  The ABI spelling reaches a
+    # linker symbol no scope defines ('s_' was not declared in this scope).
+    _child_ident = contained_ident(name, ctx)
+
+    def _call_expr(inner_args: List[CppExpression]) -> CppExpression:
+        if _child_ident is not None:
+            return CppFunctionCall(name=_child_ident, args=inner_args)
+        return CppF2CAbiCall(name=name, args=inner_args,
+                             mod_name=module_proc_owner(name, ctx))
+
     # Determine loop size from the first array argument (whole-array ref).
     from src.lowering.expr_hir import _elemental_loop_size
     array_size = _elemental_loop_size(raw_args, gs)
@@ -1223,15 +1258,13 @@ def _lower_elemental_call(name: str, stmt: HirCall,
                       int_width=ctx.int_width,
                       real_width=ctx.real_width)
             for a in raw_args]
-        return [CppExprStmt(expr_obj=CppF2CAbiCall(name=name, args=call_args))]
+        return [CppExprStmt(expr_obj=_call_expr(call_args))]
 
     # Elemental: wrap the per-element ABI call in f2c::ido.  Array args
     # are indexed by the loop variable; scalars pass through unchanged.
     loop_var = CppVariableRef(name="_i")
     call_args = _elemental_stmt_call_args(raw_args, ctx, loop_var)
-
-    mod_name = module_proc_owner(name, ctx)
-    call_expr = CppF2CAbiCall(name=name, args=call_args, mod_name=mod_name)
+    call_expr = _call_expr(call_args)
 
     # Elemental CALL must run the per-element call immediately.  f2c::ido
     # is a lazy implied-DO (it only executes when consumed by for_each),

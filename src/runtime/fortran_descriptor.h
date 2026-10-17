@@ -86,6 +86,24 @@ template <typename T, int N> arr<T, N> abs(const arr<T, N>&);
 template <typename T, int N> arr<T, N> maskl(const arr<T, N>&);
 template <typename T, int N> arr<T, N> maskr(const arr<T, N>&);
 
+// Forward declaration of the NaN-aware extreme comparators.  The MAXVAL /
+// MINVAL / MAXLOC / MINLOC mirrors below are the descriptor half of the pair
+// whose other half is in array_intrinsics_v2.h, and the file's own rule is
+// that the two halves are written in terms of ONE statement of each
+// operation — the comparison is that statement for these four, so it is
+// forward-declared here rather than spelled again (same visibility rule as
+// the arr ABS forward above).
+template <typename T> bool reduce_gt(T cand, T cur);
+template <typename T> bool reduce_lt(T cand, T cur);
+
+// The subscript-vector decode of the DIM-less index reductions is stated once,
+// in array_intrinsics_v2.h, for every array representation (it reads only the
+// accessors all of them share).  The mirrors below reach it for rank two and
+// above, so it is forward-declared here for the same reason the comparators
+// above are.
+template <typename R, typename A, typename GT, typename Sel>
+arr<R, 1> reduce_extreme_subscripts(const A& a, GT wins, Sel selected);
+
 template <typename T, int Rank>
 struct fortran_array {
 #ifdef F2C_ABI_IFORT
@@ -269,6 +287,45 @@ public:
             offset_base += d.dim[k].stride * d.dim[k].lbound;
         }
         d.offset = -offset_base;
+#endif
+        return d;
+    }
+
+    // The same factory for an array whose element STRIDE is a runtime value —
+    // a CHARACTER array, whose element length is not a compile-time property
+    // of the descriptor's element type (that type is the zero-length marker
+    // ``fstring<0>``, so the three-argument form records 1).  Fortran's own
+    // caller writes the length into the descriptor it passes
+    // (-fdump-tree-original: ``parm.7.span = 7; show (&parm.7, &n, 7)`` for
+    // ``character(len=7) :: a(3)`` reaching ``character(len=*), dimension(:)``),
+    // and every element access this header offers goes through
+    // ``_elem_ptr``/``flat_elem``, which read exactly that recorded span.  So
+    // a caller-built descriptor that leaves it at ``sizeof(T)`` addresses one
+    // character per element where the callee reads many — measured:
+    // ``b(2)`` of a rank-1 result of 9-character elements came back as the
+    // first two characters of elements 1 and 2.
+    //
+    // Kept as an overload rather than a fourth defaulted parameter so every
+    // existing three-argument call site (the non-CHARACTER paths) keeps the
+    // statically sized behaviour it was written for.
+    static fortran_array from_contiguous(T* elems, const ptrdiff_t (&extents)[Rank],
+                                         const ptrdiff_t (&lbs)[Rank],
+                                         size_t elem_len) {
+        fortran_array d = from_contiguous(elems, extents, lbs);
+        d.set_elem_len(elem_len);
+#ifdef F2C_ABI_IFORT
+        // The ifx descriptor states its element size TWICE — ``elem_len`` and
+        // a per-dimension stride in BYTES — and ``_stride_elems`` recovers the
+        // element stride by dividing the two.  Both were written from the
+        // marker's ``sizeof(T)`` (one byte) by the three-argument form, so
+        // correcting ``elem_len`` alone would leave the division answering 0
+        // and collapse every index onto element 1 (measured: a rank-1
+        // CHARACTER array read as the first element three times).
+        ptrdiff_t st = 1;
+        for (int k = 0; k < Rank; ++k) {
+            d.dim[k].stride_bytes = st * static_cast<ptrdiff_t>(elem_len);
+            st *= extents[k];
+        }
 #endif
         return d;
     }
@@ -1728,10 +1785,13 @@ inline T maxval(const fortran_array<T, Rank>& a) {
     // the v2 counterpart spells it (``-numeric_limits<T>::max()``) rather
     // than ``lowest()`` — the two differ by one for the signed integers, and
     // two mirrors of one operation must not disagree on the edge case.
+    // The comparison is the shared NaN-aware ``reduce_gt`` for the same
+    // reason: MAXVAL over an all-NaN ARRAY answers NaN, and MAXVAL and MAXLOC
+    // must name the same extreme.
     const T* d = a.base();
     if (a.size() <= 0) return static_cast<T>(-std::numeric_limits<T>::max());
     T m = d[0];
-    for (ptrdiff_t i = 1; i < a.size(); ++i) if (d[i] > m) m = d[i];
+    for (ptrdiff_t i = 1; i < a.size(); ++i) if (reduce_gt(d[i], m)) m = d[i];
     return m;
 }
 
@@ -1740,7 +1800,7 @@ inline T minval(const fortran_array<T, Rank>& a) {
     const T* d = a.base();
     if (a.size() <= 0) return static_cast<T>(std::numeric_limits<T>::max());
     T m = d[0];
-    for (ptrdiff_t i = 1; i < a.size(); ++i) if (d[i] < m) m = d[i];
+    for (ptrdiff_t i = 1; i < a.size(); ++i) if (reduce_lt(d[i], m)) m = d[i];
     return m;
 }
 
@@ -1754,20 +1814,42 @@ inline T minval(const fortran_array<T, Rank>& a) {
 // — an ambiguity rather than a preference — so the parameter is gone, and the
 // DIM form now returns ARRAY's shape with that dimension removed instead of
 // silently ignoring DIM the way a rank-1-only body must.
+//
+// The whole-array form's result is the flat POSITION only for a rank-one
+// ARRAY: 16.9.123 makes it a rank-one integer array of size RANK(ARRAY) holding
+// the SUBSCRIPTS, which is why the result type — and the body — turn on the
+// rank.  Measured on gfortran 15.2 (and ifort 2021.4): the maximum of a 3x3
+// sitting at (1,3) is (/1, 3/), where the flat position is 7.
 template <typename R = f2c_i4, typename T, int Rank>
-inline R maxloc(const fortran_array<T, Rank>& a) {
-    const T* d = a.base();
-    int idx = 0;
-    for (ptrdiff_t i = 1; i < a.size(); ++i) if (d[i] > d[idx]) idx = (int)i;
-    return static_cast<R>(idx + 1);
+inline std::conditional_t<(Rank == 1), R, arr<R, 1>>
+maxloc(const fortran_array<T, Rank>& a) {
+    if constexpr (Rank == 1) {
+        const T* d = a.base();
+        if (a.size() <= 0) return R(0);   // no element is maximal (16.9.123)
+        int idx = 0;
+        for (ptrdiff_t i = 1; i < a.size(); ++i) if (reduce_gt(d[i], d[idx])) idx = (int)i;
+        return static_cast<R>(idx + 1);
+    } else {
+        return reduce_extreme_subscripts<R>(
+            a, [](T x, T y) { return reduce_gt(x, y); },
+            [](int) { return true; });
+    }
 }
 
 template <typename R = f2c_i4, typename T, int Rank>
-inline R minloc(const fortran_array<T, Rank>& a) {
-    const T* d = a.base();
-    int idx = 0;
-    for (ptrdiff_t i = 1; i < a.size(); ++i) if (d[i] < d[idx]) idx = (int)i;
-    return static_cast<R>(idx + 1);
+inline std::conditional_t<(Rank == 1), R, arr<R, 1>>
+minloc(const fortran_array<T, Rank>& a) {
+    if constexpr (Rank == 1) {
+        const T* d = a.base();
+        if (a.size() <= 0) return R(0);
+        int idx = 0;
+        for (ptrdiff_t i = 1; i < a.size(); ++i) if (reduce_lt(d[i], d[idx])) idx = (int)i;
+        return static_cast<R>(idx + 1);
+    } else {
+        return reduce_extreme_subscripts<R>(
+            a, [](T x, T y) { return reduce_lt(x, y); },
+            [](int) { return true; });
+    }
 }
 
 template <typename T, int Rank>

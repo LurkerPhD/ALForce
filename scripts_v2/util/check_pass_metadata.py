@@ -120,11 +120,35 @@ class _CtxCollector(ast.NodeVisitor):
         self._import_map = import_map or {}
         self._visited = visited if visited is not None else set()
 
+    # A pass reaches the shared context through one of two spellings: the
+    # ``ctx`` argument of ``run()``, or the ``self._ctx`` slot it is stashed
+    # in.  ``tests/unit/test_pass_dependencies.py`` — the authority that
+    # actually gates the pipeline — scans both, so scanning only the first
+    # here reported a pass as never referencing a field it plainly reads
+    # (``ExprTypeResolutionPass`` and ``ctx.implicit_types``).  The two
+    # spellings must agree, or this checker disagrees with the gate.
+    _CTX_ROOTS = ("ctx", "ctx_pass")
+
+    @classmethod
+    def _root_is_ctx(cls, cur, chain) -> bool:
+        """Does the chain *chain* (deepest attribute first) start at the context?
+
+        ``cur`` is the node the attribute walk stopped on: a bare
+        ``ctx``/``ctx_pass`` name, or ``self`` for the ``self._ctx`` spelling
+        (whose ``_ctx`` link is the last element of *chain*).
+        """
+        if isinstance(cur, ast.Name):
+            if cur.id in cls._CTX_ROOTS:
+                return True
+            return (cur.id == "self" and bool(chain) and chain[-1] == "_ctx")
+        return False
+
     def _ctx_field(self, node) -> str:
         """Return the ctx field name if ``node`` is (a chain rooted at) ctx.X."""
         # node may be ctx.X, ctx.X[k], ctx.X.attr, ctx.X[k].attr, ctx.X[k].leaf
-        # The field is the FIRST attribute directly attached to ctx.
-        if not isinstance(node, ast.Attribute):
+        # and any of those with ``self._ctx`` in place of ``ctx``.
+        # The field is the FIRST attribute directly attached to the context.
+        if not isinstance(node, (ast.Attribute, ast.Subscript)):
             return None
         # Collect the attribute chain from the deepest root upward.
         chain = []
@@ -132,22 +156,56 @@ class _CtxCollector(ast.NodeVisitor):
         while isinstance(cur, ast.Attribute):
             chain.append(cur.attr)
             cur = cur.value
-        if isinstance(cur, ast.Name) and cur.id == "ctx":
+        # ``ctx.X[k]`` — the walk stops on a Subscript, whose value chain names
+        # the field.  This is the in-place-mutation spelling, and it must
+        # answer ``X`` just like ``ctx.X`` does.
+        if isinstance(cur, ast.Subscript) and not chain:
+            inner = cur.value
+            nested = []
+            probe = inner
+            while isinstance(probe, ast.Attribute):
+                nested.append(probe.attr)
+                probe = probe.value
+            if self._root_is_ctx(probe, nested):
+                if nested and nested[-1] == "_ctx":
+                    nested.pop()
+                    if not nested:
+                        return None
+                return nested[-1] if nested else None
+        if self._root_is_ctx(cur, chain):
+            # ``self._ctx`` contributes the ``_ctx`` link, not a field; drop it
+            # so both spellings answer with the same field name.  A bare
+            # ``self._ctx`` (nothing attached to it) is not a field at all.
+            if chain[-1] == "_ctx":
+                chain.pop()
+                if not chain:
+                    return None
             return chain[-1]
         # Subscript in the middle: ``ctx.X[k].leaf`` — unwrap to find X.
         if isinstance(cur, ast.Subscript):
             inner = cur.value
-            while isinstance(inner, ast.Attribute):
-                if isinstance(inner.value, ast.Name) and inner.value.id == "ctx":
-                    return inner.attr
-                inner = inner.value
+            nested = []
+            probe = inner
+            while isinstance(probe, ast.Attribute):
+                nested.append(probe.attr)
+                probe = probe.value
+            if self._root_is_ctx(probe, nested):
+                return inner.attr
         return None
 
     def _record_target(self, target) -> None:
+        # An in-place mutation of the context IS a write: AGENTS.md states that
+        # ``ctx.X[key] = v`` and ``ctx.X.attr = v`` both count, not only a
+        # whole-attribute rebind.  ``_ctx_field`` already sees through a
+        # subscript, so ``ctx.X[k] = v`` answers ``X`` here — but the old code
+        # only consulted the alias table for the subscript case, so every
+        # in-place write was invisible and a pass could mutate a field it
+        # never declared without the checker noticing.
         field = self._ctx_field(target)
         if field:
             self.direct_writes.add(field)
             self.referenced.add(field)
+            # ``ctx.X[k] = v`` — the field is the thing being assigned into.
             return
         # Local alias write: ``alias[k] = ...`` / ``alias.attr = ...``
         if isinstance(target, (ast.Subscript, ast.Attribute)):

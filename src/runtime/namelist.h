@@ -536,7 +536,7 @@ struct namelist_read_builder {
         while (_next_record(buf, sizeof(buf))) {
             if (_is_group_end(buf)) break;
             if (_is_comment_line(buf)) continue;
-            char* v = _find_assign(buf, varname, subs);
+            char* v = _value_of(buf, sizeof(buf), varname, subs);
             if (v) {
                 value = (T)std::atoll(_clean_real(_token(v).c_str()).c_str());
                 _stash_from(_value_end(v));
@@ -580,7 +580,7 @@ struct namelist_read_builder {
         while (_next_record(buf, sizeof(buf))) {
             if (_is_group_end(buf)) break;
             if (_is_comment_line(buf)) continue;
-            char* v = _find_assign(buf, varname, subs);
+            char* v = _value_of(buf, sizeof(buf), varname, subs);
             if (v) {
                 bool ok = false;
                 const bool tv = _nml_logical_token(_token(v).c_str(), ok);
@@ -618,7 +618,7 @@ struct namelist_read_builder {
         while (_next_record(buf, sizeof(buf))) {
             if (_is_group_end(buf)) break;
             if (_is_comment_line(buf)) continue;
-            char* v = _find_assign(buf, varname, subs);
+            char* v = _value_of(buf, sizeof(buf), varname, subs);
             if (v) {
                 value = (T)std::atof(_clean_real(_token(v).c_str()).c_str());
                 _stash_from(_value_end(v));
@@ -650,7 +650,7 @@ struct namelist_read_builder {
         while (_next_record(buf, sizeof(buf))) {
             if (_is_group_end(buf)) break;
             if (_is_comment_line(buf)) continue;
-            char* v = _find_assign(buf, varname, subs);
+            char* v = _value_of(buf, sizeof(buf), varname, subs);
             if (v) {
                 f2c_r8 re = 0, im = 0;
                 if (!_nml_complex_token(v, re, im)) {
@@ -679,7 +679,7 @@ struct namelist_read_builder {
         while (_next_record(buf, sizeof(buf))) {
             if (_is_group_end(buf)) break;
             if (_is_comment_line(buf)) continue;
-            char* v = _find_assign(buf, varname, subs);
+            char* v = _value_of(buf, sizeof(buf), varname, subs);
             if (v) {
                 f2c_r8 re = 0, im = 0;
                 if (!_nml_complex_token(v, re, im)) {
@@ -710,7 +710,7 @@ struct namelist_read_builder {
         while (_next_record(buf, sizeof(buf))) {
             if (_is_group_end(buf)) break;
             if (_is_comment_line(buf)) continue;
-            char* v = _find_assign(buf, varname, subs);
+            char* v = _value_of(buf, sizeof(buf), varname, subs);
             if (v) {
                 value = _unquote(_token(v)).c_str();
                 _stash_from(_value_end(v));
@@ -787,7 +787,7 @@ struct namelist_read_builder {
             char* p = nullptr;
             if (cursor < 0) {
                 _subs subs;
-                p = _find_assign(buf, varname, subs);
+                p = _value_of(buf, sizeof(buf), varname, subs);
                 if (!p) {
                     // Another object's record: kept for the next `add`, so it
                     // can still find it.  A record no object can claim is
@@ -831,29 +831,12 @@ struct namelist_read_builder {
             }
             if (!_record_continues(buf)) break;         // list ended here
         }
-        // The list ENDED before every element was assigned: the remaining
-        // elements take the NULL value of their type (F2018 10.11.3.4 —
-        // zero/blank/false), which is what makes a 3-value list read into a
-        // 4-element CHARACTER array leave the fourth BLANK rather than
-        // holding whatever it had (measured: gap_dg_namelist_56's
-        // ``write``/``read`` round trip left ``str(4)`` as "XXXX").
-        // An object the data never mentions is a different case — it keeps
-        // its value (``any`` false), and the group-object list alone decides
-        // what a read touches.
-        if (any && !error_code && cursor >= 0
-                && cursor < (int)value.size()) {
-            // A CHARACTER's null value is BLANKS, not the zero-filled default
-            // its constructor leaves (F2018 10.11.3.4), so the two kinds take
-            // their own spelling of "null".
-            if constexpr (_nml_kind_of<T>() == _nml_kind::character) {
-                for (int i = cursor; i < (int)value.size(); ++i)
-                    value.flat_elem(i) = std::string();
-            } else {
-                const T null_value{};
-                for (int i = cursor; i < (int)value.size(); ++i)
-                    value.flat_elem(i) = null_value;
-            }
-        }
+        // An object the data does not mention keeps its value, and so does
+        // a TRAILING element the value list never reaches: F2018 10.11.3.4
+        // gives a NULL value only to a value POSITION that is empty
+        // (``x = 1, , 3``), not to the elements past the end of the list.
+        // gfortran confirms it — a 3-value list into a 4-element array
+        // leaves the fourth untouched — so no fill happens here.
         // Not mentioned by the data: unchanged, and not an error while the
         // GROUP itself was there (see ``_group_found``).
         if (!any && !_group_found) error_code = 3;
@@ -1057,6 +1040,73 @@ private:
     //
     // Returns the value start (past `=` and following blanks), or nullptr.
     // *subs* records any `(i)`, `(i,j)` subscripts that followed the name.
+    // F2018 10.11.2: the end of a record has the same effect as a blank
+    // character, so one name-value subsequence may be split across records —
+    // a designator on one record and its ``=`` and value on a later one is a
+    // SINGLE assignment (measured: gap_dg_namelist_43's ``infinity`` followed
+    // by blank records and then ``=1/``).  The scanners below work on one
+    // record at a time, so a record that states only THIS object's designator
+    // is joined with the records that follow before it is scanned.  Only the
+    // object being asked for can trigger the join, so no other object's
+    // records are consumed.
+    char* _value_of(char* buf, std::size_t n, const char* varname,
+                    _subs& subs) {
+        char* v = _find_assign(buf, varname, subs);
+        if (v) return v;
+        if (!_names_only(buf, varname)) return nullptr;
+        std::size_t len = std::strlen(buf);
+        // The records are joined with a BLANK in each other's place: F2018
+        // 10.11.2 makes the end of a record a blank character, so the
+        // scanner below (which skips blanks) can then read the designator and
+        // its ``=`` as one assignment.  Keeping the newlines made the scanner
+        // see a line break where the standard says a blank is.
+        for (std::size_t i = 0; i < len; ++i)
+            if (buf[i] == '\n' || buf[i] == '\r') buf[i] = ' ';
+        char more[4096];
+        while (len + 1 < n && _next_record(more, sizeof(more))) {
+            if (_is_group_end(more)) {
+                _pending = std::string(more);
+                break;
+            }
+            if (_is_comment_line(more)) continue;
+            buf[len++] = ' ';
+            for (std::size_t m = 0; more[m] && len + 1 < n; ++m)
+                buf[len++] = (more[m] == '\n' || more[m] == '\r')
+                                 ? ' ' : more[m];
+            buf[len] = '\0';
+            v = _find_assign(buf, varname, subs);
+            if (v) return v;
+        }
+        return nullptr;
+    }
+
+    // Whether *buf* states THIS object's designator and nothing else — the
+    // shape that means "the ``=`` and the values are on the following
+    // records".  Subscripts are skipped as a balanced parenthesized group;
+    // anything else after the name means the record carries a value list,
+    // not a split assignment.
+    static bool _names_only(const char* buf, const char* name) {
+        const char* p = buf;
+        while (*p == ' ' || *p == '\t') ++p;
+        std::size_t i = 0;
+        while (name[i] && toupper((unsigned char)p[i])
+                          == toupper((unsigned char)name[i])) ++i;
+        if (name[i] != '\0') return false;
+        p += i;
+        if (_is_alpha(*p) || _is_digit(*p)) return false;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == '(') {
+            int depth = 0;
+            do {
+                if (*p == '(') ++depth;
+                else if (*p == ')') --depth;
+                ++p;
+            } while (*p && depth > 0);
+        }
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+        return *p == '\0';
+    }
+
     static char* _find_assign(char* buf, const char* name, _subs& subs) {
         subs.n = 0;
         for (char* p = buf; *p; ++p) {

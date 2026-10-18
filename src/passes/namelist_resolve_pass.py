@@ -49,8 +49,16 @@ class NamelistResolvePass(Pass):
         for stmt in body:
             if isinstance(stmt, HirDeclaration) and stmt.var_type == "NAMELIST":
                 group_name = stmt.common_name.lower()
-                var_names = [v.name for v in stmt.variables if isinstance(v, HirSymbol)]
-                result[group_name] = var_names
+                var_names = [v.name for v in stmt.variables
+                             if isinstance(v, HirSymbol)]
+                # F2018 9.6.1: successive NAMELIST statements naming one
+                # group EXTEND that group — they do not replace it.  Assigning
+                # left only the last statement's members, so a second
+                # ``namelist /nl/ infinity`` dropped ``foo`` from the group
+                # and the READ never assigned it (measured:
+                # gap_dg_namelist_43's ``foo(1:6)`` stayed at its initial
+                # value).
+                result.setdefault(group_name, []).extend(var_names)
             for attr in _STMT_BODY_ATTRS:
                 nested = getattr(stmt, attr, None)
                 if isinstance(nested, list):

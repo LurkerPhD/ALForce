@@ -6663,6 +6663,20 @@ struct sprintf_list_builder {
             // output is the trimmed text, with no field padding.
             _put_char(val.data(), val.size());
             return *this;
+        } else if constexpr (std::is_convertible_v<T, const char*>) {
+            // A CHARACTER LITERAL in the I/O list (``write(msg,*) 'a'``)
+            // arrives as ``const char[N]`` — a CHARACTER value like any
+            // other, written as its trimmed text.  Falling through to the
+            // generic arm below cast the POINTER to ``int``
+            // ("cast from 'const char*' to 'int' loses precision",
+            // measured: gap_dg_write_zero_array).
+            // Written at its DECLARED length, like any other CHARACTER
+            // value in list-directed output: gfortran keeps a literal's
+            // trailing blanks (``write(m,*) 'x = ', 'a'`` gives " x = a"),
+            // and trimming them here would drop the separator-adjacent
+            // space the reference emits.
+            _put_char(val, std::char_traits<char>::length(val), true);
+            return *this;
         } else if constexpr (has_size_and_bracket<T>::value) {
             // An ARRAY-shaped item that is not a CHARACTER array: list-
             // directed output writes one field per element, in storage

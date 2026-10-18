@@ -717,6 +717,26 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)
         safe_pname = _safe_param_name(p)
+
+        def _src(obj_type: str) -> str:
+            """The OBJECT expression this dummy's slot denotes.
+
+            An OPTIONAL dummy may arrive ABSENT — a null slot, or an absent
+            dummy forwarded (F2018 15.5.2.12) — and dereferencing null is
+            undefined, so the absent case binds a value-initialized object of
+            the same type: the disassociated/no-storage value every use then
+            reads, with ``present_(_p_x)`` still the presence answer.  This is
+            the same rule the numeric assumed-shape arm states
+            (``_f2c_absent_<name>``), applied here because a CHARACTER dummy
+            has its own binding table and had no OPTIONAL arm at all
+            (measured: gap_dg_zero_sized_14's ``call all_missing()`` SEGV'd
+            at the first CHARACTER deref under ifort).
+            """
+            if not p.is_optional:
+                return f"*static_cast<{obj_type}*>({vname})"
+            _abs = f"_f2c_absent_{safe_pname}"
+            deref_lines.append(f"{obj_type} {_abs}{{}};")
+            return f"({vname} ? *static_cast<{obj_type}*>({vname}) : {_abs})"
         # The slot name is the single-authority derivation
         # (hidden_len_param_name); the resolved-length local is its
         # ``_safe`` sibling.  Both must key on the SAME C++-safe dummy name
@@ -798,8 +818,7 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
                 deref_lines.append(
                     f"{fstrs_view_type_name()} {safe_pname}"
                     f" = {_binder}("
-                    f"*static_cast<{fortran_descriptor_type_name(fstring_type_name(0), _rank)}*>"
-                    f"({vname}), "
+                    f"{_src(fortran_descriptor_type_name(fstring_type_name(0), _rank))}, "
                     f"static_cast<size_t>({_bound_len})"
                     f"{_lbs_s});")
                 continue
@@ -859,7 +878,7 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
             from src.type_mapping import fortran_char_type_name
             deref_lines.append(
                 f"{fortran_char_type_name()}& {safe_pname} "
-                f"= *static_cast<{fortran_char_type_name()}*>({vname});")
+                f"= {_src(fortran_char_type_name())};")
             continue
         if isinstance(p.type, _CppStrT) and getattr(p.type, 'pointer_view',
                                                    False):
@@ -869,7 +888,7 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
             # whatever the slot happens to point at.
             deref_lines.append(
                 f"{fstring_view_type_name()}& {safe_pname} "
-                f"= *static_cast<{fstring_view_type_name()}*>({vname});")
+                f"= {_src(fstring_view_type_name())};")
             continue
         # A CHARACTER ARRAY POINTER/ALLOCATABLE dummy
         # (``character(len=*), pointer :: o(:)``): the slot is the array
@@ -884,7 +903,7 @@ def _emit_assumed_char_derefs(assumed_char_params: Iterable[CppParam],
             from src.abi.types import type_to_string as _pa_tts
             _pa_ty = _pa_tts(p.type)
             deref_lines.append(
-                f"{_pa_ty}& {safe_pname} = *static_cast<{_pa_ty}*>({vname});")
+                f"{_pa_ty}& {safe_pname} = {_src(_pa_ty)};")
             continue
         _ty = fstring_view_type_name()
         deref_lines.append(

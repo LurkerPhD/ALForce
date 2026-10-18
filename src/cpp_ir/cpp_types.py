@@ -288,6 +288,42 @@ class CppStringType(CppType):
                                 # pointer assignment means.
 
 
+def fundamental_kind(cpp_type: Optional[CppType]) -> Optional[int]:
+    """The Fortran KIND of a declared type, or ``None`` when not a fact.
+
+    ONE authority for "what kind is this type", so ``KIND(x)`` and every
+    kind selector that names a typed object agree with the declaration
+    (F2018 16.9.100: the result is the kind of the argument's type).
+
+    * an ARRAY's kind is its ELEMENT's — rank is part of a Fortran type
+      (15.5.2.4 p2), not a different kind;
+    * a rank-erased container (``ptr_array``/``fortran_array``) states its
+      element inside the template;
+    * a fundamental's kind is the TRAILING width of its ABI name
+      (``f2c_i4``/``f2c_r8``/``f2c_l4``), the same convention
+      ``param_expr`` reads for the same question;
+    * a CHARACTER's kind is its ``char_kind``.
+
+    ``None`` — never a guessed default — for a derived type, an
+    unspelled name, or anything this rule does not model.
+    """
+    if cpp_type is None:
+        return None
+    if isinstance(cpp_type, CppArrayType):
+        if cpp_type.element_type is cpp_type:
+            return None
+        return fundamental_kind(cpp_type.element_type)
+    if isinstance(cpp_type, CppTemplateType):
+        return fundamental_kind(cpp_type.element_type)
+    if isinstance(cpp_type, CppStringType):
+        return cpp_type.char_kind or 1
+    if isinstance(cpp_type, CppFundamentalType):
+        import re as _re
+        m = _re.search(r"(\d+)$", cpp_type.name or "")
+        return int(m.group(1)) if m else None
+    return None
+
+
 def char_kind_of(cpp_type: Optional[CppType]) -> int:
     """The CHARACTER KIND type parameter a type carries — the ONE accessor.
 

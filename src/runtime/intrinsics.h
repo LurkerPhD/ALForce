@@ -1847,6 +1847,18 @@ constexpr f2c_i4 kind(double) { return 8; }
 constexpr f2c_i4 kind(int) { return 4; }
 constexpr f2c_i4 kind(long) { return 8; }
 constexpr f2c_i4 kind(long long) { return 8; }
+// The two narrow INTEGER widths.  KIND(x) is the kind of x's TYPE
+// (F2018 16.9.100), and ``INTEGER*1``/``INTEGER*2`` are the kinds 1 and 2 —
+// without these overloads ``KIND(count(mask, kind=1))`` fell through to the
+// ``int`` overload through integral promotion and answered 4 (measured:
+// gap_dg_zero_sized_8).
+constexpr f2c_i4 kind(signed char) { return 1; }
+constexpr f2c_i4 kind(unsigned char) { return 1; }
+constexpr f2c_i4 kind(short) { return 2; }
+constexpr f2c_i4 kind(unsigned short) { return 2; }
+constexpr f2c_i4 kind(unsigned int) { return 4; }
+constexpr f2c_i4 kind(unsigned long) { return 8; }
+constexpr f2c_i4 kind(unsigned long long) { return 8; }
 constexpr f2c_i4 kind(const char *) { return 1; }
 
 inline f2c_i4 selected_int_kind(f2c_i4 n) {

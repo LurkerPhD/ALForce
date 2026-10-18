@@ -768,8 +768,14 @@ FORTRAN_INTRINSIC_TO_C = {
     "DOT_PRODUCT": "f2c::dot_product",
     "MATMUL":      "f2c::matmul",
     "TRANSPOSE":   "f2c::transpose",
-    "ANY":         "f2c::any",
-    "ALL":         "f2c::all",
+    # ANY/ALL give a LOGICAL whose kind is the FILE's default (F2018
+    # 16.9.13/16.9.35: "of the same kind as LOGICAL"), i.e. f2c_l4 or
+    # f2c_l8 exactly as a bare LOGICAL declaration is — the same reason
+    # COUNT names its INTEGER width.  A fixed f2c_l4 result made the DIM
+    # form's array unconvertible to the declared f2c_l8 object under --int8
+    # (measured: gap_dg_zero_sized_9 at i8_gfortran).
+    "ANY":         "f2c::any<f2c_l{w}>",
+    "ALL":         "f2c::all<f2c_l{w}>",
     "COUNT": "f2c::count<f2c_i{w}>",
     "CSHIFT":      "f2c::cshift",
     "EOSHIFT":     "f2c::eoshift",

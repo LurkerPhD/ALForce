@@ -4541,9 +4541,13 @@ inline std::string operator+(const A& a, const B& b) {
 // variable), so deduction fails.  This non-template overload is then the
 // only viable candidate and yields the ``std::string`` the surrounding
 // concatenation works in.
-inline std::string merge(const char* tsource, const char* fsource,
-                         f2c_l4 mask) {
-    return mask ? std::string(tsource) : std::string(fsource);
+template<typename L>
+inline std::enable_if_t<is_f2c_logical<std::decay_t<L>>::value
+                        || std::is_same_v<std::decay_t<L>, bool>,
+                        std::string>
+merge(const char* tsource, const char* fsource, const L& mask) {
+    return static_cast<bool>(mask) ? std::string(tsource)
+                                   : std::string(fsource);
 }
 
 // ``fortran_char`` IS an ABI descriptor: its whole value is the object the
@@ -4790,8 +4794,7 @@ template<typename X> struct _cat_rank { static constexpr int value = 0; };
 template<typename T, int N> struct _cat_rank<arr<T, N>> {
     static constexpr int value = N;
 };
-template<typename X> struct _cat_is_arr : std::false_type {};
-template<typename T, int N> struct _cat_is_arr<arr<T, N>> : std::true_type {};
+
 } // namespace detail
 
 // ``fstring_dyn`` is LENGTH-FIXED once constructed (its assignment pads or
@@ -4848,11 +4851,14 @@ inline arr<fstring_dyn, 1> _cat_arr_arr(const A& a, const B& b) {
     return r;
 }
 
+// ONE dispatcher for every operand pair: the body below already splits the
+// three cases by the ``to_arr()`` hook, so a second gate on the concrete
+// ``arr`` spelling only ever REMOVED candidates.  It excluded arr×arr — the
+// commonest case of all, ``bar(i)//"x"`` over two array values — and every
+// other array spelling that is not literally ``arr``.
 template<typename A, typename B,
          std::enable_if_t<(_has_to_arr<std::decay_t<A>>::value
-                           || _has_to_arr<std::decay_t<B>>::value)
-                          && !(detail::_cat_is_arr<A>::value
-                               && detail::_cat_is_arr<B>::value), int> = 0>
+                           || _has_to_arr<std::decay_t<B>>::value), int> = 0>
 inline auto concat_arrays(const A& a, const B& b) {
     if constexpr (!_has_to_arr<std::decay_t<A>>::value) {
         return _cat_scalar_arr(detail::_cat_chars<A>::get(a), b);

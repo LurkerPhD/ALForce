@@ -1019,9 +1019,8 @@ class DeclResolutionPass(Pass):
                 # attaches to it exactly the same way.  Only a shape that is
                 # NOT compile-time keeps the raw form (it has no inline
                 # buffer to declare).
-                from src.type_mapping import _array_shape_is_compile_time
-                if not _array_shape_is_compile_time(ct):
-                    ct.is_c_array = True
+                from src.type_mapping import param_array_is_c_storage
+                ct.is_c_array = param_array_is_c_storage(ct)
 
     @staticmethod
     def _unit_result_vars(hir_units: list) -> dict:

@@ -1991,6 +1991,57 @@ inline T norm2(std::initializer_list<T> a) {
     return norm2(v);
 }
 
+// NORM2(ARRAY, DIM) — F2018 16.9.136 with the DIM argument.  The reduction
+// is the same scaled sum of squares, so it runs through the SAME
+// ``reduce_dim`` walk every other value reduction uses, with the accumulator
+// carrying the running ``(scale, sum of (x/scale)**2)`` pair; ``finish``
+// turns it into the first dimension's scale times the root.  A naive
+// ``sqrt(sum(x**2))`` per slice would overflow for large entries, which is
+// the one thing the standard forbids here.
+template<typename T>
+struct norm2_acc {
+    T scale{};
+    T sum{};
+};
+template<typename T>
+inline norm2_acc<T> norm2_step(norm2_acc<T> a, T v, int) {
+    const T av = std::abs(v);
+    if (av == T(0)) return a;
+    if (a.scale < av) {
+        const T q = (a.scale == T(0)) ? T(0) : a.scale / av;
+        a.sum = a.sum * q * q + T(1);
+        a.scale = av;
+    } else {
+        const T q = av / a.scale;
+        a.sum += q * q;
+    }
+    return a;
+}
+template<typename T>
+inline T norm2_finish(norm2_acc<T> a) {
+    return a.scale == T(0) ? T(0)
+                           : static_cast<T>(a.scale * std::sqrt(a.sum));
+}
+
+template<typename T, int N>
+inline typename reduce_shape<T, N>::type norm2(const arr<T, N>& a, int dim) {
+    return reduce_dim<T>(a, dim, norm2_acc<T>{},
+                         [](norm2_acc<T> x, T v, int i) {
+                             return norm2_step<T>(x, v, i); },
+                         [](norm2_acc<T> x) { return norm2_finish<T>(x); },
+                         [](int) { return true; });
+}
+
+template<typename T, int Rank>
+inline typename reduce_shape<T, Rank>::type norm2(
+        const fortran_array<T, Rank>& a, int dim) {
+    return reduce_dim<T>(a, dim, norm2_acc<T>{},
+                         [](norm2_acc<T> x, T v, int i) {
+                             return norm2_step<T>(x, v, i); },
+                         [](norm2_acc<T> x) { return norm2_finish<T>(x); },
+                         [](int) { return true; });
+}
+
 // ── DOT_PRODUCT ─────────────────────────────────────────────────
 template<typename A, typename B, typename = array_like_rank1<A>,
          typename = array_like_rank1<B>>
@@ -2408,19 +2459,21 @@ using array_elem_t = std::remove_cv_t<std::remove_pointer_t<
 // LOGICAL*1 array (``signed char``) and a POINTER array of any width all fell
 // through to "no matching function" — the same gap the element-wise accept
 // above records for the arithmetic intrinsics.
-template<typename A, typename = array_like_rank1<A>,
+template<typename R = f2c_l4, typename A,
+         typename = array_like_rank1<A>,
          typename = std::enable_if_t<is_logical_elem<array_elem_t<A>>::value, int>>
-inline bool any(const A& a) {
+inline R any(const A& a) {
     for (int i = 0; i < (int)a.capacity(); i++)
-        if (static_cast<bool>(a.data()[i])) return true;
-    return false;
+        if (static_cast<bool>(a.data()[i])) return R(F2C_LOGICAL_TRUE_4);
+    return R(0);
 }
-template<typename A, typename = array_like_rank1<A>,
+template<typename R = f2c_l4, typename A,
+         typename = array_like_rank1<A>,
          typename = std::enable_if_t<is_logical_elem<array_elem_t<A>>::value, int>>
-inline bool all(const A& a) {
+inline R all(const A& a) {
     for (int i = 0; i < (int)a.capacity(); i++)
-        if (!static_cast<bool>(a.data()[i])) return false;
-    return true;
+        if (!static_cast<bool>(a.data()[i])) return R(0);
+    return R(F2C_LOGICAL_TRUE_4);
 }
 template<typename R = f2c_i4, typename A, typename = array_like_rank1<A>,
          typename = std::enable_if_t<is_logical_elem<array_elem_t<A>>::value, int>>
@@ -2488,21 +2541,21 @@ inline R count(const A& a, M m) {
 // macro because the accumulator and the result element type differ per name
 // (ANY: f2c_l4 either side; COUNT: R either side) and a shared body would have
 // to be parameterised on both, which is more machinery than three bodies.
-template<typename R = f2c_i4, typename T, int N,
+template<typename R = f2c_l4, typename T, int N,
          typename std::enable_if_t<is_logical_elem<T>::value, int> = 0>
-inline typename reduce_shape<f2c_l4, N>::type any(const arr<T, N>& a, int dim) {
-    return reduce_dim<f2c_l4>(
-        a, dim, f2c_l4(0),
-        [](f2c_l4 c, T v, int) { return c || f2c_l4(static_cast<bool>(v)); },
-        [](f2c_l4 c) { return c; }, [](int) { return true; });
+inline typename reduce_shape<R, N>::type any(const arr<T, N>& a, int dim) {
+    return reduce_dim<R>(
+        a, dim, R(0),
+        [](R c, T v, int) { return c || R(static_cast<bool>(v)); },
+        [](R c) { return c; }, [](int) { return true; });
 }
-template<typename R = f2c_i4, typename T, int N,
+template<typename R = f2c_l4, typename T, int N,
          typename std::enable_if_t<is_logical_elem<T>::value, int> = 0>
-inline typename reduce_shape<f2c_l4, N>::type all(const arr<T, N>& a, int dim) {
-    return reduce_dim<f2c_l4>(
-        a, dim, f2c_l4(F2C_LOGICAL_TRUE_4),
-        [](f2c_l4 c, T v, int) { return c && f2c_l4(static_cast<bool>(v)); },
-        [](f2c_l4 c) { return c; }, [](int) { return true; });
+inline typename reduce_shape<R, N>::type all(const arr<T, N>& a, int dim) {
+    return reduce_dim<R>(
+        a, dim, R(F2C_LOGICAL_TRUE_4),
+        [](R c, T v, int) { return c && R(static_cast<bool>(v)); },
+        [](R c) { return c; }, [](int) { return true; });
 }
 template<typename R = f2c_i4, typename T, int N,
          typename std::enable_if_t<is_logical_elem<T>::value, int> = 0>
@@ -2518,26 +2571,26 @@ inline typename reduce_shape<R, N>::type count(const arr<T, N>& a, int dim) {
 // list) and `MAXLOC(A, 1, .FALSE.)` (gap_dg_scalar_mask_1) — and the mask is
 // the SELECTOR the shared walk already takes, so the body is the same walk
 // with a different admission test and no second index.
-template<typename R = f2c_i4, typename T, int N, typename M,
+template<typename R = f2c_l4, typename T, int N, typename M,
          typename = mask_like<M>,
          typename std::enable_if_t<is_logical_elem<T>::value, int> = 0>
-inline typename reduce_shape<f2c_l4, N>::type any(const arr<T, N>& a, int dim,
-                                                  const M& m) {
-        return reduce_dim<f2c_l4>(
-        a, dim, f2c_l4(0),
-        [](f2c_l4 c, T v, int) { return c || f2c_l4(static_cast<bool>(v)); },
-        [](f2c_l4 c) { return c; },
+inline typename reduce_shape<R, N>::type any(const arr<T, N>& a, int dim,
+                                             const M& m) {
+        return reduce_dim<R>(
+        a, dim, R(0),
+        [](R c, T v, int) { return c || R(static_cast<bool>(v)); },
+        [](R c) { return c; },
         [&m](int i) { return mask_at(m, i); });
 }
-template<typename R = f2c_i4, typename T, int N, typename M,
+template<typename R = f2c_l4, typename T, int N, typename M,
          typename = mask_like<M>,
          typename std::enable_if_t<is_logical_elem<T>::value, int> = 0>
-inline typename reduce_shape<f2c_l4, N>::type all(const arr<T, N>& a, int dim,
-                                                  const M& m) {
-        return reduce_dim<f2c_l4>(
-        a, dim, f2c_l4(F2C_LOGICAL_TRUE_4),
-        [](f2c_l4 c, T v, int) { return c && f2c_l4(static_cast<bool>(v)); },
-        [](f2c_l4 c) { return c; },
+inline typename reduce_shape<R, N>::type all(const arr<T, N>& a, int dim,
+                                             const M& m) {
+        return reduce_dim<R>(
+        a, dim, R(F2C_LOGICAL_TRUE_4),
+        [](R c, T v, int) { return c && R(static_cast<bool>(v)); },
+        [](R c) { return c; },
         [&m](int i) { return mask_at(m, i); });
 }
 template<typename R = f2c_i4, typename T, int N, typename M,
@@ -4254,6 +4307,20 @@ inline arr<R, 1> ubound(const A& a) {
 /// (that of TSOURCE/FSOURCE) and no bounds, and an array expression's lower
 /// bound is 1 (9.5.3.2).  They build a fresh 1-based container of the
 /// operands' extents and fill it elementwise.
+// MERGE's MASK is a LOGICAL, and a LOGICAL's LENGTH follows the file's
+// default kind — f2c_l4 at -i4 and f2c_l8 at -i8 (the same promotion INTEGER
+// gets under -fdefault-integer-8) — while a relational expression yields a
+// plain ``bool``.  ONE predicate for "this is a mask", so every MERGE
+// overload accepts every one of those and no site has to know the file's
+// default.  Pinning the parameter to ``f2c_l4`` made ``merge(a, b, l8mask)``
+// match no overload at all under --int8 (measured:
+// gap_dg_zero_sized_14/-15 at i8_gfortran).
+template<typename M>
+struct is_logical_mask
+    : std::integral_constant<bool,
+          std::is_same_v<std::decay_t<M>, bool>
+          || is_logical_elem<std::decay_t<M>>::value> {};
+
 // True for an operand that carries array bounds.  Both the extent and the
 // lbound must be there, so a rank-1 expression temporary (element count but
 // no bounds) stays a scalar-shaped operand, exactly as the LBOUND overloads
@@ -4270,23 +4337,25 @@ struct _is_bounded_array<A, std::void_t<array_like_bounds<A>>>
 // arrives as ``bool`` beside a ``f2c_l4`` variable, and a kind-less literal
 // beside a kinded one).  Requiring one shared T rejected those calls outright
 // (measured: gap_dg_merge_1, ``merge(tstuff(), .false., .true.)``).
-template<typename T, typename U,
+template<typename T, typename U, typename L,
          typename std::enable_if_t<
              !_is_bounded_array<std::decay_t<T>>::value
-             && !_is_bounded_array<std::decay_t<U>>::value, int> = 0>
-inline T merge(const T& tsource, const U& fsource, f2c_l4 mask) {
-    return mask ? tsource : static_cast<T>(fsource);
+             && !_is_bounded_array<std::decay_t<U>>::value
+             && is_logical_mask<L>::value, int> = 0>
+inline T merge(const T& tsource, const U& fsource, const L& mask) {
+    return static_cast<bool>(mask) ? tsource : static_cast<T>(fsource);
 }
-template<typename T, int N>
+template<typename T, int N, typename L,
+         typename std::enable_if_t<is_logical_mask<L>::value, int> = 0>
 inline arr<T, N> merge(const arr<T, N>& tsource, const arr<T, N>& fsource,
-                       f2c_l4 mask) {
+                       const L& mask) {
     const arr<T, N> t = tsource.to_arr();
     const arr<T, N> f = fsource.to_arr();
     arr<T, N> r(tsource.dims());
     const long long n = r.capacity();
     const T* tp = t._is_view() ? t._view_ptr : t._data.data();
     const T* fp = f._is_view() ? f._view_ptr : f._data.data();
-    const bool m = mask.val != 0;
+    const bool m = static_cast<bool>(mask);
     for (long long k = 0; k < n; ++k) r._data.data()[k] = m ? tp[k] : fp[k];
     return r;
 }
@@ -4323,17 +4392,18 @@ inline auto merge(const A& tsource, const B& fsource, const M& mask) {
     return r;
 }
 
-template<typename T, int N>
+template<typename T, int N, typename L,
+         typename std::enable_if_t<is_logical_elem<L>::value, int> = 0>
 inline arr<T, N> merge(const arr<T, N>& tsource, const arr<T, N>& fsource,
-                       const arr<f2c_l4, N>& mask) {
+                       const arr<L, N>& mask) {
     const arr<T, N> t = tsource.to_arr();
     const arr<T, N> f = fsource.to_arr();
-    const arr<f2c_l4, N> m = mask.to_arr();
+    const arr<L, N> m = mask.to_arr();
     arr<T, N> r(tsource.dims());
     const long long n = r.capacity();
     const T* tp = t._is_view() ? t._view_ptr : t._data.data();
     const T* fp = f._is_view() ? f._view_ptr : f._data.data();
-    const f2c_l4* mp = m._is_view() ? m._view_ptr : m._data.data();
+    const L* mp = m._is_view() ? m._view_ptr : m._data.data();
     for (long long k = 0; k < n; ++k)
         r._data.data()[k] = mp[k].val != 0 ? tp[k] : fp[k];
     return r;
@@ -4346,14 +4416,15 @@ inline arr<T, N> merge(const arr<T, N>& tsource, const arr<T, N>& fsource,
 // the result has the shape of MASK").  The scalar-source pair had no
 // candidate at all (measured: gap_dg_merge_init_expr, ``merge(array, 0,
 // .TRUE.)`` and ``merge(0, array, .TRUE.)``).
-template<typename T, int N, typename U,
-         std::enable_if_t<!_is_bounded_array<std::decay_t<U>>::value, int> = 0>
+template<typename T, int N, typename U, typename L,
+         std::enable_if_t<!_is_bounded_array<std::decay_t<U>>::value
+                          && is_logical_mask<L>::value, int> = 0>
 inline arr<T, N> merge(const arr<T, N>& tsource, const U& fsource,
-                       f2c_l4 mask) {
+                       const L& mask) {
     arr<T, N> r(tsource.dims());
     const arr<T, N> t = tsource.to_arr();
     const T f = static_cast<T>(fsource);
-    const bool m = mask.val != 0;
+    const bool m = static_cast<bool>(mask);
     const long long n = r.capacity();
     const T* tp = t._is_view() ? t._view_ptr : t._data.data();
     T* rp = r._data.data();
@@ -4361,14 +4432,15 @@ inline arr<T, N> merge(const arr<T, N>& tsource, const U& fsource,
     return r;
 }
 
-template<typename T, int N, typename U,
-         std::enable_if_t<!_is_bounded_array<std::decay_t<U>>::value, int> = 0>
+template<typename T, int N, typename U, typename L,
+         std::enable_if_t<!_is_bounded_array<std::decay_t<U>>::value
+                          && is_logical_mask<L>::value, int> = 0>
 inline arr<T, N> merge(const U& tsource, const arr<T, N>& fsource,
-                       f2c_l4 mask) {
+                       const L& mask) {
     arr<T, N> r(fsource.dims());
     const arr<T, N> f = fsource.to_arr();
     const T t = static_cast<T>(tsource);
-    const bool m = mask.val != 0;
+    const bool m = static_cast<bool>(mask);
     const long long n = r.capacity();
     const T* fp = f._is_view() ? f._view_ptr : f._data.data();
     T* rp = r._data.data();
@@ -4378,50 +4450,53 @@ inline arr<T, N> merge(const U& tsource, const arr<T, N>& fsource,
 
 // MASK an ARRAY: the result's shape is MASK's, whatever the sources are
 // (F2018 16.9.113), so a pair of SCALAR sources still yields an array.
-template<typename T, int N, typename U,
-         std::enable_if_t<!_is_bounded_array<std::decay_t<U>>::value, int> = 0>
+template<typename T, int N, typename U, typename L,
+         std::enable_if_t<!_is_bounded_array<std::decay_t<U>>::value
+                          && is_logical_elem<L>::value, int> = 0>
 inline arr<T, N> merge(const arr<T, N>& tsource, const U& fsource,
-                       const arr<f2c_l4, N>& mask) {
+                       const arr<L, N>& mask) {
     const arr<T, N> t = tsource.to_arr();
-    const arr<f2c_l4, N> m = mask.to_arr();
+    const arr<L, N> m = mask.to_arr();
     const T f = static_cast<T>(fsource);
     arr<T, N> r(mask.dims());
     const long long n = r.capacity();
     const T* tp = t._is_view() ? t._view_ptr : t._data.data();
-    const f2c_l4* mp = m._is_view() ? m._view_ptr : m._data.data();
+    const L* mp = m._is_view() ? m._view_ptr : m._data.data();
     T* rp = r._data.data();
     for (long long k = 0; k < n; ++k) rp[k] = mp[k].val != 0 ? tp[k] : f;
     return r;
 }
 
-template<typename T, int N, typename U,
-         std::enable_if_t<!_is_bounded_array<std::decay_t<U>>::value, int> = 0>
+template<typename T, int N, typename U, typename L,
+         std::enable_if_t<!_is_bounded_array<std::decay_t<U>>::value
+                          && is_logical_elem<L>::value, int> = 0>
 inline arr<T, N> merge(const U& tsource, const arr<T, N>& fsource,
-                       const arr<f2c_l4, N>& mask) {
+                       const arr<L, N>& mask) {
     const arr<T, N> f = fsource.to_arr();
-    const arr<f2c_l4, N> m = mask.to_arr();
+    const arr<L, N> m = mask.to_arr();
     const T t = static_cast<T>(tsource);
     arr<T, N> r(mask.dims());
     const long long n = r.capacity();
     const T* fp = f._is_view() ? f._view_ptr : f._data.data();
-    const f2c_l4* mp = m._is_view() ? m._view_ptr : m._data.data();
+    const L* mp = m._is_view() ? m._view_ptr : m._data.data();
     T* rp = r._data.data();
     for (long long k = 0; k < n; ++k) rp[k] = mp[k].val != 0 ? t : fp[k];
     return r;
 }
 
-template<typename T, typename U, int N,
+template<typename T, typename U, int N, typename L,
          std::enable_if_t<!_is_bounded_array<std::decay_t<T>>::value
-                          && !_is_bounded_array<std::decay_t<U>>::value,
+                          && !_is_bounded_array<std::decay_t<U>>::value
+                          && is_logical_elem<L>::value,
                           int> = 0>
 inline arr<T, N> merge(const T& tsource, const U& fsource,
-                       const arr<f2c_l4, N>& mask) {
-    const arr<f2c_l4, N> m = mask.to_arr();
+                       const arr<L, N>& mask) {
+    const arr<L, N> m = mask.to_arr();
     const T t = tsource;
     const T f = static_cast<T>(fsource);
     arr<T, N> r(mask.dims());
     const long long n = r.capacity();
-    const f2c_l4* mp = m._is_view() ? m._view_ptr : m._data.data();
+    const L* mp = m._is_view() ? m._view_ptr : m._data.data();
     T* rp = r._data.data();
     for (long long k = 0; k < n; ++k) rp[k] = mp[k].val != 0 ? t : f;
     return r;
@@ -4431,13 +4506,14 @@ inline arr<T, N> merge(const T& tsource, const U& fsource,
 // a view, a part reference), through the ``to_arr()`` every one of them
 // provides.  Excluded for ``arr`` itself so the two overloads above stay the
 // ones selected there.
-template<typename A, typename B,
+template<typename A, typename B, typename L,
          typename std::enable_if_t<_has_to_arr<std::decay_t<A>>::value
                                    && _has_to_arr<std::decay_t<B>>::value
                                    && !_is_arr_type<std::decay_t<A>>::value
-                                   && !_is_arr_type<std::decay_t<B>>::value,
+                                   && !_is_arr_type<std::decay_t<B>>::value
+                                   && is_logical_mask<L>::value,
                                    int> = 0>
-inline auto merge(const A& tsource, const B& fsource, f2c_l4 mask) {
+inline auto merge(const A& tsource, const B& fsource, const L& mask) {
     return merge(tsource.to_arr(), fsource.to_arr(), mask);
 }
 

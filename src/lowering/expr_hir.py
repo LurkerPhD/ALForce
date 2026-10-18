@@ -5463,6 +5463,24 @@ def _lower_elemental_expr_call(name: str, raw_args: List[Optional[HirExpr]],
     )
 
 
+def _declared_type_of(arg: Any, ctx: LowerContext) -> Optional[Any]:
+    """The DECLARED C++ type of an operand, from the semantic authority.
+
+    The operand's resolved ``cpp_type`` (``ExprTypeResolutionPass``) first,
+    then — for a NAME the typer left untyped — the symbol table's own
+    declaration.  ``None`` means "not stated here", never a guess; the
+    caller keeps its runtime spelling rather than inventing a type.
+    """
+    t = getattr(arg, 'cpp_type', None)
+    if t is not None:
+        return t
+    from src.hir.nodes import HirVariable as _HV
+    if isinstance(arg, _HV) and arg.name:
+        sym = ctx.global_symbols.get(arg.name.lower())
+        return getattr(sym, 'cpp_type', None)
+    return None
+
+
 def _intrinsic_kind_arg(arg: Any, ctx: LowerContext) -> Optional[int]:
     """Resolve an intrinsic kind-selector argument to its integer value.
 
@@ -5485,6 +5503,21 @@ def _intrinsic_kind_arg(arg: Any, ctx: LowerContext) -> Optional[int]:
     the result kind from the selector's VALUE, whichever way it is written).
     """
     from src.hir.nodes import HirLiteral, HirVariable
+    # ``KIND(<declared object>)`` is a selector written as an INQUIRY rather
+    # than as a literal or a named constant (``int(0, kind(z))``,
+    # ``count(m, kind(z))``).  Its value is the kind of the operand's
+    # declared type — the same authority ``KIND(x)`` itself folds through —
+    # so resolving it here keeps the selector and the emitted call in
+    # agreement (F2018 16.9.100).
+    from src.hir.nodes import HirFunctionCall as _HFCk
+    if isinstance(arg, _HFCk) and (arg.name or "").upper() == "KIND" \
+            and len(arg.args or []) == 1:
+        from src.cpp_ir.cpp_types import fundamental_kind as _fkind
+        _inner = arg.args[0]
+        _inner = getattr(_inner, 'expr', _inner)
+        _k = _fkind(_declared_type_of(_inner, ctx))
+        if _k is not None:
+            return _k
     if isinstance(arg, HirLiteral):
         if str(arg.lit_type).upper() == "INTEGER":
             try:
@@ -6097,6 +6130,26 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
             if _is_bare_int_literal(arg_hir[_i]) else a
             for _i, a in enumerate(args_exprs)
         ]
+    # ``KIND(array)`` — F2018 16.9.100 makes the result the kind of the
+    # ARGUMENT's type, and an ARRAY's type is an array (15.5.2.4 p2: rank is
+    # part of the type), whose kind is its ELEMENT's.  The runtime helper
+    # takes a scalar and reads its type, so handing it the container matched
+    # no overload (measured: gap_dg_zero_sized_8's ``kind(z)`` over
+    # ``integer, parameter :: z(0)``).  A value of the element type keeps the
+    # answer with the one authority that defines it (`f2c::kind`), rather
+    # than a second table of widths here.
+    if expr.name.upper() == "KIND" and len(args_exprs) == 1:
+        from src.cpp_ir.cpp_types import fundamental_kind as _fk
+        _arg_t = _declared_type_of(raw_args[0] if raw_args else None, ctx)
+        _k = _fk(_arg_t)
+        if _k is not None:
+            # The KIND is a compile-time fact of the argument's declared
+            # type, which is also what the semantic layer used to type this
+            # call — folding it here keeps the two from disagreeing, and
+            # gives an ARRAY argument (whose container has no ``kind``
+            # overload) the element's answer (F2018 16.9.100).
+            args_exprs = [CppLiteral(value=str(_k),
+                                     lit_type="INTEGER")]
 
     # INT(x, KIND) / FLOAT(x, KIND) / REAL(x, KIND) — the kind selector picks
     # the cast target type; it is NOT a second cast operand (rendering
@@ -10295,12 +10348,40 @@ def _lower_array_constructor(expr: HirArrayConstructor,
     elements = [_constructor_element(v, ctx, lower_expr(v, ctx))
                 for v in expr.elements]
     init = CppInitializerList(elements=elements)
-    if ctx.in_initializer and not _has_array_ac_value(expr, elements):
+    if ctx.in_initializer and not _has_array_ac_value(expr, elements, ctx):
         return init
     return _constructor_container(expr, init, elements, ctx) or init
 
 
-def _has_array_ac_value(expr: Any, elements: List[CppExpression]) -> bool:
+def _is_array_typed_ac_value(e: Any, cat_cls: Any,
+                             ctx: Optional[LowerContext] = None) -> bool:
+    """Is *e*, as an ac-value, typed as a RANK-N array?
+
+    Two C++ spellings denote an array here and both must count: the plain
+    ``CppArrayType`` (a section / descriptor / raw shape) and
+    ``f2c::ptr_array<T>``, which is how a POINTER or ALLOCATABLE array is
+    declared (``real, pointer :: p(:)``).  Reading only the first classified
+    ``[p]`` as ONE element and emitted ``f2c::array<float,1>({p})`` — a
+    ``ptr_array`` converted to an element (measured: gap_dg_zero_sized_14).
+    """
+    from src.cpp_ir.cpp_types import is_ptr_array_descriptor_type as _ipad
+    t = getattr(e, 'cpp_type', None)
+    if isinstance(t, cat_cls) or _ipad(t):
+        return True
+    # A bare NAME may not be typed yet when the constructor is lowered (the
+    # typer records the element's type, not the reference's), so the SYMBOL
+    # TABLE answers what its own declaration says — the same authority
+    # ``_has_array_expr_arg`` reads for every other operand.
+    if ctx is not None:
+        from src.hir.nodes import HirVariable as _HV
+        if isinstance(e, _HV) and e.name:
+            from src.lowering.expr_hir import symbol_is_array as _sia
+            return bool(_sia(ctx.global_symbols.get(e.name.lower())))
+    return False
+
+
+def _has_array_ac_value(expr: Any, elements: List[CppExpression],
+                        ctx: LowerContext) -> bool:
     """Whether any of *expr*'s ac-values is an ARRAY (not a single value).
 
     Two such ac-values exist and neither can appear in a C++ brace list: an
@@ -10322,7 +10403,7 @@ def _has_array_ac_value(expr: Any, elements: List[CppExpression]) -> bool:
     for e in (expr.elements or []):
         if isinstance(e, HirImpliedDo):
             return True
-        if isinstance(getattr(e, 'cpp_type', None), _CAT):
+        if _is_array_typed_ac_value(e, _CAT, ctx):
             return True
         if isinstance(e, HirArrayRef) and any(
                 isinstance(i, (list, tuple)) for i in (e.indices or [])):
@@ -10431,7 +10512,7 @@ def _constructor_container(expr: HirArrayConstructor,
     def _is_array_ac_value(e: Any) -> bool:
         if isinstance(e, HirImpliedDo):
             return True
-        if isinstance(getattr(e, 'cpp_type', None), _CAT):
+        if _is_array_typed_ac_value(e, _CAT, ctx):
             return True
         # A VECTOR SUBSCRIPT (``a([3,2])``) is a rank-1 SECTION — an array
         # value — although ``_array_element_type`` types an ``HirArrayRef`` by

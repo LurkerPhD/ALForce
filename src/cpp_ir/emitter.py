@@ -192,7 +192,37 @@ def _is_scalar_fill_init(text: str) -> bool:
         return True
     if _re.fullmatch(r'"(?:[^"\\]|\\.)*"', t):
         return True
+    if _is_scalar_aggregate_init(t):
+        # A TYPE-NAMED brace list is one VALUE of that type — a structure
+        # constructor (``dt{}``, ``outer{inner{}, 1}``) or a fixed-width
+        # string (``f2c::fstring<2>{"ab"}``) — not an array's element list.
+        # It fills every element exactly as a numeric literal does.  A bare
+        # ``{...}`` (no type name) stays array-valued: that IS the element
+        # list.
+        return True
     return False
+
+
+def _is_scalar_aggregate_init(text: str) -> bool:
+    """Whether *text* is ``TypeName{...}`` — ONE value of a named type.
+
+    The braces must BALANCE (a nested constructor is still one value), and
+    the prefix must be a type spelling — an identifier, possibly qualified
+    or templated (``f2c::fstring<2>``) — never a call or an operator.
+    """
+    import re as _re
+    m = _re.match(r'[A-Za-z_][A-Za-z0-9_:<>, *]*\{', text)
+    if m is None or not text.endswith("}"):
+        return False
+    depth = 0
+    for ch in text[m.end() - 1:]:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
 
 
 def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:

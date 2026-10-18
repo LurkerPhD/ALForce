@@ -1822,17 +1822,8 @@ class LowerToCppIRPass(Pass):
             # f2c::arr form has no public initializer-list ctor.  Same
             # internal-linkage static as a scalar PARAMETER (ABI-compatible
             # ``void*`` address, one copy per file).
-            emit_type = ptype
-            if isinstance(ptype, CppArrayType) and ptype.extents:
-                from src.type_mapping import _array_shape_is_compile_time as _shape_ct
-                emit_type = CppArrayType(
-                    element_type=ptype.element_type,
-                    extents=list(ptype.extents),
-                    lower_bounds=list(ptype.lower_bounds),
-                    is_c_array=not _shape_ct(ptype),
-                    is_assumed_size=ptype.is_assumed_size,
-                    is_assumed_shape=ptype.is_assumed_shape,
-                    view_base=ptype.view_base)
+            from src.type_mapping import param_array_storage_type as _pst
+            emit_type = _pst(ptype)
             _ce = self._param_constexpr_ok(emit_type, pinit)
             global_vars.append(CppGlobalVar(
                 name=resolved_name,
@@ -1962,20 +1953,12 @@ class LowerToCppIRPass(Pass):
                 continue
             if _unit != unit_low:
                 continue  # another unit's constant
-            emit_type = ptype
-            if isinstance(ptype, CppArrayType) and ptype.extents:
-                # Same raw-C-array form a file-scope PARAMETER array uses, so
-                # ``kp[0]`` in a bound and ``kp`` in an actual argument are
-                # spelled the same wherever the constant is emitted.
-                from src.type_mapping import _array_shape_is_compile_time as _shape_ct2
-                emit_type = CppArrayType(
-                    element_type=ptype.element_type,
-                    extents=list(ptype.extents),
-                    lower_bounds=list(ptype.lower_bounds),
-                    is_c_array=not _shape_ct2(ptype),
-                    is_assumed_size=ptype.is_assumed_size,
-                    is_assumed_shape=ptype.is_assumed_shape,
-                    view_base=ptype.view_base)
+            # Same storage form a file-scope PARAMETER array uses, so
+            # ``kp[0]`` in a bound and ``kp`` in an actual argument are
+            # spelled the same wherever the constant is emitted (the ONE rule
+            # is ``param_array_storage_type``).
+            from src.type_mapping import param_array_storage_type as _pst2
+            emit_type = _pst2(ptype)
             # A unit-scope PARAMETER is a function-local `static`, NOT
             # `constexpr`.  The three candidate spellings measure as:
             #

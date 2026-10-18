@@ -259,6 +259,15 @@ struct fortran_array {
     }
     ptrdiff_t _stride_elems(int k) const {
 #ifdef F2C_ABI_IFORT
+        // The recorded stride is in BYTES and the unit here is ELEMENTS, so
+        // the conversion is this one division.  ifx records ``elem_len`` 0
+        // for a zero-length element — ``character(0) :: a(3)`` is legal
+        // Fortran (F2018 7.4.4.2 permits LEN 0) — and dividing by it is
+        // undefined, which a section over such an array executed as SIGFPE
+        // (measured: gap_dg_zero_sized_15's ``cc(1:0)``).  A zero-size
+        // element has no bytes to step over, so every element sits at the
+        // same address and the offset contributed by an index is 0.
+        if (elem_len == 0) return 0;
         return dim[k].stride_bytes / (ptrdiff_t)elem_len;
 #else
         return dim[k].stride;

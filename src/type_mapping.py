@@ -925,6 +925,62 @@ def _array_shape_is_compile_time(cpp_type: Any) -> bool:
         b.lstrip("-").isdigit() and b.lstrip("-") != "" for b in lbs)
 
 
+def param_array_is_c_storage(cpp_type: Any) -> bool:
+    """Is this PARAMETER ARRAY declared as a raw C array (``T name[N]``)?
+
+    THE authority for that storage decision, read by BOTH the symbol
+    (``DeclResolutionPass`` records it on the type every reader sees, so the
+    subscript FORM and the declaration cannot disagree) and the two
+    emission sites (``param_array_storage_type`` applies it).
+
+    Two conditions, and each excludes a different failure:
+
+    * the shape is not a compile-time fact — ``farrs`` has only an inline
+      buffer, so a symbolic extent has nothing to declare;
+    * no extent is ZERO.  Fortran allows a zero-sized array, C++ does not:
+      ``T name[0]`` is a GNU extension whose object has no ``data()``, so
+      passing it to an assumed-shape dummy emitted ``m.data()`` on a raw
+      array (measured: gap_dg_zero_sized_14).  A zero-sized constant has no
+      elements to spell either, so the empty container is the same value.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType
+    if not (isinstance(cpp_type, CppArrayType) and cpp_type.extents):
+        return False
+    if any(str(e).strip() == "0" for e in cpp_type.extents):
+        return False
+    return not _array_shape_is_compile_time(cpp_type)
+
+
+def param_array_storage_type(cpp_type: Any) -> Any:
+    """The type a PARAMETER ARRAY is DECLARED with.
+
+    Both PARAMETER emission sites (a module constant at file scope and a
+    program-unit constant inside its body) state the same rule, so it lives
+    here once.
+
+    The raw C-array spelling (``T name[N]``) is used when the declaration
+    needs its initializer to attach as an element list and the shape is not
+    a compile-time one.  A ZERO extent is the exception: Fortran allows a
+    zero-sized array (``real, parameter :: m(0)``), and C++ has no
+    zero-length array — ``T m[0]`` is a GNU extension whose object has no
+    ``data()`` (measured: gap_dg_zero_sized_14, where passing it to an
+    assumed-shape dummy emitted ``m.data()`` on a raw array).  A zero-sized
+    constant has no elements to spell either, so the empty container form
+    is both well-formed and the same value.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType
+    if not (isinstance(cpp_type, CppArrayType) and cpp_type.extents):
+        return cpp_type
+    return CppArrayType(
+        element_type=cpp_type.element_type,
+        extents=list(cpp_type.extents),
+        lower_bounds=list(cpp_type.lower_bounds),
+        is_c_array=param_array_is_c_storage(cpp_type),
+        is_assumed_size=cpp_type.is_assumed_size,
+        is_assumed_shape=cpp_type.is_assumed_shape,
+        view_base=cpp_type.view_base)
+
+
 def is_bare_c_array(cpp_type: Any) -> bool:
     """True when a declaration is EMITTED as a bare C array (``T name[N]``).
 

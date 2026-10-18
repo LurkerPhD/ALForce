@@ -3818,13 +3818,28 @@ struct inquire_unit_builder {
         }
         if (size_.bound()) {
             auto& in5 = units().get_info(unit);
-            long end = 0;
-            if (in5.fp) {
+            // An UNCONNECTED unit has no size: the standard fixes the answer
+            // as -1 (F2018 12.10.2.26, N2137), the same value it gives
+            // RECL= below.  Measured on gfortran 15.2 and ifort 2021.4: a
+            // never-connected unit AND a CLOSEd one both answer -1.  The
+            // previous form measured ``ftell(nullptr)`` as 0, i.e. it
+            // reported an empty file for a unit that has no file at all.
+            long end = -1;
+            if (in5.is_open && in5.fp) {
+                // A sequential-UNFORMATTED connection keeps whole records in
+                // the user-space buffer (unit_manager), so the FILE* is
+                // short of what the program has written.  A SIZE= inquiry is
+                // a sync point for both reference compilers (gfortran
+                // documents the implicit flush), so the buffered records
+                // must land before the length is read — otherwise a program
+                // that wrote 100 records and asks their size is told about
+                // the ones that happen to have overflowed the buffer.
+                units().flush_unf_buf(unit);
                 long cur = ftell(in5.fp);
                 if (fseek(in5.fp, 0, SEEK_END) == 0) end = ftell(in5.fp);
                 if (cur >= 0) fseek(in5.fp, cur, SEEK_SET);   // restore
             }
-            if (end < 0) end = 0;
+            if (end < 0) end = -1;
             size_.assign((long long)end);
         }
         if (formatted_ && formatted_len > 0) {
@@ -4080,6 +4095,10 @@ struct inquire_file_builder {
                 pos_.assign((long long)(here < 0 ? 0 : here));
             }
             if (size_.bound()) {
+                // The same sync point as the unit builder's: buffered
+                // sequential-UNFORMATTED records are on the program's side
+                // of the FILE*, and a SIZE= inquiry must see them.
+                units().flush_unf_buf(unit_num);
                 long end = 0, cur = info.fp ? ftell(info.fp) : -1;
                 if (info.fp && fseek(info.fp, 0, SEEK_END) == 0)
                     end = ftell(info.fp);
@@ -4113,10 +4132,20 @@ struct inquire_file_builder {
             // gfortran reports.
             if (pos_.bound()) pos_.assign(0);
             if (size_.bound()) {
-                long end = 0;
+                // A file that does not exist has no size: the answer is -1,
+                // not 0.  Measured on gfortran 15.2 and ifort 2021.4 —
+                // ``INQUIRE(FILE="absent", SIZE=i)`` leaves i at -1, which
+                // is also what EXIST= reports about the same path.  An
+                // EXISTING but closed file answers its on-disk length, so
+                // the two cases are distinguished by whether it opens at
+                // all, never by a default.
+                long end = -1;
                 FILE* f2 = fopen(filename_.c_str(), "rb");
-                if (f2) { fseek(f2, 0, SEEK_END); end = ftell(f2); fclose(f2); }
-                size_.assign((long long)(end < 0 ? 0 : end));
+                if (f2) {
+                    if (fseek(f2, 0, SEEK_END) == 0) end = ftell(f2);
+                    fclose(f2);
+                }
+                size_.assign((long long)(end < 0 ? -1 : end));
             }
             _inq_copy(form_buf, form_len, "UNDEFINED");
             _inq_copy(access_buf, access_len, "UNDEFINED");

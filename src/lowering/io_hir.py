@@ -627,16 +627,27 @@ _OBJECT_EXPR_TYPES = (HirVariable, HirArrayRef, HirMemberAccess,
 
 
 def _derived_type_components(expr: HirExpr, ctx: LowerContext
-                             ) -> Optional[List[Tuple[str, CppType, list]]]:
-    """Return ``(member_name, CppType, extents)`` in declaration order if
+                             ) -> Optional[List[Tuple[Tuple[str, ...],
+                                                     CppType, list]]]:
+    """Return ``(member_path, CppType, extents)`` in declaration order if
     *expr* is a derived-type expression; ``None`` otherwise.
 
     The component layout authority is the lowering context's struct tables
     (built by ``LowerToCppIRPass`` from ``ctx.struct_defs``):
     ``struct_types`` gives declaration order (each entry a
-    ``(component_name, declared_default)`` pair), ``struct_members`` gives each
-    member's CppType and C-array extents.  Never re-derive the layout from
-    the HIR.
+    ``(component_name, declared_default)`` pair) and, in its ``layout``, how
+    those components are grouped in the generated C++ struct;
+    ``struct_members`` gives each member's CppType and C-array extents.
+    Never re-derive the layout from the HIR.
+
+    The path is a TUPLE because an EXTENDS parent's components are not
+    members of the child type: F2018 7.5.1 makes a child object CONTAIN a
+    parent component, which the emitter spells as a member named after the
+    parent type, so ``comp2``'s inherited ``i`` is reached as
+    ``comp2.parent.i`` — reading it as a direct member of the child found
+    nothing and the component silently vanished from a derived-type I/O list
+    (measured: gap_dg_defined_assignment_8 printed only the child's own
+    ``aa`` where gfortran printed ``i`` and ``aa``).
     """
     t = getattr(expr, 'cpp_type', None)
     if not isinstance(t, CppNamedType) or not t.name:
@@ -647,13 +658,45 @@ def _derived_type_components(expr: HirExpr, ctx: LowerContext
     order = (ctx.struct_types or {}).get(t.name.lower())
     if not order:
         return None
-    comps = []
-    for mname, _declared_default in order:
-        info = sm.get(mname)
-        if info is None:
-            continue
-        comps.append((mname, info[0], list(info[1]) if info[1] else []))
+    comps: List[Tuple[Tuple[str, ...], CppType, list]] = []
+
+    def collect(nodes: Any, table: Dict[str, Any],
+                prefix: Tuple[str, ...]) -> None:
+        for node in nodes:
+            if node[0] == "group":
+                _pname = str(node[1]).lower()
+                collect(node[2],
+                        (ctx.struct_members or {}).get(_pname) or {},
+                        prefix + (_pname,))
+                continue
+            info = table.get(node[1])
+            if info is None:
+                continue
+            comps.append((prefix + (node[1],), info[0],
+                          list(info[1]) if info[1] else []))
+
+    layout = getattr(order, 'layout', None)
+    if layout:
+        collect(layout, sm, ())
+    else:
+        for mname, _declared_default in order:
+            info = sm.get(mname)
+            if info is None:
+                continue
+            comps.append(((mname,), info[0], list(info[1]) if info[1] else []))
     return comps or None
+
+
+def _component_access(item: HirExpr, path: Tuple[str, ...],
+                      cpp_type: CppType) -> HirMemberAccess:
+    """The member access *path* names, rooted at *item*."""
+    node: HirExpr = item
+    last = len(path) - 1
+    for i, mname in enumerate(path):
+        node = HirMemberAccess(target=node, member=mname,
+                               cpp_type=cpp_type if i == last else None)
+    assert isinstance(node, HirMemberAccess)
+    return node
 
 
 def _const_extent_ints(extents: list) -> Optional[List[int]]:
@@ -705,16 +748,14 @@ def _expand_derived_type_item(item: HirExpr, ctx: LowerContext,
     if comps is None:
         return [item]
     expanded: List[HirExpr] = []
-    for mname, mtype, extents in comps:
+    for path, mtype, extents in comps:
         _elem_type = (mtype.element_type
                       if isinstance(mtype, CppArrayType) else mtype)
         _is_array = bool(extents) or isinstance(mtype, CppArrayType)
         if _is_array and not _is_struct_cpp_type(_elem_type, ctx):
             # Intrinsic-element array component: one item — the runtime
             # iterates its elements, one descriptor per element.
-            child = HirMemberAccess(target=item, member=mname)
-            child.cpp_type = mtype
-            expanded.append(child)
+            expanded.append(_component_access(item, path, mtype))
             continue
         if _is_array:
             # Array of a DERIVED type: one item per ELEMENT, each expanded
@@ -722,26 +763,21 @@ def _expand_derived_type_item(item: HirExpr, ctx: LowerContext,
             # rank is 0, so the recursion terminates.
             _dims = _const_extent_ints(extents or getattr(mtype, 'extents', []))
             if _dims is None:
-                child = HirMemberAccess(target=item, member=mname)
-                child.cpp_type = mtype
-                expanded.append(child)
+                expanded.append(_component_access(item, path, mtype))
                 continue
             for _idx in sorted(
                     _iter_extent_indices(_dims),
                     key=lambda ix: tuple(ix)):
-                child = HirMemberAccess(target=item, member=mname,
-                                        indices=[HirLiteral(value=i,
-                                                            lit_type="INTEGER")
-                                                 for i in _idx],
-                                        has_subscript=True)
-                child.cpp_type = _elem_type
+                child = _component_access(item, path, _elem_type)
+                child.indices = [HirLiteral(value=i, lit_type="INTEGER")
+                                 for i in _idx]
+                child.has_subscript = True
                 sub = _expand_derived_type_item(child, ctx, is_formatted)
                 if sub == [child] and _derived_type_components(child, ctx):
                     continue
                 expanded.extend(sub)
             continue
-        child = HirMemberAccess(target=item, member=mname)
-        child.cpp_type = mtype
+        child = _component_access(item, path, mtype)
         if _derived_type_components(child, ctx) is None:
             expanded.append(child)
         else:

@@ -18,6 +18,7 @@ from src.hir.type_identity import (cpp_type_identity, literal_cpp_type,
 from src.passes.expr_type_resolution import ExprTypeResolutionPass
 from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
 from src.symbol_table import unit_scope_key
+from src.cpp_ir.cpp_types import CppNamedType
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirCall, HirCallArg,
     HirFunctionCall, HirLiteral, HirBinaryOp, HirUnaryOp, HirAssignment,
@@ -454,7 +455,7 @@ class OperatorOverloadResolvePass(Pass):
                                       ) -> Optional[List[HirStmt]]:
         """Expand an intrinsic derived-type assignment COMPONENT-WISE, or None.
 
-        F2018 10.2.1.5: intrinsic assignment of a derived-type object assigns
+        F2018 10.2.1.3: intrinsic assignment of a derived-type object assigns
         each component, and a component whose TYPE has a defined assignment is
         assigned BY that defined assignment.  A plain C++ struct copy instead
         copies the component — which for a pointer component copies the
@@ -464,17 +465,23 @@ class OperatorOverloadResolvePass(Pass):
         ``associated(b%x%i, a%x%i)`` TRUE in gfortran and FALSE in the
         converted code (minimal reproduction, and gap_dg_finalize_46).
 
-        Returns the expansion — one statement per component, in declaration
-        order, with the binding's specific called for the components that
-        declare one — or ``None`` to leave the statement as it is.
+        Returns the expansion — the whole-object intrinsic assignment first,
+        then one call per component that declares a binding, in declaration
+        order — or ``None`` to leave the statement as it is.
 
-        Refusals (each leaves the current behaviour untouched rather than
-        emitting a HALF assignment, which would silently change the program):
-        a component whose C++ form is an array (no plain assignment exists for
-        a C array member), and a type with an EXTENDS parent component (whose
-        members this fold does not enumerate).
+        The only refusal is a component whose C++ form is an array: the
+        binding takes a scalar element, so a defined assignment over an array
+        component would need a loop, and emitting the rest would be a HALF
+        expansion that silently changes the program.
         """
-        from src.cpp_ir.cpp_types import CppNamedType
+        # Both operands must be VARIABLES: an expression right-hand side (a
+        # structure constructor, a function result) would have to be
+        # evaluated ONCE into a temporary (F2018 10.2.1.3 speaks of `expr`,
+        # and gfortran builds exactly that temporary), and this pass runs
+        # after the symbol collector, so a HIR temporary minted here would
+        # not be a declared name.  Leaving the statement as it is keeps the
+        # current behaviour rather than calling the expression once per
+        # component.
         if not isinstance(stmt.target, HirVariable) \
                 or not isinstance(stmt.value, HirVariable):
             return None
@@ -482,37 +489,106 @@ class OperatorOverloadResolvePass(Pass):
                 and isinstance(val_cpp, CppNamedType)
                 and tgt_cpp.name == val_cpp.name):
             return None
-        members = self._struct_components().get(tgt_cpp.name)
-        if not members:
+        plan = self._defined_component_calls(
+            HirVariable(name=stmt.target.name),
+            HirVariable(name=stmt.value.name), tgt_cpp.name)
+        if not plan:
             return None
-
-        def _ref(obj: str, member: str) -> Any:
-            return HirMemberAccess(
-                target=HirVariable(name=obj), member=member)
-
-        has_defined = False
-        plan: List[Any] = []
-        for mname, mtype, is_array in members:
-            if is_array:
-                return None
-            spec = (select_type_bound_generic(
-                        ASSIGNMENT_GENERIC, [mtype, mtype],
-                        self._struct_bindings, self._ctx.callee_signatures)
-                    if self._assignment_bound else None)
-            if spec is None:
-                plan.append(HirAssignment(target=_ref(stmt.target.name, mname),
-                                          value=_ref(stmt.value.name, mname)))
-                continue
-            has_defined = True
-            plan.append(HirCall(
-                name=spec,
-                args=[HirCallArg(expr=_ref(stmt.target.name, mname)),
-                      HirCallArg(expr=_ref(stmt.value.name, mname))]))
-        if not has_defined:
-            return None
+        # The WHOLE-OBJECT intrinsic assignment comes FIRST — this is the same
+        # order gfortran documents and implements (resolve.cc's
+        # ``generate_component_assignments``: "Do the intrinsic assignment",
+        # then one defined call per component).  It is not a redundant copy of
+        # what the component assignments do; it is what ALLOCATES the target
+        # when it is an unallocated allocatable (F2018 10.2.1.3 — the
+        # descriptor is allocated on intrinsic assignment), so without it the
+        # defined calls wrote through a null descriptor (measured:
+        # gap_dg_defined_assignment_10, whose ``left`` is
+        # ``type(parent), allocatable`` and whose converted code dereferenced
+        # a null ``scalar_ptr``).  The plan then REPLACES the statement, so
+        # the assignment must be part of it.
+        plan.insert(0, stmt)
         for node in plan:
             node.source_loc = stmt.source_loc
             node.compiled = stmt.compiled
+        return plan
+
+    def _defined_component_calls(self, tgt: Any, val: Any,
+                                 type_name: str, depth: int = 0
+                                 ) -> Optional[List[Any]]:
+        """The defined-assignment calls an intrinsic assignment of *type_name*
+        performs, recursively — or ``None`` when one cannot be planned.
+
+        F2018 10.2.1.3 makes the expansion RECURSIVE: a component is assigned
+        "using ... intrinsic assignment", which for a derived type is this
+        same component-wise rule.  A nested type whose own component declares
+        an ``assignment(=)`` binding therefore needs its call too, at any
+        depth (measured: gap_dg_defined_assignment_11's ``type(p2)`` holds a
+        ``type(parent)`` whose ``component`` component has the binding — a
+        one-level fold saw no binding and copied the whole thing).
+
+        An EXTENDS parent is walked as a component: the emitter spells it as
+        a member named after the parent type (F2018 7.5.1 — a child object
+        CONTAINS the parent component), so the parent's own components are
+        reached through it by this same recursion.
+
+        Intrinsic components produce NO statement: the whole-object intrinsic
+        assignment the caller emits first already performs them, and the
+        standard's component-by-component description is about the EFFECT,
+        not about the statements a processor must emit.
+        """
+        members = self._struct_components().get(type_name)
+        if not members or depth > 16:
+            return None
+        plan: List[Any] = []
+        for mname, mtype, is_array, is_parent in members:
+            # A component that is an ARRAY of a defined-assignment type has
+            # no element-wise call this fold can spell (the binding takes a
+            # scalar element and the expansion would need a loop over
+            # elements); leaving the statement untouched is honest, whereas a
+            # HALF expansion silently changes the program.
+            if is_array:
+                return None
+            ltgt = HirMemberAccess(target=tgt, member=mname)
+            lval = HirMemberAccess(target=val, member=mname)
+            nested_key = (getattr(mtype, 'name', '') or '').lower() \
+                if mtype is not None else ''
+            # The binding must be declared by the COMPONENT's own type, not
+            # inherited: F2018 10.2.1.3 names "a type that has a type-bound
+            # defined assignment consistent with the component", and gfortran
+            # states the same reading where it implements this rule
+            # (resolve.cc: "it must be this derived type that has the defined
+            # assignment and not a parent type").  Handing the selector the
+            # whole table let an EXTENDS parent's binding apply to a child
+            # component that does not declare one (measured:
+            # gap_dg_defined_assignment_8, where gfortran leaves the
+            # component's default value and the converted code overwrote it).
+            own = {nested_key: self._struct_bindings[nested_key]} \
+                if nested_key in self._struct_bindings else {}
+            # An EXTENDS parent contributes its COMPONENTS, not a component
+            # of its own: F2018 7.5.1 makes the parent's components components
+            # of the child, and the parent itself is not one.  gfortran's
+            # implementation reads the rule the same way — it flattens the
+            # parent's members into the child's list, so a binding declared by
+            # the PARENT type itself never applies to the child object's
+            # intrinsic assignment (measured: gap_dg_defined_assignment_8,
+            # where ``type, extends(component) :: comp2`` must leave ``i`` at
+            # its default 42; the earlier fold called the parent's
+            # ``assignment(=)`` and got 20).
+            spec = None if is_parent else (select_type_bound_generic(
+                        ASSIGNMENT_GENERIC, [mtype, mtype],
+                        own, self._ctx.callee_signatures)
+                    if self._assignment_bound else None)
+            if spec is not None:
+                plan.append(HirCall(
+                    name=spec,
+                    args=[HirCallArg(expr=ltgt), HirCallArg(expr=lval)]))
+                continue
+            if nested_key and self._struct_components().get(nested_key):
+                inner = self._defined_component_calls(ltgt, lval, nested_key,
+                                                      depth + 1)
+                if inner is None:
+                    return None
+                plan.extend(inner)
         return plan
 
     def _struct_components(self) -> Dict[str, List[Any]]:
@@ -521,9 +597,10 @@ class OperatorOverloadResolvePass(Pass):
         Read from ``ctx.struct_defs`` / ``ctx.external_struct_defs`` — the
         same authority ``build_struct_bindings`` reads the bindings from, so a
         component and its binding can never come from different declarations.
-        A type carrying an EXTENDS parent is EXCLUDED (``[]``): its member
-        list is not complete without the parent component the emitter adds,
-        and expanding a subset would assign part of the object.
+        An EXTENDS parent (F2018 7.5.1) is listed FIRST, as the component it
+        is: the emitter spells it as a member named after the parent type, so
+        the parent's own components are reached through it by the same
+        recursion that reaches any nested derived-type component.
         """
         cache = getattr(self, '_components_memo', None)
         if cache is not None:
@@ -533,12 +610,15 @@ class OperatorOverloadResolvePass(Pass):
                        getattr(self._ctx, 'external_struct_defs', None) or {}):
             for file_defs in source.values():
                 for sd in file_defs:
+                    members: List[Any] = []
                     if getattr(sd, 'extends', ''):
-                        result[sd.name] = []
-                        continue
-                    result[sd.name] = [
-                        (m.name, m.type, bool(m.array_extents))
-                        for m in sd.members]
+                        members.append((sd.extends.lower(),
+                                        CppNamedType(name=sd.extends.lower()),
+                                        False, True))
+                    members.extend(
+                        (m.name, m.type, bool(m.array_extents), False)
+                        for m in sd.members)
+                    result[sd.name] = members
         self._components_memo = result
         return result
 

@@ -479,7 +479,7 @@ struct UnitInfo {
     bool is_sequential = false;    // access == SEQUENTIAL
     std::string blank;       // NULL / ZERO
     std::string position;    // ASIS / REWIND / APPEND
-    int recl = 0;            // record length for DIRECT access
+    int64_t recl = 0;        // record length for DIRECT access
     int nextrec = 0;         // next record number for DIRECT access
     bool is_open = false;
     bool is_internal = false;
@@ -526,6 +526,23 @@ struct UnitInfo {
     // as before.  Reset wherever seq_trunc_end is reset (the two must stay
     // in sync: both go to -1 on any reposition).
     long fmt_append_pos = -1;
+    // ── An UNTERMINATED formatted record ──
+    // Set by a write whose ADVANCE='NO' left the record open, cleared by the
+    // next record-terminating write.  CLOSE of a sequential formatted unit
+    // terminates it (F2018 12.6.2.3); without that the next connection to
+    // the same file sees the two writes as ONE record
+    // (gap_dg_advance_5's ``write(10,'(a,t1,a)',advance='no')`` followed by
+    // an append).
+    bool record_open = false;
+    // ── Where an open record's terminator belongs ──
+    // The bytes from an open record's TRANSFER CURSOR to its current END, as
+    // left by an ADVANCE='NO' write whose Tn positioning put the cursor
+    // inside the record.  A later WRITE that advances the record continues
+    // the SAME record (F2018 12.6.2.3), so the record's length is the larger
+    // of its existing tail and what that statement writes — gfortran:
+    // "abcxxxxxx" plus "def" at the cursor makes "abcdefxxx"
+    // (gap_dg_fmt_t_4).  -1 = no tail to pad.
+    long record_pad = -1;
     // ── Sequential-UNFORMATTED write buffer ──
     // Records accumulate in this user-space buffer (mirroring libgfortran's
     // GFORTRAN_UNFORMATTED_BUFFER_SIZE buffering) and are flushed to the
@@ -710,7 +727,7 @@ public:
     // ABI entry points (see the struct definitions above).
     static void register_with_fortran_runtime(
         int unit, const char* filename, const char* access,
-        const char* form, const char* status, int recl) {
+        const char* form, const char* status, int64_t recl) {
         // The C++ side has already created the file when STATUS='NEW',
         // so the runtime's NEW check ("file must not exist") would fail.
         // Register with UNKNOWN semantics instead — the connection is
@@ -1091,7 +1108,7 @@ public:
                    const char* action = nullptr,
                    const char* blank = nullptr,
                    const char* position = nullptr,
-                   int recl = 0,
+                   int64_t recl = 0,
                    const char* delim = nullptr,
                    const char* pad = nullptr) {
         if (units_.count(unit) && units_[unit].is_open) {
@@ -1297,6 +1314,26 @@ public:
         // fclose alone cannot see data still sitting in the user-space
         // record buffer.
         flush_unf_buf(unit);
+        // A formatted SEQUENTIAL record left open by ADVANCE='NO' is
+        // terminated by the CLOSE (F2018 12.6.2.3) — the next connection to
+        // this file must see it as a complete record.
+        if (it->second.record_open && it->second.fp
+                && !it->second.is_unformatted) {
+            // The terminator belongs at the record's END.  A non-advancing
+            // write that left the cursor INSIDE the record (a Tn overwrite)
+            // recorded the tail after it in ``record_pad``; the bytes there
+            // are the record's own and must precede the newline
+            // (gap_dg_advance_4: "XABCDX", not "XABCD").
+            if (it->second.record_pad > 0) {
+                long _cur = std::ftell(it->second.fp);
+                if (_cur >= 0)
+                    std::fseek(it->second.fp, _cur + it->second.record_pad,
+                               SEEK_SET);
+            }
+            std::fputc('\n', it->second.fp);
+            it->second.record_open = false;
+            it->second.record_pad = -1;
+        }
         if (it->second.fp && it->second.fp != stdin
             && it->second.fp != stdout && it->second.fp != stderr) {
             fclose(it->second.fp);
@@ -1442,6 +1479,42 @@ public:
         if (_inf && _inf->is_open)
             return _inf->fp;
         return nullptr;
+    }
+
+    // ── The stream a DATA TRANSFER on *unit* writes to ──
+    //
+    // F2018 12.5.6.10: a unit that is not connected to a file and is
+    // referenced by a data transfer is implicitly connected to a
+    // processor-determined external file.  gfortran's determination is
+    // ``fort.<unit>`` (measured: a bare ``write(10,'(A)') 'hello'`` with no
+    // OPEN creates fort.10 holding ``hello\n``; after
+    // ``close(10,status='keep')`` a later READ(10) reconnects to fort.11/10
+    // the same way).  The READ/WRITE factories ask THIS entry, so a
+    // converted program that never OPENs a unit still reaches the file the
+    // native compiler would — without an implicit connection every such
+    // transfer was silently dropped (``gap_dg_advance_1``'s
+    // ``write(10,'(A)',advance='no')``).
+    //
+    // Deliberately NOT part of ``get_fp``: that accessor is also what REWIND,
+    // BACKSPACE and FLUSH read, and connecting a unit on those would turn an
+    // error into a no-op on a freshly created empty file.  Only a transfer
+    // makes the connection, which is exactly what the standard says.
+    FILE* get_transfer_fp(int unit) {
+        FILE* fp = get_fp(unit);
+        if (fp) return fp;
+        // Unit 0 is the preconnected error unit and is not implicitly
+        // renamable; every other preconnected unit already answered above.
+        if (unit <= 0) return nullptr;
+        // The connection's SHAPE is what a Fortran compiler makes for an
+        // external unit: formatted, sequential, and — for STATUS='UNKNOWN'
+        // + ACTION='READWRITE' — an existing file is kept (never truncated)
+        // and a missing one is created.  open_unit also registers the
+        // connection with the native runtime in a mixed build, so a
+        // subsequent native access reaches the same stream.
+        open_unit(unit, nullptr, "SEQUENTIAL", "FORMATTED", "UNKNOWN",
+                  "READWRITE");
+        UnitInfo* _inf = _find_info_ptr(unit);
+        return (_inf && _inf->is_open) ? _inf->fp : nullptr;
     }
 
     // ── Sync unit 5 with the Fortran runtime ──

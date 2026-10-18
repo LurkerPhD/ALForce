@@ -773,6 +773,12 @@ class ScopedSymbolTable:
             return False
         if sym.is_procedure or sym.is_external or sym.is_stmt_func:
             return False
+        # A ``PROCEDURE(iface) :: name`` declaration is NOT a data entity in
+        # this sense: its value is the entry point (a code address), so a
+        # reference written at a procedure dummy passes the procedure itself,
+        # exactly as an undeclared name does.
+        if getattr(sym, 'is_proc_pointer', False):
+            return False
         return not (sym.is_dummy and getattr(sym, 'used_as_function', False))
 
     def is_dummy_procedure_symbol(self, name: str) -> bool:

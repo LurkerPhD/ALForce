@@ -1139,6 +1139,29 @@ class CppInitializerList(CppExpression):
         return "{" + ", ".join(vals) + "}"
 
 
+@dataclass
+class CppAggregateInit(CppExpression):
+    """A VALUE of *type_name* built from a braced list: ``T{a, b}``.
+
+    Unlike ``CppInitializerList`` this IS an expression: a bare ``{a, b}``
+    may appear only where the surrounding construct supplies the type (a
+    declaration's initializer), so emitting one as a call actual produced
+    ``f2c_arg({4, 2})``, which does not compile.  Naming the type makes the
+    aggregate a prvalue usable anywhere — an argument, a comparison operand,
+    an assignment value — and it stays valid in an initializer position.
+
+    C++17 has no parenthesized form for aggregates, so the braces are not
+    interchangeable with ``T(a, b)``: the spelling is fixed by the language,
+    which is why it is a node here and not an emitter decision.
+    """
+    type_name: str = ""
+    elements: List[CppExpression] = field(default_factory=list)
+
+    def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
+        vals = [e.render(emit_type) for e in self.elements]
+        return f"{self.type_name}" + "{" + ", ".join(vals) + "}"
+
+
 def is_zero_init(expr: Optional[CppExpression]) -> bool:
     """True for a trivial empty/zero initializer.
 

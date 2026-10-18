@@ -59,9 +59,11 @@ _DISPATCH_FILE = "src/abi/call_lowering.py"
 
 
 def _produced_classes() -> set[str]:
-    """Every string literal returned from a producer function.
+    """Every string literal a producer function RETURNS or ASSIGNS to
+    ``arg_abi``.
 
-    Derived from source so a new ``return "xyz"`` participates automatically.
+    Derived from source so a new ``return "xyz"`` or ``a.arg_abi = "xyz"``
+    participates automatically.
     Restricted to functions that are *about* classification: a string returned
     for some unrelated reason must not be read as a class.  The filter is
     structural (the value is short, lowercase, identifier-shaped) rather than
@@ -74,9 +76,20 @@ def _produced_classes() -> set[str]:
             if not isinstance(fn, ast.FunctionDef):
                 continue
             for node in ast.walk(fn):
-                if not isinstance(node, ast.Return):
-                    continue
-                val = node.value
+                # A class is produced by RETURNING it (the classifier's
+                # per-shape helpers) or by ASSIGNING it to the argument's
+                # ``arg_abi`` (the arms that also stamp a companion field,
+                # such as ``poly_rank``).  Reading only ``return`` missed the
+                # second form entirely, so a class declared by an assignment
+                # was reported as dead even though two sites emit it — the
+                # guard was incomplete, not the vocabulary.
+                val = None
+                if isinstance(node, ast.Return):
+                    val = node.value
+                elif isinstance(node, ast.Assign) and any(
+                        isinstance(t, ast.Attribute) and t.attr == "arg_abi"
+                        for t in node.targets):
+                    val = node.value
                 if not isinstance(val, ast.Constant) or not isinstance(
                         val.value, str):
                     continue

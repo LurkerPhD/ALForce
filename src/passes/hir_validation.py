@@ -49,18 +49,31 @@ class HIRPreLoweringValidationPass(HIRValidationPass):
     name = "hir-pre-lowering-gate"
     description = "Validate HIR structure + resolve names (H007) and expression types (H008) before lowering"
     requires: Set[str] = {"hir_units", "global_symbols",
-                          "external_module_use", "module_rename_map"}
+                          "external_module_use", "module_rename_map",
+                          "struct_defs", "external_struct_defs"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         dc = DiagnosticCollector()
         unit_params = collect_unit_param_decls(ctx.hir_units)
+        # Derived-type names: a STRUCTURE CONSTRUCTOR spells the type's name
+        # where a variable reference would otherwise be checked (F2018
+        # 7.5.2).  ``ctx.struct_defs`` (converted modules) and
+        # ``ctx.external_struct_defs`` (native ones) are the definition
+        # authority.
+        struct_names = set()
+        for source in (ctx.struct_defs or {}, ctx.external_struct_defs or {}):
+            for file_defs in source.values():
+                for sd in file_defs:
+                    if getattr(sd, 'name', ''):
+                        struct_names.add(sd.name.lower())
         for d in validate_hir_units(
                 ctx.hir_units or [],
                 symbols=ctx.global_symbols,
                 external_module_use=ctx.external_module_use,
                 check_expr_types=True,
                 unit_params=unit_params,
-                module_rename_map=ctx.module_rename_map):
+                module_rename_map=ctx.module_rename_map,
+                struct_names=struct_names):
             dc.emit(d)
         if dc.has_errors:
             return PassResult.failure(dc, partial_output=input_data)

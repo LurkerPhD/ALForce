@@ -84,7 +84,8 @@ class SymbolCollectorPass(Pass):
     output_type = dict
     requires: Set[str] = {"hir_units"}
     produces: Set[str] = {"global_symbols", "_cray_pointer_map",
-                          "iface_descriptor_dummies"}
+                          "iface_descriptor_dummies", "iface_return_types",
+                          "iface_param_types"}
 
     def __init__(self) -> None:
         # The table every helper below reads.  Declared, not initialised: it
@@ -179,7 +180,6 @@ class SymbolCollectorPass(Pass):
                 _annotate(child, imported, unit_scope_key(hu))
         for hu in ctx.hir_units:
             _annotate(hu)
-
         # Collection done — clear the current-unit pointer so cross-unit
         # passes read from the global scope (scope 0) until a per-unit
         # pass sets the current unit again.
@@ -192,7 +192,13 @@ class SymbolCollectorPass(Pass):
         # association.  Collected here, beside the symbols those dummies are
         # declared with — the traversal itself lives in ``hir.iface_dummies``
         # so every consumer reads one walk (AGENTS.md §8).
-        from src.hir.iface_dummies import interface_descriptor_dummies
+        from src.hir.iface_dummies import (interface_descriptor_dummies,
+                                           interface_return_types,
+                                           interface_param_types)
+        ctx.iface_return_types = interface_return_types(
+            getattr(ctx, 'hir_units', None) or [])
+        ctx.iface_param_types = interface_param_types(
+            getattr(ctx, 'hir_units', None) or [])
         ctx.iface_descriptor_dummies = interface_descriptor_dummies(
             ctx.hir_units)
 
@@ -332,13 +338,83 @@ class SymbolCollectorPass(Pass):
             self._register_subroutine_symbols(hu, uname)
         elif hu.kind == HirUnitKind.FUNCTION:
             self._register_function_symbols(hu, uname)
+        if uname:
+            self._shadow_host_procedure_name(hu, uname)
 
-    def _collect_implicit_rules(self, hu: HirUnit) -> None:
+    def _shadow_host_procedure_name(self, hu: HirUnit, uname: str) -> None:
+        """Declare a CONTAINS child's OWN name in its own scope.
+
+        A contained procedure's name is a local entity of that procedure
+        (F2018 15.6.2.2), so it SHADOWS a same-named entity of the host: the
+        module below declares an array ``S_REAL_SUM_2(10)`` and a contained
+        function of the same name, and inside the function the name must
+        denote the function.  Registered only in the GLOBAL scope (what the
+        cross-unit call needs), host association found the host's array first
+        — the reference was lowered as an array subscript on the host's
+        storage (measured: ``rda += s_real_sum_2(f2c_arg(ido(...)))``, a
+        float added to an array, gap_dg_host_assoc_function_7).
+
+        A top-level unit needs no local entry: its name IS the global entity
+        and nothing can shadow it.  An existing local symbol is left alone
+        (a same-named CONTAINS child shares one scope).
+        """
+        if not self._symbols.host_chain(uname):
+            return
+        if self._symbols.lookup_current(uname) is not None:
+            return
+        glob = self._symbols.lookup_global(uname)
+        local = HirSymbol(
+            name=uname,
+            cpp_name=(glob.cpp_name if glob is not None and glob.cpp_name
+                      else emit_abi_func_name(uname)),
+            fortran_type=(glob.fortran_type if glob is not None else ""),
+            cpp_type=(glob.cpp_type if glob is not None else None),
+            is_procedure=True,
+            is_elemental=bool(getattr(glob, 'is_elemental', False)),
+        )
+        self._symbols.declare_current(uname, local)
+
+    def _register_contained_procedure_names(self, hu: HirUnit) -> None:
+        """Declare each CONTAINS child's name in the HOST's own scope.
+
+        A contained procedure's name is an entity of the host's scoping unit
+        (F2018 15.6.2.2) — the host's body calls it by name — and it
+        SHADOWS a same-named entity the host can otherwise see.  The module
+        below declares an array ``S_REAL_SUM_2(10)`` beside the contained
+        function of that name, and the host's ``S_REAL_SUM_2(INT(RDA))``
+        resolved to the array because only the GLOBAL symbol was visible
+        (gap_dg_host_assoc_function_7).
+
+        Runs AFTER ``_collect_declarations`` so it REPLACES a symbol the
+        host's own declarations put there: the two spellings cannot denote
+        different entities in one scoping unit, and the reference processor
+        resolves the name to the internal procedure (measured against
+        gfortran: that fixture's result is ``6*i``, the function's value).
+        A same-named entry belonging to another host or another file lives in
+        ITS scope and is untouched.
+        """
+        for child in getattr(hu, 'contains', []):
+            cname = (child.name or "").lower()
+            if not cname:
+                continue
+            self._symbols.declare_current(cname, HirSymbol(
+                name=cname,
+                cpp_name=emit_abi_func_name(cname),
+                fortran_type=(_cpp_type_name(child.return_type)
+                              if getattr(child, 'return_type', None) else ""),
+                cpp_type=getattr(child, 'return_type', None),
+                is_procedure=True,
+                is_elemental=bool(getattr(child, 'is_elemental', False))))
+
+    def _collect_implicit_rules(self, hu: HirUnit,
+                                host_rules: Optional[Dict[str, Tuple[str, int]]] = None,
+                                host_none: bool = False
+                                ) -> None:
         """Collect this unit's IMPLICIT declaration rules (shared walk)."""
         # Shared single traversal in src/hir/implicit.py.  This consumer
         # keeps the DEFAULT rules even under IMPLICIT NONE: the rules here
         # are only a last-resort fallback for declared-but-untyped names.
-        rules, _is_none = collect_implicit_rules(hu)
+        rules, _is_none = collect_implicit_rules(hu, host_rules, host_none)
         self._implicit_rules = rules or default_implicit_rules()
 
     def _pre_register_external_symbols(self, hu: HirUnit) -> None:
@@ -448,8 +524,17 @@ class SymbolCollectorPass(Pass):
             self._scope_keys[id(hu)] = key
         return key
 
-    def _collect_from_hir_unit(self, hu: HirUnit, flags: TypeMappingFlags) -> None:
-        """Collect symbols from a single HIR unit."""
+    def _collect_from_hir_unit(self, hu: HirUnit, flags: TypeMappingFlags,
+                               host_rules: Optional[Dict[str, Tuple[str, int]]] = None,
+                               host_implicit_none: bool = False) -> None:
+        """Collect symbols from a single HIR unit.
+
+        ``host_rules`` / ``host_implicit_none`` are the enclosing unit's
+        IMPLICIT answer, for a CONTAINS child — implicit typing is HOST
+        ASSOCIATED (F2018 19.3.1), so a module's
+        ``IMPLICIT CHARACTER(LEN=*)(Q)`` types its contained procedures'
+        undeclared dummies too.
+        """
         uname = hu.name.lower() if hu.name else ""
 
         # ── Program-unit scope ──
@@ -479,8 +564,8 @@ class SymbolCollectorPass(Pass):
         # ── Register unit symbols ──
         self._register_unit_symbols(hu, uname)
 
-        # ── Collect IMPLICIT rules ──
-        self._collect_implicit_rules(hu)
+        # ── Collect IMPLICIT rules (host associated for a CONTAINS child) ──
+        self._collect_implicit_rules(hu, host_rules, host_implicit_none)
 
         # ── Pre-register EXTERNAL symbols (global scope — cross-unit) ──
         self._pre_register_external_symbols(hu)
@@ -519,12 +604,19 @@ class SymbolCollectorPass(Pass):
         # json_add_*_by_path each contain a ``create``), and a name-keyed
         # record would give them all one host
         # (gap_same_named_contains_host_member_type).
+        self._register_contained_procedure_names(hu)
         for child in getattr(hu, 'contains', []):
             _cname = child.name.lower() if child.name else ""
             if uname and _cname:
                 self._symbols.set_host(unit_scope_key(child),
                                        unit_scope_key(hu), host_kind=hu.kind)
-            self._collect_from_hir_unit(child, flags)
+            # ``host_implicit_none=False`` on purpose: this consumer keeps
+            # the DEFAULT rules as its fallback even under IMPLICIT NONE
+            # (see ``_collect_implicit_rules``), so only the host's rule
+            # TABLE is inherited here.
+            self._collect_from_hir_unit(child, flags,
+                                        host_rules=self._implicit_rules,
+                                        host_implicit_none=False)
     def _annotate_unit_usage(self, hu: HirUnit,
                              use_imported: Optional[Set[str]] = None) -> None:
         """Mark scope symbols with how this unit uses each name.
@@ -743,7 +835,22 @@ class SymbolCollectorPass(Pass):
         var_type = stmt.var_type
 
         if var_type == "PARAMETER":
-            return  # handled by separate pass
+            # A PARAMETER statement DECLARES its entities (F2018 R833/R834):
+            # it names them a named constant, and an entity with no other
+            # type declaration takes the unit's IMPLICIT rule (7.4.4.2).  A
+            # separate pass renders the VALUE, but the SYMBOL is this pass's
+            # job — leaving it unregistered meant a module constant declared
+            # only this way never entered the module's export set (and a
+            # using unit silently minted an implicit local of the same name,
+            # or failed H007 under IMPLICIT NONE).  ``_collect_regular_decl``
+            # keeps an already-declared entity's type and records the value,
+            # so the two spellings (typed declaration + PARAMETER statement,
+            # and PARAMETER statement alone) land in one place.
+            for sym in stmt.variables:
+                self._collect_regular_decl(
+                    sym, flags, stmt.kind, stmt.length,
+                    list(stmt.attributes or []) + ["PARAMETER"])
+            return
 
         if var_type == "COMMON":
             self._collect_common_members(
@@ -779,7 +886,7 @@ class SymbolCollectorPass(Pass):
                 if vname:
                     self._add_or_update_symbol(
                         vname, is_dummy=vname in dummy_names,
-                        used_as_function=True)
+                        used_as_function=True, is_proc_pointer=True)
                     if iface_name:
                         _sym = self._symbols.get(vname)
                         if _sym is not None:
@@ -788,6 +895,19 @@ class SymbolCollectorPass(Pass):
 
         if var_type == "SAVE":
             self._collect_save_decl(stmt)
+            return
+
+        if var_type == "ASSOCIATE_TEMP":
+            # A local the AST→HIR bridge minted for an ASSOCIATE expression
+            # selector (F2018 11.1.3).  Its type is the selector expression's
+            # type, not a declaration — ExprTypeResolutionPass fills it in —
+            # so it must be registered WITHOUT the IMPLICIT fallback that the
+            # regular path would apply to a typeless declaration.
+            for sym in stmt.variables:
+                vname = sym.name.lower()
+                if vname:
+                    self._add_or_update_symbol(vname,
+                                               init_value=sym.init_value)
             return
 
         if var_type in ("IMPLICIT", "NAMELIST"):
@@ -891,9 +1011,21 @@ class SymbolCollectorPass(Pass):
         # fallback — which always ends in a concrete CppType.
         cpp_type: Optional[CppType]
         if ft.startswith("TYPE(") and ft.endswith(")"):
-            from src.abi.mangle import derived_type_name
-            cpp_type = CppNamedType(name=derived_type_name(
-                ft[5:-1].strip().lower()))
+            # ISO_C_BINDING's C_PTR / C_FUNPTR are TYPE(...) in the source but
+            # not derived types — ``fortran_to_cpp_type`` maps them to the
+            # opaque C pointer, and asking it here is what keeps this
+            # producer from disagreeing with that one (a ``type(c_ptr) :: a(2)``
+            # became ``f2c::array<c_ptr>``, a type nothing defines:
+            # gap_dg_c_ptr_tests_16).  The recognition list is the mapping's
+            # own, never a second spelling.
+            from src.type_mapping import ISO_C_POINTER_TYPE_NAMES as _ISO_C_PTRS
+            if ft[5:-1].strip().upper() in _ISO_C_PTRS:
+                cpp_type = fortran_to_cpp_type(
+                    FortranType.from_decl(ft, kind, length), flags)
+            else:
+                from src.abi.mangle import derived_type_name
+                cpp_type = CppNamedType(name=derived_type_name(
+                    ft[5:-1].strip().lower()))
         else:
             cpp_type = sym.cpp_type
             if cpp_type is None and ft:

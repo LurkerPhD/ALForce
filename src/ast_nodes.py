@@ -73,6 +73,10 @@ class NodeType(Enum):
     ASSOCIATE_CONSTRUCT = auto()
     # Likewise appended last: an OpenMP sentinelled directive (F2018 6.2).
     OMP_DIRECTIVE = auto()
+    # Likewise appended last: SELECT TYPE / SELECT RANK (F2018 11.1.3).
+    # Reusing SELECT_CASE would be a lie — the construct is a different
+    # statement with different branch guards.
+    SELECT_TYPE = auto()
 
 
 # ── AST Node base ──────────────────────────────────────────────────
@@ -472,6 +476,9 @@ class AssociateConstruct(ASTNode):
     name: str = ""            # optional construct name ([name:] ASSOCIATE)
     associations: list = field(default_factory=list)  # List[Association]
     body: list = field(default_factory=list)
+    # Label on END ASSOCIATE.  The construct's terminating statement may be a
+    # GOTO target (F2018 11.1.6.6), which means "just after the construct".
+    end_label: int = 0
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.ASSOCIATE_CONSTRUCT
@@ -642,6 +649,27 @@ class SelectCase(ASTNode):
 
 
 @dataclass
+class SelectType(ASTNode):
+    """SELECT TYPE / SELECT RANK construct (F2018 11.1.3).
+
+    ``selector`` is the selector expression; ``name`` is its associate name
+    (the name written before ``=>``, or the selector's own name when none is
+    written).  ``branches`` holds ``{"guard": {...}, "body": [...]}`` entries:
+    the guard is ``{"kind": "type_is"|"class_is"|"rank", "spec": <text>,
+    "rank": <int or -1>, "is_default": bool}``.  ``default_body`` is the
+    ``CLASS DEFAULT`` / ``RANK DEFAULT`` branch.
+    """
+    selector: Any = None
+    name: str = ""
+    branches: list = field(default_factory=list)
+    default_body: list = field(default_factory=list)
+    is_rank: bool = False
+
+    def __post_init__(self) -> None:
+        self.node_type = NodeType.SELECT_TYPE
+
+
+@dataclass
 class WhereConstruct(ASTNode):
     mask_expr: Any = None
     body: list = field(default_factory=list)
@@ -670,12 +698,15 @@ class Allocate(ASTNode):
     are statement-level for the same reason ``stat_var`` always was.
     ``source`` is the ``SOURCE=`` expression (the allocation object's shape AND
     its initial values); ``mold`` is the ``MOLD=`` expression (shape and type
-    parameters only — no values are copied).
+    parameters only — no values are copied); ``errmsg`` is the ``ERRMSG=``
+    character variable (R928), which receives the error-condition message
+    when the statement fails (F2018 9.7.1.1).
     """
     allocations: list = field(default_factory=list)  # list of {"name": var_name, "shape": [exprs]}
     stat_var: str = ""  # STAT= variable name
     source: Any = None  # SOURCE= expression (R928), or None
     mold: Any = None    # MOLD= expression (R928), or None
+    errmsg: Any = None  # ERRMSG= character variable (R928), or None
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.ALLOCATE
@@ -690,6 +721,7 @@ class Deallocate(ASTNode):
     # flattened to the bare name.
     allocations: list = field(default_factory=list)
     stat_var: str = ""
+    errmsg: Any = None  # ERRMSG= character variable (R928), or None
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.DEALLOCATE
@@ -912,6 +944,14 @@ class TypeBoundProcedure:
     nopass: bool = False
     pass_arg: str = ""
     generics: list = field(default_factory=list)
+    #: ``procedure (iface-name) :: binding`` (R446): the interface-name names
+    #: the binding's procedure when there is no ``=> target`` — in particular
+    #: for a DEFERRED binding, whose implementing procedure is chosen at run
+    #: time and therefore does not exist in this code's call table.  The
+    #: interface statement is then the ONLY declaration of that procedure's
+    #: result type and dummies (F2018 15.4.3.2), so it is recorded here rather
+    #: than discarded.
+    iface: str = ""
 
 
 @dataclass
@@ -924,6 +964,13 @@ class TypeDeclaration(ASTNode):
     # (list of TypeBoundProcedure).  Without them a call ``obj%binding(...)``
     # has no declaration to resolve against at all.
     bindings: list = field(default_factory=list)
+    # EXTENDS(parent) — the parent type's name (lower case, empty when the
+    # type has none).  A derived type EXTENDS another in F2018 7.5.1: the
+    # child object CONTAINS the parent component, and every component of the
+    # parent is a component of the child (the part reference ``child%pcomp``
+    # resolves up the chain).  Recorded from the type statement's
+    # type-attr-spec-list, which is where the standard puts it.
+    extends: str = ""
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.TYPE_DECLARATION
@@ -952,6 +999,27 @@ class InterfaceBlock(ASTNode):
     # it.  A bare ``FUNCTION F(...)`` declares its type inside the body and
     # is absent here.
     proc_return_types: dict = field(default_factory=dict)
+    # proc_name → {dummy name → declared type text} (``CLASS(*)``,
+    # ``INTEGER``, ``TYPE(t)``).  An interface body IS the declared procedure
+    # (F2018 15.4.3.2), so a call THROUGH a ``PROCEDURE(iface)`` dummy takes
+    # each actual's ABI from here — the same rule a declared callee's dummy
+    # list states for a direct call.
+    proc_param_types: dict = field(default_factory=dict)
+    # proc_name → {dummy name → rank} from the same entity declarations (a
+    # ``class(*)`` dummy's rank decides whether the call site builds a scalar
+    # or an array descriptor).
+    proc_param_ranks: dict = field(default_factory=dict)
+    # proc_name → {dummy name → CHARACTER length}: -1 assumed (``len=*``),
+    # -2 deferred (``len=:``), N a fixed length, 0 not a CHARACTER.  The
+    # length is a type parameter of the DUMMY's declaration (F2018 15.4.3.2),
+    # so a body reconstructed from this interface — a separate module
+    # procedure writes no declaration of its own — must take it from here or
+    # every CHARACTER dummy becomes one byte wide.
+    proc_param_lengths: dict = field(default_factory=dict)
+    # proc_name → {dummy name → dimension spec list}: the SHAPE as the
+    # interface body wrote it (``":"`` assumed, an int, or a symbolic bound).
+    # The rank alone loses ``a(3:)``'s lower bound.
+    proc_param_dims: dict = field(default_factory=dict)
     bind_c_params: dict = field(default_factory=dict)  # proc_name → [(param, cpp_type_str, is_value)]
     # proc_name → the C++ type its RESULT crosses as (``f2c_r8`` for a
     # ``real(c_double)`` result).  The result declaration lives in the

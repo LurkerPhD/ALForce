@@ -21,6 +21,7 @@
 #include "unit_manager.h"
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <cctype>
 #include <type_traits>
@@ -143,6 +144,39 @@ inline int _nml_slot_of(const A& a, const int* idx, int n) {
 //       .add("n_iter", n_iter)
 //       .add("tolerance", tolerance);
 //
+// ── How gfortran spells a namelist VALUE ──
+//
+// Namelist output is a fixed layout, not the list-directed one: every value
+// is written into a field whose width comes from the TYPE, and an INTEGER is
+// LEFT-justified in it.  Measured on gfortran 15.2 (one object per group, so
+// nothing else can be responsible for the text):
+//
+//   I4 = 123        → ` I4=123        ,`   field 11 = digits(INTEGER(4))+1
+//   I1 = 7          → ` I1=7   ,`          field  4 = digits(INTEGER(1))+1
+//   I8 = 123…       → ` I8=123…       ,`   field 20 = digits(INTEGER(8))+1
+//
+// where digits(kind) is the standard's decimal digit count for that kind
+// (F2018 16.4: 3, 5, 10, 19).  The trailing comma is the value separator and
+// the record always begins with one blank before the object name.
+static inline std::string _nml_int_text(long long v, int width) {
+    std::string s = std::to_string(v);
+    if ((int)s.size() < width)
+        s.append((std::size_t)(width - (int)s.size()), ' ');
+    return s;
+}
+
+// The INTEGER field width gfortran uses for a namelist value of this C++
+// width: the largest decimal value of the Fortran kind, plus its sign.
+template<typename T>
+inline int _nml_int_width() {
+    switch (sizeof(T)) {
+        case 1:  return 4;    // INTEGER(1): -128..127        → 3 digits + sign
+        case 2:  return 6;    // INTEGER(2): -32768..32767    → 5 digits + sign
+        case 8:  return 20;   // INTEGER(8): 19 digits + sign
+        default: return 11;   // INTEGER(4): 10 digits + sign
+    }
+}
+
 struct namelist_write_builder {
     FILE* fp;
     namelist_write_builder(FILE* f, const char* gname)
@@ -160,15 +194,17 @@ struct namelist_write_builder {
     namelist_write_builder(const namelist_write_builder&) = delete;
     namelist_write_builder& operator=(const namelist_write_builder&) = delete;
 
-    // Integer write
+    // Integer write — left-justified in the kind's field (see above).  The
+    // value is written at ITS OWN width: the old form went through
+    // ``(int)``, which truncated an INTEGER(8) object.
     template<typename T,
         typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
     namelist_write_builder& add(const char* varname, T value) {
         std::string vn = varname;
         for (auto& c : vn) c = toupper((unsigned char)c);
-        fprintf(fp, " %s= ", vn.c_str());
-        fprintf(fp, F2C_FMT_I4, (int)value);
-        fprintf(fp, ",\n");
+        fprintf(fp, " %s=", vn.c_str());
+        fprintf(fp, "%s,\n",
+                _nml_int_text((long long)value, _nml_int_width<T>()).c_str());
         return *this;
     }
 
@@ -279,8 +315,9 @@ struct namelist_write_builder {
                 fprintf(fp, F2C_FMT_REAL, (f2c_r4)value.flat_elem(i));
                 fprintf(fp, ",");
             } else {
-                fprintf(fp, F2C_FMT_I4, (int)value.flat_elem(i));
-                fprintf(fp, ",");
+                fprintf(fp, "%s,",
+                        _nml_int_text((long long)value.flat_elem(i),
+                                      _nml_int_width<T>()).c_str());
             }
         }
         // The record closes with the value separator.  The numeric and
@@ -327,6 +364,15 @@ struct namelist_read_builder {
     //: first as the second also poisoned every later ``add`` on the same
     //: builder, since the error is sticky.
     bool _group_found = false;
+    //: A record that names a WHOLE derived-type ELEMENT — ``tracer(1) = 'DIC
+    //: ', .true.`` — and how many of its values have been consumed.  F2018
+    //: 12.6.4.8 lets a group's data state such an element as one assignment
+    //: whose value list gives the components IN ORDER, and the builders are
+    //: keyed by the components (``tracer(1)%sname``, ``tracer(1)%lini``), so
+    //: that record is what those two ``add`` calls read from: the k-th one
+    //: takes the k-th value.  Reset whenever a different record is seen.
+    std::string _derived_record;
+    int _derived_pos = 0;
 
     namelist_read_builder(FILE* f, const char* gname)
         : fp(f) {
@@ -415,8 +461,7 @@ struct namelist_read_builder {
         return *p == '!';
     }
 
-    // The ONE record source for every ``add``.  A stashed record is served
-    // first (see ``_pending``); nothing else reads the stream, so a record a
+    // The ONE record source for every ``add``.  A stashed record is served    // first (see ``_pending``); nothing else reads the stream, so a record a
     // previous ``add`` declined to consume is still there for the next one.
     bool _next_record(char* buf, std::size_t n) {
         if (!_pending.empty()) {
@@ -494,6 +539,12 @@ struct namelist_read_builder {
             char* v = _find_assign(buf, varname, subs);
             if (v) {
                 value = (T)std::atoll(_clean_real(_token(v).c_str()).c_str());
+                _stash_from(_value_end(v));
+                return *this;
+            }
+            char* _ev = nullptr;
+            if (_element_hit(buf, varname, _ev)) {
+                value = (T)std::atoll(_clean_real(_token(_ev).c_str()).c_str());
                 return *this;
             }
             // This record is not this object's — it carries another object's
@@ -503,8 +554,9 @@ struct namelist_read_builder {
             // absent one was never read at all (measured:
             // gfortran.dg/namelist_58 omits the derived type's first two
             // leaves and states only the third).
+            if (_derived_record == buf) continue;   // used-up element record
             if (_could_be_designator(buf)) {
-                _pending = std::string(buf);
+                _pending = std::string(buf);   // another object's record
                 break;
             }
             // No object can claim this record: consume it, do not keep it.
@@ -534,8 +586,18 @@ struct namelist_read_builder {
                 const bool tv = _nml_logical_token(_token(v).c_str(), ok);
                 if (!ok) { error_code = 4; return *this; }
                 value = tv;
+                _stash_from(_value_end(v));
                 return *this;
             }
+            char* _ev = nullptr;
+            if (_element_hit(buf, varname, _ev)) {
+                bool ok = false;
+                const bool tv = _nml_logical_token(_token(_ev).c_str(), ok);
+                if (!ok) { error_code = 4; return *this; }
+                value = tv;
+                return *this;
+            }
+            if (_derived_record == buf) continue;   // used-up element record
             if (_could_be_designator(buf)) {
                 _pending = std::string(buf);   // another object's record
                 break;
@@ -559,8 +621,15 @@ struct namelist_read_builder {
             char* v = _find_assign(buf, varname, subs);
             if (v) {
                 value = (T)std::atof(_clean_real(_token(v).c_str()).c_str());
+                _stash_from(_value_end(v));
                 return *this;
             }
+            char* _ev = nullptr;
+            if (_element_hit(buf, varname, _ev)) {
+                value = (T)std::atof(_clean_real(_token(_ev).c_str()).c_str());
+                return *this;
+            }
+            if (_derived_record == buf) continue;   // used-up element record
             if (_could_be_designator(buf)) {
                 _pending = std::string(buf);   // another object's record
                 break;
@@ -590,10 +659,12 @@ struct namelist_read_builder {
                 }
                 value.r = (f2c_r4)re;
                 value.i = (f2c_r4)im;
+                _stash_from(_value_end_c(v));
                 return *this;
             }
+            if (_derived_record == buf) continue;   // used-up element record
             if (_could_be_designator(buf)) {
-                _pending = std::string(buf);
+                _pending = std::string(buf);   // another object's record
                 break;
             }
         }
@@ -617,10 +688,12 @@ struct namelist_read_builder {
                 }
                 value.r = re;
                 value.i = im;
+                _stash_from(_value_end_c(v));
                 return *this;
             }
+            if (_derived_record == buf) continue;   // used-up element record
             if (_could_be_designator(buf)) {
-                _pending = std::string(buf);
+                _pending = std::string(buf);   // another object's record
                 break;
             }
         }
@@ -640,8 +713,15 @@ struct namelist_read_builder {
             char* v = _find_assign(buf, varname, subs);
             if (v) {
                 value = _unquote(_token(v)).c_str();
+                _stash_from(_value_end(v));
                 return *this;
             }
+            char* _ev = nullptr;
+            if (_element_hit(buf, varname, _ev)) {
+                value = _unquote(_token(_ev)).c_str();
+                return *this;
+            }
+            if (_derived_record == buf) continue;   // used-up element record
             if (_could_be_designator(buf)) {
                 _pending = std::string(buf);   // another object's record
                 break;
@@ -737,7 +817,42 @@ struct namelist_read_builder {
             }
             cursor = _fill_run(value, p, cursor);
             if (cursor >= (int)value.size()) break;     // object filled
+            // The run stopped where a value it cannot take starts.  When that
+            // is the NEXT OBJECT's designator, the rest of the RECORD belongs
+            // to that object: one record routinely carries several objects'
+            // assignments (``&nml str = "a","b","cde", j = 5 /``), and
+            // dropping the tail left the later object unread — it kept its
+            // previous value (measured: gap_dg_namelist_56's ``j`` stayed
+            // -42).  Kept for the next `add`, exactly like a record that
+            // begins with another object's assignment.
+            if (_begins_designator(p)) {
+                _pending = std::string(p);
+                break;
+            }
             if (!_record_continues(buf)) break;         // list ended here
+        }
+        // The list ENDED before every element was assigned: the remaining
+        // elements take the NULL value of their type (F2018 10.11.3.4 —
+        // zero/blank/false), which is what makes a 3-value list read into a
+        // 4-element CHARACTER array leave the fourth BLANK rather than
+        // holding whatever it had (measured: gap_dg_namelist_56's
+        // ``write``/``read`` round trip left ``str(4)`` as "XXXX").
+        // An object the data never mentions is a different case — it keeps
+        // its value (``any`` false), and the group-object list alone decides
+        // what a read touches.
+        if (any && !error_code && cursor >= 0
+                && cursor < (int)value.size()) {
+            // A CHARACTER's null value is BLANKS, not the zero-filled default
+            // its constructor leaves (F2018 10.11.3.4), so the two kinds take
+            // their own spelling of "null".
+            if constexpr (_nml_kind_of<T>() == _nml_kind::character) {
+                for (int i = cursor; i < (int)value.size(); ++i)
+                    value.flat_elem(i) = std::string();
+            } else {
+                const T null_value{};
+                for (int i = cursor; i < (int)value.size(); ++i)
+                    value.flat_elem(i) = null_value;
+            }
         }
         // Not mentioned by the data: unchanged, and not an error while the
         // GROUP itself was there (see ``_group_found``).
@@ -783,8 +898,13 @@ private:
     // token; a `k*value` repeat writes k of them.  A token that is not a
     // value of the element type ENDS the list: the rest of the record is not
     // this object's (a stray word is not a zero the source never wrote).
+    //
+    // *p* is advanced to where the run stopped, so the caller can tell the
+    // record's remaining text from its own already-consumed assignment (the
+    // record may carry the NEXT object's ``name = values`` after this one's
+    // list — see the caller's ``_pending`` handoff).
     template<typename A>
-    static int _fill_run(A& value, char* p, int cursor) {
+    static int _fill_run(A& value, char*& p, int cursor) {
         using T = std::decay_t<decltype(value.flat_elem(0))>;
         const int n = (int)value.size();
         while (cursor < n) {
@@ -987,9 +1107,148 @@ private:
         return nullptr;
     }
 
+    // Is this record the assignment of the WHOLE derived-type element that
+    // *varname* names a component of — ``tracer(1) = 'DIC ', .true.`` for the
+    // key ``tracer(1)%sname``?  The key's first part is the element's own
+    // designator; a record that assigns THAT element states its components'
+    // values in order (F2018 12.6.4.8), one per component, and the caller
+    // takes the one at its own position.
+    //
+    // This is what makes a group whose data uses the ELEMENT form work when
+    // the builder is keyed by components: gfortran writes an array of a
+    // derived type element-by-element (`TRACER(1)%SNAME=…`,
+    // `TRACER(1)%LINI=T,`) and also ACCEPTS the compact element form, so a
+    // reader that only matched the component keys would never see the
+    // values.
+    // The value THIS add takes from a record that assigns the whole derived
+    // element its key names a component of.  On a match the record is kept
+    // for the next component's ``add`` (the element's values are given in
+    // component order), and the returned pointer is the one value belonging
+    // to this call.
+    bool _element_hit(char* buf, const char* varname, char*& vpos) {
+        const std::string el = _element_of(varname);
+        if (el.empty()) return false;
+        _subs subs;
+        if (!_find_assign(buf, el.c_str(), subs)) return false;
+        if (_derived_record != buf) {
+            _derived_record = buf;
+            _derived_pos = 0;
+        }
+        if (!_element_value(buf, _derived_pos, vpos)) return false;
+        ++_derived_pos;
+        // Keep the record only while it still carries values of THIS element:
+        // once they are used up it is finished, and re-stashing it would stop
+        // the stream (every later add would read, re-stash and return without
+        // ever advancing).
+        char* _more = nullptr;
+        if (_element_value(buf, _derived_pos, _more))
+            _pending = std::string(buf);
+        return true;
+    }
+
+    static std::string _element_of(const char* varname) {
+        const char* p = std::strchr(varname, '%');
+        return p ? std::string(varname, (size_t)(p - varname))
+                 : std::string();
+    }
+
+    // The *pos*-th value on a derived element's record: a pointer to its
+    // first character, or false when the record carries fewer values than
+    // that (the element's remaining components keep their previous contents
+    // — the standard's partial assignment).  The caller parses the value with
+    // its own type's reader, exactly as it does for a component-keyed value.
+    static bool _element_value(char* rec, int pos, char*& out) {
+        char* p = std::strchr(rec, '=');
+        if (!p) return false;
+        ++p;
+        for (int k = 0;; ++k) {
+            while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+            if (!*p || *p == '/' || *p == '!' || *p == '\n'
+                || *p == '\r')
+                return false;
+            char* e = _value_end(p);
+            if (k == pos) {
+                // Terminate the value in place so the ordinary readers
+                // (``_token``) see exactly one value, then restore.
+                const char saved = *e;
+                *e = '\0';
+                out = p;
+                *e = saved;
+                return true;
+            }
+            p = e;
+            if (*p == ',') ++p;
+        }
+    }
+
     // The one value at the start of *p*: a quoted string (quotes stripped) or
     // a blank-terminated token.  The token ends at a comma, the end of the
     // record, or a `/` that closes the namelist group.
+    // After an object's values have been taken from a record, the REST of
+    // that record may still name further objects: a group may write several
+    // assignments on one record (``&n i=1, j=2 /``), and an INTERNAL file's
+    // single record IS the whole group.  Keeping the remainder is what lets
+    // the next ``add`` find its object; dropping it lost every assignment
+    // after the first on the record (measured: gap_dg_namelist_internal,
+    // whose whole 250-character internal file is one record and whose read
+    // recovered only ``i``).
+    void _stash_from(char* p) {
+        while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\r') ++p;
+        if (*p && _begins_designator_ptr(p)) {
+            char* e = p + std::strlen(p);
+            while (e > p && (unsigned char)e[-1] < 0x21) --e;
+            _pending.assign(p, e - p);
+        }
+    }
+
+    // Is a designator beginning at *p*?  ``_begins_designator`` takes the
+    // record, whose leading blanks it skips; this is the same predicate for
+    // a position INSIDE a record, so the one rule serves both.
+    static bool _begins_designator_ptr(const char* p) {
+        char tmp[4096];
+        std::snprintf(tmp, sizeof(tmp), "%s", p);
+        return _begins_designator(tmp);
+    }
+
+    // The position just past the ONE value that starts at *p* — a quoted
+    // character string (whose doubled quote is an escaped quote, not the
+    // end) or a bare token.  Used to find where an object's own values end,
+    // so what follows them can be offered to the next ``add``.
+    static char* _value_end(char* p) {
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == '\'' || *p == '"') {
+            const char q = *p++;
+            while (*p) {
+                if (*p == q) {
+                    if (p[1] == q) { p += 2; continue; }   // doubled quote
+                    ++p;
+                    break;
+                }
+                ++p;
+            }
+            return p;
+        }
+        while (*p && *p != ',' && *p != ' ' && *p != '\t' && *p != '\n'
+               && *p != '\r' && *p != '/' && *p != '!')
+            ++p;
+        return p;
+    }
+
+    // The position past a COMPLEX value at *p*: its parenthesised pair is one
+    // value, not two, so the `(re,im)` is skipped as a unit before the rest of
+    // the record is offered to the next object.
+    static char* _value_end_c(char* p) {
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p != '(') return _value_end(p);
+        int depth = 0;
+        while (*p) {
+            if (*p == '(') ++depth;
+            else if (*p == ')' && --depth == 0) { ++p; break; }
+            ++p;
+        }
+        return p;
+    }
+
     static std::string _token(char* p) {
         while (*p == ' ' || *p == '\t') ++p;
         if (*p == '\'' || *p == '"') {
@@ -1026,13 +1285,197 @@ private:
 
 // Convenience entry points
 inline namelist_write_builder write_namelist(int unit, const char* group_name) {
-    FILE* fp = f2c::units().get_fp(unit);
+    FILE* fp = f2c::units().get_transfer_fp(unit);
     return namelist_write_builder(fp, group_name);
 }
 
 inline namelist_read_builder read_namelist(int unit, const char* group_name) {
-    FILE* fp = f2c::units().get_fp(unit);
+    FILE* fp = f2c::units().get_transfer_fp(unit);
     return namelist_read_builder(fp, group_name);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// NAMELIST through an INTERNAL FILE (F2018 12.6.2.2)
+//
+// An internal file's "unit" is a CHARACTER object: the records it holds are
+// its own characters, and for a CHARACTER ARRAY each ELEMENT is one record
+// (in array element order).  A NAMELIST group transfers to/from that file
+// exactly as it does to/from an external unit — the group text is the same —
+// so both directions are built on the SAME builders, over an in-memory
+// stream instead of a unit's FILE*:
+//
+//   * WRITE formats the group into a reusable memory stream, then places the
+//     records: one per element for an array, or — for a scalar, whose single
+//     record is the whole object — the records joined by one blank, which is
+//     the text gfortran produces (`character(30) :: line` with `n=123` holds
+//     `` " &STUFF  N=123        ,  /" ``).
+//   * READ assembles the object's characters into a stream (elements joined
+//     by the record separator) and hands it to ``fmemopen``, so the reader
+//     sees the same line-oriented stream it sees on a unit.
+//
+// Neither direction re-states a formatting or parsing rule: the group's
+// spelling lives in the builders above, in one place.
+// ═══════════════════════════════════════════════════════════════
+
+namespace _nml_internal {
+
+// Is this internal-file OBJECT an ARRAY of records, or one record?
+//
+// ``_nml_is_array_v`` asks for the container contract (``flat_elem`` +
+// ``size``), and a CHARACTER value has BOTH: ``fstring``'s ``flat_elem`` is
+// its character accessor, not an element of an array of strings.  So the
+// scalar CHARACTER spellings must be excluded here by name — the shape
+// predicate alone answers "array" for every one of them, and a scalar
+// internal file placed as an array of characters would lose its records.
+// (The builders' own ``add`` overloads are unaffected: a scalar CHARACTER
+// object binds the ``fstring<N>`` overload, which is more specialized than
+// the array template.)
+template<typename Target>
+inline constexpr bool object_is_array_v =
+    _nml_is_array_v<Target>
+    && !is_fstring_like<std::decay_t<Target>>::value;
+
+// Place a newline-separated record stream into an internal-file OBJECT.
+// An ARRAY takes one record per element (truncated to the element's length,
+// blank-filled, records past the last element discarded — the same rule
+// ``_sprintf_array_distribute`` applies, and it IS that function: a record
+// stream is a record stream whatever produced it).  A SCALAR is a single
+// record, so the records are joined by one blank and the result is blank-
+// padded/truncated to the object's own length.
+template<typename Target,
+         std::enable_if_t<object_is_array_v<Target>, int> = 0>
+inline void place(Target& target, const char* p, size_t n) {
+    _sprintf_array_distribute(target, p, n);
+}
+
+template<typename Target,
+         std::enable_if_t<!object_is_array_v<Target>, int> = 0>
+inline void place(Target& target, const char* p, size_t n) {
+    std::string rec;
+    size_t start = 0;
+    for (size_t i = 0; i <= n; ++i) {
+        if (i < n && p[i] != '\n') continue;
+        if (i == n && start == n) break;      // the stream's final newline
+        if (!rec.empty()) rec.push_back(' ');
+        rec.append(p + start, i - start);
+        start = i + 1;
+    }
+    const size_t cap = target.capacity();
+    std::memset(target.data(), ' ', cap);
+    if (rec.size() < cap) rec.append(cap - rec.size(), ' ');
+    std::memcpy(target.data(), rec.data(), cap);
+}
+
+// The character content an internal-file READ starts from: an array's
+// elements are its records (joined by the record separator), a scalar's
+// characters are one record.
+template<typename Target,
+         std::enable_if_t<object_is_array_v<Target>, int> = 0>
+inline std::string text_of(const Target& target) {
+    std::string s;
+    const int n = (int)target.size();
+    for (int i = 0; i < n; ++i) {
+        if (i) s.push_back('\n');
+        auto&& el = target.flat_elem(i);
+        s.append(el.data(), el.capacity());
+    }
+    return s;
+}
+
+template<typename Target,
+         std::enable_if_t<!object_is_array_v<Target>, int> = 0>
+inline std::string text_of(const Target& target) {
+    return std::string(target.data(), target.capacity());
+}
+
+} // namespace _nml_internal
+
+// A WRITE of a NAMELIST group into an internal file.  The builder is the
+// external one, held over a memory stream; the destructor places the records.
+template<typename Target>
+struct namelist_internal_write_builder {
+    char* _buf = nullptr;
+    size_t _size = 0;
+    FILE* _fp = nullptr;
+    Target& _target;
+    // Declared after ``_fp`` because its constructor needs it; the group is
+    // written by its own destructor, which runs BEFORE this object closes
+    // the stream (members are destroyed in reverse order, and ``flush`` is
+    // what ends the group).
+    std::unique_ptr<namelist_write_builder> _b;
+
+    namelist_internal_write_builder(Target& t, const char* group_name)
+        : _target(t) {
+        _fp = open_memstream(&_buf, &_size);
+        if (_fp) _b.reset(new namelist_write_builder(_fp, group_name));
+    }
+    ~namelist_internal_write_builder() {
+        _b.reset();                    // flushes the stream and the ` /` record
+        if (!_fp) return;
+        fclose(_fp);                   // finalizes _buf/_size
+        _nml_internal::place(_target, _buf, _size);
+        std::free(_buf);
+    }
+    namelist_internal_write_builder(const namelist_internal_write_builder&) = delete;
+    namelist_internal_write_builder& operator=(const namelist_internal_write_builder&) = delete;
+
+    // Every object the group names takes the external builder's own overload
+    // (scalar, CHARACTER, array, derived-type-expanded leaf): forwarding to it
+    // is what keeps ONE spelling of a namelist value.
+    template<typename V>
+    namelist_internal_write_builder& add(const char* varname, const V& value) {
+        if (_b) _b->add(varname, value);
+        return *this;
+    }
+};
+
+// A READ of a NAMELIST group from an internal file: the object's characters
+// become the stream the external reader already knows how to consume.
+template<typename Target>
+struct namelist_internal_read_builder {
+    std::string _text;
+    FILE* _fp = nullptr;
+    Target& _target;
+    std::unique_ptr<namelist_read_builder> _b;
+
+    namelist_internal_read_builder(Target& t, const char* group_name)
+        : _text(_nml_internal::text_of(t)), _target(t) {
+        // ``fmemopen`` in "r" mode: the reader below only ever reads, and the
+        // buffer belongs to this object for its whole lifetime.
+        _fp = fmemopen(&_text[0], _text.size(), "r");
+        if (_fp) _b.reset(new namelist_read_builder(_fp, group_name));
+    }
+    // The reader's destructor assigns IOSTAT; the stream is closed after it,
+    // for the same member-order reason as the write builder's.
+    ~namelist_internal_read_builder() {
+        _b.reset();
+        if (_fp) fclose(_fp);
+    }
+    namelist_internal_read_builder(const namelist_internal_read_builder&) = delete;
+    namelist_internal_read_builder& operator=(const namelist_internal_read_builder&) = delete;
+
+    template<typename V>
+    namelist_internal_read_builder& add(const char* varname, V& value) {
+        if (_b) _b->add(varname, value);
+        return *this;
+    }
+    template<typename V>
+    namelist_internal_read_builder& iostat(V& v) {
+        if (_b) _b->iostat(v);
+        return *this;
+    }
+};
+
+template<typename Target>
+inline namelist_internal_write_builder<Target>
+write_namelist_internal(Target& target, const char* group_name) {
+    return namelist_internal_write_builder<Target>(target, group_name);
+}
+
+template<typename Target>
+inline namelist_internal_read_builder<Target>
+read_namelist_internal(Target& target, const char* group_name) {
+    return namelist_internal_read_builder<Target>(target, group_name);
 }
 
 } // namespace f2c

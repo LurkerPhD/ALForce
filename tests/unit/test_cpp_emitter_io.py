@@ -316,7 +316,17 @@ class TestWhereForall:
                          body=[CppContinue()],
                          elsewhere=[CppElsewhere(body=[CppBreak()])])
         cpp = _emit_func(_func(body=[w]))
-        assert "elsewhere" in cpp.lower() or "else" in cpp
+        # F2018 10.2.3 defines WHERE and each ELSEWHERE as separate MASKED
+        # assignments, so the construct emits one sweep per branch with its
+        # own mask (plus, once materialized, the negation of the earlier
+        # ones).  What the emission must show is that BOTH branches are
+        # guarded by their masks — not the C++ keyword "else".
+        assert "m[i]" in cpp
+        # One sweep of the mask VALUE (materialized once, so the branches
+        # cannot observe each other's writes) plus one sweep per branch.
+        assert "for (" in cpp
+        assert "_f2c_wmask_0(" in cpp      # ELSEWHERE tests the captured mask
+        assert "!_f2c_wmask_0(" in cpp    # ... and excludes WHERE's elements
 
     def test_forall(self):
         f = CppForallStmt(indices=[CppForallIndex(var="i", start="1", end="10")],

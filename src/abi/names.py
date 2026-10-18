@@ -130,6 +130,29 @@ def char_array_elems_fn_name() -> str:
     return "f2c::char_array_elems"
 
 
+def write_substr_all_fn_name() -> str:
+    """C++ name of the helper that writes one substring range into EVERY
+    element of a CHARACTER array (``r(:)(i:i) = c``).
+
+    The Fortran reference is a section of the array whose elements are then
+    substring-designated; its C++ carrier is one runtime call over the
+    container rather than a per-element loop in the generated code (铁律 2:
+    the name is owned here, not concatenated at the lowering site).
+    """
+    return "f2c::write_substr_all"
+
+
+def concat_arrays_fn_name() -> str:
+    """C++ name of the helper implementing Fortran ``//`` on ARRAYS.
+
+    ``//`` is elemental (F2018 10.1.5): when an operand is an array the
+    result is an array of that shape whose elements are the concatenations,
+    a scalar operand being expanded.  Owned here, not concatenated at the
+    lowering site (铁律 2).
+    """
+    return "f2c::concat_arrays"
+
+
 def char_array_flat_fn_name() -> str:
     """C++ name of the helper that flattens an array of OWNING dynamic
     strings into the contiguous character buffer a CHARACTER-array ABI wants.
@@ -140,6 +163,16 @@ def char_array_flat_fn_name() -> str:
     hand-concatenates the runtime helper's name (铁律 2).
     """
     return "f2c::char_array_flat"
+
+
+def char_array_unflat_fn_name() -> str:
+    """C++ name of the COPY-OUT half of ``char_array_flat_fn_name``.
+
+    A definable dummy bound to a flat copy-in temporary must hand the
+    callee's characters back to the owning elements afterwards (F2018
+    15.5.5.2), so the pairing is two helpers and both names live here.
+    """
+    return "f2c::char_array_unflat"
 
 
 def as_char_array_fn_name() -> str:
@@ -251,6 +284,20 @@ def alloc_stat_scope_fn_name() -> str:
     return "f2c::alloc_stat_scope"
 
 
+def alloc_stat_msg_fn_name() -> str:
+    """C++ name of the runtime helper that answers an ALLOCATE/DEALLOCATE
+    statement's ``ERRMSG=`` text for a status.
+
+    ``ERRMSG=`` (F2018 R928 / R933) receives the explanatory message of the
+    error condition the statement reported through ``STAT=``; the status
+    VALUE is the runtime's (each container entry point returns it), so the
+    text that goes with it is the runtime's too.  Lowering states only WHICH
+    variable receives the message.  Owned here so lowering never spells the
+    runtime name by hand (铁律 2).
+    """
+    return "f2c::alloc_stat_message"
+
+
 def target_object_fn_name() -> str:
     """C++ name of the runtime adapter that yields a descriptor actual's
     TARGET (its designated object).
@@ -302,6 +349,17 @@ def logical_literal_name(int_width: int, value: bool) -> str:
 F2C_INTEGER_NAME = "f2c_i4"
 F2C_REAL_NAME = "f2c_r4"
 F2C_LOGICAL_NAME = "f2c_l4"
+
+
+def sec_elided_name() -> str:
+    """C++ sentinel for an ELIDED section bound (``f2c::sec_elided``).
+
+    A descriptor section spells an open bound as this marker and lets the
+    runtime resolve it against the object's own bounds.  Single authority for
+    the spelling: the runtime defines the constant and lowering only names it.
+    It is NOT 0 — 0 is an ordinary subscript (see the constant's own note).
+    """
+    return "f2c::sec_elided"
 
 
 def range_type_name() -> str:
@@ -372,6 +430,72 @@ def class_descriptor_make_fn_name() -> str:
     ``class_descriptor`` and ``runtime/f2c_class_desc.h``.
     """
     return "f2c::make_class_desc"
+
+
+def poly_type_is_fn_name() -> str:
+    """C++ runtime predicate answering a ``TYPE IS`` guard (F2018 11.1.3.3).
+
+    The guard's answer is the value's DYNAMIC type, which the
+    ``class(*)`` descriptor carries as a token
+    (``runtime/f2c_class_desc.h``); lowering emits this call rather than C++
+    syntax.  Single authority for the spelling (see ``range_type_name``).
+    """
+    return "f2c::poly_type_is"
+
+
+def poly_class_is_fn_name() -> str:
+    """C++ runtime predicate answering a ``CLASS IS`` guard (F2018 11.1.3.3).
+
+    ``CLASS IS`` matches the guard's type or any extension of it, which is
+    the token chain's answer; see ``poly_type_is_fn_name``.
+    """
+    return "f2c::poly_class_is"
+
+
+def poly_pack_fn_name() -> str:
+    """C++ runtime helper building the ``class(*)`` descriptor of an actual.
+
+    A concrete actual bound to a ``class(*)`` dummy crosses as the
+    tag-carrying descriptor (``runtime/f2c_class_desc.h``), so the call site
+    needs the value's declared type's token; the helper builds the
+    descriptor without the lowering naming any C++ syntax.
+    """
+    return "f2c::make_poly"
+
+
+def poly_array_pack_fn_name() -> str:
+    """The array form of ``poly_pack_fn_name`` — ``f2c::make_poly_array``."""
+    return "f2c::make_poly_array"
+
+
+def poly_move_alloc_fn_name() -> str:
+    """MOVE_ALLOC into a ``CLASS(*)`` target — see ``poly_assign_fn_name``.
+
+    ``TO`` takes ``FROM``'s value and allocation, and its dynamic type is
+    ``FROM``'s declared type, which the lowering passes as a token.
+    """
+    return "f2c::poly_move_alloc"
+
+
+def poly_assign_fn_name() -> str:
+    """C++ runtime helper storing a typed value into a ``CLASS(*)`` entity.
+
+    The stored value's DYNAMIC TYPE is its declared type, and the runtime
+    cannot derive that from the C++ type alone (``integer(1)`` and
+    ``logical(1)`` are the same C++ type), so the lowering passes the token
+    ``f2c::poly_assign`` records alongside the value.
+    """
+    return "f2c::poly_assign"
+
+
+def poly_array_view_fn_name() -> str:
+    """A NON-OWNING ``class(*)`` array descriptor over an actual's storage.
+
+    An assumed-shape dummy denotes the actual's elements (F2018 15.5.2.4),
+    so the descriptor built at the call site must point at that storage
+    rather than at a copy; ``f2c::poly_array_view`` is that builder.
+    """
+    return "f2c::poly_array_view"
 
 
 def proc_address_fn_name() -> str:

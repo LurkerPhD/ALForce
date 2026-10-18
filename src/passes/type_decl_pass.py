@@ -6,6 +6,7 @@ Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
 """
 
 from __future__ import annotations
+import re
 from typing import Any, Callable, Dict, List, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
@@ -42,6 +43,22 @@ def _is_array_symbol(sym: Any) -> bool:
         getattr(sym, 'cpp_type', None), CppArrayType)
 
 
+def _procedure_storage_type() -> CppType:
+    """The C++ type of a PROCEDURE entity's STORAGE — a code address.
+
+    ``procedure(iface) :: p`` declares an entity whose value is a procedure
+    (F2018 8.5.2), and the ABI models a code address as the opaque pointer
+    ``type_mapping.procedure_designator_cpp_type``.  This is the fallback for
+    a declaration whose interface states no RESULT type (a SUBROUTINE
+    interface, or a ``FUNCTION`` whose type is declared in the interface's
+    body): the entity still has a well-defined value type, so leaving the
+    symbol untyped was not "refusing to guess" — it made the name
+    undeclarable and every reference to it fail the H008 gate.
+    """
+    from src.type_mapping import procedure_designator_cpp_type
+    return procedure_designator_cpp_type()
+
+
 class TypeDeclPass(Pass):
     """Collect explicit type declarations from all units."""
 
@@ -64,6 +81,17 @@ class TypeDeclPass(Pass):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._dc = DiagnosticCollector()
+        # The USE-rename aliases of the unit being scanned, ``{local:
+        # declared}`` — the same authority ``hir.proc_owner.resolve_rename``
+        # reads, sliced per unit.  A ``TYPE(name)`` declaration may name an
+        # alias (``use m, Alias => Original``); the struct the object holds
+        # is declared under the ORIGINAL name, and every consumer of
+        # ``ctx.type_decls`` keys the type by that name.  Held on the
+        # instance because ``_decl_type_for`` answers at the deepest level,
+        # where the enclosing unit is not a parameter (the same reason
+        # ``_iface_return_types`` is).  Empty outside ``run``.
+        self._unit_renames: Dict[str, str] = {}
+        self._rename_map: Dict[Any, Dict[str, str]] = {}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
@@ -93,6 +121,7 @@ class TypeDeclPass(Pass):
         # ``_scan_hir_unit_decls`` below.  Keyed by interface PROCEDURE name
         # (the name in the ``LOGICAL FUNCTION <name>(...)`` head).
         self._iface_return_types: Dict[str, str] = {}
+        self._rename_map = ctx.module_rename_map or {}
         for hu in ctx.hir_units:
             self._iface_return_types = {}
             self._collect_iface_return_types(hu)
@@ -145,7 +174,13 @@ class TypeDeclPass(Pass):
         symbol's existing type; ``collect_named_type_names`` ignores it).
         """
         declared: Dict[str, Optional[CppType]] = {}
-        self._scan_hir_body(hu.body, declared, flags)
+        _saved_renames = self._unit_renames
+        self._unit_renames = self._rename_map.get(
+            (hu.file_id, (hu.name or "").lower()), {})
+        try:
+            self._scan_hir_body(hu.body, declared, flags)
+        finally:
+            self._unit_renames = _saved_renames
         for child in getattr(hu, 'contains', []):
             child_decls = self._scan_hir_unit_decls(child, flags)
             for k, v in child_decls.items():
@@ -175,16 +210,19 @@ class TypeDeclPass(Pass):
             # through it falls back to implicit REAL — a LOGICAL result lives
             # in EAX, an implicit-REAL call reads XMM0 (sgees.f:412).
             if var_type.upper() == "PROCEDURE":
-                iface_name = ""
-                for attr in (stmt.attributes or []):
-                    if isinstance(attr, str) and attr.upper().startswith("PROCEDURE("):
-                        iface_name = attr[len("PROCEDURE("):-1].strip().lower()
-                        break
                 for sym in stmt.variables:
                     vname = sym.name.lower()
                     if not vname:
                         continue
-                    declared[vname] = self._procedure_decl_type(iface_name, flags)
+                    # The ENTITY's value is a code address (F2018 8.5.2) —
+                    # always.  The interface's RESULT type is a different
+                    # fact (what a call THROUGH the entity returns), and it
+                    # is published separately (``ctx.iface_return_types``)
+                    # so that ``dummy_is_procedure`` — which asks this
+                    # symbol's type — still sees a procedure.  Typing the
+                    # dummy with the result made every actual bound to it a
+                    # plain scalar.
+                    declared[vname] = _procedure_storage_type()
                 continue
 
             if stmt.is_meta and var_type != "DIMENSION":
@@ -249,9 +287,30 @@ class TypeDeclPass(Pass):
         if ft.upper().startswith("TYPE(") and ft.upper().endswith(")"):
             # Derived-type reference: the C++ struct name comes from the ABI
             # authority, matching the HirStructureDef name emitted for the type.
+            #
+            # A name reached through a USE-rename alias denotes the DECLARED
+            # type (F2018 11.2.2: the alias is the same entity), and the
+            # struct definition is emitted under the declared name — so the
+            # alias must be resolved before the ABI spelling is taken
+            # (measured: gap_dg_allocate_with_mold_1's
+            # ``UnstructuredGridImageForm => UnstructuredGridImageSiloForm``
+            # left the variable typed by a struct no header defines).
             from src.abi.mangle import derived_type_name
-            return CppNamedType(name=derived_type_name(
-                ft[5:-1].strip().lower()))
+            _tname = ft[5:-1].strip().lower()
+            _tname = (self._unit_renames or {}).get(_tname, _tname)
+            # An alias may denote one of ISO_C_BINDING's pointer types
+            # (``C_string_ptr => C_ptr``), which are TYPE(...) in the source
+            # but the opaque C pointer in C++ — the same mapping this pass
+            # and the symbol collector already apply to the unaliased
+            # spelling (``ISO_C_POINTER_TYPE_NAMES`` is that mapping's own
+            # list, never a second one).
+            from src.type_mapping import ISO_C_POINTER_TYPE_NAMES as _ISO_C
+            if _tname.upper() in _ISO_C:
+                from src.cpp_ir.cpp_types import (CppPointerType,
+                                                  CppFundamentalType)
+                return CppPointerType(
+                    pointee_type=CppFundamentalType("void", 0))
+            return CppNamedType(name=derived_type_name(_tname))
         ft_obj = FortranType.from_decl(ft, kind, length if not cl else -1)
         return fortran_to_cpp_type(ft_obj, flags)
 
@@ -272,7 +331,21 @@ class TypeDeclPass(Pass):
             ub = str(d.upper) if d.upper is not None \
                 else (d.dim_expr if d.dim_expr else "0")
             lb = str(d.lower) if d.lower is not None else "1"
-            if d.upper is None and d.dim_expr and lb != "1":
+            # A SYMBOLIC lower bound (``A(b:c)``) is ``lower_expr``, and the
+            # extent is the bound difference plus one — dropping it declared
+            # the extent as the upper bound alone, so a run-time ``b > c``
+            # produced a negative size (measured: gap_dg_bound_7).
+            _lb_expr_s: Optional[str] = None
+            _lo_e = getattr(d, 'lower_expr', None)
+            if d.lower is None and _lo_e is not None:
+                from src.hir.dim_expr import dim_bound_to_str as _dbs
+                _lb_expr_s = _dbs(_lo_e, lambda n: n.lower())
+                if _lb_expr_s is not None:
+                    lb = _lb_expr_s
+            if d.upper is None and _lb_expr_s is not None:
+                dim_name = (d.dim_expr or "0")
+                ext_strs.append(f"({dim_name.lower()})-({lb})+1")
+            elif d.upper is None and d.dim_expr and lb != "1":
                 # Symbolic upper expression with non-1 lower bound:
                 # extent = (upper_expr) - (lb) + 1.
                 ext_strs.append(f"({ub.lower()})-({lb})+1")
@@ -472,9 +545,11 @@ class TypeDeclPass(Pass):
             ]
             cpp_struct = CppStructDef(
                 name=stmt.name, members=members,
+                extends=getattr(stmt, 'extends', '') or '',
                 bindings=[CppStructBinding(
                     name=b.name, target=b.target, nopass=b.nopass,
                     pass_arg=getattr(b, 'pass_arg', ''),
+                    iface=getattr(b, 'iface', ''),
                     generics=list(getattr(b, 'generics', []) or []))
                     for b in getattr(stmt, 'bindings', [])])
             result.append(cpp_struct)
@@ -682,13 +757,18 @@ class TypeDeclPass(Pass):
         that selects a COMPONENT of one (``integer :: m = p%c``) is reduced
         through these declarations by ``param_expr.inline_named_constants``.
 
-        ARRAY constants are excluded for the same reason the rendered table
-        excludes them: a whole-array value is not a scalar, and a member
-        selection on one is not the construct this map answers.
+        A named constant's value is its declaration whether that value is a
+        scalar or an ARRAY.  ``inline_named_constants`` substitutes either,
+        and the fold that consumes the result refuses a value it cannot
+        state, so a component whose default IS a whole-array constant
+        (``integer :: a(3) = z0``) is reduced to the constant's own
+        initializer and folded as the element list the component needs,
+        instead of being reported as unfoldable.  A member SELECTION on an
+        aggregate constant stays the same node — it is not what this map
+        answers, and it keeps its loud refusal.
         """
         return {name: sym.init_value
-                for name, sym in self._in_scope_named_constants(ctx, hu)
-                if not _is_array_symbol(sym)}
+                for name, sym in self._in_scope_named_constants(ctx, hu)}
 
     @staticmethod
     def _fold_int(value: Any, gs: Any = None) -> Optional[int]:
@@ -736,13 +816,36 @@ class TypeDeclPass(Pass):
             by_name.setdefault(name, []).append(getattr(sym, 'init_value', None))
 
         def resolve(name: str) -> Optional[int]:
-            for init in by_name.get(str(name).strip().lower(), ()):
+            text = str(name).strip().lower()
+            # ``tgc(1)`` — an element of a named-constant ARRAY is a constant
+            # expression (F2018 19.3: the value of a named constant that is
+            # an array is its array value), so the same table answers it.
+            m = re.match(r'^([a-z_]\w*)\(\s*(\d+)\s*\)$', text)
+            if m:
+                index = int(m.group(2))
+                for init in by_name.get(m.group(1), ()):
+                    got = TypeDeclPass._fold_array_element(init, index, gs)
+                    if got is not None:
+                        return got
+                return None
+            for init in by_name.get(text, ()):
                 got = TypeDeclPass._fold_int(init, gs)
                 if got is not None:
                     return got
             return None
 
         return resolve
+
+    @staticmethod
+    def _fold_array_element(value: Any, index: int, gs: Any) -> Optional[int]:
+        """Fold the 1-based *index*-th element of a named constant array."""
+        from src.hir.nodes import HirArrayConstructor
+        if not isinstance(value, HirArrayConstructor) or index < 1:
+            return None
+        elements = value.elements or []
+        if index > len(elements):
+            return None
+        return TypeDeclPass._fold_int(elements[index - 1], gs)
 
     @staticmethod
     def _proc_init_resolver(ctx: Optional[PassContext],

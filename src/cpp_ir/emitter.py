@@ -160,6 +160,41 @@ def _emit_source_line_directive(stmt: CppStatement, lines: List[str]) -> None:
 
 # ── Statement / body emission helpers ───────────────────────────
 
+def _is_scalar_fill_init(text: str) -> bool:
+    """Whether an array declaration's initializer is a scalar FILL value.
+
+    ``INTEGER :: A(4) = 0`` fills every element with one value, which the
+    container's ``(dims, value)`` constructor spells.  Anything else — a
+    ``RESHAPE(...)`` call, a function reference, an array variable — is an
+    ARRAY-VALUED initializer and initializes the object itself.
+    """
+    import re as _re
+    t = (text or "").strip()
+    if not t:
+        return False
+    if (t.startswith('{"') or t.startswith('{ "')) and t.endswith("}"):
+        # A one-element fill value spelled as a brace list is the ELEMENT's
+        # initializer, not an array value: `A(4) = {"x"}`.
+        return t.count(',') == 0
+    # A C++ numeric literal may carry a SUFFIX — the lowering renders a REAL
+    # with its width (`5.4321f`, `1.0`, `2.5l`) and an INTEGER with its own
+    # (`7u`).  Reading only the bare form classified ``REAL :: array(5) =
+    # 5.4321`` as ARRAY-VALUED and emitted ``arr<float> array = 5.4321f``,
+    # which no constructor accepts (measured: gap_dg_write_check3).
+    if _re.fullmatch(
+            r'[-+]?(?:\d+\.?\d*|\.\d+)(?:[eEdD][-+]?\d+)?'
+            r'(?:[fFlL]|[uU][lL]{0,2}|[lL]{1,2}[uU])?', t):
+        return True
+    if _re.fullmatch(r'[-+]?\d+[uU][lL]{0,2}', t):
+        return True
+    low = t.lower()
+    if low in (".true.", ".false.", "true", "false", "nullptr"):
+        return True
+    if _re.fullmatch(r'"(?:[^"\\]|\\.)*"', t):
+        return True
+    return False
+
+
 def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
     """Emit a variable declaration.  Uses ``init_expr`` exclusively.
 
@@ -223,7 +258,35 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
             lines.append("    " * indent
                          + f"{prefix}{cpp_type_str} {stmt.name}(({elem_str}*)::{cpp_type.view_base}, {view_dims});{comment}")
         elif stmt.init_expr is not None:
-            init = f" = {stmt.init_expr.render(emit_type)}"
+            _ie = stmt.init_expr.render(emit_type)
+            _iv = _ie.strip()
+            if len(cpp_type.extents) > 1 and _iv.startswith('{') \
+                    and _iv.endswith('}'):
+                # A rank>=2 ``arr`` cannot take a flat element list: its
+                # initializer-list constructor derives the shape from the
+                # list LENGTH, so ``arr<T,2> b = {1..6}`` came out with
+                # extents {6, 0} — every later section on it read garbage.
+                # The flat list is the column-major element order of the
+                # declared shape, so it initializes the dims-carrying
+                # constructor instead — the same form the ``init`` path below
+                # and the file-scope path emit.
+                init = (f"(std::array<int, {len(cpp_type.extents)}>"
+                        f"{{{dim_args}}}, {_iv})")
+            elif _is_scalar_fill_init(_iv):
+                # A SCALAR initializer on an array declaration fills every
+                # element (F2018: equivalently ``(/ (v, i=1,n) /)``), which
+                # is the container's ``(dims, value)`` constructor.  The
+                # ``= value`` spelling below is for an ARRAY-VALUED
+                # initializer; a scalar there was a conversion no container
+                # has (``character(12) :: r(2,3,4) = '0123456789AB'``,
+                # gap_dg_arrayio_6).
+                if len(cpp_type.extents) == 1:
+                    init = f"({dim_args}, {_iv})"
+                else:
+                    init = (f"(std::array<int, {len(cpp_type.extents)}>"
+                            f"{{{dim_args}}}, {_iv})")
+            else:
+                init = f" = {_ie}"
             lines.append("    " * indent
                          + f"{prefix}{cpp_type_str} {stmt.name}{init};{comment}")
         elif stmt.init is not None:
@@ -244,8 +307,23 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
                 init = (f" = {_iv}" if len(cpp_type.extents) == 1
                         else f"(std::array<int, {len(cpp_type.extents)}>"
                              f"{{{dim_args}}}, {_iv})")
+            elif _is_scalar_fill_init(_iv):
+                if len(cpp_type.extents) == 1:
+                    init = f"({dim_args}, {_iv})"
+                else:
+                    # The scalar-fill constructor takes the SHAPE as one
+                    # ``std::array<int, N>``, never as N separate arguments:
+                    # ``arr<T,2> a(2, 2, v)`` matches no constructor at all
+                    # (the two-int form is the rank-1 ``(dims, value)``).
+                    init = (f"(std::array<int, {len(cpp_type.extents)}>"
+                            f"{{{dim_args}}}, {_iv})")
             else:
-                init = f"({dim_args}, {_iv})"
+                # An ARRAY-VALUED initializer (``RESHAPE(...)``, a function
+                # reference): it is a value, not a fill scalar, so it
+                # initializes the object itself.  The ``(dims, value)`` form
+                # tries to convert the value to an ELEMENT and matches no
+                # constructor for an array operand.
+                init = f" = {_iv}"
             lines.append("    " * indent
                          + f"{prefix}{cpp_type_str} {stmt.name}{init};{comment}")
         elif local_array_is_farrs(cpp_type):
@@ -304,13 +382,18 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
 
 
 def _var_decl_prefix(stmt: CppVarDecl) -> str:
-    """Compute the C++ declaration prefix (constexpr/static/const/extern/alignas).
+    """Compute the C++ declaration prefix (alignas/constexpr/static/const/extern).
 
-    When both are present, ``static`` is emitted first: the storage-class
-    specifier precedes the decl-specifier in C++ (``static constexpr int x``;
-    the reverse order does not compile).
+    ``alignas`` is an attribute-specifier-seq and may only appear BEFORE the
+    decl-specifier-seq or after the declarator-id (C++17 [dcl.spec.general]):
+    ``static alignas(16) char b[16]`` is ill-formed, ``alignas(16) static
+    char b[16]`` is not.  Storage-class specifiers then precede the other
+    decl-specifiers (``static constexpr int x``; the reverse does not
+    compile).
     """
     prefix = ""
+    if stmt.alignas:
+        prefix += f"alignas({stmt.alignas}) "
     if stmt.is_static:
         prefix += "static "
     if stmt.is_constexpr:
@@ -319,8 +402,6 @@ def _var_decl_prefix(stmt: CppVarDecl) -> str:
         prefix += "const "
     if stmt.is_extern:
         prefix += "extern "
-    if stmt.alignas:
-        prefix += f"alignas({stmt.alignas}) "
     return prefix
 
 
@@ -500,8 +581,16 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int) -> None:
     fmt = stmt.fmt
 
     # ── NAMELIST write ──
+    # An INTERNAL file's "unit" is a CHARACTER object (F2018 12.6.2.2), so
+    # the group is streamed into its characters rather than into a unit's
+    # file — one record per element for a CHARACTER array.  Both forms take
+    # the same builder chain, so the values are spelled identically.
     if stmt.nml_group:
-        nml_parts = [f'{_RN('_WRITE_NAMELIST')}({unit}, "{stmt.nml_group}")']
+        if stmt.internal_file:
+            nml_parts = [f'{_RN("_WRITE_NAMELIST_INTERNAL")}'
+                         f'({stmt.internal_file}, "{stmt.nml_group}")']
+        else:
+            nml_parts = [f'{_RN('_WRITE_NAMELIST')}({unit}, "{stmt.nml_group}")']
         for vn, vexpr in stmt.namelist_items:
             nml_parts.append(f'.add("{vn}", {vexpr.render(emit_type)})')
         lines.append(ind + "".join(nml_parts) + ";")
@@ -560,7 +649,8 @@ def _render_write_item(item: CppExpression, emit_type: Callable[[CppType], str],
 
 
 def _bind_format_expr(fmt_expr: Optional[CppExpression], fmt: str,
-                      var: str = "_f2c_fmt") -> Tuple[List[str], str]:
+                      var: str = "_f2c_fmt",
+                      is_char: bool = True) -> Tuple[List[str], str]:
     """Bind an EXPRESSION FMT= operand to a name; return ``(decl_lines, operand)``.
 
     F2018 R1211/R1209 makes the format a ``default-char-expr``, so it is not
@@ -596,9 +686,34 @@ def _bind_format_expr(fmt_expr: Optional[CppExpression], fmt: str,
     """
     if fmt_expr is None or not fmt:
         return [], fmt
+    # A NUMERIC operand is a HOLLERITH format: a ``4HXXXX`` value stored in a
+    # numeric object carries its characters in its own bytes (F2018 7.4.4 and
+    # the legacy ``nH`` extension), so the format text is that storage — not a
+    # ``data()``/``size()`` pair the number does not have (measured:
+    # gap_dg_hollerith6's ``write(t, fmt=a(1,2))``).  Which operand is which
+    # is its TYPE, never the spelling; only a CHARACTER object states a
+    # length, so everything else is taken at its storage width.
+    if not is_char:
+        return ([f"const auto& {var} = {fmt};",
+                 f"const std::string {var}_s("
+                 f"reinterpret_cast<const char*>(&{var}), sizeof({var}));"],
+                f"{var}_s.c_str()")
     return ([f"const auto& {var} = {fmt};",
              f"const std::string {var}_s({var}.data(), {var}.size());"],
             f"{var}_s.c_str()")
+
+
+def _format_operand_is_char(fmt_type: Optional[CppType]) -> bool:
+    """Whether a FMT= operand's TYPE is CHARACTER (so it states a length).
+
+    A ``CppStringType`` (``fstring<N>`` / ``fstring_view`` / ``fstring_dyn`` /
+    ``fortran_char``) — including a CHARACTER ARRAY's element type — does;
+    every other type carries no length type parameter and is a
+    Hollerith-style format whose text is its storage.
+    """
+    if isinstance(fmt_type, CppArrayType):
+        fmt_type = fmt_type.element_type
+    return isinstance(fmt_type, CppStringType)
 
 
 def _emit_io_body(body: List[str], decl_lines: List[str], ind: str,
@@ -623,7 +738,35 @@ def _emit_io_body(body: List[str], decl_lines: List[str], ind: str,
 def _emit_internal_write(stmt: CppWriteStmt, fmt: str, lines: List[str],
                          ind: str) -> None:
     """Emit an internal-file WRITE via ``f2c::sprintf`` (substring-aware)."""
-    decl, fmt = _bind_format_expr(stmt.fmt_expr, fmt)
+    decl, fmt = _bind_format_expr(stmt.fmt_expr, fmt,
+                                  is_char=stmt.fmt_expr_is_char)
+    if stmt.internal_file_array:
+        # A CHARACTER ARRAY internal file: its RECORDS are its elements in
+        # array element order (F2018 12.6.2.2).  The runtime formats the
+        # statement's record stream exactly as the scalar form does and then
+        # distributes the records across the elements, so the format,
+        # specifiers and IOSTAT/ERR machinery are the same.
+        if not fmt or fmt == "*":
+            chain = f"{_RN('_SPRINTF_ARRAY')}({stmt.internal_file})"
+        else:
+            chain = (f"{_RN('_SPRINTF_ARRAY')}({stmt.internal_file}, {fmt})")
+        if stmt.iostat_var:
+            chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
+        item_renders = [item.render(emit_type)
+                        for item in stmt.items if item is not None]
+        if stmt.err_label:
+            var = "_f2c_ec"
+            chain += f".err_condition({var})"
+            body = [f"bool {var} = false;"]
+            body.append(f"{chain}, {', '.join(item_renders)};" if item_renders
+                        else f"{chain};")
+            body.append(f"if ({var}) goto label_{stmt.err_label};")
+            _emit_io_body(body, decl, ind, lines, block=True)
+            return
+        body = [f"{chain}, {', '.join(item_renders)};"] if item_renders \
+            else [f"{chain};"]
+        _emit_io_body(body, decl, ind, lines)
+        return
     if stmt.internal_file_lo is not None and stmt.internal_file_hi is not None:
         lo_str = str(stmt.internal_file_lo) \
             if isinstance(stmt.internal_file_lo, int) \
@@ -696,6 +839,8 @@ def _is_literal_direct_write(stmt: CppWriteStmt) -> bool:
         return False
     if stmt.rec or stmt.internal_file:
         return False
+    if stmt.pos:
+        return False                     # POS= is specifier machinery
     if stmt.nml_group or stmt.namelist_items:
         return False
     if stmt.advance and stmt.advance.upper() == "NO":
@@ -716,6 +861,8 @@ def _write_chain_str(stmt: CppWriteStmt, unit: str, fmt: str) -> str:
         chain += ".unformatted()"
     if stmt.rec:
         chain += f".rec({stmt.rec})"
+    if stmt.pos:
+        chain += f".pos({stmt.pos})"
     if stmt.iostat_var:
         chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
     if stmt.advance and stmt.advance.upper() == "NO":
@@ -768,8 +915,14 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int) -> None:
     fmt = stmt.fmt  # C++-native; converted during lowering
 
     # ── NAMELIST read ──
+    # See the WRITE branch above: an internal file is a CHARACTER object and
+    # its characters become the stream the reader consumes.
     if stmt.nml_group:
-        nml_parts = [f'{_RN('_READ_NAMELIST')}({unit}, "{stmt.nml_group}")']
+        if stmt.internal_file:
+            nml_parts = [f'{_RN("_READ_NAMELIST_INTERNAL")}'
+                         f'({stmt.internal_file}, "{stmt.nml_group}")']
+        else:
+            nml_parts = [f'{_RN('_READ_NAMELIST')}({unit}, "{stmt.nml_group}")']
         for vn, vexpr in stmt.namelist_items:
             nml_parts.append(f'.add("{vn}", {vexpr.render(emit_type)})')
         if stmt.iostat_var:
@@ -815,11 +968,14 @@ def _emit_internal_read(stmt: CppReadStmt, fmt: str, lines: List[str],
     is then visibly malformed rather than silently reading a different file.
     """
     src = stmt.internal_file or ""
-    decl, fmt = _bind_format_expr(stmt.fmt_expr, fmt)
+    decl, fmt = _bind_format_expr(stmt.fmt_expr, fmt,
+                                  is_char=stmt.fmt_expr_is_char)
+    _helper = _RN("_SSCANF_ARRAY") if stmt.internal_file_array \
+        else _RN("_SSCANF")
     if not fmt or fmt == "*":
-        chain = _RN("_SSCANF") + "(" + src + ")"
+        chain = _helper + "(" + src + ")"
     else:
-        chain = f"{_RN('_SSCANF')}({src}, {fmt})"
+        chain = f"{_helper}({src}, {fmt})"
     if stmt.iostat_var:
         chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
     item_renders = [item.render(emit_type)
@@ -1096,14 +1252,75 @@ def _emit_where(stmt: CppWhereStmt, lines: List[str], indent: int) -> None:
     iv = stmt.loop_var
 
     if stmt.loop_bound:
-        # ── Outer WHERE: wrap in for-loop ──
+        # ── Outer WHERE: one masked pass PER BRANCH ──
+        # F2018 10.2.3 defines WHERE and each ELSEWHERE as a MASKED ASSIGNMENT
+        # over the whole array, executed one after the other — not as a
+        # per-element if/else.  The order is observable whenever the branches
+        # write different sections of the same array: the corpus case
+        # ``WHERE(LDA) UDA1L(1:5) = UDA1R(2:6) ELSEWHERE UDA1L(2:6) =
+        # UDA1R(6:2:-1)`` leaves positions 3 and 5 holding the ELSEWHERE
+        # values, because that pass runs last and rewrites them — which is
+        # what gfortran and ifx print [2,0,5,0,3,0].  An interleaved if/else
+        # wrote the first branch's value last and printed [2,0,4,0,6,0]
+        # (measured: gap_dg_where_1).
+        #
+        # An element is selected by a branch when its mask holds AND no
+        # EARLIER branch selected it (``!m0 && !m1 && ... && mN``), which is
+        # the same selection the if/else chain expressed, now stated per
+        # branch so each pass is a full sweep.
         lines.append(ind + "{")
         _it = default_int_type_name(stmt.int_width)
+        if stmt.mask_init:
+            lines.append(ind + "    " + stmt.mask_init)
         lines.append(ind + f"    {_it} const _f2c_where_n = {stmt.loop_bound};")
-        lines.append(ind + f"    for ({_it} {iv} = 1; {iv} <= _f2c_where_n; {iv}++) {{")
-        _emit_where_chain(stmt, lines, ind, indent + 3, indent + 2,
-                          indent + 3, "        ")
-        lines.append(ind + "    }")
+        _earlier: List[str] = []
+        _branches: List[tuple] = [(stmt.mask_var, stmt.body, True)]
+        for ew in stmt.elsewhere:
+            _branches.append((ew.mask, ew.body, False))
+        # Every mask is evaluated ONCE, BEFORE any branch assigns (F2018
+        # 10.2.3: the construct's masks are evaluated before its assignments).
+        # The masks routinely name the array the branches write --
+        # ``WHERE(la) la = .false. ELSEWHERE la = .true.`` -- so reading one
+        # inside its own pass saw the rows the earlier branch had already
+        # rewritten, and an element the first branch had cleared then matched
+        # the ELSEWHERE mask too (measured: gap_dg_where_1).  One boolean
+        # array per branch states the mask as the value it had on entry; the
+        # per-branch sweep below then only reads those.
+        from src.abi.names import default_logical_type_name as _dlt
+        _mask_arrays: List[str] = []
+        for _i, (_mask, _body, _is_where) in enumerate(_branches):
+            if not _mask:
+                _mask_arrays.append("")
+                continue
+            _mn = f"_f2c_wmask_{_i}"
+            _mask_arrays.append(_mn)
+            lines.append(ind + f"    f2c::array<{_dlt(stmt.int_width)}> "
+                               f"{_mn}(_f2c_where_n);")
+            lines.append(ind + f"    for ({_it} {iv} = 1; {iv} <= _f2c_where_n; {iv}++) {{")
+            lines.append(ind + f"        {_mn}({iv}) = {_mask};")
+            lines.append(ind + "    }")
+        for _i, (_mask, _body, _is_where) in enumerate(_branches):
+            _cond = list(_earlier)
+            _mn = _mask_arrays[_i]
+            if _mn:
+                _cond.append(f"{_mn}({iv})")
+            lines.append(ind + f"    for ({_it} {iv} = 1; {iv} <= _f2c_where_n; {iv}++) {{")
+            if _is_where and not _mask:
+                # A WHERE with no mask is not a WHERE at all; emit the body
+                # unchanged rather than inventing a selection.
+                for s in _body:
+                    _emit_statement(s, lines, indent + 2)
+            elif _cond:
+                lines.append(ind + f"        if ({' && '.join(_cond)}) {{")
+                for s in _body:
+                    _emit_statement(s, lines, indent + 3)
+                lines.append(ind + "        }")
+            else:
+                for s in _body:
+                    _emit_statement(s, lines, indent + 2)
+            lines.append(ind + "    }")
+            if _mn:
+                _earlier.append(f"!{_mn}({iv})")
         lines.append(ind + "}")
     else:
         # ── Nested WHERE: if-else chain only (no loop) ──
@@ -1615,17 +1832,31 @@ def _structure_ctor_members(sd: CppStructDef,
     if not sd.members:
         return None
     params: List[Tuple[CppStructMember, CppType]] = []
-    descriptor_member = False
+    array_member = False
     for m in sd.members:
         if m.array_extents:
             return None
         t = m.type
         if isinstance(t, CppArrayType) and t.owning_descriptor:
-            descriptor_member = True
+            array_member = True
             params.append((m, _owning_value_type(t)))
         else:
+            # A CONTAINER array member (inline ``farrs`` storage included)
+            # needs the constructor for the same reason a descriptor does: a
+            # component VALUE that is an array — a whole-array name, an
+            # expression — cannot initialize the member in a braced list,
+            # whose elements would instead become the container's own
+            # elements (measured: gap_dg_subref_array_pointer_2's
+            # ``t2(a1, 2, 'abc')`` read as ``float``-from-``array<float,2>``).
+            # Only intrinsic assignment takes such a value (F2018 10.2.1.3),
+            # which is what the constructor's body performs.  A constructor
+            # costs nothing for a component written as an ELEMENT list: a
+            # braced-init-list is a non-deduced context, so the template is
+            # not a candidate there and aggregate initialization still runs.
+            if isinstance(t, CppArrayType) and t.extents:
+                array_member = True
             params.append((m, t))
-    return params if descriptor_member else None
+    return params if array_member else None
 
 
 def _structure_ctor_needs(sd: CppStructDef) -> bool:
@@ -1657,6 +1888,21 @@ def _emit_omitted_tag(lines: List[str]) -> None:
     lines.append("")
 
 
+def _qualify_self_named_type(type_text: str, member: str) -> str:
+    """Qualify a type name that is spelled like the member declaring it.
+
+    ``ptr_array<t> t`` is rejected by C++ ([basic.scope.class]: a declaration
+    must not change the meaning of a name it used), while ``ptr_array<::t>
+    t`` is the same type found in the enclosing scope and is accepted.  Only
+    a WHOLE-TYPE-NAME occurrence is rewritten, so an unrelated substring of a
+    longer identifier is untouched.
+    """
+    if not member or member not in type_text:
+        return type_text
+    return re.sub(r"(?<![\w:])" + re.escape(member) + r"(?![\w:])",
+                  "::" + member, type_text)
+
+
 def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
     """Emit struct definitions into the header lines."""
     if not tu.struct_defs:
@@ -1665,6 +1911,15 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
         _emit_omitted_tag(lines)
     for sd in tu.struct_defs:
         lines.append(f"struct {sd.name}" + " {")
+        if sd.extends:
+            # EXTENDS(parent) (F2018 7.5.1): a child object CONTAINS the
+            # parent component, and the component's name in Fortran IS the
+            # parent type's name.  The elaborated type specifier
+            # (``struct X X;``) is what lets a C++ member carry its own
+            # type's name — without it the declaration "changes the meaning"
+            # of the injected class name and is rejected.
+            _p = safe_ident(sd.extends)
+            lines.append(f"    struct {_p} {_p};")
         for m in sd.members:
             # The FIELD name is a C++ identifier, and a Fortran component name
             # is not (F2018 6.3.2 reserves nothing): ``integer :: int`` is
@@ -1707,6 +1962,16 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
                     f" {mname}{init};")
                 continue
             mtype = emit_type(m.type)
+            # A member whose NAME is also the name of a TYPE its own
+            # declaration uses — ``type(t) :: t`` component, i.e. a field
+            # spelled like the derived type it points at.  C++ forbids it:
+            # the member declaration would "change the meaning" of the type
+            # name within the class scope (measured: gap_dg_subref_array_
+            # pointer_2's ``ptr_array<t> t``).  The declaration is the C++
+            # syntax boundary, so the QUALIFICATION is applied here: the
+            # type's own spelling (``::t``) means the enclosing namespace's
+            # name, never the member, so the two cannot collide.
+            mtype = _qualify_self_named_type(mtype, mname)
             init = _member_init_text(m, emit_type)
             if m.array_extents:
                 lines.append(
@@ -1920,6 +2185,12 @@ def _emit_header_global_vars(tu: CppTranslationUnit, lines: List[str]) -> None:
                             f"{{{dim_args}}}, {gv.init})")
                 elif len(gv_type.extents) == 1:
                     init = f"({dim_args}, {gv.init})"
+                elif _is_scalar_fill_init(gv.init):
+                    # Scalar fill on a rank>=2 array: the dims+value
+                    # constructor (see ``_emit_var_decl``).
+                    init = (
+                        f"(std::array<int, {len(gv_type.extents)}>"
+                        f"{{{dim_args}}}, {gv.init})")
                 else:
                     init = f" = {gv.init}"
             else:
@@ -2273,7 +2544,18 @@ def _emit_global_var(gv: CppGlobalVar, lines: List[str]) -> None:
                 # is not produced by lowering: array DATA extents keep their
                 # symbolic form, so build_array_static_init_list returns
                 # None and the DATA is lowered to body assignments instead.)
-                if len(gv_type.extents) == 1:
+                if has_non_std_lb:
+                    # A file-scope static cannot carry ``set_lbound``, so the
+                    # declared lower bound must arrive through the
+                    # constructor beside the initializer list — otherwise
+                    # the object is 1-based and every subscript is off by
+                    # the declared bound.
+                    init_str = (
+                        f"(std::array<int, {len(gv_type.extents)}>"
+                        f"{{{dim_args}}}, "
+                        f"std::array<int, {len(gv_type.extents)}>"
+                        f"{{{lb_args}}}, {gv.init})")
+                elif len(gv_type.extents) == 1:
                     init_str = f" = {gv.init}"
                 else:
                     init_str = (
@@ -2281,6 +2563,14 @@ def _emit_global_var(gv: CppGlobalVar, lines: List[str]) -> None:
                         f"{{{dim_args}}}, {gv.init})")
             elif len(gv_type.extents) == 1:
                 init_str = f"({dim_args}, {gv.init})"
+            elif _is_scalar_fill_init(gv.init):
+                # Scalar initializer on a rank>=2 array: fills every element
+                # (F2018), which is the dims+value constructor — ``= value``
+                # asks for a conversion no container has (measured on a
+                # CHARACTER array, gap_dg_arrayio_6).
+                init_str = (
+                    f"(std::array<int, {len(gv_type.extents)}>"
+                    f"{{{dim_args}}}, {gv.init})")
             else:
                 init_str = f" = {gv.init}"
         else:

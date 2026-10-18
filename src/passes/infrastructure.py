@@ -242,6 +242,11 @@ class PassContext:
     # render this specifier against the actuals the same call binds to the
     # callee's dummies — the scalar analogue of ``array_result_dims``.
     char_return_len_specs: Dict[str, Any] = field(default_factory=dict)
+    # {unit: {dummy: length-spec HIR expr}} — the LEN each CHARACTER dummy's
+    # DECLARATION fixes (F2018 8.5.8).  The single authority for both sides
+    # of a call: the caller renders it against the actuals, the callee binds
+    # its view from it (CharLenPass).
+    char_dummy_len_specs: Dict[str, Any] = field(default_factory=dict)
     array_result_functions: Set[str] = field(default_factory=set)
     array_result_shapes: Dict[str, "CppArrayType"] = field(default_factory=dict)  # fn → defining-side result CppArrayType
     array_result_dims: Dict[str, list] = field(default_factory=dict)  # fn → HIR dims of the result (re-renderable in another scope)
@@ -312,6 +317,14 @@ class PassContext:
     # declared; a call through that dummy reads the descriptor decision from
     # here (``hir.iface_dummies`` owns the walk and the predicate).
     iface_descriptor_dummies: Dict[str, list] = field(default_factory=dict)
+    # interface procedure name → its RESULT type text.  Same authority and
+    # same walk (``hir.iface_dummies.interface_return_types``): a call through
+    # a ``PROCEDURE(iface)`` dummy reads its result type here.
+    iface_return_types: Dict[str, str] = field(default_factory=dict)
+    # interface procedure name → [(dummy, declared type text, rank)].  What a
+    # call through a ``procedure(iface)`` dummy binds each actual by.
+    iface_param_types: Dict[str, List[Tuple[str, str, int]]] = field(
+        default_factory=dict)
 
     # ── Derived analysis results (pre-computed by passes) ──
     cray_pointer_names: Set[str] = field(default_factory=set)  # pointee-carrying pointer var names

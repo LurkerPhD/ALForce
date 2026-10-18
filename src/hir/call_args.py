@@ -113,6 +113,24 @@ def dummy_uses_class_descriptor(dummy: Any, callee_sig: Any) -> bool:
                 and getattr(dummy, 'is_polymorphic', False))
 
 
+def dummy_is_unlimited_polymorphic(dummy: Any) -> bool:
+    """Whether *dummy* is declared ``CLASS(*)`` (F2018 R703).
+
+    Unlimited polymorphic has no declared type at all, so a call bound to it
+    must hand over the value's DYNAMIC type: the runtime descriptor that
+    carries it (``runtime/f2c_class_desc.h``).  The answer is a property of
+    the DUMMY's resolved type (``type_mapping.unlimited_polymorphic_cpp_type``),
+    never of a name or of the actual.
+    """
+    if dummy is None:
+        return False
+    from src.cpp_ir.cpp_types import CppArrayType, is_poly_cpp_type
+    t = getattr(dummy, 'cpp_type', None)
+    if isinstance(t, CppArrayType):
+        t = t.element_type
+    return is_poly_cpp_type(t)
+
+
 def passed_object_dummy(binding: Any,
                         params: Sequence[Any]) -> Optional[int]:
     """WHICH dummy of *params* the passed object binds to — the one authority.

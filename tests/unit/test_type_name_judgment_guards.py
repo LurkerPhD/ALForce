@@ -109,6 +109,24 @@ def test_no_template_kind_substring_judgment():
     )
 
 
+def _literal_text(node) -> str:
+    """The LITERAL text a type-name argument produces.
+
+    Only the constant parts count: the question this guard asks is whether
+    C++ syntax is embedded in the name's TEXT, and an f-string's ``{...}``
+    slots are Python expressions (``f"f2c_c{kind * 2}"`` is arithmetic, not
+    a pointer declarator).  Unparsing the whole expression would read that
+    ``*`` as C++ syntax.
+    """
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(v.value for v in node.values
+                       if isinstance(v, ast.Constant)
+                       and isinstance(v.value, str))
+    return ""
+
+
 def test_no_cpp_syntax_in_type_constructor_names():
     """No ``CppFundamentalType(f"...&")`` / ``CppNamedType(name=f"...<...")``.
 
@@ -137,7 +155,7 @@ def test_no_cpp_syntax_in_type_constructor_names():
                         break
             if name_arg is None:
                 continue
-            text = ast.unparse(name_arg)
+            text = _literal_text(name_arg)
             if any(ch in text for ch in "&*<"):
                 violations.append(f"{pyfile}:{node.lineno} ({text})")
     assert not violations, (

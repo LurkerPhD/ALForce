@@ -175,8 +175,17 @@ class ParamTypeResolutionPass(Pass):
                 dt.is_assumed_size = True
             lbs = []
             for d in dims:
-                lb = d.lower if d.lower is not None else 1
-                lbs.append(str(lb))
+                # A SYMBOLIC lower bound (``A(b:c)``) is an expression, not
+                # the default 1.  Answering "1" here overwrote the bound
+                # ``array_layout`` had already stated (measured:
+                # gap_dg_bound_7).
+                if d.lower is not None:
+                    lbs.append(str(d.lower))
+                elif getattr(d, 'lower_expr', None) is not None:
+                    from src.hir.dim_expr import dim_bound_to_str as _dbs
+                    lbs.append(_dbs(d.lower_expr, lambda n: n.lower()) or "1")
+                else:
+                    lbs.append("1")
             if lbs:
                 dt.lower_bounds = lbs
             _new_extents = list(dt.extents)

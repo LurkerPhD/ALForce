@@ -1,8 +1,13 @@
 // ═══════════════════════════════════════════════════════════════
-// alforce runtime — native-Fortran CLASS descriptor (polymorphic dummy)
+// alforce runtime — native-Fortran CLASS descriptor + dynamic type tag
 //
-//   Fortran:  class(t), intent(inout) :: self
+//   Fortran:  class(t), intent(inout) :: self      (finite polymorphic)
 //   C++      : f2c::class_desc<t>* self   (crossed by ADDRESS)
+//
+//   Fortran:  class(*), intent(inout) :: x         (unlimited polymorphic)
+//   C++      : f2c::poly* x               (crossed by ADDRESS)
+//
+// ── The finite-polymorphic descriptor (class(t)) ───────────────
 //
 // A dummy declared ``class(t)`` is POLYMORPHIC, and every supported
 // native compiler passes such a dummy as a two-word descriptor rather than
@@ -24,17 +29,59 @@
 // descriptor's ADDRESS, and both callees read ``data`` from offset 0 and
 // ``type_info`` from offset 8 — the same two words in the same order.
 //
-// ``type_info`` is left null: an unrecognised polymorphic dummy is used for
-// its declared type in every shape alforce lowers (the corpora declare no
-// EXTENDS and no CLASS(*) ), so no intrinsic type check can observe it, and
-// a compiler's own vtable symbol is not something a source translator can
-// name.  A callee that performs a dynamic type check is a later feature.
+// ── The unlimited-polymorphic descriptor (class(*)) ────────────
+//
+// ``class(*)`` has NO declared type: the object's type is its DYNAMIC type,
+// so a descriptor that carries only the object address cannot answer a
+// SELECT TYPE guard.  The one Fortran compiler available on this machine
+// (gfortran 15) defines for an unlimited polymorphic entity a THREE-word
+// descriptor, which is the layout implemented here:
+//
+//     struct { void* data; <vtype>* _vptr; size_t _len; }
+//
+// measured with ``gfortran -fdump-tree-original`` on
+// ``class(*), allocatable :: a ... call sub(a)`` with
+// ``sub(class(*), intent(in))``:
+//
+//     static struct __class__STAR_a a = {._vptr=..., ._len=0};
+//     a._data = __builtin_malloc(3); a._len = 3;
+//     a._vptr = &__vtab_CHARACTER_1_;  sub (&x.2);
+//
+// ``_len`` is the CHARACTER length of the dynamic value; word 1 is the
+// compiler's own vtype pointer (``type_info``).
+//
+// That second word is the NATIVE compiler's type_info slot, and this
+// runtime puts an F2C tag token in it.  The two are told apart by the tag's
+// own first word: an f2c token is a ``poly_type`` whose ``magic`` is
+// ``POLY_TAG_MAGIC`` and which is CONSTANT-INITIALISED, so no global
+// initialisation order is involved.  A NULL slot means "no dynamic type"
+// (an unallocated/unassociated polymorphic entity, F2018 11.1.3.3: no
+// ``type is`` guard matches, and the CLASS DEFAULT branch runs).  A
+// NON-NULL slot that is not an f2c token is a native compiler's vtype: the
+// checked matchers (``poly_type_is`` / ``poly_class_is``) ABORT instead of
+// answering, because comparing it as if it were a token would silently
+// translate the wrong branch.  Both sides of every call this build emits
+// for a converted procedure are f2c-generated, so the token is always ours
+// there; the mixed case is the one the abort protects.
+//
+// The tag tokens themselves are per-type statics produced by
+// ``poly_tag_scalar<T, CATEGORY, KIND>()`` / ``poly_tag_derived<T>()``.
+// Both the producer (the site that knows the value's dynamic type) and the
+// consumer (the SELECT TYPE guard) spell the same token for the same type,
+// so matching is pointer identity and needs no registration.
+//
+// ``class_desc`` remains the FINITE polymorphic (``class(t)``) descriptor
+// and is still what crosses to a NATIVE module procedure.  ``type_info``
+// there is left null for the same reason as before: a native callee is
+// handed the object it declared, and the shapes alforce lowers never make a
+// native side observe the dynamic type of a ``class(t)`` dummy.
 //
 // This is the SCALAR analogue of ``f2c::fortran_array``: a descriptor view
 // whose whole value is what the native side defines, so it crosses the ABI
 // by address (``is_abi_descriptor``).
 // ═══════════════════════════════════════════════════════════════
 #pragma once
+#include <new>
 
 namespace f2c {
 
@@ -58,5 +105,958 @@ inline class_desc<T> make_class_desc(T& obj) {
 // lifetime is the full call expression), never the ``data`` field.
 template <typename T>
 struct is_abi_descriptor<class_desc<T>> : std::true_type {};
+
+// ═══════════════════════════════════════════════════════════════
+// Dynamic type tags (unlimited polymorphic)
+// ═══════════════════════════════════════════════════════════════
+
+// The Fortran type categories a tag can name.  ``poly_invalid`` is never
+// produced; it is the "no tag" answer the matchers give for a null slot.
+enum poly_category_t {
+    poly_invalid   = 0,
+    poly_integer   = 1,
+    poly_real      = 2,
+    poly_complex   = 3,
+    poly_logical   = 4,
+    poly_character = 5,
+    poly_derived   = 6,
+};
+
+// The discriminator in the tag's first word: "f2c_poly" in ASCII.  A native
+// compiler's vtype starts with its own ``_hash`` (32-bit), which cannot
+// equal this 64-bit constant.
+inline constexpr uint64_t POLY_TAG_MAGIC = 0x6632635F706F6C79ULL;
+
+//: "the length comes from the value" — the default of the builders below.
+inline constexpr size_t POLY_LEN_FROM_VALUE = static_cast<size_t>(-1);
+
+// The STORAGE element of a polymorphic array.  A CHARACTER element is a raw
+// ``char``: the array's storage is the FLAT CHARACTER BUFFER a native
+// descriptor points at, with the element length beside it — the layout
+// ``fstrs_view`` reads and the one gfortran builds (``_data`` points at the
+// characters, ``_len`` holds the length).  A ``fstring`` object stored per
+// element would put C++ object bytes where the characters belong.
+template<typename T> struct poly_elem { using type = T; };
+template<size_t N> struct poly_elem<fstring<N>> { using type = char; };
+// A scalar ALLOCATABLE/POINTER source (``f2c::scalar_ptr<T>``) holds its
+// value in the POINTEE: the descriptor is not the value, and its storage is
+// one pointer, not the characters.  ``character(len=3), allocatable :: s``
+// is exactly this shape, so without the delegation the polymorphic
+// destination stored a pointer's BYTES and reported length 0 (measured:
+// gap_dg_move_alloc_19's ``call move_alloc(dummy2, poly)``).
+template<typename T> struct poly_elem<scalar_ptr<T>> : poly_elem<T> {};
+// The deferred-length ALLOCATABLE CHARACTER descriptor stores CHARACTERS,
+// exactly as ``fstring_dyn`` does (its data() is the flat buffer).
+template<> struct poly_elem<fortran_char> { using type = char; };
+template<> struct poly_elem<fstring_view> { using type = char; };
+template<> struct poly_elem<fstring_dyn> { using type = char; };
+template<> struct poly_elem<char> { using type = char; };
+template<> struct poly_elem<const char*> { using type = char; };
+template<> struct poly_elem<char*> { using type = char; };
+template<size_t N> struct poly_elem<char[N]> { using type = char; };
+template<size_t N> struct poly_elem<const char[N]> { using type = char; };
+
+// The CHARACTER data of a source value, whatever spelling it has, and its
+// length.  Both come from the VALUE (its LEN type parameter or its literal
+// length), never from a call site.
+inline size_t poly_value_len(char) { return 1; }
+inline size_t poly_value_len(const char* s) { return s ? std::strlen(s) : 0; }
+template<size_t N>
+inline size_t poly_value_len(const char (&)[N]) { return N - 1; }
+inline size_t poly_value_len(const fstring_view& s) { return s.len(); }
+inline size_t poly_value_len(const fstring_dyn& s) { return s.len(); }
+// The ALLOCATABLE deferred-length CHARACTER descriptor (``character(len=:),
+// allocatable``): its stored length is the value's, exactly like
+// ``fstring_dyn``'s.  Without this overload the generic 0 applied and a
+// MOVE_ALLOC into a ``class(*)`` produced a zero-length value.
+inline size_t poly_value_len(const fortran_char& s) { return s.len(); }
+template<size_t N>
+inline size_t poly_value_len(const fstring<N>&) { return N; }
+// The descriptor's value is its POINTEE's (see ``poly_elem`` above): a
+// disassociated descriptor has no value at all.
+template<typename T>
+inline size_t poly_value_len(const scalar_ptr<T>& s) {
+    return s.data() ? poly_value_len(*s.data()) : 0;
+}
+template<typename T>
+inline size_t poly_value_len(const T&) { return 0; }
+
+inline const char* poly_char_ptr(const char* s) { return s ? s : ""; }
+template<size_t N>
+inline const char* poly_char_ptr(const char (&s)[N]) { return s; }
+template<size_t N>
+inline const char* poly_char_ptr(const fstring<N>& s) { return s.data(); }
+inline const char* poly_char_ptr(const fstring_dyn& s) { return s.data(); }
+inline const char* poly_char_ptr(const fstring_view& s) { return s.data(); }
+inline const char* poly_char_ptr(const fortran_char& s) { return s.data(); }
+template<typename T>
+inline const char* poly_char_ptr(const scalar_ptr<T>& s) {
+    return s.data() ? poly_char_ptr(*s.data()) : "";
+}
+
+inline fstring_dyn poly_to_dyn(const char* s) {
+    fstring_dyn d(std::strlen(s));
+    d.assign(s, std::strlen(s));
+    return d;
+}
+template<size_t N>
+inline fstring_dyn poly_to_dyn(const char (&s)[N]) {
+    return poly_to_dyn(static_cast<const char*>(s));
+}
+template<size_t N>
+inline fstring_dyn poly_to_dyn(const fstring<N>& s) {
+    fstring_dyn d(N);
+    d.assign(s.data(), N);
+    return d;
+}
+inline fstring_dyn poly_to_dyn(const fstring_dyn& s) {
+    fstring_dyn d(s.len());
+    d.assign(s.data(), s.len());
+    return d;
+}
+inline fstring_dyn poly_to_dyn(const fstring_view& s) {
+    fstring_dyn d(s.len());
+    d.assign(s.data(), s.len());
+    return d;
+}
+inline fstring_dyn poly_to_dyn(const fortran_char& s) {
+    return poly_to_dyn(fstring_view(s.data(), s.len()));
+}
+
+// One tag object per dynamic type.  ``extends`` chains a derived type to its
+// EXTENDS parent (null at a root); the CHARACTER length is NOT part of the
+// type — it is a value's own type parameter and lives in the descriptor.
+struct poly_type {
+    uint64_t magic;
+    int category;
+    int kind;                 // Fortran KIND (byte width, except COMPLEX)
+    size_t size;              // sizeof one STORAGE element (1 for CHARACTER)
+    const poly_type* extends; // derived only: EXTENDS parent token
+    const char* name;         // derived only: type name for diagnostics
+    // ``destroy``/``clone`` take the STORAGE UNIT COUNT: a CHARACTER value's
+    // storage is a flat buffer of ``len`` characters, everything else one
+    // element.
+    void (*destroy)(void*, size_t);
+    void* (*clone)(const void*, size_t);
+    // The array forms take a BYTE count.
+    void (*destroy_array)(void*);
+    void* (*clone_array)(const void*, size_t);
+    void* (*alloc_array)(size_t);
+};
+
+// A value's storage: the element type is the TAG's declared one, so an
+// INTEGER(1) element (``signed char``) is never confused with a CHARACTER
+// one (``char``).
+template<typename T>
+inline void poly_destroy_scalar(void* p, size_t n) {
+    using E = typename poly_elem<T>::type;
+    if constexpr (std::is_same_v<E, char>) {
+        (void)n;
+        delete[] static_cast<char*>(p);
+    } else {
+        (void)n;
+        delete static_cast<E*>(p);
+    }
+}
+
+template<typename T>
+inline void* poly_clone_scalar(const void* p, size_t n) {
+    using E = typename poly_elem<T>::type;
+    if constexpr (std::is_same_v<E, char>) {
+        char* d = new char[n > 0 ? n : 1]();
+        if (n > 0) std::memcpy(d, p, n);
+        return d;
+    } else {
+        (void)n;
+        return new E(*static_cast<const E*>(p));
+    }
+}
+
+template<typename T>
+inline void poly_destroy_array(void* p) {
+    delete[] static_cast<typename poly_elem<T>::type*>(p);
+}
+
+template<typename T>
+inline void* poly_clone_array(const void* p, size_t bytes) {
+    using E = typename poly_elem<T>::type;
+    E* d = new E[bytes > 0 ? bytes : 1]();
+    std::memcpy(d, p, bytes * sizeof(E));
+    return d;
+}
+
+template<typename T>
+inline void* poly_alloc_array(size_t bytes) {
+    using E = typename poly_elem<T>::type;
+    return new E[bytes > 0 ? bytes : 1]();
+}
+
+// A NATIVE compiler's type_info in the descriptor's second word.  See the
+// header comment: null is "no dynamic type", ours is a valid token, anything
+// else is foreign and must not be interpreted.
+inline bool poly_tag_is_ours(const void* tag) {
+    if (tag == nullptr) return false;
+    return static_cast<const poly_type*>(tag)->magic == POLY_TAG_MAGIC;
+}
+
+// Whether the descriptor holds an f2c tag.  A foreign (native) tag is not
+// silently treated as absent: a dynamic type check on it would otherwise
+// dispatch the wrong branch, which is a wrong program rather than a loud
+// failure.
+inline bool poly_tag_matches(const void* tag) {
+    if (tag == nullptr) return false;
+    if (!poly_tag_is_ours(tag)) {
+        std::fprintf(stderr,
+                     "alforce runtime: a CLASS(*) type tag is not an alforce "
+                     "token (native compiler type_info in the descriptor); "
+                     "a SELECT TYPE over a native polymorphic actual is not "
+                     "supported\n");
+        std::abort();
+    }
+    return true;
+}
+
+// The tag of an INTRINSIC type, identified by its Fortran category and KIND
+// rather than by its C++ spelling: ``integer(1)`` and ``logical(1)`` are the
+// same C++ type (int8_t), so a purely type-derived token would conflate
+// them.  The template parameters make the static one per (T, category, kind),
+// so the token is constant-initialised and needs no registration.
+template<typename T, int CATEGORY, int KIND>
+inline const poly_type* poly_tag_scalar() {
+    static const poly_type tag = {
+        POLY_TAG_MAGIC, CATEGORY, KIND, sizeof(typename poly_elem<T>::type),
+        nullptr, nullptr,
+        &poly_destroy_scalar<T>, &poly_clone_scalar<T>,
+        &poly_destroy_array<T>, &poly_clone_array<T>, &poly_alloc_array<T>,
+    };
+    return &tag;
+}
+
+// EXTENDS parent of a derived type.  ``void`` at a root.  The emitter
+// specialises this beside each generated struct, so the chain is a property
+// of the type declaration (the authority) and not of any call site.
+template<typename T>
+struct poly_parent { using type = void; };
+
+template<typename T>
+inline const poly_type* poly_tag_derived();
+
+template<typename T>
+inline const poly_type* poly_tag_derived_parent() {
+    using P = typename poly_parent<T>::type;
+    if constexpr (std::is_void<P>::value) {
+        return nullptr;
+    } else {
+        return poly_tag_derived<P>();
+    }
+}
+
+// One token per derived type.  ``extends`` is part of the DECLARATION's
+// trait, so every site that tags a value of this type gets the same chain.
+template<typename T>
+inline const poly_type* poly_tag_derived() {
+    static const poly_type tag = {
+        POLY_TAG_MAGIC, poly_derived, 0, sizeof(T),
+        poly_tag_derived_parent<T>(), nullptr,
+        &poly_destroy_scalar<T>, &poly_clone_scalar<T>,
+        &poly_destroy_array<T>, &poly_clone_array<T>, &poly_alloc_array<T>,
+    };
+    return &tag;
+}
+
+// ── The unlimited-polymorphic scalar descriptor ────────────────
+//
+// Layout-compatible with gfortran's ``class(*)`` descriptor (data, vptr,
+// len); see the header comment.  It owns nothing implicitly: the same
+// object is also the storage of an ALLOCATABLE or the association of a
+// POINTER, and ``deallocate`` is the operation that releases data — the
+// ``scalar_ptr`` lifetime convention this runtime already uses.
+struct poly {
+    void* data = nullptr;
+    const poly_type* type = nullptr;
+    size_t len = 0;          // CHARACTER length of the dynamic value
+    bool owns = true;        // false for an association (``p => q``)
+
+    // The number of storage units this value's ``destroy``/``clone`` take.
+    size_t stretch() const {
+        return (type && type->category == poly_character) ? len : 1;
+    }
+
+    void deallocate() {
+        if (data != nullptr && type != nullptr && owns) {
+            type->destroy(data, stretch());
+        }
+        data = nullptr;
+        type = nullptr;
+        len = 0;
+    }
+
+    // Pointer association (``p => target``): shares the target, deallocates
+    // nothing.  The tag is the target's own type, which is what the
+    // association's dynamic type is (F2018 10.2.2).
+    void bind_ptr(void* target, const poly_type* tag, size_t n = 0) {
+        data = target;
+        type = tag;
+        len = n;
+        owns = false;
+    }
+
+    // ``p => q`` between two polymorphic objects: SHARE q's value (and its
+    // tag), copy nothing (F2018 10.2.2).
+    void bind_from(const poly& src) {
+        data = src.data;
+        type = src.type;
+        len = src.len;
+        owns = false;
+    }
+
+    // A non-owning view of one element of a polymorphic array.
+    void bind_elem(void* target, const poly_type* tag, size_t n) {
+        bind_ptr(target, tag, n);
+    }
+
+    // Intrinsic assignment from another polymorphic value: a DEEP copy —
+    // ``b = a`` copies the value, never the association.
+    poly& operator=(const poly& rhs) {
+        if (this != &rhs) assign_poly(rhs);
+        return *this;
+    }
+    poly& operator=(std::nullptr_t) {
+        data = nullptr;
+        type = nullptr;
+        len = 0;
+        return *this;
+    }
+
+    void assign_poly(const poly& rhs) {
+        if (rhs.data == nullptr || rhs.type == nullptr) {
+            deallocate();
+            return;
+        }
+        void* fresh = rhs.type->clone(rhs.data, rhs.stretch());
+        if (data != nullptr && type != nullptr) type->destroy(data, stretch());
+        data = fresh;
+        type = rhs.type;
+        len = rhs.len;
+        owns = true;
+    }
+
+    // Intrinsic assignment from a CONCRETE value at the authority that knows
+    // its dynamic type.  The tag and the CHARACTER length are supplied by
+    // the lowering, which reads them off the value's Fortran declaration.
+    template<typename T>
+    void assign_value(const T& v, const poly_type* tag, size_t n) {
+        using E = typename poly_elem<std::decay_t<T>>::type;
+        void* fresh;
+        if constexpr (std::is_same_v<E, char>) {
+            // A CHARACTER value's storage is the flat buffer the native
+            // descriptor points at (data + len), padded/truncated.
+            const size_t el = (n == POLY_LEN_FROM_VALUE)
+                                  ? poly_value_len(v) : n;
+            char* d = new char[el > 0 ? el : 1]();
+            const char* sp = poly_char_ptr(v);
+            const size_t plen = poly_value_len(v);
+            const size_t cp = plen < el ? plen : el;
+            if (cp) std::memcpy(d, sp, cp);
+            for (size_t k = cp; k < el; ++k) d[k] = ' ';
+            fresh = d;
+        } else {
+            fresh = new E(v);
+        }
+        if (data != nullptr && type != nullptr) type->destroy(data, stretch());
+        data = fresh;
+        type = tag;
+        len = (n == POLY_LEN_FROM_VALUE) ? poly_value_len(v) : n;
+        owns = true;
+    }
+};
+
+// ``poly`` IS an ABI descriptor (see the header comment): it crosses as the
+// descriptor's ADDRESS, never as its data field.
+template <>
+struct is_abi_descriptor<poly> : std::true_type {};
+
+// A descriptor for a concrete actual bound to a ``class(*)`` dummy.  The
+// temporary lives until the end of the full call expression (``f2c_arg``
+// hands over its address), exactly like a native caller's stack descriptor.
+template<typename T>
+inline poly make_poly(const T& v, const poly_type* tag,
+                      size_t n = POLY_LEN_FROM_VALUE) {
+    poly p;
+    p.assign_value(v, tag,
+                   n == POLY_LEN_FROM_VALUE ? poly_value_len(v) : n);
+    return p;
+}
+
+// Assignment of a concrete value into an existing polymorphic object.
+template<typename T>
+inline void poly_assign(poly& p, const T& v, const poly_type* tag,
+                        size_t n = POLY_LEN_FROM_VALUE) {
+    p.assign_value(v, tag,
+                   n == POLY_LEN_FROM_VALUE ? poly_value_len(v) : n);
+}
+
+// Assignment from another polymorphic value (deep copy).
+inline void poly_assign(poly& p, const poly& v) { p.assign_poly(v); }
+
+// MOVE_ALLOC(FROM, TO) where TO is unlimited polymorphic (F2018 16.9.137):
+// TO takes FROM's value AND its allocation, and the value's dynamic type is
+// FROM's declared type — which the runtime cannot derive from the C++ type
+// alone, so the lowering passes the token.
+template<typename F>
+inline void poly_move_alloc(F& from, poly& to, const poly_type* tag) {
+    if (!allocated(from)) {
+        to.deallocate();
+        return;
+    }
+    poly_assign(to, from, tag);
+    from.deallocate();
+}
+
+// MOVE_ALLOC(FROM, TO) where the SOURCE is itself unlimited polymorphic:
+// its dynamic type travels in its OWN descriptor, so no token is needed and
+// none could be built (the value's type is a run-time fact).  The
+// allocation is TRANSFERRED, not copied — TO takes FROM's storage and FROM
+// is left deallocated (F2018 16.9.137).
+inline void poly_move_alloc(poly& from, poly& to) {
+    if (&from == &to) return;
+    if (from.data == nullptr || from.type == nullptr) {
+        to.deallocate();
+        return;
+    }
+    to.deallocate();
+    to.bind_from(from);
+    to.owns = true;
+    from.owns = false;          // the storage now belongs to TO
+    from.deallocate();
+}
+
+// ── The unlimited-polymorphic ARRAY descriptor ─────────────────
+//
+// A class(*) array's dynamic type is shared by all its elements (F2018
+// 7.3.2.2), so one tag describes the whole array.  ``_data`` is a dense,
+// column-major buffer: ``stride()`` bytes per element, where a CHARACTER
+// element is ``len`` characters.  The rank is a STATIC fact from the
+// declaration (``template<int N>``); extents and lower bounds are run-time
+// values.
+template<int N>
+struct poly_array {
+    void* _data = nullptr;
+    const poly_type* type = nullptr;
+    size_t len = 0;                 // CHARACTER element length
+    ptrdiff_t _ext[N] = {};
+    ptrdiff_t _lb[N] = {};
+    bool has_lower = false;         // false → all lower bounds are 1
+    bool owns = true;               // false for an association / a view
+
+    // The descriptor's storage, named as every other array container names
+    // it, so the shared result/composer helpers can take it.  ``shape()``
+    // is the other member ``f2c::result_slot`` reads.
+    void* data() const { return _data; }
+    std::array<int, N> shape() const {
+        std::array<int, N> r{};
+        for (int d = 0; d < N; ++d) r[d] = static_cast<int>(_ext[d]);
+        return r;
+    }
+
+    bool allocated() const { return _data != nullptr; }
+
+    size_t capacity() const {           // element count (SIZE)
+        if (_data == nullptr) return 0;
+        size_t n = 1;
+        for (int d = 0; d < N; ++d) n *= static_cast<size_t>(_ext[d]);
+        return n;
+    }
+    size_t count() const { return capacity(); }
+    size_t extent(int d) const { return static_cast<size_t>(_ext[d]); }
+    ptrdiff_t lbound(int d) const { return _lb[d]; }
+    ptrdiff_t ubound(int d) const { return _lb[d] + _ext[d] - 1; }
+
+    // The STRIDE of one element in the buffer: a CHARACTER element is
+    // ``len`` characters, everything else is one storage element.
+    size_t stride() const {
+        return (type && type->category == poly_character)
+                   ? len : (type ? type->size : 0);
+    }
+
+    // The buffer's size in BYTES — what the allocation hooks take.
+    size_t bytes() const { return capacity() * stride(); }
+
+    void deallocate() {
+        if (_data != nullptr && type != nullptr && owns) {
+            type->destroy_array(_data);
+        }
+        _data = nullptr;
+        type = nullptr;
+        len = 0;
+        for (int d = 0; d < N; ++d) { _ext[d] = 0; _lb[d] = 1; }
+        has_lower = false;
+    }
+
+    // ALLOCATE(x(dims)): the dynamic type is unchanged (an untyped ALLOCATE
+    // of class(*) requires MOLD/SOURCE, which is the assign_from path).
+    int resize(std::initializer_list<ptrdiff_t> dims) {
+        if (_data != nullptr && type != nullptr && owns) {
+            type->destroy_array(_data);
+        }
+        _data = nullptr;
+        int d = 0;
+        for (ptrdiff_t e : dims) { if (d < N) { _ext[d] = e; _lb[d] = 1; } ++d; }
+        for (; d < N; ++d) { _ext[d] = 1; _lb[d] = 1; }
+        has_lower = false;
+        if (type != nullptr) _data = type->alloc_array(bytes());
+        return 0;
+    }
+
+    void set_lbound(int d, ptrdiff_t v) {
+        if (d >= 0 && d < N) { _lb[d] = v; has_lower = true; }
+    }
+
+    void set_type(const poly_type* t, size_t n = 0) { type = t; len = n; }
+
+    // Intrinsic assignment / ALLOCATE(..., SOURCE=) from the SAME
+    // polymorphic shape: deep copy; tag and shape follow the source.
+    void assign_poly(const poly_array& rhs) {
+        if (this == &rhs) return;
+        if (rhs._data == nullptr || rhs.type == nullptr) {
+            deallocate();
+            return;
+        }
+        void* fresh = rhs.type->clone_array(rhs._data, rhs.bytes());
+        if (_data != nullptr && type != nullptr && owns) {
+            type->destroy_array(_data);
+        }
+        _data = fresh;
+        type = rhs.type;
+        len = rhs.len;
+        for (int d = 0; d < N; ++d) {
+            _ext[d] = rhs._ext[d];
+            _lb[d] = rhs._lb[d];
+        }
+        has_lower = rhs.has_lower;
+        owns = true;
+    }
+
+    poly_array& operator=(const poly_array& rhs) {
+        assign_poly(rhs);
+        return *this;
+    }
+
+    // ``p => q`` between two polymorphic ARRAY descriptors: share the
+    // storage and its tag, allocate nothing (F2018 10.2.2).
+    void bind_from(const poly_array& src) {
+        _data = src._data;
+        type = src.type;
+        len = src.len;
+        for (int d = 0; d < N; ++d) {
+            _ext[d] = src._ext[d];
+            _lb[d] = src._lb[d];
+        }
+        has_lower = src.has_lower;
+        owns = false;
+    }
+
+    // Intrinsic assignment from a TYPED array.  The tag and the CHARACTER
+    // element length are the DECLARATION's facts and arrive from the
+    // lowering, the layer that knows the source's Fortran type.
+    template<typename A>
+    void assign_from(const A& src, const poly_type* tag,
+                     size_t elen = POLY_LEN_FROM_VALUE) {
+        const auto& a = poly_arr_of(src);
+        // The element as the container STORES it (``fstring<N>`` for a
+        // CHARACTER array, the fundamental for anything else) and its
+        // polymorphic STORAGE unit.  Read through the container's own
+        // element pointer: a native-descriptor mirror spells it ``base()``
+        // and has no ``data()`` member.
+        using CE = std::decay_t<decltype(poly_first_ref(a))>;
+        using SE = typename poly_elem<CE>::type;
+        const size_t n = poly_count_of(a);
+        if (_data != nullptr && type != nullptr && owns) {
+            type->destroy_array(_data);
+        }
+        type = tag;
+        len = (elen == POLY_LEN_FROM_VALUE) ? poly_first_elem_len(a)
+                                            : elen;
+        for (int d = 0; d < N; ++d) {
+            _ext[d] = static_cast<ptrdiff_t>(a.extent(d));
+            _lb[d] = static_cast<ptrdiff_t>(a.lbound(d));
+        }
+        has_lower = true;
+        if constexpr (std::is_same_v<SE, char>) {
+            // Flat CHARACTER buffer: each element is ``len`` characters,
+            // blank-padded/truncated (Fortran's assignment rule).
+            const size_t el = len;
+            char* d = new char[(n * el) > 0 ? (n * el) : 1]();
+            const CE* s = static_cast<const CE*>(poly_data_of(a));
+            for (size_t i = 0; i < n; ++i) {
+                const char* p = poly_char_ptr(s[i]);
+                const size_t plen = poly_value_len(s[i]);
+                const size_t cp = plen < el ? plen : el;
+                if (cp) std::memcpy(d + i * el, p, cp);
+                for (size_t k = cp; k < el; ++k) d[i * el + k] = ' ';
+            }
+            _data = d;
+        } else {
+            SE* d = new SE[n > 0 ? n : 1]();
+            const CE* s = static_cast<const CE*>(poly_data_of(a));
+            for (size_t i = 0; i < n; ++i) d[i] = s[i];
+            _data = d;
+        }
+        owns = true;
+    }
+
+    // A scalar ELEMENT as a non-owning ``poly`` (``a(i)`` outside a guard):
+    // shares the element's storage and tag, so passing it to a class(*)
+    // dummy, or copying it, is the same value.
+    template<typename... I>
+    poly element(ptrdiff_t i1, I... rest) const {
+        const ptrdiff_t idx[] = {i1, static_cast<ptrdiff_t>(rest)...};
+        ptrdiff_t off = 0, step = 1;
+        for (int d = 0; d < N; ++d) {
+            off += (idx[d] - _lb[d]) * step;
+            step *= _ext[d];
+        }
+        poly r;
+        r.data = static_cast<char*>(_data) + static_cast<size_t>(off) * stride();
+        r.type = type;
+        r.len = len;
+        r.owns = false;
+        return r;
+    }
+
+    // A SECTION of a rank-1 polymorphic array — ``a(lo:hi[:st])``.
+    poly_array<1> slice(std::initializer_list<int> il) const {
+        static_assert(N == 1, "poly_array::slice is rank-1 only");
+        auto it = il.begin();
+        int lo = il.size() >= 1 ? it[0] : 1;
+        int hi = il.size() >= 2 ? it[1] : lo;
+        int st = il.size() >= 3 && it[2] ? it[2] : 1;
+        const int lb = static_cast<int>(_lb[0]);
+        poly_array<1> r;
+        r.type = type;
+        r.len = len;
+        r._lb[0] = 1;
+        r.has_lower = false;
+        if (st == 1) {
+            r._data = static_cast<char*>(_data) +
+                      static_cast<size_t>(lo - lb) * stride();
+            r._ext[0] = hi - lo + 1;
+            r.owns = false;
+        } else {
+            const int n = (hi - lo) / st + 1;
+            r._ext[0] = n;
+            const size_t esz = stride();
+            char* buf = static_cast<char*>(
+                type->alloc_array(static_cast<size_t>(n) * esz));
+            for (int i = 0; i < n; ++i) {
+                std::memcpy(buf + static_cast<size_t>(i) * esz,
+                            static_cast<char*>(_data) +
+                                static_cast<size_t>((lo - lb) + i * st) * esz,
+                            esz);
+            }
+            r._data = buf;
+            r.owns = true;
+        }
+        return r;
+    }
+
+    // The CHARACTER view: an element length that is a run-time value is
+    // exactly what ``fstrs_view`` carries.
+    fstrs_view char_view() const {
+        return fstrs_view(static_cast<char*>(_data), len, _ext, N);
+    }
+
+    // A TYPED view over the storage — what a SELECT TYPE branch binds the
+    // associate name to (F2018 11.1.3: inside the branch the name has the
+    // guard's declared type).
+    template<typename T>
+    arr<T, N> view() const {
+        std::array<int, N> dims, lbs;
+        for (int d = 0; d < N; ++d) {
+            dims[d] = static_cast<int>(_ext[d]);
+            lbs[d] = static_cast<int>(_lb[d]);
+        }
+        return arr<T, N>(static_cast<T*>(_data), dims, lbs);
+    }
+};
+
+template <int N>
+struct is_abi_descriptor<poly_array<N>> : std::true_type {};
+
+// The ARRAY descriptor half of the array-constructor shape answer
+// (``is_array_descriptor``, declared in fortran_descriptor.h beside the
+// accessors it selects).  A ``poly_array`` is a sequence of elements; the
+// scalar descriptors are not.
+template <int N>
+struct is_array_descriptor<poly_array<N>> : std::true_type {};
+
+// MOVE_ALLOC between two unlimited-polymorphic ARRAY descriptors: the tag
+// and the shape travel with the descriptor itself (the scalar overload
+// above, for the rank-N case).
+template<int N>
+inline void poly_move_alloc(poly_array<N>& from, poly_array<N>& to) {
+    if (&from == &to) return;
+    if (from._data == nullptr || from.type == nullptr) {
+        to.deallocate();
+        return;
+    }
+    to.deallocate();
+    to.bind_from(from);
+    to.owns = true;
+    from.owns = false;          // the storage now belongs to TO
+    from.deallocate();
+}
+
+// The array-shaped surface the view builder reads, whichever container the
+// actual is: an owning ``arr`` answers ``to_arr()`` with itself, while a
+// ``ptr_array``/descriptor answers the same members directly.
+template<typename A, typename = void>
+struct poly_has_to_arr : std::false_type {};
+template<typename A>
+struct poly_has_to_arr<A, std::void_t<decltype(
+    std::declval<const A&>().to_arr())>> : std::true_type {};
+
+// A native-descriptor mirror (``fortran_array``) spells its element pointer
+// ``base()`` and its own ``to_arr()`` is a COPY.  Taking the copy would leave
+// the view pointing at a temporary that dies with this expression, so the
+// pointer accessor is preferred whenever the object has one.
+template<typename A, typename = void>
+struct poly_has_base : std::false_type {};
+template<typename A>
+struct poly_has_base<A, std::void_t<decltype(
+    std::declval<const A&>().base())>> : std::true_type {};
+
+template<typename A>
+inline decltype(auto) poly_arr_of(const A& src) {
+    if constexpr (poly_has_base<A>::value) {
+        return (src);
+    } else if constexpr (poly_has_to_arr<A>::value) {
+        return src.to_arr();
+    } else {
+        return (src);
+    }
+}
+
+// The FIRST element of the object ``poly_arr_of`` returned — the source of
+// the storage-unit type ``assign_from`` derives (``base()`` for a
+// native-descriptor mirror, ``data()`` for an ``arr``/view).
+template<typename A>
+inline decltype(auto) poly_first_ref(const A& a) {
+    if constexpr (poly_has_base<A>::value) {
+        return a.base()[0];
+    } else {
+        return a.data()[0];
+    }
+}
+
+// The element pointer of the object ``poly_arr_of`` returned.
+// Whether the object's ``to_arr()`` hands back the storage ITSELF (a
+// reference — ``arr`` returns ``*this``) rather than a materialized copy (a
+// section view returns a value).  A pointer into a copy dies with the full
+// expression, so only a reference may back a non-owning view.
+template<typename A, typename = void>
+struct poly_to_arr_is_ref : std::false_type {};
+template<typename A>
+struct poly_to_arr_is_ref<A, std::void_t<decltype(
+    std::declval<const A&>().to_arr())>>
+    : std::is_reference<decltype(std::declval<const A&>().to_arr())> {};
+
+// The object whose storage a view may point at: one that states its own
+// element pointer (``base()``, the native descriptor mirror) or whose
+// ``to_arr()`` is the object itself.
+template<typename A>
+struct poly_storage_in_place
+    : std::integral_constant<bool,
+          poly_has_base<A>::value || poly_to_arr_is_ref<A>::value> {};
+
+template<typename A>
+inline const void* poly_data_of(const A& a) {
+    if constexpr (poly_has_base<A>::value) {
+        return static_cast<const void*>(a.base());
+    } else {
+        return static_cast<const void*>(a.data());
+    }
+}
+
+// A view of a flat CHARACTER buffer (``fstrs_view``) states its element
+// length directly; every other array states it through its element type.
+template<typename A, typename = void>
+struct poly_has_len_fn : std::false_type {};
+template<typename A>
+struct poly_has_len_fn<A, std::void_t<decltype(
+    std::declval<const A&>().len())>> : std::true_type {};
+
+// The element COUNT of the object ``poly_arr_of`` returned — ``arr`` and the
+// views spell it ``capacity()``, the native descriptor mirror ``size()``.
+template<typename A>
+inline size_t poly_count_of(const A& a) {
+    if constexpr (poly_has_base<A>::value) {
+        return static_cast<size_t>(a.size());
+    } else {
+        return static_cast<size_t>(a.capacity());
+    }
+}
+
+template<typename A>
+inline size_t poly_first_elem_len(const A& a) {
+    if (poly_count_of(a) == 0) return 0;
+    if constexpr (poly_has_len_fn<A>::value) {
+        return a.len();
+    } else if constexpr (poly_has_base<A>::value) {
+        return poly_value_len(a.base()[0]);
+    } else {
+        return poly_value_len(a.data()[0]);
+    }
+}
+
+// Build the descriptor a concrete array actual crosses as (a COPY: an
+// array-valued actual is associated through a temporary, F2018 15.5.5.2).
+template<int N, typename A>
+inline poly_array<N> make_poly_array(
+        const A& src, const poly_type* tag,
+        std::initializer_list<ptrdiff_t> lbs = {},
+        size_t elen = POLY_LEN_FROM_VALUE) {
+    poly_array<N> p;
+    p.assign_from(src, tag, elen);
+    auto li = lbs.begin();
+    for (int d = 0; d < N && li != lbs.end(); ++d) p._lb[d] = *li++;
+    return p;
+}
+
+// A NON-OWNING descriptor over an actual's own storage — the association an
+// assumed-shape class(*) dummy needs (F2018 15.5.2.4: the dummy denotes the
+// actual's elements, so a write through it must land on them).
+//
+// ``lbs`` are the DUMMY's declared lower bounds: an assumed-shape dummy
+// addresses its elements as ``data[(i - lb_dummy) ...]``, so binding the
+// actual's own bounds would make ``lbound(a,1)`` report the actual's
+// (``y(3:6)`` handed to ``a(:)`` must answer 1).  Empty means "the actual's
+// own bounds", which is what a whole-array association means.
+template<int N, typename A>
+inline poly_array<N> poly_array_view(
+        const A& src, const poly_type* tag,
+        std::initializer_list<ptrdiff_t> lbs = {},
+        size_t elen = POLY_LEN_FROM_VALUE) {
+    if constexpr (!poly_storage_in_place<A>::value) {
+        // A SECTION (or any array value the container materializes): Fortran
+        // associates it through a copy-in temporary (F2018 15.5.5.2), so the
+        // descriptor owns that temporary — a pointer into a copy would dangle
+        // as soon as the view was built.
+        poly_array<N> r;
+        r.assign_from(src, tag, elen);
+        auto li0 = lbs.begin();
+        for (int d = 0; d < N && li0 != lbs.end(); ++d) r._lb[d] = *li0++;
+        return r;
+    }
+    const auto& a = poly_arr_of(src);
+    poly_array<N> p;
+    p._data = const_cast<void*>(poly_data_of(a));
+    p.type = tag;
+    p.len = (elen == POLY_LEN_FROM_VALUE) ? poly_first_elem_len(a)
+                                          : elen;
+    auto li = lbs.begin();
+    for (int d = 0; d < N; ++d) {
+        p._ext[d] = static_cast<ptrdiff_t>(a.extent(d));
+        p._lb[d] = (li != lbs.end()) ? *li++
+                                     : static_cast<ptrdiff_t>(a.lbound(d));
+    }
+    p.has_lower = true;
+    p.owns = false;
+    return p;
+}
+
+// ── Guard matching (F2018 11.1.3.3) ────────────────────────────
+
+namespace detail {
+inline bool poly_token_eq(const poly_type* have, const poly_type* guard,
+                          int guard_kind) {
+    if (have == guard) return true;
+    if (have->category != guard->category) return false;
+    if (have->category == poly_derived) return false;  // identity only
+    return guard_kind == 0 || have->kind == guard_kind;
+}
+}  // namespace detail
+
+// ``TYPE IS (spec)``: the dynamic type is EXACTLY the guard's.  Intrinsic
+// types match by category (and KIND when the guard states one — the lowering
+// passes 0 for an un-kinded spec, which matches any kind); derived types
+// match the token itself, i.e. the same type declaration.
+inline bool poly_type_is(const poly& p, const poly_type* guard, int guard_kind) {
+    if (p.data == nullptr) return false;
+    if (!poly_tag_matches(p.type)) return false;
+    return detail::poly_token_eq(p.type, guard, guard_kind);
+}
+
+// ``CLASS IS (spec)``: the dynamic type is the guard's or an extension of it.
+inline bool poly_class_is(const poly& p, const poly_type* guard) {
+    if (p.data == nullptr) return false;
+    if (!poly_tag_matches(p.type)) return false;
+    if (p.type->category != guard->category) return false;
+    if (p.type->category != poly_derived) {
+        // An intrinsic type extends nothing: CLASS IS is the same answer as
+        // TYPE IS for it.
+        return p.type == guard || p.type->kind == guard->kind;
+    }
+    for (const poly_type* t = p.type; t != nullptr; t = t->extends) {
+        if (t == guard) return true;
+    }
+    return false;
+}
+
+// The array forms: the tag is the whole array's dynamic type and the rank is
+// a static fact, so a RANK guard is answered by the declaration and only the
+// type part is asked here.
+template<int N>
+inline bool poly_type_is(const poly_array<N>& p, const poly_type* guard,
+                         int guard_kind) {
+    if (p._data == nullptr) return false;
+    if (!poly_tag_matches(p.type)) return false;
+    return detail::poly_token_eq(p.type, guard, guard_kind);
+}
+
+template<int N>
+inline bool poly_class_is(const poly_array<N>& p, const poly_type* guard) {
+    if (p._data == nullptr) return false;
+    if (!poly_tag_matches(p.type)) return false;
+    if (p.type->category != guard->category) return false;
+    if (p.type->category != poly_derived) {
+        return p.type == guard || p.type->kind == guard->kind;
+    }
+    for (const poly_type* t = p.type; t != nullptr; t = t->extends) {
+        if (t == guard) return true;
+    }
+    return false;
+}
+
+// ── Intrinsic support ──────────────────────────────────────────
+
+// ALLOCATED() of a polymorphic entity (F2018 16.9.16).
+inline f2c_l4 allocated(const poly& p) {
+    return p.data != nullptr ? F2C_TRUE4 : F2C_FALSE4;
+}
+template<int N>
+inline f2c_l4 allocated(const poly_array<N>& p) {
+    return p._data != nullptr ? F2C_TRUE4 : F2C_FALSE4;
+}
+
+// LEN() of a polymorphic CHARACTER value: the descriptor's length word.
+template<typename R>
+inline R len(const poly& p) {
+    return static_cast<R>(p.len);
+}
+
+// SHAPE() / SIZE() of a polymorphic array.
+template<typename R = int, int N>
+inline arr<R, 1> shape(const poly_array<N>& a) {
+    arr<R, 1> r(N);
+    for (int d = 0; d < N; ++d) r(d + 1) = static_cast<R>(a._ext[d]);
+    return r;
+}
+
+template<typename R = f2c_i4, int N>
+inline R size(const poly_array<N>& a, int dim = 0) {
+    return dim > 0 ? static_cast<R>(a._ext[dim - 1])
+                   : static_cast<R>(a.capacity());
+}
 
 } // namespace f2c

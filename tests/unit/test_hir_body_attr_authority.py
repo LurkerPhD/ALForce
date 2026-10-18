@@ -229,6 +229,16 @@ def test_hir_walkers_do_not_guard_on_a_field_no_hir_node_has():
                     and isinstance(node.args[1], ast.Constant)
                     and isinstance(node.args[1].value, str)):
                 continue
+            # The guard's OBJECT decides which layer it belongs to: a probe on
+            # the pass CONTEXT (``ctx`` / ``ctx_pass`` / ``self._ctx``) is a
+            # context-field read with a defensive default — the pass-metadata
+            # contract covers it — not a HIR-node field guard.
+            _target = node.args[0]
+            _tname = (_target.id if isinstance(_target, ast.Name)
+                      else _target.attr if isinstance(_target, ast.Attribute)
+                      else "")
+            if _tname in ("ctx", "ctx_pass", "_ctx"):
+                continue
             fld = node.args[1].value
             if fld in known or fld in ALLOW or fld.startswith("_"):
                 continue

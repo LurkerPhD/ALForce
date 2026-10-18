@@ -6,7 +6,7 @@ Extracted from ``src/ast_nodes.py`` to separate data from AST node definitions
 (architecture audit N-6).
 """
 
-from typing import Any, Optional
+from typing import Any, Dict, Optional, Tuple
 
 # ── Fortran array-valued intrinsics ───────────────────────────────
 # Fortran intrinsics whose result is an ARRAY (not a scalar) — the
@@ -97,6 +97,51 @@ SHAPE_INQUIRY_INTRINSICS = frozenset({
     "UBOUND",  # UBOUND(ARRAY[,DIM][,KIND])     -> ARRAY's upper bounds
 })
 
+# Inquiries whose result is the OPERAND's RANK, a compile-time fact of the
+# operand's declaration (F2018 16.9.157).  There is no runtime helper: the
+# value is folded where it is used, so the name has to be a member here for
+# the two consumers that must recognize it by MEANING — the type resolver,
+# which types it as a default-kind INTEGER, and lowering, which folds it.
+RANK_INQUIRY_INTRINSICS = frozenset({"RANK"})
+
+# name -> the DUMMY NAMES of an intrinsic in the standard's own ORDER, for the
+# intrinsics whose runtime helper declares its parameters in that order and
+# whose callers may write the arguments as keywords in any order.
+#
+# Lowering permutes a keyword-written call into this order (an omitted
+# optional is dropped or filled with its documented default, per the entry).
+# The order is a fact about the STANDARD, so it is stated once here — a second
+# spelling in lowering would let the two drift.
+#
+# An entry is ``(names, fillers)``: *names* is the dummy list in order, and
+# *fillers* maps a slot index to the C++ spelling of the value its absence
+# means when a later slot IS written (``None`` means "drop the argument").
+KEYWORD_DUMMY_ORDER: Dict[str, Tuple[Tuple[str, ...],
+                                  Dict[int, Optional[str]]]] = {
+    # F2018 16.9.123 / 16.9.135 — the runtime declares all five positions.
+    "MAXLOC":  (("array", "dim", "mask", "kind", "back"),
+                {1: None, 2: "f2c_l4{true}", 3: None, 4: "f2c_l4{false}"}),
+    "MINLOC":  (("array", "dim", "mask", "kind", "back"),
+                {1: None, 2: "f2c_l4{true}", 3: None, 4: "f2c_l4{false}"}),
+    # F2018 16.9.76 — FINDLOC(ARRAY, VALUE [, DIM [, MASK [, KIND]]] [, BACK]).
+    # Same shape as MAXLOC's list plus VALUE, which is never omitted.
+    "FINDLOC": (("array", "value", "dim", "mask", "kind", "back"),
+                {2: None, 3: "f2c_l4{true}", 4: None, 5: "f2c_l4{false}"}),
+    # F2018 16.9.50 / 16.9.71 — CSHIFT(A, SHIFT [, DIM]) and
+    # EOSHIFT(A, SHIFT [, BOUNDARY] [, DIM]).  An omitted BOUNDARY is the
+    # element type's default and the runtime's own no-boundary overload states
+    # it, so the slot is DROPPED rather than guessed here; an omitted DIM is
+    # the standard's 1.
+    "CSHIFT":  (("array", "shift", "dim"), {2: "1"}),
+    "EOSHIFT": (("array", "shift", "boundary", "dim"), {2: None, 3: "1"}),
+    # F2018 16.9.170 — SELECTED_REAL_KIND([P, R, RADIX]).  Every dummy has a
+    # VALUE default (0, 0 and 2), and a positional C++ call cannot skip a
+    # leading one: without the fill, ``selected_real_kind(radix=2)`` bound
+    # the written actual to P and answered the query for a 2-digit precision
+    # (measured: gap_dg_selected_real_kind_2).
+    "SELECTED_REAL_KIND": (("p", "r", "radix"), {0: "0", 1: "0", 2: "2"}),
+}
+
 # name -> result RANK rule, for the result of an ARRAY TRANSFORM (the
 # element type is the FIRST argument's, unwrapped).  The rule is one of:
 #   ``int``          the standard fixes the result rank: PACK's result is
@@ -112,7 +157,174 @@ ARRAY_TRANSFORM_INTRINSICS = {
     "EOSHIFT":   ("arg", 0),
     "UNPACK":    ("arg", 1),   # the result has the MASK's shape
     "TRANSPOSE": 2,
+    # MATMUL's rank is a rule of its two ARGUMENTS' ranks (F2018 16.9.127):
+    # MATRIX x MATRIX is rank two, one VECTOR operand is rank one, and
+    # VECTOR x VECTOR is a SCALAR.  The rule kind is named rather than
+    # encoded as an argument index because no single argument decides it.
+    "MATMUL":   ("matmul", 0),
 }
+
+# name -> the position of the MOLD argument, for the transforms whose result
+# type comes from MOLD rather than from SOURCE.  A separate table because the
+# element rule is different, not merely another rank rule: TRANSFER's result
+# has MOLD's type and type parameters (F2018 16.9.209), and it is a rank-one
+# ARRAY exactly when the optional SIZE is written (SIZE elements), a SCALAR
+# otherwise.  Both facts are stated by the call alone.
+MOLD_TYPED_TRANSFORM_INTRINSICS = {
+    "TRANSFER": 1,
+}
+
+# name -> the DUMMY names of the array transforms, in the standard's order.
+# A reference may spell its actuals by KEYWORD (``eoshift(a, shift, dim=d)``),
+# and those actuals bind by NAME (F2018 15.5.2.4) while the rule tables above
+# identify an argument by POSITION.  This is the association the type
+# resolver needs to read the tables correctly: without it a keyword call
+# stays untyped, and an untyped array actual made a section assignment fall
+# back to a per-ELEMENT loop that then called the transform on one element
+# (measured: gap_dg_eoshift_3, ``eoshift(float&, i4&, i4&)``).
+ARRAY_TRANSFORM_DUMMY_NAMES = {
+    "RESHAPE":   ("SOURCE", "SHAPE", "PAD", "ORDER"),
+    "PACK":      ("ARRAY", "MASK", "VECTOR"),
+    "CSHIFT":    ("ARRAY", "SHIFT", "DIM"),
+    "EOSHIFT":   ("ARRAY", "SHIFT", "BOUNDARY", "DIM"),
+    "UNPACK":    ("VECTOR", "MASK", "FIELD"),
+    "TRANSPOSE": ("MATRIX",),
+    "MATMUL":    ("MATRIX_A", "MATRIX_B"),
+    "TRANSFER":  ("SOURCE", "MOLD", "SIZE"),
+}
+
+
+# A second family of array-valued inquiries: their element type is DEFAULT
+# INTEGER (a KIND selector fixes another width, which is part of the identity
+# a matcher compares, so such a call stays untyped), and their RANK is a rule
+# of the standard (F2018 16.9.109 / 16.9.168 / 16.9.196 / 16.9.123):
+#
+#   ``("always", 1)``      the result is rank one whatever the arguments —
+#                          SHAPE(SOURCE), whose extent is RANK(SOURCE).
+#   ``("dim", 1)``         DIM present -> the result is a SCALAR; DIM absent
+#                          -> rank one over the operand's dimensions —
+#                          LBOUND/UBOUND.
+#   ``("dim_reduce", 1)``  DIM present -> the DIM reduction (rank
+#                          RANK(ARRAY)-1, a SCALAR for a rank-one operand);
+#                          DIM absent -> rank one, the SUBSCRIPT vector —
+#                          MAXLOC/MINLOC.
+#
+# RANK(ARRAY) itself is the operand's, which the typed HIR answers; a scalar
+# operand (LBOUND of a scalar is an extension) is not modelled and stays
+# untyped rather than guessed.
+ARRAY_INQUIRY_ARRAY_INTRINSICS = {
+    "SHAPE":   ("always", 1),
+    "LBOUND":  ("dim", 1),
+    "UBOUND":  ("dim", 1),
+    "MAXLOC":  ("dim_reduce", 1),
+    "MINLOC":  ("dim_reduce", 1),
+    "FINDLOC": ("dim_reduce", 1),
+}
+
+# The LENGTH of such an inquiry's result, for the ones the standard states as
+# a function of the ARGUMENT — needed by a caller that asks a result's EXTENT
+# rather than its rank (RESHAPE's result rank is SIZE(SHAPE), so
+# ``RESHAPE(SOURCE, SHAPE(ARRAY))`` has result rank RANK(ARRAY): F2018
+# 16.9.163 / 16.9.193).  Rule: ``("arg_rank", i)`` — RANK(argument i).
+ARRAY_INQUIRY_RESULT_LENGTH = {
+    "SHAPE": ("arg_rank", 0),
+}
+
+# ── Intrinsics whose LAST optional positional argument is KIND ────
+# name -> the number of VALUE operands it takes; anything after that in the
+# written call is the KIND selector (F2018 16.9's argument lists: AINT(A[,
+# KIND]), ANINT, NINT, FLOOR, CEILING, ICHAR/IACHAR/CHAR/ACHAR(I[, KIND]),
+# LEN(C[, KIND]), LOGICAL(L[, KIND]), MASKL/MASKR(I[, KIND]), POPCNT/
+# POPPAR/LEADZ/TRAILZ(I[, KIND]), CMPLX(X[, Y[, KIND]])).
+#
+# The selector is an OPERAND TO DROP, never a value: the helper's result type
+# already carries that width.  Passing it through emitted calls that do not
+# compile at all — ``f2c::anint(double&, f2c_i4&)`` against the one-argument
+# scalar helper (gap_dg_anint_1) — and, since a selector is usually a
+# PARAMETER, named a constant with no storage.  Lowering reads this table;
+# the conversions (INT/REAL/DBLE) keep their own width-resolving path.
+KIND_SELECTOR_VALUE_ARITY = {
+    "AINT": 1, "ANINT": 1, "NINT": 1, "FLOOR": 1, "CEILING": 1,
+    "ICHAR": 1, "IACHAR": 1, "CHAR": 1, "ACHAR": 1,
+    "LEN": 1, "LEN_TRIM": 1, "LOGICAL": 1,
+    "MASKL": 1, "MASKR": 1,
+    "POPCNT": 1, "POPPAR": 1, "LEADZ": 1, "TRAILZ": 1,
+    "CMPLX": 2,
+    # SHAPE(SOURCE[, KIND]) / LBOUND(ARRAY[, DIM[, KIND]]) /
+    # UBOUND(ARRAY[, DIM[, KIND]]) — the selector is the argument after the
+    # VALUE operands, and the result's width follows it.
+    "SHAPE": 1, "LBOUND": 2, "UBOUND": 2, "STORAGE_SIZE": 1,
+    # INDEX(STRING, SUBSTRING [, BACK [, KIND]]) — F2018 16.9.118.  BACK is
+    # an elemental VALUE operand, not a selector, so it is counted; only the
+    # fourth argument is the KIND.  Without the entry a ``kind=`` call
+    # passed the selector through as an operand (measured: gap_dg_index_5,
+    # ``index<f2c_i4>(s, sub, back, 4)``).
+    "INDEX": 3,
+    # The same shape for the rest of the CHARACTER/array inquiries whose
+    # argument list ends in an optional KIND (F2018 16.9.53 COUNT,
+    # 16.9.167 SCAN, 16.9.189 SIZE, 16.9.196 VERIFY):
+    #   SCAN(STRING, SET [, BACK [, KIND]])      3 value operands
+    #   VERIFY(STRING, SET [, BACK [, KIND]])    3
+    #   COUNT(MASK [, DIM [, KIND]])             2
+    #   SIZE(ARRAY [, DIM [, KIND]])             2
+    # Without the entries a POSITIONAL selector crossed as an operand and the
+    # runtime helper got an extra argument it does not declare (measured:
+    # gap_dg_intrinsics_kind_argument_1's ``scan(t, s, .true., k)`` →
+    # ``f2c::scan(t, s, true, k)``; gap_dg_scan_3 / gap_dg_verify_3 pass an
+    # array set the SCAN template cannot take while the selector is present).
+    "SCAN": 3, "VERIFY": 3, "COUNT": 2, "SIZE": 2,
+}
+
+# ── Conversions whose BOZ actual is the RESULT's bit pattern ─────────
+# A BOZ literal constant has no type (F2018 7.4.6): it is a bit string, and
+# the construct that consumes it says what the bits mean.  As the actual of
+# one of these conversions the standard defines the result as "the value of
+# the bit string interpreted as a value of the result type" (F2018 16.9.45
+# CMPLX, 16.9.72 DBLE, 16.9.163 REAL) — the bit pattern itself, never the
+# integer's arithmetic value.
+#
+# The value is the number of dummies that precede the optional KIND selector,
+# so the result's width is read from the same position the selector occupies.
+BOZ_CONVERSION_VALUE_ARITY = {
+    "REAL": 1, "FLOAT": 1, "SNGL": 1, "DBLE": 1, "CMPLX": 2,
+}
+
+#: Conversions whose result width is FIXED by the intrinsic rather than by a
+#: KIND selector (F2018 16.9.72: DBLE's result is DOUBLE PRECISION, 8 bytes in
+#: every configuration).  A name absent here takes its width from the selector
+#: or, when none is written, from the file's default REAL width.
+BOZ_FIXED_RESULT_WIDTH = {"DBLE": 8}
+
+# ── Conversions whose KIND selector names the CAST TARGET ────────────
+# ``INT(x, KIND)`` / ``REAL(x, KIND)``: the selector is a TYPE, not a second
+# operand — ``static_cast<f2c_i4>(x, 4)`` is a C++ comma expression that
+# yields 4.  Every consumer that renders one of these calls must therefore
+# drop the selector and retype the cast, and they read this set so one list
+# covers the lowering, the constant fold and any later reader.
+CAST_KIND_INTRINSICS = frozenset({"INT", "IFIX", "IDINT", "REAL", "FLOAT"})
+
+# ── Inquiry intrinsics whose KIND selector picks the INTEGER width ─────
+# F2018 fixes each result as "of type integer ... of the kind KIND": the
+# width is a RESULT fact, not an argument's, so the runtime helper must be
+# spelled at that width.  The table entries of these names carry the
+# ``{w}`` placeholder the file's default width otherwise fills; a resolved
+# KIND selector overrides it.  The kind's VALUE is the byte width (the
+# convention ``int_cast_type_name`` already uses for INT/REAL), and only the
+# widths this transpiler has a type for are accepted — anything else keeps
+# the default spelling rather than naming a type that does not exist.
+#
+# The names are NOT ``AINT``/``ANINT`` (their result is REAL of a REAL kind)
+# nor ``CHAR``/``ACHAR`` (a one-character CHARACTER).
+INTEGER_KIND_RESULT_INTRINSICS = frozenset({
+    "ICHAR", "IACHAR", "LEN", "LEN_TRIM", "LNBLNK",
+    "INDEX", "SCAN", "VERIFY",
+    "MASKL", "MASKR", "POPCNT", "POPPAR", "LEADZ", "TRAILZ",
+    "NINT", "FLOOR", "CEILING", "EXPONENT",
+    # The INQUIRIES whose result is an INTEGER (SIZE/COUNT scalar;
+    # SHAPE/LBOUND/UBOUND array).  Their KIND selector fixes the result's
+    # width exactly as the conversions' does (F2018 16.9.109/189/196).
+    "SIZE", "COUNT", "SHAPE", "LBOUND", "UBOUND",
+})
 
 # ── Elemental intrinsics: array-argument semantics ───────────────
 # Fortran elemental intrinsics apply element-wise to array arguments.
@@ -154,6 +366,7 @@ INTEGER_RETURNING_INTRINSICS = frozenset({
     "MINEXPONENT", "MAXEXPONENT",
     "LEN", "LEN_TRIM", "ICHAR", "IACHAR", "INDEX", "SCAN", "VERIFY",
     "KIND", "SIZE", "COUNT", "LBOUND", "UBOUND", "SHAPE", "STORAGE_SIZE",
+    "RANK",
     "INT", "NINT", "FLOOR", "CEILING", "AINT", "ANINT",
     "BIT_SIZE", "EXPONENT", "SELECTED_INT_KIND", "SELECTED_REAL_KIND",
     "SELECTED_CHAR_KIND",
@@ -269,6 +482,51 @@ ELEMENTAL_ARRAY_IMPLIED_DO = frozenset({
     "BESSEL_Y0", "BESSEL_Y1", "BESSEL_YN",
     # Their F77 vendor spellings (see the table entry) are the same elementals.
     "BESJ0", "BESJ1", "BESJN", "BESY0", "BESY1", "BESYN",
+    # The rounding / error-function elementals (F2018 16.9.17 INT-family,
+    # 16.9.71 ERF): each is elemental by the standard and each maps to a
+    # SCALAR helper (``std::trunc`` / ``std::erf`` / ``f2c::anint``), so an
+    # ARRAY argument must apply that helper per element through the generator
+    # — the same rule ISHFTC/BESSEL_* above already state.  Measured:
+    # ``AINT(b)`` over a rank-2 array emitted ``std::trunc(f2c::array&)`` and
+    # ``ERF(ra)``/``ERFC(ra)`` emitted ``std::erf(f2c::array&)``, none of
+    # which has a candidate (gap_dg_PR19754_2, gap_dg_anint_1, gap_dg_erf).
+    #
+    # INT is the same family and the same shape: its table entry is a
+    # ``static_cast``, which has no array form at all, so ``INT(array)``
+    # emitted ``static_cast<f2c_i4>(arr&)`` (measured on
+    # gap_dg_host_assoc_function_7's ``S_REAL_SUM_2(INT(RDA))``).
+    "INT", "AINT", "ANINT", "NINT", "FLOOR", "CEILING", "ERF", "ERFC",
+    # LEN_TRIM / ADJUSTL / ADJUSTR are ELEMENTAL CHARACTER functions
+    # (F2018 16.9.108): over an ARRAY argument each element is answered on its
+    # own, which the runtime's scalar overloads already do.  Without the
+    # element-wise expansion the names went to the flat table and emitted
+    # ``len_trim<f2c_i4>(f2c::array<fstring<N>>&)`` / ``adjustl(arr)`` — no
+    # candidate for either (measured: gap_dg_len_trim,
+    # gap_dg_deferred_character_23, gap_dg_adjustl_1).
+    "LEN_TRIM", "ADJUSTL", "ADJUSTR",
+    # AIMAG is elemental (F2018 16.9.15) and its runtime helper takes a
+    # COMPLEX scalar only, so an ARRAY argument elementizes through the
+    # generator (measured: gap_dg_intrinsic_pack_1,
+    # ``aimag(f2c::array<f2c_c8>&)`` had no candidate).
+    "AIMAG",
+    # CMPLX/DCMPLX are ELEMENTAL (F2018 16.9.45) and their runtime
+    # constructors take scalars only, so an array argument elementizes
+    # through the generator (measured: gap_dg_inline_matmul_19's
+    # ``CMPLX(a, b)`` over two rank-2 arrays had no candidate).
+    "CMPLX", "DCMPLX", "COMPLEX",
+    # INDEX's BACK argument is elemental in the same way: F2018 16.9.118
+    # makes INDEX elemental on BACK, so ``index(s, sub, back=mask_array)`` is
+    # legal and yields an integer ARRAY.  Its runtime overload set names
+    # scalars only, so the array form elementizes (measured: gap_dg_index's
+    # ``INDEX('DEFDEF','DEF',GDA1)`` and gap_dg_index_3).
+    "INDEX",
+    # SCAN / VERIFY are elemental CHARACTER functions with the same argument
+    # shape INDEX has (STRING, SET [, BACK]) and the same defect: their
+    # runtime overload set names SCALAR operands only, so an ARRAY STRING
+    # emitted ``f2c::scan(f2c::array<fstring<10>>&, ...)`` — no candidate
+    # (measured: gap_dg_scan_3, gap_dg_verify_3).  Elementizing is the
+    # standard's own answer (F2018 16.9.167 / 16.9.189).
+    "SCAN", "VERIFY",
 })
 
 # Union of both groups: the element-wise scalarization recursion inside the
@@ -352,6 +610,17 @@ FORTRAN_INTRINSIC_TO_C = {
     "INT":    "static_cast<f2c_i{w}>",
     "IFIX":   "static_cast<f2c_i{w}>",
     "IDINT":  "static_cast<f2c_i{w}>",
+    # The WIDTH-SPECIFIC conversion spellings gfortran accepts as extensions
+    # (``-std=gnu``: INT2/INT4/INT8; gcc-15's gfortran.dg/int_conv_1.f90 uses
+    # them).  Each names ONE conversion with a FIXED result kind, exactly like
+    # IFIX/IDINT above, so the target width is the entry's own and never the
+    # file's default.  Absent here the reference was classified as an unknown
+    # EXTERNAL procedure and emitted ``F2C_ABI_PROC(int8)(...)`` — a symbol no
+    # translation unit defines.
+    "INT1":   "static_cast<f2c_i1>",
+    "INT2":   "static_cast<f2c_i2>",
+    "INT4":   "static_cast<f2c_i4>",
+    "INT8":   "static_cast<f2c_i8>",
     "REAL":   "f2c::real",
     "FLOAT":  "static_cast<f2c_r{w}>",
     "DBLE":   "f2c::dble",
@@ -425,9 +694,17 @@ FORTRAN_INTRINSIC_TO_C = {
     "IOR": "f2c::bit_ior<f2c_i{w}>",
     "IEOR": "f2c::bit_ieor<f2c_i{w}>",
     "TRANSFER":    "f2c::transfer",
-    "BTEST": "f2c::btest<f2c_i{w}>",
-    "IBCLR": "f2c::ibclr<f2c_i{w}>",
-    "IBSET": "f2c::ibset<f2c_i{w}>",
+    # BTEST/IBCLR/IBSET result kind is I's own kind (F2018 16.9.40 /
+    # 16.9.79 / 16.9.81), the same rule ISHFTC below is emitted bare for.
+    # Naming the FILE's default width here narrowed an explicitly kinded I:
+    # ``IBSET(0_8, 63)`` under i4 became ``ibset<f2c_i4>(f2c_i8(0), 63)``,
+    # i.e. a 32-bit shift by 63 that answers 0 where gfortran sets bit 63
+    # (gap_dg_pr117820).  Bare, the runtime's overload set deduces the width
+    # from the value operand; the mixed-width count overloads in common.h
+    # keep ``IBSET(x, 1)`` working.
+    "BTEST": "f2c::btest",
+    "IBCLR": "f2c::ibclr",
+    "IBSET": "f2c::ibset",
     # ISHFT operates at the KIND of its first argument — the default INTEGER,
     # 8 bytes under -i8.  Emitting it bare made both operands `int`, so
     # ISHFT(1, 31) shifted a 32-bit SIGNED value to -2147483648 where Fortran
@@ -459,6 +736,8 @@ FORTRAN_INTRINSIC_TO_C = {
     "MAXVAL":      "f2c::maxval",
     "MINVAL":      "f2c::minval",
     "MAXLOC": "f2c::maxloc<f2c_i{w}>",
+    # FINDLOC (F2018 16.9.76) — the same result kind convention as MAXLOC's.
+    "FINDLOC": "f2c::findloc<f2c_i{w}>",
     "MINLOC": "f2c::minloc<f2c_i{w}>",
     "EXIT":        "std::exit",
     "SIZE": "f2c::size<f2c_i{w}>",
@@ -522,6 +801,8 @@ FORTRAN_INTRINSIC_TO_C = {
     "TAND":        "f2c::tand",
     "ASSOCIATED":  "f2c::associated",
     "ALLOCATED":   "f2c::allocated",
+    "SAME_TYPE_AS": "f2c::same_type_as",
+    "EXTENDS_TYPE_OF": "f2c::extends_type_of",
     # ── ISO_C_BINDING C-pointer procedures (USE, INTRINSIC :: ISO_C_BINDING) ──
     # C_LOC/C_ASSOCIATED are PROCEDURE entities of an INTRINSIC module, so a
     # unit that USEs them has no definition in the conversion set and no
@@ -691,6 +972,11 @@ FORTRAN_INTRINSIC_TO_C = {
     "LLT":    "f2c::llt",
     "SNGL":   "f2c::sngl",
     "SIZEOF": "f2c::size_of",
+    # STORAGE_SIZE(A[,KIND]) — F2018 16.9.191: the number of BITS of storage
+    # used by ONE element of A.  It had no entry at all, so the call fell
+    # through to an external reference and did not link (measured:
+    # gap_dg_shape_6, ``undefined reference to storage_size_``).
+    "STORAGE_SIZE": "f2c::storage_size",
     "HUGE":   "f2c::huge",
     "TINY":   "f2c::tiny",
     "EPSILON": "f2c::epsilon",
@@ -703,7 +989,10 @@ FORTRAN_INTRINSIC_TO_C = {
     "RANGE":       "f2c::model_range",
     "MINEXPONENT": "f2c::model_minexponent",
     "MAXEXPONENT": "f2c::model_maxexponent",
-    "SHAPE":  "f2c::shape",
+    # SHAPE(ARRAY[,KIND]): the result's element width follows the selector
+    # (F2018 16.9.189), so the runtime's result TYPE is the caller's choice
+    # exactly as LBOUND/UBOUND's is.
+    "SHAPE":  "f2c::shape<f2c_i{w}>",
     "PRESENT": "present_",
     # ── IEEE_ARITHMETIC intrinsic-module procedures (USE, INTRINSIC :: ...) ──
     "IEEE_VALUE":  "f2c::ieee_value",
@@ -794,6 +1083,14 @@ FORTRAN_INTRINSIC_TO_C = {
     "RAN":     "f2c::rand",
     "KIND":    "f2c::kind",
     "SELECTED_INT_KIND": "f2c::selected_int_kind",
+    # SELECTED_REAL_KIND([P,R,RADIX]) / SELECTED_CHAR_KIND(NAME) — F2018
+    # 16.9.170 / 16.9.166.  Their KEYS are named arguments, and the
+    # keyword→dummy order is the same association authority every other
+    # intrinsic uses.  Absent here the reference was an unknown EXTERNAL
+    # procedure and the call site emitted ``F2C_ABI_PROC(selected_real_kind)``
+    # — a symbol nothing defines.
+    "SELECTED_REAL_KIND": "f2c::selected_real_kind",
+    "SELECTED_CHAR_KIND": "f2c::selected_char_kind",
     # ── I/O runtime functions ──
     "OPEN":       "f2c::open",
     "CLOSE":      "f2c::close",
@@ -812,6 +1109,17 @@ FORTRAN_INTRINSIC_TO_C = {
     "GET_ENVIRONMENT_VARIABLE": "f2c::get_environment_variable",
     "GET_COMMAND_ARGUMENT": "f2c::get_command_argument",
     "RANDOM_NUMBER": "f2c::random_number",
+    # RANDOM_INIT(REPEATABLE, IMAGE_DISTINCT) — F2018 16.9.156.  Both dummies
+    # are default LOGICAL scalars, so the runtime takes them as values like
+    # every other intrinsic SUBROUTINE entry point here.  Absent from this
+    # table the reference was an unknown EXTERNAL procedure and the call site
+    # emitted ``F2C_ABI_PROC(random_init)`` — a symbol nothing defines
+    # (gap_dg_random_init_2).
+    "RANDOM_INIT": "f2c::random_init",
+    # C_FUNLOC(PROC) — F2018 18.2.3.5: the C address of a procedure.  A
+    # procedure has no data storage, so ``C_LOC``'s data-object overloads
+    # are not candidates for it; the runtime owns the entry point.
+    "C_FUNLOC": "f2c::c_funloc",
     "DATE_AND_TIME": "f2c::date_and_time",
     "ITIME":       "f2c::itime",
     "IDATE":       "f2c::idate",
@@ -846,6 +1154,12 @@ FORTRAN_INTRINSIC_TO_C = {
     "FORTRAN_FLUSH": "f2c::flush",
     "SCAN":        "f2c::scan",
     "VERIFY":      "f2c::verify",
+    # MAX/MIN with an ABSENT OPTIONAL argument (F2018 16.9.135/.168: such an
+    # argument is ignored).  A distinct entry, not a variant of the type-
+    # directed MAX/MIN spellings: the operand list itself changes shape — each
+    # operand crosses as a (present, value) pair.
+    "MAX_OPTIONAL": "f2c::max_optional",
+    "MIN_OPTIONAL": "f2c::min_optional",
     "IDO":         "f2c::ido",
     "IDO_REF":     "f2c::ido_ref",
     # An implied-DO used as an array VALUE (an array-valued actual argument,
@@ -860,6 +1174,12 @@ FORTRAN_INTRINSIC_TO_C = {
     # list.  Registered beside the two entries above for the same reason —
     # lowering never spells a runtime name.
     "AC_VALUES":   "f2c::ac_values",
+    # The same list with a STATED type-spec's run-time CHARACTER length
+    # (``[character(len=ii) :: cten, ctwenty]``, F2018 R770 + 7.4.4.2): the
+    # declared length is an INPUT — every ac-value is converted to it — not
+    # the maximum the ac-values happen to have.  Registered beside AC_VALUES
+    # for the same reason: lowering never spells a runtime name.
+    "AC_VALUES_LEN": "f2c::ac_values_len",
     # A whole-array PART REFERENCE (``a%c`` where ``a`` is an array of
     # derived type, F2018 9.7.2) denotes an ARRAY of the component; the
     # runtime helper that view is built with.  Registered here beside the
@@ -867,14 +1187,65 @@ FORTRAN_INTRINSIC_TO_C = {
     # name (see part_ref.h for the two halves of the Fortran meaning it
     # carries — a value on the right, a section of the base on the left).
     "PART_REF":    "f2c::part_ref",
+    # The runtime's non-owning POINTER-array wrappers (a POINTER dummy bound
+    # to an array actual, and the section binder of a pointer assignment).
+    "PTR_ARRAY_VIEW": "f2c::ptr_array_view",
+    "PTR_ARRAY_BIND_SECTION": "f2c::ptr_array_bind_section",
+    # The same association where the target is the WHOLE array (``p => a``
+    # spelled ``p => a(:,:)``): the section denotes every element, its
+    # storage IS the array's, and a section's lower bounds are 1 (F2018
+    # 9.7.1.1).
+    "PTR_ARRAY_BIND_WHOLE": "f2c::ptr_array_bind_whole",
     "VECTOR_SUBSCRIPT": "f2c::vector_subscript",
+    "VECTOR_SUBSCRIPT_REF": "f2c::vector_subscript_ref",
+    "VECTOR_SUBSCRIPT_AT": "f2c::vector_subscript_at",
     "RAW_ARRAY_SLICE": "f2c::raw_array_slice",
     "RAW_ARRAY_SLICE_WRITE": "f2c::raw_array_slice_write",
+    # A substring of a CHARACTER VALUE rather than of a designator
+    # (``'abcdef'(i:i)``, ``(a//b)(1:3)``, ``f(x)(2:)`` — F2018 9.4.2).  The
+    # result is a new CHARACTER value, so the lowering emits these helpers
+    # beside the section machinery they mirror; registered here for the same
+    # reason as the two above: lowering never spells a runtime name.
+    # Space-padded CHARACTER comparison (F2018 10.1.5.2.1).  A substring and
+    # an intrinsic result are both VALUES, and std::string's operators do not
+    # pad the shorter one, so lowering emits these instead (measured:
+    # gap_dg_associate_27's `c(1)(:n) .ne. trim(x%text(1))`).
+    "STR_EQ": "f2c::str_eq",
+    "STR_NE": "f2c::str_ne",
+    "STR_LT": "f2c::str_lt",
+    "STR_LE": "f2c::str_le",
+    "STR_GT": "f2c::str_gt",
+    "STR_GE": "f2c::str_ge",
+    "SUBSTRING_VALUE": "f2c::substring_value",
+    "SUBSTRING_FROM_VALUE": "f2c::substring_from_value",
+    "CHAR_VALUE": "f2c::char_value",
+    # A substring designator whose base is an ARRAY SECTION (F2018 R918 /
+    # 9.4.2): the range applies to every selected element, so the result is
+    # an array.  Registered here beside the value-substring helpers it
+    # mirrors for the same reason: lowering never spells a runtime name.
+    "ELEM_SUBSTR": "f2c::elem_substr",
+    "ELEM_SUBSTR_FROM": "f2c::elem_substr_from",
+    "ELEM_SUBSTR_RANKED": "f2c::elem_substr_ranked",
+    "ELEM_SUBSTR_FROM_RANKED": "f2c::elem_substr_from_ranked",
+    "ELEM_SUBSTR_WRITE": "f2c::elem_substr_write",
+    "ELEM_SUBSTR_WRITE_FLAT": "f2c::elem_substr_write_flat",
+    "ELEM_SUBSTR_VIEW": "f2c::elem_substr_view",
     # ── I/O helper names (used by emitter, not direct intrinsic mapping) ──
     "_WRITE_NAMELIST": "f2c::write_namelist",
     "_READ_NAMELIST":  "f2c::read_namelist",
+    # A NAMELIST group transferred through an INTERNAL file (F2018 12.6.2.2):
+    # the same group text the external form writes, but the RECORD(s) land in
+    # a CHARACTER variable — one record for a scalar, one per element for a
+    # CHARACTER array — so the builder needs the target, not a unit number.
+    "_WRITE_NAMELIST_INTERNAL": "f2c::write_namelist_internal",
+    "_READ_NAMELIST_INTERNAL":  "f2c::read_namelist_internal",
     "_SPRINTF":        "f2c::sprintf",
     "_SSCANF":        "f2c::sscanf",
+    # An internal file that is a CHARACTER ARRAY: its records are its
+    # elements (F2018 12.6.2.2), so the formatted record stream is spread
+    # across them instead of being written into one object.
+    "_SPRINTF_ARRAY":  "f2c::sprintf_array",
+    "_SSCANF_ARRAY":   "f2c::sscanf_array",
     "_INQUIRE_FILE":   "f2c::inquire_file",
     "_INQUIRE":        "f2c::inquire",
     # PROGRAM entry helper: the weak `main` forwarding to MAIN__ stages
@@ -902,10 +1273,17 @@ FORTRAN_INTRINSIC_TO_C = {
 TYPE_DIRECTED_INTRINSICS = {
     "MAX": {"int": "f2c::max_int",
             "f2c_r4": "f2c::max_real", "f2c_r8": "f2c::max_double",
-            "f2c_r16": "f2c::max_double"},
+            "f2c_r16": "f2c::max_double",
+            # CHARACTER: the operands' common length, chosen by the collating
+            # sequence (F2018 10.1.5.2.1).  The numeric helpers take doubles
+            # and a CHARACTER has no such conversion — measured before this
+            # entry: ``MAX("a", "b")`` emitted ``f2c::max_double("a","b")``
+            # (gap_dg_intrinsic_9).
+            "char": "f2c::max_str"},
     "MIN": {"int": "f2c::min_int",
             "f2c_r4": "f2c::min_real", "f2c_r8": "f2c::min_double",
-            "f2c_r16": "f2c::min_double"},
+            "f2c_r16": "f2c::min_double",
+            "char": "f2c::min_str"},
     # SQRT is generic (F2018 16.9.185): the result kind is the ARGUMENT's,
     # and a COMPLEX argument takes the complex square root.  The flat table
     # maps SQRT to `std::sqrt`, which is only correct for a REAL — `f2c_c8`
@@ -961,6 +1339,28 @@ TYPE_DIRECTED_INTRINSICS = {
 # tests/unit/test_nested_integer_reduction_keeps_kind.py.
 REDUCTION_TYPE_INTRINSICS = frozenset({"MAX", "MIN"})
 
+# The element-wise numeric generics whose result type and kind are those of
+# their VALUE operand (F2018 16.9) — the same family the dispatch table's
+# HYPOT entry records in prose.  Folding ``_promote`` over all arguments is
+# the standard's rule for every member: each one's other arguments are an
+# ORDER or a count of DEFAULT integer kind, which never dominates a REAL or
+# COMPLEX value.  Kept apart from ``REDUCTION_TYPE_INTRINSICS`` for the
+# reason stated there (the two rules are different statements), but the
+# consumer is the same: a reference written as another call's ACTUAL needs a
+# type before a generic interface can select a specific.
+OPERAND_TYPE_INTRINSICS = frozenset({
+    "HYPOT", "ACOSH", "ASINH", "ATANH", "LOG_GAMMA", "ERFC_SCALED",
+    "SCALE", "FRACTION", "SET_EXPONENT",
+    "BESSEL_J0", "BESSEL_J1", "BESSEL_JN", "BESSEL_Y0", "BESSEL_Y1",
+    "BESSEL_YN",
+    # The element-wise math generics (F2018 16.9): each result is the value
+    # operand's type and kind.  ATAN2's two operands are required to have the
+    # same type, so folding ``_promote`` over them is the standard's answer
+    # rather than a choice between them.
+    "SQRT", "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "ATAN2",
+    "SINH", "COSH", "TANH", "EXP", "LOG", "LOG10",
+})
+
 # Type-CONVERSION intrinsics whose result type is fixed by the call's KIND
 # selector: ``INT(x[,kind])`` is an integer of that kind and ``REAL(x[,kind])``
 # a real of that kind (F2018 16.9.100 / 16.9.161).  Unlike the reductions
@@ -980,6 +1380,9 @@ TYPE_CONVERSION_INTRINSICS = {
     "INT": "INTEGER",
     "REAL": "REAL",
     "DBLE": "REAL",
+    # CMPLX(x[, y[, kind]]) — F2018 16.9.45: a COMPLEX result whose kind is
+    # the selector's, or (with none written) the arguments'.
+    "CMPLX": "COMPLEX",
 }
 
 # The C++ component widths the lowering's conversion cast needs to name.
@@ -987,6 +1390,27 @@ TYPE_CONVERSION_INTRINSICS = {
 # the component width (COMPLEX*16 = f2c_c16 = two 8-byte reals) — so the map
 # is spelled out here rather than derived by halving the rendered name.
 _COMPLEX_COMPONENT_WIDTH = {"f2c_c8": 4, "f2c_c16": 8, "f2c_c32": 16}
+
+# The COMPLEX-PART designators (F2018 R917 ``%RE`` / ``%IM``) and the C++
+# struct FIELDS the runtime COMPLEX types store those parts in
+# (``runtime/common.h``: ``struct f2c_c8 { f2c_r4 r, i; }``).  A Fortran
+# complex has no ``re``/``im`` member of its own — the designator is a
+# LANGUAGE spelling of a component the runtime names differently, so the
+# mapping is stated once here, where the complex type's layout is already
+# described, rather than in each consumer.
+COMPLEX_PART_FIELDS = {"re": "r", "im": "i"}
+
+
+def complex_part_type(complex_name: str) -> Optional[tuple]:
+    """``(cpp_type_name, width)`` of a COMPLEX-part designator's result.
+
+    ``%RE`` / ``%IM`` of a COMPLEX are its components, so the result is a REAL
+    of the COMPLEX's kind (F2018 6.2.6): the same width
+    ``_COMPLEX_COMPONENT_WIDTH`` records, named as the runtime's REAL type.
+    ``None`` for a type that is not a runtime COMPLEX.
+    """
+    w = _COMPLEX_COMPONENT_WIDTH.get(complex_name)
+    return None if w is None else (f"f2c_r{w}", w)
 
 
 def complex_type_name(component_width: int) -> str:
@@ -1088,6 +1512,14 @@ def type_key_of_cpp_type(cpp_type: Any) -> str | None:
     _t = cpp_type
     if isinstance(_t, CppArrayType):
         _t = _t.element_type
+    from src.cpp_ir.cpp_types import CppStringType
+    if isinstance(_t, CppStringType):
+        # CHARACTER is generic too (F2018 16.9.135/16.9.168: MAX/MIN are
+        # generic over their arguments' type), and it ranks above the numeric
+        # classes for the same reason COMPLEX does — a call cannot mix them in
+        # a conforming program, and a caller that reaches this key must get
+        # the character helper rather than a numeric one.
+        return "char"
     if not isinstance(_t, CppFundamentalType):
         return None
     if is_complex_cpp_type(_t):
@@ -1112,7 +1544,7 @@ def type_key_of_cpp_type(cpp_type: Any) -> str | None:
 # classes pick different helpers (`f2c::csqrt` vs `std::sqrt`).  Within one
 # class the wider kind wins.  A class absent from this map is not a numeric
 # operand and contributes no key.
-_NUMERIC_CLASS_RANK = {"int": 1, "real": 2, "complex": 3}
+_NUMERIC_CLASS_RANK = {"int": 1, "real": 2, "complex": 3, "char": 4}
 
 
 def dominant_type_key(cpp_types: Any) -> str | None:
@@ -1126,7 +1558,8 @@ def dominant_type_key(cpp_types: Any) -> str | None:
     Returns ``None`` when no operand carries a usable numeric type; the caller
     reads that as "no type-directed answer, keep the flat table's".
     """
-    from src.cpp_ir.cpp_types import (CppArrayType, is_complex_cpp_type,
+    from src.cpp_ir.cpp_types import (CppArrayType, CppFundamentalType,
+                                      is_complex_cpp_type,
                                       is_float_cpp_type, is_integer_cpp_type)
     best_rank = None
     best_key = None
@@ -1142,6 +1575,8 @@ def dominant_type_key(cpp_types: Any) -> str | None:
             _cls = "real"
         elif is_integer_cpp_type(_t):
             _cls = "int"
+        elif not isinstance(_t, CppFundamentalType):
+            _cls = "char"      # CHARACTER: keyed by the table's "char"
         else:
             continue
         _rank = (_NUMERIC_CLASS_RANK[_cls], getattr(_t, "size", 0) or 0)
@@ -1168,7 +1603,13 @@ INTRINSIC_NAMES: frozenset = frozenset().union(
     {"TRIM", "LEN_TRIM", "SCAN", "VERIFY", "IDATE", "ITIME", "ETIME",
      "DATE", "TIME", "CPU_TIME", "GETENV", "KIND", "SELECTED_INT_KIND",
      "SELECTED_REAL_KIND", "SELECTED_CHAR_KIND",
-     "RANDOM_NUMBER", "DATE_AND_TIME", "GETARG", "FLUSH", "FORTRAN_FLUSH"},
+     "RANDOM_NUMBER", "DATE_AND_TIME", "GETARG", "FLUSH", "FORTRAN_FLUSH",
+     # RANK(ARRAY) has no runtime helper: the rank is a compile-time fact of
+     # the OPERAND, so lowering folds it to an integer literal.  It still
+     # belongs here, or the name is treated as an external FUNCTION and the
+     # reference is emitted as ``rank_(...)`` with no definition to link
+     # (measured: gap_dg_rank_4).
+     "RANK"},
 )
 
 
@@ -1189,6 +1630,7 @@ BUILTIN_ARG_STRATEGY = {
     "get_environment_variable": "passthrough",
     "exit":           "passthrough_zero",
     "random_number":  "passthrough",
+    "random_init":    "passthrough",
     "date_and_time":  "deref_array",
     "itime":          "addr_for_scalar",
     "idate":          "addr_for_scalar",
@@ -1201,7 +1643,10 @@ BUILTIN_ARG_STRATEGY = {
     # deref_string's ``(data, len)`` pair) passes STORAGE, which is what the
     # generic external-call path did to MOVE_ALLOC and why the emitted
     # ``move_alloc_`` call could not even have the right shape.
-    "move_alloc":     "passthrough",
+    # MOVE_ALLOC into a CLASS(*) target must record the value's DYNAMIC TYPE
+    # (the source's declared type), which the runtime cannot derive from the
+    # C++ type alone — the strategy hands the lowering the token's side.
+    "move_alloc":     "poly_move_alloc",
     # ABORT / FGETC / FPUTC / FTELL / UNLINK — the gfortran streaming-I/O and
     # process extensions.  Each argument is read or written AS WRITTEN: the
     # UNIT is an expression the fixture passes as a literal (`fgetc(10,s,st)`),
@@ -1310,11 +1755,14 @@ INTRINSIC_MODULE_CONSTANTS = {
     },
     "ISO_C_BINDING": {
         # C interop constants (F2018 18.2).  C_NULL_PTR is the C null
-        # pointer — C++ nullptr.  The module's PROCEDURE entities are not
+        # pointer — C++ nullptr; C_NULL_FUNPTR is the null PROCEDURE pointer
+        # of type C_FUNPTR, which the same ``nullptr`` denotes (both are the
+        # C++ null pointer value, and the runtime models a code address as an
+        # opaque pointer).  The module's PROCEDURE entities are not
         # constants: C_LOC/C_ASSOCIATED are registered in
-        # ``FORTRAN_INTRINSIC_TO_C`` above, and C_FUNLOC/C_SIZEOF are not
-        # handled anywhere yet.
+        # ``FORTRAN_INTRINSIC_TO_C`` above.
         "C_NULL_PTR":     "nullptr",
+        "C_NULL_FUNPTR":  "nullptr",
     },
 }
 
@@ -1371,6 +1819,9 @@ INTRINSIC_MODULE_KINDS = {
     "ISO_C_BINDING": {
         "C_SIGNED_CHAR": 1, "C_SHORT": 2, "C_INT": 4,
         "C_LONG": 8, "C_LONG_LONG": 8, "C_SIZE_T": 8,
+        # intptr_t / ptrdiff_t are pointer-sized on every supported target;
+        # like C_SIZE_T they are 8 bytes on LP64 (gfortran reports KIND=8).
+        "C_INTPTR_T": 8, "C_PTRDIFF_T": 8,
         "C_INT8_T": 1, "C_INT16_T": 2, "C_INT32_T": 4, "C_INT64_T": 8,
         "C_BOOL": 1, "C_CHAR": 1,
         "C_FLOAT": 4, "C_DOUBLE": 8,

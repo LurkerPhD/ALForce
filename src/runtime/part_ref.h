@@ -34,9 +34,11 @@
 // element-by-element exactly as the rank-2 section does.
 // ═══════════════════════════════════════════════════════════════
 #pragma once
+#include <array>
 #include <cstddef>
 #include <initializer_list>
 #include <memory>       // std::addressof — see the constructor
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -45,6 +47,14 @@ namespace f2c {
 template<typename Base, typename Acc>
 struct part_ref_view {
     Base* _base;
+    // Set only when the base was handed over as an RVALUE (a SECTION
+    // expression such as ``a(2:n,:)``, which is a temporary descriptor over
+    // the base array's storage).  The view then OWNS that descriptor: it is
+    // a pointer plus offsets, so copies alias the same storage and writes
+    // through the view still land in the original array.  A plain container
+    // stays referenced — copying an ``arr`` would duplicate its data and the
+    // assignment would be lost.
+    std::optional<Base> _owned;
     Acc   _acc;
 
     // The element the accessor receives, and the value it projects.  Both
@@ -61,7 +71,12 @@ struct part_ref_view {
     // would be an element pointer and the view would walk the wrong
     // object.
     part_ref_view(Base& base, Acc acc)
-        : _base(std::addressof(base)), _acc(acc) {}
+        : _base(std::addressof(base)), _owned(), _acc(acc) {}
+
+    part_ref_view(Base&& base, Acc acc)
+        : _base(nullptr), _owned(std::move(base)), _acc(acc) {
+        _base = std::addressof(*_owned);
+    }
 
     // ── Shape ────────────────────────────────────────────────────
     // ``size()``, not ``capacity()``: the four container families of this
@@ -75,6 +90,19 @@ struct part_ref_view {
     int capacity() const { return static_cast<int>(_base->size()); }
     int size() const { return capacity(); }
     int extent(int) const { return capacity(); }
+    // A part reference IS an array (F2018 9.4.2: ``a%c`` denotes the
+    // component's whole array), and its bounds are the BASE's — the same
+    // accessor the container interface already shares for extent/size, with
+    // the runtime answer (1) for a base that states none.
+    int lbound(int) const { return _lbound_of(*_base); }
+    static constexpr int _f2c_rank = 1;
+
+private:
+    template<typename B,
+             typename = decltype(std::declval<const B&>().lbound(0))>
+    static int _lbound_of(const B& b) { return b.lbound(0); }
+    static int _lbound_of(...) { return 1; }
+public:
 
     // ── Element access ───────────────────────────────────────────
     // ``flat_elem`` is 0-based and is the interface every container in this
@@ -182,19 +210,83 @@ inline part_ref_view<Base, Acc> part_ref(Base& base, Acc acc) {
     return part_ref_view<Base, Acc>(base, acc);
 }
 
+// The same factory for a SECTION base (``a(2:n,:)%c``): the section is a
+// temporary descriptor over the base array's storage, so ownership is moved
+// into the view.  Restricted to rvalues so an lvalue still binds the
+// reference overload above — a plain container must NOT be copied.
+template<typename Base, typename Acc,
+         std::enable_if_t<!std::is_lvalue_reference_v<Base>, int> = 0>
+inline part_ref_view<Base, Acc> part_ref(Base&& base, Acc acc) {
+    return part_ref_view<Base, Acc>(std::move(base), acc);
+}
+
 // ── Comparison against a SCALAR ──────────────────────────────────
 // ``a%c .ne. 0`` is an array-vs-scalar comparison, so the result is a
 // LOGICAL array (F2018 10.1.5.2.2) — the same answer ``arr OP scalar``
 // gives.  Only the arr-vs-scalar block exists in array_v2.h (keyed on the
 // concrete ``arr`` type), so the view states its own.
+// Both sides are materialized at the FLAT rank — this view's own — because
+// an ARRAY operand (``a%c /= reshape(x, [2,2,3])``) states its own rank, and
+// an ``arr<T,1> OP arr<T,3>`` pair has no candidate at all.  The flat
+// (column-major element) order is the ONE order every operand here shares,
+// which is exactly the rule ``_cmp_common_rank`` applies to the to_arr()
+// family; restating it here keeps this header's comparisons consistent with
+// them instead of adding a second, rank-blind overload set.
+// An operand of a part-reference comparison, at the FLAT rank: an ARRAY is
+// materialized through the runtime's own hook (so a rank-N operand becomes
+// the same rank-1 container this view is), and a SCALAR is returned as it
+// stands.
+template<typename S, std::enable_if_t<_has_to_arr<std::decay_t<S>>::value,
+                                      int> = 0>
+inline auto _pr_flat(const S& s) {
+    auto a = s.to_arr();
+    using _T = typename decltype(a)::value_type;
+    // OWNING, deliberately: ``to_arr()`` on an ``arr`` returns a REFERENCE
+    // to that very object, so a view built over it would point into a
+    // temporary whose lifetime ends with this function (measured: every
+    // element compared unequal — garbage bytes read from freed storage).
+    // A rank-1 container of the same elements is what the comparison needs
+    // anyway: the other side is this view's own flat ``to_arr()``.
+    const int n = static_cast<int>(a.capacity());
+    arr<_T, 1> r;
+    r._dims[0] = n;
+    r._lb.fill(1);
+    r._data.resize(static_cast<std::size_t>(n));
+    r._p = r._data.data();
+    const _T* __restrict sp = a.data();
+    _T* __restrict rp = r._data.data();
+    for (int i = 0; i < n; ++i) rp[i] = sp[i];
+    return r;
+}
+template<typename S, std::enable_if_t<!_has_to_arr<std::decay_t<S>>::value,
+                                      int> = 0>
+inline const S& _pr_flat(const S& s) { return s; }
+
+// Is this operand itself a part reference?  A comparison between two of them
+// (``a%c /= b%c``) has BOTH sides array-shaped, so each of the two overloads
+// below would match it — one taking the left operand as the view and the
+// other the right — and the call is ambiguous.  It is the same element-wise
+// comparison of two flat arrays either way, so it takes its own overload.
+template<typename S>
+struct _is_part_ref : std::false_type {};
+template<typename Base, typename Acc>
+struct _is_part_ref<part_ref_view<Base, Acc>> : std::true_type {};
+
 #define F2C_PART_REF_CMP_SCALAR(OP)                                           \
-    template<typename Base, typename Acc, typename S>                          \
+    template<typename Base, typename Acc, typename S,                          \
+             std::enable_if_t<!_is_part_ref<std::decay_t<S>>::value, int> = 0> \
     inline auto operator OP(const part_ref_view<Base, Acc>& a, const S& s) {   \
-        return a.to_arr() OP s;                                                \
+        return a.to_arr() OP _pr_flat(s);                                      \
     }                                                                          \
-    template<typename Base, typename Acc, typename S>                          \
+    template<typename Base, typename Acc, typename S,                          \
+             std::enable_if_t<!_is_part_ref<std::decay_t<S>>::value, int> = 0> \
     inline auto operator OP(const S& s, const part_ref_view<Base, Acc>& a) {   \
-        return s OP a.to_arr();                                                \
+        return _pr_flat(s) OP a.to_arr();                                      \
+    }                                                                          \
+    template<typename B1, typename A1, typename B2, typename A2>               \
+    inline auto operator OP(const part_ref_view<B1, A1>& a,                    \
+                            const part_ref_view<B2, A2>& b) {                  \
+        return a.to_arr() OP b.to_arr();                                       \
     }
 F2C_PART_REF_CMP_SCALAR(==)
 F2C_PART_REF_CMP_SCALAR(!=)

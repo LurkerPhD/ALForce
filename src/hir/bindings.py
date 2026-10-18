@@ -26,7 +26,7 @@ from src.hir.keyword_args import associate_actuals
 from src.hir.call_args import passed_object_dummy, without_passed_object
 from src.hir.owning import descriptor_element_type
 from src.hir.type_identity import cpp_type_identity
-from src.cpp_ir.cpp_types import is_scalar_descriptor_type
+from src.cpp_ir.cpp_types import is_scalar_descriptor_type, CppArrayType
 from src.lexer.lexer import operator_name
 
 
@@ -41,7 +41,13 @@ def build_struct_bindings(ctx: Any) -> Dict[str, Dict[str, Any]]:
     own way (``register_binding`` documents the fold).
     """
     result: Dict[str, Dict[str, Any]] = {}
-    for source in (ctx.struct_defs or {}, ctx.external_struct_defs or {}):
+    # Both tables are ANALYSIS PRODUCTS: a caller that carries only the
+    # fields the type rule reads (the generic / defined-operator matchers
+    # run before the passes that produce them) has no derived-type table,
+    # and "no bindings" is the honest answer there rather than an
+    # AttributeError that aborts the caller.
+    for source in (getattr(ctx, 'struct_defs', None) or {},
+                   getattr(ctx, 'external_struct_defs', None) or {}):
         for file_defs in source.values():
             for sd in file_defs:
                 for b in getattr(sd, 'bindings', None) or []:
@@ -174,7 +180,8 @@ def select_generic_target(binding: Any, struct_bindings: Dict[str, Any],
         if pos is None and not getattr(spec_binding, 'nopass', False):
             return False  # no passed object to strip — not a valid binding
         params = without_passed_object(params, pos)
-        return _params_match(params, actual_types, kw)
+        return _params_match(params, actual_types, kw,
+                             elemental=bool(sig.get('is_elemental')))
 
     return _select_specific(binding, struct_bindings, callee_signatures,
                             _accepts, keyword_pairs)
@@ -321,7 +328,8 @@ def _select_specific(binding: Any, struct_bindings: Dict[str, Any],
 
 def _params_match(params: List[Any],
                   actual_types: List[Optional[Any]],
-                  keyword_pairs: Any = ()) -> bool:
+                  keyword_pairs: Any = (),
+                  elemental: bool = False) -> bool:
     """Whether *params* accept the actuals they are ASSOCIATED with.
 
     Fortran's association rule (F2018 15.5.2.4): each actual binds to the
@@ -357,7 +365,17 @@ def _params_match(params: List[Any],
         dummy_ident = _ident(getattr(hp, 'cpp_type', None))
         if dummy_ident is None:
             return False
-        if dummy_ident != _ident(actual_types[slot]):
+        actual_ident = _ident(actual_types[slot])
+        if elemental and actual_ident is not None:
+            # ELEMENTAL (F2018 15.5.2.4): an array actual IS associated with
+            # the procedure's scalar dummy — the element type is what the
+            # association compares, so the rank is stripped from the ACTUAL
+            # before the identity test (never from the dummy: a genuine rank
+            # mismatch there is still a different specific).
+            _at = actual_types[slot]
+            if isinstance(_at, CppArrayType):
+                actual_ident = _ident(_at.element_type)
+        if dummy_ident != actual_ident:
             return False
     return True
 

@@ -418,9 +418,14 @@ def dedup_cpp_var_decls(body: List[CppStatement],
         _seen = set()
     result = []
     for s in body:
-        if isinstance(s, CppVarDecl) and s.name.lower() in _seen:
+        if (isinstance(s, CppVarDecl) and s.name.lower() in _seen
+                and not getattr(s, 'is_shadow', False)):
+            # A deliberate inner-scope shadow (a SELECT TYPE branch's
+            # guard-typed view of the selector) is not a duplicate: C++
+            # block scope is what makes it the right binding, and dropping
+            # it would leave the branch reading the descriptor.
             continue
-        if isinstance(s, CppVarDecl):
+        if isinstance(s, CppVarDecl) and not getattr(s, 'is_shadow', False):
             _seen.add(s.name.lower())
         else:
             # Every nested body, through the shared authority (src/cpp_ir/

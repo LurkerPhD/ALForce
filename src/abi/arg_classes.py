@@ -53,6 +53,10 @@ ARG_ABI_CLASSES: FrozenSet[str] = frozenset({
     "external_func",   # external FUNCTION: reinterpret_cast<void*>(&fn)
     "literal",         # materialised temporary (no addressable storage)
     "omitted",         # OPTIONAL dummy omitted: a bare nullptr IN ITS SLOT
+    "poly_descriptor", # actual bound to an UNLIMITED POLYMORPHIC (``class(*)``)
+                       # dummy of a CONVERTED callee: the tag-carrying
+                       # descriptor (``runtime/f2c_class_desc.h``), built
+                       # from the actual's declared type
     "scalar",          # ordinary scalar: address-of
 })
 
@@ -62,7 +66,7 @@ ARG_ABI_CLASSES: FrozenSet[str] = frozenset({
 #
 # The floor is the count above, written out rather than derived from the set:
 # a truncated set must fail loudly instead of agreeing with itself.
-MIN_ARG_ABI_CLASSES = 11
+MIN_ARG_ABI_CLASSES = 12
 
 
 def is_known_arg_abi(name: str) -> bool:

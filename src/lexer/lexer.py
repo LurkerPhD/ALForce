@@ -154,10 +154,17 @@ def _is_delimited_operator_name(text: str, i: int, j: int) -> bool:
     ``gfc_match_member_sep`` resolves it against the symbol table), which is
     why that spelling stays a member chain here; a program that wants the
     operator writes it delimited, exactly as the standard and the corpus do.
+
+    A DIGIT after the closing dot settles it lexically: a component name is
+    an identifier and can never start with one, so ``.my.2`` is the unary
+    defined operator applied to the literal ``2``, never a member chain
+    (gap_dg_use_10 writes ``if (.my.2 /= -2 ...)``).
     """
     pre = text[i - 1] if i else " "
     post = text[j + 1] if j + 1 < len(text) else " "
     if _is_blank(pre) or _is_blank(post):
+        return True
+    if post.isdigit():
         return True
     return pre == "(" and post == ")"
 
@@ -711,6 +718,20 @@ class FortranLexer:
             hex_val = str_val + text[j2]
             self.tokens.append(Token(TokenKind.HEX_LIT, hex_val, line, col, self.source_file))
             return j2 + 1
+        # The same nonstandard SUFFIX spelling for the other two radices
+        # (``'234'o`` / ``'111'b``, gap_dg_boz_6).  Emitted in the PREFIX
+        # spelling those token kinds are read in, so the one reader
+        # (``parse_literal``) needs no second form.  The letter must be
+        # ADJACENT: unlike the hex case above, a following identifier is
+        # ordinary source here (``... 'a') b = 1``).
+        if j + 1 < len(text) and text[j + 1].upper() in ("O", "B", "Z"):
+            _suffix = text[j + 1].upper()
+            _kind = {"O": TokenKind.OCTAL_LIT, "B": TokenKind.BINARY_LIT,
+                     "Z": TokenKind.HEX_LIT}[_suffix]
+            self.tokens.append(Token(
+                _kind, _suffix + str_val, line, col,
+                self.source_file))
+            return j + 2
         self.tokens.append(Token(TokenKind.STRING_LIT, str_val, line, col, self.source_file))
         return j + 1
 
@@ -775,6 +796,26 @@ class FortranLexer:
         split_i = self._emit_keyword_split(upper, word, line, col, i, j)
         if split_i >= 0:
             return split_i
+
+        # ``END MODULE`` written without the blank: Fortran's end statement
+        # is ``END`` followed by an optional unit/block keyword, and the
+        # no-space spelling (``ENDMODULE name``) is the same statement
+        # (F2018 11.1.6 / R602).  The two words are emitted separately so
+        # every END consumer reads the ONE spelling it already handles —
+        # matching ENDMODULE as a keyword of its own would leave each of them
+        # (module, program, subroutine, function, type, interface, block
+        # data) to spell the compound form again.  Measured: a module closed
+        # with ``endmodule m1`` left the unit unterminated, so the program
+        # that followed was never parsed and the emitted .cpp had no ``main``
+        # at all (gap_dg_allocate_with_source_16).
+        if upper.startswith("END") and len(upper) > 3 \
+                and upper not in FORTRAN_KEYWORDS \
+                and upper[3:] in FORTRAN_KEYWORDS:
+            self.tokens.append(Token(TokenKind.KEYWORD, "END", line, col,
+                                     self.source_file))
+            self.tokens.append(Token(TokenKind.KEYWORD, upper[3:],
+                                     line, col + 3, self.source_file))
+            return j
 
         self.tokens.append(Token(TokenKind.IDENTIFIER, word, line, col, self.source_file))
         return j

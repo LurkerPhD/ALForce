@@ -256,6 +256,14 @@ struct f2c_c16 {
     f2c_c16(int v) : r(static_cast<f2c_r8>(v)), i(0) {}
     f2c_c16(f2c_r4 v) : r(static_cast<f2c_r8>(v)), i(0) {}
     f2c_c16(f2c_r8 vr, f2c_r8 vi = 0) : r(vr), i(vi) {}
+    // Any integer width other than `int` — same statement the assignment
+    // operator below makes, and for the same reason: `long` reaches
+    // `f2c_c16(int)` and `f2c_c16(f2c_r8)` through equally ranked
+    // conversions, so `f2c_c16(long)` is AMBIGUOUS.  Measured: an array
+    // cross-type copy of an `-i8` INTEGER into a COMPLEX*16 array
+    // (array_v2.h's `static_cast<T>(src[i])`, gap_dg_reshape-complex).
+    template<typename I, typename = std::enable_if_t<std::is_integral<I>::value>>
+    f2c_c16(I v) : r(static_cast<f2c_r8>(v)), i(0) {}
     f2c_c16(const f2c_c8& o);
     f2c_c16& operator=(f2c_r8 v) { r = v; i = 0; return *this; }
     f2c_c16& operator=(int v) { r = static_cast<f2c_r8>(v); i = 0; return *this; }
@@ -281,6 +289,11 @@ struct f2c_c8  {
     f2c_c8() : r(0), i(0) {}
     f2c_c8(int v) : r(static_cast<f2c_r4>(v)), i(0) {}
     f2c_c8(f2c_r4 vr, f2c_r4 vi = 0) : r(vr), i(vi) {}
+    // Any integer width other than `int` — see the note on f2c_c16's
+    // templated constructor: `long` is equally convertible to `int` and to
+    // `f2c_r4`, so `f2c_c8(long)` is AMBIGUOUS without this.
+    template<typename I, typename = std::enable_if_t<std::is_integral<I>::value>>
+    f2c_c8(I v) : r(static_cast<f2c_r4>(v)), i(0) {}
     f2c_c8& operator=(f2c_r4 v) { r = v; i = 0; return *this; }
     f2c_c8& operator=(f2c_r8 v) { r = static_cast<f2c_r4>(v); i = 0; return *this; }
     f2c_c8& operator=(int v) { r = static_cast<f2c_r4>(v); i = 0; return *this; }
@@ -476,9 +489,29 @@ inline f2c_c16::f2c_c16(const f2c_c8& o) : r(static_cast<f2c_r8>(o.r)), i(static
 inline f2c_c16& f2c_c16::operator=(const f2c_c8& o) { r = static_cast<f2c_r8>(o.r); i = static_cast<f2c_r8>(o.i); return *this; }
 inline f2c_c16 to_dcomplex(const f2c_c8& o) { return {static_cast<f2c_r8>(o.r), static_cast<f2c_r8>(o.i)}; }
 
+// f2c_c8 compound assignment — the same four operators as the f2c_c16 block
+// below, for the same reason: the reduction kernels (``sum`` / ``product`` /
+// ``dot_product``) accumulate with ``+=``, so a COMPLEX(4) array had no
+// candidate at all and the SUM of one failed to compile (measured:
+// gap_dg_equiv_7's ``sum(abs(a - ...))``).
+inline f2c_c8& operator+=(f2c_c8& a, f2c_c8 b) { a.r += b.r; a.i += b.i; return a; }
+inline f2c_c8& operator-=(f2c_c8& a, f2c_c8 b) { a.r -= b.r; a.i -= b.i; return a; }
+inline f2c_c8& operator*=(f2c_c8& a, f2c_c8 b) {
+    const f2c_r4 tr = a.r * b.r - a.i * b.i;
+    a.i = a.r * b.i + a.i * b.r;
+    a.r = tr;
+    return a;
+}
+inline f2c_c8& operator/=(f2c_c8& a, f2c_c8 b) {
+    const f2c_r4 d = b.r * b.r + b.i * b.i;
+    const f2c_r4 tr = (a.r * b.r + a.i * b.i) / d;
+    a.i = (a.i * b.r - a.r * b.i) / d;
+    a.r = tr;
+    return a;
+}
+
 // f2c_c16 compound assignment (needed by the matmul kernels)
-inline f2c_c16& operator+=(f2c_c16& a, f2c_c16 b) { a.r += b.r; a.i += b.i; return a; }
-inline f2c_c16& operator-=(f2c_c16& a, f2c_c16 b) { a.r -= b.r; a.i -= b.i; return a; }
+inline f2c_c16& operator+=(f2c_c16& a, f2c_c16 b) { a.r += b.r; a.i += b.i; return a; }inline f2c_c16& operator-=(f2c_c16& a, f2c_c16 b) { a.r -= b.r; a.i -= b.i; return a; }
 inline f2c_c16& operator*=(f2c_c16& a, f2c_c16 b) { f2c_r8 tr = a.r*b.r - a.i*b.i; a.i = a.r*b.i + a.i*b.r; a.r = tr; return a; }
 inline f2c_c16& operator/=(f2c_c16& a, f2c_c16 b) {
     double qr, qi;
@@ -609,10 +642,105 @@ template<typename A, typename = std::enable_if_t<is_array_like<A>::value>>
 using array_like_rank1 = void;
 }   // namespace f2c
 
+namespace f2c {
+
+// ── ALLOCATE's STAT=, and the already-allocated error condition ──────────
+// F2018 7.5.6.3 (16.9.29): executing an ALLOCATE for an object that is
+// ALREADY ALLOCATED is an ERROR CONDITION.  With ``STAT=`` present the stat
+// variable is assigned a POSITIVE value and NOTHING ELSE CHANGES — the
+// object keeps its shape, its lower bounds and its elements.  Without
+// ``STAT=`` the program is in error (both reference compilers terminate:
+// gfortran prints "Attempting to allocate already allocated variable",
+// ifx exits 151).
+//
+// Two facts have to meet, and they live in different layers.  The object's
+// ALLOCATED STATE is the container's own (a descriptor's data pointer, an
+// owning ``arr``'s storage), so the allocation entry points — ``arr::resize``
+// and ``fortran_array``'s resize family — are the only places that can see
+// it.  Whether the statement that reached them carries ``STAT=`` is a
+// property of the ALLOCATE STATEMENT, whose authority is the HIR the lowering
+// reads.  The lowering therefore STATES it, once per allocation call, at the
+// ALLOCATE site (``f2c::alloc_stat_scope``), and the entry point reads it
+// while that call runs.
+//
+// ``alloc_stat_has_stat`` false means "no reporter" — either no STAT=, or no
+// ALLOCATE statement at all (an intrinsic assignment, a runtime temporary) —
+// and under it the entry points keep their historical meaning, a plain
+// (re)size.  That is deliberate: only the STAT= form has an error channel to
+// report through, and a no-STAT re-ALLOCATE is an error either way, so the
+// permissive half stays for the callers of ``resize`` that are not ALLOCATE.
+//
+// The flag is thread-local and the guard SAVES/RESTORES, so an ALLOCATE
+// reached from inside another ALLOCATE's shape expression (a function call
+// in the bounds) cannot clobber the outer statement's answer.
+//
+// The status VALUE is the reference compiler's, never an invented constant —
+// the same per-ABI split io.h uses for its own status codes (gfortran's
+// OPEN/NEW is 17 and OLD 2 where ifx's are 10 and 29).  Measured for this
+// condition: gfortran 13 → 5014, ifx 2021 → 151.  A program that PRINTS the
+// value therefore diverges between the two references by design, exactly as
+// it does under the references themselves; a program that tests the SIGN —
+// the standard's only requirement, and what the gap test asserts — matches
+// both.
+#if defined(F2C_ABI_IFORT)
+inline constexpr int alloc_stat_already_allocated = 151;
+#else
+inline constexpr int alloc_stat_already_allocated = 5014;
+#endif
+
+inline thread_local bool alloc_stat_has_stat = false;
+
+// ── ALLOCATE/DEALLOCATE's ERRMSG=: the text that goes with a status ─────
+// F2018 R928/R933: when ``ERRMSG=`` appears (STAT= is then required), a
+// nonzero status comes with an explanatory message that the variable
+// receives.  The status VALUE is the runtime's — each allocation/release
+// entry point returns it — so the message that explains it is stated in the
+// same place, once.  The wording is the reference compiler's: it is
+// observable output (gap_dg_deallocate_alloc_opt_3 compares it), and the
+// two references word it differently exactly as they number it differently,
+// so the text follows the same per-ABI split as the status.
+inline const char* alloc_stat_message(int status) {
+    if (status == alloc_stat_already_allocated) {
+#ifdef F2C_ABI_IFORT
+        return "Attempt to allocate an already allocated object";
+#else
+        return "Attempt to allocate an allocated object";
+#endif
+    }
+    // The release entry points report 1 for "nothing to release" — the
+    // value gfortran assigns to STAT= for DEALLOCATE of an unallocated
+    // object (measured; see f2c::deallocate's return).
+    if (status == 1) {
+        return "Attempt to deallocate an unallocated object";
+    }
+    return "";
+}
+
+// RAII: "the allocation call now running belongs to a statement with STAT=
+// (or does not)".  The lowering states it once per allocation call, as a
+// temporary inside a comma expression — ``(f2c::alloc_stat_scope(true),
+// x.resize(n))`` — so the span is the full expression that IS that call, and
+// the guard is restored (not just cleared) on the way out, so nesting is
+// answered by the innermost statement.
+class alloc_stat_scope {
+public:
+    explicit alloc_stat_scope(bool present) : _saved(alloc_stat_has_stat) {
+        alloc_stat_has_stat = present;
+    }
+    ~alloc_stat_scope() { alloc_stat_has_stat = _saved; }
+    alloc_stat_scope(const alloc_stat_scope&) = delete;
+    alloc_stat_scope& operator=(const alloc_stat_scope&) = delete;
+
+private:
+    bool _saved;
+};
+
+}   // namespace f2c
+
 // ── Intrinsic function wrappers ──
 #include "f2c_ptr_array.h"
+#include "f2c_null.h"
 #include "f2c_scalar_ptr.h"
-#include "f2c_class_desc.h"
 #include "intrinsics.h"
 
 // ── Native-Fortran array descriptor binding (ALLOCATABLE module vars) ──
@@ -710,6 +838,19 @@ inline T pow_int(common_ref<T> x, f2c_i4 m) {
     return f2c::pow_int(static_cast<T>(x), m);
 }
 
+// The type-INQUIRY intrinsics deduce their result from the ARGUMENT's type,
+// and a by-value template parameter deduces the WRAPPER: `huge(common_ref<int>)`
+// bound T = common_ref<int> and returned a default-constructed wrapper whose
+// _ptr is null, so the assignment that consumed it dereferenced null
+// (measured: SIGSEGV in `b = HUGE(b)` for INTEGER b in a COMMON block).
+// Fortran's argument is the member's VALUE type, so these unwrap it.
+template<typename T>
+inline T huge(common_ref<T> x) { return f2c::huge(static_cast<T>(x)); }
+template<typename T>
+inline T tiny(common_ref<T> x) { return f2c::tiny(static_cast<T>(x)); }
+template<typename T>
+inline T epsilon(common_ref<T> x) { return f2c::epsilon(static_cast<T>(x)); }
+
 // ── common_ref<T> comparisons ────────────────────────────────────
 // The same deduction limitation as pow_int above, for `==` / `!=`.  A type
 // whose comparison is a MEMBER operator template (fstring / fstring_view)
@@ -763,6 +904,61 @@ template<typename T, typename U,
 inline bool operator!=(const U& a, const common_ref<T>& b) {
     return a != static_cast<const T&>(b);
 }
+
+// ── VALUE comparisons with a descriptor operand ────────────────
+//
+// ``str /= 'abc'`` where ``str`` is a CHARACTER ALLOCATABLE/POINTER: the
+// statement compares the POINTEE's value, which is what the conversion
+// operator above does everywhere else.  It cannot be reached through that
+// conversion here, because C++ looks up a MEMBER ``operator!=`` only in the
+// LEFT operand's class — ``scalar_ptr`` has none for a value, so the
+// ``fstring`` members were never candidates and the comparison had no match
+// at all (gap_dg_allocatable_scalar_8).
+//
+// Shape-keyed (``is_scalar_ptr``) like the logical operators below, and
+// constrained on the comparison actually EXISTING between the two value
+// types, so a descriptor of an element type with no such operator simply
+// finds no candidate instead of failing to instantiate.  ``nullptr`` is
+// excluded because the member overloads above state that comparison (a
+// null test, not a pointee read).
+template<typename T, typename U,
+         std::enable_if_t<!is_scalar_ptr<std::decay_t<U>>::value
+                          && !std::is_same_v<std::decay_t<U>, std::nullptr_t>
+                          && !std::is_same_v<std::decay_t<U>, std::nullptr_t>
+                          && !is_common_ref<std::decay_t<U>>::value,
+                          int> = 0>
+inline auto operator==(const scalar_ptr<T>& a, const U& b)
+    -> decltype(static_cast<const T&>(a) == b) {
+    return static_cast<const T&>(a) == b;
+}
+template<typename T, typename U,
+         std::enable_if_t<!is_scalar_ptr<std::decay_t<U>>::value
+                          && !std::is_same_v<std::decay_t<U>, std::nullptr_t>
+                          && !is_common_ref<std::decay_t<U>>::value,
+                          int> = 0>
+inline auto operator!=(const scalar_ptr<T>& a, const U& b)
+    -> decltype(static_cast<const T&>(a) != b) {
+    return static_cast<const T&>(a) != b;
+}
+template<typename T, typename U,
+         std::enable_if_t<!is_scalar_ptr<std::decay_t<U>>::value
+                          && !std::is_same_v<std::decay_t<U>, std::nullptr_t>
+                          && !is_common_ref<std::decay_t<U>>::value,
+                          int> = 0>
+inline auto operator==(const U& a, const scalar_ptr<T>& b)
+    -> decltype(a == static_cast<const T&>(b)) {
+    return a == static_cast<const T&>(b);
+}
+template<typename T, typename U,
+         std::enable_if_t<!is_scalar_ptr<std::decay_t<U>>::value
+                          && !std::is_same_v<std::decay_t<U>, std::nullptr_t>
+                          && !is_common_ref<std::decay_t<U>>::value,
+                          int> = 0>
+inline auto operator!=(const U& a, const scalar_ptr<T>& b)
+    -> decltype(a != static_cast<const T&>(b)) {
+    return a != static_cast<const T&>(b);
+}
+
 
 
 // common_ref<f2c_l4> overloads for logical operators.
@@ -1322,12 +1518,20 @@ struct int_sink {
     void* _ptr = nullptr;
     void (*_put)(void*, long long) = nullptr;
     long long _last = 0;   // what assign() last stored, for a read-back
+    // The BOUND TARGET's storage width.  Some INQUIRE answers are stated in
+    // terms of the kind the query asks for rather than in ones (gfortran's
+    // unconnected-sequential RECL is ``huge(0_8) - huge(0_4) - 1`` for an
+    // 8-byte target and ``huge(0)`` for a 4-byte one), so the width must
+    // travel with the binding — the emitted call already knows it.
+    size_t _width = 0;
 
     bool bound() const { return _ptr != nullptr; }
+    size_t width() const { return _width; }
 
     template<typename T>
     void bind(T& v) {
         _ptr = &v;
+        _width = sizeof(T);
         _put = [](void* p, long long x) {
             *static_cast<T*>(p) = static_cast<T>(x);
         };
@@ -1425,6 +1629,16 @@ inline void* target_object(const scalar_ptr<T>& p) {
         static_cast<const void*>(p.ptr_)));
 }
 
+// A CHARACTER POINTER's designated object — the address the association
+// holds.  It is the same question the scalar_ptr overload above answers, and
+// the same answer: a non-descriptor dummy associates with the TARGET, so a
+// pointer actual hands over the target's address, not the pointer object.
+// ``data()`` is reached after ``fstring_view`` is complete (a template must
+// not require it here), so the body is defined below the runtime includes.
+template<typename T, std::enable_if_t<
+             std::is_same_v<std::decay_t<T>, fstring_view>, int> = 0>
+inline void* target_object(const T& v);
+
 // The descriptor OBJECT itself, as the ``void*`` the ABI slot carries.
 //
 // Constrained by the same trait that makes ``f2c_arg`` hand a descriptor
@@ -1440,6 +1654,36 @@ inline void* descriptor_object(T& d) {
     return const_cast<void*>(static_cast<const volatile void*>(
         static_cast<const void*>(&d)));
 }
+
+// A CHARACTER POINTER's (address, length) object: the association IS the
+// object its ``void*`` slot carries, exactly like the descriptors above —
+// but ``fstring_view`` is ALSO the assumed-length CHARACTER parameter view,
+// whose slot is the caller's character buffer.  So it cannot join the
+// ``is_abi_descriptor`` set (that would send every ``CHARACTER*(*)`` actual
+// by the address of its view object instead of its bytes); the two callers
+// name the object explicitly instead, and this overload is the descriptor
+// one.  ``is_scalar_descriptor_type`` is the layer that knows which Fortran
+// declaration is which.
+inline void* descriptor_object(fstring_view& v) {
+    return const_cast<void*>(static_cast<const volatile void*>(
+        static_cast<const void*>(&v)));
+}
+// The same for a CALL RESULT (``call addprefix(f())``): a temporary bound to
+// a reference parameter lives until the end of the full-expression, which is
+// the call — the identical argument ``f2c_arg``'s scalar overload states.
+inline void* descriptor_object(const fstring_view& v) {
+    return const_cast<void*>(static_cast<const volatile void*>(
+        static_cast<const void*>(&v)));
+}
+
+// The CHARACTER POINTER half of ``target_object`` (declared above, beside the
+// scalar_ptr overload).  Defined here so ``fstring_view`` is complete.
+template<typename T, std::enable_if_t<
+             std::is_same_v<std::decay_t<T>, fstring_view>, int>>
+inline void* target_object(const T& v) {
+    return const_cast<void*>(static_cast<const volatile void*>(
+        static_cast<const void*>(v.data())));
+}
 } // namespace f2c
 
 // NULL() — F2018 16.9.141.  Declared here (ahead of f2c_arg below) because
@@ -1447,8 +1691,17 @@ inline void* descriptor_object(T& d) {
 // argument list as; the overload that states it lives beside the other
 // f2c_arg overloads for that reason.  See that overload's note.
 namespace f2c {
-struct null_ptr_t {};
-inline null_ptr_t null_ptr() { return {}; }
+// ``null_ptr_t`` / ``null_ptr()`` live in f2c_null.h so the pointer
+// containers can be constructed from the sentinel without depending on this
+// header's include order.
+
+// A DISASSOCIATED pointer crosses an argument list as a NULL pointer: the
+// sentinel denotes the ABSENCE of a descriptor, so there is no descriptor
+// OBJECT to hand over by address and the address form cannot take it.  The
+// callee's ``void*`` slot receives null, which is the ABI spelling of "this
+// pointer is not associated" (gap_dg_pr21177 passes ``null(mold)`` to a
+// POINTER dummy).
+inline void* descriptor_object(null_ptr_t) { return nullptr; }
 } // namespace f2c
 
 // ═══════════════════════════════════════════════════════════════
@@ -1600,6 +1853,17 @@ inline void c_f_pointer(void* cptr, ptr_array<T>& fptr) {
     T* first = static_cast<T*>(cptr);
     fptr.assign(first, first + 1);
 }
+
+// The SCALAR case: ``type(t), pointer :: img`` is a ``scalar_ptr<T>``
+// (type_mapping), not a ``ptr_array``, so the same intrinsic needs the
+// descriptor's form.  One element is the whole association — the SHAPE
+// argument is illegal for a scalar FPTR (F2018 16.9.46 C_F_POINTER
+// constraints), so there is no second overload to write.  A null CPTR
+// disassociates FPTR, which is exactly ``operator=(T*)`` with a null.
+template<typename T>
+inline void c_f_pointer(void* cptr, scalar_ptr<T>& fptr) {
+    fptr = static_cast<T*>(cptr);
+}
 } // namespace f2c
 
 
@@ -1700,6 +1964,16 @@ inline void* c_loc(T&& val) {
     return const_cast<void*>(static_cast<const volatile void*>(&val));
 }
 
+// C_FUNLOC(proc) — F2018 18.2.3.5: the C address of the procedure PROC.
+// A procedure has no data storage, so this is the code address itself, the
+// same opaque pointer the ABI stores for any procedure entity.  (C_LOC's
+// overloads below are about DATA objects and must not be reached with a
+// function: none of them would compile.)
+template<typename R>
+inline void* c_funloc(R* p) {
+    return reinterpret_cast<void*>(p);
+}
+
 // C_ASSOCIATED(c[, t]) — association status of a C pointer (F2018 18.2.3.3).
 //
 // ``const void*`` overloads, deliberately NOT more overloads on
@@ -1752,7 +2026,7 @@ inline R c_associated(const void* c, const void* t) {
 // an 8-byte one gets I20.  Write sites therefore branch on the TYPE rather
 // than on a build-time default-kind macro.
 #ifndef F2C_FMT_I4
-  #define F2C_FMT_I4      " %12d"       // I12 (gfortran/ifort INTEGER*4)
+  #define F2C_FMT_I4      " %11d"       // 12-char field: separator + I11
 #endif
 #ifndef F2C_FMT_I8
   #define F2C_FMT_I8      " %20lld"     // I20 (gfortran INTEGER*8)
@@ -1776,6 +2050,10 @@ inline R c_associated(const void* c, const void* t) {
 #include "part_ref.h"
 #include "unit_manager.h"
 #include "fortran_string.h"   // before write.h: write_list needs fstring<N>
+// The polymorphic descriptors are declared after fortran_string.h and
+// array.h because their array form is written against ``fstrs_view`` /
+// ``arr<T,N>`` (the typed views a SELECT TYPE branch binds).
+#include "f2c_class_desc.h"
 #include "write.h"
 #include "io.h"
 #include "common_manager.h"
@@ -1818,9 +2096,103 @@ inline fstring<N> transfer(const T& src, const fstring<N>& /*mold*/) {
 // General: bit-level copy between POD types
 template<typename T, typename U>
 inline U transfer(const T& src, const U& /*mold*/) {
-    U result = U{0};
+    // VALUE-INITIALIZED, not ``U{0}``: a CHARACTER-typed result (``fstring``)
+    // has both a char and a ``const char*`` constructor, so the literal 0
+    // makes the braced init AMBIGUOUS — and a container mould (``farrs``)
+    // takes no such initializer at all.  ``U{}`` is the same zeroed value for
+    // a POD and the only form that names no constructor argument, so one
+    // spelling serves both.
+    U result{};
     size_t copy_n = sizeof(T) < sizeof(U) ? sizeof(T) : sizeof(U);
     std::memcpy(&result, &src, copy_n);
+    return result;
+}
+
+// ── TRANSFER with an explicit RESULT SIZE (F2018 16.9.209) ─────
+// ``TRANSFER(SOURCE, MOLD, SIZE)`` is the rank-one array of SIZE elements of
+// MOLD's type whose bits are SOURCE's, zero-filled past SOURCE's end (the
+// standard leaves those bits undefined; a zero is the deterministic reading
+// and is what the element buffer starts as).  Without this overload the
+// three-argument form — how a portable ``transfer(s, "x", len(s))`` is
+// written — had no candidate at all (measured: gap_dg_achar_4).
+template<typename T, typename U, typename S,
+         typename std::enable_if_t<std::is_integral_v<S>, int> = 0>
+inline arr<U, 1> transfer(const T& src, const U& /*mold*/, S size) {
+    const int n = static_cast<int>(size);
+    arr<U, 1> r(std::array<int, 1>{n > 0 ? n : 1});
+    if (n <= 0) { r.clear(); return r; }
+    std::memset(r.data(), 0, static_cast<std::size_t>(n) * sizeof(U));
+    const std::size_t copy_n = sizeof(T) < static_cast<std::size_t>(n) * sizeof(U)
+                                   ? sizeof(T)
+                                   : static_cast<std::size_t>(n) * sizeof(U);
+    std::memcpy(r.data(), &src, copy_n);
+    return r;
+}
+
+// The same form with a CHARACTER LITERAL as MOLD (``transfer(s, "x", n)``):
+// the literal's type is an ARRAY of char in C++, and Fortran's MOLD there is
+// CHARACTER(1), so the result is that many one-byte characters — the element
+// type is ``char``, not the array type.
+template<typename T, std::size_t M, typename S,
+         typename std::enable_if_t<std::is_integral_v<S>, int> = 0>
+inline arr<char, 1> transfer(const T& src, const char (& /*mold*/)[M], S size) {
+    return transfer<T, char, S>(src, char{}, size);
+}
+
+// MOLD written as an ARRAY CONSTRUCTOR — ``transfer(src, (/0d0/), n)``.  The
+// standard reads MOLD's TYPE, never its value (F2018 16.9.209), and the
+// result of a SIZE-bearing TRANSFER is a rank-one array of that type, so the
+// mold's ELEMENT type is what the call means.  Without this overload the
+// container itself was deduced as ``U`` and the function tried to return an
+// ``arr<arr<double,1>,1>`` (measured: gap_dg_pr32136).
+template<typename T, typename U, int M, typename S,
+         typename std::enable_if_t<std::is_integral_v<S>, int> = 0>
+inline arr<U, 1> transfer(const T& src, const arr<U, M>& /*mold*/, S size) {
+    return transfer<T, U, S>(src, U{}, size);
+}
+
+// The SOURCE of a TRANSFER may itself be an array VALUE (``transfer([.true.],
+// [0d0], 1)``) — the standard copies the BITS of the source's elements, so
+// what travels is the array's DATA, never its descriptor.  Copying ``&src``
+// transferred the container's own fields (a heap pointer) and the caller then
+// read whatever it pointed at (measured: SIGSEGV, gap_dg_pr32136).
+template<typename U, int M, typename V, int K, typename S,
+         typename std::enable_if_t<std::is_integral_v<S>, int> = 0>
+inline arr<U, 1> transfer(const arr<V, K>& src, const arr<U, M>& mold, S size) {
+    const int n = static_cast<int>(size);
+    arr<U, 1> r(std::array<int, 1>{n > 0 ? n : 1});
+    if (n <= 0) { r.clear(); return r; }
+    std::memset(r.data(), 0, static_cast<std::size_t>(n) * sizeof(U));
+    const std::size_t src_bytes =
+        static_cast<std::size_t>(src.capacity()) * sizeof(V);
+    const std::size_t dst_bytes = static_cast<std::size_t>(n) * sizeof(U);
+    std::memcpy(r.data(), src.data(), src_bytes < dst_bytes ? src_bytes
+                                                            : dst_bytes);
+    return r;
+}
+// MOLD's SHAPE with no SIZE: the result has MOLD's type AND shape (F2018
+// 16.9.209) and takes the source's leading bits.  A container mold therefore
+// yields a container — the general ``transfer(const T&, const U&)`` instead
+// returned a value-initialized ``arr`` object after copying bits into its
+// FIELDS, and the caller read an empty, corrupt array.
+template<typename T, typename U, int M>
+inline arr<U, 1> transfer(const T& src, const arr<U, M>& mold) {
+    const int n = static_cast<int>(mold.capacity());
+    return transfer<T, U, int>(src, U{}, n);
+}
+
+// The same form with a CHARACTER LITERAL as MOLD and NO SIZE
+// (``transfer(i, "wxyz")``): the mold's Fortran type is CHARACTER(4), so the
+// result is that many characters holding the source's bits (F2018 16.9.209).
+// The general ``transfer(const T&, const U&)`` cannot serve an array mold —
+// it would have to RETURN the array type — so the literal spelling has its
+// own overload (measured: gap_dg_equiv_7's big-endian probe).
+template<typename T, std::size_t M>
+inline fstring<M - 1> transfer(const T& src, const char (& /*mold*/)[M]) {
+    constexpr std::size_t N = M - 1;
+    fstring<N> result;
+    const std::size_t copy_n = sizeof(T) < N ? sizeof(T) : N;
+    std::memcpy(result.data(), &src, copy_n);
     return result;
 }
 

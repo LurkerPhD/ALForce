@@ -106,6 +106,21 @@ def _is_fixed_format(filepath: str) -> bool:
                             next_tok = tokens[1].split('(', 1)[0].upper()
                             if next_tok in _FORT_C_CONSTRUCTS:
                                 continue
+                        # The marker is only a COMMENT when what follows it is
+                        # comment TEXT.  A free-form STATEMENT may open with a
+                        # variable named ``c`` in column 1, and then what
+                        # follows the name is the statement's own operator:
+                        # ``c = "BLUBB"`` is an assignment, not a fixed-format
+                        # comment.  Reading it as one dropped the line AND
+                        # switched the whole file to fixed format, which then
+                        # ate six columns off every following line — the
+                        # module's body came out as ``te(c(-1:n-2))cate(c)``
+                        # (measured: gap_dg_pr15324, whose conversion produced
+                        # no HIR units at all).
+                        _after_marker = stripped[1:]
+                        if re.match(r"\s*(=|\(|%|,|::|=>)",
+                                    _after_marker):
+                            continue
                         if keyword not in _FORT_C_KEYWORDS:
                             return True
         except OSError as e:

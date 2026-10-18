@@ -151,11 +151,22 @@ class BlockDataPass(Pass):
                 if m_name in alias_map or m_name in member_names:
                     continue
                 m_idx = cls._parse_indices(m)
-                if not m_idx:
-                    continue
-                m_dims = dims_of(m_name)
-                if not m_dims:
-                    continue
+                if m_idx is None:
+                    # No subscript IS a scalar object — it has exactly one
+                    # element, at flat position 1 (an EQUIVALENCE member is
+                    # a designator, F2018 8.10.1, so ``equivalence (cb,
+                    # ca(3))`` anchors cb's single element to ca(3)).  Only
+                    # a NON-EMPTY, non-numeric subscript list is unroutable.
+                    if m.get("indices"):
+                        continue
+                    m_dims: list = []
+                    m_flat = 1
+                else:
+                    _md = dims_of(m_name)
+                    if not _md:
+                        continue
+                    m_dims = _md
+                    m_flat = cls._flat_indices(m_idx, m_dims)
                 for cm in group:
                     cm_name = cm["name"]
                     if cm_name == m_name or cm_name not in member_names:
@@ -167,7 +178,6 @@ class BlockDataPass(Pass):
                     if not cm_dims:
                         continue
                     # m element 1 ≡ cm flat element (cm_flat - m_flat + 1).
-                    m_flat = cls._flat_indices(m_idx, m_dims)
                     cm_flat = cls._flat_indices(cm_idx, cm_dims)
                     base = cm_flat - m_flat + 1
                     if base >= 1:

@@ -424,7 +424,40 @@ class ModuleUsePass(Pass):
         elif sym.cpp_type:
             cpp_type = sym.cpp_type
         if cpp_type is None:
-            return
+            # A module-level PROCEDURE pointer (``procedure(intf), pointer ::
+            # p => null()``) has no Fortran VALUE type, but it IS a module
+            # entity: it owns storage (a code pointer) and USE association
+            # must import it, exactly like any other module variable.  Its
+            # storage type is the one the ABI gives a code address
+            # (``procedure_designator_cpp_type``), the same authority the
+            # procedure-pointer COMPONENT mapping and the semantic typing
+            # read.  Dropped here, the name existed only in the module's own
+            # scope: every using unit's reference resolved to nothing (H007).
+            if not (getattr(sym, 'is_proc_pointer', False)
+                    or stmt.var_type.upper() == "PROCEDURE"):
+                return
+            from src.type_mapping import procedure_designator_cpp_type
+            cpp_type = procedure_designator_cpp_type()
+            # The declaration's own symbol is what is registered (and copied
+            # into every using unit's scope), so the role and the storage type
+            # are recorded on it — the same two facts the semantic typing and
+            # the ABI read for a code address.
+            sym.cpp_type = cpp_type
+            sym.is_proc_pointer = True
+            # The INTERFACE the declaration names is the only statement of
+            # what the stored address's procedure looks like — its dummies
+            # and, for a function, its result type/rank.  A call through a
+            # module-level procedure pointer reads it from here exactly as a
+            # local one does (SymbolCollectorPass records the same field for
+            # a local declaration); without it the call had no result type
+            # at all and an array-valued interface was called as a scalar
+            # (measured: gap_dg_proc_ptr_22's module-level ``pp2``).
+            if not getattr(sym, 'proc_interface', ''):
+                for _attr in (getattr(stmt, 'attributes', None) or []):
+                    _a = str(_attr).strip()
+                    if _a.upper().startswith("PROCEDURE(") and _a.endswith(")"):
+                        sym.proc_interface = _a[len("PROCEDURE("):-1].strip().lower()
+                        break
         # Deferred-shape (``:`` bounds) module variables are ALLOCATABLE/POINTER
         # arrays: the native-Fortran linker symbol is a descriptor, not flat
         # storage.  Mark that shape on the recorded cpp_type — decl_resolution
@@ -567,6 +600,22 @@ class ModuleUsePass(Pass):
             # fall into the external-module warning path (module source is
             # intentionally absent, not missing).
             if module_name.upper() in INTRINSIC_MODULE_NAMES:
+                # ...but its RENAMES are still aliases of this unit's names
+                # (F2018 11.2.2 applies to every module, intrinsic or not).
+                # ``use iso_c_binding, only: C_string_ptr => C_ptr`` makes
+                # ``TYPE(C_string_ptr)`` the same entity as ``TYPE(C_PTR)``,
+                # which the type mapping spells ``void*``; without the alias
+                # the declaration named a struct nothing defines.  Only the
+                # alias half is recorded — the module declares nothing this
+                # pass imports.
+                _intr_renames = {
+                    (loc or "").lower(): (orig or "").lower()
+                    for loc, orig in stmt.rename_pairs
+                    if (loc or "").lower() != (orig or "").lower()}
+                if _intr_renames:
+                    key = (fid, uname)
+                    module_rename_map.setdefault(key, {}).update(
+                        _intr_renames)
                 continue
             mod_vars = module_vars.get(module_name, [])
             visibility = module_visibility.get(module_name, {})
@@ -2447,9 +2496,19 @@ class ModuleUsePass(Pass):
             for acc in public_accessible:
                 _flatten_alias(acc, exports.get(acc) if exports else None)
             for lname, oname in rename_pairs:
+                # Both spellings are SYMBOL-TABLE keys, which are lowercased
+                # everywhere they are written and every consumer lowercases
+                # the name it looks up.  Keeping the source's case here made
+                # the alias invisible to those lookups (measured:
+                # gap_dg_allocate_with_mold_1's
+                # ``use M, UnstructuredGridImageForm => UnstructuredGridImageSiloForm``
+                # left ``type(UnstructuredGridImageForm)`` naming a struct no
+                # header defines).
+                lname = (lname or "").lower()
+                oname = (oname or "").lower()
                 if lname not in imported:
                     imported.append(lname)
-                _entry = (exports or {}).get(oname.lower())
+                _entry = (exports or {}).get(oname)
                 rename_updates[lname] = (_entry or {}).get("declared") or oname
         else:
             imported = list(public_accessible)

@@ -21,6 +21,10 @@ from typing import Any, Callable, List, Optional, Set, Tuple
 
 from src.hir.nodes import HirArrayRef, HirDim, HirExpr, HirLiteral
 from src.symbol_table import ScopedSymbolTable
+# The constant-extent fold is pure arithmetic over an expression STRING — no
+# Fortran or HIR knowledge — so it lives one layer down where ``cpp_ir`` can
+# reach it without importing ``hir``.
+from src.const_extent import fold_const_extent
 
 
 def cpp_name_of(gs: Optional[ScopedSymbolTable], name: str) -> str:
@@ -124,7 +128,8 @@ def _operand_str(child: Optional[HirExpr], rendered: str,
 
 def dim_bound_to_str(expr: Optional[HirExpr],
                      resolve_name: Callable[[str], Optional[str]],
-                     is_raw_array: Optional[Callable[[str], bool]] = None
+                     is_raw_array: Optional[Callable[[str], bool]] = None,
+                     resolve_call: Optional[Callable[[Any], Optional[str]]] = None
                      ) -> Optional[str]:
     """Convert a parsed dimension-bound ``HirExpr`` to a C++ expression string.
 
@@ -134,8 +139,13 @@ def dim_bound_to_str(expr: Optional[HirExpr],
     answers whether that name is backed by a raw C array (the caller's
     ``raw_names`` set); it is consulted ONLY for array-element bounds,
     and defaults to "no" so callers without a symbol table keep the previous
-    behaviour.  Returns ``None`` when the expression is outside the supported
-    constant/symbolic subset.
+    behaviour.  ``resolve_call(call)`` is consulted FIRST for a call node and
+    answers it as a whole; it exists for an inquiry over a variable whose
+    VALUE is a fact about a declaration rather than about the name — the
+    result variable's own ``LEN``, whose length is the function's result
+    character length specifier (``dimension r(len(r)+1)``).  ``None`` falls
+    through to the ordinary intrinsic rendering.  Returns ``None`` when the
+    expression is outside the supported constant/symbolic subset.
     """
     from src.hir.nodes import (
         HirLiteral, HirVariable, HirBinaryOp, HirUnaryOp, HirFunctionCall,
@@ -151,7 +161,8 @@ def dim_bound_to_str(expr: Optional[HirExpr],
         name = (expr.name or "").lower()
         return resolve_name(name) or name
     if isinstance(expr, HirUnaryOp):
-        operand_str = dim_bound_to_str(expr.operand, resolve_name, is_raw_array)
+        operand_str = dim_bound_to_str(expr.operand, resolve_name, is_raw_array,
+                                       resolve_call)
         if operand_str is None:
             return None
         # A unary parent is the tightest binding there is, so its operand is
@@ -159,8 +170,10 @@ def dim_bound_to_str(expr: Optional[HirExpr],
         guarded = _operand_str(expr.operand, operand_str)
         return f"-{guarded}" if expr.op == "-" else f"+{guarded}"
     if isinstance(expr, HirBinaryOp):
-        left = dim_bound_to_str(expr.left, resolve_name, is_raw_array)
-        right = dim_bound_to_str(expr.right, resolve_name, is_raw_array)
+        left = dim_bound_to_str(expr.left, resolve_name, is_raw_array,
+                                resolve_call)
+        right = dim_bound_to_str(expr.right, resolve_name, is_raw_array,
+                                 resolve_call)
         if left is None or right is None:
             return None
         if expr.op == "**":
@@ -174,8 +187,15 @@ def dim_bound_to_str(expr: Optional[HirExpr],
         return (f"{_operand_str(expr.left, left, expr.op)} {expr.op} "
                 f"{_operand_str(expr.right, right, expr.op)}")
     if isinstance(expr, HirArrayRef):
-        return _array_element_to_str(expr, resolve_name, is_raw_array)
+        return _array_element_to_str(expr, resolve_name, is_raw_array,
+                                     resolve_call)
     if isinstance(expr, HirFunctionCall):
+        if resolve_call is not None:
+            # A call the caller can answer as a whole (the result variable's
+            # own LEN — see the docstring) outranks the intrinsic table.
+            answered = resolve_call(expr)
+            if answered is not None:
+                return answered
         c_name = runtime_name(expr.name or "")
         # A type-directed generic (MAX/MIN) needs its operand type, which a
         # dimension bound does not carry: the bound subset is integer
@@ -197,7 +217,8 @@ def dim_bound_to_str(expr: Optional[HirExpr],
             # itself.  Narrow explicitly — a ``getattr`` default would be
             # checked against the wrong type.
             inner = a.expr if isinstance(a, HirCallArg) else a
-            s = dim_bound_to_str(inner, resolve_name, is_raw_array)
+            s = dim_bound_to_str(inner, resolve_name, is_raw_array,
+                                 resolve_call)
             if s is None:
                 return None
             args.append(s)
@@ -207,7 +228,8 @@ def dim_bound_to_str(expr: Optional[HirExpr],
 
 def _array_element_to_str(expr: HirArrayRef,
                           resolve_name: Callable[[str], Optional[str]],
-                          is_raw_array: Optional[Callable[[str], bool]]
+                          is_raw_array: Optional[Callable[[str], bool]],
+                          resolve_call: Optional[Callable[[Any], Optional[str]]] = None
                           ) -> Optional[str]:
     """Render an array ELEMENT used as an array bound.
 
@@ -236,7 +258,7 @@ def _array_element_to_str(expr: HirArrayRef,
     cpp = resolve_name(name) or name
     if not expr.indices or any(isinstance(i, list) for i in expr.indices):
         return None  # a section is not an element
-    idx_strs = [dim_bound_to_str(i, resolve_name, is_raw_array)
+    idx_strs = [dim_bound_to_str(i, resolve_name, is_raw_array, resolve_call)
                 for i in expr.indices]
     if any(s is None for s in idx_strs):
         return None
@@ -269,77 +291,9 @@ def _lit_to_str(expr: HirLiteral) -> Optional[str]:
     return None
 
 
-def fold_const_extent(s: str) -> str:
-    """Fold a constant integer extent expression to its value.
-
-    An upper bound spelled as an expression reaches here as a string —
-    ``B(6,6*8,4)`` renders ``"6 * 8"``, which MYSTRAN's MITC_ADD_TO_B
-    declares verbatim.  That is a compile-time constant precisely when it
-    names nothing, and while it stays a string every consumer is told the
-    shape is a RUNTIME fact: the dummy binds as the runtime-extent
-    ``f2c::arr`` instead of the folding ``farrs_view``, and each element
-    access recomputes the whole index in a per-dimension loop.
-
-    Measured: ``tests/perf/perf_elem_dummy_update.f`` 6.70x, and on the
-    corpus routine itself 83 instructions against gfortran's 22 — gfortran
-    hoists the index and vectorizes, g++ does neither.
-
-    Only ``+ - *`` over integer literals and parentheses is folded.  ``/``
-    and ``**`` are left alone deliberately: Fortran truncates integer
-    division toward zero where Python floors it, and ``**`` can be spelled
-    with the same characters as multiplication — folding either would invent
-    a divergence rather than remove one.
-    """
-    if not isinstance(s, str):
-        return s
-    t = s.strip()
-    if not t or '**' in t or not re.fullmatch(r'[0-9+\-*() ]+', t):
-        return s
-    v = _eval_int_const(t)
-    return str(v) if v is not None else s
-
-
-def _eval_int_const(t: str) -> Optional[int]:
-    """Evaluate ``+ - *`` over integer literals, or None.
-
-    Deliberately not ``eval``/``ast.literal_eval``: the string is already
-    restricted to that character set, and walking the three operators that
-    set allows is both narrower than either and immune to whatever the
-    expression could otherwise mean.  ``ast.literal_eval`` would also reject
-    ``6*8``, which is the case this exists for.
-    """
-    try:
-        node = ast.parse(t, mode='eval').body
-    except SyntaxError:
-        return None
-
-    def ev(n: Any) -> Optional[int]:
-        if isinstance(n, ast.Constant):
-            return n.value if isinstance(n.value, int) \
-                and not isinstance(n.value, bool) else None
-        if isinstance(n, ast.BinOp):
-            a, b = ev(n.left), ev(n.right)
-            if a is None or b is None:
-                return None
-            if isinstance(n.op, ast.Add):
-                return a + b
-            if isinstance(n.op, ast.Sub):
-                return a - b
-            if isinstance(n.op, ast.Mult):
-                return a * b
-            return None
-        if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.UAdd, ast.USub)):
-            v = ev(n.operand)
-            if v is None:
-                return None
-            return v if isinstance(n.op, ast.UAdd) else -v
-        return None
-
-    return ev(node)
-
-
 def array_layout(dimensions: List[HirDim], gs: Optional[ScopedSymbolTable],
-                 name_resolver: Optional[Callable[[str], Optional[str]]] = None
+                 name_resolver: Optional[Callable[[str], Optional[str]]] = None,
+                 call_resolver: Optional[Callable[[Any], Optional[str]]] = None
                  ) -> Tuple[List[str], List[str], bool, bool]:
     """Compute a CppArrayType layout from a ``HirDim`` list.
 
@@ -362,6 +316,13 @@ def array_layout(dimensions: List[HirDim], gs: Optional[ScopedSymbolTable],
     built in the CALLER's scope — supplies the C++ expression each dummy is
     bound to there.  A resolver that returns ``None`` falls back to the scope,
     so callers with nothing to add pass nothing.
+
+    ``call_resolver`` is forwarded to ``dim_bound_to_str`` for the same
+    cross-scope reason: a result extent may contain an INQUIRY whose answer
+    is a declaration fact of the DEFINING side (``dimension r(len(r)+1)`` —
+    the function's own result character length), which the caller can state
+    only by expanding that specifier.  ``None`` leaves every call to the
+    ordinary intrinsic rendering.
     """
     extents = []
     lower_bounds = []
@@ -377,7 +338,8 @@ def array_layout(dimensions: List[HirDim], gs: Optional[ScopedSymbolTable],
 
     def _bound_to_str(expr: HirExpr) -> str:
         return dim_bound_to_str(expr, _resolve_name,
-                                lambda n: is_param_array(gs, n)) or "0"
+                                lambda n: is_param_array(gs, n),
+                                call_resolver) or "0"
 
     for d in dimensions:
         if d.lower is not None:

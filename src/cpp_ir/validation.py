@@ -8,7 +8,7 @@ failed.
 """
 
 from __future__ import annotations
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Set
 
 from src.cpp_ir.nodes import (
     CppTranslationUnit, CppCompound, CppVarDecl,
@@ -170,16 +170,43 @@ def _validate_stmt_types(stmts: List[Any], func_name: str = "",
 
 
 def _validate_function_names(tu: CppTranslationUnit) -> List[Diagnostic]:
-    """Check that function names are unique within a translation unit."""
+    """Check that function names are unique within a translation unit.
+
+    The identity compared is the emitted C symbol — ``(module, name)`` — not
+    the bare Fortran name: two modules may each define ``my_get``, and both
+    definitions are legal because each is module-mangled.  Reading
+    ``func.name`` alone rejected such a file for a collision no C++ compiler
+    would see (gcc's use_24: MOD1%MY_GET vs MOD2%MY_GET).  Everything outside
+    a module keeps its raw name as the identity, exactly as before — a
+    PROGRAM's ``MAIN__`` entry is a whole-file fact, not a name two distinct
+    program units may share.
+    """
+    from src.abi.target import DEFAULT_TARGET
     diags: List[Diagnostic] = []
-    seen = set()
+    seen: Set[Any] = set()
     _fallback = _tu_loc(tu)
     for block in tu.extern_c_blocks:
         for func in block.functions:
-            if func.name in seen:
-                diags.append(_diag("V005", f"Duplicate function name: {func.name}",
+            # A BLOCK DATA initializer is emitted under its raw name with
+            # internal linkage (see ``_emit_constructor_body``) — mangling
+            # does not apply to it.
+            key: Any
+            if func.is_constructor:
+                key = func.name
+            elif func.module_name:
+                key = (func.module_name.lower(), func.name)
+            elif func.is_program:
+                # ``MAIN__`` is the entry symbol; two program units in one
+                # file are still two definitions of it.
+                key = DEFAULT_TARGET.program_entry_symbol()
+            elif func.is_bind_c:
+                key = func.name
+            else:
+                key = func.name
+            if key in seen:
+                diags.append(_diag("V005", f"Duplicate function name: {key}",
                                    _fallback))
-            seen.add(func.name)
+            seen.add(key)
     return diags
 
 

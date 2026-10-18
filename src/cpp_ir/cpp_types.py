@@ -276,6 +276,16 @@ class CppStringType(CppType):
                         # different character set, which is a different
                         # Fortran type — the only thing that tells two
                         # ``character(kind=...)`` type specs apart.
+    pointer_view: bool = False  # True for a CHARACTER POINTER whose LEN is
+                                # not a compile-time constant
+                                # (``character(:), pointer`` and
+                                # ``character(len=expr), pointer``).  The
+                                # association carries the TARGET's address
+                                # and length (F2018 7.4.4.2/9.7.2), which is
+                                # exactly ``f2c::fstring_view`` — an owning
+                                # string descriptor could only COPY the
+                                # target, which is the opposite of what a
+                                # pointer assignment means.
 
 
 def char_kind_of(cpp_type: Optional[CppType]) -> int:
@@ -300,6 +310,17 @@ def char_kind_of(cpp_type: Optional[CppType]) -> int:
     return 0
 
 
+def is_poly_cpp_type(t: Optional[CppType]) -> bool:
+    """True when *t* is the UNLIMITED POLYMORPHIC (``CLASS(*)``) descriptor.
+
+    ``KIND_POLY`` rather than a name test: the type is a descriptor whose
+    value carries its own DYNAMIC type (``runtime/f2c_class_desc.h``), and a
+    consumer that asks this question is asking whether the dynamic type is
+    not statically known — not how the type is spelled.
+    """
+    return isinstance(t, CppTemplateType) and t.kind == KIND_POLY
+
+
 def is_scalar_descriptor_type(t: Optional[CppType]) -> bool:
     """True when *t* is a SCALAR descriptor whose value IS the ABI object.
 
@@ -319,7 +340,25 @@ def is_scalar_descriptor_type(t: Optional[CppType]) -> bool:
     """
     if isinstance(t, CppTemplateType) and t.kind == KIND_SCALAR_PTR:
         return True
+    if isinstance(t, CppStringType) and getattr(t, 'pointer_view', False):
+        # A CHARACTER POINTER is the (address, length) object itself: its
+        # ``void*`` slot receives THAT object (the association), never its
+        # data field — handing over the field drops the length and makes the
+        # callee bind somebody else's bytes as the pointer.
+        return True
     return isinstance(t, CppStringType) and t.deferred and t.allocatable
+
+
+def is_ptr_array_descriptor_type(t: Optional[CppType]) -> bool:
+    """True when *t* is ``f2c::ptr_array<T>`` — a POINTER/allocatable array.
+
+    Such a dummy is bound as a REFERENCE to the caller's ``ptr_array``
+    object, so the ABI slot is the ADDRESS OF THE DESCRIPTOR.  A null slot
+    therefore means "disassociated", which is a state the body can ask about
+    (``ASSOCIATED``/``ALLOCATED``) — distinct from the storage a plain array
+    dummy receives.
+    """
+    return isinstance(t, CppTemplateType) and t.kind == KIND_PTR_ARRAY
 
 
 def is_fortran_character_cpp_type(t: Optional[CppType]) -> bool:
@@ -382,6 +421,11 @@ class CppReferenceType(CppType):
 KIND_COMMON_REF = "common_ref"
 KIND_PTR_ARRAY = "ptr_array"
 KIND_SCALAR_PTR = "scalar_ptr"
+# ``f2c::poly`` — the UNLIMITED POLYMORPHIC (``CLASS(*)``) scalar descriptor:
+# the value's address, the token naming its DYNAMIC type, and its CHARACTER
+# length (``runtime/f2c_class_desc.h``).  Its own kind, not a
+# ``CppNamedType``, so it is never resolved as a derived type.
+KIND_POLY = "poly"
 KIND_DESC_ARRAY = "desc_array"
 
 
@@ -408,6 +452,13 @@ class CppTemplateType(CppType):
     kind: str = ""
     name: str = ""
     element_type: Optional[CppType] = None
+    # The RANK a rank-erased container was DECLARED with, when the Fortran
+    # declaration stated one.  ``f2c::ptr_array<T>`` spells no rank (the
+    # object records its shape at run time), so a Fortran-level question
+    # about the DECLARED rank — ``RANK(p)``, ``SHAPE(p)``'s length, which
+    # fixes RESHAPE's result rank — has no other structured answer.  ``0``
+    # means "not modelled" (every other template), never "rank 0".
+    rank: int = 0
 
     def __post_init__(self) -> None:
         # A semantic kind without rendered text would silently emit an

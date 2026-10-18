@@ -32,6 +32,7 @@ from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppTemplateType, KIND_COMMON_REF, is_auto_cpp_type, is_void_cpp_type,
     collect_named_type_names, char_kind_of)
 from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation, CppMethodCall, contains_call, is_zero_init, CppExpression
+from dataclasses import fields as dataclass_fields
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident, unique_suffix as _unique_suffix
 from src.symbol_table import ScopedSymbolTable, unit_scope_key
@@ -371,39 +372,6 @@ def _extent_is_constant(extents: List[str], ctx: PassContext) -> bool:
     return True
 
 
-def _collect_stmt_var_names(stmts: List[Any]) -> Set[str]:
-    """Collect variable names referenced by CppIR statements (recursive).
-
-    Structured analogue of the old render-then-substring scan: only exact
-    ``CppVariableRef.name`` / ``CppVarDecl.name`` / ``CppGlobalVar.name``
-    field values are collected — a name inside a string literal, a comment,
-    or a longer identifier never matches.
-    """
-    from dataclasses import fields, is_dataclass
-
-    names: Set[str] = set()
-
-    def _walk(node: Any) -> None:
-        if not is_dataclass(node):
-            return
-        cls_name = type(node).__name__
-        if cls_name in ("CppVariableRef", "CppVarDecl", "CppGlobalVar"):
-            n = getattr(node, 'name', '')
-            if n:
-                names.add(n)
-        for f in fields(node):
-            val = getattr(node, f.name)
-            if isinstance(val, (list, tuple)):
-                for v in val:
-                    _walk(v)
-            else:
-                _walk(val)
-
-    for s in stmts:
-        _walk(s)
-    return names
-
-
 def _contained_address_refs(node: Any) -> Set[str]:
     """Every CONTAINS procedure NAME *node* hands out as a code address.
 
@@ -482,6 +450,35 @@ def _proc_scope_decl(hu: Any) -> CppVarDecl:
     name = f"_f2c_proc_scope_{hu.name.lower() if hu.name else 'main'}"
     return CppVarDecl(name=name,
                       type=CppFundamentalType(proc_scope_type_name(), 0))
+
+
+def _cpp_expr_names(expr: Any, names: Set[str]) -> bool:
+    """True when *expr* refers to any of *names* (lowercased).
+
+    A C++-level question, asked where the C++ IR is the only thing in hand:
+    a declaration initializer that names a CONTAINS sibling must be emitted
+    AFTER that sibling's lambda, because the lambda is the name's only
+    declaration.  Both spellings of a reference are read — a call
+    (``CppFunctionCall.name``) and a bare designator
+    (``CppVariableRef.name``) — since a procedure handed out as an address
+    is the second.
+    """
+    if not names or expr is None:
+        return False
+    if isinstance(expr, (CppFunctionCall, CppVariableRef)):
+        if (getattr(expr, 'name', '') or '').lower() in names:
+            return True
+    if not isinstance(expr, CppExpression):
+        return False  # a raw string or opaque payload — names nothing
+    for f in dataclass_fields(expr):
+        v = getattr(expr, f.name, None)
+        if isinstance(v, CppExpression):
+            if _cpp_expr_names(v, names):
+                return True
+        elif isinstance(v, (list, tuple)):
+            if any(_cpp_expr_names(x, names) for x in v):
+                return True
+    return False
 
 
 def _contains_sibling_calls(contains: List[Any]) -> Dict[str, Set[str]]:
@@ -666,12 +663,43 @@ def _build_struct_members(ctx_pass: PassContext
     """
     result: Dict[str, Dict[str, tuple]] = {}
     sd_dict = ctx_pass.struct_defs or {}
+    _parents: Dict[str, str] = {}
     for file_defs in sd_dict.values():
         for sd in file_defs:
             result[sd.name] = {
                 m.name: (m.type, list(m.array_extents) if m.array_extents else [])
                 for m in sd.members
             }
+            if getattr(sd, 'extends', ''):
+                _parents[sd.name] = sd.extends
+    # The EXTENDS(parent) component the emitter declares (F2018 7.5.1): the
+    # member chain resolves ``child%parent%...`` through this entry, so it is
+    # registered here beside the declared components.
+    from src.cpp_ir.cpp_types import CppNamedType
+    for name, parent in _parents.items():
+        result.setdefault(name, {}).setdefault(
+            parent.lower(), (CppNamedType(name=parent), []))
+    return result
+
+
+def _build_struct_component_defaults(ctx_pass: PassContext
+                                     ) -> Dict[str, List[tuple]]:
+    """``{struct_name: [(component, rendered_default), ...]}`` in declaration order.
+
+    F2018 7.5.9: a component's declared default initializes it when the
+    object is CONSTRUCTED.  A derived-type object bound into EQUIVALENCE
+    shared storage is never constructed (it is a reference into the
+    primary's bytes), so the defaults have to be replayed there — and the
+    values come from the same authority the struct emitter declares them
+    from (``ctx.struct_defs``), never from a second reading of the source.
+    """
+    result: Dict[str, List[tuple]] = {}
+    for file_defs in (ctx_pass.struct_defs or {}).values():
+        for sd in file_defs:
+            entries = [(m.name, m.init) for m in sd.members
+                       if m.init is not None and not m.array_extents]
+            if entries:
+                result[sd.name] = entries
     return result
 
 
@@ -737,6 +765,13 @@ def _is_equiv_view_alias(s: Any) -> bool:
             and init.template_name == ARR_TEMPLATE)
 
 
+# The methods a DECLARATION's lowering emits beside it to fix a run-time
+# property the C++ type cannot state (see ``_is_decl_lowering_companion``).
+# Anything else is executable code, even when its receiver is a declared
+# object.
+_DECL_COMPANION_METHODS = frozenset({"resize", "resize_each", "set_lbound"})
+
+
 class LowerToCppIRPass(Pass):
     """Orchestrate HIR → CppIR lowering via delegation to src.lowering.* modules.
 
@@ -762,11 +797,13 @@ class LowerToCppIRPass(Pass):
         "call_arg_counts", "call_arg_visible_counts", "call_arg_hidden_counts",
         "blockdata_inits", "blockdata_constructors",
         "callee_signatures", "entry_names",
-        "iface_descriptor_dummies",
+        "iface_descriptor_dummies", "iface_return_types",
+        "iface_param_types",
         "array_result_functions", "array_result_shapes",
         "array_result_dims", "file_id_to_header",
         "func_def_file",
-        "assumed_char_returns", "char_return_len_specs", "cray_pointer_names",
+        "assumed_char_returns", "char_return_len_specs",
+        "char_dummy_len_specs", "cray_pointer_names",
         "cray_pointee_names", "cray_ptr_to_pointees",
         "bind_c_interface_names", "bind_c_interface_params", "bind_c_results",
         "module_proc_members",
@@ -1004,8 +1041,11 @@ class LowerToCppIRPass(Pass):
             callee_signatures=ctx_pass.callee_signatures or {},
             subroutine_entry_names=ctx_pass.entry_names or set(),
             iface_descriptor_dummies=ctx_pass.iface_descriptor_dummies or {},
+            iface_return_types=ctx_pass.iface_return_types or {},
+            iface_param_types=ctx_pass.iface_param_types or {},
             assumed_char_returns=ctx_pass.assumed_char_returns,
             char_return_len_specs=ctx_pass.char_return_len_specs or {},
+            char_dummy_len_specs=ctx_pass.char_dummy_len_specs or {},
             array_result_functions=ctx_pass.array_result_functions or set(),
             array_result_shapes=ctx_pass.array_result_shapes or {},
             array_result_dims=ctx_pass.array_result_dims or {},
@@ -1830,14 +1870,22 @@ class LowerToCppIRPass(Pass):
         """
         if init.lstrip().startswith("{"):
             return init
-        if len(array_type.extents) != 1:
-            return init
-        try:
-            n = int(array_type.extents[0].strip())
-        except (TypeError, ValueError):
-            return init
-        if n < 0:
-            return init
+        # One element per ELEMENT of the array, whatever its rank: a C++
+        # braced list fills the flat storage, and Fortran's scalar expansion
+        # supplies every one of them.  Reading only extent 0 left a rank-N
+        # parameter array with a scalar initializer unexpanded — ``x(*,*)=a``
+        # where ``a`` folds to a scalar emitted ``static f2c_i4 x[1 * 2] = 0``
+        # ("array must be initialized with a brace-enclosed initializer",
+        # measured: gap_dg_implied_shape_4).
+        n = 1
+        for _e in array_type.extents:
+            try:
+                _k = int(str(_e).strip())
+            except (TypeError, ValueError):
+                return init
+            if _k < 0:
+                return init
+            n *= _k
         return "{" + ", ".join([init] * n) + "}"
 
     @staticmethod
@@ -1957,7 +2005,7 @@ class LowerToCppIRPass(Pass):
             # through the container), so it is emitted `static` without a
             # constexpr spelling.
             init_expr = self._param_init_expr_from_decl(
-                unit_param_decls.get(pname), pinit, ctx)
+                unit_param_decls.get(pname), pinit, ctx, pname)
             if pinit:
                 init = self._param_init_text(pinit)
                 if isinstance(emit_type, CppArrayType):
@@ -1982,7 +2030,8 @@ class LowerToCppIRPass(Pass):
         return decls
 
     def _param_init_expr_from_decl(self, decl: Any, init_str: str,
-                                   ctx: PassContext) -> Optional[Any]:
+                                   ctx: PassContext,
+                                   name: str = "") -> Optional[Any]:
         """The C++ initializer of a PARAMETER the constant fold could not state.
 
         THE rule for both PARAMETER scopes: a program-unit constant
@@ -2018,6 +2067,12 @@ class LowerToCppIRPass(Pass):
         Such an entry keeps the previous behaviour — no declaration, and the
         body's references fail loudly.
 
+        *name* selects the CONSTANT within *decl*.  One declaration may declare
+        several (``integer, parameter :: upper(2) = ubound(f), lower(2) =
+        lbound(f)``), each with its OWN initializer, so the first initialized
+        variable of the declaration is not the answer for the second — it
+        emitted ``lower = ubound(f)`` (measured: gap_dg_bound_simplification_1).
+
         Two authorities decide that an expression may be read here at all:
 
         * ``branch_scope.is_compiled`` — a declaration inside a conditional
@@ -2041,30 +2096,56 @@ class LowerToCppIRPass(Pass):
         for sym in decl.variables:
             if not sym.name or sym.init_value is None:
                 continue
-            if sym.is_array and sym.dimensions:
+            if name and sym.name.lower() != name.lower():
+                continue
+            _is_arr = (isinstance(sym.cpp_type, _CppArr)
+                       or bool(getattr(sym, 'is_array', False)))
+            if _is_arr:
                 # An array PARAMETER's C++ object is a CONTAINER, so its
                 # initializer must be a value of that container.  A braced
                 # element list is one (the constant fold states it when it
                 # can), and so is an EXPRESSION whose type IS the container —
-                # an array constructor or an array-valued operation such as
-                # ``**``.  The latter is the only shape available when the
-                # fold declines, and it is the right one for a container:
-                # lowering it in a VALUE context (never
-                # ``lower_as_initializer``, whose braced-list form cannot
-                # stand where an array value is meant) produces
+                # an array constructor, an array-valued operation such as
+                # ``**``, or a runtime intrinsic whose result type IS an array
+                # (``f2c::maxval(i, 1)``).  The latter shapes are the only
+                # ones available when the fold declines, and they are the
+                # right ones for a container: lowering in a VALUE context
+                # (never ``lower_as_initializer``, whose braced-list form
+                # cannot stand where an array value is meant) produces
                 # ``f2c::pow(...)``/``f2c::ac_values<T>(...)``, whose type is
-                # exactly the declaration's.  A bare C-array declaration has
-                # no such constructor and keeps the loud refusal.
-                if isinstance(sym.cpp_type, _CppArr) \
-                        and not getattr(sym.cpp_type, 'is_c_array', False):
-                    return lower_expr(sym.init_value, self._build_lower_ctx())
-                return None
-            if isinstance(sym.cpp_type, _CppArr):
-                return None
+                # exactly the declaration's.  An ELEMENTAL call over an array
+                # argument lowers to the ``f2c::ido`` GENERATOR — a lazy
+                # stream with no storage, which a container's initializer
+                # cannot take (gap_dg_len_trim's
+                # ``integer, parameter :: l4(1) = len_trim(a)``) — so it goes
+                # through ``f2c::to_array``, the runtime's materialization,
+                # the same one every other array-value position uses.  A bare
+                # C-array declaration has no such constructor and keeps the
+                # loud refusal.  Fortran has no scalar-valued initializer for
+                # an array constant (F2018 R769 requires an array value), so
+                # anything that does not lower to an array value keeps the
+                # previous behaviour: no declaration, and the body's
+                # references fail loudly.
+                if not isinstance(sym.cpp_type, _CppArr) \
+                        or getattr(sym.cpp_type, 'is_c_array', False):
+                    return None
+                from src.lowering.expr_hir import (
+                    _materialize_generator_operand as _mat_gen)
+                _av = lower_expr(sym.init_value, self._build_lower_ctx())
+                if _av is None:
+                    return None
+                return _mat_gen(_av, sym.init_value, None,
+                                self._build_lower_ctx())
+            # The result is a ``CppVarDecl``'s initializer, so the declaration
             # The result is a ``CppVarDecl``'s initializer, so the declaration
             # supplies the target type: lowered as one (see
-            # ``lower_as_initializer``).
-            return lower_as_initializer(sym.init_value, self._build_lower_ctx())
+            # ``lower_as_initializer``).  A scalar declaration is an
+            # initialized OBJECT in C++, so it accepts an expression whose
+            # operands are runtime calls (``f2c::epsilon(1.0e0)``).
+            _expr = lower_as_initializer(sym.init_value, self._build_lower_ctx())
+            if _expr is None:
+                continue
+            return _expr
         return None
 
     def _module_param_init_text(self, param_decls: Dict[str, Any], vname: str,
@@ -2086,7 +2167,7 @@ class LowerToCppIRPass(Pass):
         USE-imported reference to it, which inlines the expression.
         """
         expr = self._param_init_expr_from_decl(
-            param_decls.get(vname), "", ctx)
+            param_decls.get(vname), "", ctx, vname)
         return None if expr is None else expr.render()
 
     def _build_external_module_var_globals(self, ctx: PassContext,
@@ -2694,6 +2775,17 @@ class LowerToCppIRPass(Pass):
         (``TYPE(t) :: V = t(1, 2)``).
         """
         from src.hir.nodes import HirArrayConstructor, HirImpliedDo
+        # A PROCEDURE pointer's null initialization is the null CODE ADDRESS
+        # (C++ nullptr).  The data-pointer sentinel the NULL() intrinsic
+        # otherwise lowers to is a different entity (a disassociated DATA
+        # pointer with descriptor semantics) and does not convert to the
+        # ``void*`` a code address is stored in.
+        if init_val is not None and cpp_type is not None:
+            from src.hir.type_identity import is_procedure_cpp_type
+            from src.lowering.stmt_hir import _is_null_intrinsic_call
+            if is_procedure_cpp_type(cpp_type) \
+                    and _is_null_intrinsic_call(init_val):
+                return "nullptr"
         init_str = data_inits.get(vname)
         if init_str is not None:
             if isinstance(init_str, dict):
@@ -2986,7 +3078,13 @@ class LowerToCppIRPass(Pass):
         _, static_data_inited = emit_equiv_aliases(
             body, equiv_groups, declared,
             symtab=ctx.global_symbols, int_width=ctx.int_width,
-            equiv_data_inits=ctx._equiv_data_inits)
+            equiv_data_inits=ctx._equiv_data_inits,
+            # The buffers are hoisted to FILE scope, so their names must be
+            # unique within the file — and the unit is the owner that makes
+            # them so (two procedures of one file may each declare an
+            # EQUIVALENCE group over the same name).
+            buffer_scope=getattr(hu, 'name', '') or "",
+            struct_defaults=_build_struct_component_defaults(ctx))
         # Hoist the equivalence BUFFER to file scope when any member is SAVE'd
         # (e.g. DATA-initialized) or when the unit has ENTRY points.  In both
         # cases the buffer provides shared static storage; local arr aliases
@@ -3173,9 +3271,18 @@ class LowerToCppIRPass(Pass):
             hp.name.lower(): CppFundamentalType("void", 0)
             for hp in child_hu.params}
 
-        # Lower child body
+        # Lower child body.  ``ctx._equiv_data_inits`` is the per-unit DATA
+        # collection the EQUIVALENCE storage path reads; a child is lowered
+        # AFTER its host's ``_finalize_unit_body`` consumed the host's
+        # values, so the child starts from its own empty map and the host's
+        # entries are handed back afterwards (a sibling pair reusing a name
+        # must not inherit each other's initializers).
+        _saved_equiv_data_inits = ctx._equiv_data_inits
+        ctx._equiv_data_inits = {}
         child_body = self._lower_hir_body(child_hu.body, child_hu, ctx,
                                           child_declared)
+        _child_equiv_data_inits = ctx._equiv_data_inits
+        ctx._equiv_data_inits = _saved_equiv_data_inits
         if not child_body:
             child_body = []
         # The child body is a full lowered subprogram body (emitted as a
@@ -3187,6 +3294,19 @@ class LowerToCppIRPass(Pass):
         # redeclaration).
         from src.cpp_ir.transform import dedup_cpp_var_decls
         child_body = dedup_cpp_var_decls(child_body)
+
+        # The child's OWN implicitly-typed locals.  A CONTAINS child is a
+        # procedure in its own right, and a name it references without
+        # declaring is local to IT (F2018 19.5.4), so the host's declarations
+        # do not cover it.  The top-level unit path emits these through
+        # _add_unit_implicit_decls; without the same step here the child body
+        # named a variable no declaration created (gap_dg_dependency_56).
+        _child_implicit = (ctx.implicit_types or {}).get(
+            (child_hu.file_id, c_name), {})
+        if _child_implicit:
+            child_body = self._add_unit_implicit_decls(
+                child_hu, ctx, child_declared, child_body, _child_implicit,
+                c_name, False, [])
 
         # Bind the child's OWN USE-imported cross-file module variables to
         # local aliases, exactly like the top-level unit path
@@ -3203,6 +3323,26 @@ class LowerToCppIRPass(Pass):
             child_hu, ctx, child_body,
             host_unit_name=self._current_parent_unit_name)
 
+        # ── The child's OWN COMMON ──
+        # A CONTAINS child is a procedure in its own right and may declare
+        # its own COMMON (F2018 19.5.4 — the host's declarations do not
+        # cover it).  Binding it here, through the SAME one builder the
+        # top-level unit uses, keeps a child's ``common /b/ x`` pointing at
+        # the shared block instead of a fresh local (measured:
+        # gap_dg_aliasing_array_result_1, whose contained ``j`` read an
+        # unbound local ``cc``).
+        _child_common = getattr(self, '_current_common_blocks', []) or []
+        if _child_common:
+            _cc_names, _cc_excl = self._unit_common_exclusions(
+                child_hu, ctx, False, False)
+            if _cc_names:
+                child_body, _cc_early = self._apply_unit_common(
+                    child_hu, ctx, child_body, _child_common,
+                    {p.name.lower() for p in child_hu.params if p.name},
+                    _cc_names, _cc_excl)
+                if _cc_early:
+                    child_body = list(_cc_early) + child_body
+
         # The child's OWN PARAMETER constants, declared at the top of its
         # lambda body exactly as the top-level path declares them at the top
         # of its function body.  Without this the child's constants are never
@@ -3212,6 +3352,10 @@ class LowerToCppIRPass(Pass):
         # symbol no declaration creates (MYSTRAN ELEM_TRANSFORM_LBG's
         # NROW in GET_KE_OFFSET).
         _child_params_decl = self._build_unit_param_decls(ctx, child_hu)
+        # The declarations the lambda body already carries ahead of its own
+        # statements.  A result object's width is computed from THIS list
+        # (below), so the two insertions share one origin.
+        _prologue_len = len(_child_params_decl)
         if _child_params_decl:
             child_body = list(_child_params_decl) + child_body
 
@@ -3254,31 +3398,116 @@ class LowerToCppIRPass(Pass):
             # wrongly instead of failing to build.
             if _is_deferred_char_object(_auto_type, _result_sym):
                 from src.passes.char_len import CharLenPass as _CharLenPass
-                _spec = _CharLenPass._result_len_spec(
+                _spec = _CharLenPass._decl_len_spec(
                     child_hu, _result_name, ctx.global_symbols)
-                _len_expr = (lower_expr(_spec, self._build_lower_ctx())
+                # The specifier is lowered in the CHILD's context: it may
+                # name the child's dummies (``LEN(string)+l1``), so the
+                # C++ it renders belongs to the child's scope.  A nested
+                # call in it (``LEN(double(string))``) materializes a
+                # hidden-result buffer, which ``pending_char_ret`` hands to
+                # this loop's enclosing body lowering — already finished
+                # here — so the buffer would be referenced and never
+                # declared.  The pending list is drained HERE instead and
+                # emitted in the child's own prologue, which is the scope
+                # its declaration and use both belong to.
+                _lctx_len = self._build_lower_ctx()
+                _len_expr = (lower_expr(_spec, _lctx_len)
                              if _spec is not None else None)
+                _len_prelude: List[CppStatement] = []
+                if _lctx_len.pending_char_ret:
+                    from src.lowering.expr_hir import (
+                        _char_ret_prelude as _crp)
+                    _len_prelude = _crp(_lctx_len.pending_char_ret)
+                    _lctx_len.pending_char_ret = []
+                    _lctx_len.char_ret_call_memo.clear()
                 # Degenerate fallback (the marker is set but no usable
                 # specifier was retained): a zero length keeps the object
                 # valid; it cannot be a silently wrong nonzero constant.
                 child_auto_len = (_len_expr if _len_expr is not None
                                   else CppLiteral(value="0"))
                 child_ret = _auto_type
+        # A CHARACTER POINTER result with a runtime length
+        # (``character(len=i), pointer :: f``): the association supplies the
+        # ADDRESS and the declaration's own specifier supplies the LENGTH
+        # (F2018 7.4.4.2 — only a DEFERRED type parameter follows the
+        # target), so the result view's width is fixed here, at entry.
+        child_ptr_len: Optional[CppExpression] = None
+        child_ptr_len_prelude: List[CppStatement] = []
+        if (is_child_func and isinstance(child_ret, CppStringType)
+                and getattr(child_ret, 'pointer_view', False)
+                and not child_ret.deferred):
+            from src.passes.char_len import CharLenPass as _CLP2
+            _rspec = _CLP2._decl_len_spec(
+                child_hu, self._current_result_name or c_name,
+                ctx.global_symbols)
+            _lctx_p = self._build_lower_ctx()
+            _plen = (lower_expr(_rspec, _lctx_p)
+                     if _rspec is not None else None)
+            if _lctx_p.pending_char_ret:
+                from src.lowering.expr_hir import (
+                    _char_ret_prelude as _crp2)
+                child_ptr_len_prelude = _crp2(_lctx_p.pending_char_ret)
+                _lctx_p.pending_char_ret = []
+                _lctx_p.char_ret_call_memo.clear()
+            child_ptr_len = _plen
 
-        # Add return variable declaration for functions
-        if is_child_func and child_ret and not is_void_cpp_type(child_ret):
+        # Add return variable declaration for functions.  An ARRAY-valued
+        # child result has no scalar ``_ret_`` slot at all: its result
+        # variable is the body-local container the declaration emitted (see
+        # the lambda-return block below), and the function statement's
+        # type — which is what ``child_ret`` holds here — is the ELEMENT
+        # type, not an instantiable object (measured: ``f2c::fstring<-1>
+        # _ret_myfunc_;`` for ``character(len(ch)) :: chr(4)``, a
+        # non-instantiable type).
+        if (is_child_func and child_ret and not is_void_cpp_type(child_ret)
+                and not self._current_array_result_var):
             ret_var = f"_ret_{c_name}_"
-            child_body.insert(0, CppVarDecl(
-                name=ret_var, type=child_ret, init="{0}"))
+            # ``{0}`` is the zero-fill for a FUNDAMENTAL scalar only; a class
+            # type (the ``scalar_ptr`` a POINTER result takes, a deferred
+            # string) has several constructors a braced 0 could match, and the
+            # top-level path declares its result variable with no initializer
+            # at all.  Same rule here so the two result slots are spelled the
+            # same way.
+            from src.cpp_ir.cpp_types import CppFundamentalType as _CFT
+            from src.cpp_ir.cpp_types import CppStringType as _CStr2
+            # The CHARACTER pointer's (address, length) view is a class-like
+            # object despite its string type: its default constructor is the
+            # disassociated state, and a braced 0 matches no constructor, so
+            # it takes the class spelling.
+            _child_init = ("{0}" if isinstance(child_ret, _CFT)
+                           or (isinstance(child_ret, _CStr2)
+                               and not getattr(child_ret, 'pointer_view',
+                                               False))
+                           else None)
+            # AFTER the child's own PARAMETER declarations, which the result
+            # LENGTH SPECIFIER may name (``character(len=len(s)+l1+5)`` with
+            # ``integer, parameter :: l1 = 30``): the resize() companion
+            # below renders that specifier, so a result placed ahead of the
+            # constants referenced them before they were declared
+            # (measured: gap_dg_char_result_1's contained ``f3``).
+            child_body.insert(_prologue_len, CppVarDecl(
+                name=ret_var, type=child_ret, init=_child_init))
             if child_auto_len is not None:
                 # The runtime-length result's width is fixed ONCE, at entry —
                 # the same ``resize(<len-expr>)`` companion the declaration
                 # lowerer emits for an automatic-length local, and it must
                 # precede every use (a substr write pads/truncates to the
                 # current length, so the length has to be set first).
-                child_body.insert(1, CppExprStmt(expr_obj=CppMethodCall(
-                    target=CppVariableRef(name=ret_var), method="resize",
-                    args=[child_auto_len])))
+                child_body.insert(_prologue_len + 1,
+                                  CppExprStmt(expr_obj=CppMethodCall(
+                                      target=CppVariableRef(name=ret_var),
+                                      method="resize",
+                                      args=[child_auto_len])))
+                if _len_prelude:
+                    child_body[_prologue_len + 1:_prologue_len + 1] =                         _len_prelude
+            if child_ptr_len is not None:
+                child_body.insert(_prologue_len + 1,
+                                  CppExprStmt(expr_obj=CppMethodCall(
+                                      target=CppVariableRef(name=ret_var),
+                                      method="set_len",
+                                      args=[child_ptr_len])))
+                if child_ptr_len_prelude:
+                    child_body[_prologue_len + 1:_prologue_len + 1] =                         child_ptr_len_prelude
 
         # -fno-automatic gives EVERY local object of a procedure static
         # storage, and a CONTAINS child is a procedure in its own right —
@@ -3307,7 +3536,43 @@ class LowerToCppIRPass(Pass):
         # the symbol table already answers, and a SAVEd child local stayed an
         # ordinary lambda local — reset on every call, where gfortran keeps
         # the value (gap_dg_intrinsic_sign_2: `sign(bar(), -1)` must see 2).
-        self._mark_child_locals_static(child_hu, child_body, ctx)
+        # ── The child's OWN EQUIVALENCE ──
+        # A CONTAINS child is a procedure in its own right, so an
+        # ``equivalence (b, a(3))`` it declares is ITS declaration (F2018
+        # 19.5.4: the host's declarations do not cover it).  The groups are
+        # keyed by the child's unit in ``ctx.equiv_groups`` (EquivAnalyzerPass
+        # recurses through ``contains``), and the same emitter the top-level
+        # path uses builds the aliases here, scoped by the child's name so
+        # two procedures of one file never share a buffer (measured:
+        # gap_dg_equiv_7's contained ``int4_int4``, which kept ``a`` and
+        # ``b`` as unrelated storage and failed the DATA check).
+        _child_equiv_groups = self._current_unit_equiv_groups(ctx)
+        _child_equiv_names: Set[str] = set()
+        if _child_equiv_groups:
+            from src.lowering.equiv_hir import (
+                emit_equiv_aliases as _emit_equiv_aliases,
+                is_equiv_buffer_name as _is_equiv_buffer_name)
+            _emit_equiv_aliases(
+                child_body, _child_equiv_groups, child_declared,
+                symtab=ctx.global_symbols, int_width=ctx.int_width,
+                equiv_data_inits=_child_equiv_data_inits,
+                buffer_scope=child_hu.name or "",
+                struct_defaults=_build_struct_component_defaults(ctx))
+            for _g in _child_equiv_groups:
+                for _m in _g:
+                    _n = _m.get("name", "") if isinstance(_m, dict) else ""
+                    if _n:
+                        _child_equiv_names.add(_n.lower())
+            # DATA initialization implies SAVE (F2018 8.5.6), so the shared
+            # storage carrier needs static storage inside the lambda; the
+            # views declared into it must stay automatic (a static pointer
+            # would pin the address of the one buffer object).
+            for _s in child_body:
+                if isinstance(_s, CppVarDecl) and _is_equiv_buffer_name(_s.name):
+                    _s.is_static = True
+
+        self._mark_child_locals_static(child_hu, child_body, ctx,
+                                       exclude=_child_equiv_names)
 
         child_params = self._child_lambda_params(child_hu, ctx)        # A freshly built context: ``finalize_params`` reads it against the
         # CHILD unit that is current right now (``_enter_child_context``
@@ -3316,7 +3581,38 @@ class LowerToCppIRPass(Pass):
         _finalize_params(child_params, c_name, self._fresh_lower_ctx())
 
         # Lambda return
-        if is_child_func:
+        #
+        # An ARRAY-valued child result has no ``_ret_<name>_`` scalar slot: its
+        # result variable is the body-local container the declaration emitted
+        # (``_enter_child_context`` records it as ``array_result_var``, the
+        # same authority every reference maps through).  The lambda RETURNS
+        # that object by value — a lambda inside this translation unit may
+        # return a container, and the Fortran result IS the array value.  The
+        # old path returned ``_ret_<name>_``, an identifier no declaration
+        # creates, so every caller of such a function failed to compile
+        # (measured: ``g() /= f()`` over two contained array functions,
+        # gap_dg_pr81849).
+        _child_arr_ret = None
+        _arr_ret_ident = ''
+        if is_child_func and self._current_array_result_var:
+            # The body declaration carries the symbol's C++ name, which the
+            # ABI may have escaped away from the Fortran spelling (a result
+            # named after its function, ``function g()``, inside a lambda
+            # also named ``g`` → ``g_``).  Look it up on that authority — the
+            # symbol table's ``cpp_name`` — not on the Fortran name.
+            _arv_sym = ctx.global_symbols.get(self._current_array_result_var)
+            _arr_ret_ident = (getattr(_arv_sym, 'cpp_name', '')
+                              or self._current_array_result_var)
+            _child_arr_ret = next(
+                (s.type for s in child_body
+                 if isinstance(s, CppVarDecl)
+                 and s.name.lower() == _arr_ret_ident.lower()
+                 and isinstance(s.type, CppArrayType)), None)
+        ret_type: CppType
+        if is_child_func and _child_arr_ret is not None:
+            ret_type = _child_arr_ret
+            child_body.append(CppReturn(value=_arr_ret_ident))
+        elif is_child_func:
             ret_type = child_ret or CppFundamentalType("void", 0)
             ret_var = f"_ret_{c_name}_"
             child_body.append(CppReturn(value=ret_var))
@@ -3345,7 +3641,8 @@ class LowerToCppIRPass(Pass):
 
     def _mark_child_locals_static(self, child_hu: Any,
                                   child_body: List[CppStatement],
-                                  ctx: PassContext) -> None:
+                                  ctx: PassContext,
+                                  exclude: Optional[Set[str]] = None) -> None:
         """Give a CONTAINS child's SAVE'd locals static storage.
 
         The child is emitted as a lambda, so its declarations are in
@@ -3355,6 +3652,10 @@ class LowerToCppIRPass(Pass):
         array is not automatic — the same two authorities the top-level rule
         reads (`is_save`, `_extent_is_constant`), so the two paths cannot
         disagree about which locals a procedure's storage covers.
+
+        ``exclude`` holds the child's EQUIVALENCE members: their declarations
+        were replaced by views into the shared buffer (``emit_equiv_aliases``),
+        so there is nothing left here to mark and a view must NOT be static.
         """
         from src.cpp_ir.cpp_types import CppArrayType as _CAT
 
@@ -3388,6 +3689,8 @@ class LowerToCppIRPass(Pass):
             if sym is None or not getattr(sym, 'is_save', False):
                 continue
             if fname in param_names or fname in use_imported:
+                continue
+            if exclude and fname in exclude:
                 continue
             if sym.is_common or sym.is_external or sym.is_parameter:
                 continue
@@ -3495,10 +3798,34 @@ class LowerToCppIRPass(Pass):
             _csym = ctx.global_symbols.get(hp.name.lower())
             _ccpp_name = _csym.cpp_name \
                 if (_csym and _csym.cpp_name) else _cpname
+            # ALLOCATABLE / INTENT(OUT) come from the same symbol-table
+            # reader the top-level and ENTRY paths use: a CONTAINS child is
+            # a procedure in its own right, so its INTENT(OUT) allocatable
+            # dummy deallocates the caller's actual on entry exactly as a
+            # top-level one does.
+            from src.abi.calling import ownership_attrs as _own_attrs
+            # The child's CHARACTER dummy keeps the length its DECLARATION
+            # states (F2018 8.5.8), rendered in the child's own scope —
+            # exactly as ``unit_hir.build_unit_params`` does for a top-level
+            # unit.  The child's scope IS the current one here
+            # (``_enter_child_context`` ran before this), so host variables
+            # the specifier names are visible.
+            _c_declared_len = ""
+            if hp.is_assumed_char:
+                _c_spec = ((getattr(ctx, 'char_dummy_len_specs', None) or {})
+                           .get(self._current_unit_name, {})
+                           or {}).get(hp.name.lower())
+                if _c_spec is not None:
+                    from src.lowering.expr_hir import lower_expr as _cle
+                    _c_rendered = _cle(_c_spec, self._build_lower_ctx())
+                    if _c_rendered is not None:
+                        _c_declared_len = _c_rendered.render()
             child_params.append(CppParam(
                 name=_cpname, cpp_name=_ccpp_name, type=ptype,
                 is_void_ptr=True, is_optional=hp.is_optional,
-                is_assumed_char=hp.is_assumed_char))
+                is_assumed_char=hp.is_assumed_char,
+                assumed_char_len_expr=_c_declared_len,
+                **_own_attrs(_csym)))
             if needs_hidden_char_len(hp.is_assumed_char, ptype):
                 # Same hidden-length ABI as top-level units
                 # (unit_hir.build_unit_params — fixed-length CHARACTER
@@ -3543,6 +3870,11 @@ class LowerToCppIRPass(Pass):
             saved_result_name = self._current_result_name
             saved_unit_param_names = self._current_unit_param_names
             saved_parent_unit_name = getattr(self, '_current_parent_unit_name', '')
+            # ``_current_hu`` is the per-unit authority the result-slot and
+            # declared-type questions read; a child's lowering moves it, and
+            # everything after this call belongs to the HOST (or to an ENTRY
+            # of it), so it must come back with the rest of the context.
+            saved_current_hu = getattr(self, '_current_hu', None)
             saved_ret_type = ret_type
             # Sibling internal subprograms may call each other (host
             # association): emit callee lambdas before their callers.  A
@@ -3599,6 +3931,7 @@ class LowerToCppIRPass(Pass):
             self._current_result_name = saved_result_name
             self._current_unit_param_names = saved_unit_param_names
             self._current_parent_unit_name = saved_parent_unit_name
+            self._current_hu = saved_current_hu
             self._invalidate_lctx()  # context restored to parent
             ret_type = saved_ret_type
             # Insert lambda declarations after all variable declarations,
@@ -3625,9 +3958,26 @@ class LowerToCppIRPass(Pass):
             from src.cpp_ir.transform import _ASSIGN_OP as _assign_op
             body_decl_names = {s.name.lower() for s in body
                                if isinstance(s, CppVarDecl)}
+            # A declaration whose INITIALIZER names a CONTAINS child must sit
+            # after that child's lambda — the lambda is the only declaration
+            # of the name, so a statement ahead of it reads an undefined
+            # identifier.  A materialized ARRAY-VALUE actual is exactly such a
+            # declaration: ``call check_allocation([foo(), foo()])`` declares
+            # the constructor temporary in the prologue, and its initializer
+            # calls the contained ``foo`` (measured:
+            # gap_dg_alloc_comp_auto_array_4 emitted
+            # ``auto _f2c_arr_1 = f2c::array<string_t,1>({foo(), foo()});``
+            # above ``auto foo = ...``).  The prologue scan therefore stops
+            # in FRONT of such a declaration; everything after it is
+            # executable as far as the lambdas are concerned.
+            _lambda_names = {getattr(_lam, 'name', '').lower()
+                             for _lam in contains_lambdas
+                             if getattr(_lam, 'name', '')}
             insert_pos = 0
             for i, s in enumerate(body):
                 if isinstance(s, CppVarDecl):
+                    if _cpp_expr_names(s.init_expr, _lambda_names):
+                        break
                     insert_pos = i + 1
                     continue
                 if isinstance(s, CppExprStmt):
@@ -3643,16 +3993,22 @@ class LowerToCppIRPass(Pass):
                         # A declaration's initializer, wherever its storage
                         # lives: a SAVE'd local hoisted to file scope (removed
                         # declaration, `name = "HELLO"` left in place), a
-                        # COMMON member, or a body-declared object whose
-                        # automatic storage re-initializes on every entry
-                        # (`CHARACTER(LEN=n) :: name` with DATA — gfortran
-                        # -fno-automatic does NOT SAVE automatic-length
-                        # objects, so its re-seed is required).  None of them
-                        # is executable code: the prologue has no executable
-                        # statement that could reference the lambdas, so
-                        # scanning past them only ever moves the insertion
-                        # point later, which is safe.
-                        continue  # declaration initializer / prologue assign
+                        # COMMON member, or a body-declared object's own
+                        # declaration-initializer statement (``is_decl_init``
+                        # provenance).  None of them is executable code.
+                        #
+                        # An assignment WITHOUT that provenance to a name the
+                        # body DECLARES is not one of them — it is the unit's
+                        # first executable statement, and the lambdas must be
+                        # declared before it or a call to a CONTAINS sibling
+                        # names a lambda the source order has not reached yet
+                        # (measured: gap_dg_assign_12's ``r = f([arr])``
+                        # emitted ahead of ``auto f = ...``).
+                        _lhs_obj = eo.left
+                        if (getattr(s, 'is_decl_init', False)
+                                or getattr(_lhs_obj, 'name', '').lower()
+                                not in body_decl_names):
+                            continue  # declaration initializer / prologue assign
                 break
             # A unit that hands out an internal procedure's address declares
             # the activation's binding scope here, ahead of the lambdas whose
@@ -3895,20 +4251,11 @@ class LowerToCppIRPass(Pass):
                                    and s.name == ret_var_name for s in body)
                 if not has_ret_decl:
                     body.insert(0, CppVarDecl(name=ret_var_name, type=ret_type))
-            # Also declare ENTRY return variables that are referenced in the
-            # body (e.g. shared tail code reachable via GOTO from main body).
-            if hu.entries:
-                _body_refd = _collect_stmt_var_names(body)
-                for entry in hu.entries:
-                    entry_ret_name = f"_ret_{entry.name.lower()}_"
-                    if entry_ret_name not in _body_refd:
-                        continue
-                    has_entry_ret = any(isinstance(s, CppVarDecl)
-                                        and s.name == entry_ret_name
-                                        for s in body)
-                    if not has_entry_ret:
-                        body.insert(0, CppVarDecl(name=entry_ret_name,
-                                                  type=ret_type))
+            # No per-ENTRY result slot is declared: a function and its ENTRY
+            # points share ONE result variable (F2018 15.6.2.4), and
+            # ``expr_hir._ret_var_name`` maps every entry name to this unit's
+            # slot, so a shared tail statement writing ``c`` writes the same
+            # storage the function returns.
         return is_array_ret
 
     def _add_unit_implicit_decls(self, hu: Any, ctx: PassContext,
@@ -4047,6 +4394,11 @@ class LowerToCppIRPass(Pass):
         body, equiv_static_inited = self._hoist_equiv_save_storage(
             body, equiv_groups, equiv_var_names, hu, file_static_vars,
             shared_var_names, declared, ctx)
+        # The unit's COMMON view, kept for any CONTAINS child it lowers
+        # later: a child may declare its own COMMON (``common /b/ cc``) and
+        # needs the same binding to the shared block, or it reads a local
+        # copy (measured: gap_dg_aliasing_array_result_1's contained ``j``).
+        self._current_common_blocks = list(common_blocks or [])
         unit_common_member_names, exclude_vars = self._unit_common_exclusions(
             hu, ctx, is_prog, is_mod)
         body, early_decls = self._apply_unit_common(
@@ -4477,6 +4829,14 @@ class LowerToCppIRPass(Pass):
         eo = getattr(stmt, 'expr_obj', None)
         if not isinstance(eo, CppMethodCall):
             return False
+        # The METHOD is what makes the statement a companion: it fixes a
+        # property the declaration could not state in C++.  Keying on the
+        # target alone made EVERY method call on a body-declared object look
+        # like prologue — ``b.bind_from(ptr())`` was scanned past, so the
+        # CONTAINS lambda it names was inserted AFTER it and the call
+        # referenced an undeclared name (measured: gap_dg_class_result_6).
+        if eo.method not in _DECL_COMPANION_METHODS:
+            return False
         target = getattr(eo, 'target', None)
         if not isinstance(target, _VarRef):
             return False
@@ -4769,11 +5129,21 @@ class LowerToCppIRPass(Pass):
         if not (is_array_ret and self._array_result_name):
             return body
         _res_name = self._array_result_name
+        # The result variable's C++ identifier is the symbol's ``cpp_name``:
+        # a result named after its own function (``function tagged(str)``,
+        # whose result variable is also ``tagged``) is escaped to ``tagged_``
+        # because the lambda's identifier takes the plain spelling.  The
+        # reference side already maps the name through it, so the view must
+        # carry the same one or two declarations appear (measured: the body
+        # wrote ``tagged_`` while the view stayed an unfilled ``tagged``).
+        _res_sym = self._ctx.global_symbols.get(_res_name)
+        _res_ident = (getattr(_res_sym, 'cpp_name', '') or _res_name)
         from src.cpp_ir.cpp_types import CppArrayType as _ArrT
         _view_decl = None
         _new_body: List[CppStatement] = []
         for _s in body:
-            if isinstance(_s, CppVarDecl) and _s.name.lower() == _res_name:
+            if isinstance(_s, CppVarDecl) \
+                    and _s.name.lower() in (_res_name, _res_ident.lower()):
                 if isinstance(_s.type, _ArrT):
                     _view_decl = CppVarDecl(
                         name=_s.name, type=_s.type,
@@ -4792,7 +5162,7 @@ class LowerToCppIRPass(Pass):
             _shape = (self._ctx.array_result_shapes or {}).get(_res_name)
             if isinstance(_shape, _ArrT):
                 _new_body.insert(0, CppVarDecl(
-                    name=_res_name, type=_shape,
+                    name=_res_ident, type=_shape,
                     init_expr=CppLiteral(
                         value=self._array_result_view_init(_shape))))
         return _new_body

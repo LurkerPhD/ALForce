@@ -70,12 +70,17 @@ inline void visit_implied_value(T&& val, Visitor&& visit) {
 // ── Implied-DO range ───────────────────────────────────────────
 // Wraps a callable that produces values for each iteration
 
-template<typename Func>
+template<typename Func, typename T = int>
 struct implied_do {
-    int start, end, step;
+    // The control-variable TYPE, not a fixed ``int``: Fortran's implied-DO
+    // bounds carry whatever integer kind the loop variable has, and
+    // ``(i, i = 10000000000_8, ...)`` truncated to ``int`` yields a
+    // nonsensical (often empty) range — measured as a null data() buffer
+    // reaching a callee.  ``ido`` deduces T from the bound arguments.
+    T start, end, step;
     Func func;
 
-    implied_do(int s, int e, int st, Func f)
+    implied_do(T s, T e, T st, Func f)
         : start(s), end(e), step(st), func(f) {}
 
     // ── Materializing accessor ────────────────────────────────────
@@ -173,12 +178,12 @@ public:
     void for_each(Visitor&& visit) const {
         if (step == 0) return;
         if (step > 0) {
-            for (int _i = start; _i <= end; _i += step) {
+            for (T _i = start; _i <= end; _i += step) {
                 decltype(auto) val = func(_i);
                 visit_implied_value(val, visit);
             }
         } else {
-            for (int _i = start; _i >= end; _i += step) {
+            for (T _i = start; _i >= end; _i += step) {
                 decltype(auto) val = func(_i);
                 visit_implied_value(val, visit);
             }
@@ -188,19 +193,22 @@ public:
 
 // ── Helper to deduce template args ─────────────────────────────
 
-template<typename Func>
-inline implied_do<Func> ido(int start, int end, Func func) {
-    return implied_do<Func>(start, end, 1, func);
+template<typename S, typename E, typename Func>
+inline implied_do<Func, std::common_type_t<S, E>> ido(S start, E end, Func func) {
+    using T = std::common_type_t<S, E>;
+    return implied_do<Func, T>(T(start), T(end), T(1), func);
 }
 
-template<typename Func>
-inline implied_do<Func> ido(int start, int end, int step, Func func) {
-    return implied_do<Func>(start, end, step, func);
+template<typename S, typename E, typename St, typename Func>
+inline implied_do<Func, std::common_type_t<S, E, St>>
+ido(S start, E end, St step, Func func) {
+    using T = std::common_type_t<S, E, St>;
+    return implied_do<Func, T>(T(start), T(end), T(step), func);
 }
 
-// ── Specialize is_implied_do for implied_do<F> ──────────────────
+// ── Specialize is_implied_do for implied_do<F, T> ──────────────
 
-template<typename F> struct is_implied_do<implied_do<F>> : std::true_type {};
+template<typename F, typename T> struct is_implied_do<implied_do<F, T>> : std::true_type {};
 
 // ── Implied-DO that modifies external variable ──
 // For (i,i=2,3): for(i=2;i<=3;i++) emit the value of i via write chain
@@ -255,9 +263,9 @@ template<typename T> inline constexpr bool is_implied_do_v = is_implied_do<T>::v
 // so the two agree — in particular on the direction a descending
 // ``I=5,1,-1`` walks.  Declared here because this header owns the implied-DO
 // vocabulary and is visible before ``arr`` exists.
-template<typename Func>
-inline arr<typename implied_do<Func>::value_type, 1>
-to_array(const implied_do<Func>& ido);
+template<typename Func, typename T>
+inline arr<typename implied_do<Func, T>::value_type, 1>
+to_array(const implied_do<Func, T>& ido);
 
 // ── An ac-value-LIST as an ARRAY VALUE ────────────────────────
 //
@@ -280,16 +288,26 @@ to_array(const implied_do<Func>& ido);
 template <typename T, typename... Pieces>
 inline arr<T, 1> ac_values(const std::tuple<Pieces...>& pieces);
 
+// The same materialization for a constructor that STATES its CHARACTER
+// length (F2018 R770 ``[character(len=n) :: ...]``).  The stated type
+// parameters govern every ac-value — each is converted to the declared type
+// and length ([7.4.4.2]: the values are converted, padding or truncating as
+// CHARACTER assignment does) — so the width is an INPUT here, never the
+// maximum the ac-values happen to have.
+template <typename T, typename... Pieces>
+inline arr<T, 1> ac_values_len(std::ptrdiff_t len,
+                               const std::tuple<Pieces...>& pieces);
+
 // The member form of the same materialization, so a generator satisfies the
 // ``_has_to_arr`` array-operand hook every runtime assignment/comparison is
 // written against.  Out of line because ``arr`` is incomplete in the class
 // body; the body only needs the DECLARATION above, and is instantiated on
 // first use, by which time fortran_descriptor.h has defined ``to_array``.
-template<typename Func>
+template<typename Func, typename T>
 template<typename V, std::enable_if_t<!is_implied_do<std::decay_t<V>>::value,
                                       int>>
-arr<typename implied_do<Func>::value_type, 1>
-implied_do<Func>::to_arr() const {
+arr<typename implied_do<Func, T>::value_type, 1>
+implied_do<Func, T>::to_arr() const {
     return f2c::to_array(*this);
 }
 

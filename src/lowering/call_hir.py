@@ -18,9 +18,11 @@ from src.cpp_ir.expressions import (
     CppExpression, CppF2CAbiCall, CppDataRef,
     CppAddrOf, CppReinterpretCast, CppVariableRef,
     CppLiteral, CppFunctionCall, CppFunctionPtrCall, CppStringLen,
-    CppBinaryOp, CppF2CArg, CppFortranArrayRef,
+    CppBinaryOp, CppF2CArg, CppFortranArrayRef, CppMethodCall,
+    CppTemplateInstantiation,
 )
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppArrayType as _CppArrType,
+                                  CppTemplateType, KIND_PTR_ARRAY as _KPA,
                                   CppType)
 from src.hir.nodes import (
     HirCall, HirCallArg, HirExpr, HirParam, HirSubstringRef,
@@ -35,8 +37,13 @@ from src.lowering.expr_hir import (lower_expr, LowerContext, resolve_rename,
                                    _type_bound_binding,
                                    _resolve_struct_name,
                                    _is_array_value_expr,
+                                   _is_array_section_actual,
+                                   _section_value_expr,
                                    _array_value_descriptor,
-                                   abi_descriptor_actual_ref)
+                                   _array_element_value_descriptor,
+                                   abi_descriptor_actual_ref,
+                                   optional_dummy_void_slot
+                                   as _optional_dummy_void_slot)
 from src.abi.call_lowering import wrap_call_arg
 from src.abi.calling import needs_hidden_char_len, param_void_ptr_name
 from src.abi.names import F2C_INTEGER_CTOR, default_int_type_name
@@ -56,6 +63,45 @@ def _lower_arg_expr(ea: Optional[HirExpr], ctx: LowerContext) -> CppExpression:
 
 
 # ── Main entry point ──────────────────────────────────────────────
+
+def _elem_substr_copy_back(ea: Any, ctx: Any, value_expr: Any) -> Any:
+    """The copy-back statement for a substring-designated ARRAY SECTION.
+
+    ``call foo(a(:)(i:j))`` with a definable dummy: the elements cross
+    through a copy-in temporary (F2018 15.5.5.2), and the callee's writes
+    must land in the CALLER's array again.  The range is part of the
+    designator (R918), so the copy-back writes each element's substring —
+    the runtime's element-substring writer over the same section handle the
+    read side used — never the whole element (which would clobber the
+    characters outside the range).
+
+    ``None`` for any other reference, so the caller keeps its plain
+    assignment.
+    """
+    if not getattr(ea, 'elem_substr_section', False):
+        return None
+    from src.intrinsics import runtime_name as _rn
+    from src.lowering.expr_hir import _elem_substr_section_expr
+    _lo = (lower_expr(ea.start, ctx)
+           if getattr(ea, 'start', None) is not None
+           else CppLiteral(value="1"))
+    _hi = (lower_expr(ea.end, ctx)
+           if getattr(ea, 'end', None) is not None
+           else CppLiteral(value="-1"))
+    _sec = _elem_substr_section_expr(ea, ctx) if _lo is not None \
+        and _hi is not None else None
+    if _sec is None:
+        return None
+    # The source is the object the descriptor was built over — a container
+    # of owning strings, or the FLAT copy-in buffer with the element width
+    # it was made at (whose two-argument form states that).
+    _src = list(value_expr) if isinstance(value_expr, list) else [value_expr]
+    return CppExprStmt(expr_obj=CppFunctionCall(
+        name=_rn("ELEM_SUBSTR_WRITE_FLAT" if len(_src) > 1
+                 else "ELEM_SUBSTR_WRITE"),
+        args=[a for a in [_sec, _lo, _hi] + _src if a is not None],
+        is_intrinsic=True))
+
 
 def _arg_is_named_var(ea: Optional[HirExpr]) -> TypeGuard[HirVariable]:
     """True when *ea* is a variable reference — an argument that HAS a name.
@@ -129,6 +175,15 @@ def _call_arg_declared_type(ea: Optional[HirExpr],
     the value.  Every other COMMON member therefore keeps returning None,
     exactly as before.
     """
+    # A component access (``p%next``) carries its DECLARED type beside its
+    # value type: for a scalar POINTER/ALLOCATABLE component the value is the
+    # pointee while the object is the descriptor.  ExprTypeResolutionPass
+    # records that distinction on the node — the same field the ABI
+    # classifier reads — so the call site asks the same authority.
+    from src.cpp_ir.cpp_types import is_scalar_descriptor_type as _is_sd0
+    _dt0 = getattr(ea, 'declared_cpp_type', None)
+    if _is_sd0(_dt0):
+        return _dt0
     if not _arg_is_named_var(ea):
         return None
     from src.lowering.expr_hir import _unit_declared_cpp_type
@@ -136,6 +191,27 @@ def _call_arg_declared_type(ea: Optional[HirExpr],
     if _t is not None:
         return _t
     _gs = ctx.global_symbols.get(ea.name.lower())
+    # A SCALAR POINTER/ALLOCATABLE object is its descriptor, and that — not
+    # the POINTEE's value type the reference expression carries — is what the
+    # call site must see.  For a USE-imported module variable the symbol IS
+    # the declaration (the module's, which both sides share), so no second
+    # authority is needed.  Without this the call wrapper materialized a
+    # descriptor OVER a descriptor — ``scalar_ptr<point>(scalar_ptr<point>*)``
+    # has no constructor (measured: gap_dg_pr55330's ``call r(stdin, ...)``
+    # with ``type(point), pointer :: stdin``).
+    from src.cpp_ir.cpp_types import is_scalar_descriptor_type as _is_sd
+    if _gs is not None and _is_sd(getattr(_gs, 'cpp_type', None)):
+        return _gs.cpp_type
+    # A USE-IMPORTED module variable's type is the IMPORT record's — the
+    # module's own declaration, which both sides of the mixed build share.
+    # The using unit's own scope entry is a snapshot that can still hold the
+    # pre-wrap element type, so it must not answer this question.
+    from src.lowering.expr_hir import external_module_var_info as _emvi
+    _einfo = _emvi(ea.name.lower(), ctx.external_module_use, ctx.file_id,
+                   ctx.unit_name, getattr(ctx, 'parent_unit_name', ''),
+                   symbols=ctx.global_symbols)
+    if _einfo is not None and _is_sd(_einfo.get('cpp_type')):
+        return _einfo.get('cpp_type')
     if _gs is not None and getattr(_gs, 'is_common', False):
         from src.cpp_ir.cpp_types import CppStringType as _CppStrT4
         _ct = getattr(_gs, 'cpp_type', None)
@@ -297,6 +373,31 @@ def _callee_param_is_char(callee_params: List[HirParam], i: int,
     return False
 
 
+def _is_array_section_of_array(ea: Optional[HirExpr],
+                               ctx: LowerContext) -> bool:
+    """True when *ea* is a 1-D section of an ARRAY (``t(:)``, ``t(0:)``).
+
+    ``_is_array_section_actual`` asks the NODE's shape and excludes the
+    ``(:)`` spelling (the parser gives it no bound at all).  Which array the
+    section belongs to is a fact of the SYMBOL TABLE, so it is asked here:
+    a section of an ARRAY is an array value, while the same node spelling on
+    a CHARACTER scalar (``s(:)``) is a whole-string substring.
+    """
+    if not isinstance(ea, HirSubstringRef) or ea.target is not None:
+        return False
+    if not ea.name:
+        return False
+    sym = ctx.global_symbols.get(ea.name.lower())
+    if sym is None:
+        return False
+    # A POINTER array's rank lives in its container type (DeclResolutionPass
+    # moves it there and clears ``is_array``), and it is still an array
+    # value — ``t(:)`` on ``integer, pointer :: t(:)``.
+    _ct = getattr(sym, 'cpp_type', None)
+    return bool(getattr(sym, 'is_array', False)) or (
+        isinstance(_ct, CppTemplateType) and _ct.kind == _KPA)
+
+
 def _is_variable_substring(ea: Optional[HirExpr], ctx: LowerContext) -> bool:
     """True when *ea* is a HIR variable-substring reference.
 
@@ -326,7 +427,8 @@ def _is_variable_substring(ea: Optional[HirExpr], ctx: LowerContext) -> bool:
 def _build_call_args(stmt: HirCall, ctx: LowerContext,
                      callee_params: List[HirParam], temp_counter: int,
                      void_ptr_signature: bool = False,
-                     iface_descriptor_flags: Optional[List[bool]] = None
+                     iface_descriptor_flags: Optional[List[bool]] = None,
+                     post_stmts: Optional[List[CppStatement]] = None,
                      ) -> Tuple[List[CppStatement], List[CppExpression], int]:
     """Build wrapped ABI argument lists (visible + hidden) for a HirCall.
 
@@ -340,6 +442,11 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
     for a callee whose declaration is an INTERFACE the caller holds without a
     signature — see ``_callee_param_is_descriptor``.
     """
+    # Imported here for the WHOLE function, not inside the branches that use
+    # it: an ``import ... as _rn`` ANYWHERE in a function binds ``_rn`` as a
+    # local for all of it, so a branch that ran first and used it earlier
+    # raised ``UnboundLocalError`` (measured: gap_dg_PR85868A).
+    from src.intrinsics import runtime_name as _rn
     extra_stmts: List[CppStatement] = []
     call_args: List[CppExpression] = []
     hidden_args: List[CppExpression] = []
@@ -353,6 +460,22 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
         ea = a.expr if isinstance(a, HirCallArg) else a
         arg_expr = _lower_call_arg_expr(ea, ctx)
         abi = getattr(a, 'arg_abi', '') or "scalar"
+        # An actual that IS this unit's OPTIONAL dummy carries its presence in
+        # its own ABI slot: when the dummy is absent the callee's dummy must be
+        # absent too (F2018 15.5.2.12), and only a null slot says that.  The
+        # ordinary wrapping dereferences the (null) slot to take an address,
+        # which is UB and SEGV'd as soon as the callee looked.
+        absent_slot = (_optional_dummy_void_slot(ea.name.lower(), ctx)
+                       if _arg_is_named_var(ea) else None)
+        # Only a SCALAR actual's slot holds the same object the callee binds;
+        # an array/descriptor actual's slot holds THAT object, and the
+        # ordinary wrapping is what turns it into the data pointer (a null
+        # data pointer when the dummy is absent) — see the arms below.
+        _absent_is_scalar = (absent_slot is not None
+                             and isinstance(
+                                 _call_arg_declared_type(ea, ctx)
+                                 or getattr(ea, 'cpp_type', None),
+                                 CppFundamentalType))
         chl = getattr(a, 'char_len', 0)
         is_raw_ptr = _call_arg_is_raw_ptr(ea, ctx)
         is_descriptor_view = _call_arg_is_descriptor_view(ea, ctx)
@@ -411,7 +534,8 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
         # address of the initializer list's own temporary — a value with the
         # right bytes and no descriptor shape.  The dummy decides the ABI, so
         # ask it for such an actual too; the temporary is materialized below.
-        _array_value = _is_array_value_expr(ea)
+        _array_value = (_is_array_value_expr(ea, ctx)
+                        or _is_array_section_actual(ea))
         if _array_value and callee_params and i < len(callee_params):
             _hp = callee_params[i]
             callee_dummy_assumed_shape = (
@@ -422,6 +546,96 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
         # body below (which reads its element type / extents / bounds).
         _hp_dims = (_hp.cpp_type if callee_dummy_assumed_shape
                     and isinstance(_hp.cpp_type, _CppArrType) else None)
+        # A POINTER ARRAY actual (``f2c::ptr_array<T>``) bound to an ordinary
+        # ARRAY dummy.  DeclResolutionPass moves a pointer's rank into that
+        # type wrapper and clears ``is_array``, so the array arms never see
+        # it and the actual crossed as a POINTER TO THE WRAPPER object — the
+        # callee then read the wrapper's own fields as elements (measured:
+        # ``y(2) /= 2`` in gap_dg_contiguous_8's ``call assumed_size(a(::1))``,
+        # where the first ``call assumed_size(a)`` passed ``&a``).
+        # The type is read from the CURRENT unit's symbol, not the HIR node:
+        # a POINTER dummy's expression node is typed by its ELEMENT (the rank
+        # moved into the declaration's wrapper type), while the declaration
+        # itself — the object the call passes — is the wrapper.
+        _ptr_sym = (ctx.global_symbols.get(ea.name.lower())
+                    if _arg_is_named_var(ea) else None)
+        _ptr_act_type = (getattr(_ptr_sym, 'cpp_type', None)
+                         if _ptr_sym is not None else None)
+        if (callee_params and i < len(callee_params)
+                and isinstance(callee_params[i].cpp_type, _CppArrType)
+                and not callee_dummy_assumed_shape
+                and isinstance(_ptr_act_type, CppTemplateType)
+                and _ptr_act_type.kind == _KPA):
+            # The object such a dummy binds is the array's STORAGE — the
+            # pointer itself, NOT ``f2c_arg`` of it: that helper's scalar
+            # overload takes the ADDRESS of its argument, which for a
+            # ``T*`` value is the address of a temporary pointer (measured:
+            # the callee read the stack slot as its first element).
+            call_args.append(CppMethodCall(target=arg_expr, method="data",
+                                           args=[]))
+            n_present_visible += 1
+            continue
+        # A POINTER dummy bound to a POINTER actual: both denote a
+        # ``f2c::ptr_array`` DESCRIPTOR, and the callee's slot IS that
+        # object (its own lower bound / extent live in it, so the association
+        # must share it, F2018 12.5.2.3).  ``f2c_arg`` would unwrap the
+        # pointer to its element buffer — the same ABI class the views take —
+        # and the callee would then read the first elements as the
+        # descriptor's fields (measured: gap_dg_char_result_4's
+        # ``f1(ap)`` read ``a(1)`` as ``data_`` and SIGSEGV'd).
+        _cp_i = (callee_params[i].cpp_type
+                 if callee_params and i < len(callee_params) else None)
+        if (isinstance(_cp_i, CppTemplateType)
+                and _cp_i.kind == _KPA
+                and isinstance(_ptr_act_type, CppTemplateType)
+                and _ptr_act_type.kind == _KPA
+                and _arg_is_named_var(ea)):
+            call_args.append(CppAddrOf(inner=arg_expr))
+            n_present_visible += 1
+            continue
+        # A POINTER dummy bound to an ARRAY actual (``call p(t(:), e)``,
+        # ``call p(a, e)`` where ``a`` is not a pointer).  The dummy's slot
+        # holds a ``ptr_array`` DESCRIPTOR, and an array value/section is not
+        # one — handing over ``f2c_arg`` of it gave the callee the address of
+        # whatever container the section lowered to, so its ``a(1)`` read
+        # that object's own bytes (measured: gap_dg_PR85868A's ``call
+        # p(t(:), e(4))``).  F2018 9.7.1.2/15.5.2.4 make the association a
+        # descriptor over the array with the DUMMY's own lower bound, which
+        # ``f2c::ptr_array_view`` builds; ``f2c_arg`` keeps that temporary
+        # alive for the full call expression.
+        _cp_ia = (callee_params[i].cpp_type
+                  if callee_params and i < len(callee_params) else None)
+        _ia_elem = (_cp_ia.element_type
+                    if isinstance(_cp_ia, CppTemplateType) else None)
+        if (isinstance(_cp_ia, CppTemplateType)
+                and _cp_ia.kind == _KPA
+                # The view template needs the dummy's ELEMENT type; a template
+                # that does not model one is left to the generic slot rather
+                # than emitted over a guessed type.
+                and _ia_elem is not None
+                # Only an ARRAY actual: a section or a whole array value.
+                # ``NULL()`` (a disassociated pointer) and any scalar keep
+                # their existing slot — wrapping one built a descriptor over
+                # a type with no data(), which does not compile.
+                and (abi == "array"
+                     or isinstance(getattr(ea, 'cpp_type', None), _CppArrType)
+                     or _array_value
+                     or _is_array_section_of_array(ea, ctx))
+                and not (isinstance(_ptr_act_type, CppTemplateType)
+                         and _ptr_act_type.kind == _KPA)):
+            from src.abi.types import type_to_string as _tts2
+            ctx.select_counter += 1
+            _pvn = f"_f2c_parr_{ctx.select_counter}"
+            extra_stmts.append(CppVarDecl(
+                name=_pvn, type=CppFundamentalType("auto", 0),
+                init_expr=CppTemplateInstantiation(
+                    template_name=_rn("PTR_ARRAY_VIEW"),
+                    template_args=[_tts2(_ia_elem)],
+                    ctor_args=[_section_value_expr(arg_expr)
+                               if _array_value else arg_expr])))
+            call_args.append(CppAddrOf(inner=CppVariableRef(name=_pvn)))
+            n_present_visible += 1
+            continue
         # A CHARACTER assumed-shape dummy takes a DESCRIPTOR (its callee binds
         # one — ``abi.calling._emit_assumed_char_derefs``), and this lowering
         # can build that descriptor only from a whole named array or an
@@ -435,19 +649,80 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
         if (callee_params and i < len(callee_params)
                 and _is_as_char_arr(callee_params[i].cpp_type)
                 and not _arg_is_named_var(ea) and not _array_value):
+            # A section (``v%s``) or a single element (``words(i)``) of a
+            # CHARACTER array: the section denotes an ARRAY, so Fortran
+            # associates it with the dummy through a copy-in temporary
+            # (F2018 15.5.5.2) — exactly the temporary ``arr`` already is.
+            # Build that temporary and the descriptor over it; only a shape
+            # this build cannot name declines, and then the loud refusal
+            # below stands rather than corrupting the callee's descriptor.
+            _mat = _array_element_value_descriptor(
+                ea, arg_expr, callee_params[i].cpp_type, ctx, extra_stmts)
+            if _mat is not None:
+                _vdesc, _vlen, _vtemp = _mat
+                call_args.append(_vdesc)
+                if _vlen is not None:
+                    hidden_args.append(_vlen)
+                n_present_visible += 1
+                # COPY-OUT, the same association rule the ``_array_value``
+                # arm below states: the dummy is bound to a copy-in
+                # temporary (F2018 15.5.5.2), so a definable dummy's writes
+                # must be copied back into the CALLER's elements.  An
+                # element-wise substring section (``a(:)(i:j)``) writes back
+                # through the same range, on the same element positions.
+                _hp_sec = (callee_params[i] if i < len(callee_params)
+                           else None)
+                if (str(getattr(_hp_sec, 'intent', '') or '').upper() != "IN"
+                        and post_stmts is not None):
+                    _tmp = _vtemp
+                    _cb = _elem_substr_copy_back(ea, ctx, _tmp)
+                    if _cb is not None:
+                        post_stmts.append(_cb)
+                    elif isinstance(_vtemp, CppVariableRef):
+                        post_stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
+                            left=arg_expr, op=" = ", right=_vtemp)))
+                continue
             raise ValueError(
                 "cannot pass a CHARACTER section / element to the "
                 f"assumed-shape dummy '{callee_params[i].name}' — this "
                 "lowering builds that descriptor only from a whole array")
         if callee_dummy_assumed_shape and _array_value:
-            _mat = _array_value_descriptor(ea, arg_expr, _hp_dims,
-                                           ctx, extra_stmts)
+            _mat = _array_value_descriptor(ea, _section_value_expr(arg_expr),
+                                           _hp_dims, ctx, extra_stmts)
             if _mat is not None:
-                _vdesc, _vlen = _mat
+                _vdesc, _vlen, _vtemp = _mat
                 call_args.append(_vdesc)
                 if _vlen is not None:
                     hidden_args.append(_vlen)
                 n_present_visible += 1
+                # COPY-OUT.  A SECTION bound to a (contiguous) assumed-shape
+                # dummy crosses through the copy-in temporary above; if the
+                # dummy is definable the caller's elements receive the
+                # callee's writes afterwards (F2018 15.5.5.2 — the pair is
+                # one association, and dropping the copy-back silently
+                # discarded every INTENT(OUT)/inout write; measured as a
+                # wrong RESULT, gap_dg_contiguous_8).  INTENT(IN) has nothing
+                # to copy back.
+                _hp_sec = (callee_params[i] if i < len(callee_params)
+                           else None)
+                _writable = (str(getattr(_hp_sec, 'intent', '') or '')
+                             .upper() != "IN"
+                             # Only a DEFINIABLE actual can receive the
+                             # copy-back.  An array VALUE (a constructor, an
+                             # elemental expansion, an implied-DO) has no
+                             # storage — Fortran's copy-out applies to a
+                             # designator, and ``value = ...`` on a generator
+                             # does not even compile.
+                             and not _is_array_value_expr(ea, ctx))
+                if _writable and post_stmts is not None:
+                    _cb = _elem_substr_copy_back(ea, ctx, _vtemp)
+                    if _cb is not None:
+                        post_stmts.append(_cb)
+                    else:
+                        _src = _vtemp[0] if isinstance(_vtemp, list) else _vtemp
+                        if isinstance(_src, CppVariableRef):
+                            post_stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
+                                left=arg_expr, op=" = ", right=_src)))
                 continue
             # NOT handled (a rank != 1 dummy, or an element type this build
             # cannot name) — and it must NOT fall through to the branch below,
@@ -463,6 +738,21 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             from src.abi.calling import char_array_elem_len
             assert _hp_dims is not None
             _rank = len(_hp_dims.extents)
+            from src.cpp_ir.cpp_types import is_poly_cpp_type as _is_poly_t
+            if _is_poly_t(_hp_dims.element_type):
+                # UNLIMITED POLYMORPHIC array dummy: its slot is the
+                # tag-carrying array descriptor (``runtime/f2c_class_desc.h``),
+                # not the native-array mirror.  An actual that already IS one
+                # crosses as itself; a concrete array crosses as a NON-OWNING
+                # descriptor over its own storage, so a write through the
+                # dummy lands on the caller's elements (F2018 15.5.2.4).
+                from src.abi.call_lowering import poly_array_view_arg
+                call_args.append(poly_array_view_arg(
+                    arg_expr, _rank, getattr(ea, 'cpp_type', None),
+                    ctx.int_width, ctx.real_width,
+                    dummy_bounds=_hp_dims.lower_bounds or []))
+                n_present_visible += 1
+                continue
             # ``ea`` is a named variable here: this branch is gated on the
             # callee dummy (and, for an array-valued actual, on
             # ``_array_value_descriptor`` having declined it above).
@@ -478,8 +768,20 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             # (measured: ``len(a)`` 0 where gfortran gives 6).  Same rule and
             # same helper as the expression form and the other call shapes.
             _dummy_is_char = _is_as_char_arr(_hp_dims)
+            # Set only by the copy-in branch below (a deferred-length
+            # CHARACTER actual, whose flat temporary is the object the
+            # copy-out reads).  Initialized here so the shared tail can test
+            # it whichever arm built the slot.
+            _flat_ref: Optional[CppVariableRef] = None
             _desc_actual = abi_descriptor_actual_ref(_an, ctx)
-            if _desc_actual is not None:
+            if _desc_actual is not None and absent_slot is not None:
+                # The actual is this unit's own ASSUMED-SHAPE dummy: its slot
+                # IS the caller's descriptor pointer, so forwarding it keeps
+                # presence (F2018 15.5.2.12) — an absent dummy's slot is null
+                # and the callee must see that, not the address of a body
+                # reference bound to nothing.
+                call_args.append(CppVariableRef(name=absent_slot))
+            elif _desc_actual is not None:
                 # The actual IS already the native descriptor — forward its
                 # address (stride/lbound preserved, ALLOCATE by the callee
                 # lands on the caller's object).  Named as the body knows it
@@ -530,11 +832,51 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                 # keyword (``default`` -> ``default_``) or a Fortran intrinsic
                 # (``size`` -> ``size_``) is renamed at the ABI boundary.
                 _ext_render = cpp_name_of(ctx.global_symbols, _an)
-                _elem_name, _data = descriptor_arg_parts(_hp_dims, arg_expr)
-                _dims = ", ".join(
-                    f"static_cast<ptrdiff_t>("
-                    f"{_ext_render}.extent({di}))"
-                    for di in range(_rank))
+                # A DEFERRED-length CHARACTER element (``fstring_dyn``) is a
+                # std::string apiece, so the actual's bytes are the strings'
+                # pointers, not characters — the callee's ``as_char_array``
+                # would read them as text.  Fortran associates such an actual
+                # through a flat copy-in temporary (F2018 15.5.5.2), so one
+                # is declared here (``char_array_flat``) and the descriptor
+                # is built over ITS characters.  ``_flat_ref`` is what the
+                # copy-out reads when the dummy is definable.
+                from src.abi.calling import is_deferred_char_array as _is_dc
+                from src.abi.names import (
+                    char_array_flat_fn_name as _cafn,
+                    char_array_unflat_fn_name as _caun)
+                from src.type_mapping import fstring_dyn_type_name as _fdtn
+                _flat_ok = bool(_dummy_is_char
+                                and _is_dc(getattr(ea, 'cpp_type', None)))
+                if _flat_ok:
+                    ctx.char_ret_temp_counter += 1
+                    _flat = f"_f2c_charflat_{ctx.char_ret_temp_counter}"
+                    _flat_ref = CppVariableRef(name=_flat)
+                    extra_stmts.append(CppVarDecl(
+                        name=_flat,
+                        type=CppFundamentalType(_fdtn(), 0),
+                        init_expr=CppFunctionCall(name=_cafn(),
+                                                  args=[arg_expr])))
+                _elem_name, _data = descriptor_arg_parts(
+                    _hp_dims, _flat_ref if _flat_ref is not None else arg_expr)
+                # The extents come from the ACTUAL's own representation: an
+                # array container answers ``extent(d)``, while a PARAMETER
+                # array whose shape is not compile-time is declared as the raw
+                # C array the initializer list attaches to and has no such
+                # member — its declared extents, which the type carries, are
+                # the same answer and the only one it can give.
+                _dim_srcs = None
+                _act_t = getattr(ea, 'cpp_type', None)
+                if isinstance(_act_t, _CppArrType) and _act_t.is_c_array \
+                        and _act_t.extents:
+                    _dim_srcs = list(_act_t.extents)[:_rank]
+                if _dim_srcs is not None and len(_dim_srcs) == _rank:
+                    _dims = ", ".join(
+                        f"static_cast<ptrdiff_t>({_e})" for _e in _dim_srcs)
+                else:
+                    _dims = ", ".join(
+                        f"static_cast<ptrdiff_t>("
+                        f"{_ext_render}.extent({di}))"
+                        for di in range(_rank))
                 # The dummy's declared lower bounds (arr(0:) → lbound 0) —
                 # the callee's index math is data[offset + Σ(idx−lb)·stride],
                 # so the descriptor must carry the DUMMY's bounds, not the
@@ -569,8 +911,33 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                         name=fortran_descriptor_type_name(
                             _elem_name, _rank) + "::from_contiguous",
                         args=_desc_args)))
-                call_args.append(CppAddrOf(
-                    inner=CppVariableRef(name=_dname)))
+                _slot: CppExpression = CppAddrOf(
+                    inner=CppVariableRef(name=_dname))
+                if absent_slot is not None:
+                    # Shape conversion (an explicit-shape OPTIONAL dummy
+                    # reaching an assumed-shape call) still has to say
+                    # "absent" — the rebuilt descriptor is a valid object, so
+                    # only the slot can carry the null.
+                    _slot = CppLiteral(value=(
+                        f"({_rn('PRESENT')}({absent_slot})"
+                        f" ? {_slot.render()} : nullptr)"))
+                call_args.append(_slot)
+            if _flat_ref is not None and _dummy_is_char \
+                    and str(getattr(callee_params[i] if i < len(callee_params)
+                                    else None, 'intent', '')
+                            or '').upper() != "IN":
+                # COPY-OUT: the callee wrote through the flat copy-in
+                # temporary, so the owning elements receive its characters
+                # back (F2018 15.5.5.2) — at the width the copy was made at.
+                from src.abi.names import (
+                    char_array_elem_len_fn_name as _caeln2)
+                extra_stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
+                    name=_caun(),
+                    args=[arg_expr, _flat_ref,
+                          CppFunctionCall(
+                              name=_caeln2(),
+                              args=[arg_expr])],
+                    is_intrinsic=True)))
             if _dummy_is_char:
                 _actual_t = getattr(ea, 'cpp_type', None)
                 _len_arg = char_array_hidden_len(
@@ -598,7 +965,34 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
             is_const_lvalue=is_const_lvalue,
             is_substr_lvalue=_is_variable_substring(ea, ctx),
             callee_dummy_is_descriptor=callee_dummy_is_descriptor,
+            # A procedure-pointer ACTUAL that is this unit's own DUMMY has no
+            # variable, only its ``_p_*`` slot; a VARIABLE or COMPONENT holds
+            # the address itself (see ``_wrap_external_dummy``).  The symbol
+            # table is the authority for which one this name is.
+            is_dummy_actual=(not isinstance(ea, _HirVar)
+                             or ctx.global_symbols.is_dummy_param(
+                                 ea.name.lower())),
+            poly_rank=getattr(a, 'poly_rank', 0),
             int_width=ctx.int_width, real_width=ctx.real_width)
+        if absent_slot is not None and abi == "scalar" \
+                and not callee_dummy_is_descriptor and _absent_is_scalar:
+            # A scalar dummy's ABI slot IS the address of its value, so the
+            # received slot is already the object the callee wants —
+            # including the null that says "absent".  Re-taking `&*slot`
+            # dereferences null and loses that fact.
+            wrapped = CppVariableRef(name=absent_slot)
+            # The wrapper's own statements were building the object this
+            # forwarding REPLACES.  Keeping them left a dead descriptor
+            # temporary in the block (``auto _f2c_desc_1 =
+            # f2c::scalar_ptr<T>(&x)``), which does not even compile: ``x``
+            # is already the descriptor, not its target.
+            xtra = []
+        elif absent_slot is not None and abi == "descriptor" \
+                and callee_dummy_is_descriptor:
+            # Both sides describe the same kind of object, so the received
+            # descriptor pointer IS the slot (and null when absent).
+            wrapped = CppVariableRef(name=absent_slot)
+            xtra = []
         extra_stmts.extend(xtra)
         call_args.append(wrapped)
         n_present_visible += 1
@@ -780,6 +1174,43 @@ def _lower_component_call(stmt: HirCall,
     return [call_stmt]
 
 
+class _IfaceDummy:
+    """One dummy of an INTERFACE procedure, as ``passed_object_dummy`` reads it.
+
+    That rule matches a ``PASS(arg-name)`` spec against the dummy NAMES of the
+    reached procedure, and a callee this conversion has no signature for —
+    every DEFERRED binding — states its dummies only in the interface
+    (F2018 15.4.3.2).  One attribute is all the rule asks for.
+    """
+
+    __slots__ = ("name",)
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+def bound_call_params(target: str, binding: Any,
+                      ctx: LowerContext) -> List[Any]:
+    """The reached procedure's dummy list, for the passed-object rule.
+
+    The callee's own signature is the answer when this conversion has one.
+    A DEFERRED binding (``procedure (iface) :: name``) has no target
+    procedure at all — the implementor is chosen at run time — so its
+    interface's dummy list is the only declaration of the dummies, and
+    without it no passed-object slot was injected at all (measured:
+    ``this%square(x)`` emitted ``square_(x)``, one argument short).
+    """
+    params = list(((ctx.callee_signatures or {}).get(target) or {})
+                  .get("params") or [])
+    if params:
+        return params
+    iface = (getattr(binding, 'iface', '') or '') if binding is not None else ''
+    if not iface:
+        return params
+    decl = (ctx.iface_param_types or {}).get(iface) or []
+    return [_IfaceDummy(name) for (name, _type, _rank) in decl]
+
+
 def _bound_call_stmt(stmt: HirCall, target: str,
                      binding: Any, ctx: LowerContext) -> HirCall:
     """Rewrite ``CALL o%name(args)`` as a direct call of the bound procedure.
@@ -799,8 +1230,7 @@ def _bound_call_stmt(stmt: HirCall, target: str,
     import dataclasses
     from src.hir.call_args import passed_object_dummy
     obj = getattr(stmt.called_via, 'target', None)
-    params = list(((ctx.callee_signatures or {}).get(target) or {})
-                  .get("params") or [])
+    params = bound_call_params(target, binding, ctx)
     pos = passed_object_dummy(binding, params)
     args = list(stmt.args)
     kw = list(getattr(stmt, 'keyword_args', None) or [])
@@ -1026,8 +1456,9 @@ def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]
     if _kw and callee_params:
         stmt = _apply_keyword_args(stmt, _kw, callee_params)
 
+    post_stmts: List[CppStatement] = []
     extra_stmts, call_args, n_present_visible = _build_call_args(
-        stmt, ctx, callee_params, 0)
+        stmt, ctx, callee_params, 0, post_stmts=post_stmts)
 
     # ── Alternate return labels / empty call ──
     alt_returns = getattr(stmt, 'alt_return_labels', []) or []
@@ -1051,8 +1482,8 @@ def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]
         return _build_alt_return_stmts(call_expr, alt_returns, extra_stmts, ctx)
 
     call_stmt = CppExprStmt(expr_obj=call_expr)
-    if extra_stmts:
-        return [CppCompound(stmts=extra_stmts + [call_stmt])]
+    if extra_stmts or post_stmts:
+        return [CppCompound(stmts=extra_stmts + [call_stmt] + post_stmts)]
     return [call_stmt]
 
 
@@ -1168,6 +1599,51 @@ def _lower_builtin_runtime(name: str, stmt: HirCall,
             return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("FLUSH"), args=[u]))]
         return None
 
+    if strategy == "poly_move_alloc":
+        # MOVE_ALLOC(FROM, TO): when TO is an unlimited polymorphic entity the
+        # descriptor must also learn the value's dynamic type — FROM's
+        # declared type, read here from the expression's resolved type.
+        _args = [_wrap_arg_passthrough(a, ctx) for a in stmt.args]
+        _to_t = (getattr(stmt.args[1].expr, 'cpp_type', None)
+                 if len(stmt.args) > 1 else None)
+        from src.cpp_ir.cpp_types import CppArrayType as _CAT
+        _to_et = (_to_t.element_type if isinstance(_to_t, _CAT) else _to_t)
+        from src.cpp_ir.cpp_types import is_poly_cpp_type as _is_poly
+        if _is_poly(_to_et) and len(_args) == 2:
+            from src.type_mapping import poly_tag_for_cpp_type as _tag
+            # The source's DECLARED type: the expression's own resolved type
+            # when the resolver recorded one, else the symbol table's — the
+            # same two-source read ``expr_hir._collect_call_arg_exprs`` makes
+            # for every actual.
+            _from_ea = stmt.args[0].expr
+            _from_t = getattr(_from_ea, 'cpp_type', None)
+            if _from_t is None:
+                _from_sym = ctx.global_symbols.get(
+                    getattr(_from_ea, 'name', '').lower())
+                _from_t = getattr(_from_sym, 'cpp_type', None)
+            _parsed = _tag(_from_t)
+            from src.abi.names import poly_move_alloc_fn_name as _pma
+            if _parsed is None:
+                # The SOURCE is itself unlimited polymorphic: its dynamic
+                # type is a run-time fact carried in its own descriptor, so
+                # the transfer names no token (the runtime overload that
+                # moves one descriptor into another).
+                _from_et = (_from_t.element_type
+                            if isinstance(_from_t, _CAT) else _from_t)
+                if not _is_poly(_from_et):
+                    from src.pipeline_utils import PipelineError
+                    raise PipelineError(
+                        "MOVE_ALLOC into a CLASS(*) target needs the "
+                        "source's dynamic-type tag, and its type has none "
+                        f"({_from_t!r})")
+                return [CppExprStmt(expr_obj=CppFunctionCall(
+                    name=_pma(), args=[_args[0], _args[1]]))]
+            return [CppExprStmt(expr_obj=CppFunctionCall(
+                name=_pma(), args=[_args[0], _args[1],
+                                   CppLiteral(value=_parsed[0])]))]
+        return [CppExprStmt(expr_obj=CppFunctionCall(name=cpp_name,
+                                                     args=_args))]
+
     if strategy == "passthrough_zero":
         e = _wrap_arg_passthrough(stmt.args[0], ctx) if stmt.args else CppLiteral(value="0")
         return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("exit"), args=[e]))]
@@ -1230,7 +1706,6 @@ def _lower_elemental_call(name: str, stmt: HirCall,
     """
 
     raw_args = [a.expr if isinstance(a, HirCallArg) else a for a in stmt.args]
-    gs = ctx.global_symbols
 
     # A CONTAINS (internal) procedure is lowered to a C++ LAMBDA, so an
     # element-wise reference must name the lambda — exactly as the scalar
@@ -1247,11 +1722,25 @@ def _lower_elemental_call(name: str, stmt: HirCall,
         return CppF2CAbiCall(name=name, args=inner_args,
                              mod_name=module_proc_owner(name, ctx))
 
-    # Determine loop size from the first array argument (whole-array ref).
-    from src.lowering.expr_hir import _elemental_loop_size
-    array_size = _elemental_loop_size(raw_args, gs)
+    # Determine loop size and element form through the ONE elemental
+    # expansion the expression path uses.  Writing a second walk here is how
+    # this path fell behind: it recognized only a bare array VARIABLE, so an
+    # elemental CALL with a SECTION actual (``call set(a(1,1,:), v)``)
+    # answered loop size 0, emitted a plain ABI call, and bound a scalar
+    # reference to the section object (measured: gap_dg_maxloc_7 SEGV).
+    # ``_elemental_loop_size_expr`` states the count (static extent, runtime
+    # size, or the section's own subscript range) and ``_elementalize_expr``
+    # states the per-element form — including write-through element
+    # subscripting for a section, which a copy-in temporary would lose.
+    from src.lowering.expr_hir import (_elemental_loop_size_expr,
+                                       _elemental_array_names,
+                                       _elementalize_expr)
+    _operand_names = _elemental_array_names(raw_args, ctx)
+    array_size_expr = _elemental_loop_size_expr(raw_args, ctx, _operand_names)
 
-    if array_size <= 0:
+    if isinstance(array_size_expr, CppLiteral) \
+            and (not str(array_size_expr.value).isdigit()
+                 or int(array_size_expr.value) <= 0):
         # No array argument / unknown extent: emit a plain ABI call.
         call_args: List[CppExpression] = [
             CppF2CArg(inner=lower_expr(a, ctx) or _NULLPTR,
@@ -1260,10 +1749,14 @@ def _lower_elemental_call(name: str, stmt: HirCall,
             for a in raw_args]
         return [CppExprStmt(expr_obj=_call_expr(call_args))]
 
-    # Elemental: wrap the per-element ABI call in f2c::ido.  Array args
-    # are indexed by the loop variable; scalars pass through unchanged.
+    # Elemental: wrap the per-element ABI call in a loop.  Array args are
+    # subscripted by the loop variable; scalars pass through unchanged.
     loop_var = CppVariableRef(name="_i")
-    call_args = _elemental_stmt_call_args(raw_args, ctx, loop_var)
+    call_args = [CppF2CArg(
+        inner=(_elementalize_expr(a, ctx, loop_var, _operand_names)
+               if a is not None else _NULLPTR),
+        int_width=ctx.int_width, real_width=ctx.real_width)
+        for a in raw_args]
     call_expr = _call_expr(call_args)
 
     # Elemental CALL must run the per-element call immediately.  f2c::ido
@@ -1274,7 +1767,7 @@ def _lower_elemental_call(name: str, stmt: HirCall,
         cond_obj=CppBinaryOp(
             left=CppVariableRef(name="_i"),
             op=" <= ",
-            right=CppLiteral(value=str(array_size))),
+            right=array_size_expr),
         incr="++_i",
         body=[CppExprStmt(expr_obj=call_expr)])]
 

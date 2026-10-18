@@ -67,7 +67,8 @@ class CalleeSignaturePass(Pass):
                     result_name: str = "", file_id: str = "",
                     kind: Any = None, is_entry: bool = False,
                     is_contained: bool = False,
-                    external_module: bool = False) -> dict:
+                    external_module: bool = False,
+                    is_elemental: bool = False) -> dict:
         """The ONE shape of a ``callee_signatures`` record.
 
         Every field a consumer reads is named here, so a new one cannot be
@@ -90,6 +91,12 @@ class CalleeSignaturePass(Pass):
             "return_type": return_type,
             "result_name": (result_name or "").lower(),
             "external_module": external_module,
+            # ELEMENTAL (F2018 R1527): an array actual may be associated with
+            # this procedure's SCALAR dummy (15.5.2.4), so a generic whose
+            # specifics are distinguished by rank must not refuse it on a
+            # rank mismatch.  Recorded from the unit's own header by the one
+            # registration site that sees it.
+            "is_elemental": is_elemental,
         }
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -103,7 +110,8 @@ class CalleeSignaturePass(Pass):
                 callee_signatures[hu.name.lower()] = self._sig_record(
                     hu.params, hu.return_type,
                     result_name=getattr(hu, 'result_name', ''),
-                    file_id=hu.file_id, kind=hu.kind)
+                    file_id=hu.file_id, kind=hu.kind,
+                    is_elemental=bool(getattr(hu, 'is_elemental', False)))
 
             # Register ENTRY points
             for entry in hu.entries:
@@ -245,7 +253,8 @@ class CalleeSignaturePass(Pass):
                     child.params, child.return_type,
                     result_name=getattr(child, 'result_name', ''),
                     file_id=getattr(hu, 'file_id', ''), kind=child.kind,
-                    is_contained=True)
+                    is_contained=True,
+                    is_elemental=bool(getattr(child, 'is_elemental', False)))
             for entry in child.entries:
                 if entry.name:
                     ename = entry.name.lower()

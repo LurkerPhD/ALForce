@@ -225,7 +225,9 @@ class CharLenResolutionPass(Pass):
             elif stmt.length_name:
                 length = self._resolve_length(
                     stmt.length_name, stmt.length_inquiry, key, ctx)
-            elif is_parameter_decl(stmt) and (stmt.length or 0) < 0:
+            elif is_parameter_decl(stmt) and (
+                    (stmt.length or 0) < 0
+                    or self._implicit_assumed_char(stmt, hu)):
                 # ``CHARACTER(LEN=*), PARAMETER``: the length is the value's
                 # (F2018 7.4.4.2), and that value may be a constant expression
                 # the AST→HIR bridge could not see whole — it runs before any
@@ -351,11 +353,190 @@ class CharLenResolutionPass(Pass):
             value = character_constant_value(
                 self._substitute_external_names(sym.init_value, ext_imports),
                 ctx.global_symbols, renames=renames)
-            if not value:
+            if value:
+                self._retype_symbol(sym, len(value), ctx)
+                resolved = True
                 continue
-            self._retype_symbol(sym, len(value), ctx)
-            resolved = True
+            # An ARRAY named constant's value is an array CONSTRUCTOR, which
+            # the scalar CHARACTER channel does not answer (it is not one
+            # CHARACTER value).  Its element length is the longest element's:
+            # an untyped constructor's element length is that of its values
+            # (F2018 7.8), so ``character(*), parameter :: s(*) = ['abcd',
+            # 'efgh']`` is length 4.  Left unresolved, every consumer —
+            # ``character(len(s))`` and a component default — took the
+            # width-0 placeholder and degraded to ``fstring<1>``.
+            # A SUBSTRING of a constant array — ``expect(*) = s0(:)(2:3)``
+            # — is a constant CHARACTER by its own bounds: the length of a
+            # substring is ``hi - lo + 1`` (F2018 9.4.2.2), independent of the
+            # base's length, so the element width is stated from the
+            # declaration itself.
+            sub_len = self._substring_value_length(sym.init_value)
+            if sub_len:
+                self._retype_symbol(sym, sub_len, ctx)
+                resolved = True
+                continue
+            elem_len = self._constructor_element_length(
+                sym.init_value, ext_imports, ctx, renames)
+            if elem_len:
+                self._retype_symbol(sym, elem_len, ctx)
+                resolved = True
         return resolved
+
+    @staticmethod
+    def _substring_value_length(init: Any) -> Optional[int]:
+        """LEN of a constant substring value, or None.
+
+        Both bounds must be constant INTEGERs: the standard fixes a
+        substring's length as ``hi - lo + 1`` (F2018 9.4.2.2), so a value
+        with literal bounds states its width without reading the base.  An
+        OMITTED lower bound is 1 (F2018 9.4.2.1), which is a stated bound, not
+        a missing one: ``s(:)(:1)`` has length 1 (pr98017).  An omitted upper
+        bound is the base's length, which this helper cannot state without
+        reading the base, so it stays unresolved rather than guessed.
+        """
+        from src.hir.nodes import HirSubstringRef
+        if not isinstance(init, HirSubstringRef):
+            return None
+        lo = 1 if init.start is None \
+            else getattr(init.start, 'value', None)
+        hi = getattr(getattr(init, 'end', None), 'value', None)
+        if not isinstance(lo, int) or not isinstance(hi, int):
+            return None
+        return hi - lo + 1 if hi >= lo else None
+
+    @staticmethod
+    def _implicit_assumed_char(stmt: HirDeclaration, hu: HirUnit) -> bool:
+        """Whether *stmt*'s entities take an ASSUMED length from IMPLICIT.
+
+        ``IMPLICIT CHARACTER(LEN=*)(Q)`` is legal (F2018 R865), and an entity
+        typed by such a rule takes its length from its own declaration — for
+        a named constant, from its value (7.4.4.2).  The rule's length is
+        carried as the same ``-1`` assumed-length marker a declaration uses,
+        so this asks the unit's rules (``hir.implicit``'s one traversal) for
+        a CHARACTER rule of that width and the entity's letter.  An entity
+        with its own explicit type is not typed by the rule and is skipped.
+        """
+        from src.hir.implicit import collect_implicit_rules
+        rules, _is_none = collect_implicit_rules(hu)
+        for sym in stmt.variables:
+            if (sym.fortran_type or "").strip():
+                continue
+            rule = rules.get((sym.name or " ")[:1].lower())
+            if isinstance(rule, (tuple, list)) and len(rule) > 1:
+                base, kind = str(rule[0] or "").upper(), rule[1]
+                if base.startswith("CHARACTER") and (kind or 0) < 0:
+                    return True
+        return False
+
+    def _constructor_element_length(self, init: Any,
+                                    ext_imports: Mapping[str, Mapping[str, Any]],
+                                    ctx: PassContext,
+                                    renames: Optional[Mapping[str, str]]
+                                    ) -> Optional[int]:
+        """Element CHARACTER length of an array-constructor value, or None.
+
+        Every element is read through the same CHARACTER channel the scalar
+        case uses, so the length and the emitted values cannot disagree.  An
+        ac-implied-do (whose values come from a per-iteration binding this
+        pass does not perform) or an element that is not a constant
+        CHARACTER leaves the answer None — the caller then keeps its
+        placeholder rather than stating a length from a partial walk.
+        """
+        from src.hir.const_expr import character_constant_value
+        from src.hir.nodes import HirArrayConstructor, HirImpliedDo
+        if not isinstance(init, HirArrayConstructor) or not init.elements:
+            return None
+        longest = 0
+        for elem in init.elements:
+            if elem is None:
+                return None
+            if isinstance(elem, HirImpliedDo):
+                # An ac-implied-do CONTRIBUTES its body's values once per
+                # iteration (F2018 7.8), so its elements' lengths count too:
+                # ``character(*), parameter :: c(*) = (/(char(96+i), i=1,n)/)``
+                # is length 1.  WHICH values the DO iterates is not decided
+                # here — ``param_expr.implied_do_values`` owns that rule —
+                # and each iteration's body is folded with the do-variable
+                # bound to a literal, so a per-iteration width (``repeat(...,
+                # i)``) would still be answered exactly.
+                from src.param_expr import implied_do_values
+                from src.hir.const_expr import eval_kind_constant
+                from src.hir.nodes import HirLiteral as _HLit
+                # The RANGE is a constant-integer expression (named
+                # constants included), folded through the one kind/value
+                # authority; ``implied_do_values`` then owns WHICH values
+                # that range iterates.
+                _bounds: List[Optional[HirLiteral]] = []
+                for _b in (elem.start, elem.end,
+                           elem.step if elem.step is not None else None):
+                    if _b is None:
+                        _bounds.append(None)
+                        continue
+                    _v = eval_kind_constant(_b, ctx.global_symbols,
+                                            renames=renames)
+                    if _v is None:
+                        return None
+                    _bounds.append(_HLit(value=_v, lit_type="INTEGER"))
+                import dataclasses as _dc
+                values = implied_do_values(
+                    _dc.replace(elem, start=_bounds[0], end=_bounds[1],
+                                step=_bounds[2]), None, renames)
+                if not values:
+                    return None
+                for v in values:
+                    body = self._bind_do_variable(elem.body, elem.var,
+                                                  _HLit(value=v,
+                                                        lit_type="INTEGER"))
+                    if body is None:
+                        return None
+                    for item in body:
+                        value = character_constant_value(
+                            self._substitute_external_names(item,
+                                                            ext_imports),
+                            ctx.global_symbols, renames=renames)
+                        if value is None:
+                            return None
+                        longest = max(longest, len(value))
+                continue
+            value = character_constant_value(
+                self._substitute_external_names(elem, ext_imports),
+                ctx.global_symbols, renames=renames)
+            if value is None:
+                return None
+            longest = max(longest, len(value))
+        return longest or None
+
+    @classmethod
+    def _bind_do_variable(cls, body: Any, var: str,
+                          replacement: Any) -> Optional[list]:
+        """*body* with every reference to the implied-do variable replaced.
+
+        F2018 19.4(6): the do-variable has the scope of the construct, so a
+        fold of the body must read it as the iteration's value.  The walk is
+        generic over the expression dataclasses (``dataclasses.replace`` on
+        each field) so a new node kind cannot silently keep the name.
+        """
+        import dataclasses as _dc
+        from src.hir.nodes import HirExpr, HirVariable
+
+        def walk(node: Any) -> Any:
+            if isinstance(node, HirVariable):
+                return replacement if node.name.lower() == var.lower() else node
+            if not _dc.is_dataclass(node):
+                return node
+            changes = {}
+            for f in _dc.fields(node):
+                val = getattr(node, f.name)
+                if isinstance(val, list):
+                    changes[f.name] = [walk(x) for x in val]
+                elif _dc.is_dataclass(val):
+                    changes[f.name] = walk(val)
+            _obj: Any = node
+            return _dc.replace(_obj, **changes) if changes else node
+
+        if not isinstance(body, list):
+            return None
+        return [walk(b) for b in body]
 
     def _renames_for(self, key: Tuple[str, str],
                      ctx: PassContext) -> Optional[Mapping[str, str]]:
@@ -499,8 +680,26 @@ class CharLenResolutionPass(Pass):
             new_type: CppType
             if (isinstance(scalar_type, CppStringType)
                     and not scalar_type.deferred):
-                new_scalar = CppStringType(length=0, deferred=True,
-                                           char_kind=_kind)
+                # A POINTER's length is fixed by its own declaration and its
+                # storage is the TARGET's, so it is not an automatic-length
+                # object: the type records the pointer-shape (a runtime
+                # (address, length) view) and the runtime length stays a
+                # marker for the lowerer's ``set_len`` — the association
+                # itself never resizes anything (F2018 7.4.4.2: only a
+                # DEFERRED type parameter takes the target's length).
+                # The POINTER attribute is read from THIS declaration: the
+                # attribute list is the declaration's own statement of it
+                # (symbol_collector applies it to the SYMBOL-TABLE entry, a
+                # different object from the ``stmt.variables`` entry walked
+                # here).
+                _is_ptr = bool(getattr(sym, 'is_f90_pointer', False)) or any(
+                    str(_a).strip().upper() == "POINTER"
+                    for _a in (stmt.attributes or ()))
+                new_scalar = (CppStringType(length=0, deferred=False,
+                                            pointer_view=True, char_kind=_kind)
+                              if _is_ptr
+                              else CppStringType(length=0, deferred=True,
+                                                 char_kind=_kind))
                 if isinstance(sym.cpp_type, CppArrayType):
                     arr_type = sym.cpp_type
                     new_type = CppArrayType(

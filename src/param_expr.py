@@ -50,16 +50,23 @@ from __future__ import annotations
 import math
 import re
 from fractions import Fraction
-from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 
 from src.hir.nodes import (
     HirLiteral, HirSymbol, HirVariable, HirBinaryOp, HirUnaryOp,
     HirFunctionCall, HirArrayConstructor, HirImpliedDo, HirMemberAccess,
-    HirExpr, HirCallArg,
+    HirSubstringRef, HirArrayRef, HirExpr, HirCallArg,
 )
 from src.intrinsics import FORTRAN_INTRINSIC_TO_C
 from src.type_mapping import (TypeMappingFlags, literal_to_cpp,
                               split_literal_kind_suffix)
+
+
+# The literal spellings a rendered constant VALUE may take.  Only these are
+# turned back into HIR literals (see ``_value_text_literal``).
+_INT_TEXT_RE = re.compile(r"^[+-]?\d+$")
+_REAL_TEXT_RE = re.compile(
+    r"^[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eEdD][+-]?\d+)?[LlDd]?$")
 
 
 # ── The numeric MODEL, as VALUES ──────────────────────────────────
@@ -656,10 +663,23 @@ def resolve_hir_param_expr(expr: Optional[HirExpr], param_values: Optional[Dict[
                            target_cpp_type: Optional[Any] = None,
                            struct_types: Optional[Dict[str, list]] = None,
                            renames: Optional[Mapping[str, str]] = None,
-                           flags: Optional[TypeMappingFlags] = None) -> Optional[str]:
+                           flags: Optional[TypeMappingFlags] = None,
+                           array_shape: Optional[Callable[[str], Optional[list]]] = None,
+                           const_exprs: Optional[Mapping[str, HirExpr]] = None,
+                           array_lbound: Optional[Callable[[str], Optional[list]]] = None,
+                           ) -> Optional[str]:
     """Resolve a HIR constant expression to a C++ literal string.
 
     Returns ``None`` when *expr* is not a renderable compile-time constant.
+
+    ``array_shape`` answers the DECLARED shape of an array entity by name, as
+    a list of extents — the symbol table's ``dimensions``, supplied by the
+    caller that holds it.  A constant expression may spell ``SHAPE(a)`` (and
+    ``RESHAPE(x, SHAPE(a))``) over an array PARAMETER, including the very
+    entity being declared (``a = RESHAPE([...], SHAPE(a))``): the shape is a
+    property of the DECLARATION, so it is answered from the declaration and
+    never guessed from a rendered value.  Callers without a unit context
+    omit it and such an inquiry stays unresolved.
 
     *flags* is the build's flag set (``-i4``/``-i8``, ``-r4``/``-r8``) — the
     authority for the width of a literal that carries no kind of its own.  A
@@ -712,20 +732,55 @@ def resolve_hir_param_expr(expr: Optional[HirExpr], param_values: Optional[Dict[
         if rendered is not None:
             return rendered
         return _resolve_array_expr(expr, param_values, struct_types, renames,
-                                   flags)
+                                   flags, const_exprs, array_shape,
+                                   array_lbound)
     if isinstance(expr, HirUnaryOp):
         rendered = _resolve_unary(expr, param_values, target_cpp_type, renames,
                                   flags)
         if rendered is not None:
             return rendered
         return _resolve_array_expr(expr, param_values, struct_types, renames,
-                                   flags)
+                                   flags, const_exprs, array_shape,
+                                   array_lbound)
+    if isinstance(expr, HirSubstringRef) and const_exprs is not None:
+        # ``base(:)(lo:hi)`` over a constant CHARACTER ARRAY — an element
+        # list, one sliced element per selected array element.  A substring
+        # of a SCALAR constant is not this shape: its base is not an array
+        # expression, so ``_array_element_exprs`` refuses and the answer is
+        # None, leaving the caller's declaration-expression fallback.
+        elements = _substring_of_constant_array(expr, const_exprs,
+                                                param_values, renames)
+        if elements is None:
+            return None
+        if not getattr(expr, 'elem_substr_section', False) \
+                and len(elements) == 1:
+            # A substring of ONE array element is a scalar CHARACTER
+            # (``chr(i)(i:i+1)``): the section's single value IS the value,
+            # and a brace list would make it an array value.
+            return resolve_hir_param_expr(elements[0], param_values,
+                                          struct_types=struct_types,
+                                          renames=renames, flags=flags,
+                                          const_exprs=const_exprs,
+                                          array_shape=array_shape,
+                                          array_lbound=array_lbound)
+        return _resolve_element_list(elements, param_values, struct_types,
+                                     renames, flags, const_exprs)
+    if isinstance(expr, HirArrayRef) and const_exprs is not None:
+        # A section (or element) of a constant array is an array value (or a
+        # scalar one, which the same element list states as a single entry).
+        section = _constant_array_section(expr, const_exprs, param_values,
+                                          struct_types, renames, flags,
+                                          array_shape, array_lbound)
+        if section is None:
+            return None
+        return "{" + ", ".join(section) + "}"
     if isinstance(expr, HirFunctionCall):
         return _resolve_call(expr, param_values, target_cpp_type, struct_types,
-                             renames, flags)
+                             renames, flags, array_shape, array_lbound)
     if isinstance(expr, HirArrayConstructor):
         return _resolve_array_constructor(expr, param_values, struct_types,
-                                          renames, flags)
+                                          renames, flags, const_exprs,
+                                          array_shape, array_lbound)
     if isinstance(expr, HirMemberAccess):
         return _resolve_member_access(expr, param_values, target_cpp_type,
                                       struct_types, renames, flags)
@@ -774,7 +829,138 @@ def seed_param_values_from_imports(param_values: Dict[str, str],
             param_values.setdefault(orig, rendered)
 
 
-def _array_element_exprs(expr: Optional[HirExpr]) -> Optional[List[HirExpr]]:
+def _select_constant_elements(indices: List[Any],
+                              base_elements: List[HirExpr],
+                              param_values: Optional[Dict[str, str]] = None,
+                              renames: Optional[Mapping[str, str]] = None,
+                              ) -> Optional[List[HirExpr]]:
+    """The elements of a constant array a subscript list selects, or ``None``.
+
+    A subscript entry is either a scalar (one element) or a ``[lo, hi]``
+    pair (an array section, whose omitted bounds are ``None``).  The result
+    is the run of element EXPRESSIONS in array-element order, so every
+    consumer — a CHARACTER substring section that slices each element, or an
+    array-valued constant that just needs the values — reads one selection
+    rule.
+
+    ``None`` for a bound this fold cannot state as a constant INTEGER, or one
+    outside the declared extent (including a reversed range: a zero-size
+    section has no bound pair the element list could keep).
+    """
+    selected: List[HirExpr] = list(base_elements)
+    for idx in indices:
+        if isinstance(idx, (list, tuple)):
+            lo, hi, st = _triplet(idx)
+            lo_i = 1 if lo is None else _int_constant(lo, param_values,
+                                                      renames)
+            hi_i = len(selected) if hi is None else _int_constant(hi,
+                                                                  param_values,
+                                                                  renames)
+            st_i = 1 if st is None else _int_constant(st, param_values,
+                                                      renames)
+            if lo_i is None or hi_i is None or st_i is None or st_i == 0:
+                return None
+            if st_i > 0:
+                if lo_i < 1 or hi_i > len(selected) or hi_i < lo_i:
+                    return None
+                selected = selected[lo_i - 1:hi_i:st_i]
+            else:
+                if lo_i < 1 or lo_i > len(selected) or hi_i < 1:
+                    return None
+                selected = selected[lo_i - 1:hi_i - 2 if hi_i > 1 else None:
+                                    st_i]
+        else:
+            if idx is None:
+                return None
+            k = _int_constant(idx, param_values, renames)
+            if k is None or k < 1 or k > len(selected):
+                return None
+            selected = [selected[k - 1]]
+    return selected
+
+
+def _substring_of_constant_array(expr: HirExpr,
+                                 const_exprs: Optional[Mapping[str, HirExpr]],
+                                 param_values: Optional[Dict[str, str]],
+                                 renames: Optional[Mapping[str, str]] = None,
+                                 ) -> Optional[List[HirExpr]]:
+    """Elements of ``base(:)(lo:hi)`` over a constant CHARACTER array.
+
+    ``character(*), parameter :: s0(*) = [...]`` / ``expect(*) = s0(:)(2:3)``
+    — the section selects elements of a named constant and the substring
+    applies to EACH of them (F2018 9.4.2: a substring of an array element).
+    The base's elements come from its DECLARATION (``const_exprs``, the
+    declaring unit's own PARAMETER initializers — a named constant's
+    declaration IS its value, F2018 19.3.1), and each element is sliced
+    through the CHARACTER channel, so the value and its length are stated by
+    the same authority that reads any other constant CHARACTER expression.
+
+    ``None`` — never a guess — for a base that is not a constant array, a
+    non-constant substring bound, a bound outside the value's length, or an
+    element that is not a constant CHARACTER.
+    """
+    # The base is the sliced NAME itself (``HirSubstringRef.name``); a
+    # member chain (``o%a(:)(2:3)``) carries it on ``target`` instead, and a
+    # whole array has no subscript list at all.
+    target = getattr(expr, 'target', None)
+    base_name = (getattr(target, 'name', '') or
+                 getattr(expr, 'name', '') or "").lower()
+    base = (const_exprs or {}).get(base_name)
+    if not base_name or base is None:
+        return None
+    base_elements = _array_element_exprs(base, const_exprs, param_values,
+                                         renames)
+    if base_elements is None:
+        return None
+    # Select the section's elements.  A subscript may be a scalar (one
+    # element) or a [lo, hi] pair (a range); an unbounded bound is the
+    # array's own end, which the element list already delimits.  An empty
+    # list is the whole array (``s0(:)`` in the HIR is the name with no
+    # subscripts).
+    indices = getattr(target, 'indices', None) or \
+        getattr(expr, 'indices', None) or []
+    selected = _select_constant_elements(indices, base_elements,
+                                         param_values, renames)
+    if selected is None:
+        return None
+    lo = _int_constant(getattr(expr, 'start', None), param_values, renames)
+    hi = _int_constant(getattr(expr, 'end', None), param_values, renames)
+    if getattr(expr, 'start', None) is None \
+            and getattr(expr, 'end', None) is None:
+        # NO substring part is written: ``a(:)`` reaches the HIR as the base
+        # name with a section list and no bounds, so the reference denotes the
+        # section's ELEMENTS as they are — not a CHARACTER slice of each.
+        # (A CHARACTER base takes the same answer; slicing an absent bound is
+        # the whole element, which is the element itself.)
+        return selected
+    if not selected and (lo is None or hi is None):
+        return None
+    out: List[HirExpr] = []
+    for elem in selected:
+        value = _const_char_value(elem, param_values, renames)
+        if value is None:
+            return None
+        vlen = len(value)
+        e_lo = 1 if lo is None else lo
+        e_hi = vlen if hi is None else hi
+        if e_lo < 1 or e_hi > vlen or e_hi < e_lo:
+            return None
+        text = value[e_lo - 1:e_hi]
+        q = "'"
+        out.append(HirLiteral(value=q + text.replace(q, q * 2) + q,
+                              lit_type="CHARACTER"))
+    return out
+
+
+def _array_element_exprs(expr: Optional[HirExpr],
+                         const_exprs: Optional[Mapping[str, HirExpr]] = None,
+                         param_values: Optional[Dict[str, str]] = None,
+                         renames: Optional[Mapping[str, str]] = None,
+                         array_shape: Optional[Callable[[str], Optional[list]]] = None,
+                         array_lbound: Optional[Callable[[str], Optional[list]]] = None,
+                         struct_types: Optional[Dict[str, list]] = None,
+                         flags: Optional[TypeMappingFlags] = None,
+                         ) -> Optional[List[HirExpr]]:
     """The constant ELEMENT expressions an ARRAY-valued expression denotes.
 
     A PARAMETER array's declaration IS its value (F2018 19.3.1), and that
@@ -806,10 +992,16 @@ def _array_element_exprs(expr: Optional[HirExpr]) -> Optional[List[HirExpr]]:
     * an ac-implied-do, whose VALUES come from a per-iteration binding of its
       do-variable that an element EXPRESSION cannot carry
       (``_implied_do_elements`` is the one authority that expands one);
-    * ``//``, whose operands are CHARACTER sequences
-      (``_const_char_literal`` owns that domain);
     * two array operands of different shape (not conformable, so not a
       constant this fold may state).
+
+    ``//`` is an ORDINARY element-wise operator here when an operand is an
+    array (F2018 10.1.5.3: an array concatenated with a scalar appends the
+    scalar to every element, and two arrays combine elementwise).  The
+    scalar CHARACTER channel (``_const_char_literal``) owns the all-scalar
+    reading, which the caller has already tried and this function is only
+    reached after it refused; the per-element ``//`` nodes it produces are
+    folded back through that same channel.
     """
     if isinstance(expr, HirArrayConstructor):
         elements: List[HirExpr] = []
@@ -818,12 +1010,24 @@ def _array_element_exprs(expr: Optional[HirExpr]) -> Optional[List[HirExpr]]:
                 return None
             elements.append(e)
         return elements
+    if isinstance(expr, HirArrayRef) and const_exprs is not None:
+        # A section (or element) of a constant array — ``x(1:2, 2)``.  The
+        # section's run is folded for its VALUES, so the element run is taken
+        # from the base's rendered declaration and each value becomes the
+        # literal it is (see ``_value_text_literal``); the subscripts are
+        # resolved against the DECLARED extent and lower bound of each
+        # dimension, not against the flat run.
+        return _constant_array_value_literals(expr, const_exprs, param_values,
+                                              renames, array_shape,
+                                              array_lbound)
     if isinstance(expr, HirBinaryOp):
         op = (expr.op or "").strip()
-        if op == "//":
-            return None
-        left = _array_element_exprs(expr.left)
-        right = _array_element_exprs(expr.right)
+        left = _array_element_exprs(expr.left, const_exprs, param_values,
+                                    renames, array_shape, array_lbound,
+                                    struct_types, flags)
+        right = _array_element_exprs(expr.right, const_exprs, param_values,
+                                     renames, array_shape, array_lbound,
+                                     struct_types, flags)
         if left is not None and right is not None:
             if len(left) != len(right):
                 return None
@@ -835,18 +1039,286 @@ def _array_element_exprs(expr: Optional[HirExpr]) -> Optional[List[HirExpr]]:
             return [HirBinaryOp(op=op, left=expr.left, right=b) for b in right]
         return None
     if isinstance(expr, HirUnaryOp):
-        inner = _array_element_exprs(expr.operand)
+        inner = _array_element_exprs(expr.operand, const_exprs, param_values,
+                                     renames, array_shape, array_lbound,
+                                     struct_types, flags)
         if inner is None:
             return None
         return [HirUnaryOp(op=expr.op, operand=a) for a in inner]
+    if isinstance(expr, HirSubstringRef) and const_exprs is not None:
+        # ``base(:)(lo:hi)`` — a substring of every element the section
+        # selects (see _substring_of_constant_array).
+        return _substring_of_constant_array(expr, const_exprs, param_values,
+                                            renames)
     return None
+
+
+def _constant_array_section(expr: HirArrayRef,
+                            const_exprs: Optional[Mapping[str, HirExpr]],
+                            param_values: Optional[Dict[str, str]] = None,
+                            struct_types: Optional[Dict[str, list]] = None,
+                            renames: Optional[Mapping[str, str]] = None,
+                            flags: Optional[TypeMappingFlags] = None,
+                            array_shape: Optional[Callable[[str], Optional[list]]] = None,
+                            array_lbound: Optional[Callable[[str], Optional[list]]] = None,
+                            ) -> Optional[List[str]]:
+    """The rendered elements a reference to a constant array denotes."""
+    base = (const_exprs or {}).get((expr.name or "").lower())
+    if base is None:
+        return None
+    values = _constant_array_values(base, const_exprs, param_values,
+                                    struct_types, renames, flags,
+                                    array_shape, array_lbound)
+    if values is None:
+        return None
+    shape = array_shape(expr.name.lower()) if array_shape else None
+    if shape is None:
+        return None
+    offsets = _section_offsets(expr.indices or [], shape,
+                               lower_bounds=array_lbound(expr.name.lower())
+                               if array_lbound else None,
+                               param_values=param_values, renames=renames)
+    if offsets is None:
+        return None
+    try:
+        return [values[o] for o in offsets]
+    except IndexError:
+        return None
+
+
+def _constant_array_value_literals(expr: HirArrayRef,
+                                  const_exprs: Optional[Mapping[str, HirExpr]],
+                                  param_values: Optional[Dict[str, str]],
+                                  renames: Optional[Mapping[str, str]],
+                                  array_shape: Optional[Callable[[str], Optional[list]]],
+                                  array_lbound: Optional[Callable[[str], Optional[list]]],
+                                  ) -> Optional[List[HirExpr]]:
+    """The section's element values, as the HIR literals they are.
+
+    A section of a constant array is a run of constants already decided by
+    the declaration; expressing each as the literal it denotes lets the
+    ordinary element-wise channels (a ``+1`` on the section, a substring of
+    it) fold through the same code as a written literal, instead of a
+    separate text path that could disagree with it.
+    """
+    base = (const_exprs or {}).get((expr.name or "").lower())
+    if base is None:
+        return None
+    values = _constant_array_values(base, const_exprs, param_values, None,
+                                    renames, None, array_shape, array_lbound)
+    shape = array_shape(expr.name.lower()) if array_shape else None
+    if values is None or shape is None:
+        return None
+    offsets = _section_offsets(expr.indices or [], shape,
+                               lower_bounds=array_lbound(expr.name.lower())
+                               if array_lbound else None,
+                               param_values=param_values, renames=renames)
+    if offsets is None:
+        return None
+    out: List[HirExpr] = []
+    for o in offsets:
+        if o < 0 or o >= len(values):
+            return None
+        lit = _value_text_literal(values[o])
+        if lit is None:
+            return None
+        out.append(lit)
+    return out
+
+
+def _value_text_literal(text: str) -> Optional[HirExpr]:
+    """The HIR literal a rendered constant VALUE denotes, or ``None``.
+
+    Numeric and quoted CHARACTER spellings are recognized; anything else —
+    a runtime call, a composite — is refused rather than carried as raw text,
+    because an element must keep participating in the constant fold (an
+    operator applied to it is folded by its VALUE, not by its spelling).
+    """
+    t = (text or "").strip()
+    if not t:
+        return None
+    if len(t) >= 2 and t[0] == t[-1] and t[0] in "'\"":
+        return HirLiteral(value=t[1:-1].replace(t[0] * 2, t[0]),
+                          lit_type="CHARACTER")
+    if _INT_TEXT_RE.match(t):
+        return HirLiteral(value=int(t), lit_type="INTEGER")
+    if _REAL_TEXT_RE.match(t):
+        return HirLiteral(value=float(t.rstrip("LlDd")), lit_type="REAL")
+    return None
+
+
+def _constant_array_values(base: HirExpr,
+                           const_exprs: Optional[Mapping[str, HirExpr]],
+                           param_values: Optional[Dict[str, str]],
+                           struct_types: Optional[Dict[str, list]],
+                           renames: Optional[Mapping[str, str]],
+                           flags: Optional[TypeMappingFlags],
+                           array_shape: Optional[Callable[[str], Optional[list]]] = None,
+                           array_lbound: Optional[Callable[[str], Optional[list]]] = None,
+                           ) -> Optional[List[str]]:
+    """The rendered ELEMENT VALUES of a constant array's declaration, flat.
+
+    A named constant array's declaration is a value expression, and this fold
+    renders it as the C++ initializer list it will be emitted as.  Two
+    spellings reach here: a bare constructor (whose values are its elements,
+    each rendered by the scalar channel) and any other array-VALUED
+    expression — ``RESHAPE(...)``, an element-wise operation — which produces
+    a complete brace list whose top-level entries ARE the element values, so
+    the list is split at its own top-level commas rather than re-derived.
+    """
+    if isinstance(base, HirArrayConstructor):
+        text = _resolve_array_constructor(base, param_values, struct_types,
+                                          renames, flags, const_exprs,
+                                          array_shape, array_lbound)
+    else:
+        text = resolve_hir_param_expr(base, param_values,
+                                      struct_types=struct_types,
+                                      renames=renames, flags=flags,
+                                      const_exprs=const_exprs,
+                                      array_shape=array_shape,
+                                      array_lbound=array_lbound)
+    if not text or not text.startswith("{") or not text.endswith("}"):
+        return None
+    return _split_top_level(text[1:-1])
+
+
+def _split_top_level(body: str) -> Optional[List[str]]:
+    """Split an initializer list's body at its TOP-LEVEL commas.
+
+    Parentheses, braces and brackets are tracked, so an element that is
+    itself a call or a nested list stays one entry.
+    """
+    out: List[str] = []
+    depth = 0
+    cur: List[str] = []
+    for ch in body:
+        if ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth -= 1
+        if ch == ',' and depth == 0:
+            out.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        out.append(tail)
+    elif out:
+        return None
+    return out
+
+
+def _triplet(idx: Any) -> Tuple[Any, Any, Any]:
+    """``(lo, hi, step)`` of a subscript triplet, with omitted ends as None.
+
+    A range subscript is a ``[lo, hi]`` pair or a ``[lo, hi, step]`` triple
+    (the parser's spelling for ``a(3:1:-1)``); an entry it could not convert
+    is ``None``, which the caller refuses.
+    """
+    if not isinstance(idx, (list, tuple)):
+        return (None, None, None)
+    lo = idx[0] if len(idx) > 0 else None
+    hi = idx[1] if len(idx) > 1 else None
+    st = idx[2] if len(idx) > 2 else None
+    return (lo, hi, st)
+
+
+def _section_offsets(indices: List[Any], shape: List[int],
+                     lower_bounds: Optional[List[int]] = None,
+                     param_values: Optional[Dict[str, str]] = None,
+                     renames: Optional[Mapping[str, str]] = None,
+                     ) -> Optional[List[int]]:
+    """Flat element offsets a section of a declared-shape array selects.
+
+    Each subscript is a scalar (one index) or a ``[lo, hi]`` pair (a range
+    whose omitted bounds are the dimension's own — F2018 9.5.3.2: an omitted
+    lower bound is that dimension's lower bound, an omitted upper bound its
+    upper bound).  The result is in array-element order: the FIRST subscript
+    varies fastest, which is the order a Fortran array's element list is
+    stored in.
+
+    ``None`` — never a guess — for a non-constant or out-of-range subscript.
+    """
+    per_dim: List[List[int]] = []
+    rank = len(shape)
+    for k in range(rank):
+        # An ELIDED subscript (``a(:, 2)``) selects the whole dimension.  The
+        # parser spells it as ``None`` inside the index list — or by leaving
+        # the list SHORT — and either way F2018 9.5.3.2 gives it the
+        # dimension's own bounds, exactly like ``:``.  Treating it as
+        # unfoldable dropped the constant ``d = reshape(c(3:2:-1,:), ...)``
+        # (measured: gap_dg_array_initializer_2).
+        idx = indices[k] if k < len(indices) else None
+        # The declared dimension's bounds.  A lower bound is 1 unless the
+        # declaration states otherwise (F2018 8.5.8.2).
+        lb = 1
+        if isinstance(lower_bounds, (list, tuple)) \
+                and k < len(lower_bounds) \
+                and isinstance(lower_bounds[k], int):
+            lb = lower_bounds[k]
+        ub = lb + shape[k] - 1
+        if isinstance(idx, (list, tuple)):
+            lo, hi, st = _triplet(idx)
+            lo_i = lb if lo is None else _int_constant(lo, param_values,
+                                                       renames)
+            hi_i = ub if hi is None else _int_constant(hi, param_values,
+                                                       renames)
+            st_i = 1 if st is None else _int_constant(st, param_values,
+                                                      renames)
+            if lo_i is None or hi_i is None or st_i is None or st_i == 0:
+                return None
+            # A triplet selects the elements the stride reaches; its direction
+            # is the stride's (F2018 9.5.3.2), so a descending 1:4:-1 run is
+            # expressed by the LAST element being below the first.  Bounds are
+            # the physical subscripts; the offsets are taken from the declared
+            # lower bound.
+            if st_i > 0:
+                if lo_i < lb or hi_i > ub or hi_i < lo_i:
+                    return None
+                run = range(lo_i - lb, hi_i - lb + 1, st_i)
+            else:
+                if lo_i < lb or lo_i > ub or hi_i < lb:
+                    return None
+                run = range(lo_i - lb, hi_i - lb - 1, st_i)
+            per_dim.append(list(run))
+        else:
+            if idx is None:
+                per_dim.append(list(range(0, shape[k])))
+                continue
+            i_i = _int_constant(idx, param_values, renames)
+            if i_i is None or i_i < lb or i_i > ub:
+                return None
+            per_dim.append([i_i - lb])
+    # One subscript per dimension: an elided trailing subscript was filled
+    # above, and an index list longer than the rank is malformed.
+    if len(per_dim) != rank:
+        return None
+    strides: List[int] = []
+    acc = 1
+    for k in range(rank):
+        strides.append(acc)
+        acc *= shape[k]
+    offsets: List[int] = []
+    # Array-element order: the last subscript advances slowest.
+    def walk(k: int, base: int) -> None:
+        if k == rank:
+            offsets.append(base)
+            return
+        for i in per_dim[k]:
+            walk(k + 1, base + i * strides[k])
+    walk(0, 0)
+    return offsets
 
 
 def _resolve_array_expr(expr: HirExpr,
                         param_values: Optional[Dict[str, str]],
                         struct_types: Optional[Dict[str, list]] = None,
                         renames: Optional[Mapping[str, str]] = None,
-                        flags: Optional[TypeMappingFlags] = None
+                        flags: Optional[TypeMappingFlags] = None,
+                        const_exprs: Optional[Mapping[str, HirExpr]] = None,
+                        array_shape: Optional[Callable[[str], Optional[list]]] = None,
+                        array_lbound: Optional[Callable[[str], Optional[list]]] = None,
                         ) -> Optional[str]:
     """The element list of an ARRAY-valued binary/unary expression, or None.
 
@@ -856,18 +1328,23 @@ def _resolve_array_expr(expr: HirExpr,
     has refused; it is not tried first because the tree walk it needs is paid
     on every scalar expression too (measured: 26% of a 31-node fold).
     """
-    elements = _array_element_exprs(expr)
+    elements = _array_element_exprs(expr, const_exprs, param_values, renames,
+                                    array_shape, array_lbound,
+                                    struct_types, flags)
     if elements is None:
         return None
     return _resolve_element_list(elements, param_values, struct_types, renames,
-                                 flags)
+                                 flags, const_exprs, array_shape, array_lbound)
 
 
 def _resolve_element_list(elements: List[HirExpr],
                           param_values: Optional[Dict[str, str]],
                           struct_types: Optional[Dict[str, list]] = None,
                           renames: Optional[Mapping[str, str]] = None,
-                          flags: Optional[TypeMappingFlags] = None
+                          flags: Optional[TypeMappingFlags] = None,
+                          const_exprs: Optional[Mapping[str, HirExpr]] = None,
+                          array_shape: Optional[Callable[[str], Optional[list]]] = None,
+                          array_lbound: Optional[Callable[[str], Optional[list]]] = None,
                           ) -> Optional[str]:
     """Render one element per expression, as a C++ initializer list.
 
@@ -881,17 +1358,68 @@ def _resolve_element_list(elements: List[HirExpr],
     for elem in elements:
         s = resolve_hir_param_expr(elem, param_values,
                                    struct_types=struct_types, renames=renames,
-                                   flags=flags)
+                                   flags=flags, const_exprs=const_exprs,
+                                   array_shape=array_shape,
+                                   array_lbound=array_lbound)
         if s is None:
             return None
         parts.append(s)
     return "{" + ", ".join(parts) + "}"
 
 
+def _elem_is_array_valued(expr: Optional[HirExpr],
+                          array_shape: Optional[Callable[[str], Optional[list]]] = None,
+                          const_exprs: Optional[Mapping[str, HirExpr]] = None,
+                          ) -> bool:
+    """Whether an ac-value denotes an ARRAY (so it contributes many values).
+
+    The shape of the VALUE, asked of the expression itself: a section (any
+    range subscript), a whole array name, an array constructor, or an
+    operator over one of those.  A scalar subscript list denotes ONE element
+    and stays a scalar value.
+    """
+    if expr is None:
+        return False
+    if isinstance(expr, HirArrayConstructor):
+        return True
+    if isinstance(expr, HirArrayRef):
+        return any(isinstance(i, (list, tuple)) for i in (expr.indices or []))
+    if isinstance(expr, HirSubstringRef):
+        # The R918 flag is the type layer's own answer to "is this section an
+        # ARRAY of substring-designated elements?" — the same authority the
+        # lowering reads, so the two cannot disagree.  A reference that
+        # writes NO substring bounds is a plain array section (``a(:)``), and
+        # that IS array-valued whatever its element type.
+        if getattr(expr, 'start', None) is None \
+                and getattr(expr, 'end', None) is None:
+            return True
+        return bool(getattr(expr, 'elem_substr_section', False))
+    if isinstance(expr, HirBinaryOp):
+        return (_elem_is_array_valued(expr.left, array_shape, const_exprs)
+                or _elem_is_array_valued(expr.right, array_shape, const_exprs))
+    if isinstance(expr, HirUnaryOp):
+        return _elem_is_array_valued(expr.operand, array_shape, const_exprs)
+    if isinstance(expr, HirVariable):
+        # A named constant is an array exactly when its DECLARATION is one —
+        # the typed HIR's own answer for the reference, else the declared
+        # shape.  Being present in the constant table proves nothing:
+        # ``character(*), parameter :: a = 'ice'`` is a table entry like any
+        # other, and treating it as an array value dropped the whole
+        # constructor (measured: gap_dg_assumed_charlen_parameter's ``c``).
+        from src.cpp_ir.cpp_types import CppArrayType as _CATv
+        if isinstance(getattr(expr, 'cpp_type', None), _CATv):
+            return True
+        return bool(array_shape and array_shape(expr.name.lower()) is not None)
+    return False
+
+
 def _resolve_array_constructor(expr: HirArrayConstructor, param_values: Optional[Dict[str, str]],
                                struct_types: Optional[Dict[str, list]] = None,
                                renames: Optional[Mapping[str, str]] = None,
-                               flags: Optional[TypeMappingFlags] = None
+                               flags: Optional[TypeMappingFlags] = None,
+                               const_exprs: Optional[Mapping[str, HirExpr]] = None,
+                               array_shape: Optional[Callable[[str], Optional[list]]] = None,
+                               array_lbound: Optional[Callable[[str], Optional[list]]] = None,
                                ) -> Optional[str]:
     """Resolve a PARAMETER array constructor to a C++ initializer list.
 
@@ -905,26 +1433,80 @@ def _resolve_array_constructor(expr: HirArrayConstructor, param_values: Optional
     it may be an ac-implied-do (``(achar(i), i=48,57)``, F2018 R772), which
     denotes the SEQUENCE of values its body produces rather than one value.
     """
-    elements = _array_element_exprs(expr)
-    if elements is not None:
-        return _resolve_element_list(elements, param_values, struct_types,
-                                     renames, flags)
     parts: List[str] = []
     for elem in expr.elements:
         if isinstance(elem, HirImpliedDo):
             sub = _implied_do_elements(elem, param_values,
-                                       struct_types, renames, flags)
+                                       struct_types, renames, flags,
+                                       const_exprs, array_shape, array_lbound)
+            if sub is None:
+                return None
+            parts.extend(sub)
+            continue
+        if _elem_is_array_valued(elem, array_shape, const_exprs):
+            # An ARRAY ac-value contributes ALL its elements, in
+            # array-element order (F2018 7.8: an array constructor's elements
+            # are its values) — ``(/ x(1:2,2), x(3:4,4) /)`` is four values,
+            # not two.  Its value renders as a complete brace list, so the
+            # list is taken apart at its own top-level commas rather than
+            # re-derived here.
+            sub = _array_value_text(elem, param_values, struct_types, renames,
+                                    flags, const_exprs, array_shape,
+                                    array_lbound)
             if sub is None:
                 return None
             parts.extend(sub)
             continue
         s = resolve_hir_param_expr(elem, param_values,
                                    struct_types=struct_types, renames=renames,
-                                   flags=flags)
+                                   flags=flags, const_exprs=const_exprs,
+                                   array_shape=array_shape,
+                                   array_lbound=array_lbound)
         if s is None:
             return None
         parts.append(s)
     return "{" + ", ".join(parts) + "}"
+
+
+def _array_value_text(expr: Optional[HirExpr],
+                      param_values: Optional[Dict[str, str]],
+                      struct_types: Optional[Dict[str, list]],
+                      renames: Optional[Mapping[str, str]],
+                      flags: Optional[TypeMappingFlags],
+                      const_exprs: Optional[Mapping[str, HirExpr]] = None,
+                      array_shape: Optional[Callable[[str], Optional[list]]] = None,
+                      array_lbound: Optional[Callable[[str], Optional[list]]] = None,
+                      ) -> Optional[List[str]]:
+    """The rendered ELEMENT values of an array-valued ac-value, or ``None``.
+
+    The value is rendered by the same channel a scalar ac-value uses, and the
+    result must be a complete brace list: its top-level entries ARE the
+    elements (a section's selected run, an element-wise operation's results),
+    so they join the constructor's value list directly.
+    """
+    if isinstance(expr, HirArrayConstructor):
+        text = _resolve_array_constructor(expr, param_values, struct_types,
+                                          renames, flags, const_exprs,
+                                          array_shape, array_lbound)
+    elif isinstance(expr, HirVariable) and const_exprs is not None \
+            and (expr.name or "").lower() in const_exprs:
+        # A WHOLE constant array named as one ac-value.  A named constant's
+        # declaration IS its value (F2018 19.3.1), so it contributes that
+        # declaration's elements — flat, in array-element order.
+        return _constant_array_values(
+            const_exprs[(expr.name or "").lower()], const_exprs,
+            param_values, struct_types, renames, flags, array_shape,
+            array_lbound)
+    else:
+        text = resolve_hir_param_expr(expr, param_values,
+                                      struct_types=struct_types,
+                                      renames=renames, flags=flags,
+                                      const_exprs=const_exprs,
+                                      array_shape=array_shape,
+                                      array_lbound=array_lbound)
+    if not text or not text.startswith("{") or not text.endswith("}"):
+        return None
+    return _split_top_level(text[1:-1])
 
 
 def implied_do_values(node: HirImpliedDo,
@@ -973,7 +1555,9 @@ def implied_do_values(node: HirImpliedDo,
 def implied_shape_extent(expr: Optional[HirExpr],
                          param_values: Optional[Dict[str, str]] = None,
                          renames: Optional[Mapping[str, str]] = None,
-                         flags: Optional[TypeMappingFlags] = None
+                         flags: Optional[TypeMappingFlags] = None,
+                         const_exprs: Optional[Mapping[str, HirExpr]] = None,
+                         array_shape: Optional[Callable[[str], Optional[list]]] = None,
                          ) -> Optional[int]:
     """The ELEMENT COUNT an implied-shape array declaration takes from *expr*.
 
@@ -999,7 +1583,9 @@ def implied_shape_extent(expr: Optional[HirExpr],
     elements such an expression denotes.
     """
     if isinstance(expr, HirArrayConstructor):
-        elements = _array_element_exprs(expr)
+        elements = _array_element_exprs(expr, const_exprs, param_values,
+                                        renames, struct_types=None,
+                                        flags=flags)
         if elements is not None:
             return len(elements)
         total = 0
@@ -1014,9 +1600,48 @@ def implied_shape_extent(expr: Optional[HirExpr],
             else:
                 total += 1
         return total
-    elements = _array_element_exprs(expr)
+    elements = _array_element_exprs(expr, const_exprs, param_values, renames,
+                                    flags=flags)
     if elements is not None:
         return len(elements)
+    # An ARRAY-VALUED INQUIRY whose length the standard states: a DIM-less
+    # MAXLOC/MINLOC/FINDLOC result is the SUBSCRIPT vector, one element per
+    # dimension of its ARRAY operand (F2018 16.9.123/135/76).  The RULE comes
+    # from the intrinsic tables, so this fold names no inquiry of its own.
+    if isinstance(expr, HirFunctionCall):
+        return _array_inquiry_element_count(expr, array_shape)
+    return None
+
+
+def _array_inquiry_element_count(expr: HirFunctionCall,
+                                 array_shape: Optional[Callable[[str], Optional[list]]]
+                                 ) -> Optional[int]:
+    """Length of an ARRAY-valued inquiry's result, when it is a constant.
+
+    Only the DIM-less subscript-vector form is a constant of the operand's
+    DECLARATION: with DIM written the result is a reduction over that
+    dimension, and without a declared-shape operand the length is unknown.
+    """
+    from src.intrinsics import ARRAY_INQUIRY_ARRAY_INTRINSICS
+    name = (expr.name or "").upper()
+    rule = ARRAY_INQUIRY_ARRAY_INTRINSICS.get(name)
+    if rule is None or rule[0] != "dim_reduce":
+        return None
+    if any(str(n).lower() == "dim"
+           for (n, _i) in (getattr(expr, 'keyword_args', None) or ())):
+        return None
+    if not expr.args:
+        return None
+    arr = expr.args[0]
+    node = arr.expr if isinstance(arr, HirCallArg) else arr
+    if isinstance(node, HirArrayConstructor):
+        # A rank-one constructor: its rank is one by construction (C7110), so
+        # the subscript vector has exactly one element.
+        return 1
+    if isinstance(node, HirVariable) and array_shape is not None:
+        dims = array_shape((node.name or "").lower())
+        if dims is not None:
+            return len(dims)
     return None
 
 
@@ -1054,7 +1679,10 @@ def _implied_do_elements(node: HirImpliedDo,
                          param_values: Optional[Dict[str, str]],
                          struct_types: Optional[Dict[str, list]] = None,
                          renames: Optional[Mapping[str, str]] = None,
-                         flags: Optional[TypeMappingFlags] = None
+                         flags: Optional[TypeMappingFlags] = None,
+                         const_exprs: Optional[Mapping[str, HirExpr]] = None,
+                         array_shape: Optional[Callable[[str], Optional[list]]] = None,
+                         array_lbound: Optional[Callable[[str], Optional[list]]] = None,
                          ) -> Optional[List[str]]:
     """The rendered values an ac-implied-do denotes, or ``None``.
 
@@ -1097,14 +1725,30 @@ def _implied_do_elements(node: HirImpliedDo,
                 return None
             if isinstance(item, HirImpliedDo):
                 sub = _implied_do_elements(item, inner, struct_types, renames,
-                                           flags)
+                                           flags, const_exprs, array_shape,
+                                           array_lbound)
                 if sub is None:
                     return None
                 out.extend(sub)
                 continue
+            # An ARRAY-valued body value contributes ALL its elements per
+            # iteration (F2018 7.8), on the same rule the constructor's
+            # ac-value list uses.
+            if isinstance(item, HirArrayRef) \
+                    or isinstance(item, HirArrayConstructor) \
+                    or isinstance(item, HirVariable):
+                sub = _array_value_text(item, inner, struct_types, renames,
+                                        flags, const_exprs, array_shape,
+                                        array_lbound)
+                if sub is not None:
+                    out.extend(sub)
+                    continue
             s = resolve_hir_param_expr(item, inner,
                                        struct_types=struct_types,
-                                       renames=renames, flags=flags)
+                                       renames=renames, flags=flags,
+                                       const_exprs=const_exprs,
+                                       array_shape=array_shape,
+                                       array_lbound=array_lbound)
             if s is None:
                 return None
             out.append(s)
@@ -1127,6 +1771,23 @@ def _int_constant(expr: Optional[HirExpr],
     return v if isinstance(v, int) else None
 
 
+def _const_elem_type(target_cpp_type: Optional[Any]) -> Optional[Any]:
+    """The ELEMENT type a constant declaration asks for.
+
+    A constant initializer's kind/model questions are properties of the
+    DECLARATION's element type whether the declaration is a scalar or an
+    ARRAY: ``integer :: a(3) = nint(1.5)`` states the same INTEGER per
+    element that ``integer :: s = nint(1.5)`` states for its one value.  The
+    caller that has the array type (an explicit-shape component) therefore
+    passes it, and every type-reading fold looks through it here rather than
+    each re-deriving the unwrap.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType
+    if isinstance(target_cpp_type, CppArrayType):
+        return target_cpp_type.element_type
+    return target_cpp_type
+
+
 def _complex_type_name(target_cpp_type: Optional[Any]) -> Optional[str]:
     """The ``f2c_c8``/``f2c_c16`` the declaration asks for, or None.
 
@@ -1134,8 +1795,9 @@ def _complex_type_name(target_cpp_type: Optional[Any]) -> Optional[str]:
     complex-ness (the real part is the expression, the imaginary part is
     zero), so the declaration's type decides the wrapper — the same
     authority the ``{w}`` placeholders in ``FORTRAN_INTRINSIC_TO_C`` read.
+    An ARRAY declaration states the same thing per element.
     """
-    name = getattr(target_cpp_type, 'name', '') or ''
+    name = getattr(_const_elem_type(target_cpp_type), 'name', '') or ''
     if name.startswith('f2c_c'):
         return name
     return None
@@ -1184,7 +1846,8 @@ def _dict_scope(param_values: Optional[Dict[str, str]],
     return _DictScope(param_values or {}, renames)
 
 
-def _const_char_value(expr: HirExpr, param_values: Optional[Dict[str, str]],
+def _const_char_value(expr: Optional[HirExpr],
+                      param_values: Optional[Dict[str, str]],
                       renames: Optional[Mapping[str, str]]
                       ) -> Optional[str]:
     """The CHARACTERS a constant CHARACTER expression denotes, or None.
@@ -1293,6 +1956,13 @@ def _resolve_literal(expr: HirLiteral, target_cpp_type: Optional[Any], param_val
                 return f"{cname}{{{re_str}, {im_str}}}"
     rendered = literal_to_cpp(lit_type, value)
     if rendered is not None and lit_type in ("REAL", "DOUBLE", "INTEGER"):
+        # A BOZ literal constant has no type (F2018 7.4.6): its bits are what
+        # the CONSUMING construct says they are, so wrapping it in a COMPLEX
+        # here would state a value (the integer, as a real part) the source
+        # never wrote.  The conversion that consumes it supplies the meaning
+        # (``_resolve_call``'s BOZ substitution).
+        if getattr(expr, 'boz', False):
+            return rendered
         return _as_complex(rendered, target_cpp_type)
     # Unknown literal kinds fall back to the raw value, matching the
     # historical HIR renderer; the scalar core itself returns None (no
@@ -1391,14 +2061,221 @@ _BITOP_TEMPLATED = {"NOT": "bit_not", "AND": "bit_and", "OR": "bit_or",
                     "IBCLR": "ibclr", "IBSET": "ibset"}
 
 
+def _resolve_reshape(expr: HirFunctionCall,
+                     param_values: Optional[Dict[str, str]],
+                     struct_types: Optional[Dict[str, list]],
+                     renames: Optional[Mapping[str, str]],
+                     flags: Optional[TypeMappingFlags],
+                     array_shape: Callable[[str], Optional[list]],
+                     ) -> Optional[str]:
+    """``RESHAPE(SOURCE, SHAPE[, PAD])`` as an element list, or ``None``.
+
+    The result is the SOURCE sequence (F2018 16.9.168): elements are taken in
+    array-element order, truncated or padded to ``PRODUCT(SHAPE)``.  ORDER is
+    not modelled — a permuted result is a different value this fold cannot
+    state, so such a call keeps the loud fallback rather than guessing.
+    """
+    if not expr.args or len(expr.args) > 3:
+        return None
+    from src.hir.nodes import HirCallArg as _HCA, HirImpliedDo as _HID
+    nodes = [a.expr if isinstance(a, _HCA) else a for a in expr.args]
+    if nodes[0] is None or nodes[1] is None:
+        return None
+    # SOURCE elements, rendered through the scalar channel element by element
+    # (the same rule ``_resolve_array_constructor`` applies).
+    src = nodes[0]
+    if not isinstance(src, HirArrayConstructor):
+        return None
+    elems: List[str] = []
+    for e in src.elements:
+        if isinstance(e, _HID):
+            sub = _implied_do_elements(e, param_values, struct_types,
+                                       renames, flags)
+            if sub is None:
+                return None
+            elems.extend(sub)
+            continue
+        s = resolve_hir_param_expr(e, param_values, struct_types=struct_types,
+                                   renames=renames, flags=flags)
+        if s is None:
+            return None
+        elems.append(s)
+    # SHAPE, as the integer list it renders to (a literal constructor, a
+    # parameter name, or ``SHAPE(<declared array>)`` — all brace lists of
+    # integer literals).
+    shape_str = resolve_hir_param_expr(nodes[1], param_values,
+                                       struct_types=struct_types,
+                                       renames=renames, flags=flags,
+                                       array_shape=array_shape)
+    if shape_str is None:
+        return None
+    dims = _brace_int_list(shape_str)
+    if not dims or any(d < 0 for d in dims):
+        return None
+    total = 1
+    for d in dims:
+        total *= d
+    pad = None
+    if len(nodes) == 3:
+        pad = resolve_hir_param_expr(nodes[2], param_values,
+                                     struct_types=struct_types,
+                                     renames=renames, flags=flags,
+                                     array_shape=array_shape)
+        if pad is None:
+            return None
+    out = elems[:total]
+    if len(out) < total:
+        if pad is None:
+            return None
+        out.extend([pad] * (total - len(out)))
+    return "{" + ", ".join(out) + "}"
+
+
+def _brace_int_list(text: str) -> Optional[List[int]]:
+    """The integers of a rendered brace list (``{3, 3}``), or ``None``."""
+    t = text.strip()
+    if not (t.startswith("{") and t.endswith("}")):
+        return None
+    body = t[1:-1].strip()
+    if not body:
+        return []
+    try:
+        return [int(p) for p in body.split(",")]
+    except ValueError:
+        return None
+
+
+def _dim_selector(arg: Any) -> Optional[int]:
+    """The 1-based DIM argument of an inquiry call, or None.
+
+    A DIM is a scalar integer expression, so it is read from the argument's
+    literal form (optionally wrapped in a call arg) and from a named
+    constant that the caller already folded.
+    """
+    node = arg.expr if isinstance(arg, HirCallArg) else arg
+    if isinstance(node, HirLiteral) and node.lit_type == "INTEGER":
+        try:
+            return int(node.value)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
                   target_cpp_type: Optional[Any] = None,
                   struct_types: Optional[Dict[str, list]] = None,
                   renames: Optional[Mapping[str, str]] = None,
-                  flags: Optional[TypeMappingFlags] = None
+                  flags: Optional[TypeMappingFlags] = None,
+                  array_shape: Optional[Callable[[str], Optional[list]]] = None,
+                  array_lbound: Optional[Callable[[str], Optional[list]]] = None,
                   ) -> Optional[str]:
     """Resolve an intrinsic function call in a constant expression."""
     name = (expr.name or "").upper()
+    # ── SHAPE / RESHAPE (F2018 16.9.163 / 16.9.168) ──
+    # Both are transformational intrinsics a constant expression may use, and
+    # RESHAPE is the ordinary way an array PARAMETER is written with a rank
+    # above one.  Without them the whole constant had no value, so the
+    # declaration was dropped and every reference named nothing.
+    #
+    # SHAPE of a named array is a property of its DECLARATION, answered by
+    # ``array_shape`` — which is also what makes the self-referential form
+    # ``a = RESHAPE([...], SHAPE(a))`` fold: the shape asked for is the shape
+    # being declared.
+    if name == "SHAPE" and array_shape is not None and len(expr.args) == 1:
+        _arg = expr.args[0]
+        _node = _arg.expr if isinstance(_arg, HirCallArg) else _arg
+        if isinstance(_node, HirVariable):
+            _dims = array_shape(_node.name.lower())
+            if _dims is not None:
+                return "{" + ", ".join(str(int(d)) for d in _dims) + "}"
+        return None
+    # LBOUND / UBOUND are the same kind of inquiry: the BOUNDS of a named
+    # array are properties of its DECLARATION (F2018 16.9.109 / 16.9.113), so
+    # ``integer, parameter :: upper(2) = ubound(f)`` is a constant with a
+    # value whenever ``f`` has an explicit shape.  Without the fold the
+    # constant lost its value and the declaration was dropped, leaving every
+    # reference undeclared (measured: gap_dg_bound_simplification_1).
+    if name in ("LBOUND", "UBOUND") and array_shape is not None \
+            and expr.args:
+        _arg = expr.args[0]
+        _node = _arg.expr if isinstance(_arg, HirCallArg) else _arg
+        if isinstance(_node, HirVariable):
+            _dims = array_shape(_node.name.lower())
+            _lbs = (array_lbound(_node.name.lower())
+                    if array_lbound is not None else None)
+            if _dims is not None:
+                if _lbs is None or len(_lbs) < len(_dims):
+                    _lbs = [1] * len(_dims)
+                if name == "LBOUND":
+                    _vals = [int(v) for v in _lbs]
+                else:
+                    _vals = [int(lo) + int(d) - 1
+                             for lo, d in zip(_lbs, _dims)]
+                if len(expr.args) > 1:
+                    _sel = _dim_selector(expr.args[1])
+                    if _sel is None or not (1 <= _sel <= len(_vals)):
+                        return None
+                    return str(_vals[_sel - 1])
+                return "{" + ", ".join(str(v) for v in _vals) + "}"
+        return None
+    if name == "RESHAPE" and array_shape is not None:
+        return _resolve_reshape(expr, param_values, struct_types, renames,
+                                flags, array_shape)
+    # ── TRANSFER onto a CHARACTER result (F2018 16.9.109) ──
+    # A transformational intrinsic whose value is fully determined by its
+    # operands, so ``character(3) :: c = transfer('abcde', s)`` is a legal
+    # component default (F2018 7.5.4.2) and a legal PARAMETER value.
+    # Without this fold the declaration was rendered as the runtime call
+    # ``f2c::transfer(...)`` — a non-constant, and one no f2c::array member
+    # initializer can bind — so the member/constant silently held nothing.
+    #
+    # The CHARACTER half of the rule (16.9.109 p3) says the result has the
+    # MOLD's type and shape and receives the source characters as if by
+    # character assignment: blank-padded or truncated to that length.  A
+    # declaration initialized with the result must conform to the mold, so
+    # ``target_cpp_type`` states the same CHARACTER type and shape; a target
+    # that is not CHARACTER, or a source/mold that is not a constant
+    # CHARACTER value (the bit-reinterpretation form), is not this case and
+    # keeps the runtime rendering it had.
+    if name == "TRANSFER" and target_cpp_type is not None \
+            and len(expr.args) == 2:
+        from src.cpp_ir.cpp_types import CppArrayType, CppStringType
+        _tnode = [a.expr if isinstance(a, HirCallArg) else a
+                  for a in expr.args]
+        src_chars = _const_char_value(_tnode[0], param_values, renames)
+        mold_chars = _const_char_value(_tnode[1], param_values, renames)
+        if src_chars is not None and mold_chars is not None:
+            _is_array = isinstance(target_cpp_type, CppArrayType)
+            elem = target_cpp_type.element_type if _is_array \
+                else target_cpp_type
+            if isinstance(elem, CppStringType) and not elem.deferred \
+                    and elem.length > 0:
+                _shape = (getattr(target_cpp_type, 'extents', None) or ["1"]) \
+                    if _is_array else ["1"]
+                _counts = []
+                for _e in _shape:
+                    try:
+                        _n = int(str(_e))
+                    except (TypeError, ValueError):
+                        return None
+                    if _n < 0:
+                        return None
+                    _counts.append(_n)
+                _total = elem.length
+                for _n in _counts:
+                    _total *= _n
+                _chars = src_chars
+                if len(_chars) < _total:
+                    _chars = _chars + " " * (_total - len(_chars))
+                elif len(_chars) > _total:
+                    _chars = _chars[:_total]
+                _L = elem.length
+                if not _is_array:
+                    return _char_literal_to_cpp(_chars)
+                return "{" + ", ".join(
+                    _char_literal_to_cpp(_chars[i:i + _L])
+                    for i in range(0, _total, _L)) + "}"
+        return None
     # A STRUCTURE CONSTRUCTOR is not a call at all — the parser spells
     # ``t(a=1)`` the same way it spells a function call, and the derived type
     # is what tells them apart.  Its value is an aggregate initializer, one
@@ -1412,26 +2289,46 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
     # was registered under), so the lookup goes through the ABI authority too
     # — a type named like a C library tag (``file_handle``) is keyed escaped.
     from src.abi.mangle import derived_type_name
-    _members = (struct_types or {}).get(
-        derived_type_name((expr.name or "").lower()))
+    _sname = derived_type_name((expr.name or "").lower())
+    _members = (struct_types or {}).get(_sname)
     if _members is not None:
-        from src.hir.struct_ctor import ordered_component_values
-        parts = []
-        for value in ordered_component_values(
-                expr.args, _members,
-                getattr(expr, 'keyword_args', None) or []):
+        from src.hir.struct_ctor import (nest_component_values,
+                                         ordered_component_values)
+        values = ordered_component_values(
+            expr.args, _members, getattr(expr, 'keyword_args', None) or [])
+
+        def render(value: Any) -> Optional[str]:
             # An element that is already C++ text is the rendered default of a
             # component no actual initialized; otherwise it is an HIR
             # expression — possibly another structure constructor, so the
-            # table is threaded down rather than dropped.
-            rendered = value if isinstance(value, str) else \
-                resolve_hir_param_expr(value, param_values,
-                                       struct_types=struct_types,
-                                       renames=renames, flags=flags)
-            if rendered is None:
-                return None
-            parts.append(rendered)
-        return "{" + ", ".join(parts) + "}"
+            # table is threaded down rather than dropped.  A nested list is
+            # the EXTENDS parent member's own initializer (the C++ struct
+            # groups the parent's components into one member).
+            if isinstance(value, list):
+                inner = [render(v) for v in value]
+                if any(v is None for v in inner):
+                    return None
+                return "{" + ", ".join(str(v) for v in inner) + "}"
+            if isinstance(value, str):
+                return value
+            return resolve_hir_param_expr(value, param_values,
+                                          struct_types=struct_types,
+                                          renames=renames, flags=flags)
+
+        parts = [render(v) for v in
+                 nest_component_values(values, getattr(_members, "layout", ()))]
+        if any(p is None for p in parts):
+            return None
+        # The TYPE name is part of the initializer.  An aggregate's brace
+        # list is the VALUE, but a container whose only member is the element
+        # buffer (``f2c::farrs``, what an explicit-shape component array is)
+        # cannot take the brace-elided form ``{ {..}, {..} }`` — C++ reads
+        # the inner braces as that member's own initializer list and rejects
+        # the third element ("too many initializers").  Spelling each
+        # element's type makes the list unambiguous for every container and
+        # is the same value, so one rendering serves a scalar component, an
+        # array component and a file-scope PARAMETER alike.
+        return _sname + "{" + ", ".join(str(p) for p in parts) + "}"
     # SELECTED_REAL_KIND / SELECTED_INT_KIND: compile-time kind-selection
     # intrinsics (F2008 13.7.137/13.7.99) — folded by the one rule in
     # kind_defaults, shared with the parser and the HIR constant evaluator so
@@ -1478,8 +2375,10 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
                     # A default-kind literal resolves against the DECLARATION:
                     # its trailing width digit IS that default on this build.
                     if not _k:
-                        _m = re.search(r'(\d+)$',
-                                       getattr(target_cpp_type, 'name', '') or '')
+                        _m = re.search(
+                            r'(\d+)$',
+                            getattr(_const_elem_type(target_cpp_type),
+                                    'name', '') or '')
                         _k = int(_m.group(1)) if _m else None
                     if _k:
                         return str(_k)
@@ -1561,8 +2460,32 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
     c_name = FORTRAN_INTRINSIC_TO_C.get(name)
     if not c_name:
         return None
+    # A GENERIC intrinsic's helper follows its OPERANDS' type, not the name
+    # alone: ``MAX('a','b')`` is a CHARACTER reduction and the flat table's
+    # ``f2c::max_double`` cannot take it.  The ONE authority for that choice
+    # is ``intrinsics.TYPE_DIRECTED_INTRINSICS``, asked through the same
+    # ``type_directed_runtime_name`` the statement path uses — so a constant
+    # fold and a run-time expression cannot spell one call differently.  An
+    # operand here may be a bare HirLiteral (no ``cpp_type``), whose Fortran
+    # type is still a fact: CHARACTER is keyed directly, INTEGER as "int".
+    from src.intrinsics import type_directed_runtime_name as _tdn
+    _keys: List[Optional[str]] = []
+    for _a in expr.args:
+        _an = _a.expr if isinstance(_a, HirCallArg) else _a
+        _ct = getattr(_an, 'cpp_type', None)
+        if _ct is not None:
+            from src.intrinsics import type_key_of_cpp_type as _tkc
+            _keys.append(_tkc(_ct))
+        else:
+            _lt = (getattr(_an, 'lit_type', '') or '').upper()
+            _keys.append({"CHARACTER": "char", "INTEGER": "int"}.get(_lt))
+    for _key in _keys:
+        _td = _tdn(name, _key) if _key else None
+        if _td is not None:
+            c_name = _td
+            break
     if '{w}' in c_name and target_cpp_type is not None:
-        tn = getattr(target_cpp_type, 'name', '') or ''
+        tn = getattr(_const_elem_type(target_cpp_type), 'name', '') or ''
         if tn:
             # The name is `<prefix><width>` — f2c_i4, f2c_r8, f2c_i8 — so the
             # width is its TRAILING digit run, not every digit in the name.
@@ -1572,17 +2495,123 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
     if '{w}' in c_name:
         return None   # an unresolved width must not reach the C++ text
     raw_args = []
-    for a in expr.args:
-        inner = a.expr if isinstance(a, HirCallArg) else a
+    from src.cpp_ir.cpp_types import CppArrayType
+    from src.intrinsics import INTRINSIC_INIT_LIST_ARGS as _ILA
+    _init_pos = _ILA.get(name, ())
+    # A TRAILING KIND selector is an OPERAND TO DROP, not a value: the result
+    # the runtime helper returns already carries that width (``CMPLX(x, y,
+    # kind=8)`` is ``f2c::cmplx_double(x, y)``).  The set and the arity are
+    # the standard's own argument lists, declared once in
+    _arg_nodes = [a.expr if isinstance(a, HirCallArg) else a
+                  for a in expr.args]
+    _kind_val = None
+    if name == "CMPLX" and len(_arg_nodes) >= 2:
+        # CMPLX has no third VALUE operand (F2018 16.9.49), so its last one —
+        # written positionally or as KIND= — is the type selector, and the
+        # result's width is the CONSTRUCTOR's (``f2c::cmplx_double`` for a
+        # kind-8 selector).  Rendering it as a third argument emitted
+        # ``cmplx_float(x, y, 8)``, which no such function declares
+        # (measured: gap_dg_simplify_eoshift_1's complex PARAMETER).
+        from src.hir.const_expr import eval_kind_constant as _ekc
+        _last = len(_arg_nodes) - 1
+        _named = any(str(n).lower() == "kind"
+                     for (n, _j) in (getattr(expr, 'keyword_args', None) or []))
+        if _named or len(_arg_nodes) == 3:
+            _kind_val = _ekc(_arg_nodes[_last],
+                             _dict_scope(param_values, renames),
+                             set(), renames)
+            if _kind_val is not None:
+                _arg_nodes = _arg_nodes[:_last]
+        if _kind_val is not None:
+            from src.intrinsics import complex_ctor_for_kind as _cfk
+            c_name = _cfk(_kind_val)
+    # ── The KIND selector of a conversion is a TYPE, not an operand ──
+    # ``INT(x, KIND)`` / ``REAL(x, KIND)`` / ``FLOAT(x, KIND)``: rendering the
+    # selector as a second operand produced ``static_cast<f2c_i4>(x, 4)`` — a
+    # C++ comma expression yielding 4 (measured: gap_dg_boz_9's
+    # ``real(int(z'3333', kind=4), kind=4)``).  The one list of conversions
+    # this applies to is ``intrinsics.CAST_KIND_INTRINSICS``.
+    #
+    # ── A BOZ actual is the RESULT's bit pattern ──
+    # A BOZ literal constant has no type (F2018 7.4.6): it is a bit string,
+    # and as the actual of a REAL/FLOAT/DBLE/SNGL/CMPLX conversion the
+    # standard defines the result as those bits interpreted in the result type
+    # (16.9.45/.72/.163) — never the integer's arithmetic value.  The bit copy
+    # is the runtime's TRANSFER, the same helper the statement path uses.
+    from src.intrinsics import (BOZ_CONVERSION_VALUE_ARITY as _BVA,
+                                CAST_KIND_INTRINSICS as _CKI)
+    _boz_width: Optional[int] = None
+    _ksel: Optional[int] = None
+    if name in _CKI or name in _BVA:
+        _arity = _BVA.get(name, 1)
+        _named_kind = any(
+            str(n).lower() == "kind"
+            for (n, _j) in (getattr(expr, 'keyword_args', None) or []))
+        if name == "CMPLX":
+            # The block above already dropped the selector and recorded it.
+            _ksel = _kind_val
+        elif _named_kind or len(_arg_nodes) > _arity:
+            from src.hir.const_expr import eval_kind_constant as _ekc2
+            _ksel = _ekc2(_arg_nodes[-1],
+                          _dict_scope(param_values, renames), set(), renames)
+            if _ksel is not None and name in _CKI:
+                from src.abi.names import (int_cast_type_name as _ictn,
+                                           real_cast_type_name as _rctn)
+                c_name = (_ictn(_ksel) if name in ("INT", "IFIX", "IDINT")
+                          else _rctn(_ksel))
+                _arg_nodes = _arg_nodes[:_arity]
+        if name in _BVA:
+            from src.intrinsics import BOZ_FIXED_RESULT_WIDTH as _BFW
+            _boz_width = _BFW.get(name)
+            if _boz_width is None:
+                _boz_width = (_ksel if _ksel is not None
+                              else (getattr(flags, 'real_width', 4) or 4))
+            if _boz_width not in (4, 8):
+                _boz_width = None      # a width this build has no real type for
+    for _i, inner in enumerate(_arg_nodes):
         # An argument may itself be a call to a default-kind helper
         # (``ISHFT(ISHFT(A,1),-1)``), which needs the same declaration type to
         # resolve its own placeholder — so it is threaded down, not dropped.
         # The derived-type table travels with it for the same reason: a
         # component's value may itself be a structure constructor.
+        #
+        # CMPLX's operands are REAL, not the COMPLEX the declaration holds:
+        # threading the declaration down made each operand render as
+        # ``f2c_c8{value, 0.0}``, a complex VALUE where the constructor takes
+        # a real part (gap_dg_boz_9's ``cmplx(z'..', 3.049426e-10)``).
+        _arg_target = target_cpp_type
+        if name == "CMPLX" and _complex_type_name(target_cpp_type):
+            from src.cpp_ir.cpp_types import CppFundamentalType as _CFT2
+            _cw = 8 if _complex_type_name(target_cpp_type) == "f2c_c16" else 4
+            _arg_target = _CFT2(f"f2c_r{_cw}", _cw)
         inner_str = resolve_hir_param_expr(inner, param_values,
-                                           target_cpp_type, struct_types,
+                                           _arg_target, struct_types,
                                            renames, flags)
         if inner_str is None:
+            return None
+        if _boz_width is not None and isinstance(inner, HirLiteral) \
+                and getattr(inner, 'boz', False):
+            inner_str = (f"{FORTRAN_INTRINSIC_TO_C['TRANSFER']}"
+                         f"({inner_str}, f2c_r{_boz_width}())")
+        # An ARRAY-VALUED argument outside an initializer-list position is a
+        # VALUE.  The fold states an array as the brace list ``{...}`` —
+        # correct where the construct supplies the target type (a PARAMETER
+        # array's declaration, a shape/control parameter the runtime declares
+        # as ``std::initializer_list<int>``,
+        # ``intrinsics.INTRINSIC_INIT_LIST_ARGS``), but a braced-init-list is
+        # NOT a C++ expression and no parameter can be deduced from one:
+        # ``f2c::maxloc<f2c_i4>({1.0, 0.0}, 1)`` had no candidate.  Both
+        # spellings of an array value reach here — a constructor
+        # (``_resolve_array_constructor``) and a reference to a named ARRAY
+        # constant, which ``_param_lookup`` inlines to that same brace list —
+        # so the test is the argument's TYPE, read from the typed HIR, not the
+        # HIR node class.  This renderer cannot state the container the value
+        # needs (the element type and the rank are the typed node's, and
+        # lowering is the layer that spells them), so it declines and the
+        # caller falls back to ``lower_as_initializer`` — the one authority
+        # for a value position.
+        if _i not in _init_pos and isinstance(getattr(inner, 'cpp_type', None),
+                                              CppArrayType):
             return None
         raw_args.append(inner_str)
     return f"{c_name}({', '.join(raw_args)})"

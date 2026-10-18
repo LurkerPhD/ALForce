@@ -36,6 +36,11 @@ def type_to_string(t: CppType) -> str:
     if isinstance(t, CppFundamentalType):
         return t.name
     if isinstance(t, CppStringType):
+        if getattr(t, 'pointer_view', False):
+            # A CHARACTER POINTER with a runtime length: the association is
+            # the (address, length) pair, never an owning value.
+            from src.type_mapping import fstring_view_type_name
+            return fstring_view_type_name()
         if t.deferred:
             # An ALLOCATABLE/POINTER deferred-length CHARACTER is the owning
             # scalar descriptor (the object the native Fortran module defines
@@ -45,6 +50,13 @@ def type_to_string(t: CppType) -> str:
                 else fstring_dyn_type_name()
         return fstring_type_name(t.length)
     if isinstance(t, CppArrayType):
+        from src.cpp_ir.cpp_types import is_poly_cpp_type
+        if is_poly_cpp_type(t.element_type):
+            # An UNLIMITED POLYMORPHIC array is its own descriptor — value,
+            # dynamic type (one tag for the whole array, F2018 7.3.2.2) and
+            # the run-time shape (``runtime/f2c_class_desc.h``) — not the
+            # ``f2c::arr`` container the element type would otherwise imply.
+            return f"f2c::poly_array<{len(t.extents) or 1}>"
         elem = type_to_string(t.element_type)
         # An OWNING-DESCRIPTOR array (a local ALLOCATABLE/POINTER, and the
         # module-scope one the emitter's global branches already declare this
@@ -54,6 +66,11 @@ def type_to_string(t: CppType) -> str:
         # same type, and the call site that forwards it by address — on ONE
         # spelling; the module-array global branches used to be the only place
         # that knew, which is exactly how a local one kept the wrong object.
+        #
+        # An ASSUMED-SHAPE type is NOT this case: its type also describes a
+        # local deferred-shape declaration, which is an ``arr`` until
+        # ``owning_descriptor`` says otherwise (the ABI binder names a dummy's
+        # descriptor from the parameter, not from this function).
         if t.owning_descriptor:
             from src.type_mapping import fortran_descriptor_type_name
             return fortran_descriptor_type_name(elem, len(t.extents))

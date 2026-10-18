@@ -197,7 +197,16 @@ class ImplicitResolverPass(Pass):
         as the variable path and delegates to ``_fort_str_to_cpp`` so a
         kind-typed rule is never silently demoted.
         """
-        for hu in h_units:
+        # A CONTAINS child is a procedure in its own right (F2018 15.6.2.2):
+        # its result type follows the CHILD's own implicit rules exactly as a
+        # top-level function's does.  The child path in the lowering
+        # (_lower_one_contained) declares ``_ret_<name>_`` only when this
+        # answer exists, while its body already writes that name through
+        # ``_ret_var_name`` — skipping children left one side of that pair
+        # naming an undeclared variable.
+        pending = list(h_units)
+        for hu in pending:
+            pending.extend(getattr(hu, 'contains', []) or [])
             if hu.kind.name != 'FUNCTION' or hu.return_type is not None \
                     or not hu.name:
                 continue
@@ -227,7 +236,9 @@ class ImplicitResolverPass(Pass):
                            cray_ptr_names: Optional[Set[str]] = None,
                            external_result: Optional[Dict[Tuple[str, str], Set[str]]] = None,
                            use_imported: Optional[Dict[Tuple[str, str], Set[str]]] = None,
-                           host_declared: Optional[Set[str]] = None) -> None:
+                           host_declared: Optional[Set[str]] = None,
+                           host_rules: Optional[Dict[str, Tuple[str, int]]] = None,
+                           host_implicit_none: bool = False) -> None:
         """Resolve implicit types for a single HIR unit."""
         key = (hu.file_id, hu.name.lower())
         if cray_ptr_names is None:
@@ -237,12 +248,22 @@ class ImplicitResolverPass(Pass):
         if host_declared is None:
             host_declared = set()
 
-        rules, is_implicit_none = self._collect_implicit_rules(hu)
+        # IMPLICIT typing is HOST ASSOCIATED (F2018 19.3.1): a CONTAINS
+        # child is typed by its host's rules for letters it does not itself
+        # redeclare, and a host's IMPLICIT NONE applies inside it.
+        rules, is_implicit_none = collect_implicit_rules(
+            hu, host_rules, host_implicit_none)
 
         if is_implicit_none:
-            result[key] = {}
-            func_result[key] = {}
-            external_result[key] = set()
+            # Same-named units of one file share ONE symbol-table scope by
+            # design (``ScopedSymbolTable.enter_scope``: "its declarations
+            # must not replace the outer unit's"), so this entry must not
+            # CLEAR what an enclosing same-named unit published — that
+            # erased the host's implicit variables and the H007 gate then
+            # reported them unresolved.
+            result.setdefault(key, {})
+            func_result.setdefault(key, {})
+            external_result.setdefault(key, set())
             # IMPLICIT NONE units mint nothing, but their CONTAINS children
             # still see the host's declared names via host association —
             # pass them down so a child never re-mints a host dummy as an
@@ -291,14 +312,22 @@ class ImplicitResolverPass(Pass):
         self._type_implicit_params(hu, unit_types, rules, flags)
         func_types = self._type_func_call_names(func_call_names, rules, flags)
 
-        result[key] = unit_types
-        func_result[key] = func_types
-        external_result[key] = unit_external
+        # MERGE, not replace: two same-named units in one file (a CONTAINS
+        # child shadowing its host's procedure of the same name) share one
+        # symbol-table scope keyed by ``(file_id, unit_name)``, so each must
+        # contribute its implicit variables to that one scope.  Replacing
+        # kept only the child's and dropped the host's — ``X = 1.0`` in the
+        # outer function then resolved to no symbol (H007).
+        result.setdefault(key, {}).update(unit_types)
+        func_result.setdefault(key, {}).update(func_types)
+        external_result.setdefault(key, set()).update(unit_external)
 
         for child in getattr(hu, 'contains', []):
             self._resolve_hir_unit(child, result, func_result, flags,
                                     cray_ptr_names, external_result,
-                                    use_imported, host_declared=declared)
+                                    use_imported, host_declared=declared,
+                                    host_rules=rules,
+                                    host_implicit_none=is_implicit_none)
 
     @staticmethod
     def _collect_implicit_rules(hu: HirUnit) -> Tuple[Dict[str, Tuple[str, int]], bool]:
@@ -329,6 +358,17 @@ class ImplicitResolverPass(Pass):
             # applies); every other meta keyword (PARAMETER/IMPLICIT/SAVE/
             # DIMENSION/EXTERNAL/NAMELIST) is skipped via is_meta.
             if stmt.var_type == "COMMON":
+                for sym in stmt.variables:
+                    if sym.name:
+                        declared.add(sym.name.lower())
+            elif stmt.var_type == "PROCEDURE":
+                # ``PROCEDURE(iface) :: p`` declares a procedure pointer (or
+                # a procedure dummy): an entity that is never implicitly
+                # typed.  It is a meta statement (its keyword is not a
+                # Fortran type), so the generic branch below would skip it —
+                # leaving ``p`` to be minted as an implicit local, which the
+                # later procedure-actual drop then retracts and the H007
+                # gate reports as resolving to nothing.
                 for sym in stmt.variables:
                     if sym.name:
                         declared.add(sym.name.lower())

@@ -580,8 +580,17 @@ struct arr {
     // instantiation, a hard error for N==1).
     template<int M = N, std::enable_if_t<(M >= 2), int> = 0>
     arr(std::array<int, N> dims, const T& fill_val) : _dims(dims) {
-        int s = 1; for (auto d : dims) s *= d;
-        _data.resize(s);
+        // A zero-SIZE dimension — ``integer :: a(b:c)`` with ``b > c`` — is a
+        // legal zero-extent array (F2018 7.4.4.2/9.5.3.2), not a negative
+        // one.  The plain dims constructors normalize; this one computed the
+        // product unnormalized, so the negative extent reached
+        // ``std::vector::resize`` as a huge ``size_t`` and threw
+        // ``length_error`` before the program could observe an empty array
+        // (measured: gap_dg_negative_automatic_size's ``jello(b:c)`` with
+        // ``b > c``).
+        _normalize_dims();
+        int s = 1; for (auto d : _dims) s *= d;
+        _data.resize(static_cast<std::size_t>(s));
         _p = _data.data();
         _lb.fill(1);
         std::fill(_data.begin(), _data.end(), fill_val);
@@ -601,8 +610,9 @@ struct arr {
     // column-major storage order, and unmentioned elements stay zero).
     arr(std::array<int, N> dims, std::initializer_list<T> il) : _dims(dims) {
         _lb.fill(1);
-        int s = 1; for (auto d : dims) s *= d;
-        _data.resize(s);
+        _normalize_dims();
+        int s = _extent_count(_dims);
+        _data.resize(static_cast<std::size_t>(s));
         _p = _data.data();
         if constexpr (_is_arithmetic_elem)
             std::fill(_data.begin(), _data.end(), T(0));
@@ -619,8 +629,9 @@ struct arr {
     // read as if it started at 1).
     arr(std::array<int, N> dims, std::array<int, N> lb,
         std::initializer_list<T> il) : _dims(dims), _lb(lb) {
-        int s = 1; for (auto d : dims) s *= d;
-        _data.resize(s);
+        _normalize_dims();
+        int s = _extent_count(_dims);
+        _data.resize(static_cast<std::size_t>(s));
         _p = _data.data();
         if constexpr (_is_arithmetic_elem)
             std::fill(_data.begin(), _data.end(), T(0));
@@ -630,8 +641,9 @@ struct arr {
 
     // Owning: construct from const pointer + dims (copies data)
     arr(const T* src, std::array<int, N> dims) : _dims(dims) {
-        int s = 1; for (auto d : dims) s *= d;
-        _data.resize(s);
+        _normalize_dims();
+        int s = _extent_count(_dims);
+        _data.resize(static_cast<std::size_t>(s));
         _p = _data.data();
         std::copy(src, src + s, _data.data());
         _lb.fill(1);

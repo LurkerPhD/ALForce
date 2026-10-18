@@ -1103,6 +1103,8 @@ class FortranASTToHIRPass(Pass):
         if not isinstance(node, dict):
             return False
         tt = node.get("__type__", "")
+        if __import__('os').environ.get('F2C_DBG_AS'):
+            print('DBG alias', tt, node.get('name'), 'known=', 's' in self._known_arrays, flush=True)
         if tt == "Identifier":
             return True
         if tt == "MemberAccess":
@@ -1200,6 +1202,29 @@ class FortranASTToHIRPass(Pass):
                 "indices": indices,
                 **loc,
             }
+        if base == "SubstringRef":
+            # ``associate (x => s(1)(1:4))`` then ``x(2:3)``: the name denotes
+            # the SELECTOR (F2018 11.1.3), so its own range selects characters
+            # inside that window — the selector's target, sliced at the
+            # shifted range.  Only a range qualifies: an element subscript of
+            # a CHARACTER denotes a one-character substring, which this shape
+            # does not state.
+            if len(indices) != 1 or not isinstance(indices[0], list):
+                return None
+            _lo = selector.get("start")
+            _rng = indices[0]
+            _new = [self._shift_char_range(_v, _lo) for _v in
+                    (_rng[0], _rng[1] if len(_rng) > 1 else None)]
+            if _new[0] is None or _new[1] is None:
+                return None
+            return {
+                "__type__": "SubstringRef",
+                "target": selector.get("target"),
+                "name": selector.get("name", ""),
+                "start": _new[0],
+                "end": _new[1],
+                **loc,
+            }
         if base == "ArrayRef":
             # The selector is itself an ARRAY SECTION
             # (``associate (tmp => x(1:))``), which ``_convert_associate``
@@ -1239,6 +1264,25 @@ class FortranASTToHIRPass(Pass):
             return {"__type__": "ArrayRef", "name": selector.get("name", ""),
                     "indices": [shifted], **loc}
         return None
+
+    def _shift_char_range(self, idx: Any, lo: Any) -> Any:
+        """A character position inside an associate name's SUBSTRING selector.
+
+        ``x => s(1)(1:4)`` then ``x(2:3)`` selects characters 2..3 of that
+        four-character window, i.e. 2..3 of the base when the window starts
+        at 1.  The shift is the section rule (``_shift_section_subscript``):
+        the n-th character of the window is ``lo + n - 1`` of the base.  An
+        ELIDED end means "to the end of the window", which is the selector's
+        own end and needs no shift.
+        """
+        if idx is None:
+            return None
+        _lo = lo
+        if isinstance(_lo, dict) and _lo.get("__type__") == "Literal":
+            _lo = _lo.get("value")
+        if isinstance(_lo, int) and _lo == 1:
+            return idx          # a 1-based window: the positions coincide
+        return self._shift_section_subscript(idx, lo, None)
 
     def _shift_section_subscript(self, idx: Any, lo: Any, step: Any) -> Any:
         """Map a subscript of a section onto the base array's subscript.

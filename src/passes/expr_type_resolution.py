@@ -1065,17 +1065,14 @@ class ExprTypeResolutionPass(Pass):
             # ``a(:)%c`` — a whole-array SECTION denotes the array itself
             # (F2018 9.7.2 applies to the base object, whatever its spelling),
             # so the member of its element is a whole-array part reference
-            # exactly like ``a%c``.  The section's BASE may itself be a
-            # data-ref (``r%a(:)%c``): ``target`` then names the object the
-            # section is taken from, which says nothing about element
-            # selection.  Only the section's own SUBSCRIPTS can select one
-            # element, and a plain range never does.
-            if target.indices:
-                return
-            # A section whose base is the member chain of a DIFFERENT object
-            # than the one this node selects from is still an array — the
-            # chain resolves through the same struct authority below, so
-            # nothing extra is excluded here.
+            # exactly like ``a%c``.  A section never selects a single
+            # element, so nothing is excluded here: the node's ``indices``
+            # are the subscripts of the object the section is taken FROM
+            # (``x(1)%p(:)`` — the ``1`` indexes ``x``), not a selection
+            # inside the section (measured: gap_dg_derived_init_1's
+            # ``x(1)%p(:)%a`` did not become a part reference and lowered to
+            # ``x(1).p.a``, "'ptr_array<t>' has no member named 'a'").
+            pass
         elif isinstance(target, (HirVariable, HirMemberAccess)):
             # The base must denote the whole ARRAY.  A target carrying its own
             # subscripts denotes an ELEMENT (``o.items(1)``), and while its
@@ -1126,6 +1123,10 @@ class ExprTypeResolutionPass(Pass):
         if isinstance(target, HirMemberAccess):
             self._note_part_ref_of_array(target)
         _target_is_array_ref = getattr(target, 'part_ref_of_array', False)
+        #: The base is a POINTER/descriptor ARRAY COMPONENT: its rank lives
+        #: in the container, so the resolved type alone reads scalar (the
+        #: same fact the variable branch below reads off the symbol).
+        _base_is_container_member = False
         if isinstance(target, HirMemberAccess):
             t = self._member_type(target)
         elif isinstance(target, HirSubstringRef):
@@ -1138,6 +1139,19 @@ class ExprTypeResolutionPass(Pass):
                 # declared type comes from the same struct table the member
                 # chain reads — not from a variable named ``a``.
                 t = self._member_slice_type(target)
+                # A POINTER/descriptor ARRAY component (``type(t), pointer
+                # :: p(:)``) states its rank in its CONTAINER, not in the
+                # CppArrayType an ordinary member array has — the same fact
+                # the variable branch below already reads off the symbol.
+                # Without this the section's base looked scalar, the
+                # part-reference verdict was never recorded, and lowering
+                # emitted a member lookup on the container (measured:
+                # gap_dg_derived_init_1's ``x(1)%p(:)%a`` →
+                # ``x(1).p.a``, "'ptr_array<t>' has no member named 'a'").
+                from src.cpp_ir.cpp_types import CppTemplateType as _CTplM, \
+                    KIND_PTR_ARRAY as _KPtrM, KIND_DESC_ARRAY as _KDescM
+                _base_is_container_member = bool(
+                    isinstance(t, _CTplM) and t.kind in (_KPtrM, _KDescM))
         else:
             t = self._symbol_type(target.name)
         # A POINTER array's rank lives in its CONTAINER type (the rank is
@@ -1147,7 +1161,7 @@ class ExprTypeResolutionPass(Pass):
         from src.cpp_ir.cpp_types import CppTemplateType as _CTplBase, \
             KIND_PTR_ARRAY as _KPtrBase, KIND_DESC_ARRAY as _KDescBase
         _base_is_ptr_array = (isinstance(t, _CTplBase)
-                              and t.kind == _KPtrBase)
+                              and t.kind == _KPtrBase) or _base_is_container_member
         # The same holds for the OTHER array container: a native-descriptor
         # ALLOCATABLE array (``f2c::array<T, N, f2c::abi>``,
         # ``KIND_DESC_ARRAY``) states the ELEMENT once unwrapped, exactly as
@@ -1173,8 +1187,10 @@ class ExprTypeResolutionPass(Pass):
         # ``CppArrayType`` (measured: gap_dg_intent_out_2's
         # ``type(t_temp), pointer :: temp(:)``).
         from src.cpp_ir.cpp_types import CppTemplateType, KIND_PTR_ARRAY
-        _base_is_ptr_array = _base_is_ptr_array or (
-            isinstance(t, CppTemplateType) and t.kind == KIND_PTR_ARRAY)
+        _base_is_ptr_array = (
+            _base_is_container_member
+            or (isinstance(t, CppTemplateType)
+                and t.kind == KIND_PTR_ARRAY))
         # A base whose resolved type does not state the rank yet (the
         # declaration layer wraps a POINTER array in its container later in
         # the same pass order) is still an ARRAY by its own declaration —

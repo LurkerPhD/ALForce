@@ -2923,6 +2923,22 @@ public:
     template<typename V,
              std::enable_if_t<!std::is_same_v<std::decay_t<V>, farrs_view>, int> = 0>
     farrs_view& operator=(const V& v) { _as_arr() = v; return *this; }
+    // ``dst = src`` between two VIEWS writes the ELEMENTS, never the pointer:
+    // Fortran's intrinsic assignment stores values (F2018 10.2.1.3), and the
+    // implicitly-declared copy assignment — which an exact match beats the
+    // templated ``to_arr()`` overload above — would only rebind ``_p`` and
+    // leave the target untouched.  Measured: gap_dg_internal_pack_10's
+    // ``dst = src`` between two assumed-size dummies copied nothing, so the
+    // caller's array kept its old values (STOP 2).  The element loop is
+    // ``arr``'s own (``to_arr()`` on each side), so no second walk exists.
+    farrs_view& operator=(const farrs_view& v) {
+        // ``&`` is overloaded to yield the DATA pointer (see above), so the
+        // self test compares the raw view addresses.
+        if (static_cast<const void*>(this)
+                == static_cast<const void*>(std::addressof(v))) return *this;
+        _as_arr() = v.to_arr();
+        return *this;
+    }
 
     // Compound assignment forwards to arr, like every other non-element
     // operation here: arr's loop is the one authority for the walk, so this

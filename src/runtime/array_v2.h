@@ -1943,20 +1943,27 @@ struct arr {
         int _stride;
         slice_proxy(T* start, int count, int stride = 1)
             : _start(start), _count(count), _stride(stride) {}
+        // The i-th ELEMENT of the section (0-based).  Every operation below
+        // walks the section through this, because a stepped section's
+        // elements are ``_stride`` apart — reading ``_start[i]`` directly
+        // produced the CONTIGUOUS run instead.  Measured: ``a(1:9) =
+        // a(9:1:-1) + 1`` (gap_dg_dependency_22) computed the descending
+        // section's elements from the ascending storage.
+        T& _at(int i) const { return _start[i * _stride]; }
         slice_proxy& operator=(std::initializer_list<T> il) {
             int n = static_cast<int>(il.size()) < _count ? static_cast<int>(il.size()) : _count;
-            for (int i = 0; i < n; i++) _start[i * _stride] = il.begin()[i];
+            for (int i = 0; i < n; i++) _at(i) = il.begin()[i];
             return *this;
         }
         // Assign from a 1D array (result of element-wise expression like a(1:3) = b(1:3) + c(1:3))
         slice_proxy& operator=(const arr<T, 1>& src) {
             int n = src.size() < _count ? src.size() : _count;
-            for (int i = 0; i < n; i++) _start[i * _stride] = src(i + 1);
+            for (int i = 0; i < n; i++) _at(i) = src(i + 1);
             return *this;
         }
         // Scalar assignment: arr(2:4) = val → broadcasts scalar to all elements
         slice_proxy& operator=(T val) {
-            for (int i = 0; i < _count; i++) _start[i * _stride] = val;
+            for (int i = 0; i < _count; i++) _at(i) = val;
             return *this;
         }
         // Copy from another SECTION SLICE (``x(1:n) = y(1:n)``).  WITHOUT this
@@ -1988,10 +1995,10 @@ struct arr {
                 for (int i = 0; i < n; i++)
                     tmp[(size_t)i] = src._start[i * src._stride];
                 for (int i = 0; i < n; i++)
-                    _start[i * _stride] = tmp[(size_t)i];
+                    _at(i) = tmp[(size_t)i];
                 return *this;
             }
-            for (int i = 0; i < n; i++) _start[i * _stride] = src._start[i * src._stride];
+            for (int i = 0; i < n; i++) _at(i) = src._start[i * src._stride];
             return *this;
         }
         // Assign from a rank-1 slice-like view (e.g.
@@ -2022,7 +2029,7 @@ struct arr {
             auto av = src.to_arr();
             int n = static_cast<int>(av.size()) < _count
                 ? static_cast<int>(av.size()) : _count;
-            for (int i = 0; i < n; i++) _start[i * _stride] = av(i + 1);
+            for (int i = 0; i < n; i++) _at(i) = av(i + 1);
             return *this;
         }
         int size() const { return _count; }
@@ -2043,36 +2050,36 @@ struct arr {
         // directions (``x(lo:hi) = r(lo:hi)`` and ``r(lo:hi) = x(lo:hi)``).
         arr<T, 1> to_arr() const {
             arr<T, 1> result(_count);
-            for (int i = 0; i < _count; i++) result(i + 1) = _start[i * _stride];
+            for (int i = 0; i < _count; i++) result(i + 1) = _at(i);
             return result;
         }
-        T& flat_elem(int i) { return _start[i * _stride]; }
-        const T& flat_elem(int i) const { return _start[i * _stride]; }
+        T& flat_elem(int i) { return _at(i); }
+        const T& flat_elem(int i) const { return _at(i); }
     };
 
     // ── slice_proxy arithmetic operators (return arr<T,1>) ──
     friend arr<T, 1> operator-(const slice_proxy& a, const slice_proxy& b) {
         int n = std::min(a._count, b._count);
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a._start[i] - b._start[i];
+        for (int i = 0; i < n; i++) result._data[i] = a._at(i) - b._at(i);
         return result;
     }
     friend arr<T, 1> operator+(const slice_proxy& a, const slice_proxy& b) {
         int n = std::min(a._count, b._count);
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a._start[i] + b._start[i];
+        for (int i = 0; i < n; i++) result._data[i] = a._at(i) + b._at(i);
         return result;
     }
     friend arr<T, 1> operator*(const slice_proxy& a, const slice_proxy& b) {
         int n = std::min(a._count, b._count);
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a._start[i] * b._start[i];
+        for (int i = 0; i < n; i++) result._data[i] = a._at(i) * b._at(i);
         return result;
     }
     friend arr<T, 1> operator/(const slice_proxy& a, const slice_proxy& b) {
         int n = std::min(a._count, b._count);
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a._start[i] / b._start[i];
+        for (int i = 0; i < n; i++) result._data[i] = a._at(i) / b._at(i);
         return result;
     }
 
@@ -2089,75 +2096,75 @@ struct arr {
     friend arr<T, 1> operator+(const slice_proxy& a, const arr<T, 1>& b) {
         int n = std::min(a._count, b.capacity());
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a._start[i] + b.data()[i];
+        for (int i = 0; i < n; i++) result._data[i] = a._at(i) + b.data()[i];
         return result;
     }
     friend arr<T, 1> operator-(const slice_proxy& a, const arr<T, 1>& b) {
         int n = std::min(a._count, b.capacity());
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a._start[i] - b.data()[i];
+        for (int i = 0; i < n; i++) result._data[i] = a._at(i) - b.data()[i];
         return result;
     }
     friend arr<T, 1> operator*(const slice_proxy& a, const arr<T, 1>& b) {
         int n = std::min(a._count, b.capacity());
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a._start[i] * b.data()[i];
+        for (int i = 0; i < n; i++) result._data[i] = a._at(i) * b.data()[i];
         return result;
     }
     friend arr<T, 1> operator/(const slice_proxy& a, const arr<T, 1>& b) {
         int n = std::min(a._count, b.capacity());
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a._start[i] / b.data()[i];
+        for (int i = 0; i < n; i++) result._data[i] = a._at(i) / b.data()[i];
         return result;
     }
     // ── arr<T,1> ∘ slice ──
     friend arr<T, 1> operator+(const arr<T, 1>& a, const slice_proxy& b) {
         int n = std::min(a.capacity(), b._count);
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a.data()[i] + b._start[i];
+        for (int i = 0; i < n; i++) result._data[i] = a.data()[i] + b._at(i);
         return result;
     }
     friend arr<T, 1> operator-(const arr<T, 1>& a, const slice_proxy& b) {
         int n = std::min(a.capacity(), b._count);
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a.data()[i] - b._start[i];
+        for (int i = 0; i < n; i++) result._data[i] = a.data()[i] - b._at(i);
         return result;
     }
     friend arr<T, 1> operator*(const arr<T, 1>& a, const slice_proxy& b) {
         int n = std::min(a.capacity(), b._count);
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a.data()[i] * b._start[i];
+        for (int i = 0; i < n; i++) result._data[i] = a.data()[i] * b._at(i);
         return result;
     }
     friend arr<T, 1> operator/(const arr<T, 1>& a, const slice_proxy& b) {
         int n = std::min(a.capacity(), b._count);
         arr<T, 1> result(n);
-        for (int i = 0; i < n; i++) result._data[i] = a.data()[i] / b._start[i];
+        for (int i = 0; i < n; i++) result._data[i] = a.data()[i] / b._at(i);
         return result;
     }
     // ── slice ∘ scalar / scalar ∘ slice (broadcast) ──
     template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
     friend arr<T, 1> operator+(const slice_proxy& a, S s) {
         arr<T, 1> result(a._count);
-        for (int i = 0; i < a._count; i++) result._data[i] = a._start[i] + static_cast<T>(s);
+        for (int i = 0; i < a._count; i++) result._data[i] = a._at(i) + static_cast<T>(s);
         return result;
     }
     template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
     friend arr<T, 1> operator-(const slice_proxy& a, S s) {
         arr<T, 1> result(a._count);
-        for (int i = 0; i < a._count; i++) result._data[i] = a._start[i] - static_cast<T>(s);
+        for (int i = 0; i < a._count; i++) result._data[i] = a._at(i) - static_cast<T>(s);
         return result;
     }
     template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
     friend arr<T, 1> operator*(const slice_proxy& a, S s) {
         arr<T, 1> result(a._count);
-        for (int i = 0; i < a._count; i++) result._data[i] = a._start[i] * static_cast<T>(s);
+        for (int i = 0; i < a._count; i++) result._data[i] = a._at(i) * static_cast<T>(s);
         return result;
     }
     template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
     friend arr<T, 1> operator/(const slice_proxy& a, S s) {
         arr<T, 1> result(a._count);
-        for (int i = 0; i < a._count; i++) result._data[i] = a._start[i] / static_cast<T>(s);
+        for (int i = 0; i < a._count; i++) result._data[i] = a._at(i) / static_cast<T>(s);
         return result;
     }
     template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>

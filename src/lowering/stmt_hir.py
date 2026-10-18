@@ -1430,6 +1430,10 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
             name=_wsa(), args=[CppVariableRef(name=_nm), _lo, _hi, _val]))]
     lo = lower_expr(tgt.start, ctx) if tgt.start is not None else CppLiteral(value="1")
     hi = lower_expr(tgt.end, ctx) if tgt.end is not None else lo
+    # The section's STRIDE (``a(lo:hi:step)``) — part of the section, and the
+    # member-slice branch below is a section like any other.  Dropping it here
+    # wrote a contiguous run (or, for a descending stride, an empty one).
+    step = lower_expr(tgt.step, ctx) if tgt.step is not None else None
     if lo is None or hi is None:
         # An unlowerable bound: the old code fell through to ``str(lo)``,
         # emitting the literal text "None" as a C++ bound.  Return None (the
@@ -1489,6 +1493,15 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
                     f"{_safe_ident(tgt.name)}")
             member_lo_s = lo.render() if hasattr(lo, 'render') else str(lo)
             member_hi_s = hi.render() if hasattr(hi, 'render') else str(hi)
+            # A STEPPED member section carries its stride into the runtime
+            # section handle.  Nothing else records it: the brace form
+            # ``{lo, hi}`` is a contiguous run, so without the third element
+            # a strided write took every element between the bounds.
+            member_step_s = (step.render()
+                             if step is not None and hasattr(step, 'render')
+                             else None)
+            if member_step_s is not None and is_one_literal(step):
+                member_step_s = None
             # CHARACTER SCALAR member: o%c(lo:hi) = rhs is a Fortran
             # SUBSTRING write → o.c.write_substr(lo, hi, rhs) (runtime
             # fstring::write_substr — no .slice() on a scalar string).
@@ -1519,7 +1532,8 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
                     left=view, op=" = ", right=val))]
             slice_ref = CppSliceRef(
                 name=base,
-                slices=[CppSliceRange(lo=member_lo_s, hi=member_hi_s)])
+                slices=[CppSliceRange(lo=member_lo_s, hi=member_hi_s,
+                                      step=member_step_s)])
             return [CppExprStmt(expr_obj=CppBinaryOp(
                 left=slice_ref, op=" = ", right=val))]
 

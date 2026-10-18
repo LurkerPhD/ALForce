@@ -3049,9 +3049,17 @@ class FortranASTToHIRPass(Pass):
                     if len(range_pair) > 0 and isinstance(range_pair[0], dict) else None
                 end = self._convert_expr(range_pair[1]) \
                     if len(range_pair) > 1 and isinstance(range_pair[1], dict) else None
+                # The STRIDE is part of the section (F2018 R918
+                # ``subscript-triplet``: ``a(lo:hi:stride)``).  Dropping it
+                # made the emitted section contiguous, so a DESCENDING
+                # member section (``u(1)%ia(9:1:-1)``) became an empty one
+                # and every element of the statement was wrong
+                # (measured: gap_dg_dependency_22).
+                step = self._convert_expr(range_pair[2]) \
+                    if len(range_pair) > 2 and isinstance(range_pair[2], dict) else None
                 return HirSubstringRef(
                     name=member,
-                    start=start, end=end,
+                    start=start, end=end, step=step,
                     indices=list(getattr(conv_target, 'indices', [])),
                     target=conv_target,
                 )

@@ -6050,6 +6050,33 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     _td = _type_directed_name(expr.name, raw_args)
     if _td is not None:
         c_name = _td
+    # CMPLX / COMPLEX: the RESULT kind is a semantic fact the type pass
+    # already decided (the arguments' kind, F2018 16.9.45), while the flat
+    # table names only the single-precision helper.  Under --real8 a bare
+    # ``complex`` IS COMPLEX*16, so ``cmplx(60.0, r)`` typed f2c_c16 but the
+    # call still returned f2c_c8 — the value was then read through a
+    # COMPLEX*16 dummy and the garbage imaginary part became a huge LEN
+    # (measured: gap_dg_char_result_5's f4, std::bad_alloc).  The node's own
+    # resolved type is the authority for the helper's width, exactly as it is
+    # for every other typed expression; DCMPLX's entry names the wide helper.
+    if (expr.name or "").upper() in ("CMPLX", "COMPLEX"):
+        _op_sizes = set()
+        for _ca in raw_args:
+            _ce = getattr(_ca, 'expr', _ca)
+            _op_sizes.add(getattr(getattr(_ce, 'cpp_type', None), 'size', 0))
+        if len(_op_sizes) == 1 and _op_sizes == {8}:
+            # CMPLX's result kind follows its OPERANDS (F2018 16.9.45) when
+            # no KIND is written: under --real8 a bare ``complex`` IS
+            # COMPLEX*16, so ``cmplx(60.0, r)`` of two default REALs must be
+            # built at double precision.  The flat table names only the
+            # single-precision helper, so the call returned f2c_c8 and the
+            # value was read back through a COMPLEX*16 dummy — the garbage
+            # imaginary part became a huge LEN (measured:
+            # gap_dg_char_result_5's f4, std::bad_alloc).  Operands of
+            # DIFFERENT widths keep the historical spelling: which operand
+            # fixes the kind there is not something this build states, and
+            # cmplx_selector_is_not_an_operand pins that answer.
+            c_name = _rn("DCMPLX", ctx.int_width, ctx.real_width)
     # ``ATAN(Y, X)`` — the TWO-argument form of the generic arctangent is the
     # four-quadrant ATAN2 (F2018 16.9.16: ATAN's second dummy is optional and
     # present means "arctangent of Y/X in the proper quadrant").  The flat

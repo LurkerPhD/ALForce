@@ -318,24 +318,29 @@ struct ptr_array {
     template<typename V,
              typename = decltype(std::declval<const V&>().to_arr())>
     ptr_array& operator=(const V& v) {
-        auto a = v.to_arr();
-        const int n = a.capacity();
-        const bool _can_write_in_place =
-            data_ != nullptr && (owns_ || static_cast<int>(size_) == n);
-        if (!_can_write_in_place) {
-            if (owns_) delete[] data_;
-            data_ = new (std::nothrow) T[n > 0 ? n : 1]();
-            owns_ = data_ != nullptr;
-            size_ = data_ ? static_cast<std::size_t>(n) : 0;
-            lb_ = 1;
-            for (int k = 0; k < 7; ++k) lbs_[k] = 1;
-        }
-        if (data_) {
-            for (int i = 0; i < n && i < static_cast<int>(size_); ++i)
-                data_[i] = static_cast<T>(a.data()[i]);
-        }
+        assign_elements(v.to_arr());
         return *this;
     }
+
+    // Fortran intrinsic assignment to a POINTER object whose value is
+    // ITSELF a ``ptr_array`` (``a%vect = b%vect`` for two pointer
+    // components).  It cannot ride ``operator=``: the implicitly-declared
+    // copy assignment is an exact match and would copy the members verbatim
+    // — ``data_``, ``size_``, ``owns_`` — ALIASING the source's buffer
+    // instead of writing the target this pointer designates (F2018 10.2.1.3,
+    // 7.4.1.3).  Nor may the copy assignment be replaced to mean this: a
+    // DERIVED-TYPE intrinsic assignment pointer-associates each pointer
+    // component (F2018 10.2.1.3), which IS memberwise copy, so the two
+    // Fortran statements need two different C++ forms and lowering picks
+    // this one where the statement is an assignment to a pointer object
+    // (measured: gap_dg_where_operator_assign_1's ``a1%vect = a2%vect`` in
+    // an ELEMENTAL subroutine bound over ``pv(i)%vect => ia(2i-1:2i)`` left
+    // ``ia`` at zero).
+    void assign_elements(const ptr_array& v);
+
+    // Element write into the CURRENT association (the value form; defined in
+    // array_v2.h, where ``arr`` is complete).
+    void assign_elements(const arr<T, 1>& a);
 
     // Alias to [first, last) — non-owning view
     void assign(T* first, T* last) {

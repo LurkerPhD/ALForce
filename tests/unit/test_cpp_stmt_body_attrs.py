@@ -51,7 +51,7 @@ def _int_var(name: str) -> CppVarDecl:
 def test_the_authority_names_every_container():
     assert cpp_stmt_body_attrs(CppCompound(stmts=[])) == ("stmts",)
     assert set(cpp_stmt_body_attrs(CppWhereStmt(body=[], elsewhere=[]))) == {
-        "body", "elsewhere"}
+        "prelude", "body", "elsewhere"}
     assert cpp_stmt_body_attrs(CppForallStmt(body=[])) == ("body",)
     # a leaf statement owns no body
     assert cpp_stmt_body_attrs(CppGoto(label=1)) == ()

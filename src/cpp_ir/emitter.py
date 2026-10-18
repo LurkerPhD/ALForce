@@ -1302,6 +1302,8 @@ def _emit_where(stmt: CppWhereStmt, lines: List[str], indent: int) -> None:
         _it = default_int_type_name(stmt.int_width)
         if stmt.mask_init:
             lines.append(ind + "    " + stmt.mask_init)
+        for _pre in stmt.prelude:
+            _emit_statement(_pre, lines, indent + 1)
         lines.append(ind + f"    {_it} const _f2c_where_n = {stmt.loop_bound};")
         _earlier: List[str] = []
         _branches: List[tuple] = [(stmt.mask_var, stmt.body, True)]
@@ -1361,7 +1363,17 @@ def _emit_where(stmt: CppWhereStmt, lines: List[str], indent: int) -> None:
 def _emit_where_chain(stmt: CppWhereStmt, lines: List[str], ind: str,
                       body_indent: int, body_indent_nomask: int,
                       else_indent: int, pad: str) -> None:
-    """Emit the WHERE if-else chain (mask + ELSEWHERE branches)."""
+    """Emit the WHERE if-else chain (mask + ELSEWHERE branches).
+
+    A nested WHERE's PRELUDE — the temporaries that hold its array-valued
+    masks and right-hand sides — belongs to this chain: the values are
+    evaluated once per enclosing position, before any branch assigns, and the
+    chain's own statements read them by element.  Dropping it emitted reads of
+    names nothing declared (measured: where_construct's nested
+    ``where (a > 1) ... elsewhere ...``).
+    """
+    for _pre in stmt.prelude:
+        _emit_statement(_pre, lines, body_indent)
     if stmt.mask_var:
         lines.append(ind + f"{pad}if ({stmt.mask_var}) {{")
         for s in stmt.body:

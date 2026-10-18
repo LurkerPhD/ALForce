@@ -46,6 +46,7 @@ from src.hir.type_identity import literal_cpp_type, array_value_cpp_type
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
     CppNamedType, CppTemplateType, is_void_cpp_type,
+    KIND_PTR_ARRAY, KIND_DESC_ARRAY,
 )
 from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
                            F2C_DOUBLE_CTOR, F2C_REAL_NAME, F2C_LOGICAL_CTOR,
@@ -125,6 +126,26 @@ def _cached_fields(t: type) -> tuple:
             tuple(f.name for f in dataclasses.fields(t))
             if dataclasses.is_dataclass(t) else ())
     return names
+
+
+def _array_container_element(t: Optional[CppType]) -> Optional[CppType]:
+    """Element of a RANK-ERASED array container, or None when *t* is not one.
+
+    ``f2c::ptr_array<T>`` (a POINTER/ALLOCATABLE array) and the native-
+    descriptor mirror (``KIND_DESC_ARRAY``) state their ELEMENT, because the
+    shape exists only at run time.  For the purpose of "is this operand an
+    array?" they are exactly as much arrays as a ``CppArrayType`` — F2018
+    10.1.5 makes an operation elemental when ANY operand is an array — so the
+    typing of a whole-array expression asks this before promoting, which
+    otherwise compared the CONTAINER against a numeric kind and answered
+    nothing (H008; measured on gap_dg_pointer_array_component_1).
+    """
+    from src.cpp_ir.cpp_types import CppTemplateType
+    if not isinstance(t, CppTemplateType):
+        return None
+    if t.kind not in (KIND_PTR_ARRAY, KIND_DESC_ARRAY):
+        return None
+    return t.element_type
 
 
 def _promote(lt: Optional[CppType], rt: Optional[CppType]) -> Optional[CppType]:
@@ -1797,13 +1818,35 @@ class ExprTypeResolutionPass(Pass):
         if expr.op in ("+", "-", "*", "/", "**"):
             lt = self._resolve(expr.left)
             rt = self._resolve(expr.right)
+            # An operand may be an ARRAY without being spelled CppArrayType:
+            # a rank-erased container (``f2c::ptr_array<T>`` for a POINTER/
+            # ALLOCATABLE array, the native-descriptor mirror for an
+            # ALLOCATABLE one) records its shape only at run time, so its
+            # C++ type states the ELEMENT.  ``a%rvar - [1.0, 2.0]`` is
+            # still whole-array arithmetic (F2018 10.1.5 — an array operand
+            # makes the operation elemental), and promoting the CONTAINER
+            # against a numeric kind promoted to nothing, leaving the whole
+            # expression untyped (H008; measured on
+            # gap_dg_pointer_array_component_1's ``vtab_r%rvar - [...]``).
+            _erased_l = _array_container_element(lt)
+            _erased_r = _array_container_element(rt)
             arr_t = lt if isinstance(lt, CppArrayType) else \
                 (rt if isinstance(rt, CppArrayType) else None)
+            if arr_t is None and (_erased_l is not None or _erased_r is not None):
+                elem = _promote(_erased_l if _erased_l is not None else lt,
+                                _erased_r if _erased_r is not None else rt)
+                if elem is None:
+                    return None
+                # The shape is the association's, i.e. a run-time fact.
+                return CppArrayType(element_type=elem, extents=[],
+                                    is_assumed_shape=True)
             if arr_t is not None:
                 # Fortran whole-array arithmetic: element-wise, result keeps
                 # the array shape; element kind follows scalar promotion.
-                elem_l = lt.element_type if isinstance(lt, CppArrayType) else lt
-                elem_r = rt.element_type if isinstance(rt, CppArrayType) else rt
+                elem_l = lt.element_type if isinstance(lt, CppArrayType) \
+                    else (_erased_l if _erased_l is not None else lt)
+                elem_r = rt.element_type if isinstance(rt, CppArrayType) \
+                    else (_erased_r if _erased_r is not None else rt)
                 elem = _promote(elem_l, elem_r)
                 if elem is None:
                     return None

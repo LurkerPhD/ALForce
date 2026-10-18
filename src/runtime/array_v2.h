@@ -5312,5 +5312,38 @@ inline arr<T, 1> ptr_array<T>::to_arr() const {
     return r;
 }
 
+// The pointer-valued form of the same statement (declared in
+// f2c_ptr_array.h): ``a%vect = b%vect`` writes the elements the target
+// designates, never re-associating ``a%vect`` with ``b%vect``'s buffer.
+template<typename T>
+inline void ptr_array<T>::assign_elements(const ptr_array& v) {
+    assign_elements(v.to_arr());
+}
+
+// Intrinsic assignment to a pointer object: the statement's variable IS the
+// pointer, so the value lands in the storage the association designates
+// (F2018 10.2.1.3, 7.4.1.3) rather than re-associating it.  Only a
+// DISASSOCIATED pointer — or one whose extent cannot hold the value — takes
+// new storage, which is Fortran's conformability requirement failing visibly
+// instead of writing out of bounds.
+template<typename T>
+inline void ptr_array<T>::assign_elements(const arr<T, 1>& a) {
+    const int n = a.capacity();
+    const bool _can_write_in_place =
+        data_ != nullptr && (owns_ || static_cast<int>(size_) == n);
+    if (!_can_write_in_place) {
+        if (owns_) delete[] data_;
+        data_ = new (std::nothrow) T[n > 0 ? n : 1]();
+        owns_ = data_ != nullptr;
+        size_ = data_ ? static_cast<std::size_t>(n) : 0;
+        lb_ = 1;
+        for (int k = 0; k < 7; ++k) lbs_[k] = 1;
+    }
+    if (data_) {
+        for (int i = 0; i < n && i < static_cast<int>(size_); ++i)
+            data_[i] = static_cast<T>(a.data()[i]);
+    }
+}
+
 
 } // namespace f2c

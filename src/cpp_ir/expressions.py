@@ -543,6 +543,14 @@ class CppMethodCall(CppExpression):
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
         t = self.target.render(emit_type) if self.target else "/* ? */"
+        # A member-access target is a POSTFIX-expression in C++: a binary or
+        # unary operand must be parenthesized or the operator binds inside the
+        # member name's own primary expression — ``a > 0.to_arr()`` parses as
+        # ``a > (0.to_arr())``, not ``(a > 0).to_arr()``.  The rule is C++
+        # syntax and holds for every method call, so it is stated here once
+        # rather than at each lowering site that materializes a value.
+        if isinstance(self.target, (CppBinaryOp, CppUnaryOp)):
+            t = f"({t})"
         rendered = [a.render(emit_type) for a in self.args]
         return f"{t}.{self.method}({', '.join(rendered)})"
 

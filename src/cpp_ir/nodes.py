@@ -844,6 +844,14 @@ class CppWhereStmt(CppStatement):
     # `mask_count` its element count.
     mask_init: Optional[str] = None
     mask_count: str = ""
+    # Statements that must run ONCE before the sweep — the temporaries an
+    # array VALUE used by a branch is materialized into.  Fortran evaluates
+    # such a value once for the whole statement (F2018 10.2.1.3), and
+    # re-evaluating it per position aliased the target the branch writes
+    # (``where (m) z = z(4:1:-1)`` reversed in place).  They are statements
+    # in their own right rather than text because their initializer is a
+    # CppIR expression.
+    prelude: List[CppStatement] = field(default_factory=list)
     # The file's INTEGER width: the loop index and trip count are default-kind
     # INTEGERs, named explicitly (f2c_i4 / f2c_i8) since the emitter builds
     # that declaration as text.
@@ -883,7 +891,7 @@ _BODY_ATTRS_BY_CLASS = {
     "CppForallStmt": ('body',),
     "CppLambda": ('body',),
     "CppIf": ('then_body', 'else_body'),
-    "CppWhereStmt": ('body', 'elsewhere'),
+    "CppWhereStmt": ('prelude', 'body', 'elsewhere'),
     "CppElsewhere": ('body',),
     "CppSwitch": ('cases',),          # a list of CppCase, each with .body
     "CppCase": ('body',),

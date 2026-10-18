@@ -4762,6 +4762,22 @@ def _is_elemental_op(op: str) -> bool:
     return op in ("//", "+", "-", "*", "/", "**")
 
 
+#: Operator spellings whose RESULT is LOGICAL (F2018 10.1.5 / 10.1.6).  The
+#: complement of ``_is_elemental_op``'s value operators: these are elemental
+#: too, but a LOGICAL array where the arithmetic expansion wants a value one,
+#: so only a LOGICAL-array consumer (a WHERE mask) expands them element-wise.
+_LOGICAL_RESULT_OPS = frozenset({
+    ".EQ.", ".NE.", ".LT.", ".LE.", ".GT.", ".GE.",
+    "==", "!=", "<", "<=", ">", ">=", "/=",
+    ".AND.", ".OR.", ".EQV.", ".NEQV.",
+})
+
+
+def is_logical_result_op(op: str) -> bool:
+    """True when *op* produces a LOGICAL, element-wise over array operands."""
+    return str(op).strip().upper() in _LOGICAL_RESULT_OPS
+
+
 def symbol_is_array(sym: Any) -> bool:
     """Whether a symbol denotes an ARRAY, as either layer states it.
 
@@ -4946,6 +4962,7 @@ def _elementalize_expr(expr: Optional[HirExpr], ctx: LowerContext,
     from src.hir.nodes import (HirVariable as _HirVar, HirFunctionCall as _HFC,
                                HirArrayRef as _HirArrRef,
                                HirCallArg as _HirCallArg,
+                               HirUnaryOp as _HirUnOp,
                                HirBinaryOp as _HirBinOp)
     gs = ctx.global_symbols
     if expr is None:
@@ -4975,10 +4992,30 @@ def _elementalize_expr(expr: Optional[HirExpr], ctx: LowerContext,
         # performs the same promotion Fortran's type rules ask for (the
         # whole-array operators in array_v2.h use ``std::common_type_t`` for
         # exactly that reason), so no explicit conversion belongs here.
-        return CppBinaryOp(
-            left=_elementalize_expr(expr.left, ctx, loop_var, names),
-            op=_FORTRAN_OP_MAP.get(expr.op, " + "),
-            right=_elementalize_expr(expr.right, ctx, loop_var, names))
+        _el = _elementalize_expr(expr.left, ctx, loop_var, names)
+        _er = _elementalize_expr(expr.right, ctx, loop_var, names)
+        if expr.op == "**":
+            # POWER is not a C++ operator: the scalar path spells it as the
+            # runtime's ``pow`` (``_lower_binary_op``), and the element of an
+            # array power is that same call over the operand elements.
+            # Falling through to the operator map had no entry for ``**`` and
+            # defaulted to ``+`` — ``b = a ** 2`` inside a WHERE emitted
+            # ``a + 2`` (measured: where_construct).
+            return CppFunctionCall(name=_rn("pow"), args=[_el, _er],
+                                   is_intrinsic=True)
+        return CppBinaryOp(left=_el, op=_FORTRAN_OP_MAP.get(expr.op, " + "),
+                           right=_er)
+    if isinstance(expr, _HirUnOp) and expr.operand is not None \
+            and _has_array_expr_arg([expr.operand], ctx):
+        # A UNARY operator is elemental too (F2018 10.1.5), so
+        # ``-a`` / ``.NOT. m`` over an array is an array whose element is the
+        # operator applied to the operand's element.  Without this branch the
+        # expression reached the whole-array lowering and one element was
+        # assigned the WHOLE array (measured: ``where_construct``'s
+        # ``elsewhere (a < 0) b = -a``).
+        return CppUnaryOp(op=expr.op,
+                          operand=_elementalize_expr(expr.operand, ctx,
+                                                     loop_var, names))
     if isinstance(expr, _HFC) and not expr.is_intrinsic:
         _nm = resolve_rename((expr.name or "").lower(), ctx)
         if _nm in (ctx.assumed_char_returns or set()):

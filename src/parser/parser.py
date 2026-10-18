@@ -1713,7 +1713,14 @@ class FortranParser(_ExprMixin):
         Only SUBROUTINE/FUNCTION declare these flags, so the parameter is
         that union (every caller passes one of the two).
         """
-        child.is_elemental = is_elemental
+        # The prefix may be written on either side of the type-spec (F2018
+        # R1527/R1528: ``type(t) elemental function f`` and ``elemental
+        # type(t) function f`` are one declaration), so the child may already
+        # carry the flag from its OWN parse — OR, never overwrite.  Assigning
+        # dropped the flag for the first spelling, and an ELEMENTAL function
+        # then took the scalar-call expansion (measured:
+        # gap_dg_where_operator_assign_1's ``iaef``).
+        child.is_elemental = child.is_elemental or is_elemental
         child.is_pure = child.is_pure or is_pure
 
     def _parse_contains_section(self, func: _HasContains) -> bool:

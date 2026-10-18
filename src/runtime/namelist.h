@@ -56,16 +56,25 @@ namespace f2c {
 // is neither integral nor floating in C++ (f2c_l4/f2c_l8 are wrapper structs
 // with a conversion operator), so the standard type traits cannot see it and
 // the value `T`/`F` is not a numeric token either.
-enum class _nml_kind { character, logical, numeric, other };
+//
+// COMPLEX is a spelling of its own, not a numeric token: a value is the
+// parenthesised pair `(re,im)`, read by `_nml_complex_token` and written by
+// the `f2c_c8` / `f2c_c16` overloads.  Classified as `numeric`, an ARRAY of
+// COMPLEX took a SECOND, incomplete decision at each site (the writer tested
+// only `is_floating_point_v`, so the element fell into the integer arm; the
+// reader's `_nml_value_of` has no complex conversion at all, so the value
+// list ended at the first element).  This enum is the one place that answers
+// "how is a value spelled", so it names the spelling itself.
+enum class _nml_kind { character, logical, numeric, complex, other };
 
 template<typename T>
 constexpr _nml_kind _nml_kind_of() {
     using D = std::decay_t<T>;
     if constexpr (is_fstring_like<D>::value) return _nml_kind::character;
     else if constexpr (is_f2c_logical<D>::value) return _nml_kind::logical;
-    else if constexpr (std::is_arithmetic_v<D>
-                       || std::is_same_v<D, f2c_c8>
-                       || std::is_same_v<D, f2c_c16>) return _nml_kind::numeric;
+    else if constexpr (std::is_same_v<D, f2c_c8>
+                       || std::is_same_v<D, f2c_c16>) return _nml_kind::complex;
+    else if constexpr (std::is_arithmetic_v<D>) return _nml_kind::numeric;
     else return _nml_kind::other;
 }
 
@@ -311,6 +320,17 @@ struct namelist_write_builder {
                 fprintf(fp, "%s", sv.c_str());
             } else if constexpr (_nml_kind_of<T>() == _nml_kind::logical) {
                 fprintf(fp, "%s,", static_cast<bool>(value.flat_elem(i)) ? "T" : "F");
+            } else if constexpr (_nml_kind_of<T>() == _nml_kind::complex) {
+                // The `(re,im)` spelling the scalar overload writes and
+                // `_nml_complex_token` reads back, at the ELEMENT's own
+                // component width: a COMPLEX*8 component holds 4 bytes, so
+                // printing it at a REAL*8 precision would state digits the
+                // value never had.
+                const auto& e = value.flat_elem(i);
+                if constexpr (std::is_same_v<T, f2c_c8>)
+                    fprintf(fp, "(%.7g,%.7g),", (double)e.r, (double)e.i);
+                else
+                    fprintf(fp, "(%.16g,%.16g),", (double)e.r, (double)e.i);
             } else if constexpr (std::is_floating_point_v<T>) {
                 fprintf(fp, F2C_FMT_REAL, (f2c_r4)value.flat_elem(i));
                 fprintf(fp, ",");
@@ -480,6 +500,18 @@ struct namelist_read_builder {
     // a quoted string with a quote, and a bare `T`/`F` is not followed by
     // `=`.  A leading `&`/`$` (a new group header) is not an object of this
     // group either and ends the list too.
+    // Does *p* begin THIS object's designator — the name *name*, delimited on
+    // the right as `_find_assign` requires?  Only the NAME is compared here;
+    // the subscripts and the `=` are `_find_assign`'s to read, so the two
+    // scans cannot disagree about where a designator starts.
+    static bool _names_here(const char* p, const char* name) {
+        while (*p == ' ' || *p == '\t') ++p;
+        for (; *name; ++p, ++name)
+            if (toupper((unsigned char)*p) != toupper((unsigned char)*name))
+                return false;
+        return !(_is_alpha(*p) || _is_digit(*p));
+    }
+
     static bool _begins_designator(const char* buf) {
         const char* p = buf;
         while (*p == ' ' || *p == '\t') p++;
@@ -653,7 +685,8 @@ struct namelist_read_builder {
             char* v = _value_of(buf, sizeof(buf), varname, subs);
             if (v) {
                 f2c_r8 re = 0, im = 0;
-                if (!_nml_complex_token(v, re, im)) {
+                char* _cv = v;   // this overload ends at _value_end_c
+                if (!_nml_complex_token(_cv, re, im)) {
                     error_code = 4;
                     return *this;
                 }
@@ -682,7 +715,8 @@ struct namelist_read_builder {
             char* v = _value_of(buf, sizeof(buf), varname, subs);
             if (v) {
                 f2c_r8 re = 0, im = 0;
-                if (!_nml_complex_token(v, re, im)) {
+                char* _cv = v;   // this overload ends at _value_end_c
+                if (!_nml_complex_token(_cv, re, im)) {
                     error_code = 4;
                     return *this;
                 }
@@ -816,6 +850,22 @@ struct namelist_read_builder {
                 p = buf;
             }
             cursor = _fill_run(value, p, cursor);
+            // A designator that names THIS object again — `z(1)=(5.,6.)
+            // z(2)=(7.,8.)` — is not the next object's: a namelist input
+            // item is a sequence of designator/value-list pairs, and the same
+            // object may be named more than once (F2018 10.11.3.3; the later
+            // values win).  Handing the rest of the record to the next `add`
+            // left every element after the first untouched (measured:
+            // gap_dg_namelist_16's `z(2)` stayed 0).
+            while (cursor < (int)value.size() && _begins_designator(p)
+                   && _names_here(p, varname)) {
+                _subs again;
+                char* q = _find_assign(p, varname, again);
+                const int start = q ? _start_slot(value, again) : -2;
+                if (start < 0) break;       // form not modelled / out of range
+                cursor = _fill_run(value, q, start);
+                p = q;
+            }
             if (cursor >= (int)value.size()) break;     // object filled
             // The run stopped where a value it cannot take starts.  When that
             // is the NEXT OBJECT's designator, the rest of the RECORD belongs
@@ -926,6 +976,18 @@ private:
                 }
                 for (int r = 0; r < repeat && cursor < n; ++r, ++cursor)
                     value.flat_elem(cursor) = s.c_str();
+            } else if constexpr (_nml_kind_of<T>() == _nml_kind::complex) {
+                // `(re,im)` — or a bare real for a pair the deck omitted —
+                // through the same token parser the scalar overloads use, so
+                // a scalar and an array element accept one set of spellings.
+                f2c_r8 re = 0, im = 0;
+                if (!_nml_complex_token(p, re, im)) break;
+                for (int r = 0; r < repeat && cursor < n; ++r, ++cursor) {
+                    auto& e = value.flat_elem(cursor);
+                    using CT = std::decay_t<decltype(e.r)>;
+                    e.r = static_cast<CT>(re);
+                    e.i = static_cast<CT>(im);
+                }
             } else {
                 const std::string tok = _value_token(p);
                 T v{};
@@ -954,7 +1016,14 @@ private:
     // *p*.  A Fortran complex literal is a parenthesised pair; the real and
     // imaginary parts are ordinary REAL tokens, so they are read through the
     // same D-exponent normalisation a REAL read uses.
-    static bool _nml_complex_token(char* p, f2c_r8& re, f2c_r8& im) {
+    //
+    // *p* is advanced past the value, like every other token scanner here:
+    // the ARRAY reader walks a value list through this call, and a scanner
+    // that consumed nothing re-read the first element for every slot
+    // (measured: gap_dg_namelist_16's `z(2)` became a copy of `z(1)`).  The
+    // scalar overloads pass a copy — they take the value's end from
+    // `_value_end_c` instead.
+    static bool _nml_complex_token(char*& p, f2c_r8& re, f2c_r8& im) {
         while (*p == ' ' || *p == '\t') ++p;
         bool paren = (*p == '(');
         if (paren) ++p;

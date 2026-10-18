@@ -2103,23 +2103,51 @@ void cblas_zgemm(int, int, int, int, int, int, const void*, const void*, int,
 }
 #endif
 
+// ── The two element operations a matrix product is built from ──
+// F2018 16.9.110 gives MATMUL a definition per element type, and for LOGICAL
+// the product is ``.AND.`` and the sum is ``.OR.`` (there is no LOGICAL
+// MULTIPLY, so ``*``/``+`` are not available at all — ``f2c_l4`` defines
+// neither, and the generic kernel below failed to instantiate).  Every
+// kernel in this file builds its result out of these two operations, so the
+// rule is stated once and no kernel can be right for one element type and
+// wrong for another.
+template<typename T, bool = is_logical_elem<T>::value>
+struct _mm_ops {
+    static T mul(const T& a, const T& b) { return a * b; }
+    static T add(const T& a, const T& b) { return a + b; }
+};
+template<typename T>
+struct _mm_ops<T, true> {
+    // ``T(true)`` / ``T(0)``, never a literal: a LOGICAL's canonical TRUE is
+    // the TARGET COMPILER's pattern (1 for gfortran, -1 for ifort), and
+    // these values cross the ABI.
+    static T mul(const T& a, const T& b) {
+        return (static_cast<bool>(a) && static_cast<bool>(b)) ? T(true) : T(0);
+    }
+    static T add(const T& a, const T& b) {
+        return (static_cast<bool>(a) || static_cast<bool>(b)) ? T(true) : T(0);
+    }
+};
+
 // ── The portable kernel: C(m,n) = A(m,k) * B(k,n), all column-major ──
 // This is the fallback for the element types BLAS does not cover (INTEGER,
 // LOGICAL, REAL*16, COMPLEX*32), and the only kernel when F2C_NO_BLAS is
 // defined.  A plain ikj triple loop: it walks both operands and the
 // destination by their contiguous index, so it needs no blocking to be
 // memory-friendly, and it is trivially correct for element types that have
-// only * and +.
+// only * and + — or, for LOGICAL, only ``.AND.`` and ``.OR.`` (_mm_ops).
 template<typename T>
 inline void _mm_portable(T* __restrict c, const T* __restrict a,
                          const T* __restrict b, int m, int k, int n) {
+    using O = _mm_ops<T>;
     for (int i = 0; i < m * n; ++i) c[i] = T(0);
     for (int l = 0; l < k; ++l) {
         const T* __restrict ap = a + (size_t)l * m;
         for (int j = 0; j < n; ++j) {
             const T bv = b[(size_t)l + (size_t)j * k];
             T* __restrict cp = c + (size_t)j * m;
-            for (int i = 0; i < m; ++i) cp[i] += ap[i] * bv;
+            for (int i = 0; i < m; ++i)
+                cp[i] = O::add(cp[i], O::mul(ap[i], bv));
         }
     }
 }
@@ -2206,13 +2234,14 @@ inline arr<T, 1> _matmul_mv(const arr<T, 2>& a, const arr<T, 1>& b) {
 // contiguous direction.
 template<typename T>
 inline arr<T, 1> _matmul_vm(const arr<T, 1>& a, const arr<T, 2>& b) {
+    using O = _mm_ops<T>;
     const int n = a.extent(0), m = b.extent(1);
     arr<T, 1> r(std::array<int, 1>{m});
     T* __restrict rp = r._data.data();
     for (int j = 0; j < m; ++j) {
         const T* __restrict bp = b.data() + (size_t)j * n;
         T s = T(0);
-        for (int i = 0; i < n; ++i) s += a.data()[i] * bp[i];
+        for (int i = 0; i < n; ++i) s = O::add(s, O::mul(a.data()[i], bp[i]));
         rp[j] = s;
     }
     return r;

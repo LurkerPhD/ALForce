@@ -8984,6 +8984,16 @@ class FortranParser(_ExprMixin):
                 val = val.strip("'\"")
         elif token_kind == TokenKind.INTEGER_LIT:
             val = int(self.advance().value)
+        elif token_kind == TokenKind.OPERATOR \
+                and self.peek().value in ("-", "+"):
+            # A SIGNED value (``unit=-16``) is a scalar-int-expr, and the
+            # sign is part of it — not a value of its own.  Consuming the one
+            # token left ``io.unit = '-'``, which lowering rendered as
+            # ``f2c::inquire(-)`` (measured: gap_dg_inquire_9).  Parsing the
+            # whole expression keeps the sign and any designator behind it
+            # (``unit=-n``), through the same expression path a parenthesized
+            # or component value already takes.
+            val = self._io_expr_to_dict(self.parse_expression())
         elif token_kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             saved_pos = self.pos
             name_token = self.advance()

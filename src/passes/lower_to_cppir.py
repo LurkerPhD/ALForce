@@ -3291,9 +3291,6 @@ class LowerToCppIRPass(Pass):
         # is also explicitly declared must bind to the single function-scoped
         # declaration — never emit a shadowing block-local (g++ rejects the
         # redeclaration).
-        from src.cpp_ir.transform import dedup_cpp_var_decls
-        child_body = dedup_cpp_var_decls(child_body)
-
         # The child's OWN implicitly-typed locals.  A CONTAINS child is a
         # procedure in its own right, and a name it references without
         # declaring is local to IT (F2018 19.5.4), so the host's declarations
@@ -3306,6 +3303,15 @@ class LowerToCppIRPass(Pass):
             child_body = self._add_unit_implicit_decls(
                 child_hu, ctx, child_declared, child_body, _child_implicit,
                 c_name, False, [])
+        # ...and THEN the recursive dedup, in the order the parent body gets
+        # it (`_finish_unit_body` dedups AFTER the implicit declarations are
+        # prepended).  Deduplicating first left the parent's two halves in
+        # opposite orders: an implicitly-typed name that its own DO loop
+        # already declares then got a SECOND declaration from this step, and
+        # the lambda body did not compile ("redeclaration of 'i'", measured:
+        # gap_dg_char_result_17's contained ``chararray2string``).
+        from src.cpp_ir.transform import dedup_cpp_var_decls
+        child_body = dedup_cpp_var_decls(child_body)
 
         # Bind the child's OWN USE-imported cross-file module variables to
         # local aliases, exactly like the top-level unit path

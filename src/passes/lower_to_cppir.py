@@ -2769,6 +2769,22 @@ class LowerToCppIRPass(Pass):
             if is_procedure_cpp_type(cpp_type) \
                     and _is_null_intrinsic_call(init_val):
                 return "nullptr"
+            # ``procedure(iface), pointer :: p => proc`` — a PROCEDURE
+            # pointer's named default is the ADDRESS of that procedure, the
+            # same one a component's default uses
+            # (``abi.call_lowering.named_procedure_address``).  Rendering it
+            # through the value path emitted ``= {}`` (a null code address),
+            # so the call through ``p`` dereferenced nothing (measured:
+            # gap_dg_pointer_init_10's module variable ``ptr => the_proc``).
+            from src.hir.nodes import HirVariable as _HVpi, \
+                proc_init_name as _piname
+            if is_procedure_cpp_type(cpp_type) and isinstance(init_val, _HVpi):
+                from src.abi.call_lowering import named_procedure_address
+                from src.lowering.expr_hir import module_proc_owner as _mpo
+                _owner = _mpo((_piname(init_val) or '').lower(),
+                              self._build_lower_ctx())
+                return named_procedure_address(
+                    _piname(init_val) or init_val.name, _owner).render()
         init_str = data_inits.get(vname)
         if init_str is not None:
             if isinstance(init_str, dict):

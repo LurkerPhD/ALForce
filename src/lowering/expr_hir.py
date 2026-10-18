@@ -8204,6 +8204,18 @@ def _proc_result_type_name(iface_name: str, ctx: LowerContext) -> str:
     procedure-pointer COMPONENT cannot spell three different signatures for
     one interface.
     """
+    _sig = (getattr(ctx, 'callee_signatures', None) or {}).get(iface_name) or {}
+    _rt = _sig.get('return_type')
+    from src.hir.type_identity import is_procedure_cpp_type as _ipcq0
+    if _rt is not None and not is_void_cpp_type(_rt) and not _ipcq0(_rt):
+        # The procedure's OWN declaration is the authority: its result type is
+        # the resolved C++ type, ATTRIBUTES INCLUDED.  A result that is a
+        # POINTER is the ``scalar_ptr<T>`` descriptor (F2018 8.5.2), and the
+        # call's cast must say so — the interface table below carries only the
+        # bare type keyword, so consulting it first spelled the result as the
+        # plain element and the cast could not return an address (measured:
+        # gap_dg_pointer_init_10's ``integer, pointer :: the_proc`` result).
+        return _emit_type_str(_rt)
     _ft = (getattr(ctx, 'iface_return_types', None) or {}).get(iface_name)
     if _ft:
         from src.type_mapping import (FortranType as _FTq,

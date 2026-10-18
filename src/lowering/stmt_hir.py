@@ -6792,7 +6792,16 @@ def _rhs_is_pointer_object(target: Optional[HirExpr],
         name = (getattr(target, 'name', '') or '').lower()
     if not name:
         return False
-    sig = (ctx.callee_signatures or {}).get(name) or {}
+    # A call through a PROCEDURE POINTER designator (``p()`` where
+    # ``procedure(iface), pointer :: p``) has no signature of its own: what it
+    # returns is its INTERFACE's result, read from the same
+    # ``callee_signatures`` record a direct call to that procedure reads.  The
+    # variable's own declaration is the authority for the interface name
+    # (``HirSymbol.proc_interface``), so no second rule is invented here.
+    _psym = ctx.global_symbols.get(name)
+    _iface = (getattr(_psym, 'proc_interface', '') or '').lower() if _psym else ''
+    _sigs = ctx.callee_signatures or {}
+    sig = _sigs.get(name) or (_sigs.get(_iface) if _iface else None) or {}
     return_type = sig.get('return_type')
     return (isinstance(return_type, _CT) and return_type.kind == _KSP)
 

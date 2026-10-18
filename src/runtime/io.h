@@ -3948,6 +3948,10 @@ struct inquire_file_builder {
     int   blank_len  = 0;
     char* formatted_buf = nullptr;
     int   formatted_len = 0;
+    char* unformatted_buf = nullptr;
+    int   unformatted_len = 0;
+    char* stream_buf = nullptr;
+    int   stream_len = 0;
     iostat_var iostat_ptr_;
     bool _executed = false;
     bool _ok = true;
@@ -3988,6 +3992,13 @@ struct inquire_file_builder {
     inquire_file_builder& sequential(char* buf, int len) { sequential_buf = buf; sequential_len = len; return *this; }
     inquire_file_builder& blank(char* buf, int len)  { blank_buf = buf; blank_len = len; return *this; }
     inquire_file_builder& formatted(char* buf, int len) { formatted_buf = buf; formatted_len = len; return *this; }
+    // UNFORMATTED= / STREAM= — the two remaining CHARACTER queries, the same
+    // pair the unit builder answers (F2018 12.10.2.31 / 12.10.2.30).  They
+    // were wired on the unit side only, so ``INQUIRE(FILE=..., STREAM=s)``
+    // did not compile at all ("'inquire_file_builder' has no member named
+    // 'stream'").
+    inquire_file_builder& unformatted(char* buf, int len) { unformatted_buf = buf; unformatted_len = len; return *this; }
+    inquire_file_builder& stream(char* buf, int len)      { stream_buf = buf; stream_len = len; return *this; }
     template<typename T>
     inquire_file_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
 
@@ -4120,6 +4131,13 @@ struct inquire_file_builder {
             _inq_copy(form_buf, form_len, is_unformatted ? "UNFORMATTED" : "FORMATTED");
             _inq_copy(formatted_buf, formatted_len, is_unformatted ? "NO" : "YES");
             _inq_copy(blank_buf, blank_len, info.blank.empty() ? "NULL" : info.blank);
+            // UNFORMATTED= / STREAM= for a CONNECTED file — the connection's
+            // own flags, exactly as the unit builder reports them.  Measured
+            // on gfortran 15.2: an ACCESS='STREAM' unit inquires STREAM=YES
+            // and UNFORMATTED=NO/YES by FORM=.
+            _inq_copy(unformatted_buf, unformatted_len,
+                      info.is_unformatted ? "YES" : "NO");
+            _inq_copy(stream_buf, stream_len, info.is_stream ? "YES" : "NO");
         } else {
             // No unit is connected to this file: it has no record length,
             // and the standard's answer for an unconnected unit is -1
@@ -4153,6 +4171,11 @@ struct inquire_file_builder {
             _inq_copy(sequential_buf, sequential_len, "NO");
             _inq_copy(blank_buf, blank_len, "UNDEFINED");
             _inq_copy(formatted_buf, formatted_len, "UNDEFINED");
+            // Measured on gfortran 15.2 for INQUIRE(FILE=...) on a path with
+            // no connection (an absent file, or a closed one): both of these
+            // answer UNKNOWN, never "NO".
+            _inq_copy(unformatted_buf, unformatted_len, "UNKNOWN");
+            _inq_copy(stream_buf, stream_len, "UNKNOWN");
         }
         if (iostat_ptr_.is_bound()) {
             iostat_ptr_.assign(0);

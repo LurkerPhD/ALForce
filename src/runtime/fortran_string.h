@@ -796,13 +796,16 @@ fstring<N>::fstring(const substr_proxy<S>& p) {
 // constructor above into ``operator=(const fstring<M>&)`` — so the
 // statement was AMBIGUOUS.  An exact-match overload states the conversion
 // once, for both spellings.
+//
+// The value is MATERIALIZED before the destination is written, because the
+// section may be a window into the destination itself: ``cval =
+// cval(14:26)`` is the standard's own overlapping-substring case, and
+// clearing the destination first erased the source window and assigned
+// blanks (measured: string_assign_to_slice's ``copy_overlapping``).
 template<size_t N>
 template<typename S>
 fstring<N>& fstring<N>::operator=(const substr_proxy<S>& p) {
-    std::memset(data_, ' ', N);
-    const size_t copy = p.size() < N ? p.size() : N;
-    if (copy && p.data()) std::memcpy(data_, p.data(), copy);
-    return *this;
+    return *this = p.str();
 }
 
 // The reduction IDENTITY of a CHARACTER element — the answer to the hook

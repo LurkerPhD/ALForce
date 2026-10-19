@@ -1934,7 +1934,35 @@ inline arr<T, N - 1> bit_fold_dimN(const arr<T, N>& a, int dim,
     template<typename T, int N, typename M,                                   \
              typename std::enable_if<(N >= 2), int>::type = 0>                \
     inline arr<T, N - 1> NAME(const arr<T, N>& a, int dim, const arr<M, N>& m)\
-        { return bit_fold_dimN<FOLD>(a, dim, m); }
+        { return bit_fold_dimN<FOLD>(a, dim, m); }                            \
+    /* A SCALAR MASK with DIM (F2018 16.9.86: MASK may be a scalar, whose   \
+       value then applies to every element).  The array-mask form above      \
+       cannot take it, and the scalar form without DIM cannot either — so   \
+       the combination had NO candidate and g++ rejected the whole file      \
+       (measured: gap_dg_pr47757-1's ``mask2 = .TRUE.`` cases,               \
+       "no matching function for call to 'iany(arr<signed char,2>&, int,    \
+       f2c_l4&)'").  A false MASK selects nothing, which is the fold's       \
+       identity rather than a zero.                                          */ \
+    template<typename T, int N, typename M,                                   \
+             typename std::enable_if<(N >= 2), int>::type = 0,                \
+             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>    \
+    inline arr<T, N - 1> NAME(const arr<T, N>& a, int dim, M m) {             \
+        if (static_cast<bool>(m)) return bit_fold_dimN<FOLD>(a, dim);          \
+        std::array<int, N - 1> rdims{};                                        \
+        int k = 0;                                                             \
+        for (int d = 0; d < N; ++d) if (d != dim - 1) rdims[k++] = a.dims()[d];\
+        arr<T, N - 1> r(rdims);                                                \
+        for (int q = 0; q < (int)r.capacity(); ++q)                             \
+            r.data()[q] = bit_fold_ident<FOLD, T>();                            \
+        return r;                                                              \
+    }                                                                          \
+    template<typename T, typename M,                                           \
+             typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>     \
+    inline T NAME(const arr<T, 1>& a, int dim, M m) {                          \
+        (void)dim;                                                             \
+        if (static_cast<bool>(m)) return bit_fold_dim1<FOLD>(a, dim);          \
+        return bit_fold_ident<FOLD, T>();                                       \
+    }
 
 F2C_BIT_REDUCTION(iall,    bit_fold::all)
 F2C_BIT_REDUCTION(iany,    bit_fold::any)

@@ -140,6 +140,18 @@ KEYWORD_DUMMY_ORDER: Dict[str, Tuple[Tuple[str, ...],
     # the written actual to P and answered the query for a 2-digit precision
     # (measured: gap_dg_selected_real_kind_2).
     "SELECTED_REAL_KIND": (("p", "r", "radix"), {0: "0", 1: "0", 2: "2"}),
+    # F2018 16.9.86/16.9.90/16.9.143 — IALL/IANY/IPARITY(ARRAY [, DIM
+    # [, MASK]]).  The runtime declares (ARRAY, DIM, MASK), and both optional
+    # slots are DROPPED when absent: DIM is the selector that decides whether
+    # the result is a scalar or an array, and MASK is a value optional whose
+    # two-argument form the runtime spells separately from the DIM one.
+    # Without this entry a keyword call passed its actuals in WRITTEN order,
+    # so ``iparity(dim=1, mask=m, array=a)`` emitted ``iparity(1, m, a)`` —
+    # a call the runtime does not declare (measured: gap_dg_iall_iany_iparity_1,
+    # ``no matching function for call to 'iparity(int, arr, arr)'``).
+    "IALL":    (("array", "dim", "mask"), {1: None, 2: None}),
+    "IANY":    (("array", "dim", "mask"), {1: None, 2: None}),
+    "IPARITY": (("array", "dim", "mask"), {1: None, 2: None}),
 }
 
 # name -> result RANK rule, for the result of an ARRAY TRANSFORM (the

@@ -1280,19 +1280,26 @@ def _map_array_type(ft: FortranType, flags: TypeMappingFlags) -> CppArrayType:
                     # could not be expanded (measured: gap_dg_pr19926).  The
                     # fold is the same authority ``src/hir/dim_expr`` uses for
                     # its own extents, not a second rule.
-                    from src.const_extent import fold_const_extent as _fold
-                    extents.append(_fold(f"({last_str.lower()})-({lo_str.lower()})+1"))
+                    from src.const_extent import nonneg_extent as _nonneg
+                    extents.append(_nonneg(
+                        f"({last_str.lower()})-({lo_str.lower()})+1"))
             else:
-                # Lowercase so Fortran identifiers like N become n.
-                extents.append(last_str.lower() if len(d) <= 2
-                               else str(d).lower())
+                # Lowercase so Fortran identifiers like N become n.  A
+                # single explicit-shape-spec ``a(N)`` omits the lower bound
+                # (1, F2018 8.5.8.2), so the extent is N — and a NEGATIVE N
+                # (``INTEGER, PARAMETER :: a(-1)``) leaves an empty range,
+                # whose extent is 0 (5.3.8.3), never a negative count.
+                from src.const_extent import nonneg_extent as _nonneg0
+                extents.append(_nonneg0(last_str.lower() if len(d) <= 2
+                                        else str(d).lower()))
                 lower_bounds.append("1")
         else:
+            from src.const_extent import nonneg_extent as _nonneg1
             d_str = str(d).strip()
             if d_str in (":", "*"):
                 extents.append("0")
             else:
-                extents.append(d_str.lower())
+                extents.append(_nonneg1(d_str.lower()))
             lower_bounds.append("1")
     return CppArrayType(element_type=elem_cpp, extents=extents,
                         lower_bounds=lower_bounds)
@@ -1746,7 +1753,8 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
             if isinstance(hi, dict):
                 hi = hi.get('value', hi)
             if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
-                extents.append(str(int(hi) - int(lo) + 1))
+                from src.const_extent import nonneg_extent as _nonneg
+                extents.append(_nonneg(str(int(hi) - int(lo) + 1)))
             elif str(hi).strip() in (":", "*") or str(lo).strip() in (":", "*"):
                 # Deferred shape (``a(:)`` / ``a(0:*)``): the extent is carried
                 # by the runtime (f2c::arr / the ABI descriptor), so record the
@@ -1756,7 +1764,8 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
                 lo_sym = _fold_bound(lo, resolve_bound)
                 hi_sym = _fold_bound(hi, resolve_bound)
                 if isinstance(lo_sym, int) and isinstance(hi_sym, int):
-                    extents.append(str(hi_sym - lo_sym + 1))
+                    from src.const_extent import nonneg_extent as _nonneg
+                    extents.append(_nonneg(str(hi_sym - lo_sym + 1)))
                 else:
                     # A bound that did not fold.  Emitting it as raw symbolic
                     # text (the sibling non-member array path does exactly

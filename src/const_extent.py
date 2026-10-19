@@ -46,6 +46,27 @@ def fold_const_extent(s: str) -> str:
     return str(v) if v is not None else s
 
 
+def nonneg_extent(s: str) -> str:
+    """Fold *s*, then apply the dimension-extent floor of zero.
+
+    Fortran 5.3.8.3: when a dimension's upper bound is less than its lower
+    bound the range is empty, "the extent in that dimension is zero, and the
+    array is of zero size" — never a negative count.  ``INTEGER, PARAMETER
+    :: a(-1)`` has the dimension ``1:-1`` and is a ZERO-SIZED constant array,
+    but the raw difference ``-1-1+1`` reached the declaration as
+    ``static f2c_i4 a[-1] = 1;``, which no C++ compiler accepts
+    (gap_dg_shape_11).
+
+    Only a value that FOLDS counts: a symbolic extent is a runtime fact this
+    layer cannot clamp.
+    """
+    folded = fold_const_extent(s)
+    try:
+        return "0" if int(folded) < 0 else folded
+    except ValueError:
+        return folded
+
+
 def _eval_int_const(t: str) -> Optional[int]:
     """Evaluate ``+ - *`` over integer literals, or None.
 

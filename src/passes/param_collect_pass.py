@@ -488,7 +488,10 @@ class ParamCollectPass(Pass):
                         return None
                     # A DIMENSION's omitted lower bound is 1 (F2018 8.5.8.2).
                     lo = d.lower if isinstance(d.lower, int) else 1
-                    dims.append(d.upper - lo + 1)
+                    # An upper bound BELOW the lower one leaves an empty
+                    # range whose extent is 0 (F2018 5.3.8.3), never a
+                    # negative count.
+                    dims.append(max(d.upper - lo + 1, 0))
                 return dims
 
             def lbound_of(name: str) -> Optional[list]:

@@ -24,7 +24,7 @@ from src.symbol_table import ScopedSymbolTable
 # The constant-extent fold is pure arithmetic over an expression STRING — no
 # Fortran or HIR knowledge — so it lives one layer down where ``cpp_ir`` can
 # reach it without importing ``hir``.
-from src.const_extent import fold_const_extent
+from src.const_extent import fold_const_extent, nonneg_extent
 
 
 def cpp_name_of(gs: Optional[ScopedSymbolTable], name: str) -> str:
@@ -36,6 +36,34 @@ def cpp_name_of(gs: Optional[ScopedSymbolTable], name: str) -> str:
     """
     sym = gs.get(name) if gs is not None else None
     return sym.cpp_name if (sym and sym.cpp_name) else name
+
+
+def constant_extent(d: HirDim) -> Optional[int]:
+    """One dimension's extent, when both bounds are compile-time constants.
+
+    F2018 5.3.8.3: the subscript range of a dimension is the values between
+    and including its bounds "provided the upper bound is not less than the
+    lower bound.  If the upper bound is less than the lower bound, the range
+    is empty, the extent in that dimension is zero, and the array is of zero
+    size."  The extent is therefore ``max(ub - lb + 1, 0)`` — never negative.
+    ``INTEGER, PARAMETER :: a(-1)`` is a ZERO-SIZED constant array (its
+    dimension is ``1:-1``), and spelling the raw difference emitted
+    ``static f2c_i4 a[-1] = 1;``, which is not a declaration at all: the C++
+    compiler rejected the whole file and every name after it
+    (gap_dg_shape_11).
+
+    ``None`` when the extent is a RUNTIME fact (a symbolic or expression
+    bound), where no clamp can be applied at translation time.  This is the
+    ONE place the rule is applied; the array-layout mapper and the named
+    constant's SHAPE fold both read it rather than restating
+    ``ub - lb + 1``.
+    """
+    if not isinstance(d.upper, int):
+        return None
+    if d.lower_expr is not None:
+        return None
+    lo = d.lower if isinstance(d.lower, int) else 1
+    return max(d.upper - lo + 1, 0)
 
 
 def is_param_array(gs: Optional[ScopedSymbolTable], name: str) -> bool:
@@ -351,7 +379,10 @@ def array_layout(dimensions: List[HirDim], gs: Optional[ScopedSymbolTable],
             lb = 1
             lb_str = "1"
         if d.upper is not None:
-            if lb_str != "1" and d.lower is None:
+            _const = constant_extent(d)
+            if _const is not None:
+                extents.append(str(_const))
+            elif lb_str != "1" and d.lower is None:
                 # Expression lower bound with constant upper:
                 # extent = (upper) - (lb_expr) + 1.
                 extents.append(f"({d.upper})-({lb_str})+1")
@@ -381,5 +412,5 @@ def array_layout(dimensions: List[HirDim], gs: Optional[ScopedSymbolTable],
         else:
             extents.append("0")
         lower_bounds.append(lb_str)
-    return ([fold_const_extent(e) for e in extents], lower_bounds,
+    return ([nonneg_extent(e) for e in extents], lower_bounds,
             is_assumed, is_assumed_shape)

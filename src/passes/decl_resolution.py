@@ -22,7 +22,7 @@ from src.cpp_ir.cpp_types import (
 from src.abi.mangle import safe_ident
 from src.abi.names import F2C_INTEGER_CTOR
 from src.hir.dim_expr import (
-    dim_bound_to_str, array_layout, is_param_array,
+    dim_bound_to_str, array_layout, is_param_array, constant_extent,
 )
 from src.type_mapping import (
     ptr_array_type_name, scalar_ptr_type_name, fortran_char_type_name,
@@ -504,8 +504,9 @@ class DeclResolutionPass(Pass):
                 if sym.dimensions:
                     for d in sym.dimensions:
                         lo = d.lower if d.lower is not None else 1
-                        if d.upper is not None and d.upper > 0:
-                            extents.append(str(d.upper - lo + 1))
+                        _const = constant_extent(d)
+                        if _const is not None:
+                            extents.append(str(_const))
                         elif d.upper_expr is not None:
                             upper_str = dim_bound_to_str(
                                 d.upper_expr,

@@ -4534,10 +4534,8 @@ def _elemental_loop_size(raw_args: List[Optional[HirExpr]],
             sym = gs.get(a.name.lower())
             if sym and sym.is_array and sym.dimensions:
                 d = sym.dimensions[0]
-                if d.upper is not None and d.lower is not None:
-                    return d.upper - d.lower + 1
-                if d.upper is not None:
-                    return d.upper
+                from src.hir.dim_expr import constant_extent
+                return constant_extent(d) or 0
     return 0
 
 

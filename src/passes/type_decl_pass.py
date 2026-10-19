@@ -327,7 +327,20 @@ class TypeDeclPass(Pass):
         ext_strs = []
         lb_strs = []
         is_assumed = False
+        from src.hir.dim_expr import constant_extent as _const_extent
         for d in dims:
+            # A dimension whose bounds are both compile-time constants has
+            # ONE extent (F2018 5.3.8.3): ``max(ub - lb + 1, 0)`` — an upper
+            # bound below the lower one leaves an EMPTY range, never a
+            # negative count.  ``INTEGER, PARAMETER :: a(-1)`` is the
+            # dimension ``1:-1``, a zero-sized constant array; the raw
+            # difference emitted ``static f2c_i4 a[-1] = 1`` and the C++
+            # compiler rejected the file (gap_dg_shape_11).
+            _const = _const_extent(d)
+            if _const is not None:
+                ext_strs.append(str(_const))
+                lb_strs.append(str(d.lower) if d.lower is not None else "1")
+                continue
             ub = str(d.upper) if d.upper is not None \
                 else (d.dim_expr if d.dim_expr else "0")
             lb = str(d.lower) if d.lower is not None else "1"

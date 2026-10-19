@@ -55,7 +55,7 @@ from src.lowering.expr_hir import (
     _char_ret_prelude, _wrap_bare_array_view,
     _arr_extents_constant_nonzero, _elem_is_numeric,
 )
-from src.hir.dim_expr import dim_bound_to_str, cpp_name_of
+from src.hir.dim_expr import dim_bound_to_str, cpp_name_of, constant_extent
 from src.intrinsics import runtime_name as _rn, ARRAY_VALUED_INTRINSICS
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.analysis import body_has_goto_to
@@ -7801,9 +7801,10 @@ def _decl_array_type(cpp_type: Any, sym: Any, gs_fallback: Any, ctx: LowerContex
             extents = []
             lower_bounds = []
             for d in sym.dimensions:
-                if d.upper is not None:
+                _const = constant_extent(d)
+                if _const is not None:
                     _lb = d.lower if d.lower is not None else 1
-                    extents.append(str(d.upper - _lb + 1))
+                    extents.append(str(_const))
                     lower_bounds.append(str(_lb))
                 elif d.dim_expr:
                     extents.append(d.dim_expr)

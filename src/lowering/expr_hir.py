@@ -10502,7 +10502,22 @@ def _lower_struct_constructor(name: str, raw_args: list, ctx: LowerContext,
             return CppInitializerList(elements=[element(e) for e in v])
         if isinstance(v, str):
             return CppLiteral(value=v)
-        return lower_expr(v, ctx) or CppLiteral(value="0")
+        _el = lower_expr(v, ctx)
+        # A component is initialized from the ACTUAL's VALUE, bounds included
+        # (F2018 7.5.2 + 10.2.1.3): an ALLOCATABLE component takes the
+        # source's lower bounds, so ``x = st(ia(:))`` gives ``ib`` the
+        # section's 1-based bounds while ``x = st(ia)`` keeps ``ia``'s — the
+        # distinction the source wrote and the whole-array optimization below
+        # erases.  A whole-array numeric section therefore has to be spelled
+        # as the SECTION here: it is an array VALUE in this position, never an
+        # element read.  Measured: gap_dg_alloc_comp_bounds_1's
+        # ``x = struct(ia(:))`` answered ``lbound(x%ib,1) == -1``.
+        if isinstance(_el, CppSubstringRef) and _el.numeric_slice \
+                and _el.whole_array:
+            _el.whole_array = False
+            _el.lo = None
+            _el.hi = None
+        return _el or CppLiteral(value="0")
 
     elements = [element(v) for v in nested]
     return CppAggregateInit(type_name=cpp_type_name, elements=elements)

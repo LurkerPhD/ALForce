@@ -668,7 +668,18 @@ public:
               typename std::enable_if_t<_has_to_arr<std::decay_t<A>>::value
                   && !std::is_same_v<std::decay_t<A>, fortran_array>, int> = 0>
     fortran_array& operator=(const A& other) {
-        _assign_arr(other.to_arr());
+        // The SHAPE comes from the OPERAND — an allocatable takes its
+        // source's bounds (F2018 10.2.1.3) — while ``to_arr()`` supplies the
+        // VALUES.  ``to_arr()`` is deliberately 1-based (it is the flat
+        // materialization every value context wants), so taking the shape
+        // from it discarded an operand whose bounds are not 1.  That matters
+        // here specifically because a descriptor source of a DIFFERENT
+        // element type reaches this template rather than the copy assignment
+        // below: ``x = st(ia)`` with an INTEGER(8) ``ia`` gave the INTEGER(4)
+        // member 1-based bounds where gfortran keeps ``-1:2`` (measured:
+        // gap_dg_alloc_comp_bounds_1's STOP 10).
+        auto av = other.to_arr();
+        _assign_arr_like(other, av);
         return *this;
     }
 
@@ -1756,6 +1767,13 @@ private:
     template <typename U>
     void _assign_arr(const arr<U, Rank>& av) {
         _realloc_like(av);
+        _store_arr_values(av);
+    }
+
+    // The VALUE half of the assignment: the target is already shaped, so this
+    // writes each element in column-major order, converting to ``T``.
+    template <typename U>
+    void _store_arr_values(const arr<U, Rank>& av) {
         ptrdiff_t n = size();
         T* dst = base();
         const U* src = av.data();
@@ -1770,6 +1788,16 @@ private:
             if constexpr (kDynChar) dst[i].resize(_slen(src[i]));
             dst[i] = src[i];
         }
+    }
+
+    // ``_assign_arr`` where the SHAPE comes from a DIFFERENT operand than the
+    // values: an intrinsic assignment takes the source's bounds (10.2.1.3),
+    // and the materialized value ``to_arr()`` hands back is 1-based, so a
+    // source whose own bounds are not 1 needs its shape read from ITSELF.
+    template <typename SrcShape, typename U>
+    void _assign_arr_like(const SrcShape& shape, const arr<U, Rank>& av) {
+        _realloc_like(shape);
+        _store_arr_values(av);
     }
 
     // Make this descriptor's shape match *other* (same rank, so the extents

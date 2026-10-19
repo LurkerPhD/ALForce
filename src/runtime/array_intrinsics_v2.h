@@ -4508,6 +4508,26 @@ inline arr<T, N> merge(const arr<T, N>& tsource, const arr<T, N>& fsource,
 // the result has the shape of MASK").  The scalar-source pair had no
 // candidate at all (measured: gap_dg_merge_init_expr, ``merge(array, 0,
 // .TRUE.)`` and ``merge(0, array, .TRUE.)``).
+// One SCALAR-broadcast operand as an element of the array it is merged into.
+//
+// A CHARACTER scalar of any length is one CHARACTER value; its length is a
+// type parameter, not part of the type (F2018 15.5.2.4 p2), so an element
+// takes the value TRUNCATED to its own length — the rule an intrinsic
+// assignment to a CHARACTER element follows.  ``static_cast`` alone cannot
+// state that: a substring window (``substr_proxy``) has no conversion to a
+// single ``char``, so the call did not compile at all (measured:
+// gap_dg_transfer_intrinsic_2's ``merge(transfer(...), string(1:2), .true.)``).
+template<typename T, typename U>
+inline T _merge_element(const U& v) {
+    if constexpr (std::is_convertible_v<const U&, T>) {
+        return static_cast<T>(v);
+    } else if constexpr (std::is_same_v<T, char>) {
+        return v.size() ? *v.data() : ' ';
+    } else {
+        return T(v);
+    }
+}
+
 template<typename T, int N, typename U, typename L,
          std::enable_if_t<!_is_bounded_array<std::decay_t<U>>::value
                           && is_logical_mask<L>::value, int> = 0>
@@ -4515,7 +4535,7 @@ inline arr<T, N> merge(const arr<T, N>& tsource, const U& fsource,
                        const L& mask) {
     arr<T, N> r(tsource.dims());
     const arr<T, N> t = tsource.to_arr();
-    const T f = static_cast<T>(fsource);
+    const T f = _merge_element<T>(fsource);
     const bool m = static_cast<bool>(mask);
     const long long n = r.capacity();
     const T* tp = t._is_view() ? t._view_ptr : t._data.data();
@@ -4531,7 +4551,7 @@ inline arr<T, N> merge(const U& tsource, const arr<T, N>& fsource,
                        const L& mask) {
     arr<T, N> r(fsource.dims());
     const arr<T, N> f = fsource.to_arr();
-    const T t = static_cast<T>(tsource);
+    const T t = _merge_element<T>(tsource);
     const bool m = static_cast<bool>(mask);
     const long long n = r.capacity();
     const T* fp = f._is_view() ? f._view_ptr : f._data.data();
@@ -4549,7 +4569,7 @@ inline arr<T, N> merge(const arr<T, N>& tsource, const U& fsource,
                        const arr<L, N>& mask) {
     const arr<T, N> t = tsource.to_arr();
     const arr<L, N> m = mask.to_arr();
-    const T f = static_cast<T>(fsource);
+    const T f = _merge_element<T>(fsource);
     arr<T, N> r(mask.dims());
     const long long n = r.capacity();
     const T* tp = t._is_view() ? t._view_ptr : t._data.data();
@@ -4566,7 +4586,7 @@ inline arr<T, N> merge(const U& tsource, const arr<T, N>& fsource,
                        const arr<L, N>& mask) {
     const arr<T, N> f = fsource.to_arr();
     const arr<L, N> m = mask.to_arr();
-    const T t = static_cast<T>(tsource);
+    const T t = _merge_element<T>(tsource);
     arr<T, N> r(mask.dims());
     const long long n = r.capacity();
     const T* fp = f._is_view() ? f._view_ptr : f._data.data();
@@ -4585,7 +4605,7 @@ inline arr<T, N> merge(const T& tsource, const U& fsource,
                        const arr<L, N>& mask) {
     const arr<L, N> m = mask.to_arr();
     const T t = tsource;
-    const T f = static_cast<T>(fsource);
+    const T f = _merge_element<T>(fsource);
     arr<T, N> r(mask.dims());
     const long long n = r.capacity();
     const L* mp = m._is_view() ? m._view_ptr : m._data.data();

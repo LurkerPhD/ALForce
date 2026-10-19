@@ -7122,13 +7122,16 @@ def _lower_array_ptr_bind(stmt: HirPointerAssignment, ctx: LowerContext, p_ref: 
     def _with_bound(stmts: List[CppStatement]) -> List[CppStatement]:
         if _lb_expr is None:
             return stmts
-        # ``set_lbound`` takes the DIMENSION NUMBER (1-based) — the ALLOCATE
-        # statement's own spelling.  The pointer-assignment form wrote 0,
-        # which states no dimension and left the pointer's bound at 1
-        # (measured: gap_dg_pointer_remapping_9's ``ptr(-5:) => tgt(5:)``).
+        # ``set_lbound`` takes a ZERO-BASED dimension index — the convention
+        # every container shares (``arr::_lb[dim]``, ``ptr_array::lbs_[dim]``,
+        # ``fortran_array::set_lbound(dim, ...)``) and the one the emitter's
+        # declaration path and the ALLOCATE lowering already pass
+        # (``enumerate(...)``).  This site wrote 1, which only an earlier
+        # 1-based ``ptr_array::set_lbound`` accepted; that read also DROPPED
+        # every dimension-1 bound written by the other two producers.
         stmts.append(CppExprStmt(expr_obj=CppMethodCall(
             target=p_ref, method="set_lbound",
-            args=[CppLiteral(value="1"), _lb_expr])))
+            args=[CppLiteral(value="0"), _lb_expr])))
         return stmts
 
     if stmt.is_array and stmt.array_bounds and len(stmt.array_bounds) >= 2:

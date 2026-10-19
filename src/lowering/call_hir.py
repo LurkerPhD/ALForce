@@ -536,7 +536,7 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
         # right bytes and no descriptor shape.  The dummy decides the ABI, so
         # ask it for such an actual too; the temporary is materialized below.
         _array_value = (_is_array_value_expr(ea, ctx)
-                        or _is_array_section_actual(ea))
+                        or _is_array_section_actual(ea, ctx))
         if _array_value and callee_params and i < len(callee_params):
             _hp = callee_params[i]
             callee_dummy_assumed_shape = (

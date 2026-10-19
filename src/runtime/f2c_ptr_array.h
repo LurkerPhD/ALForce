@@ -110,10 +110,21 @@ struct ptr_array {
         return lb_;
     }
 
-    // ALLOCATE(p(lo:hi)): the shape statement's lower bound.
+    // ALLOCATE(p(lo:hi)) / a declared bound: ``set_lbound(dim, lo)``.
+    // ``dim`` is ZERO-BASED, the convention every other container here uses
+    // (``arr::_lb[dim]``, ``fortran_array::set_lbound(dim, ...)``) and the
+    // one the emitter's declaration path (``emitter._emit_var_decl``) and the
+    // ALLOCATE lowering pass — ``enumerate(lbs)`` and a 0-based ``dim``.
+    // Reading it as 1-based silently DROPPED dimension 1's bound (the call
+    // ``set_lbound(0, -1)`` matched neither arm), so an ALLOCATE with a
+    // non-unity lower bound left ``lb_`` at 1: ``allocate(t(-1:5))`` then
+    // answered ``lbound(t) == 1`` and indexed one element off (measured:
+    // gap_dg_PR85868A's ``call p(t, e(1))`` — ``a(1)`` read ``t(0)``).
     void set_lbound(int d, int v) {
-        if (d == 1) { lb_ = v; lbs_[0] = v; }
-        else if (d >= 1 && d <= 7) lbs_[d - 1] = v;
+        if (d >= 0 && d < 7) {
+            lbs_[d] = v;
+            if (d == 0) lb_ = v;
+        }
     }
 
     T& flat_elem(std::size_t i) {

@@ -5192,8 +5192,28 @@ def _elementalize_expr(expr: Optional[HirExpr], ctx: LowerContext,
             # the loop variable.  Built as HIR so it goes through the SAME
             # array-element path every other subscript does.
             from src.hir.nodes import HirLiteral as _HL2, HirBinaryOp as _HB2
-            _lo_h: Any = expr.start if expr.start is not None else \
-                _HL2(value=1, lit_type="INTEGER")
+            # An ELIDED lower bound is the BASE's own first subscript, never
+            # a fabricated 1 (F2018 9.5.3.2): ``a(:)`` on ``a(0:3)`` starts at
+            # 0.  The authority is the same one ``_lower_substring_ref``
+            # reads — the declared dim when it has a constant lower bound,
+            # otherwise the array object itself (an ALLOCATABLE's or an
+            # assumed-shape dummy's bound is a run-time fact).  Measured:
+            # ``call elem(a(:), b)`` with ``a(0:3)`` walked ``a(1..4)``.
+            _sym_h = ctx.global_symbols.get((expr.name or "").lower())
+            _d0_h = (_sym_h.dimensions[0]
+                     if _sym_h is not None and _sym_h.dimensions else None)
+            if expr.start is not None:
+                _lo_h: Any = expr.start
+            elif _d0_h is not None \
+                    and isinstance(getattr(_d0_h, 'lower', None), int):
+                _lo_h = _HL2(value=_d0_h.lower, lit_type="INTEGER")
+            else:
+                from src.hir.nodes import (
+                    HirFunctionCall as _HFC2, HirCallArg as _HCA2)
+                _lo_h = _HFC2(
+                    name="lbound", is_intrinsic=True,
+                    args=[_HCA2(expr=_HirVar(name=expr.name)),
+                          _HCA2(expr=_HL2(value=1, lit_type="INTEGER"))])
             _off_h: Any = _HB2(op="-",
                                left=_HirVar(name=_loop_var_name(loop_var)),
                                right=_HL2(value=1, lit_type="INTEGER"))
@@ -9688,10 +9708,18 @@ def _is_array_section_actual(ea: Any, ctx: Optional["LowerContext"] = None) -> b
         return False
     if ea.end is not None or ea.step is not None:
         return True
-    if ea.start is None or ctx is None:
+    if ctx is None:
         return False
     if ea.target is not None and not ea.name:
         return False
+    # ``a(:)`` — BOTH bounds elided — is the whole-array section, and it is
+    # the same construct as ``a(lo:)``: the base's declared shape decides
+    # whether it is an array section or a whole-string CHARACTER substring,
+    # which the symbol table answers and no syntactic spelling does.  Missing
+    # this arm passed the section as the BARE array (``show(f2c_arg(a))``)
+    # where an assumed-shape dummy expects a descriptor, so the callee read
+    # the element buffer as a descriptor — SIGSEGV (measured:
+    # ``call show(a(:))`` on ``integer :: a(0:3)``).
     return symbol_is_array(ctx.global_symbols.get((ea.name or "").lower()))
 
 

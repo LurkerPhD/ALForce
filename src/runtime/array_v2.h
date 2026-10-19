@@ -3797,6 +3797,22 @@ inline arr<T, N> operator!(const arr<T,N>& a) {
 
 // ── Vector subscript: gather elements at positions from idx array ──
 // Fortran: a(idx) where idx = [2, 5, 8] → returns elements at 2, 5, 8
+//
+// A SELECTOR of the mixed form below is a list of POSITIONS (F2018 9.5.3.3),
+// and a subscript TRIPLET selects a run of positions just as surely as a
+// constructor lists them.  ``a([2,3], :)`` therefore needs the range
+// expressed as its position list — passing a section proxy instead would
+// supply that section's VALUES, which is a different thing entirely.  The
+// bound resolution is the CALLER's (it knows the base's declared lower bound
+// and extent); this helper only builds the run.
+inline arr<f2c_i4, 1> index_range(int lo, int hi, int step = 1) {
+    const int n = (step > 0 ? (hi >= lo ? (hi - lo) / step + 1 : 0)
+                            : (hi <= lo ? (lo - hi) / (-step) + 1 : 0));
+    arr<f2c_i4, 1> r(n);
+    for (int i = 0; i < n; ++i) r.flat_elem(i) = lo + i * step;
+    return r;
+}
+
 template<typename T, int N>
 inline arr<T, 1> vector_subscript(const arr<T, N>& a, const arr<f2c_i4, 1>& idx) {
     arr<T, 1> result(static_cast<int>(idx.size()));

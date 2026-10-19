@@ -2968,6 +2968,89 @@ def _vs_helper_name(ctx: LowerContext) -> str:
                else "VECTOR_SUBSCRIPT")
 
 
+def _mixed_vector_selectors(expr: "HirArrayRef", base: CppExpression,
+                            ctx: LowerContext) -> Optional[List[CppExpression]]:
+    """One gather selector per dimension, when *expr* mixes a vector subscript
+    with a subscript TRIPLET — else ``None``.
+
+    ``a([2,3], :)``: dimension 1 is a LIST of positions and dimension 2 is a
+    RUN of them.  The reference denotes the SET of elements the lists name
+    (F2018 9.5.3.3), so its result is rank one regardless of the base's rank
+    — which is why the section machinery cannot serve it (the constructor
+    reached the section operators as a VALUE, and no operand of that family
+    is an array).  The runtime's mixed gather already takes one selector per
+    dimension and reads each through ``flat_elem``; what the LOWERING owes it
+    is that a triplet arrives as the POSITION LIST it denotes, not as a
+    section's values.
+
+    The bounds of a triplet are resolved against the BASE's own, which every
+    container in this runtime states (``lbound(d)`` / ``extent(d)``, dims
+    zero-based) — the same question an elided bound asks of the array
+    everywhere else, so no declared-bound folding happens here.  ``None`` when
+    no dimension is array-valued (an ordinary section) or when the base is not
+    spellable as the gather's first argument.
+    """
+    from src.hir.nodes import HirArrayConstructor as _HACm, \
+        HirVariable as _HVm
+    from src.cpp_ir.cpp_types import CppArrayType as _CATm
+
+    def _array_valued(i: Any) -> bool:
+        if isinstance(i, (list, tuple)):
+            return False
+        if isinstance(i, _HACm):
+            return True
+        if isinstance(getattr(i, 'cpp_type', None), _CATm):
+            return True
+        if isinstance(i, _HVm):
+            _s = ctx.global_symbols.get(i.name.lower())
+            return bool(_s is not None and getattr(_s, 'is_array', False))
+        return False
+
+    if not any(_array_valued(i) for i in expr.indices):
+        return None
+
+    sel: List[CppExpression] = []
+    for _d, i in enumerate(expr.indices):
+        if isinstance(i, (list, tuple)):
+            lb = CppMethodCall(target=base, method="lbound",
+                               args=[CppLiteral(value=str(_d))])
+            ext = CppMethodCall(target=base, method="extent",
+                                args=[CppLiteral(value=str(_d))])
+            lo = lower_expr(i[0], ctx) if i and i[0] is not None else lb
+            if len(i) > 1 and i[1] is not None:
+                hi = lower_expr(i[1], ctx)
+            else:
+                # An ELIDED bound is the base's own (F2018 9.5.3.3) — its
+                # first position for the lower, its last for the upper —
+                # which is why they are read off the array rather than
+                # folded from the declaration.
+                hi = CppBinaryOp(
+                    left=CppBinaryOp(left=lb, op=" + ", right=ext),
+                    op=" - ", right=CppLiteral(value="1"))
+            if lo is None or hi is None:
+                return None
+            _rargs: List[CppExpression] = [lo, hi]
+            if len(i) > 2 and i[2] is not None:
+                st = lower_expr(i[2], ctx)
+                if st is None:
+                    return None
+                if not is_one_literal(st):
+                    _rargs.append(st)
+            sel.append(CppFunctionCall(name=_rn("INDEX_RANGE"),
+                                       args=_rargs, is_intrinsic=True))
+        elif _array_valued(i):
+            _v = lower_expr(i, ctx)
+            if _v is None:
+                return None
+            sel.append(_v)
+        else:
+            _v = lower_expr(i, ctx)
+            if _v is None:
+                return None
+            sel.append(_v)
+    return sel
+
+
 def _lower_array_ref(expr: HirArrayRef, ctx: LowerContext) -> CppExpression:
     """Convert HirArrayRef to CppFortranArrayRef or CppSliceRef."""
     indices: List[CppExpression] = []
@@ -3012,6 +3095,20 @@ def _lower_array_ref(expr: HirArrayRef, ctx: LowerContext) -> CppExpression:
                      else _safe_array_name(name)))
 
     if has_range:
+        _mixed = _mixed_vector_selectors(
+            expr, CppVariableRef(name=safe_name), ctx)
+        if _mixed is not None:
+            # A VECTOR SUBSCRIPT beside a subscript TRIPLET — ``a([2,3], :)``,
+            # ``a(2:2, 4, [1,4,3])``.  A vector subscript denotes a SET of
+            # elements (F2018 9.5.3.3), so the reference is not a section at
+            # all: its result is rank one whatever the base's rank, and the
+            # rank-2 section operator family has no operand that is an array
+            # (the constructor reached it as a VALUE — ``std::enable_if<false,
+            # int>``).  The runtime's mixed gather takes one selector per
+            # dimension, so it is handed exactly that.
+            return CppFunctionCall(
+                name=_vs_helper_name(ctx),
+                args=[CppVariableRef(name=safe_name)] + _mixed)
         if sym is not None and _is_poly_object_type(getattr(sym, 'cpp_type', None)):
             # A SECTION of an unlimited-polymorphic array: the descriptor's
             # own section, which keeps the dynamic type (and, for a strided

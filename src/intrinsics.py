@@ -1230,6 +1230,10 @@ FORTRAN_INTRINSIC_TO_C = {
     # 9.7.1.1).
     "PTR_ARRAY_BIND_WHOLE": "f2c::ptr_array_bind_whole",
     "VECTOR_SUBSCRIPT": "f2c::vector_subscript",
+    # A subscript TRIPLET used as one selector of a vector subscript
+    # (``a([2,3], :)``): the mixed gather takes a list of POSITIONS per
+    # dimension, and a range is a run of them.
+    "INDEX_RANGE": "f2c::index_range",
     "VECTOR_SUBSCRIPT_REF": "f2c::vector_subscript_ref",
     "VECTOR_SUBSCRIPT_AT": "f2c::vector_subscript_at",
     "RAW_ARRAY_SLICE": "f2c::raw_array_slice",

@@ -6404,9 +6404,30 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     # it takes the SAME materialization; the wrap therefore keys on the
     # section form alone (numeric_slice, not whole_array), never on the step.
     for _i, _ae in enumerate(args_exprs):
-        if isinstance(_ae, CppSubstringRef) and _ae.numeric_slice \
-                and not _ae.whole_array:
-            args_exprs[_i] = CppMethodCall(target=_ae, method="to_arr", args=[])
+        if isinstance(_ae, CppSubstringRef) and _ae.numeric_slice:
+            if _ae.whole_array \
+                    and expr.name.upper() in SHAPE_INQUIRY_INTRINSICS:
+                # A WHOLE-array 1-D section (``A(:)`` / ``A(lb:)``) renders as
+                # the BARE array — a value optimization that is exactly right
+                # for a consumer reading elements, and exactly WRONG for an
+                # inquiry whose answer IS the operand's own shape: the bare
+                # array answers its PARENT's declared lower bound, while a
+                # section is 1-based in every dimension (F2018 16.9.109 — a
+                # section is not a whole array, so ``LBOUND`` answers 1).
+                # Measured: ``LBOUND(T1(:),1)``/``UBOUND(T1(:),1)`` on
+                # ``T1(0:3)`` answered 0/3 where gfortran answers 1/4
+                # (gap_dg_associate_24's ``Q2 => T1(:)``).  The section states
+                # the fact itself, so ask the section: ``sec::all`` resolves to
+                # the array's own extent and the runtime's section overloads
+                # answer rank/extents without materializing a flat temporary —
+                # the same exception the CppSliceRef branch below already
+                # makes, for the same reason.
+                _ae.whole_array = False
+                _ae.lo = None
+                _ae.hi = None
+            elif not _ae.whole_array:
+                args_exprs[_i] = CppMethodCall(target=_ae, method="to_arr",
+                                               args=[])
         # The MULTI-subscript section form (``a(i, {0,0})`` — a CppSliceRef,
         # not a CppSubstringRef) needs the same materialization, and it is the
         # form that actually needs it MOST: its runtime result is the lazy

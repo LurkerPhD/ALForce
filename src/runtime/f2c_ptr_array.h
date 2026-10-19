@@ -442,6 +442,46 @@ struct ptr_array {
         return owns_ ? 0 : 1;
     }
 
+    // ALLOCATE(CHARACTER(LEN=<n>) :: p(m)) — the type-spec's ELEMENT length,
+    // applied to the elements the association already holds.  The pointer-array
+    // face of ``arr::resize_each`` / the descriptor mirror's: ``resize`` sizes
+    // the association, this sets every element's declared length (the element
+    // type provides ``resize(n)``, e.g. ``f2c::fstring_dyn``).  A pointer
+    // association may be strided, so the walk goes through ``flat_elem`` — the
+    // same element addressing every other operation here uses.
+    void resize_each(std::size_t n) {
+        for (std::size_t i = 0; i < size_; ++i) flat_elem(i).resize(n);
+    }
+
+    // ALLOCATE(p, SOURCE=x / MOLD=x) — the pointer takes *a*'s shape
+    // (F2018 9.7.1.2).  The member the free ``f2c::resize_like`` forwards to,
+    // beside ``arr``'s and the descriptor mirror's own.  The extents come from
+    // the operand's MATERIALIZATION — the one hook every array-shaped operand
+    // provides (a section has no ``dims()`` of its own) — while the operand's
+    // RANK is recorded with the shape when it states one (``_f2c_rank``): a
+    // rank-N association sized only flat answers ``extent(k) == 0`` for k > 0,
+    // and a later section or descriptor built from it addresses nothing.
+    template<typename A,
+             typename = decltype(std::declval<const A&>().to_arr())>
+    int resize_like(const A& a) {
+        const auto av = a.to_arr();
+        constexpr int _sr = _rank_of<A>();
+        int e[7] = {0, 0, 0, 0, 0, 0, 0};
+        std::size_t n = 1;
+        if constexpr (_sr > 0) {
+            for (int k = 0; k < _sr && k < 7; ++k) {
+                e[k] = static_cast<int>(a.extent(k));
+                n *= static_cast<std::size_t>(e[k] > 0 ? e[k] : 0);
+            }
+        } else {
+            e[0] = av.capacity();
+            n = static_cast<std::size_t>(e[0] > 0 ? e[0] : 0);
+        }
+        const int st = resize(n);
+        set_shape(_sr > 0 ? _sr : 1, e);
+        return st;
+    }
+
     // ALLOCATE(p(d0, d1, ...)) — the RANK-N form.  The statement states one
     // extent per dimension (``_shape_resize`` emits them positionally), and
     // the object is a rank-N pointer, so the storage is their product and the

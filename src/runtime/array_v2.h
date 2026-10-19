@@ -5438,6 +5438,32 @@ inline void ptr_array<T>::assign_elements(const ptr_array& v) {
     assign_elements(v.to_arr());
 }
 
+// ── One element of an INTRINSIC array assignment (F2018 10.2.1.3) ──────
+// Two things the standard states here that C++ conversion-construction does
+// not: the value is ASSIGNED to the target element (so the target's own
+// assignment operator decides), and for a CHARACTER element the target's
+// LENGTH type parameter is taken from the SOURCE.  A deferred-length element
+// therefore has to take the source's length first, or a freshly allocated
+// (zero-wide) element stores nothing — the rule the descriptor form applies
+// in ``fortran_array::_store_arr_values``.
+//
+// Asked structurally: a target that can be resized to a run-time length (a
+// fixed ``fstring<N>`` and every arithmetic type state their width in the
+// type) and a source that states its length through ``capacity()``.
+template<typename D, typename S, typename = void>
+struct _elem_takes_src_len : std::false_type {};
+template<typename D, typename S>
+struct _elem_takes_src_len<D, S, std::void_t<
+    decltype(std::declval<D&>().resize(std::size_t{})),
+    decltype(std::declval<const S&>().capacity())>> : std::true_type {};
+
+template<typename D, typename S>
+inline void _assign_elem(D& d, const S& s) {
+    if constexpr (_elem_takes_src_len<D, S>::value)
+        d.resize(static_cast<std::size_t>(s.capacity()));
+    d = s;
+}
+
 // Intrinsic assignment to a pointer object: the statement's variable IS the
 // pointer, so the value lands in the storage the association designates
 // (F2018 10.2.1.3, 7.4.1.3) rather than re-associating it.  Only a
@@ -5464,8 +5490,8 @@ inline void ptr_array<T>::assign_elements(const arr<U, 1>& a) {
     }
     if (data_) {
         for (int i = 0; i < n && i < static_cast<int>(size_); ++i)
-            flat_elem(static_cast<std::size_t>(i)) =
-                static_cast<T>(a.data()[i]);
+            _assign_elem(flat_elem(static_cast<std::size_t>(i)),
+                         a.data()[i]);
     }
 }
 

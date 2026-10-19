@@ -1269,9 +1269,18 @@ inline arr<R, 1> _findloc_subscripts(const A& a, const V& v, Sel selected,
 }
 
 // The DIM form over the owning container: one position per slice.
-template<typename R = f2c_i4, typename T, int N, typename V, typename Sel>
-inline typename reduce_shape<R, N>::type
-_findloc_dim(const arr<T, N>& a, const V& v, int dim, Sel selected,
+// The DIM form over any array REPRESENTATION.  Written over the operand's own
+// rank and element type (``reduce_rank`` / the element the operand yields)
+// rather than over ``arr`` alone, because ``reduce_dim`` itself is stated once
+// per representation and the descriptor is one of them: binding this kernel to
+// ``arr<T, N>`` made every descriptor FINDLOC with DIM fail to instantiate
+// even though the ``findloc`` overload accepted it (measured:
+// gap_dg_optional_absent_4/5's ``f2c::array<int,N,f2c::abi>``).
+template<typename R = f2c_i4, typename A, typename V, typename Sel,
+         typename T = std::decay_t<decltype(array_operand_at(
+             std::declval<const A&>(), 0))>>
+inline typename reduce_shape<R, reduce_rank<A>::value>::type
+_findloc_dim(const A& a, const V& v, int dim, Sel selected,
              bool back) {
     return reduce_dim<R>(
         a, dim, reduce_best<T>{T(), 0},
@@ -1379,6 +1388,52 @@ inline arr<int, 1> shape(const fortran_array<T, Rank>& a) {
     arr<int, 1> r(std::array<int, 1>{Rank});
     for (int d = 0; d < Rank; ++d) r.data()[d] = a.extent(d);
     return r;
+}
+
+// ── FINDLOC over a native Descriptor ────────────────────────────
+// The same two forms as the ``arr`` family above, over the descriptor every
+// ALLOCATABLE / assumed-shape array is bound as.  The KERNELS are already
+// rank-generic (``_findloc_subscripts`` reads ``reduce_rank`` and the
+// operand accessors), so only the overload list was missing — and with it
+// any FINDLOC whose ARRAY was a descriptor had no candidate at all
+// (measured: gap_dg_optional_absent_4's
+// ``findloc(a, val, 1, mask)`` on an ``f2c::array<int,1,f2c::abi>``).
+template<typename R = f2c_i4, typename T, int N, typename V>
+inline arr<R, 1> findloc(const fortran_array<T, N>& a, const V& v) {
+    return _findloc_subscripts<R>(a, v, [](int) { return true; }, false);
+}
+template<typename R = f2c_i4, typename T, int N, typename V, typename M,
+         typename = mask_like<M>>
+inline arr<R, 1> findloc(const fortran_array<T, N>& a, const V& v,
+                         const M& m) {
+    return _findloc_subscripts<R>(a, v, [&m](int i) { return mask_at(m, i); },
+                                  false);
+}
+template<typename R = f2c_i4, typename T, int N, typename V, typename M,
+         typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>
+inline arr<R, 1> findloc(const fortran_array<T, N>& a, const V& v, M m) {
+    const bool s = static_cast<bool>(m);
+    return _findloc_subscripts<R>(a, v, [s](int) { return s; }, false);
+}
+template<typename R = f2c_i4, typename T, int N, typename V>
+inline typename reduce_shape<R, N>::type findloc(const fortran_array<T, N>& a,
+                                                 const V& v, int dim) {
+    return _findloc_dim<R>(a, v, dim, [](int) { return true; }, false);
+}
+template<typename R = f2c_i4, typename T, int N, typename V, typename M,
+         typename = mask_like<M>>
+inline typename reduce_shape<R, N>::type findloc(const fortran_array<T, N>& a,
+                                                 const V& v, int dim,
+                                                 const M& m) {
+    return _findloc_dim<R>(a, v, dim, [&m](int i) { return mask_at(m, i); },
+                           false);
+}
+template<typename R = f2c_i4, typename T, int N, typename V, typename M,
+         typename std::enable_if_t<is_scalar_mask<M>::value, int> = 0>
+inline typename reduce_shape<R, N>::type findloc(const fortran_array<T, N>& a,
+                                                 const V& v, int dim, M m) {
+    const bool s = static_cast<bool>(m);
+    return _findloc_dim<R>(a, v, dim, [s](int) { return s; }, false);
 }
 
 template<typename R = f2c_i4, typename T, int Rank>

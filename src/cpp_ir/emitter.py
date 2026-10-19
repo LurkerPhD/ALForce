@@ -1008,6 +1008,14 @@ def _emit_internal_read(stmt: CppReadStmt, fmt: str, lines: List[str],
         chain = f"{_helper}({src}, {fmt})"
     if stmt.iostat_var:
         chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
+    # The END=/ERR= handler must be recorded on the builder HERE too — an
+    # internal READ returns the same builder type, and the runtime's
+    # "unhandled-EOF terminates the program" rule reads exactly this
+    # (``_handler_chain``).  Without it the builder believed it had nowhere
+    # to go and exited the process before the ``was_eof()`` branch below
+    # could jump, so every internal READ with END= died instead of branching
+    # (measured: gap_dg_list_read_5's ``read(str,*,end=10) i,j``).
+    chain += _handler_chain(stmt)
     item_renders = [item.render(emit_type)
                     for item in stmt.items if item is not None]
     if stmt.err_label or stmt.end_label:

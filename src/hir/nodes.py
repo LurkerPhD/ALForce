@@ -1229,6 +1229,13 @@ class HirExpr:
     """
     cpp_type: Optional[CppType] = None
     source_loc: Any = None  # SourceLocation for diagnostics / source mapping
+    # The source wrote this primary inside parentheses: ``(x)`` denotes an
+    # EXPRESSION, not the designator it encloses (F2018 9.4.2), so it has a
+    # value but no variable identity — it is not a whole array and is not
+    # definable.  Recorded by the parser (the only layer that sees the
+    # parentheses) and consumed by the shape inquiries, whose answer for a
+    # non-whole-array is 1..extent (16.9.109).
+    parenthesized: bool = False
 
 
 @dataclass

@@ -5966,6 +5966,32 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
                     .format(_oslot, _ot)))
         args_exprs.append(ae)
         arg_hir.append(a)
+    # A PARENTHESIZED whole array is an EXPRESSION, not a whole array: it has
+    # a value but no variable identity (F2018 9.4.2), so the inquiries whose
+    # answer IS the operand's own bounds answer as for any non-whole-array —
+    # LBOUND is 1 in every dimension, UBOUND the extent (16.9.109).  Measured
+    # on gfortran 15: ``LBOUND((x2))`` on ``x2(7:11,8:9)`` answers (1,1) where
+    # the bare name answers (7,8).  The marker is the parser's (it is the one
+    # place that sees the parentheses); the rewrite is the WHOLE-ARRAY SECTION
+    # the standard groups with it, so `(x2)` and `x2(:,:)` answer alike and
+    # the runtime needs no new API.  The section arm below then keeps the
+    # section spelling for exactly these three inquiries.
+    if expr.name.upper() in SHAPE_INQUIRY_INTRINSICS:
+        from src.hir.nodes import HirArrayRef as _HARpar
+        for _i, _ah in enumerate(arg_hir):
+            if _ah is None or not getattr(_ah, 'parenthesized', False):
+                continue
+            _pname = getattr(_ah, 'name', '') or ''
+            _psym = ctx.global_symbols.get(_pname.lower())
+            if not _pname or _psym is None or not symbol_is_array(_psym):
+                continue
+            _prank = len(getattr(_psym, 'dimensions', None) or [])
+            if not _prank:
+                continue
+            _sec = _lower_array_ref(
+                _HARpar(name=_pname, indices=[[None, None]] * _prank), ctx)
+            if _sec is not None:
+                args_exprs[_i] = _sec
     # ``args_exprs`` is index-aligned with ``raw_args`` EXCEPT that a KIND
     # selector was dropped from it (it is a type selector, not a value).  The
     # permutation below works in RAW positions — that is where the keyword

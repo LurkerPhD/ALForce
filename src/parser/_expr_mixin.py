@@ -225,6 +225,15 @@ class _ExprMixin(_ExprHost):
                 self.expect(TokenKind.DELIMITER, ")")
                 return Literal(value=(left, right), lit_type="COMPLEX")
             self.expect(TokenKind.DELIMITER, ")")
+            # A parenthesized primary is an EXPRESSION, not the designator it
+            # encloses (F2018 R1001/R1002, 9.4.2): ``(x)`` has a value but no
+            # variable identity, so it is not a whole array and cannot be
+            # defined.  Recording that here is what lets a consumer that must
+            # tell the two apart ask, instead of reading the same node either
+            # way.  The attribute survives AST serialization (step3 walks
+            # ``__dict__``), so it reaches the HIR bridge as a plain key.
+            if hasattr(left, "__dict__"):
+                left.__dict__["parenthesized"] = True
             return left
         if tok.kind == TokenKind.OPERATOR and tok.value in ("-", "+"):
             self.advance()

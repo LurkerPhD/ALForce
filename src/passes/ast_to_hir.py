@@ -2802,6 +2802,14 @@ class FortranASTToHIRPass(Pass):
                 line=node.get("line", 0) or 0,
                 col=node.get("col", 0) or 0,
             )
+            # A parenthesized primary denotes an EXPRESSION, not the
+            # designator it encloses (the parser records this; see
+            # ``_parse_expression_primary``).  It rides on the HIR node so a
+            # consumer that must tell a whole array from an expression —
+            # the shape inquiries, whose answer is 1 for anything that is not
+            # one (F2018 16.9.109) — can ask instead of re-reading the AST.
+            if node.get("parenthesized"):
+                result.parenthesized = True
         return result
 
     def _convert_expr_inner(self, node: Any) -> Optional[HirExpr]:

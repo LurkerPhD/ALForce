@@ -6336,11 +6336,28 @@ def _lower_hir_pointer_assign(stmt: HirPointerAssignment, ctx: LowerContext) -> 
                 # and did not compile at all).
                 ctx.select_counter += 1
                 tmp = f"_f2c_ptrtmp_{ctx.select_counter}"
+                # A SECTION's own rank is the number of SUBSCRIPTED dims
+                # (F2018 9.5.3.2) — a scalar subscript drops its dimension —
+                # and that is the rank the pointer takes.  The flat
+                # ``to_arr()`` hook throws it away (a rank-1 temporary has no
+                # ``bind_to`` to land in: ``dla => dda(2:3,1:3:2,5:4:-1,nf2,
+                # nf5:nf2:mf2)`` on a rank-4 POINTER did not compile at all),
+                # so a multi-dimension section materializes through the
+                # rank-preserving hook with the rank this lowering just
+                # wrote.  The runtime cannot derive it: ``arrs_section``'s
+                # template parameter is the PARENT's rank.
+                _sec_rank = (sum(1 for _r in target_expr.slices
+                                 if _r.kind == "range")
+                             if isinstance(target_expr, CppSliceRef) else 0)
                 return [
                     CppVarDecl(name=tmp,
                                type=CppFundamentalType("auto", 0),
                                init_expr=CppMethodCall(
-                                   target=target_expr, method="to_arr",
+                                   target=target_expr,
+                                   method=("to_arr_ranked" if _sec_rank >= 2
+                                           else "to_arr"),
+                                   template_args=([str(_sec_rank)]
+                                                  if _sec_rank >= 2 else []),
                                    args=[])),
                     CppExprStmt(expr_obj=CppMethodCall(
                         target=p_ref, method="bind_to",

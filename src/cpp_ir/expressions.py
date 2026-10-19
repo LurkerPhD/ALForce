@@ -540,6 +540,7 @@ class CppMethodCall(CppExpression):
     target: Optional[CppExpression] = None
     method: str = ""
     args: List[CppExpression] = field(default_factory=list)
+    template_args: List[str] = field(default_factory=list)  # obj.method<T>(args)
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
         t = self.target.render(emit_type) if self.target else "/* ? */"
@@ -551,8 +552,9 @@ class CppMethodCall(CppExpression):
         # rather than at each lowering site that materializes a value.
         if isinstance(self.target, (CppBinaryOp, CppUnaryOp)):
             t = f"({t})"
+        tpl = f"<{', '.join(self.template_args)}>" if self.template_args else ""
         rendered = [a.render(emit_type) for a in self.args]
-        return f"{t}.{self.method}({', '.join(rendered)})"
+        return f"{t}.{self.method}{tpl}({', '.join(rendered)})"
 
 
 @dataclass

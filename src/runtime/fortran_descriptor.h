@@ -920,8 +920,19 @@ public:
             // and wrote past a zero-element buffer (measured: gap_dg_maxloc_8
             // check_int_alloc_empty_4, ``a(9,3,0,7) = RESHAPE(...)``).
             if (_empty()) return;
+            // The carry is driven by each dim's element COUNT, not by
+            // ``idx <= _end``: a triplet may run DOWNWARD (``a(5:4:-1)``),
+            // where the index starts above ``_end`` and the sign-blind test
+            // was true on every iteration — the walk never terminated and
+            // wrote past the destination (measured: gap_dg_bound_6,
+            // ``dda(2:3,1:3:2,5:4:-1,nf2,nf5:nf2:mf2)`` overflowed a
+            // 16-element result).
             ptrdiff_t idx[Rank] = {0};
-            for (int k = 0; k < R; ++k) idx[_dim[k]] = _start[k];
+            int cnt[R], seen[R] = {0};
+            for (int k = 0; k < R; ++k) {
+                idx[_dim[k]] = _start[k];
+                cnt[k] = static_cast<int>(_count(k));
+            }
             while (true) {
                 ptrdiff_t off = _base_off;
                 for (int k = 0; k < R; ++k) {
@@ -931,10 +942,10 @@ public:
                 fn(_arr->_elem_ptr(off));
                 int k = 0;
                 while (k < R) {
-                    int d = _dim[k];
-                    idx[d] += _step[k];
-                    if (idx[d] <= _end[k]) break;
-                    idx[d] = _start[k];
+                    idx[_dim[k]] += _step[k];
+                    if (++seen[k] < cnt[k]) break;
+                    idx[_dim[k]] = _start[k];
+                    seen[k] = 0;
                     ++k;
                 }
                 if (k >= R) break;

@@ -4873,26 +4873,60 @@ public:
     operator arr<T, 1>() const { return to_arr(); }
 
     // ── Rank-PRESERVING materialization ───────────────────────────────
-    // A section whose every dimension is a triplet is itself an array of the
-    // PARENT's rank (F2018 9.5.3.2), and an intrinsic that takes a DIM=
-    // argument (``MINLOC(b(::2,::2), DIM=1)``) needs that rank: a flat
-    // rank-1 temporary has no second dimension to reduce over, so the
-    // answer was wrong (or the overload did not exist).  ``to_arr()`` above
-    // is deliberately the FLAT form every assignment/read context wants;
-    // this is the same walk keeping the section's own shape.
+    // A section is itself an array (F2018 9.5.3.2) whose rank is the number
+    // of SUBSCRIPTED dimensions — a scalar subscript drops its dimension —
+    // and a context that consumes the value as an array of a known rank
+    // needs that shape: an intrinsic with a DIM= argument needs a second
+    // dimension to reduce over (``MINLOC(b(::2,::2), DIM=1)``), and a
+    // POINTER association takes the section's own rank and extents
+    // (``dla => dda(2:3, 1:3:-1, nf2, nf5:nf2:mf2)`` binds a rank-3
+    // pointer, so a rank-1 temporary has no ``bind_to`` to land in — it did
+    // not compile at all).  ``to_arr()`` above is deliberately the FLAT form
+    // every assignment/read context wants; this is the same walk keeping the
+    // section's own shape.
     //
-    // Only meaningful when every subscript was kept — with a scalar
-    // subscript the section's rank is lower than R, and the caller must use
-    // ``to_arr()`` (the lowering picks this method from the subscript forms
-    // it wrote, not from a runtime count).
-    arr<T, R> to_arr_ranked() const {
-        std::array<int, R> dims{};
-        for (int d = 0; d < R; ++d) dims[d] = _cnt[d];
-        arr<T, R> r(dims);
+    // ``SR`` is the SECTION's rank, which this class cannot state as a
+    // constant: ``R`` is the PARENT's, and how many dimensions a section
+    // keeps is a fact of the subscripts the caller wrote, not of the base.
+    // The caller knows it (the lowering counts its own range subscripts), so
+    // it is passed here.  ``section_rank()`` above is the same rule asked at
+    // run time, and the two must agree — the kept dimensions ARE the ones
+    // with a nonzero step.
+    //
+    // Omitting ``SR`` asks for the PARENT's rank, which is what a reader
+    // that knows the operand only as "a section of a rank-R array" states
+    // (``_cmp_common_rank`` compares ``_f2c_rank``, and that constant IS the
+    // parent's): a scalar subscript then contributes a length-1 dimension
+    // rather than dropping out, so the result still conforms to the other
+    // side of the comparison.
+    template<int SR = R>
+    arr<T, SR> to_arr_ranked() const {
+        std::array<int, SR> dims{};
+        // The kept dimensions, in the order the section walks them.
+        int kept = 0;
+        for (int d = 0; d < R; ++d) if (_step[d] != 0) ++kept;
+        const bool reduce = (SR == kept);
+        if (reduce) {
+            int k = 0;
+            for (int d = 0; d < R && k < SR; ++d)
+                if (_step[d] != 0) dims[k++] = _cnt[d];
+        } else {
+            for (int d = 0; d < R && d < SR; ++d) dims[d] = _cnt[d];
+        }
+        arr<T, SR> r(dims);
         if (_p == nullptr) return r;
+        // The destination's flat stride per PARENT dimension: a kept
+        // dimension advances by the product of the kept dimensions below it,
+        // a dropped one contributes nothing.  Handing ``_sec_walk2`` this
+        // array as its ``rs`` keeps ONE walk over the parent's shape for
+        // both the reduced and the parent-ranked form.
         int dstep[R];
         int acc = 1;
-        for (int d = 0; d < R; ++d) { dstep[d] = acc; acc *= _cnt[d]; }
+        for (int d = 0; d < R; ++d) {
+            if (reduce && _step[d] == 0) { dstep[d] = 0; continue; }
+            dstep[d] = acc;
+            acc *= _cnt[d];
+        }
         int so = 0;
         for (int d = 0; d < R; ++d) so += _off[d];
         _sec_walk2<R - 1>(_step, _cnt, so, dstep, _cnt, 0,

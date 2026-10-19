@@ -24,7 +24,7 @@ from src.hir.nodes import (
     HirDeclaration, HirStmt,
     HirAssignment, HirCall, HirFunctionCall, HirDoLoop,
     HirDataStmt, HirIoStmt, HirIf, HirArithmeticIf,
-    HirSelectCase, HirWhere, HirForall, HirAllocate,
+    HirSelectCase, HirWhere, HirForall, HirAllocate, HirDeallocate,
     HirPointerAssignment, HirEquivStmt, HirVariable, HirBinaryOp,
     HirUnaryOp, HirArrayRef, HirSubstringRef, HirMemberAccess,
     HirImpliedDo, HirSymbol, HirCase, HirElseIf, HirElsewhere,
@@ -645,6 +645,9 @@ class ImplicitResolverPass(Pass):
             for _opt in (stmt.source, stmt.mold):
                 ImplicitResolverPass._collect_from_expr(
                     _opt, result, func_names, first_locs, stmt)
+            ImplicitResolverPass._collect_stat_var(stmt, result, first_locs)
+        elif isinstance(stmt, HirDeallocate):
+            ImplicitResolverPass._collect_stat_var(stmt, result, first_locs)
         elif isinstance(stmt, HirPointerAssignment):
             if stmt.pointer_name:
                 result.add(stmt.pointer_name.lower())
@@ -784,6 +787,33 @@ class ImplicitResolverPass(Pass):
             elif _sv is not None:
                 ImplicitResolverPass._collect_from_expr(
                     _sv, result, func_names, first_locs, stmt)
+
+    @staticmethod
+    def _collect_stat_var(stmt: Any, result: Set[str],
+                          first_locs: Dict[str, SourceLocation]) -> None:
+        """Collect the ``STAT=`` variable of ALLOCATE / DEALLOCATE (R928).
+
+        ``stat-variable`` is an ASSIGNMENT TARGET of the statement (F2018
+        9.7.1.1: the processor assigns the status to it), so it is a
+        variable reference like any other and must be minted here.  The HIR
+        carries it as a plain ``str`` name, which is exactly the shape both
+        walks above skip: the expression arms read ``HirExpr`` nodes, and
+        ``hir_expr_positions`` deliberately ignores ``str`` values (a bare
+        record number, an I/O format).  Nothing else in the resolver names
+        this field, so an implicitly-typed status variable got no symbol and
+        its lowering emitted the bare identifier against no declaration
+        (measured: gap_dg_char_array_structure_constructor, whose contained
+        ``ALLOCATE (c(n), STAT=IALLOC_FLAG)`` emitted
+        ``ialloc_flag = (f2c::alloc_stat_scope(true), c.resize(n));`` and
+        the unit failed to compile).
+
+        A DECLARED status variable is untouched: ``_type_undeclared_vars``
+        drops every name in ``declared``, and ``_write_unit_implicit_var``
+        never shadows a host/module binding.
+        """
+        if stmt.stat_var:
+            result.add(stmt.stat_var.lower())
+            ImplicitResolverPass._record_loc(first_locs, stmt.stat_var, stmt)
 
     @staticmethod
     def _collect_from_expr(expr: Any, result: Set[str],

@@ -11429,6 +11429,26 @@ def _member_is_char_member(ctx: LowerContext, target_expr: Any,
     return isinstance(mtype, CppStringType)
 
 
+def _member_is_array_member(ctx: LowerContext, target_expr: Any,
+                            member: str) -> bool:
+    """True when ``<target_expr>%member`` is declared as an ARRAY component.
+
+    The sibling question to ``_member_is_char_member`` and read from the same
+    authority (``ctx.struct_members``, the table the struct definition is
+    emitted from).  A part reference needs it to place a subscript: F2018
+    9.7.2 (C927/C928) forbids two part-refs of nonzero rank, so when the
+    base and the component are BOTH arrays the subscript must be reducing
+    the component's rank, per element — not selecting an element of the base.
+    """
+    sname = _resolve_struct_name(ctx, target_expr)
+    if sname is None:
+        return False
+    info = (ctx.struct_members or {}).get(sname, {}).get((member or "").lower())
+    if info is None:
+        return False
+    return isinstance(info[0], _CAT)
+
+
 def _type_bound_binding(expr: Any, ctx: LowerContext) -> Optional[Any]:
     """The type-bound procedure a member reference designates, or None.
 
@@ -11969,17 +11989,47 @@ def _lower_member_access(expr: HirMemberAccess,
     if expr.indices and len(expr.indices) == 1 \
             and not isinstance(expr.indices[0], (list, tuple)) \
             and _is_array_designator(expr.target, ctx):
-        _view = CppFunctionCall(
-            name=_rn("PART_REF"),
-            args=[target,
-                  CppLambdaExpr(capture="&", params=["auto& _e"],
-                                body=CppMemberAccess(
-                                    target=CppLiteral(value="_e"),
-                                    member=_cpp_member),
-                                return_type="auto&")],
-            is_intrinsic=True)
+        _comp_is_array = _member_is_array_member(
+            ctx, expr.target, expr.member)
         _idx = lower_expr(expr.indices[0], ctx)
         if _idx is not None:
+            if _comp_is_array:
+                # The COMPONENT is itself an array, so which part-ref owns
+                # the subscript is not free: F2018 9.7.2 (C927/C928) forbids
+                # two part-refs with nonzero rank, so a legal data-ref has
+                # exactly one — and here the base keeps its rank while the
+                # component's is reduced to zero.  ``c%b(1)`` over
+                # ``type(dt) :: c(:)`` with ``b(2)`` in dt is therefore
+                # [c(1)%b(1), c(2)%b(1), ...]: the subscript selects within
+                # EACH element's component, and the result is still an array
+                # over the base.  Applying it to the VIEW instead selected
+                # the base's element and left the component whole, so
+                # ``c%b(1)`` read as the rank-1 array ``c(1)%b`` — the
+                # comparison then elementized over two values and reported
+                # a difference that does not exist (measured:
+                # gap_dg_char_array_structure_constructor's
+                # ``any(c%b(1) /= "abcd")``).  The subscript rides in the
+                # accessor, which is where per-element projection belongs.
+                return CppFunctionCall(
+                    name=_rn("PART_REF"),
+                    args=[target,
+                          CppLambdaExpr(
+                              capture="&", params=["auto& _e"],
+                              body=CppMemberAccess(
+                                  target=CppLiteral(value="_e"),
+                                  member=_cpp_member,
+                                  indices=[_idx]),
+                              return_type="auto&")],
+                    is_intrinsic=True)
+            _view = CppFunctionCall(
+                name=_rn("PART_REF"),
+                args=[target,
+                      CppLambdaExpr(capture="&", params=["auto& _e"],
+                                    body=CppMemberAccess(
+                                        target=CppLiteral(value="_e"),
+                                        member=_cpp_member),
+                                    return_type="auto&")],
+                is_intrinsic=True)
             return CppFunctionCall(name=_view.render(),
                                    args=[_idx], is_intrinsic=True)
     # Member access on array slice: o%items(1:3)%value

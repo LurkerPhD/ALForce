@@ -517,6 +517,17 @@ class GenericInterfaceResolvePass(Pass):
                                         getattr(call, 'keyword_args', None) or [])
         if matched:
             call.name = matched
+            # Fortran reserves no name (F2018 6.3.2), so a generic interface
+            # may carry an INTRINSIC's own spelling — the standard's example
+            # is ``INTERFACE LEN`` — and the reference then denotes the
+            # specific, not the intrinsic.  ``ast_to_hir`` marks a call whose
+            # name is in ``INTRINSIC_NAMES`` intrinsic, and that mark must
+            # fall with the name: leaving it made the lowering take the
+            # intrinsic path for a rewritten name and emit the specific as a
+            # bare call (``len_(string)``, measured on
+            # gap_dg_allocate_with_source_24).
+            if isinstance(call, HirFunctionCall):
+                call.is_intrinsic = False
             # The module the specific belongs to travels with the rewritten
             # name: an INTERFACE block's ``module procedure`` names are
             # module procedures of the module DECLARING the block (F2018

@@ -3650,6 +3650,16 @@ class FortranParser(_ExprMixin):
                     self.advance()
                     name = f"{kind.lower()}({op_tok.value})"
                 self.expect(TokenKind.DELIMITER, ")")
+        elif self.peek().kind == TokenKind.KEYWORD:
+            # Fortran reserves no name (F2018 6.3.2), so a generic interface
+            # may be called after any intrinsic keyword — ``INTERFACE LEN``
+            # is the standard's own example of a generic interface.  Reading
+            # only an IDENTIFIER dropped the name (the block then registered
+            # as a NAMELESS interface and every reference to ``len`` stayed
+            # spelled as the intrinsic, so a user-defined ``len`` emitted
+            # ``f2c::len<T>(...)`` against a derived-type argument:
+            # gap_dg_allocate_with_source_24).
+            name = self.advance().value
         self.skip_to_eol()
         return name
 

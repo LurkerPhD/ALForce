@@ -3090,6 +3090,30 @@ class ExprTypeResolutionPass(Pass):
         t = self._member_type(expr, actuals, keyword_pairs)
         if is_scalar_descriptor_type(t):
             return _descriptor_element_type(t) or t
+        # A SUBSCRIPTED member (``o%arr(i)``) denotes the part the subscripts
+        # select, not the whole member: one scalar subscript reduces one
+        # dimension (F2018 9.5.3.1), exactly as it does for a plain array
+        # reference.  Answering the DECLARED member type kept the rank, so an
+        # element read compared as an ARRAY — no operator specific could match
+        # it (``prt_src.name(1) != "foo"``: ``varying_string[1]`` against a
+        # ``type(varying_string)`` dummy, measured on
+        # gap_dg_allocate_with_source_24).
+        if isinstance(t, CppArrayType) and expr.indices:
+            dims = len(t.extents or [])
+            for _i in expr.indices:
+                if isinstance(_i, (list, tuple)):
+                    continue                       # a triplet keeps its rank
+                if isinstance(self._resolve(_i), CppArrayType):
+                    continue                       # a vector subscript keeps it
+                dims -= 1
+            elem: Any = t
+            while isinstance(elem, CppArrayType):
+                elem = elem.element_type
+            if dims <= 0:
+                return elem
+            return CppArrayType(element_type=elem,
+                                extents=["1"] * dims,
+                                lower_bounds=["1"] * dims)
         return t
 
     def _member_type(self, expr: HirMemberAccess,

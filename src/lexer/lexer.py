@@ -1069,11 +1069,16 @@ class FortranLexer:
         # of a ``//`` concatenation: ``(//)`` is ``(`` ``//`` ``)``, the
         # spelling of a defined-operator generic spec
         # (``INTERFACE OPERATOR(//)``, ``PUBLIC :: OPERATOR(//)``) and of a
-        # concatenation parenthesised as ``(//)``.  An array constructor can
-        # never begin with ``/`` — there is no unary divide — so a ``/``
-        # immediately after ``(/`` proves this is not one.
+        # concatenation parenthesised as ``(//)``.  The same holds for
+        # ``(/=)``, the generic spec of the defined operator ``/=``
+        # (``INTERFACE OPERATOR(/=)``): swallowing the ``/`` there emitted
+        # ``(/`` ``=`` and named the generic ``operator``, so the operator
+        # was never resolved.  An array constructor can never begin with
+        # ``/`` — there is no unary divide — so a ``/`` immediately after
+        # ``(/`` proves this is not one.
         if c == "(" and i + 1 < len(text) and text[i + 1] == "/" \
-                and not (i + 2 < len(text) and text[i + 2] == "/"):
+                and not (i + 2 < len(text)
+                         and text[i + 2] in "//="):
             self.tokens.append(Token(TokenKind.DELIMITER, "(/", line, col, self.source_file))
             return i + 2
         # Array constructor end: /)

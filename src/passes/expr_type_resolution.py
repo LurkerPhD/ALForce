@@ -1399,6 +1399,24 @@ class ExprTypeResolutionPass(Pass):
                     return CppArrayType(element_type=_elem_t,
                                         extents=["1"] * _rk,
                                         lower_bounds=["1"] * _rk)
+                # The base of THIS substring is what the subscripts select.
+                # A DESIGNATOR target makes it the component, not a variable
+                # of that spelling: ``x(1)%c(1:8)`` slices the member of one
+                # element, and asking the symbol table for a variable named
+                # ``c`` answered None — the reference stayed untyped and the
+                # H008 gate rejected the unit (measured:
+                # gap_derived_char_substr_assign's
+                # ``BAR_SHAPE(1)%COL_1(1:8)``).  A plain array element
+                # (``v(i)(1:n)``) has no member to find, so the name's
+                # element type stays the answer for it.
+                _mem_t = (self._part_ref_member_type(expr)
+                          if expr.target is not None and expr.name else None)
+                if _mem_t is not None:
+                    if isinstance(_mem_t, CppStringType) \
+                            and (_literal_int(expr.start) is None
+                                 or _literal_int(expr.end) is None):
+                        return CppStringType(length=0)
+                    return _mem_t
                 return self._array_element_type(expr.name)
             # ``s(lo:hi)`` on a scalar CHARACTER is a substring whose LENGTH
             # is ``hi-lo+1`` (F2018 9.4.2) — a run-time value whenever a

@@ -360,6 +360,14 @@ public:
     // here, defined after ``fstring_view`` (which is completed later).
     fstring(const fstring_view& v);
 
+    // A SECTION of another CHARACTER (``x(2)(99:1)``) as a VALUE — the
+    // constructor whose absence made ``fstring<N> y = <section>`` unbuildable
+    // (see the definition below, after ``substr_proxy``).
+    template<typename S>
+    fstring(const substr_proxy<S>& p);
+    template<typename S>
+    fstring& operator=(const substr_proxy<S>& p);
+
     // Construct from a differently-sized fstring: Fortran's CHARACTER
     // assignment rule — pad with blanks or truncate (F2018 10.2.1.3).
     // This is what a CHARACTER array constructor's stated type-spec applies
@@ -765,6 +773,37 @@ private:
     // one backing byte (never read — size()/len() still report 0).
     char data_[N ? N : 1];
 };
+
+// ── A SECTION as a fixed-length CHARACTER VALUE ──────────────────
+// ``character(99) :: y = x(2)(99:1)``: Fortran's section is a CHARACTER
+// value of its own length (F2018 9.4.2), so assigning one pads/truncates
+// into the receiver exactly like any other CHARACTER assignment.  The
+// proxy's own ``operator std::string`` cannot serve as that conversion:
+// ``fstring<N> y = proxy`` would need TWO user-defined conversions (proxy
+// → std::string → fstring<N>), which C++ forbids — the reference had no
+// candidate at all (measured: gap_dg_substr_7's ``y2 = x(2)(99:1)``).
+template<size_t N>
+template<typename S>
+fstring<N>::fstring(const substr_proxy<S>& p) {
+    std::memset(data_, ' ', N);
+    const size_t copy = p.size() < N ? p.size() : N;
+    if (copy && p.data()) std::memcpy(data_, p.data(), copy);
+}
+
+// The same conversion as ASSIGNMENT.  Without it ``str = x(2)(99:1)`` has
+// two equally good candidates — through ``substr_proxy::operator
+// std::string`` into ``operator=(const std::string&)`` and through the
+// constructor above into ``operator=(const fstring<M>&)`` — so the
+// statement was AMBIGUOUS.  An exact-match overload states the conversion
+// once, for both spellings.
+template<size_t N>
+template<typename S>
+fstring<N>& fstring<N>::operator=(const substr_proxy<S>& p) {
+    std::memset(data_, ' ', N);
+    const size_t copy = p.size() < N ? p.size() : N;
+    if (copy && p.data()) std::memcpy(data_, p.data(), copy);
+    return *this;
+}
 
 // The reduction IDENTITY of a CHARACTER element — the answer to the hook
 // ``array_intrinsics_v2.h`` asks through ``reduce_ident_extreme_for``.  A
@@ -3345,6 +3384,20 @@ template<typename R = f2c_i4, typename S, typename T,
          std::enable_if_t<_is_index_operand_v<S> && _is_index_operand_v<T>, int> = 0>
 inline R index(const S& s, const T& sub, bool back = false) {
     return static_cast<R>(_index_n(s, sub, back, 0));
+}
+
+// A SECTION as the HAYSTACK — ``INDEX(chrs(14:), expr)`` (F2018 9.4.2 makes
+// the section a CHARACTER value like any other).  The generic overload above
+// excludes proxies on purpose (a section already binds the named
+// ``index(..., const substr_proxy<S>&)`` overloads as its NEEDLE, and reading
+// the owner through a view there was a stack-use-after-scope).  Here the
+// proxy is the haystack, so it is MATERIALIZED first — one owned
+// ``std::string`` of the window — and the search then runs over that copy.
+// Without this the reference had no candidate at all (measured:
+// gap_dg_substr_5's ``INDEX(chrs(:12), expr)``).
+template<typename R = f2c_i4, typename S, typename T>
+inline R index(const substr_proxy<S>& s, const T& sub, bool back = false) {
+    return index<R>(s.str(), sub, back);
 }
 
 // ── Padded comparison over any CHARACTER value ─────────────────

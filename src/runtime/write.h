@@ -2570,6 +2570,25 @@ struct ParsedFmt {
     // Its reversion repeats the group on the SAME record (F2018 13.4.4),
     // unlike every other group's reversion.
     bool has_unlimited_group = false;
+    // WHERE the colon sits in EACH literal run: one entry per
+    // ``spec_prefixes`` element, holding the byte offset within that run at
+    // which a colon edit descriptor appears, or -1 for a run with none.
+    // ``trailing_colon`` is the same for the run after the last spec.
+    //
+    // ``colon_spec``/``colon_trailing_len`` above record the FIRST colon,
+    // which is all a colon outside a repeated group needs.  A group repeats
+    // its colon once per iteration (``(3(a,:,','))``), and the FIRST of those
+    // is not the one that stops format control: when the I/O list ends after
+    // an item in a LATER iteration it is THAT iteration's colon that
+    // terminates it, so the run following it belongs to no record.  Measured
+    // with two items under ``(3(a,:,','))``: the run after the second
+    // iteration's colon was emitted and the record read "X,Y," where gfortran
+    // writes "X,Y" (gap_dg_substr_4).
+    //
+    // Appended at the END so every existing positional aggregate
+    // initialization of ParsedFmt keeps its meaning.
+    std::vector<int> spec_prefix_colons;
+    int trailing_colon = -1;
 };
 
 namespace detail {
@@ -2798,6 +2817,9 @@ struct write_builder {
     bool colon_satisfied = false;
     // How much of `trailing` precedes the colon (see ParsedFmt).
     int colon_trailing_len = 0;
+    // Per-run colon offsets (see ParsedFmt's ``spec_prefix_colons``).
+    std::vector<int> spec_prefix_colons;
+    int trailing_colon = -1;
 
     // ── Position edit descriptors (Tn/TLn/TRn) ──
     // T/TL/TR are encoded by fortran_format_to_printf as control markers
@@ -3333,6 +3355,8 @@ struct write_builder {
                 data_spec_start = _cached_fmt->data_spec_start;
                 has_repeat_group = _cached_fmt->has_repeat_group;
                 has_unlimited_group = _cached_fmt->has_unlimited_group;
+                spec_prefix_colons = _cached_fmt->spec_prefix_colons;
+                trailing_colon = _cached_fmt->trailing_colon;
             } else {
             pf_full = fortran_format_to_printf(fmt, &has_unlimited_group);
             while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
@@ -3340,6 +3364,10 @@ struct write_builder {
             // Extract format specifiers (both printf %-specs and custom markers)
             has_repeat_group = false;
             std::string current_prefix;
+            // Where a colon sits in the run `current_prefix` is building (-1:
+            // none), carried into `spec_prefix_colons` with the run itself so
+            // EVERY iteration of a repeated group keeps its own colon.
+            int current_prefix_colon = -1;
             const char* s = pf_full.c_str();
             // First collect any prefix before first % or special markers
             while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x05' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
@@ -3355,8 +3383,10 @@ struct write_builder {
                         while (*s && !isalpha((unsigned char)*s)) s++;
                         if (*s) s++;
                         spec_prefixes.push_back(current_prefix);
+                        spec_prefix_colons.push_back(current_prefix_colon);
                         specs.push_back(std::string(start, s - start));
                         current_prefix.clear();
+                        current_prefix_colon = -1;
                         nspec++;
                     }
             } else if (static_cast<unsigned char>(*s) == 0x01) {
@@ -3374,8 +3404,10 @@ struct write_builder {
                         while (*s && *s >= '0' && *s <= '9') s++;
                     }
                     spec_prefixes.push_back(current_prefix);
+                    spec_prefix_colons.push_back(current_prefix_colon);
                     specs.push_back(std::string("\x01") + spec_type + std::string(start, s - start));
                     current_prefix.clear();
+                    current_prefix_colon = -1;
                     nspec++;
                 } else if (*s == '\x02') {
                     // Group start marker: top-level group with repeat>1.
@@ -3427,12 +3459,17 @@ struct write_builder {
                 } else if (*s == '\x05') {
                     // Colon marker: record the spec index where colon appears
                     // (the colon is just before spec `nspec`) and how much of
-                    // the trailing run precedes it.
+                    // the trailing run precedes it.  `current_prefix_colon`
+                    // carries the position into the run this marker starts,
+                    // so a repeated group's colon is recorded for EVERY
+                    // iteration, not only the first (see ParsedFmt).
                     s++;
                     if (colon_spec < 0) {
                         colon_spec = nspec;
                         colon_trailing_len = (int)current_prefix.size();
                     }
+                    if (current_prefix_colon < 0)
+                        current_prefix_colon = (int)current_prefix.size();
                     while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x05' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
                 } else {
                     current_prefix += *s;
@@ -3440,6 +3477,7 @@ struct write_builder {
                 }
             }
             trailing = current_prefix;
+            trailing_colon = current_prefix_colon;
             // Determine first data spec for wrap-around using group boundaries.
             // group_break_spec tracks the LAST group with repeat>1.
             // data_spec_start = group start spec index for reversion.
@@ -3466,7 +3504,8 @@ struct write_builder {
                 pf_full, specs, spec_prefixes, trailing, _outer_prefix,
                 iter_trailing, nspec, group_break_spec, group_size,
                 group_start_spec, colon_spec, data_spec_start, has_repeat_group,
-                colon_trailing_len, has_unlimited_group});
+                colon_trailing_len, has_unlimited_group,
+                spec_prefix_colons, trailing_colon});
             }
         }
 
@@ -4695,12 +4734,20 @@ struct write_builder {
                 }
             } else if (fmt_parsed && item_index < nspec) {
                 // Fewer values than format specifiers.
-                // Colon check: if we consumed up to the colon but no items
-                // arrived to satisfy it (colon_satisfied=false), the colon
-                // stops format processing — skip remaining prefix/trailing.
-                if (colon_spec >= 0 && !colon_satisfied && item_index == colon_spec) {
-                    // Colon triggered: no more items after colon → stop.
-                    // Do NOT output any remaining prefixes or trailing text.
+                // Colon check: the run at this spec may BEGIN with a colon
+                // edit descriptor (`spec_prefix_colons[item_index]`), in which
+                // case the I/O list is exhausted exactly there and format
+                // control terminates: what precedes the colon in the run is
+                // part of the record, what follows is not (F2018 13.8.1.4).
+                // This per-run answer is what makes a REPEATED group's colon
+                // work for every iteration — the single `colon_spec` records
+                // only the first one (gap_dg_substr_4).
+                const auto& _pref3 = _prefixes();
+                const int _pcolon = item_index < (int)spec_prefix_colons.size()
+                    ? spec_prefix_colons[item_index] : -1;
+                if (_pcolon >= 0) {
+                    if (_pcolon > 0)
+                        _emit_fmt_text(fp, _pref3[item_index].substr(0, (size_t)_pcolon).c_str());
                 } else {
                     // Output any remaining spec's prefix since Fortran always
                     // outputs string literals that precede an unfilled data
@@ -4715,7 +4762,6 @@ struct write_builder {
                     // Additionally, skip the prefix if it matches iter_trailing
                     // (literal text that will be output separately), to avoid
                     // duplicating it in the destructor.
-                    const auto& _pref3 = _prefixes();
                     bool _at_group_boundary = (group_size == 0) ||
                         ((item_index - data_spec_start) % group_size == 0);
                     if (_at_group_boundary && !_pref3[item_index].empty()) {
@@ -4744,8 +4790,12 @@ struct write_builder {
                 // consuming the spec after the colon — measured,
                 // `write(*,'("A",2(I0,","),:,"B")') 7, 8` printed a trailing
                 // "B" where gfortran stops at the colon (and the group's own
-                // literal, which precedes it, must survive).
-                if (colon_spec >= 0 && !colon_satisfied)
+                // literal, which precedes it, must survive).  `trailing_colon`
+                // is the colon in THIS run, so a repeated group's last
+                // iteration terminates here too.
+                if (trailing_colon >= 0)
+                    _emit_fmt_text(fp, trailing.substr(0, (size_t)trailing_colon).c_str());
+                else if (colon_spec >= 0 && !colon_satisfied)
                     _emit_fmt_text(fp, trailing.substr(0, (size_t)colon_trailing_len).c_str());
                 else
                     _emit_fmt_text(fp, trailing.c_str());
@@ -5445,6 +5495,14 @@ struct sprintf_builder {
     // prefix (e.g. "(" in "(%2s") would defeat and fall back to a
     // NUL-terminated %s read of a non-NUL-terminated fstring.
     std::vector<std::string> spec_prefixes;
+    // Per-run colon offsets and the trailing run's own — see ParsedFmt's
+    // ``spec_prefix_colons``: a repeated group repeats its colon, so the
+    // FIRST colon is not the one that terminates a later iteration.
+    std::vector<int> spec_prefix_colons;
+    int trailing_colon = -1;
+    const std::vector<int>& _prefix_colons() const {
+        return _cached_fmt ? _cached_fmt->spec_prefix_colons : spec_prefix_colons;
+    }
     // Format-cache hit: reference the immutable cache entry instead of
     // deep-copying the spec vectors per sprintf call (see write_builder).
     const ParsedFmt* _cached_fmt = nullptr;
@@ -5602,16 +5660,19 @@ struct sprintf_builder {
             trailing = _cached_fmt->trailing;
             colon_spec = _cached_fmt->colon_spec;
             colon_trailing_len = _cached_fmt->colon_trailing_len;
+            trailing_colon = _cached_fmt->trailing_colon;
             return;
         }
         ParsedFmt _pf;
         if (fmt_parse_cache_try_get(_mode, fmt, _pf)) {
             specs = std::move(_pf.specs);
             spec_prefixes = std::move(_pf.spec_prefixes);
+            spec_prefix_colons = std::move(_pf.spec_prefix_colons);
             nspec = _pf.nspec;
             trailing = std::move(_pf.trailing);
             colon_spec = _pf.colon_spec;
             colon_trailing_len = _pf.colon_trailing_len;
+            trailing_colon = _pf.trailing_colon;
             return;
         }
         std::string pf = fortran_format_to_printf(fmt);
@@ -5646,6 +5707,10 @@ struct sprintf_builder {
         const char* s = pf.c_str();
         // First, collect any literal prefix before the first specifier
         std::string prefix;
+        // Where a colon sits in this run (-1: none) — see ParsedFmt's
+        // ``spec_prefix_colons``: a repeated group repeats its colon, so
+        // every iteration needs its own answer.
+        int prefix_colon = -1;
         while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && static_cast<unsigned char>(*s) != 0x05) { prefix += *s; s++; }
         while (*s) {
             if (static_cast<unsigned char>(*s) == 0x05) {
@@ -5659,6 +5724,7 @@ struct sprintf_builder {
                     colon_spec = nspec;
                     colon_trailing_len = (int)prefix.size();
                 }
+                if (prefix_colon < 0) prefix_colon = (int)prefix.size();
                 while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && static_cast<unsigned char>(*s) != 0x05) { prefix += *s; s++; }
             } else if (*s == '%') {
                 if (*(s + 1) == '%') {
@@ -5676,9 +5742,11 @@ struct sprintf_builder {
                     // Keep the literal prefix separate from the spec so the
                     // spec stays a pure printf conversion (see member docs).
                     spec_prefixes.push_back(prefix);
+                    spec_prefix_colons.push_back(prefix_colon);
                     specs.push_back(std::string(start, s - start));
                     nspec++;
                     prefix.clear();
+                    prefix_colon = -1;
                     // Collect any literal text after this spec
                     while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && static_cast<unsigned char>(*s) != 0x05) { prefix += *s; s++; }
                 }
@@ -5699,9 +5767,11 @@ struct sprintf_builder {
                 // (the marker keeps its \x01 prefix so operator,() can
                 // dispatch it to the marker path)
                 spec_prefixes.push_back(prefix);
+                spec_prefix_colons.push_back(prefix_colon);
                 specs.push_back(std::string(start, s - start));
                 nspec++;
                 prefix.clear();
+                prefix_colon = -1;
                 // Collect any literal text after this spec
                 while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && static_cast<unsigned char>(*s) != 0x05) { prefix += *s; s++; }
             } else {
@@ -5714,9 +5784,11 @@ struct sprintf_builder {
         // It is attached to the record end (destructor) rather than to the
         // last spec so the spec itself stays a pure printf conversion.
         trailing = prefix;
+        trailing_colon = prefix_colon;
         fmt_parse_cache_store(_mode, fmt, ParsedFmt{
             pf, specs, spec_prefixes, trailing, "", "", nspec,
-            -1, 0, -1, colon_spec, 0, false, colon_trailing_len});
+            -1, 0, -1, colon_spec, 0, false, colon_trailing_len, false,
+            spec_prefix_colons, trailing_colon});
     }
 
     // ── Format a single value (consumes one specifier) ──
@@ -6334,7 +6406,18 @@ struct sprintf_builder {
                 // follow the last value ('(3(2x,i4/)/3(3x,i6/))' with three
                 // items leaves empty records after them).
                 if (spec_idx < (int)_pref_fin.size() && !_pref_fin[spec_idx].empty()) {
-                    if (colon_spec >= 0 && !colon_satisfied && spec_idx >= colon_spec)
+                    // The run at this spec may BEGIN with a colon edit
+                    // descriptor: the I/O list is exhausted exactly there, so
+                    // only what precedes the colon belongs to the record
+                    // (F2018 13.8.1.4).  Per-run, so a REPEATED group's colon
+                    // terminates every iteration, not only the first
+                    // (gap_dg_substr_4).
+                    const auto& _pcols = _prefix_colons();
+                    const int _pcol = spec_idx < (int)_pcols.size()
+                        ? _pcols[spec_idx] : -1;
+                    if (_pcol >= 0)
+                        _emit_sf_text(_pref_fin[spec_idx].substr(0, (size_t)_pcol).c_str());
+                    else if (colon_spec >= 0 && !colon_satisfied && spec_idx >= colon_spec)
                         _emit_sf_text(_pref_fin[spec_idx].substr(0, (size_t)colon_trailing_len).c_str());
                     else
                         _emit_sf_text(_pref_fin[spec_idx].c_str());
@@ -6345,7 +6428,9 @@ struct sprintf_builder {
                 // the trailing run that precedes it belongs to the record.  Text
                 // between the colon and the next spec is that spec's prefix and is
                 // already absent whenever the spec was never reached.
-                if (colon_spec >= 0 && !colon_satisfied)
+                if (trailing_colon >= 0)
+                    _emit_sf_text(trailing.substr(0, (size_t)trailing_colon).c_str());
+                else if (colon_spec >= 0 && !colon_satisfied)
                     _emit_sf_text(trailing.substr(0, (size_t)colon_trailing_len).c_str());
                 else
                     _emit_sf_text(trailing.c_str());

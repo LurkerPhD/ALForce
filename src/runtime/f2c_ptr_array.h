@@ -392,7 +392,15 @@ struct ptr_array {
 
     // Element write into the CURRENT association (the value form; defined in
     // array_v2.h, where ``arr`` is complete).
-    void assign_elements(const arr<T, 1>& a);
+    //
+    // The VALUE's element type is a template parameter, not ``T``: intrinsic
+    // assignment CONVERTS element by element (F2018 10.2.1.3), so
+    // ``real, pointer :: p(:); p = (/1,2,3,4,5/)`` — an INTEGER constructor —
+    // is legal Fortran and must write ``f2c_r4`` elements.  Fixing the
+    // parameter at ``T`` made every such assignment a build failure
+    // (measured: f90_pointer_allocate's ``p = (/1,2,3,4,5/)``).
+    template<typename U>
+    void assign_elements(const arr<U, 1>& a);
 
     // Alias to [first, last) — non-owning view
     void assign(T* first, T* last) {

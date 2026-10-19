@@ -5445,7 +5445,8 @@ inline void ptr_array<T>::assign_elements(const ptr_array& v) {
 // new storage, which is Fortran's conformability requirement failing visibly
 // instead of writing out of bounds.
 template<typename T>
-inline void ptr_array<T>::assign_elements(const arr<T, 1>& a) {
+template<typename U>
+inline void ptr_array<T>::assign_elements(const arr<U, 1>& a) {
     const int n = a.capacity();
     const bool _can_write_in_place =
         data_ != nullptr && (owns_ || static_cast<int>(size_) == n);

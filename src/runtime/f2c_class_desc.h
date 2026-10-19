@@ -1059,4 +1059,26 @@ inline R size(const poly_array<N>& a, int dim = 0) {
                    : static_cast<R>(a.capacity());
 }
 
+// SIZEOF() / STORAGE_SIZE() of a polymorphic entity — F2018 16.9.189 /
+// 16.9.191.  The answer is the DYNAMIC value's storage, which is what the
+// descriptor's own tag records: a CHARACTER value's is its length, anything
+// else one element of the tagged type.  The generic ``size_of`` is
+// ``sizeof(T)`` of the C++ object, and for a ``poly`` that object is the
+// DESCRIPTOR (four words), not the value it designates — measured:
+// gap_dg_pr78092's ``sizeof(arg1(1,1))`` on a ``class(*), intent(in)``
+// array answered the descriptor's size instead of the INTEGER element's 4.
+inline size_t size_of(const poly& p) {
+    if (p.type == nullptr) return 0;
+    return p.type->category == poly_character ? p.len : p.type->size;
+}
+
+inline f2c_i8 storage_size(const poly& p) {
+    return static_cast<f2c_i8>(size_of(p)) * 8;
+}
+
+template<int N>
+inline size_t size_of(const poly_array<N>& a) {
+    return a.bytes();
+}
+
 } // namespace f2c

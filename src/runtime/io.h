@@ -1034,6 +1034,10 @@ struct list_repeat {
     long remaining = 0;     // items still owed from this repeat
     bool is_null = false;   // ``r*`` — those items are nulls, not values
     std::string value;      // the text of ``c`` (empty when is_null)
+    // A ``/`` ended the value list (F2018 13.10.3.2): every remaining item of
+    // THIS statement is a null, and nothing further is read — the record's
+    // tail is discarded by ~read_builder.
+    bool ended = false;
 };
 
 // Split ``tok`` into (count, value-text) when it carries an ``r*c``/``r*``
@@ -1169,6 +1173,7 @@ inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
 // its target unchanged.
 inline bool next_list_value(FILE* fp, list_repeat& rep, char* tok,
                             size_t cap, bool& is_null) {
+    if (rep.ended) { is_null = true; tok[0] = '\0'; return true; }
     if (rep.remaining > 0) {
         --rep.remaining;
         is_null = rep.is_null;
@@ -1177,6 +1182,16 @@ inline bool next_list_value(FILE* fp, list_repeat& rep, char* tok,
         return true;
     }
     if (!read_list_token(fp, tok, cap)) return false;
+    // A ``/`` TERMINATES the value list (F2018 13.10.3.2): it is not a
+    // value, and every item still owing takes no value.  Reading it as a
+    // value consumed one item and let the next item run into the FOLLOWING
+    // record (measured: gap_dg_read_repeat's " 2*1  3*2 /" fed 12 to the
+    // last element instead of leaving it alone).
+    {
+        const char* q = tok;
+        while (*q == ' ' || *q == '\t') ++q;
+        if (*q == '/') { rep.ended = true; is_null = true; return true; }
+    }
     // An EMPTY token is a NULL value — the `c,,c` spelling (a separator with
     // nothing between, F2018 13.10.3.2) or a comment.  It leaves its item
     // UNCHANGED, which is a successful read of "no value", not an error.

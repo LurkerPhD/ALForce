@@ -250,6 +250,29 @@ class FortranASTToHIRPass(Pass):
                 return [f"{name}({', '.join(idx_strs)})"]
             return [name]
 
+        # A CHARACTER SUBSTRING of an element (``DATA (a(i)(k:k),i=1,2)``):
+        # the designator is an element with a character window, and both
+        # halves are decided by the enclosing implied-DO's binding.  Dropping
+        # it fell through to ``return []``, which is SILENT — the whole DATA
+        # list then paired nothing and the array kept zeros (measured:
+        # gap_dg_data_char_3, ``data ((a(I)(k:k),I=1,2),k=1,2)``).
+        if tt == "SubstringRef":
+            expanded = FortranASTToHIRPass._expand_implied_do_target(
+                t.get("target", {}), bound_vars, param_values)
+            _lo_raw, _hi_raw = t.get("start"), t.get("end")
+            if not expanded or not isinstance(_lo_raw, dict) \
+                    or not isinstance(_hi_raw, dict):
+                return []
+            _lo_s = FortranASTToHIRPass._implied_do_call_arg_str(
+                _lo_raw, bound_vars)
+            _hi_s = FortranASTToHIRPass._implied_do_call_arg_str(
+                _hi_raw, bound_vars)
+            if not _lo_s or not _hi_s or "?" in (_lo_s, _hi_s):
+                return []
+            return [f"{e}({_lo_s}:{_hi_s})" for e in expanded]
+
+        # An ARRAY element target carries its OWN subscript list, and the
+
         # An ARRAY element target carries its OWN subscript list, and the
         # bound variables must be substituted INTO it — not replaced by it.
         # `DATA ( MM( 1, J ), J = 1, 4 )` is `MM(1,1) MM(1,2) MM(1,3) MM(1,4)`,

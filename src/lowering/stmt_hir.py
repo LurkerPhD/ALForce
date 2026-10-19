@@ -7425,6 +7425,31 @@ def _lower_data_scalar(pair: Any, ctx: LowerContext, target_base: str,
     # contained ``real4_real4`` emitted ``a_ = 1.0f`` for ``a(1) = 1.0``).
     if '(' in pair.target:
         from src.cpp_ir.expressions import CppFunctionCall as _CppFC
+        # ``name(i)(lo:hi)`` — an ELEMENT with a CHARACTER substring, the
+        # shape a DATA implied-DO over ``a(i)(k:k)`` expands to.  The window
+        # belongs to the element, so it is spelled the way every other
+        # substring target is: ``a(i)({lo, hi})``.  Taking the text between
+        # the FIRST and the LAST parenthesis (the element form below) would
+        # have produced ``a(1)(1:1)`` — not C++ at all.
+        _last_open = pair.target.rfind('(')
+        _first_open = pair.target.find('(')
+        if _last_open > _first_open:
+            _win = pair.target[_last_open + 1:pair.target.rfind(')')]
+            if ':' in _win:
+                _lo_w, _hi_w = (s.strip() for s in _win.split(':', 1))
+                _idx = pair.target[_first_open + 1:_last_open - 1]
+                _idx_strs = [s.strip() for s in _idx.split(',')]
+                from src.cpp_ir.expressions import CppSubstringRef as _CppSub
+                _full = pair.target[pair.target.index('(') + 1:
+                                    pair.target.rfind(')')]
+                left_expr: CppExpression = _CppSub(
+                    name=target_base,
+                    indices=[CppLiteral(value=s, lit_type="INTEGER")
+                             for s in _idx_strs],
+                    lo=CppLiteral(value=_lo_w, lit_type="INTEGER"),
+                    hi=CppLiteral(value=_hi_w, lit_type="INTEGER"))
+                return [CppExprStmt(expr_obj=CppBinaryOp(
+                    left=left_expr, op=" = ", right=val_expr))]
         inner = pair.target[pair.target.index('(') + 1:
                             pair.target.rindex(')')]
         idx_strs = [s.strip() for s in inner.split(',')]
@@ -7432,7 +7457,7 @@ def _lower_data_scalar(pair: Any, ctx: LowerContext, target_base: str,
         # through the common expression list type.
         idx_exprs: List[CppExpression] = [
             CppLiteral(value=s, lit_type="INTEGER") for s in idx_strs]
-        left_expr: CppExpression = _CppFC(name=target_name, args=idx_exprs)
+        left_expr = _CppFC(name=target_name, args=idx_exprs)
     else:
         left_expr = CppVariableRef(name=target_name)
     return [CppExprStmt(expr_obj=CppBinaryOp(

@@ -1739,25 +1739,36 @@ def _lower_external_array_slice_assign(
         # ALLOCATABLE/POINTER (deferred-shape) array: the symbol is a native
         # Fortran descriptor (f2c::fortran_array) whose extents / lower
         # bounds exist only at runtime.  Its section write lowers to the
-        # descriptor's own .slice() — the mangled base plus runtime
-        # full-range markers ({0, 0} / {lo, 0} / {0, hi}: 0 → runtime
-        # lbound/ubound) — the exact mirror of the explicit-shape raw-storage
-        # path above (same external_module_var_info authority).
+        # descriptor's own .slice() — the mangled base plus the ELIDED-bound
+        # sentinel — the exact mirror of the explicit-shape raw-storage path
+        # above (same external_module_var_info authority).
+        #
+        # The sentinel is ``f2c::sec_elided`` and NOT 0: the descriptor's
+        # slice resolves an elided bound against its own lbound/ubound, while
+        # 0 is an ordinary subscript.  Spelling the open bound as 0 made
+        # ``out_arr(gp, :) = normal`` a ONE-ELEMENT section at subscript 0 —
+        # one element written before the buffer and nothing else, which the
+        # program then printed as an untouched array (measured:
+        # gap_module_row_slice_assign_1d's ``NORMAL = GRID_SNORM(BGRID(GP),:);
+        # OUT_ARR(GP,:) = NORMAL``).
+        #
         # The bound markers are an ``HirSubstringRef`` property (see the
         # flat-storage branch below for why an HirArrayRef target is never
         # the open-bound case).
+        from src.abi.names import sec_elided_name as _sen3
+        _elided = _sen3()
         t_start = tgt.start if isinstance(tgt, HirSubstringRef) else None
         t_end = tgt.end if isinstance(tgt, HirSubstringRef) else None
         if len(extents) >= 2 and t_start is not None and t_end is None:
             # a(i, :) — dim-0 fixed at the scalar, remaining dims full range
-            los = [lo_s] + ["0"] * (len(extents) - 1)
-            his = [lo_s] + ["0"] * (len(extents) - 1)
+            los = [lo_s] + [_elided] * (len(extents) - 1)
+            his = [lo_s] + [_elided] * (len(extents) - 1)
         elif t_start is None and t_end is None:
-            los, his = ["0"], ["0"]        # a(:)
+            los, his = [_elided], [_elided]        # a(:)
         elif t_start is not None and t_end is None:
-            los, his = [lo_s], ["0"]       # a(lo:)
+            los, his = [lo_s], [_elided]       # a(lo:)
         elif t_start is None:
-            los, his = ["0"], [hi_s]       # a(:hi)
+            los, his = [_elided], [hi_s]       # a(:hi)
         else:
             los, his = [lo_s], [hi_s]      # a(lo:hi)
         slice_args = [CppSliceRange(lo=lv, hi=hv, step=step_s)
@@ -2034,10 +2045,12 @@ def _lower_descriptor_array_slice_assign(
     array).  A full-range section (``me(:,:) = v``) is exactly Fortran's
     whole-array assignment → the descriptor's own contiguous ``.fill(v)``
     (mirror of ``_lower_module_array_whole_assign``); any other section
-    → ``.slice({l, h}, ...) = v`` with 0-bound markers (0 → runtime
-    lbound/ubound), the exact mirror of the read path ``_lower_array_slice``
-    and the substring path ``_lower_external_array_slice_assign``.
+    → ``.slice({l, h}, ...) = v`` with the ELIDED-bound sentinel, the exact
+    mirror of the read path ``_lower_array_slice`` and the substring path
+    ``_lower_external_array_slice_assign``.
     """
+    from src.abi.names import sec_elided_name as _sen4
+    _elided = _sen4()
     val = lower_expr(stmt.value, ctx)
     if val is None:
         return None
@@ -2047,16 +2060,16 @@ def _lower_descriptor_array_slice_assign(
     all_full = True
     for idx in tgt.indices:
         if isinstance(idx, (list, tuple)):
-            lo_s, hi_s = "0", "0"
+            lo_s, hi_s = _elided, _elided
             step_is_unity = True
             st_expr = None
             if idx and idx[0] is not None:
                 lo = lower_expr(idx[0], ctx)
-                lo_s = lo.render() if lo else "0"
+                lo_s = lo.render() if lo else _elided
                 all_full = False
             if len(idx) > 1 and idx[1] is not None:
                 hi = lower_expr(idx[1], ctx)
-                hi_s = hi.render() if hi else "0"
+                hi_s = hi.render() if hi else _elided
                 all_full = False
             if len(idx) > 2 and idx[2] is not None:
                 st_expr = lower_expr(idx[2], ctx)

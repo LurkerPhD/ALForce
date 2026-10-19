@@ -5533,6 +5533,16 @@ struct sprintf_builder {
     // well as for the one the item stream reports.
     bool* err_flag = nullptr;
     sprintf_builder& err_condition(bool& flag) { err_flag = &flag; return *this; }
+    // The ARRAY internal file's record did not fit its element: report the
+    // END-OF-RECORD condition through the same pair of facts a scalar
+    // internal WRITE uses (``internal_write_iostat``), because it IS the same
+    // condition — the element is that record's whole extent.  Called by the
+    // array builder after distributing the stream, once the text is known.
+    void report_record_overflow() {
+        if (!iostat_ptr.is_bound() && !err_flag) return;
+        internal_write_iostat(iostat_ptr, 1, 0);
+        if (internal_overflow_is_error && err_flag) *err_flag = true;
+    }
     // ``finish()`` runs at most once (destructor and an explicit caller).
     bool _finished = false;
     // Keep the record-break characters a format ENDS with.  An ARRAY
@@ -6550,10 +6560,18 @@ struct sprintf_sink {
 // element's unwritten trailing part is blank-filled, the same padding a
 // whole-variable internal WRITE applies.  Shared by the formatted and the
 // list-directed array builders so the two cannot disagree.
+//
+// Returns TRUE when some record did not fit — the same END-OF-RECORD
+// condition a scalar internal WRITE reports through
+// ``internal_write_iostat`` (an element is that record's whole extent).  The
+// caller reports it; truncation alone leaves the statement looking clean,
+// which is what `ierr` observed: gap_dg_arrayio_3 writes a format whose
+// record is wider than its 12-character element and gfortran answers -2.
 template<typename Target>
-inline void _sprintf_array_distribute(Target& target, const char* p, size_t n) {
+inline bool _sprintf_array_distribute(Target& target, const char* p, size_t n) {
     const int nrec = static_cast<int>(target.size());
     int rec = 0;
+    bool overflow = false;
     size_t start = 0;
     for (size_t i = 0; i <= n; ++i) {
         if (i < n && p[i] != '\n') continue;
@@ -6562,11 +6580,12 @@ inline void _sprintf_array_distribute(Target& target, const char* p, size_t n) {
         const size_t cap = el.capacity();
         std::memset(el.data(), ' ', cap);
         size_t len = i - start;
-        if (len > cap) len = cap;
+        if (len > cap) { len = cap; overflow = true; }
         if (len) std::memcpy(el.data(), p + start, len);
         ++rec;
         start = i + 1;
     }
+    return overflow;
 }
 
 template<typename Target>
@@ -6611,9 +6630,18 @@ struct sprintf_array_builder {
     // cannot grow — F2018 12.6.2.2), and records past the last element are
     // discarded.  An element's unwritten trailing part is blank-filled, the
     // same padding a whole-variable internal WRITE applies.
+    //
+    // A truncated record is the END-OF-RECORD condition a scalar internal
+    // WRITE reports through ``internal_write_iostat``: the element is that
+    // record's whole extent, so a record wider than it did not fit.  It is
+    // reported AFTER the inner builder's own finish() (which answers 0 when
+    // the 4096-byte collection buffer held the whole stream), so the IOSTAT
+    // a statement observes is the one its TARGET implies — measured on
+    // gap_dg_arrayio_3, where gfortran answers -2.
     ~sprintf_array_builder() {
         _b.finish();
-        _sprintf_array_distribute(target, _b.text(), _b.text_size());
+        if (_sprintf_array_distribute(target, _b.text(), _b.text_size()))
+            _b.report_record_overflow();
     }
 };
 
@@ -6670,6 +6698,15 @@ struct sprintf_list_builder {
     sprintf_list_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
 
     sprintf_list_builder& err_condition(bool& flag) { err_flag = &flag; return *this; }
+
+    // The ARRAY internal file's record did not fit its element — the same
+    // END-OF-RECORD condition a scalar internal WRITE reports, through the
+    // same pair (see ``sprintf_builder::report_record_overflow``).
+    void report_record_overflow() {
+        if (!iostat_ptr.is_bound() && !err_flag) return;
+        internal_write_iostat(iostat_ptr, 1, 0);
+        if (internal_overflow_is_error && err_flag) *err_flag = true;
+    }
 
     sprintf_list_builder(const sprintf_list_builder&) = delete;
     sprintf_list_builder& operator=(const sprintf_list_builder&) = delete;
@@ -6929,7 +6966,8 @@ struct sprintf_array_list_builder {
 
     ~sprintf_array_list_builder() {
         _b.finish();
-        _sprintf_array_distribute(target, _sink.buf, std::strlen(_sink.buf));
+        if (_sprintf_array_distribute(target, _sink.buf, std::strlen(_sink.buf)))
+            _b.report_record_overflow();
     }
 };
 

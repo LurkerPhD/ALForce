@@ -216,6 +216,11 @@ class CppArrayType(CppType):
     is_c_array: bool = False  # raw C array syntax `T name[N]` (byte buffers, no runtime wrapper)
     is_assumed_size: bool = False
     is_assumed_shape: bool = False  # True → Fortran assumed-shape (:), extent unknown
+    # True → this array IS a Cray pointee: its storage lives at the address
+    # held in a separate pointer variable (``POINTER (p, x)``), so the
+    # declaration is a non-owning container the fixup binds with ``set_ptr``,
+    # never inline storage.  A DECLARATION property, not a shape one.
+    is_cray_pointee: bool = False
     # Non-empty → declare as a NON-OWNING view over externally-owned storage:
     # `arr<T> name((T*)::BASE, {extents})`.  BASE is the ABI symbol name
     # (e.g. "bigblk_" — the COMMON block base; the emitter adds the `::`

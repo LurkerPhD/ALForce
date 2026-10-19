@@ -481,7 +481,15 @@ class DeclResolutionPass(Pass):
         # ── Cray pointee view type ──
         # Only wrap pointees with actual array dimensions as CppArrayType.
         # Scalar pointees (pointer(p,a) without dimensions) keep their original type.
-        for vname, sym in gs.items():
+        #
+        # EVERY scope, not the merged ``gs.items()`` view: the pointee is
+        # annotated per scope (``CrayPointerResolverPass`` keys its walk that
+        # way), and the merged view answers with whichever scope merged last —
+        # often a USE-imported or implicitly-typed copy that carries no
+        # annotation, so the DECLARATION kept its inline-storage form while
+        # the fixup bound it with ``set_ptr`` (measured: gap_dg_cray_pointers_5).
+        # Same per-scope convention as ``_wrap_f90_pointer_types`` below.
+        for _unit, vname, sym in gs.items_each_scope():
             if sym.is_cray_pointee and sym.cray_pointer_name:
                 # Check if pointee has real array dimensions (not placeholder "0")
                 has_real_dims = False
@@ -528,7 +536,8 @@ class DeclResolutionPass(Pass):
                             extents.append("0")
                 else:
                     extents.append("0")
-                sym.cpp_type = CppArrayType(element_type=elem, extents=extents)
+                sym.cpp_type = CppArrayType(element_type=elem, extents=extents,
+                                            is_cray_pointee=True)
 
     def _wrap_f90_pointer_types(self, gs: ScopedSymbolTable,
                                 ctx: PassContext) -> None:

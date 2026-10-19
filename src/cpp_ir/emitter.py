@@ -2187,6 +2187,16 @@ def _emit_header_global_vars(tu: CppTranslationUnit, lines: List[str]) -> None:
         if isinstance(gv_type, CppArrayType) and gv_type.extents and gv.module_name:
             elem = emit_type(gv_type.element_type)
             _lbs = [str(b).strip() for b in (gv_type.lower_bounds or [])]
+            # A CRAY POINTEE is an alias, not storage: the object must stay the
+            # runtime container the ``set_ptr`` fixup binds to the pointer's
+            # address, so neither the inline-storage form nor a raw C array
+            # can carry it (measured: gap_dg_cray_pointers_5 — the Cray
+            # pointer lives in a module, and the raw form left ``set_ptr`` no
+            # member to call).
+            if getattr(gv_type, 'is_cray_pointee', False):
+                lines.append(f"{prefix}{emit_type(gv_type)} "
+                             f"{_global_var_name(gv)};")
+                continue
             # A module explicit-shape array whose extents AND lower bounds are
             # all compile-time integers becomes an inline-storage
             # ``f2c::farrs``.  Its ONLY member is ``T _buf[N]``, so the
@@ -2473,6 +2483,13 @@ def _emit_global_var(gv: CppGlobalVar, lines: List[str]) -> None:
     if (isinstance(gv_type, CppArrayType) and gv_type.extents
             and gv.module_name and not gv_type.is_assumed_shape):
         _lbs_d = [str(b).strip() for b in (gv_type.lower_bounds or [])]
+        # A CRAY POINTEE aliases an address held in the pointer variable, so
+        # the symbol is the runtime container the ``set_ptr`` fixup rebinds —
+        # never inline storage and never a bare flat array.  Same rule as the
+        # header's extern declaration above (measured: gap_dg_cray_pointers_5).
+        if getattr(gv_type, 'is_cray_pointee', False):
+            lines.append(f"{prefix}{emit_type(gv_type)} {_global_var_name(gv)};")
+            return
         # Same choice as the declaration side, and it MUST be the same type
         # or the two translation units disagree about the symbol's type.
         # ``farrs`` keeps the layout byte-identical (its only member is

@@ -917,6 +917,13 @@ def _array_shape_is_compile_time(cpp_type: Any) -> bool:
         return False
     if not cpp_type.extents or getattr(cpp_type, 'is_assumed_shape', False):
         return False
+    # A CRAY POINTEE aliases an address held in a pointer variable; it has no
+    # storage of its own, so an inline buffer would be memory nobody reads.
+    # Its shape is still a compile-time fact — that is what makes the view's
+    # extents fold — but the DECLARATION must stay the non-owning container
+    # the ``set_ptr`` fixup assigns into.
+    if getattr(cpp_type, 'is_cray_pointee', False):
+        return False
     if not all(str(e).strip().isdigit() and int(str(e).strip()) > 0
                for e in cpp_type.extents):
         return False

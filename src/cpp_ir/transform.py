@@ -1222,7 +1222,7 @@ def fixup_malloc_pointer(gs: ScopedSymbolTable, body: list, safe_ptr: str,
     equiv_alias_idx, equiv_primary_name = equiv_pointer_pos(body, safe_ptr)
     target_pos = set_ptr_target_pos(
         body, safe_pointee, insert_pos, pointee_pos,
-        equiv_alias_idx, equiv_primary_name)
+        equiv_alias_idx, equiv_primary_name, safe_ptr)
     if target_pos is not None:
         body.insert(target_pos, set_ptr_stmt)
 
@@ -1261,7 +1261,8 @@ def set_ptr_target_pos(body: list, safe_pointee: str,
                        insert_pos: Optional[int],
                        pointee_pos: Optional[int],
                        equiv_alias_idx: Optional[int],
-                       equiv_primary_name: Optional[str]) -> Optional[int]:
+                       equiv_primary_name: Optional[str],
+                       safe_ptr: str = "") -> Optional[int]:
     """Compute where the set_ptr statement should be inserted."""
     if insert_pos is not None:
         return insert_pos  # right after the malloc/alloc statement
@@ -1277,7 +1278,21 @@ def set_ptr_target_pos(body: list, safe_pointee: str,
                     _last_assign = _j + 1
             return max(target_pos, _last_assign)
         return target_pos
-    return pointee_pos
+    if pointee_pos is None or not safe_ptr:
+        return pointee_pos
+    # An initial binding (no malloc, no EQUIVALENCE anchor) reads the POINTER,
+    # so it must follow the pointer's own declaration as well as the
+    # pointee's.  Anchoring on the pointee alone put the ``set_ptr`` above a
+    # local pointer declared further down — ``set_ptr(... ipt ...)`` where
+    # ``f2c_i8 ipt`` comes three statements later does not compile (measured:
+    # gap_dg_cray_pointers_5, whose Cray pointer is a module pointee aliased
+    # by ``auto& var`` before the pointer's declaration).
+    _ptr_pos = 0
+    for _j in range(len(body)):
+        _s = body[_j]
+        if isinstance(_s, CppVarDecl) and _s.name.lower() == safe_ptr.lower():
+            _ptr_pos = _j + 1
+    return max(pointee_pos, _ptr_pos)
 
 
 # ═══════════════════════════════════════════════════════════════════

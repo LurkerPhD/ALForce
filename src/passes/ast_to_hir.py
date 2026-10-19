@@ -86,6 +86,13 @@ class FortranASTToHIRPass(Pass):
         # The current file's compiled-line set (``None`` = no conditional
         # answer for it); bound per file in ``run``, read by ``_line_compiled``.
         self._compiled_lines: Optional[frozenset] = None
+        # The unit whose body is being converted, and whether it is a MODULE.
+        # A derived type declared in a module is owned by that module's
+        # scoping unit — the module a type-bound binding's target is resolved
+        # in (F2018 C774), which no post-lowering table can recover once the
+        # type's name is all that is left (``HirStructureDef.module``).
+        self._current_unit_name: str = ""
+        self._current_unit_is_module: bool = False
 
     @staticmethod
     def _compute_array_size(dims: list) -> Optional[int]:
@@ -704,6 +711,10 @@ class FortranASTToHIRPass(Pass):
         directives a dropped sibling unit left behind (``run``), which must
         stay in the file's ``#ifdef``/``#endif`` stream.
         """
+        # The unit whose body is converted next: a type defined in it is
+        # owned by that scoping unit (see ``_current_unit_name``).
+        self._current_unit_name = (unit.get("name", "") or "").lower()
+        self._current_unit_is_module = kind == HirUnitKind.MODULE
         body = list(leading or []) + self._convert_body(body_stmts)
         hir = HirUnit(
             kind=kind,
@@ -2329,7 +2340,13 @@ class FortranASTToHIRPass(Pass):
             return HirStructureDef(name=name, members=members,
                                    bindings=bindings, label=label,
                                    extends=derived_type_name(
-                                       (node.get("extends") or "").lower()))
+                                       (node.get("extends") or "").lower()),
+                                   # The scoping unit that declares the type
+                                   # — a binding's target is resolved in it
+                                   # (F2018 C774).  A local type has none.
+                                   module=(self._current_unit_name
+                                           if self._current_unit_is_module
+                                           else ""))
 
         if tt == "InterfaceBlock":
             from src.hir.nodes import HirInterfaceBlock

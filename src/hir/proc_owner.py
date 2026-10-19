@@ -27,12 +27,21 @@ from __future__ import annotations
 from typing import Any
 
 
-def module_proc_owner(name: str, ctx: Any) -> str:
+def module_proc_owner(name: str, ctx: Any, declaring_module: str = "") -> str:
     """The module whose mangled symbol a call to *name* must reach.
 
     ``name`` is the LOCAL spelling as it appears in the source.  Its owning
     module is:
 
+    0. the module that DECLARES the type a type-bound binding was found on,
+       when *name* is a procedure of that module.  ``procedure-name`` in a
+       type-bound-proc-decl is the name of an accessible module procedure
+       (F2018 C774), and the module meant is the one containing the type —
+       so it outranks every name-keyed answer below (``use_24``: ``mod1``
+       and ``mod2`` both define ``my_get`` and the flat map holds only one).
+       A target that is NOT a member of that module is an external procedure
+       with an explicit interface (the other half of C774), which the caller
+       owns no symbol for — so the rule then falls through.
     1. the module the name was IMPORTED FROM, when ``name`` is a USE-rename
        alias.  This is the only answer that is correct when two modules export
        the same original name: ``module_proc_map`` keys on the ORIGINAL name
@@ -63,6 +72,11 @@ def module_proc_owner(name: str, ctx: Any) -> str:
     _caller = ctx.global_symbols.lookup_current(name.lower())
     if _caller is not None and getattr(_caller, 'is_external', False):
         return ""
+    if declaring_module:
+        _decl = declaring_module.lower()
+        _decl_members = ctx.module_proc_members.get(_decl)
+        if _decl_members and name.lower() in _decl_members:
+            return _decl
     if ctx.module_rename_owner:
         orig = resolve_rename(name, ctx)
         owner = ctx.module_rename_owner.get((name, orig))

@@ -546,6 +546,7 @@ class TypeDeclPass(Pass):
             cpp_struct = CppStructDef(
                 name=stmt.name, members=members,
                 extends=getattr(stmt, 'extends', '') or '',
+                module=getattr(stmt, 'module', '') or '',
                 bindings=[CppStructBinding(
                     name=b.name, target=b.target, nopass=b.nopass,
                     pass_arg=getattr(b, 'pass_arg', ''),

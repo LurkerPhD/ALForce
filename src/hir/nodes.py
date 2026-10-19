@@ -283,6 +283,13 @@ class HirCall(HirStmt):
     # (gap_dg_use_5: ``x`` and ``y`` both define ``sub``).  Empty when the
     # reference was not resolved through a generic.
     module_owner: str = ""
+    # The module declaring the TYPE whose binding this CALL goes through,
+    # when the reference is type-bound.  A binding's ``procedure-name`` is a
+    # module procedure of the module containing the type (F2018 C774), so the
+    # mangled symbol is chosen from here before the flat name-keyed map —
+    # which holds one owner per bare name and picks the wrong module when two
+    # declare the same procedure (``use_24``).  Empty for a direct call.
+    binding_module: str = ""
 
 
 @dataclass
@@ -496,6 +503,14 @@ class HirStructureDef(HirStmt):
     # so every parent component is a component of the child — the fact the
     # member lookup walks up the chain for.
     extends: str = ""
+    #: The MODULE whose scoping unit declares this type, lowercased; empty
+    #: when the type is declared outside a module (a subroutine's local
+    #: type).  A type-bound procedure's ``procedure-name`` is the name of an
+    #: accessible module procedure (F2018 C774), so the module containing the
+    #: type — not whichever module happens to own that bare name first — is
+    #: what a binding's target resolves in (``use_24``: ``mod1`` and ``mod2``
+    #: both define ``my_get``).
+    module: str = ""
 
 
 @dataclass

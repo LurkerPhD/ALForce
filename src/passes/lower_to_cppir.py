@@ -734,6 +734,25 @@ def _build_struct_proc_components(ctx_pass: PassContext
     return result
 
 
+def _build_struct_modules(ctx_pass: PassContext) -> Dict[str, str]:
+    """``{struct_name: owning module}`` from the same ``ctx.struct_defs``.
+
+    The module a derived type is DECLARED in, read from the type definition
+    itself (``HirStructureDef.module`` → ``CppStructDef.module``) — the
+    scoping unit F2018 C774 makes a type-bound binding's target a module
+    procedure of.  Read beside the member table because both answer questions
+    about one declaration; a first definition wins, matching how a struct
+    name denotes one emitted entity.
+    """
+    result: Dict[str, str] = {}
+    for file_defs in (ctx_pass.struct_defs or {}).values():
+        for sd in file_defs:
+            owner = getattr(sd, 'module', '') or ''
+            if owner:
+                result.setdefault(sd.name.lower(), owner.lower())
+    return result
+
+
 def _build_struct_bindings(ctx_pass: PassContext) -> Dict[str, Dict[str, Any]]:
     """``{struct_name: {binding_name: binding}}`` — the shared fold.
 
@@ -1025,6 +1044,7 @@ class LowerToCppIRPass(Pass):
             assign_label_codes=assign_label_codes,
             struct_types=_struct_type_map(ctx_pass.struct_defs),
             struct_members=_build_struct_members(ctx_pass),
+            struct_modules=_build_struct_modules(ctx_pass),
             struct_bindings=_build_struct_bindings(ctx_pass),
             struct_proc_components=_build_struct_proc_components(ctx_pass),
             format_labels=fmt_labels,

@@ -35,6 +35,7 @@ from src.lowering.expr_hir import (lower_expr, LowerContext, resolve_rename,
                                    module_proc_owner, bind_c_symbol,
                                    contained_ident,
                                    _type_bound_binding,
+                                   _declaring_module,
                                    _resolve_struct_name,
                                    _is_array_value_expr,
                                    _is_array_section_actual,
@@ -1255,7 +1256,9 @@ def _bound_call_stmt(stmt: HirCall, target: str,
             args.insert(min(pos, len(args)), obj_arg)
             kw = [(n, i + (1 if i >= pos else 0)) for (n, i) in kw]
     return dataclasses.replace(stmt, name=target, args=args,
-                               called_via=None, keyword_args=kw)
+                               called_via=None, keyword_args=kw,
+                               binding_module=_declaring_module(
+                                   stmt.called_via, ctx))
 
 
 def passed_object_arg_abi(target: str, ctx: LowerContext) -> str:
@@ -1285,7 +1288,8 @@ def passed_object_arg_abi(target: str, ctx: LowerContext) -> str:
 
 
 def _build_call_expr(name: str, call_args: List[CppExpression],
-                     ctx: LowerContext) -> CppExpression:
+                     ctx: LowerContext,
+                     declaring_module: str = "") -> CppExpression:
     """Build the call expression with the correct ABI call wrapper."""
     gs = ctx.global_symbols
     callee_sym = gs.get(name)
@@ -1313,7 +1317,8 @@ def _build_call_expr(name: str, call_args: List[CppExpression],
     if _child_ident is not None:
         # Contained function → direct lambda call (no ABI mangling)
         return CppFunctionCall(name=_child_ident, args=call_args)
-    mod_name = module_proc_owner(name, ctx)
+    mod_name = module_proc_owner(name, ctx,
+                                 declaring_module=declaring_module)
     return CppF2CAbiCall(name=name, args=call_args, mod_name=mod_name)
 
 def _build_alt_return_stmts(call_expr: CppExpression, alt_returns: List[int],
@@ -1476,7 +1481,9 @@ def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]
     call_args = _pad_call_args(call_args, n_present_visible, name, ctx,
                                func_hu_params)
 
-    call_expr = _build_call_expr(name, call_args, ctx)
+    call_expr = _build_call_expr(name, call_args, ctx,
+                                 declaring_module=getattr(
+                                     stmt, 'binding_module', '') or '')
 
     if alt_returns:
         return _build_alt_return_stmts(call_expr, alt_returns, extra_stmts, ctx)

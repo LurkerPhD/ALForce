@@ -37,6 +37,12 @@ class CppStructDef:
     # component, so the emitted struct holds it under ``parent`` — the name a
     # part reference to an inherited component resolves through.
     extends: str = ""
+    #: The module whose scoping unit declares the type, lowercased; empty for
+    #: a type declared outside a module.  A type-bound binding's target is a
+    #: module procedure of THAT module (F2018 C774), so the spelling a
+    #: ``o%name(...)`` call reaches is decided from here — not from the flat
+    #: name-keyed owner map, which holds one owner per bare name.
+    module: str = ""
 
 
 @dataclass

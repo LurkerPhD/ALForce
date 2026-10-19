@@ -299,6 +299,15 @@ class LowerContext:
     # CppType — see _lower_member_access / _member_c_array_extents.
     struct_members: Dict[str, Dict[str, tuple]] = field(default_factory=dict)
 
+    # ── The module each derived type is declared in (from struct_defs) ──
+    # struct_name → owning module, lowercased; absent for a type declared
+    # outside a module.  A type-bound binding's target is a module procedure
+    # of the module containing the type (F2018 C774), so ``o%name(...)``
+    # reaches ITS module — the flat ``module_proc_map`` holds one owner per
+    # bare name and picks the wrong module when two declare the same name
+    # (``use_24``).
+    struct_modules: Dict[str, str] = field(default_factory=dict)
+
     # ── Derived type type-bound procedures (from PassContext struct_defs) ──
     # struct_name → binding_name → CppStructBinding.  A call ``o%name(...)``
     # is lowered as a call to the BOUND procedure with the object as its
@@ -10169,7 +10178,8 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
                      local_name: str = "",
                      node: Optional[Any] = None,
                      module_owner: str = "",
-                     ret_target_ref: Optional[CppExpression] = None
+                     ret_target_ref: Optional[CppExpression] = None,
+                     declaring_module: str = ""
                      ) -> CppExpression:
     """Lower a user-defined function/subroutine call with ABI wrapping.
 
@@ -10191,6 +10201,10 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
               (``len(ucs4_str)+len(def_str)`` over actuals that are calls), and
               Fortran evaluates one call once — so the second reference must
               find the buffer the first one materialized, not a second copy.
+        declaring_module: The module owning the DECLARING structure of the
+              binding this reference reaches, for a type-bound call.  Its
+              target is a module procedure of that module (F2018 C774), which
+              ``module_proc_owner`` consults before any name-keyed table.
     """
     # ── BIND(C) interface procedure → bare C symbol ──
     # ``bind_c_symbol`` is the single authority for this ABI decision (an
@@ -10354,7 +10368,8 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
     # the map holds one owner per bare name — wrong when two modules define
     # the same procedure name (``use_5``: ``x`` and ``y`` both define
     # ``sub``).
-    mod_name = module_owner or module_proc_owner(local_name or name, ctx)
+    mod_name = module_owner or module_proc_owner(
+        local_name or name, ctx, declaring_module=declaring_module)
     return CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name)
 
 
@@ -11146,6 +11161,20 @@ def _type_bound_binding(expr: Any, ctx: LowerContext) -> Optional[Any]:
     ``ctx.struct_members`` is read from — so the name is resolved against the
     declared type, never against a name-keyed side table.
     """
+    found = _type_bound_binding_on(expr, ctx)
+    return found[0] if found is not None else None
+
+
+def _type_bound_binding_on(expr: Any,
+                           ctx: LowerContext) -> Optional[tuple]:
+    """``(binding, declaring struct name)`` for a type-bound reference.
+
+    The struct name is the one whose binding table HOLDS the binding — the
+    declared type itself, or the parent it is inherited from (F2018 7.5.1).
+    It is reported because the binding's TARGET is a module procedure of the
+    module that struct is declared in (F2018 C774), and only the table the
+    binding was found on says which declaration that is.
+    """
     from src.hir.nodes import HirMemberAccess as _HirMA
     if not isinstance(expr, _HirMA) or not expr.member:
         return None
@@ -11154,7 +11183,7 @@ def _type_bound_binding(expr: Any, ctx: LowerContext) -> Optional[Any]:
         return None
     found = (ctx.struct_bindings or {}).get(sname, {}).get(expr.member.lower())
     if found is not None:
-        return found
+        return (found, sname)
     # An INHERITED binding (F2018 7.5.1) is declared on a PARENT type, so the
     # child's own table has no entry for it.  The typer already walked the
     # EXTENDS chain to answer the reference and recorded which parent it
@@ -11164,8 +11193,22 @@ def _type_bound_binding(expr: Any, ctx: LowerContext) -> Optional[Any]:
         found = (ctx.struct_bindings or {}).get(parent, {}).get(
             expr.member.lower())
         if found is not None:
-            return found
+            return (found, parent)
     return None
+
+
+def _declaring_module(expr: Any, ctx: LowerContext) -> str:
+    """The module declaring the struct a type-bound member access *expr*
+    resolves its binding on.
+
+    Empty when the binding's struct is declared outside a module (a local
+    type in a subroutine) — such a type has no module procedure to name, so
+    the ordinary owner lookup applies.
+    """
+    found = _type_bound_binding_on(expr, ctx)
+    if found is None:
+        return ""
+    return (ctx.struct_modules or {}).get((found[1] or '').lower(), "")
 
 
 def _bound_call_args(binding: Any, target: str, obj: Any, actuals: List[Any],
@@ -11393,7 +11436,8 @@ def _bound_call_expr(binding: Any, expr: Any,
             _inner = _ma
         obj = _inner
     args = _bound_call_args(binding, target, obj, actuals, ctx)
-    return _lower_user_call(target, args, ctx, node=expr)
+    return _lower_user_call(target, args, ctx, node=expr,
+                            declaring_module=_declaring_module(expr, ctx))
 
 
 def _type_param_inquiry_literal(expr: HirMemberAccess

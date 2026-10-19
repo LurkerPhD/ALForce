@@ -644,14 +644,24 @@ class GenericInterfaceResolvePass(Pass):
         (``src/hir/bindings.py``), where the binding's spelling may differ
         from the specific's.
         """
-        typable = [sp for sp in specific_procs if sp in contained_index]
-        for sp in typable:
-            if self._matches(sp, contained_index[sp].params, arg_types,
-                             keyword_pairs,
-                             bool(getattr(contained_index[sp], 'is_elemental',
-                                          False))):
-                return sp
-
+        # An ARRAY actual makes the choice between an elemental and a
+        # non-elemental specific a rule, not an ordering: F2018 12.4.4.1
+        # admits the elemental candidate by applying its scalar dummy
+        # element-wise, but the non-elemental one whose dummy already has the
+        # actual's shape is the specific the second part of 12.4.4.1
+        # requires.  Scanning the candidates in interface order bound the
+        # generic to whichever the source listed first, so ``interface
+        # SpecElem / module procedure SpecProc / module procedure ElemProc /
+        # end interface`` called the elemental and produced ``E`` where the
+        # reference produces ``S`` (measured: gap_dg_generic_18 — the sibling
+        # generic there holds the same candidate SET in the other order and
+        # answers differently).
+        #
+        # Two passes over the SAME interface order: the first refuses the
+        # element-wise widening, so only a candidate whose dummies already
+        # have the actuals' shape can win; the second allows it, which is
+        # what still resolves a generic whose only specifics are elemental.
+        #
         # A specific that is an ordinary FILE-LEVEL procedure has no
         # ``contains`` parent, so its declaration is not in
         # ``contained_index``; CalleeSignaturePass registered it all the same
@@ -660,26 +670,39 @@ class GenericInterfaceResolvePass(Pass):
         # the same dummies (F2018 15.4.3.2) — so a candidate is matched
         # against it exactly as the contained case is (gap_dg_generic_12).
         #
-        # This runs even when SOME candidate was contained: whether a
-        # specific's declaration is a CONTAINS child or a file-level
-        # procedure is a property of where it is DEFINED, not of how
-        # selectable it is.  Returning as soon as any contained candidate
-        # failed left every file-level candidate unexamined, and a call that
-        # only the latter can serve was left spelled as the generic
-        # (gap_dg_interface_4's ``f77_blas_generic`` declares the EXTERNAL
-        # ``RECOPY`` beside ``f77_blas_extra``'s contained ``SDCOPY``).
-        _had_sig = bool(typable)
-        for sp in specific_procs:
-            if sp in contained_index:
-                continue
-            rec = (self._sigs or {}).get(sp.lower())
-            if rec is None:
-                continue
-            _had_sig = True
-            if self._matches(sp, rec.get('params') or [], arg_types,
-                             keyword_pairs,
-                             bool(rec.get('is_elemental', False))):
-                return sp
+        # Both kinds are candidates of ONE set: whether a specific's
+        # declaration is a CONTAINS child or a file-level procedure is a
+        # property of where it is DEFINED, not of how selectable it is.
+        # Returning as soon as the contained candidates failed left every
+        # file-level candidate unexamined, and a call that only the latter
+        # can serve was left spelled as the generic (gap_dg_interface_4's
+        # ``f77_blas_generic`` declares the EXTERNAL ``RECOPY`` beside
+        # ``f77_blas_extra``'s contained ``SDCOPY``).
+        def _candidates() -> List[Any]:
+            """Each specific's ``(name, params, is_elemental)``, interface order."""
+            out: List[Any] = []
+            for sp in specific_procs:
+                if sp in contained_index:
+                    out.append((sp, contained_index[sp].params,
+                                bool(getattr(contained_index[sp],
+                                             'is_elemental', False))))
+                    continue
+                rec = (self._sigs or {}).get(sp.lower())
+                if rec is None:
+                    continue
+                out.append((sp, rec.get('params') or [],
+                            bool(rec.get('is_elemental', False))))
+            return out
+
+        _cands = _candidates()
+        # A signature WAS available for at least one candidate -> a miss must
+        # stay a miss (H008) rather than become an untyped guess.
+        _had_sig = bool(_cands)
+        for _allow_elemental in (False, True):
+            for sp, params, elemental in _cands:
+                if self._matches(sp, params, arg_types, keyword_pairs,
+                                 elemental, _allow_elemental):
+                    return sp
         if _had_sig:
             # A signature WAS available for at least one candidate and none
             # matched — adding an untyped guess could only mask that.
@@ -691,13 +714,17 @@ class GenericInterfaceResolvePass(Pass):
 
     def _matches(self, _specific: str, params: Any,
                  arg_types: List[str], keyword_pairs: Any,
-                 elemental: bool) -> bool:
+                 elemental: bool, allow_elemental: bool = True) -> bool:
         """Whether the candidate whose declared dummies are *params* applies.
 
         The one matching rule, shared by a CONTAINS child's ``HirParam``
         list and the ``callee_signatures`` record of a file-level procedure —
         both are a procedure's declared dummy list, which is what F2018
         15.5.2.4 associates actuals with.
+
+        ``allow_elemental`` False refuses the element-wise widening even for
+        an elemental candidate, so that an array actual can be offered to a
+        candidate whose dummies already have its shape first.
         """
         params = CalleeSignaturePass._visible_params(params)
         slots = associate_actuals(len(arg_types), keyword_pairs,
@@ -718,7 +745,7 @@ class GenericInterfaceResolvePass(Pass):
             # (a CHARACTER dummy), so such a specific could never be
             # matched by anything.
             actual_ident = arg_types[slot]
-            if elemental:
+            if elemental and allow_elemental:
                 actual_ident = (elemental_actual_identity(actual_ident)
                                 or actual_ident)
             if association_identity(hp.cpp_type) != actual_ident:

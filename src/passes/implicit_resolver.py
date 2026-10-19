@@ -310,7 +310,17 @@ class ImplicitResolverPass(Pass):
             rules, flags, cray_ptr_names, hu, first_locs,
             unit_defined_procs=self._collect_defined_procs(hu))
         self._type_implicit_params(hu, unit_types, rules, flags)
-        func_types = self._type_func_call_names(func_call_names, rules, flags)
+        # A name that is already DECLARED — in this unit, or in a host or
+        # module it is associated with — has a binding of its own, and
+        # implicit typing does not apply to it (F2018 7.8.1 applies to names
+        # with no declaration).  Minting a return type for it wrote a symbol
+        # into the USING unit's scope that shadowed the imported entity: a
+        # contained procedure's ``chk_(i)`` (``chk_ => chk`` from a module)
+        # became an implicitly typed REAL and the member access through it
+        # left the unit untyped (measured:
+        # gap_dg_derived_comp_array_ref_4).
+        func_types = self._type_func_call_names(
+            func_call_names - declared, rules, flags)
 
         # MERGE, not replace: two same-named units in one file (a CONTAINS
         # child shadowing its host's procedure of the same name) share one

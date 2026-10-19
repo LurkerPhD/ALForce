@@ -1550,6 +1550,21 @@ class ExprTypeResolutionPass(Pass):
                 self._current_unit)
         alias = (self._ctx.module_rename_map or {}).get(rkey, {}).get(low)
         if alias:
+            # ``use m, only: local => orig`` makes ``local`` another spelling
+            # of ``m``'s entity (F2018 11.2.2), so the entity is found in the
+            # DEFINING module's scope — not in the using unit's, and not in
+            # the host chain unless the host itself is that module.
+            # ``module_rename_owner`` records exactly which module the alias
+            # came from; without this lookup a contained procedure's
+            # ``chk_(i)`` resolved to nothing and an implicitly-typed symbol
+            # (REAL, from the first letter) answered instead, leaving
+            # ``chk_(i)%str`` untyped (measured:
+            # gap_dg_derived_comp_array_ref_4).
+            _owner = (self._ctx.module_rename_owner or {}).get((low, alias))
+            if _owner:
+                _owned = gs.lookup_in_unit(_owner, alias, rkey[0])
+                if _owned is not None and _owned.cpp_type is not None:
+                    return _owned.cpp_type
             low = alias.lower()
         sym = self._symbol(low)
         if sym is None:

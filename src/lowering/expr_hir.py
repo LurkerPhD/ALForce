@@ -2975,6 +2975,21 @@ def _lower_array_ref(expr: HirArrayRef, ctx: LowerContext) -> CppExpression:
 
     name = resolve_rename(expr.name.lower(), ctx)
     sym = ctx.global_symbols.get(name)
+    # A USE-rename alias denotes the DEFINING module's entity (F2018 11.2.2),
+    # and a CONTAINS child of the using unit may itself declare a procedure of
+    # the ORIGINAL name — so the alias's own module is the authority for what
+    # the reference names.  Without this, ``chk_(i)`` (``chk_ => chk``, where
+    # ``chk`` is also the host's subroutine) took that subroutine's C++
+    # identifier and emitted an undeclared name (measured:
+    # gap_dg_derived_comp_array_ref_4).
+    _alias_owner = (ctx.module_rename_owner or {}).get(
+        (expr.name.lower(), name))
+    if _alias_owner:
+        _owner_sym = ctx.global_symbols.lookup_in_unit(
+            _alias_owner, name, ctx.file_id or "")
+        if _owner_sym is not None and _owner_sym.is_array \
+                and not _owner_sym.is_procedure:
+            sym = _owner_sym
     # C-style subscript applies to a DUMMY parameter (not just this unit's
     # own dummy): a CONTAINS child referencing its host's dummy array via
     # host association sees the SAME void*-ABI shape the host's deref block
@@ -4452,6 +4467,27 @@ def _lower_function_call(expr: HirFunctionCall,
     # ── Array access disguised as function call ──
     if sym and sym.is_array and _contained_child is None:
         return _lower_array_as_call(name, raw_args, ctx)
+
+    # ── USE-rename alias of a module ARRAY ──
+    # ``use foo, only: chk_ => chk`` makes ``chk_`` another spelling of the
+    # module's array (F2018 11.2.2).  ``sym`` above is the alias's OWN scope
+    # entry, and the original name may name an unrelated procedure in the
+    # using unit (``chk_`` → ``chk`` here is both the array and a sibling
+    # subroutine), so the role is read from the symbol in the module the
+    # alias came from — ``module_rename_owner`` records it.
+    _alias = (ctx.module_rename_map or {}).get(
+        (ctx.file_id or "", (ctx.unit_name or "").lower()),
+        {}).get(expr.name.lower())
+    if _alias is not None and _contained_child is None:
+        _owner = (ctx.module_rename_owner or {}).get(
+            (expr.name.lower(), _alias))
+        if _owner:
+            _osym = ctx.global_symbols.lookup_in_unit(
+                _owner, _alias, ctx.file_id or "")
+            if _osym is not None and _osym.is_array \
+                    and not _osym.is_procedure:
+                return _lower_array_as_call(name, raw_args, ctx,
+                                            local_name=expr.name.lower())
 
     # ── Elemental function with array arguments ──
     # ``_has_array_expr_arg`` — not ``_has_array_arg`` — because an argument
@@ -6641,7 +6677,8 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
 
 
 def _lower_array_as_call(name: str, raw_args: List[Optional[HirExpr]],
-                         ctx: LowerContext) -> CppExpression:
+                         ctx: LowerContext,
+                         local_name: str = "") -> CppExpression:
     """Lower array access that was parsed as a function call.
 
     The Fortran ``name(expr)`` form is syntactically ambiguous between a
@@ -6663,7 +6700,12 @@ def _lower_array_as_call(name: str, raw_args: List[Optional[HirExpr]],
     # dropped, exactly as ``_lower_substring_ref`` drops one (the reference
     # keeps only the subscripts it can render).
     indices: List[HirExpr] = [a for a in raw_args if a is not None]
-    return _lower_array_ref(_HirArrRef(name=name, indices=indices), ctx)
+    # ``local_name`` keeps the spelling the SOURCE used when this reference
+    # arrived through a USE-rename alias: the alias is what identifies the
+    # defining module (``module_rename_owner`` is keyed by it), and
+    # ``_lower_array_ref`` resolves the alias itself.
+    return _lower_array_ref(
+        _HirArrRef(name=local_name or name, indices=indices), ctx)
 
 
 def _collect_call_arg_exprs(name: str, raw_args: list,

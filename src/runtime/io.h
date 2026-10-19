@@ -1470,6 +1470,13 @@ struct read_builder {
     // parse because the count spans ITEMS: ``read(u,*) a, b`` over
     // ``2*4.0`` feeds 4.0 to each.  See ``next_list_value``.
     list_repeat _list_rep;
+    // At least one item of THIS statement's list-directed read took a value
+    // (a value, a null, or a complex pair).  The destructor needs it to tell
+    // "the records ended and the file did too" — a SUCCESSFUL read whose
+    // last record carries no newline, which is how an internal file always
+    // looks — from "nothing could be read at all", which is end-of-file
+    // (F2018 12.11).
+    bool _list_item_ok = false;
 
     // ── Parsed formatted read state ──
     int item_index = 0;
@@ -3072,6 +3079,7 @@ struct read_builder {
                 else if (r < 0) got_token = true;
             } else
                 n = fscanf(fp, "%s", reinterpret_cast<char*>(&val));
+            if (n >= 1 || got_null) _list_item_ok = true;
             if (n >= 1) clearerr(fp);
             // A token that arrived but would not convert is an error on its
             // own account — the `!feof` test below must not excuse it.  It
@@ -3232,6 +3240,18 @@ struct read_builder {
                 // is exhausted, where the file is simply exhausted too).
                 if (!end_of_file) {
                     int c = fgetc(fp);
+                    // Nothing was consumed by this statement AT ALL and the
+                    // input is already exhausted: that is the end-of-file
+                    // condition (F2018 12.11), which an empty list
+                    // (`read(u,*,iostat=ios)`) is defined to report.  Without
+                    // this the discard loop below skipped to EOF and the read
+                    // still answered 0, so a driver looping until `ios /= 0`
+                    // spun forever (measured: gap_dg_list_read_8's `i /= 4`).
+                    // A read that DID take values keeps its success: a last
+                    // record without a trailing newline ends here too.
+                    if (c == EOF && !_list_item_ok && !read_error) {
+                        end_of_file = true;
+                    }
                     while (c != '\n' && c != EOF)
                         c = fgetc(fp);
                     clearerr(fp);

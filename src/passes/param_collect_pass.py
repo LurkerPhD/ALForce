@@ -478,20 +478,53 @@ class ParamCollectPass(Pass):
         if ctx is not None:
             gs = ctx.global_symbols
 
+            def _bound(d: Any, which: str) -> Optional[int]:
+                """One dimension's bound, folded from the DECLARATION.
+
+                A bound is a specification expression (F2018 8.5.8.2), so
+                ``integer, dimension(1-min(n,2)/2:n) :: arr`` states a
+                bound that is neither a literal nor a bare name.  It is still
+                a constant when the names in it are PARAMETERs, and the HIR
+                keeps the parsed expression for exactly this question
+                (``HirDim.lower_expr`` / ``upper_expr``).  Reading only the
+                ``int`` fields answered the DEFAULT lower bound of 1 where the
+                declaration says 0 — ``parameter :: i = lbound(arr,1)`` folded
+                to 1 and the program's own assertion failed (measured:
+                gap_dg_bound_simplification_3).
+
+                ``None`` means "not a compile-time bound", which the callers
+                answer as they always have — an omitted lower bound is 1
+                (8.5.8.2), and an extent nothing can state stays unresolved.
+                """
+                from src.hir.const_expr import eval_kind_constant
+                if which == "lower":
+                    if isinstance(d.lower, int):
+                        return d.lower
+                    if d.lower_expr is not None:
+                        return eval_kind_constant(d.lower_expr, gs)
+                    return 1          # an omitted lower bound is 1
+                if isinstance(d.upper, int):
+                    return d.upper
+                if d.upper_expr is not None:
+                    return eval_kind_constant(d.upper_expr, gs)
+                return None
+
             def shape_of(name: str) -> Optional[list]:
                 sym = gs.get(name) if gs is not None else None
                 if sym is None or not sym.is_array or not sym.dimensions:
                     return None
                 dims = []
                 for d in sym.dimensions:
-                    if not isinstance(d.upper, int):
+                    _hi = _bound(d, "upper")
+                    if _hi is None:
                         return None
-                    # A DIMENSION's omitted lower bound is 1 (F2018 8.5.8.2).
-                    lo = d.lower if isinstance(d.lower, int) else 1
+                    lo = _bound(d, "lower")
+                    if lo is None:
+                        return None
                     # An upper bound BELOW the lower one leaves an empty
                     # range whose extent is 0 (F2018 5.3.8.3), never a
                     # negative count.
-                    dims.append(max(d.upper - lo + 1, 0))
+                    dims.append(max(_hi - lo + 1, 0))
                 return dims
 
             def lbound_of(name: str) -> Optional[list]:
@@ -501,8 +534,13 @@ class ParamCollectPass(Pass):
                 sym = gs.get(name) if gs is not None else None
                 if sym is None or not sym.is_array or not sym.dimensions:
                     return None
-                return [d.lower if isinstance(d.lower, int) else 1
-                        for d in sym.dimensions]
+                out = []
+                for d in sym.dimensions:
+                    lo = _bound(d, "lower")
+                    if lo is None:
+                        return None
+                    out.append(lo)
+                return out
         _const = dict(const_exprs or {})
         # A named constant's declaration IS its value: the SAME unit's
         # PARAMETER declarations are the base a section/substring fold reads

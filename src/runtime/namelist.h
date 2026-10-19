@@ -635,6 +635,30 @@ struct namelist_read_builder {
         return fgets(buf, (int)n, fp) != nullptr;
     }
 
+    // Does the text at *p* begin THIS object's designator — the same name,
+    // with or without subscripts, followed by ``=``?  One record may state
+    // one object more than once (F2018 10.11.3.3), so the reader needs to
+    // tell "this object again" from "the next object" after a value run
+    // stops at a designator.
+    static bool _begin_same_designator(const char* p, const char* name) {
+        if (!p) return false;
+        const char* q = p;
+        while (*q == ' ' || *q == '\t' || *q == ',') ++q;
+        if (!_names_here(q, name)) return false;
+        q += std::strlen(name);
+        while (*q == ' ' || *q == '\t') ++q;
+        if (*q == '(') {
+            int depth = 0;
+            while (*q) {
+                if (*q == '(') ++depth;
+                else if (*q == ')') { --depth; if (depth == 0) { ++q; break; } }
+                ++q;
+            }
+            while (*q == ' ' || *q == '\t') ++q;
+        }
+        return *q == '=';
+    }
+
     // Does this record BEGIN a new object designator — `name=`, `name =`,
     // `name(i,j) =`?  A namelist value list ends where the next object's
     // assignment begins, whether or not the list's own record ended with a
@@ -889,6 +913,11 @@ struct namelist_read_builder {
         std::deque<std::string> later;
         //: Flat step of the running value list (a strided section).
         int run_step = 1;
+        //: The designator the running list belongs to, and how many of its
+        //: positions are still unwritten.  A continued list stays inside the
+        //: range it started in (``-1`` = the object's own extent).
+        _subs subs;
+        int remaining = -1;
         char buf[4096];
         for (;;) {
             if (!_next_record(buf, sizeof(buf))) break;
@@ -905,7 +934,6 @@ struct namelist_read_builder {
             if (_is_blank_record(buf)) continue;   // no value, not the end
             char* p = nullptr;
             if (cursor < 0) {
-                _subs subs;
                 p = _value_of(buf, sizeof(buf), varname, subs);
                 if (!p) {
                     // Another object's record: kept for the next `add`, so it
@@ -924,7 +952,8 @@ struct namelist_read_builder {
                 if (start == -2) continue;  // designator form not modelled
                 if (start < 0) { error_code = 3; return *this; }
                 cursor = start;
-                run_step = _slot_step(subs);
+                run_step = _slot_step(value, subs);
+                remaining = _range_count(value, subs);
             } else {
                 // The list is running: it ends at the record that begins the
                 // NEXT object's assignment, and that record belongs to the
@@ -935,7 +964,32 @@ struct namelist_read_builder {
                 }
                 p = buf;
             }
-            cursor = _fill_run(value, p, cursor, run_step);
+            {
+                const int _before = cursor;
+                cursor = _fill_run(value, p, cursor, run_step, remaining);
+                if (remaining > 0)
+                    remaining -= (cursor - _before + run_step - 1) / run_step;
+            }
+            // ONE RECORD may state THIS object several times
+            // (``a(1,:)=1 2 3, a(2,:)=4,5,6, a(3,:)=7 8 9 /``) and the later
+            // statements win (F2018 10.11.3.3), so a remaining statement of
+            // this object is applied before the loop moves on.  The run
+            // itself stops at the next designator — which may be this
+            // object's own — and leaving it there ended the object after its
+            // first statement (measured: gap_dg_namelist_61's STOP 7).
+            for (;;) {
+                if (!_begin_same_designator(p, varname)) break;
+                _subs more;
+                char* q = _find_assign(p, varname, more);
+                const int st = q ? _start_slot(value, more) : -2;
+                if (q == nullptr || st < 0) break;
+                cursor = _fill_run(value, q, st, _slot_step(value, more),
+                                   _range_count(value, more));
+                p = q;
+                subs = more;
+                run_step = _slot_step(value, more);
+                remaining = _range_count(value, more);
+            }
             if (cursor >= (int)value.size()) break;     // object filled
             // The run stopped where a value it cannot take starts.  When that
             // is the NEXT OBJECT's designator, the rest of the RECORD belongs
@@ -984,8 +1038,24 @@ struct namelist_read_builder {
                     later.push_back(std::string(buf));
                     continue;
                 }
-                run_step = _slot_step(again);
-                cursor = _fill_run(value, q, start, run_step);
+                // One record may state THIS object several times
+                // (``a(1,:)=1 2 3, a(2,:)=4,5,6 /``) — the same rule the main
+                // loop applies, for the records this pass reaches first.
+                int cur = start;
+                for (;;) {
+                    cur = _fill_run(value, q, cur,
+                                    _slot_step(value, again),
+                                    _range_count(value, again));
+                    if (!_begin_same_designator(q, varname)) break;
+                    _subs more;
+                    char* q2 = _find_assign(q, varname, more);
+                    const int st2 = q2 ? _start_slot(value, more) : -2;
+                    if (q2 == nullptr || st2 < 0) break;
+                    q = q2;
+                    again = more;
+                    cur = st2;
+                }
+                cursor = cur;
             }
         }
         // An object the data does not mention keeps its value, and so does
@@ -1022,6 +1092,18 @@ private:
         //: contiguous in the container's flat order, which this reader does
         //: not model (`_start_slot` returns -2).
         bool ranged[7] = {false, false, false, false, false, false, false};
+        //: Per dimension, whether the range's LOWER bound was ELIDED
+        //: (``a(1,:)``, ``a(:,2)``, ``a(:5)``).  F2018 9.5.3.3 makes an
+        //: omitted bound the ARRAY'S OWN, so the value can only come from the
+        //: object — `_start_slot` fills it in from the container.
+        bool elided[7] = {false, false, false, false, false, false, false};
+        //: Per dimension, the UPPER bound the range states, when it states
+        //: one.  A range names a FINITE set of positions (``a(1,:)`` is one
+        //: row, not "every third slot until the object ends"), so the run it
+        //: starts must stop there — otherwise a longer value list spilled
+        //: into the next row, silently.
+        int hi[7] = {0, 0, 0, 0, 0, 0, 0};
+        bool has_hi[7] = {false, false, false, false, false, false, false};
     };
 
     // Read the group's remaining records looking for ONE object, and hand
@@ -1100,21 +1182,79 @@ private:
     // what makes `number(1:10) = 10*42` fill ten elements and `x(1:2) = 0`
     // (an out-of-bounds section of `x(-4:-2)`) the error the standard makes
     // it.  No designator means the object's first element.
+    // Which dimension the designator states a RANGE on: -1 for none, and -2
+    // for MORE THAN ONE — a section ranged in two dimensions is a block, not
+    // one arithmetic progression, so the flat running list cannot express it
+    // (``_start_slot`` refuses it).
+    static int _ranged_dim(const _subs& subs) {
+        int d = -1;
+        for (int k = 0; k < subs.n; ++k)
+            if (subs.ranged[k]) {
+                if (d >= 0) return -2;
+                d = k;
+            }
+        return d;
+    }
+
     template<typename A>
     static int _start_slot(const A& value, const _subs& subs) {
         if (subs.n == 0) return 0;
         if (subs.n != _nml_rank_v<A>) return -2;
-        // A RANGE on any dimension but the first makes the denoted elements
-        // non-contiguous in the container's flat order; not modelled.
-        for (int d = 1; d < subs.n; ++d)
-            if (subs.ranged[d]) return -2;
+        if (_ranged_dim(subs) == -2) return -2;
+        // An ELIDED lower bound is the dimension's own (F2018 9.5.3.3), so it
+        // is resolved here, where the container finally has a say.  A
+        // designator with no elided bound keeps the array it was recorded in
+        // — no copy on the common path.
+        if (subs.elided[0] || subs.elided[1] || subs.elided[2]) {
+            int idx[7];
+            for (int d = 0; d < subs.n; ++d)
+                idx[d] = subs.elided[d] ? _nml_lbound(value, d) : subs.idx[d];
+            return _nml_slot_of(value, idx, subs.n);
+        }
         return _nml_slot_of(value, subs.idx, subs.n);
     }
 
     // The FLAT step between the elements a designator's range names,
     // defaulting to 1 (no range, or a range whose step was not stated).
-    static int _slot_step(const _subs& subs) {
-        return subs.n > 0 ? subs.step[0] : 1;
+    //
+    // The step a range denotes is its OWN step times the flat stride of the
+    // dimension it sits on — the product of the extents below it.  Only the
+    // first dimension's stride is 1, which is why reading ``subs.step[0]``
+    // served the ``x(1:10)`` spelling and nothing else: ``a(1,:)`` on a 3x3
+    // walks slots 0, 3, 6 and had no way to say so (measured:
+    // gap_dg_namelist_61's ``a(1,:) = 1 2 3``, which stored nothing at all
+    // because the designator was refused).
+    template<typename A>
+    static int _slot_step(const A& value, const _subs& subs) {
+        const int d = _ranged_dim(subs);
+        if (d < 0) return 1;
+        if (d == 0) return subs.step[0];
+        int stride = 1;
+        for (int k = 0; k < d; ++k) stride *= _nml_extent(value, k);
+        return stride * subs.step[d];
+    }
+
+    // How many VALUES the designator's range can take: the number of
+    // positions from its lower bound to its upper, in the range's own step.
+    // -1 when no dimension is ranged (an unsubscripted or element
+    // designator, whose extent is the object's own).
+    //
+    // This is what keeps a ranged statement to its own elements.  The run it
+    // starts moves by ``_slot_step`` and would otherwise continue into the
+    // next row — or the next plane — once the range's own positions were
+    // exhausted, which is a silent wrong answer rather than an error
+    // (``a(1,:) = 1 2 3 4`` on a 3x4 object wrote into ``a(1,4)``).
+    template<typename A>
+    static int _range_count(const A& value, const _subs& subs) {
+        const int d = _ranged_dim(subs);
+        if (d < 0) return -1;
+        const int lo = subs.elided[d] ? _nml_lbound(value, d) : subs.idx[d];
+        const int hi = subs.has_hi[d]
+                           ? subs.hi[d]
+                           : _nml_lbound(value, d) + _nml_extent(value, d) - 1;
+        const int st = subs.step[d] > 0 ? subs.step[d] : 1;
+        if (hi < lo) return 0;
+        return (hi - lo) / st + 1;
     }
 
     // Write the values on ONE record into *value* from slot *cursor*, and
@@ -1127,13 +1267,20 @@ private:
     // *p* is advanced to where the run stopped, so the caller can tell the
     // record's remaining text from its own already-consumed assignment (the
     // record may carry the NEXT object's ``name = values`` after this one's
-    // list — see the caller's ``_pending`` handoff).
+    // list — see the caller's ``_pending`` handoff).  *limit* is the number
+    // of VALUES the designator can take (``_range_count``), or -1 for the
+    // object's own extent.
     template<typename A>
-    static int _fill_run(A& value, char*& p, int cursor, int step = 1) {
+    static int _fill_run(A& value, char*& p, int cursor, int step = 1,
+                         int limit = -1) {
         using T = std::decay_t<decltype(value.flat_elem(0))>;
         const int n = (int)value.size();
         if (step < 1) step = 1;
-        while (cursor < n) {
+        // The LAST slot this run may write: a ranged designator names a
+        // FINITE set of positions, so the run stops inside it even when the
+        // object (and the value list) continue past it.
+        const int stop_at = limit >= 0 ? cursor + limit * step : n;
+        while (cursor < n && cursor < stop_at) {
             while (*p == ' ' || *p == '\t' || *p == ',') ++p;
             if (*p == '\0' || *p == '\n' || *p == '\r' || *p == '!'
                 || *p == '/')
@@ -1167,7 +1314,8 @@ private:
                         ++p;
                     s.assign(start, p - start);
                 }
-                for (int r = 0; r < repeat && cursor < n; ++r, cursor += step)
+                for (int r = 0; r < repeat && cursor < n && cursor < stop_at;
+                     ++r, cursor += step)
                     value.flat_elem(cursor) = s.c_str();
             } else if constexpr (_nml_kind_of<T>() == _nml_kind::complex) {
                 // `(re,im)` — or a bare real for a pair the deck omitted —
@@ -1175,7 +1323,8 @@ private:
                 // a scalar and an array element accept one set of spellings.
                 f2c_r8 re = 0, im = 0;
                 if (!_nml_complex_token(p, re, im)) break;
-                for (int r = 0; r < repeat && cursor < n; ++r, cursor += step) {
+                for (int r = 0; r < repeat && cursor < n && cursor < stop_at;
+                     ++r, cursor += step) {
                     auto& e = value.flat_elem(cursor);
                     using CT = std::decay_t<decltype(e.r)>;
                     e.r = static_cast<CT>(re);
@@ -1185,7 +1334,8 @@ private:
                 const std::string tok = _value_token(p);
                 T v{};
                 if (!_nml_value_of(tok, v)) break;
-                for (int r = 0; r < repeat && cursor < n; ++r, cursor += step)
+                for (int r = 0; r < repeat && cursor < n && cursor < stop_at;
+                     ++r, cursor += step)
                     value.flat_elem(cursor) = v;
             }
         }
@@ -1418,8 +1568,10 @@ private:
                                                   && _is_digit(q[1]))) {
                                 const bool hneg = (*q == '-');
                                 if (*q == '-' || *q == '+') ++q;
-                                while (_is_digit(*q)) ++q;
-                                (void)hneg;
+                                int hv = 0;
+                                while (_is_digit(*q)) hv = hv * 10 + (*q++ - '0');
+                                subs.hi[d] = hneg ? -hv : hv;
+                                subs.has_hi[d] = true;
                             }
                             while (*q == ' ' || *q == '\t') ++q;
                             if (*q == ':') {
@@ -1430,6 +1582,40 @@ private:
                                     while (_is_digit(*q)) st = st * 10 + (*q++ - '0');
                                     if (st > 0) subs.step[d] = st;
                                 }
+                            }
+                        }
+                    } else if (*q == ':') {
+                        // A triplet whose LOWER bound is ELIDED — ``:``,
+                        // ``:5``, ``:5:2`` (F2018 9.5.3.3).  The bound is the
+                        // ARRAY'S own, so it is recorded as elided and
+                        // resolved by `_start_slot` against the container.
+                        // Not recording the subscript at all made
+                        // ``a(1,:)`` look like the rank-1 designator
+                        // ``a(1)``, which the rank check then REFUSED — the
+                        // object's values were never stored (measured:
+                        // gap_dg_namelist_61's ``a(1,:) = 1 2 3``).
+                        const int d = subs.n++;
+                        subs.ranged[d] = true;
+                        subs.elided[d] = true;
+                        ++q;
+                        while (*q == ' ' || *q == '\t') ++q;
+                        if (_is_digit(*q) || ((*q == '-' || *q == '+')
+                                              && _is_digit(q[1]))) {
+                            const bool hneg = (*q == '-');
+                            if (*q == '-' || *q == '+') ++q;
+                            int hv = 0;
+                            while (_is_digit(*q)) hv = hv * 10 + (*q++ - '0');
+                            subs.hi[d] = hneg ? -hv : hv;
+                            subs.has_hi[d] = true;
+                        }
+                        while (*q == ' ' || *q == '\t') ++q;
+                        if (*q == ':') {
+                            ++q;
+                            while (*q == ' ' || *q == '\t') ++q;
+                            if (_is_digit(*q)) {
+                                int st = 0;
+                                while (_is_digit(*q)) st = st * 10 + (*q++ - '0');
+                                if (st > 0) subs.step[d] = st;
                             }
                         }
                     } else {

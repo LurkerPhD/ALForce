@@ -339,6 +339,16 @@ class SymbolCollectorPass(Pass):
         elif hu.kind == HirUnitKind.FUNCTION:
             self._register_function_symbols(hu, uname)
         if uname:
+            # The unit's BIND(C) attribute belongs to its SYMBOL: it is what
+            # decides the linker symbol the definition is emitted under, so
+            # every reference must be able to ask for it without re-scanning
+            # the unit (AGENTS.md §8 — name→attribute is the symbol table's
+            # question).  Set on the GLOBAL entry the two registration
+            # branches above created; a BIND(C) unit is never a dummy.
+            _bsym = self._symbols.lookup_global(uname)
+            if _bsym is not None and getattr(hu, 'is_bind_c', False):
+                _bsym.is_bind_c = True
+                _bsym.bind_c_name = getattr(hu, 'bind_c_name', '') or ''
             self._shadow_host_procedure_name(hu, uname)
 
     def _shadow_host_procedure_name(self, hu: HirUnit, uname: str) -> None:

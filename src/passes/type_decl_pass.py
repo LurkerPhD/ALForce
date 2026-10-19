@@ -145,7 +145,8 @@ class TypeDeclPass(Pass):
 
             # Collect INTERFACE blocks
             self._collect_hir_interfaces(hu, interface_map, bind_c_names,
-                                         bind_c_params, bind_c_results)
+                                         bind_c_params, bind_c_results,
+                                         flags)
 
         ctx.type_decls = type_decls
         # Published already resolved: the scan above appends every unit's
@@ -999,7 +1000,8 @@ class TypeDeclPass(Pass):
                                 result: Dict[str, List[str]],
                                 bind_c_names: Dict[str, str],
                                 bind_c_params: Dict[str, list],
-                                bind_c_results: Dict[str, str]) -> None:
+                                bind_c_results: Dict[str, str],
+                                flags: Optional[TypeMappingFlags] = None) -> None:
         """Scan a HIR unit for InterfaceBlock statements.
 
         A block whose source line this file's build does not compile declares
@@ -1032,6 +1034,26 @@ class TypeDeclPass(Pass):
                 bind_c_params[proc] = params
             for proc, rtype in (stmt.bind_c_result or {}).items():
                 bind_c_results[proc] = rtype
+            # A BIND(C) interface function whose body declares NO result
+            # variable states its C result type only in the HEAD's type
+            # prefix (``integer function foo() bind(C, name="bar")``).
+            # ``bind_c_result`` is filled from the body's declaration, so it
+            # is empty here and the call site read the return type as
+            # ``void`` — the call then became a void expression, and using it
+            # in a comparison did not compile (measured:
+            # gap_dg_binding_label_tests_23).  The head IS a declaration of
+            # the result (F2018 R1528 prefix-spec), so it maps through the
+            # same Fortran→C++ authority every other declared type does.
+            if flags is not None:
+                for proc, ftype in (getattr(stmt, 'proc_return_types', {})
+                                    or {}).items():
+                    if proc not in (stmt.bind_c_names or {}) \
+                            or proc in bind_c_results or not ftype:
+                        continue
+                    _rty = self._decl_type_for_alias(ftype, flags)
+                    if _rty is not None:
+                        from src.abi.types import type_to_string as _tts
+                        bind_c_results[proc] = _tts(_rty)
             if stmt.name and stmt.procedures:
                 result[stmt.name] = stmt.procedures
             elif stmt.procedures:
@@ -1050,4 +1072,5 @@ class TypeDeclPass(Pass):
                         result.setdefault(p, []).append(p)
         for child in getattr(hu, 'contains', []):
             self._collect_hir_interfaces(child, result, bind_c_names,
-                                         bind_c_params, bind_c_results)
+                                         bind_c_params, bind_c_results,
+                                         flags)

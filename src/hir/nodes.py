@@ -155,6 +155,17 @@ class HirSymbol:
     # scope at the reference site.  Distinct from ``is_procedure`` (a program
     # unit / ENTRY point in the GLOBAL scope).
     is_proc_pointer: bool = False
+    # ── BIND(C) ──
+    # A procedure DEFINED in the conversion set with the BIND(C) attribute
+    # has that attribute in its linker symbol: the definition is emitted
+    # under the bare C name (``unit_hir._resolve_return_and_name`` reads the
+    # UNIT's own ``is_bind_c``), so every reference to it must spell the same
+    # name.  Recorded on the symbol — the name→attribute authority — rather
+    # than rebuilt from a table of interfaces, because a DEFINITION is not an
+    # INTERFACE and the two answer different questions (the interface's
+    # parameters are C types; the definition's are the converted ABI's).
+    is_bind_c: bool = False
+    bind_c_name: str = ""                 # BIND(C, NAME='x'): C linker symbol
     # ── Elemental ──
     is_elemental: bool = False           # ELEMENTAL function
     # ── Initial value ──

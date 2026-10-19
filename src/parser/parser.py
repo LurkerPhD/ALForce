@@ -1556,10 +1556,20 @@ class FortranParser(_ExprMixin):
         # function's own name, gcc's char_result_7).
         is_elemental, is_pure = self._skip_func_prefixes()
         name, params, result_name = self._parse_function_header()
+        # F2018 R1528 puts the language-binding suffix AFTER the name and its
+        # dummy list, on a TYPED header exactly as on an untyped one:
+        # ``integer function other() bind(C, name="bar")``.  Only the untyped
+        # path parsed it, so every typed BIND(C) definition lost the
+        # attribute — it was emitted under the Fortran-mangled symbol while
+        # its own call sites (and any C caller) used the C name, and a
+        # NAME= clause was dropped entirely (measured:
+        # gap_dg_binding_label_tests_23's ``bar`` was not declared).
+        is_bind_c, bind_c_name = self._parse_bind_c_suffix()
 
         func = Function(name=name, params=params, return_type=return_type,
                        return_kind=return_kind, source_file=self.source_file,
-                       result_name=result_name, line=line)
+                       result_name=result_name, line=line,
+                       is_bind_c=is_bind_c, bind_c_name=bind_c_name)
         func.is_elemental = is_elemental
         func.is_pure = is_pure
         # Store character length if applicable

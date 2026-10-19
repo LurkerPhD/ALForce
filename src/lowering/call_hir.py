@@ -33,6 +33,7 @@ from src.hir.dim_expr import cpp_name_of
 from src.hir.keyword_args import associate_actuals
 from src.lowering.expr_hir import (lower_expr, LowerContext, resolve_rename,
                                    module_proc_owner, bind_c_symbol,
+                                   call_symbol_override,
                                    contained_ident,
                                    _type_bound_binding,
                                    _declaring_module,
@@ -1030,7 +1031,8 @@ def _empty_call_stmt(name: str, ctx: LowerContext) -> List[CppStatement]:
         return [CppExprStmt(expr_obj=CppFunctionPtrCall(
             ptr_name=ptr_name, return_type="void", n_args=0, call_args=[]))]
     return [CppExprStmt(expr_obj=CppF2CAbiCall(
-        name=name, args=[], mod_name=module_proc_owner(name, ctx)))]
+        name=name, args=[], mod_name=module_proc_owner(name, ctx),
+        symbol=call_symbol_override(name, ctx)))]
 
 def _pad_call_args(call_args: List[CppExpression], n_present_visible: int,
                    name: str, ctx: LowerContext,
@@ -1332,7 +1334,8 @@ def _build_call_expr(name: str, call_args: List[CppExpression],
         return CppFunctionCall(name=_child_ident, args=call_args)
     mod_name = module_proc_owner(name, ctx,
                                  declaring_module=declaring_module)
-    return CppF2CAbiCall(name=name, args=call_args, mod_name=mod_name)
+    return CppF2CAbiCall(name=name, args=call_args, mod_name=mod_name,
+                         symbol=call_symbol_override(name, ctx))
 
 def _build_alt_return_stmts(call_expr: CppExpression, alt_returns: List[int],
                             extra_stmts: List[CppStatement],
@@ -1745,7 +1748,8 @@ def _lower_elemental_call(name: str, stmt: HirCall,
         if _child_ident is not None:
             return CppFunctionCall(name=_child_ident, args=inner_args)
         return CppF2CAbiCall(name=name, args=inner_args,
-                             mod_name=module_proc_owner(name, ctx))
+                             mod_name=module_proc_owner(name, ctx),
+                             symbol=call_symbol_override(name, ctx))
 
     # Determine loop size and element form through the ONE elemental
     # expansion the expression path uses.  Writing a second walk here is how

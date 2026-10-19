@@ -423,10 +423,19 @@ class CppF2CAbiCall(CppExpression):
     name: str = ""
     args: List[CppExpression] = field(default_factory=list)
     mod_name: str = ""                   # parent module name (non-empty → F2C_ABI_MODULE)
+    # An EXPLICIT linker symbol, when the call's own name→attribute authority
+    # names one the mangling rules do not derive.  The one producer is a
+    # procedure DEFINED with the BIND(C) attribute: its definition is emitted
+    # under the bare C name (``unit_hir._resolve_return_and_name``), so every
+    # reference must spell THAT name rather than a mangled one no translation
+    # unit defines.  Empty for every other call, which keeps the mangling
+    # authority (``AbiTarget.call_symbol``) the single rule there.
+    symbol: str = ""
 
     def render(self, emit_type: Optional[EmitTypeFn] = None) -> str:
         rendered_args = [a.render(emit_type) for a in self.args]
-        sym = DEFAULT_TARGET.call_symbol(self.name, self.mod_name)
+        sym = self.symbol or DEFAULT_TARGET.call_symbol(self.name,
+                                                        self.mod_name)
         return f"{sym}({', '.join(rendered_args)})"
 
 

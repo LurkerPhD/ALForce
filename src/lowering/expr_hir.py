@@ -972,6 +972,46 @@ def _lower_literal(expr: HirLiteral,
 
 
 
+def defined_bind_c_symbol(name: str, ctx: LowerContext) -> str:
+    """The C linker symbol of a BIND(C) procedure DEFINED here, or "".
+
+    A BIND(C) *interface* states the callee's C ABI (``bind_c_symbol``); a
+    BIND(C) *definition* states its own.  ``unit_hir._resolve_return_and_name``
+    emits the definition under the bare C name, so a reference must spell
+    that name too — otherwise the call names a mangled symbol no translation
+    unit defines (measured: gap_dg_PR97046's ``'__foo_MOD_dummyc' was not
+    declared``).
+
+    The attribute is on the SYMBOL, recorded by ``SymbolCollectorPass`` from
+    the unit's own declaration; this reads it, never a table of interfaces.
+    A module procedure is looked up by name (the defining module's scope is
+    the one that carries the annotation, and the merged view may reach it
+    through a scope that does not).
+    """
+    _sym = ctx.global_symbols.get(name)
+    if _sym is not None and getattr(_sym, 'is_bind_c', False):
+        return getattr(_sym, 'bind_c_name', '') or name.lower()
+    # A MODULE procedure's annotation lives in the DEFINING module's scope:
+    # the merged per-name view answers with whichever scope merged last, and
+    # a caller's own scope (which imports the name, not the attribute) is
+    # usually that one.  Asked per scope, the same way the Cray-pointee
+    # annotation is asked (``gs.items_each_scope``).
+    for _unit, _n, _s in ctx.global_symbols.items_each_scope():
+        if _n == name and getattr(_s, 'is_bind_c', False):
+            return getattr(_s, 'bind_c_name', '') or name.lower()
+    return ""
+
+
+def call_symbol_override(name: str, ctx: LowerContext) -> str:
+    """Explicit symbol a call node should carry, or "" for the default.
+
+    ONE spelling of the decision, so the statement path, the expression path
+    and the array-valued / CHARACTER-result forms cannot disagree about what
+    a BIND(C) definition is called.
+    """
+    return defined_bind_c_symbol(name, ctx)
+
+
 def bind_c_symbol(name: str, ctx: LowerContext) -> Optional[str]:
     """The bare C symbol a BIND(C) interface procedure is called through.
 
@@ -5575,7 +5615,9 @@ def _lower_elemental_expr_call(name: str, raw_args: List[Optional[HirExpr]],
         call_expr = CppCommaExpr(left=_call, right=CppVariableRef(name=_buf))
     else:
         mod_name = module_proc_owner(local_name or name, ctx)
-        call_expr = CppF2CAbiCall(name=name, args=call_args, mod_name=mod_name)
+        call_expr = CppF2CAbiCall(name=name, args=call_args,
+                                  mod_name=mod_name,
+                                  symbol=call_symbol_override(name, ctx))
 
     lambda_body = CppLambdaExpr(
         capture="&",
@@ -8357,7 +8399,8 @@ def _lower_entry_call(name: str, args_with_len: list,
                       ctx: LowerContext) -> CppExpression:
     """Subroutine ENTRY (returns void) → wrap in comma expression."""
     mod_name = module_proc_owner(name, ctx)
-    call = CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name)
+    call = CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name,
+                         symbol=call_symbol_override(name, ctx))
     return CppCommaExpr(left=call, right=CppLiteral(value="0"))
 
 def _proc_result_type_name(iface_name: str, ctx: LowerContext) -> str:
@@ -9374,7 +9417,8 @@ def _lower_char_ret_call(name: str, args_with_len: list,
             CppStringType(length=0, deferred=True, allocatable=True,
                           char_kind=char_kind),
             CppF2CAbiCall(name=name, args=args_with_len,
-                          mod_name=module_proc_owner(name, ctx)),
+                          mod_name=module_proc_owner(name, ctx),
+                          symbol=call_symbol_override(name, ctx)),
             None))
         return CppVariableRef(name=_obj_name)
     # The assignment target may serve as the hidden result buffer only when it
@@ -9442,7 +9486,8 @@ def _lower_char_ret_call(name: str, args_with_len: list,
     mod_name = module_proc_owner(name, ctx)
     ctx.pending_char_ret.append(
         (temp_name, temp_type,
-         CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name),
+         CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name,
+                       symbol=call_symbol_override(name, ctx)),
          temp_init))
     return CppVariableRef(name=temp_name)
 
@@ -10213,7 +10258,8 @@ def _lower_array_ret_call(name: str, args_with_len: list, raw_args: list,
     mod_name = module_proc_owner(name, ctx)
     ctx.pending_char_ret.append(
         (temp_name, temp_type,
-         CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name),
+         CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name,
+                       symbol=call_symbol_override(name, ctx)),
          temp_init, _pre_stmts))
     return CppVariableRef(name=temp_name)
 
@@ -10472,7 +10518,8 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
     # ``sub``).
     mod_name = module_owner or module_proc_owner(
         local_name or name, ctx, declaring_module=declaring_module)
-    return CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name)
+    return CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name,
+                         symbol=call_symbol_override(name, ctx))
 
 
 def _lower_struct_constructor(name: str, raw_args: list, ctx: LowerContext,

@@ -3759,6 +3759,23 @@ inline read_builder sscanf(const fstring_dyn& buf, const char* fmt = nullptr) {
     return r;
 }
 
+// Read from an internal file that is a DEFERRED-length CHARACTER
+// (``character(:), allocatable :: msg``) — the compiler's own descriptor
+// object, which is what such a variable IS in this runtime.  The record
+// length is the LEN parameter's current value, read off the descriptor
+// exactly as the ``fstring_dyn`` overload above reads it off its own; the
+// bytes are its allocated storage.  Without this overload the internal READ
+// had no candidate at all (measured: gap_dg_newunit_5's ``read(message, *)
+// this`` on ``character(len=:), allocatable :: message``).
+inline read_builder sscanf(const fortran_char& buf, const char* fmt = nullptr) {
+    if (fmt) {
+        return read_builder(buf.data(), buf.len(), fmt);
+    }
+    FILE* fp = fmemopen(const_cast<char*>(buf.data()), buf.len(), "r");
+    read_builder r(fp); r.owns_fp = true;
+    return r;
+}
+
 // ═══════════════════════════════════════════════════════════════
 // INQUIRE builders — by unit or by file
 //

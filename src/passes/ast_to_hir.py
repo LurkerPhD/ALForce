@@ -1114,8 +1114,6 @@ class FortranASTToHIRPass(Pass):
         if not isinstance(node, dict):
             return False
         tt = node.get("__type__", "")
-        if __import__('os').environ.get('F2C_DBG_AS'):
-            print('DBG alias', tt, node.get('name'), 'known=', 's' in self._known_arrays, flush=True)
         if tt == "Identifier":
             return True
         if tt == "MemberAccess":

@@ -999,6 +999,12 @@ class InterfaceBlock(ASTNode):
     # it.  A bare ``FUNCTION F(...)`` declares its type inside the body and
     # is absent here.
     proc_return_types: dict = field(default_factory=dict)
+    # proc_name → the FUNCTION's RESULT variable name (``RESULT(bar)``, lower-
+    # cased; absent when the head writes no RESULT clause).  The interface
+    # body is the procedure's declaration (F2018 15.4.3.2), so this is the
+    # only statement of the name a separate module procedure's body assigns
+    # to reach the function result.
+    proc_result_names: dict = field(default_factory=dict)
     # proc_name → {dummy name → declared type text} (``CLASS(*)``,
     # ``INTEGER``, ``TYPE(t)``).  An interface body IS the declared procedure
     # (F2018 15.4.3.2), so a call THROUGH a ``PROCEDURE(iface)`` dummy takes

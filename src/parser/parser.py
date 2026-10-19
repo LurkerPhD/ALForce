@@ -326,6 +326,23 @@ class FortranParser(_ExprMixin):
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
             self.advance()
 
+    def skip_to_stmt_end(self) -> None:
+        """Skip tokens until the current STATEMENT ends (EOL, ';' or EOF).
+
+        F2018 6.3.2 makes ``;`` a statement separator, so a header may be
+        followed on the SAME line by the next statement
+        (``type t; integer :: x; end type``).  ``skip_to_eol`` stops only at
+        the newline and therefore swallows every later statement of the line
+        — including the construct's own END, after which the block runs on
+        into whatever follows (measured: gap_dg_generic_15's one-line
+        ``TYPE odbase`` swallowed the module's INTERFACE block, so the generic
+        never resolved and ``odfname_`` was emitted undefined).
+        """
+        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF) and not (
+                self.peek().kind == TokenKind.DELIMITER
+                and self.peek().value == ";"):
+            self.advance()
+
     def _require_progress(self, iter_start: int) -> None:
         """Fail loudly when a body loop would re-parse the same token forever.
 
@@ -2007,6 +2024,7 @@ class FortranParser(_ExprMixin):
         params: List[Dict[str, Any]] = []
         is_func = False
         ret_type = ""
+        result_name = ""
         dummy_decls: List[ASTNode] = []
         for stmt in host_body:
             if not isinstance(stmt, InterfaceBlock):
@@ -2017,6 +2035,7 @@ class FortranParser(_ExprMixin):
             params = [{"type": "variable", "name": d}
                       for d, _attrs in order]
             ret_type = (stmt.proc_return_types or {}).get(low, "")
+            result_name = (stmt.proc_result_names or {}).get(low, "")
             is_func = bool(ret_type)
             # F2018 15.4.3.2: the interface body IS the procedure's
             # declaration.  A separate module procedure writes neither its
@@ -2083,6 +2102,7 @@ class FortranParser(_ExprMixin):
         if is_func:
             unit: _PrefixFlags = Function(name=name, params=params,
                                           return_type=ret_type,
+                                          result_name=result_name,
                                           source_file=self.source_file,
                                           line=line)
         else:
@@ -2266,7 +2286,12 @@ class FortranParser(_ExprMixin):
         # every ``y%c`` stayed untyped (H008).
         if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             name = self.advance().value
-        self.skip_to_eol()
+        # The header ends at the STATEMENT end, not at the newline: a
+        # one-line ``type t; integer :: x; end type`` is legal (F2018 6.3.2)
+        # and skipping to EOL dropped the members AND the END TYPE, so the
+        # block ran on into the next statement of the module
+        # (gap_dg_generic_15's INTERFACE block).
+        self.skip_to_stmt_end()
 
         tdecl = TypeDeclaration(name=name, source_file=self.source_file,
                                 extends=parent_name)
@@ -2905,6 +2930,9 @@ class FortranParser(_ExprMixin):
                     continue
                 if ret_type is not None:
                     iface.proc_return_types[proc_name.lower()] = ret_type
+                if self._iface_result:
+                    iface.proc_result_names[proc_name.lower()] = \
+                        self._iface_result
                 # The RESULT variable's NAME (``RESULT(d)`` or the function's
                 # own name) — captured at the head by
                 # ``_parse_interface_bind_c_name`` — identifies which body

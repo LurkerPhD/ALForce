@@ -142,6 +142,12 @@ class LowerContext:
     # must be told which (see ``is_array_result_var``).
     array_result_var: str = ""
     entry_names: Set[str] = field(default_factory=set)  # ENTRY point names
+    # The HOST unit's ENTRY point names, for a CONTAINS child: they denote the
+    # host's ONE result variable (F2018 15.6.2.4), so a child's assignment to
+    # one writes the host's result storage.  ``entry_names`` cannot carry
+    # them — that field is the CURRENT unit's own entries, and the child's
+    # scope is a different one.
+    parent_entry_names: Set[str] = field(default_factory=set)
     unit_param_names: Set[str] = field(default_factory=set)  # current unit's OWN signature params
 
     # ── Global knowledge ──
@@ -2104,8 +2110,17 @@ def _host_result_var_name(name: str, ctx: LowerContext) -> Optional[str]:
     # (F2018 15.6.2.4); with one, only the RESULT name denotes it.  Either
     # way the comparison is against the HOST's names, which is what makes a
     # child's own same-named dummy a shadow rather than a capture.
+    #
+    # The host's ENTRY names denote that same variable: a function and every
+    # one of its ENTRY points share ONE result variable (F2018 15.6.2.4), and
+    # the host's slot is named after the UNIT.  A child that assigns an entry
+    # name therefore writes the host's ``_ret_<unit>_`` slot, exactly as its
+    # own body would (measured: gap_dg_parent_result_ref_3's ``sub2`` writing
+    # ``g``, an ENTRY of function ``f``).
     host_result = info.get("result_name") or ctx.parent_unit_name
-    if name != host_result or not _is_host_associated(name, ctx):
+    is_host_entry = name in (ctx.parent_entry_names or set())
+    if not (name == host_result or is_host_entry) \
+            or not _is_host_associated(name, ctx):
         return None
     # Scalar result: the host's ``_ret_<unit>_`` slot.  Array result: the
     # host's body-local view, whose identifier is the result variable's own

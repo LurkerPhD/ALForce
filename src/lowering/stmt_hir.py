@@ -7449,6 +7449,17 @@ def _decl_should_skip(vname: str, sym: Any, ctx: LowerContext) -> Optional[str]:
     # Skip RESULT variable (maps to function return var)
     if ctx.result_name and vname == ctx.result_name and not is_array_result_var(vname, ctx):
         return "RESULT variable"
+    # An ENTRY point's name is the SHARED result variable, not a local: a
+    # function and every one of its ENTRY points denote ONE result variable
+    # (F2018 15.6.2.4), so ``integer :: f, g`` inside ``function f ... entry
+    # g`` declares that one object under both spellings.  Lowering ``g`` as a
+    # local made the entry's ``g = 99`` write a shadowing variable while the
+    # returned slot stayed untouched (measured: gap_dg_parent_result_ref_3).
+    if (ctx.current_hu is not None
+            and getattr(ctx.current_hu, 'kind', None) == HirUnitKind.FUNCTION
+            and vname in ctx.entry_names
+            and not is_array_result_var(vname, ctx)):
+        return "ENTRY result variable"
     # Skip parameters (declared in function signature)
     # Only the CURRENT unit's own signature params are skipped — ENTRY-only
     # dummies (dummy args of an ENTRY, not of this function) must be

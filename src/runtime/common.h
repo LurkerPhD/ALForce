@@ -2170,15 +2170,36 @@ inline arr<U, 1> transfer(const arr<V, K>& src, const arr<U, M>& mold, S size) {
                                                             : dst_bytes);
     return r;
 }
-// MOLD's SHAPE with no SIZE: the result has MOLD's type AND shape (F2018
-// 16.9.209) and takes the source's leading bits.  A container mold therefore
-// yields a container — the general ``transfer(const T&, const U&)`` instead
-// returned a value-initialized ``arr`` object after copying bits into its
-// FIELDS, and the caller read an empty, corrupt array.
+// MOLD's TYPE, NO SIZE: F2018 16.9.209 makes the result the smallest
+// rank-one array that can hold SOURCE's bits — ``transfer(1d0, [.true.])``
+// has TWO elements (8 bytes of SOURCE in 4-byte elements), not MOLD's own
+// extent of one.  Taking MOLD's capacity truncated SOURCE to the mold's size,
+// so a round trip through a narrower mold lost the upper bits (measured:
+// gap_dg_pr32136's ``transfer(transfer(sqrt(2d0), [.true.]), [0d0], 1)``
+// returned 8.5e-315 instead of sqrt(2)).
 template<typename T, typename U, int M>
-inline arr<U, 1> transfer(const T& src, const arr<U, M>& mold) {
-    const int n = static_cast<int>(mold.capacity());
+inline arr<U, 1> transfer(const T& src, const arr<U, M>& /*mold*/) {
+    const std::size_t bytes = sizeof(T);
+    const int n = static_cast<int>((bytes + sizeof(U) - 1) / sizeof(U));
     return transfer<T, U, int>(src, U{}, n);
+}
+
+// The NO-SIZE form with an ARRAY SOURCE: the bytes that travel are the
+// source's ELEMENT DATA, so the count is its capacity times its element size.
+// Without this the general scalar overload above would take ``sizeof(arr)``
+// — the container's own fields — and read a heap pointer as data.
+template<typename V, int K, typename U, int M>
+inline arr<U, 1> transfer(const arr<V, K>& src, const arr<U, M>& /*mold*/) {
+    const std::size_t src_bytes =
+        static_cast<std::size_t>(src.capacity()) * sizeof(V);
+    const int n = static_cast<int>((src_bytes + sizeof(U) - 1) / sizeof(U));
+    arr<U, 1> r(std::array<int, 1>{n > 0 ? n : 1});
+    if (n <= 0) { r.clear(); return r; }
+    std::memset(r.data(), 0, static_cast<std::size_t>(n) * sizeof(U));
+    const std::size_t dst_bytes = static_cast<std::size_t>(n) * sizeof(U);
+    std::memcpy(r.data(), src.data(), src_bytes < dst_bytes ? src_bytes
+                                                            : dst_bytes);
+    return r;
 }
 
 // The same form with a CHARACTER LITERAL as MOLD and NO SIZE

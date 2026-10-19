@@ -918,6 +918,9 @@ class LowerToCppIRPass(Pass):
     # later method, which is what these declarations provide.
     _current_unit_name: str
     _current_entry_names: Set[str]
+    # The HOST unit's ENTRY names while a CONTAINS child is being lowered;
+    # empty otherwise (see ``LowerContext.parent_entry_names``).
+    _current_parent_entry_names: Set[str]
     _current_contained_names: Set[str]
     _current_result_name: str
     _current_array_result_var: str
@@ -1022,6 +1025,8 @@ class LowerToCppIRPass(Pass):
             result_name=cur_result_name,
             array_result_var=getattr(self, '_current_array_result_var', ''),
             entry_names=getattr(self, '_current_entry_names', set()).copy(),
+            parent_entry_names=getattr(
+                self, '_current_parent_entry_names', set()).copy(),
             unit_param_names=getattr(self, '_current_unit_param_names', set()).copy(),
             global_symbols=self._global_symbols,
             contained_names=getattr(self, '_current_contained_names', set()).copy(),
@@ -3895,6 +3900,12 @@ class LowerToCppIRPass(Pass):
             saved_result_name = self._current_result_name
             saved_unit_param_names = self._current_unit_param_names
             saved_parent_unit_name = getattr(self, '_current_parent_unit_name', '')
+            saved_parent_entry_names: Set[str] = getattr(
+                self, '_current_parent_entry_names', set())
+            # A CONTAINS child sees the host's ENTRY names by host
+            # association, and those names denote the host's ONE result
+            # variable (F2018 15.6.2.4).
+            self._current_parent_entry_names = entry_names_of(hu)
             # ``_current_hu`` is the per-unit authority the result-slot and
             # declared-type questions read; a child's lowering moves it, and
             # everything after this call belongs to the HOST (or to an ENTRY
@@ -3956,6 +3967,7 @@ class LowerToCppIRPass(Pass):
             self._current_result_name = saved_result_name
             self._current_unit_param_names = saved_unit_param_names
             self._current_parent_unit_name = saved_parent_unit_name
+            self._current_parent_entry_names = saved_parent_entry_names
             self._current_hu = saved_current_hu
             self._invalidate_lctx()  # context restored to parent
             ret_type = saved_ret_type
@@ -4078,6 +4090,8 @@ class LowerToCppIRPass(Pass):
             file_id=file_id or "")
         self._current_unit_param_names = {hp.name.lower() for hp in hu.params}
         self._current_entry_names = entry_names_of(hu)
+        # A top-level unit has no host, so no host entries reach it.
+        self._current_parent_entry_names = set()
         self._current_contained_names = {
             c.name.lower() for c in getattr(hu, 'contains', []) if c.name}
         raw_result_name = getattr(

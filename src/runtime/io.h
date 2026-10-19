@@ -2909,22 +2909,25 @@ struct read_builder {
                         got_token = true;
                     }
                 }
-            } else if constexpr (std::is_same_v<T, f2c_i4>
-                                 || std::is_same_v<T, int>) {
+            } else if constexpr (std::is_integral_v<T>) {
+                // EVERY integer kind reads as a decimal TOKEN: the Fortran
+                // value is a number, and the storage width is a property of
+                // the declaration, not of how the item is read.  Listing the
+                // kinds was a second, narrower statement of "this is an
+                // integer" and it missed INTEGER*1 / INTEGER*2, which fell to
+                // the byte-wise ``fscanf("%s")`` below — that wrote the
+                // token's CHARACTERS into the two-byte object, so
+                // gap_dg_unit_1's ``read(lun,*) anum`` over an INTEGER(KIND=2)
+                // turned the written 5 into 53 (the bytes '5' and '\0').
+                // The WRITE side carries dedicated small-kind branches; the
+                // read side needs none, because strtoll already answers the
+                // value for any width.
                 char tok[256];
                 if (read_list_token(fp, tok, sizeof(tok)) && tok[0]) {
                     char* stop = nullptr;
                     long long iv = std::strtoll(tok, &stop, 10);
                     // A REAL-looking token assigned to an INTEGER is a
                     // conversion error, not a silent truncation.
-                    if (stop != tok && *stop == '\0') { val = (T)iv; n = 1; }
-                    else got_token = true;
-                }
-            } else if constexpr (std::is_same_v<T, f2c_i8>) {
-                char tok[256];
-                if (read_list_token(fp, tok, sizeof(tok)) && tok[0]) {
-                    char* stop = nullptr;
-                    long long iv = std::strtoll(tok, &stop, 10);
                     if (stop != tok && *stop == '\0') { val = (T)iv; n = 1; }
                     else got_token = true;
                 }

@@ -776,6 +776,13 @@ FORTRAN_INTRINSIC_TO_C = {
     # (measured: gap_dg_zero_sized_9 at i8_gfortran).
     "ANY":         "f2c::any<f2c_l{w}>",
     "ALL":         "f2c::all<f2c_l{w}>",
+    # PARITY(MASK[,DIM]) — F2018 16.9.148: the same logical reduction as
+    # ANY/ALL (same operand, same DIM selector, same result kind — the
+    # operand's), folding the elements' truth values with XOR instead of
+    # OR/AND.  Absent, the name took the external path and emitted
+    # ``parity_``, a symbol nothing defines, so the translated file did not
+    # LINK (gap_dg_parity_1).
+    "PARITY":      "f2c::parity<f2c_l{w}>",
     "COUNT": "f2c::count<f2c_i{w}>",
     "CSHIFT":      "f2c::cshift",
     "EOSHIFT":     "f2c::eoshift",

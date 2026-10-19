@@ -2595,6 +2595,41 @@ inline typename reduce_shape<R, N>::type count(const arr<T, N>& a, int dim) {
         [](R c) { return c; }, [](int) { return true; });
 }
 
+// ── PARITY ────────────────────────────────────────────────────────
+// F2018 16.9.148: PARITY(MASK[,DIM]) is .TRUE. when an ODD number of
+// MASK's selected elements are true.  It is the same logical reduction as
+// ANY/ALL (same MASK operand, same DIM selector, same result kind — the
+// operand's), differing only in the fold: the accumulator is the running
+// XOR of the elements' truth values, and the identity is .FALSE., which is
+// what makes a zero-sized MASK answer .FALSE. (16.9.148: "if MASK has zero
+// size the result is false").
+//
+// Without an entry in ``intrinsics.FORTRAN_INTRINSIC_TO_C`` the name took
+// the external path and emitted ``parity_``, a symbol nothing defines, so
+// the whole translated file failed to LINK (gap_dg_parity_1).
+//
+// The two shapes are exactly PARITY's own argument list — there is no MASK
+// actual to admit, so no masked form exists to mirror ANY/ALL's.
+template<typename R = f2c_l4, typename A,
+         typename = array_like_rank1<A>,
+         typename = std::enable_if_t<is_logical_elem<array_elem_t<A>>::value, int>>
+inline R parity(const A& a) {
+    bool odd = false;
+    for (int i = 0; i < (int)a.capacity(); i++)
+        if (static_cast<bool>(a.data()[i])) odd = !odd;
+    return R(odd);
+}
+template<typename R = f2c_l4, typename T, int N,
+         typename std::enable_if_t<is_logical_elem<T>::value, int> = 0>
+inline typename reduce_shape<R, N>::type parity(const arr<T, N>& a, int dim) {
+    return reduce_dim<R>(
+        a, dim, R(0),
+        [](R c, T v, int) {
+            return R(static_cast<bool>(c) != static_cast<bool>(v));
+        },
+        [](R c) { return c; }, [](int) { return true; });
+}
+
 // The DIM + MASK forms, array mask and scalar mask.  These are the shapes the
 // masking tests are written at — `SUM(A, 1, M)` (16.9.121's full argument
 // list) and `MAXLOC(A, 1, .FALSE.)` (gap_dg_scalar_mask_1) — and the mask is

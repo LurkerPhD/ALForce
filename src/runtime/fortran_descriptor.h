@@ -578,7 +578,7 @@ public:
         static_assert(Rank == 1,
                       "whole-array assignment from an elemental expansion "
                       "(a = REAL(b) / a = SQRT(b)) is defined at rank 1 only");
-        arr<typename implied_do<Func, R>::value_type, 1> val = to_array(ido);
+        arr<typename implied_do<Func, R>::leaf_type, 1> val = to_array(ido);
         const ptrdiff_t n = static_cast<ptrdiff_t>(val.capacity());
         _realloc_like(val);
         const ptrdiff_t m = size() < n ? size() : n;
@@ -2273,7 +2273,7 @@ inline auto to_array_like(const implied_do<Func, R>& ido, const A& like) {
     // this expansion has by construction (``_arr_rank_of``, the same
     // default the element-wise operators read).
     constexpr int Rank = _arr_rank_of<std::decay_t<A>>::value;
-    using T = typename implied_do<Func, R>::value_type;
+    using T = typename implied_do<Func, R>::leaf_type;
     std::array<int, Rank> dims;
     for (int k = 0; k < Rank; ++k) dims[k] = static_cast<int>(like.extent(k));
     arr<T, Rank> r(dims);

@@ -2740,10 +2740,18 @@ inline arr<T, N> cshift(const arr<T, N>& a, S shift) {
 // ``dim``-coordinate of every element is shifted by the scalar ``shift``,
 // wrapping around the dimension's extent.  Implemented generically over N
 // via column-major linear decode — no per-rank overloads.
+//
+// The RESULT's lower bound is 1 in every dimension, not the operand's
+// (F2018 16.9.50: CSHIFT's result has the shape of ARRAY, and a function
+// result's bounds are 1 unless the standard says otherwise — measured on
+// gfortran 15, ``LBOUND(CSHIFT(a,-1))`` on ``a(-1:1,-1:1)`` answers (1,1),
+// where copying the operand's bounds answered (-1,-1)).  The same rule
+// applies to EOSHIFT, PACK's VECTOR form and UNPACK, whose result bounds
+// each implementation below states the same way.
 template<typename T, int N>
 inline arr<T, N> cshift(const arr<T, N>& a, f2c_i4 shift, int dim) {
     arr<T, N> r;
-    r._dims = a.dims(); r._lb = a._lb;
+    r._dims = a.dims(); r._lb.fill(1);
     r._data.resize(a.capacity()); r._p = r._data.data();
     if (a.capacity() == 0) return r;
     // An ABSENT optional INTEGER actual arrives as 0 (the lowering's
@@ -2824,7 +2832,7 @@ template<typename T, int N, int M>
 inline arr<T, N> cshift(const arr<T, N>& a, const arr<f2c_i4, M>& shift,
                         int dim) {
     arr<T, N> r;
-    r._dims = a.dims(); r._lb = a._lb;
+    r._dims = a.dims(); r._lb.fill(1);
     r._data.resize(a.capacity()); r._p = r._data.data();
     if (a.capacity() == 0) return r;
     // An ABSENT optional INTEGER actual arrives as 0 (the lowering's
@@ -2953,7 +2961,7 @@ template<typename T, int N>
 inline arr<T, N> _eoshift_impl(const arr<T, N>& a, f2c_i4 shift, int dim,
                                T boundary) {
     arr<T, N> r;
-    r._dims = a.dims(); r._lb = a._lb;
+    r._dims = a.dims(); r._lb.fill(1);
     r._data.resize(a.capacity()); r._p = r._data.data();
     if (a.capacity() == 0) return r;
     // An ABSENT optional INTEGER actual arrives as 0 (the lowering's
@@ -3000,7 +3008,7 @@ template<typename T, int N, typename B,
 inline arr<T, N> _eoshift_impl(const arr<T, N>& a, f2c_i4 shift, int dim,
                                const B& boundary) {
     arr<T, N> r;
-    r._dims = a.dims(); r._lb = a._lb;
+    r._dims = a.dims(); r._lb.fill(1);
     r._data.resize(a.capacity()); r._p = r._data.data();
     if (a.capacity() == 0) return r;
     if (dim == 0) dim = 1;
@@ -3139,7 +3147,7 @@ template<typename T, int N, int M, typename B,
 inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_i4, M>& shift,
                          int dim, B boundary) {
     arr<T, N> r;
-    r._dims = a.dims(); r._lb = a._lb;
+    r._dims = a.dims(); r._lb.fill(1);
     r._data.resize(a.capacity()); r._p = r._data.data();
     if (a.capacity() == 0) return r;
     // An ABSENT optional INTEGER actual arrives as 0 (the lowering's
@@ -3312,7 +3320,7 @@ inline arr<T, N> _eoshift_arr_boundary_impl(const arr<T, N>& a,
                                             const arr<B, K>& boundary,
                                             int dim) {
     arr<T, N> r;
-    r._dims = a.dims(); r._lb = a._lb;
+    r._dims = a.dims(); r._lb.fill(1);
     r._data.resize(a.capacity()); r._p = r._data.data();
     if (a.capacity() == 0) return r;
     if (dim == 0) dim = 1;                 // DIM omitted → 1
@@ -3509,7 +3517,7 @@ inline arr<T, M> pack(const arr<T, N>& a, const arr<L, N>& mask,
                       const arr<T, M>& vector) {
     const long long na = a.capacity();
     const auto* md = mask.data();
-    arr<T, M> r; r._dims = vector.dims(); r._lb = vector._lb;
+    arr<T, M> r; r._dims = vector.dims(); r._lb.fill(1);
     r._data.resize((int)vector.capacity()); r._p = r._data.data();
     const long long cap = (long long)vector.capacity();
     const T* vd = vector._is_view() ? vector._view_ptr : vector._data.data();
@@ -3566,7 +3574,7 @@ template<typename T, int N, typename L, int M,
          typename std::enable_if_t<is_scalar_mask<L>::value &&
                                    (M == 1), int> = 0>
 inline arr<T, M> pack(const arr<T, N>& a, L mask, const arr<T, M>& vector) {
-    arr<T, M> r; r._dims = vector.dims(); r._lb = vector._lb;
+    arr<T, M> r; r._dims = vector.dims(); r._lb.fill(1);
     r._data.resize((int)vector.capacity()); r._p = r._data.data();
     const long long cap = (long long)vector.capacity();
     const T* vd = vector._is_view() ? vector._view_ptr : vector._data.data();
@@ -3635,7 +3643,7 @@ template<typename T, int N, typename L, int K, int M,
 inline arr<T, M> pack(const arr<T, N>& a, const arr<L, K>& mask,
                       const arr<T, M>& vector) {
     const long long na = a.capacity();
-    arr<T, M> r; r._dims = vector.dims(); r._lb = vector._lb;
+    arr<T, M> r; r._dims = vector.dims(); r._lb.fill(1);
     r._data.resize((int)vector.capacity()); r._p = r._data.data();
     const long long cap = (long long)vector.capacity();
     const T* vd = vector._is_view() ? vector._view_ptr : vector._data.data();
@@ -3685,7 +3693,7 @@ inline arr<T, N> unpack(const arr<T, 1>& vec, const arr<L, N>& mask,
                         S fill_val) {
     T fill = static_cast<T>(fill_val);
     long long nm = mask.capacity();
-    arr<T, N> r; r._dims = mask.dims(); r._lb = mask._lb;
+    arr<T, N> r; r._dims = mask.dims(); r._lb.fill(1);
     r._data.resize((int)nm); r._p = r._data.data();
     std::fill(r._data.begin(), r._data.end(), fill);
     const auto* md = mask.data();
@@ -3714,7 +3722,7 @@ template<typename V, typename T, int N, typename L>
 inline arr<T, N> unpack(const arr<V, 1>& vec, const arr<L, N>& mask,
                         const arr<T, N>& field) {
     long long nm = mask.capacity();
-    arr<T, N> r; r._dims = mask.dims(); r._lb = mask._lb;
+    arr<T, N> r; r._dims = mask.dims(); r._lb.fill(1);
     r._data.resize((int)nm); r._p = r._data.data();
     const T* fd = field._is_view() ? field._view_ptr : field._data.data();
     for (long long i = 0; i < nm; ++i) r._data.data()[i] = fd[i];
@@ -3748,7 +3756,7 @@ template<typename T, int N, typename L, typename S,
                           && std::is_assignable_v<T&, const S&>, int> = 0>
 inline arr<T, N> unpack(const arr<T, 1>& vec, const arr<L, N>& mask, S field) {
     long long nm = mask.capacity();
-    arr<T, N> r; r._dims = mask.dims(); r._lb = mask._lb;
+    arr<T, N> r; r._dims = mask.dims(); r._lb.fill(1);
     r._data.resize((int)nm); r._p = r._data.data();
     // A CHARACTER element is filled element by element: its WIDTH may be
     // the value's own (``fstring_dyn`` — a deferred-length result), in which

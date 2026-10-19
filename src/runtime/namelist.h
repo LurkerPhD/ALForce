@@ -19,6 +19,7 @@
 // it was redefined.  370 LAPACK units died on it:
 //   error: redefinition of 'void f2c_strcpy(...)' etc., in TESTING/EIG/dget54.cpp
 #include "unit_manager.h"
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -187,6 +188,62 @@ inline int _nml_int_width() {
     }
 }
 
+// The REAL field gfortran writes in a namelist value.  Unlike the INTEGER
+// field it is RIGHT-justified in a field of 16 and always followed by the
+// value separator, so a record reads ` A=  1.00000000    ,` — one blank
+// before the name, then 16 columns, then the comma.
+//
+// The value spelling is G editing at 9 significant digits (F2018 13.7.2.3.3):
+// an effective width of 16 leaves no room for the E form's exponent, so
+// gfortran switches to it exactly when the plain form cannot fit, which is
+// |x| >= 1e9 or 0 < |x| < 0.1.  The decimal count follows from the same 9
+// digits: one is spent on the digit before the point.  The field itself is
+// G editing's: a 12-column mantissa area (right-justified) and a 4-column
+// exponent area that is blank in the fixed form.  Measured against gfortran
+// 15.2 over the whole range, including the boundary values (9.99999972E-10,
+// 1.00000000E+09, 123456792.) — this is the ONE spelling of a namelist REAL,
+// for both the scalar and the array elements.
+static inline std::string _nml_real_text(double value) {
+    char text[64];
+    const float x = (float)value;
+    if (x == 0.0f) {
+        std::snprintf(text, sizeof(text), "%.8f", 0.0);
+    } else {
+        const double ax = std::fabs((double)x);
+        if (ax < 0.1 || ax >= 1e9) {
+            std::snprintf(text, sizeof(text), "%.8E", (double)x);
+        } else {
+            const int int_digits = ax >= 1.0
+                ? (int)std::floor(std::log10(ax)) + 1 : 0;
+            int decimals = 9 - int_digits;
+            if (decimals < 0) decimals = 0;
+            std::snprintf(text, sizeof(text), "%.*f", decimals, (double)x);
+            // G editing keeps a decimal point even when no fractional digit
+            // is left (`123456792.`), which the fixed form drops.
+            if (decimals == 0) std::strcat(text, ".");
+        }
+    }
+    // G editing's own FIELD layout: the mantissa is right-justified in
+    // w-e-1 = 11 columns... no: 16 - 4 (exponent area) = 12 columns, and the
+    // exponent occupies a fixed 4-column area after it — blank in the fixed
+    // form, `E-10`/`E+09` in the exponent form.  A value written straight
+    // into 16 columns put the digits one place too far right.
+    std::string mantissa(text);
+    std::string exponent;
+    const std::size_t epos = mantissa.find('E');
+    if (epos != std::string::npos) {
+        exponent = mantissa.substr(epos);
+        mantissa.erase(epos);
+    }
+    std::string field;
+    if (mantissa.size() < 12)
+        field.assign(12 - mantissa.size(), ' ');
+    field += mantissa;
+    if (exponent.size() < 4) field.append(4 - exponent.size(), ' ');
+    field += exponent;
+    return field;
+}
+
 struct namelist_write_builder {
     FILE* fp;
     //: The DELIM= in force for CHARACTER values — see ``_delimiter``.  A
@@ -228,9 +285,10 @@ struct namelist_write_builder {
     namelist_write_builder& add(const char* varname, T value) {
         std::string vn = varname;
         for (auto& c : vn) c = toupper((unsigned char)c);
-        fprintf(fp, " %s= ", vn.c_str());
-        fprintf(fp, F2C_FMT_REAL, (f2c_r4)value);
-        fprintf(fp, ",\n");
+        // The field's own leading blank is part of the layout, so the name
+        // is followed by "=" and the 16-column field supplies the rest.
+        fprintf(fp, " %s=", vn.c_str());
+        fprintf(fp, "%16s,\n", _nml_real_text((double)value).c_str());
         return *this;
     }
 
@@ -375,8 +433,8 @@ struct namelist_write_builder {
                 else
                     fprintf(fp, "(%.16g,%.16g),", (double)e.r, (double)e.i);
             } else if constexpr (std::is_floating_point_v<T>) {
-                fprintf(fp, F2C_FMT_REAL, (f2c_r4)value.flat_elem(i));
-                fprintf(fp, ",");
+                fprintf(fp, "%16s,",
+                        _nml_real_text((double)value.flat_elem(i)).c_str());
             } else {
                 fprintf(fp, "%s,",
                         _nml_int_text((long long)value.flat_elem(i),

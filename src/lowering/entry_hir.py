@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.calling import (
     needs_hidden_char_len, is_hidden_len_param, hidden_len_param_name,
-    ownership_attrs,
+    ownership_attrs, value_copy_flag,
 )
 from src.abi.names import F2C_INTEGER_CTOR
 from src.type_mapping import f2c_len_type_name, bind_c_interop_element_type
@@ -397,6 +397,7 @@ def _build_entry_params(entry: HirEntry, hu: HirUnit, ctx: PassContext,
         entry_params.append(CppParam(name=safe_pname, cpp_name=_cpp_name, type=ptype,
                                      is_void_ptr=not _is_value, is_assumed_char=is_ac,
                                      is_const=_is_const, is_value=_is_value,
+                                     is_value_copy=value_copy_flag(hp, hu.is_bind_c),
                                      is_bind_c_byaddr=_is_byaddr,
                                      **ownership_attrs(gs_sym),
                                      bind_c_abi_type=_c_abi))

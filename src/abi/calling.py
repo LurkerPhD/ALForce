@@ -12,6 +12,25 @@ from src.abi.mangle import DEFAULT_TARGET
 from src.cpp_ir.nodes import CppParam
 
 
+def value_copy_flag(param: Any, is_bind_c: bool) -> bool:
+    """Whether a dummy is a Fortran VALUE *copy* at the ``void*`` ABI.
+
+    F2018 8.5.9: VALUE makes the dummy a copy of the actual, so a definition
+    in the body must not reach the caller.  Under BIND(C) the whole argument
+    is passed by value instead (``CppParam.is_value``), which is a different
+    crossing; outside BIND(C) the slot still holds the actual's address and
+    the copy is made in the prologue (``CppParam.is_value_copy``).
+
+    The attribute is the DUMMY's, so every builder of a ``CppParam`` must ask
+    it — a top-level unit, an ENTRY point, and a CONTAINS child lowered to a
+    lambda.  Only the first did, so a VALUE dummy of an internal procedure
+    stayed by-reference and the body's assignment wrote through to the
+    caller (measured: gap_dg_value_1's ``integer(8), value :: i`` in the
+    internal ``bar``, which left the caller's ``i`` at 99).
+    """
+    return bool(getattr(param, 'is_value', False)) and not bool(is_bind_c)
+
+
 def ownership_attrs(sym: Any) -> dict:
     """The ALLOCATABLE / INTENT(OUT) ABI attributes a dummy's SYMBOL declares.
 

@@ -20,7 +20,7 @@ from src.abi.mangle import safe_ident
 from src.hir.nodes import HirUnit
 from src.abi.calling import (
     needs_hidden_char_len, is_hidden_len_param, hidden_len_param_name,
-    ownership_attrs,
+    ownership_attrs, value_copy_flag,
 )
 from src.lowering.expr_hir import LowerContext, mangle_external_module_extents
 from src.abi.names import F2C_INTEGER_CTOR
@@ -97,7 +97,7 @@ def build_unit_params(hu: HirUnit, ctx: LowerContext, has_alt_return: bool,
         _is_byaddr = bool(hu.is_bind_c) and not bool(hp.is_value)
         # Fortran VALUE outside BIND(C): same copy semantics, same void* ABI
         # (see CppParam.is_value_copy).
-        _is_value_copy = bool(hp.is_value) and not bool(hu.is_bind_c)
+        _is_value_copy = value_copy_flag(hp, hu.is_bind_c)
         # BIND(C) non-VALUE: the boundary is the C declaration, so an array
         # dummy is a pointer to its ELEMENT and a `character(kind=c_char)` is
         # `char` — never the Fortran view type the body binds over it.  The

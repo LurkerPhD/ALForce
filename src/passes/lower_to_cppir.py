@@ -37,7 +37,8 @@ from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident, unique_suffix as _unique_suffix
 from src.symbol_table import ScopedSymbolTable, unit_scope_key
 
-from src.abi.calling import needs_hidden_char_len, hidden_len_param_name
+from src.abi.calling import (needs_hidden_char_len, hidden_len_param_name,
+                             value_copy_flag)
 from src.type_mapping import arr_type_name, ARR_TEMPLATE, f2c_len_type_name
 from src.pipeline_utils import try_int as _try_int, PipelineError
 
@@ -3855,6 +3856,7 @@ class LowerToCppIRPass(Pass):
                 is_void_ptr=True, is_optional=hp.is_optional,
                 is_assumed_char=hp.is_assumed_char,
                 assumed_char_len_expr=_c_declared_len,
+                is_value_copy=value_copy_flag(hp, child_hu.is_bind_c),
                 **_own_attrs(_csym)))
             if needs_hidden_char_len(hp.is_assumed_char, ptype):
                 # Same hidden-length ABI as top-level units

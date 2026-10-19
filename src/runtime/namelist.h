@@ -189,8 +189,12 @@ inline int _nml_int_width() {
 
 struct namelist_write_builder {
     FILE* fp;
-    namelist_write_builder(FILE* f, const char* gname)
-        : fp(f) {
+    //: The DELIM= in force for CHARACTER values — see ``_delimiter``.  A
+    //: member rather than a lookup because the builder is handed a FILE*,
+    //: and the CALLER (``write_namelist``) is the one that knows the unit.
+    char delim = '"';
+    namelist_write_builder(FILE* f, const char* gname, char d = '"')
+        : fp(f), delim(d) {
         std::string gn = gname;
         for (auto& c : gn) c = toupper((unsigned char)c);
         fprintf(fp, " &%s\n", gn.c_str());
@@ -230,17 +234,48 @@ struct namelist_write_builder {
         return *this;
     }
 
+    //: The DELIMITER a CHARACTER value is written in, or '\0' for none.
+    //
+    // NAMELIST output states a CHARACTER object at its FULL declared width
+    // (F2018 12.6.4.8), so the blanks that pad a short value are part of the
+    // value — and without a delimiter they are indistinguishable from the
+    // record's own spacing.  A value that is entirely blanks then reads back
+    // as no value at all (measured: gap_dg_namelist_56 writes
+    // ``character(5) :: str(4)`` whose last element is blank, and its own
+    // read left that element untouched).
+    //
+    // WHICH delimiter is the open connection's DELIM= (F2018 12.5.6.8),
+    // exactly as list-directed output reads it — ``write.h`` already answers
+    // that question for ``fstring`` this way, and reading the same setting
+    // here is what keeps the two output paths agreeing.  The default is the
+    // standard's (QUOTE when DELIM= was not stated), ``DELIM='NONE'`` states
+    // it explicitly and is honoured, and a delimiter occurring INSIDE the
+    // value is doubled (12.5.6.8: "the delimiter character is doubled").
+    char _delimiter() const { return delim; }
+
+    // The one spelling of a CHARACTER namelist value: its own characters, at
+    // their own width, inside the connection's delimiter with any occurrence
+    // of that delimiter doubled.
+    std::string _delimited(const char* data, std::size_t len) const {
+        const char q = _delimiter();
+        if (q == '\0') return std::string(data, len);
+        std::string out(1, q);
+        for (std::size_t i = 0; i < len; ++i) {
+            if (data[i] == q) out.push_back(q);
+            out.push_back(data[i]);
+        }
+        out.push_back(q);
+        return out;
+    }
+
     // fstring write (character variable)
     template<size_t N>
     namelist_write_builder& add(const char* varname, const f2c::fstring<N>& value) {
         std::string vn = varname;
         for (auto& c : vn) c = toupper((unsigned char)c);
         fprintf(fp, " %s=", vn.c_str());
-        // Write as space-padded string
-        char buf[N + 1] = {};
-        std::memcpy(buf, value.data(), N);
-        buf[N] = '\0';
-        fprintf(fp, "%s", buf);
+        // Write as space-padded string, delimited (see ``_delimited``).
+        fprintf(fp, "%s", _delimited(value.data(), N).c_str());
         fprintf(fp, ",\n");
         return *this;
     }
@@ -317,8 +352,8 @@ struct namelist_write_builder {
                 // `size()`/`data()` (fstring, fstring_dyn, substr_proxy), so
                 // the width is the element's own.
                 const std::size_t L = value.flat_elem(i).size();
-                std::string sv(value.flat_elem(i).data(), L);
-                fprintf(fp, "%s", sv.c_str());
+                fprintf(fp, "%s,",
+                        _delimited(value.flat_elem(i).data(), L).c_str());
             } else if constexpr (_nml_kind_of<T>() == _nml_kind::logical) {
                 fprintf(fp, "%s,", static_cast<bool>(value.flat_elem(i)) ? "T" : "F");
             } else if constexpr (_nml_kind_of<T>() == _nml_kind::complex) {
@@ -341,14 +376,9 @@ struct namelist_write_builder {
                                       _nml_int_width<T>()).c_str());
             }
         }
-        // The record closes with the value separator.  The numeric and
-        // logical arms already wrote one after every value (a comma is what
-        // separates them), so only the CHARACTER arm — whose values the
-        // padding separates — needs it here, and it is what makes the
-        // record read back as a list the group may continue.
-        if constexpr (_nml_kind_of<T>() == _nml_kind::character) {
-            fprintf(fp, ",");
-        }
+        // Every arm writes the value separator after each value, so the
+        // record already ends with one and the group reads back as the list
+        // it was written as.
         fprintf(fp, "\n");
         return *this;
     }
@@ -1519,9 +1549,24 @@ private:
 };
 
 // Convenience entry points
+// The DELIM= a connection states for CHARACTER output (F2018 12.5.6.8),
+// or the standard's default (QUOTE) when it states none.  ONE reading of the
+// setting for namelist output — the same ``unit_info.delim`` list-directed
+// output already consults in ``write.h``.
+inline char namelist_delimiter(int unit) {
+    std::string d;
+    if (unit > 0) {
+        try { d = f2c::units().get_info(unit).delim; } catch (...) {}
+    }
+    for (auto& c : d) c = (char)toupper((unsigned char)c);
+    if (d == "NONE") return '\0';
+    if (d == "APOSTROPHE") return '\'';
+    return '"';
+}
+
 inline namelist_write_builder write_namelist(int unit, const char* group_name) {
     FILE* fp = f2c::units().get_transfer_fp(unit);
-    return namelist_write_builder(fp, group_name);
+    return namelist_write_builder(fp, group_name, namelist_delimiter(unit));
 }
 
 inline namelist_read_builder read_namelist(int unit, const char* group_name) {

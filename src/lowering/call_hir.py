@@ -7,6 +7,7 @@ ABI argument wrapping is delegated to ``src.abi.call_lowering``
 """
 
 from __future__ import annotations
+import re
 from typing import (Any, Dict, List, Optional, Protocol, Tuple, TypeGuard,
                     Union)
 
@@ -133,6 +134,54 @@ def _lower_call_arg_expr(ea: Optional[HirExpr], ctx: LowerContext) -> CppExpress
                     inner=CppVariableRef(
                         name=f"{_a_gs.cpp_name or ea.name.lower()}._ptr"))
     return _lower_arg_expr(ea, ctx)
+
+def _dummy_bound_text(lb: str, stmt: Any, callee_params: list,
+                      ctx: LowerContext) -> str:
+    """A callee dummy's declared LOWER BOUND, stated at the CALL SITE.
+
+    An assumed-shape dummy's bound may name one of the CALLEE's own dummies
+    (``REAL, DIMENSION(i:) :: x``).  The specification expression is
+    evaluated in the callee's scope, where ``i`` is associated with the
+    call's actual for that dummy (F2018 15.5.4.4), so the value the caller
+    must put in the descriptor is the ACTUAL's — the dummy's own name is not
+    a variable of the caller's scope at all.  Emitting the bound text
+    verbatim named one that does not exist there (measured:
+    gap_dg_assumed_dummy_1, whose ``call foo (y, j)`` emitted
+    ``from_contiguous(y.data(), {...}, {i})``).
+
+    The association is the signature's own parameter list against this
+    call's actuals — the same pairing every other slot in this function
+    reads — so nothing is re-derived here.  A bound that names no dummy (a
+    module constant, or a literal) is returned unchanged.
+    """
+    if not lb:
+        return lb
+    bound: Dict[str, str] = {}
+    for _k, _hp in enumerate(callee_params or []):
+        _hname = (getattr(_hp, 'name', '') or '').lower()
+        if not _hname or _k >= len(getattr(stmt, 'args', []) or []):
+            continue
+        _a = stmt.args[_k]
+        _ea = _a.expr if isinstance(_a, HirCallArg) else _a
+        if _ea is None:
+            continue
+        _rendered = _lower_call_arg_expr(_ea, ctx)
+        _txt = _rendered.render() if _rendered is not None else ""
+        if _txt:
+            bound[_hname] = _txt
+
+    def _sub(m: "re.Match") -> str:
+        _n = m.group(0).lower()
+        _r = bound.get(_n)
+        if _r is None:
+            return m.group(0)
+        # A compound actual keeps its precedence: ``n+1`` must not become
+        # the operand of the surrounding ``static_cast<ptrdiff_t>(...)``
+        # unparenthesised.
+        return _r if _r.replace('_', '').isalnum() else f"({_r})"
+
+    return re.sub(r"[A-Za-z_]\w*", _sub, lb)
+
 
 def _call_arg_is_raw_ptr(ea: Optional[HirExpr], ctx: LowerContext) -> bool:
     """True when *ea* is an assumed-size array dummy (raw T* pointer).
@@ -886,7 +935,9 @@ def _build_call_args(stmt: HirCall, ctx: LowerContext,
                 # element (i − lb_dummy + lb_actual).
                 _lbs = _hp_dims.lower_bounds or ["1"] * _rank
                 _lb_str = ", ".join(
-                    f"static_cast<ptrdiff_t>({lb})" for lb in _lbs)
+                    f"static_cast<ptrdiff_t>("
+                    f"{_dummy_bound_text(lb, stmt, callee_params, ctx)})"
+                    for lb in _lbs)
                 _desc_args = [_data,
                               CppLiteral(value="{" + _dims + "}"),
                               CppLiteral(value="{" + _lb_str + "}")]

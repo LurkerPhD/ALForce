@@ -1289,8 +1289,19 @@ def passed_object_arg_abi(target: str, ctx: LowerContext) -> str:
 
 def _build_call_expr(name: str, call_args: List[CppExpression],
                      ctx: LowerContext,
-                     declaring_module: str = "") -> CppExpression:
-    """Build the call expression with the correct ABI call wrapper."""
+                     declaring_module: str = "",
+                     alt_return_index: bool = False) -> CppExpression:
+    """Build the call expression with the correct ABI call wrapper.
+
+    ``alt_return_index`` says the reference carries alternate-return
+    specifiers (F2018 15.6.4): the callee then RETURNS the selected
+    alternate's index as an INTEGER, which is the same answer
+    ``unit_signature`` gives the callee's own definition (``has_alt_return``
+    overrides a SUBROUTINE's void result).  A call through a procedure
+    pointer has to SPELL that return type in its cast — it was hardcoded
+    ``void``, so the dispatch read the value out of a void call
+    ("void value not ignored", gap_dg_altreturn_5).
+    """
     gs = ctx.global_symbols
     callee_sym = gs.get(name)
     # ── BIND(C) interface procedure → bare C symbol ──
@@ -1310,8 +1321,10 @@ def _build_call_expr(name: str, call_args: List[CppExpression],
         # through the void* ABI parameter / mangled external symbol.
         ptr_name = param_void_ptr_name(CppParam(
             name=name, type=CppFundamentalType("void", 0), is_void_ptr=True))
+        from src.type_mapping import int_type_name as _itn
         return CppFunctionPtrCall(
-            ptr_name=ptr_name, return_type="void",
+            ptr_name=ptr_name,
+            return_type=(_itn(ctx.int_width) if alt_return_index else "void"),
             n_args=len(call_args), call_args=call_args)
     _child_ident = contained_ident(name, ctx)
     if _child_ident is not None:
@@ -1483,7 +1496,8 @@ def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]
 
     call_expr = _build_call_expr(name, call_args, ctx,
                                  declaring_module=getattr(
-                                     stmt, 'binding_module', '') or '')
+                                     stmt, 'binding_module', '') or '',
+                                 alt_return_index=bool(alt_returns))
 
     if alt_returns:
         return _build_alt_return_stmts(call_expr, alt_returns, extra_stmts, ctx)

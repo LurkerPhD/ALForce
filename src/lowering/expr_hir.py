@@ -3563,8 +3563,22 @@ def _lower_substring_ref(expr: HirSubstringRef,
             # ``T member[N]`` declaration that no longer exists
             # (type_mapping.derived_type_member_to_cpp_member emits
             # ``farrs``/``arr`` for every member array, ALLOCATABLE or not).
-            return CppSubstringRef(name="", safe_name=tgt_s, lo=lo, hi=hi,
-                                   step=step, is_char_array=True)
+            #
+            # ``numeric_slice`` marks a NON-CHARACTER element.  The two
+            # spellings differ where it matters: a numeric member renders
+            # ``m({lo, hi[, step]})`` — the container's own brace section —
+            # and, crucially, an ELIDED bound renders as the open-form tag
+            # resolved by the object.  Without the flag the renderer emits
+            # the bare member whenever a bound is elided, so the section
+            # ``d%data(i:)`` arrived at its call site as the WHOLE array
+            # (measured: gap_dg_internal_pack_8, where the callee then read
+            # the wrong elements).  ``.slice_stride`` — the character-array
+            # spelling — is not a member of every container either.
+            return CppSubstringRef(
+                name="", safe_name=tgt_s, lo=lo, hi=hi,
+                step=step, is_char_array=True,
+                numeric_slice=not _member_is_char_member(
+                    ctx, expr.target, expr.name))
 
     gs = ctx.global_symbols
     name = expr.name.lower()

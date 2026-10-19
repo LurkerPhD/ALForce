@@ -6484,7 +6484,11 @@ def _lower_member_ptr_assign(stmt: HirPointerAssignment,
         # own bounds (F2018 9.7.1.2, ``p => a``).
         _b = getattr(stmt, 'array_bounds', None)
         if getattr(stmt, 'is_array', False) and _b:
-            if _b[0] is None and _b[1] is None:
+            # A STEPPED whole-bounds spelling (``p => a(::2)``) is NOT the
+            # whole array — every second element is a section — so the
+            # whole-array identify below requires an absent stride too.
+            if _b[0] is None and _b[1] is None \
+                    and (len(_b) < 3 or _b[2] is None):
                 _whole = lower_expr(stmt.target, ctx)
                 if _whole is None:
                     return None
@@ -6493,7 +6497,9 @@ def _lower_member_ptr_assign(stmt: HirPointerAssignment,
                     args=[lhs, _whole]))]
             _tname = getattr(stmt.target, 'name', '') or ''
             _sec = lower_expr(HirSubstringRef(name=_tname.lower(),
-                                              start=_b[0], end=_b[1]), ctx)
+                                              start=_b[0], end=_b[1],
+                                              step=_b[2] if len(_b) > 2 else None),
+                              ctx)
             if _sec is not None:
                 return [CppExprStmt(expr_obj=CppFunctionCall(
                     name=_rn("PTR_ARRAY_BIND_SECTION"),
@@ -7170,7 +7176,12 @@ def _lower_array_ptr_bind(stmt: HirPointerAssignment, ctx: LowerContext, p_ref: 
         # materialized-value guard reads as a temporary and refuses
         # (measured: gap_dg_pointer_assign_4's ``p => a(:)``).
         _tgt_name = getattr(stmt.target, 'name', '') or ''
-        if stmt.array_bounds[0] is None and stmt.array_bounds[1] is None:
+        # A STEPPED whole-bounds spelling (``p => a(::2)``) is a section, not
+        # the whole array — the stride selects every second element.
+        _no_step = (len(stmt.array_bounds) < 3
+                    or stmt.array_bounds[2] is None)
+        if stmt.array_bounds[0] is None and stmt.array_bounds[1] is None \
+                and _no_step:
             _whole = _own_module_ref_or_ident(
                 _tgt_name.lower(), ctx,
                 _safe_array_name(_tgt_name.lower()))
@@ -7179,7 +7190,9 @@ def _lower_array_ptr_bind(stmt: HirPointerAssignment, ctx: LowerContext, p_ref: 
                 args=[p_ref, _whole]))])
         _sec = HirSubstringRef(name=_tgt_name.lower(),
                                start=stmt.array_bounds[0],
-                               end=stmt.array_bounds[1])
+                               end=stmt.array_bounds[1],
+                               step=(stmt.array_bounds[2]
+                                     if len(stmt.array_bounds) > 2 else None))
         _sec_expr = lower_expr(_sec, ctx)
         if _sec_expr is not None:
             return _with_bound([CppExprStmt(expr_obj=CppFunctionCall(

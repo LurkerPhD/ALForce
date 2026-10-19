@@ -2784,9 +2784,18 @@ public:
             default: return range(it[0], it[1], it[2]);
         }
     }
+// One sectioned subscript: `arr::slice` treats its range as a CONTIGUOUS run,
+// so a stepped triplet (`A(9:1:-1)`) has to take `slice_stride` — exactly the
+// choice `arr::operator()(F2C_SEC_B)` makes for the same spelling.  Routing
+// every section through `slice` silently selected the elements BETWEEN the
+// bounds instead of every step-th one (measured: gap_dg_dependency_22's
+// `uda(1)%ia(9:1:-1)`, which also made the assignment read the destination it
+// was writing).
 #define F2C_FARRS_SEC_OP1(T1)                                              \
     auto operator()(T1 x1) {                                               \
-        return _as_arr().slice(_as_range(x1)); }
+        range _r = _as_range(x1);                                          \
+        return _r.step == 1 ? _as_arr().slice(_r)                          \
+                            : _as_arr().slice_stride(_r); }
 #define F2C_FARRS_SEC_OP2(T1, T2)                                          \
     auto operator()(T1 x1, T2 x2) {                                        \
         int _o[R], _s[R], _c[R], _e[R];                                    \
@@ -5231,7 +5240,7 @@ inline int resize_like(D& dst, const A& a) { return dst.resize_like(a); }
 // every other section spelling in this header reads.
 template<typename T>
 inline arr<T, 1> ptr_array_section(T* base, std::size_t size,
-                                   int lo, int hi, int st, int lb) {
+                                   int lo, int hi, int st, int lb, int es) {
     // ``0`` markers: an ELIDED bound, resolved against this object's own
     // span — the same contract ``f2c::arr``'s section uses, and the reason
     // ``p(l:)`` / ``p(:u)`` reach here as a literal zero.
@@ -5240,11 +5249,20 @@ inline arr<T, 1> ptr_array_section(T* base, std::size_t size,
     if (st == 1) {
         assert(lo >= lb && hi <= lb + static_cast<int>(size) - 1
                && "pointer-array section out of bounds");
-        return arr<T, 1>(base + (lo - lb), hi - lo + 1);
+        // ``es`` is the association's stride: the pointer's element k lives
+        // at ``base[k * es]``, so a contiguous run of pointer elements is a
+        // run of storage only when ``es == 1`` — otherwise it still has to
+        // be gathered, which is the walk below.
+        if (es == 1) return arr<T, 1>(base + (lo - lb), hi - lo + 1);
+        int n1 = hi - lo + 1;
+        arr<T, 1> r1(n1);
+        for (int i = 0; i < n1; ++i) r1.data()[i] = base[(lo - lb + i) * es];
+        return r1;
     }
     int n = section_count(lo, hi, st);
     arr<T, 1> r(n);
-    for (int i = 0; i < n; ++i) r.data()[i] = base[(lo - lb) + i * st];
+    for (int i = 0; i < n; ++i)
+        r.data()[i] = base[((lo - lb) + i * st) * es];
     return r;
 }
 
@@ -5257,22 +5275,29 @@ inline arr<T, 1> ptr_array_section(T* base, std::size_t size,
 // 1 here made every open section of a non-unity-bound pointer both
 // out-of-bounds (``t(0:)`` tripped the section assert) and offset by the
 // bound difference.
+//
+// The ASSOCIATION's own stride travels too (``st``): the bounds above are
+// indices into the pointer, so the walk that reaches the storage must step
+// the association's stride, exactly as the brace form does.
 template<typename T>
 inline arr<T, 1> ptr_array_open_section_impl(const T* base, std::size_t size,
-                                             all_bound, int lb = 1) {
+                                             all_bound, int lb = 1,
+                                             int st = 1) {
     return ptr_array_section(const_cast<T*>(base), size,
-                             lb, lb + static_cast<int>(size) - 1, 1, lb);
+                             lb, lb + static_cast<int>(size) - 1, 1, lb, st);
 }
 template<typename T>
 inline arr<T, 1> ptr_array_open_section_impl(const T* base, std::size_t size,
-                                             upto_bound t, int lb = 1) {
-    return ptr_array_section(const_cast<T*>(base), size, lb, t.hi, 1, lb);
+                                             upto_bound t, int lb = 1,
+                                             int st = 1) {
+    return ptr_array_section(const_cast<T*>(base), size, lb, t.hi, 1, lb, st);
 }
 template<typename T>
 inline arr<T, 1> ptr_array_open_section_impl(const T* base, std::size_t size,
-                                             from_bound t, int lb = 1) {
+                                             from_bound t, int lb = 1,
+                                             int st = 1) {
     return ptr_array_section(const_cast<T*>(base), size, t.lo,
-                             lb + static_cast<int>(size) - 1, 1, lb);
+                             lb + static_cast<int>(size) - 1, 1, lb, st);
 }
 
 // Fortran array pointer to a SECTION value: ``p => a(lo:)``.  The section
@@ -5290,6 +5315,7 @@ inline void ptr_array_bind_section(ptr_array<T>& p, const arr<T, N>& target) {
     p.data_ = const_cast<T*>(target.data());
     p.size_ = static_cast<std::size_t>(target.capacity());
     p.owns_ = false;
+    p.stride_ = 1;
     // A section's own bounds default to 1 (F2018 9.7.1.1).
     p.lb_ = 1;
     int _e[7] = {0, 0, 0, 0, 0, 0, 0};
@@ -5306,20 +5332,19 @@ inline void ptr_array_bind_section(ptr_array<T>& p, const arr<T, N>& target) {
 // and stride, and its storage is the parent array's, which is exactly the
 // non-owning association a pointer to a section needs.
 //
-// A STEPPED section (stride != 1) has no contiguous representation in a
-// ``ptr_array``, which stores a base pointer and a length; the association
-// is refused loudly rather than silently binding the wrong elements — the
-// same choice the materialized-value check above makes.
+// A STEPPED section (``p => a(1:9:2)``) designates every ``stride``-th
+// element, and F2018 9.7.1 makes that a perfectly good association target.
+// The proxy STATES the stride — the same field ``slice_stride`` produced —
+// so the association records it rather than refusing the program.  Measured
+// by the reference compiler: ``p => a(1:9:2)`` gives ``size(p) == 5`` with
+// ``is_contiguous(p)`` false, i.e. the pointer keeps the section's stride.
 template<typename T>
 inline void ptr_array_bind_section(
         ptr_array<T>& p, typename arr<T, 1>::slice_proxy target) {
-    if (target._stride != 1)
-        throw std::invalid_argument(
-            "pointer assignment to a stepped section: a pointer holds a "
-            "contiguous run, and this section's elements are not adjacent");
     p.data_ = target._start;
     p.size_ = static_cast<std::size_t>(target._count);
     p.owns_ = false;
+    p.stride_ = target._stride;
     // A section's own bounds default to 1 (F2018 9.7.1.1).
     p.lb_ = 1;
     p.set_shape(1, &target._count);
@@ -5342,6 +5367,7 @@ inline void ptr_array_bind_whole(ptr_array<T>& p, const A& target) {
     p.data_ = const_cast<T*>(target.data());
     p.size_ = static_cast<std::size_t>(target.capacity());
     p.owns_ = false;
+    p.stride_ = 1;
     p.lb_ = 1;
     p.lbs_[0] = 1;
     int _e[7] = {0, 0, 0, 0, 0, 0, 0};
@@ -5367,6 +5393,7 @@ inline void ptr_array_bind_whole(ptr_array<T>& p, const A& target) {
     p.data_ = const_cast<T*>(target.base());
     p.size_ = static_cast<std::size_t>(target.size());
     p.owns_ = false;
+    p.stride_ = 1;
     p.lb_ = 1;
     p.lbs_[0] = 1;
     int _e[7] = {0, 0, 0, 0, 0, 0, 0};
@@ -5380,15 +5407,15 @@ inline void ptr_array_bind_whole(ptr_array<T>& p, const A& target) {
 
 template<typename T>
 inline arr<T, 1> ptr_array<T>::operator()(all_bound t) const {
-    return ptr_array_open_section_impl(data_, size_, t, lb_);
+    return ptr_array_open_section_impl(data_, size_, t, lb_, stride_);
 }
 template<typename T>
 inline arr<T, 1> ptr_array<T>::operator()(upto_bound t) const {
-    return ptr_array_open_section_impl(data_, size_, t, lb_);
+    return ptr_array_open_section_impl(data_, size_, t, lb_, stride_);
 }
 template<typename T>
 inline arr<T, 1> ptr_array<T>::operator()(from_bound t) const {
-    return ptr_array_open_section_impl(data_, size_, t, lb_);
+    return ptr_array_open_section_impl(data_, size_, t, lb_, stride_);
 }
 
 // The pointer array's materialization (declared in f2c_ptr_array.h): a copy
@@ -5399,7 +5426,7 @@ template<typename T>
 inline arr<T, 1> ptr_array<T>::to_arr() const {
     arr<T, 1> r(static_cast<int>(size_));
     if (data_ != nullptr)
-        for (std::size_t i = 0; i < size_; ++i) r.data()[i] = data_[i];
+        for (std::size_t i = 0; i < size_; ++i) r.data()[i] = flat_elem(i);
     return r;
 }
 
@@ -5427,12 +5454,17 @@ inline void ptr_array<T>::assign_elements(const arr<T, 1>& a) {
         data_ = new (std::nothrow) T[n > 0 ? n : 1]();
         owns_ = data_ != nullptr;
         size_ = data_ ? static_cast<std::size_t>(n) : 0;
+        // The pointer now owns a fresh contiguous buffer, so the previous
+        // association's stride no longer describes it — it would walk this
+        // new storage by a step that only the OLD target had.
+        stride_ = 1;
         lb_ = 1;
         for (int k = 0; k < 7; ++k) lbs_[k] = 1;
     }
     if (data_) {
         for (int i = 0; i < n && i < static_cast<int>(size_); ++i)
-            data_[i] = static_cast<T>(a.data()[i]);
+            flat_elem(static_cast<std::size_t>(i)) =
+                static_cast<T>(a.data()[i]);
     }
 }
 

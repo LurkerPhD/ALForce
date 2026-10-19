@@ -4186,7 +4186,17 @@ struct write_builder {
         if (!fp || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
-            _unf_append_bytes(parr.data(), sizeof(T) * parr.size());
+            // A stepped association is not a contiguous run, so its elements
+            // are appended one at a time — the same walk the formatted
+            // branches below take.  A contiguous association keeps the bulk
+            // record it has always written.
+            if (parr.elem_stride() == 1) {
+                _unf_append_bytes(parr.data(), sizeof(T) * parr.size());
+            } else {
+                for (size_t _i = 0; _i < parr.size(); ++_i) {
+                    _unf_append_bytes(&parr.flat_elem(_i), sizeof(T));
+                }
+            }
         } else if (fmt) {
             for (size_t _i = 0; _i < parr.size(); ++_i) {
                 write_one_fmt(parr.flat_elem(_i));

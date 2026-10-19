@@ -32,9 +32,16 @@ struct from_bound;
 // section-count rule are complete — the one rule for how many elements a
 // section subscript denotes (``section_count``) lives there, and this header
 // is included before it.
+// ``lo``/``hi``/``st`` are expressed in the POINTER's own elements, and
+// ``es`` is the number of raw storage elements one such step covers — the
+// association's stride (1 for every contiguous pointer, so the parameter is
+// inert there).  The bounds are resolved once, in pointer elements, and the
+// storage walk multiplies by ``es``: ``p => a(1:9:2)`` makes ``p(2:)`` the
+// pointer's elements 2..5, which are ``a``'s 3rd, 5th, 7th and 9th.
 template<typename T>
 f2c::arr<T, 1> ptr_array_section(T* base, std::size_t size,
-                                 int lo, int hi, int st, int lb = 1);
+                                 int lo, int hi, int st, int lb = 1,
+                                 int es = 1);
 
 
 // Rank a descriptor-shaped binding target states, or 0 when it states none.
@@ -54,8 +61,27 @@ struct ptr_array {
     std::size_t size_ = 0;
     // Lower bound of dimension 1.  ALLOCATE(p(lo:hi)) keeps ``lo`` as the
     // pointer's own bound (F2018 9.7.1.2), and every access below is
-    // ``data_[i - lb_]``; a fresh association resets it to 1.
+    // ``data_[(i - lb_) * stride_]``; a fresh association resets it to 1.
     int lb_ = 1;
+    // FLAT element stride of the association — the distance between
+    // consecutive elements of the object the pointer designates.
+    //
+    // A POINTER may be associated with an array SECTION whose elements are
+    // not adjacent (F2018 9.7.1 R927: ``p => a(1:9:2)``), and the
+    // association then denotes every second element of ``a`` — exactly what
+    // the reference compiler keeps (``-fdump-tree-original`` records the
+    // section's stride in the descriptor; ``size(p)`` is 5 and
+    // ``is_contiguous(p)`` is false for that association).  This container
+    // stored only a base pointer and a length, so every strided association
+    // was REFUSED at the call site (the loud guard this field replaces) —
+    // the representation, not the program, was the limit.
+    //
+    // 1 for every contiguous association (a whole array, an allocation, a
+    // contiguous section), which is what makes the field inert everywhere
+    // else.  It applies to the FLAT (column-major) walk: a rank-N
+    // association is materialized before it is bound, so only a rank-1
+    // association ever sets it.
+    int stride_ = 1;
     // Per-dimension lower bounds, for a rank-N association.  A pointer's
     // bounds ARE its target's (F2018 9.7.1.2), and a target declared
     // ``b(-5:5, 10:20, 0:3)`` states one per dimension — recording only
@@ -97,6 +123,13 @@ struct ptr_array {
     T* data() { return data_; }
     const T* data() const { return data_; }
     std::size_t size() const { return size_; }
+    // The association's flat element stride (1 unless the pointer designates
+    // a stepped SECTION).  Exposed because ``data()`` names the FIRST
+    // element's address, not a contiguous run: a consumer that copies
+    // ``size()`` elements from ``data()`` — unformatted I/O — would take the
+    // elements between them instead.  Asked here, every such consumer makes
+    // the same decision ``flat_elem`` does.
+    int elem_stride() const { return stride_; }
     // ── Bounds, for the LBOUND/UBOUND inquiries ───────────────────────
     // A pointer array's own bounds are the ones its allocation/target gave
     // it.  This representation records only the element COUNT, so the
@@ -129,11 +162,11 @@ struct ptr_array {
 
     T& flat_elem(std::size_t i) {
         assert(data_ != nullptr || size_ == 0);
-        return data_[i];
+        return data_[i * static_cast<std::size_t>(stride_)];
     }
     const T& flat_elem(std::size_t i) const {
         assert(data_ != nullptr || size_ == 0);
-        return data_[i];
+        return data_[i * static_cast<std::size_t>(stride_)];
     }
 
     // Fortran 1-based () indexing
@@ -157,11 +190,11 @@ struct ptr_array {
 
     T& operator()(int i) {
         assert(data_ != nullptr || size_ == 0);
-        return data_[i - lb_];
+        return data_[(i - lb_) * stride_];
     }
     const T& operator()(int i) const {
         assert(data_ != nullptr || size_ == 0);
-        return data_[i - lb_];
+        return data_[(i - lb_) * stride_];
     }
 
     // Rank-2 indexing ``p(i, j)`` — COLUMN-major, the Fortran order every
@@ -172,11 +205,13 @@ struct ptr_array {
     // records one lower bound, exactly as its declaration does).
     T& operator()(int i, int j) {
         assert(data_ != nullptr || size_ == 0);
-        return data_[(i - lb_) + (j - lbound(1)) * extent(0)];
+        return data_[((i - lb_) + (j - lbound(1)) * extent(0)) *
+                     stride_];
     }
     const T& operator()(int i, int j) const {
         assert(data_ != nullptr || size_ == 0);
-        return data_[(i - lb_) + (j - lbound(1)) * extent(0)];
+        return data_[((i - lb_) + (j - lbound(1)) * extent(0)) *
+                     stride_];
     }
 
     // Rank 3+ indexing — the same column-major rule (first subscript varies
@@ -190,12 +225,14 @@ struct ptr_array {
     template<typename... Rest>
     T& operator()(int i, int j, int k, Rest... rest) {
         assert(data_ != nullptr || size_ == 0);
-        return data_[_flat_index(i, j, k, rest...)];
+        return data_[_flat_index(i, j, k, rest...) *
+                     static_cast<std::size_t>(stride_)];
     }
     template<typename... Rest>
     const T& operator()(int i, int j, int k, Rest... rest) const {
         assert(data_ != nullptr || size_ == 0);
-        return data_[_flat_index(i, j, k, rest...)];
+        return data_[_flat_index(i, j, k, rest...) *
+                     static_cast<std::size_t>(stride_)];
     }
 
     // Section notation over the pointer-array view: ``p({2, 3})`` is the
@@ -227,7 +264,11 @@ struct ptr_array {
         int hi = il.size() >= 2 ? it[1] : lo;
         int st = il.size() >= 3 && it[2] ? it[2] : 1;
         T* base = as_const ? const_cast<T*>(data_) : data_;
-        return ptr_array_section<T>(base, size_, lo, hi, st, lb_);
+        // ``st`` stays in the pointer's own elements; the association's
+        // stride is the raw-element scale the section walk applies, so
+        // ``p => a(1:9:2)`` then ``p(2:4:2)`` composes without either one
+        // having to know the other's units.
+        return ptr_array_section<T>(base, size_, lo, hi, st, lb_, stride_);
     }
 
     // The OPEN-BOUND tags (``p(:)`` / ``p(:hi)`` / ``p(lo:)``): only the array
@@ -271,7 +312,7 @@ struct ptr_array {
     // resolves elsewhere and is a loud build failure, not a silent
     // reinterpretation.
     ptr_array& operator=(const T& v) {
-        for (std::size_t i = 0; i < size_; ++i) data_[i] = v;
+        for (std::size_t i = 0; i < size_; ++i) flat_elem(i) = v;
         return *this;
     }
 
@@ -358,6 +399,7 @@ struct ptr_array {
         data_ = first;
         size_ = last - first;
         owns_ = false;
+        stride_ = 1;
         lb_ = 1;
         for (int k = 0; k < 7; ++k) lbs_[k] = 1;
     }
@@ -367,6 +409,7 @@ struct ptr_array {
         data_ = nullptr;
         size_ = count;
         owns_ = false;
+        stride_ = 1;
     }
 
     // ALLOCATE: allocate heap memory (mimics Fortran ALLOCATE).  Returns the
@@ -385,6 +428,7 @@ struct ptr_array {
         data_ = new (std::nothrow) T[n]();
         size_ = data_ ? n : 0;
         owns_ = data_ != nullptr;
+        stride_ = 1;   // fresh storage is contiguous
         lb_ = 1;   // a fresh allocation has the default lower bound
         for (int k = 0; k < 7; ++k) lbs_[k] = 1;
         return owns_ ? 0 : 1;
@@ -415,6 +459,7 @@ struct ptr_array {
         data_ = nullptr;
         size_ = 0;
         owns_ = false;
+        stride_ = 1;
     }
 
     // Fortran DEALLOCATE — frees only what ``resize`` allocated.  A pointer
@@ -430,6 +475,7 @@ struct ptr_array {
         data_ = nullptr;
         size_ = 0;
         owns_ = false;
+        stride_ = 1;
         return was ? 0 : 1;
     }
 
@@ -438,6 +484,7 @@ struct ptr_array {
         data_ = &target;
         size_ = 1;
         owns_ = false;
+        stride_ = 1;
     }
 
     // Fortran array pointer to array: p => arr  →  p.bind_to(arr)
@@ -446,6 +493,7 @@ struct ptr_array {
         data_ = target.data();
         size_ = static_cast<std::size_t>(target.capacity());
         owns_ = false;
+        stride_ = 1;
         // F2018 9.7.1.2: a whole-array target gives the pointer the TARGET's
         // bounds, so ``ap => a`` on ``a(100:104)`` makes ap(100) the same
         // element a(100) is.  A SECTION target does not come through here —
@@ -477,6 +525,7 @@ struct ptr_array {
         data_ = target.base();
         size_ = static_cast<std::size_t>(target.extent(0));
         owns_ = false;
+        stride_ = 1;
         // A descriptor-shaped target states its own rank (``_f2c_rank``, the
         // constant every array representation carries); without it the
         // binding recorded only the flat element count.
@@ -508,6 +557,7 @@ struct ptr_array {
         data_ = const_cast<T*>(target.data());
         size_ = static_cast<std::size_t>(target.capacity());
         owns_ = false;
+        stride_ = 1;
         lb_ = 1;
         int _e[7] = {0, 0, 0, 0, 0, 0, 0};
         constexpr int _r = std::decay_t<Arr>::_f2c_rank;
@@ -534,6 +584,7 @@ struct ptr_array {
         data_ = const_cast<T*>(target.data());
         size_ = target.size();
         owns_ = false;
+        stride_ = target.stride_;
         // F2018 9.7.1.2: the pointer's bounds ARE the target's — a target
         // allocated ``t(-1:5)`` gives ``p`` the lower bound -1, so ``p(1)``
         // designates the same element ``t(1)`` does.  Copying only the
@@ -556,6 +607,7 @@ struct ptr_array {
             data_ = arr.data() + (lo - 1);  // Fortran is 1-based
             size_ = static_cast<std::size_t>(hi - lo + 1);
             owns_ = false;
+            stride_ = 1;
         }
     }
 
@@ -567,6 +619,7 @@ struct ptr_array {
         data_ = nullptr;
         size_ = 0;
         owns_ = false;
+        stride_ = 1;
     }
 
     // Fortran array slice view: p(2:4) → p.slice({2, 4}) returns slice_view.
@@ -650,6 +703,7 @@ inline ptr_array<T> ptr_array_view(const A& a) {
     r.data_ = const_cast<T*>(static_cast<const T*>(a.data()));
     r.size_ = static_cast<std::size_t>(a.size());
     r.owns_ = false;
+    r.stride_ = 1;
     return r;
 }
 

@@ -2246,11 +2246,20 @@ class FortranASTToHIRPass(Pass):
                     tgt_name = value.get("name", "").lower()
                     lo_expr = self._convert_expr(range_pair[0]) if len(range_pair) > 0 and isinstance(range_pair[0], dict) else None
                     hi_expr = self._convert_expr(range_pair[1]) if len(range_pair) > 1 and isinstance(range_pair[1], dict) else None
+                    # A TRIPLET's stride is part of the section (F2018
+                    # 9.5.3.2): ``p => a(1:9:2)`` designates every SECOND
+                    # element.  Dropping it bound the pointer to the dense
+                    # run, so every later subscript through the pointer read
+                    # the wrong element (measured: gap_dg_internal_pack_8's
+                    # ``d%data => scratch(1:9:2)``).
+                    step_expr = self._convert_expr(range_pair[2]) \
+                        if len(range_pair) > 2 \
+                        and isinstance(range_pair[2], dict) else None
                     return HirPointerAssignment(
                         pointer_name=pointer_name,
                         target=HirVariable(name=tgt_name),
                         is_array=True,
-                        array_bounds=[lo_expr, hi_expr],
+                        array_bounds=[lo_expr, hi_expr, step_expr],
                         pointer_lower_bound=pointer_lb,
                         pointer_target=pointer_target,
                         label=label,

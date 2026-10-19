@@ -2170,6 +2170,32 @@ inline arr<U, 1> transfer(const arr<V, K>& src, const arr<U, M>& mold, S size) {
                                                             : dst_bytes);
     return r;
 }
+// MOLD written as a CHARACTER SECTION (``transfer(i, str(1:4))``).  The mold
+// is a CHARACTER whose LEN is ``size()`` — a RUN-TIME value — so the result
+// is the runtime's dynamic-width string; the general ``transfer(const T&,
+// const U&)`` instead deduced the PROXY type and tried to default-construct
+// it, which no proxy is (measured: gap_dg_transfer_check_2's "no matching
+// function for substr_proxy(<brace-enclosed initializer list>)").  Bytes past
+// SOURCE are zero-filled, the same deterministic reading the other overloads
+// take for the bits the standard leaves undefined.
+template<typename T, typename S>
+inline std::string transfer(const T& src, const substr_proxy<S>& mold) {
+    std::string r(mold.size(), '\0');
+    const std::size_t copy_n =
+        sizeof(T) < r.size() ? sizeof(T) : r.size();
+    if (copy_n) std::memcpy(&r[0], &src, copy_n);
+    return r;
+}
+
+// The same mold with an explicit SIZE: a rank-one CHARACTER array of SIZE
+// elements, exactly what the CHARACTER-LITERAL mold overload produces.
+template<typename T, typename S, typename N,
+         typename std::enable_if_t<std::is_integral_v<N>, int> = 0>
+inline arr<char, 1> transfer(const T& src, const substr_proxy<S>& /*mold*/,
+                             N size) {
+    return transfer<T, char, N>(src, char{}, size);
+}
+
 // MOLD's TYPE, NO SIZE: F2018 16.9.209 makes the result the smallest
 // rank-one array that can hold SOURCE's bits — ``transfer(1d0, [.true.])``
 // has TWO elements (8 bytes of SOURCE in 4-byte elements), not MOLD's own

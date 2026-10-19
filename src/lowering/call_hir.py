@@ -1458,7 +1458,11 @@ def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]
     # ── ELEMENTAL function → wrap with f2c::ido ──
     callee_sym = ctx.global_symbols.get(name)
     if callee_sym and getattr(callee_sym, 'is_elemental', False):
-        return _lower_elemental_call(name, stmt, ctx)
+        _elemental = _lower_elemental_call(name, stmt, ctx)
+        if _elemental is not None:
+            return _elemental
+        # No array operand: the call is ordinary, and its slots come from
+        # _build_call_args below (see _lower_elemental_call).
 
     # ── General subroutine call ──
     callee_info = ctx.callee_signatures.get(name, {})
@@ -1762,18 +1766,25 @@ def _lower_elemental_call(name: str, stmt: HirCall,
     if isinstance(array_size_expr, CppLiteral) \
             and (not str(array_size_expr.value).isdigit()
                  or int(array_size_expr.value) <= 0):
-        # No array argument / unknown extent: emit a plain ABI call.
-        call_args: List[CppExpression] = [
-            CppF2CArg(inner=lower_expr(a, ctx) or _NULLPTR,
-                      int_width=ctx.int_width,
-                      real_width=ctx.real_width)
-            for a in raw_args]
-        return [CppExprStmt(expr_obj=_call_expr(call_args))]
+        # No array argument / unknown extent: there is no element-wise
+        # expansion to write, so answer "not handled" and let the ORDINARY
+        # call path lower the statement.  Building the slots here was a
+        # second argument-wrapping rule beside ``_build_call_args``, and it
+        # disagreed with it: an actual bound to a plain (non-descriptor)
+        # dummy may be a scalar DESCRIPTOR, whose ``void*`` slot must carry
+        # the TARGET (``f2c::target_object``), not the descriptor object the
+        # blanket ``f2c::f2c_arg`` passes (measured: gap_dg_class_to_type_2's
+        # ``call subpr_elem(xx)`` on ``class(foo), allocatable :: xx``
+        # handed the callee its own descriptor as a ``foo`` — SEGV on the
+        # first write).  The expression form has always delegated here
+        # (``_lower_elemental_expr_call`` falls back to ``_lower_user_call``);
+        # the statement form now reads the same rule from the same place.
+        return None
 
     # Elemental: wrap the per-element ABI call in a loop.  Array args are
     # subscripted by the loop variable; scalars pass through unchanged.
     loop_var = CppVariableRef(name="_i")
-    call_args = [CppF2CArg(
+    call_args: List[CppExpression] = [CppF2CArg(
         inner=(_elementalize_expr(a, ctx, loop_var, _operand_names)
                if a is not None else _NULLPTR),
         int_width=ctx.int_width, real_width=ctx.real_width)

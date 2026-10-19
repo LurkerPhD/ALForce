@@ -64,8 +64,25 @@ inline typename std::decay<A>::type sign(A a, B b) {
     // answered +1.0.  INTEGER has no signed zero, and signbit of a negative
     // integer is the ordinary comparison.
     bool b_neg;
-    if constexpr (std::is_floating_point_v<T>) b_neg = std::signbit(bv);
-    else b_neg = bv < 0;
+    if constexpr (std::is_floating_point_v<T>) {
+        // ...and WHICH compiler is the reference decides what a negative zero
+        // is for it.  gfortran preserves the sign bit here; ifort's SIGN
+        // answers +|A| for B = -0.0 (measured: both compilers, SIGN(1.0,
+        // -0.0) and SIGN(1.0, FRACTION(-0.0))).  The runtime already states
+        // this per-compiler rule once for its zero SIGNS in editing
+        // (write.h ``target_zero_sign``); reading the same macro here keeps
+        // SIGN and the numeric editing of the same value from disagreeing —
+        // a signal the conformance suite checks by construction
+        // (gap_dg_fmt_fw_d's ``verify_fmt_w_d`` asks SIGN and then demands
+        // the '-' that F editing would have written).
+#if defined(F2C_FC_GFORTRAN)
+        b_neg = std::signbit(bv);
+#else
+        b_neg = bv < 0;
+#endif
+    } else {
+        b_neg = bv < 0;
+    }
     return b_neg ? -static_cast<T>(std::abs(av)) : static_cast<T>(std::abs(av));
 }
 

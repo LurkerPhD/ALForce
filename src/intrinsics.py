@@ -516,6 +516,14 @@ ELEMENTAL_ARRAY_IMPLIED_DO = frozenset({
     # candidate for either (measured: gap_dg_len_trim,
     # gap_dg_deferred_character_23, gap_dg_adjustl_1).
     "LEN_TRIM", "ADJUSTL", "ADJUSTR",
+    # ICHAR/IACHAR (F2018 16.9.87) and CHAR/ACHAR (16.9.47) are ELEMENTAL,
+    # and their runtime helpers take one CHARACTER scalar — ``ichar`` has no
+    # ARRAY overload at all, and CHAR maps to a bare ``static_cast<char>``
+    # which has no array form.  So an ARRAY argument applies the scalar
+    # helper per element through the generator, the same rule LEN_TRIM above
+    # states (measured: gap_dg_achar_4's ``iachar(transfer(string,...))``
+    # emitted ``f2c::ichar<f2c_i4>(f2c::arr<char,1>&)``).
+    "ICHAR", "IACHAR", "CHAR", "ACHAR",
     # AIMAG is elemental (F2018 16.9.15) and its runtime helper takes a
     # COMPLEX scalar only, so an ARRAY argument elementizes through the
     # generator (measured: gap_dg_intrinsic_pack_1,

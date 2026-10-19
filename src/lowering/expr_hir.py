@@ -3202,7 +3202,25 @@ def _is_array_designator(e: Any, ctx: LowerContext) -> bool:
     """
     from src.hir.nodes import HirArrayRef as _HARd, \
         HirSubstringRef as _HSRd, HirFunctionCall as _HFCd, \
-        HirVariable as _HVd
+        HirVariable as _HVd, HirMemberAccess as _HMAd
+    # A MEMBER whose declared type IS an array denotes that array
+    # (``t2%j`` of ``type(ty1) :: j(3)``), so a part reference from it is a
+    # whole-array part reference like any other (F2018 9.7.2).  The answer is
+    # the member's own declaration — ``ctx.struct_members``, the table
+    # ``_member_array_info`` reads — never a guess from the reference form.
+    # Without this branch a member-typed array base was judged SCALAR and the
+    # component reference lowered as a member of the CONTAINER
+    # (``t2.j.i(...)``: "farrs has no member named 'i'").  The spelling that
+    # exposed it went through an ASSOCIATE name, whose selector is rewritten
+    # into exactly this node shape by ast_to_hir.
+    if isinstance(e, _HMAd):
+        _sname = _resolve_struct_name(ctx, e.target)
+        if _sname and not e.indices:
+            _info = (ctx.struct_members or {}).get(_sname, {}).get(
+                (e.member or "").lower())
+            if _info is not None:
+                return isinstance(_info[0], _CAT)
+        return False
     if isinstance(e, _HFCd):
         return isinstance(getattr(e, 'cpp_type', None), _CAT)
     if isinstance(e, _HARd):
@@ -3457,6 +3475,29 @@ def _lower_substring_ref(expr: HirSubstringRef,
             _view = _part_ref_view(expr, ctx)
             if _view is None:
                 return None
+            if lo is not None and not _member_is_char_member(
+                    ctx, expr.target, expr.name):
+                # The range selects ELEMENTS of the part reference — unless
+                # the component is CHARACTER, where it can only be a
+                # substring of each element (``d%date(1:4)``).  Only the
+                # CHARACTER reading existed, so ``t2%j(1:3)%i`` on an INTEGER
+                # component emitted ``f2c::elem_substr(..., 1, 3)`` — a
+                # substring helper asked for the length of an ``int``
+                # (measured: gap_dg_associate_38).
+                #
+                # ``CppSliceRef`` over the RENDERED view: the view is already
+                # an expression, and the section of it is the runtime's own
+                # ``slice`` (part_ref_view::slice), which materializes the
+                # same value form ``to_arr()`` produces.  Spelling it as the
+                # structured node keeps the C++ syntax in the emitter.
+                return CppSliceRef(
+                    name=_view.render(),
+                    slices=[CppSliceRange(
+                        lo=lo.render(),
+                        hi=(hi.render() if hi is not None else ""),
+                        step=(step.render()
+                              if step is not None
+                              and not is_one_literal(step) else None))])
             if lo is not None:
                 _base = ("ELEM_SUBSTR" if hi is not None
                          else "ELEM_SUBSTR_FROM")
@@ -11073,6 +11114,29 @@ def _member_is_scalar_string(ctx: LowerContext, target_expr: Any,
     return isinstance(mtype, CppStringType)
 
 
+def _member_is_char_member(ctx: LowerContext, target_expr: Any,
+                           member: str) -> bool:
+    """True when ``<target_expr>%member`` is a CHARACTER component.
+
+    Scalar or array — the question a ``(lo:hi)`` range on a part reference
+    asks (F2018 9.7.2): for a CHARACTER component the range is a SUBSTRING
+    of each element, for any other component it selects ELEMENTS of the
+    part reference.  The declaration is the authority (``ctx.struct_members``,
+    the table ``_member_array_info`` and ``_member_is_scalar_string`` read).
+    """
+    sname = _resolve_struct_name(ctx, target_expr)
+    if sname is None:
+        return False
+    info = (ctx.struct_members or {}).get(sname, {}).get(
+        (member or "").lower())
+    if info is None:
+        return False
+    mtype = info[0]
+    if isinstance(mtype, _CAT):
+        mtype = mtype.element_type
+    return isinstance(mtype, CppStringType)
+
+
 def _type_bound_binding(expr: Any, ctx: LowerContext) -> Optional[Any]:
     """The type-bound procedure a member reference designates, or None.
 
@@ -11570,6 +11634,33 @@ def _lower_member_access(expr: HirMemberAccess,
     _pc = _proc_component_call(expr, ctx)
     if _pc is not None:
         return _pc
+    # A SUBSCRIPTED whole-array part reference — ``b%array%n(k)``, and the
+    # associate name bound to it.  The base is an ARRAY, so ``b%array%n``
+    # denotes an ARRAY of the component (F2018 9.7.2) and the subscript
+    # selects one of ITS ELEMENTS.  Reading it as a member subscript asked
+    # the CONTAINER for the component (``b.array.n(k)``: "farrs has no member
+    # named 'n'").  The part-reference view already answers element access
+    # with its own Fortran 1-based ``operator()``, so the statement keeps the
+    # shape the source has.  Restricted to ONE scalar subscript: the view is
+    # rank-1 (it walks the base's flat order), so a multi-dimensional or
+    # ranged subscript would need a rank the view does not have — those keep
+    # the member path rather than silently flattening.
+    if expr.indices and len(expr.indices) == 1 \
+            and not isinstance(expr.indices[0], (list, tuple)) \
+            and _is_array_designator(expr.target, ctx):
+        _view = CppFunctionCall(
+            name=_rn("PART_REF"),
+            args=[target,
+                  CppLambdaExpr(capture="&", params=["auto& _e"],
+                                body=CppMemberAccess(
+                                    target=CppLiteral(value="_e"),
+                                    member=_cpp_member),
+                                return_type="auto&")],
+            is_intrinsic=True)
+        _idx = lower_expr(expr.indices[0], ctx)
+        if _idx is not None:
+            return CppFunctionCall(name=_view.render(),
+                                   args=[_idx], is_intrinsic=True)
     # Member access on array slice: o%items(1:3)%value
     # Emit f2c::ido() to iterate the slice and project the member
     if isinstance(target, CppSubstringRef) and target.is_char_array:

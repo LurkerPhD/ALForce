@@ -126,6 +126,36 @@ public:
         return r;
     }
 
+    // A SECTION of the reference — ``T%c(lo:hi)``, where the range selects
+    // elements of the part reference itself rather than characters.  The
+    // result is the materialized rank-1 array, the same value form
+    // ``to_arr()`` produces for the whole reference: a part reference is a
+    // VIEW over the base's elements, so there is no storage of its own to
+    // hand out as a slice.  Fortran sections are 1-based in their own right
+    // and the caller's bounds are the elements' Fortran indices, taken
+    // against this view's own lower bound (the base's).
+    arr<value_type, 1> slice(range r) const {
+        // Fortran indices: the caller's bounds are against this view's OWN
+        // lower bound (the base's), and ``lbound``/``flat_elem`` are the two
+        // accessors the view already states — there is no second mapping.
+        const int lb = lbound(0);
+        const int lo = r.start == 0 ? lb : r.start;
+        const int hi = r.end == 0 ? lb + capacity() - 1 : r.end;
+        const int st = r.step == 0 ? 1 : r.step;
+        int n = 0;
+        for (int i = lo; (st > 0 ? i <= hi : i >= hi); i += st) ++n;
+        arr<value_type, 1> out(n);
+        // ``flat_elem`` is 0-based; ``out(k)`` would be the 1-based Fortran
+        // accessor and would land one element high.
+        for (int i = lo, k = 0; (st > 0 ? i <= hi : i >= hi); i += st, ++k)
+            out.flat_elem(k) = _acc((*_base).flat_elem(i - lb));
+        return out;
+    }
+    // The section spelled the way EVERY container in this runtime spells it
+    // (``a({lo, hi})``, a braced range), so the lowering emits one form for
+    // an element section whatever the base is.
+    arr<value_type, 1> operator()(range r) const { return slice(r); }
+
     // ── Assignment (the reference is a SECTION of the base) ──────
     // Broadcast: ``a%c = 0`` fills every element's component.
     part_ref_view& operator=(const value_type& v) {

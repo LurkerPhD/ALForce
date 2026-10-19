@@ -198,8 +198,11 @@ class OperatorOverloadResolvePass(Pass):
                 modules_by_name[mname] = mod
         self._modules_by_name = modules_by_name
         self._iface_memo: Dict[str, Tuple[Dict[str, Set[str]],
-                                          Dict[str, str]]] = {}
-        self._iface_owners: Dict[str, str] = {}
+                                          Dict[str, Dict[str, str]]]] = {}
+        # Generic name → {specific → owning module}: ONE generic may be
+        # declared by several interface blocks whose specifics live in
+        # different modules (see GenericInterfaceResolvePass).
+        self._iface_owners: Dict[str, Dict[str, str]] = {}
         self._closure_memo: Dict[str, Set[str]] = {}
         self._contained_index = contained_index
 
@@ -688,7 +691,8 @@ class OperatorOverloadResolvePass(Pass):
                 HirCallArg(expr=expr.right),
             ],
             is_intrinsic=False,
-            module_owner=(self._iface_owners or {}).get(op_iface, ""),
+            module_owner=((self._iface_owners or {}).get(op_iface)
+                          or {}).get(matched, ""),
         )
 
     def _resolve_unary_op(self, expr: HirUnaryOp,
@@ -748,7 +752,8 @@ class OperatorOverloadResolvePass(Pass):
             name=matched,
             args=[HirCallArg(expr=expr.operand)],
             is_intrinsic=False,
-            module_owner=(self._iface_owners or {}).get(op_iface, ""),
+            module_owner=((self._iface_owners or {}).get(op_iface)
+                          or {}).get(matched, ""),
         )
 
     def _resolve_func_call(self, call: HirFunctionCall,

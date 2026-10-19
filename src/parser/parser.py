@@ -2881,7 +2881,9 @@ class FortranParser(_ExprMixin):
                 # name (round-26 audit, O1: `module procedure add_i, add_r`
                 # left `add(1.5,2.5)` as a bare `add(...)`).
                 while self.peek().kind == TokenKind.IDENTIFIER:
-                    iface.procedures.append(self.advance().value)
+                    _sp = self.advance().value
+                    iface.procedures.append(_sp)
+                    iface.module_procedures.append(_sp)
                     if self.peek().kind == TokenKind.DELIMITER \
                             and self.peek().value == ',':
                         self.advance()  # ,

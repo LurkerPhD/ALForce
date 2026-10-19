@@ -179,7 +179,7 @@ class GenericInterfaceResolvePass(Pass):
         # linear in the graph instead of re-walking each module's closure for
         # every unit.
         iface_memo: Dict[str, Tuple[Dict[str, Set[str]],
-                                    Dict[str, str]]] = {}
+                                    Dict[str, Dict[str, str]]]] = {}
         closure_memo: Dict[str, Set[str]] = {}
 
         for hu in h_units:
@@ -226,11 +226,11 @@ class GenericInterfaceResolvePass(Pass):
                              contained_index: Dict[str, HirUnit],
                              modules_by_name: Dict[str, HirUnit],
                              memo: Dict[str, Tuple[Dict[str, Set[str]],
-                                                   Dict[str, str]]],
+                                                   Dict[str, Dict[str, str]]]],
                              closure_memo: Dict[str, Set[str]],
                              ) -> Tuple[Dict[str, List[str]],
                                         Dict[str, HirUnit],
-                                        Dict[str, str]]:
+                                        Dict[str, Dict[str, str]]]:
         """The generic interfaces + procedure table *hu* may resolve against.
 
         A unit sees only:
@@ -299,15 +299,61 @@ class GenericInterfaceResolvePass(Pass):
         # specific at THAT module's symbol: two modules may each declare a
         # procedure of the same name (``use_5``'s ``x``/``y`` both define
         # ``sub``), so the flat ``module_proc_map`` cannot answer it.
-        scoped_owners: Dict[str, str] = {}
+        #
+        # Keyed by the GENERIC and then by the SPECIFIC, not by the generic
+        # alone: one generic name may be declared by several interface blocks
+        # in different scopes — a local block plus a USE-renamed one — and
+        # then its specifics come from different modules
+        # (gap_dg_interface_63's ``MyGet``: ``other_get`` is ``B_mod``'s,
+        # ``get_1``/``get_2`` are ``A_mod``'s).
+        scoped_owners: Dict[str, Dict[str, str]] = {}
+
+        def _merge(acc: str, specifics: Any, owner: str,
+                   own_only: Any = None) -> None:
+            """Add *specifics* to generic *acc*, each with its OWN owner.
+
+            F2018 15.4.3.4.7: interface blocks declaring the same generic name
+            in one scoping unit denote ONE generic, so its specific set is the
+            UNION of every declaration — a local block does not hide a
+            USE-associated one of the same name, it extends it.  Keeping only
+            the first declaration dropped every specific of the others, and a
+            reference that selected one of those stayed spelled as the generic
+            (gap_dg_interface_63 emitted ``get_``/``myget_`` undefined).
+
+            *own_only* is the subset of *specifics* the owner is responsible
+            for (a block's ``module procedure`` names).  Every other specific
+            is named by an interface BODY — an EXTERNAL procedure the block
+            declares, which the declaring module has no symbol for
+            (gap_dg_interface_4's ``f77_blas_generic`` declares ``RECOPY``).
+            """
+            _have = scoped_ifaces.setdefault(acc, [])
+            _own = scoped_owners.setdefault(acc, {})
+            for sp in specifics:
+                if sp not in _have:
+                    _have.append(sp)
+                if owner and (own_only is None or sp in own_only) \
+                        and sp not in _own:
+                    _own[sp] = owner
 
         # ── (a) Interfaces declared in the family itself (host association) ──
+        # Their ``module procedure`` specifics are module procedures of the
+        # module declaring the block (F2018 R1507) — the unit itself when it
+        # is a MODULE.  A specific named by an interface BODY is an EXTERNAL
+        # procedure, and a block in any non-module unit names procedures the
+        # module graph does not own, so no owner is recorded there and
+        # ``module_proc_owner`` answers.
+        _family_owner = (hu.name or "").lower() \
+            if hu.kind == HirUnitKind.MODULE else ""
         for u in family:
             for stmt in getattr(u, 'body', []) or []:
                 if branch_scope.is_compiled(stmt) \
                         and isinstance(stmt, HirInterfaceBlock) and stmt.name \
                         and stmt.procedures:
-                    scoped_ifaces[stmt.name.lower()] = list(stmt.procedures)
+                    _merge(stmt.name.lower(), list(stmt.procedures),
+                           _family_owner,
+                           {p.lower() for p in
+                            (getattr(stmt, 'module_procedures', None)
+                             or stmt.procedures)})
 
         # ── (b) Interfaces reachable through USE, through this unit's own USE ──
         # ``reached`` is the union of the direct targets' USE closures, so the
@@ -328,16 +374,18 @@ class GenericInterfaceResolvePass(Pass):
                 for acc, specifics in exports.items():
                     if not use_imports_name(stmt, acc):
                         continue
-                    _owner = owners.get(acc, "")
+                    _sp_owners = owners.get(acc) or {}
                     # EVERY local spelling this USE binds the entity under
-                    # (``only: a=>g, b=>g`` binds both) — setdefault, so the
-                    # unit's OWN declaration (step a) and any earlier USE win,
-                    # matching the precedence the shared walk applies within a
-                    # module.
+                    # (``only: a=>g, b=>g`` binds both).
                     for local in use_local_names(stmt, acc):
-                        if local not in scoped_ifaces:
-                            scoped_ifaces[local] = sorted(specifics)
-                            scoped_owners[local] = _owner
+                        # The owners already name the module per SPECIFIC, so
+                        # each is applied to its own name; a specific with no
+                        # recorded owner keeps none (it is an EXTERNAL
+                        # procedure the declaring block only describes).
+                        _merge(local, sorted(specifics), "")
+                        scoped_owners[local].update(
+                            {sp: m for sp, m in _sp_owners.items()
+                             if sp in specifics})
                 reached |= module_use_closure(target, modules_by_name,
                                               closure_memo)
 
@@ -373,7 +421,7 @@ class GenericInterfaceResolvePass(Pass):
                    int_width: int = 4, real_width: int = 4,
                    module_proc_map: Optional[Dict[str, str]] = None,
                    unit_name: str = "", typer: Any = None,
-                   owners: Optional[Dict[str, str]] = None) -> None:
+                   owners: Optional[Dict[str, Dict[str, str]]] = None) -> None:
         """Walk body statements, resolving generic calls in-place.
 
         *unit_name* is the unit whose scope answers for the walk's variables —
@@ -390,7 +438,7 @@ class GenericInterfaceResolvePass(Pass):
                    int_width: int = 4, real_width: int = 4,
                    module_proc_map: Optional[Dict[str, str]] = None,
                    unit_name: str = "", typer: Any = None,
-                   owners: Optional[Dict[str, str]] = None) -> None:
+                   owners: Optional[Dict[str, Dict[str, str]]] = None) -> None:
         """Rewrite every generic call reachable from *stmt*.
 
         Every expression-bearing attribute is walked through the SHARED
@@ -435,7 +483,7 @@ class GenericInterfaceResolvePass(Pass):
                       int_width: int = 4, real_width: int = 4,
                       module_proc_map: Optional[Dict[str, str]] = None,
                       unit_name: str = "", typer: Any = None,
-                      owners: Optional[Dict[str, str]] = None) -> None:
+                      owners: Optional[Dict[str, Dict[str, str]]] = None) -> None:
         """If the call targets a generic interface, resolve to specific procedure."""
         cname = call.name.lower()
         specific_procs = interface_map.get(cname)
@@ -475,7 +523,7 @@ class GenericInterfaceResolvePass(Pass):
             # R1507), and the flat ``module_proc_map`` answers with only one
             # owner per bare name — wrong when two modules define the same
             # procedure name (gap_dg_use_5).
-            _owner = (owners or {}).get(cname, "")
+            _owner = ((owners or {}).get(cname) or {}).get(matched, "")
             if _owner:
                 call.module_owner = _owner
 
@@ -604,10 +652,6 @@ class GenericInterfaceResolvePass(Pass):
                                           False))):
                 return sp
 
-        if typable:
-            # Signatures were available for at least one candidate and none
-            # matched — adding an untyped guess could only mask that.
-            return None
         # A specific that is an ordinary FILE-LEVEL procedure has no
         # ``contains`` parent, so its declaration is not in
         # ``contained_index``; CalleeSignaturePass registered it all the same
@@ -615,16 +659,30 @@ class GenericInterfaceResolvePass(Pass):
         # same authority — an INTERFACE body and a procedure definition state
         # the same dummies (F2018 15.4.3.2) — so a candidate is matched
         # against it exactly as the contained case is (gap_dg_generic_12).
+        #
+        # This runs even when SOME candidate was contained: whether a
+        # specific's declaration is a CONTAINS child or a file-level
+        # procedure is a property of where it is DEFINED, not of how
+        # selectable it is.  Returning as soon as any contained candidate
+        # failed left every file-level candidate unexamined, and a call that
+        # only the latter can serve was left spelled as the generic
+        # (gap_dg_interface_4's ``f77_blas_generic`` declares the EXTERNAL
+        # ``RECOPY`` beside ``f77_blas_extra``'s contained ``SDCOPY``).
+        _had_sig = bool(typable)
         for sp in specific_procs:
+            if sp in contained_index:
+                continue
             rec = (self._sigs or {}).get(sp.lower())
             if rec is None:
                 continue
+            _had_sig = True
             if self._matches(sp, rec.get('params') or [], arg_types,
                              keyword_pairs,
                              bool(rec.get('is_elemental', False))):
                 return sp
-        if any(sp.lower() in (self._sigs or {}) for sp in specific_procs):
-            # A signature WAS available and none matched: same rule as above.
+        if _had_sig:
+            # A signature WAS available for at least one candidate and none
+            # matched — adding an untyped guess could only mask that.
             return None
         procs = module_proc_map or {}
         if len(specific_procs) == 1 and specific_procs[0] in procs:

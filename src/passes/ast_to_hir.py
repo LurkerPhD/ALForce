@@ -2350,6 +2350,8 @@ class FortranASTToHIRPass(Pass):
             from src.hir.nodes import HirInterfaceBlock
             name = node.get("name", "").lower()
             procs = [p.lower() for p in node.get("procedures", [])]
+            mod_procs = [p.lower()
+                         for p in node.get("module_procedures", [])]
             bind_c = {k.lower(): v
                       for k, v in (node.get("bind_c_names", {}) or {}).items()}
             bind_c_params = {
@@ -2386,6 +2388,7 @@ class FortranASTToHIRPass(Pass):
                             for e in (v or [])]
                 for k, v in (node.get("proc_params", {}) or {}).items()}
             return HirInterfaceBlock(name=name, procedures=procs,
+                                     module_procedures=mod_procs,
                                      bind_c_names=bind_c,
                                      bind_c_params=bind_c_params,
                                      bind_c_result=bind_c_result,

@@ -518,6 +518,13 @@ class HirInterfaceBlock(HirStmt):
     """An INTERFACE block mapping a generic name to specific procedures."""
     name: str = ""                       # generic interface name
     procedures: List[str] = field(default_factory=list)  # specific procedure names
+    #: The subset of ``procedures`` named by a ``module procedure`` statement.
+    #: Those are module procedures of the module DECLARING the block
+    #: (F2018 R1507), so that module owns their symbol.  Every OTHER specific
+    #: is named by an interface BODY (``subroutine s(...) ... end``), which
+    #: describes an EXTERNAL procedure the module merely declares — the
+    #: block's module owns no symbol for it.
+    module_procedures: List[str] = field(default_factory=list)
     bind_c_names: Dict[str, str] = field(default_factory=dict)  # proc → C symbol
     bind_c_params: Dict[str, list] = field(default_factory=dict)  # proc → [(param, cpp_type_str, is_value)]
     # proc → the C++ type its result crosses as (``f2c_r8`` for a

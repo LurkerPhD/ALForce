@@ -991,6 +991,10 @@ class InterfaceBlock(ASTNode):
     """Fortran INTERFACE block: INTERFACE [name] ... END INTERFACE"""
     name: str = ""
     procedures: list = field(default_factory=list)  # list of specific procedure names
+    # The subset named by a ``module procedure`` statement: module procedures
+    # of the module declaring the block (F2018 R1507).  A specific named by
+    # an interface BODY instead is an EXTERNAL procedure the block declares.
+    module_procedures: list = field(default_factory=list)
     bind_c_names: dict = field(default_factory=dict)  # proc_name → C symbol (BIND(C, NAME=...))
     # proc_name → Fortran result type of a TYPE-PREFIXED interface function
     # (``LOGICAL FUNCTION SELECT_PROC_TYPE(...)`` → "LOGICAL").  That prefix

@@ -109,6 +109,17 @@ inline f2c_i8 modulo_int(f2c_i8 a, f2c_i8 b) {
     if (r != 0 && ((a < 0) != (b < 0))) r += b;
     return r;
 }
+// Mixed-width MODULO: the same pair ``mod_int`` above already serves — a
+// default-kind divisor literal (int) with an 8-byte dividend, which is what
+// a -i8 file writes for ``MODULO(len(r) - 1, 3)``.  Without these the call
+// is AMBIGUOUS between the two exact-width overloads (measured:
+// gap_dg_interface_12 at i8).
+inline f2c_i8 modulo_int(f2c_i8 a, int b) {
+    return modulo_int(a, static_cast<f2c_i8>(b));
+}
+inline f2c_i8 modulo_int(int a, f2c_i8 b) {
+    return modulo_int(static_cast<f2c_i8>(a), b);
+}
 
 // ── NINT(x [, KIND]) — nearest integer (ties away from zero) ──
 

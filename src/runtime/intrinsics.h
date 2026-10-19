@@ -56,7 +56,17 @@ inline typename std::decay<A>::type sign(A a, B b) {
     using T = typename std::decay<A>::type;
     T av = static_cast<T>(a);
     T bv = static_cast<T>(b);
-    return bv >= 0 ? static_cast<T>(std::abs(av)) : -static_cast<T>(std::abs(av));
+    // F2018 16.9.180: SIGN(A,B) is |A| when B >= 0, else -|A|, and a REAL
+    // ZERO's sign is its IEEE sign BIT: -0.0 compares EQUAL to 0 but is
+    // NEGATIVE for this purpose (gfortran: SIGN(1.0,-0.0) = -1.0).  Testing
+    // ``bv >= 0`` reads -0.0 as positive, so SIGN(1.0, FRACTION(-0.0)) — the
+    // zero whose mantissa really is negative (measured: gap_dg_fraction) —
+    // answered +1.0.  INTEGER has no signed zero, and signbit of a negative
+    // integer is the ordinary comparison.
+    bool b_neg;
+    if constexpr (std::is_floating_point_v<T>) b_neg = std::signbit(bv);
+    else b_neg = bv < 0;
+    return b_neg ? -static_cast<T>(std::abs(av)) : static_cast<T>(std::abs(av));
 }
 
 

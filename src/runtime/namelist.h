@@ -909,6 +909,17 @@ private:
             if (v) {
                 std::snprintf(value, n, "%s", v);
                 hit = true;
+                // The rest of THIS record may name further objects: a group
+                // may put several assignments on one record, and an INTERNAL
+                // file's single record IS the whole group.  Offer what follows
+                // this object's own value to the `add`s that come next —
+                // `_value_end_c` is the "one value" authority (a quoted
+                // CHARACTER run, a `(re,im)` COMPLEX pair, or a bare token).
+                // A HIT leaves the record out of `others` (the loop breaks),
+                // so without this its tail reached no `add` at all (measured:
+                // gap_dg_namelist_internal recovered only `i` of its three
+                // objects).
+                _stash_from(_value_end_c(v));
                 break;
             }
             char* ev = nullptr;

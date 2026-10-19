@@ -1017,6 +1017,54 @@ inline const char* fortran_number_to_c(const char* tok, char* out,
     return p;
 }
 
+// ── r*c and r* repeat counts (F2018 13.10.3.2) ────────────────────────
+//
+// A list-directed value list may write a value as ``r*c``: the value ``c``
+// repeated ``r`` times, and ``r*`` (no c) is ``r`` NULL values — slots that
+// leave their item unchanged.  The count REPLACES the value in the input, so
+// the item sequence still has one entry per value it denotes; ``2*4.0``
+// therefore feeds two items, not one.
+//
+// One repeat is pending at a time and it lives on the READER (not on the
+// parse of a single item), because the counts span items: the item that
+// introduces ``2*4.0`` takes the first 4.0, the NEXT item takes the second.
+// ``c`` is re-read from the repeat's own text — a repeat is a value, not a
+// prefix, so it must parse exactly as the bare token would have.
+struct list_repeat {
+    long remaining = 0;     // items still owed from this repeat
+    bool is_null = false;   // ``r*`` — those items are nulls, not values
+    std::string value;      // the text of ``c`` (empty when is_null)
+};
+
+// Split ``tok`` into (count, value-text) when it carries an ``r*c``/``r*``
+// repeat.  A token with no repeat answers count 1 and itself.  Only a
+// DECIMAL count is a repeat; a ``*`` anywhere else (the assumed-size marker
+// inside a dimension, a stray asterisk) is left in the value for the
+// ordinary parse to reject, which is what makes malformed input visible.
+inline void split_list_repeat(const char* tok, long& count,
+                              std::string& value, bool& is_null) {
+    count = 1;
+    is_null = false;
+    value = tok;
+    const char* star = nullptr;
+    for (const char* p = tok; *p; ++p) {
+        if (*p == '*') { star = p; break; }
+    }
+    if (star == nullptr || star == tok) return;
+    for (const char* p = tok; p < star; ++p) {
+        if (*p < '0' || *p > '9') return;   // not a count: leave it alone
+    }
+    long n = std::strtol(std::string(tok, star - tok).c_str(), nullptr, 10);
+    if (n < 0) return;
+    count = n;
+    value.assign(star + 1);
+    is_null = value.empty();
+    // A BLANK-padded trailing part is the same value: `2* 4.0` is illegal
+    // (the blank ends the token) but `2*4.0 ` tokenizes without the blank.
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
+        value.pop_back();
+}
+
 // Skip blanks, then read one list-directed token into *tok*.  Returns
 // false on a failed conversion (nothing consumed — NOT an end-of-file
 // indicator; the caller decides), true otherwise.  Any failing input is
@@ -1078,14 +1126,24 @@ inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
     }
     while ((c = std::getc(fp)) != EOF) {
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-            // Give the separator back, exactly as `fscanf` does: it stops AT
-            // the character that ends the conversion and leaves it in the
-            // stream.  The record-boundary fixup in ~read_builder() probes
-            // (and may rewind one character) from wherever the read ended,
-            // so consuming the separator here shifts every following read
-            // by one byte — enough to change which token the next read sees.
-            // (LAPACK's `sec` driver spun on that shift.)
-            std::ungetc(c, fp);
+            // Blanks around a value are not part of it, and a COMMA after
+            // them terminates THIS value rather than introducing the next
+            // one (F2018 13.10.3.2: blanks preceding or following a value
+            // are not part of it).  Leaving that comma in the stream made
+            // the next item read it as a NULL, so `2.0 , 3.0` produced
+            // 2.0, null, 3.0 (measured: gap_dg_list_read_4).
+            //
+            // With no comma the first non-blank is given back, exactly as
+            // `fscanf` does: the record-boundary fixup in ~read_builder()
+            // probes (and may rewind one character) from wherever the read
+            // ended, so consuming a non-separator here shifts every
+            // following read by one byte — enough to change which token the
+            // next read sees.  (LAPACK's `sec` driver spun on that shift.)
+            int c2 = c;
+            while (c2 == ' ' || c2 == '\t' || c2 == '\r') c2 = std::getc(fp);
+            if (c2 == ',') break;            // consumed: this value's terminator
+            if (c2 != EOF) std::ungetc(c2, fp);
+            else c = EOF;
             break;
         }
         if (c == ',') break;   // the separator itself is consumed, not data
@@ -1103,6 +1161,36 @@ inline bool read_list_token(FILE* fp, char* tok, size_t cap) {
     }
     tok[n] = '\0';
     return n > 0;
+}
+
+// The value of one list-directed item: the pending repeat's cached text when
+// one is outstanding, otherwise the next token.  Returns false when there is
+// no value at all (end of input); *is_null* marks a null item, which leaves
+// its target unchanged.
+inline bool next_list_value(FILE* fp, list_repeat& rep, char* tok,
+                            size_t cap, bool& is_null) {
+    if (rep.remaining > 0) {
+        --rep.remaining;
+        is_null = rep.is_null;
+        if (rep.is_null) { tok[0] = '\0'; return true; }
+        std::snprintf(tok, cap, "%s", rep.value.c_str());
+        return true;
+    }
+    if (!read_list_token(fp, tok, cap)) return false;
+    // An EMPTY token is a NULL value — the `c,,c` spelling (a separator with
+    // nothing between, F2018 13.10.3.2) or a comment.  It leaves its item
+    // UNCHANGED, which is a successful read of "no value", not an error.
+    if (tok[0] == '\0') { is_null = true; return true; }
+    long count = 1;
+    std::string value;
+    split_list_repeat(tok, count, value, is_null);
+    if (count > 1) {
+        rep.remaining = count - 1;
+        rep.is_null = is_null;
+        rep.value = value;
+        std::snprintf(tok, cap, "%s", value.c_str());
+    }
+    return true;
 }
 
 // Parse the token already in *tok* (see read_list_token) as a Fortran
@@ -1362,6 +1450,11 @@ struct read_builder {
     // destroyed std::string.
     std::string _owned_src;
     bool _src_owned = false;
+    // A pending ``r*c`` / ``r*`` repeat from the list-directed input
+    // (F2018 13.10.3.2).  It lives on the READER rather than on one item's
+    // parse because the count spans ITEMS: ``read(u,*) a, b`` over
+    // ``2*4.0`` feeds 4.0 to each.  See ``next_list_value``.
+    list_repeat _list_rep;
 
     // ── Parsed formatted read state ──
     int item_index = 0;
@@ -2849,6 +2942,11 @@ struct read_builder {
             // fortran_number_to_c above.
             int n = 0;
             bool got_token = false;      // a token was read but not parsed
+            // A NULL value was read (``c,,c`` or ``r*``).  It leaves its
+            // item unchanged, which is a SUCCESSFUL read — without this the
+            // "a token arrived but would not convert" test below saw the
+            // consumed separator and set read_error.
+            bool got_null = false;
             if constexpr (is_fstring<T>::value
                           || is_fstring_dyn<T>::value) {
                 std::memset(val.data(), ' ', val.capacity());
@@ -2867,7 +2965,8 @@ struct read_builder {
                 // carry the SAME character is what distinguishes a delimited
                 // value from a value that merely starts or ends with a quote.
                 char tok[512];
-                if (read_list_token(fp, tok, sizeof(tok)) && tok[0]) {
+                if (next_list_value(fp, _list_rep, tok, sizeof(tok),
+                                    got_null) && !got_null && tok[0]) {
                     const char* src = tok;
                     size_t len = std::strlen(tok);
                     // The tokenizer already keeps a quoted value whole (see
@@ -2892,7 +2991,8 @@ struct read_builder {
                 // the bare `fscanf("%s")` at the end of this chain and its raw
                 // bytes were written straight into the logical object.
                 char tok[256];
-                if (read_list_token(fp, tok, sizeof(tok)) && tok[0]) {
+                if (next_list_value(fp, _list_rep, tok, sizeof(tok),
+                                    got_null) && !got_null && tok[0]) {
                     const char* q = tok;
                     while (*q == ' ' || *q == '.') ++q;
                     // A logical input value is T/F (optionally dotted, and
@@ -2923,7 +3023,8 @@ struct read_builder {
                 // read side needs none, because strtoll already answers the
                 // value for any width.
                 char tok[256];
-                if (read_list_token(fp, tok, sizeof(tok)) && tok[0]) {
+                if (next_list_value(fp, _list_rep, tok, sizeof(tok),
+                                    got_null) && !got_null && tok[0]) {
                     char* stop = nullptr;
                     long long iv = std::strtoll(tok, &stop, 10);
                     // A REAL-looking token assigned to an INTEGER is a
@@ -2937,7 +3038,8 @@ struct read_builder {
                                  || std::is_same_v<T, double>) {
                 char tok[256];
                 double dv = 0.0;
-                if (read_list_token(fp, tok, sizeof(tok)) && tok[0]) {
+                if (next_list_value(fp, _list_rep, tok, sizeof(tok),
+                                    got_null) && !got_null && tok[0]) {
                     if (parse_fortran_number(tok, dv)) { val = (T)dv; n = 1; }
                     else got_token = true;
                 }
@@ -2965,7 +3067,7 @@ struct read_builder {
             // the record "20. *" took the success branch).  The `!feof`
             // form remains right for the `fscanf` branches above, where a
             // failed conversion consumes nothing and so cannot reach EOF.
-            else if (got_token || !feof(fp)) read_error = true;
+            else if (got_token || (!got_null && !feof(fp))) read_error = true;
             // Nothing was available because the input is exhausted: that is
             // end-of-file, and `READ(u,*,END=n)` must be able to see it.
             // The formatted paths set `end_of_file` themselves (via

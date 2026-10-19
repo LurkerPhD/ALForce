@@ -2090,6 +2090,17 @@ struct read_builder {
             end_of_file = false;
             return;
         }
+        if (_reject_rec_on_sequential()) {
+            // REC= requires a DIRECT connection (F2018 12.5.3.1: the
+            // specifier "shall not appear unless the connection is ...
+            // direct"), so a sequential connection makes the statement an
+            // ERROR, never a transfer.  Seeking and reading the file anyway
+            // answered IOSTAT 0 — and an unopened unit is implicitly given a
+            // SEQUENTIAL connection, which is exactly the state this case
+            // starts in (measured: read_rec_iostat's ``read(11, rec=21,
+            // iostat=ios, err=15)`` fell through instead of taking ERR=).
+            return;
+        }
         if (rec_num != 0) {
             // Direct access
             _seek_to_record();
@@ -2131,6 +2142,11 @@ struct read_builder {
     bool _read_next_record() {
         _record_buf[0] = '\0';
         _record_len = 0;
+        if (_reject_rec_on_sequential()) {
+            // Same rule as ``_consume_record``: REC= on a sequential
+            // connection is an error, not a transfer.
+            return false;
+        }
         if (rec_num != 0) {
             rec_num++;
             _seek_to_record();
@@ -2176,6 +2192,36 @@ struct read_builder {
     }
 
     read_builder&& rec(int r) { rec_num = r; return std::move(*this); }
+
+    // ── Is THIS statement a direct-access one on a SEQUENTIAL connection? ──
+    // A record number is meaningful only on a DIRECT connection (F2018
+    // 12.5.3.1), so REC= on any other connection is an error the statement
+    // reports — never a transfer.  The connection's OWN flag is the
+    // authority (``UnitInfo::is_sequential``, assigned only by
+    // ``set_access``); re-parsing the access string here would be a second
+    // statement of the same fact (see the flags' note in unit_manager.h).
+    // An unopened unit is implicitly connected as SEQUENTIAL by
+    // ``get_transfer_fp``, so it answers true here too — which is what
+    // gfortran reports (IOSTAT 5001 for both the implicit and an explicit
+    // ``ACCESS='SEQUENTIAL'`` unit, verified against the reference
+    // compiler).
+    bool _rec_on_sequential_connection() const {
+        if (rec_num == 0 || unit_num <= 0) return false;
+        try { return units().get_info(unit_num).is_sequential; }
+        catch (...) { return false; }
+    }
+    // The one statement of the rule, called at the head of every transfer
+    // path (no-item, scalar item, array item, record advance).  Rejecting
+    // the statement here — rather than merely answering a different IOSTAT
+    // afterwards — also keeps the invalid REC= from moving the sequential
+    // stream, which is the difference between an error and a silent
+    // transfer of the wrong record.
+    bool _reject_rec_on_sequential() {
+        if (!_rec_on_sequential_connection()) return false;
+        read_error = true;
+        end_of_file = false;
+        return true;
+    }
     read_builder&& pos(f2c_i4 p) { 
         // Fortran stream POS= is 1-based byte position → C: seek to (p-1)
         if (fp && p > 0) { fseeko(fp, (off_t)(p - 1), SEEK_SET); clearerr(fp); }
@@ -2303,6 +2349,7 @@ struct read_builder {
             end_of_file = false;
             return *this;
         }
+        if (_reject_rec_on_sequential()) return *this;
         using T = std::remove_pointer_t<decltype(std::declval<Arr&>().data())>;
         size_t n = static_cast<size_t>(arr.capacity());
         if (is_unformatted) {
@@ -2397,6 +2444,7 @@ struct read_builder {
 #endif
             return *this;
         }
+        if (_reject_rec_on_sequential()) return *this;
         // COMMON block members are f2c::common_ref<T>, a transparent
         // non-owning reference wrapper.  Unwrap to the underlying value
         // so the integral/floating/string branches below read into the

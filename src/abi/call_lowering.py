@@ -341,6 +341,31 @@ def descriptor_arg_parts(dummy_type: CppType, arg_expr: CppExpression
     return _tts(dummy_type.element_type), CppDataRef(inner=arg_expr)
 
 
+def _declared_char_len(*types: Optional[CppType]) -> int:
+    """The CHARACTER length the DECLARATION fixed, or 0 when it is deferred.
+
+    A descriptor actual reaches the hidden-length slot, and LEN() is then a
+    property of the declared type rather than of a member: ``scalar_ptr<
+    fstring<N>>`` holds ONE character value of width N, and the descriptor
+    itself has no length member to ask.  The type is consulted for the
+    length only when it STATES one — ``CppStringType.length`` with
+    ``deferred`` clear.  ``fstring<0>`` is the zero-length marker an
+    assumed-length CHARACTER carries, so a zero (or a deferred length) means
+    "the declaration does not answer" and the caller must ask at run time.
+    """
+    from src.cpp_ir.cpp_types import CppStringType as _CST
+    for t in types:
+        if isinstance(t, _CST):
+            if not t.deferred and t.length and t.length > 0:
+                return int(t.length)
+            return 0
+        elem = getattr(t, 'element_type', None)
+        if isinstance(elem, _CST) and not elem.deferred \
+                and elem.length and elem.length > 0:
+            return int(elem.length)
+    return 0
+
+
 def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   ea: object = None,
                   temp_counter: int = 0,
@@ -454,7 +479,19 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         if char_len > 0:
             _len = CppLiteral(value=str(char_len))
         elif callee_is_assumed_char:
-            _len = CppMethodCall(target=arg_expr, method="len", args=[])
+            # LEN of the actual.  When the DECLARATION fixed the length, that
+            # length IS the answer and it is a compile-time fact — a
+            # ``character, allocatable :: ca`` is ``scalar_ptr<fstring<1>>``,
+            # whose value is one CHARACTER, not a string object: ``.len()``
+            # names a member on the POINTEE, through the descriptor, and
+            # ``scalar_ptr`` has no such member at all (measured:
+            # gap_dg_value_optional_1).  Only a deferred length — the fact
+            # the declaration does NOT state — is asked at run time.
+            _fixed = _declared_char_len(actual_cpp_type, declared_cpp_type)
+            if _fixed:
+                _len = CppLiteral(value=str(_fixed))
+            else:
+                _len = CppMethodCall(target=arg_expr, method="len", args=[])
         if callee_dummy_is_descriptor and actual_cpp_type is not None \
                 and not is_scalar_descriptor_type(actual_cpp_type) \
                 and not is_scalar_descriptor_type(declared_cpp_type):

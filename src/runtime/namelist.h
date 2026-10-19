@@ -346,6 +346,23 @@ struct namelist_write_builder {
         return *this;
     }
 
+    // ── SCALAR POINTER / ALLOCATABLE (``f2c::scalar_ptr<T>``) ────────
+    //
+    // A POINTER or ALLOCATABLE object in a namelist group transfers its
+    // TARGET (F2018 12.6.4.4: the group names the object; a pointer's value
+    // is the object it designates).  The generated code passes the object it
+    // declared, which for these two attributes IS the descriptor — the same
+    // thing list-directed WRITE does, and ``write.h`` answers it with
+    // explicit ``scalar_ptr`` overloads for exactly that reason.  Without
+    // one here the descriptor reached the scalar overloads (integrating
+    // neither) and the group did not compile (measured:
+    // gap_dg_namelist_69's ``namelist /nml/ a, b, ..., bp``).
+    template<typename T>
+    namelist_write_builder& add(const char* varname,
+                                const scalar_ptr<T>& value) {
+        return add(varname, static_cast<const T&>(value));
+    }
+
     // Logical (f2c_l4 / f2c_l8) — written as Fortran writes it: `T` or `F`.
     //
     // A LOGICAL is a namelist object like any other, and it is neither
@@ -749,6 +766,26 @@ struct namelist_read_builder {
         if (_scan_group(varname, subs, v, sizeof(v)))
             value = (T)std::atof(_clean_real(_token(v).c_str()).c_str());
         else if (!_group_found) error_code = 2;   // no such group in the stream
+        return *this;
+    }
+
+    // ── SCALAR POINTER / ALLOCATABLE (``f2c::scalar_ptr<T>``) ────────
+    //
+    // The counterpart of the WRITE overload of the same shape: a group that
+    // names a POINTER or ALLOCATABLE object transfers its TARGET (F2018
+    // 12.6.4.4), and the object the generated code declares IS the
+    // descriptor.  ``value = <read>`` is exactly the intrinsic assignment
+    // the descriptor exists to forward — it writes through the pointer when
+    // one is associated and allocates otherwise, which is what a namelist
+    // read into an unallocated ALLOCATABLE must do (F2018 10.11.3.5 gives
+    // the object the value the input states; it does not require the input
+    // to have been allocated first).
+    template<typename T>
+    namelist_read_builder& add(const char* varname, scalar_ptr<T>& value) {
+        if (error_code) return *this;
+        T tmp{};
+        add(varname, tmp);
+        if (!error_code) value = tmp;
         return *this;
     }
 

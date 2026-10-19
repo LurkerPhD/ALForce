@@ -147,6 +147,34 @@ inline f2c_i8 modulo_int(f2c_i8 a, int b) {
 inline f2c_i8 modulo_int(int a, f2c_i8 b) {
     return modulo_int(static_cast<f2c_i8>(a), b);
 }
+// REAL MODULO — the same definition as the integer one above, over
+// ``fmod``: the remainder is adjusted toward the DIVISOR's sign, which is
+// what distinguishes MODULO from MOD (F2018 16.9.117 vs 16.9.130).  A REAL
+// MOD/MODULO had no helper at all, so the call was emitted against the
+// integer ones and was AMBIGUOUS (measured: ``mod_int(4.f, 2.f)`` on
+// gap_dg_mod_sign0_1).
+inline f2c_r4 modulo_real(f2c_r4 a, f2c_r4 b) {
+    if (b == 0.0f) return a;
+    f2c_r4 r = std::fmod(a, b);
+    if (r == 0.0f) {
+        // An EXACT result is zero WITH THE DIVISOR'S SIGN (F2018 16.9.130:
+        // the result has P's sign).  ``fmod`` answers the DIVIDEND's, so
+        // ``modulo(-4., 2.)`` came out ``-0.0`` and the reference's own
+        // ``SIGN(1., result)`` read it as negative (measured:
+        // gap_dg_mod_sign0_1 STOP 4).  ``r == 0`` is true for both zeros, so
+        // this is the branch that must state the sign.
+        return std::copysign(f2c_r4(0.0f), b);
+    }
+    if ((r < 0.0f) != (b < 0.0f)) r += b;
+    return r;
+}
+inline f2c_r8 modulo_double(f2c_r8 a, f2c_r8 b) {
+    if (b == 0.0) return a;
+    f2c_r8 r = std::fmod(a, b);
+    if (r == 0.0) return std::copysign(f2c_r8(0.0), b);
+    if ((r < 0.0) != (b < 0.0)) r += b;
+    return r;
+}
 
 // ── NINT(x [, KIND]) — nearest integer (ties away from zero) ──
 

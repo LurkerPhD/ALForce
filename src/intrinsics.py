@@ -1309,6 +1309,20 @@ TYPE_DIRECTED_INTRINSICS = {
             "f2c_r4": "f2c::min_real", "f2c_r8": "f2c::min_double",
             "f2c_r16": "f2c::min_double",
             "char": "f2c::min_str"},
+    # MOD and MODULO are generic too (F2018 16.9.117 / 16.9.130): the result
+    # kind is the ARGUMENTS', and for a REAL pair it is a remainder over
+    # ``fmod``, never an integer division.  The flat table names only the
+    # integer helpers (its default for an untyped operand), so a REAL call
+    # was emitted as ``f2c::mod_int(4.f, 2.f)`` and was AMBIGUOUS between the
+    # two exact-width integer overloads (measured: gap_dg_mod_sign0_1,
+    # gap_dg_mod_large_1, gap_dg_simplify_modulo).  The integer key maps to
+    # the SAME helper the flat entry names, so an integer call is unchanged.
+    "MOD": {"int": "f2c::mod_int",
+            "f2c_r4": "f2c::mod_real", "f2c_r8": "f2c::mod_double",
+            "f2c_r16": "f2c::mod_double"},
+    "MODULO": {"int": "f2c::modulo_int",
+               "f2c_r4": "f2c::modulo_real", "f2c_r8": "f2c::modulo_double",
+               "f2c_r16": "f2c::modulo_double"},
     # SQRT is generic (F2018 16.9.185): the result kind is the ARGUMENT's,
     # and a COMPLEX argument takes the complex square root.  The flat table
     # maps SQRT to `std::sqrt`, which is only correct for a REAL — `f2c_c8`

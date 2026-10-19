@@ -2245,9 +2245,9 @@ inline T dot_product(const fortran_array<T, Rank>& a,
 // Walking once is not an optimization: an ac-value may call a function, and a
 // second pass to count would invoke it twice where Fortran invokes it once.
 template <typename Func, typename R>
-inline arr<typename implied_do<Func, R>::value_type, 1>
+inline arr<implied_leaf_t<typename implied_do<Func, R>::value_type>, 1>
 to_array(const implied_do<Func, R>& ido) {
-    using T = typename implied_do<Func, R>::value_type;
+    using T = implied_leaf_t<typename implied_do<Func, R>::value_type>;
     std::vector<T> buf;
     ido.for_each([&](auto&& v) { buf.push_back(static_cast<T>(v)); });
     arr<T, 1> r(static_cast<int>(buf.size()));

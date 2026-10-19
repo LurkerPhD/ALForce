@@ -191,6 +191,42 @@ public:
     }
 };
 
+// ── The LEAF type of a (possibly nested) generator ────────────
+//
+// A nested implied-DO is one CONCATENATED sequence, not an array of arrays
+// (F2018 R771: an ac-value-list is flattened in the order written), and
+// ``for_each`` already walks it that way.  Its ``value_type``, however, is
+// the type the OUTER lambda returns — for a nested expansion that is the
+// INNER generator itself, so materializing on ``value_type`` produced an
+// array OF GENERATORS and every comparison against a plain array had no
+// candidate:
+//
+//   error: no match for 'operator!=' (operand types are
+//     'f2c::arr<f2c::implied_do<lambda, int>, 1>' and 'f2c::arr<int, 1>')
+//
+// The element type every consumer needs is what the walk actually visits,
+// which is what this trait answers: recurse through a generator's value type
+// and a tuple's first element, stop at anything else.  It is the type-side
+// twin of ``visit_implied_value``, so the shape of the traversal and the
+// type it produces cannot disagree.
+template<typename T, typename = void>
+struct implied_leaf { using type = std::decay_t<T>; };
+
+template<typename T>
+struct implied_leaf<T, std::enable_if_t<is_implied_do<std::decay_t<T>>::value>> {
+    using type = typename implied_leaf<
+        typename std::decay_t<T>::value_type>::type;
+};
+
+template<typename... Ts>
+struct implied_leaf<std::tuple<Ts...>> {
+    using type = typename implied_leaf<
+        std::tuple_element_t<0, std::tuple<Ts...>>>::type;
+};
+
+template<typename T>
+using implied_leaf_t = typename implied_leaf<T>::type;
+
 // ── Helper to deduce template args ─────────────────────────────
 
 template<typename S, typename E, typename Func>
@@ -263,8 +299,12 @@ template<typename T> inline constexpr bool is_implied_do_v = is_implied_do<T>::v
 // so the two agree — in particular on the direction a descending
 // ``I=5,1,-1`` walks.  Declared here because this header owns the implied-DO
 // vocabulary and is visible before ``arr`` exists.
+//
+// The element type is the generator's LEAF type, not its ``value_type``:
+// a nested expansion's value type is the inner generator, while the walk
+// flattens to that generator's own elements (see ``implied_leaf``).
 template<typename Func, typename T>
-inline arr<typename implied_do<Func, T>::value_type, 1>
+inline arr<implied_leaf_t<typename implied_do<Func, T>::value_type>, 1>
 to_array(const implied_do<Func, T>& ido);
 
 // ── An ac-value-LIST as an ARRAY VALUE ────────────────────────

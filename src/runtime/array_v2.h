@@ -35,8 +35,19 @@ struct range {
     int start;
     int end;
     int step;
-    range(int s, int e) : start(s), end(e), step(1) {} // {s, e} via init-list
-    range(int s, int e, int st) : start(s), end(e), step(st) {} // {s, e, st} strided
+    // A BARE subscript (``a(1, 1:4)``) — as opposed to a one-element RANGE
+    // (``a(1:1, 1:4)``).  Both reach ``_sec_scan`` as the same (start, end,
+    // step) triple, but they are different Fortran: a scalar subscript DROPS
+    // its dimension (F2018 9.5.3.2), so the first is rank one and the second
+    // rank two.  The flag is carried here because the subscript's spelling is
+    // the only thing that knows which it is — ``a(1,1)`` and ``a(1:1,1:1)``
+    // are otherwise indistinguishable.  Measured: gap_dg_ubound_1's
+    // ``UBOUND(array(1, 1:4))`` answered two values instead of four.
+    bool scalar;
+    range(int s, int e) : start(s), end(e), step(1), scalar(false) {} // {s, e}
+    range(int s, int e, int st) : start(s), end(e), step(st), scalar(false) {}
+    range(int s, int e, int st, bool sc)
+        : start(s), end(e), step(st), scalar(sc) {}
 };
 
 // The [lo, hi] byte span of a flat run of ``n`` elements at ``p`` with the
@@ -810,10 +821,12 @@ struct arr {
 #define F2C_SEC_I int
 
     // The brace → range conversion, plus one overload per arity in use.
-    // `_as_range(int)` makes a FIXED subscript a one-element section, which
+    // `_as_range(int)` makes a FIXED subscript a one-element run, which
     // reads the same element the scalar operator() would; slice() folds it
-    // into the flat offset exactly as it does a bare int.
-    static range _as_range(int v) { return range(v, v); }
+    // into the flat offset exactly as it does a bare int.  It is marked
+    // SCALAR so the section's own rank can tell it apart from a one-element
+    // RANGE (see ``range::scalar``).
+    static range _as_range(int v) { return range(v, v, 1, true); }
     // The open-bound tags pass through UNCHANGED: they carry no bounds, so
     // resolving them needs the array's own extent, which only _sec_scan has.
     static all_bound  _as_range(all_bound t)  { return t; }
@@ -2761,7 +2774,7 @@ public:
     farrs& operator-=(const T& s) { _as_arr() -= s; return *this; }
 
     // Fortran section notation A(2:3) → A({2,3}), exactly as arr/farrs_view.
-    static range _as_range(int v) { return range(v, v); }
+    static range _as_range(int v) { return range(v, v, 1, true); }
     static range _as_range(F2C_SEC_R il) {
         auto it = il.begin();
         switch (il.size()) {
@@ -2967,7 +2980,7 @@ public:
     // keeps selecting the variadic element accessor (the fast path).
 #define F2C_VIEW_SEC_R std::initializer_list<int>
 #define F2C_VIEW_SEC_I int
-    static range _sec_arg(int v) { return range(v, v); }
+    static range _sec_arg(int v) { return range(v, v, 1, true); }
     static range _sec_arg(F2C_VIEW_SEC_R il) {
         auto it = il.begin();
         switch (il.size()) {
@@ -4593,7 +4606,12 @@ public:
         // just asserted.
         int o = 0;
         for (int d = 0; d < R; ++d) {
-            assert(_step[d] == _flat_stride(d) && "strided section has no contiguous buffer");
+            // A dimension of ONE element contributes no stride, so it is
+            // contiguous whatever its step says — including the 0 a BARE
+            // subscript carries (``range::scalar``), which is what tells a
+            // scalar subscript from a one-element range.
+            assert(_cnt[d] <= 1 || _step[d] == _flat_stride(d)
+                   || (_step[d] == 0 && _cnt[d] == 1));
             o += _off[d];
         }
         return _p + o;
@@ -5113,11 +5131,15 @@ inline void _sec_scan(const Shape& shape, int* off, int* step, int* cnt,
     const int lb = shape.lb(d), ub = lb + shape.ext(d) - 1;
     using AT = std::decay_t<A0>;
     int lo, hi, st;
+    // A BARE subscript drops its dimension (F2018 9.5.3.2).  ``step`` is
+    // what ``section_rank`` reads for that, so it must be 0 here.
+    bool bare = false;
     // Each form is its own branch, dispatched on TYPE at compile time.  An
     // elided bound is a tag, so no subscript value is ever read as "elided"
     // (the 0 sentinel read Z(-5:0) as a whole-dimension section).
     if constexpr (std::is_same_v<AT, range>) {
         lo = a0.start; hi = a0.end; st = a0.step ? a0.step : 1;
+        bare = a0.scalar;
     } else if constexpr (std::is_same_v<AT, all_bound>) {
         lo = lb; hi = ub; st = 1;
     } else if constexpr (std::is_same_v<AT, upto_bound>) {
@@ -5140,7 +5162,7 @@ inline void _sec_scan(const Shape& shape, int* off, int* step, int* cnt,
         return;
     }
     off[d] = (lo - lb) * fs;
-    step[d] = st * fs;
+    step[d] = bare ? 0 : st * fs;
     cnt[d] = section_count(lo, hi, st);
     _sec_scan<R>(shape, off, step, cnt, ext, an...);
 }

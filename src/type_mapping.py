@@ -1576,7 +1576,9 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
                                       resolve_proc_init: Optional[Callable[[str], Optional[str]]] = None,
                                       render_init: Optional[Callable[[Any, Any], Optional[str]]] = None,
                                       proc_null_init: bool = False,
-                                      proc_default_name: str = "") -> Optional[CppStructMember]:
+                                      proc_default_name: str = "",
+                                      resolve_type_name: Optional[Callable[[str], str]] = None
+                                      ) -> Optional[CppStructMember]:
     """Map one derived-type member to a ``CppStructMember``.
 
     ``member`` exposes the fields shared by ``TypeMember`` (AST, from the
@@ -1634,6 +1636,12 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
     The member name is lower-cased on output so a native-Fortran ``TYPE``
     block and a converted ``TYPE`` block emit byte-identical ``struct`` field
     names (Fortran names are case-insensitive).
+
+    ``resolve_type_name(name)`` answers which DECLARED type a ``TYPE(alias)``
+    member denotes when the alias came from a USE-rename (F2018 11.2.2).  It
+    is the caller's for the same reason ``resolve_bound`` is: which alias a
+    unit bound is a property of that unit's USE statements, which this module
+    cannot see.  Without a resolver the written spelling is used as-is.
     """
     from src.cpp_ir.cpp_types import CppTemplateType, KIND_PTR_ARRAY, KIND_DESC_ARRAY, KIND_SCALAR_PTR
     from src.cpp_ir.nodes import CppStructMember
@@ -1708,8 +1716,21 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
         # Nested derived-type member: the element struct name comes from the
         # ABI authority so it matches the referenced struct definition.
         from src.abi.mangle import derived_type_name
+        _declared = member.var_type[5:-1].strip().lower()
+        # A USE-rename alias denotes the DECLARED type (F2018 11.2.2: the
+        # alias is the same entity) and the struct is emitted under the
+        # declared name, so the alias must be resolved before the ABI
+        # spelling — the same rule the DECLARATION path applies
+        # (``TypeDeclPass._map``).  Without it a member declared through an
+        # alias named a struct no header defines (measured:
+        # gap_dg_allocate_with_source_24's
+        # ``type(string_t), dimension(:)`` with
+        # ``use iso_varying_string, string_t => varying_string`` emitted
+        # ``f2c::array<string_t, 1>``).
+        if resolve_type_name is not None:
+            _declared = resolve_type_name(_declared) or _declared
         cpp_elem = CppNamedType(
-            name=derived_type_name(member.var_type[5:-1].strip().lower()))
+            name=derived_type_name(_declared))
     else:
         # A DEFERRED-LENGTH CHARACTER member (``character(len=:), allocatable
         # :: c(:)``) states its length at ALLOCATE time, so its element type is

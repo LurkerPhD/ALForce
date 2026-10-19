@@ -431,6 +431,13 @@ class TypeDeclPass(Pass):
         "which structs are visible here?" without a second index.
         """
         result = []
+        # This unit's USE-rename aliases: a member's ``TYPE(alias)`` denotes
+        # the DECLARED type (F2018 11.2.2), and the rename map is per unit.
+        # The declaration half of this pass switches it the same way in
+        # ``_scan_hir_unit_decls``.
+        _saved_renames = self._unit_renames
+        self._unit_renames = self._rename_map.get(
+            (hu.file_id, (hu.name or "").lower()), {})
         # The constant table a member's default initializer folds against —
         # built from the in-scope named constants ``_bound_resolver`` reads,
         # once per unit (it depends on the unit's scope, not on a type).
@@ -541,6 +548,12 @@ class TypeDeclPass(Pass):
                                               struct_types=_st, flags=_fl)
 
             from src.hir.nodes import is_null_init, proc_init_name
+
+            def _resolve_type_name(tname: str,
+                                   _r: Dict[str, str] = self._unit_renames
+                                   or {}) -> str:
+                return _r.get(tname, tname)
+
             members = [
                 cpp_member
                 for cpp_member in (
@@ -553,7 +566,13 @@ class TypeDeclPass(Pass):
                         # and handed over as plain data, so the C++ side needs
                         # no Fortran knowledge to build the member.
                         proc_null_init=is_null_init(m.initial_value),
-                        proc_default_name=proc_init_name(m.initial_value))
+                        proc_default_name=proc_init_name(m.initial_value),
+                        # A member's ``TYPE(alias)`` denotes the DECLARED type
+                        # (F2018 11.2.2), the same answer the declaration path
+                        # takes a few hundred lines above; without it the
+                        # header declared a member of a struct no header
+                        # defines.
+                        resolve_type_name=_resolve_type_name)
                     for m in stmt.members)
                 if cpp_member is not None
             ]
@@ -577,6 +596,7 @@ class TypeDeclPass(Pass):
         for child in getattr(hu, 'contains', []):
             result.extend(self._collect_hir_structs(child, flags,
                                                     abi_struct_names, ctx, into))
+        self._unit_renames = _saved_renames
         return result
 
     @staticmethod

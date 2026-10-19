@@ -465,6 +465,39 @@ struct arr {
         _p = _data.data();
     }
 
+    // Initialize a container from ANY array-shaped VALUE exposing ``to_arr()``
+    // — the native descriptor (``f2c::array<T,N,f2c::abi>``) a function
+    // returning an allocatable array hands back, a native section's
+    // ``slice_view``.  This is the CONSTRUCTION mirror of the ``to_arr()``
+    // ``operator=`` below, and the two must accept the same operands: Fortran
+    // initializes an array temporary from such a value by intrinsic
+    // assignment (F2018 10.2.1.3), and a declaration that initializes it is
+    // that same operation.  Without the mirror, a temporary materialized for
+    // an array-valued actual had no candidate at all when the value was a
+    // descriptor — measured: gap_dg_class_to_type_4's
+    // ``subpr2_array (g ())``, whose ``g`` returns
+    // ``f2c::array<t,1,f2c::abi>`` and whose temporary is an owning ``arr``
+    // ("conversion from 'f2c::array<t, 1, f2c::abi>' to non-scalar type
+    // 'f2c::array<t>' requested").
+    // The source's SHAPE is adopted — the value being materialized decides it
+    // — exactly as in the cross-element-type constructor above.
+    template<typename V,
+             typename AV = std::decay_t<
+                 decltype(std::declval<const V&>().to_arr())>,
+             std::enable_if_t<_has_to_arr<std::decay_t<V>>::value
+                              && !_is_arr_type<std::decay_t<V>>::value
+                              && _is_arr_type<AV>::value
+                              && AV::_f2c_rank == N, int> = 0>
+    arr(const V& other) : _view_ptr(nullptr), _owns(true) {
+        AV av = other.to_arr();
+        _dims = av._dims;
+        _lb = av._lb;
+        const int n = av.capacity();
+        _data.resize(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) _data.data()[i] = static_cast<T>(av.data()[i]);
+        _p = _data.data();
+    }
+
     arr& operator=(const arr& other) {
         if ((const void*)this == (const void*)&other) return *this;
         // A NAME's bounds are part of its declaration: intrinsic assignment

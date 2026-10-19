@@ -1970,6 +1970,26 @@ def _emit_struct_defs(tu: CppTranslationUnit, lines: List[str]) -> None:
             # of the injected class name and is rejected.
             _p = safe_ident(sd.extends)
             lines.append(f"    struct {_p} {_p};")
+            # Intrinsic assignment to a NONPOLYMORPHIC variable copies the
+            # DECLARED type's part of the value (F2018 10.2.1.3): assigning a
+            # ``class(t)`` that holds a ``v`` to a ``type(t)`` copies the
+            # parent component, and the same per-element conversion is what an
+            # array assignment between the two element types performs.  The
+            # containment encoding makes that conversion the parent member, so
+            # it is stated once, here, as the type's own conversion — every
+            # consumer (scalar descriptor, array element, whole-array
+            # assignment) then uses the ordinary C++ conversion instead of
+            # each needing to know the encoding (measured:
+            # gap_dg_class_to_type_4's ``x = func3()`` with func3 returning
+            # an allocated ``class(t)`` holding a ``v``, plus ``y = func4()``
+            # between the array forms).
+            #
+            # ``::`` is required: inside the class scope the member carries
+            # the parent type's name, so a bare spelling would find the
+            # member.  Both the mutable and the const form are emitted — a
+            # value read from a const object must convert too.
+            lines.append(f"    operator ::{_p}&() {{ return {_p}; }}")
+            lines.append(f"    operator const ::{_p}&() const {{ return {_p}; }}")
         for m in sd.members:
             # The FIELD name is a C++ identifier, and a Fortran component name
             # is not (F2018 6.3.2 reserves nothing): ``integer :: int`` is
@@ -2089,10 +2109,20 @@ def _emit_structure_ctor(sd: CppStructDef, lines: List[str]) -> None:
                  + ", ".join(f"typename _T{i} = {_OMITTED_TAG}"
                              for i in range(len(params)))
                  + ">")
-    lines.append(f"    {sd.name}("
-                 + ", ".join(f"_T{i} _f2c_v{i} = {{}}"
-                             for i in range(len(params)))
-                 + ") {")
+    args = [f"_T{i} _f2c_v{i} = {{}}" for i in range(len(params))]
+    parent = bool(sd.extends)
+    if parent:
+        # The parent parameter's type is FIXED, not a template parameter: a
+        # braced-init-list argument is a non-deduced context (C++17
+        # [temp.deduct.call]/1), so a template parameter there would make the
+        # constructor a non-candidate for ``v{{99}, rr}`` — the exact failing
+        # spelling.  It is spelled with the elaborated specifier because the
+        # parent MEMBER carries the parent type's name inside this class scope
+        # (``struct t t;``), so a bare ``t`` as a type would find the member.
+        args.insert(0, f"struct {safe_ident(sd.extends)} _f2c_parent")
+    lines.append(f"    {sd.name}(" + ", ".join(args) + ") {")
+    if parent:
+        lines.append(f"        {safe_ident(sd.extends)} = _f2c_parent;")
     for i, (m, _) in enumerate(params):
         # Assign ONLY a component the braced list actually supplied: an
         # omitted one is not "empty", it is not-to-be-touched — the

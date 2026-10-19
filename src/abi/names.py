@@ -228,6 +228,19 @@ def char_array_elem_len_fn_name() -> str:
     return "f2c::char_array_elem_len"
 
 
+def char_value_fn_name() -> str:
+    """C++ name of the adapter giving a CHARACTER value in its VALUE form.
+
+    ``f2c::char_value`` returns a ``std::string`` holding the operand's
+    declared-length characters — the form a caller needs where several
+    CHARACTER spellings (a literal, ``fstring<N>``, a view, a substring)
+    must share ONE C++ type, e.g. the ``std::pair`` terms of the
+    ``MIN``/``MAX`` optional-argument reduction.  Owned here so lowering
+    never hand-concatenates the runtime helper's name (铁律 2).
+    """
+    return "f2c::char_value"
+
+
 def result_slot_name(elem_name: str, rank: int) -> str:
     """C++ name of the hidden result-slot builder for an array-valued function.
 

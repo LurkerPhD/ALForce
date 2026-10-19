@@ -2403,7 +2403,46 @@ class ExprTypeResolutionPass(Pass):
         from src.intrinsics import REDUCTION_TYPE_INTRINSICS
         if expr.name.upper() not in REDUCTION_TYPE_INTRINSICS:
             return None
-        return self._promoted_arg_type(expr)
+        t = self._promoted_arg_type(expr)
+        if isinstance(t, CppStringType):
+            return t
+        # A CHARACTER reduction is typed by its own rule: every argument is
+        # CHARACTER (F2018 16.9.135 requires it) and the result's LENGTH is
+        # the longest argument's, since the operands compare after blank
+        # padding to their common length (10.1.5.2.1).  ``_promote`` cannot
+        # state that — it folds the numeric kind rules and answers None for
+        # CHARACTER — so ``MIN("", " ")`` stayed untyped, its hidden length
+        # slot carried 0, and the padded comparison reported the empty string
+        # (measured: gap_dg_minmax_char_1 STOP 19).
+        #
+        # An argument whose length is not a compile-time fact leaves the
+        # run-time marker (length 0), which is what the ABI's hidden length
+        # slot then obtains at run time.  A CHARACTER LITERAL is the one
+        # operand whose zero length IS a fact (``""``), so it is read from
+        # its type instead of being taken as unknown.
+        from src.hir.nodes import HirLiteral as _HirLit
+        arg_types = []
+        for a in expr.args:
+            e = getattr(a, 'expr', None)
+            at = getattr(e, 'cpp_type', None)
+            if at is None and e is not None:
+                at = self._resolve_expr(e)
+            if not isinstance(at, CppStringType):
+                return t
+            arg_types.append((at, isinstance(e, _HirLit)
+                              and (getattr(e, 'lit_type', '') or '').upper()
+                              == "CHARACTER"))
+        if not arg_types:
+            return t
+        length = 0
+        for at, is_literal in arg_types:
+            if not isinstance(at.length, int) \
+                    or (at.length <= 0 and not is_literal):
+                length = 0
+                break
+            length = max(length, at.length)
+        return CppStringType(length=length,
+                             char_kind=getattr(arg_types[0][0], 'char_kind', 1))
 
     def _operand_type_intrinsic_type(self, expr: HirFunctionCall
                                      ) -> Optional[CppType]:

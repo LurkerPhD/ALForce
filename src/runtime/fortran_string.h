@@ -4515,6 +4515,17 @@ inline std::string _concat_operand(const X& x) {
     }
 }
 
+// A CHARACTER value in its VALUE form (``std::string``), for a context that
+// must hold several CHARACTER spellings under ONE C++ type — the
+// ``std::pair`` terms of the MIN/MAX optional-argument reduction, where a
+// literal, an ``fstring<N>`` and an assumed-length view all appear side by
+// side.  The declared length is the authority, exactly as for ``//`` (see
+// ``_concat_operand``); this is its public spelling.
+template<typename X>
+inline std::string char_value(const X& x) {
+    return _concat_operand(x);
+}
+
 // ── MAX / MIN over CHARACTER operands (F2018 16.9.135 / 16.9.168) ──
 //
 // The generic reduction is type-directed: MAX(A, B) is generic over the
@@ -4530,21 +4541,98 @@ inline std::string _concat_operand(const X& x) {
 // representation here carries its own — so a caller that assigns the value
 // into an ``fstring<N>`` gets the padding/truncation every other CHARACTER
 // assignment applies.
+//
+// CHARACTER operands are compared AFTER both are padded with blanks to their
+// common length (F2018 10.1.5.2.1), and the RESULT is at that length too.  A
+// plain ``std::string`` comparison is a prefix comparison instead: ``"" < " "``
+// is true, so ``MIN("", " ")`` answered the zero-length string where the
+// reference answers the one-blank one (measured: gap_dg_minmax_char_1 STOP 19).
+inline std::string _str_common_len(const std::string& s, std::size_t n) {
+    std::string r = s;
+    if (r.size() < n) r.resize(n, ' ');
+    return r;
+}
 template<typename A, typename B,
          std::enable_if_t<(_is_strish_v<A> || _is_substr_proxy_v<A>)
                           && (_is_strish_v<B> || _is_substr_proxy_v<B>), int> = 0>
 inline std::string max_str(const A& a, const B& b) {
-    const std::string x = _concat_operand(a);
-    const std::string y = _concat_operand(b);
+    const std::string x0 = _concat_operand(a);
+    const std::string y0 = _concat_operand(b);
+    const std::size_t n = x0.size() > y0.size() ? x0.size() : y0.size();
+    const std::string x = _str_common_len(x0, n);
+    const std::string y = _str_common_len(y0, n);
     return y > x ? y : x;
+}
+// MAX/MIN take TWO OR MORE arguments (F2018 16.9.135 / 16.9.168: "a1, a2,
+// ..., an" with n >= 2), exactly like the numeric family's variadic overloads
+// and by the same rule — the result is the argument that sorts last (MAX) or
+// first (MIN).  Without these, a three-argument CHARACTER MIN had no
+// candidate (measured: gap_dg_minmax_char_1's ``min("bar", "foo", sp)``).
+template<typename A, typename B, typename... Args,
+         std::enable_if_t<(_is_strish_v<A> || _is_substr_proxy_v<A>)
+                          && (_is_strish_v<B> || _is_substr_proxy_v<B>), int> = 0>
+inline std::string max_str(const A& a, const B& b, const Args&... rest) {
+    std::string r = max_str(a, b);
+    ((r = max_str(r, rest)), ...);
+    return r;
 }
 template<typename A, typename B,
          std::enable_if_t<(_is_strish_v<A> || _is_substr_proxy_v<A>)
                           && (_is_strish_v<B> || _is_substr_proxy_v<B>), int> = 0>
 inline std::string min_str(const A& a, const B& b) {
-    const std::string x = _concat_operand(a);
-    const std::string y = _concat_operand(b);
+    const std::string x0 = _concat_operand(a);
+    const std::string y0 = _concat_operand(b);
+    const std::size_t n = x0.size() > y0.size() ? x0.size() : y0.size();
+    const std::string x = _str_common_len(x0, n);
+    const std::string y = _str_common_len(y0, n);
     return y < x ? y : x;
+}
+template<typename A, typename B, typename... Args,
+         std::enable_if_t<(_is_strish_v<A> || _is_substr_proxy_v<A>)
+                          && (_is_strish_v<B> || _is_substr_proxy_v<B>), int> = 0>
+inline std::string min_str(const A& a, const B& b, const Args&... rest) {
+    std::string r = min_str(a, b);
+    ((r = min_str(r, rest)), ...);
+    return r;
+}
+
+// ── MAX/MIN over terms that may be ABSENT (F2018 16.9.135 / 16.9.168) ──
+// An absent OPTIONAL argument is ignored by the reduction, which no
+// by-value helper can express (there is no neutral element: MAX(-5, absent)
+// is -5, not max(-5, 0)).  The numeric form lives in ``intrinsics.h``; the
+// CHARACTER form is stated here because its result must ALSO be padded to
+// the operands' common length (10.1.5.2.1) — comparing the terms at their
+// own lengths would answer a short operand as the winner and hand the
+// callee a value narrower than the Fortran result.
+inline std::string max_optional(
+        std::initializer_list<std::pair<bool, std::string>> terms) {
+    std::size_t n = 0;
+    for (const auto& t : terms)
+        if (t.first && t.second.size() > n) n = t.second.size();
+    bool first = true;
+    std::string result;
+    for (const auto& t : terms) {
+        if (!t.first) continue;
+        const std::string v = _str_common_len(t.second, n);
+        if (first) { result = v; first = false; }
+        else if (v > result) result = v;
+    }
+    return result;
+}
+inline std::string min_optional(
+        std::initializer_list<std::pair<bool, std::string>> terms) {
+    std::size_t n = 0;
+    for (const auto& t : terms)
+        if (t.first && t.second.size() > n) n = t.second.size();
+    bool first = true;
+    std::string result;
+    for (const auto& t : terms) {
+        if (!t.first) continue;
+        const std::string v = _str_common_len(t.second, n);
+        if (first) { result = v; first = false; }
+        else if (v < result) result = v;
+    }
+    return result;
 }
 
 template<typename A, typename B,

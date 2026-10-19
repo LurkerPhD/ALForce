@@ -55,7 +55,7 @@ from src.abi.names import (int_cast_type_name, real_cast_type_name,
                            complex_ctor_name, default_int_type_name,
                            default_real_type_name, F2C_REAL_CTOR,
                            F2C_INTEGER_CTOR, retbuf_name as f2c_retbuf_name,
-                           concat_arrays_fn_name)
+                           concat_arrays_fn_name, char_value_fn_name)
 from src.hir.dim_expr import dim_bound_to_str, cpp_name_of
 from src.hir.bindings import bound_target
 from src.hir.owning import descriptor_element_type as _descriptor_element_type
@@ -6301,25 +6301,54 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     if expr.name.upper() in ("MAX", "MIN"):
         _opt_terms: List[str] = []
         _any_optional = False
+        _is_char = False
+        from src.cpp_ir.cpp_types import CppStringType as _CStrT
+        from src.abi.types import type_to_string as _t2s
         for _i, _a in enumerate(raw_args):
             _slot = optional_dummy_void_slot(
                 _a.name.lower() if isinstance(_a, _HirVar) else "", ctx)
             if _slot is None:
-                _opt_terms.append("{{true, ({})}}".format(
-                    args_exprs[_i].render()))
+                _val = args_exprs[_i].render()
+                if isinstance(getattr(_a, 'cpp_type', None), _CStrT):
+                    # A CHARACTER term's VALUE is its declared-length text;
+                    # the runtime's one adapter for that is ``str_value``.
+                    _is_char = True
+                    _val = "{}({})".format(char_value_fn_name(), _val)
+                _opt_terms.append("{{true, ({})}}".format(_val))
                 continue
             _any_optional = True
-            from src.abi.types import type_to_string as _t2s
+            if isinstance(_a, _HirVar) and _declared_param_attr(
+                    _a.name.lower(), ctx, 'is_assumed_char'):
+                # An assumed-length CHARACTER dummy's slot holds the
+                # actual's BUFFER and its width is the hidden length slot the
+                # prologue already resolved — so the term is a view over that
+                # pair, never a dereference of an ``fstring`` object living at
+                # the buffer's first bytes.
+                from src.abi.calling import (
+                    hidden_len_safe_name as _hln)
+                from src.abi.mangle import safe_ident as _si
+                _is_char = True
+                _opt_terms.append(
+                    "{{{} != nullptr, std::string({} ? "
+                    "static_cast<const char*>({}) : \"\", {} ? "
+                    "static_cast<std::size_t>({}) : 0)}}".format(
+                        _slot, _slot, _slot, _slot,
+                        _hln(_si(_a.name.lower()))))
+                continue
             _at_t = getattr(_a, 'cpp_type', None) or expr.cpp_type
             _at = _t2s(_at_t) if _at_t is not None else ""
             _opt_terms.append(
                 "{{{0} != nullptr, ({0} ? *static_cast<{1}*>({0}) : {1}{{}})}}"
                 .format(_slot, _at))
         if _any_optional:
-            from src.abi.types import type_to_string as _t2s
-            _rt_t = (getattr(expr.cpp_type, 'element_type', None)
-                     or expr.cpp_type)
-            _rt = _t2s(_rt_t) if _rt_t is not None else ""
+            # A CHARACTER reduction compares and answers CHARACTER VALUES, so
+            # every term is handed over in the ``std::string`` value form and
+            # the runtime pads them to their common length — the same rule
+            # ``min_str``/``max_str`` apply (F2018 10.1.5.2.1).
+            _et = getattr(expr.cpp_type, 'element_type', None) \
+                or expr.cpp_type
+            _rt = "std::string" if _is_char or isinstance(
+                _et, _CStrT) else (_t2s(_et) if _et is not None else "")
             return CppLiteral(value="{}(std::initializer_list<std::pair<bool, "
                                     "{}>>{{{}}})".format(
                                         _rn(expr.name.upper() + "_OPTIONAL"),
@@ -8144,6 +8173,12 @@ def _collect_hidden_char_len(ea: Any, abi: Any, char_len: int,
             hidden_len_args.append(CppReinterpretCast(
                 target_type="void*", inner=CppLiteral(value="0")))
     elif is_char_callee or char_len > 0:
+        # ``_is_char_intrinsic_value(ea, ctx)`` is the authority for "this
+        # actual's CHARACTER value is a self-contained runtime expression"
+        # (the MIN/MAX reduction emitted below is one).  Such a value answers
+        # its own width, so the slot is read off it exactly as for the other
+        # object-shaped arms — the same rule this function already applies to
+        # a call-valued actual.
         if char_len > 0:
             # ``char_len`` is the classifier's authority (HirCallArg.char_len
             # — the callee's declared length or the actual's length, incl.
@@ -8234,6 +8269,26 @@ def _collect_hidden_char_len(ea: Any, abi: Any, char_len: int,
                     # forms cannot disagree on the slot's value.
                     hidden_len_args.append(CppMethodCall(
                         target=arg_expr, method="size", args=[]))
+            else:
+                # No symbol answers this actual (its name is a CALLEE, not an
+                # object — a CHARACTER-valued intrinsic like the MAX/MIN
+                # reduction), so the width is the VALUE's own, exactly as in
+                # the arm above.  Nothing was appended at all here before, so
+                # the callee's hidden slot went MISSING and the call's next
+                # argument (or nothing) took its place — measured:
+                # gap_dg_minmax_char_1's ``min(a,b,c,d)`` inside the contained
+                # procedure, whose ``equal`` never saw the length.
+                # ``char_value`` is the runtime's value-form adapter, so the
+                # width is asked of the same object for every CHARACTER shape
+                # (a literal included, which has no ``.size()`` of its own).
+                from src.cpp_ir.cpp_types import CppStringType as _CStrT5
+                if isinstance(getattr(ea, 'cpp_type', None), _CStrT5):
+                    hidden_len_args.append(CppMethodCall(
+                        target=CppFunctionCall(name=char_value_fn_name(),
+                                               args=[arg_expr]),
+                        method="size", args=[]))
+                else:
+                    hidden_len_args.append(CppLiteral(value="0"))
         elif isinstance(arg_expr, (CppVariableRef, CppMemberAccess)):
             # A DATA-REF CHARACTER actual — a derived-type component
             # (``h%name``, json-fortran's ``p%name``) — has no symbol to ask
@@ -8252,7 +8307,23 @@ def _collect_hidden_char_len(ea: Any, abi: Any, char_len: int,
             hidden_len_args.append(CppMethodCall(
                 target=arg_expr, method="size", args=[]))
         else:
-            hidden_len_args.append(CppLiteral(value="0"))
+            # A CHARACTER actual that is neither a call nor a data-ref — a
+            # pre-rendered VALUE expression (the MAX/MIN optional reduction is
+            # emitted as one).  Its width is a run-time fact and the value
+            # itself knows it, exactly as in the arms above, so the slot is
+            # the value's own ``.size()``.  A zero here made the callee bind
+            # a zero-width view of correct bytes (measured:
+            # gap_dg_minmax_char_1's ``min(a,b,c,d)`` inside the contained
+            # procedure).  Only a CHARACTER-typed expression is asked; any
+            # other falls through to the historical zero.
+            from src.cpp_ir.cpp_types import CppStringType as _CStrT2
+            if isinstance(getattr(ea, 'cpp_type', None), _CStrT2):
+                hidden_len_args.append(CppMethodCall(
+                    target=CppFunctionCall(name=char_value_fn_name(),
+                                           args=[arg_expr]),
+                    method="size", args=[]))
+            else:
+                hidden_len_args.append(CppLiteral(value="0"))
 
 
 def _is_char_call_actual(ea: Any, ctx: LowerContext) -> bool:

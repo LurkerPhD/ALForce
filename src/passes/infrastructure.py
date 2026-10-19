@@ -296,6 +296,11 @@ class PassContext:
     # export; an alias identifies one of them exactly.
     module_rename_owner: Dict[Tuple[str, str], str] = field(default_factory=dict)
     module_visibility: Dict[str, Dict[str, str]] = field(default_factory=dict)  # module → {name: "public"|"private"}
+    # module_name_lower → {group_name_lower → [member names]}.  A NAMELIST
+    # group declared in a module is part of its export set (F2018 8.6.1), so
+    # a unit that USE-associates the module resolves the group through this
+    # table — the per-unit declaration table cannot answer it.
+    namelist_group_modules: Dict[str, Dict[str, List[str]]] = field(default_factory=dict)
     # USE-imported variables whose defining module stays native Fortran:
     # (file_id, unit) → {local_name → {"module": mod, "name": original, "cpp_type": CppType}}
     external_module_use: Dict[Tuple[str, str], Dict[str, Dict]] = field(default_factory=dict)

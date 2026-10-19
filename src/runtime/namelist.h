@@ -597,36 +597,10 @@ struct namelist_read_builder {
     namelist_read_builder& add(const char* varname, T& value) {
         if (error_code) return *this;
         _subs subs;
-        char buf[4096];
-        while (_next_record(buf, sizeof(buf))) {
-            if (_is_group_end(buf)) break;
-            if (_is_comment_line(buf)) continue;
-            char* v = _value_of(buf, sizeof(buf), varname, subs);
-            if (v) {
-                value = (T)std::atoll(_clean_real(_token(v).c_str()).c_str());
-                _stash_from(_value_end(v));
-                return *this;
-            }
-            char* _ev = nullptr;
-            if (_element_hit(buf, varname, _ev)) {
-                value = (T)std::atoll(_clean_real(_token(_ev).c_str()).c_str());
-                return *this;
-            }
-            // This record is not this object's — it carries another object's
-            // assignment — so it is KEPT for whatever the next `add` asks
-            // for, not consumed and thrown away.  Consuming it lost the
-            // record outright, so an object the data mentions after an
-            // absent one was never read at all (measured:
-            // gfortran.dg/namelist_58 omits the derived type's first two
-            // leaves and states only the third).
-            if (_derived_record == buf) continue;   // used-up element record
-            if (_could_be_designator(buf)) {
-                _pending.push_front(std::string(buf));  // another object's record
-                break;
-            }
-            // No object can claim this record: consume it, do not keep it.
-        }
-        if (!_group_found) error_code = 1;   // no such group in the stream
+        char v[4096];
+        if (_scan_group(varname, subs, v, sizeof(v)))
+            value = (T)std::atoll(_clean_real(_token(v).c_str()).c_str());
+        else if (!_group_found) error_code = 1;   // no such group in the stream
         return *this;
     }
 
@@ -641,35 +615,15 @@ struct namelist_read_builder {
     namelist_read_builder& add(const char* varname, T& value) {
         if (error_code) return *this;
         _subs subs;
-        char buf[4096];
-        while (_next_record(buf, sizeof(buf))) {
-            if (_is_group_end(buf)) break;
-            if (_is_comment_line(buf)) continue;
-            char* v = _value_of(buf, sizeof(buf), varname, subs);
-            if (v) {
-                bool ok = false;
-                const bool tv = _nml_logical_token(_token(v).c_str(), ok);
-                if (!ok) { error_code = 4; return *this; }
-                value = tv;
-                _stash_from(_value_end(v));
-                return *this;
-            }
-            char* _ev = nullptr;
-            if (_element_hit(buf, varname, _ev)) {
-                bool ok = false;
-                const bool tv = _nml_logical_token(_token(_ev).c_str(), ok);
-                if (!ok) { error_code = 4; return *this; }
-                value = tv;
-                return *this;
-            }
-            if (_derived_record == buf) continue;   // used-up element record
-            if (_could_be_designator(buf)) {
-                _pending.push_front(std::string(buf));  // another object's record
-                break;
-            }
-            // No object can claim this record: consume it (see above).
+        char v[4096];
+        if (_scan_group(varname, subs, v, sizeof(v))) {
+            bool ok = false;
+            const bool tv = _nml_logical_token(_token(v).c_str(), ok);
+            if (!ok) { error_code = 4; return *this; }
+            value = tv;
+        } else if (!_group_found) {
+            error_code = 1;   // no such group in the stream
         }
-        if (!_group_found) error_code = 1;   // no such group in the stream
         return *this;
     }
 
@@ -679,29 +633,10 @@ struct namelist_read_builder {
     namelist_read_builder& add(const char* varname, T& value) {
         if (error_code) return *this;
         _subs subs;
-        char buf[4096];
-        while (_next_record(buf, sizeof(buf))) {
-            if (_is_group_end(buf)) break;
-            if (_is_comment_line(buf)) continue;
-            char* v = _value_of(buf, sizeof(buf), varname, subs);
-            if (v) {
-                value = (T)std::atof(_clean_real(_token(v).c_str()).c_str());
-                _stash_from(_value_end(v));
-                return *this;
-            }
-            char* _ev = nullptr;
-            if (_element_hit(buf, varname, _ev)) {
-                value = (T)std::atof(_clean_real(_token(_ev).c_str()).c_str());
-                return *this;
-            }
-            if (_derived_record == buf) continue;   // used-up element record
-            if (_could_be_designator(buf)) {
-                _pending.push_front(std::string(buf));  // another object's record
-                break;
-            }
-            // No object can claim this record: consume it (see above).
-        }
-        if (!_group_found) error_code = 2;   // no such group in the stream
+        char v[4096];
+        if (_scan_group(varname, subs, v, sizeof(v)))
+            value = (T)std::atof(_clean_real(_token(v).c_str()).c_str());
+        else if (!_group_found) error_code = 2;   // no such group in the stream
         return *this;
     }
 
@@ -711,60 +646,38 @@ struct namelist_read_builder {
     namelist_read_builder& add(const char* varname, f2c_c8& value) {
         if (error_code) return *this;
         _subs subs;
-        char buf[4096];
-        while (_next_record(buf, sizeof(buf))) {
-            if (_is_group_end(buf)) break;
-            if (_is_comment_line(buf)) continue;
-            char* v = _value_of(buf, sizeof(buf), varname, subs);
-            if (v) {
-                f2c_r8 re = 0, im = 0;
-                char* _cv = v;   // this overload ends at _value_end_c
-                if (!_nml_complex_token(_cv, re, im)) {
-                    error_code = 4;
-                    return *this;
-                }
-                value.r = (f2c_r4)re;
-                value.i = (f2c_r4)im;
-                _stash_from(_value_end_c(v));
+        char v[4096];
+        if (_scan_group(varname, subs, v, sizeof(v))) {
+            f2c_r8 re = 0, im = 0;
+            char* _cv = v;   // this overload ends at _value_end_c
+            if (!_nml_complex_token(_cv, re, im)) {
+                error_code = 4;
                 return *this;
             }
-            if (_derived_record == buf) continue;   // used-up element record
-            if (_could_be_designator(buf)) {
-                _pending.push_front(std::string(buf));  // another object's record
-                break;
-            }
+            value.r = (f2c_r4)re;
+            value.i = (f2c_r4)im;
+        } else if (!_group_found) {
+            error_code = 1;
         }
-        if (!_group_found) error_code = 1;
         return *this;
     }
 
     namelist_read_builder& add(const char* varname, f2c_c16& value) {
         if (error_code) return *this;
         _subs subs;
-        char buf[4096];
-        while (_next_record(buf, sizeof(buf))) {
-            if (_is_group_end(buf)) break;
-            if (_is_comment_line(buf)) continue;
-            char* v = _value_of(buf, sizeof(buf), varname, subs);
-            if (v) {
-                f2c_r8 re = 0, im = 0;
-                char* _cv = v;   // this overload ends at _value_end_c
-                if (!_nml_complex_token(_cv, re, im)) {
-                    error_code = 4;
-                    return *this;
-                }
-                value.r = re;
-                value.i = im;
-                _stash_from(_value_end_c(v));
+        char v[4096];
+        if (_scan_group(varname, subs, v, sizeof(v))) {
+            f2c_r8 re = 0, im = 0;
+            char* _cv = v;   // this overload ends at _value_end_c
+            if (!_nml_complex_token(_cv, re, im)) {
+                error_code = 4;
                 return *this;
             }
-            if (_derived_record == buf) continue;   // used-up element record
-            if (_could_be_designator(buf)) {
-                _pending.push_front(std::string(buf));  // another object's record
-                break;
-            }
+            value.r = re;
+            value.i = im;
+        } else if (!_group_found) {
+            error_code = 1;
         }
-        if (!_group_found) error_code = 1;
         return *this;
     }
 
@@ -773,29 +686,10 @@ struct namelist_read_builder {
     namelist_read_builder& add(const char* varname, f2c::fstring<N>& value) {
         if (error_code) return *this;
         _subs subs;
-        char buf[4096];
-        while (_next_record(buf, sizeof(buf))) {
-            if (_is_group_end(buf)) break;
-            if (_is_comment_line(buf)) continue;
-            char* v = _value_of(buf, sizeof(buf), varname, subs);
-            if (v) {
-                value = _unquote(_token(v)).c_str();
-                _stash_from(_value_end(v));
-                return *this;
-            }
-            char* _ev = nullptr;
-            if (_element_hit(buf, varname, _ev)) {
-                value = _unquote(_token(_ev)).c_str();
-                return *this;
-            }
-            if (_derived_record == buf) continue;   // used-up element record
-            if (_could_be_designator(buf)) {
-                _pending.push_front(std::string(buf));  // another object's record
-                break;
-            }
-            // No object can claim this record: consume it (see above).
-        }
-        if (!_group_found) error_code = 3;   // no such group in the stream
+        char v[4096];
+        if (_scan_group(varname, subs, v, sizeof(v)))
+            value = _unquote(_token(v)).c_str();
+        else if (!_group_found) error_code = 3;   // no such group in the stream
         return *this;
     }
 
@@ -979,6 +873,57 @@ private:
         //: not model (`_start_slot` returns -2).
         bool ranged[7] = {false, false, false, false, false, false, false};
     };
+
+    // Read the group's remaining records looking for ONE object, and hand
+    // every other record on to the objects that follow.
+    //
+    // A namelist's assignments are UNORDERED (F2018 10.11.3.3): the data may
+    // state any object in any order, while the builder's ``add`` calls come
+    // in declaration order.  A reader that stops at the first record
+    // belonging to ANOTHER object therefore reaches that object's line only
+    // when the two orders happen to agree — measured: gap_dg_namelist_52
+    // writes ``adjoint%solver_type`` before
+    // ``adjoint%screen_io_fs_ntime%begin``, the declarations are in the other
+    // order, and the second object was never assigned.
+    //
+    // So a miss KEEPS SCANNING instead of stopping, and the records that are
+    // not this object's are restored to ``_pending`` in stream order for the
+    // next ``add``.  A HIT stops at once: ``_element_hit`` keeps the record
+    // itself while it still holds values of a later component
+    // (``tracer(1) = 'DIC', .true.`` supplies both), so reading on after a
+    // hit would take that record a second time and hand its NEXT value to
+    // the same key (measured: gap_dg_namelist_79's sname became .true.).
+    //
+    // The drained records are collected LOCALLY before being put back: a
+    // record pushed onto the queue it is being read from would be served
+    // again immediately and the scan would never advance.
+    bool _scan_group(const char* varname, _subs& subs, char* value,
+                     std::size_t n) {
+        std::deque<std::string> others;
+        bool hit = false;
+        char buf[4096];
+        while (_next_record(buf, sizeof(buf))) {
+            if (_is_group_end(buf)) { others.push_back(buf); break; }
+            if (_is_comment_line(buf)) continue;
+            char* v = _value_of(buf, sizeof(buf), varname, subs);
+            if (v) {
+                std::snprintf(value, n, "%s", v);
+                hit = true;
+                break;
+            }
+            char* ev = nullptr;
+            if (_element_hit(buf, varname, ev)) {
+                std::snprintf(value, n, "%s", ev);
+                hit = true;
+                break;
+            }
+            if (_derived_record == buf) continue;   // used-up element record
+            others.push_back(buf);
+        }
+        for (auto it = others.rbegin(); it != others.rend(); ++it)
+            _pending.push_front(*it);
+        return hit;
+    }
 
     // The STARTING slot a designator names, or -1 when the designator lies
     // outside the object, or -2 for a designator form this reader does not

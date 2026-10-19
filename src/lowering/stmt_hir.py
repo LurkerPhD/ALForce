@@ -5826,12 +5826,47 @@ def _element_wise_substring(expr: HirSubstringRef, ctx: LowerContext, index_var:
 
 
 def _element_wise_member(expr: Any, ctx: LowerContext, index_var: str) -> Any:
-    """Transform a member access element-wise."""
+    """Transform a member access element-wise.
+
+    The component's OWN subscripts are part of the designator and are carried
+    across: rebuilding the node from ``target`` + ``member`` alone dropped
+    them, so ``y(k)%at(j)%i(i)`` became ``y(k).at.i`` — the whole component
+    array instead of its element (measured: gap_dg_alloc_comp_assign_2's
+    ``forall (...) y(k)%at(j)%i(i) = ...``, whose body then assigned to a
+    container that has no such element).  A subscript that is itself an
+    expression is transformed the same way every other child is; a RANGE
+    pair keeps its shape.
+    """
     from src.hir.nodes import HirMemberAccess
+    _idx = [
+        [(_make_element_wise(x, ctx, index_var)
+          if isinstance(x, HirExpr) else x) for x in i]
+        if isinstance(i, (list, tuple))
+        else _make_element_wise(i, ctx, index_var)
+        for i in (getattr(expr, 'indices', None) or [])]
+    # A COMPONENT that denotes a whole ARRAY — ``y(1)%at(1)%i`` — is WHERE's
+    # per-position target exactly as a whole-array NAME is, so it takes the
+    # same index.  Without it the body assigned the WHOLE component array at
+    # every selected position (``y(1).at(1).i = 0``), which zeroed the
+    # elements the mask had excluded (measured:
+    # gap_dg_alloc_comp_assign_2's ``where (y(1)%at(1)%i > 2) y(1)%at(1)%i = 0``).
+    # The declaration — ``ctx.struct_members``, the same table the member
+    # lowering reads — is the authority for "is this component an array";
+    # a component that already carries a subscript is a scalar element and
+    # is left alone.
+    if not _idx:
+        from src.lowering.expr_hir import _member_declared_type as _mdt
+        from src.cpp_ir.cpp_types import CppArrayType as _CATm
+        _decl = _mdt(ctx, expr)
+        if isinstance(_decl, _CATm):
+            _idx = [HirVariable(name=index_var)]
     return HirMemberAccess(
         target=_make_element_wise(expr.target, ctx, index_var)
         if expr.target else None,
         member=expr.member,
+        indices=_idx,
+        has_subscript=bool(getattr(expr, 'has_subscript', False)) or bool(_idx),
+        keyword_args=list(getattr(expr, 'keyword_args', None) or []),
     )
 
 

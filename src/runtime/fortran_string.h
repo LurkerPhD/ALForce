@@ -311,7 +311,14 @@ public:
         for (size_t i = 0; i < N; ++i) data_[i] = 0;
     }
 
-    constexpr fstring(const char* s) : data_{} {
+    // A POINTER to characters, length found by the terminator scan below.
+    // A TEMPLATE (rather than a plain ``const char*`` parameter) so that an
+    // actual ARRAY of characters — a string literal — prefers the
+    // array-reference constructor that follows: partial ordering picks the
+    // more specialized ``const char(&)[M]`` there, while a non-template
+    // ``const char*`` would beat it outright on the non-template tie-break.
+    template<typename C, std::enable_if_t<std::is_same_v<C, char>, int> = 0>
+    constexpr fstring(C* s) : data_{} {
         for (size_t i = 0; i < N; ++i) data_[i] = ' ';
         if (s) {
             size_t len = 0;
@@ -319,6 +326,25 @@ public:
             size_t copy = len < N ? len : N;
             for (size_t i = 0; i < copy; ++i) data_[i] = s[i];
         }
+    }
+
+    // A Fortran CHARACTER LITERAL — the length is the literal's own, never
+    // what a terminator scan finds.  A literal may contain a NUL character
+    // (``achar(0)//achar(0)``), and the ``const char*`` constructor above
+    // measures with ``strlen``, so such a literal was read as EMPTY and the
+    // whole value became blanks (measured: gap_dg_maxval_char_1's
+    // ``character(len=5), parameter :: all_zero = achar(0)//...`` answered
+    // five spaces).  The array-reference parameter carries the count in its
+    // own bound, which is exactly what Fortran's literal knows and C's
+    // string does not; it is also what the generated spelling
+    // ``f2c::fstring<5> x = "..."`` binds to, since binding a reference to
+    // the array beats decaying it to a pointer.
+    template<size_t M>
+    constexpr fstring(const char (&s)[M]) : data_{} {
+        for (size_t i = 0; i < N; ++i) data_[i] = ' ';
+        const size_t len = M ? M - 1 : 0;   // M includes the terminator
+        const size_t copy = len < N ? len : N;
+        for (size_t i = 0; i < copy; ++i) data_[i] = s[i];
     }
 
     fstring(const std::string& s) {

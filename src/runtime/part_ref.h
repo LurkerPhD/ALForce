@@ -44,6 +44,21 @@
 
 namespace f2c {
 
+// The BASE's own shape, when it states one: ``arr`` / ``farrs_view`` /
+// ``fortran_array`` do, a flat view does not.  Read through a trait so the
+// part reference's rank and extents follow the base it was built over
+// rather than answering the element count for every dimension.
+template<typename B, typename = void>
+struct _part_has_extent : std::false_type {};
+template<typename B>
+struct _part_has_extent<B, std::void_t<
+    decltype(std::declval<const B&>().extent(0))>> : std::true_type {};
+template<typename B, typename = void>
+struct _part_rank : std::integral_constant<int, 1> {};
+template<typename B>
+struct _part_rank<B, std::void_t<decltype(B::_f2c_rank)>>
+    : std::integral_constant<int, B::_f2c_rank> {};
+
 template<typename Base, typename Acc>
 struct part_ref_view {
     Base* _base;
@@ -89,20 +104,30 @@ struct part_ref_view {
     // count is the same answer through the interface they share.
     int capacity() const { return static_cast<int>(_base->size()); }
     int size() const { return capacity(); }
-    int extent(int) const { return capacity(); }
+    // The PART's shape is the BASE's: ``a%i`` over ``type(x) :: a(0:5,2:8)``
+    // is a rank-2 array of the same shape (F2018 9.4.2 / 10.1.6), so its
+    // extent in dimension d is the base's.  Reporting the flat element count
+    // for every d answered 42 for both dimensions of a 6x7 array, and
+    // ``UBOUND(a%i)`` then had no (6,7) to report (measured: bound_5's
+    // STOP 4).  A base that states no per-dimension extent (a flat view)
+    // keeps the element count in its first dimension, which is what the
+    // rank-one reading below always meant.
+    int extent(int d) const {
+        if constexpr (_part_has_extent<Base>::value) return _base->extent(d);
+        else return d == 0 ? capacity() : 0;
+    }
     // A part reference IS an array (F2018 9.4.2: ``a%c`` denotes the
-    // component's whole array), and its bounds are the BASE's — the same
-    // accessor the container interface already shares for extent/size, with
-    // the runtime answer (1) for a base that states none.
-    int lbound(int) const { return _lbound_of(*_base); }
-    static constexpr int _f2c_rank = 1;
-
-private:
-    template<typename B,
-             typename = decltype(std::declval<const B&>().lbound(0))>
-    static int _lbound_of(const B& b) { return b.lbound(0); }
-    static int _lbound_of(...) { return 1; }
-public:
+    // component's whole array), and — being an EXPRESSION rather than a
+    // whole array — its lower bound is 1 and its bounds are 1..extent
+    // (F2018 16.9.109: LBOUND of anything that is not a whole array answers
+    // 1).  Answering the BASE's lower bound instead made ``LBOUND(a%i)``
+    // report the parent's declared bound and ``UBOUND(a%i)`` the parent's
+    // bound plus this view's element count (measured: gfortran's bound_5
+    // expects ``LBOUND(a%i) == (1,1)`` and ``UBOUND(a%i) == (6,7)`` over
+    // ``type(x) :: a(0:5, 2:8)``; the runtime answered (0,0) and (41,…)).
+    // The conclusion is the same one the section types state.
+    int lbound(int) const { return 1; }
+    static constexpr int _f2c_rank = _part_rank<Base>::value;
 
     // ── Element access ───────────────────────────────────────────
     // ``flat_elem`` is 0-based and is the interface every container in this
@@ -131,13 +156,13 @@ public:
     // result is the materialized rank-1 array, the same value form
     // ``to_arr()`` produces for the whole reference: a part reference is a
     // VIEW over the base's elements, so there is no storage of its own to
-    // hand out as a slice.  Fortran sections are 1-based in their own right
-    // and the caller's bounds are the elements' Fortran indices, taken
-    // against this view's own lower bound (the base's).
+    // hand out as a slice.  The bounds are this view's own (1..extent, see
+    // ``lbound``), so ``lbound``/``flat_elem`` remain the two accessors the
+    // view states — there is no second mapping.
     arr<value_type, 1> slice(range r) const {
         // Fortran indices: the caller's bounds are against this view's OWN
-        // lower bound (the base's), and ``lbound``/``flat_elem`` are the two
-        // accessors the view already states — there is no second mapping.
+        // lower bound, and ``lbound``/``flat_elem`` are the two accessors
+        // the view already states.
         const int lb = lbound(0);
         const int lo = r.start == 0 ? lb : r.start;
         const int hi = r.end == 0 ? lb + capacity() - 1 : r.end;

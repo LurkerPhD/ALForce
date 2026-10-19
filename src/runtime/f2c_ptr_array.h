@@ -26,6 +26,11 @@ template<typename T, int N> struct arr;
 struct all_bound;    // array_v2.h: the open-bound section tags
 struct upto_bound;
 struct from_bound;
+// The whole-array PART REFERENCE (``x%c`` over an array of derived type),
+// defined in part_ref.h.  Forward-declared here so the pointer-array binding
+// below can name it; the definition is written in part_ref.h, where the view
+// is complete (the same arrangement ``to_arr`` uses).
+template<typename Base, typename Acc> struct part_ref_view;
 
 // The pointer-array SECTION (``p({lo, hi[, st]})``).  Declared here, beside
 // the class that produces it, and DEFINED in array_v2.h where ``arr`` and the
@@ -615,6 +620,22 @@ struct ptr_array {
         }
         set_shape(_r, _e);
     }
+
+    // A WHOLE-ARRAY PART REFERENCE (``vtab%rvar => x%r`` over an array of
+    // derived type) designates an array of the component, so a pointer binds
+    // to it exactly as to any other array value (F2018 9.7.2 makes the
+    // reference an array).  Its elements sit at a CONSTANT offset inside the
+    // base's elements, so the association is a strided view of the base's
+    // storage: the first element's address plus the distance between two
+    // consecutive ones.  Declared here (where the binding lives), DEFINED in
+    // part_ref.h (where the view is complete) — the same arrangement
+    // ``to_arr`` uses.  Enabled only for a component of this element type, so
+    // it cannot capture a projection of some other type.
+    template <typename Base, typename Acc,
+              typename = std::enable_if_t<std::is_same_v<std::decay_t<
+                  decltype(std::declval<const part_ref_view<Base, Acc>&>()
+                               .flat_elem(0))>, T>>>
+    void bind_to(const part_ref_view<Base, Acc>& target);
 
     // Fortran array pointer to another POINTER ARRAY: ``q => p``.  A pointer
     // array denotes its TARGET, so the binding takes the target's buffer and

@@ -351,4 +351,37 @@ F2C_PART_REF_CMP_SCALAR(<=)
 F2C_PART_REF_CMP_SCALAR(>=)
 #undef F2C_PART_REF_CMP_SCALAR
 
+// ── A POINTER bound to a whole-array part reference ─────────────────
+// ``vtab%rvar => x%r`` associates a pointer array with an array of the
+// COMPONENT (F2018 9.7.2 makes the reference an array).  The components sit
+// at a constant offset inside consecutive base elements, so the association
+// is the base's storage walked at that stride — which is exactly what
+// ``ptr_array`` records.  Declared in f2c_ptr_array.h, beside the other
+// bindings, and defined here where the view's element access is complete.
+template<typename T>
+template<typename Base, typename Acc, typename>
+inline void ptr_array<T>::bind_to(
+        const part_ref_view<Base, Acc>& target) {
+    const int n = target.capacity();
+    T* first = n > 0 ? std::addressof(target.flat_elem(0)) : nullptr;
+    data_ = first;
+    size_ = static_cast<std::size_t>(n > 0 ? n : 0);
+    owns_ = false;
+    // The step from one projected element to the next, in elements of T: the
+    // component's offset is the same in every base element, so two
+    // consecutive addresses state it exactly (an EMPTY or one-element view
+    // has no step to state and answers 1, which addresses nothing).
+    stride_ = 1;
+    if (n > 1) {
+        T* second = std::addressof(target.flat_elem(1));
+        stride_ = static_cast<int>(second - first);
+    }
+    lb_ = 1;
+    for (int k = 0; k < 7; ++k) lbs_[k] = 1;
+    constexpr int _r = part_ref_view<Base, Acc>::_f2c_rank;
+    int _e[7] = {0, 0, 0, 0, 0, 0, 0};
+    for (int k = 0; k < _r && k < 7; ++k) _e[k] = target.extent(k);
+    set_shape(_r > 0 ? _r : 1, _e);
+}
+
 }  // namespace f2c

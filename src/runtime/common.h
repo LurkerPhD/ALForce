@@ -2084,12 +2084,39 @@ inline f2c_r4 hollerith_to_real(const char* bytes, size_t count) {
 
 // ── TRANSFER intrinsic (bit-level copy) ───────────────────────
 
+// The BYTES a TRANSFER source carries (F2018 16.9.209: "the bits of the
+// SOURCE").  A CHARACTER source's value IS its characters — its C++ object
+// also holds the pointer and the length, so copying ``sizeof`` transferred
+// those FIELDS and the result read back a heap address (measured:
+// gap_dg_transfer_intrinsic_2's ``transfer(string, "xy", len(string))``).
+// An ARRAY source is the same story one level down: what travels is its
+// elements' data, never the container's own fields.
+template<typename T>
+inline const void* _transfer_src_bytes(const T& src, std::size_t& n) {
+    if constexpr (is_fstring_like_v<std::decay_t<T>>) {
+        n = src.size();
+        return src.data();
+    } else {
+        n = sizeof(T);
+        return &src;
+    }
+}
+
+template<typename V, int K>
+inline const void* _transfer_src_bytes(const arr<V, K>& src, std::size_t& n) {
+    n = static_cast<std::size_t>(src.capacity()) * sizeof(V);
+    return src.data();
+}
+
+
 // Specialization: copy bits into fstring (CHARACTER result)
 template<typename T, size_t N>
 inline fstring<N> transfer(const T& src, const fstring<N>& /*mold*/) {
+    std::size_t src_bytes = 0;
+    const void* p = _transfer_src_bytes(src, src_bytes);
     fstring<N> result;
-    size_t copy_n = sizeof(T) < N ? sizeof(T) : N;
-    std::memcpy(result.data(), &src, copy_n);
+    const std::size_t copy_n = src_bytes < N ? src_bytes : N;
+    if (copy_n) std::memcpy(result.data(), p, copy_n);
     return result;
 }
 
@@ -2102,9 +2129,12 @@ inline U transfer(const T& src, const U& /*mold*/) {
     // takes no such initializer at all.  ``U{}`` is the same zeroed value for
     // a POD and the only form that names no constructor argument, so one
     // spelling serves both.
+    std::size_t src_bytes = 0;
+    const void* p = _transfer_src_bytes(src, src_bytes);
     U result{};
-    size_t copy_n = sizeof(T) < sizeof(U) ? sizeof(T) : sizeof(U);
-    std::memcpy(&result, &src, copy_n);
+    const std::size_t copy_n =
+        src_bytes < sizeof(U) ? src_bytes : sizeof(U);
+    if (copy_n) std::memcpy(&result, p, copy_n);
     return result;
 }
 
@@ -2122,10 +2152,10 @@ inline arr<U, 1> transfer(const T& src, const U& /*mold*/, S size) {
     arr<U, 1> r(std::array<int, 1>{n > 0 ? n : 1});
     if (n <= 0) { r.clear(); return r; }
     std::memset(r.data(), 0, static_cast<std::size_t>(n) * sizeof(U));
-    const std::size_t copy_n = sizeof(T) < static_cast<std::size_t>(n) * sizeof(U)
-                                   ? sizeof(T)
-                                   : static_cast<std::size_t>(n) * sizeof(U);
-    std::memcpy(r.data(), &src, copy_n);
+    std::size_t src_bytes = 0;
+    const void* p = _transfer_src_bytes(src, src_bytes);
+    const std::size_t dst_bytes = static_cast<std::size_t>(n) * sizeof(U);
+    std::memcpy(r.data(), p, src_bytes < dst_bytes ? src_bytes : dst_bytes);
     return r;
 }
 
@@ -2240,6 +2270,35 @@ inline fstring<M - 1> transfer(const T& src, const char (& /*mold*/)[M]) {
     fstring<N> result;
     const std::size_t copy_n = sizeof(T) < N ? sizeof(T) : N;
     std::memcpy(result.data(), &src, copy_n);
+    return result;
+}
+
+// The same literal mold with an ARRAY SOURCE (``transfer(a, "xy")``).  The
+// bits that travel are the elements' DATA, not the container object: copying
+// ``sizeof(arr)`` transferred the container's own fields — a heap pointer —
+// and the caller read whatever it pointed at (measured:
+// gap_dg_transfer_intrinsic_2's ``transfer(merge(...), "xy")`` came back as
+// garbage instead of the source's first two characters).
+template<typename V, int K, std::size_t M>
+inline fstring<M - 1> transfer(const arr<V, K>& src,
+                               const char (& /*mold*/)[M]) {
+    constexpr std::size_t N = M - 1;
+    fstring<N> result;
+    const std::size_t src_bytes =
+        static_cast<std::size_t>(src.capacity()) * sizeof(V);
+    const std::size_t copy_n = src_bytes < N ? src_bytes : N;
+    std::memcpy(result.data(), src.data(), copy_n);
+    return result;
+}
+
+// The same array source with a fixed-width fstring mold.
+template<typename V, int K, std::size_t N>
+inline fstring<N> transfer(const arr<V, K>& src, const fstring<N>& /*mold*/) {
+    fstring<N> result;
+    const std::size_t src_bytes =
+        static_cast<std::size_t>(src.capacity()) * sizeof(V);
+    const std::size_t copy_n = src_bytes < N ? src_bytes : N;
+    std::memcpy(result.data(), src.data(), copy_n);
     return result;
 }
 

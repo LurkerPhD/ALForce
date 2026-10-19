@@ -352,8 +352,15 @@ struct namelist_write_builder {
                 // `size()`/`data()` (fstring, fstring_dyn, substr_proxy), so
                 // the width is the element's own.
                 const std::size_t L = value.flat_elem(i).size();
-                fprintf(fp, "%s,",
-                        _delimited(value.flat_elem(i).data(), L).c_str());
+                // With a delimiter the value carries its own boundary, so a
+                // comma separates elements; with DELIM='NONE' the PADDING is
+                // the separator and only the group's closing comma follows
+                // (F2018 12.5.6.8 — gfortran writes `m=mon  tue  wed  thu
+                // fri  ,` for `character(5) :: m(5)`).
+                const std::string ev = _delimited(
+                    value.flat_elem(i).data(), L);
+                if (_delimiter() == '\0') fprintf(fp, "%s", ev.c_str());
+                else fprintf(fp, "%s,", ev.c_str());
             } else if constexpr (_nml_kind_of<T>() == _nml_kind::logical) {
                 fprintf(fp, "%s,", static_cast<bool>(value.flat_elem(i)) ? "T" : "F");
             } else if constexpr (_nml_kind_of<T>() == _nml_kind::complex) {
@@ -376,9 +383,12 @@ struct namelist_write_builder {
                                       _nml_int_width<T>()).c_str());
             }
         }
-        // Every arm writes the value separator after each value, so the
-        // record already ends with one and the group reads back as the list
-        // it was written as.
+        // Every arm wrote a separator after its value EXCEPT the undelimited
+        // CHARACTER arm, where the padding is the separator and the group's
+        // own closing comma still has to follow.
+        if constexpr (_nml_kind_of<T>() == _nml_kind::character) {
+            if (_delimiter() == '\0') fprintf(fp, ",");
+        }
         fprintf(fp, "\n");
         return *this;
     }
@@ -510,6 +520,20 @@ struct namelist_read_builder {
         const char* p = buf;
         while (*p == ' ' || *p == '\t' || *p == '\r') p++;
         return *p == '!';
+    }
+
+    // A record that states no values at all — empty, or only blanks and
+    // other non-printing bytes.  F2018 10.11.3.3 lets a group's records be
+    // separated freely, and a record carrying no value is not the end of a
+    // value list; skipping it is what keeps a group readable when its
+    // records state their own terminators (measured: gap_dg_namelist_90
+    // writes every record ending in CRLF, the formatted WRITE appends the
+    // connection's own terminator, and the blank line left behind ended the
+    // list after the first record).
+    static bool _is_blank_record(const char* buf) {
+        for (const char* p = buf; *p; ++p)
+            if ((unsigned char)*p >= 0x21) return false;
+        return true;
     }
 
     // The ONE record source for every ``add``.  A stashed record is served
@@ -783,6 +807,7 @@ struct namelist_read_builder {
                 break;
             }
             if (_is_comment_line(buf)) continue;   // skipped, not an object
+            if (_is_blank_record(buf)) continue;   // no value, not the end
             char* p = nullptr;
             if (cursor < 0) {
                 _subs subs;
@@ -935,6 +960,7 @@ private:
         while (_next_record(buf, sizeof(buf))) {
             if (_is_group_end(buf)) { others.push_back(buf); break; }
             if (_is_comment_line(buf)) continue;
+            if (_is_blank_record(buf)) continue;
             char* v = _value_of(buf, sizeof(buf), varname, subs);
             if (v) {
                 std::snprintf(value, n, "%s", v);

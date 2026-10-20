@@ -4683,11 +4683,19 @@ class FortranParser(_ExprMixin):
         # INTENT(IN) / INTENT(OUT) / INTENT(INOUT) — capture qualifier
         if self.match(TokenKind.DELIMITER, "("):
             self.advance()
-            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                intent_arg = self.advance().value
+            # EVERY word inside the parentheses is part of the qualifier, and
+            # they are joined without separators: ``INTENT(IN OUT)`` is the
+            # same qualifier as ``INTENT(INOUT)`` (the two-word spelling the
+            # reference compilers accept).  Reading only the FIRST word turned
+            # an ``intent(in out)`` dummy into ``intent(in)``, and the const
+            # alias that follows then made every write through it a build
+            # error (gap_dg_constructor_6: "assignment of member in read-only
+            # object").  A one-word spelling is unaffected.
             while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL) \
                     and not self.match(TokenKind.DELIMITER, ")"):
-                self.advance()
+                _tok = self.advance()
+                if _tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    intent_arg += _tok.value
             self.expect(TokenKind.DELIMITER, ")")
         return f"INTENT({intent_arg.upper()})" if intent_arg else "INTENT"
 

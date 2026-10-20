@@ -3359,7 +3359,7 @@ def _lower_array_ref(expr: HirArrayRef, ctx: LowerContext) -> CppExpression:
         # Measured: ``a(idx(1:7:3)) = b(...)`` emitted ``a(idx({1,7,3}))``,
         # i.e. the container called with a SECTION PROXY, which its
         # operator() has no candidate for (gap_dg_vector_subscript_1).
-        if isinstance(getattr(idx, 'cpp_type', None), _CAT):
+        if _index_is_array_valued(idx):
             return CppFunctionCall(
                 name=_vs_helper_name(ctx),
                 args=[CppVariableRef(name=safe_name)] + indices,
@@ -3379,6 +3379,22 @@ def _lower_array_ref(expr: HirArrayRef, ctx: LowerContext) -> CppExpression:
         name=safe_name,
         indices=indices,
     )
+
+
+def _index_is_array_valued(idx: Any) -> bool:
+    """True when a subscript expression DENOTES an array (F2018 9.5.3.3).
+
+    Two authorities, both already recorded on the node: the
+    ``part_ref_of_array`` flag (a whole-array part reference ``a%c`` denotes
+    an array of the component — its VALUE type may still read as the scalar
+    component, because that type was resolved before the flag was known), and
+    the resolved ``cpp_type`` being an array (a section, a descriptor, a
+    pointer array).  A scalar selector — an element, a literal — answers
+    False and keeps the ordinary element path.
+    """
+    if getattr(idx, 'part_ref_of_array', False):
+        return True
+    return isinstance(getattr(idx, 'cpp_type', None), _CAT)
 
 
 def _safe_array_name(name: str) -> str:

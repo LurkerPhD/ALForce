@@ -640,12 +640,19 @@ class ExprTypeResolutionPass(Pass):
             if isinstance(node, HirDeclaration):
                 self._resolve_associate_temp(node)
             if isinstance(node, HirExpr):
+                # The part-reference flag is decided BEFORE the node is
+                # typed: it changes what the node DENOTES (an array of the
+                # component, not one component), so typing first gave the
+                # expression the scalar component type and every consumer the
+                # wrong answer — a vector subscript is recognised by its
+                # INDEX being array-valued (gap_dg_derived_comp_array_ref_1's
+                # ``used(outputs%signal_number)``).
+                self._note_part_ref_of_array(node)
                 if node.cpp_type is None:
                     node.cpp_type = self._resolve_expr(node)
                     if node.cpp_type is None:
                         self._unresolved += 1
                 self._note_descriptor_reach(node)
-                self._note_part_ref_of_array(node)
                 # The member's DECLARED type (the object the struct holds)
                 # beside its VALUE type (`cpp_type`, which unwraps a scalar
                 # POINTER/ALLOCATABLE to its pointee).  A consumer that must
@@ -1301,8 +1308,16 @@ class ExprTypeResolutionPass(Pass):
         # the same pass order) is still an ARRAY by its own declaration —
         # asked of the symbol table, the same authority every other
         # array-shape question reads.
-        if not _base_is_ptr_array and isinstance(target, HirVariable):
-            _bsym = self._ctx.global_symbols.get((target.name or "").lower())
+        # A plain ``a(:)`` SECTION of a variable is the variable's own array,
+        # so the same symbol answers for it: the section does not change what
+        # the base object IS, only which elements the reference denotes
+        # (measured: ``outputs_({ndim,1,-1})%used`` on a local POINTER array).
+        _variable_base = target if isinstance(target, HirVariable) else (
+            target if isinstance(target, HirSubstringRef)
+            and target.target is None and not target.indices else None)
+        if not _base_is_ptr_array and _variable_base is not None:
+            _bsym = self._ctx.global_symbols.get(
+                (_variable_base.name or "").lower())
             # The SYMBOL's own C++ type — not the expression-level answer,
             # which for a pointer array states the ELEMENT (``CppNamedType``)
             # because the container's rank lives in its wrapper.  Non-empty
@@ -3221,6 +3236,28 @@ class ExprTypeResolutionPass(Pass):
                                 lower_bounds=["1"] * dims)
         return t
 
+    def _part_ref_type(self, expr: HirMemberAccess,
+                       member_type: CppType) -> CppType:
+        """The type a member access DENOTES, given what it denotes.
+
+        A WHOLE-ARRAY part reference (``a%c`` on an array ``a``, F2018 9.7.2)
+        denotes an ARRAY of the component type with the base's rank and
+        shape; an ordinary member access denotes the component itself.  The
+        answer has to be the array here, not the component: the expression's
+        type is what every consumer reads, and one of them recognises a
+        vector subscript by its INDEX being array-valued
+        (``used(outputs%signal_number)``) — answering the scalar component
+        type made that index read as a scalar and the gather lower as
+        element access (gap_dg_derived_comp_array_ref_1).
+
+        The shape is stated as one open dimension: the runtime view that
+        implements the reference (``part_ref_view``) walks the base FLAT, in
+        column-major order, whatever its rank.
+        """
+        if not getattr(expr, 'part_ref_of_array', False):
+            return member_type
+        return CppArrayType(element_type=member_type, extents=[':'])
+
     def _member_type(self, expr: HirMemberAccess,
                      actuals: Optional[List[Any]] = None,
                      keyword_pairs: Any = ()
@@ -3246,7 +3283,7 @@ class ExprTypeResolutionPass(Pass):
         member = (expr.member or "").lower()
         declared = self._struct_member_types.get(sname, {})
         if member in declared:
-            return declared[member]
+            return self._part_ref_type(expr, declared[member])
         # EXTENDS (F2018 7.5.1): a child object CONTAINS the parent
         # component, so every component of the parent is a component of the
         # child, reachable through the chain the emitter spells
@@ -3261,7 +3298,7 @@ class ExprTypeResolutionPass(Pass):
                 # ``child.parent.<member>``, so the chain recorded is the one
                 # the lowering spells: parents from the nearest to *parent*.
                 expr.inherited_chain = list(chain[:depth + 1])
-                return declared[member]
+                return self._part_ref_type(expr, declared[member])
             # A type-bound procedure is INHERITED the same way a component is
             # (F2018 7.5.1: the parent's bindings are bindings of the child,
             # and a child may override one — which its own table above already

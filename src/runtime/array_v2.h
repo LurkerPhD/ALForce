@@ -3832,6 +3832,36 @@ inline arr<T, 1> vector_subscript(const arr<T, N>& a, const arr<f2c_i8, 1>& idx)
     return result;
 }
 
+// ── Vector subscript over ANY array operand ──────────────────────────
+// ``a(idx)`` where ``idx`` denotes an array (F2018 9.5.3.3) is a gather, and
+// neither side has to be an ``f2c::arr``: a POINTER array (``ptr_array``), a
+// descriptor mirror (``fortran_array``) and a part reference (``a%c``) are
+// all arrays of the same elements, and Fortran does not distinguish them.
+// Both sides are therefore taken through the runtime's ONE array-operand
+// hook (``to_arr``), exactly as the element-wise operators are, so one
+// definition covers every pair — measured: ``used(outputs%signal_number)``,
+// where the base is an assumed-shape descriptor dummy and the index a part
+// reference over a POINTER array (gap_dg_derived_comp_array_ref_1).
+//
+// ``arr`` vs ``arr`` is EXCLUDED and keeps the two concrete overloads above:
+// those operands have to_arr() as well, so without the exclusion this
+// template would compete with them for the same call.
+template<typename A, typename I,
+         std::enable_if_t<_has_to_arr<A>::value && _has_to_arr<I>::value
+                          && !(_is_arr_type<std::decay_t<A>>::value
+                               && _is_arr_type<std::decay_t<I>>::value),
+                          int> = 0>
+inline auto vector_subscript(const A& a, const I& idx) {
+    auto av = a.to_arr();
+    auto iv = idx.to_arr();
+    arr<typename std::decay_t<decltype(av)>::value_type, 1> result(
+        static_cast<int>(iv.size()));
+    for (int i = 1; i <= static_cast<int>(iv.size()); ++i) {
+        result(i) = av(static_cast<int>(iv(i)));
+    }
+    return result;
+}
+
 // ── Vector subscript WRITE ────────────────────────────────────────
 // ``a(idx) = value`` (F2018 9.5.3.3) stores into the elements the index
 // array selects, in the index's own order — it is a SCATTER, not a new

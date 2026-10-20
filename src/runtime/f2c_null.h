@@ -27,6 +27,13 @@ struct null_ptr_t {
     // spelled, so the sentinel offers itself as a null pointer of the
     // pointee type and lets the target's own pointer-assignment rule answer.
     template<typename T> operator T*() const { return nullptr; }
+    // LEN of a disassociated CHARACTER pointer: it denotes no characters, so
+    // the length the Fortran ABI's hidden slot carries is 0.  A deferred
+    // length is asked of the ACTUAL at run time (``.len()``), and a NULL
+    // actual must answer the same question every other actual does
+    // (gap_dg_null_actual_2: ``call s(null(d))`` emitted
+    // ``f2c::null_ptr().len()``).
+    int len() const { return 0; }
 };
 
 inline null_ptr_t null_ptr() { return {}; }

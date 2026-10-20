@@ -5610,6 +5610,18 @@ class LowerToCppIRPass(Pass):
                 # ── Scalar DATA init (bare identifier, single value) ──
                 if pair.target == target_base and pair.value \
                         and not pair.array_values:
+                    # A POINTER object's DATA value is not a value at all:
+                    # ``data p / x /`` associates ``p`` with ``x`` (the
+                    # same statement as ``p => x``), so it neither
+                    # initializes storage nor can be a literal initializer.
+                    # Lowering owns it — a static initializer holding the
+                    # target's NAME would reference a symbol that may not
+                    # even be declared yet (measured:
+                    # gap_dg_data_stmt_pointer's ``static scalar_ptr p = x``
+                    # emitted above ``static f2c_r4 x = 42``).
+                    if tsym is not None and not tsym.is_array \
+                            and getattr(tsym, 'is_f90_pointer', False):
+                        continue
                     lctx = self._build_lower_ctx()
                     val_cpp = lower_expr(pair.value, lctx)
                     if val_cpp is not None:

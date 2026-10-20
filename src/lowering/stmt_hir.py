@@ -7533,6 +7533,25 @@ def _lower_hir_data(stmt: HirDataStmt, hu: HirUnit, ctx: LowerContext) -> Option
             # by _lower_hir_stmt in lower_to_cppir.py — skip here
             continue
 
+        # ── Pointer DATA: ``data p / x /`` → ``p => x`` (F2018 5.6.3) ──
+        #
+        # A pointer object's DATA value names a TARGET, not a value, so the
+        # statement is the pointer assignment the same source could have
+        # written directly; the association rule is the one
+        # ``_lower_data_ptr_assign`` owns for every other spelling of
+        # ``p => x``.  Treated as a value initializer it emitted the target's
+        # bare name as a literal, declared after the pointer itself
+        # (measured: gap_dg_data_stmt_pointer).
+        if tsym is not None and not tsym.is_array \
+                and getattr(tsym, 'is_f90_pointer', False) \
+                and pair.target_substr_lo is None \
+                and pair.target_substr_hi is None:
+            _plhs = lower_expr(HirVariable(name=target_base), ctx)
+            if _plhs is not None:
+                stmts.extend(_lower_data_ptr_assign(
+                    pair.value, _plhs, ctx, tsym.cpp_type) or [])
+            continue
+
         # ── Substring DATA: s4(lo:hi) /val/ → s4({lo, hi}) = val ──
         #
         # The SAME spelling on a non-CHARACTER object is an ARRAY SECTION,

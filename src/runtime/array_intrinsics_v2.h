@@ -1559,7 +1559,7 @@ inline arr<R, 1> shape(const arr<T, N>& a) {
 template<typename R = f2c_i4, typename A,
          typename = std::enable_if_t<(std::decay_t<A>::_f2c_rank > 0)>>
 inline arr<R, 1> shape(const A& a) {
-    constexpr int N = std::decay_t<A>::_f2c_rank;
+    const int N = _f2c_array_rank(a);
     arr<R, 1> r(std::array<int, 1>{N});
     for (int i = 0; i < N; ++i) r.data()[i] = static_cast<R>(a.extent(i));
     return r;
@@ -1788,15 +1788,22 @@ F2C_INDEX_REDUCTION_BACK(maxloc, reduce_gt)
 F2C_INDEX_REDUCTION_BACK(minloc, reduce_lt)
 #undef F2C_INDEX_REDUCTION_BACK
 
-// SHAPE of a POINTER ARRAY: rank one, whose extent IS its element count
-// (``ptr_array`` exposes the same rank-1 accessors the other containers do).
-// The generic shape forms are written over ``arr``/``farrs``/descriptors, so
-// a pointer array had no candidate (measured: gap_dg_associated_target_2's
-// ``SHAPE(tla2l1)``).
+// SHAPE of a POINTER ARRAY: its result length is RANK(a), which for a
+// pointer is a property of the ASSOCIATION rather than of the C++ type —
+// ``ptr_array<T>`` is ONE type whatever rank it was last bound to
+// (``ndim_``), so the answer is read off the object (``extent(d)``), never
+// off a compile-time constant.  Answering the flat element count in a
+// one-element result gave ``SHAPE(p)`` a rank it does not have
+// (measured: gap_dg_bound_6's ``REAL DLA(:,:,:,:)``, whose four-element
+// target kept its remaining zeros and tripped the fixture's own check).
+// The generic ``_f2c_rank`` forms do not serve this type — its constant is
+// 1 — which is why this overload exists at all, and why it must ask the
+// object like they do.
 template<typename R = f2c_i4, typename T>
 inline arr<R, 1> shape(const ptr_array<T>& a) {
-    arr<R, 1> r(std::array<int, 1>{1});
-    r.data()[0] = static_cast<R>(a.capacity());
+    const int N = a.rank() > 0 ? a.rank() : 1;
+    arr<R, 1> r(std::array<int, 1>{N});
+    for (int d = 0; d < N; ++d) r.data()[d] = static_cast<R>(a.extent(d));
     return r;
 }
 
@@ -4409,6 +4416,39 @@ template<typename A>
 using array_like_bounds = decltype(std::declval<const A&>().extent(0),
                                    std::declval<const A&>().lbound(0), void());
 
+// ── The rank to REPORT for an array-shaped operand ─────────────────
+//
+// Most representations fix their rank in the TYPE (``arr<T,N>``,
+// ``fortran_array<T,N>``, a section of one), and ``_f2c_rank`` is that
+// constant.  A POINTER ARRAY does not: it is ONE C++ type whose rank is
+// whatever it was last associated with (``ptr_array<T>::ndim_``), because a
+// Fortran pointer's rank is a property of the ASSOCIATION, not of the
+// declaration's C++ spelling — ``real, pointer :: p(:,:,:,:)`` bound to a
+// rank-4 section and the same type bound to a rank-1 one are the same object.
+// Reading the compile-time constant there answered the rank of the LAST
+// thing it could have been (1) for every inquiry: ``UBOUND(p)`` returned a
+// one-element result for a rank-4 pointer, so the caller's four-element
+// target kept its three remaining zeros and the program stopped
+// (measured: gap_dg_bound_6's ``REAL DLA(:,:,:,:)``).
+//
+// So the rank is asked of the OBJECT when it states one, and of the type
+// otherwise.  ``rank()`` is that statement; ``_f2c_rank`` is the fallback
+// every other representation carries.
+template<typename A, typename = void>
+struct _f2c_has_rank_fn : std::false_type {};
+template<typename A>
+struct _f2c_has_rank_fn<A, std::void_t<decltype(
+        std::declval<const A&>().rank())>> : std::true_type {};
+
+template<typename A>
+inline int _f2c_array_rank(const A& a) {
+    if constexpr (_f2c_has_rank_fn<A>::value) {
+        return a.rank();
+    } else {
+        return static_cast<int>(std::decay_t<A>::_f2c_rank);
+    }
+}
+
 template<typename R = f2c_i4, typename A, typename = array_like_bounds<A>>
 inline R lbound(const A& a, int dim) {
     return static_cast<R>(a.lbound(dim - 1));
@@ -4446,9 +4486,9 @@ template<typename R = f2c_i4, typename A,
          typename = array_like_bounds<A>,
          typename = std::enable_if_t<(std::decay_t<A>::_f2c_rank > 0)>>
 inline arr<R, 1> lbound(const A& a) {
-    constexpr int Rank = std::decay_t<A>::_f2c_rank;
-    arr<R, 1> r(Rank);
-    for (int d = 0; d < Rank; ++d) r(d + 1) = static_cast<R>(a.lbound(d));
+    const int Rank = _f2c_array_rank(a);
+    arr<R, 1> r(std::array<int, 1>{Rank});
+    for (int d = 0; d < Rank; ++d) r.data()[d] = static_cast<R>(a.lbound(d));
     return r;
 }
 
@@ -4456,10 +4496,10 @@ template<typename R = f2c_i4, typename A,
          typename = array_like_bounds<A>,
          typename = std::enable_if_t<(std::decay_t<A>::_f2c_rank > 0)>>
 inline arr<R, 1> ubound(const A& a) {
-    constexpr int Rank = std::decay_t<A>::_f2c_rank;
-    arr<R, 1> r(Rank);
+    const int Rank = _f2c_array_rank(a);
+    arr<R, 1> r(std::array<int, 1>{Rank});
     for (int d = 0; d < Rank; ++d)
-        r(d + 1) = static_cast<R>(a.lbound(d) + a.extent(d) - 1);
+        r.data()[d] = static_cast<R>(a.lbound(d) + a.extent(d) - 1);
     return r;
 }
 

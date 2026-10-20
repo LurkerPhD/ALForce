@@ -2472,11 +2472,8 @@ class FortranParser(_ExprMixin):
         F2018 R446 ``procedure [(interface-name)] [, binding-attr-list] ::
         binding-name [=> procedure-name]`` and R450 ``generic :: generic-name
         => binding-name-list``.  ``final`` (R454) declares a finalization
-        subroutine, which has no callable binding name — it is recorded
-        separately (``tdecl.finals``), because it IS a semantic property of
-        the type: F2018 7.5.6.3 applies those subroutines at the points the
-        standard lists (before an object is deallocated, on intrinsic
-        assignment, on leaving a construct).
+        subroutine, which has no callable binding name; it is consumed and
+        dropped.
 
         A binding's declaration lives in the type that owns it (that is the
         Fortran rule: the binding is a component of the derived type), so it
@@ -2486,14 +2483,7 @@ class FortranParser(_ExprMixin):
         from src.ast_nodes import TypeBoundProcedure
         kw = self.peek().value.upper()
         if kw == "FINAL":
-            self.advance()
-            self._skip_type_colons_for_bindings()
-            while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
-                tok = self.peek()
-                if tok.kind == TokenKind.IDENTIFIER or \
-                        (tok.kind == TokenKind.KEYWORD and tok.value != ","):
-                    tdecl.finals.append(str(tok.value).lower())
-                self.advance()
+            self.skip_to_eol()
             return
         if kw == "GENERIC":
             self.advance()

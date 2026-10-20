@@ -2161,6 +2161,90 @@ def _dim_selector(arg: Any) -> Optional[int]:
     return None
 
 
+def _transfer_int_constant(expr: HirFunctionCall,
+                           target_cpp_type: Optional[Any],
+                           param_values: Optional[Dict[str, str]] = None,
+                           renames: Optional[Mapping[str, str]] = None,
+                           flags: Optional[TypeMappingFlags] = None
+                           ) -> Optional[int]:
+    """``TRANSFER(SOURCE, MOLD)`` folded to an INTEGER constant, or None.
+
+    The result has the MOLD's type (F2018 16.9.109), so the width the bit
+    copy is read at is the RESULT type's — the declaration the fold is
+    rendering for when it states one, else the type the expression was
+    resolved with (``HirExpr.cpp_type``, filled by ExprTypeResolutionPass).
+
+    Only an exact statement is made, and only at EQUAL widths: the source's
+    bits, read as an INTEGER of that same width.  A LOGICAL source becomes
+    its representation in ``f2c_l4`` (1 or 0), an INTEGER constant is
+    itself, and a REAL constant is its IEEE bit pattern
+    (``TRANSFER(1.0/3.0, 1)`` is the int32 holding that float).  A width
+    mismatch would need padding/truncation the width alone cannot state, an
+    array or non-constant source has no bit pattern here, and a
+    non-INTEGER result is not this fold — all of those answer None and keep
+    the runtime call.
+    """
+    import struct
+
+    from src.cpp_ir.cpp_types import (is_float_cpp_type, is_integer_cpp_type)
+    rtype = (target_cpp_type if target_cpp_type is not None
+             else getattr(expr, 'cpp_type', None))
+    if not is_integer_cpp_type(rtype):
+        return None
+    width = getattr(rtype, 'size', 0) or 0
+    if width <= 0:
+        return None
+    _arg0 = expr.args[0]
+    src: Optional[HirExpr] = (_arg0.expr if isinstance(_arg0, HirCallArg)
+                              else _arg0)
+    if src is None:
+        return None
+    default_width = getattr(flags, 'int_width', 0) if flags is not None else 0
+    default_width = default_width or 4
+    src_type = getattr(src, 'cpp_type', None)
+    src_is_float = is_float_cpp_type(src_type)
+    lit_type = (src.lit_type or "").upper() if isinstance(src, HirLiteral) \
+        else ""
+    value: Union[int, float]
+    if lit_type == "LOGICAL" and isinstance(src, HirLiteral):
+        raw = src.value
+        if isinstance(raw, bool):
+            value = 1 if raw else 0
+        elif isinstance(raw, str):
+            spelled = raw.strip().strip(".").upper()
+            if spelled in ("TRUE", "T"):
+                value = 1
+            elif spelled in ("FALSE", "F"):
+                value = 0
+            else:
+                return None
+        else:
+            return None
+        src_width = default_width
+    elif src_is_float or is_integer_cpp_type(src_type) \
+            or lit_type == "INTEGER":
+        _v = _value_of(src, param_values, None, renames, flags)
+        if not isinstance(_v, (int, float)):
+            return None
+        value = _v
+        src_width = getattr(src_type, 'size', 0) or 0
+        if src_width <= 0:
+            # A literal whose resolved type is absent: its own KIND suffix
+            # (or the build's default width for an unspelled one).
+            src_width = split_literal_kind_suffix(
+                str(getattr(src, 'value', '')).strip())[1] or default_width
+    else:
+        return None
+    if src_width != width:
+        return None
+    if src_is_float:
+        if width not in (4, 8):
+            return None
+        bits = struct.pack("<f" if width == 4 else "<d", float(value))
+        return int.from_bytes(bits, "little", signed=True)
+    return int(value)
+
+
 def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
                   target_cpp_type: Optional[Any] = None,
                   struct_types: Optional[Dict[str, list]] = None,
@@ -2276,6 +2360,26 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
                     _char_literal_to_cpp(_chars[i:i + _L])
                     for i in range(0, _total, _L)) + "}"
         return None
+    # ── TRANSFER onto an INTEGER result: the bit copy of a CONSTANT ──
+    # With a scalar INTEGER or LOGICAL source and an INTEGER result of the
+    # same width, TRANSFER is the source's bit pattern read as that integer
+    # (F2018 16.9.109): an INTEGER constant transfers to itself, and a
+    # LOGICAL constant to 1 or 0 — the representation this runtime's
+    # ``f2c_l4`` holds, and the one the reference compiler produces (gfortran
+    # folds ``CASE(TRANSFER(.TRUE., K))`` to ``case 1:``).  A CASE value must
+    # be a constant expression, so without this fold the label rendered as
+    # the runtime call ``f2c::transfer(true, k)``, which no C++ ``case``
+    # accepts (measured: gap_dg_predict-3, gap_dg_transfer_simplify_1).
+    #
+    # Only what the fold can state EXACTLY is folded: a literal source whose
+    # width equals the result's.  A width mismatch (padding/truncation), an
+    # array source, a non-literal source and a non-INTEGER result keep the
+    # runtime call.
+    if name == "TRANSFER" and len(expr.args) >= 2:
+        _tv = _transfer_int_constant(expr, target_cpp_type, param_values,
+                                     renames, flags)
+        if _tv is not None:
+            return str(_tv)
     # A STRUCTURE CONSTRUCTOR is not a call at all — the parser spells
     # ``t(a=1)`` the same way it spells a function call, and the derived type
     # is what tells them apart.  Its value is an aggregate initializer, one

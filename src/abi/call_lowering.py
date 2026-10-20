@@ -18,7 +18,7 @@ from src.cpp_ir.expressions import (
     CppExpression, CppDataRef, CppAddrOf, CppF2CArg,
     CppReinterpretCast, CppVariableRef, CppLiteral,
     CppFunctionCall, CppMethodCall, CppStringLiteral,
-    CppSliceRef, CppSubstringRef,
+    CppSliceRef, CppSubstringRef, is_one_literal,
 )
 from src.cpp_ir.nodes import CppStatement, CppVarDecl
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppPointerType, CppType,
@@ -374,6 +374,34 @@ def _declared_char_len(*types: Optional[CppType]) -> int:
     return 0
 
 
+def _is_strided_section_actual(arg_expr: CppExpression) -> bool:
+    """True when *arg_expr* is an array section with a non-unit stride.
+
+    A strided section is the ONE section shape that is not a contiguous run
+    of the parent's storage, so it is the one that needs a copy-in temporary
+    and a copy-back (F2018 15.5.2.4).  Both CppIR spellings of a section are
+    read here — the 1-D ``CppSubstringRef`` numeric-section form and the
+    general ``CppSliceRef`` form — because which one a given source slice
+    lowers to is a detail of that path, not a fact about the Fortran.
+
+    A raw-array or native-descriptor section is excluded: those already have
+    their own materialization (``raw_array_slice`` returns an owning ``arr``,
+    ``descriptor_slice`` goes through ``pack_descriptor_slice``), and copying
+    one twice would discard the callee's write-back.
+    """
+    if isinstance(arg_expr, CppSubstringRef):
+        return (arg_expr.numeric_slice and not arg_expr.whole_array
+                and arg_expr.step is not None
+                and not is_one_literal(arg_expr.step))
+    if isinstance(arg_expr, CppSliceRef):
+        if arg_expr.raw_array or arg_expr.descriptor_slice:
+            return False
+        return any(r.kind == "range" and r.step is not None
+                   and r.step.strip() != "1"
+                   for r in arg_expr.slices)
+    return False
+
+
 def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   ea: object = None,
                   temp_counter: int = 0,
@@ -635,8 +663,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         else:
             # ``f2c_arg``, not a bare ``.data()``: the actual may be a
             # CONST view, and ``arr::data()`` has a const overload returning
-            # ``const T*``, which the callee's ``void*`` slot cannot bind.
-            # A const view is not an edge case — it is what an implied-DO
+            # ``const T*``, which the callee's ``void*`` slot cannot bind.            # A const view is not an edge case — it is what an implied-DO
             # lambda produces, because ``[=]`` captures BY VALUE and the
             # copy inside the closure is const:
             #
@@ -670,12 +697,29 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
             # Only a VIEW is materialized.  A whole array (``f2c::arr`` /
             # descriptor) is already the storage the callee should write
             # through, so copying it would lose INTENT(OUT) write-back.
-            if isinstance(arg_expr, (CppSubstringRef, CppSliceRef)) \
-                    and getattr(arg_expr, 'step', None) is not None:
-                arg_expr = CppMethodCall(target=arg_expr, method="to_arr",
-                                         args=[])
-            wrapped = CppF2CArg(inner=arg_expr,
-                                int_width=int_width, real_width=real_width)
+            # A STRIDED section needs copy-in AND copy-back: Fortran binds
+            # such an actual to an explicit-shape / assumed-size dummy
+            # element by element, and the callee's writes must reach the
+            # parent (F2018 15.5.2.4).  ``f2c::arg_section`` is that
+            # temporary — its data() is the contiguous copy the callee
+            # reads AND writes, and its destructor is the copy-back — so it
+            # replaces the copy-in-only ``to_arr()`` for exactly the shapes
+            # that are not a contiguous run of the parent's storage.
+            # Measured: with copy-in alone the callee read (1, −3) instead
+            # of (−1, −3) and its writes never returned
+            # (gap_dg_internal_pack_1).
+            if _is_strided_section_actual(arg_expr):
+                wrapped = CppF2CArg(
+                    inner=CppFunctionCall(name="f2c::arg_section",
+                                          args=[arg_expr]),
+                    int_width=int_width, real_width=real_width)
+            else:
+                if isinstance(arg_expr, (CppSubstringRef, CppSliceRef)) \
+                        and getattr(arg_expr, 'step', None) is not None:
+                    arg_expr = CppMethodCall(target=arg_expr, method="to_arr",
+                                             args=[])
+                wrapped = CppF2CArg(inner=arg_expr,
+                                    int_width=int_width, real_width=real_width)
         # A whole CHARACTER array actual carries a hidden ELEMENT length
         # slot (the Fortran ABI passes a string length after every
         # CHARACTER argument, array actuals included — see

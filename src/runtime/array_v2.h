@@ -5688,5 +5688,56 @@ inline void ptr_array<T>::assign_elements(const arr<U, M>& a) {
     }
 }
 
+// ── A SECTION actual to a dummy bound as a plain element pointer ────────
+// Fortran's argument association binds an array SECTION to an explicit-shape
+// or assumed-size dummy element by element; when the section is not simply
+// contiguous (``a(1:3:2)``) there is no single storage run the callee could
+// address, so the processor COPIES IN before the call and COPIES BACK after
+// it (F2018 15.5.2.4, and what gfortran does).  Passing the section's first
+// element instead made the callee read and write the PARENT's neighbours:
+// measured, ``call sub(i1(1:3:2))`` on ``(/−1,1,−3/)`` delivered
+// (1, −3) instead of (−1, −3) and left the parent unchanged
+// (gap_dg_internal_pack_1).
+//
+// The copying lives here rather than at the call site because both halves
+// are a RUNTIME lifetime fact: the temporary must outlive the call and its
+// copy-back must run after it.  A prvalue bound to ``f2c_arg``'s forwarding
+// reference lives exactly that long, so the destructor IS the copy-back —
+// one object, and the two halves cannot get out of step.
+//
+// ``data()`` is what ``f2c_arg`` hands the callee (a pointer-returning
+// data() is its array-view accept), and ``size()``/``capacity()`` keep the
+// object acceptable anywhere an array view is, so the wrapper is invisible
+// to every other consumer.
+template<typename P>
+class section_arg {
+public:
+    using T = std::remove_cv_t<std::remove_pointer_t<
+        decltype(std::declval<P&>().data())>>;
+    explicit section_arg(const P& p) : _p(p), _buf() {
+        const int n = _p.size();
+        _buf.resize(n > 0 ? static_cast<std::size_t>(n) : 0);
+        for (int i = 0; i < n; ++i) _buf[static_cast<std::size_t>(i)] = _p.flat_elem(i);
+    }
+    ~section_arg() {
+        const int n = _p.size();
+        const int m = static_cast<int>(_buf.size());
+        const int k = n < m ? n : m;
+        for (int i = 0; i < k; ++i) _p.flat_elem(i) = _buf[static_cast<std::size_t>(i)];
+    }
+    section_arg(const section_arg&) = delete;
+    section_arg& operator=(const section_arg&) = delete;
+    T* data() { return _buf.data(); }
+    const T* data() const { return _buf.data(); }
+    int size() const { return static_cast<int>(_buf.size()); }
+    int capacity() const { return static_cast<int>(_buf.size()); }
+    const T& flat_elem(int i) const { return _buf[static_cast<std::size_t>(i)]; }
+private:
+    P _p;
+    std::vector<T> _buf;
+};
+
+template<typename P>
+inline section_arg<P> arg_section(const P& p) { return section_arg<P>(p); }
 
 } // namespace f2c

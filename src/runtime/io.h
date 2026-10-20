@@ -187,6 +187,38 @@ inline void _ffmt_translate_level(const char*& p, std::string& result,
                   while (*p >= '0' && *p <= '9') p++;
                 }
                 break;
+            case 'B': case 'b': case 'O': case 'o': case 'Z': case 'z':
+                // Bw / Ow / Zw — the RADIX edit descriptors (F2008 10.7.2.3,
+                // and the B/O/Z input forms gfortran implements): the field
+                // is read as a binary / octal / hexadecimal digit string.
+                // BN/BZ are MODIFIERS, not data descriptors, so they are
+                // told apart by the letter that follows (the write-side
+                // translation makes the same distinction).
+                //
+                // The spec carries the radix as its LAST character
+                // ("%<w>lb" / "%<w>lo" / "%<w>lz"), which is where the
+                // reader takes it from: scanf itself has no such
+                // conversion, and the reader converts from the field text
+                // rather than through scanf.
+                {
+                    char _c = (char)toupper((unsigned char)c);
+                    if (_c == 'B' && p[1] &&
+                        (toupper((unsigned char)p[1]) == 'N' ||
+                         toupper((unsigned char)p[1]) == 'Z')) {
+                        p += 2;   // BN / BZ: blank interpretation, no data
+                        break;
+                    }
+                    int w = 0;
+                    p++; while (*p == ' ') p++;
+                    while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                    if (*p == '.') { p++; while (*p >= '0' && *p <= '9') p++; }
+                    char _radix = (_c == 'B' ? 'b' : (_c == 'O' ? 'o' : 'z'));
+                    for (int r = 0; r < repeat; r++) {
+                        result += '%'; _append_uint(result, (unsigned)w);
+                        result += 'l'; result += _radix;
+                    }
+                }
+                break;
             case 'G': case 'g':
                 { int w = 0, d = 0; p++; while (*p == ' ') p++;
                   while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
@@ -919,10 +951,10 @@ namespace read_fmt_detail {
             if (it != rfm_dataless().end()) return it->second;
         }
         // Scan the Fortran format for a data edit descriptor — the exact set
-        // fortran_format_to_scanf emits specs for (I/F/E/D/A/L/G; note Z is
-        // NOT handled there and falls through to "no spec", so a Z-only
-        // format currently counts as data-less for the empty-format decision
-        // and must stay that way here to preserve behavior).  Everything else
+        // fortran_format_to_scanf emits specs for (I/F/E/D/A/L/G and the
+        // radix descriptors B/O/Z).  B followed by N or Z is the BLANK
+        // MODIFIER, not a descriptor, and emits no spec — the same
+        // distinction the translator makes.  Everything else
         // (X, H, T, P, BN/BZ, /, :, quotes, $, literals) is not data, so a
         // format with only those reads no values (its READ merely advances a
         // record).
@@ -943,12 +975,19 @@ namespace read_fmt_detail {
             while (*p >= '0' && *p <= '9') p++;
             if (!*p || *p == ')' || *p == ',') break;
             char c = (char)toupper((unsigned char)*p);
+            if (c == 'B' && p[1] &&
+                (toupper((unsigned char)p[1]) == 'N' ||
+                 toupper((unsigned char)p[1]) == 'Z')) {
+                p += 2;   // BN / BZ blank modifier — not a data descriptor
+                continue;
+            }
             if (c == 'I' || c == 'F' || c == 'E' || c == 'D' ||
-                c == 'A' || c == 'L' || c == 'G') {
+                c == 'A' || c == 'L' || c == 'G' ||
+                c == 'B' || c == 'O' || c == 'Z') {
                 has_data = true;
                 break;
             }
-            p++;  // X/H/T/P/BN/BZ/Z/unknown — not data, continue
+            p++;  // X/H/T/P/unknown — not data, continue
         }
         {
             std::lock_guard<std::mutex> lg(rfm_cache_mutex());
@@ -2062,8 +2101,15 @@ struct read_builder {
                         continue;
                     }
                     char c = (char)toupper((unsigned char)*p);
+                    if (c == 'B' && p[1] &&
+                        (toupper((unsigned char)p[1]) == 'N' ||
+                         toupper((unsigned char)p[1]) == 'Z')) {
+                        p += 2;   // BN / BZ blank modifier — no data item
+                        continue;
+                    }
                     if (c == 'I' || c == 'F' || c == 'E' || c == 'D' ||
-                        c == 'A' || c == 'L' || c == 'G') {
+                        c == 'A' || c == 'L' || c == 'G' ||
+                        c == 'B' || c == 'O' || c == 'Z') {
                         // Data edit descriptor → consumes spec_count items.
                         // Kept in sync with the descriptors that
                         // fortran_format_to_scanf actually emits (the scanf
@@ -3259,8 +3305,23 @@ struct read_builder {
                                 }
                             }
                             processed[pi] = '\0';
+                            // Bw/Ow/Zw carry their RADIX as the spec's last
+                            // character (see fortran_format_to_scanf); every
+                            // other integer descriptor is decimal.
+                            int _radix = 10;
+                            {
+                                const std::string& _sp = _r_specs()[item_index];
+                                if (!_sp.empty()) {
+                                    switch (_sp.back()) {
+                                        case 'b': _radix = 2; break;
+                                        case 'o': _radix = 8; break;
+                                        case 'z': _radix = 16; break;
+                                        default: break;
+                                    }
+                                }
+                            }
                             char* end = nullptr;
-                            long v = std::strtol(processed, &end, 10);
+                            long v = std::strtol(processed, &end, _radix);
                             bool complete = (end != processed);
                             if (complete) {
                                 for (const char* p = end; *p; p++) {

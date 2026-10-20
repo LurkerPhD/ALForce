@@ -2317,6 +2317,10 @@ inline T minval(const fortran_array<T, Rank>& a) {
 template <typename R = f2c_i4, typename T, int Rank>
 inline arr<R, 1>
 maxloc(const fortran_array<T, Rank>& a) {
+    // DIM absent: the result is ALWAYS the rank-one subscript vector
+    // (16.9.123), size RANK(ARRAY) — one element for a rank-one operand.
+    // Answering a bare R there made `ALLOCATABLE :: r(:) ; r = MAXLOC(a)`
+    // assign a scalar to an unallocated descriptor (a null-base write).
     if constexpr (Rank == 1) {
         const T* d = a.base();
         // A rank-one ARRAY's DIM-less result is a ONE-ELEMENT VECTOR, not a

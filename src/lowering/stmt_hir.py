@@ -2349,6 +2349,25 @@ def _lower_array_slice_loops(tgt: HirArrayRef, range_indices: List[Any], stmt: H
                and not is_bare
                and not any(len(ri) > 2 and ri[2] for _, ri in range_indices)
                and not isinstance(stmt.value, _HirCtor2))
+    # An ARRAY-VALUED expression on the right (``a(1,1,:) = maxloc(...)``)
+    # conforms to a section of the SAME rank, which for a single ranged dim
+    # among fixed subscripts is rank one — the case the two branches below do
+    # not describe (they name a VARIABLE or a subscripted reference).  One
+    # section assignment is what Fortran states: the RHS is an array value
+    # and the section is an array of the same shape, so the runtime's
+    # arrs_section::operator=(operand.to_arr()) copies it positionally.  The
+    # per-element loop would instead assign the WHOLE value to every element
+    # (measured: ``a(1,1,:) = maxloc(a, mask=a>1)`` emitted ``a(1,1,lv) =
+    # <arr>`` and did not compile; gap_dg_maxloc_with_mask_1).
+    #
+    # Ranks must MATCH: a mismatch means the shapes do not conform (a
+    # Fortran error), and guessing would write a wrong offset instead.
+    if not _sec_ok and len(range_indices) >= 1 and not is_bare \
+            and not any(len(ri) > 2 and ri[2] for _, ri in range_indices):
+        _rt = getattr(stmt.value, 'cpp_type', None)
+        if isinstance(_rt, CppArrayType) \
+                and len(_rt.extents or []) == len(range_indices):
+            _sec_ok = True
     if _sec_ok:
         _v = stmt.value
         if isinstance(_v, _HirVar2):
